@@ -77,12 +77,4 @@ PDF_SPECS = (
 # Report header labels, as written beside their values.
 GAUGE_NAME = ("量具名称", "Measure name", "gauge name 量具名称", "Applicable Gage", "Gage Name")
 GAUGE_NUMBER = ("量具编号", "Measure no", "量具编号 gauge No.", "Gage Number", "Gage No")
-# V040 双性分析 writes the same field in English, "Judgement：".
-GRR_VERDICT = ("判定", "Judgement")
-# Each appraiser's conclusion row of a Kappa study (written without a colon).
-KAPPA_CONCLUSION = ("Conclusion", "Conclusion结论")
-# The closing conclusion of a 计数型MSA sheet without appraiser rows.
-ATTRIBUTE_CONCLUSION = ("结论：Conclusion",)
 PART_NUMBER = ("零件号", "Part Number零件号", "Product number", "零件代号")
-# The 776/A40 Kappa header writes the label above its value: A3 "零件号 Part Number", A4 the part number.
-PART_NUMBER_ABOVE = ("零件号 Part Number",)

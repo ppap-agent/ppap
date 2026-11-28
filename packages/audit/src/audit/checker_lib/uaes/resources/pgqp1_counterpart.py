@@ -32,4 +32,3 @@ DOCUMENT = (
 PRODUCT_AUDIT_TITLE = ("Product Audit Requirements", "产品审核要求")
 PRODUCT_AUDIT_ITEM = ("Items/项目",)
 PRODUCT_AUDIT_CONTENT = ("Content discription/内容描述",)
-TYPE_TEST = ("型式试验", "type test")

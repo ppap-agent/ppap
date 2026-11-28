@@ -2,7 +2,7 @@
 
 import json
 
-from audit.checker_lib.uaes.materials import UaesMaterialsAgent
+from audit.checker_lib.uaes.materials import UaesMaterials
 from audit.contracts import AuditInput, RuleInput
 from audit.presets import preset_rule_body
 from openpyxl import Workbook
@@ -20,7 +20,7 @@ def _check(tmp_path, rows, rule):
     path = tmp_path / "materials.xlsx"
     book.save(path)
     body = preset_rule_body("UAES", "U04")
-    agent = UaesMaterialsAgent(AuditInput(audit_id="materials", file_url=str(path)), RuleInput.of(body, rule_id="u04"))
+    agent = UaesMaterials(AuditInput(audit_id="materials", file_url=str(path)), RuleInput.of(body, rule_id="u04"))
     return agent.check([name for name, _ in agent.declared_rules()].index(rule))
 
 

@@ -4,11 +4,11 @@ RESOURCE = {
     "customer": "UAES",
     "preset_key": "U08",
     "carriers": {
-        ".docx": "audit.checker_lib.uaes.v1.control_plan_r4:UaesControlPlanRevision4",
-        ".pdf": "audit.checker_lib.uaes.v1.control_plan_r4:UaesControlPlanRevision4",
-        ".xls": "audit.checker_lib.uaes.v1.control_plan_r4:UaesControlPlanRevision4",
-        ".xlsm": "audit.checker_lib.uaes.v1.control_plan_r4:UaesControlPlanRevision4",
-        ".xlsx": "audit.checker_lib.uaes.v1.control_plan_r4:UaesControlPlanRevision4",
+        ".docx": "audit.checker_lib.uaes.control_plan:UaesControlPlan",
+        ".pdf": "audit.checker_lib.uaes.control_plan:UaesControlPlan",
+        ".xls": "audit.checker_lib.uaes.control_plan:UaesControlPlan",
+        ".xlsm": "audit.checker_lib.uaes.control_plan:UaesControlPlan",
+        ".xlsx": "audit.checker_lib.uaes.control_plan:UaesControlPlan",
     },
     "methods": {
         "CP:1": "rule_1",

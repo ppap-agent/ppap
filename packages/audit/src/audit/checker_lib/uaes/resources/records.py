@@ -7,41 +7,10 @@ words and labelled values, and a PDF is read page by page.
 
 from types import SimpleNamespace
 
-from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
-
-from . import PER_PAGE, STITCHED, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
+from . import PER_PAGE, STITCHED
 
 NO_TABLE = ((), (), ())
 
-# 样品阶段履历 (U11): the 工程更改一览表 of F01RD0YA40 sits on "Sheet1" and is found by its header row.
-ENGINEERING_HISTORY = SimpleNamespace(
-    DOCUMENT=(
-        (SheetModel(canonical_name="工程更改一览表", include_keywords=("工程更改",)),),
-        (
-            SectionModel(
-                canonical_name="工程更改区",
-                sheet_name="工程更改一览表",
-                header_anchors=("项目", "零件号", "变更内容", "变更原因", "时间"),
-                header_hit=3,
-                header_search_max_row=WHOLE_SHEET_ROWS,
-                header_search_max_col=WHOLE_SHEET_COLS,
-                row_anchors=("零件号",),
-                row_stop_on_first_blank=False,
-                row_max_blank_streak=WHOLE_SHEET_ROWS,
-            ),
-        ),
-        (
-            # F01RD0YA40: 项目 | 件号 | 变更内容简述 | 初始版本图纸时间 | 变更版本图纸时间 | 更改原因.
-            # The other spellings are the business aliases the clause allows (意思相近).
-            ColumnModel(canonical_name="项目", section_name="工程更改区", aliases=("项目", "项目名称", "项目代号")),
-            ColumnModel(canonical_name="零件号", section_name="工程更改区", aliases=("零件号", "件号", "物料编号", "零件编号")),
-            ColumnModel(canonical_name="变更内容", section_name="工程更改区", aliases=("变更内容简述", "变更内容", "更改内容")),
-            ColumnModel(canonical_name="变更原因", section_name="工程更改区", aliases=("变更原因", "更改原因")),
-            ColumnModel(canonical_name="时间", section_name="工程更改区", aliases=("时间", "初始版本图纸时间", "变更版本图纸时间", "变更日期", "更改日期", "日期")),
-        ),
-    ),
-    PDF_SPECS=(STITCHED, PER_PAGE),
-)
 HISTORY_TITLE = "工程更改一览表"
 
 # 零件追溯检查单 (U18): sheet 零件追溯清单 titled "Supplier Component Traceability\n供应商零件追溯",

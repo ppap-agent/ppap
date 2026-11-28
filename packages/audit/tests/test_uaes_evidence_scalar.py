@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 
 from audit.checker_lib.uaes.native import UaesSourceAgent
-from audit.checker_lib.uaes.v1.reader import Reader
+from audit.checker_lib.uaes.reader import Reader
 
 
 def test_structured_witness_retains_zero_and_false():

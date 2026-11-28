@@ -2,11 +2,11 @@ RESOURCE = {
     "customer": "UAES",
     "preset_key": "U03",
     "carriers": {
-        ".pdf": "audit.checker_lib.uaes.v1.lab_qualification_r4:UaesLabQualificationAgentR4",
-        ".xls": "audit.checker_lib.uaes.v1.lab_qualification_r4:UaesLabQualificationAgentR4",
-        ".xlsm": "audit.checker_lib.uaes.v1.lab_qualification_r4:UaesLabQualificationAgentR4",
-        ".xlsx": "audit.checker_lib.uaes.v1.lab_qualification_r4:UaesLabQualificationAgentR4",
-        ".docx": "audit.checker_lib.uaes.v1.lab_qualification_r4:UaesLabQualificationDocxAgentR4",
+        ".pdf": "audit.checker_lib.uaes.lab_qualification:UaesLabQualification",
+        ".xls": "audit.checker_lib.uaes.lab_qualification:UaesLabQualification",
+        ".xlsm": "audit.checker_lib.uaes.lab_qualification:UaesLabQualification",
+        ".xlsx": "audit.checker_lib.uaes.lab_qualification:UaesLabQualification",
+        ".docx": "audit.checker_lib.uaes.lab_qualification:UaesLabQualificationDocx",
     },
     "methods": {"LAB:1": "lab_1"},
 }

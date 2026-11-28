@@ -2,7 +2,7 @@
 
 import fitz
 import pytest
-from audit.checker_lib.uaes.materials import UaesMaterialsAgent
+from audit.checker_lib.uaes.materials import UaesMaterials
 from audit.contracts import AuditInput, RuleInput
 from audit.presets import preset_rule_body
 
@@ -19,9 +19,9 @@ def test_the_drawing_number_comes_from_the_title_block_image(tmp_path, monkeypat
         asked.append(subject)
         return {"drawing_number": number, "designation": "机加工壳体", "version": "01"}
 
-    monkeypatch.setattr(UaesMaterialsAgent, "transcribe", transcribe)
+    monkeypatch.setattr(UaesMaterials, "transcribe", transcribe)
     body = preset_rule_body("UAES", "U04")
-    agent = UaesMaterialsAgent(AuditInput(audit_id="list", file_url=str(path)), RuleInput.of(body, rule_id="u04"))
+    agent = UaesMaterials(AuditInput(audit_id="list", file_url=str(path)), RuleInput.of(body, rule_id="u04"))
     drawing = AuditInput(audit_id="drawing", file_url=str(path))
     assert agent.drawing_shows(None, drawing, part) is expected
     assert agent.drawing_shows(None, drawing, part) is expected

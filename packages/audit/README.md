@@ -48,7 +48,7 @@ def create_audit(audit_file, rule, group_context=None):
 RESOURCE = {
     "customer": "UAES",
     "preset_key": "U08",
-    "carriers": {".xlsx": "audit.checker_lib.uaes.v1.control_plan:UaesControlPlanRevision3", ...},
+    "carriers": {".xlsx": "audit.checker_lib.uaes.control_plan:UaesControlPlanRevision3", ...},
     "methods": {"CP:1": "rule_1", "CP:2": "rule_2", ...},
 }
 ```
@@ -64,18 +64,19 @@ RESOURCE = {
 
 ## 共享库里的类
 
-- 读取类继承本公司已有的读取类（如 `UaesControlPlanAgent`），或通用的 `audit.checker_lib.excel_agent.ExcelAgent`。
+- 每种文件类型一个模块、一个类（如 `uaes/control_plan.py` 的 `UaesControlPlan`），直接继承本公司的共享读取类（如 `UaesExcelAgent`）或通用的 `audit.checker_lib.excel_agent.ExcelAgent`。文件类型之间不互相继承，同一类型内也不分层继承。
 - 每条条款一个方法，用 `audit.checker_lib.excel_agent.rule` 装饰器声明在类上（`@rule("简述")`）。运行时按 `methods` 里的方法名在类的声明里找；没声明的方法不会被执行。
 - 写成普通的模块和类：不用 `type(...)` 现场造类，不用 `globals().update` 注入名字，需要什么就 import 什么。
-- 规则版本换了（条款编号变了），新建版本子包，如 `checker_lib/uaes/v1/`。新类继承旧版读取类，只加新条款的方法。旧版的类和方法不动：旧语料的人工真值仍用存档的旧叶子（如 `assets/uaes/rulebook/v0.0/m1/checkers`）跑当前的共享库。
-- 几个读取类共用的代码放进同一子包的一个模块（如 `uaes/v1/reader.py`），不在每个模块里各抄一份。
+- 共享库只留已安装叶子正在用的实现。规则换了就在这个类里直接改：被替换的方法连同只测它们的测试一起删除，不留旧版本的类供旧叶子或旧真值使用；旧版本看 Git 历史。
+- 模块名、类名、方法名和注释里不写版本号或修订号（`v1`、`R4`、`Revision4`、`_r4` 之类）。名字说的是文件类型和它检查什么，不是它属于哪一版。
+- 几个文件类型共用的代码放进本公司目录下的一个模块（如 `uaes/reader.py`、`uaes/records.py`），不在每个模块里各抄一份。别的模块需要的名字直接 import，不经由“模块对象.名字”或类属性转手读取。
 - 判「通过」之前，每做一次真正的比较就调用一次 `ctx.record_execution()`（规则上下文记下证据单元格、完成一段扫描或一次检索时会自动计数，只在 Python 里比较的要自己登记）。线上审核会把零核对的「通过」改判为技术错误（`agent.mapping.unproven_pass`）。
 - 读图、转写等模型请求一个一个发，不用线程池并发。线上执行环境的模型网关一次只处理一个请求，排队时间也算进单个请求的时限，并发发出的请求会在队尾超时。
 
 ## 候选与转正
 
 - 候选叶子放在 `assets/<客户>/rulebook/<版本>/candidates/m<修订>/<公司>/<叶子>/`，和正式叶子同形：同样三份文件，同样的 `checker.py`。
-- 候选的判定代码写进共享库，写成新的模块或新的类，不改正式叶子正在用的类和方法。候选的 `resources.py` 指向这些新类。
+- 候选的判定代码写进共享库时放在单独的模块里，不改正式叶子正在用的类和方法；候选的 `resources.py` 指向它。转正时把它并回该文件类型唯一的模块和类，候选模块随之删除。
 - 转正（切换审核）按 [docs/rules.md](../../docs/rules.md) 第 8 步。
 
 ## 测试

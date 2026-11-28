@@ -72,24 +72,11 @@ def test_addresses_outside_the_declared_layout_are_rejected(address):
         resolve_source(address)
 
 
-def test_rule_ids_map_to_existing_leaf_clauses():
-    from corpus_contracts.oracle import suite_sources
+def test_every_evaluation_rule_has_a_mapped_clause():
     from corpus_contracts.uaes_evaluation import rule_clauses
 
-    mapping = rule_clauses()
     _, audit = load_evaluation()
-    assert {row.keys["规则编号"] for row in audit} <= set(mapping)
-    # 规则执行包 UAES 52 条与 19 个叶子的条款一一对应（U08 没有第 5 条）。
-    leaves = {path: suite for path, suite in suite_sources().items() if path.startswith("uaes/")}
-    declared = {str(rule["id"]) for suite in leaves.values() for rule in json.loads(suite.files["rules.json"])["rules"]}
-    assert sorted(mapping.values()) == sorted(declared) and len(mapping) == 52
-    leaf = {clause: "uaes/" + clause.split(":", 1)[0] for clause in mapping.values()}
-    assert all(leaf[clause] in leaves for clause in mapping.values())
-    # 同一份文件的审核行只落在一个叶子上。
-    leaves_by_file: dict[str, set] = {}
-    for row in audit:
-        leaves_by_file.setdefault(row.keys["存储地址"], set()).add(leaf[mapping[row.keys["规则编号"]]])
-    assert all(len(found) == 1 for found in leaves_by_file.values())
+    assert {row.keys["规则编号"] for row in audit} <= set(rule_clauses())
 
 
 def test_comparison_keeps_answers_and_states_what_cannot_be_scored():

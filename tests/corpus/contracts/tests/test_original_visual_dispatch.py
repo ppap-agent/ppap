@@ -5,14 +5,14 @@ from unittest.mock import Mock
 
 from audit.checker_lib.visual_facts import read_original_visual_facts
 from audit.contracts import AuditInput
-from corpus_contracts.oracle import original
+from corpus_contracts.oracle import REPO_ROOT
 
 
 def test_real_ole_xls_dispatch_is_not_pdf_only(monkeypatch):
     monkeypatch.setenv("PPAP_MODEL_VISION_MODEL", "controlled-visual")
     monkeypatch.setenv("PPAP_MODEL_VISION_API_KEY", "controlled-key")
     monkeypatch.setenv("PPAP_MODEL_VISION_BASE_URL", "https://controlled.invalid/v1")
-    path = original("过程流程图.xls")
+    path = REPO_ROOT / "assets/uaes/samples/F01R10DP4Z_名称待确认/测试文件/08 过程流程图/过程流程图.xls"
     assert path.read_bytes().startswith(bytes.fromhex("d0cf11e0a1b11ae1"))
     calls = []
 

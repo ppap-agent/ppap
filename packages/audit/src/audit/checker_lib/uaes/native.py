@@ -417,20 +417,6 @@ class NativeFacts:
         return ""
 
 
-def any_row(rows, predicate) -> bool:
-    """A row that proves the fact decides it; unknown rows only matter when none does."""
-    unknown = None
-    for row in rows:
-        try:
-            if predicate(row):
-                return True
-        except UnknownFact as exc:
-            unknown = unknown or exc
-    if unknown is not None:
-        raise unknown
-    return False
-
-
 # Identities a cross-file clause can name, with the labels that state them.
 # A part number carries digits; a label beside it does not.
 class NativeRow(Mapping[str, Any]):

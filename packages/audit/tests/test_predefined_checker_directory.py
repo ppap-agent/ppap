@@ -12,8 +12,6 @@ from audit.presets import customer_presets
 from audit.standard_suites import _CHECKERS_ROOT, customer_directory, customer_name, load_predefined_checkers, predefined_directory_suites, predefined_sources
 
 ROOT = Path(__file__).resolve().parents[3]
-# The UAES v0.0 m1 leaves the old human truths were judged under; they still run the current shared library.
-ARCHIVED = ROOT / "assets/uaes/rulebook/v0.0/m1/checkers"
 LEAF = ("checker.py", "rules.json", "resources.py")
 CHECKER = "def create_audit(audit_file, rule, group_context=None):\n    return None\n"
 RULES = {"rules": [{"id": "C1", "rule_to_check": "clause"}], "checker_binding": {"C1": "checker:create_audit"}}
@@ -92,19 +90,14 @@ def test_li_and_nio_carriers_read_their_suffix_and_the_leaf_document_type(leaf_r
     assert checked
 
 
-@pytest.mark.parametrize("root", [_CHECKERS_ROOT, ARCHIVED], ids=["installed", "v0.0-m1"])
-def test_uaes_carriers_declare_the_formats_their_leaves_hand_them(leaf_resource, root):
+def test_uaes_carriers_declare_the_formats_their_leaves_hand_them(leaf_resource):
     carried: dict[type, set[str]] = {}
-    for suite in load_predefined_checkers(root):
+    for suite in predefined_directory_suites():
         if suite.source_path.startswith("uaes/"):
-            for suffix, path in leaf_resource(suite.source_path, root)["carriers"].items():
+            for suffix, path in leaf_resource(suite.source_path)["carriers"].items():
                 module, name = path.split(":", 1)
                 carried.setdefault(getattr(importlib.import_module(module), name), set()).add(suffix)
     assert all(carried[cls] >= cls.SUPPORTED_EXTENSIONS for cls in carried), "a declared format no leaf hands over"
-    if root == ARCHIVED:
-        unread = {(cls.__name__, suffix) for cls, suffixes in carried.items() for suffix in suffixes - cls.SUPPORTED_EXTENSIONS}
-        # The MSA and control plan leaves hand over a DOCX their table readers do not read: UNABLE (below).
-        assert unread == {("UaesMsaAgent", ".docx"), ("UaesControlPlanAgent", ".docx")}
 
 
 def _bare_docx(tmp_path, monkeypatch) -> Path:
@@ -142,23 +135,6 @@ def test_installed_uaes_docx_never_passes_without_a_model(tmp_path, leaf_resourc
         assert "PASS" not in {item.status for item in results.values()}, (suite.source_path, {clause: (item.status, item.suggestions) for clause, item in results.items()})
         checked += 1
     assert checked
-
-
-@pytest.mark.parametrize("entry", ["U02", "U03", "U05", "U08", "U09", "U10", "U11", "U14", "U15", "U17", "U18"])
-def test_uaes_docx_is_decided_or_unable_without_a_model(tmp_path, leaf_resource, monkeypatch, entry):
-    from audit.checker_lib.agents import AgentAudit
-    from audit.contracts import AuditInput, RuleInput
-
-    resource = leaf_resource(f"uaes/{entry}", ARCHIVED)
-    assert ".docx" in resource["carriers"]
-    path = _bare_docx(tmp_path, monkeypatch)
-    rule = RuleInput.of(json.loads((ARCHIVED / "uaes" / entry / "rules.json").read_text(encoding="utf-8")), rule_id=entry)
-    audit = AgentAudit(AuditInput(audit_id=entry, file_url=str(path)), rule, None, resource=resource)
-    results = {clause: audit.evaluate(clause) for clause in resource["methods"]}
-    assert {item.status for item in results.values()} <= {"NG", "UNABLE"}, {clause: (item.status, item.suggestions) for clause, item in results.items()}
-    if entry in {"U05", "U08"}:
-        assert {item.status for item in results.values()} == {"UNABLE"}
-        assert {item.suggestions for item in results.values()} == {"检查程序不能按本条款读取DOCX格式的原件，需人工复核。"}
 
 
 def test_scan_uses_the_filesystem_not_the_customer_registry(tmp_path, monkeypatch):
@@ -367,23 +343,3 @@ def test_wheel_and_container_context_keep_the_same_leaf_bytes(tmp_path):
                 for path in (_CHECKERS_ROOT / source.path).glob("*.py"):
                     archived = "audit/checkers/" + path.relative_to(_CHECKERS_ROOT).as_posix()
                     assert package.read(archived) == path.read_bytes()
-
-
-def test_u13_accepts_image_formats_only(tmp_path, leaf_resource):
-    # v0.0 U13:1 "提交文件为图片格式": a PDF is not an image format, so no implementation reads it.
-    import io
-
-    from audit.checker_lib.agents import AgentAudit
-    from audit.contracts import AuditInput, RuleInput
-    from PIL import Image
-
-    resource = leaf_resource("uaes/U13", ARCHIVED)
-    rule = RuleInput.of(json.loads((ARCHIVED / "uaes/U13/rules.json").read_text(encoding="utf-8")), rule_id="u13")
-    stream = io.BytesIO()
-    Image.new("RGB", (2, 2), "white").save(stream, format="PNG")
-    statuses = {}
-    for suffix in (".png", ".pdf"):
-        path = tmp_path / f"photo{suffix}"
-        path.write_bytes(stream.getvalue())
-        statuses[suffix] = AgentAudit(AuditInput(audit_id=suffix, file_url=str(path)), rule, None, resource=resource).evaluate("U13:1").status
-    assert statuses == {".png": "PASS", ".pdf": "UNABLE"}

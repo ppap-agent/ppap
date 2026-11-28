@@ -2,11 +2,11 @@ RESOURCE = {
     "customer": "UAES",
     "preset_key": "U02",
     "carriers": {
-        ".pdf": "audit.checker_lib.uaes.v1.measurement_comparison:UaesMeasurementComparisonAgentR3",
-        ".xls": "audit.checker_lib.uaes.v1.measurement_comparison:UaesMeasurementComparisonAgentR3",
-        ".xlsm": "audit.checker_lib.uaes.v1.measurement_comparison:UaesMeasurementComparisonAgentR3",
-        ".xlsx": "audit.checker_lib.uaes.v1.measurement_comparison:UaesMeasurementComparisonAgentR3",
-        ".docx": "audit.checker_lib.uaes.v1.measurement_comparison:UaesMeasurementComparisonDocxAgentR3",
+        ".pdf": "audit.checker_lib.uaes.measurement_comparison:UaesMeasurementComparison",
+        ".xls": "audit.checker_lib.uaes.measurement_comparison:UaesMeasurementComparison",
+        ".xlsm": "audit.checker_lib.uaes.measurement_comparison:UaesMeasurementComparison",
+        ".xlsx": "audit.checker_lib.uaes.measurement_comparison:UaesMeasurementComparison",
+        ".docx": "audit.checker_lib.uaes.measurement_comparison:UaesMeasurementComparisonDocx",
     },
     "methods": {"MCMP:1": "mcmp_1"},
 }
