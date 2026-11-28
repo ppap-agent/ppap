@@ -64,7 +64,7 @@ uv run --no-sync pytest tests/integration/product
 `assets/corpus/` 保存原件、组合、人工真值和对应的规则含义：
 
 - 原件放在各公司目录 `assets/<公司>/samples/…`（`uaes`、`li`、`nio`），保留原测试分组，用提交时的文件名；每家客户的语料各占一组表，数据集名就是公司目录名，也是表名前缀。每家公司下另有 `rules`（客户规则原文）、`templates`（空白模板）和必要时的 `history`；UAES 的预检规则在 `uaes/prechecks`。
-- 三家客户（`li`、`nio`、`uaes`）的材料分开存放，不混在一张表里；每家一组三个文件，表内只能出现本家数据集。
+- 三家客户（`li`、`nio`、`uaes`）的材料分开存放，不混在一张表里；每家一组三个文件，表内只能出现本家数据集。表驱动的运行只跑 `li` 和 `nio`；`uaes` 的三张表是对着 v0.0 条款判的，只作参考数据保留，不运行（见 [assets/uaes/AGENTS.md](../assets/uaes/AGENTS.md)）。
 - `<客户>-cases.csv`：一次提交包含的文件。列为数据集、组合ID、文件ID、原件、提交文件名、角色、Suite版本、Checker组、Binding。Suite版本是检查程序目录路径，例如 `li/L08` 或 `uaes/U05`；必须恰好对应一个 Suite 来源，没有 latest 或回退。Checker组是 Suite key，Binding 是显式条款 ID 集合。原 PDF、Excel、DOCX 使用同一来源的 Suite；完整内容摘要在构建执行快照时计算，仍写入不可变 Suite revision、程序和输入身份。缺失、歧义、组别或 Binding 不一致在加载完整表时失败。表驱动 runner 调用正式 guest 的 `run_audit` 函数，进程/授权/Worker 路径由 Runtime 集成测试覆盖。
 - `<客户>-oracle.csv`：人工结论。列为数据集、组合ID、文件ID、条款ID、人工真值、条款说明、人工判定依据、判定人、判定日期、已知差距。
 
@@ -74,7 +74,7 @@ uv run --no-sync pytest tests/integration/product
 
 `UAES 评测集.xlsx` 是 V3.33 产品资料包随附的 UAES 评测集（预检 58 行、审核 186 行，双层表头）。它是另一位评审给的参考判断，不是真值：真值以 `uaes-oracle.csv` 为准，二者冲突的裁决与订正理由记在 [`评测集订正.md`](../assets/corpus/评测集订正.md)。[`uaes_evaluation`](corpus/contracts/src/corpus_contracts/uaes_evaluation.py) 只读载入：工作簿按摘要固定版本，标准答案原样返回；存储地址的旧前缀 `../02_受审文件/` 按声明映射到 `uaes/samples/<零件>/测试文件/…`，缺陷样本在 `uaes/samples/<零件>/缺陷样本(-test-)/…`，不复制受审文件。
 
-评测集用来分析样本运行结果与另一份人工判断的差异，自己不提交批次、不调用模型、不录回放，也不是必须通过的测试。审核明细的规则编号是资料包规则执行包的 rule_id，[`uaes-evaluation-rules.csv`](corpus/uaes-evaluation-rules.csv) 记录它与叶子条款号的对应（按文件类型与条款序，U08 没有第 5 条），只含编号不含规则原文。
+评测集用来分析样本运行结果与另一份人工判断的差异，自己不提交批次、不调用模型、不录回放，也不是必须通过的测试。审核明细的规则编号是资料包规则执行包的 rule_id，[`uaes-evaluation-rules.csv`](corpus/uaes-evaluation-rules.csv) 记录它与 v0.0 条款号的对应（按文件类型与条款序，U08 没有第 5 条），只含编号不含规则原文。已安装叶子用的是 v1.0 条款号，所以审核明细目前逐行记为“无法比较”，预检部分照常比对；是否改按 v1.0 条款对应尚未决定。
 
 样本运行 [`test_samples.py`](corpus/test_samples.py)（[`uaes_samples`](corpus/contracts/src/corpus_contracts/uaes_samples.py)）把每个零件目录 `uaes/samples/<零件>/测试文件` 按产品路径整批提交一次：文件检查、上传识别、预检（含内容级）、已匹配文件全部审核，`比对文件/` 一并提交为比对件。每份缺陷样本单独成批，沿用正常批次并换掉它对应的正常件（缺陷样本是文件夹时换掉同类目的全部正常件）。它只确认整批跑通，设置 `PPAP_CORPUS_REPORT_DIR` 时把每份文件的预检结果和全部条款结论写进报告。差异分析逐行比对，样本运行没有产出的行记为无法比较，`待裁决` 与自由文字列同样不判分，问题等级按 致命=A、主要=B、次要=C 比对条款默认严重程度：
 
@@ -86,7 +86,7 @@ uv run --no-sync python -m corpus_contracts.uaes_evaluation .log/samples-report
 本机直接跑样本、候选检查程序或回放读取时，先用 [`in-app-image.sh`](corpus/in-app-image.sh) 放进本地 `ppap-app` 镜像里跑：和线上 Worker 同一个 LibreOffice 与转换沙箱（Excel 原件渲染、EMF 和旧格式转换在 macOS 宿主上会失败），当前代码只读挂载，平台模型取根目录 `.env` 的 `PPAP_MODEL_TEXT_*`、`PPAP_MODEL_VISION_*`，推理强度取 `deploy/tke/current.yaml`（与线上一致）。镜像依赖要与当前 `uv.lock` 一致，不一致时先重建镜像。
 
 ```sh
-tests/corpus/in-app-image.sh -m corpus_contracts.candidate_run assets/uaes/rulebook/v1.0/candidates/m4/uaes/U18 --part F01R204778_水管内接头 --json
+tests/corpus/in-app-image.sh -m corpus_contracts.candidate_run <候选叶子目录> --part F01R204778_水管内接头 --json
 ```
 
 回放按完整请求摘要在本测试的记录里查找，没有时再用其他测试为同一请求录下的回答，所以同一份样本被多个测试读取时只问一次模型。

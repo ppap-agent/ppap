@@ -2,11 +2,11 @@ RESOURCE = {
     "customer": "UAES",
     "preset_key": "U10",
     "carriers": {
-        ".docx": "audit.checker_lib.uaes.v1.material_spec:UaesControlledDocumentAgentR3",
-        ".pdf": "audit.checker_lib.uaes.v1.material_spec:UaesControlledDocumentAgentR3",
-        ".xls": "audit.checker_lib.uaes.v1.material_spec:UaesControlledDocumentAgentR3",
-        ".xlsm": "audit.checker_lib.uaes.v1.material_spec:UaesControlledDocumentAgentR3",
-        ".xlsx": "audit.checker_lib.uaes.v1.material_spec:UaesControlledDocumentAgentR3",
+        ".docx": "audit.checker_lib.uaes.material_spec:UaesMaterialSpec",
+        ".pdf": "audit.checker_lib.uaes.material_spec:UaesMaterialSpec",
+        ".xls": "audit.checker_lib.uaes.material_spec:UaesMaterialSpec",
+        ".xlsm": "audit.checker_lib.uaes.material_spec:UaesMaterialSpec",
+        ".xlsx": "audit.checker_lib.uaes.material_spec:UaesMaterialSpec",
     },
     "methods": {"MSPEC:1": "mspec_1"},
 }

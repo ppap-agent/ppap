@@ -67,7 +67,6 @@ PDF_CPK, PDF_PPK = "CPK=", "PpK="
 SAMPLE_ROW = "sample"
 # A No.k subgroup column of the readings grid.
 SUBGROUP = r"No\.\d+"
-DIRECTORY_PART = ("零件号码",)
 
 
 # The PGQP1 "2.Special Process关键工序" list (No. | Process/工艺 | Description/描述), read with the

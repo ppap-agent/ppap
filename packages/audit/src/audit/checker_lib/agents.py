@@ -31,6 +31,8 @@ class AgentAudit:
         self.audit_file, self.rule, self.group_context, self.resource = audit_file, rule, group_context, resource
         rows = getattr(rule, "rules", ()) or ()
         self.checks = [_Clause(self, str(row.get("id") if isinstance(row, dict) else row.id)) for row in rows]
+        # A result is filed under its clause's own category, never under the name of the class that checked it.
+        self._categories = {str(row.get("id") if isinstance(row, dict) else row.id): str((row.get("category") if isinstance(row, dict) else getattr(row, "category", "")) or "") for row in rows}
         self._agent: Any = None
         self._failure: BaseException | None = None
 
@@ -73,7 +75,7 @@ class AgentAudit:
         item = source_check(index) if callable(source_check) else direct(index + 1) if callable(direct) else agent.check(index)
         if item is None:
             raise ValueError("checker_missing_result")
-        return AuditResultItem.model_validate(item.model_dump()).model_copy(update={"clause_id": clause_id})
+        return AuditResultItem.model_validate(item.model_dump()).model_copy(update={"clause_id": clause_id, "classification": self._categories.get(clause_id) or "规则审核"})
 
     def close(self) -> None:
         close = getattr(self._agent, "close", None)
