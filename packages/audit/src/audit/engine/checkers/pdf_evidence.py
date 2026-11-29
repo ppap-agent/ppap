@@ -143,3 +143,17 @@ def evidence_from_conversion(artifact: ConversionArtifact, *, file_version_id: s
         sources=tuple(sources),
         diagnostics=tuple(diagnostics),
     )
+
+
+def conversion_limitation(artifact: object, file_version_id: str) -> tuple[bool, str]:
+    from documents.contracts import ConversionArtifact
+
+    if not isinstance(artifact, ConversionArtifact):
+        return False, ""
+    if conversion_blocks_pass(artifact):
+        note = "预算用尽，不能判为通过。" if budget_exhausted(artifact) else "原件定位或转换未完成，不能判为通过"
+        return True, note
+    evidence = evidence_from_conversion(artifact, file_version_id=file_version_id)
+    if any(item.severity == "error" for item in evidence.diagnostics):
+        return True, "原件定位或转换未完成，不能判为通过"
+    return False, ""

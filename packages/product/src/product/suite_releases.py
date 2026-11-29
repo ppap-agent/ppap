@@ -8,6 +8,8 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from audit.standard_suites import declared_clause_entrypoints
+
 from product.suites import ResolvedSuite, is_unimplemented_suite
 
 
@@ -75,7 +77,15 @@ def leaf_capability(files: Mapping[str, bytes]) -> dict[str, Any]:
     binding = rules.get("checker_binding")
     known = set(clause_ids)
     bound = sum(1 for clause_id in binding if isinstance(clause_id, str) and clause_id in known) if isinstance(binding, dict) else 0
-    return {"clause_count": len(clause_ids), "bound_clause_count": bound, "evidence_reader_clause_ids": _declared_reader_clause_ids(files.get("resources.py", b""))}
+    if "resources.py" in files:
+        readers = _declared_reader_clause_ids(files["resources.py"])
+    else:
+        try:
+            declared = declared_clause_entrypoints(ast.parse(files.get("checker.py", b"")))
+        except (SyntaxError, ValueError, UnicodeDecodeError):
+            declared = {}
+        readers = [clause for clause in clause_ids if isinstance(binding, dict) and clause in declared and binding.get(clause) == declared[clause]]
+    return {"clause_count": len(clause_ids), "bound_clause_count": bound, "evidence_reader_clause_ids": readers}
 
 
 def _declared_reader_clause_ids(source: bytes) -> list[str]:

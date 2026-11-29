@@ -1,0 +1,221 @@
+"""Read source-addressed facts from tables, Word paragraphs and PDF text blocks."""
+
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any
+
+from documents.contracts import FileRef
+from documents.conversion import convert_pdf_to_excel_auto
+from documents.excel import load_excel_workbook
+from documents.files.text_rows import has_word_headers_or_media
+from documents.pdf import PdfSpec
+from openpyxl.utils.cell import coordinate_to_tuple
+
+from audit.checker_lib.source_facts import UnknownFact
+from audit.clauses import UnreadableOriginal
+from audit.contracts import AuditEvidence, EvidenceSource
+from audit.document_tools import Original, col_number, ref
+from audit.engine.checkers.pdf_evidence import conversion_limitation, evidence_from_conversion
+from audit.engine.rule_engine import Sheet
+from audit.engine.runtime import get_runtime
+from audit.evidence import cell_locator
+from audit.tools.compare import compact
+
+
+class FormInputError(OSError):
+    """The original could not be opened by its table or PDF text reader."""
+
+
+@contextmanager
+def table_view(doc: Original, layout: PdfSpec) -> Iterator[tuple[Any, AuditEvidence | None, str]]:
+    """Open the native workbook or prepared PDF tables. Release only workbooks owned by this call."""
+    suffix = doc.path.suffix.lower()
+    runtime = get_runtime()
+    file = FileRef(location=str(doc.path))
+    book: Any = None
+    conversion = None
+    gap = ""
+    own_book = suffix == ".pdf" or runtime is None
+    try:
+        if suffix == ".pdf":
+            artifact = runtime.convert_pdf_to_excel(file, spec=layout, doc_type=None) if runtime else convert_pdf_to_excel_auto(file, spec=layout, doc_type=None)
+            if artifact.success and artifact.xlsx_path:
+                book = load_excel_workbook(artifact.xlsx_path)
+                conversion = evidence_from_conversion(artifact, file_version_id=doc.file_version_id)
+                _, gap = conversion_limitation(artifact, doc.file_version_id)
+        else:
+            book = runtime.load_workbook_auto(file) if runtime else load_excel_workbook(str(doc.path))
+    except Exception as exc:
+        raise FormInputError("cannot_read_original") from exc
+    try:
+        yield book, conversion, gap
+    finally:
+        if own_book and book is not None:
+            book.close()
+
+
+def blank(value: object) -> bool:
+    return value is None or isinstance(value, str) and not value.strip()
+
+
+def located_text(data: dict[str, Any], cell_location: Callable[..., dict] | None = None) -> Iterator[tuple[str, dict]]:
+    """Yield each known nonblank anchor, paragraph and page block with its original location."""
+    if cell_location is None:
+
+        def cell_location(table, row, column, fact):
+            return cell_locator(data["source"]["format"], table["id"], row, column).model_dump(mode="json")
+
+    for table in data.get("tables", []):
+        seen = set()
+        for address, fact in table["cells"].items():
+            anchor = fact.get("anchor", address)
+            if anchor in seen or fact.get("state") != "known" or blank(fact.get("value")):
+                continue
+            seen.add(anchor)
+            match = re.fullmatch(r"([A-Z]+)(\d+)", address)
+            if match:
+                yield str(fact["value"]), cell_location(table, int(match[2]), col_number(match[1]), fact)
+    for paragraph in data.get("paragraphs", []):
+        if paragraph.get("text", "").strip():
+            yield paragraph["text"], {"kind": "docx_paragraph", "paragraph": int(paragraph["location"].split(":")[1])}
+    for page in data.get("pages", []):
+        for index, block in enumerate(page.get("blocks", []), 1):
+            if block.get("text", "").strip():
+                yield block["text"], {"kind": "pdf_block", "page": page["page"], "block": index}
+
+
+def has_unread_content(data: dict[str, Any], *, unread_visual: bool) -> bool:
+    """True when graphics, unobserved pages or indeterminate cells can still contain a fact."""
+    return (
+        unread_visual
+        or any(table.get("visual_evidence") or any(item.get("state") != "known" for item in table["cells"].values()) for table in data.get("tables", []))
+        or any(page.get("image_count", 0) or page.get("state") not in {None, "known"} for page in data.get("pages", []))
+    )
+
+
+@dataclass
+class FormText:
+    """Searchable native text and the limits of an absence claim on the original."""
+
+    entries: list[tuple[str, dict]]
+    unread: bool
+    search_areas: list[tuple[dict, str]]
+
+    def rows_by_part(self) -> dict[tuple[str, str | int], dict[tuple[int, int], list[tuple[str, dict]]]]:
+        """Group fields by their sheet, table, body or page, then by source row and line."""
+        groups: dict[tuple[str, str | int], dict[tuple[int, int], list[tuple[str, dict]]]] = {}
+        for value, loc in self.entries:
+            kind = loc["kind"]
+            if kind not in {"xlsx_cell", "xls_cell", "pdf_block", "docx_cell", "docx_paragraph"}:
+                continue
+            if kind in {"xlsx_cell", "xls_cell"}:
+                group, row = ("sheet", loc["sheet"]), coordinate_to_tuple(loc["cell"])[0]
+            elif kind == "docx_cell":
+                group, row = ("table", loc["table"]), loc["row"]
+            elif kind == "docx_paragraph":
+                group, row = ("body", 0), loc["paragraph"]
+            else:
+                group, row = ("page", loc["page"]), loc["block"]
+            for n, line in enumerate(value.splitlines() or [value]):
+                if line.strip():
+                    groups.setdefault(group, {}).setdefault((row, n), []).append((line, loc))
+        return groups
+
+    def field_values(self, aliases: tuple[str, ...], witness: Callable[[dict, str], None]) -> list[str]:
+        """Read named fields inline or in the immediately adjacent table cell. Cite the label and value."""
+        wanted = {compact(name) for name in aliases}
+        values = []
+        for rows in self.rows_by_part().values():
+            for entries in rows.values():
+                for index, (text, loc) in enumerate(entries):
+                    parts = re.split(r"[:：]", text, maxsplit=1)
+                    if compact(parts[0]) not in wanted:
+                        continue
+                    witness(loc, text)
+                    value = parts[1].strip() if len(parts) == 2 else ""
+                    if value:
+                        values.append(value)
+                        continue
+                    if index + 1 < len(entries):
+                        neighbor, other = entries[index + 1]
+                        if loc["kind"] == "docx_cell":
+                            adjacent = other["column"] == loc["column"] + 1
+                        elif loc["kind"] in {"xlsx_cell", "xls_cell"}:
+                            adjacent = coordinate_to_tuple(other["cell"])[1] == coordinate_to_tuple(loc["cell"])[1] + 1
+                        else:
+                            adjacent = False
+                        if adjacent:
+                            witness(other, neighbor)
+                            value = neighbor.strip()
+                    values.append(value)
+        return values
+
+    def cite_scope(self, record: Callable[[dict, str], None]) -> None:
+        for area, inspected in self.search_areas:
+            record(area, inspected)
+
+
+def read_form_text(doc: Original) -> FormText:
+    try:
+        data = doc.snapshot
+        suffix = data["source"]["format"]
+
+        # The text in a drawing or PDF page retains its page and block. A converted cell
+        # cannot make an unobserved title or signature field on that page disappear.
+        text = {"pages": data["pages"]} if suffix == ".pdf" else data
+        entries = list(located_text(text))
+        unseen = suffix == ".xls" or suffix == ".docx" and has_word_headers_or_media(doc.path)
+        unread = has_unread_content(data, unread_visual=unseen)
+        if suffix == ".pdf":
+            areas = [({"kind": "pdf_page", "page": page["page"]}, "核对该页可读取的文字") for page in data["pages"]]
+        elif suffix == ".docx":
+            areas = [({"kind": "file_version", "part": "word/document.xml"}, "核对 Word 正文及表格中的可读文字")]
+        else:
+            areas = [({"kind": "xlsx_range", "sheet": table["id"], "start": "A1", "end": ref(max(1, table["rows"]), max(1, table["cols"]))}, "核对该工作表可读取的字段") for table in data["tables"]]
+        return FormText(entries, unread, areas)
+    except Exception as exc:
+        raise UnreadableOriginal(f"无法读取{doc.path.suffix[1:].upper()}原件，未取得审核结论。", None) from exc
+
+
+def evidence_source(version: str, locator: dict, value: object, *, visual: bool = False) -> EvidenceSource:
+    """Attach the frozen file identity and the observed excerpt to a native locator."""
+    return EvidenceSource(
+        kind="visual" if visual else "structure",
+        locator=json.dumps({**locator, "file_version_id": version}, ensure_ascii=False, separators=(",", ":")),
+        excerpt=("" if value is None else str(value))[:500],
+    )
+
+
+def labelled_values(sheet: Sheet, aliases: tuple[str, ...], *, rows: int, columns: int) -> list[str]:
+    """Values written right of each label cell, or after "label:" inside the same cell, anywhere on the sheet."""
+    wanted = {compact(alias) for alias in aliases}
+    values = []
+    for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
+        raw = unicodedata.normalize("NFKC", str(cell.value()))
+        if compact(raw) in wanted:
+            found = cell.find_right(max_offset=8)
+            if found is not None:
+                values.append(str(found.value()).strip())
+            continue
+        match = re.match(r"\s*(.+?)\s*[:：]\s*(.+)", raw, re.S)
+        if match and compact(match.group(1)) in wanted:
+            values.append(match.group(2).strip())
+    return values
+
+
+def retain_source(sources: list[EvidenceSource], source: EvidenceSource) -> None:
+    """Keep distinct source locations within the budget, retaining each cited document."""
+    if source not in sources:
+        sources.append(source)
+        if len(sources) > 100:
+            versions = [json.loads(item.locator)["file_version_id"] for item in sources]
+            redundant = next((index for index, identity in enumerate(versions[:-1]) if versions.count(identity) > 1), None)
+            if redundant is None:
+                raise UnknownFact("关联原件数量超出证据预算，不能丢失一份原件位置后判为通过。")
+            sources.pop(redundant)

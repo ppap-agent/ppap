@@ -13,11 +13,7 @@ import fitz
 
 from audit.engine.checkers.pdf_field_region import DISPOSITION_FIELDS as _DISPOSITION_FIELDS
 from audit.engine.checkers.pdf_field_region import pdf_field_region
-
-
-class VisualFactsUnavailable(ValueError):
-    """The original cannot establish all requested visual facts."""
-
+from audit.tools.visual import VisualFactsUnavailable
 
 _SEAL_FIELDS = frozenset({"seal", "psw_stamp_present", "controlled_stamp"})
 _NATIVE_DISPOSITION_TOKEN = re.compile(r"认可情况[：:]?|[□☐☑☒](?:条件批准|批准|拒绝)")

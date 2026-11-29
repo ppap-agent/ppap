@@ -22,7 +22,7 @@ class ExcelAgent(_SharedExcelAgent):
             check_reference_identity(self._shared_rule_context, self._shared_rule_context.workbook, workbook)
         return workbook
 
-    def _apply_scope(self, status: str, message: str, ctx: RuleContext) -> tuple[str, str]:
-        if not type(self).CLAUSE_BOUND_CHECKS and status == "PASS" and ctx.has_unresolved(REFERENCE_IDENTITY_UNRESOLVED):
+    def _finalize_rule_result(self, *, status: str, message: str, ctx: RuleContext) -> tuple[str, str]:
+        if not type(self).CLAUSE_BOUND_CHECKS and status.upper() == "PASS" and not ctx.has_collected_ng() and ctx.has_unresolved(REFERENCE_IDENTITY_UNRESOLVED):
             return "UNABLE", REFERENCE_IDENTITY_UNRESOLVED
-        return super()._apply_scope(status, message, ctx)
+        return super()._finalize_rule_result(status=status, message=message, ctx=ctx)

@@ -463,3 +463,115 @@ def test_host_rejects_guest_fabrication_for_unavailable_sources(mutation):
         result["findings"][-1]["evidence_file_version_ids"] = ["target-1", "target-0"]
     with pytest.raises(AuditRunError, match="audit_output_(availability_mismatch|unavailable_source)"):
         _validate_output(snapshot, result, unavailable_sources=unavailable)
+
+
+def run_uaes_clause(group, suffix, data):
+    from audit.standard_suites import predefined_directory_suites
+
+    suite = next(suite for suite in predefined_directory_suites() if suite.source_path == f"uaes/{group}")
+    digest = checker_digest(suite.program_files)
+    source = FrozenInput("original", hashlib.sha256(data).hexdigest(), "target", "sample" + suffix, document_type=suite.document_type, customer="UAES")
+    target = FrozenTarget("original", suite.revision_digest, suite.suite_key, suite.revision_digest, json.loads(suite.files["rules.json"]), RuleBinding(suite.suite_key, digest, suite.entrypoints))
+    snapshot = ExecutionSnapshot("tenant", "initiator", (source,), (target,), "runtime", "library", {})
+    (finding,) = run_audit(snapshot, {"original": data}, {digest: suite.program_files})["findings"]
+    assert finding["classification"] == target.rules["rules"][0]["category"]
+    return finding
+
+
+@pytest.mark.parametrize("suffix", [".docx", ".xlsx", ".pdf"])
+@pytest.mark.parametrize(("seal", "expected"), [(True, "PASS"), (False, "NG"), (None, "UNABLE"), ("unreadable", "UNABLE")])
+def test_measurement_comparison_signatures_and_seal_on_originals(monkeypatch, suffix, seal, expected):
+    from io import BytesIO
+
+    import fitz
+    from audit.checker_lib import visual_facts
+    from audit.engine.checkers import visual_facts as pdf_visual_facts
+    from docx import Document
+    from openpyxl import Workbook
+
+    labels = ("供应商", "UAES技术中心", "UAES测量部门", "UAES供应商质量开发工程师")
+    stream = BytesIO()
+    if suffix == ".xlsx":
+        book = Workbook()
+        book.active.append(["测量比较报告"])
+        book.active.append(labels)
+        book.save(stream)
+        locator = {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A2"}
+    elif suffix == ".docx":
+        document = Document()
+        for label in ("测量比较报告", *labels):
+            document.add_paragraph(label)
+        document.save(stream)
+        locator = {"kind": "docx_paragraph", "paragraph": 2}
+    else:
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            for index, label in enumerate(("测量比较报告", *labels)):
+                page.insert_text((50, 50 + index * 25), label, fontname="china-s")
+            stream.write(pdf.tobytes())
+        locator = {"kind": "pdf_block", "page": 1, "block": 2}
+
+    def observe(_file, fields, witness, **_options):
+        assert set(fields) == {"sign_0", "sign_1", "sign_2", "sign_3", "supplier_seal"}
+        witness(locator, "签署区", visual=True)
+        if seal == "unreadable":
+            from audit.engine.checkers.ocr_visual_facts import note_unreadable
+
+            note_unreadable(["supplier_seal"])
+            return {name: None if name == "supplier_seal" else True for name in fields}
+        return {name: seal if name == "supplier_seal" else True for name in fields}
+
+    monkeypatch.setattr(visual_facts, "read_original_visual_facts", observe)
+    monkeypatch.setattr(pdf_visual_facts, "read_original_pdf_visual_facts", observe)
+    item = run_uaes_clause("U02", suffix, stream.getvalue())
+    assert (item["clause_id"], item["status"]) == ("MCMP:1", expected)
+    (visual,) = [s for s in item["evidence"]["sources"] if s["kind"] == "visual"]
+    assert json.loads(visual["locator"]) == {**locator, "file_version_id": "original"}
+    assert visual["excerpt"] == "签署区"
+    if seal is False:
+        assert item["suggestions"] == "测量比较报告供应商签署区没有加盖供应商有效印章。"
+    if expected == "UNABLE":
+        assert "尚未能从原件全部核实" in item["suggestions"]
+    if suffix == ".pdf":
+        assert any(json.loads(s["locator"]) == {"kind": "pdf_page", "page": 1, "file_version_id": "original"} for s in item["evidence"]["sources"] if s["locator"].startswith("{"))
+    assert item["checks_performed"] == (6 if suffix == ".xlsx" else 2 if suffix == ".pdf" else 0 if expected == "UNABLE" else 1)
+
+
+@pytest.mark.parametrize(("suffix", "carrier"), [(".xls", "Excel"), (".xlsm", "Excel"), (".xlsx", "Excel"), (".pdf", "PDF")])
+@pytest.mark.parametrize("content", [b"", b"damaged original"], ids=["empty", "damaged"])
+def test_unreadable_measurement_report_keeps_failure_and_names_its_actual_clause(suffix, carrier, content):
+    finding = run_uaes_clause("U02", suffix, content)
+    assert finding["clause_id"] == finding["item"] == "MCMP:1"
+    assert finding["suggestions"] == f"MCMP:1 无法读取{carrier}原件，未取得审核结论。"
+    assert (finding["status"], finding["priority"], finding["checks_performed"]) == ("ERR", "P0", None)
+    evidence = finding["evidence"]
+    assert evidence["source_format"] == suffix[1:]
+    assert evidence["used"] == "none"
+    assert evidence["sources"] == []
+
+
+@pytest.mark.parametrize("suffix", [".docx", ".xlsx"])
+def test_measurement_report_lists_only_missing_signer_fields(suffix):
+    from io import BytesIO
+
+    from docx import Document
+    from openpyxl import Workbook
+
+    present = ["UAES技术中心", "UAES供应商质量开发工程师"]
+    stream = BytesIO()
+    if suffix == ".docx":
+        doc = Document()
+        for text in ["测量比较报告", *present]:
+            doc.add_paragraph(text)
+        doc.save(stream)
+    else:
+        book = Workbook()
+        book.active.append(["测量比较报告"])
+        book.active.append(present)
+        book.save(stream)
+        book.close()
+    result = run_uaes_clause("U02", suffix, stream.getvalue())
+    assert result["status"] == "NG"
+    assert all(name not in result["suggestions"] for name in present)
+    assert all(name in result["suggestions"] for name in ["“供应商”", "“UAES测量部门”"])
+    assert {source["excerpt"] for source in result["evidence"]["sources"]} >= set(present)

@@ -19,6 +19,7 @@ from documents.model_access import ModelUnavailable
 from openpyxl.utils.cell import coordinate_to_tuple
 
 from audit.checker_lib.base_agent import BaseAgent
+from audit.checker_lib.source_facts import UnknownFact as UnknownFact
 from audit.contracts import AuditEvidence, AuditResultItem, EvidenceDiagnostic, EvidenceSource
 from audit.document_tools import ReadLimits, TableReader, ref, snapshot
 from audit.engine.checkers.rule_declarations import discover_declared_rules
@@ -26,15 +27,6 @@ from audit.engine.rule_engine.context import GuardStop
 from audit.evidence import EvidenceBudget, cell_locator
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 from audit.kinds import PpapDocumentType
-
-
-class UnknownFact(Exception):
-    """The native source does not establish the required fact."""
-
-    def __init__(self, message, *, questions=(), evaluation=None):
-        super().__init__(message)
-        self.questions = list(questions)
-        self.evaluation = evaluation
 
 
 class MissingFact(Exception):

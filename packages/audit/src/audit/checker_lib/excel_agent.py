@@ -22,6 +22,7 @@ from documents.pdf import PdfSpec
 from openpyxl import Workbook
 
 from audit.checker_lib.base_agent import BaseAgent
+from audit.clause_scope import finalize_clause
 from audit.contracts import (
     AuditEvidence,
     AuditInput,
@@ -31,7 +32,7 @@ from audit.contracts import (
     RuleItem,
 )
 from audit.contracts import AuditResultItem as AuditResult
-from audit.engine.checkers.pdf_evidence import PdfSourceError, budget_exhausted, conversion_blocks_pass, evidence_from_conversion
+from audit.engine.checkers.pdf_evidence import PdfSourceError, conversion_limitation, evidence_from_conversion
 from audit.engine.checkers.rule_check import RuleCheck
 from audit.engine.checkers.rule_declarations import discover_declared_rules
 from audit.engine.rule_engine import (
@@ -754,19 +755,6 @@ class ExcelAgent(BaseAgent):
                 kept.append(source)
         return tuple(kept)
 
-    def _conversion_blocks(self, artifact: object) -> tuple[bool, str]:
-        from documents.contracts import ConversionArtifact
-
-        if not isinstance(artifact, ConversionArtifact):
-            return False, ""
-        if conversion_blocks_pass(artifact):
-            note = "预算用尽，不能判为通过。" if budget_exhausted(artifact) else "原件定位或转换未完成，不能判为通过"
-            return True, note
-        evidence = evidence_from_conversion(artifact, file_version_id=self._file_version_label())
-        if any(item.severity == "error" for item in evidence.diagnostics):
-            return True, "原件定位或转换未完成，不能判为通过"
-        return False, ""
-
     def _with_source_evidence(self, result: AuditResult) -> AuditResult:
         artifacts = [item for item in [self._conversion_artifact, *self._related_conversion_artifacts.values()] if item is not None]
         if not artifacts:
@@ -796,7 +784,7 @@ class ExcelAgent(BaseAgent):
                     }
                 )
         for artifact in artifacts:
-            blocked, note = self._conversion_blocks(artifact)
+            blocked, note = conversion_limitation(artifact, self._file_version_label())
             if status == "PASS" and blocked:
                 status = "UNABLE"
                 suggestions = f"{suggestions}；{note}" if suggestions else note
@@ -841,57 +829,8 @@ class ExcelAgent(BaseAgent):
 
         return DEFAULT_NG_COLLECTION_TOPN
 
-    def _finalize_rule_result(
-        self,
-        *,
-        status: str,
-        message: str,
-        ctx: RuleContext,
-    ) -> tuple[str, str]:
-        normalized_status = (status or "").upper()
-        normalized_message = str(message or "")
-        if normalized_status == "ERR":
-            if type(self).CLAUSE_BOUND_CHECKS and ctx.has_collected_ng():
-                summary = ctx.build_ng_summary()
-                if summary and summary not in normalized_message:
-                    normalized_message = f"{normalized_message}；{summary}" if normalized_message.strip() else summary
-            if type(self).CLAUSE_BOUND_CHECKS:
-                return self._apply_scope("ERR", normalized_message, ctx)
-            return "ERR", normalized_message
-
-        if not ctx.has_collected_ng():
-            if normalized_status == "PASS" and type(self).CLAUSE_BOUND_CHECKS and not ctx.questions() and ctx.finished_scans_yielded_nothing():
-                empty_scope = ctx.empty_scope()
-                if empty_scope is not None:
-                    return self._apply_scope(empty_scope[0], empty_scope[1], ctx)
-                if ctx.quantifier != "one":
-                    return self._apply_scope("ERR", "空范围不能判为通过。", ctx)
-            if normalized_status == "PASS" and type(self).CLAUSE_BOUND_CHECKS and ctx.execution_count == 0 and not ctx.questions():
-                if ctx.has_scanned_row():
-                    basis = "已经扫到数据行，不能按空范围通过。" if ctx.empty_scope() is not None else "零断言不能判为通过。"
-                    return self._apply_scope("ERR", basis, ctx)
-                empty_scope = ctx.empty_scope()
-                if empty_scope is not None:
-                    return self._apply_scope(empty_scope[0], empty_scope[1], ctx)
-                if normalized_message.strip():
-                    basis = "零断言不能判为通过。"
-                else:
-                    basis = "空结果不能判为通过。"
-                return self._apply_scope("ERR", basis, ctx)
-            return self._apply_scope(normalized_status, normalized_message, ctx)
-
-        if normalized_status == "PASS":
-            return self._apply_scope("NG", ctx.build_ng_summary(), ctx)
-        if normalized_status == "NG":
-            summary = ctx.build_ng_summary()
-            text = normalized_message.strip()
-            if text and text not in summary and summary not in text:
-                summary = ctx.build_ng_summary(existing=text)
-            return self._apply_scope("NG", summary or text, ctx)
-        if normalized_status == "UNABLE" or (normalized_status == "NA" and type(self).CLAUSE_BOUND_CHECKS):
-            text = normalized_message.strip()
-            return self._apply_scope("NG", ctx.build_ng_summary(existing=text or None), ctx)
-        return self._apply_scope(normalized_status, normalized_message, ctx)
+    def _finalize_rule_result(self, *, status: str, message: str, ctx: RuleContext) -> tuple[str, str]:
+        return finalize_clause(status=status, message=message, ctx=ctx, bound=type(self).CLAUSE_BOUND_CHECKS)
 
     def _recorded_scan_scope(self, ctx: RuleContext | None) -> dict[str, int] | None:
         if ctx is None or not type(self).CLAUSE_BOUND_CHECKS:
@@ -907,55 +846,6 @@ class ExcelAgent(BaseAgent):
             clause_id = declared[rule_no - 1].clause_id
         sources = ctx.read_sources()
         return result.model_copy(update={"clarifications": [{**item, "clause_id": clause_id, "sources": sources} for item in ctx.questions()]})
-
-    def _apply_scope(self, status: str, message: str, ctx: RuleContext) -> tuple[str, str]:
-        if not type(self).CLAUSE_BOUND_CHECKS:
-            if status == "PASS" and ctx.has_unreadable_cells():
-                return "UNABLE", self._scope_text("单元格证据尚不能确认，不能据此作业务判断。", ctx)
-            return status, message
-        if status == "NA" and ctx.questions():
-            return "UNABLE", self._scope_text("含义未确认，不能判为不适用。", ctx)
-        if status == "PASS" and ctx.quantifier == "all":
-            if not ctx.scope_is_complete():
-                empty_scope = ctx.empty_scope()
-                if empty_scope is not None and empty_scope[0] == "PASS" and ctx.empty_range_confirmed() and not ctx.questions() and not ctx.has_unresolved():
-                    return "PASS", empty_scope[1]
-                return "UNABLE", self._scope_text("范围不完整，不能判为通过。", ctx)
-            if ctx.has_unresolved():
-                return "UNABLE", self._scope_text("仍有未解问题，不能判为通过。", ctx)
-        elif status == "PASS" and ctx.quantifier == "one":
-            if ctx.questions():
-                return "UNABLE", self._scope_text("含义未确认，不能判为通过。", ctx)
-            if not ctx.has_witness():
-                empty_scope = ctx.empty_scope()
-                if empty_scope is not None and empty_scope[0] == "PASS" and ctx.empty_range_confirmed() and not ctx.has_unresolved():
-                    return "PASS", empty_scope[1]
-                return "UNABLE", self._scope_text("没有有效见证，不能判为通过。", ctx)
-            if not ctx.scope_is_complete() and "未完成全量扫描" not in message:
-                message = f"{message}；未完成全量扫描。" if message else "未完成全量扫描。"
-        elif status == "PASS" and ctx.quantifier is None and ctx.has_partial_scan():
-            return "UNABLE", self._scope_text("范围不完整，不能判为通过。", ctx)
-        elif status == "PASS" and ctx.quantifier is None and ctx.has_unresolved():
-            return "UNABLE", self._scope_text("仍有未解问题，不能判为通过。", ctx)
-        if status in {"NG", "UNABLE", "NA", "ERR"} and ctx.has_unresolved():
-            return status, self._append_unresolved(message, ctx)
-        if status == "PASS" and ctx.quantifier == "one":
-            return status, self._append_unresolved(message, ctx)
-        return status, message
-
-    @staticmethod
-    def _scope_text(basis: str, ctx: RuleContext) -> str:
-        extra = ctx.unresolved_summary()
-        if not extra or extra in basis:
-            return basis
-        return f"{basis}{extra}"
-
-    @staticmethod
-    def _append_unresolved(message: str, ctx: RuleContext) -> str:
-        extra = ctx.unresolved_summary()
-        if not extra or extra in message:
-            return message
-        return f"{message}；{extra}" if message else extra
 
     def _evidence_from_reads(self, ctx: RuleContext) -> AuditEvidence | None:
         from audit.engine.checkers.excel_field_evidence import native_cell_evidence

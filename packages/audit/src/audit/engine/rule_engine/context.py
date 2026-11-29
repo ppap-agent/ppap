@@ -7,21 +7,14 @@ from typing import Any, NoReturn, Protocol
 
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.clause_scope import ClauseScope
+from audit.document_tools import ref
+
 from . import resolver
 from .contracts import Decision, RuleResource, SheetModel
 from .excel_ops import DefaultExcelOps
 
-DEFAULT_NG_COLLECTION_TOPN = 5
 MAX_CELL_READS = 32
-
-
-def _column_name(column: int) -> str:
-    letters = ""
-    number = column
-    while number > 0:
-        number, remainder = divmod(number - 1, 26)
-        letters = chr(65 + remainder) + letters
-    return letters or "A"
 
 
 class GuardStop(Exception):
@@ -37,6 +30,10 @@ class GuardStop(Exception):
         if self.decision == Decision.UNABLE:
             return "UNABLE"
         return "ERR" if self.decision == Decision.ERR else "NG"
+
+
+def unable(message: str) -> GuardStop:
+    return GuardStop(Decision.UNABLE, message)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +102,7 @@ class ExcelOps(Protocol):
     def detect_sheet_stamp_signals(self, ws: Worksheet) -> tuple[bool, bool]: ...
 
 
-class RuleContext:
+class RuleContext(ClauseScope):
     def __init__(
         self,
         ops: ExcelOps | None,
@@ -115,6 +112,7 @@ class RuleContext:
         *,
         file_version_id: str = "",
     ) -> None:
+        super().__init__()
         self._ops = DefaultExcelOps() if ops is None else ops
         self._workbook = workbook
         self._resource = resource
@@ -125,26 +123,10 @@ class RuleContext:
         self._field_block_cache: dict[str, ResolvedFieldBlock] = {}
         self._field_cache: dict[tuple[str, str], ResolvedField | None] = {}
         self._group_cache: dict[tuple[int, str, str], tuple[tuple[int, str], ...]] = {}
-        self._collect_ng_enabled = False
-        self._collect_ng_topn = DEFAULT_NG_COLLECTION_TOPN
-        self._collected_ng_messages: list[str] = []
-        self._collected_ng_seen: set[str] = set()
-        self._execution_count = 0
-        self._quantifier: str | None = None
-        self._scope_marked_complete = False
-        self._scans_finished = 0
-        self._scans_partial = 0
-        self._scan_counts: list[tuple[int, bool]] = []
-        self._witness = False
-        self._unreadable_cell_read = False
-        self._unresolved: list[str] = []
-        self._unresolved_seen: set[str] = set()
         self._cells: list[tuple[str, str, int, int]] = []
         self._cell_index: set[tuple[str, str, int, int]] = set()
         self._cell_excerpts: dict[tuple[str, str, int, int], str] = {}
         self._cells_truncated = False
-        self._questions: list[dict[str, Any]] = []
-        self._empty_scope: tuple[str, str] | None = None
         self._build_notes: list[tuple[str, str, str]] = []
         self._build_seen: set[tuple[str, str, str]] = set()
         self._file_version_id = str(file_version_id or "").strip()
@@ -167,25 +149,6 @@ class RuleContext:
     @property
     def source_path(self) -> str | None:
         return self._source_path
-
-    @property
-    def collect_ng_enabled(self) -> bool:
-        return self._collect_ng_enabled
-
-    @property
-    def collect_ng_topn(self) -> int:
-        return self._collect_ng_topn
-
-    @property
-    def collected_ng_messages(self) -> list[str]:
-        return list(self._collected_ng_messages)
-
-    @property
-    def execution_count(self) -> int:
-        return self._execution_count
-
-    def record_execution(self) -> None:
-        self._execution_count += 1
 
     def bind_workbook(self, workbook: Any, file_version_id: str) -> None:
         """Attribute later Fluent reads of this workbook to one file version."""
@@ -213,14 +176,6 @@ class RuleContext:
         if workbook is self._workbook:
             return self._file_version_id
         return ""
-
-    def note_unreadable_cell(self) -> None:
-        """Record a selected unreadable value, separate from an incomplete search."""
-        self._unreadable_cell_read = True
-        self.note_unresolved("单元格内容无法读取，不能当成已知值")
-
-    def has_unreadable_cells(self) -> bool:
-        return self._unreadable_cell_read
 
     def note_cell(self, sheet: str, row: int, column: int, *, file_version_id: str = "", excerpt: str | None = None) -> None:
         """Remember one cell that exists on a bound workbook. The caller cannot supply the excerpt."""
@@ -276,140 +231,17 @@ class RuleContext:
     def cell_reads_truncated(self) -> bool:
         return self._cells_truncated
 
-    def require_all(self) -> None:
-        """PASS needs the whole required range and every necessary judgment."""
-        self._quantifier = "all"
-
-    def require_one(self) -> None:
-        """One valid witness can PASS. That is not a full scan."""
-        self._quantifier = "one"
-
-    @property
-    def quantifier(self) -> str | None:
-        return self._quantifier
-
-    def mark_scope_complete(self) -> None:
-        self._scope_marked_complete = True
-        self.record_execution()
-
-    def note_scan_finished(self, finished: bool) -> None:
-        if finished:
-            self._scans_finished += 1
-            return
-        self._scans_partial += 1
-        self.note_unresolved("扫描未完成，未扫描部分不能当成已检查")
-
-    def note_scan(self, *, yielded: int, finished: bool) -> None:
-        """Record one row scan. A finished scan of no rows is an empty range."""
-        self._scan_counts.append((yielded, finished))
-        self.note_scan_finished(finished)
-
-    def finished_scans_yielded_nothing(self) -> bool:
-        if not self._scan_counts or any(not finished for _yielded, finished in self._scan_counts):
-            return False
-        return all(yielded == 0 for yielded, _finished in self._scan_counts)
-
-    def has_scanned_row(self) -> bool:
-        """A yielded row means the range was not empty, even without an assertion."""
-        return any(yielded > 0 for yielded, _finished in self._scan_counts)
-
-    def finished_scan_scope(self) -> dict[str, int] | None:
-        """Rows from one finished scan. Another scan may overlap, so the counts cannot be added."""
-        if len(self._scan_counts) != 1 or not self._scan_counts[0][1]:
-            return None
-        total = self._scan_counts[0][0]
-        return {"total": total, "checked": total, "unknown": 0}
-
-    def empty_range_confirmed(self) -> bool:
-        """No yielded row and no unfinished scan. No scan at all is still an explicit empty declaration."""
-        return not self.has_scanned_row() and all(finished for _yielded, finished in self._scan_counts)
-
-    def scope_is_complete(self) -> bool:
-        if self._scans_partial:
-            return False
-        if self._scope_marked_complete:
-            return True
-        return self._scans_finished > 0
-
-    def has_partial_scan(self) -> bool:
-        return self._scans_partial > 0
-
-    def mark_witness(self) -> None:
-        self._witness = True
-        self.record_execution()
-
-    def has_witness(self) -> bool:
-        return self._witness
-
-    def note_unresolved(self, message: str) -> None:
-        text = str(message or "").strip()
-        if not text or text in self._unresolved_seen:
-            return
-        self._unresolved_seen.add(text)
-        self._unresolved.append(text)
-
-    def has_unresolved(self, message: str | None = None) -> bool:
-        return message in self._unresolved if message is not None else bool(self._unresolved)
-
-    def unresolved_summary(self) -> str:
-        if not self._unresolved:
-            return ""
-        total = len(self._unresolved)
-        topn = self._collect_ng_topn if self._collect_ng_topn > 0 else DEFAULT_NG_COLLECTION_TOPN
-        shown = "；".join(self._unresolved[:topn])
-        text = f"未解问题：{shown}"
-        if total > topn:
-            text += f"（其余{total - topn}条省略）"
-        return text
-
-    def questions(self) -> tuple[dict[str, Any], ...]:
-        return tuple(self._questions)
-
     def read_sources(self) -> list[dict[str, Any]]:
         """Cells this check has read so far. A question keeps this set when the result is built."""
         return self._question_sources()
 
-    def record_empty_scope(self, status: str, basis: str) -> None:
-        """Keep an explicit empty-range result. This does not count as an assertion."""
-        normalized = str(status or "").strip().upper()
-        text = str(basis or "").strip()
-        if normalized not in {"PASS", "NA", "UNABLE"} or not text:
-            raise ValueError("空范围需要明确状态和非空依据")
-        self._empty_scope = (normalized, text)
-
-    def empty_scope(self) -> tuple[str, str] | None:
-        return self._empty_scope
-
     def ask(self, question_id: str, question: str, candidates: tuple[tuple[str, str, str], ...] | list[tuple[str, str, str]]) -> None:
-        """Record one user interpretation. This does not choose an answer or allow PASS."""
-        qid = str(question_id or "").strip()
-        text = str(question or "").strip()
-        if not qid or not text:
-            raise ValueError("问题需要编号和内容")
-        parsed: list[dict[str, str]] = []
-        seen: set[str] = set()
-        for candidate in candidates:
-            if len(candidate) != 3:
-                raise ValueError("每个候选需要编号、名称和解释")
-            cid, label, explanation = (str(part or "").strip() for part in candidate)
-            if not cid or not label or not explanation or cid in seen:
-                raise ValueError("候选编号、名称和解释都不能为空，且编号不能重复")
-            seen.add(cid)
-            parsed.append({"id": cid, "label": label, "explanation": explanation})
-        if len(parsed) < 2:
-            raise ValueError("待确认解释至少需要两个候选")
-        current = next((item for item in self._questions if item["id"] == qid), None)
-        if current is not None:
-            if current["question"] != text or current["candidates"] != parsed:
-                raise ValueError("同一问题的含义不一致")
-            return
-        self._questions.append({"id": qid, "question": text, "candidates": parsed, "sources": self._question_sources()})
-        self.note_unresolved(text)
+        self.add_question(question_id, question, candidates, sources=self._question_sources())
 
     def _question_sources(self) -> list[dict[str, Any]]:
         sources: list[dict[str, Any]] = []
         for version, sheet, row, column in self._cells:
-            cell = _column_name(column) + str(row)
+            cell = ref(row, column)
             sources.append(
                 {
                     "document_id": version or self._file_version_id,
@@ -443,64 +275,11 @@ class RuleContext:
         self.note_unresolved(f"{label}搜索未完成，不能确认不存在")
 
     def enable_ng_collection(self, topn: int) -> None:
-        self._collect_ng_enabled = True
-        self._collect_ng_topn = topn if isinstance(topn, int) and topn > 0 else DEFAULT_NG_COLLECTION_TOPN
-        self._collected_ng_messages.clear()
-        self._collected_ng_seen.clear()
-        self._execution_count = 0
-        self._quantifier = None
-        self._scope_marked_complete = False
-        self._scans_finished = 0
-        self._scans_partial = 0
-        self._scan_counts.clear()
-        self._witness = False
-        self._unreadable_cell_read = False
-        self._unresolved.clear()
-        self._unresolved_seen.clear()
+        super().enable_ng_collection(topn)
         self._cells.clear()
         self._cell_index.clear()
         self._cell_excerpts.clear()
         self._cells_truncated = False
-        self._questions.clear()
-        self._empty_scope = None
-
-    def record_ng(self, message: str) -> None:
-        if not self._collect_ng_enabled:
-            return
-        text = str(message or "").strip()
-        if not text or text in self._collected_ng_seen:
-            return
-        self._collected_ng_seen.add(text)
-        self._collected_ng_messages.append(text)
-
-    def has_collected_ng(self) -> bool:
-        return bool(self._collected_ng_messages)
-
-    def build_ng_summary(self, existing: str | None = None) -> str:
-        merged_messages: list[str] = []
-        seen: set[str] = set()
-
-        def _append(message: str | None) -> None:
-            text = str(message or "").strip()
-            if not text or text in seen:
-                return
-            seen.add(text)
-            merged_messages.append(text)
-
-        _append(existing)
-        for item in self._collected_ng_messages:
-            _append(item)
-
-        total = len(merged_messages)
-        if total == 0:
-            return ""
-
-        topn = self._collect_ng_topn if self._collect_ng_topn > 0 else DEFAULT_NG_COLLECTION_TOPN
-        numbered = [f"{index}) {message}" for index, message in enumerate(merged_messages[:topn], start=1)]
-        summary = f"检测到{total}条不合规：" + "；".join(numbered)
-        if total > topn:
-            summary += f"（其余{total - topn}条省略）"
-        return summary
 
     def _raise_or_ignore(self, decision: Decision, message: str) -> None:
         if decision == Decision.IGNORE:

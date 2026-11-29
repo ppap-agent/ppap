@@ -25,7 +25,9 @@ from typing import Any
 from uuid import uuid4
 
 from audit.checker_core import ExecutionSnapshot, FrozenTarget, checker_digest, clause_ids, validate_results
+from audit.clauses import Clause
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput, UnavailableSourceError
+from audit.document_tools import Original
 from audit.engine.rule_engine.context import GuardStop
 from audit.engine.runtime import bind_runtime
 from audit.standard_library import AuthoredCheckerError
@@ -278,7 +280,18 @@ def run_audit(
 
                                         item = check_factory(context, entrypoints[selected_entrypoint])
                                     else:
-                                        item = entrypoints[selected_entrypoint](context)
+                                        check = entrypoints[selected_entrypoint]
+                                        if isinstance(check, Clause):
+                                            if check.identifier != clause:
+                                                raise AuditRunError("checker_clause_binding_mismatch")
+                                            version = target.file_version_id
+                                            original_key = ("original", version)
+                                            if original_key not in cache:
+                                                cache[original_key] = Original(version, paths[version])
+                                            rule_row = next(row for row in context.rule.rules if row["id"] == clause)
+                                            item = check(cache[original_key], group, category=rule_row.get("category") or "规则审核", priority=rule_row.get("priority") or "P0")
+                                        else:
+                                            item = check(context)
                                 if item is None:
                                     item = _error(clause, "ERR", "checker_missing_result")
                             except ClauseTimeout:

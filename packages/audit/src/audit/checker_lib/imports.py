@@ -14,11 +14,13 @@ _LEGACY_FACADES = frozenset({"audit.engine", "audit.standard_library"})
 _LIBRARY = "audit.checker_lib"
 
 
-# Company reader implementations run only through a leaf's declared resource, never by import.
+# A factory leaf selects its readers through resources. A declared clause may import its own company's readers.
 _IMPLEMENTATIONS = tuple(f"{_LIBRARY}.{company}" for company in CUSTOMER_DIRECTORIES)
 
 
-def _forbidden(module: str) -> bool:
+def _forbidden(module: str, reader_company: str | None = None) -> bool:
+    if reader_company and module.startswith(f"{_LIBRARY}.{reader_company}."):
+        return False
     return module == "audit.checkers" or module.startswith("audit.checkers.") or module in _LEGACY_FACADES or any(module == name or module.startswith(name + ".") for name in _IMPLEMENTATIONS)
 
 
@@ -30,7 +32,7 @@ def _call_name(node: ast.Call) -> str:
     return ""
 
 
-def import_violations(tree: ast.AST) -> tuple[str, ...]:
+def import_violations(tree: ast.AST, *, reader_company: str | None = None) -> tuple[str, ...]:
     """Static imports and literal ``import_module`` / ``__import__`` calls.
 
     A non-literal dynamic import is reported too: the target is not visible.
@@ -40,11 +42,11 @@ def import_violations(tree: ast.AST) -> tuple[str, ...]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if _forbidden(alias.name):
+                if _forbidden(alias.name, reader_company):
                     found.append(f"{node.lineno}: {alias.name}")
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
-            if _forbidden(module):
+            if _forbidden(module, reader_company):
                 found.append(f"{node.lineno}: {module}")
             if module == "audit":
                 for alias in node.names:
