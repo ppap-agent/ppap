@@ -1,0 +1,131 @@
+"""Exercise all six checks against Word and Excel originals and the actual PSW fields."""
+
+import json
+
+import pytest
+from audit.checkers.uaes.U15.checker import trial_assembly
+from audit.contracts import AuditInput, GroupContextInput
+from docx import Document
+from openpyxl import Workbook
+
+
+@pytest.fixture(params=["docx", "xlsx"])
+def form(request, tmp_path):
+    def save(name, rows):
+        path = tmp_path / f"{name}.{request.param}"
+        if request.param == "xlsx":
+            book = Workbook()
+            for row in rows:
+                book.active.append(row)
+            book.save(path)
+            book.close()
+        else:
+            doc = Document()
+            for row in rows:
+                doc.add_paragraph("：".join(row))
+            doc.save(path)
+        return path
+
+    return save
+
+
+def signs(monkeypatch, values, *, located=True):
+    def observe(item, fields, witness, **kwargs):
+        if located:
+            area = {"kind": "docx_paragraph", "paragraph": 5} if item.file_url.endswith(".docx") else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A5"}
+            witness(area, "UAES 职能签署区", visual=True)
+        return {field: values.get(field, True) for field in fields}
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
+
+
+def rows(pick="☑通过 □未通过", *, flow="流程結束 / 流 程 完 成", roles=("工艺", "质量")):
+    return [["流转记录"], [flow], ["试装结论", pick], ["检验结论", "☑合格 □不合格"], *[[role + "工程师签字"] for role in roles], ["试装零件号", "AB-1"]]
+
+
+def check(form, original, reference="ＡＢ１"):
+    psw = form("PSW", [["客户零件号", reference]])
+    batch = GroupContextInput(by_doc_type={"零件提交保证书": [AuditInput(audit_id="psw-version", file_url=str(psw))]})
+    return trial_assembly(form("试装单", original), batch)
+
+
+def test_all_six_requirements_have_original_witnesses(form, monkeypatch):
+    signs(monkeypatch, {})
+    item = check(form, rows())
+    assert item.status == "PASS"
+    assert "检验结论勾选“合格”" in item.suggestions and "UAES侧工艺、质量栏均已签署" in item.suggestions
+    assert item.checks_performed == len(item.evidence.sources)
+    assert any(s.kind == "visual" for s in item.evidence.sources)
+    sources = {(json.loads(s.locator)["file_version_id"], s.excerpt) for s in item.evidence.sources}
+    assert any(version == "psw-version" and "ＡＢ１" in excerpt for version, excerpt in sources)
+    assert any(version != "psw-version" and "AB-1" in excerpt for version, excerpt in sources)
+
+
+def test_independent_shortcomings_and_unknowns_are_reported(form, monkeypatch):
+    signs(monkeypatch, {"工艺": False, "项目": None})
+    result = check(form, rows("□通过 ☑未通过", roles=("工艺", "质量", "项目")), reference="ab1")
+    assert result.status == "NG"
+    assert all(term in result.suggestions for term in ("勾选的是“未通过”", "工艺栏未签", "尚未核实项目栏", "比对源错配"))
+
+
+def test_both_boxes_and_missing_mark_have_distinct_outcomes(form, monkeypatch):
+    signs(monkeypatch, {})
+    assert check(form, rows("☑通过 ☑未通过")).status == "UNABLE"
+    assert check(form, rows("□通过 □未通过")).status == "NG"
+
+
+def test_missing_sections_on_fully_readable_blank_form(form):
+    result = trial_assembly(form("空表", [["试装单"]]))
+    assert result.status == "NG"
+    assert all(term in result.suggestions for term in ("流转记录", "流程结束", "签字栏", "基准"))
+    assert result.evidence.sources
+
+
+def test_other_sections_cannot_prove_flow_completion(form, monkeypatch):
+    signs(monkeypatch, {})
+    result = check(form, [*rows(flow="流程已开始"), ["备注", "流程结束、流程完成"]])
+    assert result.status == "NG" and "流转记录中的" in result.suggestions
+
+
+def test_visual_answer_without_a_witness_leaves_signatures_unverified(form, monkeypatch):
+    signs(monkeypatch, {}, located=False)
+    assert check(form, rows()).status == "UNABLE"
+
+
+def test_supplier_signature_fields_do_not_count_as_customer_signatures(form, monkeypatch):
+    signs(monkeypatch, {})
+    original = rows(roles=())
+    original = [*original[:4], ["供应商签字"], ["工艺工程师签字"], ["质量工程师签字"], *original[4:]]
+    assert check(form, original).status == "NG"
+
+
+def test_unavailable_second_psw_cannot_establish_a_unique_basis(form, monkeypatch):
+    signs(monkeypatch, {})
+    psw = form("PSW", [["客户零件号", "AB1"]])
+    batch = GroupContextInput(by_doc_type={"零件提交保证书": [AuditInput(audit_id="psw", file_url=str(psw))]}, unavailable_files={"unread-psw": "PSW"})
+    result = trial_assembly(form("试装单", rows()), batch)
+    assert result.status == "UNABLE" and "无法读取" in result.suggestions
+    assert any(json.loads(s.locator)["file_version_id"] == "psw" for s in result.evidence.sources)
+
+
+def test_unrelated_later_checkbox_cannot_sign_an_empty_conclusion(form, monkeypatch):
+    signs(monkeypatch, {})
+    original = rows()
+    original[2:3] = [["试装结论"], ["备注"], ["☑通过 □未通过"]]
+    result = check(form, original)
+    assert result.status == "NG" and "试装结论”的勾选" in result.suggestions
+
+
+@pytest.mark.parametrize("field", [[["1.试装结论☑通过 □未通过"]], [["（1）试装结论"], ["☑通过 □未通过"]]])
+def test_numbered_and_inline_options_on_the_original(form, monkeypatch, field):
+    signs(monkeypatch, {})
+    original = rows()
+    original[2:3] = field
+    assert check(form, original).status == "PASS"
+
+
+def test_instruction_example_is_not_a_selected_conclusion(form, monkeypatch):
+    signs(monkeypatch, {})
+    original = rows()
+    original[2] = ["试装结论：例如☑通过 □未通过"]
+    assert check(form, original).status == "NG"

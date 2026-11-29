@@ -5,18 +5,29 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-import struct
 import unicodedata
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes.inspection_release import item_disposition, read_releases
-from audit.checker_lib.uaes.reader import HOLLOW, PLACEHOLDERS, WHOLE_SHEET, Place, Reader, compact, original_name, resource, unable, version_of
-from audit.engine.rule_engine import Decision, RuleContext, Sheet, Table
+from documents.excel.pictures import xls_pictures, xlsx_pictures
+from documents.files.text_rows import scanned_pages
+from documents.original import Original
+
+from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS, combine
+from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, cell_text, filled_cells, open_tables, required_section, sheet_extent
+from audit.clauses import Finish
+from audit.contracts import GroupContextInput
+from audit.engine.rule_engine import Decision, Sheet, Table
+from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
+from audit.tools.batch import named_files, related_files, version_of
+from audit.tools.compare import compact
+from audit.tools.visual import transcribe
 
 REPORTS = {"尺寸报告": "dimension", "材料报告": "material", "功能报告": "function", "可靠性报告": "reliability"}
 
@@ -50,11 +61,11 @@ def _report(title: str, english: str):
         sheet_name=title,
         header_anchors=(f"{title}序号", f"{title}要求", f"{title}评价"),
         header_hit=2,
-        header_search_max_row=WHOLE_SHEET,
-        header_search_max_col=WHOLE_SHEET,
+        header_search_max_row=WHOLE_SHEET_ROWS,
+        header_search_max_col=WHOLE_SHEET_COLS,
         row_anchors=(f"{title}序号",),
         row_stop_on_first_blank=False,
-        row_max_blank_streak=WHOLE_SHEET,
+        row_max_blank_streak=WHOLE_SHEET_ROWS,
         row_stop_markers=SIGNATURE_MARKERS,
     )
     columns = (
@@ -184,96 +195,6 @@ class Report:
     header: int
 
 
-def xls_pictures(path: str, sheet: str) -> list[tuple[tuple[int, int, int, int], bytes | None]]:
-    """(one-based anchor (top, left, bottom, right), picture bytes) of each picture on one sheet of a BIFF8 workbook."""
-    import olefile
-
-    with olefile.OleFileIO(path) as document:
-        stream = document.openstream("Workbook" if document.exists("Workbook") else "Book").read()
-    names, group, drawing, current, previous, position = {}, bytearray(), bytearray(), None, None, 0
-    while position + 4 <= len(stream):
-        kind, size = struct.unpack_from("<HH", stream, position)
-        data = stream[position + 4 : position + 4 + size]
-        if kind == 0x0085:
-            length, wide = data[6], data[7]
-            names[struct.unpack_from("<I", data)[0]] = data[8 : 8 + length * (2 if wide else 1)].decode("utf-16-le" if wide else "latin-1")
-        elif kind == 0x00EB or kind == 0x003C and previous == 0x00EB:
-            group.extend(data)
-        elif kind == 0x0809:
-            current = names.get(position)
-        elif kind == 0x000A:
-            current = None
-        elif current == sheet and (kind == 0x00EC or kind == 0x003C and previous == 0x00EC):
-            drawing.extend(data)
-        if kind != 0x003C:
-            previous = kind
-        position += 4 + size
-
-    def art(blob: bytes, start: int, end: int):
-        while start + 8 <= end:
-            header, kind, size = struct.unpack_from("<HHI", blob, start)
-            yield header >> 4, kind, start + 8, min(start + 8 + size, end), header & 0xF == 0xF
-            start += 8 + size
-
-    store: list[bytes | None] = []
-
-    def blips(start: int, end: int) -> None:
-        for _instance, kind, begin, finish, container in art(bytes(group), start, end):
-            if container:
-                blips(begin, finish)
-            elif kind == 0xF007 and finish - begin >= 36:
-                name = group[begin + 33]
-                embedded = next(iter(art(bytes(group), begin + 36 + name, finish)), None)
-                if embedded is None or embedded[1] not in (0xF01D, 0xF01E):
-                    store.append(None)
-                else:
-                    instance, _kind, data, stop, _ = embedded
-                    store.append(bytes(group[data + 16 * (1 + (instance & 1)) + 1 : stop]))
-
-    blips(0, len(group))
-    blob = bytes(drawing)
-    found: list[tuple[tuple[int, int, int, int], bytes | None]] = []
-
-    def walk(start: int, end: int) -> None:
-        for _instance, kind, begin, finish, container in art(blob, start, end):
-            if kind == 0xF004:
-                anchor, picture = None, None
-                for count, part, data, stop, inner in art(blob, begin, finish):
-                    if inner:
-                        walk(data, stop)
-                    elif part == 0xF010 and stop - data >= 18:
-                        _flag, left, _dx, top, _dy, right, _dx2, bottom, _dy2 = struct.unpack_from("<9H", blob, data)
-                        anchor = (top + 1, left + 1, bottom + 1, right + 1)
-                    elif part == 0xF00B:
-                        for index in range(count):
-                            code, value = struct.unpack_from("<HI", blob, data + 6 * index)
-                            if code & 0x3FFF == 0x0104:
-                                picture = value
-                if anchor is not None and picture:
-                    found.append((anchor, store[picture - 1] if picture <= len(store) else None))
-            elif container:
-                walk(begin, finish)
-
-    walk(0, len(blob))
-    return found
-
-
-def xlsx_pictures(path: str, sheet: str) -> list[tuple[tuple[int, int, int, int], bytes | None]]:
-    from openpyxl import load_workbook
-
-    workbook = load_workbook(path)
-    found = []
-    for image in getattr(workbook[sheet], "_images", []):
-        start = image.anchor._from
-        end = getattr(image.anchor, "to", None) or start
-        try:
-            data = image._data()
-        except Exception:
-            data = None
-        found.append(((start.row + 1, start.col + 1, end.row + 1, end.col + 1), data))
-    return found
-
-
 PICTURE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -295,21 +216,73 @@ PICTURE_PROMPT = (
 )
 
 
-class UaesInspection(Reader):
-    """The reader and clause checks of this document type."""
+FORMATS = frozenset({".xlsx", ".xlsm", ".xls", ".pdf"})
 
-    DOCUMENT = INSPECTION
 
-    EXTRA_RESOURCE = resource(INSPECTION)
+@contextmanager
+def read_inspection(doc: Original, batch: GroupContextInput) -> Iterator[tuple[InspectionReports, Finish]]:
+    with open_tables(doc, combine(INSPECTION), (STITCHED, PER_PAGE), tuple(REPORTS)) as tables:
+        yield InspectionReports(doc, batch, tables), tables.finish
+
+
+@dataclass
+class InspectionReports:
+    """Read requirements, measurements, signatures and item-specific permits for one ISIR."""
+
+    doc: Original
+    batch: GroupContextInput
+    tables: TableFacts
+    sheet_pictures: dict = field(default_factory=dict)
+    picture_facts: dict = field(default_factory=dict)
+
+    def embedded_drawings(self):
+        book = self.tables.scope.workbook
+        if book is None:
+            raise unable("原件未能读出表格，无法核实内部气泡图。")
+        sheets = [sheet.title for sheet in book.worksheets if any(compact(word) in compact(sheet.title) for word in BUBBLE)]
+        self.cite_sheet_names()
+        return sheets
+
+    def cite_sheet_names(self) -> None:
+        if self.doc.path.suffix.lower() != ".pdf" and self.tables.scope.workbook is not None:
+            for sheet in self.tables.scope.workbook.worksheets:
+                self.tables.reads.record({"kind": "xlsx_range", "sheet": sheet.title, "start": "A1", "end": "A1", "fact": "worksheet_title"}, sheet.title)
+
+    def confirm_cover_identity(self, part: str) -> str:
+        ctx = self.tables.scope
+        for ws in ctx.workbook.worksheets:
+            if "cover" not in compact(ws.title) and "封面" not in ws.title:
+                continue
+            for cell in filled_cells(Sheet(ctx, ws), row_max=40):
+                match = re.fullmatch(r"\s*零件号\s*/\s*Subject Number\s*[:：]\s*(.+?)\s*", str(cell.value() or ""), re.I)
+                if match and match[1].strip() and match[1].strip() != part:
+                    return ""
+        return part
 
     def readable(self) -> None:
-        if unread := self.unread_pages():
+        if unread := scanned_pages(str(self.doc.path)):
             raise unable(f"原件第{'、'.join(map(str, unread))}页为扫描页（没有文字层），检查程序不读取扫描件，需人工复核。")
 
-    def reports(self, ctx: RuleContext, title: str) -> list[Report]:
+    def reports(self, title: str) -> list[Report]:
+        ctx = self.tables.scope
+        if ctx.workbook is None:
+            return []
         found = []
         for sheet in Table(ctx).find_sheets(title, on_missing=Decision.IGNORE):
-            section = self.section(sheet, f"{title}区")
+            # The four forms share the same columns. Their headers alone cannot identify a report.
+            kinds = {name for name, english in REPORTS.items() if compact(name) in compact(sheet.title) or english in compact(sheet.title)}
+            if not kinds:
+                for cell in filled_cells(sheet, row_max=10):
+                    value = compact(cell_text(cell))
+                    for name, english in REPORTS.items():
+                        if value in {compact(name), english, english + "report", name + english, english + name, name + english + "report", english + "report" + name}:
+                            kinds.add(name)
+                            self.tables.cite(sheet, cell.row_index, cell.col_index)
+            if kinds and title not in kinds:
+                continue
+            if kinds != {title}:
+                raise unable(f"工作表“{sheet.title}”有检验报告通用表头，尚不能确认所属分部。")
+            section = required_section(sheet, f"{title}区")
             header = section.resolved.header_row
             supplier = section.column(f"{title}供应商实测值")
             merged = ctx.ops.get_detailed_merge_info(sheet.ws, header, supplier.header_col)
@@ -332,14 +305,17 @@ class UaesInspection(Reader):
             found.append(Report(title, sheet, rows, band, ok_column, nok_column, header))
         return found
 
-    def all_reports(self, ctx: RuleContext) -> tuple[list[Report], list[str]]:
+    def all_reports(self) -> tuple[list[Report], list[str]]:
+        ctx = self.tables.scope
         found, missing = [], []
         for title in REPORTS:
-            reports = self.reports(ctx, title)
+            reports = self.reports(title)
             if not reports:
                 missing.append(title)
             found.extend(reports)
-        if missing and (self.untabled() or self.unread_pages()):
+        if missing:
+            self.cite_sheet_names()
+        if missing and (ctx.workbook is None or scanned_pages(str(self.doc.path))):
             raise unable(f"PDF原件未能读出表格，尚不能确认是否包含{'、'.join(missing)}，需人工复核。")
         return found, missing
 
@@ -354,10 +330,10 @@ class UaesInspection(Reader):
         rows = [report.header, report.header + 1, *(row.row_index for row in report.rows[:1])]
         marks = [compact(mark) for mark in EXEMPT_MARKS]
         for row in dict.fromkeys(rows):
-            for cell in self.cells(report.sheet, row_min=row, row_max=row):
-                written = self.raw(cell)
+            for cell in filled_cells(report.sheet, row_min=row, row_max=row):
+                written = cell_text(cell)
                 if compact(written) in marks or any(len(mark) > 2 and mark in compact(written) for mark in marks):
-                    self.cite(report.sheet, row, cell.col_index)
+                    self.tables.cite(report.sheet, row, cell.col_index)
                     return written
         return None
 
@@ -400,53 +376,16 @@ class UaesInspection(Reader):
         return outside, unknown, values
 
     def approvals(self) -> list[Any]:
-        return list({item.audit_id: item for item in [*self.batch_files(*APPROVAL_KINDS), *self.named_files(APPROVAL_NAMES)]}.values())
-
-    @rule("四报告要求列与实测值及OK")
-    def rule_2(self, ctx: RuleContext):
-        self.readable()
-        reports, missing = self.all_reports(ctx)
-        if missing:
-            return "NG", "文件缺少" + "、".join(missing) + "。"
-        violations, unknown, reminders, checked = [], [], [], 0
-        for report in reports:
-            rows = self.requirement_rows(report)
-            if not rows:
-                mark = self.exemption(report)
-                if mark is not None:
-                    reminders.append(f"{report.sheet.title}整表标注“{mark}”，按豁免视为要求列有内容；提示：建议供应商书面确认图纸与规范确未规定对应试验")
-                    continue
-                self.cite(report.sheet, report.header, report.rows[0].columns[f"{report.title}要求"].header_col if report.rows else 1)
-                violations.append(f"“{report.sheet.title}”要求列没有内容")
-                continue
-            for row in rows:
-                checked += 1
-                where = f"“{report.sheet.title}”第{row.row_index}行"
-                verdict = self.verdict(report, row.row_index)
-                over, open_, values = self.ranges(report, row)
-                requirement = row.value(f"{report.title}要求")
-                if over:
-                    violations.append(Place.of(f"{where}要求“{requirement}”实测值{'、'.join(value for value, _column in over)}超出要求范围", report.sheet, row.row_index, over[0][1]))
-                if verdict is False:
-                    violations.append(Place.of(f"{where}结果不是OK", report.sheet, row.row_index, report.nok_column or report.ok_column or 1))
-                elif verdict is None:
-                    unknown.append(Place.of(f"{where}结果栏没有可确认的OK", report.sheet, row.row_index, report.ok_column or 1))
-                unknown += open_
-                if limits(requirement) is not None and not values and not over and not open_:
-                    unknown.append(Place.of(f"{where}要求“{requirement}”没有供应商实测值", report.sheet, row.row_index, report.band[0]))
-        reminder = ("；" + "；".join(reminders)) if reminders else ""
-        if violations:
-            return "NG", "；".join(map(self.named, violations[:10])) + ("等" if len(violations) > 10 else "") + reminder + "。"
-        if unknown:
-            raise unable("检查程序未能确认：" + "；".join(map(self.named, unknown[:8])) + ("等" if len(unknown) > 8 else "") + reminder + "，需人工复核。")
-        return "PASS", f"四份报告共{checked}项要求的实测值均在要求范围内且结果为OK{reminder}。"
+        typed = related_files(self.batch, self.doc.file_version_id, APPROVAL_KINDS, customer="UAES")
+        named = named_files(self.batch, self.doc.file_version_id, APPROVAL_NAMES)
+        return list({item.audit_id: item for item in [*typed, *named]}.values())
 
     def signature_area(self, report: Report) -> tuple[int, int, int, int] | None:
         """(first row, first column, last row, last column) of a report's 供应商负责人 area: its label rows, from the
         label to the customer's sign-off on those rows."""
-        rows, columns = self.extent(report.sheet)
+        rows, columns = sheet_extent(report.sheet)
         markers = [compact(marker) for marker in SIGNATURE_MARKERS]
-        labels = [cell for cell in self.cells(report.sheet, row_min=report.header) if any(marker in compact(self.raw(cell)) for marker in markers)]
+        labels = [cell for cell in filled_cells(report.sheet, row_min=report.header) if any(marker in compact(cell_text(cell)) for marker in markers)]
         if not labels:
             return None
         first, last = min(cell.row_index for cell in labels), max(cell.row_index for cell in labels)
@@ -456,18 +395,18 @@ class UaesInspection(Reader):
             (
                 cell.col_index
                 for row in range(first, last + 1)
-                for cell in self.cells(report.sheet, row_min=row, row_max=row)
-                if cell.col_index > left and any(marker in compact(self.raw(cell)) for marker in customers)
+                for cell in filled_cells(report.sheet, row_min=row, row_max=row)
+                if cell.col_index > left and any(marker in compact(cell_text(cell)) for marker in customers)
             ),
             default=columns + 1,
         )
         return first, left, last, right - 1
 
     def pictures(self, report: Report) -> list[tuple[tuple[int, int, int, int], bytes | None]] | None:
-        path = str(self.audit_file.file_url)
+        path = str(self.doc.path)
         if path.lower().endswith(".pdf"):
             return None
-        cache = self.__dict__.setdefault("_sheet_pictures", {})
+        cache = self.sheet_pictures
         if report.sheet.title not in cache:
             try:
                 cache[report.sheet.title] = xls_pictures(path, report.sheet.title) if path.lower().endswith(".xls") else xlsx_pictures(path, report.sheet.title)
@@ -475,30 +414,23 @@ class UaesInspection(Reader):
                 cache[report.sheet.title] = None
         return cache[report.sheet.title]
 
-    def identity(self, ctx: RuleContext) -> tuple[str, str]:
+    def identity(self) -> tuple[str, str]:
+        ctx = self.tables.scope
         parts: set[str] = set()
         names: set[str] = set()
+        if ctx.workbook is None:
+            raise unable("原件未能读出表格，无法核实物料编号与名称。")
         for title in REPORTS:
             for sheet in Table(ctx).find_sheets(title, on_missing=Decision.IGNORE):
-                for cell in self.cells(sheet, row_max=6):
-                    match = re.match(r"\s*(.+?)\s*[:：]\s*(.+)", self.raw(cell), re.S)
+                for cell in filled_cells(sheet, row_max=6):
+                    match = re.match(r"\s*(.+?)\s*[:：]\s*(.+)", cell_text(cell), re.S)
                     if match and compact(match.group(1)) == compact("Part Number/零件号"):
                         parts.add(match.group(2).strip())
-                        self.cite(sheet, cell.row_index, cell.col_index)
+                        self.tables.cite(sheet, cell.row_index, cell.col_index)
                     if match and compact(match.group(1)) == compact("Part Name/零件名称"):
                         names.add(match.group(2).strip())
+                        self.tables.cite(sheet, cell.row_index, cell.col_index)
         return "、".join(sorted(parts)) or "未写", "、".join(sorted(names)) or "未写"
-
-    @rule("同物料号与名称的气泡图及双向对齐")
-    def rule_4(self, ctx: RuleContext):
-        part, name = self.identity(ctx)
-        embedded = [ws.title for ws in ctx.workbook.worksheets if any(compact(word) in compact(ws.title) for word in BUBBLE)]
-        found = self.named_files(BUBBLE)
-        if not found and not embedded:
-            self.need("气泡图", part=None if part == "未写" else part)
-            return "NG", f"同批次没有物料编号“{part}”、物料名称“{name}”的气泡图，ISIR内也没有气泡图页，缺少气泡图。"
-        places = [f"ISIR内工作表“{title}”" for title in embedded] + [f"同批次《{original_name(item)}》" for item in found]
-        raise unable(f"有可能的气泡图（{'、'.join(places)}），检查程序尚不能读取气泡图的件号与气泡编号，未能核对物料编号“{part}”、物料名称“{name}”及与ISIR尺寸项的双向对齐和逐项尺寸公差，需人工复核。")
 
     def release(self, item: Any, report_part: str) -> tuple[str, str, str, bool] | None:
         """Read the *subject* cell of a native, single-page C Sample Release Report, never a name or a remark.
@@ -513,7 +445,7 @@ class UaesInspection(Reader):
         if expected and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise OSError("本轮冻结关联资料已变化，不能完成本项核对。")
         with fitz.open(str(path)) as document:
-            if len(document) != 1 or self.unread_pages(str(path)):
+            if len(document) != 1 or scanned_pages(str(path)):
                 return None
             page = document[0]
             if "csamplereleasereport" not in compact(page.get_text()):
@@ -530,7 +462,7 @@ class UaesInspection(Reader):
                         if compact(label) == "公司名称name":
                             supplier = (row[col + 1] or "").strip()
                             if supplier and (box := table.rows[index].cells[col + 1]):
-                                self.witness({"kind": "pdf_region", "page": 1, "bbox": list(box)}, supplier, version_of(item))
+                                self.tables.reads.record({"kind": "pdf_region", "page": 1, "bbox": list(box)}, supplier, version_of(item))
                         if "uaesconditionofapproval/remark" in compact(label):
                             # Separate the printed footer from the customer remark, not arbitrary document words.
                             comment = re.split(r"UAES\s+Condition\s+of\s+approval\s*/\s*remark", label, flags=re.I)[-1]
@@ -538,11 +470,11 @@ class UaesInspection(Reader):
                             remark = re.sub(r"\s*\d{4}[./-]\d{1,2}[./-]\d{1,2}\s*$", "", remark).strip()
                             box = table.rows[index].cells[col]
                             if box and remark:
-                                self.witness({"kind": "pdf_region", "page": 1, "bbox": list(box)}, remark, version_of(item))
+                                self.tables.reads.record({"kind": "pdf_region", "page": 1, "bbox": list(box)}, remark, version_of(item))
                         if re.search(r"批准\s*[:：]\s*[^\s:：]+\s+\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", label or ""):
                             approved = True
                             if box := table.rows[index].cells[col]:
-                                self.witness({"kind": "pdf_region", "page": 1, "bbox": list(box)}, label, version_of(item))
+                                self.tables.reads.record({"kind": "pdf_region", "page": 1, "bbox": list(box)}, label, version_of(item))
                         if compact(label).rstrip(".") not in {"零件号", "partno", "partnumber", "零件号partno", "零件号partnumber"}:
                             continue
                         part = (row[col + 1] or "").strip()
@@ -559,139 +491,34 @@ class UaesInspection(Reader):
             # it may cover more than one part. Don't infer non-coverage from the heading alone.
             if report_part and report_part != part and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(report_part)}(?![A-Za-z0-9_.-])", page.get_text()):
                 return None
-            self.witness({"kind": "pdf_region", "page": 1, "bbox": list(box)}, part, version_of(item))
+            self.tables.reads.record({"kind": "pdf_region", "page": 1, "bbox": list(box)}, part, version_of(item))
             return part, supplier, remark, approved and uaes
 
     def supplier(self, report: Report) -> str | None:
         names = set()
-        for cell in self.cells(report.sheet, row_max=report.header):
-            match = re.fullmatch(r"\s*(?:Supplier\s*/\s*供应商|供应商(?:名称)?|Supplier)\s*[:：]\s*(.+?)\s*", self.raw(cell), re.I)
+        for cell in filled_cells(report.sheet, row_max=report.header):
+            match = re.fullmatch(r"\s*(?:Supplier\s*/\s*供应商|供应商(?:名称)?|Supplier)\s*[:：]\s*(.+?)\s*", cell_text(cell), re.I)
             if match:
                 names.add(match[1])
-                self.cite(report.sheet, cell.row_index, cell.col_index)
+                self.tables.cite(report.sheet, cell.row_index, cell.col_index)
         return names.pop() if len(names) == 1 else None
 
     def inline_review(self, report: Report, row: int) -> bool:
         # A named engineer on the offending row is not an explicit acceptance or denial (#r4.1).
-        for header in self.cells(report.sheet, row_max=report.header + 1):
-            if not re.search(r"顾客工程师|客户工程师|customer\s+engineer", self.raw(header), re.I):
+        for header in filled_cells(report.sheet, row_max=report.header + 1):
+            if not re.search(r"顾客工程师|客户工程师|customer\s+engineer", cell_text(header), re.I):
                 continue
             col = header.col_index
             if report.sheet.cell(row, col).has_data():
-                self.cite(report.sheet, row, col)
+                self.tables.cite(report.sheet, row, col)
                 return True
             pictures = self.pictures(report)
             if pictures is None or any(top <= row <= bottom and left <= col <= right for (top, left, bottom, right), _ in pictures):
                 return True
         return False
 
-    @rule("尺寸报告实测值列数与超差")
-    def rule_1(self, ctx: RuleContext):
-        self.readable()
-        reports = self.reports(ctx, "尺寸报告")
-        if not reports:
-            if self.untabled():
-                raise unable("PDF原件未能读出表格，尚不能确认是否包含尺寸报告，需人工复核。")
-            return "NG", "缺少尺寸报告。"
-        notes, wrong, outside, unknown, skipped = [], [], [], [], 0
-        exceedances: list[tuple[str, str, bool]] = []
-        indexes: list[str] = []
-        for report in reports:
-            filled = [column for column in report.band if any(report.sheet.cell(row.row_index, column).has_data() for row in report.rows)]
-            where = f"尺寸报告“{report.sheet.title}”"
-            if not filled or len(filled) % 3:
-                self.cite(report.sheet, report.header, report.band[0])
-                wrong.append(f"{where}实测值有读数的列数为{len(filled)}，不是3或3的倍数")
-                continue
-            notes.append(f"{where}实测值有读数的列数为{len(filled)}")
-            for row in self.requirement_rows(report):
-                indexes.append(str(row.value(f"{report.title}序号")))
-                over, open_, _values = self.ranges(report, row)
-                requirement = row.value(f"{report.title}要求")
-                if limits(requirement) is None and bare(requirement):
-                    skipped += 1
-                if over:
-                    self.cite(report.sheet, row.row_index, row.columns[f"{report.title}要求"].header_col)
-                    exceedances.append((str(row.value(f"{report.title}序号")), str(requirement), self.inline_review(report, row.row_index)))
-                    outside.append(
-                        Place.of(f"“{report.sheet.title}”第{row.row_index}行要求“{requirement}”实测值{'、'.join(value for value, _column in over)}超差", report.sheet, row.row_index, over[0][1])
-                    )
-                unknown += open_
-        if wrong:
-            return "NG", "；".join(wrong) + "。"
-        if outside:
-            listed = "；".join(map(self.named, outside[:8])) + ("等" if len(outside) > 8 else "")
-            approvals = self.approvals()
-            if not approvals and not any(signed for _, _, signed in exceedances):
-                self.need("顾客工程批准或偏差许可")
-                return "NG", f"{listed}；同批次没有顾客工程批准或偏差许可，按超差判不通过。"
-            part, _ = self.identity(ctx)
-            for ws in ctx.workbook.worksheets:
-                if "cover" not in compact(ws.title) and "封面" not in ws.title:
-                    continue
-                for cell in self.cells(Sheet(ctx, ws), row_max=40):
-                    match = re.fullmatch(r"\s*零件号\s*/\s*Subject Number\s*[:：]\s*(.+?)\s*", str(cell.value() or ""), re.I)
-                    if match and match[1].strip() and match[1].strip() != part:
-                        part = ""
-            suppliers = {self.supplier(report) for report in reports}
-            details, pending, native = [], [], []
-            unresolved_subject = not part or part == "未写" or "、" in part
-            unverified_release = False
-            for item in approvals:
-                if unresolved_subject:
-                    continue
-                release = self.release(item, part)
-                if not release:
-                    pending.append(item)
-                    continue
-                other, supplier, remark, approved = release
-                summary = f"《{original_name(item)}》第1页零件号{other}"
-                if other != part:
-                    details.append(summary + "，不同零件")
-                    continue
-                if len(suppliers) == 1 and None not in suppliers and supplier and supplier not in suppliers:
-                    details.append(summary + "，供应商不同")
-                    continue
-                broad = re.fullmatch(r"(?:经检验[,，]?)?(?:产品的?)?(?:尺寸(?:[、,，](?:材料|性能|试装))*均?合格[,，]?)?(?:满足使用要求[,，]?)?(?:产品)?(?:完全认可)?[。.]?", compact(remark))
-                if broad and re.search("合格|完全认可", remark):
-                    details.append(summary + "，仅笼统认可、未指向超差项")
-                    continue
-                acceptance = re.fullmatch(r"(?:同意|接受)第([^项]+)项尺寸偏差[，,]要求[:：]([^，,；;]+)[，,](?:本次实测超差予以接受|同意本次实测值)[。.]*", remark.strip())
-                if acceptance and approved and suppliers == {supplier} and supplier:
-                    native.append((acceptance[1].strip(), compact(acceptance[2])))
-                elif not approved:
-                    # The form was read, but its customer authority/sign-off was not established.
-                    unverified_release = True
-                else:
-                    pending.append(item)
-            # At most one extra text request per audited report, regardless of the number of permits/items.
-            observed = read_releases(self, pending)
-            states = []
-            for index, requirement, inline in exceedances:
-                dispositions = {item_disposition(observed.get(version_of(item)), part, suppliers, index, requirement, indexes.count(index) == 1) for item in pending}
-                dispositions.update("covered" if requirement_text == compact(requirement) else "unknown" for item_index, requirement_text in native if item_index == index)
-                if unresolved_subject or unverified_release or "unknown" in dispositions or {"covered", "refused"} <= dispositions:
-                    states.append("unknown")
-                elif "covered" in dispositions:
-                    states.append("covered")
-                elif inline or dispositions == {"other"}:
-                    states.append("unknown")
-                else:
-                    states.append("uncovered")
-            suffix = "；".join(dict.fromkeys(details))
-            if "uncovered" in states:
-                self.need("覆盖该超差项的顾客工程批准或偏差许可", part=part or None)
-                return "NG", f"{listed}；检验报告零件号{part}；{suffix}；至少一项超差无对应批准。"
-            if "unknown" in states:
-                raise unable(f"{listed}；{suffix}；尚不能确定每项是否获顾客明确接受（未明用途的逐项署名不作裁决），需人工复核。")
-            notes.append("本批超差项均有明确对应本件和超差项的顾客批准")
-        if unknown:
-            raise unable("；".join(notes) + "；检查程序未能确认：" + "；".join(map(self.named, unknown[:8])) + ("等" if len(unknown) > 8 else "") + "，需人工复核是否超差。")
-        note = f"（{skipped}项要求只写名义值、报告上没有公差，未按区间核对）" if skipped else ""
-        return "PASS", "；".join(notes) + f"；未发现未经批准的超差{note}。"
-
     def picture(self, data: bytes | None) -> dict[str, Any]:
-        cache = self.__dict__.setdefault("_picture_facts", {})
+        cache = self.picture_facts
         key = hashlib.sha256(data or b"").hexdigest()
         if key not in cache:
             if data is None:
@@ -702,80 +529,5 @@ class UaesInspection(Reader):
                 output = BytesIO()
                 with Image.open(BytesIO(data)) as image:
                     image.convert("RGB").save(output, format="PNG")
-                cache[key] = self.transcribe(output.getvalue(), PICTURE_PROMPT, PICTURE_SCHEMA, "样品检验报告签署区的图片")
+                cache[key] = transcribe([output.getvalue()], PICTURE_PROMPT, PICTURE_SCHEMA)
         return cache[key]
-
-    @rule("有要求的报告供应商负责人签字与印章")
-    def rule_3(self, ctx: RuleContext):
-        self.readable()
-        reports, missing = self.all_reports(ctx)
-        if missing:
-            return "NG", "文件缺少" + "、".join(missing) + "。"
-        applicable = [report for report in reports if self.requirement_rows(report) or self.exemption(report) is not None]
-        if not applicable:
-            return "NA", "四份报告均在，要求列都没有内容，本条没有须签字的报告（要求列本身按IR:2判）。"
-        unsigned, unknown, signed, seals, open_seal = [], [], [], [], False
-        from openpyxl.utils.cell import get_column_letter
-
-        for report in applicable:
-            area = self.signature_area(report)
-            if area is None:
-                unsigned.append(f"“{report.sheet.title}”没有供应商负责人签署区")
-                continue
-            first, left, last, right = area
-            self.cite(report.sheet, first, left)
-            pictures = self.pictures(report)
-            if pictures is None:
-                unknown.append(f"“{report.sheet.title}”签署区的图片")
-                continue
-            inside = [(anchor, data) for anchor, data in pictures if first <= anchor[0] <= last and left <= anchor[1] <= right]
-            if not inside:
-                near = any(top <= last and bottom >= first and col <= right and end >= left for (top, col, bottom, end), _ in pictures)
-                if near:
-                    unknown.append(f"“{report.sheet.title}”供应商签署区与邻栏图片重叠，无法确定签字归属")
-                else:
-                    unsigned.append(f"“{report.sheet.title}”供应商负责人处没有签字")
-                continue
-            facts = [(anchor, self.picture(data)) for anchor, data in inside]
-            for anchor, fact in facts:
-                locator = {"kind": "xlsx_range", "sheet": report.sheet.title, "start": f"{get_column_letter(anchor[1])}{anchor[0]}", "end": f"{get_column_letter(anchor[3])}{anchor[2]}"}
-                if fact.get("handwritten_signature") or fact.get("ink_seal"):
-                    self.witness(locator, "签署区的签名" if fact.get("handwritten_signature") else "签署区的印章", visual=True)
-            marks = [fact.get("handwritten_signature") for _anchor, fact in facts]
-            if True in marks:
-                signed.append(report.sheet.title)
-            elif None in marks:
-                unknown.append(f"“{report.sheet.title}”供应商负责人处图片是否为手写签名")
-            else:
-                unsigned.append(f"“{report.sheet.title}”供应商负责人处没有手写签字")
-            supplier = self.supplier(report)
-            stamps = []
-            for anchor, fact in facts:
-                stamp = fact.get("ink_seal")
-                if stamp is True:
-                    issuer, kind = fact.get("issuer"), fact.get("seal_type")
-                    if not issuer or not supplier or anchor[3] > right or anchor[2] > last + 1:
-                        stamp = None  # illegible issuer or ambiguous overlap with another area
-                    elif issuer.strip() != supplier:
-                        stamp = False
-                    elif kind != "company":
-                        stamp = None  # especially a quality-inspection-only seal: pending IR:3#r4.1
-                    self.witness(
-                        {"kind": "xlsx_range", "sheet": report.sheet.title, "start": f"{get_column_letter(anchor[1])}{anchor[0]}", "end": f"{get_column_letter(anchor[3])}{anchor[2]}"},
-                        f"章面归属：{issuer or '不清'}；章类：{kind or '不清'}",
-                        visual=True,
-                    )
-                stamps.append(stamp)
-            if True in stamps:
-                seals.append(report.sheet.title)
-            elif None in stamps:
-                open_seal = True
-        if unsigned:
-            return "NG", "；".join(unsigned) + "。"
-        if unknown:
-            raise unable("检查程序未能核实" + "、".join(unknown) + "，需人工复核。")
-        if not seals:
-            if open_seal:
-                raise unable("供应商负责人均已签字；签署区图片是否为供应商印章未能核实，需人工复核。")
-            return "NG", "要求的供应商负责人均已签字（" + "、".join(signed) + "），但签署区没有任何有效印章，签署不完整。"
-        return "PASS", "有要求的报告（" + "、".join(signed) + "）供应商负责人均已签字，签署区有供应商印章（" + "、".join(seals) + "）。"

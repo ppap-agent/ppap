@@ -14,9 +14,9 @@
 
 读取时，先用原生结构和明确、可解释的业务知识；只有这些不足以核实条款所需事实时，才用模型补读。只发送必要的原文，重复内容去重，按文件和条款合批，不逐行调用。新增模型读取要有不随明细行数增长的调用上限；后一步确实依赖前一步发现时，才拆成有上限的多步。超出读取范围要说明尚未核实，不得用模型猜测原件缺项或改写已核实的事实。
 
-## U02 和 U03 的条款函数
+## 按条款号找到判定
 
-在对应目录的 `checker.py` 搜索 `@clause("MCMP:1"` 或 `@clause("LAB:1"`，即可找到审核入口。函数读取原件，保留位置，用普通 Python 表达式组合客户要求。条款号用于登记，文件类型和条款号均由现有审核入口绑定。
+UAES 的条款函数用客户条款号登记。例如，材料规范的 `MSPEC:1` 在 U10，订货规范的 `ORD:1` 在 U14。在类型目录的 `checker.py` 搜索条款号，就能找到判定。传入本地原件即可检查，需要比对其他文件时再传同批资料。
 
 ```python
 from pathlib import Path
@@ -26,11 +26,37 @@ result = laboratory_accreditation(Path("实验室资质证书.xlsx"))
 print(result.status, result.suggestions, result.evidence)
 ```
 
-`audit.tools.visual.is_present` 将观察结果转成真、假或未知。调用方明确指定字段已查看但看不清时的含义。测量报告使用 `unreadable=None`，实验室证书使用 `unreadable=False`。尚未读取的字段在两条规则中都保持未知。
+在条款函数中用 `ok`、`ng`、`unable` 或 `na` 返回判定、理由、依据。条款只声明一次编号。`rules.json` 保存客户条文。公共工具按定位、读取、目视、同批和比对组织，见[检查工具索引](src/audit/tools/README.md)。
 
-`audit.tools.compare.all_of` 组合各项必需条件，`any_of` 组合可替代条件。一个反例可以确定前者为假，一个已核实的标识可以确定后者为真。空输入返回未知。工具只计算逻辑值，条款保留各项理由和位置，并给出最终结论。
+一条规则包含多项独立要求时，每项核对自己的原件依据。例如 `U09/checker.py` 的 `PKG:1` 分别检查包装内容和供应商签署。正文已证实缺项时仍检查签署。签字看不清就指出哪个角色待核实，已证实的缺项都写进理由。跨文件比对见 `U10/checker.py` 的 `MSPEC:1`，主件和对端各自引用自己的文件版本与位置。
 
-## 使用工厂入口的检查程序
+目视工具的 `reading.state(field)` 保留原件观察。条款用 `is_present(state, unreadable=False)` 表达证书标识必须可辨，用 `is_present(state, unreadable=None)` 表达测量报告上的签章看不清时须复核。用 `any_of` 组合六类可接受的认可标识，用 `all_of` 组合各项必需条件。两个操作均接受普通 Python 可迭代对象，结果为真、假或未知。
+
+实验室资质的文件入口读取原件，再调用同一文件中的 `assess_accreditation`。修改业务条件时可以直接传观察值。下面的证书在审核日有效，但报告晚于截止日一天，因此结果为 NG。
+
+```python
+from datetime import date
+from audit.checkers.uaes.U03.checker import assess_accreditation
+
+decision = assess_accreditation(
+    date(2026, 6, 30),
+    as_of=date(2026, 6, 29),
+    marks={"iso17025": "present", "cnas": "present", "issuer_seal": "present", "lab_name": "present"},
+    holder="甲实验室",
+    reports=[("试验报告", {"甲实验室"}, date(2026, 7, 1))],
+)
+assert decision.status == "NG"
+```
+
+运行日期边界和 Word、Excel 原件的检查用例。
+
+```sh
+uv run --no-sync pytest -q packages/audit/tests/test_uaes_lab_qualification.py
+```
+
+## 使用工厂入口的叶子
+
+对于 `rules.json` 中仍绑定 `checker:create_audit` 的类型，按下面的约定维护。
 
 | 位置 | 放什么 | 不放什么 |
 |---|---|---|
@@ -41,7 +67,7 @@ print(result.status, result.suggestions, result.evidence)
 
 ### checker.py
 
-使用工厂入口的叶子采用以下写法。
+每个叶子都是下面这 8 行，只改第一行说明里的叶子编号：
 
 ```python
 """UAES U08 runs the uaes reader implementation for each bound clause."""

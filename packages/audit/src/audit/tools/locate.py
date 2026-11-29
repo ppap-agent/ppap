@@ -2,18 +2,91 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 
 from documents.files.text_rows import has_word_headers_or_media, pdf_page_text, unread_text_reason
+from documents.original import Original
 from documents.pdf import PdfSpec
+from documents.table.address import ref
+from documents.table.reader import effective
 
 from audit.clause_scope import ClauseScope
 from audit.contracts import AuditEvidence, EvidenceSource
-from audit.document_tools import Original, ref
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.evidence import cell_locator
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, has_unread_content, located_text, table_view
+
+
+def title_key(value: object) -> str:
+    normalized = unicodedata.normalize("NFKC", str(value if value is not None else "")).casefold()
+    return re.sub(r"[\s:：()（）\[\]【】_.。-]", "", normalized)
+
+
+def source_title_location(data: dict[str, Any], titles: Iterable[str]) -> dict[str, Any] | None:
+    """Find a complete native title; body references and row data are not titles."""
+    normalized_titles = {title_key(title) for title in titles} - {""}
+    if not normalized_titles:
+        return None
+    names = "|".join(re.escape(title) for title in sorted(normalized_titles, key=len, reverse=True))
+    # A form number and revision can surround a title. Arbitrary words cannot.
+    pattern = re.compile(r"(?:(?:apqp|ppap)|[a-z]{0,8}[0-9][0-9/]*[a-z]?)?(?:" + names + r"){1,3}(?:(?:v|rev|revision)[0-9]+[a-z]?)?")
+
+    def matches(value):
+        return pattern.fullmatch(title_key(value)) is not None
+
+    own_title_labels = {"标题", "表名", "图名", "文件名称", "文档名称", "title", "documenttitle", "documentname", "tablename"}
+
+    def heading_context(text, current):
+        if not text.strip():
+            return current
+        if title_key(text) in own_title_labels:
+            return True
+        # A company banner can precede a document's own title. Other native
+        # text does not prove that a later block is a heading rather than data.
+        return current and re.search(r"(?:公司|company|ltd\.?|limited|inc\.?|gmbh)\s*$", text, re.IGNORECASE) is not None
+
+    for table in data.get("tables", []):
+        if matches(table["id"]):
+            return {"table": table["id"]}
+        own_context = True
+        for row in range(1, min(5, table["rows"]) + 1):
+            cells: dict[str, tuple[int, dict]] = {}
+            for column in range(1, table["cols"] + 1):
+                cell = effective(table, row, column)
+                if cell["state"] != "known" or title_key(cell.get("value")):
+                    cells.setdefault(cell["anchor"], (column, cell))
+            for column, observed in cells.values():
+                # A title is standalone (merged cells count once), or explicitly
+                # labelled as this document's title. Row data is not a title.
+                previous = effective(table, row, column - 1) if column > 1 else {}
+                own_title = previous.get("state") == "known" and title_key(previous.get("value")) in own_title_labels
+                if (len(cells) == 1 and own_context or own_title) and observed["state"] == "known" and matches(observed.get("value")):
+                    return {"table": table["id"], "row": row, "column": column}
+            if len(cells) == 1:
+                _, observed = next(iter(cells.values()))
+                own_context = observed["state"] == "known" and heading_context(str(observed.get("value") or ""), own_context)
+            elif cells:
+                own_context = False
+    # DOCX/PDF titles need their native location, not synthetic spreadsheet cells.
+    own_context = True
+    for index, paragraph in enumerate(data.get("paragraphs", [])[:3], 1):
+        text = paragraph.get("text", "")
+        if matches(text) and own_context:
+            return {"kind": "docx_paragraph", "paragraph": index}
+        own_context = heading_context(text, own_context)
+    for page in data.get("pages", [])[:1]:
+        own_context = True
+        for index, block in enumerate(page.get("blocks", [])[:3], 1):
+            text = block.get("text", "")
+            if matches(text) and own_context:
+                return {"kind": "pdf_block", "page": page.get("page", 1), "block": index}
+            own_context = heading_context(text, own_context)
+    return None
 
 
 @dataclass(frozen=True)

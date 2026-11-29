@@ -9,6 +9,11 @@ def compact(value: object) -> str:
     return "".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split()).casefold().rstrip(":：")
 
 
+def label_key(value: object) -> str:
+    """Comparable column label. A false or zero cell carries no label text."""
+    return compact(value or "")
+
+
 def all_of(values: Iterable[bool | None]) -> bool | None:
     """A counterexample settles a conjunction. An empty or incomplete observation cannot prove it."""
     observed = set(values)

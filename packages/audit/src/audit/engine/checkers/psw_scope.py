@@ -75,10 +75,12 @@ class _Objects:
     """One execution-local projection; original files and business rules stay fixed."""
 
     def __init__(self, audit: AuditInput, digest: str, cache: dict):
+        from documents.pdf.observations import valid_pdf_bbox
+
         from audit.engine.checkers.pdf_field_region import pdf_field_region
         from audit.engine.checkers.psw_checkbox_evidence import read_disposition_facts
-        from audit.engine.checkers.visual_facts import VisualFactsUnavailable, _native_disposition_texts, _region_may_hold_stamp
-        from audit.pdf_tables import valid_pdf_bbox
+        from audit.engine.checkers.visual_facts import _native_disposition_texts, _region_may_hold_stamp
+        from audit.tools.visual import VisualFactsUnavailable
 
         self.audit, self.digest, self.cache = audit, digest, cache
         self.warrants: list[int] = []
@@ -203,7 +205,8 @@ class _Objects:
         self.sources.append((({**locator, "file_version_id": self.audit.audit_id}, excerpt), kwargs))
 
     def read(self, pages: list[int], fields: dict[str, str]) -> None:
-        from audit.engine.checkers.visual_facts import VisualFactsUnavailable, _pdf_images
+        from audit.engine.checkers.visual_facts import _pdf_images
+        from audit.tools.visual import VisualFactsUnavailable
 
         selected: dict[str, list[str]] = {}
         for number in pages:

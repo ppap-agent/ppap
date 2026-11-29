@@ -6,23 +6,11 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from .document_tools import TableReader, col_number, effective, ref
+from documents.pdf.observations import valid_pdf_bbox
+from documents.table.address import col_number, ref
+from documents.table.reader import EvidenceBudget, TableReader, effective
+
 from .models import ExcelCell, ExcelRange, Locator, PdfBlock, PdfCell, PublishedClause, WordCell, WordParagraph
-from .pdf_tables import valid_pdf_bbox
-
-
-class EvidenceLimitError(ValueError):
-    """Host work limit; changing a model's evidence claims cannot repair it."""
-
-
-@dataclass
-class EvidenceBudget:
-    remaining: int = 1_000_000
-
-    def consume(self, steps: int) -> None:
-        self.remaining -= steps
-        if self.remaining < 0:
-            raise EvidenceLimitError("Evidence resolution budget exceeded")
 
 
 @dataclass(frozen=True)

@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from audit.document_tools import ParserLimitError
-from audit.evidence import EvidenceLimitError
 from audit.protocol import GuestFault
+from documents.read_limits import ParserLimitError
+from documents.table.reader import EvidenceLimitError
 
 from agent.execution.guest_model import ModelProtocolError
 from agent.execution.secure_files import read_json

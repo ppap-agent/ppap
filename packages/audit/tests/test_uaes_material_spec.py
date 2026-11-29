@@ -1,0 +1,113 @@
+"""Check a material specification with the original records that establish its verdict."""
+
+import json
+
+import fitz
+import pytest
+from audit.checkers.uaes.U10.checker import material_specification
+from audit.contracts import AuditInput, GroupContextInput
+from docx import Document
+from openpyxl import Workbook
+
+
+@pytest.fixture
+def specification(tmp_path, monkeypatch):
+    path = tmp_path / "材料规范.docx"
+    doc = Document()
+    doc.add_paragraph()
+    doc.add_paragraph("牌号：AA")
+    doc.add_paragraph("执行标准：STD 1")
+    doc.save(path)
+
+    def stamp(item, fields, witness, **kwargs):
+        witness({"kind": "docx_paragraph", "paragraph": 1}, "印迹", visual=True)
+        return {"controlled_stamp": True}
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", stamp)
+    return path
+
+
+def check(specification, drawing):
+    reference = AuditInput(audit_id="drawing-version", file_url=str(drawing))
+    result = material_specification(specification, GroupContextInput(by_doc_type={"图纸": [reference]}))
+    sources = [(json.loads(item.locator), item.excerpt) for item in result.evidence.sources]
+    assert result.checks_performed == len(sources)
+    assert [(loc["paragraph"], text) for loc, text in sources if loc["file_version_id"] == specification.name and "fact" in loc] == [(2, "AA"), (3, "STD 1")]
+    return result, [(loc, text) for loc, text in sources if loc["file_version_id"] == "drawing-version"]
+
+
+@pytest.mark.parametrize(("grade", "expected"), [("AA", "PASS"), ("BB", "NG")])
+def test_two_word_originals_cite_both_records(specification, tmp_path, grade, expected):
+    path = tmp_path / "图纸.docx"
+    drawing = Document()
+    drawing.add_paragraph(f"牌号：{grade}")
+    drawing.add_paragraph("执行标准：STD 1")
+    drawing.save(path)
+    result, sources = check(specification, path)
+    assert (result.status, result.checks_performed) == (expected, 5)
+    assert [(loc["paragraph"], text) for loc, text in sources] == [(1, grade), (2, "STD 1")]
+
+
+def test_combined_field_cites_its_value_cell(specification, tmp_path):
+    path = tmp_path / "图纸.xlsx"
+    book = Workbook()
+    book.active.append(["材料", "ＡＡ STD 1"])
+    book.save(path)
+    book.close()
+    result, [(loc, text)] = check(specification, path)
+    assert (result.status, result.checks_performed) == ("PASS", 4)
+    assert (loc["sheet"], loc["cell"], text) == ("Sheet", "B1", "ＡＡ STD 1")
+
+
+def test_word_table_text_points_into_its_cell_not_a_body_paragraph(specification, tmp_path):
+    path = tmp_path / "图纸.docx"
+    drawing = Document()
+    drawing.add_paragraph("标题")
+    row = drawing.add_table(rows=1, cols=3).rows[0]
+    row.cells[0].merge(row.cells[1])
+    row.cells[2].text = "材料：AA STD 1"
+    drawing.save(path)
+    result, [(loc, text)] = check(specification, path)
+    assert result.status == "PASS"
+    assert (loc["kind"], loc["table"], loc["row"], loc["column"]) == ("docx_cell", 1, 1, 3)
+    assert text in Document(path).tables[0].cell(0, 2).text
+
+
+@pytest.mark.parametrize(("field", "expected"), [("AA STD 1", "PASS"), (None, "UNABLE")])
+def test_drawing_title_cites_the_rendered_region(specification, tmp_path, monkeypatch, field, expected):
+    path = tmp_path / "图纸.pdf"
+    with fitz.open() as drawing:
+        page = drawing.new_page(width=200, height=300)
+        page.insert_text((12, 20), "Drawing")
+        drawing.save(path)
+
+    def transcribe(images, prompt, schema):
+        assert len(images) == 1 and images[0].startswith(b"\x89PNG")
+        return {"material": field}
+
+    monkeypatch.setattr("audit.checker_lib.uaes.material_spec.transcribe", transcribe)
+    result, [(loc, text)] = check(specification, path)
+    assert (result.status, result.checks_performed) == (expected, 4)
+    assert (loc["kind"], loc["page"], loc["bbox"], text) == ("pdf_region", 1, pytest.approx([110, 210, 200, 300]), field or "")
+
+
+def test_no_counterpart_leaves_grade_check_inapplicable(specification):
+    result = material_specification(specification)
+    assert (result.status, result.checks_performed) == ("NA", 1)
+
+
+def test_incomplete_record_cites_the_field_that_was_read(specification, tmp_path):
+    path = tmp_path / "图纸.docx"
+    drawing = Document()
+    drawing.add_paragraph("牌号")
+    drawing.add_paragraph("AA")
+    drawing.save(path)
+    result, sources = check(specification, path)
+    assert result.status == "UNABLE"
+    assert [(loc["paragraph"], text) for loc, text in sources] == [(1, "牌号"), (2, "AA")]
+
+
+@pytest.mark.parametrize(("unavailable", "status"), [("图纸", "UNABLE"), (None, "UNABLE"), ("包装方案", "NA")])
+def test_missing_bytes_and_unsubmitted_counterpart_are_distinct(specification, unavailable, status):
+    batch = GroupContextInput(unavailable_files={"missing-version": unavailable})
+    assert material_specification(specification, batch).status == status

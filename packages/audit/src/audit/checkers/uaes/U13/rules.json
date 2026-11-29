@@ -18,8 +18,5 @@
       "severity": "C"
     }
   ],
-  "directory_coverage": "complete",
-  "checker_binding": {
-    "PHOTO:1": "checker:create_audit"
-  }
+  "directory_coverage": "complete"
 }

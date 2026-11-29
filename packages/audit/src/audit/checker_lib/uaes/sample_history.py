@@ -8,12 +8,23 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import date
-from typing import Any
+from typing import Any, Iterator
 
-from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes.reader import HOLLOW, PLACEHOLDERS, Place, Reader, compact, resource, unable
+from documents.files.text_rows import scanned_pages
+from documents.original import Original
+
+from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED, combine
+from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, cell_text, cited_cell, filled_cells, sheet_extent
+from audit.clauses import UnreadableOriginal, Verdict, unable
+from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.rule_engine import RuleContext, Sheet
+from audit.tools.compare import compact
+from audit.tools.read import FormInputError, evidence_source, table_view, worksheets
 
 # SSH:1: the five fields of the 工程更改一览表 and the spellings taken as the same field ("含义相近的，按满足要求处理";
 # the clause names "变更说明""更改日期""修订记录" as such spellings, and 日期/变更时间/变更日期 for 时间).
@@ -50,7 +61,7 @@ def _hits(text: str, words: tuple[str, ...]) -> bool:
     return any(compact(word) in text for word in words)
 
 
-def _day(value: Any) -> date | None:
+def sample_date(value: Any) -> date | None:
     from audit.engine.checkers.date_utils import normalize_excel_date
 
     if hasattr(value, "date") and callable(value.date):
@@ -68,152 +79,133 @@ def _day(value: Any) -> date | None:
     return found if isinstance(found, date) else None
 
 
-class UaesSampleHistory(Reader):
-    DOCUMENT = ((), (), ())
+@dataclass
+class HistoryHeader:
+    sheet: Sheet
+    row: int
+    columns: dict[str, list[tuple[int, str]]]
+    written: list[tuple[int, str]]
+    missing: list[str]
 
-    EXTRA_RESOURCE = resource(DOCUMENT)
+    def description(self, carrier: str) -> str:
+        return f"{carrier}“{self.sheet.title}”第{self.row}行表头（{'、'.join(text for _, text in self.written)}）"
 
-    @staticmethod
-    def sheets(ctx: RuleContext) -> list[Sheet]:
-        return [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
 
-    def readable(self) -> None:
-        if unread := self.unread_pages():
-            raise unable(f"原件第{'、'.join(map(str, unread))}页为扫描页（没有文字层），检查程序不读取扫描件，需人工复核。")
+@dataclass
+class DeliveryRecords:
+    count: int = 0
+    blank: list[Place] = field(default_factory=list)
+    placeholder: list[Place] = field(default_factory=list)
+    future: list[Place] = field(default_factory=list)
+    invalid_date: tuple[int, str] | None = None
+    unclear_boundary: int | None = None
 
-    def titled(self, ctx: RuleContext, words: tuple[str, ...]) -> bool:
-        return any(_hits(compact(sheet.title), words) or any(_hits(compact(self.raw(cell)), words) for cell in self.cells(sheet)) for sheet in self.sheets(ctx))
 
-    def header(self, ctx: RuleContext, names: dict[str, tuple[str, ...]], titled: tuple[str, ...]):
+@dataclass
+class HistoryTables:
+    """The inspected original, with the header cells and row findings this clause cites."""
+
+    doc: Original
+    scope: RuleContext
+    sheets: list[Sheet]
+    conversion: AuditEvidence | None
+    limitation: str
+    citations: list[EvidenceSource] = field(default_factory=list)
+
+    def cite(self, sheet: Sheet, row: int, column: int) -> None:
+        if self.doc.path.suffix.lower() == ".pdf":
+            return
+        locator, value = cited_cell(self.scope, sheet.ws, row, column)
+        source = evidence_source(self.doc.file_version_id, locator, " ".join(("" if value is None else str(value)).split()))
+        if len(self.citations) < 40 and source not in self.citations:
+            self.citations.append(source)
+            self.scope.record_execution()
+
+    def named(self, place: Place) -> str:
+        if place.cell is not None:
+            self.cite(*place.cell)
+        return str(place)
+
+    def conclude(self, assess: Callable[[str, AuditEvidence | None], Verdict], reason: str) -> Verdict:
+        evidence = self.conversion
+        if self.citations:
+            suffix: Any = self.doc.path.suffix.lower()[1:]
+            evidence = AuditEvidence(required="structure_or_visual", used="structure", source_format=suffix, prepared_format=suffix, sources=tuple(self.citations))
+        verdict = assess(reason, evidence)
+        if verdict.status == "PASS" and self.limitation:
+            verdict = unable(f"{verdict.reason}；{self.limitation}", evidence)
+        return replace(verdict, scope=self.scope, priority="P1")
+
+    def titled(self, words: tuple[str, ...]) -> bool:
+        return any(_hits(compact(sheet.title), words) or any(_hits(compact(cell_text(cell)), words) for cell in filled_cells(sheet)) for sheet in self.sheets)
+
+    def header(self, names: dict[str, tuple[str, ...]], titled: tuple[str, ...]) -> HistoryHeader | None:
         """The header row, under a title of `titled` (in the sheet name or a cell above), naming most of `names`:
         (sheet, row, name -> [(column, written header)])."""
         best = None
-        for sheet in self.sheets(ctx):
+        for sheet in self.sheets:
+            cells = [(cell.row_index, cell.col_index, cell_text(cell)) for cell in filled_cells(sheet)]
+            first_title = 0 if _hits(compact(sheet.title), titled) else min((row for row, _, value in cells if _hits(compact(value), titled)), default=None)
+            if first_title is None:
+                continue
             rows: dict[int, dict[str, list[tuple[int, str]]]] = {}
-            for cell in self.cells(sheet):
-                text = compact(self.raw(cell))
-                if not text or len(text) > 30:
+            for row, column, value in cells:
+                text = compact(value)
+                if row < first_title or not text or len(text) > 30:
                     continue
                 for name, words in names.items():
                     if _hits(text, words):
-                        rows.setdefault(cell.row_index, {}).setdefault(name, []).append((cell.col_index, self.raw(cell)))
+                        rows.setdefault(row, {}).setdefault(name, []).append((column, value))
             for row, mapped in rows.items():
-                above = [compact(self.raw(cell)) for cell in self.cells(sheet, row_max=row)]
-                if not (_hits(compact(sheet.title), titled) or any(_hits(text, titled) for text in above)):
-                    continue
                 if best is None or len(mapped) > len(best[2]):
                     best = (sheet, row, mapped)
-        return best
-
-    def written(self, sheet: Sheet, row: int) -> list[tuple[int, str]]:
-        found = [(cell.col_index, self.raw(cell)) for cell in self.cells(sheet, row_min=row, row_max=row)]
-        for column, _text in found:
+        if best is None:
+            return None
+        sheet, row, mapped = best
+        written = [(cell.col_index, cell_text(cell)) for cell in filled_cells(sheet, row_min=row, row_max=row)]
+        for column, _ in written:
             self.cite(sheet, row, column)
-        return found
+        return HistoryHeader(sheet, row, mapped, written, [name for name in names if name not in mapped])
 
-    @rule("工程更改一览表及五个字段")
-    def rule_1(self, ctx: RuleContext):
-        self.readable()
-        if not self.titled(ctx, (HISTORY_TITLE,)):
-            if self.untabled():
-                raise unable("PDF原件未能转换出表格，检查程序未能确认是否有“工程更改一览表”，需人工复核。")
-            return "NG", "文件中没有“工程更改一览表”。"
-        found = self.header(ctx, FIELDS, (HISTORY_TITLE,))
-        if found is None:
-            return "NG", "工程更改一览表没有可识别的表头，缺项目、零件号、变更内容简述、变更原因、时间五个字段。"
-        sheet, row, mapped = found
-        written = self.written(sheet, row)
-        where = f"工程更改一览表“{sheet.title}”第{row}行表头（{'、'.join(text for _column, text in written)}）"
-        missing = [name for name in FIELDS if name not in mapped]
-        if missing:
-            used = {column for columns in mapped.values() for column, _text in columns}
-            unsure = [text for column, text in written if column not in used and _hits(compact(text), UNSURE)]
-            if unsure:
-                raise unable(f"{where}未能对应{'、'.join(missing)}；表头中的“{'”“'.join(unsure)}”能否算作该字段，需人工裁定。")
-            return "NG", f"{where}缺少{'、'.join(missing)}字段。"
-        pairs = "；".join(f"{name}：{'、'.join(text for _column, text in columns)}" for name, columns in mapped.items())
-        return "PASS", f"{where}含五个字段（{pairs}）。"
-
-    @rule("送样五维度齐全有效与时间轴")
-    def rule_2(self, ctx: RuleContext):
-        self.readable()
-        # A separate 样品提交履历表 is judged when present; else the 工程更改一览表 carries the history (clause's last paragraph).
-        found, carrier = self.header(ctx, DIMENSIONS, SAMPLE_TABLE), "样品提交履历表"
-        if found is None:
-            found, carrier = self.header(ctx, DIMENSIONS, (HISTORY_TITLE,)), "工程更改一览表"
-        if found is None:
-            if self.untabled():
-                raise unable("PDF原件未能转换出表格，检查程序未能读取样品阶段履历的表头，需人工复核。")
-            return "NG", "样品阶段履历中没有可识别的履历表头，缺批次、数量、送样日期、交付目的、工程设变状态五类维度列。"
-        sheet, row, mapped = found
-        written = self.written(sheet, row)
-        where = f"{carrier}“{sheet.title}”第{row}行表头（{'、'.join(text for _column, text in written)}）"
-        pairs = "；".join(f"{'、'.join(text for _column, text in columns)}↦{name}" for name, columns in mapped.items())
-        missing = [name for name in DIMENSIONS if name not in mapped]
-        if missing:
-            return "NG", f"{where}缺{'、'.join(missing)}维度列（按条款映射到的：{pairs or '无'}）。"
-        blank: list[Place] = []
-        placeholder: list[Place] = []
-        future: list[Place] = []
-        rows: list[int] = []
-        dated: list[tuple[date, int]] = []
-        today = date.today()
-        last, _width = self.extent(sheet)
-        unclear_boundary = None
-        for index in range(row + 1, last + 1):
+    def deliveries(self, header: HistoryHeader, today: date) -> DeliveryRecords:
+        """Read only delivery records, ending at a signature block or an uncertain boundary."""
+        sheet, mapped = header.sheet, header.columns
+        records = DeliveryRecords()
+        last, _width = sheet_extent(sheet)
+        for index in range(header.row + 1, last + 1):
             sign_off = self.sign_off_row(sheet, index, mapped)
             if sign_off is not False:
                 if sign_off is None:
-                    unclear_boundary = index
+                    records.unclear_boundary = index
                 break
             entries = [(name, column, sheet.cell(index, column)) for name, columns in mapped.items() for column, _text in columns]
             if not any(cell.has_data() for _name, _column, cell in entries):
                 continue
-            rows.append(index)
+            records.count += 1
             for name, column, cell in entries:
                 value = cell.value()
                 text = unicodedata.normalize("NFKC", "" if value is None else str(value)).strip()
                 if not text or text in HOLLOW:
-                    blank.append(Place.of(f"第{index}行{name}", sheet, index, column))
+                    records.blank.append(Place.of(f"第{index}行{name}", sheet, index, column))
                 elif compact(text) in PLACEHOLDERS:
-                    placeholder.append(Place.of(f"第{index}行{name}“{text}”", sheet, index, column))
+                    records.placeholder.append(Place.of(f"第{index}行{name}“{text}”", sheet, index, column))
                 elif name == "送样日期":
-                    day = _day(value)
+                    day = sample_date(value)
                     if day is None:
                         self.cite(sheet, index, column)
-                        raise unable(f"{carrier}第{index}行送样日期“{text}”未能读为日期，需人工复核。")
-                    dated.append((day, index))
+                        records.invalid_date = (index, text)
+                        return records
                     if day > today:
-                        future.append(Place.of(f"第{index}行送样日期{day.isoformat()}晚于审核基准日{today.isoformat()}", sheet, index, column))
-        if not rows and unclear_boundary is None:
-            return "NG", f"{where}下没有有效行。"
-        problems = []
-        if blank:
-            problems.append("单元格空白：" + "、".join(map(self.named, blank[:8])) + ("等" if len(blank) > 8 else ""))
-        if placeholder:
-            problems.append("填占位词：" + "、".join(map(self.named, placeholder[:8])) + ("等" if len(placeholder) > 8 else ""))
-        if future:
-            problems.append("未来日期：" + "、".join(map(self.named, future[:8])))
-        # The clause sorts the rows by sample date before comparing neighbours.
-        ordered = sorted(dated)
-        if any(earlier[0] > later[0] for earlier, later in zip(ordered, ordered[1:], strict=False)):
-            problems.append("履历时间轴异常")
-        if problems:
-            return "NG", f"{where}（{pairs}）：" + "；".join(problems) + "。"
-        if unclear_boundary is not None:
-            raise unable(f"{carrier}“{sheet.title}”第{unclear_boundary}行不能确认是履历记录还是签署区起点，不能确认全部有效行已核完，需人工复核。")
-        return "PASS", f"{where}五类维度列齐全（{pairs}），{len(rows)}个有效行均已填写，送样日期按升序重排后无倒退、无晚于审核基准日的日期。"
-
-    # A caption can contain its signature after punctuation, or be followed by a separate value cell.
-    _signer = re.compile(r"(?P<role>编制|校对|审核|批准|prepared|checked|approved)(?P<qualifier>人|by)?(?:[:;](?P<value>.+))?")
+                        records.future.append(Place.of(f"第{index}行送样日期{day.isoformat()}晚于审核基准日{today.isoformat()}", sheet, index, column))
+        return records
 
     def sign_off_row(self, sheet: Sheet, row: int, mapped: dict[str, list[tuple[int, str]]]) -> bool | None:
-        cells = self.cells(sheet, row_min=row, row_max=row)
+        cells = filled_cells(sheet, row_min=row, row_max=row)
         roles: set[str] = set()
         awaiting_value = False
         explicit_label = False
         for cell in cells:
-            if caption := self._signer.fullmatch(compact(self.raw(cell))):
+            if caption := _SIGNER.fullmatch(compact(cell_text(cell))):
                 roles.add(caption["role"])
                 awaiting_value = not caption["value"]
                 explicit_label |= bool(caption["value"] or caption["qualifier"])
@@ -224,9 +216,9 @@ class UaesSampleHistory(Reader):
         if not roles:
             return False
         # A quantity or delivery date in its own column corroborates a record, not a signature/name pair.
-        if any(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", self.raw(sheet.cell(row, col))) for col, _ in mapped["数量"]):
+        if any(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", cell_text(sheet.cell(row, col))) for col, _ in mapped["数量"]):
             return False
-        if any(_day(sheet.cell(row, col).value()) is not None for col, _ in mapped["送样日期"]):
+        if any(sample_date(sheet.cell(row, col).value()) is not None for col, _ in mapped["送样日期"]):
             return False
         for cell in cells:
             self.cite(sheet, row, cell.col_index)
@@ -237,3 +229,31 @@ class UaesSampleHistory(Reader):
             if in_purpose or not explicit_label:
                 return None  # One ambiguous caption neither proves a footer nor establishes a deficient record.
         return True
+
+
+_SIGNER = re.compile(r"(?P<role>编制|校对|审核|批准|prepared|checked|approved)(?P<qualifier>人|by)?(?:[:;](?P<value>.+))?")
+
+
+@contextmanager
+def read_history(doc: Original) -> Iterator[HistoryTables | Verdict]:
+    suffix = doc.path.suffix.lower()
+    if suffix == ".docx":
+        yield Verdict("UNABLE", "检查程序不能按本条款读取DOCX格式的原件，需人工复核。", None, priority="P1")
+        return
+    with ExitStack() as opened:
+        try:
+            book, evidence, limitation = opened.enter_context(table_view(doc, PER_PAGE))
+            if suffix == ".pdf" and book is None:
+                book, evidence, limitation = opened.enter_context(table_view(doc, STITCHED))
+            unread = scanned_pages(doc.path)
+        except (FormInputError, OSError, RuntimeError, ValueError) as exc:
+            carrier = "PDF" if suffix == ".pdf" else "Excel"
+            raise UnreadableOriginal(f"无法读取{carrier}原件，未取得审核结论。", None) from exc
+        scope = RuleContext(None, book, combine(), str(doc.path), file_version_id=doc.file_version_id)
+        if book is not None:
+            scope.bind_workbook(book, doc.file_version_id)
+        history = HistoryTables(doc, scope, worksheets(scope) if book is not None else [], evidence, limitation)
+        if unread:
+            yield history.conclude(unable, f"原件第{'、'.join(map(str, unread))}页为扫描页（没有文字层），检查程序不读取扫描件，需人工复核。")
+        else:
+            yield history

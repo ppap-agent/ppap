@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypeVar, cast, overload
+
+from documents.original import Original
 
 from audit.clause_scope import ClauseScope, finalize_clause
 from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, GroupContextInput, SupplyNeed
-from audit.document_tools import Original
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 
 
@@ -46,6 +48,12 @@ class Verdict:
     fact_questions: tuple[FactQuestion, ...] = ()
     fact_evaluation: BooleanFactEvaluation | None = None
     priority: str | None = None
+
+
+def required_status(first: Verdict, *others: Verdict) -> VerdictStatus:
+    """All checks are required. Proven defects survive open checks; an unverified check cannot pass."""
+    precedence = ("NG", "ERR", "UNABLE", "NA", "PASS")
+    return min((first, *others), key=lambda finding: precedence.index(finding.status)).status
 
 
 def ok(reason: str, evidence: AuditEvidence | None, *, scope: ClauseScope | None = None) -> Verdict:
@@ -172,8 +180,35 @@ class Clause:
         return self.result(verdict, category=category, priority=priority)
 
 
-def clause(identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None) -> Callable[[Check], Clause]:
-    def declare(check: Check) -> Clause:
-        return Clause(identifier, title, formats, check)
+_F = TypeVar("_F")
+Finish = Callable[[Verdict], Verdict]
+
+
+@overload
+def clause(identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None) -> Callable[[Check], Clause]: ...
+
+
+@overload
+def clause(
+    identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, read: Callable[[Original, GroupContextInput], AbstractContextManager[tuple[_F, Finish]]]
+) -> Callable[[Callable[[_F], Verdict]], Clause]: ...
+
+
+def clause(identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, read=None):
+    """Name a decision. An optional reader opens its domain facts and attaches the evidence before closing them."""
+
+    def declare(check):
+        if read is None:
+            return Clause(identifier, title, formats, check)
+
+        def check_original(doc: Original, batch: GroupContextInput) -> Verdict:
+            with read(doc, batch) as (facts, finish):
+                try:
+                    decision = check(facts)
+                except Exception as exc:
+                    decision = read_failure(exc)
+                return finish(decision)
+
+        return Clause(identifier, title, formats, check_original)
 
     return declare

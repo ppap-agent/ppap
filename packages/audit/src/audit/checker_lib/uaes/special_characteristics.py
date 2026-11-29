@@ -10,17 +10,24 @@ from types import SimpleNamespace
 from typing import Any, NamedTuple
 from zipfile import BadZipFile
 
+from documents.files.text_rows import page_scanned
+
 from audit.checker_lib.excel_agent import rule
+from audit.checker_lib.source_facts import MissingFact, UnknownFact
 from audit.checker_lib.uaes.control_plan import _independent_name, _spec_key
-from audit.checker_lib.uaes.excel import UaesExcelAgent, compact, unable
-from audit.checker_lib.uaes.materials import drawing_pages, layout_id, related_by_content
-from audit.checker_lib.uaes.native import MissingFact, NativeFacts, UnknownFact, _kind_matches, header
+from audit.checker_lib.uaes.excel import UaesExcelAgent
+from audit.checker_lib.uaes.materials import drawing_pages, layout_id
+from audit.checker_lib.uaes.native import NativeFacts, header
 from audit.checker_lib.uaes.resources import combine, control_plan
 from audit.checker_lib.uaes.resources import special_list as resources
-from audit.document_tools import source_title_location
+from audit.checker_lib.uaes.tables import sheet_extent
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
+from audit.tools.batch import candidate_files, counterpart_kind_matches, original_name
+from audit.tools.compare import compact
+from audit.tools.locate import source_title_location
 
 _NAMES = ("特性名称", "过程特性名称")
 
@@ -264,17 +271,7 @@ def source_numbers(value):
     return set(re.findall(r"(?<![0-9A-Z])F[0-9A-Z]{9,}(?![0-9A-Z])", unicodedata.normalize("NFKC", str(value or "")).upper().replace(" ", "")))
 
 
-def page_scanned(page):
-    import fitz
-
-    return not page.get_text().strip() or any(abs(fitz.Rect(i["bbox"]) & page.rect) >= 0.8 * abs(page.rect) for i in page.get_image_info())
-
-
 _REVISION_LABEL = re.compile(r"改版理由|revisionreason|修改说明|修订说明|变更履历")
-
-
-def original_name(item: Any) -> str:
-    return str((getattr(item, "file_metadata", None) or {}).get("original_filename") or Path(str(item.file_url)).name)
 
 
 def carries_pictures(path: str) -> bool:
@@ -749,7 +746,7 @@ class UaesSpecialCharacteristics(UaesExcelAgent):
             + "。无论本件号取哪个，都有比对来源与之不同号，按条文「不同号属比对源错配」判不通过，不逐格比较。"
         )
 
-    def transcribe(self, image: bytes, prompt: str, schema: dict[str, Any], subject: str) -> dict[str, Any]:
+    def transcribe(self, image: bytes, prompt: str, schema: dict[str, Any], subject: str, *, output_correction: str | None = None) -> dict[str, Any]:
         """Every drawing tile is read twice ("…读取1", "…读取2") and keeps a mark only when both readings agree.
         The second reading must be a separate observation, not the first answer replayed from this round's cache
         (product owner, 2026-11-24)."""
@@ -758,8 +755,8 @@ class UaesSpecialCharacteristics(UaesExcelAgent):
             from documents.ocr.observation import ocr_observation_scope
 
             with ocr_observation_scope(int(reading[1])):
-                return super().transcribe(image, prompt, schema, subject)
-        return super().transcribe(image, prompt, schema, subject)
+                return super().transcribe(image, prompt, schema, subject, output_correction=output_correction)
+        return super().transcribe(image, prompt, schema, subject, output_correction=output_correction)
 
     def drawing_identity(self, item, typed):
         """A PDF drawing's identity from its first page's title block."""
@@ -772,7 +769,7 @@ class UaesSpecialCharacteristics(UaesExcelAgent):
             if digest and hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                 raise GuardStop(Decision.ERR, "冻结图纸内容已变化，尚未取得业务结论。")
             return "open", set(), "未读取该格式的图纸"
-        page = drawing_pages(self, item, limit=1)[0]
+        page = drawing_pages(item, read_image=self.transcribe, witness=self.legacy().witness, cache=self.__dict__.setdefault("_drawing_pages_cache", {}), limit=1)[0]
         if page["kind"] == "parts_list":
             return "other", set(), "零件清单，不是零件图"
         if page["kind"] == "drawing":
@@ -846,7 +843,7 @@ class UaesSpecialCharacteristics(UaesExcelAgent):
         if sheets:
             sheet = sheets[0]
             top = self.section(sheet, "特殊特性区").resolved.header_row
-            _rows, columns = self.extent(sheet)
+            _rows, columns = sheet_extent(sheet)
             texts = [_norm(cell.value()) for cell in sheet.scan_non_empty(row_min=1, row_max=top, col_min=1, col_max=columns)]
             absent = [field for field, labels in HEADER_FIELDS.items() if not any(any(_norm(label) in text for label in labels) for text in texts)]
             if absent:
@@ -883,10 +880,10 @@ class UaesSpecialCharacteristics(UaesExcelAgent):
         if not group or not wanted:
             return marked, pending
         terms = ("控制计划", "control plan", "U08")
-        if any(not kind or _kind_matches(kind, terms) for kind in group.unavailable_files.values()):
+        if any(not kind or counterpart_kind_matches(kind, terms, customer="UAES") for kind in group.unavailable_files.values()):
             pending.update(wanted)
         typed = {item.audit_id for items in group.by_doc_type.values() for item in items}
-        plans = {item.audit_id for kind, items in group.by_doc_type.items() if _kind_matches(kind, terms) for item in items}
+        plans = {item.audit_id for kind, items in group.by_doc_type.items() if counterpart_kind_matches(kind, terms, customer="UAES") for item in items}
         for item in group.by_audit_id.values():
             if item.audit_id == self.audit_file.audit_id or item.audit_id in typed - plans:
                 continue
@@ -900,7 +897,7 @@ class UaesSpecialCharacteristics(UaesExcelAgent):
                 facts = NativeFacts(path, version, self.legacy().witness)
                 if (digest := metadata.get("source_sha256") or metadata.get("sha256")) and facts.data["source"]["sha256"] != digest:
                     raise UnknownFact("冻结原件不一致")
-                if item.audit_id not in plans and not source_title_location(facts.data, terms[:2]):
+                if item.audit_id not in plans and not source_title_location(facts.data, resources.counterpart_titles(terms[:2])):
                     continue  # An untyped attachment is not a control plan just because it cites one.
                 ids = list(labelled_parts(path))
                 numbers = {number for number, _ in ids}
@@ -982,7 +979,7 @@ class UaesSpecialCharacteristics(UaesExcelAgent):
         if not self.batch_files("E12") and not self.drawings():
             if not group or group.unavailable_files or any(not kind or _norm(kind) in {"unknown", "未知"} for kind in group.by_doc_type):
                 raise unable("本轮资料范围或文件类型未核全，不能确认未提交图纸与PGQP1。")
-            if related_by_content(self, ("图纸", "drawing", "PGQP1", "采购件质量计划")).items:
+            if candidate_files(self.group_context, self.audit_file.audit_id, ("图纸", "drawing", "PGQP1", "采购件质量计划"), customer="UAES").items:
                 raise unable("有未归类或待核实的比对来源，不能确认未提交图纸与PGQP1。")
             ctx.record_execution()
             return "NA", "同批次未提交图纸与PGQP1，无跨表比对对象，本条不适用；未按全表统计，缺件只在包级计一次。"

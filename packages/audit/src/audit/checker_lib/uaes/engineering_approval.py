@@ -2,20 +2,36 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
+from documents.excel.visual import has_region_graphics
+from documents.files.text_rows import scanned_pages
+from documents.original import Original
+from documents.table.address import ref
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes.reader import PER_PAGE, STITCHED, WHOLE_SHEET, Reader, compact, original_name, resource, unable
+from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS, combine
+from audit.checker_lib.uaes.tables import TableFacts, open_tables, sheet_extent
+from audit.checker_lib.uaes.visual import read_visual_fields
+from audit.clauses import Finish, Verdict, ng, ok
+from audit.contracts import AuditInput, GroupContextInput, SupplyNeed
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
 from audit.engine.runtime import get_runtime
+from audit.tools.batch import original_name, version_of
+from audit.tools.compare import compact
+from audit.tools.read import FormInputError, table_view
+from audit.tools.visual import transcribe
 
 _SHEETS = ("封面", "cover", "认可报告", "偏差", "deviation", "table_", "page-", "sheet")
 
@@ -28,11 +44,11 @@ COVER = (
             sheet_name="认可封面",
             header_anchors=("报告内容", "带条件批准", "否决"),
             header_hit=3,
-            header_search_max_row=WHOLE_SHEET,
-            header_search_max_col=WHOLE_SHEET,
+            header_search_max_row=WHOLE_SHEET_ROWS,
+            header_search_max_col=WHOLE_SHEET_COLS,
             row_anchors=("报告内容",),
             row_stop_on_first_blank=False,
-            row_max_blank_streak=WHOLE_SHEET,
+            row_max_blank_streak=WHOLE_SHEET_ROWS,
             row_stop_markers=("审核：", "Checked by"),
         ),
     ),
@@ -52,11 +68,11 @@ DEVIATIONS = (
             sheet_name="偏差认可汇总",
             header_anchors=("偏差项", "UAES评估确认", "是否需要偏差"),
             header_hit=3,
-            header_search_max_row=WHOLE_SHEET,
-            header_search_max_col=WHOLE_SHEET,
+            header_search_max_row=WHOLE_SHEET_ROWS,
+            header_search_max_col=WHOLE_SHEET_COLS,
             row_anchors=("是否需要偏差",),
             row_stop_on_first_blank=False,
-            row_max_blank_streak=WHOLE_SHEET,
+            row_max_blank_streak=WHOLE_SHEET_ROWS,
             row_stop_markers=("供应商申请人", "Supplier Proposer"),
         ),
     ),
@@ -157,17 +173,6 @@ def _parse(text: Any) -> date | None:
     return found if isinstance(found, date) else None
 
 
-class _Here:
-    def __init__(self, ctx: RuleContext) -> None:
-        self.ctx = ctx
-
-    def __enter__(self) -> RuleContext:
-        return self.ctx
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-
 class RemarkFact(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     kind: Literal["full_approval", "conditional_approval", "refusal", "deviation", "out_of_tolerance", "rectification_commitment", "no_decision"]
@@ -256,7 +261,7 @@ def _read(remarks: str) -> list[RemarkFact]:
     return facts
 
 
-def _route(remarks: str) -> tuple[Literal["full", "conditional", "conflict", "unclassified"], str]:
+def approval_route(remarks: str) -> tuple[Literal["full", "conditional", "conflict", "unclassified"], str]:
     # Only the complete standalone path labels are self-interpreting.
     label = remarks.strip().rstrip("。.!！").strip()
     if label == "完全认可":
@@ -283,68 +288,111 @@ def _route(remarks: str) -> tuple[Literal["full", "conditional", "conflict", "un
     return ("full" if "full_approval" in stated else "unclassified"), remarks
 
 
-class UaesEngineeringApproval(Reader):
-    DOCUMENT = COVER
+FORMATS = frozenset({".xlsx", ".xlsm", ".xls", ".pdf"})
 
-    PDF_SPECS = (PER_PAGE, STITCHED)
 
-    EXTRA_RESOURCE = resource(COVER, DEVIATIONS)
+def _section(sheet: Sheet, name: str):
+    try:
+        return sheet.section(name)
+    except GuardStop:
+        return None
+
+
+@dataclass
+class ApprovalReport:
+    doc: Original
+    batch: GroupContextInput
+    tables: TableFacts
+    opened: ExitStack
+    books: dict[str, Any] = field(default_factory=dict)
+
+    def load_list(self, item: AuditInput):
+        version = version_of(item)
+        if version not in self.books:
+            doc = Original(version, Path(item.file_url))
+            metadata = item.file_metadata or {}
+            expected = metadata.get("source_sha256") or metadata.get("sha256")
+            if expected and hashlib.sha256(doc.content).hexdigest() != expected:
+                raise FormInputError("source_changed")
+            self.tables.originals[version] = (doc, PER_PAGE)
+            book, _proof, _gap = self.opened.enter_context(table_view(doc, PER_PAGE))
+            if book is None and doc.path.suffix.lower() == ".pdf":
+                self.tables.originals[version] = (doc, STITCHED)
+                book, _proof, _gap = self.opened.enter_context(table_view(doc, STITCHED))
+            self.books[version] = book
+        return self.books[version]
 
     def pdf(self) -> bool:
-        return str(self.audit_file.file_url).lower().endswith(".pdf")
+        return str(self.doc.path).lower().endswith(".pdf")
 
     def pdf_witness(self, page: int, bounds: Any, text: str) -> None:
-        self.witness({"kind": "pdf_region", "page": page, "bbox": [round(float(value), 2) for value in bounds], "coordinate_system": "pdf_points_unrotated"}, text)
+        self.tables.reads.record({"kind": "pdf_region", "page": page, "bbox": [round(float(value), 2) for value in bounds], "coordinate_system": "pdf_points_unrotated"}, text)
 
     def page_image(self) -> bytes:
         import fitz
 
-        with fitz.open(str(self.audit_file.file_url)) as document:
+        with fitz.open(str(self.doc.path)) as document:
             return document[0].get_pixmap(dpi=200).tobytes("png")
 
-    def cover(self, ctx: RuleContext) -> tuple[Sheet, Any]:
-        found = [(sheet, section) for sheet in Table(ctx).find_sheets("认可封面", on_missing=Decision.IGNORE) for section in [self.located(sheet, "认可区")] if section]
+    def cover(self) -> tuple[Sheet, Any]:
+        ctx = self.tables.scope
+        if unread := scanned_pages(self.doc.path):
+            raise unable(f"原件第{'、'.join(map(str, unread))}页为扫描页（没有文字层），检查程序不读取扫描件，需人工复核。")
+        if ctx.workbook is None:
+            raise unable("PDF原件未能读出表格，检查程序未能读取认可报告封面，需人工复核。")
+        found = [(sheet, section) for sheet in Table(ctx).find_sheets("认可封面", on_missing=Decision.IGNORE) for section in [_section(sheet, "认可区")] if section]
         if len(found) != 1:
-            if not found and (self.untabled() or self.unread_pages()):
-                raise unable("PDF原件未能读出表格，检查程序未能读取认可报告封面，需人工复核。")
             raise unable(f"检查程序{'未能定位' if not found else f'定位到{len(found)}处'}封面“报告内容/批准/带条件批准/否决”表格，需人工复核。")
         return found[0]
 
     def rejected(self, sheet: Sheet, section: Any) -> str | None:
         """The category whose 否决 cell carries a mark; "" when none does; None when a drawn mark cannot be excluded."""
-        rows = {}
+        rows: dict[str, list] = {}
         for row in section.rows("报告内容"):
             name = str(row.value("报告内容") or "")
             category = next((item for item in CATEGORIES if item in name), None)
             if category:
-                rows[category] = row
+                rows.setdefault(category, []).append(row)
+        column = section.column("否决").header_col
+        marked = []
+        needs_visual = False
+        other_text = False
+        for category, entries in rows.items():
+            for row in entries:
+                cell = sheet.ws.cell(row.row_index, column)
+                mark = str(sheet.cell(row.row_index, column).value() or "").strip()
+                if _MARK.fullmatch(mark):
+                    self.tables.cite(sheet, row.row_index, column)
+                    if category not in marked:
+                        marked.append(category)
+                elif mark:
+                    other_text = True
+                elif cell.fill.fill_type or any(cell.coordinate in rule.sqref for rule in sheet.ws.conditional_formatting):
+                    needs_visual = True
+        if marked:
+            return "、".join(marked)
         if set(rows) != set(CATEGORIES):
             missing = "、".join(item for item in CATEGORIES if item not in rows)
             raise unable(f"封面“报告内容”下未能读取{missing}行，检查程序未能确认否决列，需人工复核。")
-        column = section.column("否决").header_col
-        for category, row in rows.items():
-            mark = str(sheet.cell(row.row_index, column).value() or "").strip()
-            if _MARK.search(mark):
-                self.cite(sheet, row.row_index, column)
-                return category
-            if mark:
-                return None
+        if any(len(entries) != 1 for entries in rows.values()):
+            raise unable("封面“报告内容”下同类项目重复，尚不能唯一定位否决栏。")
         if self.pdf():
-            return self.drawn_reject()
-        path = str(self.audit_file.file_url)
-        if path.lower().endswith((".xlsx", ".xlsm")):
-            import zipfile
-
-            with zipfile.ZipFile(path) as archive:
-                if not any(name.startswith("xl/drawings/") for name in archive.namelist()):
-                    return ""
-        return None
+            return None if other_text else self.drawn_reject()
+        if needs_visual or other_text or self.doc.path.suffix.lower() == ".xls":
+            return None
+        addresses = [entries[0].row_index for entries in rows.values()]
+        area = f"{ref(min(addresses), column)}:{ref(max(addresses), column)}"
+        if has_region_graphics(self.doc.content, sheet_name=sheet.title, cell_range=area):
+            return None
+        for row_index in addresses:
+            self.tables.cite(sheet, row_index, column)
+        return ""
 
     def drawn_reject(self) -> str | None:
         """Strokes, pictures or words inside the 否决 column cells of the PDF cover; "" when it is clean."""
         import fitz
 
-        with fitz.open(str(self.audit_file.file_url)) as document:
+        with fitz.open(str(self.doc.path)) as document:
             page = document[0]
             words = [(fitz.Rect(word[:4]), word[4]) for word in page.get_text("words")]
             drawings = page.get_drawings()
@@ -383,57 +431,69 @@ class UaesEngineeringApproval(Reader):
         values = []
         for name, aliases in (("零件号", PART_NUMBER), ("零件名称", PART_NAME)):
             wanted = {compact(alias) for alias in aliases}
-            rows, columns = self.extent(sheet)
+            rows, columns = sheet_extent(sheet)
             labels = [cell for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns) if compact(cell.value()) in wanted]
             if len(labels) != 1:
                 raise unable(f"“{sheet.title}”中{'未能定位' if not labels else '有多处'}{name}字段，检查程序未能读取，需人工复核。")
             merged = ctx.ops.get_detailed_merge_info(sheet.ws, labels[0].row_index, labels[0].col_index)
-            values.append(str(sheet.cell(labels[0].row_index, (merged.max_col if merged else labels[0].col_index) + 1).value() or "").strip())
+            col = (merged.max_col if merged else labels[0].col_index) + 1
+            self.tables.cite(sheet, labels[0].row_index, labels[0].col_index)
+            self.tables.cite(sheet, labels[0].row_index, col)
+            values.append(str(sheet.cell(labels[0].row_index, col).value() or "").strip())
         return values[0], values[1]
 
-    @rule("否决前置与完全认可或偏差认可两路判定")
-    def rule_1(self, ctx: RuleContext):
-        if unread := self.unread_pages():
-            raise unable(f"原件第{'、'.join(map(str, unread))}页为扫描页（没有文字层），检查程序不读取扫描件，需人工复核。")
-        sheet, section = self.cover(ctx)
+    def rejection(self, sheet: Sheet, section) -> Verdict | None:
         rejected = self.rejected(sheet, section)
         if rejected is None:
             if not self.pdf():
-                raise unable("封面否决列有图形或文字，检查程序尚不能对表格原件做视觉层取证，需人工复核。")
-            marks = self.transcribe(self.page_image(), REJECT_PROMPT, REJECT_SCHEMA, "封面否决列")
-            self.witness({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "reject"}, "、".join(f"{name}:{marks.get(name)}" for name in CATEGORIES), visual=True)
+                fields = {name: f"顾客工程批准封面中“{name}”行的“否决/Reject”列有否决标记（勾选、图形或表示否决的填充）；表头底色和其他列的勾选不算。" for name in CATEGORIES}
+                read, failure = read_visual_fields(self.batch.by_audit_id[self.doc.file_version_id], fields, native=False)
+                self.tables.reads.include(read.sources)
+                if failure:
+                    return failure
+                if not read.sources:
+                    raise unable("封面否决列的图像读取缺少原件位置，需人工复核。")
+                rejected_rows = [name for name in CATEGORIES if read.state(name) == "present"]
+                if rejected_rows:
+                    return ng(f"封面否决列{'、'.join(rejected_rows)}有否决标记，为否决件，直接不通过。", None)
+                if any(read.state(name) == "unreadable" for name in CATEGORIES):
+                    return ng("封面否决列的勾选经视觉层取证后仍无法读出，判不通过，请人工复核。", None)
+                if any(read.state(name) == "unknown" for name in CATEGORIES):
+                    raise unable("未能从原件核实四项否决栏，需人工复核。")
+                return None
+            marks = transcribe([self.page_image()], REJECT_PROMPT, REJECT_SCHEMA)
+            self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "reject"}, "、".join(f"{name}:{marks.get(name)}" for name in CATEGORIES), visual=True)
             marked = [name for name in CATEGORIES if marks.get(name) is True]
             if marked:
-                return "NG", f"封面否决列{'、'.join(marked)}有否决标记，为否决件，直接不通过。"
+                return ng(f"封面否决列{'、'.join(marked)}有否决标记，为否决件，直接不通过。", None)
             if any(marks.get(name) is None for name in CATEGORIES):
-                return "NG", "封面否决列的勾选经视觉层取证后仍无法读出，判不通过，请人工复核。"
+                return ng("封面否决列的勾选经视觉层取证后仍无法读出，判不通过，请人工复核。", None)
         elif rejected:
-            return "NG", f"封面否决列{rejected}有否决标记，为否决件，直接不通过。"
-        remarks, cell = self.remark(sheet)
-        self.cite(sheet, cell.row_index, cell.col_index)
-        return self.approval_from_remark(ctx, sheet, remarks)
+            return ng(f"封面否决列{rejected}有否决标记，为否决件，直接不通过。", None)
+        return None
 
-    def full_approval(self) -> tuple[str, str]:
+    def full_approval(self) -> Verdict:
         na = "偏差认可汇总清单、整改期限、临时偏差有效期、两处期限一致性四项在完全认可路径下无判定对象，记不适用（仅作提醒）。"
         signed = self.cover_signatures()
         if signed is None:
             if not self.pdf():
                 raise unable("封面完全认可；检查程序尚未能从表格原件读取组长、审核、批准的签名与日期，需人工复核。")
-            read = self.transcribe(self.page_image(), SIGN_PROMPT, SIGN_SCHEMA, "封面三方签名与日期")
-            self.witness({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "sign_off"}, json.dumps(read, ensure_ascii=False), visual=True)
+            read = transcribe([self.page_image()], SIGN_PROMPT, SIGN_SCHEMA)
+            self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "sign_off"}, json.dumps(read, ensure_ascii=False), visual=True)
             if any((read.get(role) or {}).get("signed") is None or (read.get(role) or {}).get("date") is None for role in ROLES):
                 raise unable("封面完全认可；组长、审核、批准的签名或日期未能从原件图像辨识，需人工复核。")
             signed = {role: ("签名" if read[role]["signed"] else "", _parse(read[role]["date"])) for role in ROLES}
         missing = [ROLE_NAMES[role] for role, (name, day) in signed.items() if not name or day is None]
         if missing:
-            return "NG", "封面完全认可，但" + "、".join(missing) + "缺少签名或日期。" + na
+            return ng("封面完全认可，但" + "、".join(missing) + "缺少签名或日期。" + na, None)
         listed = "，".join(f"{role}{name} {day}" for role, (name, day) in signed.items())
         days = [day for _name, day in signed.values()]
         if days != sorted(days):  # type: ignore[type-var]
-            return "NG", "封面完全认可，但签字日期不满足组长≤审核≤批准：" + listed + "。" + na
-        return "PASS", "封面完全认可，" + listed + "，签名及日期齐全且组长≤审核≤批准。" + na
+            return ng("封面完全认可，但签字日期不满足组长≤审核≤批准：" + listed + "。" + na, None)
+        return ok("封面完全认可，" + listed + "，签名及日期齐全且组长≤审核≤批准。" + na, None)
 
-    def deviation_approval(self, ctx: RuleContext, sheet: Sheet, remarks: str, route: str) -> tuple[str, str]:
+    def deviation_approval(self, sheet: Sheet, remarks: str, route: str) -> Verdict:
+        ctx = self.tables.scope
         today = date.today()
         failures: list[str] = []
         promised = deadlines(remarks)
@@ -448,23 +508,35 @@ class UaesEngineeringApproval(Reader):
             raise unable(f"{route}封面备注“{remarks}”中写有日期，但未能读出整改承诺的最晚期限（…前完成／截止…；预计整改时间不算），需人工复核。")
         else:
             failures.append("封面没有整改承诺的最晚期限")
-        part, name = self.identity(ctx, sheet)
+        try:
+            part, name = self.identity(ctx, sheet)
+            if not part or not name:
+                raise unable("封面零件号或零件名称未填，不能确定比对件。")
+        except GuardStop as stop:
+            if failures:
+                return ng(route + "；".join([*failures, stop.message]) + "。", None)
+            raise
         lists, open_points = self.deviation_lists(ctx, part, name)
         if not lists and not open_points:
-            self.need("偏差认可汇总清单", part=part)
+            need = SupplyNeed(kind="missing", document="偏差认可汇总清单", part_number=part or None)
             failures.append(f"文件内及同批次没有零件号“{part}”、零件名称“{name}”的偏差认可汇总清单")
-            return "NG", route + "；".join(failures) + "。"
+            return ng(route + "；".join(failures) + "。", None, supply=need)
         if len(lists) > 1:
             open_points.append(f"文件内及同批次有{len(lists)}份同零件的偏差认可汇总清单，尚不能确定按哪一份核对")
         if open_points:
             # The list's own conditions cannot be decided; a failure already found on the cover still decides.
             pending = "；".join(open_points) + "，清单相关各项（清单是否存在、临时偏差有效期、两处期限一致性）未核对，需人工复核"
             if failures:
-                return "NG", route + "；".join(failures) + "。另：" + pending + "。"
+                return ng(route + "；".join(failures) + "。另：" + pending + "。", None)
             raise unable(route + pending + "。")
-        item = lists[0]
-        with self.reading(ctx, item, DEVIATIONS, (PER_PAGE, STITCHED)) if item is not None else _Here(ctx):
-            listed = self.list_deadlines(ctx)
+        item, selected = lists[0]
+        try:
+            with ctx.reading(self.load_list(item), version_of(item)) if item is not None else nullcontext(ctx):
+                listed = self.list_deadlines(selected)
+        except GuardStop as stop:
+            if failures:
+                return ng(route + "；".join([*failures, stop.message]) + "。", None)
+            raise
         valid = [day for day, _item in listed]
         expired: dict[date, list[str]] = {}
         for day, entry in listed:
@@ -480,74 +552,61 @@ class UaesEngineeringApproval(Reader):
             elif deadline != max(valid):
                 failures.append(f"封面期限{deadline}与清单期限（{'、'.join(str(day) for day in sorted(set(valid)))}，最晚{max(valid)}）不一致")
         if failures:
-            return "NG", route + "；".join(failures) + "。"
-        return "PASS", route + f"同零件的偏差认可汇总清单四个字段齐全；封面整改承诺最晚期限{deadline}晚于当前日期，与清单最晚有效期一致；清单临时偏差有效期均晚于当前日期。"
+            return ng(route + "；".join(failures) + "。", None)
+        return ok(route + f"同零件的偏差认可汇总清单四个字段齐全；封面整改承诺最晚期限{deadline}晚于当前日期，与清单最晚有效期一致；清单临时偏差有效期均晚于当前日期。", None)
 
-    def deviation_lists(self, ctx: RuleContext, part: str, name: str) -> tuple[list, list[str]]:
-        """(lists of this part number and part name, None for this file; what keeps a same-round list undecided).
-
-        Every other same-round original is a candidate, whatever it was recognised as (an unknown type, a reference), as
-        the clause only asks for a list "in the file or in the same batch"; a list is told by its content, never its name."""
-        found: list[Any] = []
-        open_points: list[str] = []
+    def deviation_lists(self, ctx: RuleContext, part: str, name: str) -> tuple[list[tuple[AuditInput | None, Sheet]], list[str]]:
+        """Retain the actual matching sheets, including separate lists in the same workbook."""
+        found: list[tuple[AuditInput | None, Sheet]] = []
+        pending: list[str] = []
         unread: list[str] = []
-        if self.list_matches(ctx, part, name)[0] == "same":
-            found.append(None)
-        if self.group_context is None:
-            return found, open_points
-        typed = {item.audit_id: kind for kind, items in self.group_context.by_doc_type.items() for item in items}
-        # Same-round E11A counterparts (deviation release lists by recognition) first, then every other original.
-        ordered = sorted(self.group_context.by_audit_id.values(), key=lambda item: typed.get(item.audit_id) != _LIST_KIND)
-        for item in ordered:
-            if item.audit_id == self.audit_file.audit_id or Path(str(item.file_url)).suffix.lower() not in type(self).SUPPORTED_EXTENSIONS:
-                continue
-            # A file recognised as another document type and unreadable as a table is not taken as a possible list.
-            loose = typed.get(item.audit_id) in (None, "", _LIST_KIND, *_APPROVAL_KINDS)
-            with self.reading(ctx, item, DEVIATIONS, (PER_PAGE, STITCHED)):
-                state, theirs = self.list_matches(ctx, part, name)
-            if state == "none" and loose and self.untabled(str(item.file_url)):
-                state = "unread"
-            if state == "same":
-                found.append(item)
-            elif state == "joint":
-                open_points.append(
-                    f"同批《{original_name(item)}》是偏差认可汇总清单，零件号写作“{theirs[0]}”、零件名称写作“{theirs[1]}”，并列了多个零件；"
-                    f"条文“同零件编号、同零件名称”是否包括这种并列多个零件的清单，按字面判不了"
-                )
-            elif state == "unread":
-                unread.append(original_name(item))
-        if self.group_context.unavailable_files:
-            unread.append(f"{len(self.group_context.unavailable_files)}份无法读取的冻结资料")
-        if not found and unread:
-            open_points.append(f"同批次原件（{'、'.join(unread)}）未能读取，尚不能确认是否为同零件的偏差认可汇总清单")
-        return found, open_points
 
-    def list_matches(self, ctx: RuleContext, part: str, name: str) -> tuple[str, tuple[str, str]]:
-        """Whether the table read is a deviation release list of this part, and the identity it writes.
+        def inspect(item: AuditInput | None) -> None:
+            for sheet in Table(ctx).find_sheets("偏差认可汇总", on_missing=Decision.IGNORE):
+                if _section(sheet, "偏差区") is None:
+                    continue
+                origin = f"《{original_name(item)}》" if item is not None else "本文件"
+                try:
+                    number, title = self.identity(ctx, sheet)
+                except GuardStop:
+                    unread.append(f"{origin}“{sheet.title}”")
+                    continue
+                if not number or not title:
+                    unread.append(f"{origin}“{sheet.title}”")
+                    continue
+                if compact(number) == compact(part) and compact(title) == compact(name):
+                    found.append((item, sheet))
+                    continue
+                parts = {compact(v) for v in re.split(r"[/、,，;；]", number)}
+                names = {compact(v) for v in re.split(r"[/、,，;；]", title)}
+                if compact(part) in parts and compact(name) in names:
+                    pending.append(f"{origin}“{sheet.title}”是偏差认可汇总清单，零件号写作“{number}”、零件名称写作“{title}”，并列了多个零件，尚不能确定适用范围")
 
-        "same": its 零件号 and 零件名称 are exactly this part's; "joint": it writes several parts ("F01RD0YC50/F01RC0Y796")
-        and this one among them, which the clause's "same part number" does not settle; "other": another part;
-        "unread": a list whose identity cannot be read; "none": no list with the clause's fields."""
-        for sheet in Table(ctx).find_sheets("偏差认可汇总", on_missing=Decision.IGNORE):
-            if self.located(sheet, "偏差区") is None:
+        inspect(None)
+        typed = {item.audit_id: kind for kind, items in self.batch.by_doc_type.items() for item in items}
+        originals = {item.audit_id: item for items in self.batch.by_doc_type.values() for item in items} | self.batch.by_audit_id
+        for item in sorted(originals.values(), key=lambda candidate: typed.get(candidate.audit_id) != _LIST_KIND):
+            if item.audit_id == self.doc.file_version_id or Path(item.file_url).suffix.lower() not in FORMATS:
                 continue
             try:
-                theirs = self.identity(ctx, sheet)
-            except GuardStop:
-                return "unread", ("", "")
-            if compact(theirs[0]) == compact(part) and compact(theirs[1]) == compact(name):
-                return "same", theirs
-            parts = {compact(value) for value in re.split(r"[/、,，;；]", theirs[0])}
-            names = {compact(value) for value in re.split(r"[/、,，;；]", theirs[1])}
-            if compact(part) in parts and compact(name) in names:
-                return "joint", theirs
-            return "other", theirs
-        return "none", ("", "")
+                workbook = self.load_list(item)
+            except (OSError, ValueError, RuntimeError):
+                workbook = None
+            if workbook is None:
+                if typed.get(item.audit_id) in (None, "", _LIST_KIND, *_APPROVAL_KINDS):
+                    unread.append(original_name(item))
+                continue
+            with ctx.reading(workbook, version_of(item)):
+                inspect(item)
+        if self.batch.unavailable_files:
+            unread.append(f"{len(self.batch.unavailable_files)}份无法读取的冻结资料")
+        if unread:
+            pending.append(f"同批次原件（{'、'.join(unread)}）未能读取，尚不能确认是否为同零件的偏差认可汇总清单")
+        return found, pending
 
-    def list_deadlines(self, ctx: RuleContext) -> list[tuple[date, str]]:
-        """Each "临时偏差至<date>" of the list's remark column, with the deviation item it belongs to."""
-        sheet = next(sheet for sheet in Table(ctx).find_sheets("偏差认可汇总", on_missing=Decision.IGNORE) if self.located(sheet, "偏差区") is not None)
-        section = self.section(sheet, "偏差区")
+    def list_deadlines(self, sheet: Sheet) -> list[tuple[date, str]]:
+        """Read each validity from the exact sheet that established this part identity."""
+        section = sheet.section("偏差区")
         found = []
         current = ""
         for row in section.rows("偏差项", "UAES评估确认", "是否需要偏差", "偏差备注"):
@@ -555,12 +614,12 @@ class UaesEngineeringApproval(Reader):
             for day in temporary(str(row.value("偏差备注") or "")):
                 if day is None:
                     raise unable(f"偏差认可汇总清单第{row.row_index}行“临时偏差至”后的日期未能读取，需人工复核。")
-                self.cite(sheet, row.row_index, row.columns["偏差备注"].header_col)
+                self.tables.cite(sheet, row.row_index, row.columns["偏差备注"].header_col)
                 found.append((day, current or f"第{row.row_index}行"))
         return found
 
-    def remark(self, sheet: Sheet) -> tuple[str, Any]:
-        rows, columns = self.extent(sheet)
+    def remark(self, sheet: Sheet) -> str:
+        rows, columns = sheet_extent(sheet)
         cells = [cell for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns) if compact(REMARK) in compact(cell.value())]
         if len(cells) != 1:
             raise unable(f"封面{'未能定位' if not cells else '有多处'}“UAES 批准的前提/备注”栏，检查程序未能读取，需人工复核。")
@@ -573,7 +632,7 @@ class UaesEngineeringApproval(Reader):
             import fitz
 
             # A converted PDF sheet is not a source locator. Bind the text to the labelled cover cell itself.
-            with fitz.open(self.audit_file.file_url) as doc:
+            with fitz.open(self.doc.path) as doc:
                 page = doc[0]
                 matches = [
                     bounds
@@ -585,18 +644,9 @@ class UaesEngineeringApproval(Reader):
             if len(matches) != 1:
                 raise unable("封面备注未能唯一对应到 PDF 原页的备注栏，需复核原件。")
             self.pdf_witness(1, matches[0], remarks)
-        return remarks, cell
-
-    def approval_from_remark(self, ctx: RuleContext, sheet: Sheet, remarks: str) -> tuple[str, str]:
-        route, current_remarks = _route(remarks)
-        basis = f"封面备注“{remarks}”"
-        if route == "full":
-            status, message = self.full_approval()
-            return status, f"{basis}按完全认可路径判定；{message}"
-        if route == "conditional":
-            return self.deviation_approval(ctx, sheet, current_remarks, f"{basis}按偏差／条件认可路径判定；")
-        reason = "本次认可表述相互冲突" if route == "conflict" else "不能归入完全认可或偏差／条件认可"
-        return "NG", f"{basis}{reason}，认可结论无法辨识，判不通过，请人工复核。"
+        else:
+            self.tables.cite(sheet, cell.row_index, cell.col_index)
+        return remarks
 
     def cover_signatures(self) -> dict[str, tuple[str, date | None]] | None:
         """Role -> (name, date) read beside each cover role label on the text layer; None when any name or date is not on the text layer."""
@@ -606,7 +656,7 @@ class UaesEngineeringApproval(Reader):
 
         if not self.pdf():
             return None
-        with fitz.open(str(self.audit_file.file_url)) as document:
+        with fitz.open(str(self.doc.path)) as document:
             page = document[0]
             words = [(fitz.Rect(word[:4]), word[4]) for word in page.get_text("words")]
             images = [fitz.Rect(image["bbox"]) for image in page.get_image_info()]
@@ -634,3 +684,9 @@ class UaesEngineeringApproval(Reader):
         # A blank in the extracted text need not be a blank on the cover (e.g. vector ink).
         # Use the existing visual sign-off read before reporting a missing name or date.
         return signed if signed and all(name and day is not None for name, day in signed.values()) else None
+
+
+@contextmanager
+def read_approval(doc: Original, batch: GroupContextInput) -> Iterator[tuple[ApprovalReport, Finish]]:
+    with open_tables(doc, combine(COVER, DEVIATIONS), (PER_PAGE, STITCHED)) as tables, ExitStack() as opened:
+        yield ApprovalReport(doc, batch, tables, opened), tables.finish

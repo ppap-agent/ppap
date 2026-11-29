@@ -8,10 +8,11 @@ from __future__ import annotations
 import re
 from typing import Annotated, Any, Literal
 
+from documents.table.address import col_number
+from documents.table.reader import EvidenceBudget, TableReader
 from pydantic import Field, StringConstraints, model_validator
 
-from .document_tools import TableReader, col_number
-from .evidence import EvidenceBudget, cell_locator, read_cell, resolve
+from .evidence import cell_locator, read_cell, resolve
 from .models import Artifact, ExcelCell, PdfCell, WordCell
 
 TableRowLocator = Annotated[ExcelCell | WordCell | PdfCell, Field(discriminator="kind")]

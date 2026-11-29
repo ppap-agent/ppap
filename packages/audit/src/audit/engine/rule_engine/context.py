@@ -5,10 +5,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, NoReturn, Protocol
 
+from documents.table.address import ref
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.clause_scope import ClauseScope
-from audit.document_tools import ref
 
 from . import resolver
 from .contracts import Decision, RuleResource, SheetModel

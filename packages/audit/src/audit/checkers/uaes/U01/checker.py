@@ -1,8 +1,250 @@
-"""UAES U01 runs the uaes reader implementation for each bound clause."""
+"""UAES sample inspection reports. Read the required items and each item's own acceptance evidence."""
 
-from audit.checker_lib.agents import AgentAudit
-from resources import RESOURCE
+import re
+
+from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.inspection import APPROVAL_KINDS, BUBBLE, FORMATS, InspectionReports, bare, limits, read_inspection
+from audit.checker_lib.uaes.inspection_release import item_disposition, read_releases
+from audit.clauses import Verdict, clause, na, ng, ok, unable
+from audit.contracts import SupplyNeed
+from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, version_of
+from audit.tools.compare import compact
+from documents.table.address import ref
 
 
-def create_audit(audit_file, rule, group_context=None):
-    return AgentAudit(audit_file, rule, group_context, resource=RESOURCE)
+@clause("IR:1", title="尺寸报告实测值列数与超差", formats=FORMATS, read=read_inspection)
+def dimension_measurements(inspection: InspectionReports) -> Verdict:
+    inspection.readable()
+    reports = inspection.reports("尺寸报告")
+    if not reports:
+        if inspection.tables.scope.workbook is None:
+            return unable("PDF原件未能读出表格，尚不能确认是否包含尺寸报告，需人工复核。", None)
+        inspection.cite_sheet_names()
+        return ng("缺少尺寸报告。", None)
+    notes, wrong, outside, unknown, skipped = [], [], [], [], 0
+    exceedances: list[tuple[str, str, bool]] = []
+    indexes: list[str] = []
+    for report in reports:
+        filled = [column for column in report.band if any(report.sheet.cell(row.row_index, column).has_data() for row in report.rows)]
+        where = f"尺寸报告“{report.sheet.title}”"
+        if not filled or len(filled) % 3:
+            inspection.tables.cite(report.sheet, report.header, report.band[0])
+            wrong.append(f"{where}实测值有读数的列数为{len(filled)}，不是3或3的倍数")
+            continue
+        notes.append(f"{where}实测值有读数的列数为{len(filled)}")
+        for row in inspection.requirement_rows(report):
+            indexes.append(str(row.value(f"{report.title}序号")))
+            over, open_, _values = inspection.ranges(report, row)
+            requirement = row.value(f"{report.title}要求")
+            if limits(requirement) is None and bare(requirement):
+                skipped += 1
+            if over:
+                inspection.tables.cite(report.sheet, row.row_index, row.columns[f"{report.title}要求"].header_col)
+                exceedances.append((str(row.value(f"{report.title}序号")), str(requirement), inspection.inline_review(report, row.row_index)))
+                outside.append(
+                    Place.of(f"“{report.sheet.title}”第{row.row_index}行要求“{requirement}”实测值{'、'.join(value for value, _column in over)}超差", report.sheet, row.row_index, over[0][1])
+                )
+            unknown += open_
+    if wrong:
+        return ng("；".join(wrong) + "。", None)
+    if outside:
+        listed = "；".join(map(inspection.tables.named, outside[:8])) + ("等" if len(outside) > 8 else "")
+        approvals = inspection.approvals()
+        unread_permit = has_unavailable_counterpart(inspection.batch, APPROVAL_KINDS, customer="UAES")
+        if not approvals and unread_permit:
+            return unable(f"{listed}；本批有无法读取的批准资料，尚不能确认是否覆盖该超差项。", None)
+        if not approvals and not any(signed for _, _, signed in exceedances):
+            return ng(f"{listed}；同批次没有顾客工程批准或偏差许可，按超差判不通过。", None, supply=SupplyNeed(kind="missing", document="顾客工程批准或偏差许可"))
+        part, _ = inspection.identity()
+        part = inspection.confirm_cover_identity(part)
+        suppliers = {inspection.supplier(report) for report in reports}
+        details, pending, native = [], [], []
+        unresolved_subject = not part or part == "未写" or "、" in part
+        unverified_release = False
+        for item in approvals:
+            if unresolved_subject:
+                continue
+            release = inspection.release(item, part)
+            if not release:
+                pending.append(item)
+                continue
+            other, supplier, remark, approved = release
+            summary = f"《{original_name(item)}》第1页零件号{other}"
+            if other != part:
+                details.append(summary + "，不同零件")
+                continue
+            if len(suppliers) == 1 and None not in suppliers and supplier and supplier not in suppliers:
+                details.append(summary + "，供应商不同")
+                continue
+            broad = re.fullmatch(r"(?:经检验[,，]?)?(?:产品的?)?(?:尺寸(?:[、,，](?:材料|性能|试装))*均?合格[,，]?)?(?:满足使用要求[,，]?)?(?:产品)?(?:完全认可)?[。.]?", compact(remark))
+            if broad and re.search("合格|完全认可", remark):
+                details.append(summary + "，仅笼统认可、未指向超差项")
+                continue
+            acceptance = re.fullmatch(r"(?:同意|接受)第([^项]+)项尺寸偏差[，,]要求[:：]([^，,；;]+)[，,](?:本次实测超差予以接受|同意本次实测值)[。.]*", remark.strip())
+            if acceptance and approved and suppliers == {supplier} and supplier:
+                native.append((acceptance[1].strip(), compact(acceptance[2])))
+            elif not approved:
+                # The form was read, but its customer authority/sign-off was not established.
+                unverified_release = True
+            else:
+                pending.append(item)
+        # At most one extra text request per audited report, regardless of the number of permits/items.
+        observed = read_releases(inspection.tables.reads.record, pending)
+        states = []
+        for index, requirement, inline in exceedances:
+            dispositions = {item_disposition(observed.get(version_of(item)), part, suppliers, index, requirement, indexes.count(index) == 1) for item in pending}
+            dispositions.update("covered" if requirement_text == compact(requirement) else "unknown" for item_index, requirement_text in native if item_index == index)
+            if unresolved_subject or unverified_release or unread_permit or "unknown" in dispositions or {"covered", "refused"} <= dispositions:
+                states.append("unknown")
+            elif "covered" in dispositions:
+                states.append("covered")
+            elif inline or dispositions == {"other"}:
+                states.append("unknown")
+            else:
+                states.append("uncovered")
+        suffix = "；".join(dict.fromkeys(details))
+        if "uncovered" in states:
+            return ng(
+                f"{listed}；检验报告零件号{part}；{suffix}；至少一项超差无对应批准。",
+                None,
+                supply=SupplyNeed(kind="missing", document="覆盖该超差项的顾客工程批准或偏差许可", part_number=part or None),
+            )
+        if "unknown" in states:
+            return unable(f"{listed}；{suffix}；尚不能确定每项是否获顾客明确接受（未明用途的逐项署名不作裁决），需人工复核。", None)
+        notes.append("本批超差项均有明确对应本件和超差项的顾客批准")
+    if unknown:
+        return unable("；".join(notes) + "；检查程序未能确认：" + "；".join(map(inspection.tables.named, unknown[:8])) + ("等" if len(unknown) > 8 else "") + "，需人工复核是否超差。", None)
+    note = f"（{skipped}项要求只写名义值、报告上没有公差，未按区间核对）" if skipped else ""
+    return ok("；".join(notes) + f"；未发现未经批准的超差{note}。", None)
+
+
+@clause("IR:2", title="四报告要求列与实测值及OK", formats=FORMATS, read=read_inspection)
+def reported_results(inspection: InspectionReports) -> Verdict:
+    inspection.readable()
+    reports, missing = inspection.all_reports()
+    violations = ["文件缺少" + "、".join(missing)] if missing else []
+    unknown, reminders, checked = [], [], 0
+    for report in reports:
+        rows = inspection.requirement_rows(report)
+        if not rows:
+            mark = inspection.exemption(report)
+            if mark is not None:
+                reminders.append(f"{report.sheet.title}整表标注“{mark}”，按豁免视为要求列有内容；提示：建议供应商书面确认图纸与规范确未规定对应试验")
+                continue
+            inspection.tables.cite(report.sheet, report.header, report.rows[0].columns[f"{report.title}要求"].header_col if report.rows else 1)
+            violations.append(f"“{report.sheet.title}”要求列没有内容")
+            continue
+        for row in rows:
+            checked += 1
+            where = f"“{report.sheet.title}”第{row.row_index}行"
+            verdict = inspection.verdict(report, row.row_index)
+            over, open_, values = inspection.ranges(report, row)
+            requirement = row.value(f"{report.title}要求")
+            if over:
+                violations.append(Place.of(f"{where}要求“{requirement}”实测值{'、'.join(value for value, _column in over)}超出要求范围", report.sheet, row.row_index, over[0][1]))
+            if verdict is False:
+                violations.append(Place.of(f"{where}结果不是OK", report.sheet, row.row_index, report.nok_column or report.ok_column or 1))
+            elif verdict is None:
+                unknown.append(Place.of(f"{where}结果栏没有可确认的OK", report.sheet, row.row_index, report.ok_column or 1))
+            unknown += open_
+            if limits(requirement) is not None and not values and not over and not open_:
+                unknown.append(Place.of(f"{where}要求“{requirement}”没有供应商实测值", report.sheet, row.row_index, report.band[0]))
+    reminder = ("；" + "；".join(reminders)) if reminders else ""
+    if violations:
+        return ng("；".join(map(inspection.tables.named, violations[:10])) + ("等" if len(violations) > 10 else "") + reminder + "。", None)
+    if unknown:
+        return unable("检查程序未能确认：" + "；".join(map(inspection.tables.named, unknown[:8])) + ("等" if len(unknown) > 8 else "") + reminder + "，需人工复核。", None)
+    return ok(f"四份报告共{checked}项要求的实测值均在要求范围内且结果为OK{reminder}。", None)
+
+
+@clause("IR:3", title="有要求的报告供应商负责人签字与印章", formats=FORMATS, read=read_inspection)
+def supplier_signatures(inspection: InspectionReports) -> Verdict:
+    inspection.readable()
+    reports, missing = inspection.all_reports()
+    applicable = [report for report in reports if inspection.requirement_rows(report) or inspection.exemption(report) is not None]
+    if not applicable and not missing:
+        return na("四份报告均在，要求列都没有内容，本条没有须签字的报告（要求列本身按IR:2判）。", None)
+    unsigned = ["文件缺少" + "、".join(missing)] if missing else []
+    unknown, signed, seals, open_seal = [], [], [], False
+
+    for report in applicable:
+        area = inspection.signature_area(report)
+        if area is None:
+            unsigned.append(f"“{report.sheet.title}”没有供应商负责人签署区")
+            continue
+        first, left, last, right = area
+        inspection.tables.cite(report.sheet, first, left)
+        pictures = inspection.pictures(report)
+        if pictures is None:
+            unknown.append(f"“{report.sheet.title}”签署区的图片")
+            continue
+        inside = [(anchor, data) for anchor, data in pictures if first <= anchor[0] <= last and left <= anchor[1] <= right]
+        if not inside:
+            near = any(top <= last and bottom >= first and col <= right and end >= left for (top, col, bottom, end), _ in pictures)
+            if near:
+                unknown.append(f"“{report.sheet.title}”供应商签署区与邻栏图片重叠，无法确定签字归属")
+            else:
+                unsigned.append(f"“{report.sheet.title}”供应商负责人处没有签字")
+            continue
+        facts = [(anchor, inspection.picture(data)) for anchor, data in inside]
+        for anchor, fact in facts:
+            locator = {"kind": "xlsx_range", "sheet": report.sheet.title, "start": ref(anchor[0], anchor[1]), "end": ref(anchor[2], anchor[3])}
+            if fact.get("handwritten_signature") or fact.get("ink_seal"):
+                inspection.tables.reads.record(locator, "签署区的签名" if fact.get("handwritten_signature") else "签署区的印章", visual=True)
+        marks = [fact.get("handwritten_signature") for _anchor, fact in facts]
+        if True in marks:
+            signed.append(report.sheet.title)
+        elif None in marks:
+            unknown.append(f"“{report.sheet.title}”供应商负责人处图片是否为手写签名")
+        else:
+            unsigned.append(f"“{report.sheet.title}”供应商负责人处没有手写签字")
+        supplier = inspection.supplier(report)
+        stamps = []
+        for anchor, fact in facts:
+            stamp = fact.get("ink_seal")
+            if stamp is True:
+                issuer, kind = fact.get("issuer"), fact.get("seal_type")
+                if not issuer or not supplier or anchor[3] > right or anchor[2] > last + 1:
+                    stamp = None  # illegible issuer or ambiguous overlap with another area
+                elif issuer.strip() != supplier:
+                    stamp = False
+                elif kind != "company":
+                    stamp = None  # especially a quality-inspection-only seal: pending IR:3#r4.1
+                inspection.tables.reads.record(
+                    {"kind": "xlsx_range", "sheet": report.sheet.title, "start": ref(anchor[0], anchor[1]), "end": ref(anchor[2], anchor[3])},
+                    f"章面归属：{issuer or '不清'}；章类：{kind or '不清'}",
+                    visual=True,
+                )
+            stamps.append(stamp)
+        if True in stamps:
+            seals.append(report.sheet.title)
+        elif None in stamps:
+            open_seal = True
+    if unsigned:
+        return ng("；".join(unsigned) + "。", None)
+    if unknown:
+        return unable("检查程序未能核实" + "、".join(unknown) + "，需人工复核。", None)
+    if not seals:
+        if open_seal:
+            return unable("供应商负责人均已签字；签署区图片是否为供应商印章未能核实，需人工复核。", None)
+        return ng("要求的供应商负责人均已签字（" + "、".join(signed) + "），但签署区没有任何有效印章，签署不完整。", None)
+    return ok("有要求的报告（" + "、".join(signed) + "）供应商负责人均已签字，签署区有供应商印章（" + "、".join(seals) + "）。", None)
+
+
+@clause("IR:4", title="同物料号与名称的气泡图及双向对齐", formats=FORMATS, read=read_inspection)
+def bubble_drawing(inspection: InspectionReports) -> Verdict:
+    part, name = inspection.identity()
+    embedded = inspection.embedded_drawings()
+    found = named_files(inspection.batch, inspection.doc.file_version_id, BUBBLE)
+    if not found and not embedded:
+        if has_unavailable_counterpart(inspection.batch, BUBBLE, customer="UAES"):
+            return unable("已提交的相关资料无法读取，尚不能确认是否含本件气泡图。", None)
+        return ng(
+            f"同批次没有物料编号“{part}”、物料名称“{name}”的气泡图，ISIR内也没有气泡图页，缺少气泡图。",
+            None,
+            supply=SupplyNeed(kind="missing", document="气泡图", part_number=None if part == "未写" else part),
+        )
+    places = [f"ISIR内工作表“{title}”" for title in embedded] + [f"同批次《{original_name(item)}》" for item in found]
+    return unable(
+        f"有可能的气泡图（{'、'.join(places)}），检查程序尚不能读取气泡图的件号与气泡编号，未能核对物料编号“{part}”、物料名称“{name}”及与ISIR尺寸项的双向对齐和逐项尺寸公差，需人工复核。", None
+    )

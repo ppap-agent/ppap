@@ -1,7 +1,7 @@
 """A blank cell stays blank under grid rules drawn as one filled path and under a neighbour's rule ending at its edge."""
 
 import fitz
-from audit.pdf_tables import graphic_inside
+from documents.pdf.observations import graphic_inside
 
 
 def _page(tmp_path, *, mark: bool):

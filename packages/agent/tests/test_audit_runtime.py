@@ -478,6 +478,41 @@ def run_uaes_clause(group, suffix, data):
     return finding
 
 
+@pytest.mark.parametrize(("suffix", "format_name"), [(".jpg", "JPEG"), (".jpeg", "JPEG"), (".png", "PNG"), (".bmp", "BMP"), (".tif", "TIFF"), (".tiff", "TIFF")])
+def test_sample_photo_pass_cites_frozen_header_for_each_listed_format(suffix, format_name):
+    from io import BytesIO
+
+    from PIL import Image
+
+    image = BytesIO()
+    Image.new("RGB", (2, 2)).save(image, format=format_name)
+    data = image.getvalue()
+    finding = run_uaes_clause("U13", suffix, data)
+    assert (finding["clause_id"], finding["status"], finding["checks_performed"]) == ("PHOTO:1", "PASS", 1)
+    evidence = finding["evidence"]
+    (observation,) = evidence["sources"]
+    assert evidence["source_format"] == suffix[1:]
+    assert json.loads(observation["locator"]) == {"kind": "file_version", "bytes": "0-15", "file_version_id": "original"}
+    assert observation["excerpt"] == f"文件头：{data[:8].hex(' ')}（{format_name}）"
+    assert finding["suggestions"] == f"文件source-0{suffix}的文件头为{format_name}格式，属条文所列图片格式（jpg／jpeg／png／bmp／tif／tiff）。"
+
+
+@pytest.mark.parametrize(("suffix", "data"), [(".gif", b"GIF89a"), (".bmp", b"GIF89a"), (".tif", b""), (".tiff", b"II")], ids=["gif", "gif-in-bmp", "empty-tif", "short-tiff"])
+def test_sample_photo_rejections_cite_the_observed_original(suffix, data):
+    finding = run_uaes_clause("U13", suffix, data)
+    assert (finding["status"], finding["checks_performed"]) == ("NG", 1)
+    (source,) = finding["evidence"]["sources"]
+    expected = {"kind": "file_version", "file_version_id": "original"}
+    if data:
+        expected["bytes"] = f"0-{len(data) - 1}"
+    assert json.loads(source["locator"]) == expected
+    assert (data.hex(" ") if data else "0 字节") in source["excerpt"]
+    if len(data) < 4:
+        assert "文件头不足4字节" in finding["suggestions"]
+    else:
+        assert "文件头为GIF图像" in finding["suggestions"]
+
+
 @pytest.mark.parametrize("suffix", [".docx", ".xlsx", ".pdf"])
 @pytest.mark.parametrize(("seal", "expected"), [(True, "PASS"), (False, "NG"), (None, "UNABLE"), ("unreadable", "UNABLE")])
 def test_measurement_comparison_signatures_and_seal_on_originals(monkeypatch, suffix, seal, expected):

@@ -98,13 +98,19 @@ def test_li_and_nio_carriers_read_their_suffix_and_the_leaf_document_type(leaf_r
 
 
 def test_uaes_carriers_declare_the_formats_their_leaves_hand_them(leaf_resource):
+    from audit.checker_lib.uaes.native import UaesSourceAgent
+
     carried: dict[type, set[str]] = {}
     for suite in predefined_directory_suites():
         if suite.source_path.startswith("uaes/") and "resources.py" in suite.files:
             for suffix, path in leaf_resource(suite.source_path)["carriers"].items():
                 module, name = path.split(":", 1)
                 carried.setdefault(getattr(importlib.import_module(module), name), set()).add(suffix)
-    assert all(carried[cls] >= cls.SUPPORTED_EXTENSIONS for cls in carried), "a declared format no leaf hands over"
+    for cls, formats in carried.items():
+        if issubclass(cls, UaesSourceAgent):
+            assert formats == {".docx"}, cls
+        else:
+            assert formats >= cls.SUPPORTED_EXTENSIONS, cls
 
 
 def _bare_docx(tmp_path, monkeypatch) -> Path:
@@ -341,10 +347,12 @@ def test_wheel_and_container_context_keep_the_same_leaf_bytes(tmp_path):
     assert len(wheels) == 1
     with zipfile.ZipFile(wheels[0]) as package:
         names = set(package.namelist())
-        directory_programs = {_CHECKERS_ROOT / suite.source_path: suite.program_files for suite in predefined_directory_suites()}
+        source_root = ROOT / "packages/audit/src/audit/checkers"
+        directory_programs = {suite.source_path: suite.program_files for suite in load_predefined_checkers(source_root)}
         for preset in customer_presets():
-            leaf = ROOT / "packages/audit/src/audit/checkers" / customer_directory(preset.customer) / preset.entry_id
-            for name in ("rules.json", *directory_programs[leaf]):
+            relative = f"{customer_directory(preset.customer)}/{preset.entry_id}"
+            leaf = source_root / relative
+            for name in ("rules.json", *directory_programs[relative]):
                 archived = f"audit/checkers/{customer_directory(preset.customer)}/{preset.entry_id}/{name}"
                 assert archived in names
                 assert package.read(archived) == (leaf / name).read_bytes()

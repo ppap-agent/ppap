@@ -2,9 +2,9 @@
 
 from pathlib import Path
 
-from audit.document_tools import snapshot
 from audit.evidence import resolve
 from audit.models import WordCell
+from documents.original import snapshot
 from docx import Document
 from docx.oxml import OxmlElement
 from worker.intake.rule_sources import rule_sources

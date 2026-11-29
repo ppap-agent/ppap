@@ -149,7 +149,7 @@ def test_alias_deduplication_does_not_merge_distinct_native_scalar_types(tmp_pat
 
 
 def test_real_workbook_view_keeps_merge_and_unknown_formula_observation(tmp_path, monkeypatch, capsys):
-    from audit.document_tools import snapshot as read_snapshot
+    from documents.original import snapshot as read_snapshot
     from openpyxl import Workbook
 
     workbook = Workbook()

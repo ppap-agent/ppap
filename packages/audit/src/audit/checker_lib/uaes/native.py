@@ -6,51 +6,31 @@ customer rule description, generate checks, or choose a customer/engine route.
 
 from __future__ import annotations
 
-import io
 import json
 import re
 import unicodedata
 from collections.abc import Mapping
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
+from documents.files.text_rows import has_word_headers_or_media
 from documents.model_access import ModelUnavailable
+from documents.original import snapshot
+from documents.read_limits import ReadLimits
+from documents.table.address import ref
+from documents.table.reader import EvidenceBudget, TableReader
 from openpyxl.utils.cell import coordinate_to_tuple
 
 from audit.checker_lib.base_agent import BaseAgent
-from audit.checker_lib.source_facts import UnknownFact as UnknownFact
-from audit.contracts import AuditEvidence, AuditResultItem, EvidenceDiagnostic, EvidenceSource
-from audit.document_tools import ReadLimits, TableReader, ref, snapshot
+from audit.checker_lib.source_facts import MissingFact, UnknownFact
+from audit.checker_lib.uaes.evidence import original_evidence
+from audit.contracts import AuditResultItem, EvidenceSource
 from audit.engine.checkers.rule_declarations import discover_declared_rules
 from audit.engine.rule_engine.context import GuardStop
-from audit.evidence import EvidenceBudget, cell_locator
+from audit.evidence import cell_locator
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
-from audit.kinds import PpapDocumentType
-
-
-class MissingFact(Exception):
-    """An observed complete structure lacks a required literal fact."""
-
-
-def key(value: Any) -> str:
-    return "".join(unicodedata.normalize("NFKC", str(value or "")).split()).casefold().rstrip(":：")
-
-
-def blank(value: Any) -> bool:
-    return value is None or isinstance(value, str) and not value.strip()
-
-
-def number(value: Any) -> Decimal:
-    try:
-        if isinstance(value, bool):
-            raise ValueError
-        result = Decimal(str(value).strip().rstrip("%"))
-        if not result.is_finite():
-            raise ValueError
-        return result / 100 if isinstance(value, str) and value.strip().endswith("%") else result
-    except (InvalidOperation, ValueError):
-        raise UnknownFact("数值无法可靠读取，需人工核对原件。") from None
+from audit.tools.compare import label_key as key
+from audit.tools.read import blank, evidence_source, has_unread_content, located_text, retain_source
 
 
 def header(value: Any, aliases: tuple[str, ...], *, exact: bool = False) -> bool:
@@ -87,10 +67,7 @@ class NativeFacts:
             self.data = prepare_pdf_workbook(path, self.data, ReadLimits())
         self._unread_visual = self.format == ".xls"
         if self.format == ".docx":
-            import zipfile
-
-            with zipfile.ZipFile(path) as archive:
-                self._unread_visual = any(name.startswith(("word/header", "word/footer", "word/media/")) for name in archive.namelist())
+            self._unread_visual = has_word_headers_or_media(path)
         self.readers = {table["id"]: TableReader(table, EvidenceBudget()) for table in self.data.get("tables", [])}
 
     def cell_location(self, table, row, column, fact):
@@ -118,58 +95,10 @@ class NativeFacts:
         return fact.get("value")
 
     def observations(self):
-        for table in self.data.get("tables", []):
-            seen = set()
-            for address, fact in table["cells"].items():
-                anchor = fact.get("anchor", address)
-                if anchor in seen or fact.get("state") != "known" or blank(fact.get("value")):
-                    continue
-                seen.add(anchor)
-                match = re.fullmatch(r"([A-Z]+)(\d+)", address)
-                if not match:
-                    continue
-                column = 0
-                for character in match.group(1):
-                    column = column * 26 + ord(character) - ord("A") + 1
-                locator = self.cell_location(table, int(match.group(2)), column, fact)
-                yield str(fact["value"]), locator
-        for paragraph in self.data.get("paragraphs", []):
-            if paragraph.get("text", "").strip():
-                yield paragraph["text"], {"kind": "docx_paragraph", "paragraph": int(paragraph["location"].split(":")[1])}
-        for page in self.data.get("pages", []):
-            for index, block in enumerate(page.get("blocks", []), 1):
-                if block.get("text", "").strip():
-                    yield block["text"], {"kind": "pdf_block", "page": page["page"], "block": index}
-
-    def drawn_texts(self):
-        """Text drawn inside each placed EMF picture, with the table and the anchor it sits on."""
-        if self.format not in {".xlsx", ".xlsm"}:
-            return []
-        import hashlib
-        import zipfile
-
-        from audit.document_tools import emf_text
-
-        raw = Path(self.path).read_bytes()
-        if hashlib.sha256(raw).hexdigest() != self.data["source"]["sha256"]:
-            raise ValueError("Frozen source identity changed")
-        found = []
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            for table in self.data["tables"]:
-                for visual in table.get("visual_evidence", []):
-                    for reference in visual.get("references", []):
-                        if str(reference.get("part", "")).lower().endswith(".emf"):
-                            text = "".join(emf_text(archive.read(reference["part"])))
-                            if text.strip():
-                                found.append((table, visual, text))
-        return found
+        return located_text(self.data, self.cell_location)
 
     def has_unread_content(self):
-        return (
-            self._unread_visual
-            or any(table.get("visual_evidence") or any(item.get("state") != "known" for item in table["cells"].values()) for table in self.data.get("tables", []))
-            or any(page.get("image_count", 0) or page.get("state") not in {None, "known"} for page in self.data.get("pages", []))
-        )
+        return has_unread_content(self.data, unread_visual=self._unread_visual)
 
     def contains(self, text: str) -> bool:
         for value, locator in self.observations():
@@ -427,51 +356,21 @@ class NativeRow(Mapping[str, Any]):
         return len(self.columns)
 
 
-def _kind_names(kind) -> list[str]:
-    from audit.presets import customer_presets
-
-    names = [str(kind)]
-    resolved = PpapDocumentType.from_string(str(kind))
-    if resolved != PpapDocumentType.UNKNOWN:
-        names.append(resolved.get_type_name())
-    names.extend(preset.title for preset in customer_presets() if preset.customer == "UAES" and preset.source_type == kind)
-    return names
-
-
-def _kind_matches(kind, terms) -> bool:
-    """A term names a type by its text or by the document type it resolves to, such as PFMEA."""
-    if any(key(term) in key(name) for term in terms for name in _kind_names(kind)):
-        return True
-    resolved = PpapDocumentType.from_string(str(kind))
-    return resolved != PpapDocumentType.UNKNOWN and any(PpapDocumentType.from_string(term) == resolved for term in terms)
-
-
 class UaesSourceAgent(BaseAgent):
-    SUPPORTED_EXTENSIONS = frozenset({".xlsx", ".xls", ".xlsm", ".docx", ".pdf"})
     """Use the existing RuleCheck and native source reader for UAES clauses."""
 
     def __init__(self, audit_file, rule, group_context=None):
         super().__init__(audit_file, rule, group_context)
         self._native = None
+        self._original_page_cache: dict[Any, Any] = {}
         self._evidence_sources: list[EvidenceSource] = []
         declarations = discover_declared_rules(type(self))
         self.agent_rules = [description for _name, description in declarations]
         self.rule_checkers = [getattr(self, name) for name, _description in declarations]
 
     def witness(self, locator, value, version=None, *, visual=False):
-        source = EvidenceSource(
-            kind="visual" if visual else "structure",
-            locator=json.dumps({**locator, "file_version_id": version or self.audit_file.audit_id}, ensure_ascii=False, separators=(",", ":")),
-            excerpt=("" if value is None else str(value))[:500],
-        )
-        if source not in self._evidence_sources:
-            self._evidence_sources.append(source)
-            if len(self._evidence_sources) > 100:
-                versions = [json.loads(item.locator)["file_version_id"] for item in self._evidence_sources]
-                redundant = next((index for index, identity in enumerate(versions[:-1]) if versions.count(identity) > 1), None)
-                if redundant is None:
-                    raise UnknownFact("关联原件数量超出证据预算，不能丢失一份原件位置后判为通过。")
-                self._evidence_sources.pop(redundant)
+        source = evidence_source(version or self.audit_file.audit_id, locator, value, visual=visual)
+        retain_source(self._evidence_sources, source)
 
     def native(self):
         if self._native is None:
@@ -505,14 +404,7 @@ class UaesSourceAgent(BaseAgent):
         suffix = Path(self.audit_file.file_url).suffix.lower().lstrip(".")
         evidence = None
         if suffix in {"xlsx", "xlsm", "xls", "docx", "doc", "pdf", "png", "jpg", "jpeg", "webp"}:
-            evidence = AuditEvidence(
-                required="structure_or_visual",
-                used=("both" if len({item.kind for item in self._evidence_sources}) > 1 else self._evidence_sources[0].kind) if self._evidence_sources else "none",
-                source_format=cast(Any, suffix),
-                prepared_format=cast(Any, (self._native.data.get("prepared_format") if self._native is not None else None) or ("docx" if suffix == "doc" else suffix)),
-                sources=tuple(self._evidence_sources),
-                diagnostics=(EvidenceDiagnostic(code="uaes_source_fact", stage="evaluation", severity="info", message="客户原始条款的实际执行结果；未知事实未转为通过。"),),
-            )
+            evidence = original_evidence(suffix, self._evidence_sources, prepared_format=self._native.data.get("prepared_format") if self._native else None)
         return AuditResultItem(
             classification=self.agent_rules[ith],
             item=self.agent_rules[ith],
@@ -527,29 +419,17 @@ class UaesSourceAgent(BaseAgent):
 
     def visual_pdf(self, fields: dict[str, str], *, existential_fields=()):
         """Read original graphics: PDF pages through the PDF reader, worksheets through the shared bounded reader."""
-        from audit.checker_lib.visual_facts import VisualFactsUnavailable as SheetFactsUnavailable
-        from audit.checker_lib.visual_facts import read_original_visual_facts
-        from audit.engine.checkers.pdf_presence import read_pdf_presence
-        from audit.engine.checkers.visual_facts import VisualFactsUnavailable, read_original_pdf_visual_facts
+        from audit.engine.checkers.ocr_visual_facts import note_unreadable
+        from audit.tools.visual import VisualReadError, observe
 
         try:
-            if not hasattr(self, "_original_page_cache"):
-                self._original_page_cache: dict[Any, Any] = {}
-            if Path(self.audit_file.file_url).suffix.lower() == ".pdf":
-                # Existence holds on any page, so long documents are read page by page.
-                observed = {
-                    field: read_pdf_presence(self.audit_file, field=field, description=fields[field], witness=self.witness, cache=self._original_page_cache, operation="uaes_original_visual_facts")
-                    for field in existential_fields
-                }
-                rest = {field: description for field, description in fields.items() if field not in observed}
-                if rest:
-                    observed |= read_original_pdf_visual_facts(self.audit_file, rest, self.witness, operation="uaes_original_visual_facts", cache=self._original_page_cache)
-                return observed
-            return read_original_visual_facts(
-                self.audit_file, fields, self.witness, operation="uaes_original_visual_facts", cache=self._original_page_cache, existential_fields=frozenset(existential_fields)
-            )
-        except (VisualFactsUnavailable, SheetFactsUnavailable) as exc:
-            raise UnknownFact(str(exc)) from exc
+            reading = observe(self.audit_file, fields, self.witness, operation="uaes_original_visual_facts", cache=self._original_page_cache, existential_fields=existential_fields)
+        except VisualReadError as exc:
+            raise exc.cause from exc
+        note_unreadable(reading.unreadable)
+        if reading.unavailable_reason is not None:
+            raise UnknownFact(reading.unavailable_reason)
+        return reading.values
 
     def visual_observation(self, fields: dict[str, str], *, existential_fields=()):
         """The image facts of the original, and those the model looked at there and could not make out.
@@ -625,28 +505,3 @@ class UaesSourceAgent(BaseAgent):
                         evaluation = BooleanFactEvaluation(file_version_id=self.audit_file.audit_id, facts={"visual." + name: value for name, value in values.items()}, description=description)
             raise UnknownFact(description + "尚未全部核实，需人工确认原件。", questions=questions, evaluation=evaluation)
         return "PASS", "已从完整原件核实：" + description
-
-    def controlled_stamp(self, *, fails_unidentified=False):
-        facts = self.native()
-        # A placed picture that draws the words 受控 is the stamp itself, not a printed label.
-        for table, visual, text in facts.drawn_texts():
-            area = visual.get("range") or visual.get("bounds") or ([visual["from"]["row"], visual["from"]["column"]] * 2 if "from" in visual else None)
-            if "受控" in key(text) and area:
-                first_row, first_column, last_row, last_column = area
-                facts.witness({"kind": "xlsx_range", "sheet": table["id"], "start": ref(first_row, first_column), "end": ref(last_row, last_column)}, text, facts.version)
-                return "PASS", "原件中盖有受控章（图片内文字“" + text.strip() + "”）。"
-        observed, unreadable = self.visual_observation(
-            {"controlled_stamp": "文件中存在真实盖上的受控章；只有“受控章/受控/盖章处”文字标签、空白盖章栏时不算。"}, existential_fields=("controlled_stamp",)
-        )
-        fact = observed["controlled_stamp"]
-        if fact is True:
-            return "PASS", "已从原件核实受控章。"
-        if fact is False:
-            return "NG", "原件没有受控章。"
-        # Only a stamp the model looked at and could not make out fails, and only where the clause says so
-        # ("无法辨识则不通过"). A failed model request surfaces as a technical error before reaching here.
-        if fails_unidentified and unreadable:
-            return "NG", "原件上的受控章无法辨识，判不通过，请人工复核。"
-        if unreadable:
-            raise UnknownFact("原件上的受控章无法辨识，需人工复核。")
-        raise UnknownFact("检查程序未能核实受控章，需人工复核。")

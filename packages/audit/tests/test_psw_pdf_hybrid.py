@@ -336,7 +336,7 @@ def test_visual_reader_failure_preserves_structured_results_without_retry(origin
 
 
 def test_unavailable_facts_are_unable_without_fallback(original_pdf, monkeypatch, profile):
-    from audit.engine.checkers.visual_facts import VisualFactsUnavailable
+    from audit.tools.visual import VisualFactsUnavailable
 
     use_external_conversion(monkeypatch, original_pdf, ConversionArtifact(success=False))
 

@@ -1,8 +1,274 @@
-"""UAES U04 runs the uaes reader implementation for each bound clause."""
+"""UAES materials and sub-suppliers. Verify list contents, sign-off, drawing identity and two-way material traceability."""
 
-from audit.checker_lib.agents import AgentAudit
-from resources import RESOURCE
+from typing import Any
+
+from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.materials import (
+    ACTIVE,
+    CHOICE_GROUPS,
+    DRAWING,
+    FLOW,
+    FORMATS,
+    HEADER_FIELDS,
+    HEADER_REQUIRED,
+    INACTIVE,
+    OWN_FIELDS,
+    PART_NAME,
+    PART_NUMBER,
+    PICTURE,
+    PROJECT,
+    PURCHASING,
+    RECORD_REQUIRED,
+    SIGNATURES,
+    SUPPLIER_EXTRA,
+    MaterialList,
+    cell_text,
+    complete_designations,
+    covers,
+    label_contains,
+    layout_id,
+    placeholder,
+    read_material_list,
+    signer_label,
+)
+from audit.checker_lib.uaes.tables import required_section, sheet_extent
+from audit.clauses import Verdict, clause, na, ng, ok, unable
+from audit.contracts import SupplyNeed
+from audit.engine.rule_engine import Decision, GuardStop
+from audit.tools.batch import candidate_files, original_name
+from audit.tools.compare import compact
 
 
-def create_audit(audit_file, rule, group_context=None):
-    return AgentAudit(audit_file, rule, group_context, resource=RESOURCE)
+@clause("MSL:1", title="材料产品及分供清单非备注字段不得为空，字段缺失与内容为空分开计", formats=FORMATS, read=read_material_list)
+def material_fields(form: MaterialList) -> Verdict:
+    ctx = form.tables.scope
+    missing: list[str] = []
+    empty: list[Any] = []
+    unknown: list[Any] = []
+    checked = 0
+    for sheet in form.lists(ctx):
+        section = required_section(sheet, "材料清单区")
+        header, serial = section.resolved.header_row, section.column("材料序号")
+        # Header fields: labels above the table, each with its value right of it.
+        labels = {cell: cell_text(cell) for cell in form.header_area(sheet, header)}
+        for name, spellings in HEADER_REQUIRED.items():
+            if not any(label_contains(text, spellings) for text in labels.values()):
+                missing.append(f"表头“{name}”")
+        for name, aliases in HEADER_FIELDS.items():
+            cells = form.beside(ctx, sheet, aliases)
+            if len(cells) != 1:
+                unknown.append(f"未能定位表头“{name}”的填写位置")
+            elif not cells[0].has_data():
+                empty.append(Place.of(f"表头{name}", sheet, cells[0].row_index, cells[0].col_index))
+        # Record columns, named by the header rows above the data.
+        _rows, width = sheet_extent(sheet)
+        leaves: dict[int, tuple[str, str | None]] = {}
+        heads: dict[int, str] = {}
+        for column in range(1, width + 1):
+            texts = list(dict.fromkeys(str(sheet.cell(row, column).value() or "").strip() for row in range(header, serial.data_start_row)))
+            texts = [text for text in texts if text]
+            if not texts:
+                continue
+            heads[column] = compact("".join(texts))
+            if any("备注" in text for text in texts):
+                continue
+            own = any(compact(field) in compact("".join(texts)) for field in OWN_FIELDS)
+            group = None if own else next((name for name in CHOICE_GROUPS if name in compact(texts[0])), None)
+            leaves[column] = (form.leaf_label(texts), group)
+        for name, spellings in RECORD_REQUIRED.items():
+            if not any(label_contains(text, spellings) for text in heads.values()):
+                missing.append(f"表体“{name}”列")
+        pictures = form.pictures(sheet)
+        for row in section.rows("材料序号"):
+            index = row.row_index
+            filled = {column for column in leaves if sheet.cell(index, column).has_data()}
+            for column, (label, _group) in leaves.items():
+                if PICTURE in label and column not in filled and pictures and covers(pictures, (index, index), (column, column)):
+                    filled.add(column)
+            if not filled - {serial.header_col}:
+                continue  # A numbered template row nobody filled in is not a record.
+            checked += 1
+            empty_groups = set()
+            for column, (label, group) in leaves.items():
+                if column in filled:
+                    continue
+                if group is not None:
+                    if not any(other in filled for other, (_label, member) in leaves.items() if member == group):
+                        empty_groups.add(group)
+                elif PICTURE in label and pictures is None:
+                    unknown.append(Place.of(f"第{index}行{label}的图片是否存在未能从原件读取", sheet, index, column))
+                else:
+                    empty.append(Place.of(f"第{index}行{label}", sheet, index, column))
+            first = {group: min(column for column, (_label, member) in leaves.items() if member == group) for group in empty_groups}
+            empty.extend(Place.of(f"第{index}行{group}（未选择）", sheet, index, first[group]) for group in sorted(empty_groups))
+    parts = []
+    if missing:
+        parts.append(f"字段缺失{len(missing)}项（模板中没有这一字段）：" + "、".join(missing))
+    if empty:
+        parts.append(f"内容为空{len(empty)}处（有该字段但未填写）：" + "；".join(map(form.tables.named, empty[:12])) + ("等" if len(empty) > 12 else ""))
+    if parts:
+        return ng("材料产品及分供清单" + "。".join(parts) + "。", None)
+    if unknown:
+        return unable("检查程序未能确认：" + "；".join(map(form.tables.named, unknown[:8])) + "，需人工复核。", None)
+    if not checked:
+        return unable("材料产品及分供清单没有已填写的记录行，不能按空清单通过。", None)
+    return ok(f"表头字段齐全并已填写；已逐行核实{checked}条记录，除备注外字段齐全且均已填写。", None)
+
+
+@clause("MSL:2", title="必签三方签字与按模板设置的附加签署栏", formats=FORMATS, read=read_material_list)
+def signatures(form: MaterialList) -> Verdict:
+    ctx = form.tables.scope
+    sheets = form.lists(ctx)
+    blank: list[str] = []
+    fields: dict[str, str] = {}
+    extra_blank: list[str] = []
+    extra_names: dict[str, str] = {}
+    supplier_extra: list[str] = []
+    for sheet in sheets:
+        pictures = form.pictures(sheet)
+        height, width = sheet_extent(sheet)
+        cells = sheet.scan_non_empty(row_min=1, row_max=height, col_min=1, col_max=width)
+        for index, role in enumerate(SIGNATURES):
+            found = [cell for cell in cells if compact(cell.value()).startswith(compact(role))]
+            if len(found) != 1:
+                return unable(f"“{sheet.title}”中{'未能定位' if not found else '有多处'}“{role}”签字栏，检查程序未能读取，需人工复核。", None)
+            drawn, _rows = form.sign_line(ctx, sheet, found[0], pictures)
+            if not drawn:
+                blank.append(role.replace("签字", ""))
+            else:
+                fields[f"must_{index}"] = f"“{role}”标签右侧的签字横线上有实际签名（手写或签名图片）；横线空白、只有打印体姓名为false。"
+        # Layer two: only the columns the template sets.
+        for cell in cells:
+            text = cell_text(cell)
+            name = signer_label(text, SUPPLIER_EXTRA + PURCHASING)
+            if name is None:
+                continue
+            cell.value()
+            drawn, _rows = form.sign_line(ctx, sheet, cell, pictures)
+            key = f"extra_{len(extra_names)}"
+            extra_names[key] = name
+            if name in SUPPLIER_EXTRA:
+                supplier_extra.append(name)
+            if not drawn:
+                extra_blank.append(name)
+            else:
+                fields[key] = f"“{name}”签署栏有手写签字（打印体姓名不算）；栏位空白为false。"
+    if supplier_extra and not blank and not extra_blank:
+        fields["supplier_seal"] = "供应商签署区（编制、审核、批准栏或共用盖章处）至少有一处供应商印章。"
+    problems = []
+    if blank:
+        problems.append("必签三方中" + "、".join(blank) + "未签字（签字栏右侧没有文字、图片或手写图形）")
+    if extra_blank:
+        problems.append("附加签署栏" + "、".join(extra_blank) + "空白，签署不闭环")
+    if problems:
+        return ng("材料产品及分供清单" + "；".join(problems) + "。", None)
+    values, _unreadable = form.visual_observation(fields)
+    must = [SIGNATURES[int(name.split("_")[1])].replace("签字", "") for name, value in values.items() if name.startswith("must_") and value is False]
+    extra = [extra_names[name] for name, value in values.items() if name in extra_names and value is False]
+    if must:
+        problems.append("必签三方中" + "、".join(must) + "未签字")
+    if extra:
+        problems.append("附加签署栏" + "、".join(extra) + "没有手写签字，签署不闭环")
+    if values.get("supplier_seal") is False:
+        problems.append("供应商侧签署区没有印章，签署不闭环")
+    if problems:
+        return ng("材料产品及分供清单" + "；".join(problems) + "。", None)
+    if any(value is None for value in values.values()):
+        return unable("签字或印章尚未能从原件全部核实，需人工复核。", None)
+    layer = "；模板设有附加签署栏" + "、".join(dict.fromkeys(supplier_extra)) + "，均已签署" if supplier_extra else "；模板未设附加签署栏，不计缺项"
+    return ok("供应商负责工程师、UAES NE工程师、UAES SQD/SQE工程师三方均已签字" + layer + "。", None)
+
+
+@clause("MSL:3", title="同批图纸的零件名称与零件号一致", formats=FORMATS, read=read_material_list)
+def drawing_identity(form: MaterialList) -> Verdict:
+    ctx = form.tables.scope
+    sheets = form.lists(ctx)
+    if len(sheets) != 1:
+        return unable(f"原件有{len(sheets)}份材料及分供方清单，尚不能确定按哪一份核对图纸，需人工复核。", None)
+    sheet = sheets[0]
+    refs = candidate_files(form.batch, form.doc.file_version_id, DRAWING, customer="UAES")
+    if not refs.items:
+        return ng("同批次没有图纸独立文件。", None, supply=SupplyNeed(kind="missing", document="图纸"))
+    part = form.field_value(ctx, sheet, "零件号", PART_NUMBER)
+    if placeholder(compact(part)):
+        return unable(f"清单零件号为“{part}”，不能用于配对图纸。", None)
+    records = []
+    for item in refs.items:
+        try:
+            records.extend(form.identity_fields(ctx, item))
+        except GuardStop as stop:
+            if stop.status != Decision.UNABLE:
+                raise
+            records.append({"kind": "unknown", "where": original_name(item)})
+    drawings = [r for r in records if r["kind"] == "drawing" and r.get("number")]
+    unknown = [r["where"] for r in records if r["kind"] == "unknown" or r["kind"] == "drawing" and not r.get("number")]
+    lists = "；已按表头排除零件清单：" + "、".join(r["where"] for r in records if r["kind"] == "parts_list") if any(r["kind"] == "parts_list" for r in records) else ""
+    same = [r for r in drawings if layout_id(r["number"]) == layout_id(part)]
+    if not same:
+        if unknown:
+            return unable("尚不能确认图纸类型或本件图号：" + "、".join(unknown) + lists + "。", None)
+        need = SupplyNeed(kind="missing", document="图纸", part_number=part)
+        if not drawings:
+            return ng("同批次没有图纸独立文件" + lists + "。", None, supply=need)
+        details = "；".join(f"{r['where']} 图号“{r['number']}”" for r in drawings)
+        return ng(f"比对源错配：清单零件号“{part}”；{details}。没有同号图纸，未比较零件名称{lists}。", None, supply=need)
+    # Project and designation cannot obscure an already established wrong-number source.
+    project = form.field_value(ctx, sheet, "UAES项目编号", PROJECT)
+    name = form.field_value(ctx, sheet, "零件名称", PART_NAME)
+    if placeholder(compact(project)) or not name:
+        return unable("已找到同号图纸，但清单的项目或零件名称无法用于核对。", None)
+    eligible = [r for r in same if r.get("project") and layout_id(r["project"]) == layout_id(project)]
+    if not eligible:
+        if unknown or any(not r.get("project") for r in same):
+            return unable(f"找到零件号“{part}”的图纸，但尚不能从图纸字段确认项目“{project}”。", None)
+        return ng(f"同号图纸所列项目（{'、'.join(r['project'] for r in same)}）均不是清单项目“{project}”。", None)
+    # A superseded drawing cannot supply the one matching name. If different candidates exist,
+    # a positive match needs evidence it is current; an unconfirmed candidate cannot prove a negative.
+    usable = [r for r in eligible if compact(r.get("status")) not in INACTIVE]
+    if not usable and not unknown and all(r.get("project") for r in same):
+        return ng(f"同项目、同件号“{part}”的图纸均明确标记为非在用。", None)
+    matches = [r for r in usable if name in complete_designations(r.get("name", ""))[0]]
+    current = next((r for r in matches if compact(r.get("status")) in ACTIVE), None)
+    distinct = len({r.get("name") for r in usable}) > 1
+    matched = current or next((r for r in matches if not distinct and not r.get("status")), None)
+    if matched:
+        return ok(f"{matched['where']} 的项目“{project}”、图号“{matched['number']}”、图纸名称“{matched['name']}”与清单完整名称“{name}”一致。", None)
+    if matches:
+        return unable("同号同项目图纸虽有相同的完整名称，但不能从原件确认该图在用。", None)
+    if unknown or any(not r.get("project") for r in same) or any(not r.get("name") or not complete_designations(r["name"])[1] for r in usable):
+        return unable("候选图纸身份、项目或完整名称边界未读全，不能判为名称不一致。", None)
+    names = "；".join(f"{r['where']}：{r['name']}" for r in usable)
+    return ng(f"零件名称不一致：同项目、同号图纸名称“{names}”，清单名称“{name}”。", None)
+
+
+@clause("MSL:4", title="按材料或外协工序逐项双向溯源", formats=FORMATS, read=read_material_list)
+def material_traceability(form: MaterialList) -> Verdict:
+    ctx = form.tables.scope
+    flows = candidate_files(form.batch, form.doc.file_version_id, FLOW, customer="UAES")
+    if flows.missing:
+        return na("同批次未提交过程流程图，本条不适用。", None)
+    records, known = form.trace_records(ctx)
+    if not records:
+        return unable("未从分供清单的原件记录行取得材料或外协项名称，不能据此判不存在。", None)
+    nodes = [entry for item in flows.items for entry in form.flow_entries(ctx, item)]
+    if not nodes:
+        return unable("流程图未读到可定位的节点；不能据此判不存在。", None)
+    pending, missing, matched = [], [], []
+    for left, right in ((records, nodes), (nodes, records)):
+        index = {(r.kind, key): r for r in right for key in r.keys()}
+        kinds = {r.kind for r in right}
+        for entry in left:
+            if entry.required is False:
+                continue
+            same = next((index[entry.kind, key] for key in sorted(entry.keys()) if (entry.kind, key) in index), None)
+            if same:
+                matched.append(f"{entry.where}“{entry.text}”↔{same.where}“{same.text}”")
+            elif left is nodes and entry.kind not in kinds and entry.required and entry.keys() and entry.kind in known:
+                missing.append(f"{entry.where}“{entry.text}”在清单中无{entry.kind}记录")
+            else:
+                pending.append(f"{entry.where}“{entry.text}”未取得同一{entry.kind}的对应依据")
+    if missing:
+        return ng("；".join(missing[:5]) + "。", None)
+    if pending or not matched:
+        return unable("；".join([*pending[:5], "尚未能确认逐项双向对应，不能用泛称、相邻行或其他牌号补证。"]), None)
+    return ok("分供清单与流程图的材料及外协项逐项双向对应：" + "；".join(matched[:6]) + "。", None)

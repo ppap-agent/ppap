@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any, cast
 from xml.etree import ElementTree as ET
 
+from documents.original import snapshot
+
 from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, EvidenceDiagnostic, EvidenceSource, RuleItem
-from audit.document_tools import snapshot
 
 _MAX_TEXT = 12_000
 _MAX_FRAGMENTS = 64
@@ -156,8 +157,7 @@ def evaluate_located_text(audit: AuditInput, rule: RuleItem, fragments: list[dic
                     raise ValueError("Native text is not present at its location")
             elif path.suffix.lower() == ".pdf":
                 import fitz
-
-                from audit.pdf_tables import valid_pdf_bbox
+                from documents.pdf.observations import valid_pdf_bbox
 
                 with fitz.open(path) as document:
                     page = locator.get("page")
@@ -167,9 +167,8 @@ def evaluate_located_text(audit: AuditInput, rule: RuleItem, fragments: list[dic
                     if not valid_pdf_bbox(locator.get("bbox"), bounds.width, bounds.height):
                         raise ValueError("Invalid original PDF region")
             else:
+                from documents.pdf.observations import valid_pdf_bbox
                 from PIL import Image
-
-                from audit.pdf_tables import valid_pdf_bbox
 
                 with Image.open(path) as image:
                     if locator.get("kind") != "image_region" or not valid_pdf_bbox(locator.get("bbox"), image.width, image.height):

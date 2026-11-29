@@ -176,7 +176,7 @@ audit_round
 
 ## 规则
 
-规则分三样，各有一个权威：审核用的规则（检查程序目录叶子的 `rules.json`，编译成 `preset_rules.json` 随发布生效，产品内没有入口）、检查程序（目录叶子的 `checker.py`/`resources.py`）、规则库修订（澄清中的客户规则，`product.rulebook_revisions`，不进入审核匹配，确认人是产品负责人）。已澄清的修订不会自动流向审核，切换是单独的线下发布决定。三者的权威、版本与修订、澄清和切换见 [docs/rules.md](docs/rules.md)；检查程序怎么写见 [packages/audit/README.md](packages/audit/README.md)；UAES 的目录、标识与当前修订见 [assets/uaes/AGENTS.md](assets/uaes/AGENTS.md)。
+规则分三样，各有一个权威：审核用的规则（检查程序目录叶子的 `rules.json`，编译成 `preset_rules.json` 随发布生效，产品内没有入口）、检查程序（条款入口在叶子的 `checker.py`，使用工厂入口的叶子另有 `resources.py`）、规则库修订（澄清中的客户规则，`product.rulebook_revisions`，不进入审核匹配，确认人是产品负责人）。已澄清的修订不会自动流向审核，切换是单独的线下发布决定。三者的权威、版本与修订、澄清和切换见 [docs/rules.md](docs/rules.md)；检查程序怎么写见 [packages/audit/README.md](packages/audit/README.md)；UAES 的目录、标识与当前修订见 [assets/uaes/AGENTS.md](assets/uaes/AGENTS.md)。
 
 ## 开发
 

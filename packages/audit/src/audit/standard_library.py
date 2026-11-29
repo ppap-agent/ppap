@@ -31,18 +31,14 @@ def _authored_error(clause: str, code: str) -> AuditResultItem:
 
 
 def _require_pdf_spec(audit: Any, context: Any) -> None:
-    from audit.checker_lib.source import SourceAudit
-
-    if isinstance(audit, SourceAudit) or Path(getattr(context.audit_file, "file_url", "")).suffix.lower() != ".pdf":
+    if Path(context.audit_file.file_url).suffix.lower() != ".pdf":
         return
 
     from documents.pdf import PdfSpec, validate_pdf_spec
 
     from audit.checker_lib.excel_agent import ExcelAgent
-    from audit.checker_lib.uaes.native import UaesSourceAgent
 
-    # Native readers and plain callable checkers need no grid specification.
-    if not isinstance(audit, ExcelAgent) or isinstance(audit, UaesSourceAgent) or Path(context.audit_file.file_url).suffix.lower() != ".pdf":
+    if not isinstance(audit, ExcelAgent):
         return
     spec = type(audit).__dict__.get("PDF_SPEC")
     if not isinstance(spec, PdfSpec):

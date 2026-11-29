@@ -42,11 +42,5 @@
       "severity": "B"
     }
   ],
-  "directory_coverage": "complete",
-  "checker_binding": {
-    "MSL:1": "checker:create_audit",
-    "MSL:2": "checker:create_audit",
-    "MSL:3": "checker:create_audit",
-    "MSL:4": "checker:create_audit"
-  }
+  "directory_coverage": "complete"
 }

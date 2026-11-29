@@ -9,57 +9,23 @@ from __future__ import annotations
 import json
 import logging
 import re
-import unicodedata
 from collections.abc import Mapping
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 from documents.model_access import ModelUnavailable
+from documents.original import snapshot
+from documents.read_limits import ReadLimits
+from documents.table.reader import EvidenceBudget, TableReader
 
+from audit.checker_lib.source_facts import MissingFact, UnknownFact
 from audit.contracts import AuditEvidence, AuditResultItem, EvidenceDiagnostic, EvidenceSource
-from audit.document_tools import ReadLimits, TableReader, snapshot
 from audit.engine.rule_engine.context import GuardStop
-from audit.evidence import EvidenceBudget, cell_locator
+from audit.evidence import cell_locator
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
-
-
-class UnknownFact(Exception):
-    """The native source does not establish the required fact."""
-
-    def __init__(self, message, *, questions=(), evaluation=None):
-        super().__init__(message)
-        self.questions = list(questions)
-        self.evaluation = evaluation
-
-
-class MissingFact(Exception):
-    """An observed complete structure lacks a required literal fact."""
-
-    def __init__(self, message, *, need=None):
-        super().__init__(message)
-        self.need = need
-
-
-def key(value: Any) -> str:
-    return "".join(unicodedata.normalize("NFKC", str(value or "")).split()).casefold().rstrip(":：")
-
-
-def blank(value: Any) -> bool:
-    return value is None or isinstance(value, str) and not value.strip()
-
-
-def number(value: Any) -> Decimal:
-    try:
-        if isinstance(value, bool):
-            raise ValueError
-        result = Decimal(str(value).strip().rstrip("%"))
-        if not result.is_finite():
-            raise ValueError
-        return result / 100 if isinstance(value, str) and value.strip().endswith("%") else result
-    except (InvalidOperation, ValueError):
-        raise UnknownFact("数值无法可靠读取，需人工核对原件。") from None
+from audit.tools.compare import label_key as key
+from audit.tools.read import blank, has_unread_content, located_text, retain_source
 
 
 def header(value: Any, aliases: tuple[str, ...]) -> bool:
@@ -75,11 +41,6 @@ def header(value: Any, aliases: tuple[str, ...]) -> bool:
         if actual.startswith(wanted) and re.fullmatch(r"[a-z0-9/()_.:—-]+", actual[len(wanted) :]):
             return True
     return False
-
-
-def _identity(value):
-    text = "" if value is None else unicodedata.normalize("NFKC", str(value))
-    return "".join(text.split()).casefold()
 
 
 class NativeFacts:
@@ -108,7 +69,7 @@ class NativeFacts:
             source = fact.get("source", {})
             if not all(source.get(field) for field in ("page", "row", "column", "bbox")):
                 raise UnknownFact("转换单元格尚无可核对的原 PDF 位置。")
-            from audit.pdf_tables import valid_pdf_bbox
+            from documents.pdf.observations import valid_pdf_bbox
 
             page = next((page for page in self.data.get("pages", []) if page["page"] == source["page"]), None)
             if page is None or not valid_pdf_bbox(source["bbox"], page["width"], page["height"]):
@@ -133,35 +94,10 @@ class NativeFacts:
         return fact.get("value")
 
     def observations(self):
-        for table in self.data.get("tables", []):
-            seen = set()
-            for address, fact in table["cells"].items():
-                anchor = fact.get("anchor", address)
-                if anchor in seen or fact.get("state") != "known" or blank(fact.get("value")):
-                    continue
-                seen.add(anchor)
-                match = re.fullmatch(r"([A-Z]+)(\d+)", address)
-                if not match:
-                    continue
-                column = 0
-                for character in match.group(1):
-                    column = column * 26 + ord(character) - ord("A") + 1
-                locator = self.cell_location(table, int(match.group(2)), column, fact)
-                yield str(fact["value"]), locator
-        for paragraph in self.data.get("paragraphs", []):
-            if paragraph.get("text", "").strip():
-                yield paragraph["text"], {"kind": "docx_paragraph", "paragraph": int(paragraph["location"].split(":")[1])}
-        for page in self.data.get("pages", []):
-            for index, block in enumerate(page.get("blocks", []), 1):
-                if block.get("text", "").strip():
-                    yield block["text"], {"kind": "pdf_block", "page": page["page"], "block": index}
+        return located_text(self.data, self.cell_location)
 
     def has_unread_content(self):
-        return (
-            self._unread_visual
-            or any(table.get("visual_evidence") or any(item.get("state") != "known" for item in table["cells"].values()) for table in self.data.get("tables", []))
-            or any(page.get("image_count", 0) or page.get("state") not in {None, "known"} for page in self.data.get("pages", []))
-        )
+        return has_unread_content(self.data, unread_visual=self._unread_visual)
 
     def contains(self, text: str) -> bool:
         for value, locator in self.observations():
@@ -430,14 +366,7 @@ class SourceAudit:
             locator=json.dumps({**locator, "file_version_id": version or self.audit_file.audit_id}, ensure_ascii=False, separators=(",", ":")),
             excerpt=str(value or "")[:500],
         )
-        if source not in self._evidence_sources:
-            self._evidence_sources.append(source)
-            if len(self._evidence_sources) > 100:
-                versions = [json.loads(item.locator)["file_version_id"] for item in self._evidence_sources]
-                redundant = next((index for index, identity in enumerate(versions[:-1]) if versions.count(identity) > 1), None)
-                if redundant is None:
-                    raise UnknownFact("关联原件数量超出证据预算，不能丢失一份原件位置后判为通过。")
-                self._evidence_sources.pop(redundant)
+        retain_source(self._evidence_sources, source)
 
     def native(self):
         if self._native is None:
@@ -512,7 +441,8 @@ class SourceAudit:
 
     def visual_pdf(self, fields: dict[str, str], *, existential_fields=()):
         """Read only requested graphical facts from the original carrier."""
-        from audit.checker_lib.visual_facts import VisualFactsUnavailable, read_original_visual_facts
+        from audit.checker_lib.visual_facts import read_original_visual_facts
+        from audit.tools.visual import VisualFactsUnavailable
 
         try:
             return read_original_visual_facts(

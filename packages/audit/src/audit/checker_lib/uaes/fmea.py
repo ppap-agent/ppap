@@ -11,13 +11,17 @@ from types import SimpleNamespace
 from typing import Any
 
 from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes.excel import UaesExcelAgent, compact, original_name, unable
+from audit.checker_lib.uaes.excel import UaesExcelAgent
 from audit.checker_lib.uaes.identity import pair_identity
 from audit.checker_lib.uaes.resources import combine, pgqp1, special_list
 from audit.checker_lib.uaes.resources import pfmea as resources
+from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel
+from audit.tools.batch import original_name
+from audit.tools.compare import compact
 
 # A special characteristic list is frozen under its document type or its UAES preset code.
 _LISTS, _PGQP1 = ("过程特殊特性清单", "T12"), "E12"
@@ -457,7 +461,7 @@ class UaesPfmea(UaesExcelAgent):
         trailing = items[last + 1 :]
         if not trailing:
             return items
-        rows, columns = self.extent(sheet)
+        rows, columns = sheet_extent(sheet)
         words = [word.casefold() for word in resources.FOOTER_MARKERS]
         for cell in sheet.scan_non_empty(row_min=trailing[0].row, row_max=rows, col_min=1, col_max=columns):
             if any(word in " ".join(str(cell.value()).split()).casefold() for word in words):
@@ -506,7 +510,7 @@ class UaesPfmea(UaesExcelAgent):
         # effect ("客户抱怨…") is analysis, not an input citation.
         failure_sheets = {id(sheet.ws) for sheet in Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE)}
         for sheet in (Sheet(ctx, ws) for ws in ctx.workbook.worksheets):
-            rows, columns = self.extent(sheet)
+            rows, columns = sheet_extent(sheet)
             body = self.failure_body(sheet) if id(sheet.ws) in failure_sheets else range(0)
             for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
                 if cell.row_index not in body and (cited := self.lesson(str(cell.value()))):
@@ -586,7 +590,7 @@ class UaesPfmea(UaesExcelAgent):
         """Step-6 and risk columns found by their labels in the table header band (header row and the two rows below)."""
         section = self.section(sheet, "PFMEA失效区")
         header = section.resolved.header_row
-        _rows, columns = self.extent(sheet)
+        _rows, columns = sheet_extent(sheet)
         labels: dict[int, str] = {}
         for row in range(max(1, header - 1), header + 3):
             for column in range(1, columns + 1):
@@ -622,7 +626,7 @@ class UaesPfmea(UaesExcelAgent):
     def step_column(self, sheet: Sheet) -> int | None:
         section = self.section(sheet, "PFMEA失效区")
         header = section.resolved.header_row
-        _rows, columns = self.extent(sheet)
+        _rows, columns = sheet_extent(sheet)
         for column in range(1, columns + 1):
             for row in range(max(1, header - 1), header + 3):
                 text = _norm(sheet.ws.cell(row, column).value)
@@ -632,7 +636,7 @@ class UaesPfmea(UaesExcelAgent):
         if function is None or function.header_col < 2:
             return None
         left = function.header_col - 1
-        rows, _ = self.extent(sheet)
+        rows, _ = sheet_extent(sheet)
         values = [str(sheet.ws.cell(row, left).value).strip() for row in range(header + 1, rows + 1) if sheet.ws.cell(row, left).value not in (None, "")]
         numeric = [value for value in values if _STEP.fullmatch(value)]
         return left if numeric and len(numeric) >= len(values) / 2 else None
@@ -679,7 +683,7 @@ class UaesPfmea(UaesExcelAgent):
             "版本": ("版本号", "版本", "版次", "rev.no", "revno", "rev.", "ver"),
         }
         for sheet in (Sheet(ctx, ws) for ws in ctx.workbook.worksheets):
-            rows, columns = self.extent(sheet)
+            rows, columns = sheet_extent(sheet)
             for row in range(1, rows + 1):
                 found: dict[str, int] = {}
                 for column in range(1, columns + 1):
@@ -742,7 +746,7 @@ class UaesPfmea(UaesExcelAgent):
 
     def vague_place(self, ctx: RuleContext) -> str:
         for sheet in (Sheet(ctx, ws) for ws in ctx.workbook.worksheets):
-            rows, columns = self.extent(sheet)
+            rows, columns = sheet_extent(sheet)
             for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
                 if self.vague(str(cell.value())):
                     self.cite(sheet, cell.row_index, cell.col_index)
@@ -1242,7 +1246,7 @@ class UaesPfmea(UaesExcelAgent):
                 header = section.resolved.header_row
                 step_column, text_column = section.column("工序号").header_col, section.column("过程描述").header_col
                 lanes = {column: _norm(self.raw(sheet, header, column)) for column in range(step_column + 1, text_column)}
-                _rows, last = self.extent(sheet)
+                _rows, last = sheet_extent(sheet)
                 product = next((column for column in range(text_column + 1, last + 1) if re.search(r"产品特性|productcharacteristic", _norm(self.raw(sheet, header, column)))), None)
                 for row in section.rows("工序号", "过程描述"):
                     step = "" if self.raw(sheet, row.row_index, step_column) is None else str(self.raw(sheet, row.row_index, step_column)).strip()
@@ -1454,7 +1458,7 @@ class UaesPfmea(UaesExcelAgent):
 
     def _header_parts(self, sheet, stop):
         """Only a part-number field above the actual table, never unrelated codes or values in other files."""
-        _, cols = self.extent(sheet)
+        _, cols = sheet_extent(sheet)
         parts = set()
         for cell in sheet.scan_non_empty(row_min=1, row_max=stop, col_min=1, col_max=cols):
             label, *inline = re.split("[:：]", str(cell.value()), maxsplit=1)
@@ -1482,7 +1486,7 @@ class UaesPfmea(UaesExcelAgent):
         """A header value standing in the part-number place whose label cell is left blank (product owner, 2026-11-24):
         a whole code of letters and digits whose cell to the left is empty. Labelled values (an FMEA number, a date)
         and bare numbers are not it."""
-        _, cols = self.extent(sheet)
+        _, cols = sheet_extent(sheet)
         found = {}
         for cell in sheet.scan_non_empty(row_min=1, row_max=stop, col_min=2, col_max=cols):
             value = str(cell.value() or "").strip()

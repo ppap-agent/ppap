@@ -1,0 +1,134 @@
+"""Area defects, sign-off, and the places where a supplier can verify each finding."""
+
+import json
+
+import pytest
+from audit.checkers.uaes.U18.checker import component_traceability
+from docx import Document
+from openpyxl import Workbook
+
+
+@pytest.fixture(params=["xlsx", "docx"])
+def original(request, tmp_path):
+    def save(rows):
+        path = tmp_path / f"追溯.{request.param}"
+        if request.param == "xlsx":
+            doc = Workbook()
+            for row in rows:
+                doc.active.append(row)
+            doc.save(path)
+            doc.close()
+        else:
+            doc = Document()
+            doc.add_paragraph(rows[0][0])
+            table = doc.add_table(rows=0, cols=max(len(row) for row in rows))
+            for values in rows[1:]:
+                row = table.add_row()
+                for cell, value in zip(row.cells, values):
+                    cell.text = value
+            doc.save(path)
+        return path
+
+    return save
+
+
+@pytest.fixture
+def signed(monkeypatch):
+    def set_fields(**values):
+        def read(item, fields, witness, **kwargs):
+            location = {"kind": "docx_paragraph", "paragraph": 1} if item.file_url.endswith(".docx") else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}
+            witness(location, "检查原件签署区域", visual=True)
+            return {key: values.get(key, True) for key in fields}
+
+        monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", read)
+
+    set_fields()
+    return set_fields
+
+
+def form(first):
+    return [
+        ["供应商零件追溯"],
+        ["基本信息"],
+        *first,
+        ["分供方追溯"],
+        ["供方批次B2"],
+        ["生产过程追溯"],
+        ["工序30"],
+        ["交付追溯"],
+        ["交付记录D01"],
+        ["追溯状态总结"],
+        ["可按批次查到零部件"],
+        ["供应商签字"],
+    ]
+
+
+def test_five_areas_with_signed_original(original, signed):
+    result = component_traceability(original(form([["物料K9"]])))
+    assert result.status == "PASS"
+    assert result.checks_performed == len(result.evidence.sources)
+    assert result.evidence.used == "both"
+
+
+def test_one_empty_area_is_distinct_from_a_local_blank_or_a_placeholder(original, signed):
+    rows = form([["零件号码"]])
+    position = rows.index(["工序30"])
+    rows[position : position + 1] = [["工序10"], [], ["工序30"], ["TBD"], ["工序50"]]
+    signed(supplier_signature=False, supplier_seal=None)
+    result = component_traceability(original(rows))
+    assert result.status == "NG"
+    assert all(text in result.suggestions for text in ("区域整块缺失1处（致命）", "局部空洞1处（主要）", "填占位词1处", "签署栏缺少手写签字", "尚未核实供应商有效印章"))
+    assert any(s.excerpt == "TBD" for s in result.evidence.sources)
+    assert all(json.loads(s.locator)["file_version_id"].startswith("追溯.") for s in result.evidence.sources)
+
+
+def test_trailing_template_rows_are_outside_the_content_interval(original, signed):
+    assert component_traceability(original(form([["PN123"], [], []]))).status == "PASS"
+
+
+def test_duplicate_headings_cannot_be_resolved_by_selecting_a_favourable_area(original, signed):
+    rows = form([["PN123"], ["基本信息"], ["其他物料"]])
+    result = component_traceability(original(rows))
+    assert result.status == "UNABLE" and "边界" in result.suggestions
+
+
+def test_signature_evidence_alone_cannot_prove_area_content(original, signed):
+    result = component_traceability(original([["供应商零件追溯"]]))
+    assert result.status == "NG" and "区域整块缺失5处" in result.suggestions
+
+
+def test_readable_grid_and_unknown_signature_are_separate(original, signed):
+    signed(supplier_signature=None)
+    result = component_traceability(original(form([["PN123"]])))
+    assert result.status == "UNABLE" and "尚未核实手写签字" in result.suggestions
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["one-page", "repeated-title-on-two-pages"])
+def test_pdf_table_cells_remain_locatable_on_the_original_pages(tmp_path, monkeypatch, split):
+    import fitz
+
+    rows = [r[0] for r in form([["物料K9"]])]
+    pages = [rows[:6], [rows[0], *rows[6:]]] if split else [rows]
+    path = tmp_path / "追溯.pdf"
+    with fitz.open() as doc:
+        for texts in pages:
+            page = doc.new_page(width=360, height=550)
+            for index in range(len(texts) + 1):
+                y = 35 + 30 * index
+                page.draw_line((30, y), (330, y))
+            for x in (30, 250, 330):
+                page.draw_line((x, 35), (x, 35 + 30 * len(texts)))
+            for row, text in enumerate(texts):
+                page.insert_text((40, 55 + 30 * row), text, fontname="china-s", fontsize=10)
+        doc.save(path)
+
+    def marked(item, *, witness, **kwargs):
+        witness({"kind": "pdf_page", "page": len(pages)}, "签署区", visual=True)
+        return True
+
+    monkeypatch.setattr("audit.engine.checkers.pdf_presence.read_pdf_presence", marked)
+    result = component_traceability(path)
+    assert result.status == "PASS", result.suggestions
+    cells = [json.loads(s.locator) for s in result.evidence.sources if json.loads(s.locator)["kind"] == "pdf_cell"]
+    assert {loc["page"] for loc in cells} == set(range(1, len(pages) + 1))
+    assert all(len(loc["bbox"]) == 4 for loc in cells)

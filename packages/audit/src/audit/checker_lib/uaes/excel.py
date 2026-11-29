@@ -4,31 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
-import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from documents.files.text_rows import pdf_page_text, scanned_pages
+
 from audit.checker_lib.excel_agent import ExcelAgent
+from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.tables import required_section, sheet_extent
+from audit.checker_lib.uaes.visual import transcribe_field
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet
-
-
-def compact(value: Any) -> str:
-    """Comparable text: width-folded, spaces removed, case-folded, trailing colon dropped."""
-    return "".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split()).casefold().rstrip(":：")
-
-
-class Place(str):
-    """A place written into a basis ("第12行") that remembers the cell it names, so the basis can cite it."""
-
-    cell: tuple[Any, int, int] | None = None
-
-    @classmethod
-    def of(cls, text: str, sheet: Any, row: int, column: int) -> "Place":
-        place = cls(text)
-        place.cell = (sheet, row, column)
-        return place
+from audit.engine.rule_engine.context import unable
+from audit.tools.compare import compact
+from audit.tools.read import labelled_values
 
 
 class UaesExcelAgent(ExcelAgent):
@@ -126,10 +115,7 @@ class UaesExcelAgent(ExcelAgent):
         """Whether the text layer of this PDF original names any of `words`."""
         if not str(self.audit_file.file_url).lower().endswith(".pdf"):
             return False
-        import fitz
-
-        with fitz.open(str(self.audit_file.file_url)) as document:
-            text = compact("".join(page.get_text() for page in document))
+        text = compact("".join(pdf_page_text(str(self.audit_file.file_url))))
         return any(compact(word) in text for word in words)
 
     def _load_pdf_workbook(self, file_url: str) -> Any:
@@ -142,23 +128,14 @@ class UaesExcelAgent(ExcelAgent):
             from .native import UaesSourceAgent
 
             self._legacy = UaesSourceAgent(self.audit_file, self.rule, group_context=self.group_context)
+            self._legacy._evidence_sources = self.__dict__.setdefault("_observed_sources", [])
         return self._legacy
 
     def visual(self, fields: dict[str, str], description: str, *, fails_unidentified: bool = False) -> tuple[str, str]:
         """Image facts of the original, each asked as a yes/no question; `fails_unidentified` is the clause's "无法辨识则不通过"."""
         return self._from_legacy(lambda agent: agent.visual_result(fields, description, fails_unidentified=fails_unidentified))
 
-    def transcribe(self, image: bytes, prompt: str, schema: dict[str, Any], subject: str) -> dict[str, Any]:
-        """One image of an original transcribed into `schema` by the image model; the model transcribes, code decides."""
-        from audit.engine.checkers.ocr_visual_facts import request_ocr_visual_facts
-        from audit.engine.runtime import get_runtime
-
-        runtime = get_runtime()
-        hook = getattr(runtime, "read_ocr_visual_facts", None)
-        if runtime is not None and not callable(hook):
-            raise unable(f"当前运行环境不提供原件图像转写，{subject}尚未核实，需人工复核。")
-        request = hook if callable(hook) else request_ocr_visual_facts
-        return self._from_legacy(lambda _agent: request(images=[image], prompt=prompt, response_schema={"name": "transcription", "schema": schema}))
+    transcribe = staticmethod(transcribe_field)
 
     def drawing_title(self, item: Any) -> dict[str, Any]:
         """The title block of a same-round PDF drawing, transcribed once from the bottom right of its first page.
@@ -170,16 +147,16 @@ class UaesExcelAgent(ExcelAgent):
         cache = self.__dict__.setdefault("_drawing_titles", {})
         if version not in cache:
             import fitz
+            from documents.pdf.observations import drawing_title_image
 
             from .resources import drawing_title
 
             try:
                 with fitz.open(str(item.file_url)) as document:
                     page = document[0]
-                    area = fitz.Rect(page.rect.x1 * 0.55, page.rect.y1 * 0.7, page.rect.x1, page.rect.y1)
-                    image = page.get_pixmap(dpi=min(200, int(2400 * 72 / area.width)), clip=area).tobytes("png")
+                    image, bbox = drawing_title_image(page)
                 title = self.transcribe(image, drawing_title.PROMPT, drawing_title.SCHEMA, f"图纸{Path(str(item.file_url)).name}的标题栏")
-                cache[version] = (title, {"kind": "pdf_region", "page": 1, "bbox": [area.x0, area.y0, area.x1, area.y1], "engine": "ocr_llm", "fact": "drawing_number"})
+                cache[version] = (title, {"kind": "pdf_region", "page": 1, "bbox": bbox, "engine": "ocr_llm", "fact": "drawing_number"})
             except GuardStop as stop:
                 cache[version] = stop
         if isinstance(cache[version], GuardStop):
@@ -194,13 +171,30 @@ class UaesExcelAgent(ExcelAgent):
 
         An unreadable stamp fails only for a clause that says "无法辨识则不通过"; otherwise it is left to a person.
         """
-        return self._from_legacy(lambda agent: agent.controlled_stamp(fails_unidentified=fails_unidentified))
+        from documents.original import Original
+
+        from audit.checker_lib.uaes.evidence import OriginalReads
+        from audit.checker_lib.uaes.visual import controlled_stamp
+        from audit.tools.batch import version_of
+        from audit.tools.read import retain_source
+
+        doc = Original(version_of(self.audit_file), Path(self.audit_file.file_url))
+        reads = OriginalReads(doc)
+        result = controlled_stamp(doc, self.audit_file, reads, unreadable_fails=fails_unidentified)
+        sources = self.__dict__.setdefault("_observed_sources", [])
+        for source in reads.sources:
+            retain_source(sources, source)
+        if result.status == "ERR":
+            raise GuardStop(Decision.ERR, result.reason)
+        if result.status == "UNABLE":
+            raise unable(result.reason)
+        return result.status, result.reason
 
     def _from_legacy(self, read: Any) -> Any:
         from documents.ai import AIError
         from documents.model_access import ModelUnavailable
 
-        from .native import MissingFact, UnknownFact
+        from audit.checker_lib.source_facts import MissingFact, UnknownFact
 
         try:
             return read(self.legacy())
@@ -271,36 +265,22 @@ class UaesExcelAgent(ExcelAgent):
             sources = (*cited, *(source for source in current.sources if source.kind != "structure" and source not in cited))
             used = "both" if len({source.kind for source in sources}) > 1 else sources[0].kind
             result = result.model_copy(update={"evidence": current.model_copy(update={"sources": sources, "used": used})})
-        legacy = self.__dict__.get("_legacy")
-        if legacy is None or not legacy._evidence_sources:
+        observed = self.__dict__.get("_observed_sources")
+        if not observed:
             return result
-        sources, legacy._evidence_sources = tuple(legacy._evidence_sources), []
-        from audit.contracts import AuditEvidence, EvidenceDiagnostic
+        sources = tuple(observed)
+        observed.clear()
+        from audit.checker_lib.uaes.evidence import original_evidence
 
-        extension: Any = Path(str(self.audit_file.file_url)).suffix.lower().lstrip(".")
-        evidence = result.evidence or AuditEvidence(
-            required="structure_or_visual",
-            used="none",
-            source_format=extension,
-            prepared_format=extension,
-            sources=(),
-            diagnostics=(EvidenceDiagnostic(code="uaes_source_fact", stage="evaluation", severity="info", message="客户原始条款的实际执行结果；未知事实未转为通过。"),),
-        )
+        extension = Path(str(self.audit_file.file_url)).suffix.lower().lstrip(".")
+        evidence = result.evidence or original_evidence(extension, ())
         merged = (*evidence.sources, *(source for source in sources if source not in evidence.sources))
         used = "both" if len({source.kind for source in merged}) > 1 else merged[0].kind
         # Each fact this clause read from the original image is a check made, as a Fluent read is.
         performed = (result.checks_performed or 0) + len(sources)
         return result.model_copy(update={"evidence": evidence.model_copy(update={"sources": merged, "used": used}), "checks_performed": performed})
 
-    @staticmethod
-    def section(sheet: Sheet, name: str):
-        """The named data area of a found sheet; failing to locate its header is a reading gap, not a finding."""
-        try:
-            return sheet.section(name)
-        except GuardStop as stop:
-            if stop.decision != Decision.NG:
-                raise
-            raise unable(f"工作表“{sheet.title}”中未能定位{name}的表头，检查程序未能读取，需人工复核。") from None
+    section = staticmethod(required_section)
 
     def drawn(self, sheet: Sheet, row: int, column: int) -> bool | None:
         """Whether a cell converted from this PDF original holds an image or a stroke on its page; None when it cannot be placed.
@@ -313,18 +293,10 @@ class UaesExcelAgent(ExcelAgent):
         spec = self.__dict__.get("_pdf_spec")
         if spec is None:
             return None
-        from documents.pdf import extract_pdf_tables
-
-        from audit.pdf_tables import converted_cell_sources, graphic_inside
+        from documents.pdf.observations import graphic_inside, workbook_cell_sources
 
         if "_cell_sources" not in self.__dict__:
-            # The same layout extracts the same grids the converted workbook was written from.
-            extraction = extract_pdf_tables(Path(path).read_bytes(), spec=spec)
-            grids = [group.table_grid for group in extraction.groups if group.success and group.table_grid is not None]
-            shapes = [(len(grid.rows) - 1, len(grid.cols) - 1) for grid in grids]
-            written = [(sheet_.max_row, sheet_.max_column) for sheet_ in self._workbook_cache.worksheets]
-            self._cell_sources = converted_cell_sources(extraction) if all(r <= rows and c <= cols for (r, c), (rows, cols) in zip(written, shapes)) and len(shapes) == len(written) else {}
-            self._cell_tolerance = extraction.spec.extraction.line_tolerance
+            self._cell_sources, self._cell_tolerance = workbook_cell_sources(path, spec, self._workbook_cache)
         merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, column)
         anchor = (merged.min_row, merged.min_col) if merged else (row, column)
         found = self._cell_sources.get((self._workbook_cache.sheetnames.index(sheet.title), *anchor))
@@ -346,47 +318,9 @@ class UaesExcelAgent(ExcelAgent):
         return isinstance(value, str) and value.startswith("=")
 
     def unread_pages(self) -> list[int]:
-        """Scanned pages of a PDF original, which are not read: no text layer, or one picture covering the page.
-
-        Words typed over a scan do not make the scanned content readable.
-        """
-        if not str(self.audit_file.file_url).lower().endswith(".pdf"):
-            return []
-        import fitz
-
-        with fitz.open(str(self.audit_file.file_url)) as document:
-            return [page.number + 1 for page in document if not page.get_text().strip() or any(abs(fitz.Rect(image["bbox"]) & page.rect) >= 0.8 * abs(page.rect) for image in page.get_image_info())]
-
-    @staticmethod
-    def extent(sheet: Sheet) -> tuple[int, int]:
-        """The rows and columns to scan: the used range, capped where a sheet's formatting runs to infinity."""
-        from .resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
-
-        return min(sheet.ws.max_row, WHOLE_SHEET_ROWS), min(sheet.ws.max_column, WHOLE_SHEET_COLS)
+        return scanned_pages(str(self.audit_file.file_url))
 
     @staticmethod
     def labelled(sheet: Sheet, aliases: tuple[str, ...]) -> list[str]:
-        """Values written right of each label cell, or after "label:" inside the same cell, anywhere on the sheet."""
-        wanted = {compact(alias) for alias in aliases}
-        values = []
-        rows, columns = UaesExcelAgent.extent(sheet)
-        for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
-            raw = unicodedata.normalize("NFKC", str(cell.value()))
-            if compact(raw) in wanted:
-                found = cell.find_right(max_offset=8)
-                if found is not None:
-                    values.append(str(found.value()).strip())
-                continue
-            match = re.match(r"\s*(.+?)\s*[:：]\s*(.+)", raw, re.S)
-            if match and compact(match.group(1)) in wanted:
-                values.append(match.group(2).strip())
-        return values
-
-
-def original_name(item: Any) -> str:
-    """The name the user uploaded a same-round original under; never the stored or converted file name."""
-    return str((getattr(item, "file_metadata", None) or {}).get("original_filename") or Path(str(item.file_url)).name)
-
-
-def unable(message: str) -> GuardStop:
-    return GuardStop(Decision.UNABLE, message)
+        rows, columns = sheet_extent(sheet)
+        return labelled_values(sheet, aliases, rows=rows, columns=columns)

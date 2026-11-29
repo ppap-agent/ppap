@@ -42,11 +42,5 @@
       "severity": "B"
     }
   ],
-  "directory_coverage": "complete",
-  "checker_binding": {
-    "IR:1": "checker:create_audit",
-    "IR:2": "checker:create_audit",
-    "IR:3": "checker:create_audit",
-    "IR:4": "checker:create_audit"
-  }
+  "directory_coverage": "complete"
 }
