@@ -1,26 +1,12 @@
 """UAES materials and sub-suppliers. Verify list contents, sign-off, drawing identity and two-way material traceability."""
 
+from functools import partial
 from typing import Any
 
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.materials import (
     ACTIVE,
-    CHOICE_GROUPS,
-    DRAWING,
-    FLOW,
-    FORMATS,
-    HEADER_FIELDS,
-    HEADER_REQUIRED,
     INACTIVE,
-    OWN_FIELDS,
-    PART_NAME,
-    PART_NUMBER,
-    PICTURE,
-    PROJECT,
-    PURCHASING,
-    RECORD_REQUIRED,
-    SIGNATURES,
-    SUPPLIER_EXTRA,
     MaterialList,
     cell_text,
     complete_designations,
@@ -31,6 +17,26 @@ from audit.checker_lib.uaes.materials import (
     read_material_list,
     signer_label,
 )
+from audit.checker_lib.uaes.resources import combine
+from audit.checker_lib.uaes.resources.material_list import (
+    CHOICE_GROUPS,
+    DOCUMENT,
+    DRAWING,
+    FLOW,
+    FORMATS,
+    HEADER_FIELDS,
+    HEADER_REQUIRED,
+    OWN_FIELDS,
+    PART_NAME,
+    PART_NUMBER,
+    PDF_SPECS,
+    PICTURE,
+    PROJECT,
+    PURCHASING,
+    RECORD_REQUIRED,
+    SIGNATURES,
+    SUPPLIER_EXTRA,
+)
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.contracts import SupplyNeed
@@ -39,8 +45,10 @@ from audit.tools.batch import candidate_files, original_name
 from audit.tools.compare import all_of, compact, match_by_keys, missing
 from audit.tools.visual import is_present
 
+READ = partial(read_material_list, resource=combine(DOCUMENT), layouts=PDF_SPECS)
 
-@clause("MSL:1", title="材料产品及分供清单非备注字段不得为空，字段缺失与内容为空分开计", formats=FORMATS, read=read_material_list)
+
+@clause("MSL:1", title="材料产品及分供清单非备注字段不得为空，字段缺失与内容为空分开计", formats=FORMATS, read=READ)
 def clause_1(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
     absent_fields: list[str] = []
@@ -117,7 +125,7 @@ def clause_1(form: MaterialList) -> Verdict:
     return ok(f"表头字段齐全并已填写；已逐行核实{checked}条记录，除备注外字段齐全且均已填写。", None)
 
 
-@clause("MSL:2", title="必签三方签字与按模板设置的附加签署栏", formats=FORMATS, read=read_material_list)
+@clause("MSL:2", title="必签三方签字与按模板设置的附加签署栏", formats=FORMATS, read=READ)
 def clause_2(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
     sheets = form.lists(ctx)
@@ -182,7 +190,7 @@ def clause_2(form: MaterialList) -> Verdict:
     return ok("供应商负责工程师、UAES NE工程师、UAES SQD/SQE工程师三方均已签字" + layer + "。", None)
 
 
-@clause("MSL:3", title="同批图纸的零件名称与零件号一致", formats=FORMATS, read=read_material_list)
+@clause("MSL:3", title="同批图纸的零件名称与零件号一致", formats=FORMATS, read=READ)
 def clause_3(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
     sheets = form.lists(ctx)
@@ -244,7 +252,7 @@ def clause_3(form: MaterialList) -> Verdict:
     return ng(f"零件名称不一致：同项目、同号图纸名称“{names}”，清单名称“{name}”。", None)
 
 
-@clause("MSL:4", title="按材料或外协工序逐项双向溯源", formats=FORMATS, read=read_material_list)
+@clause("MSL:4", title="按材料或外协工序逐项双向溯源", formats=FORMATS, read=READ)
 def clause_4(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
     flows = candidate_files(form.batch, form.doc.file_version_id, FLOW, customer="UAES")

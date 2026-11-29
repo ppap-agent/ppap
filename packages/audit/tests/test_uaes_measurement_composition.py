@@ -128,3 +128,47 @@ def test_native_pdf_evidence_can_only_replace_unused_table_conversion(tmp_path, 
         assert result.evidence is not None
         values = {(json.loads(src.locator).get("file_version_id"), json.loads(src.locator).get("kind")) for src in result.evidence.sources}
         assert {("report", "pdf_region"), ("plan", "xlsx_cell")} <= values
+
+
+def test_plan_fields_are_read_by_role_on_moved_header_and_cited(tmp_path):
+    # No sheet title, absolute row or column identifies a plan. The neighbouring gauge number is not its name.
+    target = source(
+        tmp_path,
+        "survey",
+        [
+            (
+                "修订B",
+                [["历史版本"]] * 14
+                + [
+                    ["机种名", "测量设备编号", "量具名称", "测量参数", "研究类型", "No."],
+                    ["R-4", "EQ72", "游标卡尺", "高度", "GR&R", 1],
+                ],
+            )
+        ],
+    )
+    result = clause_1(target)
+    assert result.status == "PASS"
+    assert result.evidence is not None
+    cells = {(json.loads(src.locator).get("cell"), src.excerpt) for src in result.evidence.sources}
+    assert {("A16", "R-4"), ("B16", "EQ72"), ("C16", "游标卡尺"), ("D16", "高度"), ("E16", "GR&R"), ("F16", "1")} <= cells
+
+
+@pytest.mark.parametrize(
+    ("grr", "ndc", "support", "expected"),
+    [(10, 5, None, "PASS"), (10.01, 5, None, "NG"), (30, 5, "批准单:CN-7", "PASS"), (30.01, 5, "批准单:CN-7", "NG"), (10, 4, None, "NG")],
+)
+def test_study_thresholds_and_approval_are_distinct_requirements(tmp_path, grr, ndc, support, expected):
+    rows = [["重复性与再现性"], ["零件号", "R-9"], ["量具名称", "卡尺"], ["测量参数", "步距"], ["结论", "合格"], ["%GRR", grr], ["ndc", ndc]]
+    if support:
+        rows.append(["客户批准", support])
+    target = source(
+        tmp_path,
+        "combined",
+        [
+            ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "R-9", "步距", "卡尺", "Y1", "GR&R"]]),
+            ("测量结果", rows),
+        ],
+    )
+    result = clause_2(target)
+    assert result.status == expected, result.suggestions
+    assert result.evidence and any(s.excerpt == str(grr) for s in result.evidence.sources)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from audit.checker_lib.uaes.identity import pair_identity
-from audit.checker_lib.uaes.resources import combine, pgqp1, special_list
+from audit.checker_lib.uaes.resources import combine, flowchart, pgqp1, special_list
 from audit.checker_lib.uaes.resources import pfmea as resources
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
@@ -23,6 +24,7 @@ from audit.engine.rule_engine.contracts import ColumnModel
 from audit.tools.batch import original_name
 from audit.tools.compare import compact
 from audit.tools.read import labelled_values
+from audit.tools.row_fields import header_rows
 
 # A special characteristic list is frozen under its document type or its UAES preset code.
 _LISTS, _PGQP1 = ("过程特殊特性清单", "T12"), "E12"
@@ -273,64 +275,7 @@ def operation_labels(text: str) -> set[str]:
     return labels - {""}
 
 
-def process_witness(description: str, characteristic: str, item: Item) -> str | None:
-    v = item.values
-    function, mode = v.get("功能", ""), v.get("失效模式", "")
-    if not substantive(mode):
-        return None
-    source, target = operation_labels(description), operation_labels(function)
-    if source & target:
-        return f"“{function}”，失效模式“{mode}”"
-    # A named inspection may be identified via its *specific inspection object*, not the word 'check'.
-    if source & {"gp12", "检验", "检查", "inspection", "check"}:
-        for name in operation_labels(characteristic):
-            if any(name + suffix in target for suffix in ("检查", "检验", "检测", "inspection", "check")):
-                return f"PFD检验对象“{characteristic}”，PFMEA“{function}”，失效模式“{mode}”"
-    # The names recall a storage operation. Require the same concrete stock-control object in its failure analysis.
-    if source & {"入库", "仓储", "仓存", "storage", "stock"} and target & {"仓存", "仓储", "入库", "storage", "stock"}:
-        for field in ("失效起因", "预防控制", "探测控制"):
-            for carrier in ("色标", "标签", "批次号", "库位"):
-                if carrier in characteristic and carrier in v.get(field, ""):
-                    return f"“{function}”，PFD“{characteristic}”与{field}“{v[field]}”均写明{carrier}，失效模式“{mode}”"
-    return None
-
-
-_FLOW_SYMBOLS = "◇○△□▽"
-
-
-def _flow_document(models: Any) -> Any:
-    """The process flow chart table as the UAES flow chart resource declares it (step and description columns)."""
-    ColumnModel, SectionModel, SheetModel = models.ColumnModel, models.SectionModel, models.SheetModel
-    rows, columns = models.WHOLE_SHEET_ROWS, models.WHOLE_SHEET_COLS
-    document = (
-        (SheetModel(canonical_name="过程流程图", include_keywords=("过程流程图",)),),
-        (
-            SectionModel(
-                canonical_name="流程区",
-                sheet_name="过程流程图",
-                header_anchors=("工序号", "过程描述"),
-                header_hit=2,
-                header_compact_match=True,
-                header_search_max_row=rows,
-                header_search_max_col=columns,
-                row_anchors=("过程描述",),
-                row_stop_on_first_blank=False,
-                row_max_blank_streak=rows,
-                row_stop_markers=("注释Notes", "prepared 编制"),
-            ),
-        ),
-        (
-            ColumnModel(canonical_name="工序号", section_name="流程区", aliases=("STP工序号", "步骤\nStep")),
-            ColumnModel(canonical_name="过程描述", section_name="流程区", aliases=("OPERATION DESCRIPTION过程描述", "过程描述\nProcess description")),
-        ),
-    )
-    return SimpleNamespace(DOCUMENT=document, PDF_SPECS=(models.STITCHED, models.PER_PAGE))
-
-
-_FLOW = _flow_document(resources)
-
-
-RESOURCE = combine(resources.DOCUMENT, special_list.DOCUMENT, pgqp1.DOCUMENT, _FLOW.DOCUMENT)
+RESOURCE = combine(resources.DOCUMENT, special_list.DOCUMENT, pgqp1.DOCUMENT, flowchart.DOCUMENT)
 
 
 _LIST_FIELDS = (
@@ -691,50 +636,23 @@ class Rows(TableRead):
             return False
         return Rows.lesson(text) is None and any(_norm(word) in folded for word in ("参考以往经验", "以往经验", "参考经验", "历史经验", "类似产品"))
 
-    def revision_records(self, ctx: RuleContext) -> tuple[list[str], list[str]]:
-        """(valid records, incomplete records) of every change-history block of every sheet, read over the whole sheet."""
-        valid, partial = [], []
-        # Specific labels first: "改版理由和内容 Revision reason" is the content, not the version.
-        groups = {
-            "内容": ("修改说明", "修改内容", "变更内容", "更改内容", "改版理由", "修订说明", "revisionexplain", "revisionreason", "修改记录", "变更说明"),
-            "修改人": ("修改人", "修订人", "变更人", "revisedby", "更改人", "作成", "madeby"),
-            "日期": ("日期", "date"),
-            "版本": ("版本号", "版本", "版次", "rev.no", "revno", "rev.", "ver"),
-        }
+    def adjacent_rows(
+        self, ctx: RuleContext, labels: Mapping[str, tuple[str, ...]], *, content: Callable[[object], bool], limit: int
+    ) -> Iterator[tuple[Sheet, int, Mapping[str, int], Mapping[str, Any]]]:
+        """Locate labelled blocks on any sheet, and read their contiguous rows on either side of the labels."""
+        keys = {name: tuple(map(_norm, words)) for name, words in labels.items()}
         for sheet in (Sheet(ctx, ws) for ws in (ctx.workbook.worksheets if ctx.workbook else ())):
             rows, columns = sheet_extent(sheet)
-            for row in range(1, rows + 1):
-                found: dict[str, int] = {}
-                for column in range(1, columns + 1):
-                    text = _norm(sheet.ws.cell(row, column).value)
-                    if not text or len(text) > 40:
-                        continue
-                    for name, words in groups.items():
-                        if name not in found and any(_norm(word) in text for word in words) and column not in found.values():
-                            found[name] = column
-                            break
-                if len(found) < 4:
-                    continue
-                # Records follow the label row, or stand above it where a footer block writes its labels last.
-                below = list(range(row + 1, min(rows, row + 30) + 1))
-                above = list(range(row - 1, max(0, row - 30), -1))
-                lines = []
+            cells = {(row, column): text for row in range(1, rows + 1) for column in range(1, columns + 1) if (text := _norm(sheet.ws.cell(row, column).value)) and len(text) <= 40}
+            for row, found in header_rows(cells, keys, require=keys.keys(), normalize=_norm):
+                below = range(row + 1, min(rows, row + limit) + 1)
+                above = range(row - 1, max(0, row - limit), -1)
                 for direction in (below, above):
                     for line in direction:
-                        if not any(meaningful(self.raw(sheet, line, column)) for column in found.values()):
+                        values = {name: self.raw(sheet, line, column) for name, column in found.items()}
+                        if not any(content(value) for value in values.values()):
                             break
-                        lines.append(line)
-                for line in lines:
-                    values = {name: self.raw(sheet, line, column) for name, column in found.items()}
-                    shown = "；".join(f"{name}“{' '.join(str(value).split())}”" for name, value in values.items() if meaningful(value))
-                    where = f"“{sheet.title}”第{line}行"
-                    if all(meaningful(value) and not placeholder(value) for value in values.values()):
-                        for column in found.values():
-                            self.cite(sheet, line, column)
-                        valid.append(f"{where}（{shown}）")
-                    else:
-                        partial.append(f"{where}（{shown}）")
-        return valid, partial
+                        yield sheet, line, found, values
 
     def vague_place(self, ctx: RuleContext) -> str:
         for sheet in (Sheet(ctx, ws) for ws in (ctx.workbook.worksheets if ctx.workbook else ())):
@@ -917,7 +835,7 @@ class Rows(TableRead):
                 operations.extend(rows)
                 unread.extend(gaps)
                 continue
-            with self.reading(item, _FLOW.PDF_SPECS, ("过程流程图",)):
+            with self.reading(item, flowchart.PDF_SPECS, ("过程流程图",)):
                 sheets = Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE)
                 if len(sheets) != 1:
                     unread.append(f"{name}（未能确定唯一的工序表）")
@@ -940,7 +858,7 @@ class Rows(TableRead):
                     description = " ".join(str(row.value("过程描述") or "").split())
                     if not description or not self.anchored_here(sheet, row.row_index, text_column):
                         continue
-                    used = [column for column in lanes if any(char in _FLOW_SYMBOLS for char in str(self.raw(sheet, row.row_index, column) or ""))]
+                    used = [column for column in lanes if any(char in flowchart.SYMBOLS for char in str(self.raw(sheet, row.row_index, column) or ""))]
                     only_moves = bool(used) and all(_TRANSPORT_NAME.search(lanes[column]) for column in used)
                     if not used and _TRANSPORT_NAME.search(description) and not re.search(r"加工|检|装配|清洗", description):
                         only_moves = True
@@ -1038,25 +956,16 @@ class Rows(TableRead):
         },
     )
 
-    def process_witness(self, description: str, characteristic: str, item):
-        found = process_witness(description, characteristic, item)
-        if found is not None:
-            return found
-        mode = item.values.get("失效模式", "")
-        function = item.values.get("功能", "")
-        if substantive(mode) and confirmed_same_operation(description, function):
-            return f"PFMEA“{' '.join(function.split())}”与PFD“{' '.join(description.split())}”经确认为同一工序，同行失效模式“{mode}”"
-        if (sheet := getattr(item, "sheet", None)) is not None and substantive(mode):
-            columns = self.__dict__.setdefault("_operation_columns", {})
-            if id(sheet.ws) not in columns:
-                field = self.section(sheet, "PFMEA失效区").columns(optional=("分析工序",)).get("分析工序")
-                columns[id(sheet.ws)] = field.header_col if field else None
-            if col := columns[id(sheet.ws)]:
-                named = str(self.raw(sheet, item.row, col) or "").strip()
-                if operation_labels(named) & operation_labels(description):
-                    self.cite(sheet, item.row, col)
-                    return f"PFMEA工序名称“{named}”，同行失效模式“{mode}”"
-        return action_failure_witness(description, item.values.get("功能", ""), mode)
+    def recorded_operation(self, item: Item) -> tuple[str, int | None]:
+        """The optional operation-name cell. The caller selects whether it is a witness."""
+        if (sheet := getattr(item, "sheet", None)) is None:
+            return "", None
+        columns = self.__dict__.setdefault("_operation_columns", {})
+        if id(sheet.ws) not in columns:
+            field = self.section(sheet, "PFMEA失效区").columns(optional=("分析工序",)).get("分析工序")
+            columns[id(sheet.ws)] = field.header_col if field else None
+        column = columns[id(sheet.ws)]
+        return (str(self.raw(sheet, item.row, column) or "").strip(), column) if column else ("", None)
 
     def header_parts(self, sheet, stop):
         """Only a part-number field above the actual table, never unrelated codes or values in other files."""

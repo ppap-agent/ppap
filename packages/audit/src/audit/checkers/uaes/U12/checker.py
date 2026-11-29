@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from dataclasses import replace
 from typing import Any
 
 from audit.checker_lib.uaes.control_plan import _independent_name, _spec_key
@@ -30,12 +31,13 @@ from audit.checker_lib.uaes.special_characteristics import (
 )
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.checker_lib.uaes.visual import read_visual_fields
-from audit.clauses import Verdict, clause, na, ng, ok, unable
+from audit.clauses import Verdict, clause, na, ng, unable
 from audit.engine.rule_engine import Decision, GuardStop, Table
 from audit.tools.batch import candidate_files, original_name
 from audit.tools.compare import all_of, compact
 from audit.tools.read import worksheets
 from audit.tools.records import matching_indices, missing_fields
+from audit.tools.rules import require
 from audit.tools.visual import is_present
 from documents.files.text_rows import scanned_pages
 
@@ -107,13 +109,13 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
         return error
     signed = {key: is_present(observed.state(key), unreadable=None) for key in fields}
     closed = all_of(signed.values())
-    if closed is False:
-        finding = ng("原件确认不满足：" + "；".join(fields[key] for key, present in signed.items() if present is False), None)
-    elif closed is None or not observed.sources:
-        finding = unable("编制、审核、批准签字与印章尚未全部核实，需人工确认原件。", None)
-    else:
-        finding = ok("已从完整原件核实：编制、审核、批准签字与印章", None)
-    return Verdict(finding.status, f"{scope}；物料字段与表头字段齐全；签署：{finding.reason}", None)
+    signature = require(
+        closed if observed.sources else False if closed is False else None,
+        passed="已从完整原件核实：编制、审核、批准签字与印章",
+        failed="原件确认不满足：" + "；".join(fields[key] for key, present in signed.items() if present is False),
+        unknown="编制、审核、批准签字与印章尚未全部核实，需人工确认原件。",
+    )
+    return replace(signature, reason=f"{scope}；物料字段与表头字段齐全；签署：{signature.reason}")
 
 
 @clause("SCL:2", title="四类列与行内必填", formats=FORMATS, read=read_feature_list)
@@ -164,12 +166,13 @@ def required_record_fields(form: FeatureList) -> Verdict:
             unresolved.append(f"第{row.row_index}行“{name}”")
         else:
             ordinary.append(f"第{row.row_index}行")
-    if problems:
-        return ng(f"{scope}。" + "；".join(problems[:5]) + (f"等{len(problems)}行" if len(problems) > 5 else "") + "。", None)
-    if unresolved:
-        return unable(f"{scope}；控制计划的本件号、特性与分类未能完整对应，{'、'.join(unresolved[:5])}暂不能按普通行豁免。", None)
     note = f"；{('、'.join(ordinary[:5]))}为仅作过程参考的普通行，特性类别留空或“/”，按已按规填写计（留痕）" if ordinary else ""
-    return ok(f"{scope}；四类列齐全，各行编号、特性名称、特性及公差、特性类别均已填写{note}。", None)
+    return require(
+        False if problems else None if unresolved else True,
+        passed=f"{scope}；四类列齐全，各行编号、特性名称、特性及公差、特性类别均已填写{note}。",
+        failed=f"{scope}。" + "；".join(problems[:5]) + (f"等{len(problems)}行" if len(problems) > 5 else "") + "。",
+        unknown=f"{scope}；控制计划的本件号、特性与分类未能完整对应，{'、'.join(unresolved[:5])}暂不能按普通行豁免。",
+    )
 
 
 @clause("SCL:3", title="特殊特性与图纸、PGQP1三方一致", formats=FORMATS, read=read_feature_list)
@@ -302,8 +305,9 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
     if failures and same_plans and not possible_draw:
         pending[:0] = ["仅在PGQP1比对中见到：" + problem for problem in failures[:2]]
         failures.clear()
-    if failures:
-        return ng(summary + "；".join(failures[:5]) + "。" + (f"另有{len(pending)}处未核定，不作为缺陷。" if pending else ""), None)
-    if pending:
-        return unable(summary + "；".join(pending[:5]) + "，需人工复核。", None)
-    return ok(summary + f"清单{len(active)}项与已读对端双向覆盖，类别符号一致。", None)
+    return require(
+        False if failures else None if pending else True,
+        passed=summary + f"清单{len(active)}项与已读对端双向覆盖，类别符号一致。",
+        failed=summary + "；".join(failures[:5]) + "。" + (f"另有{len(pending)}处未核定，不作为缺陷。" if pending else ""),
+        unknown=summary + "；".join(pending[:5]) + "，需人工复核。",
+    )

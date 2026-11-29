@@ -1,15 +1,19 @@
 """UAES sample history. Verify the change table and the completeness of each delivery record."""
 
+from dataclasses import replace
 from datetime import date
 
-from audit.checker_lib.uaes.sample_history import DIMENSIONS, FIELDS, HISTORY_TITLE, SAMPLE_TABLE, UNSURE, read_history
+from audit.checker_lib.uaes.resources.sample_history import CHANGE, DELIVERY, DIMENSIONS, FIELDS
+from audit.checker_lib.uaes.sample_history import read_history
 from audit.checker_lib.uaes.tables import PLACEHOLDERS
 from audit.clauses import Verdict, clause, ng, ok, unable
 from audit.contracts import GroupContextInput
 from audit.tools.compare import compact
 from audit.tools.records import missing_fields
+from audit.tools.rules import require, rule_all
 from documents.original import Original
 
+_UNSURE = ("履历", "其他", "其它", "备注")
 _FORMATS = frozenset({".xlsx", ".xlsm", ".xls", ".pdf", ".docx"})
 
 
@@ -18,18 +22,18 @@ def required_columns(doc: Original, batch: GroupContextInput) -> Verdict:
     with read_history(doc) as history:
         if isinstance(history, Verdict):
             return history
-        if not history.titled((HISTORY_TITLE,)):
+        if not history.titled(CHANGE):
             if not history.sheets:
                 return history.conclude(unable, "PDF原件未能转换出表格，检查程序未能确认是否有“工程更改一览表”，需人工复核。")
             return history.conclude(ng, "文件中没有“工程更改一览表”。")
-        header = history.header(FIELDS, (HISTORY_TITLE,))
+        header = history.header(CHANGE, CHANGE)
         if header is None:
             return history.conclude(ng, "工程更改一览表没有可识别的表头，缺项目、零件号、变更内容简述、变更原因、时间五个字段。")
-        where = header.description(HISTORY_TITLE)
+        where = header.description(CHANGE)
         missing = missing_fields(header.columns, {name: (name,) for name in FIELDS})
         if missing:
             used = {column for columns in header.columns.values() for column, _text in columns}
-            unsure = [text for column, text in header.written if column not in used and any(compact(term) in compact(text) for term in UNSURE)]
+            unsure = [text for column, text in header.written if column not in used and any(compact(term) in compact(text) for term in _UNSURE)]
             if unsure:
                 return history.conclude(unable, f"{where}未能对应{'、'.join(missing)}；表头中的“{'”“'.join(unsure)}”能否算作该字段，需人工裁定。")
             return history.conclude(ng, f"{where}缺少{'、'.join(missing)}字段。")
@@ -43,9 +47,9 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdic
         if isinstance(history, Verdict):
             return history
         # A separate 样品提交履历表 is judged when present; else the 工程更改一览表 carries the history (clause's last paragraph).
-        header, carrier = history.header(DIMENSIONS, SAMPLE_TABLE), "样品提交履历表"
+        header, carrier = history.header(DELIVERY, DELIVERY), DELIVERY
         if header is None:
-            header, carrier = history.header(DIMENSIONS, (HISTORY_TITLE,)), "工程更改一览表"
+            header, carrier = history.header(DELIVERY, CHANGE), CHANGE
         if header is None:
             if not history.sheets:
                 return history.conclude(unable, "PDF原件未能转换出表格，检查程序未能读取样品阶段履历的表头，需人工复核。")
@@ -69,10 +73,29 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdic
         if records.invalid_date is not None:
             row, text = records.invalid_date
             uncertainty = f"{carrier}第{row}行送样日期“{text}”未能读为日期，需人工复核。"
-        if problems:
-            return history.conclude(ng, f"{where}（{pairs}）：" + "；".join(problems) + "。" + uncertainty)
-        if uncertainty:
-            return history.conclude(unable, uncertainty)
-        if records.unclear_boundary is not None:
-            return history.conclude(unable, f"{carrier}“{header.sheet.title}”第{records.unclear_boundary}行不能确认是履历记录还是签署区起点，不能确认全部有效行已核完，需人工复核。")
-        return history.conclude(ok, f"{where}五类维度列齐全（{pairs}），{records.count}个有效行均已填写，送样日期按升序重排后无倒退、无晚于审核基准日的日期。")
+        complete = require(
+            not problems,
+            passed="有效行必填字段齐全",
+            failed=f"{where}（{pairs}）：" + "；".join(problems) + "。",
+            unknown="有效行必填字段未能读全",
+        )
+        dates = require(
+            None if uncertainty else True,
+            passed="日期可读",
+            failed="送样日期不符合要求",
+            unknown=uncertainty,
+        )
+        boundary = require(
+            True if records.unclear_boundary is None else None,
+            passed="已定位履历范围",
+            failed="履历范围不完整",
+            unknown=f"{carrier}“{header.sheet.title}”第{records.unclear_boundary}行不能确认是履历记录还是签署区起点，不能确认全部有效行已核完，需人工复核。",
+        )
+        # Preserve the actual source scope and legacy wording for an all-good result.
+        combined = rule_all(
+            complete,
+            dates,
+            boundary,
+            passed=f"{where}五类维度列齐全（{pairs}），{records.count}个有效行均已填写，送样日期按升序重排后无倒退、无晚于审核基准日的日期。",
+        )
+        return history.conclude(lambda reason, evidence: replace(combined, reason=reason, evidence=evidence), combined.reason)

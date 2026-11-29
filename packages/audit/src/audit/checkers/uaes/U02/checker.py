@@ -3,14 +3,15 @@
 from dataclasses import replace
 
 from audit.checker_lib.uaes.evidence import add_sources, original_evidence
-from audit.checker_lib.uaes.measurement_comparison import FIELDS, FORMATS, SIGNERS, TITLE
 from audit.checker_lib.uaes.resources import PER_PAGE, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
+from audit.checker_lib.uaes.resources.measurement_comparison import FIELDS, FORMATS, SIGNERS, TITLE
 from audit.checker_lib.uaes.visual import read_visual_fields
-from audit.clauses import ClauseReadError, UnreadableOriginal, Verdict, clause, ng, ok, unable
+from audit.clauses import ClauseReadError, UnreadableOriginal, Verdict, clause, ng, unable
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.tools.compare import all_of
 from audit.tools.locate import form_labels
 from audit.tools.read import FormInputError
+from audit.tools.rules import require
 from audit.tools.visual import is_present
 from documents.original import Original
 
@@ -55,17 +56,16 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         return finish(unable("测量比较报告签署区没有可定位的目视依据，需人工复核。", None))
     signatures = {name: reading.state(f"sign_{index}") for index, name in enumerate(SIGNERS)}
     seal = reading.state("supplier_seal")
-    signed = all_of(is_present(value, unreadable=None) for value in (*signatures.values(), seal))
-    if signed is False:
-        problems = []
-        unsigned = [f"“{name}”" for name, observed in signatures.items() if observed == "absent"]
-        if unsigned:
-            problems.append("、".join(unsigned) + "区域没有签字")
-        if seal == "absent":
-            problems.append("供应商签署区没有加盖供应商有效印章")
-        return finish(ng("测量比较报告" + "；".join(problems) + "。", None), reading.sources)
-    if signed is None:
-        return finish(unable("测量比较报告底部四方签字或供应商印章尚未能从原件全部核实，需人工复核。", None), reading.sources)
-    reason = "测量比较报告底部“供应商”“UAES技术中心”“UAES测量部门”“UAES供应商质量开发工程师”四方均已签字，供应商签署区有供应商印章。"
-    decision = unable(reason + "；" + labels.conversion_gap, None) if labels.conversion_gap else ok(reason, None)
+    unsigned = [f"“{name}”" for name, observed in signatures.items() if observed == "absent"]
+    problems = ["、".join(unsigned) + "区域没有签字"] if unsigned else []
+    if seal == "absent":
+        problems.append("供应商签署区没有加盖供应商有效印章")
+    decision = require(
+        all_of(is_present(value, unreadable=None) for value in (*signatures.values(), seal)),
+        passed="测量比较报告底部“供应商”“UAES技术中心”“UAES测量部门”“UAES供应商质量开发工程师”四方均已签字，供应商签署区有供应商印章。",
+        failed="测量比较报告" + "；".join(problems) + "。",
+        unknown="测量比较报告底部四方签字或供应商印章尚未能从原件全部核实，需人工复核。",
+    )
+    if decision.status == "PASS" and labels.conversion_gap:
+        decision = unable(decision.reason + "；" + labels.conversion_gap, None)
     return finish(decision, reading.sources)

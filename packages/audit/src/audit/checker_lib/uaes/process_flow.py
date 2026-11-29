@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import tempfile
 import unicodedata
+from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -148,6 +149,15 @@ def disposition_text(observation: dict) -> str | None:
     if len(condition) > 80 or len(destination) > 80 or not _FAILED_BRANCH.fullmatch(compact(condition)) or not _DISPOSITION.fullmatch(compact(destination)):
         return None
     return f"“{condition}” → “{destination}”"
+
+
+@dataclass(frozen=True)
+class DrawingRead:
+    """Located arrow, or scope actually reviewed. No coverage is inferred from an empty detection."""
+
+    witness: str | None = None
+    reviewed_scope: str | None = None
+    visual: bool = False
 
 
 class Chart(TableRead):
@@ -409,16 +419,16 @@ class Chart(TableRead):
             self.__dict__["_drawings_unread"] = True
         yield from found
 
-    def visual_node_evidence(self, ctx: RuleContext, missing: list[str], reading: dict) -> dict[str, str]:
+    def inspect_drawings(self, ctx: RuleContext, *, locate_arrow: bool) -> DrawingRead:
         """An explicit legible branch proves presence. Absence is recorded as read completely only when the drawing layer was
         read and every rendered page with graphics was looked at for a branch (or the chart has no graphics, its text then
         being all of it). A branch the page reading located but its local reading did not confirm keeps the chart open."""
         path = Path(str(self.doc.path))
         suffix = path.suffix.lower()
         if suffix == ".pdf":
-            return self.pdf_node_evidence(path, missing, reading)
+            return self.inspect_page_drawings(path) if locate_arrow else DrawingRead()
         if suffix not in {".xlsx", ".xlsm", ".xls"} or self.__dict__.get("_drawings_unread"):
-            return {}
+            return DrawingRead()
         import fitz
         from documents.excel.visual import has_region_graphics, render_xlsx_pdf
 
@@ -431,20 +441,20 @@ class Chart(TableRead):
                 pdf = render_xlsx_pdf(source, sheet_name=sheet.title, cell_range=None)
                 with fitz.open(stream=pdf, filetype="pdf") as document:
                     if len(pages) + len(document) > _PAGE_READS:
-                        return {}  # More pages than the read budget: not completely read.
+                        return DrawingRead()  # More pages than the read budget: not completely read.
                     for page in document:
                         dpi = min(180, max(36, int(2400 * 72 / max(page.rect.width, page.rect.height))))
                         pages.append((sheet.title, page.number + 1, page.get_pixmap(dpi=dpi).tobytes("png")))
         except _UNREAD:
-            return {}
+            return DrawingRead()
         # The rendered pages are read for a disposition branch only; other node classes rely on the read text.
-        if pages and set(missing) != {"异常处理"}:
-            return {}
+        if pages and not locate_arrow:
+            return DrawingRead()
         version = self.version()
         for title, page_number, image in pages:
             found = self.read_disposition(image)
             if found is _UNCONFIRMED:
-                return {}
+                return DrawingRead()
             if found:
                 trace, box = found
                 self.facts.reads.record(
@@ -453,7 +463,7 @@ class Chart(TableRead):
                     version,
                     visual=True,
                 )
-                return {"异常处理": f"异常处理（{title}第{page_number}页原图局部）{trace}"}
+                return DrawingRead(witness=f"（{title}第{page_number}页原图局部）{trace}", visual=True)
         for title, page_number, _image in pages:
             self.facts.reads.record(
                 {"kind": "workbook_render_region", "sheet": title, "page": page_number, "bbox": [0, 0, 1000, 1000], "coordinate_system": "render_image_0_to_1000", "engine": "ocr_llm"},
@@ -462,23 +472,19 @@ class Chart(TableRead):
                 visual=True,
             )
         if pages:
-            reading.update(complete=True, visual=True, scope=f"已读完流程图全部工序、单元格与绘图层标注，并逐页看过流程图原图（共{len(pages)}页）")
-        else:
-            reading.update(complete=True, scope="已读完流程图全部工序、单元格与绘图层（流程图页没有图形）")
-        return {}
+            return DrawingRead(reviewed_scope=f"已读完流程图全部工序、单元格与绘图层标注，并逐页看过流程图原图（共{len(pages)}页）", visual=True)
+        return DrawingRead(reviewed_scope="已读完流程图全部工序、单元格与绘图层（流程图页没有图形）")
 
-    def pdf_node_evidence(self, path: Path, missing: list[str], reading: dict) -> dict[str, str]:
+    def inspect_page_drawings(self, path: Path) -> DrawingRead:
         """Every page of a PDF flow chart looked at for a disposition branch. Its text layer and tables were already read
         (scanned pages stop the clause before this). The page images are read for a branch only, so only a missing
         disposition class can be completed here; its location is given in the page's own unrotated PDF points."""
-        if set(missing) != {"异常处理"}:
-            return {}
         import fitz
 
         pages = []
         with fitz.open(str(path)) as document:
             if document.needs_pass or not 1 <= len(document) <= _PAGE_READS:
-                return {}  # Unreadable, or more pages than the read budget: not completely read.
+                return DrawingRead()  # Unreadable, or more pages than the read budget: not completely read.
             for page in document:
                 dpi = min(180, max(36, int(2400 * 72 / max(page.rect.width, page.rect.height))))
                 pages.append((page.number + 1, page.get_pixmap(dpi=dpi).tobytes("png"), fitz.Rect(page.rect), fitz.Matrix(page.derotation_matrix)))
@@ -486,7 +492,7 @@ class Chart(TableRead):
         for number, image, rect, derotate in pages:
             found = self.read_disposition(image)
             if found is _UNCONFIRMED:
-                return {}
+                return DrawingRead()
             if found:
                 trace, box = found
                 area = fitz.Rect(*(origin + value * size / 1000 for origin, value, size in zip((rect.x0, rect.y0) * 2, box, (rect.width, rect.height) * 2))) * derotate
@@ -496,7 +502,7 @@ class Chart(TableRead):
                     version,
                     visual=True,
                 )
-                return {"异常处理": f"异常处理（第{number}页原图局部）{trace}"}
+                return DrawingRead(witness=f"（第{number}页原图局部）{trace}", visual=True)
         for number, _image, rect, derotate in pages:
             self.facts.reads.record(
                 {"kind": "pdf_region", "page": number, "bbox": [round(v, 2) for v in rect * derotate], "coordinate_system": "pdf_points_unrotated", "engine": "ocr_llm", "fact": "disposition_branch"},
@@ -504,8 +510,7 @@ class Chart(TableRead):
                 version,
                 visual=True,
             )
-        reading.update(complete=True, visual=True, scope=f"已读完原件全部{len(pages)}页的工序与文字，并逐页看过原图（共{len(pages)}页）")
-        return {}
+        return DrawingRead(reviewed_scope=f"已读完原件全部{len(pages)}页的工序与文字，并逐页看过原图（共{len(pages)}页）", visual=True)
 
     def version(self) -> str:
         return str((self.target.file_metadata or {}).get("file_version_id") or self.target.audit_id)

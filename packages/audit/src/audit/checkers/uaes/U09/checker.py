@@ -5,10 +5,11 @@ from dataclasses import replace
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.packaging import SIGNERS, missing_sections, sign_fields, supplier_roles
 from audit.checker_lib.uaes.visual import read_visual_fields
-from audit.clauses import Verdict, clause, ng, ok, read_failure, required_status, unable
+from audit.clauses import Verdict, clause, ng, read_failure, unable
 from audit.contracts import GroupContextInput
 from audit.tools.compare import all_of
 from audit.tools.read import read_form_text
+from audit.tools.rules import require, rule_all
 from audit.tools.visual import is_present
 from documents.original import Original
 
@@ -17,7 +18,7 @@ from documents.original import Original
 def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdict:
     form = read_form_text(doc)
     reads = OriginalReads(doc)
-    findings = []
+    findings: list[Verdict] = []
     try:
         missing, complete = missing_sections(form, reads)
     except Exception as exc:
@@ -25,8 +26,15 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
     else:
         if missing:
             form.cite_scope(reads.record)
-            labels = "、".join(missing)
-            findings.append(ng(f"原件缺少{labels}", None) if complete else unable(f"未能在可读取内容中确认{labels}，原件仍有未读取内容", None))
+        labels = "、".join(missing)
+        findings.append(
+            require(
+                True if not missing else False if complete else None,
+                passed="标题及六个内容块有实际内容",
+                failed=f"原件缺少{labels}",
+                unknown=f"未能在可读取内容中确认{labels}，原件仍有未读取内容",
+            )
+        )
 
     roles = supplier_roles(form, reads)
     absent = [role for role in SIGNERS if role not in roles]
@@ -41,7 +49,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
         marks, failure = read_visual_fields(batch.by_audit_id[doc.file_version_id], sign_fields(roles), native=False)
         reads.include(marks.sources)
         if failure:
-            findings.append(replace(failure, reason="签字和印章未能读取：" + failure.reason))
+            findings.append(Verdict(failure.status, "签字和印章未能读取：" + failure.reason, None))
         elif not marks.sources:
             findings.append(unable("签署区的签字和印章缺少可定位的原件依据，需人工复核", None))
         else:
@@ -59,8 +67,8 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
                 if unclear:
                     findings.append(unable("尚未从原件核实" + "、".join(unclear) + "，需人工复核", None))
 
-    if findings:
-        status = required_status(*findings)
-        reason = ("包装方案" if status == "NG" else "") + "；".join(item.reason.rstrip("。") for item in findings) + "。"
-        return Verdict(status, reason, reads.evidence, scope=reads.scope)
-    return ok("原件标题含“包装方案”，六个内容块均有实际内容；编制、审核、批准签署栏均有手写签字，签署区有印章。", reads.evidence, scope=reads.scope)
+    finding = rule_all(
+        *findings,
+        passed="原件标题含“包装方案”，六个内容块均有实际内容；编制、审核、批准签署栏均有手写签字，签署区有印章。",
+    )
+    return replace(finding, reason=("包装方案" if finding.status == "NG" else "") + finding.reason, evidence=reads.evidence, scope=reads.scope)

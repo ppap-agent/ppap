@@ -34,7 +34,6 @@ from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Ta
 from audit.engine.rule_engine.context import unable
 from audit.tools.batch import candidate_files, original_name, version_of
 from audit.tools.compare import compact, same_unique
-from audit.tools.relations import matching_rows
 
 _PFD, _PFMEA, _PGQP1 = "过程流程图", "潜在过程失效模式及后果分析", "E12"
 
@@ -53,9 +52,6 @@ _UNCHECKED = "□☐"
 
 
 _COLUMNS = ("CP工序号", "CP生产资源", "CP特性编号", "CP产品特性", "CP过程特性", "CP特殊特性", "CP规格公差", "评价测量技术", "CP频率", "CP控制方法")
-
-
-_CHARACTERISTIC = ("CP产品特性", "CP过程特性", "CP规格公差")
 
 
 # Words that make a header cell a label rather than a written value.
@@ -89,9 +85,6 @@ _IN_PROCESS = ("过程检验", "过程检查", "巡检", "inprocess")
 
 
 _NOT_MAKING = ("入库", "出库", "仓", "储存", "存储", "包装", "出货", "发货", "出荷", "交付", "storage", "stock", "packag", "delivery", "shipping")
-
-
-_CAPABILITY = ("spc", "控制图", "cpk", "ppk", "x-r", "x̄-r", "xbar", "均值极差", "单值移动极差", "i-mr")
 
 
 def _manufacturing(operation: str) -> bool:
@@ -336,17 +329,6 @@ def _independent_name(value, spec=""):
     return text
 
 
-def _two_key_rows(rows, name, spec):
-    key, wanted = _independent_name(name, spec), _spec_key(spec)
-    if not key or not wanted:
-        return []
-    return matching_rows(
-        rows,
-        (wanted, lambda row: (_spec_key(row.cells.get("CP规格公差")),)),
-        (key, lambda row: (_independent_name(row.cells.get(col), spec) for col in ("CP产品特性", "CP过程特性"))),
-    )
-
-
 _DOCUMENT_REFERENCE = re.compile(r"《[^》]*》?|<<[^>]*>>")
 
 
@@ -403,7 +385,6 @@ def anchored_pictures(path, title):
 
 
 # CP:2 traceability carriers and FIFO words (批次号／炉号／序列号／流转卡等; "按批次管理" or "可追溯" alone is no carrier).
-_CARRIERS = ("批次号", "批号", "炉号", "序列号", "流水号", "条码", "条形码", "二维码", "流转卡", "随工单", "lotno", "lotnumber", "batchno", "batchnumber", "serialno", "serialnumber")
 
 
 # CP:2 stages: 出货 and 发运 are one stage; 出入库 covers warehousing and issuing.
@@ -412,13 +393,6 @@ _STAGES = (
     ("出入库", ("入库", "出库", "仓", "库存", "储存", "存储", "存放", "领用", "领料", "发料", "storage", "stock", "warehouse")),
     ("出货", ("出货", "发货", "发运", "出荷", "交付", "delivery", "shipping", "outgoing")),
 )
-
-
-_NO_DEVICE_FILLS = ("/", "n/a", "na")
-
-
-# CP:6: the control plan number label as written in the originals (776/A40 "Control Plan Number控制计划编号").
-_PLAN_NUMBER = ("控制计划编号", "控制计划号", "CP编号")
 
 
 def _stage(name):
@@ -563,9 +537,6 @@ def _text(fields):
     return {key: value[0] for key, value in fields.items()}
 
 
-_NAMES = ("CP产品特性", "CP过程特性", "CP规格公差")
-
-
 _ORDER_PROMPT = (
     "读同一工序行的取用顺序，oldest_first指当前明确要求先入库批次先领/先发，含等义描述；different_order指明确不执行此顺序或要求其他顺序。"
     "历史、假设、示例、仅列名称、时限、效率、培训内容都不等于现行要求，记mention；无顺序陈述返回空数组。须连同本行其他单元格理解，不截断否定。"
@@ -609,21 +580,6 @@ def _date(value):
         return None
 
 
-_PROJECT = ("项目", "项目编号", "项目号", "项目编号(可选)", "项目名称", "UAES项目编号", "车型项目", "Project", "Project No.", "Project Name")
-
-
-_FIELDS = (
-    ("控制计划编号", (*_PLAN_NUMBER, "CP number", "Control Plan Number")),
-    ("供应商名称", (*resources.SUPPLIER_NAME, "Supplier/Plant", "Supplier Name")),
-    ("供应商代码", (*resources.SUPPLIER_CODE, "Supplier Code")),
-    ("编制人", (*resources.PREPARER, "Prepared by", "Made by")),
-    ("版本号", (*resources.VERSION, "Rev. No.", "Rev. No", "Version")),
-    ("受控日期/创建日期/修订日期", (*resources.DATES, "Date (Orig.)", "Date (Rev.)")),
-    ("零件名称", (*resources.PART_NAME, "Part Name", "Part Name/Description")),
-    ("零件号", (*resources.PART_NUMBER, "物料编号", "零件编号", "Part No.", "Part Number")),
-)
-
-
 _HISTORY = ("变更履历", "更改履历", "修订履历", "修改履历", "版本履历", "变更记录", "更改记录", "修订记录", "修改记录", "修改历史", "变更历史", "revisionhistory", "changerecord", "changelog")
 
 
@@ -637,7 +593,7 @@ _DRAWING_FIELDS = {
     "part": ("物料编号", "零件号", "产品件号", "Part No.", "Part Number"),
     "drawing_number": ("图号", "图纸编号", "DWG No.", "Drawing Number"),
     "name": ("零件名称", "零件名", "名称", "Part Name", "Designation"),
-    "project": _PROJECT,
+    "project": resources.PROJECT_LABELS,
     "version": ("图纸版本", "版本号", "版本", "Version", "Rev."),
     "issue": ("图纸日期", "发布日期", "更改日期", "修订日期", "Drawing Date", "Issue Date", "Revision Date"),
     "drawn": ("制图日期", "绘图日期", "设计日期", "Date Drawn", "Drawn Date"),
@@ -645,7 +601,7 @@ _DRAWING_FIELDS = {
 }
 
 
-_LABEL_KEYS = frozenset(_fold(alias) for _, aliases in _FIELDS for alias in aliases) | frozenset(_fold(alias) for aliases in _DRAWING_FIELDS.values() for alias in aliases)
+_LABEL_KEYS = frozenset(_fold(alias) for _, aliases in resources.INDEPENDENT_HEADER_FIELDS for alias in aliases) | frozenset(_fold(alias) for aliases in _DRAWING_FIELDS.values() for alias in aliases)
 
 
 _TITLE_SCHEMA = {
@@ -708,18 +664,10 @@ _DRAWING_TABLE_COLUMNS = {
 }
 
 
-_NO_CPK = {"无", "/", "不要求", "无需", "否", "n/a", "na", "no", "notrequired"}
-
-
 _CP_RESOURCE = RESOURCE
 
 
 _CP_FREQUENCY = _CP_RESOURCE.columns["CP频率"]
-
-
-# CP:4 names the column headings it accepts; a near heading outside them is for manual confirmation.
-# 特殊特性分类 is the same column (product owner, 2026-11-24).
-_MARK_HEADINGS = {"特性类型", "特殊特性", "特殊特性分类", "特殊特性特性类型", "特性类型特殊特性"}
 
 
 PLAN_LAYOUT = replace(_CP_RESOURCE, columns={**_CP_RESOURCE.columns, "CP频率": _CP_FREQUENCY.model_copy(update={"aliases": (*_CP_FREQUENCY.aliases, "频次")})})
@@ -1039,25 +987,6 @@ class PlanFacts(TableRead):
                 return None, "同批次采购件质量计划中没有PGQP1表"
         return item, ""
 
-    def pairs(self, rows, name, spec):
-        """Control plan rows that carry the characteristic `name` with the tolerance `spec` in one row."""
-        key, wanted = _name_key(name), _fold(spec)
-        found = []
-        for row in rows:
-            names = [_name_key(row.cells.get(column, "")) for column in ("CP产品特性", "CP过程特性")]
-            if not key or not any(item and (key in item or item in key) for item in names):
-                continue
-            cells = [_fold(row.cells.get(column, "")) for column in _CHARACTERISTIC]
-            if wanted and any(wanted in cell for cell in cells):
-                found.append(row)
-        return found
-
-    def qualitative_pairs(self, rows, name, requirement, operation):
-        """The textual acceptance requirement is a separate key; never use name-only matches."""
-        if not _fold(requirement) or not _fold(operation) or _fold(name) == _fold(requirement):
-            return None
-        return [row for row in _two_key_rows(rows, name, requirement) if {_fold(op) for op in row.owners()} == {_fold(operation)}]
-
     def pdf_cells(self, item, document):
         """(sheet index, row, column) -> (page, cell box) of a PDF counterpart as `reading` converts it; {} when it cannot be placed."""
         cache = self.__dict__.setdefault("_pdf_cells", {})
@@ -1257,16 +1186,16 @@ class PlanFacts(TableRead):
             raise unable("未取得PGQP1产品审核要求表的可读项目行，不能据此断言没有定义试验。")
         return rows
 
-    def mark_heading(self, ctx, sheet) -> str | None:
-        """The written heading of the located 特性类型/特殊特性 column of a control plan sheet, or None when not located."""
-        section = self.section(sheet, "控制计划区").resolved
-        column = ctx.optional_column(section, "CP特殊特性")
+    @staticmethod
+    def heading_at(section, role: str) -> str | None:
+        """Written text immediately above the resolved column; preserve merged headings."""
+        column = section.columns(optional=(role,)).get(role)
         if column is None:
             return None
-        for row in range(section.header_row, max(0, section.header_row - 3), -1):
-            merged = ctx.ops.get_detailed_merge_info(sheet.ws, row, column.header_col)
-            raw = sheet.cell(merged.min_row, merged.min_col).value() if merged else sheet.cell(row, column.header_col).value()
-            value = str(raw or "").strip()
+        sheet = Sheet(section.ctx, section.resolved.ws)
+        header = section.resolved.header_row
+        for row in range(header, max(0, header - 3), -1):
+            value = str(sheet.cell(row, column.header_col).value() or "").strip()
             if value:
                 return value
         return ""
@@ -1473,52 +1402,6 @@ class PlanFacts(TableRead):
             visual=visual,
         )
 
-    def _paired_drawing(self, ctx, part, name, project):
-        """Never use the date of a different part, name, project, or an ambiguous drawing version."""
-        candidates = candidate_files(self.batch, self.target.audit_id, ("图纸", "drawing"), customer="UAES")
-        if not candidates.items:
-            self.need("图纸", part=part or None)
-            return False, "同批次未提交图纸独立文件，第3项不满足", None
-        if not all((part, name, project)):
-            return None, "控制计划未能确定项目、物料编号和零件名称，不能选择同项目同物料图纸", None
-        maybe, matched = [], []
-        for item in candidates.items:
-            path = Path(str(item.file_url))
-            try:
-                if path.suffix.lower() == ".pdf":
-                    data = self._drawing_pdf(item)
-                elif path.suffix.lower() in {".xlsx", ".xlsm", ".xls"}:
-                    data = self._drawing_spreadsheet(ctx, item)
-                else:
-                    maybe.append(original_name(item))
-                    continue
-            except GuardStop as stop:
-                if stop.decision != Decision.UNABLE:
-                    raise
-                maybe.append(original_name(item))
-                continue
-            # Material number is not the drawing number; never case-fold an identity.
-            fields = [(data["part"], part), (data["name"], name), (data["project"], project)]
-            if any(values and want not in values for values, want in fields):
-                continue
-            if any(same_unique(values, (want,), key=str) is not True for values, want in fields):
-                maybe.append(original_name(item))
-                continue
-            # Named review has priority over drawing date when there is no separate issue date.
-            baseline = data["issue"] | data["review"] or data["drawn"]
-            dates = {_date(text) for text in baseline}
-            if not dates or None in dates or any(len({_date(text) for text in data[k]}) > 1 for k in ("issue", "review")) or len(data["version"]) > 1:
-                maybe.append(original_name(item))
-                continue
-            matched.append((original_name(item), max(d for d in dates if d is not None)))
-        if len(matched) == 1 and not maybe:
-            drawing, d = matched[0]
-            return True, f"同项目、同物料号和零件名的图纸“{drawing}”的基准日期为{d}", d
-        if matched or maybe:
-            return None, "无法从同批次原件确认唯一同项目同物料图纸及其当前版审核/签发日期" + (f"（待核对：{'、'.join(maybe)}）" if maybe else ""), None
-        self.need("图纸", part=part)
-        return False, f"同批次没有同项目“{project}”、物料编号“{part}”、名称“{name}”的图纸独立文件，第3项不满足", None
-
     def drawing_inventory(self, ctx, *, columns):
         """One same-project/part independent drawing with an explicitly complete native inventory."""
         candidates = candidate_files(self.batch, self.target.audit_id, ("图纸", "drawing"), customer="UAES")
@@ -1526,7 +1409,10 @@ class PlanFacts(TableRead):
             self.need("图纸")
             return False, "同批次未提交图纸独立文件。", []
         workbook_headers = [(sheet, self.section(sheet, "控制计划区").resolved.header_row - 1) for sheet in self.plan_sheets(ctx)]
-        ids = [{v for sheet, end in workbook_headers for v, _ in self._fields(sheet, aliases, stop=end) if _fold(v) not in _PLACEHOLDERS} for aliases in (_FIELDS[-1][1], _PROJECT)]
+        ids = [
+            {v for sheet, end in workbook_headers for v, _ in self._fields(sheet, aliases, stop=end) if _fold(v) not in _PLACEHOLDERS}
+            for aliases in (dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"], resources.PROJECT_LABELS)
+        ]
         if any(len(values) != 1 for values in ids):
             raise unable("控制计划物料编号或项目未能唯一确定，不能核对图纸特性。")
         part, project = (next(iter(values)) for values in ids)
@@ -1540,7 +1426,7 @@ class PlanFacts(TableRead):
             with self.reading(item, drawing_for_materials.PDF_SPECS, tuple(sheet.canonical_name for sheet in drawing_for_materials.DOCUMENT[0])):
                 sheets = [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
                 i_part = {v for s in sheets for v, _ in self._fields(s, _DRAWING_FIELDS["part"]) if v}
-                i_project = {v for s in sheets for v, _ in self._fields(s, _PROJECT) if v}
+                i_project = {v for s in sheets for v, _ in self._fields(s, resources.PROJECT_LABELS) if v}
                 fields = [(part, i_part), (project, i_project)]
                 if any(values and expected not in values for expected, values in fields):
                     continue
@@ -1614,18 +1500,3 @@ class PlanFacts(TableRead):
                 self.cite(sheet, index, columns["cpk"])
             read.append(DrawingFeature(name, spec, cpk, f"“{sheet.title}”{cells['specification'].coordinate}"))
         return None if (not read and not declared_empty) or (read and declared_empty) else read
-
-
-def matched_rows(read: PlanFacts, rows: list[PlanRow], feature: DrawingFeature) -> list[PlanRow] | None:
-    name, spec = _independent_name(feature.name, feature.specification), _spec_key(feature.specification)
-    if not name or not spec:
-        return None
-
-    def values(row):
-        return (read.spanned(row, col) for col in ("CP产品特性", "CP过程特性", "CP规格公差"))
-
-    return matching_rows(
-        rows,
-        (spec, lambda row: (_spec_key(value) for value in values(row) if value)),
-        (name, lambda row: (_independent_name(value, feature.specification) for value in values(row) if value)),
-    )

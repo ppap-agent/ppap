@@ -136,3 +136,28 @@ def test_equality_requires_unique_keys_on_both_sides(identities, other, expected
     from audit.tools.compare import same_unique
 
     assert same_unique(identities, other, key=str.strip) is expected
+
+
+def test_same_round_part_evidence_cannot_come_from_a_different_role_or_type(form, monkeypatch):
+    signs(monkeypatch, {})
+    actual = form("真实PSW", [["供应商零件号", "AB1"]])
+    other_type = form("其他文件", [["客户零件号", "AB1"]])
+    batch = GroupContextInput(
+        by_doc_type={
+            "零件提交保证书": [AuditInput(audit_id="psw-supplier-field", file_url=str(actual))],
+            "图纸": [AuditInput(audit_id="other-type", file_url=str(other_type))],
+        }
+    )
+    result = clause_1(form("本轮试装单", rows()), batch)
+    assert result.status == "UNABLE" and "读取客户零件号" in result.suggestions
+    assert all(json.loads(source.locator)["file_version_id"] != "other-type" for source in result.evidence.sources)
+
+
+def test_one_matching_psw_cannot_hide_conflicting_same_role_in_another(form, monkeypatch):
+    signs(monkeypatch, {})
+    batch = GroupContextInput(
+        by_doc_type={"零件提交保证书": [AuditInput(audit_id=f"basis-{index}", file_url=str(form(f"PSW-{index}", [["客户零件号", identity]]))) for index, identity in enumerate(("ＡＢ１", "AB_1"))]}
+    )
+    result = clause_1(form("本轮试装单", rows()), batch)
+    assert result.status == "UNABLE" and "不能确定唯一" in result.suggestions
+    assert {"basis-0", "basis-1"} <= {json.loads(source.locator)["file_version_id"] for source in result.evidence.sources}

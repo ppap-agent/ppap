@@ -13,7 +13,7 @@ _WHOLE: dict[str, Any] = dict(header_search_max_row=WHOLE_SHEET_ROWS, header_sea
 # 574 PDF a "Ppk能力值汇总" page followed by one report page per characteristic.
 DOCUMENT = (
     (
-        SheetModel(canonical_name="能力目录", include_keywords=("目录",)),
+        SheetModel(canonical_name="能力目录", include_keywords=("目录", "目次", "contents", "table of contents"), match_mode="exact", visible_only=True),
         # Found by name (目录) or by its result/target header row (574 page 1, "Ppk能力值汇总").
         SheetModel(canonical_name="能力汇总表", include_keywords=("目录", "汇总")),
         # Report sheets are named after their characteristic ("2#电机舱直径", "14.2( 0 -0.1)") and are
@@ -90,3 +90,95 @@ PGQP1_PROCESS = (
     ),
 )
 PGQP1_PART = ("Part No/零件号:",)
+
+
+_NAME = {"特性名称", "特性项目", "工程名", "尺寸编号", "特性编号", "items/项目", "characteristic", "特性"}
+
+_PROC = {"过程特性", "processcharacteristic", "过程特性名称"}
+
+_TOL = ({"名义值", "公称值", "nominal", "spec"}, {"上公差", "plus", "uppertol."}, {"下公差", "minus", "lowertol."})
+
+_SUM_COLS = {
+    "name": _NAME,
+    "Cpk": {"结果(cpk)", "cpk结果", "cpk实测值", "结果cpk", "实测cpk"},
+    "Ppk": {"结果(ppk)", "ppk结果", "ppk实测值", "结果ppk", "实测ppk", "实测能力值"},
+    "tCpk": {"目标(cpk)", "cpk目标", "cpk目标值", "目标cpk"},
+    "tPpk": {"目标(ppk)", "ppk目标", "ppk目标值", "目标ppk", "客户要求能力值"},
+    "plan": {"反应计划", "reactionplan"},
+    "note": {"备注", "remark", "remarks"},
+}
+
+# Tables bound by content rather than a guessed worksheet name. The section and column
+# declarations are also used when an optional or duplicate header needs a strict read.
+SUMMARY_FIELDS = {key: tuple(sorted(vals)) for key, vals in _SUM_COLS.items()}
+DIRECTORY_FIELDS = {
+    "name": tuple(sorted(_NAME - {"特性"})),
+    "process": tuple(sorted(_PROC | {"过程"})),
+    "nature": ("特性类型", "检验方式", "规格类型", "判定方式"),
+    "spec": ("规格值", "公差", "规格"),
+}
+PLAN_FIELDS = {
+    "name": tuple(sorted(_NAME)),
+    "sc": ("sc/特殊特性", "特殊特性", "特殊特性标识", "特殊特性标记"),
+    "process": tuple(sorted(_PROC)),
+    "nature": ("特性类型", "检验方式", "规格类型", "判定方式"),
+}
+DRAWING_FIELDS = {
+    "name": tuple(sorted(_NAME)),
+    "nature": ("特性类型", "类型", "定性/定量"),
+    "combined": ("规格", "尺寸规格", "图纸规格", "specification"),
+    **{name: tuple(sorted(labels)) for name, labels in zip(("nom", "up", "low"), _TOL)},
+}
+DRAWING_TITLES = ("图纸全部特殊特性", "图纸特殊特性全表", "allmarkedcharacteristics")
+DRAWING_TABLE = "图纸全量特性页"
+DRAWING_SECTION = "图纸定量特性表"
+_DRAWING_COLUMNS = tuple(ColumnModel(canonical_name=f"图纸:{name}", section_name=DRAWING_SECTION, aliases=labels) for name, labels in DRAWING_FIELDS.items())
+DRAWING = (
+    (SheetModel(canonical_name=DRAWING_TABLE, include_keywords=DRAWING_TITLES, match_mode="exact", visible_only=True),),
+    (
+        SectionModel(
+            canonical_name=DRAWING_SECTION,
+            sheet_name=DRAWING_TABLE,
+            header_anchors=("图纸:name", "图纸:nature"),
+            header_hit=2,
+            row_anchors=("图纸:name", "图纸:nature"),
+            row_anchor_match="any",
+            header_compact_match=True,
+            column_band=0,
+            row_stop_on_first_blank=False,
+            row_max_blank_streak=2000,
+            header_search_max_row=2000,
+            header_search_max_col=256,
+        ),
+    ),
+    _DRAWING_COLUMNS,
+)
+
+SUMMARY_SECTION = "能力汇总明细"
+DIRECTORY_SECTION = "目录特性明细"
+PLAN_SECTION = "采购计划特性明细"
+_TABLE_SHAPES = (
+    (SUMMARY_SECTION, "能力汇总表", SUMMARY_FIELDS, ("name", "Cpk", "Ppk"), 2),
+    (DIRECTORY_SECTION, "能力目录", DIRECTORY_FIELDS, ("name",), 1),
+    (PLAN_SECTION, "PGQP1", PLAN_FIELDS, ("name", "process", "sc"), 1),
+)
+EXACT_COLUMNS = (
+    (),
+    tuple(
+        SectionModel(
+            canonical_name=section,
+            sheet_name=sheet,
+            header_anchors=tuple(f"{section}:{role}" for role in anchors),
+            row_anchors=(f"{section}:name",),
+            header_hit=hits,
+            header_compact_match=True,
+            column_band=0,
+            header_search_max_row=2000,
+            header_search_max_col=256,
+            row_stop_on_first_blank=False,
+            row_max_blank_streak=2000,
+        )
+        for section, sheet, _fields, anchors, hits in _TABLE_SHAPES
+    ),
+    tuple(ColumnModel(canonical_name=f"{section}:{role}", section_name=section, aliases=aliases) for section, _sheet, fields, _anchors, _hits in _TABLE_SHAPES for role, aliases in fields.items()),
+)

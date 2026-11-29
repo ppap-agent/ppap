@@ -16,96 +16,23 @@ from typing import Any, Literal
 from documents.excel.visual import has_region_graphics
 from documents.files.text_rows import scanned_pages
 from documents.original import Original
+from documents.pdf import PdfSpec
 from documents.table.address import ref
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS, combine
+from audit.checker_lib.uaes.resources.engineering_approval import CATEGORIES, FORMATS, LABEL_WORDS, PART_NAME, PART_NUMBER, REMARK, ROLES
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, sheet_extent
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import Finish, Verdict
 from audit.contracts import AuditInput, GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
-from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
+from audit.engine.rule_engine.contracts import RuleResource
 from audit.engine.runtime import get_runtime
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, table_view
 from audit.tools.visual import Presence, transcribe
-
-_SHEETS = ("封面", "cover", "认可报告", "偏差", "deviation", "table_", "page-", "sheet")
-
-
-COVER = (
-    (SheetModel(canonical_name="认可封面", include_keywords=_SHEETS),),
-    (
-        SectionModel(
-            canonical_name="认可区",
-            sheet_name="认可封面",
-            header_anchors=("报告内容", "带条件批准", "否决"),
-            header_hit=3,
-            header_search_max_row=WHOLE_SHEET_ROWS,
-            header_search_max_col=WHOLE_SHEET_COLS,
-            row_anchors=("报告内容",),
-            row_stop_on_first_blank=False,
-            row_max_blank_streak=WHOLE_SHEET_ROWS,
-            row_stop_markers=("审核：", "Checked by"),
-        ),
-    ),
-    (
-        ColumnModel(canonical_name="报告内容", section_name="认可区", aliases=("报告内容",)),
-        ColumnModel(canonical_name="带条件批准", section_name="认可区", aliases=("带条件批准",)),
-        ColumnModel(canonical_name="否决", section_name="认可区", aliases=("否决",)),
-    ),
-)
-
-
-DEVIATIONS = (
-    (SheetModel(canonical_name="偏差认可汇总", include_keywords=_SHEETS),),
-    (
-        SectionModel(
-            canonical_name="偏差区",
-            sheet_name="偏差认可汇总",
-            header_anchors=("偏差项", "UAES评估确认", "是否需要偏差"),
-            header_hit=3,
-            header_search_max_row=WHOLE_SHEET_ROWS,
-            header_search_max_col=WHOLE_SHEET_COLS,
-            row_anchors=("是否需要偏差",),
-            row_stop_on_first_blank=False,
-            row_max_blank_streak=WHOLE_SHEET_ROWS,
-            row_stop_markers=("供应商申请人", "Supplier Proposer"),
-        ),
-    ),
-    (
-        ColumnModel(canonical_name="偏差项", section_name="偏差区", aliases=("偏差项",)),
-        ColumnModel(canonical_name="UAES评估确认", section_name="偏差区", aliases=("UAES 评估确认", "UAES评估确认")),
-        # The clause's 是否需要偏差 is headed "是否同意\n偏差\nYes or\nNo" on the list.
-        ColumnModel(canonical_name="是否需要偏差", section_name="偏差区", aliases=("是否同意 偏差", "是否同意偏差", "是否需要偏差")),
-        ColumnModel(canonical_name="偏差备注", section_name="偏差区", aliases=("备注",)),
-    ),
-)
-
-
-PART_NUMBER = ("零件号\nPart No.",)
-
-
-PART_NAME = ("零件名称\nPart name", "零件名称\nPart Name")
-
-
-REMARK = "UAES批准的前提"
-
-
-CATEGORIES = ("尺寸", "材料", "性能", "试装")
-
-
-ROLES = ("组长", "审核", "批准")
-
-
-ROLE_NAMES = {"组长": "组长（Team Leader）", "审核": "审核（Checked by）", "批准": "批准（Approved by）"}
-
-
-LABEL_WORDS = {"日期", "date", "team", "leader", "checked", "approved", "by"}
-
 
 _DATE = re.compile(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}")
 
@@ -283,9 +210,6 @@ def dated_quotes(facts: list[RemarkFact]) -> str:
     return "；".join(active)
 
 
-FORMATS = frozenset({".xlsx", ".xlsm", ".xls", ".pdf"})
-
-
 def _section(sheet: Sheet, name: str):
     try:
         return sheet.section(name)
@@ -299,6 +223,7 @@ class ApprovalReport:
     batch: GroupContextInput
     tables: TableFacts
     opened: ExitStack
+    layouts: tuple[PdfSpec, ...]
     books: dict[str, Any] = field(default_factory=dict)
 
     def load_list(self, item: AuditInput):
@@ -309,11 +234,13 @@ class ApprovalReport:
             expected = metadata.get("source_sha256") or metadata.get("sha256")
             if expected and hashlib.sha256(doc.content).hexdigest() != expected:
                 raise FormInputError("source_changed")
-            self.tables.originals[version] = (doc, PER_PAGE)
-            book, _proof, _gap = self.opened.enter_context(table_view(doc, PER_PAGE))
-            if book is None and doc.path.suffix.lower() == ".pdf":
-                self.tables.originals[version] = (doc, STITCHED)
-                book, _proof, _gap = self.opened.enter_context(table_view(doc, STITCHED))
+            book = None
+            layouts = self.layouts if doc.path.suffix.lower() == ".pdf" else self.layouts[:1]
+            for layout in layouts:
+                self.tables.originals[version] = (doc, layout)
+                book, _proof, _gap = self.opened.enter_context(table_view(doc, layout))
+                if book is not None:
+                    break
             self.books[version] = book
         return self.books[version]
 
@@ -599,6 +526,6 @@ class ApprovalReport:
 
 
 @contextmanager
-def read_approval(doc: Original, batch: GroupContextInput) -> Iterator[tuple[ApprovalReport, Finish]]:
-    with open_tables(doc, combine(COVER, DEVIATIONS), (PER_PAGE, STITCHED)) as tables, ExitStack() as opened:
-        yield ApprovalReport(doc, batch, tables, opened), tables.finish
+def read_approval(doc: Original, batch: GroupContextInput, *, resource: RuleResource, layouts: tuple[PdfSpec, ...]) -> Iterator[tuple[ApprovalReport, Finish]]:
+    with open_tables(doc, resource, layouts) as tables, ExitStack() as opened:
+        yield ApprovalReport(doc, batch, tables, opened, layouts), tables.finish

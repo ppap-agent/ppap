@@ -14,6 +14,7 @@ import fitz
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.materials import drawing_pages
 from audit.checker_lib.uaes.resources import capability, combine, pgqp1
+from audit.checker_lib.uaes.resources.capability import _NAME, _TOL, DIRECTORY_SECTION, DRAWING, EXACT_COLUMNS
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
@@ -82,16 +83,11 @@ def _text_count(raw: Any) -> Decimal | None:
 
 
 # These are document labels, not inferred classifications of a filename or an operation.
-_NAME = {"特性名称", "特性项目", "工程名", "尺寸编号", "特性编号", "items/项目", "characteristic", "特性"}
-
 
 _PART = ("零件号码", "零件号", "Part No/零件号:", "Part number")
 
 
 _SET = ("报告组号", "报告套号", "总报告编号", "报告套件编号", "report set id", "master report number")
-
-
-_PROC = {"过程特性", "processcharacteristic", "过程特性名称"}
 
 
 def solid_fill(cell) -> str | None:
@@ -110,24 +106,11 @@ def solid_fill(cell) -> str | None:
 _QUAL = {"定性", "目视", "纯目视", "外观目视", "qualitative", "visual"}
 
 
-_TOL = ({"名义值", "公称值", "nominal", "spec"}, {"上公差", "plus", "uppertol."}, {"下公差", "minus", "lowertol."})
-
-
-_SUM_COLS = {
-    "name": _NAME,
-    "Cpk": {"结果(cpk)", "cpk结果", "cpk实测值", "结果cpk", "实测cpk"},
-    "Ppk": {"结果(ppk)", "ppk结果", "ppk实测值", "结果ppk", "实测ppk", "实测能力值"},
-    "tCpk": {"目标(cpk)", "cpk目标", "cpk目标值", "目标cpk"},
-    "tPpk": {"目标(ppk)", "ppk目标", "ppk目标值", "目标ppk", "客户要求能力值"},
-    "plan": {"反应计划", "reactionplan"},
-    "note": {"备注", "remark", "remarks"},
-}
-
-
-def header(sheet, aliases, required):
-    """A single unambiguous row of field labels; never fill fields from the next data row."""
+def header(sheet, aliases, required, *, limits=(2000, 256)):
+    """A single unambiguous row of declared field labels; never borrow labels from another row."""
+    aliases = {name: set(labels) for name, labels in aliases.items()}
     rows, cols = sheet.ws.max_row, sheet.ws.max_column
-    if rows > 2000 or cols > 256:
+    if rows > limits[0] or cols > limits[1]:
         raise unable(f"“{sheet.title}”的范围过大，不能确认已读全。")
     for cells in sheet.ws.iter_rows(max_row=rows, max_col=cols):
         labels = [(c.column, compact(c.value)) for c in cells if isinstance(c.value, str)]
@@ -137,6 +120,15 @@ def header(sheet, aliases, required):
                 raise unable(f"“{sheet.title}”第{cells[0].row}行重复列名，不能唯一定位。")
             return cells[0].row, {key: col[0] for key, col in found.items() if col}
     return None
+
+
+def declared_header(sheet: Sheet, section: str, *required: str):
+    """Project the existing resource vocabulary while retaining duplicate physical positions."""
+    resource = sheet.ctx.resource
+    spec = resource.sections[section]
+    lead = f"{section}:"
+    aliases = {name.removeprefix(lead): column.aliases for name, column in resource.columns.items() if column.section_name == section and name.startswith(lead)}
+    return header(sheet, aliases, required, limits=(spec.header_search_max_row, spec.header_search_max_col))
 
 
 def metric(value, *, target=False):
@@ -153,7 +145,7 @@ TABLE_FORMATS = frozenset({".xlsx", ".xls", ".xlsm"})
 PART_LABELS = _PART
 PLAN_LAYOUTS = pgqp1.PDF_SPECS
 REPORT_LAYOUTS = capability.PDF_SPECS
-RESOURCE = combine(capability.DOCUMENT, pgqp1.DOCUMENT, capability.PGQP1_PROCESS)
+RESOURCE = combine(capability.DOCUMENT, pgqp1.DOCUMENT, capability.PGQP1_PROCESS, DRAWING, EXACT_COLUMNS)
 MATCH_SHEETS = tuple(sheet.canonical_name for sheet in capability.DOCUMENT[0])
 
 
@@ -407,14 +399,16 @@ class ReportTableReads(TableRead):
         return single(tuple(values))
 
     def directory(self, ctx):
-        aliases = {"name": _NAME - {"特性"}, "process": _PROC | {"过程"}, "nature": {"特性类型", "检验方式", "规格类型", "判定方式"}, "spec": {"规格值", "公差", "规格"}}
+        # A printed directory title can be the only title-bearing element.
+        # Resolve both title carriers without interpreting a summary's mere column similarity as a directory.
+        title_words = {compact(title) for title in ctx.resource.sheets["能力目录"].include_keywords}
         dirs = []
         for ws in ctx.workbook.worksheets:
             if ws.sheet_state != "visible":
                 continue
 
             def is_contents(v):
-                return compact(v) in {"目录", "目次", "contents", "tableofcontents"}
+                return compact(v) in title_words
 
             if is_contents(ws.title) or any(is_contents(c.value) for row in ws.iter_rows(max_row=min(4, ws.max_row), max_col=min(ws.max_column, 20)) for c in row):
                 dirs.append(Sheet(ctx, ws))
@@ -423,7 +417,7 @@ class ReportTableReads(TableRead):
         if len(dirs) != 1:
             raise unable("单份过程能力报告有多个目录，无法唯一确定各页范围。")
         sheet = dirs[0]
-        h = header(sheet, aliases, ("name",))
+        h = declared_header(sheet, DIRECTORY_SECTION, "name")
         if not h:
             raise unable(f"目录“{sheet.title}”无可唯一定位的特性名称列。")
         start, cols = h
@@ -528,10 +522,10 @@ def counted_fields(ctx):
         yield sheet, plans
 
 
-def target_table_rows(sheet, fields, metrics):
+def target_table_rows(sheet, section, metrics):
     """Yield named rows with a nonempty recorded index target, preserving its cell."""
     for key in metrics:
-        table = header(sheet, fields, ("name", key))
+        table = declared_header(sheet, section, "name", key)
         if table:
             start, cols = table
             for r in range(start + 1, sheet.ws.max_row + 1):

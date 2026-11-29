@@ -15,12 +15,6 @@ from audit.evidence import cell_locator, read_cell
 from audit.tools.compare import compact
 from audit.tools.read import FormText, located_text
 
-AREAS = ("流转记录", "试装结论", "检验结论")
-FLOW = ("流程结束", "流程完成")
-CHOICES = (("试装结论", "通过", "未通过"), ("检验结论", "合格", "不合格"))
-FUNCTIONS = ("工艺", "质量", "项目")
-PART_LABELS = ("试装零件号", "零件号", "零件编号", "件号", "PartNo", "PartNumber")
-PSW = ("零件提交保证书", "PSW")
 SELECTED = "☑✓√✔■"
 UNSELECTED = "□☐"
 TRADITIONAL = str.maketrans({"結": "结", "書": "书", "論": "论", "檢": "检", "驗": "验", "裝": "装", "過": "过", "記": "记", "錄": "录", "轉": "转"})
@@ -41,7 +35,8 @@ def _marks(text: str, positive: str, negative: str) -> tuple[bool, bool]:
         before = after = True
 
     def marked(option: str, written: str) -> bool:
-        return bool(before and re.search(f"{marks}{option}", written) or after and re.search(f"{option}{marks}", written))
+        term = re.escape(option)
+        return bool(before and re.search(f"{marks}{term}", written) or after and re.search(f"{term}{marks}", written))
 
     return marked(positive, text.replace(negative, "\0")), marked(negative, text)
 
@@ -56,14 +51,11 @@ def folded(text: str) -> str:
 _WIDTH = str.maketrans({c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)})
 
 
-COUNTERPART_LABELS = ("客户零件号", "CustPartNumber", "Cust.PartNumber", "Customer Part Number")
-
-
 def part_key(value: str) -> str:
     return re.sub(r"[\s\-‐‑]+", "", value.translate(_WIDTH))
 
 
-def part_numbers(doc: Original, aliases: tuple[str, ...], reads: OriginalReads) -> set[str]:
+def labelled_identifiers(doc: Original, aliases: tuple[str, ...], reads: OriginalReads) -> set[str]:
     """An inline labelled value or the cell directly right of its (possibly merged) label."""
     accepted = {compact(label).rstrip(".") for label in aliases}
     values: set[str] = set()
@@ -114,12 +106,12 @@ def part_numbers(doc: Original, aliases: tuple[str, ...], reads: OriginalReads) 
     return values
 
 
-def _role(label: str, roles: tuple[str, ...]) -> str | None:
+def _role(label: str, roles: tuple[str, ...], *, party_prefix: str) -> str | None:
     # The supplier's signature must not stand in for a customer engineer.
     word = re.split("[:：]", label)[0]
-    word = re.sub(r"^uaes", "", folded(word))
+    word = folded(word).removeprefix(party_prefix)
     for name in roles:
-        if re.fullmatch(name + r"(?:工程师(?:签字|签名|确认|会签)?|签字|签名|确认|会签)", word):
+        if re.fullmatch(re.escape(name) + r"(?:工程师(?:签字|签名|确认|会签)?|签字|签名|确认|会签)", word):
             return name
     return None
 
@@ -128,11 +120,25 @@ class FormMarks:
     """Facts found in the labelled areas. Keep concurrent and repeated choices distinguishable."""
 
     def __init__(
-        self, text: FormText, reads: OriginalReads, *, sections: tuple[str, ...], states: tuple[str, ...], state_section: str, choices: tuple[tuple[str, str, str], ...], roles: tuple[str, ...]
+        self,
+        text: FormText,
+        reads: OriginalReads,
+        *,
+        sections: tuple[str, ...],
+        states: tuple[str, ...],
+        state_section: str,
+        choices: tuple[tuple[str, str, str], ...],
+        roles: tuple[str, ...],
+        party_prefix: str,
+        party_headings: tuple[str, ...],
+        other_party_headings: tuple[str, ...],
     ):
         self.sections, self.states, self.state_section = sections, states, state_section
         self.choices = {label: (positive, negative) for label, positive, negative in choices}
         self.role_names = roles
+        self.party_prefix = party_prefix
+        self.party_headings = frozenset(party_headings)
+        self.other_party_headings = frozenset(other_party_headings)
         terms = "|".join(re.escape(word) for pair in self.choices.values() for word in pair)
         self.option_row = re.compile(rf"(?:{terms}|[{SELECTED}{UNSELECTED}/、,;()])+")
         self.text = text
@@ -173,12 +179,12 @@ class FormMarks:
                             self.flow.add(state)
                             self.reads.record(loc, value)
                 # A standalone party heading sets the signer side for the following columns.
-                if value_key in {"供应商", "供应商侧", "供应商签字", "供应商会签"}:
+                if value_key in self.other_party_headings:
                     side = "supplier"
-                elif value_key in {"uaes", "uaes侧", "uaes签字", "uaes会签", "客户签字"}:
+                elif value_key in self.party_headings:
                     side = "customer"
-                role = _role(value, self.role_names)
-                if role and (side != "supplier" or value_key.startswith("uaes")):
+                role = _role(value, self.role_names, party_prefix=self.party_prefix)
+                if role and (side != "supplier" or value_key.startswith(self.party_prefix)):
                     self.roles.add(role)
                     self.reads.record(loc, value)
             if choice:

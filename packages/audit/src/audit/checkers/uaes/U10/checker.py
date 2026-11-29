@@ -1,14 +1,17 @@
 """Combine a required visual mark with exact agreement of fields in related originals."""
 
+from dataclasses import replace
 from typing import Literal
 
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.material_spec import DRAWING, ISIR, exact, material_records
 from audit.checker_lib.uaes.visual import controlled_stamp
-from audit.clauses import Verdict, clause, na, ng, ok, required_status, unable
+from audit.clauses import Verdict, clause, na, ok, unable
 from audit.contracts import AuditInput, GroupContextInput
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files
+from audit.tools.compare import same_unique
 from audit.tools.records import single
+from audit.tools.rules import require, rule_all
 from documents.original import Original
 
 
@@ -24,7 +27,8 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
 
     def finish(grade: Verdict) -> Verdict:
         reason = f"材料规范受控章：{stamp.reason.rstrip('。')}；牌号：{grade.reason.rstrip('。')}。"
-        return Verdict(required_status(stamp, grade), reason, reads.evidence, scope=reads.scope, priority="P1")
+        whole = rule_all(Verdict(stamp.status, stamp.reason, None), Verdict(grade.status, grade.reason, None))
+        return replace(whole, reason=reason, evidence=reads.evidence, scope=reads.scope, priority="P1")
 
     if not any(counterparts.values()):
         if unavailable:
@@ -46,11 +50,23 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
                 failures.append(observed)
                 continue  # An unopenable peer cannot hide a provable disagreement in another peer.
             record = single(observed.pairs)
-            if record is not None and expected != record:
-                ref_grade, ref_standard = record
-                failures.append(ng(f"材料规范牌号“{grade}”、执行标准“{standard}”，与{source}牌号“{ref_grade}”、执行标准“{ref_standard}”不一致", None))
-            elif record is not None or (not observed.pairs and (raw := single(observed.combined)) is not None and exact(raw) == f"{grade} {standard}"):
+            paired = same_unique((expected,), observed.pairs, key=lambda pair: pair)
+            if paired is None and not observed.pairs and (raw := single(observed.combined)) is not None:
+                # Clause permits the native combined label only as a witness
+                # to the same exact grade + standard, not as a mismatch shortcut.
+                paired = True if exact(raw) == f"{grade} {standard}" else None
+            if paired is True:
                 matched.append(source)
+            elif paired is False and record is not None:
+                ref_grade, ref_standard = record
+                failures.append(
+                    require(
+                        paired,
+                        passed=f"{source}牌号与执行标准一致",
+                        failed=f"材料规范牌号“{grade}”、执行标准“{standard}”，与{source}牌号“{ref_grade}”、执行标准“{ref_standard}”不一致",
+                        unknown=f"{source}牌号和执行标准未能唯一核实",
+                    )
+                )
             else:
                 unread.append(source)
     if unavailable:
@@ -58,5 +74,5 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
     if unread:
         failures.append(unable(f"材料规范牌号“{grade}”、执行标准“{standard}”；{'、'.join(unread)}未定位到可唯一对照的牌号与标准字段，不能按全文包含判相同", None))
     if failures:
-        return finish(Verdict(required_status(*failures), "；".join(item.reason.rstrip("。") for item in failures), None))
+        return finish(rule_all(*(Verdict(item.status, item.reason, None) for item in failures)))
     return finish(ok(f"材料规范牌号“{grade}”、执行标准“{standard}”与{'、'.join(matched)}的材料字段一致", None))

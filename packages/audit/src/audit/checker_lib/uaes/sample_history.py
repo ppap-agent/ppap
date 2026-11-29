@@ -18,43 +18,14 @@ from documents.files.text_rows import scanned_pages
 from documents.original import Original
 
 from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED, combine
+from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED
+from audit.checker_lib.uaes.resources.sample_history import RESOURCE
 from audit.checker_lib.uaes.tables import HOLLOW, cell_text, cited_cell, filled_cells, sheet_extent
 from audit.clauses import UnreadableOriginal, Verdict, unable
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.rule_engine import RuleContext, Sheet
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, table_view, worksheets
-
-# SSH:1: the five fields of the 工程更改一览表 and the spellings taken as the same field ("含义相近的，按满足要求处理";
-# the clause names "变更说明""更改日期""修订记录" as such spellings, and 日期/变更时间/变更日期 for 时间).
-FIELDS = {
-    "项目": ("项目",),
-    "零件号": ("零件号", "件号", "零件编号", "物料号", "物料编号", "partno", "partnumber"),
-    "变更内容简述": ("变更内容", "更改内容", "变更说明", "更改说明", "变更描述", "更改描述", "修订记录", "修订内容"),
-    "变更原因": ("变更原因", "更改原因", "修改原因", "修订原因"),
-    "时间": ("时间", "日期"),
-}
-
-
-# Column names the clause hands to a person when a field is not found ("变更履历""其他""备注" and the like).
-UNSURE = ("履历", "其他", "其它", "备注")
-
-
-# SSH:2: the five dimensions and the column names the clause maps to each.
-DIMENSIONS = {
-    "批次": ("批次", "样件编号", "试制批号"),
-    "数量": ("数量", "送样件数"),
-    "送样日期": ("日期", "时间", "送样日"),
-    "交付目的": ("变更内容", "设变说明", "目的"),
-    "工程设变状态": ("设变状态", "更改状态"),
-}
-
-
-SAMPLE_TABLE = ("样品提交履历", "送样履历")
-
-
-HISTORY_TITLE = "工程更改一览表"
 
 
 def _hits(text: str, words: tuple[str, ...]) -> bool:
@@ -135,12 +106,19 @@ class HistoryTables:
             verdict = unable(f"{verdict.reason}；{self.limitation}", evidence)
         return replace(verdict, scope=self.scope, priority="P1")
 
-    def titled(self, words: tuple[str, ...]) -> bool:
+    def titled(self, carrier: str) -> bool:
+        words = self.scope.resource.sheets[carrier].include_keywords
         return any(_hits(compact(sheet.title), words) or any(_hits(compact(cell_text(cell)), words) for cell in filled_cells(sheet)) for sheet in self.sheets)
 
-    def header(self, names: dict[str, tuple[str, ...]], titled: tuple[str, ...]) -> HistoryHeader | None:
-        """The header row, under a title of `titled` (in the sheet name or a cell above), naming most of `names`:
-        (sheet, row, name -> [(column, written header)])."""
+    def header(self, role: str, carrier: str) -> HistoryHeader | None:
+        """Read all declared-role positions in the best header under the requested printed title.
+
+        Unlike the first-hit section resolver, this retains multiple written positions for a
+        role and can expose partial headers to callers without assuming a different title.
+        """
+        spec = self.scope.resource.sections[role]
+        names = {name: self.scope.resource.columns[name].aliases for name in spec.header_anchors}
+        titled = self.scope.resource.sheets[carrier].include_keywords
         best = None
         for sheet in self.sheets:
             cells = [(cell.row_index, cell.col_index, cell_text(cell)) for cell in filled_cells(sheet)]
@@ -249,7 +227,7 @@ def read_history(doc: Original) -> Iterator[HistoryTables | Verdict]:
         except (FormInputError, OSError, RuntimeError, ValueError) as exc:
             carrier = "PDF" if suffix == ".pdf" else "Excel"
             raise UnreadableOriginal(f"无法读取{carrier}原件，未取得审核结论。", None) from exc
-        scope = RuleContext(None, book, combine(), str(doc.path), file_version_id=doc.file_version_id)
+        scope = RuleContext(None, book, RESOURCE, str(doc.path), file_version_id=doc.file_version_id)
         if book is not None:
             scope.bind_workbook(book, doc.file_version_id)
         history = HistoryTables(doc, scope, worksheets(scope) if book is not None else [], evidence, limitation)

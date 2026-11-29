@@ -3,17 +3,23 @@
 import re
 from contextlib import nullcontext
 from datetime import date
+from functools import partial
 
-from audit.checker_lib.uaes.engineering_approval import FORMATS, ROLE_NAMES, ApprovalReport, current_assertions, dated_quotes, deadlines, read_approval
+from audit.checker_lib.uaes.engineering_approval import ApprovalReport, current_assertions, dated_quotes, deadlines, read_approval
+from audit.checker_lib.uaes.resources import combine
+from audit.checker_lib.uaes.resources.engineering_approval import COVER, DEVIATIONS, FORMATS, PDF_SPECS, ROLE_NAMES
 from audit.clauses import Verdict, clause, ng, ok, unable
 from audit.contracts import SupplyNeed
 from audit.engine.rule_engine import GuardStop
 from audit.tools.batch import version_of
-from audit.tools.compare import any_of
+from audit.tools.compare import all_of, any_of
+from audit.tools.rules import require
 from audit.tools.visual import is_present
 
+READ = partial(read_approval, resource=combine(COVER, DEVIATIONS), layouts=PDF_SPECS)
 
-@clause("CEA:1", title="否决前置与完全认可或偏差认可两路判定", formats=FORMATS, read=read_approval)
+
+@clause("CEA:1", title="否决前置与完全认可或偏差认可两路判定", formats=FORMATS, read=READ)
 def clause_1(report: ApprovalReport) -> Verdict:
     sheet, section = report.cover()
     marks, failure = report.read_marks(sheet, section)
@@ -39,14 +45,20 @@ def clause_1(report: ApprovalReport) -> Verdict:
         route = basis + "按完全认可路径判定；"
         na = "偏差认可汇总清单、整改期限、临时偏差有效期、两处期限一致性四项在完全认可路径下无判定对象，记不适用（仅作提醒）。"
         signed = report.signed_dates()
-        missing = [ROLE_NAMES[role] for role, (name, day) in signed.items() if not name or day is None]
-        if missing:
+        complete = all_of(bool(name) and day is not None for name, day in signed.values())
+        if complete is None:
+            return unable("封面完全认可；尚未核实组长、审核、批准的签名与日期，需人工复核。", None)
+        if not complete:
+            missing = [ROLE_NAMES[role] for role, (name, day) in signed.items() if not name or day is None]
             return ng(route + "封面完全认可，但" + "、".join(missing) + "缺少签名或日期。" + na, None)
         signature_summary = "，".join(f"{role}{name} {day}" for role, (name, day) in signed.items())
-        days = [day for _name, day in signed.values()]
-        if days != sorted(days):  # type: ignore[type-var]
-            return ng(route + "封面完全认可，但签字日期不满足组长≤审核≤批准：" + signature_summary + "。" + na, None)
-        return ok(route + "封面完全认可，" + signature_summary + "，签名及日期齐全且组长≤审核≤批准。" + na, None)
+        days = [day for _name, day in signed.values() if day is not None]
+        return require(
+            days == sorted(days),
+            passed=route + "封面完全认可，" + signature_summary + "，签名及日期齐全且组长≤审核≤批准。" + na,
+            failed=route + "封面完全认可，但签字日期不满足组长≤审核≤批准：" + signature_summary + "。" + na,
+            unknown="封面完全认可；尚未核实三方签署日期次序，需人工复核。",
+        )
 
     route = basis + "按偏差／条件认可路径判定；"
     remarks = dated_quotes(facts) if facts else remarks

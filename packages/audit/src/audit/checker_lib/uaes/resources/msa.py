@@ -6,6 +6,17 @@ from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetM
 
 from . import PER_PAGE, PICTURES, STITCHED, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
 
+# Plan headings: the clause's own words plus the spellings read from UAES plans.
+PLAN_COLUMNS = {
+    "序号": ("序号", "no", "no.", "itemno", "item"),
+    "零件号": ("零件号", "零件编号", "partno", "partnumber", "适用范围", "项目名", "机种名", "机种", "产品名称", "零件名称"),
+    "特性名称": ("测量项目", "测量参数", "测量特性", "特性名称"),
+    "量具名称": ("量具名称", "测量工具名称", "测量设备名称", "工具名称", "设备名称", "gaugename", "gagename"),
+    "量具编号": ("量具编号", "工具编号", "测量设备编号", "设备编号", "设备代码", "量具代码", "gaugeno", "gageno"),
+    "计划分析类型": ("计划分析类型", "分析类型", "分析方法", "研究类型", "msa类型", "分析项目"),
+}
+
+
 # Measurement system analysis: the plan, GR&R analysis reports and Kappa (attribute) studies.
 DOCUMENT = (
     (
@@ -45,9 +56,7 @@ DOCUMENT = (
         ),
     ),
     (
-        ColumnModel(canonical_name="序号", section_name="MSA计划区", aliases=("序号", "NO", "No.")),
-        ColumnModel(canonical_name="量具名称", section_name="MSA计划区", aliases=("测量工具名称", "量具名称", "测量设备名称")),
-        ColumnModel(canonical_name="量具编号", section_name="MSA计划区", aliases=("工具编号", "量具编号", "测量设备编号")),
+        *(ColumnModel(canonical_name=field, section_name="MSA计划区", aliases=aliases) for field, aliases in PLAN_COLUMNS.items()),
         ColumnModel(canonical_name="计划日期", section_name="MSA计划区", aliases=("计划开始日期", "计划完成日期", "计划日期")),
         ColumnModel(canonical_name="A-1", section_name="Kappa试验区", aliases=("A-1",)),
         ColumnModel(canonical_name="B-1", section_name="Kappa试验区", aliases=("B-1",)),

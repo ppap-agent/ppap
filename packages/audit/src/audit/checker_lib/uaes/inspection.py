@@ -16,72 +16,18 @@ from typing import Any
 from documents.excel.pictures import xls_pictures, xlsx_pictures
 from documents.files.text_rows import scanned_pages
 from documents.original import Original
+from documents.pdf import PdfSpec
 
-from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS, combine
+from audit.checker_lib.uaes.resources.inspection import CUSTOMER_MARKERS, OK_VALUES, REJECT_VALUES, SIGNATURE_MARKERS
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, cell_text, filled_cells, open_tables, required_section, sheet_extent
 from audit.clauses import Finish
 from audit.contracts import GroupContextInput
 from audit.engine.rule_engine import Decision, Sheet, Table
 from audit.engine.rule_engine.context import unable
-from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
+from audit.engine.rule_engine.contracts import RuleResource
 from audit.tools.batch import version_of
 from audit.tools.compare import Interval, compact
 from audit.tools.visual import transcribe
-
-REPORTS = {"尺寸报告": "dimension", "材料报告": "material", "功能报告": "function", "可靠性报告": "reliability"}
-
-
-SIGNATURE_MARKERS = ("Supplier responsible signature", "供应商负责人")
-
-
-CUSTOMER_MARKERS = ("Customer", "客户负责人")
-
-
-# IR:2: the whole-table marks that exempt the function and reliability reports.
-EXEMPT_REPORTS = ("功能报告", "可靠性报告")
-
-
-EXEMPT_MARKS = ("无此项要求", "不适用", "N/A", "无", "见总成级试验")
-
-
-APPROVAL_KINDS = ("E11", "顾客工程批准")
-
-
-APPROVAL_NAMES = ("顾客工程批准", "工程批准", "偏差", "OTS", "认可")
-
-
-BUBBLE = ("气泡图", "气泡", "bubble")
-
-
-def _report(title: str, english: str):
-    sheet = SheetModel(canonical_name=title, include_keywords=(title, english))
-    section = SectionModel(
-        canonical_name=f"{title}区",
-        sheet_name=title,
-        header_anchors=(f"{title}序号", f"{title}要求", f"{title}评价"),
-        header_hit=2,
-        header_search_max_row=WHOLE_SHEET_ROWS,
-        header_search_max_col=WHOLE_SHEET_COLS,
-        row_anchors=(f"{title}序号",),
-        row_stop_on_first_blank=False,
-        row_max_blank_streak=WHOLE_SHEET_ROWS,
-        row_stop_markers=SIGNATURE_MARKERS,
-    )
-    columns = (
-        ColumnModel(canonical_name=f"{title}序号", section_name=section.canonical_name, aliases=("No.",)),
-        ColumnModel(canonical_name=f"{title}要求", section_name=section.canonical_name, aliases=("Requirements/要求",)),
-        ColumnModel(canonical_name=f"{title}供应商实测值", section_name=section.canonical_name, aliases=("Actual-Value Supplier/供应商实测值",)),
-        ColumnModel(canonical_name=f"{title}评价", section_name=section.canonical_name, aliases=("Evaluation",)),
-    )
-    return sheet, section, columns
-
-
-_PARTS = [_report(title, english) for title, english in REPORTS.items()]
-
-
-INSPECTION = (tuple(part[0] for part in _PARTS), tuple(part[1] for part in _PARTS), tuple(column for part in _PARTS for column in part[2]))
-
 
 _NUMBER = r"[-+]?\d+(?:\.\d+)?"
 
@@ -89,16 +35,7 @@ _NUMBER = r"[-+]?\d+(?:\.\d+)?"
 _GEOMETRIC = ("◎", "⊥", "○", "⌖", "∥", "//", "⌒", "⌓", "↗", "⏥", "⌯", "▱")
 
 
-_MARKS = {"√", "✓", "✔", "☑", "×", "x", "■", "●"}
-
-
-_PASSED = {"ok"}
-
-
-_REJECTED = {"notok", "nok", "ng"}
-
-
-def _text(value: Any) -> str:
+def numeric_text(value: Any) -> str:
     text = unicodedata.normalize("NFKC", "" if value is None else str(value))
     return text.replace("〈", "<").replace("〉", ">").replace("≦", "≤").replace("≧", "≥")
 
@@ -107,7 +44,7 @@ def limits(requirement: Any) -> Interval | None:
     """The range a requirement as written on the report allows; None when it states no readable range."""
     if isinstance(requirement, (int, float)):
         return None
-    text = _text(requirement).strip()
+    text = numeric_text(requirement).strip()
     match = re.search(rf"[(]\s*({_NUMBER})\s*[-~～]\s*({_NUMBER})\s*[)]", text)
     if match and not re.search(r"[±]", text):
         return Interval(float(match.group(1)), float(match.group(2)))
@@ -150,7 +87,7 @@ def bare(requirement: Any) -> bool:
     """A nominal written without any tolerance ("49.2", "40°", "6"): the report states no interval for it."""
     if isinstance(requirement, (int, float)):
         return True
-    return bool(re.fullmatch(rf"[ΦφØøR]?\s*{_NUMBER}\s*°?", _text(requirement).strip()))
+    return bool(re.fullmatch(rf"[ΦφØøR]?\s*{_NUMBER}\s*°?", numeric_text(requirement).strip()))
 
 
 def reading(value: Any, number_format: str, percent: bool) -> tuple[float, float] | None:
@@ -159,7 +96,7 @@ def reading(value: Any, number_format: str, percent: bool) -> tuple[float, float
     if isinstance(value, (int, float)):
         number = float(value) * (100 if percent and "%" in number_format else 1)
         return number, number
-    text = _text(value).strip().rstrip("%").strip()
+    text = numeric_text(value).strip().rstrip("%").strip()
     if re.fullmatch(_NUMBER, text):
         return float(text), float(text)
     match = re.fullmatch(rf"(≤|<=|<)\s*({_NUMBER})", text)
@@ -203,13 +140,10 @@ PICTURE_PROMPT = (
 )
 
 
-FORMATS = frozenset({".xlsx", ".xlsm", ".xls", ".pdf"})
-
-
 @contextmanager
-def read_inspection(doc: Original, batch: GroupContextInput) -> Iterator[tuple[InspectionReports, Finish]]:
-    with open_tables(doc, combine(INSPECTION), (STITCHED, PER_PAGE), tuple(REPORTS)) as tables:
-        yield InspectionReports(doc, batch, tables), tables.finish
+def read_inspection(doc: Original, batch: GroupContextInput, *, resource: RuleResource, layouts: tuple[PdfSpec, ...], reports: dict[str, str]) -> Iterator[tuple[InspectionReports, Finish]]:
+    with open_tables(doc, resource, layouts, tuple(reports)) as tables:
+        yield InspectionReports(doc, batch, tables, reports), tables.finish
 
 
 @dataclass
@@ -219,6 +153,7 @@ class InspectionReports:
     doc: Original
     batch: GroupContextInput
     tables: TableFacts
+    report_titles: dict[str, str]
     sheet_pictures: dict = field(default_factory=dict)
     picture_facts: dict = field(default_factory=dict)
 
@@ -257,11 +192,11 @@ class InspectionReports:
         found = []
         for sheet in Table(ctx).find_sheets(title, on_missing=Decision.IGNORE):
             # The four forms share the same columns. Their headers alone cannot identify a report.
-            kinds = {name for name, english in REPORTS.items() if compact(name) in compact(sheet.title) or english in compact(sheet.title)}
+            kinds = {name for name, english in self.report_titles.items() if compact(name) in compact(sheet.title) or english in compact(sheet.title)}
             if not kinds:
                 for cell in filled_cells(sheet, row_max=10):
                     value = compact(cell_text(cell))
-                    for name, english in REPORTS.items():
+                    for name, english in self.report_titles.items():
                         if value in {compact(name), english, english + "report", name + english, english + name, name + english + "report", english + "report" + name}:
                             kinds.add(name)
                             self.tables.cite(sheet, cell.row_index, cell.col_index)
@@ -280,9 +215,9 @@ class InspectionReports:
             if merged and merged.max_col > merged.min_col:
                 for column in range(merged.min_col, merged.max_col + 1):
                     label = compact(sheet.cell(merged.max_row + 1, column).value()).rstrip(".")
-                    if label in _PASSED:
+                    if label in OK_VALUES:
                         ok_column = column
-                    elif label in _REJECTED:
+                    elif label in REJECT_VALUES:
                         nok_column = column
                 if ok_column is None or nok_column is None:
                     raise unable(f"“{sheet.title}”Evaluation下未能定位OK与NOT OK两栏，检查程序未能读取，需人工复核。")
@@ -322,43 +257,19 @@ class InspectionReports:
                     return written
         return None
 
-    def verdict(self, report: Report, row: int) -> bool | None:
+    @staticmethod
+    def evaluation_marks(report: Report, row: int) -> tuple[str, str | None]:
         assert report.ok_column is not None
-        chosen = compact(report.sheet.cell(row, report.ok_column).value()).rstrip(".")
-        if report.nok_column is None:
-            return True if chosen in _PASSED else False if chosen in _REJECTED else None
-        rejected = compact(report.sheet.cell(row, report.nok_column).value()).rstrip(".")
-        if rejected in _REJECTED or rejected in _MARKS:
-            return False
-        if rejected:
-            return None
-        return True if chosen in _PASSED or chosen in _MARKS else None
+        selected = compact(report.sheet.cell(row, report.ok_column).value()).rstrip(".")
+        rejected = None if report.nok_column is None else compact(report.sheet.cell(row, report.nok_column).value()).rstrip(".")
+        return selected, rejected
 
-    def ranges(self, report: Report, row: Any) -> tuple[list[tuple[str, int]], list[Place], list[float]]:
-        """(readings outside the requirement's range, readings or requirement that could not be read, readings inside)."""
-        requirement = row.value(f"{report.title}要求")
-        where = f"“{report.sheet.title}”第{row.row_index}行"
-        asked = row.columns[f"{report.title}要求"].header_col
-        range_ = limits(requirement)
-        if range_ is None:
-            return [], [] if bare(requirement) or not re.search(r"\d", _text(requirement)) else [Place.of(f"{where}要求“{requirement}”的范围未能读取", report.sheet, row.row_index, asked)], []
-        percent = "%" in _text(requirement)
-        outside, unknown, values = [], [], []
+    @staticmethod
+    def measurement_cells(report: Report, row: int) -> Iterator[tuple[int, Any, str]]:
         for column in report.band:
-            cell = report.sheet.cell(row.row_index, column)
-            if not cell.has_data():
-                continue
-            interval = reading(cell.value(), cell.number_format(), percent)
-            if interval is None:
-                unknown.append(Place.of(f"{where}实测值“{cell.value()}”未能读取为数值", report.sheet, row.row_index, column))
-                continue
-            held = range_.holds(*interval)
-            if held is False:
-                outside.append((str(cell.value()), column))
-            elif held is None:
-                unknown.append(Place.of(f"{where}实测值“{cell.value()}”尚不能确定是否在要求“{requirement}”内", report.sheet, row.row_index, column))
-            values.append(interval[1])
-        return outside, unknown, values
+            cell = report.sheet.cell(row, column)
+            if cell.has_data():
+                yield column, cell.value(), cell.number_format()
 
     def signature_area(self, report: Report) -> tuple[int, int, int, int] | None:
         """(first row, first column, last row, last column) of a report's 供应商负责人 area: its label rows, from the
@@ -400,7 +311,7 @@ class InspectionReports:
         names: set[str] = set()
         if ctx.workbook is None:
             raise unable("原件未能读出表格，无法核实物料编号与名称。")
-        for title in REPORTS:
+        for title in self.report_titles:
             for sheet in Table(ctx).find_sheets(title, on_missing=Decision.IGNORE):
                 for cell in filled_cells(sheet, row_max=6):
                     match = re.match(r"\s*(.+?)\s*[:：]\s*(.+)", cell_text(cell), re.S)
