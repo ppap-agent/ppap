@@ -33,6 +33,7 @@ class CertificateDeadline:
     reason: str = ""
     questions: tuple[FactQuestion, ...] = ()
     evaluation: BooleanFactEvaluation | None = None
+    field_observed: bool = False
 
     @property
     def priority(self) -> str:
@@ -57,7 +58,7 @@ def _word_deadline(doc: Original, aliases: tuple[str, ...]) -> CertificateDeadli
     evidence = original_evidence("docx", sources)
     deadline = normalize_excel_date(value)
     if deadline is None:
-        return CertificateDeadline(None, evidence, reason="认可证书的截止日期未能可靠识别，需人工复核。")
+        return CertificateDeadline(None, evidence, reason="认可证书的截止日期未能可靠识别，需人工复核。", field_observed=True)
     return CertificateDeadline(deadline, evidence)
 
 
@@ -100,4 +101,4 @@ def read_deadline(doc: Original, *, aliases: tuple[str, ...], layout: PdfSpec, b
     else:
         detail = f"（读到“{'、'.join(map(str, values))}”）" if values else ""
         reason = f"认可证书的截止日期未能可靠识别{detail}，需人工复核。"
-    return CertificateDeadline(None, evidence, scope, reason=reason)
+    return CertificateDeadline(None, evidence, scope, reason=reason, field_observed=bool(values))

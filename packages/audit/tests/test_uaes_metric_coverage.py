@@ -152,3 +152,78 @@ def test_study_pairing_does_not_choose_one_passing_candidate(tmp_path, conflict)
     drawing = source(tmp_path / "drawing.xlsx", {"图纸全部特殊特性": features})
     result = complete_key_agreement(path, audit_batch(图纸=drawing))
     assert result.status == "UNABLE"
+
+
+@pytest.mark.parametrize("incomplete_source", ["图纸", "研究页"])
+@pytest.mark.parametrize("unread", [None, "#VALUE!"])
+@pytest.mark.parametrize(("drawing_nominal", "status"), [(12, "NG"), (11, "UNABLE")])
+def test_independent_spec_mismatch_survives_unread_lower_tolerance(tmp_path, incomplete_source, unread, drawing_nominal, status):
+    study_rows = report()
+    if incomplete_source == "研究页":
+        study_rows[1] = ["上公差", 0.1]
+        if unread is not None:
+            study_rows.append(["下公差", unread])
+    path = source(tmp_path / "report.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]], "研究页": study_rows})
+    drawing_tolerance = unread if incomplete_source == "图纸" else -0.1
+    drawing = source(
+        tmp_path / "drawing.xlsx",
+        {"图纸全部特殊特性": [["零件号", "AB-9"], ["特性名称", "特性类型", "名义值", "上公差", "下公差"], ["阀芯外径", "定量", drawing_nominal, 0.1, drawing_tolerance]]},
+    )
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == status
+    assert "下公差" in result.suggestions
+    if status == "NG":
+        assert "名义值不一致" in result.suggestions
+        cited = {(json.loads(item.locator).get("file_version_id"), json.loads(item.locator).get("cell"), item.excerpt) for item in result.evidence.sources}
+        assert (path.name, "B1", "11") in cited
+        assert (drawing.stem, "C3", "12") in cited
+
+
+@pytest.mark.parametrize(("second_header", "message"), [(["特性名称", "类型", "名义值", "公称值"], "列名重复"), (["类型", "特性名称", "名义值", "上公差"], "表头列位置有冲突")])
+def test_conflicting_physical_spec_headers_cannot_choose_a_passing_position(tmp_path, second_header, message):
+    path = source(tmp_path / "report.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]], "研究页": report()})
+    drawing = source(
+        tmp_path / "drawing.xlsx",
+        {
+            "图纸全部特殊特性": [
+                ["零件号", "AB-9"],
+                ["特性名称", "特性类型", "名义值", "上公差"],
+                ["阀芯外径", "定量", 12, 0.1],
+                second_header,
+                ["阀芯外径", "定量", 11, 0.1],
+            ]
+        },
+    )
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == "UNABLE"
+    assert message in result.suggestions
+
+
+def test_repeated_same_spec_header_does_not_create_another_layout(tmp_path):
+    path = source(tmp_path / "report.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]], "研究页": report()})
+    heading = ["特性名称", "特性类型", "名义值", "上公差", "下公差"]
+    drawing = source(tmp_path / "drawing.xlsx", {"图纸全部特殊特性": [["零件号", "AB-9"], heading, heading, ["阀芯外径", "定量", 11, 0.1, -0.1]]})
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == "PASS"
+
+
+@pytest.mark.parametrize("ambiguous_source", ["图纸", "研究页"])
+@pytest.mark.parametrize(("drawing_nominal", "status"), [(12, "NG"), (11, "UNABLE")])
+def test_conflict_in_one_spec_field_does_not_hide_other_observed_fields(tmp_path, ambiguous_source, drawing_nominal, status):
+    study_rows = report()
+    drawing_rows = [
+        ["零件号", "AB-9"],
+        ["特性名称", "特性类型", "名义值", "上公差", "下公差", "尺寸规格"],
+        ["阀芯外径", "定量", drawing_nominal, 0.1, -0.1],
+    ]
+    if ambiguous_source == "研究页":
+        study_rows.append(["下公差", -0.2])
+    else:
+        drawing_rows[-1].append(f"{drawing_nominal}+0.1/-0.2")
+    path = source(tmp_path / "report.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]], "研究页": study_rows})
+    drawing = source(tmp_path / "drawing.xlsx", {"图纸全部特殊特性": drawing_rows})
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == status
+    assert "下公差" in result.suggestions
+    if status == "NG":
+        assert "名义值不一致" in result.suggestions

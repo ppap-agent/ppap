@@ -1217,7 +1217,7 @@ class PlanFacts(TableRead):
             mine = self.part_number(ctx)
         except GuardStop as stop:
             if stop.decision == Decision.UNABLE and missing:
-                return {}, missing, notes
+                return {}, missing, notes, []
             raise
         found, unknown = {}, []
         for kind, (label, layout) in kinds.items():
@@ -1229,7 +1229,7 @@ class PlanFacts(TableRead):
             except GuardStop as stop:
                 if stop.decision != Decision.UNABLE:
                     raise
-                unknown.append(stop)
+                unknown.append(stop.message.removesuffix("，需人工复核。").rstrip("。"))
                 continue
             finally:
                 if kind not in required:
@@ -1247,9 +1247,7 @@ class PlanFacts(TableRead):
                         notes.append(f"同批次{label}中没有{heading}表，{heading}部分不在本条比对范围")
                         continue
             found[kind] = item
-        if unknown and not missing:
-            raise unknown[0]
-        return found, missing, notes
+        return found, missing, notes, unknown
 
     def _resource_graphic(self, sheet, row, col):
         path = str(self.doc.path)

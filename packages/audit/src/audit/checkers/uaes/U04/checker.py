@@ -130,6 +130,7 @@ def clause_2(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
     sheets = form.lists(ctx)
     blank: list[str] = []
+    unlocated: list[str] = []
     fields: dict[str, str] = {}
     extra_blank: list[str] = []
     extra_names: dict[str, str] = {}
@@ -141,7 +142,8 @@ def clause_2(form: MaterialList) -> Verdict:
         for index, role in enumerate(SIGNATURES):
             found = [cell for cell in cells if compact(cell.value()).startswith(compact(role))]
             if len(found) != 1:
-                return unable(f"“{sheet.title}”中{'未能定位' if not found else '有多处'}“{role}”签字栏，检查程序未能读取，需人工复核。", None)
+                unlocated.append(f"“{sheet.title}”中{'未能定位' if not found else '有多处'}“{role}”签字栏")
+                continue
             drawn, _rows = form.sign_line(ctx, sheet, found[0], pictures)
             if not drawn:
                 blank.append(role.replace("签字", ""))
@@ -163,15 +165,18 @@ def clause_2(form: MaterialList) -> Verdict:
                 extra_blank.append(name)
             else:
                 fields[key] = f"“{name}”签署栏有手写签字（打印体姓名不算）；栏位空白为false。"
-    if supplier_extra and not blank and not extra_blank:
+    if supplier_extra and not blank and not extra_blank and not unlocated:
         fields["supplier_seal"] = "供应商签署区（编制、审核、批准栏或共用盖章处）至少有一处供应商印章。"
+    pending = "；".join(unlocated) + "，检查程序未能读取，需人工复核。" if unlocated else ""
     problems = []
     if blank:
         problems.append("必签三方中" + "、".join(blank) + "未签字（签字栏右侧没有文字、图片或手写图形）")
     if extra_blank:
         problems.append("附加签署栏" + "、".join(extra_blank) + "空白，签署不闭环")
     if problems:
-        return ng("材料产品及分供清单" + "；".join(problems) + "。", None)
+        return ng("材料产品及分供清单" + "；".join(problems) + "。" + pending, None)
+    if pending and not fields:
+        return unable(pending, None)
     observed = form.visual_observation(fields)
     values = {name: is_present(observed.state(name), unreadable=None) for name in fields}
     must = [SIGNATURES[int(name.split("_")[1])].replace("签字", "") for name, value in values.items() if name.startswith("must_") and value is False]
@@ -183,7 +188,9 @@ def clause_2(form: MaterialList) -> Verdict:
     if values.get("supplier_seal") is False:
         problems.append("供应商侧签署区没有印章，签署不闭环")
     if problems:
-        return ng("材料产品及分供清单" + "；".join(problems) + "。", None)
+        return ng("材料产品及分供清单" + "；".join(problems) + "。" + pending, None)
+    if pending:
+        return unable(pending, None)
     if all_of(values.values()) is None:
         return unable("签字或印章尚未能从原件全部核实，需人工复核。", None)
     layer = "；模板设有附加签署栏" + "、".join(dict.fromkeys(supplier_extra)) + "，均已签署" if supplier_extra else "；模板未设附加签署栏，不计缺项"

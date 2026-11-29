@@ -6,12 +6,12 @@ from typing import Literal
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.material_spec import DRAWING, ISIR, exact, material_records
 from audit.checker_lib.uaes.visual import controlled_stamp
-from audit.clauses import Verdict, clause, na, ok, unable
+from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.contracts import AuditInput, GroupContextInput
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files
-from audit.tools.compare import same_unique
+from audit.tools.compare import all_of
 from audit.tools.records import single
-from audit.tools.rules import require, rule_all
+from audit.tools.rules import rule_all
 from documents.original import Original
 
 
@@ -37,10 +37,12 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
     own = material_records(batch.by_audit_id[doc.file_version_id], reads, source="材料规范")
     if isinstance(own, Verdict):
         return finish(own)
-    expected = single(own.pairs)
+    expected = single(own.pairs or own.partial)
     if expected is None:
         return finish(unable("材料规范中未定位到唯一明确成组的材料牌号与执行标准字段，不能用全文词片段代替", None))
     grade, standard = expected
+    fields = ("牌号", "执行标准")
+    shown = f"材料规范牌号“{grade or '未核实'}”、执行标准“{standard or '未核实'}”"
     matched, unread, failures = [], [], []
     for typ, items in counterparts.items():
         for item in items:
@@ -49,30 +51,42 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
             if isinstance(observed, Verdict):
                 failures.append(observed)
                 continue  # An unopenable peer cannot hide a provable disagreement in another peer.
-            record = single(observed.pairs)
-            paired = same_unique((expected,), observed.pairs, key=lambda pair: pair)
-            if paired is None and not observed.pairs and (raw := single(observed.combined)) is not None:
-                # Clause permits the native combined label only as a witness
-                # to the same exact grade + standard, not as a mismatch shortcut.
-                paired = True if exact(raw) == f"{grade} {standard}" else None
+            record = single(observed.pairs or observed.partial)
+            if not observed.pairs and observed.combined:
+                combined = single(observed.combined)
+                if grade is not None and standard is not None and combined is not None and exact(combined) == f"{grade} {standard}":
+                    # Preserve the accepted combined label, unless another
+                    # explicitly read original field contradicts it.
+                    if not observed.partial or (record is not None and all(value is None or value == wanted for value, wanted in zip(record, expected))):
+                        matched.append(source)
+                        continue
+                if record is not None and not all(exact(raw) == record[0] or exact(raw) == record[1] for raw in observed.combined):
+                    # A second, structurally different record cannot be
+                    # identified solely from a grade or standard in isolation.
+                    record = None
+            if record is None:
+                unread.append(source)
+                continue
+
+            comparisons = tuple(None if wanted is None or value is None else wanted == value for wanted, value in zip(expected, record))
+            paired = all_of(comparisons)
             if paired is True:
                 matched.append(source)
-            elif paired is False and record is not None:
+            elif paired is False:
                 ref_grade, ref_standard = record
-                failures.append(
-                    require(
-                        paired,
-                        passed=f"{source}牌号与执行标准一致",
-                        failed=f"材料规范牌号“{grade}”、执行标准“{standard}”，与{source}牌号“{ref_grade}”、执行标准“{ref_standard}”不一致",
-                        unknown=f"{source}牌号和执行标准未能唯一核实",
-                    )
-                )
+                displayed = f"{source}牌号“{ref_grade or '未核实'}”、执行标准“{ref_standard or '未核实'}”"
+                unknown_fields = "、".join(key for key, value in zip(fields, comparisons) if value is None)
+                if unknown_fields:
+                    mismatch = "、".join(key for key, value in zip(fields, comparisons) if value is False)
+                    failures.append(ng(f"{shown}与{displayed}：{mismatch}不一致；{unknown_fields}尚未核实", None))
+                else:
+                    failures.append(ng(f"{shown}，与{displayed}不一致", None))
             else:
                 unread.append(source)
     if unavailable:
         unread.append("已提交但无法读取的关联原件")
     if unread:
-        failures.append(unable(f"材料规范牌号“{grade}”、执行标准“{standard}”；{'、'.join(unread)}未定位到可唯一对照的牌号与标准字段，不能按全文包含判相同", None))
+        failures.append(unable(f"{shown}；{'、'.join(unread)}未定位到可唯一对照的牌号与标准字段，不能按全文包含判相同", None))
     if failures:
         return finish(rule_all(*(Verdict(item.status, item.reason, None) for item in failures)))
-    return finish(ok(f"材料规范牌号“{grade}”、执行标准“{standard}”与{'、'.join(matched)}的材料字段一致", None))
+    return finish(ok(f"{shown}与{'、'.join(matched)}的材料字段一致", None))

@@ -190,3 +190,22 @@ def test_predicates_retain_unknown_on_empty_input_and_handle_decisive_witnesses(
     assert all_of([]) is None and any_of([]) is None
     assert all_of([None, False]) is False and any_of([None, True]) is True
     assert all_of([None, True]) is None and any_of([None, False]) is None
+
+
+@pytest.mark.parametrize("extension", [".xlsx", ".docx"])
+@pytest.mark.parametrize("seal, status", [(False, "NG"), (True, "UNABLE")])
+def test_unknown_certificate_deadline_does_not_mask_missing_issuer_seal(tmp_path, monkeypatch, extension, seal, status):
+    path = tmp_path / ("certificate" + extension)
+    write_certificate(path, "见原档，待确认")
+
+    def visual(item, fields, witness, **kwargs):
+        locator = {"kind": "docx_cell", "table": 1, "row": 1, "column": 1} if extension == ".docx" else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}
+        witness(locator, "发证机关印章" if seal else "发证机关盖章处空白", visual=True)
+        return {field: seal if field == "issuer_seal" else True for field in fields}
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
+    result = clause_1(path)
+    assert result.status == status and "截止日期未能可靠识别" in result.suggestions
+    if not seal:
+        assert "没有发证机关印章" in result.suggestions
+        assert any(s.kind == "visual" and s.excerpt == "发证机关盖章处空白" for s in result.evidence.sources)

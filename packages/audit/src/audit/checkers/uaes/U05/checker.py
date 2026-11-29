@@ -41,7 +41,6 @@ from audit.checker_lib.uaes.resources import control_plan
 from audit.checker_lib.uaes.special_characteristics import labelled_number, parts_in
 from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.engine.rule_engine import GuardStop
-from audit.engine.rule_engine.context import unable as unread_fact
 from audit.tools.batch import original_name
 from audit.tools.compare import all_of, any_of, missing
 from audit.tools.relations import matching_rows
@@ -132,7 +131,7 @@ def clause_1(read: MsaFacts) -> Verdict:
         if pages := scanned_pages(str(read.target.file_url)):
             return unable(f"原件第{'、'.join(map(str, pages))}页没有文字层（扫描件），尚不能确认本文件是否含测量系统分析计划表，需人工复核。", None)
         return na("不适用：本文件不含测量系统分析计划表（没有同时含量具名称类与测量项目/测量参数/测量特性类列头的清单表），本条判定对象不在本文件。", None)
-    problems, notes = [], []
+    problems, notes, opens = [], [], []
     for table in tables:
         missing_labels = [_CORE_LABEL[name] for name in missing(_CORE_LABEL, table["columns"])]
         if missing_labels:
@@ -167,9 +166,19 @@ def clause_1(read: MsaFacts) -> Verdict:
     plans = read.batch_files(_CP)
     skipped = ["（同批次没有控制计划，未核对覆盖）"]
     if plans:
-        techniques = dict.fromkeys(technique for plan in plans for technique in read.column_values(plan, control_plan, "控制计划", "控制计划区", "评价测量技术"))
-        if not techniques:
-            raise unread_fact("同批次控制计划未读到“评价测量技术”列内容，尚不能核对计划表的量具覆盖，需人工复核。")
+        techniques: dict[str, None] = {}
+        for plan in plans:
+            source = f"《{original_name(plan)}》"
+            try:
+                values = read.column_values(plan, control_plan, "控制计划", "控制计划区", "评价测量技术")
+            except GuardStop as stop:
+                if stop.status != "UNABLE":
+                    raise
+                opens.append(f"{source}量具覆盖尚未核实：{stop.message.rstrip('。')}")
+                continue
+            if not values:
+                opens.append(f"{source}未读到“评价测量技术”列内容，尚不能核对计划表的量具覆盖")
+            techniques.update(dict.fromkeys(values))
         planned = {gauge_family(row.gauge) or _c(row.gauge) for row in rows}
         missing_gauges: list[str] = []
         skipped = []
@@ -190,8 +199,12 @@ def clause_1(read: MsaFacts) -> Verdict:
     hint = ("；提示：" + "；".join(notes[:3]) + ("等" if len(notes) > 3 else "") + "（非核心字段，不影响结论）") if notes else ""
     if skipped:
         hint += f"；提示：控制计划中以下测量技术未纳入量具覆盖核对（不是本条所列可变数据量具或计数型专用检具，或属全自动设备/破坏性化学、金相试验）：{'、'.join(skipped[:8])}"
+    if opens:
+        hint += f"；待复核：{'；'.join(opens)}"
     if problems:
         return ng("；".join(problems[:6]) + ("等" if len(problems) > 6 else "") + "。" + hint, None)
+    if opens:
+        return unable("计划表的核心字段已核对，但还不能确认控制计划量具覆盖" + hint + "。", None)
     return ok(f"测量系统分析计划表全部{len(rows)}个有效行的序号及五类核心字段均已填写，计划分析类型明确，控制计划中的量具均有对应行。" + hint, None)
 
 
@@ -201,11 +214,15 @@ def clause_2(read: MsaFacts) -> Verdict:
     plan, main, scanned = read.suite_plan(ctx)
     underlying = read.reports_of(ctx, read.target)
     own = [report for report in underlying if report.kind != "Cgk"]
-    facts = read_statements(own, approved_grr=LIMITS.approved_grr, reject_grr=LIMITS.reject_grr, minimum_ndc=LIMITS.minimum_ndc)
+    study_results = [(report, rule_all(*conditions(report, {}, LIMITS))) for report in own]
+    if not any(result.status == "NG" for _, result in study_results):
+        unresolved = [report for report, result in study_results if result.status == "UNABLE"]
+        facts = read_statements(unresolved, approved_grr=LIMITS.approved_grr, reject_grr=LIMITS.reject_grr, minimum_ndc=LIMITS.minimum_ndc)
+        if facts:
+            study_results = [(report, rule_all(*conditions(report, facts, LIMITS)) if result.status == "UNABLE" else result) for report, result in study_results]
     failures, opens, notes, passed = [], [], [], []
-    for report in own:
+    for report, result in study_results:
         read.cite_report(report)
-        result = rule_all(*conditions(report, facts, LIMITS))
         if report.kind in ("GRR", "Kappa"):
             ctx.record_execution()
         if result.status == "PASS":
@@ -421,7 +438,13 @@ def clause_4(read: MsaFacts) -> Verdict:
     requirements: list[Verdict] = []
     for plan in plans:
         prefix = f"《{original_name(plan)}》："
-        row_count, named, rows = read.operation_rows(plan, control_plan, "控制计划", "控制计划区", "工序名称", "评价测量技术")
+        try:
+            row_count, named, rows = read.operation_rows(plan, control_plan, "控制计划", "控制计划区", "工序名称", "评价测量技术")
+        except GuardStop as stop:
+            if stop.status != "UNABLE":
+                raise
+            requirements.append(unable(prefix + stop.message, None))
+            continue
         if not row_count or not named:
             reason = "控制计划中未读到评价测量技术行，尚不能确认出货检验/GP12工序是否有人为检测" if not row_count else "控制计划缺工序名称列，属文件结构问题，不能当作没有出货检验工序"
             requirements.append(unable(prefix + reason, None))
@@ -490,28 +513,30 @@ def clause_5(read: MsaFacts) -> Verdict:
     if not groups:
         return ng(f"《{name}》属Cg/Cgk测量能力报告，但未找到同一评定区内的Cg与Cgk实测值。", None)
     threshold = Decimal("1.33")
-    if requirement:
-        other = [value for value in requirement if value != threshold]
-        if other:
-            return unable(f"文件自带要求行的阈值为{'、'.join(map(str, other))}，与1.33不同，登记冲突交客户裁决。", None)
+    other = [value for value in requirement if value != threshold]
     observed = []
+    if other:
+        observed.append(unable(f"文件自带要求行的阈值为{'、'.join(map(str, other))}，与1.33不同，登记冲突交客户裁决。", None))
     for cg, cgk, where in groups:
         ctx.record_execution()
         pair = {"Cg": cg, "Cgk": cgk}
         absent = [label for label, value in pair.items() if value is None]
-        low = [f"{label}={_fmt(value)}" for label, value in pair.items() if value is not None and value < threshold]
-        failure = f"{where}缺少{'、'.join(absent)}的实测值（空白、只有标签或公式未算出）" if absent else f"{where}{'、'.join(low)}，低于{threshold}"
-        observed.append(
-            require(
-                all_of(value is not None and value >= threshold for value in pair.values()),
-                passed=f"{where}Cg={_fmt(cg)}、Cgk={_fmt(cgk)}",
-                failed=failure,
-                unknown="评定区未核实。",
+        if absent:
+            # The required pair is incomplete under either threshold.
+            observed.append(ng(f"{where}缺少{'、'.join(absent)}的实测值（空白、只有标签或公式未算出）", None))
+        elif not other:
+            low = [f"{label}={_fmt(value)}" for label, value in pair.items() if value is not None and value < threshold]
+            observed.append(
+                require(
+                    not low,
+                    passed=f"{where}Cg={_fmt(cg)}、Cgk={_fmt(cgk)}",
+                    failed=f"{where}{'、'.join(low)}，低于{threshold}",
+                    unknown="评定区未核实。",
+                )
             )
-        )
     decision = rule_all(*observed, passed="；".join(result.reason for result in observed) + f"，均不低于{threshold}。")
     acceptable = decision.status == "PASS"
-    if judged is not None and judged != acceptable:
+    if not other and judged is not None and judged != acceptable:
         decision = replace(decision, reason=decision.reason + f"；登记冲突：文件“测量系统是否合适”栏标“{'是' if judged else '否'}”，与实测值{'不' if judged else ''}达标矛盾，以实测值为准")
     return decision
 

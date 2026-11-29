@@ -172,3 +172,91 @@ def test_study_thresholds_and_approval_are_distinct_requirements(tmp_path, grr, 
     result = clause_2(target)
     assert result.status == expected, result.suggestions
     assert result.evidence and any(s.excerpt == str(grr) for s in result.evidence.sources)
+
+
+def notes_pdf(tmp_path):
+    import fitz
+
+    path = tmp_path / "reference.pdf"
+    with fitz.open() as pdf:
+        pdf.new_page().insert_text((40, 40), "This is an original note without a structured control plan table or rows of measurement equipment.")
+        pdf.save(path)
+    return Original("reference", path)
+
+
+@pytest.mark.parametrize(("analysis", "expected"), [(None, "NG"), ("GR&R", "UNABLE")])
+def test_plan_field_failure_survives_unread_control_plan(tmp_path, analysis, expected):
+    target = source(
+        tmp_path,
+        "MSA",
+        [("量具清单", [["序号", "零件号", "量具名称", "量具编号", "测量项目", "计划分析类型"], [1, "F123456789", "卡尺", "G-1", "长度", analysis]])],
+    )
+    result = clause_1(target, group(("测量系统分析评价", [target]), ("控制计划", [notes_pdf(tmp_path)])))
+    assert result.status == expected
+    assert "量具覆盖" in result.suggestions
+    if expected == "NG":
+        assert "计划分析类型为空" in result.suggestions
+        assert result.evidence and any(e.excerpt == "卡尺" for e in result.evidence.sources)
+
+
+@pytest.mark.parametrize(("readable_first", "outgoing", "expected"), [(True, True, "NG"), (False, True, "NG"), (True, False, "UNABLE")])
+def test_unread_control_plan_does_not_mask_independent_outgoing_inspection(tmp_path, readable_first, outgoing, expected):
+    target = source(tmp_path, "measurement", [("说明", [["研究资料"]])])
+    note = notes_pdf(tmp_path)
+    plan = source(
+        tmp_path,
+        "identified",
+        [("控制计划", [["零件号", "F123456789"], ["工序名称/操作描述", "评价/测量技术"], ["出货检验" if outgoing else "铆接", "人工"]])],
+    )
+    companions = [plan, note] if readable_first else [note, plan]
+    result = clause_4(target, group(("测量系统分析评价", [target]), ("控制计划", companions)))
+    assert result.status == expected
+    assert "reference.pdf" in result.suggestions
+    if expected == "NG":
+        assert "出货检验" in result.suggestions
+        assert result.supply and result.supply.document == "Kappa报告"
+        assert result.evidence and any(e.excerpt == "出货检验" for e in result.evidence.sources)
+
+
+@pytest.mark.parametrize(("cgk", "expected"), [(None, "NG"), (1.59, "UNABLE")])
+def test_cgk_missing_measurement_survives_independent_threshold_conflict(tmp_path, cgk, expected):
+    target = source(
+        tmp_path,
+        "capability",
+        [("测量一", [["Cg", 1.29], ["Cgk", 1.5], ["要求：Cg和Cgk 1.20"]]), ("测量二", [["Cg", 1.59], ["Cgk", cgk]])],
+    )
+    result = clause_5(target)
+    assert result.status == expected
+    assert "阈值" in result.suggestions and "交客户裁决" in result.suggestions
+    if expected == "NG":
+        assert "测量二" in result.suggestions and "缺少Cgk的实测值" in result.suggestions
+        assert "1.29，低于" not in result.suggestions
+        assert result.evidence and any(e.excerpt == "Cgk" for e in result.evidence.sources)
+
+
+@pytest.mark.parametrize(("grr", "expected", "requests"), [(45, "NG", 0), (4.5, "ERR", 1)])
+def test_no_statement_model_call_when_original_metric_already_proves_failure(tmp_path, monkeypatch, grr, expected, requests):
+    from audit.checker_lib.uaes import msa
+    from audit.engine.rule_engine import Decision, GuardStop
+
+    requested = []
+
+    def fail_read(task, **_kwargs):
+        requested.append(task)
+        raise GuardStop(Decision.ERR, "原文读取请求失败。")
+
+    monkeypatch.setattr(msa, "read_facts", fail_read)
+    target = source(
+        tmp_path,
+        "measurement",
+        [
+            ("计划", [["序号", "零件号", "量具名称", "量具编号", "测量项目", "计划分析类型"], [1, "R-7", "卡尺", "G-1", "步距", "GR&R"]]),
+            ("统计", [["重复性与再现性"], ["零件号", "R-7"], ["量具名称", "卡尺"], ["测量参数", "步距"], ["结论", "本次综合评估结果需结合附件理解"], ["%GRR", grr], ["ndc", 6]]),
+        ],
+    )
+    result = clause_2(target)
+    assert result.status == expected
+    assert len(requested) == requests
+    if expected == "NG":
+        assert "大于30%" in result.suggestions
+        assert result.evidence and any(src.excerpt == "45" for src in result.evidence.sources)

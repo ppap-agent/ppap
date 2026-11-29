@@ -23,7 +23,7 @@ from documents.original import Original
 def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     certificate = read_deadline(doc, aliases=LAB_DEADLINE, layout=PDF_LAYOUT, bounds=LABEL_BOUNDS)
     deadline = certificate.deadline
-    if deadline is None:
+    if deadline is None and not certificate.field_observed:
         if certificate.absent:
             return ng(certificate.reason, certificate.evidence)
         return Verdict(
@@ -37,7 +37,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         )
 
     today = date.today()
-    peers = named_files(batch, doc.file_version_id, LAB_REPORT_NAMES)
+    peers = named_files(batch, doc.file_version_id, LAB_REPORT_NAMES) if deadline is not None else []
     reads = OriginalReads(doc)
     marks: dict[str, Presence] = {}
     holder = None
@@ -58,7 +58,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             decision = replace(decision, reason=decision.reason + "同批有试验或验证报告，请比对测试机构。")
         return replace(decision, evidence=add_sources(certificate.evidence, reads.sources, scope=certificate.scope), priority=certificate.priority, scope=certificate.scope)
 
-    if deadline <= today:
+    if deadline is not None and deadline <= today:
         return finish(ng(f"实验室资质证书证书截止日期{deadline}不晚于当前日期，资质已到期。", None))
 
     reading, visual_error = read_visual_fields(batch.by_audit_id[doc.file_version_id], FIELDS, native=certificate.scope is None)
@@ -112,14 +112,19 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             checks.append((None, f"同批报告{title}中未读到唯一对应的实验室名称“{holder}”，是否为同一实验室（含子公司、事业部对应）需人工比对"))
         if issued_on is None:
             checks.append((None, f"同批报告{title}的签发日期尚未核实"))
-        elif issued_on > deadline:
+        elif deadline is not None and issued_on > deadline:
             checks.append((False, f"同批报告{title}签发日期{issued_on}晚于证书截止日期{deadline}，证书失效"))
 
     satisfied = all_of(value for value, _ in checks)
     if satisfied is False:
         problems = "；".join(dict.fromkeys(reason for value, reason in checks if value is False))
         review = any(marks.get(key) == "unreadable" for key in ("iso17025", "issuer_seal", "lab_name")) or marks.get("lab_name") == "absent" or (recognized is False and "unreadable" in alternatives)
-        return finish(ng("实验室资质证书" + problems + ("，请人工复核" if review else "") + "。", None))
+        deadline_gap = certificate.reason if deadline is None else ""
+        return finish(ng("实验室资质证书" + problems + ("，请人工复核" if review else "") + "。" + deadline_gap, None))
+    if deadline is None:
+        if visual_error is not None:
+            return finish(replace(visual_error, reason=certificate.reason + "；印章与机构名称未能读取：" + visual_error.reason))
+        return finish(unable(certificate.reason, None, fact_questions=certificate.questions, fact_evaluation=certificate.evaluation))
     key = next((key for key in MARKS if marks.get(key) == "present"), None)
     mark = ("其他明确的ILAC互认成员机构" if key == "other" else MARKS[key].split("（")[0]) if key else "尚未核实"
     basis = f"实验室资质证书截止日期{deadline}；认可标识：{mark}"

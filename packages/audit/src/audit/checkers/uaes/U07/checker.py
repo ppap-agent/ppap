@@ -110,7 +110,8 @@ def require_citation_and_record(read: Rows) -> Verdict:
 @clause("PFMEA:2", title="S/O/D评分合理性七项", formats=FORMATS, read=TABLES)
 def compare_row_values(read: Rows) -> Verdict:
     ctx = read.scope
-    items = read.items(ctx)
+    # A row may prove a numeric defect without successfully reading what its scoring describes.
+    items = read.items(ctx, allow_unresolved=(EFFECT, PREVENT, DETECT))
     deferred_descriptions = []
     found: dict[str, list[str]] = {}
     gaps: list[str] = []
@@ -126,6 +127,7 @@ def compare_row_values(read: Rows) -> Verdict:
         sheet = item.sheet
         extra = columns_by_sheet.setdefault(sheet.title, read.header_columns(sheet))
         where = item.where()
+        gaps.extend(f"{where}的{role}未读清" for role in sorted(item.unresolved))
         # 6. Each failure-cause row writes its own initial S, O and D; blank and placeholder are separate problems.
         cause_column = item.columns.get("失效起因")
         cause_row = cause_column is not None and read.anchored_here(sheet, item.row, cause_column) and meaningful(read.raw(sheet, item.row, cause_column))
@@ -161,11 +163,13 @@ def compare_row_values(read: Rows) -> Verdict:
         initial = s, o, d
         deferred_descriptions.append((item, *initial))
         # 5. Same failure mode and same controls, same scores.
-        condition = tuple(_norm(item.values.get(name, "")) for name in ("失效模式", "失效起因", "预防控制", "探测控制"))
-        if condition in by_condition and by_condition[condition][1] != initial:
-            first, earlier = by_condition[condition]
-            fail("5", f"{first.where()}与{where}失效模式、起因及控制相同，S/O/D却为{'/'.join(map(str, earlier))}与{s}/{o}/{d}")
-        by_condition.setdefault(condition, (item, initial))
+        same_fields = ("失效模式", "失效起因", "预防控制", "探测控制")
+        if not item.unresolved.intersection(same_fields):
+            condition = tuple(_norm(item.values.get(name, "")) for name in same_fields)
+            if condition in by_condition and by_condition[condition][1] != initial:
+                first, earlier = by_condition[condition]
+                fail("5", f"{first.where()}与{where}失效模式、起因及控制相同，S/O/D却为{'/'.join(map(str, earlier))}与{s}/{o}/{d}")
+            by_condition.setdefault(condition, (item, initial))
         # 7. RPN = S×O×D, or AP by the action-priority table.
         risk_value = prod(initial)
         use_rpn, use_ap = "RPN" in extra, "AP" in extra and "RPN" not in extra
@@ -229,7 +233,7 @@ def compare_row_values(read: Rows) -> Verdict:
         for title, columns in columns_by_sheet.items():
             if not {"AP", "RPN"}.intersection(columns):
                 gaps.append(f"工作表“{title}”未定位用于核对风险值的RPN或AP列")
-        constraints = [(item, tuple(excluded_values(s, o, d))) for item, s, o, d in deferred_descriptions]
+        constraints = [(item, tuple(condition for condition in excluded_values(s, o, d) if condition[0] not in item.unresolved)) for item, s, o, d in deferred_descriptions]
         lookup = read_categories(read, ((item, dict.fromkeys(field for field, _, _ in conditions)) for item, conditions in constraints))
         for item, conditions in constraints:
             for field in dict.fromkeys(field for field, _, _ in conditions):
@@ -258,29 +262,46 @@ def compare_row_values(read: Rows) -> Verdict:
 @clause("PFMEA:3", title="按同项目同物料范围核对特殊特性", formats=FORMATS, read=TABLES)
 def cover_by_identity_and_keys(read: Rows) -> Verdict:
     ctx = read.scope
-    items = read.items(ctx)
-    # The shared list reader strips glyph-only classes from item.values. Restore the exact
-    # dedicated-cell value here so signed marks such as ★ remain actual evidence.
-    for item in items:
-        if "类别" in item.columns:
-            raw = read.raw(item.sheet, item.row, item.columns["类别"])
-            mark = str(raw or "").strip()
-            item.values["类别"] = mark
-    if not any("类别" in item.columns for item in items):
-        return ng("PFMEA未设特殊特性或分类列（第1项）。", None)
-    if any_of(bool(mark_tokens(item.values.get("类别", ""))) for item in items) is not True:
-        if read.unreadable() or any(read.graphic_at(item, item.columns["类别"]) for item in items if "类别" in item.columns):
-            raise incomplete("PFMEA特殊特性/分类列中的原件图形或页面未能读取，不能确认该列是否空白。")
-        return ng("可读原件的PFMEA特殊特性/分类列无符号标识（第1项）。", None)
-    if missing := missing_value_at_marked_row(read, items):
-        return ng(missing, None)
-    read.require_readable(_LISTS)
+    # A confirmed missing batch document cannot be cured by a readable symbol on the PFMEA.
+    # Conversely, an unclassified or unreadable source might be that document; do not call it missing.
     other = read.untyped()
-    if not any(read.batch_files(kind) for kind in _LISTS):
-        if other:
-            raise incomplete(f"同批{len(other)}份原件类型未确定，不能判定特殊特性清单是否缺件。")
+    counterpart_error = None
+    try:
+        read.require_readable(_LISTS)
+        lists = read.batch_files(*_LISTS)
+    except OSError as exc:
+        counterpart_error, lists = exc, []
+    local_gap: GuardStop | None = None
+    try:
+        items = read.items(ctx)
+        # The shared list reader strips glyph-only classes from item.values. Restore the exact
+        # dedicated-cell value here so signed marks such as ★ remain actual evidence.
+        for item in items:
+            if "类别" in item.columns:
+                raw = read.raw(item.sheet, item.row, item.columns["类别"])
+                mark = str(raw or "").strip()
+                item.values["类别"] = mark
+        if not any("类别" in item.columns for item in items):
+            return ng("PFMEA未设特殊特性或分类列（第1项）。", None)
+        if any_of(bool(mark_tokens(item.values.get("类别", ""))) for item in items) is not True:
+            if read.unreadable() or any(read.graphic_at(item, item.columns["类别"]) for item in items if "类别" in item.columns):
+                raise incomplete("PFMEA特殊特性/分类列中的原件图形或页面未能读取，不能确认该列是否空白。")
+            return ng("可读原件的PFMEA特殊特性/分类列无符号标识（第1项）。", None)
+        if missing := missing_value_at_marked_row(read, items):
+            return ng(missing, None)
+    except GuardStop as stop:
+        if stop.decision != Decision.UNABLE:
+            raise
+        local_gap = stop
+    if counterpart_error is None and not lists and not other:
         read.need("特殊特性清单")
         return ng("同批未提交独立特殊特性清单（第2项）。", None)
+    if local_gap:
+        raise local_gap
+    if counterpart_error:
+        raise counterpart_error
+    if not lists:
+        raise incomplete(f"同批{len(other)}份原件类型未确定，不能判定特殊特性清单是否缺件。")
     part, unread = read.part_number(ctx)
     if not part:
         raise incomplete(f"{unread}，无法确认本物料的清单范围。")

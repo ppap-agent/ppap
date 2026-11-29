@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from typing import Any
 
 from audit.checker_lib.uaes.process_flow import (
     _CHARACTERISTIC_MARK,
@@ -90,21 +89,26 @@ def compare_symbols(read: Chart) -> Verdict:
             raise incomplete(basis + "；未能将检验或集成测试活动定位到具体工序行，并区分图例与实际符号，需人工复核。")
         return Verdict(status, basis + "（取证方式：原件图像目视识读，请人工复核。）", None)
 
+    links: list[str] = []
+    gaps: list[str] = []
+    labelled = []
+    for op in chart.operations:
+        where = f"“{chart.sheet.title}”第{op.rows[0]}行，工序{op.step}“{_text(op.description)}”"
+        if op.symbols:
+            labelled.append((op, where))
+            continue
+        read.cite(chart.sheet, op.rows[0], chart.operation)
+        if not op.unread_lane:
+            return ng(f"{where}没有过程分类符号（单元格及图形解析，请人工复核）。", None)
+        gaps.append(f"{where}符号列有未读图形")
+
     legend = chart.legend()
     activity = flow_resources
     inspections = {symbol for symbol, name in legend.items() if re.search(activity.INSPECTION_NAME, name, re.I)}
     processing = {symbol for symbol, name in legend.items() if re.search(r"加工|制造|操作|process|manufactur|operation", name, re.I)}
     inspected = False
-    links: list[Any]
-    links, gaps = [], []
-    for op in chart.operations:
-        where = f"“{chart.sheet.title}”第{op.rows[0]}行，工序{op.step}“{_text(op.description)}”"
-        if not op.symbols:
-            read.cite(chart.sheet, op.rows[0], chart.operation)
-            if op.unread_lane:
-                gaps.append(f"{where}符号列有未读图形")
-                continue
-            return ng(f"{where}没有过程分类符号（单元格及图形解析，请人工复核）。", None)
+    integrated = []
+    for op, where in labelled:
         if not legend:
             if chart.has_pictures():
                 raise incomplete("单元格中未定位图例，图片或图形仍未辨识，需人工复核。")
@@ -117,17 +121,7 @@ def compare_symbols(read: Chart) -> Verdict:
             continue
         inspected = True
         if is_integrated and processing.intersection(op.symbols):
-            read.cite(chart.sheet, op.rows[0], chart.operation)
-            complete, notes = match_related_rows(
-                read,
-                ctx,
-                op,
-                {compact(item.step) for item in chart.operations},
-                read.station_part(chart.sheet, chart.header),
-                read.station_target(chart, op),
-                (("潜在过程失效模式及后果分析", "PFMEA", False), ("控制计划", "控制计划", True)),
-            )
-            (links if complete else gaps).append(f"{where}：{notes}")
+            integrated.append((op, where))
         elif not inspections.intersection(op.symbols):
             if op.unread_lane or is_integrated or len(inspections) > 1:
                 gaps.append(f"{where}的加工/检验归类或符号未核实")
@@ -138,6 +132,20 @@ def compare_symbols(read: Chart) -> Verdict:
         used = {symbol for op in chart.operations for lane, symbol in op.marks if lane == col}
         if len(used) > 1:
             return ng(f"“{chart.sheet.title}”的“{name}”活动列符号混用：{'、'.join(sorted(used))}（单元格及图形解析，请人工复核）。", None)
+    # These links can justify an exception for this integrated station only. Read them
+    # after inspecting every local station, so their availability cannot erase a proved defect elsewhere.
+    for op, where in integrated:
+        read.cite(chart.sheet, op.rows[0], chart.operation)
+        complete, notes = match_related_rows(
+            read,
+            ctx,
+            op,
+            {compact(item.step) for item in chart.operations},
+            read.station_part(chart.sheet, chart.header),
+            read.station_target(chart, op),
+            (("潜在过程失效模式及后果分析", "PFMEA", False), ("控制计划", "控制计划", True)),
+        )
+        (links if complete else gaps).append(f"{where}：{notes}")
     return require(
         all_of((True if inspected else None, None if gaps else True)),
         passed="工序符号均有图例定义，各活动列符号一致，检验活动已核对。" + "；".join(links) + "（单元格及图形解析，请人工复核。）",

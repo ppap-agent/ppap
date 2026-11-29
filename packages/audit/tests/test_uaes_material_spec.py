@@ -127,3 +127,48 @@ def test_a_broken_counterpart_does_not_hide_proven_mismatch(specification, tmp_p
     assert result.status == "NG"
     assert "BB" in result.suggestions and "读取" in result.suggestions
     assert any(s.excerpt == "BB" for s in result.evidence.sources)
+
+
+@pytest.mark.parametrize("incomplete_source", ["specification", "peer"])
+@pytest.mark.parametrize(("peer_grade", "status"), [("BB", "NG"), ("AA", "UNABLE")])
+def test_independent_grade_mismatch_survives_unread_execution_standard(specification, tmp_path, incomplete_source, peer_grade, status):
+    if incomplete_source == "specification":
+        doc = Document()
+        doc.add_paragraph()
+        doc.add_paragraph("牌号：AA")
+        doc.save(specification)
+    path = tmp_path / "图纸.docx"
+    doc = Document()
+    doc.add_paragraph(f"牌号：{peer_grade}")
+    if incomplete_source != "peer":
+        doc.add_paragraph("执行标准：STD 1")
+    doc.save(path)
+    result = required_mark_and_agreement(specification, GroupContextInput(by_doc_type={"图纸": [AuditInput(audit_id="drawing-version", file_url=str(path))]}))
+    assert result.status == status
+    assert "标准" in result.suggestions
+    if status == "NG":
+        assert "牌号不一致" in result.suggestions
+        assert {item.excerpt for item in result.evidence.sources} >= {"AA", "BB"}
+
+
+def test_two_partial_material_records_do_not_choose_one_grade(specification, tmp_path):
+    path = tmp_path / "图纸.docx"
+    doc = Document()
+    doc.add_paragraph("牌号：AA")
+    doc.add_paragraph("其他部位")
+    doc.add_paragraph("牌号：BB")
+    doc.save(path)
+    result = required_mark_and_agreement(specification, GroupContextInput(by_doc_type={"图纸": [AuditInput(audit_id="drawing-version", file_url=str(path))]}))
+    assert result.status == "UNABLE"
+
+
+def test_matching_combined_text_cannot_override_multiple_explicit_records(specification, tmp_path):
+    path = tmp_path / "图纸.docx"
+    doc = Document()
+    doc.add_paragraph("牌号：AA")
+    doc.add_paragraph("其他部位")
+    doc.add_paragraph("牌号：BB")
+    doc.add_paragraph("材料：AA STD 1")
+    doc.save(path)
+    result = required_mark_and_agreement(specification, GroupContextInput(by_doc_type={"图纸": [AuditInput(audit_id="drawing-version", file_url=str(path))]}))
+    assert result.status == "UNABLE"

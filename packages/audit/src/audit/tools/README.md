@@ -7,6 +7,7 @@
 | 定位 | `audit.tools.locate` | `source_title_location(data, ("控制计划",))` | 文档自身标题的原件位置。找不到时返回 `None`。 |
 | 定位 | `audit.tools.locate` | `form_labels(doc, "测量比较报告", signers, layout=layout, rows=10000, columns=10000)` | 标题及签署栏的位置、缺失标签和未能读取的内容。 |
 | 定位 | `audit.tools.locate` | `title_key("控制计划（V2）")` | 用于完整标题匹配的规范文本。 |
+| 定位 | `audit.tools.table_layout` | `strict_section(sheet, section_name, *required, optional=...)` | 用声明的角色确定同一行列位置，返回可直接遍历的 Fluent 区域和列；重叠、重复或冲突保留待确认。 |
 | 读取 | `audit.tools.binary` | `read_header(doc)` | 原件实际编码、字节范围和容器信息，不由后缀判断编码。 |
 | 读取 | `audit.tools.form_fields` | `selected(observation, "选项", exactly_one=True)` | 保留原件可核实的勾选、是否满足数量要求和原始摘录，也可用 `presence`、`filled` 核对必需栏。 |
 | 读取 | `audit.tools.read` | `worksheets(ctx)` | 按原件顺序读取所有工作表，共用本条款的单元格依据。 |

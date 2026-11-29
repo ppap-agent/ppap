@@ -18,22 +18,22 @@ from audit.checker_lib.uaes.capability import (
     column_rows,
     counted_fields,
     declared_header,
-    header,
     metric,
     read_named_parameters,
     read_report_tables,
     solid_fill,
     target_table_rows,
 )
-from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_FIELDS, DRAWING_SECTION, DRAWING_TABLE, DRAWING_TITLES, PLAN_SECTION, SUMMARY_SECTION
+from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, PLAN_SECTION, SUMMARY_SECTION
 from audit.clauses import Verdict, clause, na, ng, ok
 from audit.clauses import unable as unknown
 from audit.contracts import AuditInput
-from audit.engine.rule_engine import Decision, GuardStop, Sheet, Table
+from audit.engine.rule_engine import Decision, GuardStop, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.tools.compare import all_of, any_of, compact, missing
 from audit.tools.records import single
 from audit.tools.rules import require, rule_all
+from audit.tools.table_layout import strict_section
 
 _MIN_READINGS = 125
 _CPK, _PPK = Decimal("1.33"), Decimal("1.67")
@@ -481,29 +481,23 @@ def complete_key_agreement(read: ReportTableReads):
     part = directories[0] if directories else None
     studies = read.report_studies(ctx)
     with read.reading(drawings[0], REPORT_LAYOUTS):
-        sheets = read.sheets()
-        declared = single(Table(ctx).find_sheets(DRAWING_TABLE, on_missing=Decision.IGNORE))
-        if len(sheets) != 1 or declared is None:
+        sheet = single(read.sheets())
+        if sheet is None:
             return unknown("图纸未能识别为完整的特殊特性标注表。", None)
-        sheet = declared
         drawing_part = read.identity(sheet, PART_LABELS)
         if not part or not drawing_part or drawing_part != part:
             return unknown("图纸和能力研究的零件号未核实一致。", None)
         # The strict same-row read disallows two nominal or tolerance columns from
         # being collapsed to the first match by a general layout resolver.
         spec_keys = ("nom", "up", "low")
-        strict_fields = {f"图纸:{k}": v for k, v in DRAWING_FIELDS.items()}
-        located = header(sheet, strict_fields, ("图纸:name", "图纸:nature"))
+        located = strict_section(sheet, DRAWING_SECTION, "图纸:name", "图纸:nature", optional=("图纸:combined", *(f"图纸:{k}" for k in spec_keys)))
         if located is None:
             return unknown("未定位图纸特性明细的表头。", None)
-        header_row, locations = located
-        titles = {compact(title) for title in DRAWING_TITLES}
+        section, columns = located
+        header_row = section.resolved.header_row
+        titles = {compact(title) for title in ctx.resource.sheets[DRAWING_TABLE].include_keywords}
         if compact(sheet.title) not in titles and not any(compact(cell.value()) in titles for cell in sheet.scan_non_empty(row_min=1, row_max=header_row, col_min=1, col_max=sheet.ws.max_column)):
             return unknown("图纸原件未声明可逐项核对的全量特殊特性标注表。", None)
-        section = sheet.section(DRAWING_SECTION)
-        columns = section.columns("图纸:name", "图纸:nature", optional=("图纸:combined", *(f"图纸:{k}" for k in spec_keys)))
-        if section.resolved.header_row != header_row or {name: col.header_col for name, col in columns.items()} != locations:
-            return unknown("图纸原件的特性或公差栏定位有冲突。", None)
         incomplete, missing_studies, mismatches, count = [], [], [], 0
         rows = [(row, compact(row.value("图纸:name")), compact(row.value("图纸:nature"))) for row in section.rows_from(columns)]
         quantitative = {"定量", "quantitative"}
@@ -541,23 +535,40 @@ def complete_key_agreement(read: ReportTableReads):
                 incomplete.append(f"{at}的同件号实测研究值未能唯一核实")
                 continue
             study_sheet, report = peer
-            drawn = tuple(read.component(row.value(f"图纸:{key}"), diameter=i == 0) if f"图纸:{key}" in columns else None for i, key in enumerate(spec_keys))
+            drawn_components: list[set[Decimal]] = [set() for _ in spec_keys]
+            for i, key in enumerate(spec_keys):
+                column = columns.get(f"图纸:{key}")
+                if column is None:
+                    continue
+                field = row.observation(column.column_name)
+                if field.state == "known" and (value := read.component(field.value, diameter=i == 0)) is not None:
+                    drawn_components[i].add(value)
+                elif field.state == "unresolved":
+                    read.cite(sheet, row.row_index, column.header_col)
             if "图纸:combined" in columns and (written_spec := row.value("图纸:combined")) is not None:
                 alternate = read.compact_spec(written_spec)
-                if alternate is None or any(a is not None and a != b for a, b in zip(drawn, alternate)):
+                if alternate is None:
                     incomplete.append(f"{name_cell.coordinate}规格未读出或有矛盾")
                     continue
-                drawn = alternate
+                for values, value in zip(drawn_components, alternate):
+                    values.add(value)
             for key in _STATISTICS:
                 if ref := report.cells.get(key):
                     read.cite(*ref)
-            observed = read.research_spec(study_sheet)
-            comparisons = [None if x is None or y is None else x == y for x, y in zip(drawn, observed)]
+            observed_components = read.research_components(study_sheet)
+            drawn = tuple(single(tuple(values)) for values in drawn_components)
+            observed = tuple(single(tuple(values)) for values in observed_components)
+            comparisons = tuple(None if x is None or y is None else x == y for x, y in zip(drawn, observed))
+            roles = ("名义值", "上公差", "下公差")
+            open_fields = "、".join(role for role, agrees in zip(roles, comparisons) if agrees is None)
+            failed_fields = "、".join(role for role, agrees in zip(roles, comparisons) if agrees is False)
+            conflicts = "、".join(role for role, xs, ys in zip(roles, drawn_components, observed_components) if len(xs) > 1 or len(ys) > 1)
+            open_reason = f"{open_fields}尚未核实" + (f"（{conflicts}有矛盾取值）" if conflicts else "")
             match = require(
-                None if None in comparisons else all_of(comparisons),
+                all_of(comparisons),
                 passed=f"{at}名义值、上公差和下公差逐项相同",
-                failed=f"{at}图纸{drawn}、研究页{observed}",
-                unknown=f"{at}名义值或上下公差缺项，不把单侧上限补为零",
+                failed=f"{at}图纸{drawn}、研究页{observed}；{failed_fields}不一致" + (f"；{open_reason}" if open_fields else ""),
+                unknown=f"{at}{open_reason}，不把单侧上限补为零",
             )
             if match.status == "UNABLE":
                 incomplete.append(match.reason)

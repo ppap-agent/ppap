@@ -81,3 +81,21 @@ def test_closed_measurement_interval_against_open_upper_limit(actual, expected):
     from audit.tools.compare import Interval
 
     assert Interval(8.0, 10.0, upper_open=True).holds(*actual) is expected
+
+
+@pytest.mark.parametrize("value, status", [(12, "NG"), (10, "UNABLE")])
+def test_unlocated_evaluation_subcolumns_do_not_mask_measurement(tmp_path, value, status):
+    from openpyxl import load_workbook
+
+    path = original(tmp_path, values=(10, value, 10))
+    book = load_workbook(path)
+    sheet = book["尺寸报告"]
+    sheet.merge_cells("F2:G2")
+    sheet["G3"] = "其他"  # The NOK field cannot be identified in this layout.
+    book.save(path)
+    book.close()
+    item = clause_2(path)
+    assert item.status == status and "未能定位OK与NOT OK两栏" in item.suggestions
+    if status == "NG":
+        assert "实测值12超出要求范围" in item.suggestions
+        assert any(s.excerpt == "12" and json.loads(s.locator).get("cell") == "D3" for s in item.evidence.sources)
