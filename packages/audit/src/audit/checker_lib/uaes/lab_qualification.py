@@ -13,11 +13,12 @@ from audit.checker_lib.source_facts import MissingFact, UnknownFact
 from audit.checker_lib.uaes.evidence import add_sources, original_evidence
 from audit.checker_lib.uaes.native import NativeFacts
 from audit.checker_lib.uaes.resources import PER_PAGE, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS, combine
-from audit.clauses import ClauseReadError, UnreadableOriginal, Verdict, ng, unable
+from audit.clauses import ClauseReadError, UnreadableOriginal
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.engine.checkers.excel_field_evidence import native_cell_evidence
 from audit.engine.rule_engine import RuleContext, Sheet
+from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 from audit.tools.read import FormInputError, evidence_source, labelled_values, retain_source, table_view
 
 LAB_DEADLINE = ("截止日期", "有效期至", "有效期截止日期", "证书有效期至")
@@ -48,17 +49,21 @@ FIELDS = {
 
 @dataclass(frozen=True)
 class CertificateDeadline:
-    deadline: date
+    deadline: date | None
     evidence: AuditEvidence
     scope: RuleContext | None = None
     conversion_gap: str = ""
+    absent: bool = False
+    reason: str = ""
+    questions: tuple[FactQuestion, ...] = ()
+    evaluation: BooleanFactEvaluation | None = None
 
     @property
     def priority(self) -> str:
         return "P0" if self.scope is None else "P1"
 
 
-def _word_deadline(doc: Original) -> CertificateDeadline | Verdict:
+def _word_deadline(doc: Original) -> CertificateDeadline:
     sources: list[EvidenceSource] = []
 
     def witness(locator, value, version):
@@ -68,19 +73,19 @@ def _word_deadline(doc: Original) -> CertificateDeadline | Verdict:
     try:
         value = NativeFacts(str(doc.path), doc.file_version_id, witness).field(LAB_DEADLINE)
     except UnknownFact as exc:
-        return unable(str(exc), original_evidence("docx", sources), fact_questions=tuple(exc.questions), fact_evaluation=exc.evaluation)
+        return CertificateDeadline(None, original_evidence("docx", sources), reason=str(exc), questions=tuple(exc.questions), evaluation=exc.evaluation)
     except MissingFact as exc:
-        return ng(str(exc), original_evidence("docx", sources))
+        return CertificateDeadline(None, original_evidence("docx", sources), absent=True, reason=str(exc))
     except Exception as exc:
         raise ClauseReadError("原件读取或检查执行失败，尚未取得业务结论。", original_evidence("docx", sources), priority="P0") from exc
     evidence = original_evidence("docx", sources)
     deadline = normalize_excel_date(value)
     if deadline is None:
-        return unable("认可证书的截止日期未能可靠识别，需人工复核。", evidence)
+        return CertificateDeadline(None, evidence, reason="认可证书的截止日期未能可靠识别，需人工复核。")
     return CertificateDeadline(deadline, evidence)
 
 
-def read_deadline(doc: Original) -> CertificateDeadline | Verdict:
+def read_deadline(doc: Original) -> CertificateDeadline:
     suffix = doc.path.suffix.lower()[1:]
     if suffix == "docx":
         return _word_deadline(doc)
@@ -91,7 +96,7 @@ def read_deadline(doc: Original) -> CertificateDeadline | Verdict:
             if book is not None:
                 scope.bind_workbook(book, doc.file_version_id)
             if scanned_pages(doc.path):
-                return Verdict("UNABLE", "证书原件是扫描页面（没有文字层），检查程序不读取扫描件，需人工复核。", conversion or evidence, scope, priority="P1")
+                return CertificateDeadline(None, conversion or evidence, scope, reason="证书原件是扫描页面（没有文字层），检查程序不读取扫描件，需人工复核。")
             values = []
             for ws in book.worksheets if book else ():
                 values.extend(labelled_values(Sheet(scope, ws), LAB_DEADLINE, rows=min(ws.max_row, WHOLE_SHEET_ROWS), columns=min(ws.max_column, WHOLE_SHEET_COLS)))
@@ -118,4 +123,4 @@ def read_deadline(doc: Original) -> CertificateDeadline | Verdict:
     else:
         detail = f"（读到“{'、'.join(map(str, values))}”）" if values else ""
         reason = f"认可证书的截止日期未能可靠识别{detail}，需人工复核。"
-    return Verdict("UNABLE", reason, evidence, scope, priority="P1")
+    return CertificateDeadline(None, evidence, scope, reason=reason)

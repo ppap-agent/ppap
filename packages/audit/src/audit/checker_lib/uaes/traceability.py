@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from documents.original import Original
 from documents.read_limits import ReadLimits
@@ -15,7 +15,7 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.tables import PLACEHOLDERS
 from audit.checker_lib.uaes.visual import read_visual_fields
-from audit.clauses import Verdict, ng, ok, unable
+from audit.clauses import Verdict
 from audit.contracts import AuditInput
 from audit.evidence import cell_locator
 from audit.pdf_tables import prepare_pdf_workbook
@@ -88,20 +88,19 @@ ANYWHERE = {
 }
 
 
-def supplier_signoff(item: AuditInput, reads: OriginalReads) -> Verdict:
+def observe_marks(item: AuditInput, reads: OriginalReads, *, anywhere: dict[str, str], local: dict[str, str], fields: tuple[tuple[str, str, str], ...]) -> tuple[list[str], list[str], Verdict | None]:
     """First establish a mark anywhere, then check whether it belongs to the supplier."""
-    whole, failure = read_visual_fields(item, ANYWHERE, existential_fields=tuple(ANYWHERE), native=False)
+    whole, failure = read_visual_fields(item, anywhere, existential_fields=tuple(anywhere), native=False)
     reads.include(whole.sources)
     if failure:
-        return Verdict(failure.status, "供应商签署栏的签字和印章未能读取：" + failure.reason, None)
-    fields = (("手写签字", "any_handwriting", "supplier_signature"), ("供应商有效印章", "any_imprint", "supplier_seal"))
+        return [], [], failure
     absent = [name for name, key, _ in fields if whole.sources and whole.state(key) == "absent"]
     unknown: list[str] = []
     if len(absent) < len(fields):
-        block, failure = read_visual_fields(item, SIGN_FIELDS, existential_fields=tuple(SIGN_FIELDS), native=False)
+        block, failure = read_visual_fields(item, local, existential_fields=tuple(local), native=False)
         reads.include(block.sources)
         if failure and not absent:
-            return Verdict(failure.status, "供应商签署栏的签字和印章未能读取：" + failure.reason, None)
+            return [], [], failure
         for name, _, key in fields:
             observed = block.state(key) if block.sources and not failure else "unknown"
             if name in absent and observed == "present":
@@ -112,19 +111,9 @@ def supplier_signoff(item: AuditInput, reads: OriginalReads) -> Verdict:
                     absent.append(name)
                 elif observed != "present":
                     unknown.append(name)
-    if absent:
-        reason = "代表供应商的签署栏缺少" + "、".join(absent)
-        if failure:
-            reason += "；签署区读取失败：" + failure.reason
-        elif unknown:
-            reason += "；尚未核实" + "、".join(unknown)
-        return ng(reason, None)
-    if unknown:
-        return unable("供应商签署栏尚未核实" + "、".join(unknown), None)
-    return ok("代表供应商的签署栏有手写签字和供应商印章", None)
+    return absent, unknown, failure
 
 
-_HEADERS = {compact(label) for labels in TRACEABILITY_AREAS.values() for label in labels}
 _FOOTER = re.compile(r"(?:供应商)?(?:签署|签字|盖章|编制|审核|批准)(?:人|栏|处)?")
 
 
@@ -132,11 +121,11 @@ def _title(text: str) -> bool:
     return any(compact(line) in {TRACEABILITY_TITLE, TRACEABILITY_TITLE + "表"} for line in text.splitlines())
 
 
-def _substance(value: str, area: str) -> bool:
-    if value in _HEADERS or re.fullmatch(r"追溯(?:信息|内容)?说明", value):
+def _substance(value: str, header_labels: set[str], hints: tuple[str, ...]) -> bool:
+    if value in header_labels or re.fullmatch(r"追溯(?:信息|内容)?说明", value):
         return False
     rest = value
-    for label in sorted(map(compact, TRACEABILITY_AREAS[area]), key=len, reverse=True):
+    for label in sorted(map(compact, hints), key=len, reverse=True):
         rest = rest.replace(label, "")
     letters = re.sub(r"[\W_]+", "", rest)
     return bool(letters and (rest == value or not letters.isdigit()))
@@ -149,24 +138,13 @@ class AreaFindings:
     placeholders: list[str] = field(default_factory=list)
     unread: list[str] = field(default_factory=list)
 
-    def result(self) -> Verdict:
-        problems = []
-        for label, severity, entries in (("区域整块缺失", "（致命）", self.missing), ("局部空洞", "（主要）", self.holes), ("填占位词", "", self.placeholders)):
-            if entries:
-                problems.append(f"{label}{len(entries)}处{severity}：" + "；".join(entries))
-        if self.unread:
-            problems.append("尚未核实：" + "；".join(self.unread))
-        if self.missing or self.holes or self.placeholders:
-            return ng("。".join(problems), None)
-        if self.unread:
-            return unable("。".join(problems), None)
-        return ok("供应商零件追溯表五个区域均有实质内容，无内部整行或整列空洞及占位词", None)
-
 
 class TraceTable:
     """Physical table anchors including merged extents, uncertainty and drawing coverage."""
 
-    def __init__(self, data: dict[str, Any], fmt: str, *, prepared: bool):
+    def __init__(self, data: dict[str, Any], fmt: str, *, areas: dict[str, tuple[str, ...]], prepared: bool):
+        self.areas_spec = areas
+        self.headers = {compact(label) for labels in areas.values() for label in labels}
         self.prepared = prepared
         self.data = data
         self.format = fmt
@@ -193,7 +171,7 @@ class TraceTable:
                 continue
             if _title(raw):
                 self.titles.append(point)
-            if (area := NUMBERING.sub("", compact(raw))) in TRACEABILITY_AREAS:
+            if (area := NUMBERING.sub("", compact(raw))) in self.areas_spec:
                 self.headings.append((row, col, area))
         first_section = min((r for r, _, _ in self.headings), default=data["rows"])
         self.titles = [point for point in self.titles if point[0] <= first_section]
@@ -225,7 +203,7 @@ class TraceTable:
     def areas(self, reads: OriginalReads) -> AreaFindings:
         result = AreaFindings()
         present = {name for _, _, name in self.headings}
-        for area in TRACEABILITY_AREAS:
+        for area in self.areas_spec:
             if area in present:
                 continue
             # Retain the inspected scope for negative evidence; a sheet can have only its title.
@@ -252,7 +230,7 @@ class TraceTable:
             elif state != "known":
                 unknown.append(point)
                 self.cell(reads, point)
-            elif not _title(raw) and _substance(value, area):
+            elif not _title(raw) and _substance(value, self.headers, self.areas_spec[area]):
                 data.append(point)
                 self.cell(reads, point)
             else:
@@ -301,16 +279,22 @@ class TraceTable:
                     result.holes.append(detail + "整" + name + "未填写")
 
 
-def trace_content(doc: Original, form: FormText, reads: OriginalReads) -> Verdict:
+@dataclass(frozen=True)
+class LocateIssue:
+    state: Literal["absent", "unknown", "error"]
+    reason: str
+
+
+def read_regions(doc: Original, form: FormText, reads: OriginalReads, *, areas: dict[str, tuple[str, ...]]) -> AreaFindings | LocateIssue:
     data = doc.snapshot
     fmt = data["source"]["format"]
     if fmt == ".pdf" and len(data["tables"]) > 1 and not data["coverage"]["unresolved_pages"]:
         try:
             data = prepare_pdf_workbook(str(doc.path), data, ReadLimits())
         except (OSError, ValueError, RuntimeError):
-            return Verdict("ERR", "无法读取跨页追溯表，尚未取得该表的区域结论。", None)
+            return LocateIssue("error", "无法读取跨页追溯表，尚未取得该表的区域结论。")
     prepared = data.get("prepared_format") == "xlsx"
-    tables = [TraceTable(t, fmt, prepared=prepared) for t in data["tables"]]
+    tables = [TraceTable(t, fmt, areas=areas, prepared=prepared) for t in data["tables"]]
     outside = [(value, loc) for value, loc in form.entries if loc["kind"] in {"docx_paragraph", "pdf_block"} and _title(value)]
     for text, loc in outside:
         reads.record(loc, text)
@@ -320,25 +304,25 @@ def trace_content(doc: Original, form: FormText, reads: OriginalReads) -> Verdic
         described = [t for t in candidates if t.headings]
         if len(described) != 1:
             form.cite_scope(reads.record)
-            return unable("原件有多张候选追溯表，尚不能确定各区域所属的表", None)
+            return LocateIssue("unknown", "原件有多张候选追溯表，尚不能确定各区域所属的表")
         candidates = described
     if not candidates:
         form.cite_scope(reads.record)
         if not outside:
             if form.unread:
-                return unable("原件仍有未读内容，尚未核实“供应商零件追溯”表", None)
-            return ng("原件中没有“供应商零件追溯”表", None)
+                return LocateIssue("unknown", "原件仍有未读内容，尚未核实“供应商零件追溯”表")
+            return LocateIssue("absent", "原件中没有“供应商零件追溯”表")
         if tables or form.unread or len(form.entries) > len(outside):
-            return _ungrouped(form, reads)
-        findings = AreaFindings(missing=list(TRACEABILITY_AREAS))
-        return findings.result()
+            return _ungrouped(form, reads, areas)
+        findings = AreaFindings(missing=list(areas))
+        return findings
     table = candidates[0]
     for point in table.titles:
         table.cell(reads, point)
     if not table.titles:
         form.cite_scope(reads.record)
     if len({row for row, _, _ in table.headings}) != len(table.headings) or len({name for _, _, name in table.headings}) != len(table.headings):
-        return unable("追溯区域标题同行并列或重复，无法确定各区边界", None)
+        return LocateIssue("unknown", "追溯区域标题同行并列或重复，无法确定各区边界")
     findings = table.areas(reads)
     if findings.missing or findings.holes:
         form.cite_scope(reads.record)
@@ -355,10 +339,10 @@ def trace_content(doc: Original, form: FormText, reads: OriginalReads) -> Verdic
             findings.holes.clear()
     if fmt == ".pdf" and data["coverage"].get("unresolved_pages"):
         findings.unread.append("原件仍有无法核实表格边界的页面")
-    return findings.result()
+    return findings
 
 
-def _ungrouped(form: FormText, reads: OriginalReads) -> Verdict:
+def _ungrouped(form: FormText, reads: OriginalReads, areas: dict[str, tuple[str, ...]]) -> AreaFindings:
     """Only headings/values with a local association can prove anything outside a physical grid."""
     results = AreaFindings()
     seen: set[str] = set()
@@ -366,15 +350,15 @@ def _ungrouped(form: FormText, reads: OriginalReads) -> Verdict:
         for line in text.splitlines():
             key, _, value = compact(line).partition(":")
             area = NUMBERING.sub("", key)
-            if area not in TRACEABILITY_AREAS:
+            if area not in areas:
                 continue
             seen.add(area)
             reads.record(loc, line)
             if value and placeholder(value):
                 results.placeholders.append(f"“{area}”填“{value}”")
-    for area in TRACEABILITY_AREAS:
+    for area in areas:
         if area not in seen:
             (results.unread if form.unread else results.missing).append(area)
     if seen or form.unread:
         results.unread.append("原件没有可唯一确定的五区行列边界，不能核实各区内容和内部空洞")
-    return results.result()
+    return results

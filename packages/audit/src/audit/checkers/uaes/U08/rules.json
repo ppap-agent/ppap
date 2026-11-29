@@ -118,20 +118,5 @@
   "related_suite_keys": [
     "UAES:U07",
     "UAES:U16"
-  ],
-  "checker_binding": {
-    "CP:1": "checker:create_audit",
-    "CP:2": "checker:create_audit",
-    "CP:3": "checker:create_audit",
-    "CP:4": "checker:create_audit",
-    "CP:5": "checker:create_audit",
-    "CP:6": "checker:create_audit",
-    "CP:7": "checker:create_audit",
-    "CP:8": "checker:create_audit",
-    "CP:9": "checker:create_audit",
-    "CP:10": "checker:create_audit",
-    "CP:11": "checker:create_audit",
-    "CP:12": "checker:create_audit",
-    "CP:13": "checker:create_audit"
-  }
+  ]
 }

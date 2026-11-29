@@ -7,6 +7,8 @@
 | 定位 | `audit.tools.locate` | `source_title_location(data, ("控制计划",))` | 文档自身标题的原件位置。找不到时返回 `None`。 |
 | 定位 | `audit.tools.locate` | `form_labels(doc, "测量比较报告", signers, layout=layout, rows=10000, columns=10000)` | 标题及签署栏的位置、缺失标签和未能读取的内容。 |
 | 定位 | `audit.tools.locate` | `title_key("控制计划（V2）")` | 用于完整标题匹配的规范文本。 |
+| 读取 | `audit.tools.binary` | `read_header(doc)` | 原件实际编码、字节范围和容器信息，不由后缀判断编码。 |
+| 读取 | `audit.tools.form_fields` | `selected(observation, "选项", exactly_one=True)` | 保留原件可核实的勾选、是否满足数量要求和原始摘录，也可用 `presence`、`filled` 核对必需栏。 |
 | 读取 | `audit.tools.read` | `worksheets(ctx)` | 按原件顺序读取所有工作表，共用本条款的单元格依据。 |
 | 读取 | `audit.tools.read` | `with table_view(doc, layout) as (book, evidence, gap): ...` | 当前原件可读的工作簿、PDF 转换依据和读取限制。退出时释放本次打开的工作簿。 |
 | 读取 | `audit.tools.read` | `labelled_values(sheet, ("截止日期",), rows=rows, columns=cols)` | 给定范围内标签右侧或冒号后的值，并记录读过的单元格。 |
@@ -31,6 +33,14 @@
 | 比对 | `audit.tools.compare` | `all_of(values)`、`any_of(values)` | 组合真、假、未知。全部满足遇到反例即为假，任一满足遇到实例即为真。空输入返回未知。 |
 | 比对 | `audit.tools.compare` | `compact(" Ａ B：")` | `"ab"`。保留零和布尔值的文字。 |
 | 比对 | `audit.tools.compare` | `label_key(0)` | `""`。在查找文字标签时忽略零和假值。 |
+| 比对 | `audit.tools.compare` | `missing(required, observed)` | 按要求顺序列出未观察到的项。是否能证明缺失由读取范围决定。 |
+| 比对 | `audit.tools.compare` | `same_unique(left, right, key=normalize)` | 每侧唯一时才比较；没有读到或有多个候选均返回未知。 |
+| 比对 | `audit.tools.compare` | `Interval(1, 2).holds(1.1, 1.9)` | 整段在内为真，完全分离为假，跨越边界为未知。 |
+| 比对 | `audit.tools.compare` | `match_by_keys(rows, counterparts, keys=keys)` | 保留每条原记录及存在的对应记录；不能用来证明对端唯一。 |
+| 比对 | `audit.tools.records` | `missing_fields(columns, {"名称": ("产品特性", "过程特性")})` | 列出没有观察到任一允许列名的必需字段。 |
+| 比对 | `audit.tools.relations` | `matching_rows(rows, (key, field_keys), (part, part_keys))` | 所有指定的键必须在同一行有据，不能拼接不同记录的值。 |
+| 比对 | `audit.tools.records` | `single(records)` | 只有一条记录时返回该记录，否则返回未知。 |
+| 比对 | `audit.tools.records` | `matching_indices(row, peers, key=primary, tie_break=secondary)` | 比对完整主键；只有次键完整且唯一时才解歧。 |
 
 UAES 表单在 `audit.checker_lib.uaes.tables` 中共用 `filled_cells(sheet)`、`cell_text(cell)` 和 `cited_cell(ctx, ws, row, column)`。它们分别用于筛选候选单元格、比较候选文本、取得合并区域的原件锚点与值。
 

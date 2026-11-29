@@ -8,17 +8,15 @@ from uuid import uuid4
 
 import fitz
 import pytest
-from audit.checker_lib.nio.excel_agent import rule
-from audit.checker_lib.uaes.native import UaesSourceAgent
+from audit.checker_lib.source import SourceAudit
 from audit.contracts import AuditInput, RuleInput
 from product import build_product_store
 from product.settings import Settings
 from psycopg.types.json import Jsonb
 
 
-class SourceCheck(UaesSourceAgent):
-    @rule("SOP阶段已勾选")
-    def rule_1(self):
+class SourceCheck(SourceAudit):
+    def checkbox(self):
         return self.visual_result({"sop": "SOP阶段已勾选"}, "SOP阶段")
 
 
@@ -35,13 +33,22 @@ def prepare_fact_round(auth_store_factory, tmp_path, monkeypatch):
     version = store.finalize_version(store.put_blob(staged, data)).public()
     observed = []
 
-    def observe(*args, **kwargs):
+    def observe(images, fields, witness, **kwargs):
+        assert len(images) == 1 and "SOP [ ]" in kwargs["context_by_scope"]["pdf:1"]
+        witness(images[0].locator, "SOP [ ]", visual=True)
         observed.append("model observation")
         return {"sop": None}
 
-    monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", observe)
-    checker = SourceCheck(AuditInput(audit_id=version["id"], file_url=str(path)), RuleInput(rule_id="frozen-rule"))
-    machine = checker.check(0)
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.observe_ocr_images", observe)
+    checker = SourceCheck(
+        AuditInput(audit_id=version["id"], file_url=str(path)),
+        RuleInput(rule_id="frozen-rule", rules=[{"id": "R1", "category": "SOP"}]),
+        resource={"supported_suffixes": [".pdf"], "clauses": {"R1": {"method": "checkbox"}}},
+    )
+    try:
+        machine = checker.check(0)
+    finally:
+        checker.close()
     rid, rule_id = str(uuid4()), str(uuid4())
     rules = {
         "kind": "engine",

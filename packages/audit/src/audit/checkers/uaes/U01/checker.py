@@ -3,17 +3,17 @@
 import re
 
 from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.inspection import APPROVAL_KINDS, BUBBLE, FORMATS, InspectionReports, bare, limits, read_inspection
-from audit.checker_lib.uaes.inspection_release import item_disposition, read_releases
+from audit.checker_lib.uaes.inspection import APPROVAL_KINDS, APPROVAL_NAMES, BUBBLE, EXEMPT_MARKS, EXEMPT_REPORTS, FORMATS, REPORTS, InspectionReports, bare, limits, read_inspection
+from audit.checker_lib.uaes.inspection_release import read_releases
 from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.contracts import SupplyNeed
-from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, version_of
-from audit.tools.compare import compact
+from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, related_files, version_of
+from audit.tools.compare import any_of, compact, same_unique
 from documents.table.address import ref
 
 
 @clause("IR:1", title="尺寸报告实测值列数与超差", formats=FORMATS, read=read_inspection)
-def dimension_measurements(inspection: InspectionReports) -> Verdict:
+def clause_1(inspection: InspectionReports) -> Verdict:
     inspection.readable()
     reports = inspection.reports("尺寸报告")
     if not reports:
@@ -49,7 +49,15 @@ def dimension_measurements(inspection: InspectionReports) -> Verdict:
         return ng("；".join(wrong) + "。", None)
     if outside:
         listed = "；".join(map(inspection.tables.named, outside[:8])) + ("等" if len(outside) > 8 else "")
-        approvals = inspection.approvals()
+        approvals = list(
+            {
+                item.audit_id: item
+                for item in (
+                    *related_files(inspection.batch, inspection.doc.file_version_id, APPROVAL_KINDS, customer="UAES"),
+                    *named_files(inspection.batch, inspection.doc.file_version_id, APPROVAL_NAMES),
+                )
+            }.values()
+        )
         unread_permit = has_unavailable_counterpart(inspection.batch, APPROVAL_KINDS, customer="UAES")
         if not approvals and unread_permit:
             return unable(f"{listed}；本批有无法读取的批准资料，尚不能确认是否覆盖该超差项。", None)
@@ -81,7 +89,7 @@ def dimension_measurements(inspection: InspectionReports) -> Verdict:
                 details.append(summary + "，仅笼统认可、未指向超差项")
                 continue
             acceptance = re.fullmatch(r"(?:同意|接受)第([^项]+)项尺寸偏差[，,]要求[:：]([^，,；;]+)[，,](?:本次实测超差予以接受|同意本次实测值)[。.]*", remark.strip())
-            if acceptance and approved and suppliers == {supplier} and supplier:
+            if acceptance and approved and supplier and same_unique(suppliers, (supplier,), key=lambda value: value) is True:
                 native.append((acceptance[1].strip(), compact(acceptance[2])))
             elif not approved:
                 # The form was read, but its customer authority/sign-off was not established.
@@ -92,7 +100,25 @@ def dimension_measurements(inspection: InspectionReports) -> Verdict:
         observed = read_releases(inspection.tables.reads.record, pending)
         states = []
         for index, requirement, inline in exceedances:
-            dispositions = {item_disposition(observed.get(version_of(item)), part, suppliers, index, requirement, indexes.count(index) == 1) for item in pending}
+            dispositions: set[str] = set()
+            for item in pending:
+                records = observed.get(version_of(item))
+                if not records or unresolved_subject:
+                    dispositions.add("unknown")
+                    continue
+                actions = set()
+                for event in records:
+                    if (event.part.value, event.item.value) != (part, index):
+                        continue
+                    issuer_ok = event.issuer.value.strip() in {"UAES", "联合汽车电子有限公司", "United Automotive Electronic Systems Co., Ltd."}
+                    supplier_ok = not event.supplier or suppliers == {event.supplier.value} and None not in suppliers
+                    scope_ok = compact(event.specification.value) == compact(requirement) if event.specification else indexes.count(index) == 1
+                    if not (issuer_ok and supplier_ok and scope_ok):
+                        actions.add("unclear")
+                    else:
+                        actions.add(event.action)
+                status = {frozenset(): "other", frozenset({"accepted"}): "covered", frozenset({"refused"}): "refused"}
+                dispositions.add(status.get(frozenset(actions), "unknown"))
             dispositions.update("covered" if requirement_text == compact(requirement) else "unknown" for item_index, requirement_text in native if item_index == index)
             if unresolved_subject or unverified_release or unread_permit or "unknown" in dispositions or {"covered", "refused"} <= dispositions:
                 states.append("unknown")
@@ -119,15 +145,15 @@ def dimension_measurements(inspection: InspectionReports) -> Verdict:
 
 
 @clause("IR:2", title="四报告要求列与实测值及OK", formats=FORMATS, read=read_inspection)
-def reported_results(inspection: InspectionReports) -> Verdict:
+def clause_2(inspection: InspectionReports) -> Verdict:
     inspection.readable()
-    reports, missing = inspection.all_reports()
+    reports, missing = inspection.by_titles(tuple(REPORTS))
     violations = ["文件缺少" + "、".join(missing)] if missing else []
     unknown, reminders, checked = [], [], 0
     for report in reports:
         rows = inspection.requirement_rows(report)
         if not rows:
-            mark = inspection.exemption(report)
+            mark = inspection.header_mark(report, EXEMPT_MARKS) if report.title in EXEMPT_REPORTS else None
             if mark is not None:
                 reminders.append(f"{report.sheet.title}整表标注“{mark}”，按豁免视为要求列有内容；提示：建议供应商书面确认图纸与规范确未规定对应试验")
                 continue
@@ -158,10 +184,10 @@ def reported_results(inspection: InspectionReports) -> Verdict:
 
 
 @clause("IR:3", title="有要求的报告供应商负责人签字与印章", formats=FORMATS, read=read_inspection)
-def supplier_signatures(inspection: InspectionReports) -> Verdict:
+def clause_3(inspection: InspectionReports) -> Verdict:
     inspection.readable()
-    reports, missing = inspection.all_reports()
-    applicable = [report for report in reports if inspection.requirement_rows(report) or inspection.exemption(report) is not None]
+    reports, missing = inspection.by_titles(tuple(REPORTS))
+    applicable = [report for report in reports if inspection.requirement_rows(report) or report.title in EXEMPT_REPORTS and inspection.header_mark(report, EXEMPT_MARKS) is not None]
     if not applicable and not missing:
         return na("四份报告均在，要求列都没有内容，本条没有须签字的报告（要求列本身按IR:2判）。", None)
     unsigned = ["文件缺少" + "、".join(missing)] if missing else []
@@ -192,9 +218,10 @@ def supplier_signatures(inspection: InspectionReports) -> Verdict:
             if fact.get("handwritten_signature") or fact.get("ink_seal"):
                 inspection.tables.reads.record(locator, "签署区的签名" if fact.get("handwritten_signature") else "签署区的印章", visual=True)
         marks = [fact.get("handwritten_signature") for _anchor, fact in facts]
-        if True in marks:
+        sign = any_of(marks)
+        if sign is True:
             signed.append(report.sheet.title)
-        elif None in marks:
+        elif sign is None:
             unknown.append(f"“{report.sheet.title}”供应商负责人处图片是否为手写签名")
         else:
             unsigned.append(f"“{report.sheet.title}”供应商负责人处没有手写签字")
@@ -216,9 +243,10 @@ def supplier_signatures(inspection: InspectionReports) -> Verdict:
                     visual=True,
                 )
             stamps.append(stamp)
-        if True in stamps:
+        seal = any_of(stamps)
+        if seal is True:
             seals.append(report.sheet.title)
-        elif None in stamps:
+        elif seal is None:
             open_seal = True
     if unsigned:
         return ng("；".join(unsigned) + "。", None)
@@ -232,9 +260,9 @@ def supplier_signatures(inspection: InspectionReports) -> Verdict:
 
 
 @clause("IR:4", title="同物料号与名称的气泡图及双向对齐", formats=FORMATS, read=read_inspection)
-def bubble_drawing(inspection: InspectionReports) -> Verdict:
+def clause_4(inspection: InspectionReports) -> Verdict:
     part, name = inspection.identity()
-    embedded = inspection.embedded_drawings()
+    embedded = inspection.matching_sheets(BUBBLE)
     found = named_files(inspection.batch, inspection.doc.file_version_id, BUBBLE)
     if not found and not embedded:
         if has_unavailable_counterpart(inspection.batch, BUBBLE, customer="UAES"):

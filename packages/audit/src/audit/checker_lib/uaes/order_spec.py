@@ -14,7 +14,8 @@ from audit.clause_scope import ClauseScope
 from audit.clauses import ClauseReadError, UnreadableOriginal, Verdict
 from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import GuardStop
-from audit.tools.visual import VisualFactsUnavailable, transcribe
+from audit.tools.compare import all_of, any_of
+from audit.tools.visual import VisualFactsUnavailable, is_present, transcribe
 
 # Facts, not a verdict: per-page coverage and located objects. A revision table has different signers.
 _SIDE = {"supplier_slot": ("供方", "供应商", "supplier"), "customer_slot": ("需方", "采购方", "顾客", "客户", "customer", "purchaser", "uaes", "联合汽车电子")}
@@ -128,18 +129,12 @@ _OFFICE_FIELDS = {
 
 
 @dataclass(frozen=True)
-class Confirmation:
-    """The answer given by a source and the basis for explaining it."""
-
-    value: bool | None
-    basis: str
-
-
-@dataclass(frozen=True)
-class OrderSignatures:
-    seal: Confirmation
-    both_signed: Confirmation
-    all_slots_checked: Confirmation
+class MarkInventory:
+    marks: dict[str, bool | None]
+    slots_complete: bool
+    seal_basis: str
+    signature_basis: str
+    coverage_basis: str
     blank_slot: str = ""
     unreadable_imprint: str = ""
     all_roles_inventoried: bool = False
@@ -150,19 +145,20 @@ def _unavailable(exc: Exception) -> bool:
     return isinstance(exc, VisualFactsUnavailable) or isinstance(exc, GuardStop) and exc.status == "UNABLE" or isinstance(exc, ModelUnavailable) and exc.code in ModelUnavailable.UNGRANTED
 
 
-def _office_signatures(item: AuditInput) -> tuple[OrderSignatures | Verdict, tuple[EvidenceSource, ...]]:
+def _office_signatures(item: AuditInput) -> tuple[MarkInventory | Verdict, tuple[EvidenceSource, ...]]:
     reading, error = read_visual_fields(item, _OFFICE_FIELDS, native=False, existential_fields=tuple(_OFFICE_FIELDS))
     if error:
         return error, reading.sources
-    imprints = [reading.state(field) for field in ("controlled", "contract")]
-    seal = True if "present" in imprints else False if all(value == "absent" for value in imprints) else None
-    signatures = [reading.state(field) for field in ("supplier", "customer")]
-    signed = False if "absent" in signatures else True if all(value == "present" for value in signatures) else None
-    complete = seal is True and signed is True and reading.state("blank") == "absent"
-    return OrderSignatures(
-        seal=Confirmation(seal, {True: "原件有受控章或供方签署栏合同章。", False: "原件未见受控章或供方签署栏合同章。", None: "原件印迹尚未核实。"}[seal]),
-        both_signed=Confirmation(signed, {True: "供需双方均有负责人签字。", False: "未见供需双方均有负责人签字；不能据此把内部修订栏记作已设未签栏。", None: "供需双方负责人签字尚未核实。"}[signed]),
-        all_slots_checked=Confirmation(complete, "受控章或供方签署栏合同章已核实，供需双方均签字且无空白责任栏。" if complete else "供需双方责任签署栏尚未全部核实。"),
+    marks = {name: is_present(reading.state(name), unreadable=None) for name in ("controlled", "contract", "supplier", "customer")}
+    seal = any_of(marks[name] for name in ("controlled", "contract"))
+    signed = all_of(marks[name] for name in ("supplier", "customer"))
+    covered = reading.state("blank") == "absent"
+    return MarkInventory(
+        marks,
+        covered,
+        {True: "原件有受控章或供方签署栏合同章。", False: "原件未见受控章或供方签署栏合同章。", None: "原件印迹尚未核实。"}[seal],
+        {True: "供需双方均有负责人签字。", False: "未见供需双方均有负责人签字；不能据此把内部修订栏记作已设未签栏。", None: "供需双方负责人签字尚未核实。"}[signed],
+        "受控章或供方签署栏合同章已核实，供需双方均签字且无空白责任栏。" if covered and signed and seal else "供需双方责任签署栏尚未全部核实。",
         blank_slot="存在已设但空白未签的供需责任签署栏，签署不闭环。" if reading.state("blank") == "present" else "",
         unreadable_imprint="原件存在疑似印迹但章内标识不可辨，请人工复核。" if reading.state("unreadable_imprint") == "present" else "",
     ), reading.sources
@@ -194,12 +190,12 @@ def confirm_box(page, box, kind, state):
     return isinstance(raw, dict) and raw.get("visible") is True
 
 
-def _page_signatures(path: Path, witness) -> OrderSignatures:
+def _page_signatures(path: Path, witness) -> MarkInventory:
     import fitz
 
     signed: set[str] = set()
     blanks: list[str] = []
-    seals: list[int] = []
+    seals: dict[str, int] = {}
     suspect: list[int] = []
     notes: list[str] = []
     # Pages the reading answered for, pages without an unconfirmed slot or imprint, pages whose slots it reported complete.
@@ -304,7 +300,10 @@ def _page_signatures(path: Path, witness) -> OrderSignatures:
                         else:
                             signed.add(kind)
                     else:
-                        (suspect if kind == "unreadable_stamp" else seals).append(n)
+                        if kind == "unreadable_stamp":
+                            suspect.append(n)
+                        else:
+                            seals.setdefault(kind, n)
                 # A native role-labelled signature field that the visual inventory missed is an unconfirmed slot on this
                 # page; mere mentions of suppliers in technical prose do not count.
                 for text, rect in native_roles[n]:
@@ -337,11 +336,10 @@ def _page_signatures(path: Path, witness) -> OrderSignatures:
         *([f"{pages_text(looked - slots_complete)}的责任签署栏未报告看全，不能据此认定签署闭环"] if seals and not missing and looked - slots_complete else []),
     ]
     incomplete_basis = f"原件共{count}页，已看过{len(looked)}页；" + ("已有定位的有效印迹；" if seals else "") + "；".join(gaps or ["证据不全"]) + "，不能据此判定无章、未签或全部签齐" + note + "。"
-    seal = True if seals else False if seal_known else None
     role_state = True if not missing else False if all_roles else None
     seal_basis = incomplete_basis
     if seals:
-        seal_basis = f"第{seals[0]}页有受控章或供方签署栏合同章。"
+        seal_basis = f"第{next(iter(seals.values()))}页有受控章或供方签署栏合同章。"
     elif seal_known:
         seal_basis = f"已逐页看过原件全部{count}页，未见受控章或供应商签署栏合同章（原件图像目视识读，请对照原件核实）。"
     role_basis = incomplete_basis
@@ -349,10 +347,18 @@ def _page_signatures(path: Path, witness) -> OrderSignatures:
         role_basis = "供需双方责任签署栏均已定位到签字。"
     elif role_state is False:
         role_basis = f"已逐页看过原件全部{count}页，未见{'、'.join(missing)}责任签署栏的负责人签字（未见设栏，不是已设栏空白；原件图像目视识读，请对照原件核实）{stamp_note}" + note + "。"
-    return OrderSignatures(
-        seal=Confirmation(seal, seal_basis),
-        both_signed=Confirmation(role_state, role_basis),
-        all_slots_checked=Confirmation(complete, f"第{seals[0]}页有受控章或供方签署栏合同章；已核过全部{count}页，供需双方责任签署栏均有签字且无空白栏。" if complete else incomplete_basis),
+    return MarkInventory(
+        marks={
+            "supplier": True if "supplier_slot" in signed else (False if all_roles else None),
+            "customer": True if "customer_slot" in signed else (False if all_roles else None),
+            # Once one acceptable imprint was located the reader did not need to inventory its alternatives.
+            "controlled": True if "controlled_stamp" in seals else (False if not seals and seal_known else None),
+            "contract": True if "contract_seal" in seals else (False if not seals and seal_known else None),
+        },
+        slots_complete=bool(count and len(slots_complete) == count),
+        seal_basis=seal_basis,
+        signature_basis=role_basis,
+        coverage_basis=f"第{next(iter(seals.values()))}页有受控章或供方签署栏合同章；已核过全部{count}页，供需双方责任签署栏均有签字且无空白栏。" if complete else incomplete_basis,
         blank_slot="；".join(blanks) + "，签署不闭环" + note + "。" if blanks else "",
         unreadable_imprint=f"第{suspect[0]}页已定位疑似印迹，章内受控或合同标识不可辨，请人工复核。" if suspect else "",
         all_roles_inventoried=all_roles,
@@ -360,11 +366,11 @@ def _page_signatures(path: Path, witness) -> OrderSignatures:
     )
 
 
-def read_signatures(doc: Original, item: AuditInput) -> tuple[OrderSignatures | Verdict, AuditEvidence, ClauseScope]:
+def read_signatures(doc: Original, item: AuditInput) -> tuple[MarkInventory | Verdict, AuditEvidence, ClauseScope]:
     reads = OriginalReads(doc)
     if doc.path.suffix.lower() == ".pdf":
         try:
-            facts: OrderSignatures | Verdict = _page_signatures(doc.path, reads.record)
+            facts: MarkInventory | Verdict = _page_signatures(doc.path, reads.record)
         except (OSError, RuntimeError, ValueError) as exc:
             if not reads.sources:
                 raise UnreadableOriginal("无法读取PDF原件，未取得审核结论。", reads.evidence) from exc

@@ -66,14 +66,5 @@
       "severity": "A"
     }
   ],
-  "directory_coverage": "complete",
-  "checker_binding": {
-    "PSW:1": "checker:create_audit",
-    "PSW:2": "checker:create_audit",
-    "PSW:3": "checker:create_audit",
-    "PSW:4": "checker:create_audit",
-    "PSW:5": "checker:create_audit",
-    "PSW:6": "checker:create_audit",
-    "PSW:7": "checker:create_audit"
-  }
+  "directory_coverage": "complete"
 }

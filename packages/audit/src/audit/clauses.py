@@ -190,19 +190,22 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
 
 @overload
 def clause(
-    identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, read: Callable[[Original, GroupContextInput], AbstractContextManager[tuple[_F, Finish]]]
+    identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, read: Callable[[Original, GroupContextInput], AbstractContextManager[tuple[_F, Finish] | Verdict]]
 ) -> Callable[[Callable[[_F], Verdict]], Clause]: ...
 
 
 def clause(identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, read=None):
-    """Name a decision. An optional reader opens its domain facts and attaches the evidence before closing them."""
+    """Name a decision. A reader owns the facts and evidence, or returns an early source availability result."""
 
     def declare(check):
         if read is None:
             return Clause(identifier, title, formats, check)
 
         def check_original(doc: Original, batch: GroupContextInput) -> Verdict:
-            with read(doc, batch) as (facts, finish):
+            with read(doc, batch) as reading:
+                if isinstance(reading, Verdict):
+                    return reading
+                facts, finish = reading
                 try:
                     decision = check(facts)
                 except Exception as exc:

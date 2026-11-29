@@ -36,13 +36,19 @@ from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.contracts import SupplyNeed
 from audit.engine.rule_engine import Decision, GuardStop
 from audit.tools.batch import candidate_files, original_name
-from audit.tools.compare import compact
+from audit.tools.compare import all_of, compact, match_by_keys, missing
+from audit.tools.visual import is_present
 
 
 @clause("MSL:1", title="材料产品及分供清单非备注字段不得为空，字段缺失与内容为空分开计", formats=FORMATS, read=read_material_list)
-def material_fields(form: MaterialList) -> Verdict:
+def clause_1(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
-    missing: list[str] = []
+    absent_fields: list[str] = []
+
+    def required_labels(schema: dict, observed) -> list[str]:
+        seen = {name for name, spellings in schema.items() if any(label_contains(text, spellings) for text in observed)}
+        return missing(schema, seen)
+
     empty: list[Any] = []
     unknown: list[Any] = []
     checked = 0
@@ -50,10 +56,8 @@ def material_fields(form: MaterialList) -> Verdict:
         section = required_section(sheet, "材料清单区")
         header, serial = section.resolved.header_row, section.column("材料序号")
         # Header fields: labels above the table, each with its value right of it.
-        labels = {cell: cell_text(cell) for cell in form.header_area(sheet, header)}
-        for name, spellings in HEADER_REQUIRED.items():
-            if not any(label_contains(text, spellings) for text in labels.values()):
-                missing.append(f"表头“{name}”")
+        labels = [cell_text(cell) for cell in form.header_area(sheet, header)]
+        absent_fields.extend(f"表头“{name}”" for name in required_labels(HEADER_REQUIRED, labels))
         for name, aliases in HEADER_FIELDS.items():
             cells = form.beside(ctx, sheet, aliases)
             if len(cells) != 1:
@@ -75,9 +79,7 @@ def material_fields(form: MaterialList) -> Verdict:
             own = any(compact(field) in compact("".join(texts)) for field in OWN_FIELDS)
             group = None if own else next((name for name in CHOICE_GROUPS if name in compact(texts[0])), None)
             leaves[column] = (form.leaf_label(texts), group)
-        for name, spellings in RECORD_REQUIRED.items():
-            if not any(label_contains(text, spellings) for text in heads.values()):
-                missing.append(f"表体“{name}”列")
+        absent_fields.extend(f"表体“{name}”列" for name in required_labels(RECORD_REQUIRED, heads.values()))
         pictures = form.pictures(sheet)
         for row in section.rows("材料序号"):
             index = row.row_index
@@ -102,8 +104,8 @@ def material_fields(form: MaterialList) -> Verdict:
             first = {group: min(column for column, (_label, member) in leaves.items() if member == group) for group in empty_groups}
             empty.extend(Place.of(f"第{index}行{group}（未选择）", sheet, index, first[group]) for group in sorted(empty_groups))
     parts = []
-    if missing:
-        parts.append(f"字段缺失{len(missing)}项（模板中没有这一字段）：" + "、".join(missing))
+    if absent_fields:
+        parts.append(f"字段缺失{len(absent_fields)}项（模板中没有这一字段）：" + "、".join(absent_fields))
     if empty:
         parts.append(f"内容为空{len(empty)}处（有该字段但未填写）：" + "；".join(map(form.tables.named, empty[:12])) + ("等" if len(empty) > 12 else ""))
     if parts:
@@ -116,7 +118,7 @@ def material_fields(form: MaterialList) -> Verdict:
 
 
 @clause("MSL:2", title="必签三方签字与按模板设置的附加签署栏", formats=FORMATS, read=read_material_list)
-def signatures(form: MaterialList) -> Verdict:
+def clause_2(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
     sheets = form.lists(ctx)
     blank: list[str] = []
@@ -162,7 +164,8 @@ def signatures(form: MaterialList) -> Verdict:
         problems.append("附加签署栏" + "、".join(extra_blank) + "空白，签署不闭环")
     if problems:
         return ng("材料产品及分供清单" + "；".join(problems) + "。", None)
-    values, _unreadable = form.visual_observation(fields)
+    observed = form.visual_observation(fields)
+    values = {name: is_present(observed.state(name), unreadable=None) for name in fields}
     must = [SIGNATURES[int(name.split("_")[1])].replace("签字", "") for name, value in values.items() if name.startswith("must_") and value is False]
     extra = [extra_names[name] for name, value in values.items() if name in extra_names and value is False]
     if must:
@@ -173,14 +176,14 @@ def signatures(form: MaterialList) -> Verdict:
         problems.append("供应商侧签署区没有印章，签署不闭环")
     if problems:
         return ng("材料产品及分供清单" + "；".join(problems) + "。", None)
-    if any(value is None for value in values.values()):
+    if all_of(values.values()) is None:
         return unable("签字或印章尚未能从原件全部核实，需人工复核。", None)
     layer = "；模板设有附加签署栏" + "、".join(dict.fromkeys(supplier_extra)) + "，均已签署" if supplier_extra else "；模板未设附加签署栏，不计缺项"
     return ok("供应商负责工程师、UAES NE工程师、UAES SQD/SQE工程师三方均已签字" + layer + "。", None)
 
 
 @clause("MSL:3", title="同批图纸的零件名称与零件号一致", formats=FORMATS, read=read_material_list)
-def drawing_identity(form: MaterialList) -> Verdict:
+def clause_3(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
     sheets = form.lists(ctx)
     if len(sheets) != 1:
@@ -242,7 +245,7 @@ def drawing_identity(form: MaterialList) -> Verdict:
 
 
 @clause("MSL:4", title="按材料或外协工序逐项双向溯源", formats=FORMATS, read=read_material_list)
-def material_traceability(form: MaterialList) -> Verdict:
+def clause_4(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
     flows = candidate_files(form.batch, form.doc.file_version_id, FLOW, customer="UAES")
     if flows.missing:
@@ -255,12 +258,8 @@ def material_traceability(form: MaterialList) -> Verdict:
         return unable("流程图未读到可定位的节点；不能据此判不存在。", None)
     pending, missing, matched = [], [], []
     for left, right in ((records, nodes), (nodes, records)):
-        index = {(r.kind, key): r for r in right for key in r.keys()}
         kinds = {r.kind for r in right}
-        for entry in left:
-            if entry.required is False:
-                continue
-            same = next((index[entry.kind, key] for key in sorted(entry.keys()) if (entry.kind, key) in index), None)
+        for entry, same in match_by_keys((r for r in left if r.required is not False), right, keys=lambda r: ((r.kind, key) for key in sorted(r.keys()))):
             if same:
                 matched.append(f"{entry.where}“{entry.text}”↔{same.where}“{same.text}”")
             elif left is nodes and entry.kind not in kinds and entry.required and entry.keys() and entry.kind in known:

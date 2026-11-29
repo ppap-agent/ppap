@@ -1,31 +1,28 @@
-"""UAES U05: measurement system analysis clause checks."""
+"""Read measurement plans, reports, fields and their original positions."""
 
 from __future__ import annotations
 
 import json
 import re
 import unicodedata
-from collections import Counter
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from documents.files.text_rows import scanned_pages
+from documents.files.text_rows import pdf_page_text, scanned_pages
 
-from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes.control_plan import UaesControlPlan, operation_owners
+from audit.checker_lib.uaes.control_plan import PlanFacts, operation_owners
 from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.excel import UaesExcelAgent
 from audit.checker_lib.uaes.resources import capability, combine, control_plan, pgqp1
 from audit.checker_lib.uaes.resources import msa as resources
 from audit.checker_lib.uaes.scoped_text import read_facts
-from audit.checker_lib.uaes.special_characteristics import labelled_number, number_label, parts_in
-from audit.checker_lib.uaes.tables import sheet_extent
-from audit.contracts import EvidenceSource
+from audit.checker_lib.uaes.special_characteristics import number_label
+from audit.checker_lib.uaes.table_read import TableRead, read_tables
+from audit.checker_lib.uaes.tables import required_section, sheet_extent
+from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
-from audit.engine.rule_engine.context import unable
-from audit.tools.batch import original_name
+from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 
 _MSA, _PGQP1, _CP, _LISTS = "测量系统分析评价", "E12", "控制计划", ("过程特殊特性清单", "T12")
@@ -217,6 +214,7 @@ class Report:
     place: Any = None
     # Separately anchored conclusion and metric evidence.
     result_cells: tuple = ()
+    identity_cells: tuple = ()
     dimension_units: frozenset[str] = frozenset()
     supports: dict[str, list[str]] = field(default_factory=dict)
     pdf_evidence: list[EvidenceSource] = field(default_factory=list)
@@ -231,6 +229,15 @@ class Report:
 
     def named(self, gauge: str) -> bool:
         return any(_same_gauge(gauge, name) for name in self.names)
+
+
+@dataclass(frozen=True)
+class LocatedMethod:
+    owners: tuple[str, ...]
+    text: str
+    place: Place
+    owner_places: tuple[Place, ...]
+    row: int
 
 
 @dataclass
@@ -375,7 +382,7 @@ def literal_support(role: str, value: str) -> str | None:
     return None
 
 
-def read_statements(reports: list[Report]) -> dict[tuple[str, str], str]:
+def read_statements(reports: list[Report], *, approved_grr: Decimal, reject_grr: Decimal, minimum_ndc: Decimal) -> dict[tuple[str, str], str]:
     """One optional read per audited original, irrespective of its number of studies."""
     candidates: dict[tuple[str, str], None] = {}
     for report in reports:
@@ -384,7 +391,7 @@ def read_statements(reports: list[Report]) -> dict[tuple[str, str], str]:
         for value in report.conclusions:
             if literal_rating(value) is None:
                 candidates["conclusion", value] = None
-        roles = (["approval", "correction"] if report.grr is not None and 10 < report.grr <= 30 else []) + (["waiver"] if report.ndc is not None and report.ndc < 5 else [])
+        roles = (["approval", "correction"] if report.grr is not None and approved_grr < report.grr <= reject_grr else []) + (["waiver"] if report.ndc is not None and report.ndc < minimum_ndc else [])
         for role in roles:
             for value in report.supports.get(role, []):
                 if literal_support(role, value) is None:
@@ -441,45 +448,97 @@ def support(report: Report, facts: dict, *roles: str) -> str:
     return "absent"
 
 
-class UaesMsa(UaesExcelAgent):
-    """Apply row scope, anchored GR&R conclusions, and same-part fallback-list coverage."""
+FORMATS = frozenset({".pdf", ".xlsx", ".xlsm", ".xls"})
 
-    DOCUMENT_MODULE = resources
 
-    EXTRA_RESOURCE = combine(resources.DOCUMENT, pgqp1.DOCUMENT, control_plan.DOCUMENT)
+class MsaFacts(TableRead):
+    """One scoped read of a measurement suite; no business verdicts are produced here."""
 
-    @staticmethod
-    def below(sheet: Sheet, aliases: tuple[str, ...]) -> list[str]:
-        """Values written in the cell under each label cell (a header row over its value row)."""
-        wanted = {compact(alias) for alias in aliases}
-        rows, columns = sheet_extent(sheet)
-        values = []
-        for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
-            if compact(cell.value()) not in wanted:
-                continue
-            merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, cell.row_index, cell.col_index)
-            value = sheet.cell((merged.max_row if merged else cell.row_index) + 1, cell.col_index).value()
-            if str(value or "").strip():
-                values.append(str(value).strip())
-        return values
+    section = staticmethod(required_section)
+
+    def named(self, location: str) -> str:
+        return self.facts.named(location)
+
+    def open_item(self, item: AuditInput, document: Any, *, allow_empty_pdf: bool = False):
+        return self.facts.reading(item, document.PDF_SPECS, tuple(sheet.canonical_name for sheet in document.DOCUMENT[0]), allow_empty_pdf=allow_empty_pdf)
+
+    def pdf_mentions(self, *words: str) -> bool:
+        if self.doc.path.suffix.lower() != ".pdf":
+            return False
+        text = compact("".join(pdf_page_text(str(self.doc.path))))
+        return any(compact(word) in text for word in words)
+
+    def cite_report(self, report: Report) -> None:
+        for cell in (*report.identity_cells, *report.study_cells, *report.result_cells):
+            self.cite(*cell)
+        self.facts.reads.include(report.pdf_evidence)
+
+    def cite_feature(self, where: str) -> None:
+        for cell in self.__dict__.get("_feature_cells", {}).get(where, ()):
+            self.cite(*cell)
 
     def plan_part(self, ctx: RuleContext, plan) -> str | None:
         """The one part number the same-round control plan states; None when it is not legible."""
-        with self.reading(ctx, plan, control_plan):
-            agent = UaesControlPlan(plan, self.rule)
-            assert agent._rule_resource is not None
+        with self.open_item(plan, control_plan):
+            reader = PlanFacts(self.doc, self.batch, self.facts)
             try:
-                return agent.part_number(RuleContext(None, ctx.workbook, agent._rule_resource))
+                return reader.part_number(ctx)
             except GuardStop:
                 return None
 
-    def only(self, kind: str, label: str):
-        files = self.batch_files(kind)
-        if not files:
-            return None
-        if len(files) > 1:
-            raise unable(f"同批次有多份{label}，尚不能确定按哪一份核对。")
-        return files[0]
+    def column_values(self, item: AuditInput, layout: Any, sheet_name: str, section_name: str, column: str) -> list[str]:
+        """Read this labelled table column, possibly spanning several sheets."""
+        values: list[str] = []
+        with self.open_item(item, layout) as ctx:
+            for sheet in Table(ctx).find_sheets(sheet_name, on_missing=Decision.IGNORE):
+                try:
+                    section = sheet.section(section_name)
+                except GuardStop:
+                    continue
+                values.extend(text for row in section.rows(column) if (text := _text(row.value(column))))
+        return values
+
+    def operation_rows(
+        self,
+        item: AuditInput,
+        layout: Any,
+        sheet_name: str,
+        section_name: str,
+        owner: str,
+        method: str,
+    ) -> tuple[int, bool, list[LocatedMethod]]:
+        """Original measurement methods with the operation names owning each row and their positions."""
+        observed: list[LocatedMethod] = []
+        count, has_owner = 0, False
+        with self.open_item(item, layout) as ctx:
+            for sheet in Table(ctx).find_sheets(sheet_name, on_missing=Decision.IGNORE):
+                try:
+                    section = sheet.section(section_name)
+                    columns = section.columns(optional=(owner,))
+                except GuardStop:
+                    continue
+                rows = list(section.rows(method))
+                if not rows:
+                    continue
+                count += len(rows)
+                if owner not in columns:
+                    continue
+                has_owner = True
+                owner_col = columns[owner].header_col
+                anchor_rows: dict[int, tuple[int, ...]] = {}
+                owners = operation_owners(sheet, owner_col, range(rows[0].row_index, rows[-1].row_index + 1), set(), anchors=anchor_rows)
+                for row in rows:
+                    idx = row.row_index
+                    observed.append(
+                        LocatedMethod(
+                            owners.get(idx, ()),
+                            _text(row.value(method)),
+                            Place.of(f"“{sheet.title}”第{idx}行", sheet, idx, row.columns[method].header_col),
+                            tuple(Place.of(f"“{sheet.title}”第{anchor}行", sheet, anchor, owner_col) for anchor in anchor_rows.get(idx, ())),
+                            idx,
+                        )
+                    )
+        return count, has_owner, observed
 
     def grid(self, ctx: RuleContext, ws: Any) -> dict[tuple[int, int], str]:
         """Every written cell of a sheet as text. A formula error elsewhere on the sheet (a scratch area) is plain text
@@ -528,19 +587,19 @@ class UaesMsa(UaesExcelAgent):
         return values
 
     def mine(self, item: Any) -> bool:
-        return item is self.audit_file or getattr(item, "audit_id", None) == self.audit_file.audit_id
+        return item is self.target or getattr(item, "audit_id", None) == self.target.audit_id
 
     def suite(self) -> list[Any]:
         """This file and the same-round MSA originals, in file order (by the uploaded file name)."""
-        return sorted([self.audit_file, *self.batch_files(_MSA)], key=lambda item: original_name(item))
+        return sorted([self.target, *self.batch_files(_MSA)], key=lambda item: original_name(item))
 
-    def workbook_of(self, ctx: RuleContext, item: Any):
+    def workbook_of(self, ctx: RuleContext, item: Any, *, allow_empty_pdf: bool = False):
         """The workbook of `item` read under the MSA resource; this file's own workbook for itself."""
         if self.mine(item):
             from contextlib import nullcontext
 
             return nullcontext(ctx)
-        return self.reading(ctx, item, resources)
+        return self.open_item(item, resources, allow_empty_pdf=allow_empty_pdf)
 
     @staticmethod
     def plan_headers(grid: dict) -> list[tuple[int, dict[str, int]]]:
@@ -577,7 +636,7 @@ class UaesMsa(UaesExcelAgent):
             else:
                 found = []
                 with self.workbook_of(ctx, item):
-                    for ws in ctx.workbook.worksheets:
+                    for ws in ctx.workbook.worksheets if ctx.workbook is not None else ():
                         report = self.sheet_report(ctx, item, ws)
                         if report is not None:
                             found.append(report)
@@ -586,91 +645,6 @@ class UaesMsa(UaesExcelAgent):
 
     def all_reports(self, ctx: RuleContext) -> list[Report]:
         return [report for item in self.suite() for report in self.reports_of(ctx, item)]
-
-    @rule("MSA计划表五类核心字段与控制计划量具覆盖")
-    def rule_1(self, ctx: RuleContext):
-        rows, tables = self.plans(ctx, self.audit_file)
-        if not tables:
-            if pages := scanned_pages(str(self.audit_file.file_url)):
-                raise unable(f"原件第{'、'.join(map(str, pages))}页没有文字层（扫描件），尚不能确认本文件是否含测量系统分析计划表，需人工复核。")
-            return "NA", "不适用：本文件不含测量系统分析计划表（没有同时含量具名称类与测量项目/测量参数/测量特性类列头的清单表），本条判定对象不在本文件。"
-        problems, notes = [], []
-        for table in tables:
-            missing = [label for name, label in _CORE_LABEL.items() if name not in table["columns"]]
-            if missing:
-                problems.append(f"计划表“{table['sheet']}”没有{'、'.join(missing)}列（该核心字段在每一行均为空）")
-            if "序号" not in table["columns"]:
-                problems.append(f"计划表“{table['sheet']}”没有序号/NO列")
-        if not rows:
-            return "NG", "测量系统分析计划表没有任何有效行。"
-        for row in rows:
-            where = self.named(row.place) if row.place is not None else f"“{row.sheet}”第{row.row}行"
-            if "序号" in row.values and not row.values["序号"]:
-                problems.append(f"{where}序号/NO为空")
-            for name in _CORE:
-                if name not in row.values:
-                    continue
-                value = _c(row.values[name])
-                label = _CORE_LABEL[name]
-                if not value:
-                    problems.append(f"{where}{label}为空")
-                elif name == "计划分析类型":
-                    if value in _PLACEHOLDERS or value in _DECLARED_NA:
-                        problems.append(f"{where}计划分析类型填的是占位词“{row.values[name]}”")
-                    elif not any(term in value for term in _ANALYSIS):
-                        problems.append(f"{where}计划分析类型“{row.values[name]}”未写明GR&R、Kappa、Cgk、稳定性、偏倚、线性中的任一种")
-                elif value in _PLACEHOLDERS and value not in _DECLARED_NA:
-                    problems.append(f"{where}{label}填的是占位词“{row.values[name]}”")
-            if row.values.get("_extra"):
-                notes.append(f"{where}{row.values['_extra']}为空")
-        coverage, skipped = self.cp_coverage(ctx, rows)
-        if coverage:
-            problems.append(coverage)
-        hint = ("；提示：" + "；".join(notes[:3]) + ("等" if len(notes) > 3 else "") + "（非核心字段，不影响结论）") if notes else ""
-        if skipped:
-            hint += f"；提示：控制计划中以下测量技术未纳入量具覆盖核对（不是本条所列可变数据量具或计数型专用检具，或属全自动设备/破坏性化学、金相试验）：{'、'.join(skipped[:8])}"
-        if problems:
-            return "NG", "；".join(problems[:6]) + ("等" if len(problems) > 6 else "") + "。" + hint
-        return "PASS", f"测量系统分析计划表全部{len(rows)}个有效行的序号及五类核心字段均已填写，计划分析类型明确，控制计划中的量具均有对应行。" + hint
-
-    def cp_coverage(self, ctx: RuleContext, rows: list[PlanRow]) -> tuple[str, list[str]]:
-        """(the control plan gauges without a plan row, the techniques left out of the coverage check)."""
-        plans = self.batch_files(_CP)
-        if not plans:
-            return "", ["（同批次没有控制计划，未核对覆盖）"]
-        techniques: dict[str, str] = {}
-        for plan in plans:
-            with self.reading(ctx, plan, control_plan):
-                for sheet in Table(ctx).find_sheets("控制计划", on_missing=Decision.IGNORE):
-                    try:
-                        section = sheet.section("控制计划区")
-                    except GuardStop:
-                        continue
-                    for row in section.rows("评价测量技术"):
-                        text = _text(row.value("评价测量技术"))
-                        if text:
-                            techniques.setdefault(text, original_name(plan))
-        if not techniques:
-            raise unable("同批次控制计划未读到“评价测量技术”列内容，尚不能核对计划表的量具覆盖，需人工复核。")
-        planned = {gauge_family(row.gauge) or _c(row.gauge) for row in rows}
-        missing, skipped = [], []
-        for technique in techniques:
-            words = _c(technique)
-            if any(term in words for term in ("金相", "化学", "光谱", "自动", "传感", "设备参数")):
-                skipped.append(technique)
-                continue
-            families = {canonical for table in (_VARIABLE, _ATTRIBUTE) for canonical, spellings in table.items() if any(spelling in words for spelling in spellings)}
-            if "检具" in families and families - {"检具"}:
-                families.discard("检具")
-            if not families:
-                skipped.append(technique)
-                continue
-            for family in sorted(families):
-                if family not in planned and family not in missing:
-                    missing.append(family)
-        if missing:
-            return f"控制计划“测量技术/评价方法”列使用的{'、'.join(missing)}在测量系统分析计划表中没有对应行", skipped
-        return "", skipped
 
     def suite_plan(self, ctx: RuleContext) -> tuple[list[PlanRow], Any, list[str]]:
         """(the union of the suite's plan rows, the suite's main file, files whose plan pages are scanned)."""
@@ -689,18 +663,6 @@ class UaesMsa(UaesExcelAgent):
                     seen[key] = row
                     rows.append(row)
         return rows, main or self.suite()[0], scanned
-
-    @staticmethod
-    def checked(report: Report) -> str:
-        """What was actually read and checked on a passing report, in the report's own terms."""
-        said = "；".join(report.conclusions)
-        if report.kind == "GRR":
-            return f"{report.label}结论“{said}”，%GRR {_fmt(report.grr)}%，ndc {_fmt(report.ndc)}"
-        if report.kind == "Kappa":
-            values = report.overall or report.kappas
-            which = "总体Kappa" if report.overall else "Kappa值"
-            return f"{report.label}结论“{said}”，{which}{'、'.join(_fmt(v) for v in values)}均不低于0.75"
-        return f"{report.label}结论“{said}”（计数型分析，没有Kappa值）"
 
     def file_gauges(self, ctx: RuleContext, item: Any) -> list[str]:
         """The gauges a suite file is about: those its reports name, then the one its file name names."""
@@ -726,7 +688,7 @@ class UaesMsa(UaesExcelAgent):
     def pgqp1_rows(self, ctx: RuleContext, item: Any, *, exact_part: bool = False) -> tuple[list[tuple[int, str, str, str]], set[str], bool]:
         """((row, item, SC value, equipment) of the important-characteristic list, part numbers, whether a PGQP1 sheet exists)."""
         rows, parts, sheets = [], set(), False
-        with self.reading(ctx, item, pgqp1):
+        with self.open_item(item, pgqp1):
             for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
                 sheets = True
                 parts |= {(value.strip() if exact_part else _c(value).upper()) for value in self.glabel(self.grid(ctx, sheet.ws), capability.PGQP1_PART) if _c(value) not in _PLACEHOLDERS}
@@ -740,170 +702,14 @@ class UaesMsa(UaesExcelAgent):
                         self.__dict__.setdefault("_feature_cells", {})[f"PGQP1第{row.row_index}行"] = [(sheet.ws, row.row_index, row.columns[col].header_col) for col in ("特殊特性", "测量设备")]
         return rows, parts, sheets
 
-    @rule("PGQP1重要特性计数型量具的Kappa独立文件")
-    def rule_3(self, ctx: RuleContext):
-        plans = self.batch_files(_PGQP1)
-        if not plans:
-            self.need("采购件质量计划（PGQP1）")
-            return "NG", "同批次没有包含PGQP1表的《采购件质量计划》文件。"
-        if len(plans) > 1:
-            raise unable("同批次有多份采购件质量计划，尚不能确定按哪一份核对，需人工复核。")
-        rows, parts, sheets = self.pgqp1_rows(ctx, plans[0])
-        if not sheets:
-            return "NG", "同批次《采购件质量计划》中没有PGQP1表。"
-        counting, mixed = [], []
-        for row, name, special, gauge in rows:
-            kind = gauge_kind(gauge)
-            if kind == "mixed":
-                mixed.append(f"第{row}行“{name}”测量设备“{gauge}”")
-            elif kind == "counting" and any(term in _c(gauge) for term in ("通止规", "塞规", "塞尺", "检具")):
-                counting.append((row, name, special, gauge))
-        if not counting:
-            if mixed:
-                raise unable("PGQP1" + "；".join(mixed[:3]) + "写法无法判定是否属计数型，移交工程裁定。")
-            return "PASS", "PGQP1重要特性中没有通止规、塞规、塞尺等计数型量具项目，本条无判定对象。"
-        if len(parts) != 1:
-            raise unable(f"采购件质量计划PGQP1的零件号未能唯一读取（读到：{'、'.join(sorted(parts)) or '无'}），尚不能确认同零件号的Kappa文件，需人工复核。")
-        part = next(iter(parts))
-        kappas = [report for report in self.all_reports(ctx) if report.kind == "Kappa"]
-        missing = []
-        for row, name, special, gauge in counting:
-            same = [report for report in kappas if part in {p.upper() for p in report.parts}]
-            covered = [report for report in same if any(term and term in report.text for term in (_c(name), _c(special)))]
-            if not covered:
-                if not kappas:
-                    why = "同批次没有Kappa研究"
-                elif not same:
-                    why = f"同批次没有零件号为{part}的Kappa研究"
-                else:
-                    why = f"零件号为{part}的Kappa研究（{'、'.join(r.label for r in same[:3])}）没有载明该特性"
-                missing.append(f"PGQP1第{row}行“{name}”（{special}）使用{gauge}，{why}")
-        tail = ("；另有" + "；".join(mixed[:2]) + "写法无法判定是否属计数型，移交工程裁定") if mixed else ""
-        if missing:
-            self.need("Kappa报告", part=part)
-            return "NG", "；".join(missing[:4]) + ("等" if len(missing) > 4 else "") + "。" + tail
-        if mixed:
-            raise unable("PGQP1" + "；".join(mixed[:3]) + "写法无法判定是否属计数型，移交工程裁定，需人工复核。")
-        return "PASS", f"PGQP1重要特性中{len(counting)}个计数型量具项目均有同零件号{part}、载明所判特性的Kappa研究。"
-
-    @rule("控制计划出货检验/GP12人为检测的Kappa独立文件")
-    def rule_4(self, ctx: RuleContext):
-        plans = self.batch_files(_CP)
-        if not plans:
-            self.need("控制计划")
-            return "NG", "同批次没有《控制计划》。"
-        results = []
-        for plan in plans:
-            results.append(self.human_checks(ctx, plan))
-        status = "NG" if any(s == "NG" for s, _r in results) else "UNABLE" if any(s == "UNABLE" for s, _r in results) else "PASS"
-        reason = "；".join(f"《{original_name(plan)}》：{r}" for plan, (s, r) in zip(plans, results) if s == status or status == "PASS")
-        if status == "UNABLE":
-            raise unable(reason)
-        return status, reason
-
-    def human_checks(self, ctx: RuleContext, plan: Any) -> tuple[str, str]:
-        manual, read, named = [], 0, False
-        with self.reading(ctx, plan, control_plan):
-            for sheet in Table(ctx).find_sheets("控制计划", on_missing=Decision.IGNORE):
-                try:
-                    section = sheet.section("控制计划区")
-                    columns = section.columns(optional=("工序名称",))
-                except GuardStop:
-                    continue
-                rows = list(section.rows("评价测量技术"))
-                if not rows:
-                    continue
-                read += len(rows)
-                if "工序名称" not in columns:
-                    continue
-                named = True
-                owners = operation_owners(sheet, columns["工序名称"].header_col, range(rows[0].row_index, rows[-1].row_index + 1), set())
-                for row in rows:
-                    names, method = owners.get(row.row_index, ()), _text(row.value("评价测量技术"))
-                    outgoing = [name for name in names if any(term in _c(name) for term in ("出货检验", "gp12"))]
-                    if outgoing and any(term in _c(method) for term in _HUMAN):
-                        manual.append((outgoing[0], method, row.row_index, len(names) > 1))
-        if not read:
-            return "UNABLE", "控制计划中未读到评价测量技术行，尚不能确认出货检验/GP12工序是否有人为检测"
-        if not named:
-            return "UNABLE", "控制计划缺工序名称列，属文件结构问题，不能当作没有出货检验工序"
-        if not manual:
-            return "PASS", "提示：本批次控制计划未发现出货检验/GP12工序，或该类工序没有人工、目视、目测等人为检测方法（客观无检测对象，按条文判通过）"
-        try:
-            part = self.plan_part(ctx, plan)
-        except GuardStop:
-            part = None
-        if part is None:
-            return "UNABLE", "控制计划未能读出唯一的零件号，尚不能确认同零件号的Kappa文件"
-        kappas = [report for report in self.all_reports(ctx) if report.kind == "Kappa" and part in {p.upper() for p in report.parts}]
-        traced, open_ = [], []
-        for operation, method, row, between in manual:  # type: ignore[assignment]
-            exact = [r for r in kappas if any(_c(name) == "综合检具" or _c(name) == _c(method) for name in r.names)]
-            if exact:
-                continue
-            accepted = [r for r in kappas if all(verdict(c) == "accept" for c in r.conclusions) and r.conclusions]
-            by_operation = [r for r in accepted if any(term in _c(r.title) for term in ("出货", "gp12", "终检"))]
-            if by_operation:
-                traced.append((row, method, by_operation[0].label))
-                continue
-            if between:
-                open_.append(f"第{row}行“{method}”位于两个工序名称之间且原件没有分隔线，尚不能确定是否属于“{operation}”")
-                continue
-            self.need("Kappa报告", part=part)
-            return "NG", f"控制计划第{row}行“{operation}”采用“{method}”，同批次没有零件号为{part}、量具名称相同或为综合检具、或能对应到该工序检验人员的Kappa独立文件"
-        if open_:
-            return "UNABLE", "；".join(open_[:3])
-        trace = ""
-        if traced:
-            rows_ = "、".join(f"第{row}行“{method}”" for row, method, _label in traced[:4]) + (f"等{len(traced)}行" if len(traced) > 4 else "")
-            trace = f"；留痕提示：{rows_}由{traced[0][2]}覆盖（报告标题指向出货检验/GP12检验人员，与工序名未逐字一致）"
-        return "PASS", "控制计划出货检验/GP12的人为检测均有同零件号的Kappa文件覆盖" + trace
-
-    @rule("Cg/Cgk评定区两个指数均不低于1.33")
-    def rule_5(self, ctx: RuleContext):
-        name = original_name(self.audit_file)
-        groups, requirement, judged, places = self.cgk_blocks(ctx)
-        header = any(term in _c(name) for term in ("cgk", "能力指数", "capabilityindex")) or bool(groups)
-        if not groups and self.pdf_mentions("Cgk"):
-            raise unable("PDF原件文字层提到Cgk，检查程序尚不能从PDF读出Cg/Cgk评定区，需人工复核。")
-        if not header:
-            if pages := scanned_pages(str(self.audit_file.file_url)):
-                raise unable(f"原件第{'、'.join(map(str, pages))}页没有文字层，尚不能确认是否含Cg/Cgk评定区，需人工复核。")
-            return "NA", "不适用：本文件不是含Cg/Cgk评定区的测量能力报告（文件名与表头均无Cgk、能力指数、Capability Index）。"
-        if not groups:
-            return "NG", f"《{name}》属Cg/Cgk测量能力报告，但未找到同一评定区内的Cg与Cgk实测值。"
-        threshold = Decimal("1.33")
-        notes = []
-        if requirement:
-            other = [value for value in requirement if value != threshold]
-            if other:
-                raise unable(f"文件自带要求行的阈值为{'、'.join(map(str, other))}，与1.33不同，登记冲突交客户裁决。")
-        failures = []
-        for index, (cg, cgk, where) in enumerate(groups, 1):
-            ctx.record_execution()
-            if cg is None or cgk is None:
-                failures.append(f"{where}评定区只有{'Cgk' if cg is None else 'Cg'}一个指数有实测值（另一个为空、只有标签或公式未算出）")
-                continue
-            low = [f"{label}={_fmt(value)}" for label, value in (("Cg", cg), ("Cgk", cgk)) if value < threshold]
-            if low:
-                failures.append(f"{where}{'、'.join(low)}，低于1.33")
-        ok = not failures
-        if judged is not None and judged != ok:
-            notes.append(f"登记冲突：文件“测量系统是否合适”栏标“{'是' if judged else '否'}”，与实测值{'不' if judged else ''}达标矛盾，以实测值为准")
-        tail = ("；" + "；".join(notes)) if notes else ""
-        if failures:
-            return "NG", "；".join(failures) + "。" + tail
-        values = "；".join(f"{where}Cg={_fmt(cg)}、Cgk={_fmt(cgk)}" for cg, cgk, where in groups)
-        return "PASS", f"{values}，均不低于1.33。" + tail
-
     def cgk_blocks(self, ctx: RuleContext):
         """([(Cg, Cgk, where)], thresholds on the file's own requirement line, the 是否合适 mark or None, places)."""
         groups: list[Any]
         requirement: list[Any]
         groups, requirement, judged = [], [], None
-        if str(self.audit_file.file_url).lower().endswith(".pdf"):
+        if str(self.target.file_url).lower().endswith(".pdf"):
             return groups, requirement, judged, []
-        for ws in ctx.workbook.worksheets:
+        for ws in ctx.workbook.worksheets if ctx.workbook is not None else ():
             grid = self.grid(ctx, ws)
             cgs: list[Any]
             cgks: list[Any]
@@ -944,8 +750,8 @@ class UaesMsa(UaesExcelAgent):
             return None
         found: list[tuple[str, str, str, str, str]] = []
         located = False
-        with self.reading(ctx, item, resources):
-            for ws in ctx.workbook.worksheets:
+        with self.open_item(item, resources):
+            for ws in ctx.workbook.worksheets if ctx.workbook is not None else ():
                 grid = self.grid(ctx, ws)
                 for (row, column), text in sorted(grid.items()):
                     if row > 12 or not any(term in _c(text) for term in ("测量设备", "measuringequipment", "检测设备", "测量工具", "量具")):
@@ -979,55 +785,21 @@ class UaesMsa(UaesExcelAgent):
                     break
         return found if located else None
 
-    @staticmethod
-    def characteristic_match(name: str, requirement: str, report: Report, *, unique_name: bool, unique_requirement: bool) -> bool | None:
-        """Compare an explicitly labelled study parameter, not numbers anywhere on the sheet.
-        Different nominal dimensions or different Rz limits exclude coverage. Equal numbers
-        alone cannot identify a feature; unresolved specs and duplicate identities stay open."""
-        written = {_c(v) for v in report.studied if _c(v) and _c(v) not in _PLACEHOLDERS}
-        if not written:
-            return None
-
-        target = _dimension(_c(requirement))
-        readings = [_dimension(w) for w in written]
-        if target and all(v and v[0] == target[0] and v[1] != target[1] for v in readings):
-            return False
-        if unique_name and len(written) == 1 and _c(name) in written and not readings[0] and re.search(r"[a-z\u4e00-\u9fff]", _c(name)):
-            return True
-        if target and unique_requirement and len(written) == 1 and (study := readings[0]) and study[:2] == target[:2]:
-            # Require the whole value (Rz limit or numeric dimension with tolerance), not a shared nominal.
-            limits = {_c(v).strip("()") for v in report.limits}
-            if target[0]:
-                return True if not limits or all(_dimension(v) == target for v in limits) else None
-            if target[2] and ((study[2] == target[2] and not limits) or (not study[2] and limits == {target[2]})):
-                return True
-        return None
-
-    def landed(self, source: str, items: list, defects: list[tuple[str, Any]], gauges: dict, mixed: list[str]) -> tuple[str, str]:
-        """This file's MSA:6 outcome: (status, reason)."""
-        own = [text for text, landing in defects if self.mine(landing)]
-        elsewhere = sorted({original_name(landing) for _text_, landing in defects if not self.mine(landing)})
-        tail = f"；另有套件级缺陷落在《{'》《'.join(elsewhere)}》，不在本文件重复计入" if elsewhere else ""
-        if own:
-            return "NG", "；".join(own[:5]) + ("等" if len(own) > 5 else "") + tail + "。"
-        if mixed:
-            return "UNABLE", "；".join(mixed[:4]) + "，需人工复核。"
-        if defects:
-            return "UNABLE", f"套件缺陷落在《{'》《'.join(elsewhere)}》，不在本文件重复计入；条文未指定其他文件的结论，不能据此记通过。"
-        return "PASS", f"{source}全部{len(items)}项特殊特性对应的{len(gauges)}种量具均有零件匹配、写明所判特性且结论合格的分析报告。"
-
     def plans(self, ctx: RuleContext, item: Any) -> tuple[list[PlanRow], list[dict]]:
         """(rows, tables) of every MSA plan table in `item`: a list whose heading row names a gauge and a characteristic."""
         rows: list[PlanRow] = []
         tables: list[dict] = []
-        with self.workbook_of(ctx, item):
-            for ws in ctx.workbook.worksheets:
+        # An MSA original can be a native-PDF study or note without any optional plan table.
+        with self.workbook_of(ctx, item, allow_empty_pdf=True):
+            for ws in ctx.workbook.worksheets if ctx.workbook is not None else ():
                 grid = self.grid(ctx, ws)
                 for header, columns in self.plan_headers(grid):
                     table = {"sheet": ws.title, "header": header, "columns": columns, "item": item, "extra": {}}
                     tables.append(table)
                     last_row = max((r for r, _c in grid), default=header)
                     headings = {c: grid[(header, c)] for r, c in grid if r == header}
+                    self.cite(ws, header, columns["量具名称"])
+                    self.cite(ws, header, columns["特性名称"])
                     table["extra"] = {c: text for c, text in headings.items() if c not in columns.values() and "备注" not in _c(text)}
                     for row in range(header + 1, last_row + 1):
                         first = next((grid[(row, c)] for c in sorted(c for r, c in grid if r == row)), "")
@@ -1039,7 +811,7 @@ class UaesMsa(UaesExcelAgent):
                         if not any(r == row and c != columns.get("序号") for r, c in grid):
                             continue
                         values["_extra"] = "；".join(f"{_text(headings[c])}" for c in table["extra"] if not grid.get((row, c)))
-                        place = Place.of(f"“{ws.title}”第{row}行", ws, row, columns.get("量具名称") or columns.get("序号") or 1) if self.mine(item) else None
+                        place = Place.of(f"“{ws.title}”第{row}行", ws, row, columns.get("量具名称") or columns.get("序号") or 1)
                         rows.append(PlanRow(item, ws.title, row, values, place))
         return rows, tables
 
@@ -1048,8 +820,8 @@ class UaesMsa(UaesExcelAgent):
         if str(item.file_url).lower().endswith(".pdf"):
             return False
         headings = []
-        with self.reading(ctx, item, resources):
-            for ws in ctx.workbook.worksheets:
+        with self.open_item(item, resources):
+            for ws in ctx.workbook.worksheets if ctx.workbook is not None else ():
                 grid = self.grid(ctx, ws)
                 for (row, _column), text in sorted(grid.items()):
                     equipment = any(term in _c(text) for term in ("测量设备", "measuringequipment", "检测设备", "测量工具", "量具"))
@@ -1059,164 +831,6 @@ class UaesMsa(UaesExcelAgent):
                         headings += heads[:1]
                         break
         return bool(headings) and number_label(headings[0], combined=True) and not number_label(headings[0])
-
-    def coverage(self, ctx: RuleContext, items: list[tuple[str, str, str, str]], parts: list[str], main: Any) -> tuple[list[tuple[str, Any]], dict[str, list[str]], list[str]]:
-        """Align each source row to the same part, gauge and characteristic, then allocate its defect once."""
-        everything = self.all_reports(ctx)
-        scanned = any(scanned_pages(str(i.file_url)) for i in self.suite())
-        defects, unresolved = [], []
-        gauges: dict[str, list[str]] = {}
-        keys = [(part, gauge_family(gauge) or _c(gauge)) for (_where, _name, _requirement, gauge), part in zip(items, parts)]
-        names = Counter((key, _c(item[1])) for key, item in zip(keys, items))
-        specs = Counter((key, _spec_identity(item[2])) for key, item in zip(keys, items))
-        for (where, name, requirement, gauge), (part, family) in zip(items, keys):
-            desc = f"{where}“{name}（{requirement}）”"
-            if not _c(gauge) or _c(gauge) in _PLACEHOLDERS:
-                if self.mine(main):
-                    for cell in self.__dict__.get("_feature_cells", {}).get(where, ()):
-                        self.cite(*cell)
-                defects.append((f"{desc}没有对应的测量设备/量具", main))
-                continue
-            gauges.setdefault(family, []).append(desc)
-            kind = gauge_kind(gauge)
-            if kind == "mixed":
-                unresolved.append(f"{desc}测量设备“{gauge}”跨计数型与计量型")
-                continue
-            named = [r for r in everything if r.named(gauge)]
-            # A report citing several part codes is not unambiguously a study of this part.
-            # Unknown identity is not a mismatch. A number found only in body text cannot identify a study.
-            same = [r for r in named if r.subject_codes == {part}]
-            unbound = [r for r in named if not r.subject_codes or (len(r.subject_codes) > 1 and part in r.subject_codes)]
-            if kind == "unknown":
-                unresolved.append(f"{desc}“{gauge}”的系统级评价记录尚不能识别，不能以未读到GR&R报告代替")
-                continue
-            kinds = ("Kappa", "Attr", "GRR") if kind == "counting" else ("GRR",)
-            key = (part, family)
-            matches = [
-                (r, self.characteristic_match(name, requirement, r, unique_name=names[key, _c(name)] == 1, unique_requirement=specs[key, _spec_identity(requirement)] == 1))
-                for r in same
-                if r.kind in kinds
-            ]
-            confirmed = [r for r, match in matches if match is True]
-            if not confirmed:
-                if not part or any(r.kind in kinds for r in unbound) or scanned:
-                    unresolved.append(f"{desc}有未能定位件号的同量具报告或套件扫描页，不能断言缺件")
-                    continue
-                if any(match is None for _r, match in matches):
-                    unresolved.append(f"{desc}未能与“{gauge}”报告所写特性唯一对齐")
-                    continue
-                landing = next((r.item for r in same), None)
-                if landing is None:
-                    landing = self.gauge_file(ctx, family, kinds[0], main)
-                observed = "、".join(dict.fromkeys(v for report, _ in matches for v in report.studied))
-                detail = f"（报告实写：{observed}）" if observed else ""
-                if self.mine(landing):
-                    for cell in self.__dict__.get("_feature_cells", {}).get(where, ()):
-                        self.cite(*cell)
-                    for r, _ in matches:
-                        for cell in r.study_cells:
-                            self.cite(*cell)
-                defects.append((f"{desc}没有零件号{part}、量具“{gauge}”及该特性均匹配的{'或'.join(kinds)}报告{detail}", landing))
-                continue
-            for r in confirmed:
-                if self.mine(r.item):
-                    for cell in self.__dict__.get("_feature_cells", {}).get(where, ()):
-                        self.cite(*cell)
-                    for cell in r.study_cells:
-                        self.cite(*cell)
-                outcomes = [verdict(v) for v in r.conclusions]
-                if "reject" in outcomes:
-                    defects.append((f"{desc}对应的{r.label}结论不合格", r.item))
-                elif (
-                    not outcomes
-                    or any(v != "accept" for v in outcomes)
-                    or self.check_report(r) is not None
-                    or (r.kind == "GRR" and ((r.grr is not None and r.grr > 10) or (r.ndc is not None and r.ndc < 5)))
-                ):
-                    # MSA:6 borrows MSA:2's matching key; an index conflicting with an acceptable conclusion
-                    # is not an unconditional NG under this clause.
-                    unresolved.append(f"{desc}对应的{r.label}未能确定合格结论")
-        if not defects and not unresolved:
-            for verified in gauges.values():
-                for _ in verified:
-                    ctx.record_execution()  # The returned coverage established a matching qualified study.
-        return defects, gauges, unresolved
-
-    @rule("特殊特性量具的分析报告覆盖与结论")
-    def rule_6(self, ctx: RuleContext):
-        plans = self.batch_files(_PGQP1)
-        plan, main, _scanned = self.suite_plan(ctx)
-        if plans:
-            if len(plans) > 1:
-                raise unable("同批次有多份采购件质量计划，尚不能确定按哪一份核对，需人工复核。")
-            if scanned_pages(str(plans[0].file_url)):
-                raise unable("采购件质量计划含扫描页，未能确认所需特殊特性范围。")
-            rows, parts, sheets = self.pgqp1_rows(ctx, plans[0], exact_part=True)
-            if not sheets:
-                return "NG", "同批次《采购件质量计划》中没有PGQP1表，无法取得特殊特性。"
-            if len(parts) != 1:
-                raise unable(f"采购件质量计划PGQP1的零件号未能唯一读取（读到：{'、'.join(sorted(parts)) or '无'}），尚不能按零件号匹配报告，需人工复核。")
-            part = next(iter(parts))
-            items = [(f"PGQP1第{row}行", name, special, gauge) for row, name, special, gauge in rows if _c(special)]
-            if not items:
-                raise unable("PGQP1特殊特性列没有内容，不能按空范围通过，需人工复核。")
-            status, reason = self.landed("PGQP1", items, *self.coverage(ctx, items, [part] * len(items), main))
-            if status == "UNABLE":
-                raise unable(reason)
-            return status, reason
-        lists = [item for kind in _LISTS for item in self.batch_files(kind)]
-        if not lists:
-            raise unable("同批次既没有PGQP1，也没有特殊特性清单，没有可取特殊特性的来源，需人工复核。")
-        if len(lists) > 1:
-            raise unable(f"同批次未提交PGQP1，回退的特殊特性清单有{len(lists)}份，尚不能确定按哪一份核对，需人工复核。")
-        found = self.list_rows(ctx, lists[0])
-        name = original_name(lists[0])
-        if found is None:
-            raise unable(f"同批次未提交PGQP1，回退特殊特性清单《{name}》；未能在清单中定位测量设备栏，检查程序不能按“特性→量具”对齐，需人工复核。")
-        if not found:
-            raise unable(f"同批次未提交PGQP1，回退特殊特性清单《{name}》没有读到特性行，不能按空范围通过，需人工复核。")
-        source = f"特殊特性清单《{name}》"
-        planned = {row.values["零件号"].strip() for row in plan if row.values.get("零件号") and _c(row.values["零件号"]) not in _PLACEHOLDERS | _DECLARED_NA}
-        local_plan, _tables = self.plans(ctx, self.audit_file)
-        local_parts = {row.values["零件号"].strip() for row in local_plan if row.values.get("零件号") and _c(row.values["零件号"]) not in _PLACEHOLDERS | _DECLARED_NA}
-        if len(local_parts) > 1:
-            raise unable(f"本文件计划有多个零件号，不能唯一确定{source}的适用范围。")
-        candidates = local_parts or planned
-        own_part = next(iter(candidates)) if len(candidates) == 1 else ""
-        own_codes = {code for report in self.reports_of(ctx, self.audit_file) for code in report.subject_codes}
-        if own_part and own_codes and own_codes != {own_part}:
-            raise unable(f"套件计划和本文件报告所写零件号不一致，不能确定{source}的适用范围。")
-        if not own_part and len(own_codes) == 1:
-            own_part = next(iter(own_codes))
-
-        # A number must be the complete value of a dedicated part field. Only a column headed as a combined
-        # name and code ("产品名称/零件号 Name / Code") holds a name beside the part; there the row's part is
-        # its single whole ID atom, and a cell with more than one ID stays unresolved.
-        combined = self.list_part_heading(ctx, lists[0])
-        row_parts = []
-        for _, raw, _, _, _ in found:
-            if _c(raw) in _PLACEHOLDERS | _DECLARED_NA:
-                row_parts.append("")
-            elif combined and not labelled_number(raw) and len(ids := parts_in(raw)) == 1:
-                row_parts.append(next(iter(ids)))
-            else:
-                row_parts.append(raw.strip())
-        written = {part for part in row_parts if part}
-        items = [(where, feature, value, gauge) for where, _p, feature, value, gauge in found]
-        if len(written) > 1:
-            if not own_part:
-                raise unable(f"{source}列有多个零件号，未能确定本零件号，不能选择适用特性行。")
-            items = [item for item, part in zip(items, row_parts) if part == own_part]
-            if not items:
-                raise unable(f"{source}没有明确归属本零件号{own_part}的行，不能按空范围通过。")
-            source += f"中明确归属本零件号{own_part}的行"
-        elif written and own_part and written != {own_part}:
-            raise unable(f"{source}所列零件号与本零件号{own_part}不符，不能确认适用的特性范围。")
-        part = own_part or next(iter(written), "")
-        status, reason = self.landed(source, items, *self.coverage(ctx, items, [part] * len(items), main))
-        if status == "UNABLE":
-            raise unable(reason)
-        return status, reason
 
     def sheet_report(self, ctx: RuleContext, item: Any, ws: Any) -> Report | None:
         grid = self.grid(ctx, ws)
@@ -1239,7 +853,8 @@ class UaesMsa(UaesExcelAgent):
         text = " ".join(grid.values())
         report.text = _c(text)
         report.parts = set(_PART.findall(unicodedata.normalize("NFKC", text).upper()))
-        report.names = [value for value in self.glabel(grid, (*resources.GAUGE_NAME, "名称 Object", "测量工具名称")) if _c(value) not in _PLACEHOLDERS]
+        gauge_cells = [(r, c, value) for r, c, value in self.label_cells(grid, (*resources.GAUGE_NAME, "名称 Object", "测量工具名称")) if _c(value) not in _PLACEHOLDERS]
+        report.names = [value for _r, _c2, value in gauge_cells]
         report.numbers = [value for value in self.glabel(grid, (*resources.GAUGE_NUMBER, "编号")) if _c(value) not in _PLACEHOLDERS]
         # A dimension unit belongs to a declared measurement field or to an
         # explicit measurement-unit field, never to the gauge range or the plan.
@@ -1281,8 +896,10 @@ class UaesMsa(UaesExcelAgent):
         limits = [value for _, _, value in limit_cells]
         report.limits = tuple(v for v in limits if _c(v) not in _PLACEHOLDERS)
         characteristic += limits
-        subjects = self.glabel(grid, ("零件号", "零件名称", "零件编号", "Part No.", "Part Number", "Part Name", "Product number", "测量对象: Measurement object"))
-        report.subject_codes = frozenset(v.strip() for v in subjects if re.fullmatch(r"[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*", v.strip()) and any(ch.isdigit() for ch in v))
+        subjects = self.label_cells(grid, ("零件号", "零件名称", "零件编号", "Part No.", "Part Number", "Part Name", "Product number", "测量对象: Measurement object"))
+        subject_cells = [(r, c, v.strip()) for r, c, v in subjects if re.fullmatch(r"[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*", v.strip()) and any(ch.isdigit() for ch in v)]
+        report.subject_codes = frozenset(v for _r, _c2, v in subject_cells)
+        report.identity_cells = tuple(dict.fromkeys((ws, r, c) for r, c, _value in (*subject_cells, *gauge_cells)))
         report.characteristic = " ".join(value for value in characteristic if _c(value) not in _PLACEHOLDERS)
         people = self.glabel(grid, ("测量人员", "评价人员", "Analysing staff", "Measure staff", "测量日期", "分析日期", "Analysing date", "Measuring date", "日期", "Date"))
         report.signature = (kind, tuple(_c(p) for p in people), tuple(report.studied))
@@ -1394,7 +1011,7 @@ class UaesMsa(UaesExcelAgent):
                 return sorted(((other, raw) for other, raw in regions if other[0] >= box[2] - 1 and abs((other[1] + other[3]) / 2 - y) <= 0.35 * (box[3] - box[1])), key=lambda entry: entry[0][0])
 
             def cite_value(report, box, label, raw):
-                version = str((getattr(item, "file_metadata", {}) or {}).get("file_version_id") or getattr(item, "audit_id", ""))
+                version = version_of(item)
                 locator = {"kind": "pdf_region", "page": number, "bbox": list(box), "file_version_id": version, "fact": label}
                 report.pdf_evidence.append(EvidenceSource(kind="structure", locator=json.dumps(locator, ensure_ascii=False), excerpt=raw[:500]))
 
@@ -1471,216 +1088,55 @@ class UaesMsa(UaesExcelAgent):
                     report.kind = "Kappa"
         return found
 
-    def check_report(self, report: Report, facts: dict | None = None) -> tuple[str, str] | None:
-        """A report's own failure (NG), or an UNABLE reason, or None when its conclusion and indices pass."""
-        facts = facts or {}
-        verdicts = [literal_rating(value) or facts.get(("conclusion", value), "unknown") for value in report.conclusions]
-        if report.kind == "Cgk":
-            return None
-        opens: list[str] = []
-        if not report.conclusions:
-            opens.append("未读到结论")
-        if "marginal" in verdicts:
-            return "NG", f"{report.label}结论为有条件接受/临界类“{'；'.join(report.conclusions)}”，须整改后复评，按不通过处理"
-        if "reject" in verdicts:
-            return "NG", f"{report.label}结论“{'；'.join(report.conclusions)}”不是可接受"
-        if "unknown" in verdicts:
-            odd = [value for value, v in zip(report.conclusions, verdicts) if v == "unknown"]
-            opens.append(f"结论“{'；'.join(odd)}”不能确定是否为可接受的写法")
-        if report.kind == "GRR":
-            if report.grr is None:
-                opens.append("未能读出%GRR，底层指标是否达标尚未核实")
-            elif report.grr > 30:
-                return "NG", f"{report.label}%GRR为{report.grr.normalize()}%，大于30%，即使结论写可接受也按数据失真判不通过"
-            elif report.grr > 10:
-                answer = support(report, facts, "approval", "correction")
-                if answer != "documented":
-                    if answer == "unknown":
-                        opens.append(f"%GRR为{report.grr}%，未能核实本次研究的客户批准或整改说明")
-                    else:
-                        return "NG", f"{report.label}%GRR为{report.grr}%（10%～30%），未附客户批准或整改说明"
-            if report.ndc is None:
-                opens.append("未能读出ndc，底层指标是否达标尚未核实")
-            elif report.ndc < 5:
-                answer = support(report, facts, "waiver")
-                if answer != "documented":
-                    if answer == "unknown":
-                        opens.append(f"ndc为{report.ndc}，未能核实本次研究的公差带豁免说明")
-                    else:
-                        return "NG", f"{report.label}ndc为{report.ndc}，小于5且无公差带豁免说明"
-        if report.kind == "Kappa":
-            values = report.overall or report.kappas
-            if not values:
-                return "UNABLE", f"{report.label}未能读出Kappa值，底层指标是否达标尚未核实"
-            if low := [value for value in values if value < Decimal("0.75")]:
-                return "NG", f"{report.label}Kappa为{'、'.join(str(v) for v in low)}，低于0.75，即使结论写可接受也按数据失真判不通过"
-        return ("UNABLE", report.label + "；".join(opens)) if opens else None
 
-    @staticmethod
-    def plan_feature_match(feature: str, report: Report) -> bool | None:
-        """The report must study the plan characteristic, not just mention a gauge or a number."""
-        if not report.studied:
-            return False if not report.limits else None
-        observed = {_c(v) for v in report.studied}
-        if len(observed) != 1:
-            return None
-        written = next(iter(observed))
-        expected = _c(feature)
-        if not expected or expected in _DECLARED_NA | _PLACEHOLDERS:
-            return None
-        # A named characteristic can be matched literally. An isolated number,
-        # range or nominal/tolerance must establish the full physical interval.
-        numeric = expected.replace("−", "-")
-        if any(pattern.fullmatch(numeric) for pattern in (_RANGE, _COMBINED, _SINGLE)):
-            wanted = length_bounds(expected, (), frozenset())
-            seen = length_bounds(written, report.limits, getattr(report, "dimension_units", frozenset()))
-            return wanted == seen if wanted is not None and seen is not None else None
-        if written == expected:
+MEASUREMENT_LAYOUT = combine(resources.DOCUMENT, pgqp1.DOCUMENT, control_plan.DOCUMENT)
+MEASUREMENT_SHEETS = tuple(sheet.canonical_name for sheet in resources.DOCUMENT[0])
+read_msa = read_tables(MsaFacts, MEASUREMENT_LAYOUT, resources.PDF_SPECS, MEASUREMENT_SHEETS)
+read_msa_or_pages = read_tables(MsaFacts, MEASUREMENT_LAYOUT, resources.PDF_SPECS, MEASUREMENT_SHEETS, pdf="tables_or_pages")
+
+
+def characteristic_match(name: str, requirement: str, report: Report, *, unique_name: bool, unique_requirement: bool) -> bool | None:
+    """Compare an explicitly labelled study parameter, not numbers anywhere on the sheet.
+    Different nominal dimensions or different Rz limits exclude coverage. Equal numbers
+    alone cannot identify a feature; unresolved specs and duplicate identities stay open."""
+    written = {_c(v) for v in report.studied if _c(v) and _c(v) not in _PLACEHOLDERS}
+    if not written:
+        return None
+
+    target = _dimension(_c(requirement))
+    readings = [_dimension(w) for w in written]
+    if target and all(v and v[0] == target[0] and v[1] != target[1] for v in readings):
+        return False
+    if unique_name and len(written) == 1 and _c(name) in written and not readings[0] and re.search(r"[a-z\u4e00-\u9fff]", _c(name)):
+        return True
+    if target and unique_requirement and len(written) == 1 and (study := readings[0]) and study[:2] == target[:2]:
+        # Require the whole value (Rz limit or numeric dimension with tolerance), not a shared nominal.
+        limits = {_c(v).strip("()") for v in report.limits}
+        if target[0]:
+            return True if not limits or all(_dimension(v) == target for v in limits) else None
+        if target[2] and ((study[2] == target[2] and not limits) or (not study[2] and limits == {target[2]})):
             return True
-        return UaesMsa.characteristic_match(feature, feature, report, unique_name=True, unique_requirement=True)
+    return None
 
-    @rule("计划量具与GRR/Kappa报告匹配及报告结论与指标")
-    def rule_2(self, ctx: RuleContext):
-        plan, main, scanned = self.suite_plan(ctx)
-        underlying = self.reports_of(ctx, self.audit_file)
-        own = [report for report in underlying if report.kind != "Cgk"]
-        facts = read_statements(own)
-        failures, opens, notes, passed = [], [], [], []
-        for report in own:
-            for cell in (*report.study_cells, *(report.result_cells if isinstance(report, Report) else ())):
-                self.cite(*cell)
-            if isinstance(report, Report):
-                self.__dict__.setdefault("_cited", []).extend(report.pdf_evidence)
-            result = self.check_report(report, facts)
-            if report.kind in ("GRR", "Kappa"):
-                ctx.record_execution()
-            if result is None:
-                passed.append(self.checked(report))
-            elif result[0] == "NG":
-                failures.append(result[1])
-            else:
-                opens.append(result[1])
-        if without := [report for report in own if report.kind == "Kappa" and not report.overall and len(report.kappas) > 1]:
-            notes.append(f"{without[0].label}{'等' + str(len(without)) + '份Kappa研究' if len(without) > 1 else ''}没有总体Kappa，已逐项核对读到的各个Kappa值（含单个评价者的分项值）")
-        suite_level = self.mine(main)
-        reports = self.all_reports(ctx)
-        elsewhere: list[str] = []  # Defects of other files' gauges: not in this file's scope.
-        # A suite without any plan table fails in every one of its files (product owner, 2026-11-24).
-        if not plan:
-            if scanned:
-                opens.append(f"同批次《{'》《'.join(scanned)}》有没有文字层的页面，尚不能确认是否有测量系统分析计划表")
-            else:
-                failures.append("文件内及同批次文件中没有测量系统分析计划表")
-        if suite_level:
-            if not any(report.kind in ("GRR", "Kappa") for report in reports):
-                if any(scanned_pages(str(item.file_url)) for item in self.suite()):
-                    opens.append("套件包含扫描页，不能仅根据文本提取断定缺少GR&R或Kappa报告")
-                else:
-                    failures.append("文件内及同批次文件中没有重复性及再现性（GR&R）报告或Kappa报告")
-        groups: dict[tuple[str, str, str], list[PlanRow]] = {}
-        for row in plan:
-            gauge = row.gauge
-            where = f"《{original_name(row.item)}》“{row.sheet}”第{row.row}行"
-            key = gauge_family(gauge) or _c(gauge)
-            if not _c(gauge) or _c(gauge) in _PLACEHOLDERS:
-                if suite_level:
-                    opens.append(f"{where}量具名称{'为空' if not _c(gauge) else '为占位词“' + gauge + '”'}，该项未审")
-                continue
-            if gauge_kind(gauge) == "mixed":
-                if self.mine(self.gauge_file(ctx, key, "", main)):
-                    opens.append(f"{where}量具名称“{gauge}”跨计数型与计量型，无法判定属哪一类，移交工程裁定")
-                continue
-            groups.setdefault((key, row.values.get("零件号", ""), row.values.get("特性名称", "")), []).append(row)
-        # A passing sibling never authenticates this file's own study.
-        for report in own:
-            plan_matches = [(part, feature) for (_key, part, feature), rows in groups.items() if report.named(rows[0].gauge)]
-            if not plan_matches or report.kind not in ("GRR", "Kappa"):
-                continue
-            same_part = [feature for part, feature in plan_matches if report.subject_codes == {part}]
-            if not same_part:
-                if len(report.subject_codes) == 1 and all(part and _c(part) not in _PLACEHOLDERS | _DECLARED_NA for part, _ in plan_matches):
-                    failures.append(f"{report.label}所写零件号{'、'.join(report.subject_codes)}与计划中该量具的零件号不符")
-                else:
-                    opens.append(f"{report.label}未能唯一核实对应计划行的零件号")
-            else:
-                checks = [self.plan_feature_match(feature, report) for feature in same_part]
-                if True not in checks:
-                    if None in checks:
-                        opens.append(f"{report.label}所判特性未能与同零件、同量具的计划行明确对应")
-                    else:
-                        failures.append(f"{report.label}未写出与同零件、同量具计划行匹配的特性")
-        matched_here: list[str] = []
-        for (key, part, feature), rows in groups.items():
-            gauge = rows[0].gauge
-            counting = gauge_kind(gauge) == "counting"
-            wanted = "Kappa" if counting else "GRR"
-            candidates = [r for r in reports if r.kind == wanted and r.named(gauge)]
-            readings = [(r, self.plan_feature_match(feature, r)) for r in candidates if r.subject_codes == {part}]
-            matched = [r for r, ok in readings if ok is True]
-            unknown = (
-                not part
-                or _c(part) in _DECLARED_NA | _PLACEHOLDERS
-                or not feature
-                or _c(feature) in _PLACEHOLDERS
-                or bool(scanned)
-                or any(not r.subject_codes or (part in r.subject_codes and len(r.subject_codes) > 1) for r in candidates)
-                or any(ok is None for _, ok in readings)
-            )
-            ctx.record_execution()  # Match the specific part, gauge and characteristic before counting reports.
-            distinct = {r.signature for r in matched}
-            where = "、".join(f"第{row.row}行" for row in rows)
-            label = "以评价者为对象的Kappa研究" if counting else "GR&R报告"
-            owner = self.gauge_file(ctx, key, wanted, main)
-            defect = ""
-            if not matched and unknown:
-                if self.mine(owner):
-                    opens.append(f"计划表{where}“{gauge}”未能核实同一零件号及所判特性“{feature}”的报告")
-                continue
-            if not matched:
-                near = [r for r in reports if r.named(gauge)]
-                why = ""
-                if near:
-                    kinds = {"GRR": "GR&R报告", "Kappa": "Kappa研究", "Attr": "计数型分析（无Kappa值）", "Cgk": "Cg/Cgk报告"}
-                    described = []
-                    for r in near[:3]:
-                        said = "“" + r.characteristic + "”" if _c(r.characteristic) else "未写"
-                        described.append(f"{r.label}为{kinds[r.kind]}，零件号{'、'.join(sorted(r.subject_codes)) or '未写'}，所判特性{said}")
-                    why = "（同名报告：" + "；".join(described) + "）"
-                defect = f"计划表{where}“{gauge}”（零件号{rows[0].values.get('零件号') or '未写'}）没有零件号与量具名称匹配、且写明所判特性的{label}{why}"
-            else:
-                ids = {row.values.get("量具编号", "") for row in rows}
-                inconsistent_plans = len({(r.sheet, r.values.get("序号")) for r in rows}) < len(rows) and len({original_name(r.item) for r in rows}) > 1
-                if len(rows) > 1 and (inconsistent_plans or any(not v or _c(v) in _PLACEHOLDERS | _DECLARED_NA for v in ids) or (len(distinct) < len(ids) and len(matched) >= len(ids))):
-                    if self.mine(owner):
-                        opens.append(f"计划表{where}“{gauge}”的台数或独立研究份数未能确认")
-                    continue
-                if len(distinct) < len(ids):
-                    if unknown and self.mine(owner):
-                        opens.append(f"计划表{where}“{gauge}”的报告份数未能核实")
-                        continue
-                    defect = f"同类量具报告份数不足：计划表列出{len(ids)}台“{gauge}”（{where}），匹配的{label}只有{len(distinct)}份"
-            if self.mine(owner):
-                if defect:
-                    failures.append(defect)
-                else:
-                    matched_here.append(f"计划表{where}“{gauge}”有{len(distinct)}份零件号、量具名称匹配且写明所判特性的{label}（{'、'.join(dict.fromkeys(r.label for r in matched))}）")
-            elif defect:
-                elsewhere.append(f"“{gauge}”的缺陷归《{original_name(owner)}》")
-        if elsewhere:
-            notes.append("计划表中" + "；".join(elsewhere) + "，不在本文件归属范围内")
-        tail = ("；提示：" + "；".join(notes[:4])) if notes else ""
-        if failures:
-            return "NG", "；".join(failures[:5]) + ("等" if len(failures) > 5 else "") + "。" + tail
-        if opens:
-            raise unable("；".join(opens[:4]) + "，需人工复核。" + tail)
-        done = []
-        if passed:
-            done.append("本文件报告" + "；".join(passed))
-        done.extend(matched_here)
-        if not done:
-            if elsewhere or (underlying and all(report.kind == "Cgk" for report in underlying)):
-                ctx.record_execution()  # The original or a scoped comparison establishes the local boundary.
-                done.append("本文件没有GR&R或Kappa报告，已核对没有归本文件的量具缺陷")
-            else:
-                raise unable("尚不能核实本文件对应的报告或量具，不按空结果通过。" + tail)
-        return "PASS", "；".join(done) + "。" + tail
+
+def plan_feature_match(feature: str, report: Report) -> bool | None:
+    """The report must study the plan characteristic, not just mention a gauge or a number."""
+    if not report.studied:
+        return False if not report.limits else None
+    observed = {_c(v) for v in report.studied}
+    if len(observed) != 1:
+        return None
+    written = next(iter(observed))
+    expected = _c(feature)
+    if not expected or expected in _DECLARED_NA | _PLACEHOLDERS:
+        return None
+    # A named characteristic can be matched literally. An isolated number,
+    # range or nominal/tolerance must establish the full physical interval.
+    numeric = expected.replace("−", "-")
+    if any(pattern.fullmatch(numeric) for pattern in (_RANGE, _COMBINED, _SINGLE)):
+        wanted = length_bounds(expected, (), frozenset())
+        seen = length_bounds(written, report.limits, getattr(report, "dimension_units", frozenset()))
+        return wanted == seen if wanted is not None and seen is not None else None
+    if written == expected:
+        return True
+    return characteristic_match(feature, feature, report, unique_name=True, unique_requirement=True)

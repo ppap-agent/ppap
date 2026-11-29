@@ -14,63 +14,56 @@
 
 读取时，先用原生结构和明确、可解释的业务知识；只有这些不足以核实条款所需事实时，才用模型补读。只发送必要的原文，重复内容去重，按文件和条款合批，不逐行调用。新增模型读取要有不随明细行数增长的调用上限；后一步确实依赖前一步发现时，才拆成有上限的多步。超出读取范围要说明尚未核实，不得用模型猜测原件缺项或改写已核实的事实。
 
-## 按条款号找到判定
+## UAES：用通用操作组合条款
 
-UAES 的条款函数用客户条款号登记。例如，材料规范的 `MSPEC:1` 在 U10，订货规范的 `ORD:1` 在 U14。在类型目录的 `checker.py` 搜索条款号，就能找到判定。传入本地原件即可检查，需要比对其他文件时再传同批资料。
+在 `checkers/uaes/<叶子>/checker.py` 按条款号找 `@clause`。这一层用普通 Python 表达条文：从哪个范围取哪个字段、比较什么、什么条件适用、读不到时怎么处理。用 `ok`、`ng`、`unable` 或 `na` 返回判定、理由和原件依据。叶子只保留 `checker.py` 和 `rules.json`；编号只在 `@clause` 登记，条文仍在 `rules.json`，不另做方法映射。
+
+维护单条规则时，可以直接传入本地原件，不用构建审核任务：
 
 ```python
 from pathlib import Path
-from audit.checkers.uaes.U03.checker import laboratory_accreditation
+from audit.checkers.uaes.U13.checker import clause_1
 
-result = laboratory_accreditation(Path("实验室资质证书.xlsx"))
+result = clause_1(Path("样品照片.jpg"))
 print(result.status, result.suggestions, result.evidence)
 ```
 
-在条款函数中用 `ok`、`ng`、`unable` 或 `na` 返回判定、理由、依据。条款只声明一次编号。`rules.json` 保存客户条文。公共工具按定位、读取、目视、同批和比对组织，见[检查工具索引](src/audit/tools/README.md)。
+复用的是**操作**，不是某条规则。定位、读取、目视、同批、比对的公共函数见[检查工具索引](src/audit/tools/README.md)。例如，从文件类型登记表取得控制计划标题，再把标题作为参数交给 `source_title_location`，不为某一条款另写标题匹配器。字段别名、允许值、阈值、所需签署角色等可以因客户或条款而异，由调用方明确传入；共享操作不按客户名、文件类型或条款号选择业务结论。
 
-一条规则包含多项独立要求时，每项核对自己的原件依据。例如 `U09/checker.py` 的 `PKG:1` 分别检查包装内容和供应商签署。正文已证实缺项时仍检查签署。签字看不清就指出哪个角色待核实，已证实的缺项都写进理由。跨文件比对见 `U10/checker.py` 的 `MSPEC:1`，主件和对端各自引用自己的文件版本与位置。
+- 先找现有的定位、读取、比较和集合操作。规则专用的整段判定留在条款里，不包装成一个按业务事项命名的库函数。不要为了复用引入执行语言、平行注册表或只负责转发的层。
+- 文档各载体可以有各自的读取方式；找到事实之后，用同一段条款条件判定。读取器交回事实、原件位置和未读范围，不决定这些事实是否符合条文。
+- 同一条款有独立要求时，分别取证，保留每项已证实的不符合。证据不足与明确缺失不能混用。一次审核可以复用同一原件的读取结果，不共享另一条款的结论或依据计数。
 
-目视工具的 `reading.state(field)` 保留原件观察。条款用 `is_present(state, unreadable=False)` 表达证书标识必须可辨，用 `is_present(state, unreadable=None)` 表达测量报告上的签章看不清时须复核。用 `any_of` 组合六类可接受的认可标识，用 `all_of` 组合各项必需条件。两个操作均接受普通 Python 可迭代对象，结果为真、假或未知。
-
-实验室资质的文件入口读取原件，再调用同一文件中的 `assess_accreditation`。修改业务条件时可以直接传观察值。下面的证书在审核日有效，但报告晚于截止日一天，因此结果为 NG。
+例如，「一组签字都存在，且至少有一种认可标识可见」可以用同一组操作描述，不必造一个专用函数：
 
 ```python
-from datetime import date
-from audit.checkers.uaes.U03.checker import assess_accreditation
+from audit.tools.compare import all_of, any_of
+from audit.tools.visual import is_present
 
-decision = assess_accreditation(
-    date(2026, 6, 30),
-    as_of=date(2026, 6, 29),
-    marks={"iso17025": "present", "cnas": "present", "issuer_seal": "present", "lab_name": "present"},
-    holder="甲实验室",
-    reports=[("试验报告", {"甲实验室"}, date(2026, 7, 1))],
-)
-assert decision.status == "NG"
+signed = all_of(is_present(state, unreadable=None) for state in signature_states)
+recognized = any_of(is_present(state, unreadable=False) for state in accepted_mark_states)
+condition = all_of((signed, recognized))
 ```
 
-运行日期边界和 Word、Excel 原件的检查用例。
-
-```sh
-uv run --no-sync pytest -q packages/audit/tests/test_uaes_lab_qualification.py
-```
+上面只组合观察值，最终还要在条款里给出依据和理由。`unreadable=None` 与 `unreadable=False` 是两种明确写出的条文口径；尚未读取一律是未知。空输入不证明满足。不要把未知用 Python 的 `bool()` 变成不符合，也不要用 `any_of` 替代本应逐项核实的要求。
 
 ## 使用工厂入口的叶子
 
-对于 `rules.json` 中仍绑定 `checker:create_audit` 的类型，按下面的约定维护。
+仍使用 `checker:create_audit` 的理想、蔚来叶子按下面的约定维护。不要新增 UAES 工厂绑定。
 
 | 位置 | 放什么 | 不放什么 |
 |---|---|---|
 | 叶子 `src/audit/checkers/<公司>/<叶子>/` | `rules.json`、`checker.py`、`resources.py` 三份文件 | 判定、读取代码，其他文件 |
 | 共享库 `src/audit/checker_lib/<公司>/` | 读取类，以及每条条款的判定方法 | 别的公司的实现 |
 
-一类文件对应一个叶子，叶子编号与预置规则的条目一致（如 UAES 控制计划是 `U08`）。
+一类文件对应一个叶子，叶子编号与预置规则的条目一致（如理想控制计划是 `L08`）。
 
 ### checker.py
 
 每个叶子都是下面这 8 行，只改第一行说明里的叶子编号：
 
 ```python
-"""UAES U08 runs the uaes reader implementation for each bound clause."""
+"""Example Lxx runs the registered reader implementation for each bound clause."""
 
 from audit.checker_lib.agents import AgentAudit
 from resources import RESOURCE
@@ -88,10 +81,10 @@ def create_audit(audit_file, rule, group_context=None):
 
 ```python
 RESOURCE = {
-    "customer": "UAES",
-    "preset_key": "U08",
-    "carriers": {".xlsx": "audit.checker_lib.uaes.control_plan:UaesControlPlanRevision3", ...},
-    "methods": {"CP:1": "rule_1", "CP:2": "rule_2", ...},
+    "customer": "理想",
+    "preset_key": "Lxx",
+    "carriers": {".xlsx": "audit.checker_lib.li.example:Example"},
+    "methods": {"Lxx:1": "rule_1"},
 }
 ```
 
@@ -104,9 +97,9 @@ RESOURCE = {
 - `rules[]` 的 `id`、`rule_to_check` 与预置规则逐字一致；`checker_binding` 每条都是 `"checker:create_audit"`。
 - `type`、`preset_key`、`customers`、`related_suite_keys`、`directory_coverage` 等照已有叶子填。
 
-## 共享库里的类
+### 工厂式共享库
 
-- 每种文件类型一个模块、一个类（如 `uaes/control_plan.py` 的 `UaesControlPlan`），直接继承本公司的共享读取类（如 `UaesExcelAgent`）或通用的 `audit.checker_lib.excel_agent.ExcelAgent`。文件类型之间不互相继承，同一类型内也不分层继承。
+- 每种文件类型一个模块、一个类，直接继承本公司的共享读取类或通用的 `audit.checker_lib.excel_agent.ExcelAgent`。文件类型之间不互相继承，同一类型内也不分层继承。
 - 每条条款一个方法，用 `audit.checker_lib.excel_agent.rule` 装饰器声明在类上（`@rule("简述")`）。运行时按 `methods` 里的方法名在类的声明里找；没声明的方法不会被执行。
 - 写成普通的模块和类：不用 `type(...)` 现场造类，不用 `globals().update` 注入名字，需要什么就 import 什么。
 - 共享库只留已安装叶子正在用的实现。规则换了就在这个类里直接改：被替换的方法连同只测它们的测试一起删除，不留旧版本的类供旧叶子或旧真值使用；旧版本看 Git 历史。
@@ -117,12 +110,12 @@ RESOURCE = {
 
 ## 候选与转正
 
-- 候选叶子放在 `assets/<客户>/rulebook/<版本>/candidates/m<修订>/<公司>/<叶子>/`，和正式叶子同形：同样三份文件，同样的 `checker.py`。
-- 候选的判定代码写进共享库时放在单独的模块里，不改正式叶子正在用的类和方法；候选的 `resources.py` 指向它。转正时把它并回该文件类型唯一的模块和类，候选模块随之删除。
+- 候选叶子放在 `assets/<客户>/rulebook/<版本>/candidates/m<修订>/<公司>/<叶子>/`，和对应正式叶子同形：UAES 用两份文件和直接条款登记，仍使用工厂的客户用三份文件。
+- 工厂式候选的判定代码写进共享库时放在单独的模块里，不改正式叶子正在用的类和方法；候选的 `resources.py` 指向它。转正时把它并回该文件类型唯一的模块和类，候选模块随之删除。
 - 转正（切换审核）按 [docs/rules.md](../../docs/rules.md) 第 8 步。
 
 ## 测试
 
-- 叶子的结构由 `tests/test_predefined_checker_directory.py` 检查。改完叶子先跑它，再跑 `python scripts/compile_v4_presets.py --check`。
+- 叶子的结构由 `packages/audit/tests/test_predefined_checker_directory.py` 检查。改完叶子先跑它，再跑 `python scripts/compile_v4_presets.py --check`。
 - 判定方法用真实样本测，测试放在 `tests/corpus/contracts/tests/`。样本试跑（`corpus_contracts.uaes_samples.run_batch`、`candidate_run`）按线上规则出结论，零核对的「通过」同样显示为技术错误。叶子要用 `audit.standard_suites._load_leaf` 读出，再交给 `agent.execution.audit_runtime.run_audit`（或 `_load_program`）按产品路径执行。不要按文件路径用 `importlib` 加载模块，仓库约定测试会拒绝。
 - 只跑受影响的测试。

@@ -16,7 +16,7 @@ from documents.original import Original
 
 
 @clause("MCMP:1", title="测量比较报告四方签字与供应商印章", formats=FORMATS)
-def signed_and_sealed(doc: Original, batch: GroupContextInput) -> Verdict:
+def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     try:
         labels = form_labels(doc, TITLE, SIGNERS, layout=PER_PAGE, rows=WHOLE_SHEET_ROWS, columns=WHOLE_SHEET_COLS)
     except FormInputError as exc:

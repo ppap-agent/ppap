@@ -768,7 +768,7 @@ class MaterialList:
             raise GuardStop(Decision(error.status), error.reason)
         if not reading.sources:
             raise unable("签署没有可定位的原件依据，需人工复核。")
-        return reading.values, reading.unreadable
+        return reading
 
     def lists(self, ctx: RuleContext) -> list[Sheet]:
         sheets = Table(ctx).find_sheets("材料清单", on_missing=Decision.IGNORE)

@@ -1,5 +1,6 @@
 """Directory identity for predefined checkers."""
 
+import ast
 import importlib
 import json
 import shutil
@@ -97,24 +98,25 @@ def test_li_and_nio_carriers_read_their_suffix_and_the_leaf_document_type(leaf_r
     assert checked
 
 
-def test_uaes_carriers_declare_the_formats_their_leaves_hand_them(leaf_resource):
-    from audit.checker_lib.uaes.native import UaesSourceAgent
+def test_uaes_registers_every_clause_directly_without_a_factory():
+    uaes = [suite for suite in predefined_directory_suites() if suite.source_path.startswith("uaes/")]
+    assert len(uaes) == 19
+    assert sum(len(suite.entrypoints) for suite in uaes) == 63
+    for suite in uaes:
+        assert set(suite.program_files) == {"checker.py"}
+        assert all(entry != "checker:create_audit" for entry in suite.entrypoints.values())
 
-    carried: dict[type, set[str]] = {}
-    for suite in predefined_directory_suites():
-        if suite.source_path.startswith("uaes/") and "resources.py" in suite.files:
-            for suffix, path in leaf_resource(suite.source_path)["carriers"].items():
-                module, name = path.split(":", 1)
-                carried.setdefault(getattr(importlib.import_module(module), name), set()).add(suffix)
-    for cls, formats in carried.items():
-        if issubclass(cls, UaesSourceAgent):
-            assert formats == {".docx"}, cls
-        else:
-            assert formats >= cls.SUPPORTED_EXTENSIONS, cls
+        # Clause code asks readers for facts, never opens formats or calls the model itself.
+        forbidden = {"fitz", "openpyxl", "xlrd", "zipfile", "documents.ai"}
+        for node in ast.walk(ast.parse(suite.program_files["checker.py"])):
+            modules = [alias.name for alias in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+            assert not any(name == root or name.startswith(root + ".") for root in forbidden for name in modules), (suite.source_path, modules)
 
 
-def _bare_docx(tmp_path, monkeypatch) -> Path:
+def test_installed_uaes_docx_never_passes_from_an_unrelated_paragraph(tmp_path, monkeypatch):
     import docx
+    from audit.clauses import Clause
+    from documents.original import Original
 
     def no_model(*args, **kwargs):
         raise AssertionError("model called")
@@ -126,29 +128,19 @@ def _bare_docx(tmp_path, monkeypatch) -> Path:
     document.add_paragraph("文件")
     document.add_table(rows=1, cols=2).cell(0, 0).text = "零件号"
     document.save(path)
-    return path
+    original = Original("version", path)
 
-
-def test_installed_uaes_docx_never_passes_without_a_model(tmp_path, leaf_resource, monkeypatch):
-    from audit.checker_lib.agents import AgentAudit
-    from audit.contracts import AuditInput, RuleInput
-
-    path = _bare_docx(tmp_path, monkeypatch)
     checked = 0
     for suite in predefined_directory_suites():
-        if "resources.py" not in suite.files:
+        if not suite.source_path.startswith("uaes/"):
             continue
-        resource = leaf_resource(suite.source_path)
-        if not suite.source_path.startswith("uaes/") or ".docx" not in resource["carriers"]:
-            continue
-        rule = RuleInput.of(json.loads(suite.files["rules.json"]), rule_id=suite.source_path)
-        audit = AgentAudit(AuditInput(audit_id=suite.source_path, file_url=str(path)), rule, None, resource=resource)
-        try:
-            results = {clause: audit.evaluate(clause) for clause in resource["methods"]}
-        finally:
-            audit.close()
-        assert "PASS" not in {item.status for item in results.values()}, (suite.source_path, {clause: (item.status, item.suggestions) for clause, item in results.items()})
-        checked += 1
+        module = importlib.import_module("audit.checkers." + suite.source_path.replace("/", ".") + ".checker")
+        for entry in suite.entrypoints.values():
+            check = getattr(module, entry.split(":")[1])
+            if isinstance(check, Clause) and check.formats is not None and ".docx" in check.formats:
+                verdict = check(original)
+                assert verdict.status != "PASS", (suite.source_path, check.identifier, verdict.suggestions)
+                checked += 1
     assert checked
 
 

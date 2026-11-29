@@ -61,13 +61,5 @@
   "directory_coverage": "complete",
   "related_suite_keys": [
     "UAES:U08"
-  ],
-  "checker_binding": {
-    "MSA:1": "checker:create_audit",
-    "MSA:2": "checker:create_audit",
-    "MSA:3": "checker:create_audit",
-    "MSA:4": "checker:create_audit",
-    "MSA:5": "checker:create_audit",
-    "MSA:6": "checker:create_audit"
-  }
+  ]
 }

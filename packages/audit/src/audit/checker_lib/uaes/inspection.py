@@ -25,8 +25,8 @@ from audit.contracts import GroupContextInput
 from audit.engine.rule_engine import Decision, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
-from audit.tools.batch import named_files, related_files, version_of
-from audit.tools.compare import compact
+from audit.tools.batch import version_of
+from audit.tools.compare import Interval, compact
 from audit.tools.visual import transcribe
 
 REPORTS = {"尺寸报告": "dimension", "材料报告": "material", "功能报告": "function", "可靠性报告": "reliability"}
@@ -98,64 +98,51 @@ _PASSED = {"ok"}
 _REJECTED = {"notok", "nok", "ng"}
 
 
-@dataclass(frozen=True)
-class Limits:
-    lower: float
-    upper: float
-    lower_open: bool = False
-    upper_open: bool = False
-
-    def holds(self, low: float, high: float) -> bool | None:
-        inside = (low > self.lower or (low == self.lower and not self.lower_open)) and (high < self.upper or (high == self.upper and not self.upper_open))
-        outside = high < self.lower or (high == self.lower and self.lower_open) or low > self.upper or (low == self.upper and self.upper_open)
-        return True if inside else False if outside else None
-
-
 def _text(value: Any) -> str:
     text = unicodedata.normalize("NFKC", "" if value is None else str(value))
     return text.replace("〈", "<").replace("〉", ">").replace("≦", "≤").replace("≧", "≥")
 
 
-def limits(requirement: Any) -> Limits | None:
+def limits(requirement: Any) -> Interval | None:
     """The range a requirement as written on the report allows; None when it states no readable range."""
     if isinstance(requirement, (int, float)):
         return None
     text = _text(requirement).strip()
     match = re.search(rf"[(]\s*({_NUMBER})\s*[-~～]\s*({_NUMBER})\s*[)]", text)
     if match and not re.search(r"[±]", text):
-        return Limits(float(match.group(1)), float(match.group(2)))
+        return Interval(float(match.group(1)), float(match.group(2)))
     match = re.search(rf"(≤|<=|<|≥|>=|>)\s*({_NUMBER})", text)
     if match:
         sign, bound = match.group(1), float(match.group(2))
         if sign in {"≤", "<="}:
-            return Limits(-math.inf, bound)
+            return Interval(-math.inf, bound)
         if sign == "<":
-            return Limits(-math.inf, bound, upper_open=True)
-        return Limits(bound, math.inf, lower_open=sign == ">")
+            return Interval(-math.inf, bound, upper_open=True)
+        return Interval(bound, math.inf, lower_open=sign == ">")
     if any(text.startswith(symbol) for symbol in _GEOMETRIC):
         match = re.match(rf"^\D*?({_NUMBER})", text)
-        return Limits(0.0, float(match.group(1))) if match else None
+        return Interval(0.0, float(match.group(1))) if match else None
     match = re.match(rf"^R[az]\s*max\s*({_NUMBER})", text, re.I)
     if match:
-        return Limits(0.0, float(match.group(1)))
+        return Interval(0.0, float(match.group(1)))
     # A tolerance value followed by datum letters ("Φ0.1A-B G", "0.1MA-BC", "0.15 丨K") is a geometric tolerance zone.
     match = re.fullmatch(rf"[ΦφØø]?\s*({_NUMBER})\s*[丨|]?\s*([A-Z](?:[\s\-丨|]*[A-Z])*)", text)
     if match:
-        return Limits(0.0, float(match.group(1)))
+        return Interval(0.0, float(match.group(1)))
     body = re.sub(r"^\*?\s*(?:\d+\s*[*xX×]\s*)?[ΦφØøR]?\s*", "", text)
     body = re.sub(r"\s*\*\s*\d+(?:\.\d+)?\s*°\s*$", "", body).strip()
     match = re.fullmatch(rf"({_NUMBER})\s*±\s*({_NUMBER})", body)
     if match:
         nominal, tolerance = float(match.group(1)), abs(float(match.group(2)))
-        return Limits(nominal - tolerance, nominal + tolerance)
+        return Interval(nominal - tolerance, nominal + tolerance)
     match = re.fullmatch(rf"(\d+(?:\.\d+)?)\s*({_NUMBER})\s*/\s*({_NUMBER})", body)
     if match:
         nominal, first, second = (float(item) for item in match.groups())
-        return Limits(nominal + min(first, second), nominal + max(first, second))
+        return Interval(nominal + min(first, second), nominal + max(first, second))
     match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*\+\s*(\d+(?:\.\d+)?)", body)
     if match:
         nominal, upper = float(match.group(1)), float(match.group(2))
-        return Limits(nominal, nominal + upper)
+        return Interval(nominal, nominal + upper)
     return None
 
 
@@ -235,11 +222,11 @@ class InspectionReports:
     sheet_pictures: dict = field(default_factory=dict)
     picture_facts: dict = field(default_factory=dict)
 
-    def embedded_drawings(self):
+    def matching_sheets(self, terms: tuple[str, ...]):
         book = self.tables.scope.workbook
         if book is None:
             raise unable("原件未能读出表格，无法核实内部气泡图。")
-        sheets = [sheet.title for sheet in book.worksheets if any(compact(word) in compact(sheet.title) for word in BUBBLE)]
+        sheets = [sheet.title for sheet in book.worksheets if any(compact(word) in compact(sheet.title) for word in terms)]
         self.cite_sheet_names()
         return sheets
 
@@ -305,10 +292,10 @@ class InspectionReports:
             found.append(Report(title, sheet, rows, band, ok_column, nok_column, header))
         return found
 
-    def all_reports(self) -> tuple[list[Report], list[str]]:
+    def by_titles(self, titles: tuple[str, ...]) -> tuple[list[Report], list[str]]:
         ctx = self.tables.scope
         found, missing = [], []
-        for title in REPORTS:
+        for title in titles:
             reports = self.reports(title)
             if not reports:
                 missing.append(title)
@@ -323,12 +310,10 @@ class InspectionReports:
     def requirement_rows(report: Report) -> list:
         return [row for row in report.rows if compact(row.value(f"{report.title}要求"))]
 
-    def exemption(self, report: Report) -> str | None:
+    def header_mark(self, report: Report, spellings: tuple[str, ...]) -> str | None:
         """IR:2's whole-table mark of a function or reliability report: its text, written in the header or first row."""
-        if report.title not in EXEMPT_REPORTS:
-            return None
         rows = [report.header, report.header + 1, *(row.row_index for row in report.rows[:1])]
-        marks = [compact(mark) for mark in EXEMPT_MARKS]
+        marks = [compact(mark) for mark in spellings]
         for row in dict.fromkeys(rows):
             for cell in filled_cells(report.sheet, row_min=row, row_max=row):
                 written = cell_text(cell)
@@ -374,11 +359,6 @@ class InspectionReports:
                 unknown.append(Place.of(f"{where}实测值“{cell.value()}”尚不能确定是否在要求“{requirement}”内", report.sheet, row.row_index, column))
             values.append(interval[1])
         return outside, unknown, values
-
-    def approvals(self) -> list[Any]:
-        typed = related_files(self.batch, self.doc.file_version_id, APPROVAL_KINDS, customer="UAES")
-        named = named_files(self.batch, self.doc.file_version_id, APPROVAL_NAMES)
-        return list({item.audit_id: item for item in [*typed, *named]}.values())
 
     def signature_area(self, report: Report) -> tuple[int, int, int, int] | None:
         """(first row, first column, last row, last column) of a report's 供应商负责人 area: its label rows, from the

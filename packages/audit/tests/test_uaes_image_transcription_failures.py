@@ -31,8 +31,10 @@ def test_other_read_failure_stays_an_unreadable_original():
     assert "原件读取失败" in stop.value.message
 
 
-def test_warrant_recovers_the_embedded_picture_observation(monkeypatch) -> None:
-    from audit.checker_lib.uaes.warrant import PICTURE_SCHEMA, UaesWarrant
+def test_warrant_recovers_the_embedded_picture_observation(monkeypatch, tmp_path) -> None:
+    from audit.checker_lib.uaes.warrant import PICTURE_SCHEMA, WarrantFacts
+    from audit.contracts import AuditInput, GroupContextInput
+    from documents.original import Original
 
     prompts: list[str] = []
 
@@ -45,7 +47,9 @@ def test_warrant_recovers_the_embedded_picture_observation(monkeypatch) -> None:
         return {"kind": "imprint", "detail": "圆形盖章印迹"}
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", provider)
-    warrant = UaesWarrant.__new__(UaesWarrant)
+    original = Original("test-file", tmp_path / "embedded.xls")
+    item = AuditInput(audit_id=original.file_version_id, file_url=str(original.path))
+    warrant = WarrantFacts(original, GroupContextInput(by_audit_id={item.audit_id: item}))
     result = warrant.transcribe(b"embedded picture", "读取这张嵌入图片", PICTURE_SCHEMA, "嵌入图片")
 
     assert result == {"kind": "imprint", "detail": "圆形盖章印迹"}

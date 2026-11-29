@@ -1,4 +1,4 @@
-"""UAES U08: control plan clause checks."""
+"""Located observations from control-plan forms and their related originals."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import posixpath
 import re
 import unicodedata
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
@@ -14,20 +16,25 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 from xml.etree import ElementTree
 
+from documents.files.text_rows import scanned_pages
+from documents.original import Original
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from audit.checker_lib.excel_agent import rule
 from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.excel import UaesExcelAgent
 from audit.checker_lib.uaes.resources import combine, drawing_for_materials, flowchart_counterpart, pfmea_counterpart, pgqp1, pgqp1_counterpart
 from audit.checker_lib.uaes.resources import control_plan as resources
 from audit.checker_lib.uaes.scoped_text import read_facts
-from audit.checker_lib.uaes.tables import sheet_extent
+from audit.checker_lib.uaes.table_read import TableRead
+from audit.checker_lib.uaes.tables import open_tables, required_section, sheet_extent
+from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
+from audit.clauses import Finish, Verdict
+from audit.contracts import GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
-from audit.tools.batch import candidate_files, original_name
-from audit.tools.compare import compact
+from audit.tools.batch import candidate_files, original_name, version_of
+from audit.tools.compare import compact, same_unique
+from audit.tools.relations import matching_rows
 
 _PFD, _PFMEA, _PGQP1 = "过程流程图", "潜在过程失效模式及后果分析", "E12"
 
@@ -154,7 +161,7 @@ class PlanRow:
         return tuple(f"{self.step} {name}" for name in ((self.operation,) if self.operation else self.candidates))
 
 
-def operation_owners(sheet: Sheet, column: int, rows: range, skipped: set[int]) -> dict[int, tuple[str, ...]]:
+def operation_owners(sheet: Sheet, column: int, rows: range, skipped: set[int], *, anchors: dict[int, tuple[int, ...]] | None = None) -> dict[int, tuple[str, ...]]:
     """The operation(s) each row belongs to, read from how the operation name column is drawn.
 
     Horizontal lines in the name column split it into blocks; no line is drawn inside a merged cell. A name owns
@@ -185,10 +192,15 @@ def operation_owners(sheet: Sheet, column: int, rows: range, skipped: set[int]) 
             if top == row and row not in skipped and (name := str(sheet.cell(row, column).value() or "").strip()):
                 names.append((name, top, bottom))
         for row in block:
-            inside = [name for name, top, bottom in names if top <= row <= bottom]
-            above = [name for name, _top, bottom in names if bottom < row][-1:]
-            below = [name for name, top, _bottom in names if top > row][:1]
-            owners[row] = tuple(inside) or tuple(dict.fromkeys((*above, *below)))
+            inside = [(name, top) for name, top, bottom in names if top <= row <= bottom]
+            above = [(name, top) for name, top, bottom in names if bottom < row][-1:]
+            below = [(name, top) for name, top, _bottom in names if top > row][:1]
+            seen: dict[str, int] = {}
+            for name, anchor in inside or [*above, *below]:
+                seen.setdefault(name, anchor)
+            owners[row] = tuple(seen)
+            if anchors is not None:
+                anchors[row] = tuple(seen.values())
     return owners
 
 
@@ -328,7 +340,11 @@ def _two_key_rows(rows, name, spec):
     key, wanted = _independent_name(name, spec), _spec_key(spec)
     if not key or not wanted:
         return []
-    return [row for row in rows if _spec_key(row.cells.get("CP规格公差")) == wanted and any(_independent_name(row.cells.get(col), spec) == key for col in ("CP产品特性", "CP过程特性"))]
+    return matching_rows(
+        rows,
+        (wanted, lambda row: (_spec_key(row.cells.get("CP规格公差")),)),
+        (key, lambda row: (_independent_name(row.cells.get(col), spec) for col in ("CP产品特性", "CP过程特性"))),
+    )
 
 
 _DOCUMENT_REFERENCE = re.compile(r"《[^》]*》?|<<[^>]*>>")
@@ -442,53 +458,6 @@ def _sampling(text):
         hours = float(found.group(1))
     unit = next((name for name, words in _UNITS if any(word in folded for word in words)), None)
     return every, (int(size.group(1)) if size else None), per_cavity, hours, unit
-
-
-def _compare(required, size_text, freq_text, has_size_column):
-    """(True / False / None for undecided, reasons): whether one control plan row samples as much and as often as PGQP1 requires."""
-    p_every, p_size, _p_cavity, p_hours, p_unit = _sampling(required)
-    every = _sampling(f"{size_text} {freq_text}")[0]
-    state, why = True, []
-
-    def undecided(reason):
-        nonlocal state
-        state = None if state is True else state
-        why.append(reason)
-
-    def fails(reason):
-        nonlocal state
-        state = False
-        why.append(reason)
-
-    # Full inspection (全检, 100%, 每件) is stricter than any sampling plan.
-    if every:
-        return True, why
-    # Sample size: not smaller than PGQP1's.
-    if p_every:
-        fails("PGQP1要求100%检验，控制计划不是全检")
-    elif p_size is not None:
-        _every, size, per_cavity, _hours, _unit = _sampling(size_text)
-        if not has_size_column or compact(size_text) in _PLACEHOLDERS:
-            fails("样本容量缺失")
-        elif size is None:
-            undecided(f"样本容量“{' '.join(size_text.split())}”读不出件数")
-        elif size < p_size and per_cavity:
-            undecided(f"样本容量“{' '.join(size_text.split())}”按腔计，腔数未知")
-        elif size < p_size:
-            fails(f"样本容量{size}小于PGQP1的{p_size}")
-    # Frequency: no sparser than PGQP1's (interval not longer); a per-batch plan must reach every batch.
-    if p_hours is not None or p_unit is not None:
-        _every, _size, _cavity, hours, unit = _sampling(freq_text)
-        if compact(freq_text) in _PLACEHOLDERS:
-            fails("频率缺失")
-        elif p_hours is not None and hours is not None:
-            if hours > p_hours:
-                fails(f"频率每{hours:g}小时一次，稀于PGQP1的每{p_hours:g}小时一次")
-        elif p_hours is None and unit is not None and unit == p_unit:
-            pass
-        else:
-            undecided(f"频率“{' '.join(freq_text.split())}”与PGQP1的写法单位不同，检查程序不能比较疏密")
-    return state, why
 
 
 def _resource() -> Any:
@@ -753,15 +722,36 @@ _CP_FREQUENCY = _CP_RESOURCE.columns["CP频率"]
 _MARK_HEADINGS = {"特性类型", "特殊特性", "特殊特性分类", "特殊特性特性类型", "特性类型特殊特性"}
 
 
-class UaesControlPlan(UaesExcelAgent):
-    DOCUMENT_MODULE = resources
+PLAN_LAYOUT = replace(_CP_RESOURCE, columns={**_CP_RESOURCE.columns, "CP频率": _CP_FREQUENCY.model_copy(update={"aliases": (*_CP_FREQUENCY.aliases, "频次")})})
+FORMATS = frozenset({".docx", ".pdf", ".xls", ".xlsm", ".xlsx"})
+
+
+@contextmanager
+def read_plan(doc: Original, batch: GroupContextInput) -> Iterator[tuple[PlanFacts, Finish] | Verdict]:
+    # DOCX is a recognized original, but this reader cannot obtain a table from it.
+    if doc.path.suffix.lower() == ".docx":
+        yield Verdict("UNABLE", "检查程序不能按本条款读取DOCX格式的原件，需人工复核。", None, priority="P1")
+        return
+    with open_tables(doc, PLAN_LAYOUT, resources.PDF_SPECS, ("控制计划",)) as tables:
+        read = PlanFacts(doc, batch, tables)
+        try:
+            yield read, read.finish
+        finally:
+            read.close()
+
+
+class PlanFacts(TableRead):
+    """The original's rows, labels, graphics and source-addressed counterparts."""
+
+    section = staticmethod(required_section)
+    transcribe = staticmethod(transcribe_field)
 
     def plan_sheets(self, ctx: RuleContext) -> list[Sheet]:
-        sheets = Table(ctx).find_sheets("控制计划", on_missing=Decision.IGNORE)
+        sheets = Table(ctx).find_sheets("控制计划", on_missing=Decision.IGNORE) if ctx.workbook is not None else []
         if not sheets:
-            if unread := self.unread_pages():
+            if unread := scanned_pages(str(self.doc.path)):
                 raise unable(f"原件第{'、'.join(map(str, unread))}页没有文字层，检查程序未能读取控制计划表格，需人工复核。")
-            if self.untabled():
+            if self.doc.path.suffix.lower() == ".pdf" and self.scope.workbook is None:
                 raise unable("PDF原件未能转换出控制计划表格，检查程序未能读取，需人工复核。")
             raise unable("未能在原件中找到控制计划工作表（工序名称/操作描述与评价/测量技术表头），检查程序未能读取，需人工复核。")
         return sheets
@@ -923,7 +913,7 @@ class UaesControlPlan(UaesExcelAgent):
 
     def parts_of(self, ctx: RuleContext, item: Any, document: Any) -> set[str]:
         """Part numbers an original states: its 零件号 fields, else every part number in its text."""
-        with self.reading(ctx, item, document):
+        with self.reading(item, document.PDF_SPECS, tuple(sheet.canonical_name for sheet in document.DOCUMENT[0])):
             sheets = [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
             parts = _parts([value for sheet in sheets for value, _place in self.fields(sheet, resources.PART_NUMBER)])
             if parts:
@@ -948,50 +938,9 @@ class UaesControlPlan(UaesExcelAgent):
         with fitz.open(str(source)) as document:
             return "".join(page.get_text() for page in document)
 
-    def drawing(self, ctx: RuleContext) -> tuple[Any | None, str]:
-        """The same-part drawing among the untyped originals of this round (no document type names drawings)."""
-        context = self.group_context
-        if context is None:
-            self.need("图纸")
-            return None, "同批次没有其他文件"
-        if any(not kind or compact(kind) in {"unknown", "未知"} for kind in context.unavailable_files.values()):
-            raise unable("同批次有无法读取且类别未知的原件，尚不能排除其中有同物料编号的图纸，需人工复核。")
-        typed = {item.audit_id for kind, items in context.by_doc_type.items() if kind and compact(kind) not in {"unknown", "未知"} for item in items}
-        untyped = [item for item in context.by_audit_id.values() if item.audit_id != self.audit_file.audit_id and item.audit_id not in typed]
-        if not untyped:
-            self.need("图纸")
-            return None, "同批次没有图纸独立文件（其余文件均为已识别的其他类型），请提交图纸一起审核"
-        mine = self.part_number(ctx)
-        same, other, unknown = [], [], []
-        for item in untyped:
-            name = original_name(item)
-            try:
-                parts = self.parts_of(ctx, item, resources) if not name.lower().endswith(".pdf") else set(_PART.findall(unicodedata.normalize("NFKC", self.pdf_text(item)).upper()))
-            except OSError:
-                raise
-            except Exception:
-                parts = set()
-            if not parts and name.lower().endswith(".pdf"):
-                # A title block lettered with strokes is outside the text layer: read the drawing number from its image.
-                number = self.drawing_title(item).get("drawing_number") or ""
-                parts = set(_PART.findall("".join(unicodedata.normalize("NFKC", number).split()).upper()))
-            if mine in parts:
-                same.append(name)
-            elif parts:
-                other.append(f"{name}（写有{'、'.join(sorted(parts))}）")
-            else:
-                unknown.append(name)
-        if same:
-            raise unable(f"同批次文件{'、'.join(same)}写有本零件号{mine}，其图纸标注（特殊特性、CPK要求、日期）为图形，检查程序尚不能读取，需人工复核。")
-        if unknown:
-            raise unable(f"同批次文件{'、'.join(unknown)}的文字层中没有可读的零件号/图号，尚不能确认是否为同物料编号{mine}的图纸，需人工复核。")
-        others = f"（同批次{'、'.join(other)}，不是本零件）" if other else ""
-        self.need("图纸", part=mine)
-        return None, f"同批次没有同项目、同物料编号（{mine}）的图纸独立文件{others}，请提交图纸一起审核"
-
     def plan_type(self, ctx: RuleContext) -> tuple[list[str], list[str], str]:
         """(checked options, options whose mark is unreadable, where): a form checkbox or marks written in a cell."""
-        path = str(self.audit_file.file_url)
+        path = str(self.doc.path)
         sheets = self.plan_sheets(ctx)
         if path.lower().endswith((".xlsx", ".xlsm")):
             labels: list[tuple[str, bool]] = []
@@ -1015,24 +964,6 @@ class UaesControlPlan(UaesExcelAgent):
                 return checked, unseen, f"“{sheet.title}”{cell.ws.cell(cell.row_index, cell.col_index).coordinate}"
         return [], [], ""
 
-    @rule("量产SOP类型及真实受控章")
-    def rule_3(self, ctx: RuleContext):
-        checked, unseen, where = self.plan_type(ctx)
-        # A PDF is read through converted tables, whose sheet and cell names are not the user's.
-        at = "" if str(self.audit_file.file_url).lower().endswith(".pdf") else f"（{where}）"
-        if not where:
-            raise unable("控制计划未能读出类型选项（样件/试生产/量产）的勾选，尚不能确认是否为量产/SOP控制计划，需人工复核。")
-        if len(checked) != 1:
-            written = "、".join(" ".join(text.split()) for text in checked) or "无"
-            raise unable(f"控制计划类型选项{at}没有唯一的勾选（勾选：{written}），尚不能确认类型，需人工复核。")
-        if _plan_stage(checked[0]) != "production":
-            return "NG", f"控制计划类型勾选为“{' '.join(checked[0].split())}”{at}，不是量产/SOP。"
-        absent = self.pdf_without_stamp()
-        status, reason = ("NG", absent) if absent else self.stamp()
-        if status == "PASS" and unseen:
-            raise unable(f"控制计划类型勾选“{checked[0]}”，但选项“{unseen[0]}”的勾选框在原件中不可读{at}，尚不能确认唯一为量产；{reason}")
-        return status, f"控制计划类型勾选“{' '.join(checked[0].split()).split('(')[0]}”{at}；{reason}"
-
     def pdf_without_stamp(self) -> str | None:
         """For a PDF original, why no page carries a stamp; None when some page could.
 
@@ -1040,9 +971,9 @@ class UaesControlPlan(UaesExcelAgent):
         other than black and grey, or where one of its pictures is not confirmed to hold no seal.
         Each distinct picture is cut out and described alone: a whole page leaves a small seal unclear.
         """
-        path = str(self.audit_file.file_url)
+        path = str(self.doc.path)
         # A scanned page is not read (scanned PDFs are left to a person).
-        if not path.lower().endswith(".pdf") or self.unread_pages():
+        if not path.lower().endswith(".pdf") or scanned_pages(str(self.doc.path)):
             return None
         import fitz
 
@@ -1066,7 +997,7 @@ class UaesControlPlan(UaesExcelAgent):
                         picture = page.get_pixmap(dpi=min(600, max(144, int(600 * 72 / max(area.width, 1)))), clip=area).tobytes("png")
                         seen[digest] = self.transcribe(picture, resources.PICTURE_PROMPT, resources.PICTURE_SCHEMA, f"第{page.number + 1}页上的图片").get("seal")
                         locator = {"kind": "pdf_region", "page": page.number + 1, "bbox": [area.x0, area.y0, area.x1, area.y1], "engine": "ocr_llm", "fact": "controlled_stamp"}
-                        self.legacy().witness(locator, "有印章" if seen[digest] else "没有印章" if seen[digest] is False else "看不清", visual=True)
+                        self.facts.reads.record(locator, "有印章" if seen[digest] else "没有印章" if seen[digest] is False else "看不清", visual=True)
                     if seen[digest] is not False:
                         return None
             count = len(document)
@@ -1082,18 +1013,10 @@ class UaesControlPlan(UaesExcelAgent):
             raise unable(f"同批次{label}未能读出表格（未定位到其表头），检查程序未能比对，需人工复核。")
         return sheets
 
-    def characteristics(self, ctx: RuleContext, rows: list[PlanRow] | None = None) -> str:
-        """The product, process and specification cells of control plan rows, each comparable, one per line.
-
-        Cells stay apart: a number ending one cell ("平面度 0.05") must not read as the head of the next ("102#").
-        """
-        rows = self.plan(ctx) if rows is None else rows
-        return "\n".join(compact(row.cells.get(name, "")) for row in rows for name in _CHARACTERISTIC)
-
     def important(self, ctx: RuleContext, plan: Any) -> list[tuple[str, str, str]]:
         """(item, specification, place) of each PGQP1 important characteristic."""
         items: list[tuple[str, str, str]] = []
-        with self.reading(ctx, plan, pgqp1):
+        with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
             for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
                 for row in self.section(sheet, "重要特性区").rows("特性项目", "特殊特性"):
                     name, spec = str(row.value("特性项目") or "").strip(), str(row.value("特殊特性") or "").strip()
@@ -1110,124 +1033,12 @@ class UaesControlPlan(UaesExcelAgent):
         item, why = self.counterpart(ctx, _PGQP1, "采购件质量计划", pgqp1, self.part_number(ctx))
         if item is None:
             return None, why
-        with self.reading(ctx, item, pgqp1):
+        with self.reading(item, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
             if not Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
                 self.need("采购件质量计划（PGQP1）", part=self.part_number(ctx))
                 return None, "同批次采购件质量计划中没有PGQP1表"
         return item, ""
 
-    # CP:5 -------------------------------------------------------------------------------
-    @rule("跑道尺寸过程能力控制")
-    def rule_5(self, ctx):
-        rows = self.plan(ctx)
-
-        def filled(row: PlanRow, *names: str) -> bool:
-            return any(compact(self.spanned(row, name)) not in _PLACEHOLDERS for name in names)
-
-        def dimension(row: PlanRow) -> bool:
-            return _dimension(self.spanned(row, *_CHARACTERISTIC))
-
-        def racetrack(row: PlanRow) -> bool:
-            return filled(row, "CP产品特性", "CP过程特性") and filled(row, "CP特殊特性") and filled(row, "CP规格公差") and dimension(row) and any(_manufacturing(name) for name in row.owners())
-
-        racetracks = [row for row in rows if racetrack(row)]
-        if not racetracks:
-            incomplete, possible = [], []
-            for row in rows:
-                name = self.spanned(row, "CP产品特性", "CP过程特性").strip()
-                spec = self.spanned(row, "CP规格公差").strip()
-                # No eligible three-field row does not prove that the part has no quantitative dimensions.
-                if _dimension(name + " " + spec) or (not name and _spec_like(spec)):
-                    possible.append(row)
-                    if not name and compact(self.spanned(row, "CP特殊特性")) not in _PLACEHOLDERS and any(_manufacturing(op) for op in row.owners()):
-                        incomplete.append(row)
-            if possible:
-                show = incomplete or possible
-                examples = "、".join(f"{self.at(row, 'CP规格公差')}“{self.spanned(row, 'CP规格公差').strip()}”" for row in show[:3])
-                detail = "个加工/制造行标有特殊特性、规格有数值但特性名称缺失" if incomplete else "行含有尺寸或待确认的数值规格"
-                return "UNABLE", f"未识别到三列齐全的跑道尺寸行；{len(show)}{detail}（如{examples}）。不能据此认定零件没有定量尺寸；请供应商书面确认适用性。"
-            if not rows or self.graphic_in_blank(rows, "CP规格公差") or self.graphic_in_blank(rows, "CP产品特性") or self.graphic_in_blank(rows, "CP过程特性"):
-                return "UNABLE", "控制计划的特性或规格栏未能完整读取，不能据此认定该零件没有定量尺寸特性。"
-            return "NA", "逐行核查未发现跑道尺寸行，已读特性和规格中未发现定量尺寸。提示：请供应商在控制计划或提交说明中书面确认。"
-        lacking = [row for row in racetracks if not any(term in compact(self.spanned(row, "评价测量技术", "CP频率", "CP控制方法")) for term in _CAPABILITY)]
-        if not lacking:
-            return "PASS", f"控制计划加工/制造工序的{len(racetracks)}个跑道尺寸行，评价测量技术/频率/控制方法均写明SPC、控制图或Cpk/Ppk管控。"
-        # A row drawn between a manufacturing operation and an inspection may belong to the inspection.
-        certain = [row for row in lacking if all(_manufacturing(name) for name in row.owners())]
-        if not certain:
-            raise unable(f"缺少过程能力管控的尺寸行（{self.at(lacking[0], 'CP控制方法')}等）位于加工/制造工序与检验等工序之间且原件没有分隔线，检查程序不能确定其归属，需人工复核。")
-        lacking = certain
-        if where := self.graphic_in_blank(lacking, "CP控制方法"):
-            raise unable(f"控制计划{where}控制方法格内有图形或无法对应原页位置，检查程序未能读取，需人工复核。")
-        listed = "、".join(f"{self.at(row, 'CP控制方法')}“{self.spanned(row, 'CP产品特性', 'CP过程特性').strip()}”" for row in lacking[:8])
-        return "NG", f"控制计划加工/制造工序共{len(racetracks)}个跑道尺寸行，其中{len(lacking)}行的评价测量技术/频率/控制方法没有SPC、控制图或Cpk/Ppk管控：{listed}{'等' if len(lacking) > 8 else ''}。"
-
-    # CP:7 / CP:8 counterparts ------------------------------------------------------------
-    @rule("PFD PFMEA PGQP1全部工序覆盖")
-    def rule_7(self, ctx):
-        found, missing, notes = self.related_sources(ctx, plan_required=True)
-        if missing and not found:
-            return "NG", "；".join(missing) + "，请补充缺项文件后复审。"
-        operations = self.operations(ctx)
-        gaps = []
-
-        def check(label, step):
-            # A short name of the same operation matches either way ("高压清洗" / "清洗"); two different words do not.
-            key = _key(step)
-            if step and not any(key in name or (len(name) >= 2 and name in key) for name in operations):
-                gaps.append(f"{label}“{' '.join(step.split())}”")
-
-        def steps(sheet, section, column):
-            """Rows of `column` that are operations: those numbered left of it, when the original numbers its operations.
-
-            A PFMEA lists functions and characteristics in the same column under each numbered operation; signature rows
-            below a flow chart are no operation either.
-            """
-            rows = list(section.rows(column))
-            name_col = section.column(column).header_col
-
-            def numbered(row):
-                return any(re.fullmatch(r"\d{1,4}(?:[-.]\d{1,3})?", compact(sheet.cell(row.row_index, col).value())) for col in range(1, name_col))
-
-            if any(numbered(row) for row in rows):
-                rows = [row for row in rows if numbered(row)]
-            return [str(row.value(column) or "").strip() for row in rows]
-
-        opened = []
-        try:
-            if _PFD in found:
-                with self.reading(ctx, found[_PFD], flowchart_counterpart):
-                    for sheet in self.counterpart_sheets(ctx, "U08流程图", "过程流程图"):
-                        for step in steps(sheet, self.section(sheet, "U08流程区"), "U08过程描述"):
-                            check("过程流程图", step)
-            if _PFMEA in found:
-                with self.reading(ctx, found[_PFMEA], pfmea_counterpart):
-                    for sheet in self.counterpart_sheets(ctx, "U08PFMEA", "PFMEA"):
-                        for step in steps(sheet, self.section(sheet, "U08PFMEA区"), "U08PFMEA工序"):
-                            check("PFMEA", step)
-        except GuardStop as stop:
-            # An unreadable counterpart leaves the clause open unless a missing file already decides it.
-            if stop.decision != Decision.UNABLE or not missing:
-                raise
-            opened.append(stop.message.removesuffix("，需人工复核。").rstrip("。"))
-        if _PGQP1 in found:
-            with self.reading(ctx, found[_PGQP1], pgqp1):
-                for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
-                    for row in self.section(sheet, "U08关键工序区").rows("U08PGQP1工艺"):
-                        check("PGQP1工艺", str(row.value("U08PGQP1工艺") or "").strip())
-        note = f"（{'；'.join(notes)}）" if notes else ""
-        if missing:
-            listed = list(dict.fromkeys(gaps))
-            extra = f"；另以下工序未在控制计划工序名称/操作描述列出现：{'、'.join(listed[:20])}{'等' if len(listed) > 20 else ''}" if listed else ""
-            extra += f"；另{'；'.join(opened)}，需人工复核" if opened else ""
-            return "NG", "；".join(missing) + "，请补充缺项文件后复审" + extra + note + "。"
-        if gaps:
-            listed = list(dict.fromkeys(gaps))
-            return "NG", f"以下工序未在控制计划工序名称/操作描述列出现：{'、'.join(listed[:20])}{'等' if len(listed) > 20 else ''}{note}。"
-        sources = "过程流程图、PFMEA" + ("、PGQP1" if _PGQP1 in found else "")
-        return "PASS", f"{sources}的全部工序都在控制计划工序名称/操作描述列出现{note}。"
-
-    # pairing by name and tolerance (CP:8, CP:13) -------------------------------------------
     def pairs(self, rows, name, spec):
         """Control plan rows that carry the characteristic `name` with the tolerance `spec` in one row."""
         key, wanted = _name_key(name), _fold(spec)
@@ -1247,7 +1058,6 @@ class UaesControlPlan(UaesExcelAgent):
             return None
         return [row for row in _two_key_rows(rows, name, requirement) if {_fold(op) for op in row.owners()} == {_fold(operation)}]
 
-    # pictures in PDF counterparts and spreadsheet flow charts (CP:8) ------------------------
     def pdf_cells(self, item, document):
         """(sheet index, row, column) -> (page, cell box) of a PDF counterpart as `reading` converts it; {} when it cannot be placed."""
         cache = self.__dict__.setdefault("_pdf_cells", {})
@@ -1256,7 +1066,8 @@ class UaesControlPlan(UaesExcelAgent):
             from documents.pdf import extract_pdf_tables
             from documents.pdf.observations import converted_cell_sources
 
-            _artifact, _book, spec = self.convert(path, document)
+            original = self.facts.originals.get(version_of(item))
+            spec = original[1] if original is not None else None
             cache[(path, id(document))] = {} if spec is None else converted_cell_sources(extract_pdf_tables(Path(path).read_bytes(), spec=spec))
         return cache[(path, id(document))]
 
@@ -1326,7 +1137,7 @@ class UaesControlPlan(UaesExcelAgent):
                     transcribed[(path, picture["xref"])] = None if read is None else (*read, str(fact.get("frame") or "").strip(), fact.get("name"))
                 found = transcribed[(path, picture["xref"])]
                 locator = {"kind": "pdf_region", "page": page_number, "bbox": [area.x0, area.y0, area.x1, area.y1], "engine": "ocr_llm", "fact": "drawn_dimension"}
-                self.legacy().witness(locator, found[0] if found else "未能辨认", version, visual=True)
+                self.facts.reads.record(locator, found[0] if found else "未能辨认", version, visual=True)
                 out.append(found or ("", "", "", None))
         return out
 
@@ -1360,221 +1171,6 @@ class UaesControlPlan(UaesExcelAgent):
                 out.setdefault(row, []).append(meaning)
         return out
 
-    @rule("PFD PFMEA PGQP1全部特殊特性覆盖")
-    def rule_8(self, ctx):
-        found, missing, notes = self.related_sources(ctx, plan_required=False)
-        if missing:
-            return "NG", "；".join(missing) + "，请补充缺项文件后复审。"
-        rows = self.plan(ctx)
-        gaps, differ, opened = [], [], []
-
-        def pair(source, where, name, spec, mark, operation=""):
-            # A repeated page heading or a footer (编号 No., a date) read as a table row names no characteristic.
-            folded = _fold(name)
-            if not folded or not re.search(r"[a-z一-鿿]", folded) or folded.rstrip(".") in {"编号no", "no", "序号"}:
-                return
-            if _spec_like(spec):
-                matched = _two_key_rows(rows, name, spec)
-            else:
-                matched = self.qualitative_pairs(rows, name, spec, operation)
-                if matched is None or not mark:
-                    opened.append(f"{source}{where}“{name}”的文字验收要求、工序或标识尚未读全，不能仅凭名称配对")
-                    return
-            if not matched:
-                gaps.append(f"{source}{where}“{' '.join((name + ' ' + spec).split())}”")
-                return
-            if mark is None:
-                return
-            # A pair whose marks differ is not consistent: the control plan must mark it as the source does.
-            if len({_marks(row.cells.get("CP特殊特性")) for row in matched}) > 1:
-                opened.append(f"{source}{where}同名同规格对应多行且标识不同，不能用标识反选配对行")
-                return
-            if not any(_marks(row.cells.get("CP特殊特性")) == _marks(mark) for row in matched):
-                differ.append(f"{source}{where}“{' '.join(name.split())}”标识“{mark}”，控制计划{self.at(matched[0], 'CP特殊特性')}标识“{matched[0].cells.get('CP特殊特性') or '空'}”")
-
-        def pair_dimension(source, where, dimension, key, mark, name):
-            if not key or name is None:
-                opened.append(f"{source}{where}的特性名称或尺寸图片未能完整读取")
-                return
-            if not _independent_name(name, dimension):
-                gaps.append(f"{source}{where}“{dimension}”（原件无独立特性名，仅凭尺寸/框号不能配对）")
-                return
-            matched = _two_key_rows(rows, name, dimension)
-            if not matched:
-                gaps.append(f"{source}{where}“{name} {dimension}”（两键不符）")
-                return
-            if len({_marks(row.cells.get("CP特殊特性")) for row in matched}) > 1:
-                opened.append(f"{source}{where}同名同规格对应多行且标识不同，不能用标识反选配对行")
-                return
-            if not any(_marks(row.cells.get("CP特殊特性")) == _marks(mark) for row in matched):
-                differ.append(f"{source}{where}“{name} {dimension}”标识“{mark}”，控制计划{self.at(matched[0], 'CP特殊特性')}标识“{matched[0].cells.get('CP特殊特性') or '空'}”")
-
-        def pair_symbol(where, name, spec, meaning):
-            """A characteristic marked by a picture the chart's legend explains: paired as written; its mark is a drawn symbol."""
-            if _spec_like(spec):
-                matched = _two_key_rows(rows, name, spec)
-            else:
-                opened.append(f"过程流程图{where}“{name}”有图形标识，但未取得该定性特性的独立文字验收要求、工序与类别，不以名称相同认定配对")
-                return
-            if not matched:
-                gaps.append(f"过程流程图{where}“{' '.join((name + ' ' + spec).split())}”（特性编号栏图形符号：{meaning}）")
-                return
-            if not any(str(row.cells.get("CP特殊特性") or "").strip() for row in matched):
-                differ.append(f"过程流程图{where}“{' '.join(name.split())}”标有图形符号（{meaning}），控制计划{self.at(matched[0], 'CP特殊特性')}特殊特性栏为空")
-            else:
-                opened.append(f"过程流程图{where}“{' '.join(name.split())}”的图形符号（{meaning}）与控制计划标识“{matched[0].cells.get('CP特殊特性')}”是否一致，检查程序不能比较图形，需人工核对")
-
-        flow = found[_PFD]
-        flow_pdf = str(flow.file_url).lower().endswith(".pdf")
-        with self.reading(ctx, flow, flowchart_counterpart):
-            for sheet in self.counterpart_sheets(ctx, "U08流程图", "过程流程图"):
-                section = self.section(sheet, "U08流程区")
-                if ctx.optional_column(section.resolved, "U08流程特殊特性") is None:
-                    symbols = self.symbol_marks(flow, sheet, section)
-                    if not symbols:
-                        opened.append(f"过程流程图“{sheet.title}”没有可读的特性符号列（特性标识可能是图形），检查程序未能确认其中被标识的特性")
-                        continue
-                    columns = {column: section.column(column).header_col for column in ("U08流程产品特性", "U08流程过程特性") if ctx.optional_column(section.resolved, column) is not None}
-                    for row_index, meanings in sorted(symbols.items()):
-                        for meaning in dict.fromkeys(meanings):
-                            if meaning is None:
-                                opened.append(f"过程流程图第{row_index}行特性编号栏的图形符号在图中没有图例说明，检查程序不能确定其含义")
-                                continue
-                            if "特性" not in meaning:
-                                continue
-                            wanted = ["U08流程过程特性"] if "过程特性" in meaning else ["U08流程产品特性"] if "产品特性" in meaning else list(columns)
-                            for name in wanted:
-                                value = str(sheet.ws.cell(row_index, columns[name]).value or "").strip() if name in columns else ""
-                                value = _without_documents(value)
-                                if value:
-                                    self.cite(sheet, row_index, columns[name])
-                                    pair_symbol(f"第{row_index}行", value, _tolerance(value), meaning)
-                    continue
-                flow_rows = list(section.rows("U08过程描述", optional=("U08流程特殊特性", "U08流程产品特性", "U08流程过程特性")))
-                if flow_pdf:
-                    wanted = [section.column(name).header_col for name in ("U08流程产品特性", "U08流程过程特性") if ctx.optional_column(section.resolved, name) is not None]
-                    self.prefetch(flow, [place for row in flow_rows for place in self.pictured(flow, flowchart_counterpart, sheet, row.row_index, wanted, locate=True) or []])
-                for row in flow_rows:
-                    names = [name for name in ("U08流程产品特性", "U08流程过程特性") if name in row.columns]
-                    if flow_pdf:
-                        # A PDF chart may draw its characteristics as dimension pictures whose frame number is their mark.
-                        for col in names:
-                            drawn = self.pictured(flow, flowchart_counterpart, sheet, row.row_index, [row.columns[col].header_col])
-                            if drawn is None:
-                                opened.append("PDF版过程流程图的单元格未能在原件页面上定位，其中图片形式的特性未能读取")
-                                continue
-                            native = _without_documents(str(row.value(col) or "").strip())
-                            for dimension, key, frame, picture_name in drawn:
-                                if frame or not key:
-                                    # With several drawings in one cell, do not assign the same nearby caption to all.
-                                    named = native if native and len(drawn) == 1 else picture_name if not native else None
-                                    pair_dimension("过程流程图", f"第{row.row_index}行", dimension, key, frame, named)
-                    mark = str(row.value("U08流程特殊特性") or "").strip() if "U08流程特殊特性" in row.columns else ""
-                    if compact(mark) in _PLACEHOLDERS:
-                        continue
-                    # In a PDF, a symbol cell holds a short code; longer text there is a neighbouring cell's words.
-                    if flow_pdf and (len(mark) > 8 or re.search(r"[一-鿿]{3,}", mark)):
-                        continue
-                    for name in names:
-                        value = _without_documents(str(row.value(name) or "").strip())
-                        if value:
-                            self.cite(sheet, row.row_index, row.columns[name].header_col)
-                            pair("过程流程图", f"第{row.row_index}行", value, _tolerance(value), mark, row.value("U08过程描述"))
-        operations = [name for name in self.operations(ctx) if len(name) >= 2]
-
-        def is_operation(name):
-            key = _key(name)
-            return bool(key) and any(key == operation or (len(key) >= 4 and (key in operation or operation in key)) for operation in operations)
-
-        fmea = found[_PFMEA]
-        fmea_pdf = str(fmea.file_url).lower().endswith(".pdf")
-        with self.reading(ctx, fmea, pfmea_counterpart):
-            for sheet in self.counterpart_sheets(ctx, "U08PFMEA", "PFMEA"):
-                section = self.section(sheet, "U08PFMEA区")
-                column = section.column("U08PFMEA工序")
-                _height, width = sheet_extent(sheet)
-                classes = section.column("U08PFMEA分类").header_col
-                classified = [row for row in section.rows("U08PFMEA分类") if compact(str(row.value("U08PFMEA分类") or "").strip()) not in _PLACEHOLDERS]
-                if fmea_pdf:
-                    self.prefetch(fmea, [place for row in classified for place in self.pictured(fmea, pfmea_counterpart, sheet, row.row_index, range(column.header_col, classes), locate=True) or []])
-                for row in classified:
-                    mark = str(row.value("U08PFMEA分类") or "").strip()
-                    name = str(sheet.cell(row.row_index, column.header_col).value() or "").strip()
-                    if fmea_pdf:
-                        drawn = self.pictured(fmea, pfmea_counterpart, sheet, row.row_index, range(column.header_col, classes))
-                        if drawn:
-                            for dimension, key, _frame, picture_name in drawn:
-                                native = name if name and not is_operation(name) and len(drawn) == 1 else ""
-                                pair_dimension("PFMEA", f"第{row.row_index}行", dimension, key, mark, native or picture_name)
-                            continue
-                    if fmea_pdf and is_operation(name):
-                        # V040 writes the operation in 项目/功能 and has no characteristic column: an operation is no characteristic.
-                        opened.append(f"PFMEA第{row.row_index}行分类“{mark}”所在行的项目/功能栏只写了工序名“{' '.join(name.split())[:20]}”，该表没有产品/过程特性列，检查程序未能确定被标识的特性")
-                        continue
-                    # The tolerance is written next to the characteristic (776/A40: the cell right of it), else inside it.
-                    right = str(sheet.cell(row.row_index, column.header_col + 1).value() or "").strip() if column.header_col + 1 <= width else ""
-                    spec = right if _spec_like(right) else _tolerance(name)
-                    self.cite(sheet, row.row_index, column.header_col)
-                    pair("PFMEA", f"第{row.row_index}行", name, spec, mark)
-        if _PGQP1 in found:
-            for name, spec, where in self.important(ctx, found[_PGQP1]):
-                pair("PGQP1", self.named(where), name, spec, None)
-        note = f"（{'；'.join(notes)}）" if notes else ""
-        if gaps or differ:
-            parts = []
-            if gaps:
-                parts.append(f"以下特性按“特性名＋公差值”在控制计划产品、过程、规格/公差列中配对不上：{'、'.join(gaps[:15])}{'等' if len(gaps) > 15 else ''}")
-            if differ:
-                parts.append(f"以下特性配对成功但特殊特性标识不一致：{'、'.join(differ[:10])}{'等' if len(differ) > 10 else ''}")
-            if opened:
-                parts.append("另" + "；".join(dict.fromkeys(opened)) + "，需人工复核")
-            return "NG", "；".join(parts) + note + "。"
-        if opened:
-            raise unable("；".join(dict.fromkeys(opened)) + f"{note}，需人工复核。")
-        return "PASS", f"过程流程图、PFMEA{'、PGQP1' if _PGQP1 in found else ''}的被标识特性都按“特性名＋公差值”在控制计划中配对成功且标识一致{note}。"
-
-    # CP:9 -------------------------------------------------------------------------------
-    @rule("PGQP1尺寸类特性出货检验覆盖")
-    def rule_9(self, ctx):
-        plan, why = self.plan_only(ctx)
-        if plan is None:
-            return "NG", why + "，请补充后复审。"
-        dimensions = [(name, spec, where) for name, spec, where in self.important(ctx, plan) if _dimension(f"{name} {spec}")]
-        if not dimensions:
-            raise unable("PGQP1重要特性清单中没有读出尺寸类特性，不能按空范围通过，需人工复核。")
-        rows = self.plan(ctx)
-
-        def outgoing_(name):
-            return any(word in compact(name) for word in ("出货检验", "outgoinginspection"))
-
-        outgoing = [row for row in rows if outgoing_(row.operation)]
-        if not outgoing:
-            raise unable("控制计划中未找到出货检验工序，尚不能核对PGQP1尺寸是否在出货检验中，需人工复核。")
-        between = [row for row in rows if any(outgoing_(name) for name in row.candidates)]
-        absent, differ, open_ = [], [], []
-        for name, spec, where in dimensions:
-            # One row carries the item: its name and its specification are not gathered from different rows.
-            if self.pairs(outgoing, name, spec):
-                continue
-            if self.pairs(between, name, spec):
-                open_.append(f"“{name} {spec}”")
-                continue
-            named = [row for row in outgoing if any(_name_key(name) and _name_key(name) == _name_key(row.cells.get(column, "")) for column in ("CP产品特性", "CP过程特性"))]
-            (differ if named else absent).append(f"{self.named(where)}“{name} {spec}”")
-        if absent:
-            extra = f"；另{len(differ)}项名称出现但同一行的规格写法与PGQP1不同：{'、'.join(differ[:5])}" if differ else ""
-            listed = "、".join(absent[:15]) + ("等" if len(absent) > 15 else "")
-            return "NG", f"PGQP1共{len(dimensions)}项尺寸类特性，其中{len(absent)}项未在控制计划出货检验工序（{self.at(outgoing[0], '工序名称')}起）的同一行出现：{listed}{extra}。"
-        if differ or open_:
-            text = []
-            if differ:
-                text.append(f"{len(differ)}项名称在出货检验工序出现但同一行规格写法与PGQP1不同：{'、'.join(differ[:8])}")
-            if open_:
-                text.append(f"{'、'.join(open_[:8])}只出现在出货检验与相邻工序之间、原件没有分隔线的行")
-            raise unable("；".join(text) + "，需人工复核。")
-        return "PASS", f"PGQP1全部{len(dimensions)}项尺寸类特性都在控制计划出货检验工序的同一行出现。"
-
-    # CP:13 ------------------------------------------------------------------------------
     def sample_column(self, sheet):
         """The column of the control plan's sample size (SAMPLE SIZE / 样本容量 / 数量), or None."""
         section = self.section(sheet, "控制计划区")
@@ -1592,7 +1188,7 @@ class UaesControlPlan(UaesExcelAgent):
     def pgqp1_sampling(self, ctx, plan):
         """(name, spec, place, sampling text) of each PGQP1 important characteristic: its process control cells."""
         items = []
-        with self.reading(ctx, plan, pgqp1):
+        with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
             for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
                 section = self.section(sheet, "重要特性区")
                 header = section.resolved.header_row
@@ -1616,122 +1212,11 @@ class UaesControlPlan(UaesExcelAgent):
                     items.append((name, spec, place, ("100%检验 " if every else "") + other))
         return items
 
-    @rule("PGQP1特性样本容量与抽样频率")
-    def rule_13(self, ctx):
-        if not self.batch_files(_PGQP1):
-            return "NA", "不适用：同批次未提交采购件质量计划（PGQP1），本条无比对对象。"
-        item, why = self.counterpart(ctx, _PGQP1, "采购件质量计划", pgqp1, self.part_number(ctx))
-        self.__dict__.pop("_need", None)
-        if item is None:
-            return "NA", f"不适用：{why}，同批次没有本零件的PGQP1，本条无比对对象。"
-        with self.reading(ctx, item, pgqp1):
-            if not Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
-                return "NA", "不适用：同批次采购件质量计划中没有PGQP1表，本条无比对对象。"
-        specified = [(name, spec, where, text) for name, spec, where, text in self.pgqp1_sampling(ctx, item) if any(part is not None and part is not False for part in _sampling(text))]
-        if not specified:
-            return "NA", "不适用：PGQP1重要特性清单没有对任何特性规定样本容量或频率，本条无判定对象。"
-        rows = self.plan(ctx)
-        columns = {id(row.sheet): self.sample_column(row.sheet) for row in rows if row.sheet is not None}
-        unpaired, failed, open_ = [], [], []
-        for name, spec, where, text in specified:
-            label = f"{self.named(where)}“{' '.join((name + ' ' + spec).split())}”（PGQP1：{' '.join(text.split())}）"
-            matched = self.pairs(rows, name, spec)
-            if not matched:
-                unpaired.append(label)
-                continue
-            verdicts = []
-            for row in matched:
-                column = columns.get(id(row.sheet))
-                size_text = str(row.sheet.cell(row.row, column).value() or "").strip() if column is not None else ""
-                freq_text = self.spanned(row, "CP频率")
-                verdicts.append((*_compare(text, size_text, freq_text, column is not None), self.at(row, "CP频率")))
-            if any(state is True for state, _why, _where in verdicts):
-                continue
-            if all(state is False for state, _why, _where in verdicts):
-                failed.append(label + "：" + "；".join(f"{where_row}{'、'.join(why)}" for _state, why, where_row in verdicts[:3]))
-            else:
-                open_.append(label + "：" + "；".join(f"{where_row}{'、'.join(why)}" for state, why, where_row in verdicts if state is None))
-        if unpaired or failed:
-            parts = []
-            if unpaired:
-                parts.append(f"{len(unpaired)}项按“特性名＋公差值”在控制计划中配对不上（按缺项判）：{'、'.join(unpaired[:10])}{'等' if len(unpaired) > 10 else ''}")
-            if failed:
-                parts.append(f"{len(failed)}项控制计划的样本容量或频率不及PGQP1：{'、'.join(failed[:8])}{'等' if len(failed) > 8 else ''}")
-            if open_:
-                parts.append(f"另{len(open_)}项检查程序不能比较，需人工复核：{'、'.join(open_[:3])}")
-            return "NG", f"PGQP1规定样本容量或频率的特性共{len(specified)}项，" + "；".join(parts) + "。"
-        if open_:
-            raise unable(f"PGQP1规定样本容量或频率的特性共{len(specified)}项，其中{len(open_)}项检查程序不能比较：{'、'.join(open_[:5])}，需人工复核。")
-        return "PASS", f"PGQP1规定样本容量或频率的{len(specified)}项特性，控制计划对应行的样本容量与频率都等于或严于PGQP1。"
-
-    @rule("同环节逐行核对追溯与实际取用顺序")
-    def rule_2(self, ctx):
-        rows = self.plan(ctx)
-        if not self.plan_column(ctx, "CP规格公差"):
-            if any("规格" in text or "规范" in text or "公差" in text for text in self.header_texts(ctx)):
-                raise unable("控制计划表头有规格/公差字样，但检查程序未能定位“产品/过程规格/公差”列，需人工复核。")
-            return "NG", "控制计划没有“产品/过程规格/公差”列，追溯标识无处写明。"
-        problems, unknown, notes = [], [], []
-        pending, states = [], {}
-        for stage, _ in _STAGES:
-            mine, possible = [], []
-            for row in rows:
-                stages = {_stage(name) for name in row.owners()}
-                if stage in stages:
-                    (mine if len(stages) == 1 else possible).append(row)
-            if not mine:
-                (unknown if possible else problems).append(f"未能确认{stage}环节行" if possible else f"缺少{stage}环节")
-                continue
-            carrier = next((r for r in mine if any(word in _fold(self.spanned(r, "CP规格公差")) for word in _CARRIERS)), None)
-            if carrier:
-                notes.append(f"{stage}追溯标识：{self.at(carrier, 'CP规格公差')}")
-            else:
-                (unknown if possible or self.graphic_in_blank(mine, "CP规格公差") else problems).append(f"{stage}规格/公差列未读到明确的追溯标识载体")
-            if stage != "进料":
-                states[stage] = (mine, possible, set())
-                for row in mine:
-                    fields = _row_fields(row)
-                    # Operation and step establish the scope but can themselves contain instructions. Retain
-                    # written words, not numeric-only entries that cannot express an ordering requirement.
-                    fields = {k: v for k, v in fields.items() if any(c.isalpha() for c in v[0])}
-                    plain = {k: v for k, v in fields.items() if k not in ("工序名称", "CP工序号") and _fold(v[0]) not in _CARRIERS}
-                    keys = {k for k, v in plain.items() if k in ("CP规格公差", "CP控制方法") and _fold(v[0]) in ("先进先出", "先入先出", "fifo")}
-                    if keys and set(plain) == keys and _fold(row.operation) in dict(_STAGES)[stage]:
-                        states[stage][2].add("oldest_first")
-                        for k in keys:
-                            text, r, c = fields[k]
-                            self.cite(row.sheet, r, c)
-                            notes.append(f"{stage}{row.where}「{text}」")
-                    else:
-                        pending.append((stage, row, fields))
-        if problems:
-            return "NG", "；".join(problems + unknown + notes) + "。"
-        readings = _read_rows("cp_fifo_order", [_text(f) for _, _, f in pending], _ORDER_PROMPT, OrderReading)
-        for (stage, row, fields), facts in zip(pending, readings, strict=True):
-            seen = states[stage][2]
-            if facts is None:
-                seen.add("unknown")
-                continue
-            for fact in facts:
-                seen.add(fact.kind)
-                if fact.kind in ("oldest_first", "different_order"):
-                    _, r, c = fields[fact.source]
-                    self.cite(row.sheet, r, c)
-                    notes.append(f"{stage}{row.where}「{fact.quote}」")
-        for stage, (mine, possible, seen) in states.items():
-            if "unknown" in seen or {"oldest_first", "different_order"} <= seen:
-                unknown.append(f"{stage}未完整确认现行取用顺序，或同环节存在互不一致的要求")
-            elif "oldest_first" not in seen:
-                drawings = any(self._resource_graphic(r.sheet, r.row, col) for r in mine for col in r.columns.values())
-                (unknown if possible or drawings else problems).append(f"{stage}未确认先入批次先领/先发的现行要求")
-        status = "NG" if problems else "UNABLE" if unknown else "PASS"
-        return status, "；".join(problems + unknown + notes) + "。"
-
     def _audit_rows(self, ctx, plan):
         """Bind project + description under the same product audit heading, not subsequent numbered sections."""
         rows = []
         found_table = False
-        with self.reading(ctx, plan, pgqp1):
+        with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
             for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
                 height, width = sheet_extent(sheet)
                 cells = sheet.scan_non_empty(row_min=1, row_max=height, col_min=1, col_max=width)
@@ -1772,74 +1257,6 @@ class UaesControlPlan(UaesExcelAgent):
             raise unable("未取得PGQP1产品审核要求表的可读项目行，不能据此断言没有定义试验。")
         return rows
 
-    @rule("按PGQP1产品审核项目逐行核对实际定义的型式试验")
-    def rule_10(self, ctx):
-        plan, why = self.plan_only(ctx)
-        if plan is None:
-            return "NG", why + "，请补充后复审。"
-        required, notes, unknown = [], [], []
-        audit = self._audit_rows(ctx, plan)
-        # A bare exact classification used as the sole item defines itself; any descriptive text
-        # (including restrictions in either column) is read together instead of relying on keywords.
-        readings = [None] * len(audit)
-        pending = []
-        for i, (_, fields) in enumerate(audit):
-            if fields.keys() == {"项目"} and (kind := {"型式试验": "type_test", "年度材质检测": "annual_material"}.get(_fold(fields["项目"]))):
-                readings[i] = [AuditItem(kind=kind, name=fields["项目"], quote=fields["项目"], source="项目", translation=None)]
-            else:
-                pending.append(i)
-        for i, facts in zip(pending, _read_rows("cp_product_audit_item", [audit[i][1] for i in pending], _AUDIT_PROMPT, AuditReading), strict=True):
-            readings[i] = facts
-        for (where, fields), facts in zip(audit, readings, strict=True):
-            if not facts or any(not n.strip() or not any(n in value for value in fields.values()) for f in facts for n in (f.name, *([f.translation] if f.translation is not None else []))):
-                unknown.append(f"{where}：未取得能对应原行的所有项目定义")
-                continue
-            for fact in facts:
-                note = f"{where}「{fact.name}」：{fact.quote}"
-                if fact.kind in ("type_test", "annual_material"):
-                    required.append((fact.name, {fact.name, fact.translation} - {None}, fields, note))
-                elif fact.kind in ("other_annual", "unknown"):
-                    unknown.append(f"{note}（类别未明确）")
-                else:
-                    notes.append(note)
-        rows = self.plan(ctx) if required else []
-        candidates = []
-        for row in rows:
-            fields = _row_fields(row, _NAMES)
-            for i, (name, names, pg, _) in enumerate(required):
-                if any(_fold(n) in _fold(v[0]) for n in names for v in fields.values()):
-                    cells = _row_fields(row, (*_NAMES, "评价测量技术", "CP频率", "CP控制方法"))
-                    sources = {"PG项目名": name, **{"PG原" + k: v for k, v in pg.items()}, **_text(cells)}
-                    candidates.append((i, row, cells, sources))
-        readings = _read_rows("cp_test_application", [source for _, _, _, source in candidates], _APPLICATION_PROMPT, ApplicationReading)
-        covered, undecided = {}, set()
-        for (i, row, fields, _), facts in zip(candidates, readings, strict=True):
-            name, names, _, _ = required[i]
-            if facts is None or any(f.source not in fields or f.name != name or f.kind == "unknown" for f in facts):
-                undecided.add(i)
-                continue
-            if (
-                any(f.kind == "test_named" and f.source in _NAMES and any(_fold(n) in _fold(f.quote) for n in names) for f in facts)
-                and any(f.kind == "test_instruction" for f in facts)
-                and i not in covered
-            ):
-                for f in facts:
-                    _, r, c = fields[f.source]
-                    self.cite(row.sheet, r, c)
-                covered[i] = f"控制计划{row.where}：" + "；".join(dict.fromkeys(f.quote for f in facts))
-        absent = []
-        incomplete = len(covered) < len(required) and (not rows or any(not self.plan_column(ctx, k) or self.graphic_in_blank(rows, k) for k in _NAMES))
-        for i, (_, _, _, note) in enumerate(required):
-            if i in covered:
-                notes.append(f"{note}；{covered[i]}")
-            else:
-                (unknown if incomplete or i in undecided else absent).append(f"{note}；未在控制计划指定列读到同一行对应的项目及分析")
-        status = "NG" if absent else "UNABLE" if unknown else "PASS" if required else "NA"
-        prefix = "产品审核表未定义本条范围内的型式试验或年度材质检测：" if status == "NA" else ""
-        return status, prefix + "；".join(absent + unknown + notes) + "。"
-
-    EXTRA_RESOURCE = replace(_CP_RESOURCE, columns={**_CP_RESOURCE.columns, "CP频率": _CP_FREQUENCY.model_copy(update={"aliases": (*_CP_FREQUENCY.aliases, "频次")})})
-
     def mark_heading(self, ctx, sheet) -> str | None:
         """The written heading of the located 特性类型/特殊特性 column of a control plan sheet, or None when not located."""
         section = self.section(sheet, "控制计划区").resolved
@@ -1854,158 +1271,59 @@ class UaesControlPlan(UaesExcelAgent):
                 return value
         return ""
 
-    @rule("特性类型列实际特性标记")
-    def rule_4(self, ctx):
-        for sheet in self.plan_sheets(ctx):
-            heading = self.mark_heading(ctx, sheet)
-            if heading is None:
-                continue
-            # Only the Chinese wording names the column: the English gloss, slashes and line breaks do not.
-            if "".join(re.findall(r"[一-鿿]", heading)) not in _MARK_HEADINGS:
-                ctx.record_execution()
-                raise unable(f"控制计划的特性标记列名为“{' '.join(heading.split())}”，与条文的“特性类型”“特殊特性”相近但未登记，按条文交人工确认，不直接当作该列已具备。")
-        rows = self.plan(ctx)
-        if not self.plan_column(ctx, "CP特殊特性"):
-            heads = self.header_texts(ctx)
-            if any(word in text.replace("/", "") for text in heads for word in ("特殊特性", "特性类型", "特性分类", "特性类别")):
-                raise unable("控制计划表头有特殊特性/特性类型字样，但检查程序未能定位该列，需人工复核。")
-            return "NG", "控制计划表头没有“特性类型”或“特殊特性”列。"
-        marked = [row for row in rows if compact(row.cells.get("CP特殊特性")) not in _PLACEHOLDERS]
-        if not marked:
-            # A mark drawn as a symbol picture or strokes converts to an empty cell.
-            if where := self.graphic_in_blank(rows, "CP特殊特性"):
-                raise unable(f"控制计划{where}特性类型格内有图形或无法对应原页位置，检查程序未能读取标记，需人工复核。")
-            return "NG", f"控制计划“特性类型/特殊特性”列在全部{len(rows)}个特性行中均没有特性标记。"
-        examples = "、".join(f"{self.at(row, 'CP特殊特性')}“{row.cells['CP特殊特性']}”" for row in marked[:3])
-        return "PASS", f"控制计划“特性类型/特殊特性”列有{len(marked)}行写有特性标记，如{examples}。"
-
-    def related_sources(self, ctx, *, plan_required):
-        """(found, missing, open): same-part flow chart and PFMEA (required), and the purchased goods plan.
-
-        `plan_required`: CP:7 requires the purchased goods quality plan file; CP:8 counts its absence at package level only.
-        A PGQP1 table is read only when the plan has one; its absence is not a missing file.
-        """
-        wanted = [(_PFD, "过程流程图", flowchart_counterpart), (_PFMEA, "PFMEA", pfmea_counterpart), (_PGQP1, "采购件质量计划", pgqp1)]
-        absent = [label for kind, label, _document in wanted if not self.batch_files(kind) and (plan_required or kind != _PGQP1)]
+    def sources_by_identity(self, kinds, *, required, tables):
+        """Select same-part files. Which kinds are required and which table limits the comparison are caller data."""
+        ctx = self.scope
+        absent, notes = [], []
+        for kind, (label, _) in kinds.items():
+            if not self.batch_files(kind):
+                if kind in required:
+                    absent.append(label)
+                else:
+                    notes.append(f"同批次没有{label}，{tables[kind]}缺件只在包级计一次，本条不重复计")
+        if absent:
+            self.need("》《".join(absent))
+        missing = [f"同批次没有{'、'.join(absent)}独立文件"] if absent else []
         try:
             mine = self.part_number(ctx)
         except GuardStop as stop:
-            # A missing required counterpart decides the clause even when the plan's own part number cannot be read.
-            if not absent or stop.decision != Decision.UNABLE:
-                raise
-            self.need("》《".join(absent))
-            notes = [] if plan_required or self.batch_files(_PGQP1) else ["同批次没有采购件质量计划，PGQP1缺件只在包级计一次，本条不重复计"]
-            return {}, [f"同批次没有{'、'.join(absent)}独立文件"], notes
-        if absent:
-            self.need("》《".join(absent))
-        found, missing, unknown, notes = {}, [f"同批次没有{'、'.join(absent)}独立文件"] if absent else [], [], []
-        # The counterparts that are present are still compared, so a missing one does not hide the gaps of the others.
-        for kind, label, document in wanted:
+            if stop.decision == Decision.UNABLE and missing:
+                return {}, missing, notes
+            raise
+        found, unknown = {}, []
+        for kind, (label, layout) in kinds.items():
             if not self.batch_files(kind):
-                if kind == _PGQP1 and not plan_required:
-                    notes.append("同批次没有采购件质量计划，PGQP1缺件只在包级计一次，本条不重复计")
                 continue
+            previous = self.supply
             try:
-                keep = self.__dict__.get("_need")
-                item, why = self.counterpart(ctx, kind, label, document, mine)
-                if keep is not None:
-                    self.__dict__["_need"] = keep
+                item, why = self.counterpart(ctx, kind, label, layout, mine)
             except GuardStop as stop:
                 if stop.decision != Decision.UNABLE:
                     raise
                 unknown.append(stop)
                 continue
+            finally:
+                if kind not in required:
+                    # An optional attachment does not create or erase a required supply request.
+                    self.supply = previous
             if item is None:
-                if kind == _PGQP1 and not plan_required:
-                    notes.append(why + "，PGQP1缺件只在包级计一次，本条不重复计")
-                    self.__dict__.pop("_need", None)
-                else:
+                if kind in required:
                     missing.append(why)
-            else:
-                found[kind] = item
-        if _PGQP1 in found:
-            with self.reading(ctx, found[_PGQP1], pgqp1):
-                if not Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
-                    notes.append("同批次采购件质量计划中没有PGQP1表，PGQP1部分不在本条比对范围")
-                    del found[_PGQP1]
+                else:
+                    notes.append(f"{why}，{tables[kind]}缺件只在包级计一次，本条不重复计")
+                continue
+            if heading := tables.get(kind):
+                with self.reading(item, layout.PDF_SPECS, tuple(sheet.canonical_name for sheet in layout.DOCUMENT[0])):
+                    if not Table(ctx).find_sheets(heading, on_missing=Decision.IGNORE):
+                        notes.append(f"同批次{label}中没有{heading}表，{heading}部分不在本条比对范围")
+                        continue
+            found[kind] = item
         if unknown and not missing:
             raise unknown[0]
         return found, missing, notes
 
-    @rule("逐工序核对独立的生产资源列")
-    def rule_1(self, ctx):
-        sheets = self.plan_sheets(ctx)
-        rows = self.plan(ctx)
-        # Determine actual, distinct column positions; the two alternatives cannot share evidence.
-        aliases = ({"设备工装", "机器装置夹具工装"}, {"生产资源", "生产资源信息", "生产设备", "工装设备"})
-        alternatives = {way: [] for way in range(len(aliases))}
-        witnessed = {way: [] for way in alternatives}
-        count = 0
-        for sheet in sheets:
-            section = self.section(sheet, "控制计划区")
-            header = section.resolved.header_row
-            columns = section.columns("工序名称", optional=("CP工序号", "评价测量技术"))
-            op_col = columns["工序名称"].header_col
-            width = sheet_extent(sheet)[1]
-            resource_cols = [set(), set()]
-            for cell in sheet.scan_non_empty(row_min=max(1, header - 3), row_max=header + 2, col_min=1, col_max=width):
-                for way, labels in enumerate(aliases):
-                    if _cjk(str(cell.value())) in labels:
-                        resource_cols[way].add(cell.col_index)
-                        break
-            resource_cols[1] -= resource_cols[0]
-            masters = {}
-            last = None
-            for row in (r for r in rows if r.sheet is not None and r.sheet.ws is sheet.ws):
-                key = (row.step, row.operation)
-                if row.operation and key != last:
-                    merge = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row.row, op_col)
-                    idx = merge.min_row if merge else row.row
-                    if _fold(sheet.ws.cell(idx, op_col).value) == _fold(row.operation):
-                        masters[idx] = row.operation
-                        last = key
-            # A numbered operation with no evaluation-method value can be absent from plan()'s
-            # characteristic rows altogether. The written operation still falls under CP:1.
-            if step := columns.get("CP工序号"):
-                for idx in range(max(col.data_start_row for col in columns.values()), sheet_extent(sheet)[0] + 1):
-                    number = sheet.ws.cell(idx, step.header_col).value
-                    name = sheet.ws.cell(idx, op_col).value
-                    if name and number is not None and re.match(r"^(?:op\s*)?\d+(?:[.\-\s]|$)", str(number).strip(), re.I):
-                        masters[idx] = str(name).strip()
-            if not masters:
-                raise unable(f"控制计划“{sheet.title}”未能定位工序主行，不能按空范围通过。")
-            count += len(masters)
-            for way, cols in enumerate(resource_cols):
-                if len(cols) != 1:
-                    alternatives[way].append(("UNABLE" if len(cols) > 1 else "NG", f"“{sheet.title}”未能唯一定位该类生产资源列" if cols else f"“{sheet.title}”无该类生产资源列"))
-                    continue
-                col = next(iter(cols))
-                for idx, name in masters.items():
-                    merge = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, idx, col)
-                    cell = sheet.ws.cell(merge.min_row, merge.min_col) if merge else sheet.ws.cell(idx, col)
-                    value = _fold(cell.value)
-                    ctx.record_execution()  # tested this original operation's resource field
-                    if value not in _PLACEHOLDERS or value in _NO_DEVICE_FILLS and _manual_only(name):
-                        witnessed[way].append((sheet, idx, col))
-                        continue
-                    self.cite(sheet, idx, col)
-                    status = "UNABLE" if not value and self._resource_graphic(sheet, idx, col) else "NG"
-                    alternatives[way].append((status, f"“{sheet.title}”{cell.coordinate}工序“{' '.join(name.split())}”生产资源为“{cell.value or '空'}”"))
-        accepted = next((way for way, problems in alternatives.items() if not problems), None)
-        if accepted is not None:
-            for evidence in witnessed[accepted][:10]:
-                self.cite(*evidence)
-            return "PASS", f"已在同一类独立生产资源列逐一核对{count}个工序主行，均已填写生产资源或合规的手工作业标记。"
-        state = "NG" if all(any(status == "NG" for status, _ in problems) for problems in alternatives.values()) else "UNABLE"
-        reasons = []
-        for way, problems in alternatives.items():
-            confirmed = [reason for status, reason in problems if status == "NG"]
-            why = "、".join(confirmed[:5]) if confirmed else problems[0][1] + "（位置或图形需人工核实）"
-            reasons.append(f"方式{way + 1}：{why}")
-        return state, "；".join(reasons) + "。"
-
     def _resource_graphic(self, sheet, row, col):
-        path = str(self.audit_file.file_url)
+        path = str(self.doc.path)
         if path.lower().endswith(".pdf"):
             return self.drawn(sheet, row, col) is not False
         if not path.lower().endswith((".xlsx", ".xlsm")):
@@ -2096,7 +1414,7 @@ class UaesControlPlan(UaesExcelAgent):
             return History("read", newest, place)
         if seen:
             return History("empty")
-        path = str(self.audit_file.file_url)
+        path = str(self.doc.path)
         if not path.lower().endswith((".xlsx", ".xlsm")):
             return History("unread")  # a converted PDF or BIFF sheet could omit drawn records
         with zipfile.ZipFile(path) as archive:
@@ -2106,14 +1424,14 @@ class UaesControlPlan(UaesExcelAgent):
 
     def _drawing_spreadsheet(self, ctx, item):
         data = {key: set() for key in _DRAWING_FIELDS}
-        with self.reading(ctx, item, drawing_for_materials):
+        with self.reading(item, drawing_for_materials.PDF_SPECS, tuple(sheet.canonical_name for sheet in drawing_for_materials.DOCUMENT[0])):
             for ws in ctx.workbook.worksheets:
                 sheet = Sheet(ctx, ws)
                 for key, aliases in _DRAWING_FIELDS.items():
                     for value, place in self._fields(sheet, aliases):
                         if value:
                             data[key].add(value)
-                            self.named(place)
+                            self.facts.named(place)
         return data
 
     def _drawing_pdf(self, item):
@@ -2148,7 +1466,7 @@ class UaesControlPlan(UaesExcelAgent):
 
     def _drawing_witness(self, item, area, data, *, visual):
         version = str((getattr(item, "file_metadata", None) or {}).get("file_version_id") or item.audit_id)
-        self.legacy().witness(
+        self.facts.reads.record(
             {"kind": "pdf_region", "page": 1, "bbox": [area.x0, area.y0, area.x1, area.y1], "engine": "ocr_llm" if visual else "pdf_text", "fact": "drawing_title_block"},
             "；".join(f"{_DRAWING_FIELDS[key][0]}：{'、'.join(sorted(values))}" for key, values in data.items() if values),
             version,
@@ -2157,12 +1475,12 @@ class UaesControlPlan(UaesExcelAgent):
 
     def _paired_drawing(self, ctx, part, name, project):
         """Never use the date of a different part, name, project, or an ambiguous drawing version."""
-        candidates = candidate_files(self.group_context, self.audit_file.audit_id, ("图纸", "drawing"), customer="UAES")
+        candidates = candidate_files(self.batch, self.target.audit_id, ("图纸", "drawing"), customer="UAES")
         if not candidates.items:
             self.need("图纸", part=part or None)
-            return "NG", "同批次未提交图纸独立文件，第3项不满足", None
+            return False, "同批次未提交图纸独立文件，第3项不满足", None
         if not all((part, name, project)):
-            return "UNABLE", "控制计划未能确定项目、物料编号和零件名称，不能选择同项目同物料图纸", None
+            return None, "控制计划未能确定项目、物料编号和零件名称，不能选择同项目同物料图纸", None
         maybe, matched = [], []
         for item in candidates.items:
             path = Path(str(item.file_url))
@@ -2183,7 +1501,7 @@ class UaesControlPlan(UaesExcelAgent):
             fields = [(data["part"], part), (data["name"], name), (data["project"], project)]
             if any(values and want not in values for values, want in fields):
                 continue
-            if any(values != {want} for values, want in fields):
+            if any(same_unique(values, (want,), key=str) is not True for values, want in fields):
                 maybe.append(original_name(item))
                 continue
             # Named review has priority over drawing date when there is no separate issue date.
@@ -2195,73 +1513,18 @@ class UaesControlPlan(UaesExcelAgent):
             matched.append((original_name(item), max(d for d in dates if d is not None)))
         if len(matched) == 1 and not maybe:
             drawing, d = matched[0]
-            return "PASS", f"同项目、同物料号和零件名的图纸“{drawing}”的基准日期为{d}", d
+            return True, f"同项目、同物料号和零件名的图纸“{drawing}”的基准日期为{d}", d
         if matched or maybe:
-            return "UNABLE", "无法从同批次原件确认唯一同项目同物料图纸及其当前版审核/签发日期" + (f"（待核对：{'、'.join(maybe)}）" if maybe else ""), None
+            return None, "无法从同批次原件确认唯一同项目同物料图纸及其当前版审核/签发日期" + (f"（待核对：{'、'.join(maybe)}）" if maybe else ""), None
         self.need("图纸", part=part)
-        return "NG", f"同批次没有同项目“{project}”、物料编号“{part}”、名称“{name}”的图纸独立文件，第3项不满足", None
+        return False, f"同批次没有同项目“{project}”、物料编号“{part}”、名称“{name}”的图纸独立文件，第3项不满足", None
 
-    @rule("独立表头字段、图纸身份与最后变更履历日期")
-    def rule_6(self, ctx):
-        sheets = self.plan_sheets(ctx)
-        headers = [(sheet, self.section(sheet, "控制计划区").resolved.header_row - 1) for sheet in sheets]
-        values, missing, opened, failures = {}, [], [], []
-        is_pdf = str(self.audit_file.file_url).lower().endswith(".pdf")
-
-        def unique(texts):
-            values = {text for text, _ in texts if _fold(text) not in _PLACEHOLDERS}
-            return next(iter(values)) if len(values) == 1 else None
-
-        raw_part = unique([pair for sheet, end in headers for pair in self._fields(sheet, _FIELDS[-1][1], stop=end)])
-        for field, aliases in _FIELDS:  # noqa: F402
-            readings = [pair for sheet, end in headers for pair in self._fields(sheet, aliases, stop=end)]
-            value = unique(readings)
-            ctx.record_execution()  # evaluated one independently required title-block field
-            if field == "控制计划编号" and value is not None and raw_part and value == raw_part:
-                value = None
-            if readings and (field == "受控日期/创建日期/修订日期" or value is not None):
-                values[field] = value
-                self.named(readings[0][1])
-            elif is_pdf and not readings:
-                opened.append(f"PDF未能定位独立字段“{field}”")
-            else:
-                missing.append(field)
-                if readings:
-                    self.named(readings[0][1])
-        if missing:
-            severity = "重要" if len(missing) < 3 else "致命"
-            failures.append(f"独立表头字段缺失或无有效内容：{'、'.join(missing)}（{len(missing)}项，{severity}）")
-        history = self._history(ctx)
-        if history.state in {"absent", "empty"}:
-            failures.append("控制计划没有可用的独立变更履历记录；表头日期不能替代最后一条变更日期，第4项不满足")
-        elif history.state == "unread":
-            opened.append("未能完整读取控制计划变更履历最后一条记录的日期")
-        project = unique([pair for sheet, end in headers for pair in self._fields(sheet, _PROJECT, stop=end)])
-        state, drawing_reason, baseline = self._paired_drawing(ctx, raw_part, values.get("零件名称"), project)
-        if state == "NG":
-            failures.append(drawing_reason)
-        elif state == "UNABLE":
-            opened.append(drawing_reason)
-        change_place = ""
-        if history.latest is not None and baseline is not None:
-            ctx.record_execution()  # compared the CP history date with this same-part drawing
-            change_place = self.named(history.place)
-            if history.latest < baseline:
-                failures.append(f"控制计划{change_place}最后一条变更日期{history.latest}早于{drawing_reason}，第4项不满足")
-        if failures:
-            if len(failures) > 1:
-                self.__dict__.pop("_need", None)
-            return "NG", "；".join(failures + opened) + "。"
-        if opened:
-            raise unable("；".join(opened) + "，需人工复核。")
-        return "PASS", f"表头独立字段齐全；{drawing_reason}；控制计划{change_place}最后一条变更日期{history.latest}不早于图纸。"
-
-    def _drawing_features(self, ctx, require_cpk):
+    def drawing_inventory(self, ctx, *, columns):
         """One same-project/part independent drawing with an explicitly complete native inventory."""
-        candidates = candidate_files(self.group_context, self.audit_file.audit_id, ("图纸", "drawing"), customer="UAES")
+        candidates = candidate_files(self.batch, self.target.audit_id, ("图纸", "drawing"), customer="UAES")
         if not candidates.items:
             self.need("图纸")
-            return "NG", "同批次未提交图纸独立文件。", []
+            return False, "同批次未提交图纸独立文件。", []
         workbook_headers = [(sheet, self.section(sheet, "控制计划区").resolved.header_row - 1) for sheet in self.plan_sheets(ctx)]
         ids = [{v for sheet, end in workbook_headers for v, _ in self._fields(sheet, aliases, stop=end) if _fold(v) not in _PLACEHOLDERS} for aliases in (_FIELDS[-1][1], _PROJECT)]
         if any(len(values) != 1 for values in ids):
@@ -2274,14 +1537,14 @@ class UaesControlPlan(UaesExcelAgent):
             if Path(source_path).suffix.lower() not in {".xlsx", ".xlsm"}:
                 unresolved.append(f"{title}图纸标注不是已知完整结构表，尚不能逐项读取")
                 continue
-            with self.reading(ctx, item, drawing_for_materials):
+            with self.reading(item, drawing_for_materials.PDF_SPECS, tuple(sheet.canonical_name for sheet in drawing_for_materials.DOCUMENT[0])):
                 sheets = [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
                 i_part = {v for s in sheets for v, _ in self._fields(s, _DRAWING_FIELDS["part"]) if v}
                 i_project = {v for s in sheets for v, _ in self._fields(s, _PROJECT) if v}
                 fields = [(part, i_part), (project, i_project)]
                 if any(values and expected not in values for expected, values in fields):
                     continue
-                if any(values != {expected} for expected, values in fields):
+                if any(same_unique(values, (expected,), key=str) is not True for expected, values in fields):
                     unresolved.append(f"{title}未能定位明确的同项目、同物料身份")
                     continue
                 inventory = [s for s in sheets if self._complete_drawing_heading(s)]
@@ -2294,18 +1557,17 @@ class UaesControlPlan(UaesExcelAgent):
                 if locations is None or locations:
                     unresolved.append(f"{title}包含未逐项核实的图形标注")
                     continue
-                features = self._structured_features(inventory[0], require_cpk)
+                features = self._structured_features(inventory[0], columns)
                 if features is None:
                     unresolved.append(f"{title}明细的逐项特性名称、规格或要求不完整")
                     continue
-                ctx.record_execution()  # verified the independent drawing identity and complete native inventory
                 matched.append((title, features))
         if len(matched) == 1 and not unresolved:
-            return "PASS", matched[0][0], matched[0][1]
+            return True, matched[0][0], matched[0][1]
         if matched or unresolved:
             raise unable("无法唯一读取同项目同物料图纸的全部特殊特性：" + "；".join(unresolved[:3] or ["同批存在多份图纸明细，版本未能唯一核对"]) + "。")
         self.need("图纸", part=part)
-        return "NG", f"同批次未提交项目“{project}”、物料号“{part}”的图纸独立文件。", []
+        return False, f"同批次未提交项目“{project}”、物料号“{part}”的图纸独立文件。", []
 
     def _complete_drawing_heading(self, sheet):
         # An explicit title may be printed on the sheet rather than used as its tab name.
@@ -2321,7 +1583,7 @@ class UaesControlPlan(UaesExcelAgent):
                 return len(values) == 1 and values[0] in _DRAWING_TABLES
         return False
 
-    def _structured_features(self, sheet, require_cpk):
+    def _structured_features(self, sheet, mandatory):
         rows, width = sheet_extent(sheet)
         if (rows, width) != (sheet.ws.max_row, sheet.ws.max_column) or rows * width > 1_000_000:
             return None
@@ -2329,7 +1591,6 @@ class UaesControlPlan(UaesExcelAgent):
         seen_at = 0
         for index, row in enumerate(sheet.ws.iter_rows(min_row=1, max_row=rows, max_col=width), 1):
             candidates = {key: [cell.column for cell in row if _fold(cell.value) in synonyms] for key, synonyms in _DRAWING_TABLE_COLUMNS.items()}
-            mandatory = ("name", "specification", "cpk") if require_cpk else ("name", "specification")
             if all(len(candidates[key]) == 1 for key in mandatory):
                 columns = {key: positions[0] for key, positions in candidates.items() if len(positions) == 1}
                 seen_at = index
@@ -2346,79 +1607,25 @@ class UaesControlPlan(UaesExcelAgent):
             if name in {"无", "没有特殊特性"} and not spec and not cpk:
                 declared_empty = True
                 continue
-            if _fold(name) in _PLACEHOLDERS or _fold(spec) in _PLACEHOLDERS or require_cpk and not cpk:
+            if _fold(name) in _PLACEHOLDERS or _fold(spec) in _PLACEHOLDERS or "cpk" in mandatory and not cpk:
                 return None
             self.cite(sheet, index, columns["specification"])
-            if require_cpk:
+            if "cpk" in mandatory:
                 self.cite(sheet, index, columns["cpk"])
             read.append(DrawingFeature(name, spec, cpk, f"“{sheet.title}”{cells['specification'].coordinate}"))
         return None if (not read and not declared_empty) or (read and declared_empty) else read
 
-    def _check_drawing_requirements(self, ctx, *, require_cpk):
-        state, reference, listed = self._drawing_features(ctx, require_cpk)
-        if state == "NG":
-            return state, reference
-        observed = self.plan(ctx)
-        if not self.plan_column(ctx, "CP规格公差") and listed:
-            raise unable("未能定位控制计划产品/过程规格/公差列，不能逐项核对图纸。")
-        failures, unopened, examined = [], [], 0
-        for feature in listed:
-            label = f"{feature.place}“{feature.name} {feature.specification}”"
-            if require_cpk:
-                requirement = _fold(feature.cpk)
-                if requirement in _NO_CPK:
-                    continue
-                if requirement not in {"是", "yes", "要求", "required", "√", "✓"} and "cpk" not in requirement and not re.fullmatch(r"[≥>]=?\d+(?:\.\d+)?", requirement):
-                    unopened.append(f"{label}的CPK检验要求“{feature.cpk}”无法确认")
-                    continue
-                if any(word in requirement for word in ("不要求", "无需", "notrequired")):
-                    continue
-            examined += 1
-            ctx.record_execution()  # evaluated coverage of this drawing requirement in CP
-            name, specification = _independent_name(feature.name, feature.specification), _spec_key(feature.specification)
-            if not name or not specification:
-                unopened.append(f"{label}不能用规格或图号替代独立特性名")
-                continue
-            pairs = []
-            for row in observed:
-                product, process, spec = (self.spanned(row, col) for col in ("CP产品特性", "CP过程特性", "CP规格公差"))
-                sources = (product, process, spec)
-                keys = {_spec_key(source) for source in sources if source}
-                if specification not in keys:
-                    continue
-                if name and name not in {_independent_name(source, feature.specification) for source in sources if source}:
-                    continue
-                pairs.append(row)
-            if not pairs:
-                # Empty converted target cells may still contain drawing callouts.
-                if str(self.audit_file.file_url).lower().endswith(".pdf"):
-                    unopened.append(f"{label}未找到可从控制计划文字直接定位的对应项，图形尺寸仍待核实")
-                else:
-                    failures.append(f"{label}在控制计划没有可定位的对应项")
-                continue
-            for row in pairs:
-                self.at(row, "CP产品特性", "CP过程特性", "CP规格公差")
-            if require_cpk:
-                if len(pairs) != 1:
-                    unopened.append(f"{label}在控制计划有多行同名同规格，尚不能唯一确定对应的频率要求")
-                    continue
-                frequency = _fold(self.spanned(pairs[0], "CP频率"))
-                spc_terms = ("spc", "控制图", "x-r", "x̄-r", "xbar-r")
-                no_spc = any(prefix + term in frequency for prefix in ("无需", "不要求", "无", "不做", "不作", "不实施", "不使用", "不采用") for term in spc_terms)
-                if not any(term in frequency for term in spc_terms) or no_spc:
-                    failures.append(f"{label}对应控制计划{self.at(pairs[0], 'CP频率')}的频率/频次未写SPC管控")
-        if failures:
-            return "NG", f"图纸“{reference}”：" + "；".join(failures[:6]) + "。"
-        if unopened:
-            raise unable("；".join(unopened[:6]) + "，须人工复核。")
-        if require_cpk:
-            return "PASS", f"图纸“{reference}”完整明细中{examined}项有CPK要求的特殊尺寸均有控制计划对应行，其频率/频次写明SPC管控。"
-        return "PASS", f"图纸“{reference}”完整明细中{examined}项特殊特性均在控制计划同一对应行写明。"
 
-    @rule("图纸CPK特殊尺寸在控制计划频次中受SPC管控")
-    def rule_11(self, ctx):
-        return self._check_drawing_requirements(ctx, require_cpk=True)
+def matched_rows(read: PlanFacts, rows: list[PlanRow], feature: DrawingFeature) -> list[PlanRow] | None:
+    name, spec = _independent_name(feature.name, feature.specification), _spec_key(feature.specification)
+    if not name or not spec:
+        return None
 
-    @rule("独立图纸的特殊特性在控制计划按行覆盖")
-    def rule_12(self, ctx):
-        return self._check_drawing_requirements(ctx, require_cpk=False)
+    def values(row):
+        return (read.spanned(row, col) for col in ("CP产品特性", "CP过程特性", "CP规格公差"))
+
+    return matching_rows(
+        rows,
+        (spec, lambda row: (_spec_key(value) for value in values(row) if value)),
+        (name, lambda row: (_independent_name(value, feature.specification) for value in values(row) if value)),
+    )

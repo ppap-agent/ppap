@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from audit.checkers.uaes.U18.checker import component_traceability
+from audit.checkers.uaes.U18.checker import clause_1
 from docx import Document
 from openpyxl import Workbook
 
@@ -64,7 +64,7 @@ def form(first):
 
 
 def test_five_areas_with_signed_original(original, signed):
-    result = component_traceability(original(form([["物料K9"]])))
+    result = clause_1(original(form([["物料K9"]])))
     assert result.status == "PASS"
     assert result.checks_performed == len(result.evidence.sources)
     assert result.evidence.used == "both"
@@ -75,7 +75,7 @@ def test_one_empty_area_is_distinct_from_a_local_blank_or_a_placeholder(original
     position = rows.index(["工序30"])
     rows[position : position + 1] = [["工序10"], [], ["工序30"], ["TBD"], ["工序50"]]
     signed(supplier_signature=False, supplier_seal=None)
-    result = component_traceability(original(rows))
+    result = clause_1(original(rows))
     assert result.status == "NG"
     assert all(text in result.suggestions for text in ("区域整块缺失1处（致命）", "局部空洞1处（主要）", "填占位词1处", "签署栏缺少手写签字", "尚未核实供应商有效印章"))
     assert any(s.excerpt == "TBD" for s in result.evidence.sources)
@@ -83,23 +83,23 @@ def test_one_empty_area_is_distinct_from_a_local_blank_or_a_placeholder(original
 
 
 def test_trailing_template_rows_are_outside_the_content_interval(original, signed):
-    assert component_traceability(original(form([["PN123"], [], []]))).status == "PASS"
+    assert clause_1(original(form([["PN123"], [], []]))).status == "PASS"
 
 
 def test_duplicate_headings_cannot_be_resolved_by_selecting_a_favourable_area(original, signed):
     rows = form([["PN123"], ["基本信息"], ["其他物料"]])
-    result = component_traceability(original(rows))
+    result = clause_1(original(rows))
     assert result.status == "UNABLE" and "边界" in result.suggestions
 
 
 def test_signature_evidence_alone_cannot_prove_area_content(original, signed):
-    result = component_traceability(original([["供应商零件追溯"]]))
+    result = clause_1(original([["供应商零件追溯"]]))
     assert result.status == "NG" and "区域整块缺失5处" in result.suggestions
 
 
 def test_readable_grid_and_unknown_signature_are_separate(original, signed):
     signed(supplier_signature=None)
-    result = component_traceability(original(form([["PN123"]])))
+    result = clause_1(original(form([["PN123"]])))
     assert result.status == "UNABLE" and "尚未核实手写签字" in result.suggestions
 
 
@@ -127,7 +127,7 @@ def test_pdf_table_cells_remain_locatable_on_the_original_pages(tmp_path, monkey
         return True
 
     monkeypatch.setattr("audit.engine.checkers.pdf_presence.read_pdf_presence", marked)
-    result = component_traceability(path)
+    result = clause_1(path)
     assert result.status == "PASS", result.suggestions
     cells = [json.loads(s.locator) for s in result.evidence.sources if json.loads(s.locator)["kind"] == "pdf_cell"]
     assert {loc["page"] for loc in cells} == set(range(1, len(pages) + 1))

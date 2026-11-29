@@ -96,7 +96,7 @@ class TableFacts:
     page_cells: dict = field(default_factory=dict)
 
     @contextmanager
-    def reading(self, item: AuditInput, layouts: tuple[PdfSpec, ...], names: tuple[str, ...] = ()) -> Iterator[RuleContext]:
+    def reading(self, item: AuditInput, layouts: tuple[PdfSpec, ...], names: tuple[str, ...] = (), *, allow_empty_pdf: bool = False) -> Iterator[RuleContext]:
         version = version_of(item)
         doc = Original(version, Path(item.file_url))
         metadata = item.file_metadata or {}
@@ -104,7 +104,7 @@ class TableFacts:
         if expected and hashlib.sha256(doc.content).hexdigest() != expected:
             raise FormInputError("related_original_changed")
         with open_tables(doc, self.scope.resource, layouts, names) as related:
-            if related.scope.workbook is None:
+            if related.scope.workbook is None and not (allow_empty_pdf and doc.path.suffix.lower() == ".pdf"):
                 raise unable(f"关联原件“{doc.path.name}”未能读出表格。")
             self.originals.update(related.originals)
             with self.scope.reading(related.scope.workbook, version):

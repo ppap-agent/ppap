@@ -7,7 +7,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -22,8 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS, combine
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, sheet_extent
 from audit.checker_lib.uaes.visual import read_visual_fields
-from audit.clauses import Finish, Verdict, ng, ok
-from audit.contracts import AuditInput, GroupContextInput, SupplyNeed
+from audit.clauses import Finish, Verdict
+from audit.contracts import AuditInput, GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
@@ -31,7 +31,7 @@ from audit.engine.runtime import get_runtime
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, table_view
-from audit.tools.visual import transcribe
+from audit.tools.visual import Presence, transcribe
 
 _SHEETS = ("封面", "cover", "认可报告", "偏差", "deviation", "table_", "page-", "sheet")
 
@@ -261,31 +261,26 @@ def _read(remarks: str) -> list[RemarkFact]:
     return facts
 
 
-def approval_route(remarks: str) -> tuple[Literal["full", "conditional", "conflict", "unclassified"], str]:
-    # Only the complete standalone path labels are self-interpreting.
+def current_assertions(remarks: str) -> tuple[set[str], set[str], list[RemarkFact]]:
     label = remarks.strip().rstrip("。.!！").strip()
-    if label == "完全认可":
-        return "full", remarks
-    if label in {"偏差认可", "条件认可"}:
-        return "conditional", remarks
+    literal = {"完全认可": "full_approval", "偏差认可": "conditional_approval", "条件认可": "conditional_approval"}.get(label)
+    if literal:
+        return {literal}, set(), []
     facts = _read(remarks)
     current = [fact for fact in facts if fact.scope != "other" and fact.assertion != "mentioned"]
     if any(fact.scope == "unclear" or fact.assertion == "unclear" for fact in current):
         raise unable("备注中有影响分路的表述，但对象或肯否未能读清。")
-    stated = {fact.kind for fact in current if fact.assertion == "affirmed"}
-    denied = {fact.kind for fact in current if fact.assertion == "negated"}
-    approvals = stated & {"full_approval", "conditional_approval"}
-    if approvals & denied or (approvals and stated & {"refusal", "no_decision"}):
-        return "conflict", remarks
-    if "conditional_approval" in stated or ("full_approval" in stated and stated & {"deviation", "out_of_tolerance", "rectification_commitment"}):
-        # Do not feed dates from old or hypothetical commitments to the current cover's deadline check.
-        active = list(dict.fromkeys(f.quote for f in current if f.assertion == "affirmed"))
-        dates = re.compile(r"\d{1,4}\s*[-/.年月]\s*\d{1,2}")
-        inactive_sentences = {s for f in facts if f.scope != "current_approval" or f.assertion != "affirmed" for s in _sentences(f.quote)}
-        if any(dates.search(s) for text in active for s in _sentences(text) & inactive_sentences):
-            raise unable("本次与其他或非肯定表述的日期共用一处引文，未能分清整改期限。")
-        return "conditional", "；".join(active)
-    return ("full" if "full_approval" in stated else "unclassified"), remarks
+    return {fact.kind for fact in current if fact.assertion == "affirmed"}, {fact.kind for fact in current if fact.assertion == "negated"}, facts
+
+
+def dated_quotes(facts: list[RemarkFact]) -> str:
+    """Keep dates bound to an affirmative, current statement; reject overlapping historical evidence."""
+    active = list(dict.fromkeys(f.quote for f in facts if f.scope == "current_approval" and f.assertion == "affirmed"))
+    dates = re.compile(r"\d{1,4}\s*[-/.年月]\s*\d{1,2}")
+    inactive_sentences = {s for f in facts if f.scope != "current_approval" or f.assertion != "affirmed" for s in _sentences(f.quote)}
+    if any(dates.search(s) for text in active for s in _sentences(text) & inactive_sentences):
+        raise unable("本次与其他或非肯定表述的日期共用一处引文，未能分清整改期限。")
+    return "；".join(active)
 
 
 FORMATS = frozenset({".xlsx", ".xlsm", ".xls", ".pdf"})
@@ -442,38 +437,25 @@ class ApprovalReport:
             values.append(str(sheet.cell(labels[0].row_index, col).value() or "").strip())
         return values[0], values[1]
 
-    def rejection(self, sheet: Sheet, section) -> Verdict | None:
-        rejected = self.rejected(sheet, section)
-        if rejected is None:
-            if not self.pdf():
-                fields = {name: f"顾客工程批准封面中“{name}”行的“否决/Reject”列有否决标记（勾选、图形或表示否决的填充）；表头底色和其他列的勾选不算。" for name in CATEGORIES}
-                read, failure = read_visual_fields(self.batch.by_audit_id[self.doc.file_version_id], fields, native=False)
-                self.tables.reads.include(read.sources)
-                if failure:
-                    return failure
-                if not read.sources:
-                    raise unable("封面否决列的图像读取缺少原件位置，需人工复核。")
-                rejected_rows = [name for name in CATEGORIES if read.state(name) == "present"]
-                if rejected_rows:
-                    return ng(f"封面否决列{'、'.join(rejected_rows)}有否决标记，为否决件，直接不通过。", None)
-                if any(read.state(name) == "unreadable" for name in CATEGORIES):
-                    return ng("封面否决列的勾选经视觉层取证后仍无法读出，判不通过，请人工复核。", None)
-                if any(read.state(name) == "unknown" for name in CATEGORIES):
-                    raise unable("未能从原件核实四项否决栏，需人工复核。")
-                return None
-            marks = transcribe([self.page_image()], REJECT_PROMPT, REJECT_SCHEMA)
-            self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "reject"}, "、".join(f"{name}:{marks.get(name)}" for name in CATEGORIES), visual=True)
-            marked = [name for name in CATEGORIES if marks.get(name) is True]
-            if marked:
-                return ng(f"封面否决列{'、'.join(marked)}有否决标记，为否决件，直接不通过。", None)
-            if any(marks.get(name) is None for name in CATEGORIES):
-                return ng("封面否决列的勾选经视觉层取证后仍无法读出，判不通过，请人工复核。", None)
-        elif rejected:
-            return ng(f"封面否决列{rejected}有否决标记，为否决件，直接不通过。", None)
-        return None
+    def read_marks(self, sheet: Sheet, section) -> tuple[dict[str, Presence], Verdict | None]:
+        native = self.rejected(sheet, section)
+        if native is not None:
+            # Native PDF geometry occasionally establishes a mark in the column, but not its row name.
+            return ({name: "present" for name in native.split("、")} if native else dict.fromkeys(CATEGORIES, "absent")), None
+        if not self.pdf():
+            fields = {name: f"顾客工程批准封面中“{name}”行的“否决/Reject”列有否决标记（勾选、图形或表示否决的填充）；表头底色和其他列的勾选不算。" for name in CATEGORIES}
+            read, failure = read_visual_fields(self.batch.by_audit_id[self.doc.file_version_id], fields, native=False)
+            self.tables.reads.include(read.sources)
+            if failure:
+                return {}, failure
+            if not read.sources:
+                raise unable("封面否决列的图像读取缺少原件位置，需人工复核。")
+            return {name: read.state(name) for name in CATEGORIES}, None
+        marks = transcribe([self.page_image()], REJECT_PROMPT, REJECT_SCHEMA)
+        self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "reject"}, "、".join(f"{name}:{marks.get(name)}" for name in CATEGORIES), visual=True)
+        return {name: "present" if marks.get(name) is True else ("unreadable" if marks.get(name) is None else "absent") for name in CATEGORIES}, None
 
-    def full_approval(self) -> Verdict:
-        na = "偏差认可汇总清单、整改期限、临时偏差有效期、两处期限一致性四项在完全认可路径下无判定对象，记不适用（仅作提醒）。"
+    def signed_dates(self) -> dict[str, tuple[str, date | None]]:
         signed = self.cover_signatures()
         if signed is None:
             if not self.pdf():
@@ -483,77 +465,7 @@ class ApprovalReport:
             if any((read.get(role) or {}).get("signed") is None or (read.get(role) or {}).get("date") is None for role in ROLES):
                 raise unable("封面完全认可；组长、审核、批准的签名或日期未能从原件图像辨识，需人工复核。")
             signed = {role: ("签名" if read[role]["signed"] else "", _parse(read[role]["date"])) for role in ROLES}
-        missing = [ROLE_NAMES[role] for role, (name, day) in signed.items() if not name or day is None]
-        if missing:
-            return ng("封面完全认可，但" + "、".join(missing) + "缺少签名或日期。" + na, None)
-        listed = "，".join(f"{role}{name} {day}" for role, (name, day) in signed.items())
-        days = [day for _name, day in signed.values()]
-        if days != sorted(days):  # type: ignore[type-var]
-            return ng("封面完全认可，但签字日期不满足组长≤审核≤批准：" + listed + "。" + na, None)
-        return ok("封面完全认可，" + listed + "，签名及日期齐全且组长≤审核≤批准。" + na, None)
-
-    def deviation_approval(self, sheet: Sheet, remarks: str, route: str) -> Verdict:
-        ctx = self.tables.scope
-        today = date.today()
-        failures: list[str] = []
-        promised = deadlines(remarks)
-        deadline: date | None = None
-        if any(item is None for item in promised):
-            raise unable(f"{route}封面备注“{remarks}”中的承诺期限未能读为日期，需人工复核。")
-        if promised:
-            deadline = max(item for item in promised if item is not None)
-            if deadline <= today:
-                failures.append(f"封面整改承诺的最晚期限{deadline}不晚于当前日期{today}")
-        elif re.search(r"\d{1,4}\s*[-/.年月]\s*\d{1,2}", remarks):
-            raise unable(f"{route}封面备注“{remarks}”中写有日期，但未能读出整改承诺的最晚期限（…前完成／截止…；预计整改时间不算），需人工复核。")
-        else:
-            failures.append("封面没有整改承诺的最晚期限")
-        try:
-            part, name = self.identity(ctx, sheet)
-            if not part or not name:
-                raise unable("封面零件号或零件名称未填，不能确定比对件。")
-        except GuardStop as stop:
-            if failures:
-                return ng(route + "；".join([*failures, stop.message]) + "。", None)
-            raise
-        lists, open_points = self.deviation_lists(ctx, part, name)
-        if not lists and not open_points:
-            need = SupplyNeed(kind="missing", document="偏差认可汇总清单", part_number=part or None)
-            failures.append(f"文件内及同批次没有零件号“{part}”、零件名称“{name}”的偏差认可汇总清单")
-            return ng(route + "；".join(failures) + "。", None, supply=need)
-        if len(lists) > 1:
-            open_points.append(f"文件内及同批次有{len(lists)}份同零件的偏差认可汇总清单，尚不能确定按哪一份核对")
-        if open_points:
-            # The list's own conditions cannot be decided; a failure already found on the cover still decides.
-            pending = "；".join(open_points) + "，清单相关各项（清单是否存在、临时偏差有效期、两处期限一致性）未核对，需人工复核"
-            if failures:
-                return ng(route + "；".join(failures) + "。另：" + pending + "。", None)
-            raise unable(route + pending + "。")
-        item, selected = lists[0]
-        try:
-            with ctx.reading(self.load_list(item), version_of(item)) if item is not None else nullcontext(ctx):
-                listed = self.list_deadlines(selected)
-        except GuardStop as stop:
-            if failures:
-                return ng(route + "；".join([*failures, stop.message]) + "。", None)
-            raise
-        valid = [day for day, _item in listed]
-        expired: dict[date, list[str]] = {}
-        for day, entry in listed:
-            if day <= today and entry not in expired.setdefault(day, []):
-                expired[day].append(entry)
-        for day, entries in sorted(expired.items()):
-            if entries:
-                failures.append(f"清单{'、'.join(entries)}临时偏差至{day}，有效期不晚于当前日期{today}")
-        if deadline is not None:
-            if not valid:
-                if not failures:
-                    raise unable(f"{route}清单备注中没有“临时偏差至<日期>”，封面期限{deadline}没有可比的清单期限，需人工复核。")
-            elif deadline != max(valid):
-                failures.append(f"封面期限{deadline}与清单期限（{'、'.join(str(day) for day in sorted(set(valid)))}，最晚{max(valid)}）不一致")
-        if failures:
-            return ng(route + "；".join(failures) + "。", None)
-        return ok(route + f"同零件的偏差认可汇总清单四个字段齐全；封面整改承诺最晚期限{deadline}晚于当前日期，与清单最晚有效期一致；清单临时偏差有效期均晚于当前日期。", None)
+        return signed
 
     def deviation_lists(self, ctx: RuleContext, part: str, name: str) -> tuple[list[tuple[AuditInput | None, Sheet]], list[str]]:
         """Retain the actual matching sheets, including separate lists in the same workbook."""

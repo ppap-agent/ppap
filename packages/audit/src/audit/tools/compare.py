@@ -1,7 +1,9 @@
 """Compare text and combine predicates whose truth may still be unknown."""
 
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator
+from dataclasses import dataclass
+from typing import TypeVar
 
 
 def compact(value: object) -> str:
@@ -28,3 +30,44 @@ def any_of(values: Iterable[bool | None]) -> bool | None:
     if True in observed:
         return True
     return False if observed == {False} else None
+
+
+_T = TypeVar("_T")
+_K = TypeVar("_K", bound=Hashable)
+
+
+def missing(required: Iterable[_T], observed: Collection[_T]) -> list[_T]:
+    """Absent members, in requirement order (also usable for ordered diagnostic messages)."""
+    return [value for value in required if value not in observed]
+
+
+def same_unique(left: Iterable[_T], right: Iterable[_T], *, key: Callable[[_T], _K]) -> bool | None:
+    """Compare two uniquely identified values. No values, or multiple different keys, leave identity open."""
+    a, b = {key(value) for value in left}, {key(value) for value in right}
+    return a == b if len(a) == len(b) == 1 else None
+
+
+@dataclass(frozen=True)
+class Interval:
+    """An observed closed interval is wholly inside, disjoint from, or partly overlaps these bounds."""
+
+    lower: float
+    upper: float
+    lower_open: bool = False
+    upper_open: bool = False
+
+    def holds(self, low: float, high: float) -> bool | None:
+        inside = (low > self.lower or (low == self.lower and not self.lower_open)) and (high < self.upper or (high == self.upper and not self.upper_open))
+        outside = high < self.lower or (high == self.lower and self.lower_open) or low > self.upper or (low == self.upper and self.upper_open)
+        return True if inside else False if outside else None
+
+
+def match_by_keys(left: Iterable[_T], right: Iterable[_T], *, keys: Callable[[_T], Iterable[_K]]) -> Iterator[tuple[_T, _T | None]]:
+    """Existence join: keep each left record and one matching witness (or None).
+
+    The caller supplies keys in preference order. Equal right keys retain the last witness in source order.
+    This tests overlap; never use it where a unique identity or a count of matches is required.
+    """
+    index = {key: record for record in right for key in keys(record)}
+    for record in left:
+        yield record, next((index[key] for key in keys(record) if key in index), None)
