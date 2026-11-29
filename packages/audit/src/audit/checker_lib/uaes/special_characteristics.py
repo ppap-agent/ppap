@@ -25,6 +25,7 @@ from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Ta
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
+from audit.kinds import PpapDocumentType
 from audit.tools.batch import candidate_files, counterpart_kind_matches, original_name
 from audit.tools.compare import compact
 from audit.tools.locate import source_title_location
@@ -879,7 +880,8 @@ class UaesSpecialCharacteristics(UaesExcelAgent):
         marked, pending = {}, set()
         if not group or not wanted:
             return marked, pending
-        terms = ("控制计划", "control plan", "U08")
+        titles = PpapDocumentType.CONTROL_PLAN.value
+        terms = (*titles, "U08")
         if any(not kind or counterpart_kind_matches(kind, terms, customer="UAES") for kind in group.unavailable_files.values()):
             pending.update(wanted)
         typed = {item.audit_id for items in group.by_doc_type.values() for item in items}
@@ -897,7 +899,7 @@ class UaesSpecialCharacteristics(UaesExcelAgent):
                 facts = NativeFacts(path, version, self.legacy().witness)
                 if (digest := metadata.get("source_sha256") or metadata.get("sha256")) and facts.data["source"]["sha256"] != digest:
                     raise UnknownFact("冻结原件不一致")
-                if item.audit_id not in plans and not source_title_location(facts.data, resources.counterpart_titles(terms[:2])):
+                if item.audit_id not in plans and not source_title_location(facts.data, titles):
                     continue  # An untyped attachment is not a control plan just because it cites one.
                 ids = list(labelled_parts(path))
                 numbers = {number for number, _ in ids}
