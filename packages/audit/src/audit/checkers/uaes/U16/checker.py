@@ -175,7 +175,7 @@ def require_imprint(read: Chart) -> Verdict:
     if not pictures and not read.mentions_controlled(ctx):
         return ng("原件没有任何图片（媒体、图片库或页眉页脚中均无），单元格中也没有“受控”字样，过程流程图没有受控章。", None)
     # U16:3: "如果无法辨识则不通过，但判定依据需提醒用户进行人工复核".
-    return controlled_stamp(read.doc, read.target, read.facts.reads, unreadable_fails=False)
+    return controlled_stamp(read.doc, read.target, read.facts.reads, unreadable_fails=True)
 
 
 @clause("PFD:4", title="四类核心控制节点", formats=FORMATS, read=TABLES)

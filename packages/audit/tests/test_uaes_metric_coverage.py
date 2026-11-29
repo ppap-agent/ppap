@@ -227,3 +227,148 @@ def test_conflict_in_one_spec_field_does_not_hide_other_observed_fields(tmp_path
     assert "下公差" in result.suggestions
     if status == "NG":
         assert "名义值不一致" in result.suggestions
+
+
+@pytest.mark.parametrize("side", ["图纸", "研究页"])
+@pytest.mark.parametrize("unread_spec", ["按附注", "#VALUE!", '="12±0.1"'])
+@pytest.mark.parametrize(("nominal", "status"), [(12, "NG"), (11, "UNABLE")])
+def test_unread_combined_spec_does_not_erase_or_confirm_separate_fields(tmp_path, side, unread_spec, nominal, status):
+    research = report(nominal=unread_spec) + [["上公差", 0.1], ["下公差", -0.1]] if side == "研究页" else report()
+    path = source(tmp_path / "study.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]], "研究记录": research})
+    drawing = source(
+        tmp_path / "drawing.xlsx",
+        {
+            "图纸全部特殊特性": [
+                ["零件号", "AB-9"],
+                ["特性名称", "特性类型", "名义值", "上公差", "下公差", "尺寸规格"],
+                ["阀芯外径", "定量", nominal, 0.1, -0.1, unread_spec if side == "图纸" else None],
+            ]
+        },
+    )
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == status
+    assert "规格尚未核实" in result.suggestions
+    cited = {(json.loads(item.locator).get("file_version_id"), json.loads(item.locator).get("cell")) for item in result.evidence.sources}
+    assert ((drawing.stem, "F3") if side == "图纸" else (path.name, "B2")) in cited
+    if status == "NG":
+        assert "名义值不一致" in result.suggestions
+        assert {(drawing.stem, "C3"), (path.name, "B1")} <= cited
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_reported_mismatch_and_pending_field_belong_to_different_features(tmp_path, reverse):
+    other_study = report()
+    other_study[1] = ["上公差", 0.1]
+    other_study[2] = ["特性名称", "阀芯长度"]
+    path = source(tmp_path / "studies.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"], ["阀芯长度"]], "研究一": report(), "研究二": other_study})
+    features = [["阀芯外径", "定量", 12, 0.1, -0.1], ["阀芯长度", "定量", 11, 0.1, -0.1]]
+    if reverse:
+        features.reverse()
+    drawing = source(tmp_path / "drawing.xlsx", {"图纸全部特殊特性": [["零件号", "AB-9"], ["特性名称", "类型", "名义值", "上公差", "下公差"], *features]})
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == "NG"
+    failures, pending = result.suggestions.split("待复核：")
+    assert "阀芯外径" in failures and "名义值不一致" in failures and "阀芯长度" not in failures
+    assert "阀芯长度" in pending and "下公差尚未核实" in pending and "阀芯外径" not in pending
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(("peer_name", "peer_nature", "status"), [("阀芯长度", "#VALUE!", "NG"), ("阀芯外径", "#VALUE!", "UNABLE"), ("#VALUE!", "定量", "UNABLE"), ("#VALUE!", "定性", "NG")])
+def test_unread_drawing_row_only_blocks_spec_comparison_if_it_can_share_the_same_study(tmp_path, reverse, peer_name, peer_nature, status):
+    path = source(tmp_path / "study.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]], "研究记录": report()})
+    features = [["阀芯外径", "定量", 12, 0.1, -0.1], [peer_name, peer_nature, 11, 0.1, -0.1]]
+    if reverse:
+        features.reverse()
+    drawing = source(tmp_path / "drawing.xlsx", {"图纸全部特殊特性": [["零件号", "AB-9"], ["特性名称", "类型", "名义值", "上公差", "下公差"], *features]})
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == status
+    assert ("名义值不一致" in result.suggestions) == (status == "NG")
+    if peer_nature == "定性":
+        assert "待复核：" not in result.suggestions
+    else:
+        assert "待复核：" in result.suggestions
+        row = 3 if reverse else 4
+        address = f"A{row}" if peer_name == "#VALUE!" else f"B{row}"
+        assert address in result.suggestions
+        cited = {(json.loads(item.locator).get("file_version_id"), json.loads(item.locator).get("cell"), item.excerpt) for item in result.evidence.sources}
+        assert (drawing.stem, address, "#VALUE!") in cited
+
+
+def test_truly_blank_combined_specs_do_not_prevent_matching_complete_explicit_fields(tmp_path):
+    research = report(nominal=None) + [["上公差", 0.1], ["下公差", -0.1]]
+    path = source(tmp_path / "study.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]], "研究记录": research})
+    drawing = source(
+        tmp_path / "drawing.xlsx",
+        {"图纸全部特殊特性": [["零件号", "AB-9"], ["特性名称", "类型", "名义值", "上公差", "下公差", "尺寸规格"], ["阀芯外径", "定量", 11, 0.1, -0.1, None]]},
+    )
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == "PASS"
+    assert "待复核：" not in result.suggestions
+
+
+@pytest.mark.parametrize("other_name", ["#VALUE!", "阀芯外径"])
+@pytest.mark.parametrize("other_sheet", [None, "unclassified", "unlabelled", "broken-name"])
+def test_drawing_pairing_ambiguity_cannot_mask_absence_from_complete_study_inventory(tmp_path, other_name, other_sheet):
+    contents = [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"], ["阀芯长度"]]
+    research = report()
+    research[2][1] = "阀芯长度"
+    tabs = {"目录": contents, "长度研究页": research}
+    if other_sheet == "unclassified":
+        tabs["待核对页"] = [["特性名称", "阀芯外径"], ["其他读数", 1.5]]
+    elif other_sheet == "unlabelled":
+        tabs["待核对页"] = [row for row in report() if row[0] != "特性名称"]
+    elif other_sheet == "broken-name":
+        uncertain = report()
+        uncertain[2][1] = "#VALUE!"
+        tabs["待核对页"] = uncertain
+    path = source(tmp_path / "study.xlsx", tabs)
+    drawing = source(
+        tmp_path / "drawing.xlsx",
+        {"图纸全部特殊特性": [["零件号", "AB-9"], ["特性名称", "类型", "名义值", "上公差", "下公差"], ["阀芯外径", "定量", 12, 0.1, -0.1], [other_name, "定量", 11, 0.1, -0.1]]},
+    )
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == ("UNABLE" if other_sheet else "NG")
+    if other_sheet:
+        assert "待核对页" in result.suggestions and "尚未核实完整" in result.suggestions
+        assert "没有对应研究页：" not in result.suggestions
+    else:
+        assert "没有对应研究页：A3“阀芯外径”" in result.suggestions
+        assert ("A4“阀芯外径”" in result.suggestions) == (other_name != "#VALUE!")
+    if other_name == "#VALUE!":
+        assert "A4的特性名称未读出" in result.suggestions
+
+
+@pytest.mark.parametrize("also_mentions_mismatched_feature", [False, True])
+def test_ambiguous_research_page_does_not_erase_a_disjoint_mismatch(tmp_path, also_mentions_mismatched_feature):
+    complete_research = report()
+    ambiguous_research = report() + [["特性名称", "孔深"]]
+    ambiguous_research[2][1] = "阀芯外径" if also_mentions_mismatched_feature else "阀芯长度"
+    path = source(tmp_path / "study.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"], ["孔深"]], "已核实研究记录": complete_research, "归属不清研究记录": ambiguous_research})
+    drawing = source(
+        tmp_path / "drawing.xlsx",
+        {"图纸全部特殊特性": [["零件号", "AB-9"], ["特性名称", "类型", "名义值", "上公差", "下公差"], ["阀芯外径", "定量", 12, 0.1, -0.1], ["孔深", "定量", 11, 0.1, -0.1]]},
+    )
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == ("UNABLE" if also_mentions_mismatched_feature else "NG")
+    assert "孔深”对应的原件研究页尚未核实完整" in result.suggestions
+    assert ("阀芯外径”对应的原件研究页尚未核实完整" in result.suggestions) == also_mentions_mismatched_feature
+    assert ("名义值不一致" in result.suggestions) != also_mentions_mismatched_feature
+
+
+@pytest.mark.parametrize(("other_name", "drawing_nominal", "status"), [("阀芯外径", 11, "UNABLE"), ("阀芯长度", 12, "NG")])
+def test_study_with_unread_identity_retains_a_known_possible_name(tmp_path, other_name, drawing_nominal, status):
+    other = report(nominal="13±0.1") + [["尺寸编号", "#VALUE!"]]
+    other[0][1] = 13
+    other[2][1] = other_name
+    path = source(tmp_path / "study.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]], "研究一": report(), "研究二": other})
+    drawing = source(
+        tmp_path / "drawing.xlsx",
+        {"图纸全部特殊特性": [["零件号", "AB-9"], ["特性名称", "类型", "名义值", "上公差", "下公差"], ["阀芯外径", "定量", drawing_nominal, 0.1, -0.1]]},
+    )
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == status
+    if status == "UNABLE":
+        assert "“研究二”B8的特性名称未读出" in result.suggestions
+        assert any(json.loads(item.locator).get("sheet") == "研究二" and item.excerpt == "#VALUE!" for item in result.evidence.sources)
+    else:
+        assert "名义值不一致" in result.suggestions

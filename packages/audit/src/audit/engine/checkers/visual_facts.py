@@ -13,7 +13,7 @@ import fitz
 
 from audit.engine.checkers.pdf_field_region import DISPOSITION_FIELDS as _DISPOSITION_FIELDS
 from audit.engine.checkers.pdf_field_region import pdf_field_region
-from audit.tools.visual import VisualFactsUnavailable
+from audit.tools.visual import VisualFactsUnavailable, original_region_pixels
 
 _SEAL_FIELDS = frozenset({"seal", "psw_stamp_present", "controlled_stamp"})
 _NATIVE_DISPOSITION_TOKEN = re.compile(r"认可情况[：:]?|[□☐☑☒](?:条件批准|批准|拒绝)")
@@ -193,10 +193,15 @@ def _pdf_images(audit, pages: Sequence[int], digest: str, fields=None):
                 local_scale = 8 if requested and requested.issubset(_SEAL_FIELDS) else 12 if bounds in option_views else 4
                 base_scale = 1.5 if complete and primary == page.rect else local_scale
                 scale = min(base_scale, math.sqrt(pixel_budget / area), 4096 / max(bounds.width, bounds.height))
-                pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=bounds, alpha=False)
+
+                def render(page=page, scale=scale, bounds=bounds):
+                    pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=bounds, alpha=False)
+                    return pixmap.tobytes("png"), pixmap.width, pixmap.height
+
+                pixels, width, height = original_region_pixels(Path(audit.file_url), (digest, number, tuple(bounds), scale), render)
                 images.append(
                     OcrImage(
-                        pixmap.tobytes("png"),
+                        pixels,
                         {
                             "kind": "pdf_region",
                             "page": number,
@@ -208,8 +213,8 @@ def _pdf_images(audit, pages: Sequence[int], digest: str, fields=None):
                             "context": complete,
                             "located_region": True,
                         },
-                        pixmap.width,
-                        pixmap.height,
+                        width,
+                        height,
                     )
                 )
     return images, context

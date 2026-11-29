@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Collection
 from dataclasses import replace
 from typing import Any
 
-from documents.excel.emf import placed_texts
+from documents.excel.emf import placed_inscriptions
 from documents.original import Original
 from documents.table.address import ref
 
@@ -15,7 +16,6 @@ from audit.clauses import Verdict, ng, ok, read_failure, unable
 from audit.contracts import AuditInput
 from audit.engine.rule_engine import Decision, GuardStop
 from audit.engine.rule_engine.context import unable as unread_field
-from audit.tools.compare import label_key
 from audit.tools.visual import VisualReadError, VisualReading, observe
 
 
@@ -33,15 +33,16 @@ def read_visual_fields(item: AuditInput, fields: dict[str, str], *, native: bool
 def controlled_stamp(doc: Original, item: AuditInput, reads: OriginalReads, *, unreadable_fails: bool) -> Verdict:
     """Check for a placed stamp inscription or a visual witness. Only an inspected, illegible mark can fail for illegibility."""
     try:
-        for table, visual, text in placed_texts(doc.path, doc.snapshot):
+        for table, visual, text in placed_inscriptions(doc.path, doc.snapshot):
             area = visual.get("range") or visual.get("bounds") or ([visual["from"]["row"], visual["from"]["column"]] * 2 if "from" in visual else None)
-            if "受控" in label_key(text) and area:
+            legend = "".join(unicodedata.normalize("NFKC", text).split()).casefold()
+            if legend in {"受控", "controlled"} and area:
                 first_row, first_column, last_row, last_column = area
                 reads.record({"kind": "xlsx_range", "sheet": table["id"], "start": ref(first_row, first_column), "end": ref(last_row, last_column)}, text)
                 return ok("原件中盖有受控章（图片内文字“" + text.strip() + "”）。", reads.evidence)
     except Exception:
         return Verdict("ERR", "原件读取失败，尚未取得业务结论。", reads.evidence)
-    fields = {"controlled_stamp": "文件中存在真实盖上的受控章；只有“受控章/受控/盖章处”文字标签、空白盖章栏时不算。"}
+    fields = {"controlled_stamp": "原件中存在真实的受控印迹。非受控、不受控等否定印文不是受控章；只有“受控章/受控/盖章处”标签或空白栏也不算。"}
     reading, error = read_visual_fields(item, fields, native=False, existential_fields=("controlled_stamp",))
     reads.include(reading.sources)
     if error:

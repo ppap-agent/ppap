@@ -591,7 +591,10 @@ class Section:
     def rows_from(
         self,
         columns: Mapping[str, ResolvedColumn],
+        *,
+        allow_unresolved_anchors: bool = False,
     ) -> Iterator[Row]:
+        """Visit resolved rows, optionally yielding unread anchors for explicit observation."""
         if not columns:
             raise GuardStop(
                 Decision.NG,
@@ -599,7 +602,9 @@ class Section:
             )
 
         def _anchor_filled(row_index: int, anchor: ResolvedColumn) -> bool:
-            cell = _remember_cell(self.ctx, self.resolved.ws, _anchored_cell(self.ctx, self.resolved.ws, row_index, anchor.header_col))
+            cell = _remember_cell(self.ctx, self.resolved.ws, _anchored_cell(self.ctx, self.resolved.ws, row_index, anchor.header_col), allow_unresolved=allow_unresolved_anchors)
+            if getattr(cell, "data_type", None) == "e":
+                return True  # Unread is not blank: the caller can inspect the row via Row.observation.
             spec = self.ctx.resource.columns[anchor.column_name]
             return _value_is_non_empty(cell.value, spec, self.ctx.resource.tokens)
 

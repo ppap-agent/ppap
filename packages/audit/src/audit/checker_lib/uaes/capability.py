@@ -381,7 +381,7 @@ class ReportTableReads(TableRead):
                 report.gaps["Ppk"] = f"第{n}页Ppk测得值未能唯一读取"
         return found
 
-    def identities(self, sheet, labels, *, full_sheet=False):
+    def identities(self, sheet, labels, *, full_sheet=False, unresolved: list[str] | None = None):
         wanted = {compact(v) for v in labels}
         values = set()
         rows = sheet.ws.iter_rows() if full_sheet else sheet.ws.iter_rows(max_row=min(sheet.ws.max_row, 24), max_col=min(sheet.ws.max_column, 80))
@@ -392,7 +392,10 @@ class ReportTableReads(TableRead):
                 merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, c.row, c.column)
                 end = merged.max_col if merged else c.column
                 observed = sheet.ws.cell(c.row, end + 1)
-                if observed.value is not None and compact(observed.value) not in _EMPTY:
+                if unresolved is not None and (observed.data_type == "e" or compact(observed.value) in _EMPTY):
+                    unresolved.append(f"“{sheet.title}”{observed.coordinate}的特性名称未读出")
+                    self.cite(sheet, observed.row, observed.column)
+                elif observed.value is not None and compact(observed.value) not in _EMPTY:
                     values.add(str(observed.value).strip())
                     self.cite(sheet, observed.row, observed.column)
         return values
@@ -401,7 +404,7 @@ class ReportTableReads(TableRead):
         values = self.identities(sheet, labels)
         return single(tuple(values))
 
-    def directory(self, ctx):
+    def directory_sheets(self, ctx) -> list[Sheet]:
         # A printed directory title can be the only title-bearing element.
         # Resolve both title carriers without interpreting a summary's mere column similarity as a directory.
         title_words = {compact(title) for title in ctx.resource.sheets["能力目录"].include_keywords}
@@ -415,6 +418,10 @@ class ReportTableReads(TableRead):
 
             if is_contents(ws.title) or any(is_contents(c.value) for row in ws.iter_rows(max_row=min(4, ws.max_row), max_col=min(ws.max_column, 20)) for c in row):
                 dirs.append(Sheet(ctx, ws))
+        return dirs
+
+    def directory(self, ctx):
+        dirs = self.directory_sheets(ctx)
         if not dirs:
             return None
         if len(dirs) != 1:
@@ -443,16 +450,36 @@ class ReportTableReads(TableRead):
             raise unable("目录中的特性行没有读出，不能按空集通过。")
         return self.identity(sheet, _PART), self.identity(sheet, _SET), rows
 
-    def report_studies(self, ctx):
-        studies = {}
+    def report_studies(self, ctx: RuleContext, *, inventory_gaps: dict[str | None, list[str]] | None = None) -> dict[str, list[tuple[Sheet, Report]]]:
+        """Read study sheets; when requested, keep gaps scoped by possible name (None means unknown)."""
+        studies: dict[str, list[tuple[Sheet, Report]]] = {}
+        identified_sheets = {sheet.title for sheet in self.directory_sheets(ctx)} if inventory_gaps is not None else set()
         for sheet, report in self.native_studies(ctx):
-            names = {compact(name) for name in self.identities(sheet, ("特性名称", "Description", "尺寸编号"), full_sheet=True)}
+            identified_sheets.add(sheet.title)
+            unread_names: list[str] | None = [] if inventory_gaps is not None else None
+            names = {compact(name) for name in self.identities(sheet, ("特性名称", "Description", "尺寸编号"), full_sheet=True, unresolved=unread_names)}
+            if unread_names and inventory_gaps is not None:
+                # An unread label does not erase other names actually printed on the same study.
+                for candidate in (None, *sorted(names)):
+                    inventory_gaps.setdefault(candidate, []).extend(unread_names)
+                continue
             if len(names) > 1:
-                raise unable(f"“{sheet.title}”含有多个研究特性，尚未将每个实测指数对应到具体特性。")
+                reason = f"“{sheet.title}”含有多个研究特性，尚未将每个实测指数对应到具体特性。"
+                if inventory_gaps is None:
+                    raise unable(reason)
+                for candidate in sorted(names):
+                    inventory_gaps.setdefault(candidate, []).append(reason)
+                continue
             # The sheet name can identify a study only when the study itself
             # does not name its characteristic. One page is not two studies.
             name = next(iter(names), compact(sheet.title))
+            if not names and inventory_gaps is not None:
+                inventory_gaps.setdefault(None, []).append(f"“{sheet.title}”未明确标注研究特性")
             studies.setdefault(name, []).append((sheet, report))
+        if inventory_gaps is not None:
+            for ws in ctx.workbook.worksheets:
+                if ws.title not in identified_sheets:
+                    inventory_gaps.setdefault(None, []).append(f"“{ws.title}”的研究页类型未核实")
         return studies
 
     @staticmethod
@@ -477,9 +504,10 @@ class ReportTableReads(TableRead):
             return tuple(map(Decimal, asym.groups()))
         return None
 
-    def research_components(self, sheet: Sheet) -> list[set[Decimal]]:
+    def research_components(self, sheet: Sheet) -> tuple[list[set[Decimal]], list[str]]:
         # Label and value may be separated by the merged label, never by a different field.
         components: list[set[Decimal]] = [set(), set(), set()]
+        unread: list[str] = []
         for row in sheet.ws.iter_rows():
             for cell in row:
                 label = compact(cell.value)
@@ -495,10 +523,12 @@ class ReportTableReads(TableRead):
                 elif position is not None and (number := self.component(value.value, diameter=position == 0)) is not None:
                     # English MINUS names the amount subtracted by the template.
                     components[position].add(-number if label == "minus" else number)
+                elif compact(value.value) or self.uncomputed(sheet, value.row, value.column):
+                    unread.append(f"{sheet.title}!{value.coordinate}（{cell.value}）")
                 else:
                     continue
                 self.cite(sheet, value.row, value.column)
-        return components
+        return components, unread
 
 
 read_report_tables = read_tables(ReportTableReads, RESOURCE, REPORT_LAYOUTS, MATCH_SHEETS)

@@ -18,6 +18,7 @@ from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
+from audit.contracts import UnavailableSourceError
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel
@@ -469,7 +470,7 @@ class Rows(TableRead):
                 or kind in kinds
                 or any(PpapDocumentType.from_string(kind) == PpapDocumentType.from_string(want) != PpapDocumentType.UNKNOWN for want in kinds)
             ):
-                raise OSError("当前批次有已提供但无法读取的关联资料，尚不能排除所需对端。")
+                raise UnavailableSourceError("当前批次有已提供但无法读取的关联资料，尚不能排除所需对端。")
 
     def untyped(self) -> list[Any]:
         """Same-round originals without a frozen type: they can be neither counted nor excluded as a counterpart."""
