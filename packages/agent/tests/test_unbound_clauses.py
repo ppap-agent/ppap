@@ -16,7 +16,7 @@ def test_u08_bytes_do_not_pass_unbound_clauses_or_unsupported_formats(tmp_path):
     # Exercise an explicitly incomplete binding independently of the installed
     # leaf's current business maturity.
     rules["checker_binding"].pop(rules["rules"][1]["id"])
-    program = {name: suite.files[name] for name in ("checker.py", "resources.py")}
+    program = suite.program_files
     digest = checker_digest(program)
     binding = RuleBinding(suite.suite_key, digest, rules["checker_binding"])
     book = Workbook()
