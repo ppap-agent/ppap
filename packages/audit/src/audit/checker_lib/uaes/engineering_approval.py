@@ -87,7 +87,11 @@ def deadlines(text: str) -> list[date | None]:
 
 def temporary(text: str) -> list[date | None]:
     """The "临时偏差至<date>" validities a list remark writes."""
-    return [_day(*parts) for parts in re.findall(r"临时偏差至\s*(\d{2,4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})", "".join(text.split()))]
+    values = []
+    for value in "".join(text.split()).split("临时偏差至")[1:]:
+        match = re.match(r"(\d{2,4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})", value)
+        values.append(_day(*match.groups()) if match else None)
+    return values
 
 
 def _parse(text: Any) -> date | None:
@@ -443,19 +447,21 @@ class ApprovalReport:
             pending.append(f"同批次原件（{'、'.join(unread)}）未能读取，尚不能确认是否为同零件的偏差认可汇总清单")
         return found, pending
 
-    def list_deadlines(self, sheet: Sheet) -> list[tuple[date, str]]:
-        """Read each validity from the exact sheet that established this part identity."""
+    def list_deadlines(self, sheet: Sheet) -> tuple[list[tuple[date, str]], list[int]]:
+        """Read each validity and retain the positions of any unresolved dates separately."""
         section = sheet.section("偏差区")
-        found = []
+        found: list[tuple[date, str]] = []
+        unread: list[int] = []
         current = ""
         for row in section.rows("偏差项", "UAES评估确认", "是否需要偏差", "偏差备注"):
             current = str(row.value("偏差项") or "").strip() or current
-            for day in temporary(str(row.value("偏差备注") or "")):
-                if day is None:
-                    raise unable(f"偏差认可汇总清单第{row.row_index}行“临时偏差至”后的日期未能读取，需人工复核。")
+            dates = temporary(str(row.value("偏差备注") or ""))
+            if dates:
                 self.tables.cite(sheet, row.row_index, row.columns["偏差备注"].header_col)
-                found.append((day, current or f"第{row.row_index}行"))
-        return found
+            if any(day is None for day in dates):
+                unread.append(row.row_index)
+            found.extend((day, current or f"第{row.row_index}行") for day in dates if day is not None)
+        return found, unread
 
     def remark(self, sheet: Sheet) -> str:
         rows, columns = sheet_extent(sheet)

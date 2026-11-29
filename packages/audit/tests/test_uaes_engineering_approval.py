@@ -109,3 +109,34 @@ def test_two_matching_lists_leave_the_choice_open(tmp_path, monkeypatch):
     monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", lambda text: [RemarkFact(kind="conditional_approval", assertion="affirmed", scope="current_approval", quote=text)])
     item = clause_1(save(book, tmp_path / "工程认可.xlsx"))
     assert item.status == "UNABLE" and "2份同零件" in item.suggestions
+
+
+def conditional_remark(text):
+    return [RemarkFact(kind="conditional_approval", assertion="affirmed", scope="current_approval", quote=text)]
+
+
+@pytest.mark.parametrize("bad_row_first", [True, False])
+@pytest.mark.parametrize("unreadable", ["2099-13-31", "待确认"])
+def test_one_unknown_deviation_date_cannot_hide_another_expired_row(tmp_path, monkeypatch, bad_row_first, unreadable):
+    book = Workbook()
+    cover(book, "偏差认可，截止2099-12-31")
+    first, second = (unreadable, "2001-01-01") if bad_row_first else ("2001-01-01", unreadable)
+    deviation(book, "偏差清单", "P1", first)
+    book["偏差清单"].append(["尺寸Y", "认可", "需要", "临时偏差至" + second])
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
+    item = clause_1(save(book, tmp_path / "工程认可.xlsx"))
+    assert item.status == "NG", item.suggestions
+    assert "2001-01-01" in item.suggestions and "未能读取" in item.suggestions
+    assert "两处期限不一致" not in item.suggestions
+    sources = {(json.loads(source.locator).get("cell"), source.excerpt) for source in item.evidence.sources}
+    assert ("D5" if bad_row_first else "D4", "临时偏差至2001-01-01") in sources
+
+
+def test_unknown_cover_deadline_cannot_hide_missing_required_deviation_list(tmp_path, monkeypatch):
+    book = Workbook()
+    cover(book, "偏差认可，截止2099-13-31")
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
+    item = clause_1(save(book, tmp_path / "工程认可.xlsx"))
+    assert item.status == "NG", item.suggestions
+    assert "未能读为日期" in item.suggestions and "没有零件号“P1”" in item.suggestions
+    assert item.supply.document == "偏差认可汇总清单"

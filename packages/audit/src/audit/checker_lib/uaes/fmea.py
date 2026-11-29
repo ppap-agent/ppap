@@ -65,6 +65,7 @@ class Item:
     row: int
     values: dict[str, str] = field(default_factory=dict)
     columns: dict[str, int] = field(default_factory=dict)
+    unresolved: frozenset[str] = frozenset()
 
     def where(self) -> str:
         return f"PFMEA“{self.sheet.title}”第{self.row}行"
@@ -359,7 +360,7 @@ class Rows(TableRead):
             raise unable(f"{reason + '，' if reason else ''}未能定位PFMEA失效分析表（失效模式、失效起因、严重度、频度、探测度表头），检查程序未能读取，需人工复核。")
         return sheets
 
-    def items(self, ctx: RuleContext) -> list[Item]:
+    def items(self, ctx: RuleContext, *, allow_unresolved: tuple[str, ...] = ()) -> list[Item]:
         """Every failure item of every PFMEA table, the trailing legend/revision rows removed."""
         found: list[Item] = []
         for sheet in self.sheets(ctx):
@@ -370,7 +371,14 @@ class Rows(TableRead):
             items: list[Item] = []
             previous: dict[str, str] = {}
             for row in section.rows_from(columns):
-                cells = {name: row.cell(name) for name in columns}
+                cells, unresolved = {}, set()
+                for name in columns:
+                    try:
+                        cells[name] = row.cell(name)
+                    except GuardStop as stop:
+                        if stop.decision != Decision.UNABLE or name not in allow_unresolved:
+                            raise
+                        unresolved.add(name)
                 own = {name for name, cell in cells.items() if cell.row == row.row_index}
                 # A score cell merged in from another column (a page banner, a revision-history line
                 # under the table) means the row does not follow the table's columns: not a failure item.
@@ -382,7 +390,9 @@ class Rows(TableRead):
                     continue
                 if not values["失效模式"]:
                     # The scores of a mode belong to its effect: a new effect brings its own severity.
-                    carried = ("功能", "要求", "失效模式", "失效后果") + (() if values.get("失效后果") else ("严重度",))
+                    carried: tuple[str, ...] = ("功能", "要求", "失效模式", "失效后果")
+                    if not values.get("失效后果") and "失效后果" not in unresolved:
+                        carried += ("严重度",)
                     for name in carried:
                         if name in values and not values[name]:
                             values[name] = previous.get(name, "")
@@ -394,7 +404,7 @@ class Rows(TableRead):
                     if name in values and not values[name]:
                         values[name] = previous.get(name, "")
                 previous = values
-                items.append(Item(sheet, row.row_index, values, {name: column.header_col for name, column in columns.items()}))
+                items.append(Item(sheet, row.row_index, values, {name: column.header_col for name, column in columns.items()}, frozenset(unresolved)))
             found.extend(self.without_footer(sheet, items))
         if not found:
             raise unable("PFMEA没有可读取的失效分析行，不能按空范围判定，需人工复核。")

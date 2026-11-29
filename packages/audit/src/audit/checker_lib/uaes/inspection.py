@@ -117,6 +117,7 @@ class Report:
     ok_column: int | None
     nok_column: int | None
     header: int
+    evaluation_gap: str = ""
 
 
 PICTURE_SCHEMA = {
@@ -212,6 +213,7 @@ class InspectionReports:
             evaluation = section.column(f"{title}评价")
             merged = ctx.ops.get_detailed_merge_info(sheet.ws, header, evaluation.header_col)
             ok_column = nok_column = None
+            evaluation_gap = ""
             if merged and merged.max_col > merged.min_col:
                 for column in range(merged.min_col, merged.max_col + 1):
                     label = compact(sheet.cell(merged.max_row + 1, column).value()).rstrip(".")
@@ -220,11 +222,11 @@ class InspectionReports:
                     elif label in REJECT_VALUES:
                         nok_column = column
                 if ok_column is None or nok_column is None:
-                    raise unable(f"“{sheet.title}”Evaluation下未能定位OK与NOT OK两栏，检查程序未能读取，需人工复核。")
+                    evaluation_gap = f"“{sheet.title}”Evaluation下未能定位OK与NOT OK两栏"
             else:
                 ok_column = evaluation.header_col
             rows = list(section.rows(f"{title}序号", f"{title}要求"))
-            found.append(Report(title, sheet, rows, band, ok_column, nok_column, header))
+            found.append(Report(title, sheet, rows, band, ok_column, nok_column, header, evaluation_gap))
         return found
 
     def by_titles(self, titles: tuple[str, ...]) -> tuple[list[Report], list[str]]:

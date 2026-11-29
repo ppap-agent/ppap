@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -49,7 +50,7 @@ from audit.checker_lib.uaes.control_plan import (
 from audit.checker_lib.uaes.resources import control_plan, flowchart_counterpart, pfmea_counterpart, pgqp1
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import controlled_stamp
-from audit.clauses import Verdict, VerdictStatus, clause, ng, ok, unable
+from audit.clauses import UnreadableOriginal, Verdict, VerdictStatus, clause, ng, ok, read_failure, unable
 from audit.engine.rule_engine import Decision, GuardStop, Table
 from audit.tools.batch import candidate_files, original_name
 from audit.tools.compare import all_of, any_of, compact, same_unique
@@ -115,6 +116,7 @@ def clause_1(read: PlanFacts) -> Verdict:
     alternatives: dict[int, list[tuple[str, str]]] = {way: [] for way in range(len(aliases))}
     witnessed: dict[int, list[tuple[Any, int, int]]] = {way: [] for way in alternatives}
     count = 0
+    unread_sheets = []
     for sheet in sheets:
         section = read.section(sheet, "控制计划区")
         header = section.resolved.header_row
@@ -147,7 +149,11 @@ def clause_1(read: PlanFacts) -> Verdict:
                 if name and number is not None and re.match(r"^(?:op\s*)?\d+(?:[.\-\s]|$)", str(number).strip(), re.I):
                     masters[idx] = str(name).strip()
         if not masters:
-            return unable(f"控制计划“{sheet.title}”未能定位工序主行，不能按空范围通过。", None)
+            reason = f"控制计划“{sheet.title}”未能定位工序主行，不能按空范围通过"
+            unread_sheets.append(reason)
+            for findings in alternatives.values():
+                findings.append(("UNABLE", reason))
+            continue
         count += len(masters)
         for way, cols in enumerate(resource_cols):
             if len(cols) != 1:
@@ -172,12 +178,15 @@ def clause_1(read: PlanFacts) -> Verdict:
             read.cite(*evidence)
         return Verdict("PASS", f"已在同一类独立生产资源列逐一核对{count}个工序主行，均已填写生产资源或合规的手工作业标记。", None)
     satisfied = any_of(all_of(False if status == "NG" else None for status, _ in problems) for problems in alternatives.values())
+    if satisfied is None and unread_sheets:
+        # Without a full counterexample for each allowed form of the plan, an unread sheet still prevents NG.
+        return unable("；".join(unread_sheets) + "。", None)
     reasons = []
     for way, problems in alternatives.items():
         confirmed = [reason for status, reason in problems if status == "NG"]
         why = "、".join(confirmed[:5]) if confirmed else problems[0][1] + "（位置或图形需人工核实）"
         reasons.append(f"方式{way + 1}：{why}")
-    detail = "；".join(reasons) + "。"
+    detail = "；".join(reasons + unread_sheets) + "。"
     return require(satisfied, passed=detail, failed=detail, unknown=detail)
 
 
@@ -369,17 +378,33 @@ def clause_5(read: PlanFacts) -> Verdict:
     lacking = [row for row, method in methods if any_of(term in method for term in CAPABILITY) is False]
     if not lacking:
         return Verdict("PASS", f"控制计划加工/制造工序的{len(racetracks)}个跑道尺寸行，评价测量技术/频率/控制方法均写明SPC、控制图或Cpk/Ppk管控。", None)
-    # A row drawn between a manufacturing operation and an inspection may belong to the inspection.
+    # An unreadable cell or an unresolved operation changes the judgment of its own row only.
     certain = [row for row in lacking if all(_manufacturing(name) for name in row.owners())]
     if not certain:
         return unable(f"缺少过程能力管控的尺寸行（{read.at(lacking[0], 'CP控制方法')}等）位于加工/制造工序与检验等工序之间且原件没有分隔线，检查程序不能确定其归属，需人工复核。", None)
-    lacking = certain
-    if where := read.graphic_in_blank(lacking, "CP控制方法"):
-        return unable(f"控制计划{where}控制方法格内有图形或无法对应原页位置，检查程序未能读取，需人工复核。", None)
-    listed = "、".join(f"{read.at(row, 'CP控制方法')}“{read.spanned(row, 'CP产品特性', 'CP过程特性').strip()}”" for row in lacking[:8])
-    return Verdict(
-        "NG", f"控制计划加工/制造工序共{len(racetracks)}个跑道尺寸行，其中{len(lacking)}行的评价测量技术/频率/控制方法没有SPC、控制图或Cpk/Ppk管控：{listed}{'等' if len(lacking) > 8 else ''}。", None
-    )
+    control_roles = ("评价测量技术", "CP频率", "CP控制方法")
+    verified: list[str] = []
+    opened: list[str] = []
+    for row in certain:
+        try:
+            obstruction = next(((where, role) for role in control_roles if (where := read.graphic_in_blank([row], role))), None)
+            if obstruction:
+                where, role = obstruction
+                label = {"评价测量技术": "评价测量技术", "CP频率": "频率", "CP控制方法": "控制方法"}[role]
+                opened.append(f"控制计划{where}{label}格内有图形或无法对应原页位置，检查程序未能读取，需人工复核。")
+                continue
+            where = read.at(row, *control_roles, *CHARACTERISTIC_FIELDS)
+        except GuardStop as stop:
+            if stop.decision != Decision.UNABLE:
+                raise
+            opened.append(stop.message)
+            continue
+        verified.append(f"{where}“{read.spanned(row, *NAMES).strip()}”")
+    if not verified:
+        return unable("；".join(dict.fromkeys(opened)), None)
+    listed = "、".join(verified[:8]) + ("等" if len(verified) > 8 else "")
+    tail = "；另有待核实项：" + "；".join(dict.fromkeys(opened)) if opened else "。"
+    return ng(f"控制计划加工/制造工序共{len(racetracks)}个跑道尺寸行，其中{len(verified)}行的评价测量技术/频率/控制方法没有SPC、控制图或Cpk/Ppk管控：{listed}{tail}", None)
 
 
 @clause("CP:6", title="独立表头字段、图纸身份与最后变更履历日期", formats=FORMATS, read=read_plan)
@@ -471,8 +496,14 @@ def clause_6(read: PlanFacts) -> Verdict:
         unknown="未能完整读取控制计划变更履历最后一条记录的日期",
     )
     project = unique([pair for sheet, end in headers for pair in read._fields(sheet, control_plan.PROJECT_LABELS, stop=end)])
-    state, drawing_reason, baseline = drawing_date(raw_part, values.get("零件名称"), project)
-    identity = require(state, passed=drawing_reason, failed=drawing_reason, unknown=drawing_reason)
+    baseline = None
+    try:
+        state, drawing_reason, baseline = drawing_date(raw_part, values.get("零件名称"), project)
+        identity = require(state, passed=drawing_reason, failed=drawing_reason, unknown=drawing_reason)
+    except (GuardStop, UnreadableOriginal, OSError, RuntimeError) as exc:
+        identity = read_failure(exc)
+        drawing_reason = "图纸身份或日期核查未完成：" + identity.reason
+        identity = replace(identity, reason=drawing_reason)
     checks = [headers_present, readable_history, identity]
     change_place = ""
     if history.latest is not None and baseline is not None:
@@ -490,6 +521,10 @@ def clause_6(read: PlanFacts) -> Verdict:
     decision = rule_all(*checks, passed=f"表头独立字段齐全；{drawing_reason}；控制计划{change_place}最后一条变更日期{history.latest}不早于图纸。")
     failures = [check.reason for check in checks if check.status == "NG"]
     opened = [check.reason for check in checks if check.status == "UNABLE"]
+    if identity.status == "ERR":
+        # A technical issue still prevents sign-off; carry the proved requirements into its explanation.
+        tail = "；已核实不符合：" + "；".join(failures) + "。" if failures else ""
+        return replace(identity, reason=identity.reason.rstrip("。") + tail if tail else identity.reason)
     if decision.status == "NG":
         if len(failures) > 1:
             read.supply = None
@@ -499,12 +534,26 @@ def clause_6(read: PlanFacts) -> Verdict:
     return decision
 
 
+@contextmanager
+def observe_independently(opened: list[str]):
+    """An unavailable fact in one input is not an outcome for the other inputs."""
+    try:
+        yield
+    except GuardStop as stop:
+        if stop.decision != Decision.UNABLE:
+            raise
+        opened.append(stop.message.removesuffix("，需人工复核。").rstrip("。"))
+
+
 @clause("CP:7", title="PFD PFMEA PGQP1全部工序覆盖", formats=FORMATS, read=read_plan)
 def clause_7(read: PlanFacts) -> Verdict:
     scope = read.scope
-    found, missing, notes = read.sources_by_identity(COUNTERPARTS, required=(_PFD, _PFMEA, _PGQP1), tables={_PGQP1: "PGQP1"})
+    found, missing, notes, opened = read.sources_by_identity(COUNTERPARTS, required=(_PFD, _PFMEA, _PGQP1), tables={_PGQP1: "PGQP1"})
     if missing and not found:
-        return Verdict("NG", "；".join(missing) + "，请补充缺项文件后复审。", None)
+        extra = "；另" + "；".join(opened) + "，需人工复核" if opened else ""
+        return ng("；".join(missing) + "，请补充缺项文件后复审" + extra + "。", None)
+    if opened and not found:
+        return unable("；".join(opened) + "，需人工复核。", None)
     operations = read.operations(scope)
     gaps = []
 
@@ -531,27 +580,20 @@ def clause_7(read: PlanFacts) -> Verdict:
             rows = [row for row in rows if numbered(row)]
         return [str(row.value(column) or "").strip() for row in rows]
 
-    opened = []
     # Both source layouts use the same located-column scan, with a different sheet/section/role.
     counterpart_roles = (
         (_PFD, "过程流程图", flowchart_counterpart, "U08流程图", "U08流程区", "U08过程描述"),
         (_PFMEA, "PFMEA", pfmea_counterpart, "U08PFMEA", "U08PFMEA区", "U08PFMEA工序"),
     )
-    try:
-        for kind, label, layout, sheet_name, section_name, role in counterpart_roles:
-            if kind not in found:
-                continue
-            with read.reading(found[kind], layout.PDF_SPECS, tuple(sheet.canonical_name for sheet in layout.DOCUMENT[0])):
-                for sheet in read.counterpart_sheets(scope, sheet_name, label):
-                    for step in steps(sheet, read.section(sheet, section_name), role):
-                        check(label, step)
-    except GuardStop as stop:
-        # An unreadable counterpart leaves the clause open unless a missing file already decides it.
-        if stop.decision != Decision.UNABLE or not missing:
-            raise
-        opened.append(stop.message.removesuffix("，需人工复核。").rstrip("。"))
+    for kind, label, layout, sheet_name, section_name, role in counterpart_roles:
+        if kind not in found:
+            continue
+        with observe_independently(opened), read.reading(found[kind], layout.PDF_SPECS, tuple(sheet.canonical_name for sheet in layout.DOCUMENT[0])):
+            for sheet in read.counterpart_sheets(scope, sheet_name, label):
+                for step in steps(sheet, read.section(sheet, section_name), role):
+                    check(label, step)
     if _PGQP1 in found:
-        with read.reading(found[_PGQP1], pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
+        with observe_independently(opened), read.reading(found[_PGQP1], pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
             for sheet in Table(scope).find_sheets("PGQP1", on_missing=Decision.IGNORE):
                 for row in read.section(sheet, "U08关键工序区").rows("U08PGQP1工艺"):
                     check("PGQP1工艺", str(row.value("U08PGQP1工艺") or "").strip())
@@ -563,7 +605,10 @@ def clause_7(read: PlanFacts) -> Verdict:
         return Verdict("NG", "；".join(missing) + "，请补充缺项文件后复审" + extra + note + "。", None)
     if gaps:
         listed = list(dict.fromkeys(gaps))
-        return Verdict("NG", f"以下工序未在控制计划工序名称/操作描述列出现：{'、'.join(listed[:20])}{'等' if len(listed) > 20 else ''}{note}。", None)
+        tail = "；另" + "；".join(opened) + "，需人工复核" if opened else ""
+        return ng(f"以下工序未在控制计划工序名称/操作描述列出现：{'、'.join(listed[:20])}{'等' if len(listed) > 20 else ''}{tail}{note}。", None)
+    if opened:
+        return unable("；".join(opened) + "，需人工复核。", None)
     sources = "过程流程图、PFMEA" + ("、PGQP1" if _PGQP1 in found else "")
     return Verdict("PASS", f"{sources}的全部工序都在控制计划工序名称/操作描述列出现{note}。", None)
 
@@ -571,11 +616,14 @@ def clause_7(read: PlanFacts) -> Verdict:
 @clause("CP:8", title="PFD PFMEA PGQP1全部特殊特性覆盖", formats=FORMATS, read=read_plan)
 def clause_8(read: PlanFacts) -> Verdict:
     scope = read.scope
-    found, missing, notes = read.sources_by_identity(COUNTERPARTS, required=(_PFD, _PFMEA), tables={_PGQP1: "PGQP1"})
+    found, missing, notes, opened = read.sources_by_identity(COUNTERPARTS, required=(_PFD, _PFMEA), tables={_PGQP1: "PGQP1"})
     if missing:
-        return Verdict("NG", "；".join(missing) + "，请补充缺项文件后复审。", None)
+        extra = "；另" + "；".join(opened) + "，需人工复核" if opened else ""
+        return ng("；".join(missing) + "，请补充缺项文件后复审" + extra + "。", None)
+    if opened and not found:
+        return unable("；".join(opened) + "，需人工复核。", None)
     rows = read.plan(scope)
-    gaps, differ, opened = [], [], []
+    gaps, differ = [], []
 
     def same_row(name, spec):
         # These sources bind the printed acceptance specification to the specification role.
@@ -647,101 +695,104 @@ def clause_8(read: PlanFacts) -> Verdict:
         else:
             opened.append(f"过程流程图{where}“{' '.join(name.split())}”的图形符号（{meaning}）与控制计划标识“{matched[0].cells.get('CP特殊特性')}”是否一致，检查程序不能比较图形，需人工核对")
 
-    flow = found[_PFD]
-    flow_pdf = str(flow.file_url).lower().endswith(".pdf")
-    with read.reading(flow, flowchart_counterpart.PDF_SPECS, tuple(sheet.canonical_name for sheet in flowchart_counterpart.DOCUMENT[0])):
-        for sheet in read.counterpart_sheets(scope, "U08流程图", "过程流程图"):
-            section = read.section(sheet, "U08流程区")
-            if scope.optional_column(section.resolved, "U08流程特殊特性") is None:
-                symbols = read.symbol_marks(flow, sheet, section)
-                if not symbols:
-                    opened.append(f"过程流程图“{sheet.title}”没有可读的特性符号列（特性标识可能是图形），检查程序未能确认其中被标识的特性")
+    if _PFD in found:
+        flow = found[_PFD]
+        flow_pdf = str(flow.file_url).lower().endswith(".pdf")
+        with observe_independently(opened), read.reading(flow, flowchart_counterpart.PDF_SPECS, tuple(sheet.canonical_name for sheet in flowchart_counterpart.DOCUMENT[0])):
+            for sheet in read.counterpart_sheets(scope, "U08流程图", "过程流程图"):
+                section = read.section(sheet, "U08流程区")
+                if scope.optional_column(section.resolved, "U08流程特殊特性") is None:
+                    symbols = read.symbol_marks(flow, sheet, section)
+                    if not symbols:
+                        opened.append(f"过程流程图“{sheet.title}”没有可读的特性符号列（特性标识可能是图形），检查程序未能确认其中被标识的特性")
+                        continue
+                    columns = {column: section.column(column).header_col for column in ("U08流程产品特性", "U08流程过程特性") if scope.optional_column(section.resolved, column) is not None}
+                    for row_index, meanings in sorted(symbols.items()):
+                        for meaning in dict.fromkeys(meanings):
+                            if meaning is None:
+                                opened.append(f"过程流程图第{row_index}行特性编号栏的图形符号在图中没有图例说明，检查程序不能确定其含义")
+                                continue
+                            if "特性" not in meaning:
+                                continue
+                            wanted = ["U08流程过程特性"] if "过程特性" in meaning else ["U08流程产品特性"] if "产品特性" in meaning else list(columns)
+                            for name in wanted:
+                                value = str(sheet.ws.cell(row_index, columns[name]).value or "").strip() if name in columns else ""
+                                value = _without_documents(value)
+                                if value:
+                                    read.cite(sheet, row_index, columns[name])
+                                    pair_symbol(f"第{row_index}行", value, _tolerance(value), meaning)
                     continue
-                columns = {column: section.column(column).header_col for column in ("U08流程产品特性", "U08流程过程特性") if scope.optional_column(section.resolved, column) is not None}
-                for row_index, meanings in sorted(symbols.items()):
-                    for meaning in dict.fromkeys(meanings):
-                        if meaning is None:
-                            opened.append(f"过程流程图第{row_index}行特性编号栏的图形符号在图中没有图例说明，检查程序不能确定其含义")
-                            continue
-                        if "特性" not in meaning:
-                            continue
-                        wanted = ["U08流程过程特性"] if "过程特性" in meaning else ["U08流程产品特性"] if "产品特性" in meaning else list(columns)
-                        for name in wanted:
-                            value = str(sheet.ws.cell(row_index, columns[name]).value or "").strip() if name in columns else ""
-                            value = _without_documents(value)
-                            if value:
-                                read.cite(sheet, row_index, columns[name])
-                                pair_symbol(f"第{row_index}行", value, _tolerance(value), meaning)
-                continue
-            flow_rows = list(section.rows("U08过程描述", optional=("U08流程特殊特性", "U08流程产品特性", "U08流程过程特性")))
-            if flow_pdf:
-                wanted = [section.column(name).header_col for name in ("U08流程产品特性", "U08流程过程特性") if scope.optional_column(section.resolved, name) is not None]
-                read.prefetch(flow, [place for row in flow_rows for place in read.pictured(flow, flowchart_counterpart, sheet, row.row_index, wanted, locate=True) or []])
-            for row in flow_rows:
-                names = [name for name in ("U08流程产品特性", "U08流程过程特性") if name in row.columns]
+                flow_rows = list(section.rows("U08过程描述", optional=("U08流程特殊特性", "U08流程产品特性", "U08流程过程特性")))
                 if flow_pdf:
-                    # A PDF chart may draw its characteristics as dimension pictures whose frame number is their mark.
-                    for col in names:
-                        drawn = read.pictured(flow, flowchart_counterpart, sheet, row.row_index, [row.columns[col].header_col])
-                        if drawn is None:
-                            opened.append("PDF版过程流程图的单元格未能在原件页面上定位，其中图片形式的特性未能读取")
-                            continue
-                        native = _without_documents(str(row.value(col) or "").strip())
-                        for dimension, key, frame, picture_name in drawn:
-                            if frame or not key:
-                                # With several drawings in one cell, do not assign the same nearby caption to all.
-                                named = native if native and len(drawn) == 1 else picture_name if not native else None
-                                pair_dimension("过程流程图", f"第{row.row_index}行", dimension, key, frame, named)
-                mark = str(row.value("U08流程特殊特性") or "").strip() if "U08流程特殊特性" in row.columns else ""
-                if compact(mark) in _PLACEHOLDERS:
-                    continue
-                # In a PDF, a symbol cell holds a short code; longer text there is a neighbouring cell's words.
-                if flow_pdf and (len(mark) > 8 or re.search(r"[一-鿿]{3,}", mark)):
-                    continue
-                for name in names:
-                    value = _without_documents(str(row.value(name) or "").strip())
-                    if value:
-                        read.cite(sheet, row.row_index, row.columns[name].header_col)
-                        pair("过程流程图", f"第{row.row_index}行", value, _tolerance(value), mark, row.value("U08过程描述"))
+                    wanted = [section.column(name).header_col for name in ("U08流程产品特性", "U08流程过程特性") if scope.optional_column(section.resolved, name) is not None]
+                    read.prefetch(flow, [place for row in flow_rows for place in read.pictured(flow, flowchart_counterpart, sheet, row.row_index, wanted, locate=True) or []])
+                for row in flow_rows:
+                    names = [name for name in ("U08流程产品特性", "U08流程过程特性") if name in row.columns]
+                    if flow_pdf:
+                        # A PDF chart may draw its characteristics as dimension pictures whose frame number is their mark.
+                        for col in names:
+                            drawn = read.pictured(flow, flowchart_counterpart, sheet, row.row_index, [row.columns[col].header_col])
+                            if drawn is None:
+                                opened.append("PDF版过程流程图的单元格未能在原件页面上定位，其中图片形式的特性未能读取")
+                                continue
+                            native = _without_documents(str(row.value(col) or "").strip())
+                            for dimension, key, frame, picture_name in drawn:
+                                if frame or not key:
+                                    # With several drawings in one cell, do not assign the same nearby caption to all.
+                                    named = native if native and len(drawn) == 1 else picture_name if not native else None
+                                    pair_dimension("过程流程图", f"第{row.row_index}行", dimension, key, frame, named)
+                    mark = str(row.value("U08流程特殊特性") or "").strip() if "U08流程特殊特性" in row.columns else ""
+                    if compact(mark) in _PLACEHOLDERS:
+                        continue
+                    # In a PDF, a symbol cell holds a short code; longer text there is a neighbouring cell's words.
+                    if flow_pdf and (len(mark) > 8 or re.search(r"[一-鿿]{3,}", mark)):
+                        continue
+                    for name in names:
+                        value = _without_documents(str(row.value(name) or "").strip())
+                        if value:
+                            read.cite(sheet, row.row_index, row.columns[name].header_col)
+                            pair("过程流程图", f"第{row.row_index}行", value, _tolerance(value), mark, row.value("U08过程描述"))
     operations = [name for name in read.operations(scope) if len(name) >= 2]
 
     def is_operation(name):
         key = _key(name)
         return bool(key) and any(key == operation or (len(key) >= 4 and (key in operation or operation in key)) for operation in operations)
 
-    fmea = found[_PFMEA]
-    fmea_pdf = str(fmea.file_url).lower().endswith(".pdf")
-    with read.reading(fmea, pfmea_counterpart.PDF_SPECS, tuple(sheet.canonical_name for sheet in pfmea_counterpart.DOCUMENT[0])):
-        for sheet in read.counterpart_sheets(scope, "U08PFMEA", "PFMEA"):
-            section = read.section(sheet, "U08PFMEA区")
-            column = section.column("U08PFMEA工序")
-            _height, width = sheet_extent(sheet)
-            classes = section.column("U08PFMEA分类").header_col
-            classified = [row for row in section.rows("U08PFMEA分类") if compact(str(row.value("U08PFMEA分类") or "").strip()) not in _PLACEHOLDERS]
-            if fmea_pdf:
-                read.prefetch(fmea, [place for row in classified for place in read.pictured(fmea, pfmea_counterpart, sheet, row.row_index, range(column.header_col, classes), locate=True) or []])
-            for row in classified:
-                mark = str(row.value("U08PFMEA分类") or "").strip()
-                name = str(sheet.cell(row.row_index, column.header_col).value() or "").strip()
+    if _PFMEA in found:
+        fmea = found[_PFMEA]
+        fmea_pdf = str(fmea.file_url).lower().endswith(".pdf")
+        with observe_independently(opened), read.reading(fmea, pfmea_counterpart.PDF_SPECS, tuple(sheet.canonical_name for sheet in pfmea_counterpart.DOCUMENT[0])):
+            for sheet in read.counterpart_sheets(scope, "U08PFMEA", "PFMEA"):
+                section = read.section(sheet, "U08PFMEA区")
+                column = section.column("U08PFMEA工序")
+                _height, width = sheet_extent(sheet)
+                classes = section.column("U08PFMEA分类").header_col
+                classified = [row for row in section.rows("U08PFMEA分类") if compact(str(row.value("U08PFMEA分类") or "").strip()) not in _PLACEHOLDERS]
                 if fmea_pdf:
-                    drawn = read.pictured(fmea, pfmea_counterpart, sheet, row.row_index, range(column.header_col, classes))
-                    if drawn:
-                        for dimension, key, _frame, picture_name in drawn:
-                            native = name if name and not is_operation(name) and len(drawn) == 1 else ""
-                            pair_dimension("PFMEA", f"第{row.row_index}行", dimension, key, mark, native or picture_name)
+                    read.prefetch(fmea, [place for row in classified for place in read.pictured(fmea, pfmea_counterpart, sheet, row.row_index, range(column.header_col, classes), locate=True) or []])
+                for row in classified:
+                    mark = str(row.value("U08PFMEA分类") or "").strip()
+                    name = str(sheet.cell(row.row_index, column.header_col).value() or "").strip()
+                    if fmea_pdf:
+                        drawn = read.pictured(fmea, pfmea_counterpart, sheet, row.row_index, range(column.header_col, classes))
+                        if drawn:
+                            for dimension, key, _frame, picture_name in drawn:
+                                native = name if name and not is_operation(name) and len(drawn) == 1 else ""
+                                pair_dimension("PFMEA", f"第{row.row_index}行", dimension, key, mark, native or picture_name)
+                            continue
+                    if fmea_pdf and is_operation(name):
+                        # V040 writes the operation in 项目/功能 and has no characteristic column: an operation is no characteristic.
+                        opened.append(f"PFMEA第{row.row_index}行分类“{mark}”所在行的项目/功能栏只写了工序名“{' '.join(name.split())[:20]}”，该表没有产品/过程特性列，检查程序未能确定被标识的特性")
                         continue
-                if fmea_pdf and is_operation(name):
-                    # V040 writes the operation in 项目/功能 and has no characteristic column: an operation is no characteristic.
-                    opened.append(f"PFMEA第{row.row_index}行分类“{mark}”所在行的项目/功能栏只写了工序名“{' '.join(name.split())[:20]}”，该表没有产品/过程特性列，检查程序未能确定被标识的特性")
-                    continue
-                # The tolerance is written next to the characteristic (776/A40: the cell right of it), else inside it.
-                right = str(sheet.cell(row.row_index, column.header_col + 1).value() or "").strip() if column.header_col + 1 <= width else ""
-                spec = right if _spec_like(right) else _tolerance(name)
-                read.cite(sheet, row.row_index, column.header_col)
-                pair("PFMEA", f"第{row.row_index}行", name, spec, mark)
+                    # The tolerance is written next to the characteristic (776/A40: the cell right of it), else inside it.
+                    right = str(sheet.cell(row.row_index, column.header_col + 1).value() or "").strip() if column.header_col + 1 <= width else ""
+                    spec = right if _spec_like(right) else _tolerance(name)
+                    read.cite(sheet, row.row_index, column.header_col)
+                    pair("PFMEA", f"第{row.row_index}行", name, spec, mark)
     if _PGQP1 in found:
-        for name, spec, where in read.important(scope, found[_PGQP1]):
-            pair("PGQP1", read.facts.named(where), name, spec, None)
+        with observe_independently(opened):
+            for name, spec, where in read.important(scope, found[_PGQP1]):
+                pair("PGQP1", read.facts.named(where), name, spec, None)
     note = f"（{'；'.join(notes)}）" if notes else ""
     if gaps or differ:
         parts = []

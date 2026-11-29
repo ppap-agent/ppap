@@ -24,6 +24,7 @@ from audit.engine.rule_engine.context import unable
 from audit.tools.batch import has_unavailable_counterpart
 from audit.tools.compare import compact
 from audit.tools.records import single
+from audit.tools.row_fields import header_roles
 
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 
@@ -108,17 +109,19 @@ _QUAL = {"定性", "目视", "纯目视", "外观目视", "qualitative", "visual
 
 def header(sheet, aliases, required, *, limits=(2000, 256)):
     """A single unambiguous row of declared field labels; never borrow labels from another row."""
-    aliases = {name: set(labels) for name, labels in aliases.items()}
     rows, cols = sheet.ws.max_row, sheet.ws.max_column
     if rows > limits[0] or cols > limits[1]:
         raise unable(f"“{sheet.title}”的范围过大，不能确认已读全。")
-    for cells in sheet.ws.iter_rows(max_row=rows, max_col=cols):
-        labels = [(c.column, compact(c.value)) for c in cells if isinstance(c.value, str)]
-        found = {key: [i for i, label in labels if label in opts] for key, opts in aliases.items()}
-        if all(found[key] for key in required):
+    cells = {(cell.row, cell.column): cell.value for row in sheet.ws.iter_rows(max_row=rows, max_col=cols) for cell in row if isinstance(cell.value, str)}
+    for index, hit_columns in header_roles(cells, aliases, exact=aliases):
+        found: dict[str, list[int]] = {}
+        for column, roles in hit_columns.items():
+            for role in roles:
+                found.setdefault(role, []).append(column)
+        if all(key in found for key in required):
             if any(len(matches) > 1 for matches in found.values()):
-                raise unable(f"“{sheet.title}”第{cells[0].row}行重复列名，不能唯一定位。")
-            return cells[0].row, {key: col[0] for key, col in found.items() if col}
+                raise unable(f"“{sheet.title}”第{index}行重复列名，不能唯一定位。")
+            return index, {key: col[0] for key, col in found.items()}
     return None
 
 
@@ -474,9 +477,9 @@ class ReportTableReads(TableRead):
             return tuple(map(Decimal, asym.groups()))
         return None
 
-    def research_spec(self, sheet):
+    def research_components(self, sheet: Sheet) -> list[set[Decimal]]:
         # Label and value may be separated by the merged label, never by a different field.
-        components = [set(), set(), set()]
+        components: list[set[Decimal]] = [set(), set(), set()]
         for row in sheet.ws.iter_rows():
             for cell in row:
                 label = compact(cell.value)
@@ -495,9 +498,7 @@ class ReportTableReads(TableRead):
                 else:
                     continue
                 self.cite(sheet, value.row, value.column)
-        if any(len(seen) > 1 for seen in components):
-            raise unable(f"“{sheet.title}”同一特性列有矛盾规格。")
-        return tuple(next(iter(seen), None) for seen in components)
+        return components
 
 
 read_report_tables = read_tables(ReportTableReads, RESOURCE, REPORT_LAYOUTS, MATCH_SHEETS)

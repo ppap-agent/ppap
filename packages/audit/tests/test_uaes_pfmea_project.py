@@ -38,14 +38,16 @@ def test_a_revision_record_does_not_replace_the_concrete_citation(tmp_path, cita
 
 
 @pytest.mark.parametrize(
-    ("risk", "owner_and_date", "expected", "finding"),
+    ("rating", "effect", "risk", "owner_and_date", "expected", "finding"),
     [
-        (360, "王工 2026-05-01", "PASS", "RPN均等于"),
-        (360, "2026-05-01", "NG", "责任人没有实质内容"),
-        (359, "王工 2026-05-01", "NG", "RPN=359"),
+        (9, "安全", 360, "王工 2026-05-01", "PASS", "RPN均等于"),
+        (9, "安全", 360, "2026-05-01", "NG", "责任人没有实质内容"),
+        (9, "安全", 359, "王工 2026-05-01", "NG", "RPN=359"),
+        (12, "#VALUE!", 480, "王工 2026-05-01", "NG", "S为“12”"),
+        (9, "#VALUE!", 360, "王工 2026-05-01", "UNABLE", "失效后果"),
     ],
 )
-def test_risk_calculation_and_same_row_action_obligations(tmp_path, risk, owner_and_date, expected, finding):
+def test_risk_calculation_and_same_row_action_obligations(tmp_path, rating, effect, risk, owner_and_date, expected, finding):
     from audit.checkers.uaes.U07.checker import compare_row_values
     from openpyxl import Workbook
 
@@ -54,7 +56,7 @@ def test_risk_calculation_and_same_row_action_obligations(tmp_path, risk, owner_
     sheet = book.active
     sheet.title = "PFMEA A"
     labels = ("潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "探测\nDetect", "RPN", "建议措施", "责任人/目标完成日期")
-    values = ("变形", "安全", "装夹偏移", 9, 4, 10, "无探测措施", risk, "增加定位肩", owner_and_date)
+    values = ("变形", effect, "装夹偏移", rating, 4, 10, "无探测措施", risk, "增加定位肩", owner_and_date)
     for col, (label, value) in enumerate(zip(labels, values, strict=True), start=4):
         sheet.cell(4, col, label)
         sheet.cell(9, col, value)
@@ -96,3 +98,31 @@ def test_operation_number_alone_is_not_the_process_witness(tmp_path, counterpart
     batch = GroupContextInput(by_audit_id={item.audit_id: item}, by_doc_type={"过程流程图": [item]})
     result = cover_by_number_and_name(pfmea, batch)
     assert result.status == expected, result.suggestions
+
+
+def test_cannot_hide_an_absent_feature_list_with_an_unreadable_classification_picture(tmp_path):
+    from audit.checkers.uaes.U07.checker import cover_by_identity_and_keys
+    from audit.contracts import AuditInput, GroupContextInput
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image
+    from PIL import Image as Raster
+
+    path = tmp_path / "analysis.xlsx"
+    picture = tmp_path / "annotation.png"
+    Raster.new("RGB", (20, 20), "white").save(picture)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "PFMEA"
+    sheet.append(["项目/功能", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "CLASS类别"])
+    sheet.append(["压接", "接头脱出", "定位失误", 8, 3, 4])
+    sheet.add_image(Image(picture), "G2")
+    book.save(path)
+    book.close()
+
+    undisclosed = AuditInput(audit_id="unknown-source", file_url="unknown.pdf")
+    control = cover_by_identity_and_keys(path, GroupContextInput(by_audit_id={undisclosed.audit_id: undisclosed}))
+    assert control.status == "UNABLE", control.suggestions
+    result = cover_by_identity_and_keys(path)
+    assert result.status == "NG", result.suggestions
+    assert "未提交独立特殊特性清单" in result.suggestions
+    assert result.supply.kind == "missing"

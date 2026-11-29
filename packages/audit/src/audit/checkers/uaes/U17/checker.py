@@ -2,9 +2,11 @@
 
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
+from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.resources.warrant import (
     CONTACT,
     CP_HEADING,
@@ -40,7 +42,7 @@ from audit.contracts import SupplyNeed
 from audit.engine.rule_engine import Decision, GuardStop
 from audit.engine.rule_engine.context import unable as unread_field
 from audit.kinds import PpapDocumentType
-from audit.tools.batch import named_files, original_name
+from audit.tools.batch import has_unavailable_counterpart, named_files, original_name
 from audit.tools.compare import compact
 from audit.tools.form_fields import FormFields, filled, presence, selected
 from audit.tools.rules import require
@@ -179,7 +181,7 @@ def clause_3(source: WarrantFacts) -> Verdict:
     if (fields.raw.get(name) or {}).get("present") is False:
         source.note(name, "未见供方代表签字栏")
         return ng("零件提交保证书中缺少供方代表签字字段。", None)
-    contact, invalid = [], []
+    contact, invalid, errors = [], [], []
     for field, words in CONTACT.items():
         value = fields.require(field, words, filled, blank=HOLLOW)
         if value is None:
@@ -206,7 +208,9 @@ def clause_3(source: WarrantFacts) -> Verdict:
         try:
             signature = source.signature()
         except GuardStop as stop:
-            if stop.decision != Decision.UNABLE:
+            if stop.decision == Decision.ERR:
+                errors.append(stop.message)
+            elif stop.decision != Decision.UNABLE:
                 raise
             signature = {"handwritten": None}
         signed = signature.get("handwritten")
@@ -219,13 +223,18 @@ def clause_3(source: WarrantFacts) -> Verdict:
     try:
         seen = source.seal()
     except GuardStop as stop:
-        if stop.decision != Decision.UNABLE:
+        if stop.decision == Decision.ERR:
+            errors.append(stop.message)
+        elif stop.decision != Decision.UNABLE:
             raise
         seen = None
     if seen is False:
         failed.append("原件上未找到印章")
     elif seen is None:
         unknown.append("原件上是否有印章")
+    if errors:
+        defect = "；已证实：" + "；".join(failed) if failed else ""
+        return Verdict("ERR", "；".join(dict.fromkeys(message.rstrip("。") for message in errors)) + defect + "。", None)
     if failed and unknown:
         return ng("零件提交保证书" + "；".join(failed) + "。另未核实：" + "、".join(unknown) + "。", None)
     return field_requirements(failed, unknown, f"零件提交保证书有供方代表手写签字和印章，签署区{'、'.join(contact)}。")
@@ -314,8 +323,10 @@ def clause_6(source: WarrantFacts) -> Verdict:
         source.note(MEETS[0], "、".join(checked) or "未勾选")
         if len(checked) != 1:
             missing.append("“这些结果满足所有图样和规范要求”" + ("未勾选“是”或“否”，结论缺失" if not checked else "同时勾选了“是”和“否”"))
-        else:
+        elif checked[0] in {"yes", "是", "no", "否"}:
             verdict = checked[0] in {"yes", "是"}
+        else:
+            unknown.append("“这些结果满足所有图样和规范要求”的已选项不是可确认的“是”或“否”")
     if verdict is True and rejected:
         return ng("零件提交保证书结论与结果矛盾：勾选“是”（满足所有要求），但" + "、".join(rejected) + "。", None)
     filled_results = require(
@@ -324,17 +335,21 @@ def clause_6(source: WarrantFacts) -> Verdict:
         failed="零件提交保证书提交结果区不完整：" + "；".join(missing) + "。",
         unknown=f"未能从零件提交保证书原件辨识{'、'.join(unknown)}，需人工复核。",
     )
-    if filled_results.status != "PASS":
+    if filled_results.status == "NG":
         return filled_results
     if verdict is False or rejected:
         typed = (item for kind in _APPROVAL_KINDS for item in source.batch.get_files_by_type(kind) if item.audit_id != source.audit_file.audit_id)
         approvals = list({item.audit_id: item for item in [*typed, *named_files(source.batch, source.audit_file.audit_id, _APPROVAL_NAMES)]}.values())
         if not approvals:
+            if has_unavailable_counterpart(source.batch, (*_APPROVAL_KINDS, *_APPROVAL_NAMES), customer="UAES"):
+                return Verdict("ERR", "同批次有未能读取的原件，不能确认顾客工程批准或偏差许可是否已提交。", None)
             return ng(
                 "零件提交保证书未获偏差即提交：" + ("勾选“否”（不满足所有要求）" if verdict is False else "、".join(rejected)) + "，同批次没有顾客工程批准或偏差许可。",
                 None,
                 supply=SupplyNeed(kind="missing", document="顾客工程批准或偏差许可"),
             )
+        if filled_results.status != "PASS":
+            return filled_results
         raise unread_field(
             f"零件提交保证书{'勾选“否”' if verdict is False else '结果标有不合格'}；同批次有{'、'.join(original_name(item) for item in approvals)}，检查程序未能核对其是否覆盖该不合格项，需人工复核。"
         )
@@ -344,51 +359,86 @@ def clause_6(source: WarrantFacts) -> Verdict:
 @clause("PSW:7", title="PSW与同批控制计划表头零件号零件名称一致", formats=FORMATS, read=read_form)
 def clause_7(source: WarrantFacts) -> Verdict:
     plans = [plan for plan in source.batch.get_files_by_type(PpapDocumentType.CONTROL_PLAN) if plan.audit_id != source.audit_file.audit_id]
-    supply = None
+    unavailable_plan = has_unavailable_counterpart(source.batch, ("控制计划",), customer="UAES")
     if not plans:
+        if unavailable_plan:
+            return Verdict("ERR", "同批次有未能读取的原件，不能确认控制计划是否已提交。", None)
         return na("同批次未提交控制计划，本条不适用（缺件只在包级报告一次）。", None)
     fields = FormFields(source.transcription(), source.note)
-    failed, unknown = fields.failed, fields.unknown
-    number = fields.require("customer_part_number", IDENTITY["customer_part_number"], filled, blank=HOLLOW)
-    name = fields.require("part_name", IDENTITY["part_name"], filled, blank=HOLLOW)
-    if unknown and not failed:
-        return field_requirements(failed, unknown, "")
-    failures, unsure, matched = [f"零件提交保证书{item}" for item in failed], [], []
-    for plan in plans:
-        if Path(str(plan.file_url)).suffix.lower() == ".pdf" and scanned_pages(str(plan.file_url)):
-            raise unread_field(f"控制计划《{original_name(plan)}》为扫描件，检查程序未能读取其表头，需人工复核。")
-        with source.header_values(plan, fields={"number": CP_PART_NUMBER, "name": CP_PART_NAME}, boundary=CP_HEADING, excluded=CP_NOT_PART, labels=CP_LABEL_WORDS, document="控制计划") as (
-            header,
-            cite,
-        ):
-            numbers, names = header["number"], header["name"]
-            written = {_identity(value) for value, _place in numbers if compact(value) not in PLACEHOLDERS}
-            if len(written) != 1:
-                raise unread_field(f"控制计划《{original_name(plan)}》表头未能读出唯一的零件号（读到：{'、'.join(value for value, _place in numbers) or '无'}），需人工复核。")
-            theirs, where = numbers[0]
-            cite(where)
-            if number is not None and _identity(number) != next(iter(written)):
-                supply = supply or SupplyNeed(kind="source_mismatch", document="控制计划", part_number=number, found_part_number=theirs)
-                failures.append(f"客户零件号“{number}”与{where}零件号“{theirs}”不一致（比对源错配）")
-            plan_names = [(value, place) for value, place in names if compact(value) not in PLACEHOLDERS]
-            if not plan_names:
-                raise unread_field(f"控制计划《{original_name(plan)}》表头未能读出零件名称，需人工复核。")
-            title, at = plan_names[0]
-            cite(at)
-            if name is None:
-                continue
-            ours, other = compact(name), compact(title)
-            cjk = lambda text: re.sub(r"[^一-鿿]", "", text)  # noqa: E731
-            if ours == other or (cjk(ours) and cjk(ours) == cjk(other)):
-                matched.append(f"零件名称“{name}”与{at}“{title}”一致")
-            elif cjk(ours) and cjk(other) and (cjk(ours) in cjk(other) or cjk(other) in cjk(ours)):
-                unsure.append(f"零件名称“{name}”与{at}“{title}”字面不同、一方包含另一方，是否属简称扩展")
+    number = fields.require("customer_part_number", IDENTITY["customer_part_number"], filled, blank=HOLLOW, empty=PLACEHOLDERS)
+    name = fields.require("part_name", IDENTITY["part_name"], filled, blank=HOLLOW, empty=PLACEHOLDERS)
+    failures = [f"零件提交保证书{item}" for item in fields.failed]
+    unsure = [f"零件提交保证书未能辨识“{item}”" for item in fields.unknown]
+    matched: list[str] = []
+    errors = ["同批次另有未能读取的原件，不能核全控制计划"] if unavailable_plan else []
+    supply = None
+
+    def unique(entries: list[tuple[str, Place]], key: Callable[[str], str], label: str, document: str, cite: Callable[[str], str]) -> tuple[str, Place] | None:
+        located: dict[str, tuple[str, Place]] = {}
+        for value, where in entries:
+            if compact(value) not in PLACEHOLDERS and value.strip() not in HOLLOW:
+                located.setdefault(key(value), (value, where))
+        if len(located) != 1:
+            unsure.append(f"{document}表头未能读出唯一的{label}（读到：{'、'.join(value for value, _place in entries) or '无'}）")
+        for value, where in located.values():
+            try:
+                cite(where)
+            except GuardStop as exc:
+                if exc.decision != Decision.UNABLE:
+                    raise
+                unsure.append(f"{document}的{label}未能定位原件：{exc.message.rstrip('。')}")
             else:
-                failures.append(f"零件名称“{name}”与{at}“{title}”不一致")
+                if len(located) == 1:
+                    return value, where
+        return None
+
+    for plan in plans:
+        document = f"控制计划《{original_name(plan)}》"
+        path = Path(plan.file_url)
+        try:
+            if path.suffix.lower() == ".pdf" and scanned_pages(str(path)):
+                unsure.append(f"{document}为扫描件，检查程序未能读取其表头")
+                continue
+            with source.header_values(plan, fields={"number": CP_PART_NUMBER, "name": CP_PART_NAME}, boundary=CP_HEADING, excluded=CP_NOT_PART, labels=CP_LABEL_WORDS, document="控制计划") as (
+                header,
+                cite,
+            ):
+                identified = unique(header["number"], _identity, "零件号", document, cite)
+                if identified is not None and number is not None:
+                    theirs, where = identified
+                    if _identity(number) != _identity(theirs):
+                        supply = supply or SupplyNeed(kind="source_mismatch", document="控制计划", part_number=number, found_part_number=theirs)
+                        failures.append(f"客户零件号“{number}”与{where}零件号“{theirs}”不一致（比对源错配）")
+                named = unique(header["name"], compact, "零件名称", document, cite)
+                if named is None or name is None:
+                    continue
+                title, at = named
+                ours, other = compact(name), compact(title)
+                cjk = lambda text: re.sub(r"[^一-鿿]", "", text)  # noqa: E731
+                if ours == other or (cjk(ours) and cjk(ours) == cjk(other)):
+                    matched.append(f"零件名称“{name}”与{at}“{title}”一致")
+                elif cjk(ours) and cjk(other) and (cjk(ours) in cjk(other) or cjk(other) in cjk(ours)):
+                    unsure.append(f"零件名称“{name}”与{at}“{title}”字面不同、一方包含另一方，是否属简称扩展")
+                else:
+                    failures.append(f"零件名称“{name}”与{at}“{title}”不一致")
+        except GuardStop as exc:
+            if exc.decision == Decision.UNABLE:
+                unsure.append(f"{document}：{exc.message.rstrip('。')}")
+            elif exc.decision == Decision.ERR:
+                errors.append(f"{document}：{exc.message.rstrip('。')}")
+            else:
+                raise
+        except (OSError, RuntimeError, ValueError):
+            errors.append(f"{document}原件读取失败")
+
+    defect = "零件提交保证书与同批次控制计划表头不一致：" + "；".join(failures)
+    if errors:
+        detail = "；已证实：" + "；".join(failures) if failures else ""
+        return Verdict("ERR", "；".join(errors) + detail + "。", None)
     result = require(
         False if failures else None if unsure else True,
         passed=f"零件提交保证书客户零件号“{number}”与同批次控制计划零件号一致；" + "；".join(matched) + "。",
-        failed="零件提交保证书与同批次控制计划表头不一致：" + "；".join(failures) + "。",
-        unknown="零件号一致；" + "；".join(unsure) + "，需人工判断。",
+        failed=defect + ("。另未核实：" + "；".join(unsure) if unsure else "") + "。",
+        unknown="；".join(unsure) + "，需人工判断。",
     )
     return replace(result, supply=supply)

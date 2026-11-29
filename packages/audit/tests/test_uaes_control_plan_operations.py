@@ -161,3 +161,92 @@ def test_independent_header_history_and_drawing_failures_are_retained_together(t
     assert "没有可用的独立变更履历记录" in item.suggestions
     assert "未提交图纸独立文件" in item.suggestions
     assert item.supply is None  # Several independent failures cannot be represented as one missing file.
+
+
+def _submit_workbook(path, sheets):
+    book = Workbook()
+    book.remove(book.active)
+    for name, rows in sheets:
+        sheet = book.create_sheet(name)
+        for row in rows:
+            sheet.append(row)
+    book.save(path)
+    book.close()
+    return path
+
+
+def _same_round(**sources):
+    from audit.contracts import AuditInput, GroupContextInput
+
+    by_type = {kind: [AuditInput(audit_id=path.stem, file_url=str(path))] for kind, path in sources.items()}
+    return GroupContextInput(by_doc_type=by_type, by_audit_id={item.audit_id: item for files in by_type.values() for item in files})
+
+
+@pytest.mark.parametrize(("production_resource", "expected"), [(None, "NG"), ("车床", "UNABLE")])
+def test_unreadable_continuation_does_not_erase_two_failed_resource_alternatives(tmp_path, production_resource, expected):
+    from audit.checkers.uaes.U08.checker import clause_1
+
+    header = ("工序名称/操作描述", "设备/工装", "评价/测量技术")
+    plan = _submit_workbook(tmp_path / "plan.xlsx", [("生产控制计划", [header, ("机加工", production_resource, "量规")]), ("续页控制计划", [header])])
+    item = clause_1(plan)
+    assert item.status == expected
+    assert "续页控制计划" in item.suggestions
+    if expected == "NG":
+        assert "机加工" in item.suggestions and "无该类生产资源列" in item.suggestions
+        assert any(json.loads(source.locator).get("cell") == "B2" and source.excerpt == "" for source in item.evidence.sources)
+
+
+def test_technical_drawing_failure_keeps_error_and_includes_proved_independent_defects(tmp_path):
+    from audit.checkers.uaes.U08.checker import clause_6
+
+    plan = _submit_workbook(
+        tmp_path / "plan.xlsx",
+        [("生产控制计划", [("项目", "P-10"), ("零件号", "TX-42"), ("零件名称", "阀座"), ("工序名称/操作描述", "评价/测量技术"), ("机加工", "量规")])],
+    )
+    drawing = tmp_path / "drawing.xlsx"
+    drawing.write_bytes(b"partial upload")
+    item = clause_6(plan, _same_round(图纸=drawing))
+    assert item.status == "ERR"  # The incomplete technical check still prevents sign-off.
+    assert "图纸身份或日期核查未完成" in item.suggestions and "已核实不符合" in item.suggestions
+    assert "独立表头字段缺失" in item.suggestions and "没有可用的独立变更履历记录" in item.suggestions
+    assert item.supply is None and "未提交图纸" not in item.suggestions
+
+
+@pytest.mark.parametrize("fault", ["unreadable-section", "unreadable-identity"])
+@pytest.mark.parametrize("covered", [False, True])
+def test_cross_document_gaps_survive_unreadable_independent_peer(tmp_path, fault, covered):
+    from audit.checkers.uaes.U08.checker import clause_7, clause_8
+
+    part = ("零件号", "TX-42")
+    operation = "抛丸" if covered else "机加工"
+    header = ("工序名称/操作描述", "评价/测量技术", "产品特性", "规格/描述", "特殊特性")
+    row = (operation, "量规", "孔径", "30±0.1" if covered else "31±0.1", "SC")
+    plan = _submit_workbook(tmp_path / "plan.xlsx", [("生产控制计划", [part, header, row])])
+    pfd = _submit_workbook(tmp_path / "flow.xlsx", [("流程图", [part, ("过程描述", "产品特性", "特殊特性"), ("抛丸", "孔径 30±0.1", "SC")])])
+    fmea_rows = [part, ("说明", "未取得表格")] if fault == "unreadable-section" else [("说明", "无件号")]
+    fmea = _submit_workbook(tmp_path / "risk.xlsx", [("PFMEA", fmea_rows)])
+    pgqp1 = _submit_workbook(
+        tmp_path / "purchase.xlsx",
+        [
+            (
+                "PGQP1",
+                [
+                    part,
+                    ("Process/工艺", "Description/描述"),
+                    (operation, "记录"),
+                    ("3.Special requirements",),
+                    ("Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"),
+                    ("孔径", row[3], "量规"),
+                ],
+            )
+        ],
+    )
+    batch = _same_round(**{"过程流程图": pfd, "潜在过程失效模式及后果分析": fmea, "E12": pgqp1})
+    for check, expected_value in ((clause_7, "抛丸"), (clause_8, "孔径 30±0.1")):
+        item = check(plan, batch)
+        assert item.status == ("UNABLE" if covered else "NG"), item.suggestions
+        assert "PFMEA" in item.suggestions and "需人工复核" in item.suggestions
+        if not covered:
+            assert expected_value in item.suggestions
+            assert "未在控制计划工序名称/操作描述列出现" in item.suggestions or "配对不上" in item.suggestions
+            assert any(json.loads(source.locator).get("file_version_id") == "flow" and source.excerpt == expected_value for source in item.evidence.sources)

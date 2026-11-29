@@ -102,9 +102,23 @@ def exact(value: str) -> str:
     return " ".join(value.split())
 
 
-def grade_records(lines: list[tuple[str, dict | None]], witness) -> list[tuple[str, str]]:
-    records = []
+_Partial = tuple[str | None, str | None]
+
+
+def grade_records(lines: list[tuple[str, dict | None]], witness) -> tuple[list[tuple[str, str]], list[_Partial]]:
+    records: list[tuple[str, str]] = []
+    partial: list[_Partial] = []
     row: dict[str, str] = {}
+    explicit: set[str] = set()
+
+    def end_record() -> None:
+        # A single-role mismatch must be grounded in the label's own value, not
+        # in the unrelated line that the paired reader accepted as a candidate.
+        if len(row) == 1 and explicit:
+            partial.append((row.get("grade"), row.get("standard")))
+        row.clear()
+        explicit.clear()
+
     index = 0
     while index < len(lines):
         label_at = index
@@ -113,25 +127,29 @@ def grade_records(lines: list[tuple[str, dict | None]], witness) -> list[tuple[s
         label, *tail = re.split("[:：]", text, maxsplit=1)
         kind = field_kind(label)
         if not kind:
-            row.clear()
+            end_record()
             continue
         if kind in row:
-            row.clear()
+            end_record()
         value = tail[0].strip() if tail else ""
+        same_label = bool(value)
         if not value and index < len(lines) and not field_kind(re.split("[:：]", lines[index][0], maxsplit=1)[0]) and not lines[index][0].strip().startswith("<"):
             value = lines[index][0].strip()
             index += 1
         if index - 1 != label_at or not value:
             witness(kind + "_label", label, label_at)
         if not value:
-            row.clear()
+            end_record()
             continue
         row[kind] = exact(value)
+        if same_label:
+            explicit.add(kind)
         witness(kind, value, index - 1)
         if row.keys() >= {"grade", "standard"}:
             records.append((row["grade"], row["standard"]))
-            row.clear()
-    return list(dict.fromkeys(records))
+            end_record()
+    end_record()
+    return list(dict.fromkeys(records)), partial
 
 
 def drawing_title_material(item: AuditInput, reads: OriginalReads) -> list[str]:
@@ -153,6 +171,7 @@ def drawing_title_material(item: AuditInput, reads: OriginalReads) -> list[str]:
 class MaterialGrades:
     pairs: list[tuple[str, str]]
     combined: list[str]
+    partial: list[_Partial]
 
 
 def material_records(item: AuditInput, reads: OriginalReads, *, source: Literal["材料规范", "图纸", "ISIR材料报告"]) -> MaterialGrades | Verdict:
@@ -167,7 +186,7 @@ def material_records(item: AuditInput, reads: OriginalReads, *, source: Literal[
 
     try:
         lines = list(material_field_lines(str(path)))
-        pairs = grade_records(lines, witness)
+        pairs, partial = grade_records(lines, witness)
         combined = []
         if source != "材料规范" and not pairs:
             combined = labelled_material(lines, witness)
@@ -183,4 +202,4 @@ def material_records(item: AuditInput, reads: OriginalReads, *, source: Literal[
             combined = drawing_title_material(item, reads)
     except Exception as exc:
         return read_failure(exc)
-    return MaterialGrades(pairs, combined)
+    return MaterialGrades(pairs, combined, partial)

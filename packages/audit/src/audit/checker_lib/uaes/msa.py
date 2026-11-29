@@ -716,6 +716,8 @@ class MsaFacts(TableRead):
                 pair = next(((r, c, v) for r, c, v in cgks if (r, c) not in used and 0 <= r - row <= 5), None)
                 if pair is not None:
                     used.add(pair[:2])
+                    if pair[2] is None:
+                        self.cite(ws, *pair[:2])
                 where = self.named(Place.of(f"“{ws.title}”第{row}行", ws, row, column))
                 groups.append((cg, pair[2] if pair else None, where))
             for r, c, v in cgks:

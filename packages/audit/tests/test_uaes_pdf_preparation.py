@@ -66,3 +66,31 @@ def test_pages_repeating_one_header_row_continue_one_table_after_a_different_for
     cover, plan = NativeFacts(str(path), "v", lambda *args, **kwargs: None).data["tables"]
     assert {address: cell["source"]["page"] for address, cell in cover["cells"].items()} == dict.fromkeys(("A1", "A2", "B1", "B2"), 1)
     assert [(plan["cells"][f"A{row}"]["value"], plan["cells"][f"B{row}"]["value"], plan["cells"][f"B{row}"]["source"]["page"]) for row in (2, 3)] == [("工序1", "设备1", 2), ("工序2", "设备2", 3)]
+
+
+def test_unresolved_graphic_control_cell_does_not_hide_plain_row_without_spc(tmp_path):
+    from audit.checkers.uaes.U08.checker import clause_5
+
+    path = tmp_path / "control-plan.pdf"
+    with fitz.open() as document:
+        page = document.new_page(width=920, height=250)
+        header = ("工序名称/操作描述", "评价/测量技术", "产品特性", "特殊特性", "规格/描述", "频率", "控制方法")
+        rows = (header, ("车削", "量规", "孔径", "SC", "30±0.1", "首件", "卡尺检查"), ("钻孔", "量规", "孔径", "SC", "31±0.1", "首件", ""))
+        for top in (20, 60, 100, 140, 180):
+            page.draw_line((20, top), (895, top))
+        for left in (20, 895):
+            page.draw_line((left, 20), (left, 180))
+        for left in range(145, 895, 125):
+            page.draw_line((left, 60), (left, 180))
+        page.insert_text((40, 45), "Control Plan", fontname="china-s")
+        for row, values in enumerate(rows):
+            for column, value in enumerate(values):
+                if value:
+                    page.insert_text((28 + 125 * column, 85 + 40 * row), value, fontname="china-s")
+        page.draw_circle((830, 163), 8)
+        document.save(path)
+
+    item = clause_5(Original("cp-proof", path))
+    assert item.status == "NG"
+    assert "其中1行" in item.suggestions and "另有待核实项" in item.suggestions
+    assert any(source.excerpt == "卡尺检查" and '"file_version_id":"cp-proof"' in source.locator for source in item.evidence.sources)

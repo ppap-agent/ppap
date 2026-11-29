@@ -10,7 +10,7 @@ from audit.checker_lib.uaes.resources import combine
 from audit.checker_lib.uaes.resources.engineering_approval import COVER, DEVIATIONS, FORMATS, PDF_SPECS, ROLE_NAMES
 from audit.clauses import Verdict, clause, ng, ok, unable
 from audit.contracts import SupplyNeed
-from audit.engine.rule_engine import GuardStop
+from audit.engine.rule_engine import Decision, GuardStop
 from audit.tools.batch import version_of
 from audit.tools.compare import all_of, any_of
 from audit.tools.rules import require
@@ -65,50 +65,63 @@ def clause_1(report: ApprovalReport) -> Verdict:
     ctx = report.tables.scope
     today = date.today()
     failures: list[str] = []
+    open_points: list[str] = []
     promised = deadlines(remarks)
     deadline: date | None = None
-    if any(item is None for item in promised):
-        return unable(f"{route}封面备注“{remarks}”中的承诺期限未能读为日期，需人工复核。", None)
-    if promised:
-        deadline = max(item for item in promised if item is not None)
+    if any(day is None for day in promised):
+        open_points.append(f"封面备注“{remarks}”中的承诺期限未能读为日期，需人工复核")
+    elif promised:
+        deadline = max(day for day in promised if day is not None)
         if deadline <= today:
             failures.append(f"封面整改承诺的最晚期限{deadline}不晚于当前日期{today}")
     elif re.search(r"\d{1,4}\s*[-/.年月]\s*\d{1,2}", remarks):
-        return unable(f"{route}封面备注“{remarks}”中写有日期，但未能读出整改承诺的最晚期限（…前完成／截止…；预计整改时间不算），需人工复核。", None)
+        open_points.append(f"封面备注“{remarks}”中写有日期，但未能读出整改承诺的最晚期限（…前完成／截止…；预计整改时间不算），需人工复核")
     else:
         failures.append("封面没有整改承诺的最晚期限")
+
+    def conclude(*, supply: SupplyNeed | None = None) -> Verdict:
+        if failures:
+            unresolved = "另：" + "；".join(open_points) + "。" if open_points else ""
+            return ng(route + "；".join(failures) + "。" + unresolved, None, supply=supply)
+        return unable(route + "；".join(open_points) + "。", None)
+
     try:
         part, name = report.identity(ctx, sheet)
     except GuardStop as stop:
-        if failures:
-            return ng(route + "；".join([*failures, stop.message]) + "。", None)
-        raise
+        if stop.status != Decision.UNABLE or not (failures or open_points):
+            raise
+        open_points.append(stop.message.rstrip("。"))
+        return conclude()
     if not part or not name:
-        reason = "封面零件号或零件名称未填，不能确定比对件。"
-        if failures:
-            return ng(route + "；".join([*failures, reason]) + "。", None)
-        return unable(reason, None)
-    lists, open_points = report.deviation_lists(ctx, part, name)
-    if not lists and not open_points:
+        reason = "封面零件号或零件名称未填，不能确定比对件"
+        if not failures and not open_points:
+            return unable(reason + "。", None)
+        open_points.append(reason)
+        return conclude()
+
+    lists, list_issues = report.deviation_lists(ctx, part, name)
+    if not lists and not list_issues:
         need = SupplyNeed(kind="missing", document="偏差认可汇总清单", part_number=part or None)
         failures.append(f"文件内及同批次没有零件号“{part}”、零件名称“{name}”的偏差认可汇总清单")
-        return ng(route + "；".join(failures) + "。", None, supply=need)
+        return conclude(supply=need)
     if len(lists) > 1:
-        open_points.append(f"文件内及同批次有{len(lists)}份同零件的偏差认可汇总清单，尚不能确定按哪一份核对")
-    if open_points:
-        # The list's own conditions cannot be decided; a failure already found on the cover still decides.
-        pending = "；".join(open_points) + "，清单相关各项（清单是否存在、临时偏差有效期、两处期限一致性）未核对，需人工复核"
-        if failures:
-            return ng(route + "；".join(failures) + "。另：" + pending + "。", None)
-        return unable(route + pending + "。", None)
+        list_issues.append(f"文件内及同批次有{len(lists)}份同零件的偏差认可汇总清单，尚不能确定按哪一份核对")
+    if list_issues:
+        # A candidate list's dates are not part evidence until its applicability is resolved.
+        open_points.append("；".join(list_issues) + "，清单相关各项（清单是否存在、临时偏差有效期、两处期限一致性）未核对，需人工复核")
+        return conclude()
     item, selected = lists[0]
     try:
         with ctx.reading(report.load_list(item), version_of(item)) if item is not None else nullcontext(ctx):
-            listed = report.list_deadlines(selected)
+            listed, unread_dates = report.list_deadlines(selected)
     except GuardStop as stop:
-        if failures:
-            return ng(route + "；".join([*failures, stop.message]) + "。", None)
-        raise
+        if stop.status != Decision.UNABLE or not (failures or open_points):
+            raise
+        open_points.append(stop.message.rstrip("。"))
+        return conclude()
+    if unread_dates:
+        rows = "、".join(map(str, unread_dates))
+        open_points.append(f"偏差认可汇总清单第{rows}行“临时偏差至”后的日期未能读取，需人工复核")
     valid = [day for day, _item in listed]
     expired: dict[date, list[str]] = {}
     for day, entry in listed:
@@ -117,12 +130,12 @@ def clause_1(report: ApprovalReport) -> Verdict:
     for day, entries in sorted(expired.items()):
         if entries:
             failures.append(f"清单{'、'.join(entries)}临时偏差至{day}，有效期不晚于当前日期{today}")
-    if deadline is not None:
+    if deadline is not None and not unread_dates:
         if not valid:
             if not failures:
-                return unable(f"{route}清单备注中没有“临时偏差至<日期>”，封面期限{deadline}没有可比的清单期限，需人工复核。", None)
+                open_points.append(f"清单备注中没有“临时偏差至<日期>”，封面期限{deadline}没有可比的清单期限，需人工复核")
         elif deadline != max(valid):
             failures.append(f"封面期限{deadline}与清单期限（{'、'.join(str(day) for day in sorted(set(valid)))}，最晚{max(valid)}）不一致")
-    if failures:
-        return ng(route + "；".join(failures) + "。", None)
+    if failures or open_points:
+        return conclude()
     return ok(route + f"同零件的偏差认可汇总清单四个字段齐全；封面整改承诺最晚期限{deadline}晚于当前日期，与清单最晚有效期一致；清单临时偏差有效期均晚于当前日期。", None)

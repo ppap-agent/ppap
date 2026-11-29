@@ -95,3 +95,36 @@ def test_trace_both_directions_with_an_unseen_material(tmp_path):
     workbook(path, "工艺", [["工序名称"], ["核心原材料入库：C912Q"], ["核心原材料入库：C912Q1"]])
     unresolved = clause_4(target, reference(path, "过程流程图"))
     assert unresolved.status == "UNABLE" and "C912Q1" in unresolved.suggestions
+
+
+def test_confirmed_blank_signature_survives_unlocated_required_role(tmp_path):
+    from audit.checkers.uaes.U04.checker import clause_2
+
+    path = workbook(
+        tmp_path / "材料及分供方清单.xlsx",
+        "装配件 材料及分供方清单",
+        [["供应商负责工程师签字", "王工程师"], ["UAES SQD/SQE工程师签字", None]],
+    )
+    item = clause_2(path)
+    assert item.status == "NG" and "UAES SQD/SQE工程师未签字" in item.suggestions
+    assert "UAES NE工程师" in item.suggestions
+    assert "A2" in _cited(item)
+
+
+def test_unlocated_required_role_stays_unknown_when_other_signatures_present(tmp_path, monkeypatch):
+    from audit.checkers.uaes.U04.checker import clause_2
+
+    path = workbook(
+        tmp_path / "材料及分供方清单.xlsx",
+        "装配件 材料及分供方清单",
+        [["供应商负责工程师签字", "王工程师"], ["UAES SQD/SQE工程师签字", "李工程师"]],
+    )
+
+    def visual(item, fields, witness, **kwargs):
+        witness({"kind": "xlsx_cell", "sheet": "装配件 材料及分供方清单", "cell": "B2"}, "签署", visual=True)
+        return dict.fromkeys(fields, True)
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
+    item = clause_2(path)
+    assert item.status == "UNABLE" and "UAES NE工程师" in item.suggestions
+    assert "未签字" not in item.suggestions

@@ -192,8 +192,10 @@ def clause_2(inspection: InspectionReports) -> Verdict:
     inspection.readable()
     reports, missing = inspection.by_titles(tuple(REPORTS))
     violations = ["文件缺少" + "、".join(missing)] if missing else []
-    unknown, reminders, checked = [], [], 0
+    unknown, reminders, evaluation_gaps, checked = [], [], [], 0
     for report in reports:
+        if report.evaluation_gap:
+            evaluation_gaps.append(report.evaluation_gap)
         rows = inspection.requirement_rows(report)
         if not rows:
             mark = inspection.header_mark(report, EXEMPT_MARKS) if report.title in EXEMPT_REPORTS else None
@@ -206,31 +208,35 @@ def clause_2(inspection: InspectionReports) -> Verdict:
         for row in rows:
             checked += 1
             where = f"“{report.sheet.title}”第{row.row_index}行"
-            chosen, rejected = inspection.evaluation_marks(report, row.row_index)
-            if rejected is None:
-                verdict = True if chosen in OK_VALUES else False if chosen in REJECT_VALUES else None
-            elif rejected in REJECT_VALUES or rejected in CHECKMARKS:
-                verdict = False
-            elif rejected:
-                verdict = None
-            else:
-                verdict = True if chosen in OK_VALUES or chosen in CHECKMARKS else None
+            verdict = None
+            if not report.evaluation_gap:
+                chosen, rejected = inspection.evaluation_marks(report, row.row_index)
+                if rejected is None:
+                    verdict = True if chosen in OK_VALUES else False if chosen in REJECT_VALUES else None
+                elif rejected in REJECT_VALUES or rejected in CHECKMARKS:
+                    verdict = False
+                elif rejected:
+                    verdict = None
+                else:
+                    verdict = True if chosen in OK_VALUES or chosen in CHECKMARKS else None
             requirement = row.value(f"{report.title}要求")
             over, open_, values = compare_measurements(inspection, report, row, requirement)
             if over:
                 violations.append(Place.of(f"{where}要求“{requirement}”实测值{'、'.join(value for value, _column in over)}超出要求范围", report.sheet, row.row_index, over[0][1]))
             if verdict is False:
                 violations.append(Place.of(f"{where}结果不是OK", report.sheet, row.row_index, report.nok_column or report.ok_column or 1))
-            elif verdict is None:
+            elif verdict is None and not report.evaluation_gap:
                 unknown.append(Place.of(f"{where}结果栏没有可确认的OK", report.sheet, row.row_index, report.ok_column or 1))
             unknown += open_
             if limits(requirement) is not None and not values and not over and not open_:
                 unknown.append(Place.of(f"{where}要求“{requirement}”没有供应商实测值", report.sheet, row.row_index, report.band[0]))
     reminder = ("；" + "；".join(reminders)) if reminders else ""
     if violations:
-        return ng("；".join(map(inspection.tables.named, violations[:10])) + ("等" if len(violations) > 10 else "") + reminder + "。", None)
-    if unknown:
-        return unable("检查程序未能确认：" + "；".join(map(inspection.tables.named, unknown[:8])) + ("等" if len(unknown) > 8 else "") + reminder + "，需人工复核。", None)
+        pending = "；" + "；".join(evaluation_gaps) + "，需人工复核" if evaluation_gaps else ""
+        return ng("；".join(map(inspection.tables.named, violations[:10])) + ("等" if len(violations) > 10 else "") + pending + reminder + "。", None)
+    unresolved = [*evaluation_gaps, *unknown]
+    if unresolved:
+        return unable("检查程序未能确认：" + "；".join(map(inspection.tables.named, unresolved[:8])) + ("等" if len(unresolved) > 8 else "") + reminder + "，需人工复核。", None)
     return ok(f"四份报告共{checked}项要求的实测值均在要求范围内且结果为OK{reminder}。", None)
 
 
