@@ -6,7 +6,8 @@ from functools import partial
 from pathlib import Path
 
 from audit.checker_lib.uaes.evidence import OriginalReads, add_sources
-from audit.checker_lib.uaes.lab_qualification import FIELDS, HOLDER, ISSUE_DATE, ISSUER, LAB_REPORT_NAMES, MARKS, read_deadline
+from audit.checker_lib.uaes.lab_qualification import read_deadline
+from audit.checker_lib.uaes.resources.lab_certificate import FIELDS, FORMATS, HOLDER, ISSUE_DATE, ISSUER, LAB_DEADLINE, LAB_REPORT_NAMES, LABEL_BOUNDS, MARKS, PDF_LAYOUT
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import UnreadableOriginal, Verdict, clause, ng, ok, unable
 from audit.contracts import GroupContextInput
@@ -18,9 +19,9 @@ from audit.tools.visual import Presence, is_present
 from documents.original import Original
 
 
-@clause("LAB:1", title="实验室资质证书截止日期、认可标识与发证印章", formats=frozenset({".xlsx", ".xlsm", ".xls", ".pdf", ".docx"}))
+@clause("LAB:1", title="实验室资质证书截止日期、认可标识与发证印章", formats=FORMATS)
 def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
-    certificate = read_deadline(doc)
+    certificate = read_deadline(doc, aliases=LAB_DEADLINE, layout=PDF_LAYOUT, bounds=LABEL_BOUNDS)
     deadline = certificate.deadline
     if deadline is None:
         if certificate.absent:

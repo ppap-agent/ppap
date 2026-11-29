@@ -124,3 +124,40 @@ def test_sampling_compares_minimum_quantity_and_maximum_interval_between_origina
     assert item.status == status, item.suggestions
     locations = {(doc["file_version_id"], doc["cell"]) for ref in item.evidence.sources if (doc := json.loads(ref.locator)).get("kind") == "xlsx_cell"}
     assert {("other", "D3"), (cp.name, "E3")} <= locations
+
+
+def test_two_columns_for_one_role_are_not_resolved_by_first_matching_heading(tmp_path):
+    from audit.checkers.uaes.U08.checker import clause_1
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "控制计划"
+    sheet.append(("工序名称/操作描述", "设备/工装", "机器、装置、夹具、工装", "评价/测量技术"))
+    sheet.append(("压接", "压机", "", "目视"))
+    source = tmp_path / "不同的供应商布局.xlsx"
+    book.save(source)
+    book.close()
+
+    item = clause_1(source)
+    assert item.status == "UNABLE"
+    assert "未能唯一定位该类生产资源列" in item.suggestions
+
+
+def test_independent_header_history_and_drawing_failures_are_retained_together(tmp_path):
+    from audit.checkers.uaes.U08.checker import clause_6
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "控制计划"
+    for row in [("零件号", "TX-42"), ("创建日期", "2026-05-22"), ("工序名称/操作描述", "评价/测量技术"), ("铆接", "量规")]:
+        sheet.append(row)
+    source = tmp_path / "新的控制计划.xlsx"
+    book.save(source)
+    book.close()
+
+    item = clause_6(source)
+    assert item.status == "NG"
+    assert "独立表头字段缺失" in item.suggestions
+    assert "没有可用的独立变更履历记录" in item.suggestions
+    assert "未提交图纸独立文件" in item.suggestions
+    assert item.supply is None  # Several independent failures cannot be represented as one missing file.

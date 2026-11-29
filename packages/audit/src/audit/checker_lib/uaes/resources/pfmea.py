@@ -58,3 +58,12 @@ PDF_SPECS = (STITCHED, PER_PAGE)
 # Words that open the area after the failure items: a revision history ("改版理由和内容 Revision
 # reason", "Revision Explaination 修改说明"), the symbol legend, or the signature row.
 FOOTER_MARKERS = ("改版理由", "revision reason", "修改说明", "内部过程特性符号", "prepared 编制", "approved 批准")
+
+
+# Specific labels first: "改版理由和内容 Revision reason" is the revision description, not the version field.
+REVISION_FIELDS = {
+    "内容": ("修改说明", "修改内容", "变更内容", "更改内容", "改版理由", "修订说明", "revisionexplain", "revisionreason", "修改记录", "变更说明"),
+    "修改人": ("修改人", "修订人", "变更人", "revisedby", "更改人", "作成", "madeby"),
+    "日期": ("日期", "date"),
+    "版本": ("版本号", "版本", "版次", "rev.no", "revno", "rev.", "ver"),
+}

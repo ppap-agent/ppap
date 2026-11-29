@@ -14,7 +14,7 @@
 
 读取时，先用原生结构和明确、可解释的业务知识；只有这些不足以核实条款所需事实时，才用模型补读。只发送必要的原文，重复内容去重，按文件和条款合批，不逐行调用。新增模型读取要有不随明细行数增长的调用上限；后一步确实依赖前一步发现时，才拆成有上限的多步。超出读取范围要说明尚未核实，不得用模型猜测原件缺项或改写已核实的事实。
 
-## UAES：用通用操作组合条款
+## UAES：资源声明、Fluent 取证、规则组合
 
 在 `checkers/uaes/<叶子>/checker.py` 按条款号找 `@clause`。这一层用普通 Python 表达条文：从哪个范围取哪个字段、比较什么、什么条件适用、读不到时怎么处理。用 `ok`、`ng`、`unable` 或 `na` 返回判定、理由和原件依据。叶子只保留 `checker.py` 和 `rules.json`；编号只在 `@clause` 登记，条文仍在 `rules.json`，不另做方法映射。
 
@@ -28,24 +28,29 @@ result = clause_1(Path("样品照片.jpg"))
 print(result.status, result.suggestions, result.evidence)
 ```
 
-复用的是**操作**，不是某条规则。定位、读取、目视、同批、比对的公共函数见[检查工具索引](src/audit/tools/README.md)。例如，从文件类型登记表取得控制计划标题，再把标题作为参数交给 `source_title_location`，不为某一条款另写标题匹配器。字段别名、允许值、阈值、所需签署角色等可以因客户或条款而异，由调用方明确传入；共享操作不按客户名、文件类型或条款号选择业务结论。
+改一条规则只从条款入口开始读；按需要再查它引用的资源和操作。
 
-- 先找现有的定位、读取、比较和集合操作。规则专用的整段判定留在条款里，不包装成一个按业务事项命名的库函数。不要为了复用引入执行语言、平行注册表或只负责转发的层。
-- 文档各载体可以有各自的读取方式；找到事实之后，用同一段条款条件判定。读取器交回事实、原件位置和未读范围，不决定这些事实是否符合条文。
-- 同一条款有独立要求时，分别取证，保留每项已证实的不符合。证据不足与明确缺失不能混用。一次审核可以复用同一原件的读取结果，不共享另一条款的结论或依据计数。
+1. **资源 DSL：原件上要找什么。** 用 [UAES 资源声明](src/audit/checker_lib/uaes/resources/) 中的 `SheetModel`、`SectionModel`、`ColumnModel` 表达表、区、字段角色和定位别名。签字、印章、勾选等也可以声明要观察的角色和位置，不把 Word 或 PDF 的文档字段硬塞进表格。资源不存阈值、适用条件或“条款号 → 方法名”。
+2. **Fluent API：如何取证。** 复用已有的 [Table → Sheet → Section → Row](src/audit/engine/rule_engine/fluent.py)；非表格原件用[检查工具](src/audit/tools/README.md)做定位和观察。读取链返回原件值和位置。所有可能值都要比对的规则，不用默认取第一个字段的访问方式证明唯一；不要让缺失、冲突和未读变成同一个值。
+3. **规则 DSL：什么算满足。** `all_of`、`any_of`、逐项条件以及 `require`、`rule_all` 放在条款入口。比较对象、适用范围、阈值和例外都是条款参数。无需新语法，也不要把整段规则藏进命名包装函数。特殊事实确实需要独有的读取时，只在读取层实现它，不替上层下结论。
 
-例如，「一组签字都存在，且至少有一种认可标识可见」可以用同一组操作描述，不必造一个专用函数：
+例如，在同一条款里先分别观察签字和印章，再组合替代条件：
 
 ```python
 from audit.tools.compare import all_of, any_of
-from audit.tools.visual import is_present
+from audit.tools.rules import require
 
-signed = all_of(is_present(state, unreadable=None) for state in signature_states)
-recognized = any_of(is_present(state, unreadable=False) for state in accepted_mark_states)
-condition = all_of((signed, recognized))
+signed = all_of((supplier_signature, customer_signature))
+sealed = any_of((controlled_stamp, contract_seal))
+decision = require(
+    all_of((signed, sealed)),
+    passed="双方签字齐全，且有一种认可的印章。",
+    failed="原件证实签字或印章要求未满足。",
+    unknown="签字或印章尚未核实。",
+)
 ```
 
-上面只组合观察值，最终还要在条款里给出依据和理由。`unreadable=None` 与 `unreadable=False` 是两种明确写出的条文口径；尚未读取一律是未知。空输入不证明满足。不要把未知用 Python 的 `bool()` 变成不符合，也不要用 `any_of` 替代本应逐项核实的要求。
+三个值分别表示证实满足、证实不满足、尚不能判定。对独立要求分别写条件并用 `rule_all` 聚合，保留每个已证实的不符合，不让其他未知或技术错误把它抹掉。条款最后附上原件依据和范围。不能靠空集合、同批另一个不匹配的件号或从另一份文件借来的单位得出通过。
 
 ## 使用工厂入口的叶子
 
@@ -104,7 +109,7 @@ RESOURCE = {
 - 写成普通的模块和类：不用 `type(...)` 现场造类，不用 `globals().update` 注入名字，需要什么就 import 什么。
 - 共享库只留已安装叶子正在用的实现。规则换了就在这个类里直接改：被替换的方法连同只测它们的测试一起删除，不留旧版本的类供旧叶子或旧真值使用；旧版本看 Git 历史。
 - 模块名、类名、方法名和注释里不写版本号或修订号（`v1`、`R4`、`Revision4`、`_r4` 之类）。名字说的是文件类型和它检查什么，不是它属于哪一版。
-- 几个文件类型共用的代码放进本公司目录下的一个模块（如 `uaes/reader.py`、`uaes/records.py`），不在每个模块里各抄一份。别的模块需要的名字直接 import，不经由“模块对象.名字”或类属性转手读取。
+- 几个文件类型共用的代码放进本公司目录下的一个模块，不在每个模块里各抄一份。别的模块需要的名字直接 import，不经由“模块对象.名字”或类属性转手读取。
 - 判「通过」之前，每做一次真正的比较就调用一次 `ctx.record_execution()`（规则上下文记下证据单元格、完成一段扫描或一次检索时会自动计数，只在 Python 里比较的要自己登记）。线上审核会把零核对的「通过」改判为技术错误（`agent.mapping.unproven_pass`）。
 - 读图、转写等模型请求一个一个发，不用线程池并发。线上执行环境的模型网关一次只处理一个请求，排队时间也算进单个请求的时限，并发发出的请求会在队尾超时。
 

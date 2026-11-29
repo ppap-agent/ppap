@@ -119,3 +119,36 @@ def test_native_study_cites_measured_index_not_only_the_directory(tmp_path):
     result = directory_and_record_coverage(location, audit_batch(E12=plan))
     assert result.status == "PASS"
     assert any(json.loads(s.locator).get("sheet") == "独立页" and s.excerpt == "1.67" for s in result.evidence.sources)
+
+
+def test_drawing_full_roles_can_be_printed_on_a_renamed_sheet(tmp_path):
+    path = source(tmp_path / "sample.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]], "不同页签名": report()})
+    drawing = source(
+        tmp_path / "source.xlsx",
+        {"改名页": [["图纸全部特殊特性"], ["零件号", "AB-9"], ["特性名称", "类型", "尺寸规格"], ["阀芯外径", "定量", "11+0.1/-0.1"]]},
+    )
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == "PASS"
+    cited = [(json.loads(s.locator), s.excerpt) for s in result.evidence.sources]
+    assert any(loc.get("sheet") == "改名页" and loc.get("cell") == "C4" and extract == "11+0.1/-0.1" for loc, extract in cited)
+    assert any(loc.get("sheet") == "不同页签名" and loc.get("cell") == "B2" and extract == "⌀11±0.1" for loc, extract in cited)
+
+
+@pytest.mark.parametrize("conflict", ["role", "another-study", "duplicate-drawing-feature"])
+def test_study_pairing_does_not_choose_one_passing_candidate(tmp_path, conflict):
+    contents = [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]]
+    first = report()
+    tables = {"目录": contents, "对应报告": first}
+    if conflict == "role":
+        # A differing real part number is never admitted by a common suffix,
+        # and a separate drawing-number field cannot stand in for the part ID.
+        first.extend([["零件号", "XY-9"], ["图号", "AB-9"]])
+    elif conflict == "another-study":
+        tables["其他同名报告"] = report(nominal="11±0.2")
+    path = source(tmp_path / "report.xlsx", tables)
+    features = [["零件号", "AB-9"], ["特性名称", "类型", "尺寸规格"], ["阀芯外径", "定量", "11±0.1"]]
+    if conflict == "duplicate-drawing-feature":
+        features.append(["阀芯外径", "定量", "11±0.2"])
+    drawing = source(tmp_path / "drawing.xlsx", {"图纸全部特殊特性": features})
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == "UNABLE"

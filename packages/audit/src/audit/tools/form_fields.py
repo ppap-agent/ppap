@@ -1,6 +1,6 @@
 """Operations on one transcribed form field. No document names, customer rules or verdicts."""
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
@@ -55,3 +55,20 @@ def selected(raw: Mapping[str, Any], label: str, *, exactly_one: bool = False) -
     if exactly_one and len(checked) != 1:
         return FieldRead(False, checked, f"{label}{'未勾选' if not checked else '勾选了多项'}", excerpt)
     return FieldRead(True, checked, excerpt=excerpt)
+
+
+class FormFields:
+    """Bind field predicates to a single transcription and its original witness."""
+
+    def __init__(self, raw: Mapping[str, Mapping[str, Any]], witness: Callable[[str, str], None]) -> None:
+        self.raw, self._witness = raw, witness
+        self.failed: list[str] = []
+        self.unknown: list[str] = []
+
+    def require(self, name: str, label: str, test: Callable[..., FieldRead[T]], **parameters: Any) -> T | None:
+        outcome = test(self.raw.get(name) or {}, label, **parameters)
+        if outcome.excerpt is not None:
+            self._witness(name, outcome.excerpt)
+        if outcome.satisfied is not True:
+            (self.failed if outcome.satisfied is False else self.unknown).append(outcome.reason)
+        return outcome.value

@@ -9,6 +9,15 @@ from documents.model_access import ModelUnavailable
 from documents.original import Original
 
 from audit.checker_lib.uaes.evidence import OriginalReads
+from audit.checker_lib.uaes.resources.order_spec import (
+    IMPRINT_ROLES,
+    OBJECT_KINDS,
+    OFFICE_FIELDS,
+    PAGE_INVENTORY_PROMPT,
+    PAGE_INVENTORY_SCHEMA,
+    SIGNATURE_ROLES,
+    SIGNER_LABELS,
+)
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clause_scope import ClauseScope
 from audit.clauses import ClauseReadError, UnreadableOriginal, Verdict
@@ -16,44 +25,6 @@ from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import GuardStop
 from audit.tools.compare import all_of, any_of
 from audit.tools.visual import VisualFactsUnavailable, is_present, transcribe
-
-# Facts, not a verdict: per-page coverage and located objects. A revision table has different signers.
-_SIDE = {"supplier_slot": ("供方", "供应商", "supplier"), "customer_slot": ("需方", "采购方", "顾客", "客户", "customer", "purchaser", "uaes", "联合汽车电子")}
-
-
-_KINDS = [*_SIDE, "controlled_stamp", "contract_seal", "unreadable_stamp"]
-
-
-_BOX = {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}
-
-
-_OBJECT = {
-    "type": "object",
-    "properties": {"kind": {"type": "string", "enum": _KINDS}, "label": {"type": "string"}, "state": {"type": "string", "enum": ["signed", "blank", "visible", "unknown"]}, "bbox": _BOX},
-    "required": ["kind", "label", "state", "bbox"],
-    "additionalProperties": False,
-}
-
-
-_PAGE = {
-    "type": "object",
-    "properties": {"page": {"type": "integer"}, "slots_complete": {"type": "boolean"}, "seals_complete": {"type": "boolean"}, "objects": {"type": "array", "items": _OBJECT}},
-    "required": ["page", "slots_complete", "seals_complete", "objects"],
-    "additionalProperties": False,
-}
-
-
-_SCHEMA = {"type": "object", "properties": {"pages": {"type": "array", "items": _PAGE}}, "required": ["pages"], "additionalProperties": False}
-
-
-_PROMPT = (
-    "逐张观察这些订货规范原页，转写原页已有的签署栏与印迹，不判定合规。图像顺序对应原页号：{pages}。分别汇报每页是否已看清所有责任签署栏和印迹。"
-    "签署栏只列有明确供方或需方标识的负责人签字栏，每栏独立列出，抄录当地角色栏题和在该栏能看到的实际签名(signed)、确实空白(blank)或看不清(unknown)。"
-    "内部修订记录的编制、校对、审核、标准化、批准（包括横杠、空白行）不是供需双方责任签字栏；遇有分区不清的栏，不推测归属，slots_complete=false。"
-    "只列真实印迹：controlled_stamp 抄印内受控标识；contract_seal 须能同时抄出本地供方签署栏标题和同栏合同章文字；"
-    "确认存在疑似印迹但章内不可辨才列 unreadable_stamp。水印、印刷商标、空白盖章处、未定位或读取失败不是疑似印章。每项给包括标识和填写处的紧框，"
-    "bbox=[x0,y0,x1,y1]相对本页0到1。某类区域太小/太糊或没查完，该类 complete=false，不能填空数组冒充未设。"
-)
 
 
 def label_text(label: str) -> str:
@@ -101,7 +72,7 @@ def revision_rows(page, spans):
         if not table.rows:
             continue
         header = [contents(c) for c in table.rows[0].cells]
-        if any(any(side in label_text(v) for group in _SIDE.values() for side in group) for col in header for v in col):
+        if any(any(side in label_text(v) for group in SIGNER_LABELS.values() for side in group) for col in header for v in col):
             continue
         index = {name: i for i, labels in enumerate(header) for name in names if name in labels}
         if not {"修订", "编制", "校对"}.issubset(index):
@@ -116,16 +87,6 @@ def revision_rows(page, spans):
 
 def pages_text(numbers) -> str:
     return "第" + "、".join(map(str, sorted(numbers))) + "页"
-
-
-_OFFICE_FIELDS = {
-    "controlled": "文件上有实际盖的受控章。",
-    "contract": "供方签署栏上盖有合同章。",
-    "unreadable_imprint": "确实存在疑似印迹图形而印内标识不可辨。没有定位到印迹不算。",
-    "blank": "明确的供方或需方责任签署栏已设但实际空白未签；内部修订会签栏不算。",
-    "supplier": "明确的供方负责人签署栏有实际签字（不是内部修订会签人）。",
-    "customer": "明确的需方负责人签署栏有实际签字（不是内部修订会签人）。",
-}
 
 
 @dataclass(frozen=True)
@@ -146,12 +107,12 @@ def _unavailable(exc: Exception) -> bool:
 
 
 def _office_signatures(item: AuditInput) -> tuple[MarkInventory | Verdict, tuple[EvidenceSource, ...]]:
-    reading, error = read_visual_fields(item, _OFFICE_FIELDS, native=False, existential_fields=tuple(_OFFICE_FIELDS))
+    reading, error = read_visual_fields(item, OFFICE_FIELDS, native=False, existential_fields=tuple(OFFICE_FIELDS))
     if error:
         return error, reading.sources
-    marks = {name: is_present(reading.state(name), unreadable=None) for name in ("controlled", "contract", "supplier", "customer")}
-    seal = any_of(marks[name] for name in ("controlled", "contract"))
-    signed = all_of(marks[name] for name in ("supplier", "customer"))
+    marks = {name: is_present(reading.state(name), unreadable=None) for name in (*IMPRINT_ROLES, *SIGNATURE_ROLES)}
+    seal = any_of(marks[name] for name in IMPRINT_ROLES)
+    signed = all_of(marks[name] for name in SIGNATURE_ROLES)
     covered = reading.state("blank") == "absent"
     return MarkInventory(
         marks,
@@ -216,7 +177,7 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                 continue
             legal.append(n)
             internal[n], revisions = revision_rows(page, spans)
-            native_roles[n] = [(v, fitz.Rect(b)) for v, b in spans if any(t in label_text(v) for group in _SIDE.values() for t in group)]
+            native_roles[n] = [(v, fitz.Rect(b)) for v, b in spans if any(t in label_text(v) for group in SIGNER_LABELS.values() for t in group)]
             for bbox, text in revisions:
                 witness({"kind": "pdf_region", "page": n, "bbox": list(bbox), "fact": "内部修订记录"}, text)
                 notes.append(f"第{n}页内部修订记录（{text}）")
@@ -236,7 +197,7 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                 scale = min(2.2, 1900 / max(p.rect.width, p.rect.height))
                 images.append(p.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False).tobytes("png"))
             try:
-                response = transcribe(images, _PROMPT.format(pages="、".join(map(str, numbers))), _SCHEMA, name="order_fields")
+                response = transcribe(images, PAGE_INVENTORY_PROMPT.format(pages="、".join(map(str, numbers))), PAGE_INVENTORY_SCHEMA, name="order_fields")
             except Exception as exc:
                 failures.append(exc)
                 # A failed grant or service is not expected to recover within this clause: the rest stays unread.
@@ -253,23 +214,23 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                 doubt = [False, False]
                 verified = []
                 for obj in row["objects"]:
-                    if not isinstance(obj, dict) or obj.get("kind") not in _KINDS:
+                    if not isinstance(obj, dict) or obj.get("kind") not in OBJECT_KINDS:
                         doubt = [True, True]
                         continue
                     kind, state = obj["kind"], obj.get("state")
-                    if kind not in _SIDE and state == "signed":
+                    if kind not in SIGNER_LABELS and state == "signed":
                         state = "visible"  # An imprint reported as applied is one seen there; its crop still confirms it.
                     box = located(page, obj.get("bbox"))
                     raw = obj.get("label")
                     label = label_text(raw) if isinstance(raw, str) else ""
-                    domain = int(kind not in _SIDE)
+                    domain = int(kind not in SIGNER_LABELS)
                     if box is None:
                         doubt[domain] = True
                         continue
-                    if kind in _SIDE:
+                    if kind in SIGNER_LABELS:
                         # The local role must be visible, not invented from the document owner. An actual
                         # internally-labelled revision row cannot be reclassified as a supplier blank.
-                        role = next((t for t in _SIDE[kind] if t in label), None)
+                        role = next((t for t in SIGNER_LABELS[kind] if t in label), None)
                         if not role or state not in {"signed", "blank"} or any((rect & box).get_area() > 0.5 * box.get_area() for rect in internal[n]):
                             doubt[0] = True
                             continue
@@ -279,7 +240,7 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                     elif (
                         state != "visible"
                         or (kind == "controlled_stamp" and not any(t in label for t in ("受控", "controlled", "encontrol")))
-                        or (kind == "contract_seal" and not (any(t in label for t in _SIDE["supplier_slot"]) and any(t in label for t in ("合同", "contract"))))
+                        or (kind == "contract_seal" and not (any(t in label for t in SIGNER_LABELS["supplier_slot"]) and any(t in label for t in ("合同", "contract"))))
                     ):
                         doubt[1] = True
                         continue
@@ -292,7 +253,7 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                     verified.append((kind, state, box))
                 # Conflicting observations at the same located slot cannot prove it is signed OR blank.
                 for kind, state, box in verified:
-                    if kind in _SIDE:
+                    if kind in SIGNER_LABELS:
                         if any(k == kind and s != state and (b & box).get_area() > 0.5 * min(b.get_area(), box.get_area()) for k, s, b in verified):
                             doubt[0] = True
                         elif state == "blank":
@@ -307,7 +268,7 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                 # A native role-labelled signature field that the visual inventory missed is an unconfirmed slot on this
                 # page; mere mentions of suppliers in technical prose do not count.
                 for text, rect in native_roles[n]:
-                    if any(t in label_text(text) for t in ("签字", "签名", "签署", "signature")) and not any(kind in _SIDE and box.intersects(rect) for kind, _, box in verified):
+                    if any(t in label_text(text) for t in ("签字", "签名", "签署", "signature")) and not any(kind in SIGNER_LABELS and box.intersects(rect) for kind, _, box in verified):
                         doubt[0] = True
                 for unsure, bucket in zip(doubt, (slots_clear, seals_clear)):
                     if not unsure:

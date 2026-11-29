@@ -35,3 +35,64 @@ def test_a_revision_record_does_not_replace_the_concrete_citation(tmp_path, cita
     result = require_citation_and_record(path)
     assert result.status == status, result.suggestions
     assert any(json.loads(s.locator).get("cell") == "D13" and s.excerpt == "更新工序" for s in result.evidence.sources)
+
+
+@pytest.mark.parametrize(
+    ("risk", "owner_and_date", "expected", "finding"),
+    [
+        (360, "王工 2026-05-01", "PASS", "RPN均等于"),
+        (360, "2026-05-01", "NG", "责任人没有实质内容"),
+        (359, "王工 2026-05-01", "NG", "RPN=359"),
+    ],
+)
+def test_risk_calculation_and_same_row_action_obligations(tmp_path, risk, owner_and_date, expected, finding):
+    from audit.checkers.uaes.U07.checker import compare_row_values
+    from openpyxl import Workbook
+
+    path = tmp_path / "another-layout.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "PFMEA A"
+    labels = ("潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "探测\nDetect", "RPN", "建议措施", "责任人/目标完成日期")
+    values = ("变形", "安全", "装夹偏移", 9, 4, 10, "无探测措施", risk, "增加定位肩", owner_and_date)
+    for col, (label, value) in enumerate(zip(labels, values, strict=True), start=4):
+        sheet.cell(4, col, label)
+        sheet.cell(9, col, value)
+    book.save(path)
+    book.close()
+    result = compare_row_values(path)
+    assert result.status == expected, result.suggestions
+    assert finding in result.suggestions
+
+
+@pytest.mark.parametrize(
+    ("counterpart_step", "operation", "expected"),
+    [("57.1", "压接", "PASS"), ("57", "清洗", "UNABLE"), ("570", "压接", "NG")],
+)
+def test_operation_number_alone_is_not_the_process_witness(tmp_path, counterpart_step, operation, expected):
+    from audit.checkers.uaes.U07.checker import cover_by_number_and_name
+    from audit.contracts import AuditInput, GroupContextInput
+    from openpyxl import Workbook
+
+    def save(filename, title, labels, values):
+        path = tmp_path / filename
+        book = Workbook()
+        sheet = book.active
+        sheet.title = title
+        sheet.append(labels)
+        sheet.append(values)
+        book.save(path)
+        book.close()
+        return path
+
+    flow = save("flow.xlsx", "过程流程图", ("STP工序号", "过程描述\nProcess description"), ("57", "压接"))
+    pfmea = save(
+        "analysis.xlsx",
+        "PFMEA A",
+        ("工序号", "项目/功能", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度"),
+        (counterpart_step, operation, "接头脱出", "定位失误", 8, 3, 4),
+    )
+    item = AuditInput(audit_id="flow", file_url=str(flow))
+    batch = GroupContextInput(by_audit_id={item.audit_id: item}, by_doc_type={"过程流程图": [item]})
+    result = cover_by_number_and_name(pfmea, batch)
+    assert result.status == expected, result.suggestions

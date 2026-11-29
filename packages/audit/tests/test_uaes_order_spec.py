@@ -16,6 +16,7 @@ from openpyxl import Workbook
         ({"controlled": None}, "UNABLE", "印迹尚未核实"),
         ({"controlled": False}, "NG", "未见受控章"),
         ({"blank": True, "controlled": None}, "NG", "空白未签"),
+        ({"blank": True, "controlled": False}, "NG", "空白未签的供需责任签署栏，签署不闭环；原件未见受控章"),
         ({"customer": False}, "NG", "未见供需双方均有负责人签字"),
         ({"unreadable_imprint": True}, "NG", "印迹但章内标识不可辨"),
     ],
@@ -77,3 +78,43 @@ def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path,
     assert result.checks_performed == len(locators)
     if extra_page:
         assert "第2页未能看过" in result.suggestions
+
+
+@pytest.mark.parametrize(
+    ("imprint", "inventory_complete", "marks_known", "status", "reason"),
+    [
+        (False, False, False, "NG", "独立印迹证据"),
+        (False, True, True, "NG", "独立印迹证据；独立责任签署证据。"),
+        (True, False, True, "NG", "独立责任签署证据"),
+        (None, False, True, "ERR", "后续识读失败"),
+        (None, True, True, "NG", "独立责任签署证据"),
+        (True, True, False, "ERR", "后续识读失败"),
+    ],
+)
+def test_read_error_cannot_hide_an_independently_proved_signing_defect(tmp_path, monkeypatch, imprint, inventory_complete, marks_known, status, reason):
+    from audit.checker_lib.uaes.evidence import OriginalReads
+    from audit.checker_lib.uaes.order_spec import MarkInventory
+
+    path = tmp_path / "order.xlsx"
+
+    def read(doc, item):
+        reads = OriginalReads(doc)
+        reads.record({"kind": "xlsx_cell", "sheet": "签署", "cell": "A1"}, "独立签署记录", visual=True)
+        return (
+            MarkInventory(
+                {"controlled": imprint, "contract": False, "supplier": True, "customer": False if marks_known else None},
+                False,
+                "独立印迹证据",
+                "独立责任签署证据",
+                "签署栏尚未看全",
+                all_roles_inventoried=inventory_complete,
+                failure="后续识读失败",
+            ),
+            reads.evidence,
+            reads.scope,
+        )
+
+    monkeypatch.setattr("audit.checkers.uaes.U14.checker.read_signatures", read)
+    result = clause_1(path)
+    assert (result.status, result.suggestions, result.checks_performed) == (status, reason, 1)
+    assert result.evidence.sources[0].excerpt == "独立签署记录"

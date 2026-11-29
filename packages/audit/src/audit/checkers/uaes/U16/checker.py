@@ -11,21 +11,26 @@ from audit.checker_lib.uaes.process_flow import (
     _INTEGRATED,
     _LEGEND_WORDS,
     _SPECIAL_COLUMN,
+    CROP_PROMPT,
+    CROP_SCHEMA,
     FORMATS,
     NATIVE_PAGES,
     NODES,
+    STAMP_PROMPT,
+    STAMP_SCHEMA,
     TABLES,
     Chart,
+    DrawingRead,
     _text,
 )
 from audit.checker_lib.uaes.resources import flowchart as flow_resources
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import controlled_stamp, read_visual_fields
 from audit.clauses import Verdict, clause, ng, ok
-from audit.clauses import unable as open_result
 from audit.engine.rule_engine import Decision, GuardStop, Sheet, Table
 from audit.engine.rule_engine.context import unable as incomplete
-from audit.tools.compare import all_of, compact, same_unique
+from audit.tools.compare import all_of, any_of, compact, same_unique
+from audit.tools.rules import require
 from audit.tools.visual import is_present
 
 
@@ -55,16 +60,16 @@ def require_marks_and_legend(read: Chart) -> Verdict:
         if any(symbol in text for symbol in symbols) and _LEGEND_WORDS.search(text.replace(next((s for s in symbols if s in text), ""), ""))
     ]
     key_legend = [text for _sheet, _row, _column, text in cells if re.search(r"(?<![A-Za-z])K\d*(?![A-Za-z])|[★◆]", text) and _LEGEND_WORDS.search(text)]
-    if all_of((marked, bool(symbols), bool(legend_cells), bool(key_legend))) is True:
-        sheet, row, column, text = legend_cells[0]
-        read.cite(sheet, row, column)
-        return ok(f"工序有关键工序标记；特性列有符号{'、'.join(symbols)}；图例/注释“{text[:60]}”说明了标识含义。", None)
-    # What the cells do not show is read from an image of the original, one yes/no fact each; code decides.
-    fields = {name: text for name, text in read.KEY_MARKS.items() if not (marked and name == "key_operation")}
-    if symbols and legend_cells and key_legend:
-        fields.pop("characteristic_marks", None)
-        fields.pop("legend", None)
-    return visual_requirements(read, fields, "关键工序、特性标记和标记定义", unreadable=None)
+    # Ask for missing observations only. Until both kinds of legend are identified, read the
+    # characteristic and legend together so that a graphic cannot validate an unrelated legend.
+    have_characteristic_and_legend = all_of((bool(symbols), bool(legend_cells), bool(key_legend))) is True
+    facts = {"key_operation": marked, "characteristic_marks": have_characteristic_and_legend, "legend": have_characteristic_and_legend}
+    if all_of(facts.values()) is not True:
+        fields = {name: text for name, text in read.KEY_MARKS.items() if facts[name] is not True}
+        return visual_requirements(read, fields, "关键工序、特性标记和标记定义", unreadable=None)
+    sheet, row, column, text = legend_cells[0]
+    read.cite(sheet, row, column)
+    return ok(f"工序有关键工序标记；特性列有符号{'、'.join(symbols)}；图例/注释“{text[:60]}”说明了标识含义。", None)
 
 
 @clause("PFD:2", title="图形符号规范性", formats=FORMATS, read=TABLES)
@@ -133,11 +138,12 @@ def compare_symbols(read: Chart) -> Verdict:
         used = {symbol for op in chart.operations for lane, symbol in op.marks if lane == col}
         if len(used) > 1:
             return ng(f"“{chart.sheet.title}”的“{name}”活动列符号混用：{'、'.join(sorted(used))}（单元格及图形解析，请人工复核）。", None)
-    if gaps:
-        raise incomplete("；".join(gaps[:5]) + "；未据此判不通过，请人工复核。")
-    if not inspected:
-        raise incomplete("全图未定位检验类活动，是否应设检验工序属工程有效性判断，请客户确认。")
-    return ok("工序符号均有图例定义，各活动列符号一致，检验活动已核对。" + "；".join(links) + "（单元格及图形解析，请人工复核。）", None)
+    return require(
+        all_of((True if inspected else None, None if gaps else True)),
+        passed="工序符号均有图例定义，各活动列符号一致，检验活动已核对。" + "；".join(links) + "（单元格及图形解析，请人工复核。）",
+        failed="已核实活动符号不符合原件图例。",
+        unknown="；".join(gaps[:5]) + "；未据此判不通过，请人工复核。" if gaps else "全图未定位检验类活动，是否应设检验工序属工程有效性判断，请客户确认。",
+    )
 
 
 @clause("PFD:3", title="受控章", formats=FORMATS, read=NATIVE_PAGES)
@@ -147,7 +153,12 @@ def require_imprint(read: Chart) -> Verdict:
 
     path = str(read.doc.path)
     if path.lower().endswith(".pdf"):
-        return read_pdf_mark(read)
+        mark = read.regions((STAMP_PROMPT, STAMP_SCHEMA), (CROP_PROMPT, CROP_SCHEMA), present="seal_present", label="受控章", fact="controlled_stamp")
+        return check_located_text(
+            read,
+            mark,
+            accepted=lambda text: bool(re.search(r"受控|\bcontrolled\b", text, re.I)) and not re.search(r"非受控|不受控|未受控|not\s+controlled|uncontrolled", text, re.I),
+        )
     try:
         pictures = carries_pictures(path)
     except Exception:
@@ -199,41 +210,49 @@ def cover_groups(read: Chart) -> Verdict:
         places.append((loc, annotation, explicit_node))
     if not places:
         raise incomplete("过程流程图未能读出任何工序或文字，需人工复核。")
-    shown, missing = [], []
+    witnessed: dict[str, str] = {}
     for node, pattern in NODES.items():
-        choices = []
         for loc, raw, operation in places:
             for phrase in re.split(r"[；;。]", raw):
                 if not phrase or re.search(r"是否|如需|例如|图例|示例|禁止|不得|返工率|报废率|偏差率|\?", phrase):
                     continue
-                if re.search(_DECLARATIONS[node], phrase):
-                    choices.append((loc, f"{node}按书面说明（{loc}）“{phrase[:90]}”"))
-                elif re.search(pattern, phrase, re.I) and not re.search(r"不设|无需|不(?:需|进行|涉及)|未设|无独立", phrase):
-                    if read.disposition_node(phrase, operation) if node == "异常处理" else operation:
-                        choices.append((loc, f"{node}（{loc}）“{phrase[:90]}”"))
-        if choices:
-            loc, why = choices[0]
-            shown.append(why)
-            if loc in cells_at:
-                read.cite(*cells_at[loc])
-            elif loc in lines_at:
-                read.facts.reads.record(*lines_at[loc])
-        else:
-            missing.append(node)
-    if missing:
-        coverage = {"complete": False, "scope": "", "visual": False}
-        for node, evidence in read.visual_node_evidence(ctx, missing, coverage).items():
-            if node in missing:
-                shown.append(evidence)
-                missing.remove(node)
-    if missing:
-        leads = [f"{loc}“{raw[:65]}”" for loc, raw, _ in sorted(places, key=lambda entry: not entry[0].startswith("第")) if re.search(r"分选|sorting", raw, re.I)]
-        clue = f"；原件有{leads[0]}，未从该表述确认异常去向" if "异常处理" in missing and leads else ""
-        if coverage["complete"]:
-            looked = "（原图目视识读，请对照原件核实）" if coverage["visual"] else ""
-            return ng(f"{coverage['scope']}，未见{'、'.join(missing)}的对应工序、标注或书面说明{looked}。", None)
-        raise incomplete(f"{'；'.join(shown)}；尚未取得{'、'.join(missing)}的对应工序、标注或书面说明{clue}。不以关键词未命中认定节点缺失，请工程复核。")
-    return ok("四类节点分别有下列工序、标注或书面说明：" + "；".join(shown) + "。", None)
+                written_exception = bool(re.search(_DECLARATIONS[node], phrase))
+                actual_node = (
+                    bool(re.search(pattern, phrase, re.I))
+                    and not re.search(r"不设|无需|不(?:需|进行|涉及)|未设|无独立", phrase)
+                    and (read.disposition_node(phrase, operation) if node == "异常处理" else operation)
+                )
+                if not (written_exception or actual_node):
+                    continue
+                via = "按书面说明" if written_exception else ""
+                witnessed[node] = f"{node}{via}（{loc}）“{phrase[:90]}”"
+                if loc in cells_at:
+                    read.cite(*cells_at[loc])
+                elif loc in lines_at:
+                    read.facts.reads.record(*lines_at[loc])
+                break
+            if node in witnessed:
+                break
+
+    missing = [node for node in NODES if node not in witnessed]
+    drawings = read.inspect_drawings(ctx, locate_arrow=missing == ["异常处理"]) if missing else DrawingRead()
+    if missing == ["异常处理"] and drawings.witness:
+        witnessed["异常处理"] = "异常处理" + drawings.witness
+        missing.clear()
+    # Each category requires a witness somewhere. Only full coverage can turn
+    # a missing witness into confirmed absence; otherwise the category is open.
+    coverage = all_of(True if node in witnessed else False if drawings.reviewed_scope else None for node in NODES)
+    leads = [f"{loc}“{raw[:65]}”" for loc, raw, _ in sorted(places, key=lambda entry: not entry[0].startswith("第")) if re.search(r"分选|sorting", raw, re.I)]
+    clue = f"；原件有{leads[0]}，未从该表述确认异常去向" if "异常处理" in missing and leads else ""
+    looked = "（原图目视识读，请对照原件核实）" if drawings.visual else ""
+    seen = "；".join(witnessed.values())
+    absent = "、".join(missing)
+    return require(
+        coverage,
+        passed="四类节点分别有下列工序、标注或书面说明：" + seen + "。",
+        failed=f"{drawings.reviewed_scope}，未见{absent}的对应工序、标注或书面说明{looked}。",
+        unknown=f"{seen}；尚未取得{absent}的对应工序、标注或书面说明{clue}。不以关键词未命中认定节点缺失，请工程复核。",
+    )
 
 
 def visual_requirements(read: Chart, fields: dict[str, str], description: str, *, unreadable) -> Verdict:
@@ -243,21 +262,20 @@ def visual_requirements(read: Chart, fields: dict[str, str], description: str, *
     if error:
         return error
     states = {key: is_present(reading.state(key), unreadable=unreadable) for key in fields}
-    complete = all_of(states.values())
-    if complete is False:
-        return ng("原件确认不满足：" + "；".join(fields[key] for key, yes in states.items() if yes is False), None)
-    if complete is None:
-        return open_result(description + "尚未全部核实，需人工确认原件。", None)
-    return ok("已从完整原件核实：" + description, None)
+    return require(
+        all_of(states.values()),
+        passed="已从完整原件核实：" + description,
+        failed="原件确认不满足：" + "；".join(fields[key] for key, yes in states.items() if yes is False),
+        unknown=description + "尚未全部核实，需人工确认原件。",
+    )
 
 
-def read_pdf_mark(read: Chart) -> Verdict:
+def check_located_text(read: Chart, pages, *, accepted) -> Verdict:
     """A page looked at whole is "not found" when the reading saw no imprint there, even if it could not vouch for
     every corner: the product owner decided (2026-11-24) that a completely read original without the stamp fails."""
-    from audit.checker_lib.uaes.process_flow import CROP_PROMPT, CROP_SCHEMA, STAMP_PROMPT, STAMP_SCHEMA
-
     unknown, unclear, negatives = [], [], []
-    for n, whole, crop, locator, gap in read.regions((STAMP_PROMPT, STAMP_SCHEMA), (CROP_PROMPT, CROP_SCHEMA), present="seal_present", label="受控章", fact="controlled_stamp"):
+    positive: str | None = None
+    for n, whole, crop, locator, gap in pages:
         if gap:
             unknown.append(gap)
             continue
@@ -270,11 +288,13 @@ def read_pdf_mark(read: Chart) -> Verdict:
             unknown.append(f"第{n}页未能定位或确认印迹")
             continue
         text = _text(crop.get("text"))
-        matches = bool(re.search(r"受控|\bcontrolled\b", text, re.I)) and not re.search(r"非受控|不受控|未受控|not\s+controlled|uncontrolled", text, re.I)
+        matches = accepted(text)
         if crop.get("seal_present") is True:
-            if controlled is True and crop.get("legible") is True and matches:
+            if all_of((controlled is True, crop.get("legible") is True, matches)) is True:
                 read.facts.reads.record(locator, text, visual=True)
-                return ok(f"原件第{n}页的印迹内可读“{text[:80]}”（全页定位后读印迹局部，请对照原件核实）。", None)
+                positive = f"原件第{n}页的印迹内可读“{text[:80]}”（全页定位后读印迹局部，请对照原件核实）。"
+                break  # One located imprint suffices; do not render later pages merely to repeat the witness.
+
             if controlled is None and crop.get("legible") is False and not matches:
                 read.facts.reads.record(locator, "疑似印章图形，章内受控标识不可辨", visual=True)
                 unclear.append(n)
@@ -284,30 +304,34 @@ def read_pdf_mark(read: Chart) -> Verdict:
                 negatives.append(n)
                 continue
         unknown.append(f"第{n}页整页与局部读数未能共同确认印迹性质")
-    if unknown:
-        detail = "；".join(unknown[:6])
-        prior = f"另有第{'、'.join(map(str, unclear))}页疑似印迹不可辨；" if unclear else ""
-        raise incomplete(f"{prior}{detail}；不能据此认定整份没有受控章，需人工复核。")
-    if unclear:
-        return ng(f"第{'、'.join(map(str, unclear))}页已定位疑似印章并核对局部，章内文字或受控标识无法辨认，请人工复核。", None)
-    if not negatives:
-        raise incomplete("没有取得可核实的页面观察，需人工复核。")
-    return ng(f"已逐页查看原件全部{len(negatives)}页，未见受控章（原件图像目视识读，请对照原件核实）。", None)
+    seen = any_of([True] if positive else [None] * len(unknown) + [False] * (len(negatives) + len(unclear)))
+    detail = "；".join(unknown[:6])
+    prior = f"另有第{'、'.join(map(str, unclear))}页疑似印迹不可辨；" if unclear else ""
+    return require(
+        seen,
+        passed=positive or "",
+        failed=(
+            f"第{'、'.join(map(str, unclear))}页已定位疑似印章并核对局部，章内文字或受控标识无法辨认，请人工复核。"
+            if unclear
+            else f"已逐页查看原件全部{len(negatives)}页，未见受控章（原件图像目视识读，请对照原件核实）。"
+        ),
+        unknown=f"{prior}{detail}；不能据此认定整份没有受控章，需人工复核。" if unknown else "没有取得可核实的页面观察，需人工复核。",
+    )
 
 
 def match_related_rows(read: Chart, ctx, op, flow_steps, flow_part, flow_object: str, requirements) -> tuple[bool, str]:
     """The exception is positive only: retain all three spellings and CP fields, never guess equivalence or missing-file policy."""
-    facts, linked = [], bool(compact(op.step))
+    facts, checks = [], [bool(compact(op.step))]
     for key, label, require_parameters in requirements:
         files = read.batch_files(key)
         if len(files) != 1:
             facts.append(f"{label}{'同批未提交' if not files else '同批有多份，对端不唯一'}")
-            linked = False
+            checks.append(False)
             continue
         source = files[0]
         if not str(source.file_url).lower().endswith((".xlsx", ".xlsm", ".xls")):
             facts.append(f"{label}的原件表格尚未能按栏定位")
-            linked = False
+            checks.append(False)
             continue
         # Only workbooks reach this path: their exact frozen version is checked by reading().
         with read.reading(source, flow_resources.PDF_SPECS):
@@ -317,18 +341,16 @@ def match_related_rows(read: Chart, ctx, op, flow_steps, flow_part, flow_object:
             names = {read.station_name_key(name) for name, *_ in matches}
             if not matches:
                 facts.append(f"{label}未定位到同号工序的表格行")
-                linked = False
+                checks.append(False)
                 continue
             source_name = read.station_name_key(op.description)
-            exact = bool(source_name) and same_unique([source_name], names, key=lambda value: value) is True
-            exact &= all(read.station_target_matches(_text(op.description), name, flow_object, target) for name, _, _, _, _, _, target, _ in matches)
-            if require_parameters:
-                exact &= any(proof and method for _, _p, method, proof, _, _part, _target, _mode in matches)
+            same_name = bool(source_name) and same_unique([source_name], names, key=lambda value: value) is True
+            same_object = all(read.station_target_matches(_text(op.description), name, flow_object, target) for name, _, _, _, _, _, target, _ in matches)
+            has_control = not require_parameters or any(proof and method for _, _p, method, proof, _, _part, _target, _mode in matches)
             different_parts = {part for _, _, _, _, _, part, _, _ in matches if part and flow_part and part != flow_part}
             if different_parts:
                 facts.append(f"流程图零件号{flow_part}，{label}零件号{'、'.join(sorted(different_parts))}，来源不一致")
-                exact = False
-            linked &= exact
+            checks.extend((same_name, same_object, has_control, not different_parts))
             for name, param, method, _proof, loc, _part, target, mode in matches[:3]:
                 detail = f"{label}{loc}同号，工序名“{name or '空白'}”"
                 if not name and mode:
@@ -338,4 +360,5 @@ def match_related_rows(read: Chart, ctx, op, flow_steps, flow_part, flow_object:
                 if require_parameters:
                     detail += f"，测试参数/规格“{param[:90] or '未取到'}”，控制方法“{method[:60] or '未取到'}”"
                 facts.append(detail)
+    linked = all_of(checks) is True
     return linked, "；".join(facts) + ("；三表号、名完全对应且控制计划已有测试参数和控制方法" if linked else "；未证实三表完全对应及测试控制，不能套用加工符号例外")

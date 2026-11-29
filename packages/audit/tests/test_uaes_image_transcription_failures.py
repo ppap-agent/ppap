@@ -32,7 +32,8 @@ def test_other_read_failure_stays_an_unreadable_original():
 
 
 def test_warrant_recovers_the_embedded_picture_observation(monkeypatch, tmp_path) -> None:
-    from audit.checker_lib.uaes.warrant import PICTURE_SCHEMA, WarrantFacts
+    from audit.checker_lib.uaes.resources.warrant import PICTURE_SCHEMA
+    from audit.checker_lib.uaes.warrant import WarrantFacts
     from audit.contracts import AuditInput, GroupContextInput
     from documents.original import Original
 

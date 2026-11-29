@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from datetime import date, datetime
 
 from audit.contracts import AuditResultItem as AuditResult
+from audit.tools.compare import all_of
+from audit.tools.rules import require
 
 PSW_ALWAYS_VISUAL_RULES = frozenset({3, 5})
 PSW_CHECKBOX_DEPENDENT_RULES = frozenset({7, 8, 9, 10})
@@ -227,13 +229,17 @@ def evaluate_psw_observation(rule_no: int, observation: Mapping[str, object], *,
         elif company is False:
             suggestions = "原件证据不足：保证书印章不满足公司章要求，但无法确认是否存在盖有公司章的部门章授权声明。请人工核对授权页；无法辨认时保留无法判断。"
     elif rule_no == 5:
-        signature = _as_bool(observation.get("authorized_signature_present"))
-        stamp = _as_bool(observation.get("psw_stamp_present"))
-        if signature is False or stamp is False:
-            missing = [label for label, value in (("经授权的供方代表签字", signature), ("盖章", stamp)) if value is False]
-            status, suggestions = "NG", "缺少" + "、".join(missing) + "。"
-        elif signature is True and stamp is True:
-            status, suggestions = "PASS", "经授权的供方代表签字和盖章均已提供。"
+        required = {
+            "经授权的供方代表签字": _as_bool(observation.get("authorized_signature_present")),
+            "盖章": _as_bool(observation.get("psw_stamp_present")),
+        }
+        decision = require(
+            all_of(required.values()),
+            passed="经授权的供方代表签字和盖章均已提供。",
+            failed="缺少" + "、".join(label for label, value in required.items() if value is False) + "。",
+            unknown=_UNDECIDABLE,
+        )
+        status, suggestions = decision.status, decision.reason
     elif rule_no == 7:
         selected = _as_bool(observation.get("submission_any_checked"))
         other = _as_bool(observation.get("submission_other_present"))

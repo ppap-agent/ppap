@@ -42,6 +42,8 @@
 | 比对 | `audit.tools.records` | `single(records)` | 只有一条记录时返回该记录，否则返回未知。 |
 | 比对 | `audit.tools.records` | `matching_indices(row, peers, key=primary, tie_break=secondary)` | 比对完整主键；只有次键完整且唯一时才解歧。 |
 
+规则组合：`audit.tools.rules.require(condition, passed=..., failed=..., unknown=...)` 给三值条件绑定理由；`rule_all(*requirements)` 合并同条款内的独立条件，保留所有未满足的理由。组合完成后由条款附上原件依据、范围和整改信息。传入的子条件不能各自携带这些输出元数据。
+
 UAES 表单在 `audit.checker_lib.uaes.tables` 中共用 `filled_cells(sheet)`、`cell_text(cell)` 和 `cited_cell(ctx, ws, row, column)`。它们分别用于筛选候选单元格、比较候选文本、取得合并区域的原件锚点与值。
 
 读取文件头和容器内图片数见 `documents.files.signature`。合并单元格与原件表格坐标见 `documents.table.reader`。检查结果的理由、判定与补件要求由条款函数给出。

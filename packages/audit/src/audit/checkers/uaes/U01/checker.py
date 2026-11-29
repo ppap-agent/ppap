@@ -1,18 +1,61 @@
 """UAES sample inspection reports. Read the required items and each item's own acceptance evidence."""
 
 import re
+from functools import partial
 
 from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.inspection import APPROVAL_KINDS, APPROVAL_NAMES, BUBBLE, EXEMPT_MARKS, EXEMPT_REPORTS, FORMATS, REPORTS, InspectionReports, bare, limits, read_inspection
+from audit.checker_lib.uaes.inspection import InspectionReports, Report, bare, limits, numeric_text, read_inspection, reading
 from audit.checker_lib.uaes.inspection_release import read_releases
+from audit.checker_lib.uaes.resources import combine
+from audit.checker_lib.uaes.resources.inspection import (
+    APPROVAL_KINDS,
+    APPROVAL_NAMES,
+    BUBBLE,
+    CHECKMARKS,
+    EXEMPT_MARKS,
+    EXEMPT_REPORTS,
+    FORMATS,
+    INSPECTION,
+    OK_VALUES,
+    PDF_SPECS,
+    REJECT_VALUES,
+    REPORTS,
+)
 from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.contracts import SupplyNeed
+from audit.engine.rule_engine import Row
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, related_files, version_of
 from audit.tools.compare import any_of, compact, same_unique
 from documents.table.address import ref
 
+READ = partial(read_inspection, resource=combine(INSPECTION), layouts=PDF_SPECS, reports=REPORTS)
 
-@clause("IR:1", title="尺寸报告实测值列数与超差", formats=FORMATS, read=read_inspection)
+
+def compare_measurements(inspection: InspectionReports, report: Report, row: Row, requirement) -> tuple[list[tuple[str, int]], list[Place], list[float]]:
+    where = f"“{report.sheet.title}”第{row.row_index}行"
+    interval = limits(requirement)
+    if interval is None:
+        asked = row.columns[f"{report.title}要求"].header_col
+        unread = not bare(requirement) and re.search(r"\d", numeric_text(requirement))
+        return [], [Place.of(f"{where}要求“{requirement}”的范围未能读取", report.sheet, row.row_index, asked)] if unread else [], []
+
+    percent = "%" in numeric_text(requirement)
+    outside, unknown, values = [], [], []
+    for column, original, number_format in inspection.measurement_cells(report, row.row_index):
+        measured = reading(original, number_format, percent)
+        if measured is None:
+            unknown.append(Place.of(f"{where}实测值“{original}”未能读取为数值", report.sheet, row.row_index, column))
+            continue
+        held = interval.holds(*measured)
+        if held is False:
+            outside.append((str(original), column))
+        elif held is None:
+            unknown.append(Place.of(f"{where}实测值“{original}”尚不能确定是否在要求“{requirement}”内", report.sheet, row.row_index, column))
+        values.append(measured[1])
+    return outside, unknown, values
+
+
+@clause("IR:1", title="尺寸报告实测值列数与超差", formats=FORMATS, read=READ)
 def clause_1(inspection: InspectionReports) -> Verdict:
     inspection.readable()
     reports = inspection.reports("尺寸报告")
@@ -34,8 +77,8 @@ def clause_1(inspection: InspectionReports) -> Verdict:
         notes.append(f"{where}实测值有读数的列数为{len(filled)}")
         for row in inspection.requirement_rows(report):
             indexes.append(str(row.value(f"{report.title}序号")))
-            over, open_, _values = inspection.ranges(report, row)
             requirement = row.value(f"{report.title}要求")
+            over, open_, _values = compare_measurements(inspection, report, row, requirement)
             if limits(requirement) is None and bare(requirement):
                 skipped += 1
             if over:
@@ -144,7 +187,7 @@ def clause_1(inspection: InspectionReports) -> Verdict:
     return ok("；".join(notes) + f"；未发现未经批准的超差{note}。", None)
 
 
-@clause("IR:2", title="四报告要求列与实测值及OK", formats=FORMATS, read=read_inspection)
+@clause("IR:2", title="四报告要求列与实测值及OK", formats=FORMATS, read=READ)
 def clause_2(inspection: InspectionReports) -> Verdict:
     inspection.readable()
     reports, missing = inspection.by_titles(tuple(REPORTS))
@@ -163,9 +206,17 @@ def clause_2(inspection: InspectionReports) -> Verdict:
         for row in rows:
             checked += 1
             where = f"“{report.sheet.title}”第{row.row_index}行"
-            verdict = inspection.verdict(report, row.row_index)
-            over, open_, values = inspection.ranges(report, row)
+            chosen, rejected = inspection.evaluation_marks(report, row.row_index)
+            if rejected is None:
+                verdict = True if chosen in OK_VALUES else False if chosen in REJECT_VALUES else None
+            elif rejected in REJECT_VALUES or rejected in CHECKMARKS:
+                verdict = False
+            elif rejected:
+                verdict = None
+            else:
+                verdict = True if chosen in OK_VALUES or chosen in CHECKMARKS else None
             requirement = row.value(f"{report.title}要求")
+            over, open_, values = compare_measurements(inspection, report, row, requirement)
             if over:
                 violations.append(Place.of(f"{where}要求“{requirement}”实测值{'、'.join(value for value, _column in over)}超出要求范围", report.sheet, row.row_index, over[0][1]))
             if verdict is False:
@@ -183,7 +234,7 @@ def clause_2(inspection: InspectionReports) -> Verdict:
     return ok(f"四份报告共{checked}项要求的实测值均在要求范围内且结果为OK{reminder}。", None)
 
 
-@clause("IR:3", title="有要求的报告供应商负责人签字与印章", formats=FORMATS, read=read_inspection)
+@clause("IR:3", title="有要求的报告供应商负责人签字与印章", formats=FORMATS, read=READ)
 def clause_3(inspection: InspectionReports) -> Verdict:
     inspection.readable()
     reports, missing = inspection.by_titles(tuple(REPORTS))
@@ -259,7 +310,7 @@ def clause_3(inspection: InspectionReports) -> Verdict:
     return ok("有要求的报告（" + "、".join(signed) + "）供应商负责人均已签字，签署区有供应商印章（" + "、".join(seals) + "）。", None)
 
 
-@clause("IR:4", title="同物料号与名称的气泡图及双向对齐", formats=FORMATS, read=read_inspection)
+@clause("IR:4", title="同物料号与名称的气泡图及双向对齐", formats=FORMATS, read=READ)
 def clause_4(inspection: InspectionReports) -> Verdict:
     part, name = inspection.identity()
     embedded = inspection.matching_sheets(BUBBLE)

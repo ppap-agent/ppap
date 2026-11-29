@@ -30,6 +30,10 @@ DOCUMENT = (
         ColumnModel(canonical_name="评价测量技术", section_name="控制计划区", aliases=("评价/测量技术", "量具/编号", "评价测量技术")),
         # 设备/工装 (776/A40), 机器、装置、夹具、工装 (CPO-45), "生产设备\ndevice\njig" (V040).
         ColumnModel(canonical_name="CP生产资源", section_name="控制计划区", aliases=("设备/工装", "机器、装置、夹具、工装", "生产设备")),
+        # These describe separate headings, not synonyms for one column. Where a requirement
+        # allows alternative headings it compares all candidates, not the resolver's best hit.
+        ColumnModel(canonical_name="CP设备工装", section_name="控制计划区", aliases=("设备工装", "机器装置夹具工装")),
+        ColumnModel(canonical_name="CP生产资源信息", section_name="控制计划区", aliases=("生产资源", "生产资源信息", "生产设备", "工装设备")),
         # 776/A40 number every characteristic of an operation (序号); CPO-45 and V040 head it 编号.
         ColumnModel(canonical_name="CP特性编号", section_name="控制计划区", aliases=("序号", "编号")),
         ColumnModel(canonical_name="CP产品特性", section_name="控制计划区", aliases=("产品特性", "产品", "产品(Production)")),
@@ -62,4 +66,19 @@ PICTURE_SCHEMA = {"type": "object", "additionalProperties": False, "required": [
 PICTURE_PROMPT = (
     "这是从控制计划PDF原件页面上裁出的一张嵌入图片。请只描述图片本身，不判断是否合格。\n"
     "seal：图片中有盖上的印章印迹（受控章、公章、专用章等，或其图像）为 true；图片中只有公司标志、表头logo、手写签名、印刷文字或表格，没有任何印章为 false；看不清为 null。"
+)
+
+# A field in the control-plan title area is a role, not a fallback to history/body text.
+PROJECT_LABELS = ("项目", "项目编号", "项目号", "项目编号(可选)", "项目名称", "UAES项目编号", "车型项目", "Project", "Project No.", "Project Name")
+
+
+INDEPENDENT_HEADER_FIELDS = (
+    ("控制计划编号", ("控制计划编号", "控制计划号", "CP编号", "CP number", "Control Plan Number")),
+    ("供应商名称", (*SUPPLIER_NAME, "Supplier/Plant", "Supplier Name")),
+    ("供应商代码", (*SUPPLIER_CODE, "Supplier Code")),
+    ("编制人", (*PREPARER, "Prepared by", "Made by")),
+    ("版本号", (*VERSION, "Rev. No.", "Rev. No", "Version")),
+    ("受控日期/创建日期/修订日期", (*DATES, "Date (Orig.)", "Date (Rev.)")),
+    ("零件名称", (*PART_NAME, "Part Name", "Part Name/Description")),
+    ("零件号", (*PART_NUMBER, "物料编号", "零件编号", "Part No.", "Part Number")),
 )

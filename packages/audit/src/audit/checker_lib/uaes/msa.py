@@ -24,6 +24,7 @@ from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
+from audit.tools.row_fields import header_rows
 
 _MSA, _PGQP1, _CP, _LISTS = "测量系统分析评价", "E12", "控制计划", ("过程特殊特性清单", "T12")
 
@@ -43,17 +44,6 @@ _PLACEHOLDERS = {compact(word) for word in _PLACEHOLDER_WORDS}
 
 # MSA:1: on core fields 1–4 these four are declared "not applicable" marks, not blanks.
 _DECLARED_NA = {compact(word) for word in ("/", "N/A", "—", "无")}
-
-
-# Plan headings: the clause's own words plus the spellings read from UAES plans.
-_PLAN_COLUMNS = {
-    "序号": ("序号", "no", "no.", "itemno", "item"),
-    "零件号": ("零件号", "零件编号", "partno", "partnumber", "适用范围", "项目名", "机种名", "机种", "产品名称", "零件名称"),
-    "特性名称": ("测量项目", "测量参数", "测量特性", "特性名称"),
-    "量具名称": ("量具名称", "测量工具名称", "测量设备名称", "工具名称", "设备名称", "gaugename", "gagename"),
-    "量具编号": ("量具编号", "工具编号", "设备编号", "设备代码", "量具代码", "gaugeno", "gageno"),
-    "计划分析类型": ("计划分析类型", "分析类型", "分析方法", "研究类型", "msa类型", "分析项目"),
-}
 
 
 _CORE = ("零件号", "特性名称", "量具名称", "量具编号", "计划分析类型")
@@ -247,6 +237,7 @@ class PlanRow:
     row: int
     values: dict[str, str]
     place: Any = None
+    fields: dict[str, Place] = field(default_factory=dict)
 
     @property
     def gauge(self) -> str:
@@ -603,29 +594,16 @@ class MsaFacts(TableRead):
 
     @staticmethod
     def plan_headers(grid: dict) -> list[tuple[int, dict[str, int]]]:
-        found = []
-        for row in sorted({r for r, _column in grid}):
-            columns: dict[str, int] = {}
-            for (r, column), text in sorted(grid.items()):
-                if r != row:
-                    continue
-                words = _c(text)
-                for name, aliases in _PLAN_COLUMNS.items():
-                    if name in columns:
-                        continue
-                    if name == "序号":
-                        if words in aliases:
-                            columns[name] = column
-                            break
-                        continue
-                    if name == "量具名称" and any(term in words for term in ("编号", "代码")):
-                        continue
-                    if any(alias in words for alias in aliases):
-                        columns[name] = column
-                        break
-            if "量具名称" in columns and "特性名称" in columns:
-                found.append((row, columns))
-        return found
+        return list(
+            header_rows(
+                grid,
+                resources.PLAN_COLUMNS,
+                require=("量具名称", "特性名称"),
+                exact=("序号",),
+                exclude={"量具名称": ("编号", "代码")},
+                normalize=_c,
+            )
+        )
 
     def reports_of(self, ctx: RuleContext, item: Any) -> list[Report]:
         cache = self.__dict__.setdefault("_reports_cache", {})
@@ -703,12 +681,12 @@ class MsaFacts(TableRead):
         return rows, parts, sheets
 
     def cgk_blocks(self, ctx: RuleContext):
-        """([(Cg, Cgk, where)], thresholds on the file's own requirement line, the 是否合适 mark or None, places)."""
+        """Paired indices, requirements printed on this original, and its declared rating."""
         groups: list[Any]
         requirement: list[Any]
         groups, requirement, judged = [], [], None
         if str(self.target.file_url).lower().endswith(".pdf"):
-            return groups, requirement, judged, []
+            return groups, requirement, judged
         for ws in ctx.workbook.worksheets if ctx.workbook is not None else ():
             grid = self.grid(ctx, ws)
             cgs: list[Any]
@@ -717,16 +695,21 @@ class MsaFacts(TableRead):
             for (row, column), text in sorted(grid.items()):
                 word = _c(text)
                 if re.fullmatch(r"cg=?", word) or re.fullmatch(r"cgk=?", word):
-                    value = next((Decimal(_c(v)) for _col, v in self.right(grid, row, column, gap=6) if re.fullmatch(r"-?\d+(\.\d+)?", _c(v))), None)
-                    (cgks if word.startswith("cgk") else cgs).append((row, column, value))
+                    measured = next(((col, Decimal(_c(v))) for col, v in self.right(grid, row, column, gap=6) if re.fullmatch(r"-?\d+(\.\d+)?", _c(v))), None)
+                    if measured is not None:
+                        self.cite(ws, row, measured[0])
+                    (cgks if word.startswith("cgk") else cgs).append((row, column, measured[1] if measured else None))
                 elif "要求" in word and "cg" in word:
+                    self.cite(ws, row, column)
                     requirement.extend(Decimal(n) for n in re.findall(r"\d+\.\d+", _text(text)))
                 elif "是否合适" in word:
                     marks = self.right(grid, row, column, gap=8)
-                    for index, (col, value) in enumerate(marks):  # type: ignore[assignment]
+                    for index, (col, value) in enumerate(marks):
                         if _c(value).startswith(("是", "yes")) and index and _c(marks[index - 1][1]) in ("x", "√", "✓", "✔", "×", "■", "☑") and marks[index - 1][0] == col - 1:
+                            self.cite(ws, row, marks[index - 1][0])
                             judged = True
                         if _c(value).startswith(("否", "no")) and index and _c(marks[index - 1][1]) in ("x", "√", "✓", "✔", "×", "■", "☑") and marks[index - 1][0] == col - 1:
+                            self.cite(ws, row, marks[index - 1][0])
                             judged = False
             used = set()
             for row, column, cg in cgs:
@@ -738,7 +721,7 @@ class MsaFacts(TableRead):
             for r, c, v in cgks:
                 if (r, c) not in used:
                     groups.append((None, v, self.named(Place.of(f"“{ws.title}”第{r}行", ws, r, c))))
-        return groups, requirement, judged, []
+        return groups, requirement, judged
 
     def list_rows(self, ctx: RuleContext, item: Any) -> list[tuple[str, str, str, str, str]] | None:
         """(where, part numbers written, characteristic, measuring equipment) of each row of a spreadsheet special
@@ -812,7 +795,8 @@ class MsaFacts(TableRead):
                             continue
                         values["_extra"] = "；".join(f"{_text(headings[c])}" for c in table["extra"] if not grid.get((row, c)))
                         place = Place.of(f"“{ws.title}”第{row}行", ws, row, columns.get("量具名称") or columns.get("序号") or 1)
-                        rows.append(PlanRow(item, ws.title, row, values, place))
+                        fields = {name: Place.of(name, ws, row, col) for name, col in columns.items()}
+                        rows.append(PlanRow(item, ws.title, row, values, place, fields))
         return rows, tables
 
     def list_part_heading(self, ctx: RuleContext, item: Any) -> bool:
