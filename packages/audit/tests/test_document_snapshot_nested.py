@@ -1,9 +1,10 @@
 """Nested Word tables retain their own source identity and enclosing cell."""
 
 import pytest
-from audit.document_tools import ParserLimitError, ReadLimits, snapshot
 from audit.evidence import resolve
 from audit.models import WordCell
+from documents.original import snapshot
+from documents.read_limits import ParserLimitError, ReadLimits
 from docx import Document
 from docx.oxml import OxmlElement
 

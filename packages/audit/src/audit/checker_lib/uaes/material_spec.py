@@ -1,22 +1,25 @@
-"""UAES U10: material specification (MSPEC:1).
-
-The class below adds the clause method to the UAES controlled-document reader, reusing its
-controlled-stamp reading. Verdicts are decided in code; the image model only reads the stamp, and transcribes a PDF
-drawing's material field when its text layer does not carry it.
-"""
+"""Read material grades and execution standards from a specification or a related material record."""
 
 from __future__ import annotations
 
 import re
 import unicodedata
-import zipfile
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Literal
+from xml.sax.saxutils import unescape
 
-from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes import records
-from audit.checker_lib.uaes.records import UaesControlledDocumentAgent
-from audit.engine.rule_engine import Decision, GuardStop, RuleContext
+from documents.files.text_rows import pdf_line_regions, word_body_paragraphs, worksheet_rows
+from documents.pdf.observations import drawing_title_image
+from documents.table.address import ref
+
+from audit.checker_lib.uaes.evidence import OriginalReads
+from audit.clauses import Verdict, read_failure
+from audit.contracts import AuditInput
+from audit.tools.batch import version_of
+from audit.tools.compare import compact
+from audit.tools.visual import transcribe
 
 DRAWING = ("图纸", "drawing")
 
@@ -42,85 +45,43 @@ MATERIAL_PROMPT = (
 )
 
 
-def compact(value: Any) -> str:
-    """Comparable text: width-folded, spaces removed, case-folded, trailing colon dropped (as the UAES reader)."""
-    return "".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split()).casefold().rstrip(":：")
-
-
-def unable(message: str) -> GuardStop:
-    return GuardStop(Decision.UNABLE, message)
-
-
-def name_of(item: Any) -> str:
-    return str((getattr(item, "file_metadata", None) or {}).get("original_filename") or Path(str(item.file_url)).name)
-
-
-def file_lines(path: str, locators=None) -> list[str]:
-    """The text of an original by lines: a PDF's text layer, a spreadsheet's cells, a Word document's paragraphs."""
+def material_field_lines(path: str) -> Iterator[tuple[str, dict | None]]:
+    """Read text with its position. A page, sheet or blank row ends a material record."""
     suffix = Path(path).suffix.lower()
     if suffix == ".pdf":
-        import fitz
-
-        lines = []
-        with fitz.open(path) as document:
-            for page in document:
-                lines.append("<PAGE>")
-                if locators is not None:
-                    locators.append(None)
-                for block in page.get_text("dict", flags=0)["blocks"]:
-                    for line in block.get("lines", []):
-                        lines.append("".join(span["text"] for span in line["spans"]).strip())
-                        if locators is not None:
-                            locators.append({"kind": "pdf_region", "page": page.number + 1, "bbox": list(line["bbox"])})
-        return lines
-    if suffix in {".xlsx", ".xlsm", ".xls"}:
-        from audit.checker_lib.excel import load_workbook
-
-        book = load_workbook(path)
-        try:
-            lines = []
-            for sheet in book.worksheets:
-                lines.append("<SHEET>")
-                if locators is not None:
-                    locators.append(None)
-                for row in sheet.iter_rows():
-                    values = [str(c.value).strip() if c.value is not None else "" for c in row]
-                    i = 0
-                    if not any(values):
-                        lines.append("<ROW>")
-                        if locators is not None:
-                            locators.append(None)
-                    while i < len(values):
-                        text = values[i]
-                        if text and i + 1 < len(values) and values[i + 1] and (field_kind(text) or text.rstrip(":：") in MATERIAL_LABELS):
-                            lines.append(f"{text.rstrip(':：')}：{values[i + 1]}")
-                            if locators is not None:
-                                locators.append({"kind": "cell", "sheet": sheet.title, "cell": row[i + 1].coordinate})
-                            i += 2
-                        else:
-                            if text:
-                                lines.append(text)
-                                if locators is not None:
-                                    locators.append({"kind": "cell", "sheet": sheet.title, "cell": row[i].coordinate})
-                            i += 1
-            return lines
-        finally:
-            book.close()
-    if suffix == ".docx":
-        with zipfile.ZipFile(path) as archive:
-            xml = archive.read("word/document.xml").decode("utf-8", "ignore")
-        return [re.sub(r"<[^>]+>", "", paragraph) for paragraph in re.findall(r"<w:p[ >].*?</w:p>", xml, re.S)]
-    return []
+        for page, regions in pdf_line_regions(path):
+            yield "<PAGE>", None
+            for text, bbox in regions:
+                yield text, {"kind": "pdf_region", "page": page, "bbox": bbox}
+    elif suffix in {".xlsx", ".xlsm", ".xls"}:
+        for sheet, rows in worksheet_rows(path):
+            yield "<SHEET>", None
+            for row, values in enumerate(rows, 1):
+                if not any(values):
+                    yield "<ROW>", None
+                column = 0
+                while column < len(values):
+                    text = values[column]
+                    if text and column + 1 < len(values) and values[column + 1] and (field_kind(text) or text.rstrip(":：") in MATERIAL_LABELS):
+                        column += 1
+                        text = f"{text.rstrip(':：')}：{values[column]}"
+                    if text:
+                        yield text, {"kind": "cell", "sheet": sheet, "cell": ref(row, column + 1)}
+                    column += 1
+    elif suffix == ".docx":
+        yield from word_body_paragraphs(path)
 
 
-def labelled_material(lines: list[str]) -> list[str]:
+def labelled_material(lines: list[tuple[str, dict | None]], witness) -> list[str]:
     """Values written after a material label ("材料：AlSi12(Fe) DIN EN 1706")."""
     labels = "|".join(re.escape(label) for label in sorted(MATERIAL_LABELS, key=len, reverse=True))
     found = []
-    for line in lines:
+    for index, (line, _) in enumerate(lines):
         match = re.match(rf"\s*(?:{labels})\s*(?:/\s*[A-Za-z ]+)?\s*[:：]\s*(.+)", unicodedata.normalize("NFKC", line))
         if match and match.group(1).strip():
-            found.append(match.group(1).strip())
+            value = match.group(1).strip()
+            witness("material", re.split("[:：]", line, maxsplit=1)[-1].strip(), index)
+            found.append(value)
     return list(dict.fromkeys(found))
 
 
@@ -141,12 +102,13 @@ def exact(value: str) -> str:
     return " ".join(value.split())
 
 
-def grade_records(lines: list[str], witness=None) -> list[tuple[str, str]]:
+def grade_records(lines: list[tuple[str, dict | None]], witness) -> list[tuple[str, str]]:
     records = []
-    row: dict[Any, Any] = {}
+    row: dict[str, str] = {}
     index = 0
     while index < len(lines):
-        text = lines[index].strip()
+        label_at = index
+        text = lines[index][0].strip()
         index += 1
         label, *tail = re.split("[:：]", text, maxsplit=1)
         kind = field_kind(label)
@@ -156,121 +118,69 @@ def grade_records(lines: list[str], witness=None) -> list[tuple[str, str]]:
         if kind in row:
             row.clear()
         value = tail[0].strip() if tail else ""
-        if not value and index < len(lines) and not field_kind(re.split("[:：]", lines[index], maxsplit=1)[0]) and not lines[index].strip().startswith("<"):
-            value = lines[index].strip()
+        if not value and index < len(lines) and not field_kind(re.split("[:：]", lines[index][0], maxsplit=1)[0]) and not lines[index][0].strip().startswith("<"):
+            value = lines[index][0].strip()
             index += 1
+        if index - 1 != label_at or not value:
+            witness(kind + "_label", label, label_at)
         if not value:
             row.clear()
             continue
-        row[kind] = (exact(value), index - 1)
+        row[kind] = exact(value)
+        witness(kind, value, index - 1)
         if row.keys() >= {"grade", "standard"}:
-            records.append((row["grade"][0], row["standard"][0]))
-            if witness:
-                for key, (raw, at) in row.items():
-                    witness(key, raw, at)
+            records.append((row["grade"], row["standard"]))
             row.clear()
     return list(dict.fromkeys(records))
 
 
-def kind_matches(kind: Any, terms: tuple[str, ...]) -> bool:
-    from audit.kinds import PpapDocumentType
-    from audit.presets import customer_presets
+def drawing_title_material(item: AuditInput, reads: OriginalReads) -> list[str]:
+    path = str(item.file_url)
+    # A PDF drawing's title block is often lettered outside the text layer: transcribe its material field.
+    import fitz
 
-    names = [str(kind)]
-    resolved = PpapDocumentType.from_string(str(kind))
-    if resolved != PpapDocumentType.UNKNOWN:
-        names.append(resolved.get_type_name())
-    names.extend(preset.title for preset in customer_presets() if preset.customer == "UAES" and preset.source_type == kind)
-    return any(compact(term) in compact(name) for term in terms for name in names)
+    with fitz.open(path) as document:
+        if not len(document) or not document[0].get_text().strip():
+            return []  # Scanned drawing pages are not an OCR source.
+        page = document[0]
+        image, bbox = drawing_title_image(page)
+    material = transcribe([image], MATERIAL_PROMPT, MATERIAL_SCHEMA).get("material")
+    reads.record({"kind": "pdf_region", "page": 1, "bbox": bbox, "fact": "material"}, material, version_of(item), visual=True)
+    return [material] if material else []
 
 
-class UaesMaterialSpec(UaesControlledDocumentAgent):
-    def related(self, terms: tuple[str, ...]) -> list[Any]:
-        group = self.group_context
-        if group is None:
-            return []
-        own = self.audit_file.audit_id
-        return [item for kind, items in group.by_doc_type.items() if kind_matches(kind, terms) for item in items if item.audit_id != own]
+@dataclass(frozen=True)
+class MaterialGrades:
+    pairs: list[tuple[str, str]]
+    combined: list[str]
 
-    def drawing_material(self, item: Any) -> list[str]:
-        path = str(item.file_url)
-        values = labelled_material(file_lines(path))
-        if values or not path.lower().endswith(".pdf"):
-            return values
-        # A PDF drawing's title block is often lettered outside the text layer: transcribe its material field.
-        import fitz
 
-        with fitz.open(path) as document:
-            if not len(document) or not document[0].get_text().strip():
-                return []  # Scanned drawing pages are not an OCR source.
-            page = document[0]
-            area = fitz.Rect(page.rect.x1 * 0.55, page.rect.y1 * 0.7, page.rect.x1, page.rect.y1)
-            image = page.get_pixmap(dpi=min(200, int(2400 * 72 / area.width)), clip=area).tobytes("png")
-        material = self.transcribe(image, MATERIAL_PROMPT, MATERIAL_SCHEMA, f"图纸{name_of(item)}的材料栏").get("material")
-        return [material] if material else []
+def material_records(item: AuditInput, reads: OriginalReads, *, source: Literal["材料规范", "图纸", "ISIR材料报告"]) -> MaterialGrades | Verdict:
+    version = version_of(item)
+    path = Path(item.file_url)
 
-    def pairs(self, item):
-        locations = []
-        lines = file_lines(str(item.file_url), locations)
-        version = str((item.file_metadata or {}).get("file_version_id") or item.audit_id)
+    cited: dict[int, tuple[str, str]] = {}
 
-        def witness(key, raw, at):
-            if at < len(locations) and locations[at]:
-                self.legacy().witness({**locations[at], "fact": key}, raw, version)
+    def witness(key: str, raw: str, at: int) -> None:
+        # A combined material field can also look like a grade. Cite its position once.
+        cited[at] = (key, raw)
 
-        return lines, grade_records(lines, witness)
-
-    def grade(self) -> tuple[str, str]:
-        drawings, reports = self.related(DRAWING), self.related(ISIR)
-        if not drawings and not reports:
-            return "NA", "同批未提交图纸，也未提交ISIR材料报告，“牌号一致”一项不适用（依据：条文“两者均缺时……记‘不适用’”），不记作通过"
-        _, own = self.pairs(self.audit_file)
-        if len(own) != 1:
-            return "UNABLE", "材料规范中未定位到唯一明确成组的材料牌号与执行标准字段，不能用全文词片段代替"
-        grade, standard = own[0]
-        matched, unread = [], []
-        for typ, items in (("图纸", drawings), ("ISIR材料报告", reports)):
-            for item in items:
-                source = typ + name_of(item)
-                lines, pairs = self.pairs(item)
-                if len(pairs) == 1:
-                    ref_grade, ref_standard = pairs[0]
-                    if (grade, standard) != pairs[0]:
-                        return "NG", f"材料规范牌号“{grade}”、执行标准“{standard}”，与{source}牌号“{ref_grade}”、执行标准“{ref_standard}”不一致"
-                elif not pairs:
-                    raw = self.drawing_material(item) if typ == "图纸" else labelled_material(lines)
-                    # A single combined material field can establish equality only in its entirety;
-                    # do not guess a grade/standard boundary on a different unstructured value.
-                    if len(raw) != 1 or exact(raw[0]) != f"{grade} {standard}":
-                        unread.append(source)
-                        continue
-                else:
-                    unread.append(source)
-                    continue
-                matched.append(source)
-        if unread:
-            return "UNABLE", f"材料规范牌号“{grade}”、执行标准“{standard}”；{'、'.join(unread)}未定位到可唯一对照的牌号与标准字段，不能按全文包含判相同"
-        return "PASS", f"材料规范牌号“{grade}”、执行标准“{standard}”与{'、'.join(matched)}的材料字段一致"
-
-    @rule("材料规范受控章与同批图纸及ISIR材料报告牌号一致")
-    def mspec_1(self, ctx: RuleContext):
-        try:
-            stamp_status, stamp = self.stamp(fails_unidentified=True)
-        except GuardStop as stop:
-            stamp_status, stamp = stop.status, stop.message
-        try:
-            grade_status, grade = self.grade()
-        except GuardStop as stop:
-            grade_status, grade = stop.status, stop.message
-        parts = f"受控章：{stamp.rstrip('。')}；牌号：{grade.rstrip('。')}。"
-        if "NG" in (stamp_status, grade_status):
-            return "NG", "材料规范" + parts
-        if "ERR" in (stamp_status, grade_status):
-            raise GuardStop(Decision.ERR, "材料规范" + parts)
-        if "UNABLE" in (stamp_status, grade_status):
-            raise unable("材料规范" + parts)
-        if grade_status == "NA":
-            return "NA", "材料规范" + parts
-        return "PASS", "材料规范" + parts
-
-    READER = records
+    try:
+        lines = list(material_field_lines(str(path)))
+        pairs = grade_records(lines, witness)
+        combined = []
+        if source != "材料规范" and not pairs:
+            combined = labelled_material(lines, witness)
+        for at, (key, value) in cited.items():
+            _, location = lines[at]
+            if location is not None:
+                if path.suffix.lower() == ".docx":
+                    value = unescape(value)
+                elif key in {"grade", "standard"}:
+                    value = exact(value)
+                reads.record({**location, "fact": key}, value, version)
+        if source == "图纸" and not (pairs or combined) and path.suffix.lower() == ".pdf":
+            combined = drawing_title_material(item, reads)
+    except Exception as exc:
+        return read_failure(exc)
+    return MaterialGrades(pairs, combined)

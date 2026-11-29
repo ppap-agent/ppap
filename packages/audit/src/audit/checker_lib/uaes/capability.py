@@ -4,24 +4,56 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from decimal import Decimal
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 import fitz
 
 from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes import engineering
-from audit.checker_lib.uaes.engineering import _NUMBER, Report, _number
-from audit.checker_lib.uaes.excel import Place, UaesExcelAgent, compact
+from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.excel import UaesExcelAgent
 from audit.checker_lib.uaes.materials import drawing_pages
 from audit.checker_lib.uaes.resources import capability, combine, pgqp1
+from audit.checker_lib.uaes.tables import sheet_extent
 from audit.contracts import AuditInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine.context import unable
+from audit.tools.compare import compact
+
+_NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 
 
-def unable(message: str) -> GuardStop:
-    return GuardStop(Decision.UNABLE, message)
+@dataclass
+class Report:
+    """One capability certification report: each index read as a number, or why it could not be."""
+
+    where: str
+    values: dict[str, Decimal] = field(default_factory=dict)
+    gaps: dict[str, str] = field(default_factory=dict)
+    # Indices the original itself shows as a formula error (#DIV/0!): the original is illegible there.
+    errors: dict[str, str] = field(default_factory=dict)
+    # The readings count is an upper bound: every number in the measured-results area.
+    bounded: bool = False
+
+
+def _number(value: Any) -> Decimal | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return Decimal(str(value))
+    text = "".join(str(value).split()).lstrip(">＞≥=")
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        return None
+
+
+def _placed(text: str, *places: str) -> str:
+    """`text` remembering the cell of the first of `places` that remembers one."""
+    cell = next((place.cell for place in places if isinstance(place, Place) and place.cell is not None), None)
+    return text if cell is None else Place.of(text, *cell)
 
 
 _PGQP1 = "E12"
@@ -188,7 +220,7 @@ class UaesCapability(UaesExcelAgent):
 
     def grid_reports(self, sheet: Sheet) -> list[Report]:
         """574 report pages stacked in one sheet: each "team | No.1 …" grid starts a report."""
-        rows, columns = self.extent(sheet)
+        rows, columns = sheet_extent(sheet)
         team = {compact(alias) for alias in sheet.ctx.resource.columns["组号"].aliases}
         starts = [cell.row_index for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns) if compact(cell.value()) in team]
         reports = []
@@ -296,7 +328,6 @@ class UaesCapability(UaesExcelAgent):
 
     @rule("所有能力认证报告样本数不少于125且Cpk不低于1.33")
     def rule_1(self, ctx: RuleContext):
-        R = self.READER
         failures: list[str] = []
         errors: list[str] = []
         gaps: list[str] = []
@@ -305,19 +336,19 @@ class UaesCapability(UaesExcelAgent):
             if readings is not None and readings < 125:
                 if report.bounded:
                     # A PDF page's readings grid converts with merged cells: its numbers bound the reading cells from above.
-                    failures.append(R._placed(f"工艺能力认证报告{report.where}的实测结果区域（No.1–No.25列）有读数的单元格最多{readings}个，少于125", report.where))
+                    failures.append(_placed(f"工艺能力认证报告{report.where}的实测结果区域（No.1–No.25列）有读数的单元格最多{readings}个，少于125", report.where))
                 else:
                     failures.append(f"工艺能力认证报告{report.where}读数次数（Number of readings）为{readings}，少于125")
             cpk = report.values.get("Cpk")
             if cpk is not None and cpk < _CPK:
                 failures.append(f"工艺能力认证报告{report.where}Process Capability (Cpk)为{cpk}，低于1.33")
-            errors.extend(R._placed(f"{report.where}{report.errors[name]}", report.errors[name], report.where) for name in ("读数次数", "Cpk") if name in report.errors)
+            errors.extend(_placed(f"{report.where}{report.errors[name]}", report.errors[name], report.where) for name in ("读数次数", "Cpk") if name in report.errors)
             if "读数次数" not in report.errors and (readings is None or (report.bounded and readings >= 125)):
                 gap = report.gaps.get("读数次数", "实测结果区域的数值个数只是有读数单元格的上限，不少于125但不能确认")
-                gaps.append(R._placed(f"{report.where}：" + gap, gap, report.where))
+                gaps.append(_placed(f"{report.where}：" + gap, gap, report.where))
             if cpk is None and "Cpk" not in report.errors:
                 gap = report.gaps.get("Cpk", "未读到Cpk")
-                gaps.append(R._placed(f"{report.where}：" + gap, gap, report.where))
+                gaps.append(_placed(f"{report.where}：" + gap, gap, report.where))
         return self.finding(failures, errors, gaps, "样本数与Cpk", "全部工艺能力认证报告样本数不少于125，Cpk均不低于1.33（恰为1.33按达标）。")
 
     def plan_reminders(self, ctx: RuleContext, reports) -> list[str]:
@@ -331,7 +362,7 @@ class UaesCapability(UaesExcelAgent):
             readings = related[0].values.get("读数次数")
             if readings is None:
                 continue
-            rows, columns = self.extent(sheet)
+            rows, columns = sheet_extent(sheet)
             plans: dict[Any, Any] = {}
             for cells in sheet.ws.iter_rows(min_row=1, max_row=rows, max_col=columns):
                 for i, cell in enumerate(cells):
@@ -354,8 +385,6 @@ class UaesCapability(UaesExcelAgent):
                 reminders.append(f"“{sheet.title}”载明多个不同规定样本数，不能确定计划与实际读数是否相符")
         return reminders
 
-    READER = engineering
-
     def statistics_in_sheet(self, sheet):
         labels = {"label": {"descriptivestatistics", "統計値descriptivestatistics"}, "value": {"values"}}
         found = header(sheet, labels, ("label", "value"))
@@ -364,9 +393,9 @@ class UaesCapability(UaesExcelAgent):
         start, cols = found
         report = Report(f"“{sheet.title}”")
         metrics = {
-            "Cpk": {compact(v) for v in self.READER.capability.CPK} | {"cpk"},
-            "Ppk": {compact(v) for v in self.READER.capability.PPK} | {"ppk"},
-            "读数次数": {compact(v) for v in self.READER.capability.READINGS},
+            "Cpk": {compact(v) for v in capability.CPK} | {"cpk"},
+            "Ppk": {compact(v) for v in capability.PPK} | {"ppk"},
+            "读数次数": {compact(v) for v in capability.READINGS},
         }
         possible = False
         fields = {name: [] for name in metrics}
@@ -384,7 +413,7 @@ class UaesCapability(UaesExcelAgent):
             if (number := metric(cell.value)) is not None:
                 report.values[name] = number
             elif cell.data_type == "e":
-                report.errors[name] = self.READER.Place.of(f"{name}为错误值“{cell.value}”", sheet, cell.row, cell.column)
+                report.errors[name] = Place.of(f"{name}为错误值“{cell.value}”", sheet, cell.row, cell.column)
             elif compact(cell.value) in _EMPTY and self.uncomputed(sheet, cell.row, cell.column):
                 report.gaps[name] = f"{name}是没有计算结果的公式"
             elif compact(cell.value) not in _EMPTY:
@@ -436,7 +465,6 @@ class UaesCapability(UaesExcelAgent):
 
     @rule("所有能力认证报告Ppk不低于1.67")
     def rule_2(self, ctx: RuleContext):
-        R = self.READER
         failures, errors, gaps, notes = [], [], [], []
         reports = self.r4_ppk_reports(ctx)
         for report in reports:
@@ -446,12 +474,12 @@ class UaesCapability(UaesExcelAgent):
                 if getattr(report, "ppk_cell", None):
                     self.cite(*report.ppk_cell)
             if "Ppk" in report.errors:
-                errors.append(R._placed(f"{report.where}{report.errors['Ppk']}", report.errors["Ppk"], report.where))
+                errors.append(_placed(f"{report.where}{report.errors['Ppk']}", report.errors["Ppk"], report.where))
             elif ppk is None and getattr(report, "only_cpk", False):
                 failures.append(f"工艺能力认证报告{report.where}仅列出Cpk而没有给出Ppk值")
             elif ppk is None:
                 gap = report.gaps.get("Ppk", "未读到Ppk")
-                gaps.append(R._placed(f"{report.where}：" + gap, gap, report.where))
+                gaps.append(_placed(f"{report.where}：" + gap, gap, report.where))
             elif ppk < _PPK:
                 failures.append(f"工艺能力认证报告{report.where}Performance index (Ppk)为{ppk}，低于1.67")
             # The sample size is PCE:1's count; this clause sets none of its own and only reminds where the
@@ -480,7 +508,7 @@ class UaesCapability(UaesExcelAgent):
     def plan_targets(self, ctx, part):
         targets = {}
         for item in self.batch_files(_PGQP1):
-            with self.reading(ctx, item, self.READER.pgqp1):
+            with self.reading(ctx, item, pgqp1):
                 for ws in ctx.workbook.worksheets:
                     if compact(ws.title) != "pgqp1":
                         continue
@@ -667,7 +695,7 @@ class UaesCapability(UaesExcelAgent):
             if Path(str(item.file_url)).suffix.lower() not in {".xls", ".xlsx", ".xlsm"}:
                 unclear = True
                 continue
-            with self.reading(ctx, item, self.READER.capability):
+            with self.reading(ctx, item, capability):
                 other = self.directory(ctx)
                 if other is None:
                     # A report without a directory cannot be counted as a qualifying volume.
@@ -680,7 +708,7 @@ class UaesCapability(UaesExcelAgent):
         studies = self.report_studies(ctx) if process_only else {}
         expected = None
         for item in plans:
-            with self.reading(ctx, item, self.READER.pgqp1):
+            with self.reading(ctx, item, pgqp1):
                 for ws in ctx.workbook.worksheets:
                     if compact(ws.title) != "pgqp1":
                         continue
@@ -864,7 +892,7 @@ class UaesCapability(UaesExcelAgent):
                 if item.audit_id == self.audit_file.audit_id or item.audit_id in typed:
                     continue
                 try:
-                    pages = drawing_pages(self, item, until_drawing=True)
+                    pages = drawing_pages(item, read_image=self.transcribe, witness=self.legacy().witness, cache=self.__dict__.setdefault("_drawing_pages_cache", {}), until_drawing=True)
                 except GuardStop as stop:
                     if stop.decision == Decision.ERR:
                         raise
@@ -887,7 +915,7 @@ class UaesCapability(UaesExcelAgent):
         directories = self.directory(ctx)
         part = directories[0] if directories else None
         studies = self.report_studies(ctx)
-        with self.reading(ctx, drawings[0], self.READER.capability):
+        with self.reading(ctx, drawings[0], capability):
             sheets = [Sheet(ctx, ws) for ws in ctx.workbook.worksheets if ws.sheet_state == "visible"]
             if len(sheets) != 1 or compact(sheets[0].title) not in {"图纸全部特殊特性", "图纸特殊特性全表", "allmarkedcharacteristics"}:
                 raise unable("图纸未能识别为完整的特殊特性标注表。")

@@ -8,21 +8,23 @@ import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from documents.contracts import FileRef
 from documents.conversion import convert_pdf_to_excel_auto
 from documents.excel import load_excel_workbook
 from documents.files.text_rows import has_word_headers_or_media
+from documents.original import Original
 from documents.pdf import PdfSpec
+from documents.table.address import col_number, ref
 from openpyxl.utils.cell import coordinate_to_tuple
 
 from audit.checker_lib.source_facts import UnknownFact
 from audit.clauses import UnreadableOriginal
 from audit.contracts import AuditEvidence, EvidenceSource
-from audit.document_tools import Original, col_number, ref
 from audit.engine.checkers.pdf_evidence import conversion_limitation, evidence_from_conversion
-from audit.engine.rule_engine import Sheet
+from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.runtime import get_runtime
 from audit.evidence import cell_locator
 from audit.tools.compare import compact
@@ -62,6 +64,19 @@ def table_view(doc: Original, layout: PdfSpec) -> Iterator[tuple[Any, AuditEvide
 
 def blank(value: object) -> bool:
     return value is None or isinstance(value, str) and not value.strip()
+
+
+def decimal_value(value: object) -> Decimal | None:
+    """Read a finite decimal. A percent string is divided by 100. Booleans are unknown."""
+    if isinstance(value, bool):
+        return None
+    try:
+        result = Decimal(str(value).strip().rstrip("%"))
+    except InvalidOperation:
+        return None
+    if not result.is_finite():
+        return None
+    return result / 100 if isinstance(value, str) and value.strip().endswith("%") else result
 
 
 def located_text(data: dict[str, Any], cell_location: Callable[..., dict] | None = None) -> Iterator[tuple[str, dict]]:
@@ -219,3 +234,8 @@ def retain_source(sources: list[EvidenceSource], source: EvidenceSource) -> None
             if redundant is None:
                 raise UnknownFact("关联原件数量超出证据预算，不能丢失一份原件位置后判为通过。")
             sources.pop(redundant)
+
+
+def worksheets(ctx: RuleContext) -> list[Sheet]:
+    """Read each worksheet in source order, using the same evidence scope."""
+    return [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]

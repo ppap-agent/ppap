@@ -7,9 +7,10 @@ from unittest.mock import Mock
 
 import fitz
 import pytest
-from audit.checker_lib.visual_facts import VisualFactsUnavailable, read_original_visual_facts
+from audit.checker_lib.visual_facts import read_original_visual_facts
 from audit.contracts import AuditInput
 from audit.engine.runtime import bind_runtime
+from audit.tools.visual import VisualFactsUnavailable
 from openpyxl import Workbook
 from PIL import Image
 

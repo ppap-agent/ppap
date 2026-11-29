@@ -16,8 +16,14 @@ from typing import Any
 import fitz
 
 from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes.reader import HOLLOW, PLACEHOLDERS, Place, Reader, compact, original_name, resource, unable
+from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.reader import Reader
+from audit.checker_lib.uaes.resources import combine
+from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, cell_text, filled_cells, sheet_extent
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet
+from audit.engine.rule_engine.context import unable
+from audit.tools.batch import original_name, version_of
+from audit.tools.compare import compact
 
 _OTHER = ("other", "其它", "其他")
 
@@ -965,10 +971,6 @@ class WarrantDocument(_ScanFacts):
         return False if cleared else None
 
 
-def version_of(item: Any) -> str:
-    return str((getattr(item, "file_metadata", None) or {}).get("file_version_id") or item.audit_id)
-
-
 _IMAGE_PAGE = object()
 
 
@@ -1010,7 +1012,7 @@ class UaesWarrant(Reader):
 
     DOCUMENT = ((), (), ())
 
-    EXTRA_RESOURCE = resource(DOCUMENT)
+    EXTRA_RESOURCE = combine(DOCUMENT)
 
     SUPPORTED_EXTENSIONS = frozenset({".xlsx", ".xls", ".xlsm", ".docx", ".pdf"})
 
@@ -1295,13 +1297,13 @@ class UaesWarrant(Reader):
         with self.reading(ctx, item, ((), (), ())):
             for ws in ctx.workbook.worksheets:
                 sheet = Sheet(ctx, ws)
-                rows, width = self.extent(sheet)
-                cells = self.cells(sheet)
-                heading = min((cell.row_index for cell in cells if any(word in compact(self.raw(cell)) for word in CP_HEADING)), default=min(rows, 40))
+                rows, width = sheet_extent(sheet)
+                cells = filled_cells(sheet)
+                heading = min((cell.row_index for cell in cells if any(word in compact(cell_text(cell)) for word in CP_HEADING)), default=min(rows, 40))
                 for cell in cells:
                     if cell.row_index >= heading:
                         continue
-                    raw = self.raw(cell)
+                    raw = cell_text(cell)
                     match = re.match(r"(.*?)[:：](.*)", raw, re.S)
                     label, after = (compact(match.group(1)), match.group(2).strip()) if match else (compact(raw), "")
                     if any(word in label for word in CP_NOT_PART):
@@ -1313,8 +1315,8 @@ class UaesWarrant(Reader):
                     if not value:
                         right = next((other for other in cells if other.row_index == cell.row_index and other.col_index > cell.col_index), None)
                         below = sheet.cell(cell.row_index + 1, cell.col_index)
-                        if right is not None and right.col_index - cell.col_index <= 3 and not self.labelish(self.raw(right)):
-                            value, at = self.raw(right), (right.row_index, right.col_index)
+                        if right is not None and right.col_index - cell.col_index <= 3 and not self.labelish(cell_text(right)):
+                            value, at = cell_text(right), (right.row_index, right.col_index)
                         elif below.has_data() and not self.labelish(str(below.value())):
                             value, at = str(below.value()).strip(), (cell.row_index + 1, cell.col_index)
                     if value:

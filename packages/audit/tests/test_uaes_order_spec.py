@@ -1,0 +1,79 @@
+"""The order specification requires a located imprint and closed responsibility slots."""
+
+import json
+
+import fitz
+import pytest
+from audit.checkers.uaes.U14.checker import order_signatures
+from openpyxl import Workbook
+
+
+@pytest.mark.parametrize(
+    ("facts", "status", "reason"),
+    [
+        ({}, "PASS", "供需双方均签字"),
+        ({"contract": True, "controlled": False}, "PASS", "合同章已核实"),
+        ({"controlled": None}, "UNABLE", "印迹尚未核实"),
+        ({"controlled": False}, "NG", "未见受控章"),
+        ({"blank": True, "controlled": None}, "NG", "空白未签"),
+        ({"customer": False}, "NG", "未见供需双方均有负责人签字"),
+        ({"unreadable_imprint": True}, "NG", "印迹但章内标识不可辨"),
+    ],
+)
+def test_office_order_checks_each_responsible_party(tmp_path, monkeypatch, facts, status, reason):
+    path = tmp_path / "订货规范.xlsx"
+    book = Workbook()
+    book.active.append(["供方负责人", "需方负责人"])
+    book.save(path)
+    book.close()
+
+    def observe(item, fields, witness, *, existential_fields, **kwargs):
+        assert existential_fields == set(fields)
+        witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}, "签署", visual=True)
+        return {"supplier": True, "customer": True, "blank": False, "unreadable_imprint": False, "controlled": True, "contract": False, **facts}
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
+    result = order_signatures(path)
+    assert (result.clause_id, result.status, result.checks_performed) == ("ORD:1", status, 1)
+    assert reason in result.suggestions
+    assert json.loads(result.evidence.sources[0].locator)["file_version_id"] == path.name
+
+
+@pytest.mark.parametrize(("clipped", "extra_page", "status"), [(False, False, "PASS"), (True, False, "UNABLE"), (False, True, "UNABLE")])
+def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path, monkeypatch, clipped, extra_page, status):
+    path = tmp_path / "订货规范.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        for height, label in [(50, "supplier signature"), (200, "customer signature"), (350, "controlled stamp")]:
+            page.insert_text((50, height), label)
+        if extra_page:
+            doc.new_page()
+        doc.save(path)
+
+    def transcribe(images, prompt, schema, *, name="transcription"):
+        if name == "order_fields":
+            return {
+                "pages": [
+                    {
+                        "page": 1,
+                        "slots_complete": True,
+                        "seals_complete": True,
+                        "objects": [
+                            {"kind": "supplier_slot", "label": "supplier signature", "state": "signed", "bbox": [0.07, 0.03, 0.30, 0.07]},
+                            {"kind": "customer_slot", "label": "customer signature", "state": "signed", "bbox": [0.07, 0.21, 0.30, 0.25]},
+                            {"kind": "controlled_stamp", "label": "受控", "state": "visible", "bbox": [0.07, 0.39, 0.30, 0.43]},
+                        ],
+                    }
+                ]
+            }
+        return {"visible": not (clipped and "需方" in prompt)}
+
+    monkeypatch.setattr("audit.checker_lib.uaes.order_spec.transcribe", transcribe)
+    result = order_signatures(path)
+    assert result.status == status
+    locators = [json.loads(source.locator) for source in result.evidence.sources]
+    confirmed = {source["fact"] for source in locators if source["kind"] == "pdf_region"}
+    assert confirmed == ({"supplier_slot", "controlled_stamp"} if clipped else {"customer_slot", "supplier_slot", "controlled_stamp"})
+    assert result.checks_performed == len(locators)
+    if extra_page:
+        assert "第2页未能看过" in result.suggestions

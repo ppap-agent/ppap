@@ -1,9 +1,24 @@
 """Physical rows, PDF text lines, and Word body paragraphs of an original file."""
 
+import re
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import fitz
+
+from documents.excel import load_excel_workbook
+
+
+def worksheet_rows(path: str) -> Iterator[tuple[str, Iterator[tuple[str, ...]]]]:
+    """Yield every worksheet, including empty sheets. Consume its rows before advancing."""
+    book = load_excel_workbook(path)
+    try:
+        for sheet in book.worksheets:
+            rows = (tuple("" if value is None else str(value).strip() for value in row) for row in sheet.iter_rows(values_only=True))
+            yield sheet.title, rows
+    finally:
+        book.close()
 
 
 def pdf_page_text(path: str) -> list[str]:
@@ -21,6 +36,73 @@ def scanned_pages(path: str | Path) -> list[int]:
         return []
     with fitz.open(path) as document:
         return [page.number + 1 for page in document if page_scanned(page)]
+
+
+def pdf_line_regions(path: str) -> Iterator[tuple[int, list[tuple[str, list[float]]]]]:
+    """Yield each page with its ordered text lines and their original bounding boxes."""
+    with fitz.open(path) as document:
+        for page in document:
+            lines = [("".join(span["text"] for span in line["spans"]).strip(), list(line["bbox"])) for block in page.get_text("dict", flags=0)["blocks"] for line in block.get("lines", [])]
+            yield page.number + 1, lines
+
+
+def word_body_paragraphs(path: str | Path) -> Iterator[tuple[str, dict]]:
+    """Return the literal paragraph text in source order, including paragraphs inside tables."""
+    with zipfile.ZipFile(path) as archive:
+        xml = archive.read("word/document.xml")
+    matches = list(re.finditer(rb"<w:p[ >].*?</w:p>", xml, re.S))
+    for match, location in zip(matches, _word_paragraph_locations(xml, matches), strict=True):
+        yield re.sub(rb"<[^>]+>", b"", match.group()).decode("utf-8", "ignore"), location
+
+
+def _word_paragraph_locations(xml: bytes, matches: list[re.Match[bytes]]) -> Iterator[dict]:
+    """Bind literal byte ranges to Word's body paragraphs and logical (merged) table cells."""
+    from xml.parsers import expat
+
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import qn
+    from lxml.etree import XMLSyntaxError
+
+    # Expat exposes byte positions. python-docx owns Word's paragraph numbering and table grid.
+    # Join by XML element order, so equal text in several paragraphs cannot pick the wrong one.
+    offsets: list[int] = []
+    open_paragraphs: list[int] = []
+    closing_tags: dict[int, int] = {}
+    word_paragraph = "http://schemas.openxmlformats.org/wordprocessingml/2006/main p"
+    parser = expat.ParserCreate(namespace_separator=" ")
+
+    def start(name, attributes):
+        if name == word_paragraph:
+            offsets.append(parser.CurrentByteIndex)
+            open_paragraphs.append(parser.CurrentByteIndex)
+
+    def end(name):
+        if name == word_paragraph:
+            closing_tags[open_paragraphs.pop()] = parser.CurrentByteIndex
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    by_offset: dict[int, dict] = {}
+    try:
+        parser.Parse(xml, True)
+        root = parse_xml(xml)
+        body = root.find(qn("w:body"))
+        if body is not None:
+            native = {p: {"kind": "docx_paragraph", "paragraph": i} for i, p in enumerate(body.p_lst, 1)}
+            for table_no, table in enumerate(body.tbl_lst, 1):
+                for row_no, row in enumerate(table.tr_lst, 1):
+                    for cell in row.tc_lst:
+                        location = {"kind": "docx_cell", "table": table_no, "row": row_no, "column": cell.grid_offset + 1}
+                        native.update((p, location) for p in cell.p_lst)
+            by_offset = {offset: native[p] for offset, p in zip(offsets, root.iter(qn("w:p")), strict=True) if p in native}
+    except (expat.ExpatError, XMLSyntaxError, ValueError):
+        # Part text can remain readable when its Word layout cannot be reconstructed.
+        pass
+    for match in matches:
+        if match.start() in by_offset and closing_tags.get(match.start()) == match.end() - len(b"</w:p>"):
+            yield by_offset[match.start()]
+        else:
+            yield {"kind": "file_version", "part": "word/document.xml", "bytes": f"{match.start()}-{match.end() - 1}"}
 
 
 def unread_text_reason(path: str | Path) -> str | None:
@@ -47,3 +129,20 @@ def unread_text_reason(path: str | Path) -> str | None:
 def has_word_headers_or_media(path: str | Path) -> bool:
     with zipfile.ZipFile(path) as archive:
         return any(name.startswith(("word/header", "word/footer", "word/media/")) for name in archive.namelist())
+
+
+def original_text(path: str) -> str:
+    """The plain text of a same-round original: a PDF's text layer, a spreadsheet's cells, a Word document's paragraphs."""
+    suffix = Path(path).suffix.lower()
+    if suffix == ".pdf":
+        return "\n".join(pdf_page_text(path))
+    if suffix in {".xlsx", ".xlsm", ".xls"}:
+        book = load_excel_workbook(path)
+        try:
+            return "\n".join(str(cell.value) for sheet in book.worksheets for row in sheet.iter_rows() for cell in row if cell.value is not None)
+        finally:
+            book.close()
+    if suffix == ".docx":
+        with zipfile.ZipFile(path) as archive:
+            return re.sub(r"<[^>]+>", " ", archive.read("word/document.xml").decode("utf-8", "ignore"))
+    return ""

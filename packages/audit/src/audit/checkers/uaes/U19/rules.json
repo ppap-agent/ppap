@@ -18,8 +18,5 @@
       "severity": "A"
     }
   ],
-  "directory_coverage": "complete",
-  "checker_binding": {
-    "CEA:1": "checker:create_audit"
-  }
+  "directory_coverage": "complete"
 }

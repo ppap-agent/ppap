@@ -3,32 +3,39 @@
 from __future__ import annotations
 
 import re
-import unicodedata
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes import records
-from audit.checker_lib.uaes.records import UaesDocxAgent, UaesRecordAgent
-from audit.checker_lib.uaes.resources import records as resources
+from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.scoped_text import read_facts
-from audit.engine.rule_engine import Decision, GuardStop, RuleContext
+from audit.engine.rule_engine import GuardStop
+from audit.tools.compare import compact
+from audit.tools.read import FormText
+
+BLOCKS = ("零件基础信息", "供应商基础信息", "包装设计的基本要求", "针对该零件包装的特殊要求", "包装方案信息", "包装材料清单")
+
+
+def supplier_roles(form: FormText, reads: OriginalReads) -> list[str]:
+    found: set[str] = set()
+    for text, locator in form.entries:
+        for line in text.splitlines():
+            # A customer approval field can stay blank at supplier submission.
+            if re.search(r"客户|顾客|uaes|customer", line, re.I):
+                continue
+            for label in re.split(r"[:：/\s]+", line):
+                role = signer(label)
+                if role and role not in found:
+                    reads.record(locator, line)
+                    found.add(role)
+    return [role for role in SIGNERS if role in found]
+
 
 # The supplier's sign-off columns the clause names; UAES's approval column may stay blank and is not read.
 SIGNERS = ("编制", "审核", "批准")
 
 
 SEAL = "供应商的编制、审核、批准签署区（含共用盖章处）至少有一处真实的受控印章或公章（电子签章图层也算）；只有“盖章处”文字或空白不算。"
-
-
-def compact(value: Any) -> str:
-    """Comparable text: width-folded, spaces removed, case-folded, trailing colon dropped (as the UAES reader)."""
-    return "".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split()).casefold().rstrip(":：")
-
-
-def unable(message: str) -> GuardStop:
-    return GuardStop(Decision.UNABLE, message)
 
 
 def signer(text: str) -> str | None:
@@ -40,20 +47,6 @@ def signer(text: str) -> str | None:
 def sign_fields(names: list[str]) -> dict[str, str]:
     fields = {f"sign_{index}": f"供应商侧“{name}”签署栏有手写签字或电子手写签名图层；纯打印体姓名、空白为false。" for index, name in enumerate(names)}
     return {**fields, "seal": SEAL}
-
-
-def judge_signatures(names: list[str], values: dict[str, Any]) -> tuple[str, str]:
-    unsigned = [name for index, name in enumerate(names) if values.get(f"sign_{index}") is False]
-    problems = []
-    if unsigned:
-        problems.append("、".join(f"“{name}”" for name in unsigned) + "栏没有手写签字")
-    if values.get("seal") is False:
-        problems.append("编制、审核、批准签署区没有受控印章或公章")
-    if problems:
-        return "NG", "；".join(problems)
-    if any(values.get(field) is not True for field in sign_fields(names)):
-        return "UNABLE", "编制、审核、批准签署栏的签字或印章尚未能从原件全部核实，需人工复核"
-    return "PASS", "编制、审核、批准签署栏均有手写签字，签署区有印章"
 
 
 SECTIONS = (
@@ -98,7 +91,7 @@ class _BodyReading(BaseModel):
     facts: list[_BodyFact]
 
 
-def read_body_blocks(facts, records, missing):
+def read_body_blocks(reads: OriginalReads, records, missing):
     """Read only otherwise-unclassified body records. Each value must occur in its cited row."""
     sources = {f"r{i}": " | ".join(v for v, _ in row) for i, row in enumerate(records)}
     if not sources:
@@ -136,36 +129,20 @@ def read_body_blocks(facts, records, missing):
             return set(), False
         # Retain the original record, including the heading when it identifies the value's role.
         for value, loc in row:
-            facts.witness(loc, value, facts.version)
+            reads.record(loc, value)
         found.add(kind)
     # Only an identified substantive record proves presence. Unclassified prose cannot prove absence.
     return found, missing <= found
 
 
-def package_content(facts, blocks):
+def missing_sections(form: FormText, reads: OriginalReads) -> tuple[list[str], bool]:
     """Read the native document title and local heading/field-value rows, never a flattened keyword list."""
-    groups = {}
-    for value, loc in facts.observations():
-        kind = loc["kind"]
-        if kind not in {"xlsx_cell", "xls_cell", "pdf_block", "docx_cell", "docx_paragraph"} or facts.format == ".pdf" and kind != "pdf_block":
-            continue
-        if kind in {"xlsx_cell", "xls_cell"}:
-            group, row = ("sheet", loc["sheet"]), int(re.search(r"\d+$", loc["cell"])[0])
-        elif kind == "docx_cell":
-            group, row = ("table", loc["table"]), loc["row"]
-        elif kind == "docx_paragraph":
-            group, row = ("body", 0), loc["paragraph"]
-        else:
-            group, row = ("page", loc["page"]), loc["block"]
-        for n, line in enumerate(value.splitlines() or [value]):
-            if compact(line):
-                groups.setdefault(group, {}).setdefault((row, n), []).append((line, loc))
     titles, explicit, seen = [], [], set()
     unresolved = []
 
     def cite(entry):
         value, loc = entry
-        facts.witness(loc, value, facts.version)
+        reads.record(loc, value)
 
     def column(entry):
         loc = entry[1]
@@ -175,7 +152,7 @@ def package_content(facts, blocks):
         value = compact(value)
         return value and value not in EMPTY | GENERIC_FIELDS and not block_indices(value, 0) and not block_indices(value, 1) and not signer(value)
 
-    for (kind, number), source_rows in groups.items():
+    for (kind, number), source_rows in form.rows_by_part().items():
         active = None
         orphan_heading = None
         positions = sorted(source_rows)
@@ -184,10 +161,10 @@ def package_content(facts, blocks):
         for pos, row in enumerate(rows):
             texts = [compact(value) for value, _ in row]
             for j, (value, loc) in enumerate(row):
-                label = TITLE_FIELD.fullmatch(compact(value))
-                if label:
-                    if label[1]:
-                        explicit.append((label[1], loc))
+                title = TITLE_FIELD.fullmatch(compact(value))
+                if title:
+                    if title[1]:
+                        explicit.append((value, loc))
                     elif j + 1 < len(row):
                         explicit.append(row[j + 1])
             if pos == 0 and (kind != "page" or number == 1):
@@ -229,7 +206,8 @@ def package_content(facts, blocks):
                             claimed.add(id(candidate))
                         seen.update(fields)
                         cite(entry)
-                        cite(candidate)
+                        if candidate[1] != entry[1]:
+                            cite(candidate)
                 elif data(t) and not TITLE_FIELD.fullmatch(t):
                     if active is not None and (starts or (active not in seen and not sep)):
                         seen.add(active)
@@ -250,121 +228,11 @@ def package_content(facts, blocks):
     primary = [item for kind, item in titles if kind == "body"]
     allowed_titles = explicit or primary or [item for _kind, item in titles]
     has_title = next((entry for entry in allowed_titles if "包装方案" in compact(entry[0])), None)
-    if has_title:
-        cite(has_title)
+    for entry in [has_title] if has_title else allowed_titles:
+        cite(entry)
     complete = True
-    if has_title and len(seen) < len(blocks):
-        supplements, complete = read_body_blocks(facts, unresolved, set(range(len(blocks))) - seen)
+    if has_title and len(seen) < len(BLOCKS):
+        supplements, complete = read_body_blocks(reads, unresolved, set(range(len(BLOCKS))) - seen)
         seen.update(supplements)
-    missing = ([] if has_title else ["含“包装方案”的文件内容标题"]) + [f"“{block}”实质内容" for i, block in enumerate(blocks) if i not in seen]
-    if missing:
-        gaps = "、".join(missing)
-        return ("UNABLE", f"未能在可读取内容中确认{gaps}，原件仍有未读取内容。") if not complete or facts.has_unread_content() else ("NG", f"原件缺少{gaps}。")
-    return "PASS", "原件标题含“包装方案”，六个内容块均有实际内容。"
-
-
-class UaesPackaging(UaesRecordAgent):
-    """The reader and clause checks of this document type."""
-
-    @rule("包装方案标题与六个内容块")
-    def rule_1(self, ctx: RuleContext):
-        # The 包装方案信息 block repeats the title words; it is not the title.
-        if not self.titled(ctx, resources.PACKAGING_TITLE, block="包装方案信息"):
-            if self.mentioned(ctx, resources.PACKAGING_TITLE):
-                raise unable("原件提到“包装方案”，但标题位置（工作表名、各表前8行或PDF首页开头）未见；正文提及不能代替文件标题，需人工复核。")
-            return self.absent("“包装方案”标题")
-        missing = [name for name in resources.PACKAGING_BLOCKS if not self.mentioned(ctx, name)]
-        if missing:
-            return self.absent("、".join(f"“{name}”" for name in missing) + "内容块")
-        return "PASS", "原件标题含“包装方案”，并有" + "、".join(f"“{name}”" for name in resources.PACKAGING_BLOCKS) + "六个内容块。"
-
-    def signers(self, ctx: RuleContext) -> list[str]:
-        """The supplier sign-off columns the original writes: cells, or lines of a PDF's text."""
-        found: list[str] = []
-        for sheet in self.sheets(ctx):
-            for cell in self.cells(sheet):
-                name = signer(self.text(cell))
-                if name and name not in found:
-                    cell.value()
-                    found.append(name)
-        if str(self.audit_file.file_url).lower().endswith(".pdf"):
-            import fitz
-
-            with fitz.open(str(self.audit_file.file_url)) as document:
-                for line in "".join(page.get_text() for page in document).splitlines():
-                    for part in re.split(r"[:：\s/]+", line):
-                        name = signer(part)
-                        if name and name not in found:
-                            found.append(name)
-        return [name for name in SIGNERS if name in found]
-
-    def lacking(self, what: str) -> tuple[str, str]:
-        """NG when the whole original was read as text and does not write `what`; else UNABLE."""
-        try:
-            return self.absent(what)
-        except GuardStop as stop:
-            return stop.status, stop.message
-
-    def visual_values(self, fields: dict[str, str]) -> tuple[dict[str, Any], set[str]]:
-        return self._from_legacy(lambda agent: agent.visual_observation(fields))
-
-    READER = records
-
-    @rule("包装方案标题、六个内容块与供应商签署")
-    def pkg_1(self, ctx: RuleContext):
-        try:
-            content_status, content = self._from_legacy(lambda agent: package_content(agent.native(), self.READER.resources.PACKAGING_BLOCKS))
-        except GuardStop as stop:
-            content_status, content = stop.status, stop.message
-        names = self.signers(ctx)
-        if not names:
-            sign_status, sign = self.lacking("供应商编制、审核、批准签署栏")
-        else:
-            try:
-                values, _unreadable = self.visual_values(sign_fields(names))
-                sign_status, sign = judge_signatures(names, values)
-            except GuardStop as stop:
-                sign_status, sign = stop.status, "签字和印章未能读取：" + stop.message.rstrip("。")
-            missing = [name for name in SIGNERS if name not in names]
-            if missing and sign_status != "NG":
-                sign_status, sign = self.lacking("、".join(f"“{name}”" for name in missing) + "签署栏")
-        problems = [text.rstrip("。") for status, text in ((content_status, content), (sign_status, sign)) if status == "NG"]
-        if problems:
-            return "NG", "包装方案" + "；".join(problems) + "。"
-        if "ERR" in (content_status, sign_status):
-            raise GuardStop(Decision.ERR, "；".join(text.rstrip("。") for status, text in ((content_status, content), (sign_status, sign)) if status != "PASS") + "。")
-        if "UNABLE" in (content_status, sign_status):
-            raise unable("；".join(text.rstrip("。") for status, text in ((content_status, content), (sign_status, sign)) if status == "UNABLE") + "。")
-        return "PASS", content.rstrip("。") + "；" + sign + "。"
-
-
-class UaesPackagingDocx(UaesDocxAgent):
-    """The reader and clause checks of this document type."""
-
-    @rule("包装方案标题与六个内容块")
-    def rule_1(self):
-        facts = self.native()
-        facts.require_title(resources.PACKAGING_TITLE)
-        for phrase in resources.PACKAGING_BLOCKS:
-            facts.require_text(phrase)
-        return "PASS", "已读取包装方案标题及原规则要求的六个内容块。"
-
-    READER = records
-
-    @rule("包装方案标题、六个内容块与供应商签署")
-    def pkg_1(self):
-        facts = self.native()
-        status, content = package_content(facts, self.READER.resources.PACKAGING_BLOCKS)
-        if status == "NG":
-            return status, content
-        names = [name for name in SIGNERS if facts.contains(name)]
-        if not names:
-            return "NG", "包装方案原件中没有供应商编制、审核、批准签署栏。"
-        values, _unreadable = self.visual_observation(sign_fields(names))
-        sign_status, sign = judge_signatures(names, values)
-        missing = [name for name in SIGNERS if name not in names]
-        if sign_status == "NG" or missing:
-            return "NG", "包装方案" + "；".join([*([sign] if sign_status == "NG" else []), *(["原件中没有" + "、".join(missing) + "签署栏"] if missing else [])]) + "。"
-        if sign_status == "UNABLE":
-            return "UNABLE", sign + "。"
-        return status, content.rstrip("。") + "；" + sign + "。"
+    missing = ([] if has_title else ["含“包装方案”的文件内容标题"]) + [f"“{block}”实质内容" for i, block in enumerate(BLOCKS) if i not in seen]
+    return missing, complete and not form.unread

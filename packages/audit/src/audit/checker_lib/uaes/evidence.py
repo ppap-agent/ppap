@@ -5,9 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, cast
 
+from documents.original import Original
+
 from audit.clause_scope import ClauseScope
 from audit.contracts import AuditEvidence, EvidenceDiagnostic, EvidenceSource
-from audit.document_tools import Original
 from audit.tools.read import evidence_source, retain_source
 
 
@@ -50,3 +51,26 @@ class OriginalReads:
     def include(self, sources: Sequence[EvidenceSource]) -> None:
         for source in sources:
             retain_source(self.sources, source)
+
+    @property
+    def evidence(self) -> AuditEvidence:
+        return original_evidence(self.doc.path.suffix.lower()[1:], self.sources)
+
+    @property
+    def scope(self) -> ClauseScope:
+        scope = ClauseScope()
+        for _ in self.sources:
+            scope.record_execution()
+        return scope
+
+
+class Place(str):
+    """A place written into a basis ("第12行") that remembers the cell it names, so the basis can cite it."""
+
+    cell: tuple[Any, int, int] | None = None
+
+    @classmethod
+    def of(cls, text: str, sheet: Any, row: int, column: int) -> "Place":
+        place = cls(text)
+        place.cell = (sheet, row, column)
+        return place

@@ -17,13 +17,17 @@ from xml.etree import ElementTree
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes.excel import Place, UaesExcelAgent, compact, original_name, unable
-from audit.checker_lib.uaes.materials import related_by_content
+from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.excel import UaesExcelAgent
 from audit.checker_lib.uaes.resources import combine, drawing_for_materials, flowchart_counterpart, pfmea_counterpart, pgqp1, pgqp1_counterpart
 from audit.checker_lib.uaes.resources import control_plan as resources
 from audit.checker_lib.uaes.scoped_text import read_facts
+from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine.context import unable
+from audit.tools.batch import candidate_files, original_name
+from audit.tools.compare import compact
 
 _PFD, _PFMEA, _PGQP1 = "过程流程图", "潜在过程失效模式及后果分析", "E12"
 
@@ -769,7 +773,7 @@ class UaesControlPlan(UaesExcelAgent):
             section = self.section(sheet, "控制计划区")
             columns = section.columns("工序名称", optional=_COLUMNS)
             start = max(column.data_start_row for column in columns.values())
-            _rows, width = self.extent(sheet)
+            _rows, width = sheet_extent(sheet)
             header = [self._cells(sheet, row, width) for row in range(1, start)]
             kept, repeated = [], set()
             for row in section.rows_from(columns):
@@ -834,7 +838,7 @@ class UaesControlPlan(UaesExcelAgent):
         texts = []
         for sheet in self.plan_sheets(ctx):
             header = self.section(sheet, "控制计划区").resolved.header_row
-            _rows, width = self.extent(sheet)
+            _rows, width = sheet_extent(sheet)
             texts += [compact(cell.value()) for cell in sheet.scan_non_empty(row_min=header - 3, row_max=header + 2, col_min=1, col_max=width)]
         return texts
 
@@ -845,7 +849,7 @@ class UaesControlPlan(UaesExcelAgent):
     def fields(self, sheet: Sheet, aliases: tuple[str, ...], *, last_row: int | None = None) -> list[tuple[str, str]]:
         """(value, place) of each label of `aliases`: after its colon, on its last line, right of it, or below it."""
         wanted = sorted((compact(alias) for alias in aliases), key=len, reverse=True)
-        rows, width = self.extent(sheet)
+        rows, width = sheet_extent(sheet)
         found: list[tuple[str, str]] = []
         for cell in sheet.scan_non_empty(row_min=1, row_max=rows if last_row is None else min(rows, last_row), col_min=1, col_max=width):
             raw = unicodedata.normalize("NFKC", str(cell.value())).strip()
@@ -927,7 +931,7 @@ class UaesControlPlan(UaesExcelAgent):
             if not str(item.file_url).lower().endswith(".pdf"):
                 texts = []
                 for sheet in sheets:
-                    rows, width = self.extent(sheet)
+                    rows, width = sheet_extent(sheet)
                     texts += [str(cell.value()) for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=width)]
                 return set(_PART.findall(unicodedata.normalize("NFKC", " ".join(texts)).upper()))
         return set(_PART.findall(unicodedata.normalize("NFKC", self.pdf_text(item)).upper()))
@@ -997,7 +1001,7 @@ class UaesControlPlan(UaesExcelAgent):
             if staged:
                 return [caption for caption, state in staged if state], [], f"“{sheets[0].title}”类型复选框"
         for sheet in sheets:
-            rows, width = self.extent(sheet)
+            rows, width = sheet_extent(sheet)
             for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=width):
                 raw = unicodedata.normalize("NFKC", str(cell.value()))
                 options = re.findall(rf"([{_MARKS}])\s*([^{_MARKS}]+)", raw)
@@ -1250,8 +1254,7 @@ class UaesControlPlan(UaesExcelAgent):
         path = str(item.file_url)
         if (path, id(document)) not in cache:
             from documents.pdf import extract_pdf_tables
-
-            from audit.pdf_tables import converted_cell_sources
+            from documents.pdf.observations import converted_cell_sources
 
             _artifact, _book, spec = self.convert(path, document)
             cache[(path, id(document))] = {} if spec is None else converted_cell_sources(extract_pdf_tables(Path(path).read_bytes(), spec=spec))
@@ -1337,7 +1340,7 @@ class UaesControlPlan(UaesExcelAgent):
         if not path.lower().endswith((".xlsx", ".xlsm")):
             return None
         header = section.resolved.header_row
-        _height, width = self.extent(sheet)
+        _height, width = sheet_extent(sheet)
         numbers = [column for column in range(1, width + 1) if "特性编号" in _fold(sheet.ws.cell(header, column).value)]
         if not numbers:
             return None
@@ -1489,7 +1492,7 @@ class UaesControlPlan(UaesExcelAgent):
             for sheet in self.counterpart_sheets(ctx, "U08PFMEA", "PFMEA"):
                 section = self.section(sheet, "U08PFMEA区")
                 column = section.column("U08PFMEA工序")
-                _height, width = self.extent(sheet)
+                _height, width = sheet_extent(sheet)
                 classes = section.column("U08PFMEA分类").header_col
                 classified = [row for row in section.rows("U08PFMEA分类") if compact(str(row.value("U08PFMEA分类") or "").strip()) not in _PLACEHOLDERS]
                 if fmea_pdf:
@@ -1576,7 +1579,7 @@ class UaesControlPlan(UaesExcelAgent):
         """The column of the control plan's sample size (SAMPLE SIZE / 样本容量 / 数量), or None."""
         section = self.section(sheet, "控制计划区")
         header = section.resolved.header_row
-        _rows, width = self.extent(sheet)
+        _rows, width = sheet_extent(sheet)
         heads = {}
         for cell in sheet.scan_non_empty(row_min=max(1, header - 3), row_max=header + 1, col_min=1, col_max=width):
             heads.setdefault(cell.col_index, []).append(compact(cell.value()))
@@ -1593,7 +1596,7 @@ class UaesControlPlan(UaesExcelAgent):
             for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
                 section = self.section(sheet, "重要特性区")
                 header = section.resolved.header_row
-                _height, width = self.extent(sheet)
+                _height, width = sheet_extent(sheet)
                 every_col = other_col = None
                 for cell in sheet.scan_non_empty(row_min=header, row_max=header + 2, col_min=1, col_max=width):
                     text = compact(cell.value())
@@ -1730,7 +1733,7 @@ class UaesControlPlan(UaesExcelAgent):
         found_table = False
         with self.reading(ctx, plan, pgqp1):
             for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
-                height, width = self.extent(sheet)
+                height, width = sheet_extent(sheet)
                 cells = sheet.scan_non_empty(row_min=1, row_max=height, col_min=1, col_max=width)
 
                 def heading(cell):
@@ -1943,7 +1946,7 @@ class UaesControlPlan(UaesExcelAgent):
             header = section.resolved.header_row
             columns = section.columns("工序名称", optional=("CP工序号", "评价测量技术"))
             op_col = columns["工序名称"].header_col
-            width = self.extent(sheet)[1]
+            width = sheet_extent(sheet)[1]
             resource_cols = [set(), set()]
             for cell in sheet.scan_non_empty(row_min=max(1, header - 3), row_max=header + 2, col_min=1, col_max=width):
                 for way, labels in enumerate(aliases):
@@ -1964,7 +1967,7 @@ class UaesControlPlan(UaesExcelAgent):
             # A numbered operation with no evaluation-method value can be absent from plan()'s
             # characteristic rows altogether. The written operation still falls under CP:1.
             if step := columns.get("CP工序号"):
-                for idx in range(max(col.data_start_row for col in columns.values()), self.extent(sheet)[0] + 1):
+                for idx in range(max(col.data_start_row for col in columns.values()), sheet_extent(sheet)[0] + 1):
                     number = sheet.ws.cell(idx, step.header_col).value
                     name = sheet.ws.cell(idx, op_col).value
                     if name and number is not None and re.match(r"^(?:op\s*)?\d+(?:[.\-\s]|$)", str(number).strip(), re.I):
@@ -2016,7 +2019,7 @@ class UaesControlPlan(UaesExcelAgent):
 
     def _fields(self, sheet, aliases, *, stop=None):
         """An explicit field label and the inline value or a directly aligned field area."""
-        rows, cols = self.extent(sheet)
+        rows, cols = sheet_extent(sheet)
         end = min(rows, stop) if stop is not None else rows
         for cell in sheet.scan_non_empty(row_min=1, row_max=end, col_min=1, col_max=cols):
             whole, inline = _label(cell.value(), aliases)
@@ -2154,7 +2157,7 @@ class UaesControlPlan(UaesExcelAgent):
 
     def _paired_drawing(self, ctx, part, name, project):
         """Never use the date of a different part, name, project, or an ambiguous drawing version."""
-        candidates = related_by_content(self, ("图纸", "drawing"))
+        candidates = candidate_files(self.group_context, self.audit_file.audit_id, ("图纸", "drawing"), customer="UAES")
         if not candidates.items:
             self.need("图纸", part=part or None)
             return "NG", "同批次未提交图纸独立文件，第3项不满足", None
@@ -2255,7 +2258,7 @@ class UaesControlPlan(UaesExcelAgent):
 
     def _drawing_features(self, ctx, require_cpk):
         """One same-project/part independent drawing with an explicitly complete native inventory."""
-        candidates = related_by_content(self, ("图纸", "drawing"))
+        candidates = candidate_files(self.group_context, self.audit_file.audit_id, ("图纸", "drawing"), customer="UAES")
         if not candidates.items:
             self.need("图纸")
             return "NG", "同批次未提交图纸独立文件。", []
@@ -2309,7 +2312,7 @@ class UaesControlPlan(UaesExcelAgent):
         # Only a stand-alone top heading qualifies; never treat a detail row or note as a completeness declaration.
         if _fold(sheet.title) in _DRAWING_TABLES:
             return True
-        rows, width = self.extent(sheet)
+        rows, width = sheet_extent(sheet)
         if (rows, width) != (sheet.ws.max_row, sheet.ws.max_column) or rows * width > 1_000_000:
             return False
         for row in sheet.ws.iter_rows(values_only=True):
@@ -2319,7 +2322,7 @@ class UaesControlPlan(UaesExcelAgent):
         return False
 
     def _structured_features(self, sheet, require_cpk):
-        rows, width = self.extent(sheet)
+        rows, width = sheet_extent(sheet)
         if (rows, width) != (sheet.ws.max_row, sheet.ws.max_column) or rows * width > 1_000_000:
             return None
         columns = {}

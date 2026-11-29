@@ -1,0 +1,111 @@
+"""The actual rejection column, approval route and the selected part's deviation list."""
+
+import json
+
+import pytest
+from audit.checker_lib.uaes.engineering_approval import RemarkFact
+from audit.checkers.uaes.U19.checker import engineering_approval
+from audit.contracts import AuditInput, GroupContextInput
+from openpyxl import Workbook
+from openpyxl.styles import PatternFill
+
+
+def cover(book, remark):
+    sheet = book.active
+    sheet.title = "封面"
+    sheet.append(["零件号\nPart No.", "P1"])
+    sheet.append(["零件名称\nPart name", "壳体"])
+    sheet.append(["报告内容", "批准", "带条件批准", "否决"])
+    for category in ("尺寸", "材料", "性能", "试装"):
+        sheet.append([category])
+    sheet.append(["审核："])
+    sheet.append(["UAES 批准的前提/备注：" + remark])
+    return sheet
+
+
+def deviation(book, title, part, deadline):
+    sheet = book.create_sheet(title)
+    sheet.append(["零件号\nPart No.", part])
+    sheet.append(["零件名称\nPart name", "壳体"])
+    sheet.append(["偏差项", "UAES评估确认", "是否需要偏差", "备注"])
+    sheet.append(["尺寸X", "认可", "需要", "临时偏差至" + deadline])
+
+
+def save(book, path):
+    book.save(path)
+    book.close()
+    return path
+
+
+def test_confirmed_rejection_survives_another_missing_category(tmp_path):
+    book = Workbook()
+    sheet = cover(book, "完全认可")
+    sheet["D5"] = "×"
+    sheet.delete_rows(7)
+    item = engineering_approval(save(book, tmp_path / "认可.xlsx"))
+    assert item.status == "NG" and "材料有否决标记" in item.suggestions
+    assert any(json.loads(s.locator).get("cell") == "D5" for s in item.evidence.sources)
+
+
+@pytest.mark.parametrize(("answer", "expected"), [(True, "NG"), (None, "UNABLE")])
+def test_coloured_reject_cell_requires_located_visual_fact(tmp_path, monkeypatch, answer, expected):
+    book = Workbook()
+    sheet = cover(book, "完全认可")
+    sheet["D5"].fill = PatternFill("solid", fgColor="FF8080")
+
+    def marks(item, fields, witness, **kwargs):
+        witness({"kind": "xlsx_cell", "sheet": "封面", "cell": "D5"}, "材料否决栏", visual=True)
+        return {key: answer if key == "材料" else False for key in fields}
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", marks)
+    result = engineering_approval(save(book, tmp_path / "认可.xlsx"))
+    assert result.status == expected
+    assert any(s.kind == "visual" for s in result.evidence.sources)
+    if answer:
+        assert "材料有否决标记" in result.suggestions
+
+
+def test_excel_text_containing_letter_x_is_not_a_reject_mark(tmp_path, monkeypatch):
+    book = Workbook()
+    cover(book, "完全认可")["D4"] = "example"
+
+    def uncertain(item, fields, witness, **kwargs):
+        witness({"kind": "xlsx_cell", "sheet": "封面", "cell": "D4"}, "待核对", visual=True)
+        return dict.fromkeys(fields)
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", uncertain)
+    assert engineering_approval(save(book, tmp_path / "认可.xlsx")).status == "UNABLE"
+
+
+@pytest.mark.parametrize(("second", "expected"), [("P1", "PASS"), ("other", "NG")])
+def test_deadlines_come_from_the_matching_sheet_of_the_reference(tmp_path, monkeypatch, second, expected):
+    book = Workbook()
+    cover(book, "偏差认可，截止2099-12-31")
+    path = save(book, tmp_path / "工程认可.xlsx")
+    reference = Workbook()
+    deviation(reference, "偏差清单1", "P0", "2001-01-01")
+    deviation(reference, "偏差清单2", second, "2099-12-31")
+    counter = save(reference, tmp_path / "偏差清单.xlsx")
+    batch = GroupContextInput(by_doc_type={"E11A": [AuditInput(audit_id="list", file_url=str(counter))]})
+
+    def facts(text):
+        return [RemarkFact(kind="conditional_approval", assertion="affirmed", scope="current_approval", quote=text)]
+
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", facts)
+    item = engineering_approval(path, batch)
+    assert item.status == expected, item.suggestions
+    if expected == "PASS":
+        assert any(json.loads(s.locator).get("file_version_id") == "list" and json.loads(s.locator).get("sheet") == "偏差清单2" and "2099" in s.excerpt for s in item.evidence.sources)
+        assert "2001-01-01" not in item.suggestions
+    else:
+        assert item.supply.document == "偏差认可汇总清单"
+
+
+def test_two_matching_lists_leave_the_choice_open(tmp_path, monkeypatch):
+    book = Workbook()
+    cover(book, "偏差认可，截止2099-12-31")
+    for i in (1, 2):
+        deviation(book, f"偏差清单{i}", "P1", "2099-12-31")
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", lambda text: [RemarkFact(kind="conditional_approval", assertion="affirmed", scope="current_approval", quote=text)])
+    item = engineering_approval(save(book, tmp_path / "工程认可.xlsx"))
+    assert item.status == "UNABLE" and "2份同零件" in item.suggestions

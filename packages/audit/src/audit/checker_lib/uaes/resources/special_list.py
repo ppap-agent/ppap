@@ -43,3 +43,28 @@ PDF_SPECS = (STITCHED, PER_PAGE)
 # Header labels of a list that states its part once ("产品名称\nPart Name", "产品件号\nPart No.").
 PART_NAME = ("产品名称\nPart Name", "物料名称", "零件名称")
 PART_NUMBER = ("产品件号\nPart No.", "物料编号", "零件号", "零件编号")
+
+
+def counterpart_titles(aliases: tuple[str, ...]) -> set[str]:
+    """Names printed as headings on the original documents used for comparison."""
+    from audit.kinds import PpapDocumentType as T
+    from audit.tools.locate import title_key
+
+    titles = set(aliases)
+    for alias in aliases:
+        for kind in T:
+            if kind is not T.UNKNOWN and title_key(alias) in {title_key(name) for name in kind.iter_aliases()}:
+                titles.update(kind.value)
+    if "偏差认可汇总" in titles:
+        titles.add("偏差认可汇总清单")
+    if "kappa" in {title_key(title) for title in titles}:
+        titles.update(("Kappa分析记录", "Kappa分析报告", "Kappa报告"))
+    if "grr" in {title_key(title) for title in titles}:
+        titles.update(("GRR分析记录", "GRR分析报告", "GRR报告"))
+    if "特殊特性" in titles:
+        titles.update((*T.PROCESS_SPECIAL_CHARACTERISTIC_LIST.value, "特殊特性清单"))
+    if "PGQP1" in titles:
+        titles.add("Purchased Goods Quality Plan")
+    if "bubble" in {title_key(title) for title in titles}:
+        titles.add("Bubble drawing")
+    return titles

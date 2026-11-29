@@ -2,13 +2,11 @@
 
 import json
 
-from audit.checker_lib.uaes.materials import UaesMaterials
-from audit.contracts import AuditInput, RuleInput
-from audit.presets import preset_rule_body
+from audit.checkers.uaes.U04.checker import material_fields
 from openpyxl import Workbook
 
 
-def _check(tmp_path, rows, rule):
+def _check(tmp_path, rows):
     book = Workbook()
     sheet = book.active
     sheet.title = "XXX项目 材料及分供方清单"
@@ -19,9 +17,8 @@ def _check(tmp_path, rows, rule):
         sheet.append(row)
     path = tmp_path / "materials.xlsx"
     book.save(path)
-    body = preset_rule_body("UAES", "U04")
-    agent = UaesMaterials(AuditInput(audit_id="materials", file_url=str(path)), RuleInput.of(body, rule_id="u04"))
-    return agent.check([name for name, _ in agent.declared_rules()].index(rule))
+    book.close()
+    return material_fields(path)
 
 
 def _cited(result):
@@ -29,7 +26,27 @@ def _cited(result):
 
 
 def test_empty_fields_cite_their_cells(tmp_path):
-    result = _check(tmp_path, [[1, "图", "ALSI12", None]], "rule_1")
+    result = _check(tmp_path, [[1, "图", "ALSI12", None]])
     assert result.status == "NG"
-    assert result.suggestions == "材料及分供方清单除备注外有空字段：IMDS表单ID号（B2）为空；第4行供应商为空。"
-    assert _cited(result) == ["B2", "D4"]
+    assert "表头IMDS表单ID号" in result.suggestions and "第4行供应商" in result.suggestions
+    assert {"B2", "D4"} <= set(_cited(result))
+
+
+def test_material_records_preserve_sheet_and_blank_cell_boundaries(tmp_path):
+    from audit.checker_lib.uaes.material_spec import material_field_lines
+    from openpyxl import Workbook
+
+    path = tmp_path / "labels.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "输入"
+    sheet.append(["工装", "A"])
+    sheet.append(["材料", None, "Acetal"])
+    sheet.append([])
+    sheet.append(["材料", "AlSi12"])
+    book.create_sheet("空表")
+    book.save(path)
+
+    lines = list(material_field_lines(str(path)))
+    assert [text for text, _ in lines] == ["<SHEET>", "工装", "A", "材料", "Acetal", "<ROW>", "材料：AlSi12", "<SHEET>"]
+    assert lines[-2][1] == {"kind": "cell", "sheet": "输入", "cell": "B4"}

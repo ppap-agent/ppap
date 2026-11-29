@@ -277,8 +277,9 @@ def read_psw_pdf_visual_facts(audit, fields: dict[str, str], witness, *, cache: 
     Multiple warrant pages remain separate scopes. No page is selected by
     order, missing identity or a presumed instruction role.
     """
+    from documents.pdf.observations import valid_pdf_bbox
+
     from audit.engine.checkers.psw_checkbox_evidence import read_disposition_facts
-    from audit.pdf_tables import valid_pdf_bbox
 
     all_fields = batch_fields or fields
     result: dict[str, object] = dict.fromkeys(all_fields)
@@ -512,8 +513,9 @@ def read_original_pdf_visual_facts(
             raise VisualFactsUnavailable("原页计划无效或超出有界读取范围。")
         result: dict[str, bool | None] = dict.fromkeys(fields)
         if _DISPOSITION_FIELDS.intersection(fields):
+            from documents.pdf.observations import valid_pdf_bbox
+
             from audit.engine.checkers.psw_checkbox_evidence import read_disposition_facts
-            from audit.pdf_tables import valid_pdf_bbox
 
             by_page = []
             for number in pages:

@@ -1,5 +1,6 @@
 """Identify documents within the submitted batch."""
 
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from audit.contracts import AuditInput, GroupContextInput
@@ -40,6 +41,13 @@ def version_of(item: AuditInput) -> str:
     return str((getattr(item, "file_metadata", None) or {}).get("file_version_id") or item.audit_id)
 
 
+def related_files(batch: GroupContextInput | None, own: str, terms: tuple[str, ...], *, customer: str) -> list[AuditInput]:
+    """Other submitted files whose registered type matches one of the indicated names, in submission order."""
+    if batch is None:
+        return []
+    return [item for kind, items in batch.by_doc_type.items() if kind_matches(kind, terms, customer=customer) for item in items if item.audit_id != own]
+
+
 def has_unavailable_counterpart(batch: GroupContextInput, terms: tuple[str, ...], *, customer: str) -> bool:
     """A submitted original of this type or an unidentified type could not be opened."""
     return any(not kind or compact(kind) in {"unknown", "未知", "未知类型"} or counterpart_kind_matches(kind, terms, customer=customer) for kind in batch.unavailable_files.values())
@@ -57,3 +65,32 @@ def named_files(batch: GroupContextInput, own: str, terms: tuple[str, ...]) -> l
         if item.audit_id != own and any(term in compact(original_name(item)) for term in wanted):
             found[item.audit_id] = item
     return list(found.values())
+
+
+@dataclass
+class Related:
+    """Same-round originals that may be the document a clause names: typed as it, or of no recognised type."""
+
+    items: list = field(default_factory=list)
+
+    @property
+    def missing(self) -> bool:
+        return not self.items
+
+    @property
+    def names(self) -> list[str]:
+        return [original_name(item) for item in self.items]
+
+
+def candidate_files(group: GroupContextInput | None, own: str, terms: tuple[str, ...], *, customer: str) -> Related:
+    """Other originals of this round typed as `terms`, plus those whose type was not recognised (their content decides)."""
+
+    if group is None:
+        return Related()
+    for kind in group.unavailable_files.values():
+        if not kind or counterpart_kind_matches(kind, terms, customer=customer):
+            raise OSError("本轮有已提供但无法读取的关联资料，不能完成本项核对。")
+    typed = {item.audit_id for items in group.by_doc_type.values() for item in items}
+    found = {item.audit_id: item for kind, items in group.by_doc_type.items() if counterpart_kind_matches(kind, terms, customer=customer) for item in items if item.audit_id != own}
+    found |= {item.audit_id: item for item in group.by_audit_id.values() if item.audit_id != own and item.audit_id not in typed}
+    return Related(list(found.values()))

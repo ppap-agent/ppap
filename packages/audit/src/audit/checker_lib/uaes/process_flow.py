@@ -14,13 +14,15 @@ from zipfile import BadZipFile
 from openpyxl.utils.cell import get_column_letter
 
 from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes import engineering as _reader
-from audit.checker_lib.uaes.excel import UaesExcelAgent, compact
+from audit.checker_lib.uaes.excel import UaesExcelAgent
 from audit.checker_lib.uaes.flowchart import placed_drawings
 from audit.checker_lib.uaes.identity import pair_identity
 from audit.checker_lib.uaes.resources import combine
 from audit.checker_lib.uaes.resources import flowchart as flow_resources
+from audit.checker_lib.uaes.tables import sheet_extent
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine.context import unable
+from audit.tools.compare import compact
 
 _CHARACTERISTIC_MARK = re.compile(r"(?<![A-Za-z])(?:CC|SC|YC|YS)(?:/\d)?(?![A-Za-z])|[★◆]")
 
@@ -107,10 +109,6 @@ def _text(value: Any) -> str:
     return " ".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split())
 
 
-def unable(message: str) -> GuardStop:
-    return GuardStop(Decision.UNABLE, message)
-
-
 _AIRTIGHT_NAMES = frozenset({"气密", "气密性检测", "气检"})
 
 
@@ -185,7 +183,7 @@ class UaesProcessFlow(UaesExcelAgent):
     def mentions_controlled(self, ctx: RuleContext) -> bool:
         for worksheet in ctx.workbook.worksheets:
             sheet = Sheet(ctx, worksheet)
-            rows, columns = self.extent(sheet)
+            rows, columns = sheet_extent(sheet)
             if any("受控" in compact(cell.value()) for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns)):
                 return True
         return False
@@ -194,7 +192,7 @@ class UaesProcessFlow(UaesExcelAgent):
         out = []
         for worksheet in ctx.workbook.worksheets:
             sheet = Sheet(ctx, worksheet)
-            rows, columns = self.extent(sheet)
+            rows, columns = sheet_extent(sheet)
             for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
                 out.append((sheet, cell.row_index, cell.col_index, _text(cell.value())))
         return out
@@ -218,7 +216,7 @@ class UaesProcessFlow(UaesExcelAgent):
         if chart is not None:
             # The special characteristic column: wholly blank while the batch's drawing or control plan has special characteristics.
             header = chart.header
-            _rows, columns = self.extent(chart.sheet)
+            _rows, columns = sheet_extent(chart.sheet)
             special = [column for column in range(1, columns + 1) if any(word in compact(chart.text(header, column)) for word in map(compact, _SPECIAL_COLUMN))]
             if special and not any(chart.text(row, column) for column in special for row in chart.operation_rows()):
                 counterparts = [kind for kind in ("控制计划", "图纸", "产品图纸") if self.batch_files(kind)]
@@ -258,7 +256,7 @@ class UaesProcessFlow(UaesExcelAgent):
             return status, basis + "（取证方式：原件图像目视识读，请人工复核。）"
 
         legend = chart.legend()
-        activity = self._m.flow_resources
+        activity = flow_resources
         inspections = {symbol for symbol, name in legend.items() if re.search(activity.INSPECTION_NAME, name, re.I)}
         processing = {symbol for symbol, name in legend.items() if re.search(r"加工|制造|操作|process|manufactur|operation", name, re.I)}
         inspected = False
@@ -350,7 +348,7 @@ class UaesProcessFlow(UaesExcelAgent):
 
     def station_part(self, sheet, header):
         """Only an unambiguous adjacent value of an explicitly labelled identifier; never an ID from the filename or document number."""
-        _rows, cols = self.extent(sheet)
+        _rows, cols = sheet_extent(sheet)
         values = set()
         for row in sheet.ws.iter_rows(min_row=1, max_row=max(1, header - 1), max_col=cols):
             for cell in row:
@@ -419,7 +417,7 @@ class UaesProcessFlow(UaesExcelAgent):
                 for page in doc:
                     for line in page.get_text().splitlines():
                         text = _text(line)
-                        if text and not any(sym in text for sym in self._m.flow_resources.SYMBOLS) and not re.search(r"[《》]|instruction|作业指导", text, re.I):
+                        if text and not any(sym in text for sym in flow_resources.SYMBOLS) and not re.search(r"[《》]|instruction|作业指导", text, re.I):
                             places.append((f"第{page.number + 1}页", text, False))
         for loc, annotation, source, explicit_node in self.node_annotations(ctx):
             cells_at[loc] = source
@@ -456,13 +454,11 @@ class UaesProcessFlow(UaesExcelAgent):
             raise unable(f"{'；'.join(shown)}；尚未取得{'、'.join(missing)}的对应工序、标注或书面说明{clue}。不以关键词未命中认定节点缺失，请工程复核。")
         return "PASS", "四类节点分别有下列工序、标注或书面说明：" + "；".join(shown) + "。"
 
-    _m = _reader
-
     def station_rows(self, sheet, label, step, flow_steps):
         """A PFMEA row whose operation name is blank is named by its failure-mode field when that field holds one of the
         confirmed integrated-test names (product owner, 2026-11-24: 气密、气密性检测、气检 are one operation)."""
         roles = _CP_HEADERS if label == "控制计划" else _FMEA_HEADERS
-        rows, cols = self.extent(sheet)
+        rows, cols = sheet_extent(sheet)
         found = []
         for r in range(1, rows + 1):
             values = [compact(sheet.ws.cell(r, c).value) for c in range(1, cols + 1)]

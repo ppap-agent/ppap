@@ -26,9 +26,5 @@
       "severity": "B"
     }
   ],
-  "directory_coverage": "complete",
-  "checker_binding": {
-    "SSH:1": "checker:create_audit",
-    "SSH:2": "checker:create_audit"
-  }
+  "directory_coverage": "complete"
 }

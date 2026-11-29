@@ -8,11 +8,11 @@ from audit.checker_lib.uaes.resources import PER_PAGE, WHOLE_SHEET_COLS, WHOLE_S
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import ClauseReadError, UnreadableOriginal, Verdict, clause, ng, ok, unable
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.document_tools import Original
 from audit.tools.compare import all_of
 from audit.tools.locate import form_labels
 from audit.tools.read import FormInputError
 from audit.tools.visual import is_present
+from documents.original import Original
 
 
 @clause("MCMP:1", title="测量比较报告四方签字与供应商印章", formats=FORMATS)

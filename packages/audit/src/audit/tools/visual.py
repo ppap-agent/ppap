@@ -26,6 +26,26 @@ class VisualFactsUnavailable(ValueError):
     """The original or the selected runtime cannot supply the requested visual facts."""
 
 
+def transcribe(images: list[bytes], prompt: str, schema: dict, *, name: str = "transcription", output_correction: str | None = None) -> dict:
+    """Transcribe the supplied original images. Only an invalid answer can trigger a supplied correction."""
+    from documents.ai import AIError
+
+    from audit.engine.checkers.ocr_visual_facts import request_ocr_visual_facts
+    from audit.engine.runtime import get_runtime
+
+    runtime = get_runtime()
+    request = getattr(runtime, "read_ocr_visual_facts", None) if runtime is not None else request_ocr_visual_facts
+    if not callable(request):
+        raise VisualFactsUnavailable("当前运行环境不能读取原件图像。")
+    response_schema = {"name": name, "schema": schema}
+    try:
+        return request(images=images, prompt=prompt, response_schema=response_schema)
+    except AIError as exc:
+        if exc.code != "invalid_output" or output_correction is None:
+            raise
+    return request(images=images, prompt=prompt + "\n" + output_correction, response_schema=response_schema)
+
+
 class VisualReadError(RuntimeError):
     """A technical failure after inspecting zero or more source locations."""
 

@@ -5,12 +5,14 @@ from __future__ import annotations
 import re
 from typing import Literal
 
+from documents.files.text_rows import scanned_pages
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from audit.checker_lib.uaes.reader import compact, version_of
 from audit.checker_lib.uaes.scoped_text import read_facts
 from audit.engine.checkers.text_evidence import _fragments, _source
 from audit.engine.rule_engine import GuardStop
+from audit.tools.batch import version_of
+from audit.tools.compare import compact
 
 
 class _Field(BaseModel):
@@ -47,12 +49,12 @@ _INSTRUCTIONS = (
 )
 
 
-def read_releases(agent, items):
+def read_releases(witness, items):
     """Batch only the pending native releases. An unobserved original cannot prove non-coverage."""
     sources, evidence = {}, {}
     for doc, item in enumerate(items):
         path, digest = _source(item, {})
-        if path.suffix.lower() not in {".pdf", ".docx", ".xlsx", ".xlsm", ".xls"} or agent.unread_pages(str(path)):
+        if path.suffix.lower() not in {".pdf", ".docx", ".xlsx", ".xlsm", ".xls"} or scanned_pages(str(path)):
             continue
         fragments, complete = _fragments(path)
         if not complete or not fragments or len(fragments) > 120:
@@ -93,7 +95,7 @@ def read_releases(agent, items):
                 return {}
         for f in fields:
             version, locator = evidence[f.source]
-            agent.witness(locator, sources[f.source], version)
+            witness(locator, sources[f.source], version)
         grouped.setdefault(origin[0], []).append(event)
     return grouped
 

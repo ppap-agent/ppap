@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from agent.execution.guest_model import ModelProtocolError, PiRunner, sandbox_profile
 from audit.checker_tools import CheckRequest, check_fields
-from audit.document_tools import snapshot
+from documents.original import snapshot
 
 
 def field_check_request() -> dict:
@@ -194,6 +194,8 @@ class SemanticBoundaryTests(unittest.TestCase):
                     sandbox_profile()
 
     def test_published_source_cannot_omit_effective_clause(self) -> None:
+        from audit.document_tools import source_snapshot
+
         clause = {"id": "R1", "rule_to_check": "First"}
         omitted = {"id": "R2", "rule_to_check": "Second"}
         payload = {"kind": "published_rule", "rule_version_id": "v1", "rule_body": {"rules": [clause, omitted]}, "clauses": [clause]}
@@ -201,4 +203,4 @@ class SemanticBoundaryTests(unittest.TestCase):
             path = Path(directory) / "rule.json"
             path.write_text(json.dumps(payload))
             with self.assertRaisesRegex(ValueError, "clauses differ"):
-                snapshot(path)
+                source_snapshot(path)

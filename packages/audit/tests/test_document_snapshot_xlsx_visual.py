@@ -8,9 +8,12 @@ from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
-from audit.document_tools import ParserLimitError, ReadLimits, TableReader, _print_view, effective, snapshot
-from audit.evidence import EvidenceBudget, cell_locator, resolve
+from audit.document_tools import _print_view
+from audit.evidence import cell_locator, resolve
 from audit.models import ExcelRange
+from documents.original import snapshot
+from documents.read_limits import ParserLimitError, ReadLimits
+from documents.table.reader import EvidenceBudget, TableReader, effective
 from openpyxl import Workbook
 
 SS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"

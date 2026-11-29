@@ -11,12 +11,14 @@ import sys
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+from documents.table.address import col_number
+from documents.table.reader import EvidenceBudget, TableReader
+from documents.table.reader import TableReader as _SnapshotReader
 from pydantic import Field
 
 from audit.bindings import Binding, BindingScope, binding_scope, row_claims
-from audit.document_tools import TableReader, col_number, save
-from audit.document_tools import TableReader as _SnapshotReader
-from audit.evidence import EvidenceBudget, cell_locator
+from audit.document_tools import save
+from audit.evidence import cell_locator
 from audit.models import Artifact, Citation, Predicate, Scalar
 from audit.values import predicate_result
 

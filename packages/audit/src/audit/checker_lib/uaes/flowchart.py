@@ -16,9 +16,11 @@ from posixpath import dirname, join, normpath
 from typing import Any
 from xml.etree import ElementTree as ET
 
+from audit.checker_lib.uaes.tables import sheet_extent
 from audit.engine.rule_engine import Decision, RuleContext, Sheet, Table
+from audit.engine.rule_engine.context import unable
+from audit.tools.compare import compact
 
-from .excel import compact, unable
 from .resources import flowchart as resources
 
 _KEY_MARK = re.compile(resources.KEY_MARK)
@@ -155,9 +157,7 @@ class FlowChart:
         return legend
 
     def extent(self) -> tuple[int, int]:
-        from .excel import UaesExcelAgent
-
-        return UaesExcelAgent.extent(self.sheet)
+        return sheet_extent(self.sheet)
 
     def typed_lanes(self) -> dict[int, str]:
         """Lane columns that each carry their own activity heading."""

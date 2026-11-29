@@ -11,12 +11,12 @@ from audit.checker_lib.uaes.lab_qualification import FIELDS, HOLDER, ISSUE_DATE,
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import UnreadableOriginal, Verdict, clause, ng, ok, unable
 from audit.contracts import GroupContextInput
-from audit.document_tools import Original
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, version_of
 from audit.tools.compare import all_of, any_of, compact
 from audit.tools.read import read_form_text
 from audit.tools.visual import Presence, is_present
+from documents.original import Original
 
 
 @clause("LAB:1", title="实验室资质证书截止日期、认可标识与发证印章", formats=frozenset({".xlsx", ".xlsm", ".xls", ".pdf", ".docx"}))

@@ -7,10 +7,12 @@ from types import SimpleNamespace
 
 import fitz
 import pytest
-from audit import document_tools
-from audit.document_tools import ParserLimitError, ReadLimits, effective, snapshot
+from documents import original
+from documents.original import snapshot
 from documents.pdf import PdfConversionError
+from documents.read_limits import ParserLimitError, ReadLimits
 from documents.table.models import CellRegion, TableGrid
+from documents.table.reader import effective
 from PIL import Image
 
 
@@ -252,6 +254,6 @@ def test_backend_unavailable_grid_is_distinct_from_other_parser_and_integrity_fa
     monkeypatch.setattr("documents.pdf.extract_pdf_tables", fail_parser)
     with pytest.raises(PdfConversionError, match="Unexpected extraction"):
         snapshot(path)
-    monkeypatch.setattr(document_tools, "digest", lambda path: "0" * 64)
+    monkeypatch.setattr(original, "digest", lambda path: "0" * 64)
     with pytest.raises(ValueError, match="source changed"):
         snapshot(path)

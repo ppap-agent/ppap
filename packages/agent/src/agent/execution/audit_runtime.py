@@ -27,10 +27,10 @@ from uuid import uuid4
 from audit.checker_core import ExecutionSnapshot, FrozenTarget, checker_digest, clause_ids, validate_results
 from audit.clauses import Clause
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput, UnavailableSourceError
-from audit.document_tools import Original
 from audit.engine.rule_engine.context import GuardStop
 from audit.engine.runtime import bind_runtime
 from audit.standard_library import AuthoredCheckerError
+from documents.original import Original
 
 from agent.execution.checker_runtime import CheckerRuntime
 

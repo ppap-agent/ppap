@@ -1,0 +1,37 @@
+# 检查工具
+
+条款从下表所列模块直接导入函数。例中的 `doc` 是原件，`item` 是同批文件，`data` 是原件快照。客户表头、允许的别名、PDF 表格版式和条款要求由调用方提供。
+
+| 用途 | 模块 | 最小用例 | 返回值 |
+|---|---|---|---|
+| 定位 | `audit.tools.locate` | `source_title_location(data, ("控制计划",))` | 文档自身标题的原件位置。找不到时返回 `None`。 |
+| 定位 | `audit.tools.locate` | `form_labels(doc, "测量比较报告", signers, layout=layout, rows=10000, columns=10000)` | 标题及签署栏的位置、缺失标签和未能读取的内容。 |
+| 定位 | `audit.tools.locate` | `title_key("控制计划（V2）")` | 用于完整标题匹配的规范文本。 |
+| 读取 | `audit.tools.read` | `worksheets(ctx)` | 按原件顺序读取所有工作表，共用本条款的单元格依据。 |
+| 读取 | `audit.tools.read` | `with table_view(doc, layout) as (book, evidence, gap): ...` | 当前原件可读的工作簿、PDF 转换依据和读取限制。退出时释放本次打开的工作簿。 |
+| 读取 | `audit.tools.read` | `labelled_values(sheet, ("截止日期",), rows=rows, columns=cols)` | 给定范围内标签右侧或冒号后的值，并记录读过的单元格。 |
+| 读取 | `audit.tools.read` | `decimal_value("12.5%")` | `Decimal("0.125")`。布尔值、非数和无穷值返回 `None`。 |
+| 读取 | `audit.tools.read` | `blank(0)` | `False`。空值和纯空白文本返回 `True`。 |
+| 读取 | `audit.tools.read` | `read_form_text(doc)` | 读取表单正文及原件位置，给出已搜索的页、工作表或 Word 正文范围，并标明仍有未读内容。 |
+| 读取 | `audit.tools.read` | `form.field_values(aliases, cite)` | 读取标签冒号后的值或同一行紧邻右侧的单元格，记录标签和值的来源。 |
+| 读取 | `audit.tools.read` | `located_text(data, cell_location)` | 依次给出有内容的单元格、段落和页面文本块及其原件位置。 |
+| 读取 | `audit.tools.read` | `has_unread_content(data, unread_visual=False)` | 标出仍有图片、未完成的页面或未知单元格的读取范围。 |
+| 读取 | `audit.tools.read` | `evidence_source(doc.file_version_id, locator, value)` | 带文件版本、原件位置和摘录的一条依据。 |
+| 读取 | `audit.tools.read` | `retain_source(sources, receipt)` | 去重并保留每份被引原件的位置。超过预算时优先移除同一原件较早的位置。 |
+| 目视 | `audit.tools.visual` | `observe(item, fields, operation="uaes_original_visual_facts")` | 字段值、无法辨识的字段、读取失败原因和实际查看的位置。只有明确的 `False` 才表示确认不存在。 |
+| 目视 | `audit.tools.visual` | `reading.state("issuer_seal")` | `present`、`absent`、`unreadable`、`unknown`。最后两项分别表示原件无法辨识和事实尚未核实。 |
+| 目视 | `audit.tools.visual` | `is_present(state, unreadable=False)` | 原件确认存在或缺失时返回真或假。条款用 `False` 或 `None` 指定看不清的处理方式。尚未读取始终返回 `None`。 |
+| 目视 | `audit.tools.visual` | `transcribe([image], prompt, schema)` | 按调用方提供的字段转写原件图像。调用方保留实际转写区域的位置。 |
+| 同批 | `audit.tools.batch` | `related_files(batch, doc.file_version_id, ("图纸",), customer="UAES")` | 按提交顺序列出符合类型的其他原件。 |
+| 同批 | `audit.tools.batch` | `has_unavailable_counterpart(batch, ("图纸",), customer="UAES")` | 检查已提交却无法读取的资料中是否可能有本次比对件。 |
+| 同批 | `audit.tools.batch` | `original_name(item)` | 原上传文件名。缺少上传元数据时使用原件路径的文件名。 |
+| 同批 | `audit.tools.batch` | `version_of(item)` | 本轮文件版本。旧输入使用其审核输入 ID。 |
+| 同批 | `audit.tools.batch` | `kind_matches("E07", ("照片",), customer="UAES")` | 按指定客户登记的文件类型名称及别名查找。 |
+| 同批 | `audit.tools.batch` | `counterpart_kind_matches("PFMEA", names, customer="UAES")` | 同批对端还可用登记为同一文件类型的其他名称匹配。 |
+| 比对 | `audit.tools.compare` | `all_of(values)`、`any_of(values)` | 组合真、假、未知。全部满足遇到反例即为假，任一满足遇到实例即为真。空输入返回未知。 |
+| 比对 | `audit.tools.compare` | `compact(" Ａ B：")` | `"ab"`。保留零和布尔值的文字。 |
+| 比对 | `audit.tools.compare` | `label_key(0)` | `""`。在查找文字标签时忽略零和假值。 |
+
+UAES 表单在 `audit.checker_lib.uaes.tables` 中共用 `filled_cells(sheet)`、`cell_text(cell)` 和 `cited_cell(ctx, ws, row, column)`。它们分别用于筛选候选单元格、比较候选文本、取得合并区域的原件锚点与值。
+
+读取文件头和容器内图片数见 `documents.files.signature`。合并单元格与原件表格坐标见 `documents.table.reader`。检查结果的理由、判定与补件要求由条款函数给出。

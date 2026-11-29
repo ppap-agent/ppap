@@ -156,7 +156,7 @@ def _original_pdf_sources(audit: AuditInput, sources: list[EvidenceSource]) -> t
     """Expose actual original page geometry, never a prepared grid location."""
     if Path(audit.file_url).suffix.casefold() != ".pdf" or not sources:
         return tuple(sources)
-    from audit.pdf_tables import valid_pdf_bbox
+    from documents.pdf.observations import valid_pdf_bbox
 
     original = Path(audit.file_url).read_bytes()
     digest = hashlib.sha256(original).hexdigest()
@@ -417,7 +417,8 @@ class PswPdfEvidenceMixin:
         ith: int,
         rule_no: int,
     ) -> AuditResult:
-        from audit.engine.checkers.visual_facts import VisualFactsUnavailable, read_original_pdf_visual_facts
+        from audit.engine.checkers.visual_facts import read_original_pdf_visual_facts
+        from audit.tools.visual import VisualFactsUnavailable
 
         host = self._host()
         if not host.get_rule_by_index(ith):

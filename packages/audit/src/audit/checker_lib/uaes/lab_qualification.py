@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from datetime import date
 
 from documents.files.text_rows import pdf_page_text, scanned_pages
+from documents.original import Original
 
+from audit.checker_lib.source_facts import MissingFact, UnknownFact
 from audit.checker_lib.uaes.evidence import add_sources, original_evidence
-from audit.checker_lib.uaes.native import MissingFact, NativeFacts, UnknownFact
+from audit.checker_lib.uaes.native import NativeFacts
 from audit.checker_lib.uaes.resources import PER_PAGE, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS, combine
 from audit.clauses import ClauseReadError, UnreadableOriginal, Verdict, ng, unable
 from audit.contracts import AuditEvidence, EvidenceSource
-from audit.document_tools import Original
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.engine.checkers.excel_field_evidence import native_cell_evidence
 from audit.engine.rule_engine import RuleContext, Sheet

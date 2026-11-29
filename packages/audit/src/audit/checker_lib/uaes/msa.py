@@ -11,25 +11,22 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from documents.files.text_rows import scanned_pages
+
 from audit.checker_lib.excel_agent import rule
 from audit.checker_lib.uaes.control_plan import UaesControlPlan, operation_owners
-from audit.checker_lib.uaes.excel import Place, UaesExcelAgent, compact
+from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.excel import UaesExcelAgent
 from audit.checker_lib.uaes.resources import capability, combine, control_plan, pgqp1
 from audit.checker_lib.uaes.resources import msa as resources
 from audit.checker_lib.uaes.scoped_text import read_facts
 from audit.checker_lib.uaes.special_characteristics import labelled_number, number_label, parts_in
+from audit.checker_lib.uaes.tables import sheet_extent
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
-
-
-def unable(message: str) -> GuardStop:
-    return GuardStop(Decision.UNABLE, message)
-
-
-def original_name(item: Any) -> str:
-    """The name the user uploaded a same-round original under."""
-    return str((getattr(item, "file_metadata", None) or {}).get("original_filename") or Path(str(item.file_url)).name)
-
+from audit.engine.rule_engine.context import unable
+from audit.tools.batch import original_name
+from audit.tools.compare import compact
 
 _MSA, _PGQP1, _CP, _LISTS = "测量系统分析评价", "E12", "控制计划", ("过程特殊特性清单", "T12")
 
@@ -455,7 +452,7 @@ class UaesMsa(UaesExcelAgent):
     def below(sheet: Sheet, aliases: tuple[str, ...]) -> list[str]:
         """Values written in the cell under each label cell (a header row over its value row)."""
         wanted = {compact(alias) for alias in aliases}
-        rows, columns = UaesExcelAgent.extent(sheet)
+        rows, columns = sheet_extent(sheet)
         values = []
         for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
             if compact(cell.value()) not in wanted:
@@ -487,7 +484,7 @@ class UaesMsa(UaesExcelAgent):
     def grid(self, ctx: RuleContext, ws: Any) -> dict[tuple[int, int], str]:
         """Every written cell of a sheet as text. A formula error elsewhere on the sheet (a scratch area) is plain text
         here, not an unreadable fact of the clause; the cells a basis relies on are cited on their own."""
-        rows, columns = self.extent(Sheet(ctx, ws))
+        rows, columns = sheet_extent(Sheet(ctx, ws))
         found = {}
         for r, values in enumerate(ws.iter_rows(min_row=1, max_row=rows, max_col=columns, values_only=True), 1):
             for c, value in enumerate(values, 1):
@@ -545,14 +542,6 @@ class UaesMsa(UaesExcelAgent):
             return nullcontext(ctx)
         return self.reading(ctx, item, resources)
 
-    def scanned(self, item: Any) -> list[int]:
-        if not str(item.file_url).lower().endswith(".pdf"):
-            return []
-        import fitz
-
-        with fitz.open(str(item.file_url)) as document:
-            return [page.number + 1 for page in document if not page.get_text().strip() or any(abs(fitz.Rect(image["bbox"]) & page.rect) >= 0.8 * abs(page.rect) for image in page.get_image_info())]
-
     @staticmethod
     def plan_headers(grid: dict) -> list[tuple[int, dict[str, int]]]:
         found = []
@@ -602,7 +591,7 @@ class UaesMsa(UaesExcelAgent):
     def rule_1(self, ctx: RuleContext):
         rows, tables = self.plans(ctx, self.audit_file)
         if not tables:
-            if pages := self.scanned(self.audit_file):
+            if pages := scanned_pages(str(self.audit_file.file_url)):
                 raise unable(f"原件第{'、'.join(map(str, pages))}页没有文字层（扫描件），尚不能确认本文件是否含测量系统分析计划表，需人工复核。")
             return "NA", "不适用：本文件不含测量系统分析计划表（没有同时含量具名称类与测量项目/测量参数/测量特性类列头的清单表），本条判定对象不在本文件。"
         problems, notes = [], []
@@ -692,7 +681,7 @@ class UaesMsa(UaesExcelAgent):
             found, tables = self.plans(ctx, item)
             if tables and main is None:
                 main = item
-            if not tables and self.scanned(item):
+            if not tables and scanned_pages(str(item.file_url)):
                 scanned.append(original_name(item))
             for row in found:
                 key = (_c(row.values.get("序号")), _c(row.gauge))
@@ -878,7 +867,7 @@ class UaesMsa(UaesExcelAgent):
         if not groups and self.pdf_mentions("Cgk"):
             raise unable("PDF原件文字层提到Cgk，检查程序尚不能从PDF读出Cg/Cgk评定区，需人工复核。")
         if not header:
-            if pages := self.scanned(self.audit_file):
+            if pages := scanned_pages(str(self.audit_file.file_url)):
                 raise unable(f"原件第{'、'.join(map(str, pages))}页没有文字层，尚不能确认是否含Cg/Cgk评定区，需人工复核。")
             return "NA", "不适用：本文件不是含Cg/Cgk评定区的测量能力报告（文件名与表头均无Cgk、能力指数、Capability Index）。"
         if not groups:
@@ -1074,7 +1063,7 @@ class UaesMsa(UaesExcelAgent):
     def coverage(self, ctx: RuleContext, items: list[tuple[str, str, str, str]], parts: list[str], main: Any) -> tuple[list[tuple[str, Any]], dict[str, list[str]], list[str]]:
         """Align each source row to the same part, gauge and characteristic, then allocate its defect once."""
         everything = self.all_reports(ctx)
-        scanned = any(self.scanned(i) for i in self.suite())
+        scanned = any(scanned_pages(str(i.file_url)) for i in self.suite())
         defects, unresolved = [], []
         gauges: dict[str, list[str]] = {}
         keys = [(part, gauge_family(gauge) or _c(gauge)) for (_where, _name, _requirement, gauge), part in zip(items, parts)]
@@ -1160,7 +1149,7 @@ class UaesMsa(UaesExcelAgent):
         if plans:
             if len(plans) > 1:
                 raise unable("同批次有多份采购件质量计划，尚不能确定按哪一份核对，需人工复核。")
-            if self.scanned(plans[0]):
+            if scanned_pages(str(plans[0].file_url)):
                 raise unable("采购件质量计划含扫描页，未能确认所需特殊特性范围。")
             rows, parts, sheets = self.pgqp1_rows(ctx, plans[0], exact_part=True)
             if not sheets:
@@ -1373,7 +1362,7 @@ class UaesMsa(UaesExcelAgent):
 
         found: list[Report] = []
         records: dict[str, Report] = {}
-        scanned = set(self.scanned(item))
+        scanned = set(scanned_pages(str(item.file_url)))
         with fitz.open(str(item.file_url)) as document:
             pages = [
                 (
@@ -1584,7 +1573,7 @@ class UaesMsa(UaesExcelAgent):
                 failures.append("文件内及同批次文件中没有测量系统分析计划表")
         if suite_level:
             if not any(report.kind in ("GRR", "Kappa") for report in reports):
-                if any(self.scanned(item) for item in self.suite()):
+                if any(scanned_pages(str(item.file_url)) for item in self.suite()):
                     opens.append("套件包含扫描页，不能仅根据文本提取断定缺少GR&R或Kappa报告")
                 else:
                     failures.append("文件内及同批次文件中没有重复性及再现性（GR&R）报告或Kappa报告")

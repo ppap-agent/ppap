@@ -1,25 +1,67 @@
-"""UAES U18 clause checks."""
+"""Evaluate the five physical areas of the UAES component traceability form."""
 
 from __future__ import annotations
 
 import re
-from pathlib import Path
+from dataclasses import dataclass, field
 from typing import Any
 
-from openpyxl.utils.cell import get_column_letter
+from documents.original import Original
+from documents.read_limits import ReadLimits
+from documents.table.address import ref
+from documents.table.reader import visual_region
+from openpyxl.utils.cell import coordinate_to_tuple
 
-from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes import records
-from audit.checker_lib.uaes.excel import compact, unable
-from audit.checker_lib.uaes.records import _NUMBERING, UaesDocxAgent, UaesRecordAgent
-from audit.checker_lib.uaes.resources import records as resources
-from audit.engine.rule_engine import Cell, GuardStop, RuleContext, Sheet
+from audit.checker_lib.uaes.evidence import OriginalReads
+from audit.checker_lib.uaes.tables import PLACEHOLDERS
+from audit.checker_lib.uaes.visual import read_visual_fields
+from audit.clauses import Verdict, ng, ok, unable
+from audit.contracts import AuditInput
+from audit.evidence import cell_locator
+from audit.pdf_tables import prepare_pdf_workbook
+from audit.tools.compare import compact
+from audit.tools.read import FormText
 
-# TRACE:1 names these placeholder words; a hollow box or a black block is unfilled as well.
-PLACEHOLDER_WORDS = (
-    "见附表", "见附件", "待定", "TBD", "NA", "N/A", "—", "-", "/", "同上", "见上", "略", "*", "待补", "后续提供", "XX", "XXXX", "123456",
-    "#N/A", "#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#NUM!", "#NULL!",
-)  # fmt: skip
+TRACEABILITY_TITLE = "供应商零件追溯"
+# Each area with the template's own labels and hints; text left after removing them is content.
+TRACEABILITY_AREAS = {
+    "基本信息": (
+        "供应商",
+        "零件名称",
+        "零件号码",
+        "事业部",
+        "项目名称",
+        "工厂",
+        "物料类型",
+        "零件等级",
+        "追溯等级",
+        "零件照片",
+        "本体追溯说明",
+        "二维码、钢印、标签 …",
+    ),
+    "分供方追溯": (
+        "子零件名称",
+        "子零件供应商",
+        "是否有PTC特性？",
+        "追溯等级\n（单件追溯；批次追溯）",
+        "可追溯的信息\n（描述可追溯的内容，可增加附件）",
+        "最小可追溯数量",
+        "追溯风险评估",
+        "子零件",
+        "…",
+    ),
+    "生产过程追溯": (
+        "工序名称",
+        "是否有关键特性？\n(PGQP1定义的关键特性)",
+        "追溯方法",
+        "追溯内容",
+        "检测数据/关键参数是否\n上传MES系统？",
+        "最小可追溯数量",
+        "追溯风险评估",
+    ),
+    "交付追溯": ("最小包装标签", "包装箱标签", "托盘标签", "照片", "生产批次", "供应商发货批次与联电看板批次关联说明"),
+    "追溯状态总结": ("优点", "弱点", "后续计划"),
+}
 
 
 UNFILLED_MARKS = "□☐█■▇▆"
@@ -34,396 +76,305 @@ SIGN_FIELDS = {
 }
 
 
-PLACEHOLDERS = {compact(word) for word in PLACEHOLDER_WORDS}
-
-
 def placeholder(text: str) -> bool:
     """A cell that writes only a placeholder word or unfilled marks."""
     own = compact(text)
     return own in PLACEHOLDERS or (bool(own) and all(char in UNFILLED_MARKS for char in own))
 
 
-def read_scope(path: str) -> str:
-    """What a whole-original image reading looked at: every worksheet with its cells and drawing layer, or every page."""
-    suffix = Path(path).suffix.lower()
-    if suffix == ".pdf":
-        import fitz
-
-        with fitz.open(path) as document:
-            return f"已逐页看过原件全部{len(document)}页"
-    if suffix == ".xls":
-        import xlrd
-
-        with xlrd.open_workbook(path, on_demand=True) as book:
-            count = len(book.sheet_names())
-    else:
-        from openpyxl import load_workbook
-
-        workbook = load_workbook(path, read_only=True)
-        count = len(workbook.sheetnames)
-        workbook.close()
-    return f"已逐表看过原件全部{count}个工作表（单元格及图片、图形等绘图层）"
-
-
-# What an image of a worksheet or page shows anywhere, asked of every worksheet or page. A plain visual fact: a sheet without
-# any signing block answers "no", where the signing-block facts (SIGN_FIELDS) can only answer "cannot tell".
 ANYWHERE = {
     "any_handwriting": "图中任何位置（单元格、图片或图形内）有手写笔迹的签名，包括嵌入的手写签名图片；打印或印刷的文字和姓名、照片、产品图、标签、二维码、印刷标志都不算。",
     "any_imprint": "图中任何位置有实际盖上的印章印迹或电子签章图形；印刷标志、照片、产品图、标签、二维码以及“盖章处”等文字都不算。",
 }
 
 
-def signature(agent: UaesTraceability | UaesTraceabilityDocx) -> tuple[str, str]:
-    """The supplier's handwritten signature and seal, looked for in the whole original.
+def supplier_signoff(item: AuditInput, reads: OriginalReads) -> Verdict:
+    """First establish a mark anywhere, then check whether it belongs to the supplier."""
+    whole, failure = read_visual_fields(item, ANYWHERE, existential_fields=tuple(ANYWHERE), native=False)
+    reads.include(whole.sources)
+    if failure:
+        return Verdict(failure.status, "供应商签署栏的签字和印章未能读取：" + failure.reason, None)
+    fields = (("手写签字", "any_handwriting", "supplier_signature"), ("供应商有效印章", "any_imprint", "supplier_seal"))
+    absent = [name for name, key, _ in fields if whole.sources and whole.state(key) == "absent"]
+    unknown: list[str] = []
+    if len(absent) < len(fields):
+        block, failure = read_visual_fields(item, SIGN_FIELDS, existential_fields=tuple(SIGN_FIELDS), native=False)
+        reads.include(block.sources)
+        if failure and not absent:
+            return Verdict(failure.status, "供应商签署栏的签字和印章未能读取：" + failure.reason, None)
+        for name, _, key in fields:
+            observed = block.state(key) if block.sources and not failure else "unknown"
+            if name in absent and observed == "present":
+                absent.remove(name)
+                unknown.append(name + "（整件与签署区的观察冲突）")
+            elif name not in absent:
+                if observed == "absent":
+                    absent.append(name)
+                elif observed != "present":
+                    unknown.append(name)
+    if absent:
+        reason = "代表供应商的签署栏缺少" + "、".join(absent)
+        if failure:
+            reason += "；签署区读取失败：" + failure.reason
+        elif unknown:
+            reason += "；尚未核实" + "、".join(unknown)
+        return ng(reason, None)
+    if unknown:
+        return unable("供应商签署栏尚未核实" + "、".join(unknown), None)
+    return ok("代表供应商的签署栏有手写签字和供应商印章", None)
 
-    Every worksheet (its cells and drawing layer, printed whole) or page is read, and one sighting anywhere is enough. When
-    every one was read and none shows any handwritten signature, or any imprint, the original lacks it: the product owner
-    decided (2026-11-24) that a complete reading which finds no signature or seal fails the clause. Only what is seen
-    somewhere is then read again as the supplier's signing block. A worksheet or page that could not be read, or a reading
-    the two observations do not agree on, keeps the fact open for a person."""
 
-    def scope() -> str:
-        try:
-            return "：" + read_scope(str(agent.audit_file.file_url)) + "，均未见"
-        except Exception:
-            return ""
-
-    try:
-        seen, _unreadable = agent._from_legacy(lambda agent: agent.visual_observation(ANYWHERE, existential_fields=tuple(ANYWHERE)))
-        absent = [name for name, field in (("手写签字", "any_handwriting"), ("供应商有效印章", "any_imprint")) if seen.get(field) is False]
-        if absent:
-            return "NG", "代表供应商的签署栏缺少" + "、".join(absent) + scope() + "（原件图像目视识读，请对照原件核实）"
-        values, _unreadable = agent._from_legacy(lambda agent: agent.visual_observation(SIGN_FIELDS, existential_fields=tuple(SIGN_FIELDS)))
-    except GuardStop as stop:
-        return stop.status, "供应商签署栏的签字和印章未能读取：" + stop.message.rstrip("。")
-    missing = [name for name, value in (("手写签字", values.get("supplier_signature")), ("供应商有效印章", values.get("supplier_seal"))) if value is False]
-    if missing:
-        return "NG", "代表供应商的签署栏缺少" + "、".join(missing) + scope() + "（原件图像目视识读，请对照原件核实）"
-    if any(values.get(field) is not True for field in SIGN_FIELDS):
-        return "UNABLE", "供应商签署栏的签字或印章尚未能从原件核实，需人工复核"
-    return "PASS", "代表供应商的签署栏有手写签字和供应商印章"
+_HEADERS = {compact(label) for labels in TRACEABILITY_AREAS.values() for label in labels}
+_FOOTER = re.compile(r"(?:供应商)?(?:签署|签字|盖章|编制|审核|批准)(?:人|栏|处)?")
 
 
-class UaesTraceability(UaesRecordAgent):
-    """The reader and clause checks of this document type."""
+def _title(text: str) -> bool:
+    return any(compact(line) in {TRACEABILITY_TITLE, TRACEABILITY_TITLE + "表"} for line in text.splitlines())
 
-    DOCUMENT_MODULE = resources.TRACEABILITY
 
-    @staticmethod
-    def substance(text: str, labels: tuple[str, ...]) -> str:
-        """What a cell writes beyond the template's labels; a numbered label stub is no content."""
-        rest, stripped = text, False
-        for label in sorted((compact(label) for label in labels), key=len, reverse=True):
-            if label and label in rest:
-                rest, stripped = rest.replace(label, ""), True
-        rest = re.sub(r"[\W_]+", "", rest)
-        return "" if stripped and rest.isdigit() else rest
+def _substance(value: str, area: str) -> bool:
+    if value in _HEADERS or re.fullmatch(r"追溯(?:信息|内容)?说明", value):
+        return False
+    rest = value
+    for label in sorted(map(compact, TRACEABILITY_AREAS[area]), key=len, reverse=True):
+        rest = rest.replace(label, "")
+    letters = re.sub(r"[\W_]+", "", rest)
+    return bool(letters and (rest == value or not letters.isdigit()))
 
-    def areas(self, sheet: Sheet) -> tuple[str, str]:
-        """Each of the five areas of one titled sheet, by its heading, holds content."""
-        headings: dict[str, Cell] = {}
-        for cell in self.cells(sheet):
-            name = _NUMBERING.sub("", self.text(cell))
-            for area in resources.TRACEABILITY_AREAS:
-                if name == compact(area) and area not in headings:
-                    headings[area] = cell
-        missing = [area for area in resources.TRACEABILITY_AREAS if area not in headings]
-        if missing:
-            return "NG", f"“{sheet.title}”中没有{'、'.join(f'“{area}”' for area in missing)}区域"
-        order = sorted(headings.items(), key=lambda item: item[1].row_index)
-        pictured = {anchor._from.row + 1 for image in getattr(sheet.ws, "_images", []) if (anchor := getattr(image, "anchor", None)) is not None and hasattr(anchor, "_from")}
-        for index, (area, heading) in enumerate(order):
-            heading.value()
-            last = order[index + 1][1].row_index - 1 if index + 1 < len(order) else self.extent(sheet)[0]
-            content = [
-                cell
-                for cell in self.cells(sheet, row_min=heading.row_index, row_max=last)
-                if (cell.row_index, cell.col_index) != (heading.row_index, heading.col_index) and self.substance(self.text(cell), resources.TRACEABILITY_AREAS[area])
-            ]
-            if content:
-                content[0].value()
+
+@dataclass
+class AreaFindings:
+    missing: list[str] = field(default_factory=list)
+    holes: list[str] = field(default_factory=list)
+    placeholders: list[str] = field(default_factory=list)
+    unread: list[str] = field(default_factory=list)
+
+    def result(self) -> Verdict:
+        problems = []
+        for label, severity, entries in (("区域整块缺失", "（致命）", self.missing), ("局部空洞", "（主要）", self.holes), ("填占位词", "", self.placeholders)):
+            if entries:
+                problems.append(f"{label}{len(entries)}处{severity}：" + "；".join(entries))
+        if self.unread:
+            problems.append("尚未核实：" + "；".join(self.unread))
+        if self.missing or self.holes or self.placeholders:
+            return ng("。".join(problems), None)
+        if self.unread:
+            return unable("。".join(problems), None)
+        return ok("供应商零件追溯表五个区域均有实质内容，无内部整行或整列空洞及占位词", None)
+
+
+class TraceTable:
+    """Physical table anchors including merged extents, uncertainty and drawing coverage."""
+
+    def __init__(self, data: dict[str, Any], fmt: str, *, prepared: bool):
+        self.prepared = prepared
+        self.data = data
+        self.format = fmt
+        self.name = data["id"]
+        self.headings: list[tuple[int, int, str]] = []
+        self.titles: list[tuple[int, int]] = []
+        self.cells: dict[tuple[int, int], tuple[str, str]] = {}
+        self.spans = {(r, c): (r, c, rr, cc) for r, c, rr, cc in data["merges"]}
+        for address, fact in data["cells"].items():
+            point = row, col = coordinate_to_tuple(address)
+            anchor = fact.get("anchor", address)
+            if anchor != address:
+                # Word repeats the anchor of each cell covered by a merge.
+                ar, ac = coordinate_to_tuple(anchor)
+                _, _, rr, cc = self.spans.get((ar, ac), (ar, ac, ar, ac))
+                self.spans[ar, ac] = ar, ac, max(rr, row), max(cc, col)
                 continue
-            where = f"“{sheet.title}”第{heading.row_index}至{last}行"
-            if any(heading.row_index <= row <= last for row in pictured):
-                return "UNABLE", f"“{area}”区域（{where}）只有图片，没有文字内容，图片是否为追溯内容需人工确认"
-            if Path(str(self.audit_file.file_url)).suffix.lower() in {".xls", ".pdf"} and (reason := self.unseen()):
-                return "UNABLE", f"“{area}”区域（{where}）没有读到文字内容；{reason}，需人工复核"
-            return "NG", f"“{area}”区域（{where}）只有模板标签，没有填写内容"
-        return "PASS", f"“{sheet.title}”的" + "、".join(f"“{area}”（第{cell.row_index}行起）" for area, cell in order) + "五个区域均有内容"
-
-    @rule("供应商零件追溯五个区域须有实际内容")
-    def rule_1(self, ctx: RuleContext):
-        wanted = compact(resources.TRACEABILITY_TITLE)
-        titled = [sheet for sheet in self.sheets(ctx) if wanted in compact(sheet.title) or any(wanted in self.text(cell) for cell in self.cells(sheet, row_max=5))]
-        if not titled:
-            return self.absent("“供应商零件追溯”表")
-        outcomes = [self.areas(sheet) for sheet in titled]
-        for status, message in outcomes:
-            if status == "PASS":
-                return "PASS", f"供应商零件追溯表{message}。"
-        for status, message in outcomes:
-            if status == "UNABLE":
-                raise unable(f"供应商零件追溯表{message}。")
-        return "NG", f"供应商零件追溯表{outcomes[0][1]}。"
-
-    def pictured(self, sheet: Sheet) -> set[tuple[int, int]]:
-        return {(anchor._from.row + 1, anchor._from.col + 1) for image in getattr(sheet.ws, "_images", []) if (anchor := getattr(image, "anchor", None)) is not None and hasattr(anchor, "_from")}
-
-    READER = records
-
-    @rule("供应商零件追溯表五个区域实质内容与供应商签章")
-    def trace_1(self, ctx: RuleContext):
-        title = compact(self.READER.resources.TRACEABILITY_TITLE)
-        areas = set(self.READER.resources.TRACEABILITY_AREAS)
-        candidates = []
-        for sheet in self.sheets(ctx):
-            cells = self.cells(sheet)
-            labels = [cell for cell in cells if NUMBERING.sub("", self.text(cell)) in areas]
-            first = min((cell.row_index for cell in labels), default=sheet.ws.max_row)
-            printed = next(
-                (cell for cell in cells if cell.row_index <= first and any(compact(line) in {title, title + "表"} for line in str(cell.ws.cell(cell.row_index, cell.col_index).value).splitlines())),
-                None,
-            )
-            if printed is not None or title in compact(sheet.title):
-                # Identify the form by its headings, not by how favorable its outcome is.
-                candidates.append((sheet, labels, printed))
-        if not candidates:
-            return self.absent("“供应商零件追溯”表")
-        if len(candidates) > 1:
-            marked = [candidate for candidate in candidates if candidate[1]]
-            if len(marked) != 1:
-                return "UNABLE", "原件存在多张同标题表，不能唯一确定待核的五个追溯区域。"
-            candidates = marked
-        sheet, labels, printed = candidates[0]
-        if printed is not None:
-            printed.value()
-        if len({cell.row_index for cell in labels}) != len(labels) or len({NUMBERING.sub("", self.text(cell)) for cell in labels}) != len(labels):
-            return "UNABLE", "追溯区域标题同行并列或重复，无法确定各区边界。"
-        whole, holes, fillers, unread = self.area_findings(sheet)
-        status, sign = self.signed()
-        problems = [
-            *([f"区域整块缺失{len(whole)}处（致命）：" + "；".join(whole)] if whole else []),
-            *([f"局部空洞{len(holes)}处（主要）：" + "；".join(holes[:8])] if holes else []),
-            *([f"填占位词{len(fillers)}处：" + "；".join(fillers[:8])] if fillers else []),
-            *([sign] if status == "NG" else []),
-        ]
-        if problems:
-            return "NG", "供应商零件追溯表" + "。".join(problems) + "。"
-        if unread:
-            return "UNABLE", "供应商零件追溯表" + "；".join(unread) + "，需人工复核。"
-        return status, "供应商零件追溯表五个区域均有实质内容，无内部整行或整列空洞及占位词；" + sign + "。"
-
-    def signed(self) -> tuple[str, str]:
-        return signature(self)
-
-    def area_findings(self, sheet: Sheet) -> tuple[list[str], list[str], list[str], list[str]]:
-        """(whole areas missing, local holes, placeholder cells, unread areas) of one titled sheet."""
-        labels_of = self.READER.resources.TRACEABILITY_AREAS
-        headers = {compact(label) for names in labels_of.values() for label in names}
-        headings: dict[str, Any] = {}
-        for cell in self.cells(sheet):
-            name = NUMBERING.sub("", self.text(cell))
-            for area in labels_of:
-                if name == compact(area) and area not in headings:
-                    headings[area] = cell
-        whole = [f"“{area}”（原件中没有该区域）" for area in labels_of if area not in headings]
-        holes: list[str] = []
-        fillers: list[str] = []
-        unread: list[str] = []
-        pictures = self.pictured(sheet)
-        order = sorted(headings.items(), key=lambda item: item[1].row_index)
-        for index, (area, heading) in enumerate(order):
-            heading.value()
-            last = order[index + 1][1].row_index - 1 if index + 1 < len(order) else self.extent(sheet)[0]
-            cells = [cell for cell in self.cells(sheet, row_min=heading.row_index, row_max=last) if (cell.row_index, cell.col_index) != (heading.row_index, heading.col_index)]
-            # Signing is a separate requirement; its printed fields/names are not summary data.
-            footer = next((c.row_index for c in cells if re.fullmatch(r"(?:供应商)?(?:签署|签字|盖章|编制|审核|批准)(?:人|栏|处)?", self.text(c))), None)
-            if footer is not None:
-                last = footer - 1
-                cells = [cell for cell in cells if cell.row_index <= last]
-            content, labels = [], []
-            for cell in cells:
-                text = self.text(cell)
-                if placeholder(text):
-                    fillers.append(f"“{area}”{cell.ws.cell(cell.row_index, cell.col_index).coordinate}填“{cell.ws.cell(cell.row_index, cell.col_index).value}”")
-                elif text not in headers and not re.fullmatch(r"追溯(?:信息|内容)?说明", text) and self.substance(text, labels_of[area]):
-                    content.append(cell)
-                else:
-                    labels.append(cell)
-            images = [place for place in pictures if heading.row_index <= place[0] <= last]
-            where = f"“{sheet.title}”第{heading.row_index}至{last}行"
-            if not content:
-                if images:
-                    unread.append(f"“{area}”区域（{where}）只有图片，没有文字内容，图片是否为追溯内容需人工确认")
-                    continue
-                if Path(str(self.audit_file.file_url)).suffix.lower() in {".xls", ".pdf"} and (reason := self.unseen()):
-                    unread.append(f"“{area}”区域（{where}）没有读到文字内容；{reason}")
-                    continue
-                whole.append(f"“{area}”（{where}只有模板标签，实质内容为0）")
+            raw = "" if fact.get("value") is None else str(fact["value"])
+            state = fact["state"]
+            if not raw.strip() and state == "known":
                 continue
-            for cell in content:
-                cell.value()
-            # Only positions BETWEEN substantive entries can be local holes. A
-            # sheet's styled extent, a header or a numbered template stub must
-            # not extend the occupied interval. Merged cells occupy their span.
-            anchors = {(cell.row_index, cell.col_index) for cell in content} | set(images)
-            if not anchors:
+            self.cells[point] = raw, state
+            if state != "known":
                 continue
-            bins: dict[int, set[int]] = {0: set(), 1: set()}
-            cover: dict[int, set[int]] = {0: set(), 1: set()}
-            merged = list(getattr(sheet.ws.merged_cells, "ranges", ()))
-            first_data = min(r for r, _ in anchors)
-            col_headers = {cell.col_index: cell for cell in labels if cell.row_index < first_data}
-            grid = len(col_headers) > 1
-            for is_data, points in ((True, anchors), (False, [(c.row_index, c.col_index) for c in labels])):
-                for r, c in points:
-                    span = next((m for m in merged if m.min_row <= r <= m.max_row and m.min_col <= c <= m.max_col), None)
-                    rows = range(max(heading.row_index, span.min_row), min(last, span.max_row) + 1) if span else (r,)
-                    cols = range(span.min_col, span.max_col + 1) if span else (c,)
-                    if is_data:
-                        bins[0].update(rows)
-                        bins[1].update(cols)
-                    # In key/value forms a label column or section header is
-                    # structure, not a missing value. In a grid only data count.
-                    if is_data or not grid:
-                        cover[0].update(rows)
-                        cover[1].update(cols)
-            for axis in (0, 1):
-                used = bins[axis]
-                for index in range(min(used) + 1, max(used)):
-                    if index in cover[axis]:
-                        continue
-                    if axis == 0:
-                        coord = (index, min(c for _, c in anchors))
-                        detail = f"第{index}行"
-                    else:
-                        coord = (first_data, index)
-                        label = col_headers.get(index)
-                        detail = f"第{index}列" + (f"（{self.text(label)}）" if label else "")
-                    sheet.cell(*coord).value()
-                    holes.append(f"“{area}”{detail}整{'行' if axis == 0 else '列'}未填写")
-        return whole, holes, fillers, unread
+            if _title(raw):
+                self.titles.append(point)
+            if (area := NUMBERING.sub("", compact(raw))) in TRACEABILITY_AREAS:
+                self.headings.append((row, col, area))
+        first_section = min((r for r, _, _ in self.headings), default=data["rows"])
+        self.titles = [point for point in self.titles if point[0] <= first_section]
 
+    def location(self, row: int, col: int) -> dict | None:
+        if self.prepared:
+            source = self.data["cells"].get(ref(row, col), {}).get("source", {})
+            if not all(source.get(k) for k in ("page", "row", "column", "bbox")):
+                return None
+            return {"kind": "pdf_cell", **{k: source[k] for k in ("page", "row", "column", "bbox")}}
+        loc = cell_locator(self.format, self.name, row, col).model_dump(mode="json")
+        bbox = self.data["cells"].get(ref(row, col), {}).get("source", {}).get("bbox")
+        if bbox:
+            loc["bbox"] = bbox
+        return loc
 
-class UaesTraceabilityDocx(UaesDocxAgent):
-    """Inspect explicit grid boundaries in Word without turning unread content into absence."""
+    def cell(self, reads: OriginalReads, point: tuple[int, int]) -> None:
+        if location := self.location(*point):
+            reads.record(location, self.cells.get(point, ("", "known"))[0])
 
-    @rule("供应商零件追溯五个区域须有实际内容")
-    def rule_1(self):
-        facts = self.native()
-        facts.require_text(resources.TRACEABILITY_TITLE)
-        for name in resources.TRACEABILITY_AREAS:
-            facts.field((name,), title=(resources.TRACEABILITY_TITLE,))
-        return "PASS", "已读取供应商零件追溯五个区域的对应内容。"
+    def place(self, point: tuple[int, int]) -> str:
+        loc = self.location(*point)
+        if loc and loc["kind"] == "pdf_cell":
+            return f"第{loc['page']}页第{loc['row']}行第{loc['column']}列"
+        if loc and loc["kind"] == "docx_cell":
+            return f"表{loc['table']}第{loc['row']}行第{loc['column']}列"
+        return f"{self.name} {ref(*point)}"
 
-    def without_area_table(self):
-        """A Word original whose five areas are not the headings of one table: fillers and the signing block only."""
-        facts = self.native()
-        resources = self.READER.resources
-        facts.require_text(resources.TRACEABILITY_TITLE)
-        fillers = []
-        for name in resources.TRACEABILITY_AREAS:
-            value = facts.field((name,), title=(resources.TRACEABILITY_TITLE,))
-            if placeholder(str(value)):
-                fillers.append(f"“{name}”填“{value}”")
-        try:
-            values, _unreadable = self.visual_observation(SIGN_FIELDS)
-        except GuardStop as stop:
-            status, sign = stop.status, "供应商签署栏的签字和印章未能读取：" + stop.message.rstrip("。")
-        else:
-            missing = [name for name, value in (("手写签字", values.get("supplier_signature")), ("供应商有效印章", values.get("supplier_seal"))) if value is False]
-            if missing:
-                status, sign = "NG", "代表供应商的签署栏缺少" + "、".join(missing)
-            elif any(value is None for value in values.values()):
-                status, sign = "UNABLE", "供应商签署栏的签字或印章尚未能从原件核实，需人工复核"
+    def areas(self, reads: OriginalReads) -> AreaFindings:
+        result = AreaFindings()
+        present = {name for _, _, name in self.headings}
+        for area in TRACEABILITY_AREAS:
+            if area in present:
+                continue
+            # Retain the inspected scope for negative evidence; a sheet can have only its title.
+            result.missing.append(f"“{area}”（表中没有该区域）")
+        ordered = sorted(self.headings)
+        for i, (row, col, area) in enumerate(ordered):
+            self.cell(reads, (row, col))
+            end = ordered[i + 1][0] - 1 if i + 1 < len(ordered) else self.data["rows"]
+            self._inspect_area(area, row, col, end, result, reads)
+        return result
+
+    def _inspect_area(self, area: str, start: int, col: int, end: int, result: AreaFindings, reads: OriginalReads) -> None:
+        cells = [(p, v, state) for p, (v, state) in self.cells.items() if start <= p[0] <= end and p != (start, col)]
+        end = min((p[0] - 1 for p, v, state in cells if state == "known" and _FOOTER.fullmatch(compact(v))), default=end)
+        data, labels, placeholders, unknown = [], [], [], []
+        for point, raw, state in cells:
+            if point[0] > end:
+                continue
+            value = compact(raw)
+            if state in {"known", "unknown_excel_error"} and placeholder(value):
+                placeholders.append(point)
+                self.cell(reads, point)
+                result.placeholders.append(f"“{area}”{self.place(point)}填“{raw}”")
+            elif state != "known":
+                unknown.append(point)
+                self.cell(reads, point)
+            elif not _title(raw) and _substance(value, area):
+                data.append(point)
+                self.cell(reads, point)
             else:
-                status, sign = "PASS", "代表供应商的签署栏有手写签字和供应商印章"
-        if status == "NG" or fillers:
-            return "NG", "供应商零件追溯表" + "；".join([*([f"填占位词：{'、'.join(fillers)}"] if fillers else []), *([sign] if status == "NG" else [])]) + "。"
-        return "UNABLE", "Word原件读到五个区域的内容，但未核对整行或整列空洞；" + sign + "，需人工复核。"
+                labels.append(point)
+        drawings = [visual_region(shape) for shape in self.data.get("visual_evidence", [])]
+        obscured = any(box is None or box[0] <= end and box[2] >= start for box in drawings)
+        bounds = f"“{area}”（起点 {self.place((start, col))}）"
+        if not data:
+            if unknown or obscured or self.format == ".xls":
+                result.unread.append(bounds + "未取得可确认的实质内容")
+            else:
+                result.missing.append(bounds + "只有模板、空格或占位词")
+            return
+        if unknown:
+            result.unread.append(bounds + "有未能读取的单元格")
+        first = min(r for r, _ in data)
+        grid = len({c for r, c in labels if r < first}) > 1
+        occupied: list[set[int]] = [set(), set()]
+        covered: list[set[int]] = [set(), set()]
+        for points, is_data in ((data, True), (labels, False)):
+            for r, c in points:
+                r1, c1, r2, c2 = self.spans.get((r, c), (r, c, r, c))
+                for axis, span in enumerate((range(max(r1, start), min(r2, end) + 1), range(c1, c2 + 1))):
+                    if is_data:
+                        occupied[axis].update(span)
+                    if is_data or not grid:
+                        covered[axis].update(span)
+        # A placeholder is a separate defect. Its row or column is occupied, even
+        # though it cannot supply either endpoint of the substantive data interval.
+        for point in placeholders:
+            r, c = point
+            r1, c1, r2, c2 = self.spans.get(point, (r, c, r, c))
+            covered[0].update(range(r1, r2 + 1))
+            covered[1].update(range(c1, c2 + 1))
+        for axis, name in enumerate(("行", "列")):
+            for index in range(min(occupied[axis]) + 1, max(occupied[axis])):
+                if index in covered[axis]:
+                    continue
+                point = (index, min(occupied[1])) if axis == 0 else (first, index)
+                self.cell(reads, point)
+                detail = f"“{area}”{self.place(point)}"
+                hidden = any(p[axis] == index for p in unknown) or any(box is None or box[axis] <= index <= box[axis + 2] and box[0] <= end and box[2] >= start for box in drawings)
+                if hidden or self.format == ".xls":
+                    result.unread.append(detail + "可能有未读取内容")
+                else:
+                    result.holes.append(detail + "整" + name + "未填写")
 
-    def _from_legacy(self, read: Any) -> Any:
-        return read(self)
 
-    READER = records
+def trace_content(doc: Original, form: FormText, reads: OriginalReads) -> Verdict:
+    data = doc.snapshot
+    fmt = data["source"]["format"]
+    if fmt == ".pdf" and len(data["tables"]) > 1 and not data["coverage"]["unresolved_pages"]:
+        try:
+            data = prepare_pdf_workbook(str(doc.path), data, ReadLimits())
+        except (OSError, ValueError, RuntimeError):
+            return Verdict("ERR", "无法读取跨页追溯表，尚未取得该表的区域结论。", None)
+    prepared = data.get("prepared_format") == "xlsx"
+    tables = [TraceTable(t, fmt, prepared=prepared) for t in data["tables"]]
+    outside = [(value, loc) for value, loc in form.entries if loc["kind"] in {"docx_paragraph", "pdf_block"} and _title(value)]
+    for text, loc in outside:
+        reads.record(loc, text)
+    named = [t for t in tables if t.titles or TRACEABILITY_TITLE in compact(t.name)]
+    candidates = named or [t for t in tables if t.headings and outside]
+    if len(candidates) > 1:
+        described = [t for t in candidates if t.headings]
+        if len(described) != 1:
+            form.cite_scope(reads.record)
+            return unable("原件有多张候选追溯表，尚不能确定各区域所属的表", None)
+        candidates = described
+    if not candidates:
+        form.cite_scope(reads.record)
+        if not outside:
+            if form.unread:
+                return unable("原件仍有未读内容，尚未核实“供应商零件追溯”表", None)
+            return ng("原件中没有“供应商零件追溯”表", None)
+        if tables or form.unread or len(form.entries) > len(outside):
+            return _ungrouped(form, reads)
+        findings = AreaFindings(missing=list(TRACEABILITY_AREAS))
+        return findings.result()
+    table = candidates[0]
+    for point in table.titles:
+        table.cell(reads, point)
+    if not table.titles:
+        form.cite_scope(reads.record)
+    if len({row for row, _, _ in table.headings}) != len(table.headings) or len({name for _, _, name in table.headings}) != len(table.headings):
+        return unable("追溯区域标题同行并列或重复，无法确定各区边界", None)
+    findings = table.areas(reads)
+    if findings.missing or findings.holes:
+        form.cite_scope(reads.record)
+        # Missing words or apparently empty lines are not established when a drawing
+        # or a continuation page outside the chosen grid may contain those values.
+        outside_grid = fmt == ".docx" and form.unread or fmt == ".pdf" and (form.unread or len(doc.snapshot["pages"]) > 1 and not (prepared and len(tables) == 1))
+        if outside_grid:
+            for description in findings.missing + findings.holes:
+                area = description.split("”", 1)[0] + "”"
+                message = area + "仍有未读取内容，无法确认区域或内部空洞"
+                if message not in findings.unread:
+                    findings.unread.append(message)
+            findings.missing.clear()
+            findings.holes.clear()
+    if fmt == ".pdf" and data["coverage"].get("unresolved_pages"):
+        findings.unread.append("原件仍有无法核实表格边界的页面")
+    return findings.result()
 
-    @rule("供应商零件追溯表五个区域实质内容与供应商签章")
-    def trace_1(self) -> tuple[str, str]:
-        facts = self.native()
-        resources = self.READER.resources
-        facts.require_text(resources.TRACEABILITY_TITLE)
-        labels_of = resources.TRACEABILITY_AREAS
-        areas = {compact(name): name for name in labels_of}
-        candidates = []
-        for table in facts.data.get("tables", ()):
-            headings = {}
-            for row in range(1, table["rows"] + 1):
-                for col in range(1, table["cols"] + 1):
-                    address = f"{get_column_letter(col)}{row}"
-                    cell = table["cells"].get(address, {})
-                    if cell.get("anchor") == address and (name := areas.get(NUMBERING.sub("", compact(cell.get("value"))))):
-                        if name in headings:
-                            return "UNABLE", "原件同表重复列出追溯区域，尚不能确定各区域边界。"
-                        headings[name] = (row, col)
-            if set(headings) == set(labels_of):
-                candidates.append((table, headings))
-        if len(candidates) != 1:
-            return self.without_area_table() if not candidates else ("UNABLE", "原件存在多张完整追溯表，尚不能确定本表。")
-        table, headings = candidates[0]
-        order = sorted((row, col, name) for name, (row, col) in headings.items())
-        if len({row for row, _, _ in order}) != len(order):
-            return "UNABLE", "同行有多个追溯区标题，尚不能确定各自的行列边界。"
-        whole, holes, fillers = [], [], []
-        sign_footer = re.compile(r"(?:供应商)?(?:签署|签字|盖章|编制|审核|批准)(?:人|栏|处)?")
-        headers = set().union(*(set(map(compact, entries)) for entries in labels_of.values()))
-        unread_grid = any(item.get("state") != "known" for item in table["cells"].values()) or bool(table.get("visual_evidence"))
-        for index, (start, heading_column, name) in enumerate(order):
-            facts.cell(table, start, heading_column)
-            end = order[index + 1][0] - 1 if index + 1 < len(order) else table["rows"]
-            used: set[tuple[int, int]] = set()
-            ignored: set[tuple[int, int]] = set()
-            for row in range(start, end + 1):
-                row_cells = [(col, table["cells"].get(f"{get_column_letter(col)}{row}", {})) for col in range(1, table["cols"] + 1)]
-                if any(sign_footer.fullmatch(compact(cell.get("value"))) for _, cell in row_cells):
-                    break
-                for col, cell in row_cells:
-                    value = compact(cell.get("value"))
-                    if not value or cell.get("state") != "known":
-                        continue
-                    address = f"{get_column_letter(col)}{row}"
-                    if placeholder(value):
-                        if cell.get("anchor") == address:
-                            facts.cell(table, row, col)
-                            fillers.append(f"{name}{address}填“{value}”")
-                    elif value in headers or value in areas or NUMBERING.sub("", value) in areas:
-                        ignored.add((row, col))
-                    else:
-                        facts.cell(table, row, col)
-                        used.add((row, col))
-            if not used:
-                whole.append(name)
+
+def _ungrouped(form: FormText, reads: OriginalReads) -> Verdict:
+    """Only headings/values with a local association can prove anything outside a physical grid."""
+    results = AreaFindings()
+    seen: set[str] = set()
+    for text, loc in form.entries:
+        for line in text.splitlines():
+            key, _, value = compact(line).partition(":")
+            area = NUMBERING.sub("", key)
+            if area not in TRACEABILITY_AREAS:
                 continue
-            first_row = min(row for row, _ in used)
-            # A multi-column header is a grid: only content fills a data row or column.
-            # A labelled key/value layout has real label cells between values.
-            grid = len({col for row, col in ignored if start < row < first_row}) > 1
-            for axis, label in ((0, "行"), (1, "列")):
-                occupied = {coord[axis] for coord in used}
-                covered = occupied if grid else occupied | {coord[axis] for coord in ignored if coord[0] >= first_row}
-                for position in range(min(occupied) + 1, max(occupied)):
-                    if position not in covered:
-                        holes.append(f"{name}第{position}{label}空白")
-        status, signer = signature(self)
-        if (unread_grid or facts.has_unread_content()) and (whole or holes):
-            return ("NG", signer) if status == "NG" else ("UNABLE", "追溯表含未能读取的单元格或图片，不能据此认定区域或局部空洞。")
-        problems = [
-            *([f"区域整块缺失{len(whole)}处：" + "、".join(whole)] if whole else []),
-            *([f"局部空洞{len(holes)}处：" + "；".join(holes)] if holes else []),
-            *([f"填占位词{len(fillers)}处：" + "；".join(fillers)] if fillers else []),
-            *([signer] if status == "NG" else []),
-        ]
-        if problems:
-            return "NG", "供应商零件追溯表：" + "；".join(problems) + "。"
-        if unread_grid:
-            return "UNABLE", "追溯表含尚不能核对的原件内容。"
-        return status, "供应商零件追溯表五个区域均有实质内容，无内部整行或整列空洞；" + signer + "。"
+            seen.add(area)
+            reads.record(loc, line)
+            if value and placeholder(value):
+                results.placeholders.append(f"“{area}”填“{value}”")
+    for area in TRACEABILITY_AREAS:
+        if area not in seen:
+            (results.unread if form.unread else results.missing).append(area)
+    if seen or form.unread:
+        results.unread.append("原件没有可唯一确定的五区行列边界，不能核实各区内容和内部空洞")
+    return results.result()
