@@ -31,14 +31,11 @@ def _authored_error(clause: str, code: str) -> AuditResultItem:
 
 
 def _require_pdf_spec(audit: Any, context: Any) -> None:
-    if Path(context.audit_file.file_url).suffix.lower() != ".pdf":
-        return
-
     from documents.pdf import PdfSpec, validate_pdf_spec
 
     from audit.checker_lib.excel_agent import ExcelAgent
 
-    if not isinstance(audit, ExcelAgent):
+    if not isinstance(audit, ExcelAgent) or Path(getattr(context.audit_file, "file_url", "")).suffix.lower() != ".pdf":
         return
     spec = type(audit).__dict__.get("PDF_SPEC")
     if not isinstance(spec, PdfSpec):
