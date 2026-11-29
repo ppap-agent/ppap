@@ -20,7 +20,7 @@ from audit.contracts import AuditEvidence, AuditInput
 from audit.engine.rule_engine import Cell, Decision, GuardStop, RuleContext, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
-from audit.tools.batch import version_of
+from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, table_view
 
@@ -105,7 +105,7 @@ class TableFacts:
             raise FormInputError("related_original_changed")
         with open_tables(doc, self.scope.resource, layouts, names) as related:
             if related.scope.workbook is None and not (allow_empty_pdf and doc.path.suffix.lower() == ".pdf"):
-                raise unable(f"关联原件“{doc.path.name}”未能读出表格。")
+                raise unable(f"关联原件“{original_name(item)}”未能读出表格。")
             self.originals.update(related.originals)
             with self.scope.reading(related.scope.workbook, version):
                 yield self.scope

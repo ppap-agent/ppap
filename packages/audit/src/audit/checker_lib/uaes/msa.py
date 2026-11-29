@@ -228,6 +228,7 @@ class LocatedMethod:
     place: Place
     owner_places: tuple[Place, ...]
     row: int
+    sheet: str
 
 
 @dataclass
@@ -527,6 +528,7 @@ class MsaFacts(TableRead):
                             Place.of(f"“{sheet.title}”第{idx}行", sheet, idx, row.columns[method].header_col),
                             tuple(Place.of(f"“{sheet.title}”第{anchor}行", sheet, anchor, owner_col) for anchor in anchor_rows.get(idx, ())),
                             idx,
+                            sheet.title,
                         )
                     )
         return count, has_owner, observed

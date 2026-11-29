@@ -29,6 +29,11 @@ class Original:
         return {}
 
     @cached_property
+    def rendered_regions(self) -> dict[tuple, tuple[bytes, int, int]]:
+        """Rendered pixels and dimensions; retain no model observations or document handles."""
+        return {}
+
+    @cached_property
     def content(self) -> bytes:
         return self.path.read_bytes()
 

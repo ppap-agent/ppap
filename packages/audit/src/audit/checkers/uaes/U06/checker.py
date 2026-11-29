@@ -479,7 +479,8 @@ def complete_key_agreement(read: ReportTableReads):
         return unknown("尚未逐页读取PDF能力研究的特性与公差。", None)
     directories = read.directory(ctx)
     part = directories[0] if directories else None
-    studies = read.report_studies(ctx)
+    inventory_gaps: dict[str | None, list[str]] = {}
+    studies = read.report_studies(ctx, inventory_gaps=inventory_gaps)
     with read.reading(drawings[0], REPORT_LAYOUTS):
         sheet = single(read.sheets())
         if sheet is None:
@@ -499,29 +500,44 @@ def complete_key_agreement(read: ReportTableReads):
         if compact(sheet.title) not in titles and not any(compact(cell.value()) in titles for cell in sheet.scan_non_empty(row_min=1, row_max=header_row, col_min=1, col_max=sheet.ws.max_column)):
             return unknown("图纸原件未声明可逐项核对的全量特殊特性标注表。", None)
         incomplete, missing_studies, mismatches, count = [], [], [], 0
-        rows = [(row, compact(row.value("图纸:name")), compact(row.value("图纸:nature"))) for row in section.rows_from(columns)]
+        rows = []
+        for row in section.rows_from(columns, allow_unresolved_anchors=True):
+            name_cell = row.observation("图纸:name")
+            nature_cell = row.observation("图纸:nature")
+            rows.append((row, compact(name_cell.value) if name_cell.state == "known" else "", compact(nature_cell.value) if nature_cell.state == "known" else ""))
         quantitative = {"定量", "quantitative"}
-        repeated = Counter(name for _row, name, typ in rows if name not in _EMPTY and typ in quantitative)
+        # Only rows that could describe a quantitative characteristic compete for the same study.
+        # An unread name can match any row; an unread type with a known name affects only that name.
+        competing = Counter(name for _row, name, typ in rows if name not in _EMPTY and typ not in _QUAL)
+        unknown_names = any(name in _EMPTY and typ not in _QUAL for _row, name, typ in rows)
         for row, name, typ in rows:
-            name_cell = row.cell("图纸:name")
-            if name in _EMPTY:
-                if typ:
-                    incomplete.append(f"第{row.row_index}行特性名称未读出")
-                continue
             if typ in _QUAL:
                 continue
-            at = f"{name_cell.coordinate}“{name}”"
+            if name in _EMPTY:
+                position = columns["图纸:name"].header_col
+                read.cite(sheet, row.row_index, position)
+                incomplete.append(f"{sheet.ws.cell(row.row_index, position).coordinate}的特性名称未读出")
+                continue
+            at = f"{row.cell('图纸:name').coordinate}“{name}”"
             if typ not in quantitative:
-                incomplete.append(f"{at}未明确类型")
+                position = columns["图纸:nature"].header_col
+                read.cite(sheet, row.row_index, position)
+                incomplete.append(f"{at}的{sheet.ws.cell(row.row_index, position).coordinate}未明确类型")
                 continue
             count += 1
-            if repeated[name] > 1:
-                incomplete.append(f"{at}图纸有多条同名定量特性，不能以其中一条代表其他位置")
-                continue
             candidates = studies.get(name, [])
+            uncertain_studies = inventory_gaps.get(name, [])
+            if not candidates:
+                uncertain_studies = uncertain_studies + inventory_gaps.get(None, [])
+            if uncertain_studies:
+                incomplete.append(f"{at}对应的原件研究页尚未核实完整：" + "、".join(uncertain_studies))
+                continue
             if not candidates:
                 read.cite(sheet, row.row_index, columns["图纸:name"].header_col)
                 missing_studies.append(at)
+                continue
+            if unknown_names or competing[name] > 1:
+                incomplete.append(f"{at}图纸有未核实名称或同名的潜在定量特性，不能唯一匹配研究页")
                 continue
             # Scope the candidates before comparing tolerances. Never pick among
             # same-name pages by whichever nominal or tolerance would pass.
@@ -543,19 +559,25 @@ def complete_key_agreement(read: ReportTableReads):
                 field = row.observation(column.column_name)
                 if field.state == "known" and (value := read.component(field.value, diameter=i == 0)) is not None:
                     drawn_components[i].add(value)
-                elif field.state == "unresolved":
+                elif field.state in {"known", "unresolved"} or read.uncomputed(sheet, row.row_index, column.header_col):
                     read.cite(sheet, row.row_index, column.header_col)
-            if "图纸:combined" in columns and (written_spec := row.value("图纸:combined")) is not None:
-                alternate = read.compact_spec(written_spec)
-                if alternate is None:
-                    incomplete.append(f"{name_cell.coordinate}规格未读出或有矛盾")
-                    continue
-                for values, value in zip(drawn_components, alternate):
-                    values.add(value)
+                    incomplete.append(f"{at}的图纸字段{sheet.ws.cell(row.row_index, column.header_col).coordinate}尚未核实")
+            if combined := columns.get("图纸:combined"):
+                field = row.observation(combined.column_name)
+                alternate = read.compact_spec(field.value) if field.state == "known" else None
+                if alternate is not None:
+                    for values, value in zip(drawn_components, alternate):
+                        values.add(value)
+                elif field.state in {"known", "unresolved"} or read.uncomputed(sheet, row.row_index, combined.header_col):
+                    # An unread inscription cannot establish agreement or erase independently printed values.
+                    read.cite(sheet, row.row_index, combined.header_col)
+                    incomplete.append(f"{at}的组合规格尚未核实")
             for key in _STATISTICS:
                 if ref := report.cells.get(key):
                     read.cite(*ref)
-            observed_components = read.research_components(study_sheet)
+            observed_components, unread_fields = read.research_components(study_sheet)
+            if unread_fields:
+                incomplete.append(f"{at}的研究页规格尚未核实：" + "、".join(unread_fields))
             drawn = tuple(single(tuple(values)) for values in drawn_components)
             observed = tuple(single(tuple(values)) for values in observed_components)
             comparisons = tuple(None if x is None or y is None else x == y for x, y in zip(drawn, observed))
@@ -567,15 +589,21 @@ def complete_key_agreement(read: ReportTableReads):
             match = require(
                 all_of(comparisons),
                 passed=f"{at}名义值、上公差和下公差逐项相同",
-                failed=f"{at}图纸{drawn}、研究页{observed}；{failed_fields}不一致" + (f"；{open_reason}" if open_fields else ""),
+                failed=f"{at}图纸{drawn}、研究页{observed}；{failed_fields}不一致",
                 unknown=f"{at}{open_reason}，不把单侧上限补为零",
             )
             if match.status == "UNABLE":
                 incomplete.append(match.reason)
             elif match.status == "NG":
                 mismatches.append(match.reason)
+                if open_fields:
+                    incomplete.append(f"{at}{open_reason}")
+    findings = []
     if missing_studies or mismatches:
-        return ng("；".join((["没有对应研究页：" + "、".join(missing_studies)] if missing_studies else []) + mismatches) + "（目录记录不代替研究页，不按相同上下限替代逐项比较）。", None)
-    if not count or incomplete:
-        return unknown("；".join(incomplete[:4]) or "未找到可逐项核实的定量产品特殊特性。", None)
+        failures = (["没有对应研究页：" + "、".join(missing_studies)] if missing_studies else []) + mismatches
+        findings.append(ng("；".join(failures) + "（目录记录不代替研究页，不按相同上下限替代逐项比较）。", None))
+    if incomplete or not count:
+        findings.append(unknown("待复核：" + "；".join(incomplete) if incomplete else "未找到可逐项核实的定量产品特殊特性。", None))
+    if findings:
+        return rule_all(*findings)
     return ok(f"图纸列明的{count}项定量特殊特性均有独立研究页及实测指数；名义值（去直径符号）、上公差和带符号的下公差逐项相同。", None)

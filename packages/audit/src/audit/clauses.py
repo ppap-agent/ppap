@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -11,8 +12,10 @@ from typing import Any, Literal, TypeVar, cast, overload
 from documents.original import Original
 
 from audit.clause_scope import ClauseScope, finalize_clause
-from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, GroupContextInput, SupplyNeed
+from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, GroupContextInput, SupplyNeed, UnavailableSourceError
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
+
+logger = logging.getLogger(__name__)
 
 
 class UnreadableOriginal(RuntimeError):
@@ -154,22 +157,25 @@ class Clause:
 
     def __call__(self, source: Original | Path, batch: GroupContextInput | None = None, *, category: str = "规则审核", priority: str = "P0") -> AuditResultItem:
         """Check one original. A standalone file needs no audit task or platform setup."""
+        from audit.tools.visual import rendering_original
+
         doc = Original(source.name, source) if isinstance(source, Path) else source
         if self.formats is not None and doc.path.suffix.lower() not in self.formats:
-            return AuditResultItem(classification="规则审核", item=self.identifier, priority="P0", status="UNABLE", suggestions="该检查程序尚不支持此条款或原件格式。", clause_id=self.identifier)
+            return self.result(unable("该检查程序尚不支持此条款或原件格式。", None), category=category, priority=priority)
         if batch is None:
             batch = GroupContextInput()
         if doc.file_version_id not in batch.by_audit_id:
             item = AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path))
             batch = batch.model_copy(update={"by_audit_id": {**batch.by_audit_id, item.audit_id: item}})
         try:
-            verdict = self.check(doc, batch)
+            with rendering_original(doc):
+                verdict = self.check(doc, batch)
         except UnreadableOriginal as exc:
             return AuditResultItem(
                 clause_id=self.identifier,
                 classification=category,
-                item=self.identifier,
-                priority="P0",
+                item=self.title or category,
+                priority=priority,
                 status="ERR",
                 suggestions=f"{self.identifier} {exc}",
                 evidence=exc.evidence,
@@ -202,14 +208,28 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
             return Clause(identifier, title, formats, check)
 
         def check_original(doc: Original, batch: GroupContextInput) -> Verdict:
+            from documents.ai import AIError
+            from documents.model_access import ModelUnavailable
+            from fitz import FileDataError
+
+            from audit.engine.rule_engine.context import GuardStop
+            from audit.tools.read import FormInputError
+            from audit.tools.visual import VisualFactsUnavailable
+
             with read(doc, batch) as reading:
                 if isinstance(reading, Verdict):
                     return reading
                 facts, finish = reading
                 try:
                     decision = check(facts)
-                except Exception as exc:
+                except (GuardStop, VisualFactsUnavailable, FormInputError, FileDataError, UnavailableSourceError, AIError, ModelUnavailable) as exc:
                     decision = read_failure(exc)
+                    if decision.status == "ERR":
+                        logger.error("Clause %s: %s", identifier, type(exc).__name__)
+                except Exception as exc:
+                    # Keep executor classification and redact exception text, which can include original data.
+                    logger.error("Clause %s: %s", identifier, type(exc).__name__)
+                    raise
                 return finish(decision)
 
         return Clause(identifier, title, formats, check_original)

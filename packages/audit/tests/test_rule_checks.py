@@ -1370,3 +1370,29 @@ def test_explicit_empty_scope_keeps_its_basis_and_does_not_hide_collected_ng(tmp
     assert "零断言不能判为通过" in by_id["ZERO"].suggestions
     assert second is not None
     assert second.status == "NA"
+
+
+def test_allowing_unresolved_row_anchors_is_opt_in() -> None:
+    import pytest
+    from audit.checker_lib.uaes.capability import DRAWING, combine
+    from audit.checker_lib.uaes.resources.capability import DRAWING_SECTION
+    from audit.engine.rule_engine.context import GuardStop
+    from audit.tools.table_layout import strict_section
+
+    workbook = Workbook()
+    sheet = workbook.active
+    assert sheet is not None
+    sheet.title = "图纸全部特殊特性"
+    sheet.append(["特性名称", "类型"])
+    sheet.append(["#VALUE!", "定量"])
+    sheet.append(["长度", "定量"])
+    ctx = RuleContext(None, workbook, combine(DRAWING))
+    located = strict_section(Table(ctx).sheet("图纸全量特性页"), DRAWING_SECTION, "图纸:name", "图纸:nature")
+    assert located is not None
+    section, columns = located
+    with pytest.raises(GuardStop) as stopped:
+        list(section.rows_from(columns))
+    assert stopped.value.status == "UNABLE"
+    observed = list(section.rows_from(columns, allow_unresolved_anchors=True))
+    assert [(row.row_index, row.observation("图纸:name").state) for row in observed] == [(2, "unresolved"), (3, "known")]
+    workbook.close()

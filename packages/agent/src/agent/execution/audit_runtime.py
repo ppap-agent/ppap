@@ -251,6 +251,8 @@ def run_audit(
                                 raise AuditRunError("checker_entrypoint_missing")
                             entrypoints[entrypoint] = resolved
                         results = []
+                        # Share immutable reads across sibling clauses, but release the document at the target boundary.
+                        original = Original(target.file_version_id, paths[target.file_version_id])
                         for clause in clause_ids(target.rules):
                             selected_entrypoint = target.binding.entrypoints.get(clause)
                             if selected_entrypoint is None:
@@ -284,12 +286,8 @@ def run_audit(
                                         if isinstance(check, Clause):
                                             if check.identifier != clause:
                                                 raise AuditRunError("checker_clause_binding_mismatch")
-                                            version = target.file_version_id
-                                            original_key = ("original", version)
-                                            if original_key not in cache:
-                                                cache[original_key] = Original(version, paths[version])
                                             rule_row = next(row for row in context.rule.rules if row["id"] == clause)
-                                            item = check(cache[original_key], group, category=rule_row.get("category") or "规则审核", priority=rule_row.get("priority") or "P0")
+                                            item = check(original, group, category=rule_row.get("category") or "规则审核", priority=rule_row.get("priority") or "P0")
                                         else:
                                             item = check(context)
                                 if item is None:

@@ -209,9 +209,11 @@ def test_unread_control_plan_does_not_mask_independent_outgoing_inspection(tmp_p
         [("控制计划", [["零件号", "F123456789"], ["工序名称/操作描述", "评价/测量技术"], ["出货检验" if outgoing else "铆接", "人工"]])],
     )
     companions = [plan, note] if readable_first else [note, plan]
-    result = clause_4(target, group(("测量系统分析评价", [target]), ("控制计划", companions)))
+    batch = group(("测量系统分析评价", [target]), ("控制计划", companions))
+    batch.by_audit_id[note.file_version_id].file_metadata = {"original_filename": "计划附件.pdf"}
+    result = clause_4(target, batch)
     assert result.status == expected
-    assert "reference.pdf" in result.suggestions
+    assert "计划附件.pdf" in result.suggestions and "reference.pdf" not in result.suggestions
     if expected == "NG":
         assert "出货检验" in result.suggestions
         assert result.supply and result.supply.document == "Kappa报告"
@@ -260,3 +262,29 @@ def test_no_statement_model_call_when_original_metric_already_proves_failure(tmp
     if expected == "NG":
         assert "大于30%" in result.suggestions
         assert result.evidence and any(src.excerpt == "45" for src in result.evidence.sources)
+
+
+def test_repeated_kappa_gaps_keep_every_location_beyond_the_evidence_budget(tmp_path):
+    target = source(tmp_path, "measurement", [("说明", [["研究资料"]])])
+    header = [["零件号", "F123456789"], ["工序名称/操作描述", "评价/测量技术"]]
+    outgoing = ["出货检验", "人工"]
+    plan = source(
+        tmp_path,
+        "version-4",
+        [
+            ("控制计划A", header + [outgoing] * 90),
+            ("控制计划B", header + [outgoing, ["出货检验", "机器"], outgoing, ["GP12", "目视"], [None, "目测"], ["铆接", "机器"]]),
+        ],
+    )
+    result = clause_4(target, group(("测量系统分析评价", [target]), ("控制计划", [plan])))
+    assert result.status == "NG" and result.supply and result.supply.document == "Kappa报告"
+    assert result.supply.part_number == "F123456789"
+    assert result.suggestions.count("Kappa独立文件") == 1
+    assert "“控制计划A”第3–92行（出货检验／人工）" in result.suggestions
+    assert "“控制计划B”第3、5行（出货检验／人工）" in result.suggestions
+    assert "“控制计划B”第6行（GP12／目视）" in result.suggestions
+    assert "“控制计划B”第7行（GP12／目测）" in result.suggestions and "尚不能确定" in result.suggestions
+    # The reason still names earlier rows that the evidence cap has dropped.
+    assert result.evidence and len(result.evidence.sources) == 100
+    places = {(json.loads(src.locator).get("sheet"), json.loads(src.locator).get("cell")) for src in result.evidence.sources}
+    assert ("控制计划A", "B3") not in places and ("控制计划A", "B92") in places

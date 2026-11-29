@@ -3,14 +3,48 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Collection
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
+
+from documents.original import Original
 
 from audit.contracts import AuditInput, EvidenceSource
 from audit.tools.read import evidence_source, retain_source
 
 Presence: TypeAlias = Literal["present", "absent", "unreadable", "unknown"]
+
+
+# The document object belongs to one frozen target in one run. Only immutable
+# pixels are reusable; facts, diagnostics, model calls and witnesses remain local.
+_render_source: ContextVar[Original | None] = ContextVar("clause_render_source", default=None)
+
+
+@contextmanager
+def rendering_original(doc: Original):
+    token = _render_source.set(doc)
+    try:
+        yield
+    finally:
+        _render_source.reset(token)
+
+
+def original_region_pixels(path: Path, key: tuple, render: Callable[[], tuple[bytes, int, int]]) -> tuple[bytes, int, int]:
+    source = _render_source.get()
+    if source is None or source.path != path:
+        return render()
+    cache = source.rendered_regions
+    if key in cache:
+        return cache[key]
+    pixels = render()
+    # At most four immutable views of at most 4 MiB each, per target.
+    if len(pixels[0]) <= 4 * 1024 * 1024:
+        if len(cache) >= 4:
+            del cache[next(iter(cache))]
+        cache[key] = pixels
+    return pixels
 
 
 def is_present(state: Presence, *, unreadable: Literal[False] | None) -> bool | None:

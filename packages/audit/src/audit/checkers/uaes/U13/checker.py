@@ -5,6 +5,7 @@ from dataclasses import replace
 from audit.checker_lib.uaes.evidence import original_evidence
 from audit.clauses import Verdict, clause, ng
 from audit.contracts import GroupContextInput
+from audit.tools.batch import original_name
 from audit.tools.binary import read_header
 from audit.tools.rules import require
 from documents.original import Original
@@ -16,7 +17,7 @@ FORMATS = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp", 
 def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     observed = read_header(doc)
     evidence = original_evidence(observed.suffix, (observed.source,))
-    name = doc.path.name
+    name = original_name(batch.by_audit_id[doc.file_version_id])
     if observed.size < 4:
         return ng(f"文件{name}为{observed.size}字节，文件头不足4字节，无法判型，属文件对象不可获取，请补交原始图片文件。", evidence)
     # A container with embedded pictures does not satisfy the requirement for a picture original.

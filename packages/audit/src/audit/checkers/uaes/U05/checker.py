@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -428,6 +428,21 @@ def clause_3(read: MsaFacts) -> Verdict:
     return ok(f"PGQP1重要特性中{len(counting)}个计数型量具项目均有同零件号{part}、载明所判特性的Kappa研究。", None)
 
 
+def _located_rows(groups: dict[tuple[str, str, str], set[int]]) -> str:
+    """Show every affected row while describing repeated findings only once."""
+    locations = []
+    for (sheet, operation, method), rows in groups.items():
+        spans: list[tuple[int, int]] = []
+        for row in sorted(rows):
+            if spans and row == spans[-1][1] + 1:
+                spans[-1] = (spans[-1][0], row)
+            else:
+                spans.append((row, row))
+        positions = "、".join(str(first) if first == last else f"{first}–{last}" for first, last in spans)
+        locations.append(f"“{sheet}”第{positions}行（{operation}／{method}）")
+    return "、".join(locations)
+
+
 @clause("MSA:4", title="控制计划出货检验/GP12人为检测的Kappa独立文件", formats=FORMATS, read=read_msa)
 def clause_4(read: MsaFacts) -> Verdict:
     ctx = read.scope
@@ -465,7 +480,8 @@ def clause_4(read: MsaFacts) -> Verdict:
             requirements.append(unable(prefix + "控制计划未能读出唯一的零件号，尚不能确认同零件号的Kappa文件", None))
             continue
         kappas = matching_rows(read.all_reports(ctx), ("Kappa", lambda report: (report.kind,)), (part, lambda report: (p.upper() for p in report.parts)))
-        checks = []
+        missing_rows: dict[tuple[str, str, str], set[int]] = defaultdict(set)
+        uncertain_rows: dict[tuple[str, str, str], set[int]] = defaultdict(set)
         traced = []
         for operation, entry in manual:
             read.named(entry.place)
@@ -478,22 +494,20 @@ def clause_4(read: MsaFacts) -> Verdict:
                 read.cite_report(witness)
                 if exact is None:
                     traced.append((row, method, witness.label))
-            ambiguous = len(entry.owners) > 1
-            checks.append(
-                require(
-                    True if witness is not None else None if ambiguous else False,
-                    passed="有同零件号的Kappa文件覆盖",
-                    failed=f"控制计划第{row}行“{operation}”采用“{method}”，同批次没有零件号为{part}、量具名称相同或为综合检具、或能对应到该工序检验人员的Kappa独立文件",
-                    unknown=f"第{row}行“{method}”位于两个工序名称之间且原件没有分隔线，尚不能确定是否属于“{operation}”",
-                )
-            )
+            else:
+                gaps = uncertain_rows if len(entry.owners) > 1 else missing_rows
+                gaps[(entry.sheet, operation, method)].add(row)
         success = "控制计划出货检验/GP12的人为检测均有同零件号的Kappa文件覆盖"
         if traced:
             positions = "、".join(f"第{row}行“{method}”" for row, method, _label in traced[:4]) + (f"等{len(traced)}行" if len(traced) > 4 else "")
             success += f"；留痕提示：{positions}由{traced[0][2]}覆盖（报告标题指向出货检验/GP12检验人员，与工序名未逐字一致）"
-        checked = rule_all(*checks, passed=success)
-        if checked.status == "NG":
+        findings = []
+        if missing_rows:
             read.need("Kappa报告", part=part)
+            findings.append(ng(f"{_located_rows(missing_rows)}：同批次没有零件号为{part}、量具名称相同或为综合检具、或能对应到该工序检验人员的Kappa独立文件", None))
+        if uncertain_rows:
+            findings.append(unable(f"{_located_rows(uncertain_rows)}：位于两个工序名称之间且原件没有分隔线，尚不能确定是否属于所列工序", None))
+        checked = rule_all(*findings) if findings else ok(success, None)
         requirements.append(replace(checked, reason=prefix + checked.reason))
     return rule_all(*requirements)
 

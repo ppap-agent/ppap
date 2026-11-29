@@ -494,7 +494,7 @@ def test_sample_photo_pass_cites_frozen_header_for_each_listed_format(suffix, fo
     assert evidence["source_format"] == suffix[1:]
     assert json.loads(observation["locator"]) == {"kind": "file_version", "bytes": "0-15", "file_version_id": "original"}
     assert observation["excerpt"] == f"文件头：{data[:8].hex(' ')}（{format_name}）"
-    assert finding["suggestions"] == f"文件source-0{suffix}的文件头为{format_name}格式，属条文所列图片格式（jpg／jpeg／png／bmp／tif／tiff）。"
+    assert finding["suggestions"] == f"文件sample{suffix}的文件头为{format_name}格式，属条文所列图片格式（jpg／jpeg／png／bmp／tif／tiff）。"
 
 
 @pytest.mark.parametrize(("suffix", "data"), [(".gif", b"GIF89a"), (".bmp", b"GIF89a"), (".tif", b""), (".tiff", b"II")], ids=["gif", "gif-in-bmp", "empty-tif", "short-tiff"])
@@ -576,7 +576,7 @@ def test_measurement_comparison_signatures_and_seal_on_originals(monkeypatch, su
 @pytest.mark.parametrize("content", [b"", b"damaged original"], ids=["empty", "damaged"])
 def test_unreadable_measurement_report_keeps_failure_and_names_its_actual_clause(suffix, carrier, content):
     finding = run_uaes_clause("U02", suffix, content)
-    assert finding["clause_id"] == finding["item"] == "MCMP:1"
+    assert (finding["clause_id"], finding["item"]) == ("MCMP:1", "测量比较报告四方签字与供应商印章")
     assert finding["suggestions"] == f"MCMP:1 无法读取{carrier}原件，未取得审核结论。"
     assert (finding["status"], finding["priority"], finding["checks_performed"]) == ("ERR", "P0", None)
     evidence = finding["evidence"]
