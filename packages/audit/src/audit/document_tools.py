@@ -28,6 +28,18 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class Original:
+    """A submitted file version and its lazily read native cells, paragraphs and pages."""
+
+    file_version_id: str
+    path: Path
+
+    @functools.cached_property
+    def snapshot(self) -> dict[str, Any]:
+        return snapshot(self.path)
+
+
+@dataclass(frozen=True)
 class ReadLimits:
     """Parser work budgets, not a replacement for guest resource isolation."""
 

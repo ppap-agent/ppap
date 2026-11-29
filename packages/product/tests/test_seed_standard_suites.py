@@ -158,6 +158,9 @@ def test_directory_discovery_keeps_placeholders_and_states_the_reader_limit():
     reader_ids = [clause_id for row in rows.values() for clause_id in row["capability"]["evidence_reader_clause_ids"]]
     declared = set()
     for suite in physical.values():
+        if "resources.py" not in suite.program_files:
+            declared.update(suite.entrypoints)
+            continue
         namespace = {}
         exec(suite.files["resources.py"], namespace)
         declared.update(namespace["RESOURCE"]["methods"])

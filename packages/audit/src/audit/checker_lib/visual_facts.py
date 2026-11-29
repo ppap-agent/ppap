@@ -15,10 +15,7 @@ from typing import Any, Callable
 
 import fitz
 
-
-class VisualFactsUnavailable(ValueError):
-    """The original has no supported, complete visual evidence scope."""
-
+from audit.tools.visual import VisualFactsUnavailable
 
 _MAX_SCOPES = 10
 _MAX_IMAGE_PIXELS = 12_000_000

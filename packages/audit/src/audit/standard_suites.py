@@ -233,7 +233,7 @@ def _load_leaf(root: Path, directory: str, group: Path) -> StandardSuite:
         files[child.name] = body
     if not _REQUIRED_LEAF_FILES <= files.keys():
         raise ValueError("predefined_missing_leaf_file")
-    _validate_python(files["checker.py"], "predefined_checker_syntax")
+    program, declared = _validate_python(files["checker.py"], "predefined_checker_syntax", company=directory)
     if "resources.py" in files:
         _validate_python(files["resources.py"], "predefined_resources_syntax")
     rules = _json_object(files["rules.json"])
@@ -242,8 +242,12 @@ def _load_leaf(root: Path, directory: str, group: Path) -> StandardSuite:
     for name in _OPTIONAL_JSON:
         if name in files:
             _json_list(files[name])
-    binding, clause_ids = _binding(rules)
-    if not _defines_create_audit(files["checker.py"]):
+    binding, clause_ids = _binding(rules, declared)
+    if declared:
+        # Stored Suites keep their existing wire format. Only the source leaf omits
+        # the derived mapping, so the author edits the implementation in one place.
+        files["rules.json"] = _json({**rules, "checker_binding": binding})
+    elif not any(isinstance(node, ast.FunctionDef) and node.name == "create_audit" for node in program.body):
         raise ValueError("predefined_checker_entrypoint_missing")
     suite_key = f"{customer}:{group.name}"
     _require_coverage(rules, binding, clause_ids)
@@ -286,7 +290,7 @@ def _json_list(body: bytes) -> None:
         raise ValueError("predefined_invalid_rules")
 
 
-def _binding(rules: Mapping[str, Any]) -> tuple[dict[str, str], list[str]]:
+def _binding(rules: Mapping[str, Any], declared: Mapping[str, str]) -> tuple[dict[str, str], list[str]]:
     rows = rules.get("rules")
     if not isinstance(rows, list):
         raise ValueError("predefined_invalid_rules")
@@ -298,6 +302,10 @@ def _binding(rules: Mapping[str, Any]) -> tuple[dict[str, str], list[str]]:
         ids.append(clause)
     if len(set(ids)) != len(ids):
         raise ValueError("predefined_invalid_rules")
+    if declared:
+        if "checker_binding" in rules or not declared.keys() <= set(ids):
+            raise ValueError("predefined_invalid_binding")
+        return {clause: declared[clause] for clause in ids if clause in declared}, ids
     binding = rules.get("checker_binding", {})
     if not isinstance(binding, dict):
         raise ValueError("predefined_invalid_binding")
@@ -337,17 +345,33 @@ def _require_coverage(rules: Mapping[str, Any], binding: Mapping[str, str], clau
         raise ValueError("predefined_partial_unmarked")
 
 
-def _validate_python(source: bytes, syntax_code: str) -> None:
+def _validate_python(source: bytes, syntax_code: str, *, company: str | None = None) -> tuple[ast.Module, dict[str, str]]:
     try:
         tree = ast.parse(source)
     except SyntaxError:
         raise ValueError(syntax_code) from None
     from audit.checker_lib.imports import import_violations
 
-    if import_violations(tree):
+    declared = declared_clause_entrypoints(tree) if company else {}
+    if import_violations(tree, reader_company=company if declared else None):
         raise ValueError("predefined_legacy_checker_import")
 
+    return tree, declared
 
-def _defines_create_audit(source: bytes) -> bool:
-    tree = ast.parse(source)
-    return any(isinstance(node, ast.FunctionDef) and node.name == "create_audit" for node in tree.body)
+
+def declared_clause_entrypoints(tree: ast.Module) -> dict[str, str]:
+    """Read top-level @clause("ID") entries without importing the checker."""
+    binding: dict[str, str] = {}
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+    names = [node.name for node in functions]
+    for function in functions:
+        for decorator in function.decorator_list:
+            if not isinstance(decorator, ast.Call) or not isinstance(decorator.func, ast.Name) or decorator.func.id != "clause":
+                continue
+            if any(arg.arg not in {"title", "formats"} for arg in decorator.keywords) or len(decorator.args) != 1 or not isinstance(decorator.args[0], ast.Constant):
+                raise ValueError("predefined_invalid_binding")
+            identifier = decorator.args[0].value
+            if not isinstance(identifier, str) or identifier in binding or names.count(function.name) != 1 or len(function.decorator_list) != 1 or function.name == "create_audit":
+                raise ValueError("predefined_invalid_binding")
+            binding[identifier] = f"checker:{function.name}"
+    return binding

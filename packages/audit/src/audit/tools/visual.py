@@ -1,0 +1,93 @@
+"""Read named visual facts from a frozen original, retaining the source locations."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, TypeAlias
+
+from audit.contracts import AuditInput, EvidenceSource
+from audit.tools.read import evidence_source, retain_source
+
+Presence: TypeAlias = Literal["present", "absent", "unreadable", "unknown"]
+
+
+def is_present(state: Presence, *, unreadable: Literal[False] | None) -> bool | None:
+    """Translate a presence observation into a predicate using the clause's illegibility policy."""
+    if state == "present":
+        return True
+    if state == "absent":
+        return False
+    return unreadable if state == "unreadable" else None
+
+
+class VisualFactsUnavailable(ValueError):
+    """The original or the selected runtime cannot supply the requested visual facts."""
+
+
+class VisualReadError(RuntimeError):
+    """A technical failure after inspecting zero or more source locations."""
+
+    def __init__(self, cause: Exception, sources: tuple[EvidenceSource, ...]) -> None:
+        super().__init__("visual_read_failed")
+        self.cause = cause
+        self.sources = sources
+
+
+@dataclass(frozen=True)
+class VisualReading:
+    values: dict[str, Any]
+    unreadable: frozenset[str]
+    sources: tuple[EvidenceSource, ...]
+    unavailable_reason: str | None = None
+
+    def state(self, field: str) -> Presence:
+        """Report what the original establishes about one requested fact."""
+        value = self.values.get(field)
+        if value is True:
+            return "present"
+        if value is False:
+            return "absent"
+        return "unreadable" if field in self.unreadable else "unknown"
+
+
+def observe(
+    original: AuditInput,
+    fields: dict[str, str],
+    witness: Callable[..., None] | None = None,
+    *,
+    operation: str,
+    cache: dict | None = None,
+    existential_fields: Collection[str] = (),
+) -> VisualReading:
+    """Send each source location to witness; report unreadable and unavailable facts separately."""
+    from audit.checker_lib.visual_facts import read_original_visual_facts
+    from audit.engine.checkers.ocr_visual_facts import unreadable_facts
+    from audit.engine.checkers.pdf_presence import read_pdf_presence
+    from audit.engine.checkers.visual_facts import read_original_pdf_visual_facts
+
+    sources: list[EvidenceSource] = []
+    if cache is None:
+        cache = {}
+
+    def observe_at(locator, value, version=None, *, visual=False):
+        if witness is not None:
+            witness(locator, value, version, visual=visual)
+        source = evidence_source(version or original.audit_id, locator, value, visual=visual)
+        retain_source(sources, source)
+
+    with unreadable_facts() as unreadable:
+        try:
+            if Path(original.file_url).suffix.lower() == ".pdf":
+                values: dict[str, Any] = {name: read_pdf_presence(original, field=name, description=fields[name], witness=observe_at, cache=cache, operation=operation) for name in existential_fields}
+                rest = {name: description for name, description in fields.items() if name not in values}
+                if rest:
+                    values.update(read_original_pdf_visual_facts(original, rest, observe_at, operation=operation, cache=cache))
+            else:
+                values = read_original_visual_facts(original, fields, observe_at, operation=operation, cache=cache, existential_fields=frozenset(existential_fields))
+        except VisualFactsUnavailable as exc:
+            return VisualReading(dict.fromkeys(fields), frozenset(unreadable), tuple(sources), str(exc))
+        except Exception as exc:
+            raise VisualReadError(exc, tuple(sources)) from exc
+    return VisualReading(values, frozenset(name for name in unreadable if values.get(name) is None), tuple(sources))

@@ -14,7 +14,23 @@
 
 读取时，先用原生结构和明确、可解释的业务知识；只有这些不足以核实条款所需事实时，才用模型补读。只发送必要的原文，重复内容去重，按文件和条款合批，不逐行调用。新增模型读取要有不随明细行数增长的调用上限；后一步确实依赖前一步发现时，才拆成有上限的多步。超出读取范围要说明尚未核实，不得用模型猜测原件缺项或改写已核实的事实。
 
-## 两层：叶子只声明，判定写在共享库
+## U02 和 U03 的条款函数
+
+在对应目录的 `checker.py` 搜索 `@clause("MCMP:1"` 或 `@clause("LAB:1"`，即可找到审核入口。函数读取原件，保留位置，用普通 Python 表达式组合客户要求。条款号用于登记，文件类型和条款号均由现有审核入口绑定。
+
+```python
+from pathlib import Path
+from audit.checkers.uaes.U03.checker import laboratory_accreditation
+
+result = laboratory_accreditation(Path("实验室资质证书.xlsx"))
+print(result.status, result.suggestions, result.evidence)
+```
+
+`audit.tools.visual.is_present` 将观察结果转成真、假或未知。调用方明确指定字段已查看但看不清时的含义。测量报告使用 `unreadable=None`，实验室证书使用 `unreadable=False`。尚未读取的字段在两条规则中都保持未知。
+
+`audit.tools.compare.all_of` 组合各项必需条件，`any_of` 组合可替代条件。一个反例可以确定前者为假，一个已核实的标识可以确定后者为真。空输入返回未知。工具只计算逻辑值，条款保留各项理由和位置，并给出最终结论。
+
+## 使用工厂入口的检查程序
 
 | 位置 | 放什么 | 不放什么 |
 |---|---|---|
@@ -25,7 +41,7 @@
 
 ### checker.py
 
-每个叶子都是下面这 8 行，只改第一行说明里的叶子编号：
+使用工厂入口的叶子采用以下写法。
 
 ```python
 """UAES U08 runs the uaes reader implementation for each bound clause."""

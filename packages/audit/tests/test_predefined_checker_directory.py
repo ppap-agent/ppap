@@ -12,7 +12,6 @@ from audit.presets import customer_presets
 from audit.standard_suites import _CHECKERS_ROOT, customer_directory, customer_name, load_predefined_checkers, predefined_directory_suites, predefined_sources
 
 ROOT = Path(__file__).resolve().parents[3]
-LEAF = ("checker.py", "rules.json", "resources.py")
 CHECKER = "def create_audit(audit_file, rule, group_context=None):\n    return None\n"
 RULES = {"rules": [{"id": "C1", "rule_to_check": "clause"}], "checker_binding": {"C1": "checker:create_audit"}}
 
@@ -35,14 +34,22 @@ def test_every_preset_has_exactly_one_complete_leaf_that_names_its_own_implement
     assert set(directory) == {f"{preset.customer}:{preset.entry_id}" for preset in customer_presets()}
     for preset in customer_presets():
         suite = directory[f"{preset.customer}:{preset.entry_id}"]
-        for name in LEAF:
+        for name in suite.program_files:
             assert suite.files[name] == (_CHECKERS_ROOT / suite.source_path / name).read_bytes()
         rules = json.loads(suite.files["rules.json"])
         clause_ids = [clause.id for clause in preset.clauses]
         assert suite.document_type == rules["type"]
         assert [row["id"] for row in rules["rules"]] == clause_ids
         assert [row["rule_to_check"] for row in rules["rules"]] == [clause.text for clause in preset.clauses]
-        assert rules["checker_binding"] == dict(suite.entrypoints) == {clause_id: "checker:create_audit" for clause_id in clause_ids}
+        assert rules["checker_binding"] == dict(suite.entrypoints)
+        assert set(suite.entrypoints) == set(clause_ids)
+        if "resources.py" not in suite.program_files:
+            assert all(entry.startswith("checker:") and entry != "checker:create_audit" for entry in suite.entrypoints.values())
+            source_rules = json.loads((_CHECKERS_ROOT / suite.source_path / "rules.json").read_bytes())
+            assert source_rules == {k: v for k, v in rules.items() if k != "checker_binding"}
+            continue
+        assert suite.files["rules.json"] == (_CHECKERS_ROOT / suite.source_path / "rules.json").read_bytes()
+        assert all(entry == "checker:create_audit" for entry in suite.entrypoints.values())
         namespace: dict = {}
         exec(suite.files["resources.py"], namespace)
         resource = namespace["RESOURCE"]
@@ -93,7 +100,7 @@ def test_li_and_nio_carriers_read_their_suffix_and_the_leaf_document_type(leaf_r
 def test_uaes_carriers_declare_the_formats_their_leaves_hand_them(leaf_resource):
     carried: dict[type, set[str]] = {}
     for suite in predefined_directory_suites():
-        if suite.source_path.startswith("uaes/"):
+        if suite.source_path.startswith("uaes/") and "resources.py" in suite.files:
             for suffix, path in leaf_resource(suite.source_path)["carriers"].items():
                 module, name = path.split(":", 1)
                 carried.setdefault(getattr(importlib.import_module(module), name), set()).add(suffix)
@@ -123,6 +130,8 @@ def test_installed_uaes_docx_never_passes_without_a_model(tmp_path, leaf_resourc
     path = _bare_docx(tmp_path, monkeypatch)
     checked = 0
     for suite in predefined_directory_suites():
+        if "resources.py" not in suite.files:
+            continue
         resource = leaf_resource(suite.source_path)
         if not suite.source_path.startswith("uaes/") or ".docx" not in resource["carriers"]:
             continue
@@ -332,9 +341,10 @@ def test_wheel_and_container_context_keep_the_same_leaf_bytes(tmp_path):
     assert len(wheels) == 1
     with zipfile.ZipFile(wheels[0]) as package:
         names = set(package.namelist())
+        directory_programs = {_CHECKERS_ROOT / suite.source_path: suite.program_files for suite in predefined_directory_suites()}
         for preset in customer_presets():
             leaf = ROOT / "packages/audit/src/audit/checkers" / customer_directory(preset.customer) / preset.entry_id
-            for name in ("checker.py", "rules.json", "resources.py"):
+            for name in ("rules.json", *directory_programs[leaf]):
                 archived = f"audit/checkers/{customer_directory(preset.customer)}/{preset.entry_id}/{name}"
                 assert archived in names
                 assert package.read(archived) == (leaf / name).read_bytes()
@@ -343,3 +353,32 @@ def test_wheel_and_container_context_keep_the_same_leaf_bytes(tmp_path):
                 for path in (_CHECKERS_ROOT / source.path).glob("*.py"):
                     archived = "audit/checkers/" + path.relative_to(_CHECKERS_ROOT).as_posix()
                     assert package.read(archived) == path.read_bytes()
+
+
+def test_declared_clauses_freeze_in_rule_order_without_executing_the_program(tmp_path):
+    source = """from audit.clauses import clause
+
+@clause("B")
+def second(context):
+    return context
+
+@clause("A")
+def first(context):
+    return context
+
+raise AssertionError("source discovery executed checker code")
+"""
+    rules = {"rules": [{"id": "A"}, {"id": "B"}]}
+    directory = write_leaf(tmp_path, "uaes/U08", checker=source, rules=rules)
+    (suite,) = load_predefined_checkers(tmp_path)
+    assert list(suite.entrypoints.items()) == [("A", "checker:first"), ("B", "checker:second")]
+    assert json.loads(suite.files["rules.json"]) == {**rules, "checker_binding": dict(suite.entrypoints)}
+    assert json.loads((directory / "rules.json").read_bytes()) == rules
+    assert suite.program_files == {"checker.py": source.encode()}
+
+
+@pytest.mark.parametrize("other", ['@clause("A")\ndef second(ctx): pass', '@clause("B")\ndef first(ctx): pass', "@clause(unknown)\ndef second(ctx): pass", '@clause("outside")\ndef second(ctx): pass'])
+def test_ambiguous_or_unknown_declared_clause_is_rejected(tmp_path, other):
+    write_leaf(tmp_path, "uaes/U08", checker='@clause("A")\ndef first(ctx): pass\n' + other, rules={"rules": [{"id": "A"}, {"id": "B"}]})
+    with pytest.raises(ValueError, match="predefined_invalid_binding"):
+        load_predefined_checkers(tmp_path)
