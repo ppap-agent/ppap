@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from audit.checkers.uaes.U15.checker import trial_assembly
+from audit.checkers.uaes.U15.checker import clause_1
 from audit.contracts import AuditInput, GroupContextInput
 from docx import Document
 from openpyxl import Workbook
@@ -46,7 +46,7 @@ def rows(pick="☑通过 □未通过", *, flow="流程結束 / 流 程 完 成"
 def check(form, original, reference="ＡＢ１"):
     psw = form("PSW", [["客户零件号", reference]])
     batch = GroupContextInput(by_doc_type={"零件提交保证书": [AuditInput(audit_id="psw-version", file_url=str(psw))]})
-    return trial_assembly(form("试装单", original), batch)
+    return clause_1(form("试装单", original), batch)
 
 
 def test_all_six_requirements_have_original_witnesses(form, monkeypatch):
@@ -75,7 +75,7 @@ def test_both_boxes_and_missing_mark_have_distinct_outcomes(form, monkeypatch):
 
 
 def test_missing_sections_on_fully_readable_blank_form(form):
-    result = trial_assembly(form("空表", [["试装单"]]))
+    result = clause_1(form("空表", [["试装单"]]))
     assert result.status == "NG"
     assert all(term in result.suggestions for term in ("流转记录", "流程结束", "签字栏", "基准"))
     assert result.evidence.sources
@@ -103,7 +103,7 @@ def test_unavailable_second_psw_cannot_establish_a_unique_basis(form, monkeypatc
     signs(monkeypatch, {})
     psw = form("PSW", [["客户零件号", "AB1"]])
     batch = GroupContextInput(by_doc_type={"零件提交保证书": [AuditInput(audit_id="psw", file_url=str(psw))]}, unavailable_files={"unread-psw": "PSW"})
-    result = trial_assembly(form("试装单", rows()), batch)
+    result = clause_1(form("试装单", rows()), batch)
     assert result.status == "UNABLE" and "无法读取" in result.suggestions
     assert any(json.loads(s.locator)["file_version_id"] == "psw" for s in result.evidence.sources)
 
@@ -129,3 +129,10 @@ def test_instruction_example_is_not_a_selected_conclusion(form, monkeypatch):
     original = rows()
     original[2] = ["试装结论：例如☑通过 □未通过"]
     assert check(form, original).status == "NG"
+
+
+@pytest.mark.parametrize(("identities", "other", "expected"), [([], ["x"], None), (["a", "b"], ["b"], None), (["a"], ["a", "A"], None), (["a", "a"], ["b"], False), (["b"], ["b"], True)])
+def test_equality_requires_unique_keys_on_both_sides(identities, other, expected):
+    from audit.tools.compare import same_unique
+
+    assert same_unique(identities, other, key=str.strip) is expected

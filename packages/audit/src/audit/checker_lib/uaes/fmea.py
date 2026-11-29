@@ -10,18 +10,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes.excel import UaesExcelAgent
 from audit.checker_lib.uaes.identity import pair_identity
 from audit.checker_lib.uaes.resources import combine, pgqp1, special_list
 from audit.checker_lib.uaes.resources import pfmea as resources
-from audit.checker_lib.uaes.tables import sheet_extent
+from audit.checker_lib.uaes.table_read import TableRead, read_tables
+from audit.checker_lib.uaes.tables import required_section, sheet_extent
+from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel
 from audit.tools.batch import original_name
 from audit.tools.compare import compact
+from audit.tools.read import labelled_values
 
 # A special characteristic list is frozen under its document type or its UAES preset code.
 _LISTS, _PGQP1 = ("过程特殊特性清单", "T12"), "E12"
@@ -384,12 +385,11 @@ def _number_field(value):
     return raw if raw and pair_identity(raw) and not _field_heading(raw) and not re.search(r"[:：\n]", raw) else None
 
 
-class UaesPfmea(UaesExcelAgent):
+class Rows(TableRead):
+    section = staticmethod(required_section)
+    transcribe = staticmethod(transcribe_field)
     # Tables of spreadsheets and PDFs; a Word original has no table this reader can load.
     SUPPORTED_EXTENSIONS = frozenset({".xlsx", ".xls", ".xlsm", ".pdf"})
-
-    # Leaves bind each clause to its method by the clause's own ID; every cell read is evidence.
-    SOURCE_CLAUSE_IDS = True
 
     DOCUMENT_MODULE = resources
 
@@ -401,14 +401,14 @@ class UaesPfmea(UaesExcelAgent):
         return item.where()
 
     def unreadable(self) -> str | None:
-        if self.untabled():
+        if self.scope.workbook is None:
             return "PDF原件未能读出表格"
         if pages := self.unread_pages():
             return f"原件第{'、'.join(map(str, pages))}页没有文字层"
         return None
 
     def sheets(self, ctx: RuleContext) -> list[Sheet]:
-        sheets = Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE)
+        sheets = Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE) if ctx.workbook is not None else []
         if not sheets:
             reason = self.unreadable()
             raise unable(f"{reason + '，' if reason else ''}未能定位PFMEA失效分析表（失效模式、失效起因、严重度、频度、探测度表头），检查程序未能读取，需人工复核。")
@@ -472,24 +472,42 @@ class UaesPfmea(UaesExcelAgent):
         raise unable(f"PFMEA“{sheet.title}”第{trailing[0].row}行起有未填S/O/D的行，原件单元格不能说明它们是表尾图例/履历还是缺少评分的失效项，需人工复核。")
 
     def footer_seen(self, sheet: Sheet, row: int) -> bool | None:
-        """Only where the cells cannot tell: whether the rendered worksheet shows these rows as a legend or footer."""
-        path = str(self.audit_file.file_url).lower()
-        if path.endswith(".pdf") or sheet.ws.parent is not self._workbook_cache:
+        """Look at a possible worksheet footer only when ordinary cell evidence does not resolve it."""
+        from documents.excel.visual import ExcelRegionRenderError
+        from openpyxl.utils.cell import get_column_letter
+
+        from audit.checker_lib.visual import observe_excel_region
+
+        if self.doc.path.suffix.lower() not in {".xlsx", ".xls", ".xlsm"} or self.scope.version_for_worksheet(sheet.ws) != self.doc.file_version_id:
             return None
-        legacy = self.legacy()
-        table = next((table for table in legacy.native().tables() if table["id"] == sheet.title), None)
-        return None if table is None else legacy.table_footer(table, row)
+        rows, cols = sheet_extent(sheet)
+        if rows - row >= 20:
+            return None
+        values = (str(cell.value).strip() for line in sheet.ws.iter_rows(min_row=row, max_row=rows, max_col=cols) for cell in line if cell.value is not None)
+        keywords = tuple(dict.fromkeys(value[:80] for value in values if value))[:16]
+        if not keywords:
+            return None
+        fields = {
+            "footer": "图中从第一行起直到末尾，都是表格之后的图例、符号说明、备注或签字区，不包含任何业务记录（如逐行填写的条目、评分或措施）。"
+            "全部属于这类区域返回true；含有任何业务记录返回false；无法确定返回null。"
+        }
+        try:
+            observed = observe_excel_region(self.target, sheet.ws, f"A{row}:{get_column_letter(cols)}{rows}", fields, keywords, cache={}, witness=self.facts.reads.record, whole_field=True)
+        except (ExcelRegionRenderError, ValueError):
+            return None
+        value = observed.get("footer")
+        return value if isinstance(value, bool) else None
 
     def project(self, sheets: list[Sheet]) -> str | None:
         """The one project the sheets state; unstated, placeholder or several projects leave it unknown."""
-        found = {compact(value).upper() for sheet in sheets for value in self.labelled(sheet, _PROJECT_LABELS) if compact(value)}
+        found = {compact(value).upper() for sheet in sheets for value in labelled_values(sheet, _PROJECT_LABELS, rows=sheet_extent(sheet)[0], columns=sheet_extent(sheet)[1]) if compact(value)}
         return next(iter(found)) if len(found) == 1 and pair_identity(next(iter(found))) else None
 
     def require_readable(self, kinds: tuple[str, ...]) -> None:
         """A provided but unreadable original of the wanted type, or of an unknown type, may be the counterpart."""
         from audit.kinds import PpapDocumentType
 
-        for kind in self.group_context.unavailable_files.values() if self.group_context else ():
+        for kind in self.batch.unavailable_files.values() if self.batch else ():
             if (
                 not kind
                 or compact(kind) in {"unknown", "未知", "未知类型"}
@@ -500,35 +518,36 @@ class UaesPfmea(UaesExcelAgent):
 
     def untyped(self) -> list[Any]:
         """Same-round originals without a frozen type: they can be neither counted nor excluded as a counterpart."""
-        if self.group_context is None:
+        if self.batch is None:
             return []
-        typed = {item.audit_id for items in self.group_context.by_doc_type.values() for item in items}
-        return [item for item in self.group_context.by_audit_id.values() if item.audit_id != self.audit_file.audit_id and item.audit_id not in typed]
+        typed = {item.audit_id for items in self.batch.by_doc_type.values() for item in items}
+        return [item for item in self.batch.by_audit_id.values() if item.audit_id != self.target.audit_id and item.audit_id not in typed]
 
     def lesson_citation(self, ctx: RuleContext):
         # The clause looks in the header, appendices, change history and revision notes; a failure item's
         # effect ("客户抱怨…") is analysis, not an input citation.
-        failure_sheets = {id(sheet.ws) for sheet in Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE)}
-        for sheet in (Sheet(ctx, ws) for ws in ctx.workbook.worksheets):
+        failure_sheets = {id(sheet.ws) for sheet in (Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE) if ctx.workbook is not None else [])}
+        for sheet in (Sheet(ctx, ws) for ws in (ctx.workbook.worksheets if ctx.workbook else ())):
             rows, columns = sheet_extent(sheet)
             body = self.failure_body(sheet) if id(sheet.ws) in failure_sheets else range(0)
             for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
                 if cell.row_index not in body and (cited := self.lesson(str(cell.value()))):
                     self.cite(sheet, cell.row_index, cell.col_index)
-                    return "PASS", f"PFMEA“{sheet.title}”第{cell.row_index}行引用经验教训：{cited}"
-        if str(self.audit_file.file_url).lower().endswith(".pdf"):
+                    return f"PFMEA“{sheet.title}”第{cell.row_index}行引用经验教训：{cited}"
+        if str(self.doc.path).lower().endswith(".pdf"):
             import fitz
 
-            with fitz.open(str(self.audit_file.file_url)) as document:
+            with fitz.open(str(self.doc.path)) as document:
                 for page in document:
                     for block in self.outside_failure_table(page.get_text("blocks")):
                         if cited := self.lesson(block[4]):
-                            return "PASS", f"PFMEA第{page.number + 1}页引用经验教训：{cited}"
+                            self.facts.reads.record({"kind": "pdf_region", "page": page.number + 1, "bbox": list(block[:4])}, cited)
+                            return f"PFMEA第{page.number + 1}页引用经验教训：{cited}"
         if reason := self.unreadable():
             raise unable(f"{reason}，可读文字中没有经验教训引用，其余内容尚未读取，需人工复核。")
         if pictured := self.header_pictures(ctx):
             raise unable(f"可读文字中没有经验教训引用，但表头区域{pictured}有图片，图片内容尚未核对，需人工复核。")
-        return "NG", "PFMEA表头、附录、变更履历及修订说明均未引用经验教训、历史问题、客户抱怨、过往失效案例或类似产品问题等输入，不通过，请人工复核。"
+        return None
 
     @staticmethod
     def failure_body(sheet: Sheet) -> range:
@@ -554,10 +573,10 @@ class UaesPfmea(UaesExcelAgent):
 
     def header_pictures(self, ctx: RuleContext) -> str:
         """Pictures placed above a failure table header: the header band could carry text only as an image."""
-        if str(self.audit_file.file_url).lower().endswith(".pdf"):
+        if str(self.doc.path).lower().endswith(".pdf"):
             return ""
         places = []
-        for sheet in Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE):
+        for sheet in Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE) if ctx.workbook is not None else []:
             header = self.section(sheet, "PFMEA失效区").resolved.header_row
             for image in getattr(sheet.ws, "_images", []):
                 anchor = getattr(getattr(image, "anchor", None), "_from", None)
@@ -660,7 +679,7 @@ class UaesPfmea(UaesExcelAgent):
         folded = _norm(text)
         for term in ("经验教训", "lessonslearned", "历史问题", "客户抱怨", "过往失效案例", "类似产品问题"):
             folded = folded.replace(term, "")
-        for word in UaesPfmea._GENERIC:
+        for word in Rows._GENERIC:
             folded = folded.replace(_norm(word), "")
         return " ".join(text.split())[:200] if len(re.sub(r"[\W_]", "", folded)) >= 4 else None
 
@@ -670,7 +689,7 @@ class UaesPfmea(UaesExcelAgent):
         folded = _norm(text)
         if not any(term in folded for term in ("经验教训", "lessonslearned", "以往经验", "历史问题", "客户抱怨", "过往失效", "类似产品")):
             return False
-        return UaesPfmea.lesson(text) is None and any(_norm(word) in folded for word in ("参考以往经验", "以往经验", "参考经验", "历史经验", "类似产品"))
+        return Rows.lesson(text) is None and any(_norm(word) in folded for word in ("参考以往经验", "以往经验", "参考经验", "历史经验", "类似产品"))
 
     def revision_records(self, ctx: RuleContext) -> tuple[list[str], list[str]]:
         """(valid records, incomplete records) of every change-history block of every sheet, read over the whole sheet."""
@@ -682,7 +701,7 @@ class UaesPfmea(UaesExcelAgent):
             "日期": ("日期", "date"),
             "版本": ("版本号", "版本", "版次", "rev.no", "revno", "rev.", "ver"),
         }
-        for sheet in (Sheet(ctx, ws) for ws in ctx.workbook.worksheets):
+        for sheet in (Sheet(ctx, ws) for ws in (ctx.workbook.worksheets if ctx.workbook else ())):
             rows, columns = sheet_extent(sheet)
             for row in range(1, rows + 1):
                 found: dict[str, int] = {}
@@ -717,35 +736,8 @@ class UaesPfmea(UaesExcelAgent):
                         partial.append(f"{where}（{shown}）")
         return valid, partial
 
-    @rule("经验教训引用与修改记录")
-    def rule_1(self, ctx: RuleContext):
-        problems: list[str] = []
-        try:
-            status, basis = self.lesson_citation(ctx)
-        except GuardStop as stop:
-            if stop.decision != Decision.UNABLE:
-                raise
-            status, basis = "UNABLE", stop.message
-        if status == "NG":
-            vague = self.vague_place(ctx)
-            if vague:
-                status, basis = "UNABLE", f"{vague}只写了笼统的经验表述，无法确定所指的具体问题、批次或产品，按无法辨识处理，不按“已引用”放行，需人工复核。"
-            else:
-                problems.append("表头、附录、变更履历及修订说明中没有经验教训的具体引用（历史问题、客户抱怨、过往失效案例或类似产品问题）")
-        valid, partial = self.revision_records(ctx)
-        if not valid:
-            if str(self.audit_file.file_url).lower().endswith(".pdf") and (reason := self.unreadable()):
-                raise unable(f"{reason}，修改记录尚未读取，需人工复核。")
-            detail = f"（已检索全表，读到不完整的记录：{'；'.join(partial[:3])}）" if partial else "（已检索全部工作表的全部行）"
-            problems.append("没有一条同时写明版本号、修改日期、修改内容描述与修改人的修改记录" + detail)
-        if problems:
-            return "NG", "；".join(problems) + "。"
-        if status == "UNABLE":
-            raise unable(f"修改记录有效（{valid[0]}）；但{basis}")
-        return "PASS", f"{basis}；修改记录有效：{valid[0]}。"
-
     def vague_place(self, ctx: RuleContext) -> str:
-        for sheet in (Sheet(ctx, ws) for ws in ctx.workbook.worksheets):
+        for sheet in (Sheet(ctx, ws) for ws in (ctx.workbook.worksheets if ctx.workbook else ())):
             rows, columns = sheet_extent(sheet)
             for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
                 if self.vague(str(cell.value())):
@@ -763,155 +755,6 @@ class UaesPfmea(UaesExcelAgent):
             return None
         return int(number)
 
-    @rule("S/O/D评分合理性七项")
-    def rule_2(self, ctx: RuleContext):
-        items = self.items(ctx)
-        check_descriptions = None if self.BATCH_SCORE_DESCRIPTIONS else self.score_description_reader(items)
-        deferred_descriptions = []
-        found: dict[str, list[str]] = {}
-        gaps: list[str] = []
-
-        def fail(kind: str, text: str) -> None:
-            found.setdefault(kind, []).append(text)
-
-        columns_by_sheet: dict[str, dict[str, int]] = {}
-        by_condition: dict[tuple[str, ...], tuple[Item, tuple]] = {}
-        for item in items:
-            ctx.record_execution()
-            sheet = item.sheet
-            extra = columns_by_sheet.setdefault(sheet.title, self.header_columns(sheet))
-            where = item.where()
-            # 6. Each failure-cause row writes its own initial S, O and D; blank and placeholder are separate problems.
-            cause_column = item.columns.get("失效起因")
-            cause_row = cause_column is not None and self.anchored_here(sheet, item.row, cause_column) and meaningful(self.raw(sheet, item.row, cause_column))
-            scores: dict[str, int] = {}
-            for name, letter in _SCORES.items():
-                column = item.columns[name]
-                raw = self.raw(sheet, item.row, column)
-                value = item.values.get(name, "")
-                if cause_row and (raw is None or not str(raw).strip()):
-                    if self.uncomputed(sheet, item.row, column):
-                        gaps.append(f"{where}{letter}是没有计算结果的公式")
-                        continue
-                    self.at(item, name)
-                    fail("6", f"{where}初始{letter}为空白")
-                    continue
-                if cause_row and placeholder(raw):
-                    self.at(item, name)
-                    fail("6", f"{where}初始{letter}填占位词“{str(raw).strip()}”")
-                    continue
-                number = self.integer(value) if value else None
-                if value and (number is None or not 1 <= number <= 10):
-                    if str(self.audit_file.file_url).lower().endswith(".pdf") and re.fullmatch(r"\d+(\s+\d+)+", value):
-                        gaps.append(f"{where}{letter}读出“{' '.join(value.split())}”（PDF转换把相邻行的评分合在一格）")
-                        continue
-                    self.at(item, name)
-                    fail("1", f"{where}{letter}为“{value}”，不是1～10的整数")
-                    continue
-                if number is not None:
-                    scores[name] = number
-            if len(scores) < 3:
-                continue
-            s, o, d = scores["严重度"], scores["频度"], scores["探测度"]
-            if check_descriptions is not None:
-                check_descriptions(item, s, o, d, fail, gaps)
-            else:
-                deferred_descriptions.append((item, s, o, d))
-            # 5. Same failure mode and same controls, same scores.
-            condition = tuple(_norm(item.values.get(name, "")) for name in ("失效模式", "失效起因", "预防控制", "探测控制"))
-            if condition in by_condition and by_condition[condition][1] != (s, o, d):
-                first, earlier = by_condition[condition]
-                fail("5", f"{first.where()}与{where}失效模式、起因及控制相同，S/O/D却为{'/'.join(map(str, earlier))}与{s}/{o}/{d}")
-            by_condition.setdefault(condition, (item, (s, o, d)))
-            # 7. RPN = S×O×D, or AP by the action-priority table.
-            risk = None
-            if "RPN" in extra:
-                raw = self.raw(sheet, item.row, extra["RPN"])
-                rpn = self.integer(raw) if meaningful(raw) else None
-                if rpn is None:
-                    if self.uncomputed(sheet, item.row, extra["RPN"]):
-                        gaps.append(f"{where}RPN是没有计算结果的公式")
-                    elif cause_row:
-                        self.cite(sheet, item.row, extra["RPN"])
-                        fail("7", f"{where}RPN为“{'' if raw is None else str(raw).strip()}”，不是S×O×D={s * o * d}")
-                elif rpn != s * o * d:
-                    self.cite(sheet, item.row, extra["RPN"])
-                    fail("7", f"{where}RPN={rpn}，不等于S×O×D={s}×{o}×{d}={s * o * d}")
-                risk = "H" if s * o * d > 100 else "M" if s * o * d > 50 else "L"
-            elif "AP" in extra:
-                raw = _norm(self.raw(sheet, item.row, extra["AP"])).upper()
-                expected = action_priority(s, o, d)
-                if raw[:1] not in {"H", "M", "L"} or raw[:1] != expected:
-                    self.cite(sheet, item.row, extra["AP"])
-                    fail("7", f"{where}AP为“{raw}”，按S/O/D={s}/{o}/{d}查表应为{expected}")
-                risk = expected
-            # High-risk items close step 6: recommended action, owner and target date.
-            if s >= 9 or risk == "H":
-                why = f"S={s}" if s >= 9 else ("RPN=" + str(s * o * d) if "RPN" in extra else "AP=H")
-                missing = []
-                action = self.raw(sheet, item.row, extra["建议措施"]) if "建议措施" in extra else None
-                if not substantive(action):
-                    missing.append("建议措施")
-                owner_column, date_column = extra.get("责任人"), extra.get("目标日期")
-                owner = self.raw(sheet, item.row, owner_column) if owner_column else None
-                if owner_column is not None and owner_column == date_column:
-                    text = "" if owner is None else str(owner)
-                    if not substantive(text) or not re.search(r"[一-鿿a-zA-Z]", _DATE.sub("", text)):
-                        missing.append("责任人")
-                    if not _DATE.search(text):
-                        missing.append("目标完成日期")
-                else:
-                    if not substantive(owner):
-                        missing.append("责任人")
-                    date = self.raw(sheet, item.row, date_column) if date_column else None
-                    if not substantive(date):
-                        missing.append("目标完成日期")
-                if missing:
-                    for name in ("建议措施", "责任人", "目标日期"):
-                        if name in extra:
-                            self.cite(sheet, item.row, extra[name])
-                    fail("高风险", f"{where}{why}属高风险，{'、'.join(missing)}没有实质内容")
-            # Step 6 actions taken: complete revised scores, no higher risk, S' below S only on a design change.
-            taken = self.raw(sheet, item.row, extra["采取的措施"]) if "采取的措施" in extra else None
-            if substantive(taken):
-                revised = {}
-                for name in ("S'", "O'", "D'"):
-                    value = self.raw(sheet, item.row, extra[name]) if name in extra else None  # type: ignore[assignment]
-                    number = self.integer(value) if meaningful(value) else None
-                    if number is None or not 1 <= number <= 10:
-                        self.cite(sheet, item.row, extra.get(name, extra["采取的措施"]))
-                        fail("措施后", f"{where}已填采取的措施，改进后{name}为“{'' if value is None else str(value).strip()}”，不是1～10的整数")
-                    else:
-                        revised[name] = number
-                if len(revised) == 3:
-                    s2, o2, d2 = revised["S'"], revised["O'"], revised["D'"]
-                    if "AP" in extra and "RPN" not in extra:
-                        order = {"L": 0, "M": 1, "H": 2}
-                        if order[action_priority(s2, o2, d2)] > order[action_priority(s, o, d)]:
-                            fail("措施后", f"{where}改进后AP={action_priority(s2, o2, d2)}高于初始AP={action_priority(s, o, d)}")
-                    elif s2 * o2 * d2 > s * o * d:
-                        fail("措施后", f"{where}改进后RPN={s2 * o2 * d2}高于初始RPN={s * o * d}")
-                    if s2 < s and "设计" not in _norm(taken) and "design" not in _norm(taken):
-                        fail("措施后", f"{where}改进后S′={s2}低于S={s}，采取的措施“{' '.join(str(taken).split())[:30]}”没有设计变更依据")
-        if self.BATCH_SCORE_DESCRIPTIONS and not found:
-            for title, columns in columns_by_sheet.items():
-                if not {"AP", "RPN"}.intersection(columns):
-                    gaps.append(f"工作表“{title}”未定位用于核对风险值的RPN或AP列")
-            check = self.score_description_reader([item for item, _, _, _ in deferred_descriptions])
-            for item, s, o, d in deferred_descriptions:
-                check(item, s, o, d, fail, gaps)
-        if found:
-            labels = {"1": "第1项", "2": "第2项", "3": "第3项", "4": "第4项", "5": "第5项", "6": "第6项", "7": "第7项", "高风险": "高风险项闭环", "措施后": "措施后评分"}
-            parts = [f"{labels[kind]}：{'；'.join(texts[:3])}{f'等{len(texts)}处' if len(texts) > 3 else ''}" for kind, texts in sorted(found.items(), key=lambda pair: list(labels).index(pair[0]))]
-            return "NG", "已核对" + str(len(items)) + "个失效项，不满足：" + "。".join(parts) + "。"
-        if gaps:
-            raise unable("、".join(gaps[:3]) + "，这些行的评分尚未读取，需人工复核。")
-        basis = "RPN均等于S×O×D" if "RPN" in next(iter(columns_by_sheet.values()), {}) else "AP均与查表一致"
-        return "PASS", (
-            f"已核对{len(items)}个失效项：S/O/D均为1～10的整数且无空白或占位；未触发严重度与后果、O与预防控制、D与探测控制的倒挂线"
-            f"（描述与评分无矛盾）；相同失效模式与控制条件评分一致；{basis}；高风险项与已采取措施的行均闭环。"
-        )
-
     def pfmea_characteristics(self, items: list[Item]) -> list[tuple[Item, set[str], set[str]]]:
         """(item, names, tolerances): the names a row gives in 功能/要求 and the specifications it writes."""
         out = []
@@ -920,59 +763,6 @@ class UaesPfmea(UaesExcelAgent):
             tolerances = {tolerance(item.values.get(key, "")) for key in ("失效模式", "要求", "功能")} - {""}
             out.append((item, names, tolerances))
         return out
-
-    def compare(self, label: str, rows: list[tuple[str, str, str, str, Any]], items: list[Item], *, causes: bool = False) -> tuple[list[str], list[str], list[str]]:
-        """(failures, notes, pending) of comparing marked counterpart characteristics with the PFMEA rows."""
-        table = self.pfmea_characteristics(items)
-        failures, notes, pending = [], [], []
-        for where, name, value, mark, cells in rows:
-            # A change-history line under the list ("图纸更新 2024/8/27") is not a characteristic.
-            if mark is not None and (re.fullmatch(r"\d{2,4}[/.\-]\d{1,2}[/.\-]\d{1,2}", _norm(mark)) or re.search(r"改版理由|revision|版本号|日期|date", _norm(name) + _norm(mark))):
-                continue
-            key_name, key_tolerance = characteristic_name(name), tolerance(value)
-            if not key_name and not key_tolerance:
-                pending.append(f"{where}特性（{mark}）的名称与规格未能从原件文字读取")
-                continue
-            if label == "特殊特性清单" and (not key_name or not key_tolerance or key_name == key_tolerance):
-                failures.append(f"{where}“{name} {value}”未取得独立的特性名与公差/文字规格，无法按两键配对")
-                continue
-            paired = [item for item, names, tolerances in table if key_name in names and (not key_tolerance or key_tolerance in tolerances)]
-            if not paired:
-                if causes and key_name and label != "特殊特性清单":
-                    paired = [item for item in items if key_name in characteristic_name(item.values.get("失效起因", "")) or key_name in _norm(item.values.get("失效模式", ""))]
-                elif causes and key_name:
-                    paired = [
-                        item for item, _, tolerances in table if key_tolerance in tolerances and any(key_name == characteristic_name(item.values.get(field)) for field in ("失效模式", "失效起因"))
-                    ]
-            if not paired:
-                if cells:
-                    self.cite(*cells)
-                failures.append(f"{where}特性“{name} {value}”（{mark}）按“公差值＋特性名”在PFMEA中配对不上，缺项")
-                continue
-            if label == "特殊特性清单" and not re.search(r"\d", key_tolerance):
-                pending.append(f"{where}“{name} {value}”为定性特性，原件工序与对端尚未核实，不能只凭相同文本认定配对")
-                continue
-            if mark is None:
-                continue
-            theirs = mark_class(mark)
-            odd = unknown_marks(mark)
-            matches = [item for item in paired if mark_class(item.values.get("类别", "")) == theirs]
-            if matches:
-                if len({mark_class(item.values.get("类别", "")) for item in paired}) > 1:
-                    pending.append(f"{where}同名同规格对应多行且类别不一致，不能用类别反选行")
-                    continue
-                if any(_norm(item.values.get("类别", "")) != _norm(mark) for item in matches):
-                    notes.append(f"{where}“{mark}”与PFMEA第{matches[0].row}行“{matches[0].values.get('类别')}”写法不同，按同级/分隔符等价判一致")
-                continue
-            odd += [token for item in paired for token in unknown_marks(item.values.get("类别", ""))]
-            if odd:
-                pending.append(f"{where}特性“{name}”标识涉及规则与图例均未登记的符号“{'、'.join(sorted(set(odd)))}”，待供应商说明")
-                continue
-            for item in paired[:2]:
-                self.at(item, "类别")
-            shown = "、".join(f"第{item.row}行“{item.values.get('类别') or '空'}”" for item in paired[:3])
-            failures.append(f"{where}特性“{name} {value}”标识为“{mark}”，PFMEA配对行{shown}，标识不一致")
-        return failures, notes, pending
 
     def prefetch(self, path: str, places: list[tuple[int, int, Any]]) -> None:
         """Transcribe the not yet read pictures `places` [(page, xref, bbox)] of one PDF, one at a time.
@@ -1009,7 +799,7 @@ class UaesPfmea(UaesExcelAgent):
             cache[(path, xref)] = dimension_text(fact), fact.get("name")
         text, name = cache[(path, xref)]
         locator = {"kind": "pdf_region", "page": page_number, "bbox": [area.x0, area.y0, area.x1, area.y1], "engine": "ocr_llm", "fact": "drawn_dimension"}
-        self.legacy().witness(locator, " ".join(v for v in (name, text) if v) or "未能辨认", version, visual=True)
+        self.facts.reads.record(locator, " ".join(v for v in (name, text) if v) or "未能辨认", version, visual=True)
         return text, name
 
     def drawn_list_rows(self, item: Any) -> list[tuple[str, str, str, str, Any]]:
@@ -1064,13 +854,13 @@ class UaesPfmea(UaesExcelAgent):
         """id(item) -> the dimensions pictured in its failure mode cell, for a PDF PFMEA; None when cells cannot be placed."""
         import fitz
 
-        path = str(self.audit_file.file_url)
+        path = str(self.doc.path)
         if not path.lower().endswith(".pdf") or not items:
             return {}
         first = next((item for item in items if "失效模式" in item.columns), None)
-        if first is None or self.drawn(first.sheet, first.row, first.columns["失效模式"]) is None or not self.__dict__.get("_cell_sources"):
+        if first is None or self.drawn(first.sheet, first.row, first.columns["失效模式"]) is None:
             return None
-        version = str((getattr(self.audit_file, "file_metadata", None) or {}).get("file_version_id") or self.audit_file.audit_id)
+        version = str((getattr(self.target, "file_metadata", None) or {}).get("file_version_id") or self.target.audit_id)
         with fitz.open(path) as document:
             pictures = {page.number + 1: page.get_image_info(xrefs=True) for page in document}
         inside: list[tuple[Item, int, Any]] = []
@@ -1080,7 +870,7 @@ class UaesPfmea(UaesExcelAgent):
                 continue
             merged = item.sheet.ctx.ops.get_detailed_merge_info(item.sheet.ws, item.row, column)
             anchor = (merged.min_row, merged.min_col) if merged else (item.row, column)
-            place = self._cell_sources.get((self._workbook_cache.sheetnames.index(item.sheet.title), *anchor))  # type: ignore[union-attr]
+            place = self.page_region(item.sheet, *anchor)
             if place is None:
                 continue
             page_number, box = place
@@ -1094,50 +884,6 @@ class UaesPfmea(UaesExcelAgent):
         for item, page_number, picture in inside:
             out.setdefault(id(item), []).append(self.drawn_dimension(path, page_number, picture["xref"], picture["bbox"], version))
         return out
-
-    def compare_drawn(self, rows, items, pictured):
-        """Pair on two independent keys of the same feature; a dimension or a frame cannot also be its name."""
-        failures, notes, pending = [], [], []
-        for where, name, dimension, mark, _cells in rows:
-            if not dimension or name is None:
-                pending.append(f"{where}的尺寸或独立特性名称未能完整读取")
-                continue
-            name_key, spec = characteristic_name(name), _flat(dimension)
-            if not name_key or _flat(name) == spec or not re.search(r"[一-鿿]|[a-z]{2,}", name_key) or name_key in _KNOWN:
-                failures.append(f"{where}“{dimension}”没有独立特性名，不能以尺寸或框号代替第二键，配对不上")
-                continue
-            paired, unread = [], False
-            for item in items:
-                values = item.values
-                names = {characteristic_name(values.get(k)) for k in ("要求", "功能", "失效模式")}
-                specs = {_flat(values.get(k)) for k in ("要求", "功能", "失效模式")}
-                drawings = (pictured or {}).get(id(item), [])
-                if name_key in names and spec in specs or any(_flat(d) == spec and (name_key in names or name_key == characteristic_name(n)) for d, n in drawings):
-                    paired.append(item)
-                if any(not d or (_flat(d) == spec and n is None) for d, n in drawings):
-                    unread = True
-            if not paired:
-                if pictured is None or unread:
-                    pending.append(f"{where}“{name} {dimension}”：PFMEA相关图片未能定位或读全，尚不能核对两键")
-                else:
-                    failures.append(f"{where}“{name} {dimension}”（{mark}）按特性名及公差在PFMEA中配对不上，缺项")
-                continue
-            theirs = mark_class(mark)
-            matches = [item for item in paired if mark_class(item.values.get("类别", "")) == theirs]
-            if matches:
-                if len({mark_class(item.values.get("类别", "")) for item in paired}) > 1:
-                    pending.append(f"{where}同名同规格对应多行且类别不一致，不能用类别反选行")
-                    continue
-                if any(_norm(item.values.get("类别", "")) != _norm(mark) for item in matches):
-                    notes.append(f"{where}“{mark}”与PFMEA第{matches[0].row}行“{matches[0].values.get('类别')}”写法不同，按同级等价判一致")
-                continue
-            odd = unknown_marks(mark) + [token for item in paired for token in unknown_marks(item.values.get("类别", ""))]
-            if odd:
-                pending.append(f"{where}特性“{dimension}”标识涉及规则与图例均未登记的符号“{'、'.join(sorted(set(odd)))}”，待供应商说明")
-                continue
-            shown = "、".join(f"{item.where()}“{item.values.get('类别') or '空'}”" for item in paired[:3])
-            failures.append(f"{where}特性“{dimension}”标识为“{mark}”，PFMEA配对行{shown}，标识不一致")
-        return failures, notes, pending
 
     def with_drawn_rows(self, characteristics: list[tuple[str, int, str, str, str, dict]]) -> tuple[list, list]:
         """(text rows, pictured rows): a PDF list whose marked rows came back without name and value is read again from its page."""
@@ -1158,67 +904,6 @@ class UaesPfmea(UaesExcelAgent):
                 drawn.extend(pictured)
         return kept, drawn
 
-    @rule("PGQP1重要特性覆盖与一致")
-    def rule_4(self, ctx: RuleContext):
-        self.require_readable((_PGQP1,))
-        plans = self.batch_files(_PGQP1)
-        if not plans:
-            if unknown := self.untyped():
-                raise unable(f"同批次没有已识别的采购件质量计划，另有{len(unknown)}份原件类型未识别，尚不能确认是否缺少PGQP1，需人工复核。")
-            self.need("采购件质量计划（PGQP1）")
-            return "NG", "同批次没有提交采购件质量计划（PGQP1），整份未交，不以特殊特性清单或图纸替代比对，判不通过。"
-        part, unread = self.part_number(ctx)
-        identity_gap = f"{unread}，无法确定本文件零件号，尚不能配对同零件号的采购件质量计划，需人工复核。"
-        if part is None and not self.pgqp1_check_table_first:
-            raise unable(identity_gap)
-        others, rows, has_table, unresolved_parts = [], [], False, []
-        for plan in plans:
-            with self.reading(ctx, plan, pgqp1):
-                for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
-                    has_table = True
-                    if part is None:
-                        raise unable(identity_gap)
-                    matches, numbers = self.pgqp1_part_scope(sheet, part)
-                    if matches is None:
-                        unresolved_parts.append(original_name(plan))
-                        continue
-                    if not matches:
-                        others.extend(sorted(numbers) or ["未写零件号"])
-                        continue
-                    section = self.section(sheet, "重要特性区")
-                    for row in section.rows("特性项目"):
-                        name = row.value("特性项目")
-                        if not meaningful(name):
-                            continue
-                        written = str(row.value("特殊特性") or "").strip()
-                        # The 776 form writes the specification under "SC/特殊特性"; a symbol column holds marks only.
-                        is_mark = bool(written) and all(token in _KNOWN for token in mark_tokens(written))
-                        value = "" if is_mark else written
-                        mark = written if is_mark else None
-                        where = f"PGQP1“{sheet.title}”第{row.row_index}行"
-                        rows.append((where, str(name).strip(), value, mark, (sheet, row.row_index, row.columns["特性项目"].header_col)))
-        if not has_table:
-            self.need("采购件质量计划（PGQP1）")
-            return "NG", "同批次采购件质量计划中没有PGQP1表，判不通过。"
-        if unresolved_parts and not rows:
-            raise unable(f"PGQP1“{'、'.join(unresolved_parts)}”没有可唯一识读的零件号，不能断定没有同零件号文件。")
-        if not rows:
-            if others:
-                self.need("采购件质量计划（PGQP1）", part=part, found=others[0])
-                return "NG", f"同批次PGQP1的零件号为{'、'.join(sorted(set(others)))}，与PFMEA零件号{part}不同，没有同零件号的采购件质量计划，判不通过。"
-            return "NG", f"同批次零件号{part}的PGQP1表中没有重要特性行，判不通过。"
-        items = self.items(ctx)
-        failures, notes, pending = self.compare("PGQP1", rows, items, causes=True)  # type: ignore[arg-type]
-        if failures:
-            return "NG", f"PGQP1零件号{part}共{len(rows)}项重要特性：" + "；".join(failures[:5]) + (f"等{len(failures)}处" if len(failures) > 5 else "") + "。"
-        if unresolved_parts:
-            raise unable(f"PGQP1“{'、'.join(unresolved_parts)}”未能确定零件号及覆盖范围，不能确认全部覆盖。")
-        if pending:
-            raise unable("PGQP1重要特性均已覆盖，但" + "；".join(pending[:3]) + "，需人工复核。")
-        unmarked = sum(1 for row in rows if row[3] is None)
-        note = f"其中{unmarked}项PGQP1未写特殊特性符号，只核对名称与公差；" if unmarked else ""
-        return "PASS", f"PGQP1零件号{part}全部{len(rows)}项重要特性均按“公差值＋特性名”在PFMEA中出现；{note}{'；'.join(notes[:2])}"
-
     def pfd_operations(self, ctx: RuleContext) -> tuple[list[tuple[str, str, bool, str, str]], list[str]]:
         """(step, description, transport only, file, product characteristic) of every same-round PFD operation, and the PFDs not read.
 
@@ -1232,7 +917,7 @@ class UaesPfmea(UaesExcelAgent):
                 operations.extend(rows)
                 unread.extend(gaps)
                 continue
-            with self.reading(ctx, item, self._flow):
+            with self.reading(item, _FLOW.PDF_SPECS, ("过程流程图",)):
                 sheets = Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE)
                 if len(sheets) != 1:
                     unread.append(f"{name}（未能确定唯一的工序表）")
@@ -1289,7 +974,7 @@ class UaesPfmea(UaesExcelAgent):
                             continue
                         rect = fitz.Rect(line.cells[indices[0]]) | fitz.Rect(line.cells[indices[1]])
                         version = str((item.file_metadata or {}).get("file_version_id") or item.audit_id)
-                        self.legacy().witness({"kind": "pdf_region", "page": page.number + 1, "bbox": list(rect), "engine": "native", "fact": "flow_step"}, f"{step} {desc}", version)
+                        self.facts.reads.record({"kind": "pdf_region", "page": page.number + 1, "bbox": list(rect), "engine": "native", "fact": "flow_step"}, f"{step} {desc}", version)
                         rows.append((step, desc, bool(re.fullmatch(r"搬运|运输|转运|transport", desc, re.I)), f"{name}第{page.number + 1}页", obj))
                 if len(rows) == count:
                     unread.append(f"{name}第{page.number + 1}页未定位到工序表原文")
@@ -1301,7 +986,7 @@ class UaesPfmea(UaesExcelAgent):
 
         rows = {}
         unread = []
-        with fitz.open(str(self.audit_file.file_url)) as document:
+        with fitz.open(str(self.doc.path)) as document:
             for page in document:
                 found = False
                 for table in page.find_tables().tables if page.get_text().strip() else ():
@@ -1332,84 +1017,6 @@ class UaesPfmea(UaesExcelAgent):
                     unread.append(page.number + 1)
         return rows, unread
 
-    @rule("PFD主工序在PFMEA中覆盖")
-    def rule_5(self, ctx: RuleContext):
-        pfds = self.batch_files("过程流程图")
-        if not pfds:
-            if unknown := self.untyped():
-                raise unable(f"同批次没有已识别的过程流程图，另有{len(unknown)}份原件类型未识别，尚不能确认是否提交了PFD，需人工复核。")
-            return "NA", "同批次未提交过程流程图（PFD），本条不适用（依据：条款“同批次未提交过程流程图时，本条记不适用”）；不记作通过，缺件只在包级计一次。"
-        operations, unread = self.pfd_operations(ctx)
-        if unread and not operations:
-            raise unable(f"过程流程图{'、'.join(unread)}的工序未能读取，需人工复核。")
-        items = self.items(ctx)
-        steps: dict[str, list[Item]] = {}
-        for sheet in {id(item.sheet.ws): item.sheet for item in items}.values():
-            column = self.step_column(sheet)
-            if column is None:
-                continue
-            current = None
-            for item in [entry for entry in items if entry.sheet.ws is sheet.ws]:
-                raw = self.raw(sheet, item.row, column)
-                text = "" if raw is None else str(raw).strip()
-                if text:
-                    current = text if _STEP.fullmatch(text) else None
-                if current is not None:
-                    steps.setdefault(current, []).append(item)
-        if str(self.audit_file.file_url).lower().endswith(".pdf"):
-            native, pages = self.pdf_step_items()
-            for step, native_rows in native.items():
-                steps.setdefault(step, []).extend(native_rows)
-            if pages:
-                unread.append(f"PFMEA原件第{'、'.join(map(str, pages))}页未定位到同一行的工序号、功能与失效模式")
-        if not steps or not operations:
-            raise unable("未能把原件工序号、工序内容与失效模式定位到对应行，无法确认PFD主工序覆盖范围。")
-        missing: list[Any]
-        unsure: list[Any]
-        missing, unsure, covered, moves, merged = [], [], 0, [], []
-        for written, description, only_moves, name, characteristic in operations:
-            # One PFD cell may number several operations ("7 8 9"): each number is an operation of its own.
-            numbers = _STEP.findall(written) or [written]
-            if only_moves:
-                moves.append(f"{'/'.join(numbers)} {description}")
-                continue
-            for step in numbers:
-                mine = [texts for key, texts in steps.items() if key == step or re.fullmatch(re.escape(step) + r"[.\-]\d+", key)]
-                if not mine:
-                    (unsure if unread else missing).append(f"PFD“{name}”工序{step}“{description}”未定位到对应PFMEA行")
-                    continue
-                analyzed = [item for group in mine for item in group]
-                proof = next(((item, witness) for item in analyzed if (witness := self.process_witness(description, characteristic, item))), None)
-                if proof:
-                    item, witness = proof
-                    if locator := getattr(item, "locator", None):
-                        version = str((self.audit_file.file_metadata or {}).get("file_version_id") or self.audit_file.audit_id)
-                        self.legacy().witness(locator, witness, version)
-                        where = item.where()
-                    else:
-                        where = self.at(item, "功能", "失效模式", "失效起因", "预防控制", "探测控制")
-                    covered += 1
-                    if not operation_labels(description) & operation_labels(item.values.get("功能", "")):
-                        merged.append(f"工序{step}“{description}”，{where}{witness}")
-                else:
-                    first = analyzed[0]
-                    unsure.append(f"工序{step}（PFD“{description}”/产品特性“{characteristic}”，{first.where()}“{first.values.get('功能', '')}”/失效模式“{first.values.get('失效模式', '')}”）")
-        reminder = f"提醒：PFD中只负责转运的工序{('、'.join(moves[:5]))}不要求失效分析，请留意其在PFMEA中是否体现。" if moves else ""
-        if missing:
-            return "NG", f"PFD主工序在PFMEA中没有对应工序号的失效分析：{'、'.join(missing[:6])}{f'等{len(missing)}道' if len(missing) > 6 else ''}。{reminder}"
-        if unsure or unread:
-            pending = ([f"工序号对上，原文尚不能确认同一核心工艺及对应失效分析：{'；'.join(unsure[:5])}"] if unsure else []) + ([f"另有过程流程图{'、'.join(unread)}未能读取"] if unread else [])
-            witnesses = "；".join(merged) + "。" if merged else ""
-            raise unable("；".join(pending) + f"。已确认{covered}道主工序。{witnesses}{reminder}")
-        synonyms = f"其中按核心工艺语义归并：{'；'.join(merged)}。" if merged else ""
-        return "PASS", f"PFD全部{covered}道主工序均在PFMEA中有相同工序号且核心工艺相同的失效分析。{synonyms}{reminder}"
-
-    _flow = _FLOW
-
-    pgqp1_check_table_first = True
-
-    BATCH_SCORE_DESCRIPTIONS = True
-
     _section = _BASE.sections["特殊特性区"]
 
     EXTRA_RESOURCE = replace(
@@ -1431,11 +1038,6 @@ class UaesPfmea(UaesExcelAgent):
         },
     )
 
-    def score_description_reader(self, items):
-        from audit.checker_lib.uaes.score_descriptions import score_reader
-
-        return score_reader(self, items)
-
     def process_witness(self, description: str, characteristic: str, item):
         found = process_witness(description, characteristic, item)
         if found is not None:
@@ -1456,7 +1058,7 @@ class UaesPfmea(UaesExcelAgent):
                     return f"PFMEA工序名称“{named}”，同行失效模式“{mode}”"
         return action_failure_witness(description, item.values.get("功能", ""), mode)
 
-    def _header_parts(self, sheet, stop):
+    def header_parts(self, sheet, stop):
         """Only a part-number field above the actual table, never unrelated codes or values in other files."""
         _, cols = sheet_extent(sheet)
         parts = set()
@@ -1505,23 +1107,19 @@ class UaesPfmea(UaesExcelAgent):
         return set()
 
     def part_number(self, ctx):
-        found = set().union(*(self._header_parts(sheet, self.section(sheet, "PFMEA失效区").resolved.header_row - 1) for sheet in self.sheets(ctx)))
+        found = set().union(*(self.header_parts(sheet, self.section(sheet, "PFMEA失效区").resolved.header_row - 1) for sheet in self.sheets(ctx)))
         if not found:
             found = set().union(*(self._positional_parts(sheet, self.section(sheet, "PFMEA失效区").resolved.header_row - 1) for sheet in self.sheets(ctx)))
         if len(found) == 1:
             return next(iter(found)), ""
         return None, "PFMEA表头未取得唯一、明确标为零件号或物料编号的原值，也没有唯一一个处在零件号位置、标签留空的编号"
 
-    def pgqp1_part_scope(self, sheet, part):
-        found = self._header_parts(sheet, self.section(sheet, "重要特性区").resolved.header_row - 1)
-        return ((part in found) if len(found) == 1 else None), sorted(found)
-
-    def _same_part_lists(self, ctx, part, project):
+    def scoped_rows(self, ctx, part, project):
         classified, unresolved = [], []
         lists = {item.audit_id: item for kind in _LISTS for item in self.batch_files(kind)}
         for item in lists.values():
             label = f"特殊特性清单“{original_name(item)}”"
-            with self.reading(ctx, item, special_list):
+            with self.reading(item, special_list.PDF_SPECS, ("特殊特性清单",)):
                 sheets = Table(ctx).find_sheets("特殊特性清单", on_missing=Decision.IGNORE)
                 if not sheets:
                     unresolved.append(f"{label}的清单表格未能完整读取")
@@ -1531,7 +1129,7 @@ class UaesPfmea(UaesExcelAgent):
                     header = section.resolved.header_row
                     if "零件" in columns and _field_key(self.raw(sheet, header, columns["零件"].header_col)) not in _PART_ROWS:
                         columns = {k: v for k, v in columns.items() if k != "零件"}
-                    stated = self._header_parts(sheet, header - 1)
+                    stated = self.header_parts(sheet, header - 1)
                     if "零件" not in columns and len(stated) != 1:
                         unresolved.append(f"{label}未能从表头确认唯一物料编号，也没有逐行的物料栏")
                         continue
@@ -1590,9 +1188,9 @@ class UaesPfmea(UaesExcelAgent):
                         classified.extend(rows)
         return classified, unresolved
 
-    def _category_graphic(self, item, column):
+    def graphic_at(self, item, column):
         """Do not call an apparently empty native cell blank if some DrawingML covers it."""
-        path = str(self.audit_file.file_url)
+        path = str(self.doc.path)
         if path.lower().endswith(".pdf"):
             return self.drawn(item.sheet, item.row, column) is not False
         if not path.lower().endswith((".xlsx", ".xlsm")):
@@ -1603,138 +1201,6 @@ class UaesPfmea(UaesExcelAgent):
         regions = inventory[item.sheet.title]
         return regions is None or any(top <= item.row <= bottom and left <= column <= right for top, left, bottom, right in regions)
 
-    def _check_locally_marked_features(self, items):
-        conventions = set()
-        for item in items:
-            suffix = own_class(item.values.get("功能", ""))
-            code = self.raw(item.sheet, item.row, item.columns["类别"]) if "类别" in item.columns else ""
-            if suffix and code and not unknown_marks(code) and mark_class(suffix) == mark_class(code):
-                conventions.add((id(item.sheet.ws), mark_class(suffix)))
 
-        for item in items:
-            name, name_col = item.values.get("功能", ""), item.columns.get("功能")
-            suffix = own_class(name)
-            if not suffix or (id(item.sheet.ws), mark_class(suffix)) not in conventions:
-                continue
-            category = item.columns.get("类别")
-            if name_col is None or category is None or str(self.raw(item.sheet, item.row, name_col) or "").strip() != name:
-                continue
-            if self.raw(item.sheet, item.row, category) not in (None, ""):
-                continue
-            place = self.at(item, "功能", "类别")
-            if self._category_graphic(item, category):
-                raise unable(f"{place}的类别栏可能含图形，不能认定漏标，需人工复核。")
-            return f"{place}“{name}”按本表标注为{suffix}类，但该行独立类别栏为空，已知特殊特性漏标（第1项）。"
-        return None
-
-    def _qualitative(self, items, name, spec, mark, operation):
-        """Match a qualitative process characteristic only on all four named keys."""
-        wanted, spec_key = characteristic_name(name), tolerance(spec)
-        if not wanted or not spec_key or wanted == spec_key or not operation:
-            return None
-        descriptors, matches = {}, []
-        for item in items:
-            sheet = item.sheet
-            if sheet.title not in descriptors:
-                column = self.section(sheet, "PFMEA失效区").columns(optional=("分析工序",)).get("分析工序")
-                descriptors[sheet.title] = (column.header_col if column else None, self.step_column(sheet))
-            col, step = descriptors[sheet.title]
-            if col is not None:
-                actual = self.raw(sheet, item.row, col)
-            elif step is not None:
-                start = next((i for i in range(item.row, 0, -1) if self.raw(sheet, i, step) not in (None, "")), None)
-                actual = self.raw(sheet, start, item.columns["功能"]) if start and "功能" in item.columns else ""
-            else:
-                actual = ""
-            fields = [item.values.get(field, "") for field in ("功能", "要求", "失效模式", "失效起因")]
-            if not actual or not substantive(item.values.get("失效模式", "")) or not operation_labels(operation) & operation_labels(str(actual)):
-                continue
-            if wanted in {characteristic_name(field) for field in fields} and spec_key in {tolerance(field) for field in fields}:
-                matches.append(item)
-        if not matches:
-            return "NG"
-        codes = {mark_class(item.values.get("类别", "")) for item in matches}
-        if len(codes) > 1 or any(unknown_marks(item.values.get("类别", "")) for item in matches):
-            return None
-        for item in matches[:2]:
-            self.at(item, "功能", "要求", "类别", "失效模式")
-        return "PASS" if codes == {mark_class(mark)} else "NG"
-
-    @rule("按同项目同物料范围核对特殊特性")
-    def rule_3(self, ctx):
-        items = self.items(ctx)
-        # The shared list reader strips glyph-only classes from item.values. Restore the exact
-        # dedicated-cell value here so signed marks such as ★ remain actual evidence.
-        for item in items:
-            if "类别" in item.columns:
-                raw = self.raw(item.sheet, item.row, item.columns["类别"])
-                mark = str(raw or "").strip()
-                item.values["类别"] = mark
-        if not any("类别" in item.columns for item in items):
-            return "NG", "PFMEA未设特殊特性或分类列（第1项）。"
-        if not any(mark_tokens(item.values.get("类别", "")) for item in items):
-            if self.unreadable() or any(self._category_graphic(item, item.columns["类别"]) for item in items if "类别" in item.columns):
-                raise unable("PFMEA特殊特性/分类列中的原件图形或页面未能读取，不能确认该列是否空白。")
-            return "NG", "可读原件的PFMEA特殊特性/分类列无符号标识（第1项）。"
-        if missing := self._check_locally_marked_features(items):
-            return "NG", missing
-        self.require_readable(_LISTS)
-        other = self.untyped()
-        if not any(self.batch_files(kind) for kind in _LISTS):
-            if other:
-                raise unable(f"同批{len(other)}份原件类型未确定，不能判定特殊特性清单是否缺件。")
-            self.need("特殊特性清单")
-            return "NG", "同批未提交独立特殊特性清单（第2项）。"
-        part, unread = self.part_number(ctx)
-        if not part:
-            raise unable(f"{unread}，无法确认本物料的清单范围。")
-        data, unresolved = self._same_part_lists(ctx, part, self.project(self.sheets(ctx)))
-        if other:
-            unresolved.append(f"同批另有{len(other)}份类型未识别的原件")
-        if not data:
-            if unresolved:
-                raise unable("；".join(unresolved) + "，须人工核实第2项。")
-            self.need("特殊特性清单", part=part)
-            return "NG", f"同批独立特殊特性清单没有同项目、本物料号{part}的特性行（第2项）。"
-        # No unknown symbol is passed or assigned a grade just because two spellings look the same.
-        # For symbols with a legend the meaning still requires separate reading. Known signed codes,
-        # including 3 and 5, continue to compare as distinct values.
-        rows, visual_input, qualitative, text_failures, text_pending = [], [], 0, [], []
-        for label, number, name, spec, mark, cell, operation in data:
-            if other_codes := unknown_marks(mark):
-                unresolved.append(f"{label}第{number}行的符号“{'、'.join(other_codes)}”须核对清单图例，不能推断等级")
-                continue
-            if operation and spec and not re.search(r"\d", spec):
-                comparison = self._qualitative(items, name, spec, mark, operation)
-                where = f"{label}第{number}行“{operation}／{name}／{spec}／{mark}”"
-                if comparison == "PASS":
-                    qualitative += 1
-                elif comparison == "NG":
-                    self.cite(*cell)
-                    text_failures.append(f"{where}在PFMEA无同工序、同名、同文字规格且同类别的过程特性")
-                else:
-                    text_pending.append(f"{where}缺少足以唯一核对的过程特性依据")
-            elif not name and not spec:
-                visual_input.append((label, number, name, spec, mark, {"mark": cell, "name": cell}))
-            else:
-                rows.append((f"{label}第{number}行", name, spec, mark, cell))
-        if visual_input:
-            not_placed, drawings = self.with_drawn_rows(visual_input)
-            rows.extend((f"{label}第{number}行", name, spec, mark, cells["mark"]) for label, number, name, spec, mark, cells in not_placed)
-        else:
-            drawings = []
-        failures, notes, pending = self.compare("特殊特性清单", rows, items, causes=True)
-        failures += text_failures
-        pending += text_pending
-        if drawings:
-            image_facts = self.item_dimensions(items) if any(name and spec for _, name, spec, _, _ in drawings) else {}
-            broken, matched, uncertain = self.compare_drawn(drawings, items, image_facts)
-            failures.extend(broken)
-            notes.extend(matched)
-            pending.extend(uncertain)
-        if failures:
-            return "NG", f"按本物料{part}的特性核对：" + "；".join(failures[:5]) + "（第1、3、4项）。"
-        pending += unresolved
-        if pending:
-            raise unable("；".join(pending[:5]) + "，须人工核实。")
-        return "PASS", f"本物料号{part}的独立特殊特性清单中{len(rows) + len(drawings) + qualitative}项特性均在PFMEA中按名称、规格及符号核对一致。" + ("；" + "；".join(notes[:3]) if notes else "")
+FORMATS = Rows.SUPPORTED_EXTENSIONS
+TABLES = read_tables(Rows, Rows.EXTRA_RESOURCE, Rows.DOCUMENT_MODULE.PDF_SPECS, tuple(model.canonical_name for model in Rows.DOCUMENT_MODULE.DOCUMENT[0]))

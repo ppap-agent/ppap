@@ -1,34 +1,33 @@
-"""Original format and embedded objects named by the UAES sample-photo rule."""
+"""File signature, encoded carrier and embedded-object count, cited to the bytes read."""
 
 from dataclasses import dataclass
 
 from documents.files.signature import embedded_image_count, signature
 from documents.original import Original
 
-from audit.checker_lib.uaes.evidence import original_evidence
 from audit.clauses import UnreadableOriginal
-from audit.contracts import AuditEvidence
+from audit.contracts import EvidenceSource
 from audit.tools.read import evidence_source
 
-FORMATS = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp", ".gif", ".pdf", ".xlsx", ".xlsm", ".xls", ".docx", ".doc"})
 _IMAGE_SUFFIXES = {"JPEG": ("jpg", "jpeg"), "PNG": ("png",), "BMP": ("bmp",), "TIFF": ("tif", "tiff"), "GIF": ("gif",), "WebP": ("webp",)}
 _FORMAT_NAMES = {"PDF": "PDF文档", "ZIP": "Office文档（xlsx/docx等压缩容器）", "OLE": "Office文档（xls/doc等旧版容器）", "GIF": "GIF图像", "WebP": "WebP图像"}
 
 
 @dataclass(frozen=True)
-class PhotoHeader:
+class FileHeader:
     size: int
     format: str | None
     description: str
     embedded: int | None
-    evidence: AuditEvidence
+    suffix: str
+    source: EvidenceSource
 
 
-def read_header(doc: Original) -> PhotoHeader:
+def read_header(doc: Original) -> FileHeader:
     try:
         content = doc.content
     except OSError as exc:
-        raise UnreadableOriginal("无法读取照片原件，未取得审核结论。", None) from exc
+        raise UnreadableOriginal("无法读取原件，未取得审核结论。", None) from exc
     head = content[:16]
     fmt = signature(head)
     description = _FORMAT_NAMES.get(fmt, fmt) if fmt else "无法识别的文件类型"
@@ -44,5 +43,4 @@ def read_header(doc: Original) -> PhotoHeader:
         suffix = suffix if suffix in suffixes else suffixes[0]
     elif fmt == "PDF":
         suffix = "pdf"
-    evidence = original_evidence(suffix, (source,))
-    return PhotoHeader(len(content), fmt, description, embedded_image_count(content, fmt), evidence)
+    return FileHeader(len(content), fmt, description, embedded_image_count(content, fmt), suffix, source)

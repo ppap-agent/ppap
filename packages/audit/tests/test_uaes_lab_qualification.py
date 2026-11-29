@@ -4,10 +4,46 @@ import json
 from datetime import date
 
 import pytest
-from audit.checkers.uaes.U03.checker import assess_accreditation, laboratory_accreditation
+from audit.checkers.uaes.U03.checker import clause_1
 from audit.contracts import AuditInput, GroupContextInput
 from docx import Document
 from openpyxl import Workbook
+
+
+@pytest.fixture
+def check(tmp_path, monkeypatch):
+    def run(deadline, *, as_of, marks, issuers=(), issued_on=None):
+        class FixedDate(date):
+            @classmethod
+            def today(cls):
+                return as_of
+
+        monkeypatch.setattr("audit.checkers.uaes.U03.checker.date", FixedDate)
+
+        def visual(item, fields, witness, **kwargs):
+            from audit.engine.checkers.ocr_visual_facts import note_unreadable
+
+            witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}, "证书标识", visual=True)
+            note_unreadable([name for name, state in marks.items() if state == "unreadable"])
+            return {name: {"present": True, "absent": False}.get(marks.get(name)) for name in fields}
+
+        monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
+        certificate = tmp_path / "资格证书.xlsx"
+        write_certificate(certificate, deadline.isoformat())
+        batch = GroupContextInput()
+        if issuers:
+            path = tmp_path / "试验报告.xlsx"
+            book = Workbook()
+            for issuer in issuers:
+                book.active.append(["出具实验室", issuer])
+            book.active.append(["签发日期", issued_on.isoformat()])
+            book.save(path)
+            book.close()
+            item = AuditInput(audit_id="reference", file_url=str(path))
+            batch = GroupContextInput(by_doc_type={"试验报告": [item]}, by_audit_id={item.audit_id: item})
+        return clause_1(certificate, batch)
+
+    return run
 
 
 @pytest.mark.parametrize(
@@ -19,26 +55,26 @@ from openpyxl import Workbook
         (date(2026, 6, 29), date(2026, 7, 1), "NG", "签发日期2026-07-01晚于证书截止日期2026-06-30"),
     ],
 )
-def test_accreditation_dates(as_of, issued_on, status, reason):
-    result = assess_accreditation(
+def test_accreditation_dates(check, as_of, issued_on, status, reason):
+    result = check(
         date(2026, 6, 30),
         as_of=as_of,
         marks={"iso17025": "present", "ukas": "present", "issuer_seal": "present", "lab_name": "present"},
-        holder="甲实验室",
-        reports=[("试验报告", {"甲实验室"}, issued_on)],
+        issuers=["实验室甲"],
+        issued_on=issued_on,
     )
-    assert result.status == status and reason in result.reason
+    assert result.status == status and reason in result.suggestions
 
 
-def test_report_with_two_issuers_requires_identity_review():
-    result = assess_accreditation(
+def test_report_with_two_issuers_requires_identity_review(check):
+    result = check(
         date(2026, 6, 30),
         as_of=date(2026, 6, 1),
         marks={"iso17025": "present", "cnas": "present", "issuer_seal": "present", "lab_name": "present"},
-        holder="甲实验室",
-        reports=[("试验报告", {"甲实验室", "乙实验室"}, date(2026, 5, 30))],
+        issuers=["实验室甲", "乙实验室"],
+        issued_on=date(2026, 5, 30),
     )
-    assert result.status == "UNABLE" and "是否为同一实验室" in result.reason
+    assert result.status == "UNABLE" and "是否为同一实验室" in result.suggestions
 
 
 def write_certificate(path, deadline):
@@ -76,7 +112,7 @@ def test_certificate_seal(tmp_path, monkeypatch, extension, seal, status, reason
         return {field: (None if seal == "unreadable" else seal) if field == "issuer_seal" else True for field in fields}
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
-    result = laboratory_accreditation(certificate)
+    result = clause_1(certificate)
     assert (result.clause_id, result.status) == ("LAB:1", status)
     assert reason in result.suggestions
     assert {source.kind for source in result.evidence.sources} == {"structure", "visual"}
@@ -94,7 +130,7 @@ def test_report_issued_after_expiry_when_seal_unknown(tmp_path, monkeypatch):
     book.close()
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", lambda item, fields, witness, **kwargs: dict.fromkeys(fields))
     item = AuditInput(audit_id="report", file_url=str(report), file_metadata={"original_filename": report.name})
-    result = laboratory_accreditation(certificate, GroupContextInput(by_audit_id={"report": item}))
+    result = clause_1(certificate, GroupContextInput(by_audit_id={"report": item}))
     assert result.status == "NG"
     assert "签发日期2100-01-01晚于证书截止日期2099-12-31" in result.suggestions
 
@@ -103,10 +139,10 @@ def test_report_issued_after_expiry_when_seal_unknown(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(("other", "status"), [("present", "PASS"), ("absent", "NG"), ("unknown", "UNABLE"), ("unreadable", "NG")])
-def test_last_of_six_recognition_alternatives(other, status):
+def test_last_of_six_recognition_alternatives(check, other, status):
     marks = dict.fromkeys(("cnas", "dakks", "a2la", "ukas", "ilac_mra"), "absent")
     marks.update(iso17025="present", issuer_seal="present", lab_name="present", other=other)
-    result = assess_accreditation(date(2030, 1, 1), as_of=date(2029, 12, 31), marks=marks)
+    result = check(date(2030, 1, 1), as_of=date(2029, 12, 31), marks=marks)
     assert result.status == status
 
 
@@ -129,7 +165,7 @@ def test_report_date_binds_to_its_own_version_and_field(tmp_path, monkeypatch, i
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
     peer = AuditInput(audit_id="reference", file_url=str(report), file_metadata={"file_version_id": "report-v2"})
     batch = GroupContextInput(by_doc_type={"试验报告": [peer]}, by_audit_id={"reference": peer})
-    result = laboratory_accreditation(certificate, batch)
+    result = clause_1(certificate, batch)
     assert result.status == status
     if status == "UNABLE":
         assert "签发日期尚未核实" in result.suggestions
@@ -145,7 +181,7 @@ def test_unwitnessed_marks_do_not_prove_accreditation(tmp_path, monkeypatch):
     certificate = tmp_path / "certificate.xlsx"
     write_certificate(certificate, "2099-12-31")
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", lambda item, fields, witness, **kwargs: dict.fromkeys(fields, True))
-    assert laboratory_accreditation(certificate).status == "UNABLE"
+    assert clause_1(certificate).status == "UNABLE"
 
 
 def test_predicates_retain_unknown_on_empty_input_and_handle_decisive_witnesses():

@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from audit.checkers.uaes.U01.checker import bubble_drawing, dimension_measurements, reported_results, supplier_signatures
+from audit.checkers.uaes.U01.checker import clause_1, clause_2, clause_3, clause_4
 from audit.contracts import GroupContextInput
 from openpyxl import Workbook
 
@@ -29,48 +29,55 @@ def original(tmp_path, titles=TITLES, *, values=(10, 10.1, 9.9), result="OK", bu
 
 
 def test_dimension_column_count_uses_only_columns_with_measured_values(tmp_path):
-    valid = dimension_measurements(original(tmp_path))
+    valid = clause_1(original(tmp_path))
     assert valid.status == "PASS", valid.suggestions
     assert any(json.loads(src.locator).get("sheet") == TITLES[0] and src.excerpt == "10.1" for src in valid.evidence.sources)
-    invalid = dimension_measurements(original(tmp_path, values=(10, None, 9.9)))
+    invalid = clause_1(original(tmp_path, values=(10, None, 9.9)))
     assert invalid.status == "NG" and "列数为2" in invalid.suggestions
 
 
 def test_out_of_tolerance_item_needs_its_own_release_even_when_row_says_ok(tmp_path):
     path = original(tmp_path, values=(10, 11, 10))
-    missing = dimension_measurements(path)
+    missing = clause_1(path)
     assert missing.status == "NG" and missing.supply.document == "顾客工程批准或偏差许可"
     assert any(src.excerpt == "11" for src in missing.evidence.sources)
-    unread = dimension_measurements(path, GroupContextInput(unavailable_files={"reference": "顾客工程批准"}))
+    unread = clause_1(path, GroupContextInput(unavailable_files={"reference": "顾客工程批准"}))
     assert unread.status == "UNABLE" and unread.supply is None
 
 
 def test_all_four_reports_require_conforming_results_and_supplier_signatures(tmp_path):
     path = original(tmp_path)
-    assert reported_results(path).status == "PASS"
-    signed = supplier_signatures(path)
+    assert clause_2(path).status == "PASS"
+    signed = clause_3(path)
     assert signed.status == "NG" and all(title in signed.suggestions for title in TITLES)
     assert all(json.loads(source.locator)["file_version_id"] == path.name for source in signed.evidence.sources)
 
 
 def test_a_missing_report_and_a_measured_defect_are_both_reported(tmp_path):
-    checked = reported_results(original(tmp_path, TITLES[:-1], values=(10, 12, 10), result="NG"))
+    checked = clause_2(original(tmp_path, TITLES[:-1], values=(10, 12, 10), result="NG"))
     assert checked.status == "NG"
     assert all(text in checked.suggestions for text in ("缺少可靠性报告", "实测值12超出要求范围", "结果不是OK"))
 
 
 def test_bubble_drawing_absent_unavailable_and_present_but_unread(tmp_path):
-    missing = bubble_drawing(original(tmp_path))
+    missing = clause_4(original(tmp_path))
     assert missing.status == "NG" and missing.supply.part_number == "A1"
-    unread = bubble_drawing(original(tmp_path), GroupContextInput(unavailable_files={"reference": "气泡图"}))
+    unread = clause_4(original(tmp_path), GroupContextInput(unavailable_files={"reference": "气泡图"}))
     assert unread.status == "UNABLE" and unread.supply is None
-    page = bubble_drawing(original(tmp_path, bubble=True))
+    page = clause_4(original(tmp_path, bubble=True))
     assert page.status == "UNABLE" and "ISIR内工作表“气泡图”" in page.suggestions
 
 
-@pytest.mark.parametrize("clause", [dimension_measurements, reported_results, supplier_signatures, bubble_drawing])
+@pytest.mark.parametrize("clause", [clause_1, clause_2, clause_3, clause_4])
 def test_unreadable_file_identifies_the_actual_clause(clause, tmp_path):
     path = tmp_path / "corrupt.xlsx"
     path.write_bytes(b"not a workbook")
     result = clause(path)
     assert result.status == "ERR" and result.suggestions.startswith(clause.identifier)
+
+
+@pytest.mark.parametrize(("actual", "expected"), [((9.0, 9.0), True), ((10.0, 10.0), False), ((9.0, 10.0), None), ((6.0, 8.0), None)])
+def test_closed_measurement_interval_against_open_upper_limit(actual, expected):
+    from audit.tools.compare import Interval
+
+    assert Interval(8.0, 10.0, upper_open=True).holds(*actual) is expected

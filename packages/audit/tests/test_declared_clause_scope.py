@@ -78,3 +78,26 @@ def test_collected_failure_survives_later_success():
     item = result(scope)
     assert item.status == "NG"
     assert "第二行数值超差。" in item.suggestions
+
+
+def test_unavailable_reader_closes_without_running_business_conditions(tmp_path):
+    from contextlib import contextmanager
+
+    from audit.clauses import unable
+
+    stops = []
+
+    @contextmanager
+    def read(doc, batch):
+        try:
+            yield unable("原件无法读取。", None)
+        finally:
+            stops.append(doc.file_version_id)
+
+    @clause("sample", read=read)
+    def decide(facts):
+        pytest.fail("unsupported original reached business conditions")
+
+    item = decide(tmp_path / "original.docx")
+    assert (item.status, item.suggestions) == ("UNABLE", "原件无法读取。")
+    assert stops == ["original.docx"]

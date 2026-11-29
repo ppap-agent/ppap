@@ -10,27 +10,20 @@ import json
 import re
 import unicodedata
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 from documents.files.text_rows import has_word_headers_or_media
-from documents.model_access import ModelUnavailable
 from documents.original import snapshot
 from documents.read_limits import ReadLimits
 from documents.table.address import ref
 from documents.table.reader import EvidenceBudget, TableReader
 from openpyxl.utils.cell import coordinate_to_tuple
 
-from audit.checker_lib.base_agent import BaseAgent
 from audit.checker_lib.source_facts import MissingFact, UnknownFact
-from audit.checker_lib.uaes.evidence import original_evidence
-from audit.contracts import AuditResultItem, EvidenceSource
-from audit.engine.checkers.rule_declarations import discover_declared_rules
-from audit.engine.rule_engine.context import GuardStop
 from audit.evidence import cell_locator
-from audit.fact_questions import BooleanFactEvaluation, FactQuestion
+from audit.fact_questions import FactQuestion
 from audit.tools.compare import label_key as key
-from audit.tools.read import blank, evidence_source, has_unread_content, located_text, retain_source
+from audit.tools.read import blank, has_unread_content, located_text
 
 
 def header(value: Any, aliases: tuple[str, ...], *, exact: bool = False) -> bool:
@@ -354,154 +347,3 @@ class NativeRow(Mapping[str, Any]):
 
     def __len__(self):
         return len(self.columns)
-
-
-class UaesSourceAgent(BaseAgent):
-    """Use the existing RuleCheck and native source reader for UAES clauses."""
-
-    def __init__(self, audit_file, rule, group_context=None):
-        super().__init__(audit_file, rule, group_context)
-        self._native = None
-        self._original_page_cache: dict[Any, Any] = {}
-        self._evidence_sources: list[EvidenceSource] = []
-        declarations = discover_declared_rules(type(self))
-        self.agent_rules = [description for _name, description in declarations]
-        self.rule_checkers = [getattr(self, name) for name, _description in declarations]
-
-    def witness(self, locator, value, version=None, *, visual=False):
-        source = evidence_source(version or self.audit_file.audit_id, locator, value, visual=visual)
-        retain_source(self._evidence_sources, source)
-
-    def native(self):
-        if self._native is None:
-            self._native = NativeFacts(self.audit_file.file_url, self.audit_file.audit_id, self.witness)
-        return self._native
-
-    def check(self, ith):
-        self._evidence_sources = []
-        completed = 0
-        questions, evaluation = [], None
-        try:
-            status, message = self.rule_checkers[ith]()
-            if status == "PASS" and not self._evidence_sources:
-                status, message = "UNABLE", "未取得可追溯的原件事实，不能判为通过。"
-            completed = int(status in {"PASS", "NG", "NA"})
-        except UnknownFact as exc:
-            status, message = "UNABLE", str(exc)
-            questions, evaluation = exc.questions, exc.evaluation
-        except MissingFact as exc:
-            status, message = "NG", str(exc)
-            completed = 1
-        except GuardStop as exc:
-            status, message = exc.status, exc.message
-        except ModelUnavailable as exc:
-            if exc.code in ModelUnavailable.UNGRANTED:
-                status, message = "UNABLE", "当前没有可用的模型，所需原件事实尚未核实。"
-            else:
-                status, message = "ERR", "原件模型请求失败或结果尚未确认，尚未取得业务结论。"
-        except Exception:
-            status, message = "ERR", "原件读取或检查执行失败，尚未取得业务结论。"
-        suffix = Path(self.audit_file.file_url).suffix.lower().lstrip(".")
-        evidence = None
-        if suffix in {"xlsx", "xlsm", "xls", "docx", "doc", "pdf", "png", "jpg", "jpeg", "webp"}:
-            evidence = original_evidence(suffix, self._evidence_sources, prepared_format=self._native.data.get("prepared_format") if self._native else None)
-        return AuditResultItem(
-            classification=self.agent_rules[ith],
-            item=self.agent_rules[ith],
-            status=status,
-            suggestions=message,
-            priority="P0",
-            evidence=evidence,
-            checks_performed=completed,
-            fact_questions=questions,
-            fact_evaluation=evaluation,
-        )
-
-    def visual_pdf(self, fields: dict[str, str], *, existential_fields=()):
-        """Read original graphics: PDF pages through the PDF reader, worksheets through the shared bounded reader."""
-        from audit.engine.checkers.ocr_visual_facts import note_unreadable
-        from audit.tools.visual import VisualReadError, observe
-
-        try:
-            reading = observe(self.audit_file, fields, self.witness, operation="uaes_original_visual_facts", cache=self._original_page_cache, existential_fields=existential_fields)
-        except VisualReadError as exc:
-            raise exc.cause from exc
-        note_unreadable(reading.unreadable)
-        if reading.unavailable_reason is not None:
-            raise UnknownFact(reading.unavailable_reason)
-        return reading.values
-
-    def visual_observation(self, fields: dict[str, str], *, existential_fields=()):
-        """The image facts of the original, and those the model looked at there and could not make out.
-
-        Only the second set is the clause's "无法辨识"; any other unknown is the program's and stays for a person.
-        """
-        from audit.engine.checkers.ocr_visual_facts import unreadable_facts
-
-        with unreadable_facts() as seen:
-            values = self.visual_pdf(fields, existential_fields=existential_fields)
-        return values, {field for field in seen if values.get(field) is None}
-
-    def table_footer(self, table, row):
-        """Whether the rows from `row` to the end hold no business record, as seen on the rendered original."""
-        from documents.excel.visual import ExcelRegionRenderError
-        from openpyxl.utils.cell import get_column_letter
-
-        from audit.checker_lib.excel import load_workbook
-        from audit.checker_lib.visual import observe_excel_region
-
-        facts = self.native()
-        if facts.format not in {".xlsx", ".xlsm", ".xls"} or facts.data.get("prepared_format") or table["rows"] - row >= 20:
-            return None
-        cache = self.__dict__.setdefault("_footer_cache", {})
-        if "workbook" not in cache:
-            cache["workbook"] = load_workbook(str(self.audit_file.file_url))
-        sheet = cache["workbook"][table["id"]]
-        cell_range = f"A{row}:{get_column_letter(table['cols'])}{table['rows']}"
-        reader = facts.readers[table["id"]]
-        texts = (str(reader.cell(number, column).get("value") or "").strip() for number in range(row, table["rows"] + 1) for column in range(1, table["cols"] + 1))
-        keywords = tuple(dict.fromkeys(text[:80] for text in texts if text))[:16]
-        if not keywords:
-            return None
-        fields = {
-            "footer": "图中从第一行起直到末尾，都是表格之后的图例、符号说明、备注或签字区，不包含任何业务记录（如逐行填写的条目、评分或措施）。"
-            "全部属于这类区域返回true；含有任何业务记录返回false；无法确定返回null。"
-        }
-        try:
-            observed = observe_excel_region(self.audit_file, sheet, cell_range, fields, keywords, cache=cache.setdefault("regions", {}), witness=self.witness, whole_field=True)
-        except (ExcelRegionRenderError, ValueError):
-            return None
-        return observed.get("footer")
-
-    def visual_result(self, fields, description, *, fails_unidentified=False):
-        values, unreadable = self.visual_observation(fields)
-        failed = [fields[name] for name, value in values.items() if value is False]
-        if failed:
-            return "NG", "原件确认不满足：" + "；".join(failed)
-        # Only a clause that says "无法辨识则不通过" fails an original the model could not make out.
-        if fails_unidentified and unreadable:
-            return "NG", "原件上无法辨识" + description + "，判不通过，请人工复核。"
-        if any(value is None for value in values.values()):
-            questions = []
-            evaluation = None
-            # A single original page has an unambiguous scope. Multi-page or
-            # unlocated facts still need an explicit observation plan.
-            if Path(self.audit_file.file_url).suffix.lower() == ".pdf":
-                import fitz
-
-                with fitz.open(self.audit_file.file_url) as document:
-                    if len(document) == 1 and not document.needs_pass:
-                        questions = [
-                            FactQuestion(
-                                file_version_id=self.audit_file.audit_id,
-                                field="visual." + name,
-                                prompt="请核对原件：" + fields[name] + "？",
-                                answer_type="boolean",
-                                locator={"kind": "pdf_page", "page": 1},
-                            )
-                            for name, value in values.items()
-                            if value is None
-                        ]
-                        evaluation = BooleanFactEvaluation(file_version_id=self.audit_file.audit_id, facts={"visual." + name: value for name, value in values.items()}, description=description)
-            raise UnknownFact(description + "尚未全部核实，需人工确认原件。", questions=questions, evaluation=evaluation)
-        return "PASS", "已从完整原件核实：" + description

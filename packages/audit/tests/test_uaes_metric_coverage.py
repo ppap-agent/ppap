@@ -1,0 +1,121 @@
+"""Exercise the declared production clauses on renamed, versioned evidence."""
+
+import json
+
+import pytest
+from audit.checkers.uaes.U06.checker import (
+    complete_key_agreement,
+    directory_and_record_coverage,
+    directory_marked_records,
+    explicit_minimum_value,
+    minimum_count_and_value,
+    row_targets_or_plan,
+)
+from audit.contracts import AuditInput, GroupContextInput
+from openpyxl import Workbook
+from openpyxl.styles import PatternFill
+
+
+def source(path, sections):
+    book = Workbook()
+    book.remove(book.active)
+    for name, rows in sections.items():
+        tab = book.create_sheet(name)
+        for row in rows:
+            tab.append(row)
+        if name == "PGQP1":
+            tab["C3"].fill = PatternFill(fill_type="solid", fgColor="FFFF00")
+    book.save(path)
+    book.close()
+    return path
+
+
+def audit_batch(**kwargs):
+    values = [(kind, AuditInput(audit_id=path.stem, file_url=str(path))) for kind, path in kwargs.items()]
+    return GroupContextInput(by_audit_id={item.audit_id: item for _, item in values}, by_doc_type={kind: [item] for kind, item in values})
+
+
+def report(actual=125, cpk=1.33, ppk=1.67, *, nominal="⌀11±0.1"):
+    rows = [
+        ["名义值", 11],
+        ["规格", nominal],
+        ["特性名称", "阀芯外径"],
+        ["DESCRIPTIVE STATISTICS", "VALUES"],
+        ["Number of readings", actual],
+    ]
+    if cpk is not None:
+        rows.append(["Process Capability (Cpk)", cpk])
+    if ppk is not None:
+        rows.append(["Performance index (Ppk)", ppk])
+    return rows
+
+
+@pytest.mark.parametrize(("count", "cpk", "ppk", "statuses"), [(125, 1.33, 1.67, ("PASS", "PASS")), (124, 1.33, None, ("NG", "NG")), (125, 1.32, 1.67, ("NG", "PASS"))])
+def test_count_and_indices_have_inclusive_bounds_and_independent_evidence(tmp_path, count, cpk, ppk, statuses):
+    path = source(tmp_path / "renamed.xlsx", {"能力认证报告 - 阀芯": report(count, cpk, ppk)})
+    outcomes = (minimum_count_and_value(path), explicit_minimum_value(path))
+    assert tuple(o.status for o in outcomes) == statuses
+    assert all(o.evidence.sources for o in outcomes)
+    if ppk is None:
+        assert "没有给出Ppk" in outcomes[1].suggestions
+
+
+@pytest.mark.parametrize(("actual", "remark", "status"), [(1.67, None, "PASS"), (1.2, "上线前复检", "PASS"), (1.2, None, "NG")])
+def test_row_targets_do_not_require_plan_for_passing_row(tmp_path, actual, remark, status):
+    rows = [["Part Number", "Valve-X"], ["特性名称", "结果CPK", "结果PPK", "备注"], ["阀芯外径", 1.33, actual, remark]]
+    path = source(tmp_path / "renamed.xlsx", {"索引": rows})
+    result = row_targets_or_plan(path)
+    assert result.status == status
+    assert any(json.loads(s.locator).get("cell") == "C3" for s in result.evidence.sources)
+
+
+@pytest.mark.parametrize("study", [True, False])
+def test_pooled_directory_and_local_study_are_independent(tmp_path, study):
+    rows = {
+        "目录": [["零件号", "Valve-X"], ["特性名称", "过程", "特性类型"], ["阀芯外径", "√", "定量"]],
+    }
+    if study:
+        rows["研究记录"] = report()
+    path = source(tmp_path / "renamed.xlsx", rows)
+    plan = source(tmp_path / "planning.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯外径", "√", "√", "定量"]]})
+    data = audit_batch(E12=plan)
+    of_mark = directory_marked_records(path, data)
+    of_study = directory_and_record_coverage(path, data)
+    assert of_mark.status == "PASS"
+    assert of_study.status == ("PASS" if study else "NG")
+    assert any(json.loads(s.locator).get("file_version_id") == plan.stem for s in of_mark.evidence.sources)
+
+
+def test_exact_spec_uses_fields_not_derived_endpoints(tmp_path):
+    path = source(tmp_path / "sample.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"]], "能力认证报告": report()})
+    drawing = source(
+        tmp_path / "source.xlsx",
+        {"图纸全部特殊特性": [["零件号", "AB-9"], ["特性名称", "特性类型", "名义值", "上公差", "下公差"], ["阀芯外径", "定量", 10.95, 0.15, -0.05]]},
+    )
+    assert complete_key_agreement(path).status == "NA"
+    result = complete_key_agreement(path, audit_batch(图纸=drawing))
+    assert result.status == "NG"
+    assert "相同上下限" in result.suggestions
+    assert any(json.loads(s.locator).get("file_version_id") == drawing.stem for s in result.evidence.sources)
+
+
+def test_unread_submitted_plan_or_drawing_is_not_a_missing_one(tmp_path):
+    path = source(tmp_path / "renamed.xlsx", {"能力认证报告": report()})
+    absent = directory_marked_records(path)
+    assert absent.status == "NG"
+    assert absent.supply is not None and absent.supply.kind == "missing"
+    known_plan = directory_marked_records(path, GroupContextInput(unavailable_files={"submitted-but-unread": "E12"}))
+    assert known_plan.status == "ERR" and known_plan.supply is None
+    unknown_source = complete_key_agreement(path, GroupContextInput(unavailable_files={"submitted-but-unread": "unknown"}))
+    assert unknown_source.status == "UNABLE" and unknown_source.supply is None
+
+
+def test_native_study_cites_measured_index_not_only_the_directory(tmp_path):
+    location = source(
+        tmp_path / "renamed.xlsx",
+        {"目录": [["零件号", "Valve-X"], ["特性名称", "过程", "特性类型"], ["阀芯外径", "√", "定量"]], "独立页": report()},
+    )
+    plan = source(tmp_path / "plan.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯外径", "√", "√", "定量"]]})
+    result = directory_and_record_coverage(location, audit_batch(E12=plan))
+    assert result.status == "PASS"
+    assert any(json.loads(s.locator).get("sheet") == "独立页" and s.excerpt == "1.67" for s in result.evidence.sources)

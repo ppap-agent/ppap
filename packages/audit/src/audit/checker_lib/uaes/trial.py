@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from pathlib import Path
 
 from documents.original import Original
 from openpyxl.utils.cell import coordinate_to_tuple
@@ -12,11 +11,7 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from audit.checker_lib.source_facts import UnknownFact
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS
-from audit.checker_lib.uaes.visual import read_visual_fields
-from audit.clauses import Verdict, ng, ok, unable
-from audit.contracts import AuditInput, GroupContextInput
 from audit.evidence import cell_locator, read_cell
-from audit.tools.batch import has_unavailable_counterpart, original_name, related_files, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormText, located_text
 
@@ -30,7 +25,6 @@ SELECTED = "☑✓√✔■"
 UNSELECTED = "□☐"
 TRADITIONAL = str.maketrans({"結": "结", "書": "书", "論": "论", "檢": "检", "驗": "验", "裝": "装", "過": "过", "記": "记", "錄": "录", "轉": "转"})
 _ORDINAL = re.compile(r"^\(?\d+[.、)]")
-_OPTION_ROW = re.compile(rf"(?:通过|未通过|合格|不合格|[{SELECTED}{UNSELECTED}/、,;()])+")
 
 
 def _marks(text: str, positive: str, negative: str) -> tuple[bool, bool]:
@@ -62,7 +56,7 @@ def folded(text: str) -> str:
 _WIDTH = str.maketrans({c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)})
 
 
-_PSW_NUMBER = ("客户零件号", "CustPartNumber", "Cust.PartNumber", "Customer Part Number")
+COUNTERPART_LABELS = ("客户零件号", "CustPartNumber", "Cust.PartNumber", "Customer Part Number")
 
 
 def part_key(value: str) -> str:
@@ -120,50 +114,27 @@ def part_numbers(doc: Original, aliases: tuple[str, ...], reads: OriginalReads) 
     return values
 
 
-def compare_part(doc: Original, batch: GroupContextInput, reads: OriginalReads) -> Verdict:
-    psws = related_files(batch, doc.file_version_id, PSW, customer="UAES")
-    unavailable = has_unavailable_counterpart(batch, PSW, customer="UAES")
-    if not psws and unavailable:
-        return unable("同批件号基准已提交但无法读取，尚不能完成比对。", None)
-    if not psws:
-        return unable("没有读到可比对的送审件号基准或同批 PSW 客户零件号", None)
-    try:
-        own = part_numbers(doc, PART_LABELS, reads)
-        basis = set()
-        for item in psws:
-            stated = part_numbers(Original(version_of(item), Path(item.file_url)), _PSW_NUMBER, reads)
-            if not stated:
-                raise UnknownFact(f"未能从《{original_name(item)}》读取客户零件号")
-            basis.update(stated)
-    except UnknownFact as exc:
-        return unable(str(exc), None)
-    except Exception:
-        return Verdict("ERR", "无法读取件号比对所需的原件。", None)
-    a, b = {part_key(v) for v in own}, {part_key(v) for v in basis}
-    detail = f"试装单件号“{'、'.join(sorted(own)) or '未读到'}”；同批PSW客户零件号“{'、'.join(sorted(basis))}”（{'、'.join(map(original_name, psws))}）"
-    if len(a) != 1 or len(b) != 1:
-        return unable(detail + "；尚不能确定唯一的对比对象", None)
-    if a != b:
-        return ng(detail + "；比对源错配", None)
-    if unavailable:
-        return unable(detail + "；还有已提交但无法读取的件号基准，尚不能确定唯一的对比对象", None)
-    return ok(detail + "；仅归一全半角、空格和连字符后逐字相同", None)
-
-
-def _role(label: str) -> str | None:
+def _role(label: str, roles: tuple[str, ...]) -> str | None:
     # The supplier's signature must not stand in for a customer engineer.
     word = re.split("[:：]", label)[0]
     word = re.sub(r"^uaes", "", folded(word))
-    for name in FUNCTIONS:
+    for name in roles:
         if re.fullmatch(name + r"(?:工程师(?:签字|签名|确认|会签)?|签字|签名|确认|会签)", word):
             return name
     return None
 
 
-class TrialForm:
+class FormMarks:
     """Facts found in the labelled areas. Keep concurrent and repeated choices distinguishable."""
 
-    def __init__(self, text: FormText, reads: OriginalReads):
+    def __init__(
+        self, text: FormText, reads: OriginalReads, *, sections: tuple[str, ...], states: tuple[str, ...], state_section: str, choices: tuple[tuple[str, str, str], ...], roles: tuple[str, ...]
+    ):
+        self.sections, self.states, self.state_section = sections, states, state_section
+        self.choices = {label: (positive, negative) for label, positive, negative in choices}
+        self.role_names = roles
+        terms = "|".join(re.escape(word) for pair in self.choices.values() for word in pair)
+        self.option_row = re.compile(rf"(?:{terms}|[{SELECTED}{UNSELECTED}/、,;()])+")
         self.text = text
         self.reads = reads
         self.areas: set[str] = set()
@@ -183,7 +154,7 @@ class TrialForm:
                 value_key = folded(value)
                 field = _ORDINAL.sub("", compact(value.translate(TRADITIONAL)))
                 heading = field.split(":", 1)[0]
-                label = next((name for name in AREAS if heading == name or heading.startswith(name) and _OPTION_ROW.fullmatch(heading[len(name) :])), None)
+                label = next((name for name in self.sections if heading == name or heading.startswith(name) and self.option_row.fullmatch(heading[len(name) :])), None)
                 if label:
                     if choice:
                         self._record_choice(choice, option_parts)
@@ -191,13 +162,13 @@ class TrialForm:
                     area = label
                     self.areas.add(label)
                     self.reads.record(loc, value)
-                    choice = label if label != "流转记录" else None
+                    choice = label if label in self.choices else None
                     option_parts = []
                 if choice:
                     option_parts.append(field[len(label) :].lstrip(":") if label else value)
                     self.reads.record(loc, value)
-                elif area == "流转记录":
-                    for state in FLOW:
+                elif area == self.state_section:
+                    for state in self.states:
                         if state in value_key:
                             self.flow.add(state)
                             self.reads.record(loc, value)
@@ -206,7 +177,7 @@ class TrialForm:
                     side = "supplier"
                 elif value_key in {"uaes", "uaes侧", "uaes签字", "uaes会签", "客户签字"}:
                     side = "customer"
-                role = _role(value)
+                role = _role(value, self.role_names)
                 if role and (side != "supplier" or value_key.startswith("uaes")):
                     self.roles.add(role)
                     self.reads.record(loc, value)
@@ -222,57 +193,9 @@ class TrialForm:
                 next_choice = None
 
     def _record_choice(self, label: str, parts: list[str]) -> bool:
-        _, positive, negative = next(choice for choice in CHOICES if choice[0] == label)
+        positive, negative = self.choices[label]
         value = compact("".join(parts).translate(TRADITIONAL))
-        if not value or not _OPTION_ROW.fullmatch(value):
+        if not value or not self.option_row.fullmatch(value):
             return False
         self.picks[label].add(_marks(value, positive, negative))
         return True
-
-    def missing(self, description: str) -> Verdict:
-        self.text.cite_scope(self.reads.record)
-        if self.text.unread:
-            return unable("原件仍有未读内容，尚未核实" + description, None)
-        return ng("原件中没有" + description, None)
-
-    def required_words(self, names: tuple[str, ...], found: set[str], description: str) -> Verdict:
-        missing = [name for name in names if name not in found]
-        if missing:
-            return self.missing(description + "中的" + "、".join(f"“{name}”" for name in missing))
-        return ok(description + "有" + "、".join(f"“{name}”" for name in names), None)
-
-    def choice(self, label: str, positive: str, negative: str) -> Verdict:
-        marks = self.picks.get(label, set())
-        if not marks:
-            return self.missing(f"“{label}”的勾选")
-        if len(marks) != 1 or (True, True) in marks:
-            return unable(f"“{label}”的勾选不唯一，需人工复核", None)
-        if (False, True) in marks:
-            return ng(f"{label}勾选的是“{negative}”", None)
-        if (True, False) in marks:
-            return ok(f"{label}勾选“{positive}”", None)
-        return self.missing(f"“{label}”的勾选")
-
-    def signatures(self, item: AuditInput) -> Verdict:
-        present = [name for name in FUNCTIONS if name in self.roles]
-        if not present:
-            return self.missing("UAES工艺、质量、项目工程师签字栏")
-        if len(present) < 2 and not self.text.unread:
-            return self.missing("至少两个UAES责任职能签字栏")
-        fields = {name: f"UAES侧“{name}”职能栏有手写签名或电子签章；打印体姓名、空白、只写“/”或“N/A”为false；供应商方签字不算。" for name in present}
-        marks, error = read_visual_fields(item, fields, native=False)
-        self.reads.include(marks.sources)
-        if error:
-            return error
-        if not marks.sources:
-            return unable("尚无可定位的UAES签署依据", None)
-        unsigned = [name for name in present if marks.state(name) == "absent"]
-        uncertain = [name for name in present if marks.state(name) not in {"absent", "present"}]
-        if unsigned:
-            reason = "UAES侧" + "、".join(unsigned) + "栏未签，请补签"
-            if uncertain:
-                reason += "；尚未核实" + "、".join(uncertain) + "栏的签署"
-            return ng(reason, None)
-        if uncertain or len(present) < 2 or len(present) < 3 and self.text.unread:
-            return unable("尚未核实UAES侧全部适用的签字栏及其签署", None)
-        return ok("UAES侧" + "、".join(present) + "栏均已签署", None)

@@ -39,11 +39,10 @@ def test_unsupported_carrier_is_unable():
     assert audit.evaluate(next(iter(suite.entrypoints))).status == "UNABLE"
 
 
-def test_u12_l11_n03_leaves_execute_every_source_clause(tmp_path):
+def test_li_and_nio_factory_leaves_execute_every_source_clause(tmp_path):
     from openpyxl import Workbook
 
     for key, rows, title in [
-        ("UAES:U12", [["特殊特性清单"], ["编号", "特性名称", "特性类别"], ["1", "扭矩", "重要特性"]], "特殊特性清单"),
         ("理想:L11", [["过程流程图"], ["工序号", "工序名称", "特殊特性分类"], ["10", "装配", "NA"]], "过程流程图"),
         ("蔚来:N03", [["控制计划", "☑生产"], ["工序名称/操作描述", "特殊特性分类", "产品", "过程"], ["装配", "NA", "扭矩", "装配力"]], "控制计划"),
     ]:
@@ -63,8 +62,6 @@ def test_u12_l11_n03_leaves_execute_every_source_clause(tmp_path):
                 item = checker.evaluate(clause)
                 assert item.clause_id == clause
                 assert item.status in {"PASS", "NG", "UNABLE", "ERR", "NA"}
-                # The uaes implementation locates evidence for every PASS; li/nio report as their baseline did.
-                assert item.status != "PASS" or item.evidence is not None or suite.customer != "UAES"
         finally:
             checker.close()
 

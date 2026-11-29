@@ -42,11 +42,5 @@
       "severity": "A"
     }
   ],
-  "directory_coverage": "complete",
-  "checker_binding": {
-    "PFD:1": "checker:create_audit",
-    "PFD:2": "checker:create_audit",
-    "PFD:3": "checker:create_audit",
-    "PFD:4": "checker:create_audit"
-  }
+  "directory_coverage": "complete"
 }

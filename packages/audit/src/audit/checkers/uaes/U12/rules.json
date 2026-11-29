@@ -34,10 +34,5 @@
       "severity": "A"
     }
   ],
-  "directory_coverage": "complete",
-  "checker_binding": {
-    "SCL:1": "checker:create_audit",
-    "SCL:2": "checker:create_audit",
-    "SCL:3": "checker:create_audit"
-  }
+  "directory_coverage": "complete"
 }

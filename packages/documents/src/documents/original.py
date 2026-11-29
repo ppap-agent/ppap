@@ -24,6 +24,11 @@ class Original:
     path: Path
 
     @cached_property
+    def read_cache(self) -> dict[tuple, bytes]:
+        """Bounded reader observations scoped to this frozen original, never conclusions or clause witnesses."""
+        return {}
+
+    @cached_property
     def content(self) -> bytes:
         return self.path.read_bytes()
 

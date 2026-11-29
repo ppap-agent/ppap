@@ -4,7 +4,7 @@ import json
 
 import fitz
 import pytest
-from audit.checkers.uaes.U14.checker import order_signatures
+from audit.checkers.uaes.U14.checker import clause_1
 from openpyxl import Workbook
 
 
@@ -33,7 +33,7 @@ def test_office_order_checks_each_responsible_party(tmp_path, monkeypatch, facts
         return {"supplier": True, "customer": True, "blank": False, "unreadable_imprint": False, "controlled": True, "contract": False, **facts}
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
-    result = order_signatures(path)
+    result = clause_1(path)
     assert (result.clause_id, result.status, result.checks_performed) == ("ORD:1", status, 1)
     assert reason in result.suggestions
     assert json.loads(result.evidence.sources[0].locator)["file_version_id"] == path.name
@@ -69,7 +69,7 @@ def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path,
         return {"visible": not (clipped and "需方" in prompt)}
 
     monkeypatch.setattr("audit.checker_lib.uaes.order_spec.transcribe", transcribe)
-    result = order_signatures(path)
+    result = clause_1(path)
     assert result.status == status
     locators = [json.loads(source.locator) for source in result.evidence.sources]
     confirmed = {source["fact"] for source in locators if source["kind"] == "pdf_region"}

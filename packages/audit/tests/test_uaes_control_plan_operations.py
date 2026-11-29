@@ -1,5 +1,8 @@
 """Control plan rows belong to the operation the drawn name column puts them under."""
 
+import json
+
+import pytest
 from audit.checker_lib.uaes.control_plan import operation_owners
 from audit.engine.rule_engine import RuleContext, Table
 from audit.engine.rule_engine.contracts import RuleResourceModel, SheetModel, index_rule_resource
@@ -46,3 +49,78 @@ def test_rows_between_two_names_with_no_line_between_them_stay_open():
 def test_repeated_page_headings_are_not_names():
     sheet = _sheet(["清洗", "工序名称", None], lines=(2,))
     assert operation_owners(sheet, 1, range(2, 5), {3}) == {2: ("清洗",), 3: ("清洗",), 4: ("清洗",)}
+
+
+def test_resource_alternatives_apply_to_the_whole_sheet_not_one_row_at_a_time(tmp_path):
+    from audit.checkers.uaes.U08.checker import clause_1
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "控制计划"
+    for row in (("工序名称/操作描述", "设备/工装", "生产设备", "评价/测量技术"), ("喷涂", "喷头", "", "外观"), ("磁检", "", "线圈", "磁粉")):
+        sheet.append(row)
+    source = tmp_path / "供应方改版.xlsx"
+    book.save(source)
+    result = clause_1(source)
+    assert result.status == "NG", result.suggestions
+    assert "方式1" in result.suggestions and "方式2" in result.suggestions
+
+    sheet["B3"] = "线圈"
+    book.save(source)
+    assert clause_1(source).status == "PASS"
+
+
+def test_match_keys_share_one_record_not_an_independent_union_of_cells():
+    from audit.tools.relations import matching_rows
+
+    # Neither the key names nor their written values are tied to a UAES form.
+    rows = [{"name": ["A", "B"], "limit": ["10"]}, {"name": ["C"], "limit": ["20"]}]
+    assert not matching_rows(rows, ("A", lambda r: r["name"]), ("20", lambda r: r["limit"]))
+    assert matching_rows(rows, ("B", lambda r: r["name"]), ("10", lambda r: r["limit"])) == [rows[0]]
+
+
+def test_recognised_but_unreadable_by_this_reader_keeps_its_priority(tmp_path):
+    from audit.checkers.uaes.U08.checker import clause_1, clause_13
+    from docx import Document
+
+    source = tmp_path / "提交的控制计划.docx"
+    Document().save(source)
+    for check in (clause_1, clause_13):
+        result = check(source)
+        assert (result.status, result.priority, result.checks_performed, result.evidence) == ("UNABLE", "P1", None, None)
+
+
+@pytest.mark.parametrize(
+    ("size", "interval", "status"),
+    [
+        ("3件", "每2小时", "PASS"),
+        ("全检", "", "PASS"),
+        ("2件", "每1小时", "NG"),
+        ("2件/腔", "每班", "UNABLE"),
+        ("2件/腔", "每4小时", "NG"),
+        ("6件", "每班", "UNABLE"),
+    ],
+)
+def test_sampling_compares_minimum_quantity_and_maximum_interval_between_originals(tmp_path, size, interval, status):
+    from audit.checkers.uaes.U08.checker import clause_13
+    from audit.contracts import AuditInput, GroupContextInput
+
+    def submitted(filename, title, rows):
+        path = tmp_path / filename
+        book = Workbook()
+        book.active.title = title
+        for row in rows:
+            book.active.append(row)
+        book.save(path)
+        book.close()
+        return path
+
+    part = ("零件号", "TX-81")
+    cp = submitted("control.xlsx", "控制计划", [part, ("工序名称/操作描述", "评价/测量技术", "产品特性", "规格/描述", "样本容量", "频率"), ("拉伸", "量规", "步距", "12±0.2", size, interval)])
+    pg = submitted("purchase.xlsx", "PGQP1", [part, ("Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备", "其他"), ("步距", "12±0.2", "量规", "3件 每2小时")])
+    peer = AuditInput(audit_id="other", file_url=str(pg))
+    item = clause_13(cp, GroupContextInput(by_doc_type={"E12": [peer]}, by_audit_id={"other": peer}))
+    assert item.status == status, item.suggestions
+    locations = {(doc["file_version_id"], doc["cell"]) for ref in item.evidence.sources if (doc := json.loads(ref.locator)).get("kind") == "xlsx_cell"}
+    assert {("other", "D3"), (cp.name, "E3")} <= locations

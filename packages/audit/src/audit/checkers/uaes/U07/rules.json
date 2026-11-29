@@ -54,12 +54,5 @@
   "related_suite_keys": [
     "UAES:U12",
     "UAES:U16"
-  ],
-  "checker_binding": {
-    "PFMEA:1": "checker:create_audit",
-    "PFMEA:2": "checker:create_audit",
-    "PFMEA:3": "checker:create_audit",
-    "PFMEA:4": "checker:create_audit",
-    "PFMEA:5": "checker:create_audit"
-  }
+  ]
 }

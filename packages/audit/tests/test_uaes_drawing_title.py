@@ -1,28 +1,37 @@
-"""A PDF drawing whose title block is lettered with strokes is identified from its transcribed drawing number."""
+"""An image transcription writes only its own title-block fields and original page region."""
+
+import json
 
 import fitz
 import pytest
-from audit.checker_lib.uaes.control_plan import UaesControlPlan
-from audit.contracts import AuditInput, RuleInput
-from audit.presets import preset_rule_body
+from audit.checker_lib.uaes.control_plan import PlanFacts, read_plan
+from audit.contracts import AuditInput, GroupContextInput
+from documents.original import Original
+from openpyxl import Workbook
 
 
-@pytest.mark.parametrize("number", ["F 01R 10Y 776", None])
-def test_the_drawing_number_comes_from_the_title_block_image(tmp_path, monkeypatch, number):
+@pytest.mark.parametrize("part", ["F 01R 10Y 776", None])
+def test_the_material_number_is_transcribed_only_from_its_own_field(tmp_path, monkeypatch, part):
     path = tmp_path / "drawing.pdf"
     with fitz.open() as document:
         document.new_page().insert_text((40, 40), "GENERAL TOLERANCES")
         document.save(path)
-    asked = []
+    cp = tmp_path / "plan.xlsx"
+    Workbook().save(cp)
+    batch = GroupContextInput(by_audit_id={"plan": AuditInput(audit_id="plan", file_url=str(cp))})
+    item = AuditInput(audit_id="drawing", file_url=str(path))
+    seen = []
 
     def transcribe(self, image, prompt, schema, subject):
-        asked.append(subject)
-        return {"drawing_number": number, "designation": "机加工壳体", "version": "01"}
+        seen.append(subject)
+        return {"part": part, "name": "机加工壳体", "version": "01"}
 
-    monkeypatch.setattr(UaesControlPlan, "transcribe", transcribe)
-    agent = UaesControlPlan(AuditInput(audit_id="plan", file_url=str(path)), RuleInput.of(preset_rule_body("UAES", "U08"), rule_id="u08"))
-    drawing = AuditInput(audit_id="drawing", file_url=str(path))
-    for _ in range(2):
-        found = agent.drawing_title(drawing).get("drawing_number")
-        assert found == number
-    assert len(asked) == 1
+    monkeypatch.setattr(PlanFacts, "transcribe", transcribe)
+    with read_plan(Original("plan", cp), batch) as (read, _):
+        facts = read._drawing_pdf(item)
+        assert facts["part"] == ({part} if part else set())
+        assert facts["name"] == {"机加工壳体"}
+        (evidence,) = read.facts.reads.sources
+        where = json.loads(evidence.locator)
+        assert where["file_version_id"] == "drawing" and where["page"] == 1 and where["kind"] == "pdf_region"
+    assert len(seen) == 1

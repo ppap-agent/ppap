@@ -4,7 +4,7 @@ import json
 
 import fitz
 import pytest
-from audit.checkers.uaes.U09.checker import packaging_plan
+from audit.checkers.uaes.U09.checker import required_content_and_marks
 from docx import Document
 from openpyxl import Workbook
 
@@ -40,7 +40,7 @@ def form(request, tmp_path):
 
 
 def test_missing_content_and_missing_signoff_are_both_reported(form):
-    result = packaging_plan(form(["包装方案"]))
+    result = required_content_and_marks(form(["包装方案"]))
     assert result.status == "NG"
     assert "“包装材料清单”实质内容" in result.suggestions and "没有供应商编制、审核、批准签署栏" in result.suggestions
     assert result.checks_performed >= 2
@@ -69,7 +69,7 @@ def test_independent_findings_and_unverified_marks(form, monkeypatch, body, mark
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
     monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", observe)
-    result = packaging_plan(path)
+    result = required_content_and_marks(path)
     assert result.status == status
     assert all(text in result.suggestions for text in phrases)
     assert result.checks_performed == len(result.evidence.sources)
@@ -86,7 +86,7 @@ def test_customer_approval_field_cannot_supply_the_supplier_approval(form, monke
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", without_source)
     monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", without_source)
-    result = packaging_plan(path)
+    result = required_content_and_marks(path)
     assert result.status == "NG" and "没有“批准”签署栏" in result.suggestions
 
 
@@ -98,7 +98,7 @@ def test_content_citations_cannot_prove_an_unlocated_signature_read(form, monkey
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", without_source)
     monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", without_source)
-    result = packaging_plan(path)
+    result = required_content_and_marks(path)
     assert result.status == "UNABLE" and "缺少可定位的原件依据" in result.suggestions
 
 
@@ -112,7 +112,7 @@ def test_confirmed_missing_content_survives_a_technical_signature_failure(form, 
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", fail)
     monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", fail)
-    result = packaging_plan(path)
+    result = required_content_and_marks(path)
     assert result.status == "NG"
     assert "“包装材料清单”实质内容" in result.suggestions and "签字和印章未能读取" in result.suggestions
     assert "没有手写签字" not in result.suggestions
@@ -130,7 +130,7 @@ def test_image_only_pdf_does_not_establish_absence(tmp_path):
         page = pdf.new_page()
         page.insert_image(page.rect, stream=stream.getvalue())
         pdf.save(path)
-    result = packaging_plan(path)
+    result = required_content_and_marks(path)
     assert result.status == "UNABLE"
     assert "尚未核实供应商" in result.suggestions and "原件中没有" not in result.suggestions
     assert any(json.loads(source.locator).get("page") == 1 for source in result.evidence.sources)

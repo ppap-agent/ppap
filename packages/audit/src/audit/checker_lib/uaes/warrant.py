@@ -1,48 +1,36 @@
-"""UAES U17 clause checks."""
+"""Read a warrant as sections, located values, choices, and original marks. No customer verdicts."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 import struct
 import unicodedata
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import fitz
+from documents.original import Original
 
-from audit.checker_lib.excel_agent import rule
-from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.reader import Reader
-from audit.checker_lib.uaes.resources import combine
-from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, cell_text, filled_cells, sheet_extent
-from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet
+from audit.checker_lib.uaes.evidence import OriginalReads, Place
+from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED, combine
+from audit.checker_lib.uaes.tables import cell_text, filled_cells, open_tables, sheet_extent
+from audit.checker_lib.uaes.visual import transcribe_field
+from audit.clauses import Finish, Verdict
+from audit.contracts import AuditInput, GroupContextInput
+from audit.engine.rule_engine import Decision, GuardStop, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.tools.batch import original_name, version_of
-from audit.tools.compare import compact
+from audit.tools.compare import any_of, compact
 
-_OTHER = ("other", "其它", "其他")
-
-
-# PSW:1: the exemption names these spellings as no value in 其他工程更改; elsewhere they leave a field unfilled.
-_NO_VALUE = {compact(word) for word in ("N/A", "/", "-")}
-
-
-# PSW:1: an explanation that only says nothing or points nowhere.
-_NO_POINTER = {compact(word) for word in ("无", "见附件", "详见附页", "见附页", "详见附件")}
-
-
-_REJECTED = ("不合格", "不满足", "ng")
-
-
-_PSW_LEVEL = re.compile(r"(?:等级|level)\s*([1-5一二三四五])", re.I)
-
-
-_CN_DIGITS = {"一": "1", "二": "2", "三": "3", "四": "4", "五": "5"}
+OTHER = ("other", "其它", "其他")
 
 
 _TEXT = {"type": ["string", "null"]}
@@ -527,64 +515,6 @@ class _XlsWarrant:
         return [(row, column, self.text(row, column)) for row in range(first, last) for column in range(1, self.sheet.ncols + 1) if self.text(row, column)]
 
 
-class _Reading:
-    """One clause's decision over the facts: definite violations, and what could not be read."""
-
-    def __init__(self, agent: UaesWarrant):
-        self.agent, self.facts = agent, agent.transcription()
-        self.failed: list[str] = []
-        self.unknown: list[str] = []
-
-    def present(self, name: str, label: str) -> bool:
-        present = (self.facts.get(name) or {}).get("present")
-        if present is False:
-            self.failed.append(f"缺少{label}字段")
-        elif present is None:
-            self.unknown.append(label)
-        return present is True
-
-    def field(self, name: str, label: str, *, empty: set[str] | None = None) -> str | None:
-        """A filled field's value; a blank one, or one written only as a word of `empty`, is a failure."""
-        if not self.present(name, label):
-            return None
-        value = self.facts[name].get("value")
-        if value is None:
-            self.unknown.append(label)
-            return None
-        self.agent.note(name, value or "空白")
-        if not value.strip() or value.strip() in HOLLOW:
-            self.failed.append(f"{label}为空")
-            return None
-        if empty and compact(value) in empty:
-            self.failed.append(f"{label}填“{value.strip()}”，未填写内容")
-            return None
-        return value
-
-    def choice(self, name: str, label: str) -> list[dict[str, Any]] | None:
-        if not self.present(name, label):
-            return None
-        options = self.facts[name].get("options") or []
-        if not options or any(option.get("checked") is None for option in options):
-            self.unknown.append(f"{label}的勾选")
-            return None
-        checked = [option for option in options if option["checked"] is True]
-        self.agent.note(name, "、".join(str(option.get("label") or "") for option in checked) or "未勾选")
-        return checked
-
-    def one_of(self, name: str, label: str) -> list[dict[str, Any]] | None:
-        checked = self.choice(name, label)
-        if checked is not None and len(checked) != 1:
-            self.failed.append(f"{label}{'未勾选' if not checked else '勾选了多项'}")
-        return checked
-
-    def decided(self, passed: str) -> tuple[str, str]:
-        if self.failed:
-            return "NG", "零件提交保证书" + "；".join(self.failed) + "。"
-        if self.unknown:
-            raise unable(f"未能从零件提交保证书原件辨识{'、'.join(self.unknown)}，需人工复核。")
-        return "PASS", passed
-
-
 # The same-round control plan header (PSW:7): labels and the row that closes the header.
 CP_PART_NUMBER = ("零件号", "零件编号", "partnumber", "partno")
 
@@ -601,31 +531,13 @@ CP_HEADING = ("工序名称", "产品特性", "过程特性", "processname", "ch
 CP_LABEL_WORDS = ("更改等级", "联系人", "电话", "小组", "批准", "日期", "编号", "名称", "零件号", "版本", "编制", "date", "number", "name")
 
 
-_CP_KIND = "控制计划"
-
-
-_APPROVAL_KINDS = ("E11", "顾客工程批准")
-
-
-# A signing date, year first (2023-06-23, 2023年6月23日, 20230623) or day first (23.6.2023, 23/06/2023).
-SIGNED_DATE = re.compile(r"\d{4}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}|\d{8}|(?<!\d)\d{1,2}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{4}")
-
-
-_APPROVAL_NAMES = ("顾客工程批准", "工程批准", "偏差", "OTS", "认可")
-
-
-def _identity(value: Any) -> str:
-    """A part number as compared: width-folded, spaces removed, case-folded."""
-    return "".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split()).casefold()
-
-
 class _ScanFacts:
     """The facts of a scanned warrant, transcribed one region of the form at a time when a clause first reads it.
 
     Each region is one request (see PARTS) and is asked once: a failed request is kept and raised again, so only the
     clauses that read that region stop, and the others are still decided from the regions that were read."""
 
-    def __init__(self, agent: UaesWarrant, image: bytes, page_size: tuple[float, float]):
+    def __init__(self, agent: WarrantFacts, image: bytes, page_size: tuple[float, float]):
         self.agent, self.image, self.page_size = agent, image, page_size
         self.parts: dict[int, Any] = {}
 
@@ -847,7 +759,7 @@ class DocumentPage(_ScanFacts):
 class WarrantDocument(_ScanFacts):
     """Combine only explicitly scoped pages. Two independent PSWs must never make one passing warrant."""
 
-    def __init__(self, agent: UaesWarrant, path: Path):
+    def __init__(self, agent: WarrantFacts, path: Path):
         self.agent = agent
         self.selected: dict[str, DocumentPage] = {}
         with fitz.open(path) as doc:
@@ -995,28 +907,34 @@ EMBEDDED_READ = (
 _EMBEDDED_CORRECTION = "仅输出 JSON 对象，包含 seal、seal_text、handwriting、detail 四个字段；seal 和 handwriting 只能是 true、false 或 null。不加解释或代码块。"
 
 
-def submission_detail(text: str) -> bool:
-    """Positive witnesses only, not an exhaustive definition of substantive Chinese or English prose."""
-    if re.search(r"(?:[.][a-z]{2,6}\b|附件名|文件名|示例|上批|仅供参考|其他零件|上次提交|example)", text, re.I) or re.match(r"\s*(?:[=]|(?:详见|参见|见|see\b|refer to\b|附件|附页|附表))", text, re.I):
-        return False
-    return bool(
-        re.search(r"(?:生产节拍|节拍|cycle time)\s*[:=：]?\s*\d+(?:[.]\d+)?\s*(?:秒|分|s\b|min\b)", text, re.I)
-        or re.search(r"(?:[一二三四五六七八九十两\d]+模[一二三四五六七八九十两\d]+穴|(?:模腔数|工位数|cavities|stations)\s*[:=：]?\s*[1-9]\d*(?![\d.]))", text, re.I)
-        or re.search(r"(?:基准版本|试装批次)\s*[:=：]\s*[A-Za-z0-9-]*\d[A-Za-z0-9-]*", text)
-        or re.search(r"检具(?:状态)?\s*[:=：]?\s*已(?:检定|校准|停用|更换)", text)
-    )
+@dataclass(frozen=True)
+class ReferenceIssue:
+    state: Literal["missing", "unknown"]
+    reason: str
 
 
-class UaesWarrant(Reader):
-    """The reader and clause checks of this document type."""
+@dataclass(frozen=True)
+class LocatedText:
+    text: str
+    location: str
+    locator: dict
+    version: str
 
-    DOCUMENT = ((), (), ())
 
-    EXTRA_RESOURCE = combine(DOCUMENT)
+class WarrantFacts:
+    """One evaluation's evidence; physical model responses alone may be reused across this original's clauses."""
 
-    SUPPORTED_EXTENSIONS = frozenset({".xlsx", ".xls", ".xlsm", ".docx", ".pdf"})
+    def __init__(self, original: Original, batch: GroupContextInput):
+        self.original = original
+        self.result_lines: list[str] = []
+        self.audit_file = batch.by_audit_id[original.file_version_id]
+        self.batch = batch
+        self.reads = OriginalReads(original)
+        self.witness = self.reads.record
 
-    TABLES = False
+    @property
+    def has_transcribed_roles(self) -> bool:
+        return isinstance(self.transcription(), _ScanFacts)
 
     def transcription(self) -> Any:
         if "_transcription" not in self.__dict__:
@@ -1096,7 +1014,7 @@ class UaesWarrant(Reader):
                 facts[name]["options"].append({"label": label, "checked": box.checked, "cell": at})
             if boxes:
                 place(name, cell, (end - 1, max(box.anchor[3] for box in boxes)))
-        other = next((option for option in facts[REASON[0]]["options"] if any(word in compact(option["label"]) for word in _OTHER)), None)
+        other = next((option for option in facts[REASON[0]]["options"] if any(word in compact(option["label"]) for word in OTHER)), None)
         facts[REASON_OTHER[0]] = {"present": None if other is None else True, "value": None}
         if other is not None:
             facts[REASON_OTHER[0]]["value"], at = sheet.right(*other["cell"])
@@ -1145,11 +1063,7 @@ class UaesWarrant(Reader):
         else:
             facts[MEETS[0]] = {"present": None if meets else False, "options": []}
         # Words written in the area besides the printed labels: a result written as NG / 不合格.
-        self._results_text = [text for _row, _column, text in sheet.row_texts(first, last)]
-
-    @staticmethod
-    def _any(values: list[bool | None]) -> bool | None:
-        return True if True in values else (False if all(value is False for value in values) else None)
+        self.result_lines = [text for _row, _column, text in sheet.row_texts(first, last)]
 
     def _scan_signature(self, scan: _ScanFacts, field: dict[str, Any]) -> dict[str, Any]:
         from PIL import Image
@@ -1175,202 +1089,6 @@ class UaesWarrant(Reader):
     def _range(self, shape: _Shape, sheet_name: str | None = None) -> dict[str, Any]:
         top, left, bottom, right = shape.anchor
         return {"kind": "xlsx_range", "sheet": sheet_name or self._sheet.sheet.name, "start": _cell_name(top, left), "end": _cell_name(bottom, right)}
-
-    def first_submission(self) -> bool:
-        """Whether the reason checked is 首次提交 (Initial submission)."""
-        options = (self.transcription().get(REASON[0]) or {}).get("options") or []
-        return any(option.get("checked") is True and any(word in compact(option.get("label")) for word in ("首次提交", "initialsubmission")) for option in options)
-
-    @rule("供方和买方资料材料申报及IMDS")
-    def rule_2(self, ctx: RuleContext):
-        reading = _Reading(self)
-        if reading.present(*SUPPLIER_AREA):
-            reading.field(*SUPPLIER_NAME)
-        if reading.present(*CUSTOMER_AREA):
-            for name, label in CUSTOMER.items():
-                reading.field(name, label)
-        reading.one_of(*SUBSTANCES)
-        reading.field(*IMDS)
-        return reading.decided("供方公司名称、买方三项资料、材料信息恰好勾选一项与IMDS均已填写。")
-
-    @rule("提交原因选择与其它说明")
-    def rule_4(self, ctx: RuleContext):
-        reading = _Reading(self)
-        name, label = REASON
-        if (reading.facts.get(name) or {}).get("present") is False:
-            self.note(name, "未见供方代表签字栏")
-            return "NG", "零件提交保证书缺少“提交原因”字段。"
-        checked = reading.choice(name, label)
-        if checked is not None:
-            if not checked:
-                return "NG", "零件提交保证书“提交原因”没有勾选任何选项。"
-            if any(word in compact(option.get("label")) for option in checked for word in _OTHER):
-                reading.field(*REASON_OTHER)
-        other = any(word in compact(option.get("label")) for option in checked or [] for word in _OTHER)
-        return reading.decided("提交原因已勾选（" + "、".join(str(option.get("label") or "").strip() for option in checked or []) + "）" + ("，“其它”的说明已填写。" if other else "。"))
-
-    @rule("提交等级同义合并后唯一勾选")
-    def rule_5(self, ctx: RuleContext):
-        reading = _Reading(self)
-        name, label = LEVEL
-        if (reading.facts.get(name) or {}).get("present") is False:
-            self.note(name, "未见供方代表签字栏")
-            return "NG", "零件提交保证书缺少“要求提交的等级”字段。"
-        checked = reading.choice(name, label)
-        if checked is None:
-            return reading.decided("")
-        if not checked:
-            return "NG", "零件提交保证书“要求提交的等级”没有勾选任何等级。"
-        # Synonyms count once: 等级3, Level 3 and 等级三 are one level.
-        levels = set()
-        for option in checked:
-            text = unicodedata.normalize("NFKC", str(option.get("label") or ""))
-            match = _PSW_LEVEL.search(text)
-            levels.add(_CN_DIGITS.get(match.group(1), match.group(1)) if match else compact(text))
-        if len(levels) != 1:
-            return "NG", "零件提交保证书“要求提交的等级”同义合并后仍勾选了多项：" + "、".join(str(option.get("label") or "")[:20] for option in checked) + "。"
-        return "PASS", f"要求提交的等级恰好勾选一项：{str(checked[0].get('label') or '')[:40]}。"
-
-    def approvals(self) -> list[Any]:
-        """Same-round customer engineering approvals or deviation permits."""
-        return list({item.audit_id: item for item in [*self.batch_files(*_APPROVAL_KINDS), *self.named_files(_APPROVAL_NAMES)]}.values())
-
-    @rule("提交结果四项结论与偏差依据")
-    def rule_6(self, ctx: RuleContext):
-        facts = self.transcription()
-        area = facts.get(RESULTS_AREA[0]) or {}
-        if area.get("present") is False:
-            return "NG", "零件提交保证书没有“提交结果”区。"
-        if area.get("present") is None:
-            raise unable("未能从零件提交保证书原件辨识“提交结果”区，需人工复核。")
-        missing, unknown, rejected = [], [], []
-        for name, label in RESULTS.items():
-            result = facts.get(name) or {}
-            value = str(result.get("value") or "").strip()
-            if result.get("present") is False:
-                missing.append(f"{label}（未设该项）")
-            elif value and any(word in compact(value) for word in _REJECTED):
-                rejected.append(f"{label}“{value}”")
-                self.note(name, value)
-            elif result.get("checked") is True or (value and compact(value) not in PLACEHOLDERS):
-                self.note(name, value or "已勾选")
-            elif result.get("checked") is False:
-                self.note(name, "未勾选")
-                missing.append(f"{label}未勾选、无明确取值")
-            else:
-                unknown.append(label)
-        rejected += [f"提交结果区写有“{text}”" for text in getattr(self, "_results_text", []) if compact(text) in {"ng", "不合格", "不满足"}]
-        meets = facts.get(MEETS[0]) or {}
-        verdict = None
-        if meets.get("present") is False:
-            missing.append("“这些结果满足所有图样和规范要求”一项（未设该项）")
-        elif meets.get("present") is None or any(option.get("checked") is None for option in meets.get("options") or []):
-            unknown.append("“这些结果满足所有图样和规范要求”的是/否勾选")
-        else:
-            checked = [compact(option.get("label")) for option in meets.get("options") or [] if option.get("checked") is True]
-            self.note(MEETS[0], "、".join(checked) or "未勾选")
-            if len(checked) != 1:
-                missing.append("“这些结果满足所有图样和规范要求”" + ("未勾选“是”或“否”，结论缺失" if not checked else "同时勾选了“是”和“否”"))
-            else:
-                verdict = checked[0] in {"yes", "是"}
-        if verdict is True and rejected:
-            return "NG", "零件提交保证书结论与结果矛盾：勾选“是”（满足所有要求），但" + "、".join(rejected) + "。"
-        if missing:
-            return "NG", "零件提交保证书提交结果区不完整：" + "；".join(missing) + "。"
-        if unknown:
-            raise unable(f"未能从零件提交保证书原件辨识{'、'.join(unknown)}，需人工复核。")
-        if verdict is False or rejected:
-            approvals = self.approvals()
-            if not approvals:
-                self.need("顾客工程批准或偏差许可")
-                return "NG", "零件提交保证书未获偏差即提交：" + ("勾选“否”（不满足所有要求）" if verdict is False else "、".join(rejected)) + "，同批次没有顾客工程批准或偏差许可。"
-            raise unable(
-                f"零件提交保证书{'勾选“否”' if verdict is False else '结果标有不合格'}"
-                f"；同批次有{'、'.join(original_name(item) for item in approvals)}，检查程序未能核对其是否覆盖该不合格项，需人工复核。"
-            )
-        return "PASS", "提交结果区四项结果均已勾选或取值，结论勾选“是”，结果中没有不合格项。"
-
-    def plan_header(self, ctx: RuleContext, item: Any) -> tuple[list[tuple[str, Place]], list[tuple[str, Place]]]:
-        """(part numbers, part names) written in a control plan's header, with where each was read."""
-        numbers: list[tuple[str, Place]] = []
-        names: list[tuple[str, Place]] = []
-        with self.reading(ctx, item, ((), (), ())):
-            for ws in ctx.workbook.worksheets:
-                sheet = Sheet(ctx, ws)
-                rows, width = sheet_extent(sheet)
-                cells = filled_cells(sheet)
-                heading = min((cell.row_index for cell in cells if any(word in compact(cell_text(cell)) for word in CP_HEADING)), default=min(rows, 40))
-                for cell in cells:
-                    if cell.row_index >= heading:
-                        continue
-                    raw = cell_text(cell)
-                    match = re.match(r"(.*?)[:：](.*)", raw, re.S)
-                    label, after = (compact(match.group(1)), match.group(2).strip()) if match else (compact(raw), "")
-                    if any(word in label for word in CP_NOT_PART):
-                        continue
-                    kind = numbers if any(word in label for word in CP_PART_NUMBER) else names if any(word in label for word in CP_PART_NAME) else None
-                    if kind is None or len(label) > 40:
-                        continue
-                    value, at = after, (cell.row_index, cell.col_index)
-                    if not value:
-                        right = next((other for other in cells if other.row_index == cell.row_index and other.col_index > cell.col_index), None)
-                        below = sheet.cell(cell.row_index + 1, cell.col_index)
-                        if right is not None and right.col_index - cell.col_index <= 3 and not self.labelish(cell_text(right)):
-                            value, at = cell_text(right), (right.row_index, right.col_index)
-                        elif below.has_data() and not self.labelish(str(below.value())):
-                            value, at = str(below.value()).strip(), (cell.row_index + 1, cell.col_index)
-                    if value:
-                        kind.append((value, Place.of(f"控制计划《{original_name(item)}》“{ws.title}”{_cell_name(*at)}", sheet, *at)))
-        return numbers, names
-
-    @staticmethod
-    def labelish(value: str) -> bool:
-        raw = str(value or "").strip()
-        return raw.endswith((":", "：")) or any(word in compact(raw) for word in CP_LABEL_WORDS)
-
-    @rule("PSW与同批控制计划表头零件号零件名称一致")
-    def rule_7(self, ctx: RuleContext):
-        plans = self.batch_files(_CP_KIND)
-        if not plans:
-            return "NA", "同批次未提交控制计划，本条不适用（缺件只在包级报告一次）。"
-        reading = _Reading(self)
-        number = reading.field("customer_part_number", IDENTITY["customer_part_number"])
-        name = reading.field("part_name", IDENTITY["part_name"])
-        if reading.unknown and not reading.failed:
-            return reading.decided("")
-        failures, unsure, matched = [f"零件提交保证书{item}" for item in reading.failed], [], []
-        for plan in plans:
-            if Path(str(plan.file_url)).suffix.lower() == ".pdf" and self.unread_pages(str(plan.file_url)):
-                raise unable(f"控制计划《{original_name(plan)}》为扫描件，检查程序未能读取其表头，需人工复核。")
-            numbers, names = self.plan_header(ctx, plan)
-            written = {_identity(value) for value, _place in numbers if compact(value) not in PLACEHOLDERS}
-            if len(written) != 1:
-                raise unable(f"控制计划《{original_name(plan)}》表头未能读出唯一的零件号（读到：{'、'.join(value for value, _place in numbers) or '无'}），需人工复核。")
-            theirs, where = numbers[0]
-            self.named(where)
-            if number is not None and _identity(number) != next(iter(written)):
-                self.need("控制计划", part=number, found=theirs)
-                failures.append(f"客户零件号“{number}”与{where}零件号“{theirs}”不一致（比对源错配）")
-            plan_names = [(value, place) for value, place in names if compact(value) not in PLACEHOLDERS]
-            if not plan_names:
-                raise unable(f"控制计划《{original_name(plan)}》表头未能读出零件名称，需人工复核。")
-            title, at = plan_names[0]
-            self.named(at)
-            if name is None:
-                continue
-            ours, other = compact(name), compact(title)
-            cjk = lambda text: re.sub(r"[^一-鿿]", "", text)  # noqa: E731
-            if ours == other or (cjk(ours) and cjk(ours) == cjk(other)):
-                matched.append(f"零件名称“{name}”与{at}“{title}”一致")
-            elif cjk(ours) and cjk(other) and (cjk(ours) in cjk(other) or cjk(other) in cjk(ours)):
-                unsure.append(f"零件名称“{name}”与{at}“{title}”字面不同、一方包含另一方，是否属简称扩展")
-            else:
-                failures.append(f"零件名称“{name}”与{at}“{title}”不一致")
-        if failures:
-            return "NG", "零件提交保证书与同批次控制计划表头不一致：" + "；".join(failures) + "。"
-        if unsure:
-            raise unable("零件号一致；" + "；".join(unsure) + "，需人工判断。")
-        return "PASS", f"零件提交保证书客户零件号“{number}”与同批次控制计划零件号一致；" + "；".join(matched) + "。"
 
     def _transcribe(self) -> Any:
         path = Path(str(self.audit_file.file_url))
@@ -1418,68 +1136,8 @@ class UaesWarrant(Reader):
             if mark is True:
                 self.witness(self._range(shape), "供方签署栏有嵌入的手写签名图片", visual=True)
             values.append(mark)
-        field["handwritten"] = self._any(values)
+        field["handwritten"] = any_of(values) if values else False
         return field
-
-    @rule("供方代表手写签字印章与联系信息")
-    def rule_3(self, ctx: RuleContext):
-        """PSW:3: a Title read in full with no job title written in it is an incomplete contact
-        detail (product owner, 2026-11-24); a reading of the role that does not match the original stays open."""
-        reading = _Reading(self)
-        name, label = SIGNATURE
-        if (reading.facts.get(name) or {}).get("present") is False:
-            self.note(name, "未见供方代表签字栏")
-            return "NG", "零件提交保证书中缺少供方代表签字字段。"
-        contact, invalid = [], []
-        for field, words in CONTACT.items():
-            value = reading.field(field, words)
-            if value is None:
-                continue
-            text = unicodedata.normalize("NFKC", value)
-            if field == "title" and isinstance(reading.facts, _ScanFacts):
-                role = reading.facts[field].get("role_as_written")
-                if role is None:
-                    invalid.append(f"职务（Title）只写“{value}”，未见职务")
-                elif not isinstance(role, str) or not role.strip() or compact(role) not in compact(value):
-                    reading.unknown.append(f"Title 原文“{value}”中可辨识的职务")
-            if field == "phone" and len(re.sub(r"\D", "", text)) < 7:
-                invalid.append(f"电话号码“{value}”格式不合法")
-            elif field == "email" and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}", text.strip()):
-                invalid.append(f"电子邮箱“{value}”格式不合法")
-            elif field == "signed_date" and not SIGNED_DATE.search(text):
-                invalid.append(f"签署日期“{value}”不是日期")
-            contact.append(f"{words.split('（')[0]}{value}")
-        missing = [failure for failure in reading.failed if failure.startswith("缺少") or failure.endswith("为空")]
-        if missing or invalid:
-            reading.failed[:] = [failure for failure in reading.failed if failure not in missing]
-            reading.failed.insert(0, "联系信息不完整：" + "、".join([*missing, *invalid]))
-        if reading.present(name, label):
-            try:
-                signature = self.signature()
-            except GuardStop as stop:
-                if stop.decision != Decision.UNABLE:
-                    raise
-                signature = {"handwritten": None}
-            signed = signature.get("handwritten")
-            if signed is False:
-                if not isinstance(reading.facts, _ScanFacts):
-                    self.note(name, signature.get("value") or "签署线未见手写笔迹")
-                reading.failed.append(f"{label}没有手写签名")
-            elif signed is None:
-                reading.unknown.append(f"{label}是否手写")
-        try:
-            seen = self.seal()
-        except GuardStop as stop:
-            if stop.decision != Decision.UNABLE:
-                raise
-            seen = None
-        if seen is False:
-            reading.failed.append("原件上未找到印章")
-        elif seen is None:
-            reading.unknown.append("原件上是否有印章")
-        if reading.failed and reading.unknown:
-            return "NG", "零件提交保证书" + "；".join(reading.failed) + "。另未核实：" + "、".join(reading.unknown) + "。"
-        return reading.decided(f"零件提交保证书有供方代表手写签字和印章，签署区{'、'.join(contact)}。")
 
     def seal(self) -> bool | None:
         document = self.transcription()
@@ -1545,76 +1203,64 @@ class UaesWarrant(Reader):
         fields = schema["properties"]
         if any("enum" in value and "type" not in value for value in fields.values()):
             schema = {**schema, "properties": {key: {"type": "string", **value} if "enum" in value else value for key, value in fields.items()}}
-        return super().transcribe(image, prompt, schema, subject, output_correction=output_correction)
+        # Cache immutable bytes, not the reader or its evidence. Each user of a cached answer locates
+        # and cites its own original again. There is no sharing across files, batches or runs.
+        schema_key = json.dumps(schema, sort_keys=True, separators=(",", ":"))
+        key = ("warrant-transcription", hashlib.sha256(image).digest(), hashlib.sha256(json.dumps([prompt, schema_key, output_correction, subject]).encode()).digest())
+        cache = self.original.read_cache
+        if key not in cache:
+            try:
+                raw = transcribe_field(image, prompt, schema, subject, output_correction=output_correction)
+            except GuardStop as exc:
+                cache[key] = json.dumps([exc.status, exc.message]).encode()
+                raise
+            cache[key] = json.dumps(raw, ensure_ascii=False).encode()
+        response = json.loads(cache[key])
+        if isinstance(response, list):
+            raise GuardStop(Decision(response[0]), response[1])
+        return response
 
-    def check_explanation(self, audit: _Reading, value: str) -> None:
-        """A reference is not an observation. Resolve only bounded, unambiguous locations in frozen originals."""
+    def read_reference(self, value: str) -> ReferenceIssue | LocatedText:
+        """Follow a literal reference within the frozen batch. No filename search and no inferred attachment."""
         text = unicodedata.normalize("NFKC", value.strip())
-        if compact(text) in PLACEHOLDERS:
-            audit.failed.append(f"说明/解释/备注栏只填占位词“{value}”，没有实质内容")
-            return
-        if compact(text) in _NO_POINTER or re.fullmatch(r"[■█⬛]+", text):
-            audit.failed.append(f"说明/解释/备注栏“{value}”未提供具体内容")
-            return
-        # Stop at actual, independently readable submission data. A number in a filename or a page is not data.
-        if submission_detail(text):
-            return
-        if not re.search(r"见|参[见照阅]|附[页件表录]|详述于|参考|attachment|appendix|annex|\bsee\b|[.]pdf|[.]xlsx?|!", text, re.I):
-            audit.unknown.append("说明栏有文字但未核实具体提交信息：“" + value + "”")
-            return
-
         # A workbook cell, optionally qualified by a named attachment; or a numbered page in a named PDF.
         # No probing of paths taken from the form: exact match against the original names in this frozen batch.
         ref = re.sub(r"^(?:详见|参见|见|see\s+|refer to\s+)", "", text, count=1, flags=re.I).strip()
-        refs = list(self.group_context.by_audit_id.values()) if self.group_context is not None else []
+        refs = self.batch.by_audit_id.values()
         external = re.fullmatch(r"[《\[]([^》\]]+)[》\]]\s*(.*)", ref)
         item = self.audit_file
         if external:
             name, ref = external.groups()
             matching = [f for f in refs if f.audit_id != self.audit_file.audit_id and original_name(f) == name]
             if len(matching) != 1:
-                if not matching and (self.group_context is None or self.group_context.unavailable_files):
-                    audit.unknown.append(f"同批资料未能核全，无法确认说明栏所引《{name}》是否随附")
+                if not matching and self.batch.unavailable_files:
+                    return ReferenceIssue("unknown", f"同批资料未能核全，无法确认说明栏所引《{name}》是否随附")
                 elif matching:
-                    audit.unknown.append(f"引用的《{name}》有多个同名原件")
+                    return ReferenceIssue("unknown", f"引用的《{name}》有多个同名原件")
                 else:
-                    audit.failed.append(f"说明栏引用的《{name}》未随附")
-                return
+                    return ReferenceIssue("missing", f"说明栏引用的《{name}》未随附")
             item = matching[0]
         path = Path(str(item.file_url))
         cell = re.fullmatch(r"'?([^'!]+?)'?\s*!\s*[$]?([A-Za-z]{1,3})[$]?([1-9][0-9]{0,6})", ref)
         page = re.fullmatch(r"(?:第\s*([1-9][0-9]*)\s*页|p(?:age)?[.]?\s*([1-9][0-9]*))", ref, re.I)
         if (not cell or path.suffix.lower() not in {".xls", ".xlsx", ".xlsm"}) and (not page or path.suffix.lower() != ".pdf"):
-            audit.unknown.append(f"说明栏的引用“{value}”未核到随附页的具体数据，不能仅凭名称认定")
-            return
+            return ReferenceIssue("unknown", f"说明栏的引用“{value}”未核到随附页的具体数据，不能仅凭名称认定")
         expected = (getattr(item, "file_metadata", None) or {}).get("source_sha256")
         if expected and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise unable("随附资料与冻结原件不符，不能核对说明。")
         if cell and item is self.audit_file and getattr(getattr(self, "_sheet", None), "sheet", None) is not None and cell[1] == self._sheet.sheet.name:
-            audit.unknown.append("说明栏只指向本表，未核到随附的附页")
-            return
+            return ReferenceIssue("unknown", "说明栏只指向本表，未核到随附的附页")
         if page and item is self.audit_file and (not isinstance(doc := self.transcription(), WarrantDocument) or int(next(n for n in page.groups() if n)) not in doc.annex):
-            audit.unknown.append("所引页未被识别为随附附页，不能用保证书自身说明替代")
-            return
+            return ReferenceIssue("unknown", "所引页未被识别为随附附页，不能用保证书自身说明替代")
         try:
             actual, locator, location = self.annex_location(path, cell, page)
         except (OSError, ValueError, KeyError) as exc:
-            audit.unknown.append(f"未能读取说明所引附页（{type(exc).__name__}）")
-            return
+            return ReferenceIssue("unknown", f"未能读取说明所引附页（{type(exc).__name__}）")
         if actual is None:
-            audit.failed.append("说明栏所指" + location + "不存在")
-            return
+            return ReferenceIssue("missing", "说明栏所指" + location + "不存在")
         if actual is _IMAGE_PAGE:
-            audit.unknown.append(f"所引{location}含图像，未核实具体数据")
-            return
-        fact = next((line.strip() for line in actual.splitlines() if submission_detail(line)), None)
-        if fact:
-            self.witness(locator, fact, version_of(item))
-        elif not actual.strip() or compact(actual) in PLACEHOLDERS:
-            self.witness(locator, actual or "空白", version_of(item))
-            audit.failed.append(f"说明栏所指{location}为空或只有占位词，没有具体数据")
-        else:
-            audit.unknown.append(f"说明栏所指{location}未能确认本次提交的具体数据")
+            return ReferenceIssue("unknown", f"所引{location}含图像，未核实具体数据")
+        return LocatedText(actual, location, locator, version_of(item))
 
     def annex_location(self, path: Path, cell, page):
         """Read only the cited cell/page. Absence in a valid original is distinct from unreadable bytes."""
@@ -1672,32 +1318,64 @@ class UaesWarrant(Reader):
         except fitz.FileDataError as exc:
             raise ValueError("invalid PDF") from exc
 
-    @rule("PSW基础字段两个日期法规唯一勾选净重与说明栏")
-    def rule_1(self, ctx: RuleContext):
-        reading = _Reading(self)
-        exempt = self.first_submission()
-        for name, label in IDENTITY.items():
-            if name == "additional_engineering_changes" and exempt:
-                # 全新开发首次提交且确无附加设变: N/A, /, - in 其他工程更改 is no missing item.
-                reading.field(name, label)
-                continue
-            field = reading.field(name, label, empty=_NO_VALUE)
-            if name == "engineering_change_level" and compact(field) in {compact("待定"), "tbd"}:
-                reading.unknown.append("工程更改级别只写待定，是否构成有效值尚待澄清")
-        reading.one_of(*SAFETY)
-        weight = reading.field(*WEIGHT)
-        if weight is not None:
-            text = unicodedata.normalize("NFKC", weight)
-            if not re.search(r"\d", text):
-                reading.failed.append(f"零件净重“{weight}”没有数值")
-            elif "kg" not in text.casefold():
-                reading.failed.append(f"零件净重“{weight}”没有单位kg")
-        for name, label in (ORDER, TOOLING):
-            if (self.transcription().get(name) or {}).get("present") is True:
-                reading.field(name, label)
-        if (self.transcription().get(EXPLANATION[0]) or {}).get("present") is not False:
-            explanation = reading.field(*EXPLANATION)
-            if explanation is not None:
-                self.check_explanation(reading, explanation)
-        exemption = "；首次提交，其他工程更改按豁免处理" if exempt else ""
-        return reading.decided(f"零件身份、工程更改级别及两个日期、零件净重、说明栏均已填写，安全及政府条例恰好勾选一项{exemption}。")
+    @contextmanager
+    def header_values(self, item: AuditInput, *, fields, boundary, excluded, labels, document):
+        """Located values of named fields before a table's first body heading."""
+        path = Path(item.file_url)
+        expected = (item.file_metadata or {}).get("source_sha256") or (item.file_metadata or {}).get("sha256")
+        if expected and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise OSError("本轮冻结关联资料已变化，不能完成本项核对。")
+
+        def labelish(text):
+            return text.strip().endswith((":", "：")) or any(word in compact(text) for word in labels)
+
+        values: dict[str, list[tuple[str, Place]]] = {key: [] for key in fields}
+        with open_tables(Original(version_of(item), path), combine(), (STITCHED, PER_PAGE)) as table:
+            ctx = table.scope
+            if ctx.workbook is None:
+                raise unable("关联原件未能读出表格。")
+            for ws in ctx.workbook.worksheets:
+                sheet = Sheet(ctx, ws)
+                rows, width = sheet_extent(sheet)
+                cells = filled_cells(sheet)
+                heading = min((cell.row_index for cell in cells if any(word in compact(cell_text(cell)) for word in boundary)), default=min(rows, 40))
+                for cell in cells:
+                    if cell.row_index >= heading:
+                        continue
+                    raw = cell_text(cell)
+                    match = re.match(r"(.*?)[:：](.*)", raw, re.S)
+                    label, after = (compact(match.group(1)), match.group(2).strip()) if match else (compact(raw), "")
+                    if any(word in label for word in excluded):
+                        continue
+                    kind = next((values[key] for key, terms in fields.items() if any(term in label for term in terms)), None)
+                    if kind is None or len(label) > 40:
+                        continue
+                    value, at = after, (cell.row_index, cell.col_index)
+                    if not value:
+                        right = next((other for other in cells if other.row_index == cell.row_index and other.col_index > cell.col_index), None)
+                        below = sheet.cell(cell.row_index + 1, cell.col_index)
+                        if right is not None and right.col_index - cell.col_index <= 3 and not labelish(cell_text(right)):
+                            value, at = cell_text(right), (right.row_index, right.col_index)
+                        elif below.has_data() and not labelish(str(below.value())):
+                            value, at = str(below.value()).strip(), (cell.row_index + 1, cell.col_index)
+                    if value:
+                        kind.append((value, Place.of(f"{document}《{original_name(item)}》“{ws.title}”{_cell_name(*at)}", sheet, *at)))
+            try:
+                yield values, table.named
+            finally:
+                self.reads.include(table.reads.sources)
+
+
+@contextmanager
+def read_form(doc: Original, batch: GroupContextInput) -> Iterator[tuple[WarrantFacts, Finish]]:
+    source = WarrantFacts(doc, batch)
+
+    def finish(result: Verdict) -> Verdict:
+        scope = source.reads.scope
+        # These statuses also describe known empty domains, e.g. no related files or a missing
+        # label. A successful value check still needs independently located source evidence.
+        if result.status in {"PASS", "NG", "NA"} and not scope.execution_count:
+            scope.record_execution()
+        return replace(result, evidence=source.reads.evidence, scope=scope, priority="P1")
+
+    yield source, finish

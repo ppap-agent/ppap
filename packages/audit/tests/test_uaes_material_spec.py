@@ -4,7 +4,7 @@ import json
 
 import fitz
 import pytest
-from audit.checkers.uaes.U10.checker import material_specification
+from audit.checkers.uaes.U10.checker import required_mark_and_agreement
 from audit.contracts import AuditInput, GroupContextInput
 from docx import Document
 from openpyxl import Workbook
@@ -29,7 +29,7 @@ def specification(tmp_path, monkeypatch):
 
 def check(specification, drawing):
     reference = AuditInput(audit_id="drawing-version", file_url=str(drawing))
-    result = material_specification(specification, GroupContextInput(by_doc_type={"图纸": [reference]}))
+    result = required_mark_and_agreement(specification, GroupContextInput(by_doc_type={"图纸": [reference]}))
     sources = [(json.loads(item.locator), item.excerpt) for item in result.evidence.sources]
     assert result.checks_performed == len(sources)
     assert [(loc["paragraph"], text) for loc, text in sources if loc["file_version_id"] == specification.name and "fact" in loc] == [(2, "AA"), (3, "STD 1")]
@@ -92,7 +92,7 @@ def test_drawing_title_cites_the_rendered_region(specification, tmp_path, monkey
 
 
 def test_no_counterpart_leaves_grade_check_inapplicable(specification):
-    result = material_specification(specification)
+    result = required_mark_and_agreement(specification)
     assert (result.status, result.checks_performed) == ("NA", 1)
 
 
@@ -110,4 +110,20 @@ def test_incomplete_record_cites_the_field_that_was_read(specification, tmp_path
 @pytest.mark.parametrize(("unavailable", "status"), [("图纸", "UNABLE"), (None, "UNABLE"), ("包装方案", "NA")])
 def test_missing_bytes_and_unsubmitted_counterpart_are_distinct(specification, unavailable, status):
     batch = GroupContextInput(unavailable_files={"missing-version": unavailable})
-    assert material_specification(specification, batch).status == status
+    assert required_mark_and_agreement(specification, batch).status == status
+
+
+@pytest.mark.parametrize("broken_first", [True, False])
+def test_a_broken_counterpart_does_not_hide_proven_mismatch(specification, tmp_path, broken_first):
+    corrupt = tmp_path / "损坏图纸.docx"
+    corrupt.write_bytes(b"not an original")
+    wrong = tmp_path / "可读图纸.docx"
+    doc = Document()
+    doc.add_paragraph("牌号：BB")
+    doc.add_paragraph("执行标准：STD 1")
+    doc.save(wrong)
+    peers = [AuditInput(audit_id=f"drawing-{i}", file_url=str(p)) for i, p in enumerate((corrupt, wrong))]
+    result = required_mark_and_agreement(specification, GroupContextInput(by_doc_type={"图纸": peers if broken_first else peers[::-1]}))
+    assert result.status == "NG"
+    assert "BB" in result.suggestions and "读取" in result.suggestions
+    assert any(s.excerpt == "BB" for s in result.evidence.sources)

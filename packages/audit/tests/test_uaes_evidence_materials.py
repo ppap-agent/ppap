@@ -2,7 +2,7 @@
 
 import json
 
-from audit.checkers.uaes.U04.checker import material_fields
+from audit.checkers.uaes.U04.checker import clause_1
 from openpyxl import Workbook
 
 
@@ -18,7 +18,7 @@ def _check(tmp_path, rows):
     path = tmp_path / "materials.xlsx"
     book.save(path)
     book.close()
-    return material_fields(path)
+    return clause_1(path)
 
 
 def _cited(result):
@@ -50,3 +50,48 @@ def test_material_records_preserve_sheet_and_blank_cell_boundaries(tmp_path):
     lines = list(material_field_lines(str(path)))
     assert [text for text, _ in lines] == ["<SHEET>", "工装", "A", "材料", "Acetal", "<ROW>", "材料：AlSi12", "<SHEET>"]
     assert lines[-2][1] == {"kind": "cell", "sheet": "输入", "cell": "B4"}
+
+
+def workbook(path, title, rows):
+    book = Workbook()
+    book.active.title = title
+    for row in rows:
+        book.active.append(row)
+    book.save(path)
+    book.close()
+    return path
+
+
+def reference(path, kind):
+    from audit.contracts import AuditInput, GroupContextInput
+
+    item = AuditInput(audit_id="counterpart", file_url=str(path))
+    return GroupContextInput(by_doc_type={kind: [item]}, by_audit_id={item.audit_id: item})
+
+
+def test_drawing_joins_the_unique_part_before_checking_name(tmp_path):
+    from audit.checkers.uaes.U04.checker import clause_3
+
+    form = workbook(tmp_path / "item.xlsx", "装配件 材料及分供方清单", [["UAES项目编号：\nUAES Project No.:", "P75"], ["零件名称:\nPart Name:", "衬套"], ["零件号:\nPart No:", "b75-X"]])
+    for number, status in (("b 75-X", "PASS"), ("B75-X", "NG")):
+        path = workbook(tmp_path / "ref.xlsx", "原图", [["图纸"], ["项目", "P75"], ["图号", number], ["名称", "衬套"]])
+        result = clause_3(form, reference(path, "图纸"))
+        assert result.status == status, result.suggestions
+        assert result.supply is None if status == "PASS" else result.supply.part_number == "b75-X"
+        sources = {(json.loads(s.locator)["file_version_id"], s.excerpt) for s in result.evidence.sources}
+        assert ("item.xlsx", "b75-X") in sources and ("counterpart", number) in sources
+
+
+def test_trace_both_directions_with_an_unseen_material(tmp_path):
+    from audit.checkers.uaes.U04.checker import clause_4
+
+    target = workbook(tmp_path / "list.xlsx", "整机 材料及分供方清单", [["序号", "零件可视图", "材料名称和材料牌号"], [1, None, "测试合金 C912Q"]])
+    assert clause_4(target).status == "NA"
+    path = workbook(tmp_path / "flow.xlsx", "工艺", [["工序名称"], ["核心原材料入库：C912Q"]])
+    result = clause_4(target, reference(path, "过程流程图"))
+    assert result.status == "PASS", result.suggestions
+    assert result.suggestions.count("↔") == 2
+    assert {json.loads(s.locator)["file_version_id"] for s in result.evidence.sources} == {"list.xlsx", "counterpart"}
+    workbook(path, "工艺", [["工序名称"], ["核心原材料入库：C912Q"], ["核心原材料入库：C912Q1"]])
+    unresolved = clause_4(target, reference(path, "过程流程图"))
+    assert unresolved.status == "UNABLE" and "C912Q1" in unresolved.suggestions

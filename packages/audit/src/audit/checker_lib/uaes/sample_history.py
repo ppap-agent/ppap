@@ -19,7 +19,7 @@ from documents.original import Original
 
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED, combine
-from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, cell_text, cited_cell, filled_cells, sheet_extent
+from audit.checker_lib.uaes.tables import HOLLOW, cell_text, cited_cell, filled_cells, sheet_extent
 from audit.clauses import UnreadableOriginal, Verdict, unable
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.rule_engine import RuleContext, Sheet
@@ -85,7 +85,6 @@ class HistoryHeader:
     row: int
     columns: dict[str, list[tuple[int, str]]]
     written: list[tuple[int, str]]
-    missing: list[str]
 
     def description(self, carrier: str) -> str:
         return f"{carrier}“{self.sheet.title}”第{self.row}行表头（{'、'.join(text for _, text in self.written)}）"
@@ -165,15 +164,15 @@ class HistoryTables:
         written = [(cell.col_index, cell_text(cell)) for cell in filled_cells(sheet, row_min=row, row_max=row)]
         for column, _ in written:
             self.cite(sheet, row, column)
-        return HistoryHeader(sheet, row, mapped, written, [name for name in names if name not in mapped])
+        return HistoryHeader(sheet, row, mapped, written)
 
-    def deliveries(self, header: HistoryHeader, today: date) -> DeliveryRecords:
+    def records(self, header: HistoryHeader, *, date_field: str, count_field: str, text_field: str, placeholders: set[str], today: date) -> DeliveryRecords:
         """Read only delivery records, ending at a signature block or an uncertain boundary."""
         sheet, mapped = header.sheet, header.columns
         records = DeliveryRecords()
         last, _width = sheet_extent(sheet)
         for index in range(header.row + 1, last + 1):
-            sign_off = self.sign_off_row(sheet, index, mapped)
+            sign_off = self.sign_off_row(sheet, index, mapped, date_field=date_field, count_field=count_field, text_field=text_field)
             if sign_off is not False:
                 if sign_off is None:
                     records.unclear_boundary = index
@@ -187,19 +186,20 @@ class HistoryTables:
                 text = unicodedata.normalize("NFKC", "" if value is None else str(value)).strip()
                 if not text or text in HOLLOW:
                     records.blank.append(Place.of(f"第{index}行{name}", sheet, index, column))
-                elif compact(text) in PLACEHOLDERS:
+                elif compact(text) in placeholders:
                     records.placeholder.append(Place.of(f"第{index}行{name}“{text}”", sheet, index, column))
-                elif name == "送样日期":
+                elif name == date_field:
                     day = sample_date(value)
                     if day is None:
                         self.cite(sheet, index, column)
-                        records.invalid_date = (index, text)
-                        return records
+                        if records.invalid_date is None:
+                            records.invalid_date = (index, text)
+                        continue
                     if day > today:
-                        records.future.append(Place.of(f"第{index}行送样日期{day.isoformat()}晚于审核基准日{today.isoformat()}", sheet, index, column))
+                        records.future.append(Place.of(f"第{index}行{name}{day.isoformat()}晚于审核基准日{today.isoformat()}", sheet, index, column))
         return records
 
-    def sign_off_row(self, sheet: Sheet, row: int, mapped: dict[str, list[tuple[int, str]]]) -> bool | None:
+    def sign_off_row(self, sheet: Sheet, row: int, mapped: dict[str, list[tuple[int, str]]], *, count_field: str, date_field: str, text_field: str) -> bool | None:
         cells = filled_cells(sheet, row_min=row, row_max=row)
         roles: set[str] = set()
         awaiting_value = False
@@ -216,14 +216,14 @@ class HistoryTables:
         if not roles:
             return False
         # A quantity or delivery date in its own column corroborates a record, not a signature/name pair.
-        if any(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", cell_text(sheet.cell(row, col))) for col, _ in mapped["数量"]):
+        if any(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", cell_text(sheet.cell(row, col))) for col, _ in mapped[count_field]):
             return False
-        if any(sample_date(sheet.cell(row, col).value()) is not None for col, _ in mapped["送样日期"]):
+        if any(sample_date(sheet.cell(row, col).value()) is not None for col, _ in mapped[date_field]):
             return False
         for cell in cells:
             self.cite(sheet, row, cell.col_index)
         if len(roles) == 1:
-            in_purpose = cells[0].col_index in {col for col, _ in mapped["交付目的"]}
+            in_purpose = cells[0].col_index in {col for col, _ in mapped[text_field]}
             if in_purpose and not explicit_label:
                 return False  # A bare delivery purpose is still data, even if the record is incomplete.
             if in_purpose or not explicit_label:

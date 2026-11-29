@@ -2,8 +2,8 @@
 
 import fitz
 import pytest
-from audit.checker_lib.uaes.control_plan import UaesControlPlan
-from audit.contracts import AuditInput, RuleInput
+from audit.checkers.uaes.U08.checker import clause_1
+from documents.original import Original
 
 
 # None: the resource cell holds only a drawn circle, which converts to an empty cell.
@@ -35,8 +35,7 @@ def test_uaes_reads_all_native_pdf_continuation_pages(tmp_path, last_resource, e
                 page.draw_circle((240, 130), 10)
         document.save(path)
     original = path.read_bytes()
-    agent = UaesControlPlan(AuditInput(audit_id="frozen-pdf-version", file_url=str(path)), RuleInput(rule_id="uaes-cp"))
-    result = agent.check([name for name, _ in agent.declared_rules()].index("rule_1"))
+    result = clause_1(Original("frozen-pdf-version", path))
     assert result.status == expected, result.suggestions
     if expected == "NG":
         # The blank operation is on the continuation page, not the first.

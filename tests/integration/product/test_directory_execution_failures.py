@@ -72,9 +72,19 @@ def test_u08_api_worker_keeps_selected_source_under_failures(auth_store_factory,
             rules.pop("checker_binding")
             changes["rules.json"] = json.dumps(rules, ensure_ascii=False)
         elif fault == "no-reader":
-            resource = ast.literal_eval(selected_source.files["resources.py"].decode().split("RESOURCE = ", 1)[1])
-            resource["methods"].pop("CP:6")
-            changes["resources.py"] = "RESOURCE = " + repr(resource) + "\n"
+            # This revision still binds the clause, but has no reader for the submitted carrier.
+            # Change the declared carrier capability, not the expected result.
+            program = ast.parse(selected_source.files["checker.py"])
+            (annotation,) = (
+                decorator
+                for function in program.body
+                if isinstance(function, ast.FunctionDef)
+                for decorator in function.decorator_list
+                if isinstance(decorator, ast.Call) and any(isinstance(arg, ast.Constant) and arg.value == "CP:6" for arg in decorator.args)
+            )
+            formats = next(keyword for keyword in annotation.keywords if keyword.arg == "formats")
+            formats.value = ast.parse("frozenset()", mode="eval").body
+            changes["checker.py"] = ast.unparse(program) + "\n"
         if changes:
             base = suites.get_revision(selected, principal.tenant_id)
             candidate = SuiteReleaseStore(settings, v4_objects).suites.create_revision(

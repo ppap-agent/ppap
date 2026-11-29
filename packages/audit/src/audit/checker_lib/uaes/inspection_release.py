@@ -12,7 +12,6 @@ from audit.checker_lib.uaes.scoped_text import read_facts
 from audit.engine.checkers.text_evidence import _fragments, _source
 from audit.engine.rule_engine import GuardStop
 from audit.tools.batch import version_of
-from audit.tools.compare import compact
 
 
 class _Field(BaseModel):
@@ -98,25 +97,3 @@ def read_releases(witness, items):
             witness(locator, sources[f.source], version)
         grouped.setdefault(origin[0], []).append(event)
     return grouped
-
-
-def item_disposition(events, part, suppliers, index, requirement, unique_index):
-    if not events or not part or part == "未写" or "、" in part:
-        return "unknown"
-    relevant = set()
-    for e in events:
-        if e.part.value != part or e.item.value != index:
-            continue
-        if e.issuer.value.strip() not in {"UAES", "联合汽车电子有限公司", "United Automotive Electronic Systems Co., Ltd."}:
-            return "unknown"
-        if e.supplier and (len(suppliers) != 1 or None in suppliers or e.supplier.value not in suppliers):
-            return "unknown"
-        if e.specification and compact(e.specification.value) != compact(requirement) or not e.specification and not unique_index:
-            return "unknown"
-        relevant.add(e.action)
-    if not relevant:
-        return "other"
-    if relevant == {"accepted"}:
-        return "covered"
-    # Other items or a partial account do not prove absence. A clear refusal does establish no coverage here.
-    return "refused" if relevant == {"refused"} else "unknown"

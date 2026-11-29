@@ -3,16 +3,18 @@
 from datetime import date
 
 from audit.checker_lib.uaes.sample_history import DIMENSIONS, FIELDS, HISTORY_TITLE, SAMPLE_TABLE, UNSURE, read_history
+from audit.checker_lib.uaes.tables import PLACEHOLDERS
 from audit.clauses import Verdict, clause, ng, ok, unable
 from audit.contracts import GroupContextInput
 from audit.tools.compare import compact
+from audit.tools.records import missing_fields
 from documents.original import Original
 
 _FORMATS = frozenset({".xlsx", ".xlsm", ".xls", ".pdf", ".docx"})
 
 
 @clause("SSH:1", title="工程更改一览表及五个字段", formats=_FORMATS)
-def change_history_fields(doc: Original, batch: GroupContextInput) -> Verdict:
+def required_columns(doc: Original, batch: GroupContextInput) -> Verdict:
     with read_history(doc) as history:
         if isinstance(history, Verdict):
             return history
@@ -24,7 +26,7 @@ def change_history_fields(doc: Original, batch: GroupContextInput) -> Verdict:
         if header is None:
             return history.conclude(ng, "工程更改一览表没有可识别的表头，缺项目、零件号、变更内容简述、变更原因、时间五个字段。")
         where = header.description(HISTORY_TITLE)
-        missing = header.missing
+        missing = missing_fields(header.columns, {name: (name,) for name in FIELDS})
         if missing:
             used = {column for columns in header.columns.values() for column, _text in columns}
             unsure = [text for column, text in header.written if column not in used and any(compact(term) in compact(text) for term in UNSURE)]
@@ -36,7 +38,7 @@ def change_history_fields(doc: Original, batch: GroupContextInput) -> Verdict:
 
 
 @clause("SSH:2", title="送样五维度齐全有效与时间轴", formats=_FORMATS)
-def sample_delivery_records(doc: Original, batch: GroupContextInput) -> Verdict:
+def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdict:
     with read_history(doc) as history:
         if isinstance(history, Verdict):
             return history
@@ -50,13 +52,10 @@ def sample_delivery_records(doc: Original, batch: GroupContextInput) -> Verdict:
             return history.conclude(ng, "样品阶段履历中没有可识别的履历表头，缺批次、数量、送样日期、交付目的、工程设变状态五类维度列。")
         where = header.description(carrier)
         pairs = "；".join(f"{'、'.join(text for _column, text in columns)}↦{name}" for name, columns in header.columns.items())
-        missing = header.missing
+        missing = missing_fields(header.columns, {name: (name,) for name in DIMENSIONS})
         if missing:
             return history.conclude(ng, f"{where}缺{'、'.join(missing)}维度列（按条款映射到的：{pairs or '无'}）。")
-        records = history.deliveries(header, date.today())
-        if records.invalid_date is not None:
-            row, text = records.invalid_date
-            return history.conclude(unable, f"{carrier}第{row}行送样日期“{text}”未能读为日期，需人工复核。")
+        records = history.records(header, date_field="送样日期", count_field="数量", text_field="交付目的", placeholders=PLACEHOLDERS, today=date.today())
         if not records.count and records.unclear_boundary is None:
             return history.conclude(ng, f"{where}下没有有效行。")
         problems = []
@@ -66,8 +65,14 @@ def sample_delivery_records(doc: Original, batch: GroupContextInput) -> Verdict:
             problems.append("填占位词：" + "、".join(map(history.named, records.placeholder[:8])) + ("等" if len(records.placeholder) > 8 else ""))
         if records.future:
             problems.append("未来日期：" + "、".join(map(history.named, records.future[:8])))
+        uncertainty = ""
+        if records.invalid_date is not None:
+            row, text = records.invalid_date
+            uncertainty = f"{carrier}第{row}行送样日期“{text}”未能读为日期，需人工复核。"
         if problems:
-            return history.conclude(ng, f"{where}（{pairs}）：" + "；".join(problems) + "。")
+            return history.conclude(ng, f"{where}（{pairs}）：" + "；".join(problems) + "。" + uncertainty)
+        if uncertainty:
+            return history.conclude(unable, uncertainty)
         if records.unclear_boundary is not None:
             return history.conclude(unable, f"{carrier}“{header.sheet.title}”第{records.unclear_boundary}行不能确认是履历记录还是签署区起点，不能确认全部有效行已核完，需人工复核。")
         return history.conclude(ok, f"{where}五类维度列齐全（{pairs}），{records.count}个有效行均已填写，送样日期按升序重排后无倒退、无晚于审核基准日的日期。")
