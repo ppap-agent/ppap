@@ -479,3 +479,27 @@ def test_missing_pgqp1_uses_the_documented_directory_part_for_both_clauses(tmp_p
     for entry in (directory_marked_records, directory_and_record_coverage):
         outcome = entry(target)
         assert outcome.status == "NG" and outcome.supply.part_number == "Valve-X"
+
+
+@pytest.mark.parametrize(("complete", "reaction", "expected"), [(True, None, "PASS"), (False, None, "UNABLE"), (False, "隔离复验", "PASS")])
+def test_unread_customer_targets_are_not_absent_targets(tmp_path, monkeypatch, complete, reaction, expected):
+    import fitz
+    from documents.contracts import ConversionArtifact
+
+    target = source(tmp_path / "summary.xlsx", {"汇总": [["零件号", "Valve-X"], ["特性名称", "结果CPK", "结果PPK", "备注"], ["阀芯外径", 1.50, 1.80, reaction]]})
+    rows = [["零件号", "Valve-X"], ["特性名称", "目标CPK", "结果CPK", "目标PPK", "结果PPK"]]
+    stricter = source(tmp_path / "full.xlsx", {"PGQP1": [*rows, ["阀芯外径", 1.9, 1.5, 2.0, 1.8]]})
+    assert row_targets_or_plan(target, audit_batch(E12=stricter)).status == ("PASS" if reaction else "NG")
+    visible = source(tmp_path / "visible.xlsx", {"PGQP1": [*rows, ["另一特性", 1.33, 1.5, 1.67, 1.8]]})
+    original = tmp_path / "source.pdf"
+    with fitz.open() as pdf:
+        for caption in ("PGQP1", "PGQP1 continued"):
+            pdf.new_page().insert_text((25, 50), caption)
+        pdf.save(original)
+    receipt = {"pdf_v2_diagnostics": {"original_pages": [{"page": 1, "success": True}, {"page": 2, "success": complete}]}}
+    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(visible), diagnostics=receipt))
+    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: ({(0, r, c): (1, [10, 10, 30, 30]) for r in range(1, 6) for c in range(1, 6)}, 1.0))
+    result = row_targets_or_plan(target, audit_batch(E12=original))
+    assert result.status == expected, result.suggestions
+    if not complete:
+        assert "目标未核全" in result.suggestions

@@ -163,32 +163,40 @@ def explicit_minimum_value(read: ReportTableReads) -> Verdict:
     return Verdict(result.status, result.reason + ("；" + tail if tail else ""), result.evidence)
 
 
-def target_overrides(read: ReportTableReads, part):
-    targets: dict[tuple[str, str], Decimal] = {}
+def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tuple[str, str], Decimal | None], list[str]]:
+    targets: dict[tuple[str, str], Decimal | None] = {}
+    gaps = ["同批有未能读取的采购件质量计划"] if read.unavailable(_PGQP1) else []
     for item in read.batch_files(_PGQP1):
-        with read.reading(item, PLAN_LAYOUTS, ("PGQP1",)):
-            for sheet in read.sheets():
-                if compact(sheet.title) != "pgqp1":
-                    continue
-                for name, key, cell in target_table_rows(sheet, SUMMARY_SECTION, ("tCpk", "tPpk")):
-                    other = read.identity(sheet, PART_LABELS)
-                    if not part or not other:
-                        raise unable("PGQP1列有能力目标，但零件号未能唯一核实。")
-                    if part != other:
+        name_of_source = f"《{original_name(item)}》"
+        try:
+            with read.reading(item, PLAN_LAYOUTS, ("PGQP1",)):
+                for sheet in read.sheets():
+                    if compact(sheet.title) != "pgqp1":
                         continue
-                    wanted = metric(cell.value, target=True)
-                    rec = (name, key)
-                    if wanted is None or (rec in targets and targets[rec] != wanted):
-                        raise unable(f"PGQP1第{cell.row}行{key[1:]}目标未能唯一读取。")
-                    read.cite(sheet, cell.row, cell.column)
-                    targets[rec] = wanted
-    return targets
+                    for name, key, cell in target_table_rows(sheet, SUMMARY_SECTION, ("tCpk", "tPpk")):
+                        other = read.identity(sheet, PART_LABELS)
+                        if not part or not other:
+                            gaps.append(f"{name_of_source}列有能力目标，但零件号未能唯一核实")
+                            break
+                        if part != other:
+                            continue
+                        wanted = metric(cell.value, target=True)
+                        rec = (name, key)
+                        read.cite(sheet, cell.row, cell.column)
+                        targets[rec] = None if rec in targets and targets[rec] != wanted else wanted
+        except GuardStop as stop:
+            if stop.decision != Decision.UNABLE:
+                raise
+            gaps.append(name_of_source + stop.message.rstrip("。"))
+        if gap := read.facts.coverage_gap(item):
+            gaps.append(name_of_source + gap.rstrip("。"))
+    return targets, gaps
 
 
 @clause("PCE:3", title="能力值汇总清单及低于目标值行的反应计划", formats=FORMATS, read=read_report_tables)
 def row_targets_or_plan(read: ReportTableReads):
     ctx = read.scope
-    checked = low_rows = 0
+    checked = low_rows = covered_without_threshold = 0
     opens = []
     saw_summary = False
     if ctx.workbook is None:
@@ -205,7 +213,7 @@ def row_targets_or_plan(read: ReportTableReads):
                 continue
         saw_summary = True
         start, cols = table
-        overrides = target_overrides(read, read.identity(sheet, PART_LABELS))
+        overrides, target_gaps = target_overrides(read, read.identity(sheet, PART_LABELS))
         for r in range(start + 1, ws.max_row + 1):
             raw = {key: ws.cell(r, col).value for key, col in cols.items()}
             name = compact(raw.get("name"))
@@ -220,12 +228,22 @@ def row_targets_or_plan(read: ReportTableReads):
                 read.cite(sheet, r, cell.column)
                 plans.append(None if cell.value is None and read.uncomputed(sheet, r, cell.column) else cell.data_type != "e" and compact(cell.value) not in _EMPTY)
             planned = any_of(plans) if plans else False
+            if target_gaps:
+                # A valid plan on this row satisfies either side of the threshold
+                # branch. Otherwise an incomplete higher-precedence source can
+                # neither establish default compliance nor disprove it.
+                if planned is not True:
+                    opens.append(f"“{ws.title}”第{r}行客户能力目标未核全：" + "；".join(dict.fromkeys(target_gaps)))
+                else:
+                    covered_without_threshold += 1
+                continue
             below, unresolved = [], []
             comparisons: list[bool | None] = []
             for key, default in (("Cpk", _CPK), ("Ppk", _PPK)):
                 target_key = "t" + key
-                target = overrides.get((name, target_key))
-                if target is None:
+                if (name, target_key) in overrides:
+                    target = overrides[(name, target_key)]
+                else:
                     stated = raw.get(target_key)
                     target = default if compact(stated) in _EMPTY else metric(stated, target=True)
                 actual = metric(raw.get(key))
@@ -256,6 +274,8 @@ def row_targets_or_plan(read: ReportTableReads):
         return ng("文件中没有能力值汇总清单。", None)
     if not checked:
         return unknown("能力汇总没有可确认的特性行。", None)
+    if covered_without_threshold:
+        return ok(f"能力汇总共核对{checked}行；其中{covered_without_threshold}行客户目标未核全，但已有反应计划或备注。其他行达到目标或已有反应计划。", None)
     return ok(f"能力汇总共核对{checked}行，" + (f"{low_rows}行低于目标，均有反应计划或备注。" if low_rows else "全部达标，反应计划不适用。"), None)
 
 

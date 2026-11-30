@@ -105,18 +105,18 @@ def _operand(num, suffix, src, units, bare):
     return Quantity(dimension, Fraction(num) * scale, src, evidence)
 
 
-def _spec(form, triples, *, bare=False):
-    operands = []
-    for number, suffix, src, units in triples:
-        q = _operand(number, suffix, src, units, bare)
-        if isinstance(q, str):
-            return Reading(q)
-        operands.append(q)
-    if len({q.dimension for q in operands}) != 1:
+def _assemble(form: str, operands: tuple[Quantity | str, ...]) -> Reading:
+    """Validate the same dimension and bounds for all source layouts."""
+    values = []
+    for operand in operands:
+        if isinstance(operand, str):
+            return Reading(operand)
+        values.append(operand)
+    if len({q.dimension for q in values}) != 1:
         return Reading("incompatible_dimensions")
-    if form == "range" and operands[0].amount > operands[1].amount or form == "deviations" and operands[1].amount < operands[2].amount:
+    if form == "range" and values[0].amount > values[1].amount or form == "deviations" and values[1].amount < values[2].amount:
         return Reading("invalid_bounds")
-    return Reading("known", Spec(form, tuple(operands)))
+    return Reading("known", Spec(form, tuple(values)))
 
 
 def parse_spec(raw: TextAt, *, units=(), bare=False, diameter=False) -> Reading:
@@ -150,7 +150,7 @@ def parse_spec(raw: TextAt, *, units=(), bare=False, diameter=False) -> Reading:
         trailing, form = None, "scalar"
     else:
         return Reading("unsupported")
-    return _spec(form, [(num, unit or trailing, raw, units) for num, unit in tokens], bare=bare)
+    return _assemble(form, tuple(_operand(num, unit or trailing, raw, units, bare) for num, unit in tokens))
 
 
 def parse_split_spec(nominal: TextAt, deviations: TextAt, *, nominal_units=(), deviation_units=()):
@@ -173,15 +173,7 @@ def parse_split_spec(nominal: TextAt, deviations: TextAt, *, nominal_units=(), d
         operands = [(up, uu or lu), (lo, lu)]
     else:
         return Reading("unsupported")
-    q = n.value.operands[0]
-    uds = [_operand(v, u, deviations, deviation_units, False) for v, u in operands]
-    for t in uds:
-        if isinstance(t, str):
-            return Reading(t)
-        if t.dimension != q.dimension:
-            return Reading("incompatible_dimensions")
-    up, low = uds
-    return Reading("known", Spec("deviations", (q, up, low))) if up.amount >= low.amount else Reading("invalid_bounds")
+    return _assemble("deviations", (n.value.operands[0], *(_operand(v, u, deviations, deviation_units, False) for v, u in operands)))
 
 
 def same_spec_text(left: str, right: str) -> bool | None:

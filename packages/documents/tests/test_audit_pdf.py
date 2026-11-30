@@ -678,3 +678,28 @@ def test_same_obligation_across_clauses_is_counted_once_but_distinct_wrong_sourc
             assert f"删除《{name}》（原件零件号{part}）" in _chapter(text, "七、整改建议汇总")
         appendix = _chapter(text, "九、附录 · 检查项全量结果")
         assert "U:1·" in appendix and "U:2·" in appendix
+
+
+def test_w01_uses_the_exact_missing_part_not_the_first_rendered_document():
+    from documents.audit_pdf import _remediation_items
+
+    source = report_source()
+    base = source["audit"]["checks"][0]
+    source["precheck_warnings"] = [_warning("W01", "缺少同零件的《图纸》（零件号 B），跨文件比对未完成。")]
+    for order in (("A", "B"), ("B", "A")):
+        rows = []
+        for part in order:
+            check = deepcopy(base)
+            check["rule_item"]["id"] = part
+            check["finding"] = {"status": "NG", "locator": {"semantic": {"supply": {"kind": "missing", "document": "图纸", "part_number": part}}}}
+            rows.append(check)
+        source["audit"]["checks"] = rows
+        items = _remediation_items(source)
+        assert len(items) == 2
+        assert [item["action"] for item in items if any("预检 W01" in basis for basis in item["basis"])] == ["增补零件号 B 的《图纸》"]
+
+    # A wrong source is a separate replacement, not proof the missing-file warning is its basis.
+    rows[0]["finding"]["locator"]["semantic"]["supply"].update(kind="source_mismatch", found_part_number="A", found_file_version_id="wrong")
+    items = _remediation_items(source)
+    assert len(items) == 3
+    assert [item["action"] for item in items if any("预检 W01" in basis for basis in item["basis"])] == ["增补同零件的《图纸》（零件号 B）"]

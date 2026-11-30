@@ -81,15 +81,28 @@ def feature_match(row: PlanRow, name: str, spec: str) -> bool | None:
     if not key or not _fold(spec):
         return None
     values = [PlanFacts.spanned(row, col).strip() for col in CHARACTERISTIC_FIELDS]
-    if not any(key == _independent_name(value, spec) for value in values):
-        return False
-    candidates = [v for v in values if v and (v == values[-1] or _spec_like(v)) and _independent_name(v, spec) != key]
-    # A characteristic and a complete specification may be written together without changing rows.
-    for v in values:
-        if v and _independent_name(v, spec) == key:
-            if v.strip().endswith(spec.strip()):
+    anchors = False
+    candidates = []
+    for value in values:
+        # Split a written parenthesis independently of the expected value;
+        # otherwise a conflicting actual tolerance can masquerade as a new name.
+        inline = re.fullmatch(r"(.+?)[（(]([^()（）]+)[）)]", value)
+        if inline and _spec_like(inline[2]):
+            if _independent_name(inline[1]) == key:
+                anchors = True
+                candidates.append(inline[2])
+        elif _independent_name(value, spec) == key:
+            anchors = True
+            if value.endswith(spec.strip()):
                 candidates.append(spec)
-            candidates.extend(m[1] for m in re.finditer(r"[（(]([^()（）]+)[）)]", v) if _spec_like(m[1]))
+
+    if not anchors:
+        return False
+    for column, value in zip(CHARACTERISTIC_FIELDS, values, strict=True):
+        if value and (column == SPECIFICATION or _spec_like(value)) and not _independent_name(value):
+            candidates.append(value)
+        elif column == SPECIFICATION and value and _independent_name(value, spec) != key:
+            candidates.append(value)
     if not candidates:
         return None
 
@@ -100,7 +113,8 @@ def feature_match(row: PlanRow, name: str, spec: str) -> bool | None:
             return same_spec_text(value, spec)
         return False
 
-    return any_of(equal(value) for value in candidates)
+    comparisons = {equal(candidate) for candidate in candidates}
+    return comparisons.pop() if len(comparisons) == 1 else None
 
 
 def drawing_rows(rows: list[PlanRow], feature: DrawingFeature, *, unique: bool) -> list[PlanRow] | None:
