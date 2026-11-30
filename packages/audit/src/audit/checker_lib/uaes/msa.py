@@ -24,12 +24,10 @@ from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
-from audit.tools.row_fields import header_rows
+from audit.tools.quantity_ir import TextAt, parse_spec, parse_split_spec
+from audit.tools.row_fields import header_rows, split_unit_header
 
 _MSA, _PGQP1, _CP, _LISTS = "测量系统分析评价", "E12", "控制计划", ("过程特殊特性清单", "T12")
-
-
-_PART = re.compile(r"(?<![0-9A-Za-z])F[0-9A-Z]{9}(?![0-9A-Za-z])")
 
 
 # The placeholder list of MSA:1/MSA:2, compared after width folding, spaces removed and case folded.
@@ -138,10 +136,10 @@ def gauge_family(name: str) -> str | None:
 def gauge_kind(name: str) -> str:
     """counting, variable, mixed (written across both kinds: MSA:2 hands it to engineering) or unknown."""
     words = _c(name)
-    counting = any(term in words for term in _COUNTING)
+    counting = any(term in words for term in (*_COUNTING, "计数型", "环规", "螺纹规"))
     variable = any(spelling in words for spellings in _VARIABLE.values() for spelling in spellings)
     # "通止塞规" reads as a go/no-go gauge or as a combined fixture: written across kinds.
-    if ("通止" in words and "通止规" not in words) or "+" in words:
+    if ("通止" in words and "通止规" not in words and "计数型" not in words) or "+" in words:
         return "mixed"
     if counting and variable:
         return "mixed"
@@ -185,7 +183,6 @@ class Report:
     kind: str  # GRR, Kappa, Attr (counting study without a Kappa value), Cgk
     item: Any
     where: str
-    parts: set[str] = field(default_factory=set)
     names: list[str] = field(default_factory=list)
     numbers: list[str] = field(default_factory=list)
     characteristic: str = ""
@@ -205,7 +202,10 @@ class Report:
     # Separately anchored conclusion and metric evidence.
     result_cells: tuple = ()
     identity_cells: tuple = ()
-    dimension_units: frozenset[str] = frozenset()
+    parameter_sources: tuple[TextAt, ...] = ()
+    limit_sources: tuple[TextAt, ...] = ()
+    parameter_units: tuple[TextAt, ...] = ()
+    limit_units: tuple[TextAt, ...] = ()
     supports: dict[str, list[str]] = field(default_factory=dict)
     pdf_evidence: list[EvidenceSource] = field(default_factory=list)
 
@@ -239,84 +239,11 @@ class PlanRow:
     values: dict[str, str]
     place: Any = None
     fields: dict[str, Place] = field(default_factory=dict)
+    part_number: str = ""
 
     @property
     def gauge(self) -> str:
         return self.values.get("量具名称", "")
-
-
-_PARAMETER = ("测量参数", "Measure parameter", "Measuring parameter", "特性", "特 性", "Denote Requirement", "标注要求")
-
-
-_LIMIT = ("参数规格", "Parameter specification")
-
-
-_UNIT_LABEL = ("测量单位", "测量参数单位", "measurement unit", "unit of measurement")
-
-
-_LINEAR_UNIT = r"(?:mm|μm|um|毫米|微米)"
-
-
-def linear_unit(value: str | None) -> str | None:
-    unit = _c(value or "")
-    return {"mm": "mm", "毫米": "mm", "μm": "μm", "um": "μm", "微米": "μm"}.get(unit)
-
-
-# A linear specification is evidence only when both endpoints and a unit can
-# be read. Never borrow a unit from the other document or from a sibling value.
-_MAG = r"(?:\d+(?:\.\d*)?|\.\d+)"
-
-
-_NOMINAL = rf"([+-]?{_MAG})"
-
-
-_TOL = rf"(?:±({_MAG})|\+({_MAG})/-({_MAG}))"
-
-
-_RANGE = re.compile(rf"{_NOMINAL}[-–~至]{_NOMINAL}({_LINEAR_UNIT})?")
-
-
-_COMBINED = re.compile(rf"{_NOMINAL}{_TOL}({_LINEAR_UNIT})?")
-
-
-_SINGLE = re.compile(rf"{_NOMINAL}({_LINEAR_UNIT})?")
-
-
-_SCALE = {"mm": Decimal(1000), "μm": Decimal(1)}
-
-
-def length_bounds(raw: str, limits: tuple, declared: frozenset[str]):
-    """Read one complete length specification in µm; an unbound or conflicting unit is not evidence."""
-
-    def scale(suffix):
-        sources = declared | ({linear_unit(suffix)} if suffix else set())
-        return _SCALE.get(next(iter(sources))) if len(sources) == 1 else None
-
-    value = _c(raw).replace("−", "-")
-    if not limits and (interval := _RANGE.fullmatch(value)):
-        factor = scale(interval[3])
-        if factor and Decimal(interval[1]) <= Decimal(interval[2]):
-            return Decimal(interval[1]) * factor, Decimal(interval[2]) * factor
-    if not limits and (both := _COMBINED.fullmatch(value)):
-        nominal, symmetric, upper, lower, suffix = both.groups()
-        nominal_scale = tol_scale = scale(suffix)
-    elif len(limits) == 1 and (single := _SINGLE.fullmatch(value)):
-        deviation = _c(limits[0]).strip("()").replace("−", "-")
-        # In a standalone field the upper deviation may be written unsigned.
-        if "/" in deviation and not deviation.startswith("+"):
-            deviation = "+" + deviation
-        tol = re.fullmatch(rf"{_TOL}({_LINEAR_UNIT})?", deviation)
-        if not tol:
-            return None
-        nominal, suffix = single.groups()
-        symmetric, upper, lower, tol_suffix = tol.groups()
-        nominal_scale, tol_scale = scale(suffix), scale(tol_suffix)
-    else:
-        return None
-    if nominal_scale and tol_scale:
-        n = Decimal(nominal) * nominal_scale
-        return n - Decimal(symmetric or lower) * tol_scale, n + Decimal(symmetric or upper) * tol_scale
-    return None
 
 
 _SUPPORT = {
@@ -485,9 +412,13 @@ class MsaFacts(TableRead):
             for sheet in Table(ctx).find_sheets(sheet_name, on_missing=Decision.IGNORE):
                 try:
                     section = sheet.section(section_name)
-                except GuardStop:
-                    continue
-                values.extend(text for row in section.rows(column) if (text := _text(row.value(column))))
+                    for row in section.rows(column):
+                        if text := _text(row.value(column)):
+                            values.append(text)
+                except GuardStop as stop:
+                    if stop.decision != Decision.UNABLE:
+                        raise
+                    self.facts.unread_section(item, sheet, section_name)
         return values
 
     def operation_rows(
@@ -507,13 +438,17 @@ class MsaFacts(TableRead):
                 try:
                     section = sheet.section(section_name)
                     columns = section.columns(optional=(owner,))
-                except GuardStop:
+                    rows = list(section.rows(method))
+                except GuardStop as stop:
+                    if stop.decision == Decision.ERR:
+                        raise
+                    self.facts.unread_section(item, sheet, section_name)
                     continue
-                rows = list(section.rows(method))
                 if not rows:
                     continue
                 count += len(rows)
                 if owner not in columns:
+                    self.facts.unread_section(item, sheet, owner)
                     continue
                 has_owner = True
                 owner_col = columns[owner].header_col
@@ -667,8 +602,12 @@ class MsaFacts(TableRead):
 
     def pgqp1_rows(self, ctx: RuleContext, item: Any, *, exact_part: bool = False) -> tuple[list[tuple[int, str, str, str]], set[str], bool]:
         """((row, item, SC value, equipment) of the important-characteristic list, part numbers, whether a PGQP1 sheet exists)."""
-        rows, parts, sheets = [], set(), False
-        with self.open_item(item, pgqp1):
+        rows: list[tuple[int, str, str, str]] = []
+        parts: set[str] = set()
+        sheets = False
+        with self.open_item(item, pgqp1, allow_empty_pdf=True):
+            if ctx.workbook is None:
+                return rows, parts, sheets
             for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
                 sheets = True
                 parts |= {(value.strip() if exact_part else _c(value).upper()) for value in self.glabel(self.grid(ctx, sheet.ws), capability.PGQP1_PART) if _c(value) not in _PLACEHOLDERS}
@@ -697,13 +636,16 @@ class MsaFacts(TableRead):
             for (row, column), text in sorted(grid.items()):
                 word = _c(text)
                 if re.fullmatch(r"cg=?", word) or re.fullmatch(r"cgk=?", word):
-                    measured = next(((col, Decimal(_c(v))) for col, v in self.right(grid, row, column, gap=6) if re.fullmatch(r"-?\d+(\.\d+)?", _c(v))), None)
+                    merged = ctx.ops.get_detailed_merge_info(ws, row, column)
+                    value_col = (merged.max_col if merged else column) + 1
+                    value = _c(grid.get((row, value_col)))
+                    measured = (value_col, Decimal(value)) if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", value) else None
                     if measured is not None:
                         self.cite(ws, row, measured[0])
                     (cgks if word.startswith("cgk") else cgs).append((row, column, measured[1] if measured else None))
                 elif "要求" in word and "cg" in word:
                     self.cite(ws, row, column)
-                    requirement.extend(Decimal(n) for n in re.findall(r"\d+\.\d+", _text(text)))
+                    requirement.extend(Decimal(n) for n in re.findall(r"(?<![\w.])([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?![\w.])", _text(text)))
                 elif "是否合适" in word:
                     marks = self.right(grid, row, column, gap=8)
                     for index, (col, value) in enumerate(marks):
@@ -715,7 +657,10 @@ class MsaFacts(TableRead):
                             judged = False
             used = set()
             for row, column, cg in cgs:
-                pair = next(((r, c, v) for r, c, v in cgks if (r, c) not in used and 0 <= r - row <= 5), None)
+                # One block is one contiguous run of metric rows in the same label/value column pair.
+                # Neither distance alone nor a neighbouring study can complete a missing index.
+                following = next((r for r in range(row + 1, ws.max_row + 1) if grid.get((r, column)) or not any(rr == r for rr, _ in grid)), None)
+                pair = next(((r, c, v) for r, c, v in cgks if (r, c) not in used and c == column and r == following), None)
                 if pair is not None:
                     used.add(pair[:2])
                     if pair[2] is None:
@@ -785,6 +730,8 @@ class MsaFacts(TableRead):
                     tables.append(table)
                     last_row = max((r for r, _c in grid), default=header)
                     headings = {c: grid[(header, c)] for r, c in grid if r == header}
+                    ids = {compact(label) for label in resources.PART_NUMBER_FIELDS}
+                    id_columns = [c for c, label in headings.items() if compact(label).rstrip(":") in ids]
                     self.cite(ws, header, columns["量具名称"])
                     self.cite(ws, header, columns["特性名称"])
                     table["extra"] = {c: text for c, text in headings.items() if c not in columns.values() and "备注" not in _c(text)}
@@ -800,7 +747,12 @@ class MsaFacts(TableRead):
                         values["_extra"] = "；".join(f"{_text(headings[c])}" for c in table["extra"] if not grid.get((row, c)))
                         place = Place.of(f"“{ws.title}”第{row}行", ws, row, columns.get("量具名称") or columns.get("序号") or 1)
                         fields = {name: Place.of(name, ws, row, col) for name, col in columns.items()}
-                        rows.append(PlanRow(item, ws.title, row, values, place, fields))
+                        numbers = {grid.get((row, c), "").strip() for c in id_columns}
+                        for c in id_columns:
+                            self.cite(ws, header, c)
+                            self.cite(ws, row, c)
+                        part = next(iter(numbers)) if len(numbers) == 1 else ""
+                        rows.append(PlanRow(item, ws.title, row, values, place, fields, part if _c(part) not in _PLACEHOLDERS | _DECLARED_NA else ""))
         return rows, tables
 
     def list_part_heading(self, ctx: RuleContext, item: Any) -> bool:
@@ -840,23 +792,22 @@ class MsaFacts(TableRead):
         report = Report(kind, item, f"“{ws.title}”", title=title)
         text = " ".join(grid.values())
         report.text = _c(text)
-        report.parts = set(_PART.findall(unicodedata.normalize("NFKC", text).upper()))
         gauge_cells = [(r, c, value) for r, c, value in self.label_cells(grid, (*resources.GAUGE_NAME, "名称 Object", "测量工具名称")) if _c(value) not in _PLACEHOLDERS]
         report.names = [value for _r, _c2, value in gauge_cells]
         report.numbers = [value for value in self.glabel(grid, (*resources.GAUGE_NUMBER, "编号")) if _c(value) not in _PLACEHOLDERS]
         # A dimension unit belongs to a declared measurement field or to an
         # explicit measurement-unit field, never to the gauge range or the plan.
-        dimension_labels = {compact(label): field for field, aliases in (("parameter", _PARAMETER), ("limit", _LIMIT), ("unit", _UNIT_LABEL)) for label in aliases}
+        dimension_labels = {compact(label): field for field, aliases in resources.MEASUREMENT_FIELDS.items() for label in aliases}
         data: dict[str, list[tuple[int, int, str]]] = {"parameter": [], "limit": [], "unit": []}
-        unit_places = []
+        unit_places: dict[str, list[tuple[int, int, str]]] = {"parameter": [], "limit": []}
         for (row, col), text in grid.items():
             heading, _, inline = _text(text).partition(":")
-            unit = re.fullmatch(r"(.+?)\s*\(([^()]+)\)", heading)
-            field = dimension_labels.get(compact(unit[1] if unit else heading))
+            label, unit = split_unit_header(heading)
+            field = dimension_labels.get(compact(label))
             if not field:
                 continue
             if unit and field != "unit":
-                unit_places.append((row, col, unit[2]))
+                unit_places[field].append((row, col, unit))
             if inline.strip():
                 data[field].append((row, col, inline.strip()))
             else:
@@ -875,17 +826,30 @@ class MsaFacts(TableRead):
                 scope.add(after)
             if after in value_rows:
                 scope.add(before)
-        unit_places.extend(cell for cell in data["unit"] if cell[0] in scope)
+        common = [cell for cell in data["unit"] if cell[0] in scope]
+
+        def located(cells):
+            return tuple(TextAt(text, self.facts.cite(ws, r, c)) for r, c, text in cells)
+
+        report.parameter_sources, report.limit_sources = located(parameter_cells), located(limit_cells)
         characteristic = [value for _, _, value in parameter_cells]
-        units = {linear_unit(text) or "unresolved" for _, _, text in unit_places if _c(text) not in _PLACEHOLDERS}
-        report.dimension_units = frozenset(units)
-        report.study_cells = tuple(dict.fromkeys((ws, r, c) for r, c, _ in (*parameter_cells, *limit_cells, *unit_places)))
+        report.parameter_units, report.limit_units = located([*unit_places["parameter"], *common]), located([*unit_places["limit"], *common])
+        report.study_cells = tuple(dict.fromkeys((ws, r, c) for r, c, _ in (*parameter_cells, *limit_cells, *unit_places["parameter"], *unit_places["limit"], *common)))
         report.studied = tuple(v for v in characteristic if _c(v) not in _PLACEHOLDERS)
         limits = [value for _, _, value in limit_cells]
         report.limits = tuple(v for v in limits if _c(v) not in _PLACEHOLDERS)
         characteristic += limits
-        subjects = self.label_cells(grid, ("零件号", "零件名称", "零件编号", "Part No.", "Part Number", "Part Name", "Product number", "测量对象: Measurement object"))
-        subject_cells = [(r, c, v.strip()) for r, c, v in subjects if re.fullmatch(r"[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*", v.strip()) and any(ch.isdigit() for ch in v)]
+        id_labels = {compact(label) for label in resources.PART_NUMBER_FIELDS}
+        subject_cells = []
+        for (r, c), text in grid.items():
+            label, _, inline = _text(text).partition(":")
+            if compact(label) not in id_labels:
+                continue
+            merged = ctx.ops.get_detailed_merge_info(ws, r, c)
+            vc = c if inline.strip() else (merged.max_col if merged else c) + 1
+            v = inline.strip() or grid.get((r, vc), "")
+            if v and _c(v) not in _PLACEHOLDERS | _DECLARED_NA:
+                subject_cells.append((r, vc, v.strip()))
         report.subject_codes = frozenset(v for _r, _c2, v in subject_cells)
         report.identity_cells = tuple(dict.fromkeys((ws, r, c) for r, c, _value in (*subject_cells, *gauge_cells)))
         report.characteristic = " ".join(value for value in characteristic if _c(value) not in _PLACEHOLDERS)
@@ -1005,7 +969,6 @@ class MsaFacts(TableRead):
 
             if any("重复性及再现性分析报告" in _c(line) or "gr&r报告" == _c(line) for line in lines):
                 report = Report("GRR", item, f"第{number}页", title=head, text=_c(text))
-                report.parts = set(_PART.findall(text.upper()))
                 for box, raw in regions:
                     label, _sep, inline = re.split(r"([:：=])", raw, maxsplit=1) if re.search(r"[:：=]", raw) else (raw, "", "")
                     role = compact(label)
@@ -1048,7 +1011,15 @@ class MsaFacts(TableRead):
                 existing = records.get(key)
                 if existing is None:
                     report = Report("Attr", item, f"第{number}页起（Record No {key}）", title=head)
-                    report.parts = set(_PART.findall(text.upper()))
+                    for box, raw in regions:
+                        label, _, inline = unicodedata.normalize("NFKC", raw).partition(":")
+                        if compact(label) not in {"partnumber", "partno.", "partno", "零件号"}:
+                            continue
+                        adjacent = row_values(box)
+                        if inline.strip() or adjacent:
+                            target, value = (box, inline.strip()) if inline.strip() else adjacent[0]
+                            report.subject_codes |= {value.strip()}
+                            cite_value(report, target, label, value)
                     report.names = [after("Gage Name", 3)] if after("Gage Name", 3) else []
                     gauge_number = after("Gage Number", 3)
                     report.numbers = [gauge_number] if _c(gauge_number) not in _PLACEHOLDERS else []
@@ -1091,6 +1062,9 @@ def characteristic_match(name: str, requirement: str, report: Report, *, unique_
     if not written:
         return None
 
+    if re.match(r"^[φΦ⌀Øø+−.\d-]", _text(requirement)) and len(report.studied) == 1 and re.match(r"^[φΦ⌀Øø+−.\d-]", _text(report.studied[0])):
+        result = match_bounds(requirement, report.studied[0], report)
+        return result if unique_requirement or result is False else None
     target = _dimension(_c(requirement))
     readings = [_dimension(w) for w in written]
     if target and all(v and v[0] == target[0] and v[1] != target[1] for v in readings):
@@ -1111,7 +1085,7 @@ def plan_feature_match(feature: str, report: Report) -> bool | None:
     """The report must study the plan characteristic, not just mention a gauge or a number."""
     if not report.studied:
         return False if not report.limits else None
-    observed = {_c(v) for v in report.studied}
+    observed = {_text(v) for v in report.studied}
     if len(observed) != 1:
         return None
     written = next(iter(observed))
@@ -1120,11 +1094,24 @@ def plan_feature_match(feature: str, report: Report) -> bool | None:
         return None
     # A named characteristic can be matched literally. An isolated number,
     # range or nominal/tolerance must establish the full physical interval.
-    numeric = expected.replace("−", "-")
-    if any(pattern.fullmatch(numeric) for pattern in (_RANGE, _COMBINED, _SINGLE)):
-        wanted = length_bounds(expected, (), frozenset())
-        seen = length_bounds(written, report.limits, getattr(report, "dimension_units", frozenset()))
-        return wanted == seen if wanted is not None and seen is not None else None
-    if written == expected:
+    if re.match(r"^[φΦ⌀Øø+−.\d-]", _text(feature)):
+        return match_bounds(feature, written, report)
+    if _c(written) == expected:
         return True
     return characteristic_match(feature, feature, report, unique_name=True, unique_requirement=True)
+
+
+def match_bounds(feature, written, report):
+    expected = parse_spec(TextAt(feature), diameter=True).value
+    if not expected or expected.bounds() is None:
+        return None
+    nominal = next((src for src in report.parameter_sources if _text(src.text) == written), TextAt(written, report.where))
+    if len(report.limits) == 1:
+        limit = next((src for src in report.limit_sources if _text(src.text) == report.limits[0]), TextAt(report.limits[0], report.where))
+        data = parse_split_spec(nominal, limit, nominal_units=report.parameter_units, deviation_units=report.limit_units)
+        observed = data.value.bounds() if data.value else None
+    elif not report.limits and (spec := parse_spec(nominal, units=report.parameter_units, diameter=True).value):
+        observed = spec.bounds()
+    else:
+        observed = None
+    return observed == expected.bounds() if observed and observed[0] == expected.bounds()[0] else None

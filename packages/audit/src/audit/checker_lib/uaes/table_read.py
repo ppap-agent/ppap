@@ -8,7 +8,7 @@ from typing import Any, Literal, TypeVar
 from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
-from documents.pdf.observations import graphic_inside, workbook_cell_sources
+from documents.pdf.observations import graphic_inside
 
 from audit.checker_lib.excel import load_workbook
 from audit.checker_lib.uaes.evidence import OriginalReads
@@ -17,6 +17,8 @@ from audit.clauses import Finish, Verdict
 from audit.contracts import AuditInput, GroupContextInput, SupplyNeed
 from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.rule_engine.contracts import RuleResource
+from audit.engine.rule_engine.fluent import Row
+from audit.tools.audit_ir import FieldFact, read_field
 
 
 class TableRead:
@@ -27,8 +29,7 @@ class TableRead:
         self.scope = facts.scope
         self.target = batch.by_audit_id[doc.file_version_id]
         self._formulas: dict[str, Any] = {}
-        self._tolerances: dict[str, float] = {}
-        self.supply: SupplyNeed | None = None
+        self.supply_needs: list[SupplyNeed] = []
 
     def batch_files(self, *kinds: str) -> list[AuditInput]:
         return list({item.audit_id: item for kind in kinds for item in self.batch.get_files_by_type(kind) if item.audit_id != self.target.audit_id}.values())
@@ -39,27 +40,21 @@ class TableRead:
     def cite(self, sheet: Any, row: int, column: int) -> None:
         self.facts.cite(sheet, row, column)
 
+    def field(self, row: Row, role: str) -> FieldFact:
+        """Read only the selected column. The physical header and merged value anchor both survive."""
+        return read_field(row, role, cite=self.facts.cite, uncomputed=self.uncomputed)
+
     def page_region(self, sheet: Sheet, row: int, column: int) -> tuple[int, list[float]] | None:
         """Locate the merged anchor in the source PDF, never use a converted workbook address as PDF evidence."""
-        version = self.scope.version_for_worksheet(sheet.ws)
-        original, layout = self.facts.originals[version]
-        if original.path.suffix.lower() != ".pdf":
-            return None
-        if version not in self._tolerances:
-            cells, tol = workbook_cell_sources(str(original.path), layout, sheet.ws.parent)
-            self.facts.page_cells[version] = cells
-            self._tolerances[version] = tol
-        merged = self.scope.ops.get_detailed_merge_info(sheet.ws, row, column)
-        anchor = (merged.min_row, merged.min_col) if merged else (row, column)
-        return self.facts.page_cells[version].get((sheet.ws.parent.worksheets.index(sheet.ws), *anchor))
+        return self.facts.pdf_cell(sheet.ws, row, column)[0]
 
     def drawn(self, sheet: Sheet, row: int, column: int) -> bool | None:
         version = self.scope.version_for_worksheet(sheet.ws)
         original, _ = self.facts.originals[version]
         if original.path.suffix.lower() != ".pdf":
             return False
-        region = self.page_region(sheet, row, column)
-        return None if region is None else graphic_inside(str(original.path), *region, self._tolerances[version])
+        region, tolerance = self.facts.pdf_cell(sheet.ws, row, column)
+        return None if region is None else graphic_inside(str(original.path), *region, tolerance)
 
     def uncomputed(self, sheet: Sheet, row: int, column: int) -> bool:
         version = self.scope.version_for_worksheet(sheet.ws)
@@ -68,18 +63,25 @@ class TableRead:
             return False
         if version not in self._formulas:
             self._formulas[version] = load_workbook(str(original.path), formulas=True)
-        value = self._formulas[version][sheet.title].cell(row, column).value
-        return isinstance(value, str) and value.startswith("=")
+        merged = self.scope.ops.get_detailed_merge_info(sheet.ws, row, column)
+        if merged:
+            row, column = merged.min_row, merged.min_col
+        return self._formulas[version][sheet.title].cell(row, column).data_type == "f"
 
     def unread_pages(self) -> list[int]:
         return scanned_pages(str(self.doc.path))
 
     def need(self, document: str, *, part: str | None = None, found: str | None = None) -> None:
-        if self.supply is None:
-            self.supply = SupplyNeed(kind="source_mismatch" if found else "missing", document=document, part_number=part, found_part_number=found)
+        obligation = SupplyNeed(kind="source_mismatch" if found else "missing", document=document, part_number=part, found_part_number=found)
+        if obligation not in self.supply_needs:
+            self.supply_needs.append(obligation)
 
     def finish(self, decision: Verdict) -> Verdict:
-        return self.facts.finish(replace(decision, supply=(decision.supply or self.supply) if decision.status == "NG" else decision.supply, priority=decision.priority or "P1"))
+        needs: list[SupplyNeed] = []
+        for need in (decision.supply, *decision.supply_needs, *(self.supply_needs if decision.status == "NG" else ())):
+            if need is not None and need not in needs:
+                needs.append(need)
+        return self.facts.finish(replace(decision, supply=next(iter(needs), None), supply_needs=tuple(needs), priority=decision.priority or "P1"))
 
     def close(self) -> None:
         for book in self._formulas.values():
@@ -108,6 +110,7 @@ def read_tables(
                     # The declared fallback has no table at all. Only original-page observations can establish a positive verdict;
                     # a partial conversion, when used, retains its normal coverage limitation.
                     facts.limitation = ""
+                    facts.conversion = None
             reader = reader_type(doc, batch, facts)
             cleanup.callback(reader.close)
             yield reader, reader.finish

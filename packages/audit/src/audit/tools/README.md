@@ -7,7 +7,7 @@
 | 定位 | `audit.tools.locate` | `source_title_location(data, ("控制计划",))` | 文档自身标题的原件位置。找不到时返回 `None`。 |
 | 定位 | `audit.tools.locate` | `form_labels(doc, "测量比较报告", signers, layout=layout, rows=10000, columns=10000)` | 标题及签署栏的位置、缺失标签和未能读取的内容。 |
 | 定位 | `audit.tools.locate` | `title_key("控制计划（V2）")` | 用于完整标题匹配的规范文本。 |
-| 定位 | `audit.tools.table_layout` | `strict_section(sheet, section_name, *required, optional=...)` | 用声明的角色确定同一行列位置，返回可直接遍历的 Fluent 区域和列；重叠、重复或冲突保留待确认。 |
+| 定位 | `audit.tools.table_layout` | `strict_section(sheet, section_name, *required, optional=..., unit_roles=...)` | 用声明的角色确定同一行列位置；仅对明确允许的量值列解析表头单位，保留原表头。重叠、重复或冲突保留待确认。 |
 | 读取 | `audit.tools.binary` | `read_header(doc)` | 原件实际编码、字节范围和容器信息，不由后缀判断编码。 |
 | 读取 | `audit.tools.form_fields` | `selected(observation, "选项", exactly_one=True)` | 保留原件可核实的勾选、是否满足数量要求和原始摘录，也可用 `presence`、`filled` 核对必需栏。 |
 | 读取 | `audit.tools.read` | `worksheets(ctx)` | 按原件顺序读取所有工作表，共用本条款的单元格依据。 |
@@ -31,6 +31,11 @@
 | 同批 | `audit.tools.batch` | `version_of(item)` | 本轮文件版本。旧输入使用其审核输入 ID。 |
 | 同批 | `audit.tools.batch` | `kind_matches("E07", ("照片",), customer="UAES")` | 按指定客户登记的文件类型名称及别名查找。 |
 | 同批 | `audit.tools.batch` | `counterpart_kind_matches("PFMEA", names, customer="UAES")` | 同批对端还可用登记为同一文件类型的其他名称匹配。 |
+| 读取 | `audit.tools.audit_ir` | `read_field(row, role, cite=..., uncomputed=...)` | `FieldFact` 保留字段值和表头各自的位置、状态及单位声明；`SourceCoverage` 保留被选原件的读取限制。只携带事实。 |
+| 定位 | `audit.tools.label_binding` | `bind_label(...).located(sheet, cell)` | 绑定显式标签，原格内联值或合并标签紧邻格；不跳到另一个字段。 |
+| 读取 | `audit.tools.quantity_ir` | `parse_spec(TextAt("11±0.1 mm"))` | 有明确单位的完整规格，保留分量与单位出处；用 `.components()` 或 `.bounds()` 选择比较表示。 |
+| 读取 | `audit.tools.quantity_ir` | `parse_split_spec(TextAt("11 mm"), TextAt("±100 μm"))` | 名义值与偏差来自不同字段时按各自证据读取，不能拼接或借单位。 |
+| 比对 | `audit.tools.quantity_ir` | `same_spec_text("10±0.1", "110±0.1")` | 完整规格不匹配；未带单位的写法比较不是物理单位推断。 |
 | 比对 | `audit.tools.compare` | `all_of(values)`、`any_of(values)` | 组合真、假、未知。全部满足遇到反例即为假，任一满足遇到实例即为真。空输入返回未知。 |
 | 比对 | `audit.tools.compare` | `compact(" Ａ B：")` | `"ab"`。保留零和布尔值的文字。 |
 | 比对 | `audit.tools.compare` | `label_key(0)` | `""`。在查找文字标签时忽略零和假值。 |
@@ -43,7 +48,7 @@
 | 比对 | `audit.tools.records` | `single(records)` | 只有一条记录时返回该记录，否则返回未知。 |
 | 比对 | `audit.tools.records` | `matching_indices(row, peers, key=primary, tie_break=secondary)` | 比对完整主键；只有次键完整且唯一时才解歧。 |
 
-规则组合：`audit.tools.rules.require(condition, passed=..., failed=..., unknown=...)` 给三值条件绑定理由；`rule_all(*requirements)` 合并同条款内的独立条件，保留所有未满足的理由。组合完成后由条款附上原件依据、范围和整改信息。传入的子条件不能各自携带这些输出元数据。
+规则组合：`audit.tools.rules.require(condition, passed=..., failed=..., unknown=...)` 给三值条件绑定理由；`rule_all(*requirements)` 合并同条款内的独立条件，保留所有未满足的理由。组合完成后由条款附上原件依据、范围和整改信息。传入的子条件不能各自携带这些输出元数据。全部子条件由 `require` 产生时，另记已得出真或假的断言数，不覆盖原证据检查数和扫描范围。混入旧式判定时不从其引文推算断言数。
 
 UAES 表单在 `audit.checker_lib.uaes.tables` 中共用 `filled_cells(sheet)`、`cell_text(cell)` 和 `cited_cell(ctx, ws, row, column)`。它们分别用于筛选候选单元格、比较候选文本、取得合并区域的原件锚点与值。
 

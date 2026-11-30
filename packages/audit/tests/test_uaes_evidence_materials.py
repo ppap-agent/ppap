@@ -74,7 +74,7 @@ def test_drawing_joins_the_unique_part_before_checking_name(tmp_path):
 
     form = workbook(tmp_path / "item.xlsx", "装配件 材料及分供方清单", [["UAES项目编号：\nUAES Project No.:", "P75"], ["零件名称:\nPart Name:", "衬套"], ["零件号:\nPart No:", "b75-X"]])
     for number, status in (("b 75-X", "PASS"), ("B75-X", "NG")):
-        path = workbook(tmp_path / "ref.xlsx", "原图", [["图纸"], ["项目", "P75"], ["图号", number], ["名称", "衬套"]])
+        path = workbook(tmp_path / "ref.xlsx", "原图", [["图纸"], ["项目", "P75"], ["零件号", number], ["名称", "衬套"]])
         result = clause_3(form, reference(path, "图纸"))
         assert result.status == status, result.suggestions
         assert result.supply is None if status == "PASS" else result.supply.part_number == "b75-X"

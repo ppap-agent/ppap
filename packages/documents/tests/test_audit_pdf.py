@@ -425,6 +425,26 @@ def test_every_check_is_listed_and_remediation_holds_only_failed_items_merged_by
         assert "需补交或换交的关联文件：2份" in _chapter(text, "三、问题总览")
 
 
+def test_one_clause_retains_two_independent_supply_obligations():
+    source = report_source()
+    check = deepcopy(source["audit"]["checks"][0])
+    first = {"kind": "missing", "document": "测量报告", "part_number": "A"}
+    second = {**first, "part_number": "B"}
+    check["finding"] = {
+        "status": "NG",
+        "suggestions": "A 和 B 均缺少各自的报告。",
+        "locator": {"semantic": {"supply": first, "supply_needs": [first, second]}},
+    }
+    source["audit"]["checks"] = [check]
+    source["audit"]["counts"] = {"pass_count": 0, "ng_count": 1, "unknown_count": 0}
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        text = "".join(_pages(document))
+        assert "需补交或换交的关联文件：2份" in _chapter(text, "三、问题总览")
+        for part in ("A", "B"):
+            assert f"补交：零件号{part}的《测量报告》" in _chapter(text, "六、状态登记")
+            assert f"增补零件号{part}的《测量报告》" in _chapter(text, "七、整改建议汇总")
+
+
 def test_all_pass_report_says_no_remediation_and_no_supply():
     source = report_source()
     audit = source["audit"]
@@ -625,3 +645,36 @@ def test_one_action_is_one_point_and_a_precheck_request_joins_the_ng_that_asks_f
     # The precheck asks for the same flow chart: no second point, its basis joins the NG.
     assert "增补同零件的《过程流程图》" not in remediation and "依据：预检W01" in remediation
     assert "本次无P2项" in remediation
+
+
+def test_same_obligation_across_clauses_is_counted_once_but_distinct_wrong_sources_are_not():
+    source = report_source()
+    source["originals"].update({"wrong-1": "旧提交甲.xlsx", "wrong-2": "旧提交乙.xlsx"})
+    missing = {"kind": "missing", "document": "采购件质量计划（PGQP1）", "part_number": "A"}
+    mismatches = [
+        {"kind": "source_mismatch", "document": "测量报告", "part_number": "A", "found_part_number": part, "found_file_version_id": version} for part, version in (("B", "wrong-1"), ("C", "wrong-2"))
+    ]
+    base = source["audit"]["checks"][0]
+    checks = []
+    for clause, cell in (("U:1", "A2"), ("U:2", "B9")):
+        check = deepcopy(base)
+        check["rule_item"]["id"] = clause
+        check["evidence"][0]["locator"]["cell"] = cell
+        check["finding"] = {
+            "status": "NG",
+            "suggestions": "缺计划，另有两个错件。",
+            "locator": {"semantic": {"supply": missing, "supply_needs": [missing, *mismatches]}},
+        }
+        checks.append(check)
+    source["audit"]["checks"] = checks
+    source["audit"]["counts"] = {"pass_count": 0, "ng_count": 2, "unknown_count": 0}
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        text = "".join(_pages(document))
+        assert "需补交或换交的关联文件：3份" in _chapter(text, "三、问题总览")
+        status = _chapter(text, "六、状态登记")
+        assert status.count("补交：零件号A的《采购件质量计划（PGQP1）》") == 1
+        for name, part in (("旧提交甲.xlsx", "B"), ("旧提交乙.xlsx", "C")):
+            assert f"当前错件：《{name}》（原件零件号{part}）" in status
+            assert f"删除《{name}》（原件零件号{part}）" in _chapter(text, "七、整改建议汇总")
+        appendix = _chapter(text, "九、附录 · 检查项全量结果")
+        assert "U:1·" in appendix and "U:2·" in appendix

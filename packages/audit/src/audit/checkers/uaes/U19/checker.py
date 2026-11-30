@@ -44,7 +44,7 @@ def clause_1(report: ApprovalReport) -> Verdict:
     if approvals == {"full_approval"} and not stated & {"deviation", "out_of_tolerance", "rectification_commitment"}:
         route = basis + "按完全认可路径判定；"
         na = "偏差认可汇总清单、整改期限、临时偏差有效期、两处期限一致性四项在完全认可路径下无判定对象，记不适用（仅作提醒）。"
-        signed = report.signed_dates()
+        signed = report.signed_dates(sheet)
         complete = all_of(bool(name) and day is not None for name, day in signed.values())
         if complete is None:
             return unable("封面完全认可；尚未核实组长、审核、批准的签名与日期，需人工复核。", None)
@@ -109,8 +109,12 @@ def clause_1(report: ApprovalReport) -> Verdict:
     if list_issues:
         # A candidate list's dates are not part evidence until its applicability is resolved.
         open_points.append("；".join(list_issues) + "，清单相关各项（清单是否存在、临时偏差有效期、两处期限一致性）未核对，需人工复核")
-        return conclude()
+        if len(lists) != 1:
+            return conclude()
     item, selected = lists[0]
+    gap = report.tables.coverage_gap(item) if item is not None else report.tables.limitation
+    if gap:
+        open_points.append("所选偏差清单未能读全，不能确认所有项目或最晚期限：" + gap)
     try:
         with ctx.reading(report.load_list(item), version_of(item)) if item is not None else nullcontext(ctx):
             listed, unread_dates = report.list_deadlines(selected)
@@ -130,7 +134,7 @@ def clause_1(report: ApprovalReport) -> Verdict:
     for day, entries in sorted(expired.items()):
         if entries:
             failures.append(f"清单{'、'.join(entries)}临时偏差至{day}，有效期不晚于当前日期{today}")
-    if deadline is not None and not unread_dates:
+    if deadline is not None and not unread_dates and not gap:
         if not valid:
             if not failures:
                 open_points.append(f"清单备注中没有“临时偏差至<日期>”，封面期限{deadline}没有可比的清单期限，需人工复核")

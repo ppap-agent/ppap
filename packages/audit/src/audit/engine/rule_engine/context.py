@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -48,6 +49,19 @@ class ResolvedColumn:
     column_name: str
     header_col: int
     data_start_row: int
+    headers: tuple[tuple[int, str | None], ...] = ()
+
+    def heading_for(self, row: int, first: int) -> tuple[int, str | None]:
+        """The actual header governing this row (including on repeated form pages)."""
+        if not self.headers:
+            return first, None
+        if self.data_start_row > first:
+            index = bisect_right(self.headers, row, key=lambda item: item[0]) - 1
+        else:
+            index = bisect_left(self.headers, row, key=lambda item: item[0])
+        if not 0 <= index < len(self.headers):
+            raise ValueError("row is outside the bound column's data region")
+        return self.headers[index]
 
 
 @dataclass(frozen=True, slots=True)

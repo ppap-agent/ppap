@@ -24,6 +24,7 @@ from audit.contracts import AuditInput
 from audit.evidence import cell_locator
 from audit.pdf_tables import prepare_pdf_workbook
 from audit.tools.compare import compact
+from audit.tools.label_binding import bind_label
 from audit.tools.read import FormText
 
 NUMBERING = re.compile(r"^[\(（]?\d+[\.．、\)）]?")
@@ -170,6 +171,11 @@ class TraceTable:
             if point[0] > end:
                 continue
             value = compact(raw)
+            # Bind an inline value only to its own printed tag; apply exactly the same
+            # placeholder and numeric-value rules whether written with or without its tag.
+            binding = bind_label(raw, self.areas_spec[area])
+            if binding is not None and binding.inline is not None:
+                value = compact(binding.inline)
             if state in {"known", "unknown_excel_error"} and placeholder(value):
                 placeholders.append(point)
                 self.cell(reads, point)

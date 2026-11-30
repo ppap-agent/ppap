@@ -2,9 +2,11 @@
 
 import re
 from functools import partial
+from pathlib import Path
 
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.inspection import InspectionReports, Report, bare, limits, numeric_text, read_inspection, reading
+from audit.checker_lib.uaes.inspection_drawing import numbered_drawing
 from audit.checker_lib.uaes.inspection_release import read_releases
 from audit.checker_lib.uaes.resources import combine
 from audit.checker_lib.uaes.resources.inspection import (
@@ -26,6 +28,7 @@ from audit.contracts import SupplyNeed
 from audit.engine.rule_engine import Row
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, related_files, version_of
 from audit.tools.compare import any_of, compact, same_unique
+from audit.tools.quantity_ir import same_spec_text
 from documents.table.address import ref
 
 READ = partial(read_inspection, resource=combine(INSPECTION), layouts=PDF_SPECS, reports=REPORTS)
@@ -197,7 +200,9 @@ def clause_2(inspection: InspectionReports) -> Verdict:
         if report.evaluation_gap:
             evaluation_gaps.append(report.evaluation_gap)
         rows = inspection.requirement_rows(report)
-        if not rows:
+        exempt_text = {compact(mark) for mark in EXEMPT_MARKS}
+        only_markers = bool(rows) and all(compact(row.value(f"{report.title}要求")) in exempt_text for row in rows)
+        if not rows or only_markers:
             mark = inspection.header_mark(report, EXEMPT_MARKS) if report.title in EXEMPT_REPORTS else None
             if mark is not None:
                 reminders.append(f"{report.sheet.title}整表标注“{mark}”，按豁免视为要求列有内容；提示：建议供应商书面确认图纸与规范确未规定对应试验")
@@ -329,6 +334,53 @@ def clause_4(inspection: InspectionReports) -> Verdict:
             None,
             supply=SupplyNeed(kind="missing", document="气泡图", part_number=None if part == "未写" else part),
         )
+    drawings = [(inspection.doc.path, title, inspection.doc.file_version_id, None) for title in embedded]
+    drawings.extend((Path(item.file_url), None, version_of(item), (item.file_metadata or {}).get("source_sha256")) for item in found)
+    if len(drawings) == 1 and part not in {"", "未写"} and name not in {"", "未写"}:
+        path, sheet, version, digest = drawings[0]
+        drawing = numbered_drawing(path, sheet, version, inspection.tables.reads.record, expected_digest=digest)
+        if drawing:
+            if (drawing.part, drawing.name) != (part, name):
+                if has_unavailable_counterpart(inspection.batch, BUBBLE, customer="UAES"):
+                    return unable("已读图纸不是本件；另有未读资料，尚不能确认本件气泡图是否已提供。", None)
+                return ng(f"气泡图标题栏写“{drawing.part}／{drawing.name}”，与本报告“{part}／{name}”不一致。", None)
+            items = {}
+            complete = True
+            for report in inspection.reports("尺寸报告"):
+                for row in report.rows:
+                    index = str(row.value("尺寸报告序号") or "").strip()
+                    if not index or index in items:
+                        complete = False
+                        continue
+                    value = row.value("尺寸报告要求")
+                    for field in ("尺寸报告序号", "尺寸报告要求"):
+                        inspection.tables.cite(report.sheet, row.row_index, row.columns[field].header_col)
+                    items[index] = str(value).strip() if value is not None else ""
+                if any(
+                    any(term in str(cell.value()) for term in ("形位", "几何公差", "基准", "datum", "GD&T"))
+                    for cell in report.sheet.scan_non_empty(row_min=report.header, row_max=report.header, col_min=1, col_max=report.sheet.ws.max_column)
+                ):
+                    # Other declared specification fields must not disappear in the combined inscription.
+                    complete = False
+            if complete and items and not inspection.tables.limitation:
+                absent = set(items) - set(drawing.entries)
+                extra = set(drawing.entries) - set(items)
+                if absent or extra:
+                    return ng(f"气泡图与 ISIR 未闭环（共{len(absent) + len(extra)}个缺号）：图上缺{'、'.join(sorted(absent)) or '无'}；报告缺{'、'.join(sorted(extra)) or '无'}。", None)
+                compared: dict[str, bool | None] = {}
+                for key, report_text in items.items():
+                    drawing_text = drawing.entries[key]
+                    if not report_text or not drawing_text:
+                        compared[key] = None
+                    elif report_text == drawing_text:
+                        compared[key] = True
+                    else:
+                        compared[key] = same_spec_text(report_text, drawing_text)
+                mismatches = [key for key, value in compared.items() if value is False]
+                if mismatches:
+                    return ng("同号尺寸的名义值或单边公差不同：" + "；".join(f"{k}：报告“{items[k]}”，图纸“{drawing.entries[k]}”" for k in mismatches) + "。", None)
+                if all(value is True for value in compared.values()):
+                    return ok(f"图纸标题栏“{part}／{name}”一致；双向核对{len(items)}个气泡号，逐号完整标注一致（原文一致或将直径前缀、对称／非对称公差写法还原为同一名义值与单边偏差）。", None)
     places = [f"ISIR内工作表“{title}”" for title in embedded] + [f"同批次《{original_name(item)}》" for item in found]
     return unable(
         f"有可能的气泡图（{'、'.join(places)}），检查程序尚不能读取气泡图的件号与气泡编号，未能核对物料编号“{part}”、物料名称“{name}”及与ISIR尺寸项的双向对齐和逐项尺寸公差，需人工复核。", None

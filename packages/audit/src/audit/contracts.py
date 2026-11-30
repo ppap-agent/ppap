@@ -88,6 +88,9 @@ class EvidenceDiagnostic(BaseModel):
     stage: Literal["conversion", "structure", "visual", "evaluation"]
     severity: Literal["info", "warning", "error"]
     message: str
+    # None retains the established error/budget behavior. Related coverage is
+    # nonblocking unless the actual requirement depends on its completeness.
+    blocks_pass: bool | None = None
 
 
 class EvidenceSource(BaseModel):
@@ -140,12 +143,14 @@ class AuditResultItem(BaseModel):
     evidence: Optional[AuditEvidence] = None
     clause_id: Optional[str] = None
     checks_performed: Optional[int] = None
+    assertions_performed: int | None = Field(default=None, ge=0)
     empty_scope_basis: Optional[str] = None
     scope: Optional[dict[str, int]] = None
     clarifications: list[dict[str, Any]] = Field(default_factory=list)
     fact_questions: list[FactQuestion] = Field(default_factory=list, max_length=64)
     fact_evaluation: BooleanFactEvaluation | None = None
     supply: SupplyNeed | None = None
+    supply_needs: tuple[SupplyNeed, ...] = ()
     # A level the checker assigns to an NG. It overrides the rule's default and
     # needs a factual reason; validate_results keeps level and verdict apart.
     severity: Optional[Literal["A", "B", "C"]] = None

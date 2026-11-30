@@ -19,6 +19,7 @@ from audit.clauses import Verdict, read_failure
 from audit.contracts import AuditInput
 from audit.tools.batch import version_of
 from audit.tools.compare import compact
+from audit.tools.records import single
 from audit.tools.visual import transcribe
 
 DRAWING = ("图纸", "drawing")
@@ -172,6 +173,13 @@ class MaterialGrades:
     pairs: list[tuple[str, str]]
     combined: list[str]
     partial: list[_Partial]
+
+    def unambiguous(self) -> _Partial | None:
+        """Incomplete records may corroborate a pair, never contradict it or supply an unrelated half."""
+        candidate = single(self.pairs or self.partial)
+        if candidate is None or any(any(v is not None and v != c for v, c in zip(row, candidate)) for row in self.partial):
+            return None
+        return candidate
 
 
 def material_records(item: AuditInput, reads: OriginalReads, *, source: Literal["材料规范", "图纸", "ISIR材料报告"]) -> MaterialGrades | Verdict:

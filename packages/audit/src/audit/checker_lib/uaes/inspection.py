@@ -48,14 +48,25 @@ def limits(requirement: Any) -> Interval | None:
     match = re.search(rf"[(]\s*({_NUMBER})\s*[-~～]\s*({_NUMBER})\s*[)]", text)
     if match and not re.search(r"[±]", text):
         return Interval(float(match.group(1)), float(match.group(2)))
-    match = re.search(rf"(≤|<=|<|≥|>=|>)\s*({_NUMBER})", text)
-    if match:
-        sign, bound = match.group(1), float(match.group(2))
-        if sign in {"≤", "<="}:
-            return Interval(-math.inf, bound)
-        if sign == "<":
-            return Interval(-math.inf, bound, upper_open=True)
-        return Interval(bound, math.inf, lower_open=sign == ">")
+    comparator = rf"(≤|<=|<|≥|>=|>)\s*({_NUMBER})"
+    terms = list(re.finditer(comparator, text))
+    if terms:
+        # Consume the whole expression. In particular, do not take the first half of a disjunction as a limit.
+        prefix = text[: terms[0].start()].strip().rstrip(":").strip().casefold()
+        if prefix not in {"", "要求", "requirement"} or text[terms[-1].end() :].strip() not in {"", "%", "°"}:
+            return None
+        if any(not re.fullmatch(r"\s*(?:且|并且|和|and|[,，;；&])\s*", text[a.end() : b.start()], re.I) for a, b in zip(terms, terms[1:])):
+            return None
+        lower, upper = (-math.inf, False), (math.inf, False)
+        for term in terms:
+            sign, value = term[1], float(term[2])
+            if sign in ("<", "<=", "≤"):
+                upper = min(upper, (value, sign == "<"), key=lambda bound: (bound[0], not bound[1]))
+            else:
+                lower = max(lower, (value, sign == ">"))
+        if lower[0] > upper[0] or lower[0] == upper[0] and (lower[1] or upper[1]):
+            return None
+        return Interval(lower[0], upper[0], lower[1], upper[1])
     if any(text.startswith(symbol) for symbol in _GEOMETRIC):
         match = re.match(rf"^\D*?({_NUMBER})", text)
         return Interval(0.0, float(match.group(1))) if match else None
@@ -78,8 +89,8 @@ def limits(requirement: Any) -> Interval | None:
         return Interval(nominal + min(first, second), nominal + max(first, second))
     match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*\+\s*(\d+(?:\.\d+)?)", body)
     if match:
-        nominal, upper = float(match.group(1)), float(match.group(2))
-        return Interval(nominal, nominal + upper)
+        nominal, tolerance = float(match.group(1)), float(match.group(2))
+        return Interval(nominal, nominal + tolerance)
     return None
 
 
@@ -162,7 +173,18 @@ class InspectionReports:
         book = self.tables.scope.workbook
         if book is None:
             raise unable("原件未能读出表格，无法核实内部气泡图。")
-        sheets = [sheet.title for sheet in book.worksheets if any(compact(word) in compact(sheet.title) for word in terms)]
+        sheets = []
+        words = {compact(word) for word in terms}
+        for ws in book.worksheets:
+            if any(word in compact(ws.title) for word in words):
+                sheets.append(ws.title)
+                continue
+            sheet = Sheet(self.tables.scope, ws)
+            captions = [cell for cell in filled_cells(sheet) if compact(cell_text(cell)) in words]
+            if captions:
+                sheets.append(ws.title)
+                for cell in captions:
+                    self.tables.cite(sheet, cell.row_index, cell.col_index)
         self.cite_sheet_names()
         return sheets
 
@@ -254,7 +276,9 @@ class InspectionReports:
         for row in dict.fromkeys(rows):
             for cell in filled_cells(report.sheet, row_min=row, row_max=row):
                 written = cell_text(cell)
-                if compact(written) in marks or any(len(mark) > 2 and mark in compact(written) for mark in marks):
+                if compact(written) in marks and (
+                    row == report.header or cell.col_index in {r.columns[f"{report.title}要求"].header_col for r in report.rows} or len(filled_cells(report.sheet, row_min=row, row_max=row)) == 1
+                ):
                     self.tables.cite(report.sheet, row, cell.col_index)
                     return written
         return None
@@ -293,6 +317,14 @@ class InspectionReports:
             ),
             default=columns + 1,
         )
+        # Follow the actual merged field when available. Otherwise extend the side-by-side
+        # signature block up to the next printed row, not into a neighbouring section.
+        merged = self.tables.scope.ops.get_detailed_merge_info(report.sheet.ws, first, left)
+        if merged is not None:
+            last = max(last, merged.max_row)
+        if right <= columns:
+            following = [cell.row_index for cell in filled_cells(report.sheet, row_min=last + 1) if cell.has_data()]
+            last = min(following, default=rows + 1) - 1
         return first, left, last, right - 1
 
     def pictures(self, report: Report) -> list[tuple[tuple[int, int, int, int], bytes | None]] | None:

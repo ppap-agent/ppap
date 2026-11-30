@@ -38,7 +38,7 @@ PROJECT = ("UAES项目编号：\nUAES Project No.:",)
 PART_NAME = ("零件名称:\nPart Name:",)
 IMDS = ("IMDS 表单ID号：\nIMDS data sheet ID:",)
 PART_NUMBER = ("零件号:\nPart No:",)
-HEADER_FIELDS = {"UAES项目编号": PROJECT, "零件名称": PART_NAME, "IMDS表单ID号": IMDS, "零件号": PART_NUMBER}
+PRINTED_HEADERS = {"UAES项目编号": PROJECT, "IMDS表单ID号": IMDS}
 
 # One choice spread over several columns: an assembly level 1-5, and a component status of
 # 自制 / 外协(国产, 进口) / 指定件. 完成PPAP under 部件状态 is a Y/N field of its own.
@@ -55,10 +55,15 @@ FLOW = ("过程流程图", "PFD")
 
 # MSL:1 names these header fields and record fields; each is found by any of its spellings.
 # A spelling is read from a header label; "字段缺失" is a field none of whose spellings is a label.
+SUPPLIER_COMBINED = ("一级供应商名称及代码", "供应商名称及代码", "供应商名称/代码", "supplier name/code")
+SUPPLIER_ROLES = ("一级供应商名称", "一级供应商代码")
+
+
 HEADER_REQUIRED = {
     "总成零件号": ("总成零件号", "零件号", "PartNo"),
     "零件名称": ("零件名称", "PartName"),
-    "一级供应商名称及代码": ("一级供应商", "供应商名称", "供应商代码", "SupplierName", "SupplierCode"),
+    "一级供应商名称": ("一级供应商名称", "供应商名称", "SupplierName"),
+    "一级供应商代码": ("一级供应商代码", "供应商代码", "SupplierCode"),
     "填表日期": ("填表日期", "日期", "Date"),
 }
 

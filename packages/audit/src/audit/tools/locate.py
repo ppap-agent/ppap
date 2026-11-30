@@ -131,22 +131,34 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
     ops = DefaultExcelOps()
     with table_view(doc, layout) as (book, conversion, gap):
         for sheet in book.worksheets if book else ():
-            by_row: dict[int, dict[str, EvidenceSource]] = {}
+            # Roles may be horizontal or vertical. Only combine the final signature block
+            # of one report, never roles from another worksheet or an earlier data table.
+            block: dict[str, EvidenceSource] = {}
+            sheet_title = None
+            active_row = None
+            hits: dict[str, EvidenceSource] = {}
             for row, column in ops.iter_filled_cell_positions(sheet, row_min=1, row_max=min(rows, sheet.max_row), col_min=1, col_max=min(columns, sheet.max_column)):
                 cell = sheet.cell(row, column)
                 text = compact(cell.value)
-                matching = [label for label in labels if text.startswith(compact(label))]
-                is_title = title_source is None and compact(title) in text
+                if row != active_row:
+                    if active_row is not None:
+                        if hits:
+                            block.update(hits)
+                        else:
+                            block = {}
+                    active_row, hits = row, {}
+                matching = [label for label in labels if text == compact(label) or text.startswith(compact(label) + ":") or text.startswith(compact(label) + "/")]
+                is_title = compact(title) in text
                 if matching or is_title:
                     excerpt = str(cell.value).replace("\n", " ").replace("\r", " ").strip()
                     source = evidence_source(doc.file_version_id, {"kind": "xlsx_cell", "sheet": sheet.title, "cell": ref(row, column)}, excerpt)
                     if is_title:
-                        title_source = source
+                        sheet_title, block = source, {}
                     for label in matching:
-                        by_row.setdefault(row, {}).setdefault(label, source)
-            for hits in by_row.values():
-                if len(hits) > len(signers):
-                    signers = hits
+                        hits[label] = source
+            block.update(hits)
+            if sheet_title is not None and (title_source is None or len(block) > len(signers)):
+                title_source, signers = sheet_title, block
 
     try:
         pages = pdf_page_text(str(doc.path)) if suffix == ".pdf" else []
@@ -154,13 +166,21 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
         raise FormInputError("cannot_read_original") from exc
     page_hits: set[str] = set()
     read = []
+    native_complete = False
+    unbound_roles = False
     for page, text in enumerate(pages, 1):
         lines = [compact(line) for line in text.splitlines()]
         page_labels = {label for label in labels if any(line.startswith(compact(label)) for line in lines)}
         if compact(title) in compact(text):
             page_labels.add(title)
+        if {title, *labels} <= page_labels:
+            native_complete = True  # Independent complete roles on this original page, not a PDF-table absence claim.
         if page_labels:
-            page_hits.update(page_labels)
+            if title in page_labels:
+                if len(page_labels) > len(page_hits):
+                    page_hits = page_labels
+            else:
+                unbound_roles = True
             read.append(evidence_source(doc.file_version_id, {"kind": "pdf_page", "page": page}, text))
             scope.record_execution()
     missing: tuple[str, ...] = ()
@@ -176,4 +196,7 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
             if suffix != ".pdf" and source not in read:
                 read.append(source)
         missing = tuple(label for label in labels if label not in signers and label not in page_hits)
-    return FormLabels(tuple(read), missing, unread_text_reason(doc.path) if missing else None, False, scope, conversion, gap)
+    uncertain = unread_text_reason(doc.path) if missing else None
+    if missing and unbound_roles:
+        uncertain = "另页有署名标签，但不能证明属于本报告"
+    return FormLabels(tuple(read), missing, uncertain, False, scope, conversion, "" if native_complete else gap)

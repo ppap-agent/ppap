@@ -1,5 +1,6 @@
 """UAES materials and sub-suppliers. Verify list contents, sign-off, drawing identity and two-way material traceability."""
 
+import re
 from functools import partial
 from typing import Any
 
@@ -24,18 +25,20 @@ from audit.checker_lib.uaes.resources.material_list import (
     DRAWING,
     FLOW,
     FORMATS,
-    HEADER_FIELDS,
     HEADER_REQUIRED,
     OWN_FIELDS,
     PART_NAME,
     PART_NUMBER,
     PDF_SPECS,
     PICTURE,
+    PRINTED_HEADERS,
     PROJECT,
     PURCHASING,
     RECORD_REQUIRED,
     SIGNATURES,
+    SUPPLIER_COMBINED,
     SUPPLIER_EXTRA,
+    SUPPLIER_ROLES,
 )
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.clauses import Verdict, clause, na, ng, ok, unable
@@ -43,6 +46,7 @@ from audit.contracts import SupplyNeed
 from audit.engine.rule_engine import Decision, GuardStop
 from audit.tools.batch import candidate_files, original_name
 from audit.tools.compare import all_of, compact, match_by_keys, missing
+from audit.tools.label_binding import bind_label
 from audit.tools.visual import is_present
 
 READ = partial(read_material_list, resource=combine(DOCUMENT), layouts=PDF_SPECS)
@@ -64,14 +68,31 @@ def clause_1(form: MaterialList) -> Verdict:
         section = required_section(sheet, "材料清单区")
         header, serial = section.resolved.header_row, section.column("材料序号")
         # Header fields: labels above the table, each with its value right of it.
-        labels = [cell_text(cell) for cell in form.header_area(sheet, header)]
-        absent_fields.extend(f"表头“{name}”" for name in required_labels(HEADER_REQUIRED, labels))
-        for name, aliases in HEADER_FIELDS.items():
-            cells = form.beside(ctx, sheet, aliases)
-            if len(cells) != 1:
-                unknown.append(f"未能定位表头“{name}”的填写位置")
-            elif not cells[0].has_data():
-                empty.append(Place.of(f"表头{name}", sheet, cells[0].row_index, cells[0].col_index))
+        top = form.header_area(sheet, header)
+        # An optional field (e.g. IMDS) must be filled when printed. Unlike the signed
+        # mandatory fields, a missing optional field is not a defect.
+        mandatory_and_printed = {**PRINTED_HEADERS, **HEADER_REQUIRED}
+        all_labels = (*SUPPLIER_COMBINED, *(alias for aliases in mandatory_and_printed.values() for alias in aliases))
+        for name, aliases in mandatory_and_printed.items():
+            # Match the complete printed role (or one language of a bilingual header), not a body column.
+            seen = False
+            for label in top:
+                text = label.value()
+                joint = bind_label(text, SUPPLIER_COMBINED) if name in SUPPLIER_ROLES else None
+                binding = joint or bind_label(text, aliases)
+                if not binding:
+                    continue
+                seen = True
+                field, raw = binding.located(sheet, label)
+                place = Place.of(f"表头{name}", sheet, field.row_index, field.col_index)
+                if bind_label(raw, all_labels):
+                    unknown.append(f"表头{name}的相邻格也是字段标签，未定位填写位置")
+                elif raw is None or not str(raw).strip():
+                    empty.append(place)
+                elif joint and len([v for v in re.split(r"[/／;；\n]", str(raw)) if v.strip()]) != 2:
+                    unknown.append(f"表头共用栏的名称和代码未能分别定位：{raw}")
+            if not seen and name in HEADER_REQUIRED:
+                absent_fields.append(f"表头“{name}”")
         # Record columns, named by the header rows above the data.
         _rows, width = sheet_extent(sheet)
         leaves: dict[int, tuple[str, str | None]] = {}
@@ -139,8 +160,17 @@ def clause_2(form: MaterialList) -> Verdict:
         pictures = form.pictures(sheet)
         height, width = sheet_extent(sheet)
         cells = sheet.scan_non_empty(row_min=1, row_max=height, col_min=1, col_max=width)
+        signature_columns = [(c.row_index, c.col_index) for c in cells if compact(c.value()) in {"签名", "签字", "手写签名", "手写签字"}]
+        role_columns = [(c.row_index, c.col_index) for c in cells if compact(c.value()) in {"签署栏", "签署职能", "签署角色", "签署人"}]
         for index, role in enumerate(SIGNATURES):
             found = [cell for cell in cells if compact(cell.value()).startswith(compact(role))]
+            if not found:
+                found = [
+                    cell
+                    for cell in cells
+                    if compact(cell.value()) == compact(role.removesuffix("签字"))
+                    and any(col == cell.col_index and row < cell.row_index and (row, col + 1) in signature_columns for row, col in role_columns)
+                ]
             if len(found) != 1:
                 unlocated.append(f"“{sheet.title}”中{'未能定位' if not found else '有多处'}“{role}”签字栏")
                 continue
@@ -218,17 +248,17 @@ def clause_3(form: MaterialList) -> Verdict:
             if stop.status != Decision.UNABLE:
                 raise
             records.append({"kind": "unknown", "where": original_name(item)})
-    drawings = [r for r in records if r["kind"] == "drawing" and r.get("number")]
-    unknown = [r["where"] for r in records if r["kind"] == "unknown" or r["kind"] == "drawing" and not r.get("number")]
+    drawings = [r for r in records if r["kind"] == "drawing" and r.get("part_number")]
+    unknown = [r["where"] for r in records if r["kind"] == "unknown" or r["kind"] == "drawing" and not r.get("part_number")]
     lists = "；已按表头排除零件清单：" + "、".join(r["where"] for r in records if r["kind"] == "parts_list") if any(r["kind"] == "parts_list" for r in records) else ""
-    same = [r for r in drawings if layout_id(r["number"]) == layout_id(part)]
+    same = [r for r in drawings if layout_id(r["part_number"]) == layout_id(part)]
     if not same:
         if unknown:
-            return unable("尚不能确认图纸类型或本件图号：" + "、".join(unknown) + lists + "。", None)
+            return unable("尚不能确认图纸类型或本件零件号：" + "、".join(unknown) + lists + "。", None)
         need = SupplyNeed(kind="missing", document="图纸", part_number=part)
         if not drawings:
             return ng("同批次没有图纸独立文件" + lists + "。", None, supply=need)
-        details = "；".join(f"{r['where']} 图号“{r['number']}”" for r in drawings)
+        details = "；".join(f"{r['where']} 零件号“{r['part_number']}”" for r in drawings)
         return ng(f"比对源错配：清单零件号“{part}”；{details}。没有同号图纸，未比较零件名称{lists}。", None, supply=need)
     # Project and designation cannot obscure an already established wrong-number source.
     project = form.field_value(ctx, sheet, "UAES项目编号", PROJECT)
@@ -250,7 +280,7 @@ def clause_3(form: MaterialList) -> Verdict:
     distinct = len({r.get("name") for r in usable}) > 1
     matched = current or next((r for r in matches if not distinct and not r.get("status")), None)
     if matched:
-        return ok(f"{matched['where']} 的项目“{project}”、图号“{matched['number']}”、图纸名称“{matched['name']}”与清单完整名称“{name}”一致。", None)
+        return ok(f"{matched['where']} 的项目“{project}”、零件号“{matched['part_number']}”、图纸名称“{matched['name']}”与清单完整名称“{name}”一致。", None)
     if matches:
         return unable("同号同项目图纸虽有相同的完整名称，但不能从原件确认该图在用。", None)
     if unknown or any(not r.get("project") for r in same) or any(not r.get("name") or not complete_designations(r["name"])[1] for r in usable):
@@ -275,6 +305,8 @@ def clause_4(form: MaterialList) -> Verdict:
     for left, right in ((records, nodes), (nodes, records)):
         kinds = {r.kind for r in right}
         for entry, same in match_by_keys((r for r in left if r.required is not False), right, keys=lambda r: ((r.kind, key) for key in sorted(r.keys()))):
+            if not same and left is records and entry.core is True:
+                same = next((node for node in nodes if node.kind == "未具名进料检验"), None)
             if same:
                 matched.append(f"{entry.where}“{entry.text}”↔{same.where}“{same.text}”")
             elif left is nodes and entry.kind not in kinds and entry.required and entry.keys() and entry.kind in known:

@@ -15,7 +15,8 @@ DOCUMENT = (
             sheet_name="控制计划",
             header_anchors=("工序名称", "评价测量技术"),
             header_hit=2,
-            row_anchors=("评价测量技术",),
+            row_anchors=("评价测量技术", "CP特殊特性", "CP规格公差", "CP产品特性", "CP过程特性"),
+            row_anchor_match="any",
             # One evaluation cell merged over several characteristic rows (CPO-45 270-273) anchors each of them.
             row_expand_merged_anchors=True,
             row_stop_on_first_blank=False,
@@ -81,4 +82,12 @@ INDEPENDENT_HEADER_FIELDS = (
     ("受控日期/创建日期/修订日期", (*DATES, "Date (Orig.)", "Date (Rev.)")),
     ("零件名称", (*PART_NAME, "Part Name", "Part Name/Description")),
     ("零件号", (*PART_NUMBER, "物料编号", "零件编号", "Part No.", "Part Number")),
+)
+
+PLAN_TYPE_LABELS = ("控制计划类型", "计划类型", "Control Plan Type", "Type of Control Plan")
+
+# Explicit optional roles on a PGQP1 characteristic line (not its independent key-process table).
+PG_CHARACTERISTIC_COLUMNS = (
+    ColumnModel(canonical_name="对应工序", section_name="重要特性区", aliases=("对应工序", "所属工序", "工序名称", "Process Step")),
+    ColumnModel(canonical_name="特性等级", section_name="重要特性区", aliases=("特性等级", "特殊特性类别", "Characteristic Class")),
 )

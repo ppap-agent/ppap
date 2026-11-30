@@ -44,7 +44,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             if labels.unread_reason:
                 return finish(unable(f"未能从可读取原件确认“{label}”，图像或未知内容仍需核对。", None))
             return finish(ng(f"原件缺少“{label}”。", None))
-        absent = TITLE if labels.missing == (TITLE,) else "报告底部同一行的" + "、".join(f"“{name}”" for name in labels.missing) + "字段"
+        absent = TITLE if labels.missing == (TITLE,) else "报告底部签署区的" + "、".join(f"“{name}”" for name in labels.missing) + "字段"
         if labels.unread_reason:
             return finish(unable(f"原件文字中未读到{absent}；{labels.unread_reason}，需人工复核。", None))
         return finish(ng(f"原件中没有{absent}。", None))

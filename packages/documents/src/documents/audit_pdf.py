@@ -79,9 +79,39 @@ def _semantic(check: dict) -> dict:
     return semantic if isinstance(semantic, dict) else {}
 
 
-def _supply(check: dict) -> dict | None:
-    supply = _semantic(check).get("supply")
-    return supply if isinstance(supply, dict) and supply.get("kind") in {"missing", "source_mismatch"} else None
+def _supplies(check: dict) -> list[dict]:
+    semantic = _semantic(check)
+    extra = semantic.get("supply_needs")
+    candidates = [semantic.get("supply"), *(extra if isinstance(extra, list) else [])]
+    supplies: list[dict] = []
+    for need in candidates:
+        if isinstance(need, dict) and need.get("kind") in {"missing", "source_mismatch"} and need.get("document") and need not in supplies:
+            supplies.append(need)
+    return supplies
+
+
+def _supply_identity(need: dict) -> tuple[str, ...] | None:
+    """Within one frozen round, merge only obligations with an established identity."""
+    if not (part := need.get("part_number")):
+        return None
+    if need["kind"] == "missing":
+        return ("missing", need["document"], part)
+    if wrong := need.get("found_file_version_id"):
+        return ("source_mismatch", need["document"], part, wrong, need.get("found_part_number") or "")
+    return None
+
+
+def _report_supplies(audit: dict) -> list[dict]:
+    needs: list[dict] = []
+    identified = set()
+    for _number, check in _failed(audit):
+        for need in _supplies(check):
+            key = _supply_identity(need)
+            if key is None or key not in identified:
+                needs.append(need)
+                if key is not None:
+                    identified.add(key)
+    return needs
 
 
 def _level(check: dict) -> str | None:
@@ -248,7 +278,7 @@ def _overview(source: dict) -> list:
             blocks.append(f"<p class='meta'>C 类含本文件的预检警告 {len(_warnings(source))} 项。</p>")
         if None in levels:
             blocks.append("<p class='meta'>未定级的不符合项按「不通过」计入总评。</p>")
-    supplies = [supply for _number, check in _failed(audit) if (supply := _supply(check))]
+    supplies = _report_supplies(audit)
     blocks.append(f"<p>需补交或换交的关联文件：{len(supplies)} 份。</p>" if supplies else "<p>本次没有需补交或换交的关联文件。</p>")
     return blocks
 
@@ -267,11 +297,23 @@ def _problems(source: dict, levels: set) -> list:
     return blocks
 
 
-def _supply_line(supply: dict) -> str:
+def _wrong_source(source: dict, need: dict) -> str:
+    version = need.get("found_file_version_id")
+    filename = source["originals"].get(version)
+    part = need.get("found_part_number")
+    if not filename:
+        return f"原件零件号 {part}" if version and part else ""
+    return f"《{filename}》" + (f"（原件零件号 {part}）" if part else "")
+
+
+def _supply_line(source: dict, supply: dict) -> str:
     document, part = supply["document"], supply.get("part_number")
     if supply["kind"] == "missing":
         return f"补交：零件号 {part} 的《{document}》" if part else f"补交：《{document}》"
-    return f"换交：《{document}》（零件号 {part}）" if part else f"换交：《{document}》"
+    action = f"换交：《{document}》（零件号 {part}）" if part else f"换交：《{document}》"
+    if original := _wrong_source(source, supply):
+        action += f"，当前错件：{original}"
+    return action
 
 
 def _register(source: dict) -> list:
@@ -281,8 +323,8 @@ def _register(source: dict) -> list:
         Table("表 6-1 待审核与不适用项", ("序号", "审核项", "状态", "说明", "位置"), rows, empty="本次没有待审核或不适用的审核项。", nowrap=(0, 2)),
         "<p class='meta'>「待审核」项未计为 PASS，不计入 A / B / C 与问题总数，须对照原件人工审核。</p>",
     ]
-    supplies = [supply for _number, check in _failed(audit) if (supply := _supply(check))]
-    lines = [f"<p>{text(_supply_line(supply))}</p>" for supply in supplies] or ["<p>本次没有需补交或换交的关联文件。</p>"]
+    supplies = _report_supplies(audit)
+    lines = [f"<p>{text(_supply_line(source, supply))}</p>" for supply in supplies] or ["<p>本次没有需补交或换交的关联文件。</p>"]
     blocks.append("<h3>需补交文件清单</h3>" + "".join(lines))
     return blocks
 
@@ -293,20 +335,30 @@ def _plain(value: str) -> str:
     return cleaned + ("" if not cleaned or cleaned[-1] in "。；;.!?！？" else "。")
 
 
-def _ng_action(source: dict, check: dict) -> str:
+def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...] | None]]:
     """The action for one NG: 增补 a file named by the evidence, or 增补 at its location what the clause requires.
     A frozen result never carries the correct value, so the action is never 改值 with an invented value (#338 五)."""
-    if supply := _supply(check):
+    actions: list[tuple[str, tuple[str, ...] | None]] = []
+    for index, supply in enumerate(_supplies(check)):
         document, part = supply["document"], supply.get("part_number")
+        prefix = f"增补零件号 {part} 的" if part else "增补"
         if supply["kind"] == "missing":
-            return f"增补零件号 {part} 的《{document}》" if part else f"增补《{document}》"
-        if part:
-            return f"增补零件号 {part} 的《{document}》，删除本批零件号不一致的《{document}》"
-        return f"增补与被审文件零件号一致的《{document}》，删除本批零件号不一致的《{document}》"
+            action = f"{prefix}《{document}》"
+        else:
+            match = prefix if part else "增补与被审文件零件号一致的"
+            wrong = _wrong_source(source, supply) or f"本批零件号不一致的《{document}》"
+            action = f"{match}《{document}》，删除{wrong}"
+        # When the obligation is not uniquely bound, it must not collapse
+        # with an identically worded request from another check or position.
+        identity = _supply_identity(supply) or ("unbound_supply", check["rule_item"]["id"], str(index))
+        actions.append((action, identity))
+    if actions:
+        return actions
     rule = check["rule_item"]
     current = _plain((check.get("finding") or {}).get("suggestions") or "")
     # One executable sentence (PRD §2.11 六): the 审核项 names the requirement; its full clause text stays in 依据 and chapter 九.
-    return f"增补：在「{_first_location(source, check)}」补齐审核项「{rule.get('category') or rule['id']}」要求的内容" + (f"（现状：{current.rstrip('。')}）" if current else "")
+    action = f"增补：在「{_first_location(source, check)}」补齐审核项「{rule.get('category') or rule['id']}」要求的内容" + (f"（现状：{current.rstrip('。')}）" if current else "")
+    return [(action, None)]
 
 
 def _warning_action(warning: dict) -> str:
@@ -327,11 +379,12 @@ def _remediation_items(source: dict) -> list[dict]:
     One action is one point: problems that call for the same action at the same place share it and list
     every basis. A precheck request for a file an NG already asks to supply joins that NG's point."""
     items: list[dict] = []
-    by_action: dict[tuple[str, str], dict] = {}
+    by_action: dict[tuple[str, ...], dict] = {}
 
-    def add(level, location: str, action: str, basis: str, self_check: str) -> None:
-        if (found := by_action.get((location, action))) is None:
-            found = by_action[(location, action)] = {"level": level, "location": location, "action": action, "basis": [], "self_check": []}
+    def add(level, location: str, action: str, basis: str, self_check: str, identity: tuple[str, ...] | None = None) -> None:
+        key = identity or ("at_location", location, action)
+        if (found := by_action.get(key)) is None:
+            found = by_action[key] = {"level": level, "location": location, "action": action, "basis": [], "self_check": []}
             items.append(found)
         elif (*LEVELS, None).index(level) < (*LEVELS, None).index(found["level"]):
             found["level"] = level  # The shared point takes the most urgent level among its problems.
@@ -341,7 +394,8 @@ def _remediation_items(source: dict) -> list[dict]:
     for number, check in _failed(source["audit"]):
         rule = check["rule_item"]
         label = f"第 {number} 项 · 审核项 {rule['id']}（{rule['category']}）"
-        add(_level(check), _first_location(source, check), _ng_action(source, check), label, label + "已满足")
+        for action, identity in _ng_actions(source, check):
+            add(_level(check), _first_location(source, check), action, label, label + "已满足", identity)
     supplied = [item for item in items if item["action"].startswith("增补") and "《" in item["action"]]
     for warning in _warnings(source):
         basis, self_check = f"预检 {warning['code']} {warning['title']}", f"预检 {warning['code']}「{warning['title']}」不再出现"

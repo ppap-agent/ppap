@@ -214,8 +214,15 @@ def checker_response(
                 if matched_result.fact_evaluation is not None and matched_result.fact_evaluation.file_version_id == target.file_version_id:
                     semantic["fact_evaluation"] = matched_result.fact_evaluation.model_dump(mode="json")
             # Only an unfinished or failed clause can ask for another original.
-            if matched_result and matched_result.supply is not None and matched_result.status in {"UNABLE", "NG"}:
-                semantic["supply"] = matched_result.supply.model_dump(mode="json", exclude_none=True)
+            if matched_result and matched_result.status in {"UNABLE", "NG"}:
+                obligations = []
+                for need in (matched_result.supply, *matched_result.supply_needs):
+                    if need is not None and need not in obligations:
+                        obligations.append(need)
+                if obligations:
+                    semantic["supply"] = obligations[0].model_dump(mode="json", exclude_none=True)
+                    if len(obligations) > 1:
+                        semantic["supply_needs"] = [need.model_dump(mode="json", exclude_none=True) for need in obligations]
             # Level and its override are report facts; the verdict is unchanged.
             if matched_result and matched_result.status == "NG" and status == "NG":
                 if matched_result.severity:
@@ -227,6 +234,9 @@ def checker_response(
             performed = getattr(matched_result, "checks_performed", None) if matched_result is not None else None
             if type(performed) is int and performed >= 0:
                 semantic["checks_performed"] = performed
+            assertions = getattr(matched_result, "assertions_performed", None)
+            if type(assertions) is int and assertions >= 0:
+                semantic["assertions_performed"] = assertions
             basis = str(getattr(matched_result, "empty_scope_basis", "") or "").strip() if matched_result is not None else ""
             if basis:
                 semantic["empty_scope_basis"] = basis
@@ -234,7 +244,7 @@ def checker_response(
             if scope is not None:
                 semantic["scope"] = scope
             if matched_result and matched_result.evidence is not None:
-                semantic["diagnostics"] = [item.model_dump() for item in matched_result.evidence.diagnostics]
+                semantic["diagnostics"] = [item.model_dump(exclude_none=True) for item in matched_result.evidence.diagnostics]
             findings.append(
                 DeepFinding(
                     item_key=item_key,
@@ -423,6 +433,10 @@ def _gap_blocks_pass(result) -> bool:
     if evidence is None:
         return False
     for item in evidence.diagnostics:
+        if (blocks := getattr(item, "blocks_pass", None)) is not None:
+            if blocks:
+                return True
+            continue
         code = str(getattr(item, "code", "") or "")
         severity = str(getattr(item, "severity", "") or "")
         if severity == "error" or "budget" in code:
@@ -444,11 +458,12 @@ def _finished_scan_scope(result) -> dict[str, int] | None:
     return {"total": total, "checked": checked, "unknown": unknown}
 
 
-def unproven_pass(status: object, performed: object, empty_scope_basis: object, suggestions: object) -> str | None:
+def unproven_pass(status: object, performed: object, empty_scope_basis: object, suggestions: object, *, assertions: object = None) -> str | None:
     """Why a checker's PASS proves nothing, or None: a PASS that ran no check and names no empty scope is a technical error.
 
     Sample and candidate runs apply the same rule, so a clause that would fail this way in an audit fails there too."""
-    if status != "PASS" or str(empty_scope_basis or "").strip() or not (performed == 0 or performed is None):
+    count = assertions if assertions is not None else performed
+    if status != "PASS" or str(empty_scope_basis or "").strip() or not (count == 0 or count is None):
         return None
     return "零断言不能判为通过。" if str(suggestions or "").strip() else "空结果不能判为通过。"
 
@@ -473,7 +488,7 @@ def _checker_finding(
         note = "含义未确认，不能判为不适用。"
         if note not in suggestions:
             suggestions = f"{suggestions}；{note}" if suggestions else note
-    if unproven := unproven_pass(status, performed, getattr(result, "empty_scope_basis", ""), result.suggestions):
+    if unproven := unproven_pass(status, performed, getattr(result, "empty_scope_basis", ""), result.suggestions, assertions=getattr(result, "assertions_performed", None)):
         status, suggestions = "ERR", unproven
     elif status == "PASS" and _gap_blocks_pass(result):
         status = "UNABLE"
@@ -482,7 +497,11 @@ def _checker_finding(
             suggestions = f"{suggestions}；{note}" if suggestions else note
     sources = []
     dropped_source = False
-    incomplete = result.evidence is None or result.evidence.used == "none" or any(item.severity in {"error", "warning"} for item in result.evidence.diagnostics)
+    incomplete = (
+        result.evidence is None
+        or result.evidence.used == "none"
+        or any(item.blocks_pass is True or (item.blocks_pass is None and item.severity in {"error", "warning"}) for item in result.evidence.diagnostics)
+    )
     if result.evidence is not None:
         for source in result.evidence.sources:
             item = _public_source(source, fallback_version=file_version_id, file_facts=file_facts, frozen_sha256=frozen_sha256)

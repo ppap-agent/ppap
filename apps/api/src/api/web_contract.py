@@ -439,6 +439,7 @@ class SemanticDiagnostic(TypedDict):
     stage: Literal["conversion", "structure", "visual", "evaluation"]
     severity: Literal["info", "warning", "error"]
     message: str
+    blocks_pass: NotRequired[bool]
 
 
 class SupplyNeed(TypedDict):
@@ -466,6 +467,7 @@ class SemanticEvidence(TypedDict):
     sources: list[SemanticSource]
     scope: NotRequired[SemanticScope]
     checks_performed: NotRequired[int]
+    assertions_performed: NotRequired[int]
     empty_scope_basis: NotRequired[str]
     diagnostic: NotRequired[str]
     rule_source_file_version_id: NotRequired[str]
@@ -474,6 +476,7 @@ class SemanticEvidence(TypedDict):
     evidence_incomplete: NotRequired[bool]
     diagnostics: NotRequired[list[SemanticDiagnostic]]
     supply: NotRequired[SupplyNeed]
+    supply_needs: NotRequired[list[SupplyNeed]]
     severity: NotRequired[Literal["A", "B", "C"]]
     severity_override: NotRequired[SeverityOverride]
     deep_review: NotRequired[DeepClauseReview]

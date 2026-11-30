@@ -39,6 +39,8 @@ PDF_SPECS = (STITCHED, PER_PAGE)
 
 # Activity symbols of the charts and their legends.
 SYMBOLS = "◇○△□▽"
+CODE_HEADERS = frozenset({"过程分类代码", "工序分类代码", "活动代码", "过程代码", "processcode", "activitycode"})
+CODE_DEFINITION = r"(?:^|[：:，,；;、\n])\s*([A-Za-z0-9_-]+)\s*[=＝]\s*([^\w\s])\s*([^，,；;、\n]+)"
 # Key operation marks named in the rule remarks: K, K1…, ★, ◆.
 KEY_MARK = r"(?<![A-Za-z])K\d*(?![A-Za-z])|[★◆☆]"
 # A legend entry naming the inspection symbol: "检验" (776, DP4Z), "检验 Inspection" (V040).

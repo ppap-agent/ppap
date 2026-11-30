@@ -47,10 +47,10 @@ def table_view(doc: Original, layout: PdfSpec) -> Iterator[tuple[Any, AuditEvide
     try:
         if suffix == ".pdf":
             artifact = runtime.convert_pdf_to_excel(file, spec=layout, doc_type=None) if runtime else convert_pdf_to_excel_auto(file, spec=layout, doc_type=None)
+            conversion = evidence_from_conversion(artifact, file_version_id=doc.file_version_id)
+            _, gap = conversion_limitation(artifact, doc.file_version_id)
             if artifact.success and artifact.xlsx_path:
                 book = load_excel_workbook(artifact.xlsx_path)
-                conversion = evidence_from_conversion(artifact, file_version_id=doc.file_version_id)
-                _, gap = conversion_limitation(artifact, doc.file_version_id)
         else:
             book = runtime.load_workbook_auto(file) if runtime else load_excel_workbook(str(doc.path))
     except Exception as exc:

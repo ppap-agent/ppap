@@ -127,6 +127,7 @@ PARTS_TITLE = {"零件清单", "partslist", "零件清单partslist"}
 
 TITLE = {
     "number": {"图号", "dwgno.", "dwgno", "drawingno.", "drawingno", "drawingnumber"},
+    "part_number": {"零件号", "物料编号", "零件编号", "partnumber", "partno", "partno."},
     "name": {"名称", "零件名称", "designation", "partname"},
     "project": {"项目", "项目编号", "uaes项目编号", "project", "projectno.", "projectnumber"},
     "status": {"图纸状态", "drawingstatus"},
@@ -194,7 +195,7 @@ SCHEMA = {
 PROMPT = (
     "这是一份原件页面右下角的局部图像。只转写，不判断。"
     "图中有工程图标题栏（印有图号或 DWG No. 等栏目的表格）时 kind 填 drawing，否则填 unknown。"
-    "逐栏查看这个标题栏，分别转写本图的图号（number）、名称（name）、项目或项目编号（project）、图纸状态（status）四栏："
+    "逐栏查看这个标题栏，分别转写本图的图号（number）、零件号或物料编号（part_number，与图号独立，不互相代填）、名称（name）、项目或项目编号（project）、图纸状态（status）："
     "label 照印刷原样抄该栏的标签文字；value 照原样抄该栏填写的内容，保留大小写、字符间的空格分组、后缀和中英文完整名称，不补字、不改字；"
     "bbox 是该栏（标签连同内容）在本图像中的位置，按从左上到右下的[x0,y0,x1,y1]千分坐标。"
     "不转写首次用于、相关图号、所属图纸、零件清单行、材料、订货规范等其他栏。标题栏里确实没有某一栏，或该栏看不清，才填 null，不推断。"
@@ -251,7 +252,7 @@ def title_block(read_image, page: Any, where: str, cites: list) -> dict[str, Any
     for number in (1, 2):
         with ocr_observation_scope(number):
             seen.append(_observed(read_image(image, PROMPT, SCHEMA, f"{where}的标题栏")))
-        if "number" not in seen[0][1]:
+        if not ({"number", "part_number"} & seen[0][1].keys()):
             return {"kind": "unknown", "where": f"{where}（标题栏未读出图号）"}
     (drawing_1, first), (drawing_2, second) = seen
     record: dict[str, Any] = {"kind": "unknown", "where": where}
@@ -283,7 +284,7 @@ def title_block(read_image, page: Any, where: str, cites: list) -> dict[str, Any
                 True,
             )
         )
-    if "number" not in record:
+    if not ({"number", "part_number"} & record.keys()):
         record["where"] = f"{where}（第二次读取未读出图号）"
     elif drawing_1 and drawing_2:
         record["kind"] = "drawing"
@@ -318,7 +319,7 @@ def _page(read_image, item: Any, page: Any, cites: list) -> dict[str, Any]:
     values = {field: pdf_field(lines, labels, numbers=field == "number") for field, labels in TITLE.items()}
     headings = {compact(text) for _, text in lines}
     layout = bool(headings & DRAWING_TITLE or headings & {"scale", "比例"} and headings & {"版本", "version", "sheet", "页次"})
-    if layout and len(values["number"]) == 1 and len(values["name"]) == 1:
+    if layout and (values["number"] or values["part_number"]) and len(values["name"]) == 1:
         record: dict[str, Any] = {"kind": "drawing", "where": where}
         for field, found in values.items():
             if len(found) == 1:
@@ -440,6 +441,7 @@ class Entry:
     # Optional flow process names can cover a list item without asserting that every operation is outsourced.
     # None: a material was read but its core/auxiliary role is not established.
     required: bool | None
+    core: bool | None = None
 
     def keys(self):
         value = self.text.strip()
@@ -459,9 +461,9 @@ class Entry:
         return keys
 
 
-def _entries(kind, text, where, required=True):
+def _entries(kind, text, where, required=True, *, core=None):
     # 顿号 enumerates distinct obligations, not aliases; slash has no universal meaning in a designation.
-    return [Entry(kind, value.strip(), where, required) for value in re.split(r"[、；;]", text) if value.strip()]
+    return [Entry(kind, value.strip(), where, required, core) for value in re.split(r"[、；;]", text) if value.strip()]
 
 
 def _sourcing(cells):
@@ -552,7 +554,7 @@ def _material_fields(cells, where, *, listed):
         scoped = [(h, v) for h, v in fields if (True if _labels(h, _CORE) else False if _labels(h, _AUX) else None) is core]
         grades = [(h, v) for h, v in scoped if _labels(h, ("牌号", "grade"))]
         for _, val in grades or scoped:
-            found.extend(_entries("材料", val, where, True if listed else core))
+            found.extend(_entries("材料", val, where, True if listed else core, core=core))
     return found
 
 
@@ -561,7 +563,11 @@ def _flow_row(cells, where):
     descriptions = [v for h, v in cells if _flow_header(h)]
     roles = _sourcing(cells)
     found = []
+    material_fields = _material_fields(cells, where, listed=False)
     for desc in descriptions:
+        if compact(desc) == "进料检验" and not material_fields:
+            found.append(Entry("未具名进料检验", desc, where, False))
+            continue
         if material := _MATERIAL_NODE.fullmatch(desc):
             kind, name = material.groups()
             found.extend(_entries("材料", name, where, False if kind in _AUX else True if kind in _CORE else None))
@@ -579,7 +585,7 @@ def _flow_row(cells, where):
             found.extend(_entries("外协项", desc, where, "外协" in local_roles or desc in OUTSOURCED_KINDS))
     if roles and not descriptions:
         raise unable(f"流程图{where}有来源标识，但无法定位该工序名称。")
-    found.extend(_material_fields(cells, where, listed=False))
+    found.extend(material_fields)
     return found
 
 
@@ -786,7 +792,7 @@ class MaterialList:
                             raw: Any = str(sheet.cell(cell.row_index, col).value() or "").strip()
                             if raw and not title_key(raw):
                                 fields.setdefault(field, set()).add(raw)
-                    if kind == "drawing" and "number" not in fields:
+                    if kind == "drawing" and not ({"number", "part_number"} & fields.keys()):
                         kind = "unknown"
                     found.append({"kind": kind, "where": f"{original_name(item)}!{ws.title}", **{k: next(iter(v)) for k, v in fields.items() if len(v) == 1}})
             return found or [{"kind": "unknown", "where": original_name(item)}]

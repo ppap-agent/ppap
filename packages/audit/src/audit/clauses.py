@@ -51,6 +51,9 @@ class Verdict:
     fact_questions: tuple[FactQuestion, ...] = ()
     fact_evaluation: BooleanFactEvaluation | None = None
     priority: str | None = None
+    supply_needs: tuple[SupplyNeed, ...] = ()
+    # When known, count conclusive rule assertions, not source reads or citations.
+    assertions: int | None = None
 
 
 def required_status(first: Verdict, *others: Verdict) -> VerdictStatus:
@@ -71,8 +74,9 @@ def ng(
     supply: SupplyNeed | None = None,
     severity: Literal["A", "B", "C"] | None = None,
     severity_reason: str | None = None,
+    supply_needs: tuple[SupplyNeed, ...] = (),
 ) -> Verdict:
-    return Verdict("NG", reason, evidence, scope, supply, severity, severity_reason)
+    return Verdict("NG", reason, evidence, scope, supply, severity, severity_reason, supply_needs=supply_needs)
 
 
 def unable(
@@ -136,6 +140,10 @@ class Clause:
         empty_basis = None
         if empty and status == empty[0] and not scope.has_scanned_row() and (scope.execution_count == 0 or scope.finished_scans_yielded_nothing()):
             empty_basis = empty[1]
+        requirements = [verdict.supply] if verdict.supply is not None else []
+        for need in verdict.supply_needs:
+            if need not in requirements:
+                requirements.append(need)
         return AuditResultItem(
             clause_id=self.identifier,
             classification=category,
@@ -145,10 +153,12 @@ class Clause:
             suggestions=reason,
             evidence=verdict.evidence,
             checks_performed=None if verdict.scope is None and verdict.evidence is None and verdict.status in {"UNABLE", "ERR"} else scope.execution_count,
+            assertions_performed=verdict.assertions,
             empty_scope_basis=empty_basis,
             scope=scope.finished_scan_scope(),
             clarifications=[{**question, "clause_id": self.identifier} for question in scope.questions()],
-            supply=verdict.supply,
+            supply=requirements[0] if requirements else None,
+            supply_needs=tuple(requirements) if len(requirements) > 1 else (),
             severity=verdict.severity,
             severity_reason=verdict.severity_reason,
             fact_questions=list(verdict.fact_questions),

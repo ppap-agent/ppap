@@ -19,15 +19,17 @@ from audit.checker_lib.uaes.special_characteristics import (
     embedded_graphics,
     filled,
     labelled,
+    labelled_number,
     mark_tokens,
     normalized,
+    number_label,
     pair_keys,
     parts_in,
     position_key,
+    process_reference,
     read_feature_list,
     row_observations,
     self_declared_class,
-    source_numbers,
 )
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.checker_lib.uaes.visual import read_visual_fields
@@ -58,11 +60,19 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
         rows, scope, open_scope = [], "本件号未能确定", stop.message
     problems: list[str] = []
     # Material name and number: on every kept row ("产品名称/零件号"), or as labelled header fields.
-    per_row = [(title, row) for title, row, columns in rows if "零件" in columns]
+    per_row = [(title, row, cols["零件"]) for title, row, cols in rows if "零件" in cols]
     if open_scope:
         pass
     elif per_row:
-        for title, row in per_row:
+        for title, row, field in per_row:
+            if number_label(row.ws.cell(row.section.header_row, field.header_col).value):
+                # This dedicated column established the part, not its name. Verify the
+                # name in a separate labelled field above this sheet's scoped rows.
+                sheet = next(s for s in worksheets(ctx) if s.title == title)
+                names = labelled(sheet, PART_NAME, last_row=row.section.header_row - 1)
+                if not any(compact(value) for value in names):
+                    problems.append(f"“{title}”缺物料名称字段或内容为空")
+                continue
             text = unicodedata.normalize("NFKC", str(row.value("零件") or ""))
             name = text
             for identifier in parts_in(text):
@@ -162,7 +172,7 @@ def required_record_fields(form: FeatureList) -> Verdict:
                 if field in columns:
                     form.tables.cite(row.ws, row.row_index, columns[field].header_col)
             problems.append(f"清单“{row.ws.title}”第{row.row_index}行“{name}”类别为空或“/”；{marked[key]}，不属于普通行豁免")
-        elif key in pending:
+        elif key in pending or not process_reference(name):
             unresolved.append(f"第{row.row_index}行“{name}”")
         else:
             ordinary.append(f"第{row.row_index}行")
@@ -206,7 +216,7 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
             if not sheets:
                 pending.append(f"已提交PGQP1“{original_name(plan)}”，未定位PGQP1页签")
             for sheet in sheets:
-                numbers = set().union(*(source_numbers(v) for v in labelled(sheet, ("Part No/零件号",))))
+                numbers = set().union(*(labelled_number(v) for v in labelled(sheet, ("Part No/零件号",))))
                 label = f"PGQP1“{original_name(plan)}”"
                 if len(numbers) != 1:
                     pending.append(f"{label}本件号未核实（读到{'、'.join(sorted(numbers)) or '空'}）")
@@ -222,6 +232,8 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
                         data, gaps = [], [f"{label}特性区未定位：{stop.message}"]
                     sources.append(("PGQP1", data))
                     pending.extend(gaps)
+        if gap := form.tables.coverage_gap(plan):
+            pending.append(gap)
     for source, typed in drawings:
         label = f"“{original_name(source)}”"
         try:
@@ -234,9 +246,9 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
             continue
         possible_draw = True
         if kind == "open" or len(numbers) != 1:
-            pending.append(f"{label}的图纸身份或本件图号未核实（{basis}），不作已缺件/已错配")
+            pending.append(f"{label}的图纸身份或本件零件号未核实（{basis}），不作已缺件/已错配")
         elif part not in numbers:
-            mismatched.append(f"图纸{label}{basis}图号{next(iter(numbers))}")
+            mismatched.append(f"图纸{label}{basis}零件号{next(iter(numbers))}")
         else:
             same_drawings += 1
             data, gaps = form.drawing_marks(source)

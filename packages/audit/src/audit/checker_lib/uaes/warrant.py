@@ -50,6 +50,7 @@ from audit.checker_lib.uaes.resources.warrant import (
     SEAL,
     SIGNATURE,
     TOOLING,
+    WEIGHT,
     XLS_AREAS,
     XLS_CHOICES,
     XLS_DATE,
@@ -219,7 +220,7 @@ class _XlsWarrant:
         found = [sheet for sheet in book.sheets() if self._find(sheet, XLS_FIELDS["part_name"][0])]
         if len(found) != 1:
             raise unable("零件提交保证书工作簿中" + ("未找到" if not found else "有多张") + "保证书工作表，检查程序未能读取，需人工复核。")
-        self.sheet, self.datemode = found[0], book.datemode
+        self.sheet, self.datemode, self.book = found[0], book.datemode, book
         self.extents = {sheet.name: (max(1, sheet.nrows), max(1, sheet.ncols)) for sheet in book.sheets()}
         self.shapes = sheet_shapes(path, self.sheet.name)
         labels = [words for words, _where in XLS_FIELDS.values()] + [XLS_DATE, XLS_SIGNATURE, *XLS_TOOLING]
@@ -470,6 +471,7 @@ class DocumentPage(_ScanFacts):
             schema = _object(**{n: _object(**prop["properties"], bbox={"anyOf": [_BOX, {"type": "null"}]}) for n, prop in schema["properties"].items()})
             prompt += (
                 "\n净重照抄数值和该栏自己明确声明的单位，不从其他栏目推断。"
+                "保留显示的小数末尾的零。precision_as_written 照抄本净重栏模板明示的小数位要求；清楚未设要求写空字符串，看不清写null，不按经验猜。"
                 "每个存在的字段用 bbox 圈出它在本页的标签和对应值或整组选项（0–1000坐标），无法定位写null。没有字段时 present=false 仅表示在本页完整核实没有。"
             )
             try:
@@ -592,7 +594,7 @@ class WarrantDocument(_ScanFacts):
                 if not isinstance(boxes, list):
                     cleared = False
                     continue
-                looked = True
+                looked = result.get("fully_examined") is True
                 for proposal in boxes:
                     box = _subbox(proposal, panel)
                     if box is None:
@@ -706,6 +708,21 @@ class WarrantFacts:
             if cell is not None:
                 labels[name] = cell
                 facts[name]["value"], at = (sheet.right if where == "right" else sheet.above)(*cell)
+                if name == WEIGHT[0]:
+                    caption = sheet.text(*cell)
+                    facts[name]["precision_as_written"] = caption
+                    raw = sheet.sheet.cell(at[0] - 1, at[1] - 1)
+                    value = facts[name]["value"]
+                    if isinstance(raw.value, (int, float)) and not isinstance(raw.value, bool):
+                        fmt = sheet.book.format_map[sheet.book.xf_list[raw.xf_index].format_key].format_str
+                        pattern = re.fullmatch(r'0(?:\.(0+))?(?:\s*"([^"]*)")?', fmt)
+                        if pattern:
+                            value = value.replace(sheet.text(*at), format(raw.value, f".{len(pattern[1] or '')}f") + (pattern[2] or ""), 1)
+                        elif fmt.casefold() != "general":
+                            facts[name]["display_unknown"] = True
+                    if re.search(r"(?<![a-z])kg(?![a-z])", caption, re.I) and not re.search(r"kg", value, re.I):
+                        value += " kg"
+                    facts[name]["value"] = value
                 place(name, at)
         tooling = next((cells for words in XLS_TOOLING if (cells := sheet.find(words))), [])
         facts[TOOLING[0]] = {"present": bool(tooling) if len(tooling) <= 1 else None, "value": None}

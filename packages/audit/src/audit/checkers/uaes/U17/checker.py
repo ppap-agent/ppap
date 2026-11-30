@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.inspection_release import read_releases
 from audit.checker_lib.uaes.resources.warrant import (
     CONTACT,
     CP_HEADING,
@@ -56,7 +57,23 @@ _NO_VALUE = {compact(word) for word in ("N/A", "/", "-")}
 _NO_POINTER = {compact(word) for word in ("无", "见附件", "详见附页", "见附页", "详见附件")}
 
 
-_REJECTED = ("不合格", "不满足", "ng")
+_REJECTED = re.compile(r"不合格|不满足|(?<![a-z0-9])ng(?![a-z0-9])", re.I)
+_NO_REJECTION = re.compile(r"(?:未(?:发现|见|检出)|没有|无)(?:任何)?(?:不合格(?:项|品)?|不满足(?:项)?|NG(?:项)?)", re.I)
+
+
+def rejection(text: str) -> bool | None:
+    """Read the polarity of the result, not a fragment of a negated result or an English word."""
+    text = unicodedata.normalize("NFKC", text)
+    text = "，".join(piece for piece in re.split(r"[,，;；。\n]", text) if not _NO_REJECTION.fullmatch(piece.strip()))
+    if not _REJECTED.search(text):
+        return False
+    for phrase in re.split(r"[,，;；。\n]", text):
+        if _REJECTED.search(phrase):
+            if re.fullmatch(r"\s*(?:结论|结果|判定|本项|该项)?\s*[:：]?\s*(?:NG|不合格(?:项)?|不满足(?:要求)?)[.!！]?\s*", phrase, re.I):
+                return True
+    return None
+
+
 _PSW_LEVEL = re.compile(r"(?:等级|level)\s*([1-5一二三四五])", re.I)
 
 
@@ -69,8 +86,8 @@ _APPROVAL_NAMES = ("顾客工程批准", "工程批准", "偏差", "OTS", "认�
 
 
 def _identity(value: object) -> str:
-    """A part number as compared: width-folded, spaces removed, case-folded."""
-    return "".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split()).casefold()
+    """A part number as compared: width-folded, spaces removed, preserving identifier case."""
+    return "".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split())
 
 
 _NOT_DATA = re.compile(r"(?:[.][a-z]{2,6}\b|附件名|文件名|示例|上批|仅供参考|其他零件|上次提交|example)|^\s*(?:[=]|详见|参见|见|see\b|refer to\b|附件|附页|附表)", re.I)
@@ -142,10 +159,31 @@ def clause_1(source: WarrantFacts) -> Verdict:
     weight = fields.require(*WEIGHT, filled, blank=HOLLOW)
     if weight is not None:
         text = unicodedata.normalize("NFKC", weight)
-        if not re.search(r"\d", text):
-            failed.append(f"零件净重“{weight}”没有数值")
-        elif "kg" not in text.casefold():
-            failed.append(f"零件净重“{weight}”没有单位kg")
+        raw_weight = fields.raw.get(WEIGHT[0]) or {}
+        declaration = raw_weight.get("precision_as_written")
+        # A number in the template instruction is not the submitted weight.
+        numbers = list(re.finditer(r"(?<![.\dA-Za-z])[-+]?(\d+)(?:\.(\d+))?\s*kg(?![A-Za-z])", text, re.I))
+        if len(numbers) > 1:
+            unknown.append(f"净重栏有多个数值：“{weight}”")
+        elif not numbers:
+            failed.append(f"零件净重“{weight}”没有可对应的数值与单位kg")
+        else:
+            number = numbers[0]
+            printed = " ".join(filter(None, (declaration, text)))
+            if re.search(r"小数|decimal", printed, re.I):
+                places = re.search(
+                    r"(?:小数点后|小数位(?:数)?[:：]?|(?:保留|至少)\s*)([0-9]+|[一二三四五])(?:位)?|([0-9]+|[一二三四五])\s*位小数|(\d+|one|two|three|four|five)\s*decimal places?", printed, re.I
+                )
+                words = {**_CN_DIGITS, "one": "1", "two": "2", "three": "3", "four": "4", "five": "5"}
+                if not places or raw_weight.get("display_unknown"):
+                    unknown.append("净重模板规定的小数位与实际显示位数")
+                else:
+                    count = next(v.casefold() for v in places.groups() if v is not None)
+                    if len(number[2] or "") < int(words.get(count, count)):
+                        failed.append(f"零件净重“{number[0]}”不满足模板“{places[0]}”")
+                    source.note(WEIGHT[0], f"{weight}；{declaration or places[0]}")
+            elif "precision_as_written" in raw_weight and declaration is None:
+                unknown.append("模板净重栏的小数位规定看不清")
     for name, label in (ORDER, TOOLING):
         if (fields.raw.get(name) or {}).get("present") is True:
             fields.require(name, label, filled, blank=HOLLOW)
@@ -249,6 +287,11 @@ def clause_4(source: WarrantFacts) -> Verdict:
         source.note(name, f"未见{label}字段")
         return ng("零件提交保证书缺少“提交原因”字段。", None)
     checked = fields.require(name, label, selected)
+    options = (fields.raw.get(name) or {}).get("options") or []
+    if any(option.get("checked") is None and any(word in compact(option.get("label")) for word in OTHER) for option in options):
+        # An unresolved checkbox only matters if its own conditional requirement could fail.
+        if filled(fields.raw.get(REASON_OTHER[0]) or {}, REASON_OTHER[1], blank=HOLLOW).satisfied is not True:
+            unknown.append("是否勾选其它且须填写说明")
     if checked is not None:
         if not checked:
             return ng("零件提交保证书“提交原因”没有勾选任何选项。", None)
@@ -268,23 +311,13 @@ def clause_5(source: WarrantFacts) -> Verdict:
     if (fields.raw.get(name) or {}).get("present") is False:
         source.note(name, f"未见{label}字段")
         return ng("零件提交保证书缺少“要求提交的等级”字段。", None)
-    checked = fields.require(name, label, selected)
-    if checked is None:
-        return field_requirements(failed, unknown, "")
-    if not checked:
-        return ng("零件提交保证书“要求提交的等级”没有勾选任何等级。", None)
-    # Synonyms count once: 等级3, Level 3 and 等级三 are one level.
-    levels = set()
-    for option in checked:
-        text = unicodedata.normalize("NFKC", str(option.get("label") or ""))
-        match = _PSW_LEVEL.search(text)
-        levels.add(_CN_DIGITS.get(match.group(1), match.group(1)) if match else compact(text))
-    return require(
-        len(levels) == 1,
-        passed=f"要求提交的等级恰好勾选一项：{str(checked[0].get('label') or '')[:40]}。",
-        failed="零件提交保证书“要求提交的等级”同义合并后仍勾选了多项：" + "、".join(str(option.get("label") or "")[:20] for option in checked) + "。",
-        unknown="未能核实“要求提交的等级”的勾选。",
-    )
+
+    def level(label: str) -> str:
+        match = _PSW_LEVEL.search(unicodedata.normalize("NFKC", label))
+        return _CN_DIGITS.get(match[1], match[1]) if match else compact(label)
+
+    checked = fields.require(name, label, selected, exactly_one=True, key=level)
+    return field_requirements(failed, unknown, "要求提交的等级同义合并后恰好勾选一项：" + "、".join(str(option.get("label") or "") for option in checked or []) + "。")
 
 
 @clause("PSW:6", title="提交结果四项结论与偏差依据", formats=FORMATS, read=read_form)
@@ -296,14 +329,19 @@ def clause_6(source: WarrantFacts) -> Verdict:
     if area.get("present") is None:
         raise unread_field("未能从零件提交保证书原件辨识“提交结果”区，需人工复核。")
     missing, unknown, rejected = [], [], []
+    rejected_fields: list[str] = []
     for name, label in RESULTS.items():
         result = facts.get(name) or {}
         value = str(result.get("value") or "").strip()
         if result.get("present") is False:
             missing.append(f"{label}（未设该项）")
-        elif value and any(word in compact(value) for word in _REJECTED):
+        elif value and rejection(value) is True:
             rejected.append(f"{label}“{value}”")
+            rejected_fields.append(label)
             source.note(name, value)
+        elif value and rejection(value) is None:
+            source.note(name, value)
+            unknown.append(f"{label}“{value}”是否明示不合格")
         elif result.get("checked") is True or (value and compact(value) not in PLACEHOLDERS):
             source.note(name, value or "已勾选")
         elif result.get("checked") is False:
@@ -350,6 +388,29 @@ def clause_6(source: WarrantFacts) -> Verdict:
             )
         if filled_results.status != "PASS":
             return filled_results
+        if rejected_fields and len(rejected_fields) == len(rejected):
+            subject = (facts.get("customer_part_number") or {}).get("value")
+            if isinstance(subject, str) and subject.strip():
+                read = read_releases(source.witness, approvals, item_role="PSW提交结果中的不合格项目名称")
+                relevant = [
+                    event
+                    for events in read.values()
+                    for event in events
+                    if event.part.value == subject and event.issuer.value in {"UAES", "联合汽车电子有限公司", "United Automotive Electronic Systems Co., Ltd."}
+                ]
+                supplier = (facts.get(SUPPLIER_NAME[0]) or {}).get("value") if any(event.supplier for event in relevant) else None
+                statuses = []
+                for label in rejected_fields:
+                    aliases = {compact(value) for value in re.split(r"[（()）]", label) if value}
+                    states = {event.action for event in relevant if compact(event.item.value) in aliases and (not event.supplier or event.supplier.value == supplier) and event.specification is None}
+                    statuses.append(states)
+                if (
+                    all(states == {"accepted"} for states in statuses)
+                    and len(read) == len(approvals)
+                    and not has_unavailable_counterpart(source.batch, (*_APPROVAL_KINDS, *_APPROVAL_NAMES), customer="UAES")
+                ):
+                    source.note("customer_part_number", subject)
+                    return require(True, passed=f"零件号“{subject}”的四项提交结果已填写，每项不合格均有顾客明确批准：" + "、".join(rejected_fields) + "。", failed="", unknown="")
         raise unread_field(
             f"零件提交保证书{'勾选“否”' if verdict is False else '结果标有不合格'}；同批次有{'、'.join(original_name(item) for item in approvals)}，检查程序未能核对其是否覆盖该不合格项，需人工复核。"
         )
@@ -414,10 +475,17 @@ def clause_7(source: WarrantFacts) -> Verdict:
                     continue
                 title, at = named
                 ours, other = compact(name), compact(title)
-                cjk = lambda text: re.sub(r"[^一-鿿]", "", text)  # noqa: E731
-                if ours == other or (cjk(ours) and cjk(ours) == cjk(other)):
+
+                # Compare complete printed alternatives. Never discard differentiating letters or numbers.
+                def alternatives(value: str) -> set[str]:
+                    parts = [part.strip() for part in re.split(r"[/／\n]|\s+[|]\s+", value) if part.strip()]
+                    if len(parts) == 2 and sum(bool(re.search(r"[一-鿿]", part)) for part in parts) == 1 and any(re.fullmatch(r"[A-Za-z][A-Za-z -]{2,}", part) for part in parts):
+                        return {compact(part) for part in parts}
+                    return {compact(value)}
+
+                if ours == other or alternatives(name) & alternatives(title):
                     matched.append(f"零件名称“{name}”与{at}“{title}”一致")
-                elif cjk(ours) and cjk(other) and (cjk(ours) in cjk(other) or cjk(other) in cjk(ours)):
+                elif ours in other or other in ours:
                     unsure.append(f"零件名称“{name}”与{at}“{title}”字面不同、一方包含另一方，是否属简称扩展")
                 else:
                     failures.append(f"零件名称“{name}”与{at}“{title}”不一致")

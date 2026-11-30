@@ -10,10 +10,8 @@ from audit.tools.binary import read_header
 from audit.tools.rules import require
 from documents.original import Original
 
-FORMATS = frozenset({".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp", ".gif", ".pdf", ".xlsx", ".xlsm", ".xls", ".docx", ".doc"})
 
-
-@clause("PHOTO:1", title="生产件样品照片按文件头判定图片格式", formats=FORMATS)
+@clause("PHOTO:1", title="生产件样品照片按文件头判定图片格式")
 def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     observed = read_header(doc)
     evidence = original_evidence(observed.suffix, (observed.source,))

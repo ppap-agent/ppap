@@ -41,10 +41,6 @@ _PFD, _PFMEA, _PGQP1 = "过程流程图", "潜在过程失效模式及后果分�
 _PLACEHOLDERS = {"", "/", "-", "--", "—", "n/a", "na", "无", "none", "tbd", "待定"}
 
 
-# A UAES part (material) number as written, e.g. F01RD0Y776; neighbours must not continue it.
-_PART = re.compile(r"(?<![0-9A-Za-z])F[0-9A-Z]{9}(?![0-9A-Za-z])")
-
-
 _MARKS = "■☑✓√✔□☐"
 
 
@@ -52,10 +48,6 @@ _UNCHECKED = "□☐"
 
 
 _COLUMNS = ("CP工序号", "CP生产资源", "CP特性编号", "CP产品特性", "CP过程特性", "CP特殊特性", "CP规格公差", "评价测量技术", "CP频率", "CP控制方法")
-
-
-# Words that make a header cell a label rather than a written value.
-_LABEL_WORDS = ("更改等级", "联系人", "电话", "小组", "批准", "日期", "编号", "approval", "核心", "代码", "代号", "名称", "零件号", "版本", "编制", "date")
 
 
 # U08:6 (customer ruling 2026-11-13): a race-track dimension is a dimension registered in the plan, not the word 跑道.
@@ -124,13 +116,9 @@ def _key(text: Any) -> str:
     return chinese or folded
 
 
-def _parts(values: list[str]) -> set[str]:
-    """Part numbers written in field values; a value without one stands for itself."""
-    found = set()
-    for value in values:
-        tokens = _PART.findall(unicodedata.normalize("NFKC", value).upper())
-        found |= set(tokens) if tokens else ({compact(value).upper()} if compact(value) not in _PLACEHOLDERS else set())
-    return found
+def _parts(values):
+    """Keep literal identifiers from explicit part fields. Never infer them from shape or prose."""
+    return {part.strip() for value in values for part in re.split(r"[,，、;；\n]", value) if _fold(part) not in _PLACEHOLDERS}
 
 
 @dataclass
@@ -203,16 +191,6 @@ def _fold(value):
 
 def _cjk(text):
     return "".join(char for char in text if "一" <= char <= "鿿")
-
-
-def _name_key(text):
-    """A characteristic's name for pairing: its words without the number, the class marks or a bracketed note.
-
-    CP:8 and CP:13 pair by name and tolerance, never by characteristic number ("2#").
-    """
-    folded = re.sub(r"[（(][^）)]*[）)]", "", _fold(text))
-    words = _cjk(folded)
-    return words or re.sub(r"^\d+(?:-\d+)?#", "", folded)
 
 
 # A written tolerance or specification value: digits with a sign, a limit word, a diameter or a fit.
@@ -414,16 +392,35 @@ _UNITS = (
 )
 
 
+def _asserted_term(value, terms):
+    """Read complete, simple affirmative/negative requirements. A mere mention in other prose is unknown."""
+    term = "(?:" + "|".join(map(re.escape, sorted(terms, key=len, reverse=True))) + ")"
+    yes = rf"(?:现行|现|须|必须|应)?(?:实施|使用|采用|进行|执行|监控|绘制|记录|标注|标识)?{term}(?:图|检验|检查|控制|管控|监控|分析|管理|记录|抽样|检测)?(?:[≥>]=?\d+(?:\.\d+)?)?"
+    no = rf"(?:已)?(?:停用|取消|停止|不再|无需|不用|不要求|不|无|非)(?:进行|采用|使用|实施|执行|做|作)?{term}(?:图|管控|控制|检验|检查|要求)?"
+    if re.search(term, _fold(value)) and re.search(r"假设|例如|举例|若|如果|历史|曾经|培训|示例", _fold(value)):
+        return None
+    states = []
+    for phrase in re.split(r"[,，;；、。\n]", str(value or "")):
+        words = _fold(phrase)
+        if not re.search(term, words):
+            continue
+        states.append(True if re.fullmatch(yes, words) else False if re.fullmatch(no, words) else None)
+    if not states:
+        return False
+    return states[0] if all(s is states[0] for s in states) else None
+
+
 def _sampling(text):
     """(every piece, sample size, per cavity, hours between samples, other frequency unit) written in `text`."""
     folded = _fold(text)
-    every = any(word in folded for word in _EVERY)
+    every = _asserted_term(text, _EVERY)
     size = re.search(r"(\d+)(件|个|pcs|pc|只|块)", folded)
     per_cavity = bool(size) and any(word in folded[size.end() : size.end() + 6] for word in ("/腔", "/cav", "每腔"))
     hours = None
     found = re.search(r"(\d+(?:\.\d+)?)次/(\d+(?:\.\d+)?)?(?:h|小时|hr)", folded)
     if found:
-        hours = float(found.group(2) or 1) / float(found.group(1))
+        count = float(found.group(1))
+        hours = float(found.group(2) or 1) / count if count else None
     elif found := re.search(r"每(\d+(?:\.\d+)?)?(?:h|小时)", folded):
         hours = float(found.group(1) or 1)
     elif found := re.search(r"(\d+(?:\.\d+)?)(?:h|小时)(?:/次|一次)", folded):
@@ -437,7 +434,9 @@ def _sampling(text):
 def _resource() -> Any:
     document = resources.DOCUMENT
     columns = tuple(column.model_copy(update={"aliases": (*column.aliases, "特性类型")}) if column.canonical_name == "CP特殊特性" else column for column in document[2])
-    return combine((document[0], document[1], columns), pgqp1.DOCUMENT, pgqp1_counterpart.DOCUMENT, flowchart_counterpart.DOCUMENT, pfmea_counterpart.DOCUMENT)
+    return combine(
+        (document[0], document[1], columns), ((), (), resources.PG_CHARACTERISTIC_COLUMNS), pgqp1.DOCUMENT, pgqp1_counterpart.DOCUMENT, flowchart_counterpart.DOCUMENT, pfmea_counterpart.DOCUMENT
+    )
 
 
 RESOURCE = _resource()
@@ -475,7 +474,7 @@ class AuditReading(Reading):
 
 class Application(Statement):
     name: str
-    kind: Literal["test_named", "test_instruction", "mention", "unknown"]
+    kind: Literal["test_named", "test_instruction", "test_period_annual", "mention", "unknown"]
 
 
 class ApplicationReading(Reading):
@@ -553,15 +552,21 @@ _AUDIT_PROMPT = (
 _APPLICATION_PROMPT = (
     "PG开头字段是所查项目及其原行定义，不能作为控制计划证据。name照抄PG项目名；仅引用本行控制计划字段。test_named指产品/过程/规格公差列实际命名该项；"
     "test_instruction指本行明确给出针对同一试验的分析或实施要求（方法、规格、频次、控制等）；注意同对象不同试验，不能把无关要求当成它的分析。"
-    "同一字段兼有两者则分别摘。被否定、假设、历史或只是例子的标mention，不得当实际项目。"
+    "test_period_annual指同一控制计划原行明确为该项目规定每年执行。周期可以与项目名称分列；不得引用PG原行的周期当作控制计划的周期。"
+    "同一字段兼有多项事实则分别摘。被否定、假设、历史或只是例子的标mention，不得当实际项目。"
 )
 
 
 def _manual_only(name):
-    normalized = _fold(name)
-    return any(word in normalized for word in ("目视", "自然冷却", "visualinspection", "naturalcooling")) or any(
-        prefix + activity in normalized for prefix in ("手工", "人工") for activity in ("去毛刺", "包装", "装箱", "检视", "检查")
-    )
+    # A partial manual step cannot exempt a compound operation. Match whole actions, not words in prose.
+    action = r"(?:纯)?(?:人工|手工)?(?:目视(?:检查|检验)?|自然冷却)|(?:手工|人工)(?:去毛刺|包装|装箱|检视|检查)|visualinspection|naturalcooling"
+    actions = re.split(r"[、,，/；;＋+]|以及|与|和", _fold(name))
+    if all(re.fullmatch(action, part) for part in actions):
+        return True
+    if any(re.fullmatch(r"(?:自动|机械|机床).*|清洗", part) for part in actions):
+        return False
+    # An unrecognized description does not establish whether equipment is physically required.
+    return None
 
 
 def _date(value):
@@ -780,54 +785,10 @@ class PlanFacts(TableRead):
             texts += [compact(cell.value()) for cell in sheet.scan_non_empty(row_min=header - 3, row_max=header + 2, col_min=1, col_max=width)]
         return texts
 
-    def plan_fields(self, ctx: RuleContext, aliases: tuple[str, ...]) -> list[tuple[str, str]]:
-        """Header fields of the control plan: the title block above its column headings."""
-        return [item for sheet in self.plan_sheets(ctx) for item in self.fields(sheet, aliases, last_row=self.section(sheet, "控制计划区").resolved.header_row - 1)]
-
-    def fields(self, sheet: Sheet, aliases: tuple[str, ...], *, last_row: int | None = None) -> list[tuple[str, str]]:
-        """(value, place) of each label of `aliases`: after its colon, on its last line, right of it, or below it."""
-        wanted = sorted((compact(alias) for alias in aliases), key=len, reverse=True)
-        rows, width = sheet_extent(sheet)
-        found: list[tuple[str, str]] = []
-        for cell in sheet.scan_non_empty(row_min=1, row_max=rows if last_row is None else min(rows, last_row), col_min=1, col_max=width):
-            raw = unicodedata.normalize("NFKC", str(cell.value())).strip()
-            match = re.match(r"(.*?)([:：])(.*)", raw, re.S)
-            left, colon, right = (match.group(1), match.group(2), match.group(3)) if match else (raw, "", "")
-            label = compact(left)
-            alias = next((alias for alias in wanted if alias in label and not _has_cjk(label.replace(alias, "", 1))), None)
-            if alias is None:
-                continue
-            place = Place.of(f"“{sheet.title}”{cell.ws.cell(cell.row_index, cell.col_index).coordinate}", sheet, cell.row_index, cell.col_index)
-            if colon and right.strip():
-                found.append((right.strip(), place))
-                continue
-            lines = [line.strip() for line in raw.splitlines() if line.strip()]
-            if not colon and len(lines) > 1 and alias not in compact(lines[-1]) and not lines[-1].endswith((":", "：")) and "(" not in lines[-1]:
-                found.append((lines[-1], place))
-                continue
-            value = ""
-            neighbour = cell.find_right(max_offset=8)
-            if neighbour is not None and not self._labelish(neighbour.value()):
-                value = str(neighbour.value()).strip()
-            else:
-                below = sheet.cell(cell.row_index + 1, cell.col_index)
-                if below.has_data() and not self._labelish(below.value()):
-                    value = str(below.value()).strip()
-            found.append((value, place))
-        return found
-
-    @staticmethod
-    def _labelish(value: Any) -> bool:
-        raw = str(value or "").strip()
-        return raw.endswith((":", "：")) or any(word in compact(raw) for word in _LABEL_WORDS)
-
     def part_number(self, ctx: RuleContext) -> str:
-        """The one part number this control plan states: its 零件号, else the number written in its part name."""
-        values = [value for value, _place in self.plan_fields(ctx, resources.PART_NUMBER)]
-        parts = _parts(values)
-        if not parts:
-            names = [value for value, _place in self.plan_fields(ctx, resources.PART_NAME)]
-            parts = set(_PART.findall(unicodedata.normalize("NFKC", " ".join(names)).upper()))
+        """The single value of the document's explicit part-number header, not a drawing/name field."""
+        aliases = dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"]
+        parts = _parts(value for sheet in self.plan_sheets(ctx) for value, _ in self._fields(sheet, aliases, stop=self.section(sheet, "控制计划区").resolved.header_row - 1))
         if len(parts) != 1:
             written = "、".join(sorted(parts)) or "无"
             raise unable(f"控制计划表头未能读出唯一的零件号（读到：{written}），尚不能按同零件号配对同批次文件，需人工复核。")
@@ -843,8 +804,10 @@ class PlanFacts(TableRead):
         for item in files:
             parts = self.parts_of(ctx, item, document)
             name = original_name(item)
-            if mine in parts:
+            if parts == {mine}:
                 same.append(item)
+            elif mine in parts:
+                unknown.append(f"{name}（件号不唯一：{'、'.join(sorted(parts))}）")
             elif parts:
                 other.append(f"{name}（零件号{'、'.join(sorted(parts))}）")
                 found += sorted(parts)
@@ -852,7 +815,7 @@ class PlanFacts(TableRead):
                 unknown.append(name)
         if len(same) > 1:
             raise unable(f"同批次有多份零件号为{mine}的{label}，尚不能确定按哪一份核对，需人工复核。")
-        if same:
+        if same and not unknown:
             return same[0], ""
         if unknown:
             raise unable(f"同批次{label}{'、'.join(unknown)}未能读出零件号，尚不能确认是否与本控制计划（{mine}）同零件号，需人工复核。")
@@ -860,19 +823,25 @@ class PlanFacts(TableRead):
         return None, f"源错配：同批次{label}{'、'.join(other)}与本控制计划零件号{mine}不同，没有同零件号的{label}"
 
     def parts_of(self, ctx: RuleContext, item: Any, document: Any) -> set[str]:
-        """Part numbers an original states: its 零件号 fields, else every part number in its text."""
+        """Only the document's explicit identity role establishes its submitted part."""
+        aliases = dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"]
         with self.reading(item, document.PDF_SPECS, tuple(sheet.canonical_name for sheet in document.DOCUMENT[0])):
-            sheets = [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
-            parts = _parts([value for sheet in sheets for value, _place in self.fields(sheet, resources.PART_NUMBER)])
-            if parts:
-                return parts
-            if not str(item.file_url).lower().endswith(".pdf"):
-                texts = []
-                for sheet in sheets:
-                    rows, width = sheet_extent(sheet)
-                    texts += [str(cell.value()) for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=width)]
-                return set(_PART.findall(unicodedata.normalize("NFKC", " ".join(texts)).upper()))
-        return set(_PART.findall(unicodedata.normalize("NFKC", self.pdf_text(item)).upper()))
+            sheets = [s for layout in document.DOCUMENT[0] for s in Table(ctx).find_sheets(layout.canonical_name, on_missing=Decision.IGNORE)]
+            # A purchase plan without the optional PGQP1 sheet can still identify itself on its cover.
+            sheets = sheets or [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
+            parts = set()
+            for sheet in sheets:
+                ends = []
+                for section in document.DOCUMENT[1]:
+                    try:
+                        ends.append(sheet.section(section.canonical_name).resolved.header_row)
+                    except GuardStop as stop:
+                        if stop.decision not in (Decision.NG, Decision.UNABLE):
+                            raise
+                # Without a readable detail table retain explicit header facts; never scan unlabelled IDs.
+                end = min(ends) - 1 if ends else None
+                parts.update(_parts(value for value, _ in self._fields(sheet, aliases, stop=end)))
+            return parts
 
     @staticmethod
     def pdf_text(item: Any) -> str:
@@ -890,27 +859,37 @@ class PlanFacts(TableRead):
         """(checked options, options whose mark is unreadable, where): a form checkbox or marks written in a cell."""
         path = str(self.doc.path)
         sheets = self.plan_sheets(ctx)
-        if path.lower().endswith((".xlsx", ".xlsm")):
-            labels: list[tuple[str, bool]] = []
-            for sheet in sheets:
-                labels += ctx.ops.get_checkbox_labels(sheet.ws, path) or []
-            staged = [(caption, state) for caption, state in labels if _plan_stage(caption)]
-            if staged:
-                return [caption for caption, state in staged if state], [], f"“{sheets[0].title}”类型复选框"
+        checked, unseen, places = {}, [], []
+        plain = {"样件", "试生产", "量产", "sop", "prototype", "pre-launch", "prelaunch", "production"}
         for sheet in sheets:
-            rows, width = sheet_extent(sheet)
-            for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=width):
+            header = self.section(sheet, "控制计划区").resolved.header_row
+            for value, place in self._fields(sheet, resources.PLAN_TYPE_LABELS, stop=header - 1):
+                if _fold(value) in plain:
+                    checked[_plan_stage(value)] = value
+                    places.append(self.facts.named(place))
+                elif value and not any(mark in value for mark in _MARKS):
+                    unseen.append(value)
+            if path.lower().endswith((".xlsx", ".xlsm")):
+                labels = ctx.ops.get_checkbox_labels(sheet.ws, path) or []
+                for caption, state in labels:
+                    if (stage := _plan_stage(caption)) and state:
+                        checked[stage] = caption
+                        places.append(f"“{sheet.title}”类型复选框")
+            _, width = sheet_extent(sheet)
+            for cell in sheet.scan_non_empty(row_min=1, row_max=header, col_min=1, col_max=width):
                 raw = unicodedata.normalize("NFKC", str(cell.value()))
                 options = re.findall(rf"([{_MARKS}])\s*([^{_MARKS}]+)", raw)
-                if len(options) < 2 or not any(_plan_stage(text) for _mark, text in options):
+                if len(options) < 2 or not any(_plan_stage(text) for _, text in options):
                     continue
-                # Text before the first mark that names a stage is an option whose mark the original does not show.
                 lead = raw[: raw.find(options[0][0])]
-                unseen = [lead.strip()] if _plan_stage(lead) else []
-                checked = [text.strip() for mark, text in options if mark not in _UNCHECKED]
+                if _plan_stage(lead):
+                    unseen.append(lead.strip())
+                for mark, text in options:
+                    if mark not in _UNCHECKED:
+                        checked[_plan_stage(text) or text] = text.strip()
                 self.cite(sheet, cell.row_index, cell.col_index)
-                return checked, unseen, f"“{sheet.title}”{cell.ws.cell(cell.row_index, cell.col_index).coordinate}"
-        return [], [], ""
+                places.append(f"“{sheet.title}”{cell.ws.cell(cell.row_index, cell.col_index).coordinate}")
+        return list(checked.values()), unseen, "、".join(places)
 
     def pdf_without_stamp(self) -> str | None:
         """For a PDF original, why no page carries a stamp; None when some page could.
@@ -953,7 +932,7 @@ class PlanFacts(TableRead):
         return f"原件共{count}页，各页均没有受控章：页面只有黑白文字和表格线，{pictures}。"
 
     def operations(self, ctx: RuleContext) -> list[str]:
-        return [_key(name) for name in dict.fromkeys(row.operation for row in self.plan(ctx)) if name]
+        return [name for name in dict.fromkeys(row.operation for row in self.plan(ctx)) if name]
 
     def counterpart_sheets(self, ctx: RuleContext, name: str, label: str) -> list[Sheet]:
         sheets = Table(ctx).find_sheets(name, on_missing=Decision.IGNORE)
@@ -961,16 +940,30 @@ class PlanFacts(TableRead):
             raise unable(f"同批次{label}未能读出表格（未定位到其表头），检查程序未能比对，需人工复核。")
         return sheets
 
-    def important(self, ctx: RuleContext, plan: Any) -> list[tuple[str, str, str]]:
-        """(item, specification, place) of each PGQP1 important characteristic."""
-        items: list[tuple[str, str, str]] = []
+    @staticmethod
+    def characteristic_rows(section):
+        """Enumerate the important-list detail by its item, never by whether its requirement contains digits."""
+        return section.rows("特性项目", "特殊特性", optional=("公差规格", "对应工序", "特性等级"))
+
+    @staticmethod
+    def characteristic(row):
+        def text(role):
+            return str(row.value(role) or "").strip() if role in row.columns else ""
+
+        name, sc = text("特性项目"), text("特殊特性")
+        # When the form provides a separate tolerance, the SC cell is its class, never its tolerance.
+        separate = "公差规格" in row.columns
+        return name, text("公差规格") if separate else sc, text("对应工序"), text("特性等级") or (sc if separate else "")
+
+    def important(self, ctx, plan):
+        items = []
         with self.reading(plan, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
             for sheet in Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
-                for row in self.section(sheet, "重要特性区").rows("特性项目", "特殊特性"):
-                    name, spec = str(row.value("特性项目") or "").strip(), str(row.value("特殊特性") or "").strip()
-                    # The heading repeated after a page break reads as a row without a specification.
-                    if name and spec and any(char.isdigit() for char in spec):
-                        items.append((name, spec, Place.of(f"第{row.row_index}行", sheet, row.row_index, row.columns["特性项目"].header_col)))
+                for row in self.characteristic_rows(self.section(sheet, "重要特性区")):
+                    name, spec, op, grade = self.characteristic(row)
+                    if name:
+                        place = Place.of(f"第{row.row_index}行", sheet, row.row_index, row.columns["特性项目"].header_col)
+                        items.append((name, spec, place, op, grade))
         return items
 
     def plan_only(self, ctx: RuleContext) -> tuple[Any | None, str]:
@@ -978,27 +971,17 @@ class PlanFacts(TableRead):
         if not files:
             self.need("采购件质量计划（PGQP1）")
             return None, "同批次没有采购件质量计划（PGQP1）独立文件"
-        item, why = self.counterpart(ctx, _PGQP1, "采购件质量计划", pgqp1, self.part_number(ctx))
+        mine = self.part_number(ctx)
+        item, why = self.counterpart(ctx, _PGQP1, "采购件质量计划", pgqp1, mine)
         if item is None:
             return None, why
         with self.reading(item, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
             if not Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
-                self.need("采购件质量计划（PGQP1）", part=self.part_number(ctx))
+                if gap := self.facts.coverage_gap(item):
+                    raise unable(gap)
+                self.need("采购件质量计划（PGQP1）", part=mine)
                 return None, "同批次采购件质量计划中没有PGQP1表"
         return item, ""
-
-    def pdf_cells(self, item, document):
-        """(sheet index, row, column) -> (page, cell box) of a PDF counterpart as `reading` converts it; {} when it cannot be placed."""
-        cache = self.__dict__.setdefault("_pdf_cells", {})
-        path = str(item.file_url)
-        if (path, id(document)) not in cache:
-            from documents.pdf import extract_pdf_tables
-            from documents.pdf.observations import converted_cell_sources
-
-            original = self.facts.originals.get(version_of(item))
-            spec = original[1] if original is not None else None
-            cache[(path, id(document))] = {} if spec is None else converted_cell_sources(extract_pdf_tables(Path(path).read_bytes(), spec=spec))
-        return cache[(path, id(document))]
 
     def prefetch(self, item, places):
         """Transcribe the not yet read pictures `places` [(page, xref, area)] of one PDF, one at a time.
@@ -1009,41 +992,31 @@ class PlanFacts(TableRead):
 
         path = str(item.file_url)
         transcribed = self.__dict__.setdefault("_pdf_dimensions", {})
-        todo = {}
-        for page_number, xref, area in places:
-            if (path, xref) not in transcribed:
-                todo.setdefault(xref, (page_number, area))
-        if not todo:
+        clips = {(page, tuple(area)): area for page, _xref, area in places if (version_of(item), page, tuple(area)) not in transcribed}
+        if not clips:
             return
-        images = {}
         with fitz.open(path) as pdf:
-            for xref, (page_number, area) in todo.items():
-                images[xref] = (page_number, pdf[page_number - 1].get_pixmap(clip=area, dpi=min(600, int(1200 * 72 / max(area.width, 1.0)))).tobytes("png"))
-        for xref, (page_number, image) in images.items():
-            fact = self.transcribe(image, DIMENSION_PROMPT, DIMENSION_SCHEMA, f"{Path(path).name}第{page_number}页的尺寸图片")
-            found = dimension_text(fact)
-            transcribed[(path, xref)] = None if found is None else (*found, str(fact.get("frame") or "").strip(), fact.get("name"))
+            for (page, bounds), area in clips.items():
+                image = pdf[page - 1].get_pixmap(clip=area, dpi=min(600, int(1200 * 72 / max(area.width, 1.0)))).tobytes("png")
+                fact = self.transcribe(image, DIMENSION_PROMPT, DIMENSION_SCHEMA, f"{Path(path).name}第{page}页的尺寸图片")
+                found = dimension_text(fact)
+                transcribed[(version_of(item), page, bounds)] = None if found is None else (*found, str(fact.get("frame") or "").strip(), fact.get("name"))
 
-    def pictured(self, item, document, sheet, row, columns, *, locate=False):
+    def pictured(self, item, sheet, row, columns, *, locate=False):
         """[(dimension, key, frame, literal name)] of the pictures inside the cells `columns` of one converted PDF row, each read once.
 
         With `locate`, only where those pictures are: [(page, xref, area)]."""
         import fitz
 
-        sources = self.pdf_cells(item, document)
-        if not sources:
-            return None
         path = str(item.file_url)
-        index = sheet.ws.parent.sheetnames.index(sheet.title)
-        version = str((getattr(item, "file_metadata", None) or {}).get("file_version_id") or item.audit_id)
+        version = version_of(item)
         pages = self.__dict__.setdefault("_pdf_pictures", {})
         transcribed = self.__dict__.setdefault("_pdf_dimensions", {})
         out, seen = [], set()
         for column in columns:
-            merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, column) if sheet.ctx.ops is not None else None
-            place = sources.get((index, *((merged.min_row, merged.min_col) if merged else (row, column))))
+            place, _ = self.facts.pdf_cell(sheet.ws, row, column)
             if place is None:
-                continue
+                return None
             page_number, box = place
             if (path, page_number) not in pages:
                 with fitz.open(path) as pdf:
@@ -1058,13 +1031,8 @@ class PlanFacts(TableRead):
                 if locate:
                     out.append((page_number, picture["xref"], area))
                     continue
-                if (path, picture["xref"]) not in transcribed:
-                    with fitz.open(path) as pdf:
-                        image = pdf[page_number - 1].get_pixmap(clip=area, dpi=min(600, int(1200 * 72 / max(area.width, 1.0)))).tobytes("png")
-                    fact = self.transcribe(image, DIMENSION_PROMPT, DIMENSION_SCHEMA, f"{Path(path).name}第{page_number}页的尺寸图片")
-                    read = dimension_text(fact)
-                    transcribed[(path, picture["xref"])] = None if read is None else (*read, str(fact.get("frame") or "").strip(), fact.get("name"))
-                found = transcribed[(path, picture["xref"])]
+                self.prefetch(item, [(page_number, picture["xref"], area)])
+                found = transcribed[(version, page_number, tuple(area))]
                 locator = {"kind": "pdf_region", "page": page_number, "bbox": [area.x0, area.y0, area.x1, area.y1], "engine": "ocr_llm", "fact": "drawn_dimension"}
                 self.facts.reads.record(locator, found[0] if found else "未能辨认", version, visual=True)
                 out.append(found or ("", "", "", None))
@@ -1123,7 +1091,9 @@ class PlanFacts(TableRead):
                 header = section.resolved.header_row
                 _height, width = sheet_extent(sheet)
                 every_col = other_col = None
-                for cell in sheet.scan_non_empty(row_min=header, row_max=header + 2, col_min=1, col_max=width):
+                rows = list(self.characteristic_rows(section))
+                end = min(header + 2, rows[0].row_index - 1) if rows else header + 2
+                for cell in sheet.scan_non_empty(row_min=header, row_max=end, col_min=1, col_max=width):
                     text = compact(cell.value())
                     if "100%" in text and every_col is None:
                         every_col = cell.col_index
@@ -1131,14 +1101,20 @@ class PlanFacts(TableRead):
                         other_col = cell.col_index
                 if every_col is None and other_col is None:
                     raise unable(f"PGQP1“{sheet.title}”重要特性清单中未能定位过程控制（100%检验／其他）列，检查程序未能读取样本容量与频率，需人工复核。")
-                for row in section.rows("特性项目", "特殊特性"):
-                    name, spec = str(row.value("特性项目") or "").strip(), str(row.value("特殊特性") or "").strip()
-                    if not (name and spec and any(char.isdigit() for char in spec)):
+                for row in rows:
+                    name, spec, _, _ = self.characteristic(row)
+                    if not name:
                         continue
-                    every = every_col is not None and compact(sheet.cell(row.row_index, every_col).value()) not in _PLACEHOLDERS
+                    mark = compact(sheet.cell(row.row_index, every_col).value()) if every_col is not None else ""
+                    if mark in _PLACEHOLDERS or mark in {"否", "no", "false", "□", "☐", "✗", "0"} or _asserted_term(mark, _EVERY) is False and any(t in mark for t in _EVERY):
+                        full = ""
+                    elif mark in {"是", "yes", "true", "√", "✓", "☑", "■", "x", "1"} or _asserted_term(mark, _EVERY) is True:
+                        full = "100%检验；"
+                    else:
+                        full = f"100%检验栏：{mark}；"  # an unread interpretation is not an affirmative check
                     other = str(sheet.cell(row.row_index, other_col).value() or "").strip() if other_col is not None else ""
                     place = Place.of(f"第{row.row_index}行", sheet, row.row_index, row.columns["特性项目"].header_col)
-                    items.append((name, spec, place, ("100%检验 " if every else "") + other))
+                    items.append((name, spec, place, full + other))
         return items
 
     def _audit_rows(self, ctx, plan):
@@ -1210,8 +1186,8 @@ class PlanFacts(TableRead):
                     absent.append(label)
                 else:
                     notes.append(f"同批次没有{label}，{tables[kind]}缺件只在包级计一次，本条不重复计")
-        if absent:
-            self.need("》《".join(absent))
+        for label in absent:
+            self.need(label)
         missing = [f"同批次没有{'、'.join(absent)}独立文件"] if absent else []
         try:
             mine = self.part_number(ctx)
@@ -1223,7 +1199,7 @@ class PlanFacts(TableRead):
         for kind, (label, layout) in kinds.items():
             if not self.batch_files(kind):
                 continue
-            previous = self.supply
+            previous = tuple(self.supply_needs)
             try:
                 item, why = self.counterpart(ctx, kind, label, layout, mine)
             except GuardStop as stop:
@@ -1234,7 +1210,7 @@ class PlanFacts(TableRead):
             finally:
                 if kind not in required:
                     # An optional attachment does not create or erase a required supply request.
-                    self.supply = previous
+                    self.supply_needs[:] = previous
             if item is None:
                 if kind in required:
                     missing.append(why)
@@ -1244,7 +1220,10 @@ class PlanFacts(TableRead):
             if heading := tables.get(kind):
                 with self.reading(item, layout.PDF_SPECS, tuple(sheet.canonical_name for sheet in layout.DOCUMENT[0])):
                     if not Table(ctx).find_sheets(heading, on_missing=Decision.IGNORE):
-                        notes.append(f"同批次{label}中没有{heading}表，{heading}部分不在本条比对范围")
+                        if gap := self.facts.coverage_gap(item):
+                            unknown.append(gap)
+                        else:
+                            notes.append(f"同批次{label}中没有{heading}表，{heading}部分不在本条比对范围")
                         continue
             found[kind] = item
         return found, missing, notes, unknown

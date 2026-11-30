@@ -7,13 +7,29 @@ from pathlib import Path
 
 from audit.checker_lib.uaes.evidence import OriginalReads, add_sources
 from audit.checker_lib.uaes.lab_qualification import read_deadline
-from audit.checker_lib.uaes.resources.lab_certificate import FIELDS, FORMATS, HOLDER, ISSUE_DATE, ISSUER, LAB_DEADLINE, LAB_REPORT_NAMES, LABEL_BOUNDS, MARKS, PDF_LAYOUT
+from audit.checker_lib.uaes.resources.lab_certificate import (
+    COVERAGE_EXCLUDED,
+    COVERAGE_INCLUDED,
+    COVERAGE_NEGATIVE,
+    COVERAGE_SCOPE,
+    FIELDS,
+    FORMATS,
+    HOLDER,
+    ISSUE_DATE,
+    ISSUER,
+    LAB_DEADLINE,
+    LAB_REPORT_NAMES,
+    LABEL_BOUNDS,
+    MARKS,
+    PDF_LAYOUT,
+)
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import UnreadableOriginal, Verdict, clause, ng, ok, unable
 from audit.contracts import GroupContextInput
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, version_of
 from audit.tools.compare import all_of, any_of, compact, same_unique
+from audit.tools.label_binding import named_membership
 from audit.tools.read import read_form_text
 from audit.tools.visual import Presence, is_present
 from documents.original import Original
@@ -31,7 +47,6 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             certificate.reason,
             certificate.evidence,
             certificate.scope,
-            priority="P1" if certificate.scope else None,
             fact_questions=certificate.questions,
             fact_evaluation=certificate.evaluation,
         )
@@ -41,6 +56,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     reads = OriginalReads(doc)
     marks: dict[str, Presence] = {}
     holder = None
+    certificate_form = None
     reports: list[tuple[str, set[str], date | None]] = []
     visual_error = None
     failures: list[str] = []
@@ -56,7 +72,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             decision = unable(decision.reason + "；" + certificate.conversion_gap, None)
         if peers and (visual_error is None or decision.status == "NG"):
             decision = replace(decision, reason=decision.reason + "同批有试验或验证报告，请比对测试机构。")
-        return replace(decision, evidence=add_sources(certificate.evidence, reads.sources, scope=certificate.scope), priority=certificate.priority, scope=certificate.scope)
+        return replace(decision, evidence=add_sources(certificate.evidence, reads.sources, scope=certificate.scope), scope=certificate.scope)
 
     if deadline is not None and deadline <= today:
         return finish(ng(f"实验室资质证书证书截止日期{deadline}不晚于当前日期，资质已到期。", None))
@@ -67,11 +83,11 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         marks = {key: reading.state(key) for key in FIELDS}
     if peers:
         try:
-            form = read_form_text(doc)
-            names = set(form.field_values(HOLDER, reads.record)) - {""}
+            certificate_form = read_form_text(doc)
+            names = set(certificate_form.field_values(HOLDER, reads.record)) - {""}
             holder = next(iter(names)) if len(names) == 1 else None
             if not names:
-                form.cite_scope(reads.record)
+                certificate_form.cite_scope(reads.record)
         except UnreadableOriginal as exc:
             failures.append(f"证书的实验室名称读取失败：{exc}")
     for item in peers:
@@ -109,7 +125,16 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         if holder is None:
             checks.append((None, f"同批报告{title}的出具实验室需与证书人工比对（证书上的实验室名称未能读出）"))
         elif same_unique(issuers, (holder,), key=compact) is not True:
-            checks.append((None, f"同批报告{title}中未读到唯一对应的实验室名称“{holder}”，是否为同一实验室（含子公司、事业部对应）需人工比对"))
+            issuer = next(iter(issuers)) if len(issuers) == 1 else None
+            covered = (
+                named_membership(certificate_form, issuer, included=COVERAGE_INCLUDED, excluded=COVERAGE_EXCLUDED, scopes=COVERAGE_SCOPE, negative_predicates=COVERAGE_NEGATIVE, witness=reads.record)
+                if certificate_form and issuer
+                else None
+            )
+            if covered is False:
+                checks.append((False, f"证书明确排除同批报告《{title}》的出具实验室“{issuer}”，不覆盖该报告"))
+            elif covered is None:
+                checks.append((None, f"同批报告{title}中未读到唯一对应的实验室名称“{holder}”，是否为同一实验室（含子公司、事业部对应）需人工比对"))
         if issued_on is None:
             checks.append((None, f"同批报告{title}的签发日期尚未核实"))
         elif deadline is not None and issued_on > deadline:
