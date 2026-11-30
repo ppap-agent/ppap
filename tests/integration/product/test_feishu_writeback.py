@@ -117,7 +117,10 @@ class HistorySemanticsTests(unittest.TestCase):
                 for source in evidence.sources
             ],
         )
-        self.assertEqual(locator["semantic"]["diagnostics"], [item.model_dump() for item in evidence.diagnostics])
+        self.assertEqual(
+            locator["semantic"]["diagnostics"],
+            [{"code": "partial_structure", "stage": "structure", "severity": "warning", "message": "部分结构缺失"}],
+        )
 
     def test_same_name_versions_have_separate_machine_results(self):
         first = RoundInput("target", "file-1", "version-1", "report.xlsx", "ready")
