@@ -32,8 +32,8 @@ from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.kinds import PpapDocumentType
 from audit.tools.batch import counterpart_kind_matches, original_name
 from audit.tools.compare import compact
+from audit.tools.label_binding import LabelBinding, bind_label
 from audit.tools.locate import source_title_location
-from audit.tools.read import labelled_values
 
 NAMES = ("特性名称", "过程特性名称")
 
@@ -132,9 +132,24 @@ def characteristic_name(value: Any) -> str:
     return normalized(_CLASS_SUFFIX.sub("", _SERIAL.sub("", text).strip()))
 
 
+# Match complete annotations rather than finding classification words in free text
+# (e.g. “非关键特性” must not become “关键特性”).
+def _qualifiers(value):
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    return {normalized(v) for v in [text, *re.findall(r"[(]([^()]+)[)]", text)] if v}
+
+
+def process_reference(value):
+    qualifiers = _qualifiers(value)
+    return bool(qualifiers & {"仅作过程参考", "过程参考", "普通", "普通特性", "非关键尺寸"}) or any(v.startswith(("普通工艺", "普通非关键")) for v in qualifiers)
+
+
 def self_declared_class(value: Any) -> str:
     """The class a numbered name writes after itself: "3#孔径  3,5" is 3,5."""
     text = unicodedata.normalize("NFKC", "" if value is None else str(value))
+    for annotation in _qualifiers(text):
+        if annotation in {kind + suffix for kind in ("安全", "关键", "安全关键", "重要", "特殊") for suffix in ("", "特性")}:
+            return annotation
     match = re.search(r"^\s*\d+(?:-\d+)?#.*?[一-鿿]\s*((?:[1235])(?:\s*[,，、\s]\s*[1235])*)\s*(?:[（(].*)?$", text)
     return match.group(1) if match else ""
 
@@ -283,11 +298,6 @@ def valid_mark(mark):
 
 def described(f):
     return f"{f.where} 名称“{f.name}”、规格“{f.spec}”、类别“{f.mark}”" + (f"、区域/工序“{f.position}”" if f.position else "")
-
-
-def source_numbers(value):
-    # A labelled reference may carry a longer material number; its suffix is significant.
-    return set(re.findall(r"(?<![0-9A-Z])F[0-9A-Z]{9,}(?![0-9A-Z])", unicodedata.normalize("NFKC", str(value or "")).upper().replace(" ", "")))
 
 
 _REVISION_LABEL = re.compile(r"改版理由|revisionreason|修改说明|修订说明|变更履历")
@@ -531,9 +541,19 @@ def read_feature_list(doc: Original, batch: GroupContextInput) -> Iterator[tuple
         yield FeatureList(doc, batch, tables), finish
 
 
-def labelled(sheet: Sheet, aliases: tuple[str, ...]) -> list[str]:
+def labelled(sheet: Sheet, aliases: tuple[str, ...], *, last_row: int | None = None) -> list[str]:
     rows, columns = sheet_extent(sheet)
-    return labelled_values(sheet, aliases, rows=rows, columns=columns)
+    if last_row is not None:
+        rows = min(rows, last_row)
+    values: list[str] = []
+    if rows < 1:
+        return values
+    for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
+        if binding := bind_label(cell.value(), aliases):
+            _, value = binding.located(sheet, cell)
+            if value is not None and not any(bind_label(value, group) for group in HEADER_FIELDS.values()):
+                values.append(str(value).strip())
+    return values
 
 
 @dataclass
@@ -721,8 +741,9 @@ class FeatureList:
                 label, _, inline = re.sub(r"[:：]\s*\n", "\n", raw).replace("：", ":").partition(":")
                 if not number_label(label):
                     continue
-                adjacent = None if inline.strip() else cell.find_right(max_offset=8)
-                found |= labelled_number(inline.strip() or (adjacent.value() if adjacent else ""))
+                _, value = LabelBinding(inline.strip() or None).located(sheet, cell)
+                if not any(bind_label(value, group) for group in HEADER_FIELDS.values()):
+                    found |= labelled_number(value)
         return found
 
     def own_part(self, ctx: RuleContext) -> tuple[str | None, str]:
@@ -754,7 +775,7 @@ class FeatureList:
         for plan in self.peers("E12"):
             with self.tables.reading(plan, PGQP1_LAYOUTS, ("PGQP1",)):
                 sheets = Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE)
-                numbers = set().union(*(source_numbers(v) for sheet in sheets for v in labelled(sheet, ("Part No/零件号",))))
+                numbers = set().union(*(labelled_number(v) for sheet in sheets for v in labelled(sheet, ("Part No/零件号",))))
             if len(numbers) != 1:
                 return None
             peers |= numbers
@@ -801,9 +822,9 @@ class FeatureList:
         page = drawing_pages(item, read_image=self.transcribe, witness=self.tables.reads.record, cache=self.drawing_cache, limit=1)[0]
         if page["kind"] == "parts_list":
             return "other", set(), "零件清单，不是零件图"
-        if page["kind"] == "drawing":
-            return "drawing", {layout_id(page["number"])}, "首页标题栏"
-        return "open", set(), f"首页未确认零件图图号：{page['where']}"
+        if page["kind"] == "drawing" and page.get("part_number"):
+            return "drawing", {layout_id(page["part_number"])}, "首页标题栏零件号"
+        return "open", set(), f"首页未确认零件图的零件号：{page['where']}"
 
     def batch_parts(self) -> set[str]:
         if self.batch is None:

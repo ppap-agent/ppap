@@ -30,7 +30,9 @@ from audit.clauses import unable as unknown
 from audit.contracts import AuditInput
 from audit.engine.rule_engine import Decision, GuardStop, Sheet
 from audit.engine.rule_engine.context import unable
+from audit.tools.batch import original_name
 from audit.tools.compare import all_of, any_of, compact, missing
+from audit.tools.quantity_ir import QuantityKey, TextAt, format_amount, parse_spec
 from audit.tools.records import single
 from audit.tools.rules import require, rule_all
 from audit.tools.table_layout import strict_section
@@ -74,6 +76,9 @@ def minimum_count_and_value(read: ReportTableReads) -> Verdict:
     errors: list[str] = []
     gaps: list[str] = []
     for report in read.read_reports(read.scope):
+        for key in ("读数次数", "Cpk"):
+            if ref := report.cells.get(key):
+                read.cite(*ref)
         readings, cpk = (report.values.get(field) for field in ("读数次数", "Cpk"))
         if readings is not None and readings < _MIN_READINGS:
             if report.bounded:
@@ -207,7 +212,14 @@ def row_targets_or_plan(read: ReportTableReads):
             if name in _EMPTY or name in _NAME:
                 continue
             checked += 1
-            planned = any(compact(raw.get(key)) not in _EMPTY for key in ("plan", "note"))
+            plans = []
+            for key in ("plan", "note"):
+                if key not in cols:
+                    continue
+                cell = ws.cell(r, cols[key])
+                read.cite(sheet, r, cell.column)
+                plans.append(None if cell.value is None and read.uncomputed(sheet, r, cell.column) else cell.data_type != "e" and compact(cell.value) not in _EMPTY)
+            planned = any_of(plans) if plans else False
             below, unresolved = [], []
             comparisons: list[bool | None] = []
             for key, default in (("Cpk", _CPK), ("Ppk", _PPK)):
@@ -232,7 +244,9 @@ def row_targets_or_plan(read: ReportTableReads):
                 return ng(f"能力汇总“{ws.title}”第{r}行“{raw['name']}”{k}为{a}，低于目标{t}，同行没有反应计划或备注。", None)
             if below:
                 low_rows += 1
-            if unresolved:
+            if row_state is None:
+                if not unresolved:
+                    unresolved.append("反应计划或备注")
                 opens.append(f"“{ws.title}”第{r}行{'、'.join(unresolved)}目标或结果未能核实")
     if opens:
         return unknown("；".join(opens[:3]) + "，不能按达标处理。", None)
@@ -260,22 +274,33 @@ def directory_and_record_coverage(read: ReportTableReads) -> Verdict:
     if isinstance(scoped, Verdict):
         return scoped
     directory = compare_coverage(read, scoped, set(missing(scoped.expected, scoped.observed)))
-    if directory.status != "PASS":
+    if directory.status == "NG":
         return directory
     expected, local = scoped.expected, scoped.local
     studies = read.report_studies(read.scope)
     # Only the directories are pooled. A sibling's listing does not prove the study is in this volume.
-    if set(expected) - set(local):
-        return unknown("同套分册目录合并后覆盖，但部分条目仅在其他册；研究页不能据此跨册补足。", None)
-    check = dict(expected)
+    other_volumes = set(expected) - set(local)
+    check = {name: v for name, v in expected.items() if name in local}
     for name, rows in local.items():
         if any(flag in _MARK for _, flag, _ in rows):
             check.setdefault(name, (rows[0][0], all(q for _, _, q in rows)))
-    gaps = []
+    part = read.directory(read.scope)[0]
+    gaps = ["部分条目仅在其他册；研究页不能据此跨册补足"] if other_volumes else []
+    missing_studies = []
     for name, (at, qualitative) in check.items():
         if qualitative is True or (qualitative is None and all(q for _, _, q in local[name])):
             continue
-        found = studies.get(name, [])
+        found = []
+        ambiguous = False
+        for sheet, report in studies.get(name, []):
+            ids = read.identities(sheet, PART_LABELS, full_sheet=True)
+            if len(ids) > 1 and part in ids:
+                gaps.append(f"“{sheet.title}”研究件号互相矛盾")
+                ambiguous = True
+            elif not ids or ids == {part}:
+                found.append((sheet, report))
+        if ambiguous:
+            continue
         if len(found) > 1:
             gaps.append(f"“{name}”对应多张研究页，未能逐一确认。")
             continue
@@ -283,17 +308,21 @@ def directory_and_record_coverage(read: ReportTableReads) -> Verdict:
             if read.pdf:
                 gaps.append(f"“{name}”的PDF研究页未能确认。")
             else:
-                return ng(f"报告未齐套：{at}“{name}”在本册没有对应的可读Cpk/Ppk研究页。", None)
+                missing_studies.append(f"{at}“{name}”在本册没有对应的可读Cpk/Ppk研究页")
         else:
             for key in _STATISTICS:
                 if ref := found[0][1].cells.get(key):
                     read.cite(*ref)
-    return require(
+    findings = [directory]
+    if missing_studies:
+        findings.append(ng("报告未齐套：" + "；".join(missing_studies), None))
+    study_coverage = require(
         None if gaps else True,
         passed=f"按同零件号PGQP1核对{len(expected)}项，目录覆盖。定量过程特性的本册研究页均有可读Cpk或Ppk。",
         failed="报告未齐套。",
         unknown="；".join(gaps[:3]),
     )
+    return rule_all(*findings, study_coverage, passed=study_coverage.reason)
 
 
 def expected_rows(sheet: Sheet, *, process_only: bool):
@@ -326,7 +355,11 @@ def expected_rows(sheet: Sheet, *, process_only: bool):
         else:
             mc = vals["sc"]
             mark = compact(mc.value)
-            if mark in _EMPTY or mark in _SC or mark in {"否", "no", "普通"}:
+            if mark in _SC:
+                continue
+            if mark in {"否", "no", "普通"}:
+                if solid_fill(mc) in _YELLOW:
+                    raise unable(f"PGQP1 {mc.coordinate}明写普通特性但同时标黄，标记有矛盾。")
                 continue
             if mark not in _MARK:
                 # A yellow-filled cell in the SC column marks a special characteristic (product owner, 2026-11-24);
@@ -356,6 +389,7 @@ class DirectorySources:
     wholly_unread: bool
     exhaustive: bool
     plan_sheet: Sheet
+    scope_gaps: tuple[str, ...]
 
 
 def directory_sources(read: ReportTableReads, *, process_only: bool) -> DirectorySources | Verdict:
@@ -364,8 +398,16 @@ def directory_sources(read: ReportTableReads, *, process_only: bool) -> Director
     if not plans and read.unavailable(_PGQP1):
         return unknown("同批有未能读取的资料，尚不能确认是否已提交采购件质量计划。", None)
     if not plans:
+        part = None
+        try:
+            own = read.directory(ctx)
+        except GuardStop as stop:
+            if stop.decision != Decision.UNABLE:
+                raise
+        else:
+            part = own[0] if own else None
         read.inventory()
-        read.need("采购件质量计划（PGQP1）")
+        read.need("采购件质量计划（PGQP1）", part=part)
         return ng("同批次没有《采购件质量计划》独立文件（整份未交）。", None)
     own = read.directory(ctx)
     if not own:
@@ -393,48 +435,62 @@ def directory_sources(read: ReportTableReads, *, process_only: bool) -> Director
             elif opart == part and ofamily == family:
                 union.update(rows)
     expected = None
+    unknown_plans = read.unavailable(_PGQP1)
+    scope_gaps = ["同批有未能读取的资料，尚不能确认PGQP1覆盖范围"] if unknown_plans else []
     for item in plans:
-        with read.reading(item, PLAN_LAYOUTS, ("PGQP1",)):
-            for ws in ctx.workbook.worksheets:
-                if compact(ws.title) != "pgqp1":
-                    continue
-                sheet = Sheet(ctx, ws)
-                p = read.identity(sheet, PART_LABELS)
-                if not p:
-                    return unknown("PGQP1零件号未能唯一读取。", None)
-                if p != part:
-                    continue
-                if expected is not None:
-                    return unknown("同零件号有多个PGQP1，不能确定有效基准。", None)
-                expected, exhaustive = expected_rows(sheet, process_only=process_only)
-                plan_sheet = sheet
-                for position, _category in expected.values():
-                    cell = ws[position]
-                    read.cite(sheet, cell.row, cell.column)
-    if expected is None and read.unavailable(_PGQP1):
-        return unknown("有未能读取的同批件，尚不能确认是否已提交本件号的采购件质量计划。", None)
+        source = f"《{original_name(item)}》"
+        try:
+            with read.reading(item, PLAN_LAYOUTS, ("PGQP1",)):
+                for ws in ctx.workbook.worksheets:
+                    if compact(ws.title) != "pgqp1":
+                        continue
+                    sheet = Sheet(ctx, ws)
+                    p = read.identity(sheet, PART_LABELS)
+                    if not p:
+                        scope_gaps.append(f"{source}PGQP1零件号未能唯一读取")
+                        continue
+                    if p != part:
+                        continue
+                    if expected is not None:
+                        return unknown("同零件号有多个PGQP1，不能确定有效基准。", None)
+                    expected, exhaustive = expected_rows(sheet, process_only=process_only)
+                    plan_sheet = sheet
+                    for position, _category in expected.values():
+                        cell = ws[position]
+                        read.cite(sheet, cell.row, cell.column)
+        except GuardStop as stop:
+            if stop.decision != Decision.UNABLE:
+                raise
+            scope_gaps.append(source + stop.message.rstrip("。"))
+        if gap := read.facts.coverage_gap(item):
+            scope_gaps.append(source + gap.rstrip("。"))
+    if expected is None and scope_gaps:
+        return unknown("尚不能确认同零件号的PGQP1范围：" + "；".join(scope_gaps) + "。", None)
     if expected is None:
         read.inventory()
         read.need("采购件质量计划（PGQP1）", part=part)
-        return ng(f"同批没有零件号{part}的独立PGQP1表（整份未交）。", None)
-    return DirectorySources(expected, local, union, possible_names, unclear, exhaustive, plan_sheet)
+        return ng(f"同批没有零件号{part}的独立PGQP1表。", None)
+    return DirectorySources(expected, local, union, possible_names, unclear, exhaustive, plan_sheet, tuple(scope_gaps))
 
 
 def compare_coverage(read: ReportTableReads, scoped: DirectorySources, absent: set[str]) -> Verdict:
-    unverified = absent <= scoped.possible or scoped.wholly_unread
+    gaps = [unknown(gap, None) for gap in scoped.scope_gaps]
     if absent:
-        if unverified:
-            return unknown("目录尚缺条目，但同批报告分册的归属未核实，不能确认合并范围。", None)
-        first = min(absent - scoped.possible)
-        at = scoped.expected[first][0]
-        cell = scoped.plan_sheet.ws[at]
-        read.cite(scoped.plan_sheet, cell.row, cell.column)
-        return ng(f"PGQP1 {at}“{first}”没有出现在同套已核实的目录中。", None)
-    if not scoped.exhaustive:
-        return unknown("PGQP1的已读过程参数有目录记录，但工艺描述未能拆出完整特性集合。", None)
-    if not scoped.expected:
-        return unknown("PGQP1中没有可确认的适用条目，不能按空范围通过。", None)
-    return ok(f"按同零件号PGQP1核对{len(scoped.expected)}项，目录覆盖。", None)
+        if absent <= scoped.possible or scoped.wholly_unread:
+            directory = unknown("目录尚缺条目，但同批报告分册的归属未核实，不能确认合并范围。", None)
+        else:
+            first = min(absent - scoped.possible)
+            at = scoped.expected[first][0]
+            cell = scoped.plan_sheet.ws[at]
+            read.cite(scoped.plan_sheet, cell.row, cell.column)
+            directory = ng(f"PGQP1 {at}“{first}”没有出现在同套已核实的目录中。", None)
+    elif not scoped.exhaustive:
+        directory = unknown("PGQP1的已读过程参数有目录记录，但工艺描述未能拆出完整特性集合。", None)
+    elif not scoped.expected:
+        directory = unknown("PGQP1中没有可确认的适用条目，不能按空范围通过。", None)
+    else:
+        directory = ok(f"按同零件号PGQP1核对{len(scoped.expected)}项，目录覆盖。", None)
+    return rule_all(directory, *gaps) if gaps else directory
 
 
 @clause("PCE:6", title="图纸定量特殊特性纳入能力研究且规格一致", formats=FORMATS, read=read_report_tables)
@@ -442,16 +498,16 @@ def complete_key_agreement(read: ReportTableReads):
     ctx = read.scope
     group = read.batch
     drawings: list[AuditInput] = []
+    unresolved: list[str] = []
     if group is not None:
         if read.unavailable(*_DRAWING):
-            return unknown("同批次有无法读取的原件，尚不能排除其中有图纸。", None)
+            unresolved.append("同批次有无法读取的原件，尚不能排除其中有图纸")
         typed = {item.audit_id for items in group.by_doc_type.values() for item in items}
         for kind, items in group.by_doc_type.items():
             if any(t in compact(kind) for t in _DRAWING):
                 drawings.extend(item for item in items if item.audit_id != read.target.audit_id)
         # An original of no recognised type is a drawing only when its own page shows a title block with its
         # drawing number; a titled parts list is not one; anything else stays open.
-        unresolved: list[str] = []
         for item in group.by_audit_id.values():
             if item.audit_id == read.target.audit_id or item.audit_id in typed:
                 continue
@@ -466,7 +522,7 @@ def complete_key_agreement(read: ReportTableReads):
                 drawings.append(item)
             elif kinds != {"parts_list"}:
                 unresolved.extend(page["where"] for page in pages if page["kind"] == "unknown")
-        if unresolved:
+        if unresolved and not drawings:
             return unknown("同批次有未识别类型的原件，尚不能从原件确认是否为图纸：" + "、".join(unresolved[:4]) + "；不能排除其中有图纸。", None)
     if not drawings:
         read.inventory()
@@ -491,7 +547,8 @@ def complete_key_agreement(read: ReportTableReads):
         # The strict same-row read disallows two nominal or tolerance columns from
         # being collapsed to the first match by a general layout resolver.
         spec_keys = ("nom", "up", "low")
-        located = strict_section(sheet, DRAWING_SECTION, "图纸:name", "图纸:nature", optional=("图纸:combined", *(f"图纸:{k}" for k in spec_keys)))
+        spec_roles = ("图纸:combined", *(f"图纸:{k}" for k in spec_keys))
+        located = strict_section(sheet, DRAWING_SECTION, "图纸:name", "图纸:nature", optional=spec_roles, unit_roles=spec_roles)
         if located is None:
             return unknown("未定位图纸特性明细的表头。", None)
         section, columns = located
@@ -499,7 +556,8 @@ def complete_key_agreement(read: ReportTableReads):
         titles = {compact(title) for title in ctx.resource.sheets[DRAWING_TABLE].include_keywords}
         if compact(sheet.title) not in titles and not any(compact(cell.value()) in titles for cell in sheet.scan_non_empty(row_min=1, row_max=header_row, col_min=1, col_max=sheet.ws.max_column)):
             return unknown("图纸原件未声明可逐项核对的全量特殊特性标注表。", None)
-        incomplete, missing_studies, mismatches, count = [], [], [], 0
+        incomplete, missing_studies, mismatches, count = list(unresolved), [], [], 0
+        sheet_units = read.declared_units(sheet, header_row - 1) if header_row > 1 else ()
         rows = []
         for row in section.rows_from(columns, allow_unresolved_anchors=True):
             name_cell = row.observation("图纸:name")
@@ -551,27 +609,23 @@ def complete_key_agreement(read: ReportTableReads):
                 incomplete.append(f"{at}的同件号实测研究值未能唯一核实")
                 continue
             study_sheet, report = peer
-            drawn_components: list[set[Decimal]] = [set() for _ in spec_keys]
-            for i, key in enumerate(spec_keys):
-                column = columns.get(f"图纸:{key}")
-                if column is None:
+            drawn_components: list[set[QuantityKey]] = [set() for _ in spec_keys]
+            for role in spec_roles:
+                if role not in columns:
                     continue
-                field = row.observation(column.column_name)
-                if field.state == "known" and (value := read.component(field.value, diameter=i == 0)) is not None:
-                    drawn_components[i].add(value)
-                elif field.state in {"known", "unresolved"} or read.uncomputed(sheet, row.row_index, column.header_col):
-                    read.cite(sheet, row.row_index, column.header_col)
-                    incomplete.append(f"{at}的图纸字段{sheet.ws.cell(row.row_index, column.header_col).coordinate}尚未核实")
-            if combined := columns.get("图纸:combined"):
-                field = row.observation(combined.column_name)
-                alternate = read.compact_spec(field.value) if field.state == "known" else None
-                if alternate is not None:
-                    for values, value in zip(drawn_components, alternate):
-                        values.add(value)
-                elif field.state in {"known", "unresolved"} or read.uncomputed(sheet, row.row_index, combined.header_col):
-                    # An unread inscription cannot establish agreement or erase independently printed values.
-                    read.cite(sheet, row.row_index, combined.header_col)
-                    incomplete.append(f"{at}的组合规格尚未核实")
+                fact = read.field(row, role)
+                if fact.state == "blank":
+                    continue
+                units = sheet_units + ((TextAt(fact.unit, fact.header),) if fact.unit and fact.header else ())
+                spec = parse_spec(TextAt(fact.value, fact.source), units=units, diameter=role in {"图纸:nom", "图纸:combined"}).value if fact.state == "known" else None
+                key = role.split(":")[1]
+                if key == "combined" and spec and spec.components() is not None:
+                    for seen, value in zip(drawn_components, spec.components()):
+                        seen.add(value)
+                elif key in spec_keys and spec and spec.form == "scalar":
+                    drawn_components[spec_keys.index(key)].add(spec.operands[0].key())
+                elif fact.state in {"known", "unresolved"}:
+                    incomplete.append(f"{at}的{'组合规格' if key == 'combined' else role}尚未核实")
             for key in _STATISTICS:
                 if ref := report.cells.get(key):
                     read.cite(*ref)
@@ -580,16 +634,21 @@ def complete_key_agreement(read: ReportTableReads):
                 incomplete.append(f"{at}的研究页规格尚未核实：" + "、".join(unread_fields))
             drawn = tuple(single(tuple(values)) for values in drawn_components)
             observed = tuple(single(tuple(values)) for values in observed_components)
+            # Fully located different dimensions are different specifications.
+            # A missing or disputed unit contributes no comparable value.
             comparisons = tuple(None if x is None or y is None else x == y for x, y in zip(drawn, observed))
             roles = ("名义值", "上公差", "下公差")
             open_fields = "、".join(role for role, agrees in zip(roles, comparisons) if agrees is None)
             failed_fields = "、".join(role for role, agrees in zip(roles, comparisons) if agrees is False)
             conflicts = "、".join(role for role, xs, ys in zip(roles, drawn_components, observed_components) if len(xs) > 1 or len(ys) > 1)
             open_reason = f"{open_fields}尚未核实" + (f"（{conflicts}有矛盾取值）" if conflicts else "")
+            details = "；".join(
+                f"{role}：图纸 {format_amount(x)}，研究页 {format_amount(y)}" for role, x, y, agrees in zip(roles, drawn, observed, comparisons) if x is not None and y is not None and agrees is False
+            )
             match = require(
                 all_of(comparisons),
                 passed=f"{at}名义值、上公差和下公差逐项相同",
-                failed=f"{at}图纸{drawn}、研究页{observed}；{failed_fields}不一致",
+                failed=f"{at}{failed_fields}不一致（{details}）",
                 unknown=f"{at}{open_reason}，不把单侧上限补为零",
             )
             if match.status == "UNABLE":

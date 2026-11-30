@@ -159,9 +159,8 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
     seals: dict[str, int] = {}
     suspect: list[int] = []
     notes: list[str] = []
-    # Pages the reading answered for, pages without an unconfirmed slot or imprint, pages whose slots it reported complete.
+    # Seeing a page is distinct from fully inventorying each type of object on it.
     looked: set[int] = set()
-    slots_clear: set[int] = set()
     seals_clear: set[int] = set()
     slots_complete: set[int] = set()
     doubts: list[str] = []
@@ -270,11 +269,11 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                 for text, rect in native_roles[n]:
                     if any(t in label_text(text) for t in ("签字", "签名", "签署", "signature")) and not any(kind in SIGNER_LABELS and box.intersects(rect) for kind, _, box in verified):
                         doubt[0] = True
-                for unsure, bucket in zip(doubt, (slots_clear, seals_clear)):
+                doubt[0] |= row.get("slots_complete") is not True
+                doubt[1] |= row.get("seals_complete") is not True
+                for unsure, bucket in zip(doubt, (slots_complete, seals_clear)):
                     if not unsure:
                         bucket.add(n)
-                if not doubt[0] and row.get("slots_complete") is True:
-                    slots_complete.add(n)
                 if doubt[0]:
                     doubts.append(f"第{n}页有未能核实的责任签署栏")
                 if doubt[1]:
@@ -286,7 +285,7 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                 break
     note = "；" + "；".join(notes[-2:]) + "，不是供需责任签署栏" if notes else ""
     missing = [side for k, side in (("supplier_slot", "供方"), ("customer_slot", "需方")) if k not in signed]
-    all_roles = bool(count and len(slots_clear) == count)
+    all_roles = bool(count and len(slots_complete) == count)
     seal_known = bool(count and len(seals_clear) == count)
     complete = bool(count and len(slots_complete) == count and not missing and seals)
     stamp_note = "" if seals else "；另：受控章或供应商签署栏合同章尚未从原件核实"

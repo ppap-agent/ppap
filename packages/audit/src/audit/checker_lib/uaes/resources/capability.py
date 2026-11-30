@@ -62,6 +62,10 @@ READINGS = ("Number of readings", "データ数 Number of readings")
 CPK = ("Process Capability  (Cpk)", "工程能力指数 Process Capability (Cpk)")
 PPK = ("Performance index (Ppk)", "工程性能指数 (Ppk) Performance index")
 # 574 report pages state their indices outside the ruled table, in the text layer.
+STUDY_TITLES = ("工艺能力认证报告", "过程能力研究报告", "能力认证报告")
+MEASURED_FIELDS = {"cpk": "Cpk", "ppk": "Ppk", "读数次数": "读数次数", "numberofreadings": "读数次数"}
+DIMENSION_UNIT_FIELDS = ("尺寸单位", "dimension unit", "dimension units")
+COMBINED_SPEC_FIELDS = ("规格", "尺寸规格", "Specification", "Spec")
 PDF_CPK, PDF_PPK = "CPK=", "PpK="
 # Measured rows of a 574 readings grid start "sample 1"; the control-limit rows that follow do not.
 SAMPLE_ROW = "sample"

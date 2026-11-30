@@ -27,3 +27,20 @@ def test_confirmed_failures_survive_other_unknowns_and_errors():
 def test_composition_does_not_drop_scope_or_output_metadata():
     with pytest.raises(ValueError, match="separate output metadata"):
         rule_all(Verdict("NG", "缺签字", None, priority="P1"), check(True, "印章"))
+
+
+def test_composition_counts_only_conclusive_assertions_not_source_reads():
+    from dataclasses import replace
+
+    from audit.clause_scope import ClauseScope
+    from audit.clauses import Clause
+
+    scope = ClauseScope()
+    for _ in range(10):
+        scope.record_execution()
+    decision = rule_all(check(True, "签字"), check(False, "印章"), check(None, "日期"))
+    assert decision.status == "NG"
+    result = Clause("TEST:1", None, None, lambda a, b: decision).result(replace(decision, scope=scope), category="断言", priority="P0")
+    assert result.assertions_performed == 2
+    assert result.checks_performed == scope.execution_count == 10
+    assert rule_all(check(True, "已知"), Verdict("PASS", "旧入口的计数未知", None)).assertions is None

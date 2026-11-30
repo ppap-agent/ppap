@@ -23,8 +23,9 @@ from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Ta
 from audit.engine.rule_engine.context import unable
 from audit.tools.batch import has_unavailable_counterpart
 from audit.tools.compare import compact
+from audit.tools.quantity_ir import QuantityKey, TextAt, parse_spec
 from audit.tools.records import single
-from audit.tools.row_fields import header_roles
+from audit.tools.row_fields import header_roles, split_unit_header
 
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 
@@ -297,7 +298,7 @@ class ReportTableReads(TableRead):
                     report.gaps[name] = f"第{number}页文字层中“{label}”后有{len(values)}个数值"
 
     def read_reports(self, ctx: RuleContext) -> list[Report]:
-        reports = self.reports(ctx)
+        reports = self.reports(ctx) if self.pdf else [report for _, report in self.native_studies(ctx)]
         if not reports:
             if self.unreadable_pdf():
                 raise unable("PDF原件有未读出表格或没有文字层的页面，检查程序未能定位工艺能力认证报告，需人工复核。")
@@ -347,16 +348,51 @@ class ReportTableReads(TableRead):
         return report
 
     def native_studies(self, ctx):
+        titles = {compact(title) for title in capability.STUDY_TITLES}
         for sheet in self.sheets(ctx):
-            if report := self.statistics_in_sheet(sheet):
+            try:
+                report = self.statistics_in_sheet(sheet)
+            except GuardStop as stop:
+                if stop.decision != Decision.UNABLE:
+                    raise
+                yield sheet, Report(f"“{sheet.title}”", gaps=dict.fromkeys(("Cpk", "Ppk", "读数次数"), stop.message))
+                continue
+            if report is not None:
+                yield sheet, report
+                continue
+            if self._optional_section(sheet, "实测数据区") is not None:
+                for report in self.grid_reports(sheet):
+                    yield sheet, report
+                continue
+            headings = [cell for row in sheet.ws.iter_rows() for cell in row if compact(cell.value) in titles]
+            if headings or any(title in compact(sheet.title) for title in titles):
+                report = Report(f"“{sheet.title}”")
+                aliases = capability.MEASURED_FIELDS
+                values = {role: [] for role in aliases.values()}
+                # A different layout may be a title followed by consecutive printed
+                # label/value lines. Don't pick numbers out of limits, notes or a second block.
+                if len(headings) == 1:
+                    heading = headings[0]
+                    for r in range(heading.row + 1, sheet.ws.max_row + 1):
+                        cell = sheet.ws.cell(r, heading.column)
+                        fields = re.split(r"[:：=]", str(cell.value), maxsplit=1)
+                        if (role := aliases.get(compact(fields[0]))) is None:
+                            break
+                        merged = ctx.ops.get_detailed_merge_info(sheet.ws, cell.row, cell.column)
+                        source = cell if len(fields) == 2 else sheet.ws.cell(cell.row, (merged.max_col if merged else cell.column) + 1)
+                        values[role].append((source, metric(fields[1] if len(fields) == 2 else source.value)))
+                for role, xs in values.items():
+                    if len(xs) == 1 and xs[0][1] is not None:
+                        src, number = xs[0]
+                        report.values[role] = number
+                        report.cells[role] = (sheet, src.row, src.column)
+                    else:
+                        report.gaps[role] = "未能唯一定位本研究的实测值"
                 yield sheet, report
 
     def indexed_reports(self, ctx):
         if not self.pdf:
-            found = [report for _, report in self.native_studies(ctx)]
-            if not found:
-                raise unable("原件未能定位工艺能力认证报告的统计区。")
-            return found
+            return self.read_reports(ctx)
         found = self.read_reports(ctx)
         # Read each independently identified grid page, not summary values: the
         # original reader only joins pages whose text contains *both* index labels.
@@ -482,52 +518,50 @@ class ReportTableReads(TableRead):
                     inventory_gaps.setdefault(None, []).append(f"“{ws.title}”的研究页类型未核实")
         return studies
 
-    @staticmethod
-    def component(value, *, diameter=False):
-        raw = compact(value)
-        if diameter:
-            raw = raw.lstrip("⌀øφ")
-        # Do not infer a nominal or a deviation from equal limits.
-        return metric(raw)
-
-    @staticmethod
-    def compact_spec(value):
-        """Only a stated nominal with both deviations; no nominal reconstructed from limits."""
-        text = compact(value).lstrip("⌀øφ")
-        number = r"(?:\d+(?:\.\d*)?|\.\d+)"
-        sym = re.fullmatch(rf"([+-]?{number})±({number})", text)
-        if sym:
-            n, t = map(Decimal, sym.groups())
-            return n, t, -t
-        asym = re.fullmatch(rf"([+-]?{number})([+-]{number})/([+-]?{number})", text)
-        if asym:
-            return tuple(map(Decimal, asym.groups()))
-        return None
-
-    def research_components(self, sheet: Sheet) -> tuple[list[set[Decimal]], list[str]]:
-        # Label and value may be separated by the merged label, never by a different field.
-        components: list[set[Decimal]] = [set(), set(), set()]
-        unread: list[str] = []
-        for row in sheet.ws.iter_rows():
+    def declared_units(self, sheet, end):
+        """Only a named dimension-unit field in the introductory metadata, not subsequent attachments."""
+        units = []
+        labels = {compact(label) for label in capability.DIMENSION_UNIT_FIELDS}
+        for row in sheet.ws.iter_rows(max_row=end):
             for cell in row:
-                label = compact(cell.value)
-                combo = label in {"规格", "尺寸规格", "specification", "spec"}
-                position = next((i for i, aliases in enumerate(_TOL) if label in aliases), None)
-                if not combo and position is None:
+                label, _, inline = unicodedata.normalize("NFKC", str(cell.value)).partition(":")
+                if compact(label) not in labels:
                     continue
                 merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, cell.row, cell.column)
-                value = sheet.ws.cell(cell.row, (merged.max_col if merged else cell.column) + 1)
-                if combo and (triple := self.compact_spec(value.value)):
-                    for seen, number in zip(components, triple):
-                        seen.add(number)
-                elif position is not None and (number := self.component(value.value, diameter=position == 0)) is not None:
-                    # English MINUS names the amount subtracted by the template.
-                    components[position].add(-number if label == "minus" else number)
-                elif compact(value.value) or self.uncomputed(sheet, value.row, value.column):
-                    unread.append(f"{sheet.title}!{value.coordinate}（{cell.value}）")
-                else:
-                    continue
-                self.cite(sheet, value.row, value.column)
+                source = cell if inline.strip() else sheet.ws.cell(cell.row, (merged.max_col if merged else cell.column) + 1)
+                units.append(TextAt(inline.strip() or source.value, self.facts.cite(sheet.ws, source.row, source.column)))
+                self.cite(sheet, cell.row, cell.column)
+        return tuple(units)
+
+    def research_components(self, sheet: Sheet):
+        # Only component/combined fields explicitly attached to this study; never derive nominal from limits.
+        components: list[set[QuantityKey]] = [set(), set(), set()]
+        unread = []
+        first_stats = next((cell.row for row in sheet.ws.iter_rows() for cell in row if compact(cell.value) in {"descriptivestatistics", "統計値descriptivestatistics"}), sheet.ws.max_row + 1)
+        sheet_units = self.declared_units(sheet, first_stats - 1) if first_stats > 1 else ()
+        combined = {compact(label) for label in capability.COMBINED_SPEC_FIELDS}
+        for cell in (c for row in sheet.ws.iter_rows() for c in row):
+            heading, unit = split_unit_header(str(cell.value))
+            label = compact(heading)
+            combo = label in combined
+            position = next((i for i, aliases in enumerate(_TOL) if label in aliases), None)
+            if not combo and position is None:
+                continue
+            merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, cell.row, cell.column)
+            value = sheet.ws.cell(cell.row, (merged.max_col if merged else cell.column) + 1)
+            units = sheet_units + ((TextAt(unit, self.facts.cite(sheet.ws, cell.row, cell.column)),) if unit else ())
+            spec = parse_spec(TextAt(value.value, self.facts.cite(sheet.ws, value.row, value.column)), units=units, diameter=combo or position == 0).value
+            if combo and spec and spec.components() is not None:
+                for seen, key in zip(components, spec.components()):
+                    seen.add(key)
+            elif position is not None and spec and spec.form == "scalar":
+                dimension, amount = spec.operands[0].key()
+                components[position].add((dimension, -amount if label == "minus" else amount))
+            elif compact(value.value) or self.uncomputed(sheet, value.row, value.column):
+                unread.append(f"{sheet.title}!{value.coordinate}（{cell.value}）")
+            else:
+                continue
+            self.cite(sheet, cell.row, cell.column)
         return components, unread
 
 

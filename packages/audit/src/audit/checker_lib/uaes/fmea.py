@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping
@@ -22,9 +23,9 @@ from audit.contracts import UnavailableSourceError
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel
-from audit.tools.batch import original_name
+from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
-from audit.tools.read import labelled_values
+from audit.tools.read import FormInputError, labelled_values
 from audit.tools.row_fields import header_rows
 
 # A special characteristic list is frozen under its document type or its UAES preset code.
@@ -181,6 +182,29 @@ def unknown_marks(value: Any) -> list[str]:
     return [token for token in mark_tokens(value) if token not in _KNOWN]
 
 
+def local_classes(text: str) -> tuple[str, frozenset[str]] | None:
+    """One explicit, affirmative symbol definition (not a characteristic value or an example)."""
+    classes = r"(?:SC/[12]|CC|SC|YC|YS|[1235SDF★]|关键|安全|主要|重要|跑道框)"
+    definition = re.fullmatch(
+        rf"(?:图例[:：]?)?([A-Z][A-Z0-9_-]*)\s*(?:表示|代表|定义为|[:：=＝])\s*({classes})(?:特性)?(?:[，,]与\s*({classes})\s*等(?:价|同))?[。.]?",
+        text.strip(),
+        re.I,
+    )
+    if not definition or _norm(definition[1]) in _KNOWN:
+        return None
+    key, value, equivalent = definition.groups()
+    levels = mark_class(value) | (mark_class(equivalent) if equivalent else frozenset())
+    return _norm(key), levels
+
+
+def resolved_class(value: Any, definitions: Mapping[str, frozenset[str]]) -> frozenset[str] | None:
+    text = _norm(value)
+    if text in definitions:
+        levels = definitions[text]
+        return levels if len(levels) == 1 else None
+    return None if unknown_marks(value) else mark_class(value)
+
+
 # Characteristic names: "71#平行度5", "79#-1螺栓孔距离3,5", "3#孔径  3,5（毛坯机加）".
 _SERIAL = re.compile(r"^\s*\d+(?:\s*-\s*\d+)?\s*[#＃]\s*(?:-\s*\d+)?")
 
@@ -259,10 +283,14 @@ def _flat(value: Any) -> str:
     return tolerance(value).replace(" ", "").replace("φ", "Φ").replace("⌀", "Φ").replace("ø", "Φ")
 
 
-_TRANSPORT_NAME = re.compile(r"搬运|运输|转运|移动|transport|move", re.I)
-
-
 _STEP = re.compile(r"\d+(?:[.\-]\d+)*")
+
+
+def step_ids(raw: object) -> tuple[str, ...]:
+    """Read one explicit number or a list of numbers; never recover fragments from damaged identifiers."""
+    text = unicodedata.normalize("NFKC", str(raw)).strip() if raw is not None else ""
+    parts = tuple(re.split(r"\s*[/、,]\s*|\s+", text))
+    return parts if all(_STEP.fullmatch(part) for part in parts) else ()
 
 
 def operation_labels(text: str) -> set[str]:
@@ -647,19 +675,20 @@ class Rows(TableRead):
             return False
         return Rows.lesson(text) is None and any(_norm(word) in folded for word in ("参考以往经验", "以往经验", "参考经验", "历史经验", "类似产品"))
 
-    def adjacent_rows(
-        self, ctx: RuleContext, labels: Mapping[str, tuple[str, ...]], *, content: Callable[[object], bool], limit: int
-    ) -> Iterator[tuple[Sheet, int, Mapping[str, int], Mapping[str, Any]]]:
+    def adjacent_rows(self, ctx: RuleContext, labels: Mapping[str, tuple[str, ...]], *, content: Callable[[object], bool]) -> Iterator[tuple[Sheet, int, Mapping[str, int], Mapping[str, Any]]]:
         """Locate labelled blocks on any sheet, and read their contiguous rows on either side of the labels."""
         keys = {name: tuple(map(_norm, words)) for name, words in labels.items()}
         for sheet in (Sheet(ctx, ws) for ws in (ctx.workbook.worksheets if ctx.workbook else ())):
             rows, columns = sheet_extent(sheet)
             cells = {(row, column): text for row in range(1, rows + 1) for column in range(1, columns + 1) if (text := _norm(sheet.ws.cell(row, column).value)) and len(text) <= 40}
-            for row, found in header_rows(cells, keys, require=keys.keys(), normalize=_norm):
-                below = range(row + 1, min(rows, row + limit) + 1)
-                above = range(row - 1, max(0, row - limit), -1)
+            headers = dict(header_rows(cells, keys, require=keys.keys(), normalize=_norm))
+            for row, found in headers.items():
+                below = range(row + 1, rows + 1)
+                above = range(row - 1, 0, -1)
                 for direction in (below, above):
                     for line in direction:
+                        if line in headers:
+                            break
                         values = {name: self.raw(sheet, line, column) for name, column in found.items()}
                         if not any(content(value) for value in values.values()):
                             break
@@ -833,80 +862,120 @@ class Rows(TableRead):
                 drawn.extend(pictured)
         return kept, drawn
 
-    def pfd_operations(self, ctx: RuleContext) -> tuple[list[tuple[str, str, bool, str, str]], list[str]]:
-        """(step, description, transport only, file, product characteristic) of every same-round PFD operation, and the PFDs not read.
+    def pfd_operations(self, ctx: RuleContext) -> tuple[list[tuple[str, str, str, str]], list[str], list[Exception]]:
+        """(step, description, file, product characteristic) of every same-round PFD operation, and the PFDs not read.
 
         A flow chart table has a step column and an operation description column with the activity symbol lanes
         between them; a lane headed 搬运/运输 holds the transport activity."""
-        operations, unread = [], []
+        from fitz import FileDataError
+
+        operations, unread, errors = [], [], []
         for item in self.batch_files("过程流程图"):
             name = original_name(item)
             if str(item.file_url).lower().endswith(".pdf"):
-                rows, gaps = self.pdf_flow_rows(item)
+                try:
+                    rows, gaps = self.pdf_flow_rows(item)
+                except (FormInputError, FileDataError) as exc:
+                    errors.append(exc)
+                    continue
                 operations.extend(rows)
                 unread.extend(gaps)
                 continue
             with self.reading(item, flowchart.PDF_SPECS, ("过程流程图",)):
                 sheets = Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE)
-                if len(sheets) != 1:
-                    unread.append(f"{name}（未能确定唯一的工序表）")
-                    continue
-                sheet = sheets[0]
-                try:
-                    section = sheet.section("流程区")
-                except GuardStop:
-                    unread.append(f"{name}（未能定位工序号与过程描述表头）")
-                    continue
-                header = section.resolved.header_row
-                step_column, text_column = section.column("工序号").header_col, section.column("过程描述").header_col
-                lanes = {column: _norm(self.raw(sheet, header, column)) for column in range(step_column + 1, text_column)}
-                _rows, last = sheet_extent(sheet)
-                product = next((column for column in range(text_column + 1, last + 1) if re.search(r"产品特性|productcharacteristic", _norm(self.raw(sheet, header, column)))), None)
-                for row in section.rows("工序号", "过程描述"):
-                    step = "" if self.raw(sheet, row.row_index, step_column) is None else str(self.raw(sheet, row.row_index, step_column)).strip()
-                    if step and not re.fullmatch(r"[\d.\s/、,，-]+", step):
-                        break
-                    description = " ".join(str(row.value("过程描述") or "").split())
-                    if not description or not self.anchored_here(sheet, row.row_index, text_column):
+                if not sheets:
+                    unread.append(f"{name}（未定位工序表）")
+                if gap := self.facts.coverage_gap(item):
+                    unread.append(f"{name}（{gap}）")
+                for sheet in sheets:
+                    try:
+                        section = sheet.section("流程区")
+                    except GuardStop:
+                        unread.append(f"{name}（未能定位工序号与过程描述表头）")
                         continue
-                    used = [column for column in lanes if any(char in flowchart.SYMBOLS for char in str(self.raw(sheet, row.row_index, column) or ""))]
-                    only_moves = bool(used) and all(_TRANSPORT_NAME.search(lanes[column]) for column in used)
-                    if not used and _TRANSPORT_NAME.search(description) and not re.search(r"加工|检|装配|清洗", description):
-                        only_moves = True
-                    characteristic = "" if product is None else " ".join(str(self.raw(sheet, row.row_index, product) or "").split())
-                    operations.append((step, description, only_moves, name, characteristic))
-        return operations, unread
+                    header = section.resolved.header_row
+                    step_column, text_column = section.column("工序号").header_col, section.column("过程描述").header_col
+                    _rows, last = sheet_extent(sheet)
+                    product = next((column for column in range(text_column + 1, last + 1) if re.search(r"产品特性|productcharacteristic", _norm(self.raw(sheet, header, column)))), None)
+                    for row in section.rows("工序号", "过程描述"):
+                        step = "" if self.raw(sheet, row.row_index, step_column) is None else str(self.raw(sheet, row.row_index, step_column)).strip()
+                        if step and not step_ids(step):
+                            break
+                        description = " ".join(str(row.value("过程描述") or "").split())
+                        if not description or not self.anchored_here(sheet, row.row_index, text_column):
+                            continue
+                        characteristic = "" if product is None else " ".join(str(self.raw(sheet, row.row_index, product) or "").split())
+                        self.cite(sheet, row.row_index, step_column)
+                        self.cite(sheet, row.row_index, text_column)
+                        operations.append((step, description, f"{name}／{sheet.title}", characteristic))
+        return operations, unread, errors
 
     def pdf_flow_rows(self, item):
+        """Read independently located native tables, with one coverage report per unaccounted table/row."""
         import fitz
 
         rows, unread = [], []
         name = original_name(item)
-        with fitz.open(str(item.file_url)) as document:
+        version = version_of(item)
+        metadata = item.file_metadata or {}
+        expected = metadata.get("source_sha256") or metadata.get("sha256")
+        try:
+            content = Path(item.file_url).read_bytes()
+        except OSError as exc:
+            raise FormInputError("cannot_read_related_original") from exc
+        if expected and hashlib.sha256(content).hexdigest() != expected:
+            raise FormInputError("related_original_changed")
+        aliases = (("步骤", "工序号", "工序编号", "step"), ("过程描述", "工序描述", "processdescription", "operationdescription"), ("产品特性", "productcharacteristic"))
+        with fitz.open(stream=content, filetype="pdf") as document:
             for page in document:
-                count = len(rows)
-                for table in page.find_tables().tables if page.get_text().strip() else ():
+                where = f"{name}第{page.number + 1}页"
+                relevant = False
+                for n, table in enumerate(page.find_tables().tables if page.get_text().strip() else (), 1):
+                    loc = f"{where}表{n}"
                     indices = None
-                    for row, line in zip(table.extract(), table.rows):
-                        folded = [_norm(c) for c in row]
-                        headers = [
-                            [i for i, c in enumerate(folded) if any(w in c for w in words)]
-                            for words in (("步骤", "工序号", "step"), ("过程描述", "processdescription"), ("产品特性", "productcharacteristic"))
-                        ]
-                        if all(len(cols) == 1 for cols in headers):
-                            indices = [cols[0] for cols in headers]
+                    candidate, body_seen = False, False
+                    for row_number, (row, line) in enumerate(zip(table.extract(), table.rows, strict=True), 1):
+                        values = [str(value).strip() if value is not None else "" for value in row]
+                        folded = [_norm(value) for value in values]
+                        headers = [[i for i, value in enumerate(folded) if any(alias in value for alias in words)] for words in aliases]
+                        if len(headers[0]) == len(headers[1]) == 1 and headers[0][0] != headers[1][0]:
+                            a, b = headers[0][0], headers[1][0]
+                            c = headers[2][0] if len(headers[2]) == 1 and headers[2][0] not in {a, b} else None
+                            indices = a, b, c
+                            candidate = relevant = True
                             continue
-                        if not indices:
+                        if indices is None:
+                            candidate |= bool(headers[0] or headers[1]) or bool(values and step_ids(values[0]) and any(values[1:]))
                             continue
-                        step, desc, obj = (str(row[i] or "").strip() for i in indices)
-                        if not _STEP.fullmatch(step) or not desc:
+                        a, b, c = indices
+                        step, desc = values[a], values[b]
+                        if not (step or desc):
                             continue
-                        rect = fitz.Rect(line.cells[indices[0]]) | fitz.Rect(line.cells[indices[1]])
-                        version = str((item.file_metadata or {}).get("file_version_id") or item.audit_id)
-                        self.facts.reads.record({"kind": "pdf_region", "page": page.number + 1, "bbox": list(rect), "engine": "native", "fact": "flow_step"}, f"{step} {desc}", version)
-                        rows.append((step, desc, bool(re.fullmatch(r"搬运|运输|转运|transport", desc, re.I)), f"{name}第{page.number + 1}页", obj))
-                if len(rows) == count:
-                    unread.append(f"{name}第{page.number + 1}页未定位到工序表原文")
+                        if any(marker in _norm(step) for marker in map(_norm, flowchart.STOP_MARKERS)):
+                            continue
+                        body_seen = True
+                        row_loc = f"{loc}第{row_number}行"
+                        if not (step_ids(step) and desc and line.cells[a] and line.cells[b]):
+                            unread.append(f"{row_loc}未定位明确的工序号或过程描述")
+                            continue
+                        obj = values[c] if c is not None else ""
+                        # Cite each bound operand in the native page, rather than a converted cell position.
+                        observed = [(a, step), (b, desc)]
+                        if c is not None and obj and line.cells[c]:
+                            observed.append((c, obj))
+                        for column, text in observed:
+                            self.facts.reads.record(
+                                {"kind": "pdf_region", "page": page.number + 1, "bbox": list(line.cells[column]), "engine": "native", "fact": "flow_step"},
+                                text,
+                                version,
+                            )
+                        rows.append((step, desc, row_loc, obj))
+                    if candidate:
+                        relevant = True
+                        if indices is None or not body_seen:
+                            unread.append(f"{loc}疑似工序表，但未能绑定工序号、过程描述与数据行")
+                if not relevant:
+                    unread.append(f"{where}未定位到工序表原文")
         return rows, unread
 
     def pdf_step_items(self):
@@ -932,7 +1001,8 @@ class Rows(TableRead):
                         continue
                     for row, boxes in zip(cells[1:], table.rows[1:]):
                         step = str(row[keys["工序号"]] or "").strip()
-                        if not _STEP.fullmatch(step):
+                        identifiers = step_ids(step)
+                        if not identifiers:
                             continue
                         values = {k: str(row[i] or "").strip() for k, i in keys.items()}
                         if not values["功能"] or not substantive(values["失效模式"]):
@@ -941,7 +1011,8 @@ class Rows(TableRead):
                         label = f"PFMEA第{page.number + 1}页工序{step}"
                         rect = fitz.Rect(boxes.cells[keys["工序号"]]) | fitz.Rect(boxes.cells[keys["失效模式"]])
                         witness = {"kind": "pdf_region", "engine": "native", "page": page.number + 1, "bbox": list(rect), "fact": "step_and_failure"}
-                        rows.setdefault(step, []).append(SimpleNamespace(values=values, where=lambda label=label: label, locator=witness))
+                        for step_id in identifiers:
+                            rows.setdefault(step_id, []).append(SimpleNamespace(values=values, where=lambda label=label: label, locator=witness))
                 if not found:
                     unread.append(page.number + 1)
         return rows, unread
@@ -1035,11 +1106,13 @@ class Rows(TableRead):
         return None, "PFMEA表头未取得唯一、明确标为零件号或物料编号的原值，也没有唯一一个处在零件号位置、标签留空的编号"
 
     def scoped_rows(self, ctx, part, project):
-        classified, unresolved = [], []
+        classified, unresolved, legends = [], [], {}
         lists = {item.audit_id: item for kind in _LISTS for item in self.batch_files(kind)}
         for item in lists.values():
             label = f"特殊特性清单“{original_name(item)}”"
             with self.reading(item, special_list.PDF_SPECS, ("特殊特性清单",)):
+                if gap := self.facts.coverage_gap(item):
+                    unresolved.append(f"{label}（{gap}）")
                 sheets = Table(ctx).find_sheets("特殊特性清单", on_missing=Decision.IGNORE)
                 if not sheets:
                     unresolved.append(f"{label}的清单表格未能完整读取")
@@ -1105,8 +1178,16 @@ class Rows(TableRead):
                     elif not rows:
                         unresolved.append(f"{label}已确认同项目同物料，但未能读取该物料的特性行")
                     else:
+                        definitions: dict[str, frozenset[str]] = {}
+                        last, right = sheet_extent(sheet)
+                        for cell in sheet.scan_non_empty(row_min=1, row_max=last, col_min=1, col_max=right):
+                            if definition := local_classes(str(cell.value())):
+                                code, levels = definition
+                                definitions[code] = definitions.get(code, frozenset()) | levels
+                                self.cite(sheet, cell.row_index, cell.col_index)
+                        legends[id(sheet.ws)] = definitions
                         classified.extend(rows)
-        return classified, unresolved
+        return classified, unresolved, legends
 
     def graphic_at(self, item, column):
         """Do not call an apparently empty native cell blank if some DrawingML covers it."""

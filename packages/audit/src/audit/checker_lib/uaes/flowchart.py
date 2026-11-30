@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import struct
+import unicodedata
 import zipfile
 from dataclasses import dataclass, field
 from posixpath import dirname, join, normpath
@@ -30,6 +31,16 @@ _CONNECTORS = {"line", "straightConnector1", *(f"{shape}Connector{number}" for s
 _XLS_CONNECTORS = {20, *range(32, 41)}
 # The OfficeArt shape type of a placed picture (msosptPictureFrame).
 _XLS_PICTURE = 75
+
+
+def controlled_reference(text: str) -> bool:
+    return bool(re.search(r"受控.{0,8}(?:制图|绘图|图形|标准|规范)|(?:制图|绘图|图形)(?:标准|规范).{0,8}受控", text) and not re.search(r"非受控|不受控|未受控|草案|拟|待批准", text))
+
+
+def graphical_mark(char: str) -> bool:
+    return len(char) == 1 and (char in resources.SYMBOLS or unicodedata.category(char) == "So")
+
+
 _DASHED = {"dashed", "dotted", "dashDot", "dashDotDot", "mediumDashed", "mediumDashDot", "mediumDashDotDot", "slantDashDot", "hair"}
 
 
@@ -57,9 +68,9 @@ class Drawing:
 
 
 class FlowChart:
-    def __init__(self, ctx: RuleContext, path: str):
+    def __init__(self, ctx: RuleContext, path: str, sheet: Sheet | None = None):
         self.ctx, self.path = ctx, path
-        sheets = Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE)
+        sheets = [sheet] if sheet is not None else Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE)
         if len(sheets) != 1:
             found = "、".join(f"“{sheet.title}”" for sheet in sheets) or "没有"
             raise unable(f"检查程序未能确定唯一的过程流程图表格（同时有工序号/步骤与过程描述表头的工作表：{found}），需人工复核。")
@@ -71,9 +82,11 @@ class FlowChart:
         self.section = section
         self.header = section.resolved.header_row
         self.step, self.operation = section.column("工序号").header_col, section.column("过程描述").header_col
-        if self.operation - self.step < 2:
-            raise unable(f"过程流程图“{self.sheet.title}”在步骤与过程描述之间没有符号列，检查程序未能读取符号，需人工复核。")
-        self.lanes = range(self.step + 1, self.operation)
+        _rows, columns = self.extent()
+        self.code_columns = {col for col in range(1, columns + 1) if compact(self.text(self.header, col)) in resources.CODE_HEADERS}
+        self.lanes = tuple(sorted(set(range(self.step + 1, self.operation)) | self.code_columns))
+        if not self.lanes:
+            raise unable(f"过程流程图“{self.sheet.title}”未能定位符号或分类代码栏，不能断言工序漏标。")
         identification = ctx.optional_column(section.resolved, "标识")
         self.identification = [] if identification is None else [identification.header_col]
         self._drawings: list[Drawing] | None = None
@@ -121,8 +134,12 @@ class FlowChart:
                         continue
                     seen.add(anchor)
                     text = "".join(self.text(*anchor).split())
-                    if text and set(text) <= set(resources.SYMBOLS):
+                    if column in self.code_columns and text:
+                        operation.marks.append((column, text))
+                    elif text and all(graphical_mark(ch) for ch in text):
                         operation.marks.extend((column, symbol) for symbol in text)
+                    elif text:
+                        operation.unread_lane = True
                     # A PDF lane holds drawn arrows the cells do not carry; a sheet cell covered
                     # by a picture or shape (not a connector line) may hide a symbol.
                     operation.unread_lane |= self.pdf or self.drawings_in((line, column, line, column))
@@ -135,7 +152,11 @@ class FlowChart:
         """Symbol -> activity name, from the lane headers or the notes after the operations."""
         legend: dict[str, str] = {}
 
-        def define(symbol, name):
+        self.legend_locations: list[tuple[int, int]] = []
+        self.standard_locations: list[tuple[int, int]] = []
+
+        def define(symbol, name, row, column):
+            self.legend_locations.append((row, column))
             if legend.get(symbol, name) != name:
                 raise unable(f"过程流程图“{self.sheet.title}”的图例中符号“{symbol}”有多个含义（{legend[symbol]}、{name}），需人工复核。")
             legend[symbol] = name
@@ -144,16 +165,31 @@ class FlowChart:
         if self.header + 1 < self.operation_rows()[0]:
             for column in self.lanes:
                 name, below = self.text(self.header, column), self.text(self.header + 1, column)
-                if name and len(below) == 1 and below in resources.SYMBOLS:
-                    define(below, name)
+                if name and graphical_mark(below):
+                    define(below, name, self.header + 1, column)
+        self.code_glyphs: dict[str, str] = {}
         rows, columns = self.extent()
-        for cell in self.sheet.scan_non_empty(row_min=self.end + 1, row_max=rows, col_min=1, col_max=columns):
-            if self.anchor(cell.row_index, cell.col_index) != (cell.row_index, cell.col_index):
+        body = set(self.operation_rows())
+        for cell in self.sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
+            if cell.row_index in body or self.anchor(cell.row_index, cell.col_index) != (cell.row_index, cell.col_index):
                 continue
-            text = str(cell.value())
-            marks = [char for char in text if char in resources.SYMBOLS]
+            text = str(cell.value()).strip()
+            # A code is local to this original's declared legend, not an application-wide synonym.
+            if controlled_reference(text):
+                self.standard_locations.append((cell.row_index, cell.col_index))
+            pairs = [pair for pair in re.finditer(resources.CODE_DEFINITION, text) if graphical_mark(pair[2])]
+            if pairs:
+                for pair in pairs:
+                    code, glyph, activity = pair.groups()
+                    define(code, activity.strip(), cell.row_index, cell.col_index)
+                    define(glyph, activity.strip(), cell.row_index, cell.col_index)
+                    if code in self.code_glyphs and self.code_glyphs[code] != glyph:
+                        raise unable(f"“{self.sheet.title}”图例把代码{code}对应到不止一个图形。")
+                    self.code_glyphs[code] = glyph
+                continue
+            marks = [char for char in text if graphical_mark(char)]
             if len(marks) == 1 and re.search(r"[一-鿿A-Za-z]", text):
-                define(marks[0], " ".join(text.replace(marks[0], " ").split()))
+                define(marks[0], " ".join(text.replace(marks[0], " ").split()), cell.row_index, cell.col_index)
         return legend
 
     def extent(self) -> tuple[int, int]:
@@ -163,9 +199,11 @@ class FlowChart:
         """Lane columns that each carry their own activity heading."""
         lanes = {}
         for column in self.lanes:
+            if column in self.code_columns:
+                continue
             if self.anchor(self.header, column) == (self.header, column) and (name := self.text(self.header, column)):
                 lanes[column] = name
-        return lanes if len(lanes) == len(self.lanes) else {}
+        return lanes if len(lanes) == len(set(self.lanes) - self.code_columns) else {}
 
     def key_operation(self) -> bool | None:
         """True for a key-operation mark; False when none of the rule's mark forms is present; None when only an image could tell."""
@@ -346,7 +384,10 @@ def _xlsx_drawings(path: str, title: str) -> list[Drawing]:
         rels = join(dirname(part), "_rels", part.rsplit("/", 1)[-1] + ".rels")
         if rels not in archive.namelist():
             return {}
-        return {item.get("Id"): (item.get("Type", ""), normpath(join(dirname(part), item.get("Target", "")))) for item in ET.fromstring(archive.read(rels)).findall("pkg:Relationship", namespaces)}
+        return {
+            item.get("Id"): (item.get("Type", ""), normpath(join(dirname(part), item.get("Target", ""))).lstrip("/"))
+            for item in ET.fromstring(archive.read(rels)).findall("pkg:Relationship", namespaces)
+        }
 
     with zipfile.ZipFile(path) as archive:
         workbook = ET.fromstring(archive.read("xl/workbook.xml"))

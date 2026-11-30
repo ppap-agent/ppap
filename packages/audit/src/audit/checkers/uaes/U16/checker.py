@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from audit.checker_lib.uaes.flowchart import controlled_reference, graphical_mark
 from audit.checker_lib.uaes.process_flow import (
     _CHARACTERISTIC_MARK,
     _DECLARATIONS,
@@ -25,11 +26,11 @@ from audit.checker_lib.uaes.process_flow import (
 from audit.checker_lib.uaes.resources import flowchart as flow_resources
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import controlled_stamp, read_visual_fields
-from audit.clauses import Verdict, clause, ng, ok
+from audit.clauses import Verdict, clause, ng, ok, unable
 from audit.engine.rule_engine import Decision, GuardStop, Sheet, Table
 from audit.engine.rule_engine.context import unable as incomplete
 from audit.tools.compare import all_of, any_of, compact, same_unique
-from audit.tools.rules import require
+from audit.tools.rules import require, rule_all
 from audit.tools.visual import is_present
 
 
@@ -43,32 +44,47 @@ def require_marks_and_legend(read: Chart) -> Verdict:
     if marked is False:
         return ng(f"过程流程图“{chart.sheet.title}”全部工序没有关键工序标记（K、★、◆、加粗、底色或虚框均未使用），第1项不满足。", None)
     cells = [] if chart is None else read.cells(ctx)
-    symbols = sorted({match.group(0) for _sheet, _row, _column, text in cells for match in _CHARACTERISTIC_MARK.finditer(text)})
+    symbols: set[str] = set()
+    legend_scope = []
     if chart is not None:
-        # The special characteristic column: wholly blank while the batch's drawing or control plan has special characteristics.
+        # A legend explains a mark; only an operation's own feature cells can show that it was used.
         header = chart.header
         _rows, columns = sheet_extent(chart.sheet)
-        special = [column for column in range(1, columns + 1) if any(word in compact(chart.text(header, column)) for word in map(compact, _SPECIAL_COLUMN))]
+        roles = (*_SPECIAL_COLUMN, "产品特性", "过程特性", "product characteristic", "process characteristic")
+        special = [column for column in range(1, columns + 1) if any(word in compact(chart.text(header, column)) for word in map(compact, roles))]
+        op_rows = set(chart.operation_rows())
+        for row in sorted(op_rows):
+            texts = [chart.text(row, column) for column in special]
+            marked_cells = [(column, mark[0]) for column, text in zip(special, texts, strict=True) for mark in _CHARACTERISTIC_MARK.finditer(text)]
+            if not marked_cells and any(re.search(r"(?:关键|重要|特殊)特性[:：]|(?:critical|key|special) characteristic[:：]", text, re.I) for text in texts):
+                if not chart.pdf and not any(chart.drawings_in((row, col, row, col)) for col in special):
+                    for col in special:
+                        read.cite(chart.sheet, row, col)
+                    return ng(f"“{chart.sheet.title}”第{row}行明确写有关键、重要或特殊特性，实际特性栏未标类别符号；图例不能代替本行标注。", None)
+            for column, symbol in marked_cells:
+                read.cite(chart.sheet, row, column)
+                symbols.add(symbol)
+        legend_scope = [entry for entry in cells if entry[0].ws is not chart.sheet.ws or entry[1] not in op_rows]
         if special and not any(chart.text(row, column) for column in special for row in chart.operation_rows()):
             counterparts = [kind for kind in ("控制计划", "图纸", "产品图纸") if read.batch_files(kind)]
             if counterparts:
                 raise incomplete(f"过程流程图特殊特性列整列空白；同批次有{'、'.join(counterparts)}，检查程序尚未读取其中是否确有特殊特性（若有即按漏标判不通过），需人工复核。")
     legend_cells = [
         (sheet, row, column, text)
-        for sheet, row, column, text in cells
+        for sheet, row, column, text in legend_scope
         if any(symbol in text for symbol in symbols) and _LEGEND_WORDS.search(text.replace(next((s for s in symbols if s in text), ""), ""))
     ]
-    key_legend = [text for _sheet, _row, _column, text in cells if re.search(r"(?<![A-Za-z])K\d*(?![A-Za-z])|[★◆]", text) and _LEGEND_WORDS.search(text)]
+    key_legend = [text for _sheet, _row, _column, text in legend_scope if re.search(r"(?<![A-Za-z])K\d*(?![A-Za-z])|[★◆]", text) and _LEGEND_WORDS.search(text)]
     # Ask for missing observations only. Until both kinds of legend are identified, read the
     # characteristic and legend together so that a graphic cannot validate an unrelated legend.
-    have_characteristic_and_legend = all_of((bool(symbols), bool(legend_cells), bool(key_legend))) is True
+    have_characteristic_and_legend = all_of((bool(symbols), all(any(symbol in entry[3] for entry in legend_cells) for symbol in symbols), bool(key_legend))) is True
     facts = {"key_operation": marked, "characteristic_marks": have_characteristic_and_legend, "legend": have_characteristic_and_legend}
     if all_of(facts.values()) is not True:
         fields = {name: text for name, text in read.KEY_MARKS.items() if facts[name] is not True}
         return visual_requirements(read, fields, "关键工序、特性标记和标记定义", unreadable=None)
     sheet, row, column, text = legend_cells[0]
     read.cite(sheet, row, column)
-    return ok(f"工序有关键工序标记；特性列有符号{'、'.join(symbols)}；图例/注释“{text[:60]}”说明了标识含义。", None)
+    return ok(f"工序有关键工序标记；特性列有符号{'、'.join(sorted(symbols))}；图例/注释“{text[:60]}”说明了标识含义。", None)
 
 
 @clause("PFD:2", title="图形符号规范性", formats=FORMATS, read=TABLES)
@@ -76,19 +92,134 @@ def compare_symbols(read: Chart) -> Verdict:
     ctx = read.scope
     if read.unread_pages():
         raise incomplete("流程图有扫描页，不能从其余页面认定全图符号及检验活动，未对扫描页作图像识读。")
-    chart = read.chart(ctx)
-    if chart is None:
-        # A symbol-level observation does not establish the existence of an inspection or a three-document match.
-        texts = " ".join(txt for _n, txt in read.page_text())
-        fields = dict(read.SYMBOL_FIELDS)
-        if _INTEGRATED.search(texts):
-            fields.pop("inspection_shapes")
-        observation = visual_requirements(read, fields, "原件活动符号、图例与一致性", unreadable=None)
-        status, basis = observation.status, observation.reason
-        if status == "PASS":
-            raise incomplete(basis + "；未能将检验或集成测试活动定位到具体工序行，并区分图例与实际符号，需人工复核。")
-        return Verdict(status, basis + "（取证方式：原件图像目视识读，请人工复核。）", None)
+    from audit.checker_lib.uaes.flowchart import FlowChart
 
+    sheets = Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE) if ctx.workbook is not None else []
+    if not sheets:
+        return compare_page_observations(read) if read.doc.path.suffix.lower() == ".pdf" else unable("未定位含工序号与描述的表格，无法查全符号。", None)
+    outcomes: list[Verdict] = []
+    charts = []
+    names: dict[str, set[str]] = {}
+    code_glyphs: dict[str, set[str]] = {}
+    for sheet in sheets:
+        try:
+            chart = FlowChart(ctx, str(read.doc.path), sheet)
+            for mark, name in chart.legend().items():
+                names.setdefault(mark, set()).add(name)
+            for row, col in dict.fromkeys([*chart.legend_locations, *chart.standard_locations]):
+                read.cite(sheet, row, col)
+            for code, glyph in chart.code_glyphs.items():
+                code_glyphs.setdefault(code, set()).add(glyph)
+            charts.append(chart)
+        except GuardStop as stop:
+            if stop.decision != Decision.UNABLE:
+                raise
+            outcomes.append(unable(stop.message, None))
+    conflicts = {key for key, labels in (*names.items(), *code_glyphs.items()) if len(labels) > 1}
+    if conflicts:
+        outcomes.append(unable(f"同一原件图例对{'、'.join(sorted(conflicts))}有不同定义，不能任意选一种。", None))
+    legend = {key: next(iter(labels)) for key, labels in names.items() if key not in conflicts}
+    any_inspections = False
+    uses: list[tuple[str, str, str]] = []
+    incomplete_legend = bool(outcomes)
+    controlled_standard = any(chart.standard_locations for chart in charts)
+    for chart in charts:
+        try:
+            observed = native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplete_legend, controlled_standard)
+            outcomes.append(observed)
+        except GuardStop as stop:
+            if stop.decision != Decision.UNABLE:
+                raise
+            outcomes.append(unable(stop.message, None))
+        any_inspections |= any(_INTEGRATED.search(op.description) or re.search(flow_resources.INSPECTION_ACTIVITY, op.description, re.I) for op in chart.operations)
+    outcomes.extend(symbol_consistency(uses))
+    if not any_inspections:
+        outcomes.append(unable("全图未定位检验类活动，是否应设检验工序须请客户确认。", None))
+    result = rule_all(*outcomes)
+    if result.status == "UNABLE" and read.doc.path.suffix.lower() == ".pdf":
+        # The native table lost drawings or did not locate the source. Compare page-level facts instead.
+        return compare_page_observations(read)
+    return result
+
+
+def symbol_consistency(uses: list[tuple[str, str, str]]) -> list[Verdict]:
+    """Compare actual activity operands, not merely similar words in the legend."""
+    categories: dict[str, set[str]] = {}
+    definitions: dict[str, set[tuple[str, str]]] = {}
+    for category, definition, glyph in uses:
+        # These are unambiguous, single activity labels from the signed clause.
+        # Broad, compound or novel headings cannot certify equivalence between steps.
+        if category not in {"加工", "移动", "搬运", "存储", "存取", "贮存", "检验", "返工", "返修", "报废", "processing", "transport", "storage", "inspection", "rework", "scrap"}:
+            category = ""
+        if category:
+            categories.setdefault(category, set()).add(glyph)
+        definitions.setdefault(definition, set()).add((category, glyph))
+    outcomes = [ng(f"实际工序的活动类别同为“{name}”，但使用不同符号：{'、'.join(sorted(marks))}。", None) for name, marks in categories.items() if len(marks) > 1]
+    for definition, pairs in definitions.items():
+        if len({glyph for _, glyph in pairs}) > 1 and any(not category for category, _ in pairs):
+            outcomes.append(unable(f"不同符号的图例都写“{definition}”，但未能从工序本身确认活动类别相同，不能据此判符号混用。", None))
+    return outcomes
+
+
+def compare_page_observations(read: Chart) -> Verdict:
+    """Use the independently located legend, then compare individual observed operations in code."""
+    pages = list(read.symbol_pages())
+    legend: dict[str, set[tuple[str, str]]] = {}
+    controlled = any(controlled_reference(w.quote) for p, _ in pages if p is not None for w in p.standard_references)
+    outcomes = []
+    for page, where in pages:
+        if page is None or not page.operations_fully_examined or not page.legend_fully_examined:
+            outcomes.append(unable(f"{where}的工序或图例未核全。", None))
+        if page is not None:
+            for entry in page.legend:
+                legend.setdefault(entry.mark, set()).add((entry.activity.strip(), entry.glyph))
+    legend_complete = bool(pages) and all(page is not None and page.legend_fully_examined for page, _ in pages)
+    uses: list[tuple[str, str, str]] = []
+    inspected = False
+    for page, where in pages:
+        for op in page.operations if page else ():
+            loc = f"{where}工序{op.step}“{op.description}”"
+            if not op.step or not op.description or not op.marks_fully_examined:
+                outcomes.append(unable(f"{loc}的工序身份或分类符号未读全。", None))
+                continue
+            if op.form == "unknown":
+                outcomes.append(unable(f"{loc}分类标记的载体未读清。", None))
+                continue
+            if op.form == "plain_text" or not op.marks:
+                outcomes.append(ng(f"{loc}的分类区域已读全，未标符号。", None))
+                continue
+            names = set()
+            for symbol in op.marks:
+                meanings = legend.get(symbol, set())
+                if len(meanings) != 1:
+                    if not meanings and legend_complete:
+                        outcomes.append(ng(f"{loc}标注的“{symbol}”在完整图例内无定义。", None))
+                    else:
+                        outcomes.append(unable(f"{loc}的“{symbol}”没有唯一可读的图例定义。", None))
+                    continue
+                name, shape = next(iter(meanings))
+                effective = shape or symbol
+                if (not graphical_mark(effective) or effective not in flow_resources.SYMBOLS) and not controlled:
+                    outcomes.append(unable(f"{loc}未取得自定义编码“{symbol}”对应的标准图形或供应商受控标准声明。", None))
+                names.add(name)
+                category = op.activity_label.strip()
+                uses.append((category if category in op.quote and len(op.marks) == 1 else "", name, effective))
+            is_integrated = bool(_INTEGRATED.search(op.description))
+            if is_integrated or re.search(flow_resources.INSPECTION_ACTIVITY, op.description, re.I):
+                inspected = True
+                if not any(re.search(flow_resources.INSPECTION_NAME, name, re.I) for name in names):
+                    if is_integrated or not legend_complete or len(names) != len(set(op.marks)):
+                        outcomes.append(unable(f"{loc}未核实检验归类或三份文件的工位对应关系。", None))
+                    else:
+                        outcomes.append(ng(f"{loc}没有使用图例中的检验符号。", None))
+    outcomes.extend(symbol_consistency(uses))
+    if not inspected:
+        outcomes.append(unable("未定位到已知的检验活动，是否应设检验工序须客户确认。", None))
+    return rule_all(*outcomes) if outcomes else ok("已按原页逐工序比较全部分类符号及其图例，检验活动使用检验符号。（目视取证，请人工复核。）", None)
+
+
+def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplete_legend, controlled_standard):
+    ctx = read.scope
     links: list[str] = []
     gaps: list[str] = []
     labelled = []
@@ -96,42 +227,50 @@ def compare_symbols(read: Chart) -> Verdict:
         where = f"“{chart.sheet.title}”第{op.rows[0]}行，工序{op.step}“{_text(op.description)}”"
         if op.symbols:
             labelled.append((op, where))
+            if op.unread_lane:
+                gaps.append(f"{where}的符号区域未读全")
             continue
         read.cite(chart.sheet, op.rows[0], chart.operation)
         if not op.unread_lane:
             return ng(f"{where}没有过程分类符号（单元格及图形解析，请人工复核）。", None)
         gaps.append(f"{where}符号列有未读图形")
 
-    legend = chart.legend()
     activity = flow_resources
     inspections = {symbol for symbol, name in legend.items() if re.search(activity.INSPECTION_NAME, name, re.I)}
     processing = {symbol for symbol, name in legend.items() if re.search(r"加工|制造|操作|process|manufactur|operation", name, re.I)}
-    inspected = False
     integrated = []
+    headings = chart.typed_lanes()
     for op, where in labelled:
         if not legend:
-            if chart.has_pictures():
+            if incomplete_legend or chart.has_pictures():
                 raise incomplete("单元格中未定位图例，图片或图形仍未辨识，需人工复核。")
             return ng("全图没有符号图例（单元格及图形解析，请人工复核）。", None)
         undefined = set(op.symbols) - legend.keys()
+        if undefined and (incomplete_legend or chart.has_pictures()):
+            gaps.append(f"{where}的符号在已读图例内未定义，但图例未读全")
+            continue
         if undefined:
             return ng(f"{where}使用图例未定义的符号{'、'.join(sorted(undefined))}（单元格及图形解析，请人工复核）。", None)
+        for column, symbol in op.marks:
+            read.cite(chart.sheet, op.rows[0], column)
+            glyphs = code_glyphs.get(symbol, {symbol})
+            heading = headings.get(column, "").strip()
+            if heading:
+                read.cite(chart.sheet, chart.header, column)
+            uses.extend((heading, legend[symbol].strip(), glyph) for glyph in glyphs)
+            if any(glyph not in flow_resources.SYMBOLS for glyph in glyphs) and not controlled_standard:
+                gaps.append(f"{where}使用自定义符号“{symbol}”，尚未定位供应商受控制图标准说明")
         is_integrated = bool(_INTEGRATED.search(op.description))
         if not (is_integrated or re.search(activity.INSPECTION_ACTIVITY, op.description, re.I)):
             continue
-        inspected = True
         if is_integrated and processing.intersection(op.symbols):
             integrated.append((op, where))
         elif not inspections.intersection(op.symbols):
-            if op.unread_lane or is_integrated or len(inspections) > 1:
+            if op.unread_lane or is_integrated:
                 gaps.append(f"{where}的加工/检验归类或符号未核实")
             else:
                 read.cite(chart.sheet, op.rows[0], chart.operation)
                 return ng(f"{where}未用图例中的检验符号（实际{'、'.join(op.symbols)}；单元格及图形解析，请人工复核）。", None)
-    for col, name in chart.typed_lanes().items():
-        used = {symbol for op in chart.operations for lane, symbol in op.marks if lane == col}
-        if len(used) > 1:
-            return ng(f"“{chart.sheet.title}”的“{name}”活动列符号混用：{'、'.join(sorted(used))}（单元格及图形解析，请人工复核）。", None)
     # These links can justify an exception for this integrated station only. Read them
     # after inspecting every local station, so their availability cannot erase a proved defect elsewhere.
     for op, where in integrated:
@@ -147,7 +286,7 @@ def compare_symbols(read: Chart) -> Verdict:
         )
         (links if complete else gaps).append(f"{where}：{notes}")
     return require(
-        all_of((True if inspected else None, None if gaps else True)),
+        None if gaps else True,
         passed="工序符号均有图例定义，各活动列符号一致，检验活动已核对。" + "；".join(links) + "（单元格及图形解析，请人工复核。）",
         failed="已核实活动符号不符合原件图例。",
         unknown="；".join(gaps[:5]) + "；未据此判不通过，请人工复核。" if gaps else "全图未定位检验类活动，是否应设检验工序属工程有效性判断，请客户确认。",
@@ -222,7 +361,7 @@ def cover_groups(read: Chart) -> Verdict:
     for node, pattern in NODES.items():
         for loc, raw, operation in places:
             for phrase in re.split(r"[；;。]", raw):
-                if not phrase or re.search(r"是否|如需|例如|图例|示例|禁止|不得|返工率|报废率|偏差率|\?", phrase):
+                if not phrase or re.search(r"是否|如需|例如|图例|示例|禁止|不得|拟|建议|待批|待确认|未获准|未批准|已撤|已取消|不适用.{0,4}免检|不免检|不是|尚未|草案|返工率|报废率|偏差率|\?", phrase):
                     continue
                 written_exception = bool(re.search(_DECLARATIONS[node], phrase))
                 actual_node = (
@@ -279,8 +418,7 @@ def visual_requirements(read: Chart, fields: dict[str, str], description: str, *
 
 
 def check_located_text(read: Chart, pages, *, accepted) -> Verdict:
-    """A page looked at whole is "not found" when the reading saw no imprint there, even if it could not vouch for
-    every corner: the product owner decided (2026-11-24) that a completely read original without the stamp fails."""
+    """An observed imprint is existential; its absence requires an exhaustive page inventory."""
     unknown, unclear, negatives = [], [], []
     positive: str | None = None
     for n, whole, crop, locator, gap in pages:
@@ -288,7 +426,7 @@ def check_located_text(read: Chart, pages, *, accepted) -> Verdict:
             unknown.append(gap)
             continue
         controlled = whole.get("controlled_stamp")
-        if whole.get("seal_present") is False and controlled is not True and whole.get("bbox") in ([], None):
+        if whole.get("fully_examined") is True and whole.get("seal_present") is False and controlled is not True and whole.get("bbox") in ([], None):
             negatives.append(n)
             read.facts.reads.record(locator, "整页未见印迹", visual=True)
             continue
@@ -307,7 +445,7 @@ def check_located_text(read: Chart, pages, *, accepted) -> Verdict:
                 read.facts.reads.record(locator, "疑似印章图形，章内受控标识不可辨", visual=True)
                 unclear.append(n)
                 continue
-            if controlled is False and crop.get("legible") is True and text and not matches:
+            if whole.get("fully_examined") is True and controlled is False and crop.get("legible") is True and text and not matches:
                 read.facts.reads.record(locator, text, visual=True)
                 negatives.append(n)
                 continue

@@ -35,10 +35,6 @@ class CertificateDeadline:
     evaluation: BooleanFactEvaluation | None = None
     field_observed: bool = False
 
-    @property
-    def priority(self) -> str:
-        return "P0" if self.scope is None else "P1"
-
 
 def _word_deadline(doc: Original, aliases: tuple[str, ...]) -> CertificateDeadline:
     sources: list[EvidenceSource] = []

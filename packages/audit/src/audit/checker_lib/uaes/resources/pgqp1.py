@@ -26,6 +26,7 @@ DOCUMENT = (
     (
         ColumnModel(canonical_name="特性项目", section_name="重要特性区", aliases=("Items/项目",)),
         ColumnModel(canonical_name="特殊特性", section_name="重要特性区", aliases=("SC/特殊特性",)),
+        ColumnModel(canonical_name="公差规格", section_name="重要特性区", aliases=("公差", "规格", "规格/公差", "特性及公差", "Specification", "Tolerance")),
         ColumnModel(canonical_name="测量设备", section_name="重要特性区", aliases=("Measuring Equipment\n测量设备",)),
     ),
 )

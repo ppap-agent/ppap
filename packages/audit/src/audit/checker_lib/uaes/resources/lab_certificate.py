@@ -31,3 +31,9 @@ FIELDS = {
 FORMATS = frozenset({".xlsx", ".xlsm", ".xls", ".pdf", ".docx"})
 PDF_LAYOUT = PER_PAGE
 LABEL_BOUNDS = (WHOLE_SHEET_ROWS, WHOLE_SHEET_COLS)
+
+# Explicitly identified entities on the certificate or its appendix, never inferred from a similar name.
+COVERAGE_INCLUDED = ("认可分支机构", "获认可的子公司", "覆盖实验室", "认可范围内的实验室")
+COVERAGE_EXCLUDED = ("不覆盖实验室", "不予认可的实验室", "不在认可范围的实验室")
+COVERAGE_SCOPE = ("认可范围", "认可范围说明", "适用范围", "说明")
+COVERAGE_NEGATIVE = ("不在认可范围", "不在认可范围内", "不属于本证书认可范围", "不在本证书认可范围内")

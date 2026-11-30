@@ -29,6 +29,7 @@ from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Ta
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.engine.runtime import get_runtime
+from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, table_view
@@ -242,8 +243,9 @@ class ApprovalReport:
             layouts = self.layouts if doc.path.suffix.lower() == ".pdf" else self.layouts[:1]
             for layout in layouts:
                 self.tables.originals[version] = (doc, layout)
-                book, _proof, _gap = self.opened.enter_context(table_view(doc, layout))
+                book, proof, gap = self.opened.enter_context(table_view(doc, layout))
                 if book is not None:
+                    self.tables.related_reads.append(SourceCoverage(version, original_name(item), gap, proof))
                     break
             self.books[version] = book
         return self.books[version]
@@ -386,8 +388,8 @@ class ApprovalReport:
         self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "reject"}, "、".join(f"{name}:{marks.get(name)}" for name in CATEGORIES), visual=True)
         return {name: "present" if marks.get(name) is True else ("unreadable" if marks.get(name) is None else "absent") for name in CATEGORIES}, None
 
-    def signed_dates(self) -> dict[str, tuple[str, date | None]]:
-        signed = self.cover_signatures()
+    def signed_dates(self, sheet: Sheet) -> dict[str, tuple[str, date | None]]:
+        signed = self.cover_signatures() if self.pdf() else self.table_signatures(sheet)
         if signed is None:
             if not self.pdf():
                 raise unable("封面完全认可；检查程序尚未能从表格原件读取组长、审核、批准的签名与日期，需人工复核。")
@@ -417,12 +419,12 @@ class ApprovalReport:
                 if not number or not title:
                     unread.append(f"{origin}“{sheet.title}”")
                     continue
-                if compact(number) == compact(part) and compact(title) == compact(name):
+                if number == part and compact(title) == compact(name):
                     found.append((item, sheet))
                     continue
-                parts = {compact(v) for v in re.split(r"[/、,，;；]", number)}
+                parts = {v.strip() for v in re.split(r"[/、,，;；]", number)}
                 names = {compact(v) for v in re.split(r"[/、,，;；]", title)}
-                if compact(part) in parts and compact(name) in names:
+                if part in parts and compact(name) in names:
                     pending.append(f"{origin}“{sheet.title}”是偏差认可汇总清单，零件号写作“{number}”、零件名称写作“{title}”，并列了多个零件，尚不能确定适用范围")
 
         inspect(None)
@@ -439,8 +441,11 @@ class ApprovalReport:
                 if typed.get(item.audit_id) in (None, "", _LIST_KIND, *_APPROVAL_KINDS):
                     unread.append(original_name(item))
                 continue
+            count = len(found)
             with ctx.reading(workbook, version_of(item)):
                 inspect(item)
+            if len(found) == count and self.tables.coverage_gap(item):
+                unread.append(original_name(item))
         if self.batch.unavailable_files:
             unread.append(f"{len(self.batch.unavailable_files)}份无法读取的冻结资料")
         if unread:
@@ -492,6 +497,45 @@ class ApprovalReport:
         else:
             self.tables.cite(sheet, cell.row_index, cell.col_index)
         return remarks
+
+    def table_signatures(self, sheet: Sheet) -> dict[str, tuple[str, date | None]] | None:
+        """Read names and dates only in a uniquely labelled sign-off field on this cover."""
+        rows, columns = sheet_extent(sheet)
+        roles = {compact(role): role for role in ROLES}
+        aliases = {"teamleader": "组长", "checkedby": "审核", "approvedby": "批准"}
+        fields = {}
+        section = sheet.section("认可区")
+        # Ignore the table header's “批准” decision column: it is not the signer's role.
+        for cell in sheet.scan_non_empty(row_min=section.resolved.header_row + 1, row_max=rows, col_min=1, col_max=columns):
+            left, colon, right = unicodedata.normalize("NFKC", str(cell.value())).partition(":")
+            heading = compact(left)
+            role = roles.get(heading) or aliases.get(heading)
+            if not role:
+                continue
+            if role in fields:
+                return None
+            fields[role] = (cell, right.strip() if colon else "")
+        if set(fields) != set(ROLES):
+            return None
+        signed: dict[str, tuple[str, date | None]] = {}
+        for role, (cell, inline) in fields.items():
+            row, start = cell.row_index, cell.col_index
+            end = min((peer.col_index for peer, _ in fields.values() if peer.row_index == row and peer.col_index > start), default=columns + 1)
+            entries = [(cell, inline)] if inline else []
+            for col in range(start + 1, end):
+                entry = sheet.cell(row, col)
+                if entry.has_data():
+                    entries.append((entry, str(entry.value()).strip()))
+            # Require unambiguous original name/date evidence within this role's own row.
+            dates = [(entry, match[0]) for entry, value in entries for match in _DATE.finditer(value)]
+            names = [(entry, _DATE.sub("", value).strip(" ,/;；")) for entry, value in entries]
+            names = [(entry, value) for entry, value in names if value and compact(value) not in LABEL_WORDS]
+            if len(names) != 1 or len(dates) != 1 or not re.fullmatch(r"[A-Za-z一-鿿]+(?:[ ·.-][A-Za-z一-鿿]+)*", names[0][1]) or (day := _parse(dates[0][1])) is None:
+                return None
+            for entry in (cell, names[0][0], dates[0][0]):
+                self.tables.cite(sheet, row, entry.col_index)
+            signed[role] = (names[0][1], day)
+        return signed
 
     def cover_signatures(self) -> dict[str, tuple[str, date | None]] | None:
         """Role -> (name, date) read beside each cover role label on the text layer; None when any name or date is not on the text layer."""

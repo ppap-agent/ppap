@@ -5438,6 +5438,8 @@ export interface components {
         };
         /** SemanticDiagnostic */
         SemanticDiagnostic: {
+            /** Blocks Pass */
+            blocks_pass?: boolean;
             /** Code */
             code: string;
             /** Message */
@@ -5455,6 +5457,8 @@ export interface components {
         };
         /** SemanticEvidence */
         SemanticEvidence: {
+            /** Assertions Performed */
+            assertions_performed?: number;
             /** Binding */
             binding?: string;
             /** Checks Performed */
@@ -5486,6 +5490,8 @@ export interface components {
             /** Sources */
             sources: components["schemas"]["SemanticSource"][];
             supply?: components["schemas"]["SupplyNeed"];
+            /** Supply Needs */
+            supply_needs?: components["schemas"]["SupplyNeed"][];
             /** Verification Scope */
             verification_scope?: string;
         };

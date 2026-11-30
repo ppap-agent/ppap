@@ -120,7 +120,7 @@ _RESULT = _object(present=_MARK, checked=_MARK, value=_TEXT)
 
 SCHEMA = _object(
     **{name: _FIELD for name in IDENTITY},
-    **{SAFETY[0]: _CHOICE, WEIGHT[0]: _FIELD, ORDER[0]: _FIELD, TOOLING[0]: _FIELD, EXPLANATION[0]: _FIELD},
+    **{SAFETY[0]: _CHOICE, WEIGHT[0]: _object(present=_MARK, value=_TEXT, precision_as_written=_TEXT), ORDER[0]: _FIELD, TOOLING[0]: _FIELD, EXPLANATION[0]: _FIELD},
     **{SUPPLIER_AREA[0]: _object(present=_MARK), SUPPLIER_NAME[0]: _FIELD, CUSTOMER_AREA[0]: _object(present=_MARK)},
     **{name: _FIELD for name in CUSTOMER},
     **{SUBSTANCES[0]: _CHOICE, IMDS[0]: _FIELD},

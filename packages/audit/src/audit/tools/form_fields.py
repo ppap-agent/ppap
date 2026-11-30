@@ -43,17 +43,28 @@ def filled(raw: Mapping[str, Any], label: str, *, blank: Collection[str], empty:
     return FieldRead(True, value, excerpt=value)
 
 
-def selected(raw: Mapping[str, Any], label: str, *, exactly_one: bool = False) -> FieldRead[Sequence[Mapping[str, Any]]]:
+def selected(raw: Mapping[str, Any], label: str, *, exactly_one: bool = False, key: Callable[[str], str] | None = None) -> FieldRead[Sequence[Mapping[str, Any]]]:
     found = presence(raw, label)
     if found.satisfied is not True:
         return FieldRead(found.satisfied, reason=found.reason)
     options = raw.get("options")
-    if not options or any(not isinstance(option.get("checked"), bool) for option in options):
+    if not options:
         return FieldRead(None, reason=f"{label}的勾选")
-    checked = [option for option in options if option["checked"]]
-    excerpt = "、".join(str(option.get("label") or "") for option in checked) or "未勾选"
-    if exactly_one and len(checked) != 1:
+    checked = [option for option in options if option.get("checked") is True]
+
+    def identity(i, option):
+        # Physical options remain distinct unless this clause declares an equivalence key.
+        label = str(option.get("label") or "").strip()
+        return ("value", key(label)) if key and label else ("option", i)
+
+    keys = {identity(i, option) for i, option in enumerate(options) if option.get("checked") is True}
+    uncertain = [option for option in options if not isinstance(option.get("checked"), bool)]
+    possible = keys | {identity(i, option) for i, option in enumerate(options) if not isinstance(option.get("checked"), bool)}
+    excerpt = "、".join(str(option.get("label") or "") for option in checked) or ("勾选不明" if uncertain else "未勾选")
+    if exactly_one and (len(keys) > 1 or not possible):
         return FieldRead(False, checked, f"{label}{'未勾选' if not checked else '勾选了多项'}", excerpt)
+    if uncertain and (not checked or exactly_one and len(possible) != 1):
+        return FieldRead(None, reason=f"{label}的勾选", excerpt=excerpt)
     return FieldRead(True, checked, excerpt=excerpt)
 
 

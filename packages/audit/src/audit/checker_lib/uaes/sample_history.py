@@ -20,7 +20,7 @@ from documents.original import Original
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED
 from audit.checker_lib.uaes.resources.sample_history import RESOURCE
-from audit.checker_lib.uaes.tables import HOLLOW, cell_text, cited_cell, filled_cells, sheet_extent
+from audit.checker_lib.uaes.tables import HOLLOW, cell_text, cited_cell, filled_cells
 from audit.clauses import UnreadableOriginal, Verdict, unable
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.rule_engine import RuleContext, Sheet
@@ -56,6 +56,7 @@ class HistoryHeader:
     row: int
     columns: dict[str, list[tuple[int, str]]]
     written: list[tuple[int, str]]
+    end_row: int
 
     def description(self, carrier: str) -> str:
         return f"{carrier}“{self.sheet.title}”第{self.row}行表头（{'、'.join(text for _, text in self.written)}）"
@@ -110,46 +111,49 @@ class HistoryTables:
         words = self.scope.resource.sheets[carrier].include_keywords
         return any(_hits(compact(sheet.title), words) or any(_hits(compact(cell_text(cell)), words) for cell in filled_cells(sheet)) for sheet in self.sheets)
 
-    def header(self, role: str, carrier: str) -> HistoryHeader | None:
-        """Read all declared-role positions in the best header under the requested printed title.
-
-        Unlike the first-hit section resolver, this retains multiple written positions for a
-        role and can expose partial headers to callers without assuming a different title.
-        """
+    def headers(self, role: str, carrier: str) -> list[HistoryHeader]:
+        """Read each titled table independently. A later table cannot complete or replace its header."""
         spec = self.scope.resource.sections[role]
         names = {name: self.scope.resource.columns[name].aliases for name in spec.header_anchors}
         titled = self.scope.resource.sheets[carrier].include_keywords
-        best = None
+        headers = []
         for sheet in self.sheets:
-            cells = [(cell.row_index, cell.col_index, cell_text(cell)) for cell in filled_cells(sheet)]
-            first_title = 0 if _hits(compact(sheet.title), titled) else min((row for row, _, value in cells if _hits(compact(value), titled)), default=None)
-            if first_title is None:
-                continue
-            rows: dict[int, dict[str, list[tuple[int, str]]]] = {}
-            for row, column, value in cells:
-                text = compact(value)
-                if row < first_title or not text or len(text) > 30:
-                    continue
-                for name, words in names.items():
-                    if _hits(text, words):
-                        rows.setdefault(row, {}).setdefault(name, []).append((column, value))
-            for row, mapped in rows.items():
-                if best is None or len(mapped) > len(best[2]):
-                    best = (sheet, row, mapped)
-        if best is None:
-            return None
-        sheet, row, mapped = best
-        written = [(cell.col_index, cell_text(cell)) for cell in filled_cells(sheet, row_min=row, row_max=row)]
-        for column, _ in written:
-            self.cite(sheet, row, column)
-        return HistoryHeader(sheet, row, mapped, written)
+            rows: dict[int, list[tuple[int, str]]] = {}
+            for cell in filled_cells(sheet):
+                rows.setdefault(cell.row_index, []).append((cell.col_index, cell_text(cell)))
+            explicit = {row for row, cells in rows.items() if any(_hits(compact(value), titled) for _column, value in cells)}
+            starts = sorted(explicit or ({0} if _hits(compact(sheet.title), titled) else set()))
+            for start in starts:
+                end = next(
+                    (row - 1 for row, cells in rows.items() if row > start and (row in explicit or len(cells) == 1 and re.fullmatch(r"[^：:；;。]{1,40}(?:表|清单|台账)", cells[0][1].strip()))),
+                    max(rows, default=0),
+                )
+                for row, cells in rows.items():
+                    if not start <= row <= end:
+                        continue
+                    mapped: dict[str, list[tuple[int, str]]] = {}
+                    for column, value in cells:
+                        # Headers describe a role; an arbitrary date (e.g. 培训日期) is not a change date.
+                        text = compact(value)
+                        for name, aliases in names.items():
+                            if any(compact(alias) == text or re.fullmatch(re.escape(compact(alias)) + r"(?:简述|描述)", text) for alias in aliases):
+                                mapped.setdefault(name, []).append((column, value))
+                    if not mapped:
+                        continue
+                    for column, _ in cells:
+                        self.cite(sheet, row, column)
+                    headers.append(HistoryHeader(sheet, row, mapped, cells, end))
+                    break
+                else:
+                    # Preserve an explicitly submitted table even if none of its fields are recognizable.
+                    headers.append(HistoryHeader(sheet, start or 1, {}, rows.get(start, []), end))
+        return headers
 
     def records(self, header: HistoryHeader, *, date_field: str, count_field: str, text_field: str, placeholders: set[str], today: date) -> DeliveryRecords:
         """Read only delivery records, ending at a signature block or an uncertain boundary."""
         sheet, mapped = header.sheet, header.columns
         records = DeliveryRecords()
-        last, _width = sheet_extent(sheet)
-        for index in range(header.row + 1, last + 1):
+        for index in range(header.row + 1, header.end_row + 1):
             sign_off = self.sign_off_row(sheet, index, mapped, date_field=date_field, count_field=count_field, text_field=text_field)
             if sign_off is not False:
                 if sign_off is None:
@@ -160,6 +164,7 @@ class HistoryTables:
                 continue
             records.count += 1
             for name, column, cell in entries:
+                self.cite(sheet, index, column)
                 value = cell.value()
                 text = unicodedata.normalize("NFKC", "" if value is None else str(value)).strip()
                 if not text or text in HOLLOW:

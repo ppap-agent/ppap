@@ -37,7 +37,7 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
     own = material_records(batch.by_audit_id[doc.file_version_id], reads, source="材料规范")
     if isinstance(own, Verdict):
         return finish(own)
-    expected = single(own.pairs or own.partial)
+    expected = own.unambiguous()
     if expected is None:
         return finish(unable("材料规范中未定位到唯一明确成组的材料牌号与执行标准字段，不能用全文词片段代替", None))
     grade, standard = expected
@@ -51,7 +51,7 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
             if isinstance(observed, Verdict):
                 failures.append(observed)
                 continue  # An unopenable peer cannot hide a provable disagreement in another peer.
-            record = single(observed.pairs or observed.partial)
+            record = observed.unambiguous()
             if not observed.pairs and observed.combined:
                 combined = single(observed.combined)
                 if grade is not None and standard is not None and combined is not None and exact(combined) == f"{grade} {standard}":

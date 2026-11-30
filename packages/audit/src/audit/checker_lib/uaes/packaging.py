@@ -41,6 +41,7 @@ SEAL = "供应商的编制、审核、批准签署区（含共用盖章处）至
 def signer(text: str) -> str | None:
     """A sign-off label: the name alone, with 人/者 or English, never a sentence that mentions it."""
     bare = re.sub(r"[\W_a-z0-9]+", "", compact(text))
+    bare = re.sub(r"^(?:供应商|供方)", "", bare)
     return next((name for name in SIGNERS if bare in {name, name + "人", name + "者"}), None)
 
 

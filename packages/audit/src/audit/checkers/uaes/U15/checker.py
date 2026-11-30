@@ -5,13 +5,28 @@ from pathlib import Path
 
 from audit.checker_lib.source_facts import UnknownFact
 from audit.checker_lib.uaes.evidence import OriginalReads
-from audit.checker_lib.uaes.resources.trial import AREAS, CHOICES, COUNTERPART_KINDS, COUNTERPART_LABELS, CUSTOMER_HEADINGS, FLOW, FORMATS, PART_LABELS, ROLES, ROUTING_AREA, SUPPLIER_HEADINGS
+from audit.checker_lib.uaes.resources.trial import (
+    AREAS,
+    BASELINE_KINDS,
+    BASELINE_LABELS,
+    CHOICES,
+    COUNTERPART_KINDS,
+    COUNTERPART_LABELS,
+    CUSTOMER_HEADINGS,
+    FLOW,
+    FORMATS,
+    PART_LABELS,
+    ROLES,
+    ROUTING_AREA,
+    SUPPLIER_HEADINGS,
+)
 from audit.checker_lib.uaes.trial import FormMarks, labelled_identifiers, part_key
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import Verdict, clause, ng, ok, unable
 from audit.contracts import GroupContextInput
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files, version_of
-from audit.tools.compare import all_of, missing, same_unique
+from audit.tools.compare import all_of, compact, missing, same_unique
+from audit.tools.label_binding import bound_title
 from audit.tools.read import read_form_text
 from audit.tools.rules import require, rule_all
 from audit.tools.visual import is_present
@@ -81,8 +96,29 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             else:
                 findings.append(ok("UAES侧" + "、".join(present) + "栏均已签署", None))
 
-    peers = related_files(batch, doc.file_version_id, COUNTERPART_KINDS, customer="UAES")
-    unavailable = has_unavailable_counterpart(batch, COUNTERPART_KINDS, customer="UAES")
+    primary = [item for kind, items in batch.by_doc_type.items() if kind in BASELINE_KINDS for item in items if item.audit_id != doc.file_version_id]
+    primary_gap = has_unavailable_counterpart(batch, BASELINE_KINDS, customer="UAES")
+    # The platform can deliver an unclassified attachment. Inspect its native title;
+    # a filename, an arbitrary part field or a reference in prose does not authorize it.
+    classified = {item.audit_id for kind, items in batch.by_doc_type.items() if kind and compact(kind) not in {"unknown", "未知", "未知类型"} for item in items}
+    for item in batch.by_audit_id.values():
+        if item.audit_id == doc.file_version_id or item.audit_id in classified:
+            continue
+        if Path(item.file_url).suffix.lower() not in FORMATS:
+            primary_gap = True
+            continue
+        try:
+            original = Original(version_of(item), Path(item.file_url))
+            title = bound_title(original.snapshot, BASELINE_KINDS)
+            if title:
+                primary.append(item)
+                reads.record(*title, version_of(item))
+        except (OSError, ValueError):
+            primary_gap = True
+    peers = primary if primary or primary_gap else related_files(batch, doc.file_version_id, COUNTERPART_KINDS, customer="UAES")
+    labels = BASELINE_LABELS if primary else COUNTERPART_LABELS
+    basis_role = "送审件号基准" if primary else "PSW客户零件号"
+    unavailable = primary_gap if primary else primary_gap or has_unavailable_counterpart(batch, COUNTERPART_KINDS, customer="UAES")
     if not peers:
         findings.append(unable("同批件号基准已提交但无法读取，尚不能完成比对。" if unavailable else "没有读到可比对的送审件号基准或同批 PSW 客户零件号", None))
     else:
@@ -91,16 +127,16 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             basis = set()
             for item in peers:
                 counterpart = Original(version_of(item), Path(item.file_url))
-                values = labelled_identifiers(counterpart, COUNTERPART_LABELS, reads)
+                values = labelled_identifiers(counterpart, labels, reads)
                 if not values:
-                    raise UnknownFact(f"未能从《{original_name(item)}》读取客户零件号")
+                    raise UnknownFact(f"未能从《{original_name(item)}》读取{basis_role if primary else '客户零件号'}")
                 basis.update(values)
         except UnknownFact as exc:
             findings.append(unable(str(exc), None))
         except Exception:
             findings.append(Verdict("ERR", "无法读取件号比对所需的原件。", None))
         else:
-            detail = f"试装单件号“{'、'.join(sorted(own)) or '未读到'}”；同批PSW客户零件号“{'、'.join(sorted(basis))}”（{'、'.join(map(original_name, peers))}）"
+            detail = f"试装单件号“{'、'.join(sorted(own)) or '未读到'}”；同批{basis_role}“{'、'.join(sorted(basis))}”（{'、'.join(map(original_name, peers))}）"
             same = same_unique(own, basis, key=part_key)
             unresolved = "；尚不能确定唯一的对比对象"
             if same is True and unavailable:

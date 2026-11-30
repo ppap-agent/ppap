@@ -42,7 +42,7 @@ def test_plan_and_report_compare_full_explicit_physical_interval(tmp_path, size,
                     ["零件号", "PART-A1"],
                     ["量具名称", "卡尺"],
                     ["测量参数(mm)", "6.6"],
-                    ["参数规格", "+0.2/−0.1"],
+                    ["参数规格(mm)", "+0.2/−0.1"],
                     ["结论", "可接受"],
                     ["%GRR", 4.5],
                     ["ndc", 6],
@@ -288,3 +288,133 @@ def test_repeated_kappa_gaps_keep_every_location_beyond_the_evidence_budget(tmp_
     assert result.evidence and len(result.evidence.sources) == 100
     places = {(json.loads(src.locator).get("sheet"), json.loads(src.locator).get("cell")) for src in result.evidence.sources}
     assert ("控制计划A", "B3") not in places and ("控制计划A", "B92") in places
+
+
+@pytest.mark.parametrize(
+    ("tolerance_heading", "nominal", "tol", "status"),
+    [("参数规格(μm)", "6.6", "+200/-100", "PASS"), ("参数规格(μm)", "6.6", "+0.2/-0.1", "NG"), ("参数规格", "6.6", "+0.2/-0.1", "UNABLE"), ("参数规格(μm)", "6.6 μm", "+200/-100", "UNABLE")],
+)
+def test_units_bind_to_only_their_own_report_fields(tmp_path, tolerance_heading, nominal, tol, status):
+    target = source(
+        tmp_path,
+        "mixed",
+        [
+            ("测量计划", [["序号", "零件号", "量具名称", "量具编号", "测量参数", "分析类型"], [1, "Ab-1", "卡尺", "V9", "6.5–6.8 mm", "GR&R"]]),
+            ("记录", [["重复性与再现性"], ["零件号", "Ab-1"], ["量具名称", "卡尺"], ["测量参数(mm)", nominal], [tolerance_heading, tol], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]),
+        ],
+    )
+    outcome = clause_2(target)
+    assert outcome.status == status, outcome.suggestions
+    cited = {(json.loads(s.locator).get("sheet"), s.excerpt) for s in outcome.evidence.sources}
+    assert ("记录", "测量参数(mm)") in cited
+    if "μm" in tolerance_heading:
+        assert ("记录", tolerance_heading) in cited
+
+
+@pytest.mark.parametrize(("part_label", "grr_subject", "expected"), [("零件号", "PN-x", "PASS"), ("零件号", "PN-X", "NG"), ("零件名称", "PN-x", "UNABLE")])
+def test_msa_exact_subject_not_name_or_quoted_example(tmp_path, part_label, grr_subject, expected):
+    target = source(
+        tmp_path,
+        "measurement",
+        [
+            ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "PN-x", "步距", "卡尺", "ID-2", "GR&R"]]),
+            ("GRR", [["重复性与再现性"], [part_label, grr_subject], ["量具名称", "卡尺"], ["测量参数", "步距"], ["备注", "引用上次件号 PN-x"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]),
+        ],
+    )
+    assert clause_2(target).status == expected
+
+
+@pytest.mark.parametrize(
+    ("rows", "expected"),
+    [([["Cg", None, "规定阈值", 1.33], ["Cgk", 1.5]], "NG"), ([["研究A", None, None, "研究B"], ["Cg", 1.6, None, "Cgk", 1.5]], "NG"), ([["Cg", 1.6], ["Cgk", 1.7], ["要求：Cg 和 Cgk ≥ 2"]], "UNABLE")],
+)
+def test_cgk_neither_borrows_threshold_nor_another_studys_index(tmp_path, rows, expected):
+    assert clause_5(source(tmp_path, "record", [("研究", rows)])).status == expected
+
+
+def test_manual_gauge_on_same_method_cell_as_automatic_monitor_is_not_exempt(tmp_path):
+    plan = source(tmp_path, "gauge-plan", [("MSA计划", [["序号", "零件号", "量具名称", "量具编号", "测量参数", "分析类型"], [1, "Valve-A", "卡尺", "c9", "长度", "GR&R"]])])
+    cp = source(tmp_path, "methods", [("控制计划", [["零件号", "Valve-A"], ["工序名称/操作描述", "评价/测量技术"], ["成型", "千分尺；自动压力传感器"]])])
+    result = clause_1(plan, group(("控制计划", [cp])))
+    assert result.status == "NG" and "千分尺" in result.suggestions
+
+
+@pytest.mark.parametrize(("code", "feature", "status"), [("F123456789", "壁厚", "PASS"), ("F987654321", "外观", "NG"), (None, "壁厚", "UNABLE")])
+def test_kappa_study_identity_and_characteristic_are_bound_fields(tmp_path, code, feature, status):
+    from audit.checkers.uaes.U05.checker import clause_3
+
+    target = source(tmp_path, "study", [("Kappa", [["Kappa"], ["零件号", code], ["量具名称", "综合检具"], ["测量参数", feature], ["备注", "旧件 F123456789 壁厚，不是本次对象"], ["结论", "可接受"]])])
+    pg = source(tmp_path, "pg", [("PGQP1", [["Part No/零件号:", "F123456789"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["壁厚", "SC", "通端/止端螺纹环规（计数型）"]])])
+    cp = source(tmp_path, "control", [("控制计划", [["零件号", "F123456789"], ["工序名称/操作描述", "评价/测量技术"], ["出货检验", "目视"]])])
+    data = group(("测量系统分析评价", [target]), ("E12", [pg]), ("控制计划", [cp]))
+    r3, r4 = clause_3(target, data), clause_4(target, data)
+    assert r3.status == status, r3.suggestions
+    assert r4.status == status, r4.suggestions
+
+
+@pytest.mark.parametrize(("label", "gauge", "status"), [("零件名称", "卡尺", "UNABLE"), ("零件号", "卡尺", "PASS"), ("零件号", "全自动在线测量系统", "PASS")])
+def test_special_characteristic_coverage_requires_scoped_study_even_for_automatic_system(tmp_path, label, gauge, status):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    target = source(tmp_path, "study", [("GRR", [["重复性与再现性"], [label, "AB-4"], ["量具名称", gauge], ["测量参数", "壁厚"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]])])
+    pg = source(tmp_path, "source", [("PGQP1", [["Part No/零件号:", "AB-4"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["壁厚", "SC", gauge]])])
+    outcome = clause_6(target, group(("测量系统分析评价", [target]), ("E12", [pg])))
+    assert outcome.status == status, outcome.suggestions
+
+
+def test_plan_may_specify_a_scope_but_cannot_lend_its_name_as_a_report_part_number(tmp_path):
+    original = source(
+        tmp_path,
+        "mixed",
+        [
+            ("计划", [["序号", "机种名", "量具名称", "量具编号", "测量参数", "分析类型"], [1, "Ab-1", "卡尺", "V9", "长度", "GR&R"]]),
+            ("记录", [["重复性与再现性"], ["零件号", "Ab-1"], ["量具名称", "卡尺"], ["测量参数", "长度"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]),
+        ],
+    )
+    assert clause_1(original).status == "PASS"
+    assert clause_2(original).status == "UNABLE"
+
+
+def partial_related_original(tmp_path, monkeypatch, name, prepared, *, page_two):
+    import fitz
+    from documents.contracts import ConversionArtifact
+
+    path = tmp_path / f"{name}.pdf"
+    with fitz.open() as paper:
+        for caption in ("Measurement plan", "Page two"):
+            paper.new_page().insert_text((25, 50), caption)
+        paper.save(path)
+    diagnostics = {"pdf_v2_diagnostics": {"original_pages": [{"page": 1, "success": True}, {"page": 2, "success": page_two}]}}
+    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(prepared.path), diagnostics=diagnostics))
+    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: ({(0, r, c): (1, [10, 10, 30, 30]) for r in range(1, 8) for c in range(1, 8)}, 1.0))
+    return Original(name, path)
+
+
+@pytest.mark.parametrize(("complete", "gauge", "expected"), [(True, "卡尺", "PASS"), (False, "卡尺", "UNABLE"), (False, "千分尺", "NG")])
+def test_msa_1_full_control_plan_scope_and_independent_missing_gauge(tmp_path, monkeypatch, complete, gauge, expected):
+    target = source(tmp_path, "msa", [("MSA计划", [["序号", "零件号", "量具名称", "量具编号", "测量参数", "分析类型"], [1, "PX-A", "卡尺", "Q9", "步距", "GR&R"]])])
+    table = source(tmp_path, "prepared", [("控制计划", [["零件号", "PX-A"], ["工序名称/操作描述", "评价/测量技术"], ["成型", gauge]])])
+    plan = partial_related_original(tmp_path, monkeypatch, "plan", table, page_two=complete)
+    result = clause_1(target, group(("控制计划", [plan])))
+    assert result.status == expected, result.suggestions
+    if not complete:
+        assert any("第2页未能定位表格" in d.message for d in result.evidence.diagnostics)
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_msa_3_and_6_cover_every_pgqp1_entry_not_just_the_read_page(tmp_path, monkeypatch, complete):
+    from audit.checkers.uaes.U05.checker import clause_3, clause_6
+
+    target = source(
+        tmp_path,
+        "study",
+        [("Kappa", [["Kappa"], ["零件号", "PX-A"], ["量具名称", "通止规"], ["测量参数", "步距"], ["Kappa", 0.9], ["结论", "可接受"]])],
+    )
+    table = source(tmp_path, "prepared", [("PGQP1", [["Part No/零件号:", "PX-A"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["步距", "SC", "通止规"]])])
+    plan = partial_related_original(tmp_path, monkeypatch, "plan", table, page_two=complete)
+    for entry in (clause_3, clause_6):
+        result = entry(target, group(("测量系统分析评价", [target]), ("E12", [plan])))
+        assert result.status == ("PASS" if complete else "UNABLE"), result.suggestions
+        assert result.supply is None
+        if not complete:
+            assert any("第2页未能定位表格" in d.message for d in result.evidence.diagnostics)

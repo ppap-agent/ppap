@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from documents.original import Original
 from documents.pdf import PdfSpec
@@ -16,13 +17,14 @@ from documents.table.address import ref
 from audit.checker_lib.uaes.evidence import OriginalReads, Place
 from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
 from audit.clauses import UnreadableOriginal, Verdict
-from audit.contracts import AuditEvidence, AuditInput
+from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.engine.rule_engine import Cell, Decision, GuardStop, RuleContext, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
+from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
-from audit.tools.read import FormInputError, table_view
+from audit.tools.read import FormInputError, evidence_source, table_view
 
 
 def sheet_extent(sheet: Sheet) -> tuple[int, int]:
@@ -93,7 +95,58 @@ class TableFacts:
     limitation: str
     conversion: AuditEvidence | None
     originals: dict[str, tuple[Original, PdfSpec]]
-    page_cells: dict = field(default_factory=dict)
+    # Workbook identity matters: one original may be reopened under different
+    # PDF layouts. An address in one prepared sheet is not an address in another.
+    _layouts: WeakKeyDictionary = field(default_factory=WeakKeyDictionary)
+    _geometry: WeakKeyDictionary = field(default_factory=WeakKeyDictionary)
+    related_reads: list[SourceCoverage] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        version = self.reads.doc.file_version_id
+        if self.scope.workbook is not None and version in self.originals:
+            self._layouts[self.scope.workbook] = self.originals[version][1]
+
+    def pdf_cell(self, ws: Any, row: int, column: int) -> tuple[tuple[int, list[float]] | None, float]:
+        version = self.scope.version_for_worksheet(ws)
+        original, selected = self.originals[version]
+        if original.path.suffix.lower() != ".pdf":
+            return None, 0
+        workbook = ws.parent
+        if workbook not in self._geometry:
+            self._geometry[workbook] = workbook_cell_sources(str(original.path), self._layouts.get(workbook, selected), workbook)
+        cells, tolerance = self._geometry[workbook]
+        merged = self.scope.ops.get_detailed_merge_info(ws, row, column)
+        anchor = (merged.min_row, merged.min_col) if merged else (row, column)
+        return cells.get((workbook.worksheets.index(ws), *anchor)), tolerance
+
+    def unread_section(self, item: AuditInput, sheet: Sheet, section: str) -> None:
+        """The source was opened but a selected table's operands were not bound."""
+        version = version_of(item)
+        original, _ = self.originals[version]
+        if original.path.suffix.lower() != ".pdf":
+            address = {"kind": "xlsx_range", "sheet": sheet.title, "start": "A1", "end": ref(sheet.ws.max_row or 1, sheet.ws.max_column or 1)}
+            self.reads.record(address, None, version)
+            region = f"工作表“{sheet.title}”"
+        else:
+            # A prepared sheet is not a location in the original PDF. The
+            # selected conversion already carries the original page receipts.
+            region = "原件中的表格"
+        gap = SourceCoverage(version, original_name(item), f"{region}未能完整读取“{section}”。", None)
+        if gap not in self.related_reads:
+            self.related_reads.append(gap)
+
+    def coverage_gap(self, item: AuditInput) -> str:
+        """An all/absence claim needs all the consulted table regions of this original.
+
+        A clause looking only for one positive witness need not ask for complete
+        coverage. A native-page observation is a separate read, not a successful
+        conversion. A read that never took place certifies nothing.
+        """
+        version = version_of(item)
+        reads = [coverage for coverage in self.related_reads if coverage.version == version]
+        if not reads:
+            return self.limitation if version == self.reads.doc.file_version_id else "尚未读取该关联原件的表格。"
+        return "；".join(dict.fromkeys(coverage.limitation for coverage in reads if coverage.limitation))
 
     @contextmanager
     def reading(self, item: AuditInput, layouts: tuple[PdfSpec, ...], names: tuple[str, ...] = (), *, allow_empty_pdf: bool = False) -> Iterator[RuleContext]:
@@ -104,9 +157,13 @@ class TableFacts:
         if expected and hashlib.sha256(doc.content).hexdigest() != expected:
             raise FormInputError("related_original_changed")
         with open_tables(doc, self.scope.resource, layouts, names) as related:
+            coverage = SourceCoverage(version, original_name(item), related.limitation, related.conversion)
+            if coverage not in self.related_reads:
+                self.related_reads.append(coverage)
             if related.scope.workbook is None and not (allow_empty_pdf and doc.path.suffix.lower() == ".pdf"):
                 raise unable(f"关联原件“{original_name(item)}”未能读出表格。")
             self.originals.update(related.originals)
+            self._layouts.update(related._layouts)
             with self.scope.reading(related.scope.workbook, version):
                 yield self.scope
 
@@ -115,22 +172,20 @@ class TableFacts:
             self.cite(*place.cell)
         return str(place)
 
-    def cite(self, sheet: Any, row: int, column: int) -> None:
+    def cite(self, sheet: Any, row: int, column: int) -> EvidenceSource:
         ws = getattr(sheet, "ws", sheet)
         version = self.scope.version_for_worksheet(ws)
-        doc, layout = self.originals[version]
+        doc, _ = self.originals[version]
         locator, value = cited_cell(self.scope, ws, row, column)
         if doc.path.suffix.lower() == ".pdf":
-            if version not in self.page_cells:
-                self.page_cells[version], _ = workbook_cell_sources(str(doc.path), layout, ws.parent)
-            anchor = ws[locator["cell"]]
-            sheet_index = ws.parent.worksheets.index(ws)
-            mapped = self.page_cells[version].get((sheet_index, anchor.row, anchor.column))
+            mapped, _tolerance = self.pdf_cell(ws, row, column)
             if mapped is None:
                 raise unable("未能将比对字段定位到 PDF 原页，需复核原件。")
             page, bbox = mapped
             locator = {"kind": "pdf_region", "page": page, "bbox": bbox, "coordinate_system": "pdf_points_unrotated"}
-        self.reads.record(locator, value, version)
+        source = evidence_source(version, locator, value)
+        self.reads.include((source,))
+        return source
 
     def finish(self, decision: Verdict) -> Verdict:
         for _ in self.reads.sources:
@@ -144,11 +199,30 @@ class TableFacts:
                 self.reads.record(location, self.scope.cell_excerpt(version, sheet, row, column), version)
         evidence = self.reads.evidence
         if self.conversion:
-            sources = (*evidence.sources, *self.conversion.sources)
-            kinds = {source.kind for source in sources}
-            evidence = self.conversion.model_copy(update={"sources": sources, "used": "both" if len(kinds) == 2 else next(iter(kinds), "none")})
+            primary_sources = (*evidence.sources, *self.conversion.sources)
+            kinds = {source.kind for source in primary_sources}
+            evidence = self.conversion.model_copy(update={"sources": primary_sources, "used": "both" if len(kinds) == 2 else next(iter(kinds), "none")})
+        # Preserve each selected conversion receipt, including failed pages.
+        # These are related documents: never replace the primary file format.
+        sources = list(evidence.sources)
+        diagnostics = list(evidence.diagnostics)
+        strategies = list(evidence.conversion_strategies)
+        for coverage in self.related_reads:
+            if receipt := coverage.conversion:
+                for source in receipt.sources:
+                    if source not in sources:
+                        sources.append(source)
+                for item in receipt.diagnostics:
+                    note = item.model_copy(update={"message": f"《{coverage.name}》：{item.message}", "blocks_pass": False})
+                    if note not in diagnostics:
+                        diagnostics.append(note)
+                strategies.extend(backend for backend in receipt.conversion_strategies if backend not in strategies)
+        kinds = {source.kind for source in sources}
+        evidence = evidence.model_copy(
+            update={"sources": tuple(sources), "diagnostics": tuple(diagnostics), "conversion_strategies": tuple(strategies), "used": "both" if len(kinds) == 2 else next(iter(kinds), "none")}
+        )
         if decision.status == "PASS" and self.limitation:
-            decision = Verdict("UNABLE", decision.reason + "；" + self.limitation, None)
+            decision = replace(decision, status="UNABLE", reason=self.limitation)
         return replace(decision, scope=self.scope, evidence=evidence)
 
 
@@ -160,6 +234,9 @@ def open_tables(doc: Original, resource: RuleResource, layouts: tuple[PdfSpec, .
         try:
             for layout in layouts:
                 workbook, conversion, gap = opened.enter_context(table_view(doc, layout))
+                if workbook is None and facts is None:
+                    scope = RuleContext(None, None, resource, str(doc.path), file_version_id=doc.file_version_id)
+                    facts = TableFacts(scope, OriginalReads(doc), gap or "原件未能读出表格。", conversion, {doc.file_version_id: (doc, layout)})
                 if workbook is not None:
                     scope = RuleContext(None, workbook, resource, str(doc.path), file_version_id=doc.file_version_id)
                     scope.bind_workbook(workbook, doc.file_version_id)

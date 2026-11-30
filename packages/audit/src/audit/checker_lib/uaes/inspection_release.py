@@ -48,8 +48,9 @@ _INSTRUCTIONS = (
 )
 
 
-def read_releases(witness, items):
+def read_releases(witness, items, *, item_role="尺寸项号"):
     """Batch only the pending native releases. An unobserved original cannot prove non-coverage."""
+    instructions = _INSTRUCTIONS if item_role == "尺寸项号" else _INSTRUCTIONS.replace("尺寸超差项", "不合格项目").replace("尺寸项号", item_role).replace("实测偏差", "不合格项目")
     sources, evidence = {}, {}
     for doc, item in enumerate(items):
         path, digest = _source(item, {})
@@ -67,7 +68,7 @@ def read_releases(witness, items):
     if not sources:
         return {}
     try:
-        data = read_facts("uaes_ir_release", sources=sources, instructions=_INSTRUCTIONS, schema=_Decisions.model_json_schema())
+        data = read_facts("uaes_ir_release", sources=sources, instructions=instructions, schema=_Decisions.model_json_schema())
         result = _Decisions.model_validate(data)
     except GuardStop as e:
         if e.status != "UNABLE":

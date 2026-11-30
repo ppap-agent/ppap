@@ -303,7 +303,7 @@ def stage_review(
 
 
 def _program_view(clause: str, finding: Mapping[str, Any]) -> dict[str, Any]:
-    keep = ("status", "suggestions", "evidence", "checks_performed", "scope", "empty_scope_basis", "clarifications", "fact_questions", "supply", "severity")
+    keep = ("status", "suggestions", "evidence", "checks_performed", "assertions_performed", "scope", "empty_scope_basis", "clarifications", "fact_questions", "supply", "supply_needs", "severity")
     return {"clause_id": clause, **{key: finding[key] for key in keep if finding.get(key) not in (None, "", [], {})}}
 
 

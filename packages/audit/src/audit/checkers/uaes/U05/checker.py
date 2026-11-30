@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
@@ -43,7 +44,6 @@ from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.engine.rule_engine import GuardStop
 from audit.tools.batch import original_name
 from audit.tools.compare import all_of, any_of, missing
-from audit.tools.relations import matching_rows
 from audit.tools.rules import require, rule_all
 from documents.files.text_rows import scanned_pages
 
@@ -176,13 +176,15 @@ def clause_1(read: MsaFacts) -> Verdict:
                     raise
                 opens.append(f"{source}量具覆盖尚未核实：{stop.message.rstrip('。')}")
                 continue
+            if gap := read.facts.coverage_gap(plan):
+                opens.append(f"{source}量具覆盖尚未核实：{gap.rstrip('。')}")
             if not values:
                 opens.append(f"{source}未读到“评价测量技术”列内容，尚不能核对计划表的量具覆盖")
             techniques.update(dict.fromkeys(values))
         planned = {gauge_family(row.gauge) or _c(row.gauge) for row in rows}
         missing_gauges: list[str] = []
         skipped = []
-        for technique in techniques:
+        for technique in (part for text in techniques for part in re.split(r"[；;、+，,\n]", text) if part.strip()):
             words = _c(technique)
             if any(term in words for term in ("金相", "化学", "光谱", "自动", "传感", "设备参数")):
                 skipped.append(technique)
@@ -261,7 +263,7 @@ def clause_2(read: MsaFacts) -> Verdict:
             if read.mine(read.gauge_file(ctx, key, "", main)):
                 opens.append(f"{where}量具名称“{gauge}”跨计数型与计量型，无法判定属哪一类，移交工程裁定")
             continue
-        groups.setdefault((key, row.values.get("零件号", ""), row.values.get("特性名称", "")), []).append(row)
+        groups.setdefault((key, row.part_number, row.values.get("特性名称", "")), []).append(row)
     # A passing sibling never authenticates this file's own study.
     for report in own:
         plan_matches = [(part, feature) for (_key, part, feature), rows in groups.items() if report.named(rows[0].gauge)]
@@ -389,17 +391,20 @@ def clause_3(read: MsaFacts) -> Verdict:
         return ng("同批次没有包含PGQP1表的《采购件质量计划》文件。", None)
     if len(plans) > 1:
         return unable("同批次有多份采购件质量计划，尚不能确定按哪一份核对，需人工复核。", None)
-    rows, parts, sheets = read.pgqp1_rows(ctx, plans[0])
+    rows, parts, sheets = read.pgqp1_rows(ctx, plans[0], exact_part=True)
+    plan_gap = read.facts.coverage_gap(plans[0])
     if not sheets:
-        return ng("同批次《采购件质量计划》中没有PGQP1表。", None)
+        return unable(f"尚不能确认是否包含PGQP1表：{plan_gap}", None) if plan_gap else ng("同批次《采购件质量计划》中没有PGQP1表。", None)
     counting, mixed = [], []
     for row, name, special, gauge in rows:
         kind = gauge_kind(gauge)
-        if kind == "mixed":
+        if kind in {"mixed", "unknown"}:
             mixed.append(f"第{row}行“{name}”测量设备“{gauge}”")
-        elif kind == "counting" and any(term in _c(gauge) for term in ("通止规", "塞规", "塞尺", "检具")):
+        elif kind == "counting" and any(term in _c(gauge) for term in ("通止规", "塞规", "塞尺", "检具", "环规", "螺纹规", "计数型")):
             counting.append((row, name, special, gauge))
     if not counting:
+        if plan_gap:
+            return unable(f"PGQP1的计数型量具范围尚未核实：{plan_gap}", None)
         if mixed:
             return unable("PGQP1" + "；".join(mixed[:3]) + "写法无法判定是否属计数型，移交工程裁定。", None)
         return ok("PGQP1重要特性中没有通止规、塞规、塞尺等计数型量具项目，本条无判定对象。", None)
@@ -407,10 +412,20 @@ def clause_3(read: MsaFacts) -> Verdict:
         return unable(f"采购件质量计划PGQP1的零件号未能唯一读取（读到：{'、'.join(sorted(parts)) or '无'}），尚不能确认同零件号的Kappa文件，需人工复核。", None)
     part = next(iter(parts))
     kappas = [report for report in read.all_reports(ctx) if report.kind == "Kappa"]
-    same = matching_rows(kappas, (part, lambda report: (p.upper() for p in report.parts)))
+    same = [report for report in kappas if report.subject_codes == {part}]
+    uncertain = [r for r in kappas if not r.subject_codes or len(r.subject_codes) > 1 and part in r.subject_codes]
     missing = []
+    study_gaps = [f"PGQP1的计数型量具范围尚未核实：{plan_gap.rstrip('。')}"] if plan_gap else []
+    report_gap = any(scanned_pages(str(item.file_url)) for item in read.suite())
     for row, name, special, gauge in counting:
-        covered = [report for report in same if any(term and term in report.text for term in (_c(name), _c(special)))]
+        terms = {_c(name), _c(special)} - _PLACEHOLDERS - {"sc", "cc", "kc", ""}
+        covered = [report for report in same if terms & {_c(v) for v in report.studied}]
+        if covered:
+            read.cite_report(covered[0])
+            continue
+        if report_gap or uncertain or any(not r.studied for r in same):
+            study_gaps.append(f"第{row}行的Kappa报告范围、件号或所判特性未能核实")
+            continue
         if not covered:
             if not kappas:
                 why = "同批次没有Kappa研究"
@@ -419,12 +434,14 @@ def clause_3(read: MsaFacts) -> Verdict:
             else:
                 why = f"零件号为{part}的Kappa研究（{'、'.join(r.label for r in same[:3])}）没有载明该特性"
             missing.append(f"PGQP1第{row}行“{name}”（{special}）使用{gauge}，{why}")
-    tail = ("；另有" + "；".join(mixed[:2]) + "写法无法判定是否属计数型，移交工程裁定") if mixed else ""
+    if mixed:
+        study_gaps.append("PGQP1" + "；".join(mixed[:2]) + "写法无法判定是否属计数型，移交工程裁定")
+    tail = "；另有待复核：" + "；".join(study_gaps) if study_gaps else ""
     if missing:
         read.need("Kappa报告", part=part)
         return ng("；".join(missing[:4]) + ("等" if len(missing) > 4 else "") + "。" + tail, None)
-    if mixed:
-        return unable("PGQP1" + "；".join(mixed[:3]) + "写法无法判定是否属计数型，移交工程裁定，需人工复核。", None)
+    if study_gaps:
+        return unable("；".join(study_gaps) + "。", None)
     return ok(f"PGQP1重要特性中{len(counting)}个计数型量具项目均有同零件号{part}、载明所判特性的Kappa研究。", None)
 
 
@@ -460,6 +477,8 @@ def clause_4(read: MsaFacts) -> Verdict:
                 raise
             requirements.append(unable(prefix + stop.message, None))
             continue
+        if gap := read.facts.coverage_gap(plan):
+            requirements.append(unable(prefix + gap, None))
         if not row_count or not named:
             reason = "控制计划中未读到评价测量技术行，尚不能确认出货检验/GP12工序是否有人为检测" if not row_count else "控制计划缺工序名称列，属文件结构问题，不能当作没有出货检验工序"
             requirements.append(unable(prefix + reason, None))
@@ -479,7 +498,9 @@ def clause_4(read: MsaFacts) -> Verdict:
         if part is None:
             requirements.append(unable(prefix + "控制计划未能读出唯一的零件号，尚不能确认同零件号的Kappa文件", None))
             continue
-        kappas = matching_rows(read.all_reports(ctx), ("Kappa", lambda report: (report.kind,)), (part, lambda report: (p.upper() for p in report.parts)))
+        all_kappas = [r for r in read.all_reports(ctx) if r.kind == "Kappa"]
+        kappas = [r for r in all_kappas if r.subject_codes == {part}]
+        unresolved_part = any(not r.subject_codes or (len(r.subject_codes) > 1 and part in r.subject_codes) for r in all_kappas)
         missing_rows: dict[tuple[str, str, str], set[int]] = defaultdict(set)
         uncertain_rows: dict[tuple[str, str, str], set[int]] = defaultdict(set)
         traced = []
@@ -495,7 +516,7 @@ def clause_4(read: MsaFacts) -> Verdict:
                 if exact is None:
                     traced.append((row, method, witness.label))
             else:
-                gaps = uncertain_rows if len(entry.owners) > 1 else missing_rows
+                gaps = uncertain_rows if len(entry.owners) > 1 or unresolved_part else missing_rows
                 gaps[(entry.sheet, operation, method)].add(row)
         success = "控制计划出货检验/GP12的人为检测均有同零件号的Kappa文件覆盖"
         if traced:
@@ -506,7 +527,7 @@ def clause_4(read: MsaFacts) -> Verdict:
             read.need("Kappa报告", part=part)
             findings.append(ng(f"{_located_rows(missing_rows)}：同批次没有零件号为{part}、量具名称相同或为综合检具、或能对应到该工序检验人员的Kappa独立文件", None))
         if uncertain_rows:
-            findings.append(unable(f"{_located_rows(uncertain_rows)}：位于两个工序名称之间且原件没有分隔线，尚不能确定是否属于所列工序", None))
+            findings.append(unable(f"{_located_rows(uncertain_rows)}：尚不能确定工序归属或候选Kappa研究的件号", None))
         checked = rule_all(*findings) if findings else ok(success, None)
         requirements.append(replace(checked, reason=prefix + checked.reason))
     return rule_all(*requirements)
@@ -560,14 +581,14 @@ def clause_6(read: MsaFacts) -> Verdict:
     ctx = read.scope
     plans = read.batch_files(_PGQP1)
     plan, main, _scanned = read.suite_plan(ctx)
+    plan_gap = ""
     if plans:
         if len(plans) > 1:
             return unable("同批次有多份采购件质量计划，尚不能确定按哪一份核对，需人工复核。", None)
-        if scanned_pages(str(plans[0].file_url)):
-            return unable("采购件质量计划含扫描页，未能确认所需特殊特性范围。", None)
         rows, parts, sheets = read.pgqp1_rows(ctx, plans[0], exact_part=True)
+        plan_gap = read.facts.coverage_gap(plans[0])
         if not sheets:
-            return ng("同批次《采购件质量计划》中没有PGQP1表，无法取得特殊特性。", None)
+            return unable(f"尚不能确认是否包含PGQP1表：{plan_gap}", None) if plan_gap else ng("同批次《采购件质量计划》中没有PGQP1表，无法取得特殊特性。", None)
         if len(parts) != 1:
             return unable(f"采购件质量计划PGQP1的零件号未能唯一读取（读到：{'、'.join(sorted(parts)) or '无'}），尚不能按零件号匹配报告，需人工复核。", None)
         part = next(iter(parts))
@@ -588,9 +609,9 @@ def clause_6(read: MsaFacts) -> Verdict:
         if not found:
             return unable(f"同批次未提交PGQP1，回退特殊特性清单《{name}》没有读到特性行，不能按空范围通过，需人工复核。", None)
         source = f"特殊特性清单《{name}》"
-        planned = {row.values["零件号"].strip() for row in plan if row.values.get("零件号") and _c(row.values["零件号"]) not in _PLACEHOLDERS | _DECLARED_NA}
+        planned = {row.part_number for row in plan if row.part_number}
         local_plan, _tables = read.plans(ctx, read.target)
-        local_parts = {row.values["零件号"].strip() for row in local_plan if row.values.get("零件号") and _c(row.values["零件号"]) not in _PLACEHOLDERS | _DECLARED_NA}
+        local_parts = {row.part_number for row in local_plan if row.part_number}
         if len(local_parts) > 1:
             return unable(f"本文件计划有多个零件号，不能唯一确定{source}的适用范围。", None)
         candidates = local_parts or planned
@@ -628,7 +649,8 @@ def clause_6(read: MsaFacts) -> Verdict:
 
     everything = read.all_reports(ctx)
     scanned = any(scanned_pages(str(i.file_url)) for i in read.suite())
-    defects, unresolved = [], []
+    defects = []
+    unresolved = [f"PGQP1的特殊特性范围尚未核实：{plan_gap.rstrip('。')}"] if plan_gap else []
     gauges: dict[str, list[str]] = {}
     keys = [(part, gauge_family(gauge) or _c(gauge)) for _where, _name, _requirement, gauge in items]
     names = Counter((key, _c(item[1])) for key, item in zip(keys, items))
@@ -650,7 +672,7 @@ def clause_6(read: MsaFacts) -> Verdict:
         # Unknown identity is not a mismatch. A number found only in body text cannot identify a study.
         same = [r for r in named if r.subject_codes == {part}]
         unbound = [r for r in named if not r.subject_codes or (len(r.subject_codes) > 1 and part in r.subject_codes)]
-        if kind == "unknown":
+        if kind == "unknown" and not any(term in _c(gauge) for term in ("全自动", "自动在线", "内置传感器")):
             unresolved.append(f"{desc}“{gauge}”的系统级评价记录尚不能识别，不能以未读到GR&R报告代替")
             continue
         kinds = ("Kappa", "Attr", "GRR") if kind == "counting" else ("GRR",)
@@ -701,7 +723,7 @@ def clause_6(read: MsaFacts) -> Verdict:
     elsewhere = sorted({original_name(landing) for _text_, landing in defects if not read.mine(landing)})
     tail = f"；另有套件级缺陷落在《{'》《'.join(elsewhere)}》，不在本文件重复计入" if elsewhere else ""
     if own:
-        return ng("；".join(own[:5]) + ("等" if len(own) > 5 else "") + tail + "。", None)
+        return ng("；".join(own[:5]) + ("等" if len(own) > 5 else "") + tail + "。" + ("；另有待复核：" + "；".join(unresolved[:4]) if unresolved else ""), None)
     if unresolved:
         return unable("；".join(unresolved[:4]) + "，需人工复核。", None)
     if defects:

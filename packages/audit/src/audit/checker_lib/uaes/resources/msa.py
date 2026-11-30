@@ -17,6 +17,14 @@ PLAN_COLUMNS = {
 }
 
 
+# Unlike plan scope (which may be a model or project name), an identity match requires a part-number field.
+PART_NUMBER_FIELDS = ("零件号", "零件代号", "零件编号", "零件号码", "Part No.", "Part No", "Part No/零件号", "Part Number", "Product number")
+MEASUREMENT_FIELDS = {
+    "parameter": ("测量参数", "Measure parameter", "Measuring parameter", "特性", "特 性", "Denote Requirement", "标注要求"),
+    "limit": ("参数规格", "Parameter specification"),
+    "unit": ("测量单位", "测量参数单位", "measurement unit", "unit of measurement"),
+}
+
 # Measurement system analysis: the plan, GR&R analysis reports and Kappa (attribute) studies.
 DOCUMENT = (
     (

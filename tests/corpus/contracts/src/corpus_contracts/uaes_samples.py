@@ -241,7 +241,7 @@ def run_batch(batch: Batch, suites: dict[str, Any] | None = None) -> list[dict[s
             where: dict[str, Any] = {"kind": "finding", "batch": batch.label, "source": str(sources[identity].relative_to(REPO_ROOT)), "clause": clause}
             status, reason = finding.get("status"), str(finding.get("suggestions") or "")
             # As an audit shows it: a PASS that ran no check is a technical error there.
-            if unproven := unproven_pass(status, finding.get("checks_performed"), finding.get("empty_scope_basis"), reason):
+            if unproven := unproven_pass(status, finding.get("checks_performed"), finding.get("empty_scope_basis"), reason, assertions=finding.get("assertions_performed")):
                 status, reason = "ERR", unproven
             report.append({**where, "status": status, "severity": severity.get((identity, clause)), "reason": reason})
     return report

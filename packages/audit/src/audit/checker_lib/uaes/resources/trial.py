@@ -11,3 +11,5 @@ SUPPLIER_HEADINGS = ("供应商", "供应商侧", "供应商签字", "供应商�
 PART_LABELS = ("试装零件号", "零件号", "零件编号", "件号", "PartNo", "PartNumber")
 COUNTERPART_KINDS = ("零件提交保证书", "PSW")
 COUNTERPART_LABELS = ("客户零件号", "CustPartNumber", "Cust.PartNumber", "Customer Part Number")
+BASELINE_KINDS = ("送审件号基准", "关联件号基准")
+BASELINE_LABELS = ("送审件号", "送审零件号", "本次提交的零件号", "本次提交件号", "件号基准", *PART_LABELS)
