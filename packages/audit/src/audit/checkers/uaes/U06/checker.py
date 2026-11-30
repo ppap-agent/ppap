@@ -173,7 +173,7 @@ def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tup
                 for sheet in read.sheets():
                     if compact(sheet.title) != "pgqp1":
                         continue
-                    for name, key, cell in target_table_rows(sheet, SUMMARY_SECTION, ("tCpk", "tPpk")):
+                    for name, key, cell in target_table_rows(read, sheet, SUMMARY_SECTION, ("tCpk", "tPpk")):
                         other = read.identity(sheet, PART_LABELS)
                         if not part or not other:
                             gaps.append(f"{name_of_source}列有能力目标，但零件号未能唯一核实")
@@ -245,7 +245,12 @@ def row_targets_or_plan(read: ReportTableReads):
                     target = overrides[(name, target_key)]
                 else:
                     stated = raw.get(target_key)
-                    target = default if compact(stated) in _EMPTY else metric(stated, target=True)
+                    column = cols.get(target_key)
+                    if column is not None and (compact(stated) not in _EMPTY or (stated is None and read.uncomputed(sheet, r, column))):
+                        read.cite(sheet, r, column)
+                        target = metric(stated, target=True)
+                    else:
+                        target = default
                 actual = metric(raw.get(key))
                 if target is None or actual is None:
                     unresolved.append(key)

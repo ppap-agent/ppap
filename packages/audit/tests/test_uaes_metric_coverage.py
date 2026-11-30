@@ -503,3 +503,26 @@ def test_unread_customer_targets_are_not_absent_targets(tmp_path, monkeypatch, c
     assert result.status == expected, result.suggestions
     if not complete:
         assert "目标未核全" in result.suggestions
+
+
+@pytest.mark.parametrize("plan", [False, True])
+@pytest.mark.parametrize(
+    ("target", "reaction", "expected"),
+    [
+        (None, None, "PASS"),
+        (1.90, None, "NG"),
+        ("=1.9", None, "UNABLE"),
+        ("=1.9", "隔离复验", "PASS"),
+    ],
+)
+def test_authored_uncomputed_capability_target_is_not_blank(tmp_path, plan, target, reaction, expected):
+    header = [["零件号", "Valve-X"], ["特性名称", "目标CPK", "结果CPK", "目标PPK", "结果PPK", "备注"]]
+    report_path = source(tmp_path / "report.xlsx", {"汇总": [*header, ["阀芯外径", 1.40 if plan else target, 1.50, None, 1.80, reaction]]})
+    if plan:
+        plan_path = source(tmp_path / "plan.xlsx", {"PGQP1": [*header, ["阀芯外径", target, None, None, None, None]]})
+        outcome = row_targets_or_plan(report_path, audit_batch(E12=plan_path))
+    else:
+        outcome = row_targets_or_plan(report_path)
+    assert outcome.status == expected, outcome.suggestions
+    if target is not None:
+        assert any(json.loads(item.locator).get("sheet") == ("PGQP1" if plan else "汇总") and json.loads(item.locator).get("cell") == "B3" for item in outcome.evidence.sources)

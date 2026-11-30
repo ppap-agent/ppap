@@ -587,8 +587,8 @@ def counted_fields(ctx):
         yield sheet, plans
 
 
-def target_table_rows(sheet, section, metrics):
-    """Yield named rows with a nonempty recorded index target, preserving its cell."""
+def target_table_rows(read: TableRead, sheet, section, metrics):
+    """Yield authored index targets, including formulas whose values were not cached."""
     for key in metrics:
         table = declared_header(sheet, section, "name", key)
         if table:
@@ -596,7 +596,7 @@ def target_table_rows(sheet, section, metrics):
             for r in range(start + 1, sheet.ws.max_row + 1):
                 name = compact(sheet.ws.cell(r, cols["name"]).value)
                 cell = sheet.ws.cell(r, cols[key])
-                if name and compact(cell.value) not in _EMPTY:
+                if name and (compact(cell.value) not in _EMPTY or (cell.value is None and read.uncomputed(sheet, r, cell.column))):
                     yield name, key, cell
 
 
