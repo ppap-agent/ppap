@@ -1,5 +1,6 @@
 """Render an already accepted, frozen per-file machine result as a PDF: a cover and ten chapters."""
 
+import json
 import re
 from datetime import datetime
 from html import escape
@@ -35,6 +36,7 @@ DETAIL_NOWRAP = (0, 2, 3, 4)
 EMPTY_PHRASES = re.compile(r"[，,；;]?\s*(?:请核实|请确认|建议完善|需补充相关内容|同上|见前文)[^。；;]*[。；;]?")
 # Precheck warning codes -> the remediation action they call for (改值 / 增补 / 删除 / 重做映射).
 WARNING_ACTION = {"W01": "增补", "W02": "增补", "W03": "改值", "W04": "改值", "W05": "增补", "W06": "改值"}
+_W01_MISSING = re.compile(r"缺少(同零件的《([^》]+)》(?:（零件号\s+([^）]+)）)?)[，。]")
 
 
 def _text(value) -> str:
@@ -90,23 +92,28 @@ def _supplies(check: dict) -> list[dict]:
     return supplies
 
 
-def _supply_identity(need: dict) -> tuple[str, ...] | None:
-    """Within one frozen round, merge only obligations with an established identity."""
-    if not (part := need.get("part_number")):
-        return None
+def _supply_identity(source: dict, check: dict, need: dict) -> tuple[str, ...] | None:
+    """Identity for this frozen report; weak legacy scope is never a part number."""
+    part = need.get("part_number")
     if need["kind"] == "missing":
-        return ("missing", need["document"], part)
-    if wrong := need.get("found_file_version_id"):
+        if part:
+            return ("missing", need["document"], part)
+        if not _semantic(check).get("supply_needs"):
+            for evidence in check["evidence"]:
+                if locator := evidence.get("locator"):
+                    return ("legacy_missing", need["document"], evidence["file_version_id"], json.dumps(locator, sort_keys=True))
+            return ("legacy_missing", need["document"], source["audit"]["file_version_id"], "")
+    elif part and (wrong := need.get("found_file_version_id")):
         return ("source_mismatch", need["document"], part, wrong, need.get("found_part_number") or "")
     return None
 
 
-def _report_supplies(audit: dict) -> list[dict]:
+def _report_supplies(source: dict) -> list[dict]:
     needs: list[dict] = []
     identified = set()
-    for _number, check in _failed(audit):
+    for _number, check in _failed(source["audit"]):
         for need in _supplies(check):
-            key = _supply_identity(need)
+            key = _supply_identity(source, check, need)
             if key is None or key not in identified:
                 needs.append(need)
                 if key is not None:
@@ -278,7 +285,7 @@ def _overview(source: dict) -> list:
             blocks.append(f"<p class='meta'>C 类含本文件的预检警告 {len(_warnings(source))} 项。</p>")
         if None in levels:
             blocks.append("<p class='meta'>未定级的不符合项按「不通过」计入总评。</p>")
-    supplies = _report_supplies(audit)
+    supplies = _report_supplies(source)
     blocks.append(f"<p>需补交或换交的关联文件：{len(supplies)} 份。</p>" if supplies else "<p>本次没有需补交或换交的关联文件。</p>")
     return blocks
 
@@ -323,7 +330,7 @@ def _register(source: dict) -> list:
         Table("表 6-1 待审核与不适用项", ("序号", "审核项", "状态", "说明", "位置"), rows, empty="本次没有待审核或不适用的审核项。", nowrap=(0, 2)),
         "<p class='meta'>「待审核」项未计为 PASS，不计入 A / B / C 与问题总数，须对照原件人工审核。</p>",
     ]
-    supplies = _report_supplies(audit)
+    supplies = _report_supplies(source)
     lines = [f"<p>{text(_supply_line(source, supply))}</p>" for supply in supplies] or ["<p>本次没有需补交或换交的关联文件。</p>"]
     blocks.append("<h3>需补交文件清单</h3>" + "".join(lines))
     return blocks
@@ -350,7 +357,7 @@ def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...] | 
             action = f"{match}《{document}》，删除{wrong}"
         # When the obligation is not uniquely bound, it must not collapse
         # with an identically worded request from another check or position.
-        identity = _supply_identity(supply) or ("unbound_supply", check["rule_item"]["id"], str(index))
+        identity = _supply_identity(source, check, supply) or ("unbound_supply", check["rule_item"]["id"], str(index))
         actions.append((action, identity))
     if actions:
         return actions
@@ -366,7 +373,7 @@ def _warning_action(warning: dict) -> str:
     if warning.get("scope") == "file":
         if code == "W02" and (found := re.search(r"未识别到(.+?)。", problem)):
             return f"增补：在《{filename}》表头填写{found.group(1)}"
-        if code == "W01" and (found := re.search(r"缺少(同零件的《.+?》(?:（零件号 .+?）)?)", problem)):
+        if code == "W01" and (found := _W01_MISSING.match(problem)):
             return f"增补{found.group(1)}"
         if code == "W05":
             return f"增补《{filename}》的可读原件（可编辑的 Excel / Word 或文字版 PDF）"
@@ -396,15 +403,23 @@ def _remediation_items(source: dict) -> list[dict]:
         label = f"第 {number} 项 · 审核项 {rule['id']}（{rule['category']}）"
         for action, identity in _ng_actions(source, check):
             add(_level(check), _first_location(source, check), action, label, label + "已满足", identity)
-    supplied = [item for item in items if item["action"].startswith("增补") and "《" in item["action"]]
     for warning in _warnings(source):
         basis, self_check = f"预检 {warning['code']} {warning['title']}", f"预检 {warning['code']}「{warning['title']}」不再出现"
         action = _warning_action(warning)
-        documents = re.findall(r"《(.+?)》", action) if warning["code"] == "W01" else []
-        if documents and (owner := next((item for item in supplied if all(f"《{name}》" in item["action"] for name in documents)), None)):
-            owner["basis"].append(basis)
-            owner["self_check"].append(self_check)
-            continue
+        if warning["code"] == "W01" and warning.get("scope") == "file":
+            if match := _W01_MISSING.match(warning["problem"]):
+                _wording, document, part = match.groups()
+                key: tuple[str, ...]
+                if part:
+                    key = ("missing", document, part.strip())
+                elif warning["location"] == source["filename"]:
+                    key = ("legacy_missing", document, source["audit"]["file_version_id"], "")
+                else:
+                    key = ()
+                if owner := by_action.get(key):
+                    owner["basis"].append(basis)
+                    owner["self_check"].append(self_check)
+                    continue
         add("C", warning["location"], action, basis, self_check)
     order = (*LEVELS, None)
     return sorted(items, key=lambda item: order.index(item["level"]))

@@ -261,3 +261,19 @@ def test_no_whole_document_part_pattern_fallback(tmp_path):
     p = plan(tmp_path, ("零件号", number), (OP, MEASURE, "产品特性", "规格/描述"), ("出货检验", "量规", "孔径", "12±0.2"))
     pg = purchase(tmp_path, ("图纸编号", number), PG_HEADER, ("孔径", "12±0.2", "量规"))
     assert cp.clause_9(p, batch(E12=pg)).status == "UNABLE"
+
+
+@pytest.mark.parametrize(
+    ("inline", "dedicated", "expected"),
+    [
+        ("10±0.2 mm", "110±0.2 mm", "UNABLE"),
+        ("110±0.2 mm", "10±0.2 mm", "UNABLE"),
+        ("10±0.2 mm", "10000±200 μm", "PASS"),
+    ],
+)
+def test_same_row_competing_specifications_are_not_an_existence_search(tmp_path, inline, dedicated, expected):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "样本容量", "频率"), ("出货检验", "量规", f"孔径（{inline}）", dedicated, "3件", "每小时"))
+    pg = purchase(tmp_path, PART, PG_HEADER, ("孔径", "10±0.2 mm", "量规", "3件 每2小时"))
+    for entry in (cp.clause_9, cp.clause_13):
+        result = entry(p, batch(E12=pg))
+        assert result.status == expected, result.suggestions
