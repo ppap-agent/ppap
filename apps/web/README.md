@@ -21,7 +21,7 @@ DocumentServer 仅绑定本机 8082；生产需使用受信任的 DocumentServer
 
 ## 飞书授权
 
-普通登录请求 `offline_access`；需要创建报告文档时（`/login/feishu?purpose=report`）显式请求报告文档所需的用户授权（清单见 [apps/api/README](../api/README.md#飞书外部事实)），普通登录不请求写权限；缺这些授权的旧登录在报告文档对话框里得到「重新登录飞书」。Cookie 与数据库会话上限 12 小时；会话内的飞书 access token 由 API 刷新，日志不输出凭据。
+登录一次请求应用已开通的全部用户身份权限（`product.feishu.USER_SCOPES`，飞书内 H5 登录用 `hostLogin.ts` 的同一清单）：飞书只授予授权页上请求过的权限，漏一项，之后首次授权的人就都没有它。缺授权（飞书 99991679）的旧登录在报告文档、选飞书文件和上传到个人飞书时得到「重新登录飞书」。Cookie 与数据库会话上限 12 小时；会话内的飞书 access token 由 API 刷新，日志不输出凭据。
 
 云文档插件（`/addon`）运行在飞书文档的内嵌框架里，浏览器不会带上本站 Cookie：它用 `POST /login/feishu/addon` 换取 2 小时的 Bearer 会话（只存在内存里，不能当作 Cookie 使用），页面的脚本、样式和 `runtime-config.json` 都从 `/addon/` 下加载。
 

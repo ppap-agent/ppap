@@ -860,8 +860,9 @@ class AuthStore:
                             "INSERT INTO product.file_version_sources (file_version_id, provider, object_kind, object_ref) VALUES (%s, 'feishu', 'file', %s)",
                             (version.id, token),
                         )
-                except UploadRejected:
-                    save({**progress, "reason": "飞书未接收本次上传。请核对目录权限和剩余空间，再继续原请求。"})
+                except UploadRejected as exc:
+                    reason = "飞书文件权限未授权。请重新登录飞书并同意授权，再继续原请求。" if exc.needs_sign_in else "飞书未接收本次上传。请核对目录权限和剩余空间，再继续原请求。"
+                    save({**progress, "reason": reason})
                 except UploadUnknown:
                     # A published file may exist after finish. Keep the durable
                     # intent for read-back; never repeat that non-idempotent call.

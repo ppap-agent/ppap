@@ -188,17 +188,18 @@ class HttpAuthTests(unittest.TestCase):
         draft = self.client.post("/drafts", json={"request_id": str(uuid.uuid4()), "upload_preparation": preparation}, cookies=alice).json()["id"]
         self.assertEqual(self.client.post(f"/files/{draft}/versions", json=meta, cookies=alice).json(), {"error": "access_denied"})
 
-    def test_report_consent_is_explicit_and_limited_to_the_report_document(self):
+    def test_sign_in_asks_for_every_enabled_user_scope(self):
         from urllib.parse import parse_qs, urlparse
 
-        normal = self.client.get("/login/feishu", follow_redirects=False)
-        self.assertEqual(parse_qs(urlparse(normal.headers["location"]).query).get("scope"), ["offline_access"])
-        report = self.client.get("/login/feishu?purpose=report", follow_redirects=False)
-        query = parse_qs(urlparse(report.headers["location"]).query)
-        # Create and write it, read it back, set it read-only for others and attach the report PDFs (#359).
-        expected = "offline_access docx:document:create docx:document:write_only docx:document:readonly docs:permission.setting:write_only docs:permission.setting:read docs:document.media:upload"
-        self.assertEqual(query.get("scope"), [expected])
-        self.assertEqual(self.client.get("/login/feishu?purpose=arbitrary", follow_redirects=False).status_code, 400)
+        from product.feishu import USER_SCOPES
+
+        scopes = parse_qs(urlparse(self.client.get("/login/feishu", follow_redirects=False).headers["location"]).query)["scope"][0].split(" ")
+        self.assertEqual(scopes, list(USER_SCOPES))
+        # Uploading to the person's Drive, reading and exporting their files, and the report document (#359) all
+        # come from this one sign-in; a person who never saw a scope on the authorization page does not hold it.
+        needed_by_features = ("offline_access", "drive:file:upload", "drive:drive", "docx:document:create", "docs:permission.setting:write_only", "docs:document.media:upload")
+        for needed in (*needed_by_features, "partner_ai:tenant_ai_item:read"):
+            self.assertIn(needed, scopes)
 
     def test_login_disabled_without_feishu_credentials(self):
         with _clean_env(PPAP_BUILD_SHA="a" * 40):

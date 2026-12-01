@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import TypedDict
 
-from product.feishu_drive import OPEN_API
+from product.feishu_drive import MISSING_USER_GRANT, OPEN_API
 from product.files import MAX_UPLOAD_BYTES, original_filename
 
 
@@ -14,7 +14,9 @@ class UploadUnknown(Exception):
 
 
 class UploadRejected(Exception):
-    pass
+    @property
+    def needs_sign_in(self) -> bool:
+        return str(self) == "feishu_upload_rejected:" + str(MISSING_USER_GRANT)
 
 
 class UploadPlan(TypedDict):

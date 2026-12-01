@@ -420,14 +420,12 @@ def create_app(
         return JSONResponse({"error": "ignored"}, status_code=400)
 
     @app.get("/login/feishu", response_model=None)
-    def login_feishu(return_to: str = "", purpose: str = "") -> RedirectResponse | JSONResponse:
-        if purpose not in ("", "report"):
-            return JSONResponse({"error": "invalid_login_purpose"}, status_code=400)
+    def login_feishu(return_to: str = "") -> RedirectResponse | JSONResponse:
         if not settings.feishu_app_id or not settings.feishu_app_secret:
             return JSONResponse({"error": "feishu_disabled"}, status_code=409)
         state = new_token()
         store.save_state(state, safe_return_to(return_to, settings))
-        return RedirectResponse(authorize_url(settings, state, report=purpose == "report"), status_code=302)
+        return RedirectResponse(authorize_url(settings, state), status_code=302)
 
     @app.get("/login/feishu/callback")
     def login_feishu_callback(code: str = "", state: str = "", error: str = "") -> RedirectResponse:
@@ -771,7 +769,9 @@ def create_app(
             return JSONResponse(list_drive_folder(http, session.access_token, folder_token, page_token))
         except ValueError:
             return JSONResponse({"error": "invalid_folder_query"}, status_code=400)
-        except FeishuMetaError:
+        except FeishuMetaError as exc:
+            if str(exc) == "feishu_reauthorize":
+                return JSONResponse({"error": "feishu_user_token_missing"}, status_code=409)
             return JSONResponse({"error": "feishu_folder_failed"}, status_code=502)
 
     @app.get("/integrations/feishu/root-folder", response_model=wc.DriveFile)
@@ -783,7 +783,11 @@ def create_app(
             return JSONResponse({"error": "feishu_user_token_missing"}, status_code=409)
         try:
             return PersonalDriveClient(http, session.access_token).root_folder()
-        except (UploadUnknown, UploadRejected):
+        except UploadRejected as exc:
+            if exc.needs_sign_in:
+                return JSONResponse({"error": "feishu_user_token_missing"}, status_code=409)
+            return JSONResponse({"error": "feishu_folder_failed"}, status_code=502)
+        except UploadUnknown:
             return JSONResponse({"error": "feishu_folder_failed"}, status_code=502)
 
     @app.post("/file-uploads/{request_id}/feishu", response_model=wc.AuditUploadItem)

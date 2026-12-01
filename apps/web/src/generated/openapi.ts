@@ -9154,7 +9154,6 @@ export interface operations {
     login_feishu_login_feishu_get: {
         parameters: {
             query?: {
-                purpose?: string;
                 return_to?: string;
             };
             header?: never;

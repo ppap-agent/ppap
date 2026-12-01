@@ -36,6 +36,10 @@ class FeishuMetaError(Exception):
     pass
 
 
+# Feishu: the person never granted the scope this call needs. Signing in again asks for every scope (feishu.USER_SCOPES).
+MISSING_USER_GRANT = 99991679
+
+
 class FeishuExportError(Exception):
     pass
 
@@ -232,6 +236,8 @@ def list_drive_folder(http, access_token: str, folder_token: str = "", page_toke
     try:
         response = http.get(OPEN_API + "/drive/v1/files", params=params, headers=_auth_headers(access_token), timeout=20)
         body = _response_json(response)
+        if body.get("code") == MISSING_USER_GRANT:
+            raise FeishuMetaError("feishu_reauthorize")
         if response.status_code != 200 or body.get("code") != 0:
             raise FeishuMetaError("feishu_folder_failed")
         data = body.get("data") or {}

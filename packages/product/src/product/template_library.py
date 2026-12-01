@@ -242,8 +242,12 @@ def save_to_drive(root: Path, customer: Customer, templates: list[Template], fol
             plan = drive.prepare(template.filename, len(body), folder_token)
             for seq in range(plan["block_num"]):
                 drive.part(plan, seq, body[seq * plan["block_size"] : (seq + 1) * plan["block_size"]])
-        except (UploadRejected, UploadUnknown, ValueError):
+        except UploadRejected as exc:
             # Nothing is published before finish.
+            unauthorized = "飞书文件权限未授权，目录中没有新增文件。请重新登录飞书并同意授权后重试。"
+            report(template, "failed", unauthorized if exc.needs_sign_in else "飞书未接收此文件，目录中没有新增文件。请核对目录权限和剩余空间后重试。")
+            continue
+        except (UploadUnknown, ValueError):
             report(template, "failed", "飞书未接收此文件，目录中没有新增文件。请核对目录权限和剩余空间后重试。")
             continue
         try:

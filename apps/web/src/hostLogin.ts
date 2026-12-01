@@ -1,15 +1,31 @@
 const HOST_TIMEOUT_MS = 31000
+// The user-identity scopes the app has enabled (same list as product.feishu.USER_SCOPES), plus the two this host
+// login asked for before. Feishu grants a person only what was asked for on an authorization.
 const OAUTH_SCOPE = [
   'offline_access',
   'auth:user.id:read',
   'tenant:tenant:readonly',
-  'docs:doc',
-  'drive:drive',
-  'docx:document:readonly',
-  'docx:document:write_only',
   'partner_ai:credential:write',
   'partner_ai:tenant_ai_item:read',
   'partner_ai:usage_record:write',
+  'drive:drive',
+  'drive:drive.metadata:readonly',
+  'drive:drive.search:readonly',
+  'drive:file',
+  'drive:file:readonly',
+  'drive:file:upload',
+  'drive:file:download',
+  'docs:doc',
+  'docs:document.comment:write_only',
+  'docs:document.media:upload',
+  'docs:permission.member:auth',
+  'docs:permission.setting:read',
+  'docs:permission.setting:write_only',
+  'docx:document',
+  'docx:document:create',
+  'docx:document:readonly',
+  'docx:document:write_only',
+  'docx:document.block:convert',
 ]
 
 type HostWindow = Window & {

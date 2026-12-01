@@ -88,25 +88,42 @@ def callback_url(settings: Settings) -> str:
     return settings.public_api_url.rstrip("/") + "/login/feishu/callback"
 
 
-# A report document in the person's own Feishu space (#348, #359): create and write it, read its blocks back, set it
-# read-only for others (and read that back) and attach the round's report PDFs.
-REPORT_SCOPES = (
-    "docx:document:create",
-    "docx:document:write_only",
-    "docx:document:readonly",
-    "docs:permission.setting:write_only",
-    "docs:permission.setting:read",
+# Every user-identity scope the app has enabled, requested at each sign-in. Feishu grants a person only what an
+# authorization page asked them for, so a scope left out here is missing for everyone who first signed in after it was
+# left out (2026-12-01: new tenants could not upload to their own Drive). Keep in step with the app's enabled list.
+USER_SCOPES = (
+    "offline_access",
+    "tenant:tenant:readonly",
+    "partner_ai:credential:write",
+    "partner_ai:tenant_ai_item:read",
+    "drive:drive",
+    "drive:drive.metadata:readonly",
+    "drive:drive.search:readonly",
+    "drive:file",
+    "drive:file:readonly",
+    "drive:file:upload",
+    "drive:file:download",
+    "docs:doc",
+    "docs:document.comment:write_only",
     "docs:document.media:upload",
+    "docs:permission.member:auth",
+    "docs:permission.setting:read",
+    "docs:permission.setting:write_only",
+    "docx:document",
+    "docx:document:create",
+    "docx:document:readonly",
+    "docx:document:write_only",
+    "docx:document.block:convert",
 )
 
 
-def authorize_url(settings: Settings, state: str, *, report: bool = False) -> str:
+def authorize_url(settings: Settings, state: str) -> str:
     params = {
         "client_id": settings.feishu_app_id,
         "response_type": "code",
         "redirect_uri": callback_url(settings),
         "state": state,
-        "scope": " ".join(("offline_access", *(REPORT_SCOPES if report else ()))),
+        "scope": " ".join(USER_SCOPES),
     }
     return AUTHORIZE_URL + "?" + urlencode(params)
 

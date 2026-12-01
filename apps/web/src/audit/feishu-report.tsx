@@ -21,8 +21,8 @@ const readOnlyText: Record<components['schemas']['ReportReadOnly']['state'], str
 }
 const attachmentText: Record<components['schemas']['ReportAttachment']['state'], string> = {attached: '已附上', working: '正在附上', failed: '未能附上', unknown: '未能确认是否已附上'}
 
-/** Signing in again for the report asks for what its steps need (#359); the person comes back to this page. */
-const SignInForReport = () => <Button asChild size="sm" variant="outline"><a href={`${apiUrl}/login/feishu?${new URLSearchParams({purpose: 'report', return_to: location.href})}`}>重新登录飞书</a></Button>
+/** Signing in again asks for every scope the report's steps need (#359); the person comes back to this page. */
+const SignInForReport = () => <Button asChild size="sm" variant="outline"><a href={`${apiUrl}/login/feishu?${new URLSearchParams({return_to: location.href})}`}>重新登录飞书</a></Button>
 
 function Delivery({report, busy, onRetry}: {report: Export; busy: boolean; onRetry: (step: Step) => void}) {
   const retry = report.retry ?? []

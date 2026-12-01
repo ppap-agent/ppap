@@ -172,3 +172,21 @@ def test_overlapping_handlers_finish_once_and_receipts_remain_private(auth_store
         assert client.get(f"/file-uploads/{request_id}").status_code == 403
         assert client.post(path).status_code == 409  # No user token; no provider call.
         assert len(finishes) == 1
+
+
+def test_a_scope_the_person_never_granted_asks_them_to_sign_in_again(auth_store_factory):
+    # A person who first signed in while sign-in asked for too little holds no Drive scope (Feishu 99991679):
+    # choosing a folder or a Feishu file says "sign in again", not a generic failure.
+    store = auth_store_factory(Settings(feishu_app_id="personal-drive-test"), reset=False, role="api")
+    principal = store.upsert_feishu_identity("personal-drive-" + uuid.uuid4().hex, "owner")
+    now = datetime.now(timezone.utc)
+    tokens = UserTokens("test-user-access", "test-refresh", now + timedelta(hours=1), now + timedelta(days=1))
+
+    def provider(request):
+        return httpx.Response(400, json={"code": 99991679, "msg": "Unauthorized"})
+
+    with httpx.Client(transport=httpx.MockTransport(provider)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        client.cookies.set(SESSION_COOKIE, store.create_session(principal, tokens))
+        for path in ("/integrations/feishu/root-folder", "/integrations/feishu/files"):
+            response = client.get(path)
+            assert (response.status_code, response.json()) == (409, {"error": "feishu_user_token_missing"})
