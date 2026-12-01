@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
+from audit.checker_lib.uaes.identity import labelled_number, parts_in
 from audit.checker_lib.uaes.msa import (
     _ANALYSIS,
     _ATTRIBUTE,
@@ -39,7 +40,6 @@ from audit.checker_lib.uaes.msa import (
     verdict,
 )
 from audit.checker_lib.uaes.resources import control_plan
-from audit.checker_lib.uaes.special_characteristics import labelled_number, parts_in
 from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.engine.rule_engine import GuardStop
 from audit.tools.batch import original_name

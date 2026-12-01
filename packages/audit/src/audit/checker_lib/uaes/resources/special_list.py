@@ -42,4 +42,4 @@ PDF_SPECS = (STITCHED, PER_PAGE)
 
 # Header labels of a list that states its part once ("产品名称\nPart Name", "产品件号\nPart No.").
 PART_NAME = ("产品名称\nPart Name", "物料名称", "零件名称")
-PART_NUMBER = ("产品件号\nPart No.", "物料编号", "零件号", "零件编号")
+PART_NUMBER = ("产品件号\nPart No.", "物料编号", "零件号", "件号", "零件编号")

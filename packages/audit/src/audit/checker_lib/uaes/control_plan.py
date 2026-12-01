@@ -21,6 +21,7 @@ from documents.original import Original
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.identity import parts_in
 from audit.checker_lib.uaes.resources import combine, drawing_for_materials, flowchart_counterpart, pfmea_counterpart, pgqp1, pgqp1_counterpart
 from audit.checker_lib.uaes.resources import control_plan as resources
 from audit.checker_lib.uaes.scoped_text import read_facts
@@ -606,7 +607,11 @@ _DRAWING_FIELDS = {
 }
 
 
-_LABEL_KEYS = frozenset(_fold(alias) for _, aliases in resources.INDEPENDENT_HEADER_FIELDS for alias in aliases) | frozenset(_fold(alias) for aliases in _DRAWING_FIELDS.values() for alias in aliases)
+_LABEL_KEYS = (
+    frozenset(_fold(alias) for _, aliases in resources.INDEPENDENT_HEADER_FIELDS for alias in aliases)
+    | frozenset(_fold(alias) for aliases in _DRAWING_FIELDS.values() for alias in aliases)
+    | frozenset(_fold(alias) for alias in resources.OTHER_HEADER_LABELS)
+)
 
 
 _TITLE_SCHEMA = {
@@ -641,7 +646,8 @@ def _label(value, aliases):
     if key not in options:
         # A bilingual form prints the translation next to the exact Chinese label.
         zh = _cjk(left)
-        if not zh or zh not in options or not any(char.isascii() and char.isalpha() for char in left):
+        # The Chinese label itself may contain punctuation ("产品名称/描述(Part name/description)").
+        if not zh or zh not in {_cjk(option) for option in options} or not any(char.isascii() and char.isalpha() for char in left):
             return False, ""
     return True, right[0].strip() if right else ""
 
@@ -788,7 +794,15 @@ class PlanFacts(TableRead):
     def part_number(self, ctx: RuleContext) -> str:
         """The single value of the document's explicit part-number header, not a drawing/name field."""
         aliases = dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"]
-        parts = _parts(value for sheet in self.plan_sheets(ctx) for value, _ in self._fields(sheet, aliases, stop=self.section(sheet, "控制计划区").resolved.header_row - 1))
+        sheets = [(sheet, self.section(sheet, "控制计划区").resolved.header_row - 1) for sheet in self.plan_sheets(ctx)]
+        parts = _parts(value for sheet, stop in sheets for value, _ in self._fields(sheet, aliases, stop=stop))
+        if not parts:
+            # Without a part-number field, a named name field may write the part beside the name; cite where it was read.
+            named = [(value, place) for sheet, stop in sheets for value, place in self._fields(sheet, resources.NAME_FIELDS_WITH_PART, stop=stop)]
+            parts = {atom for value, _ in named for atom in parts_in(value)}
+            if len(parts) == 1:
+                for _value, place in named:
+                    self.facts.named(place)
         if len(parts) != 1:
             written = "、".join(sorted(parts)) or "无"
             raise unable(f"控制计划表头未能读出唯一的零件号（读到：{written}），尚不能按同零件号配对同批次文件，需人工复核。")

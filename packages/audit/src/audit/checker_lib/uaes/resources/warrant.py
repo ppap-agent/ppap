@@ -285,7 +285,7 @@ RESULT_WORDS = {
     "statistical": ("统计", "statistical"),
 }
 
-CP_PART_NUMBER = ("零件号", "零件编号", "partnumber", "partno")
+CP_PART_NUMBER = ("零件号", "件号", "零件编号", "partnumber", "partno")
 
 
 CP_PART_NAME = ("零件名称", "产品名称", "partname")

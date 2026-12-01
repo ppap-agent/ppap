@@ -18,7 +18,11 @@ PLAN_COLUMNS = {
 
 
 # Unlike plan scope (which may be a model or project name), an identity match requires a part-number field.
-PART_NUMBER_FIELDS = ("零件号", "零件代号", "零件编号", "零件号码", "Part No.", "Part No", "Part No/零件号", "Part Number", "Product number")
+PART_NUMBER_FIELDS = ("零件号", "件号", "零件代号", "零件编号", "零件号码", "Part No.", "Part No", "Part No/零件号", "Part Number", "Product number")
+# 零件名称 is an alias of 零件号 (product owner, 2026-12-01): a report without a part-number field of its own
+# names its part in the part-name field ("零件名称：F01RD0YA40"); only the ID atom written there counts, never a
+# name such as "节气门". A report with both uses its part-number field.
+PART_NAME_AS_NUMBER_FIELDS = ("零件名称", "Part Name")
 MEASUREMENT_FIELDS = {
     "parameter": ("测量参数", "Measure parameter", "Measuring parameter", "特性", "特 性", "Denote Requirement", "标注要求"),
     "limit": ("参数规格", "Parameter specification"),
@@ -94,4 +98,4 @@ PDF_SPECS = (
 # Report header labels, as written beside their values.
 GAUGE_NAME = ("量具名称", "Measure name", "gauge name 量具名称", "Applicable Gage", "Gage Name")
 GAUGE_NUMBER = ("量具编号", "Measure no", "量具编号 gauge No.", "Gage Number", "Gage No")
-PART_NUMBER = ("零件号", "Part Number零件号", "Product number", "零件代号")
+PART_NUMBER = ("零件号", "件号", "Part Number零件号", "Product number", "零件代号")
