@@ -483,3 +483,39 @@ def test_suite_clause_takes_the_part_number_the_suite_writes_for_a_file_without_
     listing = source(tmp_path, "list", [("特殊特性清单", rows)])
     outcome = clause_6(target, group(("测量系统分析评价", [target, grr]), ("过程特殊特性清单", [listing])))
     assert outcome.status == status, outcome.suggestions
+
+
+def test_a_counting_gauge_without_any_kappa_study_naming_it_fails_even_with_an_unknown_plan_part(tmp_path):
+    """No Kappa study names the plug gauge anywhere in the suite: the missing study is proven whatever the row's part."""
+    plan = [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, None, "5.6-5.8mm", "塞规", "/", "Kappa"]]
+    target = source(tmp_path, "suite", [("计划", plan), ("小样法", [["Part Number零件号:F1-0042"], ["gauge name 量具名称", "塞规5.6-5.8mm"]])])
+    outcome = clause_2(target)
+    assert outcome.status == "NG", outcome.suggestions
+    assert "塞规" in outcome.suggestions
+
+
+@pytest.mark.parametrize(("feature", "status"), [("2#螺栓孔", "PASS"), (None, "NG")])
+def test_a_kappa_study_that_states_no_characteristic_covers_none(tmp_path, feature, status):
+    """MSA:3 requires a Kappa file 「载明覆盖该量具所判特性」; a study stating no characteristic covers no PGQP1 item."""
+    from audit.checkers.uaes.U05.checker import clause_3
+
+    rows = [["Kappa"], ["零件号", "F1-0042"], ["量具名称", "塞规"], ["测量参数", feature], ["结论", "可接受"]]
+    target = source(tmp_path, "study", [("Kappa", rows)])
+    pg = source(tmp_path, "pg", [("PGQP1", [["Part No/零件号:", "F1-0042"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["2#螺栓孔", "SC", "塞规"]])])
+    outcome = clause_3(target, group(("测量系统分析评价", [target]), ("E12", [pg])))
+    assert outcome.status == status, outcome.suggestions
+
+
+@pytest.mark.parametrize(
+    ("headings", "cell", "status"),
+    [
+        (["序号", "产品名称", "测量参数", "量具名称", "量具编号", "分析类型"], "F1-0042", "PASS"),  # the part written in the named column
+        (["序号", "产品名称", "测量参数", "量具名称", "量具编号", "分析类型"], "阀体", "UNABLE"),  # a product name is no part number
+        (["序号", "零件号", "测量参数", "量具名称", "量具编号", "分析类型"], "F1-0042", "PASS"),  # a part-number column as before
+    ],
+)
+def test_plan_product_name_column_supplies_the_part_only_as_a_single_id(tmp_path, headings, cell, status):
+    plan = [headings, [1, cell, "6.5–6.8 mm", "卡尺", "Gauge-X", "GR&R"]]
+    study = [["重复性与再现性"], ["零件号", "F1-0042"], ["量具名称", "卡尺"], ["测量参数(mm)", "6.6"], ["参数规格(mm)", "+0.2/−0.1"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]
+    outcome = clause_2(source(tmp_path, "measurement", [("计划", plan), ("统计", study)]))
+    assert outcome.status == status, outcome.suggestions

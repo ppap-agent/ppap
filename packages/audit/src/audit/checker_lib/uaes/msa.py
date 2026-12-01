@@ -740,6 +740,9 @@ class MsaFacts(TableRead):
                     headings = {c: grid[(header, c)] for r, c in grid if r == header}
                     ids = {compact(label) for label in resources.PART_NUMBER_FIELDS}
                     id_columns = [c for c, label in headings.items() if compact(label).rstrip(":") in ids]
+                    # Without a part-number column, a named name column may write the part; only its single ID atom counts.
+                    names = {compact(label) for label in resources.PLAN_NAME_COLUMNS_WITH_PART}
+                    name_columns = [] if id_columns else [c for c, label in headings.items() if compact(label).rstrip(":") in names]
                     self.cite(ws, header, columns["量具名称"])
                     self.cite(ws, header, columns["特性名称"])
                     table["extra"] = {c: text for c, text in headings.items() if c not in columns.values() and "备注" not in _c(text)}
@@ -755,8 +758,8 @@ class MsaFacts(TableRead):
                         values["_extra"] = "；".join(f"{_text(headings[c])}" for c in table["extra"] if not grid.get((row, c)))
                         place = Place.of(f"“{ws.title}”第{row}行", ws, row, columns.get("量具名称") or columns.get("序号") or 1)
                         fields = {name: Place.of(name, ws, row, col) for name, col in columns.items()}
-                        numbers = {grid.get((row, c), "").strip() for c in id_columns}
-                        for c in id_columns:
+                        numbers = {grid.get((row, c), "").strip() for c in id_columns} | {atom for c in name_columns for atom in parts_in(grid.get((row, c), ""))}
+                        for c in (*id_columns, *(name_columns if numbers else ())):
                             self.cite(ws, header, c)
                             self.cite(ws, row, c)
                         part = next(iter(numbers)) if len(numbers) == 1 else ""

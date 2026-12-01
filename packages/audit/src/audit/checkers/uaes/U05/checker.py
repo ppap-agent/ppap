@@ -309,7 +309,8 @@ def clause_2(read: MsaFacts) -> Verdict:
         label = "以评价者为对象的Kappa研究" if counting else "GR&R报告"
         owner = read.gauge_file(ctx, key, wanted, main)
         defect = ""
-        if not matched and unknown:
+        # Without any study of the required kind naming this gauge, the missing study is proven whatever the row's part or characteristic.
+        if not matched and unknown and (candidates or scanned):
             if read.mine(owner):
                 opens.append(f"计划表{where}“{gauge}”未能核实同一零件号及所判特性“{feature}”的报告")
             continue
@@ -423,7 +424,8 @@ def clause_3(read: MsaFacts) -> Verdict:
         if covered:
             read.cite_report(covered[0])
             continue
-        if report_gap or uncertain or any(not r.studied for r in same):
+        # A Kappa study that states no characteristic does not "载明覆盖该量具所判特性": it covers none.
+        if report_gap or uncertain:
             study_gaps.append(f"第{row}行的Kappa报告范围、件号或所判特性未能核实")
             continue
         if not covered:
@@ -617,7 +619,8 @@ def clause_6(read: MsaFacts) -> Verdict:
         candidates = local_parts or planned
         own_part = next(iter(candidates)) if len(candidates) == 1 else ""
         own_codes = {code for report in read.reports_of(ctx, read.target) for code in report.subject_codes}
-        if own_part and own_codes and own_codes != {own_part}:
+        # A file contradicts the suite plan only when the plan's number is not among those it writes (as for the suite's common number below).
+        if own_part and own_codes and own_part not in own_codes:
             return unable(f"套件计划和本文件报告所写零件号不一致，不能确定{source}的适用范围。", None)
         if not own_part and len(own_codes) == 1:
             own_part = next(iter(own_codes))

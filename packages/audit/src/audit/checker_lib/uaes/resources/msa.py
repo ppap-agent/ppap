@@ -23,6 +23,9 @@ PART_NUMBER_FIELDS = ("零件号", "件号", "零件代号", "零件编号", "�
 # names its part in the part-name field ("零件名称：F01RD0YA40"); only the ID atom written there counts, never a
 # name such as "节气门". A report with both uses its part-number field.
 PART_NAME_AS_NUMBER_FIELDS = ("零件名称", "Part Name")
+# Plan-table columns that may write the part number (产品负责人 2026-12-01). Read only when the plan has no part-number
+# column, and only a single whole ID atom written in the cell counts ("F01RD0YA40", not a product name).
+PLAN_NAME_COLUMNS_WITH_PART = ("产品名称",)
 MEASUREMENT_FIELDS = {
     "parameter": ("测量参数", "Measure parameter", "Measuring parameter", "特性", "特 性", "Denote Requirement", "标注要求"),
     "limit": ("参数规格", "Parameter specification"),
