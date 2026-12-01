@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
+import time
 import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
@@ -13,8 +15,13 @@ from audit.kinds import PpapDocumentType
 from product.customers import COUNTERPART_CONTENTS, COUNTERPARTS
 from product.rules import document_types
 
+logger = logging.getLogger(__name__)
+
 # Both answers are short JSON, but some providers count hidden reasoning in the cap.
 _ANSWER_TOKENS = 4000
+# Every sheet head of a long table takes the model longer than classification.
+_METADATA_TIMEOUT = 240
+_CLASSIFICATION_TIMEOUT = 120
 _METADATA_FIELDS = ("customer", "model", "project", "part", "part_number")
 # The metadata model reads the head of every sheet (its first rows that hold values), not one sheet's empty cells.
 _SHEET_HEAD_ROWS = 40
@@ -99,6 +106,12 @@ def _placeholder(value: str) -> bool:
     return blank(value) or bool(re.search(r"x{4,}", value, re.IGNORECASE))
 
 
+def _log_failure(task: str, exc: Exception, started: float, timeout: float) -> None:
+    """Record why a recognition step failed: the error code and timing only, never the document, prompt or reply."""
+    code = exc.code if isinstance(exc, documents.ai.AIError) else str(exc) if isinstance(exc, ValueError) and str(exc).startswith("invalid_") else type(exc).__name__
+    logger.warning("recognition step %s failed: code=%s seconds=%.1f timeout=%s", task, code, time.monotonic() - started, timeout)
+
+
 def analyze_file(
     filename: str,
     content: bytes,
@@ -158,6 +171,7 @@ def analyze_file(
         notices.append("metadata_uses_excerpt")
     metadata: dict[str, str | None] = dict.fromkeys(_METADATA_FIELDS)
     if text.strip():
+        started = time.monotonic()
         try:
             # The file name is no source of these fields (裁定 R-06, R-13): the model reads the content only.
             parsed = ai(
@@ -165,7 +179,7 @@ def analyze_file(
                 instructions=PromptManager.get_system_prompt("document_analyst"),
                 prompt=_METADATA_PROMPT + metadata_text,
                 max_tokens=_ANSWER_TOKENS,
-                timeout=240,  # every sheet head of a long table takes the model longer than classification
+                timeout=_METADATA_TIMEOUT,
             ).output
             blank_fields = {field for field in parsed.get("blank") or [] if isinstance(field, str) and field in metadata} if isinstance(parsed.get("blank"), list) else set()
             for field in metadata:
@@ -178,7 +192,8 @@ def analyze_file(
                 elif isinstance(value, str):
                     metadata[field] = value.strip()[:500] or None
             notices.extend(f"metadata_blank_{field}" for field in _METADATA_FIELDS if field in blank_fields)
-        except Exception:
+        except Exception as exc:
+            _log_failure("document_metadata_extraction", exc, started, _METADATA_TIMEOUT)
             notices.append("metadata_extraction_failed")
 
     candidates = [rule for rule in rules if rule.get("kind") == "engine"]
@@ -235,6 +250,7 @@ def analyze_file(
             inferred = PpapDocumentType.MSA_REPORT
         elif needs_content:
             inferred = PpapDocumentType.UNKNOWN
+            started = time.monotonic()
             try:
                 classified = ai(
                     "document_classification",
@@ -248,7 +264,7 @@ def analyze_file(
                     )
                     + '\n只返回 JSON：{"document_type": "上面列表中的一项类型名称，无法判断时为 未知"}',
                     max_tokens=_ANSWER_TOKENS,
-                    timeout=120,
+                    timeout=_CLASSIFICATION_TIMEOUT,
                 ).output.get("document_type")
                 if not isinstance(classified, str) or not classified.strip():
                     raise ValueError("invalid_document_classification")
@@ -257,7 +273,8 @@ def analyze_file(
                 inferred = PpapDocumentType.from_string(classified)
                 if not source_type and inferred == PpapDocumentType.UNKNOWN and classified.strip().casefold() not in {"未知", "unknown"}:
                     raise ValueError("invalid_document_classification")
-            except Exception:
+            except Exception as exc:
+                _log_failure("document_classification", exc, started, _CLASSIFICATION_TIMEOUT)
                 notices.append("document_classification_failed")
     matched_id = None
     ambiguous_ids: list[str] = []

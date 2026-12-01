@@ -278,16 +278,35 @@ def test_opaque_filename_can_match_a_rule_after_classifying_the_real_document_te
         ("document_classification", "附件001.xlsx", "document_classification_failed"),
     ],
 )
-def test_external_recognition_failure_is_distinct_from_a_definitive_rule_miss(operation, filename, notice) -> None:
-    result = analyze_file(
-        filename,
-        workbook_bytes(("客户", "甲客户")),
-        [rule("customer-rule", ["甲客户"])],
-        ai=UnavailableAI(operation),
-        customer_preference="甲客户",
-    )
+def test_external_recognition_failure_is_distinct_from_a_definitive_rule_miss(operation, filename, notice, caplog) -> None:
+    with caplog.at_level("WARNING", logger="worker.intake.file_analysis"):
+        result = analyze_file(
+            filename,
+            workbook_bytes(("客户", "甲客户")),
+            [rule("customer-rule", ["甲客户"])],
+            ai=UnavailableAI(operation),
+            customer_preference="甲客户",
+        )
 
     assert (result["matched_rule_id"], result["matching_status"], result["notices"]) == (None, "failed", [notice])
+    # Why it failed is logged as a code and timing; the exception's own text (which may echo a document) is not.
+    (record,) = caplog.records
+    assert f"recognition step {operation} failed: code=TimeoutError" in record.getMessage()
+    assert "private_external_error" not in caplog.text
+
+
+def test_a_model_error_code_is_logged_for_a_failed_recognition_step(caplog) -> None:
+    import documents.ai
+
+    def failing(operation, **kwargs):
+        raise documents.ai.AIError("timeout")
+
+    with caplog.at_level("WARNING", logger="worker.intake.file_analysis"):
+        result = analyze_file("控制计划.xlsx", workbook_bytes(("客户", "甲客户")), [rule("customer-rule", ["甲客户"])], ai=failing, customer_preference="甲客户")
+
+    assert "metadata_extraction_failed" in result["notices"]
+    assert "recognition step document_metadata_extraction failed: code=timeout" in caplog.text
+    assert "timeout=240" in caplog.text
 
 
 def test_a_real_preferred_customer_rule_can_match_when_the_document_customer_is_unknown() -> None:
