@@ -154,7 +154,7 @@ def main() -> None:
             label = re.sub(r"\d+", "N", problem)[:70]
             problems[label] += 1
             examples.setdefault(label, f"{problem}（{row['batch']}/{row['work']}/{row['phase']}）")
-    lines += ["## 工具给审核员的坏消息（按种类）", ""]
+    lines += ["## 工具给审核代理的坏消息（按种类）", ""]
     lines += [f"- ×{count} {examples[label]}" for label, count in problems.most_common(40)] or ["（没有）"]
     outside = [(row, text) for row in rows for text in row["outside"]]
     lines += ["", f"## 绕开 look 的命令（{len(outside)} 条，列前 40）", ""]

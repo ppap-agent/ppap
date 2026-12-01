@@ -385,7 +385,7 @@ def audit_clause(batch: Path, number: int, target: dict[str, Any], rule: dict[st
     upheld = task.upheld()
     row: dict[str, Any] = {"clause": clause}
     if final is None:
-        row.update(status="UNABLE", reason="审核员没有在时限内给出结论。", points=[], unaudited=True)
+        row.update(status="UNABLE", reason="审核代理没有在时限内给出结论。", points=[], unaudited=True)
     else:
         row.update(status=final["status"], reason=final["reason"], points=final["points"], settled_by=final.get("phase"))
     if first:
@@ -464,16 +464,16 @@ def audit_batches(batches: list[Path], options: argparse.Namespace) -> list[dict
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m auditor.run", description="审核一个或几个批次")
-    parser.add_argument("batch", type=Path, nargs="+", help="含 batch.json 和 files/ 的目录；给几个就共用同一组审核员")
+    parser.add_argument("batch", type=Path, nargs="+", help="含 batch.json 和 files/ 的目录；给几个就共用同一组审核代理")
     parser.add_argument("--model", default="local/grok-4.7")
     parser.add_argument("--thinking", default="medium", help="阅卷、审核、质证的推理强度")
     parser.add_argument("--hard-thinking", default="high", help="专审、裁决的推理强度")
     parser.add_argument("--seconds", type=int, default=600, help="审一条条款的时限；专审、裁决同此，质证为三分之二")
     parser.add_argument("--read-seconds", type=int, default=360, help="阅卷一份文件的时限")
-    parser.add_argument("--concurrency", type=int, default=12, help="同时工作的审核员数，所有批次合计")
+    parser.add_argument("--concurrency", type=int, default=12, help="同时工作的审核代理数，所有批次合计")
     parser.add_argument("--no-read", action="store_true")
     parser.add_argument("--no-focus", action="store_true")
-    parser.add_argument("--challenge", action="store_true", help="每条结论再由第二名审核员质证，改判的交第三名裁决")
+    parser.add_argument("--challenge", action="store_true", help="每条结论再由第二个审核代理质证，改判的交第三个裁决")
     parser.add_argument("--no-transcribe", action="store_true", help="准备阶段不预先转写扫描页和图片")
     parser.add_argument("--experience", help="读法经验的目录：审前读入，阅卷后追加")
     options = parser.parse_args(argv)

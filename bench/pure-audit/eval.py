@@ -1,6 +1,6 @@
 """Run the auditor over a rulebook revision's benchmark and read its verdicts against the reference.
 
-    eval.py run --revision m4 --batch NAME [--batch NAME ...] [--name RUN] [--thinking medium] [--repeat 3]
+    eval.py run --revision m5 --batch NAME [--batch NAME ...] [--name RUN] [--thinking medium] [--repeat 3]
     eval.py run --corpus li --all
     eval.py report RUN [RUN ...] [--deep bench/deep-audit/runs/NAME]
 
@@ -52,16 +52,11 @@ def _main_checkout() -> Path:
     return Path(common).parent
 
 
-def _revision(revision: str, wording: str | None = None) -> dict[str, Any]:
-    """A rulebook revision's benchmark: signed clauses, batches of originals, a model's reference judgments.
-
-    The clauses may be read from a later revision of the same version (same clause ids): a reference
-    that was corrected by rulings written into the next revision is a reference for that wording.
-    """
-    wording = wording or revision
-    base, clauses = RULEBOOK / "candidates" / revision / "benchmark", RULEBOOK / wording / "条文"
+def _revision(revision: str) -> dict[str, Any]:
+    """A rulebook revision's benchmark: its signed clauses, batches of originals, a model's reference judgments."""
+    base, clauses = RULEBOOK / "candidates" / revision / "benchmark", RULEBOOK / revision / "条文"
     if not (base / "reference-judgments.jsonl").is_file() or not clauses.is_dir():
-        sys.exit(f"修订 {revision} 没有基准，或修订 {wording} 没有签署条文")
+        sys.exit(f"修订 {revision} 没有基准，或没有签署条文")
     rules = {}
     for path in sorted(clauses.glob("*.json")):
         document = json.loads(path.read_text(encoding="utf-8"))
@@ -76,7 +71,7 @@ def _revision(revision: str, wording: str | None = None) -> dict[str, Any]:
         target = targets.setdefault((row["batch"], row["file"]), {"document_type": row["document_type"], "title": rule["title"], "rules": []})
         target["rules"].append({key: rule[key] for key in ("id", "category", "rule_to_check")})
     return {
-        "label": f"修订 {revision}" if wording == revision else f"修订 {revision} 的基准，条文取修订 {wording}",
+        "label": f"修订 {revision}",
         "human": False,
         "batches": [row["batch"] for row in _jsonl(base / "batches.jsonl")],
         "files": dict(files),
@@ -123,7 +118,7 @@ def _corpus(customer: str) -> dict[str, Any]:
 
 
 def compared(meta: dict[str, Any]) -> dict[str, Any]:
-    given = _corpus(meta["corpus"]) if meta.get("corpus") else _revision(meta["revision"], meta.get("clauses"))
+    given = _corpus(meta["corpus"]) if meta.get("corpus") else _revision(meta["revision"])
     if only := set(meta.get("only") or []):
         # A run of a few clauses: the other clauses of the same files are neither audited nor compared.
         for target in given["targets"].values():
@@ -182,8 +177,6 @@ def _environment(main: Path) -> str:
 def run(args: argparse.Namespace) -> None:
     if bool(args.revision) == bool(args.corpus):
         sys.exit("用 --revision 或 --corpus 指定对照的来源，二者取一")
-    if args.clauses and not args.revision:
-        sys.exit("--clauses 只和 --revision 一起用")
     if args.detach and args.repeat > 1:
         sys.exit("--detach 一次只起一个运行，不和 --repeat 一起用")
     if getattr(args, "chosen", None) is not None:
@@ -191,7 +184,7 @@ def run(args: argparse.Namespace) -> None:
         chosen = args.chosen
     else:
         chosen = [json.loads(line) for line in Path(args.rows).read_text(encoding="utf-8").splitlines() if line.strip()] if args.rows else []
-    given = compared({"revision": args.revision, "corpus": args.corpus, "clauses": args.clauses, "only": args.only, "rows": chosen})
+    given = compared({"revision": args.revision, "corpus": args.corpus, "only": args.only, "rows": chosen})
     reading: dict[str, Path] = {}
     if args.reading_from:
         # The reading of an earlier run of the same batches (the files, what was derived from them, the dossier) serves again.
@@ -219,13 +212,12 @@ def run(args: argparse.Namespace) -> None:
             sys.exit(f"{name} 正在跑；先 pause 或 stop")
         if _container_state(name) == "exited":
             collect(out, quiet=True)
-        if (out / "meta.json").is_file() and json.loads((out / "meta.json").read_text(encoding="utf-8")).get("clauses") != args.clauses:
-            sys.exit(f"{out} 是按另一版条文跑的，不能接着跑；换一个 --name")
+        if (out / "meta.json").is_file() and json.loads((out / "meta.json").read_text(encoding="utf-8")).get("revision") != args.revision:
+            sys.exit(f"{out} 是按另一修订跑的，不能接着跑；换一个 --name")
         out.mkdir(parents=True, exist_ok=True)
         meta = {
             "name": name,
             "revision": args.revision,
-            "clauses": args.clauses,
             "only": args.only,
             "rows": chosen,
             "reading_from": args.reading_from,
@@ -392,8 +384,36 @@ def collect(out: Path, quiet: bool = False) -> None:
             rows.append({"kind": "file", "batch": batch, "file": source, "document_type": target["document_type"], "steps": target["steps"], "refused": target["refused"], "looks": target["looks"]})
             rows += [{"kind": "verdict", "batch": batch, "file": source, **row} for row in target["rows"]]
     (out / "results.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+    if meta.get("revision"):
+        (out / "candidate-run.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in _as_candidate_run(out, meta, rows)), encoding="utf-8")
     if not quiet:
         report(argparse.Namespace(runs=[str(out)], deep=None))
+
+
+def _as_candidate_run(out: Path, meta: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The run as `corpus_contracts.candidate_run --benchmark --json` writes one, so `corpus_contracts.benchmark_diff`
+    lays it beside the reference in the same categories as a run of the checker programs.
+
+    A clause left without a verdict has no row, which that comparison reads as "没有输出". The agent recognises
+    nothing: each file enters as the benchmark says, and its row here says so.
+    """
+    width = max(2, len(str(len(meta["batches"]))))
+    told = "文件类型与角色取自基准，纯审核代理不做识别"
+    found: list[dict[str, Any]] = []
+    for number, batch in enumerate(meta["batches"], 1):
+        work = out / f"batch-{number:0{width}d}"
+        if not (work / "names.json").is_file():
+            continue
+        names = json.loads((work / "names.json").read_text(encoding="utf-8"))
+        kinds = {target["name"]: target["document_type"] for target in json.loads((work / "batch.json").read_text(encoding="utf-8"))["targets"]}
+        for name, source in names.items():
+            found.append({"kind": "recognition", "batch": batch, "source": source, "state": "matched" if name in kinds else "reference", "document_type": kinds.get(name, ""), "notices": [told]})
+    found += [
+        {"kind": "finding", "batch": row["batch"], "source": row["file"], "clause": row["clause"], "status": row["status"], "reason": row["reason"]}
+        for row in rows
+        if row["kind"] == "verdict" and not row.get("unaudited")
+    ]
+    return found
 
 
 def status(args: argparse.Namespace) -> None:
@@ -536,7 +556,7 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         f"# {meta['name']}",
         "",
         f"{given['label']}，模型 {meta['model']}，推理强度 {meta['thinking']}（专审与裁决 {meta['hard_thinking']}），每条条款审核时限 {meta['seconds']} 秒，"
-        f"同时 {meta.get('concurrency', '?')} 名审核员。"
+        f"同时 {meta.get('concurrency', '?')} 个审核代理。"
         f"阅卷{'开' if meta.get('read', meta.get('survey')) else '关'}，质证{'开' if meta['challenge'] else '关'}，经验{'开' if meta['experience'] else '关'}。",
         "对照的是人工判定。" if given["human"] else "参考判定是模型判定，不是人工真值：下面只是差异，不是准确率。",
         "",
@@ -624,8 +644,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     sub = commands.add_parser("run")
-    sub.add_argument("--revision", help="规则库修订，如 m4：对照它的基准")
-    sub.add_argument("--clauses", help="条文取自同一版本的另一修订，如 m5；不写就是 --revision 那一修订")
+    sub.add_argument("--revision", help="规则库修订，如 m5：审它的签署条文，对照它的基准")
     sub.add_argument("--corpus", help="客户，如 li、nio：对照 assets/corpus 里它的人工判定表")
     sub.add_argument("--batch", action="append", default=[], help="批次名（基准的 batches.jsonl，或人工判定表的组合ID）；可重复")
     sub.add_argument("--only", action="append", default=[], help="只审这条条款（如 PCE:2）；可重复。同一文件的其他条款不审也不对照")
@@ -637,7 +656,7 @@ def main() -> None:
     sub.add_argument("--hard-thinking", default="high")
     sub.add_argument("--seconds", type=int, default=600, help="审一条条款的时限")
     sub.add_argument("--read-seconds", type=int, default=360, help="阅卷一份文件的时限")
-    sub.add_argument("--concurrency", type=int, default=12, help="同时工作的审核员数，所有批次合计")
+    sub.add_argument("--concurrency", type=int, default=12, help="同时工作的审核代理数，所有批次合计")
     sub.add_argument("--all", action="store_true", help="基准的全部批次")
     sub.add_argument("--resume", action="store_true", help="接着跑同名运行：已有结论的条款不再审")
     sub.add_argument("--repeat", type=int, default=1)
