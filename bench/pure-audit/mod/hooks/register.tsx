@@ -140,7 +140,9 @@ export const register: Register = on => {
       name: 'pure-audit',
       description: '打开纯审核代理评测的进度面板',
     })
-    void $.ui.open({ id: PANE, title: TITLE })
+    // No surface may be attached yet when the session (or a reload) starts:
+    // the pane then opens on `/pure-audit`, and that is not a failure.
+    void $.ui.open({ id: PANE, title: TITLE }).catch(() => undefined)
     void refresh($)
     $.clock.every(5000, () => void refresh($))
 
