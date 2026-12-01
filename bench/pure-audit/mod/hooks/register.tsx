@@ -4,7 +4,8 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Status, View } from '../types'
 
 // The run this panel steers, and how it is started the first time. Taken up
-// again, a run uses the options it was started with (`eval.py resume`).
+// again, a run uses the options it was started with (`eval.py resume`): a
+// change here does not reach a run already begun.
 const RUN = 'm5-full'
 const FIRST_START = [
   'run',
