@@ -7,17 +7,18 @@ import type { Status, View } from '../types'
 // again, a run uses the options it was started with (`eval.py resume`): a
 // change here does not reach a run already begun.
 const RUN = 'm5-full'
+const PLAN = { revision: '5', concurrency: '8' }
 const FIRST_START = [
   'run',
   '--revision',
-  'm5',
+  `m${PLAN.revision}`,
   '--all',
   '--reading-from',
   'm4-it1',
   '--name',
   RUN,
   '--concurrency',
-  '8',
+  PLAN.concurrency,
   '--build',
   '--detach',
 ]
@@ -189,7 +190,7 @@ export const register: Register = on => {
 
     const hint: Record<Status['state'], string> = {
       absent:
-        '审全部批次，对照修订 5 基准，大约 5 到 10 小时。第一次启动要先重建镜像，几分钟后才开始审。',
+        '按下后先重建镜像、准备各批次，几分钟后才开始审。开始后可以关掉这个会话，运行不受影响。',
       running: `「审完手上的再停」不浪费已花的费用，最长约等 10 分钟。「立即停止」会让正在审的最多 ${workers} 条下次重审。`,
       winding_down: '正在审的条款审完后自动停下。等不及可以立即停止。',
       ended: '正在收日志、出汇总。',
@@ -222,6 +223,35 @@ export const register: Register = on => {
             {now.name}
           </Text>
         </Box>
+
+        {now.state === 'absent' && (
+          // Nothing to count yet: say what a press of the button will run.
+          <Box
+            flexDirection="column"
+            gap="md"
+            padding="md"
+            borderStyle="round"
+            borderDimColor
+          >
+            <Box flexDirection="row" gap="sm" alignItems="flex-end">
+              <Text size="title" weight="bold">
+                全量评测
+              </Text>
+              <Text dimColor>尚未开始</Text>
+            </Box>
+            <Progress label="已有结论的条款" value={0} max={1} valueText="0" color="inactive" />
+            <Box flexDirection="column" gap="sm">
+              <Box flexDirection="row">
+                {stat('审什么', '基准的全部批次')}
+                {stat('对照', `修订 ${PLAN.revision} 基准`)}
+              </Box>
+              <Box flexDirection="row">
+                {stat('同时审', `${PLAN.concurrency} 条`)}
+                {stat('大约要', '5 到 10 小时')}
+              </Box>
+            </Box>
+          </Box>
+        )}
 
         {now.state !== 'absent' && (
           <Box
