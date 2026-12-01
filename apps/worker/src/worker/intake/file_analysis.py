@@ -165,7 +165,7 @@ def analyze_file(
                 instructions=PromptManager.get_system_prompt("document_analyst"),
                 prompt=_METADATA_PROMPT + metadata_text,
                 max_tokens=_ANSWER_TOKENS,
-                timeout=600,  # every sheet head of a long table takes the model longer than classification
+                timeout=240,  # every sheet head of a long table takes the model longer than classification
             ).output
             blank_fields = {field for field in parsed.get("blank") or [] if isinstance(field, str) and field in metadata} if isinstance(parsed.get("blank"), list) else set()
             for field in metadata:
