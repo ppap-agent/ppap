@@ -65,6 +65,15 @@ def test_cgk_requires_both_metrics_in_same_assessment(tmp_path, first, second, e
     assert clause_5(target).status == expected
 
 
+@pytest.mark.parametrize(("cgk", "expected"), [(1.5, "PASS"), (1.2, "NG")])
+def test_cgk_value_follows_a_written_equals_sign_and_a_blank_row(tmp_path, cgk, expected):
+    """A40 Cgk sheets write `Cg =` | blank | blank | `=` | value, with a blank row before `Cgk=`."""
+    rows = [["Cg =", None, None, "=", 1.6], [], ["Cgk=", None, None, "=", cgk]]
+    result = clause_5(source(tmp_path, "study", [("统计", rows)]))
+    assert result.status == expected
+    assert any(json.loads(src.locator).get("cell") == "E1" for src in result.evidence.sources)
+
+
 def test_each_plan_has_to_pass_once_when_another_has_no_outgoing_inspection(tmp_path):
     target = source(tmp_path, "measurement", [("说明", [["研究资料"]])])
     inactive = source(tmp_path, "plan-one", [("控制计划", [["零件号", "F123456789"], ["工序名称/操作描述", "评价/测量技术"], ["铆接", "人工"]])])
@@ -311,14 +320,17 @@ def test_units_bind_to_only_their_own_report_fields(tmp_path, tolerance_heading,
         assert ("记录", tolerance_heading) in cited
 
 
-@pytest.mark.parametrize(("part_label", "grr_subject", "expected"), [("零件号", "PN-x", "PASS"), ("零件号", "PN-X", "NG"), ("零件名称", "PN-x", "UNABLE")])
-def test_msa_exact_subject_not_name_or_quoted_example(tmp_path, part_label, grr_subject, expected):
+_SUBJECTS = [("零件号", "PN-7x", "PASS"), ("零件号", "PN-7X", "NG"), ("件号", "PN-7x", "PASS"), ("零件名称", "PN-7x", "PASS"), ("零件名称", "PN-7X", "NG"), ("零件名称", "阀体", "UNABLE")]
+
+
+@pytest.mark.parametrize(("part_label", "grr_subject", "expected"), _SUBJECTS)
+def test_msa_exact_subject_from_part_number_or_part_name_field_not_quoted_example(tmp_path, part_label, grr_subject, expected):
     target = source(
         tmp_path,
         "measurement",
         [
-            ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "PN-x", "步距", "卡尺", "ID-2", "GR&R"]]),
-            ("GRR", [["重复性与再现性"], [part_label, grr_subject], ["量具名称", "卡尺"], ["测量参数", "步距"], ["备注", "引用上次件号 PN-x"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]),
+            ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "PN-7x", "步距", "卡尺", "ID-2", "GR&R"]]),
+            ("GRR", [["重复性与再现性"], [part_label, grr_subject], ["量具名称", "卡尺"], ["测量参数", "步距"], ["备注", "引用上次件号 PN-7x"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]),
         ],
     )
     assert clause_2(target).status == expected
@@ -352,7 +364,30 @@ def test_kappa_study_identity_and_characteristic_are_bound_fields(tmp_path, code
     assert r4.status == status, r4.suggestions
 
 
-@pytest.mark.parametrize(("label", "gauge", "status"), [("零件名称", "卡尺", "UNABLE"), ("零件号", "卡尺", "PASS"), ("零件号", "全自动在线测量系统", "PASS")])
+@pytest.mark.parametrize(("code", "status"), [("F123456789", "PASS"), ("F987654321", "NG")])
+def test_stacked_bilingual_part_fields_identify_the_kappa_study_and_the_control_plan(tmp_path, code, status):
+    """A40 forms print the value under "零件号 Part Number"; the cell to its right is the next label, not the value."""
+    rows = [["GP12检验人员 Kappa分析"], ["零件号 Part Number", None, None, None, "制表人"], [code, None, None, None, "某人"], ["量具名称", "综合检具"], ["结论", "可接受"]]
+    target = source(tmp_path, "study", [("Kappa", rows)])
+    cp = source(tmp_path, "control", [("控制计划", [["Part Number零件号", "Latest Change Level更改等级"], ["F123456789", "B"], ["工序名称/操作描述", "评价/测量技术"], ["出货检验", "目视"]])])
+    result = clause_4(target, group(("测量系统分析评价", [target]), ("控制计划", [cp])))
+    assert result.status == status, result.suggestions
+
+
+def test_part_name_stands_in_only_without_a_part_number_field(tmp_path):
+    """零件名称 is an alias of 零件号; a report with both ("零件号 F1-0042", "零件名称 节气门") is identified by its number."""
+    target = source(
+        tmp_path,
+        "measurement",
+        [
+            ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "F1-0042", "步距", "卡尺", "ID-2", "GR&R"]]),
+            ("GRR", [["重复性与再现性"], ["零件号", "F1-0042"], ["零件名称", "节气门"], ["量具名称", "卡尺"], ["测量参数", "步距"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]),
+        ],
+    )
+    assert clause_2(target).status == "PASS"
+
+
+@pytest.mark.parametrize(("label", "gauge", "status"), [("零件名称", "卡尺", "PASS"), ("零件号", "卡尺", "PASS"), ("零件号", "全自动在线测量系统", "PASS")])
 def test_special_characteristic_coverage_requires_scoped_study_even_for_automatic_system(tmp_path, label, gauge, status):
     from audit.checkers.uaes.U05.checker import clause_6
 
@@ -418,3 +453,20 @@ def test_msa_3_and_6_cover_every_pgqp1_entry_not_just_the_read_page(tmp_path, mo
         assert result.supply is None
         if not complete:
             assert any("第2页未能定位表格" in d.message for d in result.evidence.diagnostics)
+
+
+@pytest.mark.parametrize(
+    ("header", "status"),
+    [
+        ([["产品名称/描述(Part name/description):", "Q12-77支架"]], "PASS"),  # the one part written beside the name
+        ([["产品名称/描述(Part name/description):", "Q12-77、Q12-78支架"]], "UNABLE"),  # two parts: undetermined
+        ([["产品名称/描述(Part name/description):", "支架"]], "UNABLE"),  # a name only: no part number
+        ([["零件号", "Q12-78"], ["产品名称/描述(Part name/description):", "Q12-77支架"]], "NG"),  # the part-number field wins
+    ],
+)
+def test_a_named_name_field_supplies_the_control_plan_part_only_without_a_part_number_field(tmp_path, header, status):
+    rows = [["零件号 Part Number"], ["Q12-77"], ["量具名称", "综合检具"], ["结论", "可接受"]]
+    target = source(tmp_path, "study", [("Kappa", rows)])
+    cp = source(tmp_path, "control", [("控制计划", [*header, ["工序名称/操作描述", "评价/测量技术"], ["出货检验", "目视"]])])
+    result = clause_4(target, group(("测量系统分析评价", [target]), ("控制计划", [cp])))
+    assert result.status == status, result.suggestions

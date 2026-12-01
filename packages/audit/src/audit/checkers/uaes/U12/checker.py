@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import Any
 
 from audit.checker_lib.uaes.control_plan import _independent_name, _spec_key
+from audit.checker_lib.uaes.identity import labelled_number, parts_in
 from audit.checker_lib.uaes.resources.special_list import PART_NAME, PART_NUMBER
 from audit.checker_lib.uaes.special_characteristics import (
     FORMATS,
@@ -19,12 +20,10 @@ from audit.checker_lib.uaes.special_characteristics import (
     embedded_graphics,
     filled,
     labelled,
-    labelled_number,
     mark_tokens,
     normalized,
     number_label,
     pair_keys,
-    parts_in,
     position_key,
     process_reference,
     read_feature_list,
@@ -198,9 +197,11 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
         if candidate_files(form.batch, form.doc.file_version_id, ("图纸", "drawing", "PGQP1", "采购件质量计划"), customer="UAES").items:
             return unable("有未归类或待核实的比对来源，不能确认未提交图纸与PGQP1。", None)
         return na("同批次未提交图纸与PGQP1，无跨表比对对象，本条不适用；未按全表统计，缺件只在包级计一次。", None)
-    if form.own_part(ctx)[0] is None and (identities := form.identity_sets(ctx)) is not None:
-        listed, peers, labels = identities
-        if peers and (len(peers) > 1 or not peers <= listed):
+    if form.own_part(ctx)[0] is None:
+        listed, peers, labels, unread = form.identity_sets(ctx)
+        # Whichever listed number is this part, a resolved reference of another number, or two resolved references
+        # of different numbers, prove the mismatch; with every reference resolved, one number outside the list does too.
+        if peers and (len(peers) > 1 or not peers <= listed) and (not unread or len(peers) > 1 or not peers & listed):
             if stated := form.batch_parts():
                 labels.append(f"同批其他提交文件写明的零件号{'、'.join(sorted(stated))}")
             return ng(f"比对源错配：特殊特性清单为多件号混装（各行件号{'、'.join(sorted(listed)) or '未读'}），{'；'.join(labels)}。各文件所写件号不能确定同一本件号，不逐格比对异号源。", None)

@@ -19,7 +19,7 @@ def history(tmp_path, title, rows):
     return path
 
 
-@pytest.mark.parametrize(("last", "status"), [("更改日期", "PASS"), ("备注", "UNABLE"), ("联系人", "NG")])
+@pytest.mark.parametrize(("last", "status"), [("更改日期", "PASS"), ("变更版本图纸时间", "PASS"), ("备注", "UNABLE"), ("联系人", "NG")])
 def test_change_fields_use_written_headers_below_the_title(tmp_path, last, status):
     path = history(tmp_path, "记录", [["项目", "零件号", "修订记录", "更改原因", "时间"], ["工程更改一览表"], ["项目", "零件号", "变更说明", "变更原因", last]])
     result = required_columns(path)

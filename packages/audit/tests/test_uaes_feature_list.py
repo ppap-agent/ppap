@@ -58,3 +58,19 @@ def test_mixed_ids_cannot_prove_presence_for_the_whole_batch(tmp_path):
     result = required_record_fields(source)
     assert result.status == "UNABLE"
     assert "Valve-81" in result.suggestions and "Valve-82" in result.suggestions
+
+
+def test_a_resolved_reference_of_another_number_proves_a_mixed_list_mismatch_despite_an_unread_drawing(tmp_path):
+    source = submitted(tmp_path, [["Valve-81", "1", "行程", "25±0.3", "CC"], ["Valve-82", "2", "长度", "11±1", "SC"]])
+    book = Workbook()
+    book.active.title = "PGQP1"
+    book.active.append(["Part No/零件号:", "Valve-80"])
+    book.save(tmp_path / "pg.xlsx")
+    book.close()
+    drawing = tmp_path / "drawing.xlsx"
+    Workbook().save(drawing)
+    pg = AuditInput(audit_id="pg", file_url=str(tmp_path / "pg.xlsx"), file_metadata={"role": "reference"})
+    unread = AuditInput(audit_id="drawing", file_url=str(drawing))
+    result = reciprocal_coverage(source, GroupContextInput(by_doc_type={"E12": [pg]}, by_audit_id={"pg": pg, "drawing": unread}))
+    assert result.status == "NG", result.suggestions
+    assert "比对源错配" in result.suggestions and "Valve-80" in result.suggestions

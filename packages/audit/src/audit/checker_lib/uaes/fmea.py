@@ -32,7 +32,7 @@ from audit.tools.row_fields import header_rows
 _LISTS, _PGQP1 = ("过程特殊特性清单", "T12"), "E12"
 
 
-_PART_LABELS = ("零件号", "零件编号", "零件号码", "物料编号", "客户零件号", "Part Number", "Part No", "产品件号 Part No.")
+_PART_LABELS = ("零件号", "件号", "零件编号", "零件号码", "物料编号", "客户零件号", "Part Number", "Part No", "产品件号 Part No.")
 
 
 _PROJECT_LABELS = ("项目", "项目名称", "项目号", "UAES项目编号", "车型项目")

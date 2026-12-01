@@ -14,6 +14,7 @@ from documents.files.text_rows import pdf_page_text, scanned_pages
 
 from audit.checker_lib.uaes.control_plan import PlanFacts, operation_owners
 from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.identity import parts_in
 from audit.checker_lib.uaes.resources import capability, combine, control_plan, pgqp1
 from audit.checker_lib.uaes.resources import msa as resources
 from audit.checker_lib.uaes.scoped_text import read_facts
@@ -637,7 +638,10 @@ class MsaFacts(TableRead):
                 word = _c(text)
                 if re.fullmatch(r"cg=?", word) or re.fullmatch(r"cgk=?", word):
                     merged = ctx.ops.get_detailed_merge_info(ws, row, column)
+                    # The value is the first written cell after the label; blank cells and a separately written "=" lie between.
                     value_col = (merged.max_col if merged else column) + 1
+                    while value_col <= column + 6 and _c(grid.get((row, value_col))) in {"", "="}:
+                        value_col += 1
                     value = _c(grid.get((row, value_col)))
                     measured = (value_col, Decimal(value)) if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", value) else None
                     if measured is not None:
@@ -659,7 +663,11 @@ class MsaFacts(TableRead):
             for row, column, cg in cgs:
                 # One block is one contiguous run of metric rows in the same label/value column pair.
                 # Neither distance alone nor a neighbouring study can complete a missing index.
-                following = next((r for r in range(row + 1, ws.max_row + 1) if grid.get((r, column)) or not any(rr == r for rr, _ in grid)), None)
+                # Wholly blank rows between the two labels do not break the run; any other written row does.
+                written_rows = {rr for rr, _ in grid}
+                following = next((r for r in range(row + 1, ws.max_row + 1) if r in written_rows), None)
+                if following is not None and not grid.get((following, column)):
+                    following = None
                 pair = next(((r, c, v) for r, c, v in cgks if (r, c) not in used and c == column and r == following), None)
                 if pair is not None:
                     used.add(pair[:2])
@@ -840,16 +848,40 @@ class MsaFacts(TableRead):
         report.limits = tuple(v for v in limits if _c(v) not in _PLACEHOLDERS)
         characteristic += limits
         id_labels = {compact(label) for label in resources.PART_NUMBER_FIELDS}
-        subject_cells = []
+        name_labels = {compact(label) for label in resources.PART_NAME_AS_NUMBER_FIELDS}
+
+        def labelled(label: str, labels: set[str]) -> bool:
+            # A bilingual form prints both names in one cell ("零件号 Part Number", "Part Number零件号"); each half is a known label.
+            key = compact(label)
+            if key in labels:
+                return True
+            zh = "".join(ch for ch in key if not ch.isascii())
+            latin = "".join(ch for ch in key if ch.isascii())
+            return bool(zh and latin) and zh in labels and latin in labels
+
+        subject_cells: list[tuple[int, int, str]] = []
+        name_cells: list[tuple[int, int, str]] = []
         for (r, c), text in grid.items():
-            label, _, inline = _text(text).partition(":")
-            if compact(label) not in id_labels:
+            label, _, inline = unicodedata.normalize("NFKC", _text(text)).partition(":")
+            if labelled(label, id_labels):
+                found = subject_cells
+            elif labelled(label, name_labels):
+                found = name_cells
+            else:
                 continue
             merged = ctx.ops.get_detailed_merge_info(ws, r, c)
-            vc = c if inline.strip() else (merged.max_col if merged else c) + 1
+            vr, vc = r, c if inline.strip() else (merged.max_col if merged else c) + 1
             v = inline.strip() or grid.get((r, vc), "")
+            # A stacked form prints the value under its label ("零件号 Part Number" over "F01RD0YA40"); the cell to the
+            # right is then the next label ("制表人"). Only a written identifier there is read, never a label.
+            below = grid.get(((merged.max_row if merged else r) + 1, c), "")
+            if not inline.strip() and not re.search(r"\d", v) and re.search(r"\d", below):
+                vr, vc, v = (merged.max_row if merged else r) + 1, c, below
             if v and _c(v) not in _PLACEHOLDERS | _DECLARED_NA:
-                subject_cells.append((r, vc, v.strip()))
+                # A part-name field contributes only the part number written in it, never the name.
+                found.extend((vr, vc, atom) for atom in ([v.strip()] if found is subject_cells else sorted(parts_in(v))))
+        # 零件名称 stands in for 零件号 only on a report without a part-number field of its own.
+        subject_cells = subject_cells or name_cells
         report.subject_codes = frozenset(v for _r, _c2, v in subject_cells)
         report.identity_cells = tuple(dict.fromkeys((ws, r, c) for r, c, _value in (*subject_cells, *gauge_cells)))
         report.characteristic = " ".join(value for value in characteristic if _c(value) not in _PLACEHOLDERS)

@@ -1,8 +1,10 @@
-"""Whether a written part number, revision or project is actual source data."""
+"""Whether a written part number, revision or project is actual source data, and how a part number is read from a field."""
 
 from __future__ import annotations
 
+import re
 import unicodedata
+from typing import Any
 
 _PLACEHOLDERS = {"", "/", "-", "--", "—", "–", "na", "n/a", "n.a.", "none", "null", "tbd", "xx", "xxx", "xxxx", "无", "待填", "待定", "待确认", "未填写"}
 
@@ -51,3 +53,32 @@ def pair_identity(value) -> str | None:
     """A pairing key must be actual source data, not a placeholder or a label."""
     normalized = _identity(value)
     return None if normalized in _PLACEHOLDERS or normalized.rstrip(":：") in _LABELS else normalized
+
+
+_ID_ATOM = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?(?![A-Za-z0-9_.-])")
+_SPACED_PART = r"F\s*[0-9][0-9A-Za-z]*(?:[ \t]+[0-9A-Za-z]+)+"
+
+
+def labelled_number(value) -> set[str]:
+    """A dedicated part-number field: the whole atom is the identity, including case, suffix and punctuation."""
+    raw = str(value or "").strip()
+    if raw.upper() in {"", "-", "/", "N/A", "NONE", "TBD"}:
+        return set()
+    if re.fullmatch(r"[A-Za-z0-9]+(?:[-./_][A-Za-z0-9]+)*", raw):
+        return {raw}
+    if re.fullmatch(_SPACED_PART, raw):
+        return {"".join(raw.split())}
+    return set()
+
+
+def parts_in(value: Any) -> set[str]:
+    """A field that writes a part number beside a name ("F01R20V040磁性罩", Name/Code): its whole, case-sensitive ID atoms.
+
+    Every field that may carry a part number this way is named one by one in a resource; no field is searched by shape.
+    One atom is the part; none means the field writes no part number; several leave the part undetermined."""
+    raw = str(value or "").strip()
+    if not raw:
+        return set()
+    if re.fullmatch(_SPACED_PART, raw):
+        return {"".join(raw.split())}
+    return {token for token in _ID_ATOM.findall(raw) if any(c.isdigit() for c in token)}

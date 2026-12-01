@@ -60,7 +60,7 @@ PREPARER = ("编制人", "编制")
 VERSION = ("版本号", "版本")
 DATES = ("受控日期", "创建日期", "修订日期", "修改日期", "日期(编制)", "日期(修订)", "首次编制日期", "最近修订日期")
 PART_NAME = ("零件名称", "产品名称", "零件名称/描述", "产品名称/描述")
-PART_NUMBER = ("零件号",)
+PART_NUMBER = ("零件号", "件号")
 
 # U08:3 on a PDF original: each picture placed on a page, cut out and described alone.
 PICTURE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["seal"], "properties": {"seal": {"type": ["boolean", "null"]}}}
@@ -82,6 +82,31 @@ INDEPENDENT_HEADER_FIELDS = (
     ("受控日期/创建日期/修订日期", (*DATES, "Date (Orig.)", "Date (Rev.)")),
     ("零件名称", (*PART_NAME, "Part Name", "Part Name/Description")),
     ("零件号", (*PART_NUMBER, "物料编号", "零件编号", "Part No.", "Part Number")),
+)
+
+# Name fields that may write the part number beside the name ("F01R20V040磁性罩"), each named by the product owner
+# (2026-12-01). Read only when the plan has no part-number field of its own, and only a single whole ID atom counts.
+NAME_FIELDS_WITH_PART = ("产品名称/描述",)
+
+# Other printed labels of the control-plan form title area. They are never read as fields; they only mark a
+# neighbouring cell as another label, so a field value is not taken from it (e.g. "Latest Change Level更改等级").
+OTHER_HEADER_LABELS = (
+    "更改等级",
+    "最新更改等级",
+    "工程更改等级",
+    "核心小组",
+    "主要联系人",
+    "联系人",
+    "联系人/电话",
+    "电话",
+    "客户工程批准",
+    "客户质量批准",
+    "其他批准",
+    "供应商/工厂批准",
+    "Latest Change Level",
+    "Engineering Change Level",
+    "Core Team",
+    "Key Contact/Phone",
 )
 
 PLAN_TYPE_LABELS = ("控制计划类型", "计划类型", "Control Plan Type", "Type of Control Plan")

@@ -17,6 +17,7 @@ from documents.original import Original
 
 from audit.checker_lib.source_facts import MissingFact, UnknownFact
 from audit.checker_lib.uaes.control_plan import _independent_name, _spec_key
+from audit.checker_lib.uaes.identity import labelled_number, parts_in
 from audit.checker_lib.uaes.materials import drawing_pages, layout_id
 from audit.checker_lib.uaes.native import NativeFacts, header
 from audit.checker_lib.uaes.resources import combine, control_plan
@@ -348,9 +349,6 @@ def _pgqp1_document() -> tuple:
 PGQP1_LAYOUTS = (resources.STITCHED, resources.PER_PAGE)
 
 
-_PART = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?(?![A-Za-z0-9_.-])")
-
-
 _NUMBER_LABELS = {"零件号", "零件编号", "物料编号", "产品件号", "partno", "partnumber", "code"}
 
 
@@ -360,28 +358,6 @@ _COMBINED_LABELS = {"产品名称", "零件名称", "name", "partname"}
 def number_label(value, *, combined=False):
     tokens = {normalized(x).rstrip(":.") for x in re.split(r"[/／\n]+", str(value or "").strip())} - {""}
     return bool(tokens & _NUMBER_LABELS) and tokens <= (_NUMBER_LABELS | _COMBINED_LABELS if combined else _NUMBER_LABELS)
-
-
-def parts_in(value: Any) -> set[str]:
-    """A written composite Name/Code can contain a part and a name; retain whole, case-sensitive ID atoms."""
-    raw = str(value or "").strip()
-    if not raw:
-        return set()
-    if re.fullmatch(r"F\s*[0-9][0-9A-Za-z]*(?:[ \t]+[0-9A-Za-z]+)+", raw):
-        return {"".join(raw.split())}
-    return {token for token in _PART.findall(raw) if any(c.isdigit() for c in token)}
-
-
-def labelled_number(value) -> set[str]:
-    raw = str(value or "").strip()
-    if raw.upper() in {"", "-", "/", "N/A", "NONE", "TBD"}:
-        return set()
-    # In a dedicated part-number field the whole atom is the identity, including case, suffix and punctuation.
-    if re.fullmatch(r"[A-Za-z0-9]+(?:[-./_][A-Za-z0-9]+)*", raw):
-        return {raw}
-    if re.fullmatch(r"F\s*[0-9][0-9A-Za-z]*(?:[ \t]+[0-9A-Za-z]+)+", raw):
-        return {"".join(raw.split())}
-    return set()
 
 
 def row_numbers(row, columns):
@@ -766,18 +742,22 @@ class FeatureList:
         others = "、".join(sorted(stated)) or "无"
         return None, f"清单为多件号混装（读到{found}），同批次其他提交文件写明的零件号为{others}，不能确定本件号"
 
-    def identity_sets(self, ctx: RuleContext) -> tuple[set[str], set[str], list[str]] | None:
-        """Read candidate IDs and the exact IDs written on the references; None means not all reference IDs were resolved."""
+    def identity_sets(self, ctx: RuleContext) -> tuple[set[str], set[str], list[str], bool]:
+        """Candidate IDs of the list, the exact IDs read on the references, their descriptions, and whether a reference ID stayed unread.
+
+        An unread reference cannot undo a mismatch the resolved references already prove."""
         rows = list_rows(ctx)
         listed = set().union(*(row_numbers(row, columns) for _title, row, columns in rows if "零件" in columns)) if rows else set()
         seen: list[str] = []
         peers: set[str] = set()
+        unread = False
         for plan in self.peers("E12"):
             with self.tables.reading(plan, PGQP1_LAYOUTS, ("PGQP1",)):
                 sheets = Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE)
                 numbers = set().union(*(labelled_number(v) for sheet in sheets for v in labelled(sheet, ("Part No/零件号",))))
             if len(numbers) != 1:
-                return None
+                unread = True
+                continue
             peers |= numbers
             seen.append(f"PGQP1“{original_name(plan)}”表头件号{next(iter(numbers))}")
         for item, typed in self.drawings():
@@ -786,14 +766,16 @@ class FeatureList:
             except GuardStop as stop:
                 if stop.decision == Decision.ERR:
                     raise
-                return None
+                unread = True
+                continue
             if kind == "other":
                 continue
             if kind == "open" or len(numbers) != 1:
-                return None
+                unread = True
+                continue
             peers |= numbers
             seen.append(f"图纸“{original_name(item)}”图号{next(iter(numbers))}")
-        return listed, peers, seen
+        return listed, peers, seen, unread
 
     @staticmethod
     def transcribe(image: bytes, prompt: str, schema: dict[str, Any], subject: str, *, output_correction: str | None = None) -> dict[str, Any]:
