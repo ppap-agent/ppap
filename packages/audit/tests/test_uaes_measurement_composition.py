@@ -470,3 +470,16 @@ def test_a_named_name_field_supplies_the_control_plan_part_only_without_a_part_n
     cp = source(tmp_path, "control", [("控制计划", [*header, ["工序名称/操作描述", "评价/测量技术"], ["出货检验", "目视"]])])
     result = clause_4(target, group(("测量系统分析评价", [target]), ("控制计划", [cp])))
     assert result.status == status, result.suggestions
+
+
+@pytest.mark.parametrize(("grr_part", "status"), [("AB-4", "PASS"), (None, "UNABLE")])
+def test_suite_clause_takes_the_part_number_the_suite_writes_for_a_file_without_one(tmp_path, grr_part, status):
+    """MSA:6 judges the suite: a Cgk sheet without a part number uses the one number the suite's reports share."""
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    target = source(tmp_path, "cgk", [("Cgk", [["量具名称", "卡尺"], ["Cg", 1.6], ["Cgk", 1.5]])])
+    grr = source(tmp_path, "grr", [("GRR", [["重复性与再现性"], ["零件号", grr_part], ["量具名称", "卡尺"], ["测量参数", "壁厚"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]])])
+    rows = [["零件号", "特殊特性名称", "特性值", "测量设备"], ["AB-4", "壁厚", "", "卡尺"], ["AB-5", "长度", "", "卡尺"]]
+    listing = source(tmp_path, "list", [("特殊特性清单", rows)])
+    outcome = clause_6(target, group(("测量系统分析评价", [target, grr]), ("过程特殊特性清单", [listing])))
+    assert outcome.status == status, outcome.suggestions

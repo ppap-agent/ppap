@@ -1086,7 +1086,7 @@ read_msa = read_tables(MsaFacts, MEASUREMENT_LAYOUT, resources.PDF_SPECS, MEASUR
 read_msa_or_pages = read_tables(MsaFacts, MEASUREMENT_LAYOUT, resources.PDF_SPECS, MEASUREMENT_SHEETS, pdf="tables_or_pages")
 
 
-def characteristic_match(name: str, requirement: str, report: Report, *, unique_name: bool, unique_requirement: bool) -> bool | None:
+def characteristic_match(name: str, requirement: str, report: Report, *, unique_name: bool, unique_requirement: bool, linear_default: bool = False) -> bool | None:
     """Compare an explicitly labelled study parameter, not numbers anywhere on the sheet.
     Different nominal dimensions or different Rz limits exclude coverage. Equal numbers
     alone cannot identify a feature; unresolved specs and duplicate identities stay open."""
@@ -1095,7 +1095,7 @@ def characteristic_match(name: str, requirement: str, report: Report, *, unique_
         return None
 
     if re.match(r"^[φΦ⌀Øø+−.\d-]", _text(requirement)) and len(report.studied) == 1 and re.match(r"^[φΦ⌀Øø+−.\d-]", _text(report.studied[0])):
-        result = match_bounds(requirement, report.studied[0], report)
+        result = match_bounds(requirement, report.studied[0], report, linear_default=linear_default)
         return result if unique_requirement or result is False else None
     target = _dimension(_c(requirement))
     readings = [_dimension(w) for w in written]
@@ -1133,16 +1133,16 @@ def plan_feature_match(feature: str, report: Report) -> bool | None:
     return characteristic_match(feature, feature, report, unique_name=True, unique_requirement=True)
 
 
-def match_bounds(feature, written, report):
-    expected = parse_spec(TextAt(feature), diameter=True).value
+def match_bounds(feature, written, report, *, linear_default=False):
+    expected = parse_spec(TextAt(feature), diameter=True, linear_default=linear_default).value
     if not expected or expected.bounds() is None:
         return None
     nominal = next((src for src in report.parameter_sources if _text(src.text) == written), TextAt(written, report.where))
     if len(report.limits) == 1:
         limit = next((src for src in report.limit_sources if _text(src.text) == report.limits[0]), TextAt(report.limits[0], report.where))
-        data = parse_split_spec(nominal, limit, nominal_units=report.parameter_units, deviation_units=report.limit_units)
+        data = parse_split_spec(nominal, limit, nominal_units=report.parameter_units, deviation_units=report.limit_units, linear_default=linear_default)
         observed = data.value.bounds() if data.value else None
-    elif not report.limits and (spec := parse_spec(nominal, units=report.parameter_units, diameter=True).value):
+    elif not report.limits and (spec := parse_spec(nominal, units=report.parameter_units, diameter=True, linear_default=linear_default).value):
         observed = spec.bounds()
     else:
         observed = None

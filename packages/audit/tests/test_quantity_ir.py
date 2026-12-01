@@ -36,3 +36,29 @@ def test_only_a_lexical_policy_can_compare_two_bare_inscriptions():
     assert same_spec_text("11mm", "11000μm") is True
     assert same_spec_text("10.0000000000000000000000000000001 mm", "10 mm") is False
     assert parse_split_spec(TextAt("6.6 mm"), TextAt("+0.2/-0.1")).state == "missing_unit"
+
+
+@pytest.mark.parametrize(
+    ("inscription", "linear_default", "state"),
+    [
+        ("Φ34.22±0.04", True, "known"),  # a diameter sign marks a linear dimension: millimetres
+        ("Φ34.22±0.04", False, "missing_unit"),  # the default is opt-in per clause
+        ("34.22±0.04", True, "missing_unit"),  # a bare number does not say what quantity it is
+        ("34.22mm±0.04", True, "known"),  # the nominal's length unit marks the tolerance as a length
+        ("RZ max3.2", True, "unsupported"),  # roughness is never defaulted to millimetres
+    ],
+)
+def test_an_unwritten_unit_is_millimetres_only_for_a_marked_linear_dimension(inscription, linear_default, state):
+    from audit.tools.quantity_ir import TextAt, parse_spec
+
+    assert parse_spec(TextAt(inscription), diameter=True, linear_default=linear_default).state == state
+
+
+def test_a_bare_tolerance_beside_a_length_nominal_is_millimetres_when_the_default_applies():
+    from fractions import Fraction
+
+    from audit.tools.quantity_ir import TextAt, parse_split_spec
+
+    assert parse_split_spec(TextAt("34.22mm"), TextAt("±0.04")).state == "missing_unit"
+    known = parse_split_spec(TextAt("34.22mm"), TextAt("±0.04"), linear_default=True)
+    assert known.value.bounds() == ("length", Fraction("34.18"), Fraction("34.26"))

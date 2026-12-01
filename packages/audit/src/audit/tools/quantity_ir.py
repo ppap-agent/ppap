@@ -119,14 +119,25 @@ def _assemble(form: str, operands: tuple[Quantity | str, ...]) -> Reading:
     return Reading("known", Spec(form, tuple(values)))
 
 
-def parse_spec(raw: TextAt, *, units=(), bare=False, diameter=False) -> Reading:
+# An unwritten unit of a linear dimension is millimetres (GB/T 4458.4; 产品负责人 2026-12-01). It is applied only
+# when the inscription itself shows it is a linear dimension: a diameter sign, or a length unit on another operand of
+# the same specification. Other quantities (roughness, angles …) without a unit stay unknown.
+_DEFAULT_LENGTH = TextAt("mm", "未注单位的线性尺寸按 GB/T 4458.4 以毫米计")
+
+
+def _length_unit(unit) -> bool:
+    return bool(unit) and _UNITS.get(_text(unit), ("",))[0] == "length"
+
+
+def parse_spec(raw: TextAt, *, units=(), bare=False, diameter=False, linear_default=False) -> Reading:
     """Parse the *entire* inscription, keeping each operand's own unit declarations.
 
     A sole trailing unit in a combined inscription qualifies that inscription. Units in
     another cell never silently qualify this cell; the caller must bind a declared header.
     """
     s = _text(raw.text)
-    if diameter and s.startswith(("⌀", "Ø", "ø", "Φ", "φ")):
+    marked_diameter = s.startswith(("⌀", "Ø", "ø", "Φ", "φ"))
+    if diameter and marked_diameter:
         s = s[1:].lstrip()
     if len(s) > 240:
         return Reading("unsupported")
@@ -150,12 +161,15 @@ def parse_spec(raw: TextAt, *, units=(), bare=False, diameter=False) -> Reading:
         trailing, form = None, "scalar"
     else:
         return Reading("unsupported")
-    return _assemble(form, tuple(_operand(num, unit or trailing, raw, units, bare) for num, unit in tokens))
+    written = [unit or trailing for _num, unit in tokens]
+    if linear_default and not units and (diameter and marked_diameter or any(_length_unit(unit) for unit in written)):
+        return _assemble(form, tuple(_operand(num, unit, raw, units, bare) if unit else _operand(num, None, raw, (_DEFAULT_LENGTH,), bare) for (num, _u), unit in zip(tokens, written)))
+    return _assemble(form, tuple(_operand(num, unit, raw, units, bare) for (num, _u), unit in zip(tokens, written)))
 
 
-def parse_split_spec(nominal: TextAt, deviations: TextAt, *, nominal_units=(), deviation_units=()):
+def parse_split_spec(nominal: TextAt, deviations: TextAt, *, nominal_units=(), deviation_units=(), linear_default=False):
     """Nominal and tolerance are independent fields, not one suffix scope."""
-    n = parse_spec(nominal, units=nominal_units)
+    n = parse_spec(nominal, units=nominal_units, linear_default=linear_default)
     raw = _text(deviations.text)
     if n.value is None:
         return n
@@ -173,7 +187,9 @@ def parse_split_spec(nominal: TextAt, deviations: TextAt, *, nominal_units=(), d
         operands = [(up, uu or lu), (lo, lu)]
     else:
         return Reading("unsupported")
-    return _assemble("deviations", (n.value.operands[0], *(_operand(v, u, deviations, deviation_units, False) for v, u in operands)))
+    # A tolerance written without a unit beside a nominal of a linear dimension is in millimetres when that default applies.
+    default = (_DEFAULT_LENGTH,) if linear_default and not deviation_units and n.value.operands[0].dimension == "length" else deviation_units
+    return _assemble("deviations", (n.value.operands[0], *(_operand(v, u, deviations, default if not u else deviation_units, False) for v, u in operands)))
 
 
 def same_spec_text(left: str, right: str) -> bool | None:

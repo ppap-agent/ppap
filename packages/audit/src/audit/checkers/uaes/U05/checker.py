@@ -621,6 +621,13 @@ def clause_6(read: MsaFacts) -> Verdict:
             return unable(f"套件计划和本文件报告所写零件号不一致，不能确定{source}的适用范围。", None)
         if not own_part and len(own_codes) == 1:
             own_part = next(iter(own_codes))
+        if not own_part:
+            # This clause judges the suite (产品负责人 2026-12-01): the part is the one number every report of the suite
+            # that writes a part number has in common, and that this file does not contradict. Otherwise it stays open.
+            suite_codes = [report.subject_codes for report in read.all_reports(ctx) if report.subject_codes]
+            common: frozenset[str] = frozenset.intersection(*suite_codes) if suite_codes else frozenset()
+            if len(common) == 1 and (not own_codes or common <= own_codes):
+                own_part = next(iter(common))
 
         # A number must be the complete value of a dedicated part field. Only a column headed as a combined
         # name and code ("产品名称/零件号 Name / Code") holds a name beside the part; there the row's part is
@@ -677,9 +684,8 @@ def clause_6(read: MsaFacts) -> Verdict:
             continue
         kinds = ("Kappa", "Attr", "GRR") if kind == "counting" else ("GRR",)
         key = (part, family)
-        matches = [
-            (r, characteristic_match(name, requirement, r, unique_name=names[key, _c(name)] == 1, unique_requirement=specs[key, _spec_identity(requirement)] == 1)) for r in same if r.kind in kinds
-        ]
+        unique_name, unique_requirement = names[key, _c(name)] == 1, specs[key, _spec_identity(requirement)] == 1
+        matches = [(r, characteristic_match(name, requirement, r, unique_name=unique_name, unique_requirement=unique_requirement, linear_default=True)) for r in same if r.kind in kinds]
         confirmed = [r for r, match in matches if match is True]
         if not confirmed:
             if not part or any(r.kind in kinds for r in unbound) or scanned:
