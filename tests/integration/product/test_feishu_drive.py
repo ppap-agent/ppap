@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from product.feishu import UserTokens
 from product.feishu_drive import (
     Attempt,
+    FeishuGrantMissing,
     FetchMode,
     FetchPlan,
     PermanentFailure,
@@ -81,6 +82,37 @@ class DriveDownloadTests(unittest.TestCase):
         self.assertIn("HTTP 404", message)
         self.assertTrue("99912345" in message or "not found" in message)
         self.assertNotIn("所有下载方式均失败", message)
+
+    def test_a_scope_never_granted_stops_every_import_step_without_retrying(self):
+        # Feishu 99991679: only signing in again helps, so each step says so at once (the API answers
+        # feishu_user_token_missing) instead of a generic download or export failure.
+        denied = {"code": 99991679, "msg": "Unauthorized"}
+
+        def meta(kind):
+            return {"code": 0, "data": {"metas": [{"doc_type": kind, "title": "x", "doc_token": "t"}]}}
+
+        for stage, calls_made in (("meta", 1), ("download", 2), ("export_create", 2), ("export_poll", 3), ("export_download", 4)):
+            calls = []
+
+            def provider(request, stage=stage, calls=calls):
+                path = request.url.path
+                calls.append(path)
+                if path.endswith("metas/batch_query"):
+                    return httpx.Response(400, json=denied) if stage == "meta" else httpx.Response(200, json=meta("file" if stage == "download" else "docx"))
+                if path.endswith("/export_tasks"):
+                    return httpx.Response(400, json=denied) if stage == "export_create" else httpx.Response(200, json={"code": 0, "data": {"ticket": "k"}})
+                if "/export_tasks/file/" in path:
+                    return httpx.Response(403, json=denied)
+                if "/export_tasks/" in path:
+                    ready = {"code": 0, "data": {"job_status": 0, "result": {"file_token": "e"}}}
+                    return httpx.Response(400, json=denied) if stage == "export_poll" else httpx.Response(200, json=ready)
+                assert path.endswith("/download")
+                return httpx.Response(400, json=denied)
+
+            with self.subTest(stage), httpx.Client(transport=httpx.MockTransport(provider)) as http:
+                with self.assertRaises(FeishuGrantMissing):
+                    import_drive_material(http, "token", "t", None, sleeper=lambda _ms: None)
+                self.assertEqual(len(calls), calls_made)
 
 
 class _DriveMock:

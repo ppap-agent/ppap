@@ -8,7 +8,7 @@ import threading
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from product import template_library as library
-from product.feishu_drive import FeishuMetaError, list_drive_folder
+from product.feishu_drive import FeishuGrantMissing, FeishuMetaError, list_drive_folder
 from product.feishu_personal_upload import PersonalDriveClient
 from product.files import attachment_content_disposition
 from product.logs import emit
@@ -118,9 +118,9 @@ def register_template_routes(app, store, session_of, http, settings):
                 PersonalDriveClient(http, token),
                 lambda folder_token, page: list_drive_folder(http, token, folder_token, page),
             )
-        except FeishuMetaError as exc:
-            if str(exc) == "feishu_reauthorize":
-                return JSONResponse({"error": "feishu_user_token_missing"}, status_code=409)
+        except FeishuGrantMissing:
+            return JSONResponse({"error": "feishu_user_token_missing"}, status_code=409)
+        except FeishuMetaError:
             return JSONResponse({"error": "feishu_folder_failed"}, status_code=502)
         except ValueError as exc:
             code = "template_folder_too_large" if str(exc) == "folder_too_large" else "invalid_folder_token"

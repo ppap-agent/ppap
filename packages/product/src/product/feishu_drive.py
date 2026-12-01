@@ -40,6 +40,15 @@ class FeishuMetaError(Exception):
 MISSING_USER_GRANT = 99991679
 
 
+class FeishuGrantMissing(Exception):
+    """The person's token lacks a scope this call needs; only signing in again fixes it, so it is never retried."""
+
+
+def _require_grant(body: dict) -> None:
+    if body.get("code") == MISSING_USER_GRANT:
+        raise FeishuGrantMissing("feishu_user_token_missing")
+
+
 class FeishuExportError(Exception):
     pass
 
@@ -168,6 +177,8 @@ def retry(factory, max_attempts: int, sleep_ms: int, sleeper: Sleeper | None):
     for attempt in range(1, max_attempts + 1):
         try:
             last = factory(attempt)
+        except FeishuGrantMissing:
+            raise
         except Exception as exc:
             last = Attempt.io(str(exc) or None)
         if last is not None and last.success():
@@ -236,8 +247,7 @@ def list_drive_folder(http, access_token: str, folder_token: str = "", page_toke
     try:
         response = http.get(OPEN_API + "/drive/v1/files", params=params, headers=_auth_headers(access_token), timeout=20)
         body = _response_json(response)
-        if body.get("code") == MISSING_USER_GRANT:
-            raise FeishuMetaError("feishu_reauthorize")
+        _require_grant(body)
         if response.status_code != 200 or body.get("code") != 0:
             raise FeishuMetaError("feishu_folder_failed")
         data = body.get("data") or {}
@@ -255,7 +265,7 @@ def list_drive_folder(http, access_token: str, folder_token: str = "", page_toke
             ],
             "next_page_token": next_page,
         }
-    except FeishuMetaError:
+    except (FeishuMetaError, FeishuGrantMissing):
         raise
     except Exception:
         raise FeishuMetaError("feishu_folder_failed") from None
@@ -333,6 +343,7 @@ def try_get_file_meta(http, access_token: str, file_token: str, doc_type: str) -
         body = _response_json(response)
     except Exception:
         return None
+    _require_grant(body)
     if body.get("code") not in (0, None):
         return None
     data_value = body.get("data")
@@ -402,6 +413,7 @@ def _download_attempt(http, url: str, access_token: str, attempt: int) -> Attemp
         name = filename_from_content_disposition(headers.get("content-disposition"))
         content_type = safe_content_type(headers.get("content-type"))
         return Attempt.ok((data, name, content_type))
+    _require_grant(_response_json(response))
     return Attempt.http(status, _response_text(response))
 
 
@@ -439,6 +451,7 @@ def create_export_task(http, access_token: str, file_token: str, doc_type: str) 
         body = _response_json(response)
     except Exception as exc:
         raise FeishuExportError("创建导出任务失败, fileType=" + doc_type) from exc
+    _require_grant(body)
     data_value = body.get("data")
     data = data_value if isinstance(data_value, dict) else {}
     ticket = data.get("ticket") if body.get("code") in (0, None) else None
@@ -466,9 +479,10 @@ def poll_export_task(
             sleep(sleep_ms)
             continue
         status = int(getattr(response, "status_code", 0) or 0)
+        body = _response_json(response)
+        _require_grant(body)
         if status < 200 or status >= 300:
             raise FeishuExportError("查询导出任务失败:fileToken: " + file_token + "  HTTP " + str(status))
-        body = _response_json(response)
         if body.get("code") not in (0, None):
             raise FeishuExportError("查询导出任务失败: " + str(body.get("msg") or ""))
         data_value = body.get("data")
@@ -504,6 +518,7 @@ def download_exported_file(http, access_token: str, exported_file_token: str) ->
         raise FeishuExportError("无法下载导出文件, exportedFileToken=" + exported_file_token) from exc
     status = int(getattr(response, "status_code", 0) or 0)
     if status < 200 or status >= 300:
+        _require_grant(_response_json(response))
         raise FeishuExportError("无法下载导出文件, exportedFileToken=" + exported_file_token)
     data = _response_bytes(response)
     if len(data) > MAX_UPLOAD_BYTES:
@@ -681,6 +696,7 @@ def _fetch_docx_blocks(http, access_token: str, file_token: str) -> list:
             body = _response_json(response)
         except Exception as exc:
             raise FeishuDocLinksError("feishu_doc_links_failed") from exc
+        _require_grant(body)
         status = int(getattr(response, "status_code", 0) or 0)
         if status < 200 or status >= 300:
             raise FeishuDocLinksError("feishu_doc_links_failed")

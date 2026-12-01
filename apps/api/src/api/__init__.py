@@ -38,6 +38,7 @@ from product.feishu import (
 from product.feishu_drive import (
     FeishuDocLinksError,
     FeishuExportError,
+    FeishuGrantMissing,
     FeishuMetaError,
     PermanentFailure,
     UnsupportedDocType,
@@ -724,6 +725,8 @@ def create_app(
         return body
 
     def feishu_material_error(exc: Exception) -> JSONResponse | None:
+        if isinstance(exc, FeishuGrantMissing):
+            return JSONResponse({"error": "feishu_user_token_missing"}, status_code=409)
         if isinstance(exc, UnsupportedDocType):
             return JSONResponse({"error": "unsupported_doc_type"}, status_code=400)
         if isinstance(exc, FeishuMetaError):
@@ -769,9 +772,9 @@ def create_app(
             return JSONResponse(list_drive_folder(http, session.access_token, folder_token, page_token))
         except ValueError:
             return JSONResponse({"error": "invalid_folder_query"}, status_code=400)
-        except FeishuMetaError as exc:
-            if str(exc) == "feishu_reauthorize":
-                return JSONResponse({"error": "feishu_user_token_missing"}, status_code=409)
+        except FeishuGrantMissing:
+            return JSONResponse({"error": "feishu_user_token_missing"}, status_code=409)
+        except FeishuMetaError:
             return JSONResponse({"error": "feishu_folder_failed"}, status_code=502)
 
     @app.get("/integrations/feishu/root-folder", response_model=wc.DriveFile)
@@ -844,6 +847,8 @@ def create_app(
             if str(exc) == "invalid_file_token":
                 return JSONResponse({"error": "invalid_file_token"}, status_code=400)
             raise
+        except FeishuGrantMissing:
+            return JSONResponse({"error": "feishu_user_token_missing"}, status_code=409)
         except FeishuDocLinksError:
             return JSONResponse({"error": "feishu_doc_links_failed"}, status_code=502)
         return JSONResponse(

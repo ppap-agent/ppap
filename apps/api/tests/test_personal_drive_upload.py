@@ -176,7 +176,7 @@ def test_overlapping_handlers_finish_once_and_receipts_remain_private(auth_store
 
 def test_a_scope_the_person_never_granted_asks_them_to_sign_in_again(auth_store_factory):
     # A person who first signed in while sign-in asked for too little holds no Drive scope (Feishu 99991679):
-    # choosing a folder or a Feishu file says "sign in again", not a generic failure.
+    # choosing a folder, importing a Feishu file or reading a document's links says "sign in again", not a generic failure.
     store = auth_store_factory(Settings(feishu_app_id="personal-drive-test"), reset=False, role="api")
     principal = store.upsert_feishu_identity("personal-drive-" + uuid.uuid4().hex, "owner")
     now = datetime.now(timezone.utc)
@@ -187,6 +187,7 @@ def test_a_scope_the_person_never_granted_asks_them_to_sign_in_again(auth_store_
 
     with httpx.Client(transport=httpx.MockTransport(provider)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         client.cookies.set(SESSION_COOKIE, store.create_session(principal, tokens))
-        for path in ("/integrations/feishu/root-folder", "/integrations/feishu/files"):
-            response = client.get(path)
+        responses = [client.get(path) for path in ("/integrations/feishu/root-folder", "/integrations/feishu/files", "/integrations/feishu/docs/links?file_token=doc123")]
+        responses.append(client.post("/integrations/feishu/files/import", json={"file_token": "file123", "doc_type": "file"}))
+        for response in responses:
             assert (response.status_code, response.json()) == (409, {"error": "feishu_user_token_missing"})
