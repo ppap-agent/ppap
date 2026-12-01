@@ -354,6 +354,8 @@ def state(name: str) -> dict[str, Any]:
         "seconds": earlier + (_sitting(name, container == "exited") if container else 0),
         "concurrency": json.loads((out / "meta.json").read_text(encoding="utf-8"))["concurrency"],
         "batches": batches,
+        # Once through: how many of the compared rows agree with the reference.
+        **({key: json.loads((out / "summary.json").read_text(encoding="utf-8"))[key] for key in ("rows", "agree")} if stage == "finished" else {}),
     }
 
 

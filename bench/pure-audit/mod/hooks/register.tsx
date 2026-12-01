@@ -31,10 +31,20 @@ const view = atom({ plugin: 'pure-audit', key: 'view' } as const, initial, {
 const STATE: Record<Status['state'], string> = {
   absent: '还没有开始',
   running: '正在审',
-  winding_down: '收尾中：正在审的审完就停',
-  ended: '已停下，正在整理结果',
+  winding_down: '收尾中',
+  ended: '正在整理结果',
   paused: '已暂停',
   finished: '已跑完',
+}
+
+// The dot beside the state: at work, winding down, at rest.
+const TONE: Record<Status['state'], string> = {
+  absent: 'inactive',
+  running: 'success',
+  winding_down: 'warning',
+  ended: 'warning',
+  paused: 'inactive',
+  finished: 'success',
 }
 
 function clock(seconds: number): string {
@@ -128,87 +138,171 @@ export const register: Register = on => {
 
     if (now === null) {
       return (
-        <Box flexDirection="column">
+        <Box flexDirection="column" padding="md" gap="sm">
           <Text dimColor>正在读取状态…</Text>
-          {error !== '' && <Text color="red">{error}</Text>}
+          {error !== '' && <Text color="error">{error}</Text>}
         </Box>
       )
     }
 
     const total = now.total ?? 0
     const done = now.done ?? 0
+    const left = total - done
+    const seconds = now.seconds ?? 0
+    const workers = now.concurrency ?? 0
     const live = now.state === 'running' || now.state === 'winding_down'
-    const canStart = now.state === 'absent' || now.state === 'paused'
-    const open = (now.batches ?? []).filter(b => !b.closed && b.total > 0)
+    const idle = busy === ''
+    const batches = (now.batches ?? []).filter(b => b.total > 0)
+    const through = batches.filter(b => b.closed).length
+    // Under way first, then not begun; the ones through are only counted.
+    const open = batches
+      .filter(b => !b.closed)
+      .sort((a, b) => Number(b.done > 0) - Number(a.done > 0))
+    // A pace is only worth showing once enough clauses stand behind it.
+    const remaining =
+      now.state === 'running' && done >= 8 && left > 0
+        ? clock(Math.round((seconds / done) * left))
+        : ''
+
+    const hint: Record<Status['state'], string> = {
+      absent:
+        '审全部批次，对照修订 5 基准，大约 5 到 10 小时。第一次启动要先重建镜像，几分钟后才开始审。',
+      running: `「审完手上的再停」不浪费已花的费用，最长约等 10 分钟。「立即停止」会让正在审的最多 ${workers} 条下次重审。`,
+      winding_down: '正在审的条款审完后自动停下。等不及可以立即停止。',
+      ended: '正在收日志、出汇总。',
+      paused: `继续后只审还没有结论的 ${left} 条，已有结论的不重审。`,
+      finished:
+        now.rows !== undefined
+          ? `${now.agree} / ${now.rows} 行与参考一致。汇总在 bench/pure-audit/runs/${now.name}/summary.md。`
+          : '',
+    }
+
+    const stat = (label: string, value: string) => (
+      <Box flexDirection="column">
+        <Text size="caption" dimColor>
+          {label}
+        </Text>
+        <Text tabular>{value}</Text>
+      </Box>
+    )
 
     return (
-      <Box flexDirection="column" gap={1}>
-        <Box flexDirection="column">
-          <Text bold>{now.name}</Text>
-          <Text>{busy !== '' ? busy : STATE[now.state]}</Text>
+      <Box flexDirection="column" padding="md" gap="md">
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+          <Box flexDirection="row" gap="sm" alignItems="center">
+            <Text color={idle ? TONE[now.state] : 'warning'}>●</Text>
+            <Text weight="semibold">{idle ? STATE[now.state] : busy}</Text>
+          </Box>
+          <Text size="caption" mono dimColor>
+            {now.name}
+          </Text>
         </Box>
 
         {now.state !== 'absent' && (
-          <Box flexDirection="column">
+          <Box
+            flexDirection="column"
+            gap="sm"
+            padding="md"
+            borderStyle="round"
+            borderDimColor
+          >
+            <Box flexDirection="row" gap="sm" alignItems="flex-end">
+              <Text size="title" weight="bold" tabular>
+                {String(done)}
+              </Text>
+              <Text dimColor tabular>
+                / {total} 条已有结论
+              </Text>
+            </Box>
             <Progress
-              label="已有结论"
+              label="已有结论的条款"
               value={done}
               max={Math.max(1, total)}
               valueText={`${done} / ${total}`}
             />
-            <Text dimColor>
-              已用 {clock(now.seconds ?? 0)}
-              {(now.unaudited ?? 0) > 0 ? `，${now.unaudited} 条没审出结论` : ''}
-            </Text>
+            <Box flexDirection="row" gap="lg">
+              {stat('已用', clock(seconds))}
+              {remaining !== '' && stat('按目前速度还需', remaining)}
+              {stat('同时审', `${workers} 条`)}
+              {(now.unaudited ?? 0) > 0 && stat('没审出结论', `${now.unaudited} 条`)}
+            </Box>
           </Box>
         )}
 
-        <Box flexDirection="row" gap={1}>
-          {canStart && busy === '' && (
-            <Button
-              key="start"
-              onPress={() =>
-                command(
-                  $,
-                  now.state === 'absent' ? '正在准备并启动…' : '正在继续…',
-                  now.state === 'absent' ? FIRST_START : ['resume', RUN],
-                  600_000,
-                )
-              }
-            >
-              {now.state === 'absent' ? '开始' : '继续'}
-            </Button>
+        <Box flexDirection="column" gap="sm">
+          {idle && (
+            <Box flexDirection="row" gap="sm">
+              {(now.state === 'absent' || now.state === 'paused') && (
+                <Button
+                  key="start"
+                  variant="primary"
+                  onPress={() =>
+                    command(
+                      $,
+                      now.state === 'absent' ? '正在准备并启动…' : '正在继续…',
+                      now.state === 'absent' ? FIRST_START : ['resume', RUN],
+                      600_000,
+                    )
+                  }
+                >
+                  {now.state === 'absent' ? '开始' : '继续'}
+                </Button>
+              )}
+              {now.state === 'running' && (
+                <Button
+                  key="pause"
+                  variant="primary"
+                  onPress={() => command($, '正在请求收尾…', ['pause', RUN], 60_000)}
+                >
+                  审完手上的再停
+                </Button>
+              )}
+              {live && (
+                <Button
+                  key="stop"
+                  variant="secondary"
+                  onPress={() => command($, '正在停止…', ['stop', RUN], 300_000)}
+                >
+                  立即停止
+                </Button>
+              )}
+            </Box>
           )}
-          {now.state === 'running' && busy === '' && (
-            <Button
-              key="pause"
-              onPress={() => command($, '正在请求收尾…', ['pause', RUN], 60_000)}
-            >
-              审完手上的再停
-            </Button>
-          )}
-          {live && busy === '' && (
-            <Button
-              key="stop"
-              onPress={() => command($, '正在停止…', ['stop', RUN], 300_000)}
-            >
-              立即停止
-            </Button>
+          {hint[now.state] !== '' && (
+            <Text size="caption" dimColor>
+              {hint[now.state]}
+            </Text>
           )}
         </Box>
 
-        {live && open.length > 0 && (
-          <Box flexDirection="column">
-            <Text dimColor>没跑完的批次</Text>
-            {open.slice(0, 12).map(b => (
-              <Text>
-                {b.done}/{b.total} {b.batch}
-              </Text>
+        {now.state !== 'absent' && now.state !== 'finished' && batches.length > 0 && (
+          <Box flexDirection="column" gap="xs">
+            <Text size="caption" dimColor>
+              批次 · 已跑完 {through} / {batches.length}
+            </Text>
+            {open.slice(0, 10).map(b => (
+              <Box flexDirection="row" justifyContent="space-between" gap="md">
+                <Text wrap="truncate-end" dimColor={b.done === 0}>
+                  {b.batch}
+                </Text>
+                <Text mono tabular dimColor={b.done === 0}>
+                  {b.done}/{b.total}
+                </Text>
+              </Box>
             ))}
+            {open.length > 10 && (
+              <Text size="caption" dimColor>
+                还有 {open.length - 10} 批没开始
+              </Text>
+            )}
           </Box>
         )}
 
-        {error !== '' && <Text color="red">{error}</Text>}
+        {error !== '' && (
+          <Box padding="sm" borderStyle="round" borderColor="error">
+            <Text color="error">{error}</Text>
+          </Box>
+        )}
       </Box>
     )
   })

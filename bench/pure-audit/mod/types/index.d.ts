@@ -17,6 +17,9 @@ export type Status = {
   seconds?: number
   concurrency?: number
   batches?: Batch[]
+  /** Once finished: rows compared with the reference, and how many agree. */
+  rows?: number
+  agree?: number
 }
 
 /** What the pane draws: the last status read, the command under way, the last failure. */
