@@ -38,13 +38,32 @@ const STATE: Record<Status['state'], string> = {
 }
 
 // The dot beside the state: at work, winding down, at rest.
-const TONE: Record<Status['state'], string> = {
+const TONE: Record<Status['state'], keyof typeof BAR> = {
   absent: 'inactive',
   running: 'success',
   winding_down: 'warning',
   ended: 'warning',
   paused: 'inactive',
   finished: 'success',
+}
+
+// The small bar of a batch row is a picture, and a picture takes no theme
+// colour: these read on a dark and on a light pane alike.
+const BAR: Record<'success' | 'warning' | 'inactive', string> = {
+  success: '#10b981',
+  warning: '#f59e0b',
+  inactive: '#8b949e',
+}
+
+function bar(done: number, total: number, tone: keyof typeof BAR): string {
+  const width = 72
+  const filled = total > 0 ? Math.round((Math.min(done, total) / total) * width) : 0
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="4" viewBox="0 0 ${width} 4">` +
+    `<rect width="${width}" height="4" rx="2" fill="#8b949e" fill-opacity="0.28"/>` +
+    (filled > 0 ? `<rect width="${Math.max(4, filled)}" height="4" rx="2" fill="${BAR[tone]}"/>` : '') +
+    `</svg>`
+  )
 }
 
 function clock(seconds: number): string {
@@ -133,7 +152,10 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button, Progress } = $.ui.resolve(e)
+    const elements = $.ui.resolve(e)
+    const { Box, Text, Button, Progress } = elements
+    // A terminal has no pictures: there a batch row goes without its small bar.
+    const Svg = 'Svg' in elements ? elements.Svg : null
     const { status: now, busy, error } = await read($, view)
 
     if (now === null) {
@@ -171,18 +193,18 @@ export const register: Register = on => {
       winding_down: '正在审的条款审完后自动停下。等不及可以立即停止。',
       ended: '正在收日志、出汇总。',
       paused: `继续后只审还没有结论的 ${left} 条，已有结论的不重审。`,
-      finished:
-        now.rows !== undefined
-          ? `${now.agree} / ${now.rows} 行与参考一致。汇总在 bench/pure-audit/runs/${now.name}/summary.md。`
-          : '',
+      finished: '',
     }
 
-    const stat = (label: string, value: string) => (
-      <Box flexDirection="column">
+    const tone = idle ? TONE[now.state] : 'warning'
+    const stat = (label: string, value: string, color?: string) => (
+      <Box flexDirection="column" width="50%">
         <Text size="caption" dimColor>
           {label}
         </Text>
-        <Text tabular>{value}</Text>
+        <Text tabular color={color}>
+          {value}
+        </Text>
       </Box>
     )
 
@@ -190,8 +212,10 @@ export const register: Register = on => {
       <Box flexDirection="column" padding="md" gap="md">
         <Box flexDirection="row" justifyContent="space-between" alignItems="center">
           <Box flexDirection="row" gap="sm" alignItems="center">
-            <Text color={idle ? TONE[now.state] : 'warning'}>●</Text>
-            <Text weight="semibold">{idle ? STATE[now.state] : busy}</Text>
+            <Text color={tone}>{now.state === 'finished' && idle ? '✓' : '●'}</Text>
+            <Text size="heading" weight="bold" color={tone === 'inactive' ? undefined : tone}>
+              {idle ? STATE[now.state] : busy}
+            </Text>
           </Box>
           <Text size="caption" mono dimColor>
             {now.name}
@@ -201,7 +225,7 @@ export const register: Register = on => {
         {now.state !== 'absent' && (
           <Box
             flexDirection="column"
-            gap="sm"
+            gap="md"
             padding="md"
             borderStyle="round"
             borderDimColor
@@ -219,12 +243,17 @@ export const register: Register = on => {
               value={done}
               max={Math.max(1, total)}
               valueText={`${done} / ${total}`}
+              color={tone}
             />
-            <Box flexDirection="row" gap="lg">
-              {stat('已用', clock(seconds))}
-              {remaining !== '' && stat('按目前速度还需', remaining)}
-              {stat('同时审', `${workers} 条`)}
-              {(now.unaudited ?? 0) > 0 && stat('没审出结论', `${now.unaudited} 条`)}
+            <Box flexDirection="column" gap="sm">
+              <Box flexDirection="row">
+                {stat('已用', clock(seconds))}
+                {stat('按目前速度还需', remaining !== '' ? remaining : '—')}
+              </Box>
+              <Box flexDirection="row">
+                {stat('同时审', `${live ? workers : 0} 条`, live ? tone : undefined)}
+                {stat('没审出结论', `${now.unaudited ?? 0} 条`)}
+              </Box>
             </Box>
           </Box>
         )}
@@ -268,10 +297,24 @@ export const register: Register = on => {
               )}
             </Box>
           )}
-          {hint[now.state] !== '' && (
-            <Text size="caption" dimColor>
-              {hint[now.state]}
-            </Text>
+          {now.state === 'finished' && now.rows !== undefined ? (
+            <Box flexDirection="column" gap="xs" padding="md" borderStyle="round" borderDimColor>
+              <Box flexDirection="row" gap="sm" alignItems="center">
+                <Text color="success">●</Text>
+                <Text color="success" tabular>
+                  {now.agree} / {now.rows} 行与参考一致
+                </Text>
+              </Box>
+              <Text size="caption" mono dimColor wrap="truncate-end">
+                runs/{now.name}/summary.md
+              </Text>
+            </Box>
+          ) : (
+            hint[now.state] !== '' && (
+              <Text size="caption" dimColor>
+                {hint[now.state]}
+              </Text>
+            )
           )}
         </Box>
 
@@ -281,13 +324,25 @@ export const register: Register = on => {
               批次 · 已跑完 {through} / {batches.length}
             </Text>
             {open.slice(0, 10).map(b => (
-              <Box flexDirection="row" justifyContent="space-between" gap="md">
-                <Text wrap="truncate-end" dimColor={b.done === 0}>
-                  {b.batch}
-                </Text>
-                <Text mono tabular dimColor={b.done === 0}>
-                  {b.done}/{b.total}
-                </Text>
+              <Box flexDirection="row" alignItems="center" gap="md">
+                <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                  <Text wrap="truncate-end" dimColor={b.done === 0}>
+                    {b.batch}
+                  </Text>
+                </Box>
+                {Svg !== null && (
+                  <Svg
+                    source={bar(b.done, b.total, tone)}
+                    alt={`${b.done} / ${b.total}`}
+                    width={72}
+                    height={4}
+                  />
+                )}
+                <Box minWidth={6} justifyContent="flex-end">
+                  <Text mono tabular dimColor={b.done === 0}>
+                    {b.done}/{b.total}
+                  </Text>
+                </Box>
               </Box>
             ))}
             {open.length > 10 && (

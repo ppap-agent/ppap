@@ -45,6 +45,8 @@ test('at work: both ways to stop are offered, and the pace is shown', async ($, 
   // The batch that is through is counted, not listed.
   expect(await ui.find({ type: 'Text', text: /已跑完 1 \/ 3/ })).toBeTruthy()
   expect(await ui.find({ type: 'Text', text: /F01RD0YA40/ })).toBeFalsy()
+  // Each batch still open carries its small bar.
+  expect(await ui.find({ type: 'Svg' })).toBeTruthy()
   await ui.unmount()
 })
 
