@@ -4,6 +4,15 @@
     eval.py run --corpus li --all
     eval.py report RUN [RUN ...] [--deep bench/deep-audit/runs/NAME]
 
+A run is one container named after it, so it can be left alone and steered from outside:
+
+    eval.py run ... --name RUN --detach     start it and return
+    eval.py status RUN                      where it stands, as JSON
+    eval.py pause RUN                       wind down: sittings under way finish, no new one starts
+    eval.py stop RUN                        stop now: clauses under way are audited again next time
+    eval.py resume RUN                      take it up again with the options it was started with
+    eval.py finish RUN                      after it ended on its own: keep its log, write the report
+
 A rulebook revision's reference judgments are a model's: the report shows differences, not accuracy.
 A corpus (``assets/corpus/<customer>-oracle.csv``) carries a person's judgments on that customer's samples.
 """
@@ -14,12 +23,14 @@ import argparse
 import csv
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -173,7 +184,13 @@ def run(args: argparse.Namespace) -> None:
         sys.exit("用 --revision 或 --corpus 指定对照的来源，二者取一")
     if args.clauses and not args.revision:
         sys.exit("--clauses 只和 --revision 一起用")
-    chosen = [json.loads(line) for line in Path(args.rows).read_text(encoding="utf-8").splitlines() if line.strip()] if args.rows else []
+    if args.detach and args.repeat > 1:
+        sys.exit("--detach 一次只起一个运行，不和 --repeat 一起用")
+    if getattr(args, "chosen", None) is not None:
+        # A run taken up again audits the rows it was started with, whether or not the file that listed them is still there.
+        chosen = args.chosen
+    else:
+        chosen = [json.loads(line) for line in Path(args.rows).read_text(encoding="utf-8").splitlines() if line.strip()] if args.rows else []
     given = compared({"revision": args.revision, "corpus": args.corpus, "clauses": args.clauses, "only": args.only, "rows": chosen})
     reading: dict[str, Path] = {}
     if args.reading_from:
@@ -198,6 +215,10 @@ def run(args: argparse.Namespace) -> None:
         out = HERE / "runs" / name
         if out.exists() and not args.resume:
             sys.exit(f"已有同名运行：{out}（接着跑用 --resume）")
+        if _container_state(name) == "running":
+            sys.exit(f"{name} 正在跑；先 pause 或 stop")
+        if _container_state(name) == "exited":
+            collect(out, quiet=True)
         if (out / "meta.json").is_file() and json.loads((out / "meta.json").read_text(encoding="utf-8")).get("clauses") != args.clauses:
             sys.exit(f"{out} 是按另一版条文跑的，不能接着跑；换一个 --name")
         out.mkdir(parents=True, exist_ok=True)
@@ -218,6 +239,8 @@ def run(args: argparse.Namespace) -> None:
             "read": not args.no_read,
             "challenge": args.challenge,
             "experience": bool(args.experience),
+            # Everything `resume` needs to start the same run again.
+            "options": {key: value for key, value in vars(args).items() if key not in ("run", "command", "chosen", "rows", "resume", "build", "detach", "repeat", "name")},
             "commit": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
         }
         (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -233,7 +256,9 @@ def run(args: argparse.Namespace) -> None:
                 (work / "names.json").write_text(json.dumps(names[batch], ensure_ascii=False, indent=1), encoding="utf-8")
         # One container for the whole run: every batch draws on the same pool of auditors.
         env_file = _environment(main)
-        command = ["docker", "run", "--rm", "--user", "10001:10001", "--env-file", env_file, "-e", "AUDITOR_PI_SOURCE=/pi"]
+        (out / "hold").unlink(missing_ok=True)
+        # Detached and named after the run: it outlives whoever started it, and pause, stop and status find it by name.
+        command = ["docker", "run", "--detach", "--name", _container(name), "--user", "10001:10001", "--env-file", env_file, "-e", "AUDITOR_PI_SOURCE=/pi"]
         command += ["-v", f"{main / '.pi' / 'agent'}:/pi:ro", "-v", f"{out}:/work/run"]
         if args.source:
             command += ["-v", f"{ROOT / 'packages' / 'auditor' / 'src'}:/opt/auditor:ro"]
@@ -245,32 +270,159 @@ def run(args: argparse.Namespace) -> None:
             experience.mkdir(parents=True, exist_ok=True)
             command += ["-v", f"{experience}:/work/experience"]
             options += ["--experience", "/work/experience"]
-        started = time.time()
         try:
-            done = subprocess.run([*command, image, *(f"/work/run/batch-{number:0{width}d}" for number in range(1, len(args.batch) + 1)), *options], capture_output=True, text=True)
+            # The container has read the environment file by the time a detached start returns.
+            subprocess.run([*command, image, *(f"/work/run/batch-{number:0{width}d}" for number in range(1, len(args.batch) + 1)), *options], capture_output=True, text=True, check=True)
+        except subprocess.CalledProcessError as error:
+            sys.exit(f"容器没有起来：{error.stderr.strip()[-500:]}")
         finally:
             os.unlink(env_file)
+        if args.detach:
+            print(f"{name} 已在后台开始；看进度用 status，暂停用 pause 或 stop")
+            return
+        try:
+            subprocess.run(["docker", "wait", _container(name)], capture_output=True)
+        except KeyboardInterrupt:
+            sys.exit(f"\n{name} 还在后台跑；暂停用 pause 或 stop，跑完后用 finish 出汇总")
+        collect(out)
+
+
+def _container(name: str) -> str:
+    return "pure-audit-" + re.sub(r"[^0-9A-Za-z_.-]+", "-", name)
+
+
+def _container_state(name: str) -> str:
+    """ "running", "exited" (ended, its log not yet kept), or "" when there is none."""
+    done = subprocess.run(["docker", "inspect", "-f", "{{.State.Status}}", _container(name)], capture_output=True, text=True)
+    if done.returncode:
+        return ""
+    return "exited" if done.stdout.strip() in ("exited", "dead") else "running"
+
+
+def _clock(stamp: str) -> datetime:
+    return datetime.fromisoformat(re.sub(r"\.\d+", "", stamp.strip()).replace("Z", "+00:00"))
+
+
+def _sitting(name: str, ended: bool) -> int:
+    """Seconds the run's container has been at work, or was when it ended."""
+    times = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}} {{.State.FinishedAt}}", _container(name)], capture_output=True, text=True).stdout.split()
+    if len(times) != 2:
+        return 0
+    begun = _clock(times[0])
+    return max(0, round(((_clock(times[1]) if ended else datetime.now(begun.tzinfo)) - begun).total_seconds()))
+
+
+def _progress(out: Path) -> list[dict[str, Any]]:
+    """Per batch: how many clauses the run is to audit and how many have a verdict. Read from the run's own files."""
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    width = max(2, len(str(len(meta["batches"]))))
+    rows = []
+    for number, batch in enumerate(meta["batches"], 1):
+        work = out / f"batch-{number:0{width}d}"
+        spec = json.loads((work / "batch.json").read_text(encoding="utf-8")) if (work / "batch.json").is_file() else {"targets": []}
+        total = sum(len(target["rules"]["rules"]) for target in spec["targets"])
+        done = unaudited = 0
+        for kept in work.glob("audits/*/*/result.json"):
+            if json.loads(kept.read_text(encoding="utf-8"))["row"].get("unaudited"):
+                unaudited += 1
+            else:
+                done += 1
+        rows.append({"batch": batch, "total": total, "done": done, "unaudited": unaudited, "closed": (work / "results.json").is_file()})
+    return rows
+
+
+def state(name: str) -> dict[str, Any]:
+    """Where a run stands, derived from the container and the run's files: nothing is kept on the side."""
+    out = HERE / "runs" / name
+    if not (out / "meta.json").is_file():
+        return {"name": name, "state": "absent"}
+    container = _container_state(name)
+    batches = _progress(out)
+    if container == "running":
+        stage = "winding_down" if (out / "hold").exists() else "running"
+    elif container == "exited":
+        stage = "ended"
+    else:
+        stage = "finished" if all(row["closed"] for row in batches) and (out / "summary.json").is_file() else "paused"
+    earlier = sum(json.loads((out / "wall.json").read_text(encoding="utf-8"))) if (out / "wall.json").is_file() else 0
+    return {
+        "name": name,
+        "state": stage,
+        "total": sum(row["total"] for row in batches),
+        "done": sum(row["done"] for row in batches),
+        "unaudited": sum(row["unaudited"] for row in batches),
+        "seconds": earlier + (_sitting(name, container == "exited") if container else 0),
+        "concurrency": json.loads((out / "meta.json").read_text(encoding="utf-8"))["concurrency"],
+        "batches": batches,
+    }
+
+
+def collect(out: Path, quiet: bool = False) -> None:
+    """After the container ended: keep its log and its time, remove it, and write the results and the report."""
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    name = meta["name"]
+    container = _container_state(name)
+    if container == "running":
+        sys.exit(f"{name} 还在跑")
+    earlier = json.loads((out / "wall.json").read_text(encoding="utf-8")) if (out / "wall.json").is_file() else []
+    if container == "exited":
+        logs = subprocess.run(["docker", "logs", _container(name)], capture_output=True, text=True)
         with (out / "container.log").open("a", encoding="utf-8") as stream:
-            stream.write(done.stdout + done.stderr)
-        earlier = json.loads((out / "wall.json").read_text(encoding="utf-8")) if (out / "wall.json").is_file() else []
-        (out / "wall.json").write_text(json.dumps([*earlier, round(time.time() - started)]), encoding="utf-8")
-        rows: list[dict[str, Any]] = [{"kind": "run", "seconds": sum(earlier) + round(time.time() - started), "sittings": len(earlier) + 1}]
-        for number, batch in enumerate(args.batch, 1):
-            work = out / f"batch-{number:0{width}d}"
-            if not (work / "results.json").is_file():
+            stream.write(logs.stdout + logs.stderr)
+        earlier = [*earlier, _sitting(name, True)]
+        (out / "wall.json").write_text(json.dumps(earlier), encoding="utf-8")
+        subprocess.run(["docker", "rm", _container(name)], capture_output=True)
+    (out / "hold").unlink(missing_ok=True)
+    width = max(2, len(str(len(meta["batches"]))))
+    rows: list[dict[str, Any]] = [{"kind": "run", "seconds": sum(earlier), "sittings": len(earlier)}]
+    for number, batch in enumerate(meta["batches"], 1):
+        work = out / f"batch-{number:0{width}d}"
+        if not (work / "results.json").is_file():
+            if not quiet:
                 print(f"{batch}：没有跑完，见 {out / 'container.log'}", file=sys.stderr)
-                rows.append({"kind": "failed", "batch": batch})
-                continue
-            result = json.loads((work / "results.json").read_text(encoding="utf-8"))
-            rows.append({"kind": "batch", "batch": batch, "wall": result["wall"], "prepare": result["prepare"], "notes": result["notes"], "steps": result["other_steps"]})
-            for target in result["targets"]:
-                source = names[batch][target["name"]]
-                rows.append(
-                    {"kind": "file", "batch": batch, "file": source, "document_type": target["document_type"], "steps": target["steps"], "refused": target["refused"], "looks": target["looks"]}
-                )
-                rows += [{"kind": "verdict", "batch": batch, "file": source, **row} for row in target["rows"]]
-        (out / "results.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+            rows.append({"kind": "failed", "batch": batch})
+            continue
+        names = json.loads((work / "names.json").read_text(encoding="utf-8"))
+        result = json.loads((work / "results.json").read_text(encoding="utf-8"))
+        rows.append({"kind": "batch", "batch": batch, "wall": result["wall"], "prepare": result["prepare"], "notes": result["notes"], "steps": result["other_steps"]})
+        for target in result["targets"]:
+            source = names[target["name"]]
+            rows.append({"kind": "file", "batch": batch, "file": source, "document_type": target["document_type"], "steps": target["steps"], "refused": target["refused"], "looks": target["looks"]})
+            rows += [{"kind": "verdict", "batch": batch, "file": source, **row} for row in target["rows"]]
+    (out / "results.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
+    if not quiet:
         report(argparse.Namespace(runs=[str(out)], deep=None))
+
+
+def status(args: argparse.Namespace) -> None:
+    print(json.dumps(state(args.name), ensure_ascii=False))
+
+
+def pause(args: argparse.Namespace) -> None:
+    if _container_state(args.name) != "running":
+        sys.exit(f"{args.name} 没有在跑")
+    (HERE / "runs" / args.name / "hold").write_text("", encoding="utf-8")
+    print(f"{args.name}：正在审的审完就停，不再开始新的")
+
+
+def stop(args: argparse.Namespace) -> None:
+    if _container_state(args.name) != "running":
+        sys.exit(f"{args.name} 没有在跑")
+    subprocess.run(["docker", "stop", "--time", "5", _container(args.name)], capture_output=True)
+    collect(HERE / "runs" / args.name, quiet=True)
+    print(f"{args.name}：已停止；正在审的条款下次重审")
+
+
+def finish(args: argparse.Namespace) -> None:
+    collect(HERE / "runs" / args.name)
+
+
+def resume(args: argparse.Namespace) -> None:
+    path = HERE / "runs" / args.name / "meta.json"
+    meta = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if "options" not in meta:
+        sys.exit(f"{args.name} 没有记下启动时的选项（旧运行）；用 run … --resume 接着跑")
+    run(argparse.Namespace(**meta["options"], name=args.name, chosen=meta["rows"], rows=None, resume=True, build=False, detach=not args.wait, repeat=1))
 
 
 def _cost(steps: list[dict[str, Any]], prices: dict[str, Any], model: str) -> float:
@@ -495,7 +647,14 @@ def main() -> None:
     sub.add_argument("--image-tag", default="dev")
     sub.add_argument("--build", action="store_true", help="先重建镜像")
     sub.add_argument("--source", action="store_true", help="把工作区的 packages/auditor/src 挂进容器，免重建")
+    sub.add_argument("--detach", action="store_true", help="起了就返回，不等它跑完；之后用 status、pause、stop、resume、finish")
     sub.set_defaults(run=run)
+    for command, act in (("status", status), ("pause", pause), ("stop", stop), ("finish", finish), ("resume", resume)):
+        sub = commands.add_parser(command)
+        sub.add_argument("name")
+        if command == "resume":
+            sub.add_argument("--wait", action="store_true", help="等它跑完并出汇总，不立即返回")
+        sub.set_defaults(run=act)
     sub = commands.add_parser("report")
     sub.add_argument("runs", nargs="+")
     sub.add_argument("--deep", help="深度复核基准的一次运行目录，用来对照")

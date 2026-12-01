@@ -67,6 +67,34 @@ uv run --no-sync python bench/pure-audit/eval.py report bench/pure-audit/runs/tr
 
 给多个运行时，另列出结论不一致的行，以及其中通过与不通过互换的行。`--deep` 与一次深度复核运行逐行对照。
 
+## 后台运行、暂停与续跑
+
+一次运行是一个以运行名命名的容器（`pure-audit-<名称>`）。加 `--detach` 起了就返回，之后它不依赖启动它的终端或会话。
+
+```bash
+uv run --no-sync python bench/pure-audit/eval.py run --revision m5 --all --name m5-full --detach
+```
+
+| 命令 | 作用 |
+|---|---|
+| `status <名称>` | 当前状态，JSON：正在审、收尾中、已停下待整理、已暂停、已跑完，以及各批次已有结论的条款数 |
+| `pause <名称>` | 收尾暂停：正在审的条款审完，不再开始新的，容器自己退出。不浪费已花的费用 |
+| `stop <名称>` | 立即停止：正在审的条款作废，下次重审 |
+| `resume <名称>` | 用启动时的选项接着跑；已有结论的条款不重审。加 `--wait` 等它跑完 |
+| `finish <名称>` | 容器自己退出后收日志、出汇总。`stop` 和 `resume` 会自己做这一步 |
+
+状态都从容器和运行目录的文件推出，不另存。收尾暂停靠运行目录里的 `hold` 文件：容器里派发条款前先看它。续跑期间不要改固定要求，否则前后两段是两套规矩审出来的。
+
+### 进度面板
+
+[mod/](mod/) 是一个 Claude Code mod：在会话旁显示 `m5-full` 这次运行的进度，带「开始/继续」「审完手上的再停」「立即停止」三个按钮。它只调用上面的命令，关掉会话不影响运行。运行名和首次启动的选项写在 [mod/hooks/register.tsx](mod/hooks/register.tsx) 开头。
+
+```bash
+claude --plugin-dir bench/pure-audit/mod
+```
+
+桌面应用启动的会话用环境变量 `CLAUDE_CODE_PLUGIN_DIRS` 指到这个目录的绝对路径。面板没出现时输入 `/pure-audit` 打开。
+
 ## 看会话
 
 ```bash

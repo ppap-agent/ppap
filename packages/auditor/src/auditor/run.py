@@ -188,6 +188,14 @@ def prepare(batch: Path, files: list[dict[str, Any]], options: argparse.Namespac
     return {"seconds": round(time.monotonic() - started), **{key: sum(part.get(key, 0) for part in made) for key in ("pages", "pictures", "transcriptions")}}
 
 
+def held(batch: Path) -> bool:
+    """Whether the run was asked to wind down: sittings under way finish, no new one starts.
+
+    The request is a file named ``hold`` beside the batches, so whoever started the run can make it
+    from outside without reaching into the process."""
+    return (batch.parent / "hold").exists()
+
+
 def read_file(batch: Path, number: int, item: dict[str, Any], files: list[dict[str, Any]], kinds: dict[str, str], options: argparse.Namespace) -> dict[str, Any]:
     """One reader goes through one file and notes what the clause auditors will all need."""
     listed = [{"name": other["name"], "path": other["path"], "role": "target" if other["name"] == item["name"] else "other"} for other in files]
@@ -195,6 +203,8 @@ def read_file(batch: Path, number: int, item: dict[str, Any], files: list[dict[s
     kept = work / "step.json"
     if kept.is_file():
         return dict(json.loads(kept.read_text(encoding="utf-8")))
+    if held(batch):
+        return {"held": True, "file": item["name"]}
     prompt = _prompt("read", file=item["name"], outline=_outline(Task(work), item["name"]), seconds=options.read_seconds - GRACE)
     step = pi(batch, work, "read", prompt, options=options, thinking=options.thinking, seconds=options.read_seconds)
     lessons = Task(work).lessons()
@@ -296,6 +306,9 @@ def audit_clause(batch: Path, number: int, target: dict[str, Any], rule: dict[st
         settled = dict(json.loads(kept.read_text(encoding="utf-8")))
         if not settled["row"].get("unaudited"):
             return settled
+    if held(batch):
+        # Not started, so nothing is kept: the next sitting of this run takes it up.
+        return {"held": True}
     task = Task(work)
     # Clauses refer to one another: the document's whole set is at hand, so nobody goes looking for it elsewhere.
     (work / "clauses.json").write_text(json.dumps(target["rules"], ensure_ascii=False, indent=1), encoding="utf-8")
@@ -408,6 +421,10 @@ def audit_batch(batch: Path, options: argparse.Namespace, pool: ThreadPoolExecut
     futures = {(number, rule["id"]): pool.submit(audit_clause, batch, number, target, rule, files, kinds, options) for number, target, rule in jobs}
     done = {key: future.result() for key, future in futures.items()}
     auditing = round(time.monotonic() - auditing_started)
+    waiting = sum(1 for part in [*readers, *done.values()] if part.get("held"))
+    if waiting:
+        # Wound down before the batch was through: what was settled is kept clause by clause, the batch has no outcome yet.
+        return {"held": waiting, "targets": []}
     results = []
     for number, target in enumerate(targets, 1):
         parts = [done[(number, rule["id"])] for rule in target["rules"]["rules"]]
