@@ -126,7 +126,9 @@ def test_oauth_discovery_pkce_rotation_and_revocation(mcp_app):
         assert meta["authorization_servers"] == ["http://127.0.0.1:8080/oauth"]
         authorization_server = client.get("/.well-known/oauth-authorization-server/oauth").json()
         assert "none" in authorization_server["token_endpoint_auth_methods_supported"]
-        assert authorization_server["client_id_metadata_document_supported"] is True
+        # CIMD is accepted but not advertised while the server cannot reach claude.ai; clients register instead.
+        assert "client_id_metadata_document_supported" not in authorization_server
+        assert authorization_server["registration_endpoint"] == "http://127.0.0.1:8080/oauth/register"
         assert rpc(client, "invalid", "tools/list").status_code == 401
         cid, tokens, exchange = connection(client, store)
         assert client.post("/oauth/token", data=exchange).status_code == 400  # single use code
