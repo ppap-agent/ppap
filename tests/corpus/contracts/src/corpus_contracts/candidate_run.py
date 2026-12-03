@@ -1,11 +1,12 @@
 """Run candidate checker programs on real files and show what they conclude (docs/rules.md, step 7).
 
-A candidate is a checker leaf written against wording that is not frozen or not clarified yet. It is kept outside the
-installed tree, so nothing seeds it as an official Suite or lets it near a customer's audit:
+A candidate is a checker leaf not installed yet. It is kept outside the installed tree, so nothing seeds it as an
+official Suite or lets it near a customer's audit:
 
-    assets/<customer>/rulebook/<version>/candidates/m<revision>/<customer>/<leaf>/{rules.json, checker.py}
+    assets/<customer>/rulebook/<version>/candidates/m<revision>/<customer>/<leaf>/checker.py
 
-Customers still using the factory entry also provide resources.py.
+Customers still using the factory entry also provide resources.py. Its clauses are the installed leaf's: the customer's
+rule mainline as compiled into preset_rules.json.
 
 It replaces the installed leaf of the same name for this run only; files go through the product path (recognition,
 precheck, the frozen run) exactly as a sample batch does. Give one leaf, or the customer directory to replace every
@@ -57,7 +58,7 @@ def candidate(directory: Path):
 
 def candidates(directory: Path) -> tuple[list[Any], dict[str, Any]]:
     """The candidate leaf at `directory`, or every leaf of the customer directory `directory`, with the installed leaves."""
-    if (directory / "rules.json").is_file():
+    if (directory / "checker.py").is_file():
         suite, installed = candidate(directory)
         return [suite], installed
     leaves = sorted(path for path in directory.iterdir() if path.is_dir() and not path.name.startswith(("_", ".")))

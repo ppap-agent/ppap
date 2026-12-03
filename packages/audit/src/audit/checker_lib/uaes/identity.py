@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 from typing import Any
 
 _PLACEHOLDERS = {"", "/", "-", "--", "—", "–", "na", "n/a", "n.a.", "none", "null", "tbd", "xx", "xxx", "xxxx", "无", "待填", "待定", "待确认", "未填写"}
@@ -82,3 +83,30 @@ def parts_in(value: Any) -> set[str]:
     if re.fullmatch(_SPACED_PART, raw):
         return {"".join(raw.split())}
     return {token for token in _ID_ATOM.findall(raw) if any(c.isdigit() for c in token)}
+
+
+DRAWING_NUMBER_LABELS = ("图号", "图纸编号", "DWG No.", "Drawing No.", "Drawing Number")
+
+
+def drawing_parts(parts: Iterable[Any], numbers: Iterable[Any], *, part_field: bool | None = None) -> set[str]:
+    """A drawing's own material number (part number), each written value with only its layout spaces removed.
+
+    Product owner, 2026-12-03: a title block that prints a 物料编号/零件号 field states the material number there, and
+    its 图号 (DWG No.) is not used; a title block without such a field states it in its 图号 ("F 01R 10Y 776" is
+    F01R10Y776). 首次用于, 材料, 所属图纸/参考图纸 and other fields never state it. Readers transcribe each field
+    separately and report whether the part field is printed (`part_field`, by default whether a value was read from
+    it); only this function chooses. A printed part field left unread yields nothing, never the 图号."""
+    parts = [value for value in parts if pair_identity(value)]
+    chosen = parts if (bool(parts) if part_field is None else part_field) else numbers
+    return {"".join(str(value).split()) for value in chosen if pair_identity(value)}
+
+
+def other_project(ours: Iterable[Any], theirs: Iterable[Any]) -> bool:
+    """Whether two originals of one round are proven to belong to different projects.
+
+    Product owner, 2026-12-03: originals submitted in one round are of the same project. Only when both explicitly
+    write one project each and the two differ as written (layout spaces aside) are they not; a project left blank,
+    unread or written ambiguously on either side is the round's project, never a reason to leave the match open."""
+    mine = {"".join(str(value).split()) for value in ours if pair_identity(value)}
+    other = {"".join(str(value).split()) for value in theirs if pair_identity(value)}
+    return len(mine) == 1 and len(other) == 1 and mine != other

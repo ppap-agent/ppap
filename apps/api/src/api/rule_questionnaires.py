@@ -8,13 +8,12 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import Body, Depends, FastAPI, Request
+from fastapi import Body, FastAPI, Request
 from fastapi.responses import JSONResponse
 from product.store import rule_questionnaires as questionnaires
 from pydantic import BaseModel
 
 from api import web_contract as wc
-from api.signing import signing
 
 HEADERS = {"Cache-Control": "private, no-store"}
 CONFLICTS = {"idempotency_conflict", "questionnaire_closed", "answer_revision_conflict", "question_exists", "question_withdrawn"}
@@ -172,9 +171,9 @@ def register_rule_questionnaire_routes(app: FastAPI, store, principal_of) -> Non
     def list_rule_questionnaires(request: Request):
         return call(request, lambda principal: questionnaires.list_questionnaires(store, principal))
 
-    @app.post("/rule-questionnaires/cards", dependencies=[Depends(signing)], response_model=RuleCardsReceipt, openapi_extra=wc.openapi_body(RuleCardsRequest))
+    @app.post("/rule-questionnaires/cards", response_model=RuleCardsReceipt, openapi_extra=wc.openapi_body(RuleCardsRequest))
     def send_rule_cards(request: Request, body: Any = Body(...)):
-        """Putting cards before the customer is a platform operator's decision, made by them in person (a signing moment)."""
+        """Putting cards before the customer is a platform operator's decision."""
         principal = principal_of(request)
         if principal is not None and not store.settings.platform_operator(principal.tenant_key, principal.subject):
             return JSONResponse({"error": "platform_operator_required"}, status_code=403, headers=HEADERS)

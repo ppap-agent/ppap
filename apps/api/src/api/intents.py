@@ -3,8 +3,7 @@
 A signing action is proposed through MCP; the person opens the page the proposal names and completes it there, with the
 request naming the proposal in `X-PPAP-Intent`, or declines it here. What became of it is read from what the person
 did (#362), with their receipt (#361). The page shows what the person does, never which tool asked (#356): the tool is
-the person's, the authority is their own act. A rule-clarification plan has no page of its own, so it is described from
-the task's current state, step by step, for the person to check (#351).
+the person's, the authority is their own act.
 """
 
 from __future__ import annotations
@@ -14,12 +13,10 @@ from typing import Any
 
 from fastapi import Body, Request
 from fastapi.responses import JSONResponse
-from product.mcp import McpError
 from product.store import actions
 from product.store.actions import DECLINE_ROUTE
 
 from api import web_contract as wc
-from api.mcp_clarification import STEPS
 
 SETTLED = {"succeeded", "declined"}
 
@@ -46,7 +43,7 @@ def register_intent_routes(app, session_of) -> None:
         if store is None or found is None:
             return JSONResponse({"error": "intent_not_found"}, status_code=404)
         arguments = found["arguments"]
-        shown: dict[str, Any] = {key: found[key] for key in ("id", "tool", "created_at", "outcome")} | {
+        shown = {key: found[key] for key in ("id", "tool", "created_at", "outcome")} | {
             "method": arguments["method"],
             "path": arguments["path"],
             "page": arguments["page"],
@@ -56,13 +53,6 @@ def register_intent_routes(app, session_of) -> None:
             done = await asyncio.to_thread(actions.receipts, store.product, session.principal, intent=found["id"], limit=1)
             if done:
                 shown["receipt"] = {"id": done[0]["id"], "number": done[0]["number"]}
-        request_input = arguments["request"]
-        if request_input.get("action_id") in STEPS and found["outcome"]["state"] not in SETTLED:
-            try:
-                delegation = await asyncio.to_thread(store.delegation, found["grant_id"])
-                shown["plan"] = await request.app.state.mcp_clarifications.describe(delegation, request_input)
-            except McpError as exc:
-                shown["unavailable"] = exc.code
         return shown
 
     @app.post(DECLINE_ROUTE, response_model=wc.IntentOutcome, openapi_extra=wc.openapi_body(wc.IntentDecline, required=False))

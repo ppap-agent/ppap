@@ -311,6 +311,7 @@ def test_read_original_bubble_entries_in_both_directions(tmp_path, monkeypatch, 
     def read(images, prompt, schema, **kwargs):
         return {
             "part": "A1",
+            "drawing_number": None,
             "name": "壳体",
             "subject_bbox": [20, 30, 360, 120],
             "drawing": True,

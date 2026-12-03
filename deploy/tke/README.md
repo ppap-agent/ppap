@@ -151,7 +151,7 @@ kubectl -n ppap-test rollout status deployment/ppap-current-web --timeout=180s
 API／Web readiness 和 Deep 本地通信探针由 Kubernetes 持续执行，不在发布命令中重复实现。Worker 当前没有独立 readinessProbe；Pod Ready 不等于已验证队列消费。仅在本次修改涉及消费链路或出现异常时检查 Worker 心跳。普通发布不调用真实模型或通知接口。
 
 
-滚动完成后写入本次的检查程序。新轮次执行的是数据库里的 Suite，不是镜像里的文件：Job `ppap-current-seed-suites` 用本次 app 镜像运行 `product.seed_standard_suites --apply --publish-defaults`，把各目录叶子（`rules.json`、`checker.py`、`resources.py`）存为不可变修订，并在官方指针仍是仓库默认时指向它；经语料证明发布的官方版本、企业固定的版本不被替换，已冻结轮次的程序快照也不会改写。旧快照能否执行取决于运行库兼容性，须先满足上方发布门禁。内容没变的叶子不产生新修订。Job 不可修改，每次部署先删再建：
+滚动完成后写入本次的检查程序。新轮次执行的是数据库里的 Suite，不是镜像里的文件：Job `ppap-current-seed-suites` 用本次 app 镜像运行 `product.seed_standard_suites --apply --publish-defaults`，把各目录叶子（`checker.py`、`resources.py`，以及由规则主线编译出的 `rules.json`）存为不可变修订，并在官方指针仍是仓库默认时指向它；经语料证明发布的官方版本、企业固定的版本不被替换，已冻结轮次的程序快照也不会改写。旧快照能否执行取决于运行库兼容性，须先满足上方发布门禁。内容没变的叶子不产生新修订。Job 不可修改，每次部署先删再建：
 
 ```sh
 kubectl -n ppap-test delete job ppap-current-seed-suites --ignore-not-found

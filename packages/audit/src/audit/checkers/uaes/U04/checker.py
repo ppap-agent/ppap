@@ -5,6 +5,7 @@ from functools import partial
 from typing import Any
 
 from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.identity import other_project
 from audit.checker_lib.uaes.materials import (
     ACTIVE,
     INACTIVE,
@@ -12,6 +13,7 @@ from audit.checker_lib.uaes.materials import (
     cell_text,
     complete_designations,
     covers,
+    drawing_part,
     flow_text_absent,
     label_contains,
     layout_id,
@@ -256,43 +258,55 @@ def clause_3(form: MaterialList) -> Verdict:
             if stop.status != Decision.UNABLE:
                 raise
             records.append({"kind": "unknown", "where": original_name(item)})
-    drawings = [r for r in records if r["kind"] == "drawing" and r.get("part_number")]
-    unknown = [r["where"] for r in records if r["kind"] == "unknown" or r["kind"] == "drawing" and not r.get("part_number")]
+    # A title block without a 物料编号/零件号 field states the drawing's part number in its 图号 (drawing_part).
+    for index, record in enumerate(records):
+        part_read, basis = drawing_part(record) if record["kind"] == "drawing" else (None, "")
+        records[index] = {**record, "part": part_read, "part_basis": basis}
+    drawings = [r for r in records if r["kind"] == "drawing" and r["part"]]
+    unknown = [r["where"] for r in records if r["kind"] == "unknown" or r["kind"] == "drawing" and not r["part"]]
     lists = "；已按表头排除零件清单：" + "、".join(r["where"] for r in records if r["kind"] == "parts_list") if any(r["kind"] == "parts_list" for r in records) else ""
-    same = [r for r in drawings if layout_id(r["part_number"]) == layout_id(part)]
+    same = [r for r in drawings if r["part"] == layout_id(part)]
     if not same:
         if unknown:
             return unable("尚不能确认图纸类型或本件零件号：" + "、".join(unknown) + lists + "。", None)
         need = SupplyNeed(kind="missing", document="图纸", part_number=part)
         if not drawings:
             return ng("同批次没有图纸独立文件" + lists + "。", None, supply=need)
-        details = "；".join(f"{r['where']} 零件号“{r['part_number']}”" for r in drawings)
+        details = "；".join(f"{r['where']} {r['part_basis']}“{r['part']}”" for r in drawings)
         return ng(f"比对源错配：清单零件号“{part}”；{details}。没有同号图纸，未比较零件名称{lists}。", None, supply=need)
     # Project and designation cannot obscure an already established wrong-number source.
-    project = form.field_value(ctx, sheet, "UAES项目编号", PROJECT)
+    try:
+        project = form.field_value(ctx, sheet, "UAES项目编号", PROJECT)
+    except GuardStop as stop:
+        if stop.status != Decision.UNABLE:
+            raise
+        project = ""  # an unread project is the round's project
     name = form.field_value(ctx, sheet, "零件名称", PART_NAME)
-    if placeholder(compact(project)) or not name:
-        return unable("已找到同号图纸，但清单的项目或零件名称无法用于核对。", None)
-    eligible = [r for r in same if r.get("project") and layout_id(r["project"]) == layout_id(project)]
+    if not name:
+        return unable("已找到同号图纸，但清单的零件名称无法用于核对。", None)
+    # One round is one project: only a drawing and a list both writing different projects are of different projects.
+    ours = [] if placeholder(compact(project)) else [project]
+    eligible = [r for r in same if not other_project(ours, [r.get("project")])]
     if not eligible:
-        if unknown or any(not r.get("project") for r in same):
-            return unable(f"找到零件号“{part}”的图纸，但尚不能从图纸字段确认项目“{project}”。", None)
+        if unknown:
+            return unable(f"同号图纸所列项目均不是清单项目“{project}”，另有图纸的类型或零件号尚未确认：" + "、".join(unknown) + "。", None)
         return ng(f"同号图纸所列项目（{'、'.join(r['project'] for r in same)}）均不是清单项目“{project}”。", None)
     # A superseded drawing cannot supply the one matching name. If different candidates exist,
     # a positive match needs evidence it is current; an unconfirmed candidate cannot prove a negative.
     usable = [r for r in eligible if compact(r.get("status")) not in INACTIVE]
-    if not usable and not unknown and all(r.get("project") for r in same):
+    if not usable and not unknown:
         return ng(f"同项目、同件号“{part}”的图纸均明确标记为非在用。", None)
     matches = [r for r in usable if name in complete_designations(r.get("name", ""))[0]]
     current = next((r for r in matches if compact(r.get("status")) in ACTIVE), None)
     distinct = len({r.get("name") for r in usable}) > 1
     matched = current or next((r for r in matches if not distinct and not r.get("status")), None)
     if matched:
-        return ok(f"{matched['where']} 的项目“{project}”、零件号“{matched['part_number']}”、图纸名称“{matched['name']}”与清单完整名称“{name}”一致。", None)
+        written = f"项目“{matched['project']}”" if matched.get("project") and ours else "同批次提交（视为同项目）"
+        return ok(f"{matched['where']} {written}、{matched['part_basis']}“{matched['part']}”、图纸名称“{matched['name']}”与清单完整名称“{name}”一致。", None)
     if matches:
         return unable("同号同项目图纸虽有相同的完整名称，但不能从原件确认该图在用。", None)
-    if unknown or any(not r.get("project") for r in same) or any(not r.get("name") or not complete_designations(r["name"])[1] for r in usable):
-        return unable("候选图纸身份、项目或完整名称边界未读全，不能判为名称不一致。", None)
+    if unknown or any(not r.get("name") or not complete_designations(r["name"])[1] for r in usable):
+        return unable("候选图纸身份或完整名称边界未读全，不能判为名称不一致。", None)
     names = "；".join(f"{r['where']}：{r['name']}" for r in usable)
     return ng(f"零件名称不一致：同项目、同号图纸名称“{names}”，清单名称“{name}”。", None)
 

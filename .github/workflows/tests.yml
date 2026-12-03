@@ -136,7 +136,7 @@ jobs:
             exit 1
           fi
           uv run --no-sync mypy --no-incremental
-          uv run --no-sync python -m scripts.compile_v4_presets --check
+          uv run --no-sync python -m scripts.compile_preset_rules --check
           (
             cd apps/web
             pnpm api-types

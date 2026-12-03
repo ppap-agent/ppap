@@ -55,7 +55,8 @@ def finish(store, ident: str, status_code: int, error: str | None = None) -> Non
 
 # ---- receipts (#361) -----------------------------------------------------------------------------------
 # A receipt is a signing action as its person sees it: no table of its own, only the action row shown. Every signing
-# route (`api.signing`) has a label here; the contract test checks that none is missing.
+# route (`api.signing`) has a label here; the contract test checks that none is missing. The rule clarification routes
+# were signing until 2026-12-04 and keep their labels, so the receipts already given for them stay readable.
 LABELS = {
     ("POST", "/audit-tasks/{task_id}/confirm"): "开始审核",
     ("POST", "/audit-tasks/{task_id}/reports/{report_id}/regenerations"): "重新生成报告",

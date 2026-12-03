@@ -24,7 +24,9 @@ def test_a_signing_action_is_the_persons_receipt(auth_store_factory, tmp_path):
     }
     done = owner.post("/rulebooks/uaes/plan", json=plan)
     assert done.status_code == 200
-    ident = done.headers["x-ppap-action"]
+    # Rule clarification is no longer a signing moment (2026-12-04): the action is still the person's, listed with the rest.
+    assert done.headers.get("x-ppap-action") is None
+    ident = owner.get("/receipts").json()["receipts"][0]["id"]
     # Reading is not an action and leaves no receipt; another person's actions are not mine.
     assert owner.get("/rulebooks/uaes").headers.get("x-ppap-action") is None
     (receipt,) = owner.get("/receipts").json()["receipts"]

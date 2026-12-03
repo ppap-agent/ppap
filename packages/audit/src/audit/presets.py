@@ -1,5 +1,7 @@
 """Immutable product-owned V4 rule inputs, independent of tenant custom rules.
 
+``preset_rules.json`` is compiled from each customer's rule mainline and the leaf register
+(``audit.customer_leaves``) by ``scripts/compile_preset_rules.py``; it ships with the package.
 Extraction is not execution coverage. The Resolver must bind a source clause
 explicitly before a Checker may produce a machine result for it.
 """
@@ -19,6 +21,9 @@ class PresetClause:
     category: str
     text: str
     locator: str
+    priority: str = "P0"
+    type_of_rule: str = "text"
+    severity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -74,14 +79,11 @@ def preset_document_type(preset: CustomerPreset) -> str:
 
 
 def preset_severities(preset: CustomerPreset) -> dict[str, str]:
-    """Clause → default severity (A/B/C) the preset's checker leaf rules.json carries (rule package v1.5, PRD §2.11 五).
+    """Clause → default severity (A/B/C) the clause carries in the customer's rule mainline (rule package v1.5, PRD §2.11 五).
 
-    The leaf is the one source; a clause without a level stays ungraded.
+    A clause without a level stays ungraded.
     """
-    from audit.standard_suites import _CHECKERS_ROOT, customer_directory
-
-    rules = json.loads((_CHECKERS_ROOT / customer_directory(preset.customer) / preset.entry_id / "rules.json").read_text(encoding="utf-8"))
-    return {row["id"]: row["severity"] for row in rules.get("rules", []) if row.get("severity") in {"A", "B", "C"}}
+    return {clause.id: clause.severity for clause in preset.clauses if clause.severity in {"A", "B", "C"}}
 
 
 def preset_rule_body(customer: str, entry_id: str) -> dict:
@@ -99,9 +101,9 @@ def preset_rule_body(customer: str, entry_id: str) -> dict:
             {
                 "id": clause.id,
                 "category": clause.category,
-                "priority": "P0",
+                "priority": clause.priority,
                 "rule_to_check": clause.text,
-                "type_of_rule": "text",
+                "type_of_rule": clause.type_of_rule,
                 **({"severity": severities[clause.id]} if clause.id in severities else {}),
             }
             for clause in preset.clauses

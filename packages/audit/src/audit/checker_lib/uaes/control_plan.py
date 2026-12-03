@@ -21,7 +21,8 @@ from documents.original import Original
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.identity import parts_in
+from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts, other_project, parts_in
+from audit.checker_lib.uaes.materials import drawing_identity, drawing_pages
 from audit.checker_lib.uaes.resources import combine, drawing_for_materials, flowchart_counterpart, pfmea_counterpart, pgqp1, pgqp1_counterpart
 from audit.checker_lib.uaes.resources import control_plan as resources
 from audit.checker_lib.uaes.scoped_text import read_facts
@@ -29,7 +30,7 @@ from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
-from audit.clauses import Finish, UnreadableOriginal, Verdict
+from audit.clauses import Finish, Verdict
 from audit.contracts import GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
@@ -597,7 +598,7 @@ _HISTORY_DATE = ("日期", "修改日期", "变更日期", "修订日期", "date
 
 _DRAWING_FIELDS = {
     "part": ("物料编号", "零件号", "产品件号", "Part No.", "Part Number"),
-    "drawing_number": ("图号", "图纸编号", "DWG No.", "Drawing Number"),
+    "drawing_number": DRAWING_NUMBER_LABELS,
     "name": ("零件名称", "零件名", "名称", "Part Name", "Designation"),
     "project": resources.PROJECT_LABELS,
     "version": ("图纸版本", "版本号", "版本", "Version", "Rev."),
@@ -1348,12 +1349,15 @@ class PlanFacts(TableRead):
         return History("absent")
 
     def _drawing_spreadsheet(self, ctx, item):
-        data = {key: set() for key in _DRAWING_FIELDS}
+        """Each title field's values; "part_label" holds the places of every part-number label, filled or not."""
+        data: dict[str, set[str]] = {key: set() for key in (*_DRAWING_FIELDS, "part_label")}
         with self.reading(item, drawing_for_materials.PDF_SPECS, tuple(sheet.canonical_name for sheet in drawing_for_materials.DOCUMENT[0])):
             for ws in ctx.workbook.worksheets:
                 sheet = Sheet(ctx, ws)
                 for key, aliases in _DRAWING_FIELDS.items():
                     for value, place in self._fields(sheet, aliases):
+                        if key == "part":
+                            data["part_label"].add(str(place))
                         if value:
                             data[key].add(value)
                             self.facts.named(place)
@@ -1393,30 +1397,41 @@ class PlanFacts(TableRead):
         version = str((getattr(item, "file_metadata", None) or {}).get("file_version_id") or item.audit_id)
         self.facts.reads.record(
             {"kind": "pdf_region", "page": 1, "bbox": [area.x0, area.y0, area.x1, area.y1], "engine": "ocr_llm" if visual else "pdf_text", "fact": "drawing_title_block"},
-            "；".join(f"{_DRAWING_FIELDS[key][0]}：{'、'.join(sorted(values))}" for key, values in data.items() if values),
+            "；".join(f"{aliases[0]}：{'、'.join(sorted(data[key]))}" for key, aliases in _DRAWING_FIELDS.items() if data[key]),
             version,
             visual=visual,
         )
 
-    def _drawing_parts(self, ctx, item) -> set[str] | None:
-        """The material numbers a drawing's title block writes, or None when they cannot be read."""
-        cache = self.__dict__.setdefault("_drawing_part_cache", {})
-        key = str(item.file_url)
+    def drawing_identity(self, ctx, item) -> tuple[str, set[str], str]:
+        """(kind, the material number a same-round drawing states, how it was read): "drawing", "parts_list" (not a
+        drawing) or "open". A PDF is read from its title block like every other UAES clause (materials.drawing_pages);
+        a workbook from its labelled cells. Without a 物料编号/零件号 field the 图号 states it (identity.drawing_parts)."""
+        cache = self.__dict__.setdefault("_drawing_identity_cache", {})
+        key = version_of(item)
         if key not in cache:
-            suffix = Path(key).suffix.lower()
+            suffix = Path(str(item.file_url)).suffix.lower()
             try:
                 if suffix == ".pdf":
-                    cache[key] = set(self._drawing_pdf(item)["part"]) or None
+                    pages = drawing_pages(item, read_image=self.transcribe, witness=self.facts.reads.record, cache=self.__dict__.setdefault("_drawing_pages", {}), until_drawing=True)
+                    kind, numbers, where, field = drawing_identity(pages)
+                    cache[key] = (kind, numbers, field if kind == "drawing" else where)
                 elif suffix in {".xlsx", ".xlsm", ".xls"}:
-                    cache[key] = set(self._drawing_spreadsheet(ctx, item)["part"]) or None
+                    data = self._drawing_spreadsheet(ctx, item)
+                    numbers = drawing_parts(data["part"], data["drawing_number"], part_field=bool(data["part_label"]))
+                    field = "物料编号/零件号" if data["part_label"] else "图号（没有物料编号/零件号栏）"
+                    cache[key] = ("drawing", numbers, field) if len(numbers) == 1 else ("open", set(), f"{original_name(item)}的{field}未能唯一读出")
                 else:
-                    cache[key] = None
-            except (GuardStop, UnreadableOriginal, OSError, RuntimeError):
-                cache[key] = None
+                    cache[key] = ("open", set(), f"{original_name(item)}不是可读取标题栏的格式")
+            except GuardStop as stop:
+                # A technical read failure stays one; only an unread identity leaves the drawing open.
+                if stop.decision != Decision.UNABLE:
+                    raise
+                cache[key] = ("open", set(), stop.message)
         return cache[key]
 
     def drawing_inventory(self, ctx, *, columns):
-        """One same-project/part independent drawing with an explicitly complete native inventory."""
+        """One same-part independent drawing with an explicitly complete native inventory; a drawing of this round is of
+        the same project unless both write different projects (identity.other_project)."""
         candidates = candidate_files(self.batch, self.target.audit_id, ("图纸", "drawing"), customer="UAES")
         if not candidates.items:
             self.need("图纸")
@@ -1426,25 +1441,28 @@ class PlanFacts(TableRead):
             {v for sheet, end in workbook_headers for v, _ in self._fields(sheet, aliases, stop=end) if _fold(v) not in _PLACEHOLDERS}
             for aliases in (dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"], resources.PROJECT_LABELS)
         ]
-        if len(ids[0]) == 1:
+        projects = ids[1]
+        identities = {item.audit_id: self.drawing_identity(ctx, item) for item in candidates.items} if len(ids[0]) == 1 else {}
+        if identities:
             # Part numbers compare as written, only layout spaces removed: a drawing of another number is another part's.
             mine = next(iter(ids[0]))
-            others: list[tuple[str, list[str]]] = []
-            for item in candidates.items:
-                written = self._drawing_parts(ctx, item)
-                if not written or "".join(mine.split()) in {"".join(value.split()) for value in written}:
-                    others = []
-                    break
-                others.append((original_name(item), sorted(written)))
-            if others:
+            drawings = [item for item in candidates.items if identities[item.audit_id][0] != "parts_list"]
+            lists = "（已排除零件清单" + "、".join(f"“{original_name(item)}”" for item in candidates.items if item not in drawings) + "）" if len(drawings) < len(candidates.items) else ""
+            if not drawings:
+                self.need("图纸", part=mine)
+                return False, f"同批次未提交图纸独立文件{lists}。", []
+            if all(identities[item.audit_id][0] == "drawing" and "".join(mine.split()) not in identities[item.audit_id][1] for item in drawings):
+                others = [(original_name(item), sorted(identities[item.audit_id][1]), identities[item.audit_id][2]) for item in drawings]
                 self.need("图纸", part=mine, found=others[0][1][0])
-                listed = "、".join(f"“{title}”（物料编号{'、'.join(parts)}）" for title, parts in others)
-                return False, f"同批次没有物料编号“{mine}”的图纸独立文件：同批图纸{listed}与控制计划物料编号不同，请提交本零件的图纸。", []
-        if any(len(values) != 1 for values in ids):
-            raise unable("控制计划物料编号或项目未能唯一确定，不能核对图纸特性。")
-        part, project = (next(iter(values)) for values in ids)
+                listed = "、".join(f"“{title}”（{field}{'、'.join(parts)}）" for title, parts, field in others)
+                return False, f"同批次没有物料编号“{mine}”的图纸独立文件：同批图纸{listed}与控制计划物料编号不同{lists}，请提交本零件的图纸。", []
+        if len(ids[0]) != 1:
+            raise unable("控制计划物料编号未能唯一确定，不能核对图纸特性。")
+        part = next(iter(ids[0]))
         unresolved, matched = [], []
         for item in candidates.items:
+            if identities.get(item.audit_id, ("",))[0] == "parts_list":
+                continue
             title = original_name(item)
             source_path = str(item.file_url)
             if Path(source_path).suffix.lower() not in {".xlsx", ".xlsm"}:
@@ -1452,13 +1470,14 @@ class PlanFacts(TableRead):
                 continue
             with self.reading(item, drawing_for_materials.PDF_SPECS, tuple(sheet.canonical_name for sheet in drawing_for_materials.DOCUMENT[0])):
                 sheets = [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
-                i_part = {v for s in sheets for v, _ in self._fields(s, _DRAWING_FIELDS["part"]) if v}
+                labelled = [v for s in sheets for v, _ in self._fields(s, _DRAWING_FIELDS["part"])]
+                numbers = [v for s in sheets for v, _ in self._fields(s, _DRAWING_FIELDS["drawing_number"])]
+                i_part = drawing_parts(labelled, numbers, part_field=bool(labelled))
                 i_project = {v for s in sheets for v, _ in self._fields(s, resources.PROJECT_LABELS) if v}
-                fields = [(part, i_part), (project, i_project)]
-                if any(values and expected not in values for expected, values in fields):
+                if (i_part and "".join(part.split()) not in i_part) or other_project(projects, i_project):
                     continue
-                if any(same_unique(values, (expected,), key=str) is not True for expected, values in fields):
-                    unresolved.append(f"{title}未能定位明确的同项目、同物料身份")
+                if same_unique(i_part, ("".join(part.split()),), key=str) is not True:
+                    unresolved.append(f"{title}未能定位明确的同物料身份")
                     continue
                 inventory = [s for s in sheets if self._complete_drawing_heading(s)]
                 if len(inventory) != 1:
@@ -1478,9 +1497,9 @@ class PlanFacts(TableRead):
         if len(matched) == 1 and not unresolved:
             return True, matched[0][0], matched[0][1]
         if matched or unresolved:
-            raise unable("无法唯一读取同项目同物料图纸的全部特殊特性：" + "；".join(unresolved[:3] or ["同批存在多份图纸明细，版本未能唯一核对"]) + "。")
+            raise unable("无法唯一读取同物料图纸的全部特殊特性：" + "；".join(unresolved[:3] or ["同批存在多份图纸明细，版本未能唯一核对"]) + "。")
         self.need("图纸", part=part)
-        return False, f"同批次未提交项目“{project}”、物料号“{part}”的图纸独立文件。", []
+        return False, f"同批次未提交同项目、物料号“{part}”的图纸独立文件。", []
 
     def _complete_drawing_heading(self, sheet):
         # An explicit title may be printed on the sheet rather than used as its tab name.

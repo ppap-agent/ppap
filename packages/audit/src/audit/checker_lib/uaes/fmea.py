@@ -1149,7 +1149,7 @@ class Rows(TableRead):
                         unresolved.append(f"{label}未能从表头确认唯一物料编号，也没有逐行的物料栏")
                         continue
                     theirs = self.project([sheet])
-                    if theirs and project and theirs != project:
+                    if theirs and project and "".join(theirs.split()) != "".join(project.split()):
                         continue
                     matched, rows = False, []
                     for row in section.rows_from(columns):
@@ -1196,9 +1196,8 @@ class Rows(TableRead):
                             rows.append((label, row.row_index, name, spec, mark, cell, operation if name_key == "过程特性名称" else "", operation))
                     if not matched:
                         continue
-                    if not theirs or not project:
-                        unresolved.append(f"{label}有同物料编号行，但项目未写明或不可比较")
-                    elif not rows:
+                    # Same batch means same project; only two projects both written and different part them.
+                    if not rows:
                         unresolved.append(f"{label}已确认同项目同物料，但未能读取该物料的特性行")
                     else:
                         definitions: dict[str, frozenset[str]] = {}

@@ -107,7 +107,7 @@ def load_evaluation(path: Path = WORKBOOK) -> tuple[tuple[EvaluationRow, ...], t
 
 
 # 规则执行包 rule_id → 叶子条款号。资料包卷二 01_规则执行包/02_审核规则/UAES 每张规则卡按「文件类型 + 条款序」
-# 对应叶子 rules.json 的条款；CI 读不到资料包，只保存这份对应关系，不复制规则原文。
+# 对应预置规则（规则主线）的条款；CI 读不到资料包，只保存这份对应关系，不复制规则原文。
 RULE_CLAUSES = Path(__file__).resolve().parents[3] / "uaes-evaluation-rules.csv"
 
 

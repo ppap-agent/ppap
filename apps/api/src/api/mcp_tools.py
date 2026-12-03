@@ -368,9 +368,10 @@ def register_tools(mcp, gateway, authority, runtime, clarifications):
         withdrawn on a recorded decision, whichever revision asked it; a card whose clause was reworded is checked again (kept or
         withdrawn). The enterprise has one such task per customer and version; calling this again returns it. Then follow `next`.
         Review a clause with the clause-check method and submit it through resolve_issue; reviews are prepared on the wording before
-        it is frozen. Then one plan per round (freeze, withdraw cards, send cards or mark clarified) is proposed with confirm_plan;
-        the platform operator checks its steps and confirms them on the rules page in the PPAP Web. Steps left unchecked come back
-        as the next plan, with the operator's reason in result.left_for_later."""
+        it is frozen. Then one plan per round (freeze, withdraw cards, send cards or mark clarified) is applied with confirm_plan
+        once the platform operator has confirmed it: pass the steps they chose (all by default; withdrawing or sending cards reaches
+        the customer, so choose those only when they asked) and why the rest wait. Steps left out come back as the next plan, with
+        the reason in result.left_for_later."""
         tid = None
         try:
             actor = await authority()
@@ -560,8 +561,8 @@ def register_tools(mcp, gateway, authority, runtime, clarifications):
         value: dict | None = Field(default=None, description='The action\'s input when it has an input_schema, e.g. {"value": true}.'),
     ) -> Outcome:
         """Apply the user's decision on one issue. Only an action the issue lists is accepted; PPAP then redoes exactly what depends on it
-        (recognition, precheck, price) and continues. Answers are saved at once; a step that signs (regenerating a report, freezing rules,
-        sending cards) is proposed and completed by the user in the PPAP Web."""
+        (recognition, precheck, price) and continues. Answers and a confirmed rule clarification plan take effect at once; a step that
+        signs (regenerating a report) is proposed and completed by the user in the PPAP Web."""
         tid, rid = str(task_id), str(request_id)
         try:
             actor = await authority()

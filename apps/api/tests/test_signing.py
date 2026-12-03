@@ -17,13 +17,18 @@ SIGNING = {
     ("POST", "/integrations/feishu/rounds/{round_id}/report"),
     ("POST", "/integrations/feishu/rounds/{round_id}/writeback"),
     ("POST", "/audit-report-shares"),
+    # Signing off a round and withdrawing it (#357).
+    ("POST", "/rounds/{round_id}/signoff"),
+    ("POST", "/rounds/{round_id}/signoff/withdraw"),
+}
+
+
+# Rule clarification is not signing (product owner, 2026-12-04): the operator's role decides, from the Web or a client.
+NOT_SIGNING = {
     ("POST", "/rulebooks/{customer_id}/revisions"),
     ("POST", "/rulebooks/{customer_id}/{version}/{revision}/clarified"),
     ("POST", "/rule-questionnaires/cards"),
     ("POST", "/rulebooks/{customer_id}/plan"),
-    # Signing off a round and withdrawing it (#357).
-    ("POST", "/rounds/{round_id}/signoff"),
-    ("POST", "/rounds/{round_id}/signoff/withdraw"),
 }
 
 
@@ -34,6 +39,7 @@ def marked() -> list[APIRoute]:
 def test_every_named_signing_moment_carries_the_mark():
     found = {(method, route.path) for route in marked() for method in route.methods}
     assert SIGNING <= found, SIGNING - found
+    assert not NOT_SIGNING & found, NOT_SIGNING & found
 
 
 def test_a_delegated_token_cannot_call_any_signing_route():

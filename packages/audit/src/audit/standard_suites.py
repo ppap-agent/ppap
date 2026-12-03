@@ -1,8 +1,11 @@
 """Product-owned checker leaves under ``checkers/<company>/<group>``.
 
-A leaf's path (``uaes/U08``) is its source identity; its rules, resources and
-program are files on disk. Unsupported formats never fall through to another
-customer's checker. A missing leaf is an assembly error.
+A leaf's path (``uaes/U08``) is its source identity; its program and resources
+are files on disk. Its clauses are not: the Suite ``rules.json`` is put together
+on load from the customer register and the compiled rule mainline
+(``audit.customer_leaves``), with the clause binding the program itself declares.
+Unsupported formats never fall through to another customer's checker. A missing
+leaf is an assembly error.
 """
 
 from __future__ import annotations
@@ -10,7 +13,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -53,9 +56,9 @@ class PredefinedSource:
     suite: StandardSuite | None = None
 
 
-def predefined_sources(root: Path | None = None) -> tuple[PredefinedSource, ...]:
+def predefined_sources(root: Path | None = None, rules: LeafRules | None = None) -> tuple[PredefinedSource, ...]:
     """Read navigation from disk, without installing or selecting a Revision."""
-    suites = predefined_directory_suites() if root is None else load_predefined_checkers(root)
+    suites = predefined_directory_suites() if root is None else load_predefined_checkers(root, rules)
     result = [PredefinedSource(suite.source_path, source_title(suite), suite) for suite in suites]
     paths = [row.path for row in result]
     if len(paths) != len(set(paths)):
@@ -140,10 +143,18 @@ def _counts_toward_library(package: str, directory: Path, path: Path) -> bool:
     return len(parts) == 2
 
 
-_LEAF_FILES = frozenset({"checker.py", "rules.json", "resources.py", "appendix.json", "templates.json", "tests.json"})
-_REQUIRED_LEAF_FILES = frozenset({"checker.py", "rules.json"})
+_LEAF_FILES = frozenset({"checker.py", "resources.py", "appendix.json", "templates.json", "tests.json"})
+_REQUIRED_LEAF_FILES = frozenset({"checker.py"})
 _OPTIONAL_JSON = frozenset({"appendix.json", "templates.json", "tests.json"})
 _PREDEFINED_ENTRYPOINT = "checker:create_audit"
+# (customer, group) → the leaf's Suite rules.json without its checker binding.
+LeafRules = Callable[[str, str], Mapping[str, Any]]
+
+
+def _registered_rules(customer: str, group: str) -> Mapping[str, Any]:
+    from audit.customer_leaves import leaf_rules
+
+    return leaf_rules(customer, group)
 
 
 def predefined_directory_suites() -> tuple[StandardSuite, ...]:
@@ -151,11 +162,12 @@ def predefined_directory_suites() -> tuple[StandardSuite, ...]:
     return load_predefined_checkers()
 
 
-def load_predefined_checkers(root: Path | None = None) -> tuple[StandardSuite, ...]:
+def load_predefined_checkers(root: Path | None = None, rules: LeafRules | None = None) -> tuple[StandardSuite, ...]:
     """Read ``<customer>/<group>`` leaves. Do not import or execute them.
 
-    Any broken, escaping, or unbound leaf fails; nothing is filled from another
-    customer.
+    ``rules`` gives each leaf its clauses; the customer register by default. Any
+    broken, escaping, unregistered or unbound leaf fails; nothing is filled from
+    another customer.
     """
     base = (root or _CHECKERS_ROOT).resolve()
     if not base.is_dir():
@@ -184,7 +196,7 @@ def load_predefined_checkers(root: Path | None = None) -> tuple[StandardSuite, .
             if real in seen:
                 raise ValueError("predefined_duplicate_path")
             seen.add(real)
-            suites.append(_load_leaf(base, customer.name, group))
+            suites.append(_load_leaf(base, customer.name, group, rules))
     return tuple(sorted(suites, key=lambda suite: suite.source_path.encode("utf-8")))
 
 
@@ -219,7 +231,7 @@ def _component(name: str) -> None:
         raise ValueError("predefined_invalid_name")
 
 
-def _load_leaf(root: Path, directory: str, group: Path) -> StandardSuite:
+def _load_leaf(root: Path, directory: str, group: Path, rules_of: LeafRules | None = None) -> StandardSuite:
     files: dict[str, bytes] = {}
     for child in _entries(group):
         _inside(child, root)
@@ -234,24 +246,27 @@ def _load_leaf(root: Path, directory: str, group: Path) -> StandardSuite:
     if not _REQUIRED_LEAF_FILES <= files.keys():
         raise ValueError("predefined_missing_leaf_file")
     program, declared = _validate_python(files["checker.py"], "predefined_checker_syntax", company=directory)
+    methods: dict[str, str] = {}
     if "resources.py" in files:
-        _validate_python(files["resources.py"], "predefined_resources_syntax")
-    rules = _json_object(files["rules.json"])
-    validate_source_identity(f"{directory}/{group.name}", rules)
+        resources, _ = _validate_python(files["resources.py"], "predefined_resources_syntax")
+        methods = _resource_methods(resources)
     customer = customer_name(directory)
+    rules = dict((rules_of or _registered_rules)(customer, group.name))
+    validate_source_identity(f"{directory}/{group.name}", rules)
     for name in _OPTIONAL_JSON:
         if name in files:
             _json_list(files[name])
-    binding, clause_ids = _binding(rules, declared)
-    if declared:
-        # Stored Suites keep their existing wire format. Only the source leaf omits
-        # the derived mapping, so the author edits the implementation in one place.
-        files["rules.json"] = _json({**rules, "checker_binding": binding})
-    elif not any(isinstance(node, ast.FunctionDef) and node.name == "create_audit" for node in program.body):
+    if not declared and not any(isinstance(node, ast.FunctionDef) and node.name == "create_audit" for node in program.body):
         raise ValueError("predefined_checker_entrypoint_missing")
+    if declared and methods:
+        raise ValueError("predefined_invalid_binding")
+    # The program names its clauses: @clause entries, or the factory's resources methods.
+    binding, clause_ids = _binding(rules, declared or dict.fromkeys(methods, _PREDEFINED_ENTRYPOINT))
+    files["rules.json"] = _json({**rules, "checker_binding": binding})
     suite_key = f"{customer}:{group.name}"
     _require_coverage(rules, binding, clause_ids)
-    document_type = rules.get("type") if isinstance(rules.get("type"), str) else ""
+    raw_type = rules.get("type")
+    document_type = raw_type if isinstance(raw_type, str) else ""
     return StandardSuite(
         suite_key,
         document_type,
@@ -262,6 +277,21 @@ def _load_leaf(root: Path, directory: str, group: Path) -> StandardSuite:
         MappingProxyType(binding),
         f"{directory}/{group.name}",
     )
+
+
+def _resource_methods(tree: ast.Module) -> dict[str, str]:
+    """The clause → method table of a factory leaf's pure-data ``RESOURCE``."""
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and [getattr(target, "id", None) for target in node.targets] == ["RESOURCE"]:
+            try:
+                resource = ast.literal_eval(node.value)
+            except ValueError:
+                raise ValueError("predefined_invalid_binding") from None
+            methods = resource.get("methods") if isinstance(resource, dict) else None
+            if not isinstance(methods, dict) or not all(isinstance(key, str) and isinstance(value, str) for key, value in methods.items()):
+                raise ValueError("predefined_invalid_binding")
+            return methods
+    raise ValueError("predefined_invalid_binding")
 
 
 def _read_bytes(path: Path) -> bytes:
@@ -302,20 +332,10 @@ def _binding(rules: Mapping[str, Any], declared: Mapping[str, str]) -> tuple[dic
         ids.append(clause)
     if len(set(ids)) != len(ids):
         raise ValueError("predefined_invalid_rules")
-    if declared:
-        if "checker_binding" in rules or not declared.keys() <= set(ids):
-            raise ValueError("predefined_invalid_binding")
-        return {clause: declared[clause] for clause in ids if clause in declared}, ids
-    binding = rules.get("checker_binding", {})
-    if not isinstance(binding, dict):
+    # A program cannot register a clause the rule source does not have.
+    if "checker_binding" in rules or not declared.keys() <= set(ids):
         raise ValueError("predefined_invalid_binding")
-    known = set(ids)
-    cleaned: dict[str, str] = {}
-    for clause, entrypoint in binding.items():
-        if not isinstance(clause, str) or clause not in known or entrypoint != _PREDEFINED_ENTRYPOINT:
-            raise ValueError("predefined_invalid_binding")
-        cleaned[clause] = entrypoint
-    return cleaned, ids
+    return {clause: declared[clause] for clause in ids if clause in declared}, ids
 
 
 def _related_keys(rules: Mapping[str, Any], suite_key: str) -> tuple[str, ...]:

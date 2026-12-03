@@ -448,8 +448,8 @@ def target(state: dict, facts: dict) -> dict | None:
 
 
 def plan(state: dict, facts: dict) -> list[dict]:
-    """The signing steps from what is confirmed now up to the next point only the customer can move (#351), in the
-    order they take effect. Each says what it writes, whether the customer sees it, and which steps it needs first."""
+    """The steps from what is confirmed now up to the next point only the customer can move (#351), in the order they
+    take effect. Each says what it writes, whether the customer sees it, and which steps it needs first."""
     goal = target(state, facts)
     if goal is None or any(reviewed(state, clause) is None for clause in clauses(goal)) and not goal["clarified"]:
         return []
@@ -553,6 +553,15 @@ WITHDRAW_INPUT = {
         "reason": {"type": "string", "description": "The decision in its own words, with who decided and when."},
     },
     "required": ["card", "reason"],
+}
+PLAN_INPUT = {
+    "type": "object",
+    "description": "Which steps of the plan take effect now, as the platform operator chose. Without steps, every step does; "
+    "a step needs the steps it depends on. The rest stay for the next plan, with the reason.",
+    "properties": {
+        "steps": {"type": "array", "items": {"type": "string", "enum": sorted(STEP_NAMES)}},
+        "reason": {"type": "string", "description": "Why the unchosen steps wait, in the operator's words."},
+    },
 }
 DRAFT_INPUT = {
     "type": "object",
@@ -732,8 +741,8 @@ def _issues(task_id: str, state: dict, facts: dict) -> list[dict]:
             "blocking",
             "confirm",
             "可以一次确认：" + "、".join(STEP_NAMES[step["id"]] for step in steps) + f"（{name}）。",
-            "平台负责人在规则页按步骤勾选后确认；发给客户的步骤要单独勾选，没勾的步骤留到下一次。",
-            ([_act("confirm_plan", "在规则页按步骤确认")] if confirm else []) + redraft,
+            "平台负责人确认后，选中的步骤在一个事务里一起生效；发给客户的步骤（结卡、发卡）只在平台负责人明确要求时选，没选的步骤留到下一次。",
+            ([_act("confirm_plan", "确认这些步骤", input_schema=PLAN_INPUT)] if confirm else []) + redraft,
         )
     return found
 

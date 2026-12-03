@@ -1,5 +1,5 @@
 """A clarification round through the tools, against the real Product API and database: what the customer sees only
-changes when the platform operator completes the step on the rules page."""
+changes when the platform operator confirms the plan."""
 
 import asyncio
 import json
@@ -21,7 +21,7 @@ from product.store.workflows import WorkflowStore
 
 
 class Gateway:
-    """The Product API as one signed-in person reaches it; a signing step is only proposed (#348)."""
+    """The Product API as one signed-in person reaches it; a write takes effect once under its request_id."""
 
     def __init__(self, client, settings):
         self.client, self.settings, self.operations = client, settings, {}
@@ -35,11 +35,6 @@ class Gateway:
             raise McpError(found.json().get("error", "business_request_failed"), found.status_code)
         return found.json()
 
-    async def propose(self, actor, scope, tool, rid, method, path, *, page, request, probes):
-        arguments = {"method": method, "path": path, "page": page, "request": request, "probes": probes}
-        recorded = self.operations.setdefault(rid, {"tool": tool, "state": "proposed", "arguments": arguments, "required_scope": scope, "request_id": rid, "outcome": "proposed"})
-        return await self.operation_reply(actor, recorded)
-
     async def write(self, actor, scope, tool, rid, method, path, body, *, probes, result_path=None):
         """A write the grant allows, once under its request_id."""
         if rid not in self.operations:
@@ -50,15 +45,15 @@ class Gateway:
                 "state": "succeeded" if done.is_success else "failed",
                 "arguments": arguments,
                 "request_id": rid,
+                "data": done.json(),
                 "error": None if done.is_success else done.json().get("error"),
             }
-        recorded = self.operations[rid]
-        return Reply(status="ok" if recorded["state"] == "succeeded" else "failed", error=recorded["error"], request_id=rid)
+        return await self.operation_reply(actor, self.operations[rid])
 
     async def operation_reply(self, actor, operation):
-        if operation["outcome"] == "succeeded":
-            return Reply(status="ok", data=operation.get("left"), request_id=operation["request_id"])
-        return Reply(status="confirmation_required", request_id=operation["request_id"], confirmation_url="https://ppap.example" + operation["arguments"]["page"])
+        if operation["state"] == "succeeded":
+            return Reply(status="ok", data=operation["data"], request_id=operation["request_id"])
+        return Reply(status="error", error=operation["error"], request_id=operation["request_id"])
 
     @property
     def store(self):
@@ -100,22 +95,16 @@ class Person:
         return self.call("resolve_issue", task_id=task["task_id"], issue_id=issue["id"], action_id=action, expected_revision=task["task_revision"], request_id=rid or str(uuid4()), value=value)
 
     def approve(self, task, issue, chosen=None, reason=None):
-        """Propose the plan, check its steps on the rules page as they read now, confirm, and call again with the same request."""
+        """Read the plan, apply the steps the operator chose in one call, and call again with the same request: nothing twice."""
+        plan = self.call("get_issue", task_id=task["task_id"], issue_id=issue["id"])["result"]["detail"]["plan"]
+        value = None if chosen is None else {"steps": sorted(chosen), **({"reason": reason} if reason else {})}
         rid = str(uuid4())
-        asked = self.resolve(task, issue, "confirm_plan", rid=rid)
-        assert asked["next"]["action_id"] == "complete_in_web" and asked["next"]["url"].startswith("https://ppap.example/requirements?template=")
-        proposal = self.gateway.operations[rid]
-        plan = asyncio.run(self.clarifications.describe(self.actor(), proposal["arguments"]["request"]))
-        assert (plan["method"], plan["path"]) == (proposal["arguments"]["method"], proposal["arguments"]["path"])
-        assert all(step["summary"] and step["title"] for step in plan["steps"])
-        picked = [step for step in plan["steps"] if chosen is None or step["id"] in chosen]
-        left = [step["id"] for step in plan["steps"] if step not in picked]
-        body = {"steps": [{"step": step["id"], "body": step["body"]} for step in picked], "unselected": left, **({"reason": reason} if reason else {})}
-        done = self.web.post(plan["path"], json=body)
-        assert done.is_success, done.text
-        proposal["outcome"] = "succeeded"
-        proposal["left"] = {"unselected": left, "reason": reason} if left else None
-        return self.resolve(task, issue, "confirm_plan", rid=rid), plan
+        done = self.resolve(task, issue, "confirm_plan", value=value, rid=rid)
+        assert done["next"].get("action_id") != "complete_in_web", done
+        assert self.gateway.operations[rid]["arguments"]["path"].endswith("/plan") and self.gateway.operations[rid]["state"] == "succeeded"
+        again = self.resolve(task, issue, "confirm_plan", value=value, rid=rid)
+        assert again["result"] == done["result"]
+        return done, {"steps": plan}
 
 
 def issue_of(task, code):
@@ -251,7 +240,7 @@ def test_a_card_before_the_customer_is_withdrawn_only_through_the_operators_appr
     task = owner.call("get_task", task_id=task["task_id"])
     task, plan = owner.approve(task, issue_of(task, "PLAN_READY"))
     assert [(step["id"], step["external"]) for step in plan["steps"]] == [("withdraw", True), ("clarified", False)]
-    assert plan["steps"][0]["details"][0]["rows"][0][-1] == decision
+    assert plan["steps"][0]["body"]["cards"] == [{"key": "A:1#1", "reason": decision}]
     assert task["result"]["phase"] == "completed"
     (card,) = member.call("get_rule_questions", customer="UAES", version="v9.0")["result"]["cards"]
     assert (card["status"], card["withdrawn"]["reason"]) == ("withdrawn", decision)

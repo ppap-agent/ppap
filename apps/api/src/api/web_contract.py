@@ -803,38 +803,6 @@ class IntentOutcome(TypedDict):
     at: NotRequired[str]
 
 
-class IntentDetail(TypedDict):
-    kind: Literal["facts", "table", "text", "note"]
-    title: NotRequired[str]
-    rows: NotRequired[list[list[Any]]]
-    head: NotRequired[list[str]]
-    more: NotRequired[int]
-    text: NotRequired[str]
-
-
-PlanStepId = Literal["revision", "withdraw", "cards", "clarified"]
-
-
-class IntentPlanStep(TypedDict):
-    id: PlanStepId
-    title: str
-    # Reaches the customer (cards): shown apart and checked only by the person's own choice.
-    external: bool
-    # Steps this one needs first; unchecking one of them unchecks this one.
-    depends_on: list[PlanStepId]
-    summary: list[str]
-    details: list[IntentDetail]
-    body: Any
-
-
-class IntentPlan(TypedDict):
-    """A rule-clarification plan as it stands now (#351): confirming sends the checked steps, in order, in one call."""
-
-    method: Literal["POST"]
-    path: str
-    steps: list[IntentPlanStep]
-
-
 class OpenIntent(TypedDict):
     """A proposal waiting for the person: completed on `page`, opened with `?intent=<id>`."""
 
@@ -867,9 +835,6 @@ class Intent(TypedDict):
     path: str
     page: str
     outcome: IntentOutcome
-    plan: NotRequired[IntentPlan | None]
-    # Why a step can no longer be shown as proposed (the task moved on, the connection was revoked).
-    unavailable: NotRequired[str]
     receipt: NotRequired[IntentReceipt]
 
 

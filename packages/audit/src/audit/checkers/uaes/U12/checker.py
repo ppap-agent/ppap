@@ -266,7 +266,7 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
         if kind == "open" or len(numbers) != 1:
             pending.append(f"{label}的图纸身份或本件零件号未核实（{basis}），不作已缺件/已错配")
         elif part not in numbers:
-            mismatched.append(f"图纸{label}{basis}零件号{next(iter(numbers))}")
+            mismatched.append(f"图纸{label}{basis}{next(iter(numbers))}")
         else:
             same_drawings += 1
             data, gaps = form.drawing_marks(source)

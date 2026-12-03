@@ -1814,7 +1814,7 @@ export interface paths {
         put?: never;
         /**
          * Send Rule Cards
-         * @description Putting cards before the customer is a platform operator's decision, made by them in person (a signing moment).
+         * @description Putting cards before the customer is a platform operator's decision.
          */
         post: operations["send_rule_cards_rule_questionnaires_cards_post"];
         delete?: never;
@@ -4072,30 +4072,9 @@ export interface components {
             page: string;
             /** Path */
             path: string;
-            plan?: components["schemas"]["IntentPlan"] | null;
             receipt?: components["schemas"]["IntentReceipt"];
             /** Tool */
             tool: string;
-            /** Unavailable */
-            unavailable?: string;
-        };
-        /** IntentDetail */
-        IntentDetail: {
-            /** Head */
-            head?: string[];
-            /**
-             * Kind
-             * @enum {string}
-             */
-            kind: "facts" | "table" | "text" | "note";
-            /** More */
-            more?: number;
-            /** Rows */
-            rows?: unknown[][];
-            /** Text */
-            text?: string;
-            /** Title */
-            title?: string;
         };
         /** IntentOutcome */
         IntentOutcome: {
@@ -4112,41 +4091,6 @@ export interface components {
             state: "proposed" | "declined" | "pending" | "succeeded" | "failed" | "unknown";
             /** Unselected */
             unselected?: string[];
-        };
-        /**
-         * IntentPlan
-         * @description A rule-clarification plan as it stands now (#351): confirming sends the checked steps, in order, in one call.
-         */
-        IntentPlan: {
-            /**
-             * Method
-             * @constant
-             */
-            method: "POST";
-            /** Path */
-            path: string;
-            /** Steps */
-            steps: components["schemas"]["IntentPlanStep"][];
-        };
-        /** IntentPlanStep */
-        IntentPlanStep: {
-            /** Body */
-            body: unknown;
-            /** Depends On */
-            depends_on: ("revision" | "withdraw" | "cards" | "clarified")[];
-            /** Details */
-            details: components["schemas"]["IntentDetail"][];
-            /** External */
-            external: boolean;
-            /**
-             * Id
-             * @enum {string}
-             */
-            id: "revision" | "withdraw" | "cards" | "clarified";
-            /** Summary */
-            summary: string[];
-            /** Title */
-            title: string;
         };
         /**
          * IntentReceipt

@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
 
+from audit.checker_lib.uaes.control_plan import _independent_name
 from audit.checker_lib.uaes.identity import labelled_number, parts_in
 from audit.checker_lib.uaes.msa import (
     _ANALYSIS,
@@ -24,6 +25,7 @@ from audit.checker_lib.uaes.msa import (
     _VARIABLE,
     FORMATS,
     MsaFacts,
+    PlanMethod,
     PlanRow,
     Report,
     _c,
@@ -37,6 +39,7 @@ from audit.checker_lib.uaes.msa import (
     read_msa,
     read_msa_or_pages,
     read_statements,
+    spec_tokens,
     support,
     verdict,
 )
@@ -603,6 +606,10 @@ def clause_6(read: MsaFacts) -> Verdict:
     plan_gap = ""
     # (where, characteristic, requirement, gauge, part number the characteristic belongs to)
     items: list[tuple[str, str, str, str, str]]
+    # Where the gauge of an item was taken from, when the characteristic source has no measuring equipment column.
+    origins: dict[tuple[str, str], str] = {}
+    # Characteristics whose gauge the control plan does not settle: (open finding, None = the suite's main file).
+    plan_open: list[str] = []
     if plans:
         if len(plans) > 1:
             return unable("同批次有多份采购件质量计划，尚不能确定按哪一份核对，需人工复核。", None)
@@ -625,8 +632,26 @@ def clause_6(read: MsaFacts) -> Verdict:
             return unable(f"同批次未提交PGQP1，回退的特殊特性清单有{len(lists)}份，尚不能确定按哪一份核对，需人工复核。", None)
         found = read.list_rows(ctx, lists[0])
         name = original_name(lists[0])
-        if found is None:
-            return unable(f"同批次未提交PGQP1，回退特殊特性清单《{name}》；未能在清单中定位测量设备栏，检查程序不能按“特性→量具”对齐，需人工复核。", None)
+        header_parts: set[str] = set()
+        # 产品负责人 2026-12-03: a list without a measuring equipment column takes each characteristic's gauge from
+        # the same-round control plan's “评价/测量技术” column; without a control plan the alignment stays open.
+        by_plan = found is None
+        if by_plan:
+            control_plans = read.batch_files(_CP)
+            if not control_plans:
+                return unable(f"同批次未提交PGQP1，回退特殊特性清单《{name}》没有测量设备栏，同批次也没有《控制计划》可取各特性所用的量具，检查程序不能按“特性→量具”对齐，需人工复核。", None)
+            if len(control_plans) > 1:
+                return unable(f"同批次未提交PGQP1，回退特殊特性清单《{name}》没有测量设备栏；同批次有{len(control_plans)}份控制计划，尚不能确定从哪一份取各特性所用的量具，需人工复核。", None)
+            if str(lists[0].file_url).lower().endswith(".pdf"):
+                if pages := scanned_pages(str(lists[0].file_url)):
+                    return unable(f"同批次未提交PGQP1，回退特殊特性清单《{name}》第{'、'.join(map(str, pages))}页没有文字层（扫描件），检查程序未能读取特殊特性，需人工复核。", None)
+                found, unpictured, header_parts = read.drawn_list(lists[0])
+                if unpictured:
+                    plan_open.append(f"特殊特性清单《{name}》另有{unpictured}个特殊特性符号旁边不是图片特性，检查程序尚未读取这些特性")
+            else:
+                found = read.list_rows(ctx, lists[0], equipment=False)
+                if found is None:
+                    return unable(f"同批次未提交PGQP1，回退特殊特性清单《{name}》；未能在清单中定位特性名称栏，检查程序不能按“特性→量具”对齐，需人工复核。", None)
         if not found:
             return unable(f"同批次未提交PGQP1，回退特殊特性清单《{name}》没有读到特性行，不能按空范围通过，需人工复核。", None)
         source = f"特殊特性清单《{name}》"
@@ -639,6 +664,11 @@ def clause_6(read: MsaFacts) -> Verdict:
                 written_by_file.append(numbers)
         common = set.intersection(*written_by_file) if written_by_file else set()
         own_part = next(iter(common)) if len(common) == 1 else ""
+        # A PDF list states its one part in the header ("产品件号 Part No.").
+        if header_parts and own_part and own_part not in header_parts:
+            return unable(f"{source}表头零件号{'、'.join(sorted(header_parts))}与本套件各文件共同写的零件号{own_part}不符，不能确认适用的特性范围。", None)
+        if not own_part and len(header_parts) == 1:
+            own_part = next(iter(header_parts))
 
         # A number must be the complete value of a dedicated part field. Only a column headed as a combined
         # name and code ("产品名称/零件号 Name / Code") holds a name beside the part; there the row's part is
@@ -670,18 +700,32 @@ def clause_6(read: MsaFacts) -> Verdict:
         else:
             part = own_part or next(iter(written), "")
             items = [(where, feature, value, gauge, part) for where, _p, feature, value, gauge in found]
+        if by_plan:
+            plan = control_plans[0]
+            try:
+                methods, plan_part = read.plan_methods(ctx, plan)
+            except GuardStop as stop:
+                if stop.status != "UNABLE":
+                    raise
+                gap = stop.message.rstrip("。")
+                return unable(f"同批次未提交PGQP1，回退特殊特性清单《{name}》没有测量设备栏；同批《{original_name(plan)}》未能读取，不能取各特性所用的量具：{gap}，需人工复核。", None)
+            items = gauges_from_plan(read, items, methods, plan_part, origins, plan_open)
+            if not items and not plan_open:
+                return unable(f"{source}没有读到特性行，不能按空范围通过，需人工复核。", None)
+            source += f"（清单没有测量设备栏，各特性所用量具取自同批《{original_name(plan)}》）"
 
     everything = read.all_reports(ctx)
     scanned = any(scanned_pages(str(i.file_url)) for i in read.suite())
     defects = []
     # (open finding, the file it belongs to; None when it concerns the whole suite)
     unresolved: list[tuple[str, Any]] = [(f"PGQP1的特殊特性范围尚未核实：{plan_gap.rstrip('。')}", None)] if plan_gap else []
+    unresolved += [(text, main) for text in plan_open]
     gauges: dict[str, list[str]] = {}
     keys = [(part, gauge_family(gauge) or _c(gauge)) for _where, _name, _requirement, gauge, part in items]
     names = Counter((key, _c(item[1])) for key, item in zip(keys, items))
     specs = Counter((key, _spec_identity(item[2])) for key, item in zip(keys, items))
     for (where, name, requirement, gauge, _part), (part, family) in zip(items, keys):
-        desc = f"{where}“{name}（{requirement}）”"
+        desc = f"{where}“{f'{name}（{requirement}）' if name and requirement else name or requirement}”{origins.get((where, gauge), '')}"
         if not _c(gauge) or _c(gauge) in _PLACEHOLDERS:
             if read.mine(main):
                 read.cite_feature(where)
@@ -705,25 +749,36 @@ def clause_6(read: MsaFacts) -> Verdict:
         kinds = ("Kappa", "Attr", "GRR") if kind == "counting" else ("GRR",)
         key = (part, family)
         unique_name, unique_requirement = names[key, _c(name)] == 1, specs[key, _spec_identity(requirement)] == 1
-        matches = [(r, characteristic_match(name, requirement, r, unique_name=unique_name, unique_requirement=unique_requirement, linear_default=True)) for r in same if r.kind in kinds]
+
+        def covers(r: Report) -> bool | None:
+            found = characteristic_match(name, requirement, r, unique_name=unique_name, unique_requirement=unique_requirement, linear_default=True)
+            # 计数型量具在本条只核“有无覆盖、结论是否合格”: a study of the gauge that names no characteristic covers its use.
+            if found is None and kind == "counting" and not any(_c(v) for v in r.studied):
+                return True
+            return found
+
+        matches = [(r, covers(r)) for r in same if r.kind in kinds]
         confirmed = [r for r, match in matches if match is True]
         if not confirmed:
             if not part or scanned:
                 unresolved.append((f"{desc}有未能定位件号的同量具报告或套件扫描页，不能断言缺件", None))
                 continue
-            if any(r.kind in kinds for r in unbound):
+            # An unbound report plainly studying another characteristic cannot be this one's study, whatever its part.
+            if any(r.kind in kinds and covers(r) is not False and not _other_nominal(requirement, r) for r in unbound):
                 unresolved.append((f"{desc}有未能定位件号的同量具报告，不能断言缺件", landing))
                 continue
             if any(match is None for _r, match in matches):
                 unresolved.append((f"{desc}未能与“{gauge}”报告所写特性唯一对齐", landing))
                 continue
-            observed = "、".join(dict.fromkeys(v for report, _ in matches for v in report.studied))
+            others = [r for r in unbound if r.kind in kinds]
+            observed = "、".join(dict.fromkeys(v for report in (*(r for r, _ in matches), *others) for v in report.studied))
             detail = f"（报告实写：{observed}）" if observed else ""
             if read.mine(landing):
                 read.cite_feature(where)
                 for r, _ in matches:
                     read.cite_report(r)
-            defects.append((f"{desc}没有零件号{part}、量具“{gauge}”及该特性均匹配的{'或'.join(kinds)}报告{detail}，请补该特性的报告", landing))
+            ask = f"请补用{gauge}测该特性的{'GR&R' if kinds == ('GRR',) else '或'.join(kinds)}报告（写明零件号{part}和所测特性）" if (where, gauge) in origins else "请补该特性的报告"
+            defects.append((f"{desc}没有零件号{part}、量具“{gauge}”及该特性均匹配的{'或'.join(kinds)}报告{detail}，{ask}", landing))
             continue
         for r in confirmed:
             if read.mine(r.item):
@@ -757,4 +812,84 @@ def clause_6(read: MsaFacts) -> Verdict:
             ctx.record_execution()  # This file's own studies were read and are acceptable.
             return ok(f"本文件的报告自身合格，与本套件特殊特性量具的缺陷或待复核项无关；这些问题落在《{where}》，不在本文件重复计入。", None)
         return unable(f"套件缺陷或待复核项落在《{where}》，不在本文件重复计入；尚不能确认本文件的报告自身合格，需人工复核。", None)
-    return ok(f"{source}全部{len(items)}项特殊特性对应的{len(gauges)}种量具均有零件匹配、写明所判特性且结论合格的分析报告。", None)
+    return ok(f"{source}全部{len({item[0] for item in items})}项特殊特性对应的{len(gauges)}种量具均有零件匹配、写明所判特性且结论合格的分析报告。", None)
+
+
+Item = tuple[str, str, str, str, str]
+
+
+def _other_nominal(requirement: str, report: Report) -> bool:
+    """The report's one studied value is a bare number other than the nominal the requirement starts with
+    ("12.2 +0.05/-0.1" against a study of 46.4): plainly another characteristic, whatever its unit or tolerance."""
+    wanted, studied = spec_tokens(requirement), [spec_tokens(value) for value in report.studied]
+    if not wanted or len(studied) != 1 or not studied[0] or len(studied[0]) != 1:
+        return False
+    tokens = wanted[1:] if wanted[0] == "φ" else wanted
+    number = r"-?\d+(?:\.\d+)?"
+    # A leading count ("2X79.73") or a name is not a nominal; the nominal is followed by a tolerance or nothing.
+    if not tokens or not re.fullmatch(number, tokens[0]) or (len(tokens) > 1 and tokens[1] != "±" and not re.fullmatch(number, tokens[1])):
+        return False
+    return bool(re.fullmatch(number, studied[0][0])) and Decimal(tokens[0]) != Decimal(studied[0][0])
+
+
+def gauges_from_plan(read: MsaFacts, items: list[Item], methods: list[PlanMethod], plan_part: str | None, origins: dict, opens: list[str]) -> list[Item]:
+    """Each list characteristic once per gauge the control plan measures it with (产品负责人 2026-12-03).
+
+    A control plan row is the characteristic's when its specification is the same once normalised; failing that,
+    when its name is the same without the serial and neither row writes a different specification. The gauges are
+    those every paired row's “评价/测量技术” writes (“CMM+检具全检” is CMM and 检具). No row, or no technique, leaves
+    the characteristic open: no gauge is guessed."""
+    # The same characteristic listed at several operations is one characteristic.
+    groups: dict[tuple, list[Item]] = {}
+    for index, item in enumerate(items):
+        _where, name, requirement, _gauge, part = item
+        spec = spec_tokens(requirement)
+        key = (part, "spec", spec) if spec else (part, "name", _independent_name(name, requirement)) if _independent_name(name, requirement) else (index,)
+        groups.setdefault(key, []).append(item)
+    out = []
+    for same in groups.values():
+        where, name, requirement, _gauge, part = same[0]
+        if len(same) > 1:
+            where += f"等{len(same)}处"
+        label = f"{name}（{requirement}）" if name and requirement else name or requirement
+        if not label:
+            opens.append(f"{where}的特性未能辨认，不能在控制计划中找到它的量具")
+            continue
+        if plan_part and part and plan_part != part:
+            opens.append(f"{where}“{label}”属零件号{part}，控制计划写的是{plan_part}，不能从中取它的量具")
+            continue
+        spec, key = spec_tokens(requirement), _independent_name(name, requirement)
+        rows = [m for m in methods if spec and m.spec_key == spec]
+        if not rows and key:
+            rows = [m for m in methods if m.name_key == key and (spec is None or m.spec_key is None or m.spec_key == spec)]
+        if not rows:
+            opens.append(f"{where}“{label}”在同批《{methods[0].file if methods else '控制计划'}》中找不到该特性行，不能确定所用量具")
+            continue
+        used: dict[str, list[PlanMethod]] = {}
+        for m in rows:
+            for written in re.split(r"[；;、+，,\n]", m.technique):
+                if _c(written) and _c(written) not in _PLACEHOLDERS | _DECLARED_NA:
+                    used.setdefault(gauge_family(written) or written.strip(), []).append(m)
+            read.note_feature(where, m.cells)
+        if not used:
+            opens.append(f"{where}“{label}”在同批《{rows[0].file}》{_rows_text(rows)}没有写评价/测量技术，不能确定所用量具")
+            continue
+        for gauge, by in used.items():
+            techniques = "、".join(dict.fromkeys(f"“{m.technique}”" for m in by))
+            origins[(where, gauge)] = f"（量具{gauge}取自同批《{by[0].file}》{_rows_text(by)}的评价/测量技术栏，写{techniques}）"
+            out.append((where, name, requirement, gauge, part))
+    return out
+
+
+def _rows_text(rows: list[PlanMethod]) -> str:
+    """“第2、3、4页“【7】35±0.1”行” for the rows of one line; lines listed one after another."""
+    by_line: dict[str, list[str]] = {}
+    for m in rows:
+        by_line.setdefault(m.line, []).append(m.place)
+    parts = []
+    for line, places in by_line.items():
+        places = list(dict.fromkeys(places))
+        pages = [p[1:-1] for p in places if p.startswith("第") and p.endswith("页")]
+        where = f"第{'、'.join(pages)}页" if len(pages) == len(places) else "、".join(places)
+        parts.append(f"{where}“{line}”行")
+    return "、".join(parts)

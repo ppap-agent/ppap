@@ -47,6 +47,7 @@ from audit.checker_lib.uaes.control_plan import (
     _without_documents,
     read_plan,
 )
+from audit.checker_lib.uaes.identity import other_project
 from audit.checker_lib.uaes.resources import control_plan, flowchart_counterpart, pfmea_counterpart, pgqp1
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import controlled_stamp
@@ -490,10 +491,30 @@ def clause_6(read: PlanFacts) -> Verdict:
         if not candidates.items:
             read.need("图纸", part=part or None)
             return False, "同批次未提交图纸独立文件，第3项不满足", None
-        if not all((part, name, project)):
-            return None, "控制计划未能确定项目、物料编号和零件名称，不能选择同项目同物料图纸", None
-        maybe, matched = [], []
-        for item in candidates.items:
+        if not part:
+            return None, "控制计划未能确定物料编号，不能选择同物料图纸", None
+        # The drawing's material number is its title block's 物料编号/零件号, or its 图号 without that field
+        # (read.drawing_identity); compared as written, only layout spaces removed.
+        mine = "".join(part.split())
+        identities = {item.audit_id: read.drawing_identity(scope, item) for item in candidates.items}
+        drawings = [item for item in candidates.items if identities[item.audit_id][0] != "parts_list"]
+        lists = "（已排除零件清单" + "、".join(f"“{original_name(item)}”" for item in candidates.items if item not in drawings) + "）" if len(drawings) < len(candidates.items) else ""
+        if not drawings:
+            read.need("图纸", part=part)
+            return False, f"同批次未提交图纸独立文件{lists}，第3项不满足", None
+        same = [item for item in drawings if mine in identities[item.audit_id][1]]
+        unread = [original_name(item) for item in drawings if identities[item.audit_id][0] == "open"]
+        if not same:
+            if unread:
+                return None, f"同批图纸{'、'.join(unread)}的物料编号未能读出，尚不能确认是否有物料编号“{part}”的图纸", None
+            others = [(original_name(item), *identities[item.audit_id][1:]) for item in drawings]
+            read.need("图纸", part=part, found=sorted(others[0][1])[0])
+            listed = "、".join(f"“{title}”（{field}{'、'.join(sorted(numbers))}）" for title, numbers, field in others)
+            return False, f"同批次没有物料编号“{part}”的图纸独立文件：同批图纸{listed}与控制计划物料编号不同{lists}，第3项不满足", None
+        if not name:
+            return None, "控制计划未能确定零件名称，不能选择同物料、同名称图纸", None
+        maybe, matched = list(unread), []
+        for item in same:
             path = Path(str(item.file_url))
             try:
                 if path.suffix.lower() == ".pdf":
@@ -508,11 +529,10 @@ def clause_6(read: PlanFacts) -> Verdict:
                     raise
                 maybe.append(original_name(item))
                 continue
-            # Material number is not the drawing number; never case-fold an identity.
-            fields = [(data["part"], part), (data["name"], name), (data["project"], project)]
-            if any(values and want not in values for values, want in fields):
+            # One round is one project: only two different projects both sides write tell another project's drawing.
+            if (data["name"] and name not in data["name"]) or other_project([project] if project else [], data["project"]):
                 continue
-            if all_of(same_unique(values, (want,), key=str) for values, want in fields) is not True:
+            if same_unique(data["name"], (name,), key=str) is not True:
                 maybe.append(original_name(item))
                 continue
             # Named review has priority over drawing date when there is no separate issue date; with drawing,
@@ -530,7 +550,8 @@ def clause_6(read: PlanFacts) -> Verdict:
         if matched or maybe:
             return None, "无法从同批次原件确认唯一同项目同物料图纸及其当前版审核/签发日期" + (f"（待核对：{'、'.join(maybe)}）" if maybe else ""), None
         read.need("图纸", part=part)
-        return False, f"同批次没有同项目“{project}”、物料编号“{part}”、名称“{name}”的图纸独立文件，第3项不满足", None
+        same_project = f"项目“{project}”" if project else "同项目"
+        return False, f"同批次没有{same_project}、物料编号“{part}”、名称“{name}”的图纸独立文件，第3项不满足", None
 
     def unique(texts):
         values = {text for text, _ in texts if _fold(text) not in _PLACEHOLDERS}

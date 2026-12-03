@@ -357,7 +357,8 @@ def clause_4(inspection: InspectionReports) -> Verdict:
         path, sheet, version, digest = drawings[0]
         drawing = numbered_drawing(path, sheet, version, inspection.tables.reads.record, expected_digest=digest)
         if drawing:
-            if (drawing.part, drawing.name) != (part, name):
+            # The drawing's part number is compared as written, only layout spaces removed.
+            if (drawing.part, drawing.name) != ("".join(part.split()), name):
                 if has_unavailable_counterpart(inspection.batch, BUBBLE, customer="UAES"):
                     return unable("已读图纸不是本件；另有未读资料，尚不能确认本件气泡图是否已提供。", None)
                 return ng(f"气泡图标题栏写“{drawing.part}／{drawing.name}”，与本报告“{part}／{name}”不一致。", None)

@@ -1,9 +1,9 @@
-"""Which clause wordings the installed checker programs are written against (docs/rules.md, step 7).
+"""Which clause wordings the installed checker programs are written against (docs/rules.md).
 
-A checker leaf's rules.json carries every clause it checks in the very wording it implements. A clause of a rulebook
-revision has a checker when a bound rule of its customer's leaves has the same clause id and the same wording digest:
-change the wording and the match is gone, until the program is written against the new one. The leaves are the record;
-there is no separate alignment ledger. Candidate programs kept outside the installed tree do not count.
+An installed leaf binds clause ids (``@clause``, or the factory's methods); the wording of those clauses is its
+customer's rule mainline, compiled into the leaf's Suite ``rules.json``. A clause of a rulebook revision has a checker
+when a bound rule of its customer's leaves has the same clause id and the same wording digest: a revision whose wording
+differs from the mainline shows that clause as unchecked. There is no separate alignment ledger.
 """
 
 from __future__ import annotations

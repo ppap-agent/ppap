@@ -24,6 +24,8 @@ from audit.checker_lib.uaes.capability import (
     solid_fill,
     target_table_rows,
 )
+from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts
+from audit.checker_lib.uaes.materials import drawing_identity as drawing_identity_of
 from audit.checker_lib.uaes.materials import layout_id
 from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, PLAN_SECTION, SUMMARY_SECTION
 from audit.clauses import Verdict, clause, na, ng, ok
@@ -544,23 +546,16 @@ def report_part(read: ReportTableReads) -> str | None:
     return layout_id(own[0]) if own and own[0] else None
 
 
-def drawing_identity(read: ReportTableReads, item: AuditInput, pages: list | None = None) -> tuple[str, set[str], str]:
-    """("drawing", title-block numbers, where) for a PDF whose first drawing page states its number,
-    ("parts_list", …) for a titled parts list throughout, else ("open", …)."""
+def drawing_identity(read: ReportTableReads, item: AuditInput, pages: list | None = None) -> tuple[str, set[str], str, str]:
+    """(kind, material number, where, field) of a PDF by its first drawing page (materials.drawing_identity)."""
     if pages is None:
         try:
             pages = read.drawing_page_types(item)
         except GuardStop as stop:
             if stop.decision == Decision.ERR:
                 raise
-            return "open", set(), stop.message
-    drawn = [page for page in pages if page["kind"] == "drawing"]
-    if drawn:
-        numbers = {layout_id(str(drawn[0][key])) for key in ("part_number", "number") if drawn[0].get(key)}
-        return ("drawing" if numbers else "open"), numbers, drawn[0]["where"]
-    if pages and all(page["kind"] == "parts_list" for page in pages):
-        return "parts_list", set(), pages[0]["where"]
-    return "open", set(), "、".join(page["where"] for page in pages)
+            return "open", set(), stop.message, ""
+    return drawing_identity_of(pages)
 
 
 @clause("PCE:6", title="图纸定量特殊特性纳入能力研究且规格一致", formats=FORMATS, read=read_report_tables)
@@ -605,11 +600,11 @@ def complete_key_agreement(read: ReportTableReads):
     if part:
         own, foreign = [], []
         for item in drawings:
-            kind, numbers, _where = drawing_identity(read, item, read_pages.get(item.audit_id))
+            kind, numbers, _where, field = drawing_identity(read, item, read_pages.get(item.audit_id))
             if kind == "parts_list":
                 continue
             if kind == "drawing" and part not in numbers:
-                foreign.append(f"《{original_name(item)}》标题栏图号{'、'.join(sorted(numbers))}")
+                foreign.append(f"《{original_name(item)}》{field}{'、'.join(sorted(numbers))}")
             else:
                 own.append(item)
         if not own:
@@ -633,11 +628,14 @@ def complete_key_agreement(read: ReportTableReads):
         sheet = single(read.sheets())
         if sheet is None:
             return unknown("图纸未能识别为完整的特殊特性标注表。", None)
-        drawing_part = read.identity(sheet, PART_LABELS)
-        if part and drawing_part and layout_id(drawing_part) != layout_id(part) and not unresolved:
+        # Without a part-number field, the drawing's 图号 states its part number (identity.drawing_parts).
+        part_field = read.labelled(sheet, PART_LABELS)
+        numbers = set() if part_field else read.identities(sheet, DRAWING_NUMBER_LABELS)
+        drawing_part = single(tuple(drawing_parts(read.identities(sheet, PART_LABELS), numbers, part_field=part_field)))
+        if part and drawing_part and drawing_part != layout_id(part) and not unresolved:
             read.inventory()
             return na(f"不适用：同批图纸零件号{drawing_part}与本报告零件号{part}不同，不是本零件的图纸；同批没有提交本零件的图纸，本条无判定对象（缺件仅在包级计数）。", None)
-        if not part or not drawing_part or drawing_part != part:
+        if not part or not drawing_part or drawing_part != layout_id(part):
             return unknown("图纸和能力研究的零件号未核实一致。", None)
         # The strict same-row read disallows two nominal or tolerance columns from
         # being collapsed to the first match by a general layout resolver.
@@ -697,7 +695,7 @@ def complete_key_agreement(read: ReportTableReads):
             peers = []
             for study_sheet, report in candidates:
                 stated = read.identities(study_sheet, PART_LABELS, full_sheet=True)
-                if not stated or stated == {drawing_part}:  # within this already identified report
+                if not stated or {layout_id(value) for value in stated} == {drawing_part}:  # within this already identified report
                     peers.append((study_sheet, report))
             peer = single(peers)
             if peer is None or len(peers) != len(candidates) or not any(key in peer[1].values for key in _STATISTICS):

@@ -13,6 +13,7 @@ from documents.excel.visual import has_region_graphics, render_xlsx_pdf
 from documents.files.text_rows import scanned_pages
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from audit.checker_lib.uaes.identity import drawing_parts
 from audit.tools.visual import VisualFactsUnavailable, transcribe
 
 
@@ -28,6 +29,7 @@ class _Entry(_Strict):
 
 class _Page(_Strict):
     part: str | None
+    drawing_number: str | None
     name: str | None
     subject_bbox: list[int] | None
     drawing: bool | None
@@ -44,7 +46,8 @@ class Drawing:
 
 _PROMPT = (
     "只抄录这张气泡工程图纸中明确写出的内容，不判审核结果。drawing表示确为带圈号或引出线定位的尺寸工程图；目录、索引表或引用不是原图。"
-    "part、name仅抄标题栏的零件号和零件名（不借图号、文件名）；subject_bbox圈住它们。每个气泡摘录其编号及本号对应的全部尺寸要求原文，含名义尺寸、上下公差、形位公差及基准。"
+    "part只抄标题栏“零件号/物料编号”栏，drawing_number只抄标题栏“图号/DWG No.”栏，两栏各抄各的、不互相代填；标题栏没有该栏填null，有该栏但看不清填空字符串；"
+    "首次用于、材料、所属图纸、参考图纸等其他栏和文件名都不抄。name只抄标题栏的零件名；subject_bbox圈住这些栏。每个气泡摘录其编号及本号对应的全部尺寸要求原文，含名义尺寸、上下公差、形位公差及基准。"
     "辨识不全或图中另有通用公差、单位、基准未能唯一归到该项时，requirement为null。不得计算、公差补全或改写。bbox圈编号和它指向的标注。"
     "坐标均为此页0–1000；只有整页清楚、全部图纸标注确实查完，才可写fully_examined=true。不要只看能读的标注。"
 )
@@ -100,10 +103,13 @@ def numbered_drawing(path: Path, sheet: str | None, version: str, record, *, exp
 
             if facts.drawing is not True or facts.fully_examined is not True:
                 return None
-            # Never borrow one page's identity for a second, unidentified part.
-            if not (facts.part and facts.name and _box(facts.subject_bbox)) or not witness(facts.subject_bbox, f"零件号：{facts.part}；零件名称：{facts.name}"):
+            # Never borrow one page's identity for a second, unidentified part. Without a part field the title
+            # block's 图号 states the part number (identity.drawing_parts); a printed part field is never replaced.
+            own = drawing_parts([facts.part], [facts.drawing_number], part_field=facts.part is not None)
+            written = f"零件号：{facts.part}" if facts.part is not None else f"图号：{facts.drawing_number}（标题栏没有零件号栏）"
+            if len(own) != 1 or not facts.name or not _box(facts.subject_bbox) or not witness(facts.subject_bbox, f"{written}；零件名称：{facts.name}"):
                 return None
-            parts.add(facts.part.strip())
+            parts.add(own.pop())
             names.add(facts.name.strip())
             for entry in facts.entries:
                 if not _box(entry.bbox) or not entry.index.strip() or not witness(entry.bbox, f"{entry.index}：{entry.requirement or '不清'}"):

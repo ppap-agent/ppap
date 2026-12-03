@@ -2,8 +2,8 @@
 
 Prepared work (a review, proposed wording, a further question, a card kept or to be withdrawn) is saved on the task and
 changes nothing else. What takes effect (clauses becoming a revision, cards leaving or reaching the customer, a revision
-marked clarified) is proposed here and completed by a platform operator on the rules page (#348), which shows the step
-as `describe` gives it now and makes the one Product API call it names.
+marked clarified) is one plan, applied here in one Product API call when a platform operator confirms it; it is not a
+signing moment, and the route checks the operator's role as for any call.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from product.mcp import Delegation, McpError
 from api.mcp_gateway import Reply
 
 READ, WRITE = "rulebooks:read", "rulebooks:write"
-# What takes effect: one plan, confirmed in one signing call (#348, #351); everything else a task takes is prepared work.
+# What takes effect: one plan, applied in one call (#351); everything else a task takes is prepared work.
 STEPS = frozenset(clarification.CONFIRM)
 
 
@@ -74,16 +74,20 @@ class ClarificationRuntime:
         return facts, clarification.project(row["id"], row["state"], facts)
 
     async def resolve(self, actor: Delegation, row: dict, issue_id: str, action_id: str, expected_revision: int, request_id: str, value: Any) -> Reply | None:
-        """Apply one action of an open issue. None: the task took prepared work; a Reply: a signing step proposed."""
+        """Apply one action of an open issue. None: the task took prepared work; a Reply: the receipt of the plan applied."""
         actor.require(WRITE)
         task_id, state = row["id"], row["state"]
         if request_id in state["decisions"]:
             if state["decisions"][request_id] != [issue_id, action_id]:
                 raise workflow.Rejected("request_conflict")
             return None
-        replayed = await self.tasks.replay(actor, request_id, "resolve_issue", {"task_id": task_id, "issue_id": issue_id, "action_id": action_id})
-        if replayed is not None:
-            return replayed
+        path = f"/rulebooks/{state['customer']}/plan"
+        prior = await self.tasks.recorded(actor, request_id)
+        if prior is not None:
+            # The plan was applied under this request_id already: read what came of it, never apply it twice.
+            if prior["tool"] != "resolve_issue" or prior["arguments"].get("path") != path:
+                raise McpError("request_conflict", 409)
+            return left_for_later(await self.gateway.operation_reply(actor, prior), value)
         if expected_revision != row["revision"]:
             raise workflow.Rejected("stale_revision")
         facts = await self.facts(actor, state)
@@ -97,126 +101,41 @@ class ClarificationRuntime:
             return None
         if action_id not in STEPS:
             raise McpError("unknown_action", 500)
-        request = {"task_id": task_id, "issue_id": issue_id, "action_id": action_id}
+        steps = clarification.plan(state, facts)
+        chosen, reason = chosen_steps(value, [step["id"] for step in steps])
+        body = {
+            "steps": [{"step": step["id"], "body": step["body"]} for step in steps if step["id"] in chosen],
+            "unselected": [step["id"] for step in steps if step["id"] not in chosen],
+            **({"reason": reason} if reason else {}),
+        }
         listing = f"/rulebooks/{state['customer']}"
-        page = f"/requirements?template={state['customer']}"
-        return await self.gateway.propose(actor, WRITE, "resolve_issue", request_id, "POST", listing + "/plan", page=page, request=request, probes=[listing])
-
-    async def describe(self, actor: Delegation, request: dict) -> dict:
-        """A proposed plan as it stands now: each step, what it does in the person's words, and the call that confirming the
-        checked steps makes. A plan the task has moved past is gone (`proposal_outdated`); the client proposes the next."""
-        actor.require(READ)
-        row = await asyncio.to_thread(self.store.load, actor.session.principal, request["task_id"])
-        if row is None or row["state"].get("kind") != "clarification":
-            raise McpError("proposal_outdated", 409)
-        facts = await self.facts(actor, row["state"])
-        try:
-            workflow.find_issue(clarification.issues(row["id"], row["state"], facts), request["issue_id"], request["action_id"])
-        except workflow.Rejected:
-            raise McpError("proposal_outdated", 409) from None
-        return self.plan(row["id"], row["state"], facts)
-
-    def plan(self, task_id: str, state: dict, facts: dict) -> dict:
-        """The plan's steps from the task's current state, each described from the same reads (#351)."""
-        customer, version = state["customer"], state["version"]
-        revision, goal = clarification.current(state, facts), clarification.target(state, facts)
-        assert goal is not None
-        steps = []
-        for step in clarification.plan(state, facts):
-            body = step["body"]
-            if step["id"] == "revision":
-                summary, details = rulebook_clauses(customer, version, state["draft"]) if revision is None else rulebook_revision(revision, clarification.proposals(state, revision))
-            elif step["id"] == "withdraw":
-                summary, details = rule_withdrawals(clarification.sent_cards(facts), body["cards"])
-            elif step["id"] == "cards":
-                summary, details = rule_cards(goal, body["cards"])
-            else:
-                asked = [row for row in facts["cards"] if row["revision"] <= goal["revision"]]
-                summary, details = rulebook_clarified(goal, clarification.project(task_id, state, facts)["result"]["progress"], asked)
-            steps.append({**step, "title": clarification.STEP_NAMES[step["id"]], "summary": summary, "details": details})
-        return {"method": "POST", "path": f"/rulebooks/{customer}/plan", "steps": steps}
+        reply = await self.gateway.write(actor, WRITE, "resolve_issue", request_id, "POST", path, body, probes=[listing])
+        return left_for_later(reply, value)
 
 
-# ---- what a step does, in the person's words ----------------------------------------------------------------------
-# `(summary, details)`: one or two sentences, then blocks (facts, table, text, note) the rules page shows as they are.
-
-MAX_ROWS = 60
-
-
-def _rows(rows: list[list[Any]]) -> dict:
-    return {"rows": rows[:MAX_ROWS], "more": max(0, len(rows) - MAX_ROWS)}
-
-
-CHANGE = {"same": "意思不变", "changed": "意思变了", "new": "新增"}
-
-
-def _revision_name(revision: dict, number: int | None = None) -> str:
-    return f"{revision['version']} 修订 {revision['revision'] if number is None else number}"
-
-
-def rulebook_clauses(customer: str, version: str, draft: dict) -> tuple[list[str], list[dict]]:
-    """Before clauses become revision 0: every clause as it will be frozen."""
-    documents = draft["documents"]
-    total = sum(len(document["clauses"]) for document in documents)
-    summary = [f"把 {len(documents)} 类文件、{total} 条条款确认为 {version} 修订 0。"]
-    details: list[dict] = [{"kind": "facts", "rows": [("提交人", draft["by"]), ("版本", f"{version} 修订 0"), ("条款", f"{total} 条")]}]
-    for document in documents:
-        details.append({"kind": "table", "title": f"{document['title']} · {len(document['clauses'])} 条", "head": ["编号", "原文"], **_rows([[c["id"], c["text"]] for c in document["clauses"]])})
-    details.append({"kind": "note", "text": "确认后这一修订冻结，原文不能再改；之后的改动成为新的修订。审核仍用原来的规则，不会因此切换。"})
-    return summary, details
+def chosen_steps(value: Any, offered: list[str]) -> tuple[set[str], str | None]:
+    """The steps the operator chose (all of them without a choice) and why the rest wait."""
+    if value is None:
+        return set(offered), None
+    problems = []
+    if not isinstance(value, dict) or set(value) - {"steps", "reason"}:
+        raise clarification.Invalid("plan_choice_invalid", ["只能给 steps 与 reason。"])
+    steps, reason = value.get("steps"), value.get("reason")
+    if steps is not None and (not isinstance(steps, list) or not all(isinstance(step, str) for step in steps)):
+        problems.append("steps 是步骤 id 的列表。")
+    elif steps is not None and set(steps) - set(offered):
+        problems.append("这一次没有这些步骤：" + "、".join(sorted(set(steps) - set(offered))) + "。")
+    if reason is not None and (not isinstance(reason, str) or len(reason) > 500):
+        problems.append("reason 是不超过 500 字的一句话。")
+    if problems:
+        raise clarification.Invalid("plan_choice_invalid", problems)
+    return (set(offered) if steps is None else set(steps)), (" ".join(reason.split()) or None) if reason else None
 
 
-def rule_withdrawals(sent: dict[str, dict], cards: list[dict]) -> tuple[list[str], list[dict]]:
-    """Before cards leave the customer's questionnaire: each question, the revision it was asked on, and the decision
-    that settles it."""
-    summary = [f"把 {len(cards)} 张已发出、还没答复的卡片从客户问卷撤下，各自写明是哪条决定回答了它。"]
-    rows = [[card["key"], f"修订 {sent[card['key']]['revision']}", sent[card["key"]]["card"]["question"], card["reason"]] for card in cards]
-    details: list[dict] = [
-        {"kind": "table", "title": f"结掉的卡片 · {len(cards)} 张", "head": ["卡片", "问于", "问题", "结掉的依据"], **_rows(rows)},
-        {"kind": "note", "text": "撤下后客户看到这张卡片已结掉及其依据，不能再作答。只撤还没人答的卡片；确认时已有人答了，整次确认不生效。"},
-    ]
-    return summary, details
-
-
-def rule_cards(revision: dict, cards: list[dict]) -> tuple[list[str], list[dict]]:
-    """Before cards reach the customer: each question, why it is asked, and the answers offered."""
-    summary = [f"把 {len(cards)} 张问题卡片发给客户成员，在规则页 {_revision_name(revision)} 下作答。"]
-    rows = [[card["clauses"][0] if card["clauses"] else None, card["question"], card.get("why"), "；".join(option["label"] for option in card.get("options", [])) or "自己写答案"] for card in cards]
-    details: list[dict] = [
-        {"kind": "table", "title": f"卡片 · {len(cards)} 张", "head": ["条款", "问题", "为什么问", "可选答案"], **_rows(rows)},
-        {"kind": "note", "text": "发送后本企业成员都能看到并作答，卡片内容不再修改。发送不通知任何人，需要作答的人请另行告知。"},
-    ]
-    return summary, details
-
-
-def rulebook_revision(revision: dict, proposals: dict[str, dict]) -> tuple[list[str], list[dict]]:
-    """Before proposed wording becomes the next revision: each clause before and after, and what it rests on."""
-    before = {clause["id"]: clause["text"] for document in revision["documents"] for clause in document["clauses"]}
-    summary = [f"把 {len(proposals)} 条条款的新写法确认为 {_revision_name(revision, revision['revision'] + 1)}。"]
-    details: list[dict] = []
-    for clause, row in proposals.items():
-        grounds = "；".join(f"卡片 {source['question_key']}（{'、'.join(source['answerers'])}）" if "question_key" in source else f"平台裁定：{source['ruling']}" for source in row["sources"])
-        details.append({"kind": "facts", "title": clause, "rows": [("改动", CHANGE[row["kind"]]), ("说明", row["note"]), ("依据", grounds), ("提出人", row["by"])]})
-        details.append({"kind": "text", "title": "原来", "text": before[clause]})
-        details.append({"kind": "text", "title": "改为", "text": row["text"]})
-    note = "确认后新修订冻结。已发出的问卷不关闭，没答的卡片继续等答复；条款改了写法的卡片要再核一次，留着或结掉。审核仍用原来的规则，不会因此切换。"
-    details.append({"kind": "note", "text": note})
-    return summary, details
-
-
-def rulebook_clarified(revision: dict, progress: dict, asked: list[dict]) -> tuple[list[str], list[dict]]:
-    """`asked`: every card put to the customer on this version up to this revision, with its answers."""
-    summary = [f"确认 {_revision_name(revision)} 已澄清：每条都已审查，没有未决问题。"]
-    answered = sum(1 for row in asked if row["answers"])
-    details: list[dict] = [
-        {
-            "kind": "facts",
-            "rows": [
-                ("条款", f"{progress['clauses']} 条，已审 {progress['reviewed']} 条"),
-                ("审查没有发现问题", f"{progress['reviewed_without_findings']} 条"),
-                (f"{revision['version']} 问过的卡片", f"{len(asked)} 张，已答复 {answered} 张" if asked else "没有"),
-            ],
-        },
-        {"kind": "note", "text": "确认后这个版本问到这一修订的问卷全部关闭，答复保留可查。已澄清不可撤销；以后发现新问题，改动成为新的修订。"},
-    ]
-    return summary, details
+def left_for_later(reply: Reply, value: Any) -> Reply:
+    """The applied plan's receipt says which steps were left out; with the operator's reason they come back as the next plan."""
+    if reply.status != "ok" or not isinstance(reply.data, dict):
+        return reply
+    unselected = reply.data.get("unselected") or []
+    reason = value.get("reason") if isinstance(value, dict) and isinstance(value.get("reason"), str) else None
+    return reply.model_copy(update={"data": {"unselected": unselected, "reason": (" ".join(reason.split()) or None) if reason else None} if unselected else None})

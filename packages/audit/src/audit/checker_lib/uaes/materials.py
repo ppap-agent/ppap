@@ -195,7 +195,7 @@ PROMPT = (
     "逐栏查看这个标题栏，分别转写本图的图号（number）、零件号或物料编号（part_number，与图号独立，不互相代填）、名称（name）、项目或项目编号（project）、图纸状态（status）："
     "label 照印刷原样抄该栏的标签文字；value 照原样抄该栏填写的内容，保留大小写、字符间的空格分组、后缀和中英文完整名称，不补字、不改字；"
     "bbox 是该栏（标签连同内容）在本图像中的位置，按从左上到右下的[x0,y0,x1,y1]千分坐标。"
-    "不转写首次用于、相关图号、所属图纸、零件清单行、材料、订货规范等其他栏。标题栏里确实没有某一栏，或该栏看不清，才填 null，不推断。"
+    "不转写首次用于、相关图号、所属图纸、零件清单行、材料、订货规范等其他栏。标题栏里确实没有某一栏才填 null；有该栏但内容看不清时，label 照抄、value 填空字符串。不推断。"
 )
 
 
@@ -218,15 +218,17 @@ def _key(field: str, value: str) -> str:
     return layout_id(value) if field == "number" else " ".join(value.split())
 
 
-def _observed(raw: Any) -> tuple[bool, dict[str, tuple[str, str, tuple[int, int, int, int]]]]:
-    """One observation: whether it saw a drawing title block, and each field printed under that field's own label."""
+def _observed(raw: Any) -> tuple[bool, dict[str, tuple[str, str, tuple[int, int, int, int]]], set[str]]:
+    """One observation: whether it saw a drawing title block, each field printed under that field's own label, and
+    every field whose own label it saw (also one left unread)."""
     if not isinstance(raw, dict):
-        return False, {}
-    found = {}
+        return False, {}, set()
+    found, printed = {}, set()
     for field in TITLE:  # noqa: F402
         record = raw.get(field)
         if not isinstance(record, dict) or title_key(record.get("label")) != field:
             continue
+        printed.add(field)
         value, box = record.get("value"), _box(record.get("bbox"))
         if not isinstance(value, str) or not value.strip() or box is None:
             continue
@@ -234,7 +236,7 @@ def _observed(raw: Any) -> tuple[bool, dict[str, tuple[str, str, tuple[int, int,
         if field == "number" and not (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ./\-]*", value.strip()) and re.search(r"\d", value)):
             continue
         found[field] = (str(record["label"]).strip(), value.strip(), box)
-    return raw.get("kind") == "drawing", found
+    return raw.get("kind") == "drawing", found, printed
 
 
 def title_block(read_image, page: Any, where: str, cites: list) -> dict[str, Any]:
@@ -251,8 +253,9 @@ def title_block(read_image, page: Any, where: str, cites: list) -> dict[str, Any
             seen.append(_observed(read_image(image, PROMPT, SCHEMA, f"{where}的标题栏")))
         if not ({"number", "part_number"} & seen[0][1].keys()):
             return {"kind": "unknown", "where": f"{where}（标题栏未读出图号）"}
-    (drawing_1, first), (drawing_2, second) = seen
-    record: dict[str, Any] = {"kind": "unknown", "where": where}
+    (drawing_1, first, printed_1), (drawing_2, second, printed_2) = seen
+    # A part field either observation saw keeps the identity in that field, even when it was not read alike twice.
+    record: dict[str, Any] = {"kind": "unknown", "where": where, "part_field": "part_number" in printed_1 | printed_2}
     for field in TITLE:  # noqa: F402
         if field not in first or field not in second:
             continue
@@ -317,7 +320,9 @@ def _page(read_image, item: Any, page: Any, cites: list) -> dict[str, Any]:
     headings = {compact(text) for _, text in lines}
     layout = bool(headings & DRAWING_TITLE or headings & {"scale", "比例"} and headings & {"版本", "version", "sheet", "页次"})
     if layout and (values["number"] or values["part_number"]) and len(values["name"]) == 1:
-        record: dict[str, Any] = {"kind": "drawing", "where": where}
+        # Any printed part label keeps the identity in that field, whether or not its value could be bound.
+        printed = any(title_key(re.split("[:：]", text, maxsplit=1)[0]) == "part_number" for _, text in lines)
+        record: dict[str, Any] = {"kind": "drawing", "where": where, "part_field": printed}
         for field, found in values.items():
             if len(found) == 1:
                 box, value = found[0]
@@ -325,6 +330,28 @@ def _page(read_image, item: Any, page: Any, cites: list) -> dict[str, Any]:
                 cite(box, field, value)
         return record
     return title_block(read_image, page, where, cites)
+
+
+def drawing_part(record: dict[str, Any]) -> tuple[str | None, str]:
+    """(the material number one drawing page states, the field it was read from); None when it is not read."""
+    from audit.checker_lib.uaes.identity import drawing_parts
+
+    part_field = bool(record.get("part_field") or record.get("part_number"))
+    numbers = drawing_parts([record.get("part_number")], [record.get("number")], part_field=part_field)
+    field = "标题栏物料编号/零件号" if part_field else "标题栏图号（标题栏没有物料编号/零件号栏）"
+    return (next(iter(numbers)) if len(numbers) == 1 else None), field
+
+
+def drawing_identity(pages: list[dict[str, Any]]) -> tuple[str, set[str], str, str]:
+    """(kind, its material number, where, from which field) of one original by its first drawing page: "drawing" when
+    that page states the number, "parts_list" for a titled parts list throughout, else "open"."""
+    drawn = [page for page in pages if page["kind"] == "drawing"]
+    if drawn:
+        number, field = drawing_part(drawn[0])
+        return ("drawing" if number else "open"), {number} if number else set(), drawn[0]["where"], field
+    if pages and all(page["kind"] == "parts_list" for page in pages):
+        return "parts_list", set(), pages[0]["where"], ""
+    return "open", set(), "、".join(page["where"] for page in pages), ""
 
 
 def drawing_pages(item: Any, *, read_image, witness, cache: dict, limit: int = PAGES, until_drawing: bool = False) -> list[dict[str, Any]]:
@@ -792,6 +819,7 @@ class MaterialList:
                     rows, width = sheet_extent(sheet)
                     cells = sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=width)
                     fields: dict[Any, Any] = {}
+                    printed: set[str] = set()
                     kind = "unknown"
                     for cell in cells:
                         value = str(cell.value() or "").strip()
@@ -802,6 +830,7 @@ class MaterialList:
                         field = title_key(value)
                         if not field:
                             continue
+                        printed.add(field)
                         merged = ctx.ops.get_detailed_merge_info(ws, cell.row_index, cell.col_index)
                         col = (merged.max_col if merged else cell.col_index) + 1
                         if col <= width:
@@ -810,7 +839,7 @@ class MaterialList:
                                 fields.setdefault(field, set()).add(raw)
                     if kind == "drawing" and not ({"number", "part_number"} & fields.keys()):
                         kind = "unknown"
-                    found.append({"kind": kind, "where": f"{original_name(item)}!{ws.title}", **{k: next(iter(v)) for k, v in fields.items() if len(v) == 1}})
+                    found.append({"kind": kind, "where": f"{original_name(item)}!{ws.title}", "part_field": "part_number" in printed, **{k: next(iter(v)) for k, v in fields.items() if len(v) == 1}})
             return found or [{"kind": "unknown", "where": original_name(item)}]
         return [{"kind": "unknown", "where": original_name(item)}]
 

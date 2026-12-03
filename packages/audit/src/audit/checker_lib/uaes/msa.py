@@ -255,6 +255,33 @@ class PlanRow:
         return self.values.get("量具名称", "")
 
 
+@dataclass(frozen=True)
+class PlanMethod:
+    """One characteristic row of a control plan and the measurement technique it writes."""
+
+    file: str
+    place: str  # "第3页" on a PDF original, the sheet and row on a spreadsheet
+    line: str  # the first line of its specification (or characteristic) cell, as the supplier finds the row
+    feature: str
+    name_key: str
+    spec_key: tuple[str, ...] | None
+    technique: str
+    cells: tuple = ()
+
+
+def spec_tokens(text: Any) -> tuple[str, ...] | None:
+    """A specification compared as written: the item number in front ("【7】"), an internal-control line below it,
+    the envelope mark Ⓔ, spacing and how a number is written ("0.10", "+0.1") do not count; every other symbol and
+    number does, in order. None when no number is written."""
+    value = re.split(r"\n\s*(?:内控|内部控制|internal control)", str(text or ""), maxsplit=1, flags=re.I)[0]
+    value = re.sub(r"^\s*(?:【\s*\d+\s*】|\[\s*\d+\s*\])", "", value.replace("Ⓔ", "").replace("ⓔ", ""))
+    value = unicodedata.normalize("NFKC", value).casefold().replace("⌀", "φ").replace("ø", "φ").replace("+/-", "±").replace("−", "-")
+    tokens = re.findall(r"[+-]?\d+(?:\.\d+)?|\S", value)
+    if not any(re.search(r"\d", token) for token in tokens):
+        return None
+    return tuple(format(Decimal(token).normalize(), "f").lstrip("+") if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", token) else token for token in tokens)
+
+
 _SUPPORT = {
     "客户批准": "approval",
     "客户认可": "approval",
@@ -400,6 +427,10 @@ class MsaFacts(TableRead):
         for cell in (*report.identity_cells, *report.study_cells, *report.result_cells):
             self.cite(*cell)
         self.facts.reads.include(report.pdf_evidence)
+
+    def note_feature(self, where: str, cells: tuple) -> None:
+        """Cells (sheet, row, column) that `cite_feature(where)` cites along with the characteristic's own."""
+        self.__dict__.setdefault("_feature_cells", {}).setdefault(where, []).extend(cells)
 
     def cite_feature(self, where: str) -> None:
         for cell in self.__dict__.get("_feature_cells", {}).get(where, ()):
@@ -688,28 +719,32 @@ class MsaFacts(TableRead):
                     groups.append((None, v, self.named(Place.of(f"“{ws.title}”第{r}行", ws, r, c))))
         return groups, requirement, judged
 
-    def list_rows(self, ctx: RuleContext, item: Any) -> list[tuple[str, str, str, str, str]] | None:
-        """(where, part numbers written, characteristic, measuring equipment) of each row of a spreadsheet special
-        characteristic list; None when the list has no measuring equipment column (or is not a spreadsheet).
+    def list_rows(self, ctx: RuleContext, item: Any, *, equipment: bool = True) -> list[tuple[str, str, str, str, str]] | None:
+        """(where, part numbers written, characteristic, specification, measuring equipment) of each row of a
+        spreadsheet special characteristic list; None when the list has no measuring equipment column (or is not a
+        spreadsheet). With `equipment=False` the table is located by its characteristic-name heading instead and
+        the equipment of every row is empty; None then when no such heading is found.
 
         The equipment heading may be English and Chinese in one cell ("Measuring Equipment/测量设备") over a
         two-row heading; the rows start below the heading's merged area."""
         if str(item.file_url).lower().endswith(".pdf"):
             return None
+        names = ("特殊特性名称", "sppcname", "特性名称", "特性描述")
         found: list[tuple[str, str, str, str, str]] = []
         located = False
         with self.open_item(item, resources):
             for ws in ctx.workbook.worksheets if ctx.workbook is not None else ():
                 grid = self.grid(ctx, ws)
                 for (row, column), text in sorted(grid.items()):
-                    if row > 12 or not any(term in _c(text) for term in ("测量设备", "measuringequipment", "检测设备", "测量工具", "量具")):
+                    if row > 12 or not any(term in _c(text) for term in (("测量设备", "measuringequipment", "检测设备", "测量工具", "量具") if equipment else names)):
                         continue
-                    if any(term in _c(text) for term in ("能力", "capability")):
+                    if equipment and any(term in _c(text) for term in ("能力", "capability")):
                         continue
                     heads = {c: _c(t) for (r, c), t in grid.items() if r == row}
-                    name_col = next((c for c, t in sorted(heads.items()) if any(term in t for term in ("特殊特性名称", "sppcname", "特性名称", "特性描述"))), None)
+                    name_col = next((c for c, t in sorted(heads.items()) if any(term in t for term in names)), None)
                     value_col = next((c for c, t in sorted(heads.items()) if any(term in t for term in ("特性值", "规格", "公差"))), None)
                     part_col = next((c for c, t in sorted(heads.items()) if any(term in t for term in ("零件号", "件号", "partno", "/code"))), None)
+                    gauge_col = column if equipment else None
                     if name_col is None:
                         continue
                     located = True
@@ -724,14 +759,74 @@ class MsaFacts(TableRead):
                             break
                         name = grid.get((r, name_col), "")
                         value = grid.get((r, value_col), "") if value_col else ""
+                        gauge = grid.get((r, gauge_col), "") if gauge_col else ""
                         # A legend line under the table (a symbol explained, no value, part or equipment) is not a row.
-                        if not (name or value) or not (value or grid.get((r, column)) or (part_col and grid.get((r, part_col)))):
+                        if not (name or value) or not (value or gauge or (part_col and grid.get((r, part_col)))):
                             continue
                         where = f"清单“{ws.title}”第{r}行"
-                        self.__dict__.setdefault("_feature_cells", {})[where] = [(ws, r, c) for c in (name_col, value_col, column) if c]
-                        found.append((where, grid.get((r, part_col), "") if part_col else "", name, value, grid.get((r, column), "")))
+                        self.__dict__.setdefault("_feature_cells", {})[where] = [(ws, r, c) for c in (name_col, value_col, gauge_col) if c]
+                        found.append((where, grid.get((r, part_col), "") if part_col else "", name, value, gauge))
                     break
         return found if located else None
+
+    def drawn_list(self, item: Any) -> tuple[list[tuple[str, str, str, str, str]], int, set[str]]:
+        """A PDF special characteristic list without a measuring equipment column: (rows as `list_rows` gives them,
+        each with an empty part and equipment; how many special characteristic marks have no characteristic picture
+        beside them and so are not among the rows; the part numbers its header states).
+
+        A characteristic drawn as a picture is transcribed by the image model (the PFMEA reader's reading of the same
+        list); the code compares what it read. A picture that cannot be read keeps an empty specification."""
+        import fitz
+
+        from audit.checker_lib.uaes.fmea import Rows, mark_tokens, unknown_marks
+        from audit.checker_lib.uaes.special_characteristics import labelled_parts
+
+        drawn = Rows(self.doc, self.batch, self.facts).drawn_list_rows(item)
+        marks = 0
+        with fitz.open(str(item.file_url)) as document:
+            for page in document:
+                blocks = page.get_text("blocks")
+                heads = [(block[0] - 15, block[2] + 15) for block in blocks if "特殊特性符号" in "".join(block[4].split())]
+                for block in blocks:
+                    text = " ".join(block[4].split())
+                    middle = (block[0] + block[2]) / 2
+                    if not text or len(text) > 12 or block[1] < 0 or not any(left <= middle <= right for left, right in heads):
+                        continue
+                    if mark_tokens(text) and not unknown_marks(text) and re.search(r"[a-z★]|sc|cc", _c(text)):
+                        marks += 1
+        parts = {number for number, _place in labelled_parts(str(item.file_url))}
+        rows = [(where, "", name or "", dimension or "", "") for where, name, dimension, _mark, _none in drawn]
+        return rows, max(marks - len(rows), 0), parts
+
+    def plan_methods(self, ctx: RuleContext, item: Any) -> tuple[list[PlanMethod], str | None]:
+        """(every characteristic row of a same-round control plan with what its "评价/测量技术" column writes, the one
+        part number its header states or None when that is not legible)."""
+        from audit.checker_lib.uaes.control_plan import _independent_name
+
+        out: list[PlanMethod] = []
+        name = original_name(item)
+        with self.open_item(item, control_plan):
+            reader = PlanFacts(self.doc, self.batch, self.facts)
+            try:
+                part: str | None = reader.part_number(ctx)
+            except GuardStop:
+                part = None
+            for row in reader.plan(ctx):
+                technique = row.cells.get("评价测量技术", "")
+                spec = row.cells.get("CP规格公差", "")
+                feature = row.cells.get("CP产品特性", "") or row.cells.get("CP过程特性", "")
+                cells = [(row.sheet.ws, row.row, row.columns[key]) for key in ("CP规格公差", "评价测量技术", "CP产品特性", "CP过程特性") if key in row.columns and row.cells.get(key)]
+                page = None
+                if str(item.file_url).lower().endswith(".pdf"):
+                    mapped = [self.facts.pdf_cell(ws, r, c)[0] for ws, r, c in cells]
+                    if any(place is None for place in mapped):
+                        cells = [cell for cell, place in zip(cells, mapped) if place is not None]
+                    page = next((place[0] for place in mapped if place is not None), None)
+                # The row as a supplier finds it: the page and the specification (or name) it writes.
+                line = (spec or feature).splitlines()[0].strip() if (spec or feature) else ""
+                place = f"第{page}页" if page else row.where
+                out.append(PlanMethod(name, place, line, feature, _independent_name(feature, spec), spec_tokens(spec), technique, tuple(cells)))
+        return out, part
 
     def plans(self, ctx: RuleContext, item: Any) -> tuple[list[PlanRow], list[dict]]:
         """(rows, tables) of every MSA plan table in `item`: a list whose heading row names a gauge and a characteristic."""

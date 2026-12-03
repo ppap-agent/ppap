@@ -32,7 +32,7 @@ cases.json 记录各条款、需要对照的真实文件、参照发现（需人
 需要在 macOS 配置好 pi、已登录的 claude CLI 和 sandbox-exec。每个会话在独立受限目录中仅能读取本条规则与可选的真实文件，不读仓库中的历史报告、真值表或其他会话状态。
 
     uv run --no-sync python bench/clause-check/bench.py list
-    uv run --no-sync python bench/clause-check/bench.py run --name trial --case U06:3
+    uv run --no-sync python bench/clause-check/bench.py run --name trial --case L05:1
     uv run --no-sync python bench/clause-check/bench.py run --name trial --jobs 3
 
 基准会复制只读的 Skill 副本、启动隔离会话，然后使用该 Skill 的轻量 check.py 再生报告，并由独立的 Claude Code 评判会话对照 cases.json。无界面运行日志、审查 JSON、再生报告和汇总存放在 bench/clause-check/runs/<名称>/ 下（不入库）。

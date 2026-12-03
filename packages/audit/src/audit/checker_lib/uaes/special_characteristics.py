@@ -18,7 +18,7 @@ from documents.original import Original
 from audit.checker_lib.source_facts import MissingFact, UnknownFact
 from audit.checker_lib.uaes.control_plan import _independent_name, _spec_key
 from audit.checker_lib.uaes.identity import labelled_number, parts_in
-from audit.checker_lib.uaes.materials import drawing_pages, layout_id
+from audit.checker_lib.uaes.materials import drawing_identity, drawing_pages
 from audit.checker_lib.uaes.native import NativeFacts, header
 from audit.checker_lib.uaes.resources import combine, control_plan
 from audit.checker_lib.uaes.resources import special_list as resources
@@ -727,7 +727,7 @@ class FeatureList:
 
     def own_part(self, ctx: RuleContext) -> tuple[str | None, str]:
         """(this part number, how it was found): the list's labelled header, its only per-row part, else the one
-        part number the other submitted (not reference) originals of this round state."""
+        part number the other submitted (not reference) originals and the same-round drawings state."""
         header = self.header_parts(ctx)
         if len(header) == 1:
             return next(iter(header)), "清单表头零件号"
@@ -738,12 +738,14 @@ class FeatureList:
         if len(per_row) == 1 and all(row_numbers(row, columns) for _title, row, columns in rows if "零件" in columns):
             return next(iter(per_row)), "清单各行零件号"
         stated = self.batch_parts()
-        if len(stated) == 1:
+        # A number no row of the mixed list writes selects none of its rows: the originals then do not settle this part.
+        if len(stated) == 1 and (not per_row or stated <= per_row):
             return next(iter(stated)), "同批次其他提交文件写明的零件号"
         # A row's existence cannot break a tie between contradictory submitted originals.
         found = "、".join(sorted(header | per_row)) or "无"
         others = "、".join(sorted(stated)) or "无"
-        return None, f"清单为多件号混装（读到{found}），同批次其他提交文件写明的零件号为{others}，不能确定本件号"
+        absent = "，清单中没有该号的行" if len(stated) == 1 else ""
+        return None, f"清单为多件号混装（读到{found}），同批次其他提交文件写明的零件号为{others}{absent}，不能确定本件号"
 
     def identity_sets(self, ctx: RuleContext) -> tuple[set[str], set[str], list[str], bool]:
         """Candidate IDs of the list, the exact IDs read on the references, their descriptions, and whether a reference ID stayed unread.
@@ -777,7 +779,7 @@ class FeatureList:
                 unread = True
                 continue
             peers |= numbers
-            seen.append(f"图纸“{original_name(item)}”图号{next(iter(numbers))}")
+            seen.append(f"图纸“{original_name(item)}”{_basis}{next(iter(numbers))}")
         return listed, peers, seen, unread
 
     @staticmethod
@@ -804,12 +806,13 @@ class FeatureList:
             if digest and hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                 raise GuardStop(Decision.ERR, "冻结图纸内容已变化，尚未取得业务结论。")
             return "open", set(), "未读取该格式的图纸"
-        page = drawing_pages(item, read_image=self.transcribe, witness=self.tables.reads.record, cache=self.drawing_cache, limit=1)[0]
-        if page["kind"] == "parts_list":
+        pages = drawing_pages(item, read_image=self.transcribe, witness=self.tables.reads.record, cache=self.drawing_cache, limit=1)
+        kind, numbers, where, field = drawing_identity(pages)
+        if kind == "parts_list":
             return "other", set(), "零件清单，不是零件图"
-        if page["kind"] == "drawing" and page.get("part_number"):
-            return "drawing", {layout_id(page["part_number"])}, "首页标题栏零件号"
-        return "open", set(), f"首页未确认零件图的零件号：{page['where']}"
+        if kind == "drawing":
+            return "drawing", numbers, f"首页{field}"
+        return "open", set(), f"首页未确认零件图的零件号：{where}"
 
     def batch_parts(self) -> set[str]:
         if self.batch is None:
@@ -827,6 +830,14 @@ class FeatureList:
                     found.add(number)
             except Exception as exc:
                 raise unable("同批提交文件的件号证据读取失败，不能据其余文件选择本件号。") from exc
+        # A same-round drawing, also one submitted for comparison, states its part number in its title block: the
+        # 物料编号/零件号 field, or its 图号 without that field (product owner, 2026-12-03). A parts list states none.
+        for item, typed in self.drawings():
+            kind, numbers, basis = self.drawing_identity(item, typed)
+            if kind == "drawing":
+                found |= numbers
+            elif kind == "open" and typed:
+                raise unable(f"同批图纸“{original_name(item)}”的物料编号未能读出（{basis}），不能据其余文件确定混装清单的本件号。")
         return found
 
     def scoped(self, ctx: RuleContext) -> tuple[str, list[tuple[str, Any, dict]], str]:

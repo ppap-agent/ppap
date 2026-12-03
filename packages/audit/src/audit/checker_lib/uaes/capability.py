@@ -436,6 +436,11 @@ class ReportTableReads(TableRead):
                     self.cite(sheet, observed.row, observed.column)
         return values
 
+    def labelled(self, sheet, labels) -> bool:
+        """Whether the top of the sheet prints one of `labels` as a field label, filled or not."""
+        wanted = {compact(v) for v in labels}
+        return any(compact(c.value) in wanted for row in sheet.ws.iter_rows(max_row=min(sheet.ws.max_row, 24), max_col=min(sheet.ws.max_column, 80)) for c in row)
+
     def identity(self, sheet, labels):
         values = self.identities(sheet, labels)
         return single(tuple(values))

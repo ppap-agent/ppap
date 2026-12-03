@@ -1,6 +1,13 @@
 # audit：检查程序怎么写
 
-新增、修改或转正一个客户的检查程序时按本页做。条款写法、试跑、切换审核的流程见 [docs/rules.md](../../docs/rules.md) 第 7、8 步；哪些文件受保护见仓库根目录 [AGENTS.md](../../AGENTS.md)。
+新增或修改一个客户的检查程序时按本页做。条文从哪里来、怎么试跑见 [docs/rules.md](../../docs/rules.md)；哪些文件受保护见仓库根目录 [AGENTS.md](../../AGENTS.md)。
+
+## 条文、登记处与叶子
+
+- **条文**只有一个来源：客户的规则主线（`assets/<客户>/rulebook/` 最高版本最高的 `m<N>`，有 `工作稿/条文/` 用它，否则用 `m<N>/条文/`；解析只在 `scripts/compile_preset_rules.py` 的 `rulebook_source`）。每条的 `id`、`category`、`rule_to_check`、`priority`、`type_of_rule`、`severity` 都在条文文件里。`python -m scripts.compile_preset_rules` 把它们编译进随包发布的 `src/audit/preset_rules.json`，CI 用 `--check` 防漂移。
+- **登记处** [`src/audit/customer_leaves.py`](src/audit/customer_leaves.py)：每个客户有哪些叶子、每个叶子的文件类型代码、层级、标题、读哪个条文文件、关联哪些叶子（`related`），以及还没有程序的条款（`unchecked`）。
+- **叶子**只有程序：`checker.py`（UAES）或 `checker.py` + `resources.py`（工厂入口）。程序检查哪几条只由它自己登记：`@clause("CP:5")`，或 `resources.py` 的 `methods`。加载时由登记处和编译产物合成 Suite 的 `rules.json`（格式不变），再附上程序登记得出的 `checker_binding`。
+- 同步由加载器守住：程序不能登记条文里没有的条款号；条文里的每条要么有程序，要么在登记处列为 `unchecked`（审核里显示暂未检查）。条文改了写法，程序随下一次部署对着新写法运行，所以改条文时同时检查程序是否还对得上。
 
 ## 检查程序的验收目标
 
@@ -16,7 +23,7 @@
 
 ## UAES：资源声明、Fluent 取证、规则组合
 
-在 `checkers/uaes/<叶子>/checker.py` 按条款号找 `@clause`。这一层用普通 Python 表达条文：从哪个范围取哪个字段、比较什么、什么条件适用、读不到时怎么处理。用 `ok`、`ng`、`unable` 或 `na` 返回判定、理由和原件依据。叶子只保留 `checker.py` 和 `rules.json`；编号只在 `@clause` 登记，条文仍在 `rules.json`，不另做方法映射。
+在 `checkers/uaes/<叶子>/checker.py` 按条款号找 `@clause`。这一层用普通 Python 表达条文：从哪个范围取哪个字段、比较什么、什么条件适用、读不到时怎么处理。用 `ok`、`ng`、`unable` 或 `na` 返回判定、理由和原件依据。叶子只有 `checker.py`；编号只在 `@clause` 登记，条文在规则主线，不另做方法映射。
 
 维护单条规则时，可以直接传入本地原件，不用构建审核任务：
 
@@ -86,7 +93,7 @@ Audit IR 是普通 Python 中间值，不是新语法、另一套运行器，也
 
 | 位置 | 放什么 | 不放什么 |
 |---|---|---|
-| 叶子 `src/audit/checkers/<公司>/<叶子>/` | `rules.json`、`checker.py`、`resources.py` 三份文件 | 判定、读取代码，其他文件 |
+| 叶子 `src/audit/checkers/<公司>/<叶子>/` | `checker.py`、`resources.py` 两份文件 | 条文、判定与读取代码，其他文件 |
 | 共享库 `src/audit/checker_lib/<公司>/` | 读取类，以及每条条款的判定方法 | 别的公司的实现 |
 
 一类文件对应一个叶子，叶子编号与预置规则的条目一致（如理想控制计划是 `L08`）。
@@ -122,13 +129,8 @@ RESOURCE = {
 ```
 
 - `carriers`：原件后缀 → `audit.checker_lib.<本公司>.<模块>:<类>`，只能指向本公司共享库里的类。
-- `methods`：条款编号 → 类上的方法名，每条条款一项。
+- `methods`：条款编号 → 类上的方法名，每条有程序的条款一项；它就是这个叶子的条款登记。
 - 可选 `implementation_rules`：读取类自己有条款编号时用。
-
-### rules.json
-
-- `rules[]` 的 `id`、`rule_to_check` 与预置规则逐字一致；`checker_binding` 每条都是 `"checker:create_audit"`。
-- `type`、`preset_key`、`customers`、`related_suite_keys`、`directory_coverage` 等照已有叶子填。
 
 ### 工厂式共享库
 
@@ -143,12 +145,12 @@ RESOURCE = {
 
 ## 候选与转正
 
-- 候选叶子放在 `assets/<客户>/rulebook/<版本>/candidates/m<修订>/<公司>/<叶子>/`，和对应正式叶子同形：UAES 用两份文件和直接条款登记，仍使用工厂的客户用三份文件。
-- 工厂式候选的判定代码写进共享库时放在单独的模块里，不改正式叶子正在用的类和方法；候选的 `resources.py` 指向它。转正时把它并回该文件类型唯一的模块和类，候选模块随之删除。
-- 转正（切换审核）按 [docs/rules.md](../../docs/rules.md) 第 8 步。
+- 候选叶子放在 `assets/<客户>/rulebook/<版本>/candidates/m<修订>/<公司>/<叶子>/`，和对应正式叶子同形（UAES 只有 `checker.py`，工厂式另有 `resources.py`），条文同样取规则主线。用 `corpus_contracts.candidate_run` 试跑，见 [docs/rules.md](../../docs/rules.md) 第 7 步。
+- 工厂式候选的判定代码写进共享库时放在单独的模块里，不改正式叶子正在用的类和方法；候选的 `resources.py` 指向它。
+- 转正：把候选叶子换进已安装目录，随下一次部署生效；工厂式候选模块并回该文件类型唯一的模块和类，候选模块随之删除。条文不随转正切换，它始终是规则主线。
 
 ## 测试
 
-- 叶子的结构由 `packages/audit/tests/test_predefined_checker_directory.py` 检查。改完叶子先跑它，再跑 `python scripts/compile_v4_presets.py --check`。
+- 叶子的结构和条款登记由 `packages/audit/tests/test_predefined_checker_directory.py` 检查。改完叶子或条文先跑 `uv run --no-sync python -m scripts.compile_preset_rules`（改条文后重编，CI 用 `--check`），再跑它。
 - 判定方法用真实样本测，测试放在 `tests/corpus/contracts/tests/`。样本试跑（`corpus_contracts.uaes_samples.run_batch`、`candidate_run`）按线上规则出结论，零核对的「通过」同样显示为技术错误。叶子要用 `audit.standard_suites._load_leaf` 读出，再交给 `agent.execution.audit_runtime.run_audit`（或 `_load_program`）按产品路径执行。不要按文件路径用 `importlib` 加载模块，仓库约定测试会拒绝。
 - 只跑受影响的测试。
