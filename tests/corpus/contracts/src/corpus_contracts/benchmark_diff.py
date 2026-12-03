@@ -1,10 +1,14 @@
 """Set a candidate benchmark run beside the benchmark's reference judgments, row by row (docs/rules.md, step 7).
 
-    uv run --no-sync python -m corpus_contracts.benchmark_diff <benchmark directory> <run JSONL> ... [--out <directory>]
+    uv run --no-sync python -m corpus_contracts.benchmark_diff <benchmark directory> <run JSONL> ... [--rows <selection.jsonl>] [--out <directory>]
 
 The run is ``candidate_run --benchmark --json`` output. Rows align on (batch, file, clause) over the benchmark's fixed
 expected rows; a row the run left without a conclusion stays in the table as "没有输出". The reference judgments are a
 model's, not human truth: this lays the differences out for analysis and computes no accuracy.
+
+By default, compare the expected rows of batches present in the run. With --rows, each JSONL line selects a
+benchmark row as [batch, file, clause], including rows from batches with no output. File recognition, timing and
+findings outside the benchmark remain diagnostics for the supplied run.
 """
 
 from __future__ import annotations
@@ -53,7 +57,25 @@ def _jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def compare(benchmark: Path, runs: list[Path]) -> dict[str, Any]:
+def _selected_keys(path: Path, expected_keys: set[tuple[str, str, str]]) -> set[tuple[str, str, str]]:
+    selected = set()
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            parts = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path}:{number} 不是有效的 JSON：{exc.msg}") from exc
+        if not isinstance(parts, list) or len(parts) != 3 or not all(isinstance(part, str) for part in parts):
+            raise ValueError(f"{path}:{number} 需要三个字符串组成的数组 [批次, 文件, 条款]")
+        key = (parts[0], parts[1], parts[2])
+        if key not in expected_keys:
+            raise ValueError(f"{path}:{number} 基准没有这行：{line.strip()}")
+        selected.add(key)
+    return selected
+
+
+def compare(benchmark: Path, runs: list[Path], *, rows_file: Path | None = None) -> dict[str, Any]:
     expected = _jsonl(benchmark / "expected-rows.jsonl")
     reference = {(row["batch"], row["file"], row["clause"]): row for row in _jsonl(benchmark / "reference-judgments.jsonl")}
     inventory = _jsonl(benchmark / "file-inventory.jsonl")
@@ -61,12 +83,14 @@ def compare(benchmark: Path, runs: list[Path]) -> dict[str, Any]:
     findings = {(row["batch"], row["source"], row["clause"]): row for row in rows if row["kind"] == "finding"}
     recognition = {(row["batch"], row["source"]): row for row in rows if row["kind"] == "recognition"}
     ran = {row["batch"] for row in rows}
+    expected_keys = {(row["batch"], row["file"], row["clause"]) for row in expected}
+    scope = _selected_keys(rows_file, expected_keys) if rows_file is not None else {key for key in expected_keys if key[0] in ran}
 
     aligned = []
     for row in expected:
         key = (row["batch"], row["file"], row["clause"])
-        if row["batch"] not in ran:
-            continue  # a batch this run did not include is not a missing conclusion
+        if key not in scope:
+            continue
         found, judged = findings.get(key), reference[key]
         program = found["status"] if found else None
         aligned.append(
@@ -82,7 +106,6 @@ def compare(benchmark: Path, runs: list[Path]) -> dict[str, Any]:
                 "recognition": {k: recognition.get((row["batch"], row["file"]), {}).get(k) for k in ("state", "document_type", "notices")},
             }
         )
-    expected_keys = {(row["batch"], row["file"], row["clause"]) for row in expected}
     outside = [row for key, row in sorted(findings.items()) if key not in expected_keys]
 
     # Each file as recognition took it, against the benchmark's expected type and role (output checks only).
@@ -118,9 +141,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m corpus_contracts.benchmark_diff", description=__doc__.split("\n\n")[0])
     parser.add_argument("benchmark", type=Path, help="基准目录")
     parser.add_argument("runs", type=Path, nargs="+", help="candidate_run --benchmark --json 的输出")
+    parser.add_argument("--rows", type=Path, help="只对齐并统计所选条款行，每行一个 JSON 数组 [批次, 文件, 条款]")
     parser.add_argument("--out", type=Path, help="写出逐行对齐（alignment.jsonl）与汇总（summary.json）的目录")
     args = parser.parse_args(argv)
-    result = compare(args.benchmark, args.runs)
+    try:
+        result = compare(args.benchmark, args.runs, rows_file=args.rows)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     rows = result["rows"]
     print(f"对齐 {len(rows)} 行（{len({row['batch'] for row in rows})} 批）")
     for name, count in result["summary"].items():
