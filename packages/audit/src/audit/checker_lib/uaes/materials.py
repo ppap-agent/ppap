@@ -385,6 +385,122 @@ def drawing_pages(item: Any, *, read_image, witness, cache: dict, limit: int = P
     return found or [{"kind": "unknown", "where": original_name(item)}]
 
 
+def stated_identity(path: str) -> dict[str, list[tuple[str, dict[str, Any]]]]:
+    """The part numbers and projects an original writes after its own labels (TITLE "part_number", "project"), each
+    with its place: the label's inline value or the cell right of it; in a PDF, the inline value or the next line of
+    the label's block. A part number counts only as a whole written atom (identity.labelled_number)."""
+    from audit.checker_lib.uaes.identity import labelled_number, pair_identity
+
+    found: dict[str, list[tuple[str, dict[str, Any]]]] = {"part_number": [], "project": []}
+
+    def take(label: str, value: Any, place: dict[str, Any]) -> None:
+        field = title_key(label)
+        if field == "part_number":
+            found[field].extend((number, place) for number in sorted(labelled_number(value)))
+        elif field == "project" and pair_identity(value):
+            found[field].append((" ".join(str(value).split()), place))
+
+    suffix = Path(path).suffix.lower()
+    if suffix == ".pdf":
+        with fitz.open(path) as document:
+            for page in document:
+                for *bounds, block, _number, kind in page.get_text("blocks"):
+                    lines = block.splitlines() if kind == 0 else []
+                    for n, line in enumerate(lines):
+                        label, _, inline = line.replace("：", ":").partition(":")
+                        following = lines[n + 1].strip() if n + 1 < len(lines) else ""
+                        value = inline.strip() or ("" if ":" in following.replace("：", ":") or title_key(following) else following)
+                        if title_key(label):
+                            take(label, value, {"kind": "pdf_region", "page": page.number + 1, "bbox": [round(v, 2) for v in bounds]})
+    elif suffix in {".xlsx", ".xlsm", ".xls"}:
+        from audit.checker_lib.excel import load_workbook_auto
+        from audit.engine.rule_engine.excel_ops import DefaultExcelOps
+
+        book, ops = load_workbook_auto(path), DefaultExcelOps()
+        for sheet in book.worksheets:
+            for r, c in ops.iter_filled_cell_positions(sheet, row_min=1, row_max=sheet.max_row, col_min=1, col_max=sheet.max_column):
+                cell = sheet.cell(r, c)
+                # Bilingual labels often print a colon after each language ("Part Number\n零件号:").
+                label, _, inline = re.sub(r"[:：]\s*\n", "\n", str(cell.value or "").strip()).replace("：", ":").partition(":")
+                if not title_key(label):
+                    continue
+                source = cell
+                if not inline.strip():
+                    merge = ops.get_detailed_merge_info(sheet, r, c)
+                    source = sheet.cell(r, (merge.max_col if merge else c) + 1)
+                take(label, inline.strip() or source.value, {"kind": "xlsx_cell", "sheet": sheet.title, "cell": source.coordinate})
+    return found
+
+
+def untyped_drawings(batch: Any, own: str, *, read_image, witness, cache: dict) -> tuple[list[Any], list[str]]:
+    """Same-round originals of no recognised type (a comparison file included) that are drawings, as PCE:6 finds them:
+    one whose page shows a drawing title block is a drawing, a titled parts list throughout is not; the places of any
+    other one stay listed as unresolved, since it cannot be ruled out as a drawing."""
+    if batch is None:
+        return [], []
+    typed = {item.audit_id for items in batch.by_doc_type.values() for item in items}
+    drawings: list[Any] = []
+    unresolved: list[str] = []
+    for item in batch.by_audit_id.values():
+        if item.audit_id == own or item.audit_id in typed:
+            continue
+        try:
+            pages = drawing_pages(item, read_image=read_image, witness=witness, cache=cache, until_drawing=True)
+        except GuardStop as stop:
+            if stop.decision != Decision.UNABLE:
+                raise
+            pages = [{"kind": "unknown", "where": stop.message}]
+        kinds = {page["kind"] for page in pages}
+        if "drawing" in kinds:
+            drawings.append(item)
+        elif kinds != {"parts_list"}:
+            unresolved.extend(page["where"] for page in pages if page["kind"] == "unknown")
+    return drawings, unresolved
+
+
+def own_drawings(items: list[Any], original: str, *, read_image, witness, version: str, cache: dict) -> tuple[list[Any], list[str]]:
+    """Of the same-round drawings `items`, those that may be drawings of the part `original` (a path) is about, and
+    what each other one states.
+
+    Product owner, 2026-12-04, as for PCE:6: a titled parts list is no drawing; a drawing whose material number
+    (drawing_part: the title block's 物料编号/零件号 field, without that field its 图号) is not the part number the
+    original writes is another part's; one of this round is of the same project unless both write one project and the
+    two differ (identity.other_project). A drawing whose identity is not read stays; an original that writes no
+    single part number excludes no drawing for its number."""
+    from audit.checker_lib.uaes.identity import other_project
+
+    if not items:
+        return [], []
+    stated = stated_identity(original)
+    parts = {value for value, _ in stated["part_number"]}
+    part = next(iter(parts)) if len(parts) == 1 else None
+    projects = [value for value, _ in stated["project"]]
+    kept: list[Any] = []
+    excluded: list[str] = []
+    for item in items:
+        try:
+            pages = drawing_pages(item, read_image=read_image, witness=witness, cache=cache, until_drawing=True)
+        except GuardStop as stop:
+            if stop.decision != Decision.UNABLE:
+                raise
+            kept.append(item)
+            continue
+        kind, numbers, _where, field = drawing_identity(pages)
+        first = next((page for page in pages if page["kind"] == "drawing"), {})
+        if kind == "parts_list":
+            excluded.append(f"《{original_name(item)}》是零件清单，不是图纸")
+        elif kind == "drawing" and part and layout_id(part) not in numbers:
+            excluded.append(f"《{original_name(item)}》{field}{'、'.join(sorted(numbers))}，与本文件零件号{part}不同，不是本零件的图纸")
+        elif first.get("project") and other_project(projects, [first["project"]]):
+            excluded.append(f"《{original_name(item)}》项目{first['project']}与本文件项目{projects[0]}不同")
+        else:
+            kept.append(item)
+    if excluded:
+        for value, place in stated["part_number"] + stated["project"]:
+            witness(place, value, version)
+    return kept, excluded
+
+
 _AMBIGUOUS = {"", "-", "—", "/", "na", "n/a", "待定", "见附件", "待补"}
 
 

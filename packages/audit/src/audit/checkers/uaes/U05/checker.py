@@ -767,7 +767,8 @@ def clause_6(read: MsaFacts) -> Verdict:
             if any(r.kind in kinds and covers(r) is not False and not _other_nominal(requirement, r) for r in unbound):
                 unresolved.append((f"{desc}有未能定位件号的同量具报告，不能断言缺件", landing))
                 continue
-            if any(match is None for _r, match in matches):
+            # Nor can a same-part report whose one studied value is another nominal.
+            if any(match is None and not _other_nominal(requirement, r) for r, match in matches):
                 unresolved.append((f"{desc}未能与“{gauge}”报告所写特性唯一对齐", landing))
                 continue
             others = [r for r in unbound if r.kind in kinds]

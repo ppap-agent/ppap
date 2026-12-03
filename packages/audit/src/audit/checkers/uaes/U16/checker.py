@@ -6,6 +6,7 @@ import re
 from dataclasses import replace
 
 from audit.checker_lib.uaes.flowchart import controlled_reference, graphical_mark
+from audit.checker_lib.uaes.materials import own_drawings, untyped_drawings
 from audit.checker_lib.uaes.process_flow import (
     _CHARACTERISTIC_MARK,
     _DECLARATIONS,
@@ -48,6 +49,7 @@ def require_marks_and_legend(read: Chart) -> Verdict:
     cells = [] if chart is None else read.cells(ctx)
     symbols: set[str] = set()
     legend_scope = []
+    others = ""
     if chart is not None:
         # A legend explains a mark; only an operation's own feature cells can show that it was used.
         header = chart.header
@@ -68,7 +70,18 @@ def require_marks_and_legend(read: Chart) -> Verdict:
                 symbols.add(symbol)
         legend_scope = [entry for entry in cells if entry[0].ws is not chart.sheet.ws or entry[1] not in op_rows]
         if special and not any(chart.text(row, column) for column in special for row in chart.operation_rows()):
-            counterparts = [kind for kind in ("控制计划", "图纸", "产品图纸") if read.batch_files(kind)]
+            # Only this part's drawings can show that the chart left special characteristics unmarked: the drawing's
+            # material number against the chart's part number, a parts list being no drawing (materials.own_drawings).
+            # Drawings are found as for PCE:6, comparison files of no recognised type included (materials.untyped_drawings).
+            cache: dict = {}
+            witness = read.facts.reads.record
+            untyped, unresolved = untyped_drawings(read.batch, read.target.audit_id, read_image=read.transcribe, witness=witness, cache=cache)
+            peers = [*read.batch_files("图纸", "产品图纸"), *untyped]
+            drawings, excluded = own_drawings(peers, str(read.doc.path), read_image=read.transcribe, witness=witness, version=read.doc.file_version_id, cache=cache)
+            others = f"同批{'；'.join(excluded)}，不据以核对特殊特性列是否漏标。" if excluded else ""
+            counterparts = [kind for kind, found in (("控制计划", read.batch_files("控制计划")), ("图纸", drawings)) if found]
+            if not counterparts and unresolved:
+                raise incomplete(f"过程流程图特殊特性列整列空白；同批有未识别类型的原件，尚不能排除其中有本零件的图纸：{'、'.join(unresolved[:4])}，需人工复核。")
             if counterparts:
                 raise incomplete(f"过程流程图特殊特性列整列空白；同批次有{'、'.join(counterparts)}，检查程序尚未读取其中是否确有特殊特性（若有即按漏标判不通过），需人工复核。")
     legend_cells = [
@@ -83,10 +96,11 @@ def require_marks_and_legend(read: Chart) -> Verdict:
     facts = {"key_operation": marked, "characteristic_marks": have_characteristic_and_legend, "legend": have_characteristic_and_legend}
     if all_of(facts.values()) is not True:
         fields = {name: text for name, text in read.KEY_MARKS.items() if facts[name] is not True}
-        return visual_requirements(read, fields, "关键工序、特性标记和标记定义", unreadable=None)
+        found = visual_requirements(read, fields, "关键工序、特性标记和标记定义", unreadable=None)
+        return replace(found, reason=found.reason + others) if others and found.status == "PASS" else found
     sheet, row, column, text = legend_cells[0]
     read.cite(sheet, row, column)
-    return ok(f"工序有关键工序标记；特性列有符号{'、'.join(sorted(symbols))}；图例/注释“{text[:60]}”说明了标识含义。", None)
+    return ok(f"工序有关键工序标记；特性列有符号{'、'.join(sorted(symbols))}；图例/注释“{text[:60]}”说明了标识含义。{others}", None)
 
 
 @clause("PFD:2", title="图形符号规范性", formats=FORMATS, read=TABLES)

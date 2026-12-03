@@ -967,12 +967,16 @@ class MsaFacts(TableRead):
 
         subject_cells: list[tuple[int, int, str]] = []
         name_cells: list[tuple[int, int, str]] = []
+        bare_name_cells: list[tuple[int, int, str]] = []
+        part_field = False
         for (r, c), text in grid.items():
             label, _, inline = unicodedata.normalize("NFKC", _text(text)).partition(":")
             if labelled(label, id_labels):
-                found = subject_cells
+                found, part_field = subject_cells, True
             elif labelled(label, name_labels):
                 found = name_cells
+            elif compact(label) == "name":
+                found = bare_name_cells
             else:
                 continue
             merged = ctx.ops.get_detailed_merge_info(ws, r, c)
@@ -984,10 +988,15 @@ class MsaFacts(TableRead):
             if not inline.strip() and not re.search(r"\d", v) and re.search(r"\d", below):
                 vr, vc, v = (merged.max_row if merged else r) + 1, c, below
             if v and _c(v) not in _PLACEHOLDERS | _DECLARED_NA:
-                # A part-name field contributes only the part number written in it, never the name.
-                found.extend((vr, vc, atom) for atom in ([v.strip()] if found is subject_cells else sorted(parts_in(v))))
-        # 零件名称 stands in for 零件号 only on a report without a part-number field of its own.
-        subject_cells = subject_cells or name_cells
+                # A part-name field contributes only the part number written in it, never the name. A field labelled
+                # just "Name" counts only when it writes exactly one whole ID atom.
+                atoms = [v.strip()] if found is subject_cells else sorted(parts_in(v))
+                if found is not bare_name_cells or len(atoms) == 1:
+                    found.extend((vr, vc, atom) for atom in atoms)
+        # 零件名称 stands in for 零件号 only on a report without a part-number field of its own. Without either, a
+        # "Name" field ("Name | F01R20V040") states the part number (product owner, 2026-12-04); "Part name" and
+        # "Measure name" are not that field.
+        subject_cells = subject_cells or name_cells or ([] if part_field else bare_name_cells)
         report.subject_codes = frozenset(v for _r, _c2, v in subject_cells)
         report.identity_cells = tuple(dict.fromkeys((ws, r, c) for r, c, _value in (*subject_cells, *gauge_cells)))
         report.characteristic = " ".join(value for value in characteristic if _c(value) not in _PLACEHOLDERS)

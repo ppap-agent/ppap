@@ -5,10 +5,11 @@ from typing import Literal
 
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.material_spec import DRAWING, ISIR, exact, material_records
-from audit.checker_lib.uaes.visual import controlled_stamp
+from audit.checker_lib.uaes.materials import own_drawings, untyped_drawings
+from audit.checker_lib.uaes.visual import controlled_stamp, transcribe_field
 from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.contracts import AuditInput, GroupContextInput
-from audit.tools.batch import has_unavailable_counterpart, original_name, related_files
+from audit.tools.batch import has_unavailable_counterpart, original_name, related_files, version_of
 from audit.tools.records import single
 from audit.tools.rules import rule_all
 from documents.original import Original
@@ -23,17 +24,29 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
         "ISIR材料报告": related_files(batch, doc.file_version_id, ISIR, customer="UAES"),
     }
     unavailable = has_unavailable_counterpart(batch, (*DRAWING, *ISIR), customer="UAES")
+    # Drawings are found as for PCE:6: typed ones, and originals of no recognised type (a comparison file included) whose
+    # page shows a drawing title block. Only this part's are compared: the drawing's material number against the part
+    # number this specification writes, a parts list being no drawing (materials.own_drawings).
+    target = batch.by_audit_id[doc.file_version_id]
+    cache: dict = {}
+    untyped, unresolved = untyped_drawings(batch, doc.file_version_id, read_image=transcribe_field, witness=reads.record, cache=cache)
+    counterparts["图纸"], excluded = own_drawings([*counterparts["图纸"], *untyped], str(doc.path), read_image=transcribe_field, witness=reads.record, version=version_of(target), cache=cache)
+    others = f"（同批{'；'.join(excluded)}，不作比对）" if excluded else ""
+    # An original that cannot be ruled out as a drawing of this part leaves the drawing side open.
+    open_drawing = f"同批有未识别类型的原件，尚不能确认是否为本零件的图纸：{'、'.join(unresolved[:4])}" if unresolved and not counterparts["图纸"] else ""
 
     def finish(grade: Verdict) -> Verdict:
-        reason = f"材料规范受控章：{stamp.reason.rstrip('。')}；牌号：{grade.reason.rstrip('。')}。"
+        reason = f"材料规范受控章：{stamp.reason.rstrip('。')}；牌号：{grade.reason.rstrip('。')}{others}。"
         whole = rule_all(Verdict(stamp.status, stamp.reason, None), Verdict(grade.status, grade.reason, None))
         return replace(whole, reason=reason, evidence=reads.evidence, scope=reads.scope, priority="P1")
 
     if not any(counterparts.values()):
+        if open_drawing:
+            return finish(unable(open_drawing, None))
         if unavailable:
             return finish(unable("同批资料已提供但无法读取，尚不能确认图纸和ISIR材料报告的牌号", None))
-        return finish(na("同批未提交图纸，也未提交ISIR材料报告，“牌号一致”一项不适用（依据：条文“两者均缺时……记‘不适用’”），不记作通过", None))
-    own = material_records(batch.by_audit_id[doc.file_version_id], reads, source="材料规范")
+        return finish(na(f"同批未提交{'本零件的' if excluded else ''}图纸，也未提交ISIR材料报告，“牌号一致”一项不适用（依据：条文“两者均缺时……记‘不适用’”），不记作通过", None))
+    own = material_records(target, reads, source="材料规范")
     if isinstance(own, Verdict):
         return finish(own)
     expected = own.unambiguous()
@@ -91,6 +104,8 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
         failures.append(ng(f"{shown}；各份文件写出的执行标准号不止一个（{listed}），牌号不能算一致", None))
     if unavailable:
         unread.append("已提交但无法读取的关联原件")
+    if open_drawing:
+        failures.append(unable(f"{shown}；{open_drawing}", None))
     if unread:
         failures.append(unable(f"{shown}；{'、'.join(unread)}未定位到可唯一对照的牌号与标准字段，不能按全文包含判相同", None))
     if failures:
