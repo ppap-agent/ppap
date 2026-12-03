@@ -24,7 +24,7 @@ def read_facts(task: str, *, sources: dict[str, str], instructions: str, schema:
             prompt=prompt,
             schema=schema,
             max_tokens=3000,
-            timeout=180,
+            timeout=90,
         ).output
     except ModelUnavailable as exc:
         if exc.code in ModelUnavailable.UNGRANTED:
