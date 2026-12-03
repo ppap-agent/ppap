@@ -124,7 +124,7 @@ def read_revision(store, principal, customer_id: str, version: str, revision: in
         for document in documents:
             for clause in document["clauses"]:
                 clause["change"] = changes.get(clause["id"])
-                clause["reading"] = readings.get(clause["id"])
+                clause["reading"] = rulebooks.stored_reading(readings.get(clause["id"]))
                 clause["digest"] = rulebooks.clause_digest(clause["text"])
                 clause["checker"] = checker_wordings.has_checker(customer_id, clause["id"], clause["digest"])
         return {**_summary(head, customer_id, version, revision, documents), "documents": documents}
@@ -221,7 +221,8 @@ def write_readings(conn, principal, customer_id: str, version: str, revision: in
     if head[7] is None:
         raise ValueError("rulebook_revision_not_clarified")
     clauses = rulebooks.clauses_of(_documents(conn, head[0]))
-    existing = dict(conn.execute("SELECT clause_id, reading FROM product.rule_clause_readings WHERE revision_id=%s", (head[0],)).fetchall())
+    stored = conn.execute("SELECT clause_id, reading FROM product.rule_clause_readings WHERE revision_id=%s", (head[0],)).fetchall()
+    existing = {clause: rulebooks.stored_reading(reading) for clause, reading in stored}
     for clause, reading in readings.items():
         if clause not in clauses:
             raise ValueError("invalid_clause_readings")

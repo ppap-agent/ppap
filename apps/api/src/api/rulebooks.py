@@ -60,11 +60,18 @@ class RulebookClauseChange(BaseModel):
     sources: list[RulebookChangeSource] | None = None
 
 
+class RulebookReadingFact(BaseModel):
+    fact: str
+    sources: list[RulebookChangeSource]
+
+
 class RulebookClauseReading(BaseModel):
     checks: list[str]
     passes: list[str]
     fails: list[str]
     manual: list[str]
+    # Facts of this clause alone that people settled, each with its source (docs/rules.md「解读」).
+    facts: list[RulebookReadingFact]
 
 
 class RulebookClause(BaseModel):

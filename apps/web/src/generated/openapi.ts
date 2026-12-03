@@ -5019,6 +5019,8 @@ export interface components {
         RulebookClauseReading: {
             /** Checks */
             checks: string[];
+            /** Facts */
+            facts: components["schemas"]["RulebookReadingFact"][];
             /** Fails */
             fails: string[];
             /** Manual */
@@ -5042,6 +5044,13 @@ export interface components {
             revision: components["schemas"]["RulebookRevisionView"];
             /** Unselected */
             unselected: ("revision" | "cards" | "clarified" | "readings")[];
+        };
+        /** RulebookReadingFact */
+        RulebookReadingFact: {
+            /** Fact */
+            fact: string;
+            /** Sources */
+            sources: components["schemas"]["RulebookChangeSource"][];
         };
         /** RulebookRevisionList */
         RulebookRevisionList: {
@@ -10310,6 +10319,20 @@ export interface operations {
                         [key: string]: {
                             /** Checks */
                             checks: string[];
+                            /** Facts */
+                            facts: {
+                                /** Fact */
+                                fact: string;
+                                /** Sources */
+                                sources: {
+                                    /** Answerers */
+                                    answerers?: string[] | null;
+                                    /** Question Key */
+                                    question_key?: string | null;
+                                    /** Ruling */
+                                    ruling?: string | null;
+                                }[];
+                            }[];
                             /** Fails */
                             fails: string[];
                             /** Manual */

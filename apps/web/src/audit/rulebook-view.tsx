@@ -174,6 +174,9 @@ export function RulebookRevisionPage({customer, revision, questionnaires}: {cust
                 <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1">{READING_PARTS.filter(([part]) => clause.reading![part].length > 0).map(([part, label]) => <div key={part} className="contents">
                   <dt className="text-muted-foreground">{label}</dt><dd>{clause.reading![part].join('；')}</dd>
                 </div>)}</dl>
+                {clause.reading.facts.length > 0 && <ul className="grid gap-1">{clause.reading.facts.map((fact, index) => <li key={index}>
+                  {fact.fact}<span className="text-muted-foreground"> · 依据：{fact.sources.map(source => source.ruling ?? `${(source.answerers ?? []).join('、')} 的答复`).join('；')}</span>
+                </li>)}</ul>}
               </div>}
               {cards.length > 0 && questionnaireHref && <div className="grid gap-1.5">
                 <p className="font-medium">待确认问题</p>

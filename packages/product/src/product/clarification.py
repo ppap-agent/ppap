@@ -153,7 +153,7 @@ def decide(state: dict, facts: dict, issue: dict, action_id: str, value: Any, by
             if errors:
                 raise Invalid("review_rejected", errors)
             return {"type": "reviewed", "clause": clause["id"], "digest": clause["digest"], "revision": goal["revision"], "review": review, "findings": findings, "by": by}
-        reading = {part: value.get(part) for part in rulebooks.READING_PARTS}
+        reading = {part: value.get(part, [] if part == "facts" else None) for part in rulebooks.READING_KEYS}
         problems = rulebooks.reading_problems(clause["text"], reading)
         if problems:
             raise Invalid("reading_rejected", problems)
@@ -469,8 +469,39 @@ FOLLOW_UP_INPUT = {
 }
 READING_INPUT = {
     "type": "object",
-    "description": "How the clause is judged, for the customer to read: plain sentences, every quoted term and number of the clause kept, nothing the clause and the confirmed answers do not settle.",
-    "properties": {part: {"type": "array", "items": {"type": "string"}} for part in rulebooks.READING_PARTS},
+    "description": (
+        "How the clause is judged (docs/rules.md「解读」), for the customer and for an auditing agent to read: plain sentences, every quoted term "
+        "and number of the clause kept, nothing the clause and the confirmed answers or rulings do not settle. General ways of reading any clause do "
+        "not belong here. No file name, part, drawing or gauge number of a sample: a reading gives the clause's meaning, never an answer for a sample."
+    ),
+    "properties": {
+        **{part: {"type": "array", "items": {"type": "string"}} for part in rulebooks.READING_PARTS},
+        "facts": {
+            "type": "array",
+            "description": (
+                "Facts of this clause alone that people settled (e.g. two named processes are different processes), each resting on answered "
+                "cards or a ruling. Never taken from a reference judgment or a run's result."
+            ),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "fact": {"type": "string"},
+                    "sources": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question_key": {"type": "string"},
+                                "answerers": {"type": "array", "items": {"type": "string"}},
+                                "ruling": {"type": "string", "description": "The ruling in its own words, with who ruled and when."},
+                            },
+                        },
+                    },
+                },
+                "required": ["fact", "sources"],
+            },
+        },
+    },
     "required": list(rulebooks.READING_PARTS),
 }
 DRAFT_INPUT = {

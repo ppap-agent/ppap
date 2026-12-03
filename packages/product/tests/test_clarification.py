@@ -52,8 +52,8 @@ def answered(key, rev, *answers):
 
 
 DRAFT = [{"key": "A", "title": "A 文件", "clauses": [{"id": "A:1", "category": "", "text": "须已签名"}, {"id": "A:2", "category": "", "text": "须盖章"}]}]
-SIGNED = {"checks": ["签名栏"], "passes": ["有签名"], "fails": ["没有签名"], "manual": []}
-STAMPED = {"checks": ["盖章处"], "passes": ["有章"], "fails": ["无章"], "manual": []}
+SIGNED = {"checks": ["签名栏"], "passes": ["有签名"], "fails": ["没有签名"], "manual": [], "facts": []}
+STAMPED = {"checks": ["盖章处"], "passes": ["有章"], "fails": ["无章"], "manual": [], "facts": []}
 
 
 def take(found, steps, chosen=None):
@@ -202,7 +202,7 @@ def test_readings_follow_a_clarified_revision_and_keep_the_clause_terms():
     r1 = revision(1, {"A:1": text}, clarified=True)
     with pytest.raises(c.Invalid):
         act(state, facts(r1), "CLAUSE_READING", "submit_reading", {"checks": ["签名栏"], "passes": ["有签名"], "fails": ["无签名"], "manual": []}, "A:1")
-    reading = {"checks": ["签名栏"], "passes": ["3 人均“已签名”"], "fails": ["任一人未签"], "manual": []}
+    reading = {"checks": ["签名栏"], "passes": ["3 人均“已签名”"], "fails": ["任一人未签"], "manual": [], "facts": []}
     state = act(state, facts(r1), "CLAUSE_READING", "submit_reading", reading, "A:1")
     view = c.project(TASK, state, facts(r1))
     assert view["phase"] == "ready_to_confirm" and [step["id"] for step in c.plan(state, facts(r1))] == ["readings"]

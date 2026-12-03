@@ -53,7 +53,8 @@ def test_operator_writes_the_next_revision_once_with_its_grounds(auth_store_fact
     assert [row["revision"] for row in member.get("/rulebooks/uaes").json()["revisions"]] == [0, 1]
     assert not [rule for rule in member.get("/rules").json()["rules"] if rule["title"] == "A 文件"]
 
-    reading = {"checks": ["签名栏"], "passes": ["有“已签名”，手写或电子均可"], "fails": ["没有签名"], "manual": []}
+    ruled = {"fact": "盖在签名上的电子签章算签名", "sources": [{"ruling": "产品负责人 2026-12-03：电子签章算签名"}]}
+    reading = {"checks": ["签名栏"], "passes": ["有“已签名”，手写或电子均可"], "fails": ["没有签名"], "manual": [], "facts": [ruled]}
     assert owner.put("/rulebooks/uaes/v9.0/1/readings", json={"readings": {"A:1": reading}}).json()["error"] == "rulebook_revision_not_clarified"
     assert owner.post("/rulebooks/uaes/v9.0/1/clarified").json()["clarified"] is True
     lost = owner.put("/rulebooks/uaes/v9.0/1/readings", json={"readings": {"A:1": {**reading, "passes": ["有签名"]}}})
@@ -112,7 +113,7 @@ def test_a_plan_takes_effect_whole_or_not_at_all(auth_store_factory, tmp_path):
     documents = [{"key": "A", "title": "A 文件", "clauses": [{"id": "A:1", "category": "", "text": "须“已签名”"}]}]
     revision = {"step": "revision", "body": {"version": "v7.0", "revision": 0, "base": None, "documents": documents, "changes": {}, "origin": "clarification"}}
     clarified = {"step": "clarified", "body": {"version": "v7.0", "revision": 0}}
-    reading = {"checks": ["签名栏"], "passes": ["有“已签名”"], "fails": ["没有签名"], "manual": []}
+    reading = {"checks": ["签名栏"], "passes": ["有“已签名”"], "fails": ["没有签名"], "manual": [], "facts": []}
 
     def readings(value):
         return {"step": "readings", "body": {"version": "v7.0", "revision": 0, "readings": {"A:1": value}}}

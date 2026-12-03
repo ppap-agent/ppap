@@ -208,6 +208,10 @@ def rulebook_clarified(revision: dict, progress: dict, asked: list[dict]) -> tup
     return summary, details
 
 
+def _source_words(sources: list[dict]) -> str:
+    return "；".join(source.get("ruling") or f"{'、'.join(source.get('answerers') or [])} 对 {source.get('question_key')} 的答复" for source in sources)
+
+
 def rule_readings(revision: dict, readings: dict[str, dict]) -> tuple[list[str], list[dict]]:
     """Before readings are shown beside clauses: each reading in full, next to the clause it reads."""
     texts = {clause["id"]: clause["text"] for document in revision["documents"] for clause in document["clauses"]}
@@ -216,6 +220,7 @@ def rule_readings(revision: dict, readings: dict[str, dict]) -> tuple[list[str],
     for clause, reading in readings.items():
         details.append({"kind": "text", "title": f"{clause} 原文", "text": texts[clause]})
         rows = [("查什么", "；".join(reading["checks"])), ("通过", "；".join(reading["passes"])), ("不通过", "；".join(reading["fails"])), ("转人工", "；".join(reading["manual"]))]
+        rows += [("事实", f"{fact['fact']}（依据：{_source_words(fact['sources'])}）") for fact in reading.get("facts") or []]
         details.append({"kind": "facts", "rows": [(label, value or None) for label, value in rows]})
     details.append({"kind": "note", "text": "原文仍是唯一的判定依据；解读发布后不再修改。"})
     return summary, details
