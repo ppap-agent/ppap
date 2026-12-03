@@ -6,13 +6,12 @@ import type { Status, View } from '../types'
 // The run this panel steers, and how it is started the first time. Taken up
 // again, a run uses the options it was started with (`eval.py resume`): a
 // change here does not reach a run already begun.
-const RUN = 'm6-draft'
+const RUN = 'm6'
 const PLAN = { revision: '6', concurrency: '8' }
 const FIRST_START = [
   'run',
   '--revision',
   `m${PLAN.revision}`,
-  '--draft',
   '--all',
   '--reading-from',
   'm4-it1',
@@ -246,7 +245,7 @@ export const register: Register = on => {
             <Box flexDirection="column" gap="sm">
               <Box flexDirection="row">
                 {stat('审什么', '基准的全部批次')}
-                {stat('对照', `修订 ${PLAN.revision} 工作稿 · 基准`)}
+                {stat('对照', `修订 ${PLAN.revision} 基准 · 规则主线`)}
               </Box>
               <Box flexDirection="row">
                 {stat('同时审', `${PLAN.concurrency} 条`)}
