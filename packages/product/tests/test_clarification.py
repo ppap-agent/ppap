@@ -249,6 +249,21 @@ def test_any_open_card_can_be_withdrawn_on_a_recorded_decision():
     assert c.withdrawable(c.new_state("uaes", "v9.0"), answer(found, "A:1#1", ("张三", "A"))) == []
 
 
+def test_a_common_card_kept_on_a_reworded_clause_waits_and_is_not_sent_again():
+    """A common card is found by its own key, not by the findings it asks about."""
+    state, found = drafted()
+    state = act(state, found, "CLAUSE_REVIEW", "submit_review", review([AMBIGUITY]), "A:1")
+    state = act(state, found, "CLAUSE_REVIEW", "submit_review", {**review(), "requirements": [STAMP]}, "A:2")
+    found = take(found, c.plan(state, found), ["revision"])
+    common = {"key": "common:签名", "group": "common", "items": ["A:1#1"], "question": "q", "clauses": ["A 文件 A:1"], "sources": [{"clause": "A 文件 A:1", "text": "须已签名", "quotes": []}]}
+    found = {**found, "cards": [{"card": common, "revision": 0, "closed": False, "answers": []}]}
+    state, found = reworded_on_a_ruling(state, found)
+    state = act(state, found, "CARD_RECHECK", "keep_card", {"reason": "新写法没说盖章算不算"}, "common:签名")
+    standing = c._standing(state, found, found["revision"])
+    assert (standing["unsent"], [card["key"] for card in standing["waiting"]]) == ([], ["common:签名"])
+    assert c.project(TASK, state, found)["phase"] == "awaiting_answers" and c.plan(state, found) == []
+
+
 def test_an_answer_that_arrives_before_the_withdrawal_is_confirmed_is_dealt_with():
     state, found = reworded_on_a_ruling(*asked_on_zero())
     state = act(state, found, "CARD_RECHECK", "withdraw_card", {"reason": "新写法回答了"}, "A:1#1")
