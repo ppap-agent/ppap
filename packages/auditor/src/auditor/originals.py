@@ -309,6 +309,77 @@ def _workbook_drawings(path: Path) -> tuple[list[dict[str, Any]], list[dict[str,
     return pictures, shapes
 
 
+_X14 = "{http://schemas.microsoft.com/office/spreadsheetml/2009/9/main}"
+_VML_SHAPE = re.compile(r"<v:shape\b([^>]*)>(.*?)</v:shape>", re.S)
+_CONTROL_KINDS = {"checkbox": "复选框", "radio": "选项按钮"}
+
+
+def _workbook_controls(path: Path) -> list[dict[str, Any]]:
+    """The check boxes and option buttons of a workbook: sheet, cell, whether ticked, and the text beside them.
+
+    They are form controls, not cells, pictures or drawn shapes; a page printed from a converted copy may
+    leave them out, so their state is read from the package itself.
+    """
+    found: list[dict[str, Any]] = []
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        if "xl/workbook.xml" not in names:
+            return found
+        parts = _relationships(archive, "xl/workbook.xml")
+        for sheet in ET.fromstring(archive.read("xl/workbook.xml")).iter(f"{_MAIN}sheet"):
+            _kind, part = parts.get(sheet.get(f"{_R}id", ""), ("", ""))
+            if part not in names:
+                continue
+            links = _relationships(archive, part)
+            # Excel 2010 controls: the tick lives in a ctrlProp part, named by the control's alternative text and shape id.
+            ticked: dict[str, str] = {}
+            placed: dict[str, tuple[int, int]] = {}
+            for control in ET.fromstring(archive.read(part)).iter(f"{_MAIN}control"):
+                _type, prop = links.get(control.get(f"{_R}id", ""), ("", ""))
+                if prop not in names:
+                    continue
+                state = ET.fromstring(archive.read(prop)).get("checked") or ""
+                settings = control.find(f"{_MAIN}controlPr")
+                keys = {control.get("shapeId", ""), settings.get("altText", "") if settings is not None else ""} - {""}
+                start = settings.find(f"{_MAIN}anchor/{_MAIN}from") if settings is not None else None
+                at = (int(start.findtext(f"{_XDR}row", "0")), int(start.findtext(f"{_XDR}col", "0"))) if start is not None else (0, 0)
+                for key in keys:
+                    ticked[key] = state
+                    if at != (0, 0):
+                        placed[key] = at
+            for kind, drawing in links.values():
+                if kind != "vmlDrawing" or drawing not in names:
+                    continue
+                for attributes, body in _VML_SHAPE.findall(archive.read(drawing).decode("utf-8", "replace")):
+                    data = re.search(r'<x:ClientData\s+ObjectType="(\w+)"', body)
+                    if not data or data.group(1).lower() not in _CONTROL_KINDS:
+                        continue
+                    named = re.search(r'\bID="([^"]*)"', attributes)
+                    spid = re.search(r'o:spid="_x0000_s(\d+)"', attributes)
+                    ids = [key for key in (named.group(1) if named else "", spid.group(1) if spid else "") if key]
+                    tick = next((ticked[key] for key in ids if key in ticked), None)
+                    if tick is None:
+                        mark = re.search(r"<x:Checked>\s*(\d)\s*</x:Checked>", body)
+                        tick = {"1": "Checked", "2": "Mixed"}.get(mark.group(1), "") if mark else ""
+                    anchor = re.search(r"<x:Anchor>\s*([-\d,\s]+)</x:Anchor>", body)
+                    if anchor:
+                        numbers = [int(value) for value in anchor.group(1).split(",")]
+                        at = (numbers[2], numbers[0])
+                    else:
+                        at = next((placed[key] for key in ids if key in placed), (0, 0))
+                    box = re.search(r"<v:textbox[^>]*>(.*?)</v:textbox>", body, re.S)
+                    found.append(
+                        {
+                            "sheet": sheet.get("name"),
+                            "cell": cell_name(at[0] + 1, at[1] + 1),
+                            "kind": _CONTROL_KINDS[data.group(1).lower()],
+                            "ticked": {"Checked": "已勾", "Mixed": "半勾"}.get(tick, "未勾"),
+                            "text": re.sub(r"<[^>]+>", "", box.group(1)).strip() if box else "",
+                        }
+                    )
+    return found
+
+
 class Original:
     """One frozen original. ``scratch`` holds what is derived from it; the original is never written."""
 
@@ -553,6 +624,16 @@ class Original:
                 return [{"name": name, "sheet": None, "cell": None} for name in archive.namelist() if "/media/" in name and not name.endswith("/")], []
         return _workbook_drawings(self._package)
 
+    @cached_property
+    def controls(self) -> list[dict[str, Any]]:
+        """Check boxes and option buttons of a workbook, with their sheet, cell and tick."""
+        if self.suffix not in SPREADSHEETS:
+            return []
+        try:
+            return _workbook_controls(self._package)
+        except (KeyError, zipfile.BadZipFile, ET.ParseError):
+            return []
+
     def picture_name(self, name: str) -> str:
         """The full name of an embedded picture; a bare file name is enough when only one picture has it."""
         known = [item["name"] for item in self.drawings[0]]
@@ -683,7 +764,13 @@ class Original:
             if (r2 - r1 + 1) * (c2 - c1 + 1) > 20000:
                 raise Unreadable("引用的区域太大；请引用具体的单元格或较小的区域")
             cells = dict.fromkeys(sheet.anchor(row, column) for row in range(r1, r2 + 1) for column in range(c1, c2 + 1))
-            return "\n".join(shown(sheet.values.get(cell)) for cell in cells)
+            # A check box placed on a cell reads as look cells shows it there, so its tick can be quoted from that cell.
+            ticks = [
+                f"〔{control['kind']}：{control['ticked']}{'，' + ' '.join(control['text'].split()) if control['text'] else ''}〕"
+                for control in self.controls
+                if control["sheet"] == sheet.name and r1 <= parse_range(control["cell"])[0] <= r2 and c1 <= parse_range(control["cell"])[1] <= c2
+            ]
+            return "\n".join([*(shown(sheet.values.get(cell)) for cell in cells), *ticks])
         raise Unreadable(f"位置写法不对：{where}（应如 工作表名!B7、page:3、paragraph:12、table:1:3:2、image:名称）")
 
 

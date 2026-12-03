@@ -170,6 +170,36 @@ def test_a_picture_is_shown_in_the_cell_it_sits_on(work: Path, capsys: pytest.Ca
     assert "C3=〔图 " in capsys.readouterr().out
 
 
+def test_a_check_box_is_shown_ticked_in_the_cell_it_sits_on(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import zipfile
+
+    vml = (
+        '<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel">'
+        '<v:shape id="s1" o:spid="_x0000_s1025"><v:textbox><div>首次提交</div></v:textbox>'
+        '<x:ClientData ObjectType="Checkbox"><x:Anchor>2, 0, 2, 0, 3, 0, 3, 0</x:Anchor><x:Checked>1</x:Checked></x:ClientData></v:shape>'
+        '<v:shape id="s2" o:spid="_x0000_s1026"><x:ClientData ObjectType="Checkbox"><x:Anchor>2, 0, 1, 0, 3, 0, 2, 0</x:Anchor></x:ClientData></v:shape></xml>'
+    )
+    rels = (
+        '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rIdV" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing" Target="../drawings/vmlDrawing1.vml"/>'
+        "</Relationships>"
+    )
+    source = work / "files" / "01.xlsx"
+    with zipfile.ZipFile(source) as old:
+        parts = {name: old.read(name) for name in old.namelist()}
+    parts["xl/drawings/vmlDrawing1.vml"] = vml.encode()
+    parts["xl/worksheets/_rels/sheet1.xml.rels"] = rels.encode()
+    with zipfile.ZipFile(source, "w") as new:
+        for name, content in parts.items():
+            new.writestr(name, content)
+    assert tools.main(["cells", "01.xlsx", "--sheet", "流程", "--range", "A1:C3"]) == 0
+    out = capsys.readouterr().out
+    assert "C3=〔复选框：已勾，首次提交〕" in out
+    assert "C2=〔复选框：未勾〕" in out
+    assert Task(work).citation(cite("流程!C3", "〔复选框：已勾")) == {"file": "01.xlsx", "where": "流程!C3", "quote": "〔复选框：已勾", "verified": "text"}
+    assert isinstance(Task(work).citation(cite("流程!C2", "〔复选框：已勾")), str)
+
+
 def test_in_the_closing_turn_nothing_more_is_read_but_a_verdict_is_taken(work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     assert tools.main(["cells", "01.xlsx", "--sheet", "流程"]) == 0
     monkeypatch.setenv("AUDIT_CLOSING", "1")

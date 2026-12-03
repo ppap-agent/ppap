@@ -90,6 +90,7 @@ def cells(task: Task, args: argparse.Namespace) -> None:
         drawn = [item for item in original.drawings[0] if item.get("cell")]
     except Unreadable:
         drawn = []
+    drawn += [{**control, "control": True} for control in original.controls]
     several = len(sheets) * len(areas) > 1
     budget = max(600, BUDGET * 3 // (len(sheets) * len(areas))) if several else BUDGET
     for sheet in sheets:
@@ -106,7 +107,7 @@ def _cells(task: Task, args: argparse.Namespace, original: Original, sheet: Any,
     # A picture sits in a cell as much as a value does: a cell that holds only a symbol is not an empty cell.
     pictures: dict[tuple[int, int], list[str]] = {}
     for item in drawn:
-        pictures.setdefault(parse_range(item["cell"])[:2], []).append(item["name"])
+        pictures.setdefault(parse_range(item["cell"])[:2], []).append(_control(item) if item.get("control") else _pictured(original, item["name"]))
     rows = max(sheet.rows, max((row for row, _ in pictures), default=0))
     columns = max(sheet.columns, max((column for _, column in pictures), default=0))
     r1, c1, r2, c2 = parse_range(area) if area else (1, 1, rows, columns)
@@ -120,7 +121,7 @@ def _cells(task: Task, args: argparse.Namespace, original: Original, sheet: Any,
     while row <= r2 and row - r1 < args.rows:
         parts = []
         for column in range(c1, c2 + 1):
-            shown_here = "".join(_pictured(original, name) for name in pictures.get((row, column), []))
+            shown_here = "".join(pictures.get((row, column), []))
             if sheet.anchor(row, column) != (row, column):
                 if shown_here:
                     parts.append(f"{cell_name(row, column)}={shown_here}")
@@ -159,8 +160,11 @@ def _cells(task: Task, args: argparse.Namespace, original: Original, sheet: Any,
     print("\n".join(lines))
     if merged := _areas(sheet, r1, c1, last, c2):
         print(f"合并区域（值只写在左上角，整块同值）：{'、'.join(merged[:60])}{' 等' if len(merged) > 60 else ''}")
-    if any(r1 <= at[0] <= last and c1 <= at[1] <= c2 for at in pictures):
+    here = [marker for at, markers in pictures.items() if r1 <= at[0] <= last and c1 <= at[1] <= c2 for marker in markers]
+    if any(marker.startswith("〔图") for marker in here):
         print("〔图 …〕是放在那一格上的图片（符号、图章、签名）：格里有图就不是空格，图上是什么用 look picture 看。")
+    if any(not marker.startswith("〔图") for marker in here):
+        print("〔复选框 …〕〔选项按钮 …〕是放在那一格上的表单控件，勾没勾是从文件里直接读出的；控件旁边的选项文字通常在右边的格里。")
     unshown = []
     if last < r2:
         unshown.append(f"第 {last + 1}–{r2} 行。继续：look cells {args.file!r} --sheet {sheet.name!r} --range {cell_name(last + 1, c1)}:{cell_name(r2, c2)}")
@@ -257,6 +261,11 @@ def _square(original: Original, page: int, rect: tuple[float, float, float, floa
     area = original._pdf[page - 1].rect
     x, y = (rect[0] + rect[2]) / 2 / area.width, (rect[1] + rect[3]) / 2 / area.height
     return f"{chr(65 + min(9, max(0, int(x * 10))))}{min(10, max(1, int(y * 10) + 1))}"
+
+
+def _control(item: dict[str, Any]) -> str:
+    """A check box or option button as it is shown inside a reading."""
+    return f"〔{item['kind']}：{item['ticked']}{'，' + _flat(item['text'], 40) if item.get('text') else ''}〕"
 
 
 def _pictured(original: Original, name: str) -> str:
@@ -375,8 +384,10 @@ def _drawings(original: Original, brief: bool = False) -> None:
     except Unreadable as error:
         print(f"  {error}")
         return
+    controls = original.controls
     if brief:
-        print(f"  内嵌图片 {len(pictures)} 张，绘制的图形 {sum(1 for shape in shapes if shape['kind'] == '图形')} 个、连线 {sum(1 for shape in shapes if shape['kind'] == '连线')} 条")
+        boxes = f"，复选框等表单控件 {len(controls)} 个（look cells 在所在格里标出勾没勾）" if controls else ""
+        print(f"  内嵌图片 {len(pictures)} 张，绘制的图形 {sum(1 for shape in shapes if shape['kind'] == '图形')} 个、连线 {sum(1 for shape in shapes if shape['kind'] == '连线')} 条{boxes}")
         return
     print(f"{original.path.name}：内嵌图片 {len(pictures)} 张")
     for item in pictures:
@@ -391,6 +402,10 @@ def _drawings(original: Original, brief: bool = False) -> None:
     print(f"绘制的图形 {len(drawn)} 个，连线 {len(shapes) - len(drawn)} 条")
     for shape in drawn[:200]:
         print(f"  {shape['sheet']} {shape['cell']} 附近：{shape.get('shape') or '图形'}　文字：{_flat(shape.get('text') or '', 80) or '（无）'}")
+    if controls:
+        print(f"表单控件 {len(controls)} 个（勾没勾从文件里直接读出）")
+        for control in controls[:200]:
+            print(f"  {control['sheet']} {control['cell']}：{_control(control)}")
     print("图片用 look picture 取出后查看；图形的形状和位置关系用 look render 看整页。")
 
 
@@ -440,6 +455,8 @@ def render(task: Task, args: argparse.Namespace) -> None:
         what = f"区域 {args.range}" if args.range else f"共 {count} 页，这是第 {args.page} 页"
         print(f"已渲染：{out}（用读取工具查看这张图）。{original.path.name}「{args.sheet}」{what}{'的局部' if clip else ''}。")
         print("这是排版后的样子，用来看图形、图章、签名和版面；引用单元格内容仍以 look cells 读到的原值为准。看过这张图不等于读过这些单元格。")
+        if any(control["sheet"] == args.sheet for control in original.controls):
+            print("这张表有复选框等表单控件，单独画一张表时可能画不出来：图上没有方框不等于没勾，勾没勾以 look cells 在所在格里标出的为准。")
         return
     out = original.render(args.page, args.dpi or 110, clip, grid=args.grid)
     if not clip:
