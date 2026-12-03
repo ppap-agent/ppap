@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEV_ONLY_MEMBERS = {"corpus-contracts"}
+DEV_ONLY_MEMBERS = {"auditor", "corpus-contracts"}
 TEST_RUNNERS = {"pytest", "pytest-asyncio"}
 
 
