@@ -194,9 +194,14 @@ class Task:
             problems.append("unmet 要么引用违反之处（evidence），要么列出查过而没有找到的范围（searched）")
         if result in ("unknown", "na") and not str(point.get("why") or "").strip():
             problems.append(f"{result} 要写 why：为什么确定不了，或为什么不适用")
+        # Whoever receives the result has to know what to change for this point to hold.
+        fix = str(point.get("fix") or "").strip()
+        if result in ("unmet", "unknown") and not fix:
+            problems.append(f"{result} 要写 fix：在哪份文件的哪个位置改什么、补什么，改成什么样才满足条款；要由人确认的写明确认什么")
         if problems:
             return None, [f"要点「{point['need'][:30]}」：{problem}" for problem in problems]
-        return {"need": point["need"].strip(), "result": result, "why": str(point.get("why") or "").strip(), "evidence": cited, "searched": looked}, []
+        recorded = {"need": point["need"].strip(), "result": result, "why": str(point.get("why") or "").strip(), "evidence": cited, "searched": looked}
+        return {**recorded, "fix": fix} if fix else recorded, []
 
     def check(self, verdict: Any) -> tuple[dict[str, Any] | None, list[str]]:
         """The verdict as it will be recorded, or why it is refused."""

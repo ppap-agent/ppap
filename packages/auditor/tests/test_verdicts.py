@@ -54,14 +54,22 @@ def test_merged_cell_reads_as_its_top_left_and_zero_is_a_value(work: Path) -> No
 
 def test_unknown_point_cannot_end_as_pass(work: Path) -> None:
     task = Task()
-    points = ({"need": "有气密工序", "result": "met", "evidence": [cite("流程!A2", "气密")]}, {"need": "有图例", "result": "unknown", "why": "图例看不清"})
+    points = ({"need": "有气密工序", "result": "met", "evidence": [cite("流程!A2", "气密")]}, {"need": "有图例", "result": "unknown", "why": "图例看不清", "fix": "在流程图上补一份清晰的图例"})
     assert task.check(verdict("PASS", *points))[0] is None
     assert task.check(verdict("NG", *points))[0] is None
     assert task.check(verdict("UNABLE", *points))[0] is not None
 
 
+def test_a_point_that_does_not_hold_says_what_to_change(work: Path) -> None:
+    unclear = {"need": "有图例", "result": "unknown", "why": "图例看不清"}
+    refused, problems = Task().check(verdict("UNABLE", unclear))
+    assert refused is None and "要写 fix" in problems[0]
+    accepted, _ = Task().check(verdict("UNABLE", {**unclear, "fix": "在流程图上补一份清晰的图例"}))
+    assert accepted and accepted["points"][0]["fix"] == "在流程图上补一份清晰的图例"
+
+
 def test_absence_needs_a_searched_range_that_was_looked_at(work: Path) -> None:
-    absent = verdict("NG", {"need": "有异常处理节点", "result": "unmet", "why": "全表没有", "searched": [{"file": "01.xlsx", "where": "流程!*"}]})
+    absent = verdict("NG", {"need": "有异常处理节点", "result": "unmet", "why": "全表没有", "fix": "在流程表里加上异常处理节点", "searched": [{"file": "01.xlsx", "where": "流程!*"}]})
     refused, problems = Task().check(absent)
     assert refused is None and "没有读全" in problems[0]
     assert tools.main(["cells", "01.xlsx", "--sheet", "流程", "--range", "A1:B2"]) == 0
@@ -73,7 +81,7 @@ def test_absence_needs_a_searched_range_that_was_looked_at(work: Path) -> None:
 def test_another_pass_of_the_work_answers_for_its_own_reading(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert tools.main(["cells", "01.xlsx", "--sheet", "流程"]) == 0
     monkeypatch.setenv("AUDIT_PHASE", "challenge")
-    absent = verdict("NG", {"need": "有异常处理节点", "result": "unmet", "why": "全表没有", "searched": [{"file": "01.xlsx", "where": "流程!*"}]})
+    absent = verdict("NG", {"need": "有异常处理节点", "result": "unmet", "why": "全表没有", "fix": "在流程表里加上异常处理节点", "searched": [{"file": "01.xlsx", "where": "流程!*"}]})
     assert Task().check(absent)[0] is None
 
 
@@ -110,13 +118,22 @@ def test_what_was_seen_on_a_page_with_text_is_still_on_record_when_read_again(wo
 
 def test_each_word_of_one_search_counts_as_searched(work: Path) -> None:
     assert tools.main(["find", "01.xlsx", "返工", "报废"]) == 0
-    absent = verdict("NG", {"need": "有异常处理节点", "result": "unmet", "why": "没有", "searched": [{"file": "01.xlsx", "where": "find:返工"}, {"file": "01.xlsx", "where": "find:报废"}]})
+    absent = verdict(
+        "NG",
+        {
+            "need": "有异常处理节点",
+            "result": "unmet",
+            "why": "没有",
+            "fix": "在流程表里加上异常处理节点",
+            "searched": [{"file": "01.xlsx", "where": "find:返工"}, {"file": "01.xlsx", "where": "find:报废"}],
+        },
+    )
     assert Task().check(absent)[0] is not None
 
 
 def test_a_search_of_one_sheet_is_not_a_search_of_the_file(work: Path) -> None:
     assert tools.main(["find", "01.xlsx", "返工", "--sheet", "流程"]) == 0
-    absent = verdict("NG", {"need": "有异常处理节点", "result": "unmet", "why": "没有", "searched": [{"file": "01.xlsx", "where": "find:返工"}]})
+    absent = verdict("NG", {"need": "有异常处理节点", "result": "unmet", "why": "没有", "fix": "在流程表里加上异常处理节点", "searched": [{"file": "01.xlsx", "where": "find:返工"}]})
     assert Task().check(absent)[0] is None
 
 
@@ -140,7 +157,7 @@ def test_the_same_block_of_every_sheet_is_read_at_once_and_counts_as_read(work: 
     assert tools.main(["cells", "01.xlsx", "--sheet", "*", "--range", "T72", "A1"]) == 0
     read = capsys.readouterr().out
     assert "「甲」T72:T72　T72=1.7" in read and "「乙」T72:T72　T72=1.2" in read and "「流程」A1:A1　A1=工序" in read
-    low = verdict("NG", {"need": "各表能力指数达标", "result": "unmet", "evidence": [{"file": "01.xlsx", "where": "乙!T72", "quote": "1.2"}]})
+    low = verdict("NG", {"need": "各表能力指数达标", "result": "unmet", "fix": "乙表的能力指数改进到达标后重新提交", "evidence": [{"file": "01.xlsx", "where": "乙!T72", "quote": "1.2"}]})
     assert Task().check(low)[0] is not None
 
 
