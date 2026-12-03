@@ -12,6 +12,7 @@ from audit.checker_lib.uaes.materials import (
     cell_text,
     complete_designations,
     covers,
+    flow_text_absent,
     label_contains,
     layout_id,
     placeholder,
@@ -44,7 +45,7 @@ from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.contracts import SupplyNeed
 from audit.engine.rule_engine import Decision, GuardStop
-from audit.tools.batch import candidate_files, original_name
+from audit.tools.batch import candidate_files, counterpart_kind_matches, original_name
 from audit.tools.compare import all_of, compact, match_by_keys, missing
 from audit.tools.label_binding import bind_label
 from audit.tools.visual import is_present
@@ -178,7 +179,11 @@ def clause_2(form: MaterialList) -> Verdict:
             if not drawn:
                 blank.append(role.replace("签字", ""))
             else:
-                fields[f"must_{index}"] = f"“{role}”标签右侧的签字横线上有实际签名（手写或签名图片）；横线空白、只有打印体姓名为false。"
+                fields[f"must_{index}"] = (
+                    f"“{role}”标签右侧的签字横线上有签字：手写签名、电子签名或系统打印的签署人姓名均为true；横线空白、只写“待会签”“待签”等尚未签署的说明为false。"
+                    if role.startswith("UAES")
+                    else f"“{role}”标签右侧的签字横线上有实际签名（手写签名或电子签名图片）；横线空白、只有打印体姓名为false。"
+                )
         # Layer two: only the columns the template sets.
         for cell in cells:
             text = cell_text(cell)
@@ -196,8 +201,11 @@ def clause_2(form: MaterialList) -> Verdict:
             else:
                 fields[key] = f"“{name}”签署栏有手写签字（打印体姓名不算）；栏位空白为false。"
     if supplier_extra and not blank and not extra_blank and not unlocated:
-        fields["supplier_seal"] = "供应商签署区（编制、审核、批准栏或共用盖章处）至少有一处供应商印章。"
+        fields["supplier_seal"] = "供应商签署区（编制、审核、批准栏或共用盖章处）至少有一处带供应商公司名称的印章；只有一枚“受控文件”章、没有供应商公司名称章的为false。"
     pending = "；".join(unlocated) + "，检查程序未能读取，需人工复核。" if unlocated else ""
+    # The submitted list's own layout decides which columns are set; only a missing 审核 column is reminded.
+    if sheets and "审核" not in supplier_extra and not unlocated:
+        pending += "提醒：提交的清单上没有审核栏。"
     problems = []
     if blank:
         problems.append("必签三方中" + "、".join(blank) + "未签字（签字栏右侧没有文字、图片或手写图形）")
@@ -205,7 +213,7 @@ def clause_2(form: MaterialList) -> Verdict:
         problems.append("附加签署栏" + "、".join(extra_blank) + "空白，签署不闭环")
     if problems:
         return ng("材料产品及分供清单" + "；".join(problems) + "。" + pending, None)
-    if pending and not fields:
+    if unlocated and not fields:
         return unable(pending, None)
     observed = form.visual_observation(fields)
     values = {name: is_present(observed.state(name), unreadable=None) for name in fields}
@@ -216,15 +224,15 @@ def clause_2(form: MaterialList) -> Verdict:
     if extra:
         problems.append("附加签署栏" + "、".join(extra) + "没有手写签字，签署不闭环")
     if values.get("supplier_seal") is False:
-        problems.append("供应商侧签署区没有印章，签署不闭环")
+        problems.append("供应商侧签署区没有带供应商公司名称的有效印章（只有“受控文件”章不算），签署不闭环")
     if problems:
         return ng("材料产品及分供清单" + "；".join(problems) + "。" + pending, None)
-    if pending:
+    if unlocated:
         return unable(pending, None)
     if all_of(values.values()) is None:
-        return unable("签字或印章尚未能从原件全部核实，需人工复核。", None)
+        return unable("签字或印章尚未能从原件全部核实，需人工复核。" + pending, None)
     layer = "；模板设有附加签署栏" + "、".join(dict.fromkeys(supplier_extra)) + "，均已签署" if supplier_extra else "；模板未设附加签署栏，不计缺项"
-    return ok("供应商负责工程师、UAES NE工程师、UAES SQD/SQE工程师三方均已签字" + layer + "。", None)
+    return ok("供应商负责工程师、UAES NE工程师、UAES SQD/SQE工程师三方均已签字" + layer + "。" + pending, None)
 
 
 @clause("MSL:3", title="同批图纸的零件名称与零件号一致", formats=FORMATS, read=READ)
@@ -292,13 +300,28 @@ def clause_3(form: MaterialList) -> Verdict:
 @clause("MSL:4", title="按材料或外协工序逐项双向溯源", formats=FORMATS, read=READ)
 def clause_4(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
-    flows = candidate_files(form.batch, form.doc.file_version_id, FLOW, customer="UAES")
-    if flows.missing:
-        return na("同批次未提交过程流程图，本条不适用。", None)
+    typed = {item.audit_id for kind, items in form.batch.by_doc_type.items() if counterpart_kind_matches(kind, FLOW, customer="UAES") for item in items}
+    flows = [item for item in candidate_files(form.batch, form.doc.file_version_id, FLOW, customer="UAES").items if item.audit_id in typed or not flow_text_absent(item)]
+    if not flows:
+        return na("同批次未提交过程流程图，本条不适用（不记作通过）。", None)
+    sheets = form.lists(ctx)
+    try:
+        part = form.field_value(ctx, sheets[0], "零件号", PART_NUMBER) if len(sheets) == 1 else ""
+    except GuardStop:
+        part = ""
+    if part and not placeholder(compact(part)):
+        written = {original_name(item): form.flow_part(ctx, item) for item in flows}
+        if all(written.values()) and all(value != layout_id(part) for value in written.values()):
+            # Part numbers are compared as written (layout spaces aside): another number is another part's flow chart.
+            others = "；".join(f"《{name}》零件号“{value}”" for name, value in written.items())
+            return na(
+                f"清单零件号为“{part}”，同批次的过程流程图{others}，零件号不同，不是本零件的过程流程图；同批次没有本零件的过程流程图，本条不适用（不记作通过）。",
+                None,
+            )
     records, known = form.trace_records(ctx)
     if not records:
         return unable("未从分供清单的原件记录行取得材料或外协项名称，不能据此判不存在。", None)
-    nodes = [entry for item in flows.items for entry in form.flow_entries(ctx, item)]
+    nodes = [entry for item in flows for entry in form.flow_entries(ctx, item)]
     if not nodes:
         return unable("流程图未读到可定位的节点；不能据此判不存在。", None)
     pending, missing, matched = [], [], []

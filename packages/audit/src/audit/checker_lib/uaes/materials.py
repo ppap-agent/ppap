@@ -8,7 +8,7 @@ import re
 import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -88,11 +88,8 @@ def cell_text(cell: Any) -> str:
     return compact(cell.ws.cell(cell.row_index, cell.col_index).value)
 
 
-# MSL:4: words that mark an outsourced process, the clause's examples of one, and in-house marks.
+# MSL:4: words that mark an outsourced process, and in-house marks.
 OUTSOURCED = ("外协", "委外", "外委", "外购", "外包")
-
-
-OUTSOURCED_KINDS = ("外协加工", "表面处理", "热处理", "焊接外委", "电镀")
 
 
 IN_HOUSE = ("自制", "厂内", "内制")
@@ -403,7 +400,11 @@ _CORE = ("核心原材料", "主体材料", "基体材料", "corematerial")
 _AUX = ("配方辅料", "辅料", "添加剂")
 
 
-_MATERIAL_NODE = re.compile(r"^(核心原材料|主体材料|基体材料|原材料|原料|材料牌号|配方辅料|辅料)(?:进料检验|入库|进料|检验)?\s*[:：]\s*(.+)$")
+_MATERIAL_NODE = re.compile(r"^(核心原材料|主体材料|基体材料|金属嵌件|嵌件|原材料|原料|材料牌号|配方辅料|辅料)(?:进料检验|入库|进料|检验)?\s*[:：]\s*(.+)$")
+
+
+# A metal insert in a plastic body is also a core material of the part (MSL:4).
+_INSERT = ("金属嵌件",)
 
 
 _GRADE = re.compile(r"[A-Za-z0-9][-A-Za-z0-9.()]*")
@@ -500,7 +501,8 @@ def _list_row(cells, where, own):
     if "外协" not in roles:
         if names and not roles:
             raise unable(f"清单{where}有部件或工序名称，但不能从该行确认内制或外协。")
-        return entries
+        # A listed formulation auxiliary not marked 外购/外协/委外 needs no flow node (MSL:4).
+        return [replace(entry, required=False) if entry.core is False else entry for entry in entries]
     component_ids = [v for h, v in cells if _labels(h, ("分部件零件号", "子件号", "componentnumber"))]
     if len(roles) > 1:
         if own and component_ids and all(own == num for num in component_ids):
@@ -570,7 +572,7 @@ def _flow_row(cells, where):
             continue
         if material := _MATERIAL_NODE.fullmatch(desc):
             kind, name = material.groups()
-            found.extend(_entries("材料", name, where, False if kind in _AUX else True if kind in _CORE else None))
+            found.extend(_entries("材料", name, where, False if kind in _AUX else True if kind in (*_CORE, *_INSERT) else None))
             continue
         # A sourcing qualification is meaningful only as a label on this operation, never as a word in prose.
         mode = re.fullmatch(r"(外协|委外|外委|外购|外包|自制|厂内|内制)\s*[:：]\s*(.+)|(.+?)\s*[（(](外协|委外|外委|外购|外包|自制|厂内|内制)[)）]", desc)
@@ -582,7 +584,9 @@ def _flow_row(cells, where):
         if len(local_roles) > 1:
             raise unable(f"流程图{where}的自制／外协标识相互冲突。")
         if "自制" not in local_roles:
-            found.extend(_entries("外协项", desc, where, "外协" in local_roles or desc in OUTSOURCED_KINDS))
+            # An unmarked operation of a listed kind (表面处理, 热处理, 电镀…) is required in the list only when the
+            # flow chart shows it is outsourced, e.g. by its own name (外协加工, 焊接外委).
+            found.extend(_entries("外协项", desc, where, "外协" in local_roles or any(word in desc for word in OUTSOURCED)))
     if roles and not descriptions:
         raise unable(f"流程图{where}有来源标识，但无法定位该工序名称。")
     found.extend(material_fields)
@@ -628,6 +632,18 @@ def _pdf_entries(agent, item, read_row: Callable, known=None):
             if not seen:
                 raise unable(f"{original_name(item)}第{page.number + 1}页未能把文字定位到原件表行，不能判已核全。")
     return entries
+
+
+def flow_text_absent(item: Any) -> bool:
+    """A PDF of no recognised type whose text layer never names a process flow is not a flow chart (its content decides).
+    A page without text proves nothing."""
+    if Path(str(item.file_url)).suffix.lower() != ".pdf":
+        return False
+    with fitz.open(str(item.file_url)) as doc:
+        pages = [page.get_text() for page in doc]
+    if not pages or any(not text.strip() for text in pages):
+        return False
+    return not any(re.search(r"流程|flow", text, re.I) for text in pages)
 
 
 _HAN = re.compile(r"[\u3400-\u9fff]")
@@ -797,6 +813,30 @@ class MaterialList:
                     found.append({"kind": kind, "where": f"{original_name(item)}!{ws.title}", **{k: next(iter(v)) for k, v in fields.items() if len(v) == 1}})
             return found or [{"kind": "unknown", "where": original_name(item)}]
         return [{"kind": "unknown", "where": original_name(item)}]
+
+    def flow_part(self, ctx, item) -> str | None:
+        """The part number a workbook flow chart's own header writes (“Part Number 零件号：”), or None if not one clear value."""
+        if Path(str(item.file_url)).suffix.lower() not in {".xls", ".xlsx", ".xlsm"}:
+            return None
+        found: dict[str, tuple[Sheet, int, int]] = {}
+        with self.tables.reading(item, drawing_for_materials.PDF_SPECS):
+            for ws in ctx.workbook.worksheets:
+                sheet = Sheet(ctx, ws)
+                rows, cols = sheet_extent(sheet)
+                for cell in sheet.scan_non_empty(row_min=1, row_max=min(rows, 15), col_min=1, col_max=cols):
+                    label = re.sub(r"[\W_]+", "", cell_text(cell))
+                    if label not in {"零件号", "partnumber零件号", "零件号partnumber", "partno零件号", "零件号partno"}:
+                        continue
+                    merged = ctx.ops.get_detailed_merge_info(ws, cell.row_index, cell.col_index)
+                    beside = sheet.scan_non_empty(row_min=cell.row_index, row_max=cell.row_index, col_min=(merged.max_col if merged else cell.col_index) + 1, col_max=cols)
+                    raw = str(ws.cell(cell.row_index, beside[0].col_index).value) if beside else ""
+                    if raw.strip() and not re.search("[:：]", raw):
+                        found.setdefault(layout_id(raw), (sheet, cell.row_index, beside[0].col_index))
+            if len(found) != 1:
+                return None
+            ((value, (sheet, row, col)),) = found.items()
+            self.tables.cite(sheet, row, col)
+        return value
 
     def flow_entries(self, ctx, item):
         if Path(str(item.file_url)).suffix.lower() == ".pdf":

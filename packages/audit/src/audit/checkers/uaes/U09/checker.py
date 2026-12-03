@@ -60,7 +60,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
                 if unsigned:
                     findings.append(ng("、".join(unsigned) + "栏没有手写签字", None))
                 if seal is False:
-                    findings.append(ng("编制、审核、批准签署区没有受控印章或公章", None))
+                    findings.append(ng("编制、审核、批准签署区没有受控印章或公章（只盖“质量部专用章”这类普通部门专用章的不算），请在签署区加盖受控章或公章", None))
                 unclear = [f"“{role}”栏手写签字" for role, seen in signed.items() if seen is None]
                 if seal is None:
                     unclear.append("签署区的受控印章或公章")

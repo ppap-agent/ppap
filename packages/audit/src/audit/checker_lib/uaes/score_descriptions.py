@@ -122,3 +122,8 @@ def read_categories(reader, rows):
         return kind, key[1]
 
     return lookup
+
+
+def written_absent(reader, item, field) -> bool:
+    """The row's own cell states no control at all (blank or 无), read without a model; anything else is not absent."""
+    return any(not source or source.casefold() in {"无", "none"} for _, source, _ in _sources(reader, item, (field,)))

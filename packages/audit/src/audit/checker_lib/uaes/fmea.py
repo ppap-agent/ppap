@@ -330,6 +330,21 @@ def confirmed_same_operation(description: str, function: str) -> bool:
     return any(source & group and target & group for group in _SAME_OPERATIONS)
 
 
+# Different processes the clause names explicitly (PFMEA:5, 2026-11-27): one written in the PFD, the other in
+# the PFMEA row of that operation, leaves the operation uncovered. Each term must be written without the other.
+_DIFFERENT_OPERATIONS = (("喷砂", "喷丸"),)
+
+
+def different_operation(description: str, function: str) -> tuple[str, str] | None:
+    """(PFD term, PFMEA term) when the two names state the two different processes the clause lists."""
+    source, target = _norm(description), _norm(function)
+    for pair in _DIFFERENT_OPERATIONS:
+        for written, other in (pair, pair[::-1]):
+            if written in source and other not in source and other in target and written not in target:
+                return written, other
+    return None
+
+
 def action_failure_witness(description: str, function: str, mode: str) -> str | None:
     """For an aggregate row, use the source's own action-to-failure attribution, never a process-specific lookup."""
     source = operation_labels(description)
@@ -951,8 +966,9 @@ class Rows(TableRead):
                         step, desc = values[a], values[b]
                         if not (step or desc):
                             continue
+                        # The notes or sign-off rows follow the last operation; what comes after them (a revision table) is not one.
                         if any(marker in _norm(step) for marker in map(_norm, flowchart.STOP_MARKERS)):
-                            continue
+                            break
                         body_seen = True
                         row_loc = f"{loc}第{row_number}行"
                         if not (step_ids(step) and desc and line.cells[a] and line.cells[b]):
@@ -1060,6 +1076,12 @@ class Rows(TableRead):
             row, col = cell.row_index, cell.col_index
             if inline and inline[0].strip():
                 value = inline[0]
+                # A converted page line can join several "label：value" fields in one cell
+                # ("产品件号 Part No.： <编号> <名称> 图号 Drawing No.： ..."). Take the value only when
+                # it is one whole token followed by nothing but the next field's heading.
+                if re.search(r"[:：]", value):
+                    head = re.split(r"[:：]", value, maxsplit=1)[0].split()
+                    value = head[0] if len(head) > 1 and _field_heading(" ".join(head[1:])) else value
             else:
                 merge = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, col)
                 right = (merge.max_col if merge else col) + 1
@@ -1170,7 +1192,8 @@ class Rows(TableRead):
                                 continue
                             cell = sheet, row.row_index, columns[name_key].header_col
                             ctx.record_execution()  # evaluated ownership of this complete native row
-                            rows.append((label, row.row_index, name, spec, mark, cell, operation if name_key == "过程特性名称" else ""))
+                            # The 7th element marks a process characteristic; the 8th is the row's operation for either kind.
+                            rows.append((label, row.row_index, name, spec, mark, cell, operation if name_key == "过程特性名称" else "", operation))
                     if not matched:
                         continue
                     if not theirs or not project:

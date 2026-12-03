@@ -130,7 +130,7 @@ def test_a_broken_counterpart_does_not_hide_proven_mismatch(specification, tmp_p
 
 
 @pytest.mark.parametrize("incomplete_source", ["specification", "peer"])
-@pytest.mark.parametrize(("peer_grade", "status"), [("BB", "NG"), ("AA", "UNABLE")])
+@pytest.mark.parametrize(("peer_grade", "status"), [("BB", "NG"), ("AA", "PASS")])
 def test_independent_grade_mismatch_survives_unread_execution_standard(specification, tmp_path, incomplete_source, peer_grade, status):
     if incomplete_source == "specification":
         doc = Document()

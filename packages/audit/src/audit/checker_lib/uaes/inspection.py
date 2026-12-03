@@ -11,12 +11,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from documents.excel.pictures import xls_pictures, xlsx_pictures
 from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
+from documents.table.address import ref
 
 from audit.checker_lib.uaes.resources.inspection import CUSTOMER_MARKERS, OK_VALUES, REJECT_VALUES, SIGNATURE_MARKERS
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, cell_text, filled_cells, open_tables, required_section, sheet_extent
@@ -30,6 +31,11 @@ from audit.tools.compare import Interval, compact
 from audit.tools.visual import transcribe
 
 _NUMBER = r"[-+]?\d+(?:\.\d+)?"
+
+
+def unfilled(value: Any) -> bool:
+    """A cell holding only “/”: nothing was filled in, not a reading (IR:1)."""
+    return isinstance(value, str) and unicodedata.normalize("NFKC", value).strip() == "/"
 
 
 _GEOMETRIC = ("◎", "⊥", "○", "⌖", "∥", "//", "⌒", "⌓", "↗", "⏥", "⌯", "▱")
@@ -147,7 +153,7 @@ PICTURE_SCHEMA = {
 PICTURE_PROMPT = (
     "这是样品检验报告工作表“供应商负责人”签署区中嵌入的一张图片。请只描述图片本身，不判断是否合格。\n"
     "handwritten_signature：图片中有手写笔迹的签名为 true；只有印刷体文字、印章、标志或空白为 false；看不清为 null。\n"
-    "ink_seal：图片中有公司印章（公章、专用章等的印迹或其图像）为 true；品牌标志、表头 logo、签名、文字为 false；看不清为 null。"
+    "ink_seal：图片中有公司印章（公章、专用章等的印迹或其图像，电子章图片也算）为 true；品牌标志、表头 logo、签名、文字为 false；看不清为 null。"
     "issuer照录章面的公司全称，seal_type区分仅有公司名称的公章(company)、质量检验专用章(inspection)、其他专用章(other)。无法辨识则填null；不得判断效力。"
 )
 
@@ -292,9 +298,10 @@ class InspectionReports:
 
     @staticmethod
     def measurement_cells(report: Report, row: int) -> Iterator[tuple[int, Any, str]]:
+        """Cells with a reading. A “/” only says nothing was filled in (IR:1)."""
         for column in report.band:
             cell = report.sheet.cell(row, column)
-            if cell.has_data():
+            if cell.has_data() and not unfilled(cell.value()):
                 yield column, cell.value(), cell.number_format()
 
     def signature_area(self, report: Report) -> tuple[int, int, int, int] | None:
@@ -428,17 +435,36 @@ class InspectionReports:
                 self.tables.cite(report.sheet, cell.row_index, cell.col_index)
         return names.pop() if len(names) == 1 else None
 
-    def inline_review(self, report: Report, row: int) -> bool:
-        # A named engineer on the offending row is not an explicit acceptance or denial (#r4.1).
+    def inline_review(self, report: Report, row: int) -> Literal["signed", "unknown"] | None:
+        """The row's own “顾客工程师” column: "signed" when a handwritten signature is seen there, "unknown" when
+        something is there (a typed name, an unread picture) but no signature is established, None when empty."""
+        state: Literal["signed", "unknown"] | None = None
         for header in filled_cells(report.sheet, row_max=report.header + 1):
             if not re.search(r"顾客工程师|客户工程师|customer\s+engineer", cell_text(header), re.I):
                 continue
             col = header.col_index
             if report.sheet.cell(row, col).has_data():
                 self.tables.cite(report.sheet, row, col)
-                return True
+                state = "unknown"
             pictures = self.pictures(report)
-            if pictures is None or any(top <= row <= bottom and left <= col <= right for (top, left, bottom, right), _ in pictures):
+            if pictures is None:
+                return "unknown"
+            for (top, left, bottom, right), data in pictures:
+                if not (top <= row <= bottom and left <= col <= right):
+                    continue
+                if self.picture(data).get("handwritten_signature") is True:
+                    self.tables.reads.record({"kind": "xlsx_range", "sheet": report.sheet.title, "start": ref(top, left), "end": ref(bottom, right)}, "顾客工程师栏的签名", visual=True)
+                    return "signed"
+                state = "unknown"
+        return state
+
+    def states_exceedance(self, report: Report, row: int, columns: set[int]) -> bool:
+        """Whether the row itself states that it is out of tolerance (e.g. “超差0.06”), outside the requirement and readings."""
+        for cell in filled_cells(report.sheet, row_min=row, row_max=row):
+            if cell.col_index in columns:
+                continue
+            if re.search(r"超差|超出公差|超公差|out\s+of\s+tolerance", cell_text(cell), re.I):
+                self.tables.cite(report.sheet, row, cell.col_index)
                 return True
         return False
 

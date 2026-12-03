@@ -50,7 +50,8 @@ def test_plan_and_report_compare_full_explicit_physical_interval(tmp_path, size,
             ),
         ],
     )
-    assert clause_1(target).status == "PASS"
+    # No control plan in the batch: its gauge coverage cannot be compared, so MSA:1 goes to a person.
+    assert clause_1(target).status == "UNABLE"
     result = clause_2(target)
     assert result.status == status
     assert result.evidence is not None
@@ -156,7 +157,7 @@ def test_plan_fields_are_read_by_role_on_moved_header_and_cited(tmp_path):
         ],
     )
     result = clause_1(target)
-    assert result.status == "PASS"
+    assert result.status == "UNABLE"  # complete plan, no control plan in the batch
     assert result.evidence is not None
     cells = {(json.loads(src.locator).get("cell"), src.excerpt) for src in result.evidence.sources}
     assert {("A16", "R-4"), ("B16", "EQ72"), ("C16", "游标卡尺"), ("D16", "高度"), ("E16", "GR&R"), ("F16", "1")} <= cells
@@ -301,7 +302,7 @@ def test_repeated_kappa_gaps_keep_every_location_beyond_the_evidence_budget(tmp_
 
 @pytest.mark.parametrize(
     ("tolerance_heading", "nominal", "tol", "status"),
-    [("参数规格(μm)", "6.6", "+200/-100", "PASS"), ("参数规格(μm)", "6.6", "+0.2/-0.1", "NG"), ("参数规格", "6.6", "+0.2/-0.1", "UNABLE"), ("参数规格(μm)", "6.6 μm", "+200/-100", "UNABLE")],
+    [("参数规格(μm)", "6.6", "+200/-100", "PASS"), ("参数规格(μm)", "6.6", "+0.2/-0.1", "NG"), ("参数规格", "6.6", "+0.2/-0.1", "PASS"), ("参数规格(μm)", "6.6 μm", "+200/-100", "UNABLE")],
 )
 def test_units_bind_to_only_their_own_report_fields(tmp_path, tolerance_heading, nominal, tol, status):
     target = source(
@@ -406,7 +407,7 @@ def test_plan_may_specify_a_scope_but_cannot_lend_its_name_as_a_report_part_numb
             ("记录", [["重复性与再现性"], ["零件号", "Ab-1"], ["量具名称", "卡尺"], ["测量参数", "长度"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]),
         ],
     )
-    assert clause_1(original).status == "PASS"
+    assert clause_1(original).status == "UNABLE"  # no control plan in the batch
     assert clause_2(original).status == "UNABLE"
 
 

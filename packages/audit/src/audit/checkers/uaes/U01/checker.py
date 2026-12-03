@@ -5,7 +5,7 @@ from functools import partial
 from pathlib import Path
 
 from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.inspection import InspectionReports, Report, bare, limits, numeric_text, read_inspection, reading
+from audit.checker_lib.uaes.inspection import InspectionReports, Report, bare, limits, numeric_text, read_inspection, reading, unfilled
 from audit.checker_lib.uaes.inspection_drawing import numbered_drawing
 from audit.checker_lib.uaes.inspection_release import read_releases
 from audit.checker_lib.uaes.resources import combine
@@ -68,10 +68,11 @@ def clause_1(inspection: InspectionReports) -> Verdict:
         inspection.cite_sheet_names()
         return ng("缺少尺寸报告。", None)
     notes, wrong, outside, unknown, skipped = [], [], [], [], 0
-    exceedances: list[tuple[str, str, bool]] = []
+    exceedances: list[tuple[str, str, str | None, bool]] = []
     indexes: list[str] = []
     for report in reports:
-        filled = [column for column in report.band if any(report.sheet.cell(row.row_index, column).has_data() for row in report.rows)]
+        # A column holding only “/” has no reading (IR:1).
+        filled = [column for column in report.band if any((cell := report.sheet.cell(row.row_index, column)).has_data() and not unfilled(cell.value()) for row in report.rows)]
         where = f"尺寸报告“{report.sheet.title}”"
         if not filled or len(filled) % 3:
             inspection.tables.cite(report.sheet, report.header, report.band[0])
@@ -86,7 +87,15 @@ def clause_1(inspection: InspectionReports) -> Verdict:
                 skipped += 1
             if over:
                 inspection.tables.cite(report.sheet, row.row_index, row.columns[f"{report.title}要求"].header_col)
-                exceedances.append((str(row.value(f"{report.title}序号")), str(requirement), inspection.inline_review(report, row.row_index)))
+                asked = row.columns[f"{report.title}要求"].header_col
+                exceedances.append(
+                    (
+                        str(row.value(f"{report.title}序号")),
+                        str(requirement),
+                        inspection.inline_review(report, row.row_index),
+                        inspection.states_exceedance(report, row.row_index, {asked, *report.band}),
+                    )
+                )
                 outside.append(
                     Place.of(f"“{report.sheet.title}”第{row.row_index}行要求“{requirement}”实测值{'、'.join(value for value, _column in over)}超差", report.sheet, row.row_index, over[0][1])
                 )
@@ -107,7 +116,7 @@ def clause_1(inspection: InspectionReports) -> Verdict:
         unread_permit = has_unavailable_counterpart(inspection.batch, APPROVAL_KINDS, customer="UAES")
         if not approvals and unread_permit:
             return unable(f"{listed}；本批有无法读取的批准资料，尚不能确认是否覆盖该超差项。", None)
-        if not approvals and not any(signed for _, _, signed in exceedances):
+        if not approvals and not any(inline for _, _, inline, _ in exceedances):
             return ng(f"{listed}；同批次没有顾客工程批准或偏差许可，按超差判不通过。", None, supply=SupplyNeed(kind="missing", document="顾客工程批准或偏差许可"))
         part, _ = inspection.identity()
         part = inspection.confirm_cover_identity(part)
@@ -145,7 +154,13 @@ def clause_1(inspection: InspectionReports) -> Verdict:
         # At most one extra text request per audited report, regardless of the number of permits/items.
         observed = read_releases(inspection.tables.reads.record, pending)
         states = []
-        for index, requirement, inline in exceedances:
+        countersigned: list[str] = []
+        for index, requirement, inline, stated in exceedances:
+            if inline == "signed" and stated:
+                # The customer engineer signed the row that states its exceedance: that is the item's engineering approval.
+                countersigned.append(index)
+                states.append("covered")
+                continue
             dispositions: set[str] = set()
             for item in pending:
                 records = observed.get(version_of(item))
@@ -184,6 +199,8 @@ def clause_1(inspection: InspectionReports) -> Verdict:
         if "unknown" in states:
             return unable(f"{listed}；{suffix}；尚不能确定每项是否获顾客明确接受（未明用途的逐项署名不作裁决），需人工复核。", None)
         notes.append("本批超差项均有明确对应本件和超差项的顾客批准")
+        if countersigned:
+            notes.append(f"提醒：尺寸报告第{'、'.join(dict.fromkeys(countersigned))}项有超差行，顾客工程师已在该行“顾客工程师”栏签名，按顾客工程批准算覆盖")
     if unknown:
         return unable("；".join(notes) + "；检查程序未能确认：" + "；".join(map(inspection.tables.named, unknown[:8])) + ("等" if len(unknown) > 8 else "") + "，需人工复核是否超差。", None)
     note = f"（{skipped}项要求只写名义值、报告上没有公差，未按区间核对）" if skipped else ""
@@ -297,8 +314,8 @@ def clause_3(inspection: InspectionReports) -> Verdict:
                     stamp = None  # illegible issuer or ambiguous overlap with another area
                 elif issuer.strip() != supplier:
                     stamp = False
-                elif kind != "company":
-                    stamp = None  # especially a quality-inspection-only seal: pending IR:3#r4.1
+                elif kind not in {"company", "inspection"}:
+                    stamp = None  # the supplier's 质量检验专用章 counts (IR:3); another special seal is not established
                 inspection.tables.reads.record(
                     {"kind": "xlsx_range", "sheet": report.sheet.title, "start": ref(anchor[0], anchor[1]), "end": ref(anchor[2], anchor[3])},
                     f"章面归属：{issuer or '不清'}；章类：{kind or '不清'}",

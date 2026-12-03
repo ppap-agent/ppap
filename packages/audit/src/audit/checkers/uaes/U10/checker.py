@@ -9,7 +9,6 @@ from audit.checker_lib.uaes.visual import controlled_stamp
 from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.contracts import AuditInput, GroupContextInput
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files
-from audit.tools.compare import all_of
 from audit.tools.records import single
 from audit.tools.rules import rule_all
 from documents.original import Original
@@ -41,9 +40,10 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
     if expected is None:
         return finish(unable("材料规范中未定位到唯一明确成组的材料牌号与执行标准字段，不能用全文词片段代替", None))
     grade, standard = expected
-    fields = ("牌号", "执行标准")
     shown = f"材料规范牌号“{grade or '未核实'}”、执行标准“{standard or '未核实'}”"
-    matched, unread, failures = [], [], []
+    matched, unread, failures, reminders = [], [], [], []
+    # Standards written only by the counterparts (the specification writes none): they must not name two different ones.
+    written: dict[str, list[str]] = {}
     for typ, items in counterparts.items():
         for item in items:
             source = typ + original_name(item)
@@ -54,39 +54,46 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
             record = observed.unambiguous()
             if not observed.pairs and observed.combined:
                 combined = single(observed.combined)
-                if grade is not None and standard is not None and combined is not None and exact(combined) == f"{grade} {standard}":
-                    # Preserve the accepted combined label, unless another
-                    # explicitly read original field contradicts it.
-                    if not observed.partial or (record is not None and all(value is None or value == wanted for value, wanted in zip(record, expected))):
-                        matched.append(source)
-                        continue
-                if record is not None and not all(exact(raw) == record[0] or exact(raw) == record[1] for raw in observed.combined):
+                label = exact(combined) if combined is not None else None
+                found: tuple[str | None, str | None] | None = None
+                if grade is not None and label is not None:
+                    if standard is not None and label == f"{grade} {standard}":
+                        found = (grade, standard)
+                    elif label == grade:
+                        found = (grade, None)  # the counterpart writes the grade alone
+                    elif standard is None and label.startswith(grade + " "):
+                        found = (grade, label[len(grade) + 1 :])
+                if found is not None and (not observed.partial or (record is not None and all(value is None or value == seen for value, seen in zip(record, found)))):
+                    record = found
+                elif record is not None and not all(exact(raw) == record[0] or exact(raw) == record[1] for raw in observed.combined):
                     # A second, structurally different record cannot be
                     # identified solely from a grade or standard in isolation.
                     record = None
-            if record is None:
+            if record is None or grade is None or record[0] is None:
                 unread.append(source)
                 continue
-
-            comparisons = tuple(None if wanted is None or value is None else wanted == value for wanted, value in zip(expected, record))
-            paired = all_of(comparisons)
-            if paired is True:
-                matched.append(source)
-            elif paired is False:
-                ref_grade, ref_standard = record
-                displayed = f"{source}牌号“{ref_grade or '未核实'}”、执行标准“{ref_standard or '未核实'}”"
-                unknown_fields = "、".join(key for key, value in zip(fields, comparisons) if value is None)
-                if unknown_fields:
-                    mismatch = "、".join(key for key, value in zip(fields, comparisons) if value is False)
-                    failures.append(ng(f"{shown}与{displayed}：{mismatch}不一致；{unknown_fields}尚未核实", None))
-                else:
-                    failures.append(ng(f"{shown}，与{displayed}不一致", None))
+            ref_grade, ref_standard = record
+            displayed = f"{source}牌号“{ref_grade}”、执行标准“{ref_standard or '未写'}”"
+            if ref_grade != grade:
+                failures.append(ng(f"{shown}，与{displayed}的牌号不一致", None))
+            elif standard is not None and ref_standard is not None and ref_standard != standard:
+                # The same number with a different year is a different standard.
+                failures.append(ng(f"{shown}，与{displayed}的执行标准号不同，牌号须在同一执行标准下才算同一材料", None))
             else:
-                unread.append(source)
+                matched.append(source)
+                if standard is not None and ref_standard is None and typ == "图纸":
+                    reminders.append(f"提醒：执行标准号只有一侧写了（材料规范写了“{standard}”，{source}只写了牌号）")
+                elif standard is None and ref_standard is not None:
+                    written.setdefault(ref_standard, []).append(source)
+                    reminders.append(f"提醒：执行标准号只有一侧写了（材料规范只写了牌号，{source}写了“{ref_standard}”）")
+    if len(written) > 1:
+        listed = "；".join(f"{'、'.join(sources)}写“{value}”" for value, sources in written.items())
+        failures.append(ng(f"{shown}；各份文件写出的执行标准号不止一个（{listed}），牌号不能算一致", None))
     if unavailable:
         unread.append("已提交但无法读取的关联原件")
     if unread:
         failures.append(unable(f"{shown}；{'、'.join(unread)}未定位到可唯一对照的牌号与标准字段，不能按全文包含判相同", None))
     if failures:
         return finish(rule_all(*(Verdict(item.status, item.reason, None) for item in failures)))
-    return finish(ok(f"{shown}与{'、'.join(matched)}的材料字段一致", None))
+    note = "；" + "；".join(dict.fromkeys(reminders)) if reminders else ""
+    return finish(ok(f"{shown}与{'、'.join(matched)}的材料牌号一致{note}", None))

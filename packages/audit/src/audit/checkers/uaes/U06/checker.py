@@ -24,6 +24,7 @@ from audit.checker_lib.uaes.capability import (
     solid_fill,
     target_table_rows,
 )
+from audit.checker_lib.uaes.materials import layout_id
 from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, PLAN_SECTION, SUMMARY_SECTION
 from audit.clauses import Verdict, clause, na, ng, ok
 from audit.clauses import unable as unknown
@@ -260,6 +261,16 @@ def row_targets_or_plan(read: ReportTableReads):
                     comparisons.append(actual >= target)
                     if actual < target:
                         below.append((key, actual, target))
+            # A blank Ppk result, or one that only writes "/", is left empty, not an unread value: with Cpk on
+            # target and neither a reaction plan nor a remark on the row, the row fails.
+            ppk_blank = "Ppk" in cols and (raw.get("Ppk") is None or compact(raw.get("Ppk")) in {"", "/"}) and not read.uncomputed(sheet, r, cols["Ppk"])
+            if ppk_blank and comparisons[0] is True and planned is False:
+                read.cite(sheet, r, cols["Ppk"])
+                return ng(
+                    f"能力汇总“{ws.title}”第{r}行“{raw['name']}”Cpk达标，但Ppk结果没有填写（空白或只写“/”），同行反应计划和备注也空白。"
+                    "请在该行填入Ppk目标值和研究页的实测Ppk，低于目标的写明反应计划；确实不填Ppk的，在反应计划或备注写明原因。",
+                    None,
+                )
             row_state = any_of((all_of(comparisons), planned))
             if row_state is False:
                 k, a, t = below[0]
@@ -353,12 +364,14 @@ def directory_and_record_coverage(read: ReportTableReads) -> Verdict:
 def expected_rows(sheet: Sheet, *, process_only: bool):
     h = declared_header(sheet, PLAN_SECTION, *(("process",) if process_only else ("name", "sc")))
     if not h and process_only:
-        # A labelled process parameter can prove a missing item, but this is not an exhaustive characteristic list.
+        # Without a process column, the parameters the 关键工序 section writes for a process count as process
+        # characteristics to cover (revision 6). A parameter named with its unit, with or without its value written
+        # beside it, is read; free wording ("监控刀具寿命、转速") is not split, so the read set is not exhaustive.
         certain = read_named_parameters(
             sheet,
             {"operation": {"process/工艺", "工艺"}, "description": {"description/描述", "工艺描述"}},
             stop=("3.specialrequirements", "3.特殊要求"),
-            pattern=r"\s*([一-鿿]{2,16})\s*\((?:m?pa|kpa|bar|mm|°c|°f|rpm|nm)\)\s*[:：]?\s*[+-]?\d+(?:\.\d+)?(?:\s*[-~～至]+\s*[+-]?\d+(?:\.\d+)?)?\s*",
+            pattern=r"\s*([一-鿿]{2,16})\s*\((?:m?pa|kpa|bar|mm|°c|°f|rpm|nm)\)\s*(?:[:：]?\s*[+-]?\d+(?:\.\d+)?(?:\s*[-~～至]+\s*[+-]?\d+(?:\.\d+)?)?)?\s*",
         )
         if certain:
             return certain, False
@@ -386,14 +399,15 @@ def expected_rows(sheet: Sheet, *, process_only: bool):
                 if solid_fill(mc) in _YELLOW:
                     raise unable(f"PGQP1 {mc.coordinate}明写普通特性但同时标黄，标记有矛盾。")
                 continue
-            if mark not in _MARK:
-                # A yellow-filled cell in the SC column marks a special characteristic (product owner, 2026-11-24);
-                # an unfilled one is an ordinary row. Any other fill is no confirmed convention.
+            # A flag, or a specification written straight under the SC column with or without a fill (revision 6),
+            # makes the row a special characteristic. An empty SC cell does when filled yellow (product owner,
+            # 2026-11-24); unfilled it is an ordinary row; any other fill is no confirmed convention.
+            if mark in _EMPTY:
                 fill = solid_fill(mc)
                 if fill is None or fill in _WHITE:
                     continue
                 if fill not in _YELLOW:
-                    raise unable(f"PGQP1 {mc.coordinate}不是可确定的特殊特性标志；规格或填色未经说明不能当作标记。")
+                    raise unable(f"PGQP1 {mc.coordinate}不是可确定的特殊特性标志；空白格的填色未经说明不能当作标记。")
         if not name_cell or compact(name_cell.value) in _EMPTY:
             raise unable(f"PGQP1 {mc.coordinate}对应特性未读出。")
         name = compact(name_cell.value)
@@ -504,11 +518,12 @@ def compare_coverage(read: ReportTableReads, scoped: DirectorySources, absent: s
         if absent <= scoped.possible or scoped.wholly_unread:
             directory = unknown("目录尚缺条目，但同批报告分册的归属未核实，不能确认合并范围。", None)
         else:
-            first = min(absent - scoped.possible)
-            at = scoped.expected[first][0]
-            cell = scoped.plan_sheet.ws[at]
-            read.cite(scoped.plan_sheet, cell.row, cell.column)
-            directory = ng(f"PGQP1 {at}“{first}”没有出现在同套已核实的目录中。", None)
+            lacking = [name for name in scoped.expected if name in absent - scoped.possible]
+            for name in lacking:
+                cell = scoped.plan_sheet.ws[scoped.expected[name][0]]
+                read.cite(scoped.plan_sheet, cell.row, cell.column)
+            listed = "、".join(f"{scoped.expected[name][0]}“{name}”" for name in lacking[:5]) + (f"等{len(lacking)}项" if len(lacking) > 5 else "")
+            directory = ng(f"PGQP1 {listed}没有按PGQP1写的名称出现在同套已核实的目录中，请在过程能力分析报告目录中补列。", None)
     elif not scoped.exhaustive:
         directory = unknown("PGQP1的已读过程参数有目录记录，但工艺描述未能拆出完整特性集合。", None)
     elif not scoped.expected:
@@ -518,12 +533,43 @@ def compare_coverage(read: ReportTableReads, scoped: DirectorySources, absent: s
     return rule_all(directory, *gaps) if gaps else directory
 
 
+def report_part(read: ReportTableReads) -> str | None:
+    """The part number this report's directory states, written as it is apart from layout spaces."""
+    try:
+        own = read.directory(read.scope) if read.scope.workbook is not None else None
+    except GuardStop as stop:
+        if stop.decision != Decision.UNABLE:
+            raise
+        return None
+    return layout_id(own[0]) if own and own[0] else None
+
+
+def drawing_identity(read: ReportTableReads, item: AuditInput, pages: list | None = None) -> tuple[str, set[str], str]:
+    """("drawing", title-block numbers, where) for a PDF whose first drawing page states its number,
+    ("parts_list", …) for a titled parts list throughout, else ("open", …)."""
+    if pages is None:
+        try:
+            pages = read.drawing_page_types(item)
+        except GuardStop as stop:
+            if stop.decision == Decision.ERR:
+                raise
+            return "open", set(), stop.message
+    drawn = [page for page in pages if page["kind"] == "drawing"]
+    if drawn:
+        numbers = {layout_id(str(drawn[0][key])) for key in ("part_number", "number") if drawn[0].get(key)}
+        return ("drawing" if numbers else "open"), numbers, drawn[0]["where"]
+    if pages and all(page["kind"] == "parts_list" for page in pages):
+        return "parts_list", set(), pages[0]["where"]
+    return "open", set(), "、".join(page["where"] for page in pages)
+
+
 @clause("PCE:6", title="图纸定量特殊特性纳入能力研究且规格一致", formats=FORMATS, read=read_report_tables)
 def complete_key_agreement(read: ReportTableReads):
     ctx = read.scope
     group = read.batch
     drawings: list[AuditInput] = []
     unresolved: list[str] = []
+    read_pages: dict[str, list] = {}
     if group is not None:
         if read.unavailable(*_DRAWING):
             unresolved.append("同批次有无法读取的原件，尚不能排除其中有图纸")
@@ -544,6 +590,7 @@ def complete_key_agreement(read: ReportTableReads):
                 pages = [{"kind": "unknown", "where": stop.message}]
             kinds = {page["kind"] for page in pages}
             if "drawing" in kinds:
+                read_pages[item.audit_id] = pages
                 drawings.append(item)
             elif kinds != {"parts_list"}:
                 unresolved.extend(page["where"] for page in pages if page["kind"] == "unknown")
@@ -552,6 +599,26 @@ def complete_key_agreement(read: ReportTableReads):
     if not drawings:
         read.inventory()
         return na("不适用：同批次未提交图纸，本条无判定对象（缺件仅在包级计数）。", None)
+    # A drawing whose title block states another number, compared as written (layout spaces aside), is another part's
+    # drawing: for this report the batch then holds no drawing of its own part.
+    part = report_part(read)
+    if part:
+        own, foreign = [], []
+        for item in drawings:
+            kind, numbers, _where = drawing_identity(read, item, read_pages.get(item.audit_id))
+            if kind == "parts_list":
+                continue
+            if kind == "drawing" and part not in numbers:
+                foreign.append(f"《{original_name(item)}》标题栏图号{'、'.join(sorted(numbers))}")
+            else:
+                own.append(item)
+        if not own:
+            if unresolved:
+                return unknown("同批次有未识别类型的原件，尚不能从原件确认是否为图纸：" + "、".join(unresolved[:4]) + "；不能排除其中有本零件的图纸。", None)
+            read.inventory()
+            basis = f"同批图纸{'；'.join(foreign)}，与本报告零件号{part}不同，不是本零件的图纸；" if foreign else "同批归为图纸的原件只有零件清单；"
+            return na(f"不适用：{basis}同批没有提交本零件的图纸，本条无判定对象（缺件仅在包级计数）。", None)
+        drawings = own
     # A PDF watermark or OCR numbers cannot establish an exhaustive drawing baseline. The
     # narrow structured path requires a drawing explicitly enumerating all marked characteristics.
     if len(drawings) != 1 or not read.is_table(drawings[0], formats=frozenset({".xlsx"})):
@@ -567,6 +634,9 @@ def complete_key_agreement(read: ReportTableReads):
         if sheet is None:
             return unknown("图纸未能识别为完整的特殊特性标注表。", None)
         drawing_part = read.identity(sheet, PART_LABELS)
+        if part and drawing_part and layout_id(drawing_part) != layout_id(part) and not unresolved:
+            read.inventory()
+            return na(f"不适用：同批图纸零件号{drawing_part}与本报告零件号{part}不同，不是本零件的图纸；同批没有提交本零件的图纸，本条无判定对象（缺件仅在包级计数）。", None)
         if not part or not drawing_part or drawing_part != part:
             return unknown("图纸和能力研究的零件号未核实一致。", None)
         # The strict same-row read disallows two nominal or tolerance columns from

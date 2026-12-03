@@ -23,6 +23,7 @@ from audit.checker_lib.uaes.fmea import (
     action_priority,
     characteristic_name,
     confirmed_same_operation,
+    different_operation,
     mark_class,
     mark_tokens,
     meaningful,
@@ -36,7 +37,7 @@ from audit.checker_lib.uaes.fmea import (
     unknown_marks,
 )
 from audit.checker_lib.uaes.resources import pfmea, pgqp1
-from audit.checker_lib.uaes.score_descriptions import DETECT, EFFECT, PREVENT, read_categories
+from audit.checker_lib.uaes.score_descriptions import DETECT, EFFECT, PREVENT, read_categories, written_absent
 from audit.clauses import Verdict, clause, na, ng
 from audit.engine.rule_engine import Decision, GuardStop, Table
 from audit.engine.rule_engine.context import unable as incomplete
@@ -139,6 +140,8 @@ def compare_row_values(read: Rows) -> Verdict:
     deferred_descriptions = []
     found: dict[str, list[str]] = {}
     gaps: list[str] = []
+    low_detection: list[str] = []
+    middle_occurrence: list[str] = []
 
     def fail(kind: str, text: str) -> None:
         found.setdefault(kind, []).append(text)
@@ -186,6 +189,11 @@ def compare_row_values(read: Rows) -> Verdict:
         s, o, d = scores["严重度"], scores["频度"], scores["探测度"]
         initial = s, o, d
         deferred_descriptions.append((item, *initial))
+        # Reminders only; neither changes the conclusion.
+        if d < 3:
+            low_detection.append(where)
+        if 4 <= o <= 7 and PREVENT not in item.unresolved and written_absent(read, item, PREVENT):
+            middle_occurrence.append(f"{where}O={o}")
         # 5. Same failure mode and same controls, same scores.
         same_fields = ("失效模式", "失效起因", "预防控制", "探测控制")
         if not item.unresolved.intersection(same_fields):
@@ -277,14 +285,19 @@ def compare_row_values(read: Rows) -> Verdict:
     labels = {"1": "第1项", "2": "第2项", "3": "第3项", "4": "第4项", "5": "第5项", "6": "第6项", "7": "第7项", "高风险": "高风险项闭环", "措施后": "措施后评分"}
     parts = [f"{labels[kind]}：{'；'.join(texts[:3])}{f'等{len(texts)}处' if len(texts) > 3 else ''}" for kind, texts in sorted(found.items(), key=lambda pair: list(labels).index(pair[0]))]
     basis = "RPN均等于S×O×D" if "RPN" in next(iter(columns_by_sheet.values()), {}) else "AP均与查表一致"
+    reminders = ""
+    if middle_occurrence:
+        reminders += f"提醒：{'、'.join(middle_occurrence[:3])}{f'等{len(middle_occurrence)}处' if len(middle_occurrence) > 3 else ''}没有预防控制，无预防控制时O应为高值。"
+    if low_detection:
+        reminders += f"提醒：{'、'.join(low_detection[:3])}{f'等{len(low_detection)}处' if len(low_detection) > 3 else ''}的D低于3，请复核探测度评分。"
     return require(
         False if parts else None if gaps else True,
         passed=(
             f"已核对{len(items)}个失效项：S/O/D均为1～10的整数且无空白或占位；未触发严重度与后果、O与预防控制、D与探测控制的倒挂线"
-            f"（描述与评分无矛盾）；相同失效模式与控制条件评分一致；{basis}；高风险项与已采取措施的行均闭环。"
+            f"（描述与评分无矛盾）；相同失效模式与控制条件评分一致；{basis}；高风险项与已采取措施的行均闭环。{reminders}"
         ),
-        failed=f"已核对{len(items)}个失效项，不满足：" + "。".join(parts) + "。",
-        unknown="、".join(gaps[:3]) + "，这些行的评分尚未读取，需人工复核。",
+        failed=f"已核对{len(items)}个失效项，不满足：" + "。".join(parts) + f"。{reminders}",
+        unknown="、".join(gaps[:3]) + f"，这些行的评分尚未读取，需人工复核。{reminders}",
     )
 
 
@@ -346,7 +359,7 @@ def cover_by_identity_and_keys(read: Rows) -> Verdict:
     # For symbols with a legend the meaning still requires separate reading. Known signed codes,
     # including 3 and 5, continue to compare as distinct values.
     rows, visual_input, qualitative, text_failures, text_pending = [], [], 0, [], []
-    for label, number, name, spec, mark, cell, operation in data:
+    for label, number, name, spec, mark, cell, operation, row_operation in data:
         local = legends.get(id(cell[0].ws), {})
         if resolved_class(mark, local) is None:
             other_codes = unknown_marks(mark) or [mark]
@@ -365,10 +378,10 @@ def cover_by_identity_and_keys(read: Rows) -> Verdict:
         elif not name and not spec:
             visual_input.append((label, number, name, spec, mark, {"mark": cell, "name": cell}))
         else:
-            rows.append((f"{label}第{number}行", name, spec, mark, cell))
+            rows.append((f"{label}第{number}行", name, spec, mark, cell, row_operation))
     if visual_input:
         not_placed, drawings = read.with_drawn_rows(visual_input)
-        rows.extend((f"{label}第{number}行", name, spec, mark, cells["mark"]) for label, number, name, spec, mark, cells in not_placed)
+        rows.extend((f"{label}第{number}行", name, spec, mark, cells["mark"], "") for label, number, name, spec, mark, cells in not_placed)
     else:
         drawings = []
     failures, notes, pending = compare_columns(read, rows, items, strict_keys=True, legends=legends)
@@ -448,7 +461,7 @@ def cover_by_keys(read: Rows) -> Verdict:
             return ng(f"同批次PGQP1的零件号为{'、'.join(sorted(set(others)))}，与PFMEA零件号{part}不同，没有同零件号的采购件质量计划，判不通过。", None)
         return ng(f"同批次零件号{part}的PGQP1表中没有重要特性行，判不通过。", None)
     items = read.items(ctx)
-    failures, notes, pending = compare_columns(read, rows, items, strict_keys=False)  # type: ignore[arg-type]
+    failures, notes, pending = compare_columns(read, rows, items, strict_keys=False)
     unmarked = sum(1 for row in rows if row[3] is None)
     note = f"其中{unmarked}项PGQP1未写特殊特性符号，只核对名称与公差；" if unmarked else ""
     return require(
@@ -493,6 +506,7 @@ def cover_by_number_and_name(read: Rows) -> Verdict:
     pfmea_gaps: list[str] = []
     items = read.items(ctx)
     steps: dict[str, list[Item]] = {}
+    unnumbered: list[Item] = []
     for sheet in {id(item.sheet.ws): item.sheet for item in items}.values():
         column = read.step_column(sheet)
         if column is None:
@@ -506,10 +520,14 @@ def cover_by_number_and_name(read: Rows) -> Verdict:
                 current = step_ids(text)
                 if not current:
                     pfmea_gaps.append(f"{item.where()}的工序号未读清")
+            if not current:
+                unnumbered.append(item)
             for step_id in current:
                 steps.setdefault(step_id, []).append(item)
+    pages_unread = False
     if str(read.doc.path).lower().endswith(".pdf"):
         native, pages = read.pdf_step_items()
+        pages_unread = bool(pages)
         for step, native_rows in native.items():
             steps.setdefault(step, []).extend(native_rows)
         if pages:
@@ -520,7 +538,20 @@ def cover_by_number_and_name(read: Rows) -> Verdict:
         raise incomplete("未能把原件工序号、工序内容与失效模式定位到对应行，无法确认PFD主工序覆盖范围。")
     missing: list[Any]
     unsure: list[Any]
-    missing, unsure, covered, moves, merged = [], [], 0, [], []
+    missing, unsure, covered, moves, merged, held, renumbered, same_numbered = [], [], 0, [], [], [], [], 0
+    step_of = {id(item): step for step, group in steps.items() for item in group}
+    described: dict[str, list[str]] = {}
+    for written, description, _name, _characteristic in operations:
+        for number in step_ids(written):
+            described.setdefault(number, []).append(description)
+
+    def record(item: Item, witness: str) -> str:
+        if locator := getattr(item, "locator", None):
+            version = str((read.target.file_metadata or {}).get("file_version_id") or read.target.audit_id)
+            read.facts.reads.record(locator, witness, version)
+            return item.where()
+        return read.at(item, "功能", "失效模式", "失效起因", "预防控制", "探测控制")
+
     for written, description, name, characteristic in operations:
         only_moves = movement_only(description)
         # One PFD cell may number several operations ("7 8 9"): each number is an operation of its own.
@@ -531,31 +562,57 @@ def cover_by_number_and_name(read: Rows) -> Verdict:
         if only_moves is True:
             moves.append(f"{'/'.join(numbers)} {description}")
             continue
+        if temporary_storage(description):
+            held.append(f"{'/'.join(numbers)} {description}")
+            continue
         for step in numbers:
             # A sub-operation retains its explicit parent number. Never accept a merely similar identifier.
             peers = matching_rows(steps.items(), (step, lambda entry: (entry[0], re.sub(r"[.\-]\d+$", "", entry[0]))))
-            if not peers:
-                (unsure if pfmea_gaps or only_moves is None else missing).append(f"PFD“{name}”工序{step}“{description}”未定位到对应PFMEA行")
-                continue
             analyzed = [item for _, group in peers for item in group]
             proof = next(((item, witness) for item in analyzed if (witness := match_same_operation(read, description, characteristic, item))), None)
             if proof:
                 item, witness = proof
-                if locator := getattr(item, "locator", None):
-                    version = str((read.target.file_metadata or {}).get("file_version_id") or read.target.audit_id)
-                    read.facts.reads.record(locator, witness, version)
-                    where = item.where()
-                else:
-                    where = read.at(item, "功能", "失效模式", "失效起因", "预防控制", "探测控制")
+                where = record(item, witness)
                 covered += 1
+                same_numbered += 1
                 if not operation_labels(description) & operation_labels(item.values.get("功能", "")):
                     merged.append(f"工序{step}“{description}”，{where}{witness}")
-            else:
-                first = analyzed[0]
-                unsure.append(f"工序{step}（PFD“{description}”/产品特性“{characteristic}”，{first.where()}“{first.values.get('功能', '')}”/失效模式“{first.values.get('失效模式', '')}”）")
+                continue
+            # The number is only a reference: the same process written as the same name under another number covers it.
+            # One to one: a row that is the same-numbered counterpart of another PFD operation is not borrowed.
+            seen = {id(item) for item in analyzed}
+            candidates = (item for number, group in steps.items() for item in group if id(item) not in seen and not any(same_named_operation(other, item) for other in described.get(number, ())))
+            elsewhere = next(((item, witness) for item in candidates if (witness := same_named_operation(description, item))), None)
+            if elsewhere:
+                item, witness = elsewhere
+                where = record(item, witness)
+                covered += 1
+                renumbered.append(f"PFD工序{step}“{description}”对应PFMEA工序{step_of[id(item)]}（{where}{witness}）")
+                continue
+            # The clause names processes that are different even though they look alike.
+            conflict = next(((item, terms) for item in analyzed if (terms := different_operation(description, item.values.get("功能", "")))), None)
+            if conflict and not pages_unread and not any(conflict[1][0] in _norm(item.values.get("功能", "")) for item in unnumbered):
+                item, (pfd_term, pfmea_term) = conflict
+                where = read.at(item, "功能")
+                function = " ".join(item.values.get("功能", "").split())
+                missing.append(
+                    f"PFD“{name}”工序{step}写的是“{description}”，PFMEA对应的{where}写的是“{function}”，{pfd_term}与{pfmea_term}是两种不同的工艺，"
+                    f"这道工序没有被覆盖；请按实际工艺统一：实际是{pfd_term}的，PFMEA这道工序要按{pfd_term}做失效分析，实际是{pfmea_term}的，改正过程流程图"
+                )
+                continue
+            if not peers:
+                (unsure if pfmea_gaps or only_moves is None else missing).append(f"PFD“{name}”工序{step}“{description}”未定位到对应PFMEA行")
+                continue
+            first = analyzed[0]
+            unsure.append(f"工序{step}（PFD“{description}”/产品特性“{characteristic}”，{first.where()}“{first.values.get('功能', '')}”/失效模式“{first.values.get('失效模式', '')}”）")
     if pfd_errors and not missing:
         raise pfd_errors[0]
     reminder = f"提醒：PFD中只负责转运的工序{('、'.join(moves[:5]))}不要求失效分析，请留意其在PFMEA中是否体现。" if moves else ""
+    if held:
+        reminder += f"PFD中工序之间的暂存工序{'、'.join(held[:5])}不算主工序，不要求失效分析。"
+    if renumbered:
+        shown = "；".join(renumbered[:5])
+        reminder += f"提醒：两表同一工序的编号不一致，请统一编号：{shown}。" if same_numbered else f"两表工序编号不同，按工艺内容逐一对应：{shown}。"
     pending = [*pfd_gaps, *pfmea_gaps]
     if unsure:
         pending.append(f"原文尚不能确认同一核心工艺及对应失效分析：{'；'.join(unsure[:5])}")
@@ -563,10 +620,25 @@ def cover_by_number_and_name(read: Rows) -> Verdict:
     synonyms = f"其中按核心工艺语义归并：{'；'.join(merged)}。" if merged else ""
     return require(
         all_of((not missing, None if pending else True)),
-        passed=f"PFD全部{covered}道主工序均在PFMEA中有相同工序号且核心工艺相同的失效分析。{synonyms}{reminder}",
-        failed=f"PFD主工序在PFMEA中没有对应工序号的失效分析：{'、'.join(missing[:6])}{f'等{len(missing)}道' if len(missing) > 6 else ''}。{reminder}",
+        passed=f"PFD全部{covered}道主工序均在PFMEA中有核心工艺相同的失效分析。{synonyms}{reminder}",
+        failed=f"PFD主工序在PFMEA中没有对应的失效分析：{'；'.join(missing[:6])}{f'等{len(missing)}道' if len(missing) > 6 else ''}。{reminder}",
         unknown="；".join(pending) + f"。已确认{covered}道主工序。{witnesses}{reminder}",
     )
+
+
+def temporary_storage(description: str) -> bool:
+    """Only a hold between operations, written as such; finished-goods storage stays a main operation."""
+    return bool(re.search(r"暂存|临时(?:存放|存储|放置)|temporary\s*storage", description, re.I)) and not re.search(r"成品|finished", description, re.I)
+
+
+def same_named_operation(description: str, item: Item) -> str | None:
+    """The same process under another number: the same name (or a confirmed alias) and a substantive failure mode."""
+    function, mode = item.values.get("功能", ""), item.values.get("失效模式", "")
+    if not substantive(mode):
+        return None
+    if operation_labels(description) & operation_labels(function) or confirmed_same_operation(description, function):
+        return f"“{' '.join(function.split())}”，失效模式“{mode}”"
+    return None
 
 
 def match_same_operation(read: Rows, description: str, characteristic: str, item: Item) -> str | None:
@@ -606,13 +678,15 @@ def match_written_operation(description: str, characteristic: str, fields: Mappi
     return None
 
 
-def compare_columns(read: Rows, rows: list[tuple[str, str, str, str, Any]], items: list[Item], *, strict_keys: bool, legends=None) -> tuple[list[str], list[str], list[str]]:
+def compare_columns(read: Rows, rows: list[tuple[Any, ...]], items: list[Item], *, strict_keys: bool, legends=None) -> tuple[list[str], list[str], list[str]]:
     """(failures, notes, pending) of comparing marked counterpart characteristics with the PFMEA rows."""
     table = read.pfmea_characteristics(items)
     notes: list[str] = []
     failures: list[str] = []
     pending: list[str] = []
-    for where, name, value, mark, cells in rows:
+    descriptors: dict[str, tuple[int | None, int | None]] = {}
+    rest: list[str]
+    for where, name, value, mark, cells, *rest in rows:
         # A change-history line under the list ("图纸更新 2024/8/27") is not a characteristic.
         if mark is not None and (re.fullmatch(r"\d{2,4}[/.\-]\d{1,2}[/.\-]\d{1,2}", _norm(mark)) or re.search(r"改版理由|revision|版本号|日期|date", _norm(name) + _norm(mark))):
             continue
@@ -637,6 +711,11 @@ def compare_columns(read: Rows, rows: list[tuple[str, str, str, str, Any]], item
             continue
         if mark is None:
             continue
+        # One counterpart row paired with several PFMEA rows: map them one to one by the operation first.
+        operation = rest[0] if rest else ""
+        if operation and len(paired) > 1:
+            same_step = [item for item in paired if same_operation(operation, analysed_operation(read, item, descriptors))]
+            paired = same_step or paired
         compare_values(read, where, f"{name} {value}", mark, paired, failures, notes, pending, (legends or {}).get(id(cells[0].ws), {}) if cells else {})
     return failures, notes, pending
 
@@ -695,25 +774,36 @@ def compare_values(read: Rows, where: str, feature: str, mark: str, paired: list
     failures.append(f"{where}特性“{feature}”标识为“{mark}”，PFMEA配对行{shown}，标识不一致")
 
 
+def same_operation(written: str, analysed: str) -> bool:
+    return bool(operation_labels(written) & operation_labels(analysed)) or confirmed_same_operation(written, analysed)
+
+
+def analysed_operation(read: Rows, item: Item, descriptors: dict[str, tuple[int | None, int | None]]) -> str:
+    """The operation a PFMEA row analyses: its own operation-name cell, else the function written where its step starts."""
+    sheet = item.sheet
+    if sheet.title not in descriptors:
+        column = read.section(sheet, "PFMEA失效区").columns(optional=("分析工序",)).get("分析工序")
+        descriptors[sheet.title] = (column.header_col if column else None, read.step_column(sheet))
+    col, step = descriptors[sheet.title]
+    if col is not None:
+        actual = read.raw(sheet, item.row, col)
+    elif step is not None:
+        start = next((i for i in range(item.row, 0, -1) if read.raw(sheet, i, step) not in (None, "")), None)
+        actual = read.raw(sheet, start, item.columns["功能"]) if start and "功能" in item.columns else ""
+    else:
+        actual = ""
+    return "" if actual is None else str(actual)
+
+
 def compare_row_keys(read: Rows, items, name, spec, mark, operation, local):
     """Match a qualitative process characteristic only on all four named keys."""
     wanted, spec_key = characteristic_name(name), tolerance(spec)
     if not wanted or not spec_key or wanted == spec_key or not operation:
         return None
-    descriptors, matches = {}, []
+    descriptors: dict[str, tuple[int | None, int | None]] = {}
+    matches = []
     for item in items:
-        sheet = item.sheet
-        if sheet.title not in descriptors:
-            column = read.section(sheet, "PFMEA失效区").columns(optional=("分析工序",)).get("分析工序")
-            descriptors[sheet.title] = (column.header_col if column else None, read.step_column(sheet))
-        col, step = descriptors[sheet.title]
-        if col is not None:
-            actual = read.raw(sheet, item.row, col)
-        elif step is not None:
-            start = next((i for i in range(item.row, 0, -1) if read.raw(sheet, i, step) not in (None, "")), None)
-            actual = read.raw(sheet, start, item.columns["功能"]) if start and "功能" in item.columns else ""
-        else:
-            actual = ""
+        actual = analysed_operation(read, item, descriptors)
         fields = [item.values.get(field, "") for field in ("功能", "要求", "失效模式", "失效起因")]
         if not actual or not substantive(item.values.get("失效模式", "")) or not operation_labels(operation) & operation_labels(str(actual)):
             continue

@@ -99,13 +99,19 @@ _SUBMISSION_DATA = re.compile(
 )
 
 
-def field_requirements(failed: list[str], unknown: list[str], passed: str) -> Verdict:
+def field_requirements(failed: list[str], unknown: list[str], passed: str, notes: list[str] | None = None) -> Verdict:
+    """`notes` are reminders that do not decide the clause; they are added to whatever the conclusion is."""
+    extra = "".join(f"{note.rstrip('。')}。" for note in notes or ())
     return require(
         False if failed else None if unknown else True,
-        passed=passed,
-        failed=_SUBJECT + "；".join(failed) + "。",
-        unknown=f"未能从{_SUBJECT}原件辨识{'、'.join(unknown)}，需人工复核。",
+        passed=passed + extra,
+        failed=_SUBJECT + "；".join(failed) + "。" + extra,
+        unknown=f"未能从{_SUBJECT}原件辨识{'、'.join(unknown)}，需人工复核。" + extra,
     )
+
+
+# PSW:1: a field holding only one of these words has a value, with a reminder naming the field.
+_PENDING = re.compile(r"待定|tbd|x{2,}|待补|后续提供")
 
 
 @clause("PSW:1", title="PSW基础字段两个日期法规唯一勾选净重与说明栏", formats=FORMATS, read=read_form)
@@ -145,6 +151,7 @@ def clause_1(source: WarrantFacts) -> Verdict:
 
     fields = FormFields(source.transcription(), source.note)
     failed, unknown = fields.failed, fields.unknown
+    pending: list[str] = []
     options = (fields.raw.get(REASON[0]) or {}).get("options") or []
     exempt = any(option.get("checked") is True and any(word in compact(option.get("label")) for word in ("首次提交", "initialsubmission")) for option in options)
     for name, label in IDENTITY.items():
@@ -153,8 +160,8 @@ def clause_1(source: WarrantFacts) -> Verdict:
             fields.require(name, label, filled, blank=HOLLOW)
             continue
         field = fields.require(name, label, filled, blank=HOLLOW, empty=_NO_VALUE)
-        if name == "engineering_change_level" and compact(field) in {compact("待定"), "tbd"}:
-            unknown.append("工程更改级别只写待定，是否构成有效值尚待澄清")
+        if field is not None and _PENDING.fullmatch(unicodedata.normalize("NFKC", field).strip().casefold()):
+            pending.append(f"提醒：“{label}”填写的是“{field.strip()}”，请补上确定的内容")
     fields.require(*SAFETY, selected, exactly_one=True)
     weight = fields.require(*WEIGHT, filled, blank=HOLLOW)
     if weight is not None:
@@ -192,7 +199,7 @@ def clause_1(source: WarrantFacts) -> Verdict:
         if explanation is not None:
             inspect_reference(explanation)
     exemption = "；首次提交，其他工程更改按豁免处理" if exempt else ""
-    return field_requirements(failed, unknown, f"零件身份、工程更改级别及两个日期、零件净重、说明栏均已填写，安全及政府条例恰好勾选一项{exemption}。")
+    return field_requirements(failed, unknown, f"零件身份、工程更改级别及两个日期、零件净重、说明栏均已填写，安全及政府条例恰好勾选一项{exemption}。", pending)
 
 
 @clause("PSW:2", title="供方和买方资料材料申报及IMDS", formats=FORMATS, read=read_form)
@@ -220,6 +227,8 @@ def clause_3(source: WarrantFacts) -> Verdict:
         source.note(name, "未见供方代表签字栏")
         return ng("零件提交保证书中缺少供方代表签字字段。", None)
     contact, invalid, errors = [], [], []
+    # Contact details are reported, but the conclusion rests on the signature field, the handwriting and the seal.
+    decided_failed, decided_unknown = len(failed), len(unknown)
     for field, words in CONTACT.items():
         value = fields.require(field, words, filled, blank=HOLLOW)
         if value is None:
@@ -238,10 +247,14 @@ def clause_3(source: WarrantFacts) -> Verdict:
         elif field == "signed_date" and not SIGNED_DATE.search(text):
             invalid.append(f"签署日期“{value}”不是日期")
         contact.append(f"{words.split('（')[0]}{value}")
-    missing = [failure for failure in failed if failure.startswith("缺少") or failure.endswith("为空")]
-    if missing or invalid:
-        failed[:] = [failure for failure in failed if failure not in missing]
-        failed.insert(0, "联系信息不完整：" + "、".join([*missing, *invalid]))
+    incomplete = [*failed[decided_failed:], *invalid]
+    unclear = unknown[decided_unknown:]
+    del failed[decided_failed:], unknown[decided_unknown:]
+    notes = []
+    if incomplete:
+        notes.append("另：签署区联系信息不完整：" + "、".join(incomplete) + "，请补全（不影响本条结论）")
+    if unclear:
+        notes.append("另：签署区联系信息未能辨识：" + "、".join(unclear) + "，请人工核对（不影响本条结论）")
     if fields.require(name, label, presence):
         try:
             signature = source.signature()
@@ -270,12 +283,14 @@ def clause_3(source: WarrantFacts) -> Verdict:
         failed.append("原件上未找到印章")
     elif seen is None:
         unknown.append("原件上是否有印章")
+    extra = "".join(f"{note}。" for note in notes)
     if errors:
         defect = "；已证实：" + "；".join(failed) if failed else ""
-        return Verdict("ERR", "；".join(dict.fromkeys(message.rstrip("。") for message in errors)) + defect + "。", None)
+        return Verdict("ERR", "；".join(dict.fromkeys(message.rstrip("。") for message in errors)) + defect + "。" + extra, None)
     if failed and unknown:
-        return ng("零件提交保证书" + "；".join(failed) + "。另未核实：" + "、".join(unknown) + "。", None)
-    return field_requirements(failed, unknown, f"零件提交保证书有供方代表手写签字和印章，签署区{'、'.join(contact)}。")
+        return ng("零件提交保证书" + "；".join(failed) + "。另未核实：" + "、".join(unknown) + "。" + extra, None)
+    written = f"，签署区{'、'.join(contact)}" if contact else ""
+    return field_requirements(failed, unknown, f"零件提交保证书有供方代表手写签字和印章{written}。", notes)
 
 
 @clause("PSW:4", title="提交原因选择与其它说明", formats=FORMATS, read=read_form)

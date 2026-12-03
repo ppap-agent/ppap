@@ -166,7 +166,7 @@ def _read(remarks: str) -> list[RemarkFact]:
     try:
         if not getattr(get_runtime(), "allow_model_tools", False):
             raise unable("本次执行未启用文本模型，封面备注尚未核实。")
-        answer = run_json("cea_remark_facts", prompt=remarks, instructions=_INSTRUCTIONS, schema=RemarkReading.model_json_schema(), max_tokens=3000, timeout=30)
+        answer = run_json("cea_remark_facts", prompt=remarks, instructions=_INSTRUCTIONS, schema=RemarkReading.model_json_schema(), max_tokens=3000, timeout=180)
         reading = RemarkReading.model_validate(answer.output)
     except ModelUnavailable as exc:
         if exc.code in ModelUnavailable.UNGRANTED:

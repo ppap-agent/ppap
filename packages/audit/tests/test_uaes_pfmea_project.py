@@ -69,7 +69,7 @@ def test_risk_calculation_and_same_row_action_obligations(tmp_path, rating, effe
 
 @pytest.mark.parametrize(
     ("counterpart_step", "operation", "expected"),
-    [("57.1", "压接", "PASS"), ("57", "清洗", "UNABLE"), ("570", "压接", "NG")],
+    [("57.1", "压接", "PASS"), ("57", "清洗", "UNABLE"), ("570", "压接", "PASS")],
 )
 def test_operation_number_alone_is_not_the_process_witness(tmp_path, counterpart_step, operation, expected):
     from audit.checkers.uaes.U07.checker import cover_by_number_and_name

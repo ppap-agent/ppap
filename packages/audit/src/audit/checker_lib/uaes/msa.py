@@ -195,6 +195,8 @@ class Report:
     title: str = ""
     conclusions: list[str] = field(default_factory=list)
     grr: Decimal | None = None
+    # Every %GRR the report lists (relative to total variation and to tolerance); `grr` is the highest of them.
+    grrs: list[Decimal] = field(default_factory=list)
     ndc: Decimal | None = None
     kappas: list[Decimal] = field(default_factory=list)
     overall: list[Decimal] = field(default_factory=list)
@@ -220,6 +222,12 @@ class Report:
 
     def named(self, gauge: str) -> bool:
         return any(_same_gauge(gauge, name) for name in self.names)
+
+    def add_grr(self, value: Decimal | None) -> None:
+        """MSA:2: a report listing %GRR against total variation and against tolerance has both compared with 10% and 30%."""
+        if value is not None and value not in self.grrs:
+            self.grrs.append(value)
+            self.grr = max(self.grrs)
 
 
 @dataclass(frozen=True)
@@ -919,10 +927,10 @@ class MsaFacts(TableRead):
                         else:
                             if "%" in ws.cell(row, column + 1).number_format and not value.endswith("%"):
                                 number *= 100
-                            report.grr = number
+                            report.add_grr(number)
                         report.result_cells += ((ws, row, column + 1),)
-                elif re.match(r"^%(grr|r&r)=", word) and report.grr is None:
-                    report.grr = self.formula_value(grid, row, column, ws=ws)
+                elif re.match(r"^%(grr|r&r)=", word):
+                    report.add_grr(self.formula_value(grid, row, column, ws=ws))
                 elif re.match(r"^ndc=", word) and report.ndc is None:
                     report.ndc = self.formula_value(grid, row, column)
             elif kind in ("Kappa", "Attr"):
@@ -1033,7 +1041,7 @@ class MsaFacts(TableRead):
                     elif role == "ndc" and re.fullmatch(r"\d+(?:\.\d+)?", _c(value)):
                         report.ndc = Decimal(_c(value))
                     elif role in {"%grr", "%r&r"} and re.fullmatch(r"\d+(?:\.\d+)?%", _c(value)):
-                        report.grr = Decimal(_c(value).rstrip("%"))
+                        report.add_grr(Decimal(_c(value).rstrip("%")))
                     else:
                         continue
                     if value:
@@ -1089,6 +1097,23 @@ read_msa = read_tables(MsaFacts, MEASUREMENT_LAYOUT, resources.PDF_SPECS, MEASUR
 read_msa_or_pages = read_tables(MsaFacts, MEASUREMENT_LAYOUT, resources.PDF_SPECS, MEASUREMENT_SHEETS, pdf="tables_or_pages")
 
 
+# Geometric tolerances, as written in characteristic names and specifications.
+_GEOMETRIC = ("⊥", "◎", "○", "⌒", "∥", "//", "⌭", "位置度", "垂直度", "同轴度", "平行度", "轮廓度", "圆度", "圆柱度", "平面度", "直线度", "跳动", "对称度", "倾斜度")
+
+
+def _other_feature(name: str, requirement: str, studied: tuple[str, ...]) -> bool:
+    """The report's single study is plainly another characteristic: a size where a geometric tolerance is required
+    (and none of the tolerance's numbers is the studied value), or a size of another nominal. A leading count
+    ("2X", "4X") only says how many places carry the characteristic."""
+    if len(studied) != 1 or (study := _dimension(_c(studied[0]))) is None:
+        return False
+    wanted = re.sub(r"^\d+[x×]", "", _c(requirement))
+    if any(term in _c(name) or term in wanted for term in _GEOMETRIC):
+        return all(Decimal(number) != study[1] for number in re.findall(r"\d+(?:\.\d+)?", wanted))
+    target = _dimension(wanted)
+    return target is not None and target[0] == study[0] and target[1] != study[1]
+
+
 def characteristic_match(name: str, requirement: str, report: Report, *, unique_name: bool, unique_requirement: bool, linear_default: bool = False) -> bool | None:
     """Compare an explicitly labelled study parameter, not numbers anywhere on the sheet.
     Different nominal dimensions or different Rz limits exclude coverage. Equal numbers
@@ -1096,6 +1121,8 @@ def characteristic_match(name: str, requirement: str, report: Report, *, unique_
     written = {_c(v) for v in report.studied if _c(v) and _c(v) not in _PLACEHOLDERS}
     if not written:
         return None
+    if _other_feature(name, requirement, report.studied):
+        return False
 
     if re.match(r"^[φΦ⌀Øø+−.\d-]", _text(requirement)) and len(report.studied) == 1 and re.match(r"^[φΦ⌀Øø+−.\d-]", _text(report.studied[0])):
         result = match_bounds(requirement, report.studied[0], report, linear_default=linear_default)
@@ -1129,11 +1156,12 @@ def plan_feature_match(feature: str, report: Report) -> bool | None:
         return None
     # A named characteristic can be matched literally. An isolated number,
     # range or nominal/tolerance must establish the full physical interval.
+    # MSA:2: a studied parameter or tolerance without a unit is compared in millimetres when it is a linear dimension.
     if re.match(r"^[φΦ⌀Øø+−.\d-]", _text(feature)):
-        return match_bounds(feature, written, report)
+        return match_bounds(feature, written, report, linear_default=True)
     if _c(written) == expected:
         return True
-    return characteristic_match(feature, feature, report, unique_name=True, unique_requirement=True)
+    return characteristic_match(feature, feature, report, unique_name=True, unique_requirement=True, linear_default=True)
 
 
 def match_bounds(feature, written, report, *, linear_default=False):

@@ -29,7 +29,7 @@ from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
-from audit.clauses import Finish, Verdict
+from audit.clauses import Finish, UnreadableOriginal, Verdict
 from audit.contracts import GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
@@ -216,8 +216,8 @@ def _tolerance(text):
 
 
 def _marks(text):
-    """Class marks as a set: "3,5", "3 5" and "3，5" are the same marks."""
-    return frozenset(part for part in re.split(r"[,，、/\s;；]+", unicodedata.normalize("NFKC", str(text or "")).strip().casefold()) if part)
+    """A class mark as written (U08:8 修订 6: written differently is inconsistent); only layout whitespace is folded."""
+    return " ".join(str(text or "").split())
 
 
 DIMENSION_PROMPT = (
@@ -604,6 +604,7 @@ _DRAWING_FIELDS = {
     "issue": ("图纸日期", "发布日期", "更改日期", "修订日期", "Drawing Date", "Issue Date", "Revision Date"),
     "drawn": ("制图日期", "绘图日期", "设计日期", "Date Drawn", "Drawn Date"),
     "review": ("审核日期", "审查日期", "校核日期", "Review Date", "Checked Date", "Check Date"),
+    "approved": ("批准日期", "Approved Date", "Approval Date"),
 }
 
 
@@ -625,7 +626,7 @@ _TITLE_SCHEMA = {
 _TITLE_PROMPT = (
     "只转写这份原件的标题栏字段，不判断，不从图形中的数字或其他字段推断。"
     "title=原件类型或标题原文；part=物料编号或零件号；drawing_number=图号；name=零件名称或名称/Designation；"
-    "project=项目名或项目号；version=图纸版本；issue=当前图纸发行或修订日期；drawn=制图日期；review=审核或校核日期。"
+    "project=项目名或项目号；version=图纸版本；issue=当前图纸发行或修订日期；drawn=制图日期；review=审核或校核日期；approved=批准日期。"
     "所有值只取同一图纸当前版本；不抄历史版本，不抄首次用于、相邻图号或通用页脚。不明确或不存在的字段填null。"
 )
 
@@ -1190,8 +1191,10 @@ class PlanFacts(TableRead):
                 return value
         return ""
 
-    def sources_by_identity(self, kinds, *, required, tables):
-        """Select same-part files. Which kinds are required and which table limits the comparison are caller data."""
+    def sources_by_identity(self, kinds, *, required, tables, table_required=False):
+        """Select same-part files. Which kinds are required and which table limits the comparison are caller data.
+
+        With `table_required`, a required file without its table is missing like the file itself."""
         ctx = self.scope
         absent, notes = [], []
         for kind, (label, _) in kinds.items():
@@ -1236,6 +1239,8 @@ class PlanFacts(TableRead):
                     if not Table(ctx).find_sheets(heading, on_missing=Decision.IGNORE):
                         if gap := self.facts.coverage_gap(item):
                             unknown.append(gap)
+                        elif table_required and kind in required:
+                            missing.append(f"同批次{label}中没有{heading}表")
                         else:
                             notes.append(f"同批次{label}中没有{heading}表，{heading}部分不在本条比对范围")
                         continue
@@ -1393,6 +1398,23 @@ class PlanFacts(TableRead):
             visual=visual,
         )
 
+    def _drawing_parts(self, ctx, item) -> set[str] | None:
+        """The material numbers a drawing's title block writes, or None when they cannot be read."""
+        cache = self.__dict__.setdefault("_drawing_part_cache", {})
+        key = str(item.file_url)
+        if key not in cache:
+            suffix = Path(key).suffix.lower()
+            try:
+                if suffix == ".pdf":
+                    cache[key] = set(self._drawing_pdf(item)["part"]) or None
+                elif suffix in {".xlsx", ".xlsm", ".xls"}:
+                    cache[key] = set(self._drawing_spreadsheet(ctx, item)["part"]) or None
+                else:
+                    cache[key] = None
+            except (GuardStop, UnreadableOriginal, OSError, RuntimeError):
+                cache[key] = None
+        return cache[key]
+
     def drawing_inventory(self, ctx, *, columns):
         """One same-project/part independent drawing with an explicitly complete native inventory."""
         candidates = candidate_files(self.batch, self.target.audit_id, ("图纸", "drawing"), customer="UAES")
@@ -1404,6 +1426,20 @@ class PlanFacts(TableRead):
             {v for sheet, end in workbook_headers for v, _ in self._fields(sheet, aliases, stop=end) if _fold(v) not in _PLACEHOLDERS}
             for aliases in (dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"], resources.PROJECT_LABELS)
         ]
+        if len(ids[0]) == 1:
+            # Part numbers compare as written, only layout spaces removed: a drawing of another number is another part's.
+            mine = next(iter(ids[0]))
+            others: list[tuple[str, list[str]]] = []
+            for item in candidates.items:
+                written = self._drawing_parts(ctx, item)
+                if not written or "".join(mine.split()) in {"".join(value.split()) for value in written}:
+                    others = []
+                    break
+                others.append((original_name(item), sorted(written)))
+            if others:
+                self.need("图纸", part=mine, found=others[0][1][0])
+                listed = "、".join(f"“{title}”（物料编号{'、'.join(parts)}）" for title, parts in others)
+                return False, f"同批次没有物料编号“{mine}”的图纸独立文件：同批图纸{listed}与控制计划物料编号不同，请提交本零件的图纸。", []
         if any(len(values) != 1 for values in ids):
             raise unable("控制计划物料编号或项目未能唯一确定，不能核对图纸特性。")
         part, project = (next(iter(values)) for values in ids)

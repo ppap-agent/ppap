@@ -6,7 +6,7 @@ from datetime import date
 from audit.checker_lib.uaes.resources.sample_history import CHANGE, DELIVERY, DIMENSIONS, FIELDS
 from audit.checker_lib.uaes.sample_history import read_history
 from audit.checker_lib.uaes.tables import PLACEHOLDERS
-from audit.clauses import Verdict, clause, ng, ok, unable
+from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.contracts import GroupContextInput
 from audit.tools.compare import compact
 from audit.tools.records import missing_fields
@@ -56,6 +56,13 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdic
             if not history.sheets:
                 return history.conclude(unable, "PDF原件未能转换出表格，检查程序未能读取样品阶段履历的表头，需人工复核。")
             return history.conclude(ng, "样品阶段履历中没有可识别的履历表头，缺批次、数量、送样日期、交付目的、工程设变状态五类维度列。")
+        if carrier == CHANGE and all(not {"批次", "数量"} & header.columns.keys() for header in headers):
+            # Only a change list without batch and quantity columns does not carry the history: as if not submitted.
+            where = "；".join(header.description(carrier) for header in headers)
+            return history.conclude(
+                na,
+                f"本文件没有“样品提交履历表”，只有{where}，其中没有批次列和数量列，没有承载样品送样履历，按未提交样品提交履历表记不适用（不记作通过）。",
+            )
 
         def assess(header):
             where = header.description(carrier)
@@ -63,7 +70,7 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdic
             missing = missing_fields(header.columns, {name: (name,) for name in DIMENSIONS})
             if missing:
                 return ng(f"{where}缺{'、'.join(missing)}维度列（按条款映射到的：{pairs or '无'}）。", None)
-            records = history.records(header, date_field="送样日期", count_field="数量", text_field="交付目的", placeholders=PLACEHOLDERS, today=date.today())
+            records = history.records(header, date_field="送样日期", count_field="数量", text_field="交付目的", batch_field="批次", placeholders=PLACEHOLDERS, today=date.today())
             if not records.count and records.unclear_boundary is None:
                 return ng(f"{where}下没有有效行。", None)
             problems = []
@@ -95,13 +102,18 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdic
                 failed="履历范围不完整",
                 unknown=f"{carrier}“{header.sheet.title}”第{records.unclear_boundary}行不能确认是履历记录还是签署区起点，不能确认全部有效行已核完，需人工复核。",
             )
+            reminder = ""
+            own = history.own_date(header)
+            if own is not None and records.latest is not None and records.latest[0] > own[0]:
+                reminder = f"提醒：送样日期（{history.named(records.latest[1])}）晚于这份文件自身的日期（{history.named(own[1])}），请核对日期是否填写正确。"
             # Preserve the actual source scope and legacy wording for an all-good result.
-            return rule_all(
+            verdict = rule_all(
                 complete,
                 dates,
                 boundary,
-                passed=f"{where}五类维度列齐全（{pairs}），{records.count}个有效行均已填写，送样日期按升序重排后无倒退、无晚于审核基准日的日期。",
+                passed=f"{where}五类维度列齐全（{pairs}），{records.count}个有效行均已填写，送样日期按升序重排后无倒退、无晚于审核基准日（审核当天）的日期。",
             )
+            return replace(verdict, reason=verdict.reason.rstrip("。") + "。" + reminder) if reminder else verdict
 
         combined = rule_all(*(assess(header) for header in headers))
         return history.conclude(lambda reason, evidence: replace(combined, reason=reason, evidence=evidence), combined.reason)

@@ -77,7 +77,8 @@ def clause_1(report: ApprovalReport) -> Verdict:
     elif re.search(r"\d{1,4}\s*[-/.年月]\s*\d{1,2}", remarks):
         open_points.append(f"封面备注“{remarks}”中写有日期，但未能读出整改承诺的最晚期限（…前完成／截止…；预计整改时间不算），需人工复核")
     else:
-        failures.append("封面没有整改承诺的最晚期限")
+        stated_route = "备注写偏差认可或条件认可，" if "conditional_approval" in approvals else ""
+        failures.append(f"{stated_route}封面没有任何整改承诺期限，缺期限即不满足此项，请在封面写明整改承诺的完成期限")
 
     def conclude(*, supply: SupplyNeed | None = None) -> Verdict:
         if failures:

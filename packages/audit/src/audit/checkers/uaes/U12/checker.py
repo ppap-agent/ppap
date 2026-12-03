@@ -13,6 +13,7 @@ from audit.checker_lib.uaes.special_characteristics import (
     HEADER_FIELDS,
     LEVEL,
     NAMES,
+    NO_PART_COLUMN,
     ORDINARY,
     PGQP1_LAYOUTS,
     FeatureList,
@@ -142,7 +143,8 @@ def required_record_fields(form: FeatureList) -> Verdict:
         columns = required_section(sheet, "特殊特性区").columns(optional=("特性编号", *NAMES, "特性值", "特性类别"))
         missing = missing_fields(columns, {"编号/序号": ("特性编号",), "特性名称": NAMES, "特性及公差": ("特性值",), "特性类型/类别": ("特性类别",)})
         if missing:
-            return ng(f"按本件号{part}过滤。特殊特性清单“{sheet.title}”缺少{'、'.join(missing)}列；按列结构判定，参与逐行必填判定0行（不表示表体无记录）。", None)
+            reminder = "；" + NO_PART_COLUMN.strip("（）") if NO_PART_COLUMN in scope else ""
+            return ng(f"按本件号{part}过滤。特殊特性清单“{sheet.title}”缺少{'、'.join(missing)}列；按列结构判定，参与逐行必填判定0行（不表示表体无记录）{reminder}。", None)
     if not rows:
         return ng(f"{scope}：清单中没有本件号的特性行，应填内容缺失。", None)
     problems, ordinary, unresolved, exempt = [], [], [], []
@@ -199,12 +201,27 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
         return na("同批次未提交图纸与PGQP1，无跨表比对对象，本条不适用；未按全表统计，缺件只在包级计一次。", None)
     if form.own_part(ctx)[0] is None:
         listed, peers, labels, unread = form.identity_sets(ctx)
+        # A list mixing several part numbers whose own part the submitted originals cannot settle is a comparison
+        # source mismatch, and the clause fails (revision 6), whatever the references state.
+        if len(listed | form.header_parts(ctx)) > 1 and (plans or peers or unread):
+            if stated := form.batch_parts():
+                labels.append(f"同批其他提交文件写明的零件号{'、'.join(sorted(stated))}")
+            if unread:
+                labels.append("另有比对文件的件号未能读出")
+            return ng(
+                f"比对源错配：特殊特性清单为多件号混装（各行件号{'、'.join(sorted(listed)) or '未读'}），"
+                + ("；".join(labels) or "同批其他文件没有写明本件号")
+                + "。所交资料不能确定本件号，不逐格比对。请统一本批各文件写的零件号，使本件号能够确定，并提交零件号一致的PGQP1和图纸。",
+                None,
+            )
         # Whichever listed number is this part, a resolved reference of another number, or two resolved references
         # of different numbers, prove the mismatch; with every reference resolved, one number outside the list does too.
         if peers and (len(peers) > 1 or not peers <= listed) and (not unread or len(peers) > 1 or not peers & listed):
             if stated := form.batch_parts():
                 labels.append(f"同批其他提交文件写明的零件号{'、'.join(sorted(stated))}")
-            return ng(f"比对源错配：特殊特性清单为多件号混装（各行件号{'、'.join(sorted(listed)) or '未读'}），{'；'.join(labels)}。各文件所写件号不能确定同一本件号，不逐格比对异号源。", None)
+            return ng(
+                f"比对源错配：特殊特性清单各行件号{'、'.join(sorted(listed)) or '未读'}，{'；'.join(labels)}。各文件所写件号不能确定同一本件号，不逐格比对异号源。请提交零件号一致的PGQP1和图纸。", None
+            )
     part, rows, scope = form.scoped(ctx)
     failures: list[Any]
     pending, notes, failures, sources = [], [], [], []
@@ -258,11 +275,12 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
     if not plans and not possible_draw:
         return na(f"{scope}。同批次未提交图纸与PGQP1，本条不适用，不记作通过，缺件只在包级计一次。", None)
     if mismatched:
-        pending.append(f"比对源错配：{'；'.join(mismatched)}，与本件号{part}不同，不逐格比较异号源；错号来源对整条结论的影响待澄清")
+        # A comparison source of another number is a source mismatch: the clause fails (revision 6).
+        failures.append(f"比对源错配：{'；'.join(mismatched)}，与本件号{part}不同，未逐格比较；请提交零件号一致的PGQP1和图纸")
     if not plans:
         notes.append("同批次未提交PGQP1，以已确认同号的图纸为唯一基准")
     if plans and not possible_draw:
-        pending.append("提交PGQP1但未提交图纸；这一组合的整条结论待澄清")
+        notes.append("同批次未提交图纸，以PGQP1为唯一基准")
     list_gap = form.unreadable()
     if not list_gap and not rows:
         sheets = Table(ctx).find_sheets("特殊特性清单", on_missing=Decision.IGNORE)
@@ -272,11 +290,13 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
         pending.append(list_gap)
     items, cells = row_observations(rows)
     active = {i for i, f in enumerate(items) if normalized(f.mark) not in ORDINARY}
+    # A process characteristic row the list marks itself, which neither the drawing nor PGQP1 has, takes no part in
+    # the coverage comparison (revision 6); only a row named in the list's process column is known to be one.
+    process_rows = {i for i, (_title, row, columns) in enumerate(rows) if filled(row, NAMES[1], columns) and not filled(row, NAMES[0], columns)}
     # If extraction was incomplete, no absence claim in the reverse direction. A positive independent
     # mismatch or a completely reviewed, unpairable source item is still reportable.
     covered = set()
-    by_kind: dict[Any, Any] = {}
-    for kind, data in sources:
+    for _kind, data in sources:
         this_source = set()
         for j, feature in enumerate(data):
             matches = matching_indices(feature, items, key=pair_keys, tie_break=position_key)
@@ -301,23 +321,19 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
             elif normalized(feature.mark) != normalized(f.mark):
                 notes.append(f"{feature.where}与{f.where}符号写法“{feature.mark}”/“{f.mark}”同级")
         covered.update(this_source)
-        by_kind.setdefault(kind, set()).update(this_source)
-    for i in sorted(active - covered):
+    # A list item needs a counterpart in the drawing or PGQP1, not in both: an item the drawing and the list have but
+    # PGQP1 lacks (or the reverse) is compared only between the originals that have it (revision 6).
+    for i in sorted(active - covered - process_rows):
         message = f"清单{described(items[i])}：同号对端未找到两键配对"
         if not sources or pending:
             pending.append(message + "，对端尚未核全，未认定原件缺项")
         else:
             failures.append(message + "，按缺项不通过")
-    if same_drawings and same_plans and any(len(values & active) < len(covered & active) for values in by_kind.values()):
-        pending.append("同号图纸与PGQP1均已提交，清单有项目仅在一方对上；此组合的整条结论待澄清")
+    if skipped := sorted(active & process_rows - covered):
+        notes.insert(0, f"清单自标特殊特性的过程特性行{'、'.join(items[i].where for i in skipped[:3])}在图纸和PGQP1中都没有，不参加覆盖比较")
     summary = f"{scope}。按完整公差＋独立特性名双向配对，多解再核区域/工序位置；同号图纸{same_drawings}份、PGQP1 {same_plans}份。"
-    if mismatched:
-        summary += "比对源错配：" + "；".join(mismatched) + "，不逐格比较。"
     if notes:
         summary += "；".join(notes[:3]) + "。"
-    if failures and same_plans and not possible_draw:
-        pending[:0] = ["仅在PGQP1比对中见到：" + problem for problem in failures[:2]]
-        failures.clear()
     return require(
         False if failures else None if pending else True,
         passed=summary + f"清单{len(active)}项与已读对端双向覆盖，类别符号一致。",

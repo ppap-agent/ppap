@@ -68,6 +68,7 @@ class DeliveryRecords:
     blank: list[Place] = field(default_factory=list)
     placeholder: list[Place] = field(default_factory=list)
     future: list[Place] = field(default_factory=list)
+    latest: tuple[date, Place] | None = None
     invalid_date: tuple[int, str] | None = None
     unclear_boundary: int | None = None
 
@@ -149,7 +150,7 @@ class HistoryTables:
                     headers.append(HistoryHeader(sheet, start or 1, {}, rows.get(start, []), end))
         return headers
 
-    def records(self, header: HistoryHeader, *, date_field: str, count_field: str, text_field: str, placeholders: set[str], today: date) -> DeliveryRecords:
+    def records(self, header: HistoryHeader, *, date_field: str, count_field: str, text_field: str, batch_field: str, placeholders: set[str], today: date) -> DeliveryRecords:
         """Read only delivery records, ending at a signature block or an uncertain boundary."""
         sheet, mapped = header.sheet, header.columns
         records = DeliveryRecords()
@@ -161,6 +162,9 @@ class HistoryTables:
                 break
             entries = [(name, column, sheet.cell(index, column)) for name, columns in mapped.items() for column, _text in columns]
             if not any(cell.has_data() for _name, _column, cell in entries):
+                continue
+            # A row with only its batch number and every other column empty is not a record (SSH:2).
+            if all(name == batch_field for name, _column, cell in entries if cell.has_data()):
                 continue
             records.count += 1
             for name, column, cell in entries:
@@ -179,8 +183,33 @@ class HistoryTables:
                             records.invalid_date = (index, text)
                         continue
                     if day > today:
-                        records.future.append(Place.of(f"第{index}行{name}{day.isoformat()}晚于审核基准日{today.isoformat()}", sheet, index, column))
+                        records.future.append(Place.of(f"第{index}行{name}{day.isoformat()}晚于审核基准日（审核当天）{today.isoformat()}", sheet, index, column))
+                    if records.latest is None or day > records.latest[0]:
+                        records.latest = (day, Place.of(f"第{index}行{name}{day.isoformat()}", sheet, index, column))
         return records
+
+    def own_date(self, header: HistoryHeader) -> tuple[date, Place] | None:
+        """The form's own date: a cell labelled 编制/填表/制表/文件日期, or a bare 日期 above the header row."""
+        sheet = header.sheet
+        found: dict[date, Place] = {}
+        for cell in filled_cells(sheet):
+            if cell.row_index == header.row:
+                continue
+            text = unicodedata.normalize("NFKC", cell_text(cell)).strip()
+            label = re.fullmatch(r"(?P<label>编制日期|填表日期|制表日期|文件日期|日期|date)\s*[:：]?\s*(?P<value>.*)", text, re.I | re.S)
+            if not label or compact(label["label"]) in {"日期", "date"} and cell.row_index > header.row:
+                continue
+            value: Any = label["value"].strip()
+            column = cell.col_index
+            if not value:
+                beside = [other for other in filled_cells(sheet, row_min=cell.row_index, row_max=cell.row_index) if other.col_index > cell.col_index]
+                if not beside:
+                    continue
+                value, column = beside[0].value(), beside[0].col_index
+            day = sample_date(value)
+            if day is not None:
+                found[day] = Place.of(f"第{cell.row_index}行文件日期{day.isoformat()}", sheet, cell.row_index, column)
+        return next(iter(found.items())) if len(found) == 1 else None
 
     def sign_off_row(self, sheet: Sheet, row: int, mapped: dict[str, list[tuple[int, str]]], *, count_field: str, date_field: str, text_field: str) -> bool | None:
         cells = filled_cells(sheet, row_min=row, row_max=row)

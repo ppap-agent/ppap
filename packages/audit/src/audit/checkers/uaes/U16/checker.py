@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
 from audit.checker_lib.uaes.flowchart import controlled_reference, graphical_mark
 from audit.checker_lib.uaes.process_flow import (
@@ -20,6 +21,7 @@ from audit.checker_lib.uaes.process_flow import (
     STAMP_SCHEMA,
     TABLES,
     Chart,
+    DefinitionRegion,
     DrawingRead,
     _text,
 )
@@ -163,7 +165,22 @@ def symbol_consistency(uses: list[tuple[str, str, str]]) -> list[Verdict]:
 
 def compare_page_observations(read: Chart) -> Verdict:
     """Use the independently located legend, then compare individual observed operations in code."""
-    pages = list(read.symbol_pages())
+    native = read.native_symbols()
+    pages = []
+    # The text layer is the original's own characters: where it binds one glyph to a step or a legend line,
+    # it replaces the visual transcription of that glyph.
+    for number, (page, where) in enumerate(read.symbol_pages(), start=1):
+        steps, written = native.get(number, ({}, {}))
+        if page is not None and (steps or written):
+            operations = [
+                op.model_copy(update={"marks": [steps[op.step]], "form": "glyph"}) if op.step in steps and len({mark for mark in op.marks if graphical_mark(mark)}) <= 1 else op
+                for op in page.operations
+            ]
+            legend_read = page.legend_fully_examined or (bool(written) and all(set(op.marks) <= written.keys() for op in operations if op.form == "glyph"))
+            entries = [entry for entry in page.legend if entry.mark not in written]
+            entries += [DefinitionRegion(bbox=[0, 0, 1000, 1000], quote=f"{activity} {mark}", mark=mark, glyph=mark, activity=activity) for mark, activity in written.items()]
+            page = page.model_copy(update={"operations": operations, "legend": entries, "legend_fully_examined": legend_read})
+        pages.append((page, where))
     legend: dict[str, set[tuple[str, str]]] = {}
     controlled = any(controlled_reference(w.quote) for p, _ in pages if p is not None for w in p.standard_references)
     outcomes = []
@@ -199,8 +216,9 @@ def compare_page_observations(read: Chart) -> Verdict:
                     continue
                 name, shape = next(iter(meanings))
                 effective = shape or symbol
-                if (not graphical_mark(effective) or effective not in flow_resources.SYMBOLS) and not controlled:
-                    outcomes.append(unable(f"{loc}未取得自定义编码“{symbol}”对应的标准图形或供应商受控标准声明。", None))
+                # A self-defined graphic, used uniformly with a complete legend, is standardized too; a bare code is not a graphic.
+                if not graphical_mark(effective) and not controlled:
+                    outcomes.append(unable(f"{loc}未取得自定义编码“{symbol}”对应的图形或供应商受控标准声明。", None))
                 names.add(name)
                 category = op.activity_label.strip()
                 uses.append((category if category in op.quote and len(op.marks) == 1 else "", name, effective))
@@ -215,7 +233,14 @@ def compare_page_observations(read: Chart) -> Verdict:
     outcomes.extend(symbol_consistency(uses))
     if not inspected:
         outcomes.append(unable("未定位到已知的检验活动，是否应设检验工序须客户确认。", None))
-    return rule_all(*outcomes) if outcomes else ok("已按原页逐工序比较全部分类符号及其图例，检验活动使用检验符号。（目视取证，请人工复核。）", None)
+    reminder = "" if controlled else STANDARD_REMINDER
+    if not outcomes:
+        return ok(f"已按原页逐工序比较全部分类符号及其图例，检验活动使用检验符号。{reminder}（目视取证，请人工复核。）", None)
+    result = rule_all(*outcomes)
+    return replace(result, reason=result.reason + reminder) if reminder and result.status != "UNABLE" else result
+
+
+STANDARD_REMINDER = "提醒：图中符号为本图自定，请在流程图上注明所依据的制图标准。"
 
 
 def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplete_legend, controlled_standard):
@@ -235,6 +260,16 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
             return ng(f"{where}没有过程分类符号（单元格及图形解析，请人工复核）。", None)
         gaps.append(f"{where}符号列有未读图形")
 
+    # Classification written only in a code column, with no graphic anywhere, is a text list (item 1).
+    if (
+        labelled
+        and all(column in chart.code_columns for op, _ in labelled for column, _ in op.marks)
+        and not any(code_glyphs.get(symbol) for op, _ in labelled for symbol in op.symbols)
+        and not any(op.unread_lane for op, _ in labelled)
+        and not chart.has_pictures()
+    ):
+        read.cite(chart.sheet, labelled[0][0].rows[0], next(iter(chart.code_columns)))
+        return ng("全图只在代码列里写过程分类，没有任何图形符号，属于文字列表，不算标准化图形符号（第1项）。请改用图形符号表示各类活动，并在图例中定义。", None)
     activity = flow_resources
     inspections = {symbol for symbol, name in legend.items() if re.search(activity.INSPECTION_NAME, name, re.I)}
     processing = {symbol for symbol, name in legend.items() if re.search(r"加工|制造|操作|process|manufactur|operation", name, re.I)}
@@ -258,8 +293,9 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
             if heading:
                 read.cite(chart.sheet, chart.header, column)
             uses.extend((heading, legend[symbol].strip(), glyph) for glyph in glyphs)
-            if any(glyph not in flow_resources.SYMBOLS for glyph in glyphs) and not controlled_standard:
-                gaps.append(f"{where}使用自定义符号“{symbol}”，尚未定位供应商受控制图标准说明")
+            # A self-defined graphic, used uniformly with a complete legend, is standardized too; a bare code is not a graphic.
+            if any(not graphical_mark(glyph) for glyph in glyphs) and not controlled_standard:
+                gaps.append(f"{where}使用代码“{symbol}”，图例中没有对应的图形，尚未定位供应商受控制图标准说明")
         is_integrated = bool(_INTEGRATED.search(op.description))
         if not (is_integrated or re.search(activity.INSPECTION_ACTIVITY, op.description, re.I)):
             continue
@@ -282,12 +318,16 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
             {compact(item.step) for item in chart.operations},
             read.station_part(chart.sheet, chart.header),
             read.station_target(chart, op),
-            (("潜在过程失效模式及后果分析", "PFMEA", False), ("控制计划", "控制计划", True)),
+            # Test parameters and control methods in the control plan no longer bear on item 4.
+            (("潜在过程失效模式及后果分析", "PFMEA", False), ("控制计划", "控制计划", False)),
         )
         (links if complete else gaps).append(f"{where}：{notes}")
     return require(
         None if gaps else True,
-        passed="工序符号均有图例定义，各活动列符号一致，检验活动已核对。" + "；".join(links) + "（单元格及图形解析，请人工复核。）",
+        passed="工序符号均有图例定义，各活动列符号一致，检验活动已核对。"
+        + "".join(f"{link}。" for link in links)
+        + ("" if controlled_standard else STANDARD_REMINDER)
+        + "（单元格及图形解析，请人工复核。）",
         failed="已核实活动符号不符合原件图例。",
         unknown="；".join(gaps[:5]) + "；未据此判不通过，请人工复核。" if gaps else "全图未定位检验类活动，是否应设检验工序属工程有效性判断，请客户确认。",
     )
@@ -507,4 +547,6 @@ def match_related_rows(read: Chart, ctx, op, flow_steps, flow_part, flow_object:
                     detail += f"，测试参数/规格“{param[:90] or '未取到'}”，控制方法“{method[:60] or '未取到'}”"
                 facts.append(detail)
     linked = all_of(checks) is True
-    return linked, "；".join(facts) + ("；三表号、名完全对应且控制计划已有测试参数和控制方法" if linked else "；未证实三表完全对应及测试控制，不能套用加工符号例外")
+    tested = any(required for _, _, required in requirements)
+    proof = "三表号、名完全对应且控制计划已有测试参数和控制方法" if tested else "三表工序号与工序名称完全对应"
+    return linked, "；".join(facts) + (f"；{proof}" if linked else f"；未证实{proof}，不能套用加工符号例外")

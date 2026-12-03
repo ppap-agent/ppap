@@ -243,6 +243,51 @@ class Chart(TableRead):
                     continue
                 yield None, f"第{n}页返回的图例或工序位置无效"
 
+    def native_symbols(self) -> dict[int, tuple[dict[str, str], dict[str, str]]]:
+        """Per page, from the PDF text layer only: step -> the one activity glyph beside it, and glyph -> legend activity.
+
+        A step counts only when its number appears once on the page and exactly one glyph line sits on its
+        text band to the right of it. A legend line is "activity glyph" or "glyph activity" on a page that
+        heads its notes as such; a glyph given two activities is dropped. No line is guessed from the image."""
+        import fitz
+
+        glyph, other = f"[{re.escape(flow_resources.SYMBOLS)}]", f"[^{re.escape(flow_resources.SYMBOLS)}]"
+        words = f"{other}*[一-鿿A-Za-z]{other}*?"
+        entry = re.compile(rf"({words})\s*({glyph})|({glyph})\s*({words})")
+        out: dict[int, tuple[dict[str, str], dict[str, str]]] = {}
+        with fitz.open(str(self.doc.path)) as document:
+            for page in document:
+                numbers: list[tuple[str, Any]] = []
+                glyphs: list[tuple[str, Any]] = []
+                legend: dict[str, str] = {}
+                conflicts: set[str] = set()
+                headed = bool(re.search(r"图例|注释|legend|notes", page.get_text(), re.I))
+                for block in page.get_text("dict")["blocks"]:
+                    for line in block.get("lines", ()):
+                        text = " ".join("".join(span["text"] for span in line["spans"]).split())
+                        if re.fullmatch(r"\d+(?:[.\-]\d+)*", text):
+                            numbers.append((text, line["bbox"]))
+                        elif len(text) == 1 and text in flow_resources.SYMBOLS:
+                            glyphs.append((text, line["bbox"]))
+                        elif headed and (match := entry.fullmatch(text)):
+                            activity, mark = (match[1], match[2]) if match[2] else (match[4], match[3])
+                            activity = " ".join(activity.strip(" ：:").split())
+                            if legend.get(mark, activity) != activity:
+                                conflicts.add(mark)
+                            legend[mark] = activity
+                for mark in conflicts:
+                    legend.pop(mark, None)
+                steps = {}
+                written = [text for text, _ in numbers]
+                for text, (x0, top, x1, bottom) in numbers:
+                    if written.count(text) != 1:
+                        continue
+                    beside = [mark for mark, (left, upper, _right, lower) in glyphs if x1 <= left < x1 + 100 and upper < bottom and lower > top]
+                    if len(beside) == 1:
+                        steps[text] = beside[0]
+                out[page.number + 1] = (steps, legend)
+        return out
+
     def chart(self, ctx: RuleContext):
         """The flow chart read from cells; None for a PDF whose pages carry it only as an image."""
         from audit.checker_lib.uaes.flowchart import FlowChart

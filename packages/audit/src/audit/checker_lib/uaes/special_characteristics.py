@@ -38,6 +38,9 @@ from audit.tools.locate import source_title_location
 
 NAMES = ("特性名称", "过程特性名称")
 
+# Said of a list whose header states its one part while the body has no part column.
+NO_PART_COLUMN = "（表体没有件号列，表体全部行按本件号的行判定；提醒：请在表体加件号列）"
+
 
 def characteristic_rows(ctx: RuleContext) -> list[tuple[str, Any, dict]]:
     """(sheet title, row, resolved columns) of every row that numbers, names or values a characteristic."""
@@ -836,7 +839,12 @@ class FeatureList:
         if any(len(row_numbers(row, cols)) != 1 for _title, row, cols in rows if "零件" in cols):
             raise unable(f"按本件号{part}过滤时，有行的件号为空或不能唯一读取，范围尚不完整，交人工复核。")
         kept = [(title, row, columns) for title, row, columns in rows if "零件" not in columns or row_numbers(row, columns) == {part}]
-        return part, kept, f"按本件号{part}过滤（本件号取自{how}），参与判定{len(kept)}行"
+        scope = f"按本件号{part}过滤（本件号取自{how}），参与判定{len(kept)}行"
+        # A list stating its one part in the header, with no part column in the body: every body row is this
+        # part's row, judged as usual, and the supplier is reminded to add the column.
+        if how == "清单表头零件号" and rows and not any("零件" in columns for _title, _row, columns in rows):
+            scope += NO_PART_COLUMN
+        return part, kept, scope
 
     def plan_marks(self, part, wanted):
         """Only evidence of the same part, characteristic and requirement can revoke the ordinary-row exemption."""

@@ -85,7 +85,7 @@ def test_missing_peer_is_na_but_a_technical_error_keeps_verified_mismatch_in_the
     assert result.evidence and any(source.excerpt == "P-999" for source in result.evidence.sources)
 
 
-@pytest.mark.parametrize(("decision", "status"), [(Decision.UNABLE, "NG"), (Decision.ERR, "ERR")])
+@pytest.mark.parametrize(("decision", "status"), [(Decision.UNABLE, "UNABLE"), (Decision.ERR, "ERR")])
 def test_contact_defect_survives_unread_seal_without_hiding_technical_failure(tmp_path, monkeypatch, decision, status):
     doc = warrant(tmp_path / "warrant.pdf")
 
