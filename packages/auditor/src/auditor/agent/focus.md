@@ -8,7 +8,7 @@
 <条款>
 {rule}
 </条款>
-
+{reading}
 要审的文件的概况（就是 `look outline {target}` 的结果）：
 
 ```text

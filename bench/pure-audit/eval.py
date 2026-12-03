@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import re
@@ -62,6 +63,12 @@ def _revision(revision: str) -> dict[str, Any]:
         document = json.loads(path.read_text(encoding="utf-8"))
         for rule in document["rules"]:
             rules[rule["id"]] = {"id": rule["id"], "category": rule.get("category", ""), "rule_to_check": rule["rule_to_check"], "title": document["title"]}
+    # The readings prepared beside the clauses (docs/rules.md「解读」): how each is judged and its own settled facts.
+    readings = {}
+    for path in sorted((RULEBOOK / revision / "解读").glob("*.json")):
+        readings.update(json.loads(path.read_text(encoding="utf-8"))["readings"])
+    for clause, reading in readings.items():
+        rules[clause]["reading"] = reading
     files: dict[str, list[str]] = defaultdict(list)
     for row in _jsonl(base / "file-inventory.jsonl"):
         files[row["batch"]].append(row["file"])
@@ -69,9 +76,10 @@ def _revision(revision: str) -> dict[str, Any]:
     for row in _jsonl(base / "expected-rows.jsonl"):
         rule = rules[row["clause"]]
         target = targets.setdefault((row["batch"], row["file"]), {"document_type": row["document_type"], "title": rule["title"], "rules": []})
-        target["rules"].append({key: rule[key] for key in ("id", "category", "rule_to_check")})
+        target["rules"].append({key: rule[key] for key in ("id", "category", "rule_to_check", "reading") if key in rule})
     return {
         "label": f"修订 {revision}",
+        "readings": hashlib.sha256(json.dumps(readings, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12] if readings else None,
         "human": False,
         "batches": [row["batch"] for row in _jsonl(base / "batches.jsonl")],
         "files": dict(files),
@@ -218,6 +226,8 @@ def run(args: argparse.Namespace) -> None:
         meta = {
             "name": name,
             "revision": args.revision,
+            # Which readings the auditors were given beside the clauses (none: the clauses alone).
+            "readings": given.get("readings"),
             "only": args.only,
             "rows": chosen,
             "reading_from": args.reading_from,
@@ -244,6 +254,9 @@ def run(args: argparse.Namespace) -> None:
             else:
                 if batch in reading and not work.exists():
                     shutil.copytree(reading[batch], work, symlinks=True, ignore=shutil.ignore_patterns("audits", "results.json", "batch.json", "names.json"))
+                    for kept in work.glob("read/*/step.json"):
+                        # Taken over, not read again: the summary leaves it out of this run's time and cost.
+                        kept.write_text(json.dumps({**json.loads(kept.read_text(encoding="utf-8")), "reused": args.reading_from}, ensure_ascii=False), encoding="utf-8")
                 names[batch] = prepare(given, batch, work)
                 (work / "names.json").write_text(json.dumps(names[batch], ensure_ascii=False, indent=1), encoding="utf-8")
         # One container for the whole run: every batch draws on the same pool of auditors.
@@ -466,8 +479,9 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
     reference = {key: row for key, row in given["reference"].items() if key[0] in ran}
     verdicts = {(row["batch"], row["file"], row["clause"]): row for row in rows if row["kind"] == "verdict"}
     prices = json.loads(PRICES.read_text(encoding="utf-8"))["models"]
-    files = [row for row in rows if row["kind"] == "file"]
-    batches = [row for row in rows if row["kind"] == "batch"]
+    # A reading taken over from another run (--reading-from) was paid for there: it is not this run's time or cost.
+    files = [{**row, "steps": [step for step in row["steps"] if not step.get("reused")]} for row in rows if row["kind"] == "file"]
+    batches = [{**row, "steps": [step for step in row["steps"] if not step.get("reused")]} for row in rows if row["kind"] == "batch"]
     steps = [step for row in [*files, *batches] for step in row["steps"]]
     table: Counter[tuple[str, str]] = Counter()
     first_agree = final_agree = 0

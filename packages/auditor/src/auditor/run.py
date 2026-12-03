@@ -157,6 +157,24 @@ def _jsonl(path: Path) -> list[dict[str, Any]]:
     return found
 
 
+def _reading(reading: dict[str, Any] | None) -> str:
+    """A clause's reading (docs/rules.md「解读」) as the auditor gets it beside the clause: how it is judged, and the
+    facts of this clause alone that people settled, with what each rests on. Nothing when the clause has none."""
+    if not reading:
+        return ""
+    parts = (("checks", "查什么"), ("passes", "通过"), ("fails", "不通过"), ("manual", "转人工"))
+    lines = []
+    for part, label in parts:
+        if reading.get(part):
+            lines += [f"{label}：", *(f"- {item}" for item in reading[part])]
+    if reading.get("facts"):
+        lines.append("这条条款自己的事实（已由人确认）：")
+    for fact in reading.get("facts") or []:
+        grounds = "；".join(source.get("ruling") or f"{'、'.join(source.get('answerers') or [])} 对 {source.get('question_key')} 的答复" for source in fact.get("sources") or [])
+        lines.append(f"- {fact['fact']}（依据：{grounds}）")
+    return "\n<解读>\n" + "\n".join(lines) + "\n</解读>\n"
+
+
 def _prompt(name: str, **values: Any) -> str:
     return (AGENT / f"{name}.md").read_text(encoding="utf-8").format(**values)
 
@@ -322,6 +340,7 @@ def audit_clause(batch: Path, number: int, target: dict[str, Any], rule: dict[st
         "clause": clause,
         "category": rule.get("category") or "",
         "rule": rule["rule_to_check"],
+        "reading": _reading(rule.get("reading")),
         "dossier": _dossier(task),
         "experience": f"\n以前审同类文件记下的读法（只是线索，不是这份文件的事实）：\n{learned.read_text(encoding='utf-8')}\n" if learned and learned.is_file() else "",
     }
