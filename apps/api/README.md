@@ -20,7 +20,7 @@ PPAP 唯一公开 HTTP API（含同进程的 `/mcp`）。isolated-dev 的构建�
 - **写操作**：每个写操作带新的随机 UUID `request_id` 并一直沿用；任务编号由用户和 `request_id` 共同决定。同编号同参数读回原结果，换参数拒绝；结果未知不换编号。复审用 `follows_task_id`。
 - **签字类提议**：签字时刻（见 [AGENTS.md](../../AGENTS.md#安全)「签字」）MCP 只记下提议（`mcp_operations` 状态 `proposed`）并给出网页深链接 `?intent=`；网页按当前数据显示，调用带业务前提（版本号、报价编号、报告内容指纹 `if_match`）和 `X-PPAP-Intent`，只链接本人的、未结束的、同一接口的提议，会话登录超过 30 分钟先重新登录；拒绝走 `POST /intents/{id}/decline`。提议的结果从 `product.actions` 读出。
 - **服务与授权**：`PPAP_MCP_ENABLED=true` 时 API 提供 `/mcp`（Streamable HTTP）；生产地址 `https://ppap.icoastline.com/ppap/mcp`。授权服务器在 API 下的 `/oauth`，`resource` 必须精确等于服务器地址；客户端申请的权限默认全选，用户可取消；授权表单只向同源提交（`form-action 'self'`），完成后经 HTML refresh 跳回已验证的回调。发现地址 `https://ppap.icoastline.com/.well-known/oauth-authorization-server/ppap/oauth` 与 `.../oauth-protected-resource/ppap/mcp` 必须由代理交给 API（`deploy/tke/edition-proxy.conf`）。其他网页直接调用时把完整 HTTPS Origin 加入 `PPAP_MCP_ALLOWED_ORIGINS`。用户在 `/mcp/connections` 撤销连接，已受理的审核照常执行。
-- **客户端身份**（#356）：除动态注册外支持客户端元数据文档（`client_id` 是 HTTPS 地址，元数据声明 `client_id_metadata_document_supported`）。外部客户端只是人的工具，授权来自人本身的行为：授权页、连接页、网页提议横幅和回执只写人做了或要做什么（授权、连接、请求，回执的经由只写本人完成的地方），从不显示是哪个工具发起的。
+- **客户端身份**（#356）：除动态注册外支持客户端元数据文档（`client_id` 是 HTTPS 地址）。授权服务器元数据暂不声明 `client_id_metadata_document_supported`：线上从中国大陆访问外网，取不到 claude.ai 的元数据文档，不声明时 Claude 会改用动态注册；这是网络原因暂时屏蔽，服务端仍接受这类 `client_id`，网络可达后恢复声明。外部客户端只是人的工具，授权来自人本身的行为：授权页、连接页、网页提议横幅和回执只写人做了或要做什么（授权、连接、请求，回执的经由只写本人完成的地方），从不显示是哪个工具发起的。
 - **接入**：任何支持 Streamable HTTP 与 OAuth 的客户端都可连接，如 `codex mcp add ppap --url https://ppap.icoastline.com/ppap/mcp` 后 `codex mcp login ppap --oauth-client-registration dcr`。豆包工作建 MCP OAuth 2.1 连接器，并上传 [`deploy/doubao/ppap-audit`](../../deploy/doubao/ppap-audit/SKILL.md) 技能。停止使用时先撤销委托，再清客户端凭据。
 
 ## 飞书外部事实

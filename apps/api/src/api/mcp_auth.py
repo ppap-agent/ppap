@@ -260,8 +260,9 @@ def register_oauth(app, provider: OAuthProvider, session_of):
     metadata = build_metadata(issuer, None, registration, revocation).model_dump(mode="json", exclude_none=True)
     metadata["token_endpoint_auth_methods_supported"] = ["none", "client_secret_post", "client_secret_basic"]
     metadata["revocation_endpoint_auth_methods_supported"] = ["none", "client_secret_post", "client_secret_basic"]
-    # A client may name itself by the HTTPS address of its own metadata document instead of registering (#356).
-    metadata["client_id_metadata_document_supported"] = True
+    # CIMD (#356) is still accepted, but not advertised for now: the server egresses from mainland China and cannot
+    # fetch claude.ai's metadata document, so clients that prefer CIMD (Claude) fall back to dynamic registration.
+    # This is a network restriction, not a missing capability; advertise it again once the fetch works.
 
     async def auth_metadata(request: Request):
         return JSONResponse(metadata, headers={"Access-Control-Allow-Origin": "*"})
