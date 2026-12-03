@@ -99,7 +99,6 @@ look note --topic 受控章 --fact "第 1 页右上有红色受控章" --file �
 look submit -             # 从标准输入提交结论；也可以给 JSON 文件的路径
 look status               # 条款有没有结论
 look uphold PFD:1 "复看了 P0!A6:L25 和全部图片，结论成立"
-look remember "这类流程图的图例在表尾备注行，不在表头"
 ```
 
 `searched` 里声明的范围以这些命令看过的为准：`cells` 读过的区域、`page` 读完的页、按 `--page` 整页的 `render` 和 `ocr`（不带 `--clip`、`--sheet`）、`paragraphs` 和 `table` 读到的行、`pictures`、`picture`、不带 `--sheet` 的 `find` 查过的每个词。

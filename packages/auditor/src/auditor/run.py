@@ -37,12 +37,10 @@ from auditor.originals import Original, Unreadable, squeeze, transcribe
 from auditor.verdicts import Task
 
 AGENT = Path(__file__).parent / "agent"
-SKILL = AGENT / "skills" / "ppap-audit"
 # Seconds between the limit an auditor is told and the moment its session is stopped.
 GRACE = 30
 # How long an auditor that ran out of time has to put on record what it read.
 CLOSE = 240
-_lessons = threading.Lock()
 _printing = threading.Lock()
 
 
@@ -71,9 +69,9 @@ def prepare_pi() -> None:
 
 
 def standing_instructions() -> Path:
-    """The auditor's standing instructions and its skill as one system prompt: nothing to fetch before starting."""
+    """The auditor's standing instructions and their references as one system prompt: nothing to fetch before starting."""
     parts = [(AGENT / "AUDITOR.md").read_text(encoding="utf-8")]
-    parts += [path.read_text(encoding="utf-8") for path in sorted((SKILL / "references").glob("*.md"))]
+    parts += [path.read_text(encoding="utf-8") for path in sorted((AGENT / "references").glob("*.md"))]
     handle, path = tempfile.mkstemp(prefix="auditor-", suffix=".md")
     with os.fdopen(handle, "w", encoding="utf-8") as stream:
         stream.write("\n\n".join(parts))
@@ -161,14 +159,14 @@ def _prompt(name: str, **values: Any) -> str:
     return (AGENT / f"{name}.md").read_text(encoding="utf-8").format(**values)
 
 
-def _workdir(batch: Path, relative: str, files: list[dict[str, Any]], rules: dict[str, Any] | None = None) -> Path:
+def _workdir(batch: Path, relative: str, files: list[dict[str, Any]], clause: str = "") -> Path:
+    """A work directory: the batch's originals, its file list, and the clause audited there (none for a reader)."""
     work = batch / relative
     work.mkdir(parents=True, exist_ok=True)
     if not (work / "files").exists():
         (work / "files").symlink_to(os.path.relpath(batch / "files", work), target_is_directory=True)
     (work / "files.json").write_text(json.dumps(files, ensure_ascii=False, indent=1), encoding="utf-8")
-    if rules is not None:
-        (work / "rules.json").write_text(json.dumps(rules, ensure_ascii=False, indent=1), encoding="utf-8")
+    (work / "clause.txt").write_text(clause, encoding="utf-8")
     return work
 
 
@@ -199,7 +197,7 @@ def held(batch: Path) -> bool:
 def read_file(batch: Path, number: int, item: dict[str, Any], files: list[dict[str, Any]], kinds: dict[str, str], options: argparse.Namespace) -> dict[str, Any]:
     """One reader goes through one file and notes what the clause auditors will all need."""
     listed = [{"name": other["name"], "path": other["path"], "role": "target" if other["name"] == item["name"] else "other"} for other in files]
-    work = _workdir(batch, f"read/{number:02d}", listed, {"rules": []})
+    work = _workdir(batch, f"read/{number:02d}", listed)
     kept = work / "step.json"
     if kept.is_file():
         return dict(json.loads(kept.read_text(encoding="utf-8")))
@@ -207,14 +205,6 @@ def read_file(batch: Path, number: int, item: dict[str, Any], files: list[dict[s
         return {"held": True, "file": item["name"]}
     prompt = _prompt("read", file=item["name"], outline=_outline(Task(work), item["name"]), seconds=options.read_seconds - GRACE)
     step = pi(batch, work, "read", prompt, options=options, thinking=options.thinking, seconds=options.read_seconds)
-    lessons = Task(work).lessons()
-    kind = kinds.get(item["name"])
-    if options.experience and kind and lessons:
-        learned = Path(options.experience) / f"{kind}.md"
-        with _lessons:
-            learned.parent.mkdir(parents=True, exist_ok=True)
-            known = learned.read_text(encoding="utf-8").splitlines() if learned.is_file() else []
-            learned.write_text("\n".join([*known, *(f"- {lesson}" for lesson in lessons if f"- {lesson}" not in known)]) + "\n", encoding="utf-8")
     kept.write_text(json.dumps({**step, "file": item["name"]}, ensure_ascii=False), encoding="utf-8")
     return {**step, "file": item["name"]}
 
@@ -249,7 +239,7 @@ def _looked(work: Path, phase: str) -> str:
     """Where an earlier auditor of this clause looked, so the next one does not start from nothing."""
     seen = []
     for entry in _jsonl(work / ".audit" / "looks.jsonl"):
-        if entry.get("phase") != phase or entry.get("command") in ("submit", "status", "note", "notes", "remember", "uphold"):
+        if entry.get("phase") != phase or entry.get("command") in ("submit", "status", "note", "notes", "uphold"):
             continue
         parts = [str(entry.get("command")), str(entry.get("file") or "")]
         parts += [
@@ -298,7 +288,7 @@ def audit_clause(batch: Path, number: int, target: dict[str, Any], rule: dict[st
     started = time.monotonic()
     clause = rule["id"]
     listed = [{"name": item["name"], "path": item["path"], "role": "target" if item["name"] == target["name"] else "other"} for item in files]
-    work = _workdir(batch, f"audits/{number:02d}/{re.sub(r'[^0-9A-Za-z]+', '-', clause)}", listed, {"title": target["rules"].get("title", ""), "rules": [rule]})
+    work = _workdir(batch, f"audits/{number:02d}/{re.sub(r'[^0-9A-Za-z]+', '-', clause)}", listed, clause)
     kept = work / "result.json"
     if kept.is_file():
         # A clause already settled by an interrupted run of this batch is not audited again.
@@ -313,7 +303,6 @@ def audit_clause(batch: Path, number: int, target: dict[str, Any], rule: dict[st
     # Clauses refer to one another: the document's whole set is at hand, so nobody goes looking for it elsewhere.
     (work / "clauses.json").write_text(json.dumps(target["rules"], ensure_ascii=False, indent=1), encoding="utf-8")
     kind = str(target.get("document_type") or "")
-    learned = Path(options.experience) / f"{kind}.md" if options.experience and kind else None
     brief = {
         "target": target["name"],
         "kind": f"（{target['rules'].get('title') or kind}）" if target["rules"].get("title") or kind else "",
@@ -323,7 +312,6 @@ def audit_clause(batch: Path, number: int, target: dict[str, Any], rule: dict[st
         "category": rule.get("category") or "",
         "rule": rule["rule_to_check"],
         "dossier": _dossier(task),
-        "experience": f"\n以前审同类文件记下的读法（只是线索，不是这份文件的事实）：\n{learned.read_text(encoding='utf-8')}\n" if learned and learned.is_file() else "",
     }
     steps: list[dict[str, Any]] = []
 
@@ -475,7 +463,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-focus", action="store_true")
     parser.add_argument("--challenge", action="store_true", help="每条结论再由第二个审核代理质证，改判的交第三个裁决")
     parser.add_argument("--no-transcribe", action="store_true", help="准备阶段不预先转写扫描页和图片")
-    parser.add_argument("--experience", help="读法经验的目录：审前读入，阅卷后追加")
     options = parser.parse_args(argv)
     prepare_pi()
     started = time.monotonic()

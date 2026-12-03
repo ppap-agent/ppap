@@ -2,7 +2,7 @@
 
 Each command reads one place and says what it showed and what it left unshown, so that a partial
 reading is never mistaken for the whole. `look submit` is the only command that records anything.
-Run from the work directory (files.json, rules.json, files/).
+Run from the work directory (files.json, clause.txt, clauses.json, files/).
 """
 
 from __future__ import annotations
@@ -557,11 +557,6 @@ def clause(_task: Task, args: argparse.Namespace) -> None:
     print("别的条款只用来弄清你这一条引用了什么；你只审任务说明里的那一条。")
 
 
-def remember(task: Task, args: argparse.Namespace) -> None:
-    task.remember(args.lesson)
-    print("已记下这条读法经验。只记怎么读这类文件，不记本件的结论。")
-
-
 def uphold(task: Task, args: argparse.Namespace) -> None:
     problem = task.uphold(args.clause, args.reason)
     print(f"没有记下：{problem}" if problem else f"{args.clause}：维持原结论")
@@ -628,7 +623,6 @@ def main(argv: list[str] | None = None) -> int:
     sub = command("notes", notes, "读案卷：同批审核员记下的、带出处的事实")
     sub.add_argument("file", nargs="?")
     sub.add_argument("--topic")
-    command("remember", remember, "记下一条这类文件的读法经验").add_argument("lesson")
     command("clause", clause, "查这份文件的另一条条款的原文；不写编号则列出全部条款").add_argument("id", nargs="*")
     sub = command("uphold", uphold, "质证后维持一条结论")
     sub.add_argument("clause")

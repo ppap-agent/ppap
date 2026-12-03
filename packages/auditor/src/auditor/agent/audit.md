@@ -16,7 +16,6 @@
 ```
 
 {dossier}
-{experience}
 文件清单、概况和案卷都已经在上面了：不要再读 `files.json`、`look notes`、`look status`，也不要再对这份文件跑 `look outline`，第一步就去看原件。条款提到别的条款时，用 `look clause 编号` 查它的原文。
 
 做法：把条款拆成要点，到原件里找依据，用 `look submit` 提交。显示「已记录」后回复「审核完成」并结束。

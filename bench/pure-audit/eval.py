@@ -246,7 +246,6 @@ def run(args: argparse.Namespace) -> None:
             "concurrency": args.concurrency,
             "read": not args.no_read,
             "challenge": args.challenge,
-            "experience": bool(args.experience),
             # Everything `resume` needs to start the same run again.
             "options": {key: value for key, value in vars(args).items() if key not in ("run", "command", "chosen", "rows", "resume", "build", "detach", "repeat", "name")},
             "commit": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
@@ -276,11 +275,6 @@ def run(args: argparse.Namespace) -> None:
         options = ["--model", args.model, "--thinking", args.thinking, "--hard-thinking", args.hard_thinking, "--seconds", str(args.seconds), "--concurrency", str(args.concurrency)]
         options += ["--read-seconds", str(args.read_seconds)]
         options += [flag for flag, on in (("--no-read", args.no_read), ("--challenge", args.challenge), ("--no-focus", args.no_focus), ("--no-transcribe", args.no_transcribe)) if on]
-        if args.experience:
-            experience = Path(args.experience).resolve()
-            experience.mkdir(parents=True, exist_ok=True)
-            command += ["-v", f"{experience}:/work/experience"]
-            options += ["--experience", "/work/experience"]
         try:
             # The container has read the environment file by the time a detached start returns.
             subprocess.run([*command, image, *(f"/work/run/batch-{number:0{width}d}" for number in range(1, len(args.batch) + 1)), *options], capture_output=True, text=True, check=True)
@@ -577,7 +571,7 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         "",
         f"{given['label']}，模型 {meta['model']}，推理强度 {meta['thinking']}（专审与裁决 {meta['hard_thinking']}），每条条款审核时限 {meta['seconds']} 秒，"
         f"同时 {meta.get('concurrency', '?')} 个审核代理。"
-        f"阅卷{'开' if meta.get('read', meta.get('survey')) else '关'}，质证{'开' if meta['challenge'] else '关'}，经验{'开' if meta['experience'] else '关'}。",
+        f"阅卷{'开' if meta.get('read') else '关'}，质证{'开' if meta['challenge'] else '关'}。",
         "对照的是人工判定。" if given["human"] else "参考判定是模型判定，不是人工真值：下面只是差异，不是准确率。",
         "",
         *(
@@ -684,7 +678,6 @@ def main() -> None:
     sub.add_argument("--no-transcribe", action="store_true")
     sub.add_argument("--no-focus", action="store_true")
     sub.add_argument("--challenge", action="store_true", help="打开质证和裁决")
-    sub.add_argument("--experience", help="读法经验目录；给了就审前读入、审后追加")
     sub.add_argument("--image-tag", default="dev")
     sub.add_argument("--build", action="store_true", help="先重建镜像")
     sub.add_argument("--source", action="store_true", help="把工作区的 packages/auditor/src 挂进容器，免重建")

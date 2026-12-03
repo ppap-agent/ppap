@@ -24,7 +24,7 @@ def work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (tmp_path / "files").mkdir()
     book.save(tmp_path / "files" / "01.xlsx")
     (tmp_path / "files.json").write_text(json.dumps([{"name": "01.xlsx", "path": "files/01.xlsx", "role": "target"}]), encoding="utf-8")
-    (tmp_path / "rules.json").write_text(json.dumps({"rules": [{"id": "PFD:1", "rule_to_check": "…"}]}), encoding="utf-8")
+    (tmp_path / "clause.txt").write_text("PFD:1", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("AUDIT_PHASE", raising=False)
     return tmp_path

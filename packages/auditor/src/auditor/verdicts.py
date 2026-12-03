@@ -45,9 +45,9 @@ class Task:
             files = json.loads((self.work / "files.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             raise Unreadable("当前目录不是审核工作目录（缺少 files.json）") from None
-        rules = json.loads((self.work / "rules.json").read_text(encoding="utf-8")) if (self.work / "rules.json").is_file() else {"rules": []}
         self.files: dict[str, Path] = {item["name"]: self.work / item["path"] for item in files}
-        self.clauses: list[str] = [rule["id"] for rule in rules["rules"]]
+        # The clause that may be put on record here; a reader's directory has none.
+        self.clauses: list[str] = (self.work / "clause.txt").read_text(encoding="utf-8").split() if (self.work / "clause.txt").is_file() else []
         self.state = self.work / STATE
         # read, audit, focus, challenge or arbitrate: which pass of the work a record belongs to.
         self.phase = os.environ.get("AUDIT_PHASE", "audit")
@@ -298,13 +298,6 @@ class Task:
             if isinstance(note, dict) and not isinstance(self.citation(note), str):
                 kept.setdefault((note["file"], note["where"], squeeze(note["fact"])), note)
         return list(kept.values())
-
-    def remember(self, lesson: str) -> None:
-        """A lesson about how to read this kind of document, for the next audit of the kind. Never a verdict."""
-        self._append("lessons.jsonl", {"lesson": lesson.strip()[:600]})
-
-    def lessons(self) -> list[str]:
-        return [str(entry["lesson"]) for entry in _lines(self.state / "lessons.jsonl") if isinstance(entry, dict) and entry.get("lesson")]
 
     def uphold(self, clause: str, reason: str) -> str | None:
         if clause not in self.clauses:

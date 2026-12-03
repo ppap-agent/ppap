@@ -16,7 +16,6 @@
 ```
 
 {dossier}
-{experience}
 文件清单、概况和案卷都已经在上面了：不要再读 `files.json`、`look notes`、`look status`，也不要再对这份文件跑 `look outline`，第一步就去看原件。条款提到别的条款时，用 `look clause 编号` 查它的原文。
 
 前一名审核员看过这些地方（只是线索，你声明查过的范围要自己再看）：
