@@ -36,11 +36,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from audit.presets import customer_presets
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path.insert(0, str(ROOT))
-from scripts.compile_preset_rules import rulebook_source  # noqa: E402  the one place that says which clauses audits use
-
 RULEBOOK = ROOT / "assets" / "uaes" / "rulebook" / "v1.0"
 CORPUS = ROOT / "assets" / "corpus"
 PRICES = ROOT / "bench" / "deep-audit" / "prices.json"
@@ -64,7 +63,8 @@ def _revision(revision: str) -> dict[str, Any]:
     base = RULEBOOK / "candidates" / revision / "benchmark"
     if not (base / "reference-judgments.jsonl").is_file():
         sys.exit(f"修订 {revision} 没有基准")
-    clauses = rulebook_source("UAES")
+    # The clause files audits are given: where the compiled presets say UAES's mainline is (scripts/compile_preset_rules.py).
+    clauses = (ROOT / next(preset.source_path for preset in customer_presets() if preset.customer == "UAES")).parent
     rules = {}
     for path in sorted(clauses.glob("*.json")):
         document = json.loads(path.read_text(encoding="utf-8"))

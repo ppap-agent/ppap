@@ -2,7 +2,7 @@
 
 让 [auditor](../../packages/auditor/README.md) 只凭条款和原件审，看它与对照的判定差在哪里、证据站不站得住、重复运行结论稳不稳，以及花多少时间和费用。对照有两种来源：
 
-- `--revision m6`：UAES 规则库一个修订的基准批次，按审核用的条文审，也就是 UAES 的规则主线（最高修订的 `工作稿/条文`，没有工作稿时是它的 `条文/`，见 [docs/rules.md](../../docs/rules.md)「规则主线」；由 `scripts/compile_preset_rules.py` 的 `rulebook_source` 决定）。参考判定是模型判定，按当时的条文判出，汇总只列差异，不算准确率。主线改过的条款，参考可能还没跟上：这些条款上的差异先对照最新修订的 `变更记录.jsonl` 看是不是条文变了。基准由 main 维护。
+- `--revision m6`：UAES 规则库一个修订的基准批次，按审核用的条文审，也就是 UAES 的规则主线（最高修订的 `工作稿/条文`，没有工作稿时是它的 `条文/`，见 [docs/rules.md](../../docs/rules.md)「规则主线」；由 `scripts/compile_preset_rules.py` 的 `rulebook_source` 决定，评测按编译进 `preset_rules.json` 的来源位置去读）。参考判定是模型判定，按当时的条文判出，汇总只列差异，不算准确率。主线改过的条款，参考可能还没跟上：这些条款上的差异先对照最新修订的 `变更记录.jsonl` 看是不是条文变了。基准由 main 维护。
 - `--corpus li`、`--corpus nio`：`assets/corpus` 里该客户的人工判定表（每份样本、每条条款一个人工结论）和已审条款。审核代理没有针对这两家调过，用来看换一家客户、不写任何程序时能做到什么程度。
 
 对照的另一边是 [deep-audit](../deep-audit/README.md)（检查程序先判、模型再订正）。
