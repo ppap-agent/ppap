@@ -46,6 +46,7 @@ _SAY = {
     "rulebook_version_required": "规则库版本要写成 v1.0 这样。已有的版本见 get_account 的 rulebooks。",
     "rule_questionnaire_not_found": "这个客户的这个版本（或修订）还没有发出过问题卡片。已发出的问卷可在 PPAP 网页的规则库里查看。",
     "rule_question_not_found": "这份问卷里没有这张卡片。请用 get_rule_questions 读出卡片编号。",
+    "question_withdrawn": "这张卡片已经按一条决定结掉，不再作答。get_rule_questions 里有结掉的依据。",
     "rulebook_version_not_found": "这个客户没有这个版本的规则库。已有的版本见 get_account 的 rulebooks；新建版本要由平台负责人或受委托的审查方发起。",
     "platform_operator_required": "这一步只有平台负责人能确认。",
     "round_has_errors": "这次审核有检查项没有检查完，不能生成飞书报告。可以对同一份资料复审，结论确定后再交付。",
@@ -363,10 +364,11 @@ def register_tools(mcp, gateway, authority, runtime, clarifications):
         ],
     ) -> Outcome:
         """Open the clarification of one version of a customer's rulebook: review each clause, put the open questions before the
-        customer, turn their answers into the next revision, and repeat until nothing is open; then write a reading beside each clause.
-        The enterprise has one such task per customer and version; calling this again returns it. Then follow `next`. Review a clause
-        with the clause-check method and submit it through resolve_issue; reviews and readings are prepared on the wording before it
-        is frozen. Then one plan per round (freeze, send cards or mark clarified, publish readings) is proposed with confirm_plan;
+        customer, turn their answers into the next revision, and repeat until nothing is open. A card waits until it is answered or
+        withdrawn on a recorded decision, whichever revision asked it; a card whose clause was reworded is checked again (kept or
+        withdrawn). The enterprise has one such task per customer and version; calling this again returns it. Then follow `next`.
+        Review a clause with the clause-check method and submit it through resolve_issue; reviews are prepared on the wording before
+        it is frozen. Then one plan per round (freeze, withdraw cards, send cards or mark clarified) is proposed with confirm_plan;
         the platform operator checks its steps and confirms them on the rules page in the PPAP Web. Steps left unchecked come back
         as the next plan, with the operator's reason in result.left_for_later."""
         tid = None
@@ -447,19 +449,22 @@ def register_tools(mcp, gateway, authority, runtime, clarifications):
         customer: Annotated[str, Field(min_length=1, max_length=500, description="The `key` of the customer, from the customers `get_account` lists.")],
         version: Annotated[str, Field(pattern=r"^v\d+\.\d+$", description="The rulebook version, e.g. v1.0.")],
         revision: Annotated[int | None, Field(ge=0, description="The revision the cards were asked on; empty reads the latest revision asked.")] = None,
-        status: Literal["", "waiting", "answered"] = "",
+        status: Literal["", "waiting", "answered", "withdrawn"] = "",
         offset: Offset = 0,
         limit: Annotated[int, Field(ge=1, le=200)] = 100,
     ) -> Outcome:
         """The question cards sent to the enterprise on one revision of a customer's rulebook, word for word: each card's key, the
         clauses it is about, the question, why it is asked, the options, the clause text it quotes, and every answer with its
-        answerer. Read only. Cards not sent yet are not here; they are in the clarification task's plan. While `next_offset` is set,
-        call again with it as `offset`."""
+        answerer. A card withdrawn on a recorded decision says so, with the decision, and takes no more answers. Read only. Cards not
+        sent yet are not here; they are in the clarification task's plan. While `next_offset` is set, call again with it as `offset`."""
         try:
             actor = await authority()
             found = await rule_questionnaire(actor, customer, version, revision)
             cards = [
-                {**{k: q.get(k) for k in ("key", "clauses", "question", "why", "options", "expect", "sources", "follows", "answers")}, "status": "answered" if q["answers"] else "waiting"}
+                {
+                    **{k: q.get(k) for k in ("key", "clauses", "question", "why", "options", "expect", "sources", "follows", "withdrawn", "answers")},
+                    "status": "answered" if q["answers"] else "withdrawn" if q.get("withdrawn") else "waiting",
+                }
                 for q in found["questions"]
             ]
             chosen = [card for card in cards if status in {"", card["status"]}]

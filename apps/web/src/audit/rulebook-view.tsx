@@ -19,7 +19,6 @@ import type {Question, QuestionnaireList, QuestionnaireView} from './rule-questi
 import {followRulesLink, rulesAddress, RulesTrail} from './rule-templates-view'
 import {CHANGE_LABEL, changeSummary, parseRevisionKey, questionnaireFor, questionsByClause, revisionKey, revisionLabel, type RevisionList, type RevisionSummary, type RevisionView} from './rulebook-contract'
 
-const READING_PARTS = [['checks', '查什么'], ['passes', '通过'], ['fails', '不通过'], ['manual', '转人工']] as const
 const progress = (row: {answered: number; total: number}) => `待确认问题 已答 ${row.answered} / ${row.total}`
 
 type OpenIntent = components['schemas']['OpenIntent']
@@ -162,28 +161,19 @@ export function RulebookRevisionPage({customer, revision, questionnaires}: {cust
           return <RuleClause key={clause.id} number={number} title={clause.category} text={clause.text}
             aside={<span className="flex flex-wrap justify-end gap-1.5">{clause.change && <Badge variant={clause.change.kind === 'same' ? 'outline' : clause.change.kind === 'new' ? 'info' : 'warning'}>{CHANGE_LABEL[clause.change.kind]}</Badge>}
               <Badge variant={clause.checker ? 'success' : 'outline'}>{clause.checker ? '有检查程序' : '暂未检查'}</Badge></span>}
-            details={(clause.change?.note || cards.length > 0 || clause.reading) && <div className="grid gap-3 text-sm">
+            details={(clause.change?.note || cards.length > 0) && <div className="grid gap-3 text-sm">
               {clause.change?.note && <p className="text-muted-foreground">{view.base ? `相对 ${revisionLabel(view.base)}：` : ''}{clause.change.note}</p>}
               {(clause.change?.sources ?? []).length > 0 && <ul className="grid gap-1 text-muted-foreground">{clause.change!.sources!.map((source, index) => {
                 const href = source.question_key && earlierHref ? `${earlierHref}#${encodeURIComponent(source.question_key)}` : ''
                 return <li key={index}>依据：{source.ruling ?? `${(source.answerers ?? []).join('、')} 的答复`}
                   {href && <> · <a className="rounded-sm text-primary outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring/50" href={href} onClick={event => followRulesLink(event, href)}>查看问题与答复</a></>}</li>
               })}</ul>}
-              {clause.reading && <div className="grid gap-1.5">
-                <p className="font-medium">解读</p>
-                <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1">{READING_PARTS.filter(([part]) => clause.reading![part].length > 0).map(([part, label]) => <div key={part} className="contents">
-                  <dt className="text-muted-foreground">{label}</dt><dd>{clause.reading![part].join('；')}</dd>
-                </div>)}</dl>
-                {clause.reading.facts.length > 0 && <ul className="grid gap-1">{clause.reading.facts.map((fact, index) => <li key={index}>
-                  {fact.fact}<span className="text-muted-foreground"> · 依据：{fact.sources.map(source => source.ruling ?? `${(source.answerers ?? []).join('、')} 的答复`).join('；')}</span>
-                </li>)}</ul>}
-              </div>}
               {cards.length > 0 && questionnaireHref && <div className="grid gap-1.5">
                 <p className="font-medium">待确认问题</p>
                 <ul className="grid gap-1.5">{cards.map(card => {
                   const href = `${questionnaireHref}#${encodeURIComponent(card.key)}`
                   return <li key={card.key}><a className="rounded-sm text-primary outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring/50" href={href} onClick={event => followRulesLink(event, href)}>{card.question}</a>
-                    <span className="text-muted-foreground"> · {card.answers.length ? `${card.answers.length} 人已答复` : '尚未答复'}</span></li>
+                    <span className="text-muted-foreground"> · {card.answers.length ? `${card.answers.length} 人已答复` : card.withdrawn ? '已结掉' : '尚未答复'}</span></li>
                 })}</ul>
               </div>}
             </div>}/>

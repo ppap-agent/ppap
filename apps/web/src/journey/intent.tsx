@@ -28,7 +28,6 @@ export function describe(intent: Pick<Intent, 'path'>): [string, string] {
   if (path.endsWith('/signoff/withdraw')) return ['撤回签发', '在本页点「撤回签发」，写明原因后完成。']
   if (path.endsWith('/cards')) return ['把问题卡片发给客户', '']
   if (path.endsWith('/clarified')) return ['标记这一修订已澄清', '']
-  if (path.endsWith('/readings')) return ['发布条款解读', '']
   return ['确认规则修订', '']
 }
 

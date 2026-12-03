@@ -55,7 +55,7 @@ def _questionnaire(conn, principal, questionnaire_id: str) -> dict:
 
 def _summary(conn, principal, head: dict) -> dict:
     counts = conn.execute(
-        """SELECT (SELECT count(*) FROM product.rule_questions WHERE questionnaire_id=%(q)s),
+        """SELECT (SELECT count(*) FROM product.rule_questions WHERE questionnaire_id=%(q)s AND withdrawn IS NULL),
                   (SELECT count(DISTINCT question_key) FROM product.rule_question_answers WHERE questionnaire_id=%(q)s),
                   (SELECT count(DISTINCT question_key) FROM product.rule_question_answers WHERE questionnaire_id=%(q)s AND answered_by=%(u)s)""",
         {"q": head["id"], "u": principal.user_id},
@@ -113,8 +113,13 @@ CARD_DEFAULTS: dict = {"clauses": [], "why": "", "options": [], "expect": "", "r
 
 
 def _cards(conn, questionnaire_id: str) -> list[dict]:
-    rows = conn.execute("SELECT card FROM product.rule_questions WHERE questionnaire_id=%s ORDER BY position", (questionnaire_id,)).fetchall()
-    return [{**CARD_DEFAULTS, **row[0], "options": [{"detail": "", **option} for option in row[0].get("options", [])]} for row in rows]
+    """Every card as sent; a withdrawn one (#375) carries the decision it was withdrawn on, `{reason, at}`."""
+    rows = conn.execute("SELECT card, withdrawn FROM product.rule_questions WHERE questionnaire_id=%s ORDER BY position", (questionnaire_id,)).fetchall()
+    out = []
+    for card, withdrawn in rows:
+        options = [{"detail": "", **option} for option in card.get("options", [])]
+        out.append({**CARD_DEFAULTS, **card, "options": options, "withdrawn": {"reason": withdrawn["reason"], "at": withdrawn["at"]} if withdrawn else None})
+    return out
 
 
 def list_questionnaires(store, principal) -> dict:
@@ -197,9 +202,12 @@ def answer(store, principal, questionnaire_id, payload) -> dict:
         head = _questionnaire(conn, principal, questionnaire_id)
         if head["closed_at"]:
             raise ValueError("questionnaire_closed")
-        row = conn.execute("SELECT card FROM product.rule_questions WHERE questionnaire_id=%s AND question_key=%s", (questionnaire_id, key)).fetchone()
+        # The shared lock keeps a withdrawal of this card (#375) from landing while the answer is saved.
+        row = conn.execute("SELECT card, withdrawn FROM product.rule_questions WHERE questionnaire_id=%s AND question_key=%s FOR SHARE", (questionnaire_id, key)).fetchone()
         if row is None:
             raise ValueError("invalid_answer_request")
+        if row[1] is not None:
+            raise ValueError("question_withdrawn")
         card = row[0]
         allowed = {option["key"] for option in card.get("options", [])} | ({RELAYED} if card.get("relayed") else set())
         if choice is not None and choice not in allowed:
@@ -435,6 +443,42 @@ def put_cards(conn, principal, payload) -> dict:
         added += 1
         conn.execute("INSERT INTO product.rule_questions(questionnaire_id, question_key, position, card) VALUES (%s,%s,%s,%s)", (ident, card["key"], position, Jsonb(card)))
     return {**_summary(conn, principal, _questionnaire(conn, principal, ident)), "added": added}
+
+
+def withdraw_cards(conn, principal, customer_id: str, payload) -> None:
+    """Take unanswered cards on one rulebook version out of the customer's questionnaires, each on the decision that
+    settles it (#375), inside the caller's transaction (a rulebook plan; the caller has checked membership). A card is
+    withdrawn once: the same decision again changes nothing, another decision on it is refused. An answered card, or
+    one on a closed questionnaire, is not withdrawn."""
+    cards = payload.get("cards") if isinstance(payload, dict) and set(payload) == {"version", "cards"} else None
+    if not isinstance(payload.get("version") if isinstance(payload, dict) else None, str) or not isinstance(cards, list) or not cards or len(cards) > 500:
+        raise ValueError("invalid_withdrawal")
+    at = datetime.now(timezone.utc).isoformat()
+    for card in cards:
+        if not isinstance(card, dict) or set(card) != {"key", "reason"} or not isinstance(card["key"], str) or not 1 <= len(card["key"]) <= 200 or _text(card["reason"], 2000) is None:
+            raise ValueError("invalid_withdrawal")
+        row = conn.execute(
+            """SELECT q.questionnaire_id, q.withdrawn, n.closed_at FROM product.rule_questions q
+               JOIN product.rule_questionnaires n ON n.id = q.questionnaire_id
+               WHERE n.tenant_id=%s AND n.customer_id=%s AND n.rulebook_version=%s AND q.question_key=%s
+               ORDER BY n.rulebook_revision DESC LIMIT 1 FOR UPDATE OF q""",
+            (principal.tenant_id, customer_id, payload["version"], card["key"]),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"question_not_found:{card['key']}")
+        reason = card["reason"].strip()
+        if row[1] is not None:
+            if row[1]["reason"] != reason:
+                raise ValueError(f"question_withdrawn:{card['key']}")
+            continue
+        if row[2] is not None:
+            raise ValueError(f"questionnaire_closed:{card['key']}")
+        if conn.execute("SELECT 1 FROM product.rule_question_answers WHERE questionnaire_id=%s AND question_key=%s LIMIT 1", (row[0], card["key"])).fetchone():
+            raise ValueError(f"question_answered:{card['key']}")
+        conn.execute(
+            "UPDATE product.rule_questions SET withdrawn=%s WHERE questionnaire_id=%s AND question_key=%s",
+            (Jsonb({"reason": reason, "by": principal.user_id, "at": at}), row[0], card["key"]),
+        )
 
 
 def finish_notification(store, claimed: dict, receipt: dict) -> None:

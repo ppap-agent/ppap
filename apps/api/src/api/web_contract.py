@@ -812,7 +812,7 @@ class IntentDetail(TypedDict):
     text: NotRequired[str]
 
 
-PlanStepId = Literal["revision", "cards", "clarified", "readings"]
+PlanStepId = Literal["revision", "withdraw", "cards", "clarified"]
 
 
 class IntentPlanStep(TypedDict):

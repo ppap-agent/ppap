@@ -201,34 +201,60 @@ def test_a_round_reaches_the_customer_only_through_the_operators_approval(auth_s
     assert [(card["key"], card["answers"][0]["answerer"], card["answers"][0]["choice_label"]) for card in shown] == [("A:1#1", "客户工程师", "理解一：电子签名也算")]
     task = reviewer.resolve(task, answered, "propose_text", {"text": "须已签名，手写或电子均可", "kind": "changed", "note": "电子签名也算已签名", "cards": ["A:1#1"]})
 
-    # Only the reworded clause is reviewed again, on the wording revision 1 will have, before it is frozen; then readings.
+    # Only the reworded clause is reviewed again, on the wording revision 1 will have, before it is frozen.
     assert task["result"]["phase"] == "reviewing" and [issue["subject"]["key"] for issue in task["issues"]] == ["A:1"]
     task = reviewer.resolve(task, task["issues"][0], "submit_review", review("须已签名"))
-    for issue, reading in zip(
-        [i for i in task["issues"] if i["code"] == "CLAUSE_READING"],
-        [{"checks": ["签名栏"], "passes": ["有签名，手写或电子均可"], "fails": ["没有签名"], "manual": ["签名看不清"]}, {"checks": ["盖章处"], "passes": ["有章"], "fails": ["无章"], "manual": []}],
-    ):
-        task = reviewer.resolve(reviewer.call("get_task", task_id=task["task_id"]), issue, "submit_reading", reading)
     assert task["result"]["phase"] == "ready_to_confirm"
 
-    # Second confirmation, with the readings left out and why: revision 1 and "clarified" take effect, the readings come back.
+    # Second confirmation, with "clarified" left out and why: revision 1 is frozen, its questionnaire stays open (#375).
     task = owner.call("get_task", task_id=task["task_id"])
-    task, plan = owner.approve(task, issue_of(task, "PLAN_READY"), chosen={"revision", "clarified"}, reason="解读再看一遍")
-    assert [step["id"] for step in plan["steps"]] == ["revision", "clarified", "readings"]
-    assert task["result"]["left_for_later"] == {"unselected": ["readings"], "reason": "解读再看一遍"}
-    assert task["result"]["revision"] == {"version": "v9.0", "revision": 1, "clarified": True} and task["result"]["phase"] == "ready_to_confirm"
+    task, plan = owner.approve(task, issue_of(task, "PLAN_READY"), chosen={"revision"}, reason="再看一遍")
+    assert [step["id"] for step in plan["steps"]] == ["revision", "clarified"]
+    assert task["result"]["left_for_later"] == {"unselected": ["clarified"], "reason": "再看一遍"}
+    assert task["result"]["revision"] == {"version": "v9.0", "revision": 1, "clarified": False} and task["result"]["phase"] == "ready_to_confirm"
     changed = member.web.get("/rulebooks/uaes/v9.0/1").json()["documents"][0]["clauses"][0]
     assert changed["text"] == "须已签名，手写或电子均可" and changed["change"]["sources"] == [{"question_key": "A:1#1", "answerers": ["客户工程师"]}]
-    assert changed["reading"] is None
     assert member.web.get("/rulebooks/uaes/v9.0/0").json()["documents"][0]["clauses"][0]["text"] == "须已签名"
+    assert member.web.get(f"/rule-questionnaires/{questionnaire['id']}").json()["closed"] is False
+
+    # Marking it clarified closes the version's questionnaires, the answers kept.
+    task, plan = owner.approve(task, issue_of(task, "PLAN_READY"))
+    assert [step["id"] for step in plan["steps"]] == ["clarified"]
+    assert task["result"]["phase"] == "completed" and task["next"]["kind"] == "done"
     closed = member.web.get(f"/rule-questionnaires/{questionnaire['id']}").json()
     assert closed["closed"] and closed["questions"][0]["answers"][0]["choice"] == "A"
 
-    # The readings, as prepared, are the next plan.
+
+def test_a_card_before_the_customer_is_withdrawn_only_through_the_operators_approval(auth_store_factory, tmp_path):
+    rules = tmp_path / "uaes" / "rulebook" / "v9.0" / "m0" / "rules"
+    rules.mkdir(parents=True)
+    (rules / "A.json").write_text(json.dumps({"title": "A 文件", "rules": [{"id": "A:1", "rule_to_check": "须已签名"}, {"id": "A:2", "rule_to_check": "须盖章"}]}), encoding="utf-8")
+    settings = Settings(feishu_app_id="clarify-withdraw", usage_charge_enabled=False, template_root=str(tmp_path), platform_operators="acme-t:ou_owner", clause_reviewers="acme-t:ou_reviewer")
+    store = auth_store_factory(settings)
+    api = build_product_store(store.settings, objects=store.objects, role="api")
+    owner, reviewer, member = (Person(store, api, "acme-t", subject, name) for subject, name in (("ou_owner", "负责人"), ("ou_reviewer", "审查员"), ("ou_member", "客户工程师")))
+    task = reviewer.call("prepare_rule_clarification", customer="UAES", version="v9.0")
+    task = reviewer.resolve(task, issue_of(task, "CLAUSE_REVIEW"), "submit_review", review("须已签名", [FINDING]))
+    task = reviewer.resolve(task, issue_of(task, "CLAUSE_REVIEW"), "submit_review", review("须盖章"))
+    task, _ = owner.approve(owner.call("get_task", task_id=task["task_id"]), issue_of(owner.call("get_task", task_id=task["task_id"]), "PLAN_READY"))
+    assert task["result"]["phase"] == "awaiting_answers"
+
+    # A recorded decision settles the open card: the reviewer prepares it, nothing reaches the customer yet.
+    task = reviewer.call("get_task", task_id=task["task_id"])
+    offered = reviewer.call("get_issue", task_id=task["task_id"], issue_id=issue_of(task, "CARD_WITHDRAW")["id"])["result"]["detail"]["cards"]
+    assert [card["key"] for card in offered] == ["A:1#1"]
+    decision = "产品负责人 2026-12-03：电子签名算已签名"
+    task = reviewer.resolve(task, issue_of(task, "CARD_WITHDRAW"), "withdraw_card", {"card": "A:1#1", "reason": decision})
+    assert member.call("get_rule_questions", customer="UAES", version="v9.0")["result"]["cards"][0]["status"] == "waiting"
+
+    # The operator confirms withdrawing it and marking the version clarified in one go.
+    task = owner.call("get_task", task_id=task["task_id"])
     task, plan = owner.approve(task, issue_of(task, "PLAN_READY"))
-    assert [step["id"] for step in plan["steps"]] == ["readings"]
-    assert task["result"]["phase"] == "completed" and task["next"]["kind"] == "done"
-    assert member.web.get("/rulebooks/uaes/v9.0/1").json()["documents"][0]["clauses"][0]["reading"]["passes"] == ["有签名，手写或电子均可"]
+    assert [(step["id"], step["external"]) for step in plan["steps"]] == [("withdraw", True), ("clarified", False)]
+    assert plan["steps"][0]["details"][0]["rows"][0][-1] == decision
+    assert task["result"]["phase"] == "completed"
+    (card,) = member.call("get_rule_questions", customer="UAES", version="v9.0")["result"]["cards"]
+    assert (card["status"], card["withdrawn"]["reason"]) == ("withdrawn", decision)
 
 
 GAP = {

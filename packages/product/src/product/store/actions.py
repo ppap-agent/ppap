@@ -75,7 +75,8 @@ REPORT_ROUTE = "/integrations/feishu/rounds/{round_id}/report"
 # before signing moved to the Web, has no such place and shows NO_PLACE, as the Web table and the PDF show any empty value.
 CHANNELS = {"web": "网页", "docs": "飞书云文档插件", "meego": "飞书项目插件", "feishu_card": "飞书卡片"}
 NO_PLACE = "—"
-STEPS = {"revision": "冻结修订", "cards": "发问题卡片给客户", "clarified": "标记已澄清", "readings": "发布解读"}
+# `readings` stays for receipts signed before readings were removed.
+STEPS = {"revision": "冻结修订", "withdraw": "结掉卡片", "cards": "发问题卡片给客户", "clarified": "标记已澄清", "readings": "发布解读"}
 OUTCOMES = {"succeeded": "已完成", "failed": "没有完成", "unknown": "结果未知", "pending": "结果未知"}
 
 

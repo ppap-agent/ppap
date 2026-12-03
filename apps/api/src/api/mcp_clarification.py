@@ -1,9 +1,9 @@
 """Runs a rulebook clarification task. Every decision is `product.clarification`'s.
 
-Prepared work (a review, proposed wording, a further question, a reading) is saved on the task and changes nothing
-else. What takes effect (clauses becoming a revision, cards reaching the customer, a revision marked clarified,
-readings shown beside clauses) is proposed here and completed by a platform operator on the rules page (#348), which
-shows the step as `describe` gives it now and makes the one Product API call it names.
+Prepared work (a review, proposed wording, a further question, a card kept or to be withdrawn) is saved on the task and
+changes nothing else. What takes effect (clauses becoming a revision, cards leaving or reaching the customer, a revision
+marked clarified) is proposed here and completed by a platform operator on the rules page (#348), which shows the step
+as `describe` gives it now and makes the one Product API call it names.
 """
 
 from __future__ import annotations
@@ -64,7 +64,8 @@ class ClarificationRuntime:
                     {"answerer": a["answerer"], "choice": a["choice"], "choice_label": labels.get(a["choice"]), "text": a["text"], "note": a["note"], "answered_at": a["answered_at"]}
                     for a in question["answers"]
                 ]
-                facts["cards"].append({"card": {k: v for k, v in question.items() if k != "answers"}, "revision": head["rulebook"]["revision"], "closed": head["closed"], "answers": answers})
+                card = {k: v for k, v in question.items() if k not in {"answers", "withdrawn"}}
+                facts["cards"].append({"card": card, "revision": head["rulebook"]["revision"], "closed": head["closed"], "withdrawn": question.get("withdrawn"), "answers": answers})
         return facts
 
     async def view(self, actor: Delegation, row: dict) -> tuple[dict, dict]:
@@ -125,13 +126,13 @@ class ClarificationRuntime:
             body = step["body"]
             if step["id"] == "revision":
                 summary, details = rulebook_clauses(customer, version, state["draft"]) if revision is None else rulebook_revision(revision, clarification.proposals(state, revision))
+            elif step["id"] == "withdraw":
+                summary, details = rule_withdrawals(clarification.sent_cards(facts), body["cards"])
             elif step["id"] == "cards":
                 summary, details = rule_cards(goal, body["cards"])
-            elif step["id"] == "clarified":
+            else:
                 asked = [row for row in facts["cards"] if row["revision"] <= goal["revision"]]
                 summary, details = rulebook_clarified(goal, clarification.project(task_id, state, facts)["result"]["progress"], asked)
-            else:
-                summary, details = rule_readings(goal, body["readings"])
             steps.append({**step, "title": clarification.STEP_NAMES[step["id"]], "summary": summary, "details": details})
         return {"method": "POST", "path": f"/rulebooks/{customer}/plan", "steps": steps}
 
@@ -165,6 +166,18 @@ def rulebook_clauses(customer: str, version: str, draft: dict) -> tuple[list[str
     return summary, details
 
 
+def rule_withdrawals(sent: dict[str, dict], cards: list[dict]) -> tuple[list[str], list[dict]]:
+    """Before cards leave the customer's questionnaire: each question, the revision it was asked on, and the decision
+    that settles it."""
+    summary = [f"把 {len(cards)} 张已发出、还没答复的卡片从客户问卷撤下，各自写明是哪条决定回答了它。"]
+    rows = [[card["key"], f"修订 {sent[card['key']]['revision']}", sent[card["key"]]["card"]["question"], card["reason"]] for card in cards]
+    details: list[dict] = [
+        {"kind": "table", "title": f"结掉的卡片 · {len(cards)} 张", "head": ["卡片", "问于", "问题", "结掉的依据"], **_rows(rows)},
+        {"kind": "note", "text": "撤下后客户看到这张卡片已结掉及其依据，不能再作答。只撤还没人答的卡片；确认时已有人答了，整次确认不生效。"},
+    ]
+    return summary, details
+
+
 def rule_cards(revision: dict, cards: list[dict]) -> tuple[list[str], list[dict]]:
     """Before cards reach the customer: each question, why it is asked, and the answers offered."""
     summary = [f"把 {len(cards)} 张问题卡片发给客户成员，在规则页 {_revision_name(revision)} 下作答。"]
@@ -186,7 +199,8 @@ def rulebook_revision(revision: dict, proposals: dict[str, dict]) -> tuple[list[
         details.append({"kind": "facts", "title": clause, "rows": [("改动", CHANGE[row["kind"]]), ("说明", row["note"]), ("依据", grounds), ("提出人", row["by"])]})
         details.append({"kind": "text", "title": "原来", "text": before[clause]})
         details.append({"kind": "text", "title": "改为", "text": row["text"]})
-    details.append({"kind": "note", "text": f"确认后新修订冻结，{_revision_name(revision)} 的问卷关闭，答复保留可查。审核仍用原来的规则，不会因此切换。"})
+    note = "确认后新修订冻结。已发出的问卷不关闭，没答的卡片继续等答复；条款改了写法的卡片要再核一次，留着或结掉。审核仍用原来的规则，不会因此切换。"
+    details.append({"kind": "note", "text": note})
     return summary, details
 
 
@@ -203,24 +217,6 @@ def rulebook_clarified(revision: dict, progress: dict, asked: list[dict]) -> tup
                 (f"{revision['version']} 问过的卡片", f"{len(asked)} 张，已答复 {answered} 张" if asked else "没有"),
             ],
         },
-        {"kind": "note", "text": "确认后可以为每条条款配解读。已澄清不可撤销；以后发现新问题，改动成为新的修订。"},
+        {"kind": "note", "text": "确认后这个版本问到这一修订的问卷全部关闭，答复保留可查。已澄清不可撤销；以后发现新问题，改动成为新的修订。"},
     ]
-    return summary, details
-
-
-def _source_words(sources: list[dict]) -> str:
-    return "；".join(source.get("ruling") or f"{'、'.join(source.get('answerers') or [])} 对 {source.get('question_key')} 的答复" for source in sources)
-
-
-def rule_readings(revision: dict, readings: dict[str, dict]) -> tuple[list[str], list[dict]]:
-    """Before readings are shown beside clauses: each reading in full, next to the clause it reads."""
-    texts = {clause["id"]: clause["text"] for document in revision["documents"] for clause in document["clauses"]}
-    summary = [f"把 {len(readings)} 条解读发布到规则页 {_revision_name(revision)} 的原文旁。"]
-    details: list[dict] = []
-    for clause, reading in readings.items():
-        details.append({"kind": "text", "title": f"{clause} 原文", "text": texts[clause]})
-        rows = [("查什么", "；".join(reading["checks"])), ("通过", "；".join(reading["passes"])), ("不通过", "；".join(reading["fails"])), ("转人工", "；".join(reading["manual"]))]
-        rows += [("事实", f"{fact['fact']}（依据：{_source_words(fact['sources'])}）") for fact in reading.get("facts") or []]
-        details.append({"kind": "facts", "rows": [(label, value or None) for label, value in rows]})
-    details.append({"kind": "note", "text": "原文仍是唯一的判定依据；解读发布后不再修改。"})
     return summary, details

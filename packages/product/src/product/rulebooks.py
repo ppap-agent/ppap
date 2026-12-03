@@ -141,17 +141,7 @@ def problems(root: Path, customer_id: str) -> list[str]:
 # ---- a revision as data: what the clarification loop and the offline import both write -------------------------------
 
 _KEY = re.compile(r"^[A-Z][A-Z0-9]*$")
-_QUOTED = re.compile(r"[“「『]([^”」』]{1,80})[”」』]")
-_NUMBER = re.compile(r"\d+(?:\.\d+)?")
 MAX_CLAUSE = 20000
-# A reading (解读, docs/rules.md「解读」): how one clause is judged, in four lists of plain sentences, and the facts of
-# this clause alone that people settled, each with what it rests on.
-READING_PARTS = ("checks", "passes", "fails", "manual")
-READING_KEYS = (*READING_PARTS, "facts")
-# What names one sample rather than a meaning: a file name, or a code of letters and digits (a part, drawing or gauge
-# number) that the clause itself does not write.
-_FILE_NAME = re.compile(r"\.(?:xlsx?|xlsm|docx?|pdf|png|jpe?g)\b", re.I)
-_CODE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{6,}(?![A-Za-z0-9])")
 
 
 def digest(documents: list[dict[str, Any]]) -> str:
@@ -232,60 +222,6 @@ def revision_problems(documents: Any, changes: Any, base_documents: list[dict[st
                 found.append(f"{clause} 原文没有变，不能标为意思变了或新增")
         elif change is None or change.get("kind") not in {"same", "changed"} or not _sourced(change):
             found.append(f"{clause} 的原文改了，但没有写明意思变没变和依据")
-    return found
-
-
-def reading_problems(clause_text: str, reading: Any) -> list[str]:
-    """Why this reading cannot stand beside the clause (docs/rules.md「解读」).
-
-    The four lists must be complete and keep every quoted term and number of the original. Each fact needs a source.
-    Nothing may name a sample: a file name or a code the clause does not write is a sample's, and a reading that
-    carries one is an answer for that sample, not a meaning of the clause. It cannot prove the reading means the same
-    or that a fact is true; a person confirms that."""
-    if not isinstance(reading, dict) or set(reading) != set(READING_KEYS):
-        return ["解读要分为：查什么、何时通过、何时不通过、何时转人工，以及这条条款自己的事实（可为空）"]
-    for part in READING_PARTS:
-        items = reading[part]
-        if not isinstance(items, list) or len(items) > 30 or not all(_text(item, 1000) for item in items):
-            return ["解读的条目格式不对"]
-    facts = reading["facts"]
-    if not isinstance(facts, list) or len(facts) > 30:
-        return ["事实的格式不对"]
-    for fact in facts:
-        if not isinstance(fact, dict) or set(fact) != {"fact", "sources"} or not _text(fact.get("fact"), 1000):
-            return ["每条事实要写成 fact（一句话）和 sources（依据）"]
-        if not _grounded(fact["sources"]):
-            return [f"事实「{fact['fact'][:40]}」没有依据：要写答复的卡片和答复人，或裁定原话"]
-    if not reading["checks"] or not (reading["passes"] or reading["fails"]):
-        return ["解读至少要写明查什么，以及何时通过或不通过"]
-    joined = "".join(item for part in READING_PARTS for item in reading[part])
-    missing = [term for term in _QUOTED.findall(clause_text) if term.strip() and term.strip() not in joined]
-    missing += [number for number in _NUMBER.findall(clause_text) if number not in joined]
-    if missing:
-        return ["解读缺少原文内容：" + "、".join(dict.fromkeys(missing))[:300]]
-    written = [*(item for part in READING_PARTS for item in reading[part]), *(fact["fact"] for fact in facts)]
-    named = [hit.group(0) for text in written for hit in [*_FILE_NAME.finditer(text), *_CODE.finditer(text)] if hit.group(0) not in clause_text]
-    return ["解读写的是条款的意思，不能写具体样本的文件名或编号：" + "、".join(dict.fromkeys(named))[:300]] if named else []
-
-
-def stored_reading(reading: Any) -> Any:
-    """A reading as written before facts were part of one: it reads as one without facts."""
-    return {**reading, "facts": []} if isinstance(reading, dict) and set(reading) == set(READING_PARTS) else reading
-
-
-def prepared_readings(directory: Path) -> dict[str, dict[str, Any]]:
-    """The readings prepared beside a revision's clauses: ``解读/<document type>.json``, each
-    ``{"readings": {clause id: reading}}``, the same shape the readings request takes."""
-    found: dict[str, dict[str, Any]] = {}
-    for path in sorted((directory / "解读").glob("*.json")):
-        body = json.loads(path.read_text(encoding="utf-8"))
-        readings = body.get("readings") if isinstance(body, dict) and set(body) == {"readings"} else None
-        if not isinstance(readings, dict):
-            raise ValueError(f'{path.name} 要写成 {{"readings": {{条款编号: 解读}}}}')
-        for clause, reading in readings.items():
-            if not str(clause).startswith(path.stem + ":"):
-                raise ValueError(f"{path.name} 里的 {clause} 不是「{path.stem}:编号」")
-            found[clause] = reading
     return found
 
 

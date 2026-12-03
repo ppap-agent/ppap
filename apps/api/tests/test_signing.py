@@ -19,7 +19,6 @@ SIGNING = {
     ("POST", "/audit-report-shares"),
     ("POST", "/rulebooks/{customer_id}/revisions"),
     ("POST", "/rulebooks/{customer_id}/{version}/{revision}/clarified"),
-    ("PUT", "/rulebooks/{customer_id}/{version}/{revision}/readings"),
     ("POST", "/rule-questionnaires/cards"),
     ("POST", "/rulebooks/{customer_id}/plan"),
     # Signing off a round and withdrawing it (#357).

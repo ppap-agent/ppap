@@ -53,17 +53,13 @@ def test_operator_writes_the_next_revision_once_with_its_grounds(auth_store_fact
     assert [row["revision"] for row in member.get("/rulebooks/uaes").json()["revisions"]] == [0, 1]
     assert not [rule for rule in member.get("/rules").json()["rules"] if rule["title"] == "A 文件"]
 
-    ruled = {"fact": "盖在签名上的电子签章算签名", "sources": [{"ruling": "产品负责人 2026-12-03：电子签章算签名"}]}
-    reading = {"checks": ["签名栏"], "passes": ["有“已签名”，手写或电子均可"], "fails": ["没有签名"], "manual": [], "facts": [ruled]}
-    assert owner.put("/rulebooks/uaes/v9.0/1/readings", json={"readings": {"A:1": reading}}).json()["error"] == "rulebook_revision_not_clarified"
+    assert member.post("/rulebooks/uaes/v9.0/1/clarified").status_code == 403
     assert owner.post("/rulebooks/uaes/v9.0/1/clarified").json()["clarified"] is True
-    lost = owner.put("/rulebooks/uaes/v9.0/1/readings", json={"readings": {"A:1": {**reading, "passes": ["有签名"]}}})
-    assert lost.json()["error"] == "invalid_clause_reading"
-    saved = owner.put("/rulebooks/uaes/v9.0/1/readings", json={"readings": {"A:1": reading}}).json()
-    assert saved["documents"][0]["clauses"][0]["reading"] == reading
 
 
-def test_operator_sends_cards_and_the_next_revision_closes_the_questionnaire(auth_store_factory, tmp_path):
+def test_cards_wait_across_a_freeze_until_answered_or_withdrawn_and_clarifying_closes_them(auth_store_factory, tmp_path):
+    """#375: freezing the next revision closes no questionnaire; a card leaves it only when answered or withdrawn on a
+    recorded decision, and marking the version clarified closes its questionnaires."""
     rules = tmp_path / "uaes" / "rulebook" / "v9.0" / "m0" / "rules"
     rules.mkdir(parents=True)
     (rules / "A.json").write_text(json.dumps({"title": "A 文件", "rules": [{"id": "A:1", "rule_to_check": "须已签名"}]}), encoding="utf-8")
@@ -100,6 +96,30 @@ def test_operator_sends_cards_and_the_next_revision_closes_the_questionnaire(aut
     changes = {"A:1": {"kind": "changed", "note": "电子签名也算", "sources": [{"question_key": "A:1#1", "answerers": ["读者"]}]}}
     revision = {"version": "v9.0", "revision": 1, "base": {"version": "v9.0", "revision": 0}, "documents": documents, "changes": changes, "origin": "clarification"}
     assert owner.post("/rulebooks/uaes/revisions", json=revision).status_code == 200
+    assert member.get(f"/rule-questionnaires/{first['id']}").json()["closed"] is False
+
+    def withdraw(key, reason="产品负责人 2026-12-03：盖章不能代替签名"):
+        return {"step": "withdraw", "body": {"version": "v9.0", "cards": [{"key": key, "reason": reason}]}}
+
+    # An answered card is not withdrawn, and a refused step writes nothing.
+    answered = owner.post("/rulebooks/uaes/plan", json={"steps": [withdraw("A:1#1")]})
+    assert answered.status_code == 409 and answered.json()["error"] == "question_answered", answered.json()
+    assert member.post("/rulebooks/uaes/plan", json={"steps": [withdraw("A:1#3")]}).status_code == 403
+    done = owner.post("/rulebooks/uaes/plan", json={"steps": [withdraw("A:1#3")]})
+    assert done.status_code == 200 and done.json()["done"] == ["withdraw"] and done.json()["revision"]["revision"] == 1
+    # The same decision again changes nothing; another decision on the same card is refused.
+    assert owner.post("/rulebooks/uaes/plan", json={"steps": [withdraw("A:1#3")]}).status_code == 200
+    assert owner.post("/rulebooks/uaes/plan", json={"steps": [withdraw("A:1#3", "另一条决定")]}).json()["error"] == "question_withdrawn"
+    view = member.get(f"/rule-questionnaires/{first['id']}").json()
+    withdrawn = {q["key"]: q["withdrawn"] for q in view["questions"]}
+    assert withdrawn["A:1#1"] is None and withdrawn["A:1#3"]["reason"] == "产品负责人 2026-12-03：盖章不能代替签名" and view["total"] == 2
+    late = {**answer, "operation_id": str(uuid.uuid4()), "question_key": "A:1#3"}
+    assert member.post(f"/rule-questionnaires/{first['id']}/answers", json=late).json()["error"] == "question_withdrawn"
+    # A:1#2 still waits, so the version is not marked clarified; once it is withdrawn, clarifying closes the questionnaires.
+    clarified = {"step": "clarified", "body": {"version": "v9.0", "revision": 1}}
+    waiting = owner.post("/rulebooks/uaes/plan", json={"steps": [clarified]})
+    assert waiting.status_code == 409 and waiting.json()["error"] == "open_cards_remain", waiting.json()
+    assert owner.post("/rulebooks/uaes/plan", json={"steps": [withdraw("A:1#2"), clarified]}).status_code == 200
     assert member.get(f"/rule-questionnaires/{first['id']}").json()["closed"] is True
     assert owner.post("/rule-questionnaires/cards", json=send([card("A:1#4")])).json()["error"] == "questionnaire_closed"
 
@@ -113,23 +133,19 @@ def test_a_plan_takes_effect_whole_or_not_at_all(auth_store_factory, tmp_path):
     documents = [{"key": "A", "title": "A 文件", "clauses": [{"id": "A:1", "category": "", "text": "须“已签名”"}]}]
     revision = {"step": "revision", "body": {"version": "v7.0", "revision": 0, "base": None, "documents": documents, "changes": {}, "origin": "clarification"}}
     clarified = {"step": "clarified", "body": {"version": "v7.0", "revision": 0}}
-    reading = {"checks": ["签名栏"], "passes": ["有“已签名”"], "fails": ["没有签名"], "manual": [], "facts": []}
-
-    def readings(value):
-        return {"step": "readings", "body": {"version": "v7.0", "revision": 0, "readings": {"A:1": value}}}
+    missing = {"step": "withdraw", "body": {"version": "v7.0", "cards": [{"key": "A:1#9", "reason": "产品负责人 2026-12-03：不再问"}]}}
 
     # A later step that does not hold: the revision before it is not written either.
-    refused = owner.post("/rulebooks/uaes/plan", json={"steps": [revision, clarified, readings({**reading, "passes": ["有签名"]})]})
-    assert refused.status_code == 400 and refused.json()["error"] == "invalid_clause_reading", refused.json()
+    refused = owner.post("/rulebooks/uaes/plan", json={"steps": [revision, missing, clarified]})
+    assert refused.status_code == 400 and refused.json()["error"] == "question_not_found", refused.json()
     assert owner.get("/rulebooks/uaes").json()["revisions"] == []
     # A step checked without the step it needs is refused, and nothing is written.
     alone = owner.post("/rulebooks/uaes/plan", json={"steps": [clarified]})
     assert alone.status_code == 409 and alone.json()["error"] == "plan_step_requires_revision"
     assert owner.post("/rulebooks/uaes/plan", json={"steps": [clarified, revision]}).json()["error"] == "invalid_rulebook_plan"
     # Only the first step checked: it alone takes effect, and the rest is recorded as left for later.
-    first = owner.post("/rulebooks/uaes/plan", json={"steps": [revision], "unselected": ["clarified", "readings"], "reason": "解读还要再看"})
+    first = owner.post("/rulebooks/uaes/plan", json={"steps": [revision], "unselected": ["clarified"], "reason": "还要再看一遍"})
     assert first.status_code == 200 and first.json()["done"] == ["revision"] and first.json()["revision"]["clarified"] is False
-    assert owner.post("/rulebooks/uaes/plan", json={"steps": [readings(reading)]}).json()["error"] == "plan_step_requires_clarified"
-    # The rest in one confirmation.
-    rest = owner.post("/rulebooks/uaes/plan", json={"steps": [clarified, readings(reading)]})
-    assert rest.status_code == 200 and rest.json()["revision"]["clarified"] and rest.json()["revision"]["documents"][0]["clauses"][0]["reading"] == reading
+    # The rest in another confirmation.
+    rest = owner.post("/rulebooks/uaes/plan", json={"steps": [clarified]})
+    assert rest.status_code == 200 and rest.json()["revision"]["clarified"]

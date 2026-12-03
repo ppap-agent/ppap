@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[3]
 SOURCES = [ROOT / "packages/product/src/product/workflow.py", ROOT / "packages/product/src/product/clarification.py"]
 CODE_SOURCES = [*SOURCES, *(ROOT / "apps/api/src/api").glob("mcp_*.py"), ROOT / "apps/api/src/api/intents.py"]
 # Actions that take what the person gives: they must say in what form.
-NEEDS_INPUT = {"add_source", "replace_source", "submit_clauses", "submit_review", "submit_reading", "propose_text", "keep_text", "ask_further", "answer"}
+NEEDS_INPUT = {"add_source", "replace_source", "submit_clauses", "submit_review", "propose_text", "keep_text", "ask_further", "keep_card", "withdraw_card", "answer"}
 NEXT = {"user_action", "call_tool", "wait", "recover", "blocked"}
 
 

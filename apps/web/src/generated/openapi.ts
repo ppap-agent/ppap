@@ -1874,23 +1874,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/rulebooks/{customer_id}/{version}/{revision}/readings": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /** Save Rulebook Readings */
-        put: operations["save_rulebook_readings_rulebooks__customer_id___version___revision__readings_put"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/rulebooks/{customer_id}/plan": {
         parameters: {
             query?: never;
@@ -4150,7 +4133,7 @@ export interface components {
             /** Body */
             body: unknown;
             /** Depends On */
-            depends_on: ("revision" | "cards" | "clarified" | "readings")[];
+            depends_on: ("revision" | "withdraw" | "cards" | "clarified")[];
             /** Details */
             details: components["schemas"]["IntentDetail"][];
             /** External */
@@ -4159,7 +4142,7 @@ export interface components {
              * Id
              * @enum {string}
              */
-            id: "revision" | "cards" | "clarified" | "readings";
+            id: "revision" | "withdraw" | "cards" | "clarified";
             /** Summary */
             summary: string[];
             /** Title */
@@ -4999,7 +4982,6 @@ export interface components {
             digest: string;
             /** Id */
             id: string;
-            reading: components["schemas"]["RulebookClauseReading"] | null;
             /** Text */
             text: string;
         };
@@ -5015,19 +4997,6 @@ export interface components {
             /** Sources */
             sources?: components["schemas"]["RulebookChangeSource"][] | null;
         };
-        /** RulebookClauseReading */
-        RulebookClauseReading: {
-            /** Checks */
-            checks: string[];
-            /** Facts */
-            facts: components["schemas"]["RulebookReadingFact"][];
-            /** Fails */
-            fails: string[];
-            /** Manual */
-            manual: string[];
-            /** Passes */
-            passes: string[];
-        };
         /** RulebookDocument */
         RulebookDocument: {
             /** Clauses */
@@ -5040,17 +5009,10 @@ export interface components {
         /** RulebookPlanReceipt */
         RulebookPlanReceipt: {
             /** Done */
-            done: ("revision" | "cards" | "clarified" | "readings")[];
+            done: ("revision" | "withdraw" | "cards" | "clarified")[];
             revision: components["schemas"]["RulebookRevisionView"];
             /** Unselected */
-            unselected: ("revision" | "cards" | "clarified" | "readings")[];
-        };
-        /** RulebookReadingFact */
-        RulebookReadingFact: {
-            /** Fact */
-            fact: string;
-            /** Sources */
-            sources: components["schemas"]["RulebookChangeSource"][];
+            unselected: ("revision" | "withdraw" | "cards" | "clarified")[];
         };
         /** RulebookRevisionList */
         RulebookRevisionList: {
@@ -5294,6 +5256,7 @@ export interface components {
             sources: components["schemas"]["RuleQuestionSource"][];
             /** Why */
             why: string;
+            withdrawn?: components["schemas"]["RuleQuestionWithdrawal"] | null;
         };
         /** RuleQuestionAnswer */
         RuleQuestionAnswer: {
@@ -5423,6 +5386,16 @@ export interface components {
             quotes: string[];
             /** Text */
             text: string;
+        };
+        /**
+         * RuleQuestionWithdrawal
+         * @description A card a platform operator withdrew on a recorded decision (#375): it takes no more answers.
+         */
+        RuleQuestionWithdrawal: {
+            /** At */
+            at: string;
+            /** Reason */
+            reason: string;
         };
         /** RulesList */
         RulesList: {
@@ -10300,71 +10273,6 @@ export interface operations {
             };
         };
     };
-    save_rulebook_readings_rulebooks__customer_id___version___revision__readings_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                customer_id: string;
-                revision: number;
-                version: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": {
-                    /** Readings */
-                    readings: {
-                        [key: string]: {
-                            /** Checks */
-                            checks: string[];
-                            /** Facts */
-                            facts: {
-                                /** Fact */
-                                fact: string;
-                                /** Sources */
-                                sources: {
-                                    /** Answerers */
-                                    answerers?: string[] | null;
-                                    /** Question Key */
-                                    question_key?: string | null;
-                                    /** Ruling */
-                                    ruling?: string | null;
-                                }[];
-                            }[];
-                            /** Fails */
-                            fails: string[];
-                            /** Manual */
-                            manual: string[];
-                            /** Passes */
-                            passes: string[];
-                        };
-                    };
-                };
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RulebookRevisionView"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     apply_rulebook_plan_rulebooks__customer_id__plan_post: {
         parameters: {
             query?: never;
@@ -10389,13 +10297,13 @@ export interface operations {
                          * Step
                          * @enum {string}
                          */
-                        step: "revision" | "cards" | "clarified" | "readings";
+                        step: "revision" | "withdraw" | "cards" | "clarified";
                     }[];
                     /**
                      * Unselected
                      * @default []
                      */
-                    unselected?: ("revision" | "cards" | "clarified" | "readings")[];
+                    unselected?: ("revision" | "withdraw" | "cards" | "clarified")[];
                 };
             };
         };

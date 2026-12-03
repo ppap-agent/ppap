@@ -17,7 +17,7 @@ from api import web_contract as wc
 from api.signing import signing
 
 HEADERS = {"Cache-Control": "private, no-store"}
-CONFLICTS = {"idempotency_conflict", "questionnaire_closed", "answer_revision_conflict", "question_exists"}
+CONFLICTS = {"idempotency_conflict", "questionnaire_closed", "answer_revision_conflict", "question_exists", "question_withdrawn"}
 
 
 class RuleQuestionnaireRulebook(BaseModel):
@@ -87,6 +87,13 @@ class RuleQuestionAnswer(RuleAnswerRevision):
     history: list[RuleAnswerRevision]
 
 
+class RuleQuestionWithdrawal(BaseModel):
+    """A card a platform operator withdrew on a recorded decision (#375): it takes no more answers."""
+
+    reason: str
+    at: str
+
+
 class RuleQuestion(BaseModel):
     key: str
     group: Literal["common", "conclusion", "general", "clause"]
@@ -101,6 +108,7 @@ class RuleQuestion(BaseModel):
     relayed: RuleQuestionRelayed | None
     # The card this one asks further about, when its answers left something open.
     follows: str | None = None
+    withdrawn: RuleQuestionWithdrawal | None = None
     answers: list[RuleQuestionAnswer]
 
 

@@ -85,7 +85,7 @@ export function RuleQuestionnairePage({questionnaireId}: {questionnaireId: strin
       {view.answer_alerts && <AnswerAlertsSetting questionnaireId={view.id} alerts={view.answer_alerts} onChange={alerts => setView(current => current && {...current, answer_alerts: alerts})}/>}
       <nav aria-label="分组"><ul className="grid gap-1">{groups.map(group => <li key={group.key}>
         <button type="button" aria-current={group.key === active ? 'true' : undefined} aria-describedby={`rq-nav-${group.key}`} onClick={() => jump(group.key)} className={`flex h-10 w-full items-center justify-between rounded-md px-3 text-left text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50 ${group.key === active ? 'bg-primary-soft font-semibold text-primary' : 'hover:bg-muted'}`}>
-          {group.label}<span id={`rq-nav-${group.key}`} className="tabular-nums">{group.answered} / {group.questions.length}</span>
+          {group.label}<span id={`rq-nav-${group.key}`} className="tabular-nums">{group.answered} / {group.total}</span>
         </button>
       </li>)}</ul></nav>
     </aside>
@@ -95,8 +95,8 @@ export function RuleQuestionnairePage({questionnaireId}: {questionnaireId: strin
       {notice && <p role="status" className="text-sm">{notice}</p>}
       {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
       {groups.map(group => <section key={group.key} id={`rq-group-${group.key}`} aria-labelledby={`rq-group-${group.key}-title`} className="grid scroll-mt-4 gap-4">
-        <div className="flex flex-wrap items-baseline gap-3"><h2 id={`rq-group-${group.key}-title`} className="text-base font-semibold">{group.label}</h2><span className="text-sm tabular-nums text-muted-foreground">{progress({answered: group.answered, total: group.questions.length})}</span></div>
-        {group.questions.map(question => <QuestionCard key={question.key} question={question} questionnaireId={view.id} closed={view.closed} onSaved={receipt => setView(current => current && applyReceipt(current, receipt))} onConflict={conflict}/>)}
+        <div className="flex flex-wrap items-baseline gap-3"><h2 id={`rq-group-${group.key}-title`} className="text-base font-semibold">{group.label}</h2><span className="text-sm tabular-nums text-muted-foreground">{progress(group)}</span></div>
+        {group.questions.map(question => <QuestionCard key={question.key} question={question} questionnaireId={view.id} closed={view.closed || Boolean(question.withdrawn)} onSaved={receipt => setView(current => current && applyReceipt(current, receipt))} onConflict={conflict}/>)}
       </section>)}
     </div>
   </div>
@@ -200,6 +200,7 @@ function QuestionCard({question, questionnaireId, closed, onSaved, onConflict}: 
       </div>}
     </div>
     <div className="grid min-w-0 content-start gap-4 text-sm xl:border-l xl:pl-8">
+      {question.withdrawn && <Alert><AlertTitle>这张卡片已结掉，不用再答</AlertTitle><AlertDescription><p className="whitespace-pre-wrap break-words">依据：{question.withdrawn.reason}</p><p className="text-xs text-muted-foreground"><time dateTime={question.withdrawn.at}>{displayTime(question.withdrawn.at)}</time></p></AlertDescription></Alert>}
       {(closed || !editing) && <div className="grid gap-2"><h4 className="font-semibold">我的答复</h4>
         {own ? <ul><AnswerRow question={question} answer={own}/></ul> : <p className="text-muted-foreground">没有作答。</p>}
         {!closed && own && <Button type="button" variant="secondary" size="sm" className="justify-self-start" onClick={edit}>修改我的答复</Button>}

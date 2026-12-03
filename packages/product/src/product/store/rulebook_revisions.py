@@ -112,19 +112,17 @@ def list_revisions(store, principal, customer_id: str, root: Path) -> dict:
 
 
 def read_revision(store, principal, customer_id: str, version: str, revision: int, root: Path) -> dict | None:
-    """One revision: its clauses by document type, each with how it changed, on what grounds, and its reading."""
+    """One revision: its clauses by document type, each with how it changed and on what grounds."""
     with store._conn() as conn, conn.transaction():
         _member(conn, principal)
         head = _head(conn, principal.tenant_id, customer_id, version, revision)
         if head is None:
             return None
         documents = _documents(conn, head[0])
-        readings = dict(conn.execute("SELECT clause_id, reading FROM product.rule_clause_readings WHERE revision_id=%s", (head[0],)).fetchall())
         changes = head[3] or {}
         for document in documents:
             for clause in document["clauses"]:
                 clause["change"] = changes.get(clause["id"])
-                clause["reading"] = rulebooks.stored_reading(readings.get(clause["id"]))
                 clause["digest"] = rulebooks.clause_digest(clause["text"])
                 clause["checker"] = checker_wordings.has_checker(customer_id, clause["id"], clause["digest"])
         return {**_summary(head, customer_id, version, revision, documents), "documents": documents}
@@ -132,7 +130,7 @@ def read_revision(store, principal, customer_id: str, version: str, revision: in
 
 def create_revision(store, principal, customer_id: str, payload: Any, root: Path) -> dict:
     """Write one revision, once. The same content again is the revision already written; other content under the same
-    name is refused. The revision after another in the same version closes that one's questionnaire."""
+    name is refused. The questionnaires of earlier revisions stay open: their unanswered cards can still be answered (#375)."""
     with store._conn() as conn, conn.transaction():
         _member(conn, principal)
         version, revision = write_revision(conn, principal, customer_id, payload)
@@ -174,12 +172,6 @@ def write_revision(conn, principal, customer_id: str, payload: Any) -> tuple[str
             raise ValueError("rulebook_revision_exists")
     else:
         _insert(conn, principal.tenant_id, principal.user_id, customer_id, version, revision, base, documents, changes, origin)
-        if revision > 0:
-            conn.execute(
-                """UPDATE product.rule_questionnaires SET closed_at=now()
-                   WHERE tenant_id=%s AND customer_id=%s AND rulebook_version=%s AND rulebook_revision=%s AND closed_at IS NULL""",
-                (principal.tenant_id, customer_id, version, revision - 1),
-            )
     return version, revision
 
 
@@ -193,57 +185,44 @@ def clarify(store, principal, customer_id: str, version: str, revision: int, roo
     return found
 
 
-def save_readings(store, principal, customer_id: str, version: str, revision: int, payload: Any, root: Path) -> dict:
-    """Put a reading beside clauses of a clarified revision. A clause's reading is written once."""
-    with store._conn() as conn, conn.transaction():
-        _member(conn, principal)
-        write_readings(conn, principal, customer_id, version, revision, payload)
-    found = read_revision(store, principal, customer_id, version, revision, root)
-    assert found is not None
-    return found
-
-
 def mark_clarified(conn, principal, customer_id: str, version: str, revision: int) -> None:
+    """Nothing is left to ask on the version: the revision is marked clarified and the version's questionnaires close,
+    their answers kept. A card still before the customer, unanswered and not withdrawn, keeps it from closing (#375)."""
     head = _head(conn, principal.tenant_id, customer_id, version, revision)
     if head is None:
         raise KeyError("missing")
+    waiting = conn.execute(
+        """SELECT q.question_key FROM product.rule_questions q JOIN product.rule_questionnaires n ON n.id = q.questionnaire_id
+           WHERE n.tenant_id=%s AND n.customer_id=%s AND n.rulebook_version=%s AND n.rulebook_revision<=%s AND n.closed_at IS NULL
+             AND q.withdrawn IS NULL
+             AND NOT EXISTS (SELECT 1 FROM product.rule_question_answers a WHERE a.questionnaire_id = q.questionnaire_id AND a.question_key = q.question_key)
+           ORDER BY q.question_key LIMIT 5""",
+        (principal.tenant_id, customer_id, version, revision),
+    ).fetchall()
+    if waiting:
+        raise ValueError("open_cards_remain:" + "、".join(row[0] for row in waiting))
     conn.execute("UPDATE product.rulebook_revisions SET clarified_at=now() WHERE id=%s AND clarified_at IS NULL", (head[0],))
+    conn.execute(
+        "UPDATE product.rule_questionnaires SET closed_at=now() WHERE tenant_id=%s AND customer_id=%s AND rulebook_version=%s AND rulebook_revision<=%s AND closed_at IS NULL",
+        (principal.tenant_id, customer_id, version, revision),
+    )
 
 
-def write_readings(conn, principal, customer_id: str, version: str, revision: int, payload: Any) -> None:
-    """`save_readings` inside the caller's transaction; the caller has checked membership."""
-    readings = payload.get("readings") if isinstance(payload, dict) and set(payload) == {"readings"} else None
-    if not isinstance(readings, dict) or not readings:
-        raise ValueError("invalid_clause_readings")
-    head = _head(conn, principal.tenant_id, customer_id, version, revision)
-    if head is None:
-        raise KeyError("missing")
-    if head[7] is None:
-        raise ValueError("rulebook_revision_not_clarified")
-    clauses = rulebooks.clauses_of(_documents(conn, head[0]))
-    stored = conn.execute("SELECT clause_id, reading FROM product.rule_clause_readings WHERE revision_id=%s", (head[0],)).fetchall()
-    existing = {clause: rulebooks.stored_reading(reading) for clause, reading in stored}
-    for clause, reading in readings.items():
-        if clause not in clauses:
-            raise ValueError("invalid_clause_readings")
-        problems = rulebooks.reading_problems(clauses[clause]["text"], reading)
-        if problems:
-            raise ValueError(f"invalid_clause_reading:{clause}：" + "；".join(problems)[:800])
-        if clause in existing:
-            if existing[clause] != reading:
-                raise ValueError("clause_reading_exists")
-            continue
-        conn.execute("INSERT INTO product.rule_clause_readings(revision_id, clause_id, reading) VALUES (%s,%s,%s)", (head[0], clause, Jsonb(reading)))
+PLAN_STEPS = ("revision", "withdraw", "cards", "clarified")
 
 
-PLAN_STEPS = ("revision", "cards", "clarified", "readings")
+def _latest(conn, tenant_id: str, customer_id: str, version: str) -> tuple[str, int]:
+    row = conn.execute("SELECT max(revision) FROM product.rulebook_revisions WHERE tenant_id=%s AND customer_id=%s AND version=%s", (tenant_id, customer_id, version)).fetchone()
+    if row is None or row[0] is None:
+        raise ValueError("plan_step_requires_revision:withdraw")
+    return version, row[0]
 
 
 def apply_plan(store, principal, customer_id: str, payload: Any, root: Path) -> dict:
     """The steps a platform operator checked in one confirmation (#351), in one transaction: all take effect or none.
     Each step needs what comes before it, already written or written earlier in this plan: cards and "clarified" a
-    revision that exists, readings a revision that is clarified. Steps left unchecked, and why, are only recorded with
-    the request; they come back as the next plan."""
+    revision that exists. Withdrawing cards (#375) acts on the version's questionnaires, whichever revision asked them.
+    Steps left unchecked, and why, are only recorded with the request; they come back as the next plan."""
     from product.store import rule_questionnaires
 
     if not isinstance(payload, dict) or not set(payload) <= {"steps", "unselected", "reason"} or not isinstance(payload.get("steps"), list) or not payload["steps"]:
@@ -266,6 +245,12 @@ def apply_plan(store, principal, customer_id: str, payload: Any, root: Path) -> 
                 if kind == "revision":
                     target = write_revision(conn, principal, customer_id, body)
                     continue
+                if kind == "withdraw":
+                    if target is not None and body.get("version") != target[0]:
+                        raise ValueError("invalid_rulebook_plan")
+                    rule_questionnaires.withdraw_cards(conn, principal, customer_id, body)
+                    target = target or _latest(conn, principal.tenant_id, customer_id, body["version"])
+                    continue
                 at = (body.get("version"), body.get("revision")) if kind != "cards" else ((body.get("rulebook") or {}).get("version"), (body.get("rulebook") or {}).get("revision"))
                 if not isinstance(at[0], str) or type(at[1]) is not int or (target is not None and at != target):
                     raise ValueError("invalid_rulebook_plan")
@@ -276,16 +261,10 @@ def apply_plan(store, principal, customer_id: str, payload: Any, root: Path) -> 
                     if body.get("customer_id") != customer_id:
                         raise ValueError("invalid_rulebook_plan")
                     rule_questionnaires.put_cards(conn, principal, body)
-                elif kind == "clarified":
+                else:
                     if set(body) != {"version", "revision"}:
                         raise ValueError("invalid_rulebook_plan")
                     mark_clarified(conn, principal, customer_id, *target)
-                else:
-                    if set(body) != {"version", "revision", "readings"}:
-                        raise ValueError("invalid_rulebook_plan")
-                    if _head(conn, principal.tenant_id, customer_id, *target)[7] is None:
-                        raise ValueError("plan_step_requires_clarified:readings")
-                    write_readings(conn, principal, customer_id, *target, {"readings": body["readings"]})
             except ValueError as exc:
                 code, _, detail = str(exc).partition(":")
                 raise ValueError(f"{code}:{kind}" + (f"：{detail}" if detail and not code.startswith("plan_step") else "")) from None

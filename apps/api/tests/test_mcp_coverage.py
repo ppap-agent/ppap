@@ -77,7 +77,6 @@ LEFT_TO_WEB = {
     "/rule-questionnaires/cards": "单步发卡留给线下与网页；MCP 的澄清按计划一次确认（/rulebooks/{}/plan）",
     "/rulebooks/{}/revisions": "单步写修订留给线下导入与网页；MCP 的澄清按计划一次确认（/rulebooks/{}/plan）",
     "/rulebooks/{}/{}/{}/clarified": "单步标已澄清留给网页；MCP 的澄清按计划一次确认（/rulebooks/{}/plan）",
-    "/rulebooks/{}/{}/{}/readings": "单步发布解读留给网页；MCP 的澄清按计划一次确认（/rulebooks/{}/plan）",
     "/rule-questionnaires/{}/answers/": "网页按操作编号读回一次作答；MCP 用同一 request_id 读回",
     "/rule-questionnaires/{}/answer-alerts": "「这个版本不再提醒」是本人在网页规则页的设置",
     "/suites": "平台运营查看与采用检查程序的内部入口",

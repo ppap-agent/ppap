@@ -30,10 +30,11 @@ export function choiceLabel(question: Pick<Question, 'options' | 'relayed'>, cho
   return question.options.find(option => option.key === choice)?.label ?? ''
 }
 
+/** Each group's cards; a withdrawn card is still shown but, as in the questionnaire's own count, not one to answer. */
 export function groupQuestions(questions: Question[]) {
   return questionGroups.map(group => {
     const rows = questions.filter(question => question.group === group.key)
-    return {...group, questions: rows, answered: rows.filter(question => question.answers.length > 0).length}
+    return {...group, questions: rows, total: rows.filter(question => !question.withdrawn).length, answered: rows.filter(question => question.answers.length > 0).length}
   }).filter(group => group.questions.length > 0)
 }
 

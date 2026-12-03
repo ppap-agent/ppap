@@ -1,5 +1,5 @@
 """Rulebook revisions: every member of the enterprise reads its own; platform operators write a revision once, mark it
-clarified and put readings beside its clauses. A call delegated through MCP writes only what the person approved."""
+clarified and withdraw cards a recorded decision settles. A call delegated through MCP writes only what the person approved."""
 
 from __future__ import annotations
 
@@ -60,27 +60,12 @@ class RulebookClauseChange(BaseModel):
     sources: list[RulebookChangeSource] | None = None
 
 
-class RulebookReadingFact(BaseModel):
-    fact: str
-    sources: list[RulebookChangeSource]
-
-
-class RulebookClauseReading(BaseModel):
-    checks: list[str]
-    passes: list[str]
-    fails: list[str]
-    manual: list[str]
-    # Facts of this clause alone that people settled, each with its source (docs/rules.md「解读」).
-    facts: list[RulebookReadingFact]
-
-
 class RulebookClause(BaseModel):
     id: str
     category: str
     text: str
     digest: str
     change: RulebookClauseChange | None
-    reading: RulebookClauseReading | None
     # An installed checker program is written against this very wording.
     checker: bool
 
@@ -104,16 +89,12 @@ class RulebookRevisionRequest(BaseModel):
     origin: Literal["local", "clarification"]
 
 
-class RulebookReadingsRequest(BaseModel):
-    readings: dict[str, RulebookClauseReading]
-
-
-PlanStep = Literal["revision", "cards", "clarified", "readings"]
+PlanStep = Literal["revision", "withdraw", "cards", "clarified"]
 
 
 class RulebookPlanStep(BaseModel):
     step: PlanStep
-    # The step's own request: a revision, cards on one, or the revision to mark clarified or put readings beside.
+    # The step's own request: a revision, the cards to withdraw and why, cards on one, or the revision to mark clarified.
     body: dict[str, Any]
 
 
@@ -147,7 +128,7 @@ def register_rulebook_routes(app: FastAPI, store, principal_of, settings) -> Non
             return JSONResponse({"error": "rulebook_revision_not_found"}, status_code=404, headers=HEADERS)
         except ValueError as exc:
             code, _, detail = str(exc).partition(":")
-            conflict = code in {"rulebook_revision_exists", "clause_reading_exists"} or code.startswith("plan_step_requires")
+            conflict = code in {"rulebook_revision_exists", "questionnaire_closed", "question_answered", "question_withdrawn", "open_cards_remain"} or code.startswith("plan_step_requires")
             return JSONResponse({"error": code, **({"detail": detail} if detail else {})}, status_code=409 if conflict else 400, headers=HEADERS)
         if found is None:
             return JSONResponse({"error": "rulebook_revision_not_found"}, status_code=404, headers=HEADERS)
@@ -170,10 +151,6 @@ def register_rulebook_routes(app: FastAPI, store, principal_of, settings) -> Non
     @app.post("/rulebooks/{customer_id}/{version}/{revision}/clarified", dependencies=[Depends(signing)], response_model=RulebookRevisionView)
     def clarify_rulebook_revision(customer_id: str, version: str, revision: int, request: Request):
         return call(request, lambda principal: revisions.clarify(store, principal, customer_id, version, revision, root), write=True)
-
-    @app.put("/rulebooks/{customer_id}/{version}/{revision}/readings", dependencies=[Depends(signing)], response_model=RulebookRevisionView, openapi_extra=wc.openapi_body(RulebookReadingsRequest))
-    def save_rulebook_readings(customer_id: str, version: str, revision: int, request: Request, body: Any = Body(...)):
-        return call(request, lambda principal: revisions.save_readings(store, principal, customer_id, version, revision, body, root), write=True)
 
     @app.post("/rulebooks/{customer_id}/plan", dependencies=[Depends(signing)], response_model=RulebookPlanReceipt, openapi_extra=wc.openapi_body(RulebookPlanRequest))
     def apply_rulebook_plan(customer_id: str, request: Request, body: Any = Body(...)):

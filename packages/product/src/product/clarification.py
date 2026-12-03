@@ -5,10 +5,12 @@
     project(task_id, state, facts) -> view    what a client sees: the phase, progress, issues and the next action
 
 The loop: review every clause of the current revision; put the questions found before the customer; turn their answers
-into clearer wording; confirm that as the next revision; repeat until nothing is open; then write a reading beside each
-clause. `state` holds only what people prepared here and nobody else owns yet (reviews, proposed wording, readings
-waiting for confirmation). Everything confirmed is read from its owner as `facts`: the revisions, the questionnaires and
-their answers. So the task never runs ahead of what was approved, and a new answer or a new revision shows by itself.
+into clearer wording; confirm that as the next revision; repeat until nothing is open. A card stays before the customer
+across revisions until it is answered or withdrawn on a recorded decision (#375); a card whose clause was reworded is
+checked again first. `state` holds only what people prepared here and nobody else owns yet (reviews, proposed wording,
+withdrawals waiting for confirmation). Everything confirmed is read from its owner as `facts`: the revisions, the
+questionnaires and their answers. So the task never runs ahead of what was approved, and a new answer or a new revision
+shows by itself.
 
 Clauses do not depend on each other: each ends reviewed or as an issue, and one rejected review holds back no other
 clause. Rounds do depend on each other: the next revision starts from the confirmed one before it.
@@ -49,7 +51,8 @@ def new_state(customer: str, version: str) -> dict:
         "settled": {},  # card key -> {how, by, ...}: an answered card that has been dealt with
         "follow_ups": {},  # card key -> card: a further question on an answered card
         "proposals": {},  # clause -> {revision, digest, text, kind, note, sources, by}
-        "readings": {},  # clause -> {digest, reading, by}
+        "rechecked": {},  # card key -> {texts, reason, by}: a card on reworded clauses that still stands on these texts
+        "withdrawals": {},  # card key -> {reason, by}: a sent card to withdraw in the next confirmation
         "decisions": {},  # request_id -> [issue_id, action_id]
     }
 
@@ -77,8 +80,10 @@ def apply(state: dict, event: dict) -> dict:
     elif kind == "asked_further":
         state["follow_ups"][event["card"]["key"]] = event["card"]
         state["settled"][event["card"]["follows"]] = {"how": "asked_further", "by": event["by"]}
-    elif kind == "read":
-        state["readings"][event["clause"]] = {key: event[key] for key in ("digest", "reading", "by")}
+    elif kind == "card_kept":
+        state.setdefault("rechecked", {})[event["card"]] = {key: event[key] for key in ("texts", "reason", "by")}
+    elif kind == "card_withdrawn":
+        state.setdefault("withdrawals", {})[event["card"]] = {key: event[key] for key in ("reason", "by")}
     else:
         raise Rejected("unknown_event")
     if event.get("request_id"):
@@ -119,7 +124,7 @@ class Invalid(Rejected):
 
 
 CONFIRM = {"confirm_plan"}
-PREPARE = {"submit_clauses", "submit_review", "propose_text", "keep_text", "ask_further", "submit_reading", "add_finding"}
+PREPARE = {"submit_clauses", "submit_review", "propose_text", "keep_text", "ask_further", "add_finding", "keep_card", "withdraw_card"}
 
 
 def _words(value: Any, limit: int) -> str:
@@ -142,24 +147,20 @@ def decide(state: dict, facts: dict, issue: dict, action_id: str, value: Any, by
             "documents": [{"key": d["key"], "title": d["title"].strip(), "clauses": [{"id": c["id"], "category": c["category"], "text": c["text"]} for c in d["clauses"]]} for d in documents],
             "by": by,
         }
-    if action_id in {"submit_review", "submit_reading"}:
-        # Reviews and readings are prepared on the wording the next confirmation freezes, before it is frozen (#351).
+    if action_id == "submit_review":
+        # Reviews are prepared on the wording the next confirmation freezes, before it is frozen (#351).
         goal = target(state, facts)
         assert goal is not None
         clause = next(row for row in clauses(goal) if row["id"] == issue["subject"]["key"])
-        if action_id == "submit_review":
-            review = {**value, "schema": value.get("schema", REVIEW_SCHEMA)}
-            errors, findings = _check_review()(Path("."), review, {"id": clause["id"], "text": clause["text"]})
-            if errors:
-                raise Invalid("review_rejected", errors)
-            return {"type": "reviewed", "clause": clause["id"], "digest": clause["digest"], "revision": goal["revision"], "review": review, "findings": findings, "by": by}
-        reading = {part: value.get(part, [] if part == "facts" else None) for part in rulebooks.READING_KEYS}
-        problems = rulebooks.reading_problems(clause["text"], reading)
-        if problems:
-            raise Invalid("reading_rejected", problems)
-        return {"type": "read", "clause": clause["id"], "digest": clause["digest"], "reading": reading, "by": by}
+        review = {**value, "schema": value.get("schema", REVIEW_SCHEMA)}
+        errors, findings = _check_review()(Path("."), review, {"id": clause["id"], "text": clause["text"]})
+        if errors:
+            raise Invalid("review_rejected", errors)
+        return {"type": "reviewed", "clause": clause["id"], "digest": clause["digest"], "revision": goal["revision"], "review": review, "findings": findings, "by": by}
     if action_id == "add_finding":
         return _added_finding(state, facts, value, by)
+    if action_id in {"keep_card", "withdraw_card"}:
+        return _card_decision(state, facts, issue, action_id, value, by)
     assert revision is not None
     key = issue["subject"]["key"] if issue["subject"]["kind"] == "clause" else value.get("clause")
     found = [row for row in clauses(revision) if row["id"] == key]
@@ -253,6 +254,23 @@ def _added(state: dict, clause: dict) -> list[dict]:
     return [row for row in state.get("added", {}).get(clause["id"], []) if row["digest"] == clause["digest"]]
 
 
+def _card_decision(state: dict, facts: dict, issue: dict, action_id: str, value: dict, by: str) -> dict:
+    """A card on reworded clauses kept as still standing on the new wording, or a sent, unanswered card withdrawn on a
+    recorded decision (#375). Withdrawing takes effect only in the next confirmation."""
+    revision = current(state, facts)
+    assert revision is not None
+    rechecking = issue["code"] == "CARD_RECHECK"
+    key = str(issue["subject"]["key"] if rechecking else value.get("card") or "")
+    reason = _words(value.get("reason"), 2000)
+    if action_id == "keep_card":
+        if not rechecking:
+            raise Rejected("action_not_allowed")
+        return {"type": "card_kept", "card": key, "texts": _texts(sent_cards(facts)[key]["card"], revision), "reason": reason, "by": by}
+    if key not in withdrawable(state, facts):
+        raise Invalid("withdrawal_rejected", ["card 要是已发给客户、还没有答复、也没有结掉的一张卡片"])
+    return {"type": "card_withdrawn", "card": key, "reason": reason, "by": by}
+
+
 # ---- what the facts say ------------------------------------------------------------------------------
 
 
@@ -298,16 +316,68 @@ def asked(facts: dict) -> dict[str, dict]:
     return {item: row for row in sorted(facts.get("cards", []), key=lambda row: row["revision"]) for item in row["card"].get("items") or []}
 
 
+def sent_cards(facts: dict) -> dict[str, dict]:
+    """Each card put before the customer on this version, as last sent, by its key."""
+    return {row["card"]["key"]: row for row in sorted(facts.get("cards", []), key=lambda row: row["revision"])}
+
+
+def _open(row: dict) -> bool:
+    """Still before the customer and unanswered: its questionnaire open, the card not withdrawn."""
+    return not row["answers"] and not row.get("withdrawn") and not row["closed"]
+
+
+def _card_clauses(card: dict) -> list[str]:
+    return sorted({item.split("#", 1)[0] for item in card.get("items") or []})
+
+
+def _texts(card: dict, revision: dict) -> dict[str, str]:
+    """The wording, as it reads now, of the clauses a card asks about."""
+    rows = rulebooks.clauses_of(revision["documents"])
+    return {clause: rows[clause]["text"] for clause in _card_clauses(card) if clause in rows}
+
+
+def _reworded(card: dict, revision: dict) -> bool:
+    """A clause the card asks about reads differently now than the wording the card quotes."""
+    asked_on = {source["text"] for source in card.get("sources") or [] if source.get("text")}
+    return bool(asked_on) and any(text not in asked_on for text in _texts(card, revision).values())
+
+
+def kept_cards(state: dict, facts: dict, revision: dict) -> list[dict]:
+    """Cards on reworded clauses, checked again and kept, on the clauses as they read now."""
+    sent = sent_cards(facts)
+    return [sent[key]["card"] for key, row in state.get("rechecked", {}).items() if key in sent and row["texts"] == _texts(sent[key]["card"], revision)]
+
+
+def rechecks(state: dict, facts: dict, revision: dict) -> list[dict]:
+    """Sent cards on reworded clauses still before the customer, not checked again on this wording: each either still
+    stands (kept, its key unchanged) or is answered by the new wording (withdrawn)."""
+    skip = {card["key"] for card in candidate_cards(state, revision)} | {card["key"] for card in kept_cards(state, facts, revision)}
+    sent = sent_cards(facts)
+    skip |= {key for key in state.get("withdrawals", {}) if key in sent and _open(sent[key])} | set(state["settled"])
+    return [row for key, row in sent.items() if key not in skip and not row.get("withdrawn") and not row["closed"] and _reworded(row["card"], revision)]
+
+
+def withdrawable(state: dict, facts: dict) -> list[str]:
+    """Sent cards a recorded decision can still withdraw: unanswered, before the customer, not already to be withdrawn."""
+    return [key for key, row in sent_cards(facts).items() if _open(row) and key not in state.get("withdrawals", {})]
+
+
 def _standing(state: dict, facts: dict, revision: dict) -> dict[str, list[dict]]:
-    """The candidate cards by where they stand: to send, waiting for an answer, answered and still to deal with, done."""
-    sent = asked(facts)
+    """The cards by where they stand: to send, waiting for an answer, answered and still to deal with, done. The cards are
+    the candidates of the current reviews and the cards kept on reworded clauses; a card waits until it is answered or
+    withdrawn, whichever revision asked it (#375)."""
+    by_item, by_key = asked(facts), sent_cards(facts)
+    pending = state.get("withdrawals", {})
     out: dict[str, list[dict]] = {"unsent": [], "waiting": [], "answered": [], "settled": []}
-    for card in candidate_cards(state, revision):
-        row = sent.get(card["key"])
-        if card["key"] in state["settled"]:
+    candidates = candidate_cards(state, revision)
+    known = {card["key"] for card in candidates}
+    rows = [(card, by_item.get(card["key"])) for card in candidates]
+    rows += [(card, by_key.get(card["key"])) for card in kept_cards(state, facts, revision) if card["key"] not in known]
+    for card, row in rows:
+        if card["key"] in state["settled"] or row is not None and (row.get("withdrawn") or row["card"]["key"] in pending and not row["answers"]):
             out["settled"].append(card)
-        elif row is None or (not row["answers"] and row["revision"] != revision["revision"]):
-            out["unsent"].append(card)  # never asked, or asked on an earlier revision and never answered
+        elif row is None or (not row["answers"] and row["closed"]):
+            out["unsent"].append(card)  # never asked, or asked on a questionnaire closed before it was answered
         elif not row["answers"]:
             out["waiting"].append(card)
         else:
@@ -320,11 +390,6 @@ def proposals(state: dict, revision: dict) -> dict[str, dict]:
     """Proposed wording for the current revision's clauses as they read now."""
     digests = {clause["id"]: clause["digest"] for clause in clauses(revision)}
     return {clause: row for clause, row in state["proposals"].items() if row["revision"] == revision["revision"] and digests.get(clause) == row["digest"]}
-
-
-def pending_readings(state: dict, revision: dict) -> dict[str, dict]:
-    """Readings prepared here for clauses that have none confirmed yet."""
-    return {clause["id"]: state["readings"][clause["id"]] for clause in clauses(revision) if not clause.get("reading") and state["readings"].get(clause["id"], {}).get("digest") == clause["digest"]}
 
 
 def next_revision(state: dict, revision: dict) -> dict:
@@ -355,7 +420,7 @@ def _as_revision(version: str, number: int, documents: list[dict], changes: dict
         {
             "key": document["key"],
             "title": document["title"],
-            "clauses": [{**clause, "digest": rulebooks.clause_digest(clause["text"]), "change": (changes or {}).get(clause["id"]), "reading": None} for clause in document["clauses"]],
+            "clauses": [{**clause, "digest": rulebooks.clause_digest(clause["text"]), "change": (changes or {}).get(clause["id"])} for clause in document["clauses"]],
         }
         for document in documents
     ]
@@ -372,7 +437,7 @@ def _open_answers(state: dict, facts: dict, revision: dict) -> dict[str, list[di
 
 def target(state: dict, facts: dict) -> dict | None:
     """What the next confirmation freezes or acts on: the submitted draft as revision 0, the current revision with its
-    proposed wording as the next one, or the current revision itself. Reviews and readings are prepared on it."""
+    proposed wording as the next one, or the current revision itself. Reviews are prepared on it."""
     revision = current(state, facts)
     if revision is None:
         return None if state["draft"] is None else _as_revision(state["version"], 0, state["draft"]["documents"])
@@ -399,19 +464,25 @@ def plan(state: dict, facts: dict) -> list[dict]:
         )
         steps.append({"id": "revision", "external": False, "depends_on": [], "body": body})
     first = ["revision"] if steps else []
+    sent = sent_cards(facts)
+    withdrawing = sorted(key for key in state.get("withdrawals", {}) if key in sent and _open(sent[key]))
+    if withdrawing:
+        cards = [{"key": key, "reason": state["withdrawals"][key]["reason"]} for key in withdrawing]
+        steps.append({"id": "withdraw", "external": True, "depends_on": [], "body": {"version": version, "cards": cards}})
     standing = _standing(state, facts, goal)
+    still_open = [key for key, row in sent.items() if _open(row) and key not in withdrawing]
+    now = current(state, facts)
+    still_open += [row["card"]["key"] for row in rechecks(state, facts, now)] if now is not None else []
     if standing["unsent"]:
-        cards = {"customer_id": state["customer"], "rulebook": {"version": version, "revision": number}, "cards": standing["unsent"]}
-        steps.append({"id": "cards", "external": True, "depends_on": first, "body": cards})
-    elif not goal["clarified"] and not standing["waiting"]:
-        steps.append({"id": "clarified", "external": False, "depends_on": first, "body": {"version": version, "revision": number}})
-    readings = {clause: entry["reading"] for clause, entry in pending_readings(state, goal).items()}
-    if readings and (goal["clarified"] or steps and steps[-1]["id"] == "clarified"):
-        steps.append({"id": "readings", "external": False, "depends_on": [] if goal["clarified"] else ["clarified"], "body": {"version": version, "revision": number, "readings": readings}})
+        body = {"customer_id": state["customer"], "rulebook": {"version": version, "revision": number}, "cards": standing["unsent"]}
+        steps.append({"id": "cards", "external": True, "depends_on": first, "body": body})
+    elif not goal["clarified"] and not standing["waiting"] and not still_open:
+        needs = first + (["withdraw"] if withdrawing else [])
+        steps.append({"id": "clarified", "external": False, "depends_on": needs, "body": {"version": version, "revision": number}})
     return steps
 
 
-STEP_NAMES = {"revision": "冻结修订", "cards": "发问题卡片给客户", "clarified": "标记已澄清", "readings": "发布解读"}
+STEP_NAMES = {"revision": "冻结修订", "withdraw": "结掉卡片", "cards": "发问题卡片给客户", "clarified": "标记已澄清"}
 
 
 # ---- issues ------------------------------------------------------------------------------------------
@@ -467,42 +538,21 @@ FOLLOW_UP_INPUT = {
     },
     "required": ["follows", "question", "why"],
 }
-READING_INPUT = {
+KEEP_CARD_INPUT = {"type": "object", "properties": {"reason": {"type": "string", "description": "Why the new wording still leaves the card's question open."}}, "required": ["reason"]}
+RECHECK_WITHDRAW_INPUT = {
     "type": "object",
-    "description": (
-        "How the clause is judged (docs/rules.md「解读」), for the customer and for an auditing agent to read: plain sentences, every quoted term "
-        "and number of the clause kept, nothing the clause and the confirmed answers or rulings do not settle. General ways of reading any clause do "
-        "not belong here. No file name, part, drawing or gauge number of a sample: a reading gives the clause's meaning, never an answer for a sample."
-    ),
+    "properties": {"reason": {"type": "string", "description": "Which words of the new wording answer the card's question."}},
+    "required": ["reason"],
+}
+WITHDRAW_INPUT = {
+    "type": "object",
+    "description": "Withdraw one card already before the customer and not answered, because a recorded decision settles what it asks "
+    "(docs/rules.md「规则主线」). It leaves the questionnaire in the next confirmation; answers already given stay.",
     "properties": {
-        **{part: {"type": "array", "items": {"type": "string"}} for part in rulebooks.READING_PARTS},
-        "facts": {
-            "type": "array",
-            "description": (
-                "Facts of this clause alone that people settled (e.g. two named processes are different processes), each resting on answered "
-                "cards or a ruling. Never taken from a reference judgment or a run's result."
-            ),
-            "items": {
-                "type": "object",
-                "properties": {
-                    "fact": {"type": "string"},
-                    "sources": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "question_key": {"type": "string"},
-                                "answerers": {"type": "array", "items": {"type": "string"}},
-                                "ruling": {"type": "string", "description": "The ruling in its own words, with who ruled and when."},
-                            },
-                        },
-                    },
-                },
-                "required": ["fact", "sources"],
-            },
-        },
+        "card": {"type": "string", "description": "The card's key, e.g. CP:13#r6.1."},
+        "reason": {"type": "string", "description": "The decision in its own words, with who decided and when."},
     },
-    "required": list(rulebooks.READING_PARTS),
+    "required": ["card", "reason"],
 }
 DRAFT_INPUT = {
     "type": "object",
@@ -532,12 +582,13 @@ def _differ(answers: list[dict]) -> bool:
 
 
 def issues(task_id: str, state: dict, facts: dict) -> list[dict]:
-    """What is open; and, when only readings or a confirmation wait, the reword a platform ruling grounds. The reword is not
-    blocking and moves no phase: it is there for whoever prepares the next revision, one clause and its review at a time."""
+    """What is open; and, when only a confirmation or the customer's answers wait, the reword a platform ruling grounds, a
+    finding added to the frozen revision, and a card withdrawn on a recorded decision. They are not blocking and move no
+    phase: they are there for whoever prepares the next confirmation, one at a time."""
     found = _issues(task_id, state, facts)
     revision = current(state, facts)
     roles = facts.get("roles") or {}
-    if revision is not None and not revision["clarified"] and roles.get("prepare") and all(issue["code"] in {"CLAUSE_READING", "PLAN_READY"} for issue in found):
+    if revision is not None and not revision["clarified"] and roles.get("prepare") and all(issue["code"] in {"PLAN_READY"} for issue in found):
         found.append(
             _issue(
                 task_id,
@@ -551,7 +602,7 @@ def issues(task_id: str, state: dict, facts: dict) -> list[dict]:
             )
         )
     goal = target(state, facts)
-    if goal is not None and goal["frozen"] and not goal["clarified"] and roles.get("prepare") and all(issue["code"] in {"CLAUSE_READING", "PLAN_READY", "CLAUSE_REWORD"} for issue in found):
+    if goal is not None and goal["frozen"] and not goal["clarified"] and roles.get("prepare") and all(issue["code"] in {"PLAN_READY", "CLAUSE_REWORD"} for issue in found):
         found.append(
             _issue(
                 task_id,
@@ -564,12 +615,26 @@ def issues(task_id: str, state: dict, facts: dict) -> list[dict]:
                 [_act("add_finding", "给一条条款补一条发现", input_schema=ADD_FINDING_INPUT)],
             )
         )
+    open_cards = withdrawable(state, facts) if revision is not None else []
+    if open_cards and roles.get("prepare") and all(issue["code"] in {"PLAN_READY", "CLAUSE_REWORD", "CLAUSE_FINDING"} for issue in found):
+        found.append(
+            _issue(
+                task_id,
+                "CARD_WITHDRAW",
+                "review",
+                "info",
+                "revise",
+                f"可以结掉已发出、还没答复的卡片（{len(open_cards)} 张）。",
+                "卡片问的事，规则主线已有决定能回答时，写明决定原话结掉；它在下一次确认里由平台负责人勾选后从客户问卷撤下，已有答复不受影响。",
+                [_act("withdraw_card", "用一条决定结掉一张卡片", input_schema=WITHDRAW_INPUT)],
+            )
+        )
     return found
 
 
 def _issues(task_id: str, state: dict, facts: dict) -> list[dict]:
     """What is open, prepared work first. Everything that needs no person is prepared on the target before one
-    confirmation covers it all (#351): reviews, and when nothing is left to ask, readings."""
+    confirmation covers it all (#351): reviews, and the cards whose clauses were reworded checked again (#375)."""
     roles = facts.get("roles") or {}
     prepare, confirm = bool(roles.get("prepare")), bool(roles.get("confirm"))
     found: list[dict] = []
@@ -638,22 +703,25 @@ def _issues(task_id: str, state: dict, facts: dict) -> list[dict]:
                 )
         if found:
             return found
-    standing = _standing(state, facts, goal)
-    if goal["clarified"] or not standing["unsent"] and not standing["waiting"]:
-        # Nothing left to ask: this revision is clarified in the same confirmation, so its readings are written first.
-        waiting = pending_readings(state, goal)
-        for clause in rows:
-            if not clause.get("reading") and clause["id"] not in waiting:
-                add(
-                    "CLAUSE_READING",
+    if revision is not None:
+        for row in rechecks(state, facts, revision):
+            card, unanswered = row["card"], not row["answers"]
+            actions = [_act("keep_card", "新写法仍有这个问题，留着", input_schema=KEEP_CARD_INPUT)]
+            actions += [_act("withdraw_card", "新写法已经回答了，结掉", input_schema=RECHECK_WITHDRAW_INPUT)] if unanswered else []
+            found.append(
+                _issue(
+                    task_id,
+                    "CARD_RECHECK",
                     "review",
                     "blocking",
-                    "reading",
-                    f"{clause['document']} {clause['id']} 还没有解读。",
-                    "解读写明查什么、何时通过、何时不通过、何时转人工。",
-                    ([_act("submit_reading", "提交这条的解读", input_schema=READING_INPUT)] if prepare else []) + redraft,
-                    clause=clause,
+                    "review",
+                    f"卡片 {card['key']} 问的是 {'、'.join(_card_clauses(card))} 改写前的写法" + ("，客户还没答。" if unanswered else "，客户已经答了。"),
+                    "新写法仍有这个问题就留着：编号不变，客户接着答。新写法已经回答了就结掉，写明是哪句回答的。",
+                    actions if prepare else [],
+                    subject={"kind": "card", "key": card["key"]},
+                    key=card["key"],
                 )
+            )
         if found:
             return found
     steps = plan(state, facts)
@@ -679,12 +747,12 @@ def issue_detail(issue: dict, state: dict, facts: dict) -> dict:
     if revision is None:
         detail["draft"] = state["draft"]
     if issue["subject"]["kind"] == "clause":
-        # Answers are on the frozen revision; reviews and readings on the wording the next confirmation freezes.
+        # Answers are on the frozen revision; reviews on the wording the next confirmation freezes.
         source = revision if issue["code"] == "CLAUSE_ANSWERED" and revision is not None else goal
         clause = next(row for row in clauses(source) if row["id"] == issue["subject"]["key"])
         # A common card is about this clause when one of its findings is.
         cards = [(row, mine) for row in facts.get("cards", []) if (mine := [item for item in row["card"].get("items") or [] if item.split("#", 1)[0] == clause["id"]])]
-        detail["clause"] = {key: clause.get(key) for key in ("id", "document", "category", "text", "digest", "change", "reading")}
+        detail["clause"] = {key: clause.get(key) for key in ("id", "document", "category", "text", "digest", "change")}
         detail["cards"] = [
             {
                 "key": row["card"]["key"],
@@ -698,6 +766,15 @@ def issue_detail(issue: dict, state: dict, facts: dict) -> dict:
             for row, mine in cards
         ]
         detail["proposal"] = proposals(state, revision).get(clause["id"]) if revision is not None else None
+    elif issue["subject"]["kind"] == "card" and revision is not None:
+        row = sent_cards(facts)[issue["subject"]["key"]]
+        detail["card"] = {**row["card"], "asked_on_revision": row["revision"], "answers": row["answers"]}
+        detail["clauses"] = [{"id": clause, "text": text} for clause, text in _texts(row["card"], revision).items()]
+    elif issue["code"] == "CARD_WITHDRAW":
+        sent = sent_cards(facts)
+        detail["cards"] = [
+            {"key": key, "asked_on_revision": sent[key]["revision"], "question": sent[key]["card"]["question"], "clauses": _card_clauses(sent[key]["card"])} for key in withdrawable(state, facts)
+        ]
     elif issue["code"] == "PLAN_READY":
         detail["plan"] = plan(state, facts)
     return {**issue, "detail": detail}
@@ -709,10 +786,10 @@ _PHASE = {
     "CLAUSES_REQUIRED": "importing",
     "CLAUSE_ANSWERED": "revising",
     "CLAUSE_REVIEW": "reviewing",
-    "CLAUSE_READING": "reading",
+    "CARD_RECHECK": "reviewing",
     "PLAN_READY": "ready_to_confirm",
 }
-_ORDER = ["CLAUSES_REQUIRED", "CLAUSE_ANSWERED", "CLAUSE_REVIEW", "CLAUSE_READING", "PLAN_READY"]
+_ORDER = ["CLAUSES_REQUIRED", "CLAUSE_ANSWERED", "CLAUSE_REVIEW", "CARD_RECHECK", "PLAN_READY"]
 _ASK = {"PLAN_READY"}
 
 
@@ -728,7 +805,7 @@ def project(task_id: str, state: dict, facts: dict) -> dict:
         rows = clauses(goal)
         standing = _standing(state, facts, goal)
         waiting = len(standing["waiting"])
-        changed, drafts = (proposals(state, revision) if revision is not None else {}), pending_readings(state, goal)
+        changed = proposals(state, revision) if revision is not None else {}
         valid = [reviewed(state, clause) for clause in rows]
         if not goal["frozen"]:
             # What is prepared ahead of the next confirmation, not frozen yet.
@@ -739,7 +816,8 @@ def project(task_id: str, state: dict, facts: dict) -> dict:
             "reviewed_without_findings": sum(1 for review in valid if review and not review["findings"]),
             "cards": {name: len(cards) for name, cards in standing.items()},
             "proposed_changes": len(changed),
-            "readings": {"confirmed": sum(1 for clause in rows if clause.get("reading")), "waiting_for_confirmation": len(drafts)},
+            "rechecks": len(rechecks(state, facts, revision)) if revision is not None else 0,
+            "withdrawals_waiting_for_confirmation": sum(1 for step in plan(state, facts) if step["id"] == "withdraw" for _ in step["body"]["cards"]),
         }
         open_by_clause = {issue["subject"]["key"]: issue for issue in found if issue["subject"]["kind"] == "clause"}
         for clause, review in zip(rows, valid):
@@ -751,7 +829,6 @@ def project(task_id: str, state: dict, facts: dict) -> dict:
                     "reviewed": bool(review),
                     "findings": len(review["findings"]) if review else None,
                     "proposed": clause["id"] in changed,
-                    "reading": "confirmed" if clause.get("reading") else "waiting" if clause["id"] in drafts else None,
                     "issue_id": issue["id"] if issue else None,
                 }
             )
@@ -773,7 +850,7 @@ def summary(phase: str, result: dict, first: dict | None) -> str:
     if phase == "awaiting_answers":
         return f"{name}：{progress['cards']['waiting']} 张卡片等客户答复。"
     if phase == "completed":
-        return f"{name} 已澄清，每条条款都有解读。"
+        return f"{name} 已澄清。"
     if phase == "reviewing":
         return f"{name}：已审 {progress['reviewed']} / {progress['clauses']} 条。"
     return f"{name}：{first['message']}" if first else name
