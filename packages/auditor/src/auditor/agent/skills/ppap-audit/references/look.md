@@ -94,7 +94,7 @@ look ocr 文件 --picture p1-3
 ```sh
 look clause MSA:3         # 这份文件另一条条款的原文；不写编号列出全部条款
 look notes --topic 零件号 # 在案卷里筛选（案卷全文已在任务说明里，不必整份重读）
-look note --topic 客户零件号 --fact "F01R10DP4Z，字段名 零件号Part No." --file 文件 --where 'P0!H4' --quote F01R10DP4Z
+look note --topic 客户零件号 --fact "AB12C345，字段名 零件号Part No." --file 文件 --where 'P0!H4' --quote AB12C345
 look note --topic 受控章 --fact "第 1 页右上有红色受控章" --file 文件 --where page:1 --quote "受控文件" --seen
 look submit -             # 从标准输入提交结论；也可以给 JSON 文件的路径
 look status               # 条款有没有结论

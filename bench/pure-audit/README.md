@@ -2,15 +2,15 @@
 
 让 [auditor](../../packages/auditor/README.md) 只凭条款和原件审，看它与对照的判定差在哪里、证据站不站得住、重复运行结论稳不稳，以及花多少时间和费用。对照有两种来源：
 
-- `--revision m5`：UAES 规则库一个修订的基准批次，审的是这个修订的签署条文。参考判定是模型判定，汇总只列差异，不算准确率。基准由 main 维护，实验分支不自带改过的参考。
+- `--revision m6 --draft`：UAES 规则库一个修订的基准批次，审的是这个修订目录里的规则主线工作稿（`<修订>/工作稿/条文`，签署条文加上之后已知的全部事实，见 [docs/rules.md](../../docs/rules.md)「规则主线」）；不加 `--draft` 审签署条文 `<修订>/条文`。参考判定是模型判定，按签署条文判出，汇总只列差异，不算准确率。工作稿改过的条款，参考可能还没跟上：这些条款上的差异先对照 `<修订>/变更记录.jsonl` 看是不是条文变了。基准由 main 维护，实验分支不自带改过的参考。
 - `--corpus li`、`--corpus nio`：`assets/corpus` 里该客户的人工判定表（每份样本、每条条款一个人工结论）和已审条款。审核代理没有针对这两家调过，用来看换一家客户、不写任何程序时能做到什么程度。
 
 对照的另一边是 [deep-audit](../deep-audit/README.md)（检查程序先判、模型再订正）。
 
 ## 给它什么、不给什么
 
-- 给：条款原文（修订的签署条文 `assets/uaes/rulebook/v1.0/<修订>/条文`，或人工判定表旁的 `<客户>-reviewed-rules.json`）、同一修订 `解读/` 里准备好的解读（有的条款才有，格式和来源要求见 [docs/rules.md](../../docs/rules.md#解读)），以及批次的原件。用了哪一版解读记在运行的 `meta.json`（`readings`）。
-- 三层各有来源：条文来自客户；解读（这一条怎么判、这一条自己的事实）来自客户答复或产品负责人的裁定；通用读法写在审核代理的固定要求 [AUDITOR.md](../../packages/auditor/src/auditor/agent/AUDITOR.md) 里。看了这里的差异想补什么，只能补成要人裁定的问题，不能把参考判定或运行结果直接写进解读或固定要求。
+- 给：条款原文（规则主线工作稿、修订的签署条文，或人工判定表旁的 `<客户>-reviewed-rules.json`）和批次的原件。条款原文之外不另给什么：判定细则就写在条文里。用的是哪一份条文记在运行的 `meta.json`（`draft`，以及条文的摘要 `clauses`）；工作稿改过就不能接着跑同一次运行。
+- 两层各有来源（见 [docs/rules.md](../../docs/rules.md)「条文与判定细则」）：条文来自客户，判定细则来自客户答复或产品负责人同意的裁定；通用读法写在审核代理的固定要求 [AUDITOR.md](../../packages/auditor/src/auditor/agent/AUDITOR.md) 里，只放对所有客户的所有条款都成立的读法。看了这里的差异想补什么，只能补成要人裁定的问题；裁定后某一条专属的写进规则主线工作稿的判定细则，不把参考判定或运行结果直接写进条文或固定要求。
 - 沿用别的运行的阅卷（`--reading-from`）时，那部分的时间和费用不计入这次运行的汇总。
 - 不给：检查程序及其结论、表头线索、参考判定、人工判定、期望角色。
 - 待审文件的文档类型取自基准，用来选条款；识别不是这里要测的。
@@ -21,11 +21,11 @@
 需要 Docker，主检出里的 `.pi/agent`（Pi 的模型配置）和 `.env`（视觉模型，用于转写）。模型与线上深度复核相同；视觉模型的推理强度取 `deploy/tke/current.yaml`。
 
 ```bash
-uv run --no-sync python bench/pure-audit/eval.py run --revision m5 --batch "F01R10DP4Z_名称待确认" --name trial
+uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --draft --batch "F01R10DP4Z_名称待确认" --name trial
 ```
 
 ```bash
-uv run --no-sync python bench/pure-audit/eval.py run --revision m5 --batch "F01R20V040_磁性罩" --thinking high --repeat 3 --name v040-high
+uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --draft --batch "F01R20V040_磁性罩" --thinking high --repeat 3 --name v040-high
 ```
 
 ```bash
@@ -35,6 +35,7 @@ uv run --no-sync python bench/pure-audit/eval.py run --corpus nio --all --name n
 | 选项 | 含义 |
 |---|---|
 | `--revision` / `--corpus` | 对照的来源，二者取一 |
+| `--draft` | 配 `--revision`：审这个修订目录里的规则主线工作稿，不审签署条文 |
 | `--batch` / `--all` | 批次名（基准的 `batches.jsonl`，或人工判定表的组合ID），可重复；`--all` 是全部批次。几个批次在同一个容器里共用一组审核代理 |
 | `--only PCE:2` | 只审这条条款，可重复；同一文件的其他条款不审也不对照。用来改一处、重跑一条 |
 | `--rows 文件` | 只审文件里列出的行，每行一个 JSON 数组 `[批次, 原件路径, 条款]`；配 `--all` 时只跑有行的批次。用来重跑上一次有差异的行 |
@@ -74,7 +75,7 @@ uv run --no-sync python bench/pure-audit/eval.py report bench/pure-audit/runs/tr
 一次运行是一个以运行名命名的容器（`pure-audit-<名称>`）。加 `--detach` 起了就返回，之后它不依赖启动它的终端或会话。
 
 ```bash
-uv run --no-sync python bench/pure-audit/eval.py run --revision m5 --all --name m5-full --detach
+uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --draft --all --reading-from m4-it1 --name m6-draft --detach
 ```
 
 | 命令 | 作用 |
@@ -89,7 +90,7 @@ uv run --no-sync python bench/pure-audit/eval.py run --revision m5 --all --name 
 
 ### 进度面板
 
-[mod/](mod/) 是一个 Claude Code mod：在会话旁显示 `m5-full` 这次运行的进度，带「开始/继续」「审完手上的再停」「立即停止」三个按钮。它只调用上面的命令，关掉会话不影响运行。运行名和首次启动的选项写在 [mod/hooks/register.tsx](mod/hooks/register.tsx) 开头。
+[mod/](mod/) 是一个 Claude Code mod：在会话旁显示 `m6-draft` 这次运行的进度，带「开始/继续」「审完手上的再停」「立即停止」三个按钮。它只调用上面的命令，关掉会话不影响运行。运行名和首次启动的选项写在 [mod/hooks/register.tsx](mod/hooks/register.tsx) 开头。
 
 ```bash
 claude --plugin-dir bench/pure-audit/mod
@@ -102,7 +103,7 @@ claude --plugin-dir bench/pure-audit/mod
 每次出汇总时，运行目录里另写一份 `candidate-run.jsonl`，格式与 `corpus_contracts.candidate_run --benchmark --json` 的输出相同。用仓库对齐检查程序的同一个工具读它，纯审核代理和检查程序就落在同样的八类里（一致、程序通过而参考不通过、参考待确认而程序给了结论等）：
 
 ```bash
-uv run --no-sync python -m corpus_contracts.benchmark_diff assets/uaes/rulebook/v1.0/candidates/m5/benchmark bench/pure-audit/runs/m5-full/candidate-run.jsonl --out bench/pure-audit/runs/m5-full/diff
+uv run --no-sync python -m corpus_contracts.benchmark_diff assets/uaes/rulebook/v1.0/candidates/m6/benchmark bench/pure-audit/runs/m6-draft/candidate-run.jsonl --out bench/pure-audit/runs/m6-draft/diff
 ```
 
 没审出结论的条款在这份文件里没有行，工具把它算作“没有输出”。纯审核代理不做文件识别，文件类型和角色取自基准，所以工具里“文件识别”那张表对它没有意义。只跑了部分条款的运行（`--only`、`--rows`）也能读，但没跑的行会全部落在“没有输出”里，这张表只对全量运行有意义。

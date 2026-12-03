@@ -32,7 +32,7 @@ function seeded(status: Status) {
   }
 }
 
-const base = { name: 'm5-full', total: 180, done: 90, unaudited: 1, seconds: 5400, concurrency: 8, batches: BATCHES }
+const base = { name: 'm6-draft', total: 180, done: 90, unaudited: 1, seconds: 5400, concurrency: 8, batches: BATCHES }
 
 test('at work: both ways to stop are offered, and the pace is shown', async ($, on) => {
   on('state.get', () => seeded({ ...base, state: 'running' }))
@@ -70,7 +70,7 @@ test('paused: it can be taken up again, and says how much is left', async ($, on
 })
 
 test('not begun: one start button', async ($, on) => {
-  on('state.get', () => seeded({ name: 'm5-full', state: 'absent' }))
+  on('state.get', () => seeded({ name: 'm6-draft', state: 'absent' }))
   const ui = await $.ui.mount(PANE)
 
   expect(await ui.find({ type: 'Button', text: /开始/ })).toBeTruthy()

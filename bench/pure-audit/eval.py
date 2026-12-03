@@ -1,6 +1,6 @@
 """Run the auditor over a rulebook revision's benchmark and read its verdicts against the reference.
 
-    eval.py run --revision m5 --batch NAME [--batch NAME ...] [--name RUN] [--thinking medium] [--repeat 3]
+    eval.py run --revision m6 --draft --batch NAME [--batch NAME ...] [--name RUN] [--thinking medium] [--repeat 3]
     eval.py run --corpus li --all
     eval.py report RUN [RUN ...] [--deep bench/deep-audit/runs/NAME]
 
@@ -53,22 +53,21 @@ def _main_checkout() -> Path:
     return Path(common).parent
 
 
-def _revision(revision: str) -> dict[str, Any]:
-    """A rulebook revision's benchmark: its signed clauses, batches of originals, a model's reference judgments."""
-    base, clauses = RULEBOOK / "candidates" / revision / "benchmark", RULEBOOK / revision / "条文"
+def _revision(revision: str, draft: bool = False) -> dict[str, Any]:
+    """A rulebook revision's benchmark: its clauses, batches of originals, a model's reference judgments.
+
+    The clauses are the revision's signed ones, or with ``draft`` the rulebook's mainline working copy kept in the
+    revision's directory (docs/rules.md「规则主线」): the signed clauses brought up to every fact known since. Either
+    way a clause is its whole text, the rule and its judging details (「判定细则」); nothing is given beside it."""
+    base = RULEBOOK / "candidates" / revision / "benchmark"
+    clauses = RULEBOOK / revision / ("工作稿/条文" if draft else "条文")
     if not (base / "reference-judgments.jsonl").is_file() or not clauses.is_dir():
-        sys.exit(f"修订 {revision} 没有基准，或没有签署条文")
+        sys.exit(f"修订 {revision} 没有基准，或没有{'规则主线工作稿' if draft else '签署条文'}")
     rules = {}
     for path in sorted(clauses.glob("*.json")):
         document = json.loads(path.read_text(encoding="utf-8"))
         for rule in document["rules"]:
             rules[rule["id"]] = {"id": rule["id"], "category": rule.get("category", ""), "rule_to_check": rule["rule_to_check"], "title": document["title"]}
-    # The readings prepared beside the clauses (docs/rules.md「解读」): how each is judged and its own settled facts.
-    readings = {}
-    for path in sorted((RULEBOOK / revision / "解读").glob("*.json")):
-        readings.update(json.loads(path.read_text(encoding="utf-8"))["readings"])
-    for clause, reading in readings.items():
-        rules[clause]["reading"] = reading
     files: dict[str, list[str]] = defaultdict(list)
     for row in _jsonl(base / "file-inventory.jsonl"):
         files[row["batch"]].append(row["file"])
@@ -76,10 +75,11 @@ def _revision(revision: str) -> dict[str, Any]:
     for row in _jsonl(base / "expected-rows.jsonl"):
         rule = rules[row["clause"]]
         target = targets.setdefault((row["batch"], row["file"]), {"document_type": row["document_type"], "title": rule["title"], "rules": []})
-        target["rules"].append({key: rule[key] for key in ("id", "category", "rule_to_check", "reading") if key in rule})
+        target["rules"].append({key: rule[key] for key in ("id", "category", "rule_to_check")})
     return {
-        "label": f"修订 {revision}",
-        "readings": hashlib.sha256(json.dumps(readings, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12] if readings else None,
+        "label": f"修订 {revision}{' 的规则主线工作稿' if draft else ''}",
+        # Which wording the auditors were given: the working copy moves with every new fact, so a run names it.
+        "clauses": hashlib.sha256(json.dumps(rules, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:12],
         "human": False,
         "batches": [row["batch"] for row in _jsonl(base / "batches.jsonl")],
         "files": dict(files),
@@ -126,7 +126,7 @@ def _corpus(customer: str) -> dict[str, Any]:
 
 
 def compared(meta: dict[str, Any]) -> dict[str, Any]:
-    given = _corpus(meta["corpus"]) if meta.get("corpus") else _revision(meta["revision"])
+    given = _corpus(meta["corpus"]) if meta.get("corpus") else _revision(meta["revision"], bool(meta.get("draft")))
     if only := set(meta.get("only") or []):
         # A run of a few clauses: the other clauses of the same files are neither audited nor compared.
         for target in given["targets"].values():
@@ -192,7 +192,10 @@ def run(args: argparse.Namespace) -> None:
         chosen = args.chosen
     else:
         chosen = [json.loads(line) for line in Path(args.rows).read_text(encoding="utf-8").splitlines() if line.strip()] if args.rows else []
-    given = compared({"revision": args.revision, "corpus": args.corpus, "only": args.only, "rows": chosen})
+    draft = bool(getattr(args, "draft", False))
+    if draft and not args.revision:
+        sys.exit("--draft 只和 --revision 一起用")
+    given = compared({"revision": args.revision, "draft": draft, "corpus": args.corpus, "only": args.only, "rows": chosen})
     reading: dict[str, Path] = {}
     if args.reading_from:
         # The reading of an earlier run of the same batches (the files, what was derived from them, the dossier) serves again.
@@ -220,14 +223,19 @@ def run(args: argparse.Namespace) -> None:
             sys.exit(f"{name} 正在跑；先 pause 或 stop")
         if _container_state(name) == "exited":
             collect(out, quiet=True)
-        if (out / "meta.json").is_file() and json.loads((out / "meta.json").read_text(encoding="utf-8")).get("revision") != args.revision:
-            sys.exit(f"{out} 是按另一修订跑的，不能接着跑；换一个 --name")
+        if (out / "meta.json").is_file():
+            earlier = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            if earlier.get("revision") != args.revision or bool(earlier.get("draft")) != draft:
+                sys.exit(f"{out} 是按另一修订或另一份条文跑的，不能接着跑；换一个 --name")
+            if earlier.get("clauses") and earlier["clauses"] != given["clauses"]:
+                sys.exit(f"{out} 开跑后条文改过（{earlier['clauses']} → {given['clauses']}），接着跑就是两套条文审出来的；换一个 --name")
         out.mkdir(parents=True, exist_ok=True)
         meta = {
             "name": name,
             "revision": args.revision,
-            # Which readings the auditors were given beside the clauses (none: the clauses alone).
-            "readings": given.get("readings"),
+            "draft": draft,
+            # Which wording of the clauses the auditors were given.
+            "clauses": given.get("clauses"),
             "only": args.only,
             "rows": chosen,
             "reading_from": args.reading_from,
@@ -658,7 +666,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     sub = commands.add_parser("run")
-    sub.add_argument("--revision", help="规则库修订，如 m5：审它的签署条文，对照它的基准")
+    sub.add_argument("--revision", help="规则库修订，如 m6：审它的签署条文，对照它的基准")
+    sub.add_argument("--draft", action="store_true", help="审这个修订目录里的规则主线工作稿（工作稿/条文），不审签署条文；对照仍是这个修订的基准")
     sub.add_argument("--corpus", help="客户，如 li、nio：对照 assets/corpus 里它的人工判定表")
     sub.add_argument("--batch", action="append", default=[], help="批次名（基准的 batches.jsonl，或人工判定表的组合ID）；可重复")
     sub.add_argument("--only", action="append", default=[], help="只审这条条款（如 PCE:2）；可重复。同一文件的其他条款不审也不对照")
