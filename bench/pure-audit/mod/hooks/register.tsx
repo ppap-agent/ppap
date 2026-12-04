@@ -89,12 +89,18 @@ async function bench($: Engine, args: readonly string[], timeoutMs = 60_000) {
 }
 
 async function status($: Engine): Promise<Status> {
-  const ran = await bench($, ['status', RUN])
+  // Docker can be slow while a container starts: give it time rather than fail.
+  const ran = await bench($, ['status', RUN], 180_000)
   if (ran.exitCode !== 0) throw new Error(ran.stderr.trim().slice(-200))
   return JSON.parse(ran.stdout) as Status
 }
 
+// One refresh at a time: the timer does not pile calls up behind a slow one.
+let refreshing = false
+
 async function refresh($: Engine) {
+  if (refreshing) return
+  refreshing = true
   try {
     let now = await status($)
     await update($, view, old => ({ ...old, status: now }))
@@ -107,6 +113,8 @@ async function refresh($: Engine) {
     }
   } catch (error) {
     await update($, view, old => ({ ...old, error: String(error) }))
+  } finally {
+    refreshing = false
   }
 }
 
