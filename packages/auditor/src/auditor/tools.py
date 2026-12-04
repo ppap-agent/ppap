@@ -2,7 +2,7 @@
 
 Each command reads one place and says what it showed and what it left unshown, so that a partial
 reading is never mistaken for the whole. `look submit` is the only command that records anything.
-Run from the work directory (files.json, clause.txt, clauses.json, files/).
+Run from the work directory (files.json, clause.txt, clauses.json, files/), or with AUDIT_WORK pointing at it.
 """
 
 from __future__ import annotations
@@ -651,9 +651,10 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         # What was looked at, in order: the record of how far the reading went.
         try:
-            (Path(".") / STATE).mkdir(exist_ok=True)
+            state = Path(os.environ.get("AUDIT_WORK") or ".") / STATE
+            state.mkdir(exist_ok=True)
             entry = {key: value for key, value in vars(args).items() if key != "run" and value is not None}
-            with (Path(".") / STATE / "looks.jsonl").open("a", encoding="utf-8") as stream:
+            with (state / "looks.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps({**entry, "phase": os.environ.get("AUDIT_PHASE", "audit"), "outcome": outcome, "seconds": round(time.time() - started, 2)}, ensure_ascii=False) + "\n")
         except OSError:
             pass

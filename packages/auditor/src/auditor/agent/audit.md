@@ -1,22 +1,10 @@
-现在审核一条条款，只审这一条。
-
-- 要审的文件：`{target}`{kind}
-- 本批全部文件（跨文件条款才用得到别的文件）：
-{files}
-- 条款 `{clause}`（{category}）：
+现在审核这份文件的一条条款，只审这一条：条款 `{clause}`（{category}）。
 
 <条款>
 {rule}
 </条款>
 
-要审的文件的概况（就是 `look outline {target}` 的结果）：
-
-```text
-{outline}
-```
-
-{dossier}
-文件清单、概况和案卷都已经在上面了：不要再读 `files.json`、`look notes`、`look status`，也不要再对这份文件跑 `look outline`，第一步就去看原件。条款提到别的条款时，用 `look clause 编号` 查它的原文。
+文件清单、各文件的概况和案卷都已经在上面了：不要再读 `files.json`、`look notes`、`look status`，也不要再跑 `look outline`，第一步就去看原件。条款提到别的条款时，用 `look clause 编号` 查它的原文。
 
 做法：把条款拆成要点，到原件里找依据，用 `look submit` 提交。显示「已记录」后回复「审核完成」并结束。
 

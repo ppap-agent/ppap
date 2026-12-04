@@ -569,6 +569,17 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         # Batches run side by side: the run's own clock is the time that passed.
         wall["total"] = whole["seconds"]
     errors = Counter(str(step["error"])[:80] for step in steps if step.get("error"))
+    # Whether prompts found their beginning already computed: a session's first request (the shared
+    # beginning) and its later ones (its own conversation so far). Missed means under half was cached.
+    firsts = [step["first_request"] for step in steps if step.get("first_request")]
+    later = [step["later_missed"] for step in steps if step.get("later_missed")]
+    cache = {
+        "first_requests": len(firsts),
+        "first_missed": sum(1 for first in firsts if first["cached"] * 2 < first["input"] + first["cached"]),
+        "later_requests": sum(item["of"] for item in later),
+        "later_missed": sum(item["requests"] for item in later),
+        "later_missed_input": sum(item["input"] for item in later),
+    }
     spent = sorted(verdict["seconds"] for verdict in verdicts.values() if "seconds" in verdict)
     # By document type: where the auditor and the reference part ways, a type at a time.
     by_type: dict[str, Counter[str]] = defaultdict(Counter)
@@ -617,6 +628,7 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         "clause_seconds": {"median": spent[len(spent) // 2], "max": spent[-1]} if spent else {},
         "cost_usd": round(_cost(steps, prices, meta["model"]), 3),
         "tokens": {key: sum(step[key] for step in steps) for key in ("input_tokens", "cached_input_tokens", "output_tokens")},
+        "cache": cache,
         "phases": {phase: dict(counts) for phase, counts in by_phase.items()},
         "table": {f"{expected}→{got}": count for (expected, got), count in sorted(table.items())},
         "human": given["human"],
@@ -648,6 +660,14 @@ def _summary(run_dir: Path) -> tuple[dict[str, Any], list[str], dict[tuple[str, 
         + ("：" + "；".join(f"{text} ×{count}" for text, count in errors.most_common(5)) if errors else ""),
         f"- 证据：逐字核对通过 {summary['citations']['text']} 项；所见类 {summary['citations']['seen']} 项，其中经视觉模型转写印证 {summary['citations']['seen_transcription_agrees']}/{summary['citations']['seen_checked']} 项",  # noqa: E501
         f"- 用量：输入 {summary['tokens']['input_tokens']}（另缓存命中 {summary['tokens']['cached_input_tokens']}），输出 {summary['tokens']['output_tokens']}；按公开价约 {summary['cost_usd']} 美元（不含转写）",  # noqa: E501
+        *(
+            [
+                f"- 缓存：会话首个请求 {cache['first_requests']} 次，没命中 {cache['first_missed']} 次；之后的请求 {cache['later_requests']} 次，没命中 {cache['later_missed']} 次，"
+                f"因此重算输入 {cache['later_missed_input']}（不到一半命中算没命中）"
+            ]
+            if firsts
+            else []
+        ),
         "",
         "| 步骤 | 次数 | 合计秒 | 其中工具秒 | 超时 | 模型请求 | 工具调用 | 缓存输入 | 输出 | 约美元 |",
         "|---|---|---|---|---|---|---|---|---|---|",

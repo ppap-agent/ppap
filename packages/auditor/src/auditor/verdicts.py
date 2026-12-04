@@ -39,8 +39,10 @@ def _lines(path: Path) -> list[Any]:
 class Task:
     """One work directory: clauses, the batch's originals, what was looked at and what was recorded."""
 
-    def __init__(self, work: Path | str = ".") -> None:
-        self.work = Path(work)
+    def __init__(self, work: Path | str | None = None) -> None:
+        # The auditors of one batch share a working directory, so their prompts start alike;
+        # each one's own records are kept where AUDIT_WORK points.
+        self.work = Path(work if work is not None else os.environ.get("AUDIT_WORK") or ".")
         try:
             files = json.loads((self.work / "files.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -51,10 +53,15 @@ class Task:
         self.state = self.work / STATE
         # read, audit, focus, challenge or arbitrate: which pass of the work a record belongs to.
         self.phase = os.environ.get("AUDIT_PHASE", "audit")
+        # The passes whose reading this auditor answers for: its own, and those of the session it carries on.
+        self.answers_for = set((os.environ.get("AUDIT_ANSWERS_FOR") or self.phase).split(",")) | {self.phase}
         # What is derived from the originals (renders, transcriptions) is shared by every auditor of the batch.
         self.cache = Path(os.environ.get("AUDIT_CACHE") or self.work / "scratch")
         # The dossier is the batch's too: a fact one auditor notes is there for the next.
         self.dossier = Path(os.environ.get("AUDIT_DOSSIER") or self.state / "notes.jsonl")
+        # What is read back from the dossier: the batch's snapshot when there is one, so a fact noted
+        # by one auditor does not reach the others while they work (it is kept for the next run).
+        self.snapshot = Path(os.environ.get("AUDIT_SNAPSHOT") or self.dossier)
         self._originals: dict[str, Original] = {}
 
     def name(self, file: str) -> str:
@@ -88,7 +95,7 @@ class Task:
         name = self.name(file)
         original = self.original(name)
         # Each auditor answers for what it looked at itself, not for what an earlier pass read.
-        seen = [entry for entry in _lines(self.state / "seen.jsonl") if isinstance(entry, dict) and entry.get("file") == name and entry.get("phase", self.phase) == self.phase]
+        seen = [entry for entry in _lines(self.state / "seen.jsonl") if isinstance(entry, dict) and entry.get("file") == name and entry.get("phase", self.phase) in self.answers_for]
         where = where.strip()
         kind, _, rest = where.partition(":")
         if kind == "find":
@@ -250,7 +257,7 @@ class Task:
             accepted, problems = self.check(verdict)
             clause = str(verdict.get("clause")) if isinstance(verdict, dict) else "?"
             if accepted:
-                self._append("verdicts.jsonl", {**accepted, "phase": self.phase})
+                self._append("verdicts.jsonl", {**accepted, "phase": self.phase, "answers_for": sorted(self.answers_for)})
             else:
                 self._append("refused.jsonl", {"phase": self.phase, "verdict": verdict, "problems": problems})
             outcomes.append((clause, problems))
@@ -264,15 +271,16 @@ class Task:
                 latest[verdict["clause"]] = verdict
         # The file sits where the auditor works, so nothing in it is believed without a second reading.
         found = {}
-        current = self.phase
+        current, answering = self.phase, self.answers_for
         try:
             for clause, verdict in latest.items():
                 self.phase = verdict.get("phase") or current
+                self.answers_for = set(verdict.get("answers_for") or [self.phase])
                 accepted, _problems = self.check(verdict)
                 if accepted:
                     found[clause] = {**accepted, "phase": verdict.get("phase")}
         finally:
-            self.phase = current
+            self.phase, self.answers_for = current, answering
         return found
 
     def refused(self, phase: str | None = None) -> int:
@@ -294,7 +302,7 @@ class Task:
     def notes(self) -> list[dict[str, Any]]:
         """The dossier, each fact read again from its source; the same fact noted twice is kept once."""
         kept: dict[tuple[str, str, str], dict[str, Any]] = {}
-        for note in _lines(self.dossier):
+        for note in _lines(self.snapshot):
             if isinstance(note, dict) and not isinstance(self.citation(note), str):
                 kept.setdefault((note["file"], note["where"], squeeze(note["fact"])), note)
         return list(kept.values())

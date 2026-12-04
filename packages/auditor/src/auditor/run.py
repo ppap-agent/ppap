@@ -3,13 +3,19 @@
     prepare    no model: convert, find the tables, have the vision model read scanned pages and pictures once
     read       one reader per file notes cited facts into the dossier every auditor of the batch shares
     audit      one auditor per clause gives that clause a verdict
-    focus      a clause left without a verdict goes to another auditor at the higher effort
+    focus      a clause still without a verdict: the same auditor carries on, at the higher effort
     challenge  a second auditor tries to overturn the verdict (off unless asked for)
     arbitrate  a clause the challenger overturned goes to a third, who settles it on the originals
 
-A clause is a session of its own, with its own time limit: a hard clause cannot starve the others,
-and no session carries a whole file's reading in its context. A step runs only when the one before
-left it something to do.
+A clause is a session of its own, with its own time limit: a hard clause cannot starve the others.
+A step runs only when the one before left it something to do.
+
+Every prompt of a batch is the same text up to the point where its work begins (the batch's files,
+their outlines, the dossier as it stood when reading ended, then the file under audit), and nothing
+already sent is changed: what differs (the clause, the verdict to weigh, the time) comes after it.
+The model keeps what it has computed for a beginning it has seen, so a beginning shared by many
+sittings is paid for once. The auditors of a batch therefore work in one directory (the prompt
+names it) and keep their own records where AUDIT_WORK points.
 
 The batch directory holds ``batch.json`` and ``files/``; results are written to ``results.json``.
 """
@@ -29,7 +35,9 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +49,8 @@ AGENT = Path(__file__).parent / "agent"
 GRACE = 30
 # How long an auditor that ran out of time has to put on record what it read.
 CLOSE = 240
+# The dossier as it stood when reading ended: what every auditor of the batch is given, unchanged while they work.
+SNAPSHOT = "dossier-v0.jsonl"
 _printing = threading.Lock()
 
 
@@ -78,23 +88,45 @@ def standing_instructions() -> Path:
     return Path(path)
 
 
-def pi(batch: Path, work: Path, phase: str, prompt: str, *, options: argparse.Namespace, thinking: str, seconds: int, closing: bool = False) -> dict[str, Any]:
-    """One auditor at work in ``work`` until it finishes or its time is up. Returns what the step cost.
+def pi(
+    batch: Path,
+    work: Path,
+    phase: str,
+    prompt: str,
+    *,
+    options: argparse.Namespace,
+    thinking: str,
+    seconds: int,
+    closing: bool = False,
+    carry_on: bool = False,
+    session: str | None = None,
+    answers_for: tuple[str, ...] = (),
+    on_answer: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """One auditor at work until it finishes or its time is up. Returns what the step cost.
 
-    ``closing`` gives the same auditor one more turn after its time ran out: it keeps everything it
-    read (the session is continued), may read nothing more, and puts on record what it has.
+    The session runs in the batch directory, like every other of the batch, and keeps its records in
+    ``work``. ``closing`` gives the same auditor one more turn after its time ran out: it keeps
+    everything it read (the session is continued), may read nothing more, and puts on record what it
+    has. ``carry_on`` continues the session too, with reading allowed: the auditor adds to what it
+    has already read. ``on_answer`` is called once the model's first answer is back.
     """
     logs = work / "logs"
     logs.mkdir(exist_ok=True)
-    kept = logs / f"session-{phase}"
+    kept = logs / f"session-{session or phase}"
     step = f"{phase}-close" if closing else phase
-    command = ["pi", "-p", "--mode", "json", "--session-dir", str(kept), *(["--continue"] if closing else []), "--no-context-files", "--no-extensions", "--no-skills", "--no-prompt-templates"]
-    command += ["--no-themes", "--no-mcp", "--append-system-prompt", str(options.instructions), "--tools", "read,bash,write", "--model", options.model, "--thinking", thinking, prompt]
+    command = ["pi", "-p", "--mode", "json", "--session-dir", str(kept), *(["--continue"] if closing or carry_on else []), "--no-context-files", "--no-extensions", "--no-skills"]
+    command += ["--no-prompt-templates", "--no-themes", "--no-mcp", "--append-system-prompt", str(options.instructions), "--tools", "read,bash,write"]
+    command += ["--model", options.model, "--thinking", thinking, prompt]
     started = time.monotonic()
+    snapshot = batch / SNAPSHOT
     environment = {
         **os.environ,
         **({"AUDIT_CLOSING": "1"} if closing else {}),
+        **({"AUDIT_SNAPSHOT": str(snapshot)} if snapshot.is_file() else {}),
+        "AUDIT_WORK": str(work),
         "AUDIT_PHASE": phase,
+        "AUDIT_ANSWERS_FOR": ",".join(answers_for or (phase,)),
         "AUDIT_CACHE": str(batch / "cache"),
         "AUDIT_DOSSIER": str(batch / "dossier.jsonl"),
         "AUDIT_DEADLINE": str(time.time() + seconds - GRACE),
@@ -103,10 +135,14 @@ def pi(batch: Path, work: Path, phase: str, prompt: str, *, options: argparse.Na
         "PI_TELEMETRY": "0",
     }
     timed_out = False
-    with (logs / f"{step}.jsonl").open("wb") as stdout, (logs / f"{step}.err").open("wb") as stderr:
-        process = subprocess.Popen(command, cwd=work, env=environment, stdout=stdout, stderr=stderr, start_new_session=True)
+    output = logs / f"{step}.jsonl"
+    with output.open("wb") as stdout, (logs / f"{step}.err").open("wb") as stderr:
+        process = subprocess.Popen(command, cwd=batch, env=environment, stdout=stdout, stderr=stderr, start_new_session=True)
         try:
-            process.wait(timeout=seconds)
+            if on_answer is None:
+                process.wait(timeout=seconds)
+            else:
+                _wait_for_answer(process, output, seconds, on_answer)
         except subprocess.TimeoutExpired:
             timed_out = True
         finally:
@@ -117,28 +153,68 @@ def pi(batch: Path, work: Path, phase: str, prompt: str, *, options: argparse.Na
             process.wait()
     cost: dict[str, Any] = {"phase": step, "thinking": thinking, "seconds": round(time.monotonic() - started), "timed_out": timed_out, "exit": process.returncode}
     usage = {"input": 0, "output": 0, "cacheRead": 0}
-    requests = tools = 0
-    for line in (logs / f"{step}.jsonl").read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        message: dict[str, Any] = event["message"] if isinstance(event.get("message"), dict) else {}
-        if event.get("type") == "message_end" and message.get("role") == "assistant":
-            requests += 1
+    # Each request's fresh and cached input: whether the beginning it shares with others was found computed.
+    asked: list[tuple[int, int]] = []
+    tools = 0
+    for line in output.read_text(encoding="utf-8", errors="replace").splitlines():
+        message, kind = _event(line)
+        if kind == "answer":
+            spent = message.get("usage") or {}
             for key in usage:
-                value = (message.get("usage") or {}).get(key)
+                value = spent.get(key)
                 usage[key] += value if isinstance(value, int) else 0
+            asked.append((int(spent.get("input") or 0), int(spent.get("cacheRead") or 0)))
             if message.get("errorMessage"):
                 cost["error"] = str(message["errorMessage"])[:200]
-        elif event.get("type") == "tool_execution_end":
+        elif kind == "tool":
             tools += 1
     looks = [entry for entry in _jsonl(work / ".audit" / "looks.jsonl") if entry.get("phase") == phase]
     cost["looks"] = len(looks)
     cost["look_seconds"] = round(sum(float(entry.get("seconds") or 0) for entry in looks))
-    return {**cost, "requests": requests, "tool_calls": tools, "input_tokens": usage["input"], "cached_input_tokens": usage["cacheRead"], "output_tokens": usage["output"]}
+    if asked:
+        # A request counts as missed when less than half of what it sent was found computed.
+        cost["first_request"] = {"input": asked[0][0], "cached": asked[0][1]}
+        missed = [fresh for fresh, cached in asked[1:] if cached * 2 < fresh + cached]
+        cost["later_missed"] = {"requests": len(missed), "of": len(asked) - 1, "input": sum(missed)}
+    return {**cost, "requests": len(asked), "tool_calls": tools, "input_tokens": usage["input"], "cached_input_tokens": usage["cacheRead"], "output_tokens": usage["output"]}
+
+
+def _event(line: str) -> tuple[dict[str, Any], str]:
+    """A line of Pi's event stream: the message it carries and whether it is a finished answer, a tool run, or neither."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return {}, ""
+    if not isinstance(event, dict):
+        return {}, ""
+    message: dict[str, Any] = event["message"] if isinstance(event.get("message"), dict) else {}
+    if event.get("type") == "message_end" and message.get("role") == "assistant":
+        return message, "answer"
+    if event.get("type") == "tool_execution_end":
+        return message, "tool"
+    return message, ""
+
+
+def _wait_for_answer(process: subprocess.Popen[bytes], output: Path, seconds: int, on_answer: Callable[[], None]) -> None:
+    """Wait for the session as ``process.wait(timeout=seconds)`` would, calling ``on_answer`` when its first answer is back."""
+    deadline = time.monotonic() + seconds
+    position = 0
+    while True:
+        try:
+            process.wait(timeout=min(1.0, max(0.0, deadline - time.monotonic())))
+            return
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                raise
+        with output.open("rb") as stream:
+            stream.seek(position)
+            chunk = stream.read()
+        complete = chunk[: chunk.rfind(b"\n") + 1]
+        position += len(complete)
+        if any(_event(line)[1] == "answer" for line in complete.decode("utf-8", errors="replace").splitlines()):
+            on_answer()
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+            return
 
 
 def _jsonl(path: Path) -> list[dict[str, Any]]:
@@ -194,7 +270,7 @@ def held(batch: Path) -> bool:
     return (batch.parent / "hold").exists()
 
 
-def read_file(batch: Path, number: int, item: dict[str, Any], files: list[dict[str, Any]], kinds: dict[str, str], options: argparse.Namespace) -> dict[str, Any]:
+def read_file(batch: Path, number: int, item: dict[str, Any], files: list[dict[str, Any]], desk: str, options: argparse.Namespace, on_answer: Callable[[], None] | None = None) -> dict[str, Any]:
     """One reader goes through one file and notes what the clause auditors will all need."""
     listed = [{"name": other["name"], "path": other["path"], "role": "target" if other["name"] == item["name"] else "other"} for other in files]
     work = _workdir(batch, f"read/{number:02d}", listed)
@@ -203,22 +279,51 @@ def read_file(batch: Path, number: int, item: dict[str, Any], files: list[dict[s
         return dict(json.loads(kept.read_text(encoding="utf-8")))
     if held(batch):
         return {"held": True, "file": item["name"]}
-    prompt = _prompt("read", file=item["name"], outline=_outline(Task(work), item["name"]), seconds=options.read_seconds - GRACE)
+    prompt = desk + "\n\n" + _prompt("read", file=item["name"], seconds=options.read_seconds - GRACE)
     step = pi(batch, work, "read", prompt, options=options, thinking=options.thinking, seconds=options.read_seconds)
     kept.write_text(json.dumps({**step, "file": item["name"]}, ensure_ascii=False), encoding="utf-8")
     return {**step, "file": item["name"]}
 
 
+def _freeze(batch: Path) -> None:
+    """The dossier as the readers left it: the facts every auditor of the batch starts from.
+
+    A fact an auditor notes while auditing stays in the dossier for a later run, but does not reach
+    the other auditors of this one: what they are given does not depend on who finished first."""
+    lines = [line for line in (batch / "dossier.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()] if (batch / "dossier.jsonl").is_file() else []
+    read = []
+    for line in lines:
+        try:
+            note = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(note, dict) and str(note.get("by", "")).endswith("/read"):
+            read.append(line + "\n")
+    (batch / SNAPSHOT).write_text("".join(read), encoding="utf-8")
+
+
+def _desk(batch: Path, files: list[dict[str, Any]], kinds: dict[str, str], dossier: bool) -> str:
+    """What every prompt of the batch begins with: its files, their outlines and, once the reading is done, the dossier."""
+    task = Task(_workdir(batch, "desk", [{"name": item["name"], "path": item["path"], "role": "other"} for item in files]))
+    task.cache, task.snapshot = batch / "cache", batch / SNAPSHOT
+    listed = "\n".join(f"  - `{item['name']}`{'（' + kinds[item['name']] + '）' if kinds.get(item['name']) else ''}" for item in files)
+    outlines = "\n\n".join(f"#### `{item['name']}`\n\n```text\n{_outline(task, item['name'])}\n```" for item in files)
+    parts = [f"本批文件（跨文件条款才用得到别的文件）：\n{listed}", f"各文件的概况（就是 `look outline 文件名` 的结果，不必再跑）：\n\n{outlines}"]
+    if dossier:
+        parts.append(_dossier(task))
+    return "\n\n".join(parts)
+
+
 def _dossier(task: Task) -> str:
     notes = task.notes()
     if not notes:
-        return "案卷目前是空的。"
+        return "案卷是空的。"
     lines = [f"- [{note['file']} {note['where']}] {note['topic']}：{note['fact']}" for note in notes]
-    return "案卷（同批审核员记下的事实，出处都重新核对过；用到关键事实时仍要自己到出处看一眼）：\n" + "\n".join(lines)
+    return "案卷（阅卷时记下的事实，出处都重新核对过；用到关键事实时仍要自己到出处看一眼）：\n" + "\n".join(lines)
 
 
 def _outline(task: Task, name: str) -> str:
-    """What ``look outline`` says of a file, put into the task so nobody spends a request asking for it."""
+    """What ``look outline`` says of a file, put into the prompt so nobody spends a request asking for it."""
     from auditor.tools import outline
 
     shown = io.StringIO()
@@ -229,30 +334,6 @@ def _outline(task: Task, name: str) -> str:
     except Exception:
         return "（概况读不出来，用 look outline 看）"
     return shown.getvalue().strip()
-
-
-def _listed(files: list[dict[str, Any]], kinds: dict[str, str], target: str) -> str:
-    return "\n".join(f"  - `{item['name']}`{'（' + kinds[item['name']] + '）' if kinds.get(item['name']) else ''}{'：要审的这一份' if item['name'] == target else ''}" for item in files)
-
-
-def _looked(work: Path, phase: str) -> str:
-    """Where an earlier auditor of this clause looked, so the next one does not start from nothing."""
-    seen = []
-    for entry in _jsonl(work / ".audit" / "looks.jsonl"):
-        if entry.get("phase") != phase or entry.get("command") in ("submit", "status", "note", "notes", "uphold"):
-            continue
-        parts = [str(entry.get("command")), str(entry.get("file") or "")]
-        parts += [
-            f"--{key} {' '.join(map(str, entry[key])) if isinstance(entry[key], list) else entry[key]}"
-            for key in ("sheet", "range", "page", "clip", "picture", "name")
-            if entry.get(key) not in (None, "")
-        ]
-        if isinstance(entry.get("text"), list):
-            parts.append(" ".join(map(str, entry["text"])))
-        line = " ".join(part for part in parts if part)
-        if line not in seen:
-            seen.append(line)
-    return "\n".join(f"- look {line}" for line in seen[-50:]) or "（没有记录）"
 
 
 def _confirm_seen(task: Task, verdict: dict[str, Any], limit: int = 12) -> None:
@@ -283,8 +364,13 @@ def _confirm_seen(task: Task, verdict: dict[str, Any], limit: int = 12) -> None:
             item["transcription_agrees"] = sum(1 for pair in pairs if pair in done[key]) / len(pairs) >= 0.6
 
 
-def audit_clause(batch: Path, number: int, target: dict[str, Any], rule: dict[str, Any], files: list[dict[str, Any]], kinds: dict[str, str], options: argparse.Namespace) -> dict[str, Any]:
-    """One clause of one target through the workflow. Never raises: a failed step leaves the clause without a verdict."""
+def audit_clause(
+    batch: Path, number: int, target: dict[str, Any], rule: dict[str, Any], files: list[dict[str, Any]], opening: str, options: argparse.Namespace, on_answer: Callable[[], None] | None = None
+) -> dict[str, Any]:
+    """One clause of one target through the workflow. Never raises: a failed step leaves the clause without a verdict.
+
+    ``opening`` is what every prompt about this target begins with; ``on_answer`` is told when the
+    first sitting's first answer is back, that is, when the model has computed that beginning."""
     started = time.monotonic()
     clause = rule["id"]
     listed = [{"name": item["name"], "path": item["path"], "role": "target" if item["name"] == target["name"] else "other"} for item in files]
@@ -302,37 +388,36 @@ def audit_clause(batch: Path, number: int, target: dict[str, Any], rule: dict[st
     task = Task(work)
     # Clauses refer to one another: the document's whole set is at hand, so nobody goes looking for it elsewhere.
     (work / "clauses.json").write_text(json.dumps(target["rules"], ensure_ascii=False, indent=1), encoding="utf-8")
-    kind = str(target.get("document_type") or "")
-    brief = {
-        "target": target["name"],
-        "kind": f"（{target['rules'].get('title') or kind}）" if target["rules"].get("title") or kind else "",
-        "files": _listed(files, kinds, target["name"]),
-        "outline": _outline(task, target["name"]),
-        "clause": clause,
-        "category": rule.get("category") or "",
-        "rule": rule["rule_to_check"],
-        "dossier": _dossier(task),
-    }
+    brief = {"clause": clause, "category": rule.get("category") or "", "rule": rule["rule_to_check"]}
     steps: list[dict[str, Any]] = []
 
-    def sit(phase: str, prompt: str, thinking: str) -> None:
-        """One auditor's sitting. Out of time without a verdict, the same auditor closes on what it read:
+    def sit(phase: str, prompt: str, thinking: str, *, carry_on: bool = False) -> None:
+        """One sitting. Out of time without a verdict, the same auditor closes on what it read:
         most of a sitting is reading, and a fresh auditor would read it all again."""
-        steps.append(pi(batch, work, phase, prompt, options=options, thinking=thinking, seconds=options.seconds))
+        nonlocal on_answer
+        session = "audit" if carry_on else phase
+        answers = ("audit", phase) if carry_on else (phase,)
+        steps.append(pi(batch, work, phase, prompt, options=options, thinking=thinking, seconds=options.seconds, carry_on=carry_on, session=session, answers_for=answers, on_answer=on_answer))
+        on_answer = None
         if steps[-1]["timed_out"] and clause not in task.recorded():
-            steps.append(pi(batch, work, phase, _prompt("close", clause=clause), options=options, thinking=thinking, seconds=CLOSE, closing=True))
+            steps.append(pi(batch, work, phase, _prompt("close", clause=clause), options=options, thinking=thinking, seconds=CLOSE, closing=True, session=session, answers_for=answers))
 
     try:
-        sit("audit", _prompt("audit", **brief, seconds=options.seconds - GRACE), options.thinking)
-        # Still no verdict: a fresh auditor at the higher effort, told where the first one looked.
+        sit("audit", opening + _prompt("audit", **brief, seconds=options.seconds - GRACE), options.thinking)
+        # Still no verdict: the same auditor carries on at the higher effort, with all it has read before it.
         if clause not in task.recorded() and not options.no_focus:
-            sit("focus", _prompt("focus", **brief, looked=_looked(work, "audit"), seconds=options.seconds - GRACE, early=(options.seconds - GRACE) // 2), options.hard_thinking)
+            seconds = options.seconds - GRACE
+            if any((work / "logs" / "session-audit").glob("*.jsonl")):
+                sit("focus", _prompt("focus", clause=clause, seconds=seconds, early=seconds // 2), options.hard_thinking, carry_on=True)
+            else:
+                # The first sitting left no session to carry on (it never started): this one starts from the beginning.
+                sit("focus", opening + _prompt("audit", **brief, seconds=seconds) + "\n\n" + _prompt("focus", clause=clause, seconds=seconds, early=seconds // 2), options.hard_thinking)
         first = task.recorded().get(clause)
         disputed = False
         if first and options.challenge:
             budget = max(180, options.seconds * 2 // 3)
             verdict = json.dumps(first, ensure_ascii=False, indent=1)
-            steps.append(pi(batch, work, "challenge", _prompt("challenge", **brief, verdict=verdict, seconds=budget - GRACE), options=options, thinking=options.thinking, seconds=budget))
+            steps.append(pi(batch, work, "challenge", opening + _prompt("challenge", **brief, verdict=verdict, seconds=budget - GRACE), options=options, thinking=options.thinking, seconds=budget))
             second = task.recorded().get(clause)
             # A changed status is a dispute between two auditors: a third settles it on the originals.
             if second and second.get("phase") == "challenge" and second["status"] != first["status"]:
@@ -342,7 +427,7 @@ def audit_clause(batch: Path, number: int, target: dict[str, Any], rule: dict[st
                         batch,
                         work,
                         "arbitrate",
-                        _prompt("arbitrate", **brief, first=verdict, second=json.dumps(second, ensure_ascii=False, indent=1), seconds=options.seconds - GRACE),
+                        opening + _prompt("arbitrate", **brief, first=verdict, second=json.dumps(second, ensure_ascii=False, indent=1), seconds=options.seconds - GRACE),
                         options=options,
                         thinking=options.hard_thinking,
                         seconds=options.seconds,
@@ -392,27 +477,107 @@ def audit_clause(batch: Path, number: int, target: dict[str, Any], rule: dict[st
     return result
 
 
-def audit_batch(batch: Path, options: argparse.Namespace, pool: ThreadPoolExecutor) -> dict[str, Any]:
-    """One batch on the shared pool of auditors: its files are read first, then its clauses are audited."""
+class Desk:
+    """The auditors at work, a fixed number for the whole run, and the order in which they take up the work.
+
+    Work comes in groups whose prompts begin alike: the clauses of one file. A group's first sitting
+    goes alone; the rest wait until its first answer is back, so that the model has computed the
+    shared beginning when they arrive. Groups are served in the order they came, a file's clauses
+    before the next file's; while a group waits, the next one's first sitting starts.
+    """
+
+    def __init__(self, workers: int) -> None:
+        self._changed = threading.Condition()
+        self._groups: list[dict[str, Any]] = []
+        self._closed = False
+        self._threads = [threading.Thread(target=self._work, daemon=True) for _ in range(max(1, workers))]
+        for thread in self._threads:
+            thread.start()
+
+    def submit(self, calls: Sequence[Callable[[Callable[[], None]], Any]]) -> list[Future[Any]]:
+        """Each call is given a function to call once its model has answered for the first time."""
+        group: dict[str, Any] = {"waiting": [(Future(), call) for call in calls], "led": False, "warm": False}
+        futures = [future for future, _call in group["waiting"]]
+        with self._changed:
+            self._groups.append(group)
+            self._changed.notify_all()
+        return futures
+
+    def close(self) -> None:
+        with self._changed:
+            self._closed = True
+            self._changed.notify_all()
+        for thread in self._threads:
+            thread.join()
+
+    def _warm(self, group: dict[str, Any]) -> None:
+        with self._changed:
+            group["warm"] = True
+            self._changed.notify_all()
+
+    def _next(self) -> tuple[dict[str, Any], Future[Any], Callable[[Callable[[], None]], Any]] | None:
+        self._groups = [group for group in self._groups if group["waiting"]]
+        for group in self._groups:
+            if not group["led"] or group["warm"]:
+                group["led"] = True
+                future, call = group["waiting"].pop(0)
+                return group, future, call
+        return None
+
+    def _work(self) -> None:
+        while True:
+            with self._changed:
+                picked = self._next()
+                while picked is None:
+                    if self._closed and not self._groups:
+                        return
+                    self._changed.wait()
+                    picked = self._next()
+            group, future, call = picked
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(call(partial(self._warm, group)))
+            except BaseException as error:
+                future.set_exception(error)
+            finally:
+                # Done, answered or not: the rest of its group need not wait any longer.
+                self._warm(group)
+
+
+def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk) -> dict[str, Any]:
+    """One batch at the shared desk: its files are read first, then its clauses are audited a file at a time."""
     started = time.monotonic()
     spec = json.loads((batch / "batch.json").read_text(encoding="utf-8"))
     files, targets = spec["files"], spec["targets"]
     kinds = {target["name"]: str(target["rules"].get("title") or target.get("document_type") or "") for target in targets}
     prepared = prepare(batch, files, options)
     reading_started = time.monotonic()
-    readers = [] if options.no_read else [future.result() for future in [pool.submit(read_file, batch, number, item, files, kinds, options) for number, item in enumerate(files, 1)]]
+    readers: list[dict[str, Any]] = []
+    if not options.no_read:
+        before = _desk(batch, files, kinds, dossier=False)
+        reads = [desk.submit([partial(read_file, batch, number, item, files, before, options)])[0] for number, item in enumerate(files, 1)]
+        readers = [future.result() for future in reads]
     reading = round(time.monotonic() - reading_started)
-    jobs = [(number, target, rule) for number, target in enumerate(targets, 1) for rule in target["rules"]["rules"]]
-    # The hardest-looking clauses first, so the long ones are not all left for the end.
-    jobs.sort(key=lambda job: -len(job[2]["rule_to_check"]))
     auditing_started = time.monotonic()
-    futures = {(number, rule["id"]): pool.submit(audit_clause, batch, number, target, rule, files, kinds, options) for number, target, rule in jobs}
-    done = {key: future.result() for key, future in futures.items()}
+    done: dict[tuple[int, str], dict[str, Any]] = {}
+    if not any(part.get("held") for part in readers):
+        _freeze(batch)
+        shared = _desk(batch, files, kinds, dossier=True)
+        futures: dict[tuple[int, str], Future[Any]] = {}
+        for number, target in enumerate(targets, 1):
+            kind = target["rules"].get("title") or target.get("document_type") or ""
+            opening = f"{shared}\n\n---\n\n要审的文件：`{target['name']}`{'（' + str(kind) + '）' if kind else ''}。\n\n"
+            # The hardest-looking clause leads, so the long ones are not all left for the end.
+            rules = sorted(target["rules"]["rules"], key=lambda rule: -len(rule["rule_to_check"]))
+            calls = [partial(audit_clause, batch, number, target, rule, files, opening, options) for rule in rules]
+            futures.update({(number, rule["id"]): future for rule, future in zip(rules, desk.submit(calls), strict=True)})
+        done = {key: future.result() for key, future in futures.items()}
     auditing = round(time.monotonic() - auditing_started)
     waiting = sum(1 for part in [*readers, *done.values()] if part.get("held"))
-    if waiting:
+    if waiting or len(done) < sum(len(target["rules"]["rules"]) for target in targets):
         # Wound down before the batch was through: what was settled is kept clause by clause, the batch has no outcome yet.
-        return {"held": waiting, "targets": []}
+        return {"held": waiting or True, "targets": []}
     results = []
     for number, target in enumerate(targets, 1):
         parts = [done[(number, rule["id"])] for rule in target["rules"]["rules"]]
@@ -444,10 +609,14 @@ def audit_batch(batch: Path, options: argparse.Namespace, pool: ThreadPoolExecut
 
 
 def audit_batches(batches: list[Path], options: argparse.Namespace) -> list[dict[str, Any]]:
-    """Every batch draws on the same pool, so the number of auditors at work is one limit for the whole run."""
+    """Every batch draws on the same desk, so the number of auditors at work is one limit for the whole run."""
     options.instructions = standing_instructions()
-    with ThreadPoolExecutor(max_workers=max(1, options.concurrency)) as pool, ThreadPoolExecutor(max_workers=len(batches)) as batchwise:
-        return list(batchwise.map(lambda batch: audit_batch(batch, options, pool), batches))
+    desk = Desk(options.concurrency)
+    try:
+        with ThreadPoolExecutor(max_workers=len(batches)) as batchwise:
+            return list(batchwise.map(lambda batch: audit_batch(batch, options, desk), batches))
+    finally:
+        desk.close()
 
 
 def main(argv: list[str] | None = None) -> int:

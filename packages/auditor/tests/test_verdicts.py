@@ -26,7 +26,8 @@ def work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (tmp_path / "files.json").write_text(json.dumps([{"name": "01.xlsx", "path": "files/01.xlsx", "role": "target"}]), encoding="utf-8")
     (tmp_path / "clause.txt").write_text("PFD:1", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("AUDIT_PHASE", raising=False)
+    for name in ("AUDIT_PHASE", "AUDIT_ANSWERS_FOR", "AUDIT_WORK", "AUDIT_SNAPSHOT", "AUDIT_DOSSIER"):
+        monkeypatch.delenv(name, raising=False)
     return tmp_path
 
 
@@ -83,6 +84,36 @@ def test_another_pass_of_the_work_answers_for_its_own_reading(work: Path, monkey
     monkeypatch.setenv("AUDIT_PHASE", "challenge")
     absent = verdict("NG", {"need": "有异常处理节点", "result": "unmet", "why": "全表没有", "fix": "在流程表里加上异常处理节点", "searched": [{"file": "01.xlsx", "where": "流程!*"}]})
     assert Task().check(absent)[0] is None
+
+
+def test_an_auditor_carrying_on_its_session_answers_for_what_it_read_before(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert tools.main(["cells", "01.xlsx", "--sheet", "流程"]) == 0
+    monkeypatch.setenv("AUDIT_PHASE", "focus")
+    monkeypatch.setenv("AUDIT_ANSWERS_FOR", "audit,focus")
+    absent = verdict("NG", {"need": "有异常处理节点", "result": "unmet", "why": "全表没有", "fix": "在流程表里加上异常处理节点", "searched": [{"file": "01.xlsx", "where": "流程!*"}]})
+    assert Task().record(absent) == [("PFD:1", [])]
+    # Read again later by the host, with none of the session's surroundings: it still stands.
+    monkeypatch.delenv("AUDIT_PHASE")
+    monkeypatch.delenv("AUDIT_ANSWERS_FOR")
+    assert Task(work).recorded()["PFD:1"]["phase"] == "focus"
+
+
+def test_the_records_go_where_audit_work_points(work: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path_factory.mktemp("shared"))
+    monkeypatch.setenv("AUDIT_WORK", str(work))
+    assert tools.main(["cells", "01.xlsx", "--sheet", "流程"]) == 0
+    assert (work / ".audit" / "looks.jsonl").is_file()
+    assert (work / ".audit" / "seen.jsonl").is_file()
+
+
+def test_notes_are_kept_in_the_dossier_and_read_from_the_snapshot(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AUDIT_DOSSIER", str(work / "dossier.jsonl"))
+    monkeypatch.setenv("AUDIT_SNAPSHOT", str(work / "snapshot.jsonl"))
+    (work / "snapshot.jsonl").write_text("", encoding="utf-8")
+    task = Task()
+    assert task.note("工序", "有气密工序", cite("流程!A2", "气密")) is None
+    assert task.notes() == []
+    assert len((work / "dossier.jsonl").read_text(encoding="utf-8").splitlines()) == 1
 
 
 def test_recorded_verdicts_are_read_again_and_the_last_one_stands(work: Path) -> None:
