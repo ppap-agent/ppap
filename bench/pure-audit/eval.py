@@ -7,7 +7,7 @@
 A run is one container named after it, so it can be left alone and steered from outside:
 
     eval.py run ... --name RUN --detach     start it and return
-    eval.py status RUN                      where it stands, as JSON
+    eval.py status RUN [--detail]           where it stands, as JSON; --detail adds each file and clause
     eval.py pause RUN                       wind down: sittings under way finish, no new one starts
     eval.py stop RUN                        stop now: clauses under way are audited again next time
     eval.py resume RUN                      take it up again with the options it was started with
@@ -429,8 +429,64 @@ def _as_candidate_run(out: Path, meta: dict[str, Any], rows: list[dict[str, Any]
     return found
 
 
+def _mtime(path: Path) -> float | None:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _clause_state(folder: Path, since: float | None) -> dict[str, Any]:
+    """One clause: `todo` not begun; `running` begun in the container now at work; `again` cut off in an earlier
+    sitting, audited again; `unaudited` ended without a verdict; `done` with its verdict. `start` is when its current
+    attempt began, `end` when its verdict was written, `touched` when a running one's log last grew (epoch seconds)."""
+    result = folder / "result.json"
+    begun = _mtime(folder / "logs" / "audit.err")
+    if result.is_file():
+        row = json.loads(result.read_text(encoding="utf-8"))["row"]
+        cell: dict[str, Any] = {"state": "unaudited" if row.get("unaudited") else "done", "end": _mtime(result)}
+        if not row.get("unaudited"):
+            cell["verdict"] = row.get("status", "")
+        if begun is not None and begun <= cell["end"]:
+            cell["start"] = begun
+        return cell
+    if begun is None:
+        return {"state": "todo"}
+    if since is not None and begun >= since - 5:
+        return {"state": "running", "start": begun, "touched": _mtime(folder / "logs" / "audit.jsonl") or begun}
+    return {"state": "again"}
+
+
+def _detail(name: str) -> dict[str, Any]:
+    """Per batch, each target file and each of its clauses, with when the container now at work started (`since`,
+    None when none is) and when this was read (`now`). Read from the run's files, as `state` is."""
+    out = HERE / "runs" / name
+    since = None
+    if _container_state(name) == "running":
+        stamp = subprocess.run(["docker", "inspect", "-f", "{{.State.StartedAt}}", _container(name)], capture_output=True, text=True).stdout.strip()
+        since = _clock(stamp).timestamp() if stamp else None
+    meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+    width = max(2, len(str(len(meta["batches"]))))
+    batches = []
+    for number, batch in enumerate(meta["batches"], 1):
+        work = out / f"batch-{number:0{width}d}"
+        spec = json.loads((work / "batch.json").read_text(encoding="utf-8")) if (work / "batch.json").is_file() else {"targets": []}
+        names = json.loads((work / "names.json").read_text(encoding="utf-8")) if (work / "names.json").is_file() else {}
+        files = []
+        # The auditor keeps a clause under the target's place among the batch's targets, not under its file's name.
+        for place, target in enumerate(spec["targets"], 1):
+            folder = work / "audits" / f"{place:02d}"
+            clauses = [{"id": rule["id"], **_clause_state(folder / re.sub(r"[^0-9A-Za-z]+", "-", rule["id"]), since)} for rule in target["rules"]["rules"]]
+            files.append({"file": names.get(target["name"], target["name"]), "type": target["document_type"], "clauses": clauses})
+        batches.append({"batch": batch, "files": files})
+    return {"since": since, "now": time.time(), "detail": batches}
+
+
 def status(args: argparse.Namespace) -> None:
-    print(json.dumps(state(args.name), ensure_ascii=False))
+    now = state(args.name)
+    if args.detail and now["state"] != "absent":
+        now |= _detail(args.name)
+    print(json.dumps(now, ensure_ascii=False, separators=(",", ":") if args.detail else None))
 
 
 def pause(args: argparse.Namespace) -> None:
@@ -688,6 +744,8 @@ def main() -> None:
         sub.add_argument("name")
         if command == "resume":
             sub.add_argument("--wait", action="store_true", help="等它跑完并出汇总，不立即返回")
+        if command == "status":
+            sub.add_argument("--detail", action="store_true", help="另列每个批次的每份文件、每条条款的状态和时间（进度面板用）")
         sub.set_defaults(run=act)
     sub = commands.add_parser("report")
     sub.add_argument("runs", nargs="+")

@@ -24,7 +24,7 @@ export type Cell = {
 export type FileDetail = { file: string; type: string; clauses: Cell[] }
 export type BatchDetail = { batch: string; files: FileDetail[] }
 
-/** What `scripts/progress.py` prints: `eval.py status`, and each file and clause. `absent` carries nothing but the name. */
+/** What `eval.py status --detail` prints: where the run stands, and each file and clause. `absent` carries nothing but the name. */
 export type Status = {
   name: string
   state: 'absent' | 'running' | 'winding_down' | 'ended' | 'paused' | 'finished'

@@ -279,7 +279,7 @@ async function bench($: Engine, args: readonly string[], timeoutMs = 60_000) {
 async function status($: Engine): Promise<Status> {
   // Docker can be slow while a container starts: give it time rather than fail.
   const ran = await $.process.run(
-    ['uv', 'run', '--no-sync', 'python', `${$.plugin.root}/scripts/progress.py`, 'bench/pure-audit/eval.py', RUN],
+    ['uv', 'run', '--no-sync', 'python', 'bench/pure-audit/eval.py', 'status', '--detail', RUN],
     { cwd: await top($), timeoutMs: 180_000 },
   )
   if (ran.exitCode !== 0) throw new Error(ran.stderr.trim().slice(-200))

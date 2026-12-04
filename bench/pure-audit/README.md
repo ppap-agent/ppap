@@ -88,7 +88,7 @@ uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --all --name 
 
 ### 进度面板
 
-[mod/](mod/) 是一个 Claude Code mod：在会话旁显示 `m6` 这次运行的进度，每个批次下逐份文件、逐条条款显示状态，按本轮各类条款的实测用时估完成时间，带「开始/继续」「审完手上的再停」「立即停止」三个按钮。按钮只调用上面的命令；进度由 [mod/scripts/progress.py](mod/scripts/progress.py) 读 `status` 和运行目录得到，只读不写。关掉会话不影响运行。运行名和首次启动的选项写在 [mod/hooks/register.tsx](mod/hooks/register.tsx) 开头。
+[mod/](mod/) 是一个 Claude Code mod：在会话旁显示 `m6` 这次运行的进度，每个批次下逐份文件、逐条条款显示状态，按本轮各类条款的实测用时估完成时间，带「开始/继续」「审完手上的再停」「立即停止」三个按钮。按钮只调用上面的命令；进度取自 `status --detail`，只读不写。关掉会话不影响运行。运行名和首次启动的选项写在 [mod/hooks/register.tsx](mod/hooks/register.tsx) 开头。
 
 ```bash
 claude --plugin-dir bench/pure-audit/mod
