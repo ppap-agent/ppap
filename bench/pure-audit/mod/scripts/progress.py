@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -68,13 +69,14 @@ def detail(out: Path, since: float | None) -> list[dict[str, Any]]:
         spec = json.loads((work / "batch.json").read_text(encoding="utf-8")) if (work / "batch.json").is_file() else {"targets": []}
         names = json.loads((work / "names.json").read_text(encoding="utf-8")) if (work / "names.json").is_file() else {}
         files = []
-        for target in spec["targets"]:
-            stem = target["name"].split(".")[0]
+        # The auditor keeps a clause under the target's place among the batch's targets, not under its file's name.
+        for place, target in enumerate(spec["targets"], 1):
+            folder = work / "audits" / f"{place:02d}"
             files.append(
                 {
                     "file": names.get(target["name"], target["name"]),
                     "type": target["document_type"],
-                    "clauses": [{"id": rule["id"], **_clause(work / "audits" / stem / rule["id"].replace(":", "-"), since)} for rule in target["rules"]["rules"]],
+                    "clauses": [{"id": rule["id"], **_clause(folder / re.sub(r"[^0-9A-Za-z]+", "-", rule["id"]), since)} for rule in target["rules"]["rules"]],
                 }
             )
         batches.append({"batch": batch, "files": files})
