@@ -1,1 +1,15 @@
-[]
+[
+ {
+  "kind": "text",
+  "model": "gpt-6.1-sol",
+  "request": {
+   "task": "document_metadata_extraction",
+   "instructions": "你是一个专业的文档分析师，擅长从技术文档中提取关键信息。",
+   "prompt": "从下面这份 PPAP 文件的内容中摘录业务信息。只返回 JSON：\n{\"project\": 项目, \"customer\": 客户, \"model\": 车型, \"part_number\": 零件号, \"part\": 零件名称, \"blank\": [标签存在但值为空或占位的字段名]}\n\n- 零件号、零件名称：取表头区或标签处写明的值。标签写法如「零件号 / 零件编号 / 件号 / 产品件号 / 零件代号 / 物料编号 / 测量对象 / Part No. / Part Number」「零件名称 / 产品名称 / 零件名 / Part Name」。值可能在标签右侧，也可能在标签正下方的格子里（标签在上、值在下）。\n- 写在名称栏里、但内容是件号编码的值归 part_number，不归 part；一格内件号与名称连写（如 F01RD0YA41毛坯壳体）时，件号归 part_number、名称归 part。\n- 项目、客户、车型：只取写明了「项目 / Project」「客户 / Customer / 顾客 / 接受方 / 买方 / 采购方」「车型 / Vehicle」这类标签的值；不从文件名、文件编号（如 QJ-FMEA-GEELY-776）、表单号、公司名或没有标签的格子推断。\n- 照录原文，不改写、不翻译、不统一写法。同一格或同一栏内并列写了多个值时全部照录：分行或分列写的返回字符串列表，一格内用「/」并列的原样返回。一列里（如「产品名称/零件号」列）出现多个不同的值时，按出现顺序全部列出；相同的值只列一次。同一标签在每页页眉重复出现时只取第一处。\n- 标签存在但值为空或只是占位（如 /、-、N/A、TBD、待定、待确认、XXXX、CPJ-XXXXXX 这类模板占位）时，该字段返回 null，并把字段名放进 blank。\n- 文件里没有该字段时返回 null。\n\n文件内容（工作表只列出有值的格子，形如 地址=值）：\n[工作表 特殊特性清单]\nA1=P0377535    特殊特性清单\nA2=序号 | B2=零件\n编号 | C2=零件\n名称 | D2=特殊特性 | I2=特殊特性类别 | J2=供应商特殊特性类别 | K2=特殊特性种类 | L2=控制方法 | R2=备    注\nD3=特性分类 | E3=特性描述 | F3=特性值 | L3=控制方法\n（制造过程） | M3=其他控制方法 | N3=防错方案描述 | O3=频次 | P3=样本数 | Q3=调整后公差范围\nA4=1 | B4=P0377535 | C4=尾门导流板总成 | D4=产品 | E4=External Projection | F4=预防性防错 | I4=CC | K4=法律法规 | L4=预防性防错 | M4=NULL | N4=设计规避 | O4=NULL | P4=NULL | Q4=NULL\nA5=2 | D5=产品 | E5=Prohibited substances test | F5=GB/T30512 & NIO-QM.GS.002 | I5=CC | K5=法律法规 | L5=年度试验 | M5=NULL | N5=NULL | O5=每年1次 | P5=1 | Q5=NULL\nA6=3 | D6=产品 | E6=欧盟REACH法规 | F6=1907/2006/EC | I6=CC | K6=法律法规 | L6=预防性防错 | M6=NULL | N6=DV试验验证 | O6=NULL | P6=NULL | Q6=NULL\nA7=5 | D7=产品 | E7=欧盟POPs法规项 | F7=2019/1021/EU | I7=CC | K7=法律法规 | L7=预防性防错 | M7=NULL | N7=DVP试验验证规避 | O7=NULL | P7=NULL | Q7=NULL\nA8=6 | D8=产品 | E8=Marking of Plastics Products | F8=NIO-TS-0001810 | I8=CC | K8=外观 | L8=预防性防错 | M8=NULL | N8=模具刻字 | O8=NULL | P8=NULL | Q8=NULL\nA9=7 | D9=产品 | E9=Road vehicles-Recyclability and recoverability-Calculation method | F9=GB/T19515 | I9=CC | K9=法律法规 | L9=预防性防错 | M9=NULL | N9=DVP试验验证满足 | O9=NULL | P9=NULL | Q9=NULL\nA10=8 | D10=产品 | E10=Bonding performance | F10=拉拔力≥250N | I10=SC | K10=性能 | L10=破坏性检查（抽查） | M10=NULL | N10=NULL | O10=开班首件 | P10=1 | Q10=NULL\nA11=9 | D11=产品 | E11=Resist thermal deformation | F11=1）自由状态下扰流板安装点轮廓：+/-1mm\n2）相邻点在Z方向上的相对位置为+/-0.5，任何点的相对位置均为+/-0.8\n3）材料热变形温度：ISO 75 1.8Mpa>102℃\n4）确保螺母/螺栓/卡扣的Y方向浮动\n5）符合NIO-TP-DUR-016的要求形状变形：在气候负荷期间，形状/平行度变化＜1.5mm；在室温下测试后，形状/平行度变化＜0.8mm。 | I11=SC | K11=性能 | L11=预防性防错 | M11=NULL | N11=DVP试验验证 | O11=NULL | P11=NULL | Q11=NULL\nA12=10 | D12=产品 | E12=Reliable structural strength | F12=1）高刹灯、水管和喷嘴、天线、扰流板上的后置摄像头的安装接口、线束安装接口等均可靠固定。在所有车辆耐用振动条件下，内外板均不脱落，无异常声音。-DVP验证\n2）Charpy Notched Impact Strength ( kJ/m2 )Test Condition : 23 °C, 1eATest Standard : ISO 179＞50Kj/m2 -DVP验证 | I12=SC | K12=性能 | L12=预防性防错 | M12=NULL | N12=DVP试验验证 | O12=NULL | P12=NULL | Q12=NULL\nA13=备  注 | D13=1、特性类别与标记：重要特性，标记为[SC]；关键特性，标记为[CC]；\n2、供应商如有自己的特殊特性要求，可以按照供应商自身要求执行。\nA15=编制/日期 | F15=审核/日期 | I15=批准/日期",
+   "schema": null,
+   "max_tokens": 4000
+  },
+  "request_sha256": "dbe68ef15ed36375d4a78a6223176c806b5ea8de9caf840591e160ac61f409a9",
+  "answer": "{\"project\": null, \"customer\": null, \"model\": null, \"part_number\": \"P0377535\", \"part\": \"尾门导流板总成\", \"blank\": []}"
+ }
+]
