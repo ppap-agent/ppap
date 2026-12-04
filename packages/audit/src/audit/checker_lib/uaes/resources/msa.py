@@ -8,7 +8,8 @@ from . import PER_PAGE, PICTURES, STITCHED, WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
 
 # Plan headings: the clause's own words plus the spellings read from UAES plans.
 PLAN_COLUMNS = {
-    "序号": ("序号", "no", "no.", "itemno", "item"),
+    # Compared whole (工序号 is no serial); the bilingual heading "序号/S/N" (574-527) is one of its spellings.
+    "序号": ("序号", "no", "no.", "itemno", "item", "序号/s/n", "序号s/n", "序号/no.", "序号no.", "序号/no", "序号no"),
     "零件号": ("零件号", "零件编号", "partno", "partnumber", "适用范围", "项目名", "机种名", "机种", "产品名称", "零件名称"),
     "特性名称": ("测量项目", "测量参数", "测量特性", "特性名称", "检验项目", "inspectionitem"),
     "量具名称": ("量具名称", "测量工具名称", "测量设备名称", "工具名称", "设备名称", "gaugename", "gagename"),
@@ -16,6 +17,8 @@ PLAN_COLUMNS = {
     "计划分析类型": ("计划分析类型", "分析类型", "分析方法", "研究类型", "msa类型", "分析项目", "评价方法", "evaluatedmethod"),
 }
 
+# A plan column declaring each gauge 计量型 or 计数型 ("量具类型（计量型或计数型）/Gauge Type (variable or attribute)").
+PLAN_GAUGE_TYPE = ("量具类型", "gaugetype")
 
 # Unlike plan scope (which may be a model or project name), an identity match requires a part-number field.
 PART_NUMBER_FIELDS = ("零件号", "件号", "零件代号", "零件编号", "零件号码", "Part No.", "Part No", "Part No/零件号", "Part Number", "Product number")
@@ -26,6 +29,13 @@ PART_NAME_AS_NUMBER_FIELDS = ("零件名称", "Part Name")
 # Plan-table columns that may write the part number (产品负责人 2026-12-01). Read only when the plan has no part-number
 # column, and only a single whole ID atom written in the cell counts ("F01RD0YA40", not a product name).
 PLAN_NAME_COLUMNS_WITH_PART = ("产品名称",)
+# In a gauge list, the heading right after the gauge name that writes only 「编号」 or 「编号/No.」 is the gauge number:
+# a spelling read from UAES lists, not a clause ruling; compared compact, without "/". A bare 编号 is not a general
+# alias (产品编号, 零件编号).
+GAUGE_NUMBER_BESIDE_NAME = ("编号", "编号no.", "编号no")
+# Labels after which a plan's header (the text above the table) writes the part number of every row; used only when
+# the table has no part-number column of its own (product owner, 2026-12-04).
+PLAN_HEADER_PART_LABELS = ("零件号", "零件编号", "产品编号", "产品件号", "Part No.", "Part No", "Part Number", "Product No.", "Product No", "Product Number")
 MEASUREMENT_FIELDS = {
     "parameter": ("测量参数", "Measure parameter", "Measuring parameter", "特性", "特 性", "Denote Requirement", "标注要求"),
     "limit": ("参数规格", "Parameter specification"),

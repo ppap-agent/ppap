@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -14,7 +15,7 @@ from documents.files.text_rows import pdf_page_text, scanned_pages
 
 from audit.checker_lib.uaes.control_plan import PlanFacts, operation_owners
 from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.identity import parts_in
+from audit.checker_lib.uaes.identity import pair_identity, parts_in
 from audit.checker_lib.uaes.resources import capability, combine, control_plan, pgqp1
 from audit.checker_lib.uaes.resources import msa as resources
 from audit.checker_lib.uaes.scoped_text import read_facts
@@ -28,7 +29,7 @@ from audit.tools.compare import compact
 from audit.tools.quantity_ir import TextAt, parse_spec, parse_split_spec
 from audit.tools.read import evidence_source
 from audit.tools.row_fields import header_rows, split_unit_header
-from audit.tools.scan_transcription import TRANSCRIBED
+from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE, page_span
 
 _MSA, _PGQP1, _CP, _LISTS = "测量系统分析评价", "E12", "控制计划", ("过程特殊特性清单", "T12")
 
@@ -45,6 +46,9 @@ _PLACEHOLDERS = {compact(word) for word in _PLACEHOLDER_WORDS}
 
 # MSA:1: on core fields 1–4 these four are declared "not applicable" marks, not blanks.
 _DECLARED_NA = {compact(word) for word in ("/", "N/A", "—", "无")}
+
+# A plan heading naming a part number (not a scope or product-name column), compared compact.
+_PART_NUMBER_HEADING = ("零件号", "零件编号", "件号", "partno", "partnumber", "productnumber")
 
 
 _CORE = ("零件号", "特性名称", "量具名称", "量具编号", "计划分析类型")
@@ -149,6 +153,23 @@ def gauge_kind(name: str) -> str:
     return "counting" if counting else "variable" if variable else "unknown"
 
 
+def declared_kind(values: Iterable[str]) -> str:
+    """counting or variable as the plan's own gauge-type column declares it (计数型/attribute, 计量型/variable); unknown
+    when unwritten, unclear or conflicting. MSA:2 lists counting gauges with 「等」, so a gauge its list does not name
+    is classed by what the plan declares."""
+    kinds = set()
+    for value in values:
+        if UNREADABLE in value:
+            return "unknown"
+        words = _c(value)
+        counting, variable = "计数" in words or "attribute" in words, "计量" in words or "variable" in words
+        if counting != variable:
+            kinds.add("counting" if counting else "variable")
+        elif counting:
+            return "unknown"
+    return next(iter(kinds)) if len(kinds) == 1 else "unknown"
+
+
 def _dimension(text: str) -> tuple[bool, Decimal, str] | None:
     # A single engineering value only. Geometric tolerance frames, callout IDs, lists,
     # and different units need their own readings, not a first-number comparison.
@@ -169,14 +190,26 @@ def _spec_identity(value: str):
     return parsed[:2] if parsed else text
 
 
+def _gauge_names(text: str) -> list[str]:
+    """A written gauge name and, for a cell writing it in Chinese and then in English ("碰数仪 Height Gauge",
+    "X光机/X-ray Machine"), each of the two: either names the same gauge."""
+    plain = _text(text)
+    match = re.fullmatch(r"(.*[\u4e00-\u9fff][^\s/／]*)(?:\s*[/／]\s*|\s+)([A-Za-z][A-Za-z0-9 .,&()/-]*)", plain)
+    return [plain, match[1], match[2]] if match else [plain]
+
+
 def _same_gauge(left: str, right: str) -> bool:
-    a, b = _c(left), _c(right)
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    fa, fb = gauge_family(left), gauge_family(right)
-    return fa is not None and fa == fb
+    for one in _gauge_names(left):
+        for other in _gauge_names(right):
+            a, b = _c(one), _c(other)
+            if not a or not b:
+                continue
+            if a == b:
+                return True
+            fa, fb = gauge_family(one), gauge_family(other)
+            if fa is not None and fa == fb:
+                return True
+    return False
 
 
 @dataclass
@@ -251,10 +284,85 @@ class PlanRow:
     place: Any = None
     fields: dict[str, Place] = field(default_factory=dict)
     part_number: str = ""
+    # The numbers a plan header writes when it writes several: the row's part is undetermined among them
+    # (product owner, 2026-12-04); `part_number` is then empty.
+    part_candidates: tuple[str, ...] = ()
+    # The row as a supplier finds it: "第12行" on a spreadsheet, "第1页序号8" on a PDF page.
+    where: str = ""
 
     @property
     def gauge(self) -> str:
         return self.values.get("量具名称", "")
+
+
+@dataclass
+class _Segment:
+    """One heading row of a gauge list on one sheet (a PDF page), the rows under it and the first row above it that
+    is not another table's."""
+
+    index: int
+    ws: Any
+    grid: dict
+    header: int
+    columns: dict[str, int]
+    top: int
+    rows: list[int]
+
+    @property
+    def headings(self) -> dict[int, str]:
+        return {c: text for (r, c), text in self.grid.items() if r == self.header}
+
+    def value(self, row: int, role: str) -> str:
+        return self.grid.get((row, self.columns[role]), "") if role in self.columns else ""
+
+
+def _continues(previous: _Segment, grid: dict, header: int, columns: dict[str, int]) -> dict[str, int] | None:
+    """The columns of the list when a heading on the next page repeats the previous page's: the same heading cells, each
+    with the same role, except a cell the transcription could not read on one of the pages (the other page's role
+    holds for both), and serial numbers that go on where the previous page stopped. None when it is another table."""
+    headings = {c: text for (r, c), text in grid.items() if r == header}
+    if set(headings) != set(previous.headings):
+        return None
+    roles, earlier = {c: role for role, c in columns.items()}, {c: role for role, c in previous.columns.items()}
+    merged = dict(earlier)
+    for c in headings:
+        if roles.get(c) == earlier.get(c):
+            continue
+        if UNREADABLE in previous.headings[c] and c in roles:
+            merged[c] = roles[c]
+        elif UNREADABLE not in headings[c]:
+            return None
+    if len(set(merged.values())) != len(merged):
+        return None
+    first = _c(grid.get((header + 1, columns["序号"]), "")) if "序号" in columns else ""
+    last = _c(previous.value(previous.rows[-1], "序号")) if previous.rows else ""
+    if first.isdigit() and last.isdigit() and int(first) != int(last) + 1:
+        return None
+    return {role: c for c, role in sorted(merged.items())}
+
+
+def _same_number(left: str, right: str) -> bool:
+    """Gauge numbers compared as written; only layout spaces are not a difference."""
+    return "".join(_text(left).split()) == "".join(_text(right).split())
+
+
+def _serial_order(serial: str) -> tuple[int, str]:
+    return (int(serial), "") if serial.isdigit() else (10**9, serial)
+
+
+_HEADER_PART_LABEL = re.compile(
+    r"^[\s:：/／]*(?:" + "|".join(r"\s*".join(map(re.escape, label.replace(" ", ""))) for label in sorted(resources.PLAN_HEADER_PART_LABELS, key=len, reverse=True)) + r")[\s.:：/／]*",
+    re.IGNORECASE,
+)
+
+
+def header_part_value(text: str) -> str | None:
+    """What a header line writes after its part-number labels ("产品编号: Product No.：F01R20Y574"); "" when it writes
+    only labels, None when it is not a part-number line."""
+    rest, labelled = str(text or ""), False
+    while match := _HEADER_PART_LABEL.match(rest):
+        rest, labelled = rest[match.end() :], True
+    return rest.strip() if labelled else None
 
 
 @dataclass(frozen=True)
@@ -303,6 +411,10 @@ _RESULT = {"结论", "conclusion", "conclude", "判定", "judgement", "judgment"
 
 
 _RATINGS = {"accept", "reject", "marginal"}
+
+
+# The labels of an "MSA—Attribute Report" form, in rows of three above their values.
+_ATTRIBUTE_FORM_LABELS = {compact(label) for label in ("Customer", "Gage Name", "Appraiser A", "Part Number", "Gage Number", "Appraiser B", "Part Name", "Gage Type", "Appraiser C")}
 
 
 def literal_rating(text: str) -> str | None:
@@ -600,17 +712,22 @@ class MsaFacts(TableRead):
         return self.open_item(item, resources, allow_empty_pdf=allow_empty_pdf)
 
     @staticmethod
-    def plan_headers(grid: dict) -> list[tuple[int, dict[str, int]]]:
-        return list(
-            header_rows(
-                grid,
-                resources.PLAN_COLUMNS,
-                require=("量具名称", "特性名称"),
-                exact=("序号",),
-                exclude={"量具名称": ("编号", "代码")},
-                normalize=_c,
-            )
-        )
+    def list_headers(grid: dict) -> list[tuple[int, dict[str, int]]]:
+        """Heading rows of gauge lists: each names a gauge. Only there, the heading right after the gauge name that
+        writes only 「编号」 or 「编号/No.」 numbers the gauge."""
+        found = []
+        for row, columns in header_rows(grid, resources.PLAN_COLUMNS, require=("量具名称",), exact=("序号",), exclude={"量具名称": ("编号", "代码")}, normalize=_c):
+            if "量具编号" not in columns:
+                after = min((c for r, c in grid if r == row and c > columns["量具名称"]), default=None)
+                if after is not None and after not in columns.values() and _c(grid[(row, after)]).replace("/", "") in resources.GAUGE_NUMBER_BESIDE_NAME:
+                    columns = {**columns, "量具编号": after}
+            found.append((row, columns))
+        return found
+
+    @classmethod
+    def plan_headers(cls, grid: dict) -> list[tuple[int, dict[str, int]]]:
+        """Heading rows of plan tables: a gauge list that also names a characteristic."""
+        return [(row, columns) for row, columns in cls.list_headers(grid) if "特性名称" in columns]
 
     def reports_of(self, ctx: RuleContext, item: Any) -> list[Report]:
         cache = self.__dict__.setdefault("_reports_cache", {})
@@ -632,7 +749,8 @@ class MsaFacts(TableRead):
         return [report for item in self.suite() for report in self.reports_of(ctx, item)]
 
     def suite_plan(self, ctx: RuleContext) -> tuple[list[PlanRow], Any, list[str]]:
-        """(the union of the suite's plan rows, the suite's main file, files whose plan pages are scanned)."""
+        """(the union of the suite's plan rows, the suite's main file, files whose scanned pages leave open whether they
+        hold a plan: pages without a text layer, or a gauge list heading the transcription could not read)."""
         rows: list[PlanRow] = []
         main, scanned = None, []
         seen: dict[tuple, PlanRow] = {}
@@ -640,7 +758,7 @@ class MsaFacts(TableRead):
             found, tables = self.plans(ctx, item)
             if tables and main is None:
                 main = item
-            if not tables and self.unread_pages(item):
+            if not tables and (self.unread_pages(item) or self.unreadable_lists(ctx, item)):
                 scanned.append(original_name(item))
             for row in found:
                 key = (_c(row.values.get("序号")), _c(row.gauge))
@@ -860,45 +978,311 @@ class MsaFacts(TableRead):
         return out, part
 
     def plans(self, ctx: RuleContext, item: Any) -> tuple[list[PlanRow], list[dict]]:
-        """(rows, tables) of every MSA plan table in `item`: a list whose heading row names a gauge and a characteristic."""
+        """(rows, tables) of every MSA plan table in `item`: a list whose heading row names a gauge and a characteristic.
+
+        Product owner, 2026-12-04: two gauge lists of one file whose rows agree one by one on 序号 and 量具编号 are
+        one plan table (a gauge list with the characteristics, an MSA plan with the analysis types): a core field one
+        has no column for is taken from the other's same row, and each plan row is read once. A row that does not
+        agree keeps the two apart; each is read as before and its table says why."""
         rows: list[PlanRow] = []
         tables: list[dict] = []
         # An MSA original can be a native-PDF study or note without any optional plan table.
         with self.workbook_of(ctx, item, allow_empty_pdf=True):
-            for ws in ctx.workbook.worksheets if ctx.workbook is not None else ():
-                grid = self.grid(ctx, ws)
-                for header, columns in self.plan_headers(grid):
-                    table = {"sheet": ws.title, "header": header, "columns": columns, "item": item, "extra": {}}
-                    tables.append(table)
-                    last_row = max((r for r, _c in grid), default=header)
-                    headings = {c: grid[(header, c)] for r, c in grid if r == header}
-                    ids = {compact(label) for label in resources.PART_NUMBER_FIELDS}
-                    id_columns = [c for c, label in headings.items() if compact(label).rstrip(":") in ids]
-                    # Without a part-number column, a named name column may write the part; only its single ID atom counts.
-                    names = {compact(label) for label in resources.PLAN_NAME_COLUMNS_WITH_PART}
-                    name_columns = [] if id_columns else [c for c, label in headings.items() if compact(label).rstrip(":") in names]
-                    self.cite(ws, header, columns["量具名称"])
-                    self.cite(ws, header, columns["特性名称"])
-                    table["extra"] = {c: text for c, text in headings.items() if c not in columns.values() and "备注" not in _c(text)}
-                    for row in range(header + 1, last_row + 1):
-                        first = next((grid[(row, c)] for c in sorted(c for r, c in grid if r == row)), "")
-                        if any(_c(first).startswith(marker) for marker in _PLAN_END):
-                            break
-                        values = {name: grid.get((row, column), "") for name, column in columns.items()}
-                        # A serial number alone is preprinted stock, but even a remark or date
-                        # on that row is evidence of actual use and keeps the row in scope.
-                        if not any(r == row and c != columns.get("序号") for r, c in grid):
-                            continue
-                        values["_extra"] = "；".join(f"{_text(headings[c])}" for c in table["extra"] if not grid.get((row, c)))
-                        place = Place.of(f"“{ws.title}”第{row}行", ws, row, columns.get("量具名称") or columns.get("序号") or 1)
-                        fields = {name: Place.of(name, ws, row, col) for name, col in columns.items()}
-                        numbers = {grid.get((row, c), "").strip() for c in id_columns} | {atom for c in name_columns for atom in parts_in(grid.get((row, c), ""))}
-                        for c in (*id_columns, *(name_columns if numbers else ())):
-                            self.cite(ws, header, c)
-                            self.cite(ws, row, c)
-                        part = next(iter(numbers)) if len(numbers) == 1 else ""
-                        rows.append(PlanRow(item, ws.title, row, values, place, fields, part if _c(part) not in _PLACEHOLDERS | _DECLARED_NA else ""))
+            lists = self._gauge_lists(ctx, item)
+            taken: set[int] = set()
+            for plan in lists:
+                if "特性名称" not in plan[0].columns or id(plan) in taken:
+                    continue
+                taken.add(id(plan))
+                partner, pairs, unreadable, apart = None, [], [], []
+                for other in lists:
+                    if id(other) in taken or not {"序号", "量具编号"} <= other[0].columns.keys():
+                        continue
+                    aligned, why, unread = self._align(plan, other)
+                    if aligned is not None:
+                        partner, pairs, unreadable = other, aligned, unread
+                        taken.add(id(other))
+                        break
+                    if why:
+                        apart.append(f"{self._list_where(plan)}与{self._list_where(other)}两张量具表未合起来读：{why}")
+                found_rows, table = self._read_list(item, plan, partner, pairs, unreadable, apart)
+                rows.extend(found_rows)
+                tables.append(table)
         return rows, tables
+
+    def _gauge_lists(self, ctx: RuleContext, item: Any) -> list[list[_Segment]]:
+        """The gauge lists of the open workbook of `item`, each a list continued over the PDF pages it runs on."""
+        pdf = str(item.file_url).lower().endswith(".pdf")
+        lists: list[list[_Segment]] = []
+        for index, ws in enumerate(ctx.workbook.worksheets if ctx.workbook is not None else ()):
+            grid = self.grid(ctx, ws)
+            found = [(header, columns) for header, columns in self.list_headers(grid) if "特性名称" in columns or {"序号", "量具编号"} <= columns.keys()]
+            last, top = max((r for r, _c in grid), default=0), 1
+            for n, (header, columns) in enumerate(found):
+                end = found[n + 1][0] - 1 if n + 1 < len(found) else last
+                previous = lists[-1][-1] if lists else None
+                # Each PDF page is a sheet: a list continued on the next page repeats its heading there.
+                joined = _continues(previous, grid, header, columns) if pdf and n == 0 and previous is not None and previous.index == index - 1 else None
+                segment = _Segment(index, ws, grid, header, joined or columns, top, self._list_rows(grid, header, joined or columns, end))
+                top = (segment.rows[-1] if segment.rows else header) + 1
+                if joined is not None:
+                    for earlier in lists[-1]:
+                        earlier.columns = joined
+                    lists[-1].append(segment)
+                else:
+                    lists.append([segment])
+        return lists
+
+    def unreadable_lists(self, ctx: RuleContext, item: Any) -> list[str]:
+        """Where `item` has a gauge list without a characteristic column whose heading has a cell the transcription
+        could not read (〔看不清〕): that heading may name the characteristics, so the list may be the plan table."""
+        with self.workbook_of(ctx, item, allow_empty_pdf=True):
+            return [
+                self._list_where(table)
+                for table in self._gauge_lists(ctx, item)
+                if "特性名称" not in table[0].columns and any(UNREADABLE in text for segment in table for text in segment.headings.values())
+            ]
+
+    @staticmethod
+    def _list_rows(grid: dict, header: int, columns: dict[str, int], end: int) -> list[int]:
+        found = []
+        for row in range(header + 1, end + 1):
+            written = sorted(c for r, c in grid if r == row)
+            if written and any(_c(grid[(row, written[0])]).startswith(marker) for marker in _PLAN_END):
+                break
+            # A serial number alone is preprinted stock, but even a remark or date
+            # on that row is evidence of actual use and keeps the row in scope.
+            if any(c != columns.get("序号") for c in written):
+                found.append(row)
+        return found
+
+    def _list_where(self, table: list[_Segment]) -> str:
+        """A list as a supplier finds it: its pages on a PDF, its sheets on a spreadsheet."""
+        pages = [page for segment in table for row in (segment.header, *segment.rows) if (page := self.facts.page_of(segment.ws, row, segment.columns["量具名称"])) is not None]
+        if pages:
+            return f"第{page_span(pages)}页"
+        return "、".join(f"“{title}”" for title in dict.fromkeys(segment.ws.title for segment in table))
+
+    def _row_where(self, segment: _Segment, row: int) -> tuple[str, str]:
+        """(the row in a basis, the row as a supplier finds it)."""
+        serial = segment.value(row, "序号").strip()
+        page = self.facts.page_of(segment.ws, row, segment.columns["量具名称"])
+        if page is not None and serial:
+            return f"第{page}页序号{serial}", f"第{page}页序号{serial}"
+        return f"“{segment.ws.title}”第{row}行", f"第{row}行"
+
+    @staticmethod
+    def _align(plan: list[_Segment], other: list[_Segment]) -> tuple[list[tuple[tuple[_Segment, int], tuple[_Segment, int]]] | None, str, list[str]]:
+        """(row pairs when every row of the two lists agrees on 序号 and 量具编号, else None; why they do not, when they
+        share a gauge at all; serials whose number one of them could not read and that are paired by the gauge name).
+
+        A number the transcription could not read (〔看不清〕) is not a written difference: such a row agrees when the
+        two lists write the same gauge name in it (in either language of a bilingual name, "X光机 X-ray Machine" and
+        "X光机/X-ray Machine" alike)."""
+
+        def keyed(table: list[_Segment]) -> dict[str, list[tuple[_Segment, int]]]:
+            out: dict[str, list[tuple[_Segment, int]]] = {}
+            for segment in table:
+                for row in segment.rows:
+                    out.setdefault(_c(segment.value(row, "序号")), []).append((segment, row))
+            return out
+
+        if not {"序号", "量具编号"} <= plan[0].columns.keys():
+            return None, "", []
+        mine, theirs = keyed(plan), keyed(other)
+        number = lambda at: at[0].value(at[1], "量具编号")  # noqa: E731
+        readable = lambda text: bool(text.strip()) and UNREADABLE not in text  # noqa: E731
+        shared = any(readable(number(a)) and _same_number(number(a), number(b)) for serial, found in mine.items() for a in found for b in theirs.get(serial, ()))
+        if not shared:
+            return None, "", []
+        problems: list[str] = []
+        if "" in mine or "" in theirs:
+            problems.append("有序号为空的行")
+        if repeated := sorted({serial for table in (mine, theirs) for serial, found in table.items() if serial and len(found) > 1}, key=_serial_order):
+            problems.append(f"序号{'、'.join(repeated[:3])}在同一张表里出现不止一次")
+        if alone := sorted((mine.keys() ^ theirs.keys()) - {""}, key=_serial_order):
+            problems.append(f"序号{'、'.join(alone[:3])}{'等' if len(alone) > 3 else ''}只在一张表里有")
+        pairs, unreadable = [], []
+        for serial in sorted(mine.keys() & theirs.keys() - {""}, key=_serial_order):
+            if len(mine[serial]) != 1 or len(theirs[serial]) != 1:
+                continue
+            a, b = mine[serial][0], theirs[serial][0]
+            x, y = number(a), number(b)
+            if UNREADABLE in x or UNREADABLE in y:
+                names = [at[0].value(at[1], "量具名称") for at in (a, b)]
+                if any(UNREADABLE in name for name in names):
+                    problems.append(f"序号{serial}的量具编号一张表看不清，量具名称也看不清")
+                elif {_c(name) for name in _gauge_names(names[0])} & {_c(name) for name in _gauge_names(names[1])} - {""}:
+                    pairs.append((a, b))
+                    unreadable.append(serial)
+                else:
+                    problems.append(f"序号{serial}的量具编号一张表看不清，量具名称也不同")
+            elif _same_number(x, y):
+                pairs.append((a, b))
+            else:
+                problems.append(f"序号{serial}的量具编号两表不同（“{x or '空'}”与“{y or '空'}”）")
+        return (None, "；".join(problems[:3]), []) if problems else (pairs, "", unreadable)
+
+    def _header_parts(self, item: Any, segments: list[_Segment]) -> tuple[list[str], list[Place]]:
+        """(the part numbers a plan's header writes above the table, where): after a part-number label in a cell (or
+        the cell right of it) above the heading on its sheet, and on a PDF in the text above the table on its page.
+
+        A PDF header is outside the converted table, so its readable page text is read (the transcribed copy writes
+        each header label and value on a line above the tables)."""
+        numbers: dict[str, None] = {}
+        places: list[Place] = []
+
+        def take(value: str) -> bool:
+            found = [atom for atom in sorted(parts_in(value)) if pair_identity(atom)]
+            numbers.update(dict.fromkeys(found))
+            return bool(found)
+
+        for segment in segments:
+            for (row, column), text in sorted(segment.grid.items()):
+                if not segment.top <= row < segment.header or (value := header_part_value(text)) is None:
+                    continue
+                if not value:
+                    column = next((c for c in range(column + 1, column + 9) if segment.grid.get((row, c))), 0)
+                    value = segment.grid.get((row, column), "")
+                if column and take(value):
+                    places.append(Place.of(f"“{segment.ws.title}”第{row}行表头", segment.ws, row, column))
+        if not str(item.file_url).lower().endswith(".pdf"):
+            return list(numbers), places
+        import fitz
+
+        # Every page the table runs over repeats its header (a converted sheet can hold rows of two pages).
+        tops: dict[int, list[float]] = {}
+        for segment in segments:
+            for row in (segment.header, *segment.rows):
+                if (area := self.facts.copy_area(segment.ws, row, segment.columns["量具名称"])) is not None:
+                    tops.setdefault(area[0], area[1])
+        version = version_of(item)
+        with fitz.open(self.facts.readable_path(item)) as document:
+            for page_number, heading in tops.items():
+                page = document[page_number - 1]
+                matrix = page.rotation_matrix
+                top = (fitz.Rect(heading) * matrix).y0
+                lines = []
+                for block in page.get_text("dict")["blocks"]:
+                    for line in block.get("lines", ()):
+                        text = "".join(span["text"] for span in line["spans"]).strip()
+                        shown = fitz.Rect(line["bbox"]) * matrix
+                        if text and shown.y1 <= top + 1:
+                            lines.append((shown, text, list(line["bbox"])))
+                for shown, text, bbox in lines:
+                    if (value := header_part_value(text)) is None:
+                        continue
+                    if not value:
+                        # A label alone: its value is the next text right of it on the same line of the page.
+                        beside = [entry for entry in lines if entry[0].x0 >= shown.x1 - 1 and abs((entry[0].y0 + entry[0].y1) - (shown.y0 + shown.y1)) < shown.height]
+                        if not beside:
+                            continue
+                        _shown, value, bbox = min(beside, key=lambda entry: entry[0].x0)
+                        text = f"{text}{value}"
+                    if not take(value):
+                        continue
+                    if self.facts.transcribed_page(version, page_number):
+                        source = evidence_source(version, {"kind": "pdf_page", "page": page_number}, f"{TRANSCRIBED}{text}", visual=True)
+                    else:
+                        source = evidence_source(version, {"kind": "pdf_region", "page": page_number, "bbox": bbox, "coordinate_system": "pdf_points_unrotated"}, value)
+                    places.append(Place.at(f"第{page_number}页表头", source))
+        return list(numbers), places
+
+    def _read_list(
+        self,
+        item: Any,
+        plan: list[_Segment],
+        partner: list[_Segment] | None,
+        pairs: list[tuple[tuple[_Segment, int], tuple[_Segment, int]]],
+        unreadable: list[str],
+        apart: list[str],
+    ) -> tuple[list[PlanRow], dict]:
+        """The rows and the table of one plan list, merged with its partner list when they were paired."""
+        segments = [*plan, *(partner or ())]
+        sources: list[tuple[tuple[_Segment, int], ...]] = [tuple(pair) for pair in pairs] if partner else [((segment, row),) for segment in plan for row in segment.rows]
+        roles = list(dict.fromkeys(role for segment in segments for role in segment.columns))
+        ids = {compact(label) for label in resources.PART_NUMBER_FIELDS}
+        names = {compact(label) for label in resources.PLAN_NAME_COLUMNS_WITH_PART}
+        id_columns = {id(segment): [c for c, label in segment.headings.items() if compact(label).rstrip(":") in ids] for segment in segments}
+        # Without a part-number column, a named name column may write the part; only its single ID atom counts.
+        name_columns = {id(segment): [] if id_columns[id(segment)] else [c for c, label in segment.headings.items() if compact(label).rstrip(":") in names] for segment in segments}
+        # A plan header's part number serves a table without a part-number column of its own (product owner, 2026-12-04);
+        # a scope or name column (适用范围, 产品名称) is not one.
+        scope_headings = [_c(segment.headings.get(segment.columns["零件号"], "")) for segment in segments if "零件号" in segment.columns]
+        in_table = any(id_columns.values()) or any(word in heading for heading in scope_headings for word in _PART_NUMBER_HEADING)
+        header_parts, header_places = ([], []) if in_table else self._header_parts(item, segments)
+        first = plan[0]
+        self.cite(first.ws, first.header, first.columns["量具名称"])
+        self.cite(first.ws, first.header, first.columns["特性名称"])
+        # A list continued over pages repeats its heading: a heading cell one page's transcription could not read is
+        # spelled by the same column on another page of that list.
+        spelled: dict[int, dict[int, str]] = {}
+        for listed in (plan, partner or []):
+            known: dict[int, str] = {}
+            for segment in listed:
+                for c, text in segment.headings.items():
+                    if UNREADABLE not in text:
+                        known.setdefault(c, text)
+            spelled.update({id(segment): known for segment in listed})
+        extra = {}
+        for segment in segments:
+            for c, text in segment.headings.items():
+                text = text if UNREADABLE not in text else spelled[id(segment)].get(c, text)
+                if c not in segment.columns.values() and "备注" not in _c(text):
+                    extra[(id(segment), c)] = text
+        found: list[PlanRow] = []
+        for cells in sources:
+            values: dict[str, str] = {}
+            fields: dict[str, Place] = {}
+            for role in roles:
+                options = [(segment, row) for segment, row in cells if role in segment.columns]
+                # Evidence points to the cell that actually writes the field.
+                segment, row = next(((s, r) for s, r in options if s.value(r, role).strip() and UNREADABLE not in s.value(r, role)), options[0])
+                values[role] = segment.value(row, role)
+                fields[role] = Place.of(role, segment.ws, row, segment.columns[role])
+            empty = [_text(text) for (key, c), text in extra.items() for segment, row in cells if id(segment) == key and not segment.grid.get((row, c))]
+            values["_extra"] = "；".join(dict.fromkeys(empty))
+            typed = [segment.grid.get((row, c), "") for (key, c), text in extra.items() for segment, row in cells if id(segment) == key and any(t in _c(text) for t in resources.PLAN_GAUGE_TYPE)]
+            values["_gauge_type"] = next((value for value in typed if value.strip()), "")
+            segment, row = cells[0]
+            basis, where = self._row_where(segment, row)
+            place = Place.of(basis, segment.ws, row, segment.columns.get("量具名称") or segment.columns.get("序号") or 1)
+            numbers: set[str] = set()
+            for segment_, row_ in cells:
+                own = id_columns[id(segment_)]
+                numbers |= {segment_.grid.get((row_, c), "").strip() for c in own} | {atom for c in name_columns[id(segment_)] for atom in parts_in(segment_.grid.get((row_, c), ""))}
+                for c in (*own, *(name_columns[id(segment_)] if numbers else ())):
+                    self.cite(segment_.ws, segment_.header, c)
+                    self.cite(segment_.ws, row_, c)
+            part = next(iter(numbers)) if len(numbers) == 1 else ""
+            part = part if _c(part) not in _PLACEHOLDERS | _DECLARED_NA else ""
+            candidates: tuple[str, ...] = ()
+            if header_parts:
+                if not values.get("零件号", "").strip():
+                    values["零件号"], fields["零件号"] = "、".join(header_parts), header_places[0]
+                # A product-name column's number and the header's both write the row's part: when they differ, it is undetermined.
+                every = list(dict.fromkeys([*header_parts, *sorted(number for number in numbers if _c(number) not in _PLACEHOLDERS | _DECLARED_NA)]))
+                part, candidates = (every[0], ()) if len(every) == 1 else ("", tuple(every))
+            found.append(PlanRow(item, segment.ws.title, row, values, place, fields, part, candidates, where))
+        notes = list(apart)
+        if partner:
+            note = f"{self._list_where(plan)}与{self._list_where(partner)}两张量具表的序号和量具编号逐行一致，合起来按一张计划表读"
+            if unreadable:
+                note += f"（序号{'、'.join(unreadable)}的量具编号在一张表里看不清，按序号和量具名称对齐）"
+            notes.insert(0, note)
+        if header_parts:
+            notes.append(f"零件号/适用范围取表头所写{'、'.join(header_parts)}" + ("，表头写了不止一个零件号，计划的零件号定不下来" if len(header_parts) > 1 else ""))
+        table = {
+            "sheet": first.ws.title,
+            "where": self._list_where(plan) + (f"与{self._list_where(partner)}" if partner else ""),
+            "header": first.header,
+            "columns": {role: next(s.columns[role] for s in segments if role in s.columns) for role in roles},
+            "roles": {*roles, *(("零件号",) if header_parts else ())},
+            "item": item,
+            "notes": notes,
+            "places": header_places,
+        }
+        return found, table
 
     def list_part_heading(self, ctx: RuleContext, item: Any) -> bool:
         """Whether the part column `list_rows` reads in this special characteristic list is headed as a combined name and code."""
@@ -1207,11 +1591,15 @@ class MsaFacts(TableRead):
                 existing = records.get(key)
                 if existing is None:
                     report = Report("Attr", item, f"第{number}页起（Record No {key}）", title=head)
-                    for box, raw in regions:
+                    for index, (box, raw) in enumerate(regions):
                         label, _, inline = unicodedata.normalize("NFKC", raw).partition(":")
                         if compact(label) not in {"partnumber", "partno.", "partno", "零件号"}:
                             continue
-                        adjacent = row_values(box)
+                        # The label of the next column ("Gage Number") is no value: this form writes each value on the
+                        # line under its row of labels, where its Gage Name is read too.
+                        adjacent = [entry for entry in row_values(box) if compact(entry[1]) not in _ATTRIBUTE_FORM_LABELS]
+                        if not adjacent and index + 3 < len(regions) and compact(regions[index + 1][1]) in _ATTRIBUTE_FORM_LABELS:
+                            adjacent = [regions[index + 3]]
                         if inline.strip() or adjacent:
                             target, value = (box, inline.strip()) if inline.strip() else adjacent[0]
                             report.subject_codes |= {value.strip()}

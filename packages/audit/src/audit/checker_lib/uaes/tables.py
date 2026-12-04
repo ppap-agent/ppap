@@ -157,8 +157,11 @@ class TableFacts:
 
     def page_of(self, ws: Any, row: int, column: int) -> int | None:
         """The original page a converted cell is on, transcribed or not."""
-        mapped, _tolerance = self._copy_cell(ws, row, column)
-        return None if mapped is None else mapped[0]
+        return None if (mapped := self.copy_area(ws, row, column)) is None else mapped[0]
+
+    def copy_area(self, ws: Any, row: int, column: int) -> tuple[int, list[float]] | None:
+        """The page and unrotated area of a converted cell in the PDF a reader opens (the readable copy)."""
+        return self._copy_cell(ws, row, column)[0]
 
     def unread_section(self, item: AuditInput, sheet: Sheet, section: str) -> None:
         """The source was opened but a selected table's operands were not bound."""
@@ -213,6 +216,8 @@ class TableFacts:
     def named(self, place: str) -> str:
         if isinstance(place, Place) and place.cell is not None:
             self.cite(*place.cell)
+        if isinstance(place, Place) and place.source is not None:
+            self.reads.include((place.source,))
         return str(place)
 
     def cite(self, sheet: Any, row: int, column: int) -> EvidenceSource:
@@ -279,10 +284,14 @@ class TableFacts:
         return f"《{name}》" if name else ""
 
     def _transcription_basis(self, decision: Verdict, evidence: AuditEvidence) -> tuple[Verdict, AuditEvidence]:
-        """A conclusion read from a cell the two transcriptions disagree on is not reached; every transcribed read is flagged."""
+        """A conclusion read from a cell the two transcriptions disagree on is not reached; every transcribed read is flagged.
+
+        A pass needs every cited cell legible. A proven failure is not held back by an unclear cell elsewhere in its
+        evidence, only by one its own reason relies on (product owner's general reading, 2026-12-04).
+        """
         if not self._transcribed:
             return decision, evidence
-        if decision.status in {"PASS", "NG"}:
+        if decision.status == "PASS" or decision.status == "NG" and UNREADABLE in decision.reason:
             cited: dict[str, set[int]] = {}
             for source in evidence.sources:
                 if UNREADABLE in source.excerpt:
@@ -294,7 +303,8 @@ class TableFacts:
                 cited = {version: pages for version, pages in cited.items() if pages}
             if cited or UNREADABLE in decision.reason:
                 where = "；".join(f"{self._where(version)}第{page_span(sorted(pages))}页" for version, pages in cited.items()) or "转写的"
-                decision = replace(decision, status="UNABLE", reason=f"{where}扫描页有看不清的格（机器两次转写不一致），需对照原件。")
+                read = decision.reason.strip()
+                decision = replace(decision, status="UNABLE", reason=f"{where}扫描页有看不清的格（机器两次转写不一致），需对照原件。" + (f"程序读到的情况：{read}" if read else ""))
         notes = [f"{self._where(version)}第{page_span(self._readable[version][1].pages)}页是扫描页，内容由机器转写，请对照原件核实。" for version in self._transcribed]
         note = "（" + "".join(notes) + "）"
         diagnostics = tuple(evidence.diagnostics) + tuple(EvidenceDiagnostic(code="scanned_page_transcribed", stage="visual", severity="info", message=text, blocks_pass=False) for text in notes)

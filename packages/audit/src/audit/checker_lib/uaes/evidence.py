@@ -68,9 +68,17 @@ class Place(str):
     """A place written into a basis ("第12行") that remembers the cell it names, so the basis can cite it."""
 
     cell: tuple[Any, int, int] | None = None
+    # A place outside any converted cell (text above a PDF table) carries its own located source instead.
+    source: EvidenceSource | None = None
 
     @classmethod
     def of(cls, text: str, sheet: Any, row: int, column: int) -> "Place":
         place = cls(text)
         place.cell = (sheet, row, column)
+        return place
+
+    @classmethod
+    def at(cls, text: str, source: EvidenceSource) -> "Place":
+        place = cls(text)
+        place.source = source
         return place

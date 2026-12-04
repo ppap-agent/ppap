@@ -520,3 +520,274 @@ def test_plan_product_name_column_supplies_the_part_only_as_a_single_id(tmp_path
     study = [["重复性与再现性"], ["零件号", "F1-0042"], ["量具名称", "卡尺"], ["测量参数(mm)", "6.6"], ["参数规格(mm)", "+0.2/−0.1"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]
     outcome = clause_2(source(tmp_path, "measurement", [("计划", plan), ("统计", study)]))
     assert outcome.status == status, outcome.suggestions
+
+
+def located(result):
+    return {(json.loads(src.locator).get("sheet"), json.loads(src.locator).get("cell"), src.excerpt) for src in result.evidence.sources}
+
+
+@pytest.mark.parametrize(
+    ("numbers", "extra", "status", "said"),
+    [
+        (("G-1", "P-2"), False, "UNABLE", "两张量具表的序号和量具编号逐行一致，合起来按一张计划表读"),
+        (("G-1", "P-3"), False, "NG", "序号2的量具编号两表不同（“P-2”与“P-3”）"),
+        (("G-1", "P-2"), True, "NG", "序号3只在一张表里有"),
+    ],
+)
+def test_a_gauge_list_and_an_msa_plan_agreeing_row_by_row_are_one_plan(tmp_path, numbers, extra, status, said):
+    """Product owner, 2026-12-04: the list has the characteristics, the plan the analysis types; merged only when every row agrees."""
+    listing = [["产品编号", "F1-0042"], ["序号", "量具名称", "编号", "检验项目"], [1, "卡尺", "G-1", "长度"], [2, "塞规", "P-2", "孔径"]]
+    plan = [["序号", "量具名称", "编号/No.", "评价方法"], [1, "卡尺", numbers[0], "GR&R"], [2, "塞规", numbers[1], "Kappa"]] + ([[3, "千分尺", "M-3", "GR&R"]] if extra else [])
+    result = clause_1(source(tmp_path, "suite", [("量具清单", listing), ("MSA计划", plan)]))
+    assert result.status == status, result.suggestions  # merged and complete: only the absent control plan stays open
+    assert said in result.suggestions
+    if status == "UNABLE":
+        # Each field cites the cell that writes it; the header part number serves every row.
+        assert {("MSA计划", "D2", "GR&R"), ("量具清单", "D3", "长度"), ("量具清单", "B1", "F1-0042")} <= located(result)
+    else:
+        assert "计划表“量具清单”没有计划分析类型列" in result.suggestions  # read alone, as before
+
+
+@pytest.mark.parametrize(
+    ("headings", "status"),
+    [
+        (["序号", "零件号", "测量特性", "量具名称", "编号", "分析类型"], "UNABLE"),
+        (["序号", "零件号", "测量特性", "量具名称", "编号/No.", "分析类型"], "UNABLE"),
+        (["序号", "零件号", "测量特性", "量具名称", "产品编号", "分析类型"], "NG"),  # 产品编号 never numbers a gauge
+        (["序号", "零件号", "编号", "测量特性", "量具名称", "分析类型"], "NG"),  # 编号 not right after the gauge name
+    ],
+)
+def test_a_bare_number_heading_numbers_the_gauge_only_right_after_its_name(tmp_path, headings, status):
+    row = {"序号": 1, "零件号": "F1-0042", "测量特性": "长度", "量具名称": "卡尺", "分析类型": "GR&R"}
+    result = clause_1(source(tmp_path, "plan", [("计划", [headings, [row.get(heading, "G-1") for heading in headings]])]))
+    assert result.status == status, result.suggestions
+    if status == "NG":
+        assert "没有量具编号列" in result.suggestions
+
+
+@pytest.mark.parametrize(
+    ("header", "heading", "column", "code", "status"),
+    [
+        ("F1-0042", None, None, "F1-0042", "PASS"),  # one header number is every row's part
+        ("F1-0042 F1-0043", None, None, "F1-0042", "UNABLE"),  # two numbers: the plan's part is undetermined
+        ("F1-0042 F1-0043", None, None, "F9-0001", "NG"),  # a report differing from every one is another part's
+        ("F1-0043", "零件号", "F1-0042", "F1-0042", "PASS"),  # the table's own part column wins over its header
+        ("F1-0042", "产品名称", "节气门壳体", "F1-0042", "PASS"),  # a product-name column is no part-number column
+        ("F1-0042", "产品名称", "F1-0042", "F1-0042", "PASS"),
+        ("F1-0042", "产品名称", "F1-0043", "F1-0042", "UNABLE"),  # it and the header write different parts
+    ],
+)
+def test_a_plan_header_part_number_serves_a_table_without_a_part_column(tmp_path, header, heading, column, code, status):
+    """Product owner, 2026-12-04: without a part-number column in the table, the number above it is every row's part."""
+    headings = ["序号", *([heading] if heading else []), "测量特性", "量具名称", "量具编号", "分析类型"]
+    plan = [["零件号：", header], headings, [1, *([column] if column else []), "6.5–6.8 mm", "卡尺", "Gauge-X", "GR&R"]]
+    study = [["重复性与再现性"], ["零件号", code], ["量具名称", "卡尺"], ["测量参数(mm)", "6.6"], ["参数规格(mm)", "+0.2/−0.1"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]
+    target = source(tmp_path, "measurement", [("计划", plan), ("统计", study)])
+    outcome = clause_2(target)
+    assert outcome.status == status, outcome.suggestions
+    if status == "UNABLE":
+        assert "计划的零件号定不下来" in outcome.suggestions
+    if status == "NG":
+        assert "报告零件号与每一个都不同" in outcome.suggestions
+    assert clause_1(target).status == "UNABLE"  # 零件号/适用范围 is written either way; no control plan in the batch
+
+
+@pytest.mark.parametrize("header", ["产品编号: Product No.：F1-0042 F1-0043", None])
+def test_a_pdf_plan_reads_the_part_number_written_above_its_table(tmp_path, monkeypatch, header):
+    import fitz
+    from documents.contracts import ConversionArtifact
+
+    path = tmp_path / "plan.pdf"
+    with fitz.open() as paper:
+        page = paper.new_page()
+        page.insert_text((40, 40), "MSA计划表", fontname="china-s")
+        if header:
+            page.insert_text((40, 70), header, fontname="china-s")
+        page.insert_text((40, 400), "序号 量具名称 测量特性 量具编号 分析类型", fontname="china-s")
+        paper.save(path)
+    prepared = source(tmp_path, "prepared", [("MSA计划", [["序号", "量具名称", "测量特性", "量具编号", "分析类型"], [1, "卡尺", "长度", "G-1", "GR&R"]])])
+    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(prepared.path), diagnostics={}))
+    cells = {(0, r, c): (1, [40.0 * c, 380.0 + 20 * r, 40.0 * c + 38, 398.0 + 20 * r]) for r in range(1, 4) for c in range(1, 7)}
+    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: (cells, 1.0))
+    result = clause_1(Original("plan", path))
+    if header:
+        assert result.status == "UNABLE", result.suggestions  # complete plan, no control plan in the batch
+        assert "零件号/适用范围取表头所写F1-0042、F1-0043" in result.suggestions
+        pages = [json.loads(src.locator) for src in result.evidence.sources if src.excerpt == "F1-0042 F1-0043"]
+        assert pages and pages[0]["kind"] == "pdf_region" and pages[0]["page"] == 1
+    else:
+        assert result.status == "NG" and "没有零件号/适用范围列" in result.suggestions
+
+
+@pytest.mark.parametrize(
+    ("p1_heading", "p2_heading", "p2_first", "status"),
+    [("检验项目", "〔看不清〕", 3, "UNABLE"), ("〔看不清〕", "检验项目", 3, "UNABLE"), ("检验项目", "检验项目", 3, "UNABLE"), ("检验项目", "检验项目", 1, "NG")],
+)
+def test_a_pdf_list_continued_on_the_next_page_is_one_list_even_with_an_unreadable_heading(tmp_path, monkeypatch, p1_heading, p2_heading, p2_first, status):
+    """Each PDF page is a sheet. Page 2 repeats page 1's heading (one heading cell the transcription could not read) and
+    goes on with its serial numbers: pages 1–2 are one gauge list, merged with the plan of page 3."""
+    import fitz
+    from documents.contracts import ConversionArtifact
+
+    path = tmp_path / "suite.pdf"
+    with fitz.open() as paper:
+        for _page in range(3):
+            paper.new_page().insert_text((40, 40), "MSA", fontname="china-s")
+        paper[0].insert_text((40, 70), "产品编号：F1-0042", fontname="china-s")
+        paper.save(path)
+    heading = ["序号/S/N", "量具名称/Gauge name", "编号/No."]
+    prepared = source(
+        tmp_path,
+        "prepared",
+        [
+            ("Unknown", [[*heading, p1_heading], [1, "卡尺 Caliper", "G-1", "长度"], [2, "塞规 Pin Gauge", "P-2", "孔径"]]),
+            ("Unknown_2", [[*heading, p2_heading], [p2_first, "塞尺 Feeler", "S-3", "间隙"]]),
+            (
+                "Unknown_3",
+                [
+                    ["序号 S/N", "量具名称 Gauge name", "编号 No.", "评价方法 Evaluated method"],
+                    [1, "卡尺 Caliper", "G-1", "G R&R"],
+                    [2, "塞规 Pin Gauge", "P-2", "R&R"],
+                    [3, "塞尺 Feeler", "S-3", "R&R"],
+                ],
+            ),
+        ],
+    )
+    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(prepared.path), diagnostics={}))
+    cells = {(s, r, c): (s + 1, [40.0 * c, 380.0 + 20 * r, 40.0 * c + 38, 398.0 + 20 * r]) for s in range(3) for r in range(1, 5) for c in range(1, 6)}
+    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: (cells, 1.0))
+    result = clause_1(Original("suite", path))
+    assert result.status == status, result.suggestions
+    if status == "UNABLE":
+        assert "第1–2页与第3页两张量具表的序号和量具编号逐行一致" in result.suggestions
+
+
+@pytest.mark.parametrize(("p3_heading", "wanted"), [("〔看不清〕", "以评价者为对象的Kappa研究"), ("量具类型(计量型或计数型)/Gauge Type (variable or attribute)", "以评价者为对象的Kappa研究")])
+def test_a_heading_one_page_could_not_read_is_spelled_by_the_same_column_on_another_page(tmp_path, monkeypatch, p3_heading, wanted):
+    """The MSA plan runs over pages 2–3; page 3's 量具类型 heading is unreadable, yet its X光机 row declares 计数型."""
+    import fitz
+    from documents.contracts import ConversionArtifact
+
+    path = tmp_path / "suite.pdf"
+    with fitz.open() as paper:
+        for _page in range(3):
+            paper.new_page().insert_text((40, 40), "MSA", fontname="china-s")
+        paper[0].insert_text((40, 70), "产品编号：F1-0042", fontname="china-s")
+        paper.save(path)
+    heading = ["序号/S/N", "量具名称/Gauge name", "编号/No.", "量具类型(计量型或计数型)/Gauge Type (variable or attribute)", "评价方法/Evaluated method"]
+    prepared = source(
+        tmp_path,
+        "prepared",
+        [
+            ("Unknown", [["序号/S/N", "量具名称/Gauge name", "编号/No.", "检验项目"], [1, "卡尺 Caliper", "G-1", "长度"], [2, "X光机 X-ray Machine", "X-2", "砂孔"]]),
+            ("Unknown_2", [heading, [1, "卡尺 Caliper", "G-1", "计量型/Variable", "GR&R"]]),
+            ("Unknown_3", [[*heading[:3], p3_heading, heading[4]], [2, "X光机 X-ray Machine", "X-2", "计数型/Attribute", "Kappa"]]),
+        ],
+    )
+    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(prepared.path), diagnostics={}))
+    cells = {(s, r, c): (s + 1, [40.0 * c, 380.0 + 20 * r, 40.0 * c + 38, 398.0 + 20 * r]) for s in range(3) for r in range(1, 5) for c in range(1, 6)}
+    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: (cells, 1.0))
+    outcome = clause_2(Original("suite", path))
+    said = [part for part in outcome.suggestions.split("；") if "X光机" in part]
+    assert said and wanted in said[0], outcome.suggestions
+
+
+@pytest.mark.parametrize(("named", "status"), [("碰数仪", "PASS"), ("Height Gauge", "PASS"), ("千分尺", "NG")])
+def test_a_gauge_name_written_in_chinese_and_english_is_named_by_either(tmp_path, named, status):
+    plan = [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "F1-0042", "6.5–6.8 mm", "碰数仪 Height Gauge", "H-1", "GR&R"]]
+    study = [["重复性与再现性"], ["零件号", "F1-0042"], ["量具名称", named], ["测量参数(mm)", "6.6"], ["参数规格(mm)", "+0.2/−0.1"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]
+    outcome = clause_2(source(tmp_path, "measurement", [("计划", plan), ("统计", study)]))
+    assert outcome.status == status, outcome.suggestions
+
+
+@pytest.mark.parametrize(
+    ("listed", "status", "said"),
+    [
+        ("塞规 Pin Gauge", "UNABLE", "序号2的量具编号在一张表里看不清，按序号和量具名称对齐"),  # "塞规/Pin Gauge" in the plan
+        ("〔看不清〕", "NG", "序号2的量具编号一张表看不清，量具名称也看不清"),
+        ("塞尺 Feeler", "NG", "序号2的量具编号一张表看不清，量具名称也不同"),
+    ],
+)
+def test_a_gauge_number_one_table_could_not_read_is_aligned_by_the_gauge_name(tmp_path, listed, status, said):
+    """An unreadable number (〔看不清〕) is no written difference: the row aligns when both tables write the same gauge name."""
+    listing = [["产品编号", "F1-0042"], ["序号", "量具名称", "编号", "检验项目"], [1, "卡尺 Caliper", "G-1", "长度"], [2, listed, "〔看不清〕", "孔径"]]
+    plan = [["序号", "量具名称", "编号/No.", "评价方法"], [1, "卡尺/Caliper", "G-1", "GR&R"], [2, "塞规/Pin Gauge", "P-2", "Kappa"]]
+    result = clause_1(source(tmp_path, "suite", [("量具清单", listing), ("MSA计划", plan)]))
+    assert result.status == status, result.suggestions
+    assert said in result.suggestions
+    if status == "UNABLE":
+        assert ("MSA计划", "C3", "P-2") in located(result)  # the number is cited where it is readable
+
+
+@pytest.mark.parametrize(("heading", "status_1", "status_2"), [("〔看不清〕", "UNABLE", "UNABLE"), ("备注", "NA", "NG")])
+def test_a_gauge_list_heading_the_transcription_could_not_read_leaves_the_plan_open(tmp_path, heading, status_1, status_2):
+    """The unreadable heading may be the characteristic column: "no plan table" is not established."""
+    listing = [["序号", "量具名称", "编号", heading], [1, "卡尺", "G-1", "长度"]]
+    plan = [["序号", "量具名称", "编号/No.", "评价方法"], [1, "卡尺", "G-1", "GR&R"]]
+    study = [["重复性与再现性"], ["零件号", "F1-0042"], ["量具名称", "卡尺"], ["测量参数(mm)", "6.6"], ["参数规格(mm)", "+0.2/−0.1"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]
+    target = source(tmp_path, "suite", [("量具清单", listing), ("MSA计划", plan), ("统计", study)])
+    first, second = clause_1(target), clause_2(target)
+    assert (first.status, second.status) == (status_1, status_2), (first.suggestions, second.suggestions)
+    if status_1 == "UNABLE":
+        assert "量具表的列头有看不清的格" in first.suggestions
+        assert "量具表列头看不清" in second.suggestions and "没有测量系统分析计划表" not in second.suggestions
+
+
+def test_a_gauge_name_the_transcription_could_not_read_is_not_audited(tmp_path):
+    plan = [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "F1-0042", "6.5–6.8 mm", "卡尺", "G-1", "GR&R"], [2, "F1-0042", "孔径", "〔看不清〕", "G-2", "GR&R"]]
+    study = [["重复性与再现性"], ["零件号", "F1-0042"], ["量具名称", "卡尺"], ["测量参数(mm)", "6.6"], ["参数规格(mm)", "+0.2/−0.1"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]
+    outcome = clause_2(source(tmp_path, "measurement", [("计划", plan), ("统计", study)]))
+    assert outcome.status == "UNABLE", outcome.suggestions  # never "〔看不清〕 has no GR&R report"
+    assert "量具名称看不清" in outcome.suggestions
+
+
+@pytest.mark.parametrize(("code", "status"), [("F1-0042", "PASS"), ("F9-0001", "NG")])
+def test_an_attribute_report_form_reads_the_part_under_its_label_not_the_next_label(tmp_path, code, status):
+    """ "MSA—Attribute Report" forms print rows of three labels with their values on the line below."""
+    import fitz
+
+    path = tmp_path / "attribute.pdf"
+    with fitz.open() as paper:
+        page = paper.new_page()
+        for x, y, text in [
+            (205, 60, "MSA-Attribute Report"),
+            (396, 95, "Record No: 11"),
+            *((x, 105, text) for x, text in ((36, "Customer"), (258, "Gage Name"), (396, "Appraiser A"))),
+            *((x, 116, text) for x, text in ((136, "UAES"), (298, "PIN GAUGE"), (446, "Ding"))),
+            *((x, 127, text) for x, text in ((36, "Part Number"), (258, "Gage Number"), (396, "Appraiser B"))),
+            *((x, 138, text) for x, text in ((119, code), (295, "CMX-P244"), (453, "Feng"))),
+            *((x, 151, text) for x, text in ((36, "Part Name"), (258, "Gage Type"), (396, "Appraiser C"))),
+            *((x, 163, text) for x, text in ((124, "Body"), (311, "Attribute"), (461, "Sun"))),
+            *((x, 174, text) for x, text in ((36, "Denote Requirement"), (258, "Trials"), (304, "Parts"), (350, "Appraisers"), (396, "Date Performed"))),
+            *((x, 186, text) for x, text in ((129, "Hole"), (277, "3"), (321, "50"), (369, "3"), (458, "2025/07/29"))),
+            (36, 300, "Kappa"),
+            (150, 300, "0.95"),
+            (36, 320, "Conclude: Acceptable"),
+        ]:
+            page.insert_text((x, y), text, fontsize=8)
+        paper.save(path)
+    report = Original("report", path)
+    plan = source(tmp_path, "plan", [("MSA计划", [["序号", "零件号", "量具名称", "量具编号", "测量项目", "计划分析类型"], ["1", "F1-0042", "塞规 Pin Gauge", "CMX-P244", "Hole", "Kappa"]])])
+    result = clause_2(report, group(("测量系统分析评价", [report, plan])))
+    assert result.status == status, result.suggestions
+    if status == "NG":
+        assert "零件号F9-0001" in result.suggestions
+
+
+@pytest.mark.parametrize(
+    ("declared", "kind"),
+    [
+        (["计数型/Attribute"], "counting"),
+        (["计量型 Variable", "计量型"], "variable"),
+        ([""], "unknown"),
+        (["计数型", "计量型"], "unknown"),
+        (["计量型或计数型"], "unknown"),
+        (["〔看不清〕"], "unknown"),
+    ],
+)
+def test_an_unlisted_gauge_is_classed_by_the_type_its_plan_declares(declared, kind):
+    from audit.checker_lib.uaes.msa import declared_kind, gauge_kind
+
+    # MSA:2 lists counting gauges with 「等」: a name its lists do not cover (X光机) takes the plan's own declaration.
+    assert gauge_kind("X光机 X-ray Machine") == "unknown"
+    assert declared_kind(declared) == kind

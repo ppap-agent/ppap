@@ -32,6 +32,7 @@ from audit.checker_lib.uaes.msa import (
     _fmt,
     _spec_identity,
     characteristic_match,
+    declared_kind,
     gauge_family,
     gauge_kind,
     literal_rating,
@@ -49,6 +50,7 @@ from audit.engine.rule_engine import GuardStop
 from audit.tools.batch import original_name
 from audit.tools.compare import all_of, any_of, missing
 from audit.tools.rules import require, rule_all
+from audit.tools.scan_transcription import UNREADABLE
 from documents.files.text_rows import scanned_pages
 
 
@@ -135,14 +137,20 @@ def clause_1(read: MsaFacts) -> Verdict:
     if not tables:
         if pages := read.unread_pages():
             return unable(f"原件第{'、'.join(map(str, pages))}页没有文字层（扫描件），尚不能确认本文件是否含测量系统分析计划表，需人工复核。", None)
+        if places := read.unreadable_lists(ctx, read.target):
+            return unable(f"{'、'.join(places)}量具表的列头有看不清的格（扫描页机器两次转写不一致），尚不能确认它是不是测量系统分析计划表，需对照原件。", None)
         return na("不适用：本文件不含测量系统分析计划表（没有同时含量具名称类与测量项目/测量参数/测量特性类列头的清单表），本条判定对象不在本文件。", None)
-    problems, notes, opens = [], [], []
+    problems, notes, opens, read_as = [], [], [], []
     for table in tables:
-        missing_labels = [_CORE_LABEL[name] for name in missing(_CORE_LABEL, table["columns"])]
+        # A header part number counts as the 零件号/适用范围 of every row of a table without that column.
+        missing_labels = [_CORE_LABEL[name] for name in missing(_CORE_LABEL, table["roles"])]
         if missing_labels:
-            problems.append(f"计划表“{table['sheet']}”没有{'、'.join(missing_labels)}列（该核心字段在每一行均为空）")
-        if "序号" not in table["columns"]:
-            problems.append(f"计划表“{table['sheet']}”没有序号/NO列")
+            problems.append(f"计划表{table['where']}没有{'、'.join(missing_labels)}列（该核心字段在每一行均为空）")
+        if "序号" not in table["roles"]:
+            problems.append(f"计划表{table['where']}没有序号/NO列")
+        for place in table["places"]:
+            read.named(place)
+        read_as.extend(table["notes"])
     if not rows:
         return ng("测量系统分析计划表没有任何有效行。", None)
     for row in rows:
@@ -207,6 +215,8 @@ def clause_1(read: MsaFacts) -> Verdict:
         if missing_gauges:
             problems.append(f"控制计划“测量技术/评价方法”列使用的{'、'.join(missing_gauges)}在测量系统分析计划表中没有对应行")
     hint = ("；提示：" + "；".join(notes[:3]) + ("等" if len(notes) > 3 else "") + "（非核心字段，不影响结论）") if notes else ""
+    if read_as:
+        hint += "；说明：" + "；".join(read_as)
     if skipped:
         hint += f"；提示：控制计划中以下测量技术未纳入量具覆盖核对（不是本条所列可变数据量具或计数型专用检具，或属全自动设备/破坏性化学、金相试验）：{'、'.join(skipped[:8])}"
     if opens:
@@ -249,7 +259,7 @@ def clause_2(read: MsaFacts) -> Verdict:
     # A suite without any plan table fails in every one of its files (product owner, 2026-11-24).
     if not plan:
         if scanned:
-            opens.append(f"同批次《{'》《'.join(scanned)}》有没有文字层的页面，尚不能确认是否有测量系统分析计划表")
+            opens.append(f"同批次《{'》《'.join(scanned)}》有读不清的扫描页（没有文字层，或量具表列头看不清），尚不能确认是否有测量系统分析计划表")
         else:
             failures.append("文件内及同批次文件中没有测量系统分析计划表")
     if suite_level:
@@ -258,11 +268,15 @@ def clause_2(read: MsaFacts) -> Verdict:
                 opens.append("套件包含扫描页，不能仅根据文本提取断定缺少GR&R或Kappa报告")
             else:
                 failures.append("文件内及同批次文件中没有重复性及再现性（GR&R）报告或Kappa报告")
-    groups: dict[tuple[str, str, str], list[PlanRow]] = {}
+    groups: dict[tuple[str, str, tuple[str, ...], str], list[PlanRow]] = {}
     for row in plan:
         gauge = row.gauge
-        where = f"《{original_name(row.item)}》“{row.sheet}”第{row.row}行"
+        where = f"《{original_name(row.item)}》{row.place if row.place is not None else f'“{row.sheet}”第{row.row}行'}"
         key = gauge_family(gauge) or _c(gauge)
+        if UNREADABLE in gauge:
+            # A name the transcription could not read is no gauge without a report: the item is not audited.
+            opens.append(f"{where}量具名称看不清（扫描页机器两次转写不一致），该项未审，需对照原件")
+            continue
         if not _c(gauge) or _c(gauge) in _PLACEHOLDERS:
             if suite_level:
                 opens.append(f"{where}量具名称{'为空' if not _c(gauge) else '为占位词“' + gauge + '”'}，该项未审")
@@ -271,20 +285,26 @@ def clause_2(read: MsaFacts) -> Verdict:
             if read.mine(read.gauge_file(ctx, key, "", main)):
                 opens.append(f"{where}量具名称“{gauge}”跨计数型与计量型，无法判定属哪一类，移交工程裁定")
             continue
-        groups.setdefault((key, row.part_number, row.values.get("特性名称", "")), []).append(row)
+        groups.setdefault((key, row.part_number, row.part_candidates, row.values.get("特性名称", "")), []).append(row)
     # A passing sibling never authenticates this file's own study.
     for report in own:
         if report.kind in ("GRR", "Kappa") and not report.names and not _c(report.characteristic):
             # The report's own defect: with neither key written it matches no plan row, so this item is not audited.
             opens.append(f"{report.label}没有写量具名称，也没有写所判特性，对不上计划表的任何一行，该项未审；请在本报告写明量具名称和所判特性")
             continue
-        plan_matches = [(part, feature) for (_key, part, feature), rows in groups.items() if report.named(rows[0].gauge)]
+        plan_matches = [(part, others, feature) for (_key, part, others, feature), rows in groups.items() if report.named(rows[0].gauge)]
         if not plan_matches or report.kind not in ("GRR", "Kappa"):
             continue
-        same_part = [feature for part, feature in plan_matches if report.subject_codes == {part}]
+        same_part = [feature for part, _others, feature in plan_matches if report.subject_codes == {part}]
         if not same_part:
-            if len(report.subject_codes) == 1 and all(part and _c(part) not in _PLACEHOLDERS | _DECLARED_NA for part, _ in plan_matches):
-                failures.append(f"{report.label}所写零件号{'、'.join(report.subject_codes)}与计划中该量具的零件号不符")
+            code = next(iter(report.subject_codes)) if len(report.subject_codes) == 1 else None
+            # A plan header writing several numbers leaves the plan's part undetermined (product owner, 2026-12-04): a
+            # report whose part differs from every one of them is still proven another part's study.
+            if code and all((code not in others) if others else (part and _c(part) not in _PLACEHOLDERS | _DECLARED_NA) for part, others, _ in plan_matches):
+                headed = sorted({number for _part, others, _ in plan_matches for number in others})
+                failures.append(f"{report.label}所写零件号{code}与计划中该量具的零件号不符" + (f"（计划表头写{'、'.join(headed)}，报告零件号与每一个都不同）" if headed else ""))
+            elif code and (listed := next((others for _part, others, _ in plan_matches if code in others), ())):
+                opens.append(f"{report.label}所写零件号{code}是计划表头所写{'、'.join(listed)}之一，计划的零件号定不下来，不能确认它对应的计划行")
             else:
                 opens.append(f"{report.label}未能唯一核实对应计划行的零件号")
         else:
@@ -295,20 +315,24 @@ def clause_2(read: MsaFacts) -> Verdict:
                 else:
                     failures.append(f"{report.label}未写出与同零件、同量具计划行匹配的特性")
     matched_here: list[str] = []
-    for (key, part, feature), rows in groups.items():
+    for (key, part, others, feature), rows in groups.items():
         for row in rows:
             for field in ("零件号", "特性名称", "量具名称", "量具编号"):
                 if field in row.fields:
                     read.named(row.fields[field])
         gauge = rows[0].gauge
-        counting = gauge_kind(gauge) == "counting"
+        kind = gauge_kind(gauge)
+        if kind == "unknown":
+            kind = declared_kind(row.values.get("_gauge_type", "") for row in rows)
+        counting = kind == "counting"
         wanted = "Kappa" if counting else "GRR"
         candidates = [r for r in reports if r.kind == wanted and r.named(gauge)]
         readings = [(r, plan_feature_match(feature, r)) for r in candidates if r.subject_codes == {part}]
         matched = [r for r, ok in readings if ok is True]
+        # With an undetermined plan part, only a study whose part is one of the header's numbers (or unwritten) is open.
+        undetermined = [r for r in candidates if not r.subject_codes or r.subject_codes & set(others)] if others else []
         unknown = (
-            not part
-            or _c(part) in _DECLARED_NA | _PLACEHOLDERS
+            (bool(undetermined) if others else not part or _c(part) in _DECLARED_NA | _PLACEHOLDERS)
             or not feature
             or _c(feature) in _PLACEHOLDERS
             or bool(scanned)
@@ -317,14 +341,17 @@ def clause_2(read: MsaFacts) -> Verdict:
         )
         ctx.record_execution()  # Match the specific part, gauge and characteristic before counting reports.
         distinct = {r.signature for r in matched}
-        where = "、".join(f"第{row.row}行" for row in rows)
+        where = "、".join(row.where or f"第{row.row}行" for row in rows)
         label = "以评价者为对象的Kappa研究" if counting else "GR&R报告"
         owner = read.gauge_file(ctx, key, wanted, main)
         defect = ""
         # Without any study of the required kind naming this gauge, the missing study is proven whatever the row's part or characteristic.
         if not matched and unknown and (candidates or scanned):
             if read.mine(owner):
-                opens.append(f"计划表{where}“{gauge}”未能核实同一零件号及所判特性“{feature}”的报告")
+                if undetermined:
+                    opens.append(f"计划表{where}“{gauge}”的零件号定不下来（表头写{'、'.join(others)}），{'、'.join(r.label for r in undetermined[:2])}所写零件号是其中之一或未写，未能核实对应关系")
+                else:
+                    opens.append(f"计划表{where}“{gauge}”未能核实同一零件号及所判特性“{feature}”的报告")
             continue
         if not matched:
             near = [r for r in reports if r.named(gauge)]
@@ -386,7 +413,7 @@ def clause_2(read: MsaFacts) -> Verdict:
             matching = next(
                 (
                     row.place
-                    for (_key, part, feature), rows in groups.items()
+                    for (_key, part, _others, feature), rows in groups.items()
                     for row in rows
                     if not read.mine(row.item) and all_of((report.named(row.gauge), report.subject_codes == {part}, plan_feature_match(feature, report))) is True
                 ),
