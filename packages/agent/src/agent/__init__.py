@@ -1,4 +1,4 @@
-"""Bounded Deep execution protocol. Independent of ppap-agent orchestration."""
+"""Bounded Deep execution protocol."""
 
 from agent.client import DeepClient, DeepError, DeepUnavailable
 from agent.protocol import (

@@ -14,6 +14,7 @@ dev = [
     "pytest-asyncio==0.21.1",
     "pyyaml==6.0.3",
     "corpus-contracts",
+    "auditor",
     "ruff>=0.14.13,<0.15.0",
     "mypy>=1.7.1",
     "pre-commit>=4.7.0",
@@ -34,6 +35,7 @@ members = [
     "packages/agent",
     "packages/audit",
     "packages/documents",
+    "packages/auditor",
     "apps/api",
     "apps/worker",
     "tests/corpus/contracts",
@@ -44,6 +46,7 @@ product = { workspace = true }
 agent = { workspace = true }
 audit = { workspace = true }
 documents = { workspace = true }
+auditor = { workspace = true }
 api = { workspace = true }
 worker = { workspace = true }
 corpus-contracts = { workspace = true }

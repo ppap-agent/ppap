@@ -100,7 +100,7 @@ PPAP 是基于客观证据的质量符合性验证系统：把供应商已有的
 | 人工复核 | 发起人对具体结果的判断、理由和下一步；不改写机器结果 |
 | 正式批准 | 组织授权人的正式决定；当前产品不实现审批制度 |
 
-**迁移与范围**：现有 PPAP 系统的客户可见能力是迁移下限，本节是最终目标；验收同时满足 engine 不新增 regression、飞书客户功能不减少、产品闭环完成。`ppap-agent` 长期保留：它有其他用户，也是新审核算法的验证基地，算法先在那里验证再进本仓。不重建通用组织平台，不迁入完整 FMEA/PQM/8D，不另建群聊审核或多 Agent/workflow 平台；当前不迁移旧审核历史。
+**迁移与范围**：现有 PPAP 系统的客户可见能力是迁移下限，本节是最终目标；验收同时满足 engine 不新增 regression、飞书客户功能不减少、产品闭环完成。不重建通用组织平台，不迁入完整 FMEA/PQM/8D，不另建群聊审核；当前不迁移旧审核历史。
 
 ## 架构
 
@@ -124,6 +124,7 @@ PostgreSQL  对象存储
 - 深度与标准受理都把实际执行配置的摘要写进 job（`DeepExecutionPolicy`、`standard-v1:`），执行前由真实 runtime 再核对，配置变化不替换旧轮次的策略；摘要不证明远端模型权重不变。
 - 原件预览可用 OnlyOffice（只读、单文件单租户十分钟凭证，Document Server 属于可信边界），没有时回退到有上限的摘录；`.doc` 在 Worker 里经受限的 LibreOffice 转换，没有运行时就明确失败。
 - **通知**（审核任务、报告 ZIP、规则问卷卡片、规则答复提醒）复用 `engine.jobs`，意图与业务事务一起提交，只由 API 进程领取和发送；Worker 不领取通知，也不持有飞书凭据。发送前以当前 claim 持久化发送边界；越过边界后超时不能证明未送达，未知保留，不自动重发。有效消息 ID 才算发送成功，不代表已读。卡片格式和「确认规则并开始审核」按钮见 [apps/api/README](apps/api/README.md#飞书外部事实)；并发模型见 [NotificationDispatch](docs/models/NotificationDispatch.tla)（只证明安全性，不证明送达）。
+- **不依赖检查程序的审核**（`packages/auditor`，评测见 [bench/pure-audit](bench/pure-audit/README.md)）：模型只凭条文和原件逐条审，是一项独立的候选能力，不是深度模式。现在只是开发依赖，不进生产镜像，也没有产品入口。
 - 外部能力（飞书、Partner AI 计费、LLM/OCR、Deep Controller）都是可选能力，不成为 Core 启动或普通 CI 的前置。只有当前需求证明价值时才新增服务、框架或隔离层。
 
 ## 数据
