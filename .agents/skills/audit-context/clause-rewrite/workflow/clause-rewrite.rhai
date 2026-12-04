@@ -4,7 +4,7 @@
 //   → 交付（只把复核通过的搬进 out/，另起核对者确认 out/ 恰好是这些条款且一字不差）
 //   → 报告（按卡片对账，列出未纳入、退回、覆盖缺口、没说清；完整结果另存一个文件）。
 //
-// 工作区约定见同一技能的 workspace/AGENTS.md：inputs/<组>/<序号>.md、inputs/cards/、inputs/rulings/、inputs/refs/、draft/、out/。
+// 工作区约定见 audit-context 技能的 clause-rewrite/workspace/AGENTS.md：inputs/<组>/<序号>.md、inputs/cards/、inputs/rulings/、inputs/refs/、draft/、out/。
 // 条文和依据由 agent 自己读文件，不经过参数；本脚本只编排 agent，并检查 agent 输出的结构（编号、覆盖、上限），
 // 不写、不改、不判条文。
 //
@@ -21,7 +21,7 @@
 let meta = #{
     name: "clause-rewrite",
     description: "Rewrite rulebook clauses from answers, rulings and named references; verify every edit independently; assemble verified edits as drafts, review each draft, and deliver only reviewed clauses",
-    when_to_use: "Prepare the next rulebook revision from questionnaire answers or platform rulings, in a workspace laid out as in the clause-rewrite skill. /clause-rewrite",
+    when_to_use: "Prepare the next rulebook revision from questionnaire answers or platform rulings, in a workspace laid out as in the audit-context skill's clause-rewrite command.",
     phases: [
         #{ title: "Units", detail: "Write every change as an edit unit with a quote from its source, and account for every answered card" },
         #{ title: "Verify", detail: "Independently check each unit from the files; a pass needs the verifier's own evidence" },

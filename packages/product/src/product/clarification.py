@@ -91,8 +91,8 @@ def apply(state: dict, event: dict) -> dict:
     return state
 
 
-# A submitted review is checked, and its findings become cards, by the clause-check skill's own scripts: never a second
-# copy of their rules. `clause-check` is a link to the skill's scripts: an installed wheel carries the files, the
+# A submitted review is checked, and its findings become cards, by the audit-context skill's clause-check scripts: never a
+# second copy of their rules. `clause-check` is a link to those scripts: an installed wheel carries the files, the
 # editable image follows the link.
 SCRIPTS = Path(__file__).with_name("clause-check")
 

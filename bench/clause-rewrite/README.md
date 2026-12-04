@@ -2,8 +2,8 @@
 
 用同一份输入，让两套做法各改写一遍规则库条款，再比较结果：
 
-- **grok 工作流**：[`.agents/skills/clause-rewrite/workflow/clause-rewrite.rhai`](../../.agents/skills/clause-rewrite/workflow/clause-rewrite.rhai)，复制到工作区的 `.grok/workflows/` 后在 grok 会话里按脚本路径运行（第一次要在界面里信任这个目录），运行目录里的报告和完整结果再原样复制到 `out/`；
-- **Claude + 技能**：无界面的 Claude 会话读 [clause-rewrite 技能](../../.agents/skills/clause-rewrite/SKILL.md) 照做，独立核对交给另起的子 agent。
+- **grok 工作流**：[`.agents/skills/audit-context/clause-rewrite/workflow/clause-rewrite.rhai`](../../.agents/skills/audit-context/clause-rewrite/workflow/clause-rewrite.rhai)，复制到工作区的 `.grok/workflows/` 后在 grok 会话里按脚本路径运行（第一次要在界面里信任这个目录），运行目录里的报告和完整结果再原样复制到 `out/`；
+- **Claude + 技能**：无界面的 Claude 会话读 [audit-context 技能的 clause-rewrite](../../.agents/skills/audit-context/clause-rewrite.md) 照做，独立核对交给另起的子 agent。
 
 两边都在 `/private/tmp/clause-rewrite-bench/<名称>/` 下各自的目录里运行，只看得到输入和技能，看不到本仓、旧修订、草稿、审查记录和检查程序。Claude 一侧另有 macOS 沙箱，挡住本仓、其他项目和会话记录。人工纠正后的修订 3 草稿只作参照，不是标准答案。
 

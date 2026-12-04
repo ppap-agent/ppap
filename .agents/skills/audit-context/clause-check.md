@@ -1,13 +1,8 @@
----
-name: clause-check
-description: 离线检查审核条款的语义歧义、缺口和真实冲突。逐句对齐条款原文，以具体案例区分合法解释；生成结构化审查记录与白话报告，不进行 OWL/ROBOT/HermiT 求解，线上审核不运行。
----
-
-# 条款语义审查
+# clause-check：条款语义审查
 
 目标是减少无效客户问题。只有条款原文不足以决定某个具体场景时，才把问题交给客户。Agent 自身的误读、漏读和建模困难不属于条款缺陷。**工具校验成功不能证明自然语言理解正确。**
 
-本技能不使用 OWL、ROBOT、HermiT、Java，不生成形式化文件或推理缓存。不修改规则原件、审核程序、真值表，也不代替客户作出答复。
+clause-check 不使用 OWL、ROBOT、HermiT、Java，不生成形式化文件或推理缓存。不修改规则原件、审核程序、真值表，也不代替客户作出答复。
 
 ## 输入输出
 
@@ -15,11 +10,11 @@ description: 离线检查审核条款的语义歧义、缺口和真实冲突。�
 
 每条规则写一份 <条款序号>.review.json；运行：
 
-    python3 <技能目录>/scripts/check.py <工作目录>/X01-1.review.json
+    python3 <技能目录>/clause-check/scripts/check.py <工作目录>/X01-1.review.json
 
 仅依赖 Python 标准库。输出同目录的 X01-1.report.md（白话报告）与 X01-1.report.json（问卷数据）。退出码 0 只表示输入结构、引用、例子差异等机器可检查项合格；1 表示审查记录不合格；2 表示输入或来源不可用。结构校验合格后仍需完成以下语义复核，不能称为「已经证明条款存在冲突」。
 
-先阅读 examples/X01/rules.json 和 examples/X01/X01-1.review.json，再照格式写。--report 和 --data 可以自定义输出路径。报告只能由脚本生成，不手改。
+先阅读 clause-check/examples/X01/rules.json 和 clause-check/examples/X01/X01-1.review.json，再照格式写。--report 和 --data 可以自定义输出路径。报告只能由脚本生成，不手改。
 
 ## 1. 逐句建立来源与作用域
 
@@ -94,17 +89,17 @@ description: 离线检查审核条款的语义歧义、缺口和真实冲突。�
 
 执行 check.py，仔细阅读它生成的白话报告。脚本检查条款 ID、引用、输入结构、问题与例子的完整性以及读法判定差异，**不检查解释是否符合自然语言逻辑**。这一步必须靠上面的全文审查，并用「才／就」「局部豁免」「多必要条件」「强制项缺充分条件」等已知误报作为回归。
 
-在规则澄清循环里（经 MCP，见 docs/rules.md「规则处理 SOP」），每条审查记录直接作为 `submit_review` 的输入提交：服务端用本技能的 check.py 校验，用 questionnaire.py 的同一个卡片生成函数出卡片，由平台负责人确认发送。下面的问卷整理与 SQL 导入流程用于线下：给另一个企业导入同一批问题，或整理共性问题。questionnaire.py build 读取 *.report.json：
+在规则澄清循环里（经 MCP，见 docs/rules.md「规则处理 SOP」），每条审查记录直接作为 `submit_review` 的输入提交：服务端用 clause-check 的 check.py 校验，用 questionnaire.py 的同一个卡片生成函数出卡片，由平台负责人确认发送。下面的问卷整理与 SQL 导入流程用于线下：给另一个企业导入同一批问题，或整理共性问题。questionnaire.py build 读取 *.report.json：
 
-    python3 <技能目录>/scripts/questionnaire.py build <工作目录> <工作目录>/问卷整理.json <工作目录>/问卷导入.json
+    python3 <技能目录>/clause-check/scripts/questionnaire.py build <工作目录> <工作目录>/问卷整理.json <工作目录>/问卷导入.json
 
 问卷整理用 customer_id、rule_version、title、common、relayed、applied、conclusion、clause_order 等字段，另加 rulebook_version、rulebook_revision 写明问卷针对规则库的哪个修订（如 v1.0、0；rule_version 须以该版本结尾），规则页按这两个字段把问卷挂到修订上；items 引用发现 ID（如 CP:8#1）。已被排除的旧问题必须同时从整理配置中删除，不能恢复误报只为了凑齐旧列表。
 
-load/export/close SQL 命令需用迁移身份运行；**不要在同一企业的同一规则库修订上直接重新导入**。线上问卷与已保存答复的替换是独立的迁移任务，本技能不自动删除或覆盖。产品负责人确认后才可发布新的问题数据。
+load/export/close SQL 命令需用迁移身份运行；**不要在同一企业的同一规则库修订上直接重新导入**。线上问卷与已保存答复的替换是独立的迁移任务，clause-check 不自动删除或覆盖。产品负责人确认后才可发布新的问题数据。
 
 导出答复后运行：
 
-    python3 <技能目录>/scripts/questionnaire.py answers <工作目录>/问卷导出.json <工作目录>
+    python3 <技能目录>/clause-check/scripts/questionnaire.py answers <工作目录>/问卷导出.json <工作目录>
 
 脚本仅生成按条款整理的回填清单；由人根据客户原话向对应 .review.json 写 resolution，再重新生成报告。答复有冲突时交产品负责人，不替客户选择。
 

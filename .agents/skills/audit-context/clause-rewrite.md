@@ -1,11 +1,6 @@
----
-name: clause-rewrite
-description: 在规则主线的工作稿上改写审核条款：写入答复或平台裁定，去掉条文里说明来历的话，把混在规则里的补充事实移进「判定细则」，或把条款整理成分节清楚的写法。逐句保持原意，不加不减；原文的模糊和冲突照留并单列，交给 clause-check 审查。由 agent 逐条手写，脚本只做格式核对。
----
+# clause-rewrite：条款改写
 
-# 条款改写
-
-目的是得到一版**干净、可单独读懂、意思不走样**的条款。只改依据要求改的地方；其余每一句都在新文里有对应。原文没说清的地方不在改写时补上，单独列出，交给 [clause-check](../clause-check/SKILL.md) 审查后进问卷。
+目的是得到一版**干净、可单独读懂、意思不走样**的条款。只改依据要求改的地方；其余每一句都在新文里有对应。原文没说清的地方不在改写时补上，单独列出，交给 [clause-check](clause-check.md) 审查后进问卷。
 
 整条改写由 agent 逐条读原文后亲手写出。不能用脚本生成、套用、分发或沿用条文和审查记录。脚本只用于写完之后的格式核对、提交和导入导出。
 
@@ -65,7 +60,7 @@ description: 在规则主线的工作稿上改写审核条款：写入答复或�
 
 其余情形（一批卡片、要重排结构、把已有的事实移进「判定细则」，或 squash 前的整理）走下面的完整流程，交付后把新文写进工作稿，每处改动各记一行变更记录。
 
-工作区按 [workspace/AGENTS.md](workspace/AGENTS.md) 组织：每条条款、每张卡片、每条裁定、每节口径各一个文件；落稿先写候选新文 `draft/<组>/<序号>.md`，复核通过的才交付到 `out/<组>/<序号>.md`。各角色自己读文件，不靠在提示词里转抄原文。
+工作区按 [clause-rewrite/workspace/AGENTS.md](clause-rewrite/workspace/AGENTS.md) 组织：每条条款、每张卡片、每条裁定、每节口径各一个文件；落稿先写候选新文 `draft/<组>/<序号>.md`，复核通过的才交付到 `out/<组>/<序号>.md`。各角色自己读文件，不靠在提示词里转抄原文。
 
 1. **拆成改动单元**（编写者）。每处改动一个单元：
    - 条款；
@@ -115,7 +110,7 @@ description: 在规则主线的工作稿上改写审核条款：写入答复或�
 
    没有缺口时，明确写出：每张卡片都有处理结论，标为已改的都落进了新文；每个改动都通过了预检、核对、落稿、复核和交付。没有一个单元通过预检或核对时，跳过后面几步，照样对账并交出「部分」报告。
 
-[workflow/clause-rewrite.rhai](workflow/clause-rewrite.rhai) 是这套流程的脚本版本，按 grok-shell 工作流的写法编排编写、核对、落稿、复核、交付几类 agent，只做结构检查（编号、覆盖、上限、按卡片对账），不写、不改、不判条文。参数只是条款编号、卡片对应的条款和依据编号这几张短清单，条文由 agent 自己读工作区的文件。脚本自己只能写运行目录里的文件：报告和完整结果写在运行目录的 `scratch/clause-rewrite.md`、`scratch/clause-rewrite.json`，由启动它的一方原样复制为 `out/report.md`、`out/result.json`。改了脚本，先在 grok 里用 `workflow` 工具的 `validate_only` 校验，参数用虚构的编号。没有这个运行环境时，按同样的分工手动进行。
+[clause-rewrite/workflow/clause-rewrite.rhai](clause-rewrite/workflow/clause-rewrite.rhai) 是这套流程的脚本版本，按 grok-shell 工作流的写法编排编写、核对、落稿、复核、交付几类 agent，只做结构检查（编号、覆盖、上限、按卡片对账），不写、不改、不判条文。参数只是条款编号、卡片对应的条款和依据编号这几张短清单，条文由 agent 自己读工作区的文件。脚本自己只能写运行目录里的文件：报告和完整结果写在运行目录的 `scratch/clause-rewrite.md`、`scratch/clause-rewrite.json`，由启动它的一方原样复制为 `out/report.md`、`out/result.json`。改了脚本，先在 grok 里用 `workflow` 工具的 `validate_only` 校验，参数用虚构的编号。没有这个运行环境时，按同样的分工手动进行。
 
 ## 产出
 

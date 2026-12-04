@@ -2,7 +2,7 @@
 
     list                      the cases
     run   --name N [--case ID ...] [--jobs J] [--model M] [--thinking T] [--timeout MIN]
-                              one headless pi session per case runs the clause-check skill from scratch, in a
+                              one headless pi session per case runs the audit-context skill's clause-check command, in a
                               folder outside the home directory, /private/tmp/clause-check-bench/N/<case>/, that
                               holds only rules.json (this one clause) and files/ (the real files). It loads only a
                               read-only copy of the skill, inside sandbox-exec that hides the whole home directory
@@ -39,7 +39,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-SKILL = ROOT / ".claude" / "skills" / "clause-check"
+SKILL = ROOT / ".claude" / "skills" / "audit-context"
 DEFAULT_MODEL = "xai/grok-4.7"
 JUDGE_MODEL = "claude-opus-5-5"
 STAGE = Path("/private/tmp/clause-check-bench")
@@ -248,9 +248,10 @@ def review_file(work: Path, case_id: str) -> Path | None:
 def regenerate(review: Path, skill: Path, out: Path) -> int:
     """Regenerate both reports from the original review JSON for scoring."""
     done = subprocess.run(
-        [sys.executable, str(skill / "scripts" / "check.py"), str(review),
-         "--report", str(out / "report.md"), "--data", str(out / "report.json")],
-        cwd=review.parent, capture_output=True, text=True,
+        [sys.executable, str(skill / "clause-check" / "scripts" / "check.py"), str(review), "--report", str(out / "report.md"), "--data", str(out / "report.json")],
+        cwd=review.parent,
+        capture_output=True,
+        text=True,
     )
     (out / "check.txt").write_text(done.stdout + done.stderr, encoding="utf-8")
     return done.returncode
@@ -258,7 +259,7 @@ def regenerate(review: Path, skill: Path, out: Path) -> int:
 
 def prompt_for(case: dict) -> str:
     """The task, in terms of the case folder only: the clause, its rule file and the real files beside it."""
-    lines = [f"使用 clause-check 技能检查条款 {case['id']}。", "- 规则文件：当前目录下的 rules.json。", "- 当前目录就是工作目录。"]
+    lines = [f"使用 audit-context 技能的 clause-check 子命令检查条款 {case['id']}。", "- 规则文件：当前目录下的 rules.json。", "- 当前目录就是工作目录。"]
     if case["files"]:
         lines.append("- 要对照的真实文件在 files/ 下：" + "、".join(f"`{Path(path).name}`" for path in case["files"]) + "。")
     lines.append("- 按技能做到脚本退出码为 0。最后只回复报告文件的路径。")

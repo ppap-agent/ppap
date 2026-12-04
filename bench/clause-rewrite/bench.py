@@ -28,7 +28,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-SKILL = ROOT / ".agents" / "skills" / "clause-rewrite"
+SKILL = ROOT / ".agents" / "skills" / "audit-context"
+COMMAND = SKILL / "clause-rewrite"
 CASES = HERE / "cases.json"
 RUNS = HERE / "runs"
 STAGE = Path("/private/tmp/clause-rewrite-bench")
@@ -146,7 +147,7 @@ def workspace(folder: Path) -> dict:
     for ref in notes():
         write(folder / "inputs" / "refs" / (ref["id"].split(":", 1)[1] + ".md"), f"# {ref['id']}\n\n{ref['text']}\n")
         sources.append(ref["id"])
-    shutil.copy(SKILL / "workspace" / "AGENTS.md", folder / "AGENTS.md")
+    shutil.copy(COMMAND / "workspace" / "AGENTS.md", folder / "AGENTS.md")
     read_only(folder / "inputs")
     (folder / "draft").mkdir()
     (folder / "out").mkdir()
@@ -170,12 +171,12 @@ def prepare(name: str) -> None:
     grok = stage / "grok"
     index = workspace(grok)
     (grok / ".grok" / "workflows").mkdir(parents=True)
-    shutil.copy(SKILL / "workflow" / "clause-rewrite.rhai", grok / ".grok" / "workflows" / "clause-rewrite.rhai")
+    shutil.copy(COMMAND / "workflow" / "clause-rewrite.rhai", grok / ".grok" / "workflows" / "clause-rewrite.rhai")
     write_json(grok / "args.json", {**index, "writers": 3, "verifiers": 2})
     claude = stage / "claude"
     workspace(claude)
     write(claude / "CLAUDE.md", "@AGENTS.md\n")
-    shutil.copytree(SKILL, claude / ".claude" / "skills" / "clause-rewrite")
+    shutil.copytree(SKILL, claude / ".claude" / "skills" / "audit-context")
     read_only(claude / ".claude")
     commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain", "--", str(SKILL), str(HERE)], cwd=ROOT, capture_output=True, text=True).stdout.strip())
@@ -204,7 +205,7 @@ GROK_PROMPT = (
     "do not edit or create any other file yourself."
 )
 
-CLAUDE_PROMPT = """你在一个隔离的条款改写工作区里。先读 AGENTS.md（目录约定、改写规则、分工），再完整读 .claude/skills/clause-rewrite/SKILL.md，按技能的流程做。
+CLAUDE_PROMPT = """你在一个隔离的条款改写工作区里。先读 AGENTS.md（目录约定、改写规则、分工），再完整读 .claude/skills/audit-context/SKILL.md 和其中的 clause-rewrite.md，按 clause-rewrite 的流程做。
 只读 inputs/、AGENTS.md 和技能目录；产出只写 draft/ 和 out/。
 
 独立核对、复核必须交给另起的子 agent（各至少两个，分片进行），交付核对也另起一个子 agent；只给它们改动单元和要读的文件路径，不给你的说明和推理。

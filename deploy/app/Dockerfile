@@ -101,8 +101,8 @@ COPY apps/api /app/apps/api
 COPY apps/worker /app/apps/worker
 # The authorization pages the API serves take their colours, type and corners from the Web design tokens.
 COPY apps/web/tokens /app/apps/web/tokens
-# A submitted clause review is checked by the clause-check skill's own script (product/clause-check links to it).
-COPY .agents/skills/clause-check/scripts /app/.agents/skills/clause-check/scripts
+# A submitted clause review is checked by the audit-context skill's own clause-check script (product/clause-check links to it).
+COPY .agents/skills/audit-context/clause-check/scripts /app/.agents/skills/audit-context/clause-check/scripts
 COPY deploy/app/entrypoint.sh /app/entrypoint.sh
 # Workspace packages install editable: the venv points at /app/packages instead of carrying a second,
 # byte-compiled copy, so a release pushes the source once (a few MB), not a ~15 MB install layer.
