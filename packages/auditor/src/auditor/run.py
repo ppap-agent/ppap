@@ -117,7 +117,7 @@ def pi(
     step = f"{phase}-close" if closing else phase
     command = ["pi", "-p", "--mode", "json", "--session-dir", str(kept), *(["--continue"] if closing or carry_on else []), "--no-context-files", "--no-extensions", "--no-skills"]
     command += ["--no-prompt-templates", "--no-themes", "--no-mcp", "--append-system-prompt", str(options.instructions), "--tools", "read,bash,write"]
-    command += ["--model", options.model, "--thinking", thinking, prompt]
+    command += ["--model", options.model, "--thinking", thinking]
     started = time.monotonic()
     snapshot = batch / SNAPSHOT
     environment = {
@@ -136,8 +136,10 @@ def pi(
     }
     timed_out = False
     output = logs / f"{step}.jsonl"
-    with output.open("wb") as stdout, (logs / f"{step}.err").open("wb") as stderr:
-        process = subprocess.Popen(command, cwd=batch, env=environment, stdout=stdout, stderr=stderr, start_new_session=True)
+    # The prompt goes in on standard input: a batch's shared beginning can be longer than one argument may be.
+    (logs / f"{step}.prompt.md").write_text(prompt, encoding="utf-8")
+    with (logs / f"{step}.prompt.md").open("rb") as stdin, output.open("wb") as stdout, (logs / f"{step}.err").open("wb") as stderr:
+        process = subprocess.Popen(command, cwd=batch, env=environment, stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True)
         try:
             if on_answer is None:
                 process.wait(timeout=seconds)
