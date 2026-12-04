@@ -8,6 +8,7 @@ from typing import Any
 from openpyxl.utils import get_column_letter
 
 from audit.engine.rule_engine import Decision, RuleContext, Table
+from audit.engine.rule_engine.context import MissingStructure, converted_structure_stop
 from audit.kinds import PpapDocumentType
 
 from .excel_agent import ExcelAgent, rule
@@ -211,7 +212,8 @@ class DimensionMeasurementExcelAgent(ExcelAgent):
         empty_values: list[str] = []
         cover_sheets = Table(ctx).find_sheets("CoverSheet", on_missing=Decision.IGNORE)
         if not cover_sheets:
-            return "NG", "未找到CoverSheet工作表"
+            stop = converted_structure_stop(MissingStructure(Decision.NG, "未找到CoverSheet工作表", ("CoverSheet", "Cover Sheet", "封面")), getattr(self.audit_file, "file_metadata", None))
+            return stop.status, stop.message
 
         for field, config in self.COVER_FIELD_CONFIG.items():
             field_found = False

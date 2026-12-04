@@ -337,10 +337,11 @@ def test_flow_cross_file_agreement_can_pass_after_the_rows_are_compared(tmp_path
 
 
 def test_related_characteristic_workbook_is_closed_after_the_check(tmp_path, monkeypatch):
-    from audit.checker_lib.nio import process_flow_chart_excel_agent as flow_agent
+    # The list is read through the frozen-version loader; the agent closes what it loaded when it is closed.
+    from audit.checker_lib import excel as loader
 
     closed: list[object] = []
-    real_load = flow_agent._load_workbook_auto
+    real_load = loader.load_workbook_auto
 
     def spy(file_url: str):
         workbook = real_load(file_url)
@@ -353,7 +354,7 @@ def test_related_characteristic_workbook_is_closed_after_the_check(tmp_path, mon
         workbook.close = close
         return workbook
 
-    monkeypatch.setattr(flow_agent, "_load_workbook_auto", spy)
+    monkeypatch.setattr(loader, "load_workbook_auto", spy)
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "过程流程图"

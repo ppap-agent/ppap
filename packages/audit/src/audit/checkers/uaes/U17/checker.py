@@ -192,7 +192,8 @@ def clause_1(source: WarrantFacts) -> Verdict:
             elif "precision_as_written" in raw_weight and declaration is None:
                 unknown.append("模板净重栏的小数位规定看不清")
     for name, label in (ORDER, TOOLING):
-        if (fields.raw.get(name) or {}).get("present") is True:
+        # Only a template without the field exempts it; an unread field stays unknown.
+        if (fields.raw.get(name) or {}).get("present") is not False:
             fields.require(name, label, filled, blank=HOLLOW)
     if (fields.raw.get(EXPLANATION[0]) or {}).get("present") is not False:
         explanation = fields.require(*EXPLANATION, filled, blank=HOLLOW)

@@ -778,7 +778,12 @@ def clause_8(read: PlanFacts) -> Verdict:
     def pair(source, where, name, spec, mark, operation=""):
         # A repeated page heading or a footer (编号 No., a date) read as a table row names no characteristic.
         folded = _fold(name)
-        if not folded or not re.search(r"[a-z一-鿿]", folded) or folded.rstrip(".") in {"编号no", "no", "序号"}:
+        if not folded or folded.rstrip(".") in {"编号no", "no", "序号"}:
+            return
+        if not re.search(r"[a-z一-鿿]", folded):
+            # A marked characteristic written only as a dimension ("Φ10±0.1") names nothing to pair by; a bare footer number carries no mark.
+            if re.search(r"\d", folded) and (mark or spec):
+                opened.append(f"{source}{where}“{' '.join(name.split())}”只写了尺寸、没有独立特性名，不能配对")
             return
         if _spec_like(spec):
             matched = same_row(name, spec)

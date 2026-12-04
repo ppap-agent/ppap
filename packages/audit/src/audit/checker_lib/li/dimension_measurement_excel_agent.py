@@ -146,6 +146,8 @@ class DimensionMeasurementExcelAgent(ExcelAgent):
                     page.set_rotation(0)
                     for table in page.find_tables().tables:
                         for index, cells in enumerate(table.extract()):
+                            # The inspection-report table: 序号 first, 标准 third, five readings, 判定 last. A row is used only when
+                            # 序号, 标准 and 判定 all match one converted row; any other layout keeps the converted values.
                             if len(cells) not in (10, 11) or not str(cells[0] or "").isdigit():
                                 continue
                             if not cells[2] or not cells[-1]:
@@ -293,6 +295,7 @@ class DimensionMeasurementExcelAgent(ExcelAgent):
                 if decision.status == "NG":
                     return "NG", f"工作表{row.sheet_title}第{obs.row_index}行{decision.reason}"
 
+        # L01:5 "否则通过": a dimension area with no comparable row passes.
         return "PASS", "尺寸区同行检查数据无重复值"
 
     @rule("非尺寸数据检查")
@@ -323,6 +326,7 @@ class DimensionMeasurementExcelAgent(ExcelAgent):
 
     @rule("尺寸区OK数据方法匹配检查")
     def rule_7(self, ctx: RuleContext) -> tuple[str, str]:
+        ctx.record_empty_scope("PASS", "尺寸区没有检查数据出现OK或合格的行时通过（L01:7）。")
         checked_rows = 0
 
         for section in _iter_doc01_main_sections(ctx):

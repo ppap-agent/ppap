@@ -17,7 +17,6 @@ from types import MappingProxyType
 from typing import Any, cast
 
 from audit.checker_lib.nio.cross_file_extractors import (
-    _load_workbook_auto,
     check_reference_identity,
     extract_rows_from_workbook,
     normalize_key,
@@ -269,29 +268,25 @@ class ProcessFlowChartExcelAgent(ExcelAgent):
             file_url = str(getattr(related, "file_url", "") or "")
             if not file_url:
                 return [], "特殊特性清单文件无法读取"
-            workbook = _load_workbook_auto(file_url)
-            try:
-                if self._find_special_characteristic_list_worksheet(workbook) is None:
-                    return [], "未找到特殊特性清单表"
+            # Through the frozen-version read: its digest is checked and the cached workbook is shared, not closed here.
+            workbook = self.load_related_workbook(related)
+            if self._find_special_characteristic_list_worksheet(workbook) is None:
+                return [], "未找到特殊特性清单表"
 
-                metadata = getattr(related, "file_metadata", {}) or {}
-                version = str(metadata.get("file_version_id") or getattr(related, "audit_id", "") or "")
-                ctx.bind_workbook(workbook, version)
-                check_reference_identity(ctx, ctx.workbook, workbook)
-                extracted_rows = extract_rows_from_workbook(
-                    workbook=workbook,
-                    field_aliases=_RULE9_SCL_FIELD_ALIASES,
-                    required_fields=("char_class", "char_description", "char_value", "special_type"),
-                    note_cell=self._note_extracted_cells(ctx, version),
-                )
-                if not extracted_rows:
-                    return [], "特殊特性清单无法识别必要特性列结构"
+            metadata = getattr(related, "file_metadata", {}) or {}
+            version = str(metadata.get("file_version_id") or getattr(related, "audit_id", "") or "")
+            ctx.bind_workbook(workbook, version)
+            check_reference_identity(ctx, ctx.workbook, workbook)
+            extracted_rows = extract_rows_from_workbook(
+                workbook=workbook,
+                field_aliases=_RULE9_SCL_FIELD_ALIASES,
+                required_fields=("char_class", "char_description", "char_value", "special_type"),
+                note_cell=self._note_extracted_cells(ctx, version),
+            )
+            if not extracted_rows:
+                return [], "特殊特性清单无法识别必要特性列结构"
 
-                rows.extend(row for row in extracted_rows if self._is_valid_rule9_scl_row(row))
-            finally:
-                close = getattr(workbook, "close", None)
-                if callable(close):
-                    close()
+            rows.extend(row for row in extracted_rows if self._is_valid_rule9_scl_row(row))
 
         if not rows:
             return [], "特殊特性清单未提取到有效特性项"

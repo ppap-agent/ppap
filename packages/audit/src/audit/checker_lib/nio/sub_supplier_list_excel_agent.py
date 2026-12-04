@@ -162,6 +162,7 @@ class SubSupplierListExcelAgent(ExcelAgent):
 
     @rule("PPAP完成状态逻辑一致性审核")
     def rule_4(self, ctx: RuleContext) -> Tuple[str, str]:
+        ctx.record_empty_scope("PASS", "有零件号的行中没有需要检查的行则通过（N08:4）。")
         table = Table(ctx)
         sheets = table.find_sheets("主表")
 

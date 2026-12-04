@@ -9,7 +9,7 @@ from typing import Any, cast
 import fitz
 import olefile
 
-from audit.engine.rule_engine import RuleContext, Table
+from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Table
 from audit.kinds import PpapDocumentType
 
 from .excel_agent import ExcelAgent, rule
@@ -187,9 +187,8 @@ class ToolingApprovalAgent(ExcelAgent):
             worksheets = list(getattr(getattr(ws, "parent", None), "worksheets", ()))
             sheet_index = worksheets.index(ws)
             return self._xls_picture_anchors_by_sheet(source_path).get(sheet_index, [])
-        except (OSError, ValueError, olefile.OleFileError, struct.error):
-            logger.warning("无法读取 .xls 图片锚点，按无签名图片处理: %s", source_path)
-            return []
+        except (OSError, ValueError, olefile.OleFileError, struct.error) as exc:
+            raise GuardStop(Decision.UNABLE, "无法读取原件中的图片位置，尚不能确认是否有签名或照片，需人工复核。") from exc
 
     def _pdf_signature_picture_evidence(self) -> tuple[bool, bool]:
         metadata = getattr(self.audit_file, "file_metadata", None)
@@ -249,8 +248,7 @@ class ToolingApprovalAgent(ExcelAgent):
                         approval_box[0] if approval_box else float(page.rect.width),
                     )
         except (OSError, ValueError, RuntimeError) as exc:
-            logger.warning("无法读取 PDF 签名图片位置，按无签名图片处理: %s", exc)
-            return False, False
+            raise GuardStop(Decision.UNABLE, "无法读取原PDF的签名图片位置，尚不能确认是否签名，需人工复核。") from exc
         return compiler_picture, reviewer_picture
 
     def _pdf_has_picture_under_column(self, column_label: str) -> bool:
@@ -281,7 +279,7 @@ class ToolingApprovalAgent(ExcelAgent):
                                 ):
                                     return True
         except (OSError, ValueError, RuntimeError) as exc:
-            logger.warning("无法读取 PDF 列图片位置，按无图片处理: %s", exc)
+            raise GuardStop(Decision.UNABLE, f"无法读取原PDF“{column_label}”列的图片位置，尚不能确认是否有图片，需人工复核。") from exc
         return False
 
     def _worksheet_has_picture_under_column(

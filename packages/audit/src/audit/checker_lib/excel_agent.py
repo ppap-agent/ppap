@@ -40,6 +40,7 @@ from audit.engine.rule_engine import (
     RuleContext,
     get_doc_resource_by_doc_type,
 )
+from audit.engine.rule_engine.context import converted_structure_stop
 from audit.engine.rule_engine.contracts import DomainTokensModel, RuleResource
 from audit.kinds import PpapDocumentType
 
@@ -956,6 +957,7 @@ class ExcelAgent(BaseAgent):
                 ctx=ctx,
             )
         except GuardStop as stop:
+            stop = converted_structure_stop(stop, getattr(self.audit_file, "file_metadata", None))
             if ctx is None:
                 status, suggestions, performed = stop.status, stop.message, None
             else:

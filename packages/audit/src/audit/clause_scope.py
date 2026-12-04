@@ -267,11 +267,20 @@ def finalize_clause(*, status: str, message: str, ctx: ClauseScope, bound: bool 
     return _apply_scope(status, message, ctx, bound)
 
 
+def unchecked_empty_pass(ctx: ClauseScope) -> bool:
+    """A PASS whose row scans all came back empty and that asserted nothing else checked nothing.
+    A clause whose empty range passes says so with record_empty_scope."""
+    return ctx.finished_scans_yielded_nothing() and ctx.execution_count == 0 and ctx.empty_scope() is None
+
+
 def _apply_scope(status: str, message: str, ctx: ClauseScope, bound: bool) -> tuple[str, str]:
     if not bound:
         if status == "PASS" and ctx.has_unreadable_cells():
             return "UNABLE", _scope_text("单元格证据尚不能确认，不能据此作业务判断。", ctx)
+        if status == "PASS" and unchecked_empty_pass(ctx):
+            return "UNABLE", "没有读到任何可检查的数据行，不能判为通过。"
         return status, message
+
     if status == "NA" and ctx.questions():
         return "UNABLE", _scope_text("含义未确认，不能判为不适用。", ctx)
     if status == "PASS" and ctx.quantifier == "all":

@@ -1452,6 +1452,19 @@ class ControlPlanAgent(ExcelAgent):
         patterns.sort(key=lambda item: len(item[1]), reverse=True)
         return patterns
 
+    @staticmethod
+    def _stands_alone(text: str, start: int, end: int) -> bool:
+        """A Latin stage word is a word of its own: "pp" inside "supplier" or "appr." names no stage, nor does the page count "pp."."""
+        alias = text[start:end]
+        # Spaces are already removed, so only a short abbreviation ("pp", "ots", "sop") is checked for neighbouring letters.
+        if not alias.isascii() or not alias.isalpha() or len(alias) > 3:
+            return True
+        before = text[start - 1] if start > 0 else ""
+        after = text[end] if end < len(text) else ""
+        if (before.isascii() and before.isalpha()) or (after.isascii() and after.isalpha()):
+            return False
+        return not (alias == "pp" and after == ".")
+
     @classmethod
     def _extract_stage_occurrences(cls, text: str) -> List[Tuple[int, int, str]]:
         normalized = cls._normalize_header_text(text)
@@ -1464,7 +1477,7 @@ class ControlPlanAgent(ExcelAgent):
             while start != -1:
                 end = start + len(alias)
                 overlaps = any(not (end <= span_start or start >= span_end) for span_start, span_end, _ in spans)
-                if not overlaps:
+                if not overlaps and cls._stands_alone(normalized, start, end):
                     spans.append((start, end, stage))
                 start = normalized.find(alias, start + 1)
 
@@ -1696,6 +1709,7 @@ class ControlPlanAgent(ExcelAgent):
         使用通用列查找，支持中文纯文本表头和中英文双语表头。
         遍历所有工作表直到找到匹配列。
         """
+        ctx.record_empty_scope("PASS", "有明细行但没有填写特殊特性分类的行时本条通过（N03:2）。")
         wb = self._workbook_from_ctx(ctx)
         found = False
         detail_rows = 0
@@ -1837,6 +1851,7 @@ class ControlPlanAgent(ExcelAgent):
         使用 _find_special_char_column + _find_column_by_keywords,
         支持灵活的中/英文表头匹配，遍历所有工作表。
         """
+        ctx.record_empty_scope("PASS", "有明细行但没有需检查的行时本条通过（N03:3）。")
         wb = self._workbook_from_ctx(ctx)
         found = False
         detail_rows = 0

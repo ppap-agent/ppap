@@ -348,149 +348,140 @@ class PfmeaAgent(ExcelAgent):
     def rule_1_tablehead_keywords(self, ctx: RuleContext) -> Any:
         """规则1：表头字段完整性检查"""
         workbook = self._workbook_from_ctx(ctx)
-        try:
-            ws_list = self._find_pfmea_worksheets(workbook)
-            if not ws_list:
-                return "NG", "未找到PFMEA工作表"
+        ws_list = self._find_pfmea_worksheets(workbook)
+        if not ws_list:
+            return "NG", "未找到PFMEA工作表"
 
-            field_specs = [
-                ("公司名称", ["公司名称"]),
-                ("车型项目", ["车型项目"]),
-                ("零件名称", ["零件名称"]),
-                ("零件号", ["零件号", "零件编号"]),
-                ("制造地址", ["制造地址", "工程地点"]),
-                ("PFMEA开始日期", ["pfmea开始日期"]),
-                ("PFMEA修订日期", ["pfmea修订日期"]),
-                ("跨职能团队", ["跨职能团队", "跨功能团队"]),
-            ]
-            for ws in ws_list:
-                missing, empty = [], []
-                for label, keywords in field_specs:
-                    row, col = self._find_cell_by_keywords(ws, keywords)
-                    if row == 0:
-                        missing.append(label)
-                    else:
-                        val = self._read_label_value(ws, row, col)
-                        if not val:
-                            empty.append(label)
-                if missing:
-                    return "NG", f"缺少必要字段: {', '.join(missing)}"
-                if empty:
-                    return "NG", f"以下字段内容为空: {', '.join(empty)}"
-            return "PASS", "规则1检查通过"
-        except Exception as e:
-            return "NG", f"Excel处理过程中出现错误: {e}"
+        field_specs = [
+            ("公司名称", ["公司名称"]),
+            ("车型项目", ["车型项目"]),
+            ("零件名称", ["零件名称"]),
+            ("零件号", ["零件号", "零件编号"]),
+            ("制造地址", ["制造地址", "工程地点"]),
+            ("PFMEA开始日期", ["pfmea开始日期"]),
+            ("PFMEA修订日期", ["pfmea修订日期"]),
+            ("跨职能团队", ["跨职能团队", "跨功能团队"]),
+        ]
+        for ws in ws_list:
+            missing, empty = [], []
+            for label, keywords in field_specs:
+                row, col = self._find_cell_by_keywords(ws, keywords)
+                if row == 0:
+                    missing.append(label)
+                else:
+                    val = self._read_label_value(ws, row, col)
+                    if not val:
+                        empty.append(label)
+            if missing:
+                return "NG", f"缺少必要字段: {', '.join(missing)}"
+            if empty:
+                return "NG", f"以下字段内容为空: {', '.join(empty)}"
+        return "PASS", "规则1检查通过"
 
     @rule("PFMEA与变更履历一致性审核")
     def rule_2_pfmea_start_revision_date(self, ctx: RuleContext) -> Any:
         """规则2：PFMEA日期与变更履历一致性检查"""
         workbook = self._workbook_from_ctx(ctx)
-        try:
-            pfmea_sheets = self._find_pfmea_worksheets(workbook)
-            ch_ws = self._find_change_history_worksheet(workbook)
-            if not pfmea_sheets:
-                return "NG", "未找到PFMEA工作表"
-            if not ch_ws:
-                return "NG", "未找到变更履历工作表"
+        pfmea_sheets = self._find_pfmea_worksheets(workbook)
+        ch_ws = self._find_change_history_worksheet(workbook)
+        if not pfmea_sheets:
+            return "NG", "未找到PFMEA工作表"
+        if not ch_ws:
+            return "NG", "未找到变更履历工作表"
 
-            ws = pfmea_sheets[0]
-            start_r, start_c = self._find_cell_by_keywords(ws, ["pfmea开始日期"])
-            rev_r, rev_c = self._find_cell_by_keywords(ws, ["pfmea修订日期"])
-            if start_r == 0 or rev_r == 0:
-                return "NG", "PFMEA工作表中缺少PFMEA开始日期或PFMEA修订日期字段"
+        ws = pfmea_sheets[0]
+        start_r, start_c = self._find_cell_by_keywords(ws, ["pfmea开始日期"])
+        rev_r, rev_c = self._find_cell_by_keywords(ws, ["pfmea修订日期"])
+        if start_r == 0 or rev_r == 0:
+            return "NG", "PFMEA工作表中缺少PFMEA开始日期或PFMEA修订日期字段"
 
-            pfmea_start = self._read_label_value(ws, start_r, start_c)
-            pfmea_rev = self._read_label_value(ws, rev_r, rev_c)
-            if not pfmea_start or not pfmea_rev:
-                return "NG", "PFMEA工作表中PFMEA开始日期或PFMEA修订日期内容为空"
+        pfmea_start = self._read_label_value(ws, start_r, start_c)
+        pfmea_rev = self._read_label_value(ws, rev_r, rev_c)
+        if not pfmea_start or not pfmea_rev:
+            return "NG", "PFMEA工作表中PFMEA开始日期或PFMEA修订日期内容为空"
 
-            # Find revision date column in change history
-            date_r, date_c = self._find_cell_by_keywords(ch_ws, ["修订日期", "日期", "date", "时间", "time"])
-            if date_r == 0:
-                return "NG", "变更履历工作表中缺少修订日期字段"
+        # Find revision date column in change history
+        date_r, date_c = self._find_cell_by_keywords(ch_ws, ["修订日期", "日期", "date", "时间", "time"])
+        if date_r == 0:
+            return "NG", "变更履历工作表中缺少修订日期字段"
 
-            data_start = self._get_data_start(ch_ws, date_r, date_c)
+        data_start = self._get_data_start(ch_ws, date_r, date_c)
 
-            def _cell_text(r: int) -> str:
-                return str(ch_ws.cell(row=r, column=date_c).value or "").replace("\n", "").replace("\r", "").strip()
+        def _cell_text(r: int) -> str:
+            return str(ch_ws.cell(row=r, column=date_c).value or "").replace("\n", "").replace("\r", "").strip()
 
-            first_date = next((t for r in range(data_start, ch_ws.max_row + 1) if (t := _cell_text(r)) and t.lower() not in _EMPTY), None)
-            last_date = next((t for r in range(ch_ws.max_row, date_r, -1) if (t := _cell_text(r)) and t.lower() not in _EMPTY), None)
-            if not first_date or not last_date:
-                return "NG", "变更履历工作表中修订日期列无有效数据"
+        first_date = next((t for r in range(data_start, ch_ws.max_row + 1) if (t := _cell_text(r)) and t.lower() not in _EMPTY), None)
+        last_date = next((t for r in range(ch_ws.max_row, date_r, -1) if (t := _cell_text(r)) and t.lower() not in _EMPTY), None)
+        if not first_date or not last_date:
+            return "NG", "变更履历工作表中修订日期列无有效数据"
 
-            dates = [normalize_excel_date(d) for d in (pfmea_start, pfmea_rev, first_date, last_date)]
-            if not all(dates):
-                return "NG", "PFMEA或变更履历日期格式不合法或为空"
-            if dates[0] != dates[2]:
-                return "NG", "PFMEA开始日期与变更履历中第一行修订日期不一致"
-            if dates[1] != dates[3]:
-                return "NG", "PFMEA修订日期与变更履历中最后一行修订日期不一致"
-            return "PASS", "规则2检查通过"
-        except Exception as e:
-            return "NG", f"Excel处理过程中出现错误: {e}"
+        dates = [normalize_excel_date(d) for d in (pfmea_start, pfmea_rev, first_date, last_date)]
+        if not all(dates):
+            return "NG", "PFMEA或变更履历日期格式不合法或为空"
+        if dates[0] != dates[2]:
+            return "NG", "PFMEA开始日期与变更履历中第一行修订日期不一致"
+        if dates[1] != dates[3]:
+            return "NG", "PFMEA修订日期与变更履历中最后一行修订日期不一致"
+        return "PASS", "规则2检查通过"
 
     @rule("过程项功能维度审核")
     def rule_3_process_item_function_dimensions(self, ctx: RuleContext) -> Any:
         """规则3：过程项功能维度检查"""
         workbook = self._workbook_from_ctx(ctx)
-        try:
-            ws_list = self._find_pfmea_worksheets(workbook)
-            if not ws_list:
-                return "NG", "未找到PFMEA工作表"
+        ws_list = self._find_pfmea_worksheets(workbook)
+        if not ws_list:
+            return "NG", "未找到PFMEA工作表"
 
-            required_classic = {
-                "内部": ["内部", "工厂内", "厂内"],
-                "客户工厂": ["客户工厂", "主机厂", "OEM", "顾客工厂"],
-                "最终用户": ["最终用户", "终端用户", "消费者"],
-            }
-            required_soc = {"s", "o", "c"}
+        required_classic = {
+            "内部": ["内部", "工厂内", "厂内"],
+            "客户工厂": ["客户工厂", "主机厂", "OEM", "顾客工厂"],
+            "最终用户": ["最终用户", "终端用户", "消费者"],
+        }
+        required_soc = {"s", "o", "c"}
 
-            for ws in ws_list:
-                func_r, func_c = self._find_cell_by_keywords(
-                    ws,
-                    ["过程项功能", "过程名称的功能", "过程项目的功能", "过程步骤的功能"],
-                )
-                if func_r == 0:
-                    return "NG", "PFMEA工作表中缺少过程项功能字段"
+        for ws in ws_list:
+            func_r, func_c = self._find_cell_by_keywords(
+                ws,
+                ["过程项功能", "过程名称的功能", "过程项目的功能", "过程步骤的功能"],
+            )
+            if func_r == 0:
+                return "NG", "PFMEA工作表中缺少过程项功能字段"
 
-                data_start = self._get_data_start(ws, func_r, func_c)
-                header_text = str(ws.cell(row=func_r, column=func_c).value or "").replace(" ", "").lower()
-                use_soc = ("过程名称的功能" in header_text) or ("过程步骤的功能" in header_text)
-                if not use_soc:
-                    for probe in range(data_start, min(data_start + 20, ws.max_row + 1)):
-                        if re.search(r"[SOCsoc][:：]", str(ws.cell(row=probe, column=func_c).value or "")):
-                            use_soc = True
-                            break
+            data_start = self._get_data_start(ws, func_r, func_c)
+            header_text = str(ws.cell(row=func_r, column=func_c).value or "").replace(" ", "").lower()
+            use_soc = ("过程名称的功能" in header_text) or ("过程步骤的功能" in header_text)
+            if not use_soc:
+                for probe in range(data_start, min(data_start + 20, ws.max_row + 1)):
+                    if re.search(r"[SOCsoc][:：]", str(ws.cell(row=probe, column=func_c).value or "")):
+                        use_soc = True
+                        break
 
-                def _row_has_data(row: int) -> bool:
-                    return any(ws.cell(row=row, column=c).value is not None and str(ws.cell(row=row, column=c).value).strip() for c in range(1, ws.max_column + 1))
+            def _row_has_data(row: int) -> bool:
+                return any(ws.cell(row=row, column=c).value is not None and str(ws.cell(row=row, column=c).value).strip() for c in range(1, ws.max_column + 1))
 
-                for r in self._iter_data_rows(ws, data_start, func_c):
-                    val = str(self._merged_anchor_value(ws, r, func_c) or "").replace("\n", " ").replace("\r", " ").strip()
-                    if val and val.lower() not in _EMPTY:
-                        ctx.note_cell(ws.title, r, func_c)
-                        ctx.record_execution()  # Evaluate this row's required dimensions.
-                        normalized = val.replace(" ", "")
-                        if use_soc:
-                            found = {m.group(0)[0].lower() for m in re.finditer(r"[SOCsoc][:：]", normalized)}
-                            miss = required_soc - found
-                            if miss:
-                                return "NG", f"工作表{ws.title} 行号{r} 过程项功能内容缺少维度前缀 {','.join(sorted(miss)).upper()}"
-                        else:
-                            miss_dims = [d for d, aliases in required_classic.items() if not any(a in normalized for a in aliases)]
-                            if miss_dims:
-                                return "NG", f"工作表{ws.title} 行号{r} 过程项功能内容 '{val}' 缺少维度 '{'、'.join(miss_dims)}'"
+            for r in self._iter_data_rows(ws, data_start, func_c):
+                val = str(self._merged_anchor_value(ws, r, func_c) or "").replace("\n", " ").replace("\r", " ").strip()
+                if val and val.lower() not in _EMPTY:
+                    ctx.note_cell(ws.title, r, func_c)
+                    ctx.record_execution()  # Evaluate this row's required dimensions.
+                    normalized = val.replace(" ", "")
+                    if use_soc:
+                        found = {m.group(0)[0].lower() for m in re.finditer(r"[SOCsoc][:：]", normalized)}
+                        miss = required_soc - found
+                        if miss:
+                            return "NG", f"工作表{ws.title} 行号{r} 过程项功能内容缺少维度前缀 {','.join(sorted(miss)).upper()}"
                     else:
-                        if not _row_has_data(r):
-                            break
-                        if not use_soc:
-                            ctx.note_cell(ws.title, r, func_c)
-                            ctx.record_execution()
-                            return "NG", f"工作表{ws.title} 行号{r} 过程项功能内容为空"
-            return "PASS", "规则3检查通过"
-        except Exception as e:
-            return "NG", f"Excel处理过程中出现错误: {e}"
+                        miss_dims = [d for d, aliases in required_classic.items() if not any(a in normalized for a in aliases)]
+                        if miss_dims:
+                            return "NG", f"工作表{ws.title} 行号{r} 过程项功能内容 '{val}' 缺少维度 '{'、'.join(miss_dims)}'"
+                else:
+                    if not _row_has_data(r):
+                        break
+                    if not use_soc:
+                        ctx.note_cell(ws.title, r, func_c)
+                        ctx.record_execution()
+                        return "NG", f"工作表{ws.title} 行号{r} 过程项功能内容为空"
+        return "PASS", "规则3检查通过"
 
     def _check_score_rule(
         self,
@@ -510,60 +501,57 @@ class PfmeaAgent(ExcelAgent):
         """Shared structure for rules 4 & 5: find content+score columns, iterate rows,
         parse numeric scores from content text, compare aggregate with score column.
         """
-        try:
-            ws_list = self._find_pfmea_worksheets(workbook)
-            if not ws_list:
-                return "NG", "未找到PFMEA工作表"
-            for ws in ws_list:
-                content_r, content_c = self._find_cell_by_keywords(ws, content_keywords)
-                score_r, score_c = self._find_cell_by_keywords(ws, score_keywords)
-                if content_r == 0:
-                    return "NG", f"PFMEA工作表中缺少{content_label}字段"
-                if score_r == 0:
-                    return "NG", f"PFMEA工作表中缺少{score_label}字段"
+        ws_list = self._find_pfmea_worksheets(workbook)
+        if not ws_list:
+            return "NG", "未找到PFMEA工作表"
+        for ws in ws_list:
+            content_r, content_c = self._find_cell_by_keywords(ws, content_keywords)
+            score_r, score_c = self._find_cell_by_keywords(ws, score_keywords)
+            if content_r == 0:
+                return "NG", f"PFMEA工作表中缺少{content_label}字段"
+            if score_r == 0:
+                return "NG", f"PFMEA工作表中缺少{score_label}字段"
 
-                data_start = self._get_data_start(ws, content_r, content_c)
-                missing_score_rows: list[int] = []
+            data_start = self._get_data_start(ws, content_r, content_c)
+            missing_score_rows: list[int] = []
 
-                for r in self._iter_data_rows(ws, data_start, content_c):
-                    content_val = str(ws.cell(row=r, column=content_c).value or "").replace("\n", "").replace("\r", "").strip()
-                    if preprocess:
-                        content_val = preprocess(content_val)
-                    score_val = str(ws.cell(row=r, column=score_c).value or "").replace("\n", "").replace("\r", "").strip()
+            for r in self._iter_data_rows(ws, data_start, content_c):
+                content_val = str(ws.cell(row=r, column=content_c).value or "").replace("\n", "").replace("\r", "").strip()
+                if preprocess:
+                    content_val = preprocess(content_val)
+                score_val = str(ws.cell(row=r, column=score_c).value or "").replace("\n", "").replace("\r", "").strip()
 
-                    # 模板结构行/分组行：内容与分值均为空，直接跳过。
-                    if content_val.lower() in _EMPTY and score_val.lower() in _EMPTY:
+                # 模板结构行/分组行：内容与分值均为空，直接跳过。
+                if content_val.lower() in _EMPTY and score_val.lower() in _EMPTY:
+                    continue
+
+                dimensions = re.split(r"[，,;:：/\n\r]+", content_val)
+                if len(dimensions) < min_dimensions:
+                    return "NG", f"工作表{ws.title} 行号{r} {content_label}内容 '{content_val}' 不包含{min_dimensions}个维度"
+
+                if score_extractor:
+                    scores = score_extractor(content_val)
+                else:
+                    scores = list(map(int, re.findall(r"(\d+)", content_val)))
+                if len(scores) < min_dimensions:
+                    if missing_score_message_builder:
+                        missing_score_rows.append(r)
                         continue
+                    return "NG", f"工作表{ws.title} 行号{r} {content_label}内容 '{content_val}' 缺少对应的{score_label}分值"
 
-                    dimensions = re.split(r"[，,;:：/\n\r]+", content_val)
-                    if len(dimensions) < min_dimensions:
-                        return "NG", f"工作表{ws.title} 行号{r} {content_label}内容 '{content_val}' 不包含{min_dimensions}个维度"
+                expected = aggregate(scores)
 
-                    if score_extractor:
-                        scores = score_extractor(content_val)
-                    else:
-                        scores = list(map(int, re.findall(r"(\d+)", content_val)))
-                    if len(scores) < min_dimensions:
-                        if missing_score_message_builder:
-                            missing_score_rows.append(r)
-                            continue
-                        return "NG", f"工作表{ws.title} 行号{r} {content_label}内容 '{content_val}' 缺少对应的{score_label}分值"
-
-                    expected = aggregate(scores)
-
-                    if score_val.lower() in _EMPTY:
-                        return "NG", f"工作表{ws.title} 行号{r} {score_label}内容为空"
-                    try:
-                        actual = int(score_val)
-                        if actual != expected:
-                            return "NG", f"工作表{ws.title} 行号{r} {score_label}分值 '{score_val}' 不是{content_label}中分值的{agg_description} '{expected}'"
-                    except ValueError:
-                        return "NG", f"工作表{ws.title} 行号{r} {score_label}分值 '{score_val}' 不是有效的整数"
-                if missing_score_rows and missing_score_message_builder:
-                    return "NG", missing_score_message_builder(ws.title, missing_score_rows)
-            return "PASS", f"{score_label}检查通过"
-        except Exception as e:
-            return "NG", f"Excel处理过程中出现错误: {e}"
+                if score_val.lower() in _EMPTY:
+                    return "NG", f"工作表{ws.title} 行号{r} {score_label}内容为空"
+                try:
+                    actual = int(score_val)
+                    if actual != expected:
+                        return "NG", f"工作表{ws.title} 行号{r} {score_label}分值 '{score_val}' 不是{content_label}中分值的{agg_description} '{expected}'"
+                except ValueError:
+                    return "NG", f"工作表{ws.title} 行号{r} {score_label}分值 '{score_val}' 不是有效的整数"
+            if missing_score_rows and missing_score_message_builder:
+                return "NG", missing_score_message_builder(ws.title, missing_score_rows)
+        return "PASS", f"{score_label}检查通过"
 
     @rule("失效影响及严重度审核")
     def rule_4_failure_effect_dimensions_severity(self, ctx: RuleContext) -> Any:
@@ -590,99 +578,96 @@ class PfmeaAgent(ExcelAgent):
                 return f"工作表{sheet_name} 行号{row} 失效影响内容为空"
             return f"工作表{sheet_name} 行号{row} 失效影响内容 '{actual}' 不包含3个维度"
 
-        try:
-            ws_list = self._find_pfmea_worksheets(workbook)
-            if not ws_list:
-                return "NG", "未找到PFMEA工作表"
+        ws_list = self._find_pfmea_worksheets(workbook)
+        if not ws_list:
+            return "NG", "未找到PFMEA工作表"
 
-            for ws in ws_list:
-                effect_r, effect_c = self._find_cell_by_keywords(ws, ["失效影响", "失效影响（fe）"])
-                severity_r, severity_c = self._find_cell_by_keywords(ws, ["严重度", "严重度（s）"])
-                if effect_r == 0:
-                    return "NG", "PFMEA工作表中缺少失效影响字段"
-                if severity_r == 0:
-                    return "NG", "PFMEA工作表中缺少严重度字段"
+        for ws in ws_list:
+            effect_r, effect_c = self._find_cell_by_keywords(ws, ["失效影响", "失效影响（fe）"])
+            severity_r, severity_c = self._find_cell_by_keywords(ws, ["严重度", "严重度（s）"])
+            if effect_r == 0:
+                return "NG", "PFMEA工作表中缺少失效影响字段"
+            if severity_r == 0:
+                return "NG", "PFMEA工作表中缺少严重度字段"
 
-                data_start = self._get_data_start(ws, effect_r, effect_c)
-                issues: List[Tuple[str, int, Any, Any, bool]] = []
-                for r in self._iter_data_rows(ws, data_start, effect_c):
-                    content_val = str(ws.cell(row=r, column=effect_c).value or "").replace("\n", "\n").replace("\r", "\n").strip()
-                    severity_val = str(ws.cell(row=r, column=severity_c).value or "").replace("\n", "").replace("\r", "").strip()
+            data_start = self._get_data_start(ws, effect_r, effect_c)
+            issues: List[Tuple[str, int, Any, Any, bool]] = []
+            for r in self._iter_data_rows(ws, data_start, effect_c):
+                content_val = str(ws.cell(row=r, column=effect_c).value or "").replace("\n", "\n").replace("\r", "\n").strip()
+                severity_val = str(ws.cell(row=r, column=severity_c).value or "").replace("\n", "").replace("\r", "").strip()
 
-                    # 模板结构行/分组行：失效影响与严重度均为空，直接跳过。
-                    if content_val.lower() in _EMPTY and severity_val.lower() in _EMPTY:
+                # 模板结构行/分组行：失效影响与严重度均为空，直接跳过。
+                if content_val.lower() in _EMPTY and severity_val.lower() in _EMPTY:
+                    continue
+
+                if content_val.lower() in _EMPTY:
+                    issues.append(("empty_effect", r, None, None, False))
+                    continue
+
+                expected: Optional[int] = None
+
+                if re.search(r"[SOCsoc]\s*[:：]", content_val):
+                    prefixes: set[str] = set()
+                    dimension_scores: List[int] = []
+                    has_placeholder_dimension = False
+                    for m in re.finditer(
+                        r"([SOCsoc])\s*[:：]\s*(.*?)(?=(?:[\n\r]+\s*[SOCsoc]\s*[:：])|$)",
+                        content_val,
+                        flags=re.S,
+                    ):
+                        prefix = m.group(1).upper()
+                        prefixes.add(prefix)
+                        segment = m.group(2).strip()
+                        if _is_placeholder_dimension_text(segment):
+                            has_placeholder_dimension = True
+                        score = self._extract_dimension_score(segment)
+                        if score is not None:
+                            dimension_scores.append(score)
+
+                    missing_prefixes = {"S", "O", "C"} - prefixes
+                    if missing_prefixes:
+                        issues.append(("missing_prefix", r, None, ",".join(sorted(missing_prefixes)), False))
+                        continue
+                    if not dimension_scores:
+                        issues.append(("missing_dimension_score", r, None, None, has_placeholder_dimension))
+                        continue
+                    expected = max(dimension_scores)
+                else:
+                    dimensions = [x for x in re.split(r"[，,;:：/\n\r]+", content_val) if x.strip()]
+                    if len(dimensions) < 3:
+                        issues.append(("dimension_lt_3", r, content_val, None, False))
                         continue
 
-                    if content_val.lower() in _EMPTY:
-                        issues.append(("empty_effect", r, None, None, False))
+                    scores = self._dimension_scores(content_val)
+                    if len(scores) < 3:
+                        issues.append(("missing_dimension_score", r, None, None, False))
                         continue
+                    expected = max(scores)
 
-                    expected: Optional[int] = None
+                if severity_val.lower() in _EMPTY:
+                    issues.append(("severity_empty", r, None, None, False))
+                    continue
+                try:
+                    actual = int(severity_val)
+                except ValueError:
+                    issues.append(("severity_non_int", r, severity_val, None, False))
+                    continue
 
-                    if re.search(r"[SOCsoc]\s*[:：]", content_val):
-                        prefixes: set[str] = set()
-                        dimension_scores: List[int] = []
-                        has_placeholder_dimension = False
-                        for m in re.finditer(
-                            r"([SOCsoc])\s*[:：]\s*(.*?)(?=(?:[\n\r]+\s*[SOCsoc]\s*[:：])|$)",
-                            content_val,
-                            flags=re.S,
-                        ):
-                            prefix = m.group(1).upper()
-                            prefixes.add(prefix)
-                            segment = m.group(2).strip()
-                            if _is_placeholder_dimension_text(segment):
-                                has_placeholder_dimension = True
-                            score = self._extract_dimension_score(segment)
-                            if score is not None:
-                                dimension_scores.append(score)
+                if expected is not None and actual != expected:
+                    issues.append(("severity_not_max", r, actual, expected, False))
 
-                        missing_prefixes = {"S", "O", "C"} - prefixes
-                        if missing_prefixes:
-                            issues.append(("missing_prefix", r, None, ",".join(sorted(missing_prefixes)), False))
-                            continue
-                        if not dimension_scores:
-                            issues.append(("missing_dimension_score", r, None, None, has_placeholder_dimension))
-                            continue
-                        expected = max(dimension_scores)
-                    else:
-                        dimensions = [x for x in re.split(r"[，,;:：/\n\r]+", content_val) if x.strip()]
-                        if len(dimensions) < 3:
-                            issues.append(("dimension_lt_3", r, content_val, None, False))
-                            continue
+            if issues:
+                has_mismatch = any(i[0] == "severity_not_max" for i in issues)
+                if not has_mismatch:
+                    return "NG", _format_issue(ws.title, sorted(issues, key=lambda x: x[1])[0])
 
-                        scores = self._dimension_scores(content_val)
-                        if len(scores) < 3:
-                            issues.append(("missing_dimension_score", r, None, None, False))
-                            continue
-                        expected = max(scores)
-
-                    if severity_val.lower() in _EMPTY:
-                        issues.append(("severity_empty", r, None, None, False))
-                        continue
-                    try:
-                        actual = int(severity_val)
-                    except ValueError:
-                        issues.append(("severity_non_int", r, severity_val, None, False))
-                        continue
-
-                    if expected is not None and actual != expected:
-                        issues.append(("severity_not_max", r, actual, expected, False))
-
-                if issues:
-                    has_mismatch = any(i[0] == "severity_not_max" for i in issues)
-                    if not has_mismatch:
-                        return "NG", _format_issue(ws.title, sorted(issues, key=lambda x: x[1])[0])
-
-                    filtered = [i for i in issues if not (i[0] == "missing_dimension_score" and i[4])]
-                    selected = sorted(filtered or issues, key=lambda x: x[1])[:3]
-                    if len(selected) == 1:
-                        return "NG", _format_issue(ws.title, selected[0])
-                    details = [f"{idx}. {_format_issue(ws.title, issue)}；" for idx, issue in enumerate(selected, start=1)]
-                    return "NG", " ".join(details)
-            return "PASS", "严重度检查通过"
-        except Exception as e:
-            return "NG", f"Excel处理过程中出现错误: {e}"
+                filtered = [i for i in issues if not (i[0] == "missing_dimension_score" and i[4])]
+                selected = sorted(filtered or issues, key=lambda x: x[1])[:3]
+                if len(selected) == 1:
+                    return "NG", _format_issue(ws.title, selected[0])
+                details = [f"{idx}. {_format_issue(ws.title, issue)}；" for idx, issue in enumerate(selected, start=1)]
+                return "NG", " ".join(details)
+        return "PASS", "严重度检查通过"
 
     def _dimension_scores(self, text: str) -> list[int]:
         """Severity scores of the effect dimensions; numbers such as 100% are not scores."""

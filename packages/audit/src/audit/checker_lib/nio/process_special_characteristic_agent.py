@@ -34,7 +34,7 @@ class ProcessSpecialCharacteristicAgent(ExcelAgent):
                     if "特殊特性清单" not in text:
                         continue
                     prefix = text.split("特殊特性清单", 1)[0]
-                    if re.search(r"[A-Za-z]\d{4,}|P\d{4,}|\d{5,}", prefix):
+                    if re.search(r"[A-Za-z]\d{4,}|\d{5,}", prefix):
                         return "PASS", ""
                     return "NG", "特殊特性清单标题前未识别到产品编号"
         return "NG", "未找到特殊特性清单标题"

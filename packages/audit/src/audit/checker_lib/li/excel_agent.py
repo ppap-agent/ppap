@@ -18,6 +18,7 @@ from openpyxl import Workbook
 
 from audit.checker_lib.base_agent import BaseAgent
 from audit.checker_lib.excel_agent import rule
+from audit.clause_scope import unchecked_empty_pass
 from audit.contracts import (
     AuditInput,
     GroupContextInput,
@@ -30,6 +31,7 @@ from audit.engine.rule_engine import (
     RuleContext,
     get_doc_resource_by_doc_type,
 )
+from audit.engine.rule_engine.context import converted_structure_stop
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.kinds import PpapDocumentType
 
@@ -276,6 +278,8 @@ class ExcelAgent(BaseAgent):
         if not ctx.has_collected_ng():
             if normalized_status == "PASS" and ctx.has_unreadable_cells():
                 return "UNABLE", "单元格证据尚不能确认，不能据此作业务判断。" + ctx.unresolved_summary()
+            if normalized_status == "PASS" and unchecked_empty_pass(ctx):
+                return "UNABLE", "没有读到任何可检查的数据行，不能判为通过。"
             return normalized_status, normalized_message
 
         if normalized_status == "PASS":
@@ -350,6 +354,7 @@ class ExcelAgent(BaseAgent):
             )
 
         except GuardStop as stop:
+            stop = converted_structure_stop(stop, getattr(self.audit_file, "file_metadata", None))
             status, suggestions = stop.status, stop.message
             if ctx is not None:
                 status, suggestions = self._finalize_rule_result(status=status, message=suggestions, ctx=ctx)

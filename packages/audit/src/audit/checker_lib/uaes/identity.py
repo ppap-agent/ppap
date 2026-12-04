@@ -63,6 +63,7 @@ def pair_identity(value) -> str | None:
 
 
 _ID_ATOM = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?(?![A-Za-z0-9_.-])")
+# UAES material numbers follow the F-prefixed numbering scheme ("F01R10Y776", "F00VH…"), the customer's convention, not one sample's.
 # Layout spaces inside one number ("F 01R 10Y 776"); a group that starts a number of its own ("F01R20Y574 F01R10Y527")
 # is a second part, and a field writing two leaves the part undetermined (product owner, 2026-12-04).
 _SPACED_PART = r"F\s*[0-9][0-9A-Za-z]*(?:[ \t]+(?!F\s*[0-9])[0-9A-Za-z]+)+"

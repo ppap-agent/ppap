@@ -778,7 +778,9 @@ class WarrantFacts:
 
     def _read_results(self, sheet: _XlsWarrant, facts: dict[str, Any], place: Any) -> None:
         """The results area: the label row down to the declaration; its result and yes/no boxes by caption."""
-        starts = [cell for words in RESULT_AREA_NAMES for cell in sheet.find((words,)) if cell[1] <= 3]
+        found_starts = [cell for words in RESULT_AREA_NAMES for cell in sheet.find((words,))]
+        # The template puts the label in the first columns; a shifted layout still has one.
+        starts = [cell for cell in found_starts if cell[1] <= 3] or found_starts
         facts[RESULTS_AREA[0]] = {"present": bool(starts)}
         for name in RESULTS:
             facts[name] = {"present": False if not starts else None, "checked": None, "value": ""}
@@ -796,7 +798,8 @@ class WarrantFacts:
                 place(name, found[0].anchor[:2])
             else:
                 written = [(row, column, text) for row, column, text in sheet.row_texts(first, last) if any(word in compact(text) for word in words)]
-                facts[name] = {"present": True if written else False, "checked": None if written else None, "value": ""}
+                # Without the closing declaration the area's extent is a guess: an unseen result word is unknown, not absent.
+                facts[name] = {"present": True if written else False if ends else None, "checked": None, "value": ""}
         meets = [cell for cell in sheet.find(("满足所有",)) if first <= cell[0] < last]
         if len(meets) == 1:
             row = meets[0][0]
@@ -804,7 +807,7 @@ class WarrantFacts:
             facts[MEETS[0]] = {"present": True, "options": [{"label": box.caption, "checked": box.checked} for box in sorted(options, key=lambda box: box.anchor[1])]}
             place(MEETS[0], meets[0])
         else:
-            facts[MEETS[0]] = {"present": None if meets else False, "options": []}
+            facts[MEETS[0]] = {"present": None if meets or not ends else False, "options": []}
         # Words written in the area besides the printed labels: a result written as NG / 不合格.
         self.result_lines = [text for _row, _column, text in sheet.row_texts(first, last)]
 

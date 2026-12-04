@@ -153,6 +153,7 @@ class SubSupplierListExcelAgent(ExcelAgent):
 
     @rule("PPAP完成状态列存在性和数据关联性检查")
     def rule_4(self, ctx: RuleContext) -> Tuple[str, str]:
+        ctx.record_empty_scope("PASS", "没有需检查的行时通过（L04:4）。")
         table = Table(ctx)
         sheets = table.find_sheets("主表")
 

@@ -84,6 +84,7 @@ class XirAssemblyIssueAgent(ExcelAgent):
 
     @rule("对应措施完整性检查")
     def rule_3(self, ctx: RuleContext) -> Tuple[str, str]:
+        ctx.record_empty_scope("PASS", "没有“问题描述”不为空的行时本条通过（L15:3）。")
         issue_section = Table(ctx).sheet("主表").section("问题跟踪区")
         columns = issue_section.columns("问题描述列", "对应措施列", "时间节点列", "负责人列")
         rows = [row for row in issue_section.rows_from(columns) if not row.is_header()]
@@ -108,6 +109,7 @@ class XirAssemblyIssueAgent(ExcelAgent):
 
     @rule("整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险完整性检查")
     def rule_4(self, ctx: RuleContext) -> Tuple[str, str]:
+        ctx.record_empty_scope("PASS", "没有“问题描述”不为空的行时本条通过（L15:4）。")
         issue_section = Table(ctx).sheet("主表").section("问题跟踪区")
         columns = issue_section.columns("问题描述列", "风险评估列")
         rows = [row for row in issue_section.rows_from(columns) if not row.is_header()]

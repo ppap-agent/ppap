@@ -33,6 +33,42 @@ class GuardStop(Exception):
         return "ERR" if self.decision == Decision.ERR else "NG"
 
 
+class MissingStructure(GuardStop):
+    """A sheet, section, column or field the rule needs was not found where the resource looks for it.
+    ``labels`` are the words that would name it on an original."""
+
+    def __init__(self, decision: Decision, message: str, labels: tuple[str, ...] = ()) -> None:
+        super().__init__(decision, message)
+        self.labels = labels
+
+
+def _compact(text: str) -> str:
+    return "".join(str(text).split()).casefold()
+
+
+def converted_structure_stop(stop: GuardStop, metadata: object) -> GuardStop:
+    """On a workbook our PDF conversion produced, a structure missing from the conversion is unread, not absent, unless
+    the original's own text layer has text and names it nowhere: then the original lacks it."""
+    if not (isinstance(stop, MissingStructure) and stop.status == "NG" and isinstance(metadata, dict) and metadata.get("source_pdf_url")):
+        return stop
+    text = _pdf_text(str(metadata["source_pdf_url"]))
+    labels = [_compact(label) for label in stop.labels if _compact(label)]
+    if text and labels and not any(label in text for label in labels):
+        return stop
+    return GuardStop(Decision.UNABLE, f"{stop.message.rstrip('。')}：原件为PDF，表格由转换得到，转换结果中没有不等于原件缺少，需人工复核。")
+
+
+def _pdf_text(path: str) -> str:
+    """The original's compacted text layer; empty when it has none or cannot be read."""
+    try:
+        import fitz
+
+        with fitz.open(path) as document:
+            return _compact("".join(page.get_text() for page in document))
+    except Exception:
+        return ""
+
+
 def unable(message: str) -> GuardStop:
     return GuardStop(Decision.UNABLE, message)
 
@@ -295,10 +331,10 @@ class RuleContext(ClauseScope):
         self._cell_excerpts.clear()
         self._cells_truncated = False
 
-    def _raise_or_ignore(self, decision: Decision, message: str) -> None:
+    def _raise_or_ignore(self, decision: Decision, message: str, labels: tuple[str, ...] = ()) -> None:
         if decision == Decision.IGNORE:
             return
-        raise GuardStop(decision, message)
+        raise MissingStructure(decision, message, labels)
 
     def _fail(self, decision: Decision, message: str) -> NoReturn:
         raise GuardStop(decision, message)
@@ -542,7 +578,7 @@ class RuleContext(ClauseScope):
             return None
 
         if canonical_name in missing or canonical_name not in mapping:
-            self._raise_or_ignore(on_missing, f"缺少列[{canonical_name}]")
+            self._raise_or_ignore(on_missing, f"缺少列[{canonical_name}]", (canonical_name, *column_spec.aliases))
             return None
 
         header_row, header_col = mapping[canonical_name]
@@ -732,7 +768,7 @@ class RuleContext(ClauseScope):
 
         self._require_readable_field_search(block, canonical_name)
         self._field_cache[cache_key] = None
-        self._raise_or_ignore(on_missing, f"缺少字段[{canonical_name}]")
+        self._raise_or_ignore(on_missing, f"缺少字段[{canonical_name}]", (canonical_name, *field_spec.aliases))
         return None
 
     def _resolve_section_columns(
@@ -775,7 +811,7 @@ class RuleContext(ClauseScope):
             self._fail(Decision.ERR, f"工作表定位异常[{canonical_name}]: {exc}")
 
         if not selected:
-            self._raise_or_ignore(on_missing, f"未找到工作表[{canonical_name}]")
+            self._raise_or_ignore(on_missing, f"未找到工作表[{canonical_name}]", (canonical_name, *sheet_spec.include_keywords))
             return []
         return list(selected)
 

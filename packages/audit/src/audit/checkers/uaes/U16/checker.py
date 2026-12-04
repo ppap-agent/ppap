@@ -366,7 +366,7 @@ def require_imprint(read: Chart) -> Verdict:
         pictures = True
     # A stamp is a picture or the words "受控"; a spreadsheet with neither has none.
     if not pictures and not read.mentions_controlled(ctx):
-        return ng("原件没有任何图片（媒体、图片库或页眉页脚中均无），单元格中也没有“受控”字样，过程流程图没有受控章。", None)
+        return ng("原件没有任何图片（媒体、图片库、页眉页脚和绘图层中均无），单元格和图形中也没有“受控”字样，过程流程图没有受控章。", None)
     # U16:3: "如果无法辨识则不通过，但判定依据需提醒用户进行人工复核".
     return controlled_stamp(read.doc, read.target, read.facts.reads, unreadable_fails=True)
 

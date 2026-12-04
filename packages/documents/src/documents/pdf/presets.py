@@ -65,6 +65,9 @@ PPAP_6_MSA_REPORT_SPEC = PdfSpec(
                 label="测量系统分析报告（R&R）仅供参考",
                 all_of=("量具重复性和再现性R&R分析报告", "#DIV/0!"),
             ),
+            # The two rules above recognise the template's own guide and blank pages by their printed example values;
+            # a report the supplier filled in has neither and is a report of its own.
+            TitleSectionRule(label="测量系统分析报告（R&R）", all_of=("量具重复性和再现性R&R分析报告",)),
         ),
     ),
     output=OutputSpec(mode=OutputMode.SHEET_PER_GROUP, sheet_name_mode=SheetNameMode.GROUP_LABEL),

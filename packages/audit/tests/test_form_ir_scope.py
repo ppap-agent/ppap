@@ -235,11 +235,28 @@ def test_display_precision_belongs_to_its_template(tmp_path, monkeypatch, weight
         **{k: {"present": True, "value": "A-1"} for k in IDENTITY},
         "weight": {"present": True, "value": weight},
         "safety_government_regulation": checked(("是", True)),
+        "purchase_order": {"present": False},
+        "tooling_number": {"present": False},
         "explanation": {"present": False},
     }
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", reply(facts))
     result = warrant.clause_1(doc)
     assert result.status == expected, result.suggestions
+
+
+def test_unread_order_field_is_not_skipped(tmp_path, monkeypatch):
+    # Only a template without the field exempts it; a field the reader could not settle stays open (PSW:1).
+    doc = warrant_pdf(tmp_path / "form.pdf")
+    facts = {
+        **{k: {"present": True, "value": "A-1"} for k in IDENTITY},
+        "weight": {"present": True, "value": "1.00 kg (template: two decimal places required)"},
+        "safety_government_regulation": checked(("是", True)),
+        "purchase_order": {"present": None},
+        "tooling_number": {"present": False},
+        "explanation": {"present": False},
+    }
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", reply(facts))
+    assert warrant.clause_1(doc).status == "UNABLE"
 
 
 @pytest.mark.parametrize(("left", "right", "expected"), [("Ab-12", "AB-12", "NG"), ("Ab-12", "Ab-12", "PASS")])

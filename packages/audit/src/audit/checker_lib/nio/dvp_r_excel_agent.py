@@ -127,6 +127,7 @@ class DvpRExcelAgent(ExcelAgent):
 
     @rule("PV试验样本状态一致性审核")
     def rule_3(self, ctx: RuleContext) -> tuple[str, str]:
+        ctx.record_empty_scope("PASS", "有可检查的行但其中没有PV行则通过（N06:3）。")
         columns_required = ("序号", "试验类型", "状态")
         table = Table(ctx)
         checked_rows = 0

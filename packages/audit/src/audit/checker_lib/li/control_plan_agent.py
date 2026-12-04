@@ -325,6 +325,7 @@ class ControlPlanAgent(ExcelAgent):
 
     @rule("特殊特性分类、特性列列检查")
     def rule_3(self, ctx: RuleContext) -> Tuple[str, str]:
+        ctx.record_empty_scope("PASS", "没有“特殊特性分类”不为空的行则通过（L08:3）。")
         table = Table(ctx)
         section = table.sheet("控制计划").section("控制计划主数据区")
         columns = section.columns("特殊特性分类", "产品", "过程")
@@ -349,6 +350,7 @@ class ControlPlanAgent(ExcelAgent):
 
     @rule("特殊特性分类、控制方法列检查")
     def rule_4(self, ctx: RuleContext) -> Tuple[str, str]:
+        ctx.record_empty_scope("PASS", "没有上述分类的行则通过（L08:4）。")
         table = Table(ctx)
         section = table.sheet("控制计划").section("控制计划主数据区")
         columns = section.columns("特殊特性分类", "控制方法")

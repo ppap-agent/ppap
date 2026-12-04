@@ -26,6 +26,9 @@ from .resources import flowchart as resources
 
 _KEY_MARK = re.compile(resources.KEY_MARK)
 _STEP_NUMBER = re.compile(r"[\d.\s/、,，-]+")
+# An operation code with letters ("30A", "R1", "OP30").
+_STEP_CODE = re.compile(r"[A-Za-z]{0,3}\s*\d+[A-Za-z]?")
+_TRAILER = ("编制", "审核", "批准", "备注", "说明", "注", "日期", "版本", "签", "会签", "修订", "履历", "prepared", "approved", "checked", "remark", "note")
 _CONNECTORS = {"line", "straightConnector1", *(f"{shape}Connector{number}" for shape in ("bent", "curved") for number in range(2, 6))}
 # OfficeArt shape types of .xls drawings: line, straight, bent and curved connectors.
 _XLS_CONNECTORS = {20, *range(32, 41)}
@@ -115,10 +118,12 @@ class FlowChart:
         for row in self.section.rows("工序号", "过程描述"):
             index = row.row_index
             step = self.text(index, self.step)
-            # Notes and sign-off rows follow the last numbered step.
-            if step and not _STEP_NUMBER.fullmatch(step):
-                break
             description = str(row.value("过程描述") or "").strip()
+            if step and not (_STEP_NUMBER.fullmatch(step) or _STEP_CODE.fullmatch(step)):
+                # Notes and sign-off rows follow the last numbered step.
+                if any(word in step.casefold() for word in _TRAILER) or not description:
+                    break
+                raise unable(f"过程流程图“{self.sheet.title}”第{index}行工序号“{step}”不是编号，未能确认是工序还是表尾说明，需人工复核。")
             if not description:
                 continue
             merged = self.merge(index, self.operation)
@@ -484,7 +489,11 @@ def carries_pictures(path: str) -> bool:
     """Whether a spreadsheet original stores any picture: in its media, its picture store or its page headers."""
     if not path.lower().endswith(".xls"):
         with zipfile.ZipFile(path) as archive:
-            return any(name.startswith(("xl/media/", "xl/embeddings/", "xl/charts/")) for name in archive.namelist())
+            if any(name.startswith(("xl/media/", "xl/embeddings/", "xl/charts/")) for name in archive.namelist()):
+                return True
+            # A stamp drawn as a shape or text box lives in the drawing layer.
+            drawn = (archive.read(name).decode("utf-8", "ignore") for name in archive.namelist() if name.startswith("xl/drawings/") and name.endswith(".xml"))
+            return any(re.search(r"受控|controlled", re.sub(r"<[^>]+>", "", text), re.I) for text in drawn)
     from xlrd import compdoc
 
     with open(path, "rb") as handle:

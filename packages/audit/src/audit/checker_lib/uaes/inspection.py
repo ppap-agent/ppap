@@ -270,6 +270,8 @@ class InspectionReports:
             self.cite_sheet_names()
         if missing and (ctx.workbook is None or scanned_pages(self.tables.readable_path(self.doc))):
             raise unable(f"PDF原件未能读出表格，尚不能确认是否包含{'、'.join(missing)}，需人工复核。")
+        if missing and self.tables.limitation:
+            raise unable(f"未找到{'、'.join(missing)}，但原件表格未能完整读出（{self.tables.limitation.rstrip('。')}），尚不能确认是否缺少，需人工复核。")
         return found, missing
 
     @staticmethod

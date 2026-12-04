@@ -138,7 +138,7 @@ class ProcessFlowChartExcelAgent(ExcelAgent):
         for record in records:
             if rule_number == 3:
                 category = re.sub(r"\s+", "", record["过程特性类别"]).lower()
-                if category not in {"【g】", "【z】", "[g]", "[z]", "g", "z"}:
+                if category not in {"【g】", "【z】", "【x】", "[g]", "[z]", "[x]", "g", "z", "x"}:
                     continue
                 missing = not record["过程特殊特性"]
                 field = "过程特殊特性"
@@ -527,6 +527,10 @@ class ProcessFlowChartExcelAgent(ExcelAgent):
         """
         source_path = str(self._source_path or "")
         if not source_path.lower().endswith((".xlsx", ".xlsm")) or not os.path.exists(source_path):
+            return None
+        metadata = getattr(self.audit_file, "file_metadata", None)
+        if isinstance(metadata, dict) and metadata.get("source_pdf_url"):
+            # A workbook converted from a PDF carries no drawing layer: its connectors were never read.
             return None
 
         evidence_rows: set[int] = set()

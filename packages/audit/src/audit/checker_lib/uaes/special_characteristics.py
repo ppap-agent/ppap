@@ -8,6 +8,7 @@ import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 from zipfile import BadZipFile
@@ -390,6 +391,13 @@ def row_numbers(row, columns):
     return (labelled_number if number_label(label) else parts_in)(row.value("零件"))
 
 
+_DATE = re.compile(r"(?:19|20)\d{2}\s*[-./年]\s*\d{1,2}(?:\s*[-./月]\s*\d{1,2})?")
+
+
+def _dated(cells) -> bool:
+    return any(isinstance(cell.value, (datetime, date)) or _DATE.search(str(cell.value or "")) for cell in cells)
+
+
 def list_rows(ctx: RuleContext) -> list[tuple[str, Any, dict]]:
     """The characteristic rows, without a change-history block that sits under the table (V040 writes its records
     above their own label row "序号No. 改版理由Revision reason 日期Date …")."""
@@ -402,7 +410,8 @@ def list_rows(ctx: RuleContext) -> list[tuple[str, Any, dict]]:
             if any(_REVISION_LABEL.search(normalized(cell.value)) for cell in sheet[line] if cell.value is not None):
                 label = line
                 break
-        if label is not None and all(any(cell.value not in (None, "") for cell in sheet[line]) for line in range(row.row_index, label)):
+        # A revision record carries its date; a characteristic row above the label without one stays in the table.
+        if label is not None and all(any(cell.value not in (None, "") for cell in sheet[line]) for line in range(row.row_index, label)) and _dated(sheet[row.row_index]):
             continue
         # The resolver can see a cover field above the table. Only a label in the actual column header
         # makes this a per-row part number (a serial column beneath a Part No. cover field is not one).

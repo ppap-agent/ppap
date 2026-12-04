@@ -186,6 +186,7 @@ class CheckingFixtureApprovalExcelAgent(ExcelAgent):
 
     @rule("所附文件与结论一致性审核")
     def rule_3(self, ctx: RuleContext) -> Tuple[str, str]:
+        ctx.record_empty_scope("PASS", "没有这样的文件时通过（N11:3）。")
         table = Table(ctx)
         block = table.field_block("检具认可报告字段区")
 

@@ -25,6 +25,8 @@ def required_columns(doc: Original, batch: GroupContextInput) -> Verdict:
         if not history.titled(CHANGE):
             if not history.sheets:
                 return history.conclude(unable, "PDF原件未能转换出表格，检查程序未能确认是否有“工程更改一览表”，需人工复核。")
+            if history.limitation:
+                return history.conclude(unable, f"未找到“工程更改一览表”，但原件表格未能完整读出（{history.limitation.rstrip('。')}），需人工复核。")
             return history.conclude(ng, "文件中没有“工程更改一览表”。")
 
         def assess(header):
@@ -55,6 +57,8 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdic
         if not headers:
             if not history.sheets:
                 return history.conclude(unable, "PDF原件未能转换出表格，检查程序未能读取样品阶段履历的表头，需人工复核。")
+            if history.limitation:
+                return history.conclude(unable, f"未找到样品阶段履历的表头，但原件表格未能完整读出（{history.limitation.rstrip('。')}），需人工复核。")
             return history.conclude(ng, "样品阶段履历中没有可识别的履历表头，缺批次、数量、送样日期、交付目的、工程设变状态五类维度列。")
         if carrier == CHANGE and all(not {"批次", "数量"} & header.columns.keys() for header in headers):
             # Only a change list without batch and quantity columns does not carry the history: as if not submitted.

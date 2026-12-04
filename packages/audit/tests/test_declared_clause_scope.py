@@ -101,3 +101,39 @@ def test_unavailable_reader_closes_without_running_business_conditions(tmp_path)
     item = decide(tmp_path / "original.docx")
     assert (item.status, item.suggestions) == ("UNABLE", "原件无法读取。")
     assert stops == ["original.docx"]
+
+
+@pytest.mark.parametrize(("yielded", "declared", "expected"), [(0, False, "UNABLE"), (0, True, "PASS"), (1, False, "PASS")])
+def test_unbound_pass_over_empty_scans_checked_nothing(yielded, declared, expected):
+    from audit.clause_scope import finalize_clause
+
+    scope = ClauseScope()
+    scope.note_scan(yielded=yielded, finished=True)
+    if declared:
+        scope.record_empty_scope("PASS", "条文写明没有这样的行时通过。")
+    assert finalize_clause(status="PASS", message="", ctx=scope, bound=False)[0] == expected
+
+
+@pytest.mark.parametrize(("metadata", "expected"), [({"source_pdf_url": "/x.pdf"}, "UNABLE"), ({}, "NG")])
+def test_structure_missing_from_a_pdf_conversion_is_unread(metadata, expected):
+    from audit.engine.rule_engine import Decision, GuardStop, MissingStructure
+    from audit.engine.rule_engine.context import converted_structure_stop
+
+    assert converted_structure_stop(MissingStructure(Decision.NG, "未找到工作表[主表]"), metadata).status == expected
+    # A business finding raised as a stop stays what it is.
+    assert converted_structure_stop(GuardStop(Decision.NG, "源错配"), metadata).status == "NG"
+
+
+@pytest.mark.parametrize(("text", "expected"), [("零件号 材料供应商名称", "NG"), ("零件号 材料规格/尺寸", "UNABLE")])
+def test_original_text_layer_decides_a_structure_missing_from_the_conversion(tmp_path, text, expected):
+    import fitz
+    from audit.engine.rule_engine import Decision, MissingStructure
+    from audit.engine.rule_engine.context import converted_structure_stop
+
+    path = tmp_path / "original.pdf"
+    with fitz.open() as document:
+        document.new_page().insert_text((72, 72), text, fontname="china-s")
+        document.save(path)
+    stop = MissingStructure(Decision.NG, "缺少列[材料规格/尺寸]", ("材料规格/尺寸",))
+    # Named nowhere on a text-bearing original: the original lacks it. Named there: the conversion lost it.
+    assert converted_structure_stop(stop, {"source_pdf_url": str(path)}).status == expected

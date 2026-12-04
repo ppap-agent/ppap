@@ -7,7 +7,7 @@ from functools import partial
 
 from audit.checker_lib.uaes.engineering_approval import ApprovalReport, current_assertions, read_approval, read_promises
 from audit.checker_lib.uaes.resources import combine
-from audit.checker_lib.uaes.resources.engineering_approval import COVER, DEVIATIONS, FORMATS, PDF_SPECS, ROLE_NAMES
+from audit.checker_lib.uaes.resources.engineering_approval import COVER, DEVIATIONS, FORMATS, PDF_SPECS, ROLE_NAMES, ROLES
 from audit.clauses import Verdict, clause, ng, ok, unable
 from audit.contracts import SupplyNeed
 from audit.engine.rule_engine import Decision, GuardStop
@@ -54,8 +54,10 @@ def clause_1(report: ApprovalReport) -> Verdict:
         if not complete:
             missing = [ROLE_NAMES[role] for role, (name, day) in signed.items() if not name or day is None]
             return ng(route + "封面完全认可，但" + "、".join(missing) + "缺少签名或日期。" + na, None)
-        signature_summary = "，".join(f"{role}{name} {day}" for role, (name, day) in signed.items())
-        days = [day for _name, day in signed.values() if day is not None]
+        # The order is the roles' order, 组长 → 审核 → 批准, not where the reader met them on the cover.
+        ordered = [(role, *signed[role]) for role in ROLES if role in signed]
+        signature_summary = "，".join(f"{role}{name} {day}" for role, name, day in ordered)
+        days = [day for _role, _name, day in ordered if day is not None]
         return require(
             days == sorted(days),
             passed=route + "封面完全认可，" + signature_summary + "，签名及日期齐全且组长≤审核≤批准。" + na,

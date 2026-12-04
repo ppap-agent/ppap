@@ -34,12 +34,28 @@ from documents.table.address import ref
 READ = partial(read_inspection, resource=combine(INSPECTION), layouts=PDF_SPECS, reports=REPORTS)
 
 
+def deviations(inspection: InspectionReports, report: Report, row: Row, requirement) -> list[Place]:
+    """A nominal written without tolerance states no interval: a reading equal to it cannot exceed one, any other is undecided."""
+    where = f"“{report.sheet.title}”第{row.row_index}行"
+    found = re.search(r"[-+]?\d+(?:\.\d+)?", str(requirement) if isinstance(requirement, (int, float)) else numeric_text(requirement))
+    nominal = float(found.group()) if found else None
+    undecided = []
+    for column, original, number_format in inspection.measurement_cells(report, row.row_index):
+        measured = reading(original, number_format, False)
+        if measured is not None and nominal is not None and measured == (nominal, nominal):
+            continue
+        undecided.append(Place.of(f"{where}要求“{requirement}”只写名义值、没有公差，实测值“{original}”是否超差未能判定", report.sheet, row.row_index, column))
+    return undecided
+
+
 def compare_measurements(inspection: InspectionReports, report: Report, row: Row, requirement) -> tuple[list[tuple[str, int]], list[Place], list[float]]:
     where = f"“{report.sheet.title}”第{row.row_index}行"
     interval = limits(requirement)
     if interval is None:
         asked = row.columns[f"{report.title}要求"].header_col
-        unread = not bare(requirement) and re.search(r"\d", numeric_text(requirement))
+        if bare(requirement):
+            return [], deviations(inspection, report, row, requirement), []
+        unread = re.search(r"\d", numeric_text(requirement))
         return [], [Place.of(f"{where}要求“{requirement}”的范围未能读取", report.sheet, row.row_index, asked)] if unread else [], []
 
     percent = "%" in numeric_text(requirement)
@@ -66,6 +82,8 @@ def clause_1(inspection: InspectionReports) -> Verdict:
         if inspection.tables.scope.workbook is None:
             return unable("PDF原件未能读出表格，尚不能确认是否包含尺寸报告，需人工复核。", None)
         inspection.cite_sheet_names()
+        if inspection.tables.limitation:
+            return unable(f"未找到尺寸报告，但原件表格未能完整读出（{inspection.tables.limitation.rstrip('。')}），尚不能确认是否缺少，需人工复核。", None)
         return ng("缺少尺寸报告。", None)
     notes, wrong, outside, unknown, skipped = [], [], [], [], 0
     exceedances: list[tuple[str, str, str | None, bool]] = []
@@ -203,7 +221,7 @@ def clause_1(inspection: InspectionReports) -> Verdict:
             notes.append(f"提醒：尺寸报告第{'、'.join(dict.fromkeys(countersigned))}项有超差行，顾客工程师已在该行“顾客工程师”栏签名，按顾客工程批准算覆盖")
     if unknown:
         return unable("；".join(notes) + "；检查程序未能确认：" + "；".join(map(inspection.tables.named, unknown[:8])) + ("等" if len(unknown) > 8 else "") + "，需人工复核是否超差。", None)
-    note = f"（{skipped}项要求只写名义值、报告上没有公差，未按区间核对）" if skipped else ""
+    note = f"（{skipped}项要求只写名义值、报告上没有公差，实测值均等于名义值）" if skipped else ""
     return ok("；".join(notes) + f"；未发现未经批准的超差{note}。", None)
 
 
@@ -341,6 +359,8 @@ def clause_3(inspection: InspectionReports) -> Verdict:
 @clause("IR:4", title="同物料号与名称的气泡图及双向对齐", formats=FORMATS, read=READ)
 def clause_4(inspection: InspectionReports) -> Verdict:
     part, name = inspection.identity()
+    if "、" in part:
+        return unable(f"报告上写了多个零件号（{part}），尚不能确定按哪一个核对气泡图，需人工复核。", None)
     embedded = inspection.matching_sheets(BUBBLE)
     found = named_files(inspection.batch, inspection.doc.file_version_id, BUBBLE)
     if not found and not embedded:

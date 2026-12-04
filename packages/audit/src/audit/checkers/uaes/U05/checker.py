@@ -200,25 +200,33 @@ def clause_1(read: MsaFacts) -> Verdict:
         planned = {gauge_family(row.gauge) or _c(row.gauge) for row in rows}
         missing_gauges: list[str] = []
         skipped = []
+        written = {_c(row.gauge) for row in rows} - {""}
+        undecided: list[str] = []
         for technique in (part for text in techniques for part in re.split(r"[；;、+，,\n]", text) if part.strip()):
             words = _c(technique)
-            if any(term in words for term in ("金相", "化学", "光谱", "自动", "传感", "设备参数")):
+            # Out of scope by the clause: destructive chemical / metallographic tests, the equipment's internal process parameters.
+            if any(term in words for term in ("金相", "化学", "光谱", "设备参数")):
                 skipped.append(technique)
                 continue
             families = {canonical for table in (_VARIABLE, _ATTRIBUTE) for canonical, spellings in table.items() if any(spelling in words for spelling in spellings)}
             if "检具" in families and families - {"检具"}:
                 families.discard("检具")
-            if not families:
+            if families:
+                missing_gauges.extend(missing(sorted(families), planned | set(missing_gauges)))
+            elif any(term in words for term in _HUMAN) and not any(term in words for term in ("自动", "传感")):
                 skipped.append(technique)
-                continue
-            missing_gauges.extend(missing(sorted(families), planned | set(missing_gauges)))
+            elif not any(words in name or name in words for name in written):
+                # Neither a gauge this checker knows nor a planned row: whether it is in scope is engineering's call.
+                undecided.append(technique)
+        if undecided:
+            opens.append(f"控制计划测量技术{'、'.join(f'“{item}”' for item in dict.fromkeys(undecided[:8]))}是否属可变数据量具或计数型专用检具未能认定，计划表也没有同名行，移交工程裁定")
         if missing_gauges:
             problems.append(f"控制计划“测量技术/评价方法”列使用的{'、'.join(missing_gauges)}在测量系统分析计划表中没有对应行")
     hint = ("；提示：" + "；".join(notes[:3]) + ("等" if len(notes) > 3 else "") + "（非核心字段，不影响结论）") if notes else ""
     if read_as:
         hint += "；说明：" + "；".join(read_as)
     if skipped:
-        hint += f"；提示：控制计划中以下测量技术未纳入量具覆盖核对（不是本条所列可变数据量具或计数型专用检具，或属全自动设备/破坏性化学、金相试验）：{'、'.join(skipped[:8])}"
+        hint += f"；提示：控制计划中以下测量技术未纳入量具覆盖核对（人工目视，或属设备内部工艺参数/破坏性化学、金相试验）：{'、'.join(skipped[:8])}"
     if opens:
         hint += f"；待复核：{'；'.join(opens)}"
     if problems:
@@ -443,7 +451,7 @@ def clause_3(read: MsaFacts) -> Verdict:
         kind = gauge_kind(gauge)
         if kind in {"mixed", "unknown"}:
             mixed.append(f"第{row}行“{name}”测量设备“{gauge}”")
-        elif kind == "counting" and any(term in _c(gauge) for term in ("通止规", "塞规", "塞尺", "检具", "环规", "螺纹规", "计数型")):
+        elif kind == "counting" and any(term in _c(gauge) for term in ("通止规", "塞规", "塞尺", "检具", "环规", "螺纹规", "计数型", "p/g", "pluggauge")):
             counting.append((row, name, special, gauge))
     if not counting:
         if plan_gap:
@@ -587,15 +595,24 @@ def clause_5(read: MsaFacts) -> Verdict:
     ctx = read.scope
     name = original_name(read.target)
     groups, requirement, judged = read.cgk_blocks(ctx)
-    header = any(term in _c(name) for term in ("cgk", "能力指数", "capabilityindex")) or bool(groups)
+    terms = ("cgk", "能力指数", "capabilityindex")
+    sheets = ctx.workbook.worksheets if ctx.workbook is not None else ()
+    written = [_c(cell.value) for ws in sheets for row in ws.iter_rows() for cell in row if cell.value not in (None, "")]
+    # The heading: a sheet title or its first rows.
+    heading = [_c(ws.title) for ws in sheets] + [_c(cell.value) for ws in sheets for row in ws.iter_rows(max_row=5) for cell in row if cell.value not in (None, "")]
+    header = any(term in _c(name) for term in terms) or any(term in text for text in heading for term in terms) or bool(groups)
     if not groups and read.pdf_mentions("Cgk"):
         return unable("PDF原件文字层提到Cgk，检查程序尚不能从PDF读出Cg/Cgk评定区，需人工复核。", None)
     if not header:
         if pages := read.unread_pages():
             return unable(f"原件第{'、'.join(map(str, pages))}页没有文字层，尚不能确认是否含Cg/Cgk评定区，需人工复核。", None)
-        return na("不适用：本文件不是含Cg/Cgk评定区的测量能力报告（文件名与表头均无Cgk、能力指数、Capability Index）。", None)
+        return na("不适用：本文件不是含Cg/Cgk评定区的测量能力报告（文件名、工作表名和表头均无Cgk、能力指数、Capability Index）。", None)
     if not groups:
-        return ng(f"《{name}》属Cg/Cgk测量能力报告，但未找到同一评定区内的Cg与Cgk实测值。", None)
+        if pages := read.unread_pages():
+            return unable(f"原件第{'、'.join(map(str, pages))}页没有文字层，尚不能读出Cg/Cgk评定区，需人工复核。", None)
+        if any(re.search(r"cgk?(?![a-z])", text) for text in written):
+            return unable(f"《{name}》写有Cg/Cgk，但检查程序未能按“Cg/Cgk 标签＋实测值”读出评定区，需人工复核。", None)
+        return ng(f"《{name}》属Cg/Cgk测量能力报告，但文件中没有Cg与Cgk评定区。", None)
     threshold = Decimal("1.33")
     other = [value for value in requirement if value != threshold]
     observed = []
