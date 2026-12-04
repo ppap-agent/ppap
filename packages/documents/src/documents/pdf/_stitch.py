@@ -9,12 +9,16 @@ from ..table.models import CellRegion, TableGrid
 from .result import PageExtraction
 from .spec import ColumnPolicy, StitchMode, StitchSpec
 
+# Why stacking stopped before a page: its cells overlap once remapped, it starts far down the page, or it writes cells
+# beyond the first page's right edge (a wider table that the first page's columns would drop).
+StopReason = Literal["overlap", "large_y_gap", "column_overflow"]
+
 
 @dataclass(frozen=True)
 class StitchOutcome:
     table_grid: TableGrid
     consumed_page_count: int
-    stop_reason: Literal["overlap", "large_y_gap"] | None = None
+    stop_reason: StopReason | None = None
     large_y_gap: float | None = None
     large_y_gap_threshold: float | None = None
 
@@ -63,7 +67,7 @@ def _stack_rows(
     total_rows = 0
     combined_cells: list[CellRegion] = []
     consumed_page_count = 0
-    stop_reason: Literal["overlap", "large_y_gap"] | None = None
+    stop_reason: StopReason | None = None
     large_y_gap: float | None = None
     large_y_gap_threshold: float | None = None
     previous_stitched_page: PageExtraction | None = None
@@ -95,6 +99,7 @@ def _stack_rows(
         boundary_map = _build_boundary_index_map(grid.cols, target_cols)
         row_offset = total_rows
         remapped_page_cells: list[CellRegion] = []
+        overflow = False
 
         for cell in grid.cells:
             if cell.row_end < skip_local_rows:
@@ -103,6 +108,8 @@ def _stack_rows(
             col_start, col_end = _remap_cell_columns(cell, boundary_map)
             if col_start > max_cell_col:
                 if stitch.column_policy == ColumnPolicy.FIRST_PAGE:
+                    # A written cell right of the first page's columns would be lost: this page is another table.
+                    overflow = overflow or bool(cell.content.strip())
                     continue
                 col_start = max_cell_col
             if col_end > max_cell_col:
@@ -120,6 +127,10 @@ def _stack_rows(
                     content=cell.content,
                 )
             )
+
+        if overflow and idx > 0:
+            stop_reason = "column_overflow"
+            break
 
         # Fail-closed for this group: once remapped cells overlap, stop stitching
         # subsequent pages instead of falling back to index projection.

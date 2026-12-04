@@ -282,6 +282,8 @@ def _run_group(
                         gap = outcome.large_y_gap if outcome.large_y_gap is not None else float("nan")
                         threshold = outcome.large_y_gap_threshold if outcome.large_y_gap_threshold is not None else float("nan")
                         chunk_diagnostics.append(f"stitch split before page={stopped_page} due to large_y_gap(gap={gap:.2f}, threshold={threshold:.2f})")
+                    elif outcome.stop_reason == "column_overflow":
+                        chunk_diagnostics.append(f"stitch split before page={stopped_page} due to column_overflow (cells right of the first page's columns)")
                     else:
                         chunk_diagnostics.append(f"stitch split before page={stopped_page} due to remap overlap")
             success = bool(outcome.table_grid.rows and outcome.table_grid.cols and outcome.table_grid.cells)
