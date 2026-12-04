@@ -1,7 +1,11 @@
 """Production CP clause entries on paired, renamed native originals. No model/online accuracy claim."""
 
+import contextlib
+import json
+from types import SimpleNamespace
+
 import pytest
-from audit.checker_lib.uaes.control_plan import Application
+from audit.checker_lib.uaes.control_plan import Application, AuditItem
 from audit.checkers.uaes.U08 import checker as cp
 from audit.contracts import AuditInput, GroupContextInput
 from openpyxl import Workbook
@@ -138,9 +142,18 @@ def test_dimensions_and_identifier_use_full_role_bound_values(tmp_path, spec, co
     assert item.status == expected, item.suggestions
 
 
-@pytest.mark.parametrize(("period", "expected"), [("每年", "PASS"), ("每十年", "NG")])
-def test_annual_modifier_and_method_are_one_row_not_one_string(tmp_path, monkeypatch, period, expected):
-    # Inject the bounded reader's named facts, not its verdict; the real clause validates same-row roles, period and requirement.
+PG_AUDIT = (PART, ("5.产品审核要求",), ("项目", "内容描述"))
+PLAN_TEST = (OP, MEASURE, "产品特性", "规格/描述", "频率", "控制方法")
+
+
+def cells_of(item):
+    return {json.loads(source.locator).get("cell") for source in item.evidence.sources} if item.evidence else set()
+
+
+@pytest.mark.parametrize(("period", "expected", "read"), [("每年", "PASS", False), ("每批", "NG", False), ("1次/12个月", "PASS", True), ("每十年", "NG", True)])
+def test_annual_modifier_and_method_are_one_row_not_one_string(tmp_path, monkeypatch, period, expected, read):
+    # The row's own frequency settles a written yearly or per-batch period; only another wording goes to the bounded
+    # reader, injected here with facts, not a verdict.
     seen = []
 
     def facts(task, rows, instruction, schema):
@@ -150,21 +163,109 @@ def test_annual_modifier_and_method_are_one_row_not_one_string(tmp_path, monkeyp
         out = []
         for fields in rows:
             seen.append(fields)
-
-            def fact(kind, col):
-                return Application(name=fields["PG项目名"], kind=kind, source=col, quote=fields[col])
-
-            result = [fact("test_named", "CP产品特性"), fact("test_instruction", "评价测量技术")]
-            if fields["CP频率"] == "每年":
-                result.append(fact("test_period_annual", "CP频率"))
-            out.append(result)
+            out.append([Application(name=fields["PG项目名"], kind="test_period_annual" if fields["CP频率"] == "1次/12个月" else "mention", source="CP频率", quote=fields["CP频率"])])
         return out
 
     monkeypatch.setattr(cp, "_read_rows", facts)
-    pg = purchase(tmp_path, PART, ("5.产品审核要求",), ("项目", "内容描述"), ("年度材质检测",))
+    pg = purchase(tmp_path, *PG_AUDIT, ("年度材质检测",))
     p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "频率", "控制方法"), ("审核", "光谱仪", "材质检测", period, "按标准分析"))
     item = cp.clause_10(p, batch(E12=pg))
-    assert seen and item.status == expected, item.suggestions
+    assert bool(seen) == read and item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize("yearly_row", [True, False])
+def test_yearly_period_in_the_description_is_not_covered_by_a_per_batch_row(tmp_path, monkeypatch, yearly_row):
+    # PGQP1 writes the period in its description: the row that covers it states the year itself, so a per-batch check
+    # of the same material is neither evidence nor a reason to ask the reader.
+    def no_reader(task, rows, instruction, schema):
+        assert not rows, (task, rows)
+        return []
+
+    monkeypatch.setattr(cp, "_read_rows", no_reader)
+    pg = purchase(tmp_path, *PG_AUDIT, ("材料", "材料三方检验/年"))
+    rows = [("进料检验", "光谱仪", "材料成分", "ALSI12FE", "每个批次", "材料成份检测指导书")]
+    if yearly_row:
+        rows.append(("年度IS样件认可", "第三方实验室", "材料（化学成分、机械性能）", "材料三方检验", "1次/每年", "第三方实验报告"))
+    item = cp.clause_10(plan(tmp_path, PART, PLAN_TEST, *rows), batch(E12=pg))
+    if yearly_row:
+        assert item.status == "PASS" and "第4行" in item.suggestions and "第3行" not in item.suggestions, item.suggestions
+        assert {"B4", "C4", "D4", "E4", "F4"} <= cells_of(item)
+    else:
+        assert item.status == "NG" and "每个批次" in item.suggestions, item.suggestions
+
+
+@pytest.mark.parametrize("covered", [True, False])
+@pytest.mark.parametrize("kind", ["other", "other_annual", "unknown", "type_test"])
+def test_an_open_kind_decides_nothing_once_the_plan_covers_the_item(tmp_path, monkeypatch, kind, covered):
+    # 776 shape: the reader's kind for a yearly full-dimension row varies run to run. Covered, every reading gives the
+    # same verdict; uncovered, an open kind is not proof of absence.
+    sent = []
+
+    def reader(task, rows, instruction, schema):
+        if not rows:
+            return []
+        assert task == "cp_product_audit_item"
+        sent.extend(fields["项目"] for fields in rows)
+        return [[AuditItem(kind=kind, name="Full dimension", quote=fields["内容"], source="内容", translation="全尺寸")] for fields in rows]
+
+    monkeypatch.setattr(cp, "_read_rows", reader)
+    pg = purchase(tmp_path, *PG_AUDIT, ("Full dimension 全尺寸", "全尺寸测量/年"), ("材料", "材料三方检验/年"))
+    named = ("1.Full dimension 全尺寸 2.材料", "1.全尺寸测量/年 2.材料三方检验") if covered else ("材料", "材料三方检验")
+    p = plan(tmp_path, PART, PLAN_TEST, ("年度IS样件认可", "CMM、第三方实验室", *named, "1次/每年", "全尺寸报告、第三方实验报告"))
+    item = cp.clause_10(p, batch(E12=pg))
+    assert sent == ["Full dimension 全尺寸"]
+    expected = "PASS" if covered or kind == "other" else "NG" if kind == "type_test" else "UNABLE"
+    assert item.status == expected, item.suggestions
+    if covered and kind in ("other_annual", "unknown"):
+        assert "类别未明确，控制计划同一行已列出并分析" in item.suggestions
+
+
+def test_product_audit_rows_settled_by_their_own_words_are_not_read(tmp_path, monkeypatch):
+    # Only a negation, a bare heading word over a description, or no decisive word goes to the reader.
+    sent = []
+
+    def reader(task, rows, instruction, schema):
+        if task == "cp_product_audit_item":
+            sent.extend(fields["项目"] for fields in rows)
+            return [[AuditItem(kind="other", name=fields["项目"], quote=fields["内容"], source="内容", translation=None)] for fields in rows]
+        assert not rows, rows
+        return []
+
+    monkeypatch.setattr(cp, "_read_rows", reader)
+    pg = purchase(
+        tmp_path,
+        *PG_AUDIT,
+        ("材料", "材料三方检验/年"),
+        ("清洁度", "每批次检验"),
+        ("盐雾", "型式试验 96h"),
+        ("X-ray", "整体孔隙率不大于10%"),
+        ("材质", "非年度材质检测"),
+        ("型式试验", "盐雾、振动/年"),
+    )
+    p = plan(tmp_path, PART, PLAN_TEST, ("年度试验", "第三方实验室", "材料 盐雾", "材料三方检验 盐雾96h", "1次/年", "试验报告"))
+    item = cp.clause_10(p, batch(E12=pg))
+    assert sent == ["X-ray", "材质", "型式试验"]
+    assert item.status == "PASS" and "「清洁度」" in item.suggestions, item.suggestions
+
+
+@pytest.mark.parametrize(("left", "timeout"), [(None, 90), (60, 55), (20, None)])
+def test_a_reading_is_sized_to_the_clause_time_left(monkeypatch, left, timeout):
+    import documents.ai as ai
+    from audit.checker_lib.uaes.scoped_text import read_facts
+    from audit.engine.rule_engine import Decision, GuardStop
+    from audit.engine.runtime import bind_clause_deadline, bind_runtime
+
+    sent = []
+    monkeypatch.setattr(ai, "run_json", lambda task, **kwargs: sent.append(kwargs["timeout"]) or SimpleNamespace(output={}))
+    with bind_runtime(SimpleNamespace(allow_model_tools=True)), bind_clause_deadline(left) if left else contextlib.nullcontext():
+        if timeout is None:
+            # Not started: the clause fails as a technical error before the request, not at its limit with the outcome unknown.
+            with pytest.raises(GuardStop) as stop:
+                read_facts("t", sources={"a": "b"}, instructions="", schema={})
+            assert stop.value.decision == Decision.ERR and not sent
+        else:
+            read_facts("t", sources={"a": "b"}, instructions="", schema={})
+            assert len(sent) == 1 and timeout - 1 < sent[0] <= timeout
 
 
 def with_inventory(tmp, frequency, *, with_spec=True, dimension="12±0.2"):

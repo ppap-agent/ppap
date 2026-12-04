@@ -210,8 +210,9 @@ class InspectionReports:
                     return ""
         return part
 
-    def readable(self) -> None:
-        if unread := scanned_pages(str(self.doc.path)):
+    def readable(self, *, pictures: bool = False) -> None:
+        """Stop at scanned pages. Tables read from the copy the vision model transcribed; `pictures` (signatures, seals) only from the original."""
+        if unread := scanned_pages(str(self.doc.path) if pictures else self.tables.readable_path(self.doc)):
             raise unable(f"原件第{'、'.join(map(str, unread))}页为扫描页（没有文字层），检查程序不读取扫描件，需人工复核。")
 
     def reports(self, title: str) -> list[Report]:
@@ -267,7 +268,7 @@ class InspectionReports:
             found.extend(reports)
         if missing:
             self.cite_sheet_names()
-        if missing and (ctx.workbook is None or scanned_pages(str(self.doc.path))):
+        if missing and (ctx.workbook is None or scanned_pages(self.tables.readable_path(self.doc))):
             raise unable(f"PDF原件未能读出表格，尚不能确认是否包含{'、'.join(missing)}，需人工复核。")
         return found, missing
 

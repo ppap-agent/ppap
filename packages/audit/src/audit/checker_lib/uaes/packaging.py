@@ -5,10 +5,12 @@ from __future__ import annotations
 import re
 from typing import Literal
 
+from documents.original import Original
+from openpyxl.utils.cell import coordinate_to_tuple
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from audit.checker_lib.uaes.evidence import OriginalReads
-from audit.checker_lib.uaes.resources import PREPARED
+from audit.checker_lib.uaes.materials import revision_head, sign_key
 from audit.checker_lib.uaes.scoped_text import read_facts
 from audit.engine.rule_engine import GuardStop
 from audit.tools.compare import compact
@@ -17,14 +19,70 @@ from audit.tools.read import FormText
 BLOCKS = ("零件基础信息", "供应商基础信息", "包装设计的基本要求", "针对该零件包装的特殊要求", "包装方案信息", "包装材料清单")
 
 
-def supplier_roles(form: FormText, reads: OriginalReads) -> list[str]:
+def revision_records(form: FormText, doc: Original) -> set[int]:
+    """id() of each located text inside a revision record: a head row with a revision and a date column, and the rows
+    directly below it across the head's columns (a Word table to its end). Its 编制/作成/Made by name revisers."""
+    inside: set[int] = set()
+    for (kind, _number), lines in form.rows_by_part().items():
+        if kind not in {"sheet", "table"}:
+            continue
+        rows: dict[int, list[tuple[str, dict]]] = {}
+        for (row, _line), entries in lines.items():
+            rows.setdefault(row, []).extend(entries)
+
+        def column(entry: tuple[str, dict]) -> int:
+            loc = entry[1]
+            return loc["column"] if loc["kind"] == "docx_cell" else coordinate_to_tuple(loc["cell"])[1]
+
+        for head in sorted(rows):
+            if not revision_head(text for text, _loc in rows[head]):
+                continue
+            left, right = min(map(column, rows[head])), max(map(column, rows[head]))
+            row = head
+            while within := [entry for entry in rows.get(row, ()) if left <= column(entry) <= right]:
+                inside.update(id(loc) for _text, loc in within)
+                row += 1
+    if doc.path.suffix.lower() == ".pdf":
+        inside |= _pdf_revision_blocks(form, doc)
+    return inside
+
+
+def _pdf_revision_blocks(form: FormText, doc: Original) -> set[int]:
+    """Text blocks inside a ruled PDF table whose head row names a revision and a date column (cf. order_spec.revision_rows)."""
+    import fitz
+
+    boxes: dict[int, list] = {}
+    with fitz.open(doc.path) as pdf:
+        for page in pdf:
+            for table in page.find_tables().tables:
+                head = (table.extract() or [[]])[0]
+                if revision_head(line for cell in head if cell for line in cell.splitlines()):
+                    boxes.setdefault(page.number + 1, []).append(fitz.Rect(table.bbox))
+    if not boxes:
+        return set()
+    blocks = {page["page"]: page.get("blocks", []) for page in doc.snapshot.get("pages", [])}
+    inside = set()
+    for _value, loc in form.entries:
+        if loc["kind"] != "pdf_block" or loc["page"] not in boxes:
+            continue
+        x0, y0, x1, y1 = blocks[loc["page"]][loc["block"] - 1]["bbox"]
+        if any(box.contains(fitz.Point((x0 + x1) / 2, (y0 + y1) / 2)) for box in boxes[loc["page"]]):
+            inside.add(id(loc))
+    return inside
+
+
+def supplier_roles(form: FormText, reads: OriginalReads, doc: Original) -> list[str]:
     found: set[str] = set()
+    revised = revision_records(form, doc)
     for text, locator in form.entries:
+        if id(locator) in revised:
+            continue
         for line in text.splitlines():
             # A customer approval field can stay blank at supplier submission.
             if re.search(r"客户|顾客|uaes|customer", line, re.I):
                 continue
-            for label in re.split(r"[:：/\s]+", line):
+            # A Chinese label is a word; an English one is a whole phrase between separators ("Made by:").
+            for label in (*re.split(r"[:：/\s]+", line), *re.split(r"[:：/]|\s{2,}", line)):
                 role = signer(label)
                 if role and role not in found:
                     reads.record(locator, line)
@@ -43,10 +101,9 @@ SEAL = (
 
 
 def signer(text: str) -> str | None:
-    """A sign-off label: the name alone, with 人/者 or English, never a sentence that mentions it."""
-    bare = re.sub(r"[\W_a-z0-9]+", "", compact(text))
-    bare = re.sub(r"^(?:供应商|供方)", "", bare)
-    bare = PREPARED.get(bare, bare)
+    """A sign-off label: the name alone, with 人/者 or English, or a whole English phrase ("Made by"); never a sentence
+    that mentions it."""
+    bare = sign_key(text, prefix=r"^(?:供应商|供方)")
     return next((name for name in SIGNERS if bare in {name, name + "人", name + "者"}), None)
 
 

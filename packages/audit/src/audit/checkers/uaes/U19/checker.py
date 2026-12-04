@@ -5,7 +5,7 @@ from contextlib import nullcontext
 from datetime import date
 from functools import partial
 
-from audit.checker_lib.uaes.engineering_approval import ApprovalReport, current_assertions, dated_quotes, deadlines, read_approval
+from audit.checker_lib.uaes.engineering_approval import ApprovalReport, current_assertions, read_approval, read_promises
 from audit.checker_lib.uaes.resources import combine
 from audit.checker_lib.uaes.resources.engineering_approval import COVER, DEVIATIONS, FORMATS, PDF_SPECS, ROLE_NAMES
 from audit.clauses import Verdict, clause, ng, ok, unable
@@ -35,13 +35,16 @@ def clause_1(report: ApprovalReport) -> Verdict:
 
     remarks = report.remark(sheet)
     basis = f"封面备注“{remarks}”"
-    stated, denied, facts = current_assertions(remarks)
+    stated, denied, unclear = current_assertions(remarks)
     approvals = stated & {"full_approval", "conditional_approval"}
     if approvals & denied or approvals and stated & {"refusal", "no_decision"}:
         return ng(f"{basis}本次认可表述相互冲突，认可结论无法辨识，判不通过，请人工复核。", None)
     if not approvals:
         return ng(f"{basis}不能归入完全认可或偏差／条件认可，认可结论无法辨识，判不通过，请人工复核。", None)
-    if approvals == {"full_approval"} and not stated & {"deviation", "out_of_tolerance", "rectification_commitment"}:
+    deviating = {"deviation", "out_of_tolerance", "rectification_commitment"}
+    if approvals == {"full_approval"} and not stated & deviating:
+        if unclear & deviating:
+            return unable(f"{basis}写有完全认可，但其中偏差、超差或整改承诺的表述肯否未能读清，不能确定认可路径，需人工复核。", None)
         route = basis + "按完全认可路径判定；"
         na = "偏差认可汇总清单、整改期限、临时偏差有效期、两处期限一致性四项在完全认可路径下无判定对象，记不适用（仅作提醒）。"
         signed = report.signed_dates(sheet)
@@ -61,22 +64,35 @@ def clause_1(report: ApprovalReport) -> Verdict:
         )
 
     route = basis + "按偏差／条件认可路径判定；"
-    remarks = dated_quotes(facts) if facts else remarks
     ctx = report.tables.scope
     today = date.today()
     failures: list[str] = []
     open_points: list[str] = []
-    promised = deadlines(remarks)
+    # Promised dates are found by pattern (an expected time is not one); the model reads each only as this approval's
+    # commitment, another statement, or unclear. Unclear readings leave the deadline item open, not the clause.
+    readings = read_promises(remarks)
+    current = [promise.day for promise, reading in readings if reading == "current_commitment" and promise.day]
+    unsure = [promise for promise, reading in readings if reading in {"unclear", "unread"}]
+    undated = [promise for promise, reading in readings if reading == "undated"]
     deadline: date | None = None
-    if any(day is None for day in promised):
-        open_points.append(f"封面备注“{remarks}”中的承诺期限未能读为日期，需人工复核")
-    elif promised:
-        deadline = max(day for day in promised if day is not None)
-        if deadline <= today:
-            failures.append(f"封面整改承诺的最晚期限{deadline}不晚于当前日期{today}")
-    elif re.search(r"\d{1,4}\s*[-/.年月]\s*\d{1,2}", remarks):
+    if undated:
+        open_points.append("封面备注中" + "、".join(f"“{promise.text}”" for promise in undated) + "的承诺期限未能读为日期，需人工复核")
+    if unsure:
+        open_points.append("封面备注中" + "、".join(f"“{promise.text}”" for promise in unsure) + "是否本次认可的整改承诺期限未能读清，整改期限需人工复核")
+    if current:
+        latest = max(current)
+        deadline = None if undated or unsure else latest
+        # An unclear date cannot hide that every promised date has already passed; an undated one can.
+        if not undated and max([*current, *(promise.day for promise in unsure if promise.day)]) <= today:
+            others = "及其他待确认的期限均" if unsure else ""
+            failures.append(f"封面整改承诺的最晚期限{latest}{others}不晚于当前日期{today}")
+    elif readings and not undated and not unsure:
+        # Reading every promised date as another statement does not prove the cover lacks a deadline.
+        written = "、".join(f"“{promise.text}”" for promise, _reading in readings)
+        open_points.append(f"封面备注中的{written}读作历史、其他对象、否定或假设的说法，未读出本次整改承诺的最晚期限，需人工复核")
+    elif not readings and re.search(r"\d{1,4}\s*[-/.年月]\s*\d{1,2}", remarks):
         open_points.append(f"封面备注“{remarks}”中写有日期，但未能读出整改承诺的最晚期限（…前完成／截止…；预计整改时间不算），需人工复核")
-    else:
+    elif not readings:
         stated_route = "备注写偏差认可或条件认可，" if "conditional_approval" in approvals else ""
         failures.append(f"{stated_route}封面没有任何整改承诺期限，缺期限即不满足此项，请在封面写明整改承诺的完成期限")
 

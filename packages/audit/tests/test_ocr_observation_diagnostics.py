@@ -206,3 +206,21 @@ def test_shanghai_yada_page5_unknown_cannot_be_replaced_by_page3_absence(monkeyp
         {"psw_stamp_present": False if second_known else None, "psw_stamp_ending_text": "empty" if second_known else "null"},
     ]
     assert details[1]["equal"] == dict.fromkeys(fields, second_known)
+
+
+@pytest.mark.parametrize("answer,code,rule", [({}, "invalid_output", "does not match the request schema"), (AIError("provider_status", 429), "provider_status", None)])
+def test_any_failed_observation_records_its_stage_and_code_without_content(monkeypatch, caplog, answer, code, rule):
+    def read(**kwargs):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", read)
+    with pytest.raises(AIError):
+        observe_ocr_images(frames(), {"private-field-name": "private-description"}, Mock(), context="private-context")
+    detail = diagnostic(caplog, "OCR visual observation failed")
+    assert detail["phase"] == "observation_1_failed" and detail["code"] == code
+    assert ("rule" not in detail) if rule is None else rule in detail["rule"]
+    assert detail.get("http") == (429 if isinstance(answer, Exception) else None)
+    assert detail["inputs"][0].get("corrected") is (None if isinstance(answer, Exception) else True)
+    assert all(private not in caplog.text for private in ("private-key", "private.invalid", "private-image", "private-scope", "private-field-name", "private-description", "private-context"))

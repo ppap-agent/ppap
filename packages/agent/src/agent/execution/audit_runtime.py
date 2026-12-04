@@ -28,7 +28,7 @@ from audit.checker_core import ExecutionSnapshot, FrozenTarget, checker_digest, 
 from audit.clauses import Clause
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput, UnavailableSourceError
 from audit.engine.rule_engine.context import GuardStop
-from audit.engine.runtime import bind_runtime
+from audit.engine.runtime import bind_clause_deadline, bind_runtime
 from audit.standard_library import AuthoredCheckerError
 from documents.original import Original
 
@@ -72,7 +72,9 @@ def _clause_deadline(seconds: float):
     signal.signal(signal.SIGALRM, expired)
     signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
-        yield
+        # The same limit, readable by the clause: a model read sized to what is left, or not started.
+        with bind_clause_deadline(seconds):
+            yield
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
@@ -223,6 +225,8 @@ def run_audit(
                 for index, target in enumerate(snapshot.targets):
                     on_task(index)
                     target_deadline = time.monotonic() + target_seconds if target_seconds is not None else math.inf
+                    # Readable copies of scanned pages are prepared once per round, outside any file's time.
+                    paused = runtime.paused_seconds
                     if target.file_version_id in unavailable_sources:
                         results = [_evidence_references(_error(clause, "ERR", "checker_input_unavailable"), target.file_version_id) for clause in target.binding.entrypoints]
                         validated = validate_results(results, target=target, inputs=snapshot.inputs)
@@ -270,7 +274,7 @@ def run_audit(
                                 cache,
                                 closeables.append,
                             )
-                            remaining = target_deadline - time.monotonic()
+                            remaining = target_deadline + runtime.paused_seconds - paused - time.monotonic()
                             if remaining <= 0:
                                 results.append(_evidence_references(_error(clause, "ERR", "checker_target_timeout_external_usage_unknown"), target.file_version_id))
                                 continue

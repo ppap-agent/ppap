@@ -13,6 +13,17 @@ from audit.engine.rule_engine.contracts import RuleResource, RuleResourceModel, 
 # "作成"/"作成者" in a header or signature area are the preparer, 编制 (product owner, 2026-12-04).
 PREPARED = {"作成": "编制", "作成者": "编制"}
 
+# An English sign-off label, matched as a whole phrase (letters only, case-folded): "Made by" and "Prepared by" are the
+# preparer, 编制 (product owner, 2026-12-04). "Checked by", "Approved by" and "Reviewed by" are not settled.
+SIGN_PHRASES = {"madeby": "编制", "preparedby": "编制"}
+
+# A revision record's head row names a revision column and, in another cell, a date column (cf. order_spec.revision_rows).
+# In it, 作成/Made by/编制 are the reviser of that revision, not a sign-off of the document.
+REVISION_HEAD = r"修订|修改|变更|revision|^rev(?:\.|no\.?|\.no\.?)?$"
+DATE_HEAD = r"日期|date"
+# A document version field (版本/Rev.) is not a revision column.
+VERSION_FIELD = r"版本|version"
+
 # Correctness first: search headers and scan rows over the whole used sheet, never a small
 # window. A sheet formatted to its last row reports a near-infinite used range, so cap at 10,000.
 WHOLE_SHEET_ROWS = 10_000

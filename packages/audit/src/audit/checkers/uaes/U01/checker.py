@@ -264,7 +264,7 @@ def clause_2(inspection: InspectionReports) -> Verdict:
 
 @clause("IR:3", title="有要求的报告供应商负责人签字与印章", formats=FORMATS, read=READ)
 def clause_3(inspection: InspectionReports) -> Verdict:
-    inspection.readable()
+    inspection.readable(pictures=True)
     reports, missing = inspection.by_titles(tuple(REPORTS))
     applicable = [report for report in reports if inspection.requirement_rows(report) or report.title in EXEMPT_REPORTS and inspection.header_mark(report, EXEMPT_MARKS) is not None]
     if not applicable and not missing:

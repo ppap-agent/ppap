@@ -28,6 +28,7 @@ from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.runtime import get_runtime
 from audit.evidence import cell_locator
 from audit.tools.compare import compact
+from audit.tools.scan_transcription import readable_pdf
 
 
 class FormInputError(OSError):
@@ -36,7 +37,11 @@ class FormInputError(OSError):
 
 @contextmanager
 def table_view(doc: Original, layout: PdfSpec) -> Iterator[tuple[Any, AuditEvidence | None, str]]:
-    """Open the native workbook or prepared PDF tables. Release only workbooks owned by this call."""
+    """Open the native workbook or prepared PDF tables. Release only workbooks owned by this call.
+
+    A PDF is read from its readable copy: scanned table pages the vision model transcribed are read like native
+    pages, at the same page numbers (`audit.tools.scan_transcription`).
+    """
     suffix = doc.path.suffix.lower()
     runtime = get_runtime()
     file = FileRef(location=str(doc.path))
@@ -46,8 +51,10 @@ def table_view(doc: Original, layout: PdfSpec) -> Iterator[tuple[Any, AuditEvide
     own_book = suffix == ".pdf" or runtime is None
     try:
         if suffix == ".pdf":
+            readable, manifest = readable_pdf(doc.path)
+            file = FileRef(location=readable)
             artifact = runtime.convert_pdf_to_excel(file, spec=layout, doc_type=None) if runtime else convert_pdf_to_excel_auto(file, spec=layout, doc_type=None)
-            conversion = evidence_from_conversion(artifact, file_version_id=doc.file_version_id)
+            conversion = _page_only(evidence_from_conversion(artifact, file_version_id=doc.file_version_id), set(manifest.pages), doc.file_version_id)
             _, gap = conversion_limitation(artifact, doc.file_version_id)
             if artifact.success and artifact.xlsx_path:
                 book = load_excel_workbook(artifact.xlsx_path)
@@ -60,6 +67,21 @@ def table_view(doc: Original, layout: PdfSpec) -> Iterator[tuple[Any, AuditEvide
     finally:
         if own_book and book is not None:
             book.close()
+
+
+def _page_only(evidence: AuditEvidence, pages: set[int], version: str) -> AuditEvidence:
+    """A transcribed page's tables were drawn by this run: its location is the original page, never a region of the drawing."""
+    if not pages:
+        return evidence
+    sources: list[EvidenceSource] = []
+    for source in evidence.sources:
+        located = re.fullmatch(rf"file:{re.escape(version)};page:(\d+)(?:;.*)?", source.locator)
+        if located and int(located[1]) in pages:
+            source = EvidenceSource(kind="visual", locator=f"file:{version};page:{located[1]}")
+        if source not in sources:
+            sources.append(source)
+    kinds = {source.kind for source in sources}
+    return evidence.model_copy(update={"sources": tuple(sources), "used": "both" if len(kinds) == 2 else next(iter(kinds), "none")})
 
 
 def blank(value: object) -> bool:

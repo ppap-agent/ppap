@@ -12,6 +12,7 @@
 | 读取 | `audit.tools.form_fields` | `selected(observation, "选项", exactly_one=True)` | 保留原件可核实的勾选、是否满足数量要求和原始摘录，也可用 `presence`、`filled` 核对必需栏。 |
 | 读取 | `audit.tools.read` | `worksheets(ctx)` | 按原件顺序读取所有工作表，共用本条款的单元格依据。 |
 | 读取 | `audit.tools.read` | `with table_view(doc, layout) as (book, evidence, gap): ...` | 当前原件可读的工作簿、PDF 转换依据和读取限制。退出时释放本次打开的工作簿。 |
+| 读取 | `audit.tools.scan_transcription` | `path, manifest = readable_pdf(doc.path)` | PDF 的可读副本：扫描的表格页由视觉模型在两种分辨率下各转写一次、逐格比对后写成文字层，两次不一致的格写 `〔看不清〕`。`manifest` 列出转写页、各页看不清的格和失败页。没有扫描页、不是 PDF 或本次不允许调用模型时返回原件本身。`table_view` 已读副本；只认原页图形或签章的读取仍打开原件。 |
 | 读取 | `audit.tools.read` | `labelled_values(sheet, ("截止日期",), rows=rows, columns=cols)` | 给定范围内标签右侧或冒号后的值，并记录读过的单元格。 |
 | 读取 | `audit.tools.read` | `decimal_value("12.5%")` | `Decimal("0.125")`。布尔值、非数和无穷值返回 `None`。 |
 | 读取 | `audit.tools.read` | `blank(0)` | `False`。空值和纯空白文本返回 `True`。 |

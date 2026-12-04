@@ -86,7 +86,14 @@ def revision_rows(page, spans):
 
 
 def pages_text(numbers) -> str:
-    return "第" + "、".join(map(str, sorted(numbers))) + "页"
+    """Every page, consecutive pages as a range: 第1–5、9、17页."""
+    runs: list[list[int]] = []
+    for n in sorted(set(numbers)):
+        if runs and n == runs[-1][-1] + 1:
+            runs[-1].append(n)
+        else:
+            runs.append([n])
+    return "第" + "、".join(f"{run[0]}–{run[-1]}" if len(run) > 2 else "、".join(map(str, run)) for run in runs) + "页"
 
 
 @dataclass(frozen=True)
@@ -163,7 +170,8 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
     looked: set[int] = set()
     seals_clear: set[int] = set()
     slots_complete: set[int] = set()
-    doubts: list[str] = []
+    # Pages with an unconfirmed [responsibility slot, imprint].
+    doubted: tuple[list[int], list[int]] = ([], [])
     failures: list[Exception] = []
     with fitz.open(path) as doc:
         count = len(doc)
@@ -269,16 +277,19 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                 for text, rect in native_roles[n]:
                     if any(t in label_text(text) for t in ("签字", "签名", "签署", "signature")) and not any(kind in SIGNER_LABELS and box.intersects(rect) for kind, _, box in verified):
                         doubt[0] = True
-                doubt[0] |= row.get("slots_complete") is not True
+                # The page's slots are inventoried only by "absent" with no slot listed, or "present" with slots
+                # listed (each confirmed above); "unclear", another answer or a contradiction stays unconfirmed.
+                party = row.get("party_slots")
+                listed = any(isinstance(obj, dict) and obj.get("kind") in SIGNER_LABELS for obj in row["objects"])
+                doubt[0] |= party not in {"present", "absent"} or (party == "absent") == listed
                 doubt[1] |= row.get("seals_complete") is not True
-                for unsure, bucket in zip(doubt, (slots_complete, seals_clear)):
-                    if not unsure:
+                for unsure, bucket, pages in zip(doubt, (slots_complete, seals_clear), doubted, strict=True):
+                    if unsure:
+                        pages.append(n)
+                    else:
                         bucket.add(n)
-                if doubt[0]:
-                    doubts.append(f"第{n}页有未能核实的责任签署栏")
-                if doubt[1]:
-                    doubts.append(f"第{n}页有未能核实的印迹")
-                witness({"kind": "pdf_page", "page": n}, f"本页已看过：责任签署栏{'有未核实处' if doubt[0] else '均已核实'}；印迹{'有未核实处' if doubt[1] else '均已核实'}", visual=True)
+                slots = "有未核实处" if doubt[0] else "未设" if party == "absent" else "均已核实"
+                witness({"kind": "pdf_page", "page": n}, f"本页已看过：供需责任签署栏{slots}；印迹{'有未核实处' if doubt[1] else '均已核实'}", visual=True)
                 if blanks or suspect:
                     break
             if blanks or suspect or failures:
@@ -292,7 +303,8 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
     unread = [n for n in range(1, count + 1) if n not in looked]
     gaps = [
         *([f"{pages_text(unread)}未能看过（扫描、旋转页或读取失败）"] if unread else []),
-        *doubts[:6],
+        *([f"{pages_text(doubted[0])}有未能核实的责任签署栏"] if doubted[0] else []),
+        *([f"{pages_text(doubted[1])}有未能核实的印迹"] if doubted[1] else []),
         *([f"{pages_text(looked - slots_complete)}的责任签署栏未报告看全，不能据此认定签署闭环"] if seals and not missing and looked - slots_complete else []),
     ]
     incomplete_basis = f"原件共{count}页，已看过{len(looked)}页；" + ("已有定位的有效印迹；" if seals else "") + "；".join(gaps or ["证据不全"]) + "，不能据此判定无章、未签或全部签齐" + note + "。"

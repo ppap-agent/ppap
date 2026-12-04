@@ -228,7 +228,7 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
     pending, notes, failures, sources = [], [], [], []
     same_plans, same_drawings, mismatched, possible_draw = 0, 0, [], False
     for plan in plans:
-        if scanned_pages(plan.file_url):
+        if scanned_pages(form.tables.readable_path(plan)):
             pending.append(f"PGQP1“{original_name(plan)}”含扫描页，未证明全表已阅")
         with form.tables.reading(plan, PGQP1_LAYOUTS, ("PGQP1",)):
             sheets = Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE)

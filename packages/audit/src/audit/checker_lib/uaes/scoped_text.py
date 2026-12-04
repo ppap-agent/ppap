@@ -4,7 +4,14 @@ import json
 from typing import Any
 
 from audit.engine.rule_engine import Decision, GuardStop
-from audit.engine.runtime import get_runtime
+from audit.engine.runtime import clause_seconds_left, get_runtime
+
+# One read waits at most this long. Inside a time-limited clause it also leaves the clause time to finish, and a read
+# that would have less than the minimum is not started: a clause making several reads then fails as a technical error
+# before sending the next request, rather than at the clause limit with that request's outcome unknown.
+READ_SECONDS = 90
+AFTER_READ_SECONDS = 5
+MIN_READ_SECONDS = 30
 
 
 def read_facts(task: str, *, sources: dict[str, str], instructions: str, schema: dict[str, Any]) -> dict[str, Any]:
@@ -17,6 +24,10 @@ def read_facts(task: str, *, sources: dict[str, str], instructions: str, schema:
         raise GuardStop(Decision.UNABLE, "原文范围为空或超出本次完整读取范围。")
     if not getattr(get_runtime(), "allow_model_tools", False):
         raise GuardStop(Decision.UNABLE, "本次运行没有可用的文本模型，未核实原文。")
+    left = clause_seconds_left()
+    timeout = READ_SECONDS if left is None else min(READ_SECONDS, left - AFTER_READ_SECONDS)
+    if timeout < MIN_READ_SECONDS:
+        raise GuardStop(Decision.ERR, "本条剩余时间不足以完成一次原文读取，未发起读取。")
     try:
         return run_json(
             task,
@@ -24,7 +35,7 @@ def read_facts(task: str, *, sources: dict[str, str], instructions: str, schema:
             prompt=prompt,
             schema=schema,
             max_tokens=3000,
-            timeout=90,
+            timeout=timeout,
         ).output
     except ModelUnavailable as exc:
         if exc.code in ModelUnavailable.UNGRANTED:

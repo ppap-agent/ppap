@@ -68,8 +68,13 @@ class TableRead:
             row, column = merged.min_row, merged.min_col
         return self._formulas[version][sheet.title].cell(row, column).data_type == "f"
 
-    def unread_pages(self) -> list[int]:
-        return scanned_pages(str(self.doc.path))
+    def unread_pages(self, item: AuditInput | None = None) -> list[int]:
+        """Pages of this file (or `item`) still without a text layer: scanned pages the vision model could not transcribe."""
+        return scanned_pages(self.facts.readable_path(item or self.target))
+
+    def readable_path(self, item: AuditInput | None = None) -> str:
+        """The file a PDF text reader opens for this file (or `item`); scanned pages transcribed into it are noted in the basis."""
+        return self.facts.readable_path(item or self.target)
 
     def need(self, document: str, *, part: str | None = None, found: str | None = None) -> None:
         obligation = SupplyNeed(kind="source_mismatch" if found else "missing", document=document, part_number=part, found_part_number=found)

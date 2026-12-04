@@ -103,6 +103,7 @@ def test_dimension_uses_the_same_ocr_fact_boundary(original, monkeypatch, cls, v
 
 @pytest.mark.parametrize("response", [RuntimeError("private-provider-error"), {"status": "PASS"}])
 def test_visual_failure_is_not_a_business_verdict_and_is_not_retried(original, monkeypatch, response):
+    # A failed request is not retried; an answer outside the schema gets its one output correction.
     calls = []
 
     def read(**request):
@@ -120,5 +121,5 @@ def test_visual_failure_is_not_a_business_verdict_and_is_not_retried(original, m
         finally:
             agent.close()
     assert [item.status for item in results] == ["ERR", "ERR"]
-    assert len(calls) == 1
+    assert len(calls) == (1 if isinstance(response, Exception) else 2)
     assert all("private-provider" not in item.suggestions for item in results)

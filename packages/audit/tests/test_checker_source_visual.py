@@ -11,6 +11,7 @@ from audit.checker_lib.visual_facts import read_original_visual_facts
 from audit.contracts import AuditInput
 from audit.engine.runtime import bind_runtime
 from audit.tools.visual import VisualFactsUnavailable
+from documents.ai import AIError
 from openpyxl import Workbook
 from PIL import Image
 
@@ -299,8 +300,9 @@ def test_empty_or_missing_field_cannot_establish_visual_facts(tmp_path):
             with pytest.raises(VisualFactsUnavailable):
                 read_original_visual_facts(audit, fields, witness, cache={})
         read.assert_not_called()
-        with pytest.raises(ValueError, match="keys do not match"):
+        with pytest.raises(AIError, match="invalid_output"):
             read_original_visual_facts(audit, {"signature": "实际签字"}, witness, cache={})
+        assert read.call_count == 2  # the answer and its one correction
     witness.assert_not_called()
 
 

@@ -4,14 +4,23 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import shutil
+import tempfile
+import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from audit.engine.rule_engine.context import GuardStop
 from audit.engine.rule_engine.contracts import Decision
 from documents.contracts import ConversionArtifact, FileRef
 from documents.conversion import convert_pdf_to_excel_auto
 from documents.excel import load_excel_workbook
+
+if TYPE_CHECKING:
+    from audit.tools.scan_transcription import Manifest
+
+logger = logging.getLogger(__name__)
 
 
 class CheckerRuntime:
@@ -26,6 +35,9 @@ class CheckerRuntime:
         self._cache: dict[Any, Any] = {}
         self._failed: dict[Any, BaseException] = {}
         self._closeables: list[Any] = []
+        self._scratch: Path | None = None
+        # Seconds spent preparing readable copies, which no clause or file time limit counts.
+        self.paused_seconds = 0.0
 
     def _once(self, key: Any, operation: Callable[[], Any]) -> Any:
         if key in self._failed:
@@ -69,6 +81,39 @@ class CheckerRuntime:
         key = ("ocr", current_ocr_observation(), tuple(hashlib.sha256(image).hexdigest() for image in images), prompt, json.dumps(response_schema, sort_keys=True))
         return self._once(key, lambda: request_ocr_visual_facts(images=images, prompt=prompt, response_schema=response_schema))
 
+    def readable_pdf(self, path: str | Path) -> tuple[str, Manifest]:
+        """The copy of a PDF whose scanned table pages the vision model transcribed, once per content in this run.
+
+        No model tools, not a PDF, or no page transcribed: the original itself. The transcription stops the
+        clause's clock; its seconds are added to `paused_seconds` for the file's own limit.
+        """
+        from audit.engine.runtime import paused_clause_clock
+        from audit.tools.scan_transcription import Manifest, transcribe_scanned_pages
+
+        source = Path(path)
+        if not self.allow_model_tools or source.suffix.lower() != ".pdf":
+            return str(source), Manifest()
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+        def prepare() -> tuple[Path | None, Manifest]:
+            if self._scratch is None:
+                self._scratch = Path(tempfile.mkdtemp(prefix="ppap-readable-"))
+            output = self._scratch / f"{digest}.pdf"
+            started = time.monotonic()
+            try:
+                with paused_clause_clock():
+                    manifest = transcribe_scanned_pages(source, output)
+            except Exception as exc:
+                # Without a copy the scanned pages stay unread, as before; the readers report them.
+                logger.warning("readable_pdf_failed %s", type(exc).__name__)
+                return None, Manifest()
+            finally:
+                self.paused_seconds += time.monotonic() - started
+            return (output if manifest.transcribed else None), manifest
+
+        copy, manifest = self._once(("readable_pdf", digest), prepare)
+        return str(copy or source), manifest
+
     def close(self) -> None:
         for item in self._closeables:
             close = getattr(item, "close", None)
@@ -77,3 +122,6 @@ class CheckerRuntime:
         self._closeables.clear()
         self._cache.clear()
         self._failed.clear()
+        if self._scratch is not None:
+            shutil.rmtree(self._scratch, ignore_errors=True)
+            self._scratch = None

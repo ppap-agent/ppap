@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 from audit.checkers.uaes.U04.checker import clause_1
 from openpyxl import Workbook
 
@@ -128,3 +129,31 @@ def test_unlocated_required_role_stays_unknown_when_other_signatures_present(tmp
     item = clause_2(path)
     assert item.status == "UNABLE" and "UAES NE工程师" in item.suggestions
     assert "未签字" not in item.suggestions
+
+
+SIGNED_THREE = [["供应商负责工程师签字", "王工程师"], ["UAES NE工程师签字", "李工程师"], ["UAES SQD/SQE工程师签字", "赵工程师"]]
+
+
+def test_english_preparer_label_sets_the_supplier_preparer_column(tmp_path):
+    from audit.checkers.uaes.U04.checker import clause_2
+
+    path = workbook(tmp_path / "材料及分供方清单.xlsx", "装配件 材料及分供方清单", [*SIGNED_THREE, ["Made by:", None]])
+    item = clause_2(path)
+    assert item.status == "NG" and "附加签署栏编制空白" in item.suggestions
+
+
+@pytest.mark.parametrize("reviser", ["Made by", "作成"])
+def test_revision_record_reviser_is_not_an_extra_sign_off_column(tmp_path, monkeypatch, reviser):
+    from audit.checkers.uaes.U04.checker import clause_2
+
+    rows = [*SIGNED_THREE, [], ["修订", "日期", "修改内容", reviser], ["A", "2026-01-01", "首次发布", None]]
+    path = workbook(tmp_path / "材料及分供方清单.xlsx", "装配件 材料及分供方清单", rows)
+
+    def visual(item, fields, witness, **kwargs):
+        witness({"kind": "xlsx_cell", "sheet": "装配件 材料及分供方清单", "cell": "B1"}, "签署", visual=True)
+        return dict.fromkeys(fields, True)
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
+    item = clause_2(path)
+    assert item.status == "PASS", item.suggestions
+    assert "模板未设附加签署栏" in item.suggestions

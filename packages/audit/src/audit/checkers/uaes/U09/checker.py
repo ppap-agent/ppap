@@ -36,7 +36,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
             )
         )
 
-    roles = supplier_roles(form, reads)
+    roles = supplier_roles(form, reads, doc)
     absent = [role for role in SIGNERS if role not in roles]
     if absent:
         form.cite_scope(reads.record)

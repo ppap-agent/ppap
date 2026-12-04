@@ -694,7 +694,7 @@ class PlanFacts(TableRead):
     def plan_sheets(self, ctx: RuleContext) -> list[Sheet]:
         sheets = Table(ctx).find_sheets("控制计划", on_missing=Decision.IGNORE) if ctx.workbook is not None else []
         if not sheets:
-            if unread := scanned_pages(str(self.doc.path)):
+            if unread := self.unread_pages():
                 raise unable(f"原件第{'、'.join(map(str, unread))}页没有文字层，检查程序未能读取控制计划表格，需人工复核。")
             if self.doc.path.suffix.lower() == ".pdf" and self.scope.workbook is None:
                 raise unable("PDF原件未能转换出控制计划表格，检查程序未能读取，需人工复核。")

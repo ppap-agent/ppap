@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from audit.checker_lib.uaes.engineering_approval import RemarkFact
+from audit.checker_lib.uaes.engineering_approval import RemarkFact, promises
 from audit.checkers.uaes.U19.checker import clause_1
 from audit.contracts import AuditInput, GroupContextInput
 from openpyxl import Workbook
@@ -92,6 +92,7 @@ def test_deadlines_come_from_the_matching_sheet_of_the_reference(tmp_path, monke
         return [RemarkFact(kind="conditional_approval", assertion="affirmed", scope="current_approval", quote=text)]
 
     monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", facts)
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval.promise_reading", lambda remarks, promise: "current_commitment")
     item = clause_1(path, batch)
     assert item.status == expected, item.suggestions
     if expected == "PASS":
@@ -140,3 +141,68 @@ def test_unknown_cover_deadline_cannot_hide_missing_required_deviation_list(tmp_
     assert item.status == "NG", item.suggestions
     assert "未能读为日期" in item.suggestions and "没有零件号“P1”" in item.suggestions
     assert item.supply.document == "偏差认可汇总清单"
+
+
+ONE_SENTENCE = "该零件试装合格，尺寸超差以及外观不合格问题供应商将在PPAP日{deadline}前完成整改并提交相应报告，预计整改时间在9/17，由于时间紧急复测赶不上，现进行偏差认可。"
+
+
+def test_promised_dates_are_found_by_pattern_and_an_expected_time_is_not_one():
+    found = promises("尺寸问题供应商将在2026/9/28前完成整改，预计2026/9/17前完成，截止2026-10-01\n前完成；临时偏差至26.10.15")
+    assert [(p.text, str(p.day)) for p in found] == [("2026/9/28前完成", "2026-09-28"), ("截止2026-10-01", "2026-10-01"), ("临时偏差至26.10.15", "2026-10-15")]
+    assert found[0].clause == "尺寸问题供应商将在2026/9/28前完成整改"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        # Before: an expected time read as a mere mention shared the one sentence with the promise.
+        RemarkFact(kind="rectification_commitment", assertion="mentioned", scope="current_approval", quote="x"),
+        # Before: the commitment marked unclear stopped the whole clause.
+        RemarkFact(kind="rectification_commitment", assertion="unclear", scope="current_approval", quote="x"),
+    ],
+)
+def test_one_sentence_remark_asks_only_about_the_promised_date(tmp_path, monkeypatch, extra):
+    book = Workbook()
+    remark = ONE_SENTENCE.format(deadline="2001/9/28")
+    cover(book, remark)
+    deviation(book, "偏差清单", "P1", "2099-12-31")
+    asked = []
+
+    def facts(text):
+        current = [RemarkFact(kind=kind, assertion="affirmed", scope="current_approval", quote=text) for kind in ("conditional_approval", "out_of_tolerance", "rectification_commitment")]
+        return [*current, extra.model_copy(update={"quote": text})]
+
+    def reading(remarks, promise):
+        asked.append(promise.text)
+        return "current_commitment"
+
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", facts)
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval.promise_reading", reading)
+    item = clause_1(save(book, tmp_path / "工程认可.xlsx"))
+    assert asked == ["2001/9/28前完成"]
+    assert item.status == "NG", item.suggestions
+    assert "封面整改承诺的最晚期限2001-09-28不晚于当前日期" in item.suggestions
+
+
+def test_unclear_promise_leaves_only_the_deadline_open(tmp_path, monkeypatch):
+    book = Workbook()
+    cover(book, ONE_SENTENCE.format(deadline="2099/9/28"))
+    deviation(book, "偏差清单", "P1", "2001-01-01")
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval.promise_reading", lambda remarks, promise: "unclear")
+    item = clause_1(save(book, tmp_path / "工程认可.xlsx"))
+    assert item.status == "NG", item.suggestions
+    assert "2001-01-01" in item.suggestions
+    assert "“2099/9/28前完成”是否本次认可的整改承诺期限未能读清" in item.suggestions
+    assert "不一致" not in item.suggestions
+
+
+def test_a_promise_read_as_another_statement_does_not_prove_a_missing_deadline(tmp_path, monkeypatch):
+    book = Workbook()
+    cover(book, "原定2099/9/28前完成整改，已取消，现进行偏差认可。")
+    deviation(book, "偏差清单", "P1", "2099-12-31")
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval.promise_reading", lambda remarks, promise: "other")
+    item = clause_1(save(book, tmp_path / "工程认可.xlsx"))
+    assert item.status == "UNABLE", item.suggestions
+    assert "读作历史、其他对象、否定或假设的说法" in item.suggestions and "缺期限" not in item.suggestions

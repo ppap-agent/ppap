@@ -12,6 +12,7 @@ from typing import Any, Literal
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
+from documents.files.text_rows import scanned_pages
 from openpyxl.utils.cell import get_column_letter
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -288,6 +289,11 @@ class Chart(TableRead):
                 out[page.number + 1] = (steps, legend)
         return out
 
+    def pictured_pages(self) -> list[int]:
+        """Scanned pages of the original. Marks drawn on them (bold, fill, dashed frames, flow symbols, stamps) are pictures
+        the vision model's transcription does not keep."""
+        return scanned_pages(str(self.doc.path))
+
     def chart(self, ctx: RuleContext):
         """The flow chart read from cells; None for a PDF whose pages carry it only as an image."""
         from audit.checker_lib.uaes.flowchart import FlowChart
@@ -317,7 +323,7 @@ class Chart(TableRead):
         """Inspect each native page, then its bounded candidate when located. Yield facts, never a verdict."""
         import fitz
 
-        unread = set(self.unread_pages())
+        unread = set(self.pictured_pages())
         with fitz.open(str(self.doc.path)) as document:
             for page in document:
                 n, rect = page.number + 1, page.rect
@@ -344,14 +350,21 @@ class Chart(TableRead):
                 yield n, whole, crop, {**locator, "bbox": list(clip)}, None
 
     def page_lines(self):
+        """Text lines of each page; a scanned page's lines come from the vision model's transcription, located by page only."""
         import fitz
 
-        with fitz.open(str(self.doc.path)) as document:
+        version = self.doc.file_version_id
+        with fitz.open(self.readable_path()) as document:
             for page in document:
+                n = page.number + 1
+                transcribed = self.facts.transcribed_page(version, n)
                 for block in page.get_text("dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)["blocks"]:
                     for line in block.get("lines", ()):
                         text = "".join(span["text"] for span in line["spans"])
-                        yield page.number + 1, text, {"kind": "pdf_region", "page": page.number + 1, "bbox": list(line["bbox"]), "coordinate_system": "pdf_points_unrotated"}
+                        if transcribed:
+                            yield n, text, {"kind": "pdf_page", "page": n}
+                        else:
+                            yield n, text, {"kind": "pdf_region", "page": n, "bbox": list(line["bbox"]), "coordinate_system": "pdf_points_unrotated"}
 
     def page_text(self) -> list[tuple[int, str]]:
         import fitz

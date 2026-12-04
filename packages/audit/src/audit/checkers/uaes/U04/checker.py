@@ -19,6 +19,7 @@ from audit.checker_lib.uaes.materials import (
     layout_id,
     placeholder,
     read_material_list,
+    revision_cells,
     signer_label,
 )
 from audit.checker_lib.uaes.resources import combine
@@ -219,11 +220,12 @@ def clause_2(form: MaterialList) -> Verdict:
                     if role.startswith("UAES")
                     else f"“{role}”标签右侧的签字横线上有实际签名（手写签名或电子签名图片）；横线空白、只有打印体姓名为false。"
                 )
-        # Layer two: only the columns the template sets.
+        # Layer two: only the columns the template sets. A revision record's 编制/作成/Made by column names a reviser.
+        revisions = revision_cells(cells)
         for cell in cells:
             text = cell_text(cell)
             name = signer_label(text, SUPPLIER_EXTRA + PURCHASING)
-            if name is None:
+            if name is None or (cell.row_index, cell.col_index) in revisions:
                 continue
             cell.value()
             drawn, _rows = form.sign_line(ctx, sheet, cell, pictures)

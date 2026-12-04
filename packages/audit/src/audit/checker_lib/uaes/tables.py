@@ -1,6 +1,7 @@
 """Read cells in UAES forms within the declared worksheet search bounds."""
 
 import hashlib
+import json
 import unicodedata
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -17,7 +18,7 @@ from documents.table.address import ref
 from audit.checker_lib.uaes.evidence import OriginalReads, Place
 from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
 from audit.clauses import UnreadableOriginal, Verdict
-from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
+from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource
 from audit.engine.rule_engine import Cell, Decision, GuardStop, RuleContext, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
@@ -25,6 +26,7 @@ from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, table_view
+from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE, Manifest, page_span, readable_pdf
 
 
 def sheet_extent(sheet: Sheet) -> tuple[int, int]:
@@ -100,24 +102,63 @@ class TableFacts:
     _layouts: WeakKeyDictionary = field(default_factory=WeakKeyDictionary)
     _geometry: WeakKeyDictionary = field(default_factory=WeakKeyDictionary)
     related_reads: list[SourceCoverage] = field(default_factory=list)
+    # The readable copy of each PDF read here, and the files with machine-transcribed pages this clause read
+    # (version -> name in the basis; "" for this file).
+    _readable: dict[str, tuple[str, Manifest]] = field(default_factory=dict)
+    _transcribed: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         version = self.reads.doc.file_version_id
         if self.scope.workbook is not None and version in self.originals:
             self._layouts[self.scope.workbook] = self.originals[version][1]
+            self._note_read(version, self.originals[version][0].path, "")
 
-    def pdf_cell(self, ws: Any, row: int, column: int) -> tuple[tuple[int, list[float]] | None, float]:
+    def _readable_of(self, version: str, path: Path) -> tuple[str, Manifest]:
+        if version not in self._readable:
+            self._readable[version] = readable_pdf(path) if path.suffix.lower() == ".pdf" else (str(path), Manifest())
+        return self._readable[version]
+
+    def _note_read(self, version: str, path: Path, name: str) -> None:
+        if self._readable_of(version, path)[1].transcribed:
+            self._transcribed.setdefault(version, "" if version == self.reads.doc.file_version_id else name)
+
+    def readable_path(self, item: AuditInput | Original) -> str:
+        """The file a PDF text reader opens for `item`: its readable copy when scanned pages were transcribed."""
+        if isinstance(item, Original):
+            version, path, name = item.file_version_id, item.path, item.path.name
+        else:
+            version, path, name = version_of(item), Path(item.file_url), original_name(item)
+        self._note_read(version, path, name)
+        return self._readable_of(version, path)[0]
+
+    def transcribed_page(self, version: str, page: int) -> bool:
+        return bool(version in self._readable and self._readable[version][1].page(page))
+
+    def _copy_cell(self, ws: Any, row: int, column: int) -> tuple[tuple[int, list[float]] | None, float]:
+        """The cell's page and area in the PDF the workbook was converted from (the readable copy)."""
         version = self.scope.version_for_worksheet(ws)
         original, selected = self.originals[version]
         if original.path.suffix.lower() != ".pdf":
             return None, 0
         workbook = ws.parent
         if workbook not in self._geometry:
-            self._geometry[workbook] = workbook_cell_sources(str(original.path), self._layouts.get(workbook, selected), workbook)
+            self._geometry[workbook] = workbook_cell_sources(self._readable_of(version, original.path)[0], self._layouts.get(workbook, selected), workbook)
         cells, tolerance = self._geometry[workbook]
         merged = self.scope.ops.get_detailed_merge_info(ws, row, column)
         anchor = (merged.min_row, merged.min_col) if merged else (row, column)
         return cells.get((workbook.worksheets.index(ws), *anchor)), tolerance
+
+    def pdf_cell(self, ws: Any, row: int, column: int) -> tuple[tuple[int, list[float]] | None, float]:
+        """The cell's area on the original PDF page; None on a machine-transcribed page, which has no cell positions."""
+        mapped, tolerance = self._copy_cell(ws, row, column)
+        if mapped is not None and self.transcribed_page(self.scope.version_for_worksheet(ws), mapped[0]):
+            return None, tolerance
+        return mapped, tolerance
+
+    def page_of(self, ws: Any, row: int, column: int) -> int | None:
+        """The original page a converted cell is on, transcribed or not."""
+        mapped, _tolerance = self._copy_cell(ws, row, column)
+        return None if mapped is None else mapped[0]
 
     def unread_section(self, item: AuditInput, sheet: Sheet, section: str) -> None:
         """The source was opened but a selected table's operands were not bound."""
@@ -164,6 +205,8 @@ class TableFacts:
                 raise unable(f"关联原件“{original_name(item)}”未能读出表格。")
             self.originals.update(related.originals)
             self._layouts.update(related._layouts)
+            if version in related.originals:
+                self._note_read(version, doc.path, original_name(item))
             with self.scope.reading(related.scope.workbook, version):
                 yield self.scope
 
@@ -178,10 +221,15 @@ class TableFacts:
         doc, _ = self.originals[version]
         locator, value = cited_cell(self.scope, ws, row, column)
         if doc.path.suffix.lower() == ".pdf":
-            mapped, _tolerance = self.pdf_cell(ws, row, column)
+            mapped, _tolerance = self._copy_cell(ws, row, column)
             if mapped is None:
                 raise unable("未能将比对字段定位到 PDF 原页，需复核原件。")
             page, bbox = mapped
+            if self.transcribed_page(version, page):
+                # A scanned page read by the vision model: the page is the location; the excerpt says it was transcribed.
+                source = evidence_source(version, {"kind": "pdf_page", "page": page}, f"{TRANSCRIBED}{'' if value is None else value}", visual=True)
+                self.reads.include((source,))
+                return source
             locator = {"kind": "pdf_region", "page": page, "bbox": bbox, "coordinate_system": "pdf_points_unrotated"}
         source = evidence_source(version, locator, value)
         self.reads.include((source,))
@@ -223,7 +271,34 @@ class TableFacts:
         )
         if decision.status == "PASS" and self.limitation:
             decision = replace(decision, status="UNABLE", reason=self.limitation)
+        decision, evidence = self._transcription_basis(decision, evidence)
         return replace(decision, scope=self.scope, evidence=evidence)
+
+    def _where(self, version: str) -> str:
+        name = self._transcribed.get(version, "")
+        return f"《{name}》" if name else ""
+
+    def _transcription_basis(self, decision: Verdict, evidence: AuditEvidence) -> tuple[Verdict, AuditEvidence]:
+        """A conclusion read from a cell the two transcriptions disagree on is not reached; every transcribed read is flagged."""
+        if not self._transcribed:
+            return decision, evidence
+        if decision.status in {"PASS", "NG"}:
+            cited: dict[str, set[int]] = {}
+            for source in evidence.sources:
+                if UNREADABLE in source.excerpt:
+                    located = json.loads(source.locator) if source.locator.startswith("{") else {}
+                    if located.get("file_version_id") in self._transcribed and type(located.get("page")) is int:
+                        cited.setdefault(located["file_version_id"], set()).add(located["page"])
+            if not cited and UNREADABLE in decision.reason:
+                cited = {version: {page.page for page in self._readable[version][1].transcribed if page.unreadable} for version in self._transcribed}
+                cited = {version: pages for version, pages in cited.items() if pages}
+            if cited or UNREADABLE in decision.reason:
+                where = "；".join(f"{self._where(version)}第{page_span(sorted(pages))}页" for version, pages in cited.items()) or "转写的"
+                decision = replace(decision, status="UNABLE", reason=f"{where}扫描页有看不清的格（机器两次转写不一致），需对照原件。")
+        notes = [f"{self._where(version)}第{page_span(self._readable[version][1].pages)}页是扫描页，内容由机器转写，请对照原件核实。" for version in self._transcribed]
+        note = "（" + "".join(notes) + "）"
+        diagnostics = tuple(evidence.diagnostics) + tuple(EvidenceDiagnostic(code="scanned_page_transcribed", stage="visual", severity="info", message=text, blocks_pass=False) for text in notes)
+        return replace(decision, reason=decision.reason.rstrip() + note), evidence.model_copy(update={"diagnostics": diagnostics})
 
 
 @contextmanager

@@ -12,6 +12,7 @@ from typing import Any
 import fitz
 
 from audit.checker_lib.uaes.evidence import Place
+from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, labelled_number
 from audit.checker_lib.uaes.materials import drawing_pages
 from audit.checker_lib.uaes.resources import capability, combine, pgqp1
 from audit.checker_lib.uaes.resources.capability import _NAME, _TOL, DIRECTORY_SECTION, DRAWING, EXACT_COLUMNS
@@ -26,6 +27,7 @@ from audit.tools.compare import compact
 from audit.tools.quantity_ir import QuantityKey, TextAt, parse_spec
 from audit.tools.records import single
 from audit.tools.row_fields import header_roles, split_unit_header
+from audit.tools.scan_transcription import TRANSCRIBED
 
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 
@@ -78,6 +80,11 @@ _PLANNED = ("规定样本数", "规定样本量", "计划样本数", "计划样�
 _DRAWING = ("图纸", "drawing")
 
 
+def _inside(rect: Any, cell: tuple[float, float, float, float], margin: float = 1.0) -> bool:
+    """Whether a drawn path lies within a cell's interior, clear of the rulings on its borders."""
+    return rect.x0 > cell[0] + margin and rect.x1 < cell[2] - margin and rect.y0 > cell[1] + margin and rect.y1 < cell[3] - margin
+
+
 def _text_count(raw: Any) -> Decimal | None:
     if isinstance(raw, bool) or not re.fullmatch(r"\d+(?:\.0+)?", str(raw).strip()):
         return None
@@ -91,6 +98,47 @@ _PART = ("零件号码", "零件号", "Part No/零件号:", "Part number", "部�
 
 
 _SET = ("报告组号", "报告套号", "总报告编号", "报告套件编号", "report set id", "master report number")
+
+_STUDY_NAMES = ("特性名称", "Description", "尺寸编号")
+
+# A part-number label's value must be a written part number (identity.labelled_number): 776 and A40 study pages print
+# their part name 节气门 under "Part number:", which states no part number; the drawing number never stands in for it.
+_NUMBER_LABELS = frozenset(compact(label) for label in _PART)
+
+# Printed field labels of the report heads (776/A40/V040 study pages, the 目录 head). Reading a labelled value stops at
+# the next of these: an empty field is not filled from its neighbour's label.
+_FIELD_LABELS = frozenset(
+    compact(label)
+    for label in (
+        *_PART,
+        *_SET,
+        *_STUDY_NAMES,
+        *DRAWING_NUMBER_LABELS,
+        "Supplier",
+        "納入者 Supplier",
+        "Plant",
+        "工場名　Plant",
+        "Dept",
+        "部門　Dept",
+        "Date",
+        "日付 Date",
+        "Part description",
+        "部品名称 Part description",
+        "図面番号 Dwg. No.",
+        "Eng. chg. level",
+        "改訂番号 Eng. chg. level",
+        "Tool number",
+        "金型番号 Tool No.",
+        "# Cavities",
+        "キャビティNo. # Cavities",
+        "詳細 Description",
+        "Units",
+        "単位 Units",
+        "文件编号",
+        "零件名称",
+        "生产工艺",
+    )
+)
 
 
 def solid_fill(cell) -> str | None:
@@ -110,11 +158,17 @@ _QUAL = {"定性", "目视", "纯目视", "外观目视", "qualitative", "visual
 
 
 def header(sheet, aliases, required, *, limits=(2000, 256)):
-    """A single unambiguous row of declared field labels; never borrow labels from another row."""
+    """An unambiguous row of declared field labels, else a 2–3 row header band; returns (last header row, role -> column).
+
+    A single row is always preferred. A band is read only when no single row carries every required label, and only when
+    it really is one header: every row of it names a field and a label cell is merged down across two of its rows (574's
+    尺寸编号 spans 序号/名称 rows while 实测能力值 heads its Ppk sub-row). Its last row is the bottom of those label merges.
+    """
     rows, cols = sheet.ws.max_row, sheet.ws.max_column
     if rows > limits[0] or cols > limits[1]:
         raise unable(f"“{sheet.title}”的范围过大，不能确认已读全。")
     cells = {(cell.row, cell.column): cell.value for row in sheet.ws.iter_rows(max_row=rows, max_col=cols) for cell in row if isinstance(cell.value, str)}
+    hits: dict[int, dict[int, tuple[str, ...]]] = {}
     for index, hit_columns in header_roles(cells, aliases, exact=aliases):
         found: dict[str, list[int]] = {}
         for column, roles in hit_columns.items():
@@ -124,7 +178,40 @@ def header(sheet, aliases, required, *, limits=(2000, 256)):
             if any(len(matches) > 1 for matches in found.values()):
                 raise unable(f"“{sheet.title}”第{index}行重复列名，不能唯一定位。")
             return index, {key: col[0] for key, col in found.items()}
+        if hit_columns:
+            hits[index] = hit_columns
+    for first in sorted(hits):
+        for depth in (2, 3):
+            band = range(first, first + depth)
+            if any(row not in hits for row in band):
+                break
+            spread: dict[str, set[int]] = {}
+            last, linked = band[-1], False
+            for row in band:
+                for column, roles in hits[row].items():
+                    for role in roles:
+                        spread.setdefault(role, set()).add(column)
+                    merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, column)
+                    if merged and merged.max_row > row:
+                        linked |= row < band[-1]
+                        last = max(last, merged.max_row)
+            if not linked or not all(key in spread for key in required):
+                continue
+            if any(len(matches) > 1 for matches in spread.values()):
+                raise unable(f"“{sheet.title}”第{band[0]}–{band[-1]}行表头重复列名，不能唯一定位。")
+            return last, {key: next(iter(col)) for key, col in spread.items()}
     return None
+
+
+def header_mentions(sheet: Sheet, last: int, columns: dict[str, int], term: str, *, depth: int = 3) -> bool:
+    """Whether a header cell outside the located columns, in the header rows ending at `last`, still names `term`."""
+    used = set(columns.values())
+    wanted = compact(term)
+    for row in sheet.ws.iter_rows(min_row=max(1, last - depth + 1), max_row=last):
+        for cell in row:
+            if cell.column not in used and isinstance(cell.value, str) and wanted in compact(cell.value):
+                return True
+    return False
 
 
 def declared_header(sheet: Sheet, section: str, *required: str):
@@ -139,7 +226,8 @@ def declared_header(sheet: Sheet, section: str, *required: str):
 def metric(value, *, target=False):
     text = compact(value)
     if target:
-        text = text.removeprefix("≥").removeprefix(">=")
+        # A written target ">1.67" (">" and "＞" alike after width folding) states the value 1.67; the clause compares "不低于".
+        text = re.sub(r"^(?:≥|>=|>)", "", text)
     if re.fullmatch(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?", text):
         return Decimal(text)
     return None
@@ -166,10 +254,93 @@ class ReportTableReads(TableRead):
     def unreadable_pdf(self) -> bool:
         return self.pdf and (self.scope.workbook is None or bool(self.unread_pages()))
 
+    def record_page(self, page: int, excerpt: str) -> None:
+        """A fact read off a PDF page's text; a machine-transcribed page's excerpt says so."""
+        if self.facts.transcribed_page(self.doc.file_version_id, page):
+            self.facts.reads.record({"kind": "pdf_page", "page": page}, f"{TRANSCRIBED}{excerpt}", visual=True)
+        else:
+            self.facts.reads.record({"kind": "pdf_page", "page": page}, excerpt)
+
     def pdf_mentions(self, term: str) -> bool:
         from documents.files.text_rows import pdf_page_text
 
-        return self.pdf and any(compact(term) in compact(page) for page in pdf_page_text(str(self.doc.path)))
+        return self.pdf and any(compact(term) in compact(page) for page in pdf_page_text(self.readable_path()))
+
+    def place(self, sheet: Sheet, row: int, column: int) -> str:
+        """Where a summary row is in the original: its page for a PDF (never the converted sheet's name), else sheet and row."""
+        if not self.pdf:
+            return f"“{sheet.title}”第{row}行"
+        region = self.page_region(sheet, row, column)
+        return f"第{region[0]}页" if region else "PDF汇总表"
+
+    def pdf_column_marks(self, sheet: Sheet, header_row: int, columns: dict[str, int], rows: list[int], aliases: tuple[str, ...]) -> dict[int, bool | None] | None:
+        """Per summary row, whether the column printed under one of `aliases` is written there, read in the PDF text layer.
+
+        For a column the table conversion did not keep (574 folds 日期, the 备注 header and every remark cell into R9:R23).
+        The column spans the vertical rulings around its printed header; each row spans its own name cell. Text inside is
+        written (True); a picture or a drawn mark inside one row is unread (None); otherwise blank (False). A picture that
+        crosses a row's ruling, such as the company seal over the header and two rows, is no row's remark; a speck under
+        1pt both ways carries nothing. None as a whole: no such header is printed above these rows.
+        """
+        if not self.pdf or not rows:
+            return None
+        name = columns["name"]
+        first = self.page_region(sheet, rows[0], name)
+        tops = []
+        for r in range(max(1, header_row - 2), header_row + 1):
+            for column in columns.values():
+                if sheet.ws.cell(r, column).value not in (None, "") and (region := self.page_region(sheet, r, column)) and region[0] == (first[0] if first else None):
+                    tops.append(region[1][1])
+        if first is None or not tops:
+            return dict.fromkeys(rows)
+        page_number, top, bottom = first[0], min(tops), first[1][1]
+        wanted = {compact(alias) for alias in aliases}
+        with fitz.open(str(self.doc.path)) as document:
+            page = document[page_number - 1]
+            words = page.get_text("words")
+            heads = [w for w in words if compact(w[4]) in wanted and top <= (w[1] + w[3]) / 2 <= bottom]
+            if not heads:
+                return None
+            if len(heads) != 1:
+                return dict.fromkeys(rows)
+            x0, y0, x1, y1 = heads[0][:4]
+            middle = (y0 + y1) / 2
+            rulings = []
+            drawings = page.get_drawings()
+            for drawing in drawings:
+                for item in drawing["items"]:
+                    if item[0] == "l" and abs(item[1].x - item[2].x) < 0.5:
+                        rulings.append((item[1].x, min(item[1].y, item[2].y), max(item[1].y, item[2].y)))
+                    elif item[0] == "re" and item[1].width <= 1.5:
+                        rulings.append(((item[1].x0 + item[1].x1) / 2, item[1].y0, item[1].y1))
+            crossing = [x for x, low, high in rulings if low <= middle <= high]
+            left = max((x for x in crossing if x <= x0), default=None)
+            right = min((x for x in crossing if x >= x1), default=None)
+            images = [list(image["bbox"]) for image in page.get_image_info()]
+        self.facts.reads.record({"kind": "pdf_page", "page": page_number}, heads[0][4])
+        if left is None or right is None:
+            return dict.fromkeys(rows)
+        marks: dict[int, bool | None] = {}
+        for r in rows:
+            region = self.page_region(sheet, r, name)
+            if region is None or region[0] != page_number:
+                marks[r] = None
+                continue
+            low, high = region[1][1], region[1][3]
+            cell = (left, low, right, high)
+            written = " ".join(w[4] for w in words if left < (w[0] + w[2]) / 2 < right and low < (w[1] + w[3]) / 2 < high).strip()
+            if written:
+                self.facts.reads.record({"kind": "pdf_page", "page": page_number}, written)
+                marks[r] = True
+                continue
+            inside = [
+                box
+                for box in images
+                if (box[2] - box[0] >= 1 or box[3] - box[1] >= 1) and box[0] < right and box[2] > left and box[1] < high and box[3] > low and box[1] >= low - 1 and box[3] <= high + 1
+            ]
+            drawn = any(_inside(drawing["rect"], cell) for drawing in drawings)
+            marks[r] = None if inside or drawn else False
+        return marks
 
     def unavailable(self, *kinds: str) -> bool:
         return has_unavailable_counterpart(self.batch, kinds, customer="UAES")
@@ -275,7 +446,8 @@ class ReportTableReads(TableRead):
         import fitz
 
         pages = []
-        with fitz.open(str(self.doc.path)) as document:
+        # Scanned pages the vision model transcribed are read from the readable copy, at their own page numbers.
+        with fitz.open(self.readable_path()) as document:
             for page in document:
                 text = page.get_text()
                 if capability.PDF_CPK in text and capability.PDF_PPK in text:
@@ -293,7 +465,7 @@ class ReportTableReads(TableRead):
                 values = re.findall(re.escape(label) + r"\s*(-?\d+(?:\.\d+)?)", text)
                 if len(values) == 1:
                     report.values[name] = Decimal(values[0])
-                    self.facts.reads.record({"kind": "pdf_page", "page": number}, f"{label} {values[0]}")
+                    self.record_page(number, f"{label} {values[0]}")
                     report.gaps.pop(name, None)
                 else:
                     report.gaps[name] = f"第{number}页文字层中“{label}”后有{len(values)}个数值"
@@ -399,8 +571,9 @@ class ReportTableReads(TableRead):
         # original reader only joins pages whose text contains *both* index labels.
         if not all(r.bounded for r in found):
             return found
-        with fitz.open(str(self.doc.path)) as source:
-            pages = [(p.number + 1, p.get_text(), bool(p.get_image_info())) for p in source]
+        with fitz.open(self.readable_path()) as source:
+            # A transcribed page was a picture: what its transcription leaves out is not known to be absent.
+            pages = [(p.number + 1, p.get_text(), bool(p.get_image_info()) or self.facts.transcribed_page(self.doc.file_version_id, p.number + 1)) for p in source]
         grid = [(n, t, images) for n, t, images in pages if re.search(r"\bteam\b", t, re.I) and re.search(r"\bno\.\s*1\b", t, re.I) and re.search(r"\bsample\s*1\b", t, re.I)]
         if len(grid) != len(found):
             return found
@@ -410,13 +583,36 @@ class ReportTableReads(TableRead):
             report.values.pop("Ppk", None)
             if len(values) == 1:
                 report.values["Ppk"] = Decimal(values[0])
-                self.facts.reads.record({"kind": "pdf_page", "page": n}, f"Ppk={values[0]}")
+                self.record_page(n, f"Ppk={values[0]}")
             elif not images and re.search(r"(?im)^\s*cpk\s*=\s*[-+]?\d", t) and not re.search(r"\bppk\b|performance\s+index", t, re.I):
                 report.only_cpk = True
-                self.facts.reads.record({"kind": "pdf_page", "page": n}, next(line.strip() for line in t.splitlines() if re.match(r"^\s*cpk\s*=", line, re.I)))
+                self.record_page(n, next(line.strip() for line in t.splitlines() if re.match(r"^\s*cpk\s*=", line, re.I)))
             else:
                 report.gaps["Ppk"] = f"第{n}页Ppk测得值未能唯一读取"
         return found
+
+    @staticmethod
+    def beside(sheet, label) -> tuple[Any, Any]:
+        """(cell right of the label's merge, the field's value cell or None).
+
+        The value is the first written cell to the right on the same row: V040 leaves column D blank between
+        "部品番号 Part No." (C8) and F01R20V040 (E8:G8). Reading stops at the next printed field label, so a blank
+        field is never filled from its neighbour.
+        """
+        ws = sheet.ws
+        merged = sheet.ctx.ops.get_detailed_merge_info(ws, label.row, label.column)
+        column = (merged.max_col if merged else label.column) + 1
+        adjacent = ws.cell(label.row, column)
+        while column <= ws.max_column:
+            cell = ws.cell(label.row, column)
+            span = sheet.ctx.ops.get_detailed_merge_info(ws, label.row, column)
+            if span and (span.min_row, span.min_col) != (label.row, column):
+                return adjacent, None  # a cell merged down from the row above is not this field's value
+            if cell.value is not None and (not isinstance(cell.value, str) or cell.value.strip()):
+                text = str(cell.value).strip()
+                return adjacent, None if compact(text) in _FIELD_LABELS or text.endswith((":", "：")) else cell
+            column = (span.max_col if span else column) + 1
+        return adjacent, None
 
     def identities(self, sheet, labels, *, full_sheet=False, unresolved: list[str] | None = None):
         wanted = {compact(v) for v in labels}
@@ -424,17 +620,17 @@ class ReportTableReads(TableRead):
         rows = sheet.ws.iter_rows() if full_sheet else sheet.ws.iter_rows(max_row=min(sheet.ws.max_row, 24), max_col=min(sheet.ws.max_column, 80))
         for row in rows:
             for c in row:
-                if compact(c.value) not in wanted:
+                label = compact(c.value)
+                if label not in wanted:
                     continue
-                merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, c.row, c.column)
-                end = merged.max_col if merged else c.column
-                observed = sheet.ws.cell(c.row, end + 1)
-                if unresolved is not None and (observed.data_type == "e" or compact(observed.value) in _EMPTY):
-                    unresolved.append(f"“{sheet.title}”{observed.coordinate}的特性名称未读出")
+                adjacent, observed = self.beside(sheet, c)
+                if unresolved is not None and (observed is None or observed.data_type == "e" or compact(observed.value) in _EMPTY):
+                    where = adjacent if observed is None else observed
+                    unresolved.append(f"“{sheet.title}”{where.coordinate}的特性名称未读出")
+                    self.cite(sheet, where.row, where.column)
+                elif observed is not None and compact(observed.value) not in _EMPTY:
                     self.cite(sheet, observed.row, observed.column)
-                elif observed.value is not None and compact(observed.value) not in _EMPTY:
-                    values.add(str(observed.value).strip())
-                    self.cite(sheet, observed.row, observed.column)
+                    values.update(labelled_number(observed.value) if label in _NUMBER_LABELS else {str(observed.value).strip()})
         return values
 
     def labelled(self, sheet, labels) -> bool:

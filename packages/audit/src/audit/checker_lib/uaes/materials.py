@@ -6,7 +6,7 @@ import hashlib
 import posixpath
 import re
 import zipfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -19,7 +19,7 @@ from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
 
-from audit.checker_lib.uaes.resources import PREPARED, drawing_for_materials
+from audit.checker_lib.uaes.resources import DATE_HEAD, PREPARED, REVISION_HEAD, SIGN_PHRASES, VERSION_FIELD, drawing_for_materials
 from audit.checker_lib.uaes.resources.material_list import PART_NUMBER, SIGNATURES
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import read_visual_fields, transcribe_field
@@ -30,6 +30,7 @@ from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
+from audit.tools.scan_transcription import TRANSCRIBED
 
 
 def placeholder(value: str) -> bool:
@@ -102,14 +103,48 @@ def label_contains(text: str, spellings: tuple[str, ...]) -> bool:
     return any(compact(spelling) in text for spelling in spellings)
 
 
+def sign_key(text: str, prefix: str = "") -> str:
+    """The sign-off name a label writes: its Chinese (less `prefix`), else a whole English phrase ("Made by"), never a
+    word inside a sentence."""
+    text = compact(text)
+    bare = re.sub(r"[\W_a-z0-9]+", "", text)
+    bare = re.sub(prefix, "", bare) if prefix else bare
+    return PREPARED.get(bare, bare) if bare else SIGN_PHRASES.get(re.sub(r"[^a-z]+", "", text), "")
+
+
 def signer_label(text: str, names: tuple[str, ...]) -> str | None:
     """A sign-off label cell: the name alone, optionally with 人/者 and English, never a sentence that mentions it."""
-    bare = re.sub(r"[\W_a-z0-9]+", "", text)
-    bare = PREPARED.get(bare, bare)
+    bare = sign_key(text)
     for name in names:
         if bare in {compact(name), compact(name) + "人", compact(name) + "者"}:
             return name
     return None
+
+
+def revision_head(texts: Iterable[str]) -> bool:
+    """A revision record's head row: a revision column and, in another cell, a date column. Values are not column heads."""
+    labels = [text for text in map(compact, texts) if text and len(text) <= 30 and not re.search(r"\d", text)]
+    dated = any(re.search(DATE_HEAD, text) for text in labels)
+    revised = any(re.search(REVISION_HEAD, text) and not re.search(f"{DATE_HEAD}|{VERSION_FIELD}", text) for text in labels)
+    return dated and revised
+
+
+def revision_cells(cells: Iterable[Any]) -> set[tuple[int, int]]:
+    """(row, column) of each revision record on a sheet: its head row and the rows directly below, across the head's
+    columns, up to the first row with nothing there. Its 编制/作成/Made by columns name revisers, not sign-offs."""
+    rows: dict[int, list[Any]] = {}
+    for cell in cells:
+        rows.setdefault(cell.row_index, []).append(cell)
+    area: set[tuple[int, int]] = set()
+    for head in sorted(rows):
+        if not revision_head(cell_text(cell) for cell in rows[head]):
+            continue
+        left, right = min(cell.col_index for cell in rows[head]), max(cell.col_index for cell in rows[head])
+        row = head
+        while within := [cell for cell in rows.get(row, ()) if left <= cell.col_index <= right]:
+            area.update((cell.row_index, cell.col_index) for cell in within)
+            row += 1
+    return area
 
 
 # Only layout whitespace is discarded in a written identity; no case, punctuation or suffix correction.
@@ -759,7 +794,8 @@ def _pdf_entries(agent, item, read_row: Callable, known=None):
 
     entries = []
     version = str((item.file_metadata or {}).get("file_version_id") or item.audit_id)
-    with fitz.open(str(item.file_url)) as doc:
+    # Scanned pages are read from the readable copy, where the vision model's transcription is the text layer.
+    with fitz.open(agent.tables.readable_path(item)) as doc:
         for page in doc:
             seen = False
             if page.get_text().strip() and not any(abs(fitz.Rect(img["bbox"]) & page.rect) >= 0.8 * abs(page.rect) for img in page.get_image_info()):
@@ -782,7 +818,10 @@ def _pdf_entries(agent, item, read_row: Callable, known=None):
                         for c, (head, val) in enumerate(zip(rows[header], rows[i], strict=True)):
                             bbox = table.rows[i].cells[c]
                             if bbox and val and (_flow_header(head) or _is_column(head, (*_MATERIAL, *_OPERATION, *_SOURCE))):
-                                agent.tables.reads.record({"kind": "pdf_region", "page": page.number + 1, "bbox": list(bbox)}, val, version)
+                                if agent.tables.transcribed_page(version, page.number + 1):
+                                    agent.tables.reads.record({"kind": "pdf_page", "page": page.number + 1}, f"{TRANSCRIBED}{val}", version, visual=True)
+                                else:
+                                    agent.tables.reads.record({"kind": "pdf_region", "page": page.number + 1, "bbox": list(bbox)}, val, version)
             if not seen:
                 raise unable(f"{original_name(item)}第{page.number + 1}页未能把文字定位到原件表行，不能判已核全。")
     return entries
@@ -872,7 +911,7 @@ class MaterialList:
     def lists(self, ctx: RuleContext) -> list[Sheet]:
         sheets = Table(ctx).find_sheets("材料清单", on_missing=Decision.IGNORE)
         if not sheets:
-            if ctx.workbook is None or scanned_pages(str(self.doc.path)):
+            if ctx.workbook is None or scanned_pages(self.tables.readable_path(self.doc)):
                 raise unable("PDF原件未能读出表格，检查程序未能读取材料及分供方清单，需人工复核。")
             raise unable("检查程序未能找到“材料及分供方清单”工作表，需人工复核。")
         return sheets

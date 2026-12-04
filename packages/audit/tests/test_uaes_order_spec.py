@@ -57,7 +57,7 @@ def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path,
                 "pages": [
                     {
                         "page": 1,
-                        "slots_complete": True,
+                        "party_slots": "present",
                         "seals_complete": True,
                         "objects": [
                             {"kind": "supplier_slot", "label": "supplier signature", "state": "signed", "bbox": [0.07, 0.03, 0.30, 0.07]},
@@ -78,6 +78,53 @@ def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path,
     assert result.checks_performed == len(locators)
     if extra_page:
         assert "第2页未能看过" in result.suggestions
+
+
+def _unsigned_order_spec(path, pages):
+    """A native order specification of `pages` pages: an internal revision table on page 1, no supplier or customer slot."""
+    with fitz.open() as doc:
+        for n in range(1, pages + 1):
+            page = doc.new_page()
+            page.insert_text((50, 50), f"Order Specification page {n}")
+            if n == 1:
+                page.insert_text((50, 100), "Revision Date Draftsman Check Review Approval")
+                page.insert_text((50, 300), "EN CONTROL")
+        doc.save(path)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("answers", "status", "phrases"),
+    [
+        # Every page answers that no supplier or customer slot is set there: the missing signatures are proved.
+        ({}, "NG", ["已逐页看过原件全部6页", "未见供方、需方责任签署栏的负责人签字", "未见设栏"]),
+        # Unclear pages stay unconfirmed, and the basis lists every one of them.
+        ({n: "unclear" for n in (1, 2, 3, 5, 6)}, "UNABLE", ["第1–3、5、6页有未能核实的责任签署栏"]),
+        # "absent" while listing a slot, or "present" while listing none, contradicts itself.
+        ({2: "absent-with-slot"}, "UNABLE", ["第2页有未能核实的责任签署栏"]),
+        ({4: "present"}, "UNABLE", ["第4页有未能核实的责任签署栏"]),
+    ],
+)
+def test_unset_responsibility_slots_are_proved_only_by_consistent_absent_answers(tmp_path, monkeypatch, answers, status, phrases):
+    path = _unsigned_order_spec(tmp_path / "订货规范.pdf", 6)
+    pseudo = {"kind": "supplier_slot", "label": "供方负责人签字栏（未设）", "state": "unknown", "bbox": [0, 0, 0, 0]}
+    stamp = {"kind": "controlled_stamp", "label": "EN 受控 / EN CONTROL", "state": "visible", "bbox": [0.07, 0.33, 0.40, 0.38]}
+
+    def page(n):
+        answer = answers.get(n, "absent")
+        objects = [stamp] if n == 1 else []
+        if answer == "absent-with-slot":
+            return {"page": n, "party_slots": "absent", "seals_complete": True, "objects": [*objects, pseudo]}
+        return {"page": n, "party_slots": answer, "seals_complete": True, "objects": objects}
+
+    def transcribe(images, prompt, schema, *, name="transcription"):
+        return {"pages": [page(n) for n in range(1, 7)]} if name == "order_fields" else {"visible": True}
+
+    monkeypatch.setattr("audit.checker_lib.uaes.order_spec.transcribe", transcribe)
+    result = clause_1(path)
+    assert result.status == status, result.suggestions
+    for phrase in phrases:
+        assert phrase in result.suggestions
 
 
 @pytest.mark.parametrize(

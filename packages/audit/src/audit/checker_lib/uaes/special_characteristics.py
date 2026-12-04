@@ -566,7 +566,7 @@ class FeatureList:
     def unreadable(self) -> str | None:
         if self.tables.scope.workbook is None:
             return "PDF原件未能读出表格"
-        if pages := scanned_pages(self.doc.path):
+        if pages := scanned_pages(self.tables.readable_path(self.doc)):
             return f"原件第{'、'.join(map(str, pages))}页没有文字层"
         return None
 

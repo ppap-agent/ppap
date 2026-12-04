@@ -6,7 +6,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from audit.checker_lib.uaes.control_plan import (
     _APPLICATION_PROMPT,
@@ -1005,27 +1005,83 @@ def clause_9(read: PlanFacts) -> Verdict:
     return Verdict("PASS", f"PGQP1全部{len(dimensions)}项尺寸类特性都在控制计划出货检验工序的同一行出现。", None)
 
 
+# CP:10 reads a period, a material object and per-batch control from the original's own words.
+ANNUAL = ("/年", "每年", "年度", "yearly")
+TYPE_TEST = ("型式试验", "typetest")
+MATERIAL = ("材料", "材质", "material")
+TRIAL = ("试验", "test")
+PER_BATCH = re.compile(r"每个?批|perbatch|eachbatch|everybatch")
+# A negation, condition or example around a keyword is not a definition: such a row is read in full.
+QUALIFIED = re.compile(r"不|非|无|免|除|否|若|如|例|参考|暂")
+QUALIFIED_EN = re.compile(r"\b(?:no|not|non|except|exclud\w*|if|e\.g)\b")
+ANALYSIS = ("评价测量技术", "CP频率", "CP控制方法")
+ANALYSIS_LABELS = ("评价测量技术", "频率", "控制方法")
+
+
+def _annual(text: str) -> bool:
+    folded = _fold(text)
+    return any(mark in folded for mark in ANNUAL)
+
+
+def _audit_item(fields: dict[str, str]) -> AuditItem | None:
+    """A product audit row whose own words settle its kind; None leaves it to the bounded reader.
+
+    Only one plainly named item is settled here: a list of items, a negation, a condition or an example is read in full.
+    """
+    name = fields.get("项目", "")
+    if not name.strip() or re.search(r"[、，,；;]", name):
+        return None
+    text = "\n".join(fields.values())
+    folded = _fold(text)
+    if QUALIFIED.search(folded) or QUALIFIED_EN.search(text.casefold()):
+        return None
+    source = "内容" if "内容" in fields else "项目"
+    trial = any(word in folded for word in TRIAL)
+    kind: Literal["type_test", "annual_material", "other"]
+    if any(word in folded for word in TYPE_TEST):
+        # A bare heading word over a description may name the specific tests there; the reader names them.
+        if _fold(name) in TYPE_TEST and "内容" in fields:
+            return None
+        kind = "type_test"
+        source = next(key for key in ("内容", "项目") if key in fields and any(word in _fold(fields[key]) for word in TYPE_TEST))
+    elif _annual(text) and any(word in folded for word in MATERIAL) and not trial:
+        kind = "annual_material"
+    elif PER_BATCH.search(folded) and not trial and not _annual(text):
+        kind = "other"
+    else:
+        return None
+    return AuditItem(kind=kind, name=name, quote=fields[source], source=source, translation=None)
+
+
+class AuditTest(NamedTuple):
+    """A product audit item the control plan must name and analyse in one row."""
+
+    name: str
+    keys: frozenset[str]
+    pg: dict[str, str]
+    note: str
+    # PGQP1 states a yearly period: the row's own frequency must state it too.
+    annual: bool
+    # False when the reader left the kind open; the item is checked all the same, so its kind decides nothing once covered.
+    defined: bool
+
+
 @clause("CP:10", title="按PGQP1产品审核项目逐行核对实际定义的型式试验", formats=FORMATS, read=read_plan)
 def clause_10(read: PlanFacts) -> Verdict:
     scope = read.scope
     plan, why = read.plan_only(scope)
     if plan is None:
         return Verdict("NG", why + "，请补充后复审。", None)
-    required: list[tuple[str, set[str], dict[str, str], str, bool]] = []
+    tests: list[AuditTest] = []
     notes: list[str] = []
     unknown: list[str] = []
     dimension_only: list[str] = []
     audit = read._audit_rows(scope, plan)
-    # A bare exact classification used as the sole item defines itself; any descriptive text
-    # (including restrictions in either column) is read together instead of relying on keywords.
-    readings: list[list[AuditItem] | None] = [None] * len(audit)
-    item_kinds: dict[str, Literal["type_test", "annual_material"]] = {"型式试验": "type_test", "年度材质检测": "annual_material"}
-    pending = []
-    for i, (_, fields) in enumerate(audit):
-        if fields.keys() == {"项目"} and (kind := item_kinds.get(_fold(fields["项目"]))):
-            readings[i] = [AuditItem(kind=kind, name=fields["项目"], quote=fields["项目"], source="项目", translation=None)]
-        else:
-            pending.append(i)
+    readings: list[list[AuditItem] | None] = []
+    for _, fields in audit:
+        item = _audit_item(fields)
+        readings.append(None if item is None else [item])
+    pending = [i for i, facts in enumerate(readings) if facts is None]
     for i, facts in zip(pending, _read_rows("cp_product_audit_item", [audit[i][1] for i in pending], _AUDIT_PROMPT, AuditReading), strict=True):
         readings[i] = facts
     for (where, fields), facts in zip(audit, readings, strict=True):
@@ -1034,61 +1090,83 @@ def clause_10(read: PlanFacts) -> Verdict:
             continue
         for fact in facts:
             note = f"{where}「{fact.name}」：{fact.quote}"
-            if fact.kind in ("type_test", "annual_material"):
-                required.append((fact.name, {n for n in (fact.name, fact.translation) if n is not None}, fields, note, fact.kind == "annual_material"))
-            elif fact.kind in ("other_annual", "unknown"):
-                unknown.append(f"{note}（类别未明确）")
+            if fact.kind in ("type_test", "annual_material", "other_annual", "unknown"):
+                names = {n for n in (fact.name, fact.translation) if n is not None}
+                # The period may be written beside the name; a row read as several items lends its period to none of them.
+                annual = _annual(" ".join((fact.name, fact.quote, *(fields.values() if len(facts) == 1 else ()))))
+                keys = {_fold(n) for n in names} | ({_fold(n).removeprefix("年度") for n in names} if annual else set())
+                tests.append(AuditTest(fact.name, frozenset(keys - {""}), fields, note, annual, fact.kind in ("type_test", "annual_material")))
             else:
                 if fact.kind == "dimension_only_excluded":
                     dimension_only.append(note)
                 notes.append(note)
-    rows = read.plan(scope) if required else []
-    candidates = []
-    covered, undecided = {}, set()
+    rows = read.plan(scope) if tests else []
+    covered: dict[int, str] = {}
+    near: dict[int, str] = {}
+    open_rows: list[tuple[int, PlanRow, dict[str, tuple[str, int, int]]]] = []
     for row in rows:
-        fields = _row_fields(row, CHARACTERISTIC_FIELDS)
-        for i, (name, names, pg, _, annual) in enumerate(required):
-            # A temporal modifier may live in its own frequency column. Do not drop this row
-            # for lack of a concatenated string or use another row's period or method.
-            cores = {_fold(n).removeprefix("年度") for n in names} if annual else set()
-            keys = {_fold(n) for n in names} | cores
-            if any(n and n in _fold(v[0]) for n in keys for v in fields.values()):
-                cells = _row_fields(row, (*CHARACTERISTIC_FIELDS, "评价测量技术", "CP频率", "CP控制方法"))
-                sources = {"PG项目名": name, **{"PG原" + k: v for k, v in pg.items()}, **_text(cells)}
-                candidates.append((i, row, cells, sources))
-    readings = _read_rows("cp_test_application", [source for _, _, _, source in candidates], _APPLICATION_PROMPT, ApplicationReading)
-    for (i, row, fields, _), facts in zip(candidates, readings, strict=True):
-        name, names, _, _, annual = required[i]
-        if facts is None or any(f.source not in fields or f.name != name or f.kind == "unknown" for f in facts):
-            undecided.add(i)
-            continue
-        keys = {_fold(n) for n in names}
-        if annual:
-            # The quoted original must establish the annual modifier, not just mention a material test.
-            if any(f.kind == "test_period_annual" for f in facts):
-                keys |= {_fold(n).removeprefix("年度") for n in names}
-        identified = any_of(f.kind == "test_named" and f.source in CHARACTERISTIC_FIELDS and any(n and n in _fold(f.quote) for n in keys) for f in facts)
-        instructed = any_of(f.kind == "test_instruction" for f in facts)
-        if all_of((identified, instructed)) is True and i not in covered:
-            for f in facts:
-                _, r, c = fields[f.source]
+        characteristics = _row_fields(row, CHARACTERISTIC_FIELDS)
+        analysis = _row_fields(row, ANALYSIS)
+        for i, test in enumerate(tests):
+            # One row names the item and writes an analysis (technique, frequency or control); never another row's period or method.
+            named = {k: v for k, v in characteristics.items() if any(key in _fold(v[0]) for key in test.keys)}
+            if not named or i in covered:
+                continue
+            if not analysis:
+                near.setdefault(i, f"控制计划{row.where}列出了该项，但同一行{'、'.join(ANALYSIS_LABELS)}都为空")
+                continue
+            frequency = analysis["CP频率"][0] if "CP频率" in analysis else ""
+            if test.annual and not _annual(frequency):
+                if not frequency.strip():
+                    near.setdefault(i, f"控制计划{row.where}列出了该项，但同一行频率为空，未写明每年")
+                elif PER_BATCH.search(_fold(frequency)):
+                    near.setdefault(i, f"控制计划{row.where}列出了该项，但同一行频率为“{frequency.strip()}”，未写明每年")
+                else:
+                    open_rows.append((i, row, {**named, "CP频率": analysis["CP频率"]}))
+                continue
+            cells = {**named, **analysis}
+            for _, r, c in cells.values():
                 read.cite(row.sheet, r, c)
-            covered[i] = f"控制计划{row.where}：" + "；".join(dict.fromkeys(f.quote for f in facts))
-    absent: list[str] = []
-    incomplete = len(covered) < len(required) and (
-        not rows or not any(read.plan_column(scope, k) for k in CHARACTERISTIC_FIELDS) or any(read.graphic_in_blank(rows, k) for k in CHARACTERISTIC_FIELDS) or read.facts.limitation
-    )
-    for i, (_, _, _, note, _) in enumerate(required):
+            covered[i] = f"控制计划{row.where}：" + "；".join(dict.fromkeys(v[0].strip() for v in cells.values()))
+    # Only a frequency the rules cannot place is read, and only for an item no row has covered.
+    open_rows = [(i, row, cells) for i, row, cells in open_rows if i not in covered]
+    sources = [{"PG项目名": tests[i].name, **{"PG原" + k: v for k, v in tests[i].pg.items()}, **_text(cells)} for i, _, cells in open_rows]
+    undecided: set[int] = set()
+    for (i, row, cells), facts in zip(open_rows, _read_rows("cp_test_application", sources, _APPLICATION_PROMPT, ApplicationReading), strict=True):
         if i in covered:
-            notes.append(f"{note}；{covered[i]}")
+            continue
+        period = [] if facts is None else [f for f in facts if f.source == "CP频率" and f.name == tests[i].name]
+        if any(f.kind == "test_period_annual" for f in period):
+            for _, r, c in cells.values():
+                read.cite(row.sheet, r, c)
+            covered[i] = f"控制计划{row.where}：" + "；".join(dict.fromkeys(v[0].strip() for v in cells.values()))
+        elif facts is None or any(f.kind == "unknown" for f in period):
+            undecided.add(i)
         else:
-            (unknown if incomplete or i in undecided else absent).append(f"{note}；未在控制计划指定列读到同一行对应的项目及分析")
+            near.setdefault(i, f"控制计划{row.where}列出了该项，但同一行频率未写明每年")
+    absent: list[str] = []
+    incomplete = len(covered) < len(tests) and (
+        not rows
+        or not any(read.plan_column(scope, k) for k in CHARACTERISTIC_FIELDS)
+        or not any(read.plan_column(scope, k) for k in ANALYSIS)
+        or any(read.graphic_in_blank(rows, k) for k in (*CHARACTERISTIC_FIELDS, *ANALYSIS))
+        or read.facts.limitation
+    )
+    for i, test in enumerate(tests):
+        if i in covered:
+            notes.append(f"{test.note}{'' if test.defined else '（类别未明确，控制计划同一行已列出并分析）'}；{covered[i]}")
+            continue
+        found = near.get(i, "未在控制计划指定列读到同一行对应的项目及分析")
+        if not test.defined:
+            unknown.append(f"{test.note}（类别未明确）；{found}")
+        else:
+            (unknown if incomplete or i in undecided else absent).append(f"{test.note}；{found}")
     if gap := read.facts.coverage_gap(plan):
         unknown.append(gap)
     # 修订 6: a PGQP1 that only requires an annual dimension re-check, explicitly not a type test, passes; it is not NA.
-    status: VerdictStatus = "NG" if absent else "UNABLE" if unknown else "PASS" if required or dimension_only else "NA"
+    status: VerdictStatus = "NG" if absent else "UNABLE" if unknown else "PASS" if tests or dimension_only else "NA"
     prefix = "产品审核表未定义本条范围内的型式试验或年度材质检测：" if status == "NA" else ""
-    if status == "PASS" and not required:
+    if status == "PASS" and not tests:
         prefix = "PGQP1只规定年度尺寸复核，且明确不是型式试验或年度材质检测，本条判通过："
     return Verdict(status, prefix + "；".join(absent + unknown + notes) + "。", None)
 

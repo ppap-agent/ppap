@@ -134,3 +134,68 @@ def test_image_only_pdf_does_not_establish_absence(tmp_path):
     assert result.status == "UNABLE"
     assert "尚未核实供应商" in result.suggestions and "原件中没有" not in result.suggestions
     assert any(json.loads(source.locator).get("page") == 1 for source in result.evidence.sources)
+
+
+def _observe_all_signed(monkeypatch):
+    def observe(item, fields, witness, **kwargs):
+        witness({"kind": "pdf_page", "page": 1} if str(item.file_url).endswith(".pdf") else {"kind": "file_version", "part": "签署区"}, "检查供应商签署区", visual=True)
+        return dict.fromkeys(fields, True)
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
+    monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", observe)
+
+
+@pytest.mark.parametrize("label", ["Made by:", "Prepared By"])
+def test_english_preparer_label_is_the_supplier_preparer(form, monkeypatch, label):
+    path = form([*BODY, label, "审核", "批准"])
+    _observe_all_signed(monkeypatch)
+    result = required_content_and_marks(path)
+    assert result.status == "PASS", result.suggestions
+
+
+REVISION_HEAD = ["修订", "日期", "修改内容", "Made by"]
+REVISION_ROW = ["A", "2026-01-01", "首次发布", "张三"]
+
+
+@pytest.mark.parametrize("suffix", ["docx", "xlsx", "pdf"])
+def test_revision_record_reviser_is_not_the_preparer_sign_off(tmp_path, monkeypatch, suffix):
+    path = tmp_path / f"包装方案.{suffix}"
+    if suffix == "docx":
+        doc = Document()
+        for text in BODY:
+            doc.add_paragraph(text)
+        table = doc.add_table(rows=2, cols=4)
+        for row, values in zip(table.rows, (REVISION_HEAD, REVISION_ROW), strict=True):
+            for cell, value in zip(row.cells, values, strict=True):
+                cell.text = value
+        for text in ("审核", "批准"):
+            doc.add_paragraph(text)
+        doc.save(path)
+    elif suffix == "xlsx":
+        book = Workbook()
+        for row, text in enumerate(BODY, 1):
+            book.active.cell(row, 1, text)
+        for row, values in ((len(BODY) + 2, REVISION_HEAD), (len(BODY) + 3, REVISION_ROW)):
+            for column, value in enumerate(values, 1):
+                book.active.cell(row, column, value)
+        book.active.cell(len(BODY) + 5, 1, "审核")
+        book.active.cell(len(BODY) + 6, 1, "批准")
+        book.save(path)
+        book.close()
+    else:
+        with fitz.open() as pdf:
+            page = pdf.new_page()
+            for index, text in enumerate(BODY):
+                page.insert_text((30, 35 + 30 * index), text, fontname="china-s", fontsize=11)
+            for row, values in enumerate((REVISION_HEAD, REVISION_ROW)):
+                for column, value in enumerate(values):
+                    cell = fitz.Rect(30 + 120 * column, 300 + 30 * row, 150 + 120 * column, 330 + 30 * row)
+                    page.draw_rect(cell, color=(0, 0, 0), width=1)
+                    page.insert_text((cell.x0 + 5, cell.y0 + 20), value, fontname="china-s", fontsize=11)
+            for index, text in enumerate(("审核", "批准")):
+                page.insert_text((30, 450 + 30 * index), text, fontname="china-s", fontsize=11)
+            pdf.save(path)
+    _observe_all_signed(monkeypatch)
+    result = required_content_and_marks(path)
+    assert result.status == "NG", result.suggestions
+    assert "原件中没有“编制”签署栏" in result.suggestions

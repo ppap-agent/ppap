@@ -26,7 +26,9 @@ from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Ta
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.quantity_ir import TextAt, parse_spec, parse_split_spec
+from audit.tools.read import evidence_source
 from audit.tools.row_fields import header_rows, split_unit_header
+from audit.tools.scan_transcription import TRANSCRIBED
 
 _MSA, _PGQP1, _CP, _LISTS = "测量系统分析评价", "E12", "控制计划", ("过程特殊特性清单", "T12")
 
@@ -420,7 +422,7 @@ class MsaFacts(TableRead):
     def pdf_mentions(self, *words: str) -> bool:
         if self.doc.path.suffix.lower() != ".pdf":
             return False
-        text = compact("".join(pdf_page_text(str(self.doc.path))))
+        text = compact("".join(pdf_page_text(self.readable_path())))
         return any(compact(word) in text for word in words)
 
     def cite_report(self, report: Report) -> None:
@@ -638,7 +640,7 @@ class MsaFacts(TableRead):
             found, tables = self.plans(ctx, item)
             if tables and main is None:
                 main = item
-            if not tables and scanned_pages(str(item.file_url)):
+            if not tables and self.unread_pages(item):
                 scanned.append(original_name(item))
             for row in found:
                 key = (_c(row.values.get("序号")), _c(row.gauge))
@@ -846,10 +848,11 @@ class MsaFacts(TableRead):
                 cells = [(row.sheet.ws, row.row, row.columns[key]) for key in ("CP规格公差", "评价测量技术", "CP产品特性", "CP过程特性") if key in row.columns and row.cells.get(key)]
                 page = None
                 if str(item.file_url).lower().endswith(".pdf"):
-                    mapped = [self.facts.pdf_cell(ws, r, c)[0] for ws, r, c in cells]
+                    # A machine-transcribed page has no cell positions; its cells are cited by page.
+                    mapped = [self.facts.page_of(ws, r, c) for ws, r, c in cells]
                     if any(place is None for place in mapped):
                         cells = [cell for cell, place in zip(cells, mapped) if place is not None]
-                    page = next((place[0] for place in mapped if place is not None), None)
+                    page = next((place for place in mapped if place is not None), None)
                 # The row as a supplier finds it: the page and the specification (or name) it writes.
                 line = (spec or feature).splitlines()[0].strip() if (spec or feature) else ""
                 place = f"第{page}页" if page else row.where
@@ -1118,8 +1121,10 @@ class MsaFacts(TableRead):
 
         found: list[Report] = []
         records: dict[str, Report] = {}
-        scanned = set(scanned_pages(str(item.file_url)))
-        with fitz.open(str(item.file_url)) as document:
+        # Scanned pages the vision model transcribed are read from the readable copy, at their own page numbers.
+        path = self.readable_path(item)
+        scanned = set(scanned_pages(path))
+        with fitz.open(path) as document:
             pages = [
                 (
                     page.number + 1,
@@ -1151,6 +1156,10 @@ class MsaFacts(TableRead):
 
             def cite_value(report, box, label, raw):
                 version = version_of(item)
+                if self.facts.transcribed_page(version, number):
+                    # A transcribed page has no positions of the original; the excerpt says it was machine-transcribed.
+                    report.pdf_evidence.append(evidence_source(version, {"kind": "pdf_page", "page": number}, f"{TRANSCRIBED}{raw}", visual=True))
+                    return
                 locator = {"kind": "pdf_region", "page": number, "bbox": list(box), "file_version_id": version, "fact": label}
                 report.pdf_evidence.append(EvidenceSource(kind="structure", locator=json.dumps(locator, ensure_ascii=False), excerpt=raw[:500]))
 

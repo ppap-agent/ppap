@@ -18,6 +18,7 @@ from audit.checker_lib.uaes.capability import (
     column_rows,
     counted_fields,
     declared_header,
+    header_mentions,
     metric,
     read_named_parameters,
     read_report_tables,
@@ -27,7 +28,7 @@ from audit.checker_lib.uaes.capability import (
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts
 from audit.checker_lib.uaes.materials import drawing_identity as drawing_identity_of
 from audit.checker_lib.uaes.materials import layout_id
-from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, PLAN_SECTION, SUMMARY_SECTION
+from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, PLAN_SECTION, SUMMARY_FIELDS, SUMMARY_SECTION
 from audit.clauses import Verdict, clause, na, ng, ok
 from audit.clauses import unable as unknown
 from audit.contracts import AuditInput
@@ -196,10 +197,18 @@ def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tup
     return targets, gaps
 
 
+def unwritten_cpk(at: str, name: object, absent: bool) -> str:
+    where = "汇总表没有CPK栏" if absent else "该行CPK结果空白或只写“/”"
+    return (
+        f"能力汇总{at}“{name}”清单未写CPK结果（{where}），同行反应计划和备注也空白。"
+        "请在汇总清单填入该特性的CPK目标值和研究页的实测CPK，低于目标的写明反应计划；确实不填CPK的，在反应计划或备注写明原因。"
+    )
+
+
 @clause("PCE:3", title="能力值汇总清单及低于目标值行的反应计划", formats=FORMATS, read=read_report_tables)
 def row_targets_or_plan(read: ReportTableReads):
     ctx = read.scope
-    checked = low_rows = covered_without_threshold = 0
+    checked = low_rows = unwritten_rows = covered_without_threshold = 0
     opens = []
     saw_summary = False
     if ctx.workbook is None:
@@ -217,32 +226,45 @@ def row_targets_or_plan(read: ReportTableReads):
         saw_summary = True
         start, cols = table
         overrides, target_gaps = target_overrides(read, read.identity(sheet, PART_LABELS))
-        for r in range(start + 1, ws.max_row + 1):
+        rows = [r for r in range(start + 1, ws.max_row + 1) if (n := compact(ws.cell(r, cols["name"]).value)) not in _EMPTY and n not in _NAME]
+        # A reaction-plan or remark column the PDF conversion did not keep is read under its printed header (574's 备注).
+        marks = {key: read.pdf_column_marks(sheet, start, cols, rows, SUMMARY_FIELDS[key]) for key in ("plan", "note") if key not in cols}
+        # A completely read header without a CPK column: the list writes no CPK result on any row (m6 PCE-3 review).
+        cpk_absent = "Cpk" not in cols and not header_mentions(sheet, start, cols, "cpk")
+        for r in rows:
             raw = {key: ws.cell(r, col).value for key, col in cols.items()}
             name = compact(raw.get("name"))
-            if name in _EMPTY or name in _NAME:
-                continue
             checked += 1
+            at = read.place(sheet, r, cols["name"])
             plans = []
             for key in ("plan", "note"):
-                if key not in cols:
-                    continue
-                cell = ws.cell(r, cols[key])
-                read.cite(sheet, r, cell.column)
-                plans.append(None if cell.value is None and read.uncomputed(sheet, r, cell.column) else cell.data_type != "e" and compact(cell.value) not in _EMPTY)
+                if key in cols:
+                    cell = ws.cell(r, cols[key])
+                    read.cite(sheet, r, cell.column)
+                    plans.append(None if cell.value is None and read.uncomputed(sheet, r, cell.column) else cell.data_type != "e" and compact(cell.value) not in _EMPTY)
+                elif (marked := marks.get(key)) is not None:
+                    plans.append(marked[r])
             planned = any_of(plans) if plans else False
+            # No CPK result is not a result at or above its target, whatever the target: the row is not on target.
+            cpk_blank = cpk_absent or ("Cpk" in cols and compact(raw.get("Cpk")) in {"", "/"} and not read.uncomputed(sheet, r, cols["Cpk"]))
+            if cpk_blank and planned is False:
+                read.cite(sheet, r, cols["Cpk"] if "Cpk" in cols else cols["name"])
+                return ng(unwritten_cpk(at, raw["name"], cpk_absent), None)
             if target_gaps:
                 # A valid plan on this row satisfies either side of the threshold
                 # branch. Otherwise an incomplete higher-precedence source can
                 # neither establish default compliance nor disprove it.
                 if planned is not True:
-                    opens.append(f"“{ws.title}”第{r}行客户能力目标未核全：" + "；".join(dict.fromkeys(target_gaps)))
+                    opens.append(f"{at}客户能力目标未核全：" + "；".join(dict.fromkeys(target_gaps)))
                 else:
                     covered_without_threshold += 1
                 continue
             below, unresolved = [], []
             comparisons: list[bool | None] = []
             for key, default in (("Cpk", _CPK), ("Ppk", _PPK)):
+                if key == "Cpk" and cpk_blank:
+                    comparisons.append(False)
+                    continue
                 target_key = "t" + key
                 if (name, target_key) in overrides:
                     target = overrides[(name, target_key)]
@@ -269,21 +291,25 @@ def row_targets_or_plan(read: ReportTableReads):
             if ppk_blank and comparisons[0] is True and planned is False:
                 read.cite(sheet, r, cols["Ppk"])
                 return ng(
-                    f"能力汇总“{ws.title}”第{r}行“{raw['name']}”Cpk达标，但Ppk结果没有填写（空白或只写“/”），同行反应计划和备注也空白。"
+                    f"能力汇总{at}“{raw['name']}”Cpk达标，但Ppk结果没有填写（空白或只写“/”），同行反应计划和备注也空白。"
                     "请在该行填入Ppk目标值和研究页的实测Ppk，低于目标的写明反应计划；确实不填Ppk的，在反应计划或备注写明原因。",
                     None,
                 )
             row_state = any_of((all_of(comparisons), planned))
             if row_state is False:
+                if not below:
+                    return ng(unwritten_cpk(at, raw["name"], cpk_absent), None)
                 k, a, t = below[0]
                 read.cite(sheet, r, cols[k])
-                return ng(f"能力汇总“{ws.title}”第{r}行“{raw['name']}”{k}为{a}，低于目标{t}，同行没有反应计划或备注。", None)
+                return ng(f"能力汇总{at}“{raw['name']}”{k}为{a}，低于目标{t}，同行没有反应计划或备注。", None)
             if below:
                 low_rows += 1
+            elif cpk_blank and row_state:
+                unwritten_rows += 1
             if row_state is None:
                 if not unresolved:
                     unresolved.append("反应计划或备注")
-                opens.append(f"“{ws.title}”第{r}行{'、'.join(unresolved)}目标或结果未能核实")
+                opens.append(f"{at}{'、'.join(unresolved)}目标或结果未能核实")
     if opens:
         return unknown("；".join(opens[:3]) + "，不能按达标处理。", None)
     if not saw_summary:
@@ -294,7 +320,10 @@ def row_targets_or_plan(read: ReportTableReads):
         return unknown("能力汇总没有可确认的特性行。", None)
     if covered_without_threshold:
         return ok(f"能力汇总共核对{checked}行；其中{covered_without_threshold}行客户目标未核全，但已有反应计划或备注。其他行达到目标或已有反应计划。", None)
-    return ok(f"能力汇总共核对{checked}行，" + (f"{low_rows}行低于目标，均有反应计划或备注。" if low_rows else "全部达标，反应计划不适用。"), None)
+    if low_rows or unwritten_rows:
+        counted = "、".join(part for part in (f"{low_rows}行低于目标" if low_rows else "", f"{unwritten_rows}行未写CPK结果" if unwritten_rows else "") if part)
+        return ok(f"能力汇总共核对{checked}行，{counted}，均有反应计划或备注。", None)
+    return ok(f"能力汇总共核对{checked}行，全部达标，反应计划不适用。", None)
 
 
 @clause("PCE:4", title="过程能力报告目录覆盖PGQP1全部特殊特性", formats=FORMATS, read=read_report_tables)
@@ -339,18 +368,21 @@ def directory_and_record_coverage(read: ReportTableReads) -> Verdict:
                 found.append((sheet, report))
         if ambiguous:
             continue
-        if len(found) > 1:
+        # The directory may list one name on several rows, one study page each (776 毛坯: four 2#螺栓孔 rows and
+        # pages). As many pages as rows pair one to one; any other several cannot be told apart.
+        if len(found) > 1 and len(found) != len(local.get(name, ())):
             gaps.append(f"“{name}”对应多张研究页，未能逐一确认。")
             continue
-        if not found or not any(k in found[0][1].values for k in _STATISTICS):
+        if not found or not all(any(k in report.values for k in _STATISTICS) for _, report in found):
             if read.pdf:
                 gaps.append(f"“{name}”的PDF研究页未能确认。")
             else:
                 missing_studies.append(f"{at}“{name}”在本册没有对应的可读Cpk/Ppk研究页")
         else:
-            for key in _STATISTICS:
-                if ref := found[0][1].cells.get(key):
-                    read.cite(*ref)
+            for _, report in found:
+                for key in _STATISTICS:
+                    if ref := report.cells.get(key):
+                        read.cite(*ref)
     findings = [directory]
     if missing_studies:
         findings.append(ng("报告未齐套：" + "；".join(missing_studies), None))

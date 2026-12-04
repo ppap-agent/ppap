@@ -271,6 +271,47 @@ def test_clause_deadline_cannot_be_swallowed_by_the_program():
     assert result["findings"][0]["suggestions"] == "checker_clause_timeout_external_usage_unknown"
 
 
+def test_clause_reads_its_own_time_limit():
+    # A model read inside the clause sizes itself to this; outside a clause there is no limit to read.
+    program = PROGRAM.replace(b"import os\n", b"import os\nfrom audit.engine.runtime import clause_seconds_left\n").replace(
+        b"str(os.getpid()) + ':' + str(context.cache['count'])", b"str(clause_seconds_left())"
+    )
+    from audit.engine.runtime import clause_seconds_left
+
+    result = run_audit(*request(program, targets=1), clause_timeout=50)
+    assert all(45 < float(row["suggestions"]) <= 50 for row in result["findings"])
+    assert clause_seconds_left() is None
+
+
+def test_transcribing_scanned_pages_is_charged_to_neither_the_clause_nor_the_file(monkeypatch):
+    # The readable copy is the round's shared preparation: once per content, with the clause and file clocks stopped.
+    import time
+
+    from audit.tools import scan_transcription
+
+    inside = []
+
+    def transcribe(source, output, **_):
+        from audit.engine.runtime import clause_seconds_left
+
+        inside.append(clause_seconds_left())
+        time.sleep(0.3)
+        return scan_transcription.Manifest((scan_transcription.TranscribedPage(1, 0, (), (150, 200), ()),))
+
+    monkeypatch.setattr(scan_transcription, "transcribe_scanned_pages", transcribe)
+    program = (
+        PROGRAM.replace(b"import os\n", b"import os, tempfile\nfrom audit.engine.runtime import clause_seconds_left\nfrom audit.tools.scan_transcription import readable_pdf\n")
+        .replace(
+            b"context.cache['count'] =",
+            b"path = os.path.join(tempfile.mkdtemp(), 'scan.pdf'); open(path, 'wb').write(b'%PDF scan')\n    pages = readable_pdf(path)[1].pages\n    context.cache['count'] =",
+        )
+        .replace(b"str(os.getpid()) + ':' + str(context.cache['count'])", b"str(pages) + ':' + str(clause_seconds_left() > 0.1)")
+    )
+    result = run_audit(*request(program, targets=1), clause_timeout=0.2, target_seconds=0.25)
+    assert [(row["status"], row["suggestions"]) for row in result["findings"]] == [("PASS", "(1,):True"), ("PASS", "(1,):True")]
+    assert inside == [None]
+
+
 @pytest.mark.parametrize("seconds", [float("nan"), float("inf"), 0, -1])
 def test_invalid_deadline_fails_before_guest(seconds):
     with pytest.raises(ValueError, match="invalid_clause_timeout"):

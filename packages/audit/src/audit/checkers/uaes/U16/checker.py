@@ -40,8 +40,8 @@ from audit.tools.visual import is_present
 @clause("PFD:1", title="关键工序标记、特性符号与图例", formats=FORMATS, read=TABLES)
 def require_marks_and_legend(read: Chart) -> Verdict:
     ctx = read.scope
-    if read.unread_pages():
-        raise incomplete("流程图含扫描页，全图关键标识未能核实，未对扫描页作图像识读。")
+    if read.pictured_pages():
+        raise incomplete("流程图含扫描页，关键工序标记、特性符号和图例要看原页图形，全图关键标识未能核实，未对扫描页作图像识读。")
     chart = read.chart(ctx)
     marked = None if chart is None else chart.key_operation()
     if marked is False:
@@ -106,8 +106,8 @@ def require_marks_and_legend(read: Chart) -> Verdict:
 @clause("PFD:2", title="图形符号规范性", formats=FORMATS, read=TABLES)
 def compare_symbols(read: Chart) -> Verdict:
     ctx = read.scope
-    if read.unread_pages():
-        raise incomplete("流程图有扫描页，不能从其余页面认定全图符号及检验活动，未对扫描页作图像识读。")
+    if read.pictured_pages():
+        raise incomplete("流程图有扫描页，图形符号要看原页图形，不能从其余页面认定全图符号及检验活动，未对扫描页作图像识读。")
     from audit.checker_lib.uaes.flowchart import FlowChart
 
     sheets = Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE) if ctx.workbook is not None else []

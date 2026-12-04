@@ -103,6 +103,20 @@ def test_readable_grid_and_unknown_signature_are_separate(original, signed):
     assert result.status == "UNABLE" and "尚未核实手写签字" in result.suggestions
 
 
+def test_an_invalid_model_answer_is_a_technical_error_not_an_unread_original(original, monkeypatch):
+    from documents.ai import AIError
+
+    def read(item, fields, witness, **kwargs):
+        raise AIError("invalid_output")
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", read)
+    result = clause_1(original(form([["PN123"]])))
+    assert result.status == "ERR"
+    assert "五个区域均有实质内容" in result.suggestions and "原件模型请求失败" in result.suggestions
+    # The code goes to the diagnostics log, never into the reason a reader sees.
+    assert "invalid_output" not in result.suggestions and "原件读取失败" not in result.suggestions
+
+
 @pytest.mark.parametrize("split", [False, True], ids=["one-page", "repeated-title-on-two-pages"])
 def test_pdf_table_cells_remain_locatable_on_the_original_pages(tmp_path, monkeypatch, split):
     import fitz

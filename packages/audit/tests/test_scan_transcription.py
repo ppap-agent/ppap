@@ -1,0 +1,183 @@
+"""Scanned table pages read by the vision model into a readable copy; model answers are injected, never called."""
+
+import copy
+from pathlib import Path
+from types import SimpleNamespace
+
+import fitz
+import pytest
+from audit.checker_lib.uaes.resources import PER_PAGE, combine
+from audit.checker_lib.uaes.tables import open_tables
+from audit.clauses import ok
+from audit.engine.rule_engine import Sheet
+from audit.engine.runtime import bind_runtime
+from audit.tools import scan_transcription as st
+from documents.conversion import convert_pdf_to_excel_auto
+from documents.files.text_rows import scanned_pages
+from documents.original import Original
+
+READING = {
+    "title": "量具清单",
+    "header": [{"label": "编制", "value": "张三"}],
+    "tables": [{"title": None, "columns": ["编号", "名称", "使用地点"], "rows": [["G-01", "塞规 Pin Gauge", "车间A"], ["G-02", "卡尺", "车间B"]]}],
+}
+
+
+def scanned_pdf(path: Path, *, width: float = 595, height: float = 842) -> Path:
+    """One page that is only a picture of a page: no text layer."""
+    with fitz.open() as native, fitz.open() as scan:
+        page = native.new_page(width=width, height=height)
+        page.insert_text((72, 100), "Gauge list", fontsize=20)
+        page.draw_rect(fitz.Rect(72, 120, 300, 200), color=(0, 0, 0))
+        picture = page.get_pixmap(dpi=72).tobytes("png")
+        target = scan.new_page(width=width, height=height)
+        target.insert_image(target.rect, stream=picture)
+        scan.save(path)
+    return path
+
+
+def reader(source: Path, *, upright: int = 0, readings=None, calls=None):
+    """Answers as the model would: the view rendered at `upright` is the upright one; each resolution has its reading."""
+    with fitz.open(source) as document:
+        views = {st._render(document, 0, st.ORIENTATION_DPI, upright): True}
+        sizes = {fitz.Pixmap(st._render(document, 0, dpi, upright)).width: dpi for dpi in st.READING_DPIS}
+
+    def read(images, prompt, schema, name):
+        if name == "page_orientation":
+            return {"title": "量具清单", "upright": next(index for index, image in enumerate(images, 1) if image in views)}
+        dpi = sizes[fitz.Pixmap(images[0]).width]
+        if calls is not None:
+            calls.append(dpi)
+        answer = (readings or {}).get(dpi, READING)
+        if isinstance(answer, BaseException):
+            raise answer
+        return copy.deepcopy(answer)
+
+    return read
+
+
+def changed(**cells):
+    """READING with cells replaced, keyed like r2c3 (data row 2, column 3)."""
+    answer = copy.deepcopy(READING)
+    for key, value in cells.items():
+        row, column = (int(part) for part in key[1:].split("c"))
+        answer["tables"][0]["rows"][row - 1][column - 1] = value
+    return answer
+
+
+def test_same_text_ignores_width_spacing_case_and_the_joint_between_two_languages():
+    assert st.same_text("塞规 Pin Gauge", "塞规/Pin Gauge")
+    assert st.same_text("ＧＲＲ ％", "grr%")
+    assert st.same_text("φ10 (H7)", "φ10H7")
+    assert st.same_text("Xi’an", "Xi'an")
+    assert not st.same_text("车间A", "车间B")
+    assert not st.same_text("0.01", "0.1")
+    assert not st.same_text(None, "")
+
+
+def test_cells_the_two_readings_disagree_on_are_written_unreadable(tmp_path):
+    source = scanned_pdf(tmp_path / "scan.pdf")
+    output = tmp_path / "copy.pdf"
+    readings = {150: READING, 200: changed(r1c2="塞规/Pin Gauge", r2c3="车间C")}
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings=readings))
+
+    (page,) = manifest.transcribed
+    assert (page.page, page.rotation, page.dpis, page.unreadable) == (1, 0, (150, 200), ("表1第2行“使用地点”",))
+    assert manifest.failed == ()
+    assert scanned_pages(str(source)) == [1]
+    assert scanned_pages(str(output)) == []
+    with fitz.open(output) as document:
+        text = "".join(document[0].get_text().split())
+    # The first reading's wording is kept where the two agree.
+    assert "塞规PinGauge" in text and "车间A" in text and st.UNREADABLE in text and "编制：张三" in text
+    assert "车间B" not in text and "车间C" not in text
+
+
+def test_a_third_reading_settles_a_table_shape_the_first_two_disagree_on(tmp_path):
+    source = scanned_pdf(tmp_path / "scan.pdf")
+    short = copy.deepcopy(READING)
+    short["tables"][0]["rows"].pop()
+    calls: list[int] = []
+    manifest = st.transcribe_scanned_pages(source, tmp_path / "copy.pdf", read=reader(source, readings={200: short}, calls=calls))
+    assert sorted(calls) == [150, 200, 250]
+    assert manifest.transcribed[0].dpis == (150, 250)
+    assert manifest.transcribed[0].unreadable == ()
+
+
+def test_a_page_whose_table_shape_no_two_readings_share_stays_scanned(tmp_path):
+    source = scanned_pdf(tmp_path / "scan.pdf")
+    short, wide = copy.deepcopy(READING), copy.deepcopy(READING)
+    short["tables"][0]["rows"].pop()
+    wide["tables"][0]["columns"].append("备注")
+    output = tmp_path / "copy.pdf"
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, readings={200: short, 250: wide}))
+    assert manifest.transcribed == ()
+    assert manifest.failed == (st.FailedPage(1, "table_shape_mismatch"),)
+    assert not output.exists()
+
+
+def test_a_failed_reading_keeps_the_scan_with_a_code_not_model_text(tmp_path):
+    source = scanned_pdf(tmp_path / "scan.pdf")
+    failure = RuntimeError("provider said something")
+    manifest = st.transcribe_scanned_pages(source, tmp_path / "copy.pdf", read=reader(source, readings={150: failure, 200: failure, 250: failure}))
+    assert manifest.failed == (st.FailedPage(1, "model_failed:RuntimeError"),)
+
+
+def test_a_sideways_scan_is_turned_upright_before_it_is_read(tmp_path):
+    source = scanned_pdf(tmp_path / "scan.pdf")
+    output = tmp_path / "copy.pdf"
+    manifest = st.transcribe_scanned_pages(source, output, read=reader(source, upright=90))
+    assert manifest.transcribed[0].rotation == 90
+    with fitz.open(output) as document:
+        # Read upright, the portrait scan is a landscape page.
+        assert document[0].rect.width > document[0].rect.height
+
+
+def test_without_a_transcribing_runtime_the_original_is_read():
+    with bind_runtime(SimpleNamespace()):
+        assert st.readable_pdf("a.pdf") == ("a.pdf", st.Manifest())
+    assert st.readable_pdf("a.pdf") == ("a.pdf", st.Manifest())
+
+
+@pytest.fixture
+def transcribed_tables(tmp_path):
+    source = scanned_pdf(tmp_path / "scan.pdf")
+    readings = {150: READING, 200: changed(r2c3="车间C")}
+
+    def readable(path):
+        output = tmp_path / "copy.pdf"
+        manifest = st.transcribe_scanned_pages(Path(path), output, read=reader(source, readings=readings))
+        return str(output), manifest
+
+    runtime = SimpleNamespace(readable_pdf=readable, convert_pdf_to_excel=lambda file, spec, doc_type: convert_pdf_to_excel_auto(file, spec=spec, doc_type=doc_type))
+
+    with bind_runtime(runtime):
+        yield lambda: open_tables(Original("v1", source), combine(), (PER_PAGE,))
+
+
+def cell(facts, text):
+    ws = facts.scope.workbook.worksheets[0]
+    found = next((c.row, c.column) for row in ws.iter_rows() for c in row if c.value == text)
+    return Sheet(facts.scope, ws), *found
+
+
+def test_a_transcribed_cell_is_cited_by_its_page_and_the_conclusion_says_so(transcribed_tables):
+    with transcribed_tables() as facts:
+        source = facts.cite(*cell(facts, "G-01"))
+        verdict = facts.finish(ok("编号已填写。", None))
+    assert source.kind == "visual"
+    assert source.locator == '{"kind":"pdf_page","page":1,"file_version_id":"v1"}'
+    assert source.excerpt == f"{st.TRANSCRIBED}G-01"
+    assert verdict.status == "PASS"
+    assert verdict.reason == "编号已填写。（第1页是扫描页，内容由机器转写，请对照原件核实。）"
+    assert [item.code for item in verdict.evidence.diagnostics] == ["scanned_page_transcribed"]
+    # The conversion's own location of that page is the page, never a region of the drawn copy.
+    assert all("region" not in item.locator for item in verdict.evidence.sources)
+
+
+def test_a_conclusion_read_from_an_unreadable_cell_is_not_reached(transcribed_tables):
+    with transcribed_tables() as facts:
+        facts.cite(*cell(facts, st.UNREADABLE))
+        verdict = facts.finish(ok("使用地点已填写。", None))
+    assert verdict.status == "UNABLE"
+    assert verdict.reason == "第1页扫描页有看不清的格（机器两次转写不一致），需对照原件。（第1页是扫描页，内容由机器转写，请对照原件核实。）"

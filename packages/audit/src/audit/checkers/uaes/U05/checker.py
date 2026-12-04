@@ -133,7 +133,7 @@ def clause_1(read: MsaFacts) -> Verdict:
     ctx = read.scope
     rows, tables = read.plans(ctx, read.target)
     if not tables:
-        if pages := scanned_pages(str(read.target.file_url)):
+        if pages := read.unread_pages():
             return unable(f"原件第{'、'.join(map(str, pages))}页没有文字层（扫描件），尚不能确认本文件是否含测量系统分析计划表，需人工复核。", None)
         return na("不适用：本文件不含测量系统分析计划表（没有同时含量具名称类与测量项目/测量参数/测量特性类列头的清单表），本条判定对象不在本文件。", None)
     problems, notes, opens = [], [], []
@@ -254,7 +254,7 @@ def clause_2(read: MsaFacts) -> Verdict:
             failures.append("文件内及同批次文件中没有测量系统分析计划表")
     if suite_level:
         if not any(report.kind in ("GRR", "Kappa") for report in reports):
-            if any(scanned_pages(str(item.file_url)) for item in read.suite()):
+            if any(read.unread_pages(item) for item in read.suite()):
                 opens.append("套件包含扫描页，不能仅根据文本提取断定缺少GR&R或Kappa报告")
             else:
                 failures.append("文件内及同批次文件中没有重复性及再现性（GR&R）报告或Kappa报告")
@@ -432,7 +432,7 @@ def clause_3(read: MsaFacts) -> Verdict:
     uncertain = [r for r in kappas if not r.subject_codes or len(r.subject_codes) > 1 and part in r.subject_codes]
     missing = []
     study_gaps = [f"PGQP1的计数型量具范围尚未核实：{plan_gap.rstrip('。')}"] if plan_gap else []
-    report_gap = any(scanned_pages(str(item.file_url)) for item in read.suite())
+    report_gap = any(read.unread_pages(item) for item in read.suite())
     for row, name, special, gauge in counting:
         terms = {_c(name), _c(special)} - _PLACEHOLDERS - {"sc", "cc", "kc", ""}
         covered = [report for report in same if terms & {_c(v) for v in report.studied}]
@@ -564,7 +564,7 @@ def clause_5(read: MsaFacts) -> Verdict:
     if not groups and read.pdf_mentions("Cgk"):
         return unable("PDF原件文字层提到Cgk，检查程序尚不能从PDF读出Cg/Cgk评定区，需人工复核。", None)
     if not header:
-        if pages := scanned_pages(str(read.target.file_url)):
+        if pages := read.unread_pages():
             return unable(f"原件第{'、'.join(map(str, pages))}页没有文字层，尚不能确认是否含Cg/Cgk评定区，需人工复核。", None)
         return na("不适用：本文件不是含Cg/Cgk评定区的测量能力报告（文件名与表头均无Cgk、能力指数、Capability Index）。", None)
     if not groups:
@@ -715,7 +715,7 @@ def clause_6(read: MsaFacts) -> Verdict:
             source += f"（清单没有测量设备栏，各特性所用量具取自同批《{original_name(plan)}》）"
 
     everything = read.all_reports(ctx)
-    scanned = any(scanned_pages(str(i.file_url)) for i in read.suite())
+    scanned = any(read.unread_pages(i) for i in read.suite())
     defects = []
     # (open finding, the file it belongs to; None when it concerns the whole suite)
     unresolved: list[tuple[str, Any]] = [(f"PGQP1的特殊特性范围尚未核实：{plan_gap.rstrip('。')}", None)] if plan_gap else []

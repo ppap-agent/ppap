@@ -7,6 +7,7 @@ import pytest
 from audit.contracts import AuditInput
 from audit.engine.checkers.ocr_visual_facts import OcrImage, observe_ocr_images
 from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, evaluate_psw_observation
+from documents.ai import AIError
 from documents.ocr.observation import current_ocr_observation
 
 COMPANY = "psw_stamp_ends_with_company"
@@ -104,12 +105,12 @@ def test_presence_conflict_or_unknown_cannot_establish_the_company_target(monkey
 
 @pytest.mark.parametrize("reason", [None, "", " ", 3, "字" * 161])
 def test_company_reason_is_required_nonempty_bounded_text(monkeypatch, reason):
-    with pytest.raises(ValueError):
+    with pytest.raises(AIError, match="invalid_output"):
         read_pair(monkeypatch, (True, False, reason), (True, False, reason), located=True)
 
 
 def test_company_known_fact_requires_original_sources(monkeypatch):
-    with pytest.raises(ValueError):
+    with pytest.raises(AIError, match="invalid_output"):
         read_pair(monkeypatch, (True, False, "用途文字不以公司结束"), (True, False, "末尾非公司"), source=False)
 
 
@@ -123,7 +124,7 @@ def test_located_company_response_has_one_canonical_value_reason_shape(monkeypat
         else:
             raw[COMPANY] = False
 
-    with pytest.raises(ValueError):
+    with pytest.raises(AIError, match="invalid_output"):
         read_pair(monkeypatch, (True, False, "末尾可辨"), (True, False, "末尾可辨"), located=True, mutate=mutate)
 
 

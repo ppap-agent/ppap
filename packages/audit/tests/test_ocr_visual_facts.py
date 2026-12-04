@@ -1,11 +1,13 @@
 """Dedicated OCR responses require source scope, positions and full negatives."""
 
 import asyncio
+from contextlib import contextmanager
 from copy import deepcopy
 from unittest.mock import Mock
 
 import pytest
 from audit.engine.checkers.ocr_visual_facts import OcrImage, observe_ocr_images, request_ocr_visual_facts
+from documents.ai import AIError
 from documents.ocr.observation import current_ocr_observation
 
 
@@ -34,6 +36,14 @@ def install(monkeypatch, raw):
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.read_visual_facts", read)
     return calls
+
+
+@contextmanager
+def invalid_output(rule=""):
+    """An answer outside the visual fact protocol is a failed model read with its code, never a verdict."""
+    with pytest.raises(AIError) as failure:
+        yield
+    assert failure.value.code == "invalid_output" and rule in str(failure.value.__cause__)
 
 
 def install_scoped(monkeypatch, values):
@@ -83,7 +93,7 @@ def test_invalid_provenance_is_a_protocol_error(monkeypatch, change):
     else:
         item["sources"][0]["image_index"] = 3
     install(monkeypatch, raw)
-    with pytest.raises(ValueError):
+    with invalid_output():
         observe_ocr_images(images(), {"checked": "实际勾选"}, Mock())
 
 
@@ -194,7 +204,7 @@ def test_oversized_summary_or_repeated_source_list_is_a_protocol_error(monkeypat
     else:
         raw["checked"][0]["sources"] *= 5
     install(monkeypatch, raw)
-    with pytest.raises(ValueError):
+    with invalid_output():
         observe_ocr_images(images(), {"checked": "实际勾选"}, Mock())
 
 
@@ -273,7 +283,7 @@ def test_psw_image_plan_only_magnifies_requested_regions(monkeypatch):
 @pytest.mark.parametrize("value", ["司", "示例有限公司部门专用章"])
 def test_seal_ending_has_bounded_original_characters(monkeypatch, value):
     install(monkeypatch, {"psw_stamp_ending_text": response(value)})
-    with pytest.raises(ValueError, match="two to six"):
+    with invalid_output("two to six"):
         observe_ocr_images(images(), {"psw_stamp_ending_text": "末端原字"}, Mock())
 
 
@@ -297,7 +307,7 @@ def test_negative_with_empty_sources_from_recorded_provider_response_remains_err
     for observation in raw["psw_stamp_present"]:
         observation["sources"] = []
     install(monkeypatch, raw)
-    with pytest.raises(ValueError, match="no original source"):
+    with invalid_output("no original source"):
         observe_ocr_images(frames, {"psw_stamp_present": "实际印章"}, Mock())
 
 
@@ -349,7 +359,7 @@ def test_recorded_foreign_page_coverage_is_not_dropped_or_accepted(monkeypatch):
     raw = {"checked": response(False)}
     raw["checked"][0]["covered_image_indices"] = [0, 5]
     install(monkeypatch, raw)
-    with pytest.raises(ValueError, match="coverage is invalid"):
+    with invalid_output("coverage is invalid"):
         observe_ocr_images(images(), {"checked": "实际勾选"}, Mock())
 
 
@@ -473,3 +483,70 @@ def test_an_unknown_the_model_did_not_report_unreadable_is_not_the_original(monk
     with unreadable_facts() as seen:
         assert observe_ocr_images(images(), {"checked": "实际勾选"}, Mock()) == {"checked": None}
     assert seen == set()
+
+
+def located():
+    frames = images()
+    frames[0].locator["located_region"] = True
+    return frames
+
+
+@pytest.mark.parametrize("located_region", [True, False], ids=["located", "page"])
+def test_the_psw_company_instruction_is_sent_only_with_that_fact(monkeypatch, located_region):
+    # A model told how to answer a field returns it (TRACE:1 got psw_stamp_ends_with_company for a signature read).
+    prompts = []
+
+    async def read(data, prompt, *, response_schema, **kwargs):
+        prompts.append(prompt)
+        fields = response_schema["schema"]["properties"]
+        if located_region:
+            return {field: {"value": None, "reason": "看不清"} if field == "psw_stamp_ends_with_company" else None for field in fields}
+        company = {key: value for key, value in unreadable()[0].items() if key != "excerpt"} | {"reason": "看不清"}
+        return {field: [company if field == "psw_stamp_ends_with_company" else unreadable()[0]] for field in fields}
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.read_visual_facts", read)
+    frames = located() if located_region else images()
+    observe_ocr_images(frames, {"any_imprint": "任何印章"}, Mock())
+    observe_ocr_images(frames, {"psw_stamp_ends_with_company": "印章最后的文字是公司"}, Mock())
+    asked_seal, asked_company = prompts[0], prompts[-1]
+    assert "psw_stamp_ends_with_company" not in asked_seal and "公司结尾" not in asked_seal and "『公司』" not in asked_seal
+    assert "『公司』结束" in asked_company
+
+
+def test_an_unrequested_key_is_dropped_without_a_correction(monkeypatch):
+    calls = install(monkeypatch, {"checked": True, "psw_stamp_ends_with_company": {"value": None, "reason": "无印章"}})
+    assert observe_ocr_images(located(), {"checked": "此区域实际勾选"}, Mock()) == {"checked": True}
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("first", [{"type": "object", "properties": {}, "required": ["checked"]}, {}, "checked"], ids=["schema-echo", "missing", "not-object"])
+def test_an_answer_outside_the_schema_gets_one_correction(monkeypatch, first):
+    prompts = []
+
+    async def read(data, prompt, **kwargs):
+        prompts.append((current_ocr_observation(), prompt))
+        return deepcopy(first) if "上一次回答不符合" not in prompt else {"checked": False}
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.read_visual_facts", read)
+    assert observe_ocr_images(located(), {"checked": "此区域实际勾选"}, Mock()) == {"checked": False}
+    assert [number for number, _ in prompts] == [1, 1, 2, 2]
+    assert prompts[1][1].startswith(prompts[0][1]) and prompts[1][1].endswith("对象只含这些字段：checked。")
+
+
+def test_a_second_answer_outside_the_schema_is_a_coded_failure(monkeypatch):
+    prompts = []
+
+    async def read(data, prompt, **kwargs):
+        prompts.append(prompt)
+        return {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.read_visual_facts", read)
+    with invalid_output("does not match the request schema"):
+        observe_ocr_images(located(), {"any_handwriting": "手写签字", "any_imprint": "印章"}, Mock())
+    assert len(prompts) == 2
+
+
+def test_a_nested_object_outside_the_schema_gets_the_correction(monkeypatch):
+    install(monkeypatch, {"checked": [{**response(False)[0], "verdict": "PASS"}]})
+    with invalid_output("does not match the request schema"):
+        observe_ocr_images(images(), {"checked": "实际勾选"}, Mock())

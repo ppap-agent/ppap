@@ -526,3 +526,110 @@ def test_authored_uncomputed_capability_target_is_not_blank(tmp_path, plan, targ
     assert outcome.status == expected, outcome.suggestions
     if target is not None:
         assert any(json.loads(item.locator).get("sheet") == ("PGQP1" if plan else "汇总") and json.loads(item.locator).get("cell") == "B3" for item in outcome.evidence.sources)
+
+
+def banded(path, rows, merges=()):
+    book = Workbook()
+    tab = book.active
+    tab.title = "汇总"
+    for row in rows:
+        tab.append(row)
+    for cells in merges:
+        tab.merge_cells(cells)
+    book.save(path)
+    book.close()
+    return path
+
+
+@pytest.mark.parametrize(("merged", "remark", "status"), [(True, None, "NG"), (True, "首批全检", "PASS"), (False, None, "UNABLE")])
+def test_two_row_header_is_one_band_only_when_a_label_spans_it(tmp_path, merged, remark, status):
+    # 574: 尺寸编号 heads the name column one row below 客户要求能力值/实测能力值, and the header lists no CPK column.
+    rows = [["零件号", "Valve-X"], [None, "客户要求能力值", "实测能力值", "备注"], ["尺寸编号", "Ppk", "Ppk", None], ["113#", ">1.67", 1.978, remark]]
+    outcome = row_targets_or_plan(banded(tmp_path / "band.xlsx", rows, ["D2:D3"] if merged else ()))
+    assert outcome.status == status, outcome.suggestions
+    if status == "NG":
+        assert "清单未写CPK结果（汇总表没有CPK栏）" in outcome.suggestions and "“汇总”第4行" in outcome.suggestions
+    if status == "PASS":
+        assert "1行未写CPK结果" in outcome.suggestions and "全部达标" not in outcome.suggestions
+
+
+@pytest.mark.parametrize(("actual", "status"), [(1.67, "PASS"), (1.66, "NG")])
+def test_written_greater_than_target_states_its_value(tmp_path, actual, status):
+    rows = [["零件号", "Valve-X"], ["特性名称", "目标CPK", "结果CPK", "目标PPK", "结果PPK", "备注"], ["阀芯外径", ">1.33", 1.50, "＞1.67", actual, None]]
+    outcome = row_targets_or_plan(source(tmp_path / "target.xlsx", {"汇总": rows}))
+    assert outcome.status == status, outcome.suggestions
+    if status == "NG":
+        assert "低于目标1.67" in outcome.suggestions
+
+
+@pytest.mark.parametrize(("cpk_header", "cpk", "remark", "status"), [("结果CPK", "/", None, "NG"), ("结果CPK", "/", "不适用，按Ppk", "PASS"), ("Cpk值", 1.5, None, "UNABLE")])
+def test_unwritten_cpk_result_is_not_on_target(tmp_path, cpk_header, cpk, remark, status):
+    rows = [["零件号", "Valve-X"], ["特性名称", cpk_header, "结果PPK", "备注"], ["阀芯外径", cpk, 1.80, remark]]
+    outcome = row_targets_or_plan(source(tmp_path / "summary.xlsx", {"汇总": rows}))
+    assert outcome.status == status, outcome.suggestions
+    if status == "NG":
+        assert "清单未写CPK结果（该行CPK结果空白或只写“/”）" in outcome.suggestions
+
+
+@pytest.mark.parametrize(("mark", "status"), [("text", "PASS"), ("seal", "NG"), ("speck", "UNABLE")])
+def test_pdf_remark_is_read_under_its_printed_header_row_by_row(tmp_path, monkeypatch, mark, status):
+    import fitz
+    from documents.contracts import ConversionArtifact
+
+    # The conversion keeps the name and Ppk columns but folds the 备注 header and its cells away (574).
+    table = source(tmp_path / "converted.xlsx", {"Table_1_p1-1": [["零件号", "Valve-X"], ["尺寸编号", "实测能力值"], ["113#", 1.978]]})
+    boxes = {(0, row, column): [left, top, left + 100, top + 20] for row, top in ((1, 80), (2, 100), (3, 120)) for column, left in ((1, 50), (2, 150))}
+    original = tmp_path / "summary.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        for x in (50, 150, 250, 300, 400):
+            page.draw_line((x, 80), (x, 140))
+        for y in (80, 100, 120, 140):
+            page.draw_line((50, y), (400, y))
+        page.insert_text((335, 114), "备注", fontname="china-s", fontsize=9)
+        pixel = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8), False)
+        pixel.clear_with(180)
+        if mark == "text":
+            page.insert_text((310, 134), "首批全检", fontname="china-s", fontsize=9)
+        elif mark == "seal":
+            page.insert_image(fitz.Rect(310, 104, 390, 138), pixmap=pixel)  # over the header and the row: no row's remark
+        else:
+            page.insert_image(fitz.Rect(320, 124, 340, 136), pixmap=pixel)  # inside the row: an unread mark
+        pdf.save(original)
+    receipt = {"pdf_v2_diagnostics": {"original_pages": [{"page": 1, "success": True}]}}
+    monkeypatch.setattr("audit.tools.read.convert_pdf_to_excel_auto", lambda *_a, **_k: ConversionArtifact(success=True, xlsx_path=str(table), diagnostics=receipt))
+    monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: ({key: (1, box) for key, box in boxes.items()}, 1.0))
+    outcome = row_targets_or_plan(original)
+    assert outcome.status == status, outcome.suggestions
+    if status != "PASS":
+        assert "第1页" in outcome.suggestions and "Table_1" not in outcome.suggestions
+    if status == "NG":
+        assert "清单未写CPK结果" in outcome.suggestions
+
+
+@pytest.mark.parametrize(
+    ("label_row", "status"),
+    [
+        (["零件号", None, "Valve-OTHER"], "NG"),  # V040: the value sits past a blank column
+        (["零件号", None, "Valve-X"], "PASS"),
+        (["零件号", None, "Plant", "Valve-OTHER"], "PASS"),  # a blank field is not filled from the next label's value
+        (["零件号", "节气门"], "PASS"),  # 776/A40 print the part name under Part number: no part number is written
+    ],
+)
+def test_study_part_number_is_the_written_number_beside_its_label(tmp_path, label_row, status):
+    pg = source(tmp_path / "pg.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯外径", "√", "√", "定量"]]})
+    path = source(tmp_path / "study.xlsx", {"目录": [["零件号", "Valve-X"], ["特性名称", "过程", "特性类型"], ["阀芯外径", "√", "定量"]], "研究": [label_row, *report()]})
+    outcome = directory_and_record_coverage(path, audit_batch(E12=pg))
+    assert outcome.status == status, outcome.suggestions
+
+
+@pytest.mark.parametrize(("pages", "status"), [(2, "PASS"), (3, "UNABLE")])
+def test_directory_rows_of_one_name_pair_one_to_one_with_its_pages(tmp_path, pages, status):
+    # 776 毛坯 lists 2#螺栓孔 on four rows with one study page each.
+    pg = source(tmp_path / "pg.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯外径", "√", "√", "定量"]]})
+    directory = [["零件号", "Valve-X"], ["特性名称", "过程", "特性类型"], ["阀芯外径", "√", "定量"], ["阀芯外径", "√", "定量"]]
+    path = source(tmp_path / "study.xlsx", {"目录": directory, **{f"研究{n}": report() for n in range(pages)}})
+    outcome = directory_and_record_coverage(path, audit_batch(E12=pg))
+    assert outcome.status == status, outcome.suggestions
+    if status == "PASS":
+        assert sum(json.loads(s.locator).get("sheet", "").startswith("研究") for s in outcome.evidence.sources) >= pages
