@@ -72,22 +72,23 @@ def test_no_scope_key_means_no_call(wire):
 
 
 @pytest.mark.parametrize(
-    ("answer", "code"),
+    ("answer", "code", "status"),
     [
-        (httpx.Response(500, json={"error": {"message": "private provider body scoped-key"}}), "provider_status"),
-        (httpx.Response(307, headers={"Location": "https://elsewhere.example.test/v1/responses"}), "request_failed"),
-        (httpx.ConnectError("private transport detail"), "request_failed"),
-        (httpx.ReadTimeout("slow"), "timeout"),
+        (httpx.Response(500, json={"error": {"message": "private provider body scoped-key"}}), "provider_status", 500),
+        (httpx.Response(429, json={"error": {"message": "private provider body scoped-key"}}), "provider_status", 429),
+        (httpx.Response(307, headers={"Location": "https://elsewhere.example.test/v1/responses"}), "request_failed", None),
+        (httpx.ConnectError("private transport detail"), "request_failed", None),
+        (httpx.ReadTimeout("slow"), "timeout", None),
     ],
 )
-def test_failures_are_codes_without_provider_text_retry_or_redirect(wire, answer, code):
+def test_failures_are_codes_without_provider_text_retry_or_redirect(wire, answer, code, status):
     sent, answers = wire
     answers.append(answer)
     calls = []
     with model_access_scope(access()), usage_observer(lambda task, result, seconds: calls.append(result)):
         with pytest.raises(AIError) as failure:
             run_json("probe", prompt="x")
-    assert failure.value.code == code and str(failure.value) == code
+    assert failure.value.code == code and str(failure.value) == code and failure.value.status == status
     assert len(sent) == 1 and calls == [None]
 
 

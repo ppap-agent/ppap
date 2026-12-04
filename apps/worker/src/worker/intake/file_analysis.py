@@ -107,8 +107,10 @@ def _placeholder(value: str) -> bool:
 
 
 def _log_failure(task: str, exc: Exception, started: float, timeout: float) -> None:
-    """Record why a recognition step failed: the error code and timing only, never the document, prompt or reply."""
+    """Record why a recognition step failed: the error code, the provider's HTTP status and timing only, never the document, prompt or reply."""
     code = exc.code if isinstance(exc, documents.ai.AIError) else str(exc) if isinstance(exc, ValueError) and str(exc).startswith("invalid_") else type(exc).__name__
+    if isinstance(exc, documents.ai.AIError) and exc.status is not None:
+        code += f" http={exc.status}"
     logger.warning("recognition step %s failed: code=%s seconds=%.1f timeout=%s", task, code, time.monotonic() - started, timeout)
 
 

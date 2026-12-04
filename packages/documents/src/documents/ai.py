@@ -39,10 +39,14 @@ _OBJECT = {"type": "object", "additionalProperties": True}
 
 
 class AIError(RuntimeError):
-    """A direct call did not produce an answer. The message is only a code, never provider text."""
+    """A direct call did not produce an answer. The message is only a code, never provider text.
 
-    def __init__(self, code: str) -> None:
+    ``status`` is the provider's HTTP status for ``provider_status`` (tells a rate limit from an outage); it is a number only.
+    """
+
+    def __init__(self, code: str, status: int | None = None) -> None:
         self.code = code
+        self.status = status
         super().__init__(code)
 
 
@@ -197,7 +201,7 @@ async def run_json_async(
             _record(recorder, call_id, task, purpose, access, reasoning_effort, instructions, prompt, images, schema, max_tokens, timeout, replay, None, seconds, code)
         if interrupted:
             raise
-        raise AIError(code) from None
+        raise AIError(code, exc.status_code if isinstance(exc, ModelHTTPError) else None) from None
     seconds = time.monotonic() - started
     if observer is not None:
         observer(task, result, seconds)

@@ -309,6 +309,19 @@ def test_a_model_error_code_is_logged_for_a_failed_recognition_step(caplog) -> N
     assert "timeout=240" in caplog.text
 
 
+def test_a_rejected_recognition_call_logs_the_provider_http_status(caplog) -> None:
+    import documents.ai
+
+    def rejected(operation, **kwargs):
+        raise documents.ai.AIError("provider_status", 429)
+
+    with caplog.at_level("WARNING", logger="worker.intake.file_analysis"):
+        result = analyze_file("控制计划.xlsx", workbook_bytes(("客户", "甲客户")), [rule("customer-rule", ["甲客户"])], ai=rejected, customer_preference="甲客户")
+
+    assert result["matching_status"] == "failed" and "metadata_extraction_failed" in result["notices"]
+    assert "recognition step document_metadata_extraction failed: code=provider_status http=429 " in caplog.text
+
+
 def test_a_real_preferred_customer_rule_can_match_when_the_document_customer_is_unknown() -> None:
     result = analyze_file(
         "控制计划.xlsx",
