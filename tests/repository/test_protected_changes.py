@@ -19,7 +19,7 @@ def test_an_old_migration_is_never_rewritten_without_a_stated_reason():
 def test_protected_assets_may_move_but_not_disappear():
     checker = "packages/audit/src/audit/checkers/uaes/U01/checker.py"
     assert problems([("D", checker, checker)], set(), [], "cleanup") == [f"{checker}：受保护资产不能删除"]
-    assert problems([], {"assets/corpus/uaes-oracle.csv"}, [], "cleanup") == ["assets/corpus/uaes-oracle.csv：受保护资产不能清空"]
+    assert problems([], {"assets/corpus/li-oracle.csv"}, [], "cleanup") == ["assets/corpus/li-oracle.csv：受保护资产不能清空"]
     assert problems([("R", checker, "packages/audit/src/audit/checkers/uaes/U01/main.py"), ("D", "packages/audit/src/audit/checker_lib/excel.py", "")], set(), [], "") == []
     replaced = "assets/uaes/prechecks/PPAP-00_总纲_v0.14.md"
     assert problems([("D", replaced, replaced)], set(), [], "预检规则换新版\n\nProtected-Change: 客户资料包新版替换旧版") == []

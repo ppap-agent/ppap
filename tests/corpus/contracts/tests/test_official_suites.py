@@ -344,6 +344,6 @@ def test_real_generations_of_one_document_type_do_not_block_each_other(selector,
 def test_corpus_table_path_is_not_stored_as_directory_identity():
     from product.seed_standard_suites import official_source_suites, persisted_source_path
 
-    assert persisted_source_path("assets/corpus/uaes-oracle.csv") is None
+    assert persisted_source_path("assets/corpus/li-oracle.csv") is None
     assert all(persisted_source_path(suite.source_path) == suite.source_path for suite in official_source_suites())
     assert persisted_source_path("uaes/U08") == "uaes/U08"

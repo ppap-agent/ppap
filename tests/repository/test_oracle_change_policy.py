@@ -4,11 +4,11 @@ from scripts.check_oracle_changes import CASES, ORACLES, REVIEWED_RULES, case_bi
 
 HEADER = "数据集,组合ID,文件ID,条款ID,人工真值,已知差距\n"
 LI = HEADER + "li,c,f,L16:2,PASS,UNABLE 原图\n"
-UAES = HEADER + "uaes,u,f,U16:2,NG,\n"
+NIO = HEADER + "nio,n,f,N03:2,NG,\n"
 
 
 def state(**tables: str):
-    """Human state of named tables: oracle_li, oracle_uaes, cases_li, reviewed_li..."""
+    """Human state of named tables: oracle_li, oracle_nio, cases_li, reviewed_li..."""
     paths = {f"oracle_{path.split('/')[-1].split('-')[0]}": path for path in ORACLES}
     paths |= {f"cases_{path.split('/')[-1].split('-')[0]}": path for path in CASES}
     paths |= {f"reviewed_{path.split('/')[-1].split('-')[0]}": path for path in REVIEWED_RULES}
@@ -30,14 +30,14 @@ def test_truth_correction_requires_independent_human_basis():
 
 
 def test_every_customer_table_is_protected():
-    # The UAES table is guarded like the others: a changed answer there needs the same review.
+    # Every customer's table is guarded alike: a changed answer there needs the same review.
     with pytest.raises(ValueError, match="separate commit"):
-        verify_change(state(oracle_uaes=UAES), state(oracle_uaes=UAES.replace("NG", "PASS")), [ORACLES[2], "packages/audit/x.py"], "Oracle-Basis: product owner reviewed it.")
+        verify_change(state(oracle_nio=NIO), state(oracle_nio=NIO.replace("NG", "PASS")), [ORACLES[1], "packages/audit/x.py"], "Oracle-Basis: product owner reviewed it.")
 
 
 def test_moving_rows_between_customer_tables_changes_nothing():
-    both = LI + UAES.removeprefix(HEADER)
-    verify_change(state(oracle_li=both), state(oracle_li=LI, oracle_uaes=UAES), [*ORACLES, "tests/corpus/contracts/src/corpus_contracts/oracle.py"], "Split the tables")
+    both = LI + NIO.removeprefix(HEADER)
+    verify_change(state(oracle_li=both), state(oracle_li=LI, oracle_nio=NIO), [*ORACLES, "tests/corpus/contracts/src/corpus_contracts/oracle.py"], "Split the tables")
 
 
 def test_known_gap_update_does_not_change_human_truth():

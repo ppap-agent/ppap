@@ -64,7 +64,7 @@ uv run --no-sync pytest tests/integration/product
 `assets/corpus/` 保存原件、组合、人工真值和对应的规则含义：
 
 - 原件放在各公司目录 `assets/<公司>/samples/…`（`uaes`、`li`、`nio`），保留原测试分组，用提交时的文件名；每家客户的语料各占一组表，数据集名就是公司目录名，也是表名前缀。每家公司下另有 `rules`（客户规则原文）、`templates`（空白模板）和必要时的 `history`；UAES 的预检规则在 `uaes/prechecks`。
-- 三家客户（`li`、`nio`、`uaes`）的材料分开存放，不混在一张表里；每家一组三个文件，表内只能出现本家数据集。表驱动的运行只跑 `li` 和 `nio`；`uaes` 的三张表是对着 v0.0 条款判的，只作参考数据保留，不运行（见 [assets/uaes/AGENTS.md](../assets/uaes/AGENTS.md)）。
+- 各家客户的材料分开存放，不混在一张表里；每家一组三个文件，表内只能出现本家数据集。目前只有 `li` 和 `nio` 有这组表；UAES 没有人工真值，按规则主线各修订的基准参考做差异分析（见 [assets/uaes/AGENTS.md](../assets/uaes/AGENTS.md)）。
 - `<客户>-cases.csv`：一次提交包含的文件。列为数据集、组合ID、文件ID、原件、提交文件名、角色、Suite版本、Checker组、Binding。Suite版本是检查程序目录路径，例如 `li/L08` 或 `uaes/U05`；必须恰好对应一个 Suite 来源，没有 latest 或回退。Checker组是 Suite key，Binding 是显式条款 ID 集合。原 PDF、Excel、DOCX 使用同一来源的 Suite；完整内容摘要在构建执行快照时计算，仍写入不可变 Suite revision、程序和输入身份。缺失、歧义、组别或 Binding 不一致在加载完整表时失败。表驱动 runner 调用正式 guest 的 `run_audit` 函数，进程/授权/Worker 路径由 Runtime 集成测试覆盖。
 - `<客户>-oracle.csv`：人工结论。列为数据集、组合ID、文件ID、条款ID、人工真值、条款说明、人工判定依据、判定人、判定日期、已知差距。
 
@@ -72,7 +72,7 @@ uv run --no-sync pytest tests/integration/product
 
 规则原文和人工结果是开发 Checker 的依据。实现修改可保留人工判定上下文，但完整 Suite／程序／输入摘要仍改变。规则、附录或绑定改变时，旧人工真值不能直接沿用；须独立重审并在带 `Oracle-Basis:` 依据的单独提交中更新 `<客户>-reviewed-rules.json` 及必要的人工答案，不能与实现或原件内容改动混在一起。`<客户>-cases.csv` 里的原件／文件身份、角色和 Suite／Binding 关联修改也遵循同一独立复核流程，不能把旧答案直接改绑到另一个已存在的来源。行序与 Binding 条款顺序不改变关联。完整规则正文比较是有意保守的，正文里的描述或来源元数据变化也需要显式复核。运行时按显式 Binding 调用实现，不按规则文字猜测方法。
 
-`UAES 评测集.xlsx` 是 V3.33 产品资料包随附的 UAES 评测集（预检 58 行、审核 186 行，双层表头）。它是另一位评审给的参考判断，不是真值：真值以 `uaes-oracle.csv` 为准，二者冲突的裁决与订正理由记在 [`评测集订正.md`](../assets/corpus/评测集订正.md)。[`uaes_evaluation`](corpus/contracts/src/corpus_contracts/uaes_evaluation.py) 只读载入：工作簿按摘要固定版本，标准答案原样返回；存储地址的旧前缀 `../02_受审文件/` 按声明映射到 `uaes/samples/<零件>/测试文件/…`，缺陷样本在 `uaes/samples/<零件>/缺陷样本(-test-)/…`，不复制受审文件。
+`UAES 评测集.xlsx` 是 V3.33 产品资料包随附的 UAES 评测集（预检 58 行、审核 186 行，双层表头）。它是另一位评审给的参考判断，不是真值；按条文核实后的订正与理由记在 [`评测集订正.md`](../assets/corpus/评测集订正.md)。[`uaes_evaluation`](corpus/contracts/src/corpus_contracts/uaes_evaluation.py) 只读载入：工作簿按摘要固定版本，标准答案原样返回；存储地址的旧前缀 `../02_受审文件/` 按声明映射到 `uaes/samples/<零件>/测试文件/…`，缺陷样本在 `uaes/samples/<零件>/缺陷样本(-test-)/…`，不复制受审文件。
 
 评测集用来分析样本运行结果与另一份人工判断的差异，自己不提交批次、不调用模型、不录回放，也不是必须通过的测试。审核明细的规则编号是资料包规则执行包的 rule_id，[`uaes-evaluation-rules.csv`](corpus/uaes-evaluation-rules.csv) 记录它与 v0.0 条款号的对应（按文件类型与条款序，U08 没有第 5 条），只含编号不含规则原文。已安装叶子用的是 v1.0 条款号，所以审核明细目前逐行记为“无法比较”，预检部分照常比对；是否改按 v1.0 条款对应尚未决定。
 

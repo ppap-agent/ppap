@@ -17,8 +17,6 @@ from audit.standard_suites import StandardSuite, library_revision, predefined_di
 REPO_ROOT = Path(__file__).resolve().parents[5]
 CORPUS = REPO_ROOT / "assets/corpus"
 # Each customer keeps its own cases, human truth and reviewed rules; materials never mix.
-# The UAES tables (uaes-cases.csv, uaes-oracle.csv, uaes-reviewed-rules.json) were judged against the v0.0 clauses and
-# stay in assets/corpus as reference data; no program runs them.
 DATASETS = ("li", "nio")
 FILE_COLUMNS = ("数据集", "组合ID", "文件ID", "原件", "提交文件名", "角色", "Suite版本", "Checker组", "Binding")
 EXPECTED_COLUMNS = ("数据集", "组合ID", "文件ID", "条款ID", "人工真值", "条款说明", "人工判定依据", "判定人", "判定日期", "已知差距")

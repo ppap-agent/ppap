@@ -61,8 +61,8 @@ def test_standard_answers_are_kept_verbatim():
     "address",
     [
         "../05_受审文件/F01R10Y527_节气门壳体/06 测量系统分析评价/574-527-MSA (1).pdf",
-        "../02_受审文件/../corpus/uaes-oracle.csv",
-        "../02_受审文件/F01R10Y527_节气门壳体/../../corpus/uaes-oracle.csv",
+        "../02_受审文件/../corpus/li-oracle.csv",
+        "../02_受审文件/F01R10Y527_节气门壳体/../../corpus/li-oracle.csv",
         "/etc/passwd",
         "../02_受审文件/F01R10Y527_节气门壳体/06 测量系统分析评价/不存在.pdf",
     ],

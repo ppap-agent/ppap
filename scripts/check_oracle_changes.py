@@ -16,7 +16,7 @@ import re
 import subprocess
 from pathlib import Path
 
-CUSTOMERS = ("li", "nio", "uaes")
+CUSTOMERS = ("li", "nio")
 ORACLES = tuple(f"assets/corpus/{customer}-oracle.csv" for customer in CUSTOMERS)
 CASES = tuple(f"assets/corpus/{customer}-cases.csv" for customer in CUSTOMERS)
 REVIEWED_RULES = tuple(f"assets/corpus/{customer}-reviewed-rules.json" for customer in CUSTOMERS)
