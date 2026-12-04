@@ -89,7 +89,7 @@ DOCUMENT = (
 )
 
 
-# 574/527 MSA PDF: one titled report per page group; plan pages carry no text layer.
+# 574/527 MSA PDF: one titled report per page group; the list and plan pages are scans, read in their transcribed copy.
 PDF_SPECS = (
     PdfSpec(
         grouping=GroupingSpec(
@@ -100,6 +100,10 @@ PDF_SPECS = (
                 TitleSectionRule(label="重复性及再现性分析数据", all_of=("重复性及再现性分析数据记录表",)),
                 TitleSectionRule(label="重复性及再现性分析控制图", all_of=("均值极差控制图",)),
                 TitleSectionRule(label="Kappa Attribute Report", all_of=("MSA—Attribute Report",)),
+                # A gauge list and an MSA plan, each titled on every page: two groups, so a plan never stitches onto
+                # the list before it (its extra columns would be dropped). Both spellings, as either may be unreadable.
+                TitleSectionRule(label="监视和测量装置清单", any_of=("监视和测量装置清单", "Measurement Gauge List")),
+                TitleSectionRule(label="MSA计划表", any_of=("MSA计划表", "MSA Planning Form")),
             ),
         ),
         output=OutputSpec(mode=OutputMode.SHEET_PER_GROUP, sheet_name_mode=SheetNameMode.GROUP_LABEL, **PICTURES),

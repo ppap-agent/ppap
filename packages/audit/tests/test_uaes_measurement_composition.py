@@ -662,6 +662,22 @@ def test_a_pdf_list_continued_on_the_next_page_is_one_list_even_with_an_unreadab
         assert "第1–2页与第3页两张量具表的序号和量具编号逐行一致" in result.suggestions
 
 
+@pytest.mark.parametrize("plan_title", ["MSA计划表", "〔看不清〕 MSA Planning Form"])
+def test_a_gauge_list_and_an_msa_plan_on_later_pages_are_grouped_apart(plan_title):
+    """Titled pages group apart, so the wider plan never stitches onto the list before it and loses its columns."""
+    from audit.checker_lib.uaes.resources.msa import PDF_SPECS
+    from documents.pdf._grouping import group_pages
+
+    texts = ["监视和测量装置清单 Measurement Gauge List", "监视和测量装置清单", f"{plan_title} 产品名称", plan_title, "重复性及再现性分析报告", "备注"]
+
+    class Pages:
+        def extract_pages_text(self, _content: bytes) -> list[str]:
+            return texts
+
+    groups = group_pages(b"", page_count=len(texts), grouping=PDF_SPECS[0].grouping, pdf_extractor=Pages())
+    assert [(group.label, group.pages) for group in groups] == [("监视和测量装置清单", (0, 1)), ("MSA计划表", (2, 3)), ("重复性及再现性分析报告", (4, 5))]
+
+
 @pytest.mark.parametrize(("p3_heading", "wanted"), [("〔看不清〕", "以评价者为对象的Kappa研究"), ("量具类型(计量型或计数型)/Gauge Type (variable or attribute)", "以评价者为对象的Kappa研究")])
 def test_a_heading_one_page_could_not_read_is_spelled_by_the_same_column_on_another_page(tmp_path, monkeypatch, p3_heading, wanted):
     """The MSA plan runs over pages 2–3; page 3's 量具类型 heading is unreadable, yet its X光机 row declares 计数型."""
