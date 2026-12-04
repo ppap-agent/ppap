@@ -129,7 +129,45 @@ def _error(clause_id: str, status: str, code: str) -> AuditResultItem:
     return AuditResultItem(classification="规则审核", item=clause_id, priority="P0", status=status, suggestions=code, clause_id=clause_id)
 
 
-def _evidence_references(result: AuditResultItem | dict[str, Any], target_id: str) -> dict[str, Any]:
+def _page_locator(parsed: dict[str, Any], target_id: str, paths: Mapping[str, Path], pages: dict[str, list[tuple[float, float]]]) -> dict[str, Any] | None:
+    """A checker's PDF region, published by its page once that page exists in the frozen original.
+
+    Evidence in a PDF needs only its file and page (product owner, 2026-12-04). The region stays when it is a valid
+    unrotated area of that page; the checker's other provenance fields stay internal. A page the original does not
+    have, or a file outside this round, stays unpublishable.
+    """
+    import fitz
+    from documents.pdf.observations import valid_pdf_bbox
+
+    version = str(parsed.get("file_version_id") or target_id)
+    path = paths.get(version)
+    page = parsed.get("page")
+    if path is None or path.suffix.lower() != ".pdf" or type(page) is not int:
+        return None
+    if version not in pages:
+        sizes: list[tuple[float, float]] = []
+        try:
+            with fitz.open(path) as document:
+                for each in document:
+                    each.set_rotation(0)
+                    sizes.append((each.rect.width, each.rect.height))
+        except Exception:
+            sizes = []
+        pages[version] = sizes
+    if not 1 <= page <= len(pages[version]):
+        return None
+    locator: dict[str, Any] = {"kind": "pdf_page", "file_version_id": version, "page": page}
+    if "source_sha256" in parsed:
+        locator["source_sha256"] = parsed["source_sha256"]
+    bbox = parsed.get("bbox")
+    if parsed.get("coordinate_system") == "pdf_points_unrotated" and valid_pdf_bbox(bbox, *pages[version][page - 1]):
+        locator["region"] = list(bbox or ())
+    return locator
+
+
+def _evidence_references(
+    result: AuditResultItem | dict[str, Any], target_id: str, paths: Mapping[str, Path] | None = None, pages: dict[str, list[tuple[float, float]]] | None = None
+) -> dict[str, Any]:
     data = result.model_dump(mode="json") if isinstance(result, AuditResultItem) else dict(result)
     if "evidence_file_version_ids" in data:
         return data
@@ -142,6 +180,10 @@ def _evidence_references(result: AuditResultItem | dict[str, Any], target_id: st
                 parsed = json.loads(locator)
             except ValueError:
                 continue
+            if isinstance(parsed, dict) and parsed.get("kind") == "pdf_region" and paths is not None:
+                if (page_locator := _page_locator(parsed, target_id, paths, pages if pages is not None else {})) is not None:
+                    parsed = page_locator
+                    source["locator"] = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
             if isinstance(parsed, dict) and parsed.get("file_version_id"):
                 versions.add(str(parsed["file_version_id"]))
     data["evidence_file_version_ids"] = sorted(versions)
@@ -175,6 +217,7 @@ def run_audit(
     cache: dict[Any, Any] = {}
     loaded_programs: dict[str, dict[str, ModuleType]] = {}
     closeables: list[Any] = []
+    page_sizes: dict[str, list[tuple[float, float]]] = {}
     findings, coverage, diagnostics = [], [], []
     with tempfile.TemporaryDirectory(prefix="ppap-audit-guest-") as work:
         root = Path(work)
@@ -309,7 +352,7 @@ def run_audit(
                             except Exception as exc:
                                 # Exception messages may contain originals or credentials.
                                 item = _error(clause, "ERR", f"checker_failure:{type(exc).__name__}")
-                            data = _evidence_references(item, target.file_version_id)
+                            data = _evidence_references(item, target.file_version_id, paths, page_sizes)
                             returned_clause = data.get("clause_id")
                             if isinstance(returned_clause, str) and returned_clause != clause and returned_clause in target.binding.entrypoints:
                                 # A known clause is still not authority for this call.

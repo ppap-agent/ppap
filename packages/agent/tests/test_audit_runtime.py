@@ -651,3 +651,43 @@ def test_measurement_report_lists_only_missing_signer_fields(suffix):
     assert all(name not in result["suggestions"] for name in present)
     assert all(name in result["suggestions"] for name in ["“供应商”", "“UAES测量部门”"])
     assert {source["excerpt"] for source in result["evidence"]["sources"]} >= set(present)
+
+
+def _region_result(locator: dict):
+    from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
+
+    evidence = AuditEvidence(required="structure", used="structure", source_format="pdf", prepared_format="xlsx", sources=(EvidenceSource(kind="structure", locator=json.dumps(locator), excerpt="5"),))
+    return AuditResultItem(classification="rule", item="R1", clause_id="R1", priority="P0", status="PASS", suggestions="ok", checks_performed=1, evidence=evidence)
+
+
+def _one_page_pdf(tmp_path):
+    import fitz
+
+    path = tmp_path / "source-0.pdf"
+    with fitz.open() as document:
+        document.new_page(width=200, height=100)
+        document.save(path)
+    return path
+
+
+def test_a_pdf_region_on_an_existing_page_is_published_by_its_page(tmp_path):
+    from agent.execution.audit_runtime import _evidence_references
+    from audit.models import public_locator
+
+    paths = {"target": _one_page_pdf(tmp_path)}
+    located = {"kind": "pdf_region", "page": 1, "bbox": [1, 2, 30, 40], "coordinate_system": "pdf_points_unrotated", "fact": "x", "file_version_id": "target"}
+    unrotated = {"kind": "pdf_region", "page": 1, "bbox": [1, 2, 30, 40], "engine": "ocr_llm"}
+    first = json.loads(_evidence_references(_region_result(located), "target", paths, {})["evidence"]["sources"][0]["locator"])
+    second = json.loads(_evidence_references(_region_result(unrotated), "target", paths, {})["evidence"]["sources"][0]["locator"])
+    assert first == {"kind": "pdf_page", "file_version_id": "target", "page": 1, "region": [1, 2, 30, 40]}
+    assert second == {"kind": "pdf_page", "file_version_id": "target", "page": 1}
+    assert public_locator({k: v for k, v in first.items() if k != "file_version_id"}) is not None
+
+
+@pytest.mark.parametrize("change", [{"page": 2}, {"page": "1"}, {"file_version_id": "outside"}])
+def test_a_pdf_region_the_frozen_original_cannot_place_stays_unpublishable(tmp_path, change):
+    from agent.execution.audit_runtime import _evidence_references
+
+    paths = {"target": _one_page_pdf(tmp_path)}
+    locator = {"kind": "pdf_region", "page": 1, "bbox": [1, 2, 30, 40], "file_version_id": "target", **change}
+    assert json.loads(_evidence_references(_region_result(locator), "target", paths, {})["evidence"]["sources"][0]["locator"])["kind"] == "pdf_region"

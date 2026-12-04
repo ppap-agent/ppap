@@ -543,10 +543,6 @@ def _public_source(source, *, fallback_version: str, file_facts: Mapping[str, tu
         version = value.pop("file_version_id", "")
         if not isinstance(version, str):
             return None
-        if value.get("kind") == "pdf_region":
-            # Evidence in a PDF is located by its page (product owner, 2026-12-04). A checker's region,
-            # coordinate convention and reading provenance stay internal; they never block a result.
-            value = {"kind": "pdf_page", "page": value.get("page")}
         parsed = public_locator(value)
     else:
         parsed = _pdf_page_locator(locator)

@@ -67,27 +67,3 @@ def test_declared_digest_without_frozen_hash_context_is_not_accepted(frozen_sha2
 
     status, _, _, sources = _checker_finding(observation("target", "a" * 64), file_version_id="target", file_facts={"target": ("target.xlsx", "target")}, frozen_sha256=frozen_sha256)
     assert status == "UNABLE" and not sources
-
-
-def pdf_observation(locator):
-    evidence = AuditEvidence(required="structure", used="structure", source_format="pdf", prepared_format="xlsx", sources=(EvidenceSource(kind="structure", locator=json.dumps(locator), excerpt="5"),))
-    return AuditResultItem(classification="rule", item="Required", clause_id="R1", priority="P0", status="PASS", suggestions="Read original", checks_performed=1, evidence=evidence)
-
-
-def project_pdf(locator):
-    target = FrozenFile(file_version_id="target", role="target", filename="target.pdf", sha256="a" * 64, rule_version_id="rule", rule_body={"rules": [{"id": "R1", "rule_to_check": "Required"}]})
-    request = ExecuteRequest(protocol_revision="test", executor="ppap-checker-core", executor_revision="runtime", round_id="round", job_id="job", files=[target])
-    return checker_response(request, [(target, [pdf_observation(locator)])]).findings[0]
-
-
-def test_a_checker_pdf_region_is_published_as_its_page():
-    region = {"kind": "pdf_region", "page": 3, "bbox": [1.0, 2.0, 3.0, 4.0], "coordinate_system": "pdf_points_unrotated", "fact": "x", "file_version_id": "target"}
-    finding = project_pdf(region)
-    assert finding.status == "PASS"
-    assert finding.locator["semantic"]["sources"][0]["locator"] == {"kind": "pdf_page", "page": 3}
-
-
-@pytest.mark.parametrize("page", [0, "3", None])
-def test_a_pdf_region_without_a_page_is_still_not_published(page):
-    finding = project_pdf({"kind": "pdf_region", "page": page, "bbox": [1, 2, 3, 4], "file_version_id": "target"})
-    assert finding.status == "UNABLE"

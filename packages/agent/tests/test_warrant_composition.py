@@ -46,9 +46,10 @@ def test_shared_transcription_never_shares_clause_evidence(monkeypatch, can_read
     assert len(calls) == 1
     assert {key: row["status"] for key, row in rows.items()} == ({"PSW:4": "PASS", "PSW:5": "NG"} if can_read else dict.fromkeys(keys, "UNABLE"))
     if can_read:
-
+        # Published by page and region: each clause cites its own checkbox group, never the other's.
         def located(key):
-            return {json.loads(s["locator"])["fact"] for s in rows[key]["evidence"]["sources"]}
+            return {tuple(json.loads(s["locator"])["region"]) for s in rows[key]["evidence"]["sources"]}
 
-        assert "reason_for_submission" in located("PSW:4") - located("PSW:5")
-        assert "requested_submission_level" in located("PSW:5") - located("PSW:4")
+        own, other = located("PSW:4") - located("PSW:5"), located("PSW:5") - located("PSW:4")
+        assert len(own) == 1 and len(other) == 1
+        assert next(iter(own))[1] < next(iter(other))[1]
