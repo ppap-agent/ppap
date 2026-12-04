@@ -55,6 +55,25 @@ from audit.tools.visual import is_present
 READ = partial(read_material_list, resource=combine(DOCUMENT), layouts=PDF_SPECS)
 
 
+def _template_filler(value: Any) -> str | None:
+    """A value still showing the template's placeholder, which fills nothing: an all-X mask ("CPJ-XXXXXX", product
+    owner 2026-12-04) or a "Y/N" left unchosen."""
+    raw = str(value if value is not None else "").strip()
+    text = compact(raw).upper().replace("／", "/")
+    return raw if text == "Y/N" or re.fullmatch(r"[0-9A-Z._/-]*X{3,}", text) else None
+
+
+def _rows_text(rows: list[int]) -> str:
+    """第9–12、14行: consecutive rows as one range."""
+    spans: list[list[int]] = []
+    for row in sorted(set(rows)):
+        if spans and row == spans[-1][1] + 1:
+            spans[-1][1] = row
+        else:
+            spans.append([row, row])
+    return "第" + "、".join(f"{a}–{b}" if b > a else f"{a}" for a, b in spans) + "行"
+
+
 @clause("MSL:1", title="材料产品及分供清单非备注字段不得为空，字段缺失与内容为空分开计", formats=FORMATS, read=READ)
 def clause_1(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
@@ -65,6 +84,8 @@ def clause_1(form: MaterialList) -> Verdict:
         return missing(schema, seen)
 
     empty: list[Any] = []
+    # Blank record cells by sheet and column, so a column left blank over several rows is named once.
+    blank_cells: dict[tuple[str, str, str], list[tuple[Any, int, int]]] = {}
     unknown: list[Any] = []
     checked = 0
     for sheet in form.lists(ctx):
@@ -92,6 +113,8 @@ def clause_1(form: MaterialList) -> Verdict:
                     unknown.append(f"表头{name}的相邻格也是字段标签，未定位填写位置")
                 elif raw is None or not str(raw).strip():
                     empty.append(place)
+                elif filler := _template_filler(raw):
+                    empty.append(Place.of(f"表头{name}仍是模板占位“{filler}”", sheet, field.row_index, field.col_index))
                 elif joint and len([v for v in re.split(r"[/／;；\n]", str(raw)) if v.strip()]) != 2:
                     unknown.append(f"表头共用栏的名称和代码未能分别定位：{raw}")
             if not seen and name in HEADER_REQUIRED:
@@ -116,6 +139,8 @@ def clause_1(form: MaterialList) -> Verdict:
         for row in section.rows("材料序号"):
             index = row.row_index
             filled = {column for column in leaves if sheet.cell(index, column).has_data()}
+            fillers = {column: filler for column in filled if (filler := _template_filler(sheet.cell(index, column).value()))}
+            filled -= set(fillers)
             for column, (label, _group) in leaves.items():
                 if PICTURE in label and column not in filled and pictures and covers(pictures, (index, index), (column, column)):
                     filled.add(column)
@@ -132,14 +157,22 @@ def clause_1(form: MaterialList) -> Verdict:
                 elif PICTURE in label and pictures is None:
                     unknown.append(Place.of(f"第{index}行{label}的图片是否存在未能从原件读取", sheet, index, column))
                 else:
-                    empty.append(Place.of(f"第{index}行{label}", sheet, index, column))
+                    state = f"仍是模板占位“{fillers[column]}”" if column in fillers else "未填"
+                    blank_cells.setdefault((sheet.title, label, state), []).append((sheet, index, column))
             first = {group: min(column for column, (_label, member) in leaves.items() if member == group) for group in empty_groups}
-            empty.extend(Place.of(f"第{index}行{group}（未选择）", sheet, index, first[group]) for group in sorted(empty_groups))
+            for group in sorted(empty_groups):
+                blank_cells.setdefault((sheet.title, group, "未选择"), []).append((sheet, index, first[group]))
+    places = [form.tables.named(place) for place in empty]
+    for (_title, label, state), cells in blank_cells.items():
+        for sheet, row, column in cells:
+            form.tables.cite(sheet, row, column)
+        places.append(f"{_rows_text([row for _sheet, row, _column in cells])}“{label}”{'均' if len(cells) > 1 else ''}{state}")
+    count = len(empty) + sum(len(cells) for cells in blank_cells.values())
     parts = []
     if absent_fields:
-        parts.append(f"字段缺失{len(absent_fields)}项（模板中没有这一字段）：" + "、".join(absent_fields))
-    if empty:
-        parts.append(f"内容为空{len(empty)}处（有该字段但未填写）：" + "；".join(map(form.tables.named, empty[:12])) + ("等" if len(empty) > 12 else ""))
+        parts.append(f"字段缺失{len(absent_fields)}项（本表未设该栏，须增设并填写）：" + "、".join(absent_fields))
+    if count:
+        parts.append(f"内容为空{count}处（有该栏但未填写）：" + "；".join(places[:12]) + ("等" if len(places) > 12 else ""))
     if parts:
         return ng("材料产品及分供清单" + "。".join(parts) + "。", None)
     if unknown:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from audit.checker_lib.uaes.resources import control_plan
+
 OTHER = ("other", "其它", "其他")
 
 
@@ -285,10 +287,10 @@ RESULT_WORDS = {
     "statistical": ("统计", "statistical"),
 }
 
-CP_PART_NUMBER = ("零件号", "件号", "零件编号", "partnumber", "partno")
+CP_PART_NUMBER = control_plan.HEADER_PART_NUMBER
 
 
-CP_PART_NAME = ("零件名称", "产品名称", "partname")
+CP_PART_NAME = control_plan.HEADER_PART_NAME
 
 
 CP_NOT_PART = ("客户", "供应商", "customer", "supplier", "控制计划编号", "controlplannumber")

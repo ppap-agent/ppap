@@ -61,6 +61,10 @@ VERSION = ("版本号", "版本")
 DATES = ("受控日期", "创建日期", "修订日期", "修改日期", "日期(编制)", "日期(修订)", "首次编制日期", "最近修订日期")
 PART_NAME = ("零件名称", "产品名称", "零件名称/描述", "产品名称/描述")
 PART_NUMBER = ("零件号", "件号")
+# The header's part fields: one table for CP:1, CP:6 and PSW:7 (product owner, 2026-12-04), matched as whole labels
+# (identity.header_label). 物料编号 is still read for CP:1/CP:6 only.
+HEADER_PART_NAME = (*PART_NAME, "Part Name", "Part Name/Description")
+HEADER_PART_NUMBER = (*PART_NUMBER, "零件编号", "Part No.", "Part No", "Part Number")
 
 # U08:3 on a PDF original: each picture placed on a page, cut out and described alone.
 PICTURE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["seal"], "properties": {"seal": {"type": ["boolean", "null"]}}}
@@ -77,11 +81,12 @@ INDEPENDENT_HEADER_FIELDS = (
     ("控制计划编号", ("控制计划编号", "控制计划号", "CP编号", "CP number", "Control Plan Number")),
     ("供应商名称", (*SUPPLIER_NAME, "Supplier/Plant", "Supplier Name")),
     ("供应商代码", (*SUPPLIER_CODE, "Supplier Code")),
-    ("编制人", (*PREPARER, "Prepared by", "Made by")),
+    # "作成"/"作成者"/"Made by" in a header or signature area are the preparer (product owner, 2026-12-04).
+    ("编制人", (*PREPARER, "Prepared by", "Made by", "作成", "作成者")),
     ("版本号", (*VERSION, "Rev. No.", "Rev. No", "Version")),
     ("受控日期/创建日期/修订日期", (*DATES, "Date (Orig.)", "Date (Rev.)")),
-    ("零件名称", (*PART_NAME, "Part Name", "Part Name/Description")),
-    ("零件号", (*PART_NUMBER, "物料编号", "零件编号", "Part No.", "Part Number")),
+    ("零件名称", HEADER_PART_NAME),
+    ("零件号", (*HEADER_PART_NUMBER, "物料编号")),
 )
 
 # Name fields that may write the part number beside the name ("F01R20V040磁性罩"), each named by the product owner

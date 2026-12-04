@@ -535,6 +535,34 @@ class MsaFacts(TableRead):
                 values.append((row, column, match.group(2).strip()))
         return values
 
+    @staticmethod
+    def area_key(text: str) -> str:
+        return compact(text).replace(":", "")
+
+    @classmethod
+    def area_label_cells(cls, grid: dict) -> list[tuple[tuple[int, int, str], str]]:
+        """((row, column, value), field) of each label that counts only inside its own area of the record: the value
+        right of it, and its field ("gauge", "part" or "name"). A label outside that area, or under no area heading, is
+        not read."""
+        heads = {key: area for area, words in resources.REPORT_AREAS.items() for key in map(compact, words)}
+        fields = (
+            ("gauge", "equipment", resources.EQUIPMENT_GAUGE_NAME),
+            ("part", "characteristic", resources.CGK_CHARACTERISTIC_PART_NUMBER),
+            ("name", "characteristic", resources.CHARACTERISTIC_PART_NAME),
+        )
+        found = []
+        for (row, column), text in sorted(grid.items()):
+            key = cls.area_key(text)
+            hit = next(((field, area) for field, area, labels in fields if key in {cls.area_key(label) for label in labels}), None)
+            if hit is None:
+                continue
+            above = (compact(grid.get((r, column), "")) for r in range(row - 1, 0, -1))
+            area = next((heads[head] for text_above in above for head in heads if text_above.startswith(head)), None)
+            value = next((c for c in range(column + 1, column + 9) if grid.get((row, c))), None)
+            if area == hit[1] and value is not None:
+                found.append(((row, value, grid[(row, value)]), hit[0]))
+        return found
+
     @classmethod
     def glabel(cls, grid: dict, aliases: tuple[str, ...]) -> list[str]:
         return [value for _, _, value in cls.label_cells(grid, aliases)]
@@ -906,7 +934,9 @@ class MsaFacts(TableRead):
         report = Report(kind, item, f"“{ws.title}”", title=title)
         text = " ".join(grid.values())
         report.text = _c(text)
-        gauge_cells = [(r, c, value) for r, c, value in self.label_cells(grid, (*resources.GAUGE_NAME, "名称 Object", "测量工具名称")) if _c(value) not in _PLACEHOLDERS]
+        area_cells = self.area_label_cells(grid)
+        gauge_cells = [(r, c, value) for r, c, value in self.label_cells(grid, (*resources.GAUGE_NAME, "测量工具名称")) if _c(value) not in _PLACEHOLDERS]
+        gauge_cells += [(r, c, value) for (r, c, value), field in area_cells if field == "gauge" and _c(value) not in _PLACEHOLDERS]
         report.names = [value for _r, _c2, value in gauge_cells]
         report.numbers = [value for value in self.glabel(grid, (*resources.GAUGE_NUMBER, "编号")) if _c(value) not in _PLACEHOLDERS]
         # A dimension unit belongs to a declared measurement field or to an
@@ -969,7 +999,17 @@ class MsaFacts(TableRead):
         name_cells: list[tuple[int, int, str]] = []
         bare_name_cells: list[tuple[int, int, str]] = []
         part_field = False
+        for (r, c, v), field in area_cells:
+            if field == "part" and kind == "Cgk":
+                part_field = True
+                if _c(v) not in _PLACEHOLDERS | _DECLARED_NA:
+                    subject_cells.append((r, c, v.strip()))
+            elif field == "name" and _c(v) not in _PLACEHOLDERS | _DECLARED_NA:
+                name_cells.extend((r, c, atom) for atom in sorted(parts_in(v)))
+        area_labels = {self.area_key(label) for labels in (resources.EQUIPMENT_GAUGE_NAME, resources.CGK_CHARACTERISTIC_PART_NUMBER, resources.CHARACTERISTIC_PART_NAME) for label in labels}
         for (r, c), text in grid.items():
+            if self.area_key(text) in area_labels:
+                continue
             label, _, inline = unicodedata.normalize("NFKC", _text(text)).partition(":")
             if labelled(label, id_labels):
                 found, part_field = subject_cells, True

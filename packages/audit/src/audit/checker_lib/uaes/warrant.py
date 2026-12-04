@@ -20,6 +20,7 @@ import fitz
 from documents.original import Original
 
 from audit.checker_lib.uaes.evidence import OriginalReads, Place
+from audit.checker_lib.uaes.identity import header_label
 from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED, combine
 from audit.checker_lib.uaes.resources.warrant import (
     _BOX,
@@ -1089,7 +1090,7 @@ class WarrantFacts:
                     label, after = (compact(match.group(1)), match.group(2).strip()) if match else (compact(raw), "")
                     if any(word in label for word in excluded):
                         continue
-                    kind = next((values[key] for key, terms in fields.items() if any(term in label for term in terms)), None)
+                    kind = next((values[key] for key, terms in fields.items() if header_label(raw, terms)[0]), None)
                     if kind is None or len(label) > 40:
                         continue
                     value, at = after, (cell.row_index, cell.col_index)

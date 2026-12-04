@@ -28,6 +28,8 @@ _LABELS = {
         "Part number",
         "Part No",
         "Part No.",
+        "零件号/Subject Number",
+        "客户 P/N",
         "版本",
         "版本号",
         "工程更改版本",
@@ -50,10 +52,14 @@ _LABELS = {
 }
 
 
+# A masked value ("CPJ-XXXXXX", "F00VHXXXX"): whatever precedes it, its variable part is all X (product owner, 2026-12-04).
+_MASK = re.compile(r"[0-9a-z._/-]*x{3,}")
+
+
 def pair_identity(value) -> str | None:
-    """A pairing key must be actual source data, not a placeholder or a label."""
+    """A pairing key must be actual source data, not a placeholder, a mask or a label."""
     normalized = _identity(value)
-    return None if normalized in _PLACEHOLDERS or normalized.rstrip(":：") in _LABELS else normalized
+    return None if normalized in _PLACEHOLDERS or _MASK.fullmatch(normalized) or normalized.rstrip(":：") in _LABELS else normalized
 
 
 _ID_ATOM = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?(?![A-Za-z0-9_.-])")
@@ -106,7 +112,41 @@ def other_project(ours: Iterable[Any], theirs: Iterable[Any]) -> bool:
 
     Product owner, 2026-12-03: originals submitted in one round are of the same project. Only when both explicitly
     write one project each and the two differ as written (layout spaces aside) are they not; a project left blank,
-    unread or written ambiguously on either side is the round's project, never a reason to leave the match open."""
+    unread or written ambiguously on either side is the round's project, never a reason to leave the match open.
+
+    A project name and a project number are not compared with each other (product owner, 2026-12-04): a value with a
+    digit is a number ("68501", "A40"), one without is a name ("MQB"); a name against a number proves nothing."""
     mine = {"".join(str(value).split()) for value in ours if pair_identity(value)}
     other = {"".join(str(value).split()) for value in theirs if pair_identity(value)}
-    return len(mine) == 1 and len(other) == 1 and mine != other
+    if len(mine) != 1 or len(other) != 1 or mine == other:
+        return False
+    return _numbered(next(iter(mine))) == _numbered(next(iter(other)))
+
+
+def _numbered(project: str) -> bool:
+    return any(char.isdigit() for char in project)
+
+
+def header_label(value, aliases) -> tuple[bool, str]:
+    """Whether a cell is one of `aliases` as a whole label, and its inline value; never a label nested in other text.
+
+    A bilingual form prints the translation next to the exact Chinese label: the Chinese part alone then decides, even
+    with punctuation inside it ("产品名称/描述(Part name/description)")."""
+    if value is None:
+        return False, ""
+    left, *right = re.split(r"[:：]", str(value).strip(), maxsplit=1)
+    key = _fold(left)
+    options = tuple(_fold(alias) for alias in aliases)
+    if key not in options:
+        zh = _cjk(left)
+        if not zh or zh not in {_cjk(option) for option in options} or not any(char.isascii() and char.isalpha() for char in left):
+            return False, ""
+    return True, right[0].strip() if right else ""
+
+
+def _fold(value) -> str:
+    return "".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split()).casefold()
+
+
+def _cjk(text: str) -> str:
+    return "".join(char for char in text if "一" <= char <= "鿿")

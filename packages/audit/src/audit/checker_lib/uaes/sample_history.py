@@ -243,7 +243,8 @@ class HistoryTables:
         return True
 
 
-_SIGNER = re.compile(r"(?P<role>编制|校对|审核|批准|prepared|checked|approved)(?P<qualifier>人|by)?(?:[:;](?P<value>.+))?")
+# "作成"/"作成者"/"Made by" sign as the preparer (product owner, 2026-12-04).
+_SIGNER = re.compile(r"(?P<role>编制|校对|审核|批准|作成|prepared|checked|approved|made(?=by))(?P<qualifier>人|者|by)?(?:[:;](?P<value>.+))?")
 
 
 @contextmanager

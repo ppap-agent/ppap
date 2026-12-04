@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from audit.checker_lib.uaes.identity import pair_identity
+from audit.checker_lib.uaes.identity import other_project, pair_identity, parts_in
 from audit.checker_lib.uaes.resources import combine, flowchart, pgqp1, special_list
 from audit.checker_lib.uaes.resources import pfmea as resources
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
@@ -32,7 +32,9 @@ from audit.tools.row_fields import header_rows
 _LISTS, _PGQP1 = ("过程特殊特性清单", "T12"), "E12"
 
 
-_PART_LABELS = ("零件号", "件号", "零件编号", "零件号码", "物料编号", "客户零件号", "Part Number", "Part No", "产品件号 Part No.")
+# Product owner, 2026-12-04: "Part No产品编号" and "客户 P/N" are 零件号; "产品编号" alone, "所属产品编号", a bare English
+# "Product No." and a supplier's own number ("FORYOU P/N", a label naming 供应商/供方/Org./内部/Internal) are not.
+_PART_LABELS = ("零件号", "件号", "零件编号", "零件号码", "物料编号", "客户零件号", "Part Number", "Part No", "产品件号 Part No.", "Part No产品编号", "客户 P/N")
 
 
 _PROJECT_LABELS = ("项目", "项目名称", "项目号", "UAES项目编号", "车型项目")
@@ -371,8 +373,9 @@ def _field_heading(raw: str) -> bool:
 
 
 def _number_field(value):
+    """One written number; a field writing two numbers leaves the part undetermined (product owner, 2026-12-04)."""
     raw = str(value or "").strip()
-    return raw if raw and pair_identity(raw) and not _field_heading(raw) and not re.search(r"[:：\n]", raw) else None
+    return raw if raw and pair_identity(raw) and not _field_heading(raw) and not re.search(r"[:：\n]", raw) and len(parts_in(raw)) <= 1 else None
 
 
 class Rows(TableRead):
@@ -1149,7 +1152,7 @@ class Rows(TableRead):
                         unresolved.append(f"{label}未能从表头确认唯一物料编号，也没有逐行的物料栏")
                         continue
                     theirs = self.project([sheet])
-                    if theirs and project and "".join(theirs.split()) != "".join(project.split()):
+                    if other_project([project], [theirs]):
                         continue
                     matched, rows = False, []
                     for row in section.rows_from(columns):

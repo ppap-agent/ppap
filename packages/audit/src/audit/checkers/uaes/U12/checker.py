@@ -20,6 +20,7 @@ from audit.checker_lib.uaes.special_characteristics import (
     described,
     embedded_graphics,
     filled,
+    header_fields,
     labelled,
     mark_tokens,
     normalized,
@@ -93,8 +94,8 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
         sheet = sheets[0]
         top = required_section(sheet, "特殊特性区").resolved.header_row
         _rows, columns = sheet_extent(sheet)
-        texts = [normalized(cell.value()) for cell in sheet.scan_non_empty(row_min=1, row_max=top, col_min=1, col_max=columns)]
-        absent = [field for field, labels in HEADER_FIELDS.items() if not any(any(normalized(label) in text for label in labels) for text in texts)]
+        named = {field for cell in sheet.scan_non_empty(row_min=1, row_max=top, col_min=1, col_max=columns) for field in header_fields(cell.value())}
+        absent = [field for field in HEADER_FIELDS if field not in named]
         if absent:
             problems.append(f"表头（第1～{top}行）缺{'、'.join(absent)}字段")
     elif reason := form.unreadable():

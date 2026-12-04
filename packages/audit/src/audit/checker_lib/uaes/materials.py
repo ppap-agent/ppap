@@ -19,7 +19,7 @@ from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
 
-from audit.checker_lib.uaes.resources import drawing_for_materials
+from audit.checker_lib.uaes.resources import PREPARED, drawing_for_materials
 from audit.checker_lib.uaes.resources.material_list import PART_NUMBER, SIGNATURES
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import read_visual_fields, transcribe_field
@@ -105,6 +105,7 @@ def label_contains(text: str, spellings: tuple[str, ...]) -> bool:
 def signer_label(text: str, names: tuple[str, ...]) -> str | None:
     """A sign-off label cell: the name alone, optionally with 人/者 and English, never a sentence that mentions it."""
     bare = re.sub(r"[\W_a-z0-9]+", "", text)
+    bare = PREPARED.get(bare, bare)
     for name in names:
         if bare in {compact(name), compact(name) + "人", compact(name) + "者"}:
             return name
@@ -129,6 +130,15 @@ TITLE = {
     "project": {"项目", "项目编号", "uaes项目编号", "project", "projectno.", "projectnumber"},
     "status": {"图纸状态", "drawingstatus"},
 }
+
+
+# 名称/Designation names the part only in the title block (product owner, 2026-12-04). A parts-list column head on the
+# same line as these names a component instead.
+_PARTS_COLUMNS = {"数量", "qty", "quantity", "序号", "位置", "index/po", "pos", "pos.", "单位", "unit"}
+
+
+def _parts_column(box: Any, lines: list) -> bool:
+    return any(compact(text) in _PARTS_COLUMNS and abs(other.y0 - box.y0) <= box.height for other, text in lines)
 
 
 def title_key(label: Any) -> str | None:
@@ -316,7 +326,8 @@ def _page(read_image, item: Any, page: Any, cites: list) -> dict[str, Any]:
     if not lines or page.rotation or any(fitz.Rect(image["bbox"]).get_area() >= 0.9 * page.rect.get_area() for image in page.get_image_info()):
         return {"kind": "unknown", "where": f"{where}（无可用文字层或页面已旋转，未读）"}
     # A title block in the text layer: an explicit drawing heading or a scale and sheet/version grid, with labelled fields.
-    values = {field: pdf_field(lines, labels, numbers=field == "number") for field, labels in TITLE.items()}
+    title = [(box, text) for box, text in lines if title_key(re.split("[:：]", text, maxsplit=1)[0]) != "name" or not _parts_column(box, lines)]
+    values = {field: pdf_field(title if field == "name" else lines, labels, numbers=field == "number") for field, labels in TITLE.items()}
     headings = {compact(text) for _, text in lines}
     layout = bool(headings & DRAWING_TITLE or headings & {"scale", "比例"} and headings & {"版本", "version", "sheet", "页次"})
     if layout and (values["number"] or values["part_number"]) and len(values["name"]) == 1:

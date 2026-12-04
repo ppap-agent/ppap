@@ -21,7 +21,7 @@ from documents.original import Original
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts, other_project, parts_in
+from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts, header_label, other_project, parts_in
 from audit.checker_lib.uaes.materials import drawing_identity, drawing_pages
 from audit.checker_lib.uaes.resources import combine, drawing_for_materials, flowchart_counterpart, pfmea_counterpart, pgqp1, pgqp1_counterpart
 from audit.checker_lib.uaes.resources import control_plan as resources
@@ -638,24 +638,8 @@ class History(NamedTuple):
     place: str = ""
 
 
-def _label(value, aliases):
-    """Return whether the cell has an independent label and any inline value, never match nested text."""
-    if value is None:
-        return False, ""
-    left, *right = re.split(r"[:：]", str(value).strip(), maxsplit=1)
-    key = _fold(left)
-    options = tuple(_fold(alias) for alias in aliases)
-    if key not in options:
-        # A bilingual form prints the translation next to the exact Chinese label.
-        zh = _cjk(left)
-        # The Chinese label itself may contain punctuation ("产品名称/描述(Part name/description)").
-        if not zh or zh not in {_cjk(option) for option in options} or not any(char.isascii() and char.isalpha() for char in left):
-            return False, ""
-    return True, right[0].strip() if right else ""
-
-
 def _label_cell(value):
-    return any(_label(value, (key,))[0] for key in _LABEL_KEYS)
+    return any(header_label(value, (key,))[0] for key in _LABEL_KEYS)
 
 
 class DrawingFeature(NamedTuple):
@@ -1266,7 +1250,7 @@ class PlanFacts(TableRead):
         rows, cols = sheet_extent(sheet)
         end = min(rows, stop) if stop is not None else rows
         for cell in sheet.scan_non_empty(row_min=1, row_max=end, col_min=1, col_max=cols):
-            whole, inline = _label(cell.value(), aliases)
+            whole, inline = header_label(cell.value(), aliases)
             if not whole:
                 continue
             row, col = cell.row_index, cell.col_index
@@ -1373,7 +1357,7 @@ class PlanFacts(TableRead):
             text = drawing[0].get_text()
         for line in text.splitlines():
             for key, aliases in _DRAWING_FIELDS.items():
-                present, value = _label(line, aliases)
+                present, value = header_label(line, aliases)
                 if present and value:
                     data[key].add(value)
         if data["part"] and data["name"] and data["project"] and (data["review"] or data["issue"] or data["drawn"]):

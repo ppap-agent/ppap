@@ -10,6 +10,9 @@ from documents.pdf import GroupingMode, GroupingSpec, OutputSpec, PdfSpec, Stitc
 
 from audit.engine.rule_engine.contracts import RuleResource, RuleResourceModel, index_rule_resource
 
+# "作成"/"作成者" in a header or signature area are the preparer, 编制 (product owner, 2026-12-04).
+PREPARED = {"作成": "编制", "作成者": "编制"}
+
 # Correctness first: search headers and scan rows over the whole used sheet, never a small
 # window. A sheet formatted to its last row reports a near-infinite used range, so cap at 10,000.
 WHOLE_SHEET_ROWS = 10_000

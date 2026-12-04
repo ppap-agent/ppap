@@ -81,13 +81,33 @@ _CODE = r"(?:[1235sdf]|cc|sc(?:/[12])?|yc|ys|★)"
 _CLASS_SUFFIX = re.compile(rf"(?<=[一-鿿\s,，、]){_CODE}(?:[\s,，、]+{_CODE})*\s*(?=[（(]|$)", re.I)
 
 
-# The header fields SCL:1 names, by the labels the lists write them under.
+# The header fields SCL:1 names, by the labels the lists write them under. "编制者"/"Prepared By"/"Made by"/"作成"/
+# "作成者" are the preparer in a header or signature area (product owner, 2026-12-04).
 HEADER_FIELDS = {
     "零件号": ("零件号", "零件编号", "物料编号", "partno", "partnumber", "产品件号", "code"),
     "零件名称": ("零件名称", "产品名称", "物料名称", "partname", "name"),
-    "版次或日期": ("版次", "版本", "rev", "日期", "date"),
-    "编制人": ("编制", "prepared", "madeby", "编制人"),
+    "版次或日期": ("版次", "版本", "rev", "revision", "release", "日期", "date", "修订日期", "revisiondate", "releasedate"),
+    "编制人": ("编制", "prepared", "madeby", "编制人", "编制者", "preparedby", "作成", "作成者"),
 }
+# "code" and "name" name the part only beside 零件号 or a part name in the same head ("产品名称/零件号 Name / Code").
+_PART_HEAD_ONLY = ("code", "name")
+
+
+def header_fields(value: Any) -> set[str]:
+    """The HEADER_FIELDS a header cell names (product owner, 2026-12-04): a segment of the cell, split at "/" and line
+    breaks and taken before any inline value ("编制：张三"), or the Chinese or the Latin part of a bilingual segment, is
+    one of the labels as a whole. "Supplier Name", "SPPC Name" and "供应商名称/代码 Supplier Name/ Code" name no part
+    field."""
+    segments: set[str] = set()
+    for piece in re.split(r"[/\n]", unicodedata.normalize("NFKC", "" if value is None else str(value))):
+        whole = normalized(piece.split(":", 1)[0]).strip(".")
+        zh = "".join(char for char in whole if "一" <= char <= "鿿")
+        latin = "".join(char for char in whole if not "一" <= char <= "鿿").strip(".")
+        segments |= {whole, zh, latin} - {""}
+    named = {field for field, labels in HEADER_FIELDS.items() if segments & {label for label in labels if label not in _PART_HEAD_ONLY}}
+    if named & {"零件号", "零件名称"}:
+        named |= {field for field, labels in HEADER_FIELDS.items() if segments & {label for label in labels if label in _PART_HEAD_ONLY}}
+    return named
 
 
 def normalized(value: Any) -> str:
@@ -359,8 +379,9 @@ _COMBINED_LABELS = {"产品名称", "零件名称", "name", "partname"}
 
 
 def number_label(value, *, combined=False):
+    """A part number head, every "/"-segment a known label; a bare "Code" or "Name / Code" is not one (_PART_HEAD_ONLY)."""
     tokens = {normalized(x).rstrip(":.") for x in re.split(r"[/／\n]+", str(value or "").strip())} - {""}
-    return bool(tokens & _NUMBER_LABELS) and tokens <= (_NUMBER_LABELS | _COMBINED_LABELS if combined else _NUMBER_LABELS)
+    return bool(tokens & _NUMBER_LABELS) and tokens <= (_NUMBER_LABELS | _COMBINED_LABELS if combined else _NUMBER_LABELS) and bool(tokens - set(_PART_HEAD_ONLY))
 
 
 def row_numbers(row, columns):
@@ -405,7 +426,7 @@ def labelled_parts(path: str):
                     lines = block.splitlines()
                     for n, line in enumerate(lines):
                         label, _, inline = line.replace("：", ":").partition(":")
-                        if number_label(label) and normalized(label) != "code":
+                        if number_label(label):
                             value = inline.strip() or (lines[n + 1].strip() if n + 1 < len(lines) else "")
                             for number in labelled_number(value):
                                 yield number, {"kind": "pdf_region", "page": page.number + 1, "bbox": bounds}
@@ -422,7 +443,7 @@ def labelled_parts(path: str):
             text = str(cell.value or "").strip()
             # Bilingual labels often print a colon after each language.
             label, _, inline = re.sub(r"[:：]\s*\n", "\n", text).replace("：", ":").partition(":")
-            if not number_label(label) or normalized(label) == "code":
+            if not number_label(label):
                 continue
             source = cell
             if not inline.strip():

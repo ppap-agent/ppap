@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from audit.checker_lib.uaes.evidence import OriginalReads
+from audit.checker_lib.uaes.resources import PREPARED
 from audit.checker_lib.uaes.scoped_text import read_facts
 from audit.engine.rule_engine import GuardStop
 from audit.tools.compare import compact
@@ -45,6 +46,7 @@ def signer(text: str) -> str | None:
     """A sign-off label: the name alone, with 人/者 or English, never a sentence that mentions it."""
     bare = re.sub(r"[\W_a-z0-9]+", "", compact(text))
     bare = re.sub(r"^(?:供应商|供方)", "", bare)
+    bare = PREPARED.get(bare, bare)
     return next((name for name in SIGNERS if bare in {name, name + "人", name + "者"}), None)
 
 

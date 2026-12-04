@@ -59,6 +59,8 @@ SUPPLIER_COMBINED = ("一级供应商名称及代码", "供应商名称及代码
 SUPPLIER_ROLES = ("一级供应商名称", "一级供应商代码")
 
 
+# 「供应商名称」 is the 一级供应商 above the table and the 分供方 in the table's column heads (product owner, 2026-12-04):
+# HEADER_REQUIRED reads only the rows above the table head, RECORD_REQUIRED only the head rows, never the other area.
 HEADER_REQUIRED = {
     "总成零件号": ("总成零件号", "零件号", "PartNo"),
     "零件名称": ("零件名称", "PartName"),

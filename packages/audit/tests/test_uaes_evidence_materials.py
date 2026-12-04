@@ -28,7 +28,7 @@ def _cited(result):
 def test_empty_fields_cite_their_cells(tmp_path):
     result = _check(tmp_path, [[1, "图", "ALSI12", None]])
     assert result.status == "NG"
-    assert "表头IMDS表单ID号" in result.suggestions and "第4行供应商" in result.suggestions
+    assert "表头IMDS表单ID号" in result.suggestions and "第4行“供应商”未填" in result.suggestions
     assert {"B2", "D4"} <= set(_cited(result))
 
 

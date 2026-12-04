@@ -98,6 +98,14 @@ PDF_SPECS = (
     PER_PAGE,
 )
 
+# A Cgk record heads each of its areas in its own column: "测量设备 Measurement equipment", "特性参量Characteristic",
+# "标准件standard". Some bilingual labels name a field only inside one area (product owner, 2026-12-04); compared as
+# whole labels, colons aside. The standard area names its master part, never the measured part or the gauge.
+REPORT_AREAS = {"equipment": ("测量设备",), "characteristic": ("特性参量",), "standard": ("标准件",)}
+EQUIPMENT_GAUGE_NAME = ("名称 Object",)
+CGK_CHARACTERISTIC_PART_NUMBER = ("测量对象 Measur. Object",)
+CHARACTERISTIC_PART_NAME = ("名称 Designation",)
+
 # Report header labels, as written beside their values.
 GAUGE_NAME = ("量具名称", "Measure name", "gauge name 量具名称", "Applicable Gage", "Gage Name")
 GAUGE_NUMBER = ("量具编号", "Measure no", "量具编号 gauge No.", "Gage Number", "Gage No")

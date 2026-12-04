@@ -85,8 +85,9 @@ def _text_count(raw: Any) -> Decimal | None:
 
 
 # These are document labels, not inferred classifications of a filename or an operation.
+# "部品番号 Part No." is the Japanese/English form of 零件号 (product owner, 2026-12-04).
 
-_PART = ("零件号码", "零件号", "Part No/零件号:", "Part number")
+_PART = ("零件号码", "零件号", "Part No/零件号:", "Part number", "部品番号 Part No.")
 
 
 _SET = ("报告组号", "报告套号", "总报告编号", "报告套件编号", "report set id", "master report number")

@@ -356,7 +356,8 @@ class InspectionReports:
             for sheet in Table(ctx).find_sheets(title, on_missing=Decision.IGNORE):
                 for cell in filled_cells(sheet, row_max=6):
                     match = re.match(r"\s*(.+?)\s*[:：]\s*(.+)", cell_text(cell), re.S)
-                    if match and compact(match.group(1)) == compact("Part Number/零件号"):
+                    # "零件号/Subject Number" is the same field on the F-PU-207 form (product owner, 2026-12-04).
+                    if match and compact(match.group(1)) in {compact("Part Number/零件号"), compact("零件号/Subject Number")}:
                         parts.add(match.group(2).strip())
                         self.tables.cite(sheet, cell.row_index, cell.col_index)
                     if match and compact(match.group(1)) == compact("Part Name/零件名称"):
