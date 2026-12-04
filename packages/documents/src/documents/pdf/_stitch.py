@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -21,6 +22,8 @@ class StitchOutcome:
     stop_reason: StopReason | None = None
     large_y_gap: float | None = None
     large_y_gap_threshold: float | None = None
+    # Pages (page_index) whose first row was dropped as a repeat of the first page's heading.
+    dropped_headings: tuple[int, ...] = ()
 
 
 def stitch_pages_with_outcome(
@@ -64,6 +67,9 @@ def _stack_rows(
         raise ValueError("stitched target columns must contain at least two boundaries")
     max_cell_col = max(0, len(target_cols) - 2)
 
+    first_grid = successful_results[0].table_grid
+    heading = [_row_texts(first_grid, row) for row in range(len(first_grid.rows) - 1)]
+    dropped_headings: list[int] = []
     total_rows = 0
     combined_cells: list[CellRegion] = []
     consumed_page_count = 0
@@ -79,9 +85,10 @@ def _stack_rows(
             consumed_page_count = idx + 1
             continue
 
-        skip_local_rows = 1 if (stitch.drop_repeated_header and idx > 0) else 0
+        skip_local_rows = 1 if (stitch.drop_repeated_header and idx > 0 and _repeats_heading(_row_texts(grid, 0), heading)) else 0
         if skip_local_rows >= rows_in_grid:
             consumed_page_count = idx + 1
+            dropped_headings.append(page_result.page_index)
             continue
 
         if previous_stitched_page is not None:
@@ -141,6 +148,8 @@ def _stack_rows(
         combined_cells.extend(remapped_page_cells)
         total_rows += rows_in_grid - skip_local_rows
         consumed_page_count = idx + 1
+        if skip_local_rows:
+            dropped_headings.append(page_result.page_index)
         previous_stitched_page = page_result
 
     combined_rows = [float(i) for i in range(total_rows + 1)]
@@ -151,7 +160,29 @@ def _stack_rows(
         stop_reason=stop_reason,
         large_y_gap=large_y_gap,
         large_y_gap_threshold=large_y_gap_threshold,
+        dropped_headings=tuple(dropped_headings),
     )
+
+
+_DIGITS = re.compile(r"\d")
+
+
+def _row_texts(grid: TableGrid, row: int) -> tuple[str, ...]:
+    """The written cells starting on one row, left to right, whitespace removed."""
+    cells = sorted((cell for cell in grid.cells if cell.row_start == row), key=lambda cell: cell.col_start)
+    return tuple(text for text in ("".join(cell.content.split()) for cell in cells) if text)
+
+
+def _repeats_heading(row: tuple[str, ...], heading: list[tuple[str, ...]]) -> bool:
+    """A later page's first row repeats the first page's heading when it is blank, reads the same as a row of the first
+    page, or reads as the first page's first row but for its digits (a page counter such as 2/4). Any other first row is
+    data and is kept."""
+    if not row or row in heading:
+        return True
+    if not heading:
+        return False
+    loose = [_DIGITS.sub("", text) for text in row]
+    return any(loose) and loose == [_DIGITS.sub("", text) for text in heading[0]]
 
 
 def _successful_grids(page_results: list[PageExtraction]) -> list[TableGrid]:

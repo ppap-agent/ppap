@@ -160,13 +160,12 @@ def converted_cell_sources(extraction: Any) -> dict[tuple[int, int, int], tuple[
 
     sources: dict[tuple[int, int, int], tuple[int, list[float]]] = {}
     groups = [group for group in extraction.groups if group.success and group.table_grid is not None]
-    skip_headers = extraction.spec.stitch.drop_repeated_header
     for sheet, group in enumerate(groups):
         offset = 0
         pages = [page for page in group.page_results if page.success and page.page_index in group.pages]
-        for index, page in enumerate(pages):
+        for page in pages:
             grid = page.table_grid
-            skip = int(skip_headers and index > 0)
+            skip = int(page.page_index in group.dropped_headings)
             boundaries = _build_boundary_index_map(grid.cols, group.table_grid.cols)
             for cell in grid.cells:
                 if cell.row_end < skip:

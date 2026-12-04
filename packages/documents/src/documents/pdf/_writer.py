@@ -316,15 +316,13 @@ def _build_group_page_layouts(group: GroupExtraction) -> dict[int, dict[str, int
     page_results.sort(key=lambda item: page_order[item.page_index])
 
     row_counts = [max(0, len(page_result.table_grid.rows) - 1) for page_result in page_results]
-    target_rows = max(0, len(group.table_grid.rows) - 1)
-    use_header_drop = _infer_header_drop(target_rows=target_rows, row_counts=row_counts)
     target_col_count = max(1, len(group.table_grid.cols) - 1)
 
     layouts: dict[int, dict[str, int | list[float]]] = {}
     row_offset = 0
     for index, page_result in enumerate(page_results):
         row_count = row_counts[index]
-        skip_rows = 1 if (use_header_drop and index > 0 and row_count > 0) else 0
+        skip_rows = 1 if (page_result.page_index in group.dropped_headings and row_count > 0) else 0
         layouts[page_result.page_index] = {
             "rows": page_result.table_grid.rows,
             "cols": page_result.table_grid.cols,
@@ -335,18 +333,6 @@ def _build_group_page_layouts(group: GroupExtraction) -> dict[int, dict[str, int
         row_offset += max(0, row_count - skip_rows)
 
     return layouts
-
-
-def _infer_header_drop(*, target_rows: int, row_counts: list[int]) -> bool:
-    if len(row_counts) <= 1:
-        return False
-    without_drop = sum(row_counts)
-    with_drop = without_drop - (len(row_counts) - 1)
-    if target_rows == with_drop:
-        return True
-    if target_rows == without_drop:
-        return False
-    return target_rows <= with_drop
 
 
 def _safe_get_image_rects(page: Any, xref: int) -> list[Any]:
@@ -549,14 +535,11 @@ def _build_group_sheet_metrics(group: GroupExtraction) -> tuple[list[float], lis
         return (col_units, fallback_rows)
 
     page_results.sort(key=lambda item: page_order[item.page_index])
-    row_counts = [max(0, len(page_result.table_grid.rows) - 1) for page_result in page_results]
-    target_rows = max(0, len(group.table_grid.rows) - 1) if group.table_grid is not None else 0
-    use_header_drop = _infer_header_drop(target_rows=target_rows, row_counts=row_counts)
 
     row_units: list[float] = []
-    for idx, page_result in enumerate(page_results):
+    for page_result in page_results:
         rows = page_result.table_grid.rows
-        skip_rows = 1 if (use_header_drop and idx > 0) else 0
+        skip_rows = 1 if page_result.page_index in group.dropped_headings else 0
         for row_idx in range(skip_rows, len(rows) - 1):
             unit = max(2.0, float(rows[row_idx + 1] - rows[row_idx]))
             row_units.append(unit)

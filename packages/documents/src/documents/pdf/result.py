@@ -54,6 +54,8 @@ class GroupExtraction:
     sheet_name: str | None = None
     group_label: str | None = None
     group_diagnostics: tuple[str, ...] = ()
+    # Pages (page_index) whose first row the stitcher dropped as a repeated heading; every row of the other pages is kept.
+    dropped_headings: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -116,6 +116,8 @@ class ExtractionSpec:
 @dataclass(frozen=True)
 class StitchSpec:
     mode: StitchMode = StitchMode.STACK_ROWS
+    # Drop a later page's first row when it repeats the first page's heading (blank, the same as a first-page row, or the
+    # first row but for its digits); any other first row is data and is kept.
     drop_repeated_header: bool = True
     column_policy: ColumnPolicy = ColumnPolicy.FIRST_PAGE
     split_on_large_y_gap: bool = True

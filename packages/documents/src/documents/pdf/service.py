@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from ..table.models import TableGrid
@@ -301,6 +302,7 @@ def _run_group(
                     sheet_name=_group_sheet_name(spec, group_index + split_index, consumed_pages, group_label),
                     group_label=group_label,
                     group_diagnostics=tuple(chunk_diagnostics),
+                    dropped_headings=outcome.dropped_headings,
                 )
             )
             cursor += consumed_page_count
@@ -316,18 +318,10 @@ def _run_group(
                 *last_group.group_diagnostics,
                 f"best_effort retained trailing pages without usable grids: {trailing_pages}",
             ]
-            split_groups[-1] = GroupExtraction(
-                group_index=last_group.group_index,
-                pages=last_group.pages,
-                strategy=last_group.strategy,
-                success=last_group.success,
+            split_groups[-1] = replace(
+                last_group,
                 page_results=extended_page_results,
-                table_grid=last_group.table_grid,
-                cells_count=last_group.cells_count,
                 intersections_count=sum(result.intersections_count for result in extended_page_results),
-                error_message=last_group.error_message,
-                sheet_name=last_group.sheet_name,
-                group_label=last_group.group_label,
                 group_diagnostics=tuple(extended_diagnostics),
             )
         return split_groups
@@ -403,22 +397,7 @@ def _group_sheet_name(spec: PdfSpec, group_index: int, pages: tuple[int, ...], g
 def _reindex_groups(groups: list[GroupExtraction], spec: PdfSpec) -> list[GroupExtraction]:
     reindexed: list[GroupExtraction] = []
     for new_index, group in enumerate(groups):
-        reindexed.append(
-            GroupExtraction(
-                group_index=new_index,
-                pages=group.pages,
-                strategy=group.strategy,
-                success=group.success,
-                page_results=group.page_results,
-                table_grid=group.table_grid,
-                cells_count=group.cells_count,
-                intersections_count=group.intersections_count,
-                error_message=group.error_message,
-                sheet_name=_group_sheet_name(spec, new_index, group.pages, group.group_label),
-                group_label=group.group_label,
-                group_diagnostics=group.group_diagnostics,
-            )
-        )
+        reindexed.append(replace(group, group_index=new_index, sheet_name=_group_sheet_name(spec, new_index, group.pages, group.group_label)))
     return reindexed
 
 

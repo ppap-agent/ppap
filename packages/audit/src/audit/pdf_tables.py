@@ -88,12 +88,12 @@ def _prepare_with(path: str, original: dict[str, Any], limits: ReadLimits, spec:
                 item["state"] = "unknown_conversion_source"
         offset = 0
         pages = [page for page in group.page_results if page.success and page.page_index in group.pages]
-        for index, page in enumerate(pages):
+        for page in pages:
             source = originals[page.page_index + 1]
             source_grid = page.table_grid
             if source["rows"] != len(source_grid.rows) - 1 or source["cols"] != len(source_grid.cols) - 1:
                 raise ValueError("PDF original grid changed during preparation")
-            skip = int(converted.extraction.spec.stitch.drop_repeated_header and index > 0)
+            skip = int(page.page_index in group.dropped_headings)
             boundaries = _build_boundary_index_map(source_grid.cols, grid.cols)
             for cell in source_grid.cells:
                 if cell.row_end < skip:
