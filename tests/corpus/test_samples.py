@@ -1,11 +1,8 @@
 """UAES 样本按零件目录整批运行（含缺陷样本），产出预检与审核结果。
 
-真值比对在 ``test_cases.py``（人工真值）；这里只确认整批跑通，并在设置 ``PPAP_CORPUS_REPORT_DIR`` 时把结果写进报告，
-供与评测集做差异分析：``python -m corpus_contracts.uaes_evaluation <报告目录>``。
+这里只确认整批跑通；与修订基准的差异用 ``corpus_contracts.candidate_run --benchmark`` 和 ``benchmark_diff`` 分析。
 """
 
-import json
-import os
 from pathlib import Path
 
 from corpus_contracts.uaes_samples import Batch, batches, run_batch
@@ -24,9 +21,3 @@ def pytest_generate_tests(metafunc):
 def test_sample_batch_runs_through_the_product_path(audit_case: Batch, model_replay):
     report = run_batch(audit_case)
     assert {row["source"] for row in report if row["kind"] == "precheck"} == {str(path.relative_to(Path(__file__).resolve().parents[2])) for path in audit_case.files}
-    directory = os.environ.get("PPAP_CORPUS_REPORT_DIR")
-    if directory:
-        path = Path(directory)
-        path.mkdir(parents=True, exist_ok=True)
-        with (path / f"samples-{os.getpid()}.jsonl").open("a", encoding="utf-8") as output:
-            output.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in report)

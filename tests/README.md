@@ -72,15 +72,10 @@ uv run --no-sync pytest tests/integration/product
 
 规则原文和人工结果是开发 Checker 的依据。实现修改可保留人工判定上下文，但完整 Suite／程序／输入摘要仍改变。规则、附录或绑定改变时，旧人工真值不能直接沿用；须独立重审并在带 `Oracle-Basis:` 依据的单独提交中更新 `<客户>-reviewed-rules.json` 及必要的人工答案，不能与实现或原件内容改动混在一起。`<客户>-cases.csv` 里的原件／文件身份、角色和 Suite／Binding 关联修改也遵循同一独立复核流程，不能把旧答案直接改绑到另一个已存在的来源。行序与 Binding 条款顺序不改变关联。完整规则正文比较是有意保守的，正文里的描述或来源元数据变化也需要显式复核。运行时按显式 Binding 调用实现，不按规则文字猜测方法。
 
-`UAES 评测集.xlsx` 是 V3.33 产品资料包随附的 UAES 评测集（预检 58 行、审核 186 行，双层表头）。它是另一位评审给的参考判断，不是真值；按条文核实后的订正与理由记在 [`评测集订正.md`](../assets/corpus/评测集订正.md)。[`uaes_evaluation`](corpus/contracts/src/corpus_contracts/uaes_evaluation.py) 只读载入：工作簿按摘要固定版本，标准答案原样返回；存储地址的旧前缀 `../02_受审文件/` 按声明映射到 `uaes/samples/<零件>/测试文件/…`，缺陷样本在 `uaes/samples/<零件>/缺陷样本(-test-)/…`，不复制受审文件。
-
-评测集用来分析样本运行结果与另一份人工判断的差异，自己不提交批次、不调用模型、不录回放，也不是必须通过的测试。审核明细的规则编号是资料包规则执行包的 rule_id，[`uaes-evaluation-rules.csv`](corpus/uaes-evaluation-rules.csv) 记录它与 v0.0 条款号的对应（按文件类型与条款序，U08 没有第 5 条），只含编号不含规则原文。已安装叶子用的是 v1.0 条款号，所以审核明细目前逐行记为“无法比较”，预检部分照常比对；是否改按 v1.0 条款对应尚未决定。
-
-样本运行 [`test_samples.py`](corpus/test_samples.py)（[`uaes_samples`](corpus/contracts/src/corpus_contracts/uaes_samples.py)）把每个零件目录 `uaes/samples/<零件>/测试文件` 按产品路径整批提交一次：文件检查、上传识别、预检（含内容级）、已匹配文件全部审核，`比对文件/` 一并提交为比对件。每份缺陷样本单独成批，沿用正常批次并换掉它对应的正常件（缺陷样本是文件夹时换掉同类目的全部正常件）。它只确认整批跑通，设置 `PPAP_CORPUS_REPORT_DIR` 时把每份文件的预检结果和全部条款结论写进报告。差异分析逐行比对，样本运行没有产出的行记为无法比较，`待裁决` 与自由文字列同样不判分，问题等级按 致命=A、主要=B、次要=C 比对条款默认严重程度：
+样本运行 [`test_samples.py`](corpus/test_samples.py)（[`uaes_samples`](corpus/contracts/src/corpus_contracts/uaes_samples.py)）把每个零件目录 `uaes/samples/<零件>/测试文件` 按产品路径整批提交一次：文件检查、上传识别、预检（含内容级）、已匹配文件全部审核，`比对文件/` 一并提交为比对件。每份缺陷样本单独成批，沿用正常批次并换掉它对应的正常件（缺陷样本是文件夹时换掉同类目的全部正常件）。它只确认整批跑通；结论与修订基准的差异用 `corpus_contracts.candidate_run --benchmark` 与 `benchmark_diff` 分析：
 
 ```sh
-PPAP_CORPUS_REPORT_DIR=.log/samples-report uv run --no-sync pytest tests/corpus/test_samples.py
-uv run --no-sync python -m corpus_contracts.uaes_evaluation .log/samples-report
+uv run --no-sync pytest tests/corpus/test_samples.py
 ```
 
 本机直接跑样本、候选检查程序或回放读取时，先用 [`in-app-image.sh`](corpus/in-app-image.sh) 放进本地 `ppap-app` 镜像里跑：和线上 Worker 同一个 LibreOffice 与转换沙箱（Excel 原件渲染、EMF 和旧格式转换在 macOS 宿主上会失败），当前代码只读挂载，平台模型取根目录 `.env` 的 `PPAP_MODEL_TEXT_*`、`PPAP_MODEL_VISION_*`，推理强度取 `deploy/tke/current.yaml`（与线上一致）。镜像依赖要与当前 `uv.lock` 一致，不一致时先重建镜像。
@@ -93,7 +88,7 @@ tests/corpus/in-app-image.sh -m corpus_contracts.candidate_run <候选叶子目�
 
 `replay/<客户>/<组合>.json` 是录制的模型回答，记录模型看到的文字、图片尺寸和回答，可以直接阅读。
 
-这些 CSV 是带 BOM 的 UTF-8，可用 Excel 打开，改动在 PR 中逐行可审。CI 的 `check_oracle_changes` 守护全部九个文件，按三家合起来的真值、文件绑定和复核语义判断：只在文件之间搬动的行不算改动，任何答案、绑定或复核语义的变化都须单独提交并写明 `Oracle-Basis:`。缺原件、重复行、公式、未知取值都在执行前报错。
+这些 CSV 是带 BOM 的 UTF-8，可用 Excel 打开，改动在 PR 中逐行可审。CI 的 `check_oracle_changes` 守护理想、蔚来的全部六个文件，按两家合起来的真值、文件绑定和复核语义判断：只在文件之间搬动的行不算改动，任何答案、绑定或复核语义的变化都须单独提交并写明 `Oracle-Basis:`。缺原件、重复行、公式、未知取值都在执行前报错。
 
 [`test_cases.py`](corpus/test_cases.py) 是唯一的表驱动 runner，每次执行完整组合。`--dataset` 选数据集，`--ftype` 按组合划分（含 PDF 的组合只属于 pdf），`-k` 选组合。[`regressions/`](corpus/regressions) 放针对具体原件或路径的回归，[`psw/`](corpus/psw) 在专用镜像中运行。
 
