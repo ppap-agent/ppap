@@ -73,7 +73,7 @@ uv run --no-sync python bench/pure-audit/eval.py report bench/pure-audit/runs/tr
 一次运行是一个以运行名命名的容器（`pure-audit-<名称>`）。加 `--detach` 起了就返回，之后它不依赖启动它的终端或会话。
 
 ```bash
-uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --all --reading-from m4-it1 --name m6 --detach
+uv run --no-sync python bench/pure-audit/eval.py run --revision m6 --all --name m6 --detach
 ```
 
 | 命令 | 作用 |

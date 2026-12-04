@@ -13,8 +13,6 @@ const FIRST_START = [
   '--revision',
   `m${PLAN.revision}`,
   '--all',
-  '--reading-from',
-  'm4-it1',
   '--name',
   RUN,
   '--concurrency',
