@@ -195,4 +195,4 @@ audit_round
 
 ## 前端
 
-以当前确认的设计稿为准；颜色、字体、圆角只改 `apps/web/tokens/`；页面数据先找现有接口；不给用户看内部信息；替换时直接删除旧页面；验收看真实构建产物。完整规则见 [apps/web/README.md](apps/web/README.md#前端规则)。
+以当前确认的设计稿为准；颜色、字体、圆角只改 `apps/web/tokens/`；页面数据先找现有接口；不给用户看内部信息；替换时直接删除旧页面；验收看真实构建产物。改页面按 `product-design-loop` 技能，委派网页工作时在给子代理的说明里点名该技能并写明在构建镜像里验收。完整规则见 [apps/web/README.md](apps/web/README.md#前端规则)。
