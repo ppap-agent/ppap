@@ -146,12 +146,16 @@ CI 和开发环境的模型用量属于开发预算，不设限额。每个样�
 
 `PPAP_MODEL_VISION_REASONING_EFFORT` 只用于视觉请求。实际强度进入授权身份、OCR 配置摘要和 Replay 请求键；其他强度下录的回答不能用来验证新强度。当前 CI 专用 OpenRouter `deepseek/deepseek-v4.1-flash-1017` 已用合成图像核验 `reasoning.effort=none`，仍使用 4096 输出上限和零自动重试。更换端点或模型须先核对其支持的参数。
 
-CI 把新回答放进任务产物的 `replay/`。下载后提交，之后的运行就不再调用这些请求：
+CI 把新回答放进任务产物的 `replay/`；产物里每个文件已含仓里原有录制加本次新回答，直接覆盖即可。下载后提交，之后的运行就不再调用这些请求；提交前用 `PPAP_CORPUS_OFFLINE=1` 跑受影响的用例，确认全部命中：
 
 ```sh
 gh run download <run-id> --pattern 'corpus-*' --dir /tmp/corpus-replay
 for dir in /tmp/corpus-replay/*/replay; do cp -R "$dir"/. assets/corpus/replay/; done
 ```
+
+改了发给模型的请求（提示词、条文摘录、文字抽取）或增减了用例文件，就用改动后第一次通过的 CI 补录。Corpus 产物里 `replay/` 不为空，说明这次有实时调用，该补录。不补的话每次 CI 都实时调用，模型服务偶发拒绝就会让无关提交变红，重跑后换一批文件失败。
+
+识别失败时先看日志 `recognition step … failed: code=… http=…`：`provider_status http=429` 是限流，`http=5xx` 是服务端故障，`timeout` 才是超时。对策是补录回放或处理服务端问题，不加重试、不调大超时。
 
 录制回答与原件不符时，保留录制资产和失败结果，定位输入或取证缺口；不要手改回答来匹配 Oracle。新的视觉验证使用明确的新运行，不能反复重试直到通过。
 
