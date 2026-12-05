@@ -103,7 +103,7 @@ def pi(
     answers_for: tuple[str, ...] = (),
     on_answer: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """One auditor at work until it finishes or its time is up. Returns what the step cost.
+    """One auditor at work until it finishes or its time is up (``seconds``; 0 is no limit). Returns what the step cost.
 
     The session runs in the batch directory, like every other of the batch, and keeps its records in
     ``work``. ``closing`` gives the same auditor one more turn after its time ran out: it keeps
@@ -129,8 +129,8 @@ def pi(
         "AUDIT_ANSWERS_FOR": ",".join(answers_for or (phase,)),
         "AUDIT_CACHE": str(batch / "cache"),
         "AUDIT_DOSSIER": str(batch / "dossier.jsonl"),
-        "AUDIT_DEADLINE": str(time.time() + seconds - GRACE),
-        "AUDIT_SECONDS": str(seconds - GRACE),
+        # Without a limit nothing counts down: ``look`` tells the time left only when there is a deadline.
+        **({"AUDIT_DEADLINE": str(time.time() + seconds - GRACE), "AUDIT_SECONDS": str(seconds - GRACE)} if seconds else {}),
         "PI_OFFLINE": "1",
         "PI_TELEMETRY": "0",
     }
@@ -142,7 +142,7 @@ def pi(
         process = subprocess.Popen(command, cwd=batch, env=environment, stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True)
         try:
             if on_answer is None:
-                process.wait(timeout=seconds)
+                process.wait(timeout=seconds or None)
             else:
                 _wait_for_answer(process, output, seconds, on_answer)
         except subprocess.TimeoutExpired:
@@ -198,8 +198,8 @@ def _event(line: str) -> tuple[dict[str, Any], str]:
 
 
 def _wait_for_answer(process: subprocess.Popen[bytes], output: Path, seconds: int, on_answer: Callable[[], None]) -> None:
-    """Wait for the session as ``process.wait(timeout=seconds)`` would, calling ``on_answer`` when its first answer is back."""
-    deadline = time.monotonic() + seconds
+    """Wait for the session as ``process.wait(timeout=seconds)`` would (0: no limit), calling ``on_answer`` when its first answer is back."""
+    deadline = time.monotonic() + seconds if seconds else float("inf")
     position = 0
     while True:
         try:
@@ -234,7 +234,21 @@ def _jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _prompt(name: str, **values: Any) -> str:
-    return (AGENT / f"{name}.md").read_text(encoding="utf-8").format(**values)
+    """A prompt with its values filled in. A line marked 〔限时〕 or 〔不限时〕 is kept only in a sitting
+    with or without a time limit (``seconds`` given or None), the mark taken off."""
+    limited = values.get("seconds") is not None
+    kept = []
+    for line in (AGENT / f"{name}.md").read_text(encoding="utf-8").splitlines(keepends=True):
+        for mark, wanted in (("〔限时〕", True), ("〔不限时〕", False)):
+            if line.startswith(mark):
+                line = line[len(mark) :] if limited == wanted else ""
+        kept.append(line)
+    return "".join(kept).format(**values)
+
+
+def _told(seconds: int) -> int | None:
+    """The limit an auditor is told: a little under the one it is held to; none when there is none."""
+    return seconds - GRACE if seconds else None
 
 
 def _workdir(batch: Path, relative: str, files: list[dict[str, Any]], clause: str = "") -> Path:
@@ -281,7 +295,7 @@ def read_file(batch: Path, number: int, item: dict[str, Any], files: list[dict[s
         return dict(json.loads(kept.read_text(encoding="utf-8")))
     if held(batch):
         return {"held": True, "file": item["name"]}
-    prompt = desk + "\n\n" + _prompt("read", file=item["name"], seconds=options.read_seconds - GRACE)
+    prompt = desk + "\n\n" + _prompt("read", file=item["name"], seconds=_told(options.read_seconds))
     step = pi(batch, work, "read", prompt, options=options, thinking=options.thinking, seconds=options.read_seconds)
     kept.write_text(json.dumps({**step, "file": item["name"]}, ensure_ascii=False), encoding="utf-8")
     return {**step, "file": item["name"]}
@@ -405,21 +419,22 @@ def audit_clause(
             steps.append(pi(batch, work, phase, _prompt("close", clause=clause), options=options, thinking=thinking, seconds=CLOSE, closing=True, session=session, answers_for=answers))
 
     try:
-        sit("audit", opening + _prompt("audit", **brief, seconds=options.seconds - GRACE), options.thinking)
+        sit("audit", opening + _prompt("audit", **brief, seconds=_told(options.seconds)), options.thinking)
         # Still no verdict: the same auditor carries on at the higher effort, with all it has read before it.
         if clause not in task.recorded() and not options.no_focus:
-            seconds = options.seconds - GRACE
+            seconds = _told(options.seconds)
+            early = seconds // 2 if seconds else None
             if any((work / "logs" / "session-audit").glob("*.jsonl")):
-                sit("focus", _prompt("focus", clause=clause, seconds=seconds, early=seconds // 2), options.hard_thinking, carry_on=True)
+                sit("focus", _prompt("focus", clause=clause, seconds=seconds, early=early), options.hard_thinking, carry_on=True)
             else:
                 # The first sitting left no session to carry on (it never started): this one starts from the beginning.
-                sit("focus", opening + _prompt("audit", **brief, seconds=seconds) + "\n\n" + _prompt("focus", clause=clause, seconds=seconds, early=seconds // 2), options.hard_thinking)
+                sit("focus", opening + _prompt("audit", **brief, seconds=seconds) + "\n\n" + _prompt("focus", clause=clause, seconds=seconds, early=early), options.hard_thinking)
         first = task.recorded().get(clause)
         disputed = False
         if first and options.challenge:
-            budget = max(180, options.seconds * 2 // 3)
+            budget = max(180, options.seconds * 2 // 3) if options.seconds else 0
             verdict = json.dumps(first, ensure_ascii=False, indent=1)
-            steps.append(pi(batch, work, "challenge", opening + _prompt("challenge", **brief, verdict=verdict, seconds=budget - GRACE), options=options, thinking=options.thinking, seconds=budget))
+            steps.append(pi(batch, work, "challenge", opening + _prompt("challenge", **brief, verdict=verdict, seconds=_told(budget)), options=options, thinking=options.thinking, seconds=budget))
             second = task.recorded().get(clause)
             # A changed status is a dispute between two auditors: a third settles it on the originals.
             if second and second.get("phase") == "challenge" and second["status"] != first["status"]:
@@ -429,7 +444,7 @@ def audit_clause(
                         batch,
                         work,
                         "arbitrate",
-                        opening + _prompt("arbitrate", **brief, first=verdict, second=json.dumps(second, ensure_ascii=False, indent=1), seconds=options.seconds - GRACE),
+                        opening + _prompt("arbitrate", **brief, first=verdict, second=json.dumps(second, ensure_ascii=False, indent=1), seconds=_told(options.seconds)),
                         options=options,
                         thinking=options.hard_thinking,
                         seconds=options.seconds,
@@ -634,8 +649,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default="local/grok-4.7")
     parser.add_argument("--thinking", default="medium", help="阅卷、审核、质证的推理强度")
     parser.add_argument("--hard-thinking", default="high", help="专审、裁决的推理强度")
-    parser.add_argument("--seconds", type=int, default=600, help="审一条条款的时限；专审、裁决同此，质证为三分之二")
-    parser.add_argument("--read-seconds", type=int, default=360, help="阅卷一份文件的时限")
+    # Quality before time: by default nobody is stopped; a limit is for when time matters more.
+    parser.add_argument("--seconds", type=int, default=0, help="审一条条款的时限，0 为不限；专审、裁决同此，质证为三分之二（至少 180）")
+    parser.add_argument("--read-seconds", type=int, default=0, help="阅卷一份文件的时限，0 为不限")
     parser.add_argument("--concurrency", type=int, default=12, help="同时工作的审核代理数，所有批次合计")
     parser.add_argument("--no-read", action="store_true")
     parser.add_argument("--no-focus", action="store_true")

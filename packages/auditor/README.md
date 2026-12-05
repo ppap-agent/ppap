@@ -32,7 +32,7 @@
 
 ## 流程
 
-调度在宿主这边，每个审核代理只做一件小事，各有时限：
+调度在宿主这边，每个审核代理只做一件小事。默认不限时（质量优先于时间）；给了 `--seconds`、`--read-seconds` 才各有时限：
 
 ```text
 准备 prepare     不用审核模型：转换格式、找出 PDF 的表格和图片，扫描页和图片各由视觉模型转写一次，全批共用
@@ -62,7 +62,7 @@
 ```
 
 ```bash
-python -m auditor.run /work/batch --thinking medium --hard-thinking high --seconds 600 --concurrency 12
+python -m auditor.run /work/batch --thinking medium --hard-thinking high --concurrency 12
 ```
 
 结果写在批次目录的 `results.json`。批次目录里还有：`cache/`（全批共用的渲染、转换和转写）、`dossier.jsonl`（案卷）、`read/NN/`（阅卷）、`audits/NN/<条款>/`（每条条款的工作目录：`logs/` 是各步骤 Pi 的事件，`.audit/` 是看过的范围、记下和被退回的结论）。
