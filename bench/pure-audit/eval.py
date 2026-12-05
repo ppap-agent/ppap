@@ -12,6 +12,7 @@ A run is one container named after it, so it can be left alone and steered from 
     eval.py pause RUN                       wind down: sittings under way finish, no new one starts
     eval.py stop RUN                        stop now: clauses under way are audited again next time
     eval.py resume RUN                      take it up again with the options it was started with
+    eval.py resume RUN --batch NAME ...     take up only these of its batches first; a later resume does the rest
     eval.py finish RUN                      after it ended on its own: keep its log, write the report
 
 A revision's benchmark is audited against the clauses audits use, UAES's rule mainline; its reference judgments are a
@@ -248,7 +249,7 @@ def run(args: argparse.Namespace) -> None:
             "read": not args.no_read,
             "challenge": args.challenge,
             # Everything `resume` needs to start the same run again.
-            "options": {key: value for key, value in vars(args).items() if key not in ("run", "command", "chosen", "rows", "resume", "build", "detach", "repeat", "name")},
+            "options": {key: value for key, value in vars(args).items() if key not in ("run", "command", "chosen", "rows", "resume", "build", "detach", "repeat", "name", "part")},
             "commit": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip(),
         }
         (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -265,6 +266,11 @@ def run(args: argparse.Namespace) -> None:
                         kept.write_text(json.dumps({**json.loads(kept.read_text(encoding="utf-8")), "reused": args.reading_from}, ensure_ascii=False), encoding="utf-8")
                 names[batch] = prepare(given, batch, work)
                 (work / "names.json").write_text(json.dumps(names[batch], ensure_ascii=False, indent=1), encoding="utf-8")
+        # A resume may take up only some of the run's batches first; their folders keep the run's numbering.
+        part = getattr(args, "part", None) or args.batch
+        if unknown := [batch for batch in part if batch not in args.batch]:
+            sys.exit(f"{name} 没有这些批次：{unknown}")
+        numbers = [number for number, batch in enumerate(args.batch, 1) if batch in part]
         # One container for the whole run: every batch draws on the same pool of auditors.
         env_file = _environment(main)
         (out / "hold").unlink(missing_ok=True)
@@ -278,7 +284,7 @@ def run(args: argparse.Namespace) -> None:
         options += [flag for flag, on in (("--no-read", args.no_read), ("--challenge", args.challenge), ("--no-focus", args.no_focus), ("--no-transcribe", args.no_transcribe)) if on]
         try:
             # The container has read the environment file by the time a detached start returns.
-            subprocess.run([*command, image, *(f"/work/run/batch-{number:0{width}d}" for number in range(1, len(args.batch) + 1)), *options], capture_output=True, text=True, check=True)
+            subprocess.run([*command, image, *(f"/work/run/batch-{number:0{width}d}" for number in numbers), *options], capture_output=True, text=True, check=True)
         except subprocess.CalledProcessError as error:
             sys.exit(f"容器没有起来：{error.stderr.strip()[-500:]}")
         finally:
@@ -591,7 +597,7 @@ def resume(args: argparse.Namespace) -> None:
     meta = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     if "options" not in meta:
         sys.exit(f"{args.name} 没有记下启动时的选项（旧运行）；用 run … --resume 接着跑")
-    run(argparse.Namespace(**meta["options"], name=args.name, chosen=meta["rows"], rows=None, resume=True, build=False, detach=not args.wait, repeat=1))
+    run(argparse.Namespace(**meta["options"], name=args.name, chosen=meta["rows"], rows=None, resume=True, build=False, detach=not args.wait, repeat=1, part=args.batch))
 
 
 def _cost(steps: list[dict[str, Any]], prices: dict[str, Any], model: str) -> float:
@@ -844,6 +850,7 @@ def main() -> None:
         sub.add_argument("name")
         if command == "resume":
             sub.add_argument("--wait", action="store_true", help="等它跑完并出汇总，不立即返回")
+            sub.add_argument("--batch", action="append", default=[], help="这次只接着跑这几个批次（可重复）；不给就跑全部")
         if command == "status":
             sub.add_argument("--detail", action="store_true", help="另列每个批次的每份文件、每条条款的状态和时间（进度面板用）")
         sub.set_defaults(run=act)
