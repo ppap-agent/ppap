@@ -324,6 +324,43 @@ def _dossier(task: Task) -> str:
     return "案卷（阅卷时记下的事实，出处都重新核对过；用到关键事实时仍要自己到出处看一眼）：\n" + "\n".join(lines)
 
 
+_LOOKED = re.compile(r"\blook\s+(?!note\b|notes\b|status\b|submit\b)[a-z]+")
+_BOOKKEEPING = ("已记入案卷", "〔剩余", "〔时间到")
+
+
+def _reading(batch: Path, number: int) -> str:
+    """What the reader of a file saw of the original: each ``look`` it ran and what came back, in order.
+
+    The reader's thinking and its words to us are left out; what it noted is in the dossier already.
+    A picture it looked at is named, not shown: the prompt is text, and the auditor can open the same file."""
+    calls: dict[str, tuple[str, str]] = {}
+    seen: list[str] = []
+    for session in sorted((batch / f"read/{number:02d}/logs/session-read").glob("*.jsonl")):
+        for entry in _jsonl(session):
+            message = entry.get("message") if entry.get("type") == "message" else None
+            if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+                continue
+            if message.get("role") == "assistant":
+                for part in message["content"]:
+                    if isinstance(part, dict) and part.get("type") == "toolCall" and isinstance(part.get("arguments"), dict):
+                        calls[str(part.get("id"))] = (str(part.get("name")), str(part["arguments"].get("command") or part["arguments"].get("path") or ""))
+            elif message.get("role") == "toolResult" and not message.get("isError"):
+                tool, asked = calls.get(str(message.get("toolCallId")), ("", ""))
+                if tool == "read" and asked.endswith((".png", ".jpg", ".jpeg")):
+                    seen.append(f"（看了图：{asked}）")
+                    continue
+                if tool != "bash" or not _LOOKED.search(asked):
+                    continue
+                text = "\n".join(part.get("text", "") for part in message["content"] if isinstance(part, dict) and part.get("type") == "text")
+                shown = "\n".join(line for line in text.splitlines() if not line.startswith(_BOOKKEEPING)).strip()
+                if shown:
+                    asked = "\n".join(line for line in asked.splitlines() if _LOOKED.search(line))
+                    seen.append(f"$ {asked}\n```text\n{shown}\n```")
+    if not seen:
+        return ""
+    return "阅卷员读这份文件时看到的原件内容（look 的原样输出，按先后顺序；阅卷员的想法已去掉，记下的事实见上面的案卷；用到关键事实时仍要自己到出处看一眼）：\n\n" + "\n\n".join(seen)
+
+
 def _outline(task: Task, name: str) -> str:
     """What ``look outline`` says of a file, put into the prompt so nobody spends a request asking for it."""
     from auditor.tools import outline
@@ -574,9 +611,13 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk) -> dict[st
         _freeze(batch)
         shared = _desk(batch, files, kinds, dossier=True)
         futures: dict[tuple[int, str], Future[Any]] = {}
+        position = {item["name"]: number for number, item in enumerate(files, 1)}
         for number, target in enumerate(targets, 1):
             kind = target["rules"].get("title") or target.get("document_type") or ""
             opening = f"{shared}\n\n---\n\n要审的文件：`{target['name']}`{'（' + str(kind) + '）' if kind else ''}。\n\n"
+            if options.file_layer == "reading" and (seen := _reading(batch, position[target["name"]])):
+                # Every clause of the file begins with what its reader saw, so that is computed once for all of them.
+                opening += seen + "\n\n---\n\n"
             # The hardest-looking clause leads, so the long ones are not all left for the end.
             rules = sorted(target["rules"]["rules"], key=lambda rule: -len(rule["rule_to_check"]))
             calls = [partial(audit_clause, batch, number, target, rule, files, opening, options) for rule in rules]
@@ -641,6 +682,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-focus", action="store_true")
     parser.add_argument("--challenge", action="store_true", help="每条结论再由第二个审核代理质证，改判的交第三个裁决")
     parser.add_argument("--no-transcribe", action="store_true", help="准备阶段不预先转写扫描页和图片")
+    parser.add_argument("--file-layer", choices=("name", "reading"), default="name", help="每份文件的审核开头：只写文件名，或再附上阅卷员看到的原件内容")
     options = parser.parse_args(argv)
     prepare_pi()
     started = time.monotonic()
