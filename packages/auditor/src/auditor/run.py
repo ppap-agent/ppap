@@ -558,7 +558,14 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk) -> dict[st
     readers: list[dict[str, Any]] = []
     if not options.no_read:
         before = _desk(batch, files, kinds, dossier=False)
-        reads = [desk.submit([partial(read_file, batch, number, item, files, before, options)])[0] for number, item in enumerate(files, 1)]
+        reads: list[Future[Any]] = []
+        for number, item in enumerate(files, 1):
+            if (batch / f"read/{number:02d}/step.json").is_file():
+                # Read already (an earlier sitting, or taken over from another run): nothing to wait a turn for.
+                reads.append(Future())
+                reads[-1].set_result(read_file(batch, number, item, files, before, options))
+            else:
+                reads += desk.submit([partial(read_file, batch, number, item, files, before, options)])
         readers = [future.result() for future in reads]
     reading = round(time.monotonic() - reading_started)
     auditing_started = time.monotonic()
