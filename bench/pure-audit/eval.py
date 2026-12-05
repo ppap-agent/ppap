@@ -276,6 +276,8 @@ def run(args: argparse.Namespace) -> None:
         (out / "hold").unlink(missing_ok=True)
         # Detached and named after the run: it outlives whoever started it, and pause, stop and status find it by name.
         command = ["docker", "run", "--detach", "--name", _container(name), "--user", "10001:10001", "--env-file", env_file, "-e", "AUDITOR_PI_SOURCE=/pi"]
+        # A crash in native code (exit 139) leaves no Python traceback otherwise: this prints each thread's stack to the log.
+        command += ["-e", "PYTHONFAULTHANDLER=1"]
         command += ["-v", f"{main / '.pi' / 'agent'}:/pi:ro", "-v", f"{out}:/work/run"]
         if args.source:
             command += ["-v", f"{ROOT / 'packages' / 'auditor' / 'src'}:/opt/auditor:ro"]
