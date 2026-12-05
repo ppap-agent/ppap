@@ -120,8 +120,9 @@ def _assemble(form: str, operands: tuple[Quantity | str, ...]) -> Reading:
 
 
 # An unwritten unit of a linear dimension is millimetres (GB/T 4458.4; 产品负责人 2026-12-01). It is applied only
-# when the inscription itself shows it is a linear dimension: a diameter sign, or a length unit on another operand of
-# the same specification. Other quantities (roughness, angles …) without a unit stay unknown.
+# when the inscription itself shows it is a linear dimension (a diameter sign, or a length unit on another operand of
+# the same specification) or the caller has established it from the original (`linear`, e.g. a study made with a gauge
+# that measures nothing but length). Other quantities (roughness, angles …) without a unit stay unknown.
 _DEFAULT_LENGTH = TextAt("mm", "未注单位的线性尺寸按 GB/T 4458.4 以毫米计")
 
 
@@ -129,7 +130,7 @@ def _length_unit(unit) -> bool:
     return bool(unit) and _UNITS.get(_text(unit), ("",))[0] == "length"
 
 
-def parse_spec(raw: TextAt, *, units=(), bare=False, diameter=False, linear_default=False) -> Reading:
+def parse_spec(raw: TextAt, *, units=(), bare=False, diameter=False, linear_default=False, linear=False) -> Reading:
     """Parse the *entire* inscription, keeping each operand's own unit declarations.
 
     A sole trailing unit in a combined inscription qualifies that inscription. Units in
@@ -162,14 +163,14 @@ def parse_spec(raw: TextAt, *, units=(), bare=False, diameter=False, linear_defa
     else:
         return Reading("unsupported")
     written = [unit or trailing for _num, unit in tokens]
-    if linear_default and not units and (diameter and marked_diameter or any(_length_unit(unit) for unit in written)):
+    if linear_default and not units and (linear or diameter and marked_diameter or any(_length_unit(unit) for unit in written)):
         return _assemble(form, tuple(_operand(num, unit, raw, units, bare) if unit else _operand(num, None, raw, (_DEFAULT_LENGTH,), bare) for (num, _u), unit in zip(tokens, written)))
     return _assemble(form, tuple(_operand(num, unit, raw, units, bare) for (num, _u), unit in zip(tokens, written)))
 
 
-def parse_split_spec(nominal: TextAt, deviations: TextAt, *, nominal_units=(), deviation_units=(), linear_default=False):
+def parse_split_spec(nominal: TextAt, deviations: TextAt, *, nominal_units=(), deviation_units=(), linear_default=False, linear=False):
     """Nominal and tolerance are independent fields, not one suffix scope."""
-    n = parse_spec(nominal, units=nominal_units, linear_default=linear_default)
+    n = parse_spec(nominal, units=nominal_units, linear_default=linear_default, linear=linear)
     raw = _text(deviations.text)
     if n.value is None:
         return n

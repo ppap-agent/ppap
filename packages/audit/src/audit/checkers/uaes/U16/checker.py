@@ -206,6 +206,7 @@ def compare_page_observations(read: Chart) -> Verdict:
                 legend.setdefault(entry.mark, set()).add((entry.activity.strip(), entry.glyph))
     legend_complete = bool(pages) and all(page is not None and page.legend_fully_examined for page, _ in pages)
     uses: list[tuple[str, str, str]] = []
+    stations: list[str] = []
     inspected = False
     for page, where in pages:
         for op in page.operations if page else ():
@@ -240,14 +241,17 @@ def compare_page_observations(read: Chart) -> Verdict:
             if is_integrated or re.search(flow_resources.INSPECTION_ACTIVITY, op.description, re.I):
                 inspected = True
                 if not any(re.search(flow_resources.INSPECTION_NAME, name, re.I) for name in names):
-                    if is_integrated or not legend_complete or len(names) != len(set(op.marks)):
+                    if is_integrated and len(names) == len(set(op.marks)) and any(re.search(_PROCESSING, name, re.I) for name in names):
+                        # An integrated test station drawn with the processing symbol is not "未用检验符号" (item 4).
+                        stations.append(f"{loc}为集成式测试工位，以加工符号表达，不视为未用检验符号；该工位归加工还是检验，建议客户书面确认。")
+                    elif is_integrated or not legend_complete or len(names) != len(set(op.marks)):
                         outcomes.append(unable(f"{loc}未核实检验归类或三份文件的工位对应关系。", None))
                     else:
                         outcomes.append(ng(f"{loc}没有使用图例中的检验符号。", None))
     outcomes.extend(symbol_consistency(uses))
     if not inspected:
         outcomes.append(unable("未定位到已知的检验活动，是否应设检验工序须客户确认。", None))
-    reminder = "" if controlled else STANDARD_REMINDER
+    reminder = "".join(stations) + ("" if controlled else STANDARD_REMINDER)
     if not outcomes:
         return ok(f"已按原页逐工序比较全部分类符号及其图例，检验活动使用检验符号。{reminder}（目视取证，请人工复核。）", None)
     result = rule_all(*outcomes)
@@ -255,6 +259,9 @@ def compare_page_observations(read: Chart) -> Verdict:
 
 
 STANDARD_REMINDER = "提醒：图中符号为本图自定，请在流程图上注明所依据的制图标准。"
+
+
+_PROCESSING = r"加工|制造|操作|process|manufactur|operation"
 
 
 def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplete_legend, controlled_standard):
@@ -286,7 +293,7 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
         return ng("全图只在代码列里写过程分类，没有任何图形符号，属于文字列表，不算标准化图形符号（第1项）。请改用图形符号表示各类活动，并在图例中定义。", None)
     activity = flow_resources
     inspections = {symbol for symbol, name in legend.items() if re.search(activity.INSPECTION_NAME, name, re.I)}
-    processing = {symbol for symbol, name in legend.items() if re.search(r"加工|制造|操作|process|manufactur|operation", name, re.I)}
+    processing = {symbol for symbol, name in legend.items() if re.search(_PROCESSING, name, re.I)}
     integrated = []
     headings = chart.typed_lanes()
     for op, where in labelled:
@@ -313,16 +320,22 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
         is_integrated = bool(_INTEGRATED.search(op.description))
         if not (is_integrated or re.search(activity.INSPECTION_ACTIVITY, op.description, re.I)):
             continue
+        if inspections.intersection(op.symbols):
+            continue
         if is_integrated and processing.intersection(op.symbols):
+            # An integrated test station drawn with the processing symbol is not "未用检验符号" (item 4), whatever the
+            # other files hold: the three-file correspondence is a further way to pass, not a condition of this one.
+            read.cite(chart.sheet, op.rows[0], chart.operation)
+            links.append(f"{where}为集成式测试工位，以加工符号表达，不视为未用检验符号；该工位归加工还是检验，建议客户书面确认")
+        elif is_integrated and not op.unread_lane:
             integrated.append((op, where))
-        elif not inspections.intersection(op.symbols):
-            if op.unread_lane or is_integrated:
-                gaps.append(f"{where}的加工/检验归类或符号未核实")
-            else:
-                read.cite(chart.sheet, op.rows[0], chart.operation)
-                return ng(f"{where}未用图例中的检验符号（实际{'、'.join(op.symbols)}；单元格及图形解析，请人工复核）。", None)
-    # These links can justify an exception for this integrated station only. Read them
-    # after inspecting every local station, so their availability cannot erase a proved defect elsewhere.
+        elif op.unread_lane or is_integrated:
+            gaps.append(f"{where}的加工/检验归类或符号未核实")
+        else:
+            read.cite(chart.sheet, op.rows[0], chart.operation)
+            return ng(f"{where}未用图例中的检验符号（实际{'、'.join(op.symbols)}；单元格及图形解析，请人工复核）。", None)
+    # An integrated station drawn otherwise passes only when the three files correspond. Read them after inspecting
+    # every local station, so their availability cannot erase a proved defect elsewhere.
     for op, where in integrated:
         read.cite(chart.sheet, op.rows[0], chart.operation)
         complete, notes = match_related_rows(

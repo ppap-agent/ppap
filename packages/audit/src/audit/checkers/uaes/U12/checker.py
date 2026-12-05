@@ -199,6 +199,21 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
             return unable("本轮资料范围或文件类型未核全，不能确认未提交图纸与PGQP1。", None)
         if candidate_files(form.batch, form.doc.file_version_id, ("图纸", "drawing", "PGQP1", "采购件质量计划"), customer="UAES").items:
             return unable("有未归类或待核实的比对来源，不能确认未提交图纸与PGQP1。", None)
+        # Neither source submitted, and a list mixing several part numbers whose own part the submitted originals cannot
+        # settle: the clause fails, not "不适用" (revision 6 判定细则).
+        if len(listed := form.identity_sets(ctx)[0] | form.header_parts(ctx)) > 1 and form.own_part(ctx)[0] is None:
+            if reason := form.unreadable():
+                return unable(f"{reason}，尚不能确定混装清单的本件号，需人工复核。", None)
+            files: dict[str, list[str]] = {}
+            for name, numbers in sorted(form.stated_parts().items()):
+                for number in numbers:
+                    files.setdefault(number, []).append(name)
+            written = "；".join(f"{number}见《{'》《'.join(names[:3])}》{f'等{len(names)}份' if len(names) > 3 else ''}" for number, names in sorted(files.items())) or "同批其他文件没有写明零件号"
+            return ng(
+                f"比对源错配：同批次未提交图纸与PGQP1，特殊特性清单为多件号混装（各行件号{'、'.join(sorted(listed))}）；同批各文件所写零件号：{written}。"
+                "所交资料不能确定本件号，本条不通过。请确定本次送审的零件号并使各文件一致，提交该零件号的图纸和PGQP1。",
+                None,
+            )
         return na("同批次未提交图纸与PGQP1，无跨表比对对象，本条不适用；未按全表统计，缺件只在包级计一次。", None)
     if form.own_part(ctx)[0] is None:
         listed, peers, labels, unread = form.identity_sets(ctx)

@@ -1655,7 +1655,7 @@ def _other_feature(name: str, requirement: str, studied: tuple[str, ...]) -> boo
     return target is not None and target[0] == study[0] and target[1] != study[1]
 
 
-def characteristic_match(name: str, requirement: str, report: Report, *, unique_name: bool, unique_requirement: bool, linear_default: bool = False) -> bool | None:
+def characteristic_match(name: str, requirement: str, report: Report, *, unique_name: bool, unique_requirement: bool, linear_default: bool = False, linear: bool = False) -> bool | None:
     """Compare an explicitly labelled study parameter, not numbers anywhere on the sheet.
     Different nominal dimensions or different Rz limits exclude coverage. Equal numbers
     alone cannot identify a feature; unresolved specs and duplicate identities stay open."""
@@ -1666,7 +1666,7 @@ def characteristic_match(name: str, requirement: str, report: Report, *, unique_
         return False
 
     if re.match(r"^[φΦ⌀Øø+−.\d-]", _text(requirement)) and len(report.studied) == 1 and re.match(r"^[φΦ⌀Øø+−.\d-]", _text(report.studied[0])):
-        result = match_bounds(requirement, report.studied[0], report, linear_default=linear_default)
+        result = match_bounds(requirement, report.studied[0], report, linear_default=linear_default, linear=linear)
         return result if unique_requirement or result is False else None
     target = _dimension(_c(requirement))
     readings = [_dimension(w) for w in written]
@@ -1697,24 +1697,35 @@ def plan_feature_match(feature: str, report: Report) -> bool | None:
         return None
     # A named characteristic can be matched literally. An isolated number,
     # range or nominal/tolerance must establish the full physical interval.
-    # MSA:2: a studied parameter or tolerance without a unit is compared in millimetres when it is a linear dimension.
+    # MSA:2: a studied parameter or tolerance without a unit is compared in millimetres when it is a linear dimension;
+    # a study made with a gauge that measures only length studies a linear dimension.
+    linear = measures_length(report)
     if re.match(r"^[φΦ⌀Øø+−.\d-]", _text(feature)):
-        return match_bounds(feature, written, report, linear_default=True)
+        return match_bounds(feature, written, report, linear_default=True, linear=linear)
     if _c(written) == expected:
         return True
-    return characteristic_match(feature, feature, report, unique_name=True, unique_requirement=True, linear_default=True)
+    return characteristic_match(feature, feature, report, unique_name=True, unique_requirement=True, linear_default=True, linear=linear)
 
 
-def match_bounds(feature, written, report, *, linear_default=False):
+# Gauges that measure nothing but a length: what they study is a linear dimension, whatever unit the report leaves out.
+_LENGTH_GAUGES = frozenset({"卡尺", "千分尺", "高度规"})
+
+
+def measures_length(report: Report) -> bool:
+    families = {gauge_family(name) for name in report.names if _c(name)}
+    return bool(families) and families <= _LENGTH_GAUGES
+
+
+def match_bounds(feature, written, report, *, linear_default=False, linear=False):
     expected = parse_spec(TextAt(feature), diameter=True, linear_default=linear_default).value
     if not expected or expected.bounds() is None:
         return None
     nominal = next((src for src in report.parameter_sources if _text(src.text) == written), TextAt(written, report.where))
     if len(report.limits) == 1:
         limit = next((src for src in report.limit_sources if _text(src.text) == report.limits[0]), TextAt(report.limits[0], report.where))
-        data = parse_split_spec(nominal, limit, nominal_units=report.parameter_units, deviation_units=report.limit_units, linear_default=linear_default)
+        data = parse_split_spec(nominal, limit, nominal_units=report.parameter_units, deviation_units=report.limit_units, linear_default=linear_default, linear=linear)
         observed = data.value.bounds() if data.value else None
-    elif not report.limits and (spec := parse_spec(nominal, units=report.parameter_units, diameter=True, linear_default=linear_default).value):
+    elif not report.limits and (spec := parse_spec(nominal, units=report.parameter_units, diameter=True, linear_default=linear_default, linear=linear).value):
         observed = spec.bounds()
     else:
         observed = None

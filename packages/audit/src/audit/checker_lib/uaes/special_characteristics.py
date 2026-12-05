@@ -845,11 +845,15 @@ class FeatureList:
         return "open", set(), f"首页未确认零件图的零件号：{where}"
 
     def batch_parts(self) -> set[str]:
+        return set().union(*self.stated_parts().values())
+
+    def stated_parts(self) -> dict[str, set[str]]:
+        """Original name -> the part numbers it writes, for every other submitted original and same-round drawing."""
         if self.batch is None:
-            return set()
+            return {}
         if self.batch.unavailable_files:
             raise unable("同批存在未能读取的提交资料，不能据其余文件确定混装清单的本件号。")
-        found: set[str] = set()
+        found: dict[str, set[str]] = {}
         for item in self.batch.by_audit_id.values():
             if item.audit_id == self.doc.file_version_id or (item.file_metadata or {}).get("role") == "reference":
                 continue
@@ -857,7 +861,7 @@ class FeatureList:
                 for number, place in labelled_parts(str(item.file_url)):
                     version = str((item.file_metadata or {}).get("file_version_id") or item.audit_id)
                     self.tables.reads.record(place, number, version)
-                    found.add(number)
+                    found.setdefault(original_name(item), set()).add(number)
             except Exception as exc:
                 raise unable("同批提交文件的件号证据读取失败，不能据其余文件选择本件号。") from exc
         # A same-round drawing, also one submitted for comparison, states its part number in its title block: the
@@ -865,7 +869,7 @@ class FeatureList:
         for item, typed in self.drawings():
             kind, numbers, basis = self.drawing_identity(item, typed)
             if kind == "drawing":
-                found |= numbers
+                found.setdefault(original_name(item), set()).update(numbers)
             elif kind == "open" and typed:
                 raise unable(f"同批图纸“{original_name(item)}”的物料编号未能读出（{basis}），不能据其余文件确定混装清单的本件号。")
         return found

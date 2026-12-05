@@ -68,7 +68,7 @@ SIGN_SCHEMA = {"type": "object", "additionalProperties": False, "required": list
 
 SIGN_PROMPT = (
     "这是C样品认可报告封面的原件图像。请转写封面底部组长(Team Leader)、审核(Checked by)、批准(Approved by)三处，不判断是否合格。\n"
-    "signed：该处有实际签名（手写或姓名）为 true，空白为 false，看不清为 null。date：照原样转写该处日期，空白写空字符串，看不清写 null。"
+    "signed：该处有实际签名（手写签名、签章，或电子审批系统生成的姓名）为 true，空白为 false，看不清为 null。date：照原样转写该处日期，空白写空字符串，看不清写 null。"
 )
 
 

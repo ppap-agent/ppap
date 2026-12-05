@@ -62,3 +62,15 @@ def test_a_bare_tolerance_beside_a_length_nominal_is_millimetres_when_the_defaul
     assert parse_split_spec(TextAt("34.22mm"), TextAt("±0.04")).state == "missing_unit"
     known = parse_split_spec(TextAt("34.22mm"), TextAt("±0.04"), linear_default=True)
     assert known.value.bounds() == ("length", Fraction("34.18"), Fraction("34.26"))
+
+
+def test_a_bare_study_is_millimetres_only_when_the_caller_establishes_a_linear_dimension():
+    from fractions import Fraction
+
+    from audit.tools.quantity_ir import TextAt, parse_split_spec
+
+    # "6.6" with "0.2/-0.1" says nothing about the quantity; a study made with a caliper is a length.
+    assert parse_split_spec(TextAt("6.6"), TextAt("0.2/-0.1"), linear_default=True).state == "missing_unit"
+    assert parse_split_spec(TextAt("6.6"), TextAt("0.2/-0.1"), linear=True).state == "missing_unit"
+    known = parse_split_spec(TextAt("6.6"), TextAt("0.2/-0.1"), linear_default=True, linear=True)
+    assert known.value.bounds() == ("length", Fraction("6.5"), Fraction("6.8"))
