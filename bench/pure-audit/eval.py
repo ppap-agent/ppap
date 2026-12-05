@@ -8,6 +8,7 @@ A run is one container named after it, so it can be left alone and steered from 
 
     eval.py run ... --name RUN --detach     start it and return
     eval.py status RUN [--detail]           where it stands, as JSON; --detail adds each file and clause
+    eval.py runs                            every run, newest first, and what a new full run would audit, as JSON
     eval.py pause RUN                       wind down: sittings under way finish, no new one starts
     eval.py stop RUN                        stop now: clauses under way are audited again next time
     eval.py resume RUN                      take it up again with the options it was started with
@@ -490,6 +491,83 @@ def status(args: argparse.Namespace) -> None:
     print(json.dumps(now, ensure_ascii=False, separators=(",", ":") if args.detail else None))
 
 
+def _latest_revision() -> str | None:
+    """The newest rulebook revision that has a benchmark: what a new full run audits by default."""
+    found = [path.parents[1].name for path in (RULEBOOK / "candidates").glob("m*/benchmark/reference-judgments.jsonl")]
+    numbered = [name for name in found if re.fullmatch(r"m\d+", name)]
+    return max(numbered, key=lambda name: int(name[1:])) if numbered else None
+
+
+def _what(meta: dict[str, Any], every: int | None) -> str:
+    """What a run audits, in a few words: its scope, then each option it was started with that differs from the default."""
+    options = meta.get("options", {})
+    if meta.get("only"):
+        scope = "只审 " + "、".join(meta["only"])
+    elif meta.get("rows"):
+        scope = f"指定 {len(meta['rows'])} 行"
+    elif every is not None and len(meta["batches"]) < every:
+        scope = f"{len(meta['batches'])} 个批次"
+    else:
+        scope = "全量"
+    words = [scope, f"修订 {meta['revision'][1:]}" if meta.get("revision") else f"{meta.get('corpus')} 人工判定"]
+    words += [
+        said
+        for said, on in (
+            ("审核开头附原件内容", meta.get("file_layer") == "reading"),
+            (f"推理 {meta.get('thinking')}", meta.get("thinking", "medium") != "medium"),
+            (f"模型 {meta.get('model', '').rsplit('/', 1)[-1]}", meta.get("model", "local/grok-4.7") != "local/grok-4.7"),
+            ("不阅卷", not meta.get("read", True)),
+            ("质证", meta.get("challenge")),
+            ("不聚焦", options.get("no_focus")),
+            ("不转写", options.get("no_transcribe")),
+        )
+        if on
+    ]
+    return " · ".join(words)
+
+
+def runs(args: argparse.Namespace) -> None:
+    """Every run, newest first: where it stands, what it audits, and whether the clauses changed since it began; and what
+    a new full run would audit now (the newest revision with a benchmark, the mainline's present wording)."""
+    latest = _latest_revision()
+    now = _revision(latest) if latest else None
+    every = len(now["batches"]) if now else None
+    listed = []
+    for out in (HERE / "runs").iterdir():
+        if not (out / "meta.json").is_file():
+            continue
+        meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+        where = state(out.name)
+        where.pop("batches", None)
+        stamps = [path.stat().st_mtime for path in (out / "meta.json", out / "wall.json", out / "summary.json") if path.is_file()]
+        stamps += [kept.stat().st_mtime for kept in out.glob("batch-*/audits/*/*/result.json")][-1:] if where["state"] == "running" else []
+        full = not meta.get("only") and not meta.get("rows") and (every is None or len(meta["batches"]) >= every)
+        listed.append(
+            {
+                **where,
+                "what": _what(meta, every if meta.get("revision") == latest else None),
+                "revision": meta.get("revision"),
+                "full": full,
+                "outdated": bool(now and meta.get("revision") and meta.get("clauses") and (meta["revision"], meta["clauses"]) != (latest, now["clauses"])),
+                "begun": (out / "meta.json").stat().st_birthtime if hasattr(os.stat_result, "st_birthtime") else min(stamps),
+                "updated": max(stamps),
+            }
+        )
+    listed.sort(key=lambda row: row["updated"], reverse=True)
+    through = [row for row in listed if row["full"] and row["state"] == "finished" and row.get("seconds")]
+    new = (
+        {
+            "revision": latest,
+            "clauses": now["clauses"],
+            "total": sum(len(target["rules"]) for target in now["targets"].values()),
+            "seconds": through[0]["seconds"] if through else None,
+        }
+        if now
+        else None
+    )
+    print(json.dumps({"runs": listed, "new": new}, ensure_ascii=False, separators=(",", ":")))
+
+
 def pause(args: argparse.Namespace) -> None:
     if _container_state(args.name) != "running":
         sys.exit(f"{args.name} 没有在跑")
@@ -762,6 +840,8 @@ def main() -> None:
     sub.add_argument("--source", action="store_true", help="把工作区的 packages/auditor/src 挂进容器，免重建")
     sub.add_argument("--detach", action="store_true", help="起了就返回，不等它跑完；之后用 status、pause、stop、resume、finish")
     sub.set_defaults(run=run)
+    sub = commands.add_parser("runs")
+    sub.set_defaults(run=runs)
     for command, act in (("status", status), ("pause", pause), ("stop", stop), ("finish", finish), ("resume", resume)):
         sub = commands.add_parser(command)
         sub.add_argument("name")

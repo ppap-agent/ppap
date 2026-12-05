@@ -1,31 +1,23 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { BatchDetail, Cell, FileDetail, Status, View } from '../types'
-
-// The run this panel steers, and how it is started the first time. Taken up
-// again, a run uses the options it was started with (`eval.py resume`): a
-// change here does not reach a run already begun.
-const RUN = 'm6'
-const PLAN = { revision: '6', concurrency: '8' }
-const FIRST_START = [
-  'run',
-  '--revision',
-  `m${PLAN.revision}`,
-  '--all',
-  '--name',
-  RUN,
-  '--concurrency',
-  PLAN.concurrency,
-  '--build',
-  '--detach',
-]
+import type { BatchDetail, Cell, FileDetail, RunRow, Runs, Status, View } from '../types'
 
 const PANE = 'pure-audit'
 const TITLE = '纯审核代理评测'
-const initial: View = { status: null, busy: '', error: '', trouble: '', toggled: {} }
+const initial: View = {
+  runs: null,
+  statuses: {},
+  busy: '',
+  error: '',
+  trouble: '',
+  toggled: {},
+  focus: '',
+  history: false,
+  confirming: false,
+}
 const view = atom({ plugin: 'pure-audit', key: 'view' } as const, initial, {
-  shape: 'view-2',
+  shape: 'view-3',
 })
 
 const STATE: Record<Status['state'], string> = {
@@ -269,6 +261,7 @@ async function top($: Engine): Promise<string> {
   return root
 }
 
+/** A command that changes a run. */
 async function bench($: Engine, args: readonly string[], timeoutMs = 60_000) {
   return $.process.run(['uv', 'run', '--no-sync', 'python', 'bench/pure-audit/eval.py', ...args], {
     cwd: await top($),
@@ -276,14 +269,51 @@ async function bench($: Engine, args: readonly string[], timeoutMs = 60_000) {
   })
 }
 
-async function status($: Engine): Promise<Status> {
-  // Docker can be slow while a container starts: give it time rather than fail.
-  const ran = await $.process.run(
-    ['uv', 'run', '--no-sync', 'python', 'bench/pure-audit/eval.py', 'status', '--detail', RUN],
-    { cwd: await top($), timeoutMs: 180_000 },
-  )
+/** A reading: `runs` or `status --detail`. Docker can be slow while a container starts: give it time rather than fail. */
+async function query<T>($: Engine, args: readonly string[]): Promise<T> {
+  const ran = await $.process.run(['uv', 'run', '--no-sync', 'python', 'bench/pure-audit/eval.py', ...args], {
+    cwd: await top($),
+    timeoutMs: 180_000,
+  })
   if (ran.exitCode !== 0) throw new Error(ran.stderr.trim().slice(-200))
-  return JSON.parse(ran.stdout) as Status
+  return JSON.parse(ran.stdout) as T
+}
+
+function isLive(state: Status['state']): boolean {
+  return state === 'running' || state === 'winding_down'
+}
+
+/** The runs in flight, the newest begun first. */
+function inFlight(list: Runs): RunRow[] {
+  return list.runs.filter(r => isLive(r.state) || r.state === 'ended').sort((a, b) => b.begun - a.begun)
+}
+
+/** What the panel shows when nobody picked: the newest run in flight, else the run touched last. */
+function automatic(list: Runs): RunRow | undefined {
+  return inFlight(list)[0] ?? list.runs[0]
+}
+
+/** The run the panel shows: the one the person picked, else the automatic one. */
+function shown(list: Runs, focus: string): RunRow | undefined {
+  return (focus !== '' ? list.runs.find(r => r.name === focus) : undefined) ?? automatic(list)
+}
+
+/** A new full run is worth offering when none audits the newest revision by the mainline as it stands. */
+function offered(list: Runs): Runs['new'] {
+  const fresh = list.new
+  if (fresh === null) return null
+  return list.runs.some(r => r.full && !r.outdated && r.revision === fresh.revision) ? null : fresh
+}
+
+/** The next free name for a run of a revision: m6, m6-2, m6-3… */
+function nextName(list: Runs, revision: string): string {
+  let last = 0
+  for (const r of list.runs) {
+    if (r.name === revision) last = Math.max(last, 1)
+    const tail = r.name.startsWith(`${revision}-`) ? r.name.slice(revision.length + 1) : ''
+    if (/^\d+$/.test(tail)) last = Math.max(last, Number(tail))
+  }
+  return last === 0 ? revision : `${revision}-${last + 1}`
 }
 
 // One refresh at a time: the timer does not pile calls up behind a slow one.
@@ -293,15 +323,19 @@ async function refresh($: Engine) {
   if (refreshing) return
   refreshing = true
   try {
-    let now = await status($)
-    await update($, view, old => ({ ...old, status: now, trouble: '' }))
-    // The container ended on its own (through, or wound down): keep its log
+    let list = await query<Runs>($, ['runs'])
+    // A container that ended on its own (through, or wound down): keep its log
     // and write the report, once, whoever is watching.
-    if (now.state === 'ended') {
-      await bench($, ['finish', RUN], 300_000)
-      now = await status($)
-      await update($, view, old => ({ ...old, status: now }))
-    }
+    const ended = list.runs.filter(r => r.state === 'ended')
+    for (const r of ended) await bench($, ['finish', r.name], 300_000)
+    if (ended.length > 0) list = await query<Runs>($, ['runs'])
+    const { focus } = await read($, view)
+    const wanted = new Set(inFlight(list).map(r => r.name))
+    const picked = shown(list, focus)
+    if (picked !== undefined) wanted.add(picked.name)
+    const statuses: Record<string, Status> = {}
+    for (const name of wanted) statuses[name] = await query<Status>($, ['status', '--detail', name])
+    await update($, view, old => ({ ...old, runs: list, statuses, trouble: '' }))
   } catch (error) {
     await update($, view, old => ({ ...old, trouble: String(error) }))
   } finally {
@@ -337,6 +371,11 @@ function tally(b: BatchDetail) {
   }
 }
 
+function day(epoch: number): string {
+  const at = new Date(epoch * 1000)
+  return `${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')} ${hhmm(epoch)}`
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -361,45 +400,36 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const elements = $.ui.resolve(e)
     const { Box, Text, Button, Progress } = elements
-    // A terminal has no pictures: there the heatmaps and small bars are left out.
+    // A terminal has no pictures: there the small bars are left out.
     const Svg = 'Svg' in elements ? elements.Svg : null
-    const { status: now, busy, error: said, trouble, toggled } = await read($, view)
-    const error = [said, trouble].filter(x => x !== '').join('\n')
+    const state = await read($, view)
+    const { runs: list, statuses, busy, toggled, focus, history, confirming } = state
+    const error = [state.error, state.trouble].filter(x => x !== '').join('\n')
+    const idle = busy === ''
 
-    if (now === null) {
+    const failure = error !== '' && (
+      <Box padding="sm" borderStyle="round" borderColor="error">
+        <Text color="error">{error}</Text>
+      </Box>
+    )
+
+    if (list === null) {
       return (
         <Box flexDirection="column" padding="md" gap="sm">
           <Text dimColor>正在读取状态…</Text>
-          {error !== '' && <Text color="error">{error}</Text>}
+          {failure}
         </Box>
       )
     }
 
-    const detail = now.detail ?? []
-    const all = cells(detail)
-    // Counted from the clauses themselves when they are at hand, so the heatmap and the figures agree.
-    const total = detail.length > 0 ? all.length : (now.total ?? 0)
-    const done = detail.length > 0 ? all.filter(x => x.cell.state === 'done').length : (now.done ?? 0)
-    const unaudited = detail.length > 0 ? all.filter(x => x.cell.state === 'unaudited').length : (now.unaudited ?? 0)
-    const running = all
-      .filter(x => x.cell.state === 'running')
-      .sort((a, b) => (a.cell.start ?? 0) - (b.cell.start ?? 0))
-    const left = total - done
-    const seconds = now.seconds ?? 0
-    const workers = now.concurrency ?? 0
-    const at = now.now ?? 0
-    const live = now.state === 'running' || now.state === 'winding_down'
-    const idle = busy === ''
-    const guess = estimate(now)
-    const tone = idle ? TONE[now.state] : 'warning'
+    const flight = inFlight(list)
+    const current = shown(list, focus)
+    const auto = automatic(list)
+    const offer = offered(list)
+    const past = list.runs.filter(r => !flight.includes(r))
 
-    const hint: Record<Status['state'], string> = {
-      absent: '按下后先重建镜像、准备各批次，几分钟后才开始审。开始后可以关掉这个会话，运行不受影响。',
-      running: `「审完手上的再停」不浪费已花的费用，最长约等 10 分钟。「立即停止」会让正在审的最多 ${workers} 条下次重审。`,
-      winding_down: '正在审的条款审完后自动停下。等不及可以立即停止。',
-      ended: '正在收日志、出汇总。',
-      paused: `继续后只审还没有结论的 ${left} 条，已有结论的不重审。`,
-      finished: '',
+    const pick = (name: string) => {
+      void update($, view, old => ({ ...old, focus: name === auto?.name ? '' : name })).then(() => refresh($))
     }
 
     const stat = (label: string, value: string, color?: string) => (
@@ -413,171 +443,165 @@ export const register: Register = on => {
       </Box>
     )
 
-    // The one line that answers "when": a clock time; under it the span and what it rests on.
-    const forecast =
-      guess !== null && left > 0 && now.state !== 'finished'
-        ? live
-          ? `预计${when(at + guess.seconds, at)} 跑完`
-          : `继续后约需 ${clock(guess.seconds)}`
-        : ''
-    const basis =
-      guess === null || forecast === ''
-        ? ''
-        : [
-            live ? `还需约 ${clock(guess.seconds)}` : '',
-            `按本轮各类条款实测用时，剩 ${left} 条，并发 ${workers}`,
-            live && guess.use < 1 ? `近一小时用满 ${Math.round(guess.use * 100)}%` : '',
-          ]
-            .filter(x => x !== '')
-            .join(' · ')
-
-    // Batches under way first, then those not begun, then those through.
-    const groups = detail
-      .map(b => ({ b, t: tally(b), closed: (now.batches ?? []).find(x => x.batch === b.batch)?.closed ?? false }))
-      .filter(g => g.t.total > 0)
-    const through = groups.filter(g => g.closed || g.t.done === g.t.total)
-    const underway = groups.filter(g => !through.includes(g) && g.t.touched)
-    const waiting = groups.filter(g => !through.includes(g) && !g.t.touched)
-    const isOpen = (batch: string, byDefault: boolean) => toggled[batch] ?? byDefault
-    const toggle = (batch: string, byDefault: boolean) =>
-      update($, view, old => ({ ...old, toggled: { ...old.toggled, [batch]: !(old.toggled[batch] ?? byDefault) } }))
-    const throughOpen = isOpen('\u0000through', false)
+    const small = (done: number, total: number, tone: keyof typeof INK) =>
+      Svg !== null && <Svg source={bar(done, total, tone)} alt={`${done} / ${total}`} width={72} height={4} />
 
     // Hover groups tie a square to its line of text: short names, fresh each drawing.
     let scopes = 0
 
-    const row = (batch: string, file: FileDetail) => {
-      const cells = file.clauses.map(cell => ({ cell, scope: `pa${scopes++}`, ...paint(cell, guess?.quartiles) }))
-      return (
-        <Box key={`file:${batch}:${file.file}`} flexDirection="row" alignItems="center" gap="sm">
-          <Box position="relative" flexDirection="row" gap="sm" flexGrow={1} flexShrink={1} minWidth={0}>
-            <Box minWidth={6}>
-              <Text size="caption" weight="semibold" dimColor>
-                {file.type}
-              </Text>
-            </Box>
-            <Box flexGrow={1} flexShrink={1} minWidth={0}>
-              <Text size="caption" dimColor wrap="truncate-end">
-                {base(file.file)}
-              </Text>
-            </Box>
-            {cells.map(({ cell, scope }) => (
-              // Over the file's name while its square is hovered: what that clause is doing.
-              <Box
-                position="absolute"
-                top={0}
-                left={0}
-                right={0}
-                display="none"
-                hover={{ scope, display: 'flex' }}
-                backgroundColor="text"
-                paddingX={1}
-              >
-                <Text size="caption" color="inverseText" wrap="truncate-end">
-                  {tip(cell, at)}
+    /** One run in full: its figures, what can be done with it, what is being audited, and its batches. */
+    const body = (row: RunRow) => {
+      const now = statuses[row.name]
+      if (now === undefined) return <Text dimColor>正在读取…</Text>
+      const detail = now.detail ?? []
+      const all = cells(detail)
+      // Counted from the clauses themselves when they are at hand, so the squares and the figures agree.
+      const total = detail.length > 0 ? all.length : (now.total ?? 0)
+      const done = detail.length > 0 ? all.filter(x => x.cell.state === 'done').length : (now.done ?? 0)
+      const unaudited = detail.length > 0 ? all.filter(x => x.cell.state === 'unaudited').length : (now.unaudited ?? 0)
+      const running = all
+        .filter(x => x.cell.state === 'running')
+        .sort((a, b) => (a.cell.start ?? 0) - (b.cell.start ?? 0))
+      const left = total - done
+      const workers = now.concurrency ?? 0
+      const at = now.now ?? 0
+      const live = isLive(now.state)
+      const guess = estimate(now)
+      const tone = idle ? TONE[now.state] : 'warning'
+      // A run begun by another wording of the clauses cannot be taken up again (eval.py refuses).
+      const stale = row.outdated
+
+      const forecast =
+        guess !== null && left > 0 && now.state !== 'finished'
+          ? live
+            ? `预计${when(at + guess.seconds, at)} 跑完`
+            : stale
+              ? ''
+              : `继续后约需 ${clock(guess.seconds)}`
+          : ''
+      const basis =
+        guess === null || forecast === ''
+          ? ''
+          : [
+              live ? `还需约 ${clock(guess.seconds)}` : '',
+              `按本轮各类条款实测用时，剩 ${left} 条，并发 ${workers}`,
+              live && guess.use < 1 ? `近一小时用满 ${Math.round(guess.use * 100)}%` : '',
+            ]
+              .filter(x => x !== '')
+              .join(' · ')
+
+      const hint: Record<Status['state'], string> = {
+        absent: '',
+        running: `「审完手上的再停」不浪费已花的费用，最长约等 10 分钟。「立即停止」会让正在审的最多 ${workers} 条下次重审。`,
+        winding_down: '正在审的条款审完后自动停下。等不及可以立即停止。',
+        ended: '正在收日志、出汇总。',
+        paused: stale
+          ? '规则主线在这一轮开跑后改过，这一轮不能接着跑：前后会是两套条文审出来的。'
+          : `继续后只审还没有结论的 ${left} 条，已有结论的不重审。`,
+        finished: '',
+      }
+
+      const groups = detail
+        .map(b => ({ b, t: tally(b), closed: (now.batches ?? []).find(x => x.batch === b.batch)?.closed ?? false }))
+        .filter(g => g.t.total > 0)
+      const through = groups.filter(g => g.closed || g.t.done === g.t.total)
+      const underway = groups.filter(g => !through.includes(g) && g.t.touched)
+      const waiting = groups.filter(g => !through.includes(g) && !g.t.touched)
+      const key = (batch: string) => `${row.name}\u0000${batch}`
+      const isOpen = (batch: string, byDefault: boolean) => toggled[key(batch)] ?? byDefault
+      const toggle = (batch: string, byDefault: boolean) =>
+        update($, view, old => ({ ...old, toggled: { ...old.toggled, [key(batch)]: !(old.toggled[key(batch)] ?? byDefault) } }))
+      const throughOpen = isOpen('\u0000through', false)
+
+      const file = (batch: string, f: FileDetail) => {
+        const squares = f.clauses.map(cell => ({ cell, scope: `pa${scopes++}`, ...paint(cell, guess?.quartiles) }))
+        return (
+          <Box key={`file:${row.name}:${batch}:${f.file}`} flexDirection="row" alignItems="center" gap="sm">
+            <Box position="relative" flexDirection="row" gap="sm" flexGrow={1} flexShrink={1} minWidth={0}>
+              <Box minWidth={6}>
+                <Text size="caption" weight="semibold" dimColor>
+                  {f.type}
                 </Text>
               </Box>
-            ))}
-          </Box>
-          <Box flexDirection="row" flexWrap="wrap" flexShrink={0}>
-            {cells.map(({ scope, glyph, color }) => (
-              <Box hover={{ scope }}>
-                <Text color={color}>{glyph}</Text>
-              </Box>
-            ))}
-          </Box>
-        </Box>
-      )
-    }
-
-    const block = (g: (typeof groups)[number], byDefault: boolean) => {
-      const open = isOpen(g.b.batch, byDefault)
-      const { title, parent } = naming(g.b.batch)
-      const code = /^[A-Za-z0-9]+_/.test(parent) ? (parent.split('_')[0] ?? parent) : parent
-      const quiet = g.t.done === 0 && g.t.running === 0
-      return (
-        <Box key={`batch:${g.b.batch}`} flexDirection="column" gap="xs">
-          <Box flexDirection="row" alignItems="center" gap="sm">
-            <Box flexGrow={1} flexShrink={1} minWidth={0}>
-              <Button
-                key={`toggle:${g.b.batch}`}
-                label={g.b.batch}
-                plain
-                dimColor={quiet}
-                onPress={() => toggle(g.b.batch, byDefault)}
-              >
-                {`${open ? '▾' : '▸'} ${fit(title, 190)} `}
-                <Text size="caption" mono dimColor>
-                  {code}
+              <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                <Text size="caption" dimColor wrap="truncate-end">
+                  {base(f.file)}
                 </Text>
-              </Button>
-            </Box>
-            {g.t.running > 0 && (
-              <Text size="caption" color="warning" tabular>
-                {g.t.running} 条在审
-              </Text>
-            )}
-            {Svg !== null && (
-              <Svg
-                source={bar(g.t.done, g.t.total, through.includes(g) ? 'success' : tone)}
-                alt={`${g.t.done} / ${g.t.total}`}
-                width={72}
-                height={4}
-              />
-            )}
-            <Box minWidth={7} justifyContent="flex-end">
-              <Text mono tabular dimColor={quiet}>
-                {g.t.done}/{g.t.total}
-              </Text>
-            </Box>
-          </Box>
-          {open && (
-            <Box flexDirection="column" paddingLeft="md">
-              {g.b.files.map(file => row(g.b.batch, file))}
-            </Box>
-          )}
-        </Box>
-      )
-    }
-
-    return (
-      <Box flexDirection="column" padding="md" gap="md">
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center">
-          <Box flexDirection="row" gap="sm" alignItems="center">
-            <Text color={tone}>{now.state === 'finished' && idle ? '✓' : '●'}</Text>
-            <Text size="heading" weight="bold" color={tone === 'inactive' ? undefined : tone}>
-              {idle ? STATE[now.state] : busy}
-            </Text>
-          </Box>
-          <Text size="caption" mono dimColor>
-            {now.name}
-          </Text>
-        </Box>
-
-        {now.state === 'absent' && (
-          // Nothing to count yet: say what a press of the button will run.
-          <Box flexDirection="column" gap="md" padding="md" borderStyle="round" borderDimColor>
-            <Box flexDirection="row" gap="sm" alignItems="flex-end">
-              <Text size="title" weight="bold">
-                全量评测
-              </Text>
-              <Text dimColor>尚未开始</Text>
-            </Box>
-            <Progress label="已有结论的条款" value={0} max={1} valueText="0" color="inactive" />
-            <Box flexDirection="column" gap="sm">
-              <Box flexDirection="row">
-                {stat('审什么', '基准的全部批次')}
-                {stat('对照', `修订 ${PLAN.revision} 基准 · 规则主线`)}
               </Box>
-              <Box flexDirection="row">
-                {stat('同时审', `${PLAN.concurrency} 条`)}
-                {stat('大约要', '5 到 10 小时')}
-              </Box>
+              {squares.map(({ cell, scope }) => (
+                // Over the file's name while its square is hovered: what that clause is doing.
+                <Box
+                  position="absolute"
+                  top={0}
+                  left={0}
+                  right={0}
+                  display="none"
+                  hover={{ scope, display: 'flex' }}
+                  backgroundColor="text"
+                  paddingX={1}
+                >
+                  <Text size="caption" color="inverseText" wrap="truncate-end">
+                    {tip(cell, at)}
+                  </Text>
+                </Box>
+              ))}
+            </Box>
+            <Box flexDirection="row" flexWrap="wrap" flexShrink={0}>
+              {squares.map(({ scope, glyph, color }) => (
+                <Box hover={{ scope }}>
+                  <Text color={color}>{glyph}</Text>
+                </Box>
+              ))}
             </Box>
           </Box>
-        )}
+        )
+      }
 
-        {now.state !== 'absent' && (
+      const block = (g: (typeof groups)[number], byDefault: boolean) => {
+        const open = isOpen(g.b.batch, byDefault)
+        const { title, parent } = naming(g.b.batch)
+        const code = /^[A-Za-z0-9]+_/.test(parent) ? (parent.split('_')[0] ?? parent) : parent
+        const quiet = g.t.done === 0 && g.t.running === 0
+        return (
+          <Box key={`batch:${row.name}:${g.b.batch}`} flexDirection="column" gap="xs">
+            <Box flexDirection="row" alignItems="center" gap="sm">
+              <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                <Button
+                  key={`toggle:${row.name}:${g.b.batch}`}
+                  label={g.b.batch}
+                  plain
+                  dimColor={quiet}
+                  onPress={() => toggle(g.b.batch, byDefault)}
+                >
+                  {`${open ? '▾' : '▸'} ${fit(title, 190)} `}
+                  <Text size="caption" mono dimColor>
+                    {code}
+                  </Text>
+                </Button>
+              </Box>
+              {g.t.running > 0 && (
+                <Text size="caption" color="warning" tabular>
+                  {g.t.running} 条在审
+                </Text>
+              )}
+              {small(g.t.done, g.t.total, through.includes(g) ? 'success' : tone)}
+              <Box minWidth={7} justifyContent="flex-end">
+                <Text mono tabular dimColor={quiet}>
+                  {g.t.done}/{g.t.total}
+                </Text>
+              </Box>
+            </Box>
+            {open && (
+              <Box flexDirection="column" paddingLeft="md">
+                {g.b.files.map(f => file(g.b.batch, f))}
+              </Box>
+            )}
+          </Box>
+        )
+      }
+
+      return (
+        <Box flexDirection="column" gap="md">
           <Box flexDirection="column" gap="md" padding="md" borderStyle="round" borderDimColor>
             <Box flexDirection="column" gap="xs">
               <Box flexDirection="row" gap="sm" alignItems="flex-end">
@@ -608,7 +632,7 @@ export const register: Register = on => {
             </Box>
             <Box flexDirection="column" gap="sm">
               <Box flexDirection="row">
-                {stat('已用', clock(seconds))}
+                {stat('已用', clock(now.seconds ?? 0))}
                 {stat('近一小时', guess !== null ? `${guess.lastHour} 条` : '—')}
               </Box>
               <Box flexDirection="row">
@@ -617,127 +641,315 @@ export const register: Register = on => {
               </Box>
             </Box>
           </Box>
-        )}
 
-        <Box flexDirection="column" gap="sm">
-          {idle && (
-            <Box flexDirection="row" gap="sm">
-              {(now.state === 'absent' || now.state === 'paused') && (
-                <Button
-                  key="start"
-                  variant="primary"
-                  onPress={() =>
-                    command(
-                      $,
-                      now.state === 'absent' ? '正在准备并启动…' : '正在继续…',
-                      now.state === 'absent' ? FIRST_START : ['resume', RUN],
-                      600_000,
-                    )
-                  }
-                >
-                  {now.state === 'absent' ? '开始' : '继续'}
-                </Button>
-              )}
-              {now.state === 'running' && (
-                <Button key="pause" variant="primary" onPress={() => command($, '正在请求收尾…', ['pause', RUN], 60_000)}>
-                  审完手上的再停
-                </Button>
-              )}
-              {live && (
-                <Button key="stop" variant="secondary" onPress={() => command($, '正在停止…', ['stop', RUN], 300_000)}>
-                  立即停止
-                </Button>
-              )}
-            </Box>
+          {stale && (live || now.state === 'finished') && (
+            <Text size="caption" color="warning">
+              {live ? '规则主线在这一轮开跑后改过：这一轮的结论按的是旧规则。' : '这一轮按的是旧版规则主线。'}
+            </Text>
           )}
-          {now.state === 'finished' && now.rows !== undefined ? (
-            <Box flexDirection="column" gap="xs" padding="md" borderStyle="round" borderDimColor>
-              <Box flexDirection="row" gap="sm" alignItems="center">
-                <Text color="success">●</Text>
-                <Text color="success" tabular>
-                  {now.agree} / {now.rows} 行与参考一致
+
+          <Box flexDirection="column" gap="sm">
+            {idle && (
+              <Box flexDirection="row" gap="sm">
+                {now.state === 'paused' && !stale && (
+                  <Button
+                    key={`resume:${row.name}`}
+                    variant="primary"
+                    onPress={() => command($, '正在继续…', ['resume', row.name], 600_000)}
+                  >
+                    继续
+                  </Button>
+                )}
+                {now.state === 'running' && (
+                  <Button
+                    key={`pause:${row.name}`}
+                    variant="primary"
+                    onPress={() => command($, '正在请求收尾…', ['pause', row.name], 60_000)}
+                  >
+                    审完手上的再停
+                  </Button>
+                )}
+                {live && (
+                  <Button
+                    key={`stop:${row.name}`}
+                    variant="secondary"
+                    onPress={() => command($, '正在停止…', ['stop', row.name], 300_000)}
+                  >
+                    立即停止
+                  </Button>
+                )}
+              </Box>
+            )}
+            {now.state === 'finished' && now.rows !== undefined ? (
+              <Box flexDirection="column" gap="xs" padding="md" borderStyle="round" borderDimColor>
+                <Box flexDirection="row" gap="sm" alignItems="center">
+                  <Text color="success">●</Text>
+                  <Text color="success" tabular>
+                    {now.agree} / {now.rows} 行与参考一致
+                  </Text>
+                </Box>
+                <Text size="caption" mono dimColor wrap="truncate-end">
+                  runs/{now.name}/summary.md
                 </Text>
               </Box>
-              <Text size="caption" mono dimColor wrap="truncate-end">
-                runs/{now.name}/summary.md
-              </Text>
-            </Box>
-          ) : (
-            hint[now.state] !== '' && (
-              <Text size="caption" dimColor>
-                {hint[now.state]}
-              </Text>
-            )
-          )}
-        </Box>
-
-        {live && running.length > 0 && (
-          <Box flexDirection="column" gap="xs">
-            <Text size="caption" dimColor>
-              正在审
-            </Text>
-            {running.map(({ cell, file }) => {
-              const silent = at - (cell.touched ?? at)
-              return (
-                <Box key={`run:${file.file}:${cell.id}`} flexDirection="row" alignItems="center" gap="sm">
-                  <Box minWidth={9}>
-                    <Text mono>{cell.id}</Text>
-                  </Box>
-                  <Box flexGrow={1} flexShrink={1} minWidth={0}>
-                    <Text dimColor wrap="truncate-end">
-                      {base(file.file)}
-                    </Text>
-                  </Box>
-                  {silent >= QUIET && (
-                    <Text size="caption" color="warning">
-                      {Math.floor(silent / 60)} 分钟没动静
-                    </Text>
-                  )}
-                  <Text tabular>{short(at - (cell.start ?? at))}</Text>
-                </Box>
+            ) : (
+              hint[now.state] !== '' && (
+                <Text size="caption" dimColor>
+                  {hint[now.state]}
+                </Text>
               )
-            })}
+            )}
           </Box>
-        )}
 
-        {now.state !== 'absent' && groups.length > 0 && (
-          <Box flexDirection="column" gap="sm">
-            <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+          {live && running.length > 0 && (
+            <Box flexDirection="column" gap="xs">
+              <Text size="caption" dimColor>
+                正在审
+              </Text>
+              {running.map(({ cell, file: f }) => {
+                const silent = at - (cell.touched ?? at)
+                return (
+                  <Box key={`running:${row.name}:${f.file}:${cell.id}`} flexDirection="row" alignItems="center" gap="sm">
+                    <Box minWidth={9}>
+                      <Text mono>{cell.id}</Text>
+                    </Box>
+                    <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                      <Text dimColor wrap="truncate-end">
+                        {base(f.file)}
+                      </Text>
+                    </Box>
+                    {silent >= QUIET && (
+                      <Text size="caption" color="warning">
+                        {Math.floor(silent / 60)} 分钟没动静
+                      </Text>
+                    )}
+                    <Text tabular>{short(at - (cell.start ?? at))}</Text>
+                  </Box>
+                )
+              })}
+            </Box>
+          )}
+
+          {groups.length > 0 && (
+            <Box flexDirection="column" gap="sm">
               <Text size="caption" dimColor>
                 批次 · 已跑完 {through.length} / {groups.length}
               </Text>
-            </Box>
-            <Box flexDirection="row" flexWrap="wrap" columnGap="md">
-              {LEGEND.map(l => (
-                <Text size="caption">
-                  <Text color={l.color}>{l.glyph}</Text>
-                  <Text dimColor> {l.label}</Text>
-                </Text>
-              ))}
-              <Text size="caption">
-                <Text dimColor>已出结论 用时短 </Text>
-                {SHADES.map(color => (
-                  <Text color={color}>{SQUARE}</Text>
+              <Box flexDirection="row" flexWrap="wrap" columnGap="md">
+                {LEGEND.map(l => (
+                  <Text size="caption">
+                    <Text color={l.color}>{l.glyph}</Text>
+                    <Text dimColor> {l.label}</Text>
+                  </Text>
                 ))}
-                <Text dimColor> 长</Text>
+                <Text size="caption">
+                  <Text dimColor>已出结论 用时短 </Text>
+                  {SHADES.map(color => (
+                    <Text color={color}>{SQUARE}</Text>
+                  ))}
+                  <Text dimColor> 长</Text>
+                </Text>
+              </Box>
+              {underway.map(g => block(g, true))}
+              {waiting.map(g => block(g, false))}
+              {through.length > 0 && (
+                <Button key={`toggle:${row.name}:through`} plain dimColor onPress={() => toggle('\u0000through', false)}>
+                  {`${throughOpen ? '▾' : '▸'} 已跑完的 ${through.length} 批`}
+                </Button>
+              )}
+              {throughOpen && through.map(g => block(g, false))}
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
+    /** A run's name line: its state, what it audits, and its name aside. */
+    const head = (row: RunRow) => {
+      const tone = idle ? TONE[row.state] : 'warning'
+      return (
+        <Box flexDirection="column" gap="xs">
+          <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+            <Box flexDirection="row" gap="sm" alignItems="center">
+              <Text color={tone}>{row.state === 'finished' && idle ? '✓' : '●'}</Text>
+              <Text size="heading" weight="bold" color={tone === 'inactive' ? undefined : tone}>
+                {idle ? STATE[row.state] : busy}
               </Text>
             </Box>
-            {underway.map(g => block(g, true))}
-            {waiting.map(g => block(g, false))}
-            {through.length > 0 && (
-              <Button key="toggle:through" plain dimColor onPress={() => toggle('\u0000through', false)}>
-                {`${throughOpen ? '▾' : '▸'} 已跑完的 ${through.length} 批`}
+            <Text size="caption" mono dimColor>
+              {row.name}
+            </Text>
+          </Box>
+          <Text dimColor>{row.what}</Text>
+        </Box>
+      )
+    }
+
+    /** A run in flight, folded to one line: what it audits, how far, and when it should be through. */
+    const card = (row: RunRow) => {
+      const now = statuses[row.name]
+      const guess = now !== undefined ? estimate(now) : null
+      const done = row.done ?? 0
+      const total = row.total ?? 0
+      const at = now?.now ?? 0
+      const eta = guess !== null && isLive(row.state) && done < total ? `预计${when(at + guess.seconds, at)}` : STATE[row.state]
+      return (
+        <Box key={`card:${row.name}`} flexDirection="row" alignItems="center" gap="sm">
+          <Box flexGrow={1} flexShrink={1} minWidth={0}>
+            <Button key={`pick:${row.name}`} label={row.name} plain onPress={() => pick(row.name)}>
+              {`▸ ${row.what}`}
+            </Button>
+          </Box>
+          {small(done, total, TONE[row.state])}
+          <Box minWidth={9} justifyContent="flex-end">
+            <Text mono tabular>
+              {done}/{total}
+            </Text>
+          </Box>
+          <Text size="caption" dimColor tabular>
+            {eta}
+          </Text>
+        </Box>
+      )
+    }
+
+    // Several in flight: each a line, the one shown unfolded where it stands.
+    const many = flight.length >= 2 && current !== undefined && flight.includes(current)
+    const together = flight.reduce(
+      (sum, r) => sum + cells(statuses[r.name]?.detail ?? []).filter(x => x.cell.state === 'running').length,
+      0,
+    )
+
+    const start = () => {
+      if (offer === null) return
+      const concurrency = list.runs.find(r => r.full)?.concurrency ?? 8
+      const name = nextName(list, offer.revision)
+      void update($, view, old => ({ ...old, confirming: false, focus: '' })).then(() =>
+        command(
+          $,
+          '正在准备并启动…',
+          ['run', '--revision', offer.revision, '--all', '--name', name, '--concurrency', String(concurrency), '--build', '--detach'],
+          600_000,
+        ),
+      )
+    }
+
+    const proposal = offer !== null && (
+      <Box flexDirection="column" gap="sm" padding="md" borderStyle="round" borderDimColor>
+        <Text weight="semibold">
+          {list.runs.length === 0
+            ? '还没有评测'
+            : list.runs.some(r => r.full && r.revision === offer.revision)
+              ? '规则主线在上次评测之后改过'
+              : `修订 ${offer.revision.slice(1)} 的基准还没评测过`}
+        </Text>
+        <Text size="caption" dimColor>
+          审规则主线 · 修订 {offer.revision.slice(1)} 基准 {offer.total} 条 ·{' '}
+          {offer.seconds !== null ? `约 ${clock(offer.seconds)}` : '约 5 到 10 小时'}
+          {flight.length > 0 ? ` · 已有 ${flight.length} 轮在跑，同时开始会互相拖慢` : ''}
+        </Text>
+        {idle &&
+          (confirming ? (
+            <Box flexDirection="row" gap="sm">
+              <Button key="confirm" variant="primary" onPress={start}>
+                确认开始
               </Button>
+              <Button key="cancel" variant="secondary" onPress={() => update($, view, old => ({ ...old, confirming: false }))}>
+                取消
+              </Button>
+            </Box>
+          ) : (
+            <Box flexDirection="row">
+              <Button
+                key="new"
+                variant={flight.length > 0 ? 'secondary' : 'primary'}
+                onPress={() => update($, view, old => ({ ...old, confirming: true }))}
+              >
+                开始新一轮评测
+              </Button>
+            </Box>
+          ))}
+        {confirming && (
+          <Text size="caption" dimColor>
+            先重建镜像、准备各批次，几分钟后才开始审。开始后可以关掉这个会话，运行不受影响。
+          </Text>
+        )}
+      </Box>
+    )
+
+    const earlier = past.length > 0 && (
+      <Box flexDirection="column" gap="xs">
+        <Button key="history" plain dimColor onPress={() => update($, view, old => ({ ...old, history: !old.history }))}>
+          {`${history ? '▾' : '▸'} 以前的评测（${past.length} 次）`}
+        </Button>
+        {history &&
+          past.map(r => (
+            <Box key={`past:${r.name}`} flexDirection="row" alignItems="center" gap="sm" paddingLeft="md">
+              <Box flexGrow={1} flexShrink={1} minWidth={0}>
+                <Button key={`see:${r.name}`} label={r.name} plain dimColor={r.name !== current?.name} onPress={() => pick(r.name)}>
+                  {r.what}
+                </Button>
+              </Box>
+              <Text size="caption" dimColor tabular>
+                {r.state === 'finished' && r.rows !== undefined ? `${r.agree}/${r.rows} 一致` : STATE[r.state]}
+              </Text>
+              <Text size="caption" mono dimColor>
+                {day(r.begun)}
+              </Text>
+            </Box>
+          ))}
+      </Box>
+    )
+
+    return (
+      <Box flexDirection="column" padding="md" gap="md">
+        {focus !== '' && current !== undefined && current.name !== auto?.name && (
+          <Button key="back" plain dimColor onPress={() => pick('')}>
+            {flight.length > 0 ? `← 回到在跑的评测` : '← 回到最近的评测'}
+          </Button>
+        )}
+
+        {many ? (
+          <Box flexDirection="column" gap="md">
+            <Box flexDirection="column" gap="xs">
+              <Box flexDirection="row" gap="sm" alignItems="center">
+                <Text color="success">●</Text>
+                <Text size="heading" weight="bold" color="success">
+                  {idle ? `${flight.length} 轮在跑` : busy}
+                </Text>
+              </Box>
+              <Text size="caption" dimColor>
+                合计同时审 {together} 条
+              </Text>
+            </Box>
+            {flight.map(r =>
+              r.name === current.name ? (
+                <Box key={`open:${r.name}`} flexDirection="column" gap="md">
+                  {head(r)}
+                  {body(r)}
+                </Box>
+              ) : (
+                card(r)
+              ),
             )}
-            {throughOpen && through.map(g => block(g, false))}
+          </Box>
+        ) : current !== undefined ? (
+          <Box flexDirection="column" gap="md">
+            {head(current)}
+            {body(current)}
+          </Box>
+        ) : (
+          <Box flexDirection="row" gap="sm" alignItems="center">
+            <Text color="inactive">●</Text>
+            <Text size="heading" weight="bold">
+              {idle ? '还没有评测' : busy}
+            </Text>
           </Box>
         )}
 
-        {error !== '' && (
-          <Box padding="sm" borderStyle="round" borderColor="error">
-            <Text color="error">{error}</Text>
-          </Box>
-        )}
+        {proposal}
+        {earlier}
+        {failure}
       </Box>
     )
   })
