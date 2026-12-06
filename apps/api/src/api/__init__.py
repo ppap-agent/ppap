@@ -742,7 +742,6 @@ def create_app(
             if code == "invalid_file_token":
                 return JSONResponse({"error": "invalid_file_token"}, status_code=400)
             if code in {
-                "invalid_idempotency_key",
                 "rule_required",
                 "unknown_rule",
                 "target_required",
