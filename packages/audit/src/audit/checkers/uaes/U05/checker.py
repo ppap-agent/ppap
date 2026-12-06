@@ -373,7 +373,10 @@ def clause_2(read: MsaFacts) -> Verdict:
                 why = "（同名报告：" + "；".join(described) + "）"
             defect = f"计划表{where}“{gauge}”（零件号{rows[0].values.get('零件号') or '未写'}）没有零件号与量具名称匹配、且写明所判特性的{label}{why}"
         else:
-            ids = {row.values.get("量具编号", "") for row in rows}
+            # Copies of the plan writing different numbers on one row, none provably wrong: each number is one gauge
+            # (product owner, 2026-12-06).
+            ids = {number for row in rows for number in (row.copy_numbers or {row.values.get("量具编号", ""): ()})}
+            copies = [(row, row.copy_numbers) for row in rows if row.copy_numbers]
             inconsistent_plans = len({(r.sheet, r.values.get("序号")) for r in rows}) < len(rows) and len({original_name(r.item) for r in rows}) > 1
             if len(rows) > 1 and (inconsistent_plans or any(not v or _c(v) in _PLACEHOLDERS | _DECLARED_NA for v in ids) or (len(distinct) < len(ids) and len(matched) >= len(ids))):
                 if read.mine(owner):
@@ -384,6 +387,12 @@ def clause_2(read: MsaFacts) -> Verdict:
                     opens.append(f"计划表{where}“{gauge}”的报告份数未能核实")
                     continue
                 defect = f"同类量具报告份数不足：计划表列出{len(ids)}台“{gauge}”（{where}），匹配的{label}只有{len(distinct)}份"
+                if copies:
+                    written = "；".join(f"{row.where or f'第{row.row}行'}：" + "，".join(f"《{'》《'.join(files)}》写{number}" for number, files in numbers.items()) for row, numbers in copies)
+                    defect += (
+                        f"（计划表在同批几份文件里各有一份副本，副本之间量具编号不一致：{written}；判断不了哪份写错，按出现的不同编号计台数。"
+                        f"请核对各副本的量具编号并改成一致，或为另一编号的量具补{label}）"
+                    )
         titles = Counter(_c(r.where) for r in matched)
         if not defect and len(distinct) > 1 and any(n > 1 for n in titles.values()) and len({_c(n) for r in matched for n in r.numbers}) < len(matched) and read.mine(owner):
             notes.append(f"计划表{where}“{gauge}”的{len(matched)}份{label}名称相同，已按评价者、样本或测量日期不同分别计数；请报告按量具编号命名")

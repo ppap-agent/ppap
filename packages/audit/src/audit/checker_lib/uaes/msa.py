@@ -6,7 +6,7 @@ import json
 import re
 import unicodedata
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -289,6 +289,9 @@ class PlanRow:
     part_candidates: tuple[str, ...] = ()
     # The row as a supplier finds it: "第12行" on a spreadsheet, "第1页序号8" on a PDF page.
     where: str = ""
+    # When copies of the plan in several suite files write different gauge numbers on this row: each number written
+    # and the files writing it. Not knowing which copy is wrong, each number counts as one gauge (product owner, 2026-12-06).
+    copy_numbers: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def gauge(self) -> str:
@@ -754,6 +757,8 @@ class MsaFacts(TableRead):
         rows: list[PlanRow] = []
         main, scanned = None, []
         seen: dict[tuple, PlanRow] = {}
+        # Per kept row: each readable gauge number its copies write (compacted) -> (as written, files writing it).
+        numbers: dict[tuple, dict[str, tuple[str, list[str]]]] = {}
         for item in self.suite():
             found, tables = self.plans(ctx, item)
             if tables and main is None:
@@ -765,6 +770,19 @@ class MsaFacts(TableRead):
                 if key not in seen:
                     seen[key] = row
                     rows.append(row)
+                kept = seen[key]
+                if (row.part_number, _c(row.values.get("特性名称"))) != (kept.part_number, _c(kept.values.get("特性名称"))):
+                    continue  # Not a copy of the kept row.
+                number = _text(row.values.get("量具编号"))
+                if not _c(number) or _c(number) in _PLACEHOLDERS | _DECLARED_NA or UNREADABLE in number:
+                    continue
+                files = numbers.setdefault(key, {}).setdefault(_c(number), (number, []))[1]
+                if original_name(item) not in files:
+                    files.append(original_name(item))
+        for key, written in numbers.items():
+            if len(written) > 1 and len({name for _, files in written.values() for name in files}) > 1:
+                at = next(i for i, row in enumerate(rows) if row is seen[key])
+                rows[at] = replace(seen[key], copy_numbers={number: tuple(files) for number, files in written.values()})
         return rows, main or self.suite()[0], scanned
 
     def file_gauges(self, ctx: RuleContext, item: Any) -> list[str]:
