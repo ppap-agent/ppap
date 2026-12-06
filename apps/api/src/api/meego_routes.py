@@ -104,7 +104,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return JSONResponse({"error": "meego_auth_failed"}, status_code=502 if exc.code == "meego_unavailable" else 401)
         # Feishu Project says which Feishu enterprise this tenant is; the person must sign in to PPAP in that enterprise.
         try:
-            feishu_tenant = client.feishu_tenant(user.tenant_key)
+            feishu_tenant = str(settings.meego_tenant_overrides.get(user.tenant_key) or "").strip() or client.feishu_tenant(user.tenant_key)
         except MeegoError as exc:
             emit("meego_tenant_unknown", level=logging.WARNING, code=exc.code, meego_tenant=user.tenant_key, plugin_id=plugin_id)
             return JSONResponse({"error": "meego_tenant_unknown"}, status_code=502)

@@ -237,6 +237,10 @@ def test_the_enterprise_comes_from_feishu_project_and_decides_who_may_connect(au
         store.settings.current_tenant_allowlist = tenant
         refused = client.post("/integrations/meego/session", json={"code": "good-code"})
         assert refused.status_code == 403 and refused.json()["error"] == "tenant_not_allowed"
+        # A configured exception puts the tenant in the named enterprise without asking Feishu Project.
+        store.settings.meego_tenant_overrides = {fake.tenant: tenant}
+        fake.enterprise = ""
+        connect(client, browser)
 
 
 def test_connect_page_rejects_other_tenant_reused_ticket_and_forged_confirmation(auth_store_factory):

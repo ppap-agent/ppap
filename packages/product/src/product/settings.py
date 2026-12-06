@@ -111,6 +111,9 @@ class Settings(BaseSettings):
     # The AI node app's own secret: only it may set the node's AI status and complete the node.
     meego_ai_node_plugin_secret: str = Field(default="", alias="PPAP_MEEGO_AI_NODE_PLUGIN_SECRET")
     meego_base_url: str = Field(default="https://project.feishu.cn", alias="PPAP_MEEGO_BASE_URL")
+    # Exceptions to the enterprise Feishu Project reports: Feishu Project tenant -> Feishu tenant (JSON).
+    # Only for our own demo tenants whose material may live in our enterprise.
+    meego_tenant_overrides: dict[str, str] = Field(default_factory=dict, alias="PPAP_MEEGO_TENANT_OVERRIDES")
     meego_plugin_origins: list[str] = Field(default_factory=lambda: ["https://projectplg.feishupkg.com"], alias="PPAP_MEEGO_PLUGIN_ORIGINS")
     support_phone: str = Field(default="", alias="PPAP_SUPPORT_PHONE", max_length=200)
     support_email: str = Field(default="", alias="PPAP_SUPPORT_EMAIL", max_length=320)
