@@ -44,7 +44,7 @@ data:
   # acceptance charges its purchased Feishu AI package (paid-usage verification).
   FEISHU_TRIAL_QUOTA_OVERRIDES: '{"2caeb428f08e175d": 200000, "15ffabcb65275758": 0}'
   # Released tenants: coastline's four, 联合汽车电子 (联电) and the ISV test tenant isv测试企业1. Acceptance charges points.
-  PPAP_CURRENT_TENANT_ALLOWLIST: 2caeb428f08e175d,16e7179eb1abd75d,16fad24b7282175e,175b8362d5ce575f,11c1ad08115b175e,15ffabcb65275758
+  PPAP_CURRENT_TENANT_ALLOWLIST: 2caeb428f08e175d,16e7179eb1abd75d,16fad24b7282175e,175b8362d5ce575f,11c1ad08115b175e,15ffabcb65275758,135d2ce1c08fd75e
   PPAP_USAGE_CHARGE_ENABLED: "true"
   # Feishu's usage reconciliation query also answers legacy UAC's records until legacy retires.
   PPAP_LEGACY_USAGE_SEARCH_URL: http://uac/feishu/partner_ai/ai_item_uses/search
