@@ -69,14 +69,9 @@ def _source_preparation(
     attempted: EvidenceUse,
 ) -> tuple[SourceFormat, PreparedFormat, tuple[str, ...], tuple[EvidenceSource, ...]]:
     metadata = audit.file_metadata or {}
-    legacy = metadata.get("legacy_doc_conversion")
     source_pdf = str(metadata.get("source_pdf_url", "") or "")
     current_format = _suffix(audit.file_url)
 
-    if isinstance(legacy, dict):
-        legacy_strategies = ("local_libreoffice_doc_to_docx", "docx_ooxml")
-        sources = _word_sources(used)
-        return "doc", "docx", legacy_strategies, sources
     if source_pdf:
         conversion_strategy = str(metadata.get("pdf_conversion_strategy", "") or "local_pdf_to_xlsx")
         if attempted == "both":
