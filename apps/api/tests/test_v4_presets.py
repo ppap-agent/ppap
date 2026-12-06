@@ -58,25 +58,8 @@ def test_customer_upload_cannot_mint_or_replace_product_presets(auth_store_facto
     presets = [rule for rule in client.get("/rules").json()["rules"] if rule["rule_profile"] == "v4"]
     preset = next(rule for rule in presets if rule["type"] == "过程特殊特性清单")
     original = client.get("/rules/" + preset["id"]).json()["body"]
-    content = b"customer rule source"
-    version = client.post("/files", json={"original_filename": "rules.md", "byte_size": len(content), "content_type": "text/markdown"}).json()
-    path = f"/files/{version['file_id']}/versions/{version['id']}"
-    assert client.put(path + "/blob", content=content).status_code == 200
-    assert client.post(path + "/finalize").status_code == 200
-    request = {"title": "Customer rule", "body": original, "source_file_version_id": version["id"]}
-    forged = client.post("/rules", json=request)
-    assert forged.status_code == 400 and forged.json()["error"] == "product_preset_required"
-    legacy = {
-        "kind": "engine",
-        "rule_profile": "v3",
-        "type": "控制计划",
-        "customers": ["UAES"],
-        "rules": [{"id": "1", "category": "检查", "rule_to_check": "应填写零件号", "type_of_rule": "text", "priority": "P1"}],
-    }
-    replacement = client.post("/rules", json={**request, "body": legacy, "predecessor_id": preset["id"]})
-    assert replacement.status_code == 400 and replacement.json()["error"] == "product_preset_required"
-    independent = client.post("/rules", json={**request, "body": legacy})
-    assert independent.status_code == 201
+    # There is no rule upload route: rules come only from the repository release.
+    assert client.post("/rules", json={"title": "Customer rule", "body": original}).status_code == 405
     assert client.get("/rules/" + preset["id"]).json()["body"] == original
     assert len([rule for rule in client.get("/rules").json()["rules"] if rule["rule_profile"] == "v4"]) == len(presets)
     client.close()
