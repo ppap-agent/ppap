@@ -149,7 +149,7 @@ kubectl kustomize deploy/tke \
 
 镜像变化会自动触发对应 Deployment 的滚动更新。命令成功表示更新已提交，不表示所有 Pod 已就绪。提交更新的目标时间为 20 秒内；下载镜像、调度和应用启动可能更久。
 
-需要报告“部署完成”时，对受影响的 Deployment 各读取一次滚动结果；未受影响组件不检查。不把 `apply` 成功当成 Pod 已就绪，也不循环追加环境变量、日志或业务验收检查：
+对受影响的 Deployment 各读取一次滚动结果；未受影响组件不检查。这一步仅能确认镜像滚动和 Pod 就绪，不能据此报告发布完成：
 
 ```sh
 kubectl -n ppap-test rollout status deployment/ppap-current-worker --timeout=180s
@@ -159,7 +159,6 @@ kubectl -n ppap-test rollout status deployment/ppap-current-web --timeout=180s
 
 API／Web readiness 和 Deep 本地通信探针由 Kubernetes 持续执行，不在发布命令中重复实现。Worker 当前没有独立 readinessProbe；Pod Ready 不等于已验证队列消费。仅在本次修改涉及消费链路或出现异常时检查 Worker 心跳。普通发布不调用真实模型或通知接口。
 
-
 滚动完成后写入本次的检查程序。新轮次执行的是数据库里的 Suite，不是镜像里的文件：Job `ppap-current-seed-suites` 用本次 app 镜像运行 `product.seed_standard_suites --apply --publish-defaults`，把各目录叶子（`checker.py`、`resources.py`，以及由规则主线编译出的 `rules.json`）存为不可变修订，并在官方指针仍是仓库默认时指向它；经语料证明发布的官方版本、企业固定的版本不被替换，已冻结轮次的程序快照也不会改写。旧快照能否执行取决于运行库兼容性，须先满足上方发布门禁。内容没变的叶子不产生新修订。Job 不可修改，每次部署先删再建：
 
 ```sh
@@ -168,6 +167,8 @@ kubectl kustomize deploy/tke | yq 'select(.kind == "Job" and .metadata.name == "
 kubectl -n ppap-test wait --for=condition=complete job/ppap-current-seed-suites --timeout=300s
 kubectl -n ppap-test logs job/ppap-current-seed-suites | tail -c 2000
 ```
+
+Job 完成只证明已执行写入。报告发布完成前，按[部署标准](../../docs/rules.md#部署标准)用现有只读入口核对新受理实际使用的规则、程序和绑定。只看官方默认、镜像或 Job 日志不能证明实际选版；缺任何必要读回时，报告「镜像已就绪，审核内容未验证」及缺项。不得为取回执代替用户发起收费审核。
 
 此 apply 命令只更新应用的 ConfigMap 与 Deployment；Secret 已按前述步骤单独同步。不运行初始化 Job、数据库迁移，也不修改旧版入口、Office 或存储卷。变更 Worker 协议或数据库结构时，按该变更的兼容要求安排更新顺序。
 
