@@ -1,0 +1,4 @@
+interface:
+  display_name: "PPAP 审核检查器优化"
+  short_description: "基于 PPAP 条文与原件改进检查器、模型取证和独立参考"
+  default_prompt: "使用 $audit-checker-optimization 对照 PPAP 条文、原件和运行记录，定位问题，改进已证实的部分，并列出需要业务裁定的问题。"
