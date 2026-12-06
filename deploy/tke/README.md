@@ -63,6 +63,8 @@ is needed. Only preview caches are ephemeral; originals remain in PPAP storage.
 
 ## 发布 SOP
 
+[部署标准](../../docs/rules.md#部署标准)：从 GitHub `main` 的同一提交完整发布各客户最新条文及其正式检查程序。上线验收须按客户核对新受理实际读取的规则版本、条文摘要、程序摘要和绑定，与该提交逐项相符；仅运行 Job 成功或镜像启动不算发布完成。下文 Suite／企业固定绑定说明描述尚未收敛的现有运行路径，不是允许线上另外选版的产品规则。
+
 - **推送前**：在本机跑受影响范围的 CI 等效测试，通过再推：`python3 -m scripts.ci_shards integration`（需要 Docker），`distributions --shard <n>`，以及相关单元测试。本地 API 测试用的开发数据库要先起来。
 - **构建**：`deploy/tke/build-current.py <完整 SHA>` 在云效流水线构建，本机只是发起和等待（细节见下文「构建镜像」）。并发由云效自己排队；中断后用 `--run-id` 续读原运行，不盲目重发。构建期间不改 `deploy/tke/current.yaml`。改 `pyproject.toml` 或 `uv.lock` 会让依赖基础层失效、要求先重建基础层，非依赖改动不要碰这两个文件。
 - **部署**（ppap-test，整套一起）：涉及不兼容的检查运行库时，先满足[发布门禁](#检查运行库不兼容的发布门禁)。有新迁移时先更新 ConfigMap `ppap-current-migrations` 并重跑 Job `ppap-current-init-db`，读回 `product.schema_migrations`；再按下文「更新镜像或应用清单」应用 ConfigMap 和 Deployment，等滚动更新完成，再运行 Job `ppap-current-seed-suites` 把本次的检查程序叶子写入 Suite（见下文）；提交 `current.yaml` 的镜像版本。个人标识和密钥只放根目录 `.env` ，密钥由 Secret `ppap-current` 注入，容器只按 key 引用，不进 git。
