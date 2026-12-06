@@ -13,6 +13,7 @@ A run is one container named after it, so it can be left alone and steered from 
     eval.py stop RUN                        stop now: clauses under way are audited again next time
     eval.py resume RUN                      take it up again with the options it was started with
     eval.py resume RUN --batch NAME ...     take up only these of its batches first; a later resume does the rest
+    eval.py resume RUN --concurrency 12     take it up again with more (or fewer) auditors at once
     eval.py finish RUN                      after it ended on its own: keep its log, write the report
 
 A revision's benchmark is audited against the clauses audits use, UAES's rule mainline; its reference judgments are a
@@ -599,7 +600,8 @@ def resume(args: argparse.Namespace) -> None:
     meta = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     if "options" not in meta:
         sys.exit(f"{args.name} 没有记下启动时的选项（旧运行）；用 run … --resume 接着跑")
-    run(argparse.Namespace(**meta["options"], name=args.name, chosen=meta["rows"], rows=None, resume=True, build=False, detach=not args.wait, repeat=1, part=args.batch))
+    options = {**meta["options"], **({"concurrency": args.concurrency} if args.concurrency else {})}
+    run(argparse.Namespace(**options, name=args.name, chosen=meta["rows"], rows=None, resume=True, build=False, detach=not args.wait, repeat=1, part=args.batch))
 
 
 def _cost(steps: list[dict[str, Any]], prices: dict[str, Any], model: str) -> float:
@@ -853,6 +855,7 @@ def main() -> None:
         if command == "resume":
             sub.add_argument("--wait", action="store_true", help="等它跑完并出汇总，不立即返回")
             sub.add_argument("--batch", action="append", default=[], help="这次只接着跑这几个批次（可重复）；不给就跑全部")
+            sub.add_argument("--concurrency", type=int, help="改用这个并发数接着跑；不给就沿用原来的")
         if command == "status":
             sub.add_argument("--detail", action="store_true", help="另列每个批次的每份文件、每条条款的状态和时间（进度面板用）")
         sub.set_defaults(run=act)
