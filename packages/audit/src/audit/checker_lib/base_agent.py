@@ -76,16 +76,9 @@ class BaseAgent(ABC):
             specific_rule: RuleItem = RuleItem.model_validate(rules[ith])
             logger.debug(f"开始审核文件: {self.audit_file.audit_id} 使用规则: {specific_rule}")
 
-            # 使用AI服务进行审核
-            from audit.engine.checkers.prompts import PromptManager
-
-            # 使用AI服务进行审核
-            prompt_manager = PromptManager()
-            system_prompt = prompt_manager.get_system_prompt("audit_expert")
-
             if specific_rule.type_of_rule in ["image"] and not getattr(self.audit_file, "file_url", "").endswith(".xlsx"):
                 # 处理图像类型的规则
-                return self._process_image_rule(specific_rule, system_prompt, prompt_manager)
+                return self._process_image_rule(specific_rule)
             else:
                 # 处理文本和表格类型的规则
                 from audit.engine.checkers.text_evidence import evaluate_text_rule
@@ -146,7 +139,7 @@ class BaseAgent(ABC):
             suggestions=f"审核过程中出现错误: {error_msg}",
         )
 
-    def _process_image_rule(self, specific_rule: Any, system_prompt: str, prompt_manager: Any) -> AuditResult:
+    def _process_image_rule(self, specific_rule: RuleItem) -> AuditResult:
         from audit.engine.checkers.document_visual_checks import generic_image_check
 
         return generic_image_check(self, specific_rule)

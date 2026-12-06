@@ -10,7 +10,6 @@ class PromptManager:
 
     # 系统提示模板
     SYSTEM_PROMPTS = {
-        "audit_expert": "你是一个专业的PPAP质量管理文件审核专家，负责根据指定的规则对上传的文件进行合规性检查。",
         "document_analyst": "你是一个专业的文档分析师，擅长从技术文档中提取关键信息。",
         "ppap_expert": "You are an expert in the Production Part Approval Process (PPAP). Your task is to classify documents into one of the 18 official PPAP types.",
         "rule_extractor": (
