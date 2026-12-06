@@ -676,8 +676,38 @@ def test_same_obligation_across_clauses_is_counted_once_but_distinct_wrong_sourc
         for name, part in (("旧提交甲.xlsx", "B"), ("旧提交乙.xlsx", "C")):
             assert f"当前错件：《{name}》（原件零件号{part}）" in status
             assert f"删除《{name}》（原件零件号{part}）" in _chapter(text, "七、整改建议汇总")
+        assert "依据：第2项·审核项U:2（零件号）相关证据位置：尺寸检验报告.xlsx·工作表「检验」B9" in _chapter(text, "七、整改建议汇总")
         appendix = _chapter(text, "九、附录 · 检查项全量结果")
         assert "U:1·" in appendix and "U:2·" in appendix
+
+
+def test_cross_document_locations_support_the_clause_not_a_guessed_edit_target():
+    source = report_source()
+    check = source["audit"]["checks"][0]
+    source["originals"]["reference"] = "对照表.xlsx"
+    ref = {"file_version_id": "reference", "locator": {"kind": "xlsx_cell", "sheet": "规格", "cell": "K9"}, "excerpt": "B"}
+    target = check["evidence"][0]
+    check["evidence"] = [ref, target, target]
+    check["rule_item"].update(category="标识要求", rule_to_check="两份原件的标识须一致")
+    check["finding"]["suggestions"] = "两份原件的标识不一致。"
+    # A second clause has the same displayed category, message and positions, but no common bound obligation.
+    other = deepcopy(check)
+    other["rule_item"]["id"] = "2"
+    source["audit"]["checks"].append(other)
+    source["audit"]["counts"]["ng_count"] = 2
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        chapters = "".join(_pages(document))
+    remediation = _chapter(chapters, "七、整改建议汇总")
+    overview, detail = remediation.split("未定级的不符合项", 1)
+    assert overview.count("对照审核项「标识要求」的原件记录，查明哪一处需要整改") == 2
+    assert "增补：在「对照表.xlsx" not in remediation
+    assert "位置：对照表.xlsx·工作表「规格」K9" in detail
+    for clause in ("1", "2"):
+        assert f"依据：第{clause}项·审核项{clause}（标识要求）相关证据位置：尺寸检验报告.xlsx·工作表「检验」A2" in detail
+    assert detail.count("相关证据位置：尺寸检验报告.xlsx·工作表「检验」A2") == 2
+    assert "相关证据位置" not in overview
+    appendix = _chapter(chapters, "九、附录 · 检查项全量结果")
+    assert "1·标识要求NG" in appendix and "2·标识要求NG" in appendix
 
 
 def test_w01_uses_the_exact_missing_part_not_the_first_rendered_document():
