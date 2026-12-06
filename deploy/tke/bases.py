@@ -3,7 +3,7 @@
     system     Debian system packages (LibreOffice, CJK fonts) and uv   ~300 MB, changes rarely
     deps       Python dependencies from uv.lock and the legacy-document
                sandbox binary, on system                                ~180 MB
-    deep-base  Node and the Pi runner, on deps                          ~70 MB
+    deep-base  Node and Pi's npm dependencies, on deps                   ~70 MB
 
 Releases build only source layers on the recorded images (deploy/tke/base-images.json). Each level
 is tagged by a digest of its own inputs chained with the level below, so a change rebuilds and
@@ -32,7 +32,7 @@ LEVELS = (
     (
         "deep-base",
         ("pi", "deep-base"),
-        ("deploy/deep/package.json", "deploy/deep/package-lock.json", "deploy/deep/pi-runner.ts", "deploy/deep/pi-runner.test.mjs", "deploy/deep/tsconfig.json"),
+        ("deploy/deep/package.json", "deploy/deep/package-lock.json"),
         "PPAP_DEPS_BASE",
     ),
 )

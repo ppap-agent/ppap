@@ -28,18 +28,12 @@ RUN set -eux; \
 COPY packages/documents/native/legacy_doc_sandbox.c /tmp/legacy_doc_sandbox.c
 RUN gcc -O2 -Wall -Wextra -Werror /tmp/legacy_doc_sandbox.c -o /usr/local/bin/ppap-local-converter-sandbox
 
-# Deep's Pi runner: its npm install depends only on the lock file.
+# Deep's Node and Pi dependencies, from the lock file alone. The runner itself is source: the deep stage
+# copies it, and CI type-checks and tests it (.github/workflows/tests.yml).
 FROM node:22.22.0-bookworm-slim@sha256:dd9d21971ec4395903fa6143c2b9267d048ae01ca6d3ea96f16cb30df6187d94 AS pi
 WORKDIR /opt/ppap-pi
 COPY deploy/deep/package.json deploy/deep/package-lock.json ./
-RUN npm ci --ignore-scripts --registry=https://registry.npmjs.org
-COPY deploy/deep/pi-runner.ts deploy/deep/pi-runner.test.mjs deploy/deep/tsconfig.json ./
-# The runner is strict TypeScript; Node runs it directly (type stripping), tsc checks it here.
-RUN npx tsc -p tsconfig.json \
- && node pi-runner.ts --version \
- && node --test pi-runner.test.mjs \
- && rm pi-runner.test.mjs tsconfig.json \
- && npm prune --omit=dev
+RUN npm ci --omit=dev --ignore-scripts --registry=https://registry.npmjs.org
 
 # System layers: Debian packages and uv. They change only with this stage, never with uv.lock.
 FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df AS system
@@ -90,8 +84,6 @@ FROM ${PPAP_DEPS_BASE} AS deep-base
 RUN useradd --uid 10001 --create-home --shell /bin/bash audit
 COPY --from=pi /usr/local/bin/node /usr/local/bin/node
 COPY --from=pi /opt/ppap-pi /opt/ppap-pi
-RUN chmod +x /opt/ppap-pi/pi-runner.ts \
- && ln -s /opt/ppap-pi/pi-runner.ts /usr/local/bin/ppap-pi
 ENV PI_OFFLINE=1 PI_TELEMETRY=0
 
 # The application: API and Worker on the dependency layers, Deep on deep-base. Same source either way.
@@ -137,7 +129,10 @@ ENTRYPOINT ["/app/entrypoint.sh"]
 # Deep: the Worker application with Pi. The audit, agent and PDF code it links to is the image's own
 # /app source, the same revision the Controller runs.
 FROM app AS deep
-RUN mkdir -p /opt/agent/documents \
+COPY deploy/deep/pi-runner.ts /opt/ppap-pi/pi-runner.ts
+RUN chmod 755 /opt/ppap-pi/pi-runner.ts \
+ && ln -s /opt/ppap-pi/pi-runner.ts /usr/local/bin/ppap-pi \
+ && mkdir -p /opt/agent/documents \
  && ln -s /app/packages/audit/src/audit /opt/agent/semantic \
  && ln -s /app/packages/agent/src/agent/deep_agent /opt/agent/deep_agent \
  && ln -s /app/packages/documents/src/documents/pdf /opt/agent/documents/pdf

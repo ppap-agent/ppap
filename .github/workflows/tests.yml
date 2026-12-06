@@ -148,6 +148,14 @@ jobs:
             corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts
             npx --yes -p typescript@5.6.3 tsc -p tsconfig.json --noEmit
           )
+          # Deep's Pi runner ships as source in the deep image; its type check and offline SDK test run here.
+          (
+            cd deploy/deep
+            npm ci --ignore-scripts
+            npx tsc -p tsconfig.json
+            node pi-runner.ts --version
+            node --test pi-runner.test.mjs
+          )
           docker buildx bake --check
           node scripts/verify-container-graph.mjs
           curl -fsSL -o /tmp/actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz
