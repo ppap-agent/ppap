@@ -19,14 +19,12 @@ def suite_db(schema_database, memory_objects_type):
 def test_real_postgres_source_path_shape_and_seed_do_not_backfill_null(suite_db):
     settings, objects, *_rest = suite_db
     store = SuiteStore(settings, objects, role="migrator")
-    untouched = store.create_revision(
-        tenant_id=None,
-        created_by=None,
-        suite_key="HIST:NULL",
-        files={"rules.json": b'{"rules":[{"id":"r1"}]}', "checker.py": b"def check(ctx): pass"},
-    )
+    # A historical official row written before directory identities existed keeps NULL.
+    untouched = str(uuid.uuid4())
     with connect(settings, "migrator") as conn:
-        assert conn.execute("SELECT source_path FROM product.suite_revisions WHERE id=%s", (untouched.id,)).fetchone()[0] is None
+        conn.execute("INSERT INTO product.suite_revisions(id,revision_number,suite_key,overrides,resolved_digest) VALUES (%s,1,'HIST:NULL','{}',%s)", (untouched, "d" * 64))
+    with connect(settings, "migrator") as conn:
+        assert conn.execute("SELECT source_path FROM product.suite_revisions WHERE id=%s", (untouched,)).fetchone()[0] is None
         for source_path, digest in ((" uaes/U08", "a" * 64), ("x" * 513, "b" * 64), ("", "c" * 64)):
             with pytest.raises(psycopg.Error, match="suite_revision_source_path_shape"):
                 conn.execute(
@@ -37,18 +35,18 @@ def test_real_postgres_source_path_shape_and_seed_do_not_backfill_null(suite_db)
 
     first = seed_standard_suites(store)
     assert len(first) == len(predefined_directory_suites())
-    assert all(row["validation"] == "not-created" and row["source_path"] for row in first)
+    assert all(row["source_path"] for row in first)
     directory_id = next(row["revision_id"] for row in first if row["source_path"] == "uaes/U08")
     with connect(settings, "migrator") as conn:
         stored = dict(conn.execute("SELECT id::text, source_path FROM product.suite_revisions WHERE tenant_id IS NULL AND suite_key='UAES:U08'").fetchall())
         assert stored == {directory_id: "uaes/U08"}
-        assert conn.execute("SELECT source_path FROM product.suite_revisions WHERE id=%s", (untouched.id,)).fetchone()[0] is None
+        assert conn.execute("SELECT source_path FROM product.suite_revisions WHERE id=%s", (untouched,)).fetchone()[0] is None
         assert conn.execute("SELECT count(*) FROM product.suite_revisions WHERE tenant_id IS NULL AND source_path IS NULL AND suite_key <> 'HIST:NULL'").fetchone()[0] == 0
         before = conn.execute("SELECT count(*) FROM product.suite_revisions").fetchone()[0]
     assert seed_standard_suites(store) == first
     with connect(settings, "migrator") as conn:
         assert conn.execute("SELECT count(*) FROM product.suite_revisions").fetchone()[0] == before
-        assert conn.execute("SELECT source_path FROM product.suite_revisions WHERE id=%s", (untouched.id,)).fetchone()[0] is None
+        assert conn.execute("SELECT source_path FROM product.suite_revisions WHERE id=%s", (untouched,)).fetchone()[0] is None
         assert conn.execute("SELECT source_path FROM product.suite_revisions WHERE id=%s", (directory_id,)).fetchone()[0] == "uaes/U08"
 
     source = next(suite for suite in predefined_directory_suites() if suite.source_path == "uaes/U08")
@@ -56,35 +54,3 @@ def test_real_postgres_source_path_shape_and_seed_do_not_backfill_null(suite_db)
     assert copies[0]["resolved_digest"] == copies[1]["resolved_digest"]
     assert copies[0]["revision_id"] != copies[1]["revision_id"]
     assert copies[0]["revision_id"] == directory_id
-
-
-def test_real_postgres_repository_defaults_are_followed_as_verified_and_never_replaced(suite_db):
-    from product.seed_standard_suites import publish_repository_defaults
-    from product.store.suite_releases import SuiteReleaseStore, current_selection
-
-    settings, objects, *_rest = suite_db
-    store = SuiteStore(settings, objects, role="migrator")
-    releases = SuiteReleaseStore(settings, objects, role="migrator")
-    seeded = seed_standard_suites(store)
-    published = publish_repository_defaults(releases, seeded)
-    assert {row["suite_key"] for row in published} == {row["suite_key"] for row in seeded}
-    assert all(row["repository_default"] and row["validation_revision"] is None and row["revision"] == 1 for row in published)
-    keys = [row["suite_key"] for row in published]
-    # A program's related leaves become defaults before it.
-    assert keys.index("UAES:U07") < keys.index("UAES:U08") and keys.index("UAES:U16") < keys.index("UAES:U08")
-    with connect(settings, "migrator") as conn:
-        selection = current_selection(conn, str(uuid.uuid4()), "蔚来:N13")
-        assert selection["selection_mode"] == "automatic_official" and selection["repository_default"] is True
-        assert selection["verification_status"] == "verified" and selection["force_unverified"] is False
-        # Dropping the repository mark without a proof is refused.
-        with pytest.raises(psycopg.Error, match="official_suite_validation_required"):
-            conn.execute("UPDATE product.official_suite_heads SET repository_default=false, revision=revision+1 WHERE suite_key='蔚来:N13'")
-    assert publish_repository_defaults(releases, seed_standard_suites(store)) == []
-    assert releases.official_active("蔚来:N13")["revision"] == 1
-    # A changed repository leaf moves its repository default; a proof-published head would not move.
-    leaf = next(suite for suite in predefined_directory_suites() if suite.suite_key == "蔚来:N13")
-    changed = replace(leaf, files={**leaf.files, "checker.py": leaf.files["checker.py"] + b"\n# repository update\n"})
-    moved = publish_repository_defaults(releases, install_official_sources(store, (changed,)))
-    assert [(row["suite_key"], row["revision"], row["repository_default"]) for row in moved] == [("蔚来:N13", 2, True)]
-    with pytest.raises(ValueError, match="invalid_official_suite_publication"):
-        releases.publish_official(seeded[0]["revision_id"], expected_revision=1, expected_validation_revision=3, repository_default=True)

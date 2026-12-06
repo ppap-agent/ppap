@@ -8,7 +8,6 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
 
 from product import build_product_store
 from product.db import connect
@@ -18,7 +17,7 @@ from product.rules import FILE_PREPARATION_KINDS
 from product.settings import get_settings
 from product.store import AuthStore
 
-from worker.intake import analyze_file, parse_rule_file, validate_file
+from worker.intake import analyze_file, validate_file
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +67,7 @@ def process_file_job(store, claimed, ident, ai=None) -> dict:
                 raise RuleParseError("file_not_ready")
             if claimed.kind == "file_validation":
                 result = validate_file(version.original_filename, store.version_bytes(version), scope=payload.get("scope"))
-            elif claimed.kind == "file_analysis":
+            else:
                 result = (
                     dict(payload["confirmed_match"])
                     if payload.get("confirmed_match")
@@ -83,9 +82,6 @@ def process_file_job(store, claimed, ident, ai=None) -> dict:
                     )
                 )
                 result["source_file_version_id"] = version.id
-            else:
-                parsed = parse_rule_file(version.original_filename, store.version_bytes(version), document_type=payload["document_type"], ai=ai)
-                result = {"title": Path(version.original_filename).stem, "body": parsed, "source_file_version_id": version.id}
             outcome = "succeeded"
         except RuleParseError as exc:
             result, outcome = {"error": str(exc)}, "failed"

@@ -970,23 +970,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/files/{file_id}/versions/{version_id}/rule-sources": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Read Rule Sources */
-        get: operations["read_rule_sources_files__file_id__versions__version_id__rule_sources_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/files/{file_id}/versions/{version_id}/validation": {
         parameters: {
             query?: never;
@@ -1921,8 +1904,7 @@ export interface paths {
         /** Rules List */
         get: operations["rules_list_rules_get"];
         put?: never;
-        /** Rules Publish */
-        post: operations["rules_publish_rules_post"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1939,92 +1921,6 @@ export interface paths {
         /** Rules Get */
         get: operations["rules_get_rules__rule_version_id__get"];
         put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/rules/parse": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Rules Parse */
-        post: operations["rules_parse_rules_parse_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/rules/parse/{parse_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Rules Parse Get */
-        get: operations["rules_parse_get_rules_parse__parse_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/suite-revisions/{revision_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Suite Revision */
-        get: operations["suite_revision_suite_revisions__revision_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/suites": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Suites List */
-        get: operations["suites_list_suites_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/suites/{suite_key}/active": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Suites Active */
-        get: operations["suites_active_suites__suite_key__active_get"];
-        /** Suites Publish */
-        put: operations["suites_publish_suites__suite_key__active_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -3080,27 +2976,6 @@ export interface components {
             /** Targets */
             targets: components["schemas"]["AuditShareTarget"][];
         };
-        /** AuditSuiteAdmission */
-        AuditSuiteAdmission: {
-            /** Force Unverified */
-            force_unverified: boolean;
-            /** Samples Not Rerun */
-            samples_not_rerun: boolean;
-            /**
-             * State
-             * @enum {string}
-             */
-            state: "ready" | "validation_required";
-            /** Suite Key */
-            suite_key: string;
-            /** Suite Revision Id */
-            suite_revision_id: string;
-            /**
-             * Verification Status
-             * @enum {string}
-             */
-            verification_status: "verified" | "unverified" | "stale";
-        };
         /**
          * AuditSupportInfo
          * @description Current confirmed service configuration, not invented fallback contacts.
@@ -3251,7 +3126,6 @@ export interface components {
              * @enum {string}
              */
             selection: "selected" | "unselected" | "removed";
-            suite_admission?: components["schemas"]["AuditSuiteAdmission"];
             validation: components["schemas"]["AuditFileValidation"];
             /** Validation Id */
             validation_id?: string;
@@ -3578,22 +3452,6 @@ export interface components {
              * @enum {string}
              */
             state: "none" | "trial" | "charged" | "pending" | "processing" | "unknown";
-        };
-        /** ClauseChange */
-        ClauseChange: {
-            /** After */
-            after: string | null;
-            /** Before */
-            before: string | null;
-            /** Checker */
-            checker: string | null;
-            /** Clause Id */
-            clause_id: string;
-            /**
-             * Kind
-             * @enum {string}
-             */
-            kind: "added" | "removed" | "changed" | "unchanged";
         };
         /** Coverage */
         Coverage: {
@@ -5024,14 +4882,6 @@ export interface components {
             /** Version */
             version: string;
         };
-        /** RuleCandidate */
-        RuleCandidate: {
-            body: components["schemas"]["EngineRuleBody"];
-            /** Source File Version Id */
-            source_file_version_id: string;
-            /** Title */
-            title: string;
-        };
         /** RuleCardsReceipt */
         RuleCardsReceipt: {
             /** Added */
@@ -5124,19 +4974,6 @@ export interface components {
             /** Title */
             title: string;
         };
-        /** RuleImpact */
-        RuleImpact: {
-            /** Appendix Changed */
-            appendix_changed: boolean;
-            /** Changed */
-            changed: boolean;
-            /** Clauses */
-            clauses: components["schemas"]["ClauseChange"][];
-            /** Source Revision Id */
-            source_revision_id: string;
-            /** Target Revision Id */
-            target_revision_id: string;
-        };
         /** RuleItem */
         RuleItem: {
             /** Category */
@@ -5154,21 +4991,6 @@ export interface components {
             severity?: "A" | "B" | "C";
             /** Type Of Rule */
             type_of_rule: string;
-        };
-        /** RuleParseJob */
-        RuleParseJob: {
-            /** Document Type */
-            document_type?: string;
-            /** Id */
-            id: string;
-            /** Result */
-            result?: components["schemas"]["RuleCandidate"] | components["schemas"]["JobError"] | null;
-            /** Source File Id */
-            source_file_id?: string;
-            /** Source File Version Id */
-            source_file_version_id?: string;
-            /** Status */
-            status: string;
         };
         /** RuleQuestion */
         RuleQuestion: {
@@ -5345,22 +5167,6 @@ export interface components {
         RulesList: {
             /** Rules */
             rules: components["schemas"]["Rule"][];
-        };
-        /** RuleSources */
-        RuleSources: {
-            /** File Version Id */
-            file_version_id: string;
-            /** Units */
-            units: components["schemas"]["RuleSourceUnit"][];
-        };
-        /** RuleSourceUnit */
-        RuleSourceUnit: {
-            /** Excerpt */
-            excerpt: string;
-            /** Id */
-            id: string;
-            /** Location */
-            location: string;
         };
         /** SemanticDiagnostic */
         SemanticDiagnostic: {
@@ -5585,257 +5391,6 @@ export interface components {
             model_config_revision: string;
             /** Tool Config Revision */
             tool_config_revision: string;
-        };
-        /** SuiteActive */
-        SuiteActive: {
-            /** Candidate Revision Id */
-            candidate_revision_id?: string;
-            /** Current Revision Id */
-            current_revision_id: string | null;
-            /** Force Unverified */
-            force_unverified: boolean;
-            /** History */
-            history: components["schemas"]["SuitePublication"][];
-            /** Latest Official Revision Id */
-            latest_official_revision_id: string | null;
-            /** Latest Official Version */
-            latest_official_version: number | null;
-            /** Official Base Revision Id */
-            official_base_revision_id: string | null;
-            official_rule_impact?: components["schemas"]["RuleImpact"] | null;
-            /** Official Update Available */
-            official_update_available: boolean;
-            /**
-             * Origin
-             * @enum {string}
-             */
-            origin: "official" | "enterprise";
-            /** Revision */
-            revision: number;
-            rule_update?: components["schemas"]["RuleImpact"] | null;
-            /**
-             * Selection Mode
-             * @enum {string}
-             */
-            selection_mode: "automatic_official" | "pinned" | "candidate_only";
-            /** Suite Key */
-            suite_key: string;
-            /** Title */
-            title: string;
-            validation: components["schemas"]["SuiteValidation"];
-            /** Verification Status */
-            verification_status: string;
-            /** Version */
-            version: number;
-        };
-        /** SuiteCatalog */
-        SuiteCatalog: {
-            /** Predefined */
-            predefined?: components["schemas"]["SuitePredefined"][];
-            /**
-             * Predefined Error
-             * @constant
-             */
-            predefined_error?: "predefined_catalog_unavailable";
-            /** Predefined Unavailable */
-            predefined_unavailable?: components["schemas"]["SuitePredefinedUnavailable"][];
-            /** Suites */
-            suites: components["schemas"]["SuiteSummary"][];
-            /** Unavailable */
-            unavailable?: components["schemas"]["SuiteUnavailable"][];
-        };
-        /** SuiteDiff */
-        SuiteDiff: {
-            /** After */
-            after: string;
-            /** Before */
-            before: string;
-            /** Path */
-            path: string;
-        };
-        /** SuitePredefined */
-        SuitePredefined: {
-            /**
-             * Availability
-             * @enum {string}
-             */
-            availability: "installed" | "unseeded" | "unavailable" | "historical";
-            /** Bound Clause Count */
-            bound_clause_count?: number;
-            /** Clause Count */
-            clause_count?: number;
-            /** Evidence Reader Clause Ids */
-            evidence_reader_clause_ids?: string[];
-            /** Path */
-            path: string;
-            /** Revision Id */
-            revision_id?: string;
-            /** Suite Key */
-            suite_key?: string;
-            /** Title */
-            title: string;
-        };
-        /** SuitePredefinedUnavailable */
-        SuitePredefinedUnavailable: {
-            /**
-             * Error
-             * @enum {string}
-             */
-            error: "unseeded" | "unavailable" | "invalid";
-            /** Path */
-            path: string;
-        };
-        /** SuitePublication */
-        SuitePublication: {
-            /** Expected Revision */
-            expected_revision: number;
-            /** Force Unverified */
-            force_unverified: boolean;
-            /** Operation Id */
-            operation_id: string;
-            /** Previous Revision Id */
-            previous_revision_id: string | null;
-            /** Published At */
-            published_at: string;
-            /** Published By */
-            published_by: string | null;
-            /** Published By Name */
-            published_by_name: string;
-            /** Revision */
-            revision: number;
-            /** Revision Id */
-            revision_id: string;
-            /** Suite Key */
-            suite_key: string;
-            /** Verification Status */
-            verification_status: string;
-        };
-        /** SuiteRevisionDetail */
-        SuiteRevisionDetail: {
-            /** Base Revision Id */
-            base_revision_id: string | null;
-            /** Changed Paths */
-            changed_paths: string[];
-            /** Created At */
-            created_at: string;
-            /** Created By */
-            created_by: string | null;
-            /** Created By Name */
-            created_by_name: string;
-            /** Diff */
-            diff: components["schemas"]["SuiteDiff"][];
-            /** Files */
-            files: {
-                [key: string]: string;
-            };
-            /** Id */
-            id: string;
-            /** Official Base Revision Id */
-            official_base_revision_id?: string | null;
-            /** Related Suite Keys */
-            related_suite_keys: string[];
-            /** Resolved Digest */
-            resolved_digest: string;
-            /** Round Count */
-            round_count: number;
-            /** Rounds */
-            rounds: components["schemas"]["SuiteRound"][];
-            rule_impact?: components["schemas"]["RuleImpact"] | null;
-            /** Suite Key */
-            suite_key: string;
-            /** Tenant Id */
-            tenant_id: string | null;
-            /** Title */
-            title: string;
-            /** Unadopted Related Suite Keys */
-            unadopted_related_suite_keys?: string[];
-            validation: components["schemas"]["SuiteValidation"];
-            /** Version */
-            version: number;
-        };
-        /** SuiteRound */
-        SuiteRound: {
-            /** Created At */
-            created_at: string;
-            /** Id */
-            id: string;
-            /** Task Id */
-            task_id: string | null;
-        };
-        /**
-         * SuiteSummary
-         * @description One catalog row. Change details, history and validation proof are read per Suite.
-         */
-        SuiteSummary: {
-            /** Candidate Revision Id */
-            candidate_revision_id?: string;
-            /** Current Revision Id */
-            current_revision_id: string | null;
-            /** Official Update Available */
-            official_update_available: boolean;
-            /**
-             * Origin
-             * @enum {string}
-             */
-            origin: "official" | "enterprise";
-            /** Program Missing */
-            program_missing: boolean;
-            /** Rule Update Pending */
-            rule_update_pending: boolean;
-            /**
-             * Selection Mode
-             * @enum {string}
-             */
-            selection_mode: "automatic_official" | "pinned" | "candidate_only";
-            /** Suite Key */
-            suite_key: string;
-            /** Title */
-            title: string;
-            /** Verification Status */
-            verification_status: string;
-        };
-        /** SuiteUnavailable */
-        SuiteUnavailable: {
-            /**
-             * Error
-             * @constant
-             */
-            error: "suite_unavailable";
-            /** Suite Key */
-            suite_key: string;
-        };
-        /** SuiteValidation */
-        SuiteValidation: {
-            /** Library Revision */
-            library_revision?: string;
-            /** New Errors */
-            new_errors: number;
-            /** Passed Samples */
-            passed_samples: number;
-            /** Proof Digest */
-            proof_digest?: string;
-            /**
-             * Proof Scope
-             * @enum {string}
-             */
-            proof_scope: "official" | "tenant" | "none";
-            /** Reasons */
-            reasons: string[];
-            /** Revision */
-            revision: number;
-            /** Samples Not Rerun */
-            samples_not_rerun: boolean;
-            /**
-             * Status
-             * @enum {string}
-             */
-            status: "verified" | "unverified" | "stale";
-            /** Total Samples */
-            total_samples: number;
-            /** Verified */
-            verified: boolean;
-            /** Write Revision */
-            write_revision: number;
         };
         /**
          * SupplyNeed
@@ -8395,38 +7950,6 @@ export interface operations {
             };
         };
     };
-    read_rule_sources_files__file_id__versions__version_id__rule_sources_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                file_id: string;
-                version_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RuleSources"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     files_latest_validation_files__file_id__versions__version_id__validation_get: {
         parameters: {
             query?: never;
@@ -10362,59 +9885,6 @@ export interface operations {
             };
         };
     };
-    rules_publish_rules_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": {
-                    body: components["schemas"]["EngineRuleBody"];
-                    /** CaseContext */
-                    case_context?: {
-                        /**
-                         * Customer Scope
-                         * @constant
-                         */
-                        customer_scope?: "all";
-                        /** Registration */
-                        registration?: string;
-                    };
-                    /** Predecessor Id */
-                    predecessor_id?: string | null;
-                    /** Request Id */
-                    request_id?: string;
-                    /** Source File Version Id */
-                    source_file_version_id: string;
-                    /** Title */
-                    title: string;
-                };
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RuleDetail"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
     rules_get_rules__rule_version_id__get: {
         parameters: {
             query?: never;
@@ -10433,205 +9903,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RuleDetail"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    rules_parse_rules_parse_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": {
-                    /** Document Type */
-                    document_type?: string;
-                    /** Request Id */
-                    request_id: string;
-                    /** Source File Id */
-                    source_file_id: string;
-                    /** Source File Version Id */
-                    source_file_version_id: string;
-                };
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RuleParseJob"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    rules_parse_get_rules_parse__parse_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                parse_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["RuleParseJob"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    suite_revision_suite_revisions__revision_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                revision_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SuiteRevisionDetail"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    suites_list_suites_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SuiteCatalog"];
-                };
-            };
-        };
-    };
-    suites_active_suites__suite_key__active_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                suite_key: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SuiteActive"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    suites_publish_suites__suite_key__active_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                suite_key: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": {
-                    /** Expected Revision */
-                    expected_revision: number;
-                    /** Force Unverified */
-                    force_unverified: boolean;
-                    /** Operation Id */
-                    operation_id: string;
-                    /** Revision Id */
-                    revision_id: string;
-                };
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SuitePublication"];
                 };
             };
             /** @description Validation Error */

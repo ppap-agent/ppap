@@ -39,7 +39,7 @@ export async function connect() {
   return config
 }
 const messages: Record<string,string> = {
-  unauthenticated: '请先登录飞书。', platform_operator_required: '规则由平台统一维护，只有平台运营人员可以上传、发布或采用规则版本。', access_denied: '没有访问这份资料的权限。', file_not_ready: '文件尚未上传完成。',
+  unauthenticated: '请先登录飞书。', platform_operator_required: '规则由平台统一维护，这一步只有平台运营人员可以操作。', access_denied: '没有访问这份资料的权限。', file_not_ready: '文件尚未上传完成。',
   rule_required: '请为待审文件选择规则。', target_required: '请添加至少一份待审文件。', review_conflict: '复核已被更新，请刷新后核对。',
   draft_already_accepted: '此草稿已提交，请打开对应审核。',
   model_configuration_changed: '系统设置已更新，本次操作未被接收。请重新开始。',
@@ -53,11 +53,9 @@ const messages: Record<string,string> = {
   share_directory_user_permission_missing: '当前飞书登录尚未授予 PPAP 所需的目录访问权限。请检查飞书登录授权；如无法授权，请联系组织管理员。你也可以切回“人员”，清空搜索后向自己发送。',
   share_directory_timeout: '读取组织目录超时，请重新读取目标。',
   upload_request_conflict: '此传输请求已固定其他文件内容，不能替换。请核对原文件。',
-  suite_key_mismatch: '这条规则不能写入所选检查版本。',
   model_unavailable: '服务暂时不可用，请稍后重试；如持续出现，请联系管理员。',
   model_consumption_refused: '暂时无法处理，请稍后重试。',
   duplicate_file_content: '有两份文件内容完全相同，请只保留其中一份再识别。',
-  checker_not_generated: '这条规则还没有检查程序，不能用于审核。检查程序由平台离线准备，如需准备请联系我们。',
   questionnaire_closed: '问卷已关闭，答复不能再新增或修改。',
   question_withdrawn: '这张卡片已按一条决定结掉，不用再答。',
   question_answered: '这张卡片已经有人答复，不能结掉；请按答复处理这条条款。',

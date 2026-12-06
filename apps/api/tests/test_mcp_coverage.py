@@ -72,16 +72,13 @@ LEFT_TO_WEB = {
     "/template-library": "模板下载只在网页",
     "/template-library/": "模板下载只在网页",
     "/template-submissions": "网页提交模板需求",
-    "/rules": "网页规则页只读列出规则；发布是平台运营的内部写入口",
-    "/rules/": "网页规则页只读查看规则；解析是平台运营的内部写入口",
+    "/rules": "网页规则页只读列出规则",
+    "/rules/": "网页规则页只读查看一条规则版本",
     "/rule-questionnaires/cards": "单步发卡留给线下与网页；MCP 的澄清按计划一次确认（/rulebooks/{}/plan）",
     "/rulebooks/{}/revisions": "单步写修订留给线下导入与网页；MCP 的澄清按计划一次确认（/rulebooks/{}/plan）",
     "/rulebooks/{}/{}/{}/clarified": "单步标已澄清留给网页；MCP 的澄清按计划一次确认（/rulebooks/{}/plan）",
     "/rule-questionnaires/{}/answers/": "网页按操作编号读回一次作答；MCP 用同一 request_id 读回",
     "/rule-questionnaires/{}/answer-alerts": "「这个版本不再提醒」是本人在网页规则页的设置",
-    "/suites": "平台运营查看与采用检查程序的内部入口",
-    "/suites/": "平台运营查看与采用检查程序的内部入口",
-    "/suite-revisions/": "平台运营查看检查程序修订的内部入口",
 }
 
 

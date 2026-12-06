@@ -4,7 +4,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from product.seed_standard_suites import discovery_row, install_official_sources, match_official_revision, official_source_suites, persisted_source_path, seed_standard_suites
+from product.seed_standard_suites import install_official_sources, match_official_revision, official_source_suites, persisted_source_path, seed_standard_suites
 from product.suites import validate_content
 
 
@@ -43,7 +43,6 @@ class Store:
 
     def create_revision(self, **kwargs):
         validate_content(kwargs["files"], official=True)
-        assert kwargs["tenant_id"] is None and kwargs["created_by"] is None
         self._seq += 1
         revision_id = f"rev-{self._seq}"
         self.created.append(revision_id)
@@ -58,7 +57,7 @@ def _installed(result):
     return existing
 
 
-def test_seed_installs_directory_sources_without_validation_or_publication():
+def test_seed_installs_directory_sources():
     from audit.standard_suites import predefined_directory_suites
 
     store = Store()
@@ -66,7 +65,6 @@ def test_seed_installs_directory_sources_without_validation_or_publication():
     directory = predefined_directory_suites()
     assert len(store.created) == len(result) == len(directory)
     assert {row["source_path"] for row in result} == {suite.source_path for suite in directory}
-    assert all(row["validation"] == "not-created" for row in result)
     assert all(persisted_source_path(row["source_path"]) == row["source_path"] for row in result)
     u08 = [row for row in result if row["suite_key"] == "UAES:U08"]
     assert [row["source_path"] for row in u08] == ["uaes/U08"]
@@ -142,40 +140,3 @@ def test_identical_directory_copies_stay_distinct_without_a_new_digest():
     with pytest.raises(ValueError, match="historical_source_not_seedable"):
         install_official_sources(reused, (legacy,))
     assert reused.created == []
-
-
-def test_directory_discovery_keeps_placeholders_and_states_the_reader_limit():
-    import json
-
-    from audit.standard_suites import predefined_directory_suites
-    from product.suite_releases import leaf_capability
-
-    physical = {suite.source_path: suite for suite in predefined_directory_suites()}
-    official = {suite.source_path for suite in official_source_suites()}
-    assert set(physical) == official
-
-    rows = {suite.source_path: discovery_row(suite) for suite in physical.values()}
-    reader_ids = [clause_id for row in rows.values() for clause_id in row["capability"]["evidence_reader_clause_ids"]]
-    declared = set()
-    for suite in physical.values():
-        if "resources.py" not in suite.program_files:
-            declared.update(suite.entrypoints)
-            continue
-        namespace = {}
-        exec(suite.files["resources.py"], namespace)
-        declared.update(namespace["RESOURCE"]["methods"])
-    assert len(reader_ids) == len(set(reader_ids))
-    assert set(reader_ids) == declared
-    rules = json.loads(physical["li/L01"].files["rules.json"])
-    assert rules["directory_coverage"] == "complete"
-    for row in rows.values():
-        assert row["capability"]["bound_clause_count"] == row["capability"]["clause_count"] > 0
-    u08 = rows["uaes/U08"]["capability"]
-    assert u08["evidence_reader_clause_ids"] == [clause["id"] for clause in json.loads(physical["uaes/U08"].files["rules.json"])["rules"]]
-    assert leaf_capability({"rules.json": b'{"rules":[{"id":"C1"},{"id":"C2"}],"checker_binding":{"C1":"checker:create_audit"},"directory_coverage":"complete"}'}) == {
-        "clause_count": 2,
-        "bound_clause_count": 1,
-        "evidence_reader_clause_ids": [],
-    }
-    legacy = replace(physical["uaes/U08"], source_path="historical/uaes/控制计划（CP）审核规则.docx")
-    assert "capability" not in discovery_row(legacy)

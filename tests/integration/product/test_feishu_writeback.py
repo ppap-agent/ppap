@@ -20,11 +20,12 @@ from audit.contracts import AuditEvidence, AuditResultItem, EvidenceDiagnostic, 
 from fastapi.testclient import TestClient
 from product.feishu import UserTokens
 from product.feishu_writeback import FeishuWritebackError, comment_text, history_text, report_blocks, structured_blocks, writeback_state
-from product.fixtures import RULE_A
 from product.identity import SESSION_COOKIE
 from product.settings import Settings
 from product.writeback_targets import normalize_external_ref, public_target
 from worker import process_claimed
+
+RULE_A = "00000000-0000-4000-8000-0000000000a5"
 
 
 def _clean_env(**extra: str):

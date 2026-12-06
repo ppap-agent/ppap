@@ -14,7 +14,6 @@ from product import build_product_store
 from product.fixtures import USER_ALICE
 from product.identity import SESSION_COOKIE
 from product.settings import Settings
-from product.store.suite_releases import SuiteReleaseStore
 from psycopg import errors, sql
 from worker import process_claimed
 
@@ -397,15 +396,11 @@ class AuditFlowTests(unittest.TestCase):
 
     def test_selected_rule_items_are_frozen_in_confirmed_order(self):
         self._login("alice")
-        source = self._upload("rules.json", b"{}")
         mapped_text = "明确绑定的首条检查"
-        body = rule_body()
-        body["rules"] = [
-            {"id": "keep", "category": mapped_text, "priority": "P1", "rule_to_check": mapped_text, "type_of_rule": "text"},
-            {"id": "extra", "category": "customer-only", "priority": None, "rule_to_check": "arbitrary customer requirement", "type_of_rule": "text"},
+        clauses_in_order = [
+            {"id": "keep", "category": mapped_text, "priority": "P1", "rule_to_check": mapped_text},
+            {"id": "extra", "category": "customer-only", "priority": None, "rule_to_check": "arbitrary customer requirement"},
         ]
-        published = self.client.post("/rules", json={"title": "控制计划清单", "body": body, "source_file_version_id": source["id"]})
-        self.assertEqual(published.status_code, 201)
         checker_source = """from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
 
 def check(context):
@@ -422,9 +417,8 @@ def check(context):
 """
         from audit.presets import PresetClause
 
-        clauses = tuple(PresetClause(row["id"], row["id"], row["category"], row["rule_to_check"], "原件:A1", row["priority"] or "P0") for row in body["rules"])
+        clauses = tuple(PresetClause(row["id"], row["id"], row["category"], row["rule_to_check"], "原件:A1", row["priority"] or "P0") for row in clauses_in_order)
         released_rule = self.core.release_presence(self.store, checker_source=checker_source, preset_clauses=clauses)
-        self.core.author_candidate(self.store, published.json()["id"], checker_source)
         target = self._upload("plan.xlsx", b"target-bytes")
         accepted = self._accept({target["id"]: released_rule})
         frozen = self._scalar(
@@ -443,30 +437,3 @@ def check(context):
         self.assertEqual(loaded["findings"][0]["item"], mapped_text)
         self.assertFalse(loaded["coverage"]["unchecked"])
         self.assertEqual(loaded["findings"][1]["item"], "arbitrary customer requirement")
-        releases = SuiteReleaseStore(self.store.settings, self.store.objects, role="api")
-        principal = self.store.principal_for_fixture("alice")
-        suite_key = published.json()["body"]["suite_key"]
-        active = releases.active(principal, suite_key)
-        changed = rule_body()
-        changed["rules"][0]["rule_to_check"] = "新版要求"
-        successor = self.client.post("/rules", json={"title": "新版", "body": changed, "source_file_version_id": source["id"], "predecessor_id": published.json()["id"]})
-        self.assertEqual(successor.status_code, 201)
-        # Upload is a candidate based on the adopted Checker, not adoption.
-        after_upload = releases.active(principal, suite_key)
-        self.assertEqual(after_upload["current_revision_id"], active["current_revision_id"])
-        self.assertEqual(after_upload["revision"], active["revision"])
-        self.assertEqual(after_upload["history"], active["history"])
-        self.assertEqual(after_upload["verification_status"], "stale")
-        self.assertEqual(after_upload["rule_update"]["target_revision_id"], successor.json()["body"]["suite_revision_id"])
-        self.assertEqual(self.client.get("/rounds/" + accepted["id"]).json(), loaded)
-        candidate_id = successor.json()["body"]["suite_revision_id"]
-        releases.publish(principal, suite_key, candidate_id, active["revision"], str(uuid.uuid4()), force_unverified=True)
-        self.assertEqual(releases.active(principal, suite_key)["current_revision_id"], candidate_id)
-        replay = self.client.get("/rounds/" + accepted["id"]).json()
-        self.assertEqual(replay, loaded)
-        self.assertEqual(
-            self._scalar("SELECT rule_execution FROM product.round_inputs WHERE round_id = %s AND role = 'target'", (accepted["id"],)),
-            frozen,
-        )
-        self.assertEqual(replay["findings"][0]["item"], mapped_text)
-        self.assertEqual(replay["inputs"][0]["rule"]["id"], released_rule)

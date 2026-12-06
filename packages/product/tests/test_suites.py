@@ -2,7 +2,7 @@ import json
 from dataclasses import replace
 
 import pytest
-from audit.checker_core import RuleBinding, ValidationRecord, checker_digest, rule_digest
+from audit.checker_core import RuleBinding, checker_digest, rule_digest
 from product.store.suites import freeze_execution
 from product.suites import SuiteRevision, content_digest, resolve_suite, resolved_digest
 
@@ -109,28 +109,20 @@ def test_official_blank_template_requires_distribution_permission():
         assets.resolve("bad")
 
 
-def test_freeze_validation_stales_text_and_direct_dependencies_not_library():
+def test_freeze_checks_binding_and_direct_dependencies():
     assets = baseline()
     assets.add("related", owner="a", base="official", related=("pfmea",))
     suite = assets.resolve("related")
     rules = json.loads(suite.files["rules.json"])
     code = checker_digest({"checker.py": suite.files["checker.py"]})
     binding = RuleBinding("cp", code, {"r1": "checker:check"}, rule_digest(rules))
-    record = ValidationRecord(suite.revision.resolved_digest, rule_digest(rules), code, {"pfmea": "a" * 64}, "lib1")
-    args = dict(suite=suite, file_version_id="file", binding=binding, validation=record, related_suite_digests={"pfmea": "a" * 64}, library_revision="lib2")
-    target = freeze_execution(**args)
-    assert target.verification == "verified" and target.samples_not_rerun
-    args["related_suite_digests"] = {"pfmea": "b" * 64}
-    with pytest.raises(ValueError, match="validation_required"):
-        freeze_execution(**args)
-    forced = freeze_execution(**args, allow_unverified=True)
-    assert forced.verification == "unverified"
-    assert target.verification == "verified"
-    args["related_suite_digests"] = {"pfmea": "a" * 64}
-    assets.add("changed", owner="a", base="related", related=("pfmea",), files={"rules.json": b'{"rules":[{"id":"r1","rule_to_check":"Changed"}]}'})
-    args["suite"] = assets.resolve("changed")
-    with pytest.raises(ValueError, match="validation_required"):
-        freeze_execution(**args)
+    target = freeze_execution(suite=suite, file_version_id="file", binding=binding, related_suite_digests={"pfmea": "a" * 64})
+    assert target.verification == "unverified" and not target.samples_not_rerun
+    assert target.related_suite_digests == {"pfmea": "a" * 64}
+    with pytest.raises(ValueError, match="related_suite_missing"):
+        freeze_execution(suite=suite, file_version_id="file", binding=binding, related_suite_digests={})
+    with pytest.raises(ValueError, match="binding_suite_mismatch"):
+        freeze_execution(suite=suite, file_version_id="file", binding=RuleBinding("cp", "0" * 64, {"r1": "checker:check"}, rule_digest(rules)), related_suite_digests={"pfmea": "a" * 64})
 
 
 def test_optional_program_tombstone_preserves_base_and_cannot_delete_required_assets():
@@ -152,29 +144,3 @@ def test_optional_program_tombstone_preserves_base_and_cannot_delete_required_as
     assets.rows["absent"] = replace(deleted, id="absent", base_revision_id="official")
     with pytest.raises(ValueError, match="suite_deleted_object_missing"):
         assets.resolve("absent")
-
-
-@pytest.mark.parametrize("change", [None, "checker", "resources", "binding"])
-def test_inert_starter_is_never_audited_and_other_unverified_programs_need_consent(change):
-    from product.suites import UNIMPLEMENTED_CHECKER_SOURCE, is_unimplemented_suite
-
-    files = {"rules.json": b'{"rules":[{"id":"r1"}],"checker_binding":{}}', "checker.py": UNIMPLEMENTED_CHECKER_SOURCE}
-    if change == "checker":
-        files["checker.py"] = b"raise RuntimeError('do not execute')\n"
-    elif change == "resources":
-        files["resources.py"] = b"raise RuntimeError('do not import')\n"
-    elif change == "binding":
-        files["rules.json"] = b'{"rules":[{"id":"r1"}],"checker_binding":{"r1":"checker:check"}}'
-    assets = Assets()
-    assets.add("starter", owner="a", files=files)
-    suite = assets.resolve("starter")
-    code = checker_digest({path: body for path, body in files.items() if path in {"checker.py", "resources.py"}})
-    binding = RuleBinding("cp", code, json.loads(files["rules.json"])["checker_binding"])
-    args = dict(suite=suite, file_version_id="file", binding=binding, validation=None, related_suite_digests={}, library_revision="lib")
-    assert is_unimplemented_suite(suite) is (change is None)
-    # An uploaded rule is audited only after its program is generated; consent cannot run the starter either.
-    with pytest.raises(ValueError, match="checker_not_generated" if change is None else "suite_validation_required"):
-        freeze_execution(**args)
-    if change is None:
-        with pytest.raises(ValueError, match="checker_not_generated"):
-            freeze_execution(**args, allow_unverified=True)

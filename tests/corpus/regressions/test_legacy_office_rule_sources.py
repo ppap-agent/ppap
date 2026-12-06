@@ -1,4 +1,4 @@
-"""Real binary Office inputs use the same local converter as the rule reader."""
+"""Real binary Office rule originals are read by the offline rulebook reader."""
 
 from io import BytesIO
 from pathlib import Path
@@ -10,20 +10,17 @@ from documents.office_conversion import convert_office
 from pptx import Presentation
 from pptx.util import Inches
 from product.rulebook_import import original_text
-from worker.intake.rule_sources import rule_sources
 
 
 def test_binary_word_reaches_offline_rulebook_reader():
     path = Path(__file__).resolve().parents[1] / "fixtures" / "legacy_doc" / "psw.doc"
     content = path.read_bytes()
     text = original_text(path)
-    units = rule_sources(path.name, content)
-    assert len(units) > 1
-    assert any(unit["excerpt"] in text for unit in units)
+    assert len(text.split()) > 1
     assert path.read_bytes() == content
 
 
-def test_binary_presentation_is_read_and_cites_the_second_slide(tmp_path):
+def test_binary_presentation_reads_like_its_modern_original(tmp_path):
     deck = Presentation()
     deck.slides.add_slide(deck.slide_layouts[6])
     slide = deck.slides.add_slide(deck.slide_layouts[6])
@@ -38,17 +35,13 @@ def test_binary_presentation_is_read_and_cites_the_second_slide(tmp_path):
 
     path = tmp_path / "Rules.PPT"
     path.write_bytes(binary)
-    units = rule_sources(path.name, binary)
-    assert len(units) == 1
-    assert units[0]["id"] == "pptx:slide:2"
-    assert units[0]["location"] == "转换原件 · 第 2 张幻灯片"
-    native = rule_sources("Rules.pptx", modern)
-    assert native[0]["id"] == units[0]["id"]
+    native = tmp_path / "Rules.pptx"
+    native.write_bytes(modern)
     offline_text = original_text(path)
+    native_text = original_text(native)
     for sentence in ("Retain the acceptance evidence.", "Record the serial number."):
-        assert sentence in units[0]["excerpt"]
         assert sentence in offline_text
-        assert sentence in native[0]["excerpt"]
+        assert sentence in native_text
     assert path.read_bytes() == binary
 
 

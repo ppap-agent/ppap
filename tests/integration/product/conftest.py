@@ -150,7 +150,6 @@ def core_system(monkeypatch, tmp_path):
     from agent.source import authorize_execution, object_file_source
     from audit.checker_core import runtime_revision
     from audit.standard_suites import library_revision
-    from product.store.suite_releases import SuiteReleaseStore
     from product.store.suites import SuiteStore
 
     class ControlledCore:
@@ -242,38 +241,14 @@ def core_system(monkeypatch, tmp_path):
             monkeypatch.setattr(DeepClient, "execute", execute)
             return self
 
-        def author_candidate(self, store, rule_id, code):
-            """Write an authoring candidate to test editor behavior, not audit admission."""
-            principal = store.principal_for_fixture("alice")
-            releases = SuiteReleaseStore(store.settings, store.objects, role="api")
-            rule = store.get_rule(principal.tenant_id, rule_id)["body"]
-            key = rule["suite_key"]
-            active = releases.active(principal, key)
-            resolved = releases.suites.resolve_suite(active["current_revision_id"], principal.tenant_id)
-            rules = json.loads(resolved.files["rules.json"])
-            rules["checker_binding"] = {str(row["id"]): "checker:check" for row in rules["rules"]}
-            candidate = releases.suites.create_revision(
-                tenant_id=principal.tenant_id,
-                suite_key=key,
-                files={"rules.json": json.dumps(rules, ensure_ascii=False).encode(), "checker.py": code.encode()},
-                created_by=principal.user_id,
-                base_revision_id=resolved.revision.id,
-                related_suite_keys=resolved.revision.related_suite_keys,
-            )
-            return releases.publish(principal, key, candidate.id, active["revision"], str(uuid.uuid4()), force_unverified=True)
-
         @staticmethod
         def adopt_standard(store, principal, *keys):
-            """Seed repository artifacts with their true install identity.
-
-            Set a development head too for callers testing the suite editor separately.
-            """
+            """Seed repository artifacts with their true install identity."""
             from audit.standard_suites import predefined_directory_suites
             from product.seed_standard_suites import install_official_sources
 
             baselines = {suite.suite_key: suite for suite in predefined_directory_suites()}
             suites = SuiteStore(store.settings, store.objects, role="migrator")
-            releases = SuiteReleaseStore(store.settings, store.objects, role="api")
             installed = {}
 
             def seed(key):
@@ -285,7 +260,6 @@ def core_system(monkeypatch, tmp_path):
                 (row,) = install_official_sources(suites, [baseline])
                 revision_id = row["revision_id"]
                 installed[key] = suites.get_revision(revision_id, principal.tenant_id)
-                releases.publish(principal, key, revision_id, 0, str(uuid.uuid4()), force_unverified=True)
 
             for key in keys:
                 seed(key)

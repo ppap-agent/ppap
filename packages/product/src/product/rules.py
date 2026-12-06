@@ -1,39 +1,18 @@
-"""Prepare engine rules from customer files, then validate before publication."""
+"""Customer preset rule versions in the product rule table, and file-preparation job kinds."""
 
 from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import asdict, dataclass
-from typing import Any, Literal
+from typing import Any
 
-from audit.contracts import RuleItem
 from audit.kinds import PpapDocumentType
-from audit.rule_profile import normalize_rule_profile
 
-RULE_FILE_EXTENSIONS = {".xlsx", ".xls", ".xlsm", ".doc", ".docx", ".ppt", ".pptx", ".md", ".pdf", ".json"}
-FILE_PREPARATION_KINDS = ("rule_parse", "file_analysis", "file_validation")
-MAX_RULE_TEXT = 20000  # The migrated extraction prompt accepts this much source text.
+FILE_PREPARATION_KINDS = ("file_analysis", "file_validation")
 
 
 class RuleParseError(ValueError):
     """Public error codes must not contain source text or provider responses."""
-
-
-def rule_parse_request(request_id, source_file_id, source_file_version_id, document_type="") -> tuple[str, dict]:
-    try:
-        ids = [str(uuid.UUID(str(value))) for value in (request_id, source_file_id, source_file_version_id)]
-    except (ValueError, TypeError, AttributeError):
-        raise ValueError("invalid_rule_request") from None
-    if not isinstance(document_type, str):
-        raise ValueError("unknown_rule_type")
-    if document_type:
-        document_type = normalize_document_type(document_type)
-    return ids[0], {"source_file_id": ids[1], "source_file_version_id": ids[2], "document_type": document_type}
-
-
-def rule_parse_view(job_id: str, payload: dict, status: str, result, expired: bool) -> dict:
-    return {"id": job_id, **payload, "status": "unknown" if status == "leased" and expired else status, "result": result}
 
 
 def document_types() -> list[str]:
@@ -82,151 +61,6 @@ def latest_rule_versions(rules: list[dict]) -> list[dict]:
         if previous is None or (rule.get("created_at") or "", rule["id"]) > (previous.get("created_at") or "", previous["id"]):
             newest[root] = rule
     return sorted(newest.values(), key=lambda rule: (rule.get("type") or "", rule["title"], rule["id"]))
-
-
-@dataclass(frozen=True)
-class ClauseChange:
-    clause_id: str
-    kind: Literal["added", "removed", "changed", "unchanged"]
-    before: str | None
-    after: str | None
-    checker: str | None = None
-
-
-def diff_rules(previous: dict, current: dict) -> list[ClauseChange]:
-    """Compare exact clause identities and text, without inferred renumbering.
-
-    Ordering is presentation only. Added clauses have no inherited binding;
-    deleted clauses name the checker that previously owned them.
-    """
-    before = {str(row["id"]): row["rule_to_check"] for row in previous.get("rules", [])}
-    after = {str(row["id"]): row["rule_to_check"] for row in current.get("rules", [])}
-    bindings = previous.get("checker_binding") or {}
-    result = []
-    for clause_id in sorted(before.keys() | after.keys()):
-        kind: Literal["added", "removed", "changed", "unchanged"]
-        kind = "added" if clause_id not in before else "removed" if clause_id not in after else "unchanged" if before[clause_id] == after[clause_id] else "changed"
-        result.append(ClauseChange(clause_id, kind, before.get(clause_id), after.get(clause_id), (current.get("checker_binding") or {}).get(clause_id) if kind == "added" else bindings.get(clause_id)))
-    return result
-
-
-def rule_changes(previous: dict, current: dict) -> list[dict]:
-    return [asdict(change) for change in diff_rules(previous, current)]
-
-
-def normalize_rule_body(value: dict) -> dict:
-    if not isinstance(value, dict) or value.get("kind", "engine") != "engine":
-        raise ValueError("invalid_rule_body")
-    document_type = normalize_document_type(value.get("type"))
-    raw_profile = value.get("rule_profile")
-    if raw_profile is not None and not isinstance(raw_profile, str):
-        raise ValueError("invalid_rule_profile")
-    try:
-        profile = normalize_rule_profile(raw_profile)
-    except ValueError:
-        raise ValueError("invalid_rule_profile") from None
-    if profile == "v4":
-        raise ValueError("product_preset_required")
-    raw_rules = value.get("rules")
-    if not isinstance(raw_rules, list) or not raw_rules:
-        raise ValueError("empty_rules")
-    rules = []
-    ids = set()
-    for raw in raw_rules:
-        try:
-            rule = RuleItem.model_validate(raw).model_dump()
-        except Exception:
-            raise ValueError("invalid_rule_item") from None
-        for field in ("id", "category", "rule_to_check", "type_of_rule"):
-            rule[field] = rule[field].strip()
-            if not rule[field]:
-                raise ValueError("invalid_rule_item")
-        if rule["type_of_rule"] not in {"text", "table", "image"} or rule["priority"] not in {None, "P0", "P1", "P2"}:
-            raise ValueError("invalid_rule_item")
-        if rule["id"] in ids:
-            raise ValueError("duplicate_rule_id")
-        ids.add(rule["id"])
-        rules.append(rule)
-    metadata = {}
-    for field in ("customers", "models", "parts"):
-        values = value.get(field, [])
-        if not isinstance(values, list) or any(not isinstance(item, str) or not item.strip() for item in values):
-            raise ValueError("invalid_rule_metadata")
-        metadata[field] = [item.strip() for item in values]
-    body = {"kind": "engine", "rule_profile": profile, "type": document_type, "rules": rules, **metadata}
-    if "appendix" in value:
-        body["appendix"] = normalize_rule_appendix(value["appendix"], ids)
-    return body
-
-
-def normalize_rule_appendix(value: Any, rule_ids: set[str]) -> list[dict]:
-    """An explicit input, never reconstructed from reviews or past runs."""
-    if not isinstance(value, list) or len(value) > 256:
-        raise ValueError("invalid_rule_appendix")
-    result: list[dict] = []
-    seen: set[str] = set()
-    allowed = {"id", "kind", "question_id", "candidate_id", "content", "scope", "confirmed_by", "confirmed_at", "confirmation_source"}
-    for item in value:
-        if not isinstance(item, dict) or set(item) - allowed:
-            raise ValueError("invalid_rule_appendix")
-        for key in ("id", "content"):
-            if not isinstance(item.get(key), str) or not item[key].strip() or len(item[key]) > 8192:
-                raise ValueError("invalid_rule_appendix")
-        if item["id"] in seen or item.get("kind") not in {"interpretation", "mapping", "standard_change"}:
-            raise ValueError("invalid_rule_appendix")
-        seen.add(item["id"])
-        scope = item.get("scope")
-        if not isinstance(scope, dict) or not {"document_ids", "rule_ids"} <= set(scope) or set(scope) - {"document_ids", "rule_ids", "rule_targets"}:
-            raise ValueError("invalid_rule_appendix")
-        for key in ("document_ids", "rule_ids"):
-            ids = scope[key]
-            if not isinstance(ids, list) or not 1 <= len(ids) <= 256 or any(not isinstance(ident, str) or not ident.strip() for ident in ids) or len(set(ids)) != len(ids):
-                raise ValueError("invalid_rule_appendix")
-        if not set(scope["rule_ids"]) <= rule_ids:
-            raise ValueError("invalid_rule_appendix")
-        if "rule_targets" in scope:
-            targets = scope["rule_targets"]
-            if not isinstance(targets, list) or not 1 <= len(targets) <= 16384:
-                raise ValueError("invalid_rule_appendix")
-            pairs = set()
-            for target in targets:
-                if not isinstance(target, dict) or set(target) != {"document_id", "rule_id"} or any(not isinstance(target[key], str) or not target[key].strip() for key in target):
-                    raise ValueError("invalid_rule_appendix")
-                pair = (target["document_id"], target["rule_id"])
-                if pair in pairs or target["rule_id"] not in scope["rule_ids"]:
-                    raise ValueError("invalid_rule_appendix")
-                pairs.add(pair)
-        for key in allowed - {"id", "kind", "content", "scope"}:
-            if key in item and (not isinstance(item[key], str) or not item[key].strip() or len(item[key]) > 1024):
-                raise ValueError("invalid_rule_appendix")
-        if item.get("confirmation_source", "user") not in {"user", "synthetic"}:
-            raise ValueError("invalid_rule_appendix")
-        if item.get("question_id") and item["kind"] in {"interpretation", "mapping"}:
-            for previous in result:
-                if previous.get("question_id") != item["question_id"] or previous["kind"] not in {"interpretation", "mapping"}:
-                    continue
-                if (previous.get("candidate_id"), previous["content"]) == (item.get("candidate_id"), item["content"]):
-                    continue
-                prior_scope = previous["scope"]
-                common_rules = set(scope["rule_ids"]) & set(prior_scope["rule_ids"])
-                if not common_rules or not set(scope["document_ids"]) & set(prior_scope["document_ids"]):
-                    continue
-                targets, prior_targets = scope.get("rule_targets"), prior_scope.get("rule_targets")
-                if targets is not None and prior_targets is not None:
-                    overlap = bool({(target["document_id"], target["rule_id"]) for target in targets} & {(target["document_id"], target["rule_id"]) for target in prior_targets})
-                else:
-                    explicit_targets = targets if targets is not None else prior_targets
-                    overlap = explicit_targets is None or any(target["rule_id"] in common_rules for target in explicit_targets)
-                if overlap:
-                    raise ValueError("invalid_rule_appendix")
-        result.append({**item, "scope": {key: [dict(target) for target in scope[key]] if key == "rule_targets" else list(scope[key]) for key in scope}})
-    return result
-
-
-def rule_title(value) -> str:
-    if not isinstance(value, str) or not value.strip() or len(value) > 200:
-        raise ValueError("invalid_rule_title")
-    return value.strip()
 
 
 def install_customer_presets(conn, tenant_id: str) -> None:
