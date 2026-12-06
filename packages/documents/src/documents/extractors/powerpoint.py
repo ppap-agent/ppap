@@ -1,12 +1,50 @@
 """PowerPoint文档内容提取器"""
 
 import logging
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Optional, Set, Union
 
 from .base import BaseExtractor, ExtractionError
 
 logger = logging.getLogger(__name__)
+
+
+def convert_binary_presentation(content: bytes) -> bytes:
+    """Verify the PowerPoint OLE stream before invoking the local converter."""
+    import olefile
+
+    from documents.office_conversion import convert_office
+    from documents.word.legacy import OLE_COMPOUND_FILE_MAGIC, LegacyDocConversionError, LegacyDocConversionLimits
+
+    if len(content) > LegacyDocConversionLimits().max_input_bytes:
+        raise LegacyDocConversionError("input_too_large", "PowerPoint 原件超过本地转换大小限制")
+    if not content.startswith(OLE_COMPOUND_FILE_MAGIC):
+        raise ValueError("不是有效的 PowerPoint 97–2003 文件")
+    with olefile.OleFileIO(BytesIO(content)) as original:
+        if not original.exists("PowerPoint Document"):
+            raise ValueError("不是有效的 PowerPoint 97–2003 文件")
+    return convert_office(content, source_suffix="ppt", target_suffix="pptx", output_filter="pptx:Impress MS PowerPoint 2007 XML", label="PowerPoint")
+
+
+def slide_texts(content: bytes) -> list[str]:
+    """Read each slide in order, preserving blank slides for citation numbering."""
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    def shape_texts(shapes):
+        for shape in shapes:
+            if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                yield from shape_texts(shape.shapes)
+            elif shape.has_text_frame:
+                yield shape.text.strip()
+            elif shape.has_table:
+                for row in shape.table.rows:
+                    for cell in row.cells:
+                        if not cell.is_spanned:
+                            yield cell.text.strip()
+
+    return ["\n".join(filter(None, shape_texts(slide.shapes))) for slide in Presentation(BytesIO(content)).slides]
 
 
 class PowerPointExtractor(BaseExtractor):
@@ -30,28 +68,12 @@ class PowerPointExtractor(BaseExtractor):
             ExtractionError: 当PowerPoint解析失败时抛出
         """
         try:
-            # 直接使用 python-pptx 提取文本
-            import io
+            from documents.word.legacy import OLE_COMPOUND_FILE_MAGIC
 
-            from pptx import Presentation
-
-            logger.debug(f"开始提取PowerPoint文本内容，文件大小: {len(file_content)} bytes")
-
-            # 使用 python-pptx 处理
-            presentation = Presentation(io.BytesIO(file_content))
-            text_content = []
-
-            for slide in presentation.slides:
-                slide_text = []
-                for shape in slide.shapes:
-                    if hasattr(shape, "text"):
-                        if shape.text.strip():
-                            slide_text.append(shape.text.strip())
-
-                if slide_text:
-                    text_content.append("\n".join(slide_text))
-
-            result = "\n\n".join(text_content)
+            path = Path(file_path) if file_path is not None else None
+            if (path is not None and path.suffix.lower() == ".ppt") or (path is None and file_content.startswith(OLE_COMPOUND_FILE_MAGIC)):
+                file_content = convert_binary_presentation(file_content)
+            result = "\n\n".join(filter(None, slide_texts(file_content)))
 
             if not result:
                 logger.warning("PowerPoint文档中未提取到文本内容")
@@ -80,7 +102,6 @@ class PowerPointExtractor(BaseExtractor):
             Dict[str, Any]: 包含PowerPoint元数据的字典
         """
         try:
-            import io
             import zipfile
             from xml.etree import ElementTree as ET
 
@@ -89,7 +110,7 @@ class PowerPointExtractor(BaseExtractor):
             # 尝试从.pptx文件中提取元数据
             if file_path and str(file_path).lower().endswith(".pptx"):
                 try:
-                    with zipfile.ZipFile(io.BytesIO(file_content), "r") as pptx_zip:
+                    with zipfile.ZipFile(BytesIO(file_content), "r") as pptx_zip:
                         # 读取核心属性
                         if "docProps/core.xml" in pptx_zip.namelist():
                             core_xml = pptx_zip.read("docProps/core.xml")

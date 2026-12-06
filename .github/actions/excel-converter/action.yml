@@ -1,5 +1,5 @@
-name: Install shared Excel converter
-description: LibreOffice Calc, CJK fonts, and the local converter sandbox, with the packages cached between runs.
+name: Install shared Office converter
+description: LibreOffice Writer, Calc, Impress, CJK fonts, and the local converter sandbox, with the packages cached between runs.
 runs:
   using: composite
   steps:
@@ -7,7 +7,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/excel-converter-debs
-        key: excel-converter-debs-${{ runner.os }}-${{ runner.arch }}-v1
+        key: excel-converter-debs-${{ runner.os }}-${{ runner.arch }}-v2
     - name: Install converter
       shell: bash
       working-directory: ${{ github.workspace }}
@@ -20,7 +20,7 @@ runs:
           sudo cp "$debs"/*.deb /var/cache/apt/archives/
         fi
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends libreoffice-calc fonts-noto-cjk
+        sudo apt-get install -y --no-install-recommends libreoffice-calc libreoffice-writer libreoffice-impress fonts-noto-cjk
         cp /var/cache/apt/archives/*.deb "$debs"/ 2>/dev/null || true
         cc -O2 -Wall -Wextra -Werror packages/documents/native/legacy_doc_sandbox.c \
           -o "$RUNNER_TEMP/ppap-local-converter-sandbox"

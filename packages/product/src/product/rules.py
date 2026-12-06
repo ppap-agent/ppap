@@ -11,7 +11,7 @@ from audit.contracts import RuleItem
 from audit.kinds import PpapDocumentType
 from audit.rule_profile import normalize_rule_profile
 
-RULE_FILE_EXTENSIONS = {".xlsx", ".xls", ".xlsm", ".doc", ".docx", ".md", ".pdf", ".json"}
+RULE_FILE_EXTENSIONS = {".xlsx", ".xls", ".xlsm", ".doc", ".docx", ".ppt", ".pptx", ".md", ".pdf", ".json"}
 FILE_PREPARATION_KINDS = ("rule_parse", "file_analysis", "file_validation")
 MAX_RULE_TEXT = 20000  # The migrated extraction prompt accepts this much source text.
 
