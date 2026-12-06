@@ -1,6 +1,6 @@
 # 规则处理 SOP
 
-根目录 [AGENTS.md](../AGENTS.md) 的「规则」只给摘要；三种规则的权威、版本与修订、澄清一轮怎么走、用户看到什么和当前不足在这里。
+本页是条文、检查程序、客户规则修订的维护入口。审核执行、判定和报告见 [审核细则](audit.md)；UAES 原件、目录、编号与回归见 [UAES 说明](../assets/uaes/AGENTS.md)。
 
 **三样东西，各有一个权威，不要混用**
 
@@ -9,6 +9,8 @@
 | 审核用的规则（受理时冻结进轮次） | 客户的规则主线：`assets/<客户>/rulebook/` 最高版本最高的 `m<N>`，有 `工作稿/条文/` 用它，否则用 `m<N>/条文/`（只在 `scripts/compile_preset_rules.py` 的 `rulebook_source` 定义）。每条带分类、严重程度等字段；叶子的元数据在登记处 `packages/audit/src/audit/customer_leaves.py`。`scripts/compile_preset_rules.py` 编译成 `packages/audit/src/audit/preset_rules.json`（CI 用 `--check` 防漂移）→ 企业成员登录时装进 `product.rule_versions` | 改主线并重编，随每次部署生效；产品内没有入口 |
 | 检查程序 | 按客户成组的目录叶子。按条款登记的程序在 `checker.py`，使用工厂入口的程序另有 `resources.py`；官方版本经 `product.seed_standard_suites` 与 `python -m scripts.official_suites` 验证、发布（见 [tests/README](../tests/README.md#官方-suite-验证与发布)） | 线下改叶子，每次部署由 Job `ppap-current-seed-suites` 写入（哪些指针随之切换见 [deploy/tke/README](../deploy/tke/README.md#更新镜像或应用清单)）；企业采用版本经 `PUT /suites/{key}/active`（只给平台运营，无网页入口；成员可用 `GET` 读当前版本；无指针时返回 `candidate_only`，未验证候选须确认风险；发布回执未知只读回） |
 | 规则库修订（澄清中的客户规则） | `product.rulebook_revisions`（每个企业一份；条款存在 `rule_versions`，带 `rulebook_revision_id`，不进入审核匹配） | 规则澄清循环（MCP）或导入命令；写入后冻结 |
+
+当前启用类型以 [登记处](../packages/audit/src/audit/customer_leaves.py) 和 [预置规则](../packages/audit/src/audit/preset_rules.json) 为准。蔚来未启用的叶子和检查程序保留供历史读取。T12 是否待审由本轮选择和预置规则决定，为参考时不计费。E12 PGQP1 与 E11A 偏差认可汇总清单只作为已登记的跨文件比对件，识别后不审核。
 
 另外两条独立路径：企业自定义规则经 `POST /rules`、`/rules/parse`（只给平台运营，无网页入口；发布为企业自己的不可变 Suite，条款先全部为未检查，检查程序由平台线下准备后作为新修订提供；同一前置规则已有后继时返回 `suite_head_conflict`），数据标准化预检（`product.precheck*`）不读规则、不调检查程序。网页规则页对这些都只读，唯一的写是客户成员作答问卷。MCP 的审核流程只按客户 key 选规则组，不改规则。
 
