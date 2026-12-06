@@ -263,6 +263,11 @@ def clause_2(read: MsaFacts) -> Verdict:
         notes.append(f"{without[0].label}{'等' + str(len(without)) + '份Kappa研究' if len(without) > 1 else ''}没有总体Kappa，已按0.75逐项核对各评价者的分项值；请供应商在报告中补充总体Kappa")
     suite_level = read.mine(main)
     reports = read.all_reports(ctx)
+    # With a plan in the batch, a Cg/Cgk report writing no gauge number counts as absent here (product owner,
+    # 2026-12-06): no defect of this clause lands on it; its gauge's defects go to that gauge's GR&R or Kappa report,
+    # else to the plan's file.
+    voided = {id(report) for report in reports if plan and _unnumbered_cgk(report, plan)}
+    void = lambda report: id(report) in voided  # noqa: E731
     elsewhere: list[str] = []  # Defects of other files' gauges: not in this file's scope.
     # A suite without any plan table fails in every one of its files (product owner, 2026-11-24).
     if not plan:
@@ -290,7 +295,7 @@ def clause_2(read: MsaFacts) -> Verdict:
                 opens.append(f"{where}量具名称{'为空' if not _c(gauge) else '为占位词“' + gauge + '”'}，该项未审")
             continue
         if gauge_kind(gauge) == "mixed":
-            if read.mine(read.gauge_file(ctx, key, "", main)):
+            if read.mine(read.gauge_file(ctx, key, "", main, void)):
                 opens.append(f"{where}量具名称“{gauge}”跨计数型与计量型，无法判定属哪一类，移交工程裁定")
             continue
         groups.setdefault((key, row.part_number, row.part_candidates, row.values.get("特性名称", "")), []).append(row)
@@ -351,7 +356,7 @@ def clause_2(read: MsaFacts) -> Verdict:
         distinct = {r.signature for r in matched}
         where = "、".join(row.where or f"第{row.row}行" for row in rows)
         label = "以评价者为对象的Kappa研究" if counting else "GR&R报告"
-        owner = read.gauge_file(ctx, key, wanted, main)
+        owner = read.gauge_file(ctx, key, wanted, main, void)
         defect = ""
         # Without any study of the required kind naming this gauge, the missing study is proven whatever the row's part or characteristic.
         if not matched and unknown and (candidates or scanned):
@@ -362,7 +367,7 @@ def clause_2(read: MsaFacts) -> Verdict:
                     opens.append(f"计划表{where}“{gauge}”未能核实同一零件号及所判特性“{feature}”的报告")
             continue
         if not matched:
-            near = [r for r in reports if r.named(gauge)]
+            near = [r for r in reports if r.named(gauge) and not void(r)]
             why = ""
             if near:
                 kinds = {"GRR": "GR&R报告", "Kappa": "Kappa研究", "Attr": "计数型分析（无Kappa值）", "Cgk": "Cg/Cgk报告"}
@@ -373,8 +378,8 @@ def clause_2(read: MsaFacts) -> Verdict:
                 why = "（同名报告：" + "；".join(described) + "）"
             defect = f"计划表{where}“{gauge}”（零件号{rows[0].values.get('零件号') or '未写'}）没有零件号与量具名称匹配、且写明所判特性的{label}{why}"
         else:
-            # Copies of the plan writing different numbers on one row, none provably wrong: each number is one gauge
-            # (product owner, 2026-12-06).
+            # Each distinct gauge number is one gauge; copies of the plan in several files count every number any of
+            # them writes (product owner, 2026-12-06).
             ids = {number for row in rows for number in (row.copy_numbers or {row.values.get("量具编号", ""): ()})}
             copies = [(row, row.copy_numbers) for row in rows if row.copy_numbers]
             inconsistent_plans = len({(r.sheet, r.values.get("序号")) for r in rows}) < len(rows) and len({original_name(r.item) for r in rows}) > 1
@@ -390,7 +395,7 @@ def clause_2(read: MsaFacts) -> Verdict:
                 if copies:
                     written = "；".join(f"{row.where or f'第{row.row}行'}：" + "，".join(f"《{'》《'.join(files)}》写{number}" for number, files in numbers.items()) for row, numbers in copies)
                     defect += (
-                        f"（计划表在同批几份文件里各有一份副本，副本之间量具编号不一致：{written}；判断不了哪份写错，按出现的不同编号计台数。"
+                        f"（计划表在同批几份文件里各有一份副本，各副本写的量具编号不一致：{written}；各副本里出现过的每个不同编号各算一台，台数因此增多。"
                         f"请核对各副本的量具编号并改成一致，或为另一编号的量具补{label}）"
                     )
         titles = Counter(_c(r.where) for r in matched)
@@ -420,6 +425,8 @@ def clause_2(read: MsaFacts) -> Verdict:
             done.append("本文件没有GR&R或Kappa报告，已核对没有归本文件的量具缺陷")
         else:
             return unable("尚不能核实本文件对应的报告或量具，不按空结果通过。" + tail, None)
+    if absent := [report for report in underlying if void(report)]:
+        done.append(f"{'、'.join(report.label for report in absent)}为Cg/Cgk报告，“测量设备”区没写量具编号，本条按不存在处理，不在它上面记本条的缺陷")
     if read.doc.path.suffix.lower() == ".pdf" and ctx.workbook is None:
         # No translated table is needed when this original supplies only readable studies and another original supplies their plan rows.
         if suite_level or not own or read.unread_pages() or read.pdf_mentions("测量系统分析计划", "MSA计划"):
@@ -655,7 +662,7 @@ def clause_5(read: MsaFacts) -> Verdict:
 def clause_6(read: MsaFacts) -> Verdict:
     ctx = read.scope
     plans = read.batch_files(_PGQP1)
-    _plan, main, _scanned = read.suite_plan(ctx)
+    msa_plan, main, plan_scanned = read.suite_plan(ctx)
     plan_gap = ""
     # (where, characteristic, requirement, gauge, part number the characteristic belongs to)
     items: list[tuple[str, str, str, str, str]]
@@ -708,20 +715,32 @@ def clause_6(read: MsaFacts) -> Verdict:
         if not found:
             return unable(f"同批次未提交PGQP1，回退特殊特性清单《{name}》没有读到特性行，不能按空范围通过，需人工复核。", None)
         source = f"特殊特性清单《{name}》"
-        # 本零件号取本套件各文件共同写的零件号: the one number every suite file that writes a part number has in common.
-        written_by_file = []
-        for item in read.suite():
-            local_plan, _tables = read.plans(ctx, item)
-            numbers = {row.part_number for row in local_plan if row.part_number} | {code for report in read.reports_of(ctx, item) for code in report.subject_codes}
-            if numbers:
-                written_by_file.append(numbers)
-        common = set.intersection(*written_by_file) if written_by_file else set()
-        own_part = next(iter(common)) if len(common) == 1 else ""
+        # 本零件号: the part numbers the suite's measurement system analysis plan writes; without a plan, those its
+        # analysis reports write. Each number the source writes is checked on its own (product owner, 2026-12-06).
+        unwritten = _PLACEHOLDERS | _DECLARED_NA
+        if msa_plan:
+            every_row = [row for item in read.suite() for row in read.plans(ctx, item)[0]]
+            own_parts = {number.strip() for row in every_row for number in (row.part_number, *row.part_candidates) if _c(number) and _c(number) not in unwritten}
+            basis = "测量系统分析计划表写的零件号"
+        else:
+            own_parts = {code.strip() for report in read.all_reports(ctx) for code in report.subject_codes if _c(code) not in unwritten}
+            basis = "测量系统分析报告写的零件号"
+        # A plan possibly on an unread scanned page leaves 本零件号 open.
+        undetermined = not msa_plan and bool(plan_scanned)
+        shown = "、".join(sorted(own_parts))
+
+        def not_listed(listed: set[str]) -> Verdict:
+            # A list whose part numbers miss 本零件号 counts as no list in the batch (product owner, 2026-12-06).
+            return unable(
+                f"{source}写的零件号{'、'.join(sorted(listed))}里没有本零件号{shown}（本套件{basis}），按同批没有特殊特性清单处理：无法确定该查哪些特性，本条对本套件记待审核，需人工复核。",
+                None,
+            )
+
         # A PDF list states its one part in the header ("产品件号 Part No.").
-        if header_parts and own_part and own_part not in header_parts:
-            return unable(f"{source}表头零件号{'、'.join(sorted(header_parts))}与本套件各文件共同写的零件号{own_part}不符，不能确认适用的特性范围。", None)
-        if not own_part and len(header_parts) == 1:
-            own_part = next(iter(header_parts))
+        if header_parts and own_parts and not header_parts & own_parts:
+            return not_listed(header_parts)
+        if not own_parts and len(header_parts) == 1:
+            own_parts = set(header_parts)
 
         # A number must be the complete value of a dedicated part field. Only a column headed as a combined
         # name and code ("产品名称/零件号 Name / Code") holds a name beside the part; there the row's part is
@@ -737,22 +756,28 @@ def clause_6(read: MsaFacts) -> Verdict:
                 row_parts.append(raw.strip())
         written = {part for part in row_parts if part}
         if len(written) > 1:
-            if own_part:
-                items = [(where, feature, value, gauge, own_part) for (where, _p, feature, value, gauge), part in zip(found, row_parts) if part == own_part]
-                if not items:
-                    return unable(f"{source}没有明确归属本零件号{own_part}的行，不能按空范围通过。", None)
-                source += f"中明确归属本零件号{own_part}的行"
-            elif all(row_parts):
-                # The list names each row's part, but the suite never says which one is under audit: each is checked on its own.
-                items = [(where, feature, value, gauge, part) for (where, _p, feature, value, gauge), part in zip(found, row_parts)]
-                source += f"（分列{'、'.join(sorted(written))}，整套资料未指定受审零件号，按各零件号分别核算）"
-            else:
-                return unable(f"{source}列有多个零件号，且有特性行没有写零件号，未能确定本零件号，不能选择适用特性行。", None)
-        elif written and own_part and written != {own_part}:
-            return unable(f"{source}所列零件号与本套件各文件共同写的零件号{own_part}不符，不能确认适用的特性范围。", None)
+            # A list mixing several parts contributes only the rows writing 本零件号, compared literally.
+            if undetermined:
+                return unable(f"{source}列有多个零件号；同批测量系统分析文件有读不清的扫描页，尚不能确认计划表写的本零件号，不能选择适用特性行。", None)
+            if not own_parts and msa_plan:
+                # The plan's missing part number is itself judged under MSA:1, not failed here.
+                return unable(
+                    f"{source}列有多个零件号（{'、'.join(sorted(written))}）；测量系统分析计划表没写零件号（表内没有零件号栏，“产品名称”栏没有完整编号，"
+                    "表格上方也没写），定不下取清单哪几行，本条对本套件记待审核；请在计划表写明零件号，需人工复核。",
+                    None,
+                )
+            if not own_parts:
+                return unable(f"{source}列有多个零件号；同批没有测量系统分析计划表，测量系统分析报告也没写零件号，定不下本零件号，不能选择适用特性行，需人工复核。", None)
+            items = [(where, feature, value, gauge, part) for (where, _p, feature, value, gauge), part in zip(found, row_parts) if part in own_parts]
+            if not items:
+                return not_listed(written)
+            source += f"中写着本零件号{'、'.join(sorted({item[4] for item in items}))}的行"
+        elif written and own_parts and not written & own_parts:
+            return not_listed(written)
         else:
-            part = own_part or next(iter(written), "")
-            items = [(where, feature, value, gauge, part) for where, _p, feature, value, gauge in found]
+            # A list writing at most one part applies to it; a list writing none applies to each 本零件号.
+            list_parts = sorted(written) or sorted(own_parts) or [""]
+            items = [(where, feature, value, gauge, part) for part in list_parts for where, _p, feature, value, gauge in found]
         if by_plan:
             plan = control_plans[0]
             try:
@@ -870,6 +895,15 @@ def clause_6(read: MsaFacts) -> Verdict:
 
 
 Item = tuple[str, str, str, str, str]
+
+
+def _unnumbered_cgk(report: Report, plan: list[PlanRow]) -> bool:
+    """MSA:2: a Cg/Cgk report whose equipment area leaves 编号 unwritten and which writes none of its gauge's plan
+    numbers anywhere else."""
+    if report.kind != "Cgk" or not report.unnumbered:
+        return False
+    numbers = {_c(number) for row in plan if report.named(row.gauge) for number in (row.copy_numbers or {row.values.get("量具编号", ""): ()})}
+    return not any(number in report.text for number in numbers - ({""} | _PLACEHOLDERS | _DECLARED_NA))
 
 
 def _other_nominal(requirement: str, report: Report) -> bool:

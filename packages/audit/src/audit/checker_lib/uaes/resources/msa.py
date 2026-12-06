@@ -117,6 +117,7 @@ PDF_SPECS = (
 # whole labels, colons aside. The standard area names its master part, never the measured part or the gauge.
 REPORT_AREAS = {"equipment": ("测量设备",), "characteristic": ("特性参量",), "standard": ("标准件",)}
 EQUIPMENT_GAUGE_NAME = ("名称 Object",)
+EQUIPMENT_GAUGE_NUMBER = ("编号 Equipment No.",)
 CGK_CHARACTERISTIC_PART_NUMBER = ("测量对象 Measur. Object",)
 CHARACTERISTIC_PART_NAME = ("名称 Designation",)
 

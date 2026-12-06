@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
@@ -246,6 +246,8 @@ class Report:
     limit_units: tuple[TextAt, ...] = ()
     supports: dict[str, list[str]] = field(default_factory=dict)
     pdf_evidence: list[EvidenceSource] = field(default_factory=list)
+    # A Cg/Cgk record whose equipment area has a 编号 field left unwritten and that names no gauge number elsewhere.
+    unnumbered: bool = False
 
     @property
     def file(self) -> str:
@@ -657,16 +659,19 @@ class MsaFacts(TableRead):
         return compact(text).replace(":", "")
 
     @classmethod
-    def area_label_cells(cls, grid: dict) -> list[tuple[tuple[int, int, str], str]]:
+    def area_label_cells(cls, grid: dict, *, blank: bool = False) -> list[tuple[tuple[int, int, str], str]]:
         """((row, column, value), field) of each label that counts only inside its own area of the record: the value
-        right of it, and its field ("gauge", "part" or "name"). A label outside that area, or under no area heading, is
-        not read."""
+        right of it, before the next area's column, and its field ("gauge", "number", "part" or "name"). A label outside
+        that area, or under no area heading, is not read. With `blank`, a label with nothing written in its area is
+        returned too, as (row, label column, "")."""
         heads = {key: area for area, words in resources.REPORT_AREAS.items() for key in map(compact, words)}
         fields = (
             ("gauge", "equipment", resources.EQUIPMENT_GAUGE_NAME),
+            ("number", "equipment", resources.EQUIPMENT_GAUGE_NUMBER),
             ("part", "characteristic", resources.CGK_CHARACTERISTIC_PART_NUMBER),
             ("name", "characteristic", resources.CHARACTERISTIC_PART_NAME),
         )
+        starts = sorted({c for (_r, c), text in grid.items() if any(compact(text).startswith(head) for head in heads)})
         found = []
         for (row, column), text in sorted(grid.items()):
             key = cls.area_key(text)
@@ -675,9 +680,13 @@ class MsaFacts(TableRead):
                 continue
             above = (compact(grid.get((r, column), "")) for r in range(row - 1, 0, -1))
             area = next((heads[head] for text_above in above for head in heads if text_above.startswith(head)), None)
-            value = next((c for c in range(column + 1, column + 9) if grid.get((row, c))), None)
+            # The cell right of an empty field is the next area's label ("编号:" | "名称: Designation:"), never its value.
+            bound = min(next((start for start in starts if start > column), column + 9), column + 9)
+            value = next((c for c in range(column + 1, bound) if grid.get((row, c))), None)
             if area == hit[1] and value is not None:
                 found.append(((row, value, grid[(row, value)]), hit[0]))
+            elif area == hit[1] and blank:
+                found.append(((row, column, ""), hit[0]))
         return found
 
     @classmethod
@@ -785,22 +794,28 @@ class MsaFacts(TableRead):
                 rows[at] = replace(seen[key], copy_numbers={number: tuple(files) for number, files in written.values()})
         return rows, main or self.suite()[0], scanned
 
-    def file_gauges(self, ctx: RuleContext, item: Any) -> list[str]:
-        """The gauges a suite file is about: those its reports name, then the one its file name names."""
-        found = [gauge_family(name) or _c(name) for report in self.reports_of(ctx, item) for name in report.names]
+    def file_gauges(self, ctx: RuleContext, item: Any, void: Callable[[Report], bool] | None = None) -> list[str]:
+        """The gauges a suite file is about: those its reports name, then the one its file name names. A file whose
+        every report is `void` is about no gauge."""
+        reports = self.reports_of(ctx, item)
+        kept = [report for report in reports if not (void and void(report))]
+        if reports and not kept:
+            return []
+        found = [gauge_family(name) or _c(name) for report in kept for name in report.names]
         if family := gauge_family(Path(original_name(item)).stem):
             found.append(family)
         return list(dict.fromkeys(found))
 
-    def gauge_file(self, ctx: RuleContext, key: str, wanted: str, main: Any) -> Any:
+    def gauge_file(self, ctx: RuleContext, key: str, wanted: str, main: Any, void: Callable[[Report], bool] | None = None) -> Any:
         """The file a gauge's defect belongs to (MSA:2: the file of that gauge): a file with a report of the wanted
-        kind naming it, else a file with any report naming it, else a file named after it, else the suite's main file."""
+        kind naming it, else a file with any report naming it, else a file named after it, else the suite's main file.
+        A `void` report counts as absent."""
         suite = self.suite()
-        named = lambda report: any((gauge_family(name) or _c(name)) == key for name in report.names)  # noqa: E731
+        named = lambda report: any((gauge_family(name) or _c(name)) == key for name in report.names) and not (void and void(report))  # noqa: E731
         for test in (
             lambda item: any(report.kind == wanted and named(report) for report in self.reports_of(ctx, item)),
             lambda item: any(named(report) for report in self.reports_of(ctx, item)),
-            lambda item: key in self.file_gauges(ctx, item),
+            lambda item: key in self.file_gauges(ctx, item, void),
         ):
             if hit := next((item for item in suite if test(item)), None):
                 return hit
@@ -1343,7 +1358,14 @@ class MsaFacts(TableRead):
         gauge_cells = [(r, c, value) for r, c, value in self.label_cells(grid, (*resources.GAUGE_NAME, "测量工具名称")) if _c(value) not in _PLACEHOLDERS]
         gauge_cells += [(r, c, value) for (r, c, value), field in area_cells if field == "gauge" and _c(value) not in _PLACEHOLDERS]
         report.names = [value for _r, _c2, value in gauge_cells]
-        report.numbers = [value for value in self.glabel(grid, (*resources.GAUGE_NUMBER, "编号")) if _c(value) not in _PLACEHOLDERS]
+        if kind == "Cgk":
+            # The gauge number of a Cg/Cgk record is its equipment area's 编号 field, or a gauge-number label elsewhere;
+            # a bilingual label ("编号: Equipment No.:") is no number.
+            equipment = [value for (_r, _c2, value), field in self.area_label_cells(grid, blank=True) if field == "number"]
+            report.numbers = [value for value in (*equipment, *self.glabel(grid, resources.GAUGE_NUMBER)) if _c(value) and _c(value) not in _PLACEHOLDERS]
+            report.unnumbered = bool(equipment) and not report.numbers
+        else:
+            report.numbers = [value for value in self.glabel(grid, (*resources.GAUGE_NUMBER, "编号")) if _c(value) not in _PLACEHOLDERS]
         # A dimension unit belongs to a declared measurement field or to an
         # explicit measurement-unit field, never to the gauge range or the plan.
         dimension_labels = {compact(label): field for field, aliases in resources.MEASUREMENT_FIELDS.items() for label in aliases}
