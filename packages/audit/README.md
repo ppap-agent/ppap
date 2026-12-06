@@ -152,7 +152,7 @@ RESOURCE = {
 
 ## 候选与转正
 
-- 候选叶子放在 `assets/<客户>/rulebook/<版本>/candidates/m<修订>/<公司>/<叶子>/`，和对应正式叶子同形（UAES 只有 `checker.py`，工厂式另有 `resources.py`），条文同样取规则主线。用 `corpus_contracts.candidate_run` 试跑，见 [docs/rules.md](../../docs/rules.md) 第 7 步。
+- 候选叶子放在 `assets/<客户>/rulebook/<版本>/candidates/m<修订>/<公司>/<叶子>/`，和对应正式叶子同形（UAES 只有 `checker.py`，工厂式另有 `resources.py`），条文同样取规则主线。用 `corpus_contracts.candidate_run` 试跑，见 [检查程序试跑与参考](../../docs/rules.md#检查程序试跑与参考)。
 - 工厂式候选的判定代码写进共享库时放在单独的模块里，不改正式叶子正在用的类和方法；候选的 `resources.py` 指向它。
 - 转正：把验证过的候选替换进对应客户正式目录；工厂式候选实现并回正式模块并删除临时入口。仓库变更不是上线回执，部署以[仓库标准和读回](../../docs/rules.md#部署标准)为准。
 
