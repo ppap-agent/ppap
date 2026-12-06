@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Iterator
 from datetime import datetime
 from html import escape
 from zoneinfo import ZoneInfo
@@ -43,11 +44,14 @@ def _text(value) -> str:
     return escape(str(value if value is not None else ""))
 
 
-def _first_location(source: dict, check: dict) -> str:
+def _located_evidence(source: dict, check: dict) -> Iterator[str]:
     for evidence in check["evidence"]:
         if evidence.get("locator"):
-            return f"{source['originals'][evidence['file_version_id']]} · {location_label(evidence['locator'])}"
-    return source["filename"]
+            yield f"{source['originals'][evidence['file_version_id']]} · {location_label(evidence['locator'])}"
+
+
+def _first_location(source: dict, check: dict) -> str:
+    return next(_located_evidence(source, check), source["filename"])
 
 
 def _locations(source: dict, check: dict) -> str:
@@ -342,10 +346,10 @@ def _plain(value: str) -> str:
     return cleaned + ("" if not cleaned or cleaned[-1] in "。；;.!?！？" else "。")
 
 
-def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...] | None]]:
+def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...]]]:
     """The action for one NG: 增补 a file named by the evidence, or 增补 at its location what the clause requires.
     A frozen result never carries the correct value, so the action is never 改值 with an invented value (#338 五)."""
-    actions: list[tuple[str, tuple[str, ...] | None]] = []
+    actions: list[tuple[str, tuple[str, ...]]] = []
     for index, supply in enumerate(_supplies(check)):
         document, part = supply["document"], supply.get("part_number")
         prefix = f"增补零件号 {part} 的" if part else "增补"
@@ -364,8 +368,15 @@ def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...] | 
     rule = check["rule_item"]
     current = _plain((check.get("finding") or {}).get("suggestions") or "")
     # One executable sentence (PRD §2.11 六): the 审核项 names the requirement; its full clause text stays in 依据 and chapter 九.
-    action = f"增补：在「{_first_location(source, check)}」补齐审核项「{rule.get('category') or rule['id']}」要求的内容" + (f"（现状：{current.rstrip('。')}）" if current else "")
-    return [(action, None)]
+    requirement = rule.get("category") or rule["id"]
+    if any(e["file_version_id"] != source["audit"]["file_version_id"] for e in check["evidence"]):
+        # A reference is evidence, not an instruction to edit it. No target or replacement value is bound here.
+        action = f"对照审核项「{requirement}」的原件记录，查明哪一处需要整改"
+    else:
+        action = f"增补：在「{_first_location(source, check)}」补齐审核项「{requirement}」要求的内容"
+    action += f"（现状：{current.rstrip('。')}）" if current else ""
+    # A common label, message or source position is not proof of a shared obligation.
+    return [(action, ("unbound_clause", rule["id"]))]
 
 
 def _warning_action(warning: dict) -> str:
@@ -388,21 +399,24 @@ def _remediation_items(source: dict) -> list[dict]:
     items: list[dict] = []
     by_action: dict[tuple[str, ...], dict] = {}
 
-    def add(level, location: str, action: str, basis: str, self_check: str, identity: tuple[str, ...] | None = None) -> None:
+    def add(level, location: str, action: str, basis: str, self_check: str, identity: tuple[str, ...] | None = None, places: tuple[str, ...] = ()) -> None:
         key = identity or ("at_location", location, action)
         if (found := by_action.get(key)) is None:
-            found = by_action[key] = {"level": level, "location": location, "action": action, "basis": [], "self_check": []}
+            found = by_action[key] = {"level": level, "location": location, "action": action, "basis": [], "self_check": [], "related": {}}
             items.append(found)
         elif (*LEVELS, None).index(level) < (*LEVELS, None).index(found["level"]):
             found["level"] = level  # The shared point takes the most urgent level among its problems.
         found["basis"].append(basis)
         found["self_check"].append(self_check)
+        # These positions support the clause, not necessarily the fix. Leave the grouping key and priority alone.
+        found["related"][basis] = tuple(dict.fromkeys(p for p in places if p != found["location"]))
 
     for number, check in _failed(source["audit"]):
         rule = check["rule_item"]
         label = f"第 {number} 项 · 审核项 {rule['id']}（{rule['category']}）"
+        places = tuple(_located_evidence(source, check))
         for action, identity in _ng_actions(source, check):
-            add(_level(check), _first_location(source, check), action, label, label + "已满足", identity)
+            add(_level(check), places[0] if places else source["filename"], action, label, label + "已满足", identity, places)
     for warning in _warnings(source):
         basis, self_check = f"预检 {warning['code']} {warning['title']}", f"预检 {warning['code']}「{warning['title']}」不再出现"
         action = _warning_action(warning)
@@ -458,7 +472,10 @@ def _remediation(source: dict) -> list:
             lines = [f"<h3>整改要点 {index}</h3>"]
             lines += [f"<p>整改要点：{text(point)}</p>" for point in points(entries)]
             lines.append(f"<p>位置：{text(location)}</p>")
-            lines += [f"<p class='meta'>依据：{text(basis)}</p>" for entry in entries for basis in entry["basis"]]
+            for entry in entries:
+                for basis in entry["basis"]:
+                    lines.append(f"<p class='meta'>依据：{text(basis)}</p>")
+                    lines.extend(f"<p class='meta'>相关证据位置：{text(place)}</p>" for place in entry["related"].get(basis, ()))
             lines.append(f"<p>建议截止日：{DEADLINE[level]}</p>")
             lines.append(f"<p>整改益处：{BENEFIT[level]}</p>")
             parts.append("".join(lines))
