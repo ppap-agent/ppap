@@ -4,10 +4,10 @@
 
 ## 条文、登记处与叶子
 
-- **条文**只有一个来源：客户的规则主线（`assets/<客户>/rulebook/` 最高版本最高的 `m<N>`，有 `工作稿/条文/` 用它，否则用 `m<N>/条文/`；解析只在 `scripts/compile_preset_rules.py` 的 `rulebook_source`）。每条的 `id`、`category`、`rule_to_check`、`priority`、`type_of_rule`、`severity` 都在条文文件里。`python -m scripts.compile_preset_rules` 把它们编译进随包发布的 `src/audit/preset_rules.json`，CI 用 `--check` 防漂移。
+- **条文**只有一个来源：客户的规则主线（`assets/<客户>/rulebook/` 最高版本最高的 `m<N>`，有 `工作稿/条文/` 用它，否则用 `m<N>/条文/`；解析只在 `scripts/compile_preset_rules.py` 的 `rulebook_source`）。每条的 `id`、`category`、`rule_to_check`、`priority`、`type_of_rule` 都在条文文件里；`severity` 仅在有定级时填写。`python -m scripts.compile_preset_rules` 把它们编译进随包发布的 `src/audit/preset_rules.json`，CI 用 `--check` 防漂移。
 - **登记处** [`src/audit/customer_leaves.py`](src/audit/customer_leaves.py)：每个客户有哪些叶子、每个叶子的文件类型代码、层级、标题、读哪个条文文件、关联哪些叶子（`related`），以及还没有程序的条款（`unchecked`）。
 - **叶子**只有程序：`checker.py`（UAES）或 `checker.py` + `resources.py`（工厂入口）。程序检查哪几条只由它自己登记：`@clause("CP:5")`，或 `resources.py` 的 `methods`。加载时由登记处和编译产物合成 Suite 的 `rules.json`（格式不变），再附上程序登记得出的 `checker_binding`。
-- 同步由加载器守住：程序不能登记条文里没有的条款号；条文里的每条要么有程序，要么在登记处列为 `unchecked`（审核里显示暂未检查）。条文改了写法，程序随下一次部署对着新写法运行，所以改条文时同时检查程序是否还对得上。
+- 同步由加载器守住：程序不能登记条文里没有的条款号；条文里的每条要么有程序，要么在登记处列为 `unchecked`（审核里显示暂未检查）。改条文时同步核对程序是否仍适用；从仓库到实际生效须按[部署标准](../../docs/rules.md#部署标准)读回，不能用加载成功代替。
 
 ## 检查程序的验收目标
 
@@ -19,7 +19,7 @@
 
 验收至少用不同的原件或版式验证受影响的能力。涉及识别时，要从识别入口验证，不能预先指定类型。参考判定只用于事后比较差异，不作为运行输入；不能为提高样本一致率加入例外。
 
-读取时，先用原生结构和明确、可解释的业务知识；只有这些不足以核实条款所需事实时，才用模型补读。只发送必要的原文，重复内容去重，按文件和条款合批，不逐行调用。新增模型读取要有不随明细行数增长的调用上限；后一步确实依赖前一步发现时，才拆成有上限的多步。超出读取范围要说明尚未核实，不得用模型猜测原件缺项或改写已核实的事实。
+取证按[读取与验收](../../.agents/skills/audit-checker-optimization/references/evidence.md)：以能否正确、可回查地读取原件为准。用原生结构或模型都可以；没读全不猜值、不报缺项。
 
 ### 检查器应交出什么诊断
 
@@ -149,13 +149,12 @@ RESOURCE = {
 - 模块名、类名、方法名和注释里不写版本号或修订号（`v1`、`R4`、`Revision4`、`_r4` 之类）。名字说的是文件类型和它检查什么，不是它属于哪一版。
 - 几个文件类型共用的代码放进本公司目录下的一个模块，不在每个模块里各抄一份。别的模块需要的名字直接 import，不经由“模块对象.名字”或类属性转手读取。
 - 判「通过」之前，每做一次真正的比较就调用一次 `ctx.record_execution()`（规则上下文记下证据单元格、完成一段扫描或一次检索时会自动计数，只在 Python 里比较的要自己登记）。线上审核会把零核对的「通过」改判为技术错误（`agent.mapping.unproven_pass`）。
-- 读图、转写等模型请求一个一个发，不用线程池并发。线上执行环境的模型网关一次只处理一个请求，排队时间也算进单个请求的时限，并发发出的请求会在队尾超时。
 
 ## 候选与转正
 
 - 候选叶子放在 `assets/<客户>/rulebook/<版本>/candidates/m<修订>/<公司>/<叶子>/`，和对应正式叶子同形（UAES 只有 `checker.py`，工厂式另有 `resources.py`），条文同样取规则主线。用 `corpus_contracts.candidate_run` 试跑，见 [docs/rules.md](../../docs/rules.md) 第 7 步。
 - 工厂式候选的判定代码写进共享库时放在单独的模块里，不改正式叶子正在用的类和方法；候选的 `resources.py` 指向它。
-- 转正：把候选叶子换进已安装目录，随下一次部署生效；工厂式候选模块并回该文件类型唯一的模块和类，候选模块随之删除。条文不随转正切换，它始终是规则主线。
+- 转正：把验证过的候选替换进对应客户正式目录；工厂式候选实现并回正式模块并删除临时入口。仓库变更不是上线回执，部署以[仓库标准和读回](../../docs/rules.md#部署标准)为准。
 
 ## 测试
 
