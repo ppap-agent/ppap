@@ -41,13 +41,13 @@
 
 ```sh
 cp plugin.config.example.json plugin.config.json   # 填入这一份插件的 ID、Secret 和两个 resourceId；该文件不入库
-npx -p @lark-project/cli@2.8.6 lpm start          # 本地调试，需要信任 CLI 生成的本地根证书，并允许浏览器访问本地网络
-npx -p @lark-project/cli@2.8.6 lpm login --site-domain https://project.feishu.cn   # 首次发布前登录一次（浏览器授权），凭据存在 ~/.lpm
-npx -p @lark-project/cli@2.8.6 lpm release --source-type remote   # 构建并上传产物，输出产物版本
-npx -p @lark-project/cli@2.8.6 lpm publish --artifact-version <产物版本> --release-notes "<中文说明>"   # 创建并上架新版本
+npx -p @lark-project/cli@2.9.0 lpm start          # 本地调试，需要信任 CLI 生成的本地根证书，并允许浏览器访问本地网络
+npx -p @lark-project/cli@2.9.0 lpm login --site-domain https://project.feishu.cn   # 首次发布前登录一次（浏览器授权），凭据存在 ~/.lpm
+npx -p @lark-project/cli@2.9.0 lpm release --source-type remote   # 构建并上传产物，输出产物版本
+npx -p @lark-project/cli@2.9.0 lpm publish --artifact-version <产物版本> --release-notes "<中文说明>"   # 创建并上架新版本
 ```
 
-`lpm publish` 不传 `--project-key` 时沿用上一版的使用范围（指定空间）和插件商店设置（不上架），版本号自动加一。配置里的 `app_type` 须为 `normal`。在开发者后台手工建版本时，发布为“企业插件”，插件商店“不发布”，已安装版本选“自动更新”；建好后在版本详情核对**产物版本**，选错会把插件退回旧构建。新版本通常几分钟后生效，可看页签 iframe 地址里 `/pkg/<插件 ID>/<编号>/` 的编号确认。
+CLI 用 `-y` 跑固定版本；较旧版本会自动升级并要求重跑。`lpm publish` 不传 `--project-key` 时沿用上一版的使用范围（指定空间）和插件商店设置（不上架），版本号自动加一；它只支持手动升级，发布后由空间管理员在插件管理里点“更新插件”。配置里的 `app_type` 须为 `normal`。在开发者后台手工建版本时，发布为“企业插件”，插件商店“不发布”，已安装版本选“自动更新”；建好后在版本详情核对**产物版本**，选错会把插件退回旧构建。新版本通常几分钟后生效，可看页签 iframe 地址里 `/pkg/<插件 ID>/<编号>/` 的编号确认。
 
 PPAP 后端地址在 `src/features/ppap_tab/config.ts`。
 
@@ -81,3 +81,5 @@ Secret 只注入 API。页签宿主域 `https://projectplg.feishupkg.com`（`PPA
 ### 候选：插件市场
 
 还有一条路是只保留一份插件，按“市场插件”上架、插件商店设为不可见，各家客户用分享链接安装：后端不用加凭证，每家只补映射和放行名单。前提是插件放在我们能当管理员的企业里，上架要经过本企业管理员和飞书项目平台审核（文档称 3 个工作日内），并签服务商协议。尚未实际走过。
+
+现有实现基本可以直接用：这一份插件就是默认插件，连接按插件 ID、飞书项目租户和用户区分，各家的放行仍由 `PPAP_MEEGO_TENANT_MAP` 和放行名单决定，停用某家客户就删掉它的映射。落地前要在客户企业里实测两件事：插件凭证在别的企业调用接口是否需要额外传租户（官方文档对按邮箱查用户要求传 `tenant_key`，我们按 user_key 查），以及 AI 节点应用是否也要按市场插件发布。另外所有客户共用一条版本线，不能按客户分别发版。

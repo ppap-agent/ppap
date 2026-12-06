@@ -10,4 +10,4 @@ cp "$plugin/plugin.config.json" "$plugin/.plugin.config.json.keep"
 trap 'mv "$plugin/.plugin.config.json.keep" "$plugin/plugin.config.json"' EXIT
 cp "$here/plugin.config.json" "$plugin/plugin.config.json"
 cd "$plugin"
-npx -p @lark-project/cli@2.8.6 lpm release --source-type remote
+npx -p @lark-project/cli@2.9.0 lpm release --source-type remote
