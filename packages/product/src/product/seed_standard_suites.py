@@ -134,13 +134,51 @@ def publish_repository_defaults(releases: Any, seeded: list[dict[str, str]]) -> 
     return published
 
 
+def readback_repository_release(store: Any) -> list[dict]:
+    """Use the same artifact lookup as admission to read back the installed release."""
+    import os
+
+    from audit.checker_core import checker_digest, rule_digest
+    from audit.presets import preset_rule
+
+    from product.store.suites import repository_leaves, resolve_repository_leaf
+
+    rows = []
+    with store._conn() as conn:
+        for key, leaf in repository_leaves().items():
+            suite = resolve_repository_leaf(conn, store, leaf)
+            rules = json.loads(suite.files["rules.json"])
+            appendix = json.loads(suite.files.get("appendix.json", b"[]"))
+            rows.append(
+                {
+                    "suite_key": key,
+                    "source_path": leaf.source_path,
+                    "rule_source": preset_rule(leaf.customer, leaf.source_entry).source_path,
+                    "revision_id": suite.revision.id,
+                    "artifact_digest": suite.revision.resolved_digest,
+                    "rule_digest": rule_digest(rules, appendix),
+                    "checker_digest": checker_digest({name: suite.files[name] for name in leaf.program_files}),
+                    "binding": rules["checker_binding"],
+                    "build_sha": os.environ.get("PPAP_BUILD_SHA"),
+                }
+            )
+    return rows
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Write official revisions using configured migrator and object storage credentials.")
     parser.add_argument("--publish-defaults", action="store_true", help="With --apply: make each leaf the official default where no official head exists or the head is still a repository default.")
+    parser.add_argument("--verify-release", action="store_true", help="Read back new audits’ exact rule, checker and binding. Alone, uses the API role and never writes.")
     args = parser.parse_args()
     if args.publish_defaults and not args.apply:
         parser.error("--publish-defaults requires --apply")
+    if args.verify_release and not args.apply:
+        from product.settings import Settings
+        from product.store.suites import SuiteStore
+
+        print(json.dumps({"effective": readback_repository_release(SuiteStore(Settings(), role="api"))}, ensure_ascii=False))
+        return
     if not args.apply:
         print(
             json.dumps(
@@ -159,12 +197,16 @@ def main() -> None:
     store = SuiteStore(Settings(), role="migrator")
     seeded = seed_standard_suites(store)
     if not args.publish_defaults:
-        print(json.dumps(seeded, ensure_ascii=False))
+        result = {"seeded": seeded, "effective": readback_repository_release(store)} if args.verify_release else seeded
+        print(json.dumps(result, ensure_ascii=False))
         return
     from product.store.suite_releases import SuiteReleaseStore
 
     releases = SuiteReleaseStore(store.settings, store.objects, role="migrator")
-    print(json.dumps({"seeded": seeded, "published": publish_repository_defaults(releases, seeded)}, ensure_ascii=False))
+    result = {"seeded": seeded, "published": publish_repository_defaults(releases, seeded)}
+    if args.verify_release:
+        result["effective"] = readback_repository_release(store)
+    print(json.dumps(result, ensure_ascii=False))
 
 
 if __name__ == "__main__":

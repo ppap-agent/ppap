@@ -1,4 +1,4 @@
-"""New customer rule publication, admission and revisions use the real PG authority."""
+"""Enterprise authoring updates are isolated from deployed audit rules."""
 
 import json
 import uuid
@@ -82,7 +82,7 @@ def counts(custom):
         return (rules, *(conn.execute(f"SELECT count(*) FROM product.{table}").fetchone()[0] for table in ("suite_revisions", "tenant_suite_heads", "suite_publications")))
 
 
-def test_api_new_type_publishes_baseless_suite_that_cannot_be_audited_until_generated(custom):
+def test_api_new_type_publishes_baseless_suite_without_admitting_it(custom):
     store, alice, bob, _, source, suites, releases = custom
     app = FastAPI()
     register_rule_routes(app, store, lambda request: alice)
@@ -103,7 +103,7 @@ def test_api_new_type_publishes_baseless_suite_that_cannot_be_audited_until_gene
     assert active["force_unverified"] is False
     assert active["validation"]["total_samples"] == 0
     assert counts(custom) == (1, 1, 1, 1)
-    # The starter is never run: the rule is offered for audit only after its program is generated.
+    # Authored rules are not candidates for a repository-release audit.
     with pytest.raises(ValueError, match="rule_candidate_expired"):
         accept(custom, rule)
     with store._conn() as conn:
@@ -121,12 +121,13 @@ def generated(custom, rule):
     return program.id
 
 
-def test_successor_is_same_suite_and_old_admission_and_retries_never_drift(custom):
+def test_authoring_successor_and_retries_never_change_audit_selection(custom):
     _, alice, _, _, _, suites, releases = custom
     request = str(uuid.uuid4())
     first = publish(custom, request=request)
     program = generated(custom, first)
-    accepted, original = accept(custom, first)
+    with pytest.raises(ValueError, match="rule_candidate_expired"):
+        accept(custom, first)
     second = publish(custom, body=rule_body("批号与原始记录一致"), predecessor=first["id"])
     assert first["body"]["suite_key"] == second["body"]["suite_key"]
     changed = suites.resolve_suite(second["body"]["suite_revision_id"], alice.tenant_id)
@@ -138,21 +139,13 @@ def test_successor_is_same_suite_and_old_admission_and_retries_never_drift(custo
     assert active["current_revision_id"] == program
     assert active["rule_update"]["clauses"][0]["kind"] == "changed"
     assert active["rule_update"]["target_revision_id"] == changed.revision.id
-    assert suites.read_snapshot(accepted["id"], alice.tenant_id).to_dict() == original.to_dict()
-    # New rule publication alone does not change adoption.
-    _, unchanged = accept(custom, second)
-    assert unchanged.targets[0].rules["rules"][0]["rule_to_check"] == "必须填写批号"
-    with custom[0]._conn() as conn:
-        execution = conn.execute("SELECT rule_execution FROM product.round_inputs WHERE round_id=%s", (unchanged.round_id,)).fetchone()[0]
-        assert execution["rule_version_mismatch"] is True
     releases.publish(alice, changed.revision.suite_key, changed.revision.id, 2, str(uuid.uuid4()), True)
-    _, current = accept(custom, second)
-    assert current.targets[0].rules["rules"][0]["rule_to_check"] == "批号与原始记录一致"
     assert releases.active(alice, changed.revision.suite_key)["rule_update"] is None
+    with pytest.raises(ValueError, match="rule_candidate_expired"):
+        accept(custom, second)
     releases.publish(alice, changed.revision.suite_key, program, 3, str(uuid.uuid4()), True)
-    _, rolled_back = accept(custom, second)
-    assert rolled_back.targets[0].suite_revision_id == program
-    assert suites.read_snapshot(accepted["id"], alice.tenant_id).to_dict() == original.to_dict()
+    assert releases.active(alice, changed.revision.suite_key)["current_revision_id"] == program
+    assert custom[0].list_rounds(alice) == []
 
 
 def test_new_rule_and_suite_are_atomic_authorized_and_idempotency_checked(custom):
@@ -222,6 +215,5 @@ def test_empty_binding_alone_does_not_authorize_code_or_implicit_adoption(custom
     assert rule_candidate["files"]["checker.py"] == executable["files"]["checker.py"]
     assert json.loads(rule_candidate["files"]["rules.json"])["checker_binding"] == {"R1": "checker:check"}
     assert releases.active(alice, first["body"]["suite_key"])["current_revision_id"] == executable["id"]
-    _, snapshot = accept(custom, updated)
-    assert snapshot.targets[0].binding.entrypoints == {"R1": "checker:check"}
-    assert snapshot.targets[0].verification == "unverified"
+    with pytest.raises(ValueError, match="rule_candidate_expired"):
+        accept(custom, updated)

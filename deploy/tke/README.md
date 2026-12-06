@@ -63,20 +63,20 @@ is needed. Only preview caches are ephemeral; originals remain in PPAP storage.
 
 ## 发布 SOP
 
-[部署标准](../../docs/rules.md#部署标准)：从 GitHub `main` 的同一提交完整发布各客户最新条文及其正式检查程序。上线验收须按客户核对新受理实际读取的规则版本、条文摘要、程序摘要和绑定，与该提交逐项相符；仅运行 Job 成功或镜像启动不算发布完成。下文 Suite／企业固定绑定说明描述尚未收敛的现有运行路径，不是允许线上另外选版的产品规则。
+[部署标准](../../docs/rules.md#部署标准)：从 GitHub `main` 的同一提交完整发布各客户最新条文及其正式检查程序。上线验收须按客户核对新受理实际读取的规则版本、条文摘要、程序摘要和绑定，与该提交逐项相符；仅运行 Job 成功或镜像启动不算发布完成。
 
 - **推送前**：在本机跑受影响范围的 CI 等效测试，通过再推：`python3 -m scripts.ci_shards integration`（需要 Docker），`distributions --shard <n>`，以及相关单元测试。本地 API 测试用的开发数据库要先起来。
 - **构建**：`deploy/tke/build-current.py <完整 SHA>` 在云效流水线构建，本机只是发起和等待（细节见下文「构建镜像」）。并发由云效自己排队；中断后用 `--run-id` 续读原运行，不盲目重发。构建期间不改 `deploy/tke/current.yaml`。改 `pyproject.toml` 或 `uv.lock` 会让依赖基础层失效、要求先重建基础层，非依赖改动不要碰这两个文件。
-- **部署**（ppap-test，整套一起）：涉及不兼容的检查运行库时，先满足[发布门禁](#检查运行库不兼容的发布门禁)。有新迁移时先更新 ConfigMap `ppap-current-migrations` 并重跑 Job `ppap-current-init-db`，读回 `product.schema_migrations`；再按下文「更新镜像或应用清单」应用 ConfigMap 和 Deployment，等滚动更新完成，再运行 Job `ppap-current-seed-suites` 把本次的检查程序叶子写入 Suite（见下文）；提交 `current.yaml` 的镜像版本。个人标识和密钥只放根目录 `.env` ，密钥由 Secret `ppap-current` 注入，容器只按 key 引用，不进 git。
+- **部署**（ppap-test，整套一起）：执行环境摘要改变时，先满足[发布门禁](#执行环境切换的发布门禁)。有新迁移时先更新 ConfigMap `ppap-current-migrations` 并重跑 Job `ppap-current-init-db`，读回 `product.schema_migrations`；再按下文「更新镜像或应用清单」先写入并核对本次规则与检查程序，再切换 Deployment；提交 `current.yaml` 的镜像版本。个人标识和密钥只放根目录 `.env` ，密钥由 Secret `ppap-current` 注入，容器只按 key 引用，不进 git。
 - **线上验证**：用真实客户端走真实路径，读回页面上看得到的结果；授权页和签字类提议的网页在内置浏览器里点。会改动真实客户数据、且无法撤回的步骤（如关闭真实问卷、往里加卡片），改在单独的测试版本上验证，并告诉产品负责人留下了哪些测试数据。扣点数的操作先说明点数；能用预检、报价、结果读取验证的，不发起新审核。
 
-### 检查运行库不兼容的发布门禁
+### 执行环境切换的发布门禁
 
-如果新镜像删除或更改了旧 Suite 程序依赖的入口或运行库（例如 UAES 从 `checker:create_audit` 切换到逐条款入口），`seed-suites` 不会替换已冻结程序、所有正式发布指针或企业固定绑定，不能按常规顺序直接滚动。变更线上配置或应用新镜像前，先按 [规则切换约定](../../docs/rules.md) 执行：
+Worker 会核对轮次冻结的执行环境摘要；应用提交、检查运行库或执行配置变了，即使条文未变，旧轮次也不会自动改用新环境。不能以新发布件可用为由直接切换。变更前按以下步骤执行：
 
 1. 暂停受影响的受理；检查已受理、排队、执行中和可重试的轮次。用原环境完成它们，或验证它们仍会路由到能运行其冻结程序的环境。不能只看正在执行的任务数。
-2. 核对正式默认及企业固定绑定。在候选执行镜像里验证将继续接单的实际冻结版本；不兼容的绑定须保留能运行它的原环境，或经授权在停收期间切换到已验证的新版本。只清空在途任务不足以放行。
-3. 任一轮次或绑定的兼容性或路由无法确认，就不应用新镜像。恢复受理前读回有效的绑定，验证新旧版本分别使用预期的执行环境。不要改写历史冻结记录。
+2. 发布件读回要与目标 `main` 的检查程序和规则一致。旧企业绑定不是新任务的受理依据；只检查已受理轮次需要的历史执行环境。
+3. 历史执行环境或新发布件读回不一致，就不恢复受理。不要改写历史冻结记录。
 
 ### 部署命令
 
@@ -139,8 +139,19 @@ kubectl -n ppap-test rollout restart deploy/ppap-current-api
 
 Secret 不存在时，先用同一个已确认文件创建；其他 Secret 按表中归属分别更新。新配置 key 还必须出现在所属容器的明确 `secretKeyRef`／`configMapKeyRef` 中；只写入 Secret 而没有容器引用，同样属于未完成配置。
 
-将本次镜像 digest、`PPAP_BUILD_SHA` 和非敏感配置写入 `current.yaml`，然后直接应用现有应用的 ConfigMap 与 Deployment：
+将本次镜像 digest、`PPAP_BUILD_SHA` 和非敏感配置写入 `current.yaml`。先应用 ConfigMap，再用同一应用镜像写入并读回发布件。Job 不可修改，每次部署先删再建：
 
+```sh
+kubectl kustomize deploy/tke | yq 'select(.kind == "ConfigMap" and .metadata.name == "ppap-current")' | kubectl -n ppap-test apply -f -
+kubectl -n ppap-test delete job ppap-current-seed-suites --ignore-not-found
+kubectl kustomize deploy/tke | yq 'select(.kind == "Job" and .metadata.name == "ppap-current-seed-suites")' | kubectl -n ppap-test apply -f -
+kubectl -n ppap-test wait --for=condition=complete job/ppap-current-seed-suites --timeout=300s
+kubectl -n ppap-test logs job/ppap-current-seed-suites | jq '.effective'
+```
+
+Job 使用 `product.seed_standard_suites --apply --verify-release`。核对完整的 `effective` 结果与目标提交：每个叶子的规则来源、规则摘要、程序摘要和条款绑定都应一致。切换后的各版 API 只按自己的镜像读取，缺本镜像的发布件时不会退回旧指针。
+
+验收通过后再应用应用 Deployment：
 ```sh
 kubectl kustomize deploy/tke \
   | yq 'select((.kind == "ConfigMap" and .metadata.name == "ppap-current") or (.kind == "Deployment" and (.metadata.name == "ppap-current-api" or .metadata.name == "ppap-current-worker" or .metadata.name == "ppap-current-web")))' \
@@ -159,16 +170,7 @@ kubectl -n ppap-test rollout status deployment/ppap-current-web --timeout=180s
 
 API／Web readiness 和 Deep 本地通信探针由 Kubernetes 持续执行，不在发布命令中重复实现。Worker 当前没有独立 readinessProbe；Pod Ready 不等于已验证队列消费。仅在本次修改涉及消费链路或出现异常时检查 Worker 心跳。普通发布不调用真实模型或通知接口。
 
-滚动完成后写入本次的检查程序。新轮次执行的是数据库里的 Suite，不是镜像里的文件：Job `ppap-current-seed-suites` 用本次 app 镜像运行 `product.seed_standard_suites --apply --publish-defaults`，把各目录叶子（`checker.py`、`resources.py`，以及由规则主线编译出的 `rules.json`）存为不可变修订，并在官方指针仍是仓库默认时指向它；经语料证明发布的官方版本、企业固定的版本不被替换，已冻结轮次的程序快照也不会改写。旧快照能否执行取决于运行库兼容性，须先满足上方发布门禁。内容没变的叶子不产生新修订。Job 不可修改，每次部署先删再建：
-
-```sh
-kubectl -n ppap-test delete job ppap-current-seed-suites --ignore-not-found
-kubectl kustomize deploy/tke | yq 'select(.kind == "Job" and .metadata.name == "ppap-current-seed-suites")' | kubectl -n ppap-test apply -f -
-kubectl -n ppap-test wait --for=condition=complete job/ppap-current-seed-suites --timeout=300s
-kubectl -n ppap-test logs job/ppap-current-seed-suites | tail -c 2000
-```
-
-Job 完成只证明已执行写入。报告发布完成前，按[部署标准](../../docs/rules.md#部署标准)用现有只读入口核对新受理实际使用的规则、程序和绑定。只看官方默认、镜像或 Job 日志不能证明实际选版；缺任何必要读回时，报告「镜像已就绪，审核内容未验证」及缺项。不得为取回执代替用户发起收费审核。
+滚动完成后，在每个正在受理的 API Pod 运行 `python -m product.seed_standard_suites --verify-release`，对照本次构建提交及种子任务的读回结果。未核对规则、程序和逐条绑定时报告「镜像已就绪，审核内容未验证」。不为取回执发起收费审核。
 
 此 apply 命令只更新应用的 ConfigMap 与 Deployment；Secret 已按前述步骤单独同步。不运行初始化 Job、数据库迁移，也不修改旧版入口、Office 或存储卷。变更 Worker 协议或数据库结构时，按该变更的兼容要求安排更新顺序。
 

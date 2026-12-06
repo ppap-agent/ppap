@@ -1,9 +1,9 @@
-"""Real acceptance transactions freeze adopted Suites, evidence and fencing."""
+"""Real acceptance transactions freeze deployed checkers, evidence and fencing."""
 
 import hashlib
 import json
 import uuid
-from copy import deepcopy
+from dataclasses import replace
 from io import BytesIO
 
 import pytest
@@ -11,26 +11,13 @@ from audit.checker_core import checker_digest
 from audit.checker_validation import CaseEvaluation, ClauseEvaluation, SuiteValidationReport
 from audit.standard_suites import library_revision
 from openpyxl import Workbook
+from product.seed_standard_suites import install_official_sources
 from product.settings import Settings
 from product.store.model_credentials import platform_selection
 from product.store.suite_releases import SuiteReleaseStore
-from product.store.suites import SuiteStore
-from psycopg.types.json import Jsonb
+from product.store.suites import SuiteStore, repository_leaves
 
-KEY = "test:control-plan"
-RULES = {
-    "kind": "engine",
-    "rule_profile": "v3",
-    "suite_key": KEY,
-    "type": "控制计划",
-    # A task's rule group is a registered customer the rule applies to.
-    "customers": ["理想"],
-    "models": [],
-    "parts": [],
-    "rules": [{"id": "R1", "category": "工序", "rule_to_check": "工序编号必须一致", "type_of_rule": "table", "priority": "P0"}],
-    "checker_binding": {"R1": "checker:check"},
-}
-FILES = {"rules.json": json.dumps(RULES, ensure_ascii=False).encode(), "checker.py": b"def check(context): return []\n", "appendix.json": b"[]"}
+KEY = "理想:L08"
 
 
 def workbook(text):
@@ -50,13 +37,16 @@ class Admission:
         self.bob = store.upsert_feishu_identity("checker-admission", "bob", "Bob")
         self.suites = SuiteStore(store.settings, store.objects, role="migrator")
         self.releases = SuiteReleaseStore(store.settings, store.objects, role="api")
-        self.official = self.suites.create_revision(tenant_id=None, suite_key=KEY, files=FILES, created_by=None)
-        self.rule_id = str(uuid.uuid4())
-        with store._conn() as conn:
-            conn.execute("INSERT INTO product.rule_versions(id,tenant_id,title,body) VALUES(%s,%s,'Control plan',%s)", (self.rule_id, self.alice.tenant_id, Jsonb(RULES)))
+        self.release_leaf = repository_leaves()[KEY]
+        self.official = self.seed(self.release_leaf)
+        self.rule_id = next(rule["id"] for rule in store.audit_rule_choices(self.alice.tenant_id) if rule["customers"] == ["理想"] and rule["type"] == self.release_leaf.document_type)
         self.target = self.upload("cp.xlsx", workbook("frozen target"))
         self.reference = self.upload("特殊特性清单.xlsx", workbook("frozen reference"))
         self.files = {self.target.id: self.rule_id, self.reference.id: None}
+
+    def seed(self, leaf):
+        (row,) = install_official_sources(self.suites, [leaf])
+        return self.suites.get_revision(row["revision_id"], self.alice.tenant_id)
 
     def upload(self, filename, body):
         version = self.store.create_staging(self.alice, filename, "application/octet-stream", len(body))
@@ -78,7 +68,9 @@ class Admission:
                     input_digest=hashlib.sha256(str(i).encode()).hexdigest(),
                     split="holdout" if i % 4 == 0 else "training",
                     coverage=True,
-                    clauses=(ClauseEvaluation(clause_id="R1", expected="NG", actual="NG", evidence_locatable=True, checks_performed=1),),
+                    clauses=tuple(
+                        ClauseEvaluation(clause_id=row["id"], expected="NG", actual="NG", evidence_locatable=True, checks_performed=1) for row in json.loads(resolved.files["rules.json"])["rules"]
+                    ),
                 )
                 for i in range(1, 5)
             ),
@@ -123,12 +115,12 @@ def admission(auth_store_factory, audit_round):
     return Admission(auth_store_factory(Settings(feishu_app_id="checker-admission-tests", usage_charge_enabled=False, git_sha="a" * 40)), audit_round)
 
 
-def test_publication_and_rollback_only_change_new_round_snapshots(admission):
+def test_enterprise_publication_and_rollback_leave_round_selection_unchanged(admission):
     a = admission
     a.verify()
     first = a.accept()
     original = a.snapshot(first["id"])
-    candidate_rules = deepcopy(RULES)
+    candidate_rules = json.loads(a.release_leaf.files["rules.json"])
     candidate_rules["rules"][0]["rule_to_check"] = "企业已确认的新条款"
     candidate = a.releases.suites.create_revision(
         tenant_id=a.alice.tenant_id, suite_key=KEY, files={"rules.json": json.dumps(candidate_rules, ensure_ascii=False).encode()}, created_by=a.alice.user_id, base_revision_id=a.official.id
@@ -139,9 +131,9 @@ def test_publication_and_rollback_only_change_new_round_snapshots(admission):
     a.releases.publish(a.bob, KEY, a.official.id, 1, str(uuid.uuid4()))
     third = a.accept()
     restored = a.snapshot(third["id"])
-    assert [snapshot.targets[0].suite_revision_id for snapshot in (original, changed, restored)] == [a.official.id, candidate.id, a.official.id]
-    assert [snapshot.targets[0].verification for snapshot in (original, changed, restored)] == ["verified", "unverified", "verified"]
-    assert changed.targets[0].rules["rules"][0]["rule_to_check"] == "企业已确认的新条款"
+    assert [snapshot.targets[0].suite_revision_id for snapshot in (original, changed, restored)] == [a.official.id] * 3
+    assert [snapshot.targets[0].verification for snapshot in (original, changed, restored)] == ["unverified"] * 3
+    assert changed.targets[0].rules == original.targets[0].rules
     assert a.snapshot(first["id"]).to_dict() == original.to_dict()
     assert a.snapshot(second["id"]).to_dict() == changed.to_dict()
     assert original.model_identity == platform_selection().identity
@@ -150,7 +142,7 @@ def test_publication_and_rollback_only_change_new_round_snapshots(admission):
         (a.target.id, "target", a.target.sha256),
         (a.reference.id, "reference", a.reference.sha256),
     }
-    assert a.releases.detail(a.alice, candidate.id)["rounds"][0]["id"] == second["id"]
+    assert a.releases.detail(a.alice, candidate.id)["rounds"] == []
     # Replaying a prior confirmation does not select today's adopted Suite.
     with a.store._conn() as conn:
         request_id = str(conn.execute("SELECT idempotency_key FROM product.audit_rounds WHERE id=%s", (first["id"],)).fetchone()[0])
@@ -162,26 +154,27 @@ def test_publication_and_rollback_only_change_new_round_snapshots(admission):
     assert payload["executor_revision"] == original.runtime_revision
 
 
-def test_missing_official_proof_is_atomic_and_only_explicit_force_can_run(admission):
+def test_missing_release_is_atomic_and_enterprise_adoption_cannot_unlock_it(admission, monkeypatch):
     a = admission
+    shipped = repository_leaves()
+    rebuilt = replace(a.release_leaf, files={**a.release_leaf.files, "checker.py": a.release_leaf.files["checker.py"] + b"\n# new build\n"})
+    monkeypatch.setattr("product.store.suites.repository_leaves", lambda: {**shipped, KEY: rebuilt})
     draft = a.recognized()
     before = a.counts()
-    # Without an adopted program the matched rule cannot run: the task offers nothing to confirm.
     task = a.store.get_audit_task(a.alice, draft)
     assert task["confirmation_basis_digest"] is None
     assert {gap for row in task["files"] for gap in row["match"]["gaps"]} == {"checker_suite_unavailable"}
     with pytest.raises(ValueError, match="invalid_task_confirmation"):
         a.confirm(draft)
+    a.releases.publish(a.bob, KEY, a.official.id, 0, str(uuid.uuid4()), force_unverified=True)
+    with pytest.raises(ValueError, match="invalid_task_confirmation"):
+        a.confirm(draft)
     assert a.counts() == before
     assert a.store.get_draft(draft)["status"] == "open"
-    with pytest.raises(ValueError, match="suite_confirmation_required"):
-        a.releases.publish(a.bob, KEY, a.official.id, 0, str(uuid.uuid4()))
-    a.releases.publish(a.bob, KEY, a.official.id, 0, str(uuid.uuid4()), force_unverified=True)
+    current = a.seed(rebuilt)
     accepted = a.store.get_round(a.confirm(draft)["round_id"])
-    assert a.snapshot(accepted["id"]).targets[0].verification == "unverified"
-    with a.store._conn() as conn:
-        execution = conn.execute("SELECT rule_execution FROM product.round_inputs WHERE round_id=%s AND role='target'", (accepted["id"],)).fetchone()[0]
-    assert execution["verification"] == "unverified"
+    frozen = a.snapshot(accepted["id"]).targets[0]
+    assert frozen.suite_revision_id == current.id and frozen.verification == "unverified"
 
 
 @pytest.mark.parametrize("fault", ["object_bytes", "file_not_ready"])
@@ -202,18 +195,24 @@ def test_admission_integrity_failures_never_queue_a_round(admission, fault):
     assert a.store.get_draft(draft)["status"] == "open"
 
 
-def test_standard_round_freezes_the_explicitly_adopted_appendix(admission):
+def test_standard_round_freezes_only_the_appendix_in_the_deployed_release(admission, monkeypatch):
     a = admission
     a.verify()
     appendix = [{"id": "confirmed", "kind": "interpretation", "content": "确认后的编号解释", "scope": {"document_ids": [a.target.id], "rule_ids": ["R1"]}, "confirmation_source": "synthetic"}]
-    # Adopting appendix bytes creates a distinct unverified Suite; the round
-    # freezes those exact bytes, never the old verified proof.
+    # An enterprise patch alone cannot add an appendix to an audit.
     candidate = a.releases.suites.create_revision(
         tenant_id=a.alice.tenant_id, suite_key=KEY, files={"appendix.json": json.dumps(appendix, ensure_ascii=False).encode()}, created_by=a.alice.user_id, base_revision_id=a.official.id
     )
     a.releases.publish(a.bob, KEY, candidate.id, 0, str(uuid.uuid4()), force_unverified=True)
+    original = a.snapshot(a.accept()["id"])
+    assert not original.targets[0].appendix
+    assert original.targets[0].suite_revision_id != candidate.id
+    shipped = repository_leaves()
+    new_leaf = replace(a.release_leaf, files={**a.release_leaf.files, "appendix.json": json.dumps(appendix, ensure_ascii=False).encode()})
+    installed = a.seed(new_leaf)
+    monkeypatch.setattr("product.store.suites.repository_leaves", lambda: {**shipped, KEY: new_leaf})
     frozen = a.snapshot(a.accept()["id"])
-    assert frozen.targets[0].suite_revision_id == candidate.id
+    assert frozen.targets[0].suite_revision_id == installed.id
     assert frozen.targets[0].verification == "unverified"
     assert frozen.to_dict()["targets"][0]["appendix"] == appendix
 
@@ -270,7 +269,7 @@ def test_waiting_audit_cannot_use_old_transaction_time_to_revive_lease(admission
         assert future.result(timeout=3) is False
 
 
-def test_first_standard_adoption_uses_tenant_heads_and_freezes_related_checks(auth_store_factory, audit_round):
+def test_catalog_adoption_and_related_release_freezing_are_independent(auth_store_factory, audit_round):
     from api import create_app
     from audit.standard_suites import predefined_directory_suites
     from fastapi.testclient import TestClient
@@ -282,7 +281,7 @@ def test_first_standard_adoption_uses_tenant_heads_and_freezes_related_checks(au
     suites = SuiteStore(store.settings, store.objects, role="migrator")
     ordered = ("UAES:U12", "UAES:U16", "UAES:U07", "UAES:U08")
     baselines = {suite.suite_key: suite for suite in predefined_directory_suites() if suite.suite_key in ordered}
-    revisions = {key: suites.create_revision(tenant_id=None, suite_key=key, files=dict(baselines[key].files), created_by=None, related_suite_keys=baselines[key].related_suite_keys) for key in ordered}
+    revisions = {row["suite_key"]: suites.get_revision(row["revision_id"], principal.tenant_id) for row in install_official_sources(suites, baselines.values())}
     api = build_product_store(store.settings, objects=store.objects, role="api")
     with TestClient(create_app(store.settings, auth_store=api)) as client:
         client.cookies.set(SESSION_COOKIE, store.create_session(principal))
@@ -306,11 +305,7 @@ def test_first_standard_adoption_uses_tenant_heads_and_freezes_related_checks(au
         with store._conn() as conn:
             assert conn.execute("SELECT count(*) FROM product.official_suite_heads").fetchone()[0] == 0
             assert conn.execute("SELECT count(*) FROM product.audit_rounds").fetchone()[0] == 0
-            rule_id = str(uuid.uuid4())
-            conn.execute(
-                "INSERT INTO product.rule_versions(id,tenant_id,title,body) VALUES(%s,%s,'UAES 控制计划',%s)",
-                (rule_id, principal.tenant_id, Jsonb({**json.loads(baselines["UAES:U08"].files["rules.json"]), "suite_key": "UAES:U08"})),
-            )
+        rule_id = next(rule["id"] for rule in api.audit_rule_choices(principal.tenant_id) if rule["customers"] == ["UAES"] and rule["type"] == "控制计划")
         raw = workbook("frozen original for admission")
         staged = store.create_staging(principal, "control-plan.xlsx", "application/octet-stream", len(raw))
         original = store.finalize_version(store.put_blob(staged, raw))

@@ -7,7 +7,6 @@ from unittest.mock import patch
 
 from api import create_app
 from fastapi.testclient import TestClient
-from product.fixtures import RULE_A
 from product.identity import SESSION_COOKIE
 from product.model_calls import read_round, write_attempt_summary
 from product.settings import Settings
@@ -20,7 +19,7 @@ def test_an_attempt_keeps_its_record_counts_through_completion(auth_store_factor
         settings = Settings(usage_charge_enabled=False)
         store = auth_store_factory(settings)
         store.seed_isolated_dev()
-        core_system.adopt_presence(store)
+        released_rule = core_system.release_presence(store)
         core_system.install(store)
         client = TestClient(create_app(settings, lambda _s: {"state": "ok"}, lambda _s: {"state": "ok"}, store))
         assert client.post("/isolated-dev/sessions", json={"subject": "alice"}).status_code == 200
@@ -29,7 +28,7 @@ def test_an_attempt_keeps_its_record_counts_through_completion(auth_store_factor
         assert client.put(f"/files/{created['file_id']}/versions/{created['id']}/blob", content=body).status_code == 200
         assert client.post(f"/files/{created['file_id']}/versions/{created['id']}/finalize").status_code == 200
         principal = store.load_session(client.cookies.get(SESSION_COOKIE)).principal
-        round_id = audit_round(store, principal, {created["id"]: RULE_A})["id"]
+        round_id = audit_round(store, principal, {created["id"]: released_rule})["id"]
         while (claimed := store.claim_job("test-worker")).kind != "audit":
             process_claimed(store, claimed, "test-worker")
 

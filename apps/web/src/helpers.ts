@@ -11,6 +11,7 @@ const analysisNotices: Record<string, string | null> = {
   checker_suite_unavailable: null,
   metadata_extraction_failed: '业务信息识别失败，请人工核对。',
   document_classification_failed: '无法确定文件类型，请核对原件后重新识别。',
+  rule_candidate_expired: '规则在本次识别后已更新，请按当前发布重新识别。',
   rule_matching_failed: '自动匹配失败，请返回检查文件后重新识别。',
   no_available_rules: '暂无可用规则，请查看模板或通过模板文档联系我们。',
   matching_document_type_required: '尚未确定文件类型。请返回核对原件，重新识别；不会仅凭现有规则推断文件类型。',

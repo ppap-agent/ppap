@@ -20,9 +20,8 @@ def reaudit_routes(page, *, accept=False):
             "validation": {"state": "valid", "reasons": []},
             "validation_id": "validation-" + letter,
             "match": None,
-            "preferred_rule_version_id": "rule-" + letter,
-            # The original audit's rule version first; rule A has a newer version since.
-            "rule_options": [{"id": "rule-" + letter, "title": f"原规则 {letter} · 原审核版本"}] + ([{"id": "rule-A-new", "title": "原规则 A · 较新版本"}] if letter == "A" else []),
+            # Historical rule metadata anchors replacement, never a new-audit choice.
+            "rule_options": [{"id": "rule-" + letter, "title": f"原规则 {letter} · 原审核版本"}],
         }
         for letter, name in [("A", "原文件A.xlsx"), ("B", "原文件B.xlsx")]
     ]
@@ -219,30 +218,26 @@ def test_changing_and_clearing_a_replacement_restores_the_previously_selected_or
     assert all(not file.get("replacement_of_file_version_id") for file in files)
 
 
-def test_a_newer_rule_version_is_used_by_default_and_inherited_by_a_replacement(reaudit_page):
+def test_replacement_does_not_inherit_the_original_rule_version(reaudit_page):
     page, commands = reaudit_page
-    # Rule versions are chosen once for the whole re-audit, never per file on the upload page.
+    # The earlier rule is provenance, not input to the new run.
     expect(page.get_by_role("combobox", name="原文件A.xlsx 的识别方式", exact=True)).to_have_count(0)
     choose_replacement(page, "替换：原文件A.xlsx")
     files = recognition_command(page, commands)
-    assert files[1]["preferred_rule_version_id"] == "rule-B"
+    assert "preferred_rule_version_id" not in files[1]
     assert files[2]["replacement_of_file_version_id"] == "A"
-    assert files[2]["preferred_rule_version_id"] == "rule-A-new"
+    assert "preferred_rule_version_id" not in files[2]
 
 
 @pytest.mark.parametrize("reaudit_page", [True], indirect=True)
-def test_the_rule_update_reminder_names_the_changed_rules_and_defaults_to_the_new_version(reaudit_page):
+def test_reaudit_uses_the_release_without_a_version_picker(reaudit_page):
     page, commands = reaudit_page
     files = recognition_command(page, commands)
-    assert [file["preferred_rule_version_id"] for file in files[:2]] == ["rule-A-new", "rule-B"]
+    assert all("preferred_rule_version_id" not in file for file in files[:2])
     expect(page.get_by_role("heading", name="预检并匹配规则", exact=True)).to_be_visible()
-    # The page names the step; the re-audit is marked beside it.
     expect(page.get_by_text("关联重审", exact=True)).to_be_visible()
-    reminder = page.get_by_role("region", name="审核规则已更新", exact=True)
-    expect(reminder).to_contain_text("原规则 A在上次审核后有新版本。")
-    versions = reminder.get_by_role("group", name="本次使用的规则版本", exact=True)
-    expect(versions.get_by_role("button", name="使用新版本", exact=True)).to_have_attribute("aria-pressed", "true")
-    expect(versions.get_by_role("button", name="沿用上次版本", exact=True)).to_have_attribute("aria-pressed", "false")
+    expect(page.get_by_text("本次按当前发布的规则重新审核", exact=False)).to_be_visible()
+    expect(page.get_by_role("group", name="本次使用的规则版本", exact=True)).to_have_count(0)
     assert len(commands) == 1
 
 

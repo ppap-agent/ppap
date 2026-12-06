@@ -5,9 +5,8 @@ import {createPortal} from 'react-dom'
 import {requestTrace} from '../api'
 import {analysisNotice} from '../helpers'
 import {MatchingFeedback, SourceMismatchNotice, isMatchingReason} from './matching-feedback'
-import {iconAnglesRight, iconArrowLeft, iconArrowRight, iconArrowsRotate, iconBookOpen, iconChartPie, iconCheck, iconChevronDown, iconCircleInfo, iconCircleQuestion, iconCloud, iconFileShield, iconFolderOpen, iconLayerGroup, iconSliders, iconWandMagicSparkles, iconXmark, iconChevronLeft} from '../components/icons'
+import {iconAnglesRight, iconArrowLeft, iconArrowRight, iconArrowsRotate, iconBookOpen, iconChartPie, iconCheck, iconChevronDown, iconCircleQuestion, iconCloud, iconFileShield, iconFolderOpen, iconLayerGroup, iconSliders, iconWandMagicSparkles, iconXmark, iconChevronLeft} from '../components/icons'
 import {Icon} from '../components/ui/icon'
-import {Segmented} from '../components/segmented'
 import {PageLayout} from '../components/page-layout'
 import type {components} from '../generated/openapi'
 import {Alert, AlertDescription, AlertTitle} from '../components/ui/alert'
@@ -66,7 +65,6 @@ import {customerCoverage, customerFileSlots, customerTypeSetMissing, type Covera
 import {customerName, documentTypeName, photoScope, registeredCustomer} from './customer-register'
 import {AuditDurationEstimate} from './duration-estimate'
 import {listedTypes, matchStatus, recognitionHold, sourceMismatches, uploadFileStatus, type UploadFileStatus} from './upload-board'
-import {newerRuleOf, ruleName, ruleVersionChoice, withRuleVersion, type RuleVersionChoice} from './reaudit-intent'
 
 export type AuditTask = components['schemas']['AuditTask']
 export type AuditTaskFile = components['schemas']['AuditTaskFile']
@@ -533,8 +531,8 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       const prepared = await adapter.prepareReaudit(roundId)
       if (epoch !== draftEpoch.current) return
       if (prepared.predecessor_id !== roundId) throw new Error('重审来源不一致。')
-      // A rule with a newer version is audited with it unless the person keeps the original's (P3 reminder).
-      setFiles(prepared.files.map(file => withRuleVersion(file, 'newer'))); setCustomer(prepared.customer_preference || ''); setPredecessorId(roundId); setStep('upload')
+      // Carry files and ancestry, not a rule selection, into the new task.
+      setFiles(prepared.files); setCustomer(prepared.customer_preference || ''); setPredecessorId(roundId); setStep('upload')
     } catch {if (epoch === draftEpoch.current) setError('未能查看原审核的固定输入。原任务没有改变，请返回原任务后重试。')}
     finally {setPreparingReaudit(false)}
   }
@@ -988,7 +986,6 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   // One card per file: format, name and where it came from; the recognized facts; then the rule or what to do next.
   const matchRow = (row: typeof matchingFiles[number], grouped = false, tone: keyof typeof cardTone = 'ok', selectable = false) => {
     const [badgeVariant, badgeLabel] = matchBadge(row)
-    const newer = row.match?.rule && row.match.rule.id === newerRuleOf(row)?.id
     return <section key={row.file.id} className={`flex gap-3 rounded-lg p-3.5 ${cardTone[tone]}`}>
             {selectable && <Checkbox className="mt-0.5" aria-label={`送审 ${row.file.original_filename}`} checked={row.selection === 'selected'} disabled={confirmationLocked} onCheckedChange={value => toggle(row.file.id, value === true)}/>}
             <div className="min-w-0 flex-1 space-y-2.5">
@@ -1004,7 +1001,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
               return <SourceMismatchNotice key={found} fact={fact} choices={choices} removeHeld={removeHeld} disabled={confirmationLocked || inputLocked || recognizing}
                 onReplace={() => remove(found, `已更换为本批其他《${fact.document}》`)} onReassign={() => setStep('upload')} onRemove={() => remove(found, `与被审文件${fact.identity}不一致，已移除比对引用`)}/>
             })}
-            {row.match?.state === 'matched' && row.match.rule ? <Collapsible data-rule-version={row.match.rule.id}><div className="flex flex-wrap items-center justify-between gap-2"><p className="flex flex-wrap items-center gap-1.5 text-xs"><span className="font-medium">{ruleCustomer(row.match.rule) && <>{customerName(coverageSource?.customers, ruleCustomer(row.match.rule))} · </>}{row.match.rule.title}</span>{newer && <Badge variant="info">新版本</Badge>}</p><div className="flex flex-wrap items-center gap-1">{ruleChoiceButton(row)}<CollapsibleTrigger asChild><Button variant="ghost" size="sm" className="group" aria-label={`查看 ${row.file.original_filename} 的条款`}>{row.match.rule.body.kind === 'engine' ? `${row.match.rule.body.rules.length} 条条款` : '文件存在性检查'}<Icon icon={iconChevronDown} aria-hidden="true" className="transition-transform group-data-[state=open]:rotate-180"/></Button></CollapsibleTrigger></div></div><CollapsibleContent><ul aria-label={`${row.file.original_filename} · 匹配条款`} className="grid gap-1 pt-2">{row.match.rule.body.kind === 'engine' ? row.match.rule.body.rules.map(clause => <li key={clause.id}><Button variant="ghost" size="sm" className="h-auto max-w-full justify-start whitespace-normal text-left" onClick={event => {ruleTrigger.current = event.currentTarget; setRuleSource({rule: row.match!.rule!, clause, filename: row.file.original_filename})}}><Icon icon={iconBookOpen} aria-hidden="true"/>{clauseLabel(row.match!.rule!.body.kind === 'engine' ? row.match!.rule!.body.rules : [], clause.id)}</Button></li>) : <li><Button variant="ghost" size="sm" className="justify-start" onClick={event => {ruleTrigger.current = event.currentTarget; setRuleSource({rule: row.match!.rule!, clause: null, filename: row.file.original_filename})}}>文件存在性检查</Button></li>}</ul></CollapsibleContent></Collapsible>
+            {row.match?.state === 'matched' && row.match.rule ? <Collapsible data-rule-version={row.match.rule.id}><div className="flex flex-wrap items-center justify-between gap-2"><p className="flex flex-wrap items-center gap-1.5 text-xs"><span className="font-medium">{ruleCustomer(row.match.rule) && <>{customerName(coverageSource?.customers, ruleCustomer(row.match.rule))} · </>}{row.match.rule.title}</span></p><div className="flex flex-wrap items-center gap-1">{ruleChoiceButton(row)}<CollapsibleTrigger asChild><Button variant="ghost" size="sm" className="group" aria-label={`查看 ${row.file.original_filename} 的条款`}>{row.match.rule.body.kind === 'engine' ? `${row.match.rule.body.rules.length} 条条款` : '文件存在性检查'}<Icon icon={iconChevronDown} aria-hidden="true" className="transition-transform group-data-[state=open]:rotate-180"/></Button></CollapsibleTrigger></div></div><CollapsibleContent><ul aria-label={`${row.file.original_filename} · 匹配条款`} className="grid gap-1 pt-2">{row.match.rule.body.kind === 'engine' ? row.match.rule.body.rules.map(clause => <li key={clause.id}><Button variant="ghost" size="sm" className="h-auto max-w-full justify-start whitespace-normal text-left" onClick={event => {ruleTrigger.current = event.currentTarget; setRuleSource({rule: row.match!.rule!, clause, filename: row.file.original_filename})}}><Icon icon={iconBookOpen} aria-hidden="true"/>{clauseLabel(row.match!.rule!.body.kind === 'engine' ? row.match!.rule!.body.rules : [], clause.id)}</Button></li>) : <li><Button variant="ghost" size="sm" className="justify-start" onClick={event => {ruleTrigger.current = event.currentTarget; setRuleSource({rule: row.match!.rule!, clause: null, filename: row.file.original_filename})}}>文件存在性检查</Button></li>}</ul></CollapsibleContent></Collapsible>
               : row.match?.state === 'reference' ? null
               : row.match?.state === 'matching' || !row.match || row.match.state === 'pending' ? <ReadSkeleton label="等待识别结果…" kind="inline"/>
               : sectionOf(row) === 'outside' ? <div className="flex flex-wrap items-center justify-between gap-2"><p className="text-xs text-muted-foreground">{precheck.result?.statuses.find(status => status.code === 'S01' && status.file_version_id === row.file.id)?.note}</p><Button variant="ghost" size="sm" onClick={() => remove(row.file.id)}>移除</Button></div>
@@ -1043,13 +1040,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       <span aria-hidden="true" className={`flex size-4 items-center justify-center rounded-full border text-2xs leading-none ${now ? 'border-primary bg-primary text-primary-foreground' : done ? 'border-primary-line bg-primary-soft' : 'bg-muted'}`}>{done ? <Icon icon={iconCheck} className="size-2"/> : index + 1}</span>{label}{index < 2 && <span aria-hidden="true" className="ml-1.5 font-normal text-muted-foreground/60">›</span>}</li>
   })}</ol>
   const reauditing = Boolean(predecessorId || task?.predecessor_id)
-  const reauditNote = '原任务和报告都保留。本次重新审核所有文件，人工复核从头开始。'
-  // Rules that changed since the original audit, named once each; switching versions recognizes the files again.
-  const newerRules = [...new Set(files.filter(file => file.selection === 'selected').map(newerRuleOf).filter(rule => rule !== undefined).map(ruleName))]
-  function chooseRuleVersion(choice: RuleVersionChoice) {
-    setFiles(rows => rows.map(row => withRuleVersion(row, choice)))
-    setTemplateApply(value => value + 1)
-  }
+  const reauditNote = '原任务和报告都保留。本次按当前发布的规则重新审核，人工复核从头开始。'
   const fileSlots = customerFileSlots(coverageSource, customer)
   const neededTypes = listedTypes(fileSlots ?? [], typesOpen)
   // Transfers still on their way are lines among the files. A removed one whose outcome is still open joins the removed files, where its
@@ -1219,10 +1210,6 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         {notices}
         {task && <>
           {task.state === 'matching' && readStatus[task.id]?.error && <Alert variant="destructive"><AlertTitle>暂时无法读取</AlertTitle><AlertDescription><p>{readStatus[task.id].error}</p><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" disabled={readStatus[task.id]?.busy} onClick={() => void readMatching(task)}>{readStatus[task.id]?.busy ? '正在读取识别结果…' : '重新读取识别结果'}</Button><Button variant="outline" size="sm" onClick={() => contactReadSupport(task)}>联系支持</Button></div></AlertDescription></Alert>}
-          {task.state === 'pending_confirm' && reauditing && newerRules.length > 0 && <section aria-labelledby="rule-update-title" className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary-line bg-primary-soft p-3.5">
-          <div className="flex min-w-0 items-center gap-3"><span aria-hidden="true" className="flex size-6 shrink-0 items-center justify-center rounded-full bg-primary-soft-hover text-primary"><Icon icon={iconCircleInfo} className="size-3"/></span><div className="min-w-0"><h2 id="rule-update-title" className="text-sm font-semibold">审核规则已更新</h2><p className="text-xs">{newerRules.join('、')}在上次审核后有新版本。</p></div></div>
-          <div className="flex items-center gap-3"><Segmented label="本次使用的规则版本" value={ruleVersionChoice(files)} options={[['newer', '使用新版本'], ['original', '沿用上次版本']]} disabled={recognitionLocked || confirmationLocked || Boolean(blocked)} onChange={chooseRuleVersion}/><span className="text-xs text-muted-foreground">可随时切换。</span></div>
-        </section>}
           {!precheck.result && task.state !== 'matching' && matchGroups.length > 1 && <dl aria-label="识别结果统计" className="grid grid-cols-4 gap-3">{matchGroups.map(group => <div key={group.title} className="flex flex-col-reverse rounded-lg border bg-card px-4 py-3 text-center"><dt className="text-xs text-muted-foreground">{group.title}</dt><dd className={`text-2xl font-semibold tabular-nums ${matchGroupTone[group.title]?.[0] ?? ''}`}>{group.rows.length}</dd></div>)}</dl>}
           {task.state === 'matching' ? <div className="space-y-2">{matchingFiles.map(row => matchRow(row))}</div> : <div className="space-y-5">
             {matchSections.map(section => <section key={section.key} aria-label={section.title} className="space-y-2">

@@ -150,8 +150,7 @@ def core_system(monkeypatch, tmp_path):
     from agent.source import authorize_execution, object_file_source
     from audit.checker_core import runtime_revision
     from audit.standard_suites import library_revision
-    from product.fixtures import RULE_A
-    from product.store.suite_releases import SuiteReleaseStore, current_selection
+    from product.store.suite_releases import SuiteReleaseStore
     from product.store.suites import SuiteStore
 
     class ControlledCore:
@@ -243,48 +242,53 @@ def core_system(monkeypatch, tmp_path):
             monkeypatch.setattr(DeepClient, "execute", execute)
             return self
 
-        def adopt(self, store, rule_id, code, binding=None, *, subject="alice"):
-            """Explicitly adopt this test's authored, unverified implementation."""
-            principal = store.principal_for_fixture(subject)
+        def author_candidate(self, store, rule_id, code):
+            """Write an authoring candidate to test editor behavior, not audit admission."""
+            principal = store.principal_for_fixture("alice")
             releases = SuiteReleaseStore(store.settings, store.objects, role="api")
-            with store._conn() as conn:
-                body = conn.execute("SELECT body FROM product.rule_versions WHERE id=%s", (rule_id,)).fetchone()[0]
-                selected = current_selection(conn, principal.tenant_id, body["suite_key"])
-            resolved = releases.suites.resolve_suite(selected["revision_id"], principal.tenant_id)
+            rule = store.get_rule(principal.tenant_id, rule_id)["body"]
+            key = rule["suite_key"]
+            active = releases.active(principal, key)
+            resolved = releases.suites.resolve_suite(active["current_revision_id"], principal.tenant_id)
             rules = json.loads(resolved.files["rules.json"])
-            rules["checker_binding"] = binding if binding is not None else {str(row["id"]): "checker:check" for row in rules["rules"]}
+            rules["checker_binding"] = {str(row["id"]): "checker:check" for row in rules["rules"]}
             candidate = releases.suites.create_revision(
                 tenant_id=principal.tenant_id,
-                suite_key=resolved.revision.suite_key,
+                suite_key=key,
                 files={"rules.json": json.dumps(rules, ensure_ascii=False).encode(), "checker.py": code.encode()},
                 created_by=principal.user_id,
                 base_revision_id=resolved.revision.id,
                 related_suite_keys=resolved.revision.related_suite_keys,
             )
-            return releases.publish(principal, body["suite_key"], candidate.id, selected["head_revision"], str(uuid.uuid4()), force_unverified=True)
+            return releases.publish(principal, key, candidate.id, active["revision"], str(uuid.uuid4()), force_unverified=True)
 
         @staticmethod
         def adopt_standard(store, principal, *keys):
-            """Adopt the directory Checker for a new audit. Historical carriers are not a new-audit source."""
+            """Seed repository artifacts with their true install identity.
+
+            Set a development head too for callers testing the suite editor separately.
+            """
             from audit.standard_suites import predefined_directory_suites
+            from product.seed_standard_suites import install_official_sources
 
             baselines = {suite.suite_key: suite for suite in predefined_directory_suites()}
             suites = SuiteStore(store.settings, store.objects, role="migrator")
             releases = SuiteReleaseStore(store.settings, store.objects, role="api")
             installed = {}
 
-            def adopt(key):
+            def seed(key):
                 if key in installed:
                     return
                 baseline = baselines[key]
                 for related in baseline.related_suite_keys:
-                    adopt(related)
-                revision = suites.create_revision(tenant_id=None, suite_key=key, files=dict(baseline.files), created_by=None, related_suite_keys=baseline.related_suite_keys)
-                installed[key] = revision
-                releases.publish(principal, key, revision.id, 0, str(uuid.uuid4()), force_unverified=True)
+                    seed(related)
+                (row,) = install_official_sources(suites, [baseline])
+                revision_id = row["revision_id"]
+                installed[key] = suites.get_revision(revision_id, principal.tenant_id)
+                releases.publish(principal, key, revision_id, 0, str(uuid.uuid4()), force_unverified=True)
 
             for key in keys:
-                adopt(key)
+                seed(key)
             return installed
 
         @staticmethod
@@ -300,11 +304,27 @@ def core_system(monkeypatch, tmp_path):
             book.close()
             return stream.getvalue()
 
-        def adopt_presence(self, store, rule_id=RULE_A):
-            return self.adopt(
-                store,
-                rule_id,
-                """import json
+        def release_presence(self, store, *, subject="alice", checker_source=None, preset_clauses=None):
+            """Install a controlled repository release for workflow tests."""
+            from dataclasses import replace
+
+            from audit import presets
+            from product.rules import install_customer_presets
+            from product.seed_standard_suites import install_official_sources
+            from product.store.suites import repository_leaves
+
+            principal = store.principal_for_fixture(subject)
+            leaves = repository_leaves()
+            leaf = leaves["理想:L08"]
+            current = presets.customer_presets()
+            clause = presets.PresetClause("1", "1", "资料", "原件资料已经就绪", "原件:A1")
+            entries = tuple(replace(preset, clauses=preset_clauses or (clause,)) if preset.entry_id == leaf.source_entry else preset for preset in current)
+            monkeypatch.setattr(presets, "customer_presets", lambda: entries)
+            bindings = {item.id: "checker:check" for item in (preset_clauses or (clause,))}
+            rules = {**json.loads(leaf.files["rules.json"]), **presets.preset_rule_body(leaf.customer, leaf.source_entry), "checker_binding": bindings}
+            code = (
+                checker_source
+                or """import json
 from io import BytesIO
 from openpyxl import load_workbook
 from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
@@ -321,7 +341,15 @@ def check(context):
                 sources=(EvidenceSource(kind="structure", locator=locator),)))
     finally:
         book.close()
-""",
+"""
             )
+            files = {"checker.py": code.encode(), "rules.json": json.dumps(rules, ensure_ascii=False).encode()}
+            shipped = replace(leaf, files=files, entrypoints=rules["checker_binding"])
+            monkeypatch.setattr("product.store.suites.repository_leaves", lambda: {**leaves, leaf.suite_key: shipped})
+            suites = SuiteStore(store.settings, store.objects, role="migrator")
+            install_official_sources(suites, [shipped])
+            with suites._conn() as conn:
+                install_customer_presets(conn, principal.tenant_id)
+            return next(rule["id"] for rule in store.audit_rule_choices(principal.tenant_id) if rule["customers"] == [leaf.customer] and rule["type"] == leaf.document_type)
 
     return ControlledCore()

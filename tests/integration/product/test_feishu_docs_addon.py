@@ -14,7 +14,6 @@ from api import create_app
 from documents.ai import AIResult
 from fastapi.testclient import TestClient
 from product.feishu import TOKEN_URL, USER_INFO_URL, exchange_host_code
-from product.fixtures import RULE_A
 from product.settings import Settings
 from worker import process_claimed
 
@@ -190,7 +189,7 @@ class FeishuDocsAddonTests(unittest.TestCase):
         self.store = self.auth_store(self.settings)
         self.store.seed_isolated_dev()
         self.core_system.install(self.store)
-        self.core_system.adopt_presence(self.store)
+        self.released_rule = self.core_system.release_presence(self.store)
         self.feishu = _AddonMock(self.core_system.workbook())
         self.http = httpx.Client(transport=httpx.MockTransport(self.feishu.handler))
         self.client = TestClient(
@@ -222,12 +221,12 @@ class FeishuDocsAddonTests(unittest.TestCase):
         checked = self.client.post("/file-validations", json={"request_id": validation, "source_file_id": imported.json()["file_id"], "source_file_version_id": imported_id})
         self.assertEqual(checked.status_code, 202)
         process_claimed(self.store, self.store.claim_job("test-worker"), "test-worker")
-        file = {"file_version_id": imported_id, "validation_id": validation, "selection": "selected", "removal_reason": None, "preferred_rule_version_id": RULE_A}
+        file = {"file_version_id": imported_id, "validation_id": validation, "selection": "selected", "removal_reason": None, "preferred_rule_version_id": self.released_rule}
         target = {"provider": "feishu", "object_kind": "docx", "object_ref": "current-doc"}
         task = self.client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file], "writeback_target": target})
         self.assertEqual(task.status_code, 202, task.text)
         # Recognition's model answers the chosen rule's document type.
-        model = lambda operation, **_request: AIResult({"document_type": "资料就绪"} if operation == "document_classification" else {})  # noqa: E731
+        model = lambda operation, **_request: AIResult({"document_type": "控制计划"} if operation == "document_classification" else {})  # noqa: E731
         process_claimed(self.store, self.store.claim_job("test-worker"), "test-worker", rule_ai=model)
         path = f"/audit-tasks/{task.json()['id']}"
         shown = self.client.get(path).json()

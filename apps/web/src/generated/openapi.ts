@@ -10333,7 +10333,9 @@ export interface operations {
     };
     rules_list_rules_get: {
         parameters: {
-            query?: never;
+            query?: {
+                for_audit?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -10347,6 +10349,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RulesList"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

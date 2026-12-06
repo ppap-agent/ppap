@@ -6,7 +6,6 @@ import {createRoot} from 'react-dom/client'
 import {customerName, type RegisteredCustomer} from '../audit/customer-register'
 import {clauseObservation, pendingNote} from '../audit/result-projection'
 import {taskAddress} from '../audit/routes'
-import {newerRuleOf, ruleName, type RuleVersionChoice} from '../audit/reaudit-intent'
 import {checkStatusLabel, conclusionLabel} from '../audit/status-labels'
 import {submittedCount} from '../audit/task-acceptance'
 import type {components} from '../generated/openapi'
@@ -206,7 +205,6 @@ function Intake({call, doc, host, predecessor, onStarted, onCancel, setPrimary, 
   const [failure, setFailure] = useState('')
   // A re-audit carries each linked file's previous rule and the previous customer; null until read.
   const [reaudit, setReaudit] = useState<ReauditInputs | null>(null)
-  const [ruleChoice, setRuleChoice] = useState<RuleVersionChoice>('newer')
   const seen = useRef<Set<string>>(new Set())
 
   const load = useCallback(async () => {
@@ -235,10 +233,8 @@ function Intake({call, doc, host, predecessor, onStarted, onCancel, setPrimary, 
   // enterprise default when one is set. Nothing is read from the files to choose it.
   const chosenCustomer = customers?.some(row => row.key === customer) ? customer! : null
   const keptCustomer = Boolean(predecessor && reaudit?.customer_preference)
-  // The same document link as last time keeps its previous rule while the customer stays the same; a linked file is matched by its Feishu token.
+  // Link replacements by Feishu token; the new task matches against the current release.
   const previous = useMemo(() => new Map((reaudit?.files ?? []).flatMap(file => file.feishu_file_token ? [[file.feishu_file_token, file] as const] : [])), [reaudit])
-  const sameRules = keptCustomer && chosenCustomer === reaudit?.customer_preference
-  const newerRules = sameRules ? [...new Set((links ?? []).filter(item => chosen.has(item.token)).flatMap(item => { const newer = previous.get(item.token) && newerRuleOf(previous.get(item.token)!); return newer ? [ruleName(newer)] : [] }))] : []
 
   const start = useCallback(async () => {
     if (!links || !chosenCustomer) return
@@ -260,12 +256,10 @@ function Intake({call, doc, host, predecessor, onStarted, onCancel, setPrimary, 
         if (checked.status !== 'succeeded') throw new ApiError('validation_failed', 0)
         if (result?.state !== 'valid') { left.push(`${item.name}（${(result?.reasons ?? []).join('；') || '无法审核'}）`); continue }
         const before = previous.get(item.token)
-        const newer = before && newerRuleOf(before)
         files.push({
           file_version_id: version.id, validation_id: checked.id, selection: 'selected', removal_reason: null,
           ...(before && before.file.id !== version.id ? {replacement_of_file_version_id: before.file.id} : {}),
           ...(before?.reference_only ? {reference_only: true} : {}),
-          ...(sameRules && before?.preferred_rule_version_id ? {preferred_rule_version_id: newer && ruleChoice === 'newer' ? newer.id : before.preferred_rule_version_id} : {}),
         })
       }
       setSkipped(left)
@@ -279,7 +273,7 @@ function Intake({call, doc, host, predecessor, onStarted, onCancel, setPrimary, 
       setFailure(say(cause))
       notify('error', say(cause))
     } finally { setProgress('') }
-  }, [call, chosen, chosenCustomer, doc, links, notify, onStarted, predecessor, previous, ruleChoice, sameRules])
+  }, [call, chosen, chosenCustomer, doc, links, notify, onStarted, predecessor, previous])
 
   const count = links?.filter(item => chosen.has(item.token)).length ?? 0
   const reading = customer === undefined || Boolean(predecessor) && !reaudit
@@ -306,16 +300,6 @@ function Intake({call, doc, host, predecessor, onStarted, onCancel, setPrimary, 
             </li>
           ))}
         </ul>
-      )}
-      {newerRules.length > 0 && (
-        <section aria-labelledby="addon-rule-update" className="mb-2 rounded-md border border-primary-line bg-primary-soft px-3 py-2">
-          <h3 id="addon-rule-update" className="font-semibold">审核规则已更新</h3>
-          <p className="text-xs">{newerRules.join('、')}在上次审核后有新版本。</p>
-          <div role="radiogroup" aria-label="本次使用的规则版本" className="mt-1.5 flex gap-4 [&_label]:flex [&_label]:cursor-pointer [&_label]:items-center [&_label]:gap-1.5">
-            <label><input type="radio" name="addon-rule-version" checked={ruleChoice === 'newer'} disabled={Boolean(progress)} onChange={() => setRuleChoice('newer')} />使用新版本</label>
-            <label><input type="radio" name="addon-rule-version" checked={ruleChoice === 'original'} disabled={Boolean(progress)} onChange={() => setRuleChoice('original')} />沿用上次版本</label>
-          </div>
-        </section>
       )}
       {!reading && (keptCustomer
         ? <p className="text-muted-foreground text-xs">审核客户：{customerName(customers, customer!)}（与上次审核相同）</p>

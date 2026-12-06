@@ -97,12 +97,32 @@ services:
         mcli alias set ppap "$$PPAP_S3_ENDPOINT" "$$PPAP_S3_ACCESS_KEY" "$$PPAP_S3_SECRET_KEY"
         mcli mb --ignore-existing "ppap/$$PPAP_S3_BUCKET"
 
-  api:
+  seed-release:
     image: ppap-app:${PPAP_BUILD_SHA:-local}
     depends_on:
       init-db:
         condition: service_completed_successfully
       init-bucket:
+        condition: service_completed_successfully
+    command: ["python", "-m", "product.seed_standard_suites", "--apply", "--verify-release"]
+    environment:
+      PPAP_PROFILE: isolated-dev
+      PPAP_BUILD_SHA: ${PPAP_BUILD_SHA:-local}
+      PPAP_PG_HOST: postgres
+      PPAP_PG_PORT: "5432"
+      PPAP_PG_DATABASE: ppap
+      PPAP_PG_MIGRATOR_USER: ppap_migrator
+      PPAP_PG_MIGRATOR_PASSWORD: ppap_isolated_dev
+      PPAP_S3_ENDPOINT: http://silo:9000
+      PPAP_S3_REGION: us-east-1
+      PPAP_S3_BUCKET: ppap-objects
+      PPAP_S3_ACCESS_KEY: ppap_isolated_dev
+      PPAP_S3_SECRET_KEY: ppap_isolated_dev
+
+  api:
+    image: ppap-app:${PPAP_BUILD_SHA:-local}
+    depends_on:
+      seed-release:
         condition: service_completed_successfully
     env_file:
       - path: ../../.env
@@ -149,9 +169,7 @@ services:
   worker:
     image: ppap-app:${PPAP_BUILD_SHA:-local}
     depends_on:
-      init-db:
-        condition: service_completed_successfully
-      init-bucket:
+      seed-release:
         condition: service_completed_successfully
     env_file:
       - path: ../../.env

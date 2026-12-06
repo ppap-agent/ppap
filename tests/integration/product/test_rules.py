@@ -109,9 +109,10 @@ class RuleParsingTests(unittest.TestCase):
 
 class RuleApiTests(unittest.TestCase):
     @pytest.fixture(autouse=True)
-    def _owner_store(self, auth_store_factory, audit_round):
+    def _owner_store(self, auth_store_factory, audit_round, core_system):
         self.auth_store = auth_store_factory
         self.audit_round = audit_round
+        self.core = core_system
 
     def setUp(self):
         from api import create_app
@@ -234,14 +235,15 @@ class RuleApiTests(unittest.TestCase):
         body = {**rule_body(), "customers": ["理想"]}
         original = self.client.post("/rules", json={"title": "控制计划", "body": body, "source_file_version_id": source["id"]}).json()
         target = self.upload("控制计划.xlsx")
-        round_id = self.audit_round(self.store, self.store.principal_for_fixture("alice"), {target["id"]: original["id"]})["id"]
+        released_rule = self.core.release_presence(self.store)
+        round_id = self.audit_round(self.store, self.store.principal_for_fixture("alice"), {target["id"]: released_rule})["id"]
         changed = {**body, "rules": [{**body["rules"][0], "rule_to_check": "新版要求"}]}
         successor = self.client.post("/rules", json={"title": "控制计划", "body": changed, "source_file_version_id": source["id"], "predecessor_id": original["id"]})
         self.assertEqual(successor.status_code, 201)
         self.assertNotEqual(successor.json()["id"], original["id"])
         self.assertEqual(successor.json()["predecessor_id"], original["id"])
         self.assertEqual(self.client.get("/rules/" + original["id"]).json()["body"], original["body"])
-        self.assertEqual(self.client.get("/rounds/" + round_id).json()["inputs"][0]["rule"]["id"], original["id"])
+        self.assertEqual(self.client.get("/rounds/" + round_id).json()["inputs"][0]["rule"]["id"], released_rule)
 
     def test_source_authorization_and_enterprise_rule_visibility_are_separate(self):
         source = self.upload()

@@ -22,7 +22,6 @@ from product.feishu_drive import (
     import_drive_material,
     retry,
 )
-from product.fixtures import RULE_A
 from product.identity import SESSION_COOKIE
 from product.settings import Settings
 from worker import process_claimed
@@ -220,7 +219,7 @@ class FeishuImportTests(unittest.TestCase):
         self.store = self.auth_store(self.settings)
         self.store.seed_isolated_dev()
         self.core_system.install(self.store)
-        self.core_system.adopt_presence(self.store)
+        self.released_rule = self.core_system.release_presence(self.store)
         self.feishu = _DriveMock(self.core_system.workbook("target"), self.core_system.workbook("reference"))
         self.http = httpx.Client(transport=httpx.MockTransport(self.feishu.handler))
         self.client = TestClient(
@@ -291,7 +290,7 @@ class FeishuImportTests(unittest.TestCase):
         self.assertNotIn("xlsx-token", json.dumps(gotten.json()))
         self.assertTrue(any("/drive/v1/files/xlsx-token/download" in url for _method, url in self.feishu.calls))
         self.assertFalse(any("export_tasks" in url for _method, url in self.feishu.calls))
-        accepted = self.audit_round(self.store, self.store.principal_for_fixture("alice"), {version["id"]: RULE_A})
+        accepted = self.audit_round(self.store, self.store.principal_for_fixture("alice"), {version["id"]: self.released_rule})
         claimed = self.store.claim_job("test-worker")
         self.assertIsNotNone(claimed)
         guest_calls = self.core_system.calls
@@ -339,7 +338,7 @@ class FeishuImportTests(unittest.TestCase):
         reference_import = self.client.post("/integrations/feishu/files/import", json={"file_token": "sheet-token", "doc_type": "sheet"})
         self.assertEqual(target_import.status_code, 201)
         self.assertEqual(reference_import.status_code, 201)
-        body = self.audit_round(self.store, self.store.principal_for_fixture("alice"), {target_import.json()["id"]: RULE_A, reference_import.json()["id"]: None})
+        body = self.audit_round(self.store, self.store.principal_for_fixture("alice"), {target_import.json()["id"]: self.released_rule, reference_import.json()["id"]: None})
         roles = {row["role"]: row["original_filename"] for row in body["inputs"]}
         self.assertEqual(roles["target"], "report.xlsx")
         self.assertEqual(roles["reference"], "cloud-sheet.xlsx")

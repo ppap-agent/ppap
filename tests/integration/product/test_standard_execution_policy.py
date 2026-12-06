@@ -10,7 +10,6 @@ from api import create_app
 from api.web_contract import Round
 from fastapi.testclient import TestClient
 from product import build_product_store
-from product.fixtures import RULE_A
 from product.settings import Settings
 from product.store.model_credentials import platform_selection
 from pydantic import TypeAdapter
@@ -24,15 +23,15 @@ def system(auth_store_factory, core_system, audit_round):
         settings = Settings(usage_charge_enabled=False, git_sha="a" * 40)
         store = auth_store_factory(settings)
         store.seed_isolated_dev()
-        core_system.adopt_presence(store)
+        released_rule = core_system.release_presence(store)
         core_system.install(store)
         worker = build_product_store(settings, objects=store.objects, role="worker")
         with TestClient(create_app(settings, auth_store=store)) as client:
             assert client.post("/isolated-dev/sessions", json={"subject": "alice"}).status_code == 200
-            yield client, worker, settings, lambda: accept(client, store, core_system, audit_round)
+            yield client, worker, settings, lambda: accept(client, store, core_system, audit_round, released_rule)
 
 
-def accept(client, store, core, audit_round):
+def accept(client, store, core, audit_round, released_rule):
     """A confirmed task's round, and a replay of that same confirmation."""
     source = core.workbook("unchanged original")
     response = client.post("/files", json={"original_filename": "original.xlsx", "byte_size": len(source)})
@@ -42,7 +41,7 @@ def accept(client, store, core, audit_round):
     assert client.put(path + "/blob", content=source).status_code == 200
     assert client.post(path + "/finalize").status_code == 200
     principal = store.principal_for_fixture("alice")
-    accepted = audit_round(store, principal, {version["id"]: RULE_A})
+    accepted = audit_round(store, principal, {version["id"]: released_rule})
     with store._conn() as conn:
         request_id = str(conn.execute("SELECT idempotency_key FROM product.audit_rounds WHERE id = %s", (accepted["id"],)).fetchone()[0])
 

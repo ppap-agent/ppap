@@ -5,6 +5,7 @@ import json
 import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -21,7 +22,6 @@ from product.fixtures import TENANT_B, USER_CAROL
 from product.identity import SESSION_COOKIE, Principal
 from product.settings import Settings
 from product.store.store import AuthStore
-from product.store.suite_releases import SuiteReleaseStore
 from psycopg.types.json import Jsonb
 from pydantic import TypeAdapter
 from worker import process_claimed
@@ -335,17 +335,19 @@ class MetadataAI:
         return AIResult({"customer": "测试客户", "model": "M1", "part": "零件A", "part_number": "P-1"})
 
 
-class NoRecognitionAI:
+class UnknownTypeAI(MetadataAI):
     def __call__(self, operation, **request):
-        raise AssertionError("an unchanged, explicitly inherited binding must not invoke AI")
+        if operation == "document_classification":
+            return AIResult({"document_type": "未知"})
+        return super().__call__(operation, **request)
 
 
 @pytest.fixture
-def matched_task(task_system):
+def matched_task(task_system, released_control_plan):
     client, worker = task_system
     worker.settings.usage_charge_enabled = False
     file = checked_file(client, worker)
-    rule = publish_rule(client, file)
+    rule = released_control_plan
     body = {"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file]}
     task = client.post("/audit-tasks", json=body).json()
     process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
@@ -373,10 +375,47 @@ def check(context):
 
 
 @pytest.fixture
-def executable_task(matched_task, core_system):
-    client, worker, path, body, rule = matched_task
-    core_system.adopt(worker, rule["id"], PART_NUMBER_CHECKER)
-    return client, worker, path, body, rule
+def publish_control_plan_release(task_system, monkeypatch):
+    """Use a small repository release for workflow tests; don't publish through tenant heads."""
+    from audit import presets
+    from product.rules import install_customer_presets
+    from product.seed_standard_suites import install_official_sources
+    from product.store.suites import SuiteStore, repository_leaves
+
+    client, worker = task_system
+    leaves = repository_leaves()
+    current = {preset.entry_id: preset for preset in presets.customer_presets()}
+    release_leaves = dict(leaves)
+
+    def release(title="客户控制计划", requirement="必须填写零件号", *, group="L08", checker_source=PART_NUMBER_CHECKER):
+        commercial = leaves[f"理想:{group}"]
+        clause = presets.PresetClause("1", "1", "身份", requirement, "原件:C1")
+        current[group] = replace(current[group], title=title, clauses=(clause,))
+        monkeypatch.setattr(presets, "customer_presets", lambda: tuple(current.values()))
+        rules = {**json.loads(commercial.files["rules.json"]), **presets.preset_rule_body("理想", group), "checker_binding": {"1": "checker:check"}}
+        checker = replace(commercial, files={"checker.py": checker_source.encode(), "rules.json": json.dumps(rules, ensure_ascii=False).encode()}, entrypoints=rules["checker_binding"])
+        release_leaves[checker.suite_key] = checker
+        monkeypatch.setattr("product.store.suites.repository_leaves", lambda: dict(release_leaves))
+        suites = SuiteStore(worker.settings, worker.objects, role="migrator")
+        install_official_sources(suites, [checker])
+        with suites._conn() as conn:
+            install_customer_presets(conn, worker.principal_for_fixture("alice").tenant_id)
+        rule = next(row for row in client.get("/rules?for_audit=true").json()["rules"] if row["customers"] == ["理想"] and row["type"] == commercial.document_type)
+        detail = client.get("/rules/" + rule["id"])
+        assert detail.status_code == 200
+        return detail.json()
+
+    return release
+
+
+@pytest.fixture
+def released_control_plan(publish_control_plan_release):
+    return publish_control_plan_release()
+
+
+@pytest.fixture
+def executable_task(matched_task):
+    return matched_task
 
 
 def test_archive_summary_matches_frozen_detail_and_is_shared_by_the_enterprise(matched_task, auth_store_factory):
@@ -503,13 +542,11 @@ class NoPartNameAI(MetadataAI):
 
 
 @pytest.fixture
-def warned_task(task_system, core_system, auth_store_factory):
+def warned_task(task_system, released_control_plan, auth_store_factory):
     client, worker = task_system
     file = checked_file(client, worker)
-    rule = publish_rule(client, file)
     task = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file]}).json()
     process_claimed(worker, worker.claim_job("precheck-recognition"), "precheck-recognition", rule_ai=NoPartNameAI())
-    core_system.adopt(worker, rule["id"], PART_NUMBER_CHECKER)
     migrator = auth_store_factory(worker.settings, objects=worker.objects, reset=False)
     return client, worker, migrator, f"/audit-tasks/{task['id']}", file["file_version_id"]
 
@@ -1023,15 +1060,14 @@ def test_two_confirmations_cannot_both_spend_the_last_free_allocation(matched_ta
         http.close()
 
 
-def test_charged_task_allocates_only_matched_selected_files_and_p8_counts_files(task_system):
+def test_charged_task_allocates_only_matched_selected_files_and_p8_counts_files(task_system, released_control_plan):
     client, worker = task_system
     files = [checked_file(client, worker, name) for name in ("控制计划一.xlsx", "控制计划二.xlsx", "未选择.xlsx")]
     files[-1]["selection"] = "unselected"
-    files.append(checked_file(client, worker, "过程流程图.xlsx", "过程流程图"))
-    publish_rule(client, files[0])
+    files.append(checked_file(client, worker, "说明附件.xlsx", "说明附件"))
     task = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": files}).json()
     for _ in range(3):
-        process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
+        process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=UnknownTypeAI())
     worker.settings.feishu_free_trial_quota_points = 750
     charged, http, _calls = billing_client(worker, {"enabled": True, "user_quota": 250, "ai_package_purchased": True})
     try:
@@ -1156,30 +1192,20 @@ def test_charged_report_and_zip_recovery_check_quota_without_new_audit_fees(matc
         http.close()
 
 
-def test_superseded_candidate_requires_explicit_rematching_before_confirmation(matched_task):
-    client, worker, path, body, old = matched_task
+def test_superseded_candidate_requires_explicit_rematching_before_confirmation(matched_task, publish_control_plan_release):
+    client, worker, path, body, _old = matched_task
     command = confirmation_command(client, path, 0)
-    new = publish_rule(client, body["files"][0], predecessor=old["id"], title="修订要求")
-    adopt_rule_suite(worker, new)
+    new = publish_control_plan_release("修订要求", "必须填写可追溯的零件号")
     response = client.post(path + "/confirm", json=command)
-    assert response.status_code == 409
-    assert response.json() == {"error": "task_confirmation_changed"}
-    # Seeing the new Suite basis does not authorize an expired recognition.
-    refreshed = client.post(path + "/confirm", json=confirmation_command(client, path, 0))
-    assert refreshed.status_code == 409 and refreshed.json() == {"error": "rule_candidate_expired"}
-    replayed = client.post(path + "/confirm", json=command)
-    assert replayed.status_code == 409 and replayed.json() == response.json()
-    current = client.get(path).json()
-    assert current["state"] == "pending_confirm"
-    assert current["round_id"] is None
-    assert current["files"][0]["match"]["rule"]["id"] == old["id"]
-    assert rounds_of(worker, client) == []
-    assert usage_of(worker, client) == []
+    assert response.status_code == 409 and response.json() == {"error": "task_not_ready"}
+    stale = client.get(path).json()
+    assert stale["round_id"] is None and stale["confirmation_basis_digest"] is None
+    assert "rule_candidate_expired" in stale["files"][0]["match"]["gaps"]
+    assert rounds_of(worker, client) == [] and usage_of(worker, client) == []
     assert worker.claim_job("no-audit-after-refusal") is None
     revised = {**body, "request_id": str(uuid.uuid4()), "task_id": body["request_id"], "expected_revision": 0}
     assert client.post("/audit-tasks", json=revised).status_code == 202
     process_claimed(worker, worker.claim_job("rematching"), "rematching", rule_ai=MetadataAI())
-    assert client.get(path).json()["files"][0]["match"]["rule"]["id"] == new["id"]
     accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 1))
     assert accepted.status_code == 201
     assert accepted.json()["files"][0]["match"]["rule"]["id"] == new["id"]
@@ -1231,17 +1257,17 @@ def test_removed_file_needs_no_file_validation_or_hidden_matching_work(task_syst
     assert worker.claim_job("no-excluded-work") is None
 
 
-def test_confirmation_excludes_unmatched_and_unselected_files_from_the_frozen_round(task_system):
+def test_confirmation_excludes_unmatched_and_unselected_files_from_the_frozen_round(task_system, released_control_plan):
     client, worker = task_system
     worker.settings.usage_charge_enabled = False
     selected = checked_file(client, worker)
-    unmatched = checked_file(client, worker, "过程流程图.xlsx", "过程流程图")
+    unmatched = checked_file(client, worker, "说明附件.xlsx", "说明附件")
     unselected = {**checked_file(client, worker, "另一份控制计划.xlsx"), "selection": "unselected"}
-    rule = publish_rule(client, selected)
+    rule = released_control_plan
     body = {"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [selected, unmatched, unselected]}
     task = client.post("/audit-tasks", json=body).json()
     for _ in range(2):
-        process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
+        process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=UnknownTypeAI())
     response = client.post(f"/audit-tasks/{task['id']}/confirm", json=confirmation_command(client, f"/audit-tasks/{task['id']}", 0))
     assert response.status_code == 201, response.text
     accepted = response.json()
@@ -1280,7 +1306,7 @@ def test_queue_insert_failure_rolls_back_the_task_round_and_frozen_inputs(matche
 
 def test_recognition_is_persistent_and_zero_match_ends_without_an_audit(task_system):
     client, worker = task_system
-    file = checked_file(client, worker)
+    file = checked_file(client, worker, "说明附件.xlsx", "说明附件")
     body = {"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file]}
     response = client.post("/audit-tasks", json=body)
     assert response.status_code == 202
@@ -1292,7 +1318,7 @@ def test_recognition_is_persistent_and_zero_match_ends_without_an_audit(task_sys
     assert task["files"][0]["match"]["state"] == "pending"
     assert client.post("/audit-tasks", json=body).json() == task
     assert client.post(f"/audit-tasks/{task['id']}/end", json={"expected_revision": 0}).status_code == 409
-    process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
+    process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=UnknownTypeAI())
     # New HTTP session reads server facts, not the original browser's memory.
     client.cookies.clear()
     assert client.post("/isolated-dev/sessions", json={"subject": "alice"}).status_code == 200
@@ -1312,7 +1338,7 @@ def test_recognition_is_persistent_and_zero_match_ends_without_an_audit(task_sys
     changed_end = client.post(f"/audit-tasks/{task['id']}/end", json={"expected_revision": 0, "removals": [{"file_version_id": file["file_version_id"], "removal_reason": "结束后修改"}]})
     assert changed_end.status_code == 409
     assert client.get(f"/audit-tasks/{task['id']}").json() == ended.json()
-    summaries = client.get("/audit-tasks", params={"state": "completed", "q": "控制计划"}).json()["tasks"]
+    summaries = client.get("/audit-tasks", params={"state": "completed", "q": "说明附件"}).json()["tasks"]
     assert len(summaries) == 1
     assert_task_summary(summaries[0], ended.json())
     assert client.get("/audit-tasks", params={"state": "matching"}).json()["tasks"] == []
@@ -1322,14 +1348,13 @@ def test_recognition_is_persistent_and_zero_match_ends_without_an_audit(task_sys
     assert worker.claim_job("unexpected-audit") is None
 
 
-def test_a_task_without_a_chosen_customer_is_recognized_again_under_one_before_it_starts(task_system, core_system):
+def test_a_task_without_a_chosen_customer_is_recognized_again_under_one_before_it_starts(task_system, released_control_plan):
     """A task from before every task named its customer (stored without one) is kept as is, but neither starts nor ends
     until a person chooses a customer and its files are recognized again under that customer's rules."""
     client, worker = task_system
     worker.settings.usage_charge_enabled = False
     file = checked_file(client, worker)
-    rule = publish_rule(client, file)
-    core_system.adopt(worker, rule["id"], PART_NUMBER_CHECKER)
+    rule = released_control_plan
 
     class CustomerUnknownAI(MetadataAI):
         def __call__(self, operation, **request):
@@ -1344,7 +1369,7 @@ def test_a_task_without_a_chosen_customer_is_recognized_again_under_one_before_i
         conn.execute("UPDATE product.audit_drafts SET customer_preference = NULL WHERE id = %s", (task["id"],))
     legacy = client.get(path).json()
     assert legacy["customer_preference"] is None and legacy["state"] == "pending_confirm"
-    refused = client.post(path + "/confirm", json=confirmation_command(client, path, 0))
+    refused = client.post(path + "/confirm", json={"request_id": str(uuid.uuid4()), "expected_revision": 0, "expected_confirmation_basis_digest": "a" * 64})
     assert (refused.status_code, refused.json()) == (400, {"error": "customer_required"})
     assert client.post(path + "/end", json={"expected_revision": 0}).json() == {"error": "customer_required"}
     assert client.get(path).json() == legacy
@@ -1417,72 +1442,15 @@ def test_draft_writes_cannot_replace_a_recognition_task(task_system):
     assert rounds_of(worker, client) == []
 
 
-def test_linked_reaudit_keeping_the_original_rule_reruns_its_frozen_program_without_copying_results(matched_task):
-    client, worker, path, body, old = matched_task
-    accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 0)).json()
-    job = worker.claim_job("original")
-    assert worker.complete_job(job, "original", {"failure": {"code": "test_failure", "message": "受控执行失败", "retryable": False}}, outcome="failed")
-    original = client.get(f"/rounds/{accepted['round_id']}").json()
-    newer = publish_rule(client, body["files"][0], predecessor=old["id"], title="修订要求")
-    adopt_rule_suite(worker, newer)
-    preparation = client.get(f"/rounds/{original['id']}/reaudit-inputs")
-    assert preparation.status_code == 200, preparation.text
-    prepared = preparation.json()
-    assert prepared["predecessor_id"] == original["id"]
-    assert prepared["files"][0]["preferred_rule_version_id"] == old["id"]
-    assert {row["id"] for row in prepared["files"][0]["rule_options"]} == {old["id"], newer["id"]}
-    command = {**body, "request_id": str(uuid.uuid4()), "predecessor_id": original["id"], "files": [{**body["files"][0], "preferred_rule_version_id": old["id"]}]}
-    next_task = client.post("/audit-tasks", json=command)
-    assert next_task.status_code == 202, next_task.text
-    next_path = f"/audit-tasks/{next_task.json()['id']}"
-    # An unchanged frozen file and its explicit original binding need no new AI guess.
-    process_claimed(worker, worker.claim_job("reuse-binding"), "reuse-binding", rule_ai=NoRecognitionAI())
-    current = client.get(next_path).json()
-    assert current["id"] != accepted["id"]
-    assert current["predecessor_id"] == original["id"]
-    assert current["files"][0]["match"]["rule"]["id"] == old["id"]
-    assert {row["id"] for row in current["files"][0]["rule_options"]} == {old["id"], newer["id"]}
-    # The page matches the recognition receipt to the inputs it sent by their file snapshot: both read the same.
-    assert prepared["files"][0]["file"] == current["files"][0]["file"]
-    confirmation = confirmation_command(client, next_path, 0)
-    new_round = client.post(next_path + "/confirm", json=confirmation)
-    assert new_round.status_code == 201, new_round.text
-    assert client.post(next_path + "/confirm", json=confirmation).json() == new_round.json()
-    frozen = client.get(f"/rounds/{new_round.json()['round_id']}").json()
-    assert frozen["predecessor_id"] == original["id"]
-    # Keeping the original version re-runs the rules and program the original round froze, not the newer adoption.
-    assert [{key: item[key] for key in ("file_id", "file_version_id", "role", "rule_version_id")} for item in frozen["inputs"]] == [
-        {key: item[key] for key in ("file_id", "file_version_id", "role", "rule_version_id")} for item in original["inputs"]
-    ]
-    assert frozen["inputs"][0]["rule"]["id"] == old["id"]
-    assert frozen["inputs"][0]["rule"]["body"] == original["inputs"][0]["rule"]["body"]
-    assert current["files"][0]["match"]["rule"]["body"] == original["inputs"][0]["rule"]["body"]
-    with worker._conn() as conn:
-        executions = {
-            str(rid): execution
-            for rid, execution in conn.execute(
-                "SELECT round_id,rule_execution FROM product.round_inputs WHERE round_id=ANY(%s::uuid[]) AND role='target'",
-                ([original["id"], frozen["id"]],),
-            ).fetchall()
-        }
-        base = conn.execute("SELECT base_revision_id::text FROM product.suite_revisions WHERE id=%s", (executions[original["id"]]["suite_revision_id"],)).fetchone()[0]
-    assert base == old["body"]["suite_revision_id"]
-    assert executions[frozen["id"]]["suite_revision_id"] == executions[original["id"]]["suite_revision_id"]
-    assert executions[frozen["id"]]["binding"] == executions[original["id"]]["binding"]
-    assert frozen["findings"] == []
-    assert client.get(f"/rounds/{original['id']}").json() == original
-
-
 @pytest.mark.parametrize("rule_choice", ["original", "current", "auto"])
-def test_reaudit_replacement_respects_the_explicit_rule_choice(matched_task, rule_choice):
+def test_reaudit_replacement_uses_current_release(matched_task, publish_control_plan_release, rule_choice):
     client, worker, path, body, old = matched_task
     accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 0)).json()
     assert client.get(f"/rounds/{accepted['round_id']}/reaudit-inputs").status_code == 409
     job = worker.claim_job("old")
     worker.complete_job(job, "old", {"failure": {"code": "test", "message": "受控失败", "retryable": False}}, outcome="failed")
     original_round = client.get(f"/rounds/{accepted['round_id']}").json()
-    newer = publish_rule(client, body["files"][0], predecessor=old["id"])
-    adopt_rule_suite(worker, newer)
+    newer = publish_control_plan_release("修订要求", "必须填写可追溯的零件号")
     expected_rule = old["id"] if rule_choice == "original" else newer["id"]
     replacement = checked_file(client, worker, "补件.xlsx")
     original = body["files"][0]
@@ -1499,6 +1467,9 @@ def test_reaudit_replacement_respects_the_explicit_rule_choice(matched_task, rul
     forged = {**command, "files": [command["files"][0], {**command["files"][1], "replacement_of_file_version_id": str(uuid.uuid4())}]}
     assert client.post("/audit-tasks", json=forged).status_code == 400
     task = client.post("/audit-tasks", json=command)
+    if rule_choice == "original":
+        assert task.status_code == 409 and task.json() == {"error": "rule_candidate_expired"}
+        return
     assert task.status_code == 202, task.text
     process_claimed(worker, worker.claim_job("replacement"), "replacement", rule_ai=MetadataAI())
     next_path = f"/audit-tasks/{task.json()['id']}"
@@ -1507,7 +1478,7 @@ def test_reaudit_replacement_respects_the_explicit_rule_choice(matched_task, rul
     assert actual["replacement_of_file_version_id"] == original["file_version_id"]
     assert actual["match"]["rule"]["id"] == expected_rule
     assert actual.get("preferred_rule_version_id") == (expected_rule if rule_choice != "auto" else None)
-    assert {row["id"] for row in actual["rule_options"]} == {old["id"], newer["id"]}
+    assert {row["id"] for row in actual["rule_options"]} == {old["id"]}
     result = client.post(next_path + "/confirm", json=confirmation_command(client, next_path, 0))
     assert result.status_code == 201, result.text
     frozen = client.get(f"/rounds/{result.json()['round_id']}").json()
@@ -1519,8 +1490,7 @@ def test_reaudit_replacement_respects_the_explicit_rule_choice(matched_task, rul
                 "SELECT round_id,rule_execution FROM product.round_inputs WHERE round_id=ANY(%s::uuid[]) AND role='target'", ([accepted["round_id"], frozen["id"]],)
             ).fetchall()
         }
-    # Only the kept original version re-runs the original round's frozen program.
-    assert (executed[frozen["id"]] == executed[accepted["round_id"]]) == (rule_choice == "original")
+    assert executed[frozen["id"]] != executed[accepted["round_id"]]
     assert client.get(path).json()["files"][0]["file"]["id"] == original["file_version_id"]
     assert client.get(f"/rounds/{accepted['round_id']}").json() == original_round
 
@@ -1532,7 +1502,6 @@ def test_excluded_reaudit_replacement_retains_its_binding_across_readback_and_re
     worker.complete_job(worker.claim_job("old"), "old", {"failure": {"code": "test", "message": "受控失败", "retryable": False}}, outcome="failed")
     original_round = client.get(f"/rounds/{accepted['round_id']}").json()
     usage = usage_of(worker, client)
-    newer = publish_rule(client, body["files"][0], predecessor=old["id"])
     replacement = checked_file(client, worker, "暂不选择的补件.xlsx")
     original = {**body["files"][0], "preferred_rule_version_id": old["id"]}
     excluded = {
@@ -1549,13 +1518,13 @@ def test_excluded_reaudit_replacement_retains_its_binding_across_readback_and_re
     assert response.status_code == 202, response.text
     next_path = f"/audit-tasks/{response.json()['id']}"
     # Exclusion is not authority to create another classification job.
-    process_claimed(worker, worker.claim_job("unchanged-original"), "unchanged-original", rule_ai=NoRecognitionAI())
+    process_claimed(worker, worker.claim_job("unchanged-original"), "unchanged-original", rule_ai=MetadataAI())
     assert worker.claim_job("no-excluded-analysis") is None
     current = client.get(next_path).json()
     assert current["files"][0]["replacement_of_file_version_id"] == original["file_version_id"]
     assert current["files"][0]["selection"] == selection
     assert current["files"][0]["removal_reason"] == excluded["removal_reason"]
-    assert {rule["id"] for rule in current["files"][0]["rule_options"]} == {old["id"], newer["id"]}
+    assert {rule["id"] for rule in current["files"][0]["rule_options"]} == {old["id"]}
     selected = {**excluded, "selection": "selected", "removal_reason": None}
     removed = {**original, "selection": "removed", "removal_reason": "本次使用补件替换"}
     revise = {**command, "request_id": str(uuid.uuid4()), "task_id": current["id"], "expected_revision": 0, "files": [removed, selected]}
@@ -1585,7 +1554,7 @@ def test_excluded_replacement_survives_removal_of_its_receipt_anchor_at_acceptan
     job = worker.claim_job("unmatched-anchor")
     assert job.payload["source_file_version_id"] == anchor["file_version_id"]
     assert worker.complete_job(job, "unmatched-anchor", {"source_file_version_id": anchor["file_version_id"], "matching_status": "unmatched"})
-    process_claimed(worker, worker.claim_job("original"), "original", rule_ai=NoRecognitionAI())
+    process_claimed(worker, worker.claim_job("original"), "original", rule_ai=MetadataAI())
     assert worker.claim_job("no-excluded-analysis") is None
     next_round = client.post(next_path + "/confirm", json=confirmation_command(client, next_path, 0))
     assert next_round.status_code == 201, next_round.text
@@ -1603,7 +1572,6 @@ def test_reaudit_source_authorization_and_scope_cannot_be_bypassed(matched_task,
     accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 0)).json()
     worker.complete_job(worker.claim_job("old"), "old", {"failure": {"code": "test", "message": "受控失败", "retryable": False}}, outcome="failed")
     original = client.get(path).json()
-    publish_rule(client, body["files"][0], predecessor=old["id"])
     command = {
         **body,
         "request_id": str(uuid.uuid4()),
@@ -1631,9 +1599,9 @@ def test_reaudit_source_authorization_and_scope_cannot_be_bypassed(matched_task,
     assert [row["id"] for row in client.get("/audit-tasks").json()["tasks"]] == [original["id"]]
 
 
-def test_unrelated_task_cannot_pin_a_superseded_rule(matched_task):
+def test_unrelated_task_cannot_pin_a_superseded_rule(matched_task, publish_control_plan_release):
     client, worker, _path, body, old = matched_task
-    publish_rule(client, body["files"][0], predecessor=old["id"])
+    publish_control_plan_release("修订要求", "必须填写可追溯的零件号")
     command = {**body, "request_id": str(uuid.uuid4()), "files": [{**body["files"][0], "preferred_rule_version_id": old["id"]}]}
     denied = client.post("/audit-tasks", json=command)
     assert denied.status_code == 409
@@ -1641,24 +1609,25 @@ def test_unrelated_task_cannot_pin_a_superseded_rule(matched_task):
     assert rounds_of(worker, client) == []
 
 
-def test_explicit_candidate_resolves_ambiguity_without_selecting_the_first_rule(task_system):
+def test_only_the_released_rule_can_be_selected_explicitly(task_system, released_control_plan):
     client, worker = task_system
     file = checked_file(client, worker)
-    publish_rule(client, file, title="规则 A")
-    chosen = publish_rule(client, file, title="规则 B")
-    body = {"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [{**file, "preferred_rule_version_id": chosen["id"]}]}
-    task = client.post("/audit-tasks", json=body)
+    authored = publish_rule(client, file, title="开发中的规则")
+    request = {"request_id": str(uuid.uuid4()), "customer_preference": "理想"}
+    refused = client.post("/audit-tasks", json={**request, "files": [{**file, "preferred_rule_version_id": authored["id"]}]})
+    assert refused.status_code == 409 and refused.json() == {"error": "rule_candidate_expired"}
+    task = client.post("/audit-tasks", json={**request, "files": [{**file, "preferred_rule_version_id": released_control_plan["id"]}]})
     assert task.status_code == 202
     process_claimed(worker, worker.claim_job("explicit"), "explicit", rule_ai=MetadataAI())
     current = client.get(f"/audit-tasks/{task.json()['id']}").json()
-    assert current["files"][0]["match"]["rule"]["id"] == chosen["id"]
+    assert current["files"][0]["match"]["rule"]["id"] == released_control_plan["id"]
 
 
-def test_native_preparation_ambiguity_is_resolved_by_explicit_rematching_before_freezing(task_system):
+def test_native_preparation_freezes_the_released_rule_after_an_explicit_rematch(task_system, released_control_plan):
     client, worker = task_system
     file = checked_file(client, worker)
     first = publish_rule(client, file, title="规则 A")
-    chosen = publish_rule(client, file, title="规则 B")
+    chosen = released_control_plan
     preparation = upload_preparation([file])
     draft_id = str(uuid.uuid4())
     draft_path = f"/drafts/{draft_id}"
@@ -1675,15 +1644,8 @@ def test_native_preparation_ambiguity_is_resolved_by_explicit_rematching_before_
     assert task["id"] == draft_id and task["source_draft_id"] == draft_id and task["input_revision"] == 0
     path = f"/audit-tasks/{draft_id}"
     process_claimed(worker, worker.claim_job("ambiguous-recognition"), "ambiguous-recognition", rule_ai=MetadataAI())
-    ambiguous = client.get(path).json()
-    match = ambiguous["files"][0]["match"]
-    assert match["state"] == "failed" and match["rule"] is None
-    assert match["gaps"] == ["ambiguous_available_rules"]
-    assert {row["id"] for row in match["candidates"]} == {first["id"], chosen["id"]}
-    assert ambiguous["confirmation_basis_digest"] is None
-    invalid = {"request_id": str(uuid.uuid4()), "expected_revision": 0, "expected_confirmation_basis_digest": ambiguous["confirmation_basis_digest"]}
-    refused = client.post(path + "/confirm", json=invalid)
-    assert refused.status_code == 400 and refused.json() == {"error": "invalid_task_confirmation"}
+    preview = client.get(path).json()
+    assert preview["files"][0]["match"]["rule"]["id"] == chosen["id"] != first["id"]
     assert rounds_of(worker, client) == []
 
     rematch = {
@@ -1713,13 +1675,7 @@ def test_native_preparation_ambiguity_is_resolved_by_explicit_rematching_before_
     assert source["rule_version_id"] == chosen["id"] != first["id"]
     assert source["rule"]["id"] == chosen["id"]
     assert source["rule"]["body"]["rules"] == chosen["body"]["rules"]
-    with worker._conn() as conn:
-        execution = conn.execute("SELECT rule_execution FROM product.round_inputs WHERE round_id=%s AND role='target'", (frozen["id"],)).fetchone()[0]
-        base = conn.execute("SELECT base_revision_id::text FROM product.suite_revisions WHERE id=%s", (execution["suite_revision_id"],)).fetchone()[0]
-    # The chosen rule's generated program runs, built on that rule's own revision.
-    assert base == chosen["body"]["suite_revision_id"]
-    assert execution["binding"]["entrypoints"] == {}
-    assert source["rule"]["body"]["checker_binding"] == {}
+    assert source["rule"]["body"]["checker_binding"] == {"1": "checker:check"}
     assert client.post(path + "/confirm", json=confirmation).json()["round_id"] == frozen["id"]
     restored = client.get(draft_path).json()
     assert restored["id"] == draft_id and restored["task_id"] == draft_id
@@ -1772,8 +1728,8 @@ def test_concurrent_creation_coalesces_and_changed_inputs_cannot_replace_it(task
 
 def test_rematching_keeps_the_task_and_ignores_a_previous_revision_result(task_system):
     client, worker = task_system
-    first = checked_file(client, worker)
-    replacement = checked_file(client, worker, "新版控制计划.xlsx")
+    first = checked_file(client, worker, "附件.xlsx", "说明附件")
+    replacement = checked_file(client, worker, "新版说明.xlsx", "说明附件")
     body = {"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [first, replacement]}
     task = client.post("/audit-tasks", json=body).json()
     old_jobs = [worker.claim_job("old") for _ in range(2)]
@@ -1791,7 +1747,7 @@ def test_rematching_keeps_the_task_and_ignores_a_previous_revision_result(task_s
         assert worker.complete_job(job, "old", {"source_file_version_id": job.payload["source_file_version_id"], "matching_status": "unmatched"})
     path = f"/audit-tasks/{task['id']}"
     assert client.get(path).json() == current
-    process_claimed(worker, worker.claim_job("new"), "new", rule_ai=MetadataAI())
+    process_claimed(worker, worker.claim_job("new"), "new", rule_ai=UnknownTypeAI())
     recovered = client.get(path).json()
     assert recovered["state"] == "pending_confirm"
     assert recovered["files"][1]["match"]["state"] == "unmatched"
@@ -1829,17 +1785,17 @@ def test_recognition_receipts_survive_lost_responses_and_keep_their_original_rev
 
 def test_competing_revisions_and_stale_zero_match_end_cannot_replace_current_input(task_system):
     client, worker = task_system
-    file = checked_file(client, worker)
+    file = checked_file(client, worker, "附件.xlsx", "说明附件")
     body = {"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file]}
     task = client.post("/audit-tasks", json=body).json()
-    process_claimed(worker, worker.claim_job("initial"), "initial", rule_ai=MetadataAI())
+    process_claimed(worker, worker.claim_job("initial"), "initial", rule_ai=UnknownTypeAI())
     revisions = [{**body, "task_id": task["id"], "expected_revision": 0, "request_id": str(uuid.uuid4()), "customer_preference": customer} for customer in ("UAES", "蔚来")]
     with ThreadPoolExecutor(max_workers=2) as pool:
         replies = list(pool.map(lambda item: client.post("/audit-tasks", json=item), revisions))
     assert sorted(reply.status_code for reply in replies) == [202, 409]
     loser = next(reply for reply in replies if reply.status_code == 409)
     assert loser.json() == {"error": "task_revision_conflict"}
-    process_claimed(worker, worker.claim_job("current"), "current", rule_ai=MetadataAI())
+    process_claimed(worker, worker.claim_job("current"), "current", rule_ai=UnknownTypeAI())
     path = f"/audit-tasks/{task['id']}"
     current = client.get(path).json()
     assert current["input_revision"] == 1
@@ -1908,7 +1864,7 @@ def test_recognition_request_collision_does_not_expose_another_tenants_job(task_
 
 def test_unselected_and_removed_files_keep_provenance_without_recognition(task_system):
     client, worker = task_system
-    files = [checked_file(client, worker, name) for name in ("控制计划.xlsx", "未选择.xlsx", "已移除.xlsx")]
+    files = [checked_file(client, worker, name) for name in ("说明附件.xlsx", "未选择.xlsx", "已移除.xlsx")]
     files[1]["selection"] = "unselected"
     files[2].update(selection="removed", removal_reason="本次不审核")
     body = {"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": files}
@@ -1920,29 +1876,10 @@ def test_unselected_and_removed_files_keep_provenance_without_recognition(task_s
     job = worker.claim_job("recognition")
     assert job.payload["source_file_version_id"] == files[0]["file_version_id"]
     assert worker.claim_job("not-selected") is None
-    process_claimed(worker, job, "recognition", rule_ai=MetadataAI())
+    process_claimed(worker, job, "recognition", rule_ai=UnknownTypeAI())
     path = f"/audit-tasks/{task['id']}"
     assert client.get(path).json()["estimated_points"] == 0
     assert client.post(path + "/end", json={"expected_revision": 0}).status_code == 200
-
-
-def adopt_rule_suite(worker, rule):
-    """Uploading a successor does not select it for new audit rounds."""
-    api = build_product_store(worker.settings, objects=worker.objects, role="api")
-    principal = api.principal_for_fixture("alice")
-    releases = SuiteReleaseStore(api.settings, api.objects, role="api")
-    key = rule["body"]["suite_key"]
-    active = releases.active(principal, key)
-    # Adopting a successor means adopting its generated program, built on the successor's rules.
-    program = releases.suites.create_revision(
-        tenant_id=principal.tenant_id,
-        suite_key=key,
-        files={"checker.py": b'"""Unbound test program."""\n'},
-        created_by=principal.user_id,
-        base_revision_id=rule["body"]["suite_revision_id"],
-        related_suite_keys=(),
-    )
-    return releases.publish(principal, key, program.id, active["revision"], str(uuid.uuid4()), True)
 
 
 def publish_rule(client, file, *, predecessor=None, title="客户控制计划", document_type="控制计划"):
@@ -1960,11 +1897,12 @@ def publish_rule(client, file, *, predecessor=None, title="客户控制计划", 
     return response.json()
 
 
-def test_explicit_customer_scope_and_reference_survive_acceptance_and_recovery(task_system):
+def test_authoring_scope_is_retained_but_only_released_rules_enter_the_round(task_system, released_control_plan):
     client, worker = task_system
     worker.settings.usage_charge_enabled = False
     target = checked_file(client, worker)
     reference = checked_file(client, worker, "特殊特性清单.xlsx", "过程特殊特性清单")
+    reference["reference_only"] = True
     first = publish_rule(client, target)
     declaration = {"title": first["title"], "body": {**first["body"], "customers": []}, "source_file_version_id": target["file_version_id"], "predecessor_id": first["id"]}
     legacy = client.post("/rules", json=declaration).json()
@@ -1999,7 +1937,7 @@ def test_explicit_customer_scope_and_reference_survive_acceptance_and_recovery(t
     path = f"/audit-tasks/{task['id']}"
     matched = client.get(path).json()
     assert [row["match"]["state"] for row in matched["files"]] == ["matched", "reference"]
-    assert matched["files"][0]["match"]["rule"]["id"] == confirmed["id"]
+    assert matched["files"][0]["match"]["rule"]["id"] == released_control_plan["id"]
     assert matched["estimated_points"] == 500
     command = confirmation_command(client, path, 0)
     response = client.post(path + "/confirm", json=command)
@@ -2011,7 +1949,7 @@ def test_explicit_customer_scope_and_reference_survive_acceptance_and_recovery(t
     assert client.post(path + "/confirm", json=command).json() == accepted
     round = client.get(f"/rounds/{accepted['round_id']}").json()
     assert {row["file_version_id"]: (row["role"], (row["rule"] or {}).get("id")) for row in round["inputs"]} == {
-        target["file_version_id"]: ("target", confirmed["id"]),
+        target["file_version_id"]: ("target", released_control_plan["id"]),
         reference["file_version_id"]: ("reference", None),
     }
     assert usage_of(worker, client) == []
@@ -2076,13 +2014,13 @@ def test_scope_only_version_inherits_legacy_citations_without_claiming_new_verif
         assert rejected.json()["error"] == "rule_source_unverified"
 
 
-def test_two_tasks_bind_their_own_jobs_and_candidate_versions(task_system):
+def test_two_tasks_do_not_silently_change_a_previous_matching_receipt(task_system, publish_control_plan_release):
     client, worker = task_system
     file = checked_file(client, worker)
-    old = publish_rule(client, file)
+    publish_control_plan_release()
     body = {"customer_preference": "理想", "files": [file]}
     first = client.post("/audit-tasks", json={**body, "request_id": str(uuid.uuid4())}).json()
-    new = publish_rule(client, file, predecessor=old["id"], title="客户控制计划第二版")
+    new = publish_control_plan_release("客户控制计划第二版", "必须填写可追溯的零件号")
     second = client.post("/audit-tasks", json={**body, "request_id": str(uuid.uuid4())}).json()
     first_job = worker.claim_job("first")
     second_job = worker.claim_job("second")
@@ -2093,22 +2031,22 @@ def test_two_tasks_bind_their_own_jobs_and_candidate_versions(task_system):
     assert second_result["files"][0]["match"]["rule"]["id"] == new["id"]
     process_claimed(worker, first_job, "first", rule_ai=MetadataAI())
     first_result = client.get(first_path).json()
-    assert first_result["files"][0]["match"]["rule"]["id"] == old["id"]
+    assert "rule_candidate_expired" in first_result["files"][0]["match"]["gaps"]
     assert first_result["files"][0]["match"]["metadata"]["part_number"] == "P-1"
-    assert first_result["estimated_points"] == 500
+    assert first_result["estimated_points"] is None
     assert client.get(second_path).json() == second_result
     assert client.post(first_path + "/end", json={"expected_revision": 0}).status_code == 409
     assert client.get(first_path).json() == first_result
     assert client.get(first_path.upper().replace("/AUDIT-TASKS/", "/audit-tasks/")).json() == first_result
 
 
-def test_three_document_types_match_their_own_rules_without_accepting_an_audit(task_system):
+def test_three_document_types_match_their_own_rules_without_accepting_an_audit(task_system, publish_control_plan_release):
     client, worker = task_system
     files, rules = [], []
-    for document_type in ("PFMEA", "控制计划", "过程流程图"):
+    for document_type, group in (("PFMEA", "L07"), ("控制计划", "L08"), ("过程流程图", "L11")):
         file = checked_file(client, worker, document_type + ".xlsx", document_type)
         files.append(file)
-        rules.append(publish_rule(client, file, title="客户" + document_type, document_type=document_type))
+        rules.append(publish_control_plan_release("客户" + document_type, group=group))
     response = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": files})
     assert response.status_code == 202
     task = response.json()
@@ -2125,16 +2063,14 @@ def test_three_document_types_match_their_own_rules_without_accepting_an_audit(t
 
 
 @pytest.mark.parametrize("source_missing", [False, True], ids=["readable-ng", "source-read-error"])
-def test_confirmation_freezes_three_matched_targets_once_and_restores_the_same_round(task_system, source_missing, core_system):
+def test_confirmation_freezes_three_matched_targets_once_and_restores_the_same_round(task_system, source_missing, publish_control_plan_release):
     client, worker = task_system
     worker.settings.usage_charge_enabled = False
     files, rules = [], []
-    for document_type in ("PFMEA", "控制计划", "过程流程图"):
+    for document_type, group in (("PFMEA", "L07"), ("控制计划", "L08"), ("过程流程图", "L11")):
         file = checked_file(client, worker, document_type + ".xlsx", document_type)
         files.append(file)
-        rules.append(publish_rule(client, file, title="客户" + document_type, document_type=document_type))
-    for rule in rules:
-        core_system.adopt(worker, rule["id"], PART_NUMBER_CHECKER)
+        rules.append(publish_control_plan_release("客户" + document_type, group=group))
     task = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": files}).json()
     for _ in files:
         process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
@@ -2151,7 +2087,7 @@ def test_confirmation_freezes_three_matched_targets_once_and_restores_the_same_r
     assert {row["file_version_id"]: row["rule_version_id"] for row in round["inputs"]} == {file["file_version_id"]: rule["id"] for file, rule in zip(files, rules)}
     assert all(row["role"] == "target" for row in round["inputs"])
     assert all(row["audit"]["round_id"] == accepted["round_id"] for row in accepted["files"])
-    core_system.adopt(worker, rules[0]["id"], PART_NUMBER_CHECKER + "\n# New immutable program after admission\n")
+    publish_control_plan_release(group="L07", checker_source=PART_NUMBER_CHECKER + "\n# New immutable program after admission\n")
     assert client.post(path + "/confirm", json=command).json() == accepted
     client.cookies.clear()
     assert client.post("/isolated-dev/sessions", json={"subject": "alice"}).status_code == 200
@@ -2190,11 +2126,10 @@ def test_confirmation_freezes_three_matched_targets_once_and_restores_the_same_r
     assert_task_summary(summaries[0], finished)
 
 
-def test_tenant_peer_reads_the_task_round_and_original_but_cannot_change_them(task_system):
+def test_tenant_peer_reads_the_task_round_and_original_but_cannot_change_them(task_system, released_control_plan):
     client, worker = task_system
     worker.settings.usage_charge_enabled = False
     file = checked_file(client, worker)
-    publish_rule(client, file)
     task = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file]}).json()
     process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
     path = f"/audit-tasks/{task['id']}"
@@ -2239,19 +2174,17 @@ def test_task_creation_requires_the_exact_completed_file_validation_receipt(task
     assert client.get("/audit-tasks").json()["tasks"] == []
 
 
-def test_ambiguous_rules_are_not_reported_as_definitive_zero_match(task_system):
+def test_authoring_duplicates_do_not_make_released_matching_ambiguous(task_system, released_control_plan):
     client, worker = task_system
     file = checked_file(client, worker)
-    first = publish_rule(client, file)
-    second = publish_rule(client, file, title="另一套同时生效的客户控制计划")
+    publish_rule(client, file)
+    publish_rule(client, file, title="另一套草稿控制计划")
     task = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file]}).json()
     process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
     path = f"/audit-tasks/{task['id']}"
     recovered = client.get(path).json()
-    assert recovered["files"][0]["match"]["state"] == "failed"
-    assert recovered["files"][0]["match"]["gaps"] == ["ambiguous_available_rules"]
-    assert {row["id"]: row["title"] for row in recovered["files"][0]["match"]["candidates"]} == {rule["id"]: rule["title"] for rule in (first, second)}
-    assert recovered["estimated_points"] is None
+    assert recovered["files"][0]["match"]["state"] == "matched"
+    assert recovered["files"][0]["match"]["rule"]["id"] == released_control_plan["id"]
     assert client.post(path + "/end", json={"expected_revision": 0}).status_code == 409
     assert rounds_of(worker, client) == []
 
@@ -2259,6 +2192,7 @@ def test_ambiguous_rules_are_not_reported_as_definitive_zero_match(task_system):
 def test_reference_only_task_can_end_without_a_round_report_or_charge(task_system):
     client, worker = task_system
     file = checked_file(client, worker, "特殊特性清单.xlsx", "过程特殊特性清单")
+    file["reference_only"] = True
     task = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file]}).json()
     process_claimed(worker, worker.claim_job("reference-only"), "reference-only", rule_ai=MetadataAI())
     path = "/audit-tasks/" + task["id"]
@@ -2336,10 +2270,9 @@ def test_failed_and_unknown_recognition_are_not_definitive_zero_matches(task_sys
     assert rounds_of(worker, client) == []
 
 
-def test_user_can_end_after_unselecting_all_matched_targets(task_system):
+def test_user_can_end_after_unselecting_all_matched_targets(task_system, released_control_plan):
     client, worker = task_system
     file = checked_file(client, worker)
-    publish_rule(client, file)
     task = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file]}).json()
     process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
     path = f"/audit-tasks/{task['id']}"
@@ -2359,10 +2292,9 @@ def test_user_can_end_after_unselecting_all_matched_targets(task_system):
     assert usage_of(worker, client) == []
 
 
-def test_zero_target_end_rejects_foreign_or_stale_selection_intent(task_system):
+def test_zero_target_end_rejects_foreign_or_stale_selection_intent(task_system, released_control_plan):
     client, worker = task_system
     file = checked_file(client, worker)
-    publish_rule(client, file)
     task = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file]}).json()
     process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
     path = f"/audit-tasks/{task['id']}"
