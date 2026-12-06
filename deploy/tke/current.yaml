@@ -931,7 +931,7 @@ spec:
         - name: seed-suites
           image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:cac444deb9f20f5b01755d75d90cd905627d553fa3ac2617d33aaee13881a64b
           imagePullPolicy: IfNotPresent
-          command: ["python", "-m", "product.seed_standard_suites", "--apply", "--publish-defaults"]
+          command: ["python", "-m", "product.seed_standard_suites", "--apply", "--verify-release"]
           envFrom:
             - configMapRef:
                 name: ppap-current

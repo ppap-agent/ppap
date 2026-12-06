@@ -64,6 +64,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
                 "task_not_ready",
                 "target_required",
                 "rule_candidate_expired",
+                "repository_checker_not_installed",
                 "reaudit_rule_unavailable",
                 "reaudit_source_not_finished",
                 "reaudit_scope_changed",
@@ -82,11 +83,13 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
         return JSONResponse({"error": code}, status_code=status)
 
     @app.get("/rules", response_model=wc.RulesList)
-    def rules_list(request: Request) -> JSONResponse:
+    def rules_list(request: Request, for_audit: bool = False) -> JSONResponse:
         principal, denied = require_principal(request)
         if denied:
             return denied
-        # The rules new tasks may use: a registered customer's rule outside its type set M is not listed.
+        if for_audit:
+            return JSONResponse({"rules": store.audit_rule_choices(principal.tenant_id)})
+        # The authoring catalog is not the set of available audit inputs.
         return JSONResponse({"rules": [rule for rule in store.list_rules(principal.tenant_id, catalog=True) if in_type_set(rule)]})
 
     @app.get("/audit-archive", response_model=wc.AuditArchivePage)

@@ -100,7 +100,7 @@ class TkeCurrentDeployTests(unittest.TestCase):
         self.assertIn("sh /migrations/apply.sh", init_command)
         # Every deploy loads the release's checker leaves into the official Suite rows new rounds run.
         seed = next(container for doc in docs if doc.get("metadata", {}).get("name") == "ppap-current-seed-suites" for container in _containers(doc) if container.get("name") == "seed-suites")
-        self.assertEqual(seed["command"], ["python", "-m", "product.seed_standard_suites", "--apply", "--publish-defaults"])
+        self.assertEqual(seed["command"], ["python", "-m", "product.seed_standard_suites", "--apply", "--verify-release"])
 
         command = "\n".join(worker.get("args") or [])
         self.assertIn('until [ -S "$PPAP_DEEP_CONTROLLER_SOCKET" ]', command)

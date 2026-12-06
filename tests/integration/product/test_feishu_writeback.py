@@ -386,7 +386,7 @@ class FeishuWritebackTests(unittest.TestCase):
         self.store = self.auth_store(self.settings)
         self.store.seed_isolated_dev()
         self.core_system.install(self.store)
-        self.core_system.adopt_presence(self.store)
+        self.released_rule = self.core_system.release_presence(self.store)
         self.feishu = _WritebackMock()
         self.http = httpx.Client(transport=httpx.MockTransport(self.feishu.handler))
         self.client = TestClient(
@@ -452,7 +452,7 @@ class FeishuWritebackTests(unittest.TestCase):
         """Accept one uploaded workbook, naming the document to write back to; return its round."""
         version = self._upload(filename, self.core_system.workbook())
         target = {"provider": "feishu", "object_kind": "docx", "object_ref": "docx-token"} if writeback else None
-        return self.audit_round(self.store, self.store.principal_for_fixture("alice"), {version["id"]: RULE_A}, writeback_target=target)["id"]
+        return self.audit_round(self.store, self.store.principal_for_fixture("alice"), {version["id"]: self.released_rule}, writeback_target=target)["id"]
 
     def _take(self, job_id: str):
         return self.claim_job_exactly(self.store, job_id)
@@ -577,7 +577,7 @@ class FeishuWritebackTests(unittest.TestCase):
         round_id = self._complete_round()
         version = self._upload("again.xlsx", self.core_system.workbook("again"))
         # The re-audit names no document of its own; it keeps the one its predecessor writes back to.
-        accepted = self.audit_round(self.store, self.store.principal_for_fixture("alice"), {version["id"]: RULE_A}, predecessor_id=round_id)
+        accepted = self.audit_round(self.store, self.store.principal_for_fixture("alice"), {version["id"]: self.released_rule}, predecessor_id=round_id)
         claimed = self._take(self._audit_job(accepted["id"]))
         self.assertIsNotNone(claimed)
         guest_calls = self.core_system.calls

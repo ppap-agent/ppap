@@ -1,6 +1,6 @@
 # Tests
 
-本文件记录测试归属和运行入口；CI 执行范围由 [Tests workflow](../.github/workflows/tests.yml) 定义。
+本文件记录测试归属和运行入口；CI 执行范围由 [Tests workflow](../.github/workflows/tests.yml) 定义。GitHub Actions 依赖固定到完整的不可变 commit SHA；任务只使用 GitHub 托管的 `ubuntu-24.04`。
 
 ## Ownership
 
@@ -94,11 +94,9 @@ tests/corpus/in-app-image.sh -m corpus_contracts.candidate_run <候选叶子目�
 
 ### 官方 Suite 验证与发布
 
-官方 Suite 的安装、回归与发布是三个动作。仓库自带的目录叶子已离线验证，`product.seed_standard_suites --apply --publish-defaults` 在入库后把叶子设为官方默认（`repository_default`，不需要语料证明行；哪些指针随部署切换见 [deploy/tke/README](../deploy/tke/README.md#更新镜像或应用清单)），关联叶子先发布；企业未自选时自动跟随，显示为已验证。`product.seed_standard_suites --apply` 只保存 `checkers/<客户>/<规则组>/` 目录叶子的不可变候选。平台以 migrator 角色调用 `SuiteReleaseStore.record_official_validation` 保存独立回归证明，再调用 `publish_official(revision_id, expected_revision=..., expected_validation_revision=...)` 发布；发布前用 `official_active(suite_key)` 读取官方指针修订（首次为 0）。发布在同一事务内重查证明、当前关联 Suite、共享库版本及对象字节，并以 CAS 更新唯一官方指针。验证或保存新候选不会替换当前官方版本；回滚也须显式发布准确旧版本。
+线上新审核的发布入口见 [TKE 部署读回](../deploy/tke/README.md#更新镜像或应用清单)，只认部署镜像带来的仓库规则和程序。以下显式验证、指针和发布命令属于开发工作区，不改变新审核使用的发布件。旧轮次仍可按固定 revision 读取。
 
-首次启用先按关联依赖顺序验证并发布官方 Suite，再受理跟随官方版本的审核。既有 latest 或验证记录不被当作发布批准，未激活的官方源仍可按 revision 查看。没有固定企业版本的租户仅跟随已发布官方指针，企业明确固定某个官方或企业 revision 后不会被后续官方发布覆盖。显式发布只影响之后的新 Round，已冻结 Round 继续使用原修订。
-
-`python -m scripts.official_suites` 是平台侧的显式发布工具，使用已有 Suite validation 和 official head，不新增发布台账。普通 corpus 测试通过、known-gap 放行或官方来源标签都不算发布证明。默认读取当前配置；执行前必须确认是本次授权的环境，开发测试不能借此操作生产。
+`python -m scripts.official_suites` 使用已有 Suite validation 和 official head，不新增验证台账。普通 corpus 测试通过、known-gap 放行或官方来源标签都不算发布证明。默认读取当前配置；执行前必须确认是本次授权的环境，开发测试不能借此操作生产。
 
 ```sh
 # 执行全部对应样本，但不写验证或发布默认版本。

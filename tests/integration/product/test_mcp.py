@@ -32,17 +32,6 @@ from worker import process_claimed
 pytestmark = pytest.mark.usefixtures("generated_rules")
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-# The 控制计划 rule an operator publishes on the web; MCP never changes the rules an audit uses.
-MCP_RULE = "00000000-0000-4000-8000-00000000c0de"
-RULE_BODY = {
-    "kind": "engine",
-    "type": "控制计划",
-    "rule_profile": "v3",
-    "customers": ["理想"],
-    "models": [],
-    "parts": [],
-    "rules": [{"id": "1", "category": "身份", "priority": None, "rule_to_check": "必须填写零件号", "type_of_rule": "table"}],
-}
 TOOLS = {
     "find_submissions",
     "prepare_audit",
@@ -335,16 +324,6 @@ class MetadataAI:
         return AIResult({"customer": "测试客户", "model": "M1", "part": "零件A", "part_number": "P-1"})
 
 
-def operator_rule(store, core_system, source_version_id, *, adopt=True):
-    """Publish the 控制计划 rule once per test, as an operator does on the web."""
-    principal = store.principal_for_fixture("alice")
-    if store.get_rule(principal.tenant_id, MCP_RULE) is None:
-        store.publish_rule(principal, "MCP 测试规则", RULE_BODY, source_version_id, request_id=MCP_RULE)
-        if adopt:
-            core_system.adopt_presence(store, MCP_RULE)
-    return MCP_RULE
-
-
 FOLDER = "https://example.feishu.cn/drive/folder/fldPpapTest1"
 
 
@@ -449,7 +428,7 @@ def until(client, token, task, *phases):
     raise AssertionError(seen)
 
 
-def prepared_folder(client, store, token, core_system, worker, *, adopt=True):
+def prepared_folder(client, store, token, core_system, worker):
     """prepare_audit on the folder, with the worker doing the checking and recognising it asks for."""
     ask = str(uuid4())
     seen = call(client, token, "prepare_audit", request_id=ask, source=FOLDER, customer="理想")
@@ -462,7 +441,7 @@ def prepared_folder(client, store, token, core_system, worker, *, adopt=True):
         time.sleep(0.1)
         seen = call(client, token, "get_task", task_id=task)
     assert seen["result"]["phase"] == "preparing" and seen["next"]["kind"] == "wait", seen
-    operator_rule(store, core_system, versions[0], adopt=adopt)
+    core_system.release_presence(store)
     work(worker, "mcp-check")
     work(worker, "mcp-match", rule_ai=MetadataAI())
     return task, ask, versions[0]
@@ -493,7 +472,7 @@ def test_a_feishu_folder_is_prepared_confirmed_and_audited_and_an_interruption_c
     worker = build_product_store(store.settings, objects=store.objects, role="worker")
     drive = Drive(plan=("control-plan.xlsx", book("控制计划", "测试客户", "零件号 P-1")), broken=("broken.xlsx", None))
     with folder_client(store, drive) as (_, client, token, _):
-        task, ask, version = prepared_folder(client, store, token, core_system, worker, adopt=False)
+        task, ask, version = prepared_folder(client, store, token, core_system, worker)
         seen = until(client, token, task, "awaiting_decision")
         # One file failed: it is an issue with its own choices; the other is recognised, prechecked and waiting.
         blocking = [issue for issue in seen["issues"] if issue["blocking"]]

@@ -85,7 +85,6 @@ from product.identity import (
 from product.rules import (
     FILE_PREPARATION_KINDS,
     customer_scope,
-    latest_rule_versions,
     normalize_rule_body,
     rule_parse_request,
     rule_parse_view,
@@ -1198,52 +1197,54 @@ class AuthStore:
             },
         }
 
-    def _kept_reaudit_targets(self, conn, principal: Principal, predecessor_id: str | None, rows: list[tuple[str, str, str | None]]) -> dict:
-        """Targets whose person kept a superseded rule version get the previous round's frozen rules and program.
+    @staticmethod
+    def _repository_audit_rules(conn, tenant_id: str, customer: str, *, require_complete: bool = True) -> list[dict]:
+        """Only this image's product presets may match a new audit."""
+        from audit.presets import preset_rule_body
 
-        rows are (file_version_id, source_file_version_id, rule_version_id); only the source's own rule is kept.
-        """
-        if not predecessor_id:
-            return {}
-        current = {rule["id"] for rule in latest_rule_versions(self._list_rules(conn, principal.tenant_id))}
-        rows = [row for row in rows if row[2] and row[2] not in current]
-        if not rows:
-            return {}
-        from product.store.suites import SuiteStore
+        from product.customers import in_type_set
+        from product.store.suites import repository_leaves
 
-        source = self._reaudit_source(conn, principal, predecessor_id)
-        snapshot = SuiteStore(self.settings, self.objects, self.role).read_snapshot(predecessor_id, principal.tenant_id, conn=conn)
-        frozen = {target.file_version_id: target for target in snapshot.targets} if snapshot else {}
-        kept = {}
-        for vid, source_vid, rule_id in rows:
-            if source["inputs"].get(source_vid, {}).get("rule_id") != rule_id:
-                continue
-            # None: the previous round froze no program for it, so the kept version cannot run.
-            kept[vid] = (frozen[source_vid], snapshot.library_revision) if snapshot and source_vid in frozen else None
-        return kept
+        expected = {leaf.source_entry: body for leaf in repository_leaves().values() if leaf.customer == customer and in_type_set(body := preset_rule_body(customer, leaf.source_entry))}
+        rows = conn.execute(
+            """SELECT id, title, body, created_at, predecessor_id FROM product.rule_versions
+               WHERE tenant_id=%s AND rulebook_revision_id IS NULL
+                 AND case_context->>'origin'='product_preset' AND body->'customers'=to_jsonb(ARRAY[%s::text])
+               ORDER BY created_at DESC, id DESC""",
+            (tenant_id, customer),
+        ).fetchall()
+        found = {}
+        fields = ("kind", "type", "rule_profile", "customers", "models", "parts")
+        for identifier, title, body, created_at, predecessor_id in rows:
+            key = body.get("preset_key")
+            if expected.get(key) == body and key not in found:
+                found[key] = {
+                    "id": str(identifier),
+                    "title": title,
+                    "created_at": created_at.isoformat(),
+                    "predecessor_id": str(predecessor_id) if predecessor_id else None,
+                    "customer_scope": "restricted",
+                    **{field: body[field] for field in fields},
+                }
+        if require_complete and expected.keys() != found.keys():
+            raise ValueError("repository_checker_not_installed")
+        return list(found.values())
+
+    def audit_rule_choices(self, tenant_id: str) -> list[dict]:
+        from product.customers import CUSTOMERS
+
+        with self._conn() as conn:
+            return [rule for customer in CUSTOMERS for rule in self._repository_audit_rules(conn, tenant_id, customer.key, require_complete=False)]
 
     @staticmethod
-    def _reaudit_rule_options(rule: dict | None, all_rules: list[dict]) -> list[dict]:
-        if not rule:
-            return []
-        options = [{"id": rule["id"], "title": rule["title"] + " · 原审核版本"}]
-        by_id = {item["id"]: item for item in all_rules}
-        for candidate in latest_rule_versions(all_rules):
-            ancestor, seen = candidate["id"], set()
-            while ancestor in by_id and ancestor not in seen:
-                if ancestor == rule["id"]:
-                    if candidate["id"] != rule["id"]:
-                        options.append({"id": candidate["id"], "title": candidate["title"] + " · 较新版本"})
-                    break
-                seen.add(ancestor)
-                ancestor = by_id[ancestor].get("predecessor_id")
-        return options
+    def _original_rule_label(rule: dict | None) -> list[dict]:
+        """Display-only ancestry: never an available rule for a new task."""
+        return [{"id": rule["id"], "title": rule["title"] + " · 原审核版本"}] if rule else []
 
     def reaudit_inputs(self, principal: Principal, predecessor_id: str) -> dict:
         """Prepare from frozen inputs; reading creates no Task, audit, usage or review."""
         with self._conn() as conn:
             source = self._reaudit_source(conn, principal, predecessor_id)
-            all_rules = self.list_rules(principal.tenant_id)
             files = []
             for vid, material in source["inputs"].items():
                 prepared = self._prepared_items(conn, principal, [{"file_version_id": vid, "role": "reference"}])[0]
@@ -1252,7 +1253,7 @@ class AuthStore:
                     raise KeyError("missing")
                 checked = self.latest_file_validation(principal, version.file_id, vid)
                 rule = material["rule"]
-                options = self._reaudit_rule_options(rule, all_rules)
+                options = self._original_rule_label(rule)
                 origin = conn.execute("SELECT upload_request->'source' FROM product.file_versions WHERE id=%s AND tenant_id=%s", (vid, principal.tenant_id)).fetchone()
                 imported = origin[0] if origin and isinstance(origin[0], dict) and origin[0].get("provider") == "feishu" else None
                 source_row = conn.execute("SELECT provider, object_kind FROM product.file_version_sources WHERE file_version_id=%s", (vid,)).fetchone()
@@ -1265,7 +1266,7 @@ class AuthStore:
                         "validation": checked["result"] if checked and checked["status"] == "succeeded" else {"state": "pending", "reasons": ["文件待检查。"]},
                         **({"validation_id": checked["id"]} if checked else {}),
                         "match": None,
-                        **({"preferred_rule_version_id": rule["id"], "rule_options": options} if rule else {"reference_only": True}),
+                        **({"rule_options": options} if rule else {"reference_only": True}),
                         **({"feishu_file_token": imported["file_token"]} if imported and imported.get("file_token") else {}),
                     }
                 )
@@ -1459,14 +1460,16 @@ class AuthStore:
         digests = [row[0] for row in conn.execute(query, (principal.tenant_id, selected_ids)).fetchall()]
         if len(digests) != len(set(digests)):
             raise ValueError("duplicate_file_content")
-        all_rules = self.list_rules(principal.tenant_id)
-        from product.customers import in_type_set
-        from product.store.suites import programless_suite_keys
+        from product.rules import install_customer_presets
 
-        # An uploaded rule without a generated program is not offered for audit.
-        programless = programless_suite_keys(conn, principal.tenant_id, [rule["suite_key"] for rule in all_rules if str(rule.get("suite_key") or "").startswith("custom:")])
-        # A registered customer's rule outside its type set M is not offered to new tasks; history keeps it.
-        candidates = [rule for rule in latest_rule_versions(all_rules) if rule.get("suite_key") not in programless and in_type_set(rule)]
+        # Existing sessions also get the release's presets when starting a new task.
+        try:
+            candidates = self._repository_audit_rules(conn, principal.tenant_id, customer)
+        except ValueError as exc:
+            if str(exc) != "repository_checker_not_installed":
+                raise
+            install_customer_presets(conn, principal.tenant_id)
+            candidates = self._repository_audit_rules(conn, principal.tenant_id, customer)
         draft = self._task_draft(conn, principal, task_id, modify=True)
         predecessor = self._reaudit_source(conn, principal, str(draft["predecessor_id"])) if draft["predecessor_id"] else None
         replacements = [row["replacement_of_file_version_id"] for row in files if row["selection"] == "selected" and row.get("replacement_of_file_version_id")]
@@ -1489,11 +1492,8 @@ class AuthStore:
             v4_reference = any(rule.get("rule_profile") == "v4" and customer in (rule.get("customers") or []) for rule in candidates)
             if reference_only and (preferred or not (v4_reference or inherited and inherited["role"] == "reference")):
                 raise ValueError("invalid_reference_binding")
-            reuse = bool(inherited and (reference_only or preferred and preferred == inherited["rule_id"]))
-            if row["selection"] == "selected" and reuse and not reference_only and predecessor is not None and customer != predecessor["customer_preference"]:
-                raise ValueError("reaudit_scope_changed")
-            chosen = next((rule for rule in all_rules if rule["id"] == preferred), None) if preferred else None
-            if row["selection"] == "selected" and preferred and (not chosen or not reuse and not any(rule["id"] == preferred for rule in candidates)):
+            chosen = next((rule for rule in candidates if rule["id"] == preferred), None) if preferred else None
+            if row["selection"] == "selected" and preferred and chosen is None:
                 raise ValueError("rule_candidate_expired")
             analysis_id = (receipt_id or str(uuid.uuid4())) if row["selection"] == "selected" else None
             if analysis_id:
@@ -1517,7 +1517,7 @@ class AuthStore:
                     # without scheduling recognition for any excluded file.
                     payload["retained_replacements"] = retained_replacements
                     retained_replacements = {}
-                if inherited is not None and reuse and (not replacement or reference_only):
+                if inherited is not None and not replacement and reference_only and inherited["role"] == "reference":
                     payload["confirmed_match"] = {
                         "matching_status": "reference" if reference_only else "matched",
                         "matched_rule_id": preferred,
@@ -2294,7 +2294,6 @@ class AuthStore:
                     (draft["predecessor_id"], principal.tenant_id),
                 ).fetchall()
             }
-        available_rules = self._list_rules(conn, principal.tenant_id) if original_rules else []
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
                 """SELECT i.*, f.file_id, f.tenant_id, f.original_filename, f.content_type, f.byte_size, f.sha256, f.object_key, f.status,
@@ -2389,7 +2388,7 @@ class AuthStore:
                     "match": match,
                     **({"preferred_rule_version_id": str(row["rule_version_id"])} if row["rule_version_id"] else {}),
                     **({"replacement_of_file_version_id": replacement} if replacement else {}),
-                    **({"rule_options": self._reaudit_rule_options(original_rules.get(replacement or vid), available_rules)} if original_rules else {}),
+                    **({"rule_options": self._original_rule_label(original_rules.get(replacement or vid))} if original_rules else {}),
                     **({"reference_only": True} if row["role"] == "reference" and (draft["predecessor_id"] or (row["analysis_payload"] or {}).get("reference_only")) else {}),
                 }
             )
@@ -2487,9 +2486,8 @@ class AuthStore:
             if share:
                 task["report_share"] = share
             return task
-        # Recognition's rule version is provenance. Show the same adopted Suite
-        # body that acceptance will freeze, without publishing or authorizing it.
-        # Accepted tasks returned above must never resolve a newer Suite head.
+        # Preview the same repository artifact that acceptance will freeze.
+        # Already accepted tasks returned above keep their original snapshot.
         from audit.checker_core import FrozenTarget, runtime_revision
         from audit.standard_suites import library_revision
 
@@ -2497,33 +2495,24 @@ class AuthStore:
         from product.store.suites import freeze_selected_targets
 
         targets: list[FrozenTarget] = []
-        kept = self._kept_reaudit_targets(
-            conn,
-            principal,
-            task.get("predecessor_id"),
-            [
-                (file["file"]["id"], file.get("replacement_of_file_version_id") or file["file"]["id"], file["match"]["rule"]["id"])
-                for file in task["files"]
-                if (file.get("match") or {}).get("state") == "matched" and file["match"].get("rule")
-            ],
-        )
-        for file in task["files"]:
-            match = file.get("match") or {}
-            if match.get("state") != "matched" or not match.get("rule"):
+        matched = [file for file in task["files"] if (file.get("match") or {}).get("state") == "matched" and file["match"].get("rule")]
+        current_ids = {row["id"] for row in self._repository_audit_rules(conn, principal.tenant_id, draft["customer_preference"], require_complete=False)} if matched else set()
+        for file in matched:
+            match = file["match"]
+            if match["rule"]["id"] not in current_ids:
+                match.update(state="failed", rule=None, gaps=[*match.get("gaps", []), "rule_candidate_expired"])
+                file.pop("preferred_rule_version_id", None)
+                task["estimated_points"] = None
                 continue
             prepared = [{"role": "target", "file_version_id": file["file"]["id"], "rule_body": match["rule"]["body"]}]
-            if file["file"]["id"] in kept:
-                prepared[0]["kept_target"] = kept[file["file"]["id"]]
             try:
-                targets.extend(freeze_selected_targets(self, conn, principal.tenant_id, prepared, preparation=True))
+                targets.extend(freeze_selected_targets(self, conn, prepared))
             except (ValueError, KeyError):
                 match.update(state="failed", rule=None, gaps=[*match.get("gaps", []), "checker_suite_unavailable"])
                 task["estimated_points"] = None
             else:
                 match["rule"] = {**match["rule"], "body": prepared[0]["rule_body"]}
                 file["suite_admission"] = prepared[0]["suite_admission"]
-                gaps = [gap for gap in match.get("gaps", []) if gap != "published_rules_changed"]
-                match["gaps"] = [*gaps, "published_rules_changed"] if prepared[0]["rule_execution"].get("rule_version_mismatch") else gaps
         ready = task["state"] == "pending_confirm" and all(row["validation"]["state"] == "valid" and row["match"]["state"] in {"matched", "reference", "unmatched"} for row in selected)
         if ready:
             # Keep the original selection identity. This separate view
@@ -4110,7 +4099,7 @@ class AuthStore:
                 rule_version_id=str(rule[0]) if rule else None,
                 rule_title=rule[1] if rule else None,
                 rule_body=rule[2] if rule else None,
-                # freeze_selected_targets assigns the adopted Suite identity.
+                # freeze_selected_targets assigns the release artifact identity.
                 rule_execution=None,
             )
         return prepared
@@ -4150,21 +4139,20 @@ class AuthStore:
         deep_mode = bool(owned["deep_mode"])
         task = self._recognition_public(conn, principal, task_id)
         selected = [row for row in task["files"] if row["selection"] == "selected"]
-        kept_sources = {row["file"]["id"]: row.get("replacement_of_file_version_id") or row["file"]["id"] for row in selected}
         recognized_metadata = {row["file"]["id"]: dict((row.get("match") or {}).get("metadata") or {}) for row in selected}
         recognized_types = {row["file"]["id"]: (row.get("match") or {}).get("document_type") for row in selected}
         basis = expected_confirmation_basis_digest
         basis_ready = isinstance(basis, str) and re.fullmatch(r"[a-f0-9]{64}", basis)
         if not existing and require_confirmation_basis and not basis_ready:
             raise ValueError("invalid_task_confirmation")
+        # Old drafts without a chosen customer must be recognized again before acceptance.
+        if not existing and not owned["customer_preference"]:
+            raise ValueError("customer_required")
         if not existing and (
             task["state"] != "pending_confirm" or any((row["match"] or {}).get("state") not in {"matched", "reference", "unmatched"} or row["validation"]["state"] != "valid" for row in selected)
         ):
             raise ValueError("task_not_ready")
         if not existing:
-            # A task from before every task named its rule set is recognized again under a chosen one first.
-            if not owned["customer_preference"]:
-                raise ValueError("customer_required")
             v4_customers = {customer for row in selected for customer in _preset_customers(((row["match"].get("rule") or {}).get("body") or {}))}
             if v4_customers - {owned["customer_preference"]}:
                 raise ValueError("customer_scope_conflict")
@@ -4188,16 +4176,8 @@ class AuthStore:
             if (row["match"] or {}).get("state") == "reference" or (row["match"] or {}).get("state") == "matched" and row["match"]["rule"]
         ]
         if not existing:
-            current_rules = {rule["id"] for rule in latest_rule_versions(self._list_rules(conn, principal.tenant_id))}
-            source = self._reaudit_source(conn, principal, predecessor_id) if predecessor_id else None
-            inherited = {
-                (file["file"]["id"], file.get("preferred_rule_version_id"))
-                for file in selected
-                if source
-                and source["customer_preference"] == owned["customer_preference"]
-                and source["inputs"].get(file.get("replacement_of_file_version_id") or file["file"]["id"], {}).get("rule_id") == file.get("preferred_rule_version_id")
-            }
-            if any(item["role"] == "target" and item["rule_version_id"] not in current_rules and (item["file_version_id"], item["rule_version_id"]) not in inherited for item in items):
+            current_rules = {rule["id"] for rule in self._repository_audit_rules(conn, principal.tenant_id, owned["customer_preference"])}
+            if any(item["role"] == "target" and item["rule_version_id"] not in current_rules for item in items):
                 raise ValueError("rule_candidate_expired")
             for row in selected:
                 if row["match"]["state"] == "unmatched":
@@ -4218,13 +4198,6 @@ class AuthStore:
             if existing[1] != fingerprint or (str(existing[2]) if existing[2] else None) != predecessor_id:
                 raise ValueError("idempotency_conflict")
             return cast(dict, self._round_public(conn, str(existing[0])))
-        kept_rows = [
-            (item["file_version_id"], kept_sources[item["file_version_id"]], item["rule_version_id"]) for item in prepared if item["role"] == "target" and item["file_version_id"] in kept_sources
-        ]
-        kept = self._kept_reaudit_targets(conn, principal, predecessor_id, kept_rows)
-        for item in prepared:
-            if item["file_version_id"] in kept:
-                item["kept_target"] = kept[item["file_version_id"]]
         round_id = str(uuid.uuid4())
         from product.store.suites import SuiteStore, freeze_round_execution
 

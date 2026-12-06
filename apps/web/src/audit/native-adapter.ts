@@ -239,6 +239,7 @@ const confirmationRefusals: Record<string, string> = {
   suite_artifact_missing: '所选检查程序缺失，审核没有开始。请先恢复该版本的程序文件，再核对审核依据。',
   task_revision_conflict: '任务文件已在其他页面更新。本次确认未被接收，请核对当前任务。',
   task_not_ready: '文件识别尚未完成。本次确认未被接收，请读取当前任务。',
+  repository_checker_not_installed: '本次发布的检查程序尚未就绪，审核没有开始。请联系管理员。',
   rule_candidate_expired: '匹配的规则已有新版本，审核没有开始。请返回上一步重新识别，再核对规则。',
   reaudit_rule_unavailable: '上次的规则版本已无法沿用，审核没有开始。请改用新版本。',
   task_input_locked: '当前任务不能接受本次确认，请核对当前任务。',
@@ -331,7 +332,7 @@ export function createNativeAuditAdapter(options: {customers: {value: string; la
       }
     },
     async ruleChoices(signal) {
-      const {rules} = await request<components['schemas']['RulesList']>('/rules', 'GET', undefined, signal)
+      const {rules} = await request<components['schemas']['RulesList']>('/rules?for_audit=true', 'GET', undefined, signal)
       // Recognition accepts only the newest version of a rule; the same template keys the rules page shows,
       // so a person picks a template by the name they already know.
       return currentRules(rules).map(rule => ({id: rule.id, title: rule.title, type: rule.type ?? undefined, template: ruleTemplateKey(rule), customers: rule.customers ?? [], customer_scope: rule.customer_scope}))

@@ -31,7 +31,6 @@ from audit.standard_suites import library_revision
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from product.db import connect
-from product.fixtures import RULE_A, RULE_B
 from product.identity import SESSION_COOKIE
 from product.settings import Settings
 from product.storage import S3Objects
@@ -165,8 +164,8 @@ class CoreControllerTests(unittest.TestCase):
         self.settings = Settings(usage_charge_enabled=False)
         self.store = self.auth_store(self.settings)
         self.store.seed_isolated_dev()
-        self.core.adopt(self.store, RULE_A, FIXTURE_CHECKER)
-        self.core.adopt(self.store, RULE_B, FIXTURE_CHECKER, subject="carol")
+        self.released_rule = self.core.release_presence(self.store, checker_source=FIXTURE_CHECKER)
+        self.other_rule = self.core.release_presence(self.store, checker_source=FIXTURE_CHECKER, subject="carol")
         self.client = TestClient(create_app(self.settings, lambda _s: {"state": "ok"}, lambda _s: {"state": "ok"}, self.store))
         self._controllers = {}
 
@@ -203,9 +202,9 @@ class CoreControllerTests(unittest.TestCase):
         self.assertEqual(ready.status_code, 200)
         return ready.json()
 
-    def _accept(self, *uploads: dict, rule_version_id: str = RULE_A) -> str:
+    def _accept(self, *uploads: dict, rule_version_id: str | None = None) -> str:
         """Audit the uploads with the rule; with several, the last one is a reference."""
-        files = {row["id"]: rule_version_id for row in uploads}
+        files = {row["id"]: rule_version_id or self.released_rule for row in uploads}
         if len(uploads) > 1:
             files[uploads[-1]["id"]] = None
         principal = self.store.load_session(self.client.cookies.get(SESSION_COOKIE)).principal
@@ -281,7 +280,7 @@ class CoreControllerTests(unittest.TestCase):
 
         self.assertEqual(self.client.post("/isolated-dev/sessions", json={"subject": "carol"}).status_code, 200)
         other_file = self._upload("other-tenant.xlsx", _workbook("other-tenant-bytes"))
-        other_round = self._accept(other_file, rule_version_id=RULE_B)
+        other_round = self._accept(other_file, rule_version_id=self.other_rule)
         other_claimed = self.store.claim_job("other-worker")
         other_spec = self._claimed_spec(other_claimed)
         client = DeepClient(self._start_controller())

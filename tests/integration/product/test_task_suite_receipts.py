@@ -122,6 +122,23 @@ def publish_edit(system, key):
     return candidate
 
 
+def install_changed_release(system, key, monkeypatch):
+    """Simulate a built release with identical visible rules but changed program bytes."""
+    from dataclasses import replace
+
+    from product.seed_standard_suites import install_official_sources
+    from product.store.suites import SuiteStore, repository_leaves
+
+    _, _, admin, _ = system
+    before = repository_leaves()
+    leaf = before[key]
+    updated = replace(leaf, files={**leaf.files, "checker.py": leaf.files["checker.py"] + b"\n# rebuilt program\n"})
+    store = SuiteStore(admin.settings, admin.objects, role="migrator")
+    (row,) = install_official_sources(store, [updated])
+    monkeypatch.setattr("product.store.suites.repository_leaves", lambda: {**before, key: updated})
+    return row
+
+
 @pytest.mark.parametrize(("customer", "entry"), [("UAES", "U12"), ("理想", "L12"), ("蔚来", "N04"), ("蔚来", "N02")])
 def test_confirm_and_request_readback_share_exact_current_suite_rule(system, core_system, customer, entry):
     client, _, _, _ = system
@@ -157,37 +174,21 @@ def test_confirm_and_request_readback_share_exact_current_suite_rule(system, cor
     assert client.get("/rounds/" + accepted["round_id"]).json() == original_round
 
 
-def test_publish_after_preview_does_not_misrepresent_new_round_as_old_rules(system, core_system):
+def test_enterprise_publication_after_preview_cannot_change_the_new_round(system, core_system):
     client, _, admin, _ = system
     path, _ = prepare(system, core_system, "UAES", "U12")
     before = client.get(path).json()
-    published = publish_edit(system, "UAES:U12")
+    edited = publish_edit(system, "UAES:U12")
     current = client.get(path).json()
     assert current["input_revision"] == before["input_revision"]
-    assert current["files"][0]["match"]["rule"] != before["files"][0]["match"]["rule"]
-    command = {"request_id": str(uuid.uuid4()), "expected_revision": before["input_revision"], "expected_confirmation_basis_digest": before["confirmation_basis_digest"]}
-    response = client.post(path + "/confirm", json=command)
-    assert response.status_code == 409 and response.json() == {"error": "task_confirmation_changed"}
-    assert rounds_of(system) == []
-    assert usage_of(system) == []
-    restored = client.get(path, params={"request_id": command["request_id"]}).json()
-    assert restored["acceptance"]["state"] == "rejected"
-    assert restored["confirmation_basis_digest"] == current["confirmation_basis_digest"] != before["confirmation_basis_digest"]
-    # A rejected operation is never reinterpreted as a fresh confirmation.
-    assert client.post(path + "/confirm", json={**command, "expected_confirmation_basis_digest": current["confirmation_basis_digest"]}).status_code == 409
-    command = {**command, "request_id": str(uuid.uuid4()), "expected_confirmation_basis_digest": current["confirmation_basis_digest"]}
-    response = client.post(path + "/confirm", json=command)
-    assert response.status_code == 201, response.text
-    accepted = response.json()
-    actual = accepted["files"][0]["audit"]["rule"]
-    assert actual == accepted["files"][0]["match"]["rule"] == current["files"][0]["match"]["rule"]
-    assert actual != before["files"][0]["match"]["rule"]
-    # Only an explicit fresh confirmation can freeze the new enterprise head.
-    frozen = client.get("/rounds/" + accepted["round_id"]).json()
+    assert current["files"][0]["match"]["rule"] == before["files"][0]["match"]["rule"]
+    assert current["confirmation_basis_digest"] == before["confirmation_basis_digest"]
+    confirmed = client.post(path + "/confirm", json=confirmation(before))
+    assert confirmed.status_code == 201, confirmed.text
+    frozen = client.get("/rounds/" + confirmed.json()["round_id"]).json()
     with admin._conn() as conn:
         execution = conn.execute("SELECT rule_execution FROM product.round_inputs WHERE round_id=%s AND role='target'", (frozen["id"],)).fetchone()[0]
-    assert execution["suite_revision_id"] == published.id
-    assert client.get(path, params={"request_id": command["request_id"]}).json() == accepted
+    assert execution["suite_revision_id"] == before["files"][0]["suite_admission"]["suite_revision_id"] != edited.id
 
 
 def test_scoped_photo_keeps_customer_scope_and_reference_boundaries(system, core_system):
@@ -203,7 +204,7 @@ def test_scoped_photo_keeps_customer_scope_and_reference_boundaries(system, core
     with admin._conn() as conn:
         conn.execute("UPDATE product.audit_drafts SET customer_preference='蔚来' WHERE id=%s", (before["id"],))
     refused = client.post(path + "/confirm", json=command)
-    assert refused.status_code == 409 and refused.json()["error"] == "customer_scope_conflict"
+    assert refused.status_code == 409 and refused.json()["error"] == "task_not_ready"
     assert rounds_of(system) == []
     with admin._conn() as conn:
         conn.execute("UPDATE product.audit_drafts SET customer_preference='UAES' WHERE id=%s", (before["id"],))
@@ -253,15 +254,11 @@ def test_public_confirmation_cannot_omit_or_fabricate_basis_format(system, core_
     assert_no_admission(system)
 
 
-def test_changed_code_with_identical_visible_rules_requires_fresh_confirmation(system, core_system):
-    client, _, admin, principal = system
+def test_changed_code_with_identical_visible_rules_requires_fresh_confirmation(system, core_system, monkeypatch):
+    client, _, _, _ = system
     path, _ = prepare(system, core_system, "UAES", "U12")
     before = client.get(path).json()
-    releases = SuiteReleaseStore(admin.settings, admin.objects, role="api")
-    active = releases.active(principal, "UAES:U12")
-    source = releases.suites.resolve_suite(active["current_revision_id"], principal.tenant_id)
-    candidate = changed(releases, principal, source, {"checker.py": source.files["checker.py"] + b"\n# reviewed code revision\n"})
-    releases.publish(principal, "UAES:U12", candidate.id, active["revision"], str(uuid.uuid4()), force_unverified=True)
+    install_changed_release(system, "UAES:U12", monkeypatch)
     current = client.get(path).json()
     assert current["files"][0]["match"]["rule"] == before["files"][0]["match"]["rule"]
     assert current["confirmation_basis_digest"] != before["confirmation_basis_digest"]
@@ -270,11 +267,11 @@ def test_changed_code_with_identical_visible_rules_requires_fresh_confirmation(s
     assert_no_admission(system)
 
 
-def test_related_suite_publication_changes_basis_without_rewriting_target_rules(system, core_system):
+def test_released_dependency_changes_basis_without_rewriting_target_rules(system, core_system, monkeypatch):
     client, _, _, _ = system
     path, _ = prepare(system, core_system, "蔚来", "N02")
     before = client.get(path).json()
-    publish_edit(system, "蔚来:N05")
+    install_changed_release(system, "蔚来:N05", monkeypatch)
     current = client.get(path).json()
     assert current["input_revision"] == before["input_revision"]
     assert current["files"][0]["match"]["rule"] == before["files"][0]["match"]["rule"]
@@ -284,7 +281,7 @@ def test_related_suite_publication_changes_basis_without_rewriting_target_rules(
     assert_no_admission(system)
 
 
-def test_validation_risk_change_alone_changes_confirmation_basis(system, core_system):
+def test_development_validation_does_not_change_confirmation_basis(system, core_system):
     from audit.checker_core import checker_digest
     from audit.checker_validation import CaseEvaluation, ClauseEvaluation, SuiteValidationReport
     from audit.standard_suites import library_revision
@@ -320,20 +317,18 @@ def test_validation_risk_change_alone_changes_confirmation_basis(system, core_sy
     assert record_tenant_validation(releases, principal, suite.revision.id, report, 0)["verified"] is True
     current = client.get(path).json()
     assert current["files"][0]["match"]["rule"] == before["files"][0]["match"]["rule"]
-    assert current["confirmation_basis_digest"] != before["confirmation_basis_digest"]
-    refused = client.post(path + "/confirm", json=confirmation(before))
-    assert refused.status_code == 409 and refused.json()["error"] == "task_confirmation_changed"
-    assert_no_admission(system)
+    assert current["confirmation_basis_digest"] == before["confirmation_basis_digest"]
+    assert client.post(path + "/confirm", json=confirmation(before)).status_code == 201
 
 
-def test_concurrent_same_stale_request_replays_one_definite_rejection(system, core_system):
+def test_concurrent_same_stale_request_replays_one_definite_rejection(system, core_system, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
 
     client, _, admin, principal = system
     path, _ = prepare(system, core_system, "UAES", "U12")
     command = confirmation(client.get(path).json())
-    publish_edit(system, "UAES:U12")
+    install_changed_release(system, "UAES:U12", monkeypatch)
     barrier = Barrier(2)
 
     def confirm():
@@ -366,12 +361,11 @@ def test_runtime_code_change_requires_new_basis_even_with_same_suite(system, cor
     assert_no_admission(system)
 
 
-def test_confirmation_holds_publication_lock_until_frozen_round_commits(system, core_system, monkeypatch):
+def test_enterprise_publication_does_not_interlock_with_released_admission(system, core_system, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     from product.store.suite_releases import _lock
-    from psycopg.errors import LockNotAvailable
 
     client, _, admin, principal = system
     path, _ = prepare(system, core_system, "UAES", "U12")
@@ -392,8 +386,7 @@ def test_confirmation_holds_publication_lock_until_frozen_round_commits(system, 
             assert entered.wait(timeout=10)
             with admin._conn() as conn, conn.transaction():
                 conn.execute("SET LOCAL lock_timeout='100ms'")
-                with pytest.raises(LockNotAvailable):
-                    _lock(conn, principal.tenant_id)
+                _lock(conn, principal.tenant_id)
         finally:
             resume.set()
         accepted = future.result(timeout=10)
@@ -497,63 +490,36 @@ def verify_current_suite(system, key):
     return releases, active
 
 
-@pytest.mark.parametrize("recovery", ["revalidate", "explicit_risk_adoption"])
-def test_operator_recovers_stale_suite_preparation_and_original_confirmation_receipt(system, core_system, recovery):
+def test_operator_recovers_stale_release_preparation_and_original_confirmation_receipt(system, core_system, monkeypatch):
     client, _, admin, principal = system
     path, _ = prepare(system, core_system, "蔚来", "N02")
-    releases, active = verify_current_suite(system, "蔚来:N02")
-    releases.publish(principal, "蔚来:N02", active["current_revision_id"], active["revision"], str(uuid.uuid4()), force_unverified=False)
-    verified = client.get(path).json()
-    assert verified["files"][0]["suite_admission"]["state"] == "ready"
-    publish_edit(system, "蔚来:N05")
-    current = client.get(path).json()
-    file = current["files"][0]
-    assert file["match"] == verified["files"][0]["match"]
-    assert file["suite_admission"] == {
-        "state": "validation_required",
-        "suite_key": "蔚来:N02",
-        "suite_revision_id": active["current_revision_id"],
-        "verification_status": "stale",
-        "force_unverified": False,
-        "samples_not_rerun": False,
-    }
-    assert current["confirmation_scope"] == verified["confirmation_scope"]
-    command = confirmation(current)
-    # Simulate losing the refusal response: only an independent read is used to
-    # settle the original operation, and the journey ends with a fresh admission.
+    before = client.get(path).json()
+    command = confirmation(before)
+    install_changed_release(system, "蔚来:N05", monkeypatch)
+    updated = client.get(path).json()
+    assert updated["files"][0]["match"] == before["files"][0]["match"]
+    assert updated["confirmation_scope"] == before["confirmation_scope"]
     client.post(path + "/confirm", json=command)
     with TestClient(create_app(admin.settings, auth_store=build_product_store(admin.settings, objects=admin.objects, role="api"))) as reopened:
         reopened.cookies.set(SESSION_COOKIE, admin.create_session(principal))
         restored = reopened.get(path, params={"request_id": command["request_id"]}).json()
         assert restored["acceptance"]["request_id"] == command["request_id"]
         assert restored["acceptance"]["state"] == "rejected"
-        assert "重新验证" in restored["acceptance"]["reason"]
+        assert "审核依据已更新" in restored["acceptance"]["reason"]
         assert_no_admission(system)
-        if recovery == "revalidate":
-            verify_current_suite(system, "蔚来:N02")
-        else:
-            active = releases.active(principal, "蔚来:N02")
-            releases.publish(principal, "蔚来:N02", active["current_revision_id"], active["revision"], str(uuid.uuid4()), force_unverified=True)
-        ready = reopened.get(path).json()
-        assert ready["files"][0]["suite_admission"]["state"] == "ready"
-        assert ready["files"][0]["match"] == file["match"]
-        assert reopened.get(path, params={"request_id": command["request_id"]}).json()["acceptance"] == restored["acceptance"]
-        request = confirmation(ready)
+        request = confirmation(updated)
         accepted = reopened.post(path + "/confirm", json=request)
         assert accepted.status_code == 201, accepted.text
         assert accepted.json()["acceptance"]["state"] == "accepted"
-        assert accepted.json()["files"][0]["audit"]["rule"] == file["match"]["rule"]
-        publish_edit(system, "蔚来:N05")
-        replayed = reopened.post(path + "/confirm", json=request).json()
-        assert {key: replayed[key] for key in ("round_id", "acceptance", "confirmation_scope", "files")} == {
-            key: accepted.json()[key] for key in ("round_id", "acceptance", "confirmation_scope", "files")
-        }
+        assert accepted.json()["files"][0]["audit"]["rule"] == updated["files"][0]["match"]["rule"]
+        install_changed_release(system, "蔚来:N02", monkeypatch)
+        assert reopened.post(path + "/confirm", json=request).json() == accepted.json()
         with admin._conn() as conn:
             assert conn.execute("SELECT count(*) FROM product.audit_rounds").fetchone()[0] == 1
             assert conn.execute("SELECT count(*) FROM engine.jobs WHERE kind='audit'").fetchone()[0] == 1
 
 
-def test_library_update_keeps_verified_suite_available_with_samples_notice(system, core_system, monkeypatch):
+def test_library_update_keeps_release_available_without_claiming_an_old_proof(system, core_system, monkeypatch):
     client, _, _, principal = system
     path, _ = prepare(system, core_system, "UAES", "U12")
     releases, active = verify_current_suite(system, "UAES:U12")
@@ -564,16 +530,16 @@ def test_library_update_keeps_verified_suite_available_with_samples_notice(syste
         "state": "ready",
         "suite_key": "UAES:U12",
         "suite_revision_id": active["current_revision_id"],
-        "verification_status": "verified",
+        "verification_status": "unverified",
         "force_unverified": False,
-        "samples_not_rerun": True,
+        "samples_not_rerun": False,
     }
     accepted = client.post(path + "/confirm", json=confirmation(current))
     assert accepted.status_code == 201, accepted.text
     assert accepted.json()["acceptance"]["state"] == "accepted"
 
 
-def test_round_discloses_accepted_samples_not_rerun_after_later_validation(system, core_system):
+def test_later_development_validation_cannot_change_a_frozen_round_verification(system, core_system):
     import hashlib
 
     from audit.checker_core import checker_digest
@@ -612,8 +578,7 @@ def test_round_discloses_accepted_samples_not_rerun_after_later_validation(syste
     accepted = client.post(path + "/confirm", json=confirmation(task))
     assert accepted.status_code == 201, accepted.text
     frozen = accepted.json()["files"][0]["audit"]["checker_verification"]
-    assert frozen["status"] == "verified" and frozen["samples_not_rerun"]
-    assert "平台已更新，样本未重跑" in frozen["notice"]
+    assert frozen["status"] == "unverified" and not frozen["samples_not_rerun"]
     current_proof = proof.model_copy(update={"library_revision": library_revision()})
     record_tenant_validation(releases, principal, suite.revision.id, current_proof, validation["write_revision"])
     assert releases.active(principal, suite.revision.suite_key)["validation"]["samples_not_rerun"] is False

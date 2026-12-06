@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import uuid
 from contextlib import nullcontext
+from functools import lru_cache
 
 from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, ValidationRecord, checker_digest, rule_digest, runtime_revision
+from audit.standard_suites import StandardSuite, predefined_directory_suites
 from psycopg.types.json import Jsonb
 
 from product.db import connect
@@ -257,117 +258,101 @@ def programless_suite_keys(conn, tenant_id: str, suite_keys) -> set[str]:
     return {key for key in keys if programs.get(key) in {None, content_digest(UNIMPLEMENTED_CHECKER_SOURCE)}}
 
 
-def _describe_target(conn, suites, tenant_id: str, item: dict, suite, target: FrozenTarget, *, accepted: bool, verification_status: str, force_unverified: bool, samples_not_rerun: bool) -> None:
-    rules = json.loads(suite.files["rules.json"])
-    appendix = json.loads(suite.files.get("appendix.json", b"[]"))
-    # Preparation remains inspectable even when formal admission needs fresh
-    # proof. Mirror freeze_execution's policy, including explicit risk
-    # adoption; library drift alone is a notice.
-    item["suite_admission"] = {
-        "state": "ready" if accepted else "validation_required",
-        "suite_key": suite.revision.suite_key,
-        "suite_revision_id": suite.revision.id,
-        "verification_status": verification_status,
-        "force_unverified": force_unverified,
-        "samples_not_rerun": samples_not_rerun,
-    }
-    # Existing Round/report readers retain actual accepted text and the new
-    # explicit clause mapping, without deriving coverage from method order.
-    item["rule_body"] = {**rules, "suite_key": suite.revision.suite_key, "appendix": appendix}
-    from product.store.rule_impact import published_rule_update
-
-    rule_update = published_rule_update(conn, suites, tenant_id, suite)
-    item["rule_execution"] = {
-        "rule_version_mismatch": rule_update is not None,
-        "latest_rule_suite_revision_id": rule_update["target_revision_id"] if rule_update else None,
-        "mode": "checker_core",
-        "suite_revision_id": suite.revision.id,
-        "suite_revision_number": suite.revision.revision_number,
-        "binding": target.binding.to_dict(),
-        "verification": target.verification,
-        "samples_not_rerun": target.samples_not_rerun,
-    }
+@lru_cache(maxsize=1)
+def repository_leaves() -> dict[str, StandardSuite]:
+    """The rule/program pairs baked into this API and seed job's release image."""
+    leaves = predefined_directory_suites()
+    by_key = {leaf.suite_key: leaf for leaf in leaves}
+    if len(leaves) != len(by_key):
+        raise ValueError("duplicate_repository_checker")
+    return by_key
 
 
-def freeze_selected_targets(store, conn, tenant_id: str, prepared: list[dict], *, preparation: bool = False) -> tuple[FrozenTarget, ...]:
-    """Resolve the same adopted immutable Suite for preparation and acceptance.
+def repository_rule_key(body: dict) -> str:
+    customers = body.get("customers")
+    if body.get("rule_profile") != "v4" or not isinstance(customers, list) or len(customers) != 1 or not body.get("preset_key"):
+        raise ValueError("checker_suite_required")
+    return f"{customers[0]}:{body['preset_key']}"
 
-    Preparation may inspect unverified source without publishing it or approving
-    formal use. Its verification status is preserved and it never grants billing.
-    """
+
+def resolve_repository_leaf(conn, suites: SuiteStore, leaf: StandardSuite) -> ResolvedSuite:
+    """Read the exact immutable artifact this image shipped, not a mutable head."""
+    row = conn.execute(
+        """SELECT id FROM product.suite_revisions
+           WHERE tenant_id IS NULL AND suite_key=%s AND source_path=%s AND resolved_digest=%s
+           ORDER BY revision_number, id LIMIT 1""",
+        (leaf.suite_key, leaf.source_path, leaf.revision_digest),
+    ).fetchone()
+    if row is None:
+        raise ValueError("repository_checker_not_installed")
+    return suites.resolve_suite(str(row[0]), "00000000-0000-0000-0000-000000000000", conn=conn)
+
+
+def freeze_selected_targets(store, conn, prepared: list[dict]) -> tuple[FrozenTarget, ...]:
+    """Use one release for preparation, admission and all related checkers."""
     from audit.standard_suites import library_revision
-
-    from product.store.suite_releases import current_selection
 
     suites = SuiteStore(store.settings, store.objects, store.role)
     library = library_revision()
+    leaves = repository_leaves()
+    resolved: dict[str, ResolvedSuite] = {}
+
+    def shipped(key: str) -> ResolvedSuite:
+        if key not in resolved:
+            resolved[key] = resolve_repository_leaf(conn, suites, leaves[key])
+        return resolved[key]
+
     targets = []
     for item in prepared:
         if item["role"] != "target":
             continue
-        body = item.get("rule_body") or {}
-        key = body.get("suite_key")
-        if not key and body.get("rule_profile") == "v4" and len(body.get("customers") or []) == 1 and body.get("preset_key"):
-            key = f"{body['customers'][0]}:{body['preset_key']}"
-        if not key:
-            raise ValueError("checker_suite_required")
-        if "kept_target" in item:
-            # Keeping the previous rule version re-runs exactly the rules and program the previous round froze.
-            if item["kept_target"] is None:
-                raise ValueError("reaudit_rule_unavailable")
-            previous, previous_library = item["kept_target"]
-            suite = suites.resolve_suite(previous.suite_revision_id, tenant_id, conn=conn)
-            target = dataclasses.replace(previous, file_version_id=item["file_version_id"], samples_not_rerun=previous.samples_not_rerun or previous_library != library)
-            targets.append(target)
-            _describe_target(conn, suites, tenant_id, item, suite, target, accepted=True, verification_status=target.verification, force_unverified=False, samples_not_rerun=target.samples_not_rerun)
-            continue
-        selection = current_selection(conn, tenant_id, key)
-        suite = suites.resolve_suite(selection["revision_id"], tenant_id, conn=conn)
+        key = repository_rule_key(item.get("rule_body") or {})
+        suite = shipped(key)
         rules = json.loads(suite.files["rules.json"])
-        appendix = tuple(json.loads(suite.files.get("appendix.json", b"[]")))
-        # The accepted rule version is provenance. Actual rules are the adopted
-        # immutable Suite, including enterprise edits, never the mutable preset.
-        entrypoints = rules.get("checker_binding")
-        if not isinstance(entrypoints, dict):
-            raise ValueError("checker_binding_required")
-        code = checker_digest({path: value for path, value in suite.files.items() if path in {"checker.py", "resources.py"}})
-        related = {}
-        for related_key, identifier in selection["related_revision_ids"].items():
-            related[related_key] = suites.resolve_suite(identifier, tenant_id, conn=conn).revision.resolved_digest
-        # A repository default is validated offline: it is admitted without a proof row to freeze.
-        verified = selection["verification_status"] == "verified" and not selection["repository_default"]
-        accepted = verified or selection["force_unverified"] or selection["repository_default"]
-        binding = RuleBinding(suite.revision.suite_key, code, entrypoints, rule_digest(rules, appendix) if verified else None)
-        receipt = selection["validation"]
-        validation = ValidationRecord(suite.revision.resolved_digest, rule_digest(rules, appendix), code, related, receipt["library_revision"]) if verified else None
+        appendix = json.loads(suite.files.get("appendix.json", b"[]"))
+        related = {dependency: shipped(dependency).revision.resolved_digest for dependency in suite.revision.related_suite_keys}
+        binding = RuleBinding(key, checker_digest(leaves[key].program_files), rules["checker_binding"])
         target = freeze_execution(
             suite=suite,
             file_version_id=item["file_version_id"],
             binding=binding,
-            validation=validation,
+            validation=None,
             related_suite_digests=related,
             library_revision=library,
-            allow_unverified=preparation or accepted,
+            # Release admission does not fabricate a corpus validation receipt.
+            allow_unverified=True,
         )
         targets.append(target)
-        admission = {"verification_status": selection["verification_status"], "force_unverified": selection["force_unverified"], "samples_not_rerun": receipt["samples_not_rerun"]}
-        _describe_target(conn, suites, tenant_id, item, suite, target, accepted=accepted, **admission)
+        item["suite_admission"] = {
+            "state": "ready",
+            "suite_key": key,
+            "suite_revision_id": suite.revision.id,
+            "verification_status": target.verification,
+            "force_unverified": False,
+            "samples_not_rerun": False,
+        }
+        item["rule_body"] = {**rules, "suite_key": key, "appendix": appendix}
+        item["rule_execution"] = {
+            "rule_version_mismatch": False,
+            "latest_rule_suite_revision_id": None,
+            "mode": "checker_core",
+            "suite_revision_id": suite.revision.id,
+            "suite_revision_number": suite.revision.revision_number,
+            "binding": target.binding.to_dict(),
+            "verification": target.verification,
+            "samples_not_rerun": target.samples_not_rerun,
+        }
     return tuple(targets)
 
 
 def freeze_round_execution(store, conn, principal, *, round_id: str, prepared: list[dict]) -> ExecutionSnapshot:
-    """Resolve the adopted Suite under the publication lock during Round acceptance.
-
-    No missing seed, invalid source or stale proof silently falls back to a legacy
-    engine. A user's explicit adoption of unverified code remains runnable and is
-    permanently recorded as unverified in this Round.
-    """
+    """Freeze this release's immutable rule and checker artifacts for the Round."""
     from audit.standard_suites import library_revision
 
     library = library_revision()
     identity = store.model_identity(principal.tenant_id, conn=conn)
     policy = store.settings.deep_execution_policy(identity)
-    targets = freeze_selected_targets(store, conn, principal.tenant_id, prepared)
+    targets = freeze_selected_targets(store, conn, prepared)
     return ExecutionSnapshot(
         tenant_id=principal.tenant_id,
         initiating_user_id=principal.user_id,

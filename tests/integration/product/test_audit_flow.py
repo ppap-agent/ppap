@@ -11,7 +11,7 @@ import pytest
 from api import create_app
 from fastapi.testclient import TestClient
 from product import build_product_store
-from product.fixtures import RULE_A, USER_ALICE
+from product.fixtures import USER_ALICE
 from product.identity import SESSION_COOKIE
 from product.settings import Settings
 from product.store.suite_releases import SuiteReleaseStore
@@ -72,7 +72,7 @@ class AuditFlowTests(unittest.TestCase):
         self.settings = Settings(usage_charge_enabled=False)
         self.store = self.auth_store(self.settings)
         self.store.seed_isolated_dev()
-        self.core.adopt_presence(self.store)
+        self.released_rule = self.core.release_presence(self.store)
         self.core.install(self.store)
         self.originals = {}
         self.client = TestClient(create_app(self.settings, lambda _s: {"state": "ok"}, lambda _s: {"state": "ok"}, self.store))
@@ -131,7 +131,7 @@ class AuditFlowTests(unittest.TestCase):
         self._login("alice")
         target = self._upload("report.xlsx", b"target-bytes")
         reference = self._upload("context.pdf", text_pdf("reference-bytes"))
-        round_id = self._accept({target["id"]: RULE_A, reference["id"]: None})["id"]
+        round_id = self._accept({target["id"]: self.released_rule, reference["id"]: None})["id"]
         self._finish_worker()
         body = self.client.get(f"/rounds/{round_id}").json()
         self.assertEqual(body["execution"], "completed")
@@ -146,7 +146,7 @@ class AuditFlowTests(unittest.TestCase):
     def test_standard_result_writeback_failure_does_not_fabricate_engine_results_or_new_audits(self):
         self._login("alice")
         target = self._upload("report.xlsx", b"target-bytes")
-        frozen = self._accept({target["id"]: RULE_A})
+        frozen = self._accept({target["id"]: self.released_rule})
         usage = self._usage()
         worker = build_product_store(self.settings, objects=self.store.objects, role="worker")
         job = worker.claim_job("standard-writeback")
@@ -209,7 +209,7 @@ class AuditFlowTests(unittest.TestCase):
     def test_cross_tenant_and_creator_only_review(self):
         self._login("alice")
         target = self._upload("report.xlsx", b"secret-bytes")
-        round_id = self._accept({target["id"]: RULE_A})["id"]
+        round_id = self._accept({target["id"]: self.released_rule})["id"]
         self._finish_worker()
         self._login("carol")
         denied = self.client.get(f"/rounds/{round_id}")
@@ -244,7 +244,7 @@ class AuditFlowTests(unittest.TestCase):
     def test_review_does_not_mutate_finding_and_conflicts(self):
         self._login("alice")
         target = self._upload("report.xlsx", b"target-bytes")
-        round_id = self._accept({target["id"]: RULE_A})["id"]
+        round_id = self._accept({target["id"]: self.released_rule})["id"]
         self._finish_worker()
         finding = self.client.get(f"/rounds/{round_id}").json()["findings"][0]
         before_review = self._rounds()[0]
@@ -281,7 +281,7 @@ class AuditFlowTests(unittest.TestCase):
         """A correction adds a version and never rewrites one; a severity change carries its reason (#358)."""
         self._login("alice")
         target = self._upload("report.xlsx", b"target-bytes")
-        round_id = self._accept({target["id"]: RULE_A})["id"]
+        round_id = self._accept({target["id"]: self.released_rule})["id"]
         self._finish_worker()
         key = self.client.get(f"/rounds/{round_id}").json()["findings"][0]["item_key"]
 
@@ -310,7 +310,7 @@ class AuditFlowTests(unittest.TestCase):
     def test_reaudit_keeps_old_round(self):
         self._login("alice")
         first = self._upload("report.xlsx", b"version-one")
-        old_id = self._accept({first["id"]: RULE_A})["id"]
+        old_id = self._accept({first["id"]: self.released_rule})["id"]
         self._finish_worker()
         self.client.put(
             f"/rounds/{old_id}/reviews",
@@ -323,7 +323,7 @@ class AuditFlowTests(unittest.TestCase):
             },
         )
         second = self._upload("report.xlsx", b"version-two", file_id=first["file_id"])
-        new_id = self._accept({second["id"]: RULE_A}, predecessor_id=old_id)["id"]
+        new_id = self._accept({second["id"]: self.released_rule}, predecessor_id=old_id)["id"]
         self.assertNotEqual(new_id, old_id)
         self._finish_worker()
         old = self.client.get(f"/rounds/{old_id}").json()
@@ -341,11 +341,11 @@ class AuditFlowTests(unittest.TestCase):
         first = self._upload("a.xlsx", b"one")
         second = self._upload("b.xlsx", b"two")
         reference = self._upload("context.pdf", text_pdf("ref"))
-        round_id = self._accept({first["id"]: RULE_A, second["id"]: RULE_A, reference["id"]: None})["id"]
+        round_id = self._accept({first["id"]: self.released_rule, second["id"]: self.released_rule, reference["id"]: None})["id"]
         self._finish_worker()
         body = self.client.get(f"/rounds/{round_id}").json()
         keys = {row["item_key"] for row in body["findings"]}
-        self.assertEqual(keys, {f"{first['id']}:rule:presence", f"{second['id']}:rule:presence"})
+        self.assertEqual(keys, {f"{first['id']}:rule:1", f"{second['id']}:rule:1"})
         self.assertEqual(sorted(body["coverage"]["checked"]), ["a.xlsx", "b.xlsx"])
         self.assertTrue(any("context.pdf" in row for row in body["coverage"]["unchecked"]))
         self.assertFalse(body["coverage"]["locator_gap"])
@@ -354,7 +354,7 @@ class AuditFlowTests(unittest.TestCase):
         self._login("alice")
         self.assertEqual(self._rounds(), [])
         target = self._upload("report.xlsx", b"target-bytes")
-        round_id = self._accept({target["id"]: RULE_A})["id"]
+        round_id = self._accept({target["id"]: self.released_rule})["id"]
         listed = self._rounds()
         self.assertEqual([row["id"] for row in listed], [round_id])
         self.assertEqual(listed[0]["inputs"][0]["original_filename"], "report.xlsx")
@@ -378,7 +378,7 @@ class AuditFlowTests(unittest.TestCase):
             version = self._upload(filename, text_docx("test"))
             path = f"/files/{version['file_id']}/versions/{version['id']}"
             self.assertEqual(self.client.get(path + "/preview").json()["text"], "test")
-            rounds.append(self._accept({version["id"]: RULE_A})["id"])
+            rounds.append(self._accept({version["id"]: self.released_rule})["id"])
         alice = self.store.principal_for_fixture("alice")
         first, second = (self.store.list_rounds(alice, 1, offset) for offset in (0, 1))
         self.assertEqual({first[0]["id"], second[0]["id"]}, set(rounds))
@@ -406,10 +406,7 @@ class AuditFlowTests(unittest.TestCase):
         ]
         published = self.client.post("/rules", json={"title": "控制计划清单", "body": body, "source_file_version_id": source["id"]})
         self.assertEqual(published.status_code, 201)
-        self.core.adopt(
-            self.store,
-            published.json()["id"],
-            """from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
+        checker_source = """from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
 
 def check(context):
     clause = next(row for row in context.rule.rules if row["id"] == context.clause_id)
@@ -422,10 +419,14 @@ def check(context):
         suggestions="已核对受控原件", clause_id=context.clause_id, checks_performed=1,
         evidence=AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx",
             sources=(EvidenceSource(kind="structure", locator='{"kind":"xlsx_cell","sheet":"Sheet","cell":"A1"}'),)))
-""",
-        )
+"""
+        from audit.presets import PresetClause
+
+        clauses = tuple(PresetClause(row["id"], row["id"], row["category"], row["rule_to_check"], "原件:A1", row["priority"] or "P0") for row in body["rules"])
+        released_rule = self.core.release_presence(self.store, checker_source=checker_source, preset_clauses=clauses)
+        self.core.author_candidate(self.store, published.json()["id"], checker_source)
         target = self._upload("plan.xlsx", b"target-bytes")
-        accepted = self._accept({target["id"]: published.json()["id"]})
+        accepted = self._accept({target["id"]: released_rule})
         frozen = self._scalar(
             "SELECT rule_execution FROM product.round_inputs WHERE round_id = %s AND role = 'target'",
             (accepted["id"],),
@@ -468,4 +469,4 @@ def check(context):
             frozen,
         )
         self.assertEqual(replay["findings"][0]["item"], mapped_text)
-        self.assertEqual(replay["inputs"][0]["rule"]["id"], published.json()["id"])
+        self.assertEqual(replay["inputs"][0]["rule"]["id"], released_rule)
