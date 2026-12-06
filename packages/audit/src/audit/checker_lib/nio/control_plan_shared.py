@@ -2,10 +2,7 @@
 
 from typing import Dict, List
 
-from audit.checker_lib.nio.cross_file_extractors import (
-    build_struct_key,
-    normalize_key,
-)
+from audit.checker_lib.nio.cross_file_extractors import normalize_key
 
 PROD_OK = {"生产", "SOP", "Production"}
 PROD_NG = {"样件", "试生产", "PP", "OTS", "Prototype", "Trial"}
@@ -154,30 +151,6 @@ PFMEA_FIELD_ALIASES: Dict[str, List[str]] = {
         "detective",
     ],
 }
-
-
-def extract_operation_keys(rows: List[Dict[str, str]], include_name: bool) -> set[str]:
-    keys: set[str] = set()
-    for row in rows:
-        operation_no = row.get("operation_no", "")
-        operation_name = row.get("operation_name", "")
-        key = build_struct_key(operation_no, operation_name) if include_name else normalize_key(operation_no)
-        if key:
-            keys.add(key)
-    return keys
-
-
-def extract_characteristic_keys(rows: List[Dict[str, str]], field_name: str) -> set[str]:
-    keys: set[str] = set()
-    for row in rows:
-        key = build_struct_key(
-            row.get("operation_no", ""),
-            row.get("operation_name", ""),
-            row.get(field_name, ""),
-        )
-        if key:
-            keys.add(key)
-    return keys
 
 
 def value_matches(left: str, right: str) -> bool:
