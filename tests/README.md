@@ -61,16 +61,16 @@ uv run --no-sync pytest tests/integration/product
 
 ## Corpus
 
-`assets/corpus/` 保存原件、组合、人工真值和对应的规则含义：
+`assets/corpus/` 保存样本索引、组合、固定回归标签和对应规则含义：
 
 - 原件放在各公司目录 `assets/<公司>/samples/…`（`uaes`、`li`、`nio`），保留原测试分组，用提交时的文件名；每家客户的语料各占一组表，数据集名就是公司目录名，也是表名前缀。每家公司下另有 `rules`（客户规则原文）、`templates`（空白模板）和必要时的 `history`；UAES 的预检规则在 `uaes/prechecks`。
-- 各家客户的材料分开存放，不混在一张表里；每家一组三个文件，表内只能出现本家数据集。目前只有 `li` 和 `nio` 有这组表；UAES 没有人工真值，按规则主线各修订的基准参考做差异分析（见 [assets/uaes/AGENTS.md](../assets/uaes/AGENTS.md)）。
+- 各家客户的材料分开存放，不混在一张表里；每家一组三个文件，表内只能出现本家数据集。目前只有 `li` 和 `nio` 有这组表；UAES 按各修订的独立模型参考做差异分析（见 [assets/uaes/AGENTS.md](../assets/uaes/AGENTS.md)）。
 - `<客户>-cases.csv`：一次提交包含的文件。列为数据集、组合ID、文件ID、原件、提交文件名、角色、Suite版本、Checker组、Binding。Suite版本是检查程序目录路径，例如 `li/L08` 或 `uaes/U05`；必须恰好对应一个 Suite 来源，没有 latest 或回退。Checker组是 Suite key，Binding 是显式条款 ID 集合。原 PDF、Excel、DOCX 使用同一来源的 Suite；完整内容摘要在构建执行快照时计算，仍写入不可变 Suite revision、程序和输入身份。缺失、歧义、组别或 Binding 不一致在加载完整表时失败。表驱动 runner 调用正式 guest 的 `run_audit` 函数，进程/授权/Worker 路径由 Runtime 集成测试覆盖。
-- `<客户>-oracle.csv`：人工结论。列为数据集、组合ID、文件ID、条款ID、人工真值、条款说明、人工判定依据、判定人、判定日期、已知差距。
+- `<客户>-oracle.csv`：历史人工标注，用作固定回归期望，不是现实正确性的权威。为兼容现有格式，列为数据集、组合ID、文件ID、条款ID、人工真值、条款说明、人工判定依据、判定人、判定日期、已知差距。
 
 - `<客户>-reviewed-rules.json`：本家每个已使用来源对应的可读人工判定上下文，保留完整规则正文、附录、文档类型、条款入口、实际方法／载体绑定和关联 Suite。加载时与当前来源逐项比较，仅忽略载体实现的 Python 类路径；支持的文件格式与条款到方法的绑定仍须一致。历史类路径保留为复核时的记录，不随实现重命名刷新；实际执行路径仍进入完整 Suite／程序摘要并接受测试。它不参与产品路由，也不会自动从当前实现重生成。
 
-规则原文和人工结果是开发 Checker 的依据。实现修改可保留人工判定上下文，但完整 Suite／程序／输入摘要仍改变。规则、附录或绑定改变时，旧人工真值不能直接沿用；须独立重审并在带 `Oracle-Basis:` 依据的单独提交中更新 `<客户>-reviewed-rules.json` 及必要的人工答案，不能与实现或原件内容改动混在一起。`<客户>-cases.csv` 里的原件／文件身份、角色和 Suite／Binding 关联修改也遵循同一独立复核流程，不能把旧答案直接改绑到另一个已存在的来源。行序与 Binding 条款顺序不改变关联。完整规则正文比较是有意保守的，正文里的描述或来源元数据变化也需要显式复核。运行时按显式 Binding 调用实现，不按规则文字猜测方法。
+开发 checker 以适用条文与可定位的原件事实为依据。人工输入只作为可复核反馈；固定回归标签保护既定用例，不作为产品准确率的证明或调参目标。实现修改可保留人工判定上下文，但完整 Suite／程序／输入摘要仍改变。规则、附录或绑定改变时，旧回归标签不能直接沿用；须独立重审并在带 `Oracle-Basis:` 依据的单独提交中更新 `<客户>-reviewed-rules.json` 及必要的回归标签，不能与实现或原件内容改动混在一起。`<客户>-cases.csv` 里的原件／文件身份、角色和 Suite／Binding 关联修改也遵循同一独立复核流程，不能把旧标签直接改绑到另一个已存在的来源。行序与 Binding 条款顺序不改变关联。完整规则正文比较是有意保守的，正文里的描述或来源元数据变化也需要显式复核。运行时按显式 Binding 调用实现，不按规则文字猜测方法。
 
 样本运行 [`test_samples.py`](corpus/test_samples.py)（[`uaes_samples`](corpus/contracts/src/corpus_contracts/uaes_samples.py)）把每个零件目录 `uaes/samples/<零件>/测试文件` 按产品路径整批提交一次：文件检查、上传识别、预检（含内容级）、已匹配文件全部审核，`比对文件/` 一并提交为比对件。每份缺陷样本单独成批，沿用正常批次并换掉它对应的正常件（缺陷样本是文件夹时换掉同类目的全部正常件）。它只确认整批跑通；结论与修订基准的差异用 `corpus_contracts.candidate_run --benchmark` 与 `benchmark_diff` 分析：
 
@@ -129,9 +129,9 @@ CI 和开发环境的模型用量属于开发预算，不设限额。每个样�
 
 ### 结果判定
 
-产品结果必须等于人工真值，没有比例容错：`UNABLE`、相反结论、ERR 和缺失都阻断。
+现有固定用例断言仍按已登记的回归标签运行，没有比例容错：`UNABLE`、相反结论、ERR 和缺失都阻断。
 
-产品暂时做不到的结论不改人工真值，写进“已知差距”，格式为 `<产品结果> <原因>`，例如 `UNABLE .xls 原件尚不能走视觉读取`。产品修好后这一列会让用例失败，提醒删除。
+程序与固定用例的已知差距不通过私改标签消除，写进“已知差距”，格式为 `<产品结果> <原因>`，例如 `UNABLE .xls 原件尚不能走视觉读取`。产品修好后这一列会让用例失败，提醒删除。
 
 ### 模型回答
 
@@ -154,7 +154,7 @@ for dir in /tmp/corpus-replay/*/replay; do cp -R "$dir"/. assets/corpus/replay/;
 
 录制回答与原件不符时，保留录制资产和失败结果，定位输入或取证缺口；不要手改回答来匹配 Oracle。新的视觉验证使用明确的新运行，不能反复重试直到通过。
 
-[`corpus-eval`](../.github/workflows/corpus-eval.yml) 每晚用 `PPAP_CORPUS_MODEL=live` 真实跑多轮，判定标准相同，并单独统计 UNABLE、错误 PASS 和同一文件答案不一致的条款。每轮结果独立保存，必须完整覆盖当前 oracle 的条款身份和人工真值；缺失、重复、错绑或执行失败都不能通过，后续轮次不会覆盖先前失败。提示词、裁图或模型变更后可手动触发。
+[`corpus-eval`](../.github/workflows/corpus-eval.yml) 每晚用 `PPAP_CORPUS_MODEL=live` 真实跑多轮，判定标准相同，并单独统计 UNABLE、错误 PASS 和同一文件答案不一致的条款。每轮结果独立保存，必须完整覆盖固定回归表的条款身份与期望标签；缺失、重复、错绑或执行失败都不能通过，后续轮次不会覆盖先前失败。提示词、裁图或模型变更后可手动触发。
 
 `python -m scripts.corpus_report` 从 oracle 计算覆盖矩阵和缺 PASS 或 NG 样本的条款；加 `--results` 再汇总运行结果。
 
@@ -177,7 +177,7 @@ docker run --rm \
   pytest tests/corpus/psw -q
 ```
 
-同一文档 PDF 和 Excel 的人工真值必须一致，这由 oracle 契约测试保证；两者各自与真值比较，不再单独配对运行。
+同一文档 PDF 和 Excel 的固定回归标签应一致，由 oracle 契约测试核对；两者各自与回归标签比较，不再单独配对运行。
 
 ## Schema
 
