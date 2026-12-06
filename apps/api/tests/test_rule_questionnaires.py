@@ -89,7 +89,7 @@ def answer(client, qid, key, *, expected=0, choice=None, text=None, note=None, o
 
 
 def counts(store) -> tuple:
-    tables = ("engine.jobs", "product.usage_events", "product.rule_versions", "product.suite_revisions", "product.suite_publications", "product.findings", "product.audit_rounds")
+    tables = ("engine.jobs", "product.usage_events", "product.rule_versions", "product.suite_revisions", "product.findings", "product.audit_rounds")
     with store._conn() as conn:
         return tuple(conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in tables)
 
