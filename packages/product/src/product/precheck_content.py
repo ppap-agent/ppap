@@ -1037,10 +1037,6 @@ def _scan(doc: Doc, test: Callable[[str], bool]) -> list[tuple[Grid, int, int, s
     return [(grid, r, c, cell) for grid, r, c, cell in all_cells(doc) if test(cell)]
 
 
-def _errors(doc: Doc) -> list[tuple[Grid, int, int, str]]:
-    return _scan(doc, lambda cell: norm(cell).startswith(ERROR_VALUES) or bool(re.fullmatch(r"#{3,}", norm(cell))))
-
-
 def _found(hits: list[tuple[Grid, int, int, str]]) -> tuple[str, str]:
     return hits[0][0].ref(hits[0][1], hits[0][2]), _list([f"{grid.ref(r, c)}={cell}" for grid, r, c, cell in hits])
 

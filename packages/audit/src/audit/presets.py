@@ -109,25 +109,3 @@ def preset_rule_body(customer: str, entry_id: str) -> dict:
             for clause in preset.clauses
         ],
     }
-
-
-def validate_preset_source(body: dict) -> CustomerPreset:
-    """Validate which preset this is, without certifying a task's effective clauses."""
-    customers = body.get("customers")
-    if not isinstance(customers, list) or len(customers) != 1:
-        raise ValueError("invalid_preset_source")
-    preset = preset_rule(customers[0], body.get("preset_key"))
-    if body.get("type") != preset_document_type(preset):
-        raise ValueError("invalid_preset_source")
-    return preset
-
-
-def validate_preset_body(body: dict) -> CustomerPreset:
-    preset = validate_preset_source(body)
-    actual = body.get("rules")
-    if not isinstance(actual, list) or any(not isinstance(row, dict) for row in actual):
-        raise ValueError("invalid_preset_clauses")
-    # The clause text is shown to people; the checker group executes the IDs it declares.
-    if sorted(str(row.get("id")) for row in actual) != sorted(clause.id for clause in preset.clauses):
-        raise ValueError("invalid_preset_clauses")
-    return preset

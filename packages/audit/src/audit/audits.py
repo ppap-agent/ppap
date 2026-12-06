@@ -29,15 +29,6 @@ FINDING_STATUSES = {PASS, NG, ERR, UNABLE, NA}
 DEEP_PROTOCOL_REVISION = "ppap-deep-v2"
 
 
-def normalize_idempotency_key(value: Any) -> str:
-    key = str(value or "").strip()
-    if not key or len(key) > 128:
-        raise ValueError("invalid_idempotency_key")
-    if any(ord(ch) < 32 for ch in key):
-        raise ValueError("invalid_idempotency_key")
-    return key
-
-
 def normalize_role(value: Any) -> str:
     role = str(value or "").strip()
     if role not in ROLES:

@@ -1,19 +1,17 @@
-"""Current V3 reference extraction uses real files and preserves source identity."""
+"""Reference extraction uses frozen files and preserves source identity."""
 
 import fitz
 import pytest
-from audit.checker_lib.nio.cross_file_extractors import extract_rows_from_file
+from audit.checker_lib.excel import load_workbook_auto
+from audit.checker_lib.nio.cross_file_extractors import extract_rows_from_workbook
 from audit.contracts import (
     AuditInput,
     GroupContextInput,
     RuleInput,
 )
-from audit.engine.runtime import bind_runtime
 from audit.kinds import PpapDocumentType
 from documents.contracts import ConversionArtifact
 from openpyxl import Workbook
-
-FLOW_FIELDS = {"operation_no": ["工序号"], "operation_name": ["工序名称"]}
 
 
 def save_flow(path, operation=10):
@@ -33,66 +31,6 @@ def save_pdf(path, operation=10):
         page.insert_text((72, 54), "Part Number: P001")
         page.insert_text((72, 72), f"Operation {operation}: Cutting")
         document.save(path)
-
-
-@pytest.mark.parametrize("file_format", ["xlsx", "pdf"])
-def test_reference_file_extracts_real_values_and_source_location_without_runtime(tmp_path, monkeypatch, file_format):
-    source = tmp_path / f"flow.{file_format}"
-    converted = tmp_path / "converted.xlsx"
-    auxiliary = tmp_path / "conversion.html"
-    if file_format == "xlsx":
-        save_flow(source)
-    else:
-        save_pdf(source)
-        save_flow(converted)
-        auxiliary.write_text("conversion diagnostic", encoding="utf-8")
-
-        def convert(file_ref, *, enable_cache=True):
-            assert file_ref.location == str(source)
-            assert enable_cache is True
-            return ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted), str(auxiliary)])
-
-        monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
-    original_bytes = source.read_bytes()
-
-    with bind_runtime(None):
-        rows = extract_rows_from_file(str(source), FLOW_FIELDS, required_fields=tuple(FLOW_FIELDS))
-
-    assert rows == [{"operation_no": "10", "operation_name": "切割", "__sheet_name": "过程流程图", "__row_number": "2"}]
-    assert not converted.exists()
-    assert not auxiliary.exists()
-    assert source.read_bytes() == original_bytes
-
-
-@pytest.mark.parametrize("conversion_state", ["rejected", "corrupt", "raised"])
-def test_unreadable_pdf_reference_does_not_supply_rows(tmp_path, monkeypatch, conversion_state):
-    source = tmp_path / "flow.pdf"
-    save_pdf(source)
-    original_bytes = source.read_bytes()
-    converted = tmp_path / "converted.xlsx"
-    auxiliary = tmp_path / "conversion.html"
-    if conversion_state == "corrupt":
-        converted.write_bytes(b"not an Excel workbook")
-        auxiliary.write_text("conversion diagnostic", encoding="utf-8")
-
-    def convert(file_ref, *, enable_cache=True):
-        assert file_ref.location == str(source)
-        assert enable_cache is True
-        if conversion_state == "rejected":
-            return ConversionArtifact(success=False, diagnostics={"error_code": "conversion_unavailable"})
-        if conversion_state == "raised":
-            raise OSError(f"private-converter-token: {file_ref.location}")
-        return ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted), str(auxiliary)])
-
-    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
-
-    with bind_runtime(None):
-        with pytest.raises(OSError, match="^本轮冻结关联资料无法读取，不能完成本项核对。$"):
-            extract_rows_from_file(str(source), FLOW_FIELDS, required_fields=tuple(FLOW_FIELDS))
-
-    assert not converted.exists()
-    assert not auxiliary.exists()
-    assert source.read_bytes() == original_bytes
 
 
 def test_two_level_characteristic_headers_preserve_only_data_and_original_row_numbers(tmp_path):
@@ -116,8 +54,15 @@ def test_two_level_characteristic_headers_preserve_only_data_and_original_row_nu
     workbook.close()
     fields = {"char_class": ["特性分类"], "char_description": ["特性描述"], "char_value": ["特性值"], "special_type": ["特殊特性种类", "特殊特性类别"]}
 
-    with bind_runtime(None):
-        rows = extract_rows_from_file(str(source), fields, required_fields=tuple(fields))
+    original = source.read_bytes()
+    opened = load_workbook_auto(str(source))
+    locations: set[tuple[str, int, int]] = set()
+    try:
+        rows = extract_rows_from_workbook(opened, fields, required_fields=tuple(fields), note_cell=lambda sheet, row, col: locations.add((sheet, row, col)))
+    finally:
+        opened.close()
+    assert source.read_bytes() == original
+    assert locations == {("特殊特性清单", 4, col) for col in (4, 5, 6, 11)}
 
     assert rows == [{"char_class": "产品", "char_description": "External Projection", "char_value": "预防性防错", "special_type": "法律法规", "__sheet_name": "特殊特性清单", "__row_number": "4"}]
 

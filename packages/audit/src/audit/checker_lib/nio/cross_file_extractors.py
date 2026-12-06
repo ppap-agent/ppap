@@ -1,16 +1,11 @@
 from __future__ import annotations
 
-import logging
 import re
 import unicodedata
 from typing import Callable, Dict, Iterable, List, Optional
 
 from openpyxl.workbook import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
-
-from audit.checker_lib.excel import load_workbook_auto as _load_workbook_auto
-
-logger = logging.getLogger(__name__)
 
 _HEADER_SCAN_ROWS = 40
 _HEADER_SCAN_COLS = 80
@@ -115,39 +110,6 @@ def filter_pfd_process_rows(
             continue
         filtered_rows.append(row)
     return filtered_rows
-
-
-def _close_workbook(workbook: Workbook) -> None:
-    close_method = getattr(workbook, "close", None)
-    if callable(close_method):
-        try:
-            close_method()
-        except Exception as exc:
-            logger.debug("failed to close workbook: %s", exc)
-
-
-def extract_rows_from_file(
-    file_url: str,
-    field_aliases: Dict[str, List[str]],
-    required_fields: Optional[Iterable[str]] = None,
-) -> List[Dict[str, str]]:
-    """Extract structured rows from an Excel **or PDF** file.
-
-    PDF files are automatically converted to Excel via pdfplumber geometry
-    extraction before row parsing.
-    """
-    workbook = _load_workbook_auto(file_url)
-    try:
-        return extract_rows_from_workbook(
-            workbook=workbook,
-            field_aliases=field_aliases,
-            required_fields=required_fields,
-        )
-    except Exception as exc:
-        logger.warning("关联资料解析失败: %s", type(exc).__name__)
-        raise OSError("本轮冻结关联资料无法读取，不能完成本项核对。") from None
-    finally:
-        _close_workbook(workbook)
 
 
 def extract_rows_from_workbook(

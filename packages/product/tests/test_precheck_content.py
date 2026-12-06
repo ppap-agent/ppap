@@ -222,6 +222,12 @@ def test_uaes_material_fields_accept_the_aliases_of_the_t12_field_table():
     assert (found["U12:S2"]["result"], found["U12:S2"]["code"]) == ("不满足", "B05")
 
 
+def test_capability_precheck_distinguishes_excel_errors_from_display_overflow():
+    for value, code in (("#DIV/0!", "B05"), ("#####", "W02")):
+        evidence = results(xlsx(["特性", "值"], ["长度", value]), "cpk.xlsx", "U06")["PRE-09"]
+        assert (evidence["result"], evidence["code"]) == ("不满足", code)
+
+
 def test_criteria_new_in_the_package_are_listed_and_not_decided():
     """10 分则 v2.6 M-15 / M-16 and the 总纲 附录 A.2 basis criteria PPAP-T12 S8 / S9 are not implemented."""
     head = ["工序号", "工序名称", "生产设备", "特性分类", "产品特性", "过程特性", "规格/公差", "评价测量技术", "样本容量", "频次", "控制方法", "反应计划"]
