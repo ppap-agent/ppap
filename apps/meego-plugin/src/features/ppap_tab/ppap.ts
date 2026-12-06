@@ -26,12 +26,19 @@ export function webBase(): string {
   return webUrl;
 }
 
+// Feishu Project serves each plugin from /b/plugin/pkg/<plugin id>/...; each customer enterprise may run its own
+// copy of this plugin, and its auth codes can only be exchanged with that copy's own credentials.
+function pluginId(): string {
+  return /\/pkg\/(MII_[A-Za-z0-9]+)\//.exec(window.location.pathname)?.[1] ?? '';
+}
+
 export async function startSession(): Promise<SessionReply> {
   const { code } = await window.JSSDK.utils.getAuthCode();
+  const plugin = hostApp === 'ai_node' ? '' : pluginId();
   const response = await fetch(`${PPAP_API_URL}/integrations/meego/session`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code, ...(hostApp === 'ai_node' ? { app: 'ai_node' } : {}) }),
+    body: JSON.stringify({ code, ...(hostApp === 'ai_node' ? { app: 'ai_node' } : {}), ...(plugin ? { plugin_id: plugin } : {}) }),
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new PpapError(String(body.error || 'session_failed'), response.status);
@@ -117,6 +124,7 @@ export function taskLink(taskId: string): string {
 
 const errorText: Record<string, string> = {
   meego_tenant_not_mapped: '这个飞书项目空间尚未开通 PPAP，请联系管理员。',
+  meego_plugin_unknown: '这个企业的 PPAP 插件尚未开通，请联系管理员。',
   tenant_not_allowed: '你的企业尚未开通 PPAP 新版，请联系管理员。',
   meego_disabled: 'PPAP 暂未开放飞书项目接入。',
   meego_auth_failed: '无法确认你的飞书项目身份，请刷新页面后重试。',

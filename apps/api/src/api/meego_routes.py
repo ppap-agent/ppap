@@ -41,8 +41,15 @@ CONNECT_MESSAGES = {
 
 
 def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, http, settings) -> None:
-    client = MeegoClient(http, settings)
     ai_client = MeegoClient(http, settings, ai_node=True)
+    clients: dict[str, MeegoClient] = {}
+
+    def client_of(plugin_id: str) -> MeegoClient:
+        """The client of one plugin: a person's codes and calls go through the plugin they use, with its own credentials."""
+        if plugin_id not in clients:
+            clients[plugin_id] = MeegoClient(http, settings, plugin_id=plugin_id)
+        return clients[plugin_id]
+
     api_base = settings.public_api_url.rstrip("/")
     web_base = settings.canonical_web_url()
 
@@ -56,6 +63,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         binding = getattr(request.state, "meego_binding", None)
         if session is None or binding is None:
             return None, None, JSONResponse({"error": "unauthenticated"}, status_code=401)
+        if not settings.meego_plugin_secret_for(str(binding.get("plugin_id") or "")):
+            # The plugin this connection was made through is no longer served.
+            return None, None, JSONResponse({"error": "meego_plugin_unknown"}, status_code=403)
         return session, binding, None
 
     def meego_failure(exc: MeegoError) -> JSONResponse:
@@ -82,6 +92,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         ai_node = body.get("app") == "ai_node"
         if ai_node and not settings.meego_ai_node_enabled():
             return JSONResponse({"error": "meego_ai_node_disabled"}, status_code=409)
+        # Each customer enterprise may run its own copy of the plugin; its codes are issued to that copy.
+        plugin_id = str(body.get("plugin_id") or settings.meego_plugin_id).strip()
+        if not settings.meego_plugin_secret_for(plugin_id):
+            return JSONResponse({"error": "meego_plugin_unknown"}, status_code=403)
+        client = client_of(plugin_id)
         try:
             user = ai_client.exchange_code(code, profile=client) if ai_node else client.exchange_code(code)
         except MeegoError as exc:
@@ -89,10 +104,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return JSONResponse({"error": "meego_auth_failed"}, status_code=502 if exc.code == "meego_unavailable" else 401)
         feishu_tenant = settings.meego_feishu_tenant(user.tenant_key)
         if not feishu_tenant:
+            # Onboarding reads this line to add the enterprise to PPAP_MEEGO_TENANT_MAP; both are enterprise identifiers, not secrets.
+            emit("meego_tenant_not_mapped", level=logging.WARNING, meego_tenant=user.tenant_key, plugin_id=plugin_id)
             return JSONResponse({"error": "meego_tenant_not_mapped"}, status_code=403)
         if not settings.tenant_allowed(feishu_tenant):
             return JSONResponse({"error": "tenant_not_allowed"}, status_code=403)
-        binding = meego.active_binding(settings.meego_plugin_id, user.tenant_key, user.user_key)
+        # The AI node card has no plugin of its own: it uses the connection the person made in their plugin.
+        plugin_ids = settings.meego_plugin_ids() if ai_node else [plugin_id]
+        binding = next((found for pid in plugin_ids if (found := meego.active_binding(pid, user.tenant_key, user.user_key)) is not None), None)
         if binding is not None:
             try:
                 raw, expires_at = meego.create_host_session(binding)
@@ -111,7 +130,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     )
             except MeegoConnectError:
                 pass
-        ticket, expires_at = meego.create_ticket(settings.meego_plugin_id, user.tenant_key, user.user_key, user.name, feishu_tenant)
+        ticket, expires_at = meego.create_ticket(plugin_id, user.tenant_key, user.user_key, user.name, feishu_tenant)
         return JSONResponse(
             {
                 "state": "connect_required",
@@ -190,7 +209,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return denied
         try:
             item = work_item(project_key, work_item_type_key, work_item_id)
-            return JSONResponse(client.work_item_files(binding["user_key"], item))
+            return JSONResponse(client_of(binding["plugin_id"]).work_item_files(binding["user_key"], item))
         except ValueError:
             return JSONResponse({"error": "invalid_work_item"}, status_code=400)
         except MeegoError as exc:
@@ -223,9 +242,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return JSONResponse({"error": "empty_file"}, status_code=400)
         content = b"".join(chunks)
         content_type = request.headers.get("content-type") or "application/octet-stream"
-        return await asyncio.to_thread(add_material, binding["user_key"], item, name, content, content_type)
+        return await asyncio.to_thread(add_material, client_of(binding["plugin_id"]), binding["user_key"], item, name, content, content_type)
 
-    def add_material(user_key: str, item: WorkItemRef, name: str, content: bytes, content_type: str) -> JSONResponse:
+    def add_material(client: MeegoClient, user_key: str, item: WorkItemRef, name: str, content: bytes, content_type: str) -> JSONResponse:
         try:
             field_key = client.material_field(user_key, item)
             if field_key is None:
@@ -254,7 +273,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         # Reading the comments is also the Meego access check for this person.
         texts: list[str] | None = None
         try:
-            texts = client.comment_texts(binding["user_key"], item)
+            texts = client_of(binding["plugin_id"]).comment_texts(binding["user_key"], item)
         except MeegoError as exc:
             if exc.code in {"meego_access_denied", "meego_user_inactive"}:
                 return meego_failure(exc)
@@ -290,6 +309,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         uid = str(body.get("uid") or "").strip()
         if not request_id or not uid or len(uid) > 1024:
             return JSONResponse({"error": "invalid_import_request"}, status_code=400)
+        client = client_of(binding["plugin_id"])
         try:
             item = item_of(body)
             listed = client.work_item_files(binding["user_key"], item)
@@ -318,7 +338,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return denied
         try:
             item = item_of(body)
-            client.work_item_files(binding["user_key"], item)
+            client_of(binding["plugin_id"]).work_item_files(binding["user_key"], item)
             meego.set_task_target(session.principal, task_id, item)
         except MeegoError as exc:
             return meego_failure(exc)
@@ -455,12 +475,13 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return JSONResponse({"error": "writeback_in_progress"}, status_code=409)
             if not is_latest(session.principal, item, task):
                 return JSONResponse({"error": "writeback_older_round"}, status_code=409)
+            client = client_of(binding["plugin_id"])
             try:
-                state = write_comment(binding["user_key"], item, lines, marker(round_id))
+                state = write_comment(client, binding["user_key"], item, lines, marker(round_id))
                 if isinstance(state, JSONResponse):
                     return state
-                field = write_field(binding["user_key"], item, task)
-                reports = write_reports(session.principal, binding["user_key"], item, task)
+                field = write_field(client, binding["user_key"], item, task)
+                reports = write_reports(client, session.principal, binding["user_key"], item, task)
                 node = complete_ai_nodes(binding["user_key"], item, task, released=released)
             except MeegoError as exc:
                 return meego_failure(exc)
@@ -506,7 +527,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 "查看详情：" + task_link(web_base, str(task["id"])),
             ]
             try:
-                state = write_comment(binding["user_key"], item, lines, release_marker(round_id))
+                state = write_comment(client_of(binding["plugin_id"]), binding["user_key"], item, lines, release_marker(round_id))
                 if isinstance(state, JSONResponse):
                     return state
                 node = complete_ai_nodes(binding["user_key"], item, task, released=True)
@@ -576,7 +597,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         meego.record_ai_node(item, state_key, "completed")
         return "completed"
 
-    def write_comment(user_key: str, item: WorkItemRef, lines: list[str], mark: str):
+    def write_comment(client: MeegoClient, user_key: str, item: WorkItemRef, lines: list[str], mark: str):
         # Read before writing: an earlier attempt may already have landed.
         if any(mark in text for text in client.comment_texts(user_key, item)):
             return "already_written"
@@ -591,7 +612,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return JSONResponse({"error": "meego_writeback_unknown"}, status_code=502)
         return "written"
 
-    def write_reports(principal, user_key: str, item: WorkItemRef, task: dict) -> dict:
+    def write_reports(client: MeegoClient, principal, user_key: str, item: WorkItemRef, task: dict) -> dict:
         """Append each audited file's report PDF to the space's report field, once per round.
 
         A report's name carries its round's time, so a re-audit adds its own reports beside the
@@ -629,7 +650,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             emit("meego_report_writeback_failed", level=logging.WARNING, code=getattr(exc, "code", type(exc).__name__))
             return {"state": "failed", "written": 0, "total": len(rows)}
 
-    def write_field(user_key: str, item: WorkItemRef, task: dict) -> str:
+    def write_field(client: MeegoClient, user_key: str, item: WorkItemRef, task: dict) -> str:
         """Set the work item's conclusion field when the space has one; flow conditions and views read it.
 
         The field holds the latest round's own overall conclusion; writeback already refused older rounds.

@@ -19,6 +19,7 @@ from product.settings import Settings
 
 PLUGIN = "MII_TEST"
 AI_APP = "MII_AI"
+CUSTOMER_PLUGIN = "MII_CUSTOMER"
 
 
 @pytest.fixture(autouse=True)
@@ -68,12 +69,16 @@ class FakeMeego:
         self.fail_confirm_unknown = False
         # Which app's token each auth-code exchange used.
         self.code_tokens: list[str | None] = []
+        # The plugin whose token the work-item calls must carry: the copy the person connected through.
+        self.plugin_token = "p-token"
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         body = json.loads(request.content or b"{}") if request.method == "POST" and "json" in request.headers.get("content-type", "") else {}
         if path == "/open_api/authen/plugin_token":
-            token = "ai-token" if body.get("plugin_id") == AI_APP else "p-token"
+            if body.get("plugin_id") == CUSTOMER_PLUGIN and body.get("plugin_secret") != "customer-secret":
+                return httpx.Response(200, json={"data": {}, "error": {"code": 10002, "msg": "bad secret"}})
+            token = {AI_APP: "ai-token", CUSTOMER_PLUGIN: "c-token"}.get(body.get("plugin_id"), "p-token")
             return httpx.Response(200, json={"data": {"token": token, "expire_time": 7200}, "error": {"code": 0}})
         if path.startswith("/open_api/ai_node/"):
             assert request.headers.get("X-Plugin-Token") == "ai-token" and request.headers.get("X-User-Key") == self.user_key
@@ -97,7 +102,7 @@ class FakeMeego:
             if body.get("code") != "good-code":
                 return httpx.Response(200, json={"data": {}, "error": {"code": 20006, "msg": "bad code"}})
             return httpx.Response(200, json={"data": {"token": "u-token", "user_key": self.user_key, "saas_tenant_key": self.tenant}, "error": {"code": 0}})
-        assert request.headers.get("X-Plugin-Token") == "p-token"
+        assert request.headers.get("X-Plugin-Token") == self.plugin_token
         if path == "/open_api/user/query":
             return httpx.Response(200, json={"err_code": 0, "data": [{"user_key": self.user_key, "name_cn": "飞书项目用户", "status": "activated", "out_id": "on_x"}]})
         if path.endswith("/work_item/story/query"):
@@ -160,8 +165,9 @@ def feishu_login(store, tenant_key: str, name: str = "owner"):
     return principal, store.create_session(principal, tokens)
 
 
-def connect(client: TestClient, browser: str) -> str:
-    started = client.post("/integrations/meego/session", json={"code": "good-code"})
+def connect(client: TestClient, browser: str, plugin_id: str | None = None) -> str:
+    plugin = {"plugin_id": plugin_id} if plugin_id else {}
+    started = client.post("/integrations/meego/session", json={"code": "good-code", **plugin})
     assert started.status_code == 200
     assert started.json()["state"] == "connect_required"
     path = started.json()["connect_url"].split("://", 1)[1].split("/", 1)[1]
@@ -173,7 +179,7 @@ def connect(client: TestClient, browser: str) -> str:
     done = client.post("/integrations/meego/connect", data={"ticket": ticket, "csrf": csrf, "decision": "approve"})
     assert done.status_code == 200 and "连接成功" in done.text
     client.cookies.clear()
-    session = client.post("/integrations/meego/session", json={"code": "good-code"})
+    session = client.post("/integrations/meego/session", json={"code": "good-code", **plugin})
     assert session.json()["state"] == "connected"
     return session.json()["token"]
 
@@ -759,3 +765,36 @@ def test_a_reviewer_objection_keeps_a_conforming_round_from_completing_the_node_
         other = str(uuid.uuid4())
         latest[0].update(id="t-" + other, round_id=other)
         assert client.post(f"/integrations/meego/rounds/{other}/release", headers=bearer, json={"reason": "x"}).json()["error"] == "release_not_needed"
+
+
+def test_a_customer_enterprise_runs_its_own_copy_of_the_plugin_with_its_own_credentials(auth_store_factory):
+    tenant = "meego-feishu-" + uuid.uuid4().hex
+    fake = FakeMeego()
+    fake.plugin_token = "c-token"
+    store = auth_store_factory(settings_for(tenant, fake.tenant, meego_plugins={CUSTOMER_PLUGIN: "customer-secret"}), reset=False, role="api")
+    _, browser = feishu_login(store, tenant)
+    with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        # A plugin PPAP does not serve is refused before its code is exchanged.
+        unknown = client.post("/integrations/meego/session", json={"code": "good-code", "plugin_id": "MII_OTHER"})
+        assert unknown.status_code == 403 and unknown.json()["error"] == "meego_plugin_unknown"
+        assert fake.code_tokens == []
+        bearer = {"Authorization": "Bearer " + connect(client, browser, plugin_id=CUSTOMER_PLUGIN)}
+        # The code is exchanged, and the work item read, with the customer's copy's own credentials.
+        assert set(fake.code_tokens) == {"c-token"}
+        files = client.get("/integrations/meego/work-items/proj_1/story/42/files", headers=bearer)
+        assert files.status_code == 200, files.text
+        # The connection belongs to that copy: the default plugin's code (and its own token) starts its own connection.
+        fake.plugin_token = "p-token"
+        assert client.post("/integrations/meego/session", json={"code": "good-code"}).json()["state"] == "connect_required"
+        # A copy no longer served closes its connections instead of calling with no credentials.
+        store.settings.meego_plugins = {}
+        gone = client.get("/integrations/meego/work-items/proj_1/story/42/files", headers=bearer)
+        assert gone.status_code == 403 and gone.json()["error"] == "meego_plugin_unknown"
+
+
+def test_plugin_settings_list_the_default_plugin_first_and_only_those_with_a_secret():
+    settings = settings_for("t", "m", meego_plugins={CUSTOMER_PLUGIN: "customer-secret", "MII_EMPTY": ""})
+    assert settings.meego_plugin_ids() == [PLUGIN, CUSTOMER_PLUGIN]
+    assert settings.meego_plugin_secret_for(CUSTOMER_PLUGIN) == "customer-secret"
+    assert settings.meego_plugin_secret_for("MII_OTHER") == ""
+    assert Settings(meego_plugin_id="", meego_plugin_secret="", meego_plugins={CUSTOMER_PLUGIN: "x"}, meego_tenant_map={"m": "t"}).meego_enabled()

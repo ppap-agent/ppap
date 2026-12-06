@@ -103,6 +103,8 @@ class Settings(BaseSettings):
     # an explicit Meego tenant -> Feishu tenant mapping are configured.
     meego_plugin_id: str = Field(default="", alias="PPAP_MEEGO_PLUGIN_ID")
     meego_plugin_secret: str = Field(default="", alias="PPAP_MEEGO_PLUGIN_SECRET")
+    # More plugins, one per customer enterprise that builds its own: plugin ID -> plugin secret (JSON).
+    meego_plugins: dict[str, str] = Field(default_factory=dict, alias="PPAP_MEEGO_PLUGINS")
     # The AI node app is its own Feishu Project plugin; its webhook events are signed with this token.
     meego_ai_node_plugin_id: str = Field(default="", alias="PPAP_MEEGO_AI_NODE_PLUGIN_ID")
     meego_ai_node_token: str = Field(default="", alias="PPAP_MEEGO_AI_NODE_TOKEN")
@@ -229,7 +231,19 @@ class Settings(BaseSettings):
         return origins
 
     def meego_enabled(self) -> bool:
-        return bool(self.meego_plugin_id.strip() and self.meego_plugin_secret.strip() and self.meego_tenant_map)
+        return bool(self.meego_plugin_ids() and self.meego_tenant_map)
+
+    def meego_plugin_ids(self) -> list[str]:
+        """Every plugin PPAP serves, the default one first."""
+        ids = [self.meego_plugin_id.strip(), *(key.strip() for key in self.meego_plugins)]
+        return list(dict.fromkeys(pid for pid in ids if pid and self.meego_plugin_secret_for(pid)))
+
+    def meego_plugin_secret_for(self, plugin_id: str) -> str:
+        """The secret of one plugin PPAP serves; empty for a plugin it does not know."""
+        pid = plugin_id.strip()
+        if pid and pid == self.meego_plugin_id.strip():
+            return self.meego_plugin_secret.strip()
+        return str(self.meego_plugins.get(pid) or "").strip()
 
     def meego_ai_node_enabled(self) -> bool:
         return bool(self.meego_enabled() and self.meego_ai_node_plugin_id.strip() and self.meego_ai_node_token.strip() and self.meego_ai_node_plugin_secret.strip())

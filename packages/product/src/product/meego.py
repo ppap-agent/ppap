@@ -96,20 +96,22 @@ class MeegoClient:
     _lock = threading.Lock()
     _tokens: dict[tuple[str, str], tuple[str, float]] = {}
 
-    def __init__(self, http: httpx.Client, settings: Settings, *, ai_node: bool = False):
+    def __init__(self, http: httpx.Client, settings: Settings, *, ai_node: bool = False, plugin_id: str = ""):
         self.http = http
         self.settings = settings
         self.base = settings.meego_base_url.rstrip("/")
         # The AI node app is a separate plugin; only its own token may change its nodes.
         self.ai_node = ai_node
+        # A customer enterprise may run its own copy of the plugin; its codes and calls carry that plugin.
+        self._plugin_id = plugin_id.strip() or settings.meego_plugin_id.strip()
 
     @property
     def plugin_id(self) -> str:
-        return self.settings.meego_ai_node_plugin_id if self.ai_node else self.settings.meego_plugin_id
+        return self.settings.meego_ai_node_plugin_id if self.ai_node else self._plugin_id
 
     @property
     def plugin_secret(self) -> str:
-        return self.settings.meego_ai_node_plugin_secret if self.ai_node else self.settings.meego_plugin_secret
+        return self.settings.meego_ai_node_plugin_secret if self.ai_node else self.settings.meego_plugin_secret_for(self._plugin_id)
 
     def _json(self, response: httpx.Response, stage: str) -> dict:
         try:

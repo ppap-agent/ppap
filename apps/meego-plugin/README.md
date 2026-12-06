@@ -24,26 +24,60 @@
 - 之后每次打开标签页，插件都换取一个 2 小时有效的宿主会话令牌，并通过 `Authorization: Bearer` 调用 PPAP 接口。令牌只保存在内存里，网页的 Cookie 会话不能当作令牌使用。
 - 附件由 PPAP 后端直接从飞书项目下载，不经过插件页面上传。写回时先查评论里是否已有本轮的标记；结果不确定时只读回，不会重复写入。
 
-## 后端配置
+## 部署
 
-API 进程需要以下配置（见 `.env.example`）：
+插件可以有多份：我们自己的一份（默认插件，`PPAP_MEEGO_PLUGIN_ID`），以及在自己企业里建插件的每家客户各一份（`PPAP_MEEGO_PLUGINS`）。各份用同一份构建；插件页面从自己的地址（`/pkg/<插件 ID>/`）取出插件 ID，连接时交给 PPAP，PPAP 用这一份的凭证换取身份、调用飞书项目接口。连接记在插件 ID 上，同一个人在两份插件里各连接一次。
 
-- `PPAP_MEEGO_PLUGIN_ID`、`PPAP_MEEGO_PLUGIN_SECRET`：插件凭证。Secret 只注入 API。
-- `PPAP_MEEGO_TENANT_MAP`：飞书项目 `saas_tenant_key` 到同一企业飞书 `tenant_key` 的显式映射。没有映射的空间一律拒绝。
-- 名单 `PPAP_CURRENT_TENANT_ALLOWLIST` 非空时，该飞书租户还必须在名单中。
+### 1. 建插件（每个企业一次）
 
-插件需要在开放平台“权限管理”中申请读取工作项、读取附件、读写评论和读取用户的权限，并在空间中安装。
+前提：该企业已开通飞书项目，操作人是该企业的飞书项目管理员（审批插件权限、发布都要管理员）；PPAP 的飞书应用在该企业可用，员工首次连接要用飞书登录 PPAP。别的企业的人当不了插件协作人，客户自建插件时，由客户管理员先把我们的账号加进他们的企业（成员或关联组织）。
 
-## 开发与发布
+1. 在开发者平台新建**企业插件**，记下 Plugin ID（`MII_…`）和 Plugin Secret。
+2. “功能配置”加两个构成，记下 resourceId：详情页标签页（PPAP 审核）、节点表单控件（PPAP 审核结论）。
+3. “权限管理”申请：读取工作项、下载与上传附件、更新字段、读取字段配置、读写评论、读取用户，由管理员审批。
+4. 需要 AI 节点时，另建 AI 应用，见 [AI 节点](../meego-ai-node/README.md)。
+
+### 2. 构建与发布
 
 ```sh
-cp plugin.config.example.json plugin.config.json   # 填入插件 ID、Secret 和详情页 resourceId；该文件不入库
+cp plugin.config.example.json plugin.config.json   # 填入这一份插件的 ID、Secret 和两个 resourceId；该文件不入库
 npx -p @lark-project/cli@2.8.6 lpm start          # 本地调试，需要信任 CLI 生成的本地根证书，并允许浏览器访问本地网络
 npx -p @lark-project/cli@2.8.6 lpm login --site-domain https://project.feishu.cn   # 首次发布前登录一次（浏览器授权），凭据存在 ~/.lpm
 npx -p @lark-project/cli@2.8.6 lpm release --source-type remote   # 构建并上传产物，输出产物版本
 npx -p @lark-project/cli@2.8.6 lpm publish --artifact-version <产物版本> --release-notes "<中文说明>"   # 创建并上架新版本
 ```
 
-`lpm publish` 不传 `--project-key` 时沿用上一版的使用范围（指定空间）和插件商店设置（不上架），版本号自动加一。配置里的 `app_type` 须为 `normal`。
+`lpm publish` 不传 `--project-key` 时沿用上一版的使用范围（指定空间）和插件商店设置（不上架），版本号自动加一。配置里的 `app_type` 须为 `normal`。在开发者后台手工建版本时，发布为“企业插件”，插件商店“不发布”，已安装版本选“自动更新”；建好后在版本详情核对**产物版本**，选错会把插件退回旧构建。新版本通常几分钟后生效，可看页签 iframe 地址里 `/pkg/<插件 ID>/<编号>/` 的编号确认。
 
 PPAP 后端地址在 `src/features/ppap_tab/config.ts`。
+
+### 3. PPAP 后端放行
+
+API 进程的配置（见 `.env.example`；值记在仓库根目录不入 Git 的 `.env`，按 [发布 SOP](../../deploy/tke/README.md#发布-sop) 只同步本次的 key 到 Secret `ppap-current`，再整套部署）：
+
+- `PPAP_MEEGO_PLUGIN_ID`、`PPAP_MEEGO_PLUGIN_SECRET`：默认插件。
+- `PPAP_MEEGO_PLUGINS`：客户自建的各份插件，JSON 的“插件 ID → Secret”。删掉一份后，经它建立的连接立即失效，页签提示“这个企业的 PPAP 插件尚未开通”。
+- `PPAP_MEEGO_TENANT_MAP`：飞书项目 `saas_tenant_key` → 同一企业的飞书 `tenant_key`，没有映射的空间一律拒绝。新企业的 `saas_tenant_key`：映射前在该企业打开一次页签，API 日志的 `meego_tenant_not_mapped` 事件带有 `meego_tenant` 和 `plugin_id`。
+- `PPAP_CURRENT_TENANT_ALLOWLIST` 非空时，该飞书租户还必须在名单中。
+- 需要时用 `FEISHU_TRIAL_QUOTA_OVERRIDES` 给该企业单独配试用点数。
+
+Secret 只注入 API。页签宿主域 `https://projectplg.feishupkg.com`（`PPAP_MEEGO_PLUGIN_ORIGINS`）在插件开启时加入 CORS。
+
+### 4. 空间配置（每个空间一次）
+
+在空间配置 → 工作项管理里：
+
+1. 插件管理添加插件，同意它申请的权限。
+2. 建字段，并加进详情页布局（不在布局里的附件在界面上无法删除）：
+   - **PPAP 资料**：附件，放待审资料；空间没有它时，用唯一的非报告附件字段。
+   - **PPAP 审核结论**：单选，选项为“符合”“不符合”“尚有未确定项”。
+   - **PPAP 审核报告**：附件，对接标识 `ppap_reports`；读取资料时排除。
+3. 需要门禁时，在节点表单放“PPAP 审核结论”卡片，加流转条件“PPAP 审核结论 等于 符合”。已有工作项做模板升级后才走新流程。
+
+### 5. 验收
+
+在该企业的一个工作项上：连接 PPAP → 列出附件 → 审核一份资料（确认前显示预计点数，受理后看用量）→ 写回（评论、结论字段、报告附件齐全，再写回不重复）→ 门禁按结论放行或拦住 → 断开连接后页签回到“连接 PPAP”。
+
+### 候选：插件市场
+
+还有一条路是只保留一份插件，按“市场插件”上架、插件商店设为不可见，各家客户用分享链接安装：后端不用加凭证，每家只补映射和放行名单。前提是插件放在我们能当管理员的企业里，上架要经过本企业管理员和飞书项目平台审核（文档称 3 个工作日内），并签服务商协议。尚未实际走过。
