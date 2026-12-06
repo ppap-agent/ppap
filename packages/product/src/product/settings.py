@@ -99,8 +99,8 @@ class Settings(BaseSettings):
     # enterprise. They cannot send, confirm or publish anything; a platform operator does that.
     clause_reviewers: str = Field(default="", alias="PPAP_CLAUSE_REVIEWERS")
     mcp_allowed_origins: list[str] = Field(default_factory=list, alias="PPAP_MCP_ALLOWED_ORIGINS")
-    # Feishu Project (Meego) plugin host. Off unless the plugin credential and
-    # an explicit Meego tenant -> Feishu tenant mapping are configured.
+    # Feishu Project (Meego) plugin host. Off unless a plugin credential is configured; the Feishu
+    # enterprise behind a Feishu Project tenant is read from Feishu Project, then the allowlist applies.
     meego_plugin_id: str = Field(default="", alias="PPAP_MEEGO_PLUGIN_ID")
     meego_plugin_secret: str = Field(default="", alias="PPAP_MEEGO_PLUGIN_SECRET")
     # More plugins, one per customer enterprise that builds its own: plugin ID -> plugin secret (JSON).
@@ -112,7 +112,6 @@ class Settings(BaseSettings):
     meego_ai_node_plugin_secret: str = Field(default="", alias="PPAP_MEEGO_AI_NODE_PLUGIN_SECRET")
     meego_base_url: str = Field(default="https://project.feishu.cn", alias="PPAP_MEEGO_BASE_URL")
     meego_plugin_origins: list[str] = Field(default_factory=lambda: ["https://projectplg.feishupkg.com"], alias="PPAP_MEEGO_PLUGIN_ORIGINS")
-    meego_tenant_map: dict[str, str] = Field(default_factory=dict, alias="PPAP_MEEGO_TENANT_MAP")
     support_phone: str = Field(default="", alias="PPAP_SUPPORT_PHONE", max_length=200)
     support_email: str = Field(default="", alias="PPAP_SUPPORT_EMAIL", max_length=320)
     support_service_hours: str = Field(default="", alias="PPAP_SUPPORT_SERVICE_HOURS", max_length=200)
@@ -231,7 +230,7 @@ class Settings(BaseSettings):
         return origins
 
     def meego_enabled(self) -> bool:
-        return bool(self.meego_plugin_ids() and self.meego_tenant_map)
+        return bool(self.meego_plugin_ids())
 
     def meego_plugin_ids(self) -> list[str]:
         """Every plugin PPAP serves, the default one first."""
@@ -247,9 +246,6 @@ class Settings(BaseSettings):
 
     def meego_ai_node_enabled(self) -> bool:
         return bool(self.meego_enabled() and self.meego_ai_node_plugin_id.strip() and self.meego_ai_node_token.strip() and self.meego_ai_node_plugin_secret.strip())
-
-    def meego_feishu_tenant(self, meego_tenant_key: str) -> str:
-        return str(self.meego_tenant_map.get(meego_tenant_key.strip()) or "").strip()
 
     def trial_quota_points(self, tenant_key: str) -> int:
         """The free trial points of one Feishu tenant."""

@@ -510,12 +510,6 @@ spec:
                   name: ppap-current
                   key: PPAP_MEEGO_PLUGIN_ID
                   optional: true
-            - name: PPAP_MEEGO_TENANT_MAP
-              valueFrom:
-                secretKeyRef:
-                  name: ppap-current
-                  key: PPAP_MEEGO_TENANT_MAP
-                  optional: true
             # Customer enterprises that run their own copy of the plugin: plugin ID -> plugin secret (JSON).
             - name: PPAP_MEEGO_PLUGINS
               valueFrom:

@@ -95,6 +95,8 @@ def _error_code(payload: dict) -> int | None:
 class MeegoClient:
     _lock = threading.Lock()
     _tokens: dict[tuple[str, str], tuple[str, float]] = {}
+    # Feishu Project tenant -> its Feishu enterprise; a tenant never changes enterprise.
+    _enterprises: dict[tuple[str, str], str] = {}
 
     def __init__(self, http: httpx.Client, settings: Settings, *, ai_node: bool = False, plugin_id: str = ""):
         self.http = http
@@ -181,6 +183,29 @@ class MeegoClient:
             raise MeegoError("meego_auth_failed")
         person = (profile or self).user(user_key)
         return MeegoUser(user_key, tenant_key, person.get("name", ""), person.get("email", ""), person.get("out_id", ""))
+
+    def feishu_tenant(self, meego_tenant_key: str) -> str:
+        """The Feishu enterprise (``tenant_key_lark``) of a Feishu Project tenant this plugin is installed in."""
+        key = (self.base, meego_tenant_key)
+        with self._lock:
+            if key in self._enterprises:
+                return self._enterprises[key]
+        try:
+            response = self.http.get(
+                self.base + "/open_api/commercial/tenant",
+                params={"tenant_key": meego_tenant_key},
+                headers={"X-Plugin-Token": self.plugin_token()},
+                timeout=TIMEOUT,
+            )
+        except httpx.HTTPError:
+            raise MeegoError("meego_unavailable") from None
+        tenant = (self._json(response, "tenant").get("data") or {}).get("tenant") or {}
+        if str(tenant.get("tenant_key") or "") != meego_tenant_key or not str(tenant.get("tenant_key_lark") or "").strip():
+            raise MeegoError("meego_tenant_failed")
+        enterprise = str(tenant["tenant_key_lark"]).strip()
+        with self._lock:
+            self._enterprises[key] = enterprise
+        return enterprise
 
     def user(self, user_key: str) -> dict[str, str]:
         payload = self._post("/open_api/user/query", {"user_keys": [user_key]}, user_key, "user")

@@ -123,7 +123,7 @@ export function taskLink(taskId: string): string {
 }
 
 const errorText: Record<string, string> = {
-  meego_tenant_not_mapped: '这个飞书项目空间尚未开通 PPAP，请联系管理员。',
+  meego_tenant_unknown: '无法确认这个飞书项目所属的企业，请联系管理员确认插件已获准“获取安装企业信息”。',
   meego_plugin_unknown: '这个企业的 PPAP 插件尚未开通，请联系管理员。',
   tenant_not_allowed: '你的企业尚未开通 PPAP 新版，请联系管理员。',
   meego_disabled: 'PPAP 暂未开放飞书项目接入。',

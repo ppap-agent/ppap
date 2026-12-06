@@ -102,16 +102,22 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         except MeegoError as exc:
             emit("meego_auth_failed", level=logging.WARNING, code=exc.code)
             return JSONResponse({"error": "meego_auth_failed"}, status_code=502 if exc.code == "meego_unavailable" else 401)
-        feishu_tenant = settings.meego_feishu_tenant(user.tenant_key)
-        if not feishu_tenant:
-            # Onboarding reads this line to add the enterprise to PPAP_MEEGO_TENANT_MAP; both are enterprise identifiers, not secrets.
-            emit("meego_tenant_not_mapped", level=logging.WARNING, meego_tenant=user.tenant_key, plugin_id=plugin_id)
-            return JSONResponse({"error": "meego_tenant_not_mapped"}, status_code=403)
+        # Feishu Project says which Feishu enterprise this tenant is; the person must sign in to PPAP in that enterprise.
+        try:
+            feishu_tenant = client.feishu_tenant(user.tenant_key)
+        except MeegoError as exc:
+            emit("meego_tenant_unknown", level=logging.WARNING, code=exc.code, meego_tenant=user.tenant_key, plugin_id=plugin_id)
+            return JSONResponse({"error": "meego_tenant_unknown"}, status_code=502)
         if not settings.tenant_allowed(feishu_tenant):
+            # Onboarding reads this line to add the enterprise to the allowlist; both are enterprise identifiers, not secrets.
+            emit("meego_tenant_not_allowed", level=logging.WARNING, meego_tenant=user.tenant_key, feishu_tenant=feishu_tenant, plugin_id=plugin_id)
             return JSONResponse({"error": "tenant_not_allowed"}, status_code=403)
         # The AI node card has no plugin of its own: it uses the connection the person made in their plugin.
         plugin_ids = settings.meego_plugin_ids() if ai_node else [plugin_id]
         binding = next((found for pid in plugin_ids if (found := meego.active_binding(pid, user.tenant_key, user.user_key)) is not None), None)
+        if binding is not None and binding["feishu_tenant_key"] != feishu_tenant:
+            # A connection made into another enterprise's PPAP is not reused; the person connects again.
+            binding = None
         if binding is not None:
             try:
                 raw, expires_at = meego.create_host_session(binding)

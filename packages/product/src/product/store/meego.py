@@ -118,9 +118,11 @@ class MeegoStore:
     def active_binding(self, plugin_id: str, meego_tenant_key: str, user_key: str) -> dict | None:
         with self.connection() as conn:
             return conn.execute(
-                """SELECT b.*, a.refresh_expires_at, a.access_expires_at, COALESCE(a.refresh_token, '') <> '' AS refreshable
+                """SELECT b.*, a.refresh_expires_at, a.access_expires_at, COALESCE(a.refresh_token, '') <> '' AS refreshable,
+                          t.external_key AS feishu_tenant_key
                    FROM product.meego_bindings b
                    JOIN product.provider_authorizations a ON a.id=b.provider_authorization_id
+                   JOIN product.tenants t ON t.id=b.tenant_id
                    WHERE b.plugin_id=%s AND b.meego_tenant_key=%s AND b.user_key=%s AND b.revoked_at IS NULL""",
                 (plugin_id, meego_tenant_key, user_key),
             ).fetchone()

@@ -34,7 +34,7 @@
 
 1. 在开发者平台新建**企业插件**，记下 Plugin ID（`MII_…`）和 Plugin Secret。
 2. “功能配置”加两个构成，记下 resourceId：详情页标签页（PPAP 审核）、节点表单控件（PPAP 审核结论）。
-3. “权限管理”申请：读取工作项、下载与上传附件、更新字段、读取字段配置、读写评论、读取用户，由管理员审批。
+3. “权限管理”申请：读取工作项、下载与上传附件、更新字段、读取字段配置、读写评论、读取用户、获取安装企业信息，由管理员审批。新增权限要发布新版本、空间更新插件后才生效。
 4. 需要 AI 节点时，另建 AI 应用，见 [AI 节点](../meego-ai-node/README.md)。
 
 ### 2. 构建与发布
@@ -57,8 +57,8 @@ API 进程的配置（见 `.env.example`；值记在仓库根目录不入 Git �
 
 - `PPAP_MEEGO_PLUGIN_ID`、`PPAP_MEEGO_PLUGIN_SECRET`：默认插件。
 - `PPAP_MEEGO_PLUGINS`：客户自建的各份插件，JSON 的“插件 ID → Secret”。删掉一份后，经它建立的连接立即失效，页签提示“这个企业的 PPAP 插件尚未开通”。
-- `PPAP_MEEGO_TENANT_MAP`：飞书项目 `saas_tenant_key` → 同一企业的飞书 `tenant_key`，没有映射的空间一律拒绝。新企业的 `saas_tenant_key`：映射前在该企业打开一次页签，API 日志的 `meego_tenant_not_mapped` 事件带有 `meego_tenant` 和 `plugin_id`。
-- `PPAP_CURRENT_TENANT_ALLOWLIST` 非空时，该飞书租户还必须在名单中。
+- 企业不用配置：连接时 PPAP 用插件的“获取安装企业信息”权限向飞书项目查询这个空间所属的飞书企业，员工须用同一企业的飞书账号登录 PPAP 确认连接。查不到时页签提示无法确认所属企业，日志事件 `meego_tenant_unknown`。
+- `PPAP_CURRENT_TENANT_ALLOWLIST` 非空时，该企业必须在名单中，这就是放行开关；不在名单时日志事件 `meego_tenant_not_allowed` 带有飞书企业 key，加进名单即放行。
 - 需要时用 `FEISHU_TRIAL_QUOTA_OVERRIDES` 给该企业单独配试用点数。
 
 Secret 只注入 API。页签宿主域 `https://projectplg.feishupkg.com`（`PPAP_MEEGO_PLUGIN_ORIGINS`）在插件开启时加入 CORS。
@@ -82,4 +82,4 @@ Secret 只注入 API。页签宿主域 `https://projectplg.feishupkg.com`（`PPA
 
 还有一条路是只保留一份插件，按“市场插件”上架、插件商店设为不可见，各家客户用分享链接安装：后端不用加凭证，每家只补映射和放行名单。前提是插件放在我们能当管理员的企业里，上架要经过本企业管理员和飞书项目平台审核（文档称 3 个工作日内），并签服务商协议。尚未实际走过。
 
-现有实现基本可以直接用：这一份插件就是默认插件，连接按插件 ID、飞书项目租户和用户区分，各家的放行仍由 `PPAP_MEEGO_TENANT_MAP` 和放行名单决定，停用某家客户就删掉它的映射。落地前要在客户企业里实测两件事：插件凭证在别的企业调用接口是否需要额外传租户（官方文档对按邮箱查用户要求传 `tenant_key`，我们按 user_key 查），以及 AI 节点应用是否也要按市场插件发布。另外所有客户共用一条版本线，不能按客户分别发版。
+现有实现基本可以直接用：这一份插件就是默认插件，连接按插件 ID、飞书项目租户和用户区分，各家的放行仍由放行名单决定，停用某家客户就把它移出名单。落地前要在客户企业里实测两件事：插件凭证在别的企业调用接口是否需要额外传租户（官方文档对按邮箱查用户要求传 `tenant_key`，我们按 user_key 查），以及 AI 节点应用是否也要按市场插件发布。另外所有客户共用一条版本线，不能按客户分别发版。

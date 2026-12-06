@@ -25,17 +25,18 @@ CUSTOMER_PLUGIN = "MII_CUSTOMER"
 @pytest.fixture(autouse=True)
 def _fresh_plugin_tokens():
     MeegoClient._tokens.clear()
+    MeegoClient._enterprises.clear()
     yield
     MeegoClient._tokens.clear()
+    MeegoClient._enterprises.clear()
 
 
-def settings_for(feishu_tenant: str, meego_tenant: str, **extra) -> Settings:
+def settings_for(**extra) -> Settings:
     return Settings(
         feishu_app_id="meego-test-app",
         feishu_app_secret="meego-test-secret",
         meego_plugin_id=PLUGIN,
         meego_plugin_secret="plugin-secret",
-        meego_tenant_map={meego_tenant: feishu_tenant},
         **extra,
     )
 
@@ -47,8 +48,10 @@ FILE_UID = ("bCJAK4e1-x_Q=" * 12)[:152]
 class FakeMeego:
     """Only the Meego OpenAPI boundary is fake; PostgreSQL and the Product API are real."""
 
-    def __init__(self):
+    def __init__(self, enterprise: str = ""):
         self.tenant = "saas_" + uuid.uuid4().hex
+        # The Feishu enterprise Feishu Project reports for this tenant; empty means the plugin may not read it.
+        self.enterprise = enterprise
         self.user_key = str(uuid.uuid4().int)[:19]
         self.comments: list[str] = []
         self.downloads = 0
@@ -103,6 +106,11 @@ class FakeMeego:
                 return httpx.Response(200, json={"data": {}, "error": {"code": 20006, "msg": "bad code"}})
             return httpx.Response(200, json={"data": {"token": "u-token", "user_key": self.user_key, "saas_tenant_key": self.tenant}, "error": {"code": 0}})
         assert request.headers.get("X-Plugin-Token") == self.plugin_token
+        if path == "/open_api/commercial/tenant":
+            if not self.enterprise:
+                return httpx.Response(401, json={"err_code": 10301, "err_msg": "Check Token Perm Failed"})
+            assert request.url.params["tenant_key"] == self.tenant
+            return httpx.Response(200, json={"err_code": 0, "data": {"tenant": {"tenant_key": self.tenant, "tenant_key_lark": self.enterprise}}})
         if path == "/open_api/user/query":
             return httpx.Response(200, json={"err_code": 0, "data": [{"user_key": self.user_key, "name_cn": "飞书项目用户", "status": "activated", "out_id": "on_x"}]})
         if path.endswith("/work_item/story/query"):
@@ -186,8 +194,8 @@ def connect(client: TestClient, browser: str, plugin_id: str | None = None) -> s
 
 def test_binding_requires_browser_confirmation_and_issues_bearer_only_sessions(auth_store_factory):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(), reset=False, role="api")
     principal, browser = feishu_login(store, tenant)
     with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         assert client.post("/integrations/meego/session", json={"code": "bad-code"}).status_code == 401
@@ -208,10 +216,33 @@ def test_binding_requires_browser_confirmation_and_issues_bearer_only_sessions(a
         assert client.post("/integrations/meego/session", json={"code": "good-code"}).json()["state"] == "connect_required"
 
 
+def test_the_enterprise_comes_from_feishu_project_and_decides_who_may_connect(auth_store_factory):
+    tenant = "meego-feishu-" + uuid.uuid4().hex
+    other = "meego-feishu-" + uuid.uuid4().hex
+    fake = FakeMeego()
+    store = auth_store_factory(settings_for(current_tenant_allowlist=f"{tenant},{other}"), reset=False, role="api")
+    _, browser = feishu_login(store, tenant)
+    _, other_browser = feishu_login(store, other, "other")
+    with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        # Without Feishu Project naming the enterprise nobody connects.
+        unknown = client.post("/integrations/meego/session", json={"code": "good-code"})
+        assert unknown.status_code == 502 and unknown.json()["error"] == "meego_tenant_unknown"
+        fake.enterprise = tenant
+        connect(client, browser)
+        # A connection made into another enterprise's PPAP is never reused; the person connects in the named one.
+        MeegoClient._enterprises.clear()
+        fake.enterprise = other
+        connect(client, other_browser)
+        # The allowlist still decides which enterprises are served.
+        store.settings.current_tenant_allowlist = tenant
+        refused = client.post("/integrations/meego/session", json={"code": "good-code"})
+        assert refused.status_code == 403 and refused.json()["error"] == "tenant_not_allowed"
+
+
 def test_connect_page_rejects_other_tenant_reused_ticket_and_forged_confirmation(auth_store_factory):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(), reset=False, role="api")
     _, outsider = feishu_login(store, "other-tenant-" + uuid.uuid4().hex, "outsider")
     _, owner = feishu_login(store, tenant)
     with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
@@ -243,8 +274,8 @@ def test_meego_routes_are_off_without_configuration(auth_store_factory):
 
 def test_attachment_import_binds_source_before_download_and_replays_one_version(auth_store_factory):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(), reset=False, role="api")
     _, browser = feishu_login(store, tenant)
     with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         bearer = {"Authorization": "Bearer " + connect(client, browser)}
@@ -293,8 +324,8 @@ def finished_task(task_id: str, conclusion: str = "NG", *, objection: bool = Fal
 
 def test_writeback_reads_back_before_writing_and_never_rewrites_after_unknown(auth_store_factory, monkeypatch):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(), reset=False, role="api")
     principal, browser = feishu_login(store, tenant)
     round_id = str(uuid.uuid4())
     monkeypatch.setattr(store, "resource", lambda rid: Resource(rid, principal.tenant_id, "audit_round", created_by=principal.user_id))
@@ -335,8 +366,8 @@ def test_writeback_reads_back_before_writing_and_never_rewrites_after_unknown(au
 
 def test_files_added_from_the_tab_join_the_package_once(auth_store_factory):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(), reset=False, role="api")
     _, browser = feishu_login(store, tenant)
     path = "/integrations/meego/work-items/proj_1/story/42/files"
     with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
@@ -364,8 +395,8 @@ def test_files_added_from_the_tab_join_the_package_once(auth_store_factory):
 
 def test_writeback_refuses_feishu_or_missing_targets(auth_store_factory, monkeypatch):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(), reset=False, role="api")
     principal, browser = feishu_login(store, tenant)
     monkeypatch.setattr(store, "resource", lambda rid: Resource(rid, principal.tenant_id, "audit_round", created_by=principal.user_id))
     monkeypatch.setattr(store, "get_round", lambda rid: {"id": rid, "source_draft_id": "t-" + rid})
@@ -380,8 +411,8 @@ def test_writeback_refuses_feishu_or_missing_targets(auth_store_factory, monkeyp
 
 def test_work_item_audits_are_this_persons_tasks_for_that_item_with_readback_state(auth_store_factory, monkeypatch):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(), reset=False, role="api")
     principal, browser = feishu_login(store, tenant)
     written_round, open_round = str(uuid.uuid4()), str(uuid.uuid4())
     seen: list[dict] = []
@@ -431,8 +462,8 @@ def test_work_item_audits_are_this_persons_tasks_for_that_item_with_readback_sta
 
 def test_writeback_sets_the_conclusion_field_only_for_the_latest_round_and_reads_back_first(auth_store_factory, monkeypatch):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(), reset=False, role="api")
     principal, browser = feishu_login(store, tenant)
     latest, older = str(uuid.uuid4()), str(uuid.uuid4())
     monkeypatch.setattr(store, "resource", lambda rid: Resource(rid, principal.tenant_id, "audit_round", created_by=principal.user_id))
@@ -472,8 +503,8 @@ def test_writeback_sets_the_conclusion_field_only_for_the_latest_round_and_reads
 
 def test_writeback_attaches_each_report_once_per_round_outside_the_audited_attachments(auth_store_factory, monkeypatch):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(), reset=False, role="api")
     principal, browser = feishu_login(store, tenant)
     round_id = str(uuid.uuid4())
     monkeypatch.setattr(store, "resource", lambda rid: Resource(rid, principal.tenant_id, "audit_round", created_by=principal.user_id))
@@ -522,7 +553,7 @@ def test_another_or_unknown_space_reads_as_no_access_not_a_service_fault(code):
         return httpx.Response(400, json={"err_code": code, "err_msg": "no"})
 
     with httpx.Client(transport=httpx.MockTransport(reply)) as http:
-        client = MeegoClient(http, settings_for("t", "m"))
+        client = MeegoClient(http, settings_for())
         with pytest.raises(MeegoError) as caught:
             client.work_item_files("u1", work_item("other_space", "story", "42"))
     assert caught.value.code == "meego_access_denied"
@@ -551,8 +582,8 @@ def node_event(event_type: int, after: str = "", *, source: str = "normal", work
 
 def test_ai_node_events_only_keep_the_signed_nodes_status(auth_store_factory):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(), reset=False, role="api")
     principal, browser = feishu_login(store, tenant)
     work_item_id = int(str(uuid.uuid4().int)[:12])
     path = f"/integrations/meego/work-items/proj_1/story/{work_item_id}/audits"
@@ -604,8 +635,8 @@ def test_ai_node_events_only_keep_the_signed_nodes_status(auth_store_factory):
 
 def test_writeback_completes_the_waiting_ai_node_only_for_a_conforming_latest_round(auth_store_factory, monkeypatch):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant, **AI_NODE), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(**AI_NODE), reset=False, role="api")
     principal, browser = feishu_login(store, tenant)
     round_id = str(uuid.uuid4())
     conclusion = {"value": "NG"}
@@ -656,9 +687,9 @@ def test_writeback_completes_the_waiting_ai_node_only_for_a_conforming_latest_ro
 
 def test_the_round_creator_releases_a_non_conforming_latest_round_without_changing_its_conclusion(auth_store_factory, monkeypatch):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
+    fake = FakeMeego(tenant)
     fake.conclusion_options = {"符合": "opt_pass", "不符合": "opt_ng", "待审核": "opt_unknown"}
-    store = auth_store_factory(settings_for(tenant, fake.tenant, **AI_NODE), reset=False, role="api")
+    store = auth_store_factory(settings_for(**AI_NODE), reset=False, role="api")
     principal, browser = feishu_login(store, tenant, "质量工程师")
     round_id, older = str(uuid.uuid4()), str(uuid.uuid4())
     # Another member of the enterprise created the round first: they may read it, not release it.
@@ -711,8 +742,8 @@ def test_the_round_creator_releases_a_non_conforming_latest_round_without_changi
 
 def test_the_ai_node_card_uses_the_plugin_connection_through_its_own_app(auth_store_factory):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(), reset=False, role="api")
     principal, browser = feishu_login(store, tenant)
     with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         assert client.post("/integrations/meego/session", json={"code": "good-code", "app": "ai_node"}).status_code == 409
@@ -733,8 +764,8 @@ def test_the_ai_node_card_uses_the_plugin_connection_through_its_own_app(auth_st
 
 def test_a_reviewer_objection_keeps_a_conforming_round_from_completing_the_node_until_released(auth_store_factory, monkeypatch):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
-    store = auth_store_factory(settings_for(tenant, fake.tenant, **AI_NODE), reset=False, role="api")
+    fake = FakeMeego(tenant)
+    store = auth_store_factory(settings_for(**AI_NODE), reset=False, role="api")
     principal, browser = feishu_login(store, tenant)
     round_id = str(uuid.uuid4())
     judgment = {"value": "disagree"}
@@ -769,9 +800,9 @@ def test_a_reviewer_objection_keeps_a_conforming_round_from_completing_the_node_
 
 def test_a_customer_enterprise_runs_its_own_copy_of_the_plugin_with_its_own_credentials(auth_store_factory):
     tenant = "meego-feishu-" + uuid.uuid4().hex
-    fake = FakeMeego()
+    fake = FakeMeego(tenant)
     fake.plugin_token = "c-token"
-    store = auth_store_factory(settings_for(tenant, fake.tenant, meego_plugins={CUSTOMER_PLUGIN: "customer-secret"}), reset=False, role="api")
+    store = auth_store_factory(settings_for(meego_plugins={CUSTOMER_PLUGIN: "customer-secret"}), reset=False, role="api")
     _, browser = feishu_login(store, tenant)
     with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         # A plugin PPAP does not serve is refused before its code is exchanged.
@@ -793,8 +824,8 @@ def test_a_customer_enterprise_runs_its_own_copy_of_the_plugin_with_its_own_cred
 
 
 def test_plugin_settings_list_the_default_plugin_first_and_only_those_with_a_secret():
-    settings = settings_for("t", "m", meego_plugins={CUSTOMER_PLUGIN: "customer-secret", "MII_EMPTY": ""})
+    settings = settings_for(meego_plugins={CUSTOMER_PLUGIN: "customer-secret", "MII_EMPTY": ""})
     assert settings.meego_plugin_ids() == [PLUGIN, CUSTOMER_PLUGIN]
     assert settings.meego_plugin_secret_for(CUSTOMER_PLUGIN) == "customer-secret"
     assert settings.meego_plugin_secret_for("MII_OTHER") == ""
-    assert Settings(meego_plugin_id="", meego_plugin_secret="", meego_plugins={CUSTOMER_PLUGIN: "x"}, meego_tenant_map={"m": "t"}).meego_enabled()
+    assert Settings(meego_plugin_id="", meego_plugin_secret="", meego_plugins={CUSTOMER_PLUGIN: "x"}).meego_enabled()
