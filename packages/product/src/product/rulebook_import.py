@@ -39,7 +39,7 @@ def original_text(path: Path) -> str:
         return path.read_text(encoding="utf-8")
     from documents.extractors.factory import get_extractor
 
-    return get_extractor(path.suffix.lower()).extract_text(path.read_bytes())
+    return get_extractor(path.suffix.lower()).extract_text(path.read_bytes(), file_path=path)
 
 
 def not_in_original(documents: list[dict], original: str) -> list[str]:
@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=["check", "bundle"])
     parser.add_argument("directory", nargs="?", type=Path)
-    parser.add_argument("--original", type=Path, help="the customer's rulebook as received (md, txt, docx, pdf, xlsx)")
+    parser.add_argument("--original", type=Path, help="the customer's rulebook as received (md, txt, doc, docx, ppt, pptx, pdf, xlsx)")
     args = parser.parse_args(argv)
     if args.directory is None or args.original is None:
         parser.error("the revision directory and --original are needed")

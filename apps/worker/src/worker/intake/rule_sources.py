@@ -19,7 +19,12 @@ def rule_sources(filename: str, content: bytes) -> list[dict[str, str]]:
 
         converted = rule_sources("original.docx", convert_legacy_doc_to_docx(content, filename))
         return [{**unit, "location": "转换原件 · " + unit["location"]} for unit in converted]
-    if extension in {".docx", ".xlsx", ".xlsm"}:
+    if extension == ".ppt":
+        from documents.extractors.powerpoint import convert_binary_presentation
+
+        converted = rule_sources("original.pptx", convert_binary_presentation(content))
+        return [{**unit, "location": "转换原件 · " + unit["location"]} for unit in converted]
+    if extension in {".docx", ".pptx", ".xlsx", ".xlsm"}:
         with ZipFile(BytesIO(content)) as archive:
             entries = archive.infolist()
             if len(entries) > 2048 or sum(entry.file_size for entry in entries) > 16 * 1024 * 1024:
@@ -63,6 +68,11 @@ def rule_sources(filename: str, content: bytes) -> list[dict[str, str]]:
             for cell in sheet.iter("CELL"):
                 address = cell.attrib["address"]
                 add(f"xlsx:{name}:{address}", f"{name} · {address}", cell.text or "")
+    elif extension == ".pptx":
+        from documents.extractors.powerpoint import slide_texts
+
+        for number, text in enumerate(slide_texts(content), 1):
+            add(f"pptx:slide:{number}", f"第 {number} 张幻灯片", text)
     elif extension == ".pdf":
         import fitz
 

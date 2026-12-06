@@ -120,6 +120,11 @@ class WordExtractor(BaseExtractor):
             from docx import Document
 
             logger.debug(f"开始提取Word文本内容，文件大小: {len(file_content)} bytes")
+            from documents.word.legacy import OLE_COMPOUND_FILE_MAGIC, convert_legacy_doc_to_docx
+
+            path = Path(file_path) if file_path is not None else None
+            if (path is not None and path.suffix.lower() == ".doc") or (path is None and file_content.startswith(OLE_COMPOUND_FILE_MAGIC)):
+                file_content = convert_legacy_doc_to_docx(file_content, path.name if path is not None else "original.doc")
             doc = Document(BytesIO(file_content))
 
             text_parts = [text for paragraph in doc.paragraphs if (text := word_paragraph_text(paragraph._p).strip())]

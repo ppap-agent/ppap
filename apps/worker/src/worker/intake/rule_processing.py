@@ -78,7 +78,12 @@ def parse_rule_file(filename: str, content: bytes, *, document_type: str = "", a
 
             content = convert_legacy_doc_to_docx(content, filename)
             extension = ".docx"
-        text = get_extractor(extension).extract_text(content)
+        if extension in {".ppt", ".pptx"}:
+            from worker.intake.rule_sources import rule_sources
+
+            text = "\n\n".join(unit["excerpt"] for unit in rule_sources(filename, content))
+        else:
+            text = get_extractor(extension).extract_text(content)
     except Exception:
         raise RuleParseError("rule_text_extraction_failed") from None
     if not text.strip():
