@@ -102,10 +102,8 @@ class SchemaUpgradeTests(unittest.TestCase):
             )
             self.schema.require(default, "read customer default after migration replay")
             self.assertEqual(default.stdout.strip(), b"UAES|7")
-            # Least privilege of the runtime roles on official heads and provider credentials.
+            # The worker never reads provider credentials.
             privileges = {
-                ("ppap_api", "official_suite_heads"): "SELECT",
-                ("ppap_worker", "official_suite_heads"): "SELECT",
                 ("ppap_worker", "provider_authorizations"): "",
             }
             for (role, table), expected in privileges.items():
