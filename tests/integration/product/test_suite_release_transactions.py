@@ -439,10 +439,13 @@ def test_official_head_permissions_scope_and_migration_replay(auth_store_factory
     # The migration must never promote an unverified latest row on upgrade/replay.
     suites.create_revision(tenant_id=None, suite_key="unpublished", files=FILES, created_by=None)
     suites.create_revision(tenant_id=None, suite_key="control-plan", files=FILES, created_by=None)
-    migration = Path(__file__).resolve().parents[3] / "migrations/0048_official_suite_heads.sql"
+    migrations = Path(__file__).resolve().parents[3] / "migrations"
+    # Replay both definitions in deploy order: 0048 alone would leave the
+    # shared test database with the pre-repository-default trigger.
     for _ in range(2):
         with store._conn() as conn:
-            conn.execute(migration.read_text())
+            for name in ("0048_official_suite_heads.sql", "0067_repository_default_heads.sql"):
+                conn.execute((migrations / name).read_text())
     assert platform.official_active("control-plan") == before
     assert platform.official_active("unpublished")["revision"] == 0
     assert releases.active(alice, "control-plan")["current_revision_id"] == tenant.id

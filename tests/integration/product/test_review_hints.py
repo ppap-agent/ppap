@@ -17,14 +17,18 @@ from psycopg.types.json import Jsonb
 from .test_checker_admission import Admission
 
 
-def finish(store, round_id, findings):
+def finish(store, round, findings):
+    round_id = round["id"]
+    targets = {file["file_version_id"]: file["rule"]["body"] for file in round["inputs"] if file["role"] == "target"}
     with store._conn() as conn:
         conn.execute("UPDATE product.audit_rounds SET execution='completed',result_attempt=1 WHERE id=%s", (round_id,))
         for version, status in findings:
+            # Exercise hints against a clause in the accepted release, not the old test Suite.
+            clause = next(iter(targets[version]["checker_binding"]))
             conn.execute(
                 """INSERT INTO product.findings(id,round_id,item_key,classification,item,status,locator)
                 VALUES(%s,%s,%s,'Observed result','Requirement',%s,%s)""",
-                (str(uuid.uuid4()), round_id, f"{version}:rule:R1", status, Jsonb({"file_version_id": version, "rule_item_id": "R1"})),
+                (str(uuid.uuid4()), round_id, f"{version}:rule:{clause}", status, Jsonb({"file_version_id": version, "rule_item_id": clause})),
             )
 
 
@@ -40,11 +44,10 @@ def test_same_content_hint_response_survives_reconnect_without_changing_results(
     # init-db replays migrations on every startup; repeat the new migration.
     with a.store._conn() as conn:
         conn.execute((Path(__file__).resolve().parents[3] / "migrations/0056_review_hint_actions.sql").read_text())
-    a.verify()
     first = a.accept()
-    finish(a.store, first["id"], [(a.target.id, "PASS")])
+    finish(a.store, first, [(a.target.id, "PASS")])
     second = a.accept()
-    finish(a.store, second["id"], [(a.target.id, "NG")])
+    finish(a.store, second, [(a.target.id, "NG")])
     with client_for(a) as client:
         response = client.get(f"/rounds/{second['id']}?read_view=true")
         assert response.status_code == 200, response.text
@@ -67,7 +70,6 @@ def test_same_content_hint_response_survives_reconnect_without_changing_results(
 
 def test_explicit_actual_pdf_excel_pair_produces_cross_format_hint(auth_store_factory, audit_round):
     a = Admission(auth_store_factory(Settings(feishu_app_id="review-hints-pair", usage_charge_enabled=False, git_sha="a" * 40)), audit_round)
-    a.verify()
     with fitz.open() as document:
         document.new_page().insert_text((50, 50), "Same business document")
         pdf = a.upload("control.pdf", document.tobytes())
@@ -79,7 +81,7 @@ def test_explicit_actual_pdf_excel_pair_produces_cross_format_hint(auth_store_fa
     excel = a.upload("control.xlsx", data.getvalue())
     a.files = {pdf.id: a.rule_id, excel.id: a.rule_id}
     round = a.accept()
-    finish(a.store, round["id"], [(pdf.id, "NG"), (excel.id, "PASS")])
+    finish(a.store, round, [(pdf.id, "NG"), (excel.id, "PASS")])
     with client_for(a) as client:
         pair = {"pdf_file_version_id": pdf.id, "excel_file_version_id": excel.id}
         response = client.put(f"/rounds/{round['id']}/review-document-pairs", json=pair)
@@ -96,10 +98,9 @@ def test_explicit_actual_pdf_excel_pair_produces_cross_format_hint(auth_store_fa
 @pytest.mark.parametrize("scope", ["other_tenant", "other_member"])
 def test_review_hints_are_read_by_the_enterprise_and_answered_only_by_the_round_creator(auth_store_factory, audit_round, scope):
     a = Admission(auth_store_factory(Settings(feishu_app_id="review-hints-private", usage_charge_enabled=False, git_sha="a" * 40)), audit_round)
-    a.verify()
     first, second = a.accept(), a.accept()
-    finish(a.store, first["id"], [(a.target.id, "PASS")])
-    finish(a.store, second["id"], [(a.target.id, "NG")])
+    finish(a.store, first, [(a.target.id, "PASS")])
+    finish(a.store, second, [(a.target.id, "NG")])
     with client_for(a) as client:
         hint = client.get(f"/rounds/{second['id']}").json()["findings"][0]["review_hint"]
         response = client.put(f"/rounds/{second['id']}/review-hints", json={"item_key": hint["item_key"], "action": "ignored", "hint": hint})
