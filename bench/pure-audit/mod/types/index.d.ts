@@ -33,6 +33,9 @@ export type Status = {
   unaudited?: number
   seconds?: number
   concurrency?: number
+  /** As the run was started; above `concurrency` when it took fewer because the model service strained. */
+  concurrency_planned?: number
+  concurrency_lowered?: number
   batches?: Batch[]
   /** Once finished: rows compared with the reference, and how many agree. */
   rows?: number

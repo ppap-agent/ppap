@@ -367,11 +367,22 @@ def state(name: str) -> dict[str, Any]:
         "done": sum(row["done"] for row in batches),
         "unaudited": sum(row["unaudited"] for row in batches),
         "seconds": earlier + (_sitting(name, container == "exited") if container else 0),
-        "concurrency": json.loads((out / "meta.json").read_text(encoding="utf-8"))["concurrency"],
+        **_concurrency(out),
         "batches": batches,
         # Once through: how many of the compared rows agree with the reference.
         **({key: json.loads((out / "summary.json").read_text(encoding="utf-8"))[key] for key in ("rows", "agree")} if stage == "finished" else {}),
     }
+
+
+def _concurrency(out: Path) -> dict[str, Any]:
+    """How many auditors work at once: as started, and now if the run took fewer when the model service strained."""
+    planned = json.loads((out / "meta.json").read_text(encoding="utf-8"))["concurrency"]
+    changes = _jsonl(out / "concurrency.jsonl") if (out / "concurrency.jsonl").is_file() else []
+    # The last sitting's own lines: each sitting starts again at the planned number.
+    starts = [index for index, line in enumerate(changes) if line.get("why") == "start"]
+    current = changes[starts[-1] :] if starts else []
+    lowered = [line for line in current if line.get("why") == "strained"]
+    return {"concurrency": current[-1]["concurrency"] if current else planned, "concurrency_planned": planned, "concurrency_lowered": len(lowered)}
 
 
 def collect(out: Path, quiet: bool = False) -> None:

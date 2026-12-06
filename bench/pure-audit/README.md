@@ -43,7 +43,7 @@ uv run --no-sync python bench/pure-audit/eval.py run --corpus nio --all --name n
 | `--thinking` / `--hard-thinking` | 阅卷、审核、质证的推理强度 / 专审、裁决的推理强度（默认 medium / high） |
 | `--seconds` | 审一条条款的时限（默认 0，不限）；专审和裁决同此，质证取三分之二 |
 | `--read-seconds` | 阅卷一份文件的时限（默认 0，不限） |
-| `--concurrency` | 同时工作的审核代理数，所有批次合计（默认 12） |
+| `--concurrency` | 同时工作的审核代理数，所有批次合计（默认 12）。10 分钟内有 6 次连接断开、超时或过载类的模型错误，就降到约三分之二（12→8→5→3→2→1），正在审的审完、之后少开；一轮里不再升回，降过的记在运行目录的 `concurrency.jsonl`，`status` 给当前并发和降了几次。`resume --concurrency` 可以换并发数接着跑 |
 | `--repeat` | 同样的输入重复几次，各成一次运行 |
 | `--no-read` `--no-focus` `--no-transcribe` | 关掉阅卷、专审、准备阶段的预先转写，用来看每一步带来了什么 |
 | `--challenge` | 打开质证和裁决。默认关：修订 4 基准全量 648 条里只改判 2 条，占三成费用 |

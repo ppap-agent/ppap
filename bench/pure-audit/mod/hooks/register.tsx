@@ -464,6 +464,8 @@ export const register: Register = on => {
         .sort((a, b) => (a.cell.start ?? 0) - (b.cell.start ?? 0))
       const left = total - done
       const workers = now.concurrency ?? 0
+      // Fewer than planned: the run eased off when the model service strained.
+      const lowered = (now.concurrency_planned ?? workers) > workers ? `（服务吃紧，从 ${now.concurrency_planned} 降下）` : ''
       const at = now.now ?? 0
       const live = isLive(now.state)
       const guess = estimate(now)
@@ -636,7 +638,7 @@ export const register: Register = on => {
                 {stat('近一小时', guess !== null ? `${guess.lastHour} 条` : '—')}
               </Box>
               <Box flexDirection="row">
-                {stat('正在审', live ? `${running.length} / ${workers} 条` : '0 条', live ? tone : undefined)}
+                {stat('正在审', live ? `${running.length} / ${workers} 条${lowered}` : '0 条', live ? tone : undefined)}
                 {stat('没审出结论', `${unaudited} 条`, unaudited > 0 ? 'error' : undefined)}
               </Box>
             </Box>

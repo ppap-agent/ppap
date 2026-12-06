@@ -51,6 +51,13 @@ GRACE = 30
 CLOSE = 240
 # The dossier as it stood when reading ended: what every auditor of the batch is given, unchanged while they work.
 SNAPSHOT = "dossier-v0.jsonl"
+# A failed answer that says the model service is overloaded or out of reach, not that the request was wrong.
+STRAINED = re.compile(r"connection|timed? ?out|terminated|overload|rate.?limit|\b(429|502|503|504)\b", re.IGNORECASE)
+# So many such answers within the window, and the desk takes fewer auditors at once (about two thirds as many).
+STRAIN_LIMIT = 6
+STRAIN_WINDOW = 600.0
+# Where the run keeps how many auditors were at work, beside the batches: one line each time it changes.
+CONCURRENCY = "concurrency.jsonl"
 _printing = threading.Lock()
 
 
@@ -158,6 +165,7 @@ def pi(
     # Each request's fresh and cached input: whether the beginning it shares with others was found computed.
     asked: list[tuple[int, int]] = []
     tools = 0
+    strained = 0
     for line in output.read_text(encoding="utf-8", errors="replace").splitlines():
         message, kind = _event(line)
         if kind == "answer":
@@ -168,8 +176,14 @@ def pi(
             asked.append((int(spent.get("input") or 0), int(spent.get("cacheRead") or 0)))
             if message.get("errorMessage"):
                 cost["error"] = str(message["errorMessage"])[:200]
+                strained += bool(STRAINED.search(str(message["errorMessage"])))
         elif kind == "tool":
             tools += 1
+    if strained:
+        cost["strained"] = strained
+        desk = getattr(options, "desk", None)
+        if desk is not None:
+            desk.strained(strained)
     looks = [entry for entry in _jsonl(work / ".audit" / "looks.jsonl") if entry.get("phase") == phase]
     cost["looks"] = len(looks)
     cost["look_seconds"] = round(sum(float(entry.get("seconds") or 0) for entry in looks))
@@ -501,12 +515,22 @@ class Desk:
     goes alone; the rest wait until its first answer is back, so that the model has computed the
     shared beginning when they arrive. Groups are served in the order they came, a file's clauses
     before the next file's; while a group waits, the next one's first sitting starts.
+
+    When the model service strains (``strained``: failed answers saying it is overloaded or out of
+    reach), the desk takes fewer auditors at once: sittings under way finish, and fewer start after
+    them. It never takes more again within the run; ``record`` keeps each change.
     """
 
-    def __init__(self, workers: int) -> None:
+    def __init__(self, workers: int, record: Path | None = None, clock: Callable[[], float] = time.monotonic) -> None:
         self._changed = threading.Condition()
         self._groups: list[dict[str, Any]] = []
         self._closed = False
+        self._limit = max(1, workers)
+        self._busy = 0
+        self._strain: list[float] = []
+        self._record = record
+        self._clock = clock
+        self._note("start", 0)
         self._threads = [threading.Thread(target=self._work, daemon=True) for _ in range(max(1, workers))]
         for thread in self._threads:
             thread.start()
@@ -519,6 +543,30 @@ class Desk:
             self._groups.append(group)
             self._changed.notify_all()
         return futures
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    def strained(self, count: int = 1) -> None:
+        """Failed answers that say the service strains; enough of them within the window lower the limit."""
+        with self._changed:
+            now = self._clock()
+            self._strain = [at for at in self._strain if now - at < STRAIN_WINDOW] + [now] * count
+            if len(self._strain) < STRAIN_LIMIT or self._limit == 1:
+                return
+            seen = len(self._strain)
+            self._limit = max(1, self._limit * 2 // 3)
+            self._strain = []
+            self._note("strained", seen)
+
+    def _note(self, why: str, strained: int) -> None:
+        line = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "concurrency": self._limit, "why": why, "strained": strained, "window": STRAIN_WINDOW}
+        if why != "start":
+            print(f"模型服务吃紧（{int(STRAIN_WINDOW // 60)} 分钟内 {strained} 次连接或过载错误），同时工作的审核代理降到 {self._limit} 个", file=sys.stderr, flush=True)
+        if self._record is not None:
+            with self._record.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(line, ensure_ascii=False) + "\n")
 
     def close(self) -> None:
         with self._changed:
@@ -544,22 +592,27 @@ class Desk:
     def _work(self) -> None:
         while True:
             with self._changed:
-                picked = self._next()
+                picked = self._next() if self._busy < self._limit else None
                 while picked is None:
                     if self._closed and not self._groups:
                         return
                     self._changed.wait()
-                    picked = self._next()
+                    picked = self._next() if self._busy < self._limit else None
+                self._busy += 1
             group, future, call = picked
-            if not future.set_running_or_notify_cancel():
-                continue
             try:
-                future.set_result(call(partial(self._warm, group)))
-            except BaseException as error:
-                future.set_exception(error)
+                if not future.set_running_or_notify_cancel():
+                    continue
+                try:
+                    future.set_result(call(partial(self._warm, group)))
+                except BaseException as error:
+                    future.set_exception(error)
             finally:
-                # Done, answered or not: the rest of its group need not wait any longer.
-                self._warm(group)
+                with self._changed:
+                    self._busy -= 1
+                    # Done, answered or not: the rest of its group need not wait any longer.
+                    group["warm"] = True
+                    self._changed.notify_all()
 
 
 def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk) -> dict[str, Any]:
@@ -635,7 +688,9 @@ def audit_batch(batch: Path, options: argparse.Namespace, desk: Desk) -> dict[st
 def audit_batches(batches: list[Path], options: argparse.Namespace) -> list[dict[str, Any]]:
     """Every batch draws on the same desk, so the number of auditors at work is one limit for the whole run."""
     options.instructions = standing_instructions()
-    desk = Desk(options.concurrency)
+    desk = Desk(options.concurrency, record=batches[0].parent / CONCURRENCY if batches else None)
+    # Each sitting tells the desk when the model service strains (see ``pi``).
+    options.desk = desk
     try:
         with ThreadPoolExecutor(max_workers=len(batches)) as batchwise:
             return list(batchwise.map(lambda batch: audit_batch(batch, options, desk), batches))
