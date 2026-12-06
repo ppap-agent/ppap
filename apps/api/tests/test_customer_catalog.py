@@ -53,7 +53,7 @@ def test_customer_catalog_lists_registered_customers_and_unregistered_names_as_r
     assert customer_catalog(store("second"), "second")["unregistered"] == ["其他企业客户"]
 
 
-def test_catalog_uses_current_tenant_published_rules_not_rule_files_or_history(auth_store_factory):
+def test_catalog_uses_current_tenant_rules_not_rule_files_or_history(auth_store_factory):
     tenants = ["catalog-test-" + uuid.uuid4().hex for _ in range(2)]
     store = auth_store_factory(Settings(feishu_app_id="catalog-test", platform_operators=",".join(tenant + ":catalog-user" for tenant in tenants)), reset=False)
     clients, principals = [], []
@@ -75,25 +75,28 @@ def test_catalog_uses_current_tenant_published_rules_not_rule_files_or_history(a
         assert all(row["coverage"]["rule_types"] == [entry["code"] for entry in row["coverage"]["types"]] for row in empty["customers"])
         assert custom_choices(empty) == []
 
-        def publish(client, customers, kind, predecessor=None):
-            content = b"test rule source"
-            version = client.post("/files", json={"original_filename": "catalog-rules.md", "byte_size": len(content), "content_type": "text/markdown"}).json()
-            path = f"/files/{version['file_id']}/versions/{version['id']}"
-            assert client.put(path + "/blob", content=content).status_code == 200
-            assert client.post(path + "/finalize").status_code == 200
-            body = {"kind": "engine", "type": kind, "customers": customers, "rules": [{"id": "1", "category": "检查", "rule_to_check": "应填写零件号", "type_of_rule": "text", "priority": "P1"}]}
-            response = client.post("/rules", json={"title": "目录测试规则", "body": body, "source_file_version_id": version["id"], "predecessor_id": predecessor})
-            assert response.status_code == 201
-            return response.json()["id"]
+        def publish(principal, customers, kind, predecessor=None):
+            # A rule row an enterprise published before rules came only from the repository release.
+            from product.db import connect
+            from psycopg.types.json import Jsonb
 
-        publish(second, ["其他企业客户"], "控制计划")
-        old = publish(first, ["旧客户"], "控制计划")
+            body = {"kind": "engine", "type": kind, "customers": customers, "rules": [{"id": "1", "category": "检查", "rule_to_check": "应填写零件号", "type_of_rule": "text", "priority": "P1"}]}
+            identifier = str(uuid.uuid4())
+            with connect(store.settings, "migrator") as conn:
+                conn.execute(
+                    "INSERT INTO product.rule_versions (id,tenant_id,title,body,predecessor_id) VALUES (%s,%s,'目录测试规则',%s,%s)",
+                    (identifier, principal.tenant_id, Jsonb(body), predecessor),
+                )
+            return identifier
+
+        publish(principals[1], ["其他企业客户"], "控制计划")
+        old = publish(principals[0], ["旧客户"], "控制计划")
         assert custom_choices(first.get("/audit-customers").json()) == ["旧客户"]
-        publish(first, ["Customer A"], "控制计划", old)
-        publish(first, [" customer a ", "Customer A"], "Control plan")
-        publish(first, ["Customer A"], "过程流程图")
-        publish(first, [], "全功能检验报告")
-        publish(first, ["DFMEA only"], "设计失效模式及后果分析")
+        publish(principals[0], ["Customer A"], "控制计划", old)
+        publish(principals[0], [" customer a ", "Customer A"], "Control plan")
+        publish(principals[0], ["Customer A"], "过程流程图")
+        publish(principals[0], [], "全功能检验报告")
+        publish(principals[0], ["DFMEA only"], "设计失效模式及后果分析")
         result = first.get("/audit-customers")
         assert result.headers["cache-control"] == "private, no-store"
         # Recorded names stay apart; nothing is folded into one id.
