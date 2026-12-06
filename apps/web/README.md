@@ -4,7 +4,7 @@
 
 ## 运行
 
-在本目录运行 `pnpm install --frozen-lockfile`、`pnpm dev` 或 `pnpm build`。isolated-dev 的构建与启动见 [deploy/isolated-dev](../../deploy/isolated-dev/README.md)。开发服务器从本地 4173 端口代理读取 runtime-config；Docker 构建运行同一套类型检查与 Vite 构建，将产物交给 nginx。
+在本目录运行 `pnpm install --frozen-lockfile`、`pnpm dev` 或 `pnpm build`。isolated-dev 的构建与启动见 [deploy/isolated-dev](../../deploy/isolated-dev/README.md)。开发服务器在 4173 提供本地生成的 runtime-config，并代理业务 API；Docker 构建运行同一套类型检查与 Vite 构建，将产物交给 nginx。
 
 `pnpm typecheck`、`pnpm test`、`pnpm lint` 与 `pnpm build` 是前端合并门槛。页面直接使用 `src/components/ui` 中的 shadcn/ui 源码组件和 Tailwind v4 主题；`src/components/*.tsx` 只放 PPAP 共用的组合（加载提示、折叠、分页等）。跨栈浏览器路径由仓库根目录的 Python Playwright（`tests/e2e`）执行。
 
@@ -14,7 +14,7 @@ FastAPI 的 OpenAPI 是 Web JSON 形状的唯一权威；在 `apps/web` 运行 `
 
 ## 原件预览
 
-PDF、图片直接预览；Office 格式可连接独立 OnlyOffice DocumentServer 只读查看，未配置或不可用时显示提取文字与原件下载入口。本地可叠加 `deploy/isolated-dev/onlyoffice.yaml`，用同一个随机 `PPAP_ONLYOFFICE_SECRET` 启动 API 和 DocumentServer：
+PDF、图片直接预览；Office 格式可连接独立 OnlyOffice DocumentServer 只读查看，未配置或不可用时提示重读，下载入口取决于宿主能力。部分原件事实确认入口可直接在浏览器读支持的 Office 格式。本地可叠加 `deploy/isolated-dev/onlyoffice.yaml`，用同一个随机 `PPAP_ONLYOFFICE_SECRET` 启动 API 和 DocumentServer：
 
 ```sh
 export PPAP_ONLYOFFICE_SECRET="$(openssl rand -hex 32)"
@@ -25,13 +25,13 @@ DocumentServer 仅绑定本机 8082；生产需使用受信任的 DocumentServer
 
 ## 飞书授权
 
-登录一次请求应用已开通的全部用户身份权限（`product.feishu.USER_SCOPES`，飞书内 H5 登录用 `hostLogin.ts` 的同一清单）：飞书只授予授权页上请求过的权限，漏一项，之后首次授权的人就都没有它。缺授权（飞书 99991679）的旧登录在报告文档、选飞书文件和上传到个人飞书时得到「重新登录飞书」。Cookie 与数据库会话上限 12 小时；会话内的飞书 access token 由 API 刷新，日志不输出凭据。
+登录一次请求应用已开通的全部用户身份权限（`product.feishu.USER_SCOPES`，飞书内 H5 登录范围见 `hostLogin.ts`）：飞书只授予授权页上请求过的权限，漏一项，之后首次授权的人就都没有它。缺授权（飞书 99991679）的旧登录在报告文档、选飞书文件和上传到个人飞书时得到「重新登录飞书」。Cookie 与数据库会话上限 12 小时；会话内的飞书 access token 由 API 刷新，日志不输出凭据。
 
 云文档插件（`/addon`）运行在飞书文档的内嵌框架里，浏览器不会带上本站 Cookie：它用 `POST /login/feishu/addon` 换取 2 小时的 Bearer 会话（只存在内存里，不能当作 Cookie 使用），页面的脚本、样式和 `runtime-config.json` 都从 `/addon/` 下加载。
 
 ## Boundary
 
-Web 只调用 Product API。它不能调用 Worker、直接访问数据库、持有对象存储管理凭据、建立第二套业务台账，或嵌入服务端 Feishu / Partner AI Secret。
+产品业务状态和授权由 Product API 提供；飞书原生选择器和获授权的文档预览按各自入口加载。它不能调用 Worker、直接访问数据库、持有对象存储管理凭据、建立第二套业务台账，或嵌入服务端 Feishu / Partner AI Secret。
 
 ## 前端规则
 

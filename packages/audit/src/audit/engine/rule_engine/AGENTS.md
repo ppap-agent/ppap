@@ -7,7 +7,7 @@ Applies to `packages/audit/src/audit/engine/rule_engine/`. Product entry: reposi
 - Keep `DefaultExcelOps` and fluent APIs minimal.
 - Do not keep public APIs with zero call sites.
 - Do not add compatibility aliases unless a current caller requires them.
-- Fail closed, with result statuses as defined in the [audit glossary](../../../../../../docs/audit.md#术语): a field, anchor or evidence the program could not locate is UNABLE, not NG; ERR is only for runtime/system exceptions.
+- Fail closed, with result statuses as defined in the [audit glossary](../../../../../../docs/audit.md#术语): an unread field or incomplete search is UNABLE; proven absence is NG only when the clause requires it; ERR is only for runtime/system exceptions.
 - No file-, company- or sample-specific special cases.
 
 ## Regression
