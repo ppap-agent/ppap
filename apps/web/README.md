@@ -1,12 +1,16 @@
 # Web Client
 
-桌面浏览器与飞书 H5 使用同一个 PPAP 产品客户端（React + TypeScript，源码在 `src/`），桌面宽度（1280px 及以上）与窄屏（含飞书手机端）共用一套界面，窄屏做法见下文「窄屏不另起一套」；手机端只承诺在飞书内打开。不提供 PWA 或离线缓存。数据只通过 Product API 读取；JSON 类型由 OpenAPI 生成（见 [AGENTS.md](../../AGENTS.md#开发)「Web 接口类型」）。产品地址以 `src/audit/routes.ts` 为准；Docs-addon 的 `/addon` 宿主适配进入同一产品 API。
+桌面浏览器与飞书 H5 使用同一个 PPAP 产品客户端（React + TypeScript，源码在 `src/`），桌面宽度（1280px 及以上）与窄屏（含飞书手机端）共用一套界面，窄屏做法见下文「窄屏不另起一套」；手机端只承诺在飞书内打开。不提供 PWA 或离线缓存。数据只通过 Product API 读取；JSON 类型由 OpenAPI 生成（见下文[接口类型](#接口类型)）。产品地址以 `src/audit/routes.ts` 为准；Docs-addon 的 `/addon` 宿主适配进入同一产品 API。
 
 ## 运行
 
 在本目录运行 `pnpm install --frozen-lockfile`、`pnpm dev` 或 `pnpm build`。isolated-dev 的构建与启动见 [deploy/isolated-dev](../../deploy/isolated-dev/README.md)。开发服务器从本地 4173 端口代理读取 runtime-config；Docker 构建运行同一套类型检查与 Vite 构建，将产物交给 nginx。
 
 `pnpm typecheck`、`pnpm test`、`pnpm lint` 与 `pnpm build` 是前端合并门槛。页面直接使用 `src/components/ui` 中的 shadcn/ui 源码组件和 Tailwind v4 主题；`src/components/*.tsx` 只放 PPAP 共用的组合（加载提示、折叠、分页等）。跨栈浏览器路径由仓库根目录的 Python Playwright（`tests/e2e`）执行。
+
+## 接口类型
+
+FastAPI 的 OpenAPI 是 Web JSON 形状的唯一权威；在 `apps/web` 运行 `pnpm api-types` 生成 `src/generated/openapi.ts`，CI 拒绝差异。生成物只拥有类型，重试、文案、缓存和视图状态手写。没有运行时操作的界面合同标 `x-contract-stage: ui-draft`。
 
 ## 原件预览
 
@@ -32,7 +36,7 @@ Web 只调用 Product API。它不能调用 Worker、直接访问数据库、持
 ## 前端规则
 
 - **设计依据**：以当前确认的设计稿为准，文案与设计稿一致。参考外部组件或示例时读它的源码并复制改写，不看截图仿制。
-- **视觉值只有一个来源**：颜色、字体、圆角只改 `apps/web/tokens/`，`design.md` 的头部和运行时主题都由它生成，不手改；做法见 [tokens](tokens/README.md)，改页面按 `product-design-loop` 技能的流程。
+- **视觉值只有一个来源**：颜色、字体、圆角只改 `apps/web/tokens/`，`design.md` 的头部和运行时主题都由它生成，不手改；做法见 [tokens](tokens/README.md)，改页面按 [product-design-loop](../../.agents/skills/product-design-loop/SKILL.md)；委派时点名该技能，并在构建镜像里验收。
 - **数据先找后端**：页面要的数据，先在现有接口和字段里找；找不到才用已有读取推导，最后才加后端。同一概念全站只有一个定义。
 - **不给用户看内部信息**：内部 ID、诊断码、内部编号、命令、脚本内容、路径、日志原文都不显示，确需保留的放进补充信息（悬停提示，触屏上点按展开）。用户自己提供的内容（如上传的文件名）可以显示。
 - **不让用户思考**：每屏一个主任务，每个区域只有一个主操作；同一信息只出现一次（标题、表头、徽标、面包屑之间不重复）；用用户的词命名，不用实现层面的术语。

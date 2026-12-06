@@ -9,4 +9,6 @@
 | `agent` | Deep 执行协议、UDS client 与 Controller（`python -m agent`）；Worker 只连 UDS |
 | `documents` | 物理文档读取、定位和局部呈现（Excel、Word、PDF、图像、OCR、PDF 转换），不判定审核结果 |
 
-Corpus regression 的契约包在 `tests/corpus/contracts`，仅用于开发/测试，不是产品 runtime API。Worker 执行 job 中冻结的 Checker Core 与 Suite 快照，见 [AGENTS.md](../AGENTS.md#架构)。
+Corpus regression 的契约包在 `tests/corpus/contracts`，仅用于开发/测试，不是产品 runtime API。Worker 执行 job 中冻结的 Checker Core 与 Suite 快照，见 [Worker](../apps/worker/README.md)。
+
+PostgreSQL 的 `product` 存业务事实，`engine` 存执行工作与尝试；不是两套业务台账。连接默认自动提交，读改写必须显式开事务。对象存储保存文件版本引用的字节；派生工作簿、页面或 OCR 只在有消费者时缓存，并绑定来源文件版本。

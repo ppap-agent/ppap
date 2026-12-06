@@ -3,10 +3,19 @@
 PPAP 唯一公开 HTTP API（含同进程的 `/mcp`）。isolated-dev 的构建与启动见 [deploy/isolated-dev](../../deploy/isolated-dev/README.md)。
 
 - 路由与 JSON 形状：FastAPI OpenAPI（`app.openapi()`，Web 生成物 `apps/web/src/generated/openapi.ts`），不在此列举。
-- 职责：身份/会话、租户与对象授权、文件版本、任务受理与幂等、上传准备草稿、结果与历史读取、人工复核、用量与飞书适配。见 [AGENTS.md](../../AGENTS.md#架构)。
+- 职责：身份/会话、租户与对象授权、文件版本、任务受理与幂等、上传准备草稿、结果与历史读取、人工复核、用量与飞书适配；共享产品编排归 `product`，持久化归 `product.store`。
 - 不负责：OCR、LibreOffice 转换、长模型/审核执行和 Worker 租约，这些在 Worker。
 - 生产 JSON 日志带 `request_id` / `tenant_id` / `round_id`，响应带 `X-Request-ID`；不记录 token 或客户内容。
 - MCP 服务合同见下文「MCP」；测试见 [tests/README](../../tests/README.md)。
+
+## 授权与签字
+
+- **授权**：同一企业成员都能查看该企业的任务、轮次、原件和历史；只有创建人能修改它以及挂在上面的一切（确认与开始审核、人工复核、事实确认、显示更正、报告重生成、写回与放行、文件新版本）。创建人取自各表的 `created_by`，不另存授权表；他人可基于同一结果发起自己的重审。UUID 不代表授权。未提交的上传准备只列给创建人；暂存上传完成前不能被受理。「补充模板」记在 `template_submissions`，同一 `request_id` 重放返回同一记录。
+- **签字**：开始审核与重审、发布或写回飞书报告、报告分享、重新生成报告、签发与撤回签发是签字时刻。这些接口带 `Depends(signing)` 标记（`api.signing`，合同测试从标记枚举）：代理令牌调用返回 `signing_requires_person`，只能由本人在网页（开始审核还可在飞书卡片按钮）完成；MCP 只记下提议并给出网页链接，流程见 [MCP](#mcp)「签字类提议」。谁、何时、经由什么做了什么只记在 `product.actions`。人工复核与事实确认不是签字，凭授权直接写；交付飞书报告文档后重试设置只读或附 PDF 只完成已签的那次交付，也不是签字。签发由发起这一轮的人做，有技术错误的轮次不能签发（复审后签发新一轮），待审核项签发后仍是待审核；签发后人工复核与事实确认只读，撤回签发（写明原因）后才能更正。
+- **MCP 委托**绑定身份、客户端和固定资源地址；Scope 只缩小当前用户权限，每次调用和任务推进的每一步都重新检查授权。浏览器 Cookie 不能直接调 MCP。授权码用 S256 PKCE 且只能兑换一次；刷新令牌轮换，重用旧刷新令牌会撤销整个委托。飞书凭据续期先持久 claim，并发返回 `provider_refresh_in_progress`；中断后不释放刷新权，要求重新登录。
+- `product.provider_authorizations` 是飞书凭据的唯一续期入口；浏览器会话与 MCP 委托各自有有效期和撤销，引用同一条凭据记录，不按用户找「最新令牌」替换。Worker 不可读。
+- 有请求 ID 的飞书与飞书项目导入共用 `_receive_import_upload` 和 `file_versions.upload_request`：来源绑定先于外部读取，内容摘要先于对象写入，恢复先核对已有对象。
+- **通知**（审核任务、报告 ZIP、规则问卷卡片、规则答复提醒）复用 `engine.jobs`，意图与业务事务一起提交，只由 API 进程领取和发送；Worker 不领取通知，也不持有飞书凭据。发送前以当前 claim 持久化发送边界；越过边界后超时不能证明未送达，未知保留，不自动重发。有效消息 ID 才算发送成功，不代表已读。卡片格式和「确认规则并开始审核」按钮见 [飞书外部事实](#飞书外部事实)；并发模型见 [NotificationDispatch](../../docs/models/NotificationDispatch.tla)（只证明安全性，不证明送达）。
 
 ## MCP
 
@@ -18,10 +27,10 @@ PPAP 唯一公开 HTTP API（含同进程的 `/mcp`）。isolated-dev 的构建�
 - **问题与决定**：问题由状态推导，起因消失即消失；任务可读多个来源：`add_source`（准备与待确认阶段，也挂在缺资料的预检问题上）补一个用户给的飞书文件或文件夹，`replace_source` 替换读不到的来源，补或换之后重读全部来源、报价随之改变，旧报价不能再开始审核；`resolve_issue` 只接受列出的动作并带 `task_revision`，过期、已关闭或不在列表的一律拒绝。类别有 `access`、`import`、`source_changed`、`rule_conflict`、`missing_evidence`、`quote_changed`、`fact_confirmation`、`review`、`delivery`。文件夹连同子文件夹读取（最多 5 层、100 个子文件夹、200 份文件），内容相同的文件只审一次。
 - **报价与确认**：`quote_id` 随文件、规则版本、模式或计费依据变化而变；与当前报价不符、文件夹已变或不在待确认时不开始。网页完成时按当前内容和业务前提执行，内容变了返回 409 并刷新为最新内容。
 - **写操作**：每个写操作带新的随机 UUID `request_id` 并一直沿用；任务编号由用户和 `request_id` 共同决定。同编号同参数读回原结果，换参数拒绝；结果未知不换编号。复审用 `follows_task_id`。
-- **签字类提议**：签字时刻（见 [AGENTS.md](../../AGENTS.md#安全)「签字」；规则修订、已澄清、结卡、发卡不是签字，澄清计划由 `resolve_issue` 的 `confirm_plan` 在平台负责人确认后直接执行，接口照常只认平台运营角色）MCP 只记下提议（`mcp_operations` 状态 `proposed`）并给出网页深链接 `?intent=`；网页按当前数据显示，调用带业务前提（版本号、报价编号、报告内容指纹 `if_match`）和 `X-PPAP-Intent`，只链接本人的、未结束的、同一接口的提议，会话登录超过 30 分钟先重新登录；拒绝走 `POST /intents/{id}/decline`。提议的结果从 `product.actions` 读出。
+- **签字类提议**：[签字时刻](#授权与签字)（规则修订、已澄清、结卡、发卡不是签字，澄清计划由 `resolve_issue` 的 `confirm_plan` 在平台负责人确认后直接执行，接口照常只认平台运营角色）MCP 只记下提议（`mcp_operations` 状态 `proposed`）并给出网页深链接 `?intent=`；网页按当前数据显示，调用带业务前提（版本号、报价编号、报告内容指纹 `if_match`）和 `X-PPAP-Intent`，只链接本人的、未结束的、同一接口的提议，会话登录超过 30 分钟先重新登录；拒绝走 `POST /intents/{id}/decline`。提议的结果从 `product.actions` 读出。
 - **服务与授权**：`PPAP_MCP_ENABLED=true` 时 API 提供 `/mcp`（Streamable HTTP）；生产地址 `https://ppap.icoastline.com/ppap/mcp`。授权服务器在 API 下的 `/oauth`，`resource` 必须精确等于服务器地址；客户端申请的权限默认全选，用户可取消；授权表单只向同源提交（`form-action 'self'`），完成后经 HTML refresh 跳回已验证的回调。发现地址 `https://ppap.icoastline.com/.well-known/oauth-authorization-server/ppap/oauth` 与 `.../oauth-protected-resource/ppap/mcp` 必须由代理交给 API（`deploy/tke/edition-proxy.conf`）。其他网页直接调用时把完整 HTTPS Origin 加入 `PPAP_MCP_ALLOWED_ORIGINS`。用户在 `/mcp/connections` 撤销连接，已受理的审核照常执行。
 - **客户端身份**（#356）：除动态注册外支持客户端元数据文档（`client_id` 是 HTTPS 地址）。授权服务器元数据暂不声明 `client_id_metadata_document_supported`：线上从中国大陆访问外网，取不到 claude.ai 的元数据文档，不声明时 Claude 会改用动态注册；这是网络原因暂时屏蔽，服务端仍接受这类 `client_id`，网络可达后恢复声明。外部客户端只是人的工具，授权来自人本身的行为：授权页、连接页、网页提议横幅和回执只写人做了或要做什么（授权、连接、请求，回执的经由只写本人完成的地方），从不显示是哪个工具发起的。
-- **接入**：任何支持 Streamable HTTP 与 OAuth 的客户端都可连接，如 `codex mcp add ppap --url https://ppap.icoastline.com/ppap/mcp` 后 `codex mcp login ppap --oauth-client-registration dcr`。豆包工作建 MCP OAuth 2.1 连接器，并上传 [`deploy/doubao/ppap-audit`](../../deploy/doubao/ppap-audit/SKILL.md) 技能。停止使用时先撤销委托，再清客户端凭据。
+- **接入**：任何支持 Streamable HTTP 与 OAuth 的客户端都可连接，如 `codex mcp add ppap --url https://ppap.icoastline.com/ppap/mcp` 后 `codex mcp login ppap --oauth-client-registration dcr`。豆包工作建 MCP OAuth 2.1 连接器，并上传 [`deploy/doubao/ppap-audit`](../../deploy/doubao/ppap-audit/SKILL.md) 技能。停止使用时先撤销委托，再清客户端凭据。开发 coding agent 默认不加载产品 MCP；Claude Code 可显式使用 `claude --mcp-config .agents/mcp.json`（[仓内配置](../../.agents/mcp.json)）。
 
 ## 飞书外部事实
 

@@ -54,11 +54,18 @@ downloads exact originals from `http://ppap-current-api:8080/office/content` usi
 short-lived signed tickets. No Mac, port-forward, new DNS name or TLS certificate
 is needed. Only preview caches are ephemeral; originals remain in PPAP storage.
 
+## 配置与模型来源
+
+- **配置**：按显式 `Settings(...)` 参数、进程环境、指定 dotenv、默认值依次取值，显式 `False`、空字符串不被低优先级覆盖。`.env.dev` 是 isolated-dev 默认；线上非秘密项见 [current.yaml](current.yaml)，密钥由 Secret `ppap-current` 注入，本机工具要线上取值时用 [configmap-env.sh](configmap-env.sh) 读取。各环境的收费开关以 Settings、对应 dotenv 和 [isolated-dev Compose](../isolated-dev/compose.yaml) 为准，验证真实收费前检查实际生效值并取得授权。新增配置项前先确认它是独立运行决策。可选能力缺配置只影响该能力：Deep 由 `PPAP_DEEP_CONTROLLER_SOCKET` 表示是否配置，未配置时审核执行明确失败。放行企业用 `PPAP_CURRENT_TENANT_ALLOWLIST`（飞书 tenant_key，空即不限）。
+- **模型来源**：客户不选模型。平台模型分文本 `PPAP_MODEL_TEXT_*`、视觉 `PPAP_MODEL_VISION_*`（缺少时不借用文本配置）、Deep 编码 `PPAP_MODEL_CODING_*`（回退规则见 [Deep runtime](../deep/README.md)）；企业 Key 存在时三种用途全部改用它。推理强度 `PPAP_MODEL_{TEXT,VISION,CODING}_REASONING_EFFORT`（默认值看 Settings，部署值看 [current.yaml](current.yaml)）。普通模型请求统一经 `documents.ai.run_json`：最多一次输出校正，不做传输重试，失败只返回代码；Schema 合法不等于业务正确。Deep 不限模型请求次数与 token，只由每项任务的时限截断。
+- **模型凭据**：平台 Key 只在部署 Secret；企业 Key（BYOK）由运营用 `python -m product.tenant_models` 从标准输入写入，用 `PPAP_MODEL_CREDENTIAL_ENCRYPTION_KEY` 加密并绑定租户、地址、模型与配置修订，地址须在 `PPAP_TENANT_MODEL_ALLOWED_BASE_URLS` 精确批准（不跟随重定向、不用代理、不接受本机与特殊地址）。企业 Key 不可用时报告不可用，不回退平台模型；受理时冻结非秘密模型身份，不一致即 `model_configuration_changed`。Deep guest 只拿本地网关的短期 Grant，接触不到真实 Key。
+- **本地连现网**：本地 Web 或候选 API 可以连现网数据做联调，但写入是真实业务操作；不运行初始化、迁移、测试重置或额外 Worker，会收费、通知或受理的动作按联调范围控制。
+
 ## 发布 SOP
 
 - **推送前**：在本机跑受影响范围的 CI 等效测试，通过再推：`python3 -m scripts.ci_shards integration`（需要 Docker），`distributions --shard <n>`，以及相关单元测试。本地 API 测试用的开发数据库要先起来。
 - **构建**：`deploy/tke/build-current.py <完整 SHA>` 在云效流水线构建，本机只是发起和等待（细节见下文「构建镜像」）。并发由云效自己排队；中断后用 `--run-id` 续读原运行，不盲目重发。构建期间不改 `deploy/tke/current.yaml`。改 `pyproject.toml` 或 `uv.lock` 会让依赖基础层失效、要求先重建基础层，非依赖改动不要碰这两个文件。
-- **部署**（ppap-test，整套一起）：涉及不兼容的检查运行库时，先满足[发布门禁](#检查运行库不兼容的发布门禁)。有新迁移时先更新 ConfigMap `ppap-current-migrations` 并重跑 Job `ppap-current-init-db`，读回 `product.schema_migrations`；再按下文「更新镜像或应用清单」应用 ConfigMap 和 Deployment，等滚动更新完成，再运行 Job `ppap-current-seed-suites` 把本次的检查程序叶子写入 Suite（见下文）；提交 `current.yaml` 的镜像版本。个人标识和密钥只放根目录 `.env` 与 Secret `ppap-current`，容器只按 key 引用，不进 git。
+- **部署**（ppap-test，整套一起）：涉及不兼容的检查运行库时，先满足[发布门禁](#检查运行库不兼容的发布门禁)。有新迁移时先更新 ConfigMap `ppap-current-migrations` 并重跑 Job `ppap-current-init-db`，读回 `product.schema_migrations`；再按下文「更新镜像或应用清单」应用 ConfigMap 和 Deployment，等滚动更新完成，再运行 Job `ppap-current-seed-suites` 把本次的检查程序叶子写入 Suite（见下文）；提交 `current.yaml` 的镜像版本。个人标识和密钥只放根目录 `.env` ，密钥由 Secret `ppap-current` 注入，容器只按 key 引用，不进 git。
 - **线上验证**：用真实客户端走真实路径，读回页面上看得到的结果；授权页和签字类提议的网页在内置浏览器里点。会改动真实客户数据、且无法撤回的步骤（如关闭真实问卷、往里加卡片），改在单独的测试版本上验证，并告诉产品负责人留下了哪些测试数据。扣点数的操作先说明点数；能用预检、报价、结果读取验证的，不发起新审核。
 
 ### 检查运行库不兼容的发布门禁
@@ -98,7 +105,7 @@ export KUBECONFIG="$HOME/Projects/work/hax/runtime/tke-cls-6e71r2cz/headscale-ip
 | `PPAP_MODEL_CODING_*` | 当前未设置，Deep 沿用文本模型 | 见下文「Deep 配置」 |
 | `PPAP_MODEL_DEEPSEEK_MODEL`、`PPAP_MODEL_DEEPSEEK_BASE_URL`（`deepseek-flash`、`https://api.deepseek.com`，DeepSeek 官方 OpenAI 兼容接口；集群出口在中国大陆，OpenRouter 拒绝对话请求） | ConfigMap `ppap-current` | API、Worker、Deep 的 `PPAP_MODEL_VISION_MODEL`、`PPAP_MODEL_VISION_BASE_URL` |
 | `PPAP_MODEL_DEEPSEEK_API_KEY` | Secret `ppap-current` | API、Worker、Deep Controller 的 `PPAP_MODEL_VISION_API_KEY`；不向 Deep guest 注入 |
-| `PPAP_MODEL_{TEXT,VISION,CODING}_REASONING_EFFORT` | ConfigMap `ppap-current` | 各用途的推理强度，取值见 `current.yaml`，含义见 [AGENTS.md](../../AGENTS.md#开发)「模型来源」 |
+| `PPAP_MODEL_{TEXT,VISION,CODING}_REASONING_EFFORT` | ConfigMap `ppap-current` | 各用途的推理强度，取值见 `current.yaml`，含义见 [配置与模型来源](#配置与模型来源) |
 | `PPAP_TENANT_MODEL_ALLOWED_BASE_URLS`、`PPAP_DEEP_REVIEW_SECONDS`、`PPAP_DEEP_REVIEW_CONCURRENCY` | ConfigMap `ppap-current` | API、Worker、Deep（企业 Key 的允许地址；深度复核单份时限，秒；一轮同时复核的文件数，1–8；改后重启即可）|
 | 企业 Key（企业 BYOK） | 表 `product.tenant_model_credentials`（密文） | 运营用 `python -m product.tenant_models` 设置；无客户接口 |
 | `PPAP_FEISHU_USAGE_SEARCH_SIGNING_KEY` | Secret `ppap-current`（值记在仓库根目录不入 Git 的 `.env`；与旧版 UAC 签名用的是同一把） | API（飞书用量对账查询的响应签名）|
