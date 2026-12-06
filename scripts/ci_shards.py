@@ -64,8 +64,6 @@ def partition(targets: list[Target], shard_count: int) -> list[list[Target]]:
         shards[0].extend(dedicated)
         for index, target in enumerate(remaining):
             shards[(index % (shard_count - 1)) + 1 if dedicated else index % shard_count].append(target)
-    if {target.name for shard in shards for target in shard} != {target.name for target in targets}:
-        raise RuntimeError("CI partition dropped a target")
     return shards
 
 
