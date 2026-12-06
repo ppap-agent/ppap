@@ -44,9 +44,10 @@ def test_binary_presentation_is_read_and_cites_the_second_slide(tmp_path):
     assert units[0]["location"] == "转换原件 · 第 2 张幻灯片"
     native = rule_sources("Rules.pptx", modern)
     assert native[0]["id"] == units[0]["id"]
+    offline_text = original_text(path)
     for sentence in ("Retain the acceptance evidence.", "Record the serial number."):
         assert sentence in units[0]["excerpt"]
-        assert sentence in original_text(path)
+        assert sentence in offline_text
         assert sentence in native[0]["excerpt"]
     assert path.read_bytes() == binary
 
