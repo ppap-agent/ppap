@@ -11,13 +11,43 @@ import pytest
 
 class AuditDatabaseCase(unittest.TestCase):
     @pytest.fixture(autouse=True)
-    def _schema_support(self, schema_tools, schema_database, memory_objects_type, sample_rule_body_factory, audit_round, generated_rules):
+    def _schema_support(self, schema_tools, schema_database, memory_objects_type, sample_rule_body_factory, audit_round, monkeypatch):
         self.schema = schema_tools
         self.database = schema_database.pg_database
         self.settings = schema_database
         self.memory_objects_type = memory_objects_type
         self.rule_body = sample_rule_body_factory
         self.audit_round = audit_round
+        self.monkeypatch = monkeypatch
+
+    def install_release(self, *entries, clause_text="必须填写零件号", checker_source=None):
+        """Install one-clause test inputs through the same path as a packaged release."""
+        import json
+        from dataclasses import replace
+
+        from audit import presets
+        from product.rules import install_customer_presets
+        from product.seed_standard_suites import install_official_sources
+        from product.store import suites
+
+        clause = presets.PresetClause("1", "1", "基本信息", clause_text, "test:1")
+        leaves = suites.repository_leaves()
+        current = tuple(replace(item, clauses=(clause,)) if item.customer == "理想" and item.entry_id in entries else item for item in presets.customer_presets())
+        self.monkeypatch.setattr(presets, "customer_presets", lambda: current)
+        shipped = []
+        bindings = {"1": "checker:check"} if checker_source is not None else {}
+        for entry in entries:
+            leaf = leaves[f"理想:{entry}"]
+            rules = {**presets.preset_rule_body(leaf.customer, leaf.source_entry), "checker_binding": bindings}
+            code = checker_source or "# Unbound Schema test checker.\n"
+            files = {"rules.json": json.dumps(rules, ensure_ascii=False).encode(), "checker.py": code.encode()}
+            shipped.append(replace(leaf, files=files, entrypoints=bindings))
+        self.monkeypatch.setattr(suites, "repository_leaves", lambda: {**leaves, **{leaf.suite_key: leaf for leaf in shipped}})
+        install_official_sources(suites.SuiteStore(self.settings, self.store.objects, role="migrator"), shipped)
+        with self.store._conn() as conn:
+            install_customer_presets(conn, self.alice.tenant_id)
+        choices = {row["type"]: row for row in self.store.audit_rule_choices(self.alice.tenant_id) if row["customers"] == ["理想"]}
+        return {leaf.source_entry: choices[leaf.document_type] for leaf in shipped}
 
     def setUp(self):
         from product import build_product_store
@@ -200,7 +230,6 @@ class AuditBindingDatabaseTests(AuditDatabaseCase):
         from openpyxl import Workbook
         from product import build_product_store
         from product.db import connect
-        from product.store.suite_releases import SuiteReleaseStore
         from product.store.suites import SuiteStore
         from pydantic import TypeAdapter
         from worker import process_claimed
@@ -216,11 +245,6 @@ class AuditBindingDatabaseTests(AuditDatabaseCase):
             file = self.store.create_staging(self.alice, name, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", len(content.getvalue()))
             self.store.put_blob(file, content.getvalue())
             files.append(self.store.finalize_version(file))
-        rule = self.store.publish_rule(self.alice, "客户自定义要求", self.customer_rule_body(), files[-1].id)
-        releases = SuiteReleaseStore(self.settings, self.store.objects)
-        base = releases.suites.resolve_suite(rule["body"]["suite_revision_id"], self.alice.tenant_id)
-        rules = json.loads(base.files["rules.json"])
-        rules["checker_binding"] = {"1": "checker:check"}
         code = """import json
 from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
 from openpyxl import load_workbook
@@ -239,15 +263,7 @@ def check(context):
     return AuditResultItem(classification='基本信息', item='标题检查', priority='P0', status='PASS' if value == '控制计划' else 'NG',
                            suggestions='已读取本轮冻结原件A1', clause_id=context.clause_id, checks_performed=1, evidence=evidence)
 """
-        candidate = releases.suites.create_revision(
-            tenant_id=self.alice.tenant_id,
-            suite_key=base.revision.suite_key,
-            files={"rules.json": json.dumps(rules, ensure_ascii=False).encode(), "checker.py": code.encode()},
-            created_by=self.alice.user_id,
-            base_revision_id=base.revision.id,
-            related_suite_keys=base.revision.related_suite_keys,
-        )
-        releases.publish(self.alice, base.revision.suite_key, candidate.id, releases.active(self.alice, base.revision.suite_key)["revision"], str(uuid.uuid4()), force_unverified=True)
+        rule = self.install_release("L08", checker_source=code)["L08"]
         accepted = self.audit_round(self.store, self.alice, {file.id: rule["id"] for file in files})
         self.store.objects.delete(files[0].object_key)
         worker = build_product_store(self.settings, objects=self.store.objects, role="worker")
@@ -329,7 +345,7 @@ def check(context):
         from product import build_product_store
 
         target, reference = self.checked_upload("review.xlsx"), self.checked_upload("context.pdf")
-        rule = self.store.publish_rule(self.alice, "人工核对要求", self.customer_rule_body(), reference.id)
+        rule = self.install_release("L08")["L08"]
         round = self.audit_round(self.store, self.alice, {target.id: rule["id"], reference.id: None})
         worker = build_product_store(self.settings, objects=self.store.objects, role="worker")
         claimed = worker.claim_job("review-test")
@@ -368,11 +384,11 @@ def check(context):
         from api.web_contract import Round
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
-        from product.fixtures import RULE_A
         from pydantic import TypeAdapter
 
         target, reference = self.checked_upload("historical.xlsx"), self.checked_upload("reference.pdf")
-        round = self.audit_round(self.store, self.alice, {target.id: RULE_A, reference.id: None})
+        rule = self.install_release("L08")["L08"]
+        round = self.audit_round(self.store, self.alice, {target.id: rule["id"], reference.id: None})
         principal = [self.alice]
         app = FastAPI()
         register_audit_routes(app, self.store, lambda request: principal[0], Mock())
@@ -401,38 +417,37 @@ def check(context):
         self.assertEqual(client.get(path + "?read_view=true").status_code, 403)
 
     def test_each_target_keeps_its_rule_snapshot_through_explicit_reaudit(self):
-        from product.fixtures import RULE_A
+        from audit.presets import preset_rule_body
 
         first, second, reference = [self.checked_upload(name) for name in ("a.xlsx", "b.xlsx", "context.pdf")]
-        rule = self.store.publish_rule(self.alice, "客户规则", self.customer_rule_body(), reference.id)
-        items = {first.id: RULE_A, second.id: rule["id"], reference.id: None}
+        rules = self.install_release("L08", "L09")
+        items = {first.id: rules["L08"]["id"], second.id: rules["L09"]["id"], reference.id: None}
         accepted = self.audit_round(self.store, self.alice, items)
         by_id = {item["file_version_id"]: item for item in accepted["inputs"]}
-        self.assertEqual(by_id[first.id]["rule"]["id"], RULE_A)
-        expected_body = {**self.customer_rule_body(), "title": "客户规则", "suite_key": rule["body"]["suite_key"], "checker_binding": {}, "appendix": []}
-        self.assertEqual(by_id[second.id]["rule"]["body"], expected_body)
+        self.assertEqual(by_id[first.id]["rule"]["id"], rules["L08"]["id"])
+        self.assertEqual(by_id[second.id]["rule"]["id"], rules["L09"]["id"])
+        expected = {**preset_rule_body("理想", "L09"), "suite_key": "理想:L09", "checker_binding": {}, "appendix": []}
+        self.assertEqual(by_id[second.id]["rule"]["body"], expected)
         self.assertIsNone(by_id[reference.id]["rule"])
         self.assertNotIn("rule", accepted)
-        changed = self.customer_rule_body()
-        changed["rules"][0]["rule_to_check"] = "新版检查要求"
-        newer = self.store.publish_rule(self.alice, "新版客户规则", changed, reference.id, rule["id"])
-        next_items = {**items, second.id: newer["id"]}
+
+        self.store.publish_rule(self.alice, "租户上传的新版规则", self.customer_rule_body(), reference.id)
         self.finish_audit()
-        next_round = self.audit_round(self.store, self.alice, next_items, predecessor_id=accepted["id"])
+        next_round = self.audit_round(self.store, self.alice, items, predecessor_id=accepted["id"])
         self.assertNotEqual(next_round["id"], accepted["id"])
         self.assertEqual(next_round["predecessor_id"], accepted["id"])
         self.assertEqual(self.store.get_round(accepted["id"])["inputs"], accepted["inputs"])
-        # Uploading a new rule is not adoption, even for an explicit re-audit.
-        self.assertEqual(next(item for item in next_round["inputs"] if item["file_version_id"] == second.id)["rule"]["body"], expected_body)
-        from product.store.suite_releases import SuiteReleaseStore
+        next_by_id = {item["file_version_id"]: item for item in next_round["inputs"]}
+        self.assertEqual(next_by_id[second.id]["rule"], by_id[second.id]["rule"])
 
-        releases = SuiteReleaseStore(self.store.settings, self.store.objects, role="api")
-        active = releases.active(self.alice, rule["body"]["suite_key"])
-        releases.publish(self.alice, rule["body"]["suite_key"], newer["body"]["suite_revision_id"], active["revision"], str(uuid.uuid4()), force_unverified=True)
+        release = self.install_release("L09", clause_text="新版检查要求")["L09"]
         self.finish_audit()
-        adopted_round = self.audit_round(self.store, self.alice, next_items, predecessor_id=next_round["id"])
-        expected_new = {**changed, "title": "新版客户规则", "suite_key": rule["body"]["suite_key"], "checker_binding": {}, "appendix": []}
-        self.assertEqual(next(item for item in adopted_round["inputs"] if item["file_version_id"] == second.id)["rule"]["body"], expected_new)
+        adopted_round = self.audit_round(self.store, self.alice, {**items, second.id: release["id"]}, predecessor_id=next_round["id"])
+        adopted_by_id = {item["file_version_id"]: item for item in adopted_round["inputs"]}
+        self.assertEqual(adopted_by_id[first.id]["rule"], by_id[first.id]["rule"])
+        self.assertEqual(adopted_by_id[second.id]["rule"]["id"], release["id"])
+        self.assertNotEqual(preset_rule_body("理想", "L09")["rules"], expected["rules"])
+        self.assertEqual(adopted_by_id[second.id]["rule"]["body"], {**expected, **preset_rule_body("理想", "L09")})
         self.assertEqual(self.store.get_round(accepted["id"])["inputs"], accepted["inputs"])
         self.assertEqual(self.store.get_round(next_round["id"])["inputs"], next_round["inputs"])
 
@@ -999,11 +1014,9 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         self.settings.usage_charge_enabled = False
         worker = build_product_store(self.settings, objects=self.store.objects, role="worker")
         files = files or [self.upload(name) for name in ("first.xlsx", "second.xlsx")]
-        if per_file_rules:
-            rules = {file.id: self.store.publish_rule(self.alice, file.original_filename + "要求", self.rule_body(), file.id) for file in files}
-        else:
-            rule = self.store.publish_rule(self.alice, "显示更正规则", self.rule_body(), files[0].id)
-            rules = {file.id: rule for file in files}
+        entries = ("L08", "L09", "L10")[: len(files)] if per_file_rules else ("L08",) * len(files)
+        release = self.install_release(*dict.fromkeys(entries))
+        rules = {file.id: release[entry] for file, entry in zip(files, entries, strict=True)}
         inputs = []
         for file in files:
             key = str(uuid.uuid4())
@@ -1023,7 +1036,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
                     "source_file_version_id": job.payload["source_file_version_id"],
                     "matching_status": "matched",
                     "matched_rule_id": rules[job.payload["source_file_version_id"]]["id"],
-                    "document_type": "控制计划",
+                    "document_type": rules[job.payload["source_file_version_id"]]["type"],
                     "metadata": {"customer": "测试客户", "model": "M1", "part_number": "P-1", "part": "原零件"},
                     "notices": [],
                 },
@@ -1043,30 +1056,34 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         return files, task, worker
 
     def test_confirmation_refuses_superseded_rule_without_substituting_new_version(self):
-        files, task, worker = self.prepared_display_task(confirm=False)
-        rule_id = task["files"][0]["match"]["rule"]["id"]
-        self.store.publish_rule(self.alice, "修订规则", self.rule_body(), files[0].id, predecessor_id=rule_id)
-        with self.assertRaisesRegex(ValueError, "rule_candidate_expired"):
+        _files, task, worker = self.prepared_display_task(confirm=False)
+        old_rule_id = task["files"][0]["match"]["rule"]["id"]
+        released = self.install_release("L08", clause_text="修订规则")["L08"]
+        self.assertNotEqual(released["id"], old_rule_id)
+        with self.assertRaisesRegex(ValueError, "task_not_ready"):
             self.store.confirm_audit_task(self.alice, task["id"], str(uuid.uuid4()), 0)
         current = self.store.get_audit_task(self.alice, task["id"])
         self.assertIsNone(current["round_id"])
-        self.assertEqual(current["files"][0]["match"]["rule"]["id"], rule_id)
+        for file in current["files"]:
+            self.assertEqual(file["match"]["state"], "failed")
+            self.assertIsNone(file["match"]["rule"])
+            self.assertIn("rule_candidate_expired", file["match"]["gaps"])
         self.assertIsNone(worker.claim_job("no-audit-after-refusal"))
 
     def test_accepted_confirmation_replays_frozen_rule_after_new_version_is_published(self):
-        files, task, _worker = self.prepared_display_task(confirm=False)
+        _files, task, _worker = self.prepared_display_task(confirm=False)
         rule_id = task["files"][0]["match"]["rule"]["id"]
         key = str(uuid.uuid4())
         accepted = self.store.confirm_audit_task(self.alice, task["id"], key, 0)
-        self.store.publish_rule(self.alice, "后续修订", self.rule_body(), files[0].id, predecessor_id=rule_id)
+        self.install_release("L08", clause_text="后续修订")
         replayed = self.store.confirm_audit_task(self.alice, task["id"], key, 0)
         self.assertEqual(replayed["round_id"], accepted["round_id"])
         self.assertEqual(replayed["files"][0]["match"]["rule"]["id"], rule_id)
 
     def test_unrelated_rule_publication_does_not_invalidate_confirmation(self):
-        files, task, _worker = self.prepared_display_task(confirm=False)
+        _files, task, _worker = self.prepared_display_task(confirm=False)
         rule_id = task["files"][0]["match"]["rule"]["id"]
-        self.store.publish_rule(self.alice, "另一套独立要求", self.rule_body(), files[0].id)
+        self.install_release("L09", clause_text="另一套独立要求")
         accepted = self.store.confirm_audit_task(self.alice, task["id"], str(uuid.uuid4()), 0)
         self.assertIsNotNone(accepted["round_id"])
         self.assertEqual(accepted["files"][0]["match"]["rule"]["id"], rule_id)
@@ -1362,7 +1379,6 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         # Publish a new immutable source; all prior-round and shared claims stay fixed.
         releases = SuiteReleaseStore(self.settings, self.store.objects, role="api")
         suite = releases.suites.resolve_suite(verification["suite_revision_id"], self.alice.tenant_id)
-        active = releases.active(self.alice, suite.revision.suite_key)
         candidate = releases.suites.create_revision(
             tenant_id=self.alice.tenant_id,
             suite_key=suite.revision.suite_key,
@@ -1371,7 +1387,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
             base_revision_id=suite.revision.id,
             related_suite_keys=suite.revision.related_suite_keys,
         )
-        releases.publish(self.alice, suite.revision.suite_key, candidate.id, active["revision"], str(uuid.uuid4()), force_unverified=True)
+        releases.publish(self.alice, suite.revision.suite_key, candidate.id, 0, str(uuid.uuid4()), force_unverified=True)
         self.assertEqual(self.display_client.get(path).json()["files"][0]["audit"]["checker_verification"], verification)
         historical = self.display_client.get(f"/rounds/{task['round_id']}?read_view=true").json()
         self.assertEqual(historical["read_view"]["files"][0]["audit"]["checker_verification"], verification)
@@ -2493,9 +2509,8 @@ class UsageAcceptanceTests(AuditDatabaseCase):
         return self.audit_round(self.store, self.alice, files, usage_policy=lambda actor: PartnerAiItem(True, 100000, True))
 
     def prepared(self):
-        from product.fixtures import RULE_A
-
-        return {self.checked_upload("target.xlsx").id: RULE_A, self.checked_upload("reference.pdf").id: None}
+        rule_id = self.install_release("L08")["L08"]["id"]
+        return {self.checked_upload("target.xlsx").id: rule_id, self.checked_upload("reference.pdf").id: None}
 
     def test_usage_page_groups_file_allocations_and_preserves_tenant_ledger_without_granting_history(self):
         from api.audit_routes import register_audit_routes
@@ -2503,11 +2518,11 @@ class UsageAcceptanceTests(AuditDatabaseCase):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
         from product.db import connect
-        from product.fixtures import RULE_A
         from pydantic import TypeAdapter
 
         first, second = self.checked_upload("费用核对.xlsx"), self.checked_upload("另一份.pdf")
-        accepted = self.accepted({first.id: RULE_A, second.id: RULE_A})
+        rule_id = self.install_release("L08")["L08"]["id"]
+        accepted = self.accepted({first.id: rule_id, second.id: rule_id})
         draft = accepted["source_draft_id"]
         before = self.store.list_usage_events(self.alice)
         principal = [None]
@@ -2666,10 +2681,9 @@ class UsageAcceptanceTests(AuditDatabaseCase):
         self.assertEqual(self.store.list_usage_events(self.alice)[0]["consumed_points"], 1200)
 
     def test_each_target_has_its_own_usage_slices(self):
-        from product.fixtures import RULE_A
-
         first, second = self.checked_upload("first.xlsx"), self.checked_upload("second.xlsx")
-        accepted = self.accepted({first.id: RULE_A, second.id: RULE_A})
+        rule_id = self.install_release("L08")["L08"]["id"]
+        accepted = self.accepted({first.id: rule_id, second.id: rule_id})
         events = self.store.list_usage_events(self.alice)
         self.assertEqual({row.get("file_version_id") for row in events}, {first.id, second.id})
         for version in (first.id, second.id):
