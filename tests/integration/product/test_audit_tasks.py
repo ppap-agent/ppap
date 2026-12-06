@@ -27,7 +27,6 @@ from pydantic import TypeAdapter
 from worker import process_claimed
 
 # Uploaded rules in this module stand for rules with a generated program.
-pytestmark = pytest.mark.usefixtures("generated_rules")
 
 
 @pytest.fixture
@@ -1612,7 +1611,7 @@ def test_unrelated_task_cannot_pin_a_superseded_rule(matched_task, publish_contr
 def test_only_the_released_rule_can_be_selected_explicitly(task_system, released_control_plan):
     client, worker = task_system
     file = checked_file(client, worker)
-    authored = publish_rule(client, file, title="开发中的规则")
+    authored = historical_rule(worker, title="开发中的规则")
     request = {"request_id": str(uuid.uuid4()), "customer_preference": "理想"}
     refused = client.post("/audit-tasks", json={**request, "files": [{**file, "preferred_rule_version_id": authored["id"]}]})
     assert refused.status_code == 409 and refused.json() == {"error": "rule_candidate_expired"}
@@ -1626,7 +1625,7 @@ def test_only_the_released_rule_can_be_selected_explicitly(task_system, released
 def test_native_preparation_freezes_the_released_rule_after_an_explicit_rematch(task_system, released_control_plan):
     client, worker = task_system
     file = checked_file(client, worker)
-    first = publish_rule(client, file, title="规则 A")
+    first = historical_rule(worker, title="规则 A")
     chosen = released_control_plan
     preparation = upload_preparation([file])
     draft_id = str(uuid.uuid4())
@@ -1882,19 +1881,30 @@ def test_unselected_and_removed_files_keep_provenance_without_recognition(task_s
     assert client.post(path + "/end", json={"expected_revision": 0}).status_code == 200
 
 
-def publish_rule(client, file, *, predecessor=None, title="客户控制计划", document_type="控制计划"):
-    body = {
-        "kind": "engine",
-        "type": document_type,
-        "rule_profile": "v3",
-        "customers": ["理想"],
-        "models": [],
-        "parts": [],
-        "rules": [{"id": "1", "category": "身份", "priority": None, "rule_to_check": "必须填写零件号", "type_of_rule": "table"}],
+def historical_rule(worker, *, title="客户控制计划", customers=("理想",), case_context=None):
+    """A rule row an enterprise authored before rules came only from the repository release."""
+    from product.db import connect
+    from product.fixtures import TENANT_A
+
+    rule = {
+        "id": str(uuid.uuid4()),
+        "title": title,
+        "body": {
+            "kind": "engine",
+            "type": "控制计划",
+            "rule_profile": "v3",
+            "customers": list(customers),
+            "models": [],
+            "parts": [],
+            "rules": [{"id": "1", "category": "身份", "priority": None, "rule_to_check": "必须填写零件号", "type_of_rule": "table"}],
+        },
     }
-    response = client.post("/rules", json={"title": title, "body": body, "source_file_version_id": file["file_version_id"], "predecessor_id": predecessor})
-    assert response.status_code == 201
-    return response.json()
+    with connect(worker.settings, "migrator") as conn:
+        conn.execute(
+            "INSERT INTO product.rule_versions (id,tenant_id,title,body,case_context) VALUES (%s,%s,%s,%s,%s)",
+            (rule["id"], TENANT_A, title, Jsonb(rule["body"]), Jsonb(case_context or {})),
+        )
+    return rule
 
 
 def test_authoring_scope_is_retained_but_only_released_rules_enter_the_round(task_system, released_control_plan):
@@ -1903,34 +1913,9 @@ def test_authoring_scope_is_retained_but_only_released_rules_enter_the_round(tas
     target = checked_file(client, worker)
     reference = checked_file(client, worker, "特殊特性清单.xlsx", "过程特殊特性清单")
     reference["reference_only"] = True
-    first = publish_rule(client, target)
-    declaration = {"title": first["title"], "body": {**first["body"], "customers": []}, "source_file_version_id": target["file_version_id"], "predecessor_id": first["id"]}
-    legacy = client.post("/rules", json=declaration).json()
-    assert legacy["customer_scope"] == "unconfirmed"
-    source = client.get(f"/file-validations/{target['validation_id']}").json()
-    version = client.get(f"/files/{source['source_file_id']}/versions/{target['file_version_id']}").json()
-    units = client.get(f"/files/{source['source_file_id']}/versions/{target['file_version_id']}/rule-sources").json()["units"]
-    unit, rule = units[0], legacy["body"]["rules"][0]
-    clause = {
-        "id": rule["id"],
-        "title": rule["category"],
-        "text": rule["rule_to_check"],
-        "original": unit["excerpt"],
-        "source": version["original_filename"],
-        "location": unit["location"],
-        "checked": True,
-        "provenance": {**unit, "fileVersionId": version["id"]},
-    }
-    registration = {"basis": {"source": {"filename": version["original_filename"]}, "clauses": [clause]}, "scope": {"allCustomers": True}}
-    response = client.post("/rules", json={**declaration, "predecessor_id": legacy["id"], "case_context": {"registration": json.dumps(registration)}})
-    assert response.status_code == 201, response.text
-    confirmed = response.json()
-    assert confirmed["customer_scope"] == "all"
-    assert {k: v for k, v in confirmed["body"].items() if k != "suite_revision_id"} == {k: v for k, v in legacy["body"].items() if k != "suite_revision_id"}
-    assert confirmed["body"]["suite_revision_id"] != legacy["body"]["suite_revision_id"]
-    assert client.get(f"/rules/{legacy['id']}").json() == legacy
+    legacy = historical_rule(worker, customers=(), case_context={"customer_scope": "all"})
     listed = {row["id"]: row for row in client.get("/rules").json()["rules"]}
-    assert (listed[legacy["id"]]["customer_scope"], listed[confirmed["id"]]["customer_scope"]) == ("unconfirmed", "all")
+    assert listed[legacy["id"]]["customer_scope"] == "all"
     task = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [target, reference]}).json()
     for _ in range(2):
         process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
@@ -1961,57 +1946,7 @@ def test_authoring_scope_is_retained_but_only_released_rules_enter_the_round(tas
     assert (finished["state"], finished["progress"]) == ("completed", {"completed": 1, "total": 1})
     assert finished["files"][1]["match"]["state"] == "reference"
     assert finished["files"][1]["audit"] is None
-    assert client.get(f"/rules/{legacy['id']}").json() == legacy
-
-
-def test_scope_only_publication_preserves_legacy_body_source_and_version(task_system):
-    client, worker = task_system
-    file = checked_file(client, worker)
-    first = publish_rule(client, file)
-    command = {"title": first["title"], "body": {**first["body"], "customers": []}, "source_file_version_id": first["source_file_version_id"], "predecessor_id": first["id"]}
-    legacy = client.post("/rules", json=command).json()
-    confirmed = client.post("/rules", json={**command, "predecessor_id": legacy["id"], "case_context": {"customer_scope": "all"}})
-    assert confirmed.status_code == 201, confirmed.text
-    assert confirmed.json()["customer_scope"] == "all"
-    assert confirmed.json()["case_context"] == {"customer_scope": "all"}
-    assert {k: v for k, v in confirmed.json()["body"].items() if k != "suite_revision_id"} == {k: v for k, v in legacy["body"].items() if k != "suite_revision_id"}
-    assert confirmed.json()["body"]["suite_revision_id"] != legacy["body"]["suite_revision_id"]
-    assert confirmed.json()["source_file_version_id"] == legacy["source_file_version_id"]
-    assert client.get("/rules/" + legacy["id"]).json() == legacy
-    unverified = client.post("/rules", json={**command, "case_context": {"customer_scope": "all", "registration": "{}"}})
-    assert unverified.status_code == 400
-    assert unverified.json()["error"] == "rule_source_unverified"
-    for context, body in [({"customer_scope": True}, command["body"]), ({"customer_scope": "all"}, first["body"])]:
-        response = client.post("/rules", json={**command, "body": body, "case_context": context})
-        assert response.status_code == 400
-        assert response.json()["error"] == "invalid_rule_scope"
-
-
-def test_scope_only_version_inherits_legacy_citations_without_claiming_new_verification(task_system, auth_store_factory):
-    client, worker = task_system
-    file = checked_file(client, worker)
-    first = publish_rule(client, file)
-    store = auth_store_factory(worker.settings, objects=worker.objects, reset=False)
-    legacy_context = {"registration": json.dumps({"basis": {"source": {"filename": "原件.xlsx"}, "clauses": [{"location": "原件位置待核对", "checked": False}]}})}
-    legacy = store.publish_rule(store.principal_for_fixture("alice"), first["title"], {**first["body"], "customers": []}, file["file_version_id"], first["id"], case_context=legacy_context)
-    command = {
-        "title": legacy["title"],
-        "body": legacy["body"],
-        "source_file_version_id": legacy["source_file_version_id"],
-        "predecessor_id": legacy["id"],
-        "case_context": {**legacy_context, "customer_scope": "all"},
-    }
-    response = client.post("/rules", json=command)
-    assert response.status_code == 201, response.text
-    assert {k: v for k, v in response.json()["body"].items() if k != "suite_revision_id"} == {k: v for k, v in legacy["body"].items() if k != "suite_revision_id"}
-    assert response.json()["body"]["suite_revision_id"] != legacy["body"]["suite_revision_id"]
-    assert response.json()["customer_scope"] == "all"
-    assert response.json()["case_context"]["registration"] == legacy_context["registration"]
-    assert client.get("/rules/" + legacy["id"]).json() == legacy
-    for change in ({"title": "重新命名正文版本"}, {"body": {**legacy["body"], "rules": [{**legacy["body"]["rules"][0], "rule_to_check": "改写后的条款"}]}}):
-        rejected = client.post("/rules", json={**command, **change})
-        assert rejected.status_code == 400
-        assert rejected.json()["error"] == "rule_source_unverified"
+    assert client.get(f"/rules/{legacy['id']}").json()["body"] == legacy["body"]
 
 
 def test_two_tasks_do_not_silently_change_a_previous_matching_receipt(task_system, publish_control_plan_release):
@@ -2177,8 +2112,8 @@ def test_task_creation_requires_the_exact_completed_file_validation_receipt(task
 def test_authoring_duplicates_do_not_make_released_matching_ambiguous(task_system, released_control_plan):
     client, worker = task_system
     file = checked_file(client, worker)
-    publish_rule(client, file)
-    publish_rule(client, file, title="另一套草稿控制计划")
+    historical_rule(worker)
+    historical_rule(worker, title="另一套草稿控制计划")
     task = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "理想", "files": [file]}).json()
     process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
     path = f"/audit-tasks/{task['id']}"

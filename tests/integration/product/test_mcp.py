@@ -29,7 +29,6 @@ from product.mcp import SCOPES, pkce_challenge, read_client_document
 from worker import process_claimed
 
 # Uploaded rules in this module stand for rules with a generated program.
-pytestmark = pytest.mark.usefixtures("generated_rules")
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 TOOLS = {

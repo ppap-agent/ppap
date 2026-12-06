@@ -24,7 +24,6 @@ ANSWER_WITHIN = 2.5
 SAY = {
     "task_revision_conflict": "文件或报价已变化，本次没有开始。请打开页面核对。",
     "task_confirmation_changed": "审核依据已更新，本次没有开始。请打开页面核对后再开始。",
-    "suite_validation_required": "当前检查版本需要重新验证，本次没有开始。请打开页面查看。",
     "usage_quota_unavailable": "当前无法确认用量，没有开始审核。请打开页面查看。",
     "usage_ai_disabled": "飞书AI包开关已关闭，没有开始审核。请联系管理员。",
     "usage_balance_empty": "当前没有可用额度，没有开始审核。请联系管理员。",

@@ -88,42 +88,9 @@ tests/corpus/in-app-image.sh -m corpus_contracts.candidate_run <候选叶子目�
 
 `replay/<客户>/<组合>.json` 是录制的模型回答，记录模型看到的文字、图片尺寸和回答，可以直接阅读。
 
-这些 CSV 是带 BOM 的 UTF-8，可用 Excel 打开，改动在 PR 中逐行可审。CI 的 `check_oracle_changes` 守护理想、蔚来的全部六个文件，按两家合起来的真值、文件绑定和复核语义判断：只在文件之间搬动的行不算改动，任何答案、绑定或复核语义的变化都须单独提交并写明 `Oracle-Basis:`。缺原件、重复行、公式、未知取值都在执行前报错。
+这些 CSV 是带 BOM 的 UTF-8，可用 Excel 打开，改动在 PR 中逐行可审。CI 的 `check_oracle_changes` 守护理想、蔚来的全部六个文件，按两家合起来的标注、文件绑定和复核语义判断：只在文件之间搬动的行不算改动，任何答案、绑定或复核语义的变化都须单独提交并写明 `Oracle-Basis:`。缺原件、重复行、公式、未知取值都在执行前报错。
 
 [`test_cases.py`](corpus/test_cases.py) 是唯一的表驱动 runner，每次执行完整组合。`--dataset` 选数据集，`--ftype` 按组合划分（含 PDF 的组合只属于 pdf），`-k` 选组合。[`regressions/`](corpus/regressions) 放针对具体原件或路径的回归，[`psw/`](corpus/psw) 在专用镜像中运行。
-
-### 官方 Suite 验证与发布
-
-线上新审核的发布入口见 [TKE 部署读回](../deploy/tke/README.md#更新镜像或应用清单)，只认部署镜像带来的仓库规则和程序。以下显式验证、指针和发布命令属于开发工作区，不改变新审核使用的发布件。旧轮次仍可按固定 revision 读取。
-
-`python -m scripts.official_suites` 使用已有 Suite validation 和 official head，不新增验证台账。普通 corpus 测试通过、known-gap 放行或官方来源标签都不算发布证明。默认读取当前配置；执行前必须确认是本次授权的环境，开发测试不能借此操作生产。
-
-```sh
-# 执行全部对应样本，但不写验证或发布默认版本。
-uv run --no-sync python -m scripts.official_suites validate --revision-id <official-revision-uuid>
-# 明确使用真实文本/视觉模型，不读写 replay。
-uv run --no-sync python -m scripts.official_suites validate --revision-id <official-revision-uuid> --model live
-# 显式写入验证；CAS revision 来自 read。此步骤仍不发布。
-uv run --no-sync python -m scripts.official_suites validate --revision-id <official-revision-uuid> --record --expected-validation-revision <revision>
-# 只读：包含当前官方 head、验证 write_revision、proof_digest 和完整结构化报告。
-uv run --no-sync python -m scripts.official_suites read --revision-id <official-revision-uuid>
-# 另行审阅并授权后，才显式发布这一个证明。
-uv run --no-sync python -m scripts.official_suites publish --revision-id <official-revision-uuid> --expected-head-revision <revision> --expected-validation-revision <revision> --expected-proof-digest <sha256>
-```
-
-操作人员用 `--revision-id` 选定确切版本。验证只消费仓库当前完整 corpus 中规则含义与该版本相同的全部目标，其他代际（如 v2 与 v3）的标记不沿用也不阻断；没有样本筛选或 proof JSON 导入选项。每个样本保留整个原件组合，只执行所选 Suite。运行正式 Core 的固定程序子进程，默认 `--model disabled` 不提供模型授权；`--model live` 显式允许文本 LLM 和模型 OCR 读取原件。两种模式都不录制或回放模型答案，不更改现有 timeout。它只适用于已审阅的平台程序；本地子进程不是敌对代码沙箱，不能据此声称具备生产隔离。
-
-Live 与生产相同，按用途读取平台模型：文本 `PPAP_MODEL_TEXT_*`，视觉 `PPAP_MODEL_VISION_*`，编码 `PPAP_MODEL_CODING_*`（未配置时用文本模型）；没有文本或视觉 key 时不调用模型。`PPAP_CORPUS_OFFLINE=1` 与 live 冲突，普通 corpus 的 `PPAP_CORPUS_MODEL` 不会悄悄改变官方 runner 的模式。密钥只留在 host，子进程只拿本次 loopback 临时 grant。
-
-CI 和开发环境的模型用量属于开发预算，不设限额。每个样本后输出已知用量，结束撤销授权并输出最终回执；用量未知会阻断验证，不自动重试。进程被外部终止可能没有最终回执，先核对既有输出和供应商账单，不能假定没有计费。回执只保留所选模型身份、endpoint 摘要和供应商确认的 token 数，不含密钥、原件、提示词或模型原始回答；返回模型名称和货币费用仍未知。证明绑定本次模型身份，`read` / `publish` 不需要模型密钥，也不调用模型。
-
-这里的 `--record` 仅表示写入正式 validation，和模型答案录制无关。可将它与 `--model live` 及 CAS revision 同时使用；不带它仍会执行、可能计费，但不保存发布证明。跳过 replay 不能跳过人工来源、样本独立性或实际结果取证。
-
-发布要求每条人工答案有已确认的判定人、ISO 日期和完整条款覆盖，并绑定确切原件、文件身份及已复核的 Suite／条款含义。人工确认的 PASS 可以不写人工判定依据，已有依据原样保留；NG、NA 仍须说明依据，UNABLE 仍是未解决结论。不能用自动生成的通用说明替代人工判断。至少四个不同原件样本，第四个及其倍数为独立验证样本，不能与训练样本共享任何原件。当前缺失的必填人工字段不会自动补齐。证据不足时返回 `not_started_evidence_incomplete`、具体原因和零个已执行样本，不启动检查、不把缺失当通过；返回码为 2。执行中断标记 `incomplete`，不自动重跑。人工 PASS 的说明可空不免除实际运行的取证要求：只有实际结果完全符合人工答案、断言数大于零且证据可定位时才可验证；UNABLE、ERR、缺失和 known-gap 都不能豁免。
-
-证明绑定官方 Suite revision／完整内容、程序、共享库、当前直接依赖的 revision／内容、全组合输入与该 Suite 所属客户的两份人工表（cases、oracle）的身份。写入前检查原件仍相同；发布重新核对当前 corpus，并在现有官方事务锁下同时检查 head、validation revision、proof digest 和依赖选择。先发布直接依赖（依赖关系见各 Suite `rules.json` 的 `related_suite_keys`）；保存候选或完成验证不会自动更新下游。
-
-操作使用不可变、已审阅的发布 checkout 和原件；运行期间不能编辑它们。库或文件改变须重新验证。工具在写入前输出本次 proof／CAS 身份，异常不自动重试。结果未知时先用原 revision 执行 `read`，核对原 proof digest、验证 revision，以及发布后的目标和 head revision。读不到相同记录或已被后续写入覆盖时仍属未知，不能据此断言原写入未发生。测试中的四个程序化工作簿只证明执行和发布协议，不是客户效果验收或生产发布证据。
 
 ### 结果判定
 

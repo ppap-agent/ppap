@@ -60,9 +60,6 @@ from product.files import (
 )
 from product.fixtures import (
     APP_ID,
-    PRESENCE_RULE_BODY,
-    RULE_A,
-    RULE_B,
     SUBJECTS,
     TENANT_A,
     TENANT_B,
@@ -85,10 +82,6 @@ from product.identity import (
 from product.rules import (
     FILE_PREPARATION_KINDS,
     customer_scope,
-    normalize_rule_body,
-    rule_parse_request,
-    rule_parse_view,
-    rule_title,
 )
 from product.settings import Settings
 from product.storage import S3Objects
@@ -118,6 +111,10 @@ def _preset_customers(body: dict) -> set[str]:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _file_job_view(job_id: str, payload: dict, status: str, result, expired: bool) -> dict:
+    return {"id": job_id, **payload, "status": "unknown" if status == "leased" and expired else status, "result": result}
 
 
 def _as_uuid(value: str) -> str | None:
@@ -512,55 +509,6 @@ class AuthStore:
                         ON CONFLICT (user_id, tenant_id) DO NOTHING
                         """,
                         (spec["user_id"], spec["tenant_id"]),
-                    )
-                schema_row = conn.execute("SELECT to_regclass('product.suite_revisions')").fetchone()
-                core_schema = schema_row is not None and schema_row[0] is not None
-                for rule_id, tenant_id, name in ((RULE_A, TENANT_A, "alice"), (RULE_B, TENANT_B, "carol")):
-                    if conn.execute("SELECT 1 FROM product.rule_versions WHERE id=%s", (rule_id,)).fetchone():
-                        continue
-                    body = dict(PRESENCE_RULE_BODY)
-                    if core_schema:
-                        from product.store.custom_suites import publish_custom_rule_suite
-                        from product.store.suite_releases import _lock, _member
-
-                        principal = self.principal_for_fixture(name)
-                        _member(conn, principal)
-                        _lock(conn, tenant_id)
-                        body = publish_custom_rule_suite(
-                            self,
-                            conn,
-                            principal,
-                            rule_id=rule_id,
-                            title="资料就绪",
-                            body={
-                                "kind": "engine",
-                                "type": "资料就绪",
-                                "customers": [],
-                                "models": [],
-                                "parts": [],
-                                "rules": [{"id": "presence", "category": "资料", "priority": "P0", "rule_to_check": "原件资料已经就绪", "type_of_rule": "text"}],
-                            },
-                            previous=None,
-                        )
-                        from product.store.suite_releases import SuiteReleaseStore
-
-                        # Development audits use this rule, so it carries an adopted program instead of the
-                        # never-audited starter. The program binds no clause: results stay "unsupported".
-                        releases = SuiteReleaseStore(self.settings, self.objects, role=self.role)
-                        program = releases.suites.create_revision(
-                            tenant_id=tenant_id,
-                            suite_key=body["suite_key"],
-                            files={"checker.py": b"def create_audit(audit_file, rule, group_context=None):\n    return []\n"},
-                            created_by=principal.user_id,
-                            base_revision_id=body["suite_revision_id"],
-                            related_suite_keys=(),
-                            conn=conn,
-                        )
-                        releases.publish(principal, body["suite_key"], program.id, 1, str(uuid.uuid5(uuid.NAMESPACE_URL, "isolated-dev-program:" + rule_id)), True, conn=conn)
-                    # A presence check that applies to every customer, so any task's rule group can use it.
-                    conn.execute(
-                        "INSERT INTO product.rule_versions (id,tenant_id,title,body,case_context) VALUES (%s,%s,%s,%s,%s)",
-                        (rule_id, tenant_id, "资料就绪", Jsonb(body), Jsonb({"customer_scope": "all"})),
                     )
 
     def principal_for_fixture(self, name: str) -> Principal:
@@ -1073,19 +1021,17 @@ class AuthStore:
                 continue
         return len(rows)
 
-    def accept_rule_parse(self, principal, request_id, source_file_id, source_file_version_id, document_type="") -> dict:
-        return self._accept_file_job(principal, request_id, source_file_id, source_file_version_id, "rule_parse", document_type)
-
     def accept_file_validation(self, principal, request_id, source_file_id, source_file_version_id, scope=None) -> dict:
-        return self._accept_file_job(principal, request_id, source_file_id, source_file_version_id, "file_validation", validation_scope=scope)
-
-    def _accept_file_job(self, principal, request_id, source_file_id, source_file_version_id, kind, document_type="", *, validation_scope=None) -> dict:
-        job_id, payload = rule_parse_request(request_id, source_file_id, source_file_version_id, document_type)
-        payload["initiating_user_id"] = principal.user_id
-        if validation_scope is not None:
-            if kind != "file_validation" or validation_scope != {"customer_preference": "UAES", "preset_key": "U13"}:
+        kind = "file_validation"
+        try:
+            job_id, file_id, version_id = (str(uuid.UUID(str(value))) for value in (request_id, source_file_id, source_file_version_id))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("invalid_rule_request") from None
+        payload = {"source_file_id": file_id, "source_file_version_id": version_id, "initiating_user_id": principal.user_id}
+        if scope is not None:
+            if scope != {"customer_preference": "UAES", "preset_key": "U13"}:
                 raise ValueError("invalid_validation_scope")
-            payload["scope"] = dict(validation_scope)
+            payload["scope"] = dict(scope)
         with self._conn() as conn:
             with conn.transaction():
                 prepared = self._prepared_items(conn, principal, [{"file_version_id": payload["source_file_version_id"], "role": "reference"}])
@@ -1109,11 +1055,8 @@ class AuthStore:
                 # An idempotent retry keeps the original accepted provider,
                 # even if personal settings changed while the job was queued.
                 if {key: value for key, value in row[2].items() if key != "model_identity"} != {key: value for key, value in payload.items() if key != "model_identity"}:
-                    raise ValueError("idempotency_conflict" if kind == "file_validation" else "rule_parse_conflict")
-                return rule_parse_view(job_id, row[2], row[3], row[4], bool(row[5]))
-
-    def get_rule_parse(self, principal, job_id: str) -> dict:
-        return self._get_file_job(principal, job_id, "rule_parse")
+                    raise ValueError("idempotency_conflict")
+                return _file_job_view(job_id, row[2], row[3], row[4], bool(row[5]))
 
     def get_file_validation(self, principal, job_id: str) -> dict:
         return self._get_file_job(principal, job_id, "file_validation")
@@ -1159,7 +1102,7 @@ class AuthStore:
             self._task_draft(conn, principal, task_id, modify=False)
         sources = {row[1]["source_file_version_id"] for row in rows}
         self._prepared_items(conn, principal, [{"file_version_id": version_id, "role": "reference"} for version_id in sources])
-        return {str(row[0]): rule_parse_view(str(row[0]), row[1], row[2], row[3], bool(row[4])) for row in rows}
+        return {str(row[0]): _file_job_view(str(row[0]), row[1], row[2], row[3], bool(row[4])) for row in rows}
 
     def _reaudit_source(self, conn, principal: Principal, predecessor_id: str) -> dict:
         resource = self._resource(conn, predecessor_id)
@@ -2082,7 +2025,7 @@ class AuthStore:
                         require_confirmation_basis=require_confirmation_basis,
                     )
             except ValueError as error:
-                if str(error) not in {"task_confirmation_changed", "suite_validation_required"}:
+                if str(error) != "task_confirmation_changed":
                     raise
                 rejection = str(error)
                 payload = {
@@ -2092,11 +2035,7 @@ class AuthStore:
                     "expected_revision": expected_revision,
                     "expected_confirmation_basis_digest": expected_confirmation_basis_digest,
                 }
-                reason = (
-                    "当前检查版本需要重新验证，本次未受理。请在检查版本工作区重新验证并发布，或明确确认采用未验证版本，再刷新审核依据。"
-                    if rejection == "suite_validation_required"
-                    else "审核依据已更新，本次未受理。请刷新并核对后重新确认。"
-                )
+                reason = "审核依据已更新，本次未受理。请刷新并核对后重新确认。"
                 result = {"state": "rejected", "reason": reason, "error": rejection}
                 if prior:
                     raise ValueError("idempotency_conflict") from None
@@ -2132,7 +2071,7 @@ class AuthStore:
                     )
                 return self._recognition_public(conn, principal, parsed_task)
         # Raise only after committing the definite rejection. Lost responses can
-        # recover this exact request without accepting a newly published Suite.
+        # recover this exact request without accepting a newer basis.
         raise ValueError(rejection)
 
     @staticmethod
@@ -2512,7 +2451,6 @@ class AuthStore:
                 task["estimated_points"] = None
             else:
                 match["rule"] = {**match["rule"], "body": prepared[0]["rule_body"]}
-                file["suite_admission"] = prepared[0]["suite_admission"]
         ready = task["state"] == "pending_confirm" and all(row["validation"]["state"] == "valid" and row["match"]["state"] in {"matched", "reference", "unmatched"} for row in selected)
         if ready:
             # Keep the original selection identity. This separate view
@@ -2546,7 +2484,7 @@ class AuthStore:
                     "runtime_revision": runtime_revision(self.settings.deep_execution_policy(model_identity).engine_revision(), library),
                     "model_identity": model_identity,
                     "confirmation_scope": task["confirmation_scope"],
-                    "files": [{key: row.get(key) for key in ("file", "selection", "removal_reason", "validation", "validation_scope", "match", "reference_only", "suite_admission")} for row in files],
+                    "files": [{key: row.get(key) for key in ("file", "selection", "removal_reason", "validation", "validation_scope", "match", "reference_only")} for row in files],
                     "targets": [target.to_dict() for target in targets],
                 }
             )
@@ -2783,55 +2721,6 @@ class AuthStore:
             "case_context": row[8] or {},
             "customer_scope": customer_scope(row[2], row[8]),
         }
-
-    def publish_rule(self, principal: Principal, title, body, source_file_version_id, predecessor_id=None, request_id=None, case_context=None) -> dict:
-        from product.store.custom_suites import publish_custom_rule_suite
-        from product.store.suite_releases import _lock, _member
-
-        title, body = rule_title(title), normalize_rule_body(body)
-        rule_id = _as_uuid(request_id) if request_id else str(uuid.uuid4())
-        if not rule_id:
-            raise ValueError("invalid_rule_request")
-        context = case_context or {}
-        if not isinstance(context, dict) or len(json.dumps(context, ensure_ascii=False).encode()) > 262144:
-            raise ValueError("invalid_case_context")
-        if "customer_scope" in context and (context["customer_scope"] != "all" or body["customers"]):
-            raise ValueError("invalid_rule_scope")
-        with self._conn() as conn, conn.transaction():
-            _member(conn, principal)
-            _lock(conn, principal.tenant_id)
-            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("rule-publication:" + rule_id,))
-            self._prepared_items(conn, principal, [{"file_version_id": source_file_version_id, "role": "reference"}])
-            predecessor = _as_uuid(predecessor_id) if predecessor_id else None
-            previous = self._rule_for_tenant(conn, predecessor, principal.tenant_id) if predecessor else None
-            if predecessor_id and previous is None:
-                raise KeyError("missing")
-            if previous and (previous[2] or {}).get("rule_profile") == "v4":
-                raise ValueError("product_preset_required")
-            existing = conn.execute("SELECT tenant_id, title, body, source_file_version_id, predecessor_id, case_context FROM product.rule_versions WHERE id = %s", (rule_id,)).fetchone()
-            if existing:
-                if str(existing[0]) != principal.tenant_id:
-                    raise KeyError("missing")
-                if (
-                    existing[1] != title
-                    or normalize_rule_body(existing[2]) != body
-                    or str(existing[3]) != str(source_file_version_id)
-                    or (str(existing[4]) if existing[4] else None) != predecessor
-                    or existing[5] != context
-                ):
-                    raise ValueError("idempotency_conflict")
-                # Return the original publication, never re-adopt an old head.
-            else:
-                if predecessor and conn.execute("SELECT 1 FROM product.rule_versions WHERE tenant_id=%s AND predecessor_id=%s", (principal.tenant_id, predecessor)).fetchone():
-                    raise ValueError("suite_head_conflict")
-                body = publish_custom_rule_suite(self, conn, principal, rule_id=rule_id, title=title, body=body, previous=previous[2] if previous else None)
-                conn.execute(
-                    """INSERT INTO product.rule_versions
-                        (id, tenant_id, title, body, source_file_version_id, predecessor_id, created_by, case_context)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
-                    (rule_id, principal.tenant_id, title, Jsonb(body), source_file_version_id, predecessor, principal.user_id, Jsonb(context)),
-                )
-        return cast(dict, self.get_rule(principal.tenant_id, rule_id))
 
     def _require_preparation_owner(self, conn, principal: Principal, draft_id: str) -> None:
         if not conn.execute(

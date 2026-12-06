@@ -93,7 +93,6 @@ from api.rule_routes import register_rule_routes
 from api.sharing_routes import register_sharing_routes
 from api.signing import SigningRefused, is_signing, signing
 from api.signing import refused as signing_refused
-from api.suite_routes import register_suite_routes
 from api.support_routes import register_support_routes
 from api.task_events import register_task_event_routes
 from api.template_routes import register_template_routes
@@ -1020,7 +1019,6 @@ def create_app(
 
     register_rulebook_routes(app, store, principal_of, settings)
     register_rule_routes(app, store, principal_of)
-    register_suite_routes(app, store, principal_of)
     register_support_routes(app, principal_of, settings)
     register_template_routes(app, store, session_of, http, settings)
     register_meego_routes(app, store, meego_store, session_of, http, settings)

@@ -1,4 +1,4 @@
-"""New admission reads exact repository bytes, even with conflicting old heads."""
+"""New admission reads exact repository bytes, even with older official revisions installed."""
 
 import json
 from dataclasses import replace
@@ -7,18 +7,15 @@ from uuid import uuid4
 import pytest
 from audit.checker_core import checker_digest, rule_digest
 from audit.presets import preset_rule_body
-from product.seed_standard_suites import install_official_sources, publish_repository_defaults, readback_repository_release, seed_standard_suites
+from product.seed_standard_suites import install_official_sources, readback_repository_release, seed_standard_suites
 from product.settings import Settings
-from product.store.suite_releases import SuiteReleaseStore, current_selection
-from product.store.suites import SuiteStore, freeze_selected_targets, repository_leaves
+from product.store.suites import OFFICIAL_LOOKUP, SuiteStore, freeze_selected_targets, repository_leaves
 from psycopg.types.json import Jsonb
 
 
-def test_new_audit_uses_repository_rule_program_and_dependencies_not_old_heads(auth_store_factory):
+def test_new_audit_uses_repository_rule_program_and_dependencies_not_older_revisions(auth_store_factory):
     store = auth_store_factory(Settings(feishu_app_id="repository-release-tests", usage_charge_enabled=False))
-    principal = store.upsert_feishu_identity("release-tenant", "owner")
     suites = SuiteStore(store.settings, store.objects, role="migrator")
-    releases = SuiteReleaseStore(store.settings, store.objects, role="migrator")
     leaf = repository_leaves()["UAES:U08"]
     dependency = repository_leaves()[leaf.related_suite_keys[0]]
     old_rules = json.loads(leaf.files["rules.json"])
@@ -27,9 +24,6 @@ def test_new_audit_uses_repository_rule_program_and_dependencies_not_old_heads(a
     old_dependency = replace(dependency, files={**dependency.files, "checker.py": dependency.files["checker.py"] + b"\n# before release\n"})
     before = [old_leaf if key == leaf.suite_key else old_dependency if key == dependency.suite_key else source for key, source in repository_leaves().items()]
     previous = {row["suite_key"]: row for row in install_official_sources(suites, before)}
-    publish_repository_defaults(releases, list(previous.values()))
-    tenant = SuiteReleaseStore(store.settings, store.objects, role="api")
-    tenant.publish(principal, leaf.suite_key, previous[leaf.suite_key]["revision_id"], 0, str(uuid4()), force_unverified=True)
     api = SuiteStore(store.settings, store.objects, role="api")
     prepared = [{"role": "target", "file_version_id": str(uuid4()), "rule_body": preset_rule_body("UAES", "U08")}]
 
@@ -39,10 +33,8 @@ def test_new_audit_uses_repository_rule_program_and_dependencies_not_old_heads(a
     installed = {row["suite_key"]: row for row in seed_standard_suites(suites)}
     receipt = {row["suite_key"]: row for row in readback_repository_release(api)}
     with api._conn() as conn:
-        old_selection = current_selection(conn, principal.tenant_id, leaf.suite_key)
-        assert old_selection["revision_id"] == previous[leaf.suite_key]["revision_id"]
         (target,) = freeze_selected_targets(api, conn, prepared)
-        old = api.resolve_suite(old_selection["revision_id"], principal.tenant_id, conn=conn)
+        old = api.resolve_suite(previous[leaf.suite_key]["revision_id"], OFFICIAL_LOOKUP, conn=conn)
 
     assert old.files == old_leaf.files
     assert target.rules["rules"][0]["rule_to_check"] != old_rules["rules"][0]["rule_to_check"]

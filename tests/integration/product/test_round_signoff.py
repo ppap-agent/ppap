@@ -4,12 +4,9 @@ proposes. What was signed is frozen on the round, who did what is their recorded
 import json
 from uuid import uuid4
 
-import pytest
 from product.identity import SESSION_COOKIE
 
 from .test_mcp import Drive, audited_folder, call, complete, folder_client, intent_of
-
-pytestmark = pytest.mark.usefixtures("generated_rules")
 
 
 def test_the_person_who_ran_the_round_signs_withdraws_with_a_reason_and_signs_again(mcp_app, core_system):

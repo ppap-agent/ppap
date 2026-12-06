@@ -183,41 +183,8 @@ class RuleDetail(TypedDict):
     case_context: NotRequired[CaseContext]
 
 
-class RuleCandidate(TypedDict):
-    title: str
-    body: EngineRuleBody
-    source_file_version_id: str
-
-
-class RuleSourceUnit(TypedDict):
-    id: str
-    location: str
-    excerpt: str
-
-
-class RuleSources(TypedDict):
-    file_version_id: str
-    units: list[RuleSourceUnit]
-
-
 class RulesList(TypedDict):
     rules: list[Rule]
-
-
-class RuleParseRequest(TypedDict):
-    request_id: str
-    source_file_id: str
-    source_file_version_id: str
-    document_type: NotRequired[str]
-
-
-class RulePublishRequest(TypedDict):
-    title: str
-    body: EngineRuleBody
-    source_file_version_id: str
-    predecessor_id: NotRequired[str | None]
-    request_id: NotRequired[str]
-    case_context: NotRequired[CaseContext]
 
 
 class JobError(TypedDict):
@@ -237,15 +204,6 @@ class FileValidationScope(TypedDict):
 
 class FileValidationRequest(FileAnalysisRequest):
     scope: NotRequired[FileValidationScope | None]
-
-
-class RuleParseJob(TypedDict):
-    id: str
-    status: str
-    result: NotRequired[RuleCandidate | JobError | None]
-    source_file_id: NotRequired[str]
-    source_file_version_id: NotRequired[str]
-    document_type: NotRequired[str]
 
 
 class AuditCheckerVerification(TypedDict):
@@ -1134,17 +1092,7 @@ class AuditRecognitionFile(TypedDict):
     rule_options: NotRequired[list[MatchingCandidate]]
 
 
-class AuditSuiteAdmission(TypedDict):
-    state: Literal["ready", "validation_required"]
-    suite_key: str
-    suite_revision_id: str
-    verification_status: Literal["verified", "unverified", "stale"]
-    force_unverified: bool
-    samples_not_rerun: bool
-
-
 class AuditTaskFile(AuditRecognitionFile):
-    suite_admission: NotRequired[AuditSuiteAdmission]
     # While the round runs: this file's place in it.
     run_state: NotRequired[Literal["pending", "prepared", "processing", "done"]]
     deep_review: NotRequired[AuditDeepReview | None]

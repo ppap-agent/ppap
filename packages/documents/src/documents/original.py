@@ -174,7 +174,7 @@ def snapshot(path: str | Path, *, limits: ReadLimits | None = None) -> dict[str,
             within(paragraph_count, limits.paragraphs, "paragraphs")
         result["paragraphs"] = [{"location": f"paragraph:{i + 1}", "text": active_text(p._p)} for i, p in enumerate(document.paragraphs)]
         cell_locations: dict[Any, dict[str, str]] = {}
-        # Physical XML order also numbers tables in rule_sources. A nested
+        # Tables are numbered in physical XML order. A nested
         # table is a distinct source, not text repeated in its enclosing cell.
         for i, table_element in enumerate(document.element.body.iter(qn("w:tbl")), 1):
             within(i, limits.tables, "tables")

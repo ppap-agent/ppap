@@ -11,12 +11,11 @@ import pytest
 
 class AuditDatabaseCase(unittest.TestCase):
     @pytest.fixture(autouse=True)
-    def _schema_support(self, schema_tools, schema_database, memory_objects_type, sample_rule_body_factory, audit_round, monkeypatch):
+    def _schema_support(self, schema_tools, schema_database, memory_objects_type, audit_round, monkeypatch):
         self.schema = schema_tools
         self.database = schema_database.pg_database
         self.settings = schema_database
         self.memory_objects_type = memory_objects_type
-        self.rule_body = sample_rule_body_factory
         self.audit_round = audit_round
         self.monkeypatch = monkeypatch
 
@@ -95,10 +94,6 @@ class AuditDatabaseCase(unittest.TestCase):
         version = self.store.create_staging(self.alice, name, "application/octet-stream", len(content))
         self.store.put_blob(version, content)
         return self.store.finalize_version(version)
-
-    def customer_rule_body(self):
-        """The sample rule, in the rule group the audits here choose."""
-        return {**self.rule_body(), "customers": ["理想"]}
 
     def finish_audit(self):
         """The queued audit ends, so its round can be re-audited."""
@@ -431,7 +426,6 @@ def check(context):
         self.assertIsNone(by_id[reference.id]["rule"])
         self.assertNotIn("rule", accepted)
 
-        self.store.publish_rule(self.alice, "租户上传的新版规则", self.customer_rule_body(), reference.id)
         self.finish_audit()
         next_round = self.audit_round(self.store, self.alice, items, predecessor_id=accepted["id"])
         self.assertNotEqual(next_round["id"], accepted["id"])
@@ -1231,8 +1225,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         self.assertEqual(self.display_client.post(path + "/display-info", json={**second_command, "request_id": str(uuid.uuid4())}).json()["info"]["revision"], 1)
         self.assertEqual(self.display_client.get(f"/audit-tasks/{first['id']}").json()["files"][0]["display_info"], receipt["info"])
 
-    def prepared_query_task(self, *, verified=True, documents=(("控制计划.xlsx", "P-1"),)):
-        del verified
+    def prepared_query_task(self, *, documents=(("控制计划.xlsx", "P-1"),)):
         import json
         from io import BytesIO
 
@@ -1350,7 +1343,6 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
 
     def test_all_pass_checker_disclosure_is_frozen_in_task_history_pdf_and_share(self):
         from product.store.report_sharing import ReportShareStore
-        from product.store.suite_releases import SuiteReleaseStore
         from worker import process_claimed
 
         version, task, worker, _job, _result = self.prepared_query_task()
@@ -1376,18 +1368,17 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         with self.store._conn() as conn:
             saved = shares.accept(conn, self.alice, command, [])
         self.assertEqual(saved["payload"]["sources"][0]["checker_verification"], verification)
-        # Publish a new immutable source; all prior-round and shared claims stay fixed.
-        releases = SuiteReleaseStore(self.settings, self.store.objects, role="api")
-        suite = releases.suites.resolve_suite(verification["suite_revision_id"], self.alice.tenant_id)
-        candidate = releases.suites.create_revision(
-            tenant_id=self.alice.tenant_id,
+        # A later official release installs a new immutable revision; all prior-round and shared claims stay fixed.
+        from product.store.suites import OFFICIAL_LOOKUP, SuiteStore
+
+        platform = SuiteStore(self.settings, self.store.objects, role="migrator")
+        suite = platform.resolve_suite(verification["suite_revision_id"], OFFICIAL_LOOKUP)
+        platform.create_revision(
             suite_key=suite.revision.suite_key,
-            files={"checker.py": suite.files["checker.py"] + b"\n# later version\n"},
-            created_by=self.alice.user_id,
-            base_revision_id=suite.revision.id,
+            files={**suite.files, "checker.py": suite.files["checker.py"] + b"\n# later version\n"},
+            source_path="later/" + suite.revision.suite_key.replace(":", "-"),
             related_suite_keys=suite.revision.related_suite_keys,
         )
-        releases.publish(self.alice, suite.revision.suite_key, candidate.id, 0, str(uuid.uuid4()), force_unverified=True)
         self.assertEqual(self.display_client.get(path).json()["files"][0]["audit"]["checker_verification"], verification)
         historical = self.display_client.get(f"/rounds/{task['round_id']}?read_view=true").json()
         self.assertEqual(historical["read_view"]["files"][0]["audit"]["checker_verification"], verification)
@@ -1411,7 +1402,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
     def test_missing_verification_mark_preserves_machine_pass_and_generates_pdf(self):
         from worker import process_claimed
 
-        _version, task, worker, _job, _result = self.prepared_query_task(verified=False)
+        _version, task, worker, _job, _result = self.prepared_query_task()
         path = f"/audit-tasks/{task['id']}"
         observed = self.display_client.get(path).json()
         audit = observed["files"][0]["audit"]

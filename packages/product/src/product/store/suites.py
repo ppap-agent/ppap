@@ -7,14 +7,17 @@ import uuid
 from contextlib import nullcontext
 from functools import lru_cache
 
-from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, ValidationRecord, checker_digest, rule_digest, runtime_revision
+from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest, runtime_revision
 from audit.standard_suites import StandardSuite, predefined_directory_suites
 from psycopg.types.json import Jsonb
 
 from product.db import connect
 from product.files import ObjectExists, ObjectMissing
 from product.storage import S3Objects
-from product.suites import MAX_OBJECT_BYTES, UNIMPLEMENTED_CHECKER_SOURCE, ResolvedSuite, SuiteRevision, content_digest, is_unimplemented_suite, resolve_suite, resolved_digest, validate_content
+from product.suites import MAX_OBJECT_BYTES, ResolvedSuite, SuiteRevision, content_digest, resolve_suite, resolved_digest, validate_content
+
+# Official revisions have no tenant; any tenant id that cannot exist reads only them.
+OFFICIAL_LOOKUP = "00000000-0000-0000-0000-000000000000"
 
 
 class SuiteStore:
@@ -55,89 +58,39 @@ class SuiteStore:
     def create_revision(
         self,
         *,
-        tenant_id: str | None,
         suite_key: str,
         files: dict[str, bytes],
-        created_by: str | None,
-        base_revision_id: str | None = None,
+        source_path: str,
         related_suite_keys: tuple[str, ...] = (),
-        deleted_paths: tuple[str, ...] = (),
-        source_path: str | None = None,
         conn=None,
     ) -> SuiteRevision:
-        """Caller authenticates the tenant. Only the platform migrator may seed official assets.
-
-        `files` contains changed paths only; inherited bytes are never stored again.
-        The optional connection keeps candidate creation inside its owner's transaction.
-        """
-        if tenant_id is None and self.role != "migrator":
+        """Store one repository leaf as an immutable official revision. Only the platform migrator writes."""
+        if self.role != "migrator":
             raise PermissionError("official_suite_write_forbidden")
-        if source_path is not None and (
-            tenant_id is not None or not isinstance(source_path, str) or not source_path or source_path.strip() != source_path or "\x00" in source_path or len(source_path) > 512
-        ):
+        if not isinstance(source_path, str) or not source_path or source_path.strip() != source_path or "\x00" in source_path or len(source_path) > 512:
             raise ValueError("invalid_suite_source_path")
-        if tenant_id is not None and not created_by:
-            raise ValueError("suite_creator_required")
-        if set(deleted_paths) - {"resources.py"} or set(deleted_paths).intersection(files) or deleted_paths and base_revision_id is None:
-            raise ValueError("invalid_suite_deleted_paths")
         with nullcontext(conn) if conn is not None else self._conn() as db, db.transaction():
-            if tenant_id is None:
-                db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("suite-publication:official",))
-            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("suite-revision:" + (tenant_id or "official") + ":" + suite_key,))
-            number = db.execute(
-                "SELECT coalesce(max(revision_number), 0)+1 FROM product.suite_revisions WHERE tenant_id IS NOT DISTINCT FROM %s::uuid AND suite_key=%s", (tenant_id, suite_key)
-            ).fetchone()[0]
-            lookup_tenant = tenant_id or "00000000-0000-0000-0000-000000000000"
-            base = self.resolve_suite(base_revision_id, lookup_tenant, conn=db) if base_revision_id else None
-            if base is not None and (base.revision.suite_key != suite_key or tenant_id is None and base.revision.tenant_id is not None):
-                raise ValueError("invalid_suite_base")
-            all_files, all_digests = (dict(base.files), dict(base.object_digests)) if base else ({}, {})
-            overrides: dict[str, str | None] = {path: content_digest(body) for path, body in files.items() if path not in all_digests or content_digest(body) != all_digests[path]}
-            all_files.update(files)
-            all_digests.update({path: digest for path, digest in overrides.items() if digest is not None})
-            for path in deleted_paths:
-                if path not in all_files:
-                    raise ValueError("suite_deleted_object_missing")
-                overrides[path] = None
-                del all_files[path]
-                del all_digests[path]
-            validate_content(all_files, official=tenant_id is None)
-            revision = SuiteRevision(
-                str(uuid.uuid4()), tenant_id, suite_key, tuple(related_suite_keys), base_revision_id, overrides, resolved_digest(suite_key, tuple(related_suite_keys), all_digests), created_by, number
-            )
-            for path, digest in overrides.items():
-                if digest is None:
-                    continue
-                owner = tenant_id or "official"
-                key = f"suites/{owner}/objects/{digest}"
+            db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("suite-revision:official:" + suite_key,))
+            number = db.execute("SELECT coalesce(max(revision_number), 0)+1 FROM product.suite_revisions WHERE tenant_id IS NULL AND suite_key=%s", (suite_key,)).fetchone()[0]
+            validate_content(files, official=True)
+            digests = {path: content_digest(body) for path, body in files.items()}
+            revision = SuiteRevision(str(uuid.uuid4()), None, suite_key, tuple(related_suite_keys), None, digests, resolved_digest(suite_key, tuple(related_suite_keys), digests), None, number)
+            for path, digest in digests.items():
+                key = f"suites/official/objects/{digest}"
                 try:
                     self.objects.put_exclusive(key, files[path], "application/octet-stream")
                 except ObjectExists:
                     if self.objects.get(key) != files[path]:
                         raise ValueError("suite_object_digest_mismatch") from None
-                db.execute("INSERT INTO product.suite_objects (owner_scope, digest, object_key) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING", (owner, digest, key))
+                db.execute("INSERT INTO product.suite_objects (owner_scope, digest, object_key) VALUES ('official', %s, %s) ON CONFLICT DO NOTHING", (digest, key))
             db.execute(
                 """INSERT INTO product.suite_revisions
                    (id,tenant_id,suite_key,related_suite_keys,base_revision_id,overrides,resolved_digest,created_by,revision_number,source_path)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (
-                    revision.id,
-                    tenant_id,
-                    suite_key,
-                    list(revision.related_suite_keys),
-                    base_revision_id,
-                    Jsonb(dict(overrides)),
-                    revision.resolved_digest,
-                    created_by,
-                    revision.revision_number,
-                    source_path,
-                ),
+                   VALUES (%s,NULL,%s,%s,NULL,%s,%s,NULL,%s,%s)""",
+                (revision.id, suite_key, list(revision.related_suite_keys), Jsonb(digests), revision.resolved_digest, number, source_path),
             )
-            # The same bounded resolver used by execution rejects chains that grew too deep.
-            self.resolve_suite(revision.id, lookup_tenant, conn=db)
-            from product.store.suite_facts import derive_facts, insert_facts
-
-            insert_facts(db, revision.id, tenant_id, derive_facts(all_files, source_path))
+            # The same bounded resolver used by execution reads the stored artifact back.
+            self.resolve_suite(revision.id, OFFICIAL_LOOKUP, conn=db)
             return revision
 
     def save_snapshot(self, conn, *, snapshot: ExecutionSnapshot) -> None:
@@ -164,20 +117,11 @@ class SuiteStore:
         return snapshot
 
 
-def freeze_execution(
-    *,
-    suite: ResolvedSuite,
-    file_version_id: str,
-    binding: RuleBinding,
-    validation: ValidationRecord | None,
-    related_suite_digests: dict[str, str],
-    library_revision: str,
-    allow_unverified: bool = False,
-) -> FrozenTarget:
-    """Freeze one target after object authorization; aggregate targets into ExecutionSnapshot."""
-    if is_unimplemented_suite(suite):
-        # An uploaded rule is offered for audit only after its program is generated on the rule page.
-        raise ValueError("checker_not_generated")
+def freeze_execution(*, suite: ResolvedSuite, file_version_id: str, binding: RuleBinding, related_suite_digests: dict[str, str]) -> FrozenTarget:
+    """Freeze one target after object authorization; aggregate targets into ExecutionSnapshot.
+
+    The release is checked in the repository's CI, so no per-round corpus receipt is frozen.
+    """
     revision = suite.revision
     rules = json.loads(suite.files["rules.json"])
     appendix = tuple(json.loads(suite.files.get("appendix.json", b"[]")))
@@ -186,27 +130,7 @@ def freeze_execution(
         raise ValueError("binding_suite_mismatch")
     if set(related_suite_digests) != set(revision.related_suite_keys):
         raise ValueError("related_suite_missing")
-    rules_digest = rule_digest(rules, appendix)
-    status = (
-        validation.status(suite_digest=revision.resolved_digest, rule_digest=rules_digest, checker_digest=code_digest, related_suite_digests=related_suite_digests, library_revision=library_revision)
-        if validation
-        else {"state": "unverified", "samples_not_rerun": False}
-    )
-    verified = status["state"] == "verified" and binding.validated_rule_digest == rules_digest
-    if not verified and not allow_unverified:
-        raise ValueError("suite_validation_required")
-    return FrozenTarget(
-        file_version_id,
-        revision.id,
-        revision.suite_key,
-        revision.resolved_digest,
-        rules,
-        binding,
-        appendix,
-        "verified" if verified else "unverified",
-        related_suite_digests,
-        bool(status["samples_not_rerun"]),
-    )
+    return FrozenTarget(file_version_id, revision.id, revision.suite_key, revision.resolved_digest, rules, binding, appendix, "unverified", related_suite_digests, False)
 
 
 def freeze_authorized_inputs(conn, principal, prepared: list[dict]) -> tuple[FrozenInput, ...]:
@@ -236,28 +160,6 @@ def freeze_authorized_inputs(conn, principal, prepared: list[dict]) -> tuple[Fro
     return tuple(inputs)
 
 
-def programless_suite_keys(conn, tenant_id: str, suite_keys) -> set[str]:
-    """Adopted heads whose program is still the inert starter. Their rules cannot be chosen for audit."""
-    keys = sorted(set(suite_keys))
-    if not keys:
-        return set()
-    rows = conn.execute(
-        """WITH RECURSIVE chain AS (
-               SELECT h.suite_key, r.base_revision_id, r.overrides, 0 AS depth
-               FROM product.tenant_suite_heads h JOIN product.suite_revisions r ON r.id = h.current_revision_id
-               WHERE h.tenant_id = %s AND h.suite_key = ANY(%s)
-               UNION ALL
-               SELECT c.suite_key, r.base_revision_id, r.overrides, c.depth + 1
-               FROM chain c JOIN product.suite_revisions r ON r.id = c.base_revision_id
-           )
-           SELECT DISTINCT ON (suite_key) suite_key, overrides->>'checker.py' FROM chain
-           WHERE overrides ? 'checker.py' ORDER BY suite_key, depth""",
-        (tenant_id, keys),
-    ).fetchall()
-    programs = {row[0]: row[1] for row in rows}
-    return {key for key in keys if programs.get(key) in {None, content_digest(UNIMPLEMENTED_CHECKER_SOURCE)}}
-
-
 @lru_cache(maxsize=1)
 def repository_leaves() -> dict[str, StandardSuite]:
     """The rule/program pairs baked into this API and seed job's release image."""
@@ -285,15 +187,12 @@ def resolve_repository_leaf(conn, suites: SuiteStore, leaf: StandardSuite) -> Re
     ).fetchone()
     if row is None:
         raise ValueError("repository_checker_not_installed")
-    return suites.resolve_suite(str(row[0]), "00000000-0000-0000-0000-000000000000", conn=conn)
+    return suites.resolve_suite(str(row[0]), OFFICIAL_LOOKUP, conn=conn)
 
 
 def freeze_selected_targets(store, conn, prepared: list[dict]) -> tuple[FrozenTarget, ...]:
     """Use one release for preparation, admission and all related checkers."""
-    from audit.standard_suites import library_revision
-
     suites = SuiteStore(store.settings, store.objects, store.role)
-    library = library_revision()
     leaves = repository_leaves()
     resolved: dict[str, ResolvedSuite] = {}
 
@@ -316,25 +215,11 @@ def freeze_selected_targets(store, conn, prepared: list[dict]) -> tuple[FrozenTa
             suite=suite,
             file_version_id=item["file_version_id"],
             binding=binding,
-            validation=None,
             related_suite_digests=related,
-            library_revision=library,
-            # Release admission does not fabricate a corpus validation receipt.
-            allow_unverified=True,
         )
         targets.append(target)
-        item["suite_admission"] = {
-            "state": "ready",
-            "suite_key": key,
-            "suite_revision_id": suite.revision.id,
-            "verification_status": target.verification,
-            "force_unverified": False,
-            "samples_not_rerun": False,
-        }
         item["rule_body"] = {**rules, "suite_key": key, "appendix": appendix}
         item["rule_execution"] = {
-            "rule_version_mismatch": False,
-            "latest_rule_suite_revision_id": None,
             "mode": "checker_core",
             "suite_revision_id": suite.revision.id,
             "suite_revision_number": suite.revision.revision_number,
