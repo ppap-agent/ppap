@@ -62,7 +62,7 @@
 ```
 
 ```bash
-python -m auditor.run /work/batch --thinking medium --hard-thinking high --concurrency 12
+python -m auditor.run /work/batch --thinking high --hard-thinking high --concurrency 12
 ```
 
 结果写在批次目录的 `results.json`。批次目录里还有：`cache/`（全批共用的渲染、转换和转写）、`dossier.jsonl`（案卷）、`read/NN/`（阅卷）、`audits/NN/<条款>/`（每条条款的工作目录：`logs/` 是各步骤 Pi 的事件，`.audit/` 是看过的范围、记下和被退回的结论）。

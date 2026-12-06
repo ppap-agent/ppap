@@ -702,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m auditor.run", description="审核一个或几个批次")
     parser.add_argument("batch", type=Path, nargs="+", help="含 batch.json 和 files/ 的目录；给几个就共用同一组审核代理")
     parser.add_argument("--model", default="local/grok-4.7")
-    parser.add_argument("--thinking", default="medium", help="阅卷、审核、质证的推理强度")
+    parser.add_argument("--thinking", default="high", help="阅卷、审核、质证的推理强度")
     parser.add_argument("--hard-thinking", default="high", help="专审、裁决的推理强度")
     # Quality before time: by default nobody is stopped; a limit is for when time matters more.
     parser.add_argument("--seconds", type=int, default=0, help="审一条条款的时限，0 为不限；专审、裁决同此，质证为三分之二（至少 180）")

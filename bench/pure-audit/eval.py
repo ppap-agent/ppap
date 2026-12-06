@@ -533,7 +533,7 @@ def _what(meta: dict[str, Any], every: int | None) -> str:
         said
         for said, on in (
             ("审核开头附原件内容", meta.get("file_layer") == "reading"),
-            (f"推理 {meta.get('thinking')}", meta.get("thinking", "medium") != "medium"),
+            (f"推理 {meta.get('thinking')}", meta.get("thinking", "high") != "high"),
             (f"模型 {meta.get('model', '').rsplit('/', 1)[-1]}", meta.get("model", "local/grok-4.7") != "local/grok-4.7"),
             ("不阅卷", not meta.get("read", True)),
             ("质证", meta.get("challenge")),
@@ -841,7 +841,7 @@ def main() -> None:
     sub.add_argument("--reading-from", help="沿用另一次运行对相同批次的阅卷（文件、派生物、案卷），不重读")
     sub.add_argument("--name")
     sub.add_argument("--model", default="local/grok-4.7")
-    sub.add_argument("--thinking", default="medium")
+    sub.add_argument("--thinking", default="high")
     sub.add_argument("--hard-thinking", default="high")
     sub.add_argument("--seconds", type=int, default=0, help="审一条条款的时限，0 为不限（默认：质量优先于时间）")
     sub.add_argument("--read-seconds", type=int, default=0, help="阅卷一份文件的时限，0 为不限")

@@ -40,7 +40,7 @@ uv run --no-sync python bench/pure-audit/eval.py run --corpus nio --all --name n
 | `--rows 文件` | 只审文件里列出的行，每行一个 JSON 数组 `[批次, 原件路径, 条款]`；配 `--all` 时只跑有行的批次。用来重跑上一次有差异的行 |
 | `--reading-from 运行名` | 沿用另一次运行对相同批次的阅卷，不重读 |
 | `--resume` | 接着跑同名运行：已有结论的条款和读完的文件不再做 |
-| `--thinking` / `--hard-thinking` | 阅卷、审核、质证的推理强度 / 专审、裁决的推理强度（默认 medium / high） |
+| `--thinking` / `--hard-thinking` | 阅卷、审核、质证的推理强度 / 专审、裁决的推理强度（默认都是 high） |
 | `--seconds` | 审一条条款的时限（默认 0，不限）；专审和裁决同此，质证取三分之二 |
 | `--read-seconds` | 阅卷一份文件的时限（默认 0，不限） |
 | `--concurrency` | 同时工作的审核代理数，所有批次合计（默认 12）。10 分钟内有 6 次连接断开、超时或过载类的模型错误，就降到约三分之二（12→8→5→3→2→1），正在审的审完、之后少开；一轮里不再升回，降过的记在运行目录的 `concurrency.jsonl`，`status` 给当前并发和降了几次。`resume --concurrency` 可以换并发数接着跑 |

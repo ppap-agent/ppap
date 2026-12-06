@@ -105,7 +105,7 @@ try {
   });
   modelRuntime.registerProvider("ppap", {
     baseUrl: config.base_url, api: "openai-responses", apiKey: config.token,
-    models: [{ id: config.model, name: config.model, reasoning: true, input: ["text", "image"], contextWindow: 128000, maxTokens: 32768,
+    models: [{ id: config.model, name: config.model, reasoning: true, input: ["text", "image"], contextWindow: 500000, maxTokens: 32768,
       // Required SDK metadata. PPAP records provider tokens and does not publish these price estimates.
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
   });
