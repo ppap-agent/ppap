@@ -164,7 +164,14 @@ async function openPdf(data: ArrayBuffer): Promise<PdfDocument> {
   const [pdfjs, worker] = await Promise.all([import('pdfjs-dist/legacy/build/pdf.mjs'), import('pdfjs-dist/legacy/build/pdf.worker.mjs')]);
   (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker = worker;
   const assets = (folder: string) => `${webBase()}/pdfjs/${folder}/`;
-  return pdfjs.getDocument({ data, cMapUrl: assets('cmaps'), cMapPacked: true, standardFontDataUrl: assets('standard_fonts'), stopAtErrors: false }).promise as unknown as Promise<PdfDocument>;
+  const loading = pdfjs.getDocument({ data, cMapUrl: assets('cmaps'), cMapPacked: true, standardFontDataUrl: assets('standard_fonts'), stopAtErrors: false });
+  try {
+    const document = await loading.promise;
+    return { numPages: document.numPages, getPage: number => document.getPage(number), destroy: () => loading.destroy() };
+  } catch (error) {
+    await loading.destroy().catch(() => undefined);
+    throw error;
+  }
 }
 
 export function PdfView({ load, page: wanted = 1, name }: { load: () => Promise<Blob>; page?: number; name: string }) {
@@ -185,12 +192,12 @@ export function PdfView({ load, page: wanted = 1, name }: { load: () => Promise<
       .then(value => {
         opened = value;
         if (current) setPdf(value);
-        else void value.destroy();
+        else void value.destroy().catch(() => undefined);
       })
       .catch(() => current && setFailure('这份 PDF 无法在这里显示，请下载后核对。'));
     return () => {
       current = false;
-      void opened?.destroy();
+      if (opened) void opened.destroy().catch(() => undefined);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
