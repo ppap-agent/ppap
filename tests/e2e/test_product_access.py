@@ -397,6 +397,96 @@ def test_meego_web_can_reselect_same_name_replacement_on_the_existing_task(brows
     assert not commands
 
 
+def test_meego_reaudit_chooses_current_attachment_without_local_upload(browser_page):
+    page = browser_page
+    login_config(page)
+    page.route("**/api/me", lambda route: route.fulfill(json=PRINCIPAL))
+    page.route(
+        "**/api/audit-customers", lambda route: route.fulfill(json={"customers": [{"customer_id": "uaes", "key": "UAES", "name": "UAES", "coverage": None}], "unregistered": [], "type_names": {}})
+    )
+    source = f"/api/integrations/meego/rounds/{ROUND}/web-materials"
+    imports, starts = [], []
+    original = {
+        "id": "previous-version",
+        "file_id": "previous-file",
+        "original_filename": "控制计划.xlsx",
+        "byte_size": 32,
+        "content_type": "application/octet-stream",
+        "status": "ready",
+        "sha256": None,
+    }
+    replacement = {**original, "id": "replacement-version", "file_id": "replacement-file"}
+    page.route(
+        f"**/api/rounds/{ROUND}/reaudit-inputs",
+        lambda route: route.fulfill(
+            json={
+                "predecessor_id": ROUND,
+                "customer_preference": "UAES",
+                "source": {"kind": "meego_work_item"},
+                "files": [{"file": original, "selection": "selected", "removal_reason": None, "validation_id": "previous-validation", "validation": {"state": "valid", "reasons": []}, "match": None}],
+            }
+        ),
+    )
+
+    def inventory(route):
+        if route.request.method == "POST":
+            imports.append(route.request.post_data_json)
+            return route.fulfill(status=201, json=replacement)
+        return route.fulfill(
+            json={
+                "name": "供应商补件",
+                "work_item_url": "https://project.feishu.cn/supplier/story/detail/73",
+                "task_id": None,
+                "files": [{"uid": "replacement-uid", "name": original["original_filename"], "size": "12 KB"}],
+                "saved_versions": {original["id"]: "previous-uid"},
+            }
+        )
+
+    def prep(route):
+        body = route.request.post_data_json
+        identity = body.get("request_id") or route.request.url.split("/")[-1]
+        return route.fulfill(json={"id": identity, "status": "open", "task_id": None, "upload_preparation": body["upload_preparation"], "preparation_revision": body.get("expected_revision", -1) + 1})
+
+    def validate(route):
+        body = route.request.post_data_json
+        return route.fulfill(
+            json={
+                "id": body["request_id"],
+                "source_file_id": body["source_file_id"],
+                "source_file_version_id": body["source_file_version_id"],
+                "status": "succeeded",
+                "result": {"state": "valid", "reasons": []},
+            }
+        )
+
+    def tasks(route):
+        if route.request.method == "POST":
+            starts.append(route.request.post_data_json)
+        return route.fulfill(status=409, json={"error": "test_stop_before_recognition"})
+
+    page.route("**" + source, inventory)
+    page.route("**/api/drafts", prep)
+    page.route("**/api/drafts/*", prep)
+    page.route("**/api/audit-tasks", tasks)
+    page.route("**/api/files/replacement-file/versions/replacement-version/validation", lambda route: route.fulfill(json={"validation": None}))
+    page.route("**/api/file-validations", validate)
+    page.goto(f"{WEB}/tasks/new?fromRound={ROUND}")
+    materials = page.get_by_role("region", name="飞书工作项资料")
+    expect(materials.get_by_role("heading", name="供应商补件")).to_be_visible()
+    expect(page.get_by_role("button", name="选择本地文件", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="开始识别", exact=True)).to_be_disabled()
+    current = materials.get_by_role("checkbox", name=re.compile("控制计划"))
+    expect(current).not_to_be_checked()
+    current.check()
+    materials.get_by_role("button", name="使用所选 1 份资料").click()
+    expect(page.get_by_role("button", name="开始识别", exact=True)).to_be_enabled()
+    assert imports == [{"uid": "replacement-uid"}] and starts == []
+    with page.expect_response(lambda response: response.request.method == "POST" and response.url.endswith("/api/audit-tasks")):
+        page.get_by_role("button", name="开始识别", exact=True).click()
+    assert starts[0]["predecessor_id"] == ROUND
+    assert [f["file_version_id"] for f in starts[0]["files"] if f["selection"] == "selected"] == [replacement["id"]]
+
+
 def test_meego_web_writeback_reads_lost_reply_without_resending(browser_page):
     page = browser_page
     work_item = "https://project.feishu.cn/supplier/story/detail/73"

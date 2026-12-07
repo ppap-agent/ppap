@@ -1243,6 +1243,78 @@ def test_acceptance_checks_the_current_meego_original_but_not_an_accepted_replay
             assert conn.execute("SELECT id FROM product.audit_rounds WHERE tenant_id=%s", (owner.tenant_id,)).fetchall() == [(uuid.UUID(result["round_id"]),)]
             assert conn.execute("SELECT id, file_version_id, consumed_points FROM product.usage_events WHERE tenant_id=%s ORDER BY id", (owner.tenant_id,)).fetchall() == usage
 
+        if surface != "web":
+            return
+
+        def finish(expected_round):
+            audit_job = worker.claim_job("complete-reaudit")
+            assert audit_job.kind == "audit" and audit_job.round_id == expected_round
+            assert worker.complete_job(audit_job, "complete-reaudit", {"findings": [], "coverage": {}}, "succeeded")
+            with seed._conn() as conn, conn.transaction():
+                # Report rendering is a separately tested downstream operation.
+                conn.execute("UPDATE engine.jobs SET status='succeeded' WHERE audit_round_id=%s AND kind='report_pdf'", (expected_round,))
+
+        previous = result["round_id"]
+        finish(previous)
+        fake.deny_work_item = False
+
+        # Old round is readable; the scoped picker is not the first-task flow.
+        assert client.get(f"/rounds/{previous}/reaudit-inputs", headers=headers).json()["source"] == {"kind": "meego_work_item"}
+        source_path = f"/integrations/meego/rounds/{previous}/web-materials"
+        summary_path = item + "/summary"
+        history_path = item + "/history"
+
+        def start_and_finish(file):
+            response = client.post(
+                "/audit-tasks",
+                json={"request_id": str(uuid.uuid4()), "predecessor_id": previous, "customer_preference": "UAES", "files": [file]},
+                headers=headers,
+            )
+            assert response.status_code == 202, response.text
+            new_id = response.json()["id"]
+            assert new_id != task_id
+            assert response.json()["source"]["kind"] == "meego_work_item"
+            assert api.list_audit_tasks(owner, target={"provider": "meego", "object_kind": "work_item", "object_ref": "proj_1/story/42"}, projection="item_head")[0]["id"] == new_id
+            process_claimed(worker, worker.claim_job("match-reaudit"), "match-reaudit", rule_ai=recognize)
+            new_path = f"/audit-tasks/{new_id}"
+            receipt = command(new_path, 0)
+            confirmed = client.post(new_path + "/confirm", json=receipt, headers=headers)
+            assert confirmed.status_code == 201, confirmed.text
+            new_round = confirmed.json()["round_id"]
+            assert confirmed.json()["confirmation_scope"]["target_file_version_ids"] == [file["file_version_id"]]
+            assert client.post(new_path + "/confirm", json=receipt, headers=headers).json()["round_id"] == new_round
+            finish(new_round)
+            summary = client.get(summary_path, headers=bearer)
+            assert summary.status_code == 200 and summary.json()["last"]["round_id"] == new_round, summary.text
+            history = client.get(history_path, headers=bearer)
+            assert history.status_code == 200 and {row["round_id"] for row in history.json()["audits"]} >= {previous, new_round}, history.text
+            return new_round
+
+        current = client.get(source_path, headers=headers)
+        assert current.status_code == 200 and current.json()["task_id"] is None, current.text
+        assert current.json()["saved_versions"] == {new_file["file_version_id"]: replacement_uid}
+        unchanged = start_and_finish(new_file)
+
+        changed_uid = "same-name-reaudit-attachment"
+        fake.files[0]["uid"] = changed_uid
+        current = client.get(source_path, headers=headers)
+        assert [entry["uid"] for entry in current.json()["files"]] == [changed_uid]
+        assert client.post(source_path, json={"uid": replacement_uid}, headers=headers).status_code == 404
+        fake.deny_work_item = True
+        assert client.get(source_path, headers=headers).status_code == 403
+        fake.deny_work_item = False
+        imported = client.post(source_path, json={"uid": changed_uid}, headers=headers)
+        assert imported.status_code == 201, imported.text
+        version = imported.json()
+        validation_id = str(uuid.uuid4())
+        checked = client.post("/file-validations", json={"request_id": validation_id, "source_file_id": version["file_id"], "source_file_version_id": version["id"]}, headers=headers)
+        assert checked.status_code == 202, checked.text
+        process_claimed(worker, worker.claim_job("validate-reaudit"), "validate-reaudit")
+        changed = start_and_finish({"file_version_id": version["id"], "validation_id": validation_id, "selection": "selected", "removal_reason": None})
+        assert changed != unchanged
+        with seed._conn() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM product.audit_rounds WHERE tenant_id = %s", (owner.tenant_id,)).fetchone() == (3,)
+
 
 def test_acceptance_rejects_frozen_files_that_are_not_current_meego_attachments(auth_store_factory, monkeypatch):
     """A work-item round must recheck every file it will freeze, including a reaudit that inherits the previous target."""
