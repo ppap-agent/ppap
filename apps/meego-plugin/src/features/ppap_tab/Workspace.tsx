@@ -324,8 +324,9 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
     }
   }
 
-  async function copyList() {
-    const text = rectification(view);
+  const rectificationText = latest ? rectification(latest, view) : '';
+
+  async function copyList(text: string) {
     try {
       await navigator.clipboard.writeText(text);
       void window.JSSDK.toast.success('整改清单已复制');
@@ -341,7 +342,6 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
     }
   }
 
-  const ngCount = view.issues.filter(issue => issue.check.outcome === 'NG').length;
   const written = latest?.round_id ? (data.written === null ? null : data.written.includes(latest.round_id)) : null;
   // Writing back and releasing speak for the round on the work item: only its creator does either.
   const writable = !data.summary.active && mine && Boolean(latest?.round_id) && ['PASS', 'NG', 'UNKNOWN'].includes(total);
@@ -476,7 +476,7 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
                 {primary !== 'write' && canWrite && <Dropdown.Item disabled={Boolean(busy)} onClick={() => void writeBack()}>写回工作项</Dropdown.Item>}
                 {/* Writing back again is safe: the comment is not repeated, and the conclusion field is brought up to date. */}
                 {writable && written === true && <Dropdown.Item disabled={Boolean(busy)} onClick={() => void writeBack()}>重新写回</Dropdown.Item>}
-                {ngCount > 0 && <Dropdown.Item onClick={() => void copyList()}>复制整改清单</Dropdown.Item>}
+                {rectificationText && <Dropdown.Item onClick={() => void copyList(rectificationText)}>复制整改清单</Dropdown.Item>}
                 <Dropdown.Item onClick={() => setGuide(true)}>使用说明</Dropdown.Item>
                 <Dropdown.Divider />
                 <Dropdown.Title>以 {user} 的 PPAP 身份使用</Dropdown.Title>

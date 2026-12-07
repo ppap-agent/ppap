@@ -20,6 +20,17 @@ export type Citation = { file_version_id: string; location: string; excerpt: str
 export type Review = { judgment: string; rationale: string; next_step: string; version: number; citations?: Citation[] };
 export type FindingStatus = 'PASS' | 'NG' | 'UNABLE' | 'ERR' | 'NA';
 
+export type DiagnosticAction = {
+  point_id: string;
+  action_kind: 'supply' | 'complete_field' | 'verify' | 'blocked' | 'reread' | 'clarify';
+  instruction: string;
+  sources: Evidence[];
+  obligation_key?: string[];
+  dependency_resolved?: boolean;
+  dependency_file_version_id?: string;
+  dependency_clause_id?: string;
+};
+
 export type Check = {
   rule_item: { id: string; category: string; rule_to_check: string };
   execution: 'queued' | 'running' | 'completed' | 'failed';
@@ -29,6 +40,7 @@ export type Check = {
   review_item_key: string | null;
   review: Review | null;
   evidence: Evidence[];
+  diagnostic_actions?: DiagnosticAction[];
   finding: { status: FindingStatus; classification?: string; suggestions?: string; review?: Review | null } | null;
   // The clause's standing as PPAP defines it, once, for every reader: the machine result, or the result
   // recomputed from confirmed original facts; and whether it still needs a person.
