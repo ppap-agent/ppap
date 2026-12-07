@@ -40,7 +40,7 @@ export function Issue({ task, row, check, position, stale, facts, onBack, onChan
     setPane('original');
     requestAnimationFrame(() => original.current?.focus());
   }
-  const canReview = Boolean(check.review_item_key && task.round_id);
+  const canReview = Boolean(check.review_item_key && task.round_id && (task.creator.mine || reviewOf(check)));
   const actions = check.diagnostic_actions ?? [];
 
   return (
@@ -117,7 +117,7 @@ export function Issue({ task, row, check, position, stale, facts, onBack, onChan
           <OriginalView source={{ roundId: task.round_id!, file: viewed }} page={page} locator={current?.locator ?? null} />
         </> : <Button theme="borderless" onClick={() => { setShown(''); setOpenTarget(true); }}>打开本条款的送审原件</Button>}
       </div>
-      {check.review_item_key && task.round_id && (
+      {canReview && check.review_item_key && task.round_id && (
         <div className="issue-review">
           <ReviewForm key={check.review_item_key} roundId={task.round_id} check={check} fileName={fileOf} ownFile={row.file.id} editable={task.creator.mine} onChanged={onChanged} />
         </div>

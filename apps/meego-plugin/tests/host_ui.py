@@ -264,6 +264,8 @@ def test_review_searches_whole_round_and_returns_to_same_clause(browser, dist, w
             finally:
                 expanded.close()
         expect(page.get_by_role("button", name="保存复核")).to_have_count(0)
+        if width == 375:
+            expect(page.get_by_role("navigation", name="检查项详情视图").get_by_role("button", name="复核", exact=True)).to_have_count(0)
         page.get_by_role("button", name="返回问题列表").click()
         expect(off_page).to_be_focused()
         expect(search).to_have_value("CP:14")
