@@ -237,7 +237,7 @@ export default function App({ host }: { host: Host }) {
         {!context?.initial && <>
           <strong>{lines.current}</strong>
           {lines.previous && <div className="muted">{lines.previous}</div>}
-          {lines.receipt && <div className="muted small">{lines.receipt}</div>}
+          {lines.receipt && !target && <div className="muted small">{lines.receipt}</div>}
           {lines.stale && <div className="work-item-note">{lines.stale}</div>}
         </>}
         {!target && <>
