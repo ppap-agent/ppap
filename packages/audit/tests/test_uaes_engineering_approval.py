@@ -45,6 +45,8 @@ def test_confirmed_rejection_survives_another_missing_category(tmp_path):
     item = clause_1(save(book, tmp_path / "认可.xlsx"))
     assert item.status == "NG" and "材料有否决标记" in item.suggestions
     assert any(json.loads(s.locator).get("cell") == "D5" for s in item.evidence.sources)
+    (veto,) = item.diagnostic_points
+    assert veto.kind == "condition_failed" and [json.loads(s.locator)["cell"] for s in veto.sources] == ["D5"]
 
 
 @pytest.mark.parametrize(("answer", "expected"), [(True, "NG"), (None, "UNABLE")])
@@ -99,7 +101,7 @@ def test_deadlines_come_from_the_matching_sheet_of_the_reference(tmp_path, monke
         assert any(json.loads(s.locator).get("file_version_id") == "list" and json.loads(s.locator).get("sheet") == "偏差清单2" and "2099" in s.excerpt for s in item.evidence.sources)
         assert "2001-01-01" not in item.suggestions
     else:
-        assert item.supply.document == "偏差认可汇总清单"
+        assert next(p.document for p in item.diagnostic_points if p.kind == "missing_document") == "偏差认可汇总清单"
 
 
 def test_two_matching_lists_leave_the_choice_open(tmp_path, monkeypatch):
@@ -140,7 +142,7 @@ def test_unknown_cover_deadline_cannot_hide_missing_required_deviation_list(tmp_
     item = clause_1(save(book, tmp_path / "工程认可.xlsx"))
     assert item.status == "NG", item.suggestions
     assert "未能读为日期" in item.suggestions and "没有零件号“P1”" in item.suggestions
-    assert item.supply.document == "偏差认可汇总清单"
+    assert next(p.document for p in item.diagnostic_points if p.kind == "missing_document") == "偏差认可汇总清单"
 
 
 ONE_SENTENCE = "该零件试装合格，尺寸超差以及外观不合格问题供应商将在PPAP日{deadline}前完成整改并提交相应报告，预计整改时间在9/17，由于时间紧急复测赶不上，现进行偏差认可。"
@@ -206,3 +208,39 @@ def test_a_promise_read_as_another_statement_does_not_prove_a_missing_deadline(t
     item = clause_1(save(book, tmp_path / "工程认可.xlsx"))
     assert item.status == "UNABLE", item.suggestions
     assert "读作历史、其他对象、否定或假设的说法" in item.suggestions and "缺期限" not in item.suggestions
+
+
+@pytest.mark.parametrize(("has_deadline", "has_list"), [(False, False), (True, False), (False, True), (True, True)])
+def test_independent_deadline_and_list_obligations(tmp_path, monkeypatch, has_deadline, has_list):
+    book = Workbook()
+    cover(book, "偏差认可，截止2099-12-31" if has_deadline else "偏差认可")
+    if has_list:
+        deviation(book, "偏差清单", "P1", "2099-12-31")
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval.promise_reading", lambda remarks, promise: "current_commitment")
+    result = clause_1(save(book, tmp_path / "工程认可.xlsx"))
+
+    assert result.status == ("PASS" if has_deadline and has_list else "NG")
+    assert any(point.kind == "missing_document" for point in result.diagnostic_points) is not has_list
+    fields = [point for point in result.diagnostic_points if point.kind == "missing_required_field"]
+    assert len(fields) == (0 if has_deadline else 1)
+    if not has_deadline:
+        (point,) = fields
+        assert point.field == "整改承诺的完成期限"
+        assert point.sources[0] in result.evidence.sources
+        assert json.loads(point.sources[0].locator)["cell"] == "A9"
+
+
+def test_missing_deadline_and_expired_list_row_keep_independent_witnesses(tmp_path, monkeypatch):
+    book = Workbook()
+    cover(book, "偏差认可")
+    deviation(book, "偏差清单", "P1", "2001-01-01")
+    book["偏差清单"].append(["尺寸Y", "认可", "需要", "临时偏差至2001-01-01"])
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
+    result = clause_1(save(book, tmp_path / "工程认可.xlsx"))
+
+    assert result.status == "NG"
+    assert "缺期限" in result.suggestions and "2001-01-01" in result.suggestions
+    assert result.diagnostic_complete
+    assert {(p.point_id.split(":")[0], json.loads(p.sources[0].locator)["cell"]) for p in result.diagnostic_points} == {("deadline", "A9"), ("list-validity", "D4"), ("list-validity", "D5")}
+    assert len({p.point_id for p in result.diagnostic_points}) == 3

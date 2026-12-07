@@ -65,6 +65,8 @@ def parse_cell(ref: str) -> tuple[int, int]:
     column = 0
     for letter in match.group(1).upper():
         column = column * 26 + ord(letter) - 64
+    if int(match.group(2)) < 1:
+        raise Unreadable(f"单元格行号必须从 1 开始：{ref}")
     return int(match.group(2)), column
 
 
@@ -73,6 +75,26 @@ def parse_range(ref: str) -> tuple[int, int, int, int]:
     r1, c1 = parse_cell(start)
     r2, c2 = parse_cell(end or start)
     return min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2)
+
+
+def parse_clip(value: str | None) -> tuple[float, float, float, float] | None:
+    """A part of a page: four fractions (left,top,right,bottom) or grid squares as drawn by --grid (C3 or C3:E5)."""
+    if not value:
+        return None
+    if match := re.fullmatch(r"([A-Ja-j])(10|[1-9])(?::([A-Ja-j])(10|[1-9]))?", value.strip()):
+        left, top = ord(match.group(1).upper()) - 65, int(match.group(2)) - 1
+        right, bottom = (ord(match.group(3).upper()) - 65, int(match.group(4)) - 1) if match.group(3) else (left, top)
+        return min(left, right) / 10, min(top, bottom) / 10, (max(left, right) + 1) / 10, (max(top, bottom) + 1) / 10
+    try:
+        left_, top_, right_, bottom_ = (float(part) for part in value.split(","))
+    except ValueError:
+        raise Unreadable(
+            "--clip 写页面网格（--grid 画出的 A–J × 1–10，如 C3 或 C3:E5）或 左,上,右,下 四个 0 到 1 的比例，不是单元格。"
+            "要看表格文件里的一块单元格区域：look render 文件 --sheet 工作表名 --range A1:S10"
+        ) from None
+    if not (0 <= left_ < right_ <= 1 and 0 <= top_ < bottom_ <= 1):
+        raise Unreadable("clip 的边界必须在原页内")
+    return left_, top_, right_, bottom_
 
 
 def cell_name(row: int, column: int) -> str:
@@ -392,6 +414,44 @@ class Original:
         self._tables: dict[int, list[dict[str, Any]]] = {}
         self._pictures: dict[int, list[dict[str, Any]]] = {}
         self._sheet_pages: dict[tuple[str, str], Any] = {}
+
+    @cached_property
+    def sha256(self) -> str:
+        with self.path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    def native_locator(self, where: str, clip: str | None = None) -> dict[str, Any] | None:
+        """Shared wire coordinates for independently verified citations. Never pass off a rendered page as a native one."""
+        head, _, rest = where.partition(":")
+        if self.suffix in SPREADSHEETS and head not in {"image", "find"} and "!" in where:
+            sheet, _, cells = where.rpartition("!")
+            if cells == "*":
+                book_sheet = self.sheet(sheet)
+                r1, c1, r2, c2 = 1, 1, book_sheet.rows, book_sheet.columns
+            else:
+                r1, c1, r2, c2 = parse_range(cells)
+            if min(r2, c2) < 1:
+                return None
+            start, end = cell_name(r1, c1), cell_name(r2, c2)
+            return {"kind": "xlsx_cell", "sheet": sheet, "cell": start} if start == end else {"kind": "xlsx_range", "sheet": sheet, "start": start, "end": end}
+        if self.suffix == ".docx":
+            if head == "paragraph" and rest.isdigit():
+                return {"kind": "docx_paragraph", "paragraph": int(rest)}
+            if head == "table" and re.fullmatch(r"\d+:\d+:\d+", rest):
+                table, row, column = map(int, rest.split(":"))
+                return {"kind": "docx_cell", "table": table, "row": row, "column": column}
+        if self.suffix == ".pdf" and head == "page" and rest.isdigit():
+            page = int(rest)
+            locator: dict[str, Any] = {"kind": "pdf_page", "page": page}
+            if region := parse_clip(clip):
+                box = self._pdf[page - 1].rect
+                locator["region"] = [box.x0 + region[0] * box.width, box.y0 + region[1] * box.height, box.x0 + region[2] * box.width, box.y0 + region[3] * box.height]
+            return locator
+        if head == "image" and self.suffix == ".pdf":
+            for image in self.drawings[0]:
+                if image["name"] == rest:
+                    return {"kind": "pdf_page", "page": image["page"], "region": list(image["rect"])}
+        return None
 
     # Spreadsheets
 

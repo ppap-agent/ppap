@@ -11,6 +11,7 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from audit.checker_lib.source_facts import UnknownFact
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS
+from audit.contracts import EvidenceSource
 from audit.evidence import cell_locator, read_cell
 from audit.tools.compare import compact
 from audit.tools.read import FormText, located_text
@@ -55,20 +56,20 @@ def part_key(value: str) -> str:
     return re.sub(r"[\s\-‐‑]+", "", value.translate(_WIDTH))
 
 
-def labelled_identifiers(doc: Original, aliases: tuple[str, ...], reads: OriginalReads) -> set[str]:
+def labelled_identifiers(doc: Original, aliases: tuple[str, ...], reads: OriginalReads) -> dict[str, list[EvidenceSource]]:
     """An inline labelled value or the cell directly right of its (possibly merged) label."""
     accepted = {compact(label).rstrip(".") for label in aliases}
-    values: set[str] = set()
+    values: dict[str, list[EvidenceSource]] = defaultdict(list)
 
     def split(text):
         label, _, value = str(text or "").replace("：", ":").partition(":")
         labels = {compact(t).rstrip(".") for t in re.split(r"[/／\n]+", label) if t.strip()}
         return bool(labels) and labels <= accepted, value.strip()
 
-    def take(value):
+    def take(value, source):
         if not value or not part_key(value) or compact(value) in PLACEHOLDERS | HOLLOW or split(value)[0]:
             raise UnknownFact("有件号栏未能读到明确的件号")
-        values.add(value)
+        values[value].append(source)
 
     data = doc.snapshot
 
@@ -77,10 +78,10 @@ def labelled_identifiers(doc: Original, aliases: tuple[str, ...], reads: Origina
         location = cell_locator(data["source"]["format"], table["id"], row, column).model_dump(mode="json")
         if bbox := fact.get("source", {}).get("bbox"):
             location["bbox"] = bbox
-        reads.record(location, fact.get("value"), doc.file_version_id)
+        source = reads.record(location, fact.get("value"), doc.file_version_id)
         if fact.get("state") != "known":
             raise UnknownFact("原件单元格含未算出的公式、图像或读取不确定性。")
-        return fact.get("value")
+        return fact.get("value"), source
 
     for table in data.get("tables", ()):
         for address, cell in table["cells"].items():
@@ -90,19 +91,20 @@ def labelled_identifiers(doc: Original, aliases: tuple[str, ...], reads: Origina
             if not matches:
                 continue
             row, col = coordinate_to_tuple(address)
-            observed(table, row, col)
+            _, source = observed(table, row, col)
             if not inline:
                 merge = next((m for m in table.get("merges", ()) if (m[0], m[1]) == (row, col)), None)
                 col = (merge[3] if merge else col) + 1
-                inline = str(observed(table, row, col) or "").strip() if col <= table["cols"] else ""
-            take(inline)
+                if col <= table["cols"]:
+                    raw, source = observed(table, row, col)
+                    inline = str(raw or "").strip()
+            take(inline, source)
     body = {key: data.get(key, []) for key in ("paragraphs", "pages")}
     for value, location in located_text(body):
         for line in value.splitlines():
             matches, inline = split(line)
             if matches and inline:
-                reads.record(location, line, doc.file_version_id)
-                take(inline)
+                take(inline, reads.record(location, line, doc.file_version_id))
     return values
 
 
@@ -147,6 +149,7 @@ class FormMarks:
         self.flow: set[str] = set()
         self.picks: dict[str, set[tuple[bool, bool]]] = defaultdict(set)
         self.roles: set[str] = set()
+        self.choice_sources: dict[str, list[EvidenceSource]] = defaultdict(list)
         for source_rows in text.rows_by_part().values():
             self._read_part([source_rows[position] for position in sorted(source_rows)])
 
@@ -156,6 +159,7 @@ class FormMarks:
         for row in rows:
             choice: str | None = None
             option_parts: list[str] = []
+            option_sources: list[EvidenceSource] = []
             for value, loc in row:
                 value_key = folded(value)
                 field = _ORDINAL.sub("", compact(value.translate(TRADITIONAL)))
@@ -163,16 +167,17 @@ class FormMarks:
                 label = next((name for name in self.sections if heading == name or heading.startswith(name) and self.option_row.fullmatch(heading[len(name) :])), None)
                 if label:
                     if choice:
-                        self._record_choice(choice, option_parts)
+                        self._record_choice(choice, option_parts, option_sources)
                     next_choice = None
                     area = label
                     self.areas.add(label)
                     self.reads.record(loc, value)
                     choice = label if label in self.choices else None
                     option_parts = []
+                    option_sources = []
                 if choice:
                     option_parts.append(field[len(label) :].lstrip(":") if label else value)
-                    self.reads.record(loc, value)
+                    option_sources.append(self.reads.record(loc, value))
                 elif area == self.state_section:
                     for state in self.states:
                         if state in value_key:
@@ -188,20 +193,20 @@ class FormMarks:
                     self.roles.add(role)
                     self.reads.record(loc, value)
             if choice:
-                next_choice = None if self._record_choice(choice, option_parts) else choice
+                next_choice = None if self._record_choice(choice, option_parts, option_sources) else choice
             elif next_choice:
                 # Accept a separate option row only immediately below its label.
                 # A checkbox in an unrelated row or a labelled remark does not select this field.
                 values = [value for value, _ in row]
-                if self._record_choice(next_choice, values):
-                    for value, loc in row:
-                        self.reads.record(loc, value)
+                if self._record_choice(next_choice, values, ()):
+                    self.choice_sources[next_choice].extend(self.reads.record(loc, value) for value, loc in row)
                 next_choice = None
 
-    def _record_choice(self, label: str, parts: list[str]) -> bool:
+    def _record_choice(self, label: str, parts: list[str], sources) -> bool:
         positive, negative = self.choices[label]
         value = compact("".join(parts).translate(TRADITIONAL))
         if not value or not self.option_row.fullmatch(value):
             return False
         self.picks[label].add(_marks(value, positive, negative))
+        self.choice_sources[label].extend(sources)
         return True

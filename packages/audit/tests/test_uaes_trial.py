@@ -66,6 +66,12 @@ def test_independent_shortcomings_and_unknowns_are_reported(form, monkeypatch):
     result = check(form, rows("□通过 ☑未通过", roles=("工艺", "质量", "项目")), reference="ab1")
     assert result.status == "NG"
     assert all(term in result.suggestions for term in ("勾选的是“未通过”", "工艺栏未签", "尚未核实项目栏", "比对源错配"))
+    points = {point.point_id: point for point in result.diagnostic_points}
+    assert points["selection:试装结论"].kind == "condition_failed"
+    assert (points["part-number"].expected, points["part-number"].actual) == ("ab1", "AB-1")
+    assert json.loads(points["part-number"].sources[0].locator)["file_version_id"] == "psw-version"
+    # A generic visual stub is not a source for the missing signature of some specific role.
+    assert "signature:工艺" not in points and not result.diagnostic_complete
 
 
 def test_both_boxes_and_missing_mark_have_distinct_outcomes(form, monkeypatch):

@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from audit.models import public_locator
+from documents.diagnostic_actions import project_diagnostic_actions, resolve_diagnostic_dependencies
 from documents.location import location_label
 
 
@@ -41,6 +42,25 @@ def _clause_result(round: dict, version_id: str, clause_id: str) -> tuple[dict |
     if len(coverage) > 1 or len(findings) > 1:
         return None, None, "本条要求对应多个机器结果，需核对原始审核记录。"
     return coverage[0] if coverage else None, findings[0] if findings else None, None
+
+
+def public_finding(finding: dict, visible_file_ids: set[str], *, full_round: bool = True) -> dict:
+    """Keep the recorded verdict, not internal point operands or unresolved dependency identifiers."""
+    locator = finding.get("locator") or {}
+    semantic = locator.get("semantic")
+    if not isinstance(semantic, dict):
+        return finding
+    public = {key: value for key, value in semantic.items() if key not in {"field_findings", "supply", "supply_needs", "diagnostic_points", "diagnostic_schema_version", "diagnostic_complete"}}
+    review = public.get("deep_review")
+    if isinstance(review, dict) and review.get("decision") == "amended":
+        # The edit receipt includes old evidence; only the accepted, currently visible sources are public.
+        public["deep_review"] = {key: value for key, value in review.items() if key not in {"patches", "base_receipt"}}
+        if not full_round:
+            # The reviewer's explanation may itself quote the superseded source.
+            public["deep_review"]["reason"] = "已复核原件证据，判定不变。"
+    if isinstance(public.get("sources"), list):
+        public["sources"] = [src for src in public["sources"] if isinstance(src, dict) and src.get("file_version_id") in visible_file_ids]
+    return {**finding, "locator": {**locator, "semantic": public}}
 
 
 def _evidence(round: dict, finding: dict | None, version_id: str, rule_id: str, clause_id: str) -> tuple[list[dict], dict | None, str | None]:
@@ -217,6 +237,23 @@ def report_eligible(checks: list[dict], failed: bool, unmapped: list[dict]) -> b
 
 
 def file_round_audit(round: dict, frozen: dict) -> dict:
+    audit = _file_round_audit(round, frozen, {item["file_version_id"] for item in round["inputs"]})
+    resolve_diagnostic_dependencies(audit["checks"])
+    return audit
+
+
+def round_file_audits(round: dict, visible_file_ids: set[str], *, for_report: bool = False) -> dict[str, dict]:
+    """Resolve explicitly related obligations across only the targets this reader can see in this round."""
+    audits = {
+        item["file_version_id"]: _file_round_audit(round, item, visible_file_ids, for_report=for_report)
+        for item in round["inputs"]
+        if item["role"] == "target" and item.get("rule") and item["file_version_id"] in visible_file_ids
+    }
+    resolve_diagnostic_dependencies(check for audit in audits.values() for check in audit["checks"])
+    return audits
+
+
+def _file_round_audit(round: dict, frozen: dict, visible_file_ids: set[str], *, for_report: bool = False) -> dict:
     version_id, rule = frozen["file_version_id"], frozen["rule"]
     finished = round["execution"] in {"completed", "failed"}
     file_failed = finished and any(
@@ -230,6 +267,24 @@ def file_round_audit(round: dict, frozen: dict) -> dict:
         for finding in round.get("findings", [])
     )
     checks = [_check(round, version_id, rule["id"], item, file_failed) for item in rule["body"].get("rules", [])]
+    frozen_files = {item["file_version_id"] for item in round["inputs"]}
+    visible = frozen_files & visible_file_ids
+    for check in checks:
+        check["evidence"] = [source for source in check["evidence"] if source["file_version_id"] in visible]
+        locator = (check["finding"] or {}).get("locator") or {}
+        semantic = locator.get("semantic")
+        if (
+            version_id in visible
+            and locator.get("file_version_id") == version_id
+            and isinstance(semantic, dict)
+            and semantic.get("rule_version_id") == rule["id"]
+            and str(semantic.get("clause_id")) == str(check["rule_item"]["id"])
+        ):
+            actions = project_diagnostic_actions(check, visible_file_ids=visible, target_file_version_id=version_id)
+            if actions:
+                check["diagnostic_actions"] = actions
+        if check["finding"] and not for_report:
+            check["finding"] = public_finding(check["finding"], visible, full_round=visible == frozen_files)
     mapped = {check["review_item_key"] for check in checks if check["finding"]}
     unmapped = []
     for finding in round.get("findings", []):
@@ -238,7 +293,7 @@ def file_round_audit(round: dict, frozen: dict) -> dict:
         key_versions = {item["file_version_id"] for item in round["inputs"] if key.startswith(f"{item['file_version_id']}:") or key == f"target:{item['file_version_id']}"}
         conflict = source is not None and key_versions and source not in key_versions
         if key not in mapped and not conflict and (source == version_id or source is None and key_versions == {version_id}):
-            unmapped.append(deepcopy(finding))
+            unmapped.append(deepcopy(public_finding(finding, visible, full_round=visible == frozen_files)))
     file_has_error = finished and (file_failed or any(check["execution"] == "failed" for check in checks) or any(finding["status"] == "ERR" for finding in unmapped))
     counts = _counts(checks)
     complete = report_eligible(checks, file_has_error, unmapped)
@@ -278,8 +333,14 @@ def file_round_audit(round: dict, frozen: dict) -> dict:
 
 
 def round_read_view(round: dict, versions: dict[str, dict]) -> dict:
+    audits = round_file_audits(round, set(versions))
     files = [
-        {"file": versions[item["file_version_id"]], "role": item["role"], "rule": item["rule"], "audit": file_round_audit(round, item) if item["role"] == "target" and item["rule"] else None}
+        {
+            "file": versions[item["file_version_id"]],
+            "role": item["role"],
+            "rule": item["rule"],
+            "audit": audits.get(item["file_version_id"]),
+        }
         for item in round["inputs"]
     ]
     assigned = {
@@ -288,7 +349,7 @@ def round_read_view(round: dict, versions: dict[str, dict]) -> dict:
         if row["audit"]
         for key in [*[check["review_item_key"] for check in row["audit"]["checks"] if check["finding"]], *[finding["item_key"] for finding in row["audit"]["unmapped_findings"]]]
     }
-    return {"files": files, "unassigned_findings": [deepcopy(finding) for finding in round.get("findings", []) if finding["item_key"] not in assigned]}
+    return {"files": files, "unassigned_findings": [deepcopy(public_finding(finding, set(versions))) for finding in round.get("findings", []) if finding["item_key"] not in assigned]}
 
 
 def run_view(round: dict) -> tuple[dict | None, dict[str, str]]:
@@ -325,12 +386,15 @@ def task_round_view(task: dict, round: dict, reports: dict[str, dict] | None = N
     finished = round["execution"] in {"completed", "failed"}
     run, run_states = run_view(round)
     files = []
+    # Access to this task's frozen round includes its comparison documents. They need not have a
+    # target row in the current task's file list; only the round, not today's selection, binds evidence.
+    by_file = round_file_audits(round, {item["file_version_id"] for item in round["inputs"]})
     for row in task["files"]:
         frozen = next((item for item in round["inputs"] if item["file_version_id"] == row["file"]["id"] and item["role"] == "target"), None)
         if not frozen or row["selection"] != "selected":
             files.append({**row, "audit": None})
             continue
-        audit = file_round_audit(round, frozen)
+        audit = by_file[row["file"]["id"]]
         if reports and row["file"]["id"] in reports:
             audit["report"] = reports[row["file"]["id"]]
         match = deepcopy(row.get("match"))

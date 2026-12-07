@@ -82,7 +82,7 @@ def test_each_plan_has_to_pass_once_when_another_has_no_outgoing_inspection(tmp_
     result = clause_4(target, group(("测量系统分析评价", [target]), ("控制计划", [inactive, active])))
     assert result.status == "NG"
     assert "plan-two.xlsx" in result.suggestions and "plan-one.xlsx" not in result.suggestions
-    assert result.supply and result.supply.document == "Kappa报告"
+    assert any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points) and next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "Kappa报告"
 
 
 @pytest.mark.parametrize("note", [None, "valid", "changed", "corrupt"])
@@ -226,7 +226,10 @@ def test_unread_control_plan_does_not_mask_independent_outgoing_inspection(tmp_p
     assert "计划附件.pdf" in result.suggestions and "reference.pdf" not in result.suggestions
     if expected == "NG":
         assert "出货检验" in result.suggestions
-        assert result.supply and result.supply.document == "Kappa报告"
+        assert (
+            any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
+            and next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "Kappa报告"
+        )
         assert result.evidence and any(e.excerpt == "出货检验" for e in result.evidence.sources)
 
 
@@ -287,8 +290,12 @@ def test_repeated_kappa_gaps_keep_every_location_beyond_the_evidence_budget(tmp_
         ],
     )
     result = clause_4(target, group(("测量系统分析评价", [target]), ("控制计划", [plan])))
-    assert result.status == "NG" and result.supply and result.supply.document == "Kappa报告"
-    assert result.supply.part_number == "F123456789"
+    assert (
+        result.status == "NG"
+        and any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
+        and next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "Kappa报告"
+    )
+    assert next(p.part_number for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == "F123456789"
     assert result.suggestions.count("Kappa独立文件") == 1
     assert "“控制计划A”第3–92行（出货检验／人工）" in result.suggestions
     assert "“控制计划B”第3、5行（出货检验／人工）" in result.suggestions
@@ -451,7 +458,7 @@ def test_msa_3_and_6_cover_every_pgqp1_entry_not_just_the_read_page(tmp_path, mo
     for entry in (clause_3, clause_6):
         result = entry(target, group(("测量系统分析评价", [target]), ("E12", [plan])))
         assert result.status == ("PASS" if complete else "UNABLE"), result.suggestions
-        assert result.supply is None
+        assert not any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
         if not complete:
             assert any("第2页未能定位表格" in d.message for d in result.evidence.diagnostics)
 
@@ -807,3 +814,81 @@ def test_an_unlisted_gauge_is_classed_by_the_type_its_plan_declares(declared, ki
     # MSA:2 lists counting gauges with 「等」: a name its lists do not cover (X光机) takes the plan's own declaration.
     assert gauge_kind("X光机 X-ray Machine") == "unknown"
     assert declared_kind(declared) == kind
+
+
+@pytest.mark.parametrize(("field", "value", "root_cell"), [(None, None, "B1"), ("零件号", "", "F2"), ("项目名", "项目甲", None), ("零件号", '=IF(1,"A","B")', None)])
+def test_mixed_list_requires_a_proven_plan_identity_defect_to_link(tmp_path, field, value, root_cell):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    header = ["序号", "量具名称", "量具编号", "测量参数", "分析类型"]
+    row = [1, "卡尺", "G1", "壁厚", "GR&R"]
+    if field:
+        header.append(field)
+        row.append(value)
+    plan = source(tmp_path, "plan", [("计划", [header, row])])
+    study = source(tmp_path, "report", [("GRR", [["量具名称", "卡尺"], ["%GRR", 6], ["ndc", 8]])])
+    listing = source(tmp_path, "list", [("清单", [["零件号", "特殊特性名称", "特性值", "测量设备"], ["AB-4", "壁厚", "2", "卡尺"], ["AB-5", "高度", "3", "卡尺"]])])
+    batch = group(("测量系统分析评价", [plan, study]), ("过程特殊特性清单", [listing]))
+    root = clause_1(plan, batch)
+    dependent = clause_6(study, batch)
+    assert dependent.status == "UNABLE", dependent.suggestions
+    if root_cell is None:
+        assert not root.diagnostic_points and not dependent.diagnostic_points
+        if field == "项目名":
+            assert root.status == "UNABLE"  # Scope is a valid MSA:1 value; no control plan for coverage.
+        return
+    assert root.status == "NG"
+    (primary,) = root.diagnostic_points
+    (blocked,) = dependent.diagnostic_points
+    assert (primary.kind, blocked.kind, blocked.dependency_clause_id, blocked.dependency_point_id) == ("missing_required_field", "blocked_by", "MSA:1", primary.point_id)
+    assert blocked.sources == primary.sources
+    locators = [json.loads(src.locator) for src in primary.sources]
+    assert all(loc["file_version_id"] == "plan" and loc["sheet"] == "计划" for loc in locators)
+    assert root_cell in [loc["cell"] for loc in locators]
+    assert all(src in root.evidence.sources and src in dependent.evidence.sources for src in primary.sources)
+    # A second plan copy without identity leaves the repair owner ambiguous, even if the plans look identical.
+    other = source(tmp_path, "other", [("计划", [header, row])])
+    batch = group(("测量系统分析评价", [plan, study, other]), ("过程特殊特性清单", [listing]))
+    unresolved = clause_6(study, batch)
+    assert unresolved.status == "UNABLE" and not unresolved.diagnostic_points
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_plan_identity_diagnostic_needs_complete_pdf_and_does_not_add_checks(tmp_path, monkeypatch, complete):
+    from audit.checker_lib.uaes.msa import MsaFacts
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    grid = source(tmp_path, "plan-grid", [("MSA计划", [["序号", "量具名称", "量具编号", "测量项目", "分析类型"], [1, "卡尺", "G2", "长度", "GR&R"]])])
+    plan = partial_related_original(tmp_path, monkeypatch, "plan", grid, page_two=complete)
+    listing = source(tmp_path, "list", [("清单", [["零件号", "特殊特性名称", "特性值", "测量设备"], ["AB-4", "壁厚", "2", "卡尺"], ["AB-5", "长度", "3", "卡尺"]])])
+    batch = group(("测量系统分析评价", [plan]), ("过程特殊特性清单", [listing]))
+    cases = [clause_1(plan, batch), clause_6(plan, batch)]
+    monkeypatch.setattr(MsaFacts, "absent_plan_identity", lambda *_: ())
+    controls = [clause_1(plan, batch), clause_6(plan, batch)]
+    for case, control in zip(cases, controls, strict=True):
+        assert (case.status, case.checks_performed, case.evidence) == (control.status, control.checks_performed, control.evidence)
+        assert bool(case.diagnostic_points) is complete
+        for point in case.diagnostic_points:
+            assert all(json.loads(src.locator)["kind"] == "pdf_region" for src in point.sources)
+
+
+@pytest.mark.parametrize(("gauge", "complete"), [("卡尺", True), ("千分尺", False)])
+def test_plan_identity_action_does_not_suppress_a_separate_missing_gauge(tmp_path, gauge, complete):
+    plan = source(tmp_path, "msa", [("计划", [["序号", "量具名称", "量具编号", "测量参数", "分析类型"], [1, "卡尺", "G1", "长度", "GR&R"]])])
+    controls = source(tmp_path, "control", [("控制计划", [["工序名称/操作描述", "评价/测量技术"], ["成型", gauge]])])
+    outcome = clause_1(plan, group(("控制计划", [controls])))
+    assert outcome.status == "NG" and outcome.diagnostic_points
+    assert outcome.diagnostic_complete is complete
+    if not complete:
+        assert "千分尺" in outcome.suggestions
+
+
+def test_existing_header_with_unread_value_is_not_a_proven_missing_identity_field(tmp_path):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    plan = source(tmp_path, "plan", [("MSA计划", [["产品编号：", '=IF(1,"AB-4","AB-5")'], ["序号", "量具名称", "量具编号", "测量项目", "分析类型"], [1, "卡尺", "G1", "长度", "GR&R"]])])
+    listing = source(tmp_path, "list", [("清单", [["零件号", "特殊特性名称", "特性值", "测量设备"], ["AB-4", "壁厚", "2", "卡尺"], ["AB-5", "长度", "3", "卡尺"]])])
+    batch = group(("测量系统分析评价", [plan]), ("过程特殊特性清单", [listing]))
+    root, dependent = clause_1(plan, batch), clause_6(plan, batch)
+    assert (root.status, dependent.status) == ("NG", "UNABLE")
+    assert not root.diagnostic_points and not dependent.diagnostic_points

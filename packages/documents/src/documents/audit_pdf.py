@@ -1,12 +1,11 @@
 """Render an already accepted, frozen per-file machine result as a PDF: a cover and ten chapters."""
 
-import json
-import re
 from collections.abc import Iterator
 from datetime import datetime
 from html import escape
 from zoneinfo import ZoneInfo
 
+from documents.diagnostic_actions import report_checks
 from documents.location import location_label
 from documents.report_layout import Chapter, Table, chapter_title, dash, render_report, text
 
@@ -33,11 +32,6 @@ BENEFIT = {
 STAT_COLORS = (("PASS", "#2ea121"), ("NG", "#d83931"), ("待审核", "#de7802"), ("不适用", "#8f959e"))
 DETAIL_HEAD = ("序号", "审核项", "结果", "严重程度", "问题性质", "判定依据", "说明", "位置")
 DETAIL_NOWRAP = (0, 2, 3, 4)
-# PRD §2.11 六（4）: empty phrases and references never reach a remediation point.
-EMPTY_PHRASES = re.compile(r"[，,；;]?\s*(?:请核实|请确认|建议完善|需补充相关内容|同上|见前文)[^。；;]*[。；;]?")
-# Precheck warning codes -> the remediation action they call for (改值 / 增补 / 删除 / 重做映射).
-WARNING_ACTION = {"W01": "增补", "W02": "增补", "W03": "改值", "W04": "改值", "W05": "增补", "W06": "改值"}
-_W01_MISSING = re.compile(r"缺少(同零件的《([^》]+)》(?:（零件号\s+([^）]+)）)?)[，。]")
 
 
 def _text(value) -> str:
@@ -83,46 +77,6 @@ def _code(check: dict) -> str:
 def _semantic(check: dict) -> dict:
     semantic = ((check.get("finding") or {}).get("locator") or {}).get("semantic")
     return semantic if isinstance(semantic, dict) else {}
-
-
-def _supplies(check: dict) -> list[dict]:
-    semantic = _semantic(check)
-    extra = semantic.get("supply_needs")
-    candidates = [semantic.get("supply"), *(extra if isinstance(extra, list) else [])]
-    supplies: list[dict] = []
-    for need in candidates:
-        if isinstance(need, dict) and need.get("kind") in {"missing", "source_mismatch"} and need.get("document") and need not in supplies:
-            supplies.append(need)
-    return supplies
-
-
-def _supply_identity(source: dict, check: dict, need: dict) -> tuple[str, ...] | None:
-    """Identity for this frozen report; weak legacy scope is never a part number."""
-    part = need.get("part_number")
-    if need["kind"] == "missing":
-        if part:
-            return ("missing", need["document"], part)
-        if not _semantic(check).get("supply_needs"):
-            for evidence in check["evidence"]:
-                if locator := evidence.get("locator"):
-                    return ("legacy_missing", need["document"], evidence["file_version_id"], json.dumps(locator, sort_keys=True))
-            return ("legacy_missing", need["document"], source["audit"]["file_version_id"], "")
-    elif part and (wrong := need.get("found_file_version_id")):
-        return ("source_mismatch", need["document"], part, wrong, need.get("found_part_number") or "")
-    return None
-
-
-def _report_supplies(source: dict) -> list[dict]:
-    needs: list[dict] = []
-    identified = set()
-    for _number, check in _failed(source["audit"]):
-        for need in _supplies(check):
-            key = _supply_identity(source, check, need)
-            if key is None or key not in identified:
-                needs.append(need)
-                if key is not None:
-                    identified.add(key)
-    return needs
 
 
 def _level(check: dict) -> str | None:
@@ -193,6 +147,9 @@ def _explanation(check: dict) -> str:
     lines = [finding.get("suggestions") or finding.get("classification")]
     if not finding and not check.get("scope_notice"):
         lines.append("本条要求没有取得自动审核结果，待人工审核。")
+    lines.extend(row["instruction"] for row in check.get("diagnostic_actions", ()))
+    if check.get("diagnostic_actions") and _semantic(check).get("diagnostic_complete") is not True:
+        lines.append("上列步骤只说明已定位的要点，不能代替本条的完整检查说明。")
     lines.append(_grading_note(check))
     if scope := check.get("scope"):
         lines.append(f"检查范围：已查 {scope['checked']}/{scope['total']}，未知 {scope['unknown']}。")
@@ -308,23 +265,8 @@ def _problems(source: dict, levels: set) -> list:
     return blocks
 
 
-def _wrong_source(source: dict, need: dict) -> str:
-    version = need.get("found_file_version_id")
-    filename = source["originals"].get(version)
-    part = need.get("found_part_number")
-    if not filename:
-        return f"原件零件号 {part}" if version and part else ""
-    return f"《{filename}》" + (f"（原件零件号 {part}）" if part else "")
-
-
-def _supply_line(source: dict, supply: dict) -> str:
-    document, part = supply["document"], supply.get("part_number")
-    if supply["kind"] == "missing":
-        return f"补交：零件号 {part} 的《{document}》" if part else f"补交：《{document}》"
-    action = f"换交：《{document}》（零件号 {part}）" if part else f"换交：《{document}》"
-    if original := _wrong_source(source, supply):
-        action += f"，当前错件：{original}"
-    return action
+def _report_supplies(source: dict) -> dict[tuple[str, ...], str]:
+    return {identity: action for _number, check in _failed(source["audit"]) for action, identity, _location in _ng_actions(source, check) if identity[0] == "document"}
 
 
 def _register(source: dict) -> list:
@@ -335,67 +277,30 @@ def _register(source: dict) -> list:
         "<p class='meta'>「待审核」项未计为 PASS，不计入 A / B / C 与问题总数，须对照原件人工审核。</p>",
     ]
     supplies = _report_supplies(source)
-    lines = [f"<p>{text(_supply_line(source, supply))}</p>" for supply in supplies] or ["<p>本次没有需补交或换交的关联文件。</p>"]
+    lines = [f"<p>{text(action)}</p>" for action in supplies.values()] or ["<p>本次没有已核实的补交或换交要求。</p>"]
     blocks.append("<h3>需补交文件清单</h3>" + "".join(lines))
     return blocks
 
 
-def _plain(value: str) -> str:
-    """A frozen checker message without the empty phrases a remediation point may not carry."""
-    cleaned = EMPTY_PHRASES.sub("", value or "").strip()
-    return cleaned + ("" if not cleaned or cleaned[-1] in "。；;.!?！？" else "。")
-
-
-def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...]]]:
-    """The action for one NG: 增补 a file named by the evidence, or 增补 at its location what the clause requires.
-    A frozen result never carries the correct value, so the action is never 改值 with an invented value (#338 五)."""
-    actions: list[tuple[str, tuple[str, ...]]] = []
-    for index, supply in enumerate(_supplies(check)):
-        document, part = supply["document"], supply.get("part_number")
-        prefix = f"增补零件号 {part} 的" if part else "增补"
-        if supply["kind"] == "missing":
-            action = f"{prefix}《{document}》"
-        else:
-            match = prefix if part else "增补与被审文件零件号一致的"
-            wrong = _wrong_source(source, supply) or f"本批零件号不一致的《{document}》"
-            action = f"{match}《{document}》，删除{wrong}"
-        # When the obligation is not uniquely bound, it must not collapse
-        # with an identically worded request from another check or position.
-        identity = _supply_identity(source, check, supply) or ("unbound_supply", check["rule_item"]["id"], str(index))
-        actions.append((action, identity))
-    if actions:
-        return actions
-    rule = check["rule_item"]
-    current = _plain((check.get("finding") or {}).get("suggestions") or "")
-    # One executable sentence (PRD §2.11 六): the 审核项 names the requirement; its full clause text stays in 依据 and chapter 九.
-    requirement = rule.get("category") or rule["id"]
-    if any(e["file_version_id"] != source["audit"]["file_version_id"] for e in check["evidence"]):
-        # A reference is evidence, not an instruction to edit it. No target or replacement value is bound here.
-        action = f"对照审核项「{requirement}」的原件记录，查明哪一处需要整改"
-    else:
-        action = f"增补：在「{_first_location(source, check)}」补齐审核项「{requirement}」要求的内容"
-    action += f"（现状：{current.rstrip('。')}）" if current else ""
-    # A common label, message or source position is not proof of a shared obligation.
-    return [(action, ("unbound_clause", rule["id"]))]
-
-
-def _warning_action(warning: dict) -> str:
-    code, problem, filename = warning["code"], warning["problem"], warning.get("filename") or ""
-    if warning.get("scope") == "file":
-        if code == "W02" and (found := re.search(r"未识别到(.+?)。", problem)):
-            return f"增补：在《{filename}》表头填写{found.group(1)}"
-        if code == "W01" and (found := _W01_MISSING.match(problem)):
-            return f"增补{found.group(1)}"
-        if code == "W05":
-            return f"增补《{filename}》的可读原件（可编辑的 Excel / Word 或文字版 PDF）"
-    return f"{WARNING_ACTION.get(code, '改值')}：{warning['location']}——{_plain(problem).rstrip('。')}"
+def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...], str]]:
+    """Render only verified actions; never infer an edit from an old finding or from prose."""
+    actions: list[tuple[str, tuple[str, ...], str]] = []
+    for row in check.get("diagnostic_actions", ()):
+        if row["action_kind"] not in {"complete_field", "verify", "supply"}:
+            continue
+        locations = [f"{source['originals'][e['file_version_id']]} · {location_label(e['locator'])}" for e in row["sources"]]
+        position = "；".join(dict.fromkeys(locations))
+        if row["action_kind"] == "verify":
+            position = f"需核对的原件：{position}"
+        actions.append((row["instruction"], tuple(row["obligation_key"]), position or "本次提交的文件集"))
+    return actions
 
 
 def _remediation_items(source: dict) -> list[dict]:
     """Every problem as a remediation point, ordered by priority and then by the clause order of the file.
 
-    One action is one point: problems that call for the same action at the same place share it and list
-    every basis. A precheck request for a file an NG already asks to supply joins that NG's point."""
+    One obligation is one point with all its bases. Precheck has its own input scope;
+    similar warning prose is not proof that it refers to the same obligation."""
     items: list[dict] = []
     by_action: dict[tuple[str, ...], dict] = {}
 
@@ -415,26 +320,17 @@ def _remediation_items(source: dict) -> list[dict]:
         rule = check["rule_item"]
         label = f"第 {number} 项 · 审核项 {rule['id']}（{rule['category']}）"
         places = tuple(_located_evidence(source, check))
-        for action, identity in _ng_actions(source, check):
-            add(_level(check), places[0] if places else source["filename"], action, label, label + "已满足", identity, places)
+        for action, identity, location in _ng_actions(source, check):
+            self_check = f"已写明{identity[2]}" if identity[0] == "missing_required_field" else label + "已满足"
+            if identity[0] == "diagnostic":
+                self_check = "已核对原件和条文要求；结论以复验为准"
+            add(_level(check), location, action, label, self_check, identity, places)
     for warning in _warnings(source):
         basis, self_check = f"预检 {warning['code']} {warning['title']}", f"预检 {warning['code']}「{warning['title']}」不再出现"
-        action = _warning_action(warning)
-        if warning["code"] == "W01" and warning.get("scope") == "file":
-            if match := _W01_MISSING.match(warning["problem"]):
-                _wording, document, part = match.groups()
-                key: tuple[str, ...]
-                if part:
-                    key = ("missing", document, part.strip())
-                elif warning["location"] == source["filename"]:
-                    key = ("legacy_missing", document, source["audit"]["file_version_id"], "")
-                else:
-                    key = ()
-                if owner := by_action.get(key):
-                    owner["basis"].append(basis)
-                    owner["self_check"].append(self_check)
-                    continue
-        add("C", warning["location"], action, basis, self_check)
+        # For precheck, the upstream warning owns the action. Its problem
+        # text alone cannot authorize a different or historical recommendation.
+        if isinstance(recorded_action := warning.get("action"), str) and recorded_action.strip():
+            add("C", warning["location"], recorded_action.strip(), basis, self_check)
     order = (*LEVELS, None)
     return sorted(items, key=lambda item: order.index(item["level"]))
 
@@ -444,6 +340,8 @@ def _remediation(source: dict) -> list:
     Only frozen results and the file's precheck warnings: no rewritten advice, no model call."""
     items = _remediation_items(source)
     if not items:
+        if _failed(source["audit"]) or _warnings(source):
+            return ["<p>仍有不符合项；现有证据未确定可具体指派的整改，请对照问题明细复核。</p>"]
         return ["<p>本次未发现问题项，无需整改。</p>"]
     marks = "①②③④⑤⑥⑦⑧⑨⑩"
     # Points at one location within one priority merge into one, numbered ①②③.
@@ -516,6 +414,8 @@ def _shanghai(value: str) -> datetime:
 
 def render_audit_pdf(source: dict) -> bytes:
     """No model calls, current document reads, human reviews or display edits."""
+    audit = source["audit"]
+    source = {**source, "audit": {**audit, "checks": report_checks(audit, source["originals"].keys())}}
     checked_on = _shanghai(source.get("audited_at") or source["generated_at"]).strftime("%Y-%m-%d")
     chapters = [
         Chapter(chapter_title(1, "结论摘要"), _summary(source)),

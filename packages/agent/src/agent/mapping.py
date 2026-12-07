@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from typing import Literal, cast
 
 from audit.audits import REFERENCE, TARGET, RoundWork
+from audit.checker_core import freeze_projected_points
+from audit.contracts import DiagnosticPoint
 from audit.models import public_locator
 
 from agent.client import DeepError
@@ -213,16 +215,26 @@ def checker_response(
                 semantic["fact_questions"] = [question.model_dump(mode="json") for question in matched_result.fact_questions if question.file_version_id == target.file_version_id]
                 if matched_result.fact_evaluation is not None and matched_result.fact_evaluation.file_version_id == target.file_version_id:
                     semantic["fact_evaluation"] = matched_result.fact_evaluation.model_dump(mode="json")
-            # Only an unfinished or failed clause can ask for another original.
-            if matched_result and matched_result.status in {"UNABLE", "NG"}:
-                obligations = []
-                for need in (matched_result.supply, *matched_result.supply_needs):
-                    if need is not None and need not in obligations:
-                        obligations.append(need)
-                if obligations:
-                    semantic["supply"] = obligations[0].model_dump(mode="json", exclude_none=True)
-                    if len(obligations) > 1:
-                        semantic["supply_needs"] = [need.model_dump(mode="json", exclude_none=True) for need in obligations]
+            # This marker describes the execution contract, not the presence of evidence.
+            semantic["diagnostic_schema_version"] = "1"
+            if status in {"NG", "UNABLE", "ERR"}:
+                proposed = matched_result.diagnostic_points if matched_result else ()
+                points = _checked_diagnostic_points(
+                    proposed,
+                    status=status,
+                    target_version=target.file_version_id,
+                    rule_text=str(semantic["rule_text"]),
+                    cited=sources,
+                    file_facts=file_facts,
+                    frozen_sha256=frozen_sha256,
+                )
+                bound = len(points) == len(proposed)
+                if not points or not bound:
+                    notice = "execution_failed" if status == "ERR" else "diagnostic_unavailable"
+                    if not any(point["kind"] == notice for point in points):
+                        points.append({"kind": notice, "point_id": "execution", "sources": []})
+                semantic["diagnostic_points"] = points
+                semantic["diagnostic_complete"] = bool(proposed and bound and matched_result and matched_result.diagnostic_complete)
             # Level and its override are report facts; the verdict is unchanged.
             if matched_result and matched_result.status == "NG" and status == "NG":
                 if matched_result.severity:
@@ -519,6 +531,22 @@ def _checker_finding(
     return cast(Literal["PASS", "NG", "ERR", "UNABLE", "NA"], status), suggestions, incomplete, sources
 
 
+_OBSERVATION_KEYS = frozenset({"engine", "fact", "image_index", "coverage", "observed_value", "reported_value", "read_region", "observations"})
+
+
+def _checker_locator(value: dict) -> dict | None:
+    """Project only coordinates, never provider metadata, to any customer surface."""
+    location = {key: val for key, val in value.items() if key not in _OBSERVATION_KEYS}
+    if location.get("kind") == "pdf_region":
+        if set(location) != {"kind", "page", "bbox", "coordinate_system"} or location["coordinate_system"] != "pdf_points_unrotated":
+            return None
+        region = location["bbox"]
+        if not isinstance(region, list) or len(region) != 4 or any(type(n) not in {int, float} for n in region) or not (region[0] < region[2] and region[1] < region[3]):
+            return None
+        return public_locator({"kind": "pdf_page", "page": location["page"], "region": region})
+    return public_locator(location)
+
+
 def _public_source(source, *, fallback_version: str, file_facts: Mapping[str, tuple[str, str]], frozen_sha256: Mapping[str, str] | None = None) -> dict | None:
     """Publish only a typed locator for a file that belongs to this round.
 
@@ -543,7 +571,7 @@ def _public_source(source, *, fallback_version: str, file_facts: Mapping[str, tu
         version = value.pop("file_version_id", "")
         if not isinstance(version, str):
             return None
-        parsed = public_locator(value)
+        parsed = _checker_locator(value)
     else:
         parsed = _pdf_page_locator(locator)
         version = parsed.pop("file_version_id") if parsed is not None else ""
@@ -569,6 +597,31 @@ def _public_source(source, *, fallback_version: str, file_facts: Mapping[str, tu
         "locator": parsed,
         "excerpt": excerpt[:500],
     }
+
+
+def _checked_diagnostic_points(
+    points: tuple[DiagnosticPoint, ...],
+    *,
+    status: Literal["NG", "UNABLE", "ERR"],
+    target_version: str,
+    cited: list[dict],
+    rule_text: str = "",
+    file_facts: Mapping[str, tuple[str, str]],
+    frozen_sha256: Mapping[str, str],
+) -> list[dict]:
+    """Publish independent, located points; the caller retains the full original finding when partial."""
+    proposed = [
+        {
+            **point.model_dump(mode="json", exclude={"sources"}, exclude_none=True),
+            "sources": [_public_source(witness, fallback_version=target_version, file_facts=file_facts, frozen_sha256=frozen_sha256) for witness in point.sources],
+        }
+        for point in points
+    ]
+    row, _ = freeze_projected_points(proposed, cited, references=tuple(file_facts), rule_text=rule_text, target=target_version, status=status)
+    # The caller publishes one notice for any dropped point, including a point
+    # rejected earlier by the runtime. Only carry through notices already present.
+    carried = {point.kind for point in points if point.kind in ("diagnostic_unavailable", "execution_failed")}
+    return [point for point in row["diagnostic_points"] if point["kind"] not in {"diagnostic_unavailable", "execution_failed"} or point["kind"] in carried]
 
 
 def product_result(response: ExecuteResponse, work: RoundWork) -> dict:

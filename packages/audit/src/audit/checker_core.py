@@ -5,12 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
 
-from audit.contracts import AuditResultItem
+from pydantic import TypeAdapter, ValidationError
+
+from audit.contracts import AuditResultItem, DiagnosticPoint
+from audit.models import public_locator
 
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
 _ENTRYPOINT = re.compile(r"^[a-zA-Z_]\w*:[a-zA-Z_]\w*$")
@@ -285,6 +289,186 @@ def _graded(checked: dict, rule: Mapping[str, Any]) -> dict:
     return checked
 
 
+_DIAGNOSTIC = TypeAdapter(DiagnosticPoint)
+
+
+def _parse_points(points: object) -> tuple[list[DiagnosticPoint], bool]:
+    if not isinstance(points, (list, tuple)):
+        return [], True
+    valid: list[DiagnosticPoint] = []
+    rejected = False
+    for point in points:
+        try:
+            valid.append(_DIAGNOSTIC.validate_python(point))
+        except ValidationError:
+            rejected = True
+    return valid, rejected
+
+
+def _validated_item(data: dict) -> dict:
+    """Preserve independent business findings when a producer returns malformed diagnostics."""
+    valid, rejected = _parse_points(data.get("diagnostic_points", ()))
+    return AuditResultItem.model_validate({**data, "diagnostic_points": valid, "diagnostic_rejected": rejected or data.get("diagnostic_rejected") is True}).model_dump(mode="json")
+
+
+def _freeze_points(row: dict, references: Sequence[str], rule_text: str, target_version: str) -> None:
+    """Accept only points supported by the *final* decision and this run's actual evidence."""
+    points = row.get("diagnostic_points") or []
+    observed = (row.get("evidence") or {}).get("sources") or []
+    counts = Counter(point["point_id"] for point in points)
+    valid_points = []
+    structured_defect = False
+    for point in points:
+        kind = point["kind"]
+        if kind in {"execution_failed", "diagnostic_unavailable"}:
+            # Re-validation recomputes the host notice from validated business points.
+            continue
+        if kind in {"missing_document", "wrong_document"}:
+            scope = point["checked_versions"]
+            if not scope or target_version not in scope or len(scope) != len(set(scope)) or not set(scope) <= set(references):
+                continue
+        gap = kind in {"unread", "rule_underspecified", "blocked_by"}
+        if counts[point["point_id"]] != 1 or not (row["status"] == "NG" or gap and row["status"] in {"UNABLE", "ERR"}):
+            continue
+        if point["kind"] in {"out_of_range", "rule_underspecified"} and point["rule_quote"] not in rule_text:
+            continue
+        for source in point["sources"]:
+            try:
+                loc = json.loads(source["locator"])
+            except (ValueError, TypeError):
+                break
+            if source not in observed or not isinstance(loc, dict) or loc.get("file_version_id") not in references:
+                break
+            if kind == "missing_required_field" and loc["file_version_id"] != target_version:
+                break
+            if kind in {"missing_document", "wrong_document"} and loc["file_version_id"] not in point["checked_versions"]:
+                break
+        else:
+            if kind == "wrong_document" and not any(
+                json.loads(source["locator"])["file_version_id"] != target_version and "".join(source["excerpt"].split()) == "".join(point["found_part_number"].split()) for source in point["sources"]
+            ):
+                continue
+            valid_points.append(point)
+            structured_defect |= not gap
+    producer_points = [p for p in points if p["kind"] not in {"execution_failed", "diagnostic_unavailable"}]
+    missing = (row["status"] == "NG" and not structured_defect) or (row["status"] == "UNABLE" and not valid_points)
+    rejected = bool(row.get("diagnostic_rejected") or len(producer_points) != len(valid_points))
+    if row["status"] == "ERR":
+        valid_points.append({"kind": "execution_failed", "point_id": "execution", "sources": []})
+    elif missing or rejected:
+        valid_points.append({"kind": "diagnostic_unavailable", "point_id": "execution", "sources": []})
+    row.update(
+        diagnostic_points=valid_points,
+        diagnostic_complete=bool(row.get("diagnostic_complete") and not rejected and not missing and row["status"] != "ERR"),
+        diagnostic_rejected=rejected,
+    )
+
+
+def freeze_projected_points(
+    proposed: object,
+    sources: object,
+    *,
+    references: Sequence[str],
+    rule_text: str,
+    target: str,
+    status: str,
+    complete: bool = False,
+    rejected: bool = False,
+) -> tuple[dict, list[dict]]:
+    """Normalize the public carrier and apply the same point rules used inside the executor."""
+
+    # The public carrier has a locator object and a separate version ID. Normalize
+    # both the clause's evidence and point witnesses to the executor's source shape.
+    def witness(source: object) -> dict | None:
+        if not isinstance(source, dict):
+            return None
+        version, location = source.get("file_version_id"), public_locator(source.get("locator"))
+        kind, excerpt = source.get("kind"), source.get("excerpt", "")
+        if version not in references or location is None or kind not in ("structure", "visual") or not isinstance(excerpt, str):
+            return None
+        return {"kind": kind, "locator": json.dumps({**location, "file_version_id": version}, sort_keys=True, ensure_ascii=False), "excerpt": excerpt}
+
+    def identity(anchor: dict) -> tuple[str, str, str]:
+        return anchor["locator"], anchor["kind"], anchor["excerpt"]
+
+    observed: dict[tuple[str, str, str], dict] = {}
+    if isinstance(sources, list):
+        for source in sources:
+            if (anchor := witness(source)) is not None:
+                observed[identity(anchor)] = source
+
+    normalized = []
+    if isinstance(proposed, (list, tuple)):
+        for point in proposed:
+            if not isinstance(point, dict) or not isinstance(point.get("sources"), (list, tuple)):
+                rejected = True
+                continue
+            if point.get("kind") in ("diagnostic_unavailable", "execution_failed"):
+                rejected |= point.get("kind") == "diagnostic_unavailable"
+                continue
+            anchors = [witness(source) for source in point["sources"]]
+            if any(anchor is None or identity(anchor) not in observed for anchor in anchors):
+                rejected = True
+                continue
+            normalized.append({**point, "sources": anchors})
+    else:
+        rejected = True
+    parsed, invalid = _parse_points(normalized)
+    row: dict[str, Any] = {
+        "status": status,
+        "diagnostic_points": [point.model_dump(mode="json", exclude_none=True) for point in parsed],
+        "diagnostic_rejected": rejected or invalid,
+        "diagnostic_complete": complete,
+        "evidence": {"sources": [witness(source) for source in observed.values()]},
+    }
+    _freeze_points(row, references, rule_text, target)
+    row["diagnostic_points"] = [{**point, "sources": [observed[identity(anchor)] for anchor in point["sources"]]} for point in row["diagnostic_points"]]
+    return row, list(observed.values())
+
+
+def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen_rules: Mapping[str, tuple[str, Mapping[str, str]]]) -> dict:
+    """Verify product-shaped points using the same rules as the executor, against persisted round inputs."""
+    raw = finding.get("locator")
+    locator = dict(raw) if isinstance(raw, dict) else {}
+    raw_semantic = locator.get("semantic")
+    semantic = dict(raw_semantic) if isinstance(raw_semantic, dict) else {}
+    target = locator.get("file_version_id")
+    clause = locator.get("rule_item_id")
+    frozen = frozen_rules.get(target) if isinstance(target, str) else None
+    declared = frozen is not None and isinstance(clause, str) and clause in frozen[1]
+    same_rule = declared and frozen is not None and semantic.get("clause_id") == clause and semantic.get("rule_version_id") == frozen[0] and not semantic.get("binding")
+    rule_text = frozen[1][str(clause)] if declared and frozen is not None else ""
+
+    proposed = semantic.get("diagnostic_points", ())
+    bound = same_rule and semantic.get("diagnostic_schema_version") == "1"
+    row, sources = freeze_projected_points(
+        proposed if bound else (),
+        semantic.get("sources") if same_rule else (),
+        references=references,
+        rule_text=rule_text,
+        target=target if isinstance(target, str) else "",
+        status=finding.get("status") or "",
+        complete=bool(bound and semantic.get("diagnostic_complete") is True),
+        rejected=bool(proposed and not bound),
+    )
+    if not same_rule:
+        semantic = {"evidence_incomplete": True, **({"binding": semantic["binding"]} if isinstance(semantic.get("binding"), str) else {})}
+    for key in ("supply", "supply_needs", "field_findings"):
+        semantic.pop(key, None)
+    semantic.update(
+        rule_version_id=frozen[0] if declared and frozen is not None else "",
+        clause_id=clause if isinstance(clause, str) else "",
+        rule_text=rule_text,
+        sources=sources,
+        diagnostic_schema_version="1",
+        diagnostic_complete=row["diagnostic_complete"],
+        diagnostic_points=row["diagnostic_points"],
+    )
+    # Keep legacy reasoning, scope and history; a new remediation must only
+    # consume the checked points above, never the recorded prose.
+    return {**finding, "locator": {**locator, "semantic": semantic}}
+
+
 def validate_results(results: Sequence[AuditResultItem | dict], *, target: FrozenTarget, inputs: Sequence[FrozenInput]) -> dict:
     """Results are attributed by explicit clause ID, never output position."""
     input_ids = {item.file_version_id for item in inputs}
@@ -310,7 +494,7 @@ def validate_results(results: Sequence[AuditResultItem | dict], *, target: Froze
         if isinstance(override, Mapping) and not data.get("severity_reason"):
             # Re-validating an already graded result reproduces the same override.
             data["severity_reason"] = override.get("reason")
-        checked = AuditResultItem.model_validate(data).model_dump(mode="json")
+        checked = _validated_item(data)
         for source in (checked.get("evidence") or {}).get("sources") or []:
             locator = source["locator"]
             try:
@@ -322,7 +506,9 @@ def validate_results(results: Sequence[AuditResultItem | dict], *, target: Froze
                 if referenced is not None and referenced not in references:
                     raise ValueError("result_invalid_file_reference")
         rule = next(row for row in target.rules["rules"] if row.get("id") == clause)
-        by_clause[clause] = {**_graded(checked, rule), "file_version_id": target.file_version_id, "evidence_file_version_ids": list(references)}
+        checked = _graded(checked, rule)
+        _freeze_points(checked, references, rule.get("rule_to_check") or "", target.file_version_id)
+        by_clause[clause] = {**checked, "file_version_id": target.file_version_id, "evidence_file_version_ids": list(references)}
     findings, coverage = [], []
     for clause in clause_ids(target.rules):
         mapped = clause in target.binding.entrypoints
@@ -340,6 +526,7 @@ def validate_results(results: Sequence[AuditResultItem | dict], *, target: Froze
                     "item": "",
                     "priority": "",
                     "suggestions": "Checker returned no result.",
+                    "diagnostic_points": [{"kind": "execution_failed", "point_id": "execution", "sources": []}],
                     "evidence_file_version_ids": [target.file_version_id],
                 }
             )

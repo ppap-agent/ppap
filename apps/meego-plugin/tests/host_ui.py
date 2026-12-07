@@ -423,6 +423,73 @@ def test_review_searches_whole_round_and_returns_to_same_clause(browser, dist, w
         page.close()
 
 
+@pytest.mark.parametrize("supplier_actions", [True, False])
+def test_copy_rectification_uses_only_evidenced_supplier_actions(browser, dist, supplier_actions):
+    page = host_page(browser, 922)
+    try:
+        case = WorkItem(page, dist, active=False)
+        page.add_init_script("""
+            Object.defineProperty(navigator, 'clipboard', {value: {
+                writeText: async text => { window.copiedRectification = text; }
+            }});
+            window.JSSDK.toast = {success: async () => {}};
+        """)
+        checks = case.details["task"]["files"][0]["audit"]["checks"]
+        sources = checks[-1]["evidence"]
+        replace = {
+            "point_id": "wrong-part",
+            "kind": "wrong_document",
+            "action_kind": "supply",
+            "instruction": "换交零件号 b75-X 的《图纸》；当前提交的零件号为 B75-X。",
+            "obligation_key": ["document", "wrong_document", "图纸", "b75-X", "ref-v1"],
+            "sources": sources,
+        }
+        complete = {
+            "point_id": "missing-field",
+            "kind": "missing_required_field",
+            "action_kind": "complete_field",
+            "instruction": "在所示原件位置写明检验频次。",
+            "obligation_key": ["missing_required_field", "CP:13", "检验频次", "plan-v1", "missing-field"],
+            "sources": sources[:1],
+        }
+        checks[-1]["diagnostic_actions"] = [
+            *([replace] if supplier_actions else []),
+            {"point_id": "unread", "kind": "unread", "action_kind": "reread", "instruction": "系统未读清。", "sources": sources},
+        ]
+        checks[0]["diagnostic_actions"] = []
+        if supplier_actions:
+            checks[-2]["diagnostic_actions"] = [replace, complete]
+            checks[-3]["diagnostic_actions"] = [{**complete, "instruction": "已推翻的动作不外发。"}]
+            checks[-3]["review"] = {"judgment": "disagree", "next_step": "旧复核文字不外发。"}
+        case.open()
+        page.get_by_role("button", name="查看待处理").click()
+        if supplier_actions:
+            page.get_by_role("textbox", name="搜索本轮检查项").fill("CP:14")
+            page.locator('[data-clause="CP:14"]').click()
+            issue = page.get_by_role("article", name="检查项详情")
+            expect(issue.get_by_text(replace["instruction"], exact=True)).to_be_visible()
+            page.get_by_role("button", name="返回问题列表").click()
+        page.get_by_role("button", name="更多操作").click()
+        copy = page.get_by_text("复制整改清单", exact=True)
+        if not supplier_actions:
+            expect(copy).to_have_count(0)
+        else:
+            copy.click()
+            page.wait_for_function("window.copiedRectification")
+            copied = page.evaluate("window.copiedRectification")
+            assert copied.startswith("PPAP-1 · 已核验的整改与核对事项")
+            assert copied.count(replace["instruction"]) == 1
+            assert copied.count(complete["instruction"]) == 1
+            assert "送审控制计划.xlsx · 数据!A1" in copied
+            assert "冻结比对件.xlsx · 数据!B5" in copied
+            assert "CP:13" in copied and "CP:14" in copied
+            for excluded in ("比对此处取值", "检查要求", "系统未读清", "已推翻的动作", "旧复核文字"):
+                assert excluded not in copied
+        case.checked()
+    finally:
+        page.close()
+
+
 def test_button_cold_session_does_not_read_audit_before_connection(browser, dist):
     page = host_page(browser, 375)
     try:

@@ -3,9 +3,9 @@
 import re
 import unicodedata
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 
+from audit.checker_lib.uaes.diagnostic_sites import occurrence
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.inspection_release import read_releases
 from audit.checker_lib.uaes.resources.warrant import (
@@ -29,6 +29,7 @@ from audit.checker_lib.uaes.resources.warrant import (
     RESULTS,
     RESULTS_AREA,
     SAFETY,
+    SEAL,
     SIGNATURE,
     SUBSTANCES,
     SUPPLIER_AREA,
@@ -39,10 +40,11 @@ from audit.checker_lib.uaes.resources.warrant import (
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS
 from audit.checker_lib.uaes.warrant import ReferenceIssue, WarrantFacts, read_form
 from audit.clauses import Verdict, clause, na, ng
-from audit.contracts import SupplyNeed
+from audit.contracts import DiagnosticPoint, EvidenceSource, MismatchPoint, UnreadPoint
 from audit.engine.rule_engine import Decision, GuardStop
 from audit.engine.rule_engine.context import unable as unread_field
 from audit.kinds import PpapDocumentType
+from audit.tools.audit_diagnostics import condition_failure, diagnosed, missing_document, wrong_document
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name
 from audit.tools.compare import compact
 from audit.tools.form_fields import FormFields, filled, presence, selected
@@ -99,15 +101,30 @@ _SUBMISSION_DATA = re.compile(
 )
 
 
-def field_requirements(failed: list[str], unknown: list[str], passed: str, notes: list[str] | None = None) -> Verdict:
+def field_point(source: WarrantFacts, name: str, label: str, state: bool | None, reason: str) -> DiagnosticPoint | None:
+    receipts = source.sources_for(name)
+    if state is None:
+        return UnreadPoint(point_id=name, scope=label, reason=reason, sources=receipts) if receipts else None
+    # A page or a field label can witness a violation, but is not necessarily the cell to edit.
+    return condition_failure(point_id=name, requirement=label, observation=reason, sources=receipts)
+
+
+def explain_fields(result: Verdict, fields: FormFields, source: WarrantFacts, *, extra=(), complete: bool = True) -> Verdict:
+    points = [field_point(source, *issue) for issue in fields.issues]
+    return diagnosed(result, *points, *extra, complete=complete and len(fields.issues) == len(fields.failed) + len(fields.unknown))
+
+
+def field_requirements(fields: FormFields, source: WarrantFacts, passed: str, notes: list[str] | None = None) -> Verdict:
     """`notes` are reminders that do not decide the clause; they are added to whatever the conclusion is."""
     extra = "".join(f"{note.rstrip('。')}。" for note in notes or ())
-    return require(
+    failed, unknown = fields.failed, fields.unknown
+    result = require(
         False if failed else None if unknown else True,
         passed=passed + extra,
         failed=_SUBJECT + "；".join(failed) + "。" + extra,
         unknown=f"未能从{_SUBJECT}原件辨识{'、'.join(unknown)}，需人工复核。" + extra,
     )
+    return explain_fields(result, fields, source)
 
 
 # PSW:1: a field holding only one of these words has a value, with a reminder naming the field.
@@ -122,35 +139,33 @@ def clause_1(source: WarrantFacts) -> Verdict:
     def inspect_reference(value: str) -> None:
         text = unicodedata.normalize("NFKC", value.strip())
         if compact(text) in PLACEHOLDERS:
-            failed.append(f"说明/解释/备注栏只填占位词“{value}”，没有实质内容")
+            fields.issue(*EXPLANATION, False, f"说明/解释/备注栏只填占位词“{value}”，没有实质内容")
             return
         if compact(text) in _NO_POINTER or re.fullmatch(r"[■█⬛]+", text):
-            failed.append(f"说明/解释/备注栏“{value}”未提供具体内容")
+            fields.issue(*EXPLANATION, False, f"说明/解释/备注栏“{value}”未提供具体内容")
             return
         # Stop at actual, independently readable submission data. A number in a filename or a page is not data.
         if has_data(text):
             return
         if not re.search(r"见|参[见照阅]|附[页件表录]|详述于|参考|attachment|appendix|annex|\bsee\b|[.]pdf|[.]xlsx?|!", text, re.I):
-            unknown.append("说明栏有文字但未核实具体提交信息：“" + value + "”")
+            fields.issue(*EXPLANATION, None, "说明栏有文字但未核实具体提交信息：“" + value + "”")
             return
 
         reference = source.read_reference(value)
         if isinstance(reference, ReferenceIssue):
-            problems = failed if reference.state == "missing" else unknown
-            problems.append(reference.reason)
+            (fields.failed if reference.state == "missing" else fields.unknown).append(reference.reason)
             return
         actual, location = reference.text, reference.location
         fact = next((line.strip() for line in actual.splitlines() if has_data(line)), None)
         if fact:
             source.witness(reference.locator, fact, reference.version)
         elif not actual.strip() or compact(actual) in PLACEHOLDERS:
-            source.witness(reference.locator, actual or "空白", reference.version)
-            failed.append(f"说明栏所指{location}为空或只有占位词，没有具体数据")
+            source.field_witness(EXPLANATION[0], reference.locator, actual or "空白", version=reference.version)
+            fields.issue(*EXPLANATION, False, f"说明栏所指{location}为空或只有占位词，没有具体数据")
         else:
-            unknown.append(f"说明栏所指{location}未能确认本次提交的具体数据")
+            fields.issue(*EXPLANATION, None, f"说明栏所指{location}未能确认本次提交的具体数据")
 
     fields = FormFields(source.transcription(), source.note)
-    failed, unknown = fields.failed, fields.unknown
     pending: list[str] = []
     options = (fields.raw.get(REASON[0]) or {}).get("options") or []
     exempt = any(option.get("checked") is True and any(word in compact(option.get("label")) for word in ("首次提交", "initialsubmission")) for option in options)
@@ -171,9 +186,9 @@ def clause_1(source: WarrantFacts) -> Verdict:
         # A number in the template instruction is not the submitted weight.
         numbers = list(re.finditer(r"(?<![.\dA-Za-z])[-+]?(\d+)(?:\.(\d+))?\s*kg(?![A-Za-z])", text, re.I))
         if len(numbers) > 1:
-            unknown.append(f"净重栏有多个数值：“{weight}”")
+            fields.issue(*WEIGHT, None, f"净重栏有多个数值：“{weight}”")
         elif not numbers:
-            failed.append(f"零件净重“{weight}”没有可对应的数值与单位kg")
+            fields.issue(*WEIGHT, False, f"零件净重“{weight}”没有可对应的数值与单位kg")
         else:
             number = numbers[0]
             printed = " ".join(filter(None, (declaration, text)))
@@ -183,14 +198,14 @@ def clause_1(source: WarrantFacts) -> Verdict:
                 )
                 words = {**_CN_DIGITS, "one": "1", "two": "2", "three": "3", "four": "4", "five": "5"}
                 if not places or raw_weight.get("display_unknown"):
-                    unknown.append("净重模板规定的小数位与实际显示位数")
+                    fields.issue(*WEIGHT, None, "净重模板规定的小数位与实际显示位数")
                 else:
                     count = next(v.casefold() for v in places.groups() if v is not None)
                     if len(number[2] or "") < int(words.get(count, count)):
-                        failed.append(f"零件净重“{number[0]}”不满足模板“{places[0]}”")
+                        fields.issue(*WEIGHT, False, f"零件净重“{number[0]}”不满足模板“{places[0]}”")
                     source.note(WEIGHT[0], f"{weight}；{declaration or places[0]}")
             elif "precision_as_written" in raw_weight and declaration is None:
-                unknown.append("模板净重栏的小数位规定看不清")
+                fields.issue(*WEIGHT, None, "模板净重栏的小数位规定看不清")
     for name, label in (ORDER, TOOLING):
         # Only a template without the field exempts it; an unread field stays unknown.
         if (fields.raw.get(name) or {}).get("present") is not False:
@@ -200,13 +215,12 @@ def clause_1(source: WarrantFacts) -> Verdict:
         if explanation is not None:
             inspect_reference(explanation)
     exemption = "；首次提交，其他工程更改按豁免处理" if exempt else ""
-    return field_requirements(failed, unknown, f"零件身份、工程更改级别及两个日期、零件净重、说明栏均已填写，安全及政府条例恰好勾选一项{exemption}。", pending)
+    return field_requirements(fields, source, f"零件身份、工程更改级别及两个日期、零件净重、说明栏均已填写，安全及政府条例恰好勾选一项{exemption}。", pending)
 
 
 @clause("PSW:2", title="供方和买方资料材料申报及IMDS", formats=FORMATS, read=read_form)
 def clause_2(source: WarrantFacts) -> Verdict:
     fields = FormFields(source.transcription(), source.note)
-    failed, unknown = fields.failed, fields.unknown
     if fields.require(*SUPPLIER_AREA, presence):
         fields.require(*SUPPLIER_NAME, filled, blank=HOLLOW)
     if fields.require(*CUSTOMER_AREA, presence):
@@ -214,7 +228,7 @@ def clause_2(source: WarrantFacts) -> Verdict:
             fields.require(name, label, filled, blank=HOLLOW)
     fields.require(*SUBSTANCES, selected, exactly_one=True)
     fields.require(*IMDS, filled, blank=HOLLOW)
-    return field_requirements(failed, unknown, "供方公司名称、买方三项资料、材料信息恰好勾选一项与IMDS均已填写。")
+    return field_requirements(fields, source, "供方公司名称、买方三项资料、材料信息恰好勾选一项与IMDS均已填写。")
 
 
 @clause("PSW:3", title="供方代表手写签字印章与联系信息", formats=FORMATS, read=read_form)
@@ -226,7 +240,9 @@ def clause_3(source: WarrantFacts) -> Verdict:
     name, label = SIGNATURE
     if (fields.raw.get(name) or {}).get("present") is False:
         source.note(name, "未见供方代表签字栏")
-        return ng("零件提交保证书中缺少供方代表签字字段。", None)
+        msg = "零件提交保证书中缺少供方代表签字字段。"
+        # The independent seal check has not run. Do not imply that the missing signature is the only defect.
+        return diagnosed(ng(msg, None), field_point(source, name, label, False, msg))
     contact, invalid, errors = [], [], []
     # Contact details are reported, but the conclusion rests on the signature field, the handwriting and the seal.
     decided_failed, decided_unknown = len(failed), len(unknown)
@@ -251,6 +267,7 @@ def clause_3(source: WarrantFacts) -> Verdict:
     incomplete = [*failed[decided_failed:], *invalid]
     unclear = unknown[decided_unknown:]
     del failed[decided_failed:], unknown[decided_unknown:]
+    fields.issues.clear()  # The contact block is advisory; it never becomes a required correction.
     notes = []
     if incomplete:
         notes.append("另：签署区联系信息不完整：" + "、".join(incomplete) + "，请补全（不影响本条结论）")
@@ -269,9 +286,9 @@ def clause_3(source: WarrantFacts) -> Verdict:
         if signed is False:
             if not source.has_transcribed_roles:
                 source.note(name, signature.get("value") or "签署线未见手写笔迹")
-            failed.append(f"{label}没有手写签名")
+            fields.issue(name, label, False, f"{label}没有手写签名")
         elif signed is None:
-            unknown.append(f"{label}是否手写")
+            fields.issue(name, label, None, f"{label}是否手写")
     try:
         seen = source.seal()
     except GuardStop as stop:
@@ -281,59 +298,58 @@ def clause_3(source: WarrantFacts) -> Verdict:
             raise
         seen = None
     if seen is False:
-        failed.append("原件上未找到印章")
+        fields.issue(*SEAL, False, "原件上未找到印章")
     elif seen is None:
-        unknown.append("原件上是否有印章")
+        fields.issue(*SEAL, None, "原件上是否有印章")
     extra = "".join(f"{note}。" for note in notes)
     if errors:
         defect = "；已证实：" + "；".join(failed) if failed else ""
         return Verdict("ERR", "；".join(dict.fromkeys(message.rstrip("。") for message in errors)) + defect + "。" + extra, None)
     if failed and unknown:
-        return ng("零件提交保证书" + "；".join(failed) + "。另未核实：" + "、".join(unknown) + "。" + extra, None)
+        return explain_fields(ng("零件提交保证书" + "；".join(failed) + "。另未核实：" + "、".join(unknown) + "。" + extra, None), fields, source)
     written = f"，签署区{'、'.join(contact)}" if contact else ""
-    return field_requirements(failed, unknown, f"零件提交保证书有供方代表手写签字和印章{written}。", notes)
+    return field_requirements(fields, source, f"零件提交保证书有供方代表手写签字和印章{written}。", notes)
 
 
 @clause("PSW:4", title="提交原因选择与其它说明", formats=FORMATS, read=read_form)
 def clause_4(source: WarrantFacts) -> Verdict:
     fields = FormFields(source.transcription(), source.note)
-    failed, unknown = fields.failed, fields.unknown
     name, label = REASON
     if (fields.raw.get(name) or {}).get("present") is False:
         source.note(name, f"未见{label}字段")
-        return ng("零件提交保证书缺少“提交原因”字段。", None)
+        msg = "零件提交保证书缺少“提交原因”字段。"
+        return diagnosed(ng(msg, None), field_point(source, *REASON, False, msg), complete=True)
     checked = fields.require(name, label, selected)
     options = (fields.raw.get(name) or {}).get("options") or []
     if any(option.get("checked") is None and any(word in compact(option.get("label")) for word in OTHER) for option in options):
         # An unresolved checkbox only matters if its own conditional requirement could fail.
         if filled(fields.raw.get(REASON_OTHER[0]) or {}, REASON_OTHER[1], blank=HOLLOW).satisfied is not True:
-            unknown.append("是否勾选其它且须填写说明")
+            fields.issue(name, label, None, "是否勾选其它且须填写说明")
     if checked is not None:
         if not checked:
-            return ng("零件提交保证书“提交原因”没有勾选任何选项。", None)
+            msg = "零件提交保证书“提交原因”没有勾选任何选项。"
+            return diagnosed(ng(msg, None), field_point(source, *REASON, False, msg), complete=True)
         if any(word in compact(option.get("label")) for option in checked for word in OTHER):
             fields.require(*REASON_OTHER, filled, blank=HOLLOW)
     other = any(word in compact(option.get("label")) for option in checked or [] for word in OTHER)
-    return field_requirements(
-        failed, unknown, "提交原因已勾选（" + "、".join(str(option.get("label") or "").strip() for option in checked or []) + "）" + ("，“其它”的说明已填写。" if other else "。")
-    )
+    return field_requirements(fields, source, "提交原因已勾选（" + "、".join(str(option.get("label") or "").strip() for option in checked or []) + "）" + ("，“其它”的说明已填写。" if other else "。"))
 
 
 @clause("PSW:5", title="提交等级同义合并后唯一勾选", formats=FORMATS, read=read_form)
 def clause_5(source: WarrantFacts) -> Verdict:
     fields = FormFields(source.transcription(), source.note)
-    failed, unknown = fields.failed, fields.unknown
     name, label = LEVEL
     if (fields.raw.get(name) or {}).get("present") is False:
         source.note(name, f"未见{label}字段")
-        return ng("零件提交保证书缺少“要求提交的等级”字段。", None)
+        msg = "零件提交保证书缺少“要求提交的等级”字段。"
+        return diagnosed(ng(msg, None), field_point(source, *LEVEL, False, msg), complete=True)
 
     def level(label: str) -> str:
         match = _PSW_LEVEL.search(unicodedata.normalize("NFKC", label))
         return _CN_DIGITS.get(match[1], match[1]) if match else compact(label)
 
     checked = fields.require(name, label, selected, exactly_one=True, key=level)
-    return field_requirements(failed, unknown, "要求提交的等级同义合并后恰好勾选一项：" + "、".join(str(option.get("label") or "") for option in checked or []) + "。")
+    return field_requirements(fields, source, "要求提交的等级同义合并后恰好勾选一项：" + "、".join(str(option.get("label") or "") for option in checked or []) + "。")
 
 
 @clause("PSW:6", title="提交结果四项结论与偏差依据", formats=FORMATS, read=read_form)
@@ -341,54 +357,77 @@ def clause_6(source: WarrantFacts) -> Verdict:
     facts = source.transcription()
     area = facts.get(RESULTS_AREA[0]) or {}
     if area.get("present") is False:
-        return ng("零件提交保证书没有“提交结果”区。", None)
+        msg = "零件提交保证书没有“提交结果”区。"
+        return diagnosed(ng(msg, None), field_point(source, *RESULTS_AREA, False, msg))
     if area.get("present") is None:
         raise unread_field("未能从零件提交保证书原件辨识“提交结果”区，需人工复核。")
     missing, unknown, rejected = [], [], []
+    points: list[DiagnosticPoint | None] = []
+    rejected_keys: list[str] = []
     rejected_fields: list[str] = []
     for name, label in RESULTS.items():
         result = facts.get(name) or {}
         value = str(result.get("value") or "").strip()
         if result.get("present") is False:
             missing.append(f"{label}（未设该项）")
+            points.append(field_point(source, name, label, False, missing[-1]))
         elif value and rejection(value) is True:
+            rejected_keys.append(name)
             rejected.append(f"{label}“{value}”")
             rejected_fields.append(label)
             source.note(name, value)
         elif value and rejection(value) is None:
             source.note(name, value)
             unknown.append(f"{label}“{value}”是否明示不合格")
+            points.append(field_point(source, name, label, None, unknown[-1]))
         elif result.get("checked") is True or (value and compact(value) not in PLACEHOLDERS):
             source.note(name, value or "已勾选")
         elif result.get("checked") is False:
             source.note(name, "未勾选")
             missing.append(f"{label}未勾选、无明确取值")
+            points.append(field_point(source, name, label, False, missing[-1]))
         else:
             unknown.append(label)
+            points.append(field_point(source, name, label, None, unknown[-1]))
     rejected += [f"提交结果区写有“{text}”" for text in source.result_lines if compact(text) in {"ng", "不合格", "不满足"}]
     meets = facts.get(MEETS[0]) or {}
     verdict = None
     if meets.get("present") is False:
         missing.append("“这些结果满足所有图样和规范要求”一项（未设该项）")
+        points.append(field_point(source, *MEETS, False, missing[-1]))
     elif meets.get("present") is None or any(option.get("checked") is None for option in meets.get("options") or []):
         unknown.append("“这些结果满足所有图样和规范要求”的是/否勾选")
+        points.append(field_point(source, *MEETS, None, unknown[-1]))
     else:
         checked = [compact(option.get("label")) for option in meets.get("options") or [] if option.get("checked") is True]
         source.note(MEETS[0], "、".join(checked) or "未勾选")
         if len(checked) != 1:
             missing.append("“这些结果满足所有图样和规范要求”" + ("未勾选“是”或“否”，结论缺失" if not checked else "同时勾选了“是”和“否”"))
+            points.append(field_point(source, *MEETS, False, missing[-1]))
         elif checked[0] in {"yes", "是", "no", "否"}:
             verdict = checked[0] in {"yes", "是"}
         else:
             unknown.append("“这些结果满足所有图样和规范要求”的已选项不是可确认的“是”或“否”")
+            points.append(field_point(source, *MEETS, None, unknown[-1]))
     if verdict is True and rejected:
-        return ng("零件提交保证书结论与结果矛盾：勾选“是”（满足所有要求），但" + "、".join(rejected) + "。", None)
+        answer = source.sources_for(MEETS[0])
+        for key, description in zip(rejected_keys, rejected):
+            operands = source.sources_for(key)
+            points.append(
+                condition_failure(point_id=f"conclusion:{key}", requirement="提交结论与各项结果一致", observation=f"勾选满足所有要求，但{description}", sources=(*answer, *operands))
+                if answer and operands
+                else None
+            )
+        result = ng("零件提交保证书结论与结果矛盾：勾选“是”（满足所有要求），但" + "、".join(rejected) + "。", None)
+        return diagnosed(result, *points, complete=len(rejected_keys) == len(rejected))
     filled_results = require(
         False if missing else None if unknown else True,
         passed="提交结果区四项结果均已勾选或取值，结论勾选“是”，结果中没有不合格项。",
         failed="零件提交保证书提交结果区不完整：" + "；".join(missing) + "。",
         unknown=f"未能从零件提交保证书原件辨识{'、'.join(unknown)}，需人工复核。",
     )
+    # An incomplete form can fail before any independently applicable approval is read.
+    filled_results = diagnosed(filled_results, *points, complete=verdict is True and not rejected)
     if filled_results.status == "NG":
         return filled_results
     if verdict is False or rejected:
@@ -397,11 +436,12 @@ def clause_6(source: WarrantFacts) -> Verdict:
         if not approvals:
             if has_unavailable_counterpart(source.batch, (*_APPROVAL_KINDS, *_APPROVAL_NAMES), customer="UAES"):
                 return Verdict("ERR", "同批次有未能读取的原件，不能确认顾客工程批准或偏差许可是否已提交。", None)
-            return ng(
+            missing_approval = ng(
                 "零件提交保证书未获偏差即提交：" + ("勾选“否”（不满足所有要求）" if verdict is False else "、".join(rejected)) + "，同批次没有顾客工程批准或偏差许可。",
                 None,
-                supply=SupplyNeed(kind="missing", document="顾客工程批准或偏差许可"),
+                diagnostic_points=(missing_document("顾客工程批准或偏差许可"),),
             )
+            return diagnosed(missing_approval, *points, complete=not unknown)
         if filled_results.status != "PASS":
             return filled_results
         if rejected_fields and len(rejected_fields) == len(rejected):
@@ -447,10 +487,12 @@ def clause_7(source: WarrantFacts) -> Verdict:
     failures = [f"零件提交保证书{item}" for item in fields.failed]
     unsure = [f"零件提交保证书未能辨识“{item}”" for item in fields.unknown]
     matched: list[str] = []
+    mismatches: list[DiagnosticPoint | None] = []
     errors = ["同批次另有未能读取的原件，不能核全控制计划"] if unavailable_plan else []
-    supply = None
 
-    def unique(entries: list[tuple[str, Place]], key: Callable[[str], str], label: str, document: str, cite: Callable[[str], str]) -> tuple[str, Place] | None:
+    def unique(
+        entries: list[tuple[str, Place]], key: Callable[[str], str], label: str, document: str, cite: Callable[[Place], EvidenceSource | None]
+    ) -> tuple[str, Place, EvidenceSource | None] | None:
         located: dict[str, tuple[str, Place]] = {}
         for value, where in entries:
             if compact(value) not in PLACEHOLDERS and value.strip() not in HOLLOW:
@@ -459,15 +501,23 @@ def clause_7(source: WarrantFacts) -> Verdict:
             unsure.append(f"{document}表头未能读出唯一的{label}（读到：{'、'.join(value for value, _place in entries) or '无'}）")
         for value, where in located.values():
             try:
-                cite(where)
+                receipt = cite(where)
             except GuardStop as exc:
                 if exc.decision != Decision.UNABLE:
                     raise
                 unsure.append(f"{document}的{label}未能定位原件：{exc.message.rstrip('。')}")
             else:
                 if len(located) == 1:
-                    return value, where
+                    return value, where, receipt
         return None
+
+    def mismatch(key: str, label: str, ours: str, theirs: str, actual: EvidenceSource | None) -> MismatchPoint | None:
+        first = source.sources_for(key)
+        if not first or not actual or first[0].locator == actual.locator:
+            return None
+        return MismatchPoint(
+            point_id=occurrence(key, (first[0], actual)), field=label, expected_role="零件提交保证书", expected=ours, actual_role="同批控制计划", actual=theirs, sources=(first[0], actual, *first[1:])
+        )
 
     for plan in plans:
         document = f"控制计划《{original_name(plan)}》"
@@ -482,14 +532,18 @@ def clause_7(source: WarrantFacts) -> Verdict:
             ):
                 identified = unique(header["number"], _identity, "零件号", document, cite)
                 if identified is not None and number is not None:
-                    theirs, where = identified
+                    theirs, where, actual = identified
                     if _identity(number) != _identity(theirs):
-                        supply = supply or SupplyNeed(kind="source_mismatch", document="控制计划", part_number=number, found_part_number=theirs)
+                        if actual:
+                            basis = source.sources_for("customer_part_number")
+                            mismatches.append(wrong_document("控制计划", part_number=number, found=theirs, source=actual, expected=basis[0] if len(basis) == 1 else None))
+                        else:
+                            mismatches.append(None)
                         failures.append(f"客户零件号“{number}”与{where}零件号“{theirs}”不一致（比对源错配）")
                 named = unique(header["name"], compact, "零件名称", document, cite)
                 if named is None or name is None:
                     continue
-                title, at = named
+                title, at, actual = named
                 ours, other = compact(name), compact(title)
 
                 # Compare complete printed alternatives. Never discard differentiating letters or numbers.
@@ -504,6 +558,7 @@ def clause_7(source: WarrantFacts) -> Verdict:
                 elif ours in other or other in ours:
                     unsure.append(f"零件名称“{name}”与{at}“{title}”字面不同、一方包含另一方，是否属简称扩展")
                 else:
+                    mismatches.append(mismatch("part_name", "零件名称", name, title, actual))
                     failures.append(f"零件名称“{name}”与{at}“{title}”不一致")
         except GuardStop as exc:
             if exc.decision == Decision.UNABLE:
@@ -525,4 +580,4 @@ def clause_7(source: WarrantFacts) -> Verdict:
         failed=defect + ("。另未核实：" + "；".join(unsure) if unsure else "") + "。",
         unknown="；".join(unsure) + "，需人工判断。",
     )
-    return replace(result, supply=supply)
+    return explain_fields(result, fields, source, extra=mismatches, complete=not unsure)

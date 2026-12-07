@@ -7,10 +7,10 @@ from fastapi.testclient import TestClient
 from product.identity import Resource
 
 
-def client_for(*, tenant="tenant", authenticated=True, creator="reader"):
+def client_for(*, tenant="tenant", authenticated=True, creator="reader", finding=None):
     store = Mock()
     store.resource.return_value = Resource("round", "tenant", "audit_round", created_by=creator)
-    store.get_round.side_effect = lambda identity, *, read_view=False, principal=None: {"id": identity}
+    store.get_round.side_effect = lambda identity, *, read_view=False, principal=None: {"id": identity, "inputs": [{"file_version_id": "a"}], "findings": [finding] if finding else []}
     store.save_review.side_effect = lambda principal, identity, *args, **kwargs: {"id": identity}
     principal = SimpleNamespace(user_id="reader", tenant_id=tenant) if authenticated else None
     app = FastAPI()
@@ -29,3 +29,20 @@ def test_the_enterprise_reads_a_round_and_only_its_creator_reviews_it():
         assert client.put("/rounds/round/reviews", json=body).status_code == expected
     assert client_for(creator="colleague").get("/rounds/round").status_code == 200
     assert client_for(tenant="other").get("/rounds/round").status_code == 403
+
+
+def test_round_does_not_export_private_diagnostic_operands_through_the_raw_finding():
+    semantic = {
+        "sources": [{"file_version_id": "a", "excerpt": "可见"}, {"file_version_id": "another-round", "excerpt": "不可公开的值"}],
+        "diagnostic_schema_version": "1",
+        "diagnostic_points": [{"point_id": "x", "actual": "不可公开的值"}],
+        "deep_review": {"decision": "amended", "reason": "复核了证据", "program_status": "NG", "patches": [{"original_source": {"excerpt": "不可公开的值"}}]},
+    }
+    client = client_for(finding={"status": "NG", "locator": {"file_version_id": "a", "semantic": semantic}})
+    assert client.get("/rounds/round").json()["findings"][0] == {
+        "status": "NG",
+        "locator": {
+            "file_version_id": "a",
+            "semantic": {"sources": [{"file_version_id": "a", "excerpt": "可见"}], "deep_review": {"decision": "amended", "reason": "复核了证据", "program_status": "NG"}},
+        },
+    }

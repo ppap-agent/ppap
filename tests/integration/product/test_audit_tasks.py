@@ -2384,3 +2384,54 @@ def test_a_committed_deep_result_adds_no_charge(matched_task, deep_offered, stat
     finally:
         client.close()
         http.close()
+
+
+@pytest.mark.parametrize("case", ["legacy", "typed", "wrong_rule"])
+def test_leased_audit_result_cannot_publish_unverified_remediation(matched_task, case):
+    client, worker, path, _body, rule = matched_task
+    accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 0))
+    assert accepted.status_code == 201, accepted.text
+    task = accepted.json()
+    version = task["files"][0]["file"]["id"]
+    job = worker.claim_job("diagnostic-commit")
+    anchor = {"kind": "structure", "file_version_id": version, "locator": {"kind": "xlsx_cell", "sheet": "控制计划", "cell": "B2"}, "excerpt": ""}
+    point = {"kind": "missing_required_field", "point_id": "part", "field": "零件号", "sources": [anchor]}
+    semantic = {
+        "rule_version_id": rule["id"],
+        "clause_id": "1",
+        "rule_text": "该值应从冻结条文读取，不从结果取得",
+        "sources": [anchor],
+        "supply": {"kind": "missing", "document": "不应出现的旧补件动作"},
+    }
+    if case != "legacy":
+        semantic.update(
+            diagnostic_schema_version="1",
+            diagnostic_complete=True,
+            diagnostic_points=[point, {**point, "point_id": "foreign", "sources": [{**anchor, "file_version_id": str(uuid.uuid4())}]}, {"kind": "invented", "sources": []}],
+        )
+    if case == "wrong_rule":
+        semantic["rule_version_id"] = str(uuid.uuid4())
+    finding = {
+        "item_key": f"{version}:rule:1",
+        "classification": "身份",
+        "item": "必须填写零件号",
+        "priority": "P0",
+        "status": "NG",
+        "suggestions": "原判保留；不能从这句文字生成整改。",
+        "locator": {"file_version_id": version, "rule_item_id": "1", "semantic": semantic},
+    }
+    assert worker.complete_job(job, "diagnostic-commit", {"findings": [finding], "coverage": {}}, "succeeded")
+    with worker._conn() as conn:
+        stored = conn.execute("SELECT status, suggestions, locator FROM product.findings WHERE round_id = %s", (job.round_id,)).fetchone()
+    assert stored[0:2] == ("NG", finding["suggestions"])
+    saved = stored[2]["semantic"]
+    assert saved["diagnostic_schema_version"] == "1" and not saved["diagnostic_complete"]
+    assert "supply" not in saved
+    assert [p["kind"] for p in saved["diagnostic_points"]] == (["missing_required_field", "diagnostic_unavailable"] if case == "typed" else ["diagnostic_unavailable"])
+    check = client.get(path).json()["files"][0]["audit"]["checks"][0]
+    actions = [row for row in check["diagnostic_actions"] if row["action_kind"] != "reread"]
+    assert [row["point_id"] for row in actions] == (["part"] if case == "typed" else [])
+    if case == "wrong_rule":
+        assert saved["sources"] == [] and check["evidence"] == []
+    if case == "typed":
+        assert actions[0]["sources"][0]["locator"] == anchor["locator"]

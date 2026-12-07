@@ -19,15 +19,17 @@ from documents.original import Original
 from documents.pdf import PdfSpec
 from documents.table.address import ref
 
+from audit.checker_lib.uaes.diagnostic_sites import native_pdf_locator
 from audit.checker_lib.uaes.resources.inspection import CUSTOMER_MARKERS, OK_VALUES, REJECT_VALUES, SIGNATURE_MARKERS
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, cell_text, filled_cells, open_tables, required_section, sheet_extent
 from audit.clauses import Finish
-from audit.contracts import GroupContextInput
+from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.tools.batch import version_of
 from audit.tools.compare import Interval, compact
+from audit.tools.read import evidence_source
 from audit.tools.visual import transcribe
 
 _NUMBER = r"[-+]?\d+(?:\.\d+)?"
@@ -194,10 +196,22 @@ class InspectionReports:
         self.cite_sheet_names()
         return sheets
 
-    def cite_sheet_names(self) -> None:
+    def cite_sheet_names(self) -> tuple[EvidenceSource, ...]:
+        sources = []
         if self.doc.path.suffix.lower() != ".pdf" and self.tables.scope.workbook is not None:
             for sheet in self.tables.scope.workbook.worksheets:
-                self.tables.reads.record({"kind": "xlsx_range", "sheet": sheet.title, "start": "A1", "end": "A1", "fact": "worksheet_title"}, sheet.title)
+                source = evidence_source(self.doc.file_version_id, {"kind": "xlsx_range", "sheet": sheet.title, "start": "A1", "end": "A1", "fact": "worksheet_title"}, sheet.title)
+                sources.append(source)
+            self.tables.reads.include(sources)
+        return tuple(sources)
+
+    def report_inventory(self) -> tuple[EvidenceSource, ...]:
+        """Titles alone witness this inventory only when every worksheet identifies exactly one report kind."""
+        sources = self.cite_sheet_names()
+        for source in sources:
+            if sum(name in compact(source.excerpt) or english in compact(source.excerpt) for name, english in self.report_titles.items()) != 1:
+                return ()
+        return sources
 
     def confirm_cover_identity(self, part: str) -> str:
         ctx = self.tables.scope
@@ -349,7 +363,7 @@ class InspectionReports:
                 cache[report.sheet.title] = None
         return cache[report.sheet.title]
 
-    def identity(self) -> tuple[str, str]:
+    def identity(self, witnesses: dict[str, dict[str, EvidenceSource]] | None = None) -> tuple[str, str]:
         ctx = self.tables.scope
         parts: set[str] = set()
         names: set[str] = set()
@@ -362,10 +376,14 @@ class InspectionReports:
                     # "零件号/Subject Number" is the same field on the F-PU-207 form (product owner, 2026-12-04).
                     if match and compact(match.group(1)) in {compact("Part Number/零件号"), compact("零件号/Subject Number")}:
                         parts.add(match.group(2).strip())
-                        self.tables.cite(sheet, cell.row_index, cell.col_index)
+                        site = self.tables.cite(sheet, cell.row_index, cell.col_index)
+                        if witnesses is not None:
+                            witnesses.setdefault("part", {}).setdefault(match.group(2).strip(), site)
                     if match and compact(match.group(1)) == compact("Part Name/零件名称"):
                         names.add(match.group(2).strip())
-                        self.tables.cite(sheet, cell.row_index, cell.col_index)
+                        site = self.tables.cite(sheet, cell.row_index, cell.col_index)
+                        if witnesses is not None:
+                            witnesses.setdefault("name", {}).setdefault(match.group(2).strip(), site)
         return "、".join(sorted(parts)) or "未写", "、".join(sorted(names)) or "未写"
 
     def release(self, item: Any, report_part: str) -> tuple[str, str, str, bool] | None:
@@ -398,7 +416,7 @@ class InspectionReports:
                         if compact(label) == "公司名称name":
                             supplier = (row[col + 1] or "").strip()
                             if supplier and (box := table.rows[index].cells[col + 1]):
-                                self.tables.reads.record({"kind": "pdf_region", "page": 1, "bbox": list(box)}, supplier, version_of(item))
+                                self.tables.reads.record(native_pdf_locator(page, box), supplier, version_of(item))
                         if "uaesconditionofapproval/remark" in compact(label):
                             # Separate the printed footer from the customer remark, not arbitrary document words.
                             comment = re.split(r"UAES\s+Condition\s+of\s+approval\s*/\s*remark", label, flags=re.I)[-1]
@@ -406,11 +424,11 @@ class InspectionReports:
                             remark = re.sub(r"\s*\d{4}[./-]\d{1,2}[./-]\d{1,2}\s*$", "", remark).strip()
                             box = table.rows[index].cells[col]
                             if box and remark:
-                                self.tables.reads.record({"kind": "pdf_region", "page": 1, "bbox": list(box)}, remark, version_of(item))
+                                self.tables.reads.record(native_pdf_locator(page, box), remark, version_of(item))
                         if re.search(r"批准\s*[:：]\s*[^\s:：]+\s+\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", label or ""):
                             approved = True
                             if box := table.rows[index].cells[col]:
-                                self.tables.reads.record({"kind": "pdf_region", "page": 1, "bbox": list(box)}, label, version_of(item))
+                                self.tables.reads.record(native_pdf_locator(page, box), label, version_of(item))
                         if compact(label).rstrip(".") not in {"零件号", "partno", "partnumber", "零件号partno", "零件号partnumber"}:
                             continue
                         part = (row[col + 1] or "").strip()
@@ -427,7 +445,7 @@ class InspectionReports:
             # it may cover more than one part. Don't infer non-coverage from the heading alone.
             if report_part and report_part != part and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(report_part)}(?![A-Za-z0-9_.-])", page.get_text()):
                 return None
-            self.tables.reads.record({"kind": "pdf_region", "page": 1, "bbox": list(box)}, part, version_of(item))
+            self.tables.reads.record(native_pdf_locator(page, box), part, version_of(item))
             return part, supplier, remark, approved and uaes
 
     def supplier(self, report: Report) -> str | None:

@@ -98,6 +98,7 @@ class FormLabels:
     scope: ClauseScope | None
     conversion: AuditEvidence | None = None
     conversion_gap: str = ""
+    searched: tuple[EvidenceSource, ...] = ()
 
 
 def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: PdfSpec, rows: int, columns: int) -> FormLabels:
@@ -123,21 +124,32 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
             if source not in sources:
                 sources.append(source)
         unread = missing_fields and has_unread_content(data, unread_visual=has_word_headers_or_media(doc.path))
-        return FormLabels(tuple(sources), tuple(missing_fields), "unknown" if unread else None, True, None)
+        body_scope = (evidence_source(doc.file_version_id, {"kind": "file_version", "part": "word/document.xml"}, "已检查正文及表格中的标签"),) if missing_fields and not unread else ()
+        return FormLabels(tuple(sources), tuple(missing_fields), "unknown" if unread else None, True, None, searched=body_scope)
 
     scope = ClauseScope()
     title_source = None
     signers: dict[str, EvidenceSource] = {}
     ops = DefaultExcelOps()
+    searched: list[EvidenceSource] = []
+    conversion_search_clipped = False
     with table_view(doc, layout) as (book, conversion, gap):
         for sheet in book.worksheets if book else ():
             # Roles may be horizontal or vertical. Only combine the final signature block
             # of one report, never roles from another worksheet or an earlier data table.
+            last_row, last_column = sheet.max_row, sheet.max_column
+            if suffix == ".pdf":
+                conversion_search_clipped |= last_row > rows or last_column > columns
+                last_row, last_column = min(rows, last_row), min(columns, last_column)
+            else:
+                # Native Excel uses a sparse cell iterator; a large empty gap does not require walking the rectangle.
+                region = {"kind": "xlsx_range", "sheet": sheet.title, "start": "A1", "end": ref(last_row, last_column)}
+                searched.append(evidence_source(doc.file_version_id, region, "已检查报告标题和签署区栏目"))
             block: dict[str, EvidenceSource] = {}
             sheet_title = None
             active_row = None
             hits: dict[str, EvidenceSource] = {}
-            for row, column in ops.iter_filled_cell_positions(sheet, row_min=1, row_max=min(rows, sheet.max_row), col_min=1, col_max=min(columns, sheet.max_column)):
+            for row, column in ops.iter_filled_cell_positions(sheet, row_min=1, row_max=last_row, col_min=1, col_max=last_column):
                 cell = sheet.cell(row, column)
                 text = compact(cell.value)
                 if row != active_row:
@@ -169,6 +181,7 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
     native_complete = False
     unbound_roles = False
     for page, text in enumerate(pages, 1):
+        searched.append(evidence_source(doc.file_version_id, {"kind": "pdf_page", "page": page}, "已检查原页文字标签"))
         lines = [compact(line) for line in text.splitlines()]
         page_labels = {label for label in labels if any(line.startswith(compact(label)) for line in lines)}
         if compact(title) in compact(text):
@@ -199,4 +212,7 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
     uncertain = unread_text_reason(doc.path) if missing else None
     if missing and unbound_roles:
         uncertain = "另页有署名标签，但不能证明属于本报告"
-    return FormLabels(tuple(read), missing, uncertain, False, scope, conversion, "" if native_complete else gap)
+    if missing and conversion_search_clipped and not uncertain:
+        uncertain = "转换后表格超出读取范围，不能确认原件缺失"
+    absence_scope = tuple(searched) if missing and not (gap or uncertain) else ()
+    return FormLabels(tuple(read), missing, uncertain, False, scope, conversion, "" if native_complete else gap, absence_scope)

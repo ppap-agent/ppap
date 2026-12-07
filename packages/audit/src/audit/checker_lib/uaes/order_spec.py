@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from documents.model_access import ModelUnavailable
@@ -23,6 +23,7 @@ from audit.clause_scope import ClauseScope
 from audit.clauses import ClauseReadError, UnreadableOriginal, Verdict
 from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import GuardStop
+from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.compare import all_of, any_of
 from audit.tools.visual import VisualFactsUnavailable, is_present, transcribe
 
@@ -107,6 +108,7 @@ class MarkInventory:
     unreadable_imprint: str = ""
     all_roles_inventoried: bool = False
     failure: str = ""
+    witnesses: dict[str, tuple[EvidenceSource, ...]] = field(default_factory=dict)
 
 
 def _unavailable(exc: Exception) -> bool:
@@ -129,6 +131,9 @@ def _office_signatures(item: AuditInput) -> tuple[MarkInventory | Verdict, tuple
         "受控章或供方签署栏合同章已核实，供需双方均签字且无空白责任栏。" if covered and signed and seal else "供需双方责任签署栏尚未全部核实。",
         blank_slot="存在已设但空白未签的供需责任签署栏，签署不闭环。" if reading.state("blank") == "present" else "",
         unreadable_imprint="原件存在疑似印迹但章内标识不可辨，请人工复核。" if reading.state("unreadable_imprint") == "present" else "",
+        witnesses={
+            key: visual_witnesses(reading.sources, key, val) for key, val in {**{name: False for name in (*IMPRINT_ROLES, *SIGNATURE_ROLES)}, "blank": True, "unreadable_imprint": True}.items()
+        },
     ), reading.sources
 
 
@@ -173,6 +178,7 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
     # Pages with an unconfirmed [responsibility slot, imprint].
     doubted: tuple[list[int], list[int]] = ([], [])
     failures: list[Exception] = []
+    blank_sources, unclear_imprints, slot_pages, seal_pages = [], [], [], []
     with fitz.open(path) as doc:
         count = len(doc)
         # Inventory every native page before any model call; never send a scanned or rotated page.
@@ -256,26 +262,28 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                     elif not local_read(page, box, kind, state):
                         doubt[1] = True
                         continue
-                    witness({"kind": "pdf_region", "page": n, "bbox": list(box), "fact": kind}, f"{raw}：{state}", visual=True)
-                    verified.append((kind, state, box))
+                    source = witness({"kind": "pdf_region", "page": n, "bbox": list(box), "fact": kind}, f"{raw}：{state}", visual=True)
+                    verified.append((kind, state, box, source))
                 # Conflicting observations at the same located slot cannot prove it is signed OR blank.
-                for kind, state, box in verified:
+                for kind, state, box, source in verified:
                     if kind in SIGNER_LABELS:
-                        if any(k == kind and s != state and (b & box).get_area() > 0.5 * min(b.get_area(), box.get_area()) for k, s, b in verified):
+                        if any(k == kind and s != state and (b & box).get_area() > 0.5 * min(b.get_area(), box.get_area()) for k, s, b, _ in verified):
                             doubt[0] = True
                         elif state == "blank":
+                            blank_sources.append(source)
                             blanks.append(f"第{n}页{'供方' if kind == 'supplier_slot' else '需方'}责任签署栏空白未签")
                         else:
                             signed.add(kind)
                     else:
                         if kind == "unreadable_stamp":
                             suspect.append(n)
+                            unclear_imprints.append(source)
                         else:
                             seals.setdefault(kind, n)
                 # A native role-labelled signature field that the visual inventory missed is an unconfirmed slot on this
                 # page; mere mentions of suppliers in technical prose do not count.
                 for text, rect in native_roles[n]:
-                    if any(t in label_text(text) for t in ("签字", "签名", "签署", "signature")) and not any(kind in SIGNER_LABELS and box.intersects(rect) for kind, _, box in verified):
+                    if any(t in label_text(text) for t in ("签字", "签名", "签署", "signature")) and not any(kind in SIGNER_LABELS and box.intersects(rect) for kind, _, box, _ in verified):
                         doubt[0] = True
                 # The page's slots are inventoried only by "absent" with no slot listed, or "present" with slots
                 # listed (each confirmed above); "unclear", another answer or a contradiction stays unconfirmed.
@@ -289,7 +297,11 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                     else:
                         bucket.add(n)
                 slots = "有未核实处" if doubt[0] else "未设" if party == "absent" else "均已核实"
-                witness({"kind": "pdf_page", "page": n}, f"本页已看过：供需责任签署栏{slots}；印迹{'有未核实处' if doubt[1] else '均已核实'}", visual=True)
+                page_source = witness({"kind": "pdf_page", "page": n}, f"本页已看过：供需责任签署栏{slots}；印迹{'有未核实处' if doubt[1] else '均已核实'}", visual=True)
+                if not doubt[0]:
+                    slot_pages.append(page_source)
+                if not doubt[1]:
+                    seal_pages.append(page_source)
                 if blanks or suspect:
                     break
             if blanks or suspect or failures:
@@ -334,6 +346,12 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
         blank_slot="；".join(blanks) + "，签署不闭环" + note + "。" if blanks else "",
         unreadable_imprint=f"第{suspect[0]}页已定位疑似印迹，章内受控或合同标识不可辨，请人工复核。" if suspect else "",
         all_roles_inventoried=all_roles,
+        witnesses={
+            "blank": tuple(blank_sources),
+            "unreadable_imprint": tuple(unclear_imprints),
+            **{key: tuple(seal_pages) for key in IMPRINT_ROLES if seal_known},
+            **{key: tuple(slot_pages) for key in SIGNATURE_ROLES if all_roles},
+        },
         failure="原件图像请求失败，未据此判定无章或未签" + note + "。" if failures and not _unavailable(failures[0]) else "",
     )
 

@@ -4,6 +4,7 @@
 // conclusion, never a mix of rounds; this file only relates that round to today's attachments.
 import { bucket, checkerUnavailable, openCount, pendingCount, pendingNote, reviewOf } from './model';
 import type { Attachment, Check, Task, TaskFile } from './model';
+import { frozenReviewFiles } from './review-evidence';
 
 export type DocState = 'unsupported' | 'new' | 'added' | 'matching' | 'confirm' | 'running' | 'done' | 'failed' | 'reference' | 'no_rule' | 'unavailable' | 'unread' | 'removed';
 
@@ -231,22 +232,31 @@ export function openTotals(task: Task | null): { open: number; pending: number }
   };
 }
 
-/** A plain-text list a quality engineer can send to the supplier as it is. */
-export function rectification(view: Standing): string {
-  const lines: string[] = [];
-  const byFile = new Map<string, OpenIssue[]>();
-  // A result the reviewer overruled is not something to send back to the supplier.
-  const overruled = (check: Check) => ['disagree', 'manual-satisfied'].includes(reviewOf(check)?.judgment || '');
-  view.issues.filter(issue => bucket(issue.check) === 'NG' && !overruled(issue.check)).forEach(issue => byFile.set(issue.row.file.original_filename, [...(byFile.get(issue.row.file.original_filename) || []), issue]));
-  for (const [name, list] of byFile) {
-    lines.push(`【${name}】`);
-    list.forEach((issue, index) => {
-      const review = reviewOf(issue.check);
-      lines.push(`${index + 1}. ${issue.check.rule_item.rule_to_check}`);
-      const why = issue.check.finding?.suggestions || issue.check.finding?.classification;
-      if (why) lines.push(`   问题：${why}`);
-      if (review?.next_step) lines.push(`   要求：${review.next_step}`);
-    });
+/** Copy only the server's supplier actions; historical prose remains in the finding, not the checklist. */
+export function rectification(task: Task, view: Standing): string {
+  const files = new Map(frozenReviewFiles(task).map(({ file }) => [file.id, file.original_filename]));
+  const entries = new Map<string | symbol, { instruction: string; clauses: Set<string>; sources: Map<string, string> }>();
+  for (const { check } of view.issues) {
+    if (bucket(check) !== 'NG' || ['disagree', 'manual-satisfied'].includes(reviewOf(check)?.judgment ?? '')) continue;
+    for (const action of check.diagnostic_actions ?? []) {
+      if (!['supply', 'complete_field', 'verify'].includes(action.action_kind)) continue;
+      const identity = action.obligation_key?.length ? JSON.stringify(action.obligation_key) : Symbol();
+      const entry = entries.get(identity) ?? { instruction: action.instruction, clauses: new Set<string>(), sources: new Map<string, string>() };
+      entry.clauses.add(check.rule_item.id);
+      for (const source of action.sources) {
+        const name = files.get(source.file_version_id);
+        if (name && source.label) {
+          entry.sources.set(JSON.stringify([source.file_version_id, source.locator]), `${name} · ${source.label}`);
+        }
+      }
+      entries.set(identity, entry);
+    }
   }
-  return lines.join('\n');
+  if (!entries.size) return '';
+  const items = [...entries.values()].map(({ instruction, clauses, sources }, i) => [
+    `${i + 1}. ${instruction}`,
+    `   条款：${[...clauses].join('、')}`,
+    ...[...sources.values()].map(source => `   依据：${source}`),
+  ].join('\n'));
+  return [`${task.number} · 已核验的整改与核对事项`, ...items].join('\n\n');
 }

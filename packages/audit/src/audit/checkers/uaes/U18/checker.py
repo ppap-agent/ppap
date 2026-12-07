@@ -1,5 +1,8 @@
 """UAES component traceability. Inspect the areas and separately establish supplier sign-off."""
 
+from dataclasses import replace
+
+from audit.checker_lib.uaes.diagnostic_sites import occurrence
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.resources.traceability import (
     ANYWHERE,
@@ -9,6 +12,7 @@ from audit.checker_lib.uaes.resources.traceability import (
 from audit.checker_lib.uaes.traceability import LocateIssue, observe_marks, read_regions
 from audit.clauses import Verdict, clause, ng, unable
 from audit.contracts import GroupContextInput
+from audit.tools.audit_diagnostics import condition_failure, diagnosed
 from audit.tools.read import read_form_text
 from audit.tools.rules import require, rule_all
 from documents.original import Original
@@ -17,11 +21,13 @@ from documents.original import Original
 @clause("TRACE:1", title="供应商零件追溯表五个区域实质内容与供应商签章", formats=frozenset({".pdf", ".xls", ".xlsm", ".xlsx", ".docx"}))
 def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     reads = OriginalReads(doc)
-    regions = read_regions(doc, read_form_text(doc), reads, areas=TRACEABILITY_AREAS)
+    form = read_form_text(doc)
+    regions = read_regions(doc, form, reads, areas=TRACEABILITY_AREAS)
     if isinstance(regions, LocateIssue):
         # Only a missing table observed on a fully readable original is a defect.
         if regions.state == "absent":
-            content = ng(regions.reason, None)
+            scope = tuple(reads.record(area, inspected) for area, inspected in form.search_areas)
+            content = diagnosed(ng(regions.reason, None), condition_failure(point_id="trace-table", requirement="供应商零件追溯表", observation=regions.reason, sources=scope), complete=True)
         elif regions.state == "error":
             content = Verdict("ERR", regions.reason, None)
         else:
@@ -40,8 +46,16 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             unknown="。".join(problems),
         )
 
+        if content.status == "NG":
+            points = []
+            for kind, entries in (("region", regions.missing), ("hole", regions.holes), ("placeholder", regions.placeholders)):
+                for entry in entries:
+                    area, sources = regions.witnesses.get(entry, ("追溯区域", ()))
+                    points.append(condition_failure(point_id=occurrence(f"{kind}:{area}", sources), requirement=f"{area}有实质内容", observation=entry, sources=sources))
+            content = diagnosed(content, *points, complete=not regions.unread)
+
     # First locate marks in the whole original, then establish that each belongs to the required role.
-    absent, unknown, failure = observe_marks(
+    absent, unknown, failure, sign_sources = observe_marks(
         batch.by_audit_id[doc.file_version_id],
         reads,
         anywhere=ANYWHERE,
@@ -54,7 +68,11 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             reason += "；签署区读取失败：" + failure.reason
         elif unknown:
             reason += "；尚未核实" + "、".join(unknown)
-        sign = ng(reason, None)
+        sign = diagnosed(
+            ng(reason, None),
+            *(condition_failure(point_id=f"supplier:{field}", requirement=field, observation="代表供应商的签署栏缺少" + field, sources=sign_sources.get(field, ())) for field in absent),
+            complete=not (failure or unknown),
+        )
     elif failure:
         sign = Verdict(failure.status, "供应商签署栏的签字和印章未能读取：" + failure.reason, None)
     else:
@@ -67,4 +85,4 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     decision = rule_all(content, sign)
     # Both outcomes are useful to the supplier, even when one independent requirement already failed.
     reason = "；".join(f.reason.rstrip("。") for f in (content, sign)) + "。"
-    return Verdict(decision.status, reason, reads.evidence, scope=reads.scope)
+    return replace(decision, reason=reason, evidence=reads.evidence, scope=reads.scope, assertions=None)

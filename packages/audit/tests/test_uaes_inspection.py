@@ -39,10 +39,10 @@ def test_dimension_column_count_uses_only_columns_with_measured_values(tmp_path)
 def test_out_of_tolerance_item_needs_its_own_release_even_when_row_says_ok(tmp_path):
     path = original(tmp_path, values=(10, 11, 10))
     missing = clause_1(path)
-    assert missing.status == "NG" and missing.supply.document == "顾客工程批准或偏差许可"
+    assert missing.status == "NG" and next(p.document for p in missing.diagnostic_points if p.kind == "missing_document") == "顾客工程批准或偏差许可"
     assert any(src.excerpt == "11" for src in missing.evidence.sources)
     unread = clause_1(path, GroupContextInput(unavailable_files={"reference": "顾客工程批准"}))
-    assert unread.status == "UNABLE" and unread.supply is None
+    assert unread.status == "UNABLE" and not any(p.kind in {"missing_document", "wrong_document"} for p in unread.diagnostic_points)
 
 
 def test_all_four_reports_require_conforming_results_and_supplier_signatures(tmp_path):
@@ -61,9 +61,9 @@ def test_a_missing_report_and_a_measured_defect_are_both_reported(tmp_path):
 
 def test_bubble_drawing_absent_unavailable_and_present_but_unread(tmp_path):
     missing = clause_4(original(tmp_path))
-    assert missing.status == "NG" and missing.supply.part_number == "A1"
+    assert missing.status == "NG" and next(p.part_number for p in missing.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == "A1"
     unread = clause_4(original(tmp_path), GroupContextInput(unavailable_files={"reference": "气泡图"}))
-    assert unread.status == "UNABLE" and unread.supply is None
+    assert unread.status == "UNABLE" and not any(p.kind in {"missing_document", "wrong_document"} for p in unread.diagnostic_points)
     page = clause_4(original(tmp_path, bubble=True))
     assert page.status == "UNABLE" and "ISIR内工作表“气泡图”" in page.suggestions
 

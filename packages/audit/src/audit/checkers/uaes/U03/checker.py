@@ -5,6 +5,7 @@ from datetime import date
 from functools import partial
 from pathlib import Path
 
+from audit.checker_lib.uaes.diagnostic_sites import occurrence
 from audit.checker_lib.uaes.evidence import OriginalReads, add_sources
 from audit.checker_lib.uaes.lab_qualification import read_deadline
 from audit.checker_lib.uaes.resources.lab_certificate import (
@@ -25,12 +26,13 @@ from audit.checker_lib.uaes.resources.lab_certificate import (
 )
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import UnreadableOriginal, Verdict, clause, ng, ok, unable
-from audit.contracts import GroupContextInput
+from audit.contracts import DiagnosticPoint, EvidenceSource, GroupContextInput
 from audit.engine.checkers.date_utils import normalize_excel_date
+from audit.tools.audit_diagnostics import condition_failure, diagnosed, visual_witnesses
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, version_of
 from audit.tools.compare import all_of, any_of, compact, same_unique
 from audit.tools.label_binding import named_membership
-from audit.tools.read import read_form_text
+from audit.tools.read import evidence_source, read_form_text
 from audit.tools.visual import Presence, is_present
 from documents.original import Original
 
@@ -57,7 +59,8 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     marks: dict[str, Presence] = {}
     holder = None
     certificate_form = None
-    reports: list[tuple[str, set[str], date | None]] = []
+    reports: list[tuple[str, set[str], tuple[EvidenceSource, ...], date | None, tuple[EvidenceSource, ...]]] = []
+    points: list[DiagnosticPoint | None] = []
     visual_error = None
     failures: list[str] = []
     incomplete_batch = has_unavailable_counterpart(batch, LAB_REPORT_NAMES, customer="UAES")
@@ -75,7 +78,8 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         return replace(decision, evidence=add_sources(certificate.evidence, reads.sources, scope=certificate.scope), scope=certificate.scope)
 
     if deadline is not None and deadline <= today:
-        return finish(ng(f"实验室资质证书证书截止日期{deadline}不晚于当前日期，资质已到期。", None))
+        expired = condition_failure(point_id="certificate-validity", requirement="证书截止日期晚于审核日期", observation=f"原件截至{deadline}，审核日期为{today}", sources=certificate.deadline_sources)
+        return finish(diagnosed(ng(f"实验室资质证书证书截止日期{deadline}不晚于当前日期，资质已到期。", None), expired))
 
     reading, visual_error = read_visual_fields(batch.by_audit_id[doc.file_version_id], FIELDS, native=certificate.scope is None)
     reads.include(reading.sources)
@@ -99,11 +103,21 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         except UnreadableOriginal as exc:
             failures.append(f"同批报告{title}读取失败：{exc}")
             continue
-        issuers = set(form.field_values(ISSUER, cite)) - {""}
-        dates = [normalize_excel_date(value) for value in form.field_values(ISSUE_DATE, cite)]
+        issuer_sites: list[EvidenceSource] = []
+        date_sites: list[tuple[date | None, EvidenceSource]] = []
+
+        def cite_issuer(raw, loc, excerpt):
+            if raw:
+                issuer_sites.append(evidence_source(original.file_version_id, loc, excerpt))
+
+        def cite_date(raw, loc, excerpt):
+            date_sites.append((normalize_excel_date(raw), evidence_source(original.file_version_id, loc, excerpt)))
+
+        issuers = set(form.field_values(ISSUER, cite, bind=cite_issuer)) - {""}
+        dates = [normalize_excel_date(value) for value in form.field_values(ISSUE_DATE, cite, bind=cite_date)]
         if not issuers or not dates:
             form.cite_scope(cite)
-        reports.extend((title, issuers, day) for day in dict.fromkeys(dates or [None]))
+        reports.extend((title, issuers, tuple(issuer_sites), day, tuple(source for when, source in date_sites if when == day)) for day in dict.fromkeys(dates or [None]))
 
     def field(key: str, *, absent: str, illegible: str, unknown: str) -> tuple[bool | None, str]:
         observed = marks.get(key, "unknown")
@@ -121,23 +135,58 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         field("issuer_seal", absent="证书上没有发证机关印章", illegible="发证机关印章无法辨识", unknown="发证机关印章尚未能从原件核实"),
         field("lab_name", absent="被认可机构名称不可读", illegible="被认可机构名称不可读", unknown="被认可机构名称尚未能从原件核实"),
     ]
-    for title, issuers, issued_on in reports:
+    for key, (state, reason) in zip(("iso17025", "accreditation", "issuer_seal", "lab_name"), checks, strict=True):
+        if state is not False:
+            continue
+        if key == "accreditation":
+            # Listed marks are alternatives; never ask for each missing logo individually.
+            by_mark = [visual_witnesses(reading.sources, mark, False) for mark in MARKS]
+            sources = tuple(source for witnesses in by_mark for source in witnesses) if all(by_mark) else ()
+            requirement = "证书具有所列认可机构之一的有效认可标识"
+        else:
+            sources = visual_witnesses(reading.sources, key, False) if marks.get(key) == "absent" else ()
+            requirement = {"iso17025": "证书符合 ISO/IEC 17025 认可要求", "issuer_seal": "证书有发证机关的印章", "lab_name": "被认可的实验室名称可辨识"}[key]
+        points.append(condition_failure(point_id=key, requirement=requirement, observation=reason, sources=sources))
+    for title, issuers, issuer_sources, issued_on, report_date_sources in reports:
         if holder is None:
             checks.append((None, f"同批报告{title}的出具实验室需与证书人工比对（证书上的实验室名称未能读出）"))
         elif same_unique(issuers, (holder,), key=compact) is not True:
             issuer = next(iter(issuers)) if len(issuers) == 1 else None
+            exclusions: list[EvidenceSource] = []
             covered = (
-                named_membership(certificate_form, issuer, included=COVERAGE_INCLUDED, excluded=COVERAGE_EXCLUDED, scopes=COVERAGE_SCOPE, negative_predicates=COVERAGE_NEGATIVE, witness=reads.record)
+                named_membership(
+                    certificate_form,
+                    issuer,
+                    included=COVERAGE_INCLUDED,
+                    excluded=COVERAGE_EXCLUDED,
+                    scopes=COVERAGE_SCOPE,
+                    negative_predicates=COVERAGE_NEGATIVE,
+                    witness=reads.record,
+                    excluded_witness=lambda loc, value: exclusions.append(evidence_source(doc.file_version_id, loc, value)),
+                )
                 if certificate_form and issuer
                 else None
             )
             if covered is False:
+                pair = (*issuer_sources, *exclusions) if issuer_sources and exclusions else ()
+                points.append(
+                    condition_failure(point_id=occurrence("excluded-lab", pair), requirement="报告出具机构应在证书认可范围内", observation=f"报告出具机构“{issuer}”被证书明确排除", sources=pair)
+                )
                 checks.append((False, f"证书明确排除同批报告《{title}》的出具实验室“{issuer}”，不覆盖该报告"))
             elif covered is None:
                 checks.append((None, f"同批报告{title}中未读到唯一对应的实验室名称“{holder}”，是否为同一实验室（含子公司、事业部对应）需人工比对"))
         if issued_on is None:
             checks.append((None, f"同批报告{title}的签发日期尚未核实"))
         elif deadline is not None and issued_on > deadline:
+            dates_evidence = (*certificate.deadline_sources, *report_date_sources) if certificate.deadline_sources and report_date_sources else ()
+            points.append(
+                condition_failure(
+                    point_id=occurrence("report-within-validity", dates_evidence),
+                    requirement="报告签发日期不晚于证书截止日期",
+                    observation=f"报告签发于{issued_on}，证书截至{deadline}",
+                    sources=dates_evidence,
+                )
+            )
             checks.append((False, f"同批报告{title}签发日期{issued_on}晚于证书截止日期{deadline}，证书失效"))
 
     satisfied = all_of(value for value, _ in checks)
@@ -145,13 +194,16 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         problems = "；".join(dict.fromkeys(reason for value, reason in checks if value is False))
         review = any(marks.get(key) == "unreadable" for key in ("iso17025", "issuer_seal", "lab_name")) or marks.get("lab_name") == "absent" or (recognized is False and "unreadable" in alternatives)
         deadline_gap = certificate.reason if deadline is None else ""
-        return finish(ng("实验室资质证书" + problems + ("，请人工复核" if review else "") + "。" + deadline_gap, None))
+        decision = ng("实验室资质证书" + problems + ("，请人工复核" if review else "") + "。" + deadline_gap, None)
+        return finish(
+            diagnosed(decision, *points, complete=deadline is not None and not (failures or incomplete_batch or certificate.conversion_gap) and all(state is not None for state, _reason in checks))
+        )
     if deadline is None:
         if visual_error is not None:
             return finish(replace(visual_error, reason=certificate.reason + "；印章与机构名称未能读取：" + visual_error.reason))
         return finish(unable(certificate.reason, None, fact_questions=certificate.questions, fact_evaluation=certificate.evaluation))
-    key = next((key for key in MARKS if marks.get(key) == "present"), None)
-    mark = ("其他明确的ILAC互认成员机构" if key == "other" else MARKS[key].split("（")[0]) if key else "尚未核实"
+    recognized_mark = next((key for key in MARKS if marks.get(key) == "present"), None)
+    mark = ("其他明确的ILAC互认成员机构" if recognized_mark == "other" else MARKS[recognized_mark].split("（")[0]) if recognized_mark else "尚未核实"
     basis = f"实验室资质证书截止日期{deadline}；认可标识：{mark}"
     if visual_error:
         return finish(replace(visual_error, reason=basis + "；印章与机构名称未能读取：" + visual_error.reason))

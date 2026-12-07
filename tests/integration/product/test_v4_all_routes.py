@@ -121,7 +121,13 @@ def test_each_source_accepts_and_freezes_its_actual_customer_checker(auth_store_
         if customer == "UAES":
             photo = next(identity for identity, (source, _, _) in originals.items() if source.entry_id == "U13")
             photo_findings = [finding for finding in round["findings"] if finding["locator"]["file_version_id"] == photo]
-            assert photo_findings and all(finding["status"] == "UNABLE" for finding in photo_findings), photo_findings
+            # PHOTO:1 checks the original file header, not the photographed
+            # subject. This fixture uploads actual PNG bytes without a model.
+            assert [(finding["item_key"], finding["status"]) for finding in photo_findings] == [(f"{photo}:rule:PHOTO:1", "PASS")], photo_findings
+            (evidence,) = photo_findings[0]["locator"]["semantic"]["sources"]
+            assert evidence["file_version_id"] == photo and evidence["role"] == "target"
+            assert evidence["locator"] == {"kind": "file_version", "bytes": "0-15"}
+            assert originals[photo][2][:8].hex(" ") in evidence["excerpt"]
         for _, original_path, data in originals.values():
             assert client.get(original_path + "/download").content == data
         with admin._conn() as conn:

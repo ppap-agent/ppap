@@ -102,7 +102,9 @@ class Product:
         if method == "GET" and self.audit and path == "/audit-tasks/" + self.audit["id"]:
             return response(200, self.audit)
         if method == "GET" and path == "/rounds/round-1":
-            return response(200, self.round)
+            return response(200, self.round if (params or {}).get("read_view") == "true" else {k: v for k, v in self.round.items() if k != "read_view"})
+        if method == "GET" and path == "/rounds/round-1/reviews/history":
+            return response(200, {"versions": []})
         if method == "GET" and path == "/rounds/round-1/signoff":
             return response(200, self.signoff)
         return response(404, {"error": "missing"})
@@ -403,6 +405,30 @@ def test_a_review_is_written_at_once_under_the_granted_scope():
     review = {"task_id": task, "request_id": str(uuid4()), "item_key": "k1", "judgment": "confirm", "rationale": "已核对原件", "next_step": ""}
     assert world.call("record_review", **review)["result"] == {"item_key": "k1", "saved": True}
     assert world.call("record_review", **review)["result"] == {"item_key": "k1", "saved": True}
+
+
+def test_result_summary_and_finding_share_the_checks_visible_diagnostic_action():
+    world = World("a.xlsx")
+    request = str(uuid4())
+    task = task_id_for("u", request)
+    world.call("prepare_audit", request_id=request, source="fld1", customer="UAES")
+    world.product.audit.update(state="completed", round_id="round-1", conclusion="NG")
+    action = {
+        "point_id": "part",
+        "kind": "missing_required_field",
+        "action_kind": "complete_field",
+        "instruction": "在原件中写明件号。",
+        "sources": [{"file_version_id": "ver-a.xlsx", "label": "Sheet1!B2"}],
+    }
+    world.product.round["read_view"] = {"files": [{"audit": {"checks": [{"review_item_key": "k1", "diagnostic_actions": [action]}]}}]}
+    summary = world.call("get_results", task_id=task)["result"]["findings"][0]
+    assert summary["diagnostic_actions"] == [{k: v for k, v in action.items() if k != "sources"}]
+    detail = world.call("get_finding", task_id=task, item_key="k1")["result"]["value"]
+    assert detail["diagnostic_actions"] == [action]
+    assert summary["status"] == detail["status"] == "NG"
+
+    del world.product.round["read_view"]
+    assert "diagnostic_actions" not in world.call("get_results", task_id=task)["result"]["findings"][0]
 
 
 def test_signing_off_is_proposed_for_the_person_who_ran_the_round_and_done_by_them_in_the_web():

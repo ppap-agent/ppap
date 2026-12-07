@@ -44,6 +44,8 @@ def test_missing_content_and_missing_signoff_are_both_reported(form):
     assert result.status == "NG"
     assert "“包装材料清单”实质内容" in result.suggestions and "没有供应商编制、审核、批准签署栏" in result.suggestions
     assert result.checks_performed >= 2
+    assert {p.point_id for p in result.diagnostic_points} >= {"slot:编制", "slot:批准"}
+    assert all(source in result.evidence.sources for point in result.diagnostic_points for source in point.sources)
     assert all(json.loads(s.locator)["file_version_id"].startswith("包装方案.") for s in result.evidence.sources)
 
 
@@ -116,6 +118,9 @@ def test_confirmed_missing_content_survives_a_technical_signature_failure(form, 
     assert result.status == "NG"
     assert "“包装材料清单”实质内容" in result.suggestions and "签字和印章未能读取" in result.suggestions
     assert "没有手写签字" not in result.suggestions
+    assert any(p.point_id.startswith("content:") for p in result.diagnostic_points)
+    assert not any(p.point_id.startswith("sign:") for p in result.diagnostic_points)
+    assert not result.diagnostic_complete
 
 
 def test_image_only_pdf_does_not_establish_absence(tmp_path):

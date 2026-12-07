@@ -45,8 +45,10 @@ class OriginalReads:
         self.doc = doc
         self.sources: list[EvidenceSource] = []
 
-    def record(self, locator: dict, value: object, version: str | None = None, *, visual: bool = False) -> None:
-        retain_source(self.sources, evidence_source(version or self.doc.file_version_id, locator, value, visual=visual))
+    def record(self, locator: dict, value: object, version: str | None = None, *, visual: bool = False) -> EvidenceSource:
+        source = evidence_source(version or self.doc.file_version_id, locator, value, visual=visual)
+        retain_source(self.sources, source)
+        return source
 
     def include(self, sources: Sequence[EvidenceSource]) -> None:
         for source in sources:

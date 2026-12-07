@@ -51,6 +51,10 @@
 
 规则组合：`audit.tools.rules.require(condition, passed=..., failed=..., unknown=...)` 给三值条件绑定理由；`rule_all(*requirements)` 合并同条款内的独立条件，保留所有未满足的理由。组合完成后由条款附上原件依据、范围和整改信息。传入的子条件不能各自携带这些输出元数据。全部子条件由 `require` 产生时，另记已得出真或假的断言数，不覆盖原证据检查数和扫描范围。混入旧式判定时不从其引文推算断言数。
 
+诊断随条件产生，不从中文原因反推字段。证实且有位置的空栏用 `require_field`；两个已绑定原件值用 `MismatchPoint`，条文本身的数值边界用 `OutOfRangePoint`。对已证实但没有唯一改动位置的要求，用 `condition_failure(point_id=..., requirement=..., observation=..., sources=...)`：例如已核范围确实缺少一项，或多个备选条件均有各自的反例。它只给核对建议，不给任何一个来源编辑权限。未读范围用 `UnreadPoint`；确认本轮缺少关联原件用 `missing_document`；确认已提交的是另一个完整件号时，用 `wrong_document` 并绑定实际件号的原件位置。不从错误描述逆推诊断。
+
+用 `diagnosed(result, *points, complete=...)` 附上同一次判定的证据，不改变状态。多项或双端比较缺一份见证，不拿另一处填空；有其他独立点则继续给出。引用须已在本条结果的原件依据中。只有相关不符合、未核范围及补件义务都有对应记录，才声明诊断完备。诊断不完备时保留原判及完整说明。
+
 UAES 表单在 `audit.checker_lib.uaes.tables` 中共用 `filled_cells(sheet)`、`cell_text(cell)` 和 `cited_cell(ctx, ws, row, column)`。它们分别用于筛选候选单元格、比较候选文本、取得合并区域的原件锚点与值。
 
 读取文件头和容器内图片数见 `documents.files.signature`。合并单元格与原件表格坐标见 `documents.table.reader`。检查结果的理由、判定与补件要求由条款函数给出。

@@ -380,7 +380,7 @@ class SourceAudit:
     def check(self, ith):
         self._evidence_sources = []
         completed = 0
-        questions, evaluation, supply, grade = [], None, None, (None, None)
+        questions, evaluation, grade = [], None, (None, None)
         try:
             if self.rule_checkers[ith] is None:
                 raise UnknownFact(self.resource.get("known_gaps", {}).get(self.clause_ids[ith], "此条款尚无可用的原件证据读取器，无法检查。"))
@@ -402,7 +402,6 @@ class SourceAudit:
         except MissingFact as exc:
             status, message = "NG", str(exc)
             completed = 1
-            supply = exc.need
         except GuardStop as exc:
             status, message = exc.status, exc.message
         except ModelUnavailable as exc:
@@ -434,7 +433,6 @@ class SourceAudit:
             checks_performed=completed,
             fact_questions=questions,
             fact_evaluation=evaluation,
-            supply=supply,
             severity=grade[0],
             severity_reason=grade[1],
         )

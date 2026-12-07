@@ -56,7 +56,15 @@ def test_count_and_indices_have_inclusive_bounds_and_independent_evidence(tmp_pa
     outcomes = (minimum_count_and_value(path), explicit_minimum_value(path))
     assert tuple(o.status for o in outcomes) == statuses
     assert all(o.evidence.sources for o in outcomes)
+    points = outcomes[0].diagnostic_points
+    assert [pt.field for pt in points] == (["读数次数"] if count < 125 else []) + (["Cpk"] if cpk < 1.33 else [])
+    for pt in points:
+        assert pt.kind == "out_of_range" and pt.value < pt.lower and pt.lower_inclusive and pt.upper is None
+        assert json.loads(pt.sources[0].locator)["cell"] == ("B5" if pt.field == "读数次数" else "B6")
     if ppk is None:
+        (absent,) = outcomes[1].diagnostic_points
+        assert absent.kind == "condition_failed"  # No measured Ppk: do not report a numerical violation or invent a cell to edit.
+        assert json.loads(absent.sources[0].locator)["cell"] == "A4"  # The statistics region actually inspected.
         assert "没有给出Ppk" in outcomes[1].suggestions
 
 
@@ -96,6 +104,13 @@ def test_exact_spec_uses_fields_not_derived_endpoints(tmp_path):
     result = complete_key_agreement(path, audit_batch(图纸=drawing))
     assert result.status == "NG"
     assert "相同上下限" in result.suggestions
+    assert {pt.field for pt in result.diagnostic_points} == {"阀芯外径：名义值", "阀芯外径：上公差", "阀芯外径：下公差"}
+    for pt in result.diagnostic_points:
+        assert pt.kind == "mismatch" and pt.expected_role == "图纸" and pt.actual_role == "研究页"
+        expected, measured, *_ = (json.loads(link.locator) for link in pt.sources)
+        assert expected["file_version_id"] == drawing.stem and measured["file_version_id"] == path.name
+        assert expected["cell"] in {"C3", "D3", "E3"} and measured["cell"] in {"B1", "B2"}
+
     assert any(json.loads(s.locator).get("file_version_id") == drawing.stem for s in result.evidence.sources)
 
 
@@ -103,11 +118,11 @@ def test_unread_submitted_plan_or_drawing_is_not_a_missing_one(tmp_path):
     path = source(tmp_path / "renamed.xlsx", {"能力认证报告": report()})
     absent = directory_marked_records(path)
     assert absent.status == "NG"
-    assert absent.supply is not None and absent.supply.kind == "missing"
+    assert any(p.kind == "missing_document" for p in absent.diagnostic_points)
     known_plan = directory_marked_records(path, GroupContextInput(unavailable_files={"submitted-but-unread": "E12"}))
-    assert known_plan.status == "ERR" and known_plan.supply is None
+    assert known_plan.status == "ERR" and not any(p.kind in {"missing_document", "wrong_document"} for p in known_plan.diagnostic_points)
     unknown_source = complete_key_agreement(path, GroupContextInput(unavailable_files={"submitted-but-unread": "unknown"}))
-    assert unknown_source.status == "UNABLE" and unknown_source.supply is None
+    assert unknown_source.status == "UNABLE" and not any(p.kind in {"missing_document", "wrong_document"} for p in unknown_source.diagnostic_points)
 
 
 def test_native_study_cites_measured_index_not_only_the_directory(tmp_path):
@@ -419,13 +434,24 @@ def test_reaction_evidence_must_exist_not_be_an_error_and_can_settle_the_branch(
     assert row_targets_or_plan(path).status == status
 
 
+def test_low_ppk_does_not_claim_complete_coverage_with_an_unread_study(tmp_path):
+    path = source(tmp_path / "split.xlsx", {"能力认证报告A": report(ppk=1.34), "能力认证报告B": [["标题未定位"]]})
+    result = explicit_minimum_value(path)
+    assert result.status == "NG" and not result.diagnostic_complete
+    assert [(p.kind, p.field) for p in result.diagnostic_points] == [("out_of_range", "Ppk")]
+
+
 def test_fill_can_mark_an_empty_cell_and_wrong_part_cannot_supply_a_study(tmp_path):
     pg = source(tmp_path / "pg.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯长度", "√", None, "定量"], ["阀芯外径", "√", "√", "定量"]]})
     research = report() + [["零件号", "Valve-OTHER"]]
     path = source(tmp_path / "missing.xlsx", {"目录": [["零件号", "Valve-X"], ["特性名称", "过程", "特性类型"], ["阀芯外径", "√", "定量"]], "研究": research})
     assert directory_marked_records(path, audit_batch(E12=pg)).status == "NG"
     pg = source(tmp_path / "only.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯外径", "√", "√", "定量"]]})
-    assert directory_and_record_coverage(path, audit_batch(E12=pg)).status == "NG"
+    outcome = directory_and_record_coverage(path, audit_batch(E12=pg))
+    assert outcome.status == "NG" and not outcome.diagnostic_complete
+    (point,) = outcome.diagnostic_points
+    assert point.kind == "mismatch" and (point.expected, point.actual) == ("Valve-X", "Valve-OTHER")
+    assert {(json.loads(ref.locator)["sheet"], ref.excerpt) for ref in point.sources} == {("目录", "Valve-X"), ("研究", "Valve-OTHER")}
 
 
 def test_known_spec_disagreement_survives_potential_additional_drawing(tmp_path):
@@ -467,7 +493,7 @@ def test_partial_related_pgqp1_cannot_close_coverage_or_erase_a_witness(tmp_path
     monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: ({(0, r, c): (1, [10, 10, 30, 30]) for r in range(1, 6) for c in range(1, 6)}, 1.0))
     outcome = clause_entry(target, audit_batch(E12=original))
     assert outcome.status == expected, outcome.suggestions
-    assert outcome.supply is None
+    assert not any(p.kind in {"missing_document", "wrong_document"} for p in outcome.diagnostic_points)
     if not complete:
         assert any("第2页未能定位表格" in item.message for item in outcome.evidence.diagnostics)
     if expected == "NG":
@@ -478,7 +504,7 @@ def test_missing_pgqp1_uses_the_documented_directory_part_for_both_clauses(tmp_p
     target = source(tmp_path / "study.xlsx", {"目录": [["零件号", "Valve-X"], ["特性名称"], ["阀芯外径"]], "研究": report()})
     for entry in (directory_marked_records, directory_and_record_coverage):
         outcome = entry(target)
-        assert outcome.status == "NG" and outcome.supply.part_number == "Valve-X"
+        assert outcome.status == "NG" and next(p.part_number for p in outcome.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == "Valve-X"
 
 
 @pytest.mark.parametrize(("complete", "reaction", "expected"), [(True, None, "PASS"), (False, None, "UNABLE"), (False, "隔离复验", "PASS")])

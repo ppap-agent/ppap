@@ -160,7 +160,12 @@ def test_independent_header_history_and_drawing_failures_are_retained_together(t
     assert "独立表头字段缺失" in item.suggestions
     assert "没有可用的独立变更履历记录" in item.suggestions
     assert "未提交图纸独立文件" in item.suggestions
-    assert item.supply is None  # Several independent failures cannot be represented as one missing file.
+    assert (
+        any(p.kind in {"missing_document", "wrong_document"} for p in item.diagnostic_points)
+        and next(p.document for p in item.diagnostic_points if p.kind == "missing_document") == "图纸"
+        and next(p.part_number for p in item.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == "TX-42"
+    )
+    assert {"change-history", "header:编制人"} <= {point.point_id for point in item.diagnostic_points}
 
 
 def _submit_workbook(path, sheets):
@@ -209,7 +214,7 @@ def test_technical_drawing_failure_keeps_error_and_includes_proved_independent_d
     assert item.status == "ERR"  # The incomplete technical check still prevents sign-off.
     assert "图纸身份或日期核查未完成" in item.suggestions and "已核实不符合" in item.suggestions
     assert "独立表头字段缺失" in item.suggestions and "没有可用的独立变更履历记录" in item.suggestions
-    assert item.supply is None and "未提交图纸" not in item.suggestions
+    assert not any(p.kind in {"missing_document", "wrong_document"} for p in item.diagnostic_points) and "未提交图纸" not in item.suggestions
 
 
 @pytest.mark.parametrize("fault", ["unreadable-section", "unreadable-identity"])

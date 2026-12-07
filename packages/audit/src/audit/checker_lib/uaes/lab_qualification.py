@@ -9,6 +9,7 @@ from datetime import date
 from documents.files.text_rows import pdf_page_text, scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
+from documents.table.address import ref
 
 from audit.checker_lib.source_facts import MissingFact, UnknownFact
 from audit.checker_lib.uaes.evidence import add_sources, original_evidence
@@ -34,6 +35,7 @@ class CertificateDeadline:
     questions: tuple[FactQuestion, ...] = ()
     evaluation: BooleanFactEvaluation | None = None
     field_observed: bool = False
+    deadline_sources: tuple[EvidenceSource, ...] = ()
 
 
 def _word_deadline(doc: Original, aliases: tuple[str, ...]) -> CertificateDeadline:
@@ -55,7 +57,11 @@ def _word_deadline(doc: Original, aliases: tuple[str, ...]) -> CertificateDeadli
     deadline = normalize_excel_date(value)
     if deadline is None:
         return CertificateDeadline(None, evidence, reason="认可证书的截止日期未能可靠识别，需人工复核。", field_observed=True)
-    return CertificateDeadline(deadline, evidence)
+    return CertificateDeadline(
+        deadline,
+        evidence,
+        deadline_sources=tuple(source for source in sources if source.excerpt.strip() == value or any(source.excerpt.rstrip().endswith(separator + value) for separator in (":", "：", ": ", "： "))),
+    )
 
 
 def read_deadline(doc: Original, *, aliases: tuple[str, ...], layout: PdfSpec, bounds: tuple[int, int]) -> CertificateDeadline:
@@ -72,8 +78,14 @@ def read_deadline(doc: Original, *, aliases: tuple[str, ...], layout: PdfSpec, b
             if scanned_pages(doc.path):
                 return CertificateDeadline(None, conversion or evidence, scope, reason="证书原件是扫描页面（没有文字层），检查程序不读取扫描件，需人工复核。")
             values = []
+            dated_sources: list[tuple[str, EvidenceSource]] = []
             for sheet in worksheets(scope) if book is not None else ():
-                values.extend(labelled_values(sheet, aliases, rows=min(sheet.ws.max_row, rows), columns=min(sheet.ws.max_column, columns)))
+
+                def cite(cell, value):
+                    locator = {"kind": "xlsx_cell", "sheet": sheet.title, "cell": ref(cell.row_index, cell.col_index)}
+                    dated_sources.append((value, evidence_source(doc.file_version_id, locator, cell.value())))
+
+                values.extend(labelled_values(sheet, aliases, rows=min(sheet.ws.max_row, rows), columns=min(sheet.ws.max_column, columns), witness=cite if suffix != "pdf" else None))
             if suffix != "pdf":
                 evidence = native_cell_evidence(scope, str(doc.path)) or evidence
             else:
@@ -85,13 +97,16 @@ def read_deadline(doc: Original, *, aliases: tuple[str, ...], layout: PdfSpec, b
                     for match in pattern.finditer(text):
                         values.append(re.sub(r"\s", "", match.group(1)))
                         observed.append(evidence_source(doc.file_version_id, {"kind": "pdf_page", "page": page}, match.group()))
+                        dated_sources.append((values[-1], observed[-1]))
                 evidence = add_sources(evidence, observed, scope=scope)
     except (FormInputError, OSError, RuntimeError, ValueError) as exc:
         carrier = "PDF" if suffix == "pdf" else "Excel"
         raise UnreadableOriginal(f"无法读取{carrier}原件，未取得审核结论。", evidence) from exc
     dates = {day for value in values if (day := normalize_excel_date(value)) is not None}
     if len(dates) == 1:
-        return CertificateDeadline(dates.pop(), evidence, scope, gap)
+        deadline = dates.pop()
+        anchors = tuple(source for raw, source in dated_sources if normalize_excel_date(raw) == deadline)
+        return CertificateDeadline(deadline, add_sources(evidence, anchors), scope, gap, deadline_sources=anchors)
     if dates:
         reason = f"原件写有多个截止日期（{'、'.join(sorted(map(str, dates)))}），尚不能确定证书截止日期，需人工复核。"
     else:

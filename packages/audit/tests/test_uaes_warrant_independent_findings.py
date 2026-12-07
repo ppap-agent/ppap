@@ -46,7 +46,10 @@ def test_exact_mismatch_and_its_coordinate_survive_an_unclear_peer(tmp_path, mis
     result = clause_7(doc, group(doc, *files))
 
     assert result.status == "NG"
-    assert result.supply and (result.supply.part_number, result.supply.found_part_number) == ("P-111", "P-999")
+    assert any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points) and (
+        next(p.part_number for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}),
+        next(p.found_part_number for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}),
+    ) == ("P-111", "P-999")
     assert "incomplete.xlsx" in result.suggestions and "另未核实" in result.suggestions
     assert "B2零件号“P-999”" in result.suggestions and "B1零件号" not in result.suggestions
     assert result.evidence
@@ -63,7 +66,7 @@ def test_unknown_part_identity_is_not_a_proved_mismatch_but_name_is_independent(
     result = clause_7(doc, group(doc, submission))
 
     assert result.status == expected
-    assert result.supply is None
+    assert not any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
     if expected == "NG":
         assert "Wheel housing”不一致" in result.suggestions
     elif expected == "UNABLE":
@@ -136,6 +139,9 @@ def test_verified_negative_needs_approval_even_if_another_result_is_unreadable(t
 
     assert result.status == expected
     if expected == "NG":
-        assert result.supply and result.supply.document == "顾客工程批准或偏差许可"
+        assert (
+            any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
+            and next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "顾客工程批准或偏差许可"
+        )
         assert "未获偏差即提交" in result.suggestions
         assert result.evidence and any(source.excerpt == "否" for source in result.evidence.sources)

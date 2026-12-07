@@ -13,15 +13,7 @@ import type { ReviewDraft } from './ReviewForm';
 
 const { Paragraph, Text, Title } = Typography;
 
-type Action = {
-  point_id: string;
-  instruction: string;
-  sources: Check['evidence'];
-  dependency_resolved?: boolean;
-  dependency_file_version_id?: string;
-  dependency_clause_id?: string;
-};
-type Props = { task: Task; row: TaskFile; check: Check & { diagnostic_actions?: Action[] }; position: number; stale: boolean; facts: FactView | null; reviewDrafts: Map<string, ReviewDraft>; onBack: () => void; backLabel?: string; onChanged: () => Promise<void>; onOpenClause?: (fileId: string, clauseId: string) => void };
+type Props = { task: Task; row: TaskFile; check: Check; position: number; stale: boolean; facts: FactView | null; reviewDrafts: Map<string, ReviewDraft>; onBack: () => void; backLabel?: string; onChanged: () => Promise<void>; onOpenClause?: (fileId: string, clauseId: string) => void };
 
 /** The original facts still to confirm for this clause. */
 export const openFacts = (facts: FactView | null, check: Check) => (facts?.questions ?? []).filter(question => !question.answered && check.review_item_key && question.item_keys.includes(check.review_item_key));

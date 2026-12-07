@@ -165,3 +165,28 @@ def test_read_error_cannot_hide_an_independently_proved_signing_defect(tmp_path,
     result = clause_1(path)
     assert (result.status, result.suggestions, result.checks_performed) == (status, reason, 1)
     assert result.evidence.sources[0].excerpt == "独立签署记录"
+
+
+@pytest.mark.parametrize(("controlled", "contract", "expected"), [(False, False, "NG"), (False, None, "UNABLE"), (False, True, "PASS")])
+def test_imprint_alternatives_make_one_obligation_and_require_both_negative_witnesses(tmp_path, monkeypatch, controlled, contract, expected):
+    path = tmp_path / "订货规范.xlsx"
+    book = Workbook()
+    book.active.append(["受控章", "供方合同章"])
+    book.save(path)
+    book.close()
+
+    def observe(_item, fields, witness, **_):
+        for cell, field, val in (("A1", "controlled", controlled), ("B1", "contract", contract)):
+            if val is not None:
+                witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": cell, "fact": field, "coverage": "complete", "observed_value": val}, "查验印章", visual=True)
+        return {"supplier": True, "customer": True, "blank": False, "unreadable_imprint": False, "controlled": controlled, "contract": contract}
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
+    result = clause_1(path)
+    assert result.status == expected
+    if expected == "NG":
+        (imprint,) = result.diagnostic_points
+        assert result.diagnostic_complete and imprint.kind == "condition_failed"
+        assert {json.loads(s.locator)["cell"] for s in imprint.sources} == {"A1", "B1"}
+    else:
+        assert not any(p.kind == "condition_failed" for p in result.diagnostic_points)

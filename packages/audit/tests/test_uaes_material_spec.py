@@ -46,6 +46,13 @@ def test_two_word_originals_cite_both_records(specification, tmp_path, grade, ex
     result, sources = check(specification, path)
     assert (result.status, result.checks_performed) == (expected, 5)
     assert [(loc["paragraph"], text) for loc, text in sources] == [(1, grade), (2, "STD 1")]
+    if expected == "NG":
+        (point,) = result.diagnostic_points
+        assert (point.kind, point.expected, point.actual) == ("mismatch", "AA", "BB")
+        assert [(json.loads(source.locator)["file_version_id"], json.loads(source.locator)["paragraph"]) for source in point.sources] == [(specification.name, 2), ("drawing-version", 1)]
+        assert result.diagnostic_complete
+    else:
+        assert not result.diagnostic_points
 
 
 def test_combined_field_cites_its_value_cell(specification, tmp_path):

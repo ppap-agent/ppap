@@ -8,6 +8,7 @@ discarded and the program result stays. The host merges only checked corrections
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -25,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 logger = logging.getLogger(__name__)
 
-Decision = Literal["confirmed", "corrected"]
+Decision = Literal["confirmed", "corrected", "amend_evidence"]
 Verdict = Literal["PASS", "NG", "NA", "UNABLE"]
 # Why one target was not deep-reviewed; it keeps its program result.
 DEGRADE_REASONS = frozenset({"deep_timeout", "deep_review_failed", "deep_review_invalid", "deep_input_missing"})
@@ -49,11 +50,24 @@ class CitedEvidence(BaseModel):
     excerpt: str = Field(min_length=1, max_length=500)
 
 
+class PointEdit(BaseModel):
+    """The program owns the point, source role and frozen locator. Pi proposes only a verbatim excerpt."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    point_id: str = Field(min_length=1)
+    source_index: int = Field(ge=0)
+    action: Literal["replace_excerpt", "add_excerpt", "narrow_to_cell"]
+    cell: str | None = None
+    excerpt: str = Field(min_length=1, max_length=500)
+
+
 class ClauseReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     clause_id: str = Field(min_length=1, max_length=256)
     decision: Decision
+    base_receipt: str | None = None
+    patches: list[PointEdit] = Field(default_factory=list)
     status: Verdict | None = None
     reason: str = Field(min_length=1, max_length=2000)
     evidence: list[CitedEvidence] = Field(default_factory=list, max_length=MAX_EVIDENCE)
@@ -92,6 +106,7 @@ class OriginalReader:
     """Reads frozen originals for excerpt checks. Each original is parsed at most once, also for files reviewed side by side."""
 
     def __init__(self, snapshot: ExecutionSnapshot, sources: Mapping[str, bytes], directory: Path) -> None:
+        self.snapshot = snapshot
         self.inputs = {item.file_version_id: item for item in snapshot.inputs}
         self.sources, self.directory = sources, directory
         self._parsed: dict[str, Any] = {}
@@ -129,12 +144,38 @@ class OriginalReader:
                 return sheet.cell(merged.min_row, merged.min_col).value
         return sheet[ref].value
 
-    def text_at(self, version: str, locator: Mapping[str, Any]) -> str | None:
+    def unique_operand_cell(self, version: str, area: Mapping[str, Any], cell: str, operand: str) -> bool:
+        """Find an exact (not normalized or fuzzy) original value inside the already-bound source range."""
+        from openpyxl.utils.cell import get_column_letter, range_boundaries
+
+        x1, y1, x2, y2 = range_boundaries(f"{area['start']}:{area['end']}")
+        if (x2 - x1 + 1) * (y2 - y1 + 1) > 4000:  # Same supported range as text_at.
+            return False
+        with self._lock:
+            book = self._open(version)
+            if not hasattr(book, "sheetnames") or area["sheet"] not in book.sheetnames:
+                return False
+            sheet = book[area["sheet"]]
+            found = False
+            for row in range(y1, y2 + 1):
+                for col in range(x1, x2 + 1):
+                    ref = f"{get_column_letter(col)}{row}"
+                    value = self._cell(sheet, ref)
+                    if value is not None and str(value) == operand:
+                        if ref != cell:
+                            return False
+                        found = True
+            return found
+
+    def text_at(self, version: str, locator: Mapping[str, Any], *, verbatim: bool = False) -> str | None:
         """The original text at a locator, or None when it cannot be read there."""
         with self._lock:
-            return self._text_at(version, locator)
+            return self._text_at(version, locator, verbatim=verbatim)
 
-    def _text_at(self, version: str, locator: Mapping[str, Any]) -> str | None:
+    def _text_at(self, version: str, locator: Mapping[str, Any], *, verbatim: bool) -> str | None:
+        def text(value):
+            return ("" if value is None else str(value)) if verbatim else _normalize(value)
+
         kind = _suffix(self.inputs[version].filename)
         opened = self._open(version)
         if locator["kind"] in {"xlsx_cell", "xlsx_range"}:
@@ -142,7 +183,7 @@ class OriginalReader:
                 return None
             sheet = opened[locator["sheet"]]
             if locator["kind"] == "xlsx_cell":
-                return _normalize(self._cell(sheet, locator["cell"]))
+                return text(self._cell(sheet, locator["cell"]))
             from openpyxl.utils.cell import range_boundaries
 
             low_col, low_row, high_col, high_row = range_boundaries(f"{locator['start']}:{locator['end']}")
@@ -150,22 +191,22 @@ class OriginalReader:
                 return None
             from openpyxl.utils import get_column_letter
 
-            return "".join(_normalize(self._cell(sheet, f"{get_column_letter(col)}{row}")) for row in range(low_row, high_row + 1) for col in range(low_col, high_col + 1))
+            return ("\0" if verbatim else "").join(text(self._cell(sheet, f"{get_column_letter(col)}{row}")) for row in range(low_row, high_row + 1) for col in range(low_col, high_col + 1))
         if locator["kind"] == "pdf_page":
             if kind != "pdf" or not 1 <= locator["page"] <= len(opened):
                 return None
-            return _normalize(opened[locator["page"] - 1])
+            return text(opened[locator["page"] - 1])
         if locator["kind"] == "docx_paragraph":
             if kind != "docx" or not 1 <= locator["paragraph"] <= len(opened.paragraphs):
                 return None
-            return _normalize(opened.paragraphs[locator["paragraph"] - 1].text)
+            return text(opened.paragraphs[locator["paragraph"] - 1].text)
         if locator["kind"] == "docx_cell":
             if kind != "docx" or not 1 <= locator["table"] <= len(opened.tables):
                 return None
             table = opened.tables[locator["table"] - 1]
             if not 1 <= locator["row"] <= len(table.rows) or not 1 <= locator["column"] <= len(table.columns):
                 return None
-            return _normalize(table.cell(locator["row"] - 1, locator["column"] - 1).text)
+            return text(table.cell(locator["row"] - 1, locator["column"] - 1).text)
         return None
 
 
@@ -176,7 +217,7 @@ def _typed_locator(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     return public_locator(dict(raw))
 
 
-def check_evidence(item: CitedEvidence, reader: OriginalReader, unavailable: frozenset[str]) -> tuple[dict[str, Any] | None, str]:
+def check_evidence(item: CitedEvidence, reader: OriginalReader, unavailable: frozenset[str], *, verbatim: bool = False) -> tuple[dict[str, Any] | None, str]:
     """A product EvidenceSource for one cited excerpt, or why it does not check out."""
     version = item.file_version_id
     if version not in reader.inputs or version in unavailable:
@@ -195,7 +236,7 @@ def check_evidence(item: CitedEvidence, reader: OriginalReader, unavailable: fro
             return None, "visual_needs_image_or_text_page"
     else:
         try:
-            original = reader.text_at(version, locator)
+            original = reader.text_at(version, locator, verbatim=verbatim)
         except Exception as exc:  # A damaged original is an unverifiable citation, not a crash.
             logger.warning("deep_review_original_unreadable %s: %s", type(exc).__name__, str(exc)[:200])
             return None, "original_unreadable"
@@ -203,10 +244,92 @@ def check_evidence(item: CitedEvidence, reader: OriginalReader, unavailable: fro
             return None, "locator_not_in_original"
         if locator["kind"] == "pdf_page" and not original:
             return None, "scanned_page"
-        excerpt = _normalize(item.excerpt)
-        if not excerpt or excerpt not in original and not (locator["kind"] == "xlsx_cell" and _same_number(excerpt, original)):
+        excerpt = item.excerpt if verbatim else _normalize(item.excerpt)
+        if not excerpt or "\0" in excerpt or excerpt not in original and (verbatim or not (locator["kind"] == "xlsx_cell" and _same_number(excerpt, original))):
             return None, "excerpt_not_in_original"
     return {"kind": item.kind, "locator": json.dumps({**locator, "file_version_id": version}, ensure_ascii=False, sort_keys=True), "excerpt": item.excerpt[:500]}, ""
+
+
+def _receipt(finding: Mapping[str, Any], snapshot_digest: str) -> str:
+    # Bind the entire frozen round (including file bytes, rules and checker), the target,
+    # and the exact program result. A different finding cannot borrow a valid edit.
+    payload = json.dumps([snapshot_digest, finding], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _supports_source_edit(point: Mapping[str, Any], edit: PointEdit, old: Mapping[str, str], location: Mapping[str, Any]) -> bool:
+    # An existing quote may be expanded, never replaced with another sentence on the same
+    # page just because that sentence is real. A misquote can be corrected outright when
+    # the rule already identifies the exact operand of this cell (not via similarity).
+    prior, proposed = old.get("excerpt"), edit.excerpt
+    if prior and prior in proposed:
+        return True
+    if edit.action != "replace_excerpt" or location.get("kind") != "xlsx_cell":
+        return False
+    if point["kind"] == "mismatch" and edit.source_index in (0, 1):
+        return proposed == point["expected" if edit.source_index == 0 else "actual"]
+    return False
+
+
+def _narrowed(area: dict, cell: str | None) -> dict:
+    from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
+
+    if area.get("kind") != "xlsx_range" or not cell or _typed_locator({"kind": "xlsx_cell", "cell": cell, "sheet": area["sheet"]}) is None:
+        raise ValueError("cell_not_in_point_range")
+    row, col = coordinate_to_tuple(cell)
+    x1, y1, x2, y2 = range_boundaries(f"{area['start']}:{area['end']}")
+    if not (x1 <= col <= x2 and y1 <= row <= y2):
+        raise ValueError("cell_not_in_point_range")
+    return {k: v for k, v in area.items() if k not in {"start", "end"}} | {"kind": "xlsx_cell", "cell": cell}
+
+
+def _source_edits(finding: Mapping[str, Any], patches: Sequence[PointEdit], snapshot: ExecutionSnapshot):
+    points = finding.get("diagnostic_points") or []
+    indexed = {p["point_id"]: p for p in points}
+    if len(indexed) != len(points) or not patches:
+        raise ValueError("point_missing_or_ambiguous")
+    originals = {f.file_version_id: f.sha256 for f in snapshot.inputs}
+    cited = (finding.get("evidence") or {}).get("sources") or []
+    visited = set()
+    for patch in patches:
+        key = patch.point_id, patch.source_index
+        sources = indexed.get(patch.point_id, {}).get("sources") or []
+        if key in visited or patch.source_index >= len(sources):
+            raise ValueError("point_source_missing_or_ambiguous")
+        visited.add(key)
+        old = sources[patch.source_index]
+        if old not in cited or old.get("kind") != "structure":
+            raise ValueError("point_source_not_verifiable")
+        try:
+            location = json.loads(old["locator"])
+        except (TypeError, ValueError):
+            location = None
+        if not isinstance(location, dict):
+            raise ValueError("point_source_not_verifiable")
+        version = location.pop("file_version_id", finding["file_version_id"])
+        digest = location.pop("source_sha256", None)
+        if version not in originals or digest is not None and digest != originals[version] or _typed_locator(location) is None:
+            raise ValueError("point_source_not_verifiable")
+        if patch.action == "narrow_to_cell":
+            role = "expected" if patch.source_index == 0 else "actual"
+            if indexed[patch.point_id]["kind"] != "mismatch" or patch.source_index not in (0, 1) or patch.excerpt != indexed[patch.point_id][role]:
+                raise ValueError("point_evidence_not_supported")
+            location = _narrowed(location, patch.cell)
+        elif patch.cell is not None:
+            raise ValueError("unexpected_point_location")
+        elif not _normalize(patch.excerpt) or patch.excerpt == old.get("excerpt"):
+            raise ValueError("point_evidence_unchanged")
+        elif not _supports_source_edit(indexed[patch.point_id], patch, old, location):
+            raise ValueError("point_evidence_not_supported")
+        yield patch, old, CitedEvidence(file_version_id=version, locator=location, excerpt=patch.excerpt)
+
+
+def _protected_reason(finding: Mapping[str, Any]) -> str | None:
+    if any(p["kind"] not in {"diagnostic_unavailable", "execution_failed"} for p in finding.get("diagnostic_points", ())) or finding.get("diagnostic_rejected"):
+        return "independent_points_require_scoped_review"
+    if any(finding.get(key) for key in ("clarifications", "fact_questions", "fact_evaluation")):
+        return "unresolved_obligations"
+    return None
 
 
 def check_review(
@@ -223,16 +346,43 @@ def check_review(
         missing, extra = sorted(set(program) - set(by_clause)), sorted(set(by_clause) - set(program))
         raise ValueError(f"条款集合与程序结论不一致：缺少 {missing[:20]}，多出 {extra[:20]}，或文件 ID / 条款重复")
     records = []
+    snapshot_digest = reader.snapshot.input_digest
     for clause, finding in program.items():
         item = by_clause[clause]
         record: dict[str, Any] = {"clause_id": clause, "program_status": finding["status"], "reason": item.reason.strip()}
-        if item.decision == "confirmed" or item.status == finding["status"]:
-            records.append({**record, "decision": "confirmed"})
+        if item.decision == "amend_evidence":
+            try:
+                if item.status is not None or item.evidence:
+                    raise ValueError("point_edit_cannot_change_verdict")
+                if item.base_receipt != _receipt(finding, snapshot_digest):
+                    raise ValueError("stale_baseline")
+                for edit, old, citation in _source_edits(finding, item.patches, reader.snapshot):
+                    _, error = check_evidence(citation, reader, unavailable, verbatim=True)
+                    if error:
+                        raise ValueError(error)
+                    if edit.action == "narrow_to_cell" and not reader.unique_operand_cell(citation.file_version_id, json.loads(old["locator"]), citation.locator["cell"], edit.excerpt):
+                        raise ValueError("operand_cell_not_unique")
+            except ValueError as exc:
+                records.append({**record, "decision": "rejected", "proposed_status": item.status, "rejection": str(exc)})
+                continue
+            records.append({**record, "decision": "amended", "base_receipt": item.base_receipt, "patches": [p.model_dump(exclude_none=True) for p in item.patches]})
             continue
         problem = ""
         sources: list[dict[str, Any]] = []
-        if item.status is None:
+        if item.patches or item.base_receipt is not None:
+            problem = "unexpected_point_edit"
+        elif item.decision == "confirmed":
+            if item.evidence or item.status not in (None, finding["status"]):
+                problem = "confirmation_cannot_amend"
+            else:
+                records.append({**record, "decision": "confirmed"})
+                continue
+        elif item.status == finding["status"]:
+            problem = "point_edit_required"
+        elif item.status is None:
             problem = "status_missing"
+        elif reason := _protected_reason(finding):
+            problem = reason
         elif not item.evidence:
             problem = "evidence_missing"
         for cited in item.evidence:
@@ -286,7 +436,8 @@ def stage_review(
     rules = target.to_dict()
     (stage / "files.json").write_text(json.dumps(listed, ensure_ascii=False, indent=1), encoding="utf-8")
     (stage / "rules.json").write_text(json.dumps({"rules": rules["rules"].get("rules", []), "appendix": rules["appendix"]}, ensure_ascii=False, indent=1), encoding="utf-8")
-    (stage / "program-results.json").write_text(json.dumps([_program_view(clause, finding) for clause, finding in program.items()], ensure_ascii=False, indent=1), encoding="utf-8")
+    snapshot_digest = snapshot.input_digest
+    (stage / "program-results.json").write_text(json.dumps([_program_view(clause, finding, snapshot_digest) for clause, finding in program.items()], ensure_ascii=False, indent=1), encoding="utf-8")
     if resources:
         (stage / "resources-hint.py").write_bytes(resources)
     target_entry = next(item for item in listed if item["file_version_id"] == target.file_version_id)
@@ -302,9 +453,12 @@ def stage_review(
     return "\n".join(lines)
 
 
-def _program_view(clause: str, finding: Mapping[str, Any]) -> dict[str, Any]:
-    keep = ("status", "suggestions", "evidence", "checks_performed", "assertions_performed", "scope", "empty_scope_basis", "clarifications", "fact_questions", "supply", "supply_needs", "severity")
-    return {"clause_id": clause, **{key: finding[key] for key in keep if finding.get(key) not in (None, "", [], {})}}
+def _program_view(clause: str, finding: Mapping[str, Any], snapshot_digest: str) -> dict[str, Any]:
+    keep = ("status", "suggestions", "evidence", "checks_performed", "assertions_performed", "scope", "empty_scope_basis", "clarifications", "fact_questions", "severity")
+    view = {"clause_id": clause, **{key: finding[key] for key in keep if finding.get(key) not in (None, "", [], {})}}
+    if points := finding.get("diagnostic_points"):
+        view.update(diagnostic_points=points, base_receipt=_receipt(finding, snapshot_digest))
+    return view
 
 
 def review_targets(
@@ -411,7 +565,7 @@ def _evidence_format(filename: str) -> str | None:
     return kind if kind in {"xlsx", "xls", "xlsm", "pdf", "docx", "doc", "png", "jpg", "jpeg", "webp", "txt", "md"} else None
 
 
-def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, known: set[str]) -> dict[str, Any]:
+def _host_record(raw: object, finding: Mapping[str, Any], snapshot: ExecutionSnapshot, known: set[str], snapshot_digest: str) -> dict[str, Any]:
     """Re-check one guest record's shape and identities. The guest checked the excerpts."""
     if not isinstance(raw, dict) or raw.get("program_status") != finding["status"] or not isinstance(raw.get("reason"), str) or not raw["reason"].strip():
         raise ValueError("record")
@@ -421,9 +575,16 @@ def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, 
         return {**base, "decision": "confirmed"}
     if decision == "rejected" and set(raw) == {"clause_id", "decision", "program_status", "reason", "proposed_status", "rejection"}:
         return {**base, "decision": "rejected", "proposed_status": raw["proposed_status"], "rejection": str(raw["rejection"])[:100]}
+    if decision == "amended" and set(raw) == {"clause_id", "decision", "program_status", "reason", "base_receipt", "patches"}:
+        if raw["base_receipt"] != _receipt(finding, snapshot_digest) or not isinstance(raw["patches"], list):
+            raise ValueError("stale_baseline")
+        edits = [PointEdit.model_validate(patch) for patch in raw["patches"]]
+        if any(citation.file_version_id not in known for _, _, citation in _source_edits(finding, edits, snapshot)):
+            raise ValueError("file_not_in_round")
+        return {**base, "decision": "amended", "base_receipt": raw["base_receipt"], "patches": [edit.model_dump(exclude_none=True) for edit in edits]}
     if decision != "corrected" or set(raw) != {"clause_id", "decision", "program_status", "reason", "status", "evidence"}:
         raise ValueError("record")
-    if raw["status"] not in {"PASS", "NG", "NA", "UNABLE"} or raw["status"] == finding["status"]:
+    if _protected_reason(finding) or raw["status"] not in {"PASS", "NG", "NA", "UNABLE"} or raw["status"] == finding["status"]:
         raise ValueError("record")
     evidence = raw["evidence"]
     if not isinstance(evidence, list) or not 1 <= len(evidence) <= MAX_EVIDENCE:
@@ -437,6 +598,34 @@ def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, 
         if not isinstance(source["excerpt"], str) or not source["excerpt"].strip():
             raise ValueError("record")
     return {**base, "decision": "corrected", "status": raw["status"], "evidence": evidence}
+
+
+def _amended_item(finding: Mapping[str, Any], record: dict[str, Any]) -> dict[str, Any]:
+    """Apply only checked excerpt edits. Preserve source order (operand roles), other points,
+    verdict, scope and obligations. The public receipt retains each original source."""
+    points = [{**point, "sources": list(point["sources"])} for point in finding["diagnostic_points"]]
+    by_id = {point["point_id"]: point for point in points}
+    evidence = finding["evidence"]
+    cited = list(evidence["sources"])
+    replaced = []
+    history = []
+    for edit in record["patches"]:
+        sources = by_id[edit["point_id"]]["sources"]
+        old = sources[edit["source_index"]]
+        new = {**old, "excerpt": edit["excerpt"]}
+        if edit["action"] == "narrow_to_cell":
+            new["locator"] = json.dumps(_narrowed(json.loads(old["locator"]), edit["cell"]), ensure_ascii=False, sort_keys=True)
+        if edit["action"] != "add_excerpt":
+            sources[edit["source_index"]] = new
+            replaced.append(old)
+        elif new not in sources:
+            sources.append(new)
+        if new not in cited:
+            cited.append(new)
+        history.append({**edit, "original_source": old})
+    used = [source for p in points for source in p["sources"]]
+    record["patches"] = history
+    return {**finding, "diagnostic_points": points, "evidence": {**evidence, "sources": [source for source in cited if source not in replaced or source in used]}}
 
 
 def _corrected_item(finding: Mapping[str, Any], record: Mapping[str, Any], filename: str) -> dict[str, Any] | None:
@@ -468,7 +657,8 @@ def _corrected_item(finding: Mapping[str, Any], record: Mapping[str, Any], filen
             "sources": record["evidence"],
             "diagnostics": [],
         },
-        "checks_performed": len(record["evidence"]),
+        # One completed clause review, not one independent check per citation.
+        "checks_performed": 1,
         # A meaning the user has not confirmed still cannot pass.
         "clarifications": finding.get("clarifications") or [],
         "evidence_file_version_ids": sorted(versions),
@@ -490,8 +680,10 @@ def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: obje
     if not isinstance(raw, dict) or set(raw) != set(targets):
         raise ValueError("deep_output_invalid")
     known = {item.file_version_id for item in snapshot.inputs}
+    snapshot_digest = snapshot.input_digest
     filenames = {item.file_version_id: item.filename for item in snapshot.inputs}
     unavailable = set(result.get("unavailable_sources", ()))
+    known -= unavailable
     states: dict[str, dict[str, str]] = {}
     records: dict[tuple[str, str], dict[str, Any]] = {}
     findings: list[dict[str, Any]] = []
@@ -515,7 +707,7 @@ def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: obje
             if not isinstance(state, dict) or state.get("state") != "completed" or not isinstance(state.get("reviews"), list):
                 raise ValueError("state")
             by_clause = {str(item["clause_id"]): item for item in program}
-            checked = [_host_record(item, by_clause.get(str(item.get("clause_id")) if isinstance(item, dict) else "") or {}, target, known) for item in state["reviews"]]
+            checked = [_host_record(item, by_clause.get(str(item.get("clause_id")) if isinstance(item, dict) else "") or {}, snapshot, known, snapshot_digest) for item in state["reviews"]]
             if sorted(item["clause_id"] for item in checked) != sorted(by_clause):
                 raise ValueError("clauses")
             merged = []
@@ -524,6 +716,8 @@ def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: obje
                 corrected = _corrected_item(finding, record, filenames[version]) if record["decision"] == "corrected" else None
                 if record["decision"] == "corrected" and corrected is None:
                     record = {key: record[key] for key in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": record["status"], "rejection": "evidence_format"}
+                if record["decision"] == "amended":
+                    corrected = _amended_item(finding, record)
                 merged.append(corrected or finding)
                 records[(version, record["clause_id"])] = record
             findings.extend(validate_results(merged, target=target, inputs=snapshot.inputs)["findings"])

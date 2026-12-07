@@ -62,7 +62,7 @@ def test_original_native_headings_project_to_the_same_frozen_pdf(tmp_path, rotat
     assert path.read_bytes() == before and ORIGINAL.read_bytes() == original
 
 
-@pytest.mark.parametrize("corruption", ["sha", "file-version", "coordinate-system", "bounds", "page"])
+@pytest.mark.parametrize("corruption", ["sha", "file-version", "coordinate-system", "bounds", "past-page-edge", "page"])
 def test_foreign_or_invalid_heading_sources_cannot_become_a_business_pass(corruption):
     audit, digest, sources = native_heading_sources(ORIGINAL)
     raw = json.loads(sources[0].locator)
@@ -71,10 +71,20 @@ def test_foreign_or_invalid_heading_sources_cannot_become_a_business_pass(corrup
         "file-version": {"file_version_id": "outside-frozen-round"},
         "coordinate-system": {"coordinate_system": "rotated-pixels"},
         "bounds": {"bbox": [0, 0, -1, 1]},
+        "past-page-edge": {"bbox": [0, 0, 10_000, 10_000]},
         "page": {"page": 1000},
     }
     raw.update(changes[corruption])
     corrupted = sources[0].model_copy(update={"locator": json.dumps(raw)})
+    internal = json.loads(_original_pdf_sources(audit, (corrupted,))[0].locator)
+    assert internal["kind"] == "unlocated_pdf_observation"
+    assert internal["coverage"] == "native_document_heading"
+    assert "bbox" not in internal and "coordinate_system" not in internal
     status, message, incomplete, public = public_finding(audit, digest, (corrupted,))
     assert status == "UNABLE" and incomplete is True and public == []
     assert "本次冻结文件" in message
+
+    status, _message, incomplete, public = public_finding(audit, digest, (corrupted, *sources[1:]))
+    assert status == "UNABLE" and incomplete is True
+    assert {item["locator"]["page"] for item in public} == {json.loads(source.locator)["page"] for source in sources[1:]}
+    assert len(public) == len(sources) - 1

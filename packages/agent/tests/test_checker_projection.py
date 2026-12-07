@@ -156,30 +156,28 @@ def test_clause_projects_every_distinct_related_document_obligation(tmp_path: Pa
     from agent.mapping import checker_response
     from agent.protocol import ExecuteRequest, FrozenFile
     from audit.clauses import Verdict, clause, ng
-    from audit.contracts import GroupContextInput, SupplyNeed
+    from audit.contracts import GroupContextInput
+    from audit.tools.audit_diagnostics import missing_document
     from documents.original import Original
 
-    first = SupplyNeed(kind="missing", document="测量报告", part_number="A")
-    second = SupplyNeed(kind="missing", document="测量报告", part_number="B")
+    first = missing_document("测量报告", part_number="A")
+    second = missing_document("测量报告", part_number="B")
 
     @clause("A")
     def missing_reports(doc: Original, batch: GroupContextInput) -> Verdict:
-        return ng("两个零件各缺一个报告。", None, supply=first, supply_needs=(first, second))
+        return ng("两个零件各缺一个报告。", None, diagnostic_points=(first, second), diagnostic_complete=True)
 
-    result = missing_reports(tmp_path / "target.xlsx")
+    result = missing_reports(Original("version-1", tmp_path / "target.xlsx"))
     assert result.status == "NG"
-    assert result.supply == first
-    assert result.supply_needs == (first, second)
+    assert [point.part_number for point in result.diagnostic_points if point.kind == "missing_document"] == ["A", "B"]
     body = {"rules": [{"id": "A", "category": "独立补件", "rule_to_check": "每个零件均须有报告"}]}
     frozen = FrozenFile(file_version_id="version-1", file_id="file-1", role="target", filename="target.xlsx", sha256="a" * 64, rule_version_id="rule-1", rule_body=body)
     request = ExecuteRequest(protocol_revision="test", round_id="round-1", files=[frozen], executor="ppap-checker-core", executor_revision="rev", job_id="job-1")
     response = checker_response(request, [(frozen, [result])])
-    independent = result.model_copy(update={"supply": None})
-    assert checker_response(request, [(frozen, [independent])]).findings[0] == response.findings[0]
     finding = response.findings[0]
     assert finding.status == "NG"
-    assert finding.locator["semantic"]["supply"] == first.model_dump(exclude_none=True)
-    assert finding.locator["semantic"]["supply_needs"] == [need.model_dump(exclude_none=True) for need in (first, second)]
+    points = finding.locator["semantic"]["diagnostic_points"]
+    assert [(point["part_number"], point["checked_versions"]) for point in points] == [("A", ["version-1"]), ("B", ["version-1"])]
 
 
 def test_citations_do_not_repair_a_known_zero_assertion_pass() -> None:
@@ -188,3 +186,146 @@ def test_citations_do_not_repair_a_known_zero_assertion_pass() -> None:
     assert unproven_pass("PASS", 100, None, "只读了原件", assertions=0) == "零断言不能判为通过。"
     assert unproven_pass("PASS", 100, None, "旧入口未提供独立断言计数") is None
     assert unproven_pass("PASS", 0, "规则明确了空范围", "原件确实没有项目", assertions=0) is None
+
+
+def test_typed_field_finding_requires_a_cited_target_location():
+    from agent.mapping import checker_response
+    from agent.protocol import ExecuteRequest, FrozenFile
+    from audit.contracts import AuditEvidence, AuditResultItem, MissingFieldPoint
+    from audit.tools.read import evidence_source
+
+    body = {"rule_profile": "v3", "type": PpapDocumentType.PROCESS_FLOW_CHART.get_type_name(), "rules": [{"id": "A", "category": "范围", "rule_to_check": "填写期限"}]}
+    target = FrozenFile(file_version_id="target", file_id="file-1", role="target", filename="target.xlsx", sha256="a" * 64, rule_version_id="rule-1", rule_body=body)
+    reference = FrozenFile(file_version_id="reference", file_id="file-2", role="reference", filename="reference.xlsx", sha256="b" * 64)
+    request = ExecuteRequest(protocol_revision="test", round_id="round-1", files=[target, reference], executor="ppap-checker-core", executor_revision="rev", job_id="job-1")
+    location = {"kind": "xlsx_cell", "sheet": "封面", "cell": "A9"}
+    cited = evidence_source("target", location, "偏差认可")
+    wrong_target = evidence_source("reference", location, "偏差认可")
+    not_cited = evidence_source("target", {**location, "cell": "A10"}, "偏差认可")
+    result = AuditResultItem(
+        classification="范围",
+        item="填写期限",
+        priority="P1",
+        status="NG",
+        suggestions="未填写期限。",
+        clause_id="A",
+        evidence=AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(cited, wrong_target)),
+    )
+
+    for anchor in (cited, wrong_target, not_cited):
+        checked = result.model_copy(update={"diagnostic_points": (MissingFieldPoint(point_id="deadline", field="期限", sources=(anchor,)),)})
+        finding = checker_response(request, [(target, [checked])]).findings[0]
+        assert finding.status == "NG" and finding.locator is not None
+        semantic = finding.locator["semantic"]
+        if anchor == cited:
+            assert semantic["diagnostic_points"][0]["sources"][0]["locator"] == location
+        else:
+            assert not any(point["kind"] == "missing_required_field" for point in semantic.get("diagnostic_points", ()))
+
+
+def test_point_projection_refuses_unbound_evidence_duplicate_ids_and_unproven_field_actions():
+    from agent.mapping import _checked_diagnostic_points
+    from audit.contracts import BlockedByPoint, MissingFieldPoint, RuleUnderspecifiedPoint
+    from audit.tools.read import evidence_source
+
+    location = {"kind": "xlsx_cell", "sheet": "计划", "cell": "A9"}
+    bound = evidence_source("file-1", location, "原值")
+    outside = evidence_source("other", location, "原值")
+    facts = {"file-1": ("file.xlsx", "target"), "other": ("other.xlsx", "reference")}
+    public = {"file_version_id": "file-1", "filename": "file.xlsx", "role": "target", "kind": "structure", "locator": location, "excerpt": "原值"}
+
+    field = MissingFieldPoint(point_id="part", field="零件号", sources=(bound,))
+    blocked = BlockedByPoint(point_id="select", dependency_clause_id="MSA:1", dependency_point_id="part", sources=(bound,))
+    kwargs = {"target_version": "file-1", "cited": [public], "file_facts": facts, "frozen_sha256": {}}
+    assert _checked_diagnostic_points((field,), status="NG", **kwargs)[0]["sources"] == [public]
+    assert _checked_diagnostic_points((blocked,), status="UNABLE", **kwargs)[0]["dependency_clause_id"] == "MSA:1"
+    assert not _checked_diagnostic_points((field,), status="UNABLE", **kwargs)
+    assert not _checked_diagnostic_points((field, field), status="NG", **kwargs)
+    unclear = RuleUnderspecifiedPoint(point_id="scope", rule_quote="范围内", question="是否包括复测？", sources=(bound,))
+    assert not _checked_diagnostic_points((unclear,), status="UNABLE", rule_text="核对全部", **kwargs)
+    assert _checked_diagnostic_points((unclear,), status="UNABLE", rule_text="核对范围内全部", **kwargs)
+    assert not _checked_diagnostic_points((field.model_copy(update={"sources": (outside,)}),), status="NG", **kwargs)
+
+
+def test_run_projector_keeps_located_sibling_and_sanitizes_reader_metadata():
+    from agent.mapping import checker_response
+    from agent.protocol import ExecuteRequest, FrozenFile
+    from audit.contracts import AuditEvidence, AuditResultItem, ConditionFailedPoint, EvidenceSource
+
+    receipt = EvidenceSource(
+        kind="visual",
+        locator='{"kind":"pdf_region","file_version_id":"version-1","page":2,"bbox":[1,2,30,40],"coordinate_system":"pdf_points_unrotated","fact":"stamp"}',
+        excerpt="已读印迹不符合",
+    )
+    unsupported = EvidenceSource(kind="structure", locator='{"kind":"provider_crop","file_version_id":"version-1","page":3}')
+    points = tuple(
+        ConditionFailedPoint(point_id=point_id, requirement="要求实质标记", observation="实质条件未满足", sources=(source,))
+        for point_id, source in [("standalone", receipt), ("unpublishable", unsupported)]
+    )
+    result = AuditResultItem(
+        clause_id="A",
+        classification="范围",
+        item="范围",
+        priority="P0",
+        status="NG",
+        suggestions="两项分别核实",
+        evidence=AuditEvidence(required="visual", used="visual", source_format="pdf", prepared_format="pdf", sources=(receipt, unsupported)),
+        diagnostic_points=points,
+        diagnostic_complete=True,
+    )
+    frozen = FrozenFile(
+        file_version_id="version-1",
+        file_id="file-1",
+        role="target",
+        filename="target.pdf",
+        sha256="a" * 64,
+        rule_version_id="rule-1",
+        rule_body={"rules": [{"id": "A", "category": "范围", "rule_to_check": "要求实质标记"}]},
+    )
+    response = checker_response(
+        ExecuteRequest(protocol_revision="test", round_id="round-1", files=[frozen], executor="ppap-checker-core", executor_revision="rev", job_id="job-1"),
+        [(frozen, [result])],
+    )
+    finding = response.findings[0]
+    assert finding.status == "NG" and finding.suggestions == "两项分别核实"
+    semantic = finding.locator["semantic"]
+    assert not semantic["diagnostic_complete"]
+    point, gap = semantic["diagnostic_points"]
+    assert gap["kind"] == "diagnostic_unavailable"
+    assert point["point_id"] == "standalone"
+    assert point["sources"][0]["locator"] == {"kind": "pdf_page", "page": 2, "region": [1, 2, 30, 40]}
+
+
+def test_actual_wrong_photo_carrier_reaches_remediation_with_original_header_location(tmp_path):
+    from hashlib import sha256
+
+    from agent.mapping import checker_response
+    from agent.protocol import ExecuteRequest, FrozenFile
+    from audit.checker_core import FrozenInput, FrozenTarget, RuleBinding, validate_results
+    from audit.checkers.uaes.U13.checker import clause_1
+    from documents.diagnostic_actions import project_diagnostic_actions
+    from documents.location import location_label
+    from documents.original import Original
+    from PIL import Image
+
+    path = tmp_path / "原件照片.jpg"
+    Image.new("L", (3, 5)).save(path, format="GIF")
+    digest = sha256(path.read_bytes()).hexdigest()
+    version = "round-photo"
+    rules = {"rules": [{"id": "PHOTO:1", "category": "样品照片", "rule_to_check": "接受 jpg／jpeg、png、bmp 或 tif／tiff。"}]}
+    raw = clause_1(Original(version, path))
+    frozen = FrozenInput(version, digest, "target", path.name)
+    target = FrozenTarget(version, "rule-1", "photo", "a" * 64, rules, RuleBinding("photo", "b" * 64, {"PHOTO:1": "checker:clause_1"}, "c" * 64))
+    findings = validate_results([raw], inputs=[frozen], target=target)["findings"]
+    published = FrozenFile(file_version_id=version, file_id="file-photo", role="target", filename=path.name, sha256=digest, rule_version_id="rule-1", rule_body=rules)
+    response = checker_response(
+        ExecuteRequest(protocol_revision="test", round_id="round-1", files=[published], executor="ppap-checker-core", executor_revision="rev", job_id="job-1"),
+        [(published, findings)],
+    )
+    finding = response.findings[0].model_dump()
+    evidence = finding["locator"]["semantic"]["sources"]
+    assert finding["status"] == "NG"
+    assert (locator := evidence[0]["locator"]) == {"kind": "file_version", "bytes": "0-15"}
+    assert location_label(locator).startswith("文件头")
+    (action,) = project_diagnostic_actions({"finding": finding, "evidence": evidence}, visible_file_ids={version}, target_file_version_id=version)
+    assert action["action_kind"] == "verify" and "GIF" in action["instruction"]

@@ -217,15 +217,27 @@ def audit_line(row: dict) -> dict:
     }
 
 
+def _diagnostic_actions(round_: dict) -> dict[str, list[dict]]:
+    """Reuse the authorized task projection; never rebuild actions from raw findings or their prose."""
+    return {
+        check["review_item_key"]: check["diagnostic_actions"]
+        for file in (round_.get("read_view") or {}).get("files", [])
+        for check in (file.get("audit") or {}).get("checks", [])
+        if check.get("review_item_key") and check.get("diagnostic_actions")
+    }
+
+
 def result_view(round_: dict, file_version_id: str | None, status: str | None, offset: int, limit: int) -> dict:
     """One round's findings, a page at a time, each without its evidence body."""
     rows = [row for row in round_.get("findings", []) if (not file_version_id or (row.get("locator") or {}).get("file_version_id") == file_version_id) and (not status or row["status"] == status)]
     counts: dict[str, int] = {}
     for row in round_.get("findings", []):
         counts[row["status"]] = counts.get(row["status"], 0) + 1
+    actions = _diagnostic_actions(round_)
     findings = [
         {
             "item_key": row["item_key"],
+            **({"diagnostic_actions": [{key: value for key, value in action.items() if key != "sources"} for action in actions[row["item_key"]]]} if row["item_key"] in actions else {}),
             "file": (row.get("locator") or {}).get("filename"),
             "status": row["status"],
             "item": _short(row.get("item")),
@@ -626,7 +638,7 @@ def register_tools(mcp, gateway, authority, runtime, clarifications):
             actor = await authority()
             actor.require("audits:read")
             audit, round_id = await audit_round(actor, tid)
-            found = await gateway.get(actor, "audits:read", f"/rounds/{round_id}")
+            found = await gateway.get(actor, "audits:read", f"/rounds/{round_id}", params={"read_view": "true"})
             result = result_view(found, str(file_version_id) if file_version_id else None, status, offset, limit)
             result["conclusion"] = audit.get("conclusion")
             # Signed off by the person who ran it, or not yet: live, never what a delivered document said (#357).
@@ -648,11 +660,12 @@ def register_tools(mcp, gateway, authority, runtime, clarifications):
         except Exception as exc:
             return failure(exc, task_id=tid)
 
-    async def finding(actor, round_id: str, item_key: str) -> dict:
-        found = await gateway.get(actor, "audits:read", f"/rounds/{round_id}")
+    async def finding(actor, round_id: str, item_key: str, *, with_diagnostics: bool = False) -> dict:
+        found = await gateway.get(actor, "audits:read", f"/rounds/{round_id}", params={"read_view": "true"} if with_diagnostics else None)
         for row in found.get("findings", []):
             if row["item_key"] == item_key:
-                return row
+                actions = _diagnostic_actions(found).get(item_key) if with_diagnostics else None
+                return {**row, "diagnostic_actions": actions} if actions else row
         raise McpError("finding_not_found", 404)
 
     @mcp.tool(annotations=READ)
@@ -664,7 +677,7 @@ def register_tools(mcp, gateway, authority, runtime, clarifications):
             actor = await authority()
             actor.require("audits:read")
             _audit, round_id = await audit_round(actor, tid)
-            found = await finding(actor, round_id, item_key)
+            found = await finding(actor, round_id, item_key, with_diagnostics=True)
             # Every earlier version of the human review stays readable (#358).
             history = await gateway.get(actor, "audits:read", f"/rounds/{round_id}/reviews/history", params={"item_key": item_key})
             return Outcome(task_id=tid, result=page_result({**found, "review_history": history["versions"]}, page or PageRequest()).model_dump(), next=DONE)

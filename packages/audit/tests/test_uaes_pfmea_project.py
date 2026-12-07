@@ -125,4 +125,4 @@ def test_cannot_hide_an_absent_feature_list_with_an_unreadable_classification_pi
     result = cover_by_identity_and_keys(path)
     assert result.status == "NG", result.suggestions
     assert "未提交独立特殊特性清单" in result.suggestions
-    assert result.supply.kind == "missing"
+    assert any(p.kind == "missing_document" for p in result.diagnostic_points)

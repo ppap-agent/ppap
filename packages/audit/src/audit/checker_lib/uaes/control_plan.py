@@ -20,6 +20,7 @@ from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, sites
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts, header_label, other_project, parts_in
 from audit.checker_lib.uaes.materials import drawing_identity, drawing_pages
@@ -31,7 +32,7 @@ from audit.checker_lib.uaes.tables import open_tables, required_section, sheet_e
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
 from audit.clauses import Finish, Verdict
-from audit.contracts import GroupContextInput
+from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.tools.batch import candidate_files, original_name, version_of
@@ -647,6 +648,7 @@ class DrawingFeature(NamedTuple):
     specification: str
     cpk: str | None
     place: str
+    operands: tuple[Place, ...]
 
 
 # A structured drawing inventory only supplies a complete baseline when the source itself
@@ -690,6 +692,42 @@ class PlanFacts(TableRead):
 
     section = staticmethod(required_section)
     transcribe = staticmethod(transcribe_field)
+
+    def window(self, sheet, first: int, left: int, last: int, right: int) -> tuple[EvidenceSource, ...]:
+        """An inspected native rectangle, not a fabricated PDF cell or an instruction to edit its corner."""
+        if first == last and left == right and min(first, left) > 0:
+            return sites(cell_site(self, sheet, first, left))
+        return sites(examined_range(self, sheet, first, left, last, right))
+
+    def windows(self, rows: list[PlanRow], *roles: str) -> tuple[EvidenceSource, ...]:
+        """Bound only consecutive searched records. Exclude intervening rows belonging to another operation."""
+        groups: dict[tuple, list[int]] = {}
+        for row in rows:
+            cols = [row.columns[role] for role in roles if role in row.columns]
+            if cols and row.sheet is not None:
+                groups.setdefault((row.sheet, min(cols), max(cols)), []).append(row.row)
+        areas = []
+        for (sheet, left, right), indexes in groups.items():
+            ordered = sorted(set(indexes))
+            start = previous = ordered[0]
+            for index in ordered[1:]:
+                if index != previous + 1:
+                    areas.append(self.window(sheet, start, left, previous, right))
+                    start = index
+                previous = index
+            areas.append(self.window(sheet, start, left, previous, right))
+        return tuple(src for area in areas for src in area) if all(areas) else ()
+
+    def anchor(self, where: str) -> tuple[EvidenceSource, ...]:
+        """Optional diagnostics never change a decision if a converted position cannot be reverse-mapped."""
+        if not isinstance(where, Place):
+            return ()
+        if where.source:
+            self.facts.reads.include((where.source,))
+            return (where.source,)
+        if where.cell:
+            return sites(cell_site(self, *where.cell))
+        return ()
 
     def plan_sheets(self, ctx: RuleContext) -> list[Sheet]:
         sheets = Table(ctx).find_sheets("控制计划", on_missing=Decision.IGNORE) if ctx.workbook is not None else []
@@ -800,9 +838,10 @@ class PlanFacts(TableRead):
         if not files:
             self.need(label)
             return None, f"同批次没有{label}"
-        same, other, unknown, found = [], [], [], []
+        same, other, unknown = [], [], []
+        found: list[tuple[str, EvidenceSource]] = []
         for item in files:
-            parts = self.parts_of(ctx, item, document)
+            parts, anchors = self.parts_of(ctx, item, document)
             name = original_name(item)
             if parts == {mine}:
                 same.append(item)
@@ -810,7 +849,7 @@ class PlanFacts(TableRead):
                 unknown.append(f"{name}（件号不唯一：{'、'.join(sorted(parts))}）")
             elif parts:
                 other.append(f"{name}（零件号{'、'.join(sorted(parts))}）")
-                found += sorted(parts)
+                found.extend((part, anchor) for part, anchor in anchors if part in parts)
             else:
                 unknown.append(name)
         if len(same) > 1:
@@ -819,10 +858,10 @@ class PlanFacts(TableRead):
             return same[0], ""
         if unknown:
             raise unable(f"同批次{label}{'、'.join(unknown)}未能读出零件号，尚不能确认是否与本控制计划（{mine}）同零件号，需人工复核。")
-        self.need(label, part=mine, found=found[0])
+        self.wrong_documents(label, mine, found)
         return None, f"源错配：同批次{label}{'、'.join(other)}与本控制计划零件号{mine}不同，没有同零件号的{label}"
 
-    def parts_of(self, ctx: RuleContext, item: Any, document: Any) -> set[str]:
+    def parts_of(self, ctx: RuleContext, item: Any, document: Any) -> tuple[set[str], list[tuple[str, EvidenceSource]]]:
         """Only the document's explicit identity role establishes its submitted part."""
         aliases = dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"]
         with self.reading(item, document.PDF_SPECS, tuple(sheet.canonical_name for sheet in document.DOCUMENT[0])):
@@ -830,6 +869,7 @@ class PlanFacts(TableRead):
             # A purchase plan without the optional PGQP1 sheet can still identify itself on its cover.
             sheets = sheets or [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
             parts = set()
+            anchors: list[tuple[str, EvidenceSource]] = []
             for sheet in sheets:
                 ends = []
                 for section in document.DOCUMENT[1]:
@@ -840,8 +880,12 @@ class PlanFacts(TableRead):
                             raise
                 # Without a readable detail table retain explicit header facts; never scan unlabelled IDs.
                 end = min(ends) - 1 if ends else None
-                parts.update(_parts(value for value, _ in self._fields(sheet, aliases, stop=end)))
-            return parts
+                for value, where in self._fields(sheet, aliases, stop=end):
+                    parsed = _parts((value,))
+                    parts.update(parsed)
+                    if parsed == {value.strip()}:
+                        anchors.extend((value.strip(), anchor) for anchor in self.anchor(where))
+            return parts, anchors
 
     @staticmethod
     def pdf_text(item: Any) -> str:
@@ -855,11 +899,13 @@ class PlanFacts(TableRead):
         with fitz.open(str(source)) as document:
             return "".join(page.get_text() for page in document)
 
-    def plan_type(self, ctx: RuleContext) -> tuple[list[str], list[str], str]:
+    def plan_type(self, ctx: RuleContext) -> tuple[list[str], list[str], str, tuple[EvidenceSource, ...]]:
         """(checked options, options whose mark is unreadable, where): a form checkbox or marks written in a cell."""
         path = str(self.doc.path)
         sheets = self.plan_sheets(ctx)
         checked, unseen, places = {}, [], []
+        sources: list[EvidenceSource] = []
+        unlocated = False
         plain = {"样件", "试生产", "量产", "sop", "prototype", "pre-launch", "prelaunch", "production"}
         for sheet in sheets:
             header = self.section(sheet, "控制计划区").resolved.header_row
@@ -867,6 +913,7 @@ class PlanFacts(TableRead):
                 if _fold(value) in plain:
                     checked[_plan_stage(value)] = value
                     places.append(self.facts.named(place))
+                    sources.extend(self.anchor(place))
                 elif value and not any(mark in value for mark in _MARKS):
                     unseen.append(value)
             if path.lower().endswith((".xlsx", ".xlsm")):
@@ -875,6 +922,7 @@ class PlanFacts(TableRead):
                     if (stage := _plan_stage(caption)) and state:
                         checked[stage] = caption
                         places.append(f"“{sheet.title}”类型复选框")
+                        unlocated = True
             _, width = sheet_extent(sheet)
             for cell in sheet.scan_non_empty(row_min=1, row_max=header, col_min=1, col_max=width):
                 raw = unicodedata.normalize("NFKC", str(cell.value()))
@@ -887,9 +935,9 @@ class PlanFacts(TableRead):
                 for mark, text in options:
                     if mark not in _UNCHECKED:
                         checked[_plan_stage(text) or text] = text.strip()
-                self.cite(sheet, cell.row_index, cell.col_index)
+                sources.append(self.facts.cite(sheet, cell.row_index, cell.col_index))
                 places.append(f"“{sheet.title}”{cell.ws.cell(cell.row_index, cell.col_index).coordinate}")
-        return list(checked.values()), unseen, "、".join(places)
+        return list(checked.values()), unseen, "、".join(places), () if unlocated else tuple(sources)
 
     def pdf_without_stamp(self) -> str | None:
         """For a PDF original, why no page carries a stamp; None when some page could.
@@ -928,6 +976,8 @@ class PlanFacts(TableRead):
                     if seen[digest] is not False:
                         return None
             count = len(document)
+            for number in range(1, count + 1):
+                self.facts.reads.record({"kind": "pdf_page", "page": number}, None)
         pictures = f"{len(seen)}种嵌入图片经逐一核对均没有印章" if seen else "没有图片"
         return f"原件共{count}页，各页均没有受控章：页面只有黑白文字和表格线，{pictures}。"
 
@@ -963,7 +1013,8 @@ class PlanFacts(TableRead):
                     name, spec, op, grade = self.characteristic(row)
                     if name:
                         place = Place.of(f"第{row.row_index}行", sheet, row.row_index, row.columns["特性项目"].header_col)
-                        items.append((name, spec, place, op, grade))
+                        keys = tuple(Place.of("", sheet, row.row_index, row.columns[key].header_col) for key in ("公差规格", "特殊特性", "特性等级") if key in row.columns)
+                        items.append((name, spec, place, op, grade, keys))
         return items
 
     def plan_only(self, ctx: RuleContext) -> tuple[Any | None, str]:
@@ -1114,7 +1165,10 @@ class PlanFacts(TableRead):
                         full = f"100%检验栏：{mark}；"  # an unread interpretation is not an affirmative check
                     other = str(sheet.cell(row.row_index, other_col).value() or "").strip() if other_col is not None else ""
                     place = Place.of(f"第{row.row_index}行", sheet, row.row_index, row.columns["特性项目"].header_col)
-                    items.append((name, spec, place, full + other))
+                    operands = tuple(Place.of("", sheet, row.row_index, col) for col in (every_col, other_col) if col is not None)
+                    key = "公差规格" if "公差规格" in row.columns else "特殊特性"
+                    spec_place = Place.of("", sheet, row.row_index, row.columns[key].header_col)
+                    items.append((name, spec, place, spec_place, operands, full + other))
         return items
 
     def _audit_rows(self, ctx, plan):
@@ -1157,7 +1211,9 @@ class PlanFacts(TableRead):
                                 fields[key] = str(cell.value)
                                 self.cite(sheet, r, c)
                         if fields:
-                            rows.append((f"PGQP1「{sheet.title}」第{r}行", fields))
+                            row_place = Place.of(f"PGQP1「{sheet.title}」第{r}行", sheet, r, head.col_index if "项目" in fields else desc.col_index)
+                            field_places = tuple(Place.of("", sheet, r, c) for key, c in (("项目", head.col_index), ("内容", desc.col_index)) if key in fields)
+                            rows.append((row_place, fields, field_places))
         if not found_table or not rows:
             raise unable("未取得PGQP1产品审核要求表的可读项目行，不能据此断言没有定义试验。")
         return rows
@@ -1201,7 +1257,7 @@ class PlanFacts(TableRead):
         for kind, (label, layout) in kinds.items():
             if not self.batch_files(kind):
                 continue
-            previous = tuple(self.supply_needs)
+            previous = tuple(self.document_points)
             try:
                 item, why = self.counterpart(ctx, kind, label, layout, mine)
             except GuardStop as stop:
@@ -1212,7 +1268,7 @@ class PlanFacts(TableRead):
             finally:
                 if kind not in required:
                     # An optional attachment does not create or erase a required supply request.
-                    self.supply_needs[:] = previous
+                    self.document_points[:] = previous
             if item is None:
                 if kind in required:
                     missing.append(why)
@@ -1332,7 +1388,7 @@ class PlanFacts(TableRead):
                 return History("unread")
         return History("absent")
 
-    def _drawing_spreadsheet(self, ctx, item):
+    def _drawing_spreadsheet(self, ctx, item, *, places=None):
         """Each title field's values; "part_label" holds the places of every part-number label, filled or not."""
         data: dict[str, set[str]] = {key: set() for key in (*_DRAWING_FIELDS, "part_label")}
         with self.reading(item, drawing_for_materials.PDF_SPECS, tuple(sheet.canonical_name for sheet in drawing_for_materials.DOCUMENT[0])):
@@ -1345,6 +1401,8 @@ class PlanFacts(TableRead):
                         if value:
                             data[key].add(value)
                             self.facts.named(place)
+                            if places is not None:
+                                places.setdefault(key, []).append((value, place))
         return data
 
     def _drawing_pdf(self, item):
@@ -1396,14 +1454,25 @@ class PlanFacts(TableRead):
             suffix = Path(str(item.file_url)).suffix.lower()
             try:
                 if suffix == ".pdf":
-                    pages = drawing_pages(item, read_image=self.transcribe, witness=self.facts.reads.record, cache=self.__dict__.setdefault("_drawing_pages", {}), until_drawing=True)
+                    pages = drawing_pages(
+                        item, read_image=self.transcribe, witness=self.facts.reads.record, cache=self.__dict__.setdefault("_drawing_pages", {}), until_drawing=True, located_roles=True
+                    )
                     kind, numbers, where, field = drawing_identity(pages)
                     cache[key] = (kind, numbers, field if kind == "drawing" else where)
+                    if kind == "drawing":
+                        record = next(page for page in pages if page["kind"] == "drawing")
+                        anchor = record.get("sites", {}).get("part_number" if record.get("part_field") else "number")
+                        if anchor:
+                            self._drawing_identity_sites()[key] = [(number, anchor) for number in numbers]
                 elif suffix in {".xlsx", ".xlsm", ".xls"}:
-                    data = self._drawing_spreadsheet(ctx, item)
+                    places: dict[str, list[tuple[str, Place]]] = {}
+                    data = self._drawing_spreadsheet(ctx, item, places=places)
                     numbers = drawing_parts(data["part"], data["drawing_number"], part_field=bool(data["part_label"]))
                     field = "物料编号/零件号" if data["part_label"] else "图号（没有物料编号/零件号栏）"
                     cache[key] = ("drawing", numbers, field) if len(numbers) == 1 else ("open", set(), f"{original_name(item)}的{field}未能唯一读出")
+                    if len(numbers) == 1:
+                        role = "part" if data["part_label"] else "drawing_number"
+                        self._drawing_identity_sites()[key] = [(value, anchor) for value, place in places.get(role, ()) if "".join(value.split()) in numbers for anchor in self.anchor(place)]
                 else:
                     cache[key] = ("open", set(), f"{original_name(item)}不是可读取标题栏的格式")
             except GuardStop as stop:
@@ -1412,6 +1481,12 @@ class PlanFacts(TableRead):
                     raise
                 cache[key] = ("open", set(), stop.message)
         return cache[key]
+
+    def _drawing_identity_sites(self) -> dict[str, list[tuple[str, EvidenceSource]]]:
+        return self.__dict__.setdefault("_drawing_identity_evidence", {})
+
+    def wrong_drawings(self, part: str, drawings: list[AuditInput]) -> None:
+        self.wrong_documents("图纸", part, (candidate for item in drawings for candidate in self._drawing_identity_sites().get(version_of(item), ())))
 
     def drawing_inventory(self, ctx, *, columns):
         """One same-part independent drawing with an explicitly complete native inventory; a drawing of this round is of
@@ -1437,7 +1512,7 @@ class PlanFacts(TableRead):
                 return False, f"同批次未提交图纸独立文件{lists}。", []
             if all(identities[item.audit_id][0] == "drawing" and "".join(mine.split()) not in identities[item.audit_id][1] for item in drawings):
                 others = [(original_name(item), sorted(identities[item.audit_id][1]), identities[item.audit_id][2]) for item in drawings]
-                self.need("图纸", part=mine, found=others[0][1][0])
+                self.wrong_drawings(mine, drawings)
                 listed = "、".join(f"“{title}”（{field}{'、'.join(parts)}）" for title, parts, field in others)
                 return False, f"同批次没有物料编号“{mine}”的图纸独立文件：同批图纸{listed}与控制计划物料编号不同{lists}，请提交本零件的图纸。", []
         if len(ids[0]) != 1:
@@ -1528,5 +1603,6 @@ class PlanFacts(TableRead):
             self.cite(sheet, index, columns["specification"])
             if "cpk" in mandatory:
                 self.cite(sheet, index, columns["cpk"])
-            read.append(DrawingFeature(name, spec, cpk, f"“{sheet.title}”{cells['specification'].coordinate}"))
+            places = tuple(Place.of("", sheet, index, columns[key]) for key in mandatory)
+            read.append(DrawingFeature(name, spec, cpk, f"“{sheet.title}”{cells['specification'].coordinate}", places))
         return None if (not read and not declared_empty) or (read and declared_empty) else read

@@ -64,6 +64,8 @@ def test_explicit_stage_without_checkbox(tmp_path):
     p = plan(tmp_path, ("控制计划类型", "样件"), (OP, MEASURE), ("拉伸", "量规"))
     item = cp.clause_3(p)
     assert item.status == "NG" and "样件" in item.suggestions
+    assert [point.point_id for point in item.diagnostic_points] == ["production-type"]
+    assert not item.diagnostic_complete  # the independent stamp was not read
 
 
 @pytest.mark.parametrize(("mark", "expected"), [("X", "PASS"), ("", "NG")])
@@ -338,9 +340,9 @@ def test_missing_pgqp1_table_requires_complete_cover_and_preserves_own_identity(
     outcomes = [check(p, group) for check in (cp.clause_9, cp.clause_13)]
     assert tuple(result.status for result in outcomes) == statuses, [x.suggestions for x in outcomes]
     if not gap:
-        assert outcomes[0].supply.part_number == PART[1]
+        assert next(p.part_number for p in outcomes[0].diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == PART[1]
     else:
-        assert all(not x.supply_needs for x in outcomes)
+        assert all(not [p for p in x.diagnostic_points if p.kind in {"missing_document", "wrong_document"}] for x in outcomes)
 
 
 def test_fifo_is_per_required_row_even_when_another_row_is_positive(tmp_path, monkeypatch):

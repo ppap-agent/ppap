@@ -5,14 +5,14 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast, overload
 
 from documents.original import Original
 
 from audit.clause_scope import ClauseScope, finalize_clause
-from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, GroupContextInput, SupplyNeed, UnavailableSourceError
+from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, DiagnosticPoint, GroupContextInput, MissingDocumentPoint, UnavailableSourceError, WrongDocumentPoint
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 
 logger = logging.getLogger(__name__)
@@ -45,15 +45,15 @@ class Verdict:
     reason: str
     evidence: AuditEvidence | None
     scope: ClauseScope | None = None
-    supply: SupplyNeed | None = None
     severity: Literal["A", "B", "C"] | None = None
     severity_reason: str | None = None
     fact_questions: tuple[FactQuestion, ...] = ()
     fact_evaluation: BooleanFactEvaluation | None = None
     priority: str | None = None
-    supply_needs: tuple[SupplyNeed, ...] = ()
     # When known, count conclusive rule assertions, not source reads or citations.
     assertions: int | None = None
+    diagnostic_points: tuple[DiagnosticPoint, ...] = ()
+    diagnostic_complete: bool = False
 
 
 def required_status(first: Verdict, *others: Verdict) -> VerdictStatus:
@@ -71,12 +71,21 @@ def ng(
     evidence: AuditEvidence | None,
     *,
     scope: ClauseScope | None = None,
-    supply: SupplyNeed | None = None,
     severity: Literal["A", "B", "C"] | None = None,
     severity_reason: str | None = None,
-    supply_needs: tuple[SupplyNeed, ...] = (),
+    diagnostic_points: tuple[DiagnosticPoint, ...] = (),
+    diagnostic_complete: bool = False,
 ) -> Verdict:
-    return Verdict("NG", reason, evidence, scope, supply, severity, severity_reason, supply_needs=supply_needs)
+    return Verdict(
+        "NG",
+        reason,
+        evidence,
+        scope,
+        severity,
+        severity_reason,
+        diagnostic_points=diagnostic_points,
+        diagnostic_complete=diagnostic_complete,
+    )
 
 
 def unable(
@@ -84,11 +93,12 @@ def unable(
     evidence: AuditEvidence | None,
     *,
     scope: ClauseScope | None = None,
-    supply: SupplyNeed | None = None,
     fact_questions: tuple[FactQuestion, ...] = (),
     fact_evaluation: BooleanFactEvaluation | None = None,
+    diagnostic_points: tuple[DiagnosticPoint, ...] = (),
+    diagnostic_complete: bool = False,
 ) -> Verdict:
-    return Verdict("UNABLE", reason, evidence, scope, supply, fact_questions=fact_questions, fact_evaluation=fact_evaluation)
+    return Verdict("UNABLE", reason, evidence, scope, fact_questions=fact_questions, fact_evaluation=fact_evaluation, diagnostic_points=diagnostic_points, diagnostic_complete=diagnostic_complete)
 
 
 def na(reason: str, evidence: AuditEvidence | None, *, scope: ClauseScope | None = None) -> Verdict:
@@ -140,10 +150,8 @@ class Clause:
         empty_basis = None
         if empty and status == empty[0] and not scope.has_scanned_row() and (scope.execution_count == 0 or scope.finished_scans_yielded_nothing()):
             empty_basis = empty[1]
-        requirements = [verdict.supply] if verdict.supply is not None else []
-        for need in verdict.supply_needs:
-            if need not in requirements:
-                requirements.append(need)
+        # A conversion or coverage guard can downgrade an inner decision. Do not project its unproved violations.
+        points = tuple(point for point in verdict.diagnostic_points if status == "NG" or status in {"UNABLE", "ERR"} and point.kind in {"blocked_by", "unread", "rule_underspecified"})
         return AuditResultItem(
             clause_id=self.identifier,
             classification=category,
@@ -152,13 +160,13 @@ class Clause:
             status=status,
             suggestions=reason,
             evidence=verdict.evidence,
+            diagnostic_points=points if status == verdict.status else (),
+            diagnostic_complete=verdict.diagnostic_complete and status == verdict.status and points == verdict.diagnostic_points,
             checks_performed=None if verdict.scope is None and verdict.evidence is None and verdict.status in {"UNABLE", "ERR"} else scope.execution_count,
             assertions_performed=verdict.assertions,
             empty_scope_basis=empty_basis,
             scope=scope.finished_scan_scope(),
             clarifications=[{**question, "clause_id": self.identifier} for question in scope.questions()],
-            supply=requirements[0] if requirements else None,
-            supply_needs=tuple(requirements) if len(requirements) > 1 else (),
             severity=verdict.severity,
             severity_reason=verdict.severity_reason,
             fact_questions=list(verdict.fact_questions),
@@ -193,6 +201,13 @@ class Clause:
             )
         except ClauseReadError as exc:
             verdict = Verdict("ERR", str(exc), exc.evidence, scope=exc.scope, priority=exc.priority)
+        checked_versions = tuple(sorted(batch.by_audit_id))
+        verdict = replace(
+            verdict,
+            diagnostic_points=tuple(
+                point.model_copy(update={"checked_versions": checked_versions}) if isinstance(point, (MissingDocumentPoint, WrongDocumentPoint)) else point for point in verdict.diagnostic_points
+            ),
+        )
         return self.result(verdict, category=category, priority=priority)
 
 

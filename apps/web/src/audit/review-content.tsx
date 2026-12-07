@@ -86,7 +86,7 @@ function RecognizedValues({file}: {file: File}) {
 }
 
 /** P5 and historical readers share the same frozen results, evidence and review actions. `onReport` adds a report entry to the file header only where the page has none of its own (the archive history). */
-export function AuditReviewContent({file, roundId, taskId, frozenRule = file.match?.rule, frozenFileVersionIds, originals, renderOriginal, onReport, onEditDisplay, showFileTitle = true, heading, previous, facts = [], onOpenTask, editable = true, reviewLock}: {facts?: {label: string; value: string}[]; file: File; roundId: string; taskId?: string; frozenRule?: components['schemas']['BoundRule'] | null; frozenFileVersionIds: string[]; originals: components['schemas']['AuditArchiveOriginal'][]; renderOriginal?: OriginalRenderer; onReport?: () => void; onEditDisplay?: () => void; heading?: ReactNode; showFileTitle?: boolean; previous?: {label: string; checks: Evaluation[]} | null; onOpenTask?: () => void; editable?: boolean; reviewLock?: string}) {
+export function AuditReviewContent({file, roundId, taskId, frozenRule = file.match?.rule, frozenFileVersionIds, originals, renderOriginal, onReport, onOpenIssue, onEditDisplay, showFileTitle = true, heading, previous, facts = [], onOpenTask, editable = true, reviewLock}: {facts?: {label: string; value: string}[]; file: File; roundId: string; taskId?: string; frozenRule?: components['schemas']['BoundRule'] | null; frozenFileVersionIds: string[]; originals: components['schemas']['AuditArchiveOriginal'][]; renderOriginal?: OriginalRenderer; onReport?: () => void; onOpenIssue?: (fileId: string, clauseId: string) => void; onEditDisplay?: () => void; heading?: ReactNode; showFileTitle?: boolean; previous?: {label: string; checks: Evaluation[]} | null; onOpenTask?: () => void; editable?: boolean; reviewLock?: string}) {
   // Only the task's creator records reviews; everyone else in the enterprise reads them.
   const editor = useContext(ReviewEditorContext), reviewEditor = editable ? editor : null
   // While the round is signed (#357), reviews stay as signed: the action says why and when it opens again.
@@ -175,11 +175,29 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
       </section>
     })}</div>
   </section>
+  // Actions already carry the server-verified scope and source: never choose a fix site from the first evidence.
+  const nextSteps = (row: Evaluation) => row.diagnostic_actions?.length ? <section aria-label="下一步" className="space-y-1.5">
+    <h4 className="text-sm font-medium">下一步</h4>
+    <ul className="space-y-2 text-sm">{row.diagnostic_actions.map(action => <li key={action.point_id}>
+      <p className="whitespace-pre-wrap break-words">{action.instruction}</p>
+      {action.sources.map((item, index) => {
+        const original = authorizedOriginal(item.file_version_id)
+        if (!original?.file || !item.label) return null
+        return <Button key={index} variant="link" size="xs" className="h-auto whitespace-normal text-left" onClick={() => openOriginal(row, item)}>{original.file.original_filename} · {item.label}</Button>
+      })}
+      {action.dependency_resolved && action.dependency_clause_id && action.dependency_file_version_id && (
+        action.dependency_file_version_id === file.file.id
+          ? <Button variant="link" size="xs" onClick={() => navigateClause(action.dependency_clause_id!, true)}>查看前提：{clauseLabel(clauses, action.dependency_clause_id)}</Button>
+          : onOpenIssue && authorizedOriginal(action.dependency_file_version_id)?.file && <Button variant="link" size="xs" onClick={() => onOpenIssue(action.dependency_file_version_id!, action.dependency_clause_id!)}>查看关联文件中的前提</Button>
+      )}
+    </li>)}</ul>
+  </section> : null
   /** The reason, its scope and every evidence location, read in the row itself; a location opens the original there. */
   const basisCell = (row: Evaluation) => {
     const observation = clauseObservation(row)
     return <div className="space-y-1.5">
       <p className="whitespace-pre-wrap break-words"><HighlightText text={observation} query={query}/></p>
+      {nextSteps(row)}
       {row.scope && (row.scope.unknown > 0 || row.scope.checked < row.scope.total) && <p className="text-xs text-muted-foreground">检查范围：已查 {row.scope.checked}/{row.scope.total}，未知 {row.scope.unknown}。</p>}
       {/* Places the checker program read from the original are its own reading; only other evidence asks to be checked. */}
       {row.finding && row.evidence.length > 0 && row.verification_scope !== 'checker_execution' && <p className="text-xs text-warning">证据未经核实，请对照原件确认。</p>}
@@ -202,6 +220,7 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
   const basis = check && <article key={check.rule_item.id} aria-label="条款判定依据" className="flex flex-col gap-6 animate-in fade-in-0 duration-200 motion-reduce:animate-none">
     {/* The verdict and its reason lead; everything else supports them. */}
     <section className={`space-y-2 rounded-lg border-l-4 bg-muted/40 p-4 ${verdictAccent[checkTone(check)] ?? 'border-l-border'}`}><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-xs font-medium text-muted-foreground">判定理由</h3><Badge shape="square" variant={checkTone(check)}>{checkStatusLabel(check)}</Badge></div><p className="whitespace-pre-wrap text-base leading-relaxed">{clauseObservation(check)}</p>{check.scope && (check.scope.unknown > 0 || check.scope.checked < check.scope.total) && <p className="text-xs text-muted-foreground">检查范围：已查 {check.scope.checked}/{check.scope.total}，未知 {check.scope.unknown}。</p>}</section>
+    {nextSteps(check)}
     {check.finding?.review_hint && <ReviewHintDetails key={`${roundId}:${check.finding.item_key}`} roundId={roundId} hint={check.finding.review_hint} onHandled={() => setHandledHints(hints => [...hints, check.finding!.review_hint!])}/>}
     {/* A rule that only repeats the title says nothing new. */}
     {check.rule_item.rule_to_check.trim() !== check.rule_item.category.trim() && <section className="space-y-2"><h3 className="text-xs font-medium text-muted-foreground">审核规则原文</h3><p className="whitespace-pre-wrap border-l-2 pl-4 text-sm leading-relaxed">{check.rule_item.rule_to_check}</p></section>}

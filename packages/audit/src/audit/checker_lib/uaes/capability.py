@@ -19,12 +19,14 @@ from audit.checker_lib.uaes.resources.capability import _NAME, _TOL, DIRECTORY_S
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
-from audit.contracts import AuditInput
+from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
+from audit.tools.audit_diagnostics import LocatedComponents, operand_sources
 from audit.tools.batch import has_unavailable_counterpart
 from audit.tools.compare import compact
-from audit.tools.quantity_ir import QuantityKey, TextAt, parse_spec
+from audit.tools.quantity_ir import TextAt, parse_spec
+from audit.tools.read import evidence_source
 from audit.tools.records import single
 from audit.tools.row_fields import header_roles, split_unit_header
 from audit.tools.scan_transcription import TRANSCRIBED
@@ -45,6 +47,9 @@ class Report:
     bounded: bool = False
     only_cpk: bool = False
     cells: dict[str, tuple[Sheet, int, int]] = field(default_factory=dict)
+    originals: dict[str, EvidenceSource] = field(default_factory=dict)
+    # Receipt for the scanned statistics table/page, not an imaginary slot for a missing Ppk.
+    ppk_scope: EvidenceSource | None = None
 
 
 def _number(value: Any) -> Decimal | None:
@@ -254,12 +259,23 @@ class ReportTableReads(TableRead):
     def unreadable_pdf(self) -> bool:
         return self.pdf and (self.scope.workbook is None or bool(self.unread_pages()))
 
-    def record_page(self, page: int, excerpt: str) -> None:
+    def record_page(self, page: int, excerpt: str) -> EvidenceSource:
         """A fact read off a PDF page's text; a machine-transcribed page's excerpt says so."""
-        if self.facts.transcribed_page(self.doc.file_version_id, page):
-            self.facts.reads.record({"kind": "pdf_page", "page": page}, f"{TRANSCRIBED}{excerpt}", visual=True)
-        else:
-            self.facts.reads.record({"kind": "pdf_page", "page": page}, excerpt)
+        visual = self.facts.transcribed_page(self.doc.file_version_id, page)
+        source = evidence_source(self.doc.file_version_id, {"kind": "pdf_page", "page": page}, f"{TRANSCRIBED}{excerpt}" if visual else excerpt, visual=visual)
+        self.facts.reads.include((source,))
+        return source
+
+    def metric_source(self, report: Report, name: str) -> EvidenceSource | None:
+        if source := report.originals.get(name):
+            return source
+        if ref := report.cells.get(name):
+            try:
+                return self.facts.cite(*ref)
+            except GuardStop as stop:
+                if stop.decision != Decision.UNABLE:
+                    raise
+        return None
 
     def pdf_mentions(self, term: str) -> bool:
         from documents.files.text_rows import pdf_page_text
@@ -398,6 +414,7 @@ class ReportTableReads(TableRead):
                 number = None if observed.state == "unresolved" else _number(raw)
                 if number is not None:
                     report.values[name] = number
+                    report.cells[name] = (sheet, row.row_index, value_column)
                     report.gaps.pop(name, None)
                 elif observed.state == "unresolved":
                     report.errors[name] = Place.of(f"{name}（第{row.row_index}行）为错误值“{raw}”", sheet, row.row_index, value_column)
@@ -465,7 +482,7 @@ class ReportTableReads(TableRead):
                 values = re.findall(re.escape(label) + r"\s*(-?\d+(?:\.\d+)?)", text)
                 if len(values) == 1:
                     report.values[name] = Decimal(values[0])
-                    self.record_page(number, f"{label} {values[0]}")
+                    report.originals[name] = self.record_page(number, f"{label} {values[0]}")
                     report.gaps.pop(name, None)
                 else:
                     report.gaps[name] = f"第{number}页文字层中“{label}”后有{len(values)}个数值"
@@ -518,6 +535,8 @@ class ReportTableReads(TableRead):
         if report.only_cpk:
             cell = fields["Cpk"][0]
             self.cite(sheet, cell.row, cell.column)
+            # The role deciding the negative search was read to the bottom of this statistics region.
+            report.ppk_scope = self.facts.cite(sheet, start, cols["label"])
         return report
 
     def native_studies(self, ctx):
@@ -581,12 +600,13 @@ class ReportTableReads(TableRead):
             report.where = f"第{n}页"
             values = re.findall(r"(?im)^\s*ppk\s*=\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))(?=\s|$)", t)
             report.values.pop("Ppk", None)
+            report.originals.pop("Ppk", None)
             if len(values) == 1:
                 report.values["Ppk"] = Decimal(values[0])
-                self.record_page(n, f"Ppk={values[0]}")
+                report.originals["Ppk"] = self.record_page(n, f"Ppk={values[0]}")
             elif not images and re.search(r"(?im)^\s*cpk\s*=\s*[-+]?\d", t) and not re.search(r"\bppk\b|performance\s+index", t, re.I):
                 report.only_cpk = True
-                self.record_page(n, next(line.strip() for line in t.splitlines() if re.match(r"^\s*cpk\s*=", line, re.I)))
+                report.ppk_scope = self.record_page(n, next(line.strip() for line in t.splitlines() if re.match(r"^\s*cpk\s*=", line, re.I)))
             else:
                 report.gaps["Ppk"] = f"第{n}页Ppk测得值未能唯一读取"
         return found
@@ -614,7 +634,7 @@ class ReportTableReads(TableRead):
             column = (span.max_col if span else column) + 1
         return adjacent, None
 
-    def identities(self, sheet, labels, *, full_sheet=False, unresolved: list[str] | None = None):
+    def identities(self, sheet, labels, *, full_sheet=False, unresolved: list[str] | None = None, operands: dict[str, EvidenceSource] | None = None):
         wanted = {compact(v) for v in labels}
         values = set()
         rows = sheet.ws.iter_rows() if full_sheet else sheet.ws.iter_rows(max_row=min(sheet.ws.max_row, 24), max_col=min(sheet.ws.max_column, 80))
@@ -630,7 +650,10 @@ class ReportTableReads(TableRead):
                     self.cite(sheet, where.row, where.column)
                 elif observed is not None and compact(observed.value) not in _EMPTY:
                     self.cite(sheet, observed.row, observed.column)
-                    values.update(labelled_number(observed.value) if label in _NUMBER_LABELS else {str(observed.value).strip()})
+                    tokens = labelled_number(observed.value) if label in _NUMBER_LABELS else {str(observed.value).strip()}
+                    values.update(tokens)
+                    if operands is not None and len(tokens) == 1 and not self.pdf:
+                        operands[next(iter(tokens))] = self.facts.cite(sheet, observed.row, observed.column)
         return values
 
     def labelled(self, sheet, labels) -> bool:
@@ -657,6 +680,32 @@ class ReportTableReads(TableRead):
             if is_contents(ws.title) or any(is_contents(c.value) for row in ws.iter_rows(max_row=min(4, ws.max_row), max_col=min(ws.max_column, 20)) for c in row):
                 dirs.append(Sheet(ctx, ws))
         return dirs
+
+    def directory_scope(self, ctx) -> tuple[EvidenceSource, ...]:
+        """Bind the checked native directory column and each observed entry, never an absent row."""
+        dirs = self.directory_sheets(ctx)
+        if len(dirs) != 1 or not (header := declared_header(dirs[0], DIRECTORY_SECTION, "name")):
+            return ()
+        sheet = dirs[0]
+        version = self.scope.version_for_worksheet(sheet.ws)
+        source_doc, _layout = self.facts.originals[version]
+        if source_doc.path.suffix.lower() not in {".xlsx", ".xlsm", ".xls"} or sheet.ws._images:
+            return ()  # A converted/image directory does not certify an exhaustive scope.
+        row, columns = header
+        column = columns["name"]
+        try:
+            refs = [self.facts.cite(sheet, row, column)]
+            for index in range(row + 1, sheet.ws.max_row + 1):
+                cell = sheet.ws.cell(index, column)
+                if cell.data_type == "e" or (cell.value is None and self.uncomputed(sheet, index, column)):
+                    return ()
+                if compact(cell.value) not in _EMPTY | _NAME:
+                    refs.append(self.facts.cite(sheet, index, column))
+            return tuple(refs) if len(refs) > 1 else ()
+        except GuardStop as stop:
+            if stop.decision != Decision.UNABLE:
+                raise
+            return ()
 
     def directory(self, ctx):
         dirs = self.directory_sheets(ctx)
@@ -737,7 +786,7 @@ class ReportTableReads(TableRead):
 
     def research_components(self, sheet: Sheet):
         # Only component/combined fields explicitly attached to this study; never derive nominal from limits.
-        components: list[set[QuantityKey]] = [set(), set(), set()]
+        components: list[LocatedComponents] = [{}, {}, {}]
         unread = []
         first_stats = next((cell.row for row in sheet.ws.iter_rows() for cell in row if compact(cell.value) in {"descriptivestatistics", "統計値descriptivestatistics"}), sheet.ws.max_row + 1)
         sheet_units = self.declared_units(sheet, first_stats - 1) if first_stats > 1 else ()
@@ -754,11 +803,11 @@ class ReportTableReads(TableRead):
             units = sheet_units + ((TextAt(unit, self.facts.cite(sheet.ws, cell.row, cell.column)),) if unit else ())
             spec = parse_spec(TextAt(value.value, self.facts.cite(sheet.ws, value.row, value.column)), units=units, diameter=combo or position == 0).value
             if combo and spec and spec.components() is not None:
-                for seen, key in zip(components, spec.components()):
-                    seen.add(key)
+                for seen, operand in zip(components, spec.operands):
+                    seen.setdefault(operand.key(), operand_sources(operand))
             elif position is not None and spec and spec.form == "scalar":
                 dimension, amount = spec.operands[0].key()
-                components[position].add((dimension, -amount if label == "minus" else amount))
+                components[position].setdefault((dimension, -amount if label == "minus" else amount), operand_sources(spec.operands[0]))
             elif compact(value.value) or self.uncomputed(sheet, value.row, value.column):
                 unread.append(f"{sheet.title}!{value.coordinate}（{cell.value}）")
             else:

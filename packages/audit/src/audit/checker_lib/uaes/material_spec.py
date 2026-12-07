@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 from xml.sax.saxutils import unescape
@@ -16,7 +16,7 @@ from documents.table.address import ref
 
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.clauses import Verdict, read_failure
-from audit.contracts import AuditInput
+from audit.contracts import AuditInput, EvidenceSource
 from audit.tools.batch import version_of
 from audit.tools.compare import compact
 from audit.tools.records import single
@@ -153,19 +153,19 @@ def grade_records(lines: list[tuple[str, dict | None]], witness) -> tuple[list[t
     return list(dict.fromkeys(records)), partial
 
 
-def drawing_title_material(item: AuditInput, reads: OriginalReads) -> list[str]:
+def drawing_title_material(item: AuditInput, reads: OriginalReads) -> tuple[list[str], tuple[EvidenceSource, ...]]:
     path = str(item.file_url)
     # A PDF drawing's title block is often lettered outside the text layer: transcribe its material field.
     import fitz
 
     with fitz.open(path) as document:
         if not len(document) or not document[0].get_text().strip():
-            return []  # Scanned drawing pages are not an OCR source.
+            return [], ()  # Scanned drawing pages are not an OCR source.
         page = document[0]
         image, bbox = drawing_title_image(page)
     material = transcribe([image], MATERIAL_PROMPT, MATERIAL_SCHEMA).get("material")
-    reads.record({"kind": "pdf_region", "page": 1, "bbox": bbox, "fact": "material"}, material, version_of(item), visual=True)
-    return [material] if material else []
+    anchor = reads.record({"kind": "pdf_region", "page": 1, "bbox": bbox, "fact": "material"}, material, version_of(item), visual=True)
+    return ([material], (anchor,)) if material else ([], ())
 
 
 @dataclass(frozen=True)
@@ -173,6 +173,16 @@ class MaterialGrades:
     pairs: list[tuple[str, str]]
     combined: list[str]
     partial: list[_Partial]
+
+    witnesses: dict[tuple[str, str], list[EvidenceSource]] = field(default_factory=dict)
+
+    def operand(self, role: str, value: str, record: _Partial) -> tuple[EvidenceSource, ...]:
+        direct = self.witnesses.get((role, value), ())
+        if direct:
+            return tuple(direct)
+        # A combined field is evidence only when it actually supplies this already-resolved record.
+        combined = " ".join(item for item in record if item)
+        return tuple(self.witnesses.get(("material", combined), ()))
 
     def unambiguous(self) -> _Partial | None:
         """Incomplete records may corroborate a pair, never contradict it or supply an unrelated half."""
@@ -192,6 +202,7 @@ def material_records(item: AuditInput, reads: OriginalReads, *, source: Literal[
         # A combined material field can also look like a grade. Cite its position once.
         cited[at] = (key, raw)
 
+    witnesses: dict[tuple[str, str], list[EvidenceSource]] = {}
     try:
         lines = list(material_field_lines(str(path)))
         pairs, partial = grade_records(lines, witness)
@@ -205,9 +216,12 @@ def material_records(item: AuditInput, reads: OriginalReads, *, source: Literal[
                     value = unescape(value)
                 elif key in {"grade", "standard"}:
                     value = exact(value)
-                reads.record({**location, "fact": key}, value, version)
+                anchor = reads.record({**location, "fact": key}, value, version)
+                witnesses.setdefault((key, exact(value)), []).append(anchor)
         if source == "图纸" and not (pairs or combined) and path.suffix.lower() == ".pdf":
-            combined = drawing_title_material(item, reads)
+            combined, observed = drawing_title_material(item, reads)
+            if combined:
+                witnesses["material", exact(combined[0])] = list(observed)
     except Exception as exc:
         return read_failure(exc)
-    return MaterialGrades(pairs, combined, partial)
+    return MaterialGrades(pairs, combined, partial, witnesses)

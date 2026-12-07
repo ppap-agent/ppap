@@ -10,14 +10,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 import time
 import warnings
 from pathlib import Path
 from typing import Any
 
-from auditor.originals import IMAGES, SPREADSHEETS, WORD, Original, Sheet, Unreadable, cell_name, column_letter, parse_range, shown, squeeze, transcribe
+from auditor.originals import IMAGES, SPREADSHEETS, WORD, Original, Sheet, Unreadable, cell_name, column_letter, parse_clip, parse_range, shown, squeeze, transcribe
 from auditor.verdicts import STATE, Task
 
 # About what one reading puts in front of the model.
@@ -102,6 +101,7 @@ def cells(task: Task, args: argparse.Namespace) -> None:
 
 def _cells(task: Task, args: argparse.Namespace, original: Original, sheet: Any, area: str | None, drawn: list[dict[str, Any]], budget: int, brief: bool = False) -> None:
     if not sheet.rows and not drawn:
+        task.saw(args.file, kind="empty_sheet", sheet=sheet.name)
         print(f"工作表「{sheet.name}」的单元格没有内容（图形和图片另见 look pictures）。")
         return
     # A picture sits in a cell as much as a value does: a cell that holds only a symbol is not an empty cell.
@@ -288,12 +288,12 @@ def page(task: Task, args: argparse.Namespace) -> None:
         print(f"{original.path.name} page:{args.page}（共 {original.pages} 页，本页 {len(text)} 字，文字层原顺序）")
         print(part)
         rest = len(text) - args.offset - len(part)
-        if rest <= 0:
-            task.saw(args.file, kind="page", page=args.page)
+        if part and args.offset >= 0:
+            task.saw(args.file, kind="text_slice", page=args.page, start=args.offset, end=args.offset + len(part), total=len(text))
         print(
             f"未显示：本页还有 {rest} 字。继续：look page {args.file!r} {args.page} --raw --offset {args.offset + len(part)}"
             if rest > 0
-            else "本页文字层已全部显示。文字顺序不等于表格行序，行列关系要对照 look render 的页面图。"
+            else "已经显示至本页文字层末尾；整页覆盖须从开头读到这里。文字顺序不等于表格行序，行列关系要对照 look render 的页面图。"
         )
         return
     placed: dict[tuple[int, int, int], list[str]] = {}
@@ -339,6 +339,7 @@ def page(task: Task, args: argparse.Namespace) -> None:
     else:
         if outside := original.page_outside(args.page):
             print(f"表外文字：\n{outside[:3000]}")
+            whole = whole and len(outside) <= 3000
         if loose:
             print("表外图片：" + "、".join(f"{_pictured(original, item['name'])}（网格 {_square(original, args.page, item['rect'])}）" for item in loose))
         if whole:
@@ -382,6 +383,8 @@ def _drawings(original: Original, brief: bool = False) -> None:
     try:
         pictures, shapes = original.drawings
     except Unreadable as error:
+        if not brief:
+            raise
         print(f"  {error}")
         return
     controls = original.controls
@@ -423,27 +426,9 @@ def picture(task: Task, args: argparse.Namespace) -> None:
         print(f"已取出：{out}（用读取工具查看这张图）。引用位置写 image:{name}")
 
 
-def _clip(value: str | None) -> tuple[float, float, float, float] | None:
-    """A part of a page: four fractions (left,top,right,bottom) or grid squares as drawn by --grid (C3 or C3:E5)."""
-    if not value:
-        return None
-    if match := re.fullmatch(r"([A-Ja-j])(10|[1-9])(?::([A-Ja-j])(10|[1-9]))?", value.strip()):
-        left, top = ord(match.group(1).upper()) - 65, int(match.group(2)) - 1
-        right, bottom = (ord(match.group(3).upper()) - 65, int(match.group(4)) - 1) if match.group(3) else (left, top)
-        return min(left, right) / 10, min(top, bottom) / 10, (max(left, right) + 1) / 10, (max(top, bottom) + 1) / 10
-    try:
-        left_, top_, right_, bottom_ = (float(part) for part in value.split(","))
-    except ValueError:
-        raise Unreadable(
-            "--clip 写页面网格（--grid 画出的 A–J × 1–10，如 C3 或 C3:E5）或 左,上,右,下 四个 0 到 1 的比例，不是单元格。"
-            "要看表格文件里的一块单元格区域：look render 文件 --sheet 工作表名 --range A1:S10"
-        ) from None
-    return left_, top_, right_, bottom_
-
-
 def render(task: Task, args: argparse.Namespace) -> None:
     original = task.original(args.file)
-    clip = _clip(args.clip)
+    clip = parse_clip(args.clip)
     if args.range and not args.sheet:
         if original.suffix not in SPREADSHEETS or len(original.sheets) != 1:
             raise Unreadable("--range 是表格文件里的单元格区域，要同时用 --sheet 指定工作表")
@@ -459,8 +444,7 @@ def render(task: Task, args: argparse.Namespace) -> None:
             print("这张表有复选框等表单控件，单独画一张表时可能画不出来：图上没有方框不等于没勾，勾没勾以 look cells 在所在格里标出的为准。")
         return
     out = original.render(args.page, args.dpi or 110, clip, grid=args.grid)
-    if not clip:
-        task.saw(args.file, kind="page", page=args.page)
+    task.saw(args.file, kind="render", page=args.page, clip=clip)
     print(f"已渲染：{out}（用读取工具查看这张图）。{original.path.name} 共 {original.pages} 页，这是第 {args.page} 页{'的局部' if clip else ''}。")
     if original.suffix in SPREADSHEETS:
         print("表格文件也可以只看一张工作表或一块区域：look render 文件 --sheet 工作表名 [--range A1:S10]。")
@@ -471,16 +455,13 @@ def render(task: Task, args: argparse.Namespace) -> None:
 
 def ocr(task: Task, args: argparse.Namespace) -> None:
     original = task.original(args.file)
-    clip = _clip(args.clip)
+    clip = parse_clip(args.clip)
     if args.picture:
         name = original.picture_name(args.picture.removeprefix("image:"))
         out = original.picture(name)
-        task.saw(args.file, kind="image", name=name)
     else:
         out = original.render(args.page, args.dpi or 200, clip)
     print(transcribe(out, args.ask or ""))
-    if not args.picture and not clip:
-        task.saw(args.file, kind="page", page=args.page)
     print(f"——以上是视觉模型对 {out} 的转写，可能有错字（尤其编号里的字母和数字）。它帮你找位置；关键内容放大后自己看图确认，引用时按所见写（seen）。")
 
 

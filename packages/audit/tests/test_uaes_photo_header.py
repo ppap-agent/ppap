@@ -25,6 +25,9 @@ def test_native_gif_named_jpeg_fails_the_clause(tmp_path):
     result = clause_1(path)
     assert result.status == "NG" and "GIF" in result.suggestions
     assert result.evidence.source_format == "gif"
+    (point,) = result.diagnostic_points
+    assert result.diagnostic_complete and point.kind == "condition_failed" and point.point_id == "image-carrier"
+    assert point.sources == result.evidence.sources and "GIF" in point.observation
 
 
 @pytest.mark.parametrize("data", [b"", b"B", b"abc", b"123456"], ids=["empty", "one-byte", "three-bytes", "six-bytes"])

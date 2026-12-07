@@ -41,7 +41,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from auditor.originals import Original, Unreadable, squeeze, transcribe
+from auditor.originals import Original, Unreadable, parse_clip, squeeze, transcribe
 from auditor.verdicts import Task
 
 AGENT = Path(__file__).parent / "agent"
@@ -372,8 +372,6 @@ def _confirm_seen(task: Task, verdict: dict[str, Any], limit: int = 12) -> None:
     A second reading of the same place by another model. It marks agreement; it refuses nothing, since
     a stamp or a signature may have no text to transcribe.
     """
-    from auditor.tools import _clip
-
     done: dict[tuple[str, str, str], str] = {}
     for point in verdict["points"]:
         for item in point["evidence"]:
@@ -384,7 +382,7 @@ def _confirm_seen(task: Task, verdict: dict[str, Any], limit: int = 12) -> None:
                 try:
                     original = task.original(item["file"])
                     if item["where"].startswith("page:"):
-                        done[key] = squeeze(transcribe(original.render(int(item["where"][5:]), 200, _clip(item.get("clip")))))
+                        done[key] = squeeze(transcribe(original.render(int(item["where"][5:]), 200, parse_clip(item.get("clip")))))
                     else:
                         done[key] = squeeze(transcribe(original.picture(item["where"].removeprefix("image:"))))
                 except (Unreadable, ValueError):
@@ -491,7 +489,7 @@ def audit_clause(
     if final is None:
         row.update(status="UNABLE", reason="审核代理没有在时限内给出结论。", points=[], unaudited=True)
     else:
-        row.update(status=final["status"], reason=final["reason"], points=final["points"], settled_by=final.get("phase"))
+        row.update(status=final["status"], reason=final["reason"], points=[task.exchange_point(point) for point in final["points"]], settled_by=final.get("phase"))
     if first:
         row["first_status"] = first["status"]
         if options.challenge:

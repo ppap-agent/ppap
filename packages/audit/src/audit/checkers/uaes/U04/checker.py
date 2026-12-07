@@ -4,8 +4,9 @@ import re
 from functools import partial
 from typing import Any
 
+from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, occurrence, sites
 from audit.checker_lib.uaes.evidence import Place
-from audit.checker_lib.uaes.identity import other_project
+from audit.checker_lib.uaes.identity import labelled_number, other_project
 from audit.checker_lib.uaes.materials import (
     ACTIVE,
     INACTIVE,
@@ -46,8 +47,9 @@ from audit.checker_lib.uaes.resources.material_list import (
 )
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.clauses import Verdict, clause, na, ng, ok, unable
-from audit.contracts import SupplyNeed
+from audit.contracts import DiagnosticPoint, MismatchPoint, MissingFieldPoint, UnreadPoint
 from audit.engine.rule_engine import Decision, GuardStop
+from audit.tools.audit_diagnostics import condition_failure, diagnosed, missing_document, visual_witnesses, wrong_document
 from audit.tools.batch import candidate_files, counterpart_kind_matches, original_name
 from audit.tools.compare import all_of, compact, match_by_keys, missing
 from audit.tools.label_binding import bind_label
@@ -79,6 +81,14 @@ def _rows_text(rows: list[int]) -> str:
 def clause_1(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
     absent_fields: list[str] = []
+    points: list[DiagnosticPoint | None] = []
+
+    def field_point(name, observed, sources, *, blank=False):
+        key = occurrence(name, sources)
+        if blank and sources:
+            points.append(MissingFieldPoint(point_id=key, field=name, sources=sources))
+        else:
+            points.append(condition_failure(point_id=key, requirement=f"材料清单须填报{name}", observation=observed, sources=sources))
 
     def required_labels(schema: dict, observed) -> list[str]:
         seen = {name for name, spellings in schema.items() if any(label_contains(text, spellings) for text in observed)}
@@ -114,12 +124,15 @@ def clause_1(form: MaterialList) -> Verdict:
                     unknown.append(f"表头{name}的相邻格也是字段标签，未定位填写位置")
                 elif raw is None or not str(raw).strip():
                     empty.append(place)
+                    field_point(name, "表头字段未填写", sites(cell_site(form.tables, sheet, field.row_index, field.col_index)), blank=True)
                 elif filler := _template_filler(raw):
                     empty.append(Place.of(f"表头{name}仍是模板占位“{filler}”", sheet, field.row_index, field.col_index))
+                    field_point(name, f"填写位置仍是模板占位：{filler}", sites(cell_site(form.tables, sheet, field.row_index, field.col_index)))
                 elif joint and len([v for v in re.split(r"[/／;；\n]", str(raw)) if v.strip()]) != 2:
                     unknown.append(f"表头共用栏的名称和代码未能分别定位：{raw}")
             if not seen and name in HEADER_REQUIRED:
                 absent_fields.append(f"表头“{name}”")
+                field_point(name, "表头已检查区域无此栏", sites(examined_range(form.tables, sheet, 1, 1, header - 1, sheet_extent(sheet)[1])))
         # Record columns, named by the header rows above the data.
         _rows, width = sheet_extent(sheet)
         leaves: dict[int, tuple[str, str | None]] = {}
@@ -135,7 +148,9 @@ def clause_1(form: MaterialList) -> Verdict:
             own = any(compact(field) in compact("".join(texts)) for field in OWN_FIELDS)
             group = None if own else next((name for name in CHOICE_GROUPS if name in compact(texts[0])), None)
             leaves[column] = (form.leaf_label(texts), group)
-        absent_fields.extend(f"表体“{name}”列" for name in required_labels(RECORD_REQUIRED, heads.values()))
+        for name in required_labels(RECORD_REQUIRED, heads.values()):
+            absent_fields.append(f"表体“{name}”列")
+            field_point(name, "记录区的栏目标题没有此栏", sites(examined_range(form.tables, sheet, header, 1, serial.data_start_row - 1, width)))
         pictures = form.pictures(sheet)
         for row in section.rows("材料序号"):
             index = row.row_index
@@ -160,9 +175,12 @@ def clause_1(form: MaterialList) -> Verdict:
                 else:
                     state = f"仍是模板占位“{fillers[column]}”" if column in fillers else "未填"
                     blank_cells.setdefault((sheet.title, label, state), []).append((sheet, index, column))
+                    field_point(label, state, sites(cell_site(form.tables, sheet, index, column)), blank=column not in fillers and PICTURE not in label)
             first = {group: min(column for column, (_label, member) in leaves.items() if member == group) for group in empty_groups}
             for group in sorted(empty_groups):
                 blank_cells.setdefault((sheet.title, group, "未选择"), []).append((sheet, index, first[group]))
+                group_cells = sites(*(cell_site(form.tables, sheet, index, col) for col, (_label, member) in leaves.items() if member == group))
+                field_point(group, "本行该组的各个选项均未填写", group_cells)
     places = [form.tables.named(place) for place in empty]
     for (_title, label, state), cells in blank_cells.items():
         for sheet, row, column in cells:
@@ -175,7 +193,7 @@ def clause_1(form: MaterialList) -> Verdict:
     if count:
         parts.append(f"内容为空{count}处（有该栏但未填写）：" + "；".join(places[:12]) + ("等" if len(places) > 12 else ""))
     if parts:
-        return ng("材料产品及分供清单" + "。".join(parts) + "。", None)
+        return diagnosed(ng("材料产品及分供清单" + "。".join(parts) + "。", None), *points, complete=not unknown and not form.tables.limitation)
     if unknown:
         return unable("检查程序未能确认：" + "；".join(map(form.tables.named, unknown[:8])) + "，需人工复核。", None)
     if not checked:
@@ -188,6 +206,7 @@ def clause_2(form: MaterialList) -> Verdict:
     ctx = form.tables.scope
     sheets = form.lists(ctx)
     blank: list[str] = []
+    points: list[DiagnosticPoint | None] = []
     unlocated: list[str] = []
     fields: dict[str, str] = {}
     extra_blank: list[str] = []
@@ -213,6 +232,8 @@ def clause_2(form: MaterialList) -> Verdict:
                 continue
             drawn, _rows = form.sign_line(ctx, sheet, found[0], pictures)
             if not drawn:
+                area = sites(examined_range(form.tables, sheet, _rows[0], found[0].col_index, _rows[1], width))
+                points.append(condition_failure(point_id=occurrence(role, area), requirement=f"{role}栏须签署", observation="签署行无文字、图片或手写图形", sources=area))
                 blank.append(role.replace("签字", ""))
             else:
                 fields[f"must_{index}"] = (
@@ -234,6 +255,8 @@ def clause_2(form: MaterialList) -> Verdict:
             if name in SUPPLIER_EXTRA:
                 supplier_extra.append(name)
             if not drawn:
+                area = sites(examined_range(form.tables, sheet, _rows[0], cell.col_index, _rows[1], width))
+                points.append(condition_failure(point_id=occurrence(name, area), requirement=f"{name}栏须签署", observation="签署行无文字、图片或手写图形", sources=area))
                 extra_blank.append(name)
             else:
                 fields[key] = f"“{name}”签署栏有手写签字（打印体姓名不算）；栏位空白为false。"
@@ -249,7 +272,7 @@ def clause_2(form: MaterialList) -> Verdict:
     if extra_blank:
         problems.append("附加签署栏" + "、".join(extra_blank) + "空白，签署不闭环")
     if problems:
-        return ng("材料产品及分供清单" + "；".join(problems) + "。" + pending, None)
+        return diagnosed(ng("材料产品及分供清单" + "；".join(problems) + "。" + pending, None), *points)
     if unlocated and not fields:
         return unable(pending, None)
     observed = form.visual_observation(fields)
@@ -263,7 +286,12 @@ def clause_2(form: MaterialList) -> Verdict:
     if values.get("supplier_seal") is False:
         problems.append("供应商侧签署区没有带供应商公司名称的有效印章（只有“受控文件”章不算），签署不闭环")
     if problems:
-        return ng("材料产品及分供清单" + "；".join(problems) + "。" + pending, None)
+        for key, value in values.items():
+            if value is not False:
+                continue
+            name = SIGNATURES[int(key.split("_")[1])] if key.startswith("must_") else extra_names.get(key, "供应商有效印章")
+            points.append(condition_failure(point_id=key, requirement=f"签署区须有{name}", observation=f"原件未见相应的有效{name}", sources=visual_witnesses(observed.sources, key, False)))
+        return diagnosed(ng("材料产品及分供清单" + "；".join(problems) + "。" + pending, None), *points, complete=not unlocated and all(v is not None for v in values.values()))
     if unlocated:
         return unable(pending, None)
     if all_of(values.values()) is None:
@@ -281,8 +309,13 @@ def clause_3(form: MaterialList) -> Verdict:
     sheet = sheets[0]
     refs = candidate_files(form.batch, form.doc.file_version_id, DRAWING, customer="UAES")
     if not refs.items:
-        return ng("同批次没有图纸独立文件。", None, supply=SupplyNeed(kind="missing", document="图纸"))
+        return ng("同批次没有图纸独立文件。", None, diagnostic_points=(missing_document("图纸"),))
     part = form.field_value(ctx, sheet, "零件号", PART_NUMBER)
+
+    def own_site(aliases):
+        cells = form.beside(ctx, sheet, aliases)
+        return cell_site(form.tables, sheet, cells[0].row_index, cells[0].col_index) if len(cells) == 1 else None
+
     if placeholder(compact(part)):
         return unable(f"清单零件号为“{part}”，不能用于配对图纸。", None)
     records = []
@@ -300,15 +333,28 @@ def clause_3(form: MaterialList) -> Verdict:
     drawings = [r for r in records if r["kind"] == "drawing" and r["part"]]
     unknown = [r["where"] for r in records if r["kind"] == "unknown" or r["kind"] == "drawing" and not r["part"]]
     lists = "；已按表头排除零件清单：" + "、".join(r["where"] for r in records if r["kind"] == "parts_list") if any(r["kind"] == "parts_list" for r in records) else ""
+
+    def mismatch(key, field, expected, actual, own, other):
+        pair = sites(own, other)
+        if len(pair) < 2 or own.locator == other.locator or expected == actual:
+            return None
+        return MismatchPoint(point_id=occurrence(key, pair), field=field, expected_role="材料清单", actual_role="候选图纸", expected=expected, actual=actual, sources=pair)
+
     same = [r for r in drawings if r["part"] == layout_id(part)]
     if not same:
         if unknown:
             return unable("尚不能确认图纸类型或本件零件号：" + "、".join(unknown) + lists + "。", None)
-        need = SupplyNeed(kind="missing", document="图纸", part_number=part)
+        need = missing_document("图纸", part_number=part)
         if not drawings:
-            return ng("同批次没有图纸独立文件" + lists + "。", None, supply=need)
+            return ng("同批次没有图纸独立文件" + lists + "。", None, diagnostic_points=(need,))
         details = "；".join(f"{r['where']} {r['part_basis']}“{r['part']}”" for r in drawings)
-        return ng(f"比对源错配：清单零件号“{part}”；{details}。没有同号图纸，未比较零件名称{lists}。", None, supply=need)
+        wrong_points: list[DiagnosticPoint | None] = [
+            wrong_document("图纸", part_number=part, found=r["part"], source=anchor, expected=own_site(PART_NUMBER))
+            if (anchor := r.get("sites", {}).get("part_number" if r.get("part_field") else "number"))
+            else None
+            for r in drawings
+        ]
+        return diagnosed(ng(f"比对源错配：清单零件号“{part}”；{details}。没有同号图纸，未比较零件名称{lists}。", None), *wrong_points, complete=True)
     # Project and designation cannot obscure an already established wrong-number source.
     try:
         project = form.field_value(ctx, sheet, "UAES项目编号", PROJECT)
@@ -325,12 +371,17 @@ def clause_3(form: MaterialList) -> Verdict:
     if not eligible:
         if unknown:
             return unable(f"同号图纸所列项目均不是清单项目“{project}”，另有图纸的类型或零件号尚未确认：" + "、".join(unknown) + "。", None)
-        return ng(f"同号图纸所列项目（{'、'.join(r['project'] for r in same)}）均不是清单项目“{project}”。", None)
+        points = [mismatch("project", "项目", project, r["project"], own_site(PROJECT), r.get("sites", {}).get("project")) for r in same]
+        return diagnosed(ng(f"同号图纸所列项目（{'、'.join(r['project'] for r in same)}）均不是清单项目“{project}”。", None), *points, complete=True)
     # A superseded drawing cannot supply the one matching name. If different candidates exist,
     # a positive match needs evidence it is current; an unconfirmed candidate cannot prove a negative.
     usable = [r for r in eligible if compact(r.get("status")) not in INACTIVE]
     if not usable and not unknown:
-        return ng(f"同项目、同件号“{part}”的图纸均明确标记为非在用。", None)
+        points = []
+        for r in eligible:
+            area = sites(r.get("sites", {}).get("status"))
+            points.append(condition_failure(point_id=occurrence("drawing-current", area), requirement="使用本件在用图纸比对", observation=f"所交图纸标记为“{r['status']}”", sources=area))
+        return diagnosed(ng(f"同项目、同件号“{part}”的图纸均明确标记为非在用。", None), *points, complete=True)
     matches = [r for r in usable if name in complete_designations(r.get("name", ""))[0]]
     current = next((r for r in matches if compact(r.get("status")) in ACTIVE), None)
     distinct = len({r.get("name") for r in usable}) > 1
@@ -343,7 +394,8 @@ def clause_3(form: MaterialList) -> Verdict:
     if unknown or any(not r.get("name") or not complete_designations(r["name"])[1] for r in usable):
         return unable("候选图纸身份或完整名称边界未读全，不能判为名称不一致。", None)
     names = "；".join(f"{r['where']}：{r['name']}" for r in usable)
-    return ng(f"零件名称不一致：同项目、同号图纸名称“{names}”，清单名称“{name}”。", None)
+    points = [mismatch("designation", "零件名称", name, r["name"], own_site(PART_NAME), r.get("sites", {}).get("name")) for r in usable]
+    return diagnosed(ng(f"零件名称不一致：同项目、同号图纸名称“{names}”，清单名称“{name}”。", None), *points, complete=True)
 
 
 @clause("MSL:4", title="按材料或外协工序逐项双向溯源", formats=FORMATS, read=READ)
@@ -358,11 +410,15 @@ def clause_4(form: MaterialList) -> Verdict:
         part = form.field_value(ctx, sheets[0], "零件号", PART_NUMBER) if len(sheets) == 1 else ""
     except GuardStop:
         part = ""
-    if part and not placeholder(compact(part)):
-        written = {original_name(item): form.flow_part(ctx, item) for item in flows}
-        if all(written.values()) and all(value != layout_id(part) for value in written.values()):
-            # Part numbers are compared as written (layout spaces aside): another number is another part's flow chart.
-            others = "；".join(f"《{name}》零件号“{value}”" for name, value in written.items())
+    part_numbers = labelled_number(part) if not placeholder(part) else set()
+    if len(part_numbers) == 1:
+        own_part = next(iter(part_numbers))
+        written = [(item, form.flow_part(ctx, item)) for item in flows]
+        # Compare definitive identities before reading any material or operation rows. An unresolved identity
+        # is not evidence of a different part, so keep it on its existing reading path.
+        flows = [item for item, value in written if value is None or value == own_part]
+        if not flows:
+            others = "；".join(f"《{original_name(item)}》零件号“{value}”" for item, value in written)
             return na(
                 f"清单零件号为“{part}”，同批次的过程流程图{others}，零件号不同，不是本零件的过程流程图；同批次没有本零件的过程流程图，本条不适用（不记作通过）。",
                 None,
@@ -374,6 +430,7 @@ def clause_4(form: MaterialList) -> Verdict:
     if not nodes:
         return unable("流程图未读到可定位的节点；不能据此判不存在。", None)
     pending, missing, matched = [], [], []
+    points: list[DiagnosticPoint | None] = []
     for left, right in ((records, nodes), (nodes, records)):
         kinds = {r.kind for r in right}
         for entry, same in match_by_keys((r for r in left if r.required is not False), right, keys=lambda r: ((r.kind, key) for key in sorted(r.keys()))):
@@ -383,10 +440,21 @@ def clause_4(form: MaterialList) -> Verdict:
                 matched.append(f"{entry.where}“{entry.text}”↔{same.where}“{same.text}”")
             elif left is nodes and entry.kind not in kinds and entry.required and entry.keys() and entry.kind in known:
                 missing.append(f"{entry.where}“{entry.text}”在清单中无{entry.kind}记录")
+                both = sites(entry.source, *form.list_scopes) if form.list_scopes else ()
+                points.append(
+                    condition_failure(
+                        point_id=occurrence(f"coverage:{entry.kind}:{entry.text}", both),
+                        requirement="流程图所列的必需项目在分供清单中应可追溯",
+                        observation=f"流程图列有“{entry.text}”，已读清单无{entry.kind}记录",
+                        sources=both,
+                    )
+                )
             else:
                 pending.append(f"{entry.where}“{entry.text}”未取得同一{entry.kind}的对应依据")
+                area = sites(entry.source)
+                points.append(UnreadPoint(point_id=occurrence(f"pair:{entry.kind}:{entry.text}", area), scope="核对同一材料或外协项", reason=pending[-1], sources=area) if area else None)
     if missing:
-        return ng("；".join(missing[:5]) + "。", None)
+        return diagnosed(ng("；".join(missing[:5]) + "。", None), *points, complete=True)
     if pending or not matched:
-        return unable("；".join([*pending[:5], "尚未能确认逐项双向对应，不能用泛称、相邻行或其他牌号补证。"]), None)
+        return diagnosed(unable("；".join([*pending[:5], "尚未能确认逐项双向对应，不能用泛称、相邻行或其他牌号补证。"]), None), *points, complete=bool(pending))
     return ok("分供清单与流程图的材料及外协项逐项双向对应：" + "；".join(matched[:6]) + "。", None)

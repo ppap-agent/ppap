@@ -14,8 +14,9 @@ from zipfile import BadZipFile
 
 from documents.files.text_rows import scanned_pages
 from openpyxl.utils.cell import get_column_letter
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
+from audit.checker_lib.uaes.diagnostic_sites import native_pdf_locator
 from audit.checker_lib.uaes.flowchart import placed_drawings
 from audit.checker_lib.uaes.identity import pair_identity
 from audit.checker_lib.uaes.resources import combine
@@ -23,8 +24,10 @@ from audit.checker_lib.uaes.resources import flowchart as flow_resources
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
+from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, RuleContext, Sheet, Table
 from audit.tools.compare import compact
+from audit.tools.read import evidence_source
 
 _CHARACTERISTIC_MARK = re.compile(r"(?<![A-Za-z])(?:CC|SC|YC|YS)(?:/\d)?(?![A-Za-z])|[★◆]")
 
@@ -160,9 +163,11 @@ class DrawingRead:
     witness: str | None = None
     reviewed_scope: str | None = None
     visual: bool = False
+    examined: tuple[EvidenceSource, ...] = ()
 
 
 class SymbolRegion(BaseModel):
+    _site: EvidenceSource | None = PrivateAttr(default=None)
     model_config = ConfigDict(extra="forbid", strict=True)
     bbox: list[int] = Field(min_length=4, max_length=4)
     quote: str = Field(min_length=1)
@@ -239,7 +244,10 @@ class Chart(TableRead):
                 else:
                     for witness in [*facts.operations, *facts.legend, *facts.standard_references]:
                         box = [offset + value * extent / 1000 for offset, value, extent in zip((page.rect.x0, page.rect.y0) * 2, witness.bbox, (page.rect.width, page.rect.height) * 2, strict=True)]
-                        self.facts.reads.record({"kind": "pdf_region", "page": n, "bbox": box, "engine": "ocr_llm"}, witness.quote, visual=True)
+                        # The pixmap follows page rotation; do not publish rotated coordinates as native points.
+                        witness._site = self.facts.reads.record({**native_pdf_locator(page, box), "engine": "ocr_llm"}, witness.quote, visual=True)
+                    if facts.legend_fully_examined:
+                        facts._legend_scope = evidence_source(self.doc.file_version_id, {"kind": "pdf_page", "page": n, "fact": "legend_examined", "engine": "ocr_llm"}, "整页图例已核对", visual=True)
                     yield facts, f"第{n}页"
                     continue
                 yield None, f"第{n}页返回的图例或工序位置无效"
@@ -327,7 +335,7 @@ class Chart(TableRead):
         with fitz.open(str(self.doc.path)) as document:
             for page in document:
                 n, rect = page.number + 1, page.rect
-                locator = {"kind": "pdf_region", "page": n, "bbox": list(rect), "engine": "ocr_llm", "fact": fact}
+                locator = {**native_pdf_locator(page), "engine": "ocr_llm", "fact": fact}
                 if n in unread:
                     yield n, {}, None, locator, f"第{n}页为扫描页，未作图像识读"
                     continue
@@ -347,7 +355,7 @@ class Chart(TableRead):
                     yield n, whole, None, locator, f"第{n}页未提供可复核的局部印迹位置"
                     continue
                 crop = self.transcribe(page.get_pixmap(clip=clip, dpi=220).tobytes("png"), *detail, f"第{n}页印迹局部")
-                yield n, whole, crop, {**locator, "bbox": list(clip)}, None
+                yield n, whole, crop, {**native_pdf_locator(page, clip), "engine": "ocr_llm", "fact": fact}, None
 
     def page_lines(self):
         """Text lines of each page; a scanned page's lines come from the vision model's transcription, located by page only."""
@@ -582,15 +590,18 @@ class Chart(TableRead):
                     visual=True,
                 )
                 return DrawingRead(witness=f"（{title}第{page_number}页原图局部）{trace}", visual=True)
+        examined = []
         for title, page_number, _image in pages:
-            self.facts.reads.record(
-                {"kind": "workbook_render_region", "sheet": title, "page": page_number, "bbox": [0, 0, 1000, 1000], "coordinate_system": "render_image_0_to_1000", "engine": "ocr_llm"},
-                "整页看过，未见不合格分支到异常处置的箭头",
-                version,
-                visual=True,
+            examined.append(
+                self.facts.reads.record(
+                    {"kind": "workbook_render_region", "sheet": title, "page": page_number, "bbox": [0, 0, 1000, 1000], "coordinate_system": "render_image_0_to_1000", "engine": "ocr_llm"},
+                    "整页看过，未见不合格分支到异常处置的箭头",
+                    version,
+                    visual=True,
+                )
             )
         if pages:
-            return DrawingRead(reviewed_scope=f"已读完流程图全部工序、单元格与绘图层标注，并逐页看过流程图原图（共{len(pages)}页）", visual=True)
+            return DrawingRead(reviewed_scope=f"已读完流程图全部工序、单元格与绘图层标注，并逐页看过流程图原图（共{len(pages)}页）", visual=True, examined=tuple(examined))
         return DrawingRead(reviewed_scope="已读完流程图全部工序、单元格与绘图层（流程图页没有图形）")
 
     def inspect_page_drawings(self, path: Path) -> DrawingRead:
@@ -621,14 +632,24 @@ class Chart(TableRead):
                     visual=True,
                 )
                 return DrawingRead(witness=f"（第{number}页原图局部）{trace}", visual=True)
+        examined = []
         for number, _image, rect, derotate in pages:
-            self.facts.reads.record(
-                {"kind": "pdf_region", "page": number, "bbox": [round(v, 2) for v in rect * derotate], "coordinate_system": "pdf_points_unrotated", "engine": "ocr_llm", "fact": "disposition_branch"},
-                "整页看过，未见不合格分支到异常处置的箭头",
-                version,
-                visual=True,
+            examined.append(
+                self.facts.reads.record(
+                    {
+                        "kind": "pdf_region",
+                        "page": number,
+                        "bbox": [round(v, 2) for v in rect * derotate],
+                        "coordinate_system": "pdf_points_unrotated",
+                        "engine": "ocr_llm",
+                        "fact": "disposition_branch",
+                    },
+                    "整页看过，未见不合格分支到异常处置的箭头",
+                    version,
+                    visual=True,
+                )
             )
-        return DrawingRead(reviewed_scope=f"已读完原件全部{len(pages)}页的工序与文字，并逐页看过原图（共{len(pages)}页）", visual=True)
+        return DrawingRead(reviewed_scope=f"已读完原件全部{len(pages)}页的工序与文字，并逐页看过原图（共{len(pages)}页）", visual=True, examined=tuple(examined))
 
     def version(self) -> str:
         return str((self.target.file_metadata or {}).get("file_version_id") or self.target.audit_id)

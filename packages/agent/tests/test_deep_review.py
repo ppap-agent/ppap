@@ -53,8 +53,8 @@ def pdf(text: str | None) -> bytes:
     return document.tobytes()
 
 
-def build(target_bytes: bytes | None = None, target_name: str = "cp.xlsx"):
-    programs = {"checker.py": CODE}
+def build(target_bytes: bytes | None = None, target_name: str = "cp.xlsx", checker_code: bytes = CODE):
+    programs = {"checker.py": checker_code}
     digest = checker_digest(programs)
     sources = {"file-a": target_bytes or workbook(), "file-b": b"b", "reference": pdf("签字：张三")}
     names = {"file-a": target_name, "file-b": "b.txt", "reference": "ref.pdf"}
@@ -438,3 +438,159 @@ def test_the_host_review_time_reaches_the_guest_through_the_job_spec(monkeypatch
     finally:
         monkeypatch.delenv("PPAP_DEEP_REVIEW_SECONDS", raising=False)
         importlib.reload(budget)
+
+
+def typed_program(snapshot):
+    from audit.checker_core import validate_results
+
+    def source(cell, excerpt):
+        return {"kind": "structure", "locator": json.dumps({"kind": "xlsx_cell", "sheet": "CP", "cell": cell, "file_version_id": "file-a"}), "excerpt": excerpt}
+
+    old, other = source("B2", "☆"), source("A2", "OP")
+    item = {
+        "clause_id": "A",
+        "classification": "rule",
+        "item": "A",
+        "priority": "P0",
+        "status": "NG",
+        "suggestions": "两处独立检查",
+        "checks_performed": 2,
+        "assertions_performed": 2,
+        "evidence": {"schema_version": "1", "required": "structure", "used": "structure", "source_format": "xlsx", "prepared_format": "xlsx", "sources": [old, other]},
+        "diagnostic_points": [
+            {"kind": "mismatch", "point_id": "version", "field": "version", "expected_role": "reference", "actual_role": "submitted", "expected": "★", "actual": "OP10", "sources": [old, other]},
+            {"kind": "missing_required_field", "point_id": "date", "field": "date", "sources": [other]},
+        ],
+    }
+    return validate_results([item], target=snapshot.targets[0], inputs=snapshot.inputs)
+
+
+def point_review(tmp_path, snapshot, sources, result, change, *, receipt=None, decision="amend_evidence"):
+    from agent.deep_review import _receipt, check_review
+
+    target = snapshot.targets[0]
+    program = {item["clause_id"]: item for item in result["findings"]}
+    edit = {"clause_id": "A", "decision": decision, "reason": "核对冻结原件"}
+    if decision == "amend_evidence":
+        edit.update(base_receipt=receipt or _receipt(program["A"], snapshot.input_digest), patches=change)
+    else:
+        edit.update(status="PASS", evidence=[{"file_version_id": "file-a", "locator": {"kind": "xlsx_cell", "sheet": "CP", "cell": "B2"}, "excerpt": "★"}])
+    review = DeepReview.model_validate({"file_version_id": "file-a", "reviews": [edit, {"clause_id": "B", "decision": "confirmed", "reason": "无订正"}]})
+    return check_review(review, target=target, program=program, reader=OriginalReader(snapshot, sources, tmp_path), unavailable=frozenset())
+
+
+@pytest.mark.parametrize("action", ["replace_excerpt", "add_excerpt"])
+def test_same_verdict_edits_one_frozen_point_only(tmp_path, action):
+    from agent.deep_review import merge_reviews
+
+    snapshot, sources, *_ = build()
+    result = typed_program(snapshot)
+    baseline = json.dumps(result, sort_keys=True)
+    edit = (
+        {"point_id": "version", "source_index": 0, "action": action, "excerpt": "★"} if action == "replace_excerpt" else {"point_id": "version", "source_index": 1, "action": action, "excerpt": "OP10"}
+    )
+    records = point_review(tmp_path, snapshot, sources, result, [edit])
+    raw = {"file-a": {"state": "completed", "reviews": records}, "file-b": {"state": "degraded", "reason": "deep_input_missing"}}
+    merged, states, audit = merge_reviews(snapshot, result, raw)
+    effective = merged["findings"][0]
+    assert states["file-a"]["state"] == "completed" and effective["status"] == "NG"
+    assert effective["diagnostic_points"][1] == result["findings"][0]["diagnostic_points"][1]
+    assert effective["checks_performed"] == effective["assertions_performed"] == 2
+    assert [s["excerpt"] for s in effective["diagnostic_points"][0]["sources"]] == (["★", "OP"] if action == "replace_excerpt" else ["☆", "OP", "OP10"])
+    assert ("☆" in [s["excerpt"] for s in effective["evidence"]["sources"]]) is (action == "add_excerpt")
+    assert audit["file-a", "A"]["patches"][0]["original_source"]["excerpt"] == ("☆" if action == "replace_excerpt" else "OP")
+    assert json.dumps(result, sort_keys=True) == baseline
+
+    # A replay from another frozen round must never change the effective view.
+    different_round = replace(snapshot, round_id="later")
+    rerun, states, audit = merge_reviews(different_round, result, raw)
+    assert states["file-a"] == {"state": "degraded", "reason": "deep_review_invalid"}
+    assert rerun["findings"][0] == result["findings"][0] and ("file-a", "A") not in audit
+
+
+@pytest.mark.parametrize(
+    ("edit", "reason"),
+    [
+        ({"point_id": "version", "source_index": 0, "excerpt": "OP10"}, "point_evidence_not_supported"),  # True elsewhere, not here.
+        ({"point_id": "unknown", "source_index": 0, "excerpt": "★"}, "point_source_missing_or_ambiguous"),
+        ({"point_id": "date", "source_index": 1, "excerpt": "OP10"}, "point_source_missing_or_ambiguous"),
+    ],
+)
+def test_point_edits_check_own_source_before_publication(tmp_path, edit, reason):
+    snapshot, sources, *_ = build()
+    result = typed_program(snapshot)
+    [record, _] = point_review(tmp_path, snapshot, sources, result, [{**edit, "action": "replace_excerpt"}])
+    assert record["decision"] == "rejected" and record["rejection"] == reason
+
+
+def test_point_review_refuses_whole_clause_override_and_stale_baseline(tmp_path):
+    snapshot, sources, *_ = build()
+    result = typed_program(snapshot)
+    [record, _] = point_review(tmp_path, snapshot, sources, result, [], decision="corrected")
+    assert record["rejection"] == "independent_points_require_scoped_review"
+    [record, _] = point_review(tmp_path, snapshot, sources, result, [], receipt="borrowed")
+    assert record["rejection"] == "stale_baseline"
+
+
+def test_point_edit_staged_by_checker_survives_host_revalidation_and_publication(tmp_path, monkeypatch):
+    code = b"""from audit.contracts import AuditResultItem, AuditEvidence, EvidenceSource, MismatchPoint
+import json
+
+def check(context):
+    def operand(cell, excerpt):
+        return EvidenceSource(kind="structure", locator=json.dumps({"kind":"xlsx_cell","sheet":"CP","cell":cell,"file_version_id":context.target.file_version_id}), excerpt=excerpt)
+    points = (operand("A2", "OP"), operand("B2", "x"))
+    return AuditResultItem(classification="rule", item=context.clause_id, priority="P0", status="NG", suggestions="different values",
+        checks_performed=1, assertions_performed=1, clause_id=context.clause_id,
+        evidence=AuditEvidence(schema_version="1", required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=points),
+        diagnostic_points=(MismatchPoint(point_id="code", field="code", expected_role="reference", actual_role="target",
+                              expected="OP10", actual=chr(9733), sources=points),))
+"""
+    snapshot, sources, spec, suite = build(checker_code=code)
+
+    def edit(target, rows, stage):
+        reviews = confirm(target, rows, stage)
+        if target == "file-a":
+            assert rows[0]["diagnostic_points"][0]["sources"][1]["excerpt"] == "x"
+            reviews[0].update(decision="amend_evidence", base_receipt=rows[0]["base_receipt"], patches=[{"point_id": "code", "source_index": 1, "action": "replace_excerpt", "excerpt": "★"}])
+        return reviews
+
+    controlled_pi(monkeypatch, edit)
+    effective = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
+    semantic = effective.locator["semantic"]
+    assert effective.status == "NG" and semantic["deep_review"]["decision"] == "amended"
+    assert semantic["deep_review"]["patches"][0]["original_source"]["excerpt"] == "x"
+    assert [s["excerpt"] for s in semantic["diagnostic_points"][0]["sources"]] == ["OP", "★"]
+
+
+@pytest.mark.parametrize(
+    ("cell", "duplicate", "rejection"),
+    [("B2", False, None), ("C2", False, "cell_not_in_point_range"), ("A2", False, "excerpt_not_in_original"), ("B2", True, "operand_cell_not_unique")],
+)
+def test_narrowing_a_comparison_location_requires_a_unique_exact_operand_in_its_original_range(tmp_path, cell, duplicate, rejection):
+    from agent.deep_review import merge_reviews
+    from openpyxl import load_workbook
+
+    data = workbook()
+    if duplicate:
+        book = load_workbook(io.BytesIO(data))
+        book["CP"]["A2"] = "★"
+        out = io.BytesIO()
+        book.save(out)
+        data = out.getvalue()
+    snapshot, sources, *_ = build(target_bytes=data)
+    result = typed_program(snapshot)
+    original = result["findings"][0]
+    area = json.dumps({"kind": "xlsx_range", "file_version_id": "file-a", "sheet": "CP", "start": "A2", "end": "B2"})
+    for source in (original["diagnostic_points"][0]["sources"][0], original["evidence"]["sources"][0]):
+        source["locator"] = area
+    records = point_review(tmp_path, snapshot, sources, result, [{"point_id": "version", "source_index": 0, "action": "narrow_to_cell", "cell": cell, "excerpt": "★"}])
+    if rejection:
+        assert records[0]["decision"] == "rejected" and records[0]["rejection"] == rejection
+        return
+    raw = {"file-a": {"state": "completed", "reviews": records}, "file-b": {"state": "degraded", "reason": "deep_input_missing"}}
+    merged, _, history = merge_reviews(snapshot, result, raw)
+    points = merged["findings"][0]["diagnostic_points"]
+    assert json.loads(points[0]["sources"][0]["locator"]) == {"kind": "xlsx_cell", "file_version_id": "file-a", "sheet": "CP", "cell": "B2"}
+    assert points[0]["actual"] == "OP10" and points[1] == original["diagnostic_points"][1]
+    assert history["file-a", "A"]["patches"][0]["original_source"]["locator"] == area

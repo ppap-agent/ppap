@@ -11,7 +11,11 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile
 
+from audit.checker_lib.uaes.diagnostic_sites import examined_range, native_pdf_locator, sites
+from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import other_project, pair_identity, parts_in
 from audit.checker_lib.uaes.resources import combine, flowchart, pgqp1, special_list
 from audit.checker_lib.uaes.resources import pfmea as resources
@@ -19,13 +23,13 @@ from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
-from audit.contracts import UnavailableSourceError
+from audit.contracts import EvidenceSource, UnavailableSourceError
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
-from audit.tools.read import FormInputError, labelled_values
+from audit.tools.read import FormInputError, evidence_source, labelled_values
 from audit.tools.row_fields import header_rows
 
 # A special characteristic list is frozen under its document type or its UAES preset code.
@@ -923,9 +927,9 @@ class Rows(TableRead):
                         if not description or not self.anchored_here(sheet, row.row_index, text_column):
                             continue
                         characteristic = "" if product is None else " ".join(str(self.raw(sheet, row.row_index, product) or "").split())
-                        self.cite(sheet, row.row_index, step_column)
-                        self.cite(sheet, row.row_index, text_column)
-                        operations.append((step, description, f"{name}／{sheet.title}", characteristic))
+                        step_site = self.facts.cite(sheet, row.row_index, step_column)
+                        source = self.facts.cite(sheet, row.row_index, text_column)
+                        operations.append((Place.at(step, step_site), Place.at(description, source), f"{name}／{sheet.title}", characteristic))
         return operations, unread, errors
 
     def pdf_flow_rows(self, item):
@@ -983,11 +987,12 @@ class Rows(TableRead):
                         if c is not None and obj and line.cells[c]:
                             observed.append((c, obj))
                         for column, text in observed:
-                            self.facts.reads.record(
-                                {"kind": "pdf_region", "page": page.number + 1, "bbox": list(line.cells[column]), "engine": "native", "fact": "flow_step"},
-                                text,
-                                version,
-                            )
+                            source = evidence_source(version, {**native_pdf_locator(page, line.cells[column]), "engine": "native", "fact": "flow_step"}, text)
+                            self.facts.reads.include((source,))
+                            if column == b:
+                                desc = Place.at(desc, source)
+                            elif column == a:
+                                step = Place.at(step, source)
                         rows.append((step, desc, row_loc, obj))
                     if candidate:
                         relevant = True
@@ -1029,7 +1034,7 @@ class Rows(TableRead):
                         found = True
                         label = f"PFMEA第{page.number + 1}页工序{step}"
                         rect = fitz.Rect(boxes.cells[keys["工序号"]]) | fitz.Rect(boxes.cells[keys["失效模式"]])
-                        witness = {"kind": "pdf_region", "engine": "native", "page": page.number + 1, "bbox": list(rect), "fact": "step_and_failure"}
+                        witness = {**native_pdf_locator(page, rect), "engine": "native", "fact": "step_and_failure"}
                         for step_id in identifiers:
                             rows.setdefault(step_id, []).append(SimpleNamespace(values=values, where=lambda label=label: label, locator=witness))
                 if not found:
@@ -1068,7 +1073,7 @@ class Rows(TableRead):
         column = columns[id(sheet.ws)]
         return (str(self.raw(sheet, item.row, column) or "").strip(), column) if column else ("", None)
 
-    def header_parts(self, sheet, stop):
+    def header_parts(self, sheet, stop, *, sites=None):
         """Only a part-number field above the actual table, never unrelated codes or values in other files."""
         _, cols = sheet_extent(sheet)
         parts = set()
@@ -1096,7 +1101,9 @@ class Rows(TableRead):
                 else:
                     col = right
             if number := _number_field(value):
-                self.cite(sheet, row, col)
+                source = self.facts.cite(sheet, row, col)
+                if sites is not None:
+                    sites.append((number, source))
                 parts.add(number)
         return parts
 
@@ -1194,6 +1201,11 @@ class Rows(TableRead):
                                     unresolved.append(f"{label}第{row.row_index}行过程特性没有可定位的规格/符号")
                                 continue
                             cell = sheet, row.row_index, columns[name_key].header_col
+                            name = Place.of(name, *cell)
+                            if spec_key in columns:
+                                spec = Place.of(spec, sheet, row.row_index, columns[spec_key].header_col)
+                            if mark_key in columns:
+                                mark = Place.of(mark, sheet, row.row_index, columns[mark_key].header_col)
                             ctx.record_execution()  # evaluated ownership of this complete native row
                             # The 7th element marks a process characteristic; the 8th is the row's operation for either kind.
                             rows.append((label, row.row_index, name, spec, mark, cell, operation if name_key == "过程特性名称" else "", operation))
@@ -1213,6 +1225,30 @@ class Rows(TableRead):
                         legends[id(sheet.ws)] = definitions
                         classified.extend(rows)
         return classified, unresolved, legends
+
+    def known_header_sites(self, items: list[Item]) -> tuple[EvidenceSource, ...]:
+        """A lookup miss proves nothing about unknown headers. Only publish an entirely identified header."""
+        if self.doc.path.suffix.lower() not in {".xlsx", ".xlsm"}:
+            return ()
+        aliases = {spec.canonical_name: {_norm(term) for term in (*spec.aliases, spec.canonical_name)} for spec in resources.DOCUMENT[2]}
+        first = {id(item.sheet.ws): item for item in reversed(items)}
+        result: list[EvidenceSource | None] = []
+        for sheet in self.sheets(self.scope):
+            first_item = first.get(id(sheet.ws))
+            header = self.section(sheet, "PFMEA失效区").resolved.header_row
+            if first_item is None or first_item.row != header + 1:
+                return ()
+            cols = first_item.columns
+            if set(cols.values()) != set(range(1, sheet.ws.max_column + 1)):
+                return ()
+            header_item = replace(first_item, row=header)
+            try:
+                if any(_norm(sheet.ws.cell(header, col).value) not in aliases[name] or self.graphic_at(header_item, col) for name, col in cols.items()):
+                    return ()
+            except (BadZipFile, KeyError, ValueError, TypeError, OSError, ParseError):
+                return ()  # Optional annotation cannot change the independently established verdict.
+            result.append(examined_range(self, sheet, header, 1, header, sheet.ws.max_column))
+        return sites(*result)
 
     def graphic_at(self, item, column):
         """Do not call an apparently empty native cell blank if some DrawingML covers it."""

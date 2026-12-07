@@ -2229,6 +2229,8 @@ export interface components {
              * @enum {string}
              */
             coverage: "mapped" | "unsupported" | "executed" | "execution_error";
+            /** Diagnostic Actions */
+            diagnostic_actions?: components["schemas"]["AuditDiagnosticAction"][];
             /** Evidence */
             evidence: components["schemas"]["AuditEvidenceReference"][];
             /**
@@ -2332,6 +2334,35 @@ export interface components {
             state: "completed" | "degraded";
         };
         /**
+         * AuditDiagnosticAction
+         * @description An evidenced next step, not a new verdict or an edit inferred from the first source.
+         */
+        AuditDiagnosticAction: {
+            /**
+             * Action Kind
+             * @enum {string}
+             */
+            action_kind: "complete_field" | "verify" | "blocked" | "supply" | "reread" | "clarify";
+            /** Dependency Clause Id */
+            dependency_clause_id?: string;
+            /** Dependency File Version Id */
+            dependency_file_version_id?: string;
+            /** Dependency Point Id */
+            dependency_point_id?: string;
+            /** Dependency Resolved */
+            dependency_resolved?: boolean;
+            /** Instruction */
+            instruction: string;
+            /** Kind */
+            kind: string;
+            /** Obligation Key */
+            obligation_key?: string[];
+            /** Point Id */
+            point_id: string;
+            /** Sources */
+            sources: components["schemas"]["AuditEvidenceReference"][];
+        };
+        /**
          * AuditDurationEstimate
          * @description Seconds one file's standard audit took in this tenant recently: median (low) to 90th percentile (high).
          *
@@ -2360,7 +2391,7 @@ export interface components {
             /** Location Gap */
             location_gap: string | null;
             /** Locator */
-            locator: components["schemas"]["XlsxCellLocator"] | components["schemas"]["XlsxRangeLocator"] | components["schemas"]["PdfBlockLocator"] | components["schemas"]["PdfPageLocator"] | components["schemas"]["PdfCellLocator"] | components["schemas"]["DocxParagraphLocator"] | components["schemas"]["DocxCellLocator"] | null;
+            locator: components["schemas"]["XlsxCellLocator"] | components["schemas"]["XlsxRangeLocator"] | components["schemas"]["PdfBlockLocator"] | components["schemas"]["PdfPageLocator"] | components["schemas"]["PdfCellLocator"] | components["schemas"]["DocxParagraphLocator"] | components["schemas"]["DocxCellLocator"] | components["schemas"]["FileVersionLocator"] | null;
             /**
              * Rendition
              * @enum {string}
@@ -3511,6 +3542,7 @@ export interface components {
          * DeepClauseReview
          * @description The deep reviewer's record for one clause, kept apart from human review.
          *
+         *     amended: accepted original evidence changed without changing the verdict.
          *     corrected: the finding carries the reviewer's verdict and its checked evidence;
          *     rejected: the proposed correction failed the evidence check and the program verdict stands.
          */
@@ -3519,7 +3551,7 @@ export interface components {
              * Decision
              * @enum {string}
              */
-            decision: "confirmed" | "corrected" | "rejected";
+            decision: "confirmed" | "corrected" | "amended" | "rejected";
             /**
              * Program Status
              * @enum {string}
@@ -3799,7 +3831,7 @@ export interface components {
             /** Label */
             label: string;
             /** Locator */
-            locator: components["schemas"]["XlsxCellLocator"] | components["schemas"]["XlsxRangeLocator"] | components["schemas"]["PdfBlockLocator"] | components["schemas"]["PdfPageLocator"] | components["schemas"]["PdfCellLocator"] | components["schemas"]["DocxParagraphLocator"] | components["schemas"]["DocxCellLocator"];
+            locator: components["schemas"]["XlsxCellLocator"] | components["schemas"]["XlsxRangeLocator"] | components["schemas"]["PdfBlockLocator"] | components["schemas"]["PdfPageLocator"] | components["schemas"]["PdfCellLocator"] | components["schemas"]["DocxParagraphLocator"] | components["schemas"]["DocxCellLocator"] | components["schemas"]["FileVersionLocator"];
             /** Prompt */
             prompt: string;
         };
@@ -3861,6 +3893,21 @@ export interface components {
             sha256: string | null;
             /** Status */
             status: string;
+        };
+        /** FileVersionLocator */
+        FileVersionLocator: {
+            /** Bytes */
+            bytes?: string;
+            /**
+             * Kind
+             * @constant
+             */
+            kind: "file_version";
+            /**
+             * Part
+             * @constant
+             */
+            part?: "word/document.xml";
         };
         /** Finding */
         Finding: {
@@ -5230,9 +5277,6 @@ export interface components {
             severity_override?: components["schemas"]["SeverityOverride"];
             /** Sources */
             sources: components["schemas"]["SemanticSource"][];
-            supply?: components["schemas"]["SupplyNeed"];
-            /** Supply Needs */
-            supply_needs?: components["schemas"]["SupplyNeed"][];
             /** Verification Scope */
             verification_scope?: string;
         };
@@ -5259,7 +5303,7 @@ export interface components {
              */
             kind?: "structure" | "visual";
             /** Locator */
-            locator: components["schemas"]["XlsxCellLocator"] | components["schemas"]["XlsxRangeLocator"] | components["schemas"]["PdfBlockLocator"] | components["schemas"]["PdfPageLocator"] | components["schemas"]["PdfCellLocator"] | components["schemas"]["DocxParagraphLocator"] | components["schemas"]["DocxCellLocator"];
+            locator: components["schemas"]["XlsxCellLocator"] | components["schemas"]["XlsxRangeLocator"] | components["schemas"]["PdfBlockLocator"] | components["schemas"]["PdfPageLocator"] | components["schemas"]["PdfCellLocator"] | components["schemas"]["DocxParagraphLocator"] | components["schemas"]["DocxCellLocator"] | components["schemas"]["FileVersionLocator"];
             /**
              * Role
              * @enum {string}
@@ -5400,25 +5444,6 @@ export interface components {
             model_config_revision: string;
             /** Tool Config Revision */
             tool_config_revision: string;
-        };
-        /**
-         * SupplyNeed
-         * @description Related original to supply (missing) or replace (source_mismatch).
-         */
-        SupplyNeed: {
-            /** Document */
-            document: string;
-            /** Found File Version Id */
-            found_file_version_id?: string;
-            /** Found Part Number */
-            found_part_number?: string;
-            /**
-             * Kind
-             * @enum {string}
-             */
-            kind: "missing" | "source_mismatch";
-            /** Part Number */
-            part_number?: string;
         };
         /** TaskDocumentResponse */
         TaskDocumentResponse: {

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, Dict, List, Literal, Optional
+from decimal import Decimal
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 from audit.kinds import PpapDocumentType
@@ -101,6 +102,151 @@ class EvidenceSource(BaseModel):
     excerpt: str = Field(default="", max_length=500)
 
 
+_Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class _LocatedPoint(BaseModel):
+    """A rule-local obligation on the already-bound result subject, not a cross-round fix identity."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    point_id: _Text
+    sources: tuple[EvidenceSource, ...] = Field(min_length=1)
+
+
+class MissingFieldPoint(_LocatedPoint):
+    """An authoritative field was reached and blank, or its required slot absent from a fully checked region."""
+
+    kind: Literal["missing_required_field"] = "missing_required_field"
+    field: _Text
+
+
+class BlockedByPoint(_LocatedPoint):
+    """A named prerequisite was not met; not another supplier defect."""
+
+    kind: Literal["blocked_by"] = "blocked_by"
+    dependency_clause_id: _Text
+    dependency_point_id: _Text
+
+
+class MismatchPoint(_LocatedPoint):
+    """Two already-bound comparable operands differ. Neither is an authorized edit target."""
+
+    kind: Literal["mismatch"] = "mismatch"
+    field: _Text
+    expected_role: _Text
+    actual_role: _Text
+    expected: _Text
+    actual: _Text
+    # First the expected operand, then the actual operand, then any unit declarations.
+    sources: tuple[EvidenceSource, ...] = Field(min_length=2)
+
+    @model_validator(mode="after")
+    def distinct_operands(self):
+        if self.expected == self.actual or self.expected_role == self.actual_role or self.sources[0].locator == self.sources[1].locator:
+            raise ValueError("a mismatch needs distinct values, bound roles and source locations")
+        return self
+
+
+class OutOfRangePoint(_LocatedPoint):
+    """A located value outside a bound imposed by this result's frozen clause."""
+
+    kind: Literal["out_of_range"] = "out_of_range"
+    rule_quote: _Text
+    field: _Text
+    value: Decimal = Field(allow_inf_nan=False)
+    unit: _Text
+    lower: Decimal | None = Field(default=None, allow_inf_nan=False)
+    upper: Decimal | None = Field(default=None, allow_inf_nan=False)
+    lower_inclusive: bool = True
+    upper_inclusive: bool = True
+
+    @model_validator(mode="after")
+    def outside_declared_bounds(self):
+        if self.lower is not None and self.upper is not None and (self.lower > self.upper or (self.lower == self.upper and not (self.lower_inclusive and self.upper_inclusive))):
+            raise ValueError("empty required interval")
+        below = self.lower is not None and (self.value < self.lower or self.value == self.lower and not self.lower_inclusive)
+        above = self.upper is not None and (self.value > self.upper or self.value == self.upper and not self.upper_inclusive)
+        if not below and not above:
+            raise ValueError("no violated bound")
+        return self
+
+
+class UnreadPoint(_LocatedPoint):
+    """A named part of the required scope could not be read. No conclusion of absence."""
+
+    kind: Literal["unread"] = "unread"
+    scope: _Text
+    reason: _Text
+
+
+class RuleUnderspecifiedPoint(_LocatedPoint):
+    kind: Literal["rule_underspecified"] = "rule_underspecified"
+    rule_quote: _Text
+    question: _Text
+
+
+class ConditionFailedPoint(_LocatedPoint):
+    """A rule condition contradicted by original evidence, without a designated edit target."""
+
+    kind: Literal["condition_failed"] = "condition_failed"
+    requirement: _Text
+    observation: _Text
+
+
+class _DocumentPoint(BaseModel):
+    """A document obligation located in a checked submission, not at a cell."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    point_id: _Text
+    document: _Text
+    part_number: _Text | None = None
+    # Bound by the clause runner to the submitted inventory, never synthesized as a source position.
+    checked_versions: tuple[_Text, ...] = ()
+    sources: tuple[EvidenceSource, ...] = ()
+
+
+class MissingDocumentPoint(_DocumentPoint):
+    kind: Literal["missing_document"] = "missing_document"
+
+
+class WrongDocumentPoint(_DocumentPoint):
+    """The supplied candidate identifies a different part at a verified original location."""
+
+    kind: Literal["wrong_document"] = "wrong_document"
+    found_part_number: _Text
+    sources: tuple[EvidenceSource, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def distinct_part_numbers(self):
+        if not self.part_number or "".join(self.part_number.split()) == "".join(self.found_part_number.split()):
+            raise ValueError("wrong document requires two distinct part numbers")
+        return self
+
+
+class ExecutionDiagnostic(BaseModel):
+    """Host-observed inability to execute or publish a verified diagnosis; never a supplier obligation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    kind: Literal["execution_failed", "diagnostic_unavailable"]
+    point_id: Literal["execution"] = "execution"
+    sources: tuple[()] = ()
+
+
+DiagnosticPoint = Annotated[
+    MissingFieldPoint
+    | BlockedByPoint
+    | MismatchPoint
+    | OutOfRangePoint
+    | UnreadPoint
+    | RuleUnderspecifiedPoint
+    | ConditionFailedPoint
+    | MissingDocumentPoint
+    | WrongDocumentPoint
+    | ExecutionDiagnostic,
+    Field(discriminator="kind"),
+]
+
+
 class AuditEvidence(BaseModel):
     """Per-result evidence provenance exposed by the audit interface."""
 
@@ -112,16 +258,6 @@ class AuditEvidence(BaseModel):
     conversion_strategies: tuple[str, ...] = ()
     sources: tuple[EvidenceSource, ...] = ()
     diagnostics: tuple[EvidenceDiagnostic, ...] = ()
-
-
-class SupplyNeed(BaseModel):
-    """A related original this clause needs: absent, or present for another part."""
-
-    kind: Literal["missing", "source_mismatch"]
-    document: str = Field(min_length=1, max_length=200)
-    part_number: Optional[str] = Field(default=None, max_length=200)
-    found_part_number: Optional[str] = Field(default=None, max_length=200)
-    found_file_version_id: Optional[str] = Field(default=None, max_length=200)
 
 
 class SeverityOverride(BaseModel):
@@ -141,6 +277,10 @@ class AuditResultItem(BaseModel):
     status: str
     suggestions: str
     evidence: Optional[AuditEvidence] = None
+    diagnostic_points: tuple[DiagnosticPoint, ...] = ()
+    diagnostic_complete: bool = False
+    # Set by the validating host if the optional typed projection could not be frozen.
+    diagnostic_rejected: bool = False
     clause_id: Optional[str] = None
     checks_performed: Optional[int] = None
     assertions_performed: int | None = Field(default=None, ge=0)
@@ -149,8 +289,6 @@ class AuditResultItem(BaseModel):
     clarifications: list[dict[str, Any]] = Field(default_factory=list)
     fact_questions: list[FactQuestion] = Field(default_factory=list, max_length=64)
     fact_evaluation: BooleanFactEvaluation | None = None
-    supply: SupplyNeed | None = None
-    supply_needs: tuple[SupplyNeed, ...] = ()
     # A level the checker assigns to an NG. It overrides the rule's default and
     # needs a factual reason; validate_results keeps level and verdict apart.
     severity: Optional[Literal["A", "B", "C"]] = None
