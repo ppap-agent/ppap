@@ -436,9 +436,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return JSONResponse({"error": str(exc) if isinstance(exc, ValueError) else "access_denied"}, status_code=409 if isinstance(exc, ValueError) else 403)
         return JSONResponse(version.public(), status_code=202 if version.status == "staging" else 201, headers={"Cache-Control": "private, no-store"})
 
-    @app.post(item_base + "/web-intake/tasks", include_in_schema=False)
-    def meego_web_task(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
-        context = web_item(project_key, work_item_type_key, work_item_id, request)
+    def start_item_audit(context, body: dict, request: Request) -> JSONResponse:
+        """The first task and its work-item binding are one command, regardless of entry point."""
         if isinstance(context, JSONResponse):
             return context
         principal, _, _, item, listed = context
@@ -463,6 +462,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         except ValueError as exc:
             return JSONResponse({"error": str(exc) or "invalid_task_request"}, status_code=409)
         return JSONResponse(task, status_code=202, headers={"Cache-Control": "private, no-store"})
+
+    @app.post(item_base + "/web-intake/tasks", include_in_schema=False)
+    def meego_web_task(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
+        return start_item_audit(web_item(project_key, work_item_type_key, work_item_id, request), body, request)
+
+    @app.post(item_base + "/tasks", include_in_schema=False)
+    def meego_host_first_task(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
+        return start_item_audit(read_item(request, project_key, work_item_type_key, work_item_id), body, request)
 
     @app.get(item_base + "/summary", include_in_schema=False)
     def meego_summary(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:

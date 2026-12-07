@@ -86,7 +86,7 @@ export function rememberTemplate(space: string, key: string): void {
  * started from. Kept across a reload, so a retry of the same start reads that audit back instead of
  * creating another one.
  */
-export type PendingStart = { task: string; from: string };
+export type PendingStart = { task: string; from: string; request?: string };
 
 // Embedded browsers may deny storage; within the open panel the same request must still be reused.
 const activeStarts = new Map<string, PendingStart>();

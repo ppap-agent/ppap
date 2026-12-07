@@ -26,7 +26,7 @@ const { Text } = Typography;
 export type { WorkspaceView } from './data';
 export type WorkspaceTarget = { view: WorkspaceView; taskId?: string; roundId?: string; fileId?: string; clauseId?: string };
 type Props = { reviewDrafts: Map<string, ReviewDraft>; initial?: WorkspaceTarget; onViewChange: (view: WorkspaceView) => void; onExpand?: (target: WorkspaceTarget) => void; item: Item; data: Data; user: string; stalled: boolean; refresh: () => Promise<void>; onDisconnect: () => void };
-type FileInput = { file_version_id: string; validation_id: string; selection: 'selected'; removal_reason: null; preferred_rule_version_id?: string; reference_only?: boolean };
+type FileInput = { file_version_id: string; validation_id: string | null; selection: TaskFile['selection']; removal_reason: string | null; preferred_rule_version_id?: string; reference_only?: boolean; replacement_of_file_version_id?: string };
 type Carried = { file: FileVersion; validation_id?: string; validation?: { state?: string }; preferred_rule_version_id?: string; reference_only?: boolean; rule_options?: Choice[] };
 
 const reportReady = (row: TaskFile) => Boolean(row.audit?.report.state === 'ready' && row.audit.report.report_id && row.audit.report.artifact && row.audit.result_attempt !== null);
@@ -75,7 +75,7 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
     : null;
   const [reviewFile, setReviewFile] = useState<{ round: string; file: string } | null>(null);
   const [draftTarget, setDraftTarget] = useState(initial?.view === 'confirm' ? initial.taskId : undefined);
-  const [reselect, setReselect] = useState(false);
+  const [reselectTask, setReselectTask] = useState<string | null>(null);
   const revise = useRevise(refresh, setBusy, setNotice);
   const changed = data.summary.materials_changed;
   function switchPanel(next: WorkspaceView) {
@@ -109,9 +109,10 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
     docs.forEach(doc => seen.current.add(doc.attachment.uid));
   }, [docs]);
 
-  // Someone else's prepared audit waits for them; anyone may start their own audit of the package instead.
+  // One first task belongs to this work item, whichever entry point prepared it.
   const foreign = Boolean(flight && !flight.creator.mine);
-  const choosing = !flight || (flight.state === 'pending_confirm' && (reselect || foreign));
+  const revising = flight?.id === reselectTask && flight.state === 'pending_confirm' && flight.creator.mine ? flight : null;
+  const choosing = reselectTask ? Boolean(revising) : !flight || Boolean(latest?.round_id && flight.state === 'pending_confirm' && foreign);
   const mine = Boolean(latest?.creator.mine);
   const chosen = docs.filter(doc => picked.has(doc.attachment.uid));
   const nodeWaiting = data.aiNode?.status === 'running';
@@ -154,16 +155,21 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
     }
     if (preparing.current) return;
     preparing.current = true;
-    // The same start (same package, same earlier round, same customer) retried after its reply was lost
-    // or its link to the work item failed: read the audit back and link it, never create a second one.
+    // The work item owns the first task from creation; a lost reply is read back by exact item and task.
+    const first = !latest?.round_id;
     const key = itemPath(item);
-    const from = [latest?.round_id ?? '', customer ?? '', ...chosen.map(doc => doc.attachment.uid).sort()].join('|');
+    const from = JSON.stringify([revising?.id, latest?.round_id, customer, chosen.map(doc => doc.attachment.uid).sort()]);
     try {
       const pending = pendingStart(key);
       if (pending?.from === from) {
         setBusy('正在提交…');
-        const found = await call<Task>(`/audit-tasks/${pending.task}`).then(
-          task => task.id === pending.task && task.creator.mine,
+        const recovered = pending.request
+          ? call<{ state: string; task: Task | null }>(`/audit-tasks/${pending.task}/recognitions/${pending.request}`).then(reply => reply.state === 'accepted' ? reply.task : null)
+          : first
+          ? call<{ task: Task }>(`${key}/tasks/${pending.task}`).then(reply => reply.task)
+          : call<Task>(`/audit-tasks/${pending.task}`);
+        const found = await recovered.then(
+          task => task?.id === pending.task && task.creator.mine,
           failure => {
             // PPAP answers a task that does not exist as not accessible; this id was this person's own.
             if (failure instanceof PpapError && (failure.status === 403 || failure.status === 404)) return false;
@@ -171,20 +177,32 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
           },
         );
         if (found) {
-          await call(`/integrations/meego/tasks/${pending.task}/work-item`, { method: 'PUT', body: item });
+          if (!first && !pending.request) await call(`/integrations/meego/tasks/${pending.task}/work-item`, { method: 'PUT', body: item });
           rememberStart(key, null);
-          setReselect(false);
+          setReselectTask(null);
           await refresh();
           return;
         }
       }
       rememberStart(key, null);
-      const earlier = latest?.round_id ? await call<{ customer_preference: string | null; files: Carried[] }>(`/rounds/${latest.round_id}/reaudit-inputs`) : null;
+      const earlier = !revising && latest?.round_id ? await call<{ customer_preference: string | null; files: Carried[] }>(`/rounds/${latest.round_id}/reaudit-inputs`) : null;
       const carried = new Map((earlier?.files ?? []).map(entry => [entry.file.id, entry]));
+      const original = new Map(revising?.files.map(entry => [data.sources[entry.file.id], entry]));
+      const provenance = (entry: TaskFile) => ({
+        ...(entry.preferred_rule_version_id ? { preferred_rule_version_id: entry.preferred_rule_version_id } : {}),
+        ...(entry.reference_only ? { reference_only: true } : {}),
+        ...(entry.replacement_of_file_version_id ? { replacement_of_file_version_id: entry.replacement_of_file_version_id } : {}),
+      });
       const inputs: FileInput[] = [];
       const skipped: string[] = [];
       for (const [index, doc] of chosen.entries()) {
         setBusy(`正在准备资料 ${index + 1}/${chosen.length}…`);
+        const retained = original.get(doc.attachment.uid);
+        if (retained) {
+          const validation = retained.selection !== 'removed' && retained.validation_id ? retained.validation_id : await validated(retained.file, doc.attachment.name, skipped);
+          if (validation) inputs.push({ file_version_id: retained.file.id, validation_id: validation, selection: 'selected', removal_reason: null, ...provenance(retained) });
+          continue;
+        }
         // A rule with a newer version is audited with it unless the person keeps the earlier one at confirmation.
         const found = doc.row && latest?.files.includes(doc.row) ? carried.get(doc.row.file.id) : undefined;
         const known = found && withRuleVersion(found, 'newer');
@@ -199,17 +217,37 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
       }
       if (skipped.length) setNotice(`以下附件无法审核，已跳过：${skipped.join('、')}`);
       if (!inputs.length) return;
+      if (revising) {
+        const kept = new Set(inputs.map(row => row.file_version_id));
+        const attached = new Set(data.attachments.map(file => file.uid));
+        for (const row of revising.files) {
+          if (kept.has(row.file.id)) continue;
+          const gone = !attached.has(data.sources[row.file.id]);
+          const removal = row.selection === 'removed' ? row.removal_reason : gone ? '该附件已不在当前工作项' : null;
+          inputs.push({ file_version_id: row.file.id, validation_id: row.validation_id ?? null, selection: removal ? 'removed' : 'unselected', removal_reason: removal ?? null, ...provenance(row) });
+        }
+      }
       setBusy('正在提交…');
       const taskId = newId();
       // Rules are matched for the one customer the audit names; a re-audit keeps the earlier round's.
       const audited = earlier?.customer_preference ?? customer;
-      rememberStart(key, { task: taskId, from });
-      await call<Task>('/audit-tasks', { method: 'POST', body: { request_id: taskId, customer_preference: audited, files: inputs, ...(earlier ? { predecessor_id: latest!.round_id } : {}) } });
-      await call(`/integrations/meego/tasks/${taskId}/work-item`, { method: 'PUT', body: item });
+      const predecessor = revising?.predecessor_id ?? (earlier ? latest!.round_id : null);
+      rememberStart(key, revising ? { task: revising.id, request: taskId, from } : { task: taskId, from });
+      await call<Task>(first && !revising ? `${key}/tasks` : '/audit-tasks', { method: 'POST', body: {
+        request_id: taskId, customer_preference: audited, files: inputs,
+        ...(predecessor ? { predecessor_id: predecessor } : {}),
+        ...(revising ? { task_id: revising.id, expected_revision: revising.input_revision } : {}),
+      } });
+      if (!first && !revising) await call(`/integrations/meego/tasks/${taskId}/work-item`, { method: 'PUT', body: item });
       rememberStart(key, null);
-      setReselect(false);
+      setReselectTask(null);
       await refresh();
     } catch (failure) {
+      if (failure instanceof PpapError && failure.code === 'meego_task_exists') {
+        rememberStart(key, null);
+        setReselectTask(null);
+        await refresh().catch(() => undefined);
+      }
       setNotice(say(failure));
     } finally {
       preparing.current = false;
@@ -325,7 +363,7 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
   const written = latest?.round_id ? (data.written === null ? null : data.written.includes(latest.round_id)) : null;
   // Writing back and releasing speak for the round on the work item: only its creator does either.
   const writable = !data.summary.active && mine && Boolean(latest?.round_id) && ['PASS', 'NG', 'UNKNOWN'].includes(total);
-  const startLabel = !latest ? `审核 ${chosen.length} 份资料` : mine ? `重新审核整包（${chosen.length} 份）` : `由我重新审核整包（${chosen.length} 份）`;
+  const startLabel = revising ? '更新本轮送审资料' : !latest ? `准备审核 ${chosen.length} 份资料` : mine ? `重新审核整包（${chosen.length} 份）` : `由我重新审核整包（${chosen.length} 份）`;
   // Once the package has changed, the next step is a new round; until then it is sharing the conclusion.
   const startFirst = !latest || changed === true || !writable || written === true;
   const released = latest?.round_id ? data.releases[latest.round_id] : undefined;
@@ -352,7 +390,7 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
       : stalled
         ? { tone: 'info', text: '处理时间较长。', action: { label: '刷新', run: () => void refresh() } }
         : foreign && flight!.state === 'pending_confirm'
-            ? { tone: 'info', text: `${flight!.creator.name || '同事'} 已准备一次审核，等待其确认。你也可以由自己审核整包。` }
+            ? { tone: 'info', text: `${flight!.creator.name || '同事'} 已准备一次审核，等待其确认。${latest?.round_id ? '你也可以由自己审核整包。' : ''}` }
           : outside
               ? { tone: 'warning', text: `${outsideText}审核结论保持为“${verdictLabel[total]}”。` }
               : nodeWaiting
@@ -360,7 +398,7 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
                 : released
                   ? { tone: 'neutral', text: `${released.by || '有人'} 于 ${when(released.at)} 人工放行了这次审核${data.aiNode?.status === 'completed' ? '，流程已进入下一步' : ''}。理由：${released.reason}。审核结论保持为“${verdictLabel[total]}”。` }
                   : null;
-  const confirmable = data.summary.active?.state === 'pending_confirm' && data.summary.active.creator.mine && !reselect;
+  const confirmable = data.summary.active?.state === 'pending_confirm' && data.summary.active.creator.mine && data.summary.active.id !== reselectTask;
   const currentPanel = panel;
   const activeRound = data.summary.active?.state === 'reviewing' ? data.summary.active : null;
   const frozen = activeRound && flight?.id === activeRound.id && flight.round_id && flight.round_id === activeRound.round_id ? flight : null;
@@ -435,6 +473,13 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
           )}
           {releasable && <Button type="warning" disabled={Boolean(busy)} onClick={() => setReleasing(true)}>人工放行</Button>}
           {confirmable && currentPanel !== 'confirm' && <Button theme="solid" type="primary" disabled={Boolean(busy)} onClick={() => switchPanel('confirm')}>核对送审范围</Button>}
+          {reselectTask && !revising && <div role="status">原待确认任务已变化，本次选择不能用到另一项审核。
+            <Button theme="borderless" onClick={() => setReselectTask(null)}>返回当前资料</Button>
+          </div>}
+          {revising && <Button theme="borderless" disabled={Boolean(busy)} onClick={() => {
+            setReselectTask(null);
+            switchPanel('confirm');
+          }}>返回核对</Button>}
           {primary === 'start' && <Button theme="solid" type="primary" loading={Boolean(busy)} onClick={() => void start()}>{startLabel}</Button>}
           {primary === 'write' && <Button theme="solid" type="primary" loading={Boolean(busy)} onClick={() => void writeBack()}>写回工作项</Button>}
           {(flight ?? latest) && <HostLink href={taskLink((flight ?? latest)!.id, { roundId: (flight ?? latest)?.round_id })}>在 PPAP 网页打开本次审核</HostLink>}
@@ -495,7 +540,15 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
       {currentPanel === 'confirm' && !confirmable && <Text>当前任务没有可由你确认的送审范围。</Text>}
       {currentPanel === 'confirm' && flight && confirmable && <Confirm key={flight.id + ':' + flight.input_revision + ':' + flight.confirmation_basis_digest}
         task={flight} rules={data.rules} customers={data.customers} space={item.project_key} revise={revise} refresh={refresh}
-        verifyMaterials={verifyMaterials} onReselect={() => { setReselect(true); switchPanel('materials'); }} />}
+        verifyMaterials={verifyMaterials} onReselect={() => {
+          const prior = new Map(flight.files.map(row => [data.sources[row.file.id], row.selection]));
+          setPicked(new Set(data.attachments.filter(file => {
+            const selection = prior.get(file.uid);
+            return selection === undefined || selection === 'selected';
+          }).map(file => file.uid)));
+          setReselectTask(flight.id);
+          switchPanel('materials');
+        }} />}
 
       {report && latest ? (
         <article className="report-view" aria-label="审核报告">

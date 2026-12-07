@@ -1296,10 +1296,6 @@ class AuthStore:
         with self._conn() as conn, conn.transaction():
             if meego_first_target is not None:
                 conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"meego-first:{principal.tenant_id}:{meego_first_target}",))
-                item_tasks = self.list_audit_tasks(principal, target=target, projection="item_head", snapshot=conn)
-                if item_tasks and all(row["id"] != task_id for row in item_tasks):
-                    current = next((row for row in item_tasks if row["state"] != "completed"), item_tasks[0])
-                    raise MeegoFirstTaskExists(current["id"])
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("recognition-request:" + request_id,))
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("recognition:" + task_id,))
             if revising:
@@ -1341,6 +1337,11 @@ class AuthStore:
                     if not receipt or receipt[0] != "file_analysis" or receipt[1].get("task_id") != task_id or (receipt[1].get("recognition_request") or {}).get("fingerprint") != fingerprint:
                         raise ValueError("idempotency_conflict")
                 return self._recognition_public(conn, principal, task_id)
+            if meego_first_target is not None:
+                item_tasks = self.list_audit_tasks(principal, target=target, projection="item_head", snapshot=conn)
+                if item_tasks:
+                    current = next((row for row in item_tasks if row["state"] != "completed"), item_tasks[0])
+                    raise MeegoFirstTaskExists(current["id"])
             if promoting:
                 with conn.cursor(row_factory=dict_row) as cur:
                     cur.execute("SELECT * FROM product.audit_drafts WHERE id = %s FOR UPDATE", (task_id,))

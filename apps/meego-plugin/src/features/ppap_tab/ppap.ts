@@ -130,6 +130,8 @@ const errorText: Record<string, string> = {
   file_too_large: '附件超过 200 MB，无法导入。',
   connect_required: '连接已失效，请重新连接 PPAP。',
   writeback_in_progress: '正在写回，请稍后刷新查看。',
+  meego_task_exists: '这个工作项已有审核，请继续现有任务。',
+  meego_material_changed: '工作项附件已变更，请核对资料后再试。',
   meego_writeback_unknown: '写回结果暂时无法确认，请先在评论区查看，不要重复写回。',
   round_incomplete: '审核尚未全部完成，暂时不能写回。',
   round_has_errors: '审核出现技术错误，不能写回。',
