@@ -188,10 +188,13 @@ def _original_pdf_sources(audit: AuditInput, sources: Sequence[EvidenceSource]) 
                     locator = {"kind": "pdf_page", "file_version_id": audit.audit_id, "page": page, "region": list(region)}
                     located.append(source.model_copy(update={"locator": json.dumps(locator, ensure_ascii=False, separators=(",", ":"))}))
                     continue
-            # The public mapper does not have the original PDF geometry. Keep
-            # failed verification explicit, without forwarding raw coordinates
-            # that the mapper could accept based on shape alone.
-            located.append(source.model_copy(update={"locator": "pdf://unmapped-read"}))
+            # Keep the observation readable to diagnostic consumers, but do
+            # not let the public mapper mistake unchecked geometry for a cite.
+            observation = dict(raw) if isinstance(raw, dict) else {}
+            observation.pop("bbox", None)
+            observation.pop("coordinate_system", None)
+            observation["kind"] = "unlocated_pdf_observation"
+            located.append(source.model_copy(update={"locator": json.dumps(observation, ensure_ascii=False, separators=(",", ":"))}))
     return tuple(located)
 
 

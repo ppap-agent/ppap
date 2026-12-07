@@ -76,6 +76,10 @@ def test_foreign_or_invalid_heading_sources_cannot_become_a_business_pass(corrup
     }
     raw.update(changes[corruption])
     corrupted = sources[0].model_copy(update={"locator": json.dumps(raw)})
+    internal = json.loads(_original_pdf_sources(audit, (corrupted,))[0].locator)
+    assert internal["kind"] == "unlocated_pdf_observation"
+    assert internal["coverage"] == "native_document_heading"
+    assert "bbox" not in internal and "coordinate_system" not in internal
     status, message, incomplete, public = public_finding(audit, digest, (corrupted,))
     assert status == "UNABLE" and incomplete is True and public == []
     assert "本次冻结文件" in message
