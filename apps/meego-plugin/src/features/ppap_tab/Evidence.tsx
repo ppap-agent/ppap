@@ -3,7 +3,7 @@
 import { Banner, Button, Image, Space, Spin, Typography } from '@douyinfe/semi-ui';
 
 const { Text } = Typography;
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { FileVersion, Locator } from './model';
 import { bytes, call, PpapError, save, say, webBase } from './ppap';
 
@@ -12,7 +12,7 @@ const base = (source: Source) => `/rounds/${source.roundId}/files/${source.file.
 const extension = (name: string) => name.slice(name.lastIndexOf('.') + 1).toLowerCase();
 const images = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'];
 
-export function OriginalView({ source, page = 1, locator = null }: { source: Source; page?: number; locator?: Locator | null }) {
+export function OriginalView({ source, page = 1, locator = null, label = '原件' }: { source: Source; page?: number; locator?: Locator | null; label?: string }) {
   const kind = extension(source.file.original_filename);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState('');
@@ -28,7 +28,7 @@ export function OriginalView({ source, page = 1, locator = null }: { source: Sou
     }
   }
   return (
-    <section className="original" aria-label="原件">
+    <section className="original" aria-label={label}>
       <header className="original-head">
         <Text strong ellipsis={{ showTooltip: true }}>{source.file.original_filename}</Text>
         <Button size="small" theme="borderless" loading={saving} onClick={() => void download()}>下载原件</Button>
@@ -36,16 +36,79 @@ export function OriginalView({ source, page = 1, locator = null }: { source: Sou
       {failure && <Banner type="warning" fullMode={false} closeIcon={null} description={failure} />}
       {kind === 'pdf' ? (
         <>
-          {locator?.kind === 'pdf_page' && 'region' in locator && locator.region && <Text type="tertiary" size="small">当前预览只定位到原件页，不标出页内区域。</Text>}
+          {locator && (locator.kind === 'pdf_block' || locator.kind === 'pdf_cell' || locator.kind === 'pdf_page' && 'region' in locator && locator.region)
+            && <Text type="tertiary" size="small">当前预览只定位到原件页，不标出页内区域。</Text>}
           <PdfView key={source.file.id + ':' + page} name={source.file.original_filename} load={() => bytes(`${base(source)}/download`)} page={page} />
         </>
       ) : images.includes(kind) ? (
         <Picture key={source.file.id} source={source} />
       ) : (
-        <OfficeView key={source.file.id + ':' + target(locator)} source={source} at={locator} />
+        <>
+          {(locator?.kind === 'docx_paragraph' || locator?.kind === 'docx_cell') && <Text type="tertiary" size="small">当前预览不跳到 Word 内的位置，请按引用位置和摘录核对。</Text>}
+          <OfficeView key={source.file.id + ':' + target(locator)} source={source} at={locator} />
+        </>
       )}
     </section>
   );
+}
+
+export type CitedOriginal = { key: string; file: FileVersion; locator: Locator; label: string; excerpt: string };
+type Side = 'A' | 'B';
+const sides = ['A', 'B'] as const;
+
+// Match the actual panel, not the user agent or the outer display. A resized host
+// retains both selections but does not start a hidden Office/PDF viewer on a phone.
+const minimumComparisonWidth = 760;
+
+export function OriginalComparison({ roundId, originals, initial }: {
+  roundId: string; originals: CitedOriginal[]; initial: Record<Side, string>;
+}) {
+  const [selection, setSelection] = useState(initial);
+  const [active, setActive] = useState<Side>('A');
+  const [wide, setWide] = useState(false);
+  const container = useRef<HTMLDivElement>(null);
+  const labels = useId();
+  useLayoutEffect(() => {
+    const node = container.current;
+    if (!node) return;
+    const resize = () => setWide(node.getBoundingClientRect().width >= minimumComparisonWidth);
+    resize();
+    const observer = new ResizeObserver(resize);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  const find = (side: Side) => originals.find(evidence => selection[side] === evidence.key);
+  return <div className="original-comparison" ref={container} data-layout={wide ? 'pair' : 'single'}>
+    {!wide && <nav className="workspace-views" aria-label="切换对照原件">
+      {sides.map(side => <button key={side} type="button" aria-pressed={active === side} onClick={() => setActive(side)}>查看原件 {side}</button>)}
+    </nav>}
+    <div className="original-comparison-grid">
+      {(wide ? sides : [active]).map(side => {
+        const evidence = find(side);
+        const other = find(side === 'A' ? 'B' : 'A');
+        return <div className="comparison-column" key={side}>
+          <label htmlFor={labels + side}>原件 {side} 的引用位置</label>
+          <select id={labels + side} value={evidence?.key ?? ''} onChange={event => {
+            const key = event.currentTarget.value;
+            const chosen = originals.find(candidate => candidate.key === key);
+            if (chosen && chosen.file.id !== other?.file.id) setSelection(previous => ({ ...previous, [side]: key }));
+          }}>
+            {!evidence && <option value="" disabled>所选引用不再可用，请重新选择</option>}
+            {originals.filter(candidate => candidate.file.id !== other?.file.id).map(candidate =>
+              <option key={candidate.key} value={candidate.key}>{candidate.file.original_filename} · {candidate.label}</option>
+            )}
+          </select>
+          {evidence ? <>
+            <Text type="tertiary" size="small">引用位置：{evidence.label}</Text>
+            {evidence.excerpt && <details><summary>查看引用摘录</summary><p className="pre">{evidence.excerpt}</p></details>}
+            <OriginalView key={evidence.key} source={{ roundId, file: evidence.file }}
+              locator={evidence.locator} page={'page' in evidence.locator ? evidence.locator.page : 1} label={`原件 ${side}`} />
+          </> : <Text type="tertiary">没有打开其他文件代替。请选择本轮可用的引用。</Text>}
+        </div>;
+      })}
+    </div>
+  </div>;
 }
 
 // Office files -----------------------------------------------------------

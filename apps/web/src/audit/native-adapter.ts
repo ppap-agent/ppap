@@ -1,3 +1,4 @@
+import {meegoWebIntakePath} from '../../../meego-plugin/src/shared/meego-intake-address.ts'
 import {apiUrl, readLocalUpload, request, uploadLocalVersion, withResponseTrace, type FeishuFileImportRequest} from '../api.ts'
 import {nativeTaskEvents} from './task-events.ts'
 import type {components, operations} from '../generated/openapi.ts'
@@ -336,14 +337,25 @@ export function createNativeAuditAdapter(options: {customers: {value: string; la
       return currentRules(rules).map(rule => ({id: rule.id, title: rule.title, type: rule.type ?? undefined, template: ruleTemplateKey(rule), customers: rule.customers ?? [], customer_scope: rule.customer_scope}))
     },
     prepareReaudit: roundId => request(`/rounds/${encoded(roundId)}/reaudit-inputs`),
-    match: (files, customer, previous, requestId, predecessorId, preparation) => request<AuditTask>('/audit-tasks', 'POST', {
-      request_id: requestId,
-      customer_preference: customer,
-      ...(previous ? {task_id: previous.id, expected_revision: previous.input_revision ?? 0} : {}),
-      ...(!previous && preparation ? {source_draft_id: preparation.id, expected_draft_revision: preparation.revision} : {}),
-      ...((previous?.predecessor_id || predecessorId) ? {predecessor_id: previous?.predecessor_id || predecessorId} : {}),
-      files: files.map(row => ({file_version_id: row.file.id, validation_id: row.validation_id ?? null, selection: row.selection, removal_reason: row.removal_reason, preferred_rule_version_id: row.preferred_rule_version_id, reference_only: row.reference_only, replacement_of_file_version_id: row.replacement_of_file_version_id})),
-    }),
+    async match(files, customer, previous, requestId, predecessorId, preparation, meego) {
+      const source = !previous && meego ? meegoWebIntakePath(meego) : null
+      try {
+        return await request<AuditTask>(source ? source + '/tasks' : '/audit-tasks', 'POST', {
+          request_id: requestId,
+          customer_preference: customer,
+          ...(previous ? {task_id: previous.id, expected_revision: previous.input_revision ?? 0} : {}),
+          ...(!previous && preparation ? {source_draft_id: preparation.id, expected_draft_revision: preparation.revision} : {}),
+          ...((previous?.predecessor_id || predecessorId) ? {predecessor_id: previous?.predecessor_id || predecessorId} : {}),
+          files: files.map(row => ({file_version_id: row.file.id, validation_id: row.validation_id ?? null, selection: row.selection, removal_reason: row.removal_reason, preferred_rule_version_id: row.preferred_rule_version_id, reference_only: row.reference_only, replacement_of_file_version_id: row.replacement_of_file_version_id})),
+        })
+      } catch (failure) {
+        if (source && failure instanceof Error && 'code' in failure && failure.code === 'meego_task_exists') {
+          const existing = await request<{task_id: string | null}>(source).catch(() => null)
+          throw Object.assign(failure, {existingMeegoTask: existing?.task_id || null})
+        }
+        throw failure
+      }
+    },
     readRecognition: (id, requestId) => request(`${taskPath(id)}/recognitions/${encoded(requestId)}`),
     readTask: (id, requestId) => request<AuditTask>(`${taskPath(id)}${requestId ? `?request_id=${encoded(requestId)}` : ''}`),
     async confirm(task, requestId) {

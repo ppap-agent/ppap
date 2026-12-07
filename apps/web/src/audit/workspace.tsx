@@ -33,6 +33,7 @@ import {RoundSignoffStrip, useRoundSignoff} from './signoff'
 import {factLockOf, reviewLockOf} from './signoff-contract'
 import {RunFinished, RunStatus} from './run-status'
 import {LiveProgress} from './live-progress'
+import {MeegoWriteback} from './meego-writeback'
 import type {LiveSteps} from './live-steps'
 
 type Task = components['schemas']['AuditTask']
@@ -215,6 +216,9 @@ export function AuditWorkspace({task, busy, readError, onReadSupport, onRead, on
       {progressIssue && <Alert variant="destructive"><AlertTitle>任务进度需要核对</AlertTitle><AlertDescription>{progressIssue} 各文件的有效依据仍保留，请重新读取审核结果。</AlertDescription></Alert>}
       {task.usage_notice && <Alert><AlertTitle>用量提示</AlertTitle><AlertDescription><p>{task.usage_notice}</p>{openSupport && <Button variant="outline" size="sm" onClick={() => openSupport({scenario: '审核用量提示', facts: [{label: '任务标识', value: task.id}, {label: '任务编号', value: task.number}, ...(task.round_id ? [{label: '审核轮次', value: task.round_id}] : []), {label: '服务提示', value: task.usage_notice!}]})}>联系支持</Button>}</AlertDescription></Alert>}{readError && <Alert variant="destructive"><AlertTitle>结果暂时无法读取</AlertTitle><AlertDescription><p>{readError} 原有结果与选择仍保留。</p><Button variant="outline" size="sm" onClick={onReadSupport}>联系支持</Button></AlertDescription></Alert>}
       </div>
+      {!file && report === null && task.state === 'completed' && task.round_id && task.source?.kind === 'meego_work_item' && <div className="shrink-0 border-b bg-background px-6 py-3 max-xl:px-4">
+        <MeegoWriteback key={task.round_id} roundId={task.round_id}/>
+      </div>}
       {/* Below 1280px one level at a time: the overview lists the files above it; a chosen file takes the whole width and leads back to them. */}
       <div className={`grid min-h-0 min-w-0 flex-1 max-xl:flex-none max-xl:grid-cols-1 max-xl:auto-rows-max max-xl:overflow-visible ${listNarrow ? 'grid-cols-[3.5rem_minmax(0,1fr)]' : 'grid-cols-[20rem_minmax(0,1fr)]'}`}><aside className={`min-w-0 overflow-y-auto border-r bg-card max-xl:overflow-visible max-xl:border-r-0 max-xl:border-b ${file ? 'max-xl:hidden' : ''}`}>{listNarrow ? fileStrip : fileQueue}</aside><div className="min-w-0 overflow-y-auto max-xl:overflow-visible">{file && <div className="border-b bg-card px-4 py-2 xl:hidden"><Button variant="ghost" size="sm" className="-ml-2" onClick={() => chooseFile('')}><Icon icon={iconChevronLeft} aria-hidden="true"/>全部文件</Button></div>}{file && task.round_id ? file.match?.state === 'reference' ? <section className="min-w-0 space-y-4 p-6" aria-label="比对资料原件"><h2 className="font-semibold"><FileName name={file.file.original_filename}/></h2>{renderOriginal?.(file.file, null, task.round_id)}</section> : <AuditReviewContent editable={task.creator.mine} reviewLock={reviewLockOf(signoff.value)} previous={previousFile?.audit ? {label: '上次审核', checks: previousFile.audit.checks} : null} key={`${task.round_id}:${file.file.id}`} file={file} roundId={task.round_id} taskId={task.id} frozenFileVersionIds={queue.map(row => row.file.id)} originals={queue.map(row => ({file_version_id: row.file.id, file: row.file, access: {state: 'allowed', reason: null}}))} renderOriginal={renderOriginal} onEditDisplay={onEditDisplay && task.creator.mine ? () => onEditDisplay(file) : undefined} facts={[{label: '创建时间', value: displayTime(task.created_at)}]}/> : overview}</div></div>
     </div>

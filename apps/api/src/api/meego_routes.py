@@ -12,13 +12,14 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import uuid
 from contextlib import contextmanager
 from html import escape
 from urllib.parse import quote
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse
-from product.feishu import authorize_url
+from product.feishu import FeishuError, authorize_url, user_info
 from product.files import ObjectMissing
 from product.identity import SESSION_COOKIE, new_token
 from product.logs import emit
@@ -26,6 +27,7 @@ from product.meego import MAX_DOWNLOAD_BYTES, MeegoClient, MeegoError, WorkItemR
 from product.meego_writeback import CONCLUSION_LABEL, conclusion_option, legacy_report_names, marker, report_names, summary, task_link
 from product.store.meego import MeegoConnectError, MeegoStore
 from product.store.store import _as_uuid
+from product.writeback_targets import MeegoFirstTaskExists
 
 from api.access import object_denied
 from api.mcp_auth import page
@@ -51,7 +53,7 @@ def material_changes(files: list[dict], scope: list[tuple[str | None, bool]]) ->
     return bool(intake - {uid for uid, _ in scope})
 
 
-def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, http, settings) -> None:
+def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, http, settings, quota_for) -> None:
     ai_client = MeegoClient(http, settings, ai_node=True)
     clients: dict[str, MeegoClient] = {}
 
@@ -311,6 +313,157 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return {"by": row["released_by_name"], "reason": row["reason"], "at": row["created_at"].isoformat()}
         return None
 
+    def browser_session(request: Request):
+        if (off := disabled()) is not None:
+            return off
+        # A work-item URL is a pointer, not authority. Require the actual browser
+        # login and never let plugin origins use a signed-in person's cookie to write.
+        if request.headers.get("authorization") or not request.cookies.get(SESSION_COOKIE):
+            return JSONResponse({"error": "unauthenticated"}, status_code=401)
+        if request.method == "POST" and request.headers.get("origin") not in settings.web_origins():
+            return JSONResponse({"error": "access_denied"}, status_code=403)
+        session = session_of(request)
+        if session is None or session.principal.provider != "feishu":
+            return JSONResponse({"error": "unauthenticated"}, status_code=401)
+        if not settings.tenant_allowed(session.principal.tenant_key):
+            return JSONResponse({"error": "tenant_not_allowed"}, status_code=403)
+        return session
+
+    def browser_identity(session):
+        principal = session.principal
+        installations = [row for row in meego.web_installations(principal) if settings.meego_plugin_secret_for(row["plugin_id"])]
+        if not installations or not session.access_token:
+            return JSONResponse({"error": "meego_connection_required"}, status_code=403)
+        try:
+            identity = user_info(http, session.access_token)
+        except FeishuError:
+            return JSONResponse({"error": "meego_identity_unavailable"}, status_code=502)
+        union = identity.get("union_id")
+        if identity["tenant_key"] != principal.tenant_key or identity["subject"] != principal.subject or not union:
+            return JSONResponse({"error": "meego_connection_required"}, status_code=403)
+        # This is not a new plugin binding or a host token. Every request proves
+        # the same Feishu subject, real enterprise, exact active Meego user and
+        # (below) its own work-item access. Demo overrides never stand in for proof.
+        actors: dict[tuple[str, str], list[dict[str, str]]] = {}
+        unavailable = False
+        for row in installations:
+            plugin, tenant = row["plugin_id"], row["meego_tenant_key"]
+            client = client_of(plugin)
+            try:
+                if client.feishu_tenant(tenant, verify=True) != principal.tenant_key:
+                    continue
+                key = client.user_by_union_id(tenant, union)
+            except MeegoError as err:
+                unavailable |= err.unknown or err.code in {"meego_unavailable", "meego_tenant_failed", "meego_plugin_token_failed"}
+                continue
+            if key:
+                actors.setdefault((tenant, key), []).append({"plugin_id": plugin, "user_key": key})
+        if len(actors) == 1:
+            return next(iter(actors.values()))
+        if unavailable:
+            return JSONResponse({"error": "meego_identity_unavailable"}, status_code=502)
+        return JSONResponse({"error": "meego_connection_required"}, status_code=403)
+
+    def browser_work_item(session, item: WorkItemRef):
+        links = [b for b in meego.web_bindings(session) if settings.meego_plugin_secret_for(b["plugin_id"])]
+        if not links:
+            links = browser_identity(session)
+            if isinstance(links, JSONResponse):
+                return links
+        failure = MeegoError("meego_access_denied")
+        for binding in links:
+            try:
+                listed = client_of(binding["plugin_id"]).work_item_files(binding["user_key"], item)
+            except MeegoError as exc:
+                if exc.code not in {"meego_access_denied", "meego_work_item_not_found", "meego_user_inactive"}:
+                    failure = exc
+            else:
+                return binding, listed
+        return meego_failure(failure)
+
+    def web_item(project_key: str, work_item_type_key: str, work_item_id: str, request: Request):
+        session = browser_session(request)
+        if isinstance(session, JSONResponse):
+            return session
+        try:
+            item = work_item(project_key, work_item_type_key, work_item_id)
+        except ValueError:
+            return JSONResponse({"error": "invalid_work_item"}, status_code=400)
+        allowed = browser_work_item(session, item)
+        if isinstance(allowed, JSONResponse):
+            return allowed
+        binding, listed = allowed
+        return session.principal, client_of(binding["plugin_id"]), binding["user_key"], item, listed
+
+    def current_item_task(tasks: list[dict]) -> dict | None:
+        return next((row for row in tasks if row["state"] != "completed"), tasks[0] if tasks else None)
+
+    @app.get(item_base + "/web-intake", include_in_schema=False)
+    def meego_web_intake(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
+        context = web_item(project_key, work_item_type_key, work_item_id, request)
+        if isinstance(context, JSONResponse):
+            return context
+        principal, _, _, item, listed = context
+        try:
+            task = current_item_task(store.list_audit_tasks(principal, target=item_target(item), projection="item_head"))
+        except (KeyError, ValueError):
+            return JSONResponse({"error": "access_denied"}, status_code=403)
+        return JSONResponse(
+            {"name": listed["name"], "work_item_url": work_item_url(settings, item), "files": listed["files"], "task_id": task["id"] if task else None},
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+    @app.post(item_base + "/web-intake", include_in_schema=False)
+    def meego_web_import(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
+        context = web_item(project_key, work_item_type_key, work_item_id, request)
+        if isinstance(context, JSONResponse):
+            return context
+        principal, client, user_key, item, listed = context
+        uid = body.get("uid")
+        if not isinstance(uid, str) or not uid or len(uid) > 1024:
+            return JSONResponse({"error": "invalid_import_request"}, status_code=400)
+        file = next((row for row in listed["files"] if row["uid"] == uid), None)
+        if file is None:
+            return JSONResponse({"error": "meego_file_not_found"}, status_code=404)
+        # The vendor's immutable attachment identity, not its filename, deduplicates
+        # retries and double clicks for this browser actor. ACL is still checked on retry.
+        key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"ppap:meego-web:{principal.tenant_id}:{principal.user_id}:{item.object_ref()}/{uid}"))
+        try:
+            version = import_item_file(principal, client, user_key, item, file, key)
+        except MeegoError as exc:
+            return meego_failure(exc)
+        except (KeyError, ValueError) as exc:
+            return JSONResponse({"error": str(exc) if isinstance(exc, ValueError) else "access_denied"}, status_code=409 if isinstance(exc, ValueError) else 403)
+        return JSONResponse(version.public(), status_code=202 if version.status == "staging" else 201, headers={"Cache-Control": "private, no-store"})
+
+    @app.post(item_base + "/web-intake/tasks", include_in_schema=False)
+    def meego_web_task(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
+        context = web_item(project_key, work_item_type_key, work_item_id, request)
+        if isinstance(context, JSONResponse):
+            return context
+        principal, _, _, item, listed = context
+        files = body.get("files")
+        required = {"request_id", "customer_preference", "files"}
+        if set(body) not in (required, required | {"source_draft_id", "expected_draft_revision"}) or not isinstance(files, list) or not files:
+            return JSONResponse({"error": "invalid_task_request"}, status_code=400)
+        ids = [_as_uuid(row.get("file_version_id", "")) if isinstance(row, dict) and isinstance(row.get("file_version_id"), str) else None for row in files]
+        if not all(ids):
+            return JSONResponse({"error": "invalid_task_request"}, status_code=400)
+        current = {item.object_ref() + "/" + row["uid"] for row in listed["files"]}
+        sources = store.file_sources([vid for vid in ids if vid], "meego")
+        if not all(sources.get(vid or "") in current for vid in ids):
+            # No client-supplied target or cross-work-item attachment in a first task.
+            return JSONResponse({"error": "meego_material_changed"}, status_code=409)
+        try:
+            task = store.create_audit_task(principal, body, usage_policy=lambda actor: quota_for(request, actor), meego_first_target=item.object_ref())
+        except MeegoFirstTaskExists as exc:
+            return JSONResponse({"error": "meego_task_exists", "task_id": exc.task_id}, status_code=409)
+        except KeyError:
+            return JSONResponse({"error": "access_denied"}, status_code=403)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc) or "invalid_task_request"}, status_code=409)
+        return JSONResponse(task, status_code=202, headers={"Cache-Control": "private, no-store"})
+
     @app.get(item_base + "/summary", include_in_schema=False)
     def meego_summary(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
         context = read_item(request, project_key, work_item_type_key, work_item_id)
@@ -424,6 +577,16 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         }
         return JSONResponse({"audits": tasks, "written_round_ids": written, "sources": sources, "ai_node": ai_node, "releases": releases})
 
+    def import_item_file(principal, client: MeegoClient, user_key: str, item: WorkItemRef, file: dict, request_id: str):
+        return store.receive_meego_upload(
+            principal,
+            request_id,
+            item.object_ref(),
+            file["uid"],
+            file["name"],
+            lambda: (client.download(user_key, item, file["uid"]), file["content_type"] or "application/octet-stream"),
+        )
+
     @app.post("/integrations/meego/files/import", status_code=201, include_in_schema=False)
     def meego_import(body: dict, request: Request) -> JSONResponse:
         session, binding, denied = host(request)
@@ -440,14 +603,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             match = next((f for f in listed["files"] if f["uid"] == uid), None)
             if match is None:
                 return JSONResponse({"error": "meego_file_not_found"}, status_code=404)
-            version = store.receive_meego_upload(
-                session.principal,
-                request_id,
-                item.object_ref(),
-                uid,
-                match["name"],
-                lambda: (client.download(binding["user_key"], item, uid), match["content_type"] or "application/octet-stream"),
-            )
+            version = import_item_file(session.principal, client, binding["user_key"], item, match, request_id)
         except MeegoError as exc:
             return meego_failure(exc)
         except ValueError as exc:
@@ -539,29 +695,42 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         await asyncio.to_thread(meego.record_ai_node, item, state_key, status, outside=outside)
         return JSONResponse({})
 
-    def round_context(round_id: str, request: Request, *, modify: bool = True):
-        """The person's host session, the round's finished task and its work item. Writing back and
-        releasing change the work item on the round's behalf, so only the round's creator does either."""
-        session, binding, denied = host(request)
-        if denied:
-            return denied
+    def round_context(round_id: str, request: Request, *, modify: bool = True, browser: bool = False):
+        """The caller, finished task and its exact work item. Writes require the round's creator."""
+        if browser:
+            session = browser_session(request)
+            if isinstance(session, JSONResponse):
+                return session
+            binding = None
+        else:
+            session, binding, denied = host(request)
+            if denied:
+                return denied
         if denied := object_denied(store, session.principal, round_id, modify=modify):
             return denied
         round_body = store.get_round(round_id)
         if round_body is None:
             return JSONResponse({"error": "access_denied"}, status_code=403)
         target = store.round_writeback(round_id) or {}
-        if target.get("provider") != "meego" or not round_body.get("source_draft_id"):
-            return JSONResponse({"error": "writeback_target_missing"}, status_code=409)
+        if target.get("provider") != "meego" or target.get("object_kind") != "work_item" or not round_body.get("source_draft_id"):
+            return JSONResponse({"error": "writeback_target_missing"}, status_code=404 if browser else 409)
         try:
-            # The comment states the conclusions the web task page shows.
+            item = WorkItemRef.parse(str(target.get("object_ref") or ""))
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        if browser:
+            access = browser_work_item(session, item)
+            if isinstance(access, JSONResponse):
+                return access
+            binding, _ = access
+        try:
+            # Both clients write the same frozen conclusion displayed by the Web task.
             task = store.get_audit_task(session.principal, str(round_body["source_draft_id"]))
         except KeyError:
             return JSONResponse({"error": "access_denied"}, status_code=403)
         if str(task.get("round_id") or "") != str(round_body["id"]):
-            return JSONResponse({"error": "writeback_target_missing"}, status_code=409)
+            return JSONResponse({"error": "writeback_target_missing"}, status_code=404 if browser else 409)
         try:
-            item = WorkItemRef.parse(str(target.get("object_ref") or ""))
             summary(task, web_base)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
@@ -569,16 +738,24 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     @app.get("/integrations/meego/rounds/{round_id}/writeback", include_in_schema=False)
     def meego_writeback_receipt(round_id: str, request: Request) -> JSONResponse:
+        return read_writeback_receipt(round_id, request, browser=False)
+
+    @app.get("/integrations/meego/rounds/{round_id}/web-writeback", include_in_schema=False)
+    def meego_web_writeback_receipt(round_id: str, request: Request) -> JSONResponse:
+        return read_writeback_receipt(round_id, request, browser=True)
+
+    def read_writeback_receipt(round_id: str, request: Request, *, browser: bool) -> JSONResponse:
         """Read the three destinations without resending a write or advancing a node."""
-        context = round_context(round_id, request, modify=False)
+        context = round_context(round_id, request, modify=False, browser=browser)
         if isinstance(context, JSONResponse):
             return context
-        _, binding, identity, task, item = context
+        session, binding, identity, task, item = context
         client, user_key = client_of(binding["plugin_id"]), binding["user_key"]
-        try:
-            client.work_item_files(user_key, item)  # Independently authorize the work item.
-        except MeegoError as exc:
-            return meego_failure(exc)
+        if not browser:
+            try:
+                client.work_item_files(user_key, item)
+            except MeegoError as exc:
+                return meego_failure(exc)
 
         comment = "unknown"
         try:
@@ -613,7 +790,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 reports.update(state="legacy_unattributed" if unattributed else "observed", found=sum(name in present for name in names))
         except (MeegoError, KeyError, ValueError):
             pass
-        return JSONResponse({"round_id": identity, "comment": comment, "field": field, "reports": reports})
+        receipt = {"round_id": identity, "comment": comment, "field": field, "reports": reports}
+        if browser:
+            receipt["work_item_url"] = work_item_url(settings, item)
+            latest = is_latest(session.principal, item, task)
+            receipt["can_write"] = latest and object_denied(store, session.principal, identity, modify=True) is None
+            released = meego.round_release(session.principal.tenant_id, identity) is not None
+            receipt["node_pending"] = read_node_pending(user_key, item) if latest and node_completion_block(task, released) is None else False
+        return JSONResponse(receipt, headers={"Cache-Control": "private, no-store"})
 
     @contextmanager
     def item_lock(item: WorkItemRef):
@@ -630,12 +814,19 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     @app.post("/integrations/meego/rounds/{round_id}/writeback", include_in_schema=False)
     def meego_writeback(round_id: str, request: Request) -> JSONResponse:
+        return writeback_round(round_id, request, browser=False)
+
+    @app.post("/integrations/meego/rounds/{round_id}/web-writeback", include_in_schema=False)
+    def meego_web_writeback(round_id: str, request: Request) -> JSONResponse:
+        return writeback_round(round_id, request, browser=True)
+
+    def writeback_round(round_id: str, request: Request, *, browser: bool) -> JSONResponse:
         """Write the round to its work item: comment, conclusion field, reports and the waiting PPAP node.
 
         Only the work item's latest finished round speaks for it, so an older round is never written,
         whoever started it.
         """
-        context = round_context(round_id, request)
+        context = round_context(round_id, request, browser=browser)
         if isinstance(context, JSONResponse):
             return context
         session, binding, round_id, task, item = context
@@ -722,23 +913,44 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         latest = latest_completed(store.list_audit_tasks(principal, 2, 0, target=item_target(item), projection="item_head"))
         return latest is not None and latest["id"] == task["id"]
 
-    def complete_ai_nodes(user_key: str, item: WorkItemRef, task: dict, *, released: bool = False) -> str:
-        """Complete the work item's waiting PPAP AI nodes once its latest round conforms, or a person released it.
+    def waiting_ai_nodes(item: WorkItemRef) -> list[str]:
+        return [row["state_key"] for row in meego.ai_nodes(item) if row["status"] in {"running", "done"}]
 
-        Any other conclusion leaves the node waiting for a re-audit. Each step reads the node first,
-        so a step that already landed is not sent again, and an unknown result is read back once.
-        """
-        waiting = [row["state_key"] for row in meego.ai_nodes(item) if row["status"] in {"running", "done"}]
-        if not waiting:
-            return "none"
-        # The task view's conclusion already counts confirmed original facts; reviews never change it.
+    def node_completion_block(task: dict, released: bool) -> str | None:
+        # Both writers and their Web readback use the current result and separate
+        # human release. A conforming result with an objection does not pass by itself.
         if task["conclusion"] != "PASS" and not released:
             return "not_passed"
         if not released and task["objection"]:
-            # A conforming round a reviewer objected to waits for a person to re-audit it or release it.
             return "review_objection"
         if not settings.meego_ai_node_enabled():
             return "not_configured"
+        return None
+
+    def read_node_pending(user_key: str, item: WorkItemRef) -> bool | None:
+        pending: bool | None = False
+        for key in waiting_ai_nodes(item):
+            try:
+                flow, status = ai_client.ai_node_state(user_key, item, key)
+            except MeegoError:
+                pending = None
+                continue
+            if flow != "PASSED" and status in {"running", "done"}:
+                return True
+            if not flow and not status:
+                pending = None
+        return pending
+
+    def complete_ai_nodes(user_key: str, item: WorkItemRef, task: dict, *, released: bool = False) -> str:
+        """Complete the work item's waiting PPAP AI nodes once its latest round conforms, or a person released it.
+
+        Each step reads the node first, so a step that already landed is not sent again.
+        """
+        waiting = waiting_ai_nodes(item)
+        if not waiting:
+            return "none"
+        if blocked := node_completion_block(task, released):
+            return blocked
         outcomes = {complete_ai_node(user_key, item, key) for key in waiting}
         return next((state for state in ("unknown", "failed") if state in outcomes), "completed")
 

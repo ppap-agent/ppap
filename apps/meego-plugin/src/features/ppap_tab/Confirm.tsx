@@ -1,6 +1,7 @@
 // Checking an audit before it is accepted: what each file will be judged by, for which
 // customer, how deeply, and at what cost. Nothing here charges; only "确认并开始审核" does.
 import { Banner, Button, Collapse, Dropdown, Input, List, Radio, RadioGroup, Select, Space, Spin, Switch, Tag, Typography } from '@douyinfe/semi-ui';
+import { HostLink } from './HostLink';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { currentTemplate, rememberedTemplate, rememberTemplate, templateName, templateOwner, templates } from './ledger';
 import type { RegisteredCustomer, Rule } from './ledger';
@@ -350,7 +351,7 @@ export function Confirm({ task, rules, customers, space, revise, refresh, onRese
         ) : task.confirmation_basis_digest && task.input_revision !== undefined ? (
           <Button theme="solid" type="primary" loading={busy} disabled={holds.length > 0 || precheck === null || short || !targets} onClick={() => void confirm(false)}>确认并开始审核</Button>
         ) : (
-          <Button theme="solid" type="primary" onClick={() => window.JSSDK.navigation.open(taskLink(task.id), '_blank')}>在 PPAP 中核对</Button>
+          <HostLink href={taskLink(task.id)}>在 PPAP 网页核对</HostLink>
         )}
         <Button disabled={locked} onClick={onReselect}>重新选择资料</Button>
       </Space>

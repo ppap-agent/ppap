@@ -7,9 +7,10 @@ import '../ppap_tab/index.css';
 import { loadSummary, outsideText } from '../ppap_tab/data';
 import type { Item } from '../ppap_tab/data';
 import { summaryLines, type ItemSummary } from '../ppap_tab/summary';
+import { meegoWebIntakeLink } from '../../shared/meego-intake-address';
 import { HostLink } from '../ppap_tab/HostLink';
 import { workItem } from '../ppap_tab/host';
-import { say, startSession, taskLink } from '../ppap_tab/ppap';
+import { say, startSession, taskLink, webBase } from '../ppap_tab/ppap';
 
 const { Text } = Typography;
 type Where = { spaceId: string; workObjectId: string; workItemId: number | string };
@@ -51,9 +52,7 @@ export default function Card({ context: where, lead }: Props = {}) {
   const lines = summaryLines(summary);
   const task = summary.active ?? summary.last;
   const note = summary.ai_node?.outside ? outsideText : summary.last_release ? `最近一轮已由${summary.last_release.by || '发起人'}人工放行；不改变审核结论。` : null;
-  const href = task ? taskLink(task.id, { roundId: task.round_id ?? undefined }) : summary.work_item_url;
-  const openItem = !task && typeof window.JSSDK.navigation?.openWorkItemDetailPage === 'function' && Number.isSafeInteger(Number(item.work_item_id))
-    ? () => window.JSSDK.navigation.openWorkItemDetailPage({ spaceId: item.project_key, workObjectId: item.work_item_type_key, workItemId: Number(item.work_item_id) }) : undefined;
+  const href = task ? taskLink(task.id, { roundId: task.round_id ?? undefined }) : meegoWebIntakeLink(webBase(), item);
   return <section className="node-card" aria-label="PPAP 审核摘要">
     {lead}
     <strong>{lines.current}</strong>
@@ -61,7 +60,7 @@ export default function Card({ context: where, lead }: Props = {}) {
     {lines.receipt && <Text type="tertiary" size="small">{lines.receipt}</Text>}
     {lines.stale && <Text type="warning" size="small">{lines.stale}</Text>}
     {note && <Text type="tertiary" size="small">{note}</Text>}
-    {!task && <Text type="tertiary" size="small">请从本工作项的 PPAP 审核入口选择资料，核对后再开始。</Text>}
-    <div><HostLink href={href} open={openItem}>{task ? '在 PPAP 网页打开本次审核' : '查看本工作项'}</HostLink></div>
+    {!task && <Text type="tertiary" size="small">先核对工作项资料，确认后才开始审核。</Text>}
+    <div><HostLink href={href}>{task ? '在 PPAP 网页打开本次审核' : '在 PPAP 网页准备审核'}</HostLink></div>
   </section>;
 }

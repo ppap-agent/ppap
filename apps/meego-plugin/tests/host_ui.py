@@ -95,13 +95,15 @@ def round_details(last):
         "checks": checks,
         "report": {"state": "not_eligible", "report_id": None, "artifact": None},
     }
-    return {"task": {**last, "completion_reason": "processed", "files": files}, "sources": {}, "release": None}
+    scope = {"target_file_version_ids": ["plan-v1"], "reference_file_version_ids": ["ref-v1"], "excluded_files": []}
+    return {"task": {**last, "completion_reason": "processed", "files": files, "confirmation_scope": scope}, "sources": {}, "release": None}
 
 
 class WorkItem:
     def __init__(self, page, dist, *, active=True):
         self.page = page
         self.originals = []
+        self.review_requests = []
         self.dist = dist
         self.calls = []
         self.sessions = []
@@ -111,6 +113,9 @@ class WorkItem:
         self.last = synthetic_round("task-old", "round-old")
         self.details = round_details(self.last)
         self.pdf = None
+        self.office_ready = False
+        self.active_details = None
+        self.live_files = None
         self.summary = {
             "active": self.active,
             "last": self.last,
@@ -133,7 +138,10 @@ class WorkItem:
             [new URLSearchParams(location.search).get('entry') || 'tab']: {getContext: async () => context, getProps: async () => ({ai_node_running:'running'}), watch:async () => () => {}},
             modal: {open: async options => {window.dialog = {entry: options.entry, context: options.context, fullScreen: options.fullScreen};}},
             Context: {load: async () => ({ colorScheme:'light', watch: () => () => {}, getCustomContext: async () => window.initialContext })},
-            navigation: {open: async (url) => { window.lastNavigation = url; }},
+            navigation: {open: async (url) => {
+              if (window.hostNavigationRejected) throw new Error('navigation not supported');
+              window.lastNavigation = url;
+            }},
             Field: {load: async () => ({name:'PPAP 资料'})},
           };
         """)
@@ -142,13 +150,30 @@ class WorkItem:
         req = route.request
         url = urlsplit(req.url)
         if url.hostname == "fixture.invalid":
+            if self.office_ready and url.path == "/document-server/api.js":
+                return route.fulfill(
+                    content_type="application/javascript",
+                    body="""
+                    window.DocsAPI = {DocEditor: class {
+                        constructor(id, config) {
+                            const frame = document.createElement('iframe');
+                            frame.title = '冻结表格预览';
+                            frame.srcdoc = config.fixture_cell;
+                            document.getElementById(id).append(frame);
+                            this.frame = frame;
+                            config.events.onDocumentReady();
+                        }
+                        destroyEditor() { this.frame.remove(); }
+                    }};
+                """,
+                )
             relative = url.path.removeprefix("/pkg/MII_DEMO/").lstrip("/")
             file = self.dist / (relative or "index.html")
             if file.is_file() and self.dist in file.resolve().parents:
                 return route.fulfill(body=file.read_bytes(), content_type=mimetypes.guess_type(str(file))[0] or "application/octet-stream")
         if url.hostname == "ppap.icoastline.com" and url.path.startswith("/ppap/"):
             path = url.path.removeprefix("/ppap")
-            cors = {"Access-Control-Allow-Origin": HOST, "Access-Control-Allow-Headers": "Authorization,Content-Type", "Access-Control-Allow-Methods": "GET,POST,OPTIONS"}
+            cors = {"Access-Control-Allow-Origin": HOST, "Access-Control-Allow-Headers": "Authorization,Content-Type", "Access-Control-Allow-Methods": "GET,POST,PUT,OPTIONS"}
             if req.method == "OPTIONS":
                 return route.fulfill(status=204, headers=cors)
 
@@ -161,11 +186,29 @@ class WorkItem:
                 if not self.connected:
                     return answer({"state": "connect_required", "connect_url": "https://ppap.example/connect"})
                 return answer({"state": "connected", "token": "fixture", "web_url": "https://ppap.example", "display_name": "只读同事"})
+            if req.method == "PUT" and path == "/rounds/round-old/reviews" and req.headers.get("authorization") == "Bearer fixture" and self.details["task"]["creator"]["mine"]:
+                data = req.post_data_json
+                self.review_requests.append(data)
+                checks = self.details["task"]["files"][0]["audit"]["checks"]
+                check = next(row for row in checks if row.get("review_item_key") == data["item_key"])
+                check["review"] = {k: v for k, v in data.items() if k != "item_key"} | {"version": data["version"] + 1}
+                return answer({})
             if req.method == "GET" and req.headers.get("authorization") == "Bearer fixture":
                 if path == ITEM + "/summary":
                     return answer(self.summary)
                 if path == ITEM + "/tasks/task-old":
                     return answer(self.details)
+                if path == ITEM + "/tasks/task-new" and self.active_details:
+                    return answer(self.active_details)
+                if self.live_files is not None:
+                    if path == ITEM + "/files":
+                        return answer({"files": self.live_files})
+                    if path == "/rules":
+                        return answer({"rules": []})
+                    if path == "/audit-customers":
+                        return answer({"customers": [], "type_names": {}})
+                    if path == "/audit-customers/default":
+                        return answer({"customer_preference": None})
                 if path == "/audit-rounds/round-old/fact-answers":
                     return answer({"round_id": "round-old", "revision": 1, "questions": []})
                 if path == "/integrations/meego/rounds/round-old/writeback":
@@ -173,7 +216,10 @@ class WorkItem:
                 if path == "/rounds/round-old/files/ref/versions/ref-v1/download" and self.pdf:
                     return route.fulfill(body=self.pdf, content_type="application/pdf", headers=cors)
                 if re.fullmatch(r"/files/(plan|ref)/versions/[^/]+/office", path):
-                    self.originals.append((path, parse_qs(url.query)))
+                    params = parse_qs(url.query)
+                    self.originals.append((path, params))
+                    if self.office_ready:
+                        return answer({"available": True, "script_url": HOST + "/document-server/api.js", "config": {"fixture_cell": params["sheet"][0] + "!" + params["cell"][0]}})
                     return answer({"available": False, "notice": "未配置文档预览，请核对冻结原件。"})
         self.unexpected.append((req.method, req.url))
         return route.abort()
@@ -228,6 +274,7 @@ def test_review_searches_whole_round_and_returns_to_same_clause(browser, dist, w
         if width == 375:
             switcher = page.get_by_role("navigation", name="检查项详情视图")
             expect(page.get_by_role("button", name="核对写回回执")).to_be_hidden()
+            assert case.originals == []
             switcher.get_by_role("button", name="原件").click()
         expect(original).to_contain_text("未配置文档预览")
         if width == 375:
@@ -327,6 +374,259 @@ def test_pdf_source_renders_the_cited_page_and_never_substitutes_for_missing_evi
         page.get_by_role("button", name="从第一页浏览原件").click()
         expect(page.get_by_role("img", name="冻结图纸.pdf · 第 1 页")).to_be_visible()
         expect(missing).to_be_visible()
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("width", [375, 1280])
+def test_compares_frozen_excel_and_pdf_without_inventing_an_original(browser, dist, width):
+    page = host_page(browser, width)
+    try:
+        case = WorkItem(page, dist, active=False)
+        case.office_ready = True
+        files = case.details["task"]["files"]
+        files[1]["file"]["original_filename"] = "冻结图纸.pdf"
+        checks = files[0]["audit"]["checks"]
+        evidence = checks[-1]["evidence"]
+        evidence[1].update(locator={"kind": "pdf_page", "page": 2}, label="第 2 页")
+        evidence.append({**evidence[0], "locator": {"kind": "xlsx_cell", "sheet": "数据", "cell": "A3"}, "label": "数据!A3"})
+        absent = {**evidence[1], "file_version_id": "other-round-or-unauthorized"}
+        checks[0]["evidence"] = [evidence[0], evidence[2], absent]
+        evidence.append(absent)
+        with pymupdf.open() as pdf:
+            for color in ((1, 0, 0), (0, 1, 0)):
+                sheet = pdf.new_page(width=200, height=160)
+                sheet.draw_rect(sheet.rect, color=color, fill=color)
+            case.pdf = pdf.tobytes()
+
+        if width == 1280:
+            page.add_init_script(
+                "window.initialContext = "
+                + json.dumps(
+                    {
+                        "item": {"project_key": "space", "work_item_type_key": "work", "work_item_id": "17"},
+                        "initial": {"view": "attention", "taskId": "task-old", "roundId": "round-old", "fileId": "plan-v1", "clauseId": "CP:14"},
+                    }
+                )
+            )
+            case.open("modal")
+        else:
+            case.open()
+            page.get_by_role("button", name="查看待处理").click()
+            page.get_by_role("textbox", name="搜索本轮检查项").fill("CP:14")
+            page.locator('[data-clause="CP:14"]').click()
+        compare = page.get_by_role("button", name="对照两份原件", exact=True)
+        compare.click()
+        expect(page.get_by_role("heading", name="对照两份原件")).to_be_focused()
+        left = page.get_by_role("region", name="原件 A", exact=True)
+        right = page.get_by_role("region", name="原件 B", exact=True)
+        cell = page.get_by_label("原件 A 的引用位置")
+        expect(left).to_be_visible()
+        expect(cell.locator("option")).to_have_text(["送审控制计划.xlsx · 数据!A1", "送审控制计划.xlsx · 数据!A3"])
+        cell.select_option(label="送审控制计划.xlsx · 数据!A3")
+        expect(left.frame_locator("iframe").locator("body")).to_have_text("数据!A3")
+        assert case.originals[-1] == ("/files/plan/versions/plan-v1/office", {"round_id": ["round-old"], "sheet": ["数据"], "cell": ["A3"]})
+        pdf_path = ("GET", "/rounds/round-old/files/ref/versions/ref-v1/download")
+        if width == 375:
+            expect(right).to_have_count(0)
+            assert pdf_path not in case.calls
+            page.get_by_role("button", name="查看原件 B").click()
+            expect(left).to_have_count(0)
+        expect(right).to_be_visible()
+        rendered = right.get_by_role("img", name="冻结图纸.pdf · 第 2 页")
+        expect(rendered).to_be_visible()
+        assert rendered.evaluate("canvas => Array.from(canvas.getContext('2d').getImageData(20,20,1,1).data).slice(0,3)") == [0, 255, 0]
+        assert pdf_path in case.calls
+        if width == 1280:
+            assert left.bounding_box()["x"] < right.bounding_box()["x"]
+            assert abs(left.bounding_box()["y"] - right.bounding_box()["y"]) < 28
+            page.set_viewport_size({"width": 375, "height": 720})
+            expect(right).to_have_count(0)
+            expect(left.frame_locator("iframe").locator("body")).to_have_text("数据!A3")
+            page.set_viewport_size({"width": 1280, "height": 720})
+            expect(right.get_by_role("img", name="冻结图纸.pdf · 第 2 页")).to_be_visible()
+        else:
+            page.get_by_role("button", name="查看原件 A").click()
+            expect(left.frame_locator("iframe").locator("body")).to_have_text("数据!A3")
+        page.get_by_role("button", name="退出对照").click()
+        expect(compare).to_be_focused()
+        expect(page.get_by_role("region", name="冻结原件对照", exact=True)).to_have_count(0)
+        page.get_by_role("button", name="返回问题列表").click()
+        search = page.get_by_role("textbox", name="搜索本轮检查项")
+        if width == 375:
+            expect(search).to_have_value("CP:14")
+        search.fill("CP:1")
+        page.locator('[data-clause="CP:1"]').click()
+        expect(compare).to_have_count(0)  # Same file at two locations and an out-of-scope citation are not a pair.
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_running_progress_keeps_frozen_files_when_a_live_attachment_is_replaced(browser, dist):
+    page = host_page(browser, 375)
+    try:
+        case = WorkItem(page, dist)
+        running = round_details(case.active)
+        rows = running["task"]["files"]
+        rows[0]["file"]["original_filename"] = "同名控制计划.xlsx"
+        rows[0]["audit"].update(round_id="round-new", execution="running", conclusion=None, confirmed_conclusion=None, progress={"completed": 6, "total": 8})
+        rows[1]["file"]["original_filename"] = "已移除但仍是本轮比对件.xlsx"
+        running["sources"] = {"plan-v1": "plan-old-attachment", "ref-v1": "removed-from-live"}
+        running["task"]["confirmation_scope"] = {
+            "target_file_version_ids": ["plan-v1"],
+            "reference_file_version_ids": ["ref-v1"],
+            "excluded_files": [],
+        }
+        case.active_details = running
+        case.live_files = [
+            {"uid": uid, "name": name, "size": "200 KB", "content_type": "test", "field_key": "material"} for uid, name in [("same-name-replacement", "同名控制计划.xlsx"), ("new", "新增未送审.xlsx")]
+        ]
+        case.open()
+        page.get_by_role("button", name="查看本轮进度").click()
+        progress = page.get_by_role("region", name="本轮冻结资料")
+        expect(progress.get_by_text("同名控制计划.xlsx", exact=True)).to_be_visible()
+        expect(progress.get_by_text("6 / 8 项", exact=True)).to_be_visible()
+        expect(progress.get_by_text("已移除但仍是本轮比对件.xlsx", exact=True)).to_be_visible()
+        expect(progress.get_by_text("新增未送审.xlsx", exact=True)).to_have_count(0)
+        page.get_by_role("button", name="当前附件").click()
+        live = page.get_by_role("region", name=re.compile("^当前附件"))
+        expect(live.get_by_text("同名控制计划.xlsx", exact=True)).to_be_visible()
+        expect(live.get_by_text("新增未送审.xlsx", exact=True)).to_be_visible()
+        expect(live.get_by_text("6 / 8 项", exact=True)).to_have_count(0)
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_empty_attention_opens_all_results(browser, dist):
+    page = host_page(browser, 375)
+    try:
+        case = WorkItem(page, dist, active=False)
+        case.last.update(conclusion="PASS", attention_count=0)
+        for check in case.details["task"]["files"][0]["audit"]["checks"]:
+            check.update(attention=False, outcome="PASS")
+        case.open()
+        page.get_by_role("button", name="查看审核结果").click()
+        expect(page.locator('[data-clause="CP:1"]')).to_be_visible()
+        page.get_by_role("radiogroup", name="显示范围").get_by_text("待处理", exact=True).click()
+        expect(page.get_by_text("本轮没有待处理的检查项。", exact=True)).to_be_visible()
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_rejected_host_navigation_leaves_the_exact_web_link_usable(browser, dist):
+    page = host_page(browser, 375)
+    try:
+        case = WorkItem(page, dist, active=False)
+        page.add_init_script("window.hostNavigationRejected = true")
+        case.open()
+        page.get_by_role("button", name="查看待处理").click()
+        page.locator('[data-clause="CP:1"]').click()
+        link = page.get_by_role("link", name="在 PPAP 网页查看")
+        href = link.get_attribute("href")
+        assert href
+        entry = urlsplit(href)
+        assert entry.path == "/enter-current"
+        target = urlsplit(parse_qs(entry.query)["return_to"][0])
+        assert target.path == "/tasks/task-old"
+        assert parse_qs(target.query) == {"expectedRound": ["round-old"], "file": ["plan-v1"], "clause": ["CP:1"], "focus": ["review"]}
+        link.click()
+        expect(page.get_by_role("status").get_by_text("宿主导航不可用", exact=False)).to_be_visible()
+        # The second click is an ordinary anchor, not a retry that calls the failed SDK again.
+        page.context.route(href, lambda route: route.fulfill(body="web fixture", content_type="text/plain"))
+        with page.expect_popup() as popup:
+            link.click()
+        expect(popup.value.locator("body")).to_have_text("web fixture")
+        assert popup.value.url == href
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("width", [375, 1280])
+def test_native_review_requires_explicit_frozen_citations_and_keeps_draft(browser, dist, width):
+    page = host_page(browser, width)
+    try:
+        case = WorkItem(page, dist, active=False)
+        case.last["creator"]["mine"] = True
+        task = case.details["task"]
+        checks = task["files"][0]["audit"]["checks"]
+        checks[-1]["review_item_key"] = "clause-14"
+        checks[-2]["review_item_key"] = "clause-13"
+        # A supplied evidence item outside the frozen scope must not be offered as an original.
+        task["files"].append({"file": {"id": "outside", "file_id": "outside", "original_filename": "其他文件.xlsx"}, "selection": "removed"})
+        checks[-1]["evidence"].append({"file_version_id": "outside", "locator": {"kind": "xlsx_cell", "sheet": "数据", "cell": "Z9"}, "label": "数据!Z9", "excerpt": "错批次"})
+        case.open()
+        page.get_by_role("button", name="查看待处理").click()
+        search = page.get_by_role("textbox", name="搜索本轮检查项")
+        search.fill("CP:14")
+        page.locator('[data-clause="CP:14"]').click()
+        review_tab = page.get_by_role("navigation", name="检查项详情视图").get_by_role("button", name="复核", exact=True)
+        if width == 375:
+            review_tab.click()
+        form = page.get_by_role("region", name="人工复核", exact=True)
+        form.get_by_text("人工确认满足要求", exact=True).click()
+        form.get_by_role("textbox", name="理由", exact=True).fill("需要以本轮冻结比对件复核。")
+        save = form.get_by_role("button", name="保存复核")
+        expect(save).to_be_disabled()  # Even two valid machine suggestions are not human citations.
+        form.get_by_text("从机器证据选择要引用的原件", exact=True).click()
+        expect(form.get_by_role("button", name="引用原件 数据!Z9")).to_have_count(0)
+        form.get_by_role("button", name="引用原件 数据!A1").click()
+        expect(save).to_be_enabled()
+        page.get_by_role("button", name="返回问题列表").click()
+        search.fill("CP:13")
+        page.locator('[data-clause="CP:13"]').click()
+        if width == 375:
+            review_tab.click()
+        expect(form.get_by_role("textbox", name="理由", exact=True)).to_have_value("")
+        page.get_by_role("button", name="返回问题列表").click()
+        search.fill("CP:14")
+        page.locator('[data-clause="CP:14"]').click()
+        expect(form.get_by_role("textbox", name="理由", exact=True)).to_have_value("需要以本轮冻结比对件复核。")
+        expect(form.get_by_text("已选原件引用（1/20）", exact=True)).to_be_visible()
+        form.get_by_text("自行填写原件引用", exact=True).click()
+        form.get_by_role("combobox", name="本轮原件").click()
+        page.get_by_role("option", name="冻结比对件.xlsx（比对）").click()
+        form.get_by_role("textbox", name="原件位置").fill("工作表数据 B6")
+        form.get_by_role("textbox", name="原文摘录").fill("18.5 mm")
+        expect(save).to_be_disabled()  # An unfinished manual citation must not disappear on save.
+        form.get_by_role("button", name="添加这条原件引用").click()
+        save.click()
+        expect(form.get_by_text("工作表数据 B6", exact=False)).to_be_visible()
+        assert case.review_requests[0]["citations"] == [
+            {"file_version_id": "plan-v1", "location": "数据!A1", "excerpt": "12 mm"},
+            {"file_version_id": "ref-v1", "location": "工作表数据 B6", "excerpt": "18.5 mm"},
+        ]
+        form.get_by_role("button", name="修改复核").click()
+        form.get_by_role("textbox", name="理由", exact=True).fill("同一证据，补充判断理由。")
+        save.click()
+        expect(form.get_by_text("同一证据，补充判断理由。", exact=True)).to_be_visible()
+        assert case.review_requests[1]["version"] == 1
+        assert case.review_requests[1]["citations"] == case.review_requests[0]["citations"]
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_unknown_writeback_offers_only_readback_until_the_comment_state_is_known(browser, dist):
+    page = host_page(browser, 375)
+    try:
+        case = WorkItem(page, dist, active=False)
+        case.last["creator"]["mine"] = True
+        case.open()
+        page.get_by_role("button", name="查看待处理").click()
+        write = page.get_by_role("button", name="写回工作项", exact=True)
+        expect(write).to_have_count(0)
+        page.get_by_role("button", name="核对写回回执", exact=True).click()
+        expect(page.get_by_text("评论：暂无法核对评论", exact=True)).to_be_visible()
+        expect(write).to_have_count(0)
+        case.summary["comment_written"] = False
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        expect(write).to_be_visible()
+        assert all(method != "POST" or not path.endswith("/writeback") for method, path in case.calls)
         case.checked()
     finally:
         page.close()

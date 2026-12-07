@@ -1026,7 +1026,7 @@ def create_app(
     register_rule_routes(app, store, principal_of)
     register_support_routes(app, principal_of, settings)
     register_template_routes(app, store, session_of, http, settings)
-    register_meego_routes(app, store, meego_store, session_of, http, settings)
+    register_meego_routes(app, store, meego_store, session_of, http, settings, quota_for)
     register_sharing_routes(app, store, session_of, http, settings)
     register_feishu_jsapi_routes(app, store, session_of, http, settings)
     register_intent_routes(app, session_of)
