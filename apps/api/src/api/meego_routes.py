@@ -24,7 +24,8 @@ from product.feishu import FeishuError, authorize_url, user_info
 from product.files import ObjectMissing
 from product.identity import SESSION_COOKIE, new_token
 from product.logs import emit
-from product.meego import MAX_DOWNLOAD_BYTES, MeegoClient, MeegoError, WorkItemRef, work_item, work_item_url
+from product.meego import MAX_DOWNLOAD_BYTES, MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item, work_item_url
+from product.meego_configuration import MeegoConfiguration
 from product.meego_writeback import CONCLUSION_LABEL, conclusion_option, legacy_report_names, marker, report_names, summary, task_link
 from product.store.meego import MeegoConnectError, MeegoStore
 from product.store.store import _as_uuid
@@ -93,6 +94,35 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     def item_of(body_or_path: dict) -> WorkItemRef:
         return work_item(str(body_or_path.get("project_key") or ""), str(body_or_path.get("work_item_type_key") or ""), str(body_or_path.get("work_item_id") or ""))
+
+    @app.post("/integrations/meego/configuration", include_in_schema=False)
+    def configure_fields(body: dict) -> JSONResponse:
+        """An installation step authenticated by Feishu itself. Never bind a personal PPAP account or accept a task."""
+        if (off := disabled()) is not None:
+            return off
+        plugin = body.get("plugin_id", settings.meego_plugin_id)
+        code, project, kind, apply = body.get("code"), body.get("project_key"), body.get("work_item_type_key"), body.get("apply", False)
+        if not isinstance(code, str) or not code.strip() or len(code) > 200 or not isinstance(project, str) or not _safe_segment(project):
+            return JSONResponse({"error": "invalid_configuration_request"}, status_code=400)
+        if type(apply) is not bool or (kind is not None and (not isinstance(kind, str) or not _safe_segment(kind))) or (apply and not kind):
+            return JSONResponse({"error": "invalid_work_item_type"}, status_code=400)
+        if not isinstance(plugin, str) or not settings.meego_plugin_secret_for(plugin):
+            return JSONResponse({"error": "meego_plugin_unknown"}, status_code=403)
+        client = client_of(plugin)
+        try:
+            user = client.exchange_code(code)
+        except MeegoError as exc:
+            return JSONResponse({"error": "meego_auth_failed"}, status_code=502 if exc.code == "meego_unavailable" else 401)
+        try:
+            enterprise = settings.meego_tenant_overrides.get(user.tenant_key) or client.feishu_tenant(user.tenant_key)
+            if not settings.tenant_allowed(enterprise):
+                return JSONResponse({"error": "tenant_not_allowed"}, status_code=403)
+            result = MeegoConfiguration(client, user.user_key, project).prepare(kind, apply=apply)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        except MeegoError as exc:
+            return meego_failure(exc)
 
     @app.post("/integrations/meego/session", include_in_schema=False)
     def meego_session(body: dict) -> JSONResponse:

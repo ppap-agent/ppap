@@ -8,7 +8,7 @@ import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from threading import Barrier
+from threading import Barrier, Lock
 
 import httpx
 import pytest
@@ -1565,3 +1565,154 @@ def test_meego_web_cold_user_needs_an_exact_identity_enterprise_and_work_item_gr
         queries_before = len(fake.union_lookups)
         assert client.get(entry).json() == {"error": "meego_connection_required"}
         assert len(fake.union_lookups) == queries_before
+
+
+class FieldDefinitionHost(FakeMeego):
+    """Feishu's field-definition boundary. It assigns option IDs and enforces per-type alias uniqueness."""
+
+    def __init__(self):
+        super().__init__("feishu-config-uat")
+        self.definitions: list[dict] = []
+        self.writes: list[dict] = []
+        self.lose_ack = False
+        self.reject_alias = ""
+        self.metadata_only_files = False
+        self.scope_reads = []
+        self.create_barrier: Barrier | None = None
+        self.field_lock = Lock()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content or b"{}") if request.method == "POST" else {}
+        if path == "/open_api/projects/detail":
+            project = body["project_keys"][0]
+            assert body["user_key"] == self.user_key == request.headers["X-User-Key"]
+            assert request.headers["X-Plugin-Token"] == self.plugin_token
+            return httpx.Response(200, json={"data": {project: {"project_key": project, "name": "测试空间", "administrators": [self.user_key] if project == "A" else []}}})
+        if path == "/open_api/A/work_item/all-types":
+            assert request.method == "GET" and request.headers["X-User-Key"] == self.user_key
+            types = [{"type_key": k, "name": k, "is_disable": enabled} for k, enabled in (("story", 2), ("issue", 2), ("retired", 1))]
+            return httpx.Response(200, json={"data": types})
+        if path == "/open_api/A/field/all":
+            assert request.headers["X-User-Key"] == self.user_key and body == {"work_item_type_key": "story"}
+            self.scope_reads.append(body)
+            return httpx.Response(200, json={"data": self.definitions})
+        if path == "/open_api/A/field/story/create":
+            assert request.headers["X-Plugin-Token"] == self.plugin_token and request.headers["X-User-Key"] == self.user_key
+            self.writes.append(body)
+            alias = body["field_alias"]
+            if alias == self.reject_alias:
+                return httpx.Response(200, json={"err_code": 20006})
+            if self.create_barrier and alias == "ppap_files":
+                self.create_barrier.wait(timeout=15)
+            with self.field_lock:
+                if any(f["field_alias"] == alias for f in self.definitions):
+                    return httpx.Response(200, json={"err_code": 1000051468})
+                key = "field_" + str(len(self.definitions) + 1)
+                definition = {"field_key": key, "field_name": body["field_name"], "field_type_key": body["field_type_key"], "field_alias": alias}
+                if definition["field_type_key"] == "select":
+                    assert body["value_type"] == 0
+                    assert body["field_value"] == [{"label": "符合"}, {"label": "不符合"}, {"label": "尚有未确定项"}]
+                    definition["options"] = [{"label": o["label"], "value": str(i + 701), "is_disabled": 2} for i, o in enumerate(body["field_value"])]
+                self.definitions.append(definition)
+            if self.lose_ack:
+                raise httpx.ReadTimeout("lost create response", request=request)
+            return httpx.Response(200, json={"data": key})
+        if path == "/open_api/A/work_item/story/query" and self.metadata_only_files:
+            fields = [
+                {"field_key": f["field_key"], "field_type_key": "multi_file", "field_name": "企业自定义名", "field_value": [{"name": f["field_alias"] + ".pdf", "uid": f["field_key"]}]}
+                for f in self.definitions
+                if f["field_type_key"] == "multi_file"
+            ]
+            return httpx.Response(200, json={"data": [{"id": 42, "fields": fields}]})
+        return super().__call__(request)
+
+
+def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type_without_ppap_binding(auth_store_factory):
+    host = FieldDefinitionHost()
+    store = auth_store_factory(settings_for(), reset=False, role="api")
+    path = "/integrations/meego/configuration"
+    auth = {"code": "good-code", "project_key": "A"}
+    apply = {**auth, "work_item_type_key": "story", "apply": True}
+    with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        assert client.post(path, json={**apply, "code": "bad"}).status_code == 401
+        assert client.post(path, json={**apply, "project_key": "B", "user_key": "fake-admin"}).status_code == 403
+        assert client.post(path, json={**apply, "plugin_id": "MII_UNKNOWN"}).status_code == 403
+        assert client.post(path, json={**auth, "apply": True}).status_code == 400
+        for kind in ("retired", "not-in-A", "../issue"):
+            assert client.post(path, json={**apply, "work_item_type_key": kind}).status_code == 400
+        index = client.post(path, json=auth).json()
+        assert index["work_item_type_key"] is None and [t["key"] for t in index["types"]] == ["story", "issue"]
+        assert host.scope_reads == []
+        preview = client.post(path, json={**auth, "work_item_type_key": "story"}).json()
+        assert [f["state"] for f in preview["fields"]] == ["missing"] * 3 and not host.writes
+        # The feature neither needs an existing personal connection nor creates one to configure a space.
+        assert not index.get("connect_url") and client.get("/integrations/meego/me").status_code == 401
+
+
+def test_configure_field_reconciles_lost_reply_and_partial_failure_then_real_consumers_use_the_readback(auth_store_factory):
+    from product.meego import work_item
+    from product.meego_writeback import conclusion_option
+
+    host = FieldDefinitionHost()
+    store = auth_store_factory(settings_for(), reset=False, role="api")
+    path = "/integrations/meego/configuration"
+    command = {"code": "good-code", "project_key": "A", "work_item_type_key": "story", "apply": True}
+    with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        host.lose_ack = True
+        host.reject_alias = "ppap_conclusion"
+        first = client.post(path, json=command).json()
+        assert [f["state"] for f in first["fields"]] == ["ready", "failed", "ready"]
+        assert first["layout_verified"] is False
+        host.lose_ack, host.reject_alias = False, ""
+        second = client.post(path, json=command).json()
+        assert [f["state"] for f in second["fields"]] == ["ready", "created", "ready"]
+        assert {f["field_alias"] for f in host.definitions} == {"ppap_files", "ppap_conclusion", "ppap_reports"}
+        assert [f["field_alias"] for f in host.writes] == ["ppap_files", "ppap_conclusion", "ppap_reports", "ppap_conclusion"]
+        assert all(f["state"] == "ready" for f in client.post(path, json=command).json()["fields"])
+        assert len(host.writes) == 4
+
+        # Feed those actual definitions and generated IDs to the ordinary intake/writeback client.
+        adapter = MeegoClient(http, store.settings)
+        item = work_item("A", "story", "42")
+        sources = adapter.material_field(host.user_key, item)
+        report = adapter.report_field(host.user_key, item)
+        field, options = adapter.conclusion_field(host.user_key, item)
+        assert (sources, field, report) == ("field_1", "field_3", "field_2")
+        assert conclusion_option(options, "UNKNOWN") == ("尚有未确定项", "703")
+        host.definitions.append({"field_key": "other_field", "field_alias": "invoice_files", "field_name": "其他业务附件", "field_type_key": "multi_file"})
+        host.metadata_only_files = True
+        package = adapter.work_item_files(host.user_key, item)
+        assert package["attachment_field_keys"] == [sources] and [f["name"] for f in package["files"]] == ["ppap_files.pdf"]
+
+
+def test_field_setup_preserves_incompatible_customer_fields_and_does_not_claim_their_attachments(auth_store_factory):
+    from product.meego import work_item
+
+    host = FieldDefinitionHost()
+    host.definitions = [
+        {"field_key": "customer", "field_name": "PPAP 资料", "field_alias": "ppap_reports", "field_type_key": "multi_file"},
+        {"field_key": "invoice", "field_name": "财务附件", "field_alias": "invoice_files", "field_type_key": "multi_file"},
+    ]
+    store = auth_store_factory(settings_for(), reset=False, role="api")
+    command = {"code": "good-code", "project_key": "A", "work_item_type_key": "story", "apply": True}
+    with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        plan = client.post("/integrations/meego/configuration", json=command).json()
+        assert [f["state"] for f in plan["fields"]] == ["conflict", "created", "conflict"]
+        assert [w["field_alias"] for w in host.writes] == ["ppap_conclusion"]
+        adapter = MeegoClient(http, store.settings)
+        item = work_item("A", "story", "42")
+        assert adapter.material_field(host.user_key, item) is adapter.report_field(host.user_key, item) is None
+        host.metadata_only_files = True
+        assert adapter.work_item_files(host.user_key, item)["files"] == []
+
+
+def test_simultaneous_admins_create_one_copy_of_each_field(auth_store_factory):
+    host = FieldDefinitionHost()
+    host.create_barrier = Barrier(2)
+    store = auth_store_factory(settings_for(), reset=False, role="api")
+    command = {"code": "good-code", "project_key": "A", "work_item_type_key": "story", "apply": True}
+    with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        answers = list(pool.map(lambda _: client.post("/integrations/meego/configuration", json=command), range(2)))
+        assert all(a.status_code == 200 and all(r["state"] in ("ready", "created") for r in a.json()["fields"]) for a in answers)
+        assert len(host.definitions) == 3 and len({r["field_alias"] for r in host.definitions}) == 3
