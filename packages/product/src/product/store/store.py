@@ -4169,12 +4169,22 @@ class AuthStore:
                 raise ValueError("idempotency_conflict")
             return cast(dict, self._round_public(conn, str(existing[0])))
         target = self.draft_writeback(conn, task_id)
+        if target is None and predecessor_id:
+            # A reaudit draft does not repeat the work-item binding. The new round
+            # still writes back to the previous round's object, so that object is
+            # the one whose attachments must still match.
+            target = self._target_row(conn, "round_writeback_targets", "round_id", predecessor_id)
         if target and target["provider"] == "meego":
             # The reviewed inputs and this check use the same locked task revision.
             # Replays return above: a later vendor change cannot invalidate the receipt.
             if check_meego_materials is None:
                 raise ValueError("meego_material_unavailable")
             source_refs = self.file_sources([item["file_version_id"] for item in prepared], "meego", snapshot=conn)
+            # Every frozen file must itself be a Meego attachment. file_sources
+            # omits a file with no Meego row, and that smaller set would still
+            # pass the live subset check below.
+            if any(item["file_version_id"] not in source_refs for item in prepared):
+                raise ValueError("meego_material_changed")
             check_meego_materials(target["object_ref"], set(source_refs.values()))
         round_id = str(uuid.uuid4())
         from product.store.suites import SuiteStore, freeze_round_execution
@@ -4236,9 +4246,6 @@ class AuthStore:
             )
         SuiteStore(self.settings, self.objects, self.role).save_snapshot(conn, snapshot=snapshot)
         conn.execute("UPDATE product.audit_rounds SET case_context = (SELECT case_context - %s FROM product.audit_drafts WHERE id = %s) WHERE id = %s", (PREPARATION_KEY, task_id, round_id))
-        target = self.draft_writeback(conn, task_id)
-        if target is None and predecessor_id:
-            target = self._target_row(conn, "round_writeback_targets", "round_id", predecessor_id)
         self.copy_writeback_to_round(conn, round_id, target)
         conn.execute(
             """

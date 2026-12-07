@@ -1244,6 +1244,113 @@ def test_acceptance_checks_the_current_meego_original_but_not_an_accepted_replay
             assert conn.execute("SELECT id, file_version_id, consumed_points FROM product.usage_events WHERE tenant_id=%s ORDER BY id", (owner.tenant_id,)).fetchall() == usage
 
 
+def test_acceptance_rejects_frozen_files_that_are_not_current_meego_attachments(auth_store_factory, monkeypatch):
+    """A work-item round must recheck every file it will freeze, including a reaudit that inherits the previous target."""
+    store = auth_store_factory(settings_for(usage_charge_enabled=False), role="api")
+    principal, _browser = feishu_login(store, "meego-accept-" + uuid.uuid4().hex)
+    work_item = {"provider": "meego", "object_kind": "work_item", "object_ref": "proj_1/story/42"}
+    attached = store.receive_meego_upload(principal, str(uuid.uuid4()), work_item["object_ref"], FILE_UID, "PFMEA.xlsx", lambda: (b"file", "application/octet-stream"))
+    unsourced = str(uuid.uuid4())
+    rule_id = str(uuid.uuid4())
+    plans: dict[str, list[str]] = {}
+
+    def recognition(_conn, _principal, task_id):
+        return {
+            "state": "pending_confirm",
+            "files": [
+                {
+                    "file": {"id": file_id},
+                    "selection": "selected",
+                    "match": {"state": "matched", "metadata": {}, "rule": {"id": rule_id, "body": {}}},
+                    "validation": {"state": "valid"},
+                }
+                for file_id in plans[task_id]
+            ],
+        }
+
+    monkeypatch.setattr(store, "_recognition_public", recognition)
+    monkeypatch.setattr(store, "_repository_audit_rules", lambda *_args, **_kwargs: [{"id": rule_id}])
+
+    def bound(_conn, _principal, items):
+        return [
+            {
+                "file_version_id": item["file_version_id"],
+                "role": item["role"],
+                "rule_version_id": item["rule_version_id"],
+                "rule_title": "件号",
+                "rule_body": {},
+                "rule_execution": None,
+            }
+            for item in items
+        ]
+
+    monkeypatch.setattr(store, "_bound_audit_items", bound)
+
+    def draft(sequence, files, *, predecessor_id=None, writeback=None):
+        task_id = str(uuid.uuid4())
+        plans[task_id] = files
+        with store._conn() as conn, conn.transaction():
+            conn.execute("INSERT INTO product.resources (id, tenant_id, kind) VALUES (%s,%s,'audit_draft')", (task_id, principal.tenant_id))
+            conn.execute(
+                """INSERT INTO product.audit_drafts
+                   (id,tenant_id,created_by,status,task_fingerprint,task_day,task_sequence,customer_preference,predecessor_id)
+                   VALUES (%s,%s,%s,'open','fingerprint',current_date,%s,'UAES',%s)""",
+                (task_id, principal.tenant_id, principal.user_id, sequence, predecessor_id),
+            )
+            if writeback:
+                store.save_draft_writeback(conn, task_id, writeback)
+        return task_id
+
+    def finished_round():
+        previous = draft(1, [attached.id], writeback=work_item)
+        round_id = str(uuid.uuid4())
+        with store._conn() as conn, conn.transaction():
+            conn.execute("UPDATE product.audit_drafts SET status='accepted' WHERE id=%s", (previous,))
+            conn.execute("INSERT INTO product.resources (id, tenant_id, kind) VALUES (%s,%s,'audit_round')", (round_id, principal.tenant_id))
+            conn.execute(
+                """INSERT INTO product.audit_rounds
+                   (id,tenant_id,created_by,source_draft_id,idempotency_key,request_fingerprint,execution,result_attempt)
+                   VALUES (%s,%s,%s,%s,%s,'fingerprint','completed',1)""",
+                (round_id, principal.tenant_id, principal.user_id, previous, round_id),
+            )
+            conn.execute(
+                """INSERT INTO product.round_writeback_targets (round_id, provider, object_kind, object_ref)
+                   VALUES (%s,'meego','work_item',%s)""",
+                (round_id, work_item["object_ref"]),
+            )
+        return round_id
+
+    seen: list[set[str]] = []
+
+    def allow(_object_ref, refs):
+        seen.append(set(refs))
+
+    bound_task = draft(2, [attached.id, unsourced], writeback=work_item)
+    with pytest.raises(ValueError, match="^meego_material_changed$"):
+        store.confirm_audit_task(principal, bound_task, str(uuid.uuid4()), 0, check_meego_materials=allow)
+    assert seen == []
+
+    inherited = finished_round()
+    missing_task = draft(3, [unsourced], predecessor_id=inherited)
+    with pytest.raises(ValueError, match="^meego_material_changed$"):
+        store.confirm_audit_task(principal, missing_task, str(uuid.uuid4()), 0, check_meego_materials=allow)
+    assert seen == []
+
+    def live(object_ref, refs):
+        seen.append(set(refs))
+        if not refs <= {object_ref + "/replacement"}:
+            raise ValueError("meego_material_changed")
+
+    stale_task = draft(4, [attached.id], predecessor_id=inherited)
+    with pytest.raises(ValueError, match="^meego_material_changed$"):
+        store.confirm_audit_task(principal, stale_task, str(uuid.uuid4()), 0, check_meego_materials=live)
+    assert seen == [{f"{work_item['object_ref']}/{FILE_UID}"}]
+    with store._conn() as conn:
+        refused = (bound_task, missing_task, stale_task)
+        assert conn.execute("SELECT source_draft_id FROM product.audit_rounds WHERE source_draft_id = ANY(%s::uuid[])", (list(refused),)).fetchall() == []
+        assert conn.execute("SELECT count(*) FROM product.usage_events WHERE tenant_id=%s", (principal.tenant_id,)).fetchone() == (0,)
+
+
 def test_meego_web_uses_the_same_writeback_receipt_and_deduplication_without_host_ui(auth_store_factory, monkeypatch):
     tenant = "meego-web-writeback-" + uuid.uuid4().hex
     fake = FakeMeego(tenant)
