@@ -13,8 +13,8 @@ def core_response(
 ) -> ExecuteResponse:
     """``deep`` is given exactly for a deep-mode round: the review state of each target for which deep review applies.
 
-    ``reviews`` holds the deep reviewer's record per (file, clause): confirmed, corrected
-    (the finding already carries the corrected verdict) or rejected (the program verdict stays).
+    ``reviews`` holds the deep reviewer's record per (file, clause): confirmed, corrected (changed verdict),
+    amended (changed point evidence only), or rejected (program result retained).
     """
     targets = {target.file_version_id: target for target in snapshot.targets}
     executed = [(item, [finding for finding in result["findings"] if finding["file_version_id"] == item.file_version_id]) for item in spec.files if item.role == "target"]

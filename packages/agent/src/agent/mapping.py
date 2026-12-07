@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import Literal, cast
 
 from audit.audits import REFERENCE, TARGET, RoundWork
+from audit.contracts import DiagnosticPoint
 from audit.models import public_locator
 
 from agent.client import DeepError
@@ -232,6 +233,20 @@ def checker_response(
                         fields.append({"kind": point.kind, "field": point.field, "locator": anchor["locator"]})
                 if len(fields) == len(matched_result.field_findings):
                     semantic["field_findings"] = fields
+            if matched_result and matched_result.diagnostic_points and status in {"NG", "UNABLE"}:
+                points = _checked_diagnostic_points(
+                    matched_result.diagnostic_points,
+                    status=status,
+                    target_version=target.file_version_id,
+                    rule_text=str(semantic["rule_text"]),
+                    cited=sources,
+                    file_facts=file_facts,
+                    frozen_sha256=frozen_sha256,
+                )
+                if points:
+                    semantic["diagnostic_schema_version"] = "1"
+                    semantic["diagnostic_points"] = points
+                    semantic["diagnostic_complete"] = matched_result.diagnostic_complete
             # Level and its override are report facts; the verdict is unchanged.
             if matched_result and matched_result.status == "NG" and status == "NG":
                 if matched_result.severity:
@@ -578,6 +593,44 @@ def _public_source(source, *, fallback_version: str, file_facts: Mapping[str, tu
         "locator": parsed,
         "excerpt": excerpt[:500],
     }
+
+
+def _checked_diagnostic_points(
+    points: tuple[DiagnosticPoint, ...],
+    *,
+    status: Literal["NG", "UNABLE"],
+    target_version: str,
+    cited: list[dict],
+    rule_text: str = "",
+    file_facts: Mapping[str, tuple[str, str]],
+    frozen_sha256: Mapping[str, str],
+) -> list[dict]:
+    """Only publish a complete presentation of the points the checker returned.
+
+    A malformed or unbound point does not invalidate the existing verdict, nor
+    authorize a partial typed projection that might hide another defect.
+    """
+    seen: set[str] = set()
+    published = []
+    for point in points:
+        if point.point_id in seen or status == "UNABLE" and point.kind not in {"blocked_by", "unread", "rule_underspecified"}:
+            return []
+        if point.kind == "rule_underspecified" and point.rule_quote not in rule_text:
+            return []
+        checked = []
+        for witness in point.sources:
+            anchor = _public_source(witness, fallback_version=target_version, file_facts=file_facts, frozen_sha256=frozen_sha256)
+            if anchor is None or anchor not in cited:
+                return []
+            if point.kind == "missing_required_field" and anchor["file_version_id"] != target_version:
+                return []
+            if anchor not in checked:
+                checked.append(anchor)
+        if not checked or point.kind == "mismatch" and len(checked) < 2:
+            return []
+        seen.add(point.point_id)
+        published.append({**point.model_dump(mode="json", exclude={"sources"}, exclude_none=True), "sources": checked})
+    return published
 
 
 def product_result(response: ExecuteResponse, work: RoundWork) -> dict:

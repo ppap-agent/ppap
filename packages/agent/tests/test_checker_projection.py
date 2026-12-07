@@ -223,3 +223,27 @@ def test_typed_field_finding_requires_a_cited_target_location():
             assert semantic["field_findings"] == [{"kind": "missing_required_field", "field": "期限", "locator": location}]
         else:
             assert "field_findings" not in semantic
+
+
+def test_point_projection_refuses_unbound_evidence_duplicate_ids_and_unproven_field_actions():
+    from agent.mapping import _checked_diagnostic_points
+    from audit.contracts import BlockedByPoint, MissingFieldPoint, RuleUnderspecifiedPoint
+    from audit.tools.read import evidence_source
+
+    location = {"kind": "xlsx_cell", "sheet": "计划", "cell": "A9"}
+    bound = evidence_source("file-1", location, "原值")
+    outside = evidence_source("other", location, "原值")
+    facts = {"file-1": ("file.xlsx", "target"), "other": ("other.xlsx", "reference")}
+    public = {"file_version_id": "file-1", "filename": "file.xlsx", "role": "target", "kind": "structure", "locator": location, "excerpt": "原值"}
+
+    field = MissingFieldPoint(point_id="part", field="零件号", sources=(bound,))
+    blocked = BlockedByPoint(point_id="select", dependency_clause_id="MSA:1", dependency_point_id="part", sources=(bound,))
+    kwargs = {"target_version": "file-1", "cited": [public], "file_facts": facts, "frozen_sha256": {}}
+    assert _checked_diagnostic_points((field,), status="NG", **kwargs)[0]["sources"] == [public]
+    assert _checked_diagnostic_points((blocked,), status="UNABLE", **kwargs)[0]["dependency_clause_id"] == "MSA:1"
+    assert not _checked_diagnostic_points((field,), status="UNABLE", **kwargs)
+    assert not _checked_diagnostic_points((field, field), status="NG", **kwargs)
+    unclear = RuleUnderspecifiedPoint(point_id="scope", rule_quote="范围内", question="是否包括复测？", sources=(bound,))
+    assert not _checked_diagnostic_points((unclear,), status="UNABLE", rule_text="核对全部", **kwargs)
+    assert _checked_diagnostic_points((unclear,), status="UNABLE", rule_text="核对范围内全部", **kwargs)
+    assert not _checked_diagnostic_points((field.model_copy(update={"sources": (outside,)}),), status="NG", **kwargs)

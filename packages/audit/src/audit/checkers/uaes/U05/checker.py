@@ -46,6 +46,7 @@ from audit.checker_lib.uaes.msa import (
 )
 from audit.checker_lib.uaes.resources import control_plan
 from audit.clauses import Verdict, clause, na, ng, ok, unable
+from audit.contracts import BlockedByPoint, MissingFieldPoint
 from audit.engine.rule_engine import GuardStop
 from audit.tools.batch import original_name
 from audit.tools.compare import all_of, any_of, missing
@@ -141,10 +142,12 @@ def clause_1(read: MsaFacts) -> Verdict:
             return unable(f"{'、'.join(places)}量具表的列头有看不清的格（扫描页机器两次转写不一致），尚不能确认它是不是测量系统分析计划表，需对照原件。", None)
         return na("不适用：本文件不含测量系统分析计划表（没有同时含量具名称类与测量项目/测量参数/测量特性类列头的清单表），本条判定对象不在本文件。", None)
     problems, notes, opens, read_as = [], [], [], []
+    identity_only_problems = 0
     for table in tables:
         # A header part number counts as the 零件号/适用范围 of every row of a table without that column.
         missing_labels = [_CORE_LABEL[name] for name in missing(_CORE_LABEL, table["roles"])]
         if missing_labels:
+            identity_only_problems += missing_labels == [_CORE_LABEL["零件号"]]
             problems.append(f"计划表{table['where']}没有{'、'.join(missing_labels)}列（该核心字段在每一行均为空）")
         if "序号" not in table["roles"]:
             problems.append(f"计划表{table['where']}没有序号/NO列")
@@ -166,6 +169,7 @@ def clause_1(read: MsaFacts) -> Verdict:
             value = _c(row.values[name])
             label = _CORE_LABEL[name]
             if not value:
+                identity_only_problems += name == "零件号"
                 problems.append(f"{where}{label}为空")
             elif name == "计划分析类型":
                 if value in _PLACEHOLDERS or value in _DECLARED_NA:
@@ -230,7 +234,14 @@ def clause_1(read: MsaFacts) -> Verdict:
     if opens:
         hint += f"；待复核：{'；'.join(opens)}"
     if problems:
-        return ng("；".join(problems[:6]) + ("等" if len(problems) > 6 else "") + "。" + hint, None)
+        identity = read.absent_plan_identity(rows, tables)
+        points = (MissingFieldPoint(point_id="plan-identity", field=_CORE_LABEL["零件号"], sources=identity),) if identity else ()
+        return ng(
+            "；".join(problems[:6]) + ("等" if len(problems) > 6 else "") + "。" + hint,
+            None,
+            diagnostic_points=points,
+            diagnostic_complete=bool(points) and identity_only_problems == len(problems) and not opens,
+        )
     if opens:
         return unable("计划表的核心字段已核对，但还不能确认控制计划量具覆盖，需人工复核" + hint + "。", None)
     return ok(f"测量系统分析计划表全部{len(rows)}个有效行的序号及五类核心字段均已填写，计划分析类型明确，控制计划中的量具均有对应行。" + hint, None)
@@ -718,8 +729,10 @@ def clause_6(read: MsaFacts) -> Verdict:
         # 本零件号: the part numbers the suite's measurement system analysis plan writes; without a plan, those its
         # analysis reports write. Each number the source writes is checked on its own (product owner, 2026-12-06).
         unwritten = _PLACEHOLDERS | _DECLARED_NA
+        plan_documents = []
         if msa_plan:
-            every_row = [row for item in read.suite() for row in read.plans(ctx, item)[0]]
+            plan_documents = [entry for item in read.suite() if (entry := read.plans(ctx, item))[1]]
+            every_row = [row for rows, _ in plan_documents for row in rows]
             own_parts = {number.strip() for row in every_row for number in (row.part_number, *row.part_candidates) if _c(number) and _c(number) not in unwritten}
             basis = "测量系统分析计划表写的零件号"
         else:
@@ -760,11 +773,15 @@ def clause_6(read: MsaFacts) -> Verdict:
             if undetermined:
                 return unable(f"{source}列有多个零件号；同批测量系统分析文件有读不清的扫描页，尚不能确认计划表写的本零件号，不能选择适用特性行。", None)
             if not own_parts and msa_plan:
-                # The plan's missing part number is itself judged under MSA:1, not failed here.
+                # The plan's identity is a prerequisite, not a second supplier defect. Link only to a
+                # proven MSA:1 finding in a uniquely identified plan, never merely to an absent part number.
+                identity = read.absent_plan_identity(*plan_documents[0]) if len(plan_documents) == 1 and not plan_scanned else ()
+                blockers = (BlockedByPoint(point_id="select-listed-part", dependency_clause_id="MSA:1", dependency_point_id="plan-identity", sources=identity),) if identity else ()
                 return unable(
-                    f"{source}列有多个零件号（{'、'.join(sorted(written))}）；测量系统分析计划表没写零件号（表内没有零件号栏，“产品名称”栏没有完整编号，"
-                    "表格上方也没写），定不下取清单哪几行，本条对本套件记待审核；请在计划表写明零件号，需人工复核。",
+                    f"{source}列有多个零件号（{'、'.join(sorted(written))}）；未能从本套件计划表确认本零件号，不能选择适用的清单行，本条对本套件记待审核。",
                     None,
+                    diagnostic_points=blockers,
+                    diagnostic_complete=bool(blockers) and not plan_open,
                 )
             if not own_parts:
                 return unable(f"{source}列有多个零件号；同批没有测量系统分析计划表，测量系统分析报告也没写零件号，定不下本零件号，不能选择适用特性行，需人工复核。", None)

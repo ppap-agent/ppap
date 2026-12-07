@@ -27,6 +27,7 @@
 
 - **冲突指出两端。** 指明受审对象、实际字段的值与原件位置，以及与之比较的要求、来源和位置。复用 [`EvidenceSource` 等现有结果字段](src/audit/contracts.py)。条文没有指定哪一端为准时，并列两端，请核实，不建议把一端改成另一端，更不改实测值。
 - **读不全与确实缺失分开。** 用 `EvidenceDiagnostic` 记录未读取的范围或原因；只把原件已证实的问题交供应商整改。需要同批补件时，用 `SupplyNeed` 记录缺少哪份原件、属于哪个件号；错件另记原件实际件号和文件版本。独立缺陷照报，不因同表、同位置或理由相似就认作同一原因。
+- **规则产生类型化诊断。** 检查点保留局部稳定的编号和已引用原件；缺项、双端冲突、量值越界和等待前提分开。缺项要求已证明字段缺失，量值保留单位和条文限值。组合器不把未选中的备选分支变成整改。只有所有已证实的缺陷都有结构化记录（含供件义务），才声明诊断完备；否则结果仍保留未迁移部分。见 [#380](https://github.com/ppap-agent/ppap/issues/380)。
 - **测试整改，不只测状态。** 用同一条款构造三步：原件能定位缺陷；相似外观但证据不足时不指错修改处；只修已定位的问题再跑，相关提示消失或转为可复核，另一个独立缺陷仍在。断言来源、值和受影响的检查，不锁死整段中文文案。
 
 ## UAES：资源声明、Fluent 取证、规则组合
@@ -161,5 +162,3 @@ RESOURCE = {
 - 叶子的结构和条款登记由 `packages/audit/tests/test_predefined_checker_directory.py` 检查。改完叶子或条文先跑 `uv run --no-sync python -m scripts.compile_preset_rules`（改条文后重编，CI 用 `--check`），再跑它。
 - 判定方法用真实样本测，测试放在 `tests/corpus/contracts/tests/`。样本试跑（`corpus_contracts.uaes_samples.run_batch`、`candidate_run`）按线上规则出结论，零核对的「通过」同样显示为技术错误。叶子要用 `audit.standard_suites._load_leaf` 读出，再交给 `agent.execution.audit_runtime.run_audit`（或 `_load_program`）按产品路径执行。不要按文件路径用 `importlib` 加载模块，仓库约定测试会拒绝。
 - 只跑受影响的测试。
-
-已接入类型化诊断的路径在判据成立时交出具体反例，而非让报告反查文案。首条路径使用 `require_field`：只有已查明某个必需字段缺失时才生成 `MissingRequiredField`，并引用该目标原件的已查位置；不确定时不生成补填动作。另有未迁移的独立问题时保留旧投影，不能只展示已接入的那部分。见 [#380](https://github.com/ppap-agent/ppap/issues/380)。

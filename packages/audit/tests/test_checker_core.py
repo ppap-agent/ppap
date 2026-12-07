@@ -108,3 +108,41 @@ def test_an_override_without_a_factual_reason_is_an_execution_error(reason):
     output = validate_results([result(status="NG", severity="C", severity_reason=reason)], target=graded_target(), inputs=inputs())
     first = next(row for row in output["findings"] if row["clause_id"] == "first")
     assert first["status"] == "ERR" and first.get("severity") is None
+
+
+@pytest.mark.parametrize("scenario", ["valid", "duplicate", "wrong_source", "invalid_payload", "graded_err"])
+def test_frozen_diagnostics_cannot_relabel_or_erase_an_independent_checker_result(scenario):
+    observed = {"kind": "structure", "locator": '{"file_version_id":"file","kind":"xlsx_cell","sheet":"cover","cell":"A3"}', "excerpt": ""}
+    point = {"kind": "missing_required_field", "point_id": "deadline", "field": "承诺期限", "sources": [observed]}
+    points = [point, point] if scenario == "duplicate" else [point]
+    if scenario == "wrong_source":
+        points = [{**point, "sources": [{**observed, "locator": '{"file_version_id":"peer","kind":"xlsx_cell","cell":"B7"}'}]}]
+    if scenario == "invalid_payload":
+        points = [{**point, "kind": "invented"}]
+    data = result(
+        status="NG",
+        diagnostic_points=points,
+        diagnostic_complete=True,
+        evidence={"used": "structure", "required": "structure", "sources": [observed], "source_format": "xlsx", "prepared_format": "xlsx"},
+    )
+    if scenario == "graded_err":
+        data.update(severity="C", severity_reason=" ")
+    frozen = validate_results([data], target=graded_target(), inputs=inputs())["findings"]
+    row = next(row for row in frozen if row["clause_id"] == "first")
+    assert row["status"] == ("ERR" if scenario == "graded_err" else "NG")
+    assert row["evidence"]["sources"] == [observed]
+    assert row["diagnostic_points"] == ([point] if scenario == "valid" else [])
+    assert row["diagnostic_complete"] == (scenario == "valid")
+    assert row["diagnostic_rejected"] == (scenario != "valid")
+
+
+@pytest.mark.parametrize("rule_text, accepted", [("读数须不低于 5 次。", True), ("读数须不低于 3 次。", False)])
+def test_a_bound_belongs_to_the_frozen_clause_not_the_observed_sheet(rule_text, accepted):
+    observed = {"kind": "structure", "locator": '{"file_version_id":"file","kind":"xlsx_cell","sheet":"data","cell":"B2"}', "excerpt": "4"}
+    point = {"kind": "out_of_range", "point_id": "count", "field": "读数", "value": "4", "lower": "5", "unit": "次", "rule_quote": "不低于 5 次", "sources": [observed]}
+    evidence = {"used": "structure", "required": "structure", "sources": [observed], "source_format": "xlsx", "prepared_format": "xlsx"}
+    frozen = target(rules={"rules": [{"id": "second", "rule_to_check": "其他"}, {"id": "first", "rule_to_check": rule_text}]})
+    findings = validate_results([result(status="NG", diagnostic_points=[point], diagnostic_complete=True, evidence=evidence)], inputs=inputs(), target=frozen)["findings"]
+    finding = next(row for row in findings if row["clause_id"] == "first")
+    assert finding["status"] == "NG" and finding["diagnostic_complete"] is accepted
+    assert finding["diagnostic_rejected"] is not accepted

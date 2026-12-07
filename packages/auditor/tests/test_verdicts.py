@@ -55,7 +55,7 @@ def test_merged_cell_reads_as_its_top_left_and_zero_is_a_value(work: Path) -> No
 
 def test_unknown_point_cannot_end_as_pass(work: Path) -> None:
     task = Task()
-    points = ({"need": "有气密工序", "result": "met", "evidence": [cite("流程!A2", "气密")]}, {"need": "有图例", "result": "unknown", "why": "图例看不清", "fix": "在流程图上补一份清晰的图例"})
+    points = ({"need": "有气密工序", "result": "met", "evidence": [cite("流程!A2", "气密")]}, {"need": "有图例", "result": "unknown", "why": "图例看不清", "verify": "复看流程图原页上的图例"})
     assert task.check(verdict("PASS", *points))[0] is None
     assert task.check(verdict("NG", *points))[0] is None
     assert task.check(verdict("UNABLE", *points))[0] is not None
@@ -64,9 +64,11 @@ def test_unknown_point_cannot_end_as_pass(work: Path) -> None:
 def test_a_point_that_does_not_hold_says_what_to_change(work: Path) -> None:
     unclear = {"need": "有图例", "result": "unknown", "why": "图例看不清"}
     refused, problems = Task().check(verdict("UNABLE", unclear))
-    assert refused is None and "要写 fix" in problems[0]
-    accepted, _ = Task().check(verdict("UNABLE", {**unclear, "fix": "在流程图上补一份清晰的图例"}))
-    assert accepted and accepted["points"][0]["fix"] == "在流程图上补一份清晰的图例"
+    assert refused is None and "要写 verify" in problems[0]
+    accepted, _ = Task().check(verdict("UNABLE", {**unclear, "verify": "复看流程图原页上的图例"}))
+    assert accepted and accepted["points"][0]["verify"] == "复看流程图原页上的图例"
+    assert "fix" not in accepted["points"][0]
+    assert Task().check(verdict("UNABLE", {**unclear, "fix": "供应商补交图例"}))[0] is None
 
 
 def test_absence_needs_a_searched_range_that_was_looked_at(work: Path) -> None:
@@ -138,16 +140,33 @@ def test_what_was_seen_on_a_page_with_text_is_still_on_record_when_read_again(wo
     import fitz
 
     document = fitz.open()
-    document.new_page().insert_text((72, 72), "Control Plan")
+    page = document.new_page()
+    page.insert_text((72, 72), "Control Plan")
+    page.draw_circle((16, 16), 8, color=(1, 0, 0))
     document.save(work / "files" / "02.pdf")
     (work / "files.json").write_text(json.dumps([{"name": "01.xlsx", "path": "files/01.xlsx"}, {"name": "02.pdf", "path": "files/02.pdf"}]), encoding="utf-8")
     task = Task()
-    stamp = {"file": "02.pdf", "where": "page:1", "quote": "右上角红色受控章", "seen": True}
-    assert task.record(verdict("PASS", {"need": "有受控章", "result": "met", "evidence": [stamp]})) == [("PFD:1", [])]
-    assert task.recorded()["PFD:1"]["points"][0]["evidence"][0]["verified"] == "seen"
+    stamp = {"file": "02.pdf", "where": "page:1", "quote": "左上角红圈", "seen": True}
+    signed = verdict("PASS", {"need": "有红圈", "result": "met", "evidence": [stamp]})
+    assert tools.main(["page", "02.pdf", "1"]) == 0
+    assert task.check(signed)[0] is None  # text extraction is not an image
+    assert tools.main(["render", "02.pdf", "--page", "1", "--clip", "A1"]) == 0
+    assert task.check(signed)[0] is None  # a crop is not a full-page sighting
+    stamp["clip"] = "J10"
+    assert task.check(signed)[0] is None
+    stamp["clip"] = "A1"
+    assert task.record(signed) == [("PFD:1", [])]
+    point = task.recorded()["PFD:1"]["points"][0]
+    evidence = task.exchange_point(point)["evidence"][0]
+    assert evidence["verified"] == "seen" and evidence["source"]["kind"] == "visual"
+    locator = json.loads(evidence["source"]["locator"])
+    assert locator["kind"] == "pdf_page" and locator["page"] == 1 and locator["region"] == pytest.approx([0, 0, 59.5, 84.2])
+    assert task.looked("02.pdf", "page:1", visual=True) is not None
+    assert tools.main(["render", "02.pdf", "--page", "1"]) == 0
+    assert task.looked("02.pdf", "page:1", visual=True) is None
 
 
-def test_each_word_of_one_search_counts_as_searched(work: Path) -> None:
+def test_each_word_of_one_search_counts_as_searched_but_not_as_proof_of_absence(work: Path) -> None:
     assert tools.main(["find", "01.xlsx", "返工", "报废"]) == 0
     absent = verdict(
         "NG",
@@ -159,7 +178,17 @@ def test_each_word_of_one_search_counts_as_searched(work: Path) -> None:
             "searched": [{"file": "01.xlsx", "where": "find:返工"}, {"file": "01.xlsx", "where": "find:报废"}],
         },
     )
-    assert Task().check(absent)[0] is not None
+    task = Task()
+    assert task.looked("01.xlsx", "find:报废") is None
+    assert task.check(absent)[0] is None
+    assert tools.main(["cells", "01.xlsx", "--sheet", "流程"]) == 0
+    absent["points"][0]["searched"].append({"file": "01.xlsx", "where": "流程!*"})
+    accepted, _ = task.check(absent)
+    assert accepted and accepted["points"][0]["basis"] == "absence"
+    searched = task.exchange_point(accepted["points"][0])["searched"]
+    assert "source" not in searched[0]  # a keyword is not an original coordinate
+    scope = json.loads(searched[-1]["source"]["locator"])
+    assert (scope["kind"], scope["sheet"], scope["start"], scope["end"]) == ("xlsx_range", "流程", "A1", "B3")
 
 
 def test_a_search_of_one_sheet_is_not_a_search_of_the_file(work: Path) -> None:
@@ -256,3 +285,36 @@ def test_in_the_closing_turn_nothing_more_is_read_but_a_verdict_is_taken(work: P
     (work / "v.json").write_text(json.dumps(verdict("PASS", {"need": "有气密工序", "result": "met", "evidence": [cite("流程!A2", "气密")]}), ensure_ascii=False), encoding="utf-8")
     assert tools.main(["submit", "v.json"]) == 0
     assert Task().recorded()["PFD:1"]["status"] == "PASS"
+
+
+def test_independent_evidence_uses_native_positions_and_the_original_digest(work: Path) -> None:
+    import hashlib
+
+    task = Task()
+    accepted, _ = task.check(verdict("PASS", {"need": "有读数", "result": "met", "evidence": [cite("流程!B2", "0")]}))
+    assert accepted
+    point = task.exchange_point(accepted["points"][0])
+    (evidence,) = point["evidence"]
+    assert evidence["source"]["kind"] == "structure" and evidence["source"]["excerpt"] == "0"
+    assert json.loads(evidence["source"]["locator"]) == {"kind": "xlsx_cell", "sheet": "流程", "cell": "B2", "source_sha256": hashlib.sha256((work / "files" / "01.xlsx").read_bytes()).hexdigest()}
+    # The independent witness is not an instruction to alter B2, nor a product file-version ID.
+    assert "action" not in point and "file_version_id" not in evidence
+
+
+def test_declaring_a_range_outside_the_sheet_does_not_prove_absence(work: Path) -> None:
+    assert Task().looked("01.xlsx", "流程!X999:Z1000") is not None
+
+
+def test_reading_only_the_last_raw_pdf_slice_does_not_prove_full_page_coverage(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fitz
+
+    doc = fitz.open()
+    doc.new_page().insert_text((72, 72), "Proof is not at the end")
+    doc.save(work / "files" / "02.pdf")
+    (work / "files.json").write_text(json.dumps([{"name": "02.pdf", "path": "files/02.pdf"}]))
+    monkeypatch.setattr(tools, "BUDGET", 10)
+    assert tools.main(["page", "02.pdf", "1", "--raw", "--offset", "20"]) == 0
+    assert Task().looked("02.pdf", "page:1") is not None
+    for offset in ["0", "10"]:
+        assert tools.main(["page", "02.pdf", "1", "--raw", "--offset", offset]) == 0
+    assert Task().looked("02.pdf", "page:1") is None

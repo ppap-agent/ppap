@@ -87,7 +87,7 @@ from product.rules import (
 from product.settings import Settings
 from product.storage import S3Objects
 from product.store.provider_auth import ProviderAuthStore, create_authorization
-from product.store.task_view import file_round_audit, has_execution_error, report_eligible, round_read_view, task_round_view
+from product.store.task_view import file_round_audit, has_execution_error, report_eligible, round_file_audits, round_read_view, task_round_view
 from product.store.upload_preparation import PREPARATION_KEY, normalize_preparation, preparation_inputs, validate_preparation_update
 from product.writeback_targets import MeegoFirstTaskExists, normalize_external_ref, public_target
 
@@ -3549,10 +3549,11 @@ class AuthStore:
         originals = {str(row[0]): row[5] for row in rows}
         recognition = self._frozen_recognition(conn, str(head[0]))
         audited_at = conn.execute("SELECT now()").fetchone()[0].isoformat()
+        audits = round_file_audits(round, set(originals), for_report=True)
         for frozen in inputs:
-            if frozen["role"] != "target" or not frozen["rule"]:
+            if frozen["file_version_id"] not in audits:
                 continue
-            audit = file_round_audit(round, frozen)
+            audit = audits[frozen["file_version_id"]]
             if not report_eligible(audit["checks"], audit["execution"] != "completed", audit["unmapped_findings"]):
                 continue
             audit = deepcopy(audit)

@@ -23,8 +23,9 @@
 
 ## 判定
 
-- 认可（`confirmed`）：程序结论与原件相符，或你没有找到足以推翻它的证据。拿不准时认可。
-- 订正（`corrected`）：你在原件中找到证据，证明程序结论错误。NG→PASS、PASS→NG、UNABLE/ERR/NA→有证据的结论、PASS/NG→UNABLE（条款要求的内容确实无法从原件确定）都允许。
+- 认可（`confirmed`）：程序结论与原件相符，或你没有找到足以推翻它的证据。拿不准时认可。认可不带订正内容，理由不是新增证据。
+- 核实某一已有检查点的摘录（`amend_evidence`）：当结论不变，但程序的结构化证据摘录有误或不完整时，使用 `program-results.json` 的 `base_receipt` 和点的 `point_id`，按该点原有来源的位置（`source_index` 从 0 开始）逐字摘录。错引选 `replace_excerpt`；补充同位置原文选 `add_excerpt`。优先补全包含原摘录的完整引文；整段摘录有误时，只有能与该检查点已声明的比较值逐字对应的原单元格，才可替换。如果比较值原先指向一个区域，且区域内恰有一个单元格的原值严格等于该侧已绑定的比较值，可用 `narrow_to_cell` 并给 `cell`（如 `B7`）缩小定位。不跨表、区域或角色，不凭同名重新配对；原值重复则保留原定位。不要挪用同页无关语句。不传 `status`，不移动来源，不重新归属文件；视觉判读、其他位置或业务含义的推断都不是逐字摘录。未登记检查点、找不到对应原件位置时不提交这种编辑。
+- 订正（`corrected`）：你在原件中找到证据，证明程序结论错误。NG→PASS、PASS→NG、UNABLE/ERR/NA→有证据的结论、PASS/NG→UNABLE（条款要求的内容确实无法从原件确定）均须有原件证据。已有独立检查点或未决义务的条款不能整条覆盖；已有检查点目前只接受上面的证据订正，不改状态。
 - 未知不能成为 PASS：PASS 要证明条款要求的每一部分都满足（全部行、全部页、全部关联文件）；只看到一部分不能 PASS。
 - NG 要有至少一处明确违反的证据。读不到、不适用、技术失败分别是 UNABLE、NA，不要写成 NG。
 - 条款措辞本身有歧义时（例如某个表头是否算条款里的字段名、某个写法是否算“未填”），不要替条款裁定含义：认可程序结论，在 `reason` 里点明歧义所在。只有原件事实明确推翻程序结论时才订正。
@@ -50,7 +51,8 @@
   "file_version_id": "目标文件的 file_version_id",
   "reviews": [
     {"clause_id": "条款ID", "decision": "confirmed", "reason": "简短依据"},
-    {"clause_id": "条款ID", "decision": "corrected", "status": "NG", "reason": "原件位置与内容，以及程序为什么错", "evidence": [{"file_version_id": "…", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "PFMEA", "cell": "H12"}, "excerpt": "原值"}]}
+    {"clause_id": "有检查点的条款ID", "decision": "amend_evidence", "base_receipt": "照抄该条的值", "reason": "原单元格摘录遗漏单位", "patches": [{"point_id": "照抄该点的值", "source_index": 0, "action": "replace_excerpt", "excerpt": "原位置完整文字"}]},
+    {"clause_id": "其他条款ID", "decision": "corrected", "status": "NG", "reason": "原件位置与内容，以及程序为什么错", "evidence": [{"file_version_id": "…", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "PFMEA", "cell": "H12"}, "excerpt": "原值"}]}
   ]
 }
 ```

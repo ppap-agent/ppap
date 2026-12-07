@@ -1,7 +1,7 @@
 import unittest
 from copy import deepcopy
 
-from product.store.task_view import has_execution_error, pending_count, report_eligible, round_read_view, task_round_view
+from product.store.task_view import has_execution_error, pending_count, report_eligible, round_file_audits, round_read_view, task_round_view
 
 
 def frozen_round(execution="completed"):
@@ -59,6 +59,84 @@ def checked_round(status="NG"):
 
 
 class TaskRoundViewTests(unittest.TestCase):
+    def test_actions_bind_to_this_frozen_rule_and_only_reveal_visible_operands(self):
+        data = checked_round()
+        data["inputs"].append({"file_version_id": "version-ref", "role": "reference", "rule": None})
+        task = task_input()
+        task["files"].append({"file": {"id": "version-ref"}, "selection": "selected"})
+        semantic = data["findings"][0]["locator"]["semantic"]
+        first = semantic["sources"][0]
+        second = {**first, "file_version_id": "version-ref", "excerpt": "另一个值"}
+        semantic["sources"].append(second)
+        semantic.update(
+            diagnostic_schema_version="1",
+            diagnostic_points=[
+                {
+                    "kind": "mismatch",
+                    "point_id": "frequency",
+                    "field": "检验频次",
+                    "expected_role": "计划",
+                    "actual_role": "记录",
+                    "expected": first["excerpt"],
+                    "actual": second["excerpt"],
+                    "sources": [first, second],
+                }
+            ],
+        )
+        semantic["deep_review"] = {"decision": "amended", "program_status": "NG", "reason": f"对照到{second['excerpt']}", "patches": [{"original_source": second}]}
+        before = deepcopy(data)
+        current = task_round_view(task, data)["files"][0]["audit"]["checks"][0]
+        archived = round_read_view(data, {"version-a": {"id": "version-a"}, "version-ref": {"id": "version-ref"}})["files"][0]["audit"]["checks"][0]
+        actions = current["diagnostic_actions"]
+        self.assertEqual(archived["diagnostic_actions"], actions)
+        self.assertNotIn("diagnostic_points", current["finding"]["locator"]["semantic"])
+        self.assertEqual([(a["kind"], a["action_kind"], a["sources"]) for a in actions], [("mismatch", "verify", current["evidence"])])
+        self.assertEqual(data, before)
+
+        # No counts, actions or suggestion of which value to change when one side is outside the task view.
+        narrower = round_file_audits(data, {"version-a"})["version-a"]["checks"][0]
+        self.assertNotIn("diagnostic_actions", narrower)
+        self.assertIn("另一个值", current["finding"]["locator"]["semantic"]["deep_review"]["reason"])
+        self.assertNotIn("另一个值", str(narrower))
+        self.assertEqual(narrower["outcome"], current["outcome"])
+        semantic["rule_version_id"] = "older-rule"
+        self.assertNotIn("diagnostic_actions", task_round_view(task, data)["files"][0]["audit"]["checks"][0])
+
+    def test_study_can_point_to_another_target_without_collapsing_either_verdict(self):
+        round = checked_round()
+        owner = round["findings"][0]["locator"]["semantic"]
+        cell = {**owner["sources"][0], "excerpt": "件号："}
+        owner.update(sources=[cell], diagnostic_schema_version="1", diagnostic_points=[{"kind": "missing_required_field", "point_id": "part", "field": "件号", "sources": [cell]}])
+        frozen = deepcopy(round["inputs"][0])
+        frozen.update(file_version_id="study", rule={"id": "study-rule", "body": {"rules": [{"id": "compare", "rule_to_check": "按件号比较", "category": "研究报告"}]}})
+        round["inputs"].append(frozen)
+        round["findings"].append(
+            {
+                "item_key": "study:compare",
+                "status": "UNABLE",
+                "locator": {
+                    "file_version_id": "study",
+                    "rule_item_id": "compare",
+                    "semantic": {
+                        "rule_version_id": "study-rule",
+                        "clause_id": "compare",
+                        "sources": [cell],
+                        "diagnostic_schema_version": "1",
+                        "diagnostic_points": [{"kind": "blocked_by", "point_id": "pair", "dependency_clause_id": "clause-a", "dependency_point_id": "part", "sources": [cell]}],
+                    },
+                },
+            }
+        )
+        task = task_input()
+        task["files"].append({"file": {"id": "study"}, "selection": "selected"})
+        views = [task_round_view(task, round), round_read_view(round, {"version-a": {"id": "version-a"}, "study": {"id": "study"}})]
+        for view in views:
+            a, b = [row["audit"]["checks"][0] for row in view["files"]]
+            self.assertEqual((a["outcome"], b["outcome"]), ("NG", "UNABLE"))
+            self.assertEqual(a["diagnostic_actions"][0]["action_kind"], "complete_field")
+            action = b["diagnostic_actions"][0]
+            self.assertEqual((action["action_kind"], action["dependency_file_version_id"], action["dependency_point_id"]), ("blocked", "version-a", "part"))
+
     def test_checker_diagnostics_remain_when_a_source_is_outside_the_round(self):
         round = frozen_round()
         round["coverage"]["rule_items"][0].update(

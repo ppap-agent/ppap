@@ -17,7 +17,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from auditor.originals import SPREADSHEETS, WORD, Original, Unreadable, parse_range, squeeze
+from auditor.originals import SPREADSHEETS, WORD, Original, Unreadable, parse_clip, parse_range, squeeze
 
 STATUSES = ("PASS", "NG", "NA", "UNABLE")
 RESULTS = ("met", "unmet", "na", "unknown")
@@ -90,14 +90,19 @@ class Task:
         """Record that a place was put in front of the auditor."""
         self._append("seen.jsonl", {"file": self.name(file), "phase": self.phase, **place})
 
-    def looked(self, file: str, where: str) -> str | None:
+    def _seen(self, name: str) -> list[dict[str, Any]]:
+        return [entry for entry in _lines(self.state / "seen.jsonl") if isinstance(entry, dict) and entry.get("file") == name and entry.get("phase", self.phase) in self.answers_for]
+
+    def looked(self, file: str, where: str, *, visual: bool = False) -> str | None:
         """None when ``where`` in ``file`` was looked at in full; otherwise what is missing."""
         name = self.name(file)
         original = self.original(name)
         # Each auditor answers for what it looked at itself, not for what an earlier pass read.
-        seen = [entry for entry in _lines(self.state / "seen.jsonl") if isinstance(entry, dict) and entry.get("file") == name and entry.get("phase", self.phase) in self.answers_for]
+        seen = self._seen(name)
         where = where.strip()
         kind, _, rest = where.partition(":")
+        if visual and kind not in {"page", "pages", "image"}:
+            return "视觉覆盖要写实际查看的页面或图片"
         if kind == "find":
             return None if any(entry.get("kind") == "find" and squeeze(str(entry.get("text"))) == squeeze(rest) for entry in seen) else f"没有在这份文件里查找过「{rest}」"
         if kind in ("page", "pages"):
@@ -107,9 +112,21 @@ class Task:
             first, last = (1, original.pages) if rest == "*" else (int(match.group(1)), int(match.group(2) or match.group(1)))
             if not 1 <= first <= last <= original.pages:
                 return f"没有这些页：{where}（共 {original.pages} 页）"
-            read = {entry.get("page") for entry in seen if entry.get("kind") == "page"}
+            read = {entry["page"] for entry in seen if entry.get("kind") == "render" and not entry.get("clip")}
+            if not visual:
+                read.update(entry["page"] for entry in seen if entry.get("kind") == "page")
+                slices = [entry for entry in seen if entry.get("kind") == "text_slice"]
+                for page in {entry["page"] for entry in slices}:
+                    reach = 0
+                    for part in sorted((entry for entry in slices if entry["page"] == page), key=lambda entry: entry["start"]):
+                        if part["start"] > reach:
+                            break
+                        reach = max(reach, part["end"])
+                        if reach == part["total"]:
+                            read.add(page)
+                            break
             missing = [page for page in range(first, last + 1) if page not in read]
-            return f"第 {'、'.join(map(str, missing[:20]))} 页没有整页看过（读文字层、整页渲染或整页转写才算）" if missing else None
+            return f"第 {'、'.join(map(str, missing[:20]))} 页没有整页看过（结构证据需读完页内原文或看全页；视觉证据只算整页渲染）" if missing else None
         if where == "pictures":
             return None if any(entry.get("kind") == "pictures" for entry in seen) else "没有列出过这份文件的内嵌图片和图形（look pictures）"
         if kind == "image":
@@ -126,9 +143,10 @@ class Task:
             sheet_name, _, area = where.rpartition("!")
             sheet = original.sheet(sheet_name)
             if not sheet.rows:
-                return None
+                return None if area == "*" and any(entry.get("kind") == "empty_sheet" and entry.get("sheet") == sheet_name for entry in seen) else "没有查看此工作表的单元格范围"
             r1, c1, r2, c2 = (1, 1, sheet.rows, sheet.columns) if area == "*" else parse_range(area)
-            r2, c2 = min(r2, sheet.rows), min(c2, sheet.columns)
+            if r2 > sheet.rows or c2 > sheet.columns:
+                return f"声明的范围 {where} 超过本表实际行列"
             areas = [entry["area"] for entry in seen if entry.get("kind") == "cells" and entry.get("sheet") == sheet_name]
             for row in range(r1, r2 + 1):
                 reach = c1
@@ -142,7 +160,7 @@ class Task:
 
     # Citations
 
-    def citation(self, item: Any) -> dict[str, Any] | str:
+    def citation(self, item: Any, *, dossier_lead: bool = False) -> dict[str, Any] | str:
         """The citation as recorded, or why it is refused."""
         if not isinstance(item, dict) or not all(isinstance(item.get(key), str) and item[key].strip() for key in ("file", "where", "quote")):
             return "每项证据要有 file、where、quote"
@@ -157,6 +175,25 @@ class Task:
             # What is seen (a stamp, a signature, a drawn symbol, a scanned page) has no text to compare.
             if not where.startswith(("page:", "image:")):
                 return "所见类证据（seen）只能引用 page: 或 image: 位置；单元格和段落要逐字引用原值"
+            clip = item.get("clip")
+            if clip is not None and (not isinstance(clip, str) or not where.startswith("page:")):
+                return "clip 只能写实际查看的页面区域"
+            try:
+                region = parse_clip(clip)
+            except Unreadable as error:
+                return str(error)
+            # A dossier entry is a lead, not this auditor's own observation. At submission
+            # check its issuing session's render/picture receipts even for a stored 'seen' flag.
+            if not dossier_lead:
+                if where.startswith("page:"):
+                    page = int(where[5:])
+                    displayed = any(
+                        entry.get("kind") == "render" and entry["page"] == page and (entry["clip"] is None or region is not None and list(region) == entry["clip"]) for entry in self._seen(name)
+                    )
+                else:
+                    displayed = any(entry.get("kind") == "image" and entry.get("name") == where[6:] for entry in self._seen(name))
+                if not displayed:
+                    return f"没有取出 {where} 对应的原图或裁片；文字层、OCR 转写和图片清单不能作所见证据"
             recorded: dict[str, Any] = {"file": name, "where": where, "quote": quote, "verified": "seen"}
             if isinstance(item.get("clip"), str):
                 recorded["clip"] = item["clip"]
@@ -164,6 +201,23 @@ class Task:
         if squeeze(quote) not in squeeze(text):
             return f"{where} 的原文里没有这段引文。该位置原文：{text[:300]!r}"
         return {"file": name, "where": where, "quote": quote, "verified": "text"}
+
+    def exchange_point(self, point: dict[str, Any]) -> dict[str, Any]:
+        """Add shared original-location witnesses to the local result only, never action targets."""
+
+        def bound(item: dict[str, Any], kind: str, excerpt: str) -> dict[str, Any]:
+            original = self.original(item["file"])
+            locator = original.native_locator(item["where"], item.get("clip"))
+            if locator is None:
+                return item
+            source = {"kind": kind, "locator": json.dumps({**locator, "source_sha256": original.sha256}, ensure_ascii=False), "excerpt": excerpt[:500]}
+            return {**item, "source": source}
+
+        return {
+            **point,
+            "evidence": [bound(item, "visual" if item["verified"] == "seen" else "structure", item["quote"]) for item in point["evidence"]],
+            "searched": [bound(item, item["kind"], "") for item in point["searched"]],
+        }
 
     def _point(self, point: Any) -> tuple[dict[str, Any] | None, list[str]]:
         if not isinstance(point, dict) or not isinstance(point.get("need"), str) or not point["need"].strip():
@@ -188,27 +242,42 @@ class Task:
             if not isinstance(item, dict) or not isinstance(item.get("file"), str) or not isinstance(item.get("where"), str):
                 problems.append("searched 的每一项要有 file 和 where")
                 continue
+            kind = item.get("kind", "visual" if item["where"].startswith("image:") else "structure")
+            if kind not in ("structure", "visual"):
+                problems.append("searched 的 kind 应为 structure 或 visual")
+                continue
             try:
-                missing = self.looked(item["file"], item["where"])
-                looked.append({"file": self.name(item["file"]), "where": item["where"].strip()})
+                missing = self.looked(item["file"], item["where"], visual=kind == "visual")
+                looked.append({"file": self.name(item["file"]), "where": item["where"].strip(), "kind": kind})
             except Unreadable as error:
                 missing = str(error)
             if missing:
                 problems.append(f"声明查过 {item['file']} {item['where']}，但{missing}")
         if result == "met" and not cited:
             problems.append("met 至少要一项能在原件定位的证据")
-        if result == "unmet" and not cited and not looked:
-            problems.append("unmet 要么引用违反之处（evidence），要么列出查过而没有找到的范围（searched）")
+        basis = point.get("basis", "absence" if searched or not cited else "observed")
+        if result == "unmet":
+            if basis == "absence":
+                if not any(not x["where"].startswith("find:") and x["where"] != "pictures" for x in looked):
+                    problems.append("断言缺项要查完条款要求的原件范围；关键词未命中或图片目录不能证明缺失")
+            elif basis != "observed" or not cited:
+                problems.append("直接违反要有可定位证据；缺项应写 basis: absence 并列出完整查过的范围")
         if result in ("unknown", "na") and not str(point.get("why") or "").strip():
             problems.append(f"{result} 要写 why：为什么确定不了，或为什么不适用")
-        # Whoever receives the result has to know what to change for this point to hold.
         fix = str(point.get("fix") or "").strip()
-        if result in ("unmet", "unknown") and not fix:
-            problems.append(f"{result} 要写 fix：在哪份文件的哪个位置改什么、补什么，改成什么样才满足条款；要由人确认的写明确认什么")
+        verify = str(point.get("verify") or "").strip()
+        if result == "unmet" and not fix:
+            problems.append("unmet 要写 fix：说明有依据的下一步；不知道哪一侧有误时只建议核对")
+        if result == "unknown" and not verify:
+            problems.append("unknown 要写 verify：该回到原件哪里取证，或还需澄清哪句条文；不能指派供应商整改")
         if problems:
             return None, [f"要点「{point['need'][:30]}」：{problem}" for problem in problems]
         recorded = {"need": point["need"].strip(), "result": result, "why": str(point.get("why") or "").strip(), "evidence": cited, "searched": looked}
-        return {**recorded, "fix": fix} if fix else recorded, []
+        if result == "unmet":
+            recorded.update(basis=basis, fix=fix)
+        elif result == "unknown":
+            recorded["verify"] = verify
+        return recorded, []
 
     def check(self, verdict: Any) -> tuple[dict[str, Any] | None, list[str]]:
         """The verdict as it will be recorded, or why it is refused."""
@@ -303,7 +372,7 @@ class Task:
         """The dossier, each fact read again from its source; the same fact noted twice is kept once."""
         kept: dict[tuple[str, str, str], dict[str, Any]] = {}
         for note in _lines(self.snapshot):
-            if isinstance(note, dict) and not isinstance(self.citation(note), str):
+            if isinstance(note, dict) and not isinstance(self.citation(note, dossier_lead=True), str):
                 kept.setdefault((note["file"], note["where"], squeeze(note["fact"])), note)
         return list(kept.values())
 

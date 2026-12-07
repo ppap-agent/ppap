@@ -100,6 +100,7 @@ def clause_1(report: ApprovalReport) -> Verdict:
         deadline_requirement = require_field(
             False,
             field="整改承诺的完成期限",
+            point_id="deadline",
             checked_at=remark_source,
             passed="封面写明了整改承诺期限",
             failed=f"{stated_route}封面没有任何整改承诺期限，缺期限即不满足此项，请在封面写明整改承诺的完成期限",
@@ -117,6 +118,8 @@ def clause_1(report: ApprovalReport) -> Verdict:
                 None,
                 supply=supply,
                 field_findings=deadline_requirement.field_findings if coverage and deadline_requirement is not None else (),
+                diagnostic_points=deadline_requirement.diagnostic_points if deadline_requirement is not None else (),
+                diagnostic_complete=coverage,
             )
         return unable(route + "；".join(open_points) + "。", None)
 

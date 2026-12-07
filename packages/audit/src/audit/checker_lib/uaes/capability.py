@@ -22,9 +22,10 @@ from audit.checker_lib.uaes.visual import transcribe_field
 from audit.contracts import AuditInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
+from audit.tools.audit_diagnostics import LocatedComponents, operand_sources
 from audit.tools.batch import has_unavailable_counterpart
 from audit.tools.compare import compact
-from audit.tools.quantity_ir import QuantityKey, TextAt, parse_spec
+from audit.tools.quantity_ir import TextAt, parse_spec
 from audit.tools.records import single
 from audit.tools.row_fields import header_roles, split_unit_header
 from audit.tools.scan_transcription import TRANSCRIBED
@@ -737,7 +738,7 @@ class ReportTableReads(TableRead):
 
     def research_components(self, sheet: Sheet):
         # Only component/combined fields explicitly attached to this study; never derive nominal from limits.
-        components: list[set[QuantityKey]] = [set(), set(), set()]
+        components: list[LocatedComponents] = [{}, {}, {}]
         unread = []
         first_stats = next((cell.row for row in sheet.ws.iter_rows() for cell in row if compact(cell.value) in {"descriptivestatistics", "統計値descriptivestatistics"}), sheet.ws.max_row + 1)
         sheet_units = self.declared_units(sheet, first_stats - 1) if first_stats > 1 else ()
@@ -754,11 +755,11 @@ class ReportTableReads(TableRead):
             units = sheet_units + ((TextAt(unit, self.facts.cite(sheet.ws, cell.row, cell.column)),) if unit else ())
             spec = parse_spec(TextAt(value.value, self.facts.cite(sheet.ws, value.row, value.column)), units=units, diameter=combo or position == 0).value
             if combo and spec and spec.components() is not None:
-                for seen, key in zip(components, spec.components()):
-                    seen.add(key)
+                for seen, operand in zip(components, spec.operands):
+                    seen.setdefault(operand.key(), operand_sources(operand))
             elif position is not None and spec and spec.form == "scalar":
                 dimension, amount = spec.operands[0].key()
-                components[position].add((dimension, -amount if label == "minus" else amount))
+                components[position].setdefault((dimension, -amount if label == "minus" else amount), operand_sources(spec.operands[0]))
             elif compact(value.value) or self.uncomputed(sheet, value.row, value.column):
                 unread.append(f"{sheet.title}!{value.coordinate}（{cell.value}）")
             else:

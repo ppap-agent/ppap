@@ -751,3 +751,62 @@ def test_field_and_document_actions_are_both_visible_with_the_correct_field_loca
         assert "工作表「封面」A9」写明整改承诺的完成期限" in remediation
         assert "增补零件号P1的《偏差认可汇总清单》" in remediation
         assert "工作表「检验」A2」写明整改承诺" not in remediation
+
+
+def test_typed_cea_field_and_document_remain_independent_in_report():
+    source = report_source()
+    check = source["audit"]["checks"][0]
+    evidence = check["evidence"][0]
+    field = {"kind": "missing_required_field", "field": "承诺期限"}
+    check["finding"]["locator"] = {
+        "semantic": {
+            "diagnostic_schema_version": "1",
+            "diagnostic_complete": True,
+            "field_findings": [{**field, "locator": evidence["locator"]}],
+            "diagnostic_points": [{**field, "point_id": "deadline", "sources": [evidence]}],
+            "supply": {"kind": "missing", "document": "偏差清单", "part_number": "P1"},
+        }
+    }
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        remediation = _chapter("".join(_pages(document)), "七、整改建议汇总")
+        overview = remediation.split("P1立即整改")[0]
+        assert overview.count("写明承诺期限") == 1
+        assert overview.count("《偏差清单》") == 1
+        assert "工作表「检验」A2" in overview
+
+
+def test_blocked_clause_is_an_impact_not_another_supplier_action_or_a_promise_of_pass():
+    source = report_source()
+    check = source["audit"]["checks"][0]
+    evidence = check["evidence"]
+    check["rule_item"]["id"] = "MSA:1"
+    check["finding"]["locator"] = {
+        "semantic": {"diagnostic_schema_version": "1", "diagnostic_points": [{"point_id": "part", "kind": "missing_required_field", "field": "计划件号", "sources": evidence}]}
+    }
+    blocked = deepcopy(check)
+    blocked["rule_item"]["id"] = "MSA:6"
+    blocked["finding"] = {
+        "status": "UNABLE",
+        "locator": {
+            "semantic": {
+                "diagnostic_schema_version": "1",
+                "diagnostic_points": [{"kind": "blocked_by", "point_id": "coverage", "dependency_clause_id": "MSA:1", "dependency_point_id": "part", "sources": evidence}],
+            }
+        },
+    }
+    source["audit"]["checks"].append(blocked)
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        chapters = "".join(_pages(document))
+        assert "先处理「MSA:1」" in _chapter(chapters, "六、状态登记")
+        remediation = _chapter(chapters, "七、整改建议汇总")
+        assert "写明计划件号" in remediation and "MSA:6" not in remediation
+
+
+def test_unknown_structured_type_does_not_create_a_supplier_edit_or_erase_ng():
+    source = report_source()
+    check = source["audit"]["checks"][0]
+    check["finding"]["locator"] = {"semantic": {"diagnostic_schema_version": "2", "diagnostic_points": [{"kind": "future"}]}}
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        chapters = "".join(_pages(document))
+        assert "仍有不符合项" in _chapter(chapters, "七、整改建议汇总")
+        assert "补齐审核项" not in chapters

@@ -12,7 +12,7 @@ from typing import Any, Literal, TypeVar, cast, overload
 from documents.original import Original
 
 from audit.clause_scope import ClauseScope, finalize_clause
-from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, GroupContextInput, MissingRequiredField, SupplyNeed, UnavailableSourceError
+from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, DiagnosticPoint, GroupContextInput, MissingRequiredField, SupplyNeed, UnavailableSourceError
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 
 logger = logging.getLogger(__name__)
@@ -55,6 +55,8 @@ class Verdict:
     # When known, count conclusive rule assertions, not source reads or citations.
     assertions: int | None = None
     field_findings: tuple[MissingRequiredField, ...] = ()
+    diagnostic_points: tuple[DiagnosticPoint, ...] = ()
+    diagnostic_complete: bool = False
 
 
 def required_status(first: Verdict, *others: Verdict) -> VerdictStatus:
@@ -77,8 +79,22 @@ def ng(
     severity_reason: str | None = None,
     supply_needs: tuple[SupplyNeed, ...] = (),
     field_findings: tuple[MissingRequiredField, ...] = (),
+    diagnostic_points: tuple[DiagnosticPoint, ...] = (),
+    diagnostic_complete: bool = False,
 ) -> Verdict:
-    return Verdict("NG", reason, evidence, scope, supply, severity, severity_reason, supply_needs=supply_needs, field_findings=field_findings)
+    return Verdict(
+        "NG",
+        reason,
+        evidence,
+        scope,
+        supply,
+        severity,
+        severity_reason,
+        supply_needs=supply_needs,
+        field_findings=field_findings,
+        diagnostic_points=diagnostic_points,
+        diagnostic_complete=diagnostic_complete,
+    )
 
 
 def unable(
@@ -89,8 +105,12 @@ def unable(
     supply: SupplyNeed | None = None,
     fact_questions: tuple[FactQuestion, ...] = (),
     fact_evaluation: BooleanFactEvaluation | None = None,
+    diagnostic_points: tuple[DiagnosticPoint, ...] = (),
+    diagnostic_complete: bool = False,
 ) -> Verdict:
-    return Verdict("UNABLE", reason, evidence, scope, supply, fact_questions=fact_questions, fact_evaluation=fact_evaluation)
+    return Verdict(
+        "UNABLE", reason, evidence, scope, supply, fact_questions=fact_questions, fact_evaluation=fact_evaluation, diagnostic_points=diagnostic_points, diagnostic_complete=diagnostic_complete
+    )
 
 
 def na(reason: str, evidence: AuditEvidence | None, *, scope: ClauseScope | None = None) -> Verdict:
@@ -146,6 +166,8 @@ class Clause:
         for need in verdict.supply_needs:
             if need not in requirements:
                 requirements.append(need)
+        # A conversion or coverage guard can downgrade an inner decision. Do not project its unproved violations.
+        points = tuple(point for point in verdict.diagnostic_points if status == "NG" or status in {"UNABLE", "ERR"} and point.kind in {"blocked_by", "unread", "rule_underspecified"})
         return AuditResultItem(
             clause_id=self.identifier,
             classification=category,
@@ -155,6 +177,8 @@ class Clause:
             suggestions=reason,
             evidence=verdict.evidence,
             field_findings=verdict.field_findings if status == "NG" else (),
+            diagnostic_points=points if status == verdict.status else (),
+            diagnostic_complete=verdict.diagnostic_complete and status == verdict.status and points == verdict.diagnostic_points,
             checks_performed=None if verdict.scope is None and verdict.evidence is None and verdict.status in {"UNABLE", "ERR"} else scope.execution_count,
             assertions_performed=verdict.assertions,
             empty_scope_basis=empty_basis,

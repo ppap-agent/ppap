@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
 
+from pydantic import ValidationError
+
 from audit.contracts import AuditResultItem
 
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
@@ -285,6 +287,46 @@ def _graded(checked: dict, rule: Mapping[str, Any]) -> dict:
     return checked
 
 
+def _validated_item(data: dict) -> dict:
+    """Reject an invalid optional projection, not the independently validated business finding."""
+    try:
+        return AuditResultItem.model_validate(data).model_dump(mode="json")
+    except ValidationError as exc:
+        if not all(error["loc"] and error["loc"][0] in {"diagnostic_points", "diagnostic_complete", "diagnostic_rejected"} for error in exc.errors()):
+            raise
+    legacy = {**data, "diagnostic_points": (), "diagnostic_complete": False, "diagnostic_rejected": True}
+    return AuditResultItem.model_validate(legacy).model_dump(mode="json")
+
+
+def _freeze_points(row: dict, references: Sequence[str], rule_text: str) -> None:
+    """Accept only points supported by the *final* decision and this run's actual evidence."""
+    points = row.get("diagnostic_points") or []
+    if not points and not row.get("diagnostic_complete"):
+        return
+    observed = (row.get("evidence") or {}).get("sources") or []
+    keys = set()
+    structured_defect = bool(row.get("supply") or row.get("supply_needs"))
+    valid = not row.get("diagnostic_rejected")
+    for point in points:
+        gap = point["kind"] in {"unread", "rule_underspecified", "blocked_by"}
+        valid = valid and point["point_id"] not in keys and (row["status"] == "NG" or gap and row["status"] in {"UNABLE", "ERR"})
+        structured_defect |= not gap
+        if point["kind"] in {"out_of_range", "rule_underspecified"} and point["rule_quote"] not in rule_text:
+            valid = False
+        keys.add(point["point_id"])
+        for source in point["sources"]:
+            try:
+                loc = json.loads(source["locator"])
+            except (ValueError, TypeError):
+                loc = None
+            if source not in observed or not isinstance(loc, dict) or loc.get("file_version_id") not in references:
+                valid = False
+    if row.get("diagnostic_complete") and row["status"] in {"NG", "UNABLE", "ERR"}:
+        valid = valid and (structured_defect if row["status"] == "NG" else bool(points))
+    if not valid:
+        row.update(diagnostic_points=[], diagnostic_complete=False, diagnostic_rejected=True)
+
+
 def validate_results(results: Sequence[AuditResultItem | dict], *, target: FrozenTarget, inputs: Sequence[FrozenInput]) -> dict:
     """Results are attributed by explicit clause ID, never output position."""
     input_ids = {item.file_version_id for item in inputs}
@@ -310,7 +352,7 @@ def validate_results(results: Sequence[AuditResultItem | dict], *, target: Froze
         if isinstance(override, Mapping) and not data.get("severity_reason"):
             # Re-validating an already graded result reproduces the same override.
             data["severity_reason"] = override.get("reason")
-        checked = AuditResultItem.model_validate(data).model_dump(mode="json")
+        checked = _validated_item(data)
         for source in (checked.get("evidence") or {}).get("sources") or []:
             locator = source["locator"]
             try:
@@ -322,7 +364,9 @@ def validate_results(results: Sequence[AuditResultItem | dict], *, target: Froze
                 if referenced is not None and referenced not in references:
                     raise ValueError("result_invalid_file_reference")
         rule = next(row for row in target.rules["rules"] if row.get("id") == clause)
-        by_clause[clause] = {**_graded(checked, rule), "file_version_id": target.file_version_id, "evidence_file_version_ids": list(references)}
+        checked = _graded(checked, rule)
+        _freeze_points(checked, references, rule.get("rule_to_check") or "")
+        by_clause[clause] = {**checked, "file_version_id": target.file_version_id, "evidence_file_version_ids": list(references)}
     findings, coverage = [], []
     for clause in clause_ids(target.rules):
         mapped = clause in target.binding.entrypoints

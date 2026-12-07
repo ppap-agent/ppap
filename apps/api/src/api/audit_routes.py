@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse, Response
 from product.customers import in_type_set
 from product.files import ObjectMissing, attachment_content_disposition, original_filename, safe_content_type
 from product.store import AuthStore
+from product.store.task_view import public_finding
 
 from api import web_contract as wc
 from api.access import object_denied
@@ -536,7 +537,8 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
         body = store.get_round(round_id, read_view=True, principal=principal) if read_view else store.get_round(round_id, principal=principal)
         if body is None:
             return JSONResponse({"error": "access_denied"}, status_code=403)
-        return JSONResponse(body)
+        visible = {item["file_version_id"] for item in body["inputs"]}
+        return JSONResponse({**body, "findings": [public_finding(finding, visible) for finding in body["findings"]]})
 
     @app.get("/rounds/{round_id}/files/{file_id}/versions/{version_id}/download")
     def rounds_download(round_id: str, file_id: str, version_id: str, request: Request) -> Response:

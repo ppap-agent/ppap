@@ -1,7 +1,7 @@
 """Compare observed quantities, coverage, and paired specification fields."""
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from audit.checker_lib.uaes.capability import (
@@ -31,12 +31,13 @@ from audit.checker_lib.uaes.materials import layout_id
 from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, PLAN_SECTION, SUMMARY_FIELDS, SUMMARY_SECTION
 from audit.clauses import Verdict, clause, na, ng, ok
 from audit.clauses import unable as unknown
-from audit.contracts import AuditInput
+from audit.contracts import AuditInput, DiagnosticPoint
 from audit.engine.rule_engine import Decision, GuardStop, Sheet
 from audit.engine.rule_engine.context import unable
+from audit.tools.audit_diagnostics import LocatedComponents, minimum_violation, operand_sources, quantity_mismatch
 from audit.tools.batch import original_name
 from audit.tools.compare import all_of, any_of, compact, missing
-from audit.tools.quantity_ir import QuantityKey, TextAt, format_amount, parse_spec
+from audit.tools.quantity_ir import TextAt, format_amount, parse_spec
 from audit.tools.records import single
 from audit.tools.rules import require, rule_all
 from audit.tools.table_layout import strict_section
@@ -79,10 +80,23 @@ def minimum_count_and_value(read: ReportTableReads) -> Verdict:
     cpk_failures: list[str] = []
     errors: list[str] = []
     gaps: list[str] = []
+    points: list[DiagnosticPoint] = []
     for report in read.read_reports(read.scope):
         for key in ("读数次数", "Cpk"):
             if ref := report.cells.get(key):
-                read.cite(*ref)
+                source = read.facts.cite(*ref)
+                if key != "读数次数" or not report.bounded:
+                    point = minimum_violation(
+                        point_id=f"{report.where}/{key}",
+                        field=key,
+                        value=report.values.get(key),
+                        minimum=Decimal(_MIN_READINGS) if key == "读数次数" else _CPK,
+                        rule_quote=f"样本数量不少于 {_MIN_READINGS}" if key == "读数次数" else f"即 Cpk ≥ {_CPK}",
+                        unit="次" if key == "读数次数" else "无量纲",
+                        source=source,
+                    )
+                    if point is not None:
+                        points.append(point)
         readings, cpk = (report.values.get(field) for field in ("读数次数", "Cpk"))
         if readings is not None and readings < _MIN_READINGS:
             if report.bounded:
@@ -99,7 +113,8 @@ def minimum_count_and_value(read: ReportTableReads) -> Verdict:
                 default_gap = "实测结果区域的数值个数只是有读数单元格的上限，不少于125但不能确认" if field == "读数次数" else "未读到Cpk"
                 gap = report.gaps.get(field, default_gap)
                 gaps.append(_placed(f"{report.where}：" + gap, gap, report.where))
-    return minimum_findings(read, count_failures + cpk_failures, errors, gaps, "样本数与Cpk", "全部工艺能力认证报告样本数不少于125，Cpk均不低于1.33（恰为1.33按达标）。")
+    result = minimum_findings(read, count_failures + cpk_failures, errors, gaps, "样本数与Cpk", "全部工艺能力认证报告样本数不少于125，Cpk均不低于1.33（恰为1.33按达标）。")
+    return replace(result, diagnostic_points=tuple(points), diagnostic_complete=bool(points) and len(points) == len(count_failures) + len(cpk_failures) and not errors and not gaps)
 
 
 def count_reminders(read: ReportTableReads, reports) -> list[str]:
@@ -126,11 +141,14 @@ def count_reminders(read: ReportTableReads, reports) -> list[str]:
 def explicit_minimum_value(read: ReportTableReads) -> Verdict:
     ctx = read.scope
     failures, errors, gaps, notes = [], [], [], []
+    points: list[DiagnosticPoint] = []
     reports = read.indexed_reports(ctx)
     for report in reports:
         ppk = report.values.get("Ppk")
         if ppk is not None and (ppk_ref := report.cells.get("Ppk")):
-            read.cite(*ppk_ref)
+            source = read.facts.cite(*ppk_ref)
+            if point := minimum_violation(point_id=f"{report.where}/Ppk", field="Ppk", value=ppk, minimum=_PPK, rule_quote=f"即 Ppk ≥ {_PPK}", unit="无量纲", source=source):
+                points.append(point)
         if "Ppk" in report.errors:
             errors.append(_placed(f"{report.where}{report.errors['Ppk']}", report.errors["Ppk"], report.where))
         elif ppk is None and report.only_cpk:
@@ -164,7 +182,13 @@ def explicit_minimum_value(read: ReportTableReads) -> Verdict:
         unknown="；".join(unobserved[:3]),
     )
     result = rule_all(finding, coverage, passed=finding.reason)
-    return Verdict(result.status, result.reason + ("；" + tail if tail else ""), result.evidence)
+    return Verdict(
+        result.status,
+        result.reason + ("；" + tail if tail else ""),
+        result.evidence,
+        diagnostic_points=tuple(points),
+        diagnostic_complete=bool(points) and len(points) == len(failures) and not (errors or gaps or unobserved or tail),
+    )
 
 
 def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tuple[str, str], Decimal | None], list[str]]:
@@ -682,6 +706,7 @@ def complete_key_agreement(read: ReportTableReads):
         if compact(sheet.title) not in titles and not any(compact(cell.value()) in titles for cell in sheet.scan_non_empty(row_min=1, row_max=header_row, col_min=1, col_max=sheet.ws.max_column)):
             return unknown("图纸原件未声明可逐项核对的全量特殊特性标注表。", None)
         incomplete, missing_studies, mismatches, count = list(unresolved), [], [], 0
+        points = []
         sheet_units = read.declared_units(sheet, header_row - 1) if header_row > 1 else ()
         rows = []
         for row in section.rows_from(columns, allow_unresolved_anchors=True):
@@ -734,7 +759,7 @@ def complete_key_agreement(read: ReportTableReads):
                 incomplete.append(f"{at}的同件号实测研究值未能唯一核实")
                 continue
             study_sheet, report = peer
-            drawn_components: list[set[QuantityKey]] = [set() for _ in spec_keys]
+            drawn_components: list[LocatedComponents] = [{} for _ in spec_keys]
             for role in spec_roles:
                 if role not in columns:
                     continue
@@ -745,10 +770,10 @@ def complete_key_agreement(read: ReportTableReads):
                 spec = parse_spec(TextAt(fact.value, fact.source), units=units, diameter=role in {"图纸:nom", "图纸:combined"}).value if fact.state == "known" else None
                 key = role.split(":")[1]
                 if key == "combined" and spec and spec.components() is not None:
-                    for seen, value in zip(drawn_components, spec.components()):
-                        seen.add(value)
+                    for seen, operand in zip(drawn_components, spec.operands):
+                        seen.setdefault(operand.key(), operand_sources(operand))
                 elif key in spec_keys and spec and spec.form == "scalar":
-                    drawn_components[spec_keys.index(key)].add(spec.operands[0].key())
+                    drawn_components[spec_keys.index(key)].setdefault(spec.operands[0].key(), operand_sources(spec.operands[0]))
                 elif fact.state in {"known", "unresolved"}:
                     incomplete.append(f"{at}的{'组合规格' if key == 'combined' else role}尚未核实")
             for key in _STATISTICS:
@@ -780,12 +805,19 @@ def complete_key_agreement(read: ReportTableReads):
                 incomplete.append(match.reason)
             elif match.status == "NG":
                 mismatches.append(match.reason)
+                for role, x, y, xs, ys in zip(roles, drawn, observed, drawn_components, observed_components):
+                    if x is not None and y is not None and x != y:
+                        point = quantity_mismatch(
+                            point_id=f"{name}/{role}", field=f"{name}：{role}", expected_role="图纸", actual_role="研究页", expected=x, actual=y, expected_sources=xs[x], actual_sources=ys[y]
+                        )
+                        if point:
+                            points.append(point)
                 if open_fields:
                     incomplete.append(f"{at}{open_reason}")
     findings = []
     if missing_studies or mismatches:
         failures = (["没有对应研究页：" + "、".join(missing_studies)] if missing_studies else []) + mismatches
-        findings.append(ng("；".join(failures) + "（目录记录不代替研究页，不按相同上下限替代逐项比较）。", None))
+        findings.append(ng("；".join(failures) + "（目录记录不代替研究页，不按相同上下限替代逐项比较）。", None, diagnostic_points=tuple(points)))
     if incomplete or not count:
         findings.append(unknown("待复核：" + "；".join(incomplete) if incomplete else "未找到可逐项核实的定量产品特殊特性。", None))
     if findings:

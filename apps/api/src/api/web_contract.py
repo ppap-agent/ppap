@@ -228,11 +228,12 @@ class AuditDeepReview(TypedDict):
 class DeepClauseReview(TypedDict):
     """The deep reviewer's record for one clause, kept apart from human review.
 
+    amended: accepted original evidence changed without changing the verdict.
     corrected: the finding carries the reviewer's verdict and its checked evidence;
     rejected: the proposed correction failed the evidence check and the program verdict stands.
     """
 
-    decision: Literal["confirmed", "corrected", "rejected"]
+    decision: Literal["confirmed", "corrected", "amended", "rejected"]
     program_status: Literal["PASS", "NG", "NA", "UNABLE", "ERR"]
     reason: str
     status: NotRequired[Literal["PASS", "NG", "NA", "UNABLE"]]
@@ -871,6 +872,20 @@ class AuditEvidenceReference(TypedDict):
     derived_file_version_id: str | None
 
 
+class AuditDiagnosticAction(TypedDict):
+    """An evidenced next step, not a new verdict or an edit inferred from the first source."""
+
+    point_id: str
+    kind: str
+    action_kind: Literal["complete_field", "verify", "blocked", "supply", "reread", "clarify"]
+    instruction: str
+    sources: list[AuditEvidenceReference]
+    dependency_resolved: NotRequired[bool]
+    dependency_clause_id: NotRequired[str]
+    dependency_point_id: NotRequired[str]
+    dependency_file_version_id: NotRequired[str]
+
+
 class AuditClauseEvaluation(TypedDict):
     rule_item: RuleItem
     execution: Literal["queued", "running", "completed", "failed"]
@@ -879,6 +894,7 @@ class AuditClauseEvaluation(TypedDict):
     scope: SemanticScope | None
     scope_notice: str | None
     evidence: list[AuditEvidenceReference]
+    diagnostic_actions: NotRequired[list[AuditDiagnosticAction]]
     verification_scope: NotRequired[str | None]
     review_item_key: NotRequired[str]
     review: NotRequired[Review | None]

@@ -7,6 +7,7 @@ from datetime import datetime
 from html import escape
 from zoneinfo import ZoneInfo
 
+from documents.diagnostic_actions import report_checks, supply_obligations
 from documents.location import location_label
 from documents.report_layout import Chapter, Table, chapter_title, dash, render_report, text
 
@@ -85,17 +86,6 @@ def _semantic(check: dict) -> dict:
     return semantic if isinstance(semantic, dict) else {}
 
 
-def _supplies(check: dict) -> list[dict]:
-    semantic = _semantic(check)
-    extra = semantic.get("supply_needs")
-    candidates = [semantic.get("supply"), *(extra if isinstance(extra, list) else [])]
-    supplies: list[dict] = []
-    for need in candidates:
-        if isinstance(need, dict) and need.get("kind") in {"missing", "source_mismatch"} and need.get("document") and need not in supplies:
-            supplies.append(need)
-    return supplies
-
-
 def _supply_identity(source: dict, check: dict, need: dict) -> tuple[str, ...] | None:
     """Identity for this frozen report; weak legacy scope is never a part number."""
     part = need.get("part_number")
@@ -116,7 +106,7 @@ def _report_supplies(source: dict) -> list[dict]:
     needs: list[dict] = []
     identified = set()
     for _number, check in _failed(source["audit"]):
-        for need in _supplies(check):
+        for need in supply_obligations(check, visible_file_ids=source["originals"]):
             key = _supply_identity(source, check, need)
             if key is None or key not in identified:
                 needs.append(need)
@@ -193,6 +183,9 @@ def _explanation(check: dict) -> str:
     lines = [finding.get("suggestions") or finding.get("classification")]
     if not finding and not check.get("scope_notice"):
         lines.append("本条要求没有取得自动审核结果，待人工审核。")
+    lines.extend(row["instruction"] for row in check.get("diagnostic_actions", ()))
+    if check.get("diagnostic_actions") and _semantic(check).get("diagnostic_complete") is not True:
+        lines.append("上列步骤只说明已定位的要点，不能代替本条的完整检查说明。")
     lines.append(_grading_note(check))
     if scope := check.get("scope"):
         lines.append(f"检查范围：已查 {scope['checked']}/{scope['total']}，未知 {scope['unknown']}。")
@@ -351,7 +344,27 @@ def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...], s
     actions: list[tuple[str, tuple[str, ...], str]] = []
     target = source["audit"]["file_version_id"]
     rule = check["rule_item"]
-    for point in _semantic(check).get("field_findings") or ():
+    identity: tuple[str, ...]
+    semantic = _semantic(check)
+    projected = check.get("diagnostic_actions", ())
+    points = semantic.get("diagnostic_points")
+    raw_points = {p["point_id"]: p for p in points if isinstance(p, dict) and isinstance(p.get("point_id"), str)} if isinstance(points, list) else {}
+    migrated_fields = set()
+    for row in projected:
+        # Registered impacts, system rereads and policy questions are visible in the
+        # result, not supplier remediation. Existing supply grouping is handled below.
+        if row["action_kind"] not in {"complete_field", "verify"}:
+            continue
+        locations = [f"{source['originals'][e['file_version_id']]} · {location_label(e['locator'])}" for e in row["sources"]]
+        if row["action_kind"] == "complete_field":
+            field = raw_points[row["point_id"]]["field"]
+            migrated_fields.add((field, json.dumps(row["sources"][0]["locator"], sort_keys=True)))
+            identity = ("missing_required_field", rule["id"], field, target, row["point_id"])
+        else:
+            identity = ("diagnostic", target, rule["id"], row["point_id"])
+        position = "；".join(dict.fromkeys(locations))
+        actions.append((row["instruction"], identity, f"需核对的原件：{position}" if row["action_kind"] == "verify" else position))
+    for point in semantic.get("field_findings") or ():
         if not isinstance(point, dict) or point.get("kind") != "missing_required_field":
             continue
         field, locator = point.get("field"), point.get("locator")
@@ -360,9 +373,11 @@ def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...], s
         if not any(e["file_version_id"] == target and e.get("locator") == locator for e in check["evidence"]):
             continue
         location = f"{source['originals'][target]} · {location_label(locator)}"
-        identity: tuple[str, ...] = ("missing_required_field", rule["id"], field, json.dumps(locator, sort_keys=True))
-        actions.append((f"增补：在「{location}」写明{field}", identity, location))
-    for index, supply in enumerate(_supplies(check)):
+        identity = ("missing_required_field", rule["id"], field, json.dumps(locator, sort_keys=True))
+        if (field, identity[-1]) not in migrated_fields:
+            actions.append((f"增补：在「{location}」写明{field}", identity, location))
+    supply_actions = [row["instruction"] for row in projected if row["action_kind"] == "supply"]
+    for index, supply in enumerate(supply_obligations(check, visible_file_ids=source["originals"])):
         document, part = supply["document"], supply.get("part_number")
         prefix = f"增补零件号 {part} 的" if part else "增补"
         if supply["kind"] == "missing":
@@ -374,9 +389,16 @@ def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...], s
         # When the obligation is not uniquely bound, it must not collapse
         # with an identically worded request from another check or position.
         identity = _supply_identity(source, check, supply) or ("unbound_supply", check["rule_item"]["id"], str(index))
-        actions.append((action, identity, _first_location(source, check)))
+        if index < len(supply_actions):
+            actions.append((supply_actions[index], identity, "本次提交的文件集"))
+        else:
+            actions.append((action, identity, _first_location(source, check)))
     if actions:
         return actions
+    if semantic.get("diagnostic_schema_version") is not None:
+        # With structured observations but no verified edit target, do not turn a
+        # read gap, hidden source or future point type into a supplier edit.
+        return []
     current = _plain((check.get("finding") or {}).get("suggestions") or "")
     # One executable sentence (PRD §2.11 六): the 审核项 names the requirement; its full clause text stays in 依据 and chapter 九.
     requirement = rule.get("category") or rule["id"]
@@ -428,6 +450,8 @@ def _remediation_items(source: dict) -> list[dict]:
         places = tuple(_located_evidence(source, check))
         for action, identity, location in _ng_actions(source, check):
             self_check = f"已写明{identity[2]}" if identity[0] == "missing_required_field" else label + "已满足"
+            if identity[0] == "diagnostic":
+                self_check = "已核对原件和条文要求；结论以复验为准"
             add(_level(check), location, action, label, self_check, identity, places)
     for warning in _warnings(source):
         basis, self_check = f"预检 {warning['code']} {warning['title']}", f"预检 {warning['code']}「{warning['title']}」不再出现"
@@ -456,6 +480,8 @@ def _remediation(source: dict) -> list:
     Only frozen results and the file's precheck warnings: no rewritten advice, no model call."""
     items = _remediation_items(source)
     if not items:
+        if _failed(source["audit"]):
+            return ["<p>仍有不符合项；现有证据未确定可具体指派的整改，请对照问题明细复核。</p>"]
         return ["<p>本次未发现问题项，无需整改。</p>"]
     marks = "①②③④⑤⑥⑦⑧⑨⑩"
     # Points at one location within one priority merge into one, numbered ①②③.
@@ -528,6 +554,8 @@ def _shanghai(value: str) -> datetime:
 
 def render_audit_pdf(source: dict) -> bytes:
     """No model calls, current document reads, human reviews or display edits."""
+    audit = source["audit"]
+    source = {**source, "audit": {**audit, "checks": report_checks(audit, source["originals"].keys())}}
     checked_on = _shanghai(source.get("audited_at") or source["generated_at"]).strftime("%Y-%m-%d")
     chapters = [
         Chapter(chapter_title(1, "结论摘要"), _summary(source)),

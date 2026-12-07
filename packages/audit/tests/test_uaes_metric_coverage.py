@@ -56,7 +56,13 @@ def test_count_and_indices_have_inclusive_bounds_and_independent_evidence(tmp_pa
     outcomes = (minimum_count_and_value(path), explicit_minimum_value(path))
     assert tuple(o.status for o in outcomes) == statuses
     assert all(o.evidence.sources for o in outcomes)
+    points = outcomes[0].diagnostic_points
+    assert [pt.field for pt in points] == (["读数次数"] if count < 125 else []) + (["Cpk"] if cpk < 1.33 else [])
+    for pt in points:
+        assert pt.kind == "out_of_range" and pt.value < pt.lower and pt.lower_inclusive and pt.upper is None
+        assert json.loads(pt.sources[0].locator)["cell"] == ("B5" if pt.field == "读数次数" else "B6")
     if ppk is None:
+        assert not outcomes[1].diagnostic_points  # absence is not a low measured index
         assert "没有给出Ppk" in outcomes[1].suggestions
 
 
@@ -96,6 +102,13 @@ def test_exact_spec_uses_fields_not_derived_endpoints(tmp_path):
     result = complete_key_agreement(path, audit_batch(图纸=drawing))
     assert result.status == "NG"
     assert "相同上下限" in result.suggestions
+    assert {pt.field for pt in result.diagnostic_points} == {"阀芯外径：名义值", "阀芯外径：上公差", "阀芯外径：下公差"}
+    for pt in result.diagnostic_points:
+        assert pt.kind == "mismatch" and pt.expected_role == "图纸" and pt.actual_role == "研究页"
+        expected, measured, *_ = (json.loads(link.locator) for link in pt.sources)
+        assert expected["file_version_id"] == drawing.stem and measured["file_version_id"] == path.name
+        assert expected["cell"] in {"C3", "D3", "E3"} and measured["cell"] in {"B1", "B2"}
+
     assert any(json.loads(s.locator).get("file_version_id") == drawing.stem for s in result.evidence.sources)
 
 

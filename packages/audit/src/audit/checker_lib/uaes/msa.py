@@ -11,7 +11,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from documents.excel import ExcelLoadError
 from documents.files.text_rows import pdf_page_text, scanned_pages
+from fitz import FileDataError
 
 from audit.checker_lib.uaes.control_plan import PlanFacts, operation_owners
 from audit.checker_lib.uaes.evidence import Place
@@ -1156,14 +1158,15 @@ class MsaFacts(TableRead):
                 problems.append(f"序号{serial}的量具编号两表不同（“{x or '空'}”与“{y or '空'}”）")
         return (None, "；".join(problems[:3]), []) if problems else (pairs, "", unreadable)
 
-    def _header_parts(self, item: Any, segments: list[_Segment]) -> tuple[list[str], list[Place]]:
-        """(the part numbers a plan's header writes above the table, where): after a part-number label in a cell (or
+    def _header_parts(self, item: Any, segments: list[_Segment]) -> tuple[list[str], list[Place], bool]:
+        """(the part numbers a plan's header writes above the table, where, whether a label was found): after a part-number label in a cell (or
         the cell right of it) above the heading on its sheet, and on a PDF in the text above the table on its page.
 
         A PDF header is outside the converted table, so its readable page text is read (the transcribed copy writes
         each header label and value on a line above the tables)."""
         numbers: dict[str, None] = {}
         places: list[Place] = []
+        labelled = False
 
         def take(value: str) -> bool:
             found = [atom for atom in sorted(parts_in(value)) if pair_identity(atom)]
@@ -1174,13 +1177,14 @@ class MsaFacts(TableRead):
             for (row, column), text in sorted(segment.grid.items()):
                 if not segment.top <= row < segment.header or (value := header_part_value(text)) is None:
                     continue
+                labelled = True
                 if not value:
                     column = next((c for c in range(column + 1, column + 9) if segment.grid.get((row, c))), 0)
                     value = segment.grid.get((row, column), "")
                 if column and take(value):
                     places.append(Place.of(f"“{segment.ws.title}”第{row}行表头", segment.ws, row, column))
         if not str(item.file_url).lower().endswith(".pdf"):
-            return list(numbers), places
+            return list(numbers), places, labelled
         import fitz
 
         # Every page the table runs over repeats its header (a converted sheet can hold rows of two pages).
@@ -1205,6 +1209,7 @@ class MsaFacts(TableRead):
                 for shown, text, bbox in lines:
                     if (value := header_part_value(text)) is None:
                         continue
+                    labelled = True
                     if not value:
                         # A label alone: its value is the next text right of it on the same line of the page.
                         beside = [entry for entry in lines if entry[0].x0 >= shown.x1 - 1 and abs((entry[0].y0 + entry[0].y1) - (shown.y0 + shown.y1)) < shown.height]
@@ -1219,7 +1224,7 @@ class MsaFacts(TableRead):
                     else:
                         source = evidence_source(version, {"kind": "pdf_region", "page": page_number, "bbox": bbox, "coordinate_system": "pdf_points_unrotated"}, value)
                     places.append(Place.at(f"第{page_number}页表头", source))
-        return list(numbers), places
+        return list(numbers), places, labelled
 
     def _read_list(
         self,
@@ -1243,10 +1248,9 @@ class MsaFacts(TableRead):
         # a scope or name column (适用范围, 产品名称) is not one.
         scope_headings = [_c(segment.headings.get(segment.columns["零件号"], "")) for segment in segments if "零件号" in segment.columns]
         in_table = any(id_columns.values()) or any(word in heading for heading in scope_headings for word in _PART_NUMBER_HEADING)
-        header_parts, header_places = ([], []) if in_table else self._header_parts(item, segments)
+        header_parts, header_places, header_labelled = ([], [], False) if in_table else self._header_parts(item, segments)
         first = plan[0]
-        self.cite(first.ws, first.header, first.columns["量具名称"])
-        self.cite(first.ws, first.header, first.columns["特性名称"])
+        heading_sources = tuple(self.facts.cite(first.ws, first.header, first.columns[role]) for role in ("量具名称", "特性名称"))
         # A list continued over pages repeats its heading: a heading cell one page's transcription could not read is
         # spelled by the same column on another page of that list.
         spelled: dict[int, dict[int, str]] = {}
@@ -1286,7 +1290,10 @@ class MsaFacts(TableRead):
                 numbers |= {segment_.grid.get((row_, c), "").strip() for c in own} | {atom for c in name_columns[id(segment_)] for atom in parts_in(segment_.grid.get((row_, c), ""))}
                 for c in (*own, *(name_columns[id(segment_)] if numbers else ())):
                     self.cite(segment_.ws, segment_.header, c)
-                    self.cite(segment_.ws, row_, c)
+                    observed = self.facts.cite(segment_.ws, row_, c)
+                    part_place = fields.get("零件号")
+                    if part_place is not None and part_place.cell == (segment_.ws, row_, c):
+                        part_place.source = observed
             part = next(iter(numbers)) if len(numbers) == 1 else ""
             part = part if _c(part) not in _PLACEHOLDERS | _DECLARED_NA else ""
             candidates: tuple[str, ...] = ()
@@ -1309,6 +1316,8 @@ class MsaFacts(TableRead):
             "sheet": first.ws.title,
             "where": self._list_where(plan) + (f"与{self._list_where(partner)}" if partner else ""),
             "header": first.header,
+            # Without a part/scope column, the inspected heading is the place to add one.
+            "identity_header": heading_sources if not header_labelled and "零件号" not in roles and not any(UNREADABLE in h for s in segments for h in s.headings.values()) else (),
             "columns": {role: next(s.columns[role] for s in segments if role in s.columns) for role in roles},
             "roles": {*roles, *(("零件号",) if header_parts else ())},
             "item": item,
@@ -1316,6 +1325,44 @@ class MsaFacts(TableRead):
             "places": header_places,
         }
         return found, table
+
+    def absent_plan_identity(self, rows: list[PlanRow], tables: list[dict]) -> tuple[EvidenceSource, ...]:
+        """Repair locations only if every active row actually lacks the required part/scope field.
+
+        A valid project name can satisfy MSA:1 without determining a part for MSA:6. A missing
+        formula result or an unlocated PDF cell is not an observed blank either.
+        """
+        if not rows or not tables or any(row.part_number or row.part_candidates or _c(row.values.get("零件号")) for row in rows):
+            return ()
+        item = tables[0]["item"]
+        if self.facts.coverage_gap(item):
+            return ()
+        # Reuse the reader's exact citations. Diagnostics must not manufacture a new check or
+        # turn a legacy NG/UNABLE into a conversion error merely to produce a more precise message.
+        sources: list[EvidenceSource] = []
+        for table in tables:
+            if "零件号" not in table["roles"]:
+                if not table["identity_header"]:
+                    return ()
+                sources.extend(table["identity_header"])
+        try:
+            if self.unread_pages(item):
+                return ()
+            for row in rows:
+                if "零件号" not in row.values:
+                    continue
+                place = row.fields.get("零件号")
+                if place is None or place.source is None or place.cell is None:
+                    return ()
+                ws, r, c = place.cell
+                if self.uncomputed(Sheet(self.scope, ws), r, c):
+                    return ()
+                sources.append(place.source)
+        except (OSError, ValueError, KeyError, GuardStop, ExcelLoadError, FileDataError):
+            return ()  # Original/uncached formula unavailable for attributing blame; keep the existing verdict.
+        if any(source.kind != "structure" or source not in self.facts.reads.sources for source in sources):
+            return ()
+        return tuple(sources)
 
     def list_part_heading(self, ctx: RuleContext, item: Any) -> bool:
         """Whether the part column `list_rows` reads in this special characteristic list is headed as a combined name and code."""
