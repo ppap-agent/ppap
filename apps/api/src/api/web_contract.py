@@ -1251,9 +1251,14 @@ class AuditReauditFile(AuditRecognitionFile):
     feishu_file_token: NotRequired[str]
 
 
+class AuditReauditSource(TypedDict):
+    kind: Literal["meego_work_item"]
+
+
 class AuditReauditInputs(TypedDict):
     predecessor_id: str
     customer_preference: str | None
+    source: NotRequired[AuditReauditSource]
     files: list[AuditReauditFile]
 
 

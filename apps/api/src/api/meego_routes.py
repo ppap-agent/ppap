@@ -482,13 +482,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         binding, listed = access
         return (principal, client_of(binding["plugin_id"]), binding["user_key"], item, listed), task
 
-    @app.get("/integrations/meego/tasks/{task_id}/web-materials", include_in_schema=False)
-    def meego_task_materials(task_id: str, request: Request) -> JSONResponse:
-        scoped = task_materials(task_id, request)
-        if isinstance(scoped, JSONResponse):
-            return scoped
-        (_, _, _, item, listed), task = scoped
-        versions = store.file_sources([row["file"]["id"] for row in task["files"]], "meego")
+    def material_package(context, version_ids, task_id=None):
+        _, _, _, item, listed = context
+        versions = store.file_sources(version_ids, "meego")
         prefix = item.object_ref() + "/"
         return JSONResponse(
             {
@@ -500,6 +496,39 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             },
             headers={"Cache-Control": "private, no-store"},
         )
+
+    @app.get("/integrations/meego/tasks/{task_id}/web-materials", include_in_schema=False)
+    def meego_task_materials(task_id: str, request: Request) -> JSONResponse:
+        scoped = task_materials(task_id, request)
+        if isinstance(scoped, JSONResponse):
+            return scoped
+        context, task = scoped
+        return material_package(context, [row["file"]["id"] for row in task["files"]], task_id)
+
+    def reaudit_materials(round_id: str, request: Request):
+        session = browser_session(request)
+        if isinstance(session, JSONResponse):
+            return session
+        try:
+            object_ref, versions = store.reaudit_meego_scope(session.principal, round_id)
+            item = WorkItemRef.parse(object_ref)
+        except (KeyError, ValueError):
+            return JSONResponse({"error": "access_denied"}, status_code=403)
+        access = browser_work_item(session, item)
+        if isinstance(access, JSONResponse):
+            return access
+        binding, listed = access
+        return (session.principal, client_of(binding["plugin_id"]), binding["user_key"], item, listed), versions
+
+    @app.get("/integrations/meego/rounds/{round_id}/web-materials", include_in_schema=False)
+    def meego_reaudit_materials(round_id: str, request: Request) -> JSONResponse:
+        scoped = reaudit_materials(round_id, request)
+        return scoped if isinstance(scoped, JSONResponse) else material_package(*scoped)
+
+    @app.post("/integrations/meego/rounds/{round_id}/web-materials", include_in_schema=False)
+    def meego_reaudit_import(round_id: str, body: dict, request: Request) -> JSONResponse:
+        scoped = reaudit_materials(round_id, request)
+        return import_web_material(scoped if isinstance(scoped, JSONResponse) else scoped[0], body)
 
     @app.post("/integrations/meego/tasks/{task_id}/web-materials", include_in_schema=False)
     def meego_task_import(task_id: str, body: dict, request: Request) -> JSONResponse:

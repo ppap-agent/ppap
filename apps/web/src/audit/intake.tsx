@@ -115,7 +115,7 @@ const pageFrames: Record<PageKind, {taskList: 'open' | 'folded' | 'none'; flow: 
   results: {taskList: 'open', flow: false, heading: 'page'},
   library: {taskList: 'none', flow: false, heading: 'frame'},
 }
-type IntakeDraft = {files: AuditTaskFile[]; uploads: UploadRow[]; customer: string; step: 'upload' | 'match'; predecessorId?: string}
+type IntakeDraft = {files: AuditTaskFile[]; uploads: UploadRow[]; customer: string; step: 'upload' | 'match'; predecessorId?: string; meegoReaudit?: 'choose' | 'selected'}
 const replacementRemovalReason = '本次使用补件替换；原件此前已选中'
 function reconcileReplacements(files: AuditTaskFile[]): AuditTaskFile[] {
   const replaced = new Set(files.filter(file => file.selection === 'selected' && file.replacement_of_file_version_id).map(file => file.replacement_of_file_version_id))
@@ -200,6 +200,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   function setCustomer(value: string) {customerInitialized.current = true; setCustomerReady(true); setCustomerState(value)}
   function initializeCustomer(value: string) {if (!customerInitialized.current) {customerInitialized.current = true; setCustomerReady(true); setCustomerState(value)}}
   const [predecessorId, setPredecessorId] = useState<string>()
+  const [meegoReaudit, setMeegoReaudit] = useState<'choose' | 'selected'>()
   function chooseReplacement(fileId: string, originalId: string) {
     setFiles(rows => {
       const original = rows.find(row => row.file.id === originalId && !row.replacement_of_file_version_id)
@@ -208,6 +209,8 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   }
   const [preparingReaudit, setPreparingReaudit] = useState(false)
   const [task, setTask] = useState<AuditTask | null>(null)
+  const meegoBound = Boolean(meegoReaudit || task?.source?.kind === 'meego_work_item')
+  const waitingForReauditSource = address.searchParams.has('fromRound') && !predecessorId
   const [tasks, setTasks] = useState<AuditTask[]>([])
   const [summaries, setSummaries] = useState<TaskSummary[]>([])
   const latestSummaries = useRef(summaries); latestSummaries.current = summaries
@@ -384,7 +387,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   function readCurrentRecognition() {
     if (!recognitionState) return
     const id = recognitionState.taskId, uploadId = activeUploadDraftId.current
-    const snapshot: IntakeDraft = {files: structuredClone(files), uploads: uploads.snapshot(), customer, step: 'upload', predecessorId}
+    const snapshot: IntakeDraft = {files: structuredClone(files), uploads: uploads.snapshot(), customer, step: 'upload', predecessorId, meegoReaudit}
     taskAddress(id); void recover(id)
     drafts.current.set(id, snapshot)
     if (uploadId) uploadDrafts.current.set(uploadId, {taskId: id})
@@ -452,7 +455,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   }
   function retainDraft() {
     if (workbench || recovery) return
-    const snapshot = {files: structuredClone(files), uploads: uploads.snapshot(), customer, step, predecessorId}
+    const snapshot = {files: structuredClone(files), uploads: uploads.snapshot(), customer, step, predecessorId, meegoReaudit}
     if (task) drafts.current.set(task.id, snapshot)
     else if (activeUploadDraftId.current) uploadDrafts.current.set(activeUploadDraftId.current, snapshot)
   }
@@ -493,6 +496,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         if (prior?.input.kind === 'local' && row.input.kind === 'local' && prior.input.file instanceof File && prior.input.sha256 === row.input.sha256) row.input = prior.input
       }
       setTask(null); setFiles(restored); setCustomer(value.customer_preference || ''); setPredecessorId(value.predecessor_id || undefined)
+      setMeegoReaudit(inherited?.source?.kind === 'meego_work_item' ? 'choose' : undefined)
       setStep('upload'); setError(''); uploads.restore(transfers)
       setPreparationStatus({id, phase: 'ready', message: ''})
       for (const row of transfers) uploads.read(row.id)
@@ -516,7 +520,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     if (!keepSurface) retainAuditAddress()
     if (window.parent !== window && !keepSurface) window.parent.postMessage({type: 'ppap-audit-task', task: id, report: null}, location.origin)
   }
-  function newTask() {restoreEpoch.current += 1; setRecovery(null); retainDraft(); clearReads(); activeTaskId.current = null; activeUploadDraftId.current = crypto.randomUUID(); setPreparationStatus({id: null, phase: 'idle', message: ''}); setFiles([]); setTask(null); setLocalFiles([]); setStep('upload'); customerInitialized.current = false; setCustomerReady(false); setCustomerState(''); setPredecessorId(undefined); setError(''); taskAddress(null)}
+  function newTask() {restoreEpoch.current += 1; setRecovery(null); retainDraft(); clearReads(); activeTaskId.current = null; activeUploadDraftId.current = crypto.randomUUID(); setPreparationStatus({id: null, phase: 'idle', message: ''}); setFiles([]); setTask(null); setLocalFiles([]); setStep('upload'); customerInitialized.current = false; setCustomerReady(false); setCustomerState(''); setPredecessorId(undefined); setMeegoReaudit(undefined); setError(''); taskAddress(null)}
   function taskResultsAddress() {
     const url = new URL(location.href)
     url.searchParams.delete('report'); url.searchParams.delete('packageRequest')
@@ -537,7 +541,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       if (epoch !== draftEpoch.current) return
       if (prepared.predecessor_id !== roundId) throw new Error('重审来源不一致。')
       // Carry files and ancestry, not a rule selection, into the new task.
-      setFiles(prepared.files); setCustomer(prepared.customer_preference || ''); setPredecessorId(roundId); setStep('upload')
+      setFiles(prepared.files); setCustomer(prepared.customer_preference || ''); setPredecessorId(roundId); setMeegoReaudit(prepared.source?.kind === 'meego_work_item' ? 'choose' : undefined); setStep('upload')
     } catch {if (epoch === draftEpoch.current) setError('未能查看原审核的固定输入。原任务没有改变，请返回原任务后重试。')}
     finally {setPreparingReaudit(false)}
   }
@@ -634,7 +638,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       if (recognition.get(draftId)) recognitionTargets.current.set(draftId, {epoch: draftEpoch.current, uploadId: draftId})
       if (saved) uploads.restore(saved.uploads)
       setTask(null); setFiles(structuredClone(saved?.files ?? [])); if (saved) setCustomer(saved.customer); else {customerInitialized.current = false; setCustomerReady(false); setCustomerState('')} setStep(saved?.step ?? 'upload'); setError('')
-      setPredecessorId(saved?.predecessorId)
+      setPredecessorId(saved?.predecessorId); setMeegoReaudit(saved?.meegoReaudit)
     }
   }
   const addressCurrent = useRef(restoreAddress)
@@ -647,7 +651,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     return () => {restoreEpoch.current += 1; window.removeEventListener('popstate', changed); window.removeEventListener(auditAddressChanged, remember); window.removeEventListener(ruleAddressChanged, followRule)}
   }, [])
   function receive(picked: File[]) {
-    if (!picked.length || !customerReady || confirmationLocked || inputLocked || recognizing || workbench) return
+    if (meegoBound || waitingForReauditSource || !picked.length || !customerReady || confirmationLocked || inputLocked || recognizing || workbench) return
     if (adapter.drive?.rootFolder) {setLocalFiles(picked); return}
     uploads.add(picked.map(file => ({kind: 'local', file}))); setError('')
   }
@@ -657,6 +661,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   }
   function receiveMeego(originals: AuditTaskFile['file'][], scope?: MeegoSelection) {
     if (!activeUploadDraftId.current) activeUploadDraftId.current = crypto.randomUUID()
+    if (scope?.replaceAll) setMeegoReaudit('selected')
     const available = new Set(scope?.available)
     setFiles(rows => {
       const versions = new Map(originals.map(file => [file.id, file]))
@@ -664,8 +669,8 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         const chosen = versions.delete(row.file.id)
         if (chosen && (row.selection === 'removed' || scope)) return {...row, selection: 'selected' as const, removal_reason: null}
         const uid = scope?.saved[row.file.id]
-        if (!uid || row.selection === 'removed') return row
-        return available.has(uid)
+        if (row.selection === 'removed' || !uid && !scope?.replaceAll) return row
+        return uid && available.has(uid)
           ? {...row, selection: 'unselected' as const, removal_reason: null}
           : {...row, selection: 'removed' as const, removal_reason: '该附件已不在当前飞书工作项'}
       })
@@ -747,11 +752,11 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     return () => {window.clearTimeout(timer); document.removeEventListener('visibilitychange', read)}
   }, [adapter, files, step, inputLocked])
   async function startMatching() {
-    if (blocked || confirmationLocked || inputLocked || recognitionNeedsCurrent || workbench || preparingMatch.current === draftEpoch.current) return
+    if (meegoReaudit === 'choose' || blocked || confirmationLocked || inputLocked || recognitionNeedsCurrent || workbench || preparingMatch.current === draftEpoch.current) return
     const key = task?.id || activeUploadDraftId.current || crypto.randomUUID()
     if (!task && !activeUploadDraftId.current) activeUploadDraftId.current = key
     if (!customerChosen) return
-    const epoch = draftEpoch.current, input = {files: structuredClone(files), customer, previous: task, predecessorId, ...(!task && meego ? {meego} : {})}
+    const epoch = draftEpoch.current, input = {files: structuredClone(files), customer, previous: task, predecessorId, ...(!task && meego && !meegoReaudit ? {meego} : {})}
     preparingMatch.current = epoch
     setPreparingMatchEpoch(epoch)
     let saved: components['schemas']['Draft'] | null = null
@@ -1087,7 +1092,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
   // Files that do not enter the audit, each with its reason once. Unmatched files are explained in their own confirm-rules section and are not repeated here.
   const shownMatchIds = new Set(shownMatchRows.filter(row => ['outside', 'unmatched', 'handle'].includes(sectionOf(row)) || !scope?.excluded_files.some(item => item.file_version_id === row.file.id)).map(row => row.file.id))
   const scopeReasons = new Map((task && !recognitionDirty ? scope?.excluded_files ?? [] : []).map(row => [row.file_version_id, row.reason]))
-  const excludedFiles = step === 'upload' ? task ? files.filter(row => row.selection === 'removed').map(row => ({id: row.file.id, name: row.file.original_filename, reason: row.removal_reason || '移除原因未提供'})) : []
+  const excludedFiles = step === 'upload' ? (task || meegoReaudit === 'selected') ? files.filter(row => row.selection === 'removed').map(row => ({id: row.file.id, name: row.file.original_filename, reason: row.removal_reason || '移除原因未提供'})) : []
     : files.filter(row => !shownMatchIds.has(row.file.id) && (row.selection !== 'selected' || scopeReasons.has(row.file.id))).map(row => ({id: row.file.id, name: row.file.original_filename,
       reason: scopeReasons.get(row.file.id) || (row.selection === 'removed' ? row.removal_reason : null) || (row.selection === 'unselected' ? '本次未选择，不进入审核' : '移除原因未提供')}))
   const removedList = (excludedFiles.length > 0 || step === 'upload' && removedTransfers.length > 0) && <section aria-label="已移除文件" className="space-y-2 border-t pt-4"><h2 className="text-sm font-semibold">已移除文件</h2><ul className="grid gap-2">
@@ -1099,7 +1104,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     const name = row.file.original_filename
     const statusId = `upload-file-status-${row.file.id}`
     const selectable = row.validation.state === 'valid'
-    const reaudit = Boolean(predecessorId) && row.selection === 'selected'
+    const reaudit = !meegoBound && Boolean(predecessorId) && row.selection === 'selected'
     const purpose = selectable && v4Mode && <Select value={row.reference_only ? 'reference' : 'target'} onValueChange={value => setPurpose(row.file.id, value)}><SelectTrigger size="sm" aria-label={`${name} 本轮用途`}><SelectValue/></SelectTrigger><SelectContent><SelectItem value="target" description="正式审核收费">待审文件</SelectItem><SelectItem value="reference" description="不单独审核或收费">比对资料</SelectItem></SelectContent></Select>
     const replacement = reaudit && (row.replacement_of_file_version_id || !row.rule_options?.length && !row.reference_only) && <Select value={row.replacement_of_file_version_id || 'new'} onValueChange={id => chooseReplacement(row.file.id, id)}><SelectTrigger size="sm" aria-label={`${name} 的补件关系`}><SelectValue/></SelectTrigger><SelectContent><SelectItem value="new">新增文件 · 重新匹配</SelectItem>{files.filter(other => other.file.id !== row.file.id && !other.replacement_of_file_version_id && (other.rule_options?.length || other.reference_only)).map(other => <SelectItem key={other.file.id} value={other.file.id} disabled={files.some(file => file.file.id !== row.file.id && file.selection === 'selected' && file.replacement_of_file_version_id === other.file.id)}>替换：{other.file.original_filename}</SelectItem>)}</SelectContent></Select>
     const status = uploadFileStatus(row)
@@ -1179,24 +1184,26 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         {!task && preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'saving' && <ReadSkeleton label="正在保存上传准备…" kind="inline"/>}
         {!task && preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'error' && <Alert variant="destructive"><AlertTitle>上传准备待确认</AlertTitle><AlertDescription><p>{preparationStatus.message}</p><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" onClick={() => void readPreparation(activeUploadDraftId.current!)}>读取准备记录</Button>{preparationStatus.conflict && <Button variant="outline" size="sm" onClick={() => {retainDraft(); void readPreparation(activeUploadDraftId.current!, true)}}>载入已保存资料</Button>}</div></AlertDescription></Alert>}
         <fieldset hidden={preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'reading'} disabled={inputLocked || preparingReaudit || foreign} className={preparationStatus.id === activeUploadDraftId.current && preparationStatus.phase === 'reading' ? 'hidden' : 'contents'}>
-        <input ref={input} disabled={!customerReady} type="file" className="sr-only" aria-label="选择审核文件" multiple accept={acceptedUploads(customer).accept} onChange={event => {receive(Array.from(event.target.files || [])); event.target.value = ''}}/>
+        <input ref={input} disabled={!customerReady || meegoBound || waitingForReauditSource} type="file" className="sr-only" aria-label="选择审核文件" multiple accept={acceptedUploads(customer).accept} onChange={event => {receive(Array.from(event.target.files || [])); event.target.value = ''}}/>
         {step === 'upload' ? <PageLayout narrow top={stepper} bottom={(uploadStatus || canStartRecognition || canViewResults) && <>
           {(uploadStatus || canStartRecognition || canViewResults) && <div className="flex flex-wrap items-center justify-end gap-3">
             <p role="status" className="mr-auto text-sm text-muted-foreground">{uploadStatus}</p>
-            {canStartRecognition && <Button disabled={recognizing || recognitionNeedsCurrent || Boolean(blocked) || inputLocked || confirmationLocked || meegoJourney && !meego} onClick={() => void startMatching()}>开始识别<Icon icon={iconArrowRight}/></Button>}
+            {canStartRecognition && <Button disabled={recognizing || recognitionNeedsCurrent || Boolean(blocked) || inputLocked || confirmationLocked || meegoReaudit === 'choose' || meegoJourney && !meego} onClick={() => void startMatching()}>开始识别<Icon icon={iconArrowRight}/></Button>}
             {canViewResults && <Button onClick={() => setStep('match')}>查看识别结果<Icon icon={iconArrowRight}/></Button>}
           </div>}
         </>}>
         {notices}
-        {step === 'upload' && <section aria-label="上传文件" data-dragging={dragging} className="rounded-lg border border-transparent bg-card transition-colors data-[dragging=true]:border-primary" onDragOver={event => {event.preventDefault(); setDragging(true)}} onDragLeave={event => {if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false)}} onDrop={event => {event.preventDefault(); setDragging(false); if (!meegoJourney && task?.source?.kind !== 'meego_work_item') receive(Array.from(event.dataTransfer.files))}}>
+        {step === 'upload' && <section aria-label="上传文件" data-dragging={dragging} className="rounded-lg border border-transparent bg-card transition-colors data-[dragging=true]:border-primary" onDragOver={event => {event.preventDefault(); setDragging(true)}} onDragLeave={event => {if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false)}} onDrop={event => {event.preventDefault(); setDragging(false); if (!meegoJourney && !meegoBound) receive(Array.from(event.dataTransfer.files))}}>
           <fieldset disabled={recognizing} className="min-w-0 space-y-5 p-6 max-xl:p-4">
           {surface === 'audit' && <CustomerMode key={draftEpoch.current} value={customer} ready={customerReady} options={customerChoices} adapter={adapter.customerDefaults} onInitialDefault={initializeCustomer} onRefresh={onRefreshCustomers} onChange={changeCustomer} coverage={coverageOf} typeSetMissing={value => customerTypeSetMissing(coverageSource, value)}/>}
           {task?.source?.kind === 'meego_work_item' && task.creator.mine && task.state === 'pending_confirm' &&
             <MeegoIntake key={task.id + ':' + task.input_revision} task={task} disabled={inputLocked || recognizing || confirmationLocked} prepared={false} onFiles={receiveMeego}/>}
-          {meegoJourney && !task && (meego ? <MeegoIntake key={meego.project_key + '/' + meego.work_item_type_key + '/' + meego.work_item_id}
+          {meegoReaudit && predecessorId && !task && <MeegoIntake key={predecessorId} round={{id: predecessorId, files}}
+            disabled={inputLocked || recognizing || confirmationLocked} prepared={meegoReaudit === 'selected'} onFiles={receiveMeego}/>}
+          {meegoJourney && !meegoReaudit && !task && (meego ? <MeegoIntake key={meego.project_key + '/' + meego.work_item_type_key + '/' + meego.work_item_id}
             item={meego} disabled={inputLocked || recognizing || Boolean(task)} prepared={files.length > 0} onFiles={receiveMeego}/>
             : <Alert variant="destructive"><AlertTitle>飞书工作项链接无效</AlertTitle><AlertDescription>请从原工作项重新打开，不会改审其他资料。</AlertDescription></Alert>)}
-          {!meegoJourney && task?.source?.kind !== 'meego_work_item' && <div className={compactUpload ? 'flex flex-wrap items-center gap-3 rounded-md border border-dashed border-primary-line px-4 py-3' : 'flex flex-col items-center gap-3 rounded-md border border-dashed border-primary-line bg-primary-soft/40 px-4 py-8 text-center'}>
+          {!meegoJourney && !meegoBound && !waitingForReauditSource && <div className={compactUpload ? 'flex flex-wrap items-center gap-3 rounded-md border border-dashed border-primary-line px-4 py-3' : 'flex flex-col items-center gap-3 rounded-md border border-dashed border-primary-line bg-primary-soft/40 px-4 py-8 text-center'}>
             <div className="flex flex-wrap items-center gap-2">
               {compactUpload && hasUploadWork && <span className="text-sm font-medium">继续添加</span>}
               {host.localFiles && <Button variant="outline" disabled={!customerReady} onClick={() => input.current?.click()}>选择本地文件</Button>}
@@ -1208,7 +1215,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
           </div>}
           {transferAttach.picker}
           {neededTypes.shown.length > 0 && <p className="text-sm text-muted-foreground">该客户需要：{neededTypes.shown.map(slot => slot.label).join('、')}{neededTypes.toggle && <Button variant="link" size="sm" aria-expanded={typesOpen} onClick={() => setTypesOpen(open => !open)}>{neededTypes.toggle}</Button>}</p>}
-          {(pendingTransfers.length > 0 || addedFiles.length > 0 || uploads.skipped.length > 0) && <section aria-label="已添加" className="space-y-2"><div className="flex flex-wrap items-baseline justify-between gap-2"><h2 className="text-sm font-medium">已添加</h2><AuditDurationEstimate count={pendingTransfers.length + addedFiles.length}/></div><ul className="grid gap-2">{pendingTransfers.map(row => <TransferItem key={row.id} row={row} {...transferActions}/>)}{addedFiles.map(row => uploadFile(row))}{uploads.skipped.map(row => <SkippedItem key={row.id} row={row} onDismiss={uploads.dismiss}/>)}</ul></section>}
+          {(meegoReaudit !== 'choose' || task) && (pendingTransfers.length > 0 || addedFiles.length > 0 || uploads.skipped.length > 0) && <section aria-label="已添加" className="space-y-2"><div className="flex flex-wrap items-baseline justify-between gap-2"><h2 className="text-sm font-medium">已添加</h2><AuditDurationEstimate count={pendingTransfers.length + addedFiles.length}/></div><ul className="grid gap-2">{pendingTransfers.map(row => <TransferItem key={row.id} row={row} {...transferActions}/>)}{addedFiles.map(row => uploadFile(row))}{uploads.skipped.map(row => <SkippedItem key={row.id} row={row} onDismiss={uploads.dismiss}/>)}</ul></section>}
           {exceptions.length > 0 && <section aria-label="异常文件" className="space-y-2"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-sm font-medium text-destructive">异常文件 · {exceptions.length} 份</h2><Button variant="outline" size="sm" onClick={() => exceptions.forEach(row => remove(row.file.id))}>全部移除</Button></div><ul className="grid gap-2">{exceptions.map(row => uploadFile(row, false))}</ul></section>}
           {removedList}
           </fieldset>

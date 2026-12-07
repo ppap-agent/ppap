@@ -2649,6 +2649,15 @@ export interface components {
             files: components["schemas"]["AuditReauditFile"][];
             /** Predecessor Id */
             predecessor_id: string;
+            source?: components["schemas"]["AuditReauditSource"];
+        };
+        /** AuditReauditSource */
+        AuditReauditSource: {
+            /**
+             * Kind
+             * @constant
+             */
+            kind: "meego_work_item";
         };
         /** AuditRecognitionInput */
         AuditRecognitionInput: {

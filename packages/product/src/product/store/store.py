@@ -1129,6 +1129,7 @@ class AuthStore:
         ).fetchall()
         return {
             "customer_preference": row[1],
+            "target": self._target_row(conn, "round_writeback_targets", "round_id", predecessor_id),
             "task_id": str(row[2]) if row[2] else None,
             "inputs": {
                 str(item[0]): {
@@ -1214,7 +1215,21 @@ class AuthStore:
                         **({"feishu_file_token": imported["file_token"]} if imported and imported.get("file_token") else {}),
                     }
                 )
-            return {"predecessor_id": predecessor_id, "customer_preference": source["customer_preference"], "files": files}
+            result = {"predecessor_id": predecessor_id, "customer_preference": source["customer_preference"], "files": files}
+            if (target := source["target"]) and target["provider"] == "meego" and target["object_kind"] == "work_item":
+                result["source"] = {"kind": "meego_work_item"}
+            return result
+
+    def reaudit_meego_scope(self, principal: Principal, predecessor_id: str) -> tuple[str, list[str]]:
+        """Resolve only the work item bound to an authorized previous audit."""
+        with self._conn() as conn:
+            source = self._reaudit_source(conn, principal, predecessor_id)
+            target = source["target"]
+            if not target or target["provider"] != "meego" or target["object_kind"] != "work_item":
+                raise KeyError("missing")
+            versions = list(source["inputs"])
+            self._prepared_items(conn, principal, [{"file_version_id": vid, "role": "reference"} for vid in versions])
+            return target["object_ref"], versions
 
     def create_audit_task(self, principal: Principal, body: dict, *, usage_policy=None, meego_first_target: str | None = None) -> dict:
         request_id = _as_uuid(str(body.get("request_id") or ""))
@@ -1378,7 +1393,12 @@ class AuthStore:
                 raise ValueError("idempotency_conflict")
             self._check_usage_policy(conn, principal, usage_policy)
             if predecessor:
-                self._reaudit_source(conn, principal, predecessor)
+                inherited = self._reaudit_source(conn, principal, predecessor)["target"]
+                if inherited and inherited["provider"] == "meego" and inherited["object_kind"] == "work_item":
+                    existing_target = self.draft_writeback(conn, task_id) if promoting else target
+                    if existing_target is not None and existing_target != inherited:
+                        raise ValueError("writeback_target_conflict")
+                    target = inherited
             day = cast(tuple, conn.execute("SELECT (now() AT TIME ZONE 'UTC')::date").fetchone())[0]
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"task-number:{principal.tenant_id}:{day}",))
             sequence = cast(tuple, conn.execute("SELECT COALESCE(MAX(task_sequence), 0) + 1 FROM product.audit_drafts WHERE tenant_id = %s AND task_day = %s", (principal.tenant_id, day)).fetchone())[
@@ -1536,15 +1556,6 @@ class AuthStore:
             if request_id and task.get("acceptance", {}).get("request_id") != _as_uuid(request_id):
                 queued = self._task_confirmation_receipt(conn, principal, task_id, request_id=_as_uuid(request_id))
                 task["acceptance"] = queued or {"request_id": _as_uuid(request_id), "state": "pending", "reason": None}
-            # Where the task came from, as a way back: a Feishu Project work item opens at its own address.
-            target = self._target_row(conn, "draft_writeback_targets", "draft_id", task_id)
-            if target and target["provider"] == "meego" and target["object_kind"] == "work_item":
-                from product.meego import WorkItemRef, work_item_url
-
-                try:
-                    task["source"] = {"kind": "meego_work_item", "url": work_item_url(self.settings, WorkItemRef.parse(target["object_ref"]))}
-                except ValueError:
-                    pass  # A reference that is not a work item address gives no way back; the task itself still reads.
             return task
 
     def _notification_preference(self, conn, draft: dict) -> dict:
@@ -2383,6 +2394,15 @@ class AuthStore:
             "deep_mode": draft["deep_mode"],
             "deep_mode_option": self._deep_mode_option(conn, principal.tenant_id),
         }
+        # Where the task came from, as a way back: a Feishu Project work item opens at its own address.
+        target = self.draft_writeback(conn, task_id)
+        if target and target["provider"] == "meego" and target["object_kind"] == "work_item":
+            from product.meego import WorkItemRef, work_item_url
+
+            try:
+                task["source"] = {"kind": "meego_work_item", "url": work_item_url(self.settings, WorkItemRef.parse(target["object_ref"]))}
+            except ValueError:
+                pass  # A reference that is not a work item address gives no way back; the task itself still reads.
         if draft["predecessor_id"]:
             task["predecessor_id"] = str(draft["predecessor_id"])
             previous = conn.execute(
@@ -2574,9 +2594,13 @@ class AuthStore:
                 FROM product.audit_drafts d
                 JOIN product.resources resource ON resource.id = d.id AND resource.tenant_id = d.tenant_id AND resource.kind = 'audit_draft'
                 LEFT JOIN product.audit_rounds r ON r.source_draft_id = d.id AND r.tenant_id = d.tenant_id
+                LEFT JOIN product.draft_writeback_targets w ON w.draft_id = d.id
+                LEFT JOIN product.round_writeback_targets inherited
+                    ON inherited.round_id = COALESCE(r.id, d.predecessor_id) AND inherited.provider = 'meego' AND inherited.object_kind = 'work_item'
                 WHERE d.tenant_id = %s AND d.task_fingerprint IS NOT NULL
                 AND (%s = '' OR EXISTS (SELECT 1 FROM product.draft_items i JOIN product.file_versions f ON f.id = i.file_version_id WHERE i.draft_id = d.id AND f.original_filename ILIKE %s))
-                AND (%s = '' OR EXISTS (SELECT 1 FROM product.draft_writeback_targets w WHERE w.draft_id = d.id AND w.provider = %s AND w.object_kind = %s AND w.object_ref = %s))
+                AND (%s = '' OR (COALESCE(w.provider, inherited.provider), COALESCE(w.object_kind, inherited.object_kind),
+                    COALESCE(w.object_ref, inherited.object_ref)) = (%s, %s, %s))
                 ) """
                 + selector,
                 (principal.tenant_id, q, needle, *target_filter, *params),
@@ -4170,9 +4194,7 @@ class AuthStore:
             return cast(dict, self._round_public(conn, str(existing[0])))
         target = self.draft_writeback(conn, task_id)
         if target is None and predecessor_id:
-            # A reaudit draft does not repeat the work-item binding. The new round
-            # still writes back to the previous round's object, so that object is
-            # the one whose attachments must still match.
+            # Other integrations retain their existing round-only inheritance.
             target = self._target_row(conn, "round_writeback_targets", "round_id", predecessor_id)
         if target and target["provider"] == "meego":
             # The reviewed inputs and this check use the same locked task revision.
@@ -4731,7 +4753,19 @@ class AuthStore:
                 self.save_draft_writeback(conn, str(draft["id"]), target)
 
     def draft_writeback(self, conn, draft_id: str) -> dict | None:
-        return self._target_row(conn, "draft_writeback_targets", "draft_id", draft_id)
+        stored = self._target_row(conn, "draft_writeback_targets", "draft_id", draft_id)
+        if stored:
+            return stored
+        # Read pre-existing drafts without rewriting their history. New reaudits
+        # persist the inherited target at creation.
+        row = conn.execute(
+            """SELECT w.object_ref FROM product.audit_drafts d
+               LEFT JOIN product.audit_rounds r ON r.source_draft_id = d.id AND r.tenant_id = d.tenant_id
+               JOIN product.round_writeback_targets w ON w.round_id = COALESCE(r.id, d.predecessor_id)
+               WHERE d.id = %s AND w.provider = 'meego' AND w.object_kind = 'work_item'""",
+            (draft_id,),
+        ).fetchone()
+        return {"provider": "meego", "object_kind": "work_item", "object_ref": row[0]} if row else None
 
     def round_writeback(self, round_id: str) -> dict | None:
         parsed = _as_uuid(round_id)
