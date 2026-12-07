@@ -8,7 +8,8 @@ from audit.checker_lib.uaes.material_spec import DRAWING, ISIR, exact, material_
 from audit.checker_lib.uaes.materials import own_drawings, untyped_drawings
 from audit.checker_lib.uaes.visual import controlled_stamp, transcribe_field
 from audit.clauses import Verdict, clause, na, ng, ok, unable
-from audit.contracts import AuditInput, GroupContextInput
+from audit.contracts import AuditInput, EvidenceSource, GroupContextInput, MismatchPoint
+from audit.tools.audit_diagnostics import condition_failure, diagnosed, visual_witnesses
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files, version_of
 from audit.tools.records import single
 from audit.tools.rules import rule_all
@@ -19,6 +20,11 @@ from documents.original import Original
 def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verdict:
     reads = OriginalReads(doc)
     stamp = controlled_stamp(doc, batch.by_audit_id[doc.file_version_id], reads, unreadable_fails=True)
+    if stamp.status == "NG":
+        # The unrecognisable-imprint case has a different predicate than proved absence.
+        sources = visual_witnesses(reads.sources, "controlled_stamp", False)
+        if sources:
+            stamp = diagnosed(stamp, condition_failure(point_id="controlled-imprint", requirement="受控印章", observation=stamp.reason, sources=sources), complete=True)
     counterparts: dict[Literal["图纸", "ISIR材料报告"], list[AuditInput]] = {
         "图纸": related_files(batch, doc.file_version_id, DRAWING, customer="UAES"),
         "ISIR材料报告": related_files(batch, doc.file_version_id, ISIR, customer="UAES"),
@@ -37,7 +43,7 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
 
     def finish(grade: Verdict) -> Verdict:
         reason = f"材料规范受控章：{stamp.reason.rstrip('。')}；牌号：{grade.reason.rstrip('。')}{others}。"
-        whole = rule_all(Verdict(stamp.status, stamp.reason, None), Verdict(grade.status, grade.reason, None))
+        whole = rule_all(replace(stamp, evidence=None), replace(grade, evidence=None))
         return replace(whole, reason=reason, evidence=reads.evidence, scope=reads.scope, priority="P1")
 
     if not any(counterparts.values()):
@@ -57,6 +63,7 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
     matched, unread, failures, reminders = [], [], [], []
     # Standards written only by the counterparts (the specification writes none): they must not name two different ones.
     written: dict[str, list[str]] = {}
+    standard_sources: dict[str, list[EvidenceSource]] = {}
     for typ, items in counterparts.items():
         for item in items:
             source = typ + original_name(item)
@@ -82,26 +89,54 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
                     # A second, structurally different record cannot be
                     # identified solely from a grade or standard in isolation.
                     record = None
-            if record is None or grade is None or record[0] is None:
+            if record is None or grade is None:
                 unread.append(source)
                 continue
             ref_grade, ref_standard = record
+            if ref_grade is None:
+                unread.append(source)
+                continue
             displayed = f"{source}牌号“{ref_grade}”、执行标准“{ref_standard or '未写'}”"
+
+            def disagree(key: str, label: str, left: str, right: str, reason: str) -> Verdict:
+                left_sources = own.operand(key, left, expected)
+                right_sources = observed.operand(key, right, record)
+                point = None
+                if left_sources and right_sources and left_sources[0].locator != right_sources[0].locator:
+                    point = MismatchPoint(
+                        point_id=f"{key}:{version_of(item)}",
+                        field=label,
+                        expected_role="材料规范",
+                        actual_role=typ,
+                        expected=left,
+                        actual=right,
+                        sources=(left_sources[0], right_sources[0], *left_sources[1:], *right_sources[1:]),
+                    )
+                return diagnosed(ng(reason, None), point, complete=True)
+
             if ref_grade != grade:
-                failures.append(ng(f"{shown}，与{displayed}的牌号不一致", None))
+                failures.append(disagree("grade", "材料牌号", grade, ref_grade, f"{shown}，与{displayed}的牌号不一致"))
             elif standard is not None and ref_standard is not None and ref_standard != standard:
                 # The same number with a different year is a different standard.
-                failures.append(ng(f"{shown}，与{displayed}的执行标准号不同，牌号须在同一执行标准下才算同一材料", None))
+                failures.append(disagree("standard", "执行标准", standard, ref_standard, f"{shown}，与{displayed}的执行标准号不同，牌号须在同一执行标准下才算同一材料"))
             else:
                 matched.append(source)
                 if standard is not None and ref_standard is None and typ == "图纸":
                     reminders.append(f"提醒：执行标准号只有一侧写了（材料规范写了“{standard}”，{source}只写了牌号）")
                 elif standard is None and ref_standard is not None:
                     written.setdefault(ref_standard, []).append(source)
+                    standard_sources.setdefault(ref_standard, []).extend(observed.operand("standard", ref_standard, record))
                     reminders.append(f"提醒：执行标准号只有一侧写了（材料规范只写了牌号，{source}写了“{ref_standard}”）")
     if len(written) > 1:
         listed = "；".join(f"{'、'.join(sources)}写“{value}”" for value, sources in written.items())
-        failures.append(ng(f"{shown}；各份文件写出的执行标准号不止一个（{listed}），牌号不能算一致", None))
+        sources = tuple(s for value in written for s in standard_sources[value]) if all(standard_sources.values()) else ()
+        failures.append(
+            diagnosed(
+                ng(f"{shown}；各份文件写出的执行标准号不止一个（{listed}），牌号不能算一致", None),
+                condition_failure(point_id="peer-standards", requirement="关联材料文件执行标准一致", observation=listed, sources=sources),
+                complete=True,
+            )
+        )
     if unavailable:
         unread.append("已提交但无法读取的关联原件")
     if open_drawing:
@@ -109,6 +144,6 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
     if unread:
         failures.append(unable(f"{shown}；{'、'.join(unread)}未定位到可唯一对照的牌号与标准字段，不能按全文包含判相同", None))
     if failures:
-        return finish(rule_all(*(Verdict(item.status, item.reason, None) for item in failures)))
+        return finish(rule_all(*(replace(item, evidence=None) for item in failures)))
     note = "；" + "；".join(dict.fromkeys(reminders)) if reminders else ""
     return finish(ok(f"{shown}与{'、'.join(matched)}的材料牌号一致{note}", None))

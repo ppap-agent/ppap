@@ -89,3 +89,13 @@ def test_cross_file_blocker_in_pdf_uses_only_the_rounds_authorized_matching_link
     edge["dependency_point_id"] = "unrelated"
     (projected,) = report_checks(pdf_audit, {"plan", "report"})[0]["diagnostic_actions"]
     assert projected["dependency_resolved"] is False and "dependency_file_version_id" not in projected
+
+
+def test_proved_compound_constraint_explains_observation_without_edit_or_hidden_evidence():
+    a, b = evidence("a", "B2", "草稿"), evidence("b", "G7", "草稿")
+    point = {"point_id": "approval", "kind": "condition_failed", "requirement": "两份文件至少有一份已批准", "observation": "两份均仍为草稿", "sources": [a, b]}
+    assert project_diagnostic_actions(check(point, [a, b]), visible_file_ids=["a"], target_file_version_id="a") == []
+    (action,) = project_diagnostic_actions(check(point, [a, b]), visible_file_ids=["a", "b"], target_file_version_id="a")
+    assert action["action_kind"] == "verify" and action["sources"] == [a, b]
+    assert "至少有一份" in action["instruction"] and "均仍为草稿" in action["instruction"]
+    assert project_diagnostic_actions(check(point, [a, b], "UNABLE"), visible_file_ids=["a", "b"], target_file_version_id="a") == []

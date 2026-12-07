@@ -17,6 +17,7 @@ from typing import Any, Iterator
 from documents.files.text_rows import scanned_pages
 from documents.original import Original
 
+from audit.checker_lib.uaes.diagnostic_sites import native_range_site
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED
 from audit.checker_lib.uaes.resources.sample_history import RESOURCE
@@ -92,6 +93,28 @@ class HistoryTables:
         if len(self.citations) < 40 and source not in self.citations:
             self.citations.append(source)
             self.scope.record_execution()
+
+    def inspected(self, sheet: Sheet, first: int, last: int) -> tuple[EvidenceSource, ...]:
+        """A searched native region, not an invented cell for a field with no column. Converted cells are not PDF positions."""
+        source = native_range_site(self.doc, sheet.title, first, 1, max(first, last), max(1, sheet.ws.max_column))
+        return self._witness(source) if source is not None else ()
+
+    def header_witnesses(self, header: HistoryHeader) -> tuple[EvidenceSource, ...]:
+        """The complete set of written labels is the witness; no guessed column for an absent label."""
+        return tuple(source for column, value in header.written for source in self.witness(Place.of(value, header.sheet, header.row, column)))
+
+    def witness(self, place: Place) -> tuple[EvidenceSource, ...]:
+        if place.cell is None or self.doc.path.suffix.lower() == ".pdf":
+            return ()
+        sheet, row, column = place.cell
+        locator, value = cited_cell(self.scope, sheet.ws, row, column)
+        return self._witness(evidence_source(self.doc.file_version_id, locator, " ".join(("" if value is None else str(value)).split())))
+
+    def _witness(self, source: EvidenceSource) -> tuple[EvidenceSource, ...]:
+        # Scope sampling in cite() must not evict the actual counterexample.
+        if source not in self.citations:
+            self.citations.append(source)
+        return (source,)
 
     def named(self, place: Place) -> str:
         if place.cell is not None:

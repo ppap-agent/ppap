@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -304,27 +305,28 @@ def _freeze_points(row: dict, references: Sequence[str], rule_text: str) -> None
     if not points and not row.get("diagnostic_complete"):
         return
     observed = (row.get("evidence") or {}).get("sources") or []
-    keys = set()
+    counts = Counter(point["point_id"] for point in points)
+    valid_points = []
     structured_defect = bool(row.get("supply") or row.get("supply_needs"))
-    valid = not row.get("diagnostic_rejected")
     for point in points:
         gap = point["kind"] in {"unread", "rule_underspecified", "blocked_by"}
-        valid = valid and point["point_id"] not in keys and (row["status"] == "NG" or gap and row["status"] in {"UNABLE", "ERR"})
-        structured_defect |= not gap
+        if counts[point["point_id"]] != 1 or not (row["status"] == "NG" or gap and row["status"] in {"UNABLE", "ERR"}):
+            continue
         if point["kind"] in {"out_of_range", "rule_underspecified"} and point["rule_quote"] not in rule_text:
-            valid = False
-        keys.add(point["point_id"])
+            continue
         for source in point["sources"]:
             try:
                 loc = json.loads(source["locator"])
             except (ValueError, TypeError):
-                loc = None
+                break
             if source not in observed or not isinstance(loc, dict) or loc.get("file_version_id") not in references:
-                valid = False
-    if row.get("diagnostic_complete") and row["status"] in {"NG", "UNABLE", "ERR"}:
-        valid = valid and (structured_defect if row["status"] == "NG" else bool(points))
-    if not valid:
-        row.update(diagnostic_points=[], diagnostic_complete=False, diagnostic_rejected=True)
+                break
+        else:
+            valid_points.append(point)
+            structured_defect |= not gap
+    complete = not row.get("diagnostic_complete") or row["status"] not in {"NG", "UNABLE", "ERR"} or (structured_defect if row["status"] == "NG" else bool(valid_points))
+    if len(valid_points) != len(points) or not complete or row.get("diagnostic_rejected"):
+        row.update(diagnostic_points=valid_points, diagnostic_complete=False, diagnostic_rejected=True)
 
 
 def validate_results(results: Sequence[AuditResultItem | dict], *, target: FrozenTarget, inputs: Sequence[FrozenInput]) -> dict:

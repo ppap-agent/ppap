@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Mapping
 from typing import Literal, cast
 
@@ -246,7 +247,7 @@ def checker_response(
                 if points:
                     semantic["diagnostic_schema_version"] = "1"
                     semantic["diagnostic_points"] = points
-                    semantic["diagnostic_complete"] = matched_result.diagnostic_complete
+                    semantic["diagnostic_complete"] = matched_result.diagnostic_complete and len(points) == len(matched_result.diagnostic_points)
             # Level and its override are report facts; the verdict is unchanged.
             if matched_result and matched_result.status == "NG" and status == "NG":
                 if matched_result.severity:
@@ -543,6 +544,22 @@ def _checker_finding(
     return cast(Literal["PASS", "NG", "ERR", "UNABLE", "NA"], status), suggestions, incomplete, sources
 
 
+_OBSERVATION_KEYS = frozenset({"engine", "fact", "image_index", "coverage", "observed_value", "reported_value", "read_region", "observations"})
+
+
+def _checker_locator(value: dict) -> dict | None:
+    """Project only coordinates, never provider metadata, to any customer surface."""
+    location = {key: val for key, val in value.items() if key not in _OBSERVATION_KEYS}
+    if location.get("kind") == "pdf_region":
+        if set(location) != {"kind", "page", "bbox", "coordinate_system"} or location["coordinate_system"] != "pdf_points_unrotated":
+            return None
+        region = location["bbox"]
+        if not isinstance(region, list) or len(region) != 4 or any(type(n) not in {int, float} for n in region) or not (region[0] < region[2] and region[1] < region[3]):
+            return None
+        return public_locator({"kind": "pdf_page", "page": location["page"], "region": region})
+    return public_locator(location)
+
+
 def _public_source(source, *, fallback_version: str, file_facts: Mapping[str, tuple[str, str]], frozen_sha256: Mapping[str, str] | None = None) -> dict | None:
     """Publish only a typed locator for a file that belongs to this round.
 
@@ -567,7 +584,7 @@ def _public_source(source, *, fallback_version: str, file_facts: Mapping[str, tu
         version = value.pop("file_version_id", "")
         if not isinstance(version, str):
             return None
-        parsed = public_locator(value)
+        parsed = _checker_locator(value)
     else:
         parsed = _pdf_page_locator(locator)
         version = parsed.pop("file_version_id") if parsed is not None else ""
@@ -605,31 +622,28 @@ def _checked_diagnostic_points(
     file_facts: Mapping[str, tuple[str, str]],
     frozen_sha256: Mapping[str, str],
 ) -> list[dict]:
-    """Only publish a complete presentation of the points the checker returned.
-
-    A malformed or unbound point does not invalidate the existing verdict, nor
-    authorize a partial typed projection that might hide another defect.
-    """
-    seen: set[str] = set()
+    """Publish independent, located points; the caller retains the full original finding when partial."""
+    counts = Counter(point.point_id for point in points)
     published = []
     for point in points:
-        if point.point_id in seen or status == "UNABLE" and point.kind not in {"blocked_by", "unread", "rule_underspecified"}:
-            return []
-        if point.kind == "rule_underspecified" and point.rule_quote not in rule_text:
-            return []
+        if counts[point.point_id] != 1 or status == "UNABLE" and point.kind not in {"blocked_by", "unread", "rule_underspecified"}:
+            continue
+        if point.kind in {"rule_underspecified", "out_of_range"} and point.rule_quote not in rule_text:
+            continue
         checked = []
         for witness in point.sources:
             anchor = _public_source(witness, fallback_version=target_version, file_facts=file_facts, frozen_sha256=frozen_sha256)
             if anchor is None or anchor not in cited:
-                return []
+                break
             if point.kind == "missing_required_field" and anchor["file_version_id"] != target_version:
-                return []
-            if anchor not in checked:
-                checked.append(anchor)
-        if not checked or point.kind == "mismatch" and len(checked) < 2:
-            return []
-        seen.add(point.point_id)
-        published.append({**point.model_dump(mode="json", exclude={"sources"}, exclude_none=True), "sources": checked})
+                break
+            checked.append(anchor)
+        else:
+            # Compare operand slots before deduplication; a unit source cannot replace an operand.
+            if point.kind == "mismatch" and not any(checked[0][key] != checked[1][key] for key in ("file_version_id", "locator")):
+                continue
+            distinct_sources = [source for index, source in enumerate(checked) if source not in checked[:index]]
+            published.append({**point.model_dump(mode="json", exclude={"sources"}, exclude_none=True), "sources": distinct_sources})
     return published
 
 

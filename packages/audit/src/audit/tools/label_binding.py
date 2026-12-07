@@ -55,15 +55,22 @@ def bound_title(data: dict, titles: Collection[str]) -> tuple[dict, str] | None:
     return next(((loc, text) for text, loc in located_text(data) if loc == location), None)
 
 
-def named_membership(form, name: str, *, included: tuple[str, ...], excluded: tuple[str, ...], scopes: tuple[str, ...], negative_predicates: tuple[str, ...], witness) -> bool | None:
+def named_membership(
+    form, name: str, *, included: tuple[str, ...], excluded: tuple[str, ...], scopes: tuple[str, ...], negative_predicates: tuple[str, ...], witness, excluded_witness=None
+) -> bool | None:
     """Read a named member from explicit lists and exact subject+predicate statements.
     A missing assertion or contradictory assertions cannot establish either polarity."""
     target = compact(name)
 
-    def contains(aliases):
-        return any(compact(member) == target for value in form.field_values(aliases, witness) for member in re.split(r"[、;；\n]", value))
+    def contains(value):
+        return any(compact(member) == target for member in re.split(r"[、;；\n]", value))
 
-    yes, no = contains(included), contains(excluded)
+    def cite_exclusion(value, locator, excerpt):
+        if excluded_witness is not None and contains(value):
+            excluded_witness(locator, excerpt)
+
+    yes = any(map(contains, form.field_values(included, witness)))
+    no = any(map(contains, form.field_values(excluded, witness, bind=cite_exclusion)))
     negatives = {target + compact(predicate) for predicate in negative_predicates}
     for text, loc in form.entries:
         for sentence in re.split(r"[；;。\n]", text):
@@ -72,4 +79,6 @@ def named_membership(form, name: str, *, included: tuple[str, ...], excluded: tu
             if words in negatives or delim and label in scopes and statement in negatives:
                 no = True
                 witness(loc, sentence)
+                if excluded_witness is not None:
+                    excluded_witness(loc, sentence)
     return None if yes == no else yes

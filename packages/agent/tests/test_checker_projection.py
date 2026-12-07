@@ -247,3 +247,86 @@ def test_point_projection_refuses_unbound_evidence_duplicate_ids_and_unproven_fi
     assert not _checked_diagnostic_points((unclear,), status="UNABLE", rule_text="核对全部", **kwargs)
     assert _checked_diagnostic_points((unclear,), status="UNABLE", rule_text="核对范围内全部", **kwargs)
     assert not _checked_diagnostic_points((field.model_copy(update={"sources": (outside,)}),), status="NG", **kwargs)
+
+
+def test_run_projector_keeps_located_sibling_and_sanitizes_reader_metadata():
+    from agent.mapping import checker_response
+    from agent.protocol import ExecuteRequest, FrozenFile
+    from audit.contracts import AuditEvidence, AuditResultItem, ConditionFailedPoint, EvidenceSource
+
+    receipt = EvidenceSource(
+        kind="visual",
+        locator='{"kind":"pdf_region","file_version_id":"version-1","page":2,"bbox":[1,2,30,40],"coordinate_system":"pdf_points_unrotated","fact":"stamp"}',
+        excerpt="已读印迹不符合",
+    )
+    unsupported = EvidenceSource(kind="structure", locator='{"kind":"provider_crop","file_version_id":"version-1","page":3}')
+    points = tuple(
+        ConditionFailedPoint(point_id=point_id, requirement="要求实质标记", observation="实质条件未满足", sources=(source,))
+        for point_id, source in [("standalone", receipt), ("unpublishable", unsupported)]
+    )
+    result = AuditResultItem(
+        clause_id="A",
+        classification="范围",
+        item="范围",
+        priority="P0",
+        status="NG",
+        suggestions="两项分别核实",
+        evidence=AuditEvidence(required="visual", used="visual", source_format="pdf", prepared_format="pdf", sources=(receipt, unsupported)),
+        diagnostic_points=points,
+        diagnostic_complete=True,
+    )
+    frozen = FrozenFile(
+        file_version_id="version-1",
+        file_id="file-1",
+        role="target",
+        filename="target.pdf",
+        sha256="a" * 64,
+        rule_version_id="rule-1",
+        rule_body={"rules": [{"id": "A", "category": "范围", "rule_to_check": "要求实质标记"}]},
+    )
+    response = checker_response(
+        ExecuteRequest(protocol_revision="test", round_id="round-1", files=[frozen], executor="ppap-checker-core", executor_revision="rev", job_id="job-1"),
+        [(frozen, [result])],
+    )
+    finding = response.findings[0]
+    assert finding.status == "NG" and finding.suggestions == "两项分别核实"
+    semantic = finding.locator["semantic"]
+    assert not semantic["diagnostic_complete"]
+    (point,) = semantic["diagnostic_points"]
+    assert point["point_id"] == "standalone"
+    assert point["sources"][0]["locator"] == {"kind": "pdf_page", "page": 2, "region": [1, 2, 30, 40]}
+
+
+def test_actual_wrong_photo_carrier_reaches_remediation_with_original_header_location(tmp_path):
+    from hashlib import sha256
+
+    from agent.mapping import checker_response
+    from agent.protocol import ExecuteRequest, FrozenFile
+    from audit.checker_core import FrozenInput, FrozenTarget, RuleBinding, validate_results
+    from audit.checkers.uaes.U13.checker import clause_1
+    from documents.diagnostic_actions import project_diagnostic_actions
+    from documents.location import location_label
+    from documents.original import Original
+    from PIL import Image
+
+    path = tmp_path / "原件照片.jpg"
+    Image.new("L", (3, 5)).save(path, format="GIF")
+    digest = sha256(path.read_bytes()).hexdigest()
+    version = "round-photo"
+    rules = {"rules": [{"id": "PHOTO:1", "category": "样品照片", "rule_to_check": "接受 jpg／jpeg、png、bmp 或 tif／tiff。"}]}
+    raw = clause_1(Original(version, path))
+    frozen = FrozenInput(version, digest, "target", path.name)
+    target = FrozenTarget(version, "rule-1", "photo", "a" * 64, rules, RuleBinding("photo", "b" * 64, {"PHOTO:1": "checker:clause_1"}, "c" * 64))
+    findings = validate_results([raw], inputs=[frozen], target=target)["findings"]
+    published = FrozenFile(file_version_id=version, file_id="file-photo", role="target", filename=path.name, sha256=digest, rule_version_id="rule-1", rule_body=rules)
+    response = checker_response(
+        ExecuteRequest(protocol_revision="test", round_id="round-1", files=[published], executor="ppap-checker-core", executor_revision="rev", job_id="job-1"),
+        [(published, findings)],
+    )
+    finding = response.findings[0].model_dump()
+    evidence = finding["locator"]["semantic"]["sources"]
+    assert finding["status"] == "NG"
+    assert (locator := evidence[0]["locator"]) == {"kind": "file_version", "bytes": "0-15"}
+    assert location_label(locator).startswith("文件头")
+    (action,) = project_diagnostic_actions({"finding": finding, "evidence": evidence}, visible_file_ids={version}, target_file_version_id=version)
+    assert action["action_kind"] == "verify" and "GIF" in action["instruction"]

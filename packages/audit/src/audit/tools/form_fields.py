@@ -75,11 +75,17 @@ class FormFields:
         self.raw, self._witness = raw, witness
         self.failed: list[str] = []
         self.unknown: list[str] = []
+        self.issues: list[tuple[str, str, bool | None, str]] = []
+
+    def issue(self, name: str, label: str, satisfied: bool | None, reason: str) -> None:
+        """Keep the field identity at the decision site, not reconstructed from the displayed reason."""
+        self.issues.append((name, label, satisfied, reason))
+        (self.failed if satisfied is False else self.unknown).append(reason)
 
     def require(self, name: str, label: str, test: Callable[..., FieldRead[T]], **parameters: Any) -> T | None:
         outcome = test(self.raw.get(name) or {}, label, **parameters)
         if outcome.excerpt is not None:
             self._witness(name, outcome.excerpt)
         if outcome.satisfied is not True:
-            (self.failed if outcome.satisfied is False else self.unknown).append(outcome.reason)
+            self.issue(name, label, outcome.satisfied, outcome.reason)
         return outcome.value

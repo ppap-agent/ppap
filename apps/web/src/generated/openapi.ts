@@ -2389,7 +2389,7 @@ export interface components {
             /** Location Gap */
             location_gap: string | null;
             /** Locator */
-            locator: components["schemas"]["XlsxCellLocator"] | components["schemas"]["XlsxRangeLocator"] | components["schemas"]["PdfBlockLocator"] | components["schemas"]["PdfPageLocator"] | components["schemas"]["PdfCellLocator"] | components["schemas"]["DocxParagraphLocator"] | components["schemas"]["DocxCellLocator"] | null;
+            locator: components["schemas"]["XlsxCellLocator"] | components["schemas"]["XlsxRangeLocator"] | components["schemas"]["PdfBlockLocator"] | components["schemas"]["PdfPageLocator"] | components["schemas"]["PdfCellLocator"] | components["schemas"]["DocxParagraphLocator"] | components["schemas"]["DocxCellLocator"] | components["schemas"]["FileVersionLocator"] | null;
             /**
              * Rendition
              * @enum {string}
@@ -3829,7 +3829,7 @@ export interface components {
             /** Label */
             label: string;
             /** Locator */
-            locator: components["schemas"]["XlsxCellLocator"] | components["schemas"]["XlsxRangeLocator"] | components["schemas"]["PdfBlockLocator"] | components["schemas"]["PdfPageLocator"] | components["schemas"]["PdfCellLocator"] | components["schemas"]["DocxParagraphLocator"] | components["schemas"]["DocxCellLocator"];
+            locator: components["schemas"]["XlsxCellLocator"] | components["schemas"]["XlsxRangeLocator"] | components["schemas"]["PdfBlockLocator"] | components["schemas"]["PdfPageLocator"] | components["schemas"]["PdfCellLocator"] | components["schemas"]["DocxParagraphLocator"] | components["schemas"]["DocxCellLocator"] | components["schemas"]["FileVersionLocator"];
             /** Prompt */
             prompt: string;
         };
@@ -3891,6 +3891,21 @@ export interface components {
             sha256: string | null;
             /** Status */
             status: string;
+        };
+        /** FileVersionLocator */
+        FileVersionLocator: {
+            /** Bytes */
+            bytes?: string;
+            /**
+             * Kind
+             * @constant
+             */
+            kind: "file_version";
+            /**
+             * Part
+             * @constant
+             */
+            part?: "word/document.xml";
         };
         /** Finding */
         Finding: {
@@ -5289,7 +5304,7 @@ export interface components {
              */
             kind?: "structure" | "visual";
             /** Locator */
-            locator: components["schemas"]["XlsxCellLocator"] | components["schemas"]["XlsxRangeLocator"] | components["schemas"]["PdfBlockLocator"] | components["schemas"]["PdfPageLocator"] | components["schemas"]["PdfCellLocator"] | components["schemas"]["DocxParagraphLocator"] | components["schemas"]["DocxCellLocator"];
+            locator: components["schemas"]["XlsxCellLocator"] | components["schemas"]["XlsxRangeLocator"] | components["schemas"]["PdfBlockLocator"] | components["schemas"]["PdfPageLocator"] | components["schemas"]["PdfCellLocator"] | components["schemas"]["DocxParagraphLocator"] | components["schemas"]["DocxCellLocator"] | components["schemas"]["FileVersionLocator"];
             /**
              * Role
              * @enum {string}

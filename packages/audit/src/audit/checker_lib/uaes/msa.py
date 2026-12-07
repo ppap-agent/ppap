@@ -241,6 +241,8 @@ class Report:
     place: Any = None
     # Separately anchored conclusion and metric evidence.
     result_cells: tuple = ()
+    # Exact native operands, partitioned by role; not inferred by searching the assembled report text.
+    observations: dict[str, list[tuple[Any, tuple | EvidenceSource]]] = field(default_factory=dict)
     identity_cells: tuple = ()
     parameter_sources: tuple[TextAt, ...] = ()
     limit_sources: tuple[TextAt, ...] = ()
@@ -250,6 +252,10 @@ class Report:
     pdf_evidence: list[EvidenceSource] = field(default_factory=list)
     # A Cg/Cgk record whose equipment area has a 编号 field left unwritten and that names no gauge number elsewhere.
     unnumbered: bool = False
+
+    def observed(self, role: str, value: Any, cell: tuple) -> None:
+        self.result_cells += (cell,)
+        self.observations.setdefault(role, []).append((value, cell))
 
     @property
     def file(self) -> str:
@@ -553,9 +559,53 @@ class MsaFacts(TableRead):
         """Cells (sheet, row, column) that `cite_feature(where)` cites along with the characteristic's own."""
         self.__dict__.setdefault("_feature_cells", {}).setdefault(where, []).extend(cells)
 
-    def cite_feature(self, where: str) -> None:
-        for cell in self.__dict__.get("_feature_cells", {}).get(where, ()):
-            self.cite(*cell)
+    def cite_feature(self, where: str) -> tuple[EvidenceSource, ...]:
+        return tuple(self.facts.cite(*cell) for cell in self.__dict__.get("_feature_cells", {}).get(where, ()))
+
+    def cited_observations(self, report: Report, role: str, values: Iterable[Any]) -> tuple[EvidenceSource, ...]:
+        selected = set(values)
+        refs = [cell for value, cell in report.observations.get(role, ()) if value in selected]
+        try:
+            return tuple(cell if isinstance(cell, EvidenceSource) else self.facts.cite(*cell) for cell in refs)
+        except GuardStop as stop:
+            if stop.status != "UNABLE":
+                raise
+            return ()  # An unmapped PDF operand cannot change a prior verdict merely for presentation.
+
+    def located_fields(self, row: PlanRow, *roles: str) -> tuple[EvidenceSource, ...]:
+        """A returned location must be a field the reader actually bound, never a default column."""
+        result = []
+        for role in roles:
+            place = row.fields.get(role)
+            if place is None:
+                continue
+            if place.source is not None:
+                source = place.source
+            elif place.cell is not None:
+                try:
+                    source = self.facts.cite(*place.cell)
+                except GuardStop as stop:
+                    if stop.status != "UNABLE":
+                        raise
+                    continue
+            else:
+                continue
+            if source not in result:
+                result.append(source)
+        self.facts.reads.include(result)
+        return tuple(result)
+
+    def feature_witness(self, where: str, name: str, mark: str, gauge: str) -> tuple[EvidenceSource, ...]:
+        """Use the very PGQP1 row that introduced this obligation, not a same-number row on a different sheet."""
+        refs = self.__dict__.get("_pgqp_witnesses", {}).get((where, name, mark, gauge), ())
+        if len(refs) != 1:
+            return ()
+        try:
+            return tuple(self.facts.cite(*cell) for cell in refs[0])
+        except GuardStop as stop:
+            if stop.status != "UNABLE":
+                raise
+            return ()
 
     def plan_part(self, ctx: RuleContext, plan) -> str | None:
         """The one part number the same-round control plan states; None when it is not legible."""
@@ -841,7 +891,10 @@ class MsaFacts(TableRead):
                         continue
                     if name or special or gauge:
                         rows.append((row.row_index, name, special, gauge))
-                        self.__dict__.setdefault("_feature_cells", {})[f"PGQP1第{row.row_index}行"] = [(sheet.ws, row.row_index, row.columns[col].header_col) for col in ("特殊特性", "测量设备")]
+                        where = f"PGQP1第{row.row_index}行"
+                        cells = tuple((sheet.ws, row.row_index, row.columns[col].header_col) for col in ("特性项目", "特殊特性", "测量设备"))
+                        self.__dict__.setdefault("_pgqp_witnesses", {}).setdefault((where, name, special, gauge), []).append(cells)
+                        self.__dict__.setdefault("_feature_cells", {})[where] = list(cells[1:])
         return rows, parts, sheets
 
     def cgk_blocks(self, ctx: RuleContext):
@@ -866,9 +919,8 @@ class MsaFacts(TableRead):
                         value_col += 1
                     value = _c(grid.get((row, value_col)))
                     measured = (value_col, Decimal(value)) if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", value) else None
-                    if measured is not None:
-                        self.cite(ws, row, measured[0])
-                    (cgks if word.startswith("cgk") else cgs).append((row, column, measured[1] if measured else None))
+                    source = self.facts.cite(ws, row, measured[0]) if measured else None
+                    (cgks if word.startswith("cgk") else cgs).append((row, column, measured[1] if measured else None, source))
                 elif "要求" in word and "cg" in word:
                     self.cite(ws, row, column)
                     requirement.extend(Decimal(n) for n in re.findall(r"(?<![\w.])([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?![\w.])", _text(text)))
@@ -882,7 +934,7 @@ class MsaFacts(TableRead):
                             self.cite(ws, row, marks[index - 1][0])
                             judged = False
             used = set()
-            for row, column, cg in cgs:
+            for row, column, cg, cg_source in cgs:
                 # One block is one contiguous run of metric rows in the same label/value column pair.
                 # Neither distance alone nor a neighbouring study can complete a missing index.
                 # Wholly blank rows between the two labels do not break the run; any other written row does.
@@ -890,16 +942,16 @@ class MsaFacts(TableRead):
                 following = next((r for r in range(row + 1, ws.max_row + 1) if r in written_rows), None)
                 if following is not None and not grid.get((following, column)):
                     following = None
-                pair = next(((r, c, v) for r, c, v in cgks if (r, c) not in used and c == column and r == following), None)
+                pair = next((index for index in cgks if index[:2] not in used and index[:2] == (following, column)), None)
                 if pair is not None:
                     used.add(pair[:2])
                     if pair[2] is None:
                         self.cite(ws, *pair[:2])
                 where = self.named(Place.of(f"“{ws.title}”第{row}行", ws, row, column))
-                groups.append((cg, pair[2] if pair else None, where))
-            for r, c, v in cgks:
+                groups.append((cg, pair[2] if pair else None, where, (cg_source, pair[3] if pair else None)))
+            for r, c, v, src in cgks:
                 if (r, c) not in used:
-                    groups.append((None, v, self.named(Place.of(f"“{ws.title}”第{r}行", ws, r, c))))
+                    groups.append((None, v, self.named(Place.of(f"“{ws.title}”第{r}行", ws, r, c)), (None, src)))
         return groups, requirement, judged
 
     def list_rows(self, ctx: RuleContext, item: Any, *, equipment: bool = True) -> list[tuple[str, str, str, str, str]] | None:
@@ -1405,6 +1457,7 @@ class MsaFacts(TableRead):
         gauge_cells = [(r, c, value) for r, c, value in self.label_cells(grid, (*resources.GAUGE_NAME, "测量工具名称")) if _c(value) not in _PLACEHOLDERS]
         gauge_cells += [(r, c, value) for (r, c, value), field in area_cells if field == "gauge" and _c(value) not in _PLACEHOLDERS]
         report.names = [value for _r, _c2, value in gauge_cells]
+        report.observations["gauge"] = [(value, (ws, r, c)) for r, c, value in gauge_cells]
         if kind == "Cgk":
             # The gauge number of a Cg/Cgk record is its equipment area's 编号 field, or a gauge-number label elsewhere;
             # a bilingual label ("编号: Equipment No.:") is no number.
@@ -1454,6 +1507,7 @@ class MsaFacts(TableRead):
         report.parameter_units, report.limit_units = located([*unit_places["parameter"], *common]), located([*unit_places["limit"], *common])
         report.study_cells = tuple(dict.fromkeys((ws, r, c) for r, c, _ in (*parameter_cells, *limit_cells, *unit_places["parameter"], *unit_places["limit"], *common)))
         report.studied = tuple(v for v in characteristic if _c(v) not in _PLACEHOLDERS)
+        report.observations["feature"] = [(v, (ws, r, c)) for r, c, v in parameter_cells if v in report.studied]
         limits = [value for _, _, value in limit_cells]
         report.limits = tuple(v for v in limits if _c(v) not in _PLACEHOLDERS)
         characteristic += limits
@@ -1512,6 +1566,7 @@ class MsaFacts(TableRead):
         # "Measure name" are not that field.
         subject_cells = subject_cells or name_cells or ([] if part_field else bare_name_cells)
         report.subject_codes = frozenset(v for _r, _c2, v in subject_cells)
+        report.observations["part"] = [(value, (ws, r, c)) for r, c, value in subject_cells]
         report.identity_cells = tuple(dict.fromkeys((ws, r, c) for r, c, _value in (*subject_cells, *gauge_cells)))
         report.characteristic = " ".join(value for value in characteristic if _c(value) not in _PLACEHOLDERS)
         people = self.glabel(grid, ("测量人员", "评价人员", "Analysing staff", "Measure staff", "测量日期", "分析日期", "Analysing date", "Measuring date", "日期", "Date"))
@@ -1536,7 +1591,7 @@ class MsaFacts(TableRead):
                     result = inline or original(row, next_col)
                     if result and not result.startswith("□"):
                         report.conclusions.append(result)
-                        report.result_cells += ((ws, row, column if inline else next_col),)
+                        report.observed("conclusion", result, (ws, row, column if inline else next_col))
                 elif word in {"%grr", "%r&r", "ndc"} and (value := grid.get((row, column + 1))):
                     if re.fullmatch(r"-?\d+(?:\.\d+)?%?", _c(value)):
                         number = Decimal(_c(value).rstrip("%"))
@@ -1546,11 +1601,16 @@ class MsaFacts(TableRead):
                             if "%" in ws.cell(row, column + 1).number_format and not value.endswith("%"):
                                 number *= 100
                             report.add_grr(number)
-                        report.result_cells += ((ws, row, column + 1),)
+                        report.observed("ndc" if word == "ndc" else "%GRR", number, (ws, row, column + 1))
                 elif re.match(r"^%(grr|r&r)=", word):
-                    report.add_grr(self.formula_value(grid, row, column, ws=ws))
+                    if operand := self.formula_value(grid, row, column, ws=ws):
+                        amount, rr, cc = operand
+                        report.add_grr(amount)
+                        report.observations.setdefault("%GRR", []).append((amount, (ws, rr, cc)))
                 elif re.match(r"^ndc=", word) and report.ndc is None:
-                    report.ndc = self.formula_value(grid, row, column)
+                    if operand := self.formula_value(grid, row, column):
+                        report.ndc, rr, cc = operand
+                        report.observations.setdefault("ndc", []).append((report.ndc, (ws, rr, cc)))
             elif kind in ("Kappa", "Attr"):
                 if compact(label) in _RESULT:
                     values = [(column, inline)] if inline else self.right(grid, row, column, gap=0)
@@ -1558,12 +1618,13 @@ class MsaFacts(TableRead):
                         if value.endswith((":", "：")) or compact(value) in _RESULT:
                             break
                         report.conclusions.append(inline or original(row, c))
-                        report.result_cells += ((ws, row, c),)
+                        report.observed("conclusion", report.conclusions[-1], (ws, row, c))
                 elif word == "kappa" or ("kappa" in word and any(term in word for term in ("总体", "整体", "overall"))):
                     for c, value in self.right(grid, row, column):
                         if re.fullmatch(r"-?\d+(?:\.\d+)?", _c(value)):
-                            (report.kappas if word == "kappa" else report.overall).append(Decimal(_c(value)))
-                            report.result_cells += ((ws, row, c),)
+                            number = Decimal(_c(value))
+                            (report.kappas if word == "kappa" else report.overall).append(number)
+                            report.observed("Kappa" if word == "kappa" else "overall", number, (ws, row, c))
             if kind == "GRR":
                 role = _SUPPORT.get(compact(label))
                 if role:
@@ -1571,11 +1632,11 @@ class MsaFacts(TableRead):
                     c = column if inline.strip() else (merged.max_col if merged else column) + 1
                     value = inline.strip() or original(row, c)
                     report.supports.setdefault(role, []).append(value)
-                    report.result_cells += ((ws, row, c if value else column),)
+                    report.observed(role, value, (ws, row, c if value else column))
         return report
 
     @staticmethod
-    def formula_value(grid: dict, row: int, column: int, ws: Any = None) -> Decimal | None:
+    def formula_value(grid: dict, row: int, column: int, ws: Any = None) -> tuple[Decimal, int, int] | None:
         """The computed value under a formula label: the first number written after an "=" cell in the next rows."""
         for r in range(row + 1, row + 4):
             for c in range(max(1, column - 3), column + 6):
@@ -1584,7 +1645,7 @@ class MsaFacts(TableRead):
                     # A spreadsheet percentage cell stores a fraction (0.0415 = 4.15%).
                     if ws is not None and not _c(value).endswith("%") and "%" in ws.cell(r, c + 1).number_format:
                         number *= 100
-                    return number
+                    return number, r, c + 1
         return None
 
     def pdf_reports(self, item: Any) -> list[Report]:
@@ -1670,6 +1731,20 @@ class MsaFacts(TableRead):
                         continue
                     if value:
                         cite_value(report, where, label, raw if inline.strip() else value)
+                        witness = report.pdf_evidence[-1]
+                        if role in _RESULT:
+                            pair = "conclusion", value
+                        elif role in {"%grr", "%r&r"}:
+                            pair = "%GRR", Decimal(_c(value).rstrip("%"))
+                        elif role == "ndc":
+                            pair = "ndc", report.ndc
+                        elif role in {"零件号", "零件代号"}:
+                            pair = "part", value
+                        elif role in _SUPPORT:
+                            pair = _SUPPORT[role], value
+                        else:
+                            continue
+                        report.observations.setdefault(pair[0], []).append((pair[1], witness))
                 report.signature = ("GRR", tuple(report.numbers), _c(report.characteristic), number)
                 found.append(report)
             elif "Attribute Report" in head:

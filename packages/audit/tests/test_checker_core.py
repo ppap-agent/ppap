@@ -146,3 +146,16 @@ def test_a_bound_belongs_to_the_frozen_clause_not_the_observed_sheet(rule_text, 
     finding = next(row for row in findings if row["clause_id"] == "first")
     assert finding["status"] == "NG" and finding["diagnostic_complete"] is accepted
     assert finding["diagnostic_rejected"] is not accepted
+
+
+def test_freeze_keeps_independent_proved_point_when_another_witness_does_not_survive():
+    cited = {"kind": "structure", "locator": '{"file_version_id":"file","kind":"xlsx_cell","sheet":"cover","cell":"A3"}', "excerpt": "Draft"}
+    uncited = {**cited, "locator": '{"file_version_id":"file","kind":"xlsx_cell","sheet":"cover","cell":"B9"}'}
+    good = {"kind": "condition_failed", "point_id": "approval", "requirement": "须经批准", "observation": "仍为草稿", "sources": [cited]}
+    evicted = {"kind": "missing_required_field", "point_id": "deadline", "field": "承诺期限", "sources": [uncited]}
+    evidence = {"used": "structure", "required": "structure", "sources": [cited], "source_format": "xlsx", "prepared_format": "xlsx"}
+    output = validate_results([result(status="NG", diagnostic_points=[good, evicted], diagnostic_complete=True, evidence=evidence)], target=graded_target(), inputs=inputs())
+    row = next(row for row in output["findings"] if row["clause_id"] == "first")
+    assert row["status"] == "NG"
+    assert row["diagnostic_points"] == [good]
+    assert row["diagnostic_rejected"] and not row["diagnostic_complete"]

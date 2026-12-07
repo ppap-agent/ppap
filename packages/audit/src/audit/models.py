@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Annotated, Literal, TypeAlias, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -97,6 +98,13 @@ def _pdf_page(value: dict) -> dict | None:
 def public_locator(value: object) -> dict | None:
     """Return one publishable original location, or nothing when it cannot be resolved."""
     if not isinstance(value, dict):
+        return None
+    if value.get("kind") == "file_version":
+        if set(value) == {"kind"} or set(value) == {"kind", "part"} and value["part"] == "word/document.xml":
+            return dict(value)
+        interval = value.get("bytes")
+        if set(value) == {"kind", "bytes"} and isinstance(interval, str) and re.fullmatch(r"0-(0|[1-9][0-9]{0,6})", interval):
+            return dict(value)
         return None
     if value.get("kind") == "pdf_page":
         return _pdf_page(value)

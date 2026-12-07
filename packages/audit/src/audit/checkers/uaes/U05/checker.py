@@ -46,8 +46,9 @@ from audit.checker_lib.uaes.msa import (
 )
 from audit.checker_lib.uaes.resources import control_plan
 from audit.clauses import Verdict, clause, na, ng, ok, unable
-from audit.contracts import BlockedByPoint, MissingFieldPoint
-from audit.engine.rule_engine import GuardStop
+from audit.contracts import BlockedByPoint, DiagnosticPoint, EvidenceSource, MismatchPoint, MissingFieldPoint, OutOfRangePoint, UnreadPoint
+from audit.engine.rule_engine import GuardStop, Sheet
+from audit.tools.audit_diagnostics import condition_failure, diagnosed, minimum_violation
 from audit.tools.batch import original_name
 from audit.tools.compare import all_of, any_of, missing
 from audit.tools.rules import require, rule_all
@@ -66,16 +67,52 @@ class Limits:
 LIMITS = Limits(Decimal(10), Decimal(30), Decimal(5), Decimal("0.75"))
 
 
-def conditions(report: Report, facts: dict, limits: Limits) -> Iterator[Verdict]:
+def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | None = None, *, quoted_bounds: bool = False) -> Iterator[Verdict]:
     """Independent conditions on one original, used by both the per-file and the batch requirement."""
+
+    def witnessed(decision: Verdict, role: str, values, requirement: str, *, quote: str = "", bound: tuple[str, Decimal] | None = None, supports: tuple[str, ...] = ()) -> Verdict:
+        if decision.status != "NG" or read is None:
+            return decision
+        values = tuple(dict.fromkeys(values))
+        if quoted_bounds and quote and bound:
+            side, threshold = bound
+            points = []
+            for value in values:
+                sources = read.cited_observations(report, role, (value,))
+                points.append(
+                    OutOfRangePoint(
+                        point_id=f"{report.where}/{role}/{value}",
+                        sources=sources,
+                        field=role,
+                        value=value,
+                        unit="%" if role == "%GRR" else "无量纲",
+                        rule_quote=quote,
+                        upper=threshold if side == "upper" else None,
+                        lower=threshold if side == "lower" else None,
+                    )
+                    if sources
+                    else None
+                )
+            return diagnosed(decision, *points, complete=True)
+        measurements = read.cited_observations(report, role, values)
+        documents = [read.cited_observations(report, name, report.supports.get(name, ())) for name in supports]
+        sources = (*measurements, *(source for group in documents for source in group))
+        point = condition_failure(point_id=f"{report.where}/{role}", requirement=requirement, observation=decision.reason, sources=sources) if measurements else None
+        return diagnosed(decision, point, complete=all(documents))
+
     ratings = [(value, literal_rating(value) or facts.get(("conclusion", value), "unknown")) for value in report.conclusions]
     raw = "；".join(value for value, _ in ratings)
     tentative = any(state == "marginal" for _, state in ratings)
-    yield require(
-        all_of(None if state == "unknown" else state == "accept" for _, state in ratings),
-        passed=f"{report.label}结论“{raw}”为可接受",
-        failed=f"{report.label}结论为有条件接受/临界类“{raw}”，须整改后复评，按不通过处理" if tentative else f"{report.label}结论“{raw}”不是可接受",
-        unknown=f"{report.label}未读到结论" if not ratings else f"{report.label}结论“{raw}”不能确定是否为可接受的写法",
+    yield witnessed(
+        require(
+            all_of(None if state == "unknown" else state == "accept" for _, state in ratings),
+            passed=f"{report.label}结论“{raw}”为可接受",
+            failed=f"{report.label}结论为有条件接受/临界类“{raw}”，须整改后复评，按不通过处理" if tentative else f"{report.label}结论“{raw}”不是可接受",
+            unknown=f"{report.label}未读到结论" if not ratings else f"{report.label}结论“{raw}”不能确定是否为可接受的写法",
+        ),
+        "conclusion",
+        (value for value, state in ratings if state not in {"unknown", "accept"}),
+        "研究报告结论应为可接受",
     )
 
     def documented(*roles: str) -> bool | None:
@@ -88,33 +125,59 @@ def conditions(report: Report, facts: dict, limits: Limits) -> Iterator[Verdict]
         if grr is None:
             yield unable(f"{report.label}未能读出%GRR，底层指标是否达标尚未核实", None)
         else:
-            yield require(
-                grr <= limits.reject_grr,
-                passed=f"%GRR为{grr}%，不高于{limits.reject_grr}%",
-                failed=f"{report.label}%GRR为{grr.normalize()}%，大于{limits.reject_grr}%，即使结论写可接受也按数据失真判不通过",
-                unknown="",
+            yield witnessed(
+                require(
+                    grr <= limits.reject_grr,
+                    passed=f"%GRR为{grr}%，不高于{limits.reject_grr}%",
+                    failed=f"{report.label}%GRR为{grr.normalize()}%，大于{limits.reject_grr}%，即使结论写可接受也按数据失真判不通过",
+                    unknown="",
+                ),
+                "%GRR",
+                (grr,),
+                f"%GRR不高于{limits.reject_grr}%",
+                quote="%GRR > 30%",
+                bound=("upper", limits.reject_grr),
             )
             if limits.approved_grr < grr <= limits.reject_grr:
-                yield require(
-                    documented("approval", "correction"),
-                    passed="本次有客户批准或整改说明",
-                    failed=f"{report.label}%GRR为{grr}%（{limits.approved_grr}%～{limits.reject_grr}%），未附客户批准或整改说明",
-                    unknown=f"{report.label}%GRR为{grr}%，未能核实本次研究的客户批准或整改说明",
+                yield witnessed(
+                    require(
+                        documented("approval", "correction"),
+                        passed="本次有客户批准或整改说明",
+                        failed=f"{report.label}%GRR为{grr}%（{limits.approved_grr}%～{limits.reject_grr}%），未附客户批准或整改说明",
+                        unknown=f"{report.label}%GRR为{grr}%，未能核实本次研究的客户批准或整改说明",
+                    ),
+                    "%GRR",
+                    (grr,),
+                    "临界区间须有本次客户批准或整改说明",
+                    supports=("approval", "correction"),
                 )
-        yield require(
-            None if ndc is None else (ndc >= limits.minimum_ndc or documented("waiver")),
-            passed="ndc达标或有公差带豁免说明",
-            failed=f"{report.label}ndc为{ndc}，小于{limits.minimum_ndc}且无公差带豁免说明",
-            unknown=f"{report.label}未能读出ndc，底层指标是否达标尚未核实" if ndc is None else f"{report.label}ndc为{ndc}，未能核实本次研究的公差带豁免说明",
+        yield witnessed(
+            require(
+                None if ndc is None else (ndc >= limits.minimum_ndc or documented("waiver")),
+                passed="ndc达标或有公差带豁免说明",
+                failed=f"{report.label}ndc为{ndc}，小于{limits.minimum_ndc}且无公差带豁免说明",
+                unknown=f"{report.label}未能读出ndc，底层指标是否达标尚未核实" if ndc is None else f"{report.label}ndc为{ndc}，未能核实本次研究的公差带豁免说明",
+            ),
+            "ndc",
+            (ndc,),
+            "ndc达标或有公差带豁免说明",
+            supports=("waiver",),
         )
     if report.kind == "Kappa":
         values = report.overall or report.kappas
         low = [value for value in values if value < limits.minimum_kappa]
-        yield require(
-            all_of(value >= limits.minimum_kappa for value in values),
-            passed=f"Kappa不低于{limits.minimum_kappa}",
-            failed=f"{report.label}Kappa为{'、'.join(str(v) for v in low)}，低于{limits.minimum_kappa}，即使结论写可接受也按数据失真判不通过",
-            unknown=f"{report.label}未能读出Kappa值，底层指标是否达标尚未核实",
+        yield witnessed(
+            require(
+                all_of(value >= limits.minimum_kappa for value in values),
+                passed=f"Kappa不低于{limits.minimum_kappa}",
+                failed=f"{report.label}Kappa为{'、'.join(str(v) for v in low)}，低于{limits.minimum_kappa}，即使结论写可接受也按数据失真判不通过",
+                unknown=f"{report.label}未能读出Kappa值，底层指标是否达标尚未核实",
+            ),
+            "overall" if report.overall else "Kappa",
+            low,
+            f"Kappa不低于{limits.minimum_kappa}",
+            quote="Kappa < 0.75",
+            bound=("lower", limits.minimum_kappa),
         )
 
 
@@ -143,6 +206,7 @@ def clause_1(read: MsaFacts) -> Verdict:
         return na("不适用：本文件不含测量系统分析计划表（没有同时含量具名称类与测量项目/测量参数/测量特性类列头的清单表），本条判定对象不在本文件。", None)
     problems, notes, opens, read_as = [], [], [], []
     identity_only_problems = 0
+    row_points: list[DiagnosticPoint] = []
     for table in tables:
         # A header part number counts as the 零件号/适用范围 of every row of a table without that column.
         missing_labels = [_CORE_LABEL[name] for name in missing(_CORE_LABEL, table["roles"])]
@@ -161,8 +225,27 @@ def clause_1(read: MsaFacts) -> Verdict:
             if name in row.fields:
                 read.named(row.fields[name])
         where = read.named(row.place) if row.place is not None else f"“{row.sheet}”第{row.row}行"
+
+        def record_field(name: str, text: str) -> None:
+            problems.append(text)
+            if name == "零件号":
+                return  # All-row absence is the independently linkable plan-identity obligation.
+            sources = read.located_fields(row, name)
+            if not sources:
+                return
+            label, place = _CORE_LABEL.get(name, name), row.fields[name]
+            if not _c(row.values[name]):
+                # Do not turn an uncached formula or synthetic PDF table position into a blank-cell fix.
+                if place.cell is None or read.doc.path.suffix.lower() not in {".xlsx", ".xlsm", ".xls"}:
+                    return
+                ws, rr, cc = place.cell
+                if not read.uncomputed(Sheet(ctx, ws), rr, cc):
+                    row_points.append(MissingFieldPoint(point_id=f"{where}/{name}", field=label, sources=sources))
+            elif point := condition_failure(point_id=f"{where}/{name}", requirement=f"计划行填写有效的{label}", observation=text, sources=sources):
+                row_points.append(point)
+
         if "序号" in row.values and not row.values["序号"]:
-            problems.append(f"{where}序号/NO为空")
+            record_field("序号", f"{where}序号/NO为空")
         for name in _CORE:
             if name not in row.values:
                 continue
@@ -170,14 +253,14 @@ def clause_1(read: MsaFacts) -> Verdict:
             label = _CORE_LABEL[name]
             if not value:
                 identity_only_problems += name == "零件号"
-                problems.append(f"{where}{label}为空")
+                record_field(name, f"{where}{label}为空")
             elif name == "计划分析类型":
                 if value in _PLACEHOLDERS or value in _DECLARED_NA:
-                    problems.append(f"{where}计划分析类型填的是占位词“{row.values[name]}”")
+                    record_field(name, f"{where}计划分析类型填的是占位词“{row.values[name]}”")
                 elif not any(term in value for term in _ANALYSIS):
-                    problems.append(f"{where}计划分析类型“{row.values[name]}”未写明GR&R、Kappa、Cgk、稳定性、偏倚、线性中的任一种")
+                    record_field(name, f"{where}计划分析类型“{row.values[name]}”未写明GR&R、Kappa、Cgk、稳定性、偏倚、线性中的任一种")
             elif value in _PLACEHOLDERS and value not in _DECLARED_NA:
-                problems.append(f"{where}{label}填的是占位词“{row.values[name]}”")
+                record_field(name, f"{where}{label}填的是占位词“{row.values[name]}”")
         if row.values.get("_extra"):
             notes.append(f"{where}{row.values['_extra']}为空")
     plans = read.batch_files(_CP)
@@ -239,8 +322,8 @@ def clause_1(read: MsaFacts) -> Verdict:
         return ng(
             "；".join(problems[:6]) + ("等" if len(problems) > 6 else "") + "。" + hint,
             None,
-            diagnostic_points=points,
-            diagnostic_complete=bool(points) and identity_only_problems == len(problems) and not opens,
+            diagnostic_points=(*points, *row_points),
+            diagnostic_complete=(bool(points) or bool(row_points)) and (identity_only_problems if points else 0) + len(row_points) == len(problems) and not opens,
         )
     if opens:
         return unable("计划表的核心字段已核对，但还不能确认控制计划量具覆盖，需人工复核" + hint + "。", None)
@@ -253,13 +336,15 @@ def clause_2(read: MsaFacts) -> Verdict:
     plan, main, scanned = read.suite_plan(ctx)
     underlying = read.reports_of(ctx, read.target)
     own = [report for report in underlying if report.kind != "Cgk"]
-    study_results = [(report, rule_all(*conditions(report, {}, LIMITS))) for report in own]
+    study_results = [(report, rule_all(*conditions(report, {}, LIMITS, read, quoted_bounds=True))) for report in own]
     if not any(result.status == "NG" for _, result in study_results):
         unresolved = [report for report, result in study_results if result.status == "UNABLE"]
         facts = read_statements(unresolved, approved_grr=LIMITS.approved_grr, reject_grr=LIMITS.reject_grr, minimum_ndc=LIMITS.minimum_ndc)
         if facts:
-            study_results = [(report, rule_all(*conditions(report, facts, LIMITS)) if result.status == "UNABLE" else result) for report, result in study_results]
+            study_results = [(report, rule_all(*conditions(report, facts, LIMITS, read, quoted_bounds=True)) if result.status == "UNABLE" else result) for report, result in study_results]
     failures, opens, notes, passed = [], [], [], []
+    local_points: list[DiagnosticPoint] = []
+    covered_failures = 0
     for report, result in study_results:
         read.cite_report(report)
         if report.kind in ("GRR", "Kappa"):
@@ -268,6 +353,8 @@ def clause_2(read: MsaFacts) -> Verdict:
             passed.append(checked(report))
         elif result.status == "NG":
             failures.append(result.reason.rstrip("。"))
+            local_points.extend(result.diagnostic_points)
+            covered_failures += result.diagnostic_complete
         else:
             opens.append(result.reason.rstrip("。"))
     if without := [report for report in own if report.kind == "Kappa" and not report.overall and len(report.kappas) > 1]:
@@ -327,6 +414,31 @@ def clause_2(read: MsaFacts) -> Verdict:
             if code and all((code not in others) if others else (part and _c(part) not in _PLACEHOLDERS | _DECLARED_NA) for part, others, _ in plan_matches):
                 headed = sorted({number for _part, others, _ in plan_matches for number in others})
                 failures.append(f"{report.label}所写零件号{code}与计划中该量具的零件号不符" + (f"（计划表头写{'、'.join(headed)}，报告零件号与每一个都不同）" if headed else ""))
+                expected = {part for part, others, _ in plan_matches if part and not others}
+                if len(expected) == 1 and not headed:
+                    wanted_part = next(iter(expected))
+                    required = [
+                        src
+                        for (_key, part, others, _feature), candidates in groups.items()
+                        if part == wanted_part and not others and report.named(candidates[0].gauge)
+                        for row in candidates
+                        for src in read.located_fields(row, "零件号")
+                    ]
+                    actual = read.cited_observations(report, "part", (code,))
+                    # One exact pair suffices only when this is the only expected identity for the gauge.
+                    if required and actual and required[0].locator != actual[0].locator:
+                        local_points.append(
+                            MismatchPoint(
+                                point_id=f"{report.where}/part",
+                                field="同量具的零件号",
+                                expected_role="测量系统计划",
+                                actual_role="本报告",
+                                expected=wanted_part,
+                                actual=code,
+                                sources=(required[0], actual[0]),
+                            )
+                        )
+                        covered_failures += 1
             elif code and (listed := next((others for _part, others, _ in plan_matches if code in others), ())):
                 opens.append(f"{report.label}所写零件号{code}是计划表头所写{'、'.join(listed)}之一，计划的零件号定不下来，不能确认它对应的计划行")
             else:
@@ -415,6 +527,21 @@ def clause_2(read: MsaFacts) -> Verdict:
         if read.mine(owner):
             if defect:
                 failures.append(defect)
+                operands = tuple(src for row in rows for src in read.located_fields(row, "零件号", "量具名称", "特性名称", "量具编号"))
+                # A plan alone cannot prove the absence or number of other people's studies.
+                # Attach only a failed pairing whose two sides can actually be shown.
+                for index, (candidate, matches_feature) in enumerate(readings):
+                    refs = read.cited_observations(candidate, "feature", candidate.studied)
+                    part_refs = read.cited_observations(candidate, "part", (part,))
+                    if matches_feature is False and operands and refs and part_refs:
+                        point = condition_failure(
+                            point_id=f"{key}/{part}/{feature}/{where}/{index}",
+                            requirement=f"计划量具应有同件号同特性的{label}",
+                            observation=f"计划表{where}所列特性与所核同件号研究的特性不对应",
+                            sources=(*operands, *part_refs, *refs),
+                        )
+                        if point:
+                            local_points.append(point)
             else:
                 matched_here.append(f"计划表{where}“{gauge}”有{len(distinct)}份零件号、量具名称匹配且写明所判特性的{label}（{'、'.join(dict.fromkeys(r.label for r in matched))}）")
         elif defect:
@@ -423,7 +550,7 @@ def clause_2(read: MsaFacts) -> Verdict:
         notes.append("计划表中" + "；".join(elsewhere) + "，不在本文件归属范围内")
     tail = ("；提示：" + "；".join(notes[:4])) if notes else ""
     if failures:
-        return ng("；".join(failures[:5]) + ("等" if len(failures) > 5 else "") + "。" + tail, None)
+        return diagnosed(ng("；".join(failures[:5]) + ("等" if len(failures) > 5 else "") + "。" + tail, None), *local_points, complete=len(failures) == covered_failures and not opens)
     if opens:
         return unable("；".join(opens[:4]) + "，需人工复核。" + tail, None)
     done = []
@@ -493,6 +620,7 @@ def clause_3(read: MsaFacts) -> Verdict:
     same = [report for report in kappas if report.subject_codes == {part}]
     uncertain = [r for r in kappas if not r.subject_codes or len(r.subject_codes) > 1 and part in r.subject_codes]
     missing = []
+    points: list[DiagnosticPoint | None] = []
     study_gaps = [f"PGQP1的计数型量具范围尚未核实：{plan_gap.rstrip('。')}"] if plan_gap else []
     report_gap = any(read.unread_pages(item) for item in read.suite())
     for row, name, special, gauge in counting:
@@ -512,13 +640,29 @@ def clause_3(read: MsaFacts) -> Verdict:
                 why = f"同批次没有零件号为{part}的Kappa研究"
             else:
                 why = f"零件号为{part}的Kappa研究（{'、'.join(r.label for r in same[:3])}）没有载明该特性"
-            missing.append(f"PGQP1第{row}行“{name}”（{special}）使用{gauge}，{why}")
+            observation = f"PGQP1第{row}行“{name}”（{special}）使用{gauge}，{why}"
+            missing.append(observation)
+            sources = read.feature_witness(f"PGQP1第{row}行", name, special, gauge)
+            # Each negative comparison needs both operands. An unlocated/missing study is
+            # still a supply obligation, not a per-cell defect or authority to disclose a filename.
+            for index, candidate in enumerate(same):
+                compared = read.cited_observations(candidate, "feature", candidate.studied)
+                candidate_part = read.cited_observations(candidate, "part", (part,))
+                if sources and compared and candidate_part:
+                    points.append(
+                        condition_failure(
+                            point_id=f"{part}/{row}/{name}/{gauge}/candidate/{index}",
+                            requirement="同零件号的Kappa研究应覆盖该计数型量具所判特性",
+                            observation=f"“{name}”（{special}）使用{gauge}；所核同件号研究列出的特性与此项不对应",
+                            sources=(*sources, *candidate_part, *compared),
+                        )
+                    )
     if mixed:
         study_gaps.append("PGQP1" + "；".join(mixed[:2]) + "写法无法判定是否属计数型，移交工程裁定")
     tail = "；另有待复核：" + "；".join(study_gaps) if study_gaps else ""
     if missing:
         read.need("Kappa报告", part=part)
-        return ng("；".join(missing[:4]) + ("等" if len(missing) > 4 else "") + "。" + tail, None)
+        return diagnosed(ng("；".join(missing[:4]) + ("等" if len(missing) > 4 else "") + "。" + tail, None), *points)
     if study_gaps:
         return unable("；".join(study_gaps) + "。", None)
     return ok(f"PGQP1重要特性中{len(counting)}个计数型量具项目均有同零件号{part}、载明所判特性的Kappa研究。", None)
@@ -587,6 +731,7 @@ def clause_4(read: MsaFacts) -> Verdict:
         missing_rows: dict[tuple[str, str, str], set[int]] = defaultdict(set)
         uncertain_rows: dict[tuple[str, str, str], set[int]] = defaultdict(set)
         traced = []
+        witnesses: dict[tuple[str, str, str], list[EvidenceSource]] = defaultdict(list)
         for operation, entry in manual:
             read.named(entry.place)
             for position in entry.owner_places:
@@ -601,7 +746,11 @@ def clause_4(read: MsaFacts) -> Verdict:
                     traced.append((row, method, witness.label))
             else:
                 gaps = uncertain_rows if len(entry.owners) > 1 or unresolved_part else missing_rows
-                gaps[(entry.sheet, operation, method)].add(row)
+                key = entry.sheet, operation, method
+                gaps[key].add(row)
+                if entry.place.cell:
+                    witnesses[key].append(read.facts.cite(*entry.place.cell))
+                witnesses[key].extend(read.facts.cite(*position.cell) for position in entry.owner_places if position.cell)
         success = "控制计划出货检验/GP12的人为检测均有同零件号的Kappa文件覆盖"
         if traced:
             positions = "、".join(f"第{row}行“{method}”" for row, method, _label in traced[:4]) + (f"等{len(traced)}行" if len(traced) > 4 else "")
@@ -609,9 +758,32 @@ def clause_4(read: MsaFacts) -> Verdict:
         findings = []
         if missing_rows:
             read.need("Kappa报告", part=part)
-            findings.append(ng(f"{_located_rows(missing_rows)}：同批次没有零件号为{part}、量具名称相同或为综合检具、或能对应到该工序检验人员的Kappa独立文件", None))
+            absent = ng(f"{_located_rows(missing_rows)}：同批次没有零件号为{part}、量具名称相同或为综合检具、或能对应到该工序检验人员的Kappa独立文件", None)
+            comparisons = []
+            for key, row_ids in missing_rows.items():
+                sheet, op, method = key
+                for index, candidate in enumerate(kappas):
+                    gauge_refs = read.cited_observations(candidate, "gauge", candidate.names)
+                    part_refs = read.cited_observations(candidate, "part", (part,))
+                    if witnesses[key] and gauge_refs and part_refs:
+                        comparisons.append(
+                            condition_failure(
+                                point_id=f"{plan.audit_id}/{sheet}/{op}/{method}/candidate/{index}",
+                                requirement="人工检测应有能对应其工序的同件号Kappa研究",
+                                observation=f"{_located_rows({key: row_ids})}的方法与所核同件号研究列出的量具不相同",
+                                sources=(*witnesses[key], *part_refs, *gauge_refs),
+                            )
+                        )
+            findings.append(diagnosed(absent, *comparisons))
         if uncertain_rows:
-            findings.append(unable(f"{_located_rows(uncertain_rows)}：尚不能确定工序归属或候选Kappa研究的件号", None))
+            problem = "尚不能确定工序归属或候选Kappa研究的件号"
+            unresolved = unable(f"{_located_rows(uncertain_rows)}：{problem}", None)
+            gaps_at = [
+                UnreadPoint(point_id=f"{plan.audit_id}/{sheet}/{op}/{method}", scope=_located_rows({key: row_ids}), reason=problem, sources=tuple(witnesses[key])) if witnesses[key] else None
+                for key, row_ids in uncertain_rows.items()
+                for sheet, op, method in (key,)
+            ]
+            findings.append(diagnosed(unresolved, *gaps_at))
         checked = rule_all(*findings) if findings else ok(success, None)
         requirements.append(replace(checked, reason=prefix + checked.reason))
     return rule_all(*requirements)
@@ -645,7 +817,7 @@ def clause_5(read: MsaFacts) -> Verdict:
     observed = []
     if other:
         observed.append(unable(f"文件自带要求行的阈值为{'、'.join(map(str, other))}，与1.33不同，登记冲突交客户裁决。", None))
-    for cg, cgk, where in groups:
+    for cg, cgk, where, sources in groups:
         ctx.record_execution()
         pair = {"Cg": cg, "Cgk": cgk}
         absent = [label for label, value in pair.items() if value is None]
@@ -654,12 +826,21 @@ def clause_5(read: MsaFacts) -> Verdict:
             observed.append(ng(f"{where}缺少{'、'.join(absent)}的实测值（空白、只有标签或公式未算出）", None))
         elif not other:
             low = [f"{label}={_fmt(value)}" for label, value in pair.items() if value is not None and value < threshold]
+            points = [
+                minimum_violation(point_id=f"{where}/{label}", field=label, value=value, minimum=threshold, rule_quote="两个指数均须 ≥ 1.33", unit="无量纲", source=source)
+                for (label, value), source in zip(pair.items(), sources)
+                if value is not None and value < threshold
+            ]
             observed.append(
-                require(
-                    not low,
-                    passed=f"{where}Cg={_fmt(cg)}、Cgk={_fmt(cgk)}",
-                    failed=f"{where}{'、'.join(low)}，低于{threshold}",
-                    unknown="评定区未核实。",
+                diagnosed(
+                    require(
+                        not low,
+                        passed=f"{where}Cg={_fmt(cg)}、Cgk={_fmt(cgk)}",
+                        failed=f"{where}{'、'.join(low)}，低于{threshold}",
+                        unknown="评定区未核实。",
+                    ),
+                    *points,
+                    complete=bool(low),
                 )
             )
     decision = rule_all(*observed, passed="；".join(result.reason for result in observed) + f"，均不低于{threshold}。")
@@ -812,6 +993,7 @@ def clause_6(read: MsaFacts) -> Verdict:
     everything = read.all_reports(ctx)
     scanned = any(read.unread_pages(i) for i in read.suite())
     defects = []
+    owned_points: list[DiagnosticPoint | None] = []
     # (open finding, the file it belongs to; None when it concerns the whole suite)
     unresolved: list[tuple[str, Any]] = [(f"PGQP1的特殊特性范围尚未核实：{plan_gap.rstrip('。')}", None)] if plan_gap else []
     unresolved += [(text, main) for text in plan_open]
@@ -823,7 +1005,8 @@ def clause_6(read: MsaFacts) -> Verdict:
         desc = f"{where}“{f'{name}（{requirement}）' if name and requirement else name or requirement}”{origins.get((where, gauge), '')}"
         if not _c(gauge) or _c(gauge) in _PLACEHOLDERS:
             if read.mine(main):
-                read.cite_feature(where)
+                refs = read.feature_witness(where, name, requirement, gauge) if plans else read.cite_feature(where)
+                owned_points.append(condition_failure(point_id=f"{part}/{where}/gauge", requirement="特殊特性应有相应量具", observation=f"{desc}未列出相应量具", sources=refs))
             defects.append((f"{desc}没有对应的测量设备/量具", main))
             continue
         gauges.setdefault(family, []).append(desc)
@@ -870,9 +1053,20 @@ def clause_6(read: MsaFacts) -> Verdict:
             observed = "、".join(dict.fromkeys(v for report in (*(r for r, _ in matches), *others) for v in report.studied))
             detail = f"（报告实写：{observed}）" if observed else ""
             if read.mine(landing):
-                read.cite_feature(where)
-                for r, _ in matches:
-                    read.cite_report(r)
+                refs = read.feature_witness(where, name, requirement, gauge) if plans else read.cite_feature(where)
+                for index, (candidate, match_state) in enumerate(matches):
+                    read.cite_report(candidate)
+                    observed_features = read.cited_observations(candidate, "feature", candidate.studied)
+                    compared_part = read.cited_observations(candidate, "part", (part,))
+                    if match_state is False and refs and observed_features and compared_part:
+                        owned_points.append(
+                            condition_failure(
+                                point_id=f"{part}/{where}/{family}/study/{index}",
+                                requirement="量具研究须覆盖同零件同特性",
+                                observation=f"{where}的特性与所核同件号研究所列特性不对应",
+                                sources=(*refs, *compared_part, *observed_features),
+                            )
+                        )
             ask = f"请补用{gauge}测该特性的{'GR&R' if kinds == ('GRR',) else '或'.join(kinds)}报告（写明零件号{part}和所测特性）" if (where, gauge) in origins else "请补该特性的报告"
             defects.append((f"{desc}没有零件号{part}、量具“{gauge}”及该特性均匹配的{'或'.join(kinds)}报告{detail}，{ask}", landing))
             continue
@@ -882,8 +1076,10 @@ def clause_6(read: MsaFacts) -> Verdict:
                 read.cite_report(r)
             outcomes = [verdict(v) for v in r.conclusions]
             # The conclusion is checked against the report's data: "可以接受" with %GRR 35% is not a qualified report.
-            result = rule_all(*conditions(r, {}, LIMITS))
+            result = rule_all(*conditions(r, {}, LIMITS, read if read.mine(r.item) else None))
             if "reject" in outcomes or result.status == "NG":
+                if read.mine(r.item):
+                    owned_points.extend(result.diagnostic_points)
                 defects.append((f"{desc}对应的报告不合格：{result.reason.rstrip('。') if result.status == 'NG' else r.label + '结论不合格'}", r.item))
             elif not outcomes or any(v != "accept" for v in outcomes) or result.status != "PASS":
                 unresolved.append((f"{desc}对应的{r.label}未能确定合格结论", r.item))
@@ -897,7 +1093,7 @@ def clause_6(read: MsaFacts) -> Verdict:
     pending_elsewhere = sorted({original_name(landing) for _text, landing in unresolved if landing is not None and not read.mine(landing)})
     tail = f"；另有套件级缺陷落在《{'》《'.join(elsewhere)}》，不在本文件重复计入" if elsewhere else ""
     if own:
-        return ng("；".join(own[:5]) + ("等" if len(own) > 5 else "") + tail + "。" + ("；另有待复核：" + "；".join(pending[:4]) if pending else ""), None)
+        return diagnosed(ng("；".join(own[:5]) + ("等" if len(own) > 5 else "") + tail + "。" + ("；另有待复核：" + "；".join(pending[:4]) if pending else ""), None), *owned_points)
     if pending:
         return unable("；".join(pending[:4]) + "，需人工复核。" + tail, None)
     if defects or pending_elsewhere:

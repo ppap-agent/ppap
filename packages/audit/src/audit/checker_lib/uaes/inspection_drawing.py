@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 
@@ -14,6 +14,8 @@ from documents.files.text_rows import scanned_pages
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from audit.checker_lib.uaes.identity import drawing_parts
+from audit.contracts import EvidenceSource
+from audit.tools.read import evidence_source
 from audit.tools.visual import VisualFactsUnavailable, transcribe
 
 
@@ -42,6 +44,9 @@ class Drawing:
     part: str
     name: str
     entries: dict[str, str | None]
+    subjects: tuple[EvidenceSource, ...] = ()
+    entry_sites: dict[str, EvidenceSource] = field(default_factory=dict)
+    pages: tuple[EvidenceSource, ...] = ()
 
 
 _PROMPT = (
@@ -76,6 +81,7 @@ def numbered_drawing(path: Path, sheet: str | None, version: str, record, *, exp
         if not 1 <= len(pages) <= 4:
             return None
         parts, names, rows = set(), set(), []
+        subjects, pages_read, entry_sites = [], [], {}
         for page in pages:
             dpi = min(180, max(36, int(2400 * 72 / max(page.rect.width, page.rect.height))))
             image = page.get_pixmap(dpi=dpi).tobytes("png")
@@ -99,7 +105,7 @@ def numbered_drawing(path: Path, sheet: str | None, version: str, record, *, exp
                         return False
                     at = {**loc, "bbox": [v * side / 1000 for v, side in zip(box, [page.rect.width, page.rect.height] * 2, strict=True)], "coordinate_system": "pdf_points_unrotated"}
                 record(at, excerpt, version, visual=True)
-                return True
+                return evidence_source(version, at, excerpt, visual=True)
 
             if facts.drawing is not True or facts.fully_examined is not True:
                 return None
@@ -107,16 +113,19 @@ def numbered_drawing(path: Path, sheet: str | None, version: str, record, *, exp
             # block's 图号 states the part number (identity.drawing_parts); a printed part field is never replaced.
             own = drawing_parts([facts.part], [facts.drawing_number], part_field=facts.part is not None)
             written = f"零件号：{facts.part}" if facts.part is not None else f"图号：{facts.drawing_number}（标题栏没有零件号栏）"
-            if len(own) != 1 or not facts.name or not _box(facts.subject_bbox) or not witness(facts.subject_bbox, f"{written}；零件名称：{facts.name}"):
+            if len(own) != 1 or not facts.name or not _box(facts.subject_bbox) or not (subject := witness(facts.subject_bbox, f"{written}；零件名称：{facts.name}")):
                 return None
+            subjects.append(subject)
             parts.add(own.pop())
             names.add(facts.name.strip())
             for entry in facts.entries:
-                if not _box(entry.bbox) or not entry.index.strip() or not witness(entry.bbox, f"{entry.index}：{entry.requirement or '不清'}"):
+                if not _box(entry.bbox) or not entry.index.strip() or not (entry_source := witness(entry.bbox, f"{entry.index}：{entry.requirement or '不清'}")):
                     return None
                 rows.append((entry.index.strip(), entry.requirement))
-            if not witness([0, 0, 1000, 1000], f"已读完整图页；有{len(facts.entries)}个编号"):
+                entry_sites[entry.index.strip()] = entry_source
+            if not (page_read := witness([0, 0, 1000, 1000], f"已读完整图页；有{len(facts.entries)}个编号")):
                 return None
+            pages_read.append(page_read)
         if len(parts) != 1 or len(names) != 1 or not rows or any(n != 1 for n in Counter(k for k, v in rows).values()):
             return None
-        return Drawing(parts.pop(), names.pop(), dict(rows))
+        return Drawing(parts.pop(), names.pop(), dict(rows), tuple(subjects), entry_sites, tuple(pages_read))

@@ -1,5 +1,7 @@
 """Compare observed quantities, coverage, and paired specification fields."""
 
+from __future__ import annotations
+
 from collections import Counter
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -25,16 +27,17 @@ from audit.checker_lib.uaes.capability import (
     solid_fill,
     target_table_rows,
 )
+from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts
 from audit.checker_lib.uaes.materials import drawing_identity as drawing_identity_of
 from audit.checker_lib.uaes.materials import layout_id
 from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, PLAN_SECTION, SUMMARY_FIELDS, SUMMARY_SECTION
 from audit.clauses import Verdict, clause, na, ng, ok
 from audit.clauses import unable as unknown
-from audit.contracts import AuditInput, DiagnosticPoint
+from audit.contracts import AuditInput, DiagnosticPoint, EvidenceSource, MismatchPoint
 from audit.engine.rule_engine import Decision, GuardStop, Sheet
 from audit.engine.rule_engine.context import unable
-from audit.tools.audit_diagnostics import LocatedComponents, minimum_violation, operand_sources, quantity_mismatch
+from audit.tools.audit_diagnostics import LocatedComponents, condition_failure, diagnosed, minimum_violation, operand_sources, quantity_mismatch
 from audit.tools.batch import original_name
 from audit.tools.compare import all_of, any_of, compact, missing
 from audit.tools.quantity_ir import TextAt, format_amount, parse_spec
@@ -83,8 +86,7 @@ def minimum_count_and_value(read: ReportTableReads) -> Verdict:
     points: list[DiagnosticPoint] = []
     for report in read.read_reports(read.scope):
         for key in ("读数次数", "Cpk"):
-            if ref := report.cells.get(key):
-                source = read.facts.cite(*ref)
+            if source := read.metric_source(report, key):
                 if key != "读数次数" or not report.bounded:
                     point = minimum_violation(
                         point_id=f"{report.where}/{key}",
@@ -108,13 +110,19 @@ def minimum_count_and_value(read: ReportTableReads) -> Verdict:
             cpk_failures.append(f"工艺能力认证报告{report.where}Process Capability (Cpk)为{cpk}，低于1.33")
         for field, value in (("读数次数", readings), ("Cpk", cpk)):
             if field in report.errors:
-                errors.append(_placed(f"{report.where}{report.errors[field]}", report.errors[field], report.where))
+                error = report.errors[field]
+                errors.append(_placed(f"{report.where}{error}", error, report.where))
+                if isinstance(error, Place) and error.cell and not read.pdf:
+                    src = read.facts.cite(*error.cell)
+                    invalid = condition_failure(point_id=f"{report.where}/{field}/invalid", requirement=f"{field}应为有效测量数值", observation=str(error), sources=(src,))
+                    if invalid:
+                        points.append(invalid)
             elif value is None or (field == "读数次数" and report.bounded and value >= _MIN_READINGS):
                 default_gap = "实测结果区域的数值个数只是有读数单元格的上限，不少于125但不能确认" if field == "读数次数" else "未读到Cpk"
                 gap = report.gaps.get(field, default_gap)
                 gaps.append(_placed(f"{report.where}：" + gap, gap, report.where))
     result = minimum_findings(read, count_failures + cpk_failures, errors, gaps, "样本数与Cpk", "全部工艺能力认证报告样本数不少于125，Cpk均不低于1.33（恰为1.33按达标）。")
-    return replace(result, diagnostic_points=tuple(points), diagnostic_complete=bool(points) and len(points) == len(count_failures) + len(cpk_failures) and not errors and not gaps)
+    return replace(result, diagnostic_points=tuple(points), diagnostic_complete=bool(points) and len(points) == len(count_failures) + len(cpk_failures) + len(errors) and not gaps)
 
 
 def count_reminders(read: ReportTableReads, reports) -> list[str]:
@@ -145,14 +153,24 @@ def explicit_minimum_value(read: ReportTableReads) -> Verdict:
     reports = read.indexed_reports(ctx)
     for report in reports:
         ppk = report.values.get("Ppk")
-        if ppk is not None and (ppk_ref := report.cells.get("Ppk")):
-            source = read.facts.cite(*ppk_ref)
+        if ppk is not None and (source := read.metric_source(report, "Ppk")):
             if point := minimum_violation(point_id=f"{report.where}/Ppk", field="Ppk", value=ppk, minimum=_PPK, rule_quote=f"即 Ppk ≥ {_PPK}", unit="无量纲", source=source):
                 points.append(point)
         if "Ppk" in report.errors:
-            errors.append(_placed(f"{report.where}{report.errors['Ppk']}", report.errors["Ppk"], report.where))
+            error = report.errors["Ppk"]
+            errors.append(_placed(f"{report.where}{error}", error, report.where))
+            if isinstance(error, Place) and error.cell and not read.pdf:
+                src = read.facts.cite(*error.cell)
+                invalid = condition_failure(point_id=f"{report.where}/Ppk/invalid", requirement="Ppk应为有效测量数值", observation=str(error), sources=(src,))
+                if invalid:
+                    points.append(invalid)
         elif ppk is None and report.only_cpk:
-            failures.append(f"工艺能力认证报告{report.where}仅列出Cpk而没有给出Ppk值")
+            observation = f"工艺能力认证报告{report.where}仅列出Cpk而没有给出Ppk值"
+            failures.append(observation)
+            if report.ppk_scope:
+                missing_ppk = condition_failure(point_id=f"{report.where}/Ppk/missing", requirement="研究报告给出Ppk，而非仅列Cpk", observation=observation, sources=(report.ppk_scope,))
+                if missing_ppk:
+                    points.append(missing_ppk)
         elif ppk is None:
             gap = report.gaps.get("Ppk", "未读到Ppk")
             gaps.append(_placed(f"{report.where}：" + gap, gap, report.where))
@@ -168,15 +186,15 @@ def explicit_minimum_value(read: ReportTableReads) -> Verdict:
     tail = "；".join(reminders[:3] + notes[:3])
     finding = minimum_findings(read, failures, errors, gaps, "Ppk", "全部已定位的工艺能力认证报告Ppk均不低于1.67（恰为1.67按达标）。")
     unobserved = []
-    if finding.status == "PASS" and not read.pdf:
+    if not read.pdf:
         located = {str(report.where) for report in reports}
         for ws in ctx.workbook.worksheets:
             if ws.sheet_state == "visible" and f"“{ws.title}”" not in located and "能力认证报告" in compact(ws.title):
                 unobserved.append(f"另有“{ws.title}”研究页，尚未核实其Ppk，不按已读子集通过。")
-    if finding.status == "PASS" and read.unreadable_pdf():
+    if read.unreadable_pdf():
         unobserved.append(f"{finding.reason}另有未读页面，其Ppk未核实。")
     coverage = require(
-        None if unobserved else True,
+        None if unobserved and finding.status == "PASS" else True,
         passed="所有相关页的Ppk已核实",
         failed="相关研究页不完整",
         unknown="；".join(unobserved[:3]),
@@ -187,12 +205,13 @@ def explicit_minimum_value(read: ReportTableReads) -> Verdict:
         result.reason + ("；" + tail if tail else ""),
         result.evidence,
         diagnostic_points=tuple(points),
-        diagnostic_complete=bool(points) and len(points) == len(failures) and not (errors or gaps or unobserved or tail),
+        diagnostic_complete=bool(points) and len(points) == len(failures) + len(errors) and not (gaps or unobserved or tail),
     )
 
 
-def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tuple[str, str], Decimal | None], list[str]]:
+def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tuple[str, str], Decimal | None], dict[tuple[str, str], list[EvidenceSource]], list[str]]:
     targets: dict[tuple[str, str], Decimal | None] = {}
+    locations: dict[tuple[str, str], list[EvidenceSource]] = {}
     gaps = ["同批有未能读取的采购件质量计划"] if read.unavailable(_PGQP1) else []
     for item in read.batch_files(_PGQP1):
         name_of_source = f"《{original_name(item)}》"
@@ -210,7 +229,7 @@ def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tup
                             continue
                         wanted = metric(cell.value, target=True)
                         rec = (name, key)
-                        read.cite(sheet, cell.row, cell.column)
+                        locations.setdefault(rec, []).append(read.facts.cite(sheet, cell.row, cell.column))
                         targets[rec] = None if rec in targets and targets[rec] != wanted else wanted
         except GuardStop as stop:
             if stop.decision != Decision.UNABLE:
@@ -218,19 +237,34 @@ def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tup
             gaps.append(name_of_source + stop.message.rstrip("。"))
         if gap := read.facts.coverage_gap(item):
             gaps.append(name_of_source + gap.rstrip("。"))
-    return targets, gaps
+    return targets, locations, gaps
 
 
 def unwritten_cpk(at: str, name: object, absent: bool) -> str:
     where = "汇总表没有CPK栏" if absent else "该行CPK结果空白或只写“/”"
-    return (
-        f"能力汇总{at}“{name}”清单未写CPK结果（{where}），同行反应计划和备注也空白。"
-        "请在汇总清单填入该特性的CPK目标值和研究页的实测CPK，低于目标的写明反应计划；确实不填CPK的，在反应计划或备注写明原因。"
-    )
+    return f"能力汇总{at}“{name}”清单未写CPK结果（{where}），同行反应计划和备注也空白。"
+
+
+_CPK_HINT = "请在汇总清单填入该特性的CPK目标值和研究页的实测CPK，低于目标的写明反应计划；确实不填CPK的，在反应计划或备注写明原因。"
 
 
 @clause("PCE:3", title="能力值汇总清单及低于目标值行的反应计划", formats=FORMATS, read=read_report_tables)
 def row_targets_or_plan(read: ReportTableReads):
+    failures: list[Verdict] = []
+    try:
+        coverage = check_summary_rows(read, failures)
+    except GuardStop as stop:
+        if stop.decision != Decision.UNABLE or not failures:
+            raise
+        coverage = unknown(stop.message, None)
+    if not failures:
+        return coverage
+    if coverage.status == "PASS":
+        return rule_all(*failures)
+    return rule_all(*failures, coverage)
+
+
+def check_summary_rows(read: ReportTableReads, failures: list[Verdict]) -> Verdict:
     ctx = read.scope
     checked = low_rows = unwritten_rows = covered_without_threshold = 0
     opens = []
@@ -249,7 +283,7 @@ def row_targets_or_plan(read: ReportTableReads):
                 continue
         saw_summary = True
         start, cols = table
-        overrides, target_gaps = target_overrides(read, read.identity(sheet, PART_LABELS))
+        overrides, target_sources, target_gaps = target_overrides(read, read.identity(sheet, PART_LABELS))
         rows = [r for r in range(start + 1, ws.max_row + 1) if (n := compact(ws.cell(r, cols["name"]).value)) not in _EMPTY and n not in _NAME]
         # A reaction-plan or remark column the PDF conversion did not keep is read under its printed header (574's 备注).
         marks = {key: read.pdf_column_marks(sheet, start, cols, rows, SUMMARY_FIELDS[key]) for key in ("plan", "note") if key not in cols}
@@ -261,19 +295,30 @@ def row_targets_or_plan(read: ReportTableReads):
             checked += 1
             at = read.place(sheet, r, cols["name"])
             plans = []
+            row_evidence = []
             for key in ("plan", "note"):
                 if key in cols:
                     cell = ws.cell(r, cols[key])
-                    read.cite(sheet, r, cell.column)
+                    row_evidence.append(read.facts.cite(sheet, r, cell.column))
                     plans.append(None if cell.value is None and read.uncomputed(sheet, r, cell.column) else cell.data_type != "e" and compact(cell.value) not in _EMPTY)
                 elif (marked := marks.get(key)) is not None:
                     plans.append(marked[r])
             planned = any_of(plans) if plans else False
+
+            def failed_row(observation: str, *operands: EvidenceSource, hint: str = "") -> None:
+                # It is the combined requirement that fails. Do not instruct the supplier to rewrite a
+                # measured Cpk, or present the alternative "reaction plan / explanation" as two missing fields.
+                point = condition_failure(
+                    point_id=f"{ws.title}/{r}/results-or-reaction", requirement="特性行能力结果满足目标，或同行有反应计划或说明", observation=observation, sources=(*operands, *row_evidence)
+                )
+                failures.append(diagnosed(ng(observation + hint, None), point, complete=bool(row_evidence) and not target_gaps and not marks))
+
             # No CPK result is not a result at or above its target, whatever the target: the row is not on target.
             cpk_blank = cpk_absent or ("Cpk" in cols and compact(raw.get("Cpk")) in {"", "/"} and not read.uncomputed(sheet, r, cols["Cpk"]))
             if cpk_blank and planned is False:
-                read.cite(sheet, r, cols["Cpk"] if "Cpk" in cols else cols["name"])
-                return ng(unwritten_cpk(at, raw["name"], cpk_absent), None)
+                operand = read.facts.cite(sheet, r, cols["Cpk"] if "Cpk" in cols else cols["name"])
+                failed_row(unwritten_cpk(at, raw["name"], cpk_absent), operand, hint=_CPK_HINT)
+                continue
             if target_gaps:
                 # A valid plan on this row satisfies either side of the threshold
                 # branch. Otherwise an incomplete higher-precedence source can
@@ -292,11 +337,12 @@ def row_targets_or_plan(read: ReportTableReads):
                 target_key = "t" + key
                 if (name, target_key) in overrides:
                     target = overrides[(name, target_key)]
+                    row_evidence.extend(target_sources[(name, target_key)])
                 else:
                     stated = raw.get(target_key)
                     column = cols.get(target_key)
                     if column is not None and (compact(stated) not in _EMPTY or (stated is None and read.uncomputed(sheet, r, column))):
-                        read.cite(sheet, r, column)
+                        row_evidence.append(read.facts.cite(sheet, r, column))
                         target = metric(stated, target=True)
                     else:
                         target = default
@@ -305,7 +351,7 @@ def row_targets_or_plan(read: ReportTableReads):
                     unresolved.append(key)
                     comparisons.append(None)
                 else:
-                    read.cite(sheet, r, cols[key])
+                    row_evidence.append(read.facts.cite(sheet, r, cols[key]))
                     comparisons.append(actual >= target)
                     if actual < target:
                         below.append((key, actual, target))
@@ -313,19 +359,21 @@ def row_targets_or_plan(read: ReportTableReads):
             # target and neither a reaction plan nor a remark on the row, the row fails.
             ppk_blank = "Ppk" in cols and (raw.get("Ppk") is None or compact(raw.get("Ppk")) in {"", "/"}) and not read.uncomputed(sheet, r, cols["Ppk"])
             if ppk_blank and comparisons[0] is True and planned is False:
-                read.cite(sheet, r, cols["Ppk"])
-                return ng(
-                    f"能力汇总{at}“{raw['name']}”Cpk达标，但Ppk结果没有填写（空白或只写“/”），同行反应计划和备注也空白。"
-                    "请在该行填入Ppk目标值和研究页的实测Ppk，低于目标的写明反应计划；确实不填Ppk的，在反应计划或备注写明原因。",
-                    None,
+                operand = read.facts.cite(sheet, r, cols["Ppk"])
+                failed_row(
+                    f"能力汇总{at}“{raw['name']}”Cpk达标，但Ppk结果没有填写（空白或只写“/”），同行反应计划和备注也空白。",
+                    operand,
+                    hint="请在该行填入Ppk目标值和研究页的实测Ppk，低于目标的写明反应计划；确实不填Ppk的，在反应计划或备注写明原因。",
                 )
+                continue
             row_state = any_of((all_of(comparisons), planned))
             if row_state is False:
                 if not below:
-                    return ng(unwritten_cpk(at, raw["name"], cpk_absent), None)
-                k, a, t = below[0]
-                read.cite(sheet, r, cols[k])
-                return ng(f"能力汇总{at}“{raw['name']}”{k}为{a}，低于目标{t}，同行没有反应计划或备注。", None)
+                    failed_row(unwritten_cpk(at, raw["name"], cpk_absent), hint=_CPK_HINT)
+                else:
+                    measured = "；".join(f"{k}为{a}，低于目标{t}" for k, a, t in below)
+                    failed_row(f"能力汇总{at}“{raw['name']}”{measured}，同行没有反应计划或备注。")
+                continue
             if below:
                 low_rows += 1
             elif cpk_blank and row_state:
@@ -365,31 +413,59 @@ def directory_and_record_coverage(read: ReportTableReads) -> Verdict:
     if isinstance(scoped, Verdict):
         return scoped
     directory = compare_coverage(read, scoped, set(missing(scoped.expected, scoped.observed)))
-    if directory.status == "NG":
-        return directory
+    try:
+        studies = check_local_studies(read, scoped)
+    except GuardStop as stop:
+        if stop.decision != Decision.UNABLE or directory.status != "NG":
+            raise
+        studies = unknown(stop.message, None)
+    return rule_all(directory, studies, passed=studies.reason)
+
+
+def check_local_studies(read: ReportTableReads, scoped: DirectorySources) -> Verdict:
     expected, local = scoped.expected, scoped.local
     studies = read.report_studies(read.scope)
     # Only the directories are pooled. A sibling's listing does not prove the study is in this volume.
-    other_volumes = set(expected) - set(local)
+    other_volumes = (set(expected) & scoped.observed) - set(local)
     check = {name: v for name, v in expected.items() if name in local}
     for name, rows in local.items():
         if any(flag in _MARK for _, flag, _ in rows):
             check.setdefault(name, (rows[0][0], all(q for _, _, q in rows)))
     part = read.directory(read.scope)[0]
+    (directory_sheet,) = read.directory_sheets(read.scope)  # directory() rejects an ambiguous directory
+    part_operands: dict[str, EvidenceSource] = {}
+    read.identities(directory_sheet, PART_LABELS, operands=part_operands)
     gaps = ["部分条目仅在其他册；研究页不能据此跨册补足"] if other_volumes else []
     missing_studies = []
+    study_points: list[DiagnosticPoint] = []
     for name, (at, qualitative) in check.items():
         if qualitative is True or (qualitative is None and all(q for _, _, q in local[name])):
             continue
         found = []
         ambiguous = False
+        wrong_parts: list[MismatchPoint] = []
         for sheet, report in studies.get(name, []):
-            ids = read.identities(sheet, PART_LABELS, full_sheet=True)
+            stated: dict[str, EvidenceSource] = {}
+            ids = read.identities(sheet, PART_LABELS, full_sheet=True, operands=stated)
             if len(ids) > 1 and part in ids:
                 gaps.append(f"“{sheet.title}”研究件号互相矛盾")
                 ambiguous = True
             elif not ids or ids == {part}:
                 found.append((sheet, report))
+            elif len(ids) == 1 and part in part_operands:
+                other = next(iter(ids))
+                if other in stated:
+                    wrong_parts.append(
+                        MismatchPoint(
+                            point_id=f"{name}/{sheet.title}/part",
+                            field=f"{name}研究件号",
+                            expected_role="本册目录",
+                            actual_role="同名特性研究页",
+                            expected=part,
+                            actual=other,
+                            sources=(part_operands[part], stated[other]),
+                        )
+                    )
         if ambiguous:
             continue
         # The directory may list one name on several rows, one study page each (776 毛坯: four 2#螺栓孔 rows and
@@ -401,15 +477,32 @@ def directory_and_record_coverage(read: ReportTableReads) -> Verdict:
             if read.pdf:
                 gaps.append(f"“{name}”的PDF研究页未能确认。")
             else:
-                missing_studies.append(f"{at}“{name}”在本册没有对应的可读Cpk/Ppk研究页")
+                observation = f"{at}“{name}”在本册没有对应的可读Cpk/Ppk研究页"
+                missing_studies.append(observation)
+                # The directory specifies the obligation; it does not locate an absent study. A readable
+                # wrong-part candidate *does* establish a narrower conflict, not proof of absence.
+                if not found:
+                    study_points.extend(wrong_parts)
+                else:
+                    for study_sheet, candidate in found:
+                        if any(k in candidate.values for k in _STATISTICS):
+                            continue
+                        for key in _STATISTICS:
+                            err = candidate.errors.get(key)
+                            if isinstance(err, Place) and err.cell:
+                                invalid = condition_failure(
+                                    point_id=f"{name}/{study_sheet.title}/{key}", requirement="定量过程特性研究应提供可读的实测指数", observation=f"{key}：{err}", sources=(read.facts.cite(*err.cell),)
+                                )
+                                if invalid:
+                                    study_points.append(invalid)
         else:
             for _, report in found:
                 for key in _STATISTICS:
                     if ref := report.cells.get(key):
                         read.cite(*ref)
-    findings = [directory]
+    findings = []
     if missing_studies:
-        findings.append(ng("报告未齐套：" + "；".join(missing_studies), None))
+        findings.append(diagnosed(ng("报告未齐套：" + "；".join(missing_studies), None), *study_points))
     study_coverage = require(
         None if gaps else True,
         passed=f"按同零件号PGQP1核对{len(expected)}项，目录覆盖。定量过程特性的本册研究页均有可读Cpk或Ppk。",
@@ -487,6 +580,7 @@ class DirectorySources:
     exhaustive: bool
     plan_sheet: Sheet
     scope_gaps: tuple[str, ...]
+    directory_scopes: tuple[EvidenceSource, ...]
 
 
 def directory_sources(read: ReportTableReads, *, process_only: bool) -> DirectorySources | Verdict:
@@ -515,6 +609,8 @@ def directory_sources(read: ReportTableReads, *, process_only: bool) -> Director
     if not part:
         return unknown("报告目录未能唯一确定零件号码。", None)
     union = set(local)
+    directory_scopes = list(read.directory_scope(ctx))
+    all_directories_located = bool(directory_scopes)
     unclear = read.unavailable("过程能力研究")
     possible_names = set()
     for item in read.batch_files("过程能力研究"):
@@ -531,6 +627,9 @@ def directory_sources(read: ReportTableReads, *, process_only: bool) -> Director
                 possible_names.update(rows)
             elif opart == part and ofamily == family:
                 union.update(rows)
+                related_scope = read.directory_scope(ctx)
+                all_directories_located = all_directories_located and bool(related_scope)
+                directory_scopes.extend(related_scope)
     expected = None
     unknown_plans = read.unavailable(_PGQP1)
     scope_gaps = ["同批有未能读取的资料，尚不能确认PGQP1覆盖范围"] if unknown_plans else []
@@ -567,7 +666,7 @@ def directory_sources(read: ReportTableReads, *, process_only: bool) -> Director
         read.inventory()
         read.need("采购件质量计划（PGQP1）", part=part)
         return ng(f"同批没有零件号{part}的独立PGQP1表。", None)
-    return DirectorySources(expected, local, union, possible_names, unclear, exhaustive, plan_sheet, tuple(scope_gaps))
+    return DirectorySources(expected, local, union, possible_names, unclear, exhaustive, plan_sheet, tuple(scope_gaps), tuple(directory_scopes) if all_directories_located else ())
 
 
 def compare_coverage(read: ReportTableReads, scoped: DirectorySources, absent: set[str]) -> Verdict:
@@ -577,11 +676,24 @@ def compare_coverage(read: ReportTableReads, scoped: DirectorySources, absent: s
             directory = unknown("目录尚缺条目，但同批报告分册的归属未核实，不能确认合并范围。", None)
         else:
             lacking = [name for name in scoped.expected if name in absent - scoped.possible]
+            points = []
             for name in lacking:
                 cell = scoped.plan_sheet.ws[scoped.expected[name][0]]
-                read.cite(scoped.plan_sheet, cell.row, cell.column)
+                required = read.facts.cite(scoped.plan_sheet, cell.row, cell.column)
+                # The expected item and the checked directory scopes establish a coverage defect.
+                # The PGQP1 source is not the place to edit; there is no existing row to point to.
+                points.append(
+                    condition_failure(
+                        point_id=f"directory/{name}",
+                        requirement=f"确认同套目录应包含PGQP1所列“{name}”",
+                        observation=f"PGQP1列有“{name}”，已核实的目录未列",
+                        sources=(required, *scoped.directory_scopes),
+                    )
+                    if scoped.directory_scopes
+                    else None
+                )
             listed = "、".join(f"{scoped.expected[name][0]}“{name}”" for name in lacking[:5]) + (f"等{len(lacking)}项" if len(lacking) > 5 else "")
-            directory = ng(f"PGQP1 {listed}没有按PGQP1写的名称出现在同套已核实的目录中，请在过程能力分析报告目录中补列。", None)
+            directory = diagnosed(ng(f"PGQP1 {listed}没有按PGQP1写的名称出现在同套已核实的目录中，请在过程能力分析报告目录中补列。", None), *points, complete=scoped.exhaustive and not scoped.possible)
     elif not scoped.exhaustive:
         directory = unknown("PGQP1的已读过程参数有目录记录，但工艺描述未能拆出完整特性集合。", None)
     elif not scoped.expected:
@@ -706,7 +818,7 @@ def complete_key_agreement(read: ReportTableReads):
         if compact(sheet.title) not in titles and not any(compact(cell.value()) in titles for cell in sheet.scan_non_empty(row_min=1, row_max=header_row, col_min=1, col_max=sheet.ws.max_column)):
             return unknown("图纸原件未声明可逐项核对的全量特殊特性标注表。", None)
         incomplete, missing_studies, mismatches, count = list(unresolved), [], [], 0
-        points = []
+        points: list[DiagnosticPoint | None] = []
         sheet_units = read.declared_units(sheet, header_row - 1) if header_row > 1 else ()
         rows = []
         for row in section.rows_from(columns, allow_unresolved_anchors=True):
@@ -741,7 +853,9 @@ def complete_key_agreement(read: ReportTableReads):
                 incomplete.append(f"{at}对应的原件研究页尚未核实完整：" + "、".join(uncertain_studies))
                 continue
             if not candidates:
-                read.cite(sheet, row.row_index, columns["图纸:name"].header_col)
+                # The drawing row identifies the obligation, not where the missing study would be.
+                # The absence stays in the reason unless the searched report inventory can be cited.
+                read.facts.cite(sheet, row.row_index, columns["图纸:name"].header_col)
                 missing_studies.append(at)
                 continue
             if unknown_names or competing[name] > 1:
@@ -817,7 +931,7 @@ def complete_key_agreement(read: ReportTableReads):
     findings = []
     if missing_studies or mismatches:
         failures = (["没有对应研究页：" + "、".join(missing_studies)] if missing_studies else []) + mismatches
-        findings.append(ng("；".join(failures) + "（目录记录不代替研究页，不按相同上下限替代逐项比较）。", None, diagnostic_points=tuple(points)))
+        findings.append(diagnosed(ng("；".join(failures) + "（目录记录不代替研究页，不按相同上下限替代逐项比较）。", None), *points))
     if incomplete or not count:
         findings.append(unknown("待复核：" + "；".join(incomplete) if incomplete else "未找到可逐项核实的定量产品特殊特性。", None))
     if findings:

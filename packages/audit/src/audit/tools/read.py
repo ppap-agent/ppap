@@ -164,7 +164,7 @@ class FormText:
                     groups.setdefault(group, {}).setdefault((row, n), []).append((line, loc))
         return groups
 
-    def field_values(self, aliases: tuple[str, ...], witness: Callable[[dict, str], None]) -> list[str]:
+    def field_values(self, aliases: tuple[str, ...], witness: Callable[[dict, str], object], *, bind: Callable[[str, dict, str], None] | None = None) -> list[str]:
         """Read named fields inline or in the immediately adjacent table cell. Cite the label and value."""
         wanted = {compact(name) for name in aliases}
         values = []
@@ -178,6 +178,8 @@ class FormText:
                     value = parts[1].strip() if len(parts) == 2 else ""
                     if value:
                         values.append(value)
+                        if bind is not None:
+                            bind(value, loc, text)
                         continue
                     if index + 1 < len(entries):
                         neighbor, other = entries[index + 1]
@@ -190,10 +192,12 @@ class FormText:
                         if adjacent:
                             witness(other, neighbor)
                             value = neighbor.strip()
+                            if bind is not None:
+                                bind(value, other, neighbor)
                     values.append(value)
         return values
 
-    def cite_scope(self, record: Callable[[dict, str], None]) -> None:
+    def cite_scope(self, record: Callable[[dict, str], object]) -> None:
         for area, inspected in self.search_areas:
             record(area, inspected)
 
@@ -229,7 +233,7 @@ def evidence_source(version: str, locator: dict, value: object, *, visual: bool 
     )
 
 
-def labelled_values(sheet: Sheet, aliases: tuple[str, ...], *, rows: int, columns: int) -> list[str]:
+def labelled_values(sheet: Sheet, aliases: tuple[str, ...], *, rows: int, columns: int, witness: Callable[[Any, str], None] | None = None) -> list[str]:
     """Values written right of each label cell, or after "label:" inside the same cell, anywhere on the sheet."""
     wanted = {compact(alias) for alias in aliases}
     values = []
@@ -239,10 +243,14 @@ def labelled_values(sheet: Sheet, aliases: tuple[str, ...], *, rows: int, column
             found = cell.find_right(max_offset=8)
             if found is not None:
                 values.append(str(found.value()).strip())
+                if witness is not None:
+                    witness(found, values[-1])
             continue
         match = re.match(r"\s*(.+?)\s*[:：]\s*(.+)", raw, re.S)
         if match and compact(match.group(1)) in wanted:
             values.append(match.group(2).strip())
+            if witness is not None:
+                witness(cell, values[-1])
     return values
 
 

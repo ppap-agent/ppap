@@ -160,7 +160,8 @@ def test_independent_header_history_and_drawing_failures_are_retained_together(t
     assert "独立表头字段缺失" in item.suggestions
     assert "没有可用的独立变更履历记录" in item.suggestions
     assert "未提交图纸独立文件" in item.suggestions
-    assert item.supply is None  # Several independent failures cannot be represented as one missing file.
+    assert item.supply is not None and item.supply.document == "图纸" and item.supply.part_number == "TX-42"
+    assert {"change-history", "header:编制人"} <= {point.point_id for point in item.diagnostic_points}
 
 
 def _submit_workbook(path, sheets):

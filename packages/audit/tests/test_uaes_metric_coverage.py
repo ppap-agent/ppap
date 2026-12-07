@@ -62,7 +62,9 @@ def test_count_and_indices_have_inclusive_bounds_and_independent_evidence(tmp_pa
         assert pt.kind == "out_of_range" and pt.value < pt.lower and pt.lower_inclusive and pt.upper is None
         assert json.loads(pt.sources[0].locator)["cell"] == ("B5" if pt.field == "读数次数" else "B6")
     if ppk is None:
-        assert not outcomes[1].diagnostic_points  # absence is not a low measured index
+        (absent,) = outcomes[1].diagnostic_points
+        assert absent.kind == "condition_failed"  # No measured Ppk: do not report a numerical violation or invent a cell to edit.
+        assert json.loads(absent.sources[0].locator)["cell"] == "A4"  # The statistics region actually inspected.
         assert "没有给出Ppk" in outcomes[1].suggestions
 
 
@@ -432,13 +434,24 @@ def test_reaction_evidence_must_exist_not_be_an_error_and_can_settle_the_branch(
     assert row_targets_or_plan(path).status == status
 
 
+def test_low_ppk_does_not_claim_complete_coverage_with_an_unread_study(tmp_path):
+    path = source(tmp_path / "split.xlsx", {"能力认证报告A": report(ppk=1.34), "能力认证报告B": [["标题未定位"]]})
+    result = explicit_minimum_value(path)
+    assert result.status == "NG" and not result.diagnostic_complete
+    assert [(p.kind, p.field) for p in result.diagnostic_points] == [("out_of_range", "Ppk")]
+
+
 def test_fill_can_mark_an_empty_cell_and_wrong_part_cannot_supply_a_study(tmp_path):
     pg = source(tmp_path / "pg.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯长度", "√", None, "定量"], ["阀芯外径", "√", "√", "定量"]]})
     research = report() + [["零件号", "Valve-OTHER"]]
     path = source(tmp_path / "missing.xlsx", {"目录": [["零件号", "Valve-X"], ["特性名称", "过程", "特性类型"], ["阀芯外径", "√", "定量"]], "研究": research})
     assert directory_marked_records(path, audit_batch(E12=pg)).status == "NG"
     pg = source(tmp_path / "only.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯外径", "√", "√", "定量"]]})
-    assert directory_and_record_coverage(path, audit_batch(E12=pg)).status == "NG"
+    outcome = directory_and_record_coverage(path, audit_batch(E12=pg))
+    assert outcome.status == "NG" and not outcome.diagnostic_complete
+    (point,) = outcome.diagnostic_points
+    assert point.kind == "mismatch" and (point.expected, point.actual) == ("Valve-X", "Valve-OTHER")
+    assert {(json.loads(ref.locator)["sheet"], ref.excerpt) for ref in point.sources} == {("目录", "Valve-X"), ("研究", "Valve-OTHER")}
 
 
 def test_known_spec_disagreement_survives_potential_additional_drawing(tmp_path):

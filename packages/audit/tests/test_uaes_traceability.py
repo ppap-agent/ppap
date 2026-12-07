@@ -79,6 +79,10 @@ def test_one_empty_area_is_distinct_from_a_local_blank_or_a_placeholder(original
     assert result.status == "NG"
     assert all(text in result.suggestions for text in ("区域整块缺失1处（致命）", "局部空洞1处（主要）", "填占位词1处", "签署栏缺少手写签字", "尚未核实供应商有效印章"))
     assert any(s.excerpt == "TBD" for s in result.evidence.sources)
+    (placeholder,) = [point for point in result.diagnostic_points if point.point_id.startswith("placeholder:")]
+    assert placeholder.kind == "condition_failed" and placeholder.sources[0].excerpt == "TBD"
+    # Unknown seal and the unbound generic signature receipt must never project an edit here.
+    assert not result.diagnostic_complete
     assert all(json.loads(s.locator)["file_version_id"].startswith("追溯.") for s in result.evidence.sources)
 
 

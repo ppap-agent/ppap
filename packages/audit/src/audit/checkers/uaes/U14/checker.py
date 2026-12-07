@@ -9,6 +9,7 @@ from audit.checker_lib.uaes.resources.order_spec import (
 )
 from audit.clauses import Verdict, clause
 from audit.contracts import GroupContextInput
+from audit.tools.audit_diagnostics import condition_failure, diagnosed
 from audit.tools.compare import all_of, any_of
 from audit.tools.rules import require, rule_all
 from documents.original import Original
@@ -34,13 +35,36 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     )
     required_roles = require(responsible, passed="", failed=signed.signature_basis, unknown=signed.coverage_basis)
     required_slots = require(False if signed.blank_slot else signed.slots_complete or None, passed="", failed=signed.blank_slot, unknown=signed.coverage_basis)
+    if required_imprint.status == "NG":
+        # Two acceptable imprints are alternatives of ONE obligation; never demand both.
+        keys = ("unreadable_imprint",) if signed.unreadable_imprint else IMPRINT_ROLES
+        witnesses = tuple(s for key in keys for s in signed.witnesses[key]) if all(signed.witnesses.get(key) for key in keys) else ()
+        required_imprint = diagnosed(
+            required_imprint, condition_failure(point_id="imprint", requirement="受控章或供方签署栏合同章", observation=required_imprint.reason, sources=witnesses), complete=True
+        )
+    if required_roles.status == "NG":
+        required_roles = diagnosed(
+            required_roles,
+            *(
+                condition_failure(point_id=f"signature:{key}", requirement=f"{label}责任签署", observation=f"已核范围内未见{label}负责人签字", sources=signed.witnesses.get(key, ()))
+                for key, label in (("customer", "需方"), ("supplier", "供方"))
+                if signed.marks[key] is False
+            ),
+            complete=all(signed.marks[key] is not None for key in SIGNATURE_ROLES),
+        )
+    if required_slots.status == "NG":
+        required_slots = diagnosed(
+            required_slots, condition_failure(point_id="blank-slot", requirement="已设责任栏完成签署", observation=signed.blank_slot, sources=signed.witnesses.get("blank", ())), complete=True
+        )
     reading_errors = (Verdict("ERR", signed.failure, None),) if signed.failure else ()
     requirements = (required_imprint, required_roles, required_slots, *reading_errors)
     decision = rule_all(*requirements, passed=signed.coverage_basis)
     if decision.status == "NG":
         # Preserve distinct, proved defects; an unknown or failed read is not a second defect.
         defects = tuple(requirement for requirement in (required_slots, required_imprint, required_roles) if requirement.status == "NG")
+        combined = decision
         decision = defects[0] if len(defects) == 1 else rule_all(*defects)
+        decision = replace(decision, diagnostic_complete=combined.diagnostic_complete)
     elif decision.status != "PASS":
         decision = next(requirement for requirement in requirements if requirement.status == decision.status)
     return replace(decision, evidence=evidence, scope=scope, priority="P1")

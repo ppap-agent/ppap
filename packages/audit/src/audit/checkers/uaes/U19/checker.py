@@ -5,12 +5,14 @@ from contextlib import nullcontext
 from datetime import date
 from functools import partial
 
+from audit.checker_lib.uaes.diagnostic_sites import occurrence
 from audit.checker_lib.uaes.engineering_approval import ApprovalReport, current_assertions, read_approval, read_promises
 from audit.checker_lib.uaes.resources import combine
 from audit.checker_lib.uaes.resources.engineering_approval import COVER, DEVIATIONS, FORMATS, PDF_SPECS, ROLE_NAMES, ROLES
 from audit.clauses import Verdict, clause, ng, ok, unable
-from audit.contracts import SupplyNeed
+from audit.contracts import DiagnosticPoint, EvidenceSource, MismatchPoint, SupplyNeed, UnreadPoint
 from audit.engine.rule_engine import Decision, GuardStop
+from audit.tools.audit_diagnostics import condition_failure, diagnosed
 from audit.tools.batch import version_of
 from audit.tools.compare import all_of, any_of
 from audit.tools.rules import require, require_field
@@ -27,9 +29,21 @@ def clause_1(report: ApprovalReport) -> Verdict:
         return failure
     marked = [name for name, mark in marks.items() if mark == "present"]
     if marked:
-        return ng(f"封面否决列{'、'.join(marked)}有否决标记，为否决件，直接不通过。", None)
+        return diagnosed(
+            ng(f"封面否决列{'、'.join(marked)}有否决标记，为否决件，直接不通过。", None),
+            *(condition_failure(point_id=f"veto:{name}", requirement="否决前置条件", observation=f"封面{name}否决栏有标记", sources=tuple(report.mark_sources.get(name, ()))) for name in marked),
+            complete=True,
+        )
     if "unreadable" in marks.values():
-        return ng("封面否决列的勾选经视觉层取证后仍无法读出，判不通过，请人工复核。", None)
+        return diagnosed(
+            ng("封面否决列的勾选经视觉层取证后仍无法读出，判不通过，请人工复核。", None),
+            *(
+                condition_failure(point_id=f"veto:{name}", requirement="否决栏可辨识", observation=f"视觉查验后仍不可辨识{name}否决栏", sources=tuple(report.mark_sources.get(name, ())))
+                for name, mark in marks.items()
+                if mark == "unreadable"
+            ),
+            complete=True,
+        )
     if any_of(is_present(mark, unreadable=None) for mark in marks.values()) is None:
         return unable("未能从原件核实四项否决栏，需人工复核。", None)
 
@@ -38,13 +52,16 @@ def clause_1(report: ApprovalReport) -> Verdict:
     stated, denied, unclear = current_assertions(remarks)
     approvals = stated & {"full_approval", "conditional_approval"}
     if approvals & denied or approvals and stated & {"refusal", "no_decision"}:
-        return ng(f"{basis}本次认可表述相互冲突，认可结论无法辨识，判不通过，请人工复核。", None)
+        result = ng(f"{basis}本次认可表述相互冲突，认可结论无法辨识，判不通过，请人工复核。", None)
+        return diagnosed(result, condition_failure(point_id="approval-route", requirement="本次认可结论可辨识", observation=result.reason, sources=(remark_source,)), complete=True)
     if not approvals:
-        return ng(f"{basis}不能归入完全认可或偏差／条件认可，认可结论无法辨识，判不通过，请人工复核。", None)
+        result = ng(f"{basis}不能归入完全认可或偏差／条件认可，认可结论无法辨识，判不通过，请人工复核。", None)
+        return diagnosed(result, condition_failure(point_id="approval-route", requirement="本次认可结论可辨识", observation=result.reason, sources=(remark_source,)), complete=True)
     deviating = {"deviation", "out_of_tolerance", "rectification_commitment"}
     if approvals == {"full_approval"} and not stated & deviating:
         if unclear & deviating:
-            return unable(f"{basis}写有完全认可，但其中偏差、超差或整改承诺的表述肯否未能读清，不能确定认可路径，需人工复核。", None)
+            result = unable(f"{basis}写有完全认可，但其中偏差、超差或整改承诺的表述肯否未能读清，不能确定认可路径，需人工复核。", None)
+            return diagnosed(result, UnreadPoint(point_id="approval-route", scope="本次完全认可是否附带偏差或承诺", reason=result.reason, sources=(remark_source,)), complete=True)
         route = basis + "按完全认可路径判定；"
         na = "偏差认可汇总清单、整改期限、临时偏差有效期、两处期限一致性四项在完全认可路径下无判定对象，记不适用（仅作提醒）。"
         signed = report.signed_dates(sheet)
@@ -53,23 +70,43 @@ def clause_1(report: ApprovalReport) -> Verdict:
             return unable("封面完全认可；尚未核实组长、审核、批准的签名与日期，需人工复核。", None)
         if not complete:
             missing = [ROLE_NAMES[role] for role, (name, day) in signed.items() if not name or day is None]
-            return ng(route + "封面完全认可，但" + "、".join(missing) + "缺少签名或日期。" + na, None)
+            result = ng(route + "封面完全认可，但" + "、".join(missing) + "缺少签名或日期。" + na, None)
+            return diagnosed(
+                result,
+                *(
+                    condition_failure(
+                        point_id=f"sign-off:{role}",
+                        requirement=f"{ROLE_NAMES[role]}签名和日期齐全",
+                        observation=f"{ROLE_NAMES[role]}的已查验签署栏缺少签名或日期",
+                        sources=report.signature_sources.get(role, ()),
+                    )
+                    for role, (name, day) in signed.items()
+                    if not name or day is None
+                ),
+                complete=True,
+            )
         # The order is the roles' order, 组长 → 审核 → 批准, not where the reader met them on the cover.
         ordered = [(role, *signed[role]) for role in ROLES if role in signed]
         signature_summary = "，".join(f"{role}{name} {day}" for role, name, day in ordered)
         days = [day for _role, _name, day in ordered if day is not None]
-        return require(
+        result = require(
             days == sorted(days),
             passed=route + "封面完全认可，" + signature_summary + "，签名及日期齐全且组长≤审核≤批准。" + na,
             failed=route + "封面完全认可，但签字日期不满足组长≤审核≤批准：" + signature_summary + "。" + na,
             unknown="封面完全认可；尚未核实三方签署日期次序，需人工复核。",
         )
+        if result.status == "NG":
+            sources = tuple(s for role in ROLES for s in report.signature_sources[role]) if all(report.signature_sources.get(role) for role in ROLES) else ()
+            return diagnosed(result, condition_failure(point_id="sign-off-order", requirement="组长≤审核≤批准", observation=signature_summary, sources=sources), complete=True)
+        return result
 
     route = basis + "按偏差／条件认可路径判定；"
     ctx = report.tables.scope
     today = date.today()
     failures: list[str] = []
     open_points: list[str] = []
+    violations: list[DiagnosticPoint | None] = []
+    gaps: list[DiagnosticPoint] = []
     # Promised dates are found by pattern (an expected time is not one); the model reads each only as this approval's
     # commitment, another statement, or unclear. Unclear readings leave the deadline item open, not the clause.
     readings = read_promises(remarks)
@@ -89,6 +126,7 @@ def clause_1(report: ApprovalReport) -> Verdict:
         if not undated and max([*current, *(promise.day for promise in unsure if promise.day)]) <= today:
             others = "及其他待确认的期限均" if unsure else ""
             failures.append(f"封面整改承诺的最晚期限{latest}{others}不晚于当前日期{today}")
+            violations.append(condition_failure(point_id="cover-validity", requirement="封面整改承诺最晚期限晚于审核日", observation=failures[-1], sources=(remark_source,)))
     elif readings and not undated and not unsure:
         # Reading every promised date as another statement does not prove the cover lacks a deadline.
         written = "、".join(f"“{promise.text}”" for promise, _reading in readings)
@@ -107,21 +145,25 @@ def clause_1(report: ApprovalReport) -> Verdict:
             unknown="尚未核实封面的整改承诺期限",
         )
         failures.append(deadline_requirement.reason)
+        violations.extend(deadline_requirement.diagnostic_points)
+
+    if open_points:
+        gaps.append(UnreadPoint(point_id="cover-deadline-reading", scope="封面本次整改承诺期限", reason="；".join(open_points), sources=(remark_source,)))
+    covered_open = len(open_points)
 
     def conclude(*, supply: SupplyNeed | None = None) -> Verdict:
         if failures:
             unresolved = "另：" + "；".join(open_points) + "。" if open_points else ""
             # The typed projection may replace the clause fallback only when each proved failure has an action.
-            coverage = deadline_requirement is not None and len(failures) == 1 + (supply is not None)
-            return ng(
+            legacy_coverage = deadline_requirement is not None and len(failures) == 1 + (supply is not None)
+            result = ng(
                 route + "；".join(failures) + "。" + unresolved,
                 None,
                 supply=supply,
-                field_findings=deadline_requirement.field_findings if coverage and deadline_requirement is not None else (),
-                diagnostic_points=deadline_requirement.diagnostic_points if deadline_requirement is not None else (),
-                diagnostic_complete=coverage,
+                field_findings=deadline_requirement.field_findings if legacy_coverage and deadline_requirement is not None else (),
             )
-        return unable(route + "；".join(open_points) + "。", None)
+            return diagnosed(result, *violations, *gaps, complete=covered_open == len(open_points))
+        return diagnosed(unable(route + "；".join(open_points) + "。", None), *gaps, complete=covered_open == len(open_points))
 
     try:
         part, name = report.identity(ctx, sheet)
@@ -164,20 +206,45 @@ def clause_1(report: ApprovalReport) -> Verdict:
     if unread_dates:
         rows = "、".join(map(str, unread_dates))
         open_points.append(f"偏差认可汇总清单第{rows}行“临时偏差至”后的日期未能读取，需人工复核")
-    valid = [day for day, _item in listed]
+        for row, source in unread_dates.items():
+            gaps.append(UnreadPoint(point_id=occurrence("list-date-reading", (source,)), scope=f"清单第{row}行临时偏差有效期", reason="已读到期限表述，但未能确定日期", sources=(source,)))
+        covered_open += 1
+    valid = [day for day, _item, _source in listed]
     expired: dict[date, list[str]] = {}
-    for day, entry in listed:
-        if day <= today and entry not in expired.setdefault(day, []):
-            expired[day].append(entry)
+    by_cell: dict[str, tuple[EvidenceSource, set[date]]] = {}
+    for day, entry, source in listed:
+        if day <= today:
+            if entry not in expired.setdefault(day, []):
+                expired[day].append(entry)
+            by_cell.setdefault(source.locator, (source, set()))[1].add(day)
     for day, entries in sorted(expired.items()):
-        if entries:
-            failures.append(f"清单{'、'.join(entries)}临时偏差至{day}，有效期不晚于当前日期{today}")
+        failures.append(f"清单{'、'.join(entries)}临时偏差至{day}，有效期不晚于当前日期{today}")
+    for source, dates in by_cell.values():
+        violations.append(
+            condition_failure(
+                point_id=occurrence("list-validity", (source,)), requirement="临时偏差有效期晚于审核日", observation=f"有效期{'、'.join(map(str, sorted(dates)))}不晚于审核日{today}", sources=(source,)
+            )
+        )
     if deadline is not None and not unread_dates and not gap:
         if not valid:
             if not failures:
                 open_points.append(f"清单备注中没有“临时偏差至<日期>”，封面期限{deadline}没有可比的清单期限，需人工复核")
         elif deadline != max(valid):
             failures.append(f"封面期限{deadline}与清单期限（{'、'.join(str(day) for day in sorted(set(valid)))}，最晚{max(valid)}）不一致")
+            latest_sources = tuple(s for day, _, s in listed if day == max(valid))
+            violations.append(
+                MismatchPoint(
+                    point_id="deadline-agreement",
+                    field="最晚有效期",
+                    expected_role="封面整改承诺",
+                    actual_role="偏差清单",
+                    expected=str(deadline),
+                    actual=str(max(valid)),
+                    sources=(remark_source, *latest_sources),
+                )
+                if latest_sources and latest_sources[0].locator != remark_source.locator
+                else None
+            )
     if failures or open_points:
         return conclude()
     return ok(route + f"同零件的偏差认可汇总清单四个字段齐全；封面整改承诺最晚期限{deadline}晚于当前日期，与清单最晚有效期一致；清单临时偏差有效期均晚于当前日期。", None)

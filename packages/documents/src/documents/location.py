@@ -18,4 +18,8 @@ def location_label(locator: dict) -> str:
         return f"第 {locator['paragraph']} 段"
     if kind == "docx_cell":
         return f"第 {locator['table']} 个表格第 {locator['row']} 行第 {locator['column']} 列"
+    if kind == "file_version":
+        if "bytes" in locator:
+            return f"文件头（字节 {locator['bytes']}）"
+        return "原件正文" if locator.get("part") == "word/document.xml" else "原件"
     raise ValueError("location_unavailable")

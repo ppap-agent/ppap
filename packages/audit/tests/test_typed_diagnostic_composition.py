@@ -57,3 +57,31 @@ def test_invalid_counterexamples_cannot_be_interchanged_with_observations():
             MismatchPoint(**values, sources=sources)
     with pytest.raises(ValidationError):
         MismatchPoint(**{**values, "actual": "1 mm"}, sources=(a, b))
+
+
+def test_optional_witness_does_not_remove_independent_checks_or_report_full_coverage():
+    from audit.tools.audit_diagnostics import condition_failure, diagnosed
+
+    original = field("A", "A3")
+    missing_source = condition_failure(point_id="other", requirement="须经批准", observation="草稿", sources=())
+    assert missing_source is None
+    result = diagnosed(original, missing_source, complete=True)
+    assert result.status == original.status and result.reason == original.reason
+    assert result.diagnostic_points == original.diagnostic_points and not result.diagnostic_complete
+    assert diagnosed(original).diagnostic_complete
+    assert not diagnosed(original, complete=False).diagnostic_complete
+
+
+def test_visual_witness_needs_the_exact_field_and_typed_observation():
+    import json
+
+    from audit.tools.audit_diagnostics import visual_witnesses
+
+    def observed(**changes):
+        loc = dict(kind="pdf_page", page=2, fact="signature", coverage="complete", observed_value=False)
+        return EvidenceSource(kind="visual", locator=json.dumps({**loc, **changes}))
+
+    exact = observed()
+    evidence = (observed(fact="seal"), observed(observed_value=0), observed(coverage="incomplete"), exact)
+    assert visual_witnesses(evidence, "signature", False) == (exact,)
+    assert visual_witnesses(evidence, "signature", True) == ()

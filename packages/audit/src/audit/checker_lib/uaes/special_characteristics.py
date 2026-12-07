@@ -18,6 +18,7 @@ from documents.original import Original
 
 from audit.checker_lib.source_facts import MissingFact, UnknownFact
 from audit.checker_lib.uaes.control_plan import _independent_name, _spec_key
+from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import labelled_number, parts_in
 from audit.checker_lib.uaes.materials import drawing_identity, drawing_pages
 from audit.checker_lib.uaes.native import NativeFacts, header
@@ -36,6 +37,7 @@ from audit.tools.batch import counterpart_kind_matches, original_name
 from audit.tools.compare import compact
 from audit.tools.label_binding import LabelBinding, bind_label
 from audit.tools.locate import source_title_location
+from audit.tools.read import evidence_source
 
 NAMES = ("特性名称", "过程特性名称")
 
@@ -218,6 +220,8 @@ class Feature(NamedTuple):
     spec: str
     mark: str
     position: str = ""
+    mark_place: Place | None = None
+    key_places: tuple[Place, ...] = ()
 
 
 class Sight(NamedTuple):
@@ -518,7 +522,8 @@ def read_plan_marks(facts, ids, wanted, marked, pending):
                 if not complete or key not in candidates or not (tokens := set(mark_tokens(tag))) or not tokens <= _KNOWN:
                     pending.update(candidates)
                     continue
-                marked[key] = f"控制计划“{table['id']}”第{r}行同一特性标为“{tag}”"
+                evidence = evidence_source(facts.version, facts.cell_location(table, r, cols["mark"], m), tag)
+                marked[key] = Place.at(f"控制计划“{table['id']}”第{r}行同一特性标为“{tag}”", evidence)
     if not seen:
         pending.update(wanted)
 
@@ -550,19 +555,21 @@ def read_feature_list(doc: Original, batch: GroupContextInput) -> Iterator[tuple
         yield FeatureList(doc, batch, tables), finish
 
 
-def labelled(sheet: Sheet, aliases: tuple[str, ...], *, last_row: int | None = None) -> list[str]:
+def labelled_cells(sheet: Sheet, aliases: tuple[str, ...], *, last_row: int | None = None):
     rows, columns = sheet_extent(sheet)
     if last_row is not None:
         rows = min(rows, last_row)
-    values: list[str] = []
     if rows < 1:
-        return values
+        return
     for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
         if binding := bind_label(cell.value(), aliases):
-            _, value = binding.located(sheet, cell)
+            at, value = binding.located(sheet, cell)
             if value is not None and not any(bind_label(value, group) for group in HEADER_FIELDS.values()):
-                values.append(str(value).strip())
-    return values
+                yield str(value).strip(), at
+
+
+def labelled(sheet: Sheet, aliases: tuple[str, ...], *, last_row: int | None = None) -> list[str]:
+    return [value for value, _ in labelled_cells(sheet, aliases, last_row=last_row)]
 
 
 @dataclass
@@ -571,6 +578,9 @@ class FeatureList:
     batch: GroupContextInput
     tables: TableFacts
     drawing_cache: dict = field(default_factory=dict)
+    identity_places: list[tuple] = field(default_factory=list, init=False)
+    row_id_places: list[tuple] = field(default_factory=list, init=False)
+    peer_id_places: list[tuple] = field(default_factory=list, init=False)
 
     def unreadable(self) -> str | None:
         if self.tables.scope.workbook is None:
@@ -680,7 +690,8 @@ class FeatureList:
                 )
             )
             for s in group:
-                self.tables.reads.record(
+                point = evidence_source(
+                    version,
                     {
                         "kind": "pdf_region",
                         "page": s.page,
@@ -694,11 +705,13 @@ class FeatureList:
                         "fact": "drawing_special_mark",
                     },
                     described(s.feature),
-                    version,
                     visual=True,
                 )
+                self.tables.reads.include((point,))
             if stable:
-                confirmed.append(first.feature)
+                mark = evidence_source(version, {"kind": "pdf_region", "page": first.page, "bbox": list(first.bbox), "coordinate_system": "pdf_points_unrotated"}, first.feature.mark, visual=True)
+                frame = evidence_source(version, {"kind": "pdf_region", "page": first.page, "bbox": list(first.frame), "coordinate_system": "pdf_points_unrotated"}, "", visual=True)
+                confirmed.append(first.feature._replace(mark_place=Place.at(first.feature.where, mark), key_places=(Place.at(first.feature.where, frame),)))
             else:
                 pending.append(f"{first.feature.where} 同一标记的位置、名称、规格或类别未稳定读实（块/轮{passes}）")
         return confirmed, pending
@@ -731,7 +744,8 @@ class FeatureList:
             if len(result) < 2:
                 for col in places:
                     self.tables.cite(row.ws, row.row_index, col)
-            result.append(Feature(source, name, spec, mark, pos))
+            keys = tuple(Place.of(source, row.ws, row.row_index, cols[key].header_col) for key in ("特性项目", "规格公差", "位置") if key in cols)
+            result.append(Feature(source, name, spec, mark, pos, Place.of(source, row.ws, row.row_index, cols["特殊特性"].header_col), keys))
         return result, pending
 
     def peers(self, kind: str):
@@ -739,7 +753,7 @@ class FeatureList:
         self.tables.scope.record_execution()  # The frozen inventory was checked, including a known empty result.
         return [item for item in items if item.audit_id != self.doc.file_version_id]
 
-    def header_parts(self, ctx):
+    def header_parts(self, ctx, *, places=None):
         found = set()
         for sheet in Table(ctx).find_sheets("特殊特性清单", on_missing=Decision.IGNORE):
             end = required_section(sheet, "特殊特性区").resolved.header_row
@@ -750,22 +764,29 @@ class FeatureList:
                 label, _, inline = re.sub(r"[:：]\s*\n", "\n", raw).replace("：", ":").partition(":")
                 if not number_label(label):
                     continue
-                _, value = LabelBinding(inline.strip() or None).located(sheet, cell)
+                at, value = LabelBinding(inline.strip() or None).located(sheet, cell)
                 if not any(bind_label(value, group) for group in HEADER_FIELDS.values()):
-                    found |= labelled_number(value)
+                    values = labelled_number(value)
+                    found |= values
+                    if values and places is not None:
+                        places.append((sheet, at.row_index, at.col_index))
         return found
 
     def own_part(self, ctx: RuleContext) -> tuple[str | None, str]:
         """(this part number, how it was found): the list's labelled header, its only per-row part, else the one
         part number the other submitted (not reference) originals and the same-round drawings state."""
-        header = self.header_parts(ctx)
+        self.identity_places.clear()
+        header_places: list[tuple] = []
+        header = self.header_parts(ctx, places=header_places)
         if len(header) == 1:
+            self.identity_places.extend(header_places)
             return next(iter(header)), "清单表头零件号"
         if len(header) > 1:
             return None, f"清单表头写有多个零件号{'、'.join(sorted(header))}，不能确定本件号"
         rows = list_rows(ctx)
         per_row = set().union(*(row_numbers(row, columns) for _title, row, columns in rows if "零件" in columns)) if rows else set()
         if len(per_row) == 1 and all(row_numbers(row, columns) for _title, row, columns in rows if "零件" in columns):
+            self.identity_places.extend((row.ws, row.row_index, columns["零件"].header_col) for _, row, columns in rows if "零件" in columns)
             return next(iter(per_row)), "清单各行零件号"
         stated = self.batch_parts()
         # A number no row of the mixed list writes selects none of its rows: the originals then do not settle this part.
@@ -782,14 +803,25 @@ class FeatureList:
 
         An unread reference cannot undo a mismatch the resolved references already prove."""
         rows = list_rows(ctx)
-        listed = set().union(*(row_numbers(row, columns) for _title, row, columns in rows if "零件" in columns)) if rows else set()
+        self.row_id_places.clear()
+        self.peer_id_places.clear()
+        listed: set[str] = set()
+        for _title, row, columns in rows:
+            if "零件" in columns:
+                values = row_numbers(row, columns)
+                listed.update(values)
+                if values:
+                    self.row_id_places.append((row.ws, row.row_index, columns["零件"].header_col))
         seen: list[str] = []
         peers: set[str] = set()
         unread = False
         for plan in self.peers("E12"):
             with self.tables.reading(plan, PGQP1_LAYOUTS, ("PGQP1",)):
                 sheets = Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE)
-                numbers = set().union(*(labelled_number(v) for sheet in sheets for v in labelled(sheet, ("Part No/零件号",))))
+                located = [(sheet, at, labelled_number(value)) for sheet in sheets for value, at in labelled_cells(sheet, ("Part No/零件号",))]
+                numbers = set().union(*(nums for _, _, nums in located))
+                if len(numbers) == 1:
+                    self.peer_id_places.extend((sheet, at.row_index, at.col_index) for sheet, at, nums in located if nums)
             if len(numbers) != 1:
                 unread = True
                 continue

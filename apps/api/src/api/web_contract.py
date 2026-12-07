@@ -375,7 +375,13 @@ class DocxCellLocator(TypedDict):
     column: int
 
 
-SemanticLocator = XlsxCellLocator | XlsxRangeLocator | PdfBlockLocator | PdfPageLocator | PdfCellLocator | DocxParagraphLocator | DocxCellLocator
+class FileVersionLocator(TypedDict):
+    kind: Literal["file_version"]
+    bytes: NotRequired[str]
+    part: NotRequired[Literal["word/document.xml"]]
+
+
+SemanticLocator = XlsxCellLocator | XlsxRangeLocator | PdfBlockLocator | PdfPageLocator | PdfCellLocator | DocxParagraphLocator | DocxCellLocator | FileVersionLocator
 
 
 class SemanticSource(TypedDict):

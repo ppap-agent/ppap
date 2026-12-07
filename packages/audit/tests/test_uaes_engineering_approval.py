@@ -45,6 +45,8 @@ def test_confirmed_rejection_survives_another_missing_category(tmp_path):
     item = clause_1(save(book, tmp_path / "认可.xlsx"))
     assert item.status == "NG" and "材料有否决标记" in item.suggestions
     assert any(json.loads(s.locator).get("cell") == "D5" for s in item.evidence.sources)
+    (veto,) = item.diagnostic_points
+    assert veto.kind == "condition_failed" and [json.loads(s.locator)["cell"] for s in veto.sources] == ["D5"]
 
 
 @pytest.mark.parametrize(("answer", "expected"), [(True, "NG"), (None, "UNABLE")])
@@ -228,13 +230,17 @@ def test_independent_deadline_and_list_obligations(tmp_path, monkeypatch, has_de
         assert json.loads(point.checked_at.locator)["cell"] == "A9"
 
 
-def test_other_unmigrated_failures_keep_the_legacy_projection(tmp_path, monkeypatch):
+def test_missing_deadline_and_expired_list_row_keep_independent_witnesses(tmp_path, monkeypatch):
     book = Workbook()
     cover(book, "偏差认可")
     deviation(book, "偏差清单", "P1", "2001-01-01")
+    book["偏差清单"].append(["尺寸Y", "认可", "需要", "临时偏差至2001-01-01"])
     monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
     result = clause_1(save(book, tmp_path / "工程认可.xlsx"))
 
     assert result.status == "NG"
     assert "缺期限" in result.suggestions and "2001-01-01" in result.suggestions
-    assert not result.field_findings
+    assert not result.field_findings  # The older one-field-only projection must not suppress the list row.
+    assert result.diagnostic_complete
+    assert {(p.point_id.split(":")[0], json.loads(p.sources[0].locator)["cell"]) for p in result.diagnostic_points} == {("deadline", "A9"), ("list-validity", "D4"), ("list-validity", "D5")}
+    assert len({p.point_id for p in result.diagnostic_points}) == 3

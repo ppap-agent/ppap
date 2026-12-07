@@ -19,17 +19,19 @@ from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from documents.pdf import PdfSpec
 
+from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, native_pdf_locator
 from audit.checker_lib.uaes.resources import DATE_HEAD, PREPARED, REVISION_HEAD, SIGN_PHRASES, VERSION_FIELD, drawing_for_materials
 from audit.checker_lib.uaes.resources.material_list import PART_NUMBER, SIGNATURES
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import read_visual_fields, transcribe_field
 from audit.clauses import Finish
-from audit.contracts import GroupContextInput
+from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
+from audit.tools.read import evidence_source
 from audit.tools.scan_transcription import TRANSCRIBED
 
 
@@ -313,22 +315,10 @@ def title_block(read_image, page: Any, where: str, cites: list) -> dict[str, Any
         x0, y0, x1, y1 = min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
         bbox = [round(area.x0 + x0 * area.width / 1000, 2), round(area.y0 + y0 * area.height / 1000, 2), round(area.x0 + x1 * area.width / 1000, 2), round(area.y0 + y1 * area.height / 1000, 2)]
         record[field] = value
-        cites.append(
-            (
-                {
-                    "kind": "pdf_region",
-                    "page": page.number + 1,
-                    "bbox": bbox,
-                    "coordinate_system": "pdf_points_unrotated",
-                    "read_region": [round(v, 2) for v in area],
-                    "engine": "ocr_llm",
-                    "observations": 2,
-                    "fact": f"drawing_title_{field}",
-                },
-                f"{label}：{value}",
-                True,
-            )
-        )
+        location = native_pdf_locator(page, bbox)
+        if location["kind"] == "pdf_region":
+            location.update(read_region=[round(v, 2) for v in area], engine="ocr_llm", observations=2)
+        cites.append(({**location, "fact": f"drawing_title_{field}"}, f"{label}：{value}", True))
     if not ({"number", "part_number"} & record.keys()):
         record["where"] = f"{where}（第二次读取未读出图号）"
     elif drawing_1 and drawing_2:
@@ -349,7 +339,7 @@ def _page(read_image, item: Any, page: Any, cites: list) -> dict[str, Any]:
     ]
 
     def cite(box: Any, label: str, value: str) -> None:
-        cites.append(({"kind": "pdf_region", "page": page.number + 1, "bbox": [round(v, 2) for v in box], "fact": label}, value, False))
+        cites.append(({**native_pdf_locator(page, [round(v, 2) for v in box]), "fact": label}, value, False))
 
     # An expressly titled parts-list form is not a drawing, even when it names one in its header.
     top = [(box, text) for box, text in lines if box.y0 < page.rect.height * 0.3]
@@ -400,7 +390,7 @@ def drawing_identity(pages: list[dict[str, Any]]) -> tuple[str, set[str], str, s
     return "open", set(), "、".join(page["where"] for page in pages), ""
 
 
-def drawing_pages(item: Any, *, read_image, witness, cache: dict, limit: int = PAGES, until_drawing: bool = False) -> list[dict[str, Any]]:
+def drawing_pages(item: Any, *, read_image, witness, cache: dict, limit: int = PAGES, until_drawing: bool = False, located_roles: bool = False) -> list[dict[str, Any]]:
     """Each page of a same-round original, up to `limit`: {"kind": "drawing" | "parts_list" | "unknown", "where", number, name, ...}.
 
     Only a PDF is read here; any other original is unknown. Pages past the limit are unknown, not read. A page is read
@@ -425,6 +415,9 @@ def drawing_pages(item: Any, *, read_image, witness, cache: dict, limit: int = P
             record, cites = cache[key]
             for locator, value, visual in cites:
                 witness(locator, value, version_of(item), visual=visual)
+            if located_roles:
+                roles = {loc["fact"].removeprefix("drawing_title_"): evidence_source(version_of(item), loc, value, visual=visual) for loc, value, visual in cites if "fact" in loc}
+                record = {**record, "sites": roles}
             found.append(record)
             if until_drawing and record["kind"] == "drawing":
                 break
@@ -457,7 +450,7 @@ def stated_identity(path: str) -> dict[str, list[tuple[str, dict[str, Any]]]]:
                         following = lines[n + 1].strip() if n + 1 < len(lines) else ""
                         value = inline.strip() or ("" if ":" in following.replace("：", ":") or title_key(following) else following)
                         if title_key(label):
-                            take(label, value, {"kind": "pdf_region", "page": page.number + 1, "bbox": [round(v, 2) for v in bounds]})
+                            take(label, value, native_pdf_locator(page, [round(v, 2) for v in bounds]))
     elif suffix in {".xlsx", ".xlsm", ".xls"}:
         from audit.checker_lib.excel import load_workbook_auto
         from audit.engine.rule_engine.excel_ops import DefaultExcelOps
@@ -632,6 +625,7 @@ class Entry:
     # None: a material was read but its core/auxiliary role is not established.
     required: bool | None
     core: bool | None = None
+    source: EvidenceSource | None = None
 
     def keys(self):
         value = self.text.strip()
@@ -724,6 +718,7 @@ def _list_entries(agent, ctx, sheet, known):
         if c.row_index < footer and c.row_index not in body and _is_column(heads[c.col_index], (*_MATERIAL, *_OPERATION)) and not _is_column(c.value(), (*_MATERIAL, *_OPERATION)):
             agent.tables.cite(sheet, c.row_index, c.col_index)
             raise unable(f"清单{sheet.title}第{c.row_index}行有材料或工序内容但未能归入记录，不能判已核全。")
+    agent.list_scopes.append(examined_range(agent.tables, sheet, header, 1, max(body | {start - 1}), width))
     entries = []
     for i in sorted(body):
         values = [(c, head, str(v).strip()) for c, head in heads.items() if (v := sheet.cell(i, c).value()) is not None and str(v).strip()]
@@ -733,7 +728,9 @@ def _list_entries(agent, ctx, sheet, known):
             if _is_column(head, (*_MATERIAL, *_OPERATION, *_SOURCE)):
                 agent.tables.cite(sheet, i, c)
         facts = _list_row([(h, v) for _, h, v in values], f"{sheet.title} 第{i}行", own)
-        entries.extend(facts)
+        if facts:
+            site = examined_range(agent.tables, sheet, i, 1, i, width)
+            entries.extend(replace(entry, source=site) for entry in facts)
     return entries
 
 
@@ -792,12 +789,13 @@ def _pdf_entries(agent, item, read_row: Callable, known=None):
     def is_header(row):
         return any(_flow_header(v) for v in row) if known is None else any(serial_label(v) for v in row) and bool(_list_columns(row))
 
-    entries = []
+    entries: list[Entry] = []
     version = str((item.file_metadata or {}).get("file_version_id") or item.audit_id)
     # Scanned pages are read from the readable copy, where the vision model's transcription is the text layer.
     with fitz.open(agent.tables.readable_path(item)) as doc:
         for page in doc:
             seen = False
+            transcribed = agent.tables.transcribed_page(version, page.number + 1)
             if page.get_text().strip() and not any(abs(fitz.Rect(img["bbox"]) & page.rect) >= 0.8 * abs(page.rect) for img in page.get_image_info()):
                 for table in page.find_tables().tables:
                     rows = table.extract()
@@ -806,6 +804,10 @@ def _pdf_entries(agent, item, read_row: Callable, known=None):
                         continue
                     seen = True
                     if known is not None:
+                        locator = native_pdf_locator(page, None if transcribed else table.bbox)
+                        scope_source = evidence_source(version, locator, "", visual=transcribed)
+                        agent.tables.reads.include((scope_source,))
+                        agent.list_scopes.append(scope_source)
                         known.intersection_update(_list_columns(rows[header]))
                     for i in range(header + 1, len(rows)):
                         cells = [(h, val.strip()) for h, val in zip(rows[header], rows[i], strict=True) if h and val and val.strip()]
@@ -814,14 +816,17 @@ def _pdf_entries(agent, item, read_row: Callable, known=None):
                                 raise unable(f"{original_name(item)}第{page.number + 1}页有无法归行的材料或外协项。")
                             continue
                         where = f"{original_name(item)} 第{page.number + 1}页表格第{i + 1}行"
-                        entries.extend(read_row(cells, where))
+                        facts = read_row(cells, where)
+                        if facts:
+                            locator = native_pdf_locator(page, None if transcribed else table.rows[i].bbox)
+                            site = evidence_source(version, locator, "；".join(v for _, v in cells), visual=transcribed)
+                            agent.tables.reads.include((site,))
+                            entries.extend(replace(entry, source=site) for entry in facts)
                         for c, (head, val) in enumerate(zip(rows[header], rows[i], strict=True)):
                             bbox = table.rows[i].cells[c]
                             if bbox and val and (_flow_header(head) or _is_column(head, (*_MATERIAL, *_OPERATION, *_SOURCE))):
-                                if agent.tables.transcribed_page(version, page.number + 1):
-                                    agent.tables.reads.record({"kind": "pdf_page", "page": page.number + 1}, f"{TRANSCRIBED}{val}", version, visual=True)
-                                else:
-                                    agent.tables.reads.record({"kind": "pdf_region", "page": page.number + 1, "bbox": list(bbox)}, val, version)
+                                locator = native_pdf_locator(page, None if transcribed else bbox)
+                                agent.tables.reads.record(locator, f"{TRANSCRIBED}{val}" if transcribed else val, version, visual=transcribed)
             if not seen:
                 raise unable(f"{original_name(item)}第{page.number + 1}页未能把文字定位到原件表行，不能判已核全。")
     return entries
@@ -890,6 +895,7 @@ class MaterialList:
     batch: GroupContextInput
     tables: TableFacts
     drawing_cache: dict = field(default_factory=dict)
+    list_scopes: list[EvidenceSource | None] = field(default_factory=list)
 
     def trace_records(self, ctx):
         known = {"外协项", "材料"}
@@ -971,7 +977,7 @@ class MaterialList:
         Keep the original's own identity distinct from related drawings, BOM rows and order specifications."""
         path = Path(str(item.file_url))
         if path.suffix.lower() == ".pdf":
-            return drawing_pages(item, read_image=transcribe_field, witness=self.tables.reads.record, cache=self.drawing_cache)
+            return drawing_pages(item, read_image=transcribe_field, witness=self.tables.reads.record, cache=self.drawing_cache, located_roles=True)
         expected = (item.file_metadata or {}).get("source_sha256") or (item.file_metadata or {}).get("sha256")
         if expected:
             with path.open("rb") as source:
@@ -986,6 +992,7 @@ class MaterialList:
                     cells = sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=width)
                     fields: dict[Any, Any] = {}
                     printed: set[str] = set()
+                    anchors = {}
                     kind = "unknown"
                     for cell in cells:
                         value = str(cell.value() or "").strip()
@@ -1003,9 +1010,12 @@ class MaterialList:
                             raw: Any = str(sheet.cell(cell.row_index, col).value() or "").strip()
                             if raw and not title_key(raw):
                                 fields.setdefault(field, set()).add(raw)
+                                anchors[field, raw] = (cell.row_index, col)
                     if kind == "drawing" and not ({"number", "part_number"} & fields.keys()):
                         kind = "unknown"
-                    found.append({"kind": kind, "where": f"{original_name(item)}!{ws.title}", "part_field": "part_number" in printed, **{k: next(iter(v)) for k, v in fields.items() if len(v) == 1}})
+                    bound = {k: next(iter(v)) for k, v in fields.items() if len(v) == 1}
+                    roles = {role: cell_site(self.tables, sheet, *anchors[role, val]) for role, val in bound.items()}
+                    found.append({"kind": kind, "where": f"{original_name(item)}!{ws.title}", "part_field": "part_number" in printed, "sites": roles, **bound})
             return found or [{"kind": "unknown", "where": original_name(item)}]
         return [{"kind": "unknown", "where": original_name(item)}]
 
@@ -1013,6 +1023,8 @@ class MaterialList:
         """The part number a workbook flow chart's own header writes (“Part Number 零件号：”), or None if not one clear value."""
         if Path(str(item.file_url)).suffix.lower() not in {".xls", ".xlsx", ".xlsm"}:
             return None
+        from audit.checker_lib.uaes.identity import labelled_number
+
         found: dict[str, tuple[Sheet, int, int]] = {}
         with self.tables.reading(item, drawing_for_materials.PDF_SPECS):
             for ws in ctx.workbook.worksheets:
@@ -1025,8 +1037,11 @@ class MaterialList:
                     merged = ctx.ops.get_detailed_merge_info(ws, cell.row_index, cell.col_index)
                     beside = sheet.scan_non_empty(row_min=cell.row_index, row_max=cell.row_index, col_min=(merged.max_col if merged else cell.col_index) + 1, col_max=cols)
                     raw = str(ws.cell(cell.row_index, beside[0].col_index).value) if beside else ""
-                    if raw.strip() and not re.search("[:：]", raw):
-                        found.setdefault(layout_id(raw), (sheet, cell.row_index, beside[0].col_index))
+                    if not placeholder(raw) and not re.search("[:：]", raw):
+                        values = labelled_number(raw)
+                        if len(values) != 1:
+                            return None
+                        found.setdefault(next(iter(values)), (sheet, cell.row_index, beside[0].col_index))
             if len(found) != 1:
                 return None
             ((value, (sheet, row, col)),) = found.items()
@@ -1052,7 +1067,8 @@ class MaterialList:
                         cells = [(label, str(val).strip()) for c, label in enumerate(labels, 1) if label and (val := sheet.cell(i, c).value()) is not None and str(val).strip()]
                         entries = _flow_row(cells, f"{original_name(item)}!{ws.title} 第{i}行")
                         if entries:
-                            facts.extend(entries)
+                            site = examined_range(self.tables, sheet, i, 1, i, cols)
+                            facts.extend(replace(entry, source=site) for entry in entries)
                             for col, label in enumerate(labels, 1):
                                 if (_flow_header(label) or _is_column(label, (*_MATERIAL, *_SOURCE))) and sheet.cell(i, col).has_data():
                                     self.tables.cite(sheet, i, col)

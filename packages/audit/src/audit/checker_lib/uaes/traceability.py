@@ -12,6 +12,7 @@ from documents.table.address import ref
 from documents.table.reader import visual_region
 from openpyxl.utils.cell import coordinate_to_tuple
 
+from audit.checker_lib.uaes.diagnostic_sites import native_range_site
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.resources.traceability import (
     TRACEABILITY_TITLE,
@@ -20,9 +21,10 @@ from audit.checker_lib.uaes.resources.traceability import (
 from audit.checker_lib.uaes.tables import PLACEHOLDERS
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import Verdict
-from audit.contracts import AuditInput
+from audit.contracts import AuditInput, EvidenceSource
 from audit.evidence import cell_locator
 from audit.pdf_tables import prepare_pdf_workbook
+from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.compare import compact
 from audit.tools.label_binding import bind_label
 from audit.tools.read import FormText
@@ -36,19 +38,22 @@ def placeholder(text: str) -> bool:
     return own in PLACEHOLDERS or (bool(own) and all(char in UNFILLED_MARKS for char in own))
 
 
-def observe_marks(item: AuditInput, reads: OriginalReads, *, anywhere: dict[str, str], local: dict[str, str], fields: tuple[tuple[str, str, str], ...]) -> tuple[list[str], list[str], Verdict | None]:
+def observe_marks(
+    item: AuditInput, reads: OriginalReads, *, anywhere: dict[str, str], local: dict[str, str], fields: tuple[tuple[str, str, str], ...]
+) -> tuple[list[str], list[str], Verdict | None, dict[str, tuple[EvidenceSource, ...]]]:
     """First establish a mark anywhere, then check whether it belongs to the supplier."""
     whole, failure = read_visual_fields(item, anywhere, existential_fields=tuple(anywhere), native=False)
     reads.include(whole.sources)
     if failure:
-        return [], [], failure
+        return [], [], failure, {}
     absent = [name for name, key, _ in fields if whole.sources and whole.state(key) == "absent"]
+    sources = {name: visual_witnesses(whole.sources, key, False) for name, key, _ in fields if name in absent}
     unknown: list[str] = []
     if len(absent) < len(fields):
         block, failure = read_visual_fields(item, local, existential_fields=tuple(local), native=False)
         reads.include(block.sources)
         if failure and not absent:
-            return [], [], failure
+            return [], [], failure, {}
         for name, _, key in fields:
             observed = block.state(key) if block.sources and not failure else "unknown"
             if name in absent and observed == "present":
@@ -57,9 +62,10 @@ def observe_marks(item: AuditInput, reads: OriginalReads, *, anywhere: dict[str,
             elif name not in absent:
                 if observed == "absent":
                     absent.append(name)
+                    sources[name] = visual_witnesses(block.sources, key, False)
                 elif observed != "present":
                     unknown.append(name)
-    return absent, unknown, failure
+    return absent, unknown, failure, sources
 
 
 _FOOTER = re.compile(r"(?:供应商)?(?:签署|签字|盖章|编制|审核|批准)(?:人|栏|处)?")
@@ -85,6 +91,8 @@ class AreaFindings:
     holes: list[str] = field(default_factory=list)
     placeholders: list[str] = field(default_factory=list)
     unread: list[str] = field(default_factory=list)
+    # Keys are the findings themselves; the subject and original observation are assigned together.
+    witnesses: dict[str, tuple[str, tuple[EvidenceSource, ...]]] = field(default_factory=dict)
 
 
 class TraceTable:
@@ -136,9 +144,22 @@ class TraceTable:
             loc["bbox"] = bbox
         return loc
 
-    def cell(self, reads: OriginalReads, point: tuple[int, int]) -> None:
+    def cell(self, reads: OriginalReads, point: tuple[int, int]) -> tuple[EvidenceSource, ...]:
         if location := self.location(*point):
-            reads.record(location, self.cells.get(point, ("", "known"))[0])
+            return (reads.record(location, self.cells.get(point, ("", "known"))[0]),)
+        return ()
+
+    def region(self, reads: OriginalReads, top: int, left: int, bottom: int, right: int) -> tuple[EvidenceSource, ...]:
+        if self.prepared or not (0 < top <= bottom and 0 < left <= right):
+            return ()
+        if source := native_range_site(reads.doc, self.name, top, left, bottom, right):
+            reads.include((source,))
+            return (source,)
+        # Word has cell locations, not spreadsheet ranges. Cite both extents of the already-inspected native region.
+        if self.format == "docx":
+            corners = tuple(dict.fromkeys(((top, left), (bottom, right))))
+            return tuple(s for cell in corners for s in self.cell(reads, cell))
+        return ()
 
     def place(self, point: tuple[int, int]) -> str:
         loc = self.location(*point)
@@ -155,7 +176,9 @@ class TraceTable:
             if area in present:
                 continue
             # Retain the inspected scope for negative evidence; a sheet can have only its title.
-            result.missing.append(f"“{area}”（表中没有该区域）")
+            description = f"“{area}”（表中没有该区域）"
+            result.missing.append(description)
+            result.witnesses[description] = (area, self.region(reads, 1, 1, self.data["rows"], self.data["cols"]))
         ordered = sorted(self.headings)
         for i, (row, col, area) in enumerate(ordered):
             self.cell(reads, (row, col))
@@ -178,8 +201,9 @@ class TraceTable:
                 value = compact(binding.inline)
             if state in {"known", "unknown_excel_error"} and placeholder(value):
                 placeholders.append(point)
-                self.cell(reads, point)
-                result.placeholders.append(f"“{area}”{self.place(point)}填“{raw}”")
+                description = f"“{area}”{self.place(point)}填“{raw}”"
+                result.witnesses[description] = (area, self.cell(reads, point))
+                result.placeholders.append(description)
             elif state != "known":
                 unknown.append(point)
                 self.cell(reads, point)
@@ -195,7 +219,9 @@ class TraceTable:
             if unknown or obscured or self.format == ".xls":
                 result.unread.append(bounds + "未取得可确认的实质内容")
             else:
-                result.missing.append(bounds + "只有模板、空格或占位词")
+                description = bounds + "只有模板、空格或占位词"
+                result.missing.append(description)
+                result.witnesses[description] = (area, self.region(reads, start, 1, end, self.data["cols"]))
             return
         if unknown:
             result.unread.append(bounds + "有未能读取的单元格")
@@ -229,7 +255,10 @@ class TraceTable:
                 if hidden or self.format == ".xls":
                     result.unread.append(detail + "可能有未读取内容")
                 else:
-                    result.holes.append(detail + "整" + name + "未填写")
+                    description = detail + "整" + name + "未填写"
+                    result.holes.append(description)
+                    cell_extent = (index, min(occupied[1]), index, max(occupied[1])) if axis == 0 else (min(occupied[0]), index, max(occupied[0]), index)
+                    result.witnesses[description] = (area, self.region(reads, *cell_extent))
 
 
 @dataclass(frozen=True)
@@ -308,7 +337,9 @@ def _ungrouped(form: FormText, reads: OriginalReads, areas: dict[str, tuple[str,
             seen.add(area)
             reads.record(loc, line)
             if value and placeholder(value):
-                results.placeholders.append(f"“{area}”填“{value}”")
+                description = f"“{area}”填“{value}”"
+                results.placeholders.append(description)
+                results.witnesses[description] = (area, (reads.record(loc, line),))
     for area in areas:
         if area not in seen:
             (results.unread if form.unread else results.missing).append(area)

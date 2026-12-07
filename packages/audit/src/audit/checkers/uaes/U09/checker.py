@@ -7,6 +7,7 @@ from audit.checker_lib.uaes.packaging import SIGNERS, missing_sections, sign_fie
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import Verdict, clause, ng, read_failure, unable
 from audit.contracts import GroupContextInput
+from audit.tools.audit_diagnostics import condition_failure, diagnosed, visual_witnesses
 from audit.tools.compare import all_of
 from audit.tools.read import read_form_text
 from audit.tools.rules import require, rule_all
@@ -24,27 +25,35 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
     except Exception as exc:
         findings.append(read_failure(exc))
     else:
-        if missing:
-            form.cite_scope(reads.record)
+        scope = tuple(reads.record(area, inspected) for area, inspected in form.search_areas) if missing else ()
         labels = "、".join(missing)
-        findings.append(
-            require(
-                True if not missing else False if complete else None,
-                passed="标题及六个内容块有实际内容",
-                failed=f"原件缺少{labels}",
-                unknown=f"未能在可读取内容中确认{labels}，原件仍有未读取内容",
-            )
+        sections = require(
+            True if not missing else False if complete else None,
+            passed="标题及六个内容块有实际内容",
+            failed=f"原件缺少{labels}",
+            unknown=f"未能在可读取内容中确认{labels}，原件仍有未读取内容",
         )
+        if sections.status == "NG":
+            sections = diagnosed(
+                sections, *(condition_failure(point_id=f"content:{label}", requirement=label, observation="在原件已核对范围内没有该项实质内容", sources=scope) for label in missing), complete=True
+            )
+        findings.append(sections)
 
     roles = supplier_roles(form, reads, doc)
     absent = [role for role in SIGNERS if role not in roles]
     if absent:
-        form.cite_scope(reads.record)
+        scope = tuple(reads.record(area, inspected) for area, inspected in form.search_areas)
         labels = "、".join(f"“{role}”" for role in absent)
         if form.unread:
             findings.append(unable(f"尚未核实供应商{labels}签署栏", None))
         else:
-            findings.append(ng("原件中没有供应商编制、审核、批准签署栏" if not roles else f"原件中没有{labels}签署栏", None))
+            findings.append(
+                diagnosed(
+                    ng("原件中没有供应商编制、审核、批准签署栏" if not roles else f"原件中没有{labels}签署栏", None),
+                    *(condition_failure(point_id=f"slot:{role}", requirement=f"供应商{role}签署栏", observation="已核对原件签署栏，未设此职能栏", sources=scope) for role in absent),
+                    complete=True,
+                )
+            )
     if roles:
         marks, failure = read_visual_fields(batch.by_audit_id[doc.file_version_id], sign_fields(roles), native=False)
         reads.include(marks.sources)
@@ -58,9 +67,29 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
             if all_of((*signed.values(), seal)) is not True:
                 unsigned = [f"“{role}”" for role, seen in signed.items() if seen is False]
                 if unsigned:
-                    findings.append(ng("、".join(unsigned) + "栏没有手写签字", None))
+                    findings.append(
+                        diagnosed(
+                            ng("、".join(unsigned) + "栏没有手写签字", None),
+                            *(
+                                condition_failure(
+                                    point_id=f"sign:{role}", requirement=f"供应商{role}栏签字", observation="已查验该签署栏，未见签字", sources=visual_witnesses(marks.sources, f"sign_{i}", False)
+                                )
+                                for i, role in enumerate(roles)
+                                if signed[role] is False
+                            ),
+                            complete=True,
+                        )
+                    )
                 if seal is False:
-                    findings.append(ng("编制、审核、批准签署区没有受控印章或公章（只盖“质量部专用章”这类普通部门专用章的不算），请在签署区加盖受控章或公章", None))
+                    findings.append(
+                        diagnosed(
+                            ng("编制、审核、批准签署区没有受控印章或公章（只盖“质量部专用章”这类普通部门专用章的不算），请在签署区加盖受控章或公章", None),
+                            condition_failure(
+                                point_id="seal", requirement="签署区的受控章或公章", observation="已查验签署区，未见两种认可印章中的任何一种", sources=visual_witnesses(marks.sources, "seal", False)
+                            ),
+                            complete=True,
+                        )
+                    )
                 unclear = [f"“{role}”栏手写签字" for role, seen in signed.items() if seen is None]
                 if seal is None:
                     unclear.append("签署区的受控印章或公章")

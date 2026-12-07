@@ -32,6 +32,7 @@ def _instruction(point: dict) -> tuple[str, str] | None:
         "missing_required_field": ("field",),
         "mismatch": ("field", "expected", "actual", "expected_role", "actual_role"),
         "out_of_range": ("field", "unit", "value"),
+        "condition_failed": ("requirement", "observation"),
         "blocked_by": ("dependency_clause_id", "dependency_point_id"),
         "unread": ("scope", "reason"),
         "rule_underspecified": ("rule_quote", "question"),
@@ -52,6 +53,8 @@ def _instruction(point: dict) -> tuple[str, str] | None:
                 limits.append(f"{'≤' if point['upper_inclusive'] else '<'} {point['upper']} {unit}")
             if limits:
                 return "verify", f"核对{point['field']}：原件记录为 {point['value']} {unit}，条款要求{' 且 '.join(limits)}。"
+        case "condition_failed":
+            return "verify", f"要求：{point['requirement']}。原件：{point['observation']}。请核对所列依据。"
         case "blocked_by":
             return "blocked", "前提尚未确认，本项暂不能完成核对；前提明确后重新检查本项。"
         case "unread":

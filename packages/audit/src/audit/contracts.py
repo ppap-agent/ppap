@@ -193,7 +193,18 @@ class RuleUnderspecifiedPoint(_LocatedPoint):
     question: _Text
 
 
-DiagnosticPoint = Annotated[MissingFieldPoint | BlockedByPoint | MismatchPoint | OutOfRangePoint | UnreadPoint | RuleUnderspecifiedPoint, Field(discriminator="kind")]
+class ConditionFailedPoint(_LocatedPoint):
+    """A rule condition contradicted by original evidence, without a designated edit target."""
+
+    kind: Literal["condition_failed"] = "condition_failed"
+    requirement: _Text
+    observation: _Text
+
+
+DiagnosticPoint = Annotated[
+    MissingFieldPoint | BlockedByPoint | MismatchPoint | OutOfRangePoint | UnreadPoint | RuleUnderspecifiedPoint | ConditionFailedPoint,
+    Field(discriminator="kind"),
+]
 
 
 class AuditEvidence(BaseModel):

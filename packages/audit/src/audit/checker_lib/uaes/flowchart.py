@@ -158,10 +158,12 @@ class FlowChart:
         legend: dict[str, str] = {}
 
         self.legend_locations: list[tuple[int, int]] = []
+        self.symbol_locations: dict[str, list[tuple[int, int]]] = {}
         self.standard_locations: list[tuple[int, int]] = []
 
         def define(symbol, name, row, column):
             self.legend_locations.append((row, column))
+            self.symbol_locations.setdefault(symbol, []).append((row, column))
             if legend.get(symbol, name) != name:
                 raise unable(f"过程流程图“{self.sheet.title}”的图例中符号“{symbol}”有多个含义（{legend[symbol]}、{name}），需人工复核。")
             legend[symbol] = name
@@ -172,6 +174,7 @@ class FlowChart:
                 name, below = self.text(self.header, column), self.text(self.header + 1, column)
                 if name and graphical_mark(below):
                     define(below, name, self.header + 1, column)
+                    self.symbol_locations[below].append((self.header, column))
         self.code_glyphs: dict[str, str] = {}
         rows, columns = self.extent()
         body = set(self.operation_rows())

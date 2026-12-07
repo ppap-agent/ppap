@@ -65,11 +65,12 @@ from audit.checker_lib.uaes.resources.warrant import (
 from audit.checker_lib.uaes.tables import cell_text, filled_cells, open_tables, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.clauses import Finish, Verdict
-from audit.contracts import AuditInput, GroupContextInput
+from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import any_of, compact
+from audit.tools.read import evidence_source
 
 
 def _subbox(proposal: Any, bounds: tuple[int, int, int, int]) -> tuple[int, int, int, int] | None:
@@ -498,7 +499,7 @@ class DocumentPage(_ScanFacts):
             loc.update(kind="pdf_region", bbox=bbox, coordinate_system="pdf_points_unrotated")
         else:
             loc.update(kind="pdf_page")
-        self.agent.witness(loc, excerpt, visual=not native)
+        self.agent.field_witness(name, loc, excerpt, visual=not native)
 
 
 class WarrantDocument(_ScanFacts):
@@ -659,6 +660,18 @@ class WarrantFacts:
         self.batch = batch
         self.reads = OriginalReads(original)
         self.witness = self.reads.record
+        self.field_receipts: dict[str, list[EvidenceSource]] = {}
+
+    def field_witness(self, name: str, locator: dict, value: str, *, visual: bool = False, version: str | None = None) -> None:
+        """Associate only the field actually read with this original receipt."""
+        source = evidence_source(version or self.original.file_version_id, locator, value, visual=visual)
+        self.reads.include((source,))
+        bound = self.field_receipts.setdefault(name, [])
+        if source not in bound:
+            bound.append(source)
+
+    def sources_for(self, name: str) -> tuple[EvidenceSource, ...]:
+        return tuple(self.field_receipts.get(name, ()))
 
     @property
     def has_transcribed_roles(self) -> bool:
@@ -856,7 +869,7 @@ class WarrantFacts:
                 page.cite(fact, value)
         elif fact in self._where:
             locator, visual = self._where[fact]
-            self.witness(locator, value, visual=visual)
+            self.field_witness(fact, locator, value, visual=visual)
 
     def _scan_note(self, scan, image, box, fact, detail) -> None:
         sx, sy = scan.page_size[0] / image.width, scan.page_size[1] / image.height
@@ -905,7 +918,8 @@ class WarrantFacts:
                     return True
                 if mark is None:
                     complete = False
-            self.witness(
+            self.field_witness(
+                SEAL[0],
                 {"kind": "xlsx_range", "sheet": sheet_name, "start": "A1", "end": _cell_name(*self._sheet.extents[sheet_name]), "scope": "worksheet_drawing_inventory"},
                 f"核对该表绘图对象，共 {len(shapes)} 个",
             )
@@ -1107,7 +1121,15 @@ class WarrantFacts:
                     if value:
                         kind.append((value, Place.of(f"{document}《{original_name(item)}》“{ws.title}”{_cell_name(*at)}", sheet, *at)))
             try:
-                yield values, table.named
+
+                def cite(place: Place) -> EvidenceSource | None:
+                    if place.cell:
+                        return table.cite(*place.cell)
+                    if place.source:
+                        table.reads.include((place.source,))
+                    return place.source
+
+                yield values, cite
             finally:
                 self.reads.include(table.reads.sources)
 

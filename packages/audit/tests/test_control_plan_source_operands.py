@@ -64,6 +64,8 @@ def test_explicit_stage_without_checkbox(tmp_path):
     p = plan(tmp_path, ("控制计划类型", "样件"), (OP, MEASURE), ("拉伸", "量规"))
     item = cp.clause_3(p)
     assert item.status == "NG" and "样件" in item.suggestions
+    assert [point.point_id for point in item.diagnostic_points] == ["production-type"]
+    assert not item.diagnostic_complete  # the independent stamp was not read
 
 
 @pytest.mark.parametrize(("mark", "expected"), [("X", "PASS"), ("", "NG")])

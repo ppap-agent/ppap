@@ -29,6 +29,7 @@ from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Ta
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.engine.runtime import get_runtime
+from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
@@ -307,6 +308,8 @@ class ApprovalReport:
     opened: ExitStack
     layouts: tuple[PdfSpec, ...]
     books: dict[str, Any] = field(default_factory=dict)
+    mark_sources: dict[str, list[EvidenceSource]] = field(default_factory=dict)
+    signature_sources: dict[str, tuple[EvidenceSource, ...]] = field(default_factory=dict)
 
     def load_list(self, item: AuditInput):
         version = version_of(item)
@@ -370,7 +373,7 @@ class ApprovalReport:
                 cell = sheet.ws.cell(row.row_index, column)
                 mark = str(sheet.cell(row.row_index, column).value() or "").strip()
                 if _MARK.fullmatch(mark):
-                    self.tables.cite(sheet, row.row_index, column)
+                    self.mark_sources.setdefault(category, []).append(self.tables.cite(sheet, row.row_index, column))
                     if category not in marked:
                         marked.append(category)
                 elif mark:
@@ -428,8 +431,9 @@ class ApprovalReport:
         filled = [
             item["rect"] for item in drawings if item.get("fill") is not None and item["rect"].intersects(cells) and (item["rect"] & cells).get_area() > 4 and item["rect"].width < cells.width - 1
         ]
-        self.pdf_witness(1, cells, f"封面否决列：{len(marks) + len(filled)}处图形标记")
+        anchor = self.pdf_witness(1, cells, f"封面否决列：{len(marks) + len(filled)}处图形标记")
         if marks or filled:
+            self.mark_sources["否决列"] = [anchor]
             return "否决列"
         if any(rect.intersects(cells) for rect in images) or any(rect.intersects(cells) for rect, _text in words):
             return None
@@ -463,9 +467,12 @@ class ApprovalReport:
                 return {}, failure
             if not read.sources:
                 raise unable("封面否决列的图像读取缺少原件位置，需人工复核。")
+            for name in CATEGORIES:
+                self.mark_sources[name] = list(visual_witnesses(read.sources, name, read.values.get(name)))
             return {name: read.state(name) for name in CATEGORIES}, None
         marks = transcribe([self.page_image()], REJECT_PROMPT, REJECT_SCHEMA)
-        self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "reject"}, "、".join(f"{name}:{marks.get(name)}" for name in CATEGORIES), visual=True)
+        source = self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "reject"}, "、".join(f"{name}:{marks.get(name)}" for name in CATEGORIES), visual=True)
+        self.mark_sources = {name: [source] for name in CATEGORIES}
         return {name: "present" if marks.get(name) is True else ("unreadable" if marks.get(name) is None else "absent") for name in CATEGORIES}, None
 
     def signed_dates(self, sheet: Sheet) -> dict[str, tuple[str, date | None]]:
@@ -474,7 +481,8 @@ class ApprovalReport:
             if not self.pdf():
                 raise unable("封面完全认可；检查程序尚未能从表格原件读取组长、审核、批准的签名与日期，需人工复核。")
             read = transcribe([self.page_image()], SIGN_PROMPT, SIGN_SCHEMA)
-            self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "sign_off"}, json.dumps(read, ensure_ascii=False), visual=True)
+            source = self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "sign_off"}, json.dumps(read, ensure_ascii=False), visual=True)
+            self.signature_sources = dict.fromkeys(ROLES, (source,))
             if any((read.get(role) or {}).get("signed") is None or (read.get(role) or {}).get("date") is None for role in ROLES):
                 raise unable("封面完全认可；组长、审核、批准的签名或日期未能从原件图像辨识，需人工复核。")
             signed = {role: ("签名" if read[role]["signed"] else "", _parse(read[role]["date"])) for role in ROLES}
@@ -532,20 +540,20 @@ class ApprovalReport:
             pending.append(f"同批次原件（{'、'.join(unread)}）未能读取，尚不能确认是否为同零件的偏差认可汇总清单")
         return found, pending
 
-    def list_deadlines(self, sheet: Sheet) -> tuple[list[tuple[date, str]], list[int]]:
+    def list_deadlines(self, sheet: Sheet) -> tuple[list[tuple[date, str, EvidenceSource]], dict[int, EvidenceSource]]:
         """Read each validity and retain the positions of any unresolved dates separately."""
         section = sheet.section("偏差区")
-        found: list[tuple[date, str]] = []
-        unread: list[int] = []
+        found: list[tuple[date, str, EvidenceSource]] = []
+        unread: dict[int, EvidenceSource] = {}
         current = ""
         for row in section.rows("偏差项", "UAES评估确认", "是否需要偏差", "偏差备注"):
             current = str(row.value("偏差项") or "").strip() or current
             dates = temporary(str(row.value("偏差备注") or ""))
             if dates:
-                self.tables.cite(sheet, row.row_index, row.columns["偏差备注"].header_col)
-            if any(day is None for day in dates):
-                unread.append(row.row_index)
-            found.extend((day, current or f"第{row.row_index}行") for day in dates if day is not None)
+                source = self.tables.cite(sheet, row.row_index, row.columns["偏差备注"].header_col)
+                if any(day is None for day in dates):
+                    unread[row.row_index] = source
+                found.extend((day, current or f"第{row.row_index}行", source) for day in dates if day is not None)
         return found, unread
 
     def remark(self, sheet: Sheet) -> tuple[str, EvidenceSource]:
@@ -610,8 +618,7 @@ class ApprovalReport:
             names = [(entry, value) for entry, value in names if value and compact(value) not in LABEL_WORDS]
             if len(names) != 1 or len(dates) != 1 or not re.fullmatch(r"[A-Za-z一-鿿]+(?:[ ·.-][A-Za-z一-鿿]+)*", names[0][1]) or (day := _parse(dates[0][1])) is None:
                 return None
-            for entry in (cell, names[0][0], dates[0][0]):
-                self.tables.cite(sheet, row, entry.col_index)
+            self.signature_sources[role] = tuple(self.tables.cite(sheet, row, entry.col_index) for entry in (cell, names[0][0], dates[0][0]))
             signed[role] = (names[0][1], day)
         return signed
 
@@ -646,7 +653,7 @@ class ApprovalReport:
                 area = fitz.Rect(label)
                 for rect, _text in entry:
                     area |= rect
-                self.pdf_witness(1, area, f"{role}：{name} {day or ''}".strip())
+                self.signature_sources[role] = (self.pdf_witness(1, area, f"{role}：{name} {day or ''}".strip()),)
             signed[role] = (name, day)
         # A blank in the extracted text need not be a blank on the cover (e.g. vector ink).
         # Use the existing visual sign-off read before reporting a missing name or date.

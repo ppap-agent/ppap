@@ -41,6 +41,10 @@ def test_deliveries_accept_past_dates_in_either_order_and_check_each_row(tmp_pat
     else:
         assert ("占位词" if purpose is not None else "单元格空白") in result.suggestions
         assert "D3" in [json.loads(s.locator)["cell"] for s in result.evidence.sources]
+        (point,) = result.diagnostic_points
+        assert json.loads(point.sources[0].locator)["cell"] == "D3"
+        assert point.kind == ("condition_failed" if purpose else "missing_required_field")
+        assert result.diagnostic_complete
 
 
 def test_word_input_has_no_table_check_count(tmp_path):
@@ -62,3 +66,4 @@ def test_invalid_date_does_not_hide_a_missing_quantity(tmp_path, unknown_first):
     assert "数量" in result.suggestions and "时间待核" in result.suggestions
     sources = {json.loads(s.locator).get("cell") for s in result.evidence.sources}
     assert {"C2", "B3"} <= sources if unknown_first else {"C3", "B2"} <= sources
+    assert {point.kind for point in result.diagnostic_points} == {"missing_required_field", "unread"}
