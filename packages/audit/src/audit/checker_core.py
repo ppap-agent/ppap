@@ -14,6 +14,7 @@ from typing import Any, Literal
 from pydantic import TypeAdapter, ValidationError
 
 from audit.contracts import AuditResultItem, DiagnosticPoint
+from audit.models import public_locator
 
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
 _ENTRYPOINT = re.compile(r"^[a-zA-Z_]\w*:[a-zA-Z_]\w*$")
@@ -291,19 +292,23 @@ def _graded(checked: dict, rule: Mapping[str, Any]) -> dict:
 _DIAGNOSTIC = TypeAdapter(DiagnosticPoint)
 
 
-def _validated_item(data: dict) -> dict:
-    """Preserve independent business findings and valid sibling points when a producer returns malformed diagnostics."""
-    points = data.get("diagnostic_points", ())
+def _parse_points(points: object) -> tuple[list[DiagnosticPoint], bool]:
     if not isinstance(points, (list, tuple)):
-        return AuditResultItem.model_validate({**data, "diagnostic_points": (), "diagnostic_complete": False, "diagnostic_rejected": True}).model_dump(mode="json")
+        return [], True
     valid: list[DiagnosticPoint] = []
-    rejected = data.get("diagnostic_rejected") is True
+    rejected = False
     for point in points:
         try:
             valid.append(_DIAGNOSTIC.validate_python(point))
         except ValidationError:
             rejected = True
-    return AuditResultItem.model_validate({**data, "diagnostic_points": valid, "diagnostic_rejected": rejected}).model_dump(mode="json")
+    return valid, rejected
+
+
+def _validated_item(data: dict) -> dict:
+    """Preserve independent business findings when a producer returns malformed diagnostics."""
+    valid, rejected = _parse_points(data.get("diagnostic_points", ()))
+    return AuditResultItem.model_validate({**data, "diagnostic_points": valid, "diagnostic_rejected": rejected or data.get("diagnostic_rejected") is True}).model_dump(mode="json")
 
 
 def _freeze_points(row: dict, references: Sequence[str], rule_text: str, target_version: str) -> None:
@@ -357,6 +362,85 @@ def _freeze_points(row: dict, references: Sequence[str], rule_text: str, target_
         diagnostic_complete=bool(row.get("diagnostic_complete") and not rejected and not missing and row["status"] != "ERR"),
         diagnostic_rejected=rejected,
     )
+
+
+def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen_rules: Mapping[str, tuple[str, Mapping[str, str]]]) -> dict:
+    """Verify product-shaped points using the same rules as the executor, against persisted round inputs."""
+    raw = finding.get("locator")
+    locator = dict(raw) if isinstance(raw, dict) else {}
+    raw_semantic = locator.get("semantic")
+    semantic = dict(raw_semantic) if isinstance(raw_semantic, dict) else {}
+    target = locator.get("file_version_id")
+    clause = locator.get("rule_item_id")
+    frozen = frozen_rules.get(target) if isinstance(target, str) else None
+    declared = frozen is not None and isinstance(clause, str) and clause in frozen[1]
+    same_rule = declared and frozen is not None and semantic.get("clause_id") == clause and semantic.get("rule_version_id") == frozen[0] and not semantic.get("binding")
+    rule_text = frozen[1][str(clause)] if declared and frozen is not None else ""
+
+    # The public carrier has a locator object and a separate version ID. Normalize
+    # both the clause's evidence and point witnesses to the executor's source shape.
+    def witness(source: object) -> dict | None:
+        if not isinstance(source, dict):
+            return None
+        version, location = source.get("file_version_id"), public_locator(source.get("locator"))
+        kind, excerpt = source.get("kind"), source.get("excerpt", "")
+        if version not in references or location is None or kind not in ("structure", "visual") or not isinstance(excerpt, str):
+            return None
+        return {"kind": kind, "locator": json.dumps({**location, "file_version_id": version}, sort_keys=True, ensure_ascii=False), "excerpt": excerpt}
+
+    def identity(anchor: dict) -> tuple[str, str, str]:
+        return anchor["locator"], anchor["kind"], anchor["excerpt"]
+
+    observed: dict[tuple[str, str, str], dict] = {}
+    if isinstance(sources := semantic.get("sources"), list):
+        for source in sources:
+            if (anchor := witness(source)) is not None:
+                observed[identity(anchor)] = source
+
+    proposed = semantic.get("diagnostic_points", ())
+    rejected = False
+    normalized = []
+    if isinstance(proposed, (list, tuple)):
+        for point in proposed:
+            if not isinstance(point, dict) or not isinstance(point.get("sources"), (list, tuple)):
+                rejected = True
+                continue
+            if point.get("kind") in ("diagnostic_unavailable", "execution_failed"):
+                rejected |= point.get("kind") == "diagnostic_unavailable"
+                continue
+            if not same_rule or semantic.get("diagnostic_schema_version") != "1":
+                rejected = True
+                continue
+            anchors = [witness(source) for source in point["sources"]]
+            if any(anchor is None or identity(anchor) not in observed for anchor in anchors):
+                rejected = True
+                continue
+            normalized.append({**point, "sources": anchors})
+    else:
+        rejected = True
+    parsed, invalid = _parse_points(normalized)
+    row: dict[str, Any] = {
+        "status": finding.get("status"),
+        "diagnostic_points": [point.model_dump(mode="json", exclude_none=True) for point in parsed],
+        "diagnostic_rejected": rejected or invalid,
+        "diagnostic_complete": semantic.get("diagnostic_complete") is True,
+        "evidence": {"sources": [witness(source) for source in observed.values()]},
+    }
+    _freeze_points(row, references, rule_text, target if isinstance(target, str) else "")
+    for key in ("supply", "supply_needs", "field_findings"):
+        semantic.pop(key, None)
+    semantic.update(
+        rule_version_id=frozen[0] if declared and frozen is not None else "",
+        clause_id=clause if isinstance(clause, str) else "",
+        rule_text=rule_text,
+        sources=list(observed.values()),
+        diagnostic_schema_version="1",
+        diagnostic_complete=row["diagnostic_complete"],
+        diagnostic_points=[{**point, "sources": [observed[identity(anchor)] for anchor in point["sources"]]} for point in row["diagnostic_points"]],
+    )
+    # Keep legacy reasoning, scope and history; a new remediation must only
+    # consume the checked points above, never the recorded prose.
+    return {**finding, "locator": {**locator, "semantic": semantic}}
 
 
 def validate_results(results: Sequence[AuditResultItem | dict], *, target: FrozenTarget, inputs: Sequence[FrozenInput]) -> dict:

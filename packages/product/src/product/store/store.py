@@ -27,6 +27,7 @@ from audit.audits import (
     request_fingerprint,
     require_targets,
 )
+from audit.checker_core import freeze_published_finding
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -3484,6 +3485,19 @@ class AuthStore:
                 ).fetchone()
                 if not updated:
                     return False
+                if findings:
+                    inputs = conn.execute(
+                        "SELECT file_version_id, rule_version_id, rule_body FROM product.round_inputs WHERE round_id = %s",
+                        (claimed.round_id,),
+                    ).fetchall()
+                    versions = tuple(str(version) for version, _revision, _body in inputs)
+                    rules = {
+                        str(version): (str(revision), {str(rule["id"]): str(rule.get("rule_to_check") or "") for rule in body.get("rules", ()) if rule.get("id")})
+                        for version, revision, body in inputs
+                        if revision and isinstance(body, dict)
+                    }
+                    findings = [freeze_published_finding(row, references=versions, frozen_rules=rules) for row in findings]
+                    result = {**result, "findings": findings}
                 for row in findings:
                     conn.execute(
                         """
