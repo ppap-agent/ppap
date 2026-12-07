@@ -49,7 +49,7 @@ import {reconcileTaskDisplay, type DisplayInfo, type DisplayReference} from './d
 import {useDisplayEditor, type AuditDisplayAdapter} from './display-info-editor'
 import {ReviewEditorContext} from './review-editor'
 import {reconcileTaskSummary, subjectLabel, summarizeTask, taskIsBehindSummary, type TaskSummary} from './task-summary'
-import {auditAddressChanged, isTaskListAddress, readAuditRoute, ruleAddressChanged, rulesAddressKeys, surfaceAddress, taskAddress as taskHref, taskListAddress, writeAuditAddress, type ProductSurface} from './routes'
+import {auditAddressChanged, isTaskListAddress, readAuditRoute, ruleAddressChanged, rulesAddressKeys, surfaceAddress, taskAddress as taskHref, taskListAddress, unavailableTaskTarget, writeAuditAddress, type ProductSurface} from './routes'
 import {templateName} from './rule-templates'
 import type {ReadRound} from './workspace'
 import {TaskRecovery, type TaskRecoveryState} from './task-recovery'
@@ -503,7 +503,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       url.pathname = taskHref(id); url.searchParams.delete('task')
       url.searchParams.delete('report'); url.searchParams.delete('packageRequest')
       url.searchParams.delete('uploadDraft')
-      for (const key of ['archiveDoc', 'auditRef', 'archiveReport', 'fromRound', 'file', 'clause', 'focus', 'recognitionRequest', 'acceptRequest', 'checkFilter', 'round', 'receipt']) url.searchParams.delete(key)
+      for (const key of ['archiveDoc', 'auditRef', 'archiveReport', 'fromRound', 'file', 'clause', 'focus', 'recognitionRequest', 'acceptRequest', 'checkFilter', 'round', 'expectedRound', 'receipt']) url.searchParams.delete(key)
     }
     const state = {...history.state, auditUploadDraft: id ? null : activeUploadDraftId.current}
     writeAuditAddress(url, keepSurface ? 'replace' : 'push', state)
@@ -555,6 +555,8 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
       if (restoreEpoch.current !== epoch) return
       if (next.id !== id) throw new Error('task_identity_mismatch')
       if (behind()) throw new Error('task_snapshot_changed')
+      const targetProblem = unavailableTaskTarget(next, params)
+      if (targetProblem) {setRecovery({id, state: 'target_unavailable', message: targetProblem}); return}
       if (!acceptance.restore(next)) throw new Error('acceptance_snapshot_mismatch')
       if (recognition.get(id)) recognitionTargets.current.set(id, {epoch: draftEpoch.current, uploadId: null})
       setEndStatus(rows => {if (rows[id] !== 'rejected') return rows; const nextRows = {...rows}; delete nextRows[id]; return nextRows})
@@ -875,7 +877,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     if (value === 'usage') setUsageOpened(true)
     if (value === 'templates') setTemplatesOpened(true)
     const url = new URL(location.href)
-    for (const key of ['archiveDoc', 'auditRef', 'archiveReport', 'packageRequest', 'round', 'receipt']) url.searchParams.delete(key)
+    for (const key of ['archiveDoc', 'auditRef', 'archiveReport', 'packageRequest', 'round', 'expectedRound', 'receipt']) url.searchParams.delete(key)
     url.pathname = value === 'audit' ? taskHref(activeTaskId.current) : surfaceAddress(value)
     url.searchParams.delete('task'); url.searchParams.delete('report')
     // One page's own address state (rule tabs, chosen rule or checker) must not follow the person to another page.

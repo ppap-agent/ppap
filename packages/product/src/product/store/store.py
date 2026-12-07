@@ -5,6 +5,7 @@ import json
 import re
 import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -2490,21 +2491,51 @@ class AuthStore:
             )
         return task
 
-    def list_audit_tasks(self, principal: Principal, limit: int = 20, offset: int = 0, q: str = "", state: str = "", target: dict | None = None) -> list[dict]:
+    @contextmanager
+    def task_snapshot(self):
+        """Select a task and read its standing against the same accepted files, jobs and reviews."""
+        with self._conn() as conn, conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            yield conn
+
+    def list_audit_tasks(
+        self, principal: Principal, limit: int = 20, offset: int = 0, q: str = "", state: str = "", target: dict | None = None, *, projection: str = "list", snapshot=None
+    ) -> list[dict]:
         """``target`` narrows the list to tasks started for one external object, such as a Meego work item."""
         if state not in {"", "matching", "pending_confirm", "reviewing", "completed"}:
             raise ValueError("invalid_task_state")
         needle = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         target_filter = [str((target or {}).get(key) or "") for key in ("provider", "provider", "object_kind", "object_ref")]
-        with self._conn() as conn, conn.transaction():
-            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            rows = conn.execute(
-                """WITH visible AS (SELECT d.id, d.input_revision, d.created_at,
-                GREATEST(d.updated_at, r.created_at,
+        # Work-item summaries and history use the same task state and tenant scope
+        # as the Web list, but never expand all prior files, reviews or findings.
+        api_list = projection == "list"
+        order = "ORDER BY created_at DESC, id DESC"
+        active = f"SELECT * FROM visible WHERE state IN ('matching', 'pending_confirm', 'reviewing') {order} LIMIT 1"
+        latest_result = f"SELECT * FROM visible WHERE round_id IS NOT NULL AND state = 'completed' {order} LIMIT 1"
+        # Only the Web list orders by activity. Do not scan jobs and reviews for discarded object-history rows.
+        activity = (
+            """GREATEST(d.updated_at, r.created_at,
                     (SELECT max(j.updated_at) FROM product.draft_items i JOIN engine.jobs j ON j.id = i.analysis_job_id WHERE i.draft_id = d.id),
                     (SELECT max(j.updated_at) FROM engine.jobs j WHERE j.audit_round_id = r.id AND j.kind IN ('audit', 'report_pdf')),
                     (SELECT max(v.updated_at) FROM product.reviews v WHERE v.round_id = r.id),
-                    (SELECT max(x.created_at) FROM product.audit_display_requests x WHERE x.task_id = d.id AND x.state = 'saved')) AS updated_at,
+                    (SELECT max(x.created_at) FROM product.audit_display_requests x WHERE x.task_id = d.id AND x.state = 'saved'))"""
+            if api_list
+            else "d.updated_at"
+        )
+        params: tuple = ()
+        if api_list:
+            selector = "SELECT * FROM visible WHERE (%s = '' OR state = %s) ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s"
+            params = (state, state, limit, offset)
+        elif target and projection == "item_head":
+            selector, params = f"SELECT * FROM (({active}) UNION ALL ({latest_result})) candidates {order}", ()
+        elif target and projection == "item_history":
+            selector, params = f"SELECT * FROM visible WHERE round_id IS NOT NULL {order} LIMIT %s OFFSET %s", (limit, offset)
+        else:
+            raise ValueError("invalid_task_projection")
+        with self.task_snapshot() if snapshot is None else nullcontext(snapshot) as conn:
+            rows = conn.execute(
+                f"""WITH visible AS (SELECT d.id, d.input_revision, d.created_at,
+                {activity} AS updated_at,
                 d.task_day, d.task_sequence,
                 d.task_completion_reason, r.id AS round_id,
                 CASE WHEN d.task_completion_reason IS NOT NULL OR (r.execution IN ('completed', 'failed') AND NOT EXISTS (
@@ -2515,15 +2546,38 @@ class AuthStore:
                     ELSE 'pending_confirm' END AS state,
                 COALESCE(r.deep_mode, d.deep_mode) AS deep_mode, d.created_by
                 FROM product.audit_drafts d
-                LEFT JOIN product.audit_rounds r ON r.source_draft_id = d.id
+                JOIN product.resources resource ON resource.id = d.id AND resource.tenant_id = d.tenant_id AND resource.kind = 'audit_draft'
+                LEFT JOIN product.audit_rounds r ON r.source_draft_id = d.id AND r.tenant_id = d.tenant_id
                 WHERE d.tenant_id = %s AND d.task_fingerprint IS NOT NULL
                 AND (%s = '' OR EXISTS (SELECT 1 FROM product.draft_items i JOIN product.file_versions f ON f.id = i.file_version_id WHERE i.draft_id = d.id AND f.original_filename ILIKE %s))
                 AND (%s = '' OR EXISTS (SELECT 1 FROM product.draft_writeback_targets w WHERE w.draft_id = d.id AND w.provider = %s AND w.object_kind = %s AND w.object_ref = %s))
-                ) SELECT * FROM visible WHERE (%s = '' OR state = %s) ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s""",
-                (principal.tenant_id, q, needle, *target_filter, state, state, limit, offset),
+                ) """
+                + selector,
+                (principal.tenant_id, q, needle, *target_filter, *params),
             ).fetchall()
             if not rows:
                 return []
+            if not api_list:
+                items = conn.execute("SELECT draft_id, file_version_id, selection FROM product.draft_items WHERE draft_id = ANY(%s::uuid[])", ([str(row[0]) for row in rows],)).fetchall()
+                self._prepared_items(conn, principal, [{"file_version_id": vid, "role": "reference"} for vid in {str(item[1]) for item in items}])
+                return [
+                    {
+                        "id": str(row[0]),
+                        "number": f"PPAP-{row[4]:%Y%m%d}-{row[5]:03d}",
+                        "state": row[8],
+                        "round_id": str(row[7]) if row[7] else None,
+                        "created_at": row[2].isoformat(),
+                        **(
+                            {
+                                "creator": {"name": self._display_name(conn, principal.tenant_id, row[10]), "mine": str(row[10]) == principal.user_id},
+                                "selected_count": sum(1 for did, _, selection in items if did == row[0] and selection == "selected"),
+                            }
+                            if projection == "item_head"
+                            else {}
+                        ),
+                    }
+                    for row in rows
+                ]
             files = conn.execute(
                 """SELECT i.draft_id, i.selection, f.id, f.file_id, f.tenant_id, f.original_filename, f.content_type, f.byte_size, f.sha256, f.object_key, f.status,
                 s.provider, s.object_kind

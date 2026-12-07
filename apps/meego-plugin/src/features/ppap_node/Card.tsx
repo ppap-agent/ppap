@@ -1,89 +1,67 @@
-// A small card on the PPAP node: can this node move on? It shows the latest round's conclusion,
-// what still needs a person, and whether the documents changed since. Moving the node stays a
-// person's decision in Feishu Project; the full work happens in the "PPAP 审核" tab.
-import { Button, Space, Spin, Tag, Typography } from '@douyinfe/semi-ui';
+// Host cards cannot select a particular plugin tab. Open the authorized task
+// directly when one exists; before that, keep preparation on this work item.
+import { Button, Space, Spin, Typography } from '@douyinfe/semi-ui';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import '../ppap_tab/index.css';
-import { loadWorkItem, outsideText } from '../ppap_tab/data';
-import type { Data, Item } from '../ppap_tab/data';
-import { buildPackage, openTotals, standing, verdict } from '../ppap_tab/ledger';
-import { bucket, bucketColor, verdictLabel, when } from '../ppap_tab/model';
-import { say, startSession } from '../ppap_tab/ppap';
+import { loadSummary, outsideText } from '../ppap_tab/data';
+import type { Item } from '../ppap_tab/data';
+import { summaryLines, type ItemSummary } from '../ppap_tab/summary';
+import { HostLink } from '../ppap_tab/HostLink';
+import { workItem } from '../ppap_tab/host';
+import { say, startSession, taskLink } from '../ppap_tab/ppap';
 
 const { Text } = Typography;
-
 type Where = { spaceId: string; workObjectId: string; workItemId: number | string };
-// The node-form control reads its work item from the control context; the AI node card passes the AI
-// node's own context, a line about the node above the conclusion, and its own next step.
-type Props = { context?: () => Promise<Where>; lead?: ReactNode; hint?: string };
+type Props = { context?: () => Promise<Where>; lead?: ReactNode };
+type State = { kind: 'loading' } | { kind: 'connect'; url: string } | { kind: 'error'; text: string }
+  | { kind: 'ready'; item: Item; summary: ItemSummary };
 
-export default function Card({ context: where, lead, hint }: Props = {}) {
-  const [item, setItem] = useState<Item | null>(null);
-  const [data, setData] = useState<Data | null>(null);
-  const [state, setState] = useState<{ kind: 'loading' } | { kind: 'connect'; url: string } | { kind: 'error'; text: string } | { kind: 'ready' }>({ kind: 'loading' });
-  const names = useRef<Record<string, string>>({});
-
+export default function Card({ context: where, lead }: Props = {}) {
+  const [state, setState] = useState<State>({ kind: 'loading' });
+  const seq = useRef(0);
   const load = useCallback(async () => {
-    setState({ kind: 'loading' });
+    const request = ++seq.current;
+    const publish = (next: State) => { if (seq.current === request) setState(next); };
     try {
       const reply = await startSession();
-      if (reply.state === 'connect_required') return setState({ kind: 'connect', url: reply.connect_url });
-      const context = await (where ?? (() => window.JSSDK.control.getContext()))();
-      if (!context.workItemId) return setState({ kind: 'error', text: '工作项创建后才能查看 PPAP 审核。' });
-      const next = { project_key: context.spaceId, work_item_type_key: context.workObjectId, work_item_id: String(context.workItemId) };
-      setItem(next);
-      setData(await loadWorkItem(next, names.current));
-      setState({ kind: 'ready' });
-    } catch (failure) {
-      setState({ kind: 'error', text: say(failure) });
-    }
+      if (reply.state === 'connect_required') return publish({ kind: 'connect', url: reply.connect_url });
+      const ctx = await (where ?? (() => window.JSSDK.control.getContext()))();
+      if (!ctx.workItemId) return publish({ kind: 'error', text: '工作项创建后才能查看 PPAP 审核。' });
+      const item = workItem(ctx);
+      publish({ kind: 'ready', item, summary: await loadSummary(item) });
+    } catch (failure) { publish({ kind: 'error', text: say(failure) }); }
   }, [where]);
-  useEffect(() => void load(), [load]);
+  useEffect(() => {
+    void load();
+    const back = () => { if (document.visibilityState === 'visible') void load(); };
+    document.addEventListener('visibilitychange', back);
+    return () => { seq.current++; document.removeEventListener('visibilitychange', back); };
+  }, [load]);
 
   if (state.kind === 'loading') return <Text type="tertiary" className="node-card"><Spin size="small" /> 正在读取 PPAP 审核…</Text>;
-  if (state.kind === 'error')
-    return (
-      <Space className="node-card">
-        <Text type="tertiary">{state.text}</Text>
-        <Button size="small" onClick={() => void load()}>重试</Button>
-      </Space>
-    );
-  if (state.kind === 'connect')
-    return (
-      <Space className="node-card" wrap>
-        <Text type="tertiary">连接 PPAP 后可以在这里看到审核结论。</Text>
-        <Button size="small" theme="solid" type="primary" onClick={() => window.JSSDK.navigation.open(state.url, '_blank')}>连接 PPAP</Button>
-        <Button size="small" onClick={() => void load()}>我已完成连接</Button>
-      </Space>
-    );
-  if (!item || !data) return null;
+  if (state.kind === 'error') return <Space className="node-card"><Text type="tertiary">{state.text}</Text><Button size="small" onClick={() => void load()}>重试</Button></Space>;
+  if (state.kind === 'connect') return <Space className="node-card" wrap>
+    <Text type="tertiary">首次使用需连接 PPAP，返回后会重新读取工作项。</Text>
+    <HostLink href={state.url}>连接 PPAP</HostLink>
+    <Button size="small" onClick={() => void load()}>已连接，重新读取</Button>
+  </Space>;
 
-  const pack = buildPackage(data.attachments, data.tasks, data.sources);
-  const total = verdict(pack.latest);
-  const issues = standing(pack.latest, pack.previous).issues;
-  const totals = openTotals(pack.latest);
-  const ng = issues.filter(issue => bucket(issue.check) === 'NG').length;
-  const written = pack.latest?.round_id && data.written?.includes(pack.latest.round_id);
-  const released = pack.latest?.round_id ? data.releases[pack.latest.round_id] : undefined;
-  const moving = pack.flight ? (pack.flight.state === 'pending_confirm' ? '有一次审核等待确认' : '审核进行中') : '';
-
-  // The one thing about the flow worth a line here; the tab says the rest.
-  const note = data.aiNode?.status === 'completed' && data.aiNode.outside ? outsideText : moving ? `${moving}。` : pack.stale ? '资料在这次审核后有变化，结论针对的是变化前的资料。' : released ? `${released.by || '有人'} 人工放行了这次审核：${released.reason}` : '';
-  const facts = pack.latest ? [ng ? `不符合 ${ng} 项` : '', totals.open ? `待处理 ${totals.open} 项` : '', totals.pending ? `另 ${totals.pending} 项待审核` : '', when(pack.latest.round_started_at ?? pack.latest.created_at), written ? '已写回' : '尚未写回'].filter(Boolean) : [];
-
-  return (
-    <div className="node-card">
-      {lead}
-      <div className="node-line">
-        <Tag type="light" color={total === 'NONE' ? 'grey' : total === 'ERROR' ? 'orange' : bucketColor(total)}>{verdictLabel[total]}</Tag>
-        {facts.length > 0 && <Text type="tertiary" size="small">{facts.join(' · ')}</Text>}
-      </div>
-      {note && <Text size="small" type={moving ? 'tertiary' : 'warning'}>{note}</Text>}
-      <div className="node-line">
-        <Text type="tertiary" size="small">{hint ?? '在工作项的“PPAP 审核”标签中发起审核和处理问题。'}</Text>
-        <Button size="small" theme="borderless" onClick={() => void load()}>刷新</Button>
-      </div>
-    </div>
-  );
+  const { item, summary } = state;
+  const lines = summaryLines(summary);
+  const task = summary.active ?? summary.last;
+  const note = summary.ai_node?.outside ? outsideText : summary.last_release ? `最近一轮已由${summary.last_release.by || '发起人'}人工放行；不改变审核结论。` : null;
+  const href = task ? taskLink(task.id, { roundId: task.round_id ?? undefined }) : summary.work_item_url;
+  const openItem = !task && typeof window.JSSDK.navigation?.openWorkItemDetailPage === 'function' && Number.isSafeInteger(Number(item.work_item_id))
+    ? () => window.JSSDK.navigation.openWorkItemDetailPage({ spaceId: item.project_key, workObjectId: item.work_item_type_key, workItemId: Number(item.work_item_id) }) : undefined;
+  return <section className="node-card" aria-label="PPAP 审核摘要">
+    {lead}
+    <strong>{lines.current}</strong>
+    {lines.previous && <div>{lines.previous}</div>}
+    {lines.receipt && <Text type="tertiary" size="small">{lines.receipt}</Text>}
+    {lines.stale && <Text type="warning" size="small">{lines.stale}</Text>}
+    {note && <Text type="tertiary" size="small">{note}</Text>}
+    {!task && <Text type="tertiary" size="small">请从本工作项的 PPAP 审核入口选择资料，核对后再开始。</Text>}
+    <div><HostLink href={href} open={openItem}>{task ? '在 PPAP 网页打开本次审核' : '查看本工作项'}</HostLink></div>
+  </section>;
 }

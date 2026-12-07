@@ -88,7 +88,10 @@ export function rememberTemplate(space: string, key: string): void {
  */
 export type PendingStart = { task: string; from: string };
 
+// Embedded browsers may deny storage; within the open panel the same request must still be reused.
+const activeStarts = new Map<string, PendingStart>();
 export function pendingStart(item: string): PendingStart | null {
+  if (activeStarts.has(item)) return activeStarts.get(item)!;
   try {
     const value = JSON.parse(localStorage.getItem(`ppap.start.${item}`) || 'null');
     return value && typeof value.task === 'string' && typeof value.from === 'string' ? value : null;
@@ -98,11 +101,13 @@ export function pendingStart(item: string): PendingStart | null {
 }
 
 export function rememberStart(item: string, value: PendingStart | null): void {
+  if (value) activeStarts.set(item, value);
+  else activeStarts.delete(item);
   try {
     if (value) localStorage.setItem(`ppap.start.${item}`, JSON.stringify(value));
     else localStorage.removeItem(`ppap.start.${item}`);
   } catch {
-    // Without storage a retry starts afresh; the earlier attempt stays in PPAP as an unconfirmed draft.
+    // The open panel retains the request; persistence across a reload is unavailable.
   }
 }
 

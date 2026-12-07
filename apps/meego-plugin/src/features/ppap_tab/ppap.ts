@@ -1,6 +1,7 @@
 // PPAP Product API client for the Meego plugin. The host session token lives in
 // memory only and is exchanged again from a fresh Meego auth code when it expires.
 import { PPAP_API_URL } from './config';
+import { webTaskLink, type TaskLinkTarget } from './handoff-link';
 
 export type SessionReply =
   | { state: 'connected'; token: string; expires_at: string; display_name: string; meego_name: string; web_url: string }
@@ -117,10 +118,7 @@ export async function waitFor<T>(read: () => Promise<T>, done: (value: T) => boo
   }
 }
 
-export function taskLink(taskId: string): string {
-  const target = `${webUrl}/tasks/${encodeURIComponent(taskId)}`;
-  return `${webUrl}/enter-current?return_to=${encodeURIComponent(target)}`;
-}
+export const taskLink = (taskId: string, target?: TaskLinkTarget) => webTaskLink(webUrl, taskId, target);
 
 const errorText: Record<string, string> = {
   meego_tenant_unknown: '无法确认这个飞书项目所属的企业，请联系管理员确认插件已获准“获取安装企业信息”。',

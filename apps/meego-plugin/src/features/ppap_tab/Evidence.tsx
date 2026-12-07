@@ -35,7 +35,10 @@ export function OriginalView({ source, page = 1, locator = null }: { source: Sou
       </header>
       {failure && <Banner type="warning" fullMode={false} closeIcon={null} description={failure} />}
       {kind === 'pdf' ? (
-        <PdfView key={source.file.id + ':' + page} name={source.file.original_filename} load={() => bytes(`${base(source)}/download`)} page={page} />
+        <>
+          {locator?.kind === 'pdf_page' && 'region' in locator && locator.region && <Text type="tertiary" size="small">当前预览只定位到原件页，不标出页内区域。</Text>}
+          <PdfView key={source.file.id + ':' + page} name={source.file.original_filename} load={() => bytes(`${base(source)}/download`)} page={page} />
+        </>
       ) : images.includes(kind) ? (
         <Picture key={source.file.id} source={source} />
       ) : (
@@ -197,9 +200,11 @@ export function PdfView({ load, page: wanted = 1, name }: { load: () => Promise<
     observer.observe(frame.current);
     return () => observer.disconnect();
   }, []);
-  const shown = pdf ? Math.min(Math.max(1, page), pdf.numPages) : page;
+  const validPage = (value: number) => Number.isInteger(value) && value >= 1 && value <= (pdf?.numPages ?? 0);
+  const badCitation = pdf !== null && !validPage(wanted);
+  const shown = validPage(page) ? page : null;
   useEffect(() => {
-    if (!pdf || !width || !paper.current) return;
+    if (!pdf || shown === null || !width || !paper.current) return;
     let current = true;
     let task: { promise: Promise<void>; cancel(): void } | undefined;
     const host = paper.current;
@@ -241,14 +246,16 @@ export function PdfView({ load, page: wanted = 1, name }: { load: () => Promise<
   return (
     <div className="pdf" ref={frame}>
       {failure && <Banner type="warning" fullMode={false} closeIcon={null} description={failure} />}
-      {pdf && pdf.numPages > 1 && (
+      {badCitation && <Banner type="warning" fullMode={false} closeIcon={null} description={`无法定位原件第 ${wanted} 页：本文件共 ${pdf!.numPages} 页。`} />}
+      {pdf && shown === null && <Button size="small" theme="borderless" onClick={() => setPage(1)}>从第一页浏览原件</Button>}
+      {pdf && shown !== null && pdf.numPages > 1 && (
         <Space className="pager">
           <Button size="small" disabled={shown <= 1} onClick={() => setPage(shown - 1)}>上一页</Button>
           <Text type="tertiary">第 {shown} / {pdf.numPages} 页</Text>
           <Button size="small" disabled={shown >= pdf.numPages} onClick={() => setPage(shown + 1)}>下一页</Button>
         </Space>
       )}
-      {busy && !failure && <Text type="tertiary" role="status"><Spin size="small" /> 正在显示…</Text>}
+      {busy && !failure && (!pdf || shown !== null) && <Text type="tertiary" role="status"><Spin size="small" /> 正在显示…</Text>}
       <div className="paper" ref={paper} />
     </div>
   );

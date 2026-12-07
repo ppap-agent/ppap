@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlencode
+from uuid import UUID
 
 from product.store.task_view import PENDING_OUTCOMES
 
@@ -83,24 +84,40 @@ def _clock(raw) -> str:
     return stamp.astimezone(BEIJING).strftime("%Y 年 %m 月 %d 日 %H:%M（北京时间）")
 
 
-def report_names(filenames: list[str], round_started_at) -> list[str]:
-    """The attachment names of one round's reports, in the round's frozen file order.
-
-    A name is the file and the round's Beijing time; it is how a writeback recognises a report
-    it already attached, so it must never change between calls: a round without its start time
-    has no names (ValueError). Files of one round that share a name are told apart by their
-    place among those files ("第 2 份"); the first keeps the plain name.
-    """
+def _report_clock(round_started_at: str | None) -> str:
     if not isinstance(round_started_at, str) or not round_started_at:
         raise ValueError("round_start_missing")
     stamp = datetime.fromisoformat(round_started_at.replace("Z", "+00:00"))
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
-    clock = stamp.astimezone(BEIJING).strftime("%Y-%m-%d %H%M")
+    return stamp.astimezone(BEIJING).strftime("%Y-%m-%d %H%M")
+
+
+def report_names(filenames: list[str], round_started_at: str | None, round_id: str) -> list[str]:
+    """Identify each report by the round UUID and its position in the frozen list.
+
+    Original stem and Beijing time are for the reader; neither identifies a round.
+    Keep the identifying suffix intact even when shortening a long file name.
+    """
+    clock = _report_clock(round_started_at)
+    identity = str(UUID(round_id))
+    prefix = "PPAP 审核报告 · "
+    names = []
+    for position, filename in enumerate(filenames, start=1):
+        suffix = f" · {clock} · {identity}-{position}.pdf"
+        stem = filename.rsplit(".", 1)[0]
+        stem = stem.encode()[: 255 - len(prefix.encode()) - len(suffix.encode())].decode("utf-8", "ignore")
+        names.append(prefix + stem + suffix)
+    return names
+
+
+def legacy_report_names(filenames: list[str], round_started_at: str | None) -> list[str]:
+    """Minute-only attachment names can signal uncertain history, never prove which round wrote it."""
+    clock = _report_clock(round_started_at)
     seen: dict[str, int] = {}
     names = []
     for filename in filenames:
-        stem = filename.rsplit(".", 1)[0] if "." in filename else filename
+        stem = filename.rsplit(".", 1)[0]
         count = seen[stem.casefold()] = seen.get(stem.casefold(), 0) + 1
         names.append(f"PPAP 审核报告 · {stem}{f' · 第 {count} 份' if count > 1 else ''} · {clock}.pdf")
     return names

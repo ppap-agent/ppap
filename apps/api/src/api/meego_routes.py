@@ -16,14 +16,14 @@ from contextlib import contextmanager
 from html import escape
 from urllib.parse import quote
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from product.feishu import authorize_url
 from product.files import ObjectMissing
 from product.identity import SESSION_COOKIE, new_token
 from product.logs import emit
-from product.meego import MAX_DOWNLOAD_BYTES, MeegoClient, MeegoError, WorkItemRef, work_item
-from product.meego_writeback import CONCLUSION_LABEL, conclusion_option, marker, report_names, summary, task_link
+from product.meego import MAX_DOWNLOAD_BYTES, MeegoClient, MeegoError, WorkItemRef, work_item, work_item_url
+from product.meego_writeback import CONCLUSION_LABEL, conclusion_option, legacy_report_names, marker, report_names, summary, task_link
 from product.store.meego import MeegoConnectError, MeegoStore
 from product.store.store import _as_uuid
 
@@ -38,6 +38,17 @@ CONNECT_MESSAGES = {
     "connect_confirmation_invalid": "确认已失效。请重新打开连接链接。",
     "connect_login_required": "飞书登录已失效。请重新登录后再连接。",
 }
+
+
+def material_changes(files: list[dict], scope: list[tuple[str | None, bool]]) -> bool | None:
+    """Compare attachment identities, not filenames. Excluded originals are not required to remain."""
+    current = {file["uid"] for file in files}
+    intake = {file["uid"] for file in files if file["name"].lower().endswith((".xlsx", ".xls", ".xlsm", ".docx", ".doc", ".pdf"))}
+    if any(required and uid is not None and uid not in current for uid, required in scope):
+        return True
+    if not scope or any(uid is None for uid, _ in scope):
+        return None
+    return bool(intake - {uid for uid, _ in scope})
 
 
 def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, http, settings) -> None:
@@ -266,6 +277,110 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         except MeegoError as exc:
             return meego_failure(exc)
 
+    item_base = "/integrations/meego/work-items/{project_key}/{work_item_type_key}/{work_item_id}"
+
+    def read_item(request, project_key, work_item_type_key, work_item_id):
+        session, binding, denied = host(request)
+        if denied:
+            return denied
+        try:
+            item = work_item(project_key, work_item_type_key, work_item_id)
+            client = client_of(binding["plugin_id"])
+            # Recheck THIS person's access to THIS host object before exposing any PPAP facts.
+            material = client.work_item_files(binding["user_key"], item)
+        except ValueError:
+            return JSONResponse({"error": "invalid_work_item"}, status_code=400)
+        except MeegoError as exc:
+            return meego_failure(exc)
+        return session.principal, client, binding["user_key"], item, material
+
+    def item_target(item):
+        return {"provider": "meego", "object_kind": "work_item", "object_ref": item.object_ref()}
+
+    def latest_completed(tasks):
+        return next((row for row in tasks if row["state"] == "completed" and row.get("round_id")), None)
+
+    def node_status(item):
+        nodes = meego.ai_nodes(item)
+        node = next((row for row in nodes if row["status"] in {"running", "done"}), nodes[0] if nodes else None)
+        return {"status": node["status"], "outside": bool(node.get("completed_outside"))} if node else None
+
+    def release(principal, item, rid):
+        row = meego.round_release(principal.tenant_id, rid) if rid else None
+        if row and row["object_ref"] == item.object_ref():
+            return {"by": row["released_by_name"], "reason": row["reason"], "at": row["created_at"].isoformat()}
+        return None
+
+    @app.get(item_base + "/summary", include_in_schema=False)
+    def meego_summary(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
+        context = read_item(request, project_key, work_item_type_key, work_item_id)
+        if isinstance(context, JSONResponse):
+            return context
+        principal, client, user_key, item, material = context
+        active = last = changed = written = None
+        try:
+            with store.task_snapshot() as snapshot:
+                tasks = store.list_audit_tasks(principal, target=item_target(item), projection="item_head", snapshot=snapshot)
+                if flight := next((row for row in tasks if row["state"] != "completed"), None):
+                    active, _ = meego.task_standing(snapshot, principal, item, flight)
+                if head := latest_completed(tasks):
+                    last, sources = meego.task_standing(snapshot, principal, item, head)
+                    changed = material_changes(material["files"], sources)
+        except (ValueError, KeyError):
+            return JSONResponse({"error": "access_denied"}, status_code=403)
+        if last is not None:
+            try:
+                written = any(marker(last["round_id"]) in text for text in client.comment_texts(user_key, item))
+            except MeegoError as exc:
+                if exc.code in {"meego_access_denied", "meego_user_inactive", "meego_work_item_not_found"}:
+                    return meego_failure(exc)
+                # Access was verified; failure reading comments leaves that receipt unknown.
+        return JSONResponse(
+            {
+                "work_item_url": work_item_url(settings, item),
+                "active": active,
+                "last": last,
+                "materials_changed": changed,
+                "comment_written": written,
+                "attachment_count": len(material["files"]),
+                "attachment_field_keys": material["attachment_field_keys"],
+                "last_release": release(principal, item, last["round_id"]) if last else None,
+                "ai_node": node_status(item),
+            }
+        )
+
+    @app.get(item_base + "/history", include_in_schema=False)
+    def meego_history(project_key: str, work_item_type_key: str, work_item_id: str, request: Request, offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=50)) -> JSONResponse:
+        context = read_item(request, project_key, work_item_type_key, work_item_id)
+        if isinstance(context, JSONResponse):
+            return context
+        principal, _, _, item, _ = context
+        try:
+            rows = store.list_audit_tasks(principal, limit + 1, offset, target=item_target(item), projection="item_history")
+        except (ValueError, KeyError):
+            return JSONResponse({"error": "access_denied"}, status_code=403)
+        return JSONResponse({"audits": rows[:limit], "next_offset": offset + limit if len(rows) > limit else None})
+
+    @app.get(item_base + "/tasks/{task_id}", include_in_schema=False)
+    def meego_item_task(project_key: str, work_item_type_key: str, work_item_id: str, task_id: str, request: Request) -> JSONResponse:
+        context = read_item(request, project_key, work_item_type_key, work_item_id)
+        if isinstance(context, JSONResponse):
+            return context
+        principal, _, _, item, _ = context
+        try:
+            # Target bindings cannot be changed once assigned. Reading another task from the
+            # same enterprise is not enough to admit it through this item's plugin.
+            with store._conn() as conn:
+                store._task_draft(conn, principal, task_id, modify=False)
+                if store.draft_writeback(conn, task_id) != item_target(item):
+                    raise KeyError("missing")
+            task = store.get_audit_task(principal, task_id)
+        except (ValueError, KeyError):
+            return JSONResponse({"error": "access_denied"}, status_code=403)
+        prefix = item.object_ref() + "/"
+        sources = store.file_sources([row["file"]["id"] for row in task["files"]], "meego")
+        return JSONResponse({"task": task, "sources": {vid: ref[len(prefix) :] for vid, ref in sources.items() if ref.startswith(prefix)}, "release": release(principal, item, task.get("round_id"))})
+
     @app.get("/integrations/meego/work-items/{project_key}/{work_item_type_key}/{work_item_id}/audits", include_in_schema=False)
     def meego_audits(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
         """The enterprise's audits of one work item, newest first, and which of them the work item already shows."""
@@ -279,10 +394,15 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         # Reading the comments is also the Meego access check for this person.
         texts: list[str] | None = None
         try:
-            texts = client_of(binding["plugin_id"]).comment_texts(binding["user_key"], item)
+            texts = list(client_of(binding["plugin_id"]).comment_texts(binding["user_key"], item))
         except MeegoError as exc:
-            if exc.code in {"meego_access_denied", "meego_user_inactive"}:
+            if exc.code in {"meego_access_denied", "meego_user_inactive", "meego_work_item_not_found"}:
                 return meego_failure(exc)
+            # A transient receipt failure doesn't prove access to this object.
+            try:
+                client_of(binding["plugin_id"]).work_item_files(binding["user_key"], item)
+            except MeegoError as access:
+                return meego_failure(access)
         try:
             tasks = item_tasks(session.principal, item)
         except (KeyError, ValueError):
@@ -296,9 +416,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         sources = {vid: ref[len(prefix) :] for vid, ref in store.file_sources(versions, "meego").items() if ref.startswith(prefix)}
         # The work item's PPAP AI node, when its flow has one: the plugin prepares the first audit on its own
         # while the node waits, and tells the person the node completes once a conforming round is written back.
-        nodes = meego.ai_nodes(item)
-        node = next((row for row in nodes if row["status"] in {"running", "done"}), nodes[0] if nodes else None)
-        ai_node = {"status": node["status"], "outside": bool(node.get("completed_outside"))} if node else None
+        ai_node = node_status(item)
         # People's releases of these rounds, kept apart from the rounds' own conclusions.
         rounds = [str(task["round_id"]) for task in tasks if task.get("round_id")]
         releases = {
@@ -421,13 +539,13 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         await asyncio.to_thread(meego.record_ai_node, item, state_key, status, outside=outside)
         return JSONResponse({})
 
-    def round_context(round_id: str, request: Request):
+    def round_context(round_id: str, request: Request, *, modify: bool = True):
         """The person's host session, the round's finished task and its work item. Writing back and
         releasing change the work item on the round's behalf, so only the round's creator does either."""
         session, binding, denied = host(request)
         if denied:
             return denied
-        if denied := object_denied(store, session.principal, round_id, modify=True):
+        if denied := object_denied(store, session.principal, round_id, modify=modify):
             return denied
         round_body = store.get_round(round_id)
         if round_body is None:
@@ -448,6 +566,54 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=409)
         return session, binding, str(round_body["id"]), task, item
+
+    @app.get("/integrations/meego/rounds/{round_id}/writeback", include_in_schema=False)
+    def meego_writeback_receipt(round_id: str, request: Request) -> JSONResponse:
+        """Read the three destinations without resending a write or advancing a node."""
+        context = round_context(round_id, request, modify=False)
+        if isinstance(context, JSONResponse):
+            return context
+        _, binding, identity, task, item = context
+        client, user_key = client_of(binding["plugin_id"]), binding["user_key"]
+        try:
+            client.work_item_files(user_key, item)  # Independently authorize the work item.
+        except MeegoError as exc:
+            return meego_failure(exc)
+
+        comment = "unknown"
+        try:
+            comment = "present" if any(marker(identity) in text for text in client.comment_texts(user_key, item)) else "not_observed"
+        except MeegoError:
+            pass  # A failed read is not proof that the comment is absent.
+
+        field = "unknown"
+        try:
+            found = client.conclusion_field(user_key, item)
+            option = conclusion_option(found[1], task["conclusion"]) if found else None
+            if found and option:
+                field = "matches" if client.field_option(user_key, item, found[0]) == option[1] else "different_or_empty"
+            else:
+                field = "not_configured"
+        except MeegoError:
+            pass
+
+        rows = [row for row in task.get("files") or [] if row.get("selection") == "selected" and row.get("audit")]
+        reports: dict = {"state": "unknown", "found": None, "total": len(rows)}
+        try:
+            field_key = client.report_field(user_key, item)
+            if field_key is None:
+                reports["state"] = "not_configured"
+            else:
+                filenames = [row["file"]["original_filename"] for row in rows]
+                start = task.get("round_started_at")
+                names = report_names(filenames, start, identity)
+                present = client.field_file_names(user_key, item, field_key)
+                legacy = legacy_report_names(filenames, start)
+                unattributed = any(name not in present and old in present for name, old in zip(names, legacy))
+                reports.update(state="legacy_unattributed" if unattributed else "observed", found=sum(name in present for name in names))
+        except (MeegoError, KeyError, ValueError):
+            pass
+        return JSONResponse({"round_id": identity, "comment": comment, "field": field, "reports": reports})
 
     @contextmanager
     def item_lock(item: WorkItemRef):
@@ -547,14 +713,13 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         return f"放行记录 {round_id}"
 
     def item_tasks(principal, item: WorkItemRef) -> list[dict]:
-        """The enterprise's audits of one work item, newest first: the one list the tab, its card and every
-        write to the work item read, so they all agree on which round is the latest."""
+        """Compatibility view for older installed plugins; new readers use summary or history."""
         target = {"provider": "meego", "object_kind": "work_item", "object_ref": item.object_ref()}
         return sorted(store.list_audit_tasks(principal, 50, 0, target=target), key=lambda t: t["created_at"], reverse=True)
 
     def is_latest(principal, item: WorkItemRef, task: dict) -> bool:
         """Only the work item's latest finished round speaks for it, whoever started it."""
-        latest = next((t for t in item_tasks(principal, item) if t.get("state") == "completed" and t.get("round_id")), None)
+        latest = latest_completed(store.list_audit_tasks(principal, 2, 0, target=item_target(item), projection="item_head"))
         return latest is not None and latest["id"] == task["id"]
 
     def complete_ai_nodes(user_key: str, item: WorkItemRef, task: dict, *, released: bool = False) -> str:
@@ -621,9 +786,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     def write_reports(client: MeegoClient, principal, user_key: str, item: WorkItemRef, task: dict) -> dict:
         """Append each audited file's report PDF to the space's report field, once per round.
 
-        A report's name carries its round's time, so a re-audit adds its own reports beside the
-        earlier ones and never replaces them. Names already in the field are not sent again; an
-        upload with an unknown outcome is read back once, never resent blindly.
+        Names carry the exact round and frozen file position, not just the time. Re-audits and
+        explicit writeback of historical rounds append rather than replace old untagged attachments.
+        An upload with an unknown outcome is read back once, never resent blindly.
         """
         rows = [row for row in task.get("files") or [] if row.get("selection") == "selected" and row.get("audit")]
         try:
@@ -631,7 +796,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if field_key is None:
                 return {"state": "not_configured", "written": 0, "total": len(rows)}
             present = client.field_file_names(user_key, item, field_key)
-            names = report_names([str(row["file"]["original_filename"]) for row in rows], task.get("round_started_at"))
+            names = report_names([str(row["file"]["original_filename"]) for row in rows], task.get("round_started_at"), task["round_id"])
             written = pending = 0
             for row, name in zip(rows, names):
                 audit, report = row["audit"], row["audit"].get("report") or {}

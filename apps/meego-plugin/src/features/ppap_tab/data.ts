@@ -3,6 +3,7 @@
 import type { CustomerCatalog, RegisteredCustomer, Rule } from './ledger';
 import type { Attachment, AuditSummary, FactView, Task } from './model';
 import { call } from './ppap';
+import type { ItemSummary } from './summary';
 
 export type Item = { project_key: string; work_item_type_key: string; work_item_id: string };
 // The work item's PPAP AI node, when its flow has one; null when it has none. `outside`: a person
@@ -12,34 +13,46 @@ export type AiNode = { status: 'idle' | 'running' | 'done' | 'stopped' | 'comple
 export const outsideText = '这个节点是在飞书项目里直接完成的，没有经过 PPAP 的写回或人工放行。';
 // A person's release of a round's PPAP node; kept apart from the round's own conclusion.
 export type Release = { by: string; reason: string; at: string };
-export type Data = { attachments: Attachment[]; fields: Record<string, string>; tasks: Task[]; written: string[] | null; sources: Record<string, string>; rules: Rule[]; customers: RegisteredCustomer[] | null; typeNames: Record<string, string> | null; defaultCustomer: string | null; aiNode: AiNode; releases: Record<string, Release>; facts: FactView | null };
+export type WorkspaceView = 'history' | 'materials' | 'attention' | 'confirm';
+export type Data = { view: WorkspaceView; summary: ItemSummary; attachments: Attachment[]; fields: Record<string, string>; tasks: Task[]; written: string[] | null; sources: Record<string, string>; rules: Rule[]; customers: RegisteredCustomer[] | null; typeNames: Record<string, string> | null; defaultCustomer: string | null; aiNode: AiNode; releases: Record<string, Release>; facts: FactView | null };
 
-// A work item rarely has more audits than this; older ones remain in PPAP.
-const RECENT = 8;
-export const itemPath = (item: Item) => `/integrations/meego/work-items/${item.project_key}/${item.work_item_type_key}/${item.work_item_id}`;
+export const itemPath = (item: Item) =>
+  '/integrations/meego/work-items/' + [item.project_key, item.work_item_type_key, item.work_item_id].map(encodeURIComponent).join('/');
 
-export async function loadWorkItem(item: Item, names: Record<string, string>): Promise<Data> {
-  // The rule list, the customer register and the enterprise's default customer only decide templates,
-  // names and which document types to expect; the page still works when any cannot be read.
-  const [files, audits, rules, customer, register] = await Promise.all([
-    call<{ files: Attachment[] }>(`${itemPath(item)}/files`),
-    call<{ audits: AuditSummary[]; written_round_ids: string[] | null; sources: Record<string, string>; ai_node?: AiNode; releases?: Record<string, Release> }>(`${itemPath(item)}/audits`),
-    call<{ rules: Rule[] }>('/rules').catch(() => ({ rules: [] as Rule[] })),
-    call<{ customer_preference: string | null }>('/audit-customers/default').catch(() => ({ customer_preference: null })),
-    call<CustomerCatalog>('/audit-customers').catch(() => null),
+export const loadSummary = (item: Item) => call<ItemSummary>(`${itemPath(item)}/summary`);
+export type HistoryPage = { audits: AuditSummary[]; next_offset: number | null };
+export const loadHistory = (item: Item, offset = 0) => call<HistoryPage>(`${itemPath(item)}/history?offset=${offset}`);
+type RoundDetails = { task: Task; sources: Record<string, string>; release: Release | null };
+export const loadRound = (item: Item, taskId: string) => call<RoundDetails>(`${itemPath(item)}/tasks/${encodeURIComponent(taskId)}`);
+
+/** Only after entering a workspace. Never hydrate history page rows just to render the summary. */
+export async function loadWorkItem(item: Item, names: Record<string, string>, summary: ItemSummary, view: WorkspaceView = 'materials'): Promise<Data> {
+  const tasks = view === 'materials' ? [summary.active, summary.last]
+    : view === 'confirm' ? [summary.active] : view === 'attention' ? [summary.last] : [];
+  const wanted = tasks.flatMap(task => task ? [task.id] : []);
+  const materials = view === 'materials';
+  const needsScope = materials || view === 'confirm';
+  const [files, details, rules, customer, register, facts] = await Promise.all([
+    needsScope ? call<{ files: Attachment[] }>(`${itemPath(item)}/files`) : { files: [] as Attachment[] },
+    Promise.all(wanted.map(id => loadRound(item, id))),
+    needsScope ? call<{ rules: Rule[] }>('/rules').catch(() => ({ rules: [] as Rule[] })) : { rules: [] as Rule[] },
+    materials ? call<{ customer_preference: string | null }>('/audit-customers/default').catch(() => null) : null,
+    needsScope ? call<CustomerCatalog>('/audit-customers').catch(() => null) : null,
+    view === 'attention' && summary.last?.round_id ? call<FactView>(`/audit-rounds/${summary.last.round_id}/fact-answers`).catch(() => null) : null,
   ]);
-  // A draft that was never confirmed only matters while it is the latest thing here.
-  const wanted = audits.audits.filter((audit, index) => audit.round_id || index === 0).slice(0, RECENT);
-  const tasks = await Promise.all(wanted.map(audit => call<Task>(`/audit-tasks/${audit.id}`)));
-  // The original facts the latest finished round asks a person to confirm. Everyone reads them; only the
-  // round's creator answers.
-  const finished = tasks.find(task => task.state === 'completed' && task.round_id);
-  const facts = finished ? await call<FactView>(`/audit-rounds/${finished.round_id}/fact-answers`).catch(() => null) : null;
-  // Attachment fields keep the names the space gave them; a field that cannot be read shows no heading.
-  for (const key of new Set(files.files.map(file => file.field_key))) {
-    if (key && names[key] === undefined) {
-      names[key] = await window.JSSDK.Field.load({ spaceId: item.project_key, workObjectId: item.work_item_type_key, fieldId: key }).then(field => field.name, () => '');
+  if (materials) await Promise.all([...new Set(files.files.map(file => file.field_key))].map(async key => {
+    if (key && !Object.prototype.hasOwnProperty.call(names, key)) {
+      try {
+        const field = await window.JSSDK.Field.load({ spaceId: item.project_key, workObjectId: item.work_item_type_key, fieldId: key });
+        names[key] = field.name;
+      } catch { /* Field labels are optional. Preserve the underlying attachments. */ }
     }
-  }
-  return { attachments: files.files, fields: { ...names }, tasks, written: audits.written_round_ids, sources: audits.sources ?? {}, rules: rules.rules, customers: register?.customers ?? null, typeNames: register?.type_names ?? null, defaultCustomer: customer.customer_preference, aiNode: audits.ai_node ?? null, releases: audits.releases ?? {}, facts };
+  }));
+  return {
+    view, summary, attachments: files.files, fields: { ...names }, tasks: details.map(row => row.task),
+    written: summary.comment_written === null ? null : summary.comment_written && summary.last?.round_id ? [summary.last.round_id] : [],
+    sources: Object.assign({}, ...details.map(row => row.sources)),
+    rules: rules.rules, customers: register?.customers ?? null, typeNames: register?.type_names ?? null, defaultCustomer: customer?.customer_preference ?? null,
+    aiNode: summary.ai_node, releases: Object.fromEntries(details.flatMap(({ task, release }) => task.round_id && release ? [[task.round_id, release]] : [])), facts,
+  };
 }

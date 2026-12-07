@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from html import escape
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
@@ -83,6 +84,7 @@ from api.audit_routes import register_audit_routes
 from api.card_actions import handle_card_call
 from api.feishu_jsapi_routes import register_feishu_jsapi_routes
 from api.intents import register_intent_routes
+from api.mcp_pages import page
 from api.meego_routes import register_meego_routes
 from api.notifications import run_task_notifications
 from api.office_routes import register_office_routes
@@ -517,7 +519,7 @@ def create_app(
         response.delete_cookie(SESSION_COOKIE, path="/")
         return response
 
-    def _enter_edition(request: Request, edition: str, return_to: str = "") -> RedirectResponse | JSONResponse:
+    def _enter_edition(request: Request, edition: str, return_to: str = "") -> Response:
         default = settings.canonical_web_url() + ("/tasks/new" if edition == "current" else "/")
         target = safe_return_to(return_to, settings)
         if not return_to.strip() or target != return_to or urlsplit(target).path in {"/enter-current", "/enter-legacy"}:
@@ -528,6 +530,9 @@ def create_app(
             if return_to:
                 dest += "?" + urlencode({"return_to": target})
             login = settings.public_api_url.rstrip("/") + "/login/feishu?return_to=" + quote(dest, safe="")
+            if reason := request.query_params.get("auth_error"):
+                message = {"cancelled": "已取消飞书登录。", "tenant_not_allowed": "当前企业尚未开通此版本。"}.get(reason, "飞书登录未完成。")
+                return page("未进入 PPAP", f'<p>{message}可以关闭此页，或重新登录后回到原目标。</p><a href="{escape(login, quote=True)}">重新登录</a>', 401)
             return RedirectResponse(login, status_code=302)
         if not settings.tenant_allowed(principal.tenant_key):
             return JSONResponse({"error": "not_found"}, status_code=404)
@@ -536,11 +541,11 @@ def create_app(
         return response
 
     @app.get("/enter-current", response_model=None)
-    def enter_current(request: Request, return_to: str = "") -> RedirectResponse | JSONResponse:
+    def enter_current(request: Request, return_to: str = "") -> Response:
         return _enter_edition(request, "current", return_to)
 
     @app.get("/enter-legacy", response_model=None)
-    def enter_legacy(request: Request) -> RedirectResponse | JSONResponse:
+    def enter_legacy(request: Request) -> Response:
         return _enter_edition(request, "legacy")
 
     @app.get("/me", response_model=wc.PrincipalPublic)

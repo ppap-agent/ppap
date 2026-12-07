@@ -1,12 +1,10 @@
 // One vocabulary for machine results across the workbench, task workspace, clause review and the document add-on.
 import type {components} from '../generated/openapi'
 
-export type ResultStatus = 'PASS' | 'NG' | 'UNABLE' | 'ERR' | 'NA'
+import {conclusionLabel as conclusionWords, executionLabel, resultLabel, uncoveredLabel, type ResultStatus} from '../../../meego-plugin/src/shared/audit-display.ts'
+export {executionLabel, noRoundLabel, noConclusionLabel, resultLabel, uncoveredLabel, type ResultStatus} from '../../../meego-plugin/src/shared/audit-display.ts'
+export const conclusionLabel: Record<string, string> = conclusionWords
 export type ResultTone = 'destructive' | 'warning' | 'success' | 'outline'
-
-export const resultLabel: Record<ResultStatus, string> = {PASS: '符合', NG: '不符合', UNABLE: '待审核', ERR: '技术错误', NA: '不适用'}
-export const uncoveredLabel = '未覆盖'
-export const conclusionLabel: Record<string, string> = {PASS: '符合', NG: '不符合', UNKNOWN: '待审核', ERROR: '审核异常'}
 
 export function resultTone(status: ResultStatus | 'uncovered' | 'UNKNOWN' | null | undefined): ResultTone {
   if (status === 'NG') return 'destructive'
@@ -14,7 +12,6 @@ export function resultTone(status: ResultStatus | 'uncovered' | 'UNKNOWN' | null
   if (status === 'UNABLE' || status === 'ERR' || status === 'uncovered' || status === 'UNKNOWN') return 'warning'
   return 'outline'
 }
-export const executionLabel = {queued: '排队中', running: '审核中', completed: '审核完成', review_failed: '审核异常'}
 /** One clause's state in words; a clause without a result is 待审核, never a guess. */
 export function checkStatusLabel(check: Pick<components['schemas']['AuditClauseEvaluation'], 'execution' | 'coverage' | 'finding'>): string {
   if (check.execution === 'queued') return executionLabel.queued

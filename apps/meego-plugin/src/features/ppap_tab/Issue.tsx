@@ -9,25 +9,50 @@ import { call, newId, PpapError, say } from './ppap';
 
 const { Paragraph, Text, Title } = Typography;
 
-type Props = { task: Task; row: TaskFile; check: Check; position: number; stale: boolean; facts: FactView | null; onBack: () => void; onChanged: () => Promise<void> };
+type Action = {
+  point_id: string;
+  instruction: string;
+  sources: Check['evidence'];
+  dependency_resolved?: boolean;
+  dependency_file_version_id?: string;
+  dependency_clause_id?: string;
+};
+type Props = { task: Task; row: TaskFile; check: Check & { diagnostic_actions?: Action[] }; position: number; stale: boolean; facts: FactView | null; onBack: () => void; onChanged: () => Promise<void>; onOpenClause?: (fileId: string, clauseId: string) => void };
 
 /** The original facts still to confirm for this clause. */
 export const openFacts = (facts: FactView | null, check: Check) => (facts?.questions ?? []).filter(question => !question.answered && check.review_item_key && question.item_keys.includes(check.review_item_key));
 
-export function Issue({ task, row, check, position, stale, facts, onBack, onChanged }: Props) {
+export function Issue({ task, row, check, position, stale, facts, onBack, onChanged, onOpenClause }: Props) {
   const kind = bucket(check);
   const fileOf = (versionId: string) => task.files.find(file => file.file.id === versionId)?.file;
   const sources = check.evidence.filter(item => fileOf(item.file_version_id));
-  const [shown, setShown] = useState(0);
-  useEffect(() => setShown(0), [check.rule_item.id, row.file.id]);
-  const current = sources[shown];
-  const viewed = current ? fileOf(current.file_version_id)! : row.file;
+  const sourceKey = (item: Check['evidence'][number]) => JSON.stringify([item.file_version_id, item.label, item.locator, item.excerpt]);
+  const [shown, setShown] = useState(() => sources[0] ? sourceKey(sources[0]) : '');
+  const [openTarget, setOpenTarget] = useState(false);
+  const current = sources.find(item => sourceKey(item) === shown);
+  const viewed = current ? fileOf(current.file_version_id) : openTarget ? row.file : null;
   const page = current?.locator && 'page' in current.locator ? current.locator.page : 1;
+  const original = useRef<HTMLDivElement>(null);
+  const [pane, setPane] = useState<'reason' | 'original' | 'review'>('reason');
+  function showSource(key: string) {
+    setShown(key);
+    setOpenTarget(false);
+    setPane('original');
+    requestAnimationFrame(() => original.current?.focus());
+  }
+  const canReview = Boolean(check.review_item_key && task.round_id);
+  const actions = check.diagnostic_actions ?? [];
 
   return (
-    <article className="issue" aria-label="检查项详情">
+    <article className="issue-shell" aria-label="检查项详情">
+      <Button className="back" theme="borderless" size="small" onClick={onBack}>返回问题列表</Button>
+      <nav className="workspace-views issue-switcher" aria-label="检查项详情视图">
+        <button type="button" aria-pressed={pane === 'reason'} onClick={() => setPane('reason')}>判定</button>
+        <button type="button" aria-pressed={pane === 'original'} onClick={() => setPane('original')}>原件</button>
+        {canReview && <button type="button" aria-pressed={pane === 'review'} onClick={() => setPane('review')}>复核</button>}
+      </nav>
+      <div className="issue" data-pane={pane}>
       <div className="issue-main">
-        <Button className="back" theme="borderless" size="small" onClick={onBack}>返回问题列表</Button>
         <Space align="center">
           <Tag color={bucketColor(kind)} type="light">{bucketLabel(kind)}</Tag>
           <Text type="tertiary">第 {position} 条 · {check.rule_item.category}</Text>
@@ -37,6 +62,28 @@ export function Issue({ task, row, check, position, stale, facts, onBack, onChan
 
         <Text strong className="label">判定理由</Text>
         <Paragraph className="pre">{observation(check)}</Paragraph>
+        {actions.length > 0 && <section aria-label="下一步" className="section">
+          <Text strong>下一步</Text>
+          <ul className="writeback-destinations">{actions.map(action => {
+            const dependencyFile = action.dependency_file_version_id;
+            const dependencyClause = action.dependency_clause_id;
+            const prerequisite = action.dependency_resolved && dependencyFile && dependencyClause
+              && task.files.some(file => file.file.id === dependencyFile && file.audit?.checks.some(candidate => candidate.rule_item.id === dependencyClause));
+            return <li key={action.point_id}>
+              <Paragraph className="pre">{action.instruction}</Paragraph>
+              {(action.sources ?? []).map((source, index) => {
+                const match = sources.findIndex(item => item.file_version_id === source.file_version_id && item.label === source.label
+                  && JSON.stringify(item.locator) === JSON.stringify(source.locator));
+                return match >= 0 && source.label ? <Button key={index} theme="borderless" size="small" onClick={() => showSource(sourceKey(sources[match]))}>
+                  {fileOf(source.file_version_id)?.original_filename} · {source.label}
+                </Button> : null;
+              })}
+              {prerequisite && onOpenClause && <Button theme="borderless" size="small" onClick={() => onOpenClause(dependencyFile, dependencyClause)}>
+                查看前提：{dependencyClause}
+              </Button>}
+            </li>;
+          })}</ul>
+        </section>}
         {check.confirmation && (
           <>
             <Text strong className="label">依据人工确认的原件事实</Text>
@@ -49,13 +96,14 @@ export function Issue({ task, row, check, position, stale, facts, onBack, onChan
         {task.creator.mine && facts?.round_id === task.round_id && openFacts(facts, check).map(question => <FactForm key={question.file_version_id + question.field} roundId={task.round_id!} revision={facts.revision} question={question} onChanged={onChanged} />)}
 
         {/* A checker's result without a located original says nothing here; a model's asks the person to check the original. */}
-        {(sources.length > 0 || check.verification_scope !== 'checker_execution') && <Text strong className="label">原件依据</Text>}
+        {(check.evidence.length > 0 || check.verification_scope !== 'checker_execution') && <Text strong className="label">原件依据</Text>}
+        {check.evidence.length > sources.length && <Text type="tertiary">部分依据所指原件不在本轮可用文件中，未打开其他文件代替。</Text>}
         {sources.length === 0 ? (
           check.verification_scope !== 'checker_execution' && <Text type="tertiary">这一条没有可定位的原件位置，请对照原件核对。</Text>
         ) : (
-          <RadioGroup type="card" direction="vertical" aria-label="原件依据" value={shown} onChange={event => setShown(Number(event.target.value))}>
+          <RadioGroup type="card" direction="vertical" aria-label="原件依据" value={shown} onChange={event => showSource(String(event.target.value))}>
             {sources.map((item, index) => (
-              <Radio key={index} value={index} extra={item.excerpt || undefined}>
+              <Radio key={index} value={sourceKey(item)} extra={item.excerpt || undefined}>
                 {fileOf(item.file_version_id)!.original_filename} · {item.label || item.location_gap || '位置未记录'}
               </Radio>
             ))}
@@ -63,14 +111,18 @@ export function Issue({ task, row, check, position, stale, facts, onBack, onChan
         )}
         {programNotice(check) && <ProgramNotice text={programNotice(check)!} />}
       </div>
-      <div className="issue-original">
-        <OriginalView source={{ roundId: task.round_id!, file: viewed }} page={page} locator={current?.locator ?? null} />
+      <div className="issue-original" tabIndex={-1} ref={original} aria-label="审核原件预览">
+        {viewed ? <>
+          {!current?.locator && <Text type="tertiary" size="small">未提供精确定位，以下是原件预览。</Text>}
+          <OriginalView source={{ roundId: task.round_id!, file: viewed }} page={page} locator={current?.locator ?? null} />
+        </> : <Button theme="borderless" onClick={() => { setShown(''); setOpenTarget(true); }}>打开本条款的送审原件</Button>}
       </div>
       {check.review_item_key && task.round_id && (
         <div className="issue-review">
           <ReviewForm key={check.review_item_key} roundId={task.round_id} check={check} fileName={fileOf} ownFile={row.file.id} editable={task.creator.mine} onChanged={onChanged} />
         </div>
       )}
+      </div>
     </article>
   );
 }

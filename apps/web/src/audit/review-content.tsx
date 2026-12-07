@@ -100,7 +100,7 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
   const [query, setQuery] = useState(''), [filter, setFilter] = useState(() => new URL(location.href).searchParams.get('checkFilter') || 'all'), [infoOpen, setInfoOpen] = useState(false)
   const trigger = useRef<HTMLElement | null>(null), linkedRow = useRef<HTMLTableRowElement>(null)
   const [handledHints, setHandledHints] = useState<components['schemas']['ReviewHint'][]>([])
-  const audit = file.audit ? {...file.audit, checks: file.audit.checks.map(row => row.finding?.review_hint && handledHints.some(hint => sameSnapshot(hint, row.finding?.review_hint)) ? {...row, finding: {...row.finding, review_hint: undefined}} : row)} : file.audit, check = audit?.checks.find(row => row.rule_item.id === clause) ?? audit?.checks[0]
+  const audit = file.audit ? {...file.audit, checks: file.audit.checks.map(row => row.finding?.review_hint && handledHints.some(hint => sameSnapshot(hint, row.finding?.review_hint)) ? {...row, finding: {...row.finding, review_hint: undefined}} : row)} : file.audit, check = clause ? audit?.checks.find(row => row.rule_item.id === clause) : audit?.checks[0]
   const clauses = audit?.checks.map(row => row.rule_item) ?? []
   const issue = frozenResultError(roundId, file, frozenFileVersionIds, frozenRule)
   const review = check?.review !== undefined ? check.review : check?.finding?.review
@@ -124,7 +124,7 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
   }
   function navigateClause(id: string, focused = focus) {
     setClause(id); setSource(null); setFocus(focused)
-    const url = new URL(location.href); url.searchParams.set('clause', id)
+    const url = new URL(location.href); if (id) url.searchParams.set('clause', id); else url.searchParams.delete('clause')
     if (focused) url.searchParams.set('focus', 'review'); else url.searchParams.delete('focus')
     writeAuditAddress(url)
   }
@@ -282,7 +282,8 @@ export function AuditReviewContent({file, roundId, taskId, frozenRule = file.mat
         </section>
       </div>
     </>}
-    {focus && audit && <section aria-label="专注复核" className="p-4">
+    {focus && audit && clause && !check && <div className="space-y-3 p-4"><Alert><AlertTitle>当前文件中没有链接指定的审核项</AlertTitle><AlertDescription>未打开其他条款。可以返回查看本文件的审核项。</AlertDescription></Alert><Button variant="outline" onClick={() => navigateClause('', false)}>查看本文件审核项</Button></div>}
+    {focus && audit && (!clause || check) && <section aria-label="专注复核" className="p-4">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3"><p className="text-sm text-muted-foreground">人工已复核 {audit.checks.filter(reviewed).length}/{audit.checks.filter(reviewable).length} · 不改变机器结果</p><div className="flex flex-wrap gap-2"><Button variant="secondary" onClick={() => navigateClause(check?.rule_item.id || "", false)}>返回审核项</Button><Button variant="outline" disabled={at <= 0} onClick={() => navigateClause(audit.checks[at - 1].rule_item.id)}>上一条</Button><Select value={check?.rule_item.id} onValueChange={navigateClause}><SelectTrigger aria-label="条款目录" className="max-w-80"><SelectValue/></SelectTrigger><SelectContent>{audit.checks.map(row => <SelectItem key={row.rule_item.id} value={row.rule_item.id}>{clauseLabel(clauses, row.rule_item.id)}</SelectItem>)}</SelectContent></Select><Button variant="outline" disabled={!next} onClick={() => next && navigateClause(next.rule_item.id)}>下一待复核</Button></div></div>
       <ResizablePanelGroup orientation="horizontal" className="min-h-[65dvh]"><ResizablePanel defaultSize="45%" minSize="25%"><div className="min-w-0 space-y-4 pr-4"><h2 className="text-lg font-semibold" title={check?.rule_item.id}>{check && clauseLabel(clauses, check.rule_item.id)}</h2>{basis}<div ref={editorHost}/></div></ResizablePanel><ResizableHandle withHandle/><ResizablePanel defaultSize="55%" minSize="25%"><div className="min-w-0 space-y-4 pl-4"><Select value={chosen?.reference.file_version_id || originalId} onValueChange={id => {setOriginalId(id); setSource(null)}}><SelectTrigger aria-label="选择对照原件"><SelectValue/></SelectTrigger><SelectContent>{originals.filter(row => frozenFileVersionIds.includes(row.file_version_id)).map(row => <SelectItem key={row.file_version_id} value={row.file_version_id}>{row.file?.original_filename || '本次原件'}</SelectItem>)}</SelectContent></Select>{originalPanel(true)}</div></ResizablePanel></ResizablePanelGroup>
     </section>}

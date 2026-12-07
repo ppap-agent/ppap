@@ -3,7 +3,7 @@
 import type {components} from '../generated/openapi'
 import {clauseObservation, pendingCount, pendingNote} from '../audit/result-projection.ts'
 import {needsAttention} from '../audit/review-navigation.ts'
-import {checkStatusLabel, conclusionLabel, executionLabel} from '../audit/status-labels.ts'
+import {checkStatusLabel, conclusionLabel, executionLabel, noRoundLabel} from '../audit/status-labels.ts'
 
 export type Task = components['schemas']['AuditTask']
 export type TaskFile = components['schemas']['AuditTaskFile']
@@ -21,7 +21,7 @@ export function verdict(task: Task): Verdict {
 }
 
 /** The overall conclusion in the web app's words. */
-export const verdictText = (overall: Verdict) => overall === 'NONE' ? '未审核' : overall === 'RUNNING' ? executionLabel.running : conclusionLabel[overall]
+export const verdictText = (overall: Verdict) => overall === 'NONE' ? noRoundLabel : overall === 'RUNNING' ? executionLabel.running : conclusionLabel[overall]
 
 const urgency = (check: Check) => check.finding?.status === 'NG' ? 0 : check.execution === 'failed' || check.finding?.status === 'ERR' ? 1 : check.coverage !== 'executed' ? 3 : 2
 

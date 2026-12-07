@@ -2,10 +2,11 @@
 services:
   web:
     image: node:22-bookworm
-    working_dir: /web
+    working_dir: /apps/web
     volumes:
-      - ../../apps/web:/web
-      - web-dev-modules:/web/node_modules
+      - ../../apps/web:/apps/web
+      - ../../apps/meego-plugin/src/shared:/apps/meego-plugin/src/shared:ro
+      - web-dev-modules:/apps/web/node_modules
     environment:
       PPAP_PUBLIC_API_URL: http://api:8080
       PPAP_VITE_DOCKER: "1"
