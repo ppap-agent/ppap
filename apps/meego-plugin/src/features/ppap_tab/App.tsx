@@ -10,6 +10,7 @@ import type { EntryContext, Host } from './host';
 import { call, say, startSession, taskLink } from './ppap';
 import { summaryLines } from './summary';
 import type { ItemSummary } from './summary';
+import type { ReviewDraft } from './ReviewForm';
 import type { WorkspaceTarget, WorkspaceView } from './Workspace';
 
 export type { Data, Item };
@@ -20,6 +21,8 @@ export default function App({ host }: { host: Host }) {
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
   const [user, setUser] = useState('');
   const [guide, setGuide] = useState(false);
+  const reviewDrafts = useRef(new Map<string, ReviewDraft>()).current;
+  const [leaving, setLeaving] = useState(false);
   const [summary, setSummary] = useState<ItemSummary | null>(null);
   const [target, setTarget] = useState<WorkspaceTarget>();
   const [data, setData] = useState<Data | null>(null);
@@ -180,6 +183,11 @@ export default function App({ host }: { host: Host }) {
     }
   }
 
+  async function closeEntry() {
+    try { await host.close?.(); }
+    catch { setDetailError('请使用飞书项目的返回或关闭按钮。'); }
+  }
+
   async function disconnect() {
     await call('/integrations/meego/connection', { method: 'DELETE' });
     view.current = undefined;
@@ -188,6 +196,7 @@ export default function App({ host }: { host: Host }) {
     setData(null);
     setSummary(null);
     setTarget(undefined);
+    reviewDrafts.clear();
     setWebFallback(undefined);
     await connect();
   }
@@ -215,14 +224,14 @@ export default function App({ host }: { host: Host }) {
   const initialView = summary.active?.state === 'pending_confirm' && summary.active.creator.mine
     ? { view: 'confirm' as const, taskId: summary.active.id }
     : { view: summary.active || !summary.last ? 'materials' as const : 'attention' as const };
-  const primary = initialView.view === 'confirm' ? '核对并确认' : summary.active ? '查看本轮进度' : summary.last ? '查看待处理' : '查看资料';
+  const primary = initialView.view === 'confirm' ? '核对并确认' : summary.active ? '查看本轮进度' : summary.last ? (summary.last.attention_count ? '查看待处理' : '查看审核结果') : '查看资料';
 
   return (
     <main className="ppap">
       <header className="work-item-heading" data-host-close={Boolean(host.close)} aria-label="审核摘要">
         <div className="work-item-title">
           <h2>{context?.initial ? '复核检查项' : 'PPAP 审核'}</h2>
-          {host.close ? <Button size="small" onClick={() => void host.close?.().catch(() => setDetailError('请使用飞书项目的返回或关闭按钮。'))}>返回工作项</Button>
+          {host.close ? <Button size="small" onClick={() => reviewDrafts.size ? setLeaving(true) : void closeEntry()}>返回工作项</Button>
             : !target && <Button theme="borderless" size="small" onClick={() => open({ view: 'history' })}>查看轮次</Button>}
         </div>
         {!context?.initial && <>
@@ -240,6 +249,11 @@ export default function App({ host }: { host: Host }) {
           </nav>
         </>}
       </header>
+      {leaving && <section className="work-item-note" role="alert">
+        <p>这次复核还有未保存的修改。返回工作项会放弃这些修改。</p>
+        <div className="actions"><Button onClick={() => setLeaving(false)}>继续复核</Button>
+          <Button type="danger" onClick={() => void closeEntry()}>放弃修改并返回</Button></div>
+      </section>}
       {summaryError && <p role="alert">暂未读到最新状态。<Button theme="borderless" onClick={() => void refresh()}>刷新</Button></p>}
       {webFallback?.taskId && <div role="status" className="work-item-note">飞书未能展开复核窗口。
         <HostLink href={taskLink(webFallback.taskId, webFallback)}>在 PPAP 网页查看</HostLink>
@@ -254,6 +268,7 @@ export default function App({ host }: { host: Host }) {
           stalled={false}
           refresh={refresh}
           initial={target}
+          reviewDrafts={reviewDrafts}
           onViewChange={next => {
             if (view.current === next) return;
             view.current = next;

@@ -21,7 +21,23 @@
 }
 /* On a phone the selected finding is its own screen. Keep the local back action
    and any modal close button, not a second copy of the work-item summary and controls. */
-@container ppap (max-width: 679.99px) {
+@container ppap (width < 680px) {
   .workspace:has(.review-pane.reading) > :is(.hero, .workspace-views, .flow, [aria-label="写回回执"]) { display: none; }
   .review-pane.reading .detail-title { margin-bottom: 4px; }
 }
+
+.issue-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.comparison-button { font: inherit; color: var(--semi-color-primary); background: var(--semi-color-primary-light-default); padding: 5px 10px; border: 1px solid var(--semi-color-border); border-radius: 4px; min-height: 32px; cursor: pointer; }
+.comparison-button:focus-visible, .comparison-column select:focus-visible { outline: 2px solid var(--semi-color-primary); outline-offset: 2px; }
+.issue-shell[data-comparing=true] > .issue { display: none; }
+.review-pane .split:has(.issue-shell[data-comparing=true]) { grid-template-columns: minmax(0, 1fr); }
+.review-pane .split:has(.issue-shell[data-comparing=true]) > .issues { display: none; }
+.original-comparison, .comparison-column { min-width: 0; display: grid; gap: 8px; align-content: start; }
+.original-comparison-grid { min-width: 0; display: grid; gap: 12px; align-items: start; }
+.original-comparison[data-layout=pair] > .original-comparison-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.comparison-column select { min-width: 0; width: 100%; font: inherit; color: var(--semi-color-text-0); background: var(--semi-color-bg-0); border: 1px solid var(--semi-color-border); border-radius: 4px; padding: 6px; }
+.comparison-column .original { min-width: 0; }
+.comparison-column .pre { margin: 4px 0; }
+.frozen-progress-row { display: grid; gap: 4px; padding: 8px; overflow-wrap: anywhere; border-bottom: 1px solid var(--semi-color-border); }
+.workspace :is(.hero-actions, .detail-actions, .confirm) a { color: var(--semi-color-link); }
+.issue-shell[data-comparing=true] > .section > .section-head { position: sticky; top: 0; z-index: 2; background: var(--semi-color-bg-0); }

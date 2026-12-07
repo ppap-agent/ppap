@@ -40,7 +40,7 @@ VERSION = "00000000-0000-4000-8000-000000000003"
 REPORT = "00000000-0000-4000-8000-000000000004"
 
 
-def round_report_routes(page, *, report_state="ready", verification=None):
+def round_report_routes(page, *, report_state="ready", verification=None, source=None):
     import fitz
 
     pdf = fitz.open()
@@ -148,6 +148,8 @@ def round_report_routes(page, *, report_state="ready", verification=None):
             }
         ],
     }
+    if source:
+        task["source"] = source
     calls = []
     route_api_address(page)
 

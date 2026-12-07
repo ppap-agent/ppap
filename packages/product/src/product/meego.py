@@ -157,7 +157,9 @@ class MeegoClient:
         return token
 
     def _post(self, path: str, body: dict, user_key: str, stage: str, *, timeout=TIMEOUT) -> dict:
-        headers = {"X-Plugin-Token": self.plugin_token(), "X-User-Key": user_key, "Content-Type": "application/json"}
+        headers = {"X-Plugin-Token": self.plugin_token(), "Content-Type": "application/json"}
+        if user_key:
+            headers["X-User-Key"] = user_key
         try:
             response = self.http.post(self.base + path, json=body, headers=headers, timeout=timeout)
         except (httpx.ConnectError, httpx.ConnectTimeout):
@@ -185,11 +187,11 @@ class MeegoClient:
         person = (profile or self).user(user_key)
         return MeegoUser(user_key, tenant_key, person.get("name", ""), person.get("email", ""), person.get("out_id", ""))
 
-    def feishu_tenant(self, meego_tenant_key: str) -> str:
+    def feishu_tenant(self, meego_tenant_key: str, *, verify: bool = False) -> str:
         """The Feishu enterprise (``tenant_key_lark``) of a Feishu Project tenant this plugin is installed in."""
         key = (self.base, meego_tenant_key)
         with self._lock:
-            if key in self._enterprises:
+            if not verify and key in self._enterprises:
                 return self._enterprises[key]
         try:
             response = self.http.get(
@@ -219,6 +221,18 @@ class MeegoClient:
         names: dict = raw_names if isinstance(raw_names, dict) else {}
         name = str(row.get("name_cn") or names.get("zh_cn") or names.get("default") or row.get("name_en") or "")
         return {"name": name, "email": str(row.get("email") or ""), "out_id": str(row.get("out_id") or "")}
+
+    def user_by_union_id(self, tenant_key: str, union_id: str) -> str | None:
+        """Vendor's exact, tenant-scoped lookup. Never fall back to name, e-mail or open ID."""
+        payload = self._post("/open_api/user/query", {"tenant_key": tenant_key, "out_ids": [union_id]}, "", "user")
+        rows = payload.get("data")
+        if not isinstance(rows, list):
+            return None
+        matches = [row for row in rows if isinstance(row, dict) and row.get("out_id") == union_id]
+        if len(matches) != 1 or matches[0].get("status") != "activated":
+            return None
+        key = matches[0].get("user_key")
+        return key if isinstance(key, str) and _safe_segment(key) else None
 
     def work_item_files(self, user_key: str, item: WorkItemRef) -> dict:
         payload = self._post(

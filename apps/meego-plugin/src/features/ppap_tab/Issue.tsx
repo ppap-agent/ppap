@@ -1,11 +1,15 @@
 // One requirement of one file: what the machine concluded, where the original shows it,
 // and the person's own review. The review is saved beside the machine result, never over it.
-import { Banner, Button, Input, Radio, RadioGroup, Space, Tag, TextArea, Typography } from '@douyinfe/semi-ui';
-import { useEffect, useId, useRef, useState } from 'react';
-import { OriginalView } from './Evidence';
-import { bucket, bucketColor, bucketLabel, judgmentLabel, observation, programNotice, resultLabel, reviewOf, when } from './model';
-import type { Check, Citation, FactQuestion, FactView, Task, TaskFile } from './model';
+import { Banner, Button, Input, Radio, RadioGroup, Space, Tag, Typography } from '@douyinfe/semi-ui';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { OriginalComparison, OriginalView } from './Evidence';
+import type { CitedOriginal } from './Evidence';
+import { frozenReviewFiles } from './review-evidence';
+import { bucket, bucketColor, bucketLabel, observation, programNotice, resultLabel, reviewOf, when } from './model';
+import type { Check, FactQuestion, FactView, Task, TaskFile } from './model';
 import { call, newId, PpapError, say } from './ppap';
+import { ReviewForm, reviewDraftKey } from './ReviewForm';
+import type { ReviewDraft } from './ReviewForm';
 
 const { Paragraph, Text, Title } = Typography;
 
@@ -17,23 +21,62 @@ type Action = {
   dependency_file_version_id?: string;
   dependency_clause_id?: string;
 };
-type Props = { task: Task; row: TaskFile; check: Check & { diagnostic_actions?: Action[] }; position: number; stale: boolean; facts: FactView | null; onBack: () => void; onChanged: () => Promise<void>; onOpenClause?: (fileId: string, clauseId: string) => void };
+type Props = { task: Task; row: TaskFile; check: Check & { diagnostic_actions?: Action[] }; position: number; stale: boolean; facts: FactView | null; reviewDrafts: Map<string, ReviewDraft>; onBack: () => void; backLabel?: string; onChanged: () => Promise<void>; onOpenClause?: (fileId: string, clauseId: string) => void };
 
 /** The original facts still to confirm for this clause. */
 export const openFacts = (facts: FactView | null, check: Check) => (facts?.questions ?? []).filter(question => !question.answered && check.review_item_key && question.item_keys.includes(check.review_item_key));
 
-export function Issue({ task, row, check, position, stale, facts, onBack, onChanged, onOpenClause }: Props) {
+export function Issue({ task, row, check, position, stale, facts, reviewDrafts, onBack, backLabel = '返回问题列表', onChanged, onOpenClause }: Props) {
   const kind = bucket(check);
-  const fileOf = (versionId: string) => task.files.find(file => file.file.id === versionId)?.file;
+  const frozen = frozenReviewFiles(task);
+  const fileOf = (versionId: string) => frozen.find(file => file.file.id === versionId)?.file;
   const sources = check.evidence.filter(item => fileOf(item.file_version_id));
   const sourceKey = (item: Check['evidence'][number]) => JSON.stringify([item.file_version_id, item.label, item.locator, item.excerpt]);
   const [shown, setShown] = useState(() => sources[0] ? sourceKey(sources[0]) : '');
   const [openTarget, setOpenTarget] = useState(false);
   const current = sources.find(item => sourceKey(item) === shown);
-  const viewed = current ? fileOf(current.file_version_id) : openTarget ? row.file : null;
+  const focusedFile = fileOf(row.file.id);
+  const viewed = current ? fileOf(current.file_version_id) : openTarget ? focusedFile : null;
+  const citations = new Map<string, CitedOriginal>();
+  for (const source of sources) {
+    const file = fileOf(source.file_version_id);
+    if (!file || !source.locator || !source.label) continue;
+    const key = sourceKey(source);
+    citations.set(key, { key, file, locator: source.locator, label: source.label, excerpt: source.excerpt });
+  }
+  const originals = [...citations.values()];
+  const first = citations.get(shown) ?? originals[0];
+  const second = first && originals.find(evidence => evidence.file.id !== first.file.id);
+  const [comparison, setComparison] = useState<{ A: string; B: string } | null>(null);
+  const compareButton = useRef<HTMLButtonElement>(null);
+  const issueToolbar = useRef<HTMLDivElement>(null);
+  const comparisonHeading = useRef<HTMLHeadingElement>(null);
+  const compareScroll = useRef<number>();
+  useLayoutEffect(() => {
+    if (comparison) comparisonHeading.current?.focus();
+    else if (compareScroll.current !== undefined) {
+      (compareButton.current ?? issueToolbar.current?.querySelector('button'))?.focus({ preventScroll: true });
+      window.scrollTo(0, compareScroll.current);
+      compareScroll.current = undefined;
+    }
+  }, [comparison]);
   const page = current?.locator && 'page' in current.locator ? current.locator.page : 1;
   const original = useRef<HTMLDivElement>(null);
-  const [pane, setPane] = useState<'reason' | 'original' | 'review'>('reason');
+  const shell = useRef<HTMLElement>(null);
+  const [wideReview, setWideReview] = useState(false);
+  const [pane, setPane] = useState<'reason' | 'original' | 'review'>(() => task.creator.mine && task.round_id && check.review_item_key && reviewDrafts.has(reviewDraftKey(task.round_id, check.review_item_key)) ? 'review' : 'reason');
+  useLayoutEffect(() => {
+    const host = shell.current?.closest('#app');
+    if (!host) return;
+    const measure = () => setWideReview(host.getBoundingClientRect().width >= 680);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, []);
+  // CSS switches to one pane on a narrow host; don't download or start an
+  // Office editor just to hide it. Clicking a citation also opens this pane.
+  const openPreview = !comparison && (wideReview || pane === 'original');
   function showSource(key: string) {
     setShown(key);
     setOpenTarget(false);
@@ -44,13 +87,27 @@ export function Issue({ task, row, check, position, stale, facts, onBack, onChan
   const actions = check.diagnostic_actions ?? [];
 
   return (
-    <article className="issue-shell" aria-label="检查项详情">
-      <Button className="back" theme="borderless" size="small" onClick={onBack}>返回问题列表</Button>
-      <nav className="workspace-views issue-switcher" aria-label="检查项详情视图">
+    <article ref={shell} className="issue-shell" data-comparing={Boolean(comparison)} aria-label="检查项详情">
+      {!comparison && <div className="issue-toolbar" ref={issueToolbar}>
+        <Button className="back" theme="borderless" size="small" onClick={onBack}>{backLabel}</Button>
+        {task.round_id && first && second && <button ref={compareButton} type="button" className="comparison-button" onClick={() => {
+          compareScroll.current = window.scrollY;
+          setComparison({ A: first.key, B: second.key });
+        }}>对照两份原件</button>}
+      </div>}
+      {!comparison && <nav className="workspace-views issue-switcher" aria-label="检查项详情视图">
         <button type="button" aria-pressed={pane === 'reason'} onClick={() => setPane('reason')}>判定</button>
         <button type="button" aria-pressed={pane === 'original'} onClick={() => setPane('original')}>原件</button>
         {canReview && <button type="button" aria-pressed={pane === 'review'} onClick={() => setPane('review')}>复核</button>}
-      </nav>
+      </nav>}
+      {comparison && task.round_id && <section className="section" aria-label="冻结原件对照">
+        <div className="section-head">
+          <h3 ref={comparisonHeading} tabIndex={-1}>对照两份原件</h3>
+          <Button size="small" onClick={() => setComparison(null)}>退出对照</Button>
+        </div>
+        <Text type="tertiary">{task.number} · {check.rule_item.id} · {stale ? '附件变更前的冻结原件' : '本轮冻结原件'}</Text>
+        <OriginalComparison roundId={task.round_id} originals={originals} initial={comparison} />
+      </section>}
       <div className="issue" data-pane={pane}>
       <div className="issue-main">
         <Space align="center">
@@ -68,7 +125,7 @@ export function Issue({ task, row, check, position, stale, facts, onBack, onChan
             const dependencyFile = action.dependency_file_version_id;
             const dependencyClause = action.dependency_clause_id;
             const prerequisite = action.dependency_resolved && dependencyFile && dependencyClause
-              && task.files.some(file => file.file.id === dependencyFile && file.audit?.checks.some(candidate => candidate.rule_item.id === dependencyClause));
+              && frozen.some(file => file.file.id === dependencyFile && file.audit?.checks.some(candidate => candidate.rule_item.id === dependencyClause));
             return <li key={action.point_id}>
               <Paragraph className="pre">{action.instruction}</Paragraph>
               {(action.sources ?? []).map((source, index) => {
@@ -112,14 +169,15 @@ export function Issue({ task, row, check, position, stale, facts, onBack, onChan
         {programNotice(check) && <ProgramNotice text={programNotice(check)!} />}
       </div>
       <div className="issue-original" tabIndex={-1} ref={original} aria-label="审核原件预览">
-        {viewed ? <>
+        {openPreview && (viewed ? <>
           {!current?.locator && <Text type="tertiary" size="small">未提供精确定位，以下是原件预览。</Text>}
           <OriginalView source={{ roundId: task.round_id!, file: viewed }} page={page} locator={current?.locator ?? null} />
-        </> : <Button theme="borderless" onClick={() => { setShown(''); setOpenTarget(true); }}>打开本条款的送审原件</Button>}
+        </> : focusedFile ? <Button theme="borderless" onClick={() => { setShown(''); setOpenTarget(true); }}>打开本条款的送审原件</Button>
+          : <Text type="tertiary">没有可访问的冻结送审原件。</Text>)}
       </div>
       {canReview && check.review_item_key && task.round_id && (
         <div className="issue-review">
-          <ReviewForm key={check.review_item_key} roundId={task.round_id} check={check} fileName={fileOf} ownFile={row.file.id} editable={task.creator.mine} onChanged={onChanged} />
+          <ReviewForm key={check.review_item_key} roundId={task.round_id} itemKey={check.review_item_key} check={check} files={frozen} editable={task.creator.mine} drafts={reviewDrafts} onChanged={onChanged} />
         </div>
       )}
       </div>
@@ -187,114 +245,6 @@ function FactForm({ roundId, revision, question, onChanged }: { roundId: string;
       <div>
         <Button theme="solid" type="primary" disabled={!ready} loading={busy} onClick={() => void submit()}>确认事实</Button>
       </div>
-    </section>
-  );
-}
-
-const judgments = ['confirm', 'disagree', 'unknown', 'manual-satisfied', 'manual-unsatisfied'] as const;
-
-function ReviewForm({ roundId, check, fileName, ownFile, editable, onChanged }: { roundId: string; check: Check; fileName: (versionId: string) => { original_filename: string } | undefined; ownFile: string; editable: boolean; onChanged: () => Promise<void> }) {
-  const [where, setWhere] = useState('');
-  const [quote, setQuote] = useState('');
-  const saved = reviewOf(check);
-  const id = useId();
-  const [editing, setEditing] = useState(!saved && editable);
-  const [judgment, setJudgment] = useState(saved?.judgment || '');
-  const [rationale, setRationale] = useState(saved?.rationale || '');
-  const [nextStep, setNextStep] = useState(saved?.next_step || '');
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState('');
-  useEffect(() => {
-    // A newer saved review replaces what is on screen unless the person is typing.
-    if (!editing) {
-      setJudgment(saved?.judgment || '');
-      setRationale(saved?.rationale || '');
-      setNextStep(saved?.next_step || '');
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [saved?.version]);
-
-  // A manual verdict must cite the original; the evidence already on screen is that citation.
-  const cited: Citation[] = check.evidence
-    .filter(item => item.label && item.excerpt.trim() && fileName(item.file_version_id))
-    .map(item => ({ file_version_id: item.file_version_id, location: item.label!, excerpt: item.excerpt.trim().slice(0, 4000) }))
-    .slice(0, 20);
-  const manual = judgment.startsWith('manual-');
-  // Without a located result, the reviewer cites the original themself: where, and what it says.
-  const own: Citation[] = where.trim() && quote.trim() ? [{ file_version_id: ownFile, location: where.trim(), excerpt: quote.trim() }] : [];
-  const citations = cited.length ? cited : own;
-  const valid = Boolean(judgment) && rationale.trim().length > 0 && rationale.trim().length <= 2000 && nextStep.trim().length <= 2000 && (!manual || citations.length > 0);
-
-  async function submit() {
-    setBusy(true);
-    setNotice('');
-    try {
-      await call(`/rounds/${roundId}/reviews`, {
-        method: 'PUT',
-        body: {
-          item_key: check.review_item_key,
-          judgment,
-          rationale: rationale.trim(),
-          next_step: nextStep.trim(),
-          version: saved?.version ?? 0,
-          ...(manual ? { citations } : saved?.citations?.length ? { citations: saved.citations } : {}),
-        },
-      });
-      setEditing(false);
-      await onChanged();
-      void window.JSSDK.toast.success('复核已保存');
-    } catch (failure) {
-      setNotice(say(failure));
-      if (failure instanceof PpapError && failure.code === 'review_conflict') {
-        setEditing(false);
-        await onChanged().catch(() => undefined);
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  if (!editing && !saved) return null;
-  if (!editing && saved)
-    return (
-      <section className="review" aria-label="人工复核">
-        <Text strong className="label">人工复核</Text>
-        {notice && <Banner type="warning" fullMode={false} closeIcon={null} description={notice} />}
-        <div><Tag color="blue" type="light">{judgmentLabel[saved.judgment] || saved.judgment}</Tag></div>
-        <Paragraph className="pre">{saved.rationale}</Paragraph>
-        {saved.next_step && <Paragraph className="pre" type="tertiary">下一步：{saved.next_step}</Paragraph>}
-        {editable && <div><Button size="small" onClick={() => setEditing(true)}>修改复核</Button></div>}
-      </section>
-    );
-
-  return (
-    <section className="review" aria-label="人工复核">
-      <Text strong className="label">人工复核</Text>
-      {notice && <Banner type="warning" fullMode={false} closeIcon={null} description={notice} />}
-      <RadioGroup direction="vertical" aria-label="人工判断" value={judgment} disabled={busy} onChange={event => setJudgment(String(event.target.value))}>
-        {judgments.map(value => (
-          <Radio key={value} value={value}>
-            {judgmentLabel[value]}
-          </Radio>
-        ))}
-      </RadioGroup>
-      {manual && cited.length === 0 && (
-        <>
-          <Text type="tertiary" size="small">这一条没有可定位的原件位置。人工确认需要写明你依据的位置和原文。</Text>
-          <label htmlFor={`${id}-where`}>原件位置</label>
-          <Input id={`${id}-where`} value={where} maxLength={4000} disabled={busy} onChange={setWhere} placeholder="例如：工作表 PFD 第 12 行" />
-          <label htmlFor={`${id}-quote`}>原文摘录</label>
-          <TextArea id={`${id}-quote`} value={quote} maxLength={4000} autosize={{ minRows: 1, maxRows: 4 }} disabled={busy} onChange={setQuote} />
-        </>
-      )}
-      <label htmlFor={`${id}-why`}>理由</label>
-      <TextArea id={`${id}-why`} value={rationale} maxLength={2000} autosize={{ minRows: 2, maxRows: 8 }} disabled={busy} onChange={setRationale} placeholder="说明你的判断依据" />
-      <label htmlFor={`${id}-next`}>下一步（选填）</label>
-      <TextArea id={`${id}-next`} value={nextStep} maxLength={2000} autosize={{ minRows: 1, maxRows: 6 }} disabled={busy} onChange={setNextStep} placeholder="例如：请供应商更正后重新提交" />
-      <Space>
-        <Button theme="solid" type="primary" disabled={!valid} loading={busy} onClick={() => void submit()}>保存复核</Button>
-        {saved && <Button disabled={busy} onClick={() => setEditing(false)}>取消</Button>}
-      </Space>
     </section>
   );
 }

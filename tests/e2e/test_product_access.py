@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
-from .conftest import WEB, route_api_address
+from .conftest import ROUND, TASK, WEB, round_report_routes, route_api_address
 
 PRINCIPAL = {
     "user_id": "access-test-user",
@@ -264,3 +264,85 @@ def test_native_usage_and_logout_keep_the_task_report_address(browser_page):
     link = page.get_by_role("link", name="使用飞书登录")
     expect(page).to_have_url(WEB + "/tasks/original-task?report=frozen-report#original-clause")
     expect_login_returns_to(link, WEB + "/tasks/original-task?report=frozen-report#original-clause")
+
+
+def test_meego_work_item_link_prepares_exact_attachments_without_starting_an_audit(browser_page):
+    page = browser_page
+    login_config(page)
+    page.route("**/api/me", lambda route: route.fulfill(json=PRINCIPAL))
+    discovery = "/api/integrations/meego/work-items/supplier/story/73/web-intake"
+    imported = []
+    commands = []
+    ready = False
+
+    def work_item(route):
+        nonlocal ready
+        if route.request.method == "GET":
+            return route.fulfill(
+                json={
+                    "name": "供应商交付",
+                    "work_item_url": "https://project.feishu.cn/supplier/story/detail/73",
+                    "files": [{"uid": "original-uid", "name": "控制计划.xlsx", "size": "12 KB"}],
+                    "task_id": None,
+                }
+            )
+        imported.append(route.request.post_data_json)
+        status = "ready" if ready else "staging"
+        return route.fulfill(
+            status=201 if ready else 202,
+            json={"file_id": "exact-file", "id": "exact-version", "original_filename": "控制计划.xlsx", "content_type": "application/octet-stream", "byte_size": 12, "sha256": None, "status": status},
+        )
+
+    def mutations(route):
+        if route.request.method == "POST":
+            commands.append(route.request.url)
+        return route.fulfill(status=404, json={"error": "not_used"})
+
+    page.route("**" + discovery, work_item)
+    page.route("**/api/audit-tasks**", mutations)
+    target = WEB + "/tasks/new?meegoWorkItem=supplier%2Fstory%2F73"
+    page.goto(target)
+    pane = page.get_by_role("region", name="飞书工作项资料")
+    expect(pane.get_by_role("heading", name="供应商交付")).to_be_visible()
+    expect(page.get_by_role("button", name="选择本地文件", exact=True)).to_have_count(0)
+    pane.get_by_role("button", name="使用所选 1 份资料").click()
+    expect(pane.get_by_text("控制计划.xlsx。已接收的会保留", exact=False)).to_be_visible()
+    ready = True
+    pane.get_by_role("button", name="使用所选 1 份资料").click()
+    expect(pane.get_by_text("已接收 1 份。请在下方核对", exact=False)).to_be_visible()
+    assert imported == [{"uid": "original-uid"}, {"uid": "original-uid"}]
+    assert commands == []
+
+
+def test_meego_web_writeback_reads_lost_reply_without_resending(browser_page):
+    page = browser_page
+    work_item = "https://project.feishu.cn/supplier/story/detail/73"
+    round_report_routes(page, source={"kind": "meego_work_item", "url": work_item})
+    calls = []
+
+    def writeback(route):
+        calls.append(route.request.method)
+        if route.request.method == "POST":
+            return route.fulfill(status=502, json={"error": "meego_writeback_unknown"})
+        landed = "POST" in calls
+        return route.fulfill(
+            json={
+                "round_id": ROUND,
+                "can_write": True,
+                "work_item_url": work_item,
+                "comment": "present" if landed else "not_observed",
+                "field": "not_configured",
+                "reports": {"state": "observed", "found": 1 if landed else 0, "total": 1},
+            }
+        )
+
+    page.route(f"**/api/integrations/meego/rounds/{ROUND}/web-writeback", writeback)
+    page.goto(f"{WEB}/tasks/{TASK}")
+    pane = page.get_by_role("region", name="飞书工作项写回")
+    command = pane.get_by_role("button", name="写回此轮结果")
+    expect(command).to_be_enabled()
+    command.click()
+    expect(pane.get_by_text("评论：已读到本轮评论", exact=True)).to_be_visible()
+    expect(pane.get_by_text("报告：已按轮次确认 1/1 份", exact=True)).to_be_visible()
+    expect(command).to_have_count(0)
+    assert calls == ["GET", "POST", "GET"]

@@ -2,6 +2,7 @@
 // concluded about it, and which work remains. Only the selected view loads its details.
 import { IconDownload, IconEyeOpened, IconMore } from '@douyinfe/semi-icons';
 import { Banner, Button, Dropdown, Empty, Input, Modal, Progress, Select, Space, Spin, Table, Tag, TextArea, Tooltip, Typography } from '@douyinfe/semi-ui';
+import { HostLink } from './HostLink';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Data, Item, WorkspaceView } from './data';
 import { itemPath, outsideText } from './data';
@@ -10,11 +11,12 @@ import type { Revise } from './Confirm';
 import { PdfView } from './Evidence';
 import { Guide } from './Guide';
 import { PageButtons, ReviewPane } from './ReviewPane';
+import type { ReviewDraft } from './ReviewForm';
 import { FrozenReview, RoundHistory } from './RoundHistory';
-import { noConclusionLabel } from '../../shared/audit-display';
+import { executionLabel, noConclusionLabel } from '../../shared/audit-display';
 import { WritebackReceipt } from './WritebackReceipt';
 import './workspace-layout.css';
-import { buildPackage, currentTemplate, customerName, documentTypeName, pendingStart, rectification, rememberedTemplate, rememberStart, rememberTemplate, requiredTypes, standing, templateName, templateOwner, templates, unaudited, verdict } from './ledger';
+import { buildPackage, currentTemplate, customerName, documentTypeName, pendingStart, rectification, rememberedTemplate, rememberStart, rememberTemplate, requiredTypes, standing, templateName, templateOwner, templates, verdict } from './ledger';
 import type { Doc } from './ledger';
 import { bucketColor, conclusionLabel, openCount, pendingNote, verdictLabel, when, withRuleVersion } from './model';
 import type { Attachment, Choice, FileVersion, Job, Task, TaskFile } from './model';
@@ -23,7 +25,7 @@ import { bytes, call, newId, PpapError, save, say, taskLink, waitFor } from './p
 const { Text } = Typography;
 export type { WorkspaceView } from './data';
 export type WorkspaceTarget = { view: WorkspaceView; taskId?: string; roundId?: string; fileId?: string; clauseId?: string };
-type Props = { initial?: WorkspaceTarget; onViewChange: (view: WorkspaceView) => void; onExpand?: (target: WorkspaceTarget) => void; item: Item; data: Data; user: string; stalled: boolean; refresh: () => Promise<void>; onDisconnect: () => void };
+type Props = { reviewDrafts: Map<string, ReviewDraft>; initial?: WorkspaceTarget; onViewChange: (view: WorkspaceView) => void; onExpand?: (target: WorkspaceTarget) => void; item: Item; data: Data; user: string; stalled: boolean; refresh: () => Promise<void>; onDisconnect: () => void };
 type FileInput = { file_version_id: string; validation_id: string; selection: 'selected'; removal_reason: null; preferred_rule_version_id?: string; reference_only?: boolean };
 type Carried = { file: FileVersion; validation_id?: string; validation?: { state?: string }; preferred_rule_version_id?: string; reference_only?: boolean; rule_options?: Choice[] };
 
@@ -34,7 +36,7 @@ const reportPath = (task: Task, row: TaskFile) => {
   return `/audit-tasks/${task.id}/reports/${audit.report.report_id}/pdf?${query}`;
 };
 
-export function Workspace({ initial, onExpand, onViewChange, item, data, user, stalled, refresh, onDisconnect }: Props) {
+export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item, data, user, stalled, refresh, onDisconnect }: Props) {
   const pack = useMemo(() => buildPackage(data.attachments, data.tasks, data.sources), [data]);
   const { docs, flight, latest } = pack;
   const view = useMemo(() => standing(latest, pack.previous), [latest, pack.previous]);
@@ -64,6 +66,7 @@ export function Workspace({ initial, onExpand, onViewChange, item, data, user, s
   const [panel, setPanel] = useState<WorkspaceView>(initial?.view ?? 'materials');
   const [fileQuery, setFileQuery] = useState('');
   const [fileOffset, setFileOffset] = useState(0);
+  const [liveAttachmentsFor, setLiveAttachmentsFor] = useState<string>();
   const [readback, setReadback] = useState<{ round: string; attempt: number }>();
   const writing = useRef(false);
   const [reportId, setReportId] = useState<{ round: string; file: string; artifact: string } | null>(null);
@@ -338,7 +341,8 @@ export function Workspace({ initial, onExpand, onViewChange, item, data, user, s
 
   // One primary action, chosen by where the package stands; the rest wait in the menu.
   const canStart = panel === 'materials' && data.view === 'materials' && choosing && chosen.length > 0;
-  const canWrite = writable && written !== true;
+  // Unreadable comments are not proof of failure. Offer readback, not a second write.
+  const canWrite = writable && written === false;
   const primary: 'start' | 'write' | null = canStart && startFirst ? 'start' : canWrite ? 'write' : canStart ? 'start' : null;
   const outside = data.aiNode?.status === 'completed' && Boolean(data.aiNode.outside);
   // Where the flow stands, said once: the first of these that applies.
@@ -358,6 +362,9 @@ export function Workspace({ initial, onExpand, onViewChange, item, data, user, s
                   : null;
   const confirmable = data.summary.active?.state === 'pending_confirm' && data.summary.active.creator.mine && !reselect;
   const currentPanel = panel;
+  const activeRound = data.summary.active?.state === 'reviewing' ? data.summary.active : null;
+  const frozen = activeRound && flight?.id === activeRound.id && flight.round_id && flight.round_id === activeRound.round_id ? flight : null;
+  const showLiveAttachments = !activeRound || liveAttachmentsFor === activeRound.id;
   const fileNeedle = fileQuery.trim().toLocaleLowerCase();
   const filteredDocs = docs.filter(doc => !fileNeedle || [doc.attachment.name, doc.type ?? '', data.fields[doc.attachment.field_key] ?? ''].some(value => value.toLocaleLowerCase().includes(fileNeedle)));
   const pageSize = 12;
@@ -375,9 +382,10 @@ export function Workspace({ initial, onExpand, onViewChange, item, data, user, s
   const docsSection = (
     <section className="section" aria-labelledby="ppap-docs">
       <div className="section-head">
-        <h3 id="ppap-docs">资料<span className="count">{docs.length}</span></h3>
+        <h3 id="ppap-docs">当前附件<span className="count">{docs.length}</span></h3>
         <Text type="tertiary" size="small">在工作项附件字段添加或更换资料</Text>
       </div>
+      {activeRound && <Text type="tertiary" size="small">此处显示工作项当前的附件，不是本轮冻结的送审范围。</Text>}
       {docs.length > 0 && <Input aria-label="搜索全部资料" placeholder="搜索文件名、类型或附件字段" showClear value={fileQuery} onChange={value => { setFileQuery(value); setFileOffset(0); }} />}
       {fileNeedle && !pageDocs.length ? <Text type="tertiary">没有符合筛选条件的资料。</Text> : <DocTable docs={pageDocs} fields={data.fields} typeNames={data.typeNames} flight={flight} revise={revise} selectable={choosing && !busy} busy={Boolean(busy)} picked={picked} onPick={keys => setPicked(previous => {
         const next = new Set(previous);
@@ -403,7 +411,7 @@ export function Workspace({ initial, onExpand, onViewChange, item, data, user, s
   if (data.view !== panel) return <p role="status"><Spin size="small" /> 正在读取所选视图…</p>;
   if (requestedFrozenRound) return <div className="workspace">
     <p>正在查看指定轮次的冻结资料，不是本轮资料。</p>
-    <FrozenReview key={requestedFrozenRound.round_id} item={item} target={requestedFrozenRound} initial={initial} onExpand={onExpand} />
+    <FrozenReview key={requestedFrozenRound.round_id} item={item} target={requestedFrozenRound} reviewDrafts={reviewDrafts} initial={initial} onExpand={onExpand} />
   </div>;
   if (changedDraft) return <div role="status">本工作项的待确认任务已变，没有改为确认新的任务。 <Button onClick={() => switchPanel('materials')}>返回工作项资料</Button></div>;
   return (
@@ -429,6 +437,7 @@ export function Workspace({ initial, onExpand, onViewChange, item, data, user, s
           {confirmable && currentPanel !== 'confirm' && <Button theme="solid" type="primary" disabled={Boolean(busy)} onClick={() => switchPanel('confirm')}>核对送审范围</Button>}
           {primary === 'start' && <Button theme="solid" type="primary" loading={Boolean(busy)} onClick={() => void start()}>{startLabel}</Button>}
           {primary === 'write' && <Button theme="solid" type="primary" loading={Boolean(busy)} onClick={() => void writeBack()}>写回工作项</Button>}
+          {(flight ?? latest) && <HostLink href={taskLink((flight ?? latest)!.id, { roundId: (flight ?? latest)?.round_id })}>在 PPAP 网页打开本次审核</HostLink>}
           <Dropdown
             trigger="click"
             clickToHide
@@ -440,7 +449,6 @@ export function Workspace({ initial, onExpand, onViewChange, item, data, user, s
                 {/* Writing back again is safe: the comment is not repeated, and the conclusion field is brought up to date. */}
                 {writable && written === true && <Dropdown.Item disabled={Boolean(busy)} onClick={() => void writeBack()}>重新写回</Dropdown.Item>}
                 {ngCount > 0 && <Dropdown.Item onClick={() => void copyList()}>复制整改清单</Dropdown.Item>}
-                {(flight ?? latest) && <Dropdown.Item onClick={() => window.JSSDK.navigation.open(taskLink((flight ?? latest)!.id, { roundId: (flight ?? latest)?.round_id ?? undefined }), '_blank')}>在 PPAP 中打开这次审核</Dropdown.Item>}
                 <Dropdown.Item onClick={() => setGuide(true)}>使用说明</Dropdown.Item>
                 <Dropdown.Divider />
                 <Dropdown.Title>以 {user} 的 PPAP 身份使用</Dropdown.Title>
@@ -499,14 +507,59 @@ export function Workspace({ initial, onExpand, onViewChange, item, data, user, s
           <PdfView key={report.file.id} name={report.audit!.report.artifact!.filename} load={() => bytes(reportPath(latest, report))} />
         </article>
       ) : currentPanel === 'attention' ? latest
-        ? <ReviewPane key={latest.round_id!} task={latest} fileFilter={reviewFile?.round === latest.round_id ? reviewFile?.file : undefined} facts={data.facts} stale={changed === true} initial={initial} onExpand={onExpand} onChanged={refresh} />
+        ? <ReviewPane key={latest.round_id!} task={latest} reviewDrafts={reviewDrafts} fileFilter={reviewFile?.round === latest.round_id ? reviewFile?.file : undefined} facts={data.facts} stale={changed === true} initial={initial} onExpand={onExpand} onChanged={refresh} />
         : <Text type="tertiary">还没有已完成的审核结果。</Text>
-        : currentPanel === 'materials' ? docsSection : currentPanel === 'history' ? <RoundHistory item={item} onExpand={onExpand} /> : null}
+        : currentPanel === 'materials' ? <>
+          {activeRound && <nav className="workspace-views" aria-label="资料和进度">
+            <button type="button" aria-pressed={!showLiveAttachments} onClick={() => setLiveAttachmentsFor(undefined)}>本轮进度</button>
+            <button type="button" aria-pressed={showLiveAttachments} onClick={() => setLiveAttachmentsFor(activeRound.id)}>当前附件</button>
+          </nav>}
+          {showLiveAttachments ? docsSection : frozen ? <RoundProgress key={frozen.round_id} task={frozen} />
+            : <p role="status">暂未读到这次审核的冻结资料，不使用工作项附件代替。</p>}
+        </> : currentPanel === 'history' ? <RoundHistory item={item} reviewDrafts={reviewDrafts} onExpand={onExpand} /> : null}
     </div>
   );
 }
 
 type Tone = 'pass' | 'ng' | 'warning' | 'info' | 'neutral';
+
+// Progress is a projection of the accepted task, not a join against the mutable host attachment list.
+function RoundProgress({ task }: { task: Task }) {
+  const [offset, setOffset] = useState(0);
+  const size = 12;
+  const scope = task.confirmation_scope;
+  const frozenIds = scope && new Set([...scope.target_file_version_ids, ...scope.reference_file_version_ids]);
+  const rows = task.files.filter(row => frozenIds ? frozenIds.has(row.file.id) : row.selection === 'selected');
+  const first = Math.min(offset, Math.max(0, Math.floor((rows.length - 1) / size) * size));
+  const page = rows.slice(first, first + size);
+  return <section className="section" aria-labelledby="frozen-progress">
+    <div className="section-head"><h3 id="frozen-progress">本轮冻结资料</h3><Text type="tertiary" size="small">{task.number}</Text></div>
+    {!rows.length ? <Text type="tertiary">暂未读到本轮冻结范围，不使用工作项当前附件代替。</Text>
+      : frozenIds && rows.length < frozenIds.size && <Text type="tertiary">未读到本轮全部冻结资料，未使用当前附件补齐。</Text>}
+    <ul className="review-rows">{page.map(row => {
+      const name = row.file.original_filename;
+      const audit = row.audit?.round_id === task.round_id && row.audit?.file_version_id === row.file.id ? row.audit : null;
+      const conclusion = audit?.confirmed_conclusion ?? audit?.conclusion;
+      return <li className="frozen-progress-row" key={row.file.id}>
+        <Text strong>{name}</Text>
+        {scope?.reference_file_version_ids.includes(row.file.id) || row.reference_only || row.match?.state === 'reference'
+          ? <Text type="tertiary">比对资料，不单独审核</Text>
+          : !audit ? <Text type="tertiary">暂未取得文件进度</Text>
+            : <Space wrap>
+              <Tag size="small" type="light" color={audit.execution === 'completed' && conclusion ? bucketColor(conclusion) : undefined}>
+                {audit.execution === 'completed' && conclusion ? conclusionLabel[conclusion] : executionLabel[audit.execution]}
+              </Tag>
+              {audit.progress.total > 0 && <div className="progress">
+                <Progress percent={Math.round(100 * audit.progress.completed / audit.progress.total)} aria-label={`${name} 的审核进度`} />
+                <Text type="tertiary" size="small">{audit.progress.completed} / {audit.progress.total} 项</Text>
+              </div>}
+            </Space>}
+      </li>;
+    })}</ul>
+    <PageButtons offset={first} count={page.length} more={first + size < rows.length}
+      previous={() => setOffset(Math.max(0, first - size))} next={() => setOffset(first + size)}>冻结资料分页</PageButtons>
+  </section>;
+}
 
 // The documents ---------------------------------------------------------
 
@@ -572,14 +625,7 @@ function DocStatus({ doc, onIssues, onReport, onDownload, onRegenerate }: { doc:
     case 'confirm':
       return <Text type="tertiary">待发起人确认</Text>;
     case 'running':
-      // Only a matched file is audited; the others already have their final answer.
-      if (!audit) return row!.selection === 'selected' && row!.match?.state === 'matched' && !row!.reference_only ? <Text type="tertiary">排队中</Text> : <Unaudited state={unaudited(row!)} reason={row!.removal_reason} />;
-      return (
-        <div className="progress">
-          <Progress percent={audit.progress.total ? Math.round((audit.progress.completed / audit.progress.total) * 100) : 0} aria-label={`${doc.attachment.name} 的审核进度`} />
-          <Text type="tertiary" size="small">{audit.progress.completed}/{audit.progress.total} 项</Text>
-        </div>
-      );
+      return <Text type="tertiary">见本轮进度</Text>;
     case 'failed':
       return <Tag color="orange" type="light">审核异常</Tag>;
     case 'reference':

@@ -7,13 +7,15 @@ import type { AuditSummary, FactView, Task } from './model';
 import { when } from './model';
 import { call, say } from './ppap';
 import { PageButtons, ReviewPane } from './ReviewPane';
+import type { ReviewDraft } from './ReviewForm';
 import type { WorkspaceTarget } from './Workspace';
 
 type Expand = (target: WorkspaceTarget) => void;
+type ReviewDrafts = Map<string, ReviewDraft>;
 type FrozenTarget = { id: string; round_id: string };
 
 /** A history row and a host modal both reopen their exact saved version under this viewer's own work-item authorization. */
-export function FrozenReview({ item, target, initial, onExpand }: { item: Item; target: FrozenTarget; initial?: WorkspaceTarget; onExpand?: Expand }) {
+export function FrozenReview({ item, target, initial, onExpand, reviewDrafts }: { item: Item; target: FrozenTarget; initial?: WorkspaceTarget; onExpand?: Expand; reviewDrafts: ReviewDrafts }) {
   const [task, setTask] = useState<Task | null>(null);
   const [error, setError] = useState('');
   const [facts, setFacts] = useState<FactView | null>(null);
@@ -45,11 +47,11 @@ export function FrozenReview({ item, target, initial, onExpand }: { item: Item; 
   if (!task || task.id !== id || task.round_id !== round_id) return <Spin aria-label="正在读取冻结轮次" />;
   return <>
     {factsUnavailable && <p role="status">暂时无法读取这个轮次的原件事实；未显示事实确认操作。</p>}
-    <ReviewPane key={round_id} task={task} stale={false} facts={facts} initial={initial} onExpand={onExpand} onChanged={refresh} />
+    <ReviewPane key={round_id} task={task} reviewDrafts={reviewDrafts} stale={false} facts={facts} initial={initial} onExpand={onExpand} onChanged={refresh} />
   </>;
 }
 
-export function RoundHistory({ item, onExpand }: { item: Item; onExpand?: Expand }) {
+export function RoundHistory({ item, onExpand, reviewDrafts }: { item: Item; onExpand?: Expand; reviewDrafts: ReviewDrafts }) {
   const [offsets, setOffsets] = useState([0]);
   const offset = offsets[offsets.length - 1];
   const [page, setPage] = useState<HistoryPage | null>(null);
@@ -90,7 +92,7 @@ export function RoundHistory({ item, onExpand }: { item: Item; onExpand?: Expand
     {wanted && <>
       <div><Button size="small" onClick={() => select(null)}>返回轮次列表</Button></div>
       <h3 ref={detailHeading} tabIndex={-1}>历史轮次：{wanted.number}</h3>
-      <FrozenReview key={wanted.round_id} item={item} target={wanted} onExpand={onExpand} />
+      <FrozenReview key={wanted.round_id} item={item} target={wanted} reviewDrafts={reviewDrafts} onExpand={onExpand} />
     </>}
   </section>;
 }

@@ -73,11 +73,18 @@ class FakeMeego:
         # Which app's token each auth-code exchange used.
         self.code_tokens: list[str | None] = []
         # The plugin whose token the work-item calls must carry: the copy the person connected through.
+        self.browser_identities: dict[str, dict] = {}
+        self.union_user_rows: list[dict] = []
+        self.union_lookups: list[dict] = []
+        self.deny_work_item = False
         self.plugin_token = "p-token"
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         body = json.loads(request.content or b"{}") if request.method == "POST" and "json" in request.headers.get("content-type", "") else {}
+        if path == "/open-apis/authen/v1/user_info":
+            data = self.browser_identities.get(request.headers.get("Authorization", ""), {"tenant_key": self.enterprise, "open_id": "unverified"})
+            return httpx.Response(200, json={"code": 0, "data": data})
         if path == "/open_api/authen/plugin_token":
             if body.get("plugin_id") == CUSTOMER_PLUGIN and body.get("plugin_secret") != "customer-secret":
                 return httpx.Response(200, json={"data": {}, "error": {"code": 10002, "msg": "bad secret"}})
@@ -111,10 +118,16 @@ class FakeMeego:
                 return httpx.Response(401, json={"err_code": 10301, "err_msg": "Check Token Perm Failed"})
             assert request.url.params["tenant_key"] == self.tenant
             return httpx.Response(200, json={"err_code": 0, "data": {"tenant": {"tenant_key": self.tenant, "tenant_key_lark": self.enterprise}}})
+        if path == "/open_api/user/query" and "out_ids" in body:
+            assert not request.headers.get("X-User-Key")
+            self.union_lookups.append(body)
+            return httpx.Response(200, json={"err_code": 0, "data": self.union_user_rows})
         if path == "/open_api/user/query":
             return httpx.Response(200, json={"err_code": 0, "data": [{"user_key": self.user_key, "name_cn": "飞书项目用户", "status": "activated", "out_id": "on_x"}]})
         if path.endswith("/work_item/story/query"):
             assert request.headers.get("X-User-Key") == self.user_key
+            if self.deny_work_item:
+                return httpx.Response(403, json={"err_code": 30005})
             fields = [{"field_key": "field_files", "field_type_key": "multi_file", "field_alias": "", "field_name": "附件", "field_value": self.files}]
             if self.reports is not None:
                 fields.append({"field_key": "field_reports", "field_type_key": "multi_file", "field_alias": "", "field_name": "PPAP 审核报告", "field_value": self.reports})
@@ -959,3 +972,230 @@ def test_material_comparison_distinguishes_omission_exclusion_and_unbound_source
     assert material_changes(files, [("replaced", True), (None, False)]) is True
     assert material_changes(files, [(None, True)]) is None
     assert material_changes([*files, {"uid": "two", "name": "Drawing.pdf"}], [("one", True)]) is True
+
+
+@pytest.mark.parametrize("use_preparation", [False, True])
+def test_meego_work_item_browser_fallback_imports_and_reuses_the_first_recognition_without_accepting(auth_store_factory, use_preparation):
+    from product import build_product_store
+
+    tenant = "meego-web-" + uuid.uuid4().hex
+    fake = FakeMeego(tenant)
+    fake.reports = [{"uid": "not-an-original", "name": "上轮报告.pdf"}]
+    seed = auth_store_factory(settings_for(usage_charge_enabled=False), reset=False)
+    store = build_product_store(seed.settings, objects=seed.objects, role="api")
+    principal, browser = feishu_login(store, tenant)
+    _, unbound = feishu_login(store, tenant, "colleague")
+    entry = "/integrations/meego/work-items/proj_1/story/42/web-intake"
+    allowed = {"Origin": seed.settings.canonical_web_url()}
+    foreign_origin = {"Origin": "https://projectplg.feishupkg.com"}
+
+    with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        host = connect(client, browser)
+        assert client.get(entry).status_code == 401
+        assert client.get(entry, headers={"Authorization": "Bearer " + host}).status_code == 401
+        client.cookies.set(SESSION_COOKIE, unbound)
+        assert client.get(entry).json() == {"error": "meego_connection_required"}
+        client.cookies.set(SESSION_COOKIE, browser)
+        info = client.get(entry)
+        assert info.status_code == 200, info.text
+        assert info.json()["task_id"] is None and info.json()["name"] == "PPAP 交付"
+        assert info.json()["work_item_url"].endswith("/proj_1/story/detail/42")
+        assert [row["uid"] for row in info.json()["files"]] == [FILE_UID]
+        assert client.post(entry, json={"uid": FILE_UID}, headers=foreign_origin).status_code == 403
+        assert client.post(entry, json={"uid": "not-an-original"}, headers=allowed).status_code == 404
+        assert client.get(entry.replace("/42/", "/41/")).status_code == 403
+
+        imported = client.post(entry, json={"uid": FILE_UID}, headers=allowed)
+        assert imported.status_code == 201, imported.text
+        version = imported.json()
+        retry = client.post(entry, json={"uid": FILE_UID}, headers=allowed)
+        assert retry.status_code == 201 and retry.json() == version and fake.downloads == 1
+        assert store.file_sources([version["id"]], "meego") == {version["id"]: f"proj_1/story/42/{FILE_UID}"}
+
+        validation_id = str(uuid.uuid4())
+        checked = client.post("/file-validations", json={"request_id": validation_id, "source_file_id": version["file_id"], "source_file_version_id": version["id"]})
+        assert checked.status_code == 202, checked.text
+        with seed._conn() as conn:
+            conn.execute('UPDATE engine.jobs SET status=\'succeeded\',result=\'{"state":"valid","reasons":[]}\' WHERE id=%s', (validation_id,))
+
+        body = {
+            "request_id": str(uuid.uuid4()),
+            "customer_preference": "UAES",
+            "files": [{"file_version_id": version["id"], "validation_id": validation_id, "selection": "selected", "removal_reason": None}],
+        }
+        task_id = body["request_id"]
+        if use_preparation:
+            task_id = str(uuid.uuid4())
+            prepared = client.post(
+                "/drafts",
+                json={"request_id": task_id, "upload_preparation": {"version": 1, "customer_preference": "UAES", "uploads": [], "files": body["files"]}},
+            )
+            assert prepared.status_code == 201, prepared.text
+            body.update(source_draft_id=task_id, expected_draft_revision=prepared.json()["preparation_revision"])
+            stale = client.post(entry + "/tasks", json={**body, "expected_draft_revision": body["expected_draft_revision"] + 1}, headers=allowed)
+            assert stale.status_code == 409 and stale.json() == {"error": "draft_revision_conflict"}
+        forged = {**body, "writeback_target": {"provider": "meego", "object_kind": "work_item", "object_ref": "proj_1/story/43"}}
+        assert client.post(entry + "/tasks", json=forged, headers=allowed).status_code == 400
+        assert client.post("/audit-tasks", json=forged).status_code == 400
+        assert client.post(entry + "/tasks", json=body, headers=foreign_origin).status_code == 403
+        unrelated = {**body, "files": [{**body["files"][0], "file_version_id": str(uuid.uuid4())}]}
+        assert client.post(entry + "/tasks", json=unrelated, headers=allowed).json() == {"error": "meego_material_changed"}
+
+        started = client.post(entry + "/tasks", json=body, headers=allowed)
+        assert started.status_code == 202, started.text
+        assert started.json()["id"] == task_id and started.json()["state"] == "matching" and started.json()["round_id"] is None
+        assert client.post(entry + "/tasks", json=body, headers=allowed).json()["id"] == task_id
+        first_body = {key: body[key] for key in ("customer_preference", "files")}
+        conflict = client.post(entry + "/tasks", json={**first_body, "request_id": str(uuid.uuid4())}, headers=allowed)
+        assert conflict.status_code == 409 and conflict.json() == {"error": "meego_task_exists", "task_id": task_id}
+        assert client.get(entry).json()["task_id"] == task_id
+        with seed._conn() as conn:
+            assert store.draft_writeback(conn, task_id) == {"provider": "meego", "object_kind": "work_item", "object_ref": "proj_1/story/42"}
+            assert conn.execute("SELECT count(*) FROM product.audit_rounds WHERE tenant_id=%s", (principal.tenant_id,)).fetchone() == (0,)
+            assert conn.execute("SELECT count(*) FROM product.usage_events WHERE tenant_id=%s", (principal.tenant_id,)).fetchone() == (0,)
+        assert client.delete("/integrations/meego/connection", headers={"Authorization": "Bearer " + host}).status_code == 200
+        assert client.get(entry).json() == {"error": "meego_connection_required"}
+
+
+def test_meego_web_uses_the_same_writeback_receipt_and_deduplication_without_host_ui(auth_store_factory, monkeypatch):
+    tenant = "meego-web-writeback-" + uuid.uuid4().hex
+    fake = FakeMeego(tenant)
+    fake.conclusion_options = {"不符合": "opt_ng"}
+    store = auth_store_factory(settings_for(**AI_NODE), reset=False, role="api")
+    owner, cookie = feishu_login(store, tenant)
+    colleague, other_cookie = feishu_login(store, tenant, "colleague")
+    identity = str(uuid.uuid4())
+    target = {"provider": "meego", "object_kind": "work_item", "object_ref": "proj_1/story/42"}
+    seen_target = [target]
+    newest = [identity]
+    monkeypatch.setattr(store, "resource", lambda rid: Resource(rid, owner.tenant_id, "audit_round", created_by=owner.user_id))
+    monkeypatch.setattr(store, "get_round", lambda rid: {"id": rid, "source_draft_id": "t-" + rid})
+    monkeypatch.setattr(store, "round_writeback", lambda _rid: seen_target[0])
+    monkeypatch.setattr(store, "get_audit_task", lambda who, task_id: finished_task(task_id))
+    monkeypatch.setattr(store, "list_audit_tasks", lambda *args, **kwargs: [finished_task("t-" + newest[0])])
+    web = f"/integrations/meego/rounds/{identity}/web-writeback"
+    host_path = web.replace("/web-writeback", "/writeback")
+    origin = {"Origin": store.settings.canonical_web_url()}
+
+    with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        bearer = {"Authorization": "Bearer " + connect(client, cookie)}
+        assert client.get(web).status_code == 401
+        assert client.get(web, headers=bearer).status_code == 401
+        client.cookies.set(SESSION_COOKIE, cookie)
+        seen_target[0] = {"provider": "feishu", "object_kind": "docx", "object_ref": "unrelated"}
+        assert client.get(web).status_code == 404
+        seen_target[0] = {**target, "object_ref": "proj_1/story/43"}
+        assert client.post(web, headers=origin).status_code == 403
+        seen_target[0] = target
+
+        ready = client.get(web).json()
+        assert ready["can_write"] is True and ready["work_item_url"].endswith("proj_1/story/detail/42")
+        assert ready["comment"] == "not_observed" and ready["field"] == "different_or_empty"
+        assert not fake.comments and fake.field_updates == 0 and fake.uploads == 0
+        assert client.post(web, headers={"Origin": "https://projectplg.feishupkg.com"}).status_code == 403
+        assert client.post(web, headers=origin).json()["state"] == "written"
+        assert client.post(host_path, headers=bearer).json()["state"] == "already_written"
+        assert client.post(web, headers=origin).json()["state"] == "already_written"
+        received = client.get(web).json()
+        assert received["comment"] == "present" and received["field"] == "matches"
+        assert len(fake.comments) == 1 and fake.field_updates == 1
+        newest[0] = str(uuid.uuid4())
+        assert client.get(web).json()["can_write"] is False
+        assert client.post(web, headers=origin).json() == {"error": "writeback_older_round"}
+        newest[0] = identity
+
+        # Another linked colleague can read the authorized work item's receipt, but cannot write this round.
+        other = FakeMeego(tenant)
+        other.tenant = fake.tenant
+        other.comments = list(fake.comments)
+        other.conclusion_options, other.conclusion = fake.conclusion_options, fake.conclusion
+        assert colleague.tenant_id == owner.tenant_id and colleague.user_id != owner.user_id
+        with httpx.Client(transport=httpx.MockTransport(other)) as colleague_http, TestClient(create_app(store.settings, auth_store=store, http=colleague_http)) as other_client:
+            connect(other_client, other_cookie)
+            other_client.cookies.set(SESSION_COOKIE, other_cookie)
+            details = other_client.get(web)
+            assert details.status_code == 200 and details.json()["comment"] == "present" and details.json()["can_write"] is False
+            assert other_client.post(web, headers=origin).status_code == 403
+            assert len(other.comments) == 1
+
+        # A separate node can still need work after the comment and field landed.
+        from product.meego import work_item
+        from product.store.meego import MeegoStore
+
+        item = work_item("proj_1", "story", "42")
+        MeegoStore(store).record_ai_node(item, "node_ppap", "running")
+        task_state = ["PASS", False]
+        monkeypatch.setattr(store, "get_audit_task", lambda who, task_id: finished_task(task_id, task_state[0], objection=task_state[1]))
+        assert client.get(web).json()["node_pending"] is True and fake.node_calls == ["query"]
+        fake.node_state = "PASSED"  # vendor is ahead of the last event in PPAP
+        assert client.get(web).json()["node_pending"] is False and fake.node_calls == ["query", "query"]
+        task_state[1] = True
+        assert client.get(web).json()["node_pending"] is False and fake.node_calls == ["query", "query"]
+
+
+def test_meego_web_cold_user_needs_an_exact_identity_enterprise_and_work_item_grant(auth_store_factory):
+    tenant = "web-cold-" + uuid.uuid4().hex
+    fake = FakeMeego(tenant)
+    seed = auth_store_factory(settings_for(usage_charge_enabled=False), reset=False, role="api")
+    owner, browser = feishu_login(seed, tenant)
+    colleague, cold = feishu_login(seed, tenant, "cold-colleague")
+    union = "on_from_the_provider"
+    entry = "/integrations/meego/work-items/proj_1/story/42/web-intake"
+    auth = {"Origin": seed.settings.canonical_web_url()}
+    owner_user_key = fake.user_key
+    colleague_user_key = "9827000123456"
+    attested = {"tenant_key": tenant, "open_id": colleague.subject, "union_id": union}
+    auth_header = "Bearer user-access-cold-colleague"
+    fake.browser_identities[auth_header] = attested
+    real_vendor_row = {"out_id": union, "status": "activated", "user_key": colleague_user_key, "name_cn": "同事"}
+    fake.union_user_rows = [real_vendor_row]
+    with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(seed.settings, auth_store=seed, http=http)) as client:
+        client.cookies.set(SESSION_COOKIE, cold)
+        assert client.get(entry).json() == {"error": "meego_connection_required"}
+        assert fake.union_lookups == []  # no registered enterprise installation
+        connect(client, browser)
+        client.cookies.set(SESSION_COOKIE, cold)
+        fake.user_key = colleague_user_key
+        cold_open = client.get(entry)
+        assert cold_open.status_code == 200, cold_open.text
+        assert cold_open.json()["task_id"] is None
+        assert fake.union_lookups == [{"out_ids": [union], "tenant_key": fake.tenant}]
+        imported = client.post(entry, json={"uid": FILE_UID}, headers=auth)
+        assert imported.status_code == 201 and fake.downloads == 1
+        # No new persisted link or implicit token; the next request must prove itself again.
+        with seed._conn() as conn:
+            assert conn.execute("SELECT user_key FROM product.meego_bindings WHERE user_id=%s AND tenant_id=%s", (colleague.user_id, owner.tenant_id)).fetchall() == []
+            assert conn.execute("SELECT user_key FROM product.meego_bindings WHERE user_id=%s AND tenant_id=%s", (owner.user_id, owner.tenant_id)).fetchall() == [(owner_user_key,)]
+
+        fake.browser_identities[auth_header] = {**attested, "open_id": "other"}
+        checks = len(fake.union_lookups)
+        assert client.get(entry).status_code == 403
+        fake.browser_identities[auth_header] = {**attested, "union_id": ""}
+        assert client.get(entry).status_code == 403 and len(fake.union_lookups) == checks
+        fake.browser_identities[auth_header] = attested
+
+        # An override is a demo routing policy, not proof that two enterprises are the same.
+        fake.enterprise = "a-different-real-enterprise"
+        seed.settings.meego_tenant_overrides = {fake.tenant: tenant}
+        assert client.get(entry).status_code == 403 and len(fake.union_lookups) == checks
+        fake.enterprise = tenant
+        fake.union_user_rows = [{**real_vendor_row, "out_id": "on_other_union"}]
+        assert client.get(entry).status_code == 403
+        fake.union_user_rows = [real_vendor_row, {**real_vendor_row, "user_key": "a-second-candidate"}]
+        assert client.get(entry).status_code == 403
+        fake.union_user_rows = [{**real_vendor_row, "status": "frozen"}]
+        assert client.post(entry, json={"uid": FILE_UID}, headers=auth).status_code == 403
+        fake.union_user_rows = [real_vendor_row]
+        fake.deny_work_item = True
+        assert client.get(entry).json() == {"error": "meego_access_denied"}
+        assert client.post(entry, json={"uid": FILE_UID}, headers=auth).status_code == 403
+        assert fake.downloads == 1
+        fake.deny_work_item = False
+
+        # Disconnecting an existing link must not be silently undone by cold lookup.
+        host = connect(client, cold)
+        assert client.delete("/integrations/meego/connection", headers={"Authorization": "Bearer " + host}).status_code == 200
+        client.cookies.set(SESSION_COOKIE, cold)
+        queries_before = len(fake.union_lookups)
+        assert client.get(entry).json() == {"error": "meego_connection_required"}
+        assert len(fake.union_lookups) == queries_before

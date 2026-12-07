@@ -173,3 +173,24 @@ test('a hand-picked rule comes from the chosen rule set; a task without one offe
   assert.deepEqual(ruleChoicesFor(choices, 'UAES').map(rule => rule.id), ['uaes', 'any'])
   assert.deepEqual(ruleChoicesFor(choices, null), [])
 })
+
+test('first Meego recognition carries the same work item and stored draft through readback', async () => {
+  const meego = {project_key: 'supplier', work_item_type_key: 'story', work_item_id: '73'}
+  const preparation = {id: 'meego-prepared-task', revision: 2}
+  const commands: unknown[] = [], accepted: Task[] = []
+  const controller = createTaskRecognition({
+    match: async (_files, _customer, _previous, requestId, _predecessor, source, workItem) => {
+      commands.push({requestId, source, workItem})
+      throw new Error('reply lost')
+    },
+    readRecognition: async (taskId, requestId) => {
+      assert.equal(taskId, preparation.id)
+      return {task_id: taskId, request_id: requestId, state: 'accepted', input_revision: 0, task: {...task(requestId), id: preparation.id, source_draft_id: preparation.id}}
+    },
+  }, next => accepted.push(next))
+  await controller.start(preparation.id, {...input(), preparation, meego})
+  const original = controller.get(preparation.id)!
+  await controller.read(preparation.id)
+  assert.deepEqual(commands, [{requestId: original.requestId, source: preparation, workItem: meego}])
+  assert.deepEqual(accepted.map(value => value.id), [preparation.id])
+})

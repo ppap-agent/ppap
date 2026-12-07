@@ -127,6 +127,33 @@ class MeegoStore:
                 (plugin_id, meego_tenant_key, user_key),
             ).fetchone()
 
+    def web_bindings(self, session: Session) -> list[dict]:
+        """Re-use only Meego identities this exact Feishu browser account previously connected."""
+        principal = session.principal
+        with self.connection() as conn:
+            return conn.execute(
+                """SELECT b.plugin_id, b.user_key FROM product.meego_bindings b
+                   JOIN product.provider_authorizations a ON a.id=b.provider_authorization_id
+                     AND a.user_id=b.user_id AND a.tenant_id=b.tenant_id
+                   WHERE b.user_id=%s AND b.tenant_id=%s AND b.revoked_at IS NULL
+                     AND a.provider=%s AND a.app_id=%s AND a.subject=%s
+                   ORDER BY b.created_at DESC, b.id DESC""",
+                (principal.user_id, principal.tenant_id, principal.provider, principal.app_id, principal.subject),
+            ).fetchall()
+
+    def web_installations(self, principal: Principal) -> list[dict]:
+        """Discover only known installations in this PPAP enterprise; never reuse somebody's user key."""
+        with self.connection() as conn:
+            return conn.execute(
+                """SELECT DISTINCT b.plugin_id, b.meego_tenant_key FROM product.meego_bindings b
+                   WHERE b.tenant_id=%s AND b.revoked_at IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM product.meego_bindings old
+                        WHERE old.user_id=%s AND old.tenant_id=b.tenant_id AND old.plugin_id=b.plugin_id
+                          AND old.meego_tenant_key=b.meego_tenant_key AND old.revoked_at IS NOT NULL)
+                   ORDER BY b.plugin_id, b.meego_tenant_key""",
+                (principal.tenant_id, principal.user_id),
+            ).fetchall()
+
     def create_host_session(self, binding: dict) -> tuple[str, datetime]:
         raw = new_token()
         expires_at = _now() + HOST_SESSION_TTL

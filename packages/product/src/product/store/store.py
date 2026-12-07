@@ -89,7 +89,7 @@ from product.storage import S3Objects
 from product.store.provider_auth import ProviderAuthStore, create_authorization
 from product.store.task_view import file_round_audit, has_execution_error, report_eligible, round_read_view, task_round_view
 from product.store.upload_preparation import PREPARATION_KEY, normalize_preparation, preparation_inputs, validate_preparation_update
-from product.writeback_targets import normalize_external_ref, public_target
+from product.writeback_targets import MeegoFirstTaskExists, normalize_external_ref, public_target
 
 # Display corrections cover these recognized fields. Receipts saved before
 # `project` existed keep their four keys; their project reads back as None.
@@ -1216,7 +1216,7 @@ class AuthStore:
                 )
             return {"predecessor_id": predecessor_id, "customer_preference": source["customer_preference"], "files": files}
 
-    def create_audit_task(self, principal: Principal, body: dict, *, usage_policy=None) -> dict:
+    def create_audit_task(self, principal: Principal, body: dict, *, usage_policy=None, meego_first_target: str | None = None) -> dict:
         request_id = _as_uuid(str(body.get("request_id") or ""))
         revising = "task_id" in body or "expected_revision" in body
         promoting = "source_draft_id" in body or "expected_draft_revision" in body
@@ -1275,7 +1275,12 @@ class AuthStore:
             raise ValueError("selected_file_required")
         # The writeback target is fixed with the task's first inputs; revising or promoting keeps the one already saved.
         target = normalize_external_ref(body["writeback_target"]) if body.get("writeback_target") is not None else None
-        if target and (revising or promoting):
+        if meego_first_target is not None:
+            if target or revising or predecessor:
+                raise ValueError("writeback_target_conflict")
+            # Only the authenticated Meego intake route may supply this argument.
+            target = {"provider": "meego", "object_kind": "work_item", "object_ref": meego_first_target}
+        if target and (revising or (promoting and meego_first_target is None)):
             raise ValueError("writeback_target_conflict")
         inputs: dict[str, Any] = {"files": normalized, "customer_preference": customer}
         if target:
@@ -1289,6 +1294,12 @@ class AuthStore:
         # The former mode stays in the hash so replays of existing Task requests keep their identity.
         fingerprint = hashlib.sha256(json.dumps({**inputs, "analysis_mode": "standard"}, sort_keys=True).encode()).hexdigest()
         with self._conn() as conn, conn.transaction():
+            if meego_first_target is not None:
+                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"meego-first:{principal.tenant_id}:{meego_first_target}",))
+                item_tasks = self.list_audit_tasks(principal, target=target, projection="item_head", snapshot=conn)
+                if item_tasks and all(row["id"] != task_id for row in item_tasks):
+                    current = next((row for row in item_tasks if row["state"] != "completed"), item_tasks[0])
+                    raise MeegoFirstTaskExists(current["id"])
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("recognition-request:" + request_id,))
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("recognition:" + task_id,))
             if revising:
@@ -1344,7 +1355,14 @@ class AuthStore:
                     raise ValueError("task_input_locked")
                 if preparation_draft["input_revision"] != preparation_revision:
                     raise ValueError("draft_revision_conflict")
-                submitted = {key: value for key, value in inputs.items() if key not in {"source_draft_id", "expected_draft_revision"}}
+                intent_fields = {"source_draft_id", "expected_draft_revision"}
+                if meego_first_target is not None:
+                    old_target = self.draft_writeback(conn, task_id)
+                    if old_target and old_target != target:
+                        raise ValueError("writeback_target_conflict")
+                    # The work-item target was verified on this request, not set by the upload form.
+                    intent_fields.add("writeback_target")
+                submitted = {key: value for key, value in inputs.items() if key not in intent_fields}
                 if preparation_inputs(preparation) != submitted:
                     raise ValueError("upload_preparation_input_conflict")
                 if request_id != task_id and conn.execute("SELECT 1 FROM product.resources WHERE id = %s", (request_id,)).fetchone():

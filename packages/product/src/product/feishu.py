@@ -318,11 +318,11 @@ def user_info(http, user_access_token: str) -> dict[str, str]:
         data = payload
     tenant_key = str(data.get("tenant_key") or data.get("tenantKey") or "").strip()
     subject = str(data.get("open_id") or data.get("openId") or "").strip()
-    if response.status_code >= 400 or not tenant_key or not subject:
+    if response.status_code >= 400 or payload.get("code") not in (None, 0) or not tenant_key or not subject:
         raise FeishuError("user_info_missing_tenant_or_subject")
     return {
         "tenant_key": tenant_key,
         "subject": subject,
         "display_name": str(data.get("name") or ""),
-        **{key: data[key].strip() for key in ("mobile", "email", "enterprise_email") if isinstance(data.get(key), str)},
+        **{key: data[key].strip() for key in ("mobile", "email", "enterprise_email", "union_id") if isinstance(data.get(key), str)},
     }
