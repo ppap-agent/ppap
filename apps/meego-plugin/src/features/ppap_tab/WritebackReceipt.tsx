@@ -9,27 +9,41 @@ type Receipt = {
   reports: { state: 'observed' | 'legacy_unattributed' | 'not_configured' | 'unknown'; found: number | null; total: number };
 };
 
-const commentText = {
-  present: '已读到本轮评论',
-  not_observed: '暂未看到本轮评论',
-  unknown: '暂无法核对评论',
-};
-const fieldText = {
-  matches: '当前字段值与本轮结论一致',
-  different_or_empty: '当前字段值为空或与本轮不同',
-  not_configured: '未配置本轮所需的结论选项',
-  unknown: '暂无法核对结论字段',
-};
+export type WritebackLine = { text: string; quiet: boolean; reread: boolean };
 
-export function WritebackReceipt({ roundId, readAfter = 0 }: { roundId: string; readAfter?: number }) {
+/** One sentence for the hero. A reread only helps when this read could not decide. */
+export function writebackLine(receipt: Receipt | undefined, commentWritten: boolean | null, failed: boolean): WritebackLine {
+  if (!receipt) {
+    if (failed) return { text: '还不能确认写回结果。', quiet: false, reread: true };
+    if (commentWritten === true) return { text: '结论已写回工作项。', quiet: true, reread: false };
+    if (commentWritten === false) return { text: '结论还没写回工作项。', quiet: false, reread: false };
+    return { text: '还不能确认写回结果。', quiet: false, reread: false };
+  }
+  const reports = receipt.reports;
+  const counted = reports.state === 'observed' || reports.state === 'legacy_unattributed';
+  const missing = counted && reports.found != null ? Math.max(0, reports.total - reports.found) : null;
+  const uncertain = receipt.comment === 'unknown' || receipt.field === 'unknown' || reports.state === 'unknown' || (counted && reports.found == null);
+  if (uncertain) return { text: '还不能确认写回结果。', quiet: false, reread: true };
+  if (receipt.comment === 'not_observed') return { text: '结论还没写回工作项。', quiet: false, reread: false };
+  if (receipt.field === 'different_or_empty') return { text: '评论已写回。结论字段和这一轮不一致。', quiet: false, reread: false };
+  if (missing != null && missing > 0) return { text: `结论已写回。${missing} 份报告还没挂到这一轮。`, quiet: false, reread: false };
+  if (reports.state === 'legacy_unattributed') return { text: '结论已写回。另有旧附件对不上这一轮。', quiet: false, reread: false };
+  return { text: '结论已写回工作项。', quiet: true, reread: false };
+}
+
+export function WritebackReceipt({ roundId, readAfter = 0, commentWritten }: {
+  roundId: string;
+  readAfter?: number;
+  commentWritten: boolean | null;
+}) {
   const [receipt, setReceipt] = useState<Receipt>();
   const [loading, setLoading] = useState(false);
-  const [unknown, setUnknown] = useState(false);
+  const [failed, setFailed] = useState(false);
   const seq = useRef(0);
   const read = useCallback(async () => {
     const current = ++seq.current;
     setLoading(true);
-    setUnknown(false);
+    setFailed(false);
     try {
       const reply = await call<Receipt>(`/integrations/meego/rounds/${encodeURIComponent(roundId)}/writeback`);
       if (current !== seq.current) return;
@@ -38,27 +52,21 @@ export function WritebackReceipt({ roundId, readAfter = 0 }: { roundId: string; 
     } catch {
       if (current === seq.current) {
         setReceipt(undefined);
-        setUnknown(true);
+        setFailed(true);
       }
     } finally {
       if (current === seq.current) setLoading(false);
     }
   }, [roundId]);
   useEffect(() => {
-    if (readAfter > 0) void read();
+    void read();
     return () => { seq.current += 1; };
   }, [read, readAfter]);
 
   const current = receipt?.round_id === roundId ? receipt : undefined;
-  return <div className="section" aria-label="写回回执">
-    <div><Button size="small" theme="borderless" loading={loading} onClick={() => void read()}>核对写回回执</Button></div>
-    {unknown && <div role="status">暂时无法读回本轮写回状态。可再次核对，无需重发。</div>}
-    {current && !loading && <ul className="writeback-destinations" aria-live="polite">
-      <li>评论：{commentText[current.comment]}</li>
-      <li>结论：{fieldText[current.field]}</li>
-      <li>报告：{current.reports.state === 'observed' ? `已按轮次标识找到 ${current.reports.found} / ${current.reports.total} 份`
-        : current.reports.state === 'legacy_unattributed' ? `已确认 ${current.reports.found} / ${current.reports.total} 份；另有旧附件无法确认轮次`
-        : current.reports.state === 'not_configured' ? '未配置报告附件字段' : '暂无法核对报告附件'}</li>
-    </ul>}
+  const line = writebackLine(current, commentWritten, failed);
+  return <div className="writeback-line" aria-label="写回回执">
+    <p className={line.quiet ? 'is-quiet' : undefined} role="status">{line.text}</p>
+    {line.reread && <Button size="small" theme="borderless" type="tertiary" loading={loading} onClick={() => void read()}>重新核对</Button>}
   </div>;
 }

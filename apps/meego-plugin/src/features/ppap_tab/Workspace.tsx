@@ -437,6 +437,7 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
   return (
     <div className="workspace">
       <header className="hero">
+        {latest?.round_id && !initial?.clauseId && <WritebackReceipt key={latest.round_id} roundId={latest.round_id} commentWritten={written} readAfter={readback?.round === latest.round_id ? readback.attempt : 0} />}
         <div className="hero-actions">
           {currentPanel === 'materials' && data.view === 'materials' && choosing && (!customer || !latest && allTemplates.size > 1) && (
             <Select
@@ -514,7 +515,6 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
           <TextArea aria-label="放行理由" value={reason} maxLength={500} autosize={{ minRows: 2, maxRows: 6 }} onChange={setReason} placeholder="例如：客户已书面接受该偏差" />
         </Space>
       </Modal>
-      {latest?.round_id && !initial?.clauseId && <WritebackReceipt key={latest.round_id} roundId={latest.round_id} readAfter={readback?.round === latest.round_id ? readback.attempt : 0} />}
       <nav className="workspace-views" aria-label="工作项审核视图">
         {([['attention','待处理'],['materials','资料'],['history','轮次']] as const).map(([id,label]) => <button type="button" key={id}
           aria-pressed={currentPanel === id} onClick={() => { setReviewFile(null); switchPanel(id); }}>{label}</button>)}

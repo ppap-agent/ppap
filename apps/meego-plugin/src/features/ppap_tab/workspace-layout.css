@@ -1,6 +1,7 @@
 .workspace-views, .workspace-pager, .detail-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .workspace-views { border-bottom: 1px solid var(--semi-color-border); }
 .workspace-views button { border: 0; border-bottom: 2px solid transparent; background: none; color: var(--semi-color-text-2); padding: 6px 10px; min-height: 36px; font: inherit; cursor: pointer; }
+.workspace-views button:first-child { padding-left: 0; }
 .workspace-views [aria-pressed=true] { color: var(--semi-color-primary); border-bottom-color: currentColor; font-weight: 600; }
 .review-rows { list-style: none; padding: 0; margin: 0; }
 .review-select { width: 100%; min-width: 0; display: grid; gap: 4px; text-align: start; overflow-wrap: anywhere; padding: 8px; border: 0; border-bottom: 1px solid var(--semi-color-border); background: transparent; color: var(--semi-color-text-0); font: inherit; cursor: pointer; }
@@ -22,7 +23,7 @@
 /* On a phone the selected finding is its own screen. Keep the local back action
    and any modal close button, not a second copy of the work-item summary and controls. */
 @container ppap (width < 680px) {
-  .workspace:has(.review-pane.reading) > :is(.hero, .workspace-views, .flow, [aria-label="写回回执"]) { display: none; }
+  .workspace:has(.review-pane.reading) > :is(.hero, .workspace-views, .flow) { display: none; }
   .review-pane.reading .detail-title { margin-bottom: 4px; }
 }
 

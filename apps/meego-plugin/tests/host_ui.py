@@ -363,10 +363,8 @@ def test_review_searches_whole_round_and_returns_to_same_clause(browser, dist, w
         case.last["attention_count"] = 14
         case.open()
         page.get_by_role("button", name="查看待处理").click()
-        page.get_by_role("button", name="核对写回回执").click()
-        expect(page.get_by_text("评论：暂无法核对评论", exact=True)).to_be_visible()
-        expect(page.get_by_text("结论：未配置本轮所需的结论选项", exact=True)).to_be_visible()
-        expect(page.get_by_text("报告：未配置报告附件字段", exact=True)).to_be_visible()
+        expect(page.get_by_text("还不能确认写回结果。", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="重新核对")).to_be_visible()
         search = page.get_by_role("textbox", name="搜索本轮检查项")
         off_page = page.locator('[data-clause="CP:14"]')
         expect(page.get_by_role("button", name="下一页")).to_be_visible()
@@ -377,7 +375,7 @@ def test_review_searches_whole_round_and_returns_to_same_clause(browser, dist, w
         original = page.get_by_role("region", name="原件", exact=True)
         if width == 375:
             switcher = page.get_by_role("navigation", name="检查项详情视图")
-            expect(page.get_by_role("button", name="核对写回回执")).to_be_hidden()
+            expect(page.get_by_role("button", name="重新核对")).to_be_hidden()
             assert case.originals == []
             switcher.get_by_role("button", name="原件").click()
         expect(original).to_contain_text("未配置文档预览")
@@ -724,8 +722,8 @@ def test_unknown_writeback_offers_only_readback_until_the_comment_state_is_known
         page.get_by_role("button", name="查看待处理").click()
         write = page.get_by_role("button", name="写回工作项", exact=True)
         expect(write).to_have_count(0)
-        page.get_by_role("button", name="核对写回回执", exact=True).click()
-        expect(page.get_by_text("评论：暂无法核对评论", exact=True)).to_be_visible()
+        expect(page.get_by_text("还不能确认写回结果。", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="重新核对")).to_be_visible()
         expect(write).to_have_count(0)
         case.summary["comment_written"] = False
         page.evaluate("window.dispatchEvent(new Event('focus'))")

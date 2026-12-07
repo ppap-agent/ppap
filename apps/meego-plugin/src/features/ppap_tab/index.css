@@ -13,11 +13,16 @@ body { margin: 0; background: transparent; }
 .workspace { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 
 /* Where the package stands: one word, one line of facts, one primary action. */
-.hero { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding-bottom: 12px; border-bottom: 1px solid var(--semi-color-border); }
+.hero { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; column-gap: 24px; row-gap: 6px; padding-bottom: 12px; border-bottom: 1px solid var(--semi-color-border); }
 .hero-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .hero-verdict { display: inline-flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 600; line-height: 26px; }
 .hero-meta { font-size: 12px; line-height: 18px; color: var(--semi-color-text-2); padding-left: 16px; }
-.hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: 0; }
+.hero-actions a { font-size: 13px; line-height: 20px; }
+.writeback-line { display: flex; flex: 0 1 auto; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.writeback-line p { margin: 0; min-width: 0; font-size: 13px; line-height: 20px; color: var(--semi-color-text-0); }
+.writeback-line p.is-quiet { color: var(--semi-color-text-2); }
+.writeback-line .semi-button { height: 20px; padding: 0; font-size: 13px; line-height: 20px; font-weight: 400; }
 
 /* Tone is a dot, never a fill: the page stays calm, the color still says it. */
 .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--semi-color-text-3); }
