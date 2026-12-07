@@ -55,7 +55,7 @@ export async function readAcceptance(api: Api, before: ConfirmTask, request: str
   }
 }
 
-export async function confirmScope(task: ConfirmTask, api: Api, verifyMaterials: () => Promise<boolean>, intent: { seenRejection?: string; retryRequest?: string } = {}): Promise<ConfirmResult> {
+export async function confirmScope(task: ConfirmTask, api: Api, canSubmit: () => Promise<boolean>, intent: { seenRejection?: string; retryRequest?: string } = {}): Promise<ConfirmResult> {
   const digest = task.confirmation_basis_digest, revision = task.input_revision;
   if (!task.creator.mine || task.state !== 'pending_confirm' || !task.confirmation_scope?.target_file_version_ids.length ||
       !digest || !/^[a-f0-9]{64}$/.test(digest) || revision === undefined) {
@@ -74,7 +74,7 @@ export async function confirmScope(task: ConfirmTask, api: Api, verifyMaterials:
   if (rejected && rejected !== seen) return receipt(latest, task, rejected); // Show this refusal before offering a new command.
   const request = await requestFor(digest, rejected);
   if (intent.retryRequest && intent.retryRequest !== request) return readAcceptance(api, task, intent.retryRequest);
-  if (!await verifyMaterials()) return { state: 'changed', message: '附件或确认页面已变，本次未提交。请重新选择资料并核对范围。' };
+  if (!await canSubmit()) return { state: 'changed', message: '确认页面已关闭，本次未提交。请重新核对送审范围。' };
   try {
     const result = receipt(await api.send(task.id, request, revision, digest), task, request);
     if (result.state !== 'unknown') return result;

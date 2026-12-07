@@ -121,7 +121,7 @@ export function ConfirmRow({ task, row, revise, disabled }: { task: Task; row: T
 }
 
 /** The decision before acceptance: template, depth, precheck, cost; then confirm or end without auditing. */
-export function Confirm({ task, rules, customers, space, revise, refresh, onReselect, verifyMaterials }: { task: ConfirmTask; rules: Rule[]; customers: RegisteredCustomer[] | null; space: string; revise: Revise; refresh: () => Promise<void>; onReselect: () => void; verifyMaterials: () => Promise<boolean> }) {
+export function Confirm({ task, rules, customers, space, revise, refresh, onReselect }: { task: ConfirmTask; rules: Rule[]; customers: RegisteredCustomer[] | null; space: string; revise: Revise; refresh: () => Promise<void>; onReselect: () => void }) {
   const [precheck, setPrecheck] = useState<Precheck | null | 'unavailable'>(null);
   const all = useMemo(() => templates(rules), [rules]);
   const template = currentTemplate(all, task.customer_preference ?? null, rememberedTemplate(space));
@@ -196,7 +196,7 @@ export function Confirm({ task, rules, customers, space, revise, refresh, onRese
       setLookedUp(false);
       const result = readOnly && pendingRequest
         ? await readAcceptance(acceptanceApi, task, pendingRequest)
-        : await confirmScope(task, acceptanceApi, async () => await verifyMaterials() && mounted.current, { seenRejection: rejection, retryRequest: pendingRequest });
+        : await confirmScope(task, acceptanceApi, async () => mounted.current, { seenRejection: rejection, retryRequest: pendingRequest });
       if (!mounted.current) return;
       setNotice(result.message);
       if (result.state === 'rejected') setRejection(result.request);

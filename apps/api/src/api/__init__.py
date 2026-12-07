@@ -1008,7 +1008,8 @@ def create_app(
             raise FeishuUsageError("feishu_user_token_missing")
         return query_tenant_ai_item(http, session.access_token, settings.feishu_ai_item_id)
 
-    register_audit_routes(app, store, principal_of, quota_for)
+    check_meego_materials = register_meego_routes(app, store, meego_store, session_of, http, settings, quota_for)
+    register_audit_routes(app, store, principal_of, quota_for, check_meego_materials)
     register_precheck_routes(app, store, principal_of)
     register_task_event_routes(app, store, principal_of)
     from api.fact_answers import register_fact_answer_routes
@@ -1026,7 +1027,6 @@ def create_app(
     register_rule_routes(app, store, principal_of)
     register_support_routes(app, principal_of, settings)
     register_template_routes(app, store, session_of, http, settings)
-    register_meego_routes(app, store, meego_store, session_of, http, settings, quota_for)
     register_sharing_routes(app, store, session_of, http, settings)
     register_feishu_jsapi_routes(app, store, session_of, http, settings)
     register_intent_routes(app, session_of)

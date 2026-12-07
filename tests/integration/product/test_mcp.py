@@ -6,6 +6,7 @@ import io
 import json
 import re
 import secrets
+import subprocess
 import threading
 import time
 from contextlib import contextmanager
@@ -834,9 +835,26 @@ def test_registry_annotations_and_browser_revoke(mcp_app):
         # One set of human judgments: a review recorded through MCP counts as reviewed on the Web and in the Meego plugin.
         from audit.audits import JUDGMENTS
 
-        assert tools["record_review"]["inputSchema"]["properties"]["judgment"]["enum"] == list(JUDGMENTS)
-        web = (Path(__file__).resolve().parents[3] / "apps/web/src/journey/judgment-state.ts").read_text(encoding="utf-8")
-        assert all(f"{value}: " in web or f"'{value}': " in web for value in JUDGMENTS)
+        enum = tools["record_review"]["inputSchema"]["properties"]["judgment"]["enum"]
+        assert enum == list(JUDGMENTS)
+        labels = subprocess.run(
+            [
+                "node",
+                "--experimental-strip-types",
+                "--input-type=module",
+                "-e",
+                "import {judgmentLabels as web} from './apps/web/src/journey/judgment-state.ts';"
+                "import {judgmentLabels as meego} from './apps/meego-plugin/src/shared/audit-display.ts';"
+                "if (web !== meego) throw new Error('Clients must share review labels');"
+                "console.log(JSON.stringify(Object.keys(web)));",
+            ],
+            cwd=Path(__file__).resolve().parents[3],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert set(json.loads(labels.stdout)) == set(enum) | {"pending"}
         for name in ("find_submissions", "get_task", "get_issue", "get_results", "get_finding", "find_audits", "get_operation", "get_account", "get_rulebook", "get_rule_questions"):
             assert tools[name]["annotations"]["readOnlyHint"] is True
         # Effects that reach Feishu or start a charged audit cross the provider boundary.

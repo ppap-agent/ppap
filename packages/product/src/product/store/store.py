@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -2006,6 +2006,7 @@ class AuthStore:
         usage_policy=None,
         expected_confirmation_basis_digest: str | None = None,
         require_confirmation_basis: bool = False,
+        check_meego_materials: Callable[[str, set[str]], None] | None = None,
     ) -> dict:
         parsed_task, key = _as_uuid(task_id), _as_uuid(request_id)
         if not parsed_task or not key or type(expected_revision) is not int or expected_revision < 0:
@@ -2043,11 +2044,18 @@ class AuthStore:
                         usage_policy=usage_policy,
                         expected_confirmation_basis_digest=expected_confirmation_basis_digest,
                         require_confirmation_basis=require_confirmation_basis,
+                        check_meego_materials=check_meego_materials,
                     )
             except ValueError as error:
-                if str(error) != "task_confirmation_changed":
-                    raise
+                reasons = {
+                    "task_confirmation_changed": "审核依据已更新，本次未受理。请刷新并核对后重新确认。",
+                    "meego_material_changed": "飞书工作项的送审或比对附件已变更，本次未受理。请重新选择资料，再核对并确认。",
+                    "meego_material_unavailable": "暂时无法核对飞书工作项附件，本次未受理。请检查连接和工作项访问权限，再试一次。",
+                }
                 rejection = str(error)
+                reason = reasons.get(rejection)
+                if reason is None:
+                    raise
                 payload = {
                     "task_id": parsed_task,
                     "created_by": principal.user_id,
@@ -2055,7 +2063,6 @@ class AuthStore:
                     "expected_revision": expected_revision,
                     "expected_confirmation_basis_digest": expected_confirmation_basis_digest,
                 }
-                reason = "审核依据已更新，本次未受理。请刷新并核对后重新确认。"
                 result = {"state": "rejected", "reason": reason, "error": rejection}
                 if prior:
                     raise ValueError("idempotency_conflict") from None
@@ -4077,6 +4084,7 @@ class AuthStore:
         usage_policy=None,
         expected_confirmation_basis_digest: str | None = None,
         require_confirmation_basis: bool = False,
+        check_meego_materials: Callable[[str, set[str]], None] | None = None,
     ) -> dict:
         # Serialize one tenant/key before reading existing acceptance, including
         # competing requests from different tasks. Hash collisions only serialize.
@@ -4160,6 +4168,14 @@ class AuthStore:
             if existing[1] != fingerprint or (str(existing[2]) if existing[2] else None) != predecessor_id:
                 raise ValueError("idempotency_conflict")
             return cast(dict, self._round_public(conn, str(existing[0])))
+        target = self.draft_writeback(conn, task_id)
+        if target and target["provider"] == "meego":
+            # The reviewed inputs and this check use the same locked task revision.
+            # Replays return above: a later vendor change cannot invalidate the receipt.
+            if check_meego_materials is None:
+                raise ValueError("meego_material_unavailable")
+            source_refs = self.file_sources([item["file_version_id"] for item in prepared], "meego", snapshot=conn)
+            check_meego_materials(target["object_ref"], set(source_refs.values()))
         round_id = str(uuid.uuid4())
         from product.store.suites import SuiteStore, freeze_round_execution
 
@@ -4648,12 +4664,12 @@ class AuthStore:
         with self._conn() as conn:
             return self._target_row(conn, "file_version_sources", "file_version_id", vid)
 
-    def file_sources(self, file_version_ids: list[str], provider: str) -> dict[str, str]:
+    def file_sources(self, file_version_ids: list[str], provider: str, *, snapshot=None) -> dict[str, str]:
         """Where each version was imported from, for one provider: ``{file_version_id: object_ref}``."""
         ids = [vid for vid in (_as_uuid(raw) for raw in file_version_ids) if vid]
         if not ids:
             return {}
-        with self._conn() as conn:
+        with self._conn() if snapshot is None else nullcontext(snapshot) as conn:
             rows = conn.execute(
                 "SELECT file_version_id, object_ref FROM product.file_version_sources WHERE file_version_id = ANY(%s::uuid[]) AND provider = %s",
                 (ids, provider),

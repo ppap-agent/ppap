@@ -314,6 +314,89 @@ def test_meego_work_item_link_prepares_exact_attachments_without_starting_an_aud
     assert commands == []
 
 
+def test_meego_web_can_reselect_same_name_replacement_on_the_existing_task(browser_page):
+    page = browser_page
+    login_config(page)
+    page.route("**/api/me", lambda route: route.fulfill(json=PRINCIPAL))
+    name = "控制计划.xlsx"
+    original = {"id": "old-version", "file_id": "old-file", "original_filename": name, "byte_size": 32, "content_type": "application/octet-stream", "status": "ready", "sha256": None}
+    work_item = "https://project.feishu.cn/supplier/story/detail/73"
+    task = {
+        "id": TASK,
+        "number": "PPAP-20261019-001",
+        "creator": {"name": "发起人", "mine": True},
+        "state": "pending_confirm",
+        "created_at": "2026-10-19T00:00:00Z",
+        "updated_at": "2026-10-19T00:00:00Z",
+        "source_draft_id": TASK,
+        "source": {"kind": "meego_work_item", "url": work_item},
+        "round_id": None,
+        "customer_preference": "UAES",
+        "completion_reason": None,
+        "estimated_points": 0,
+        "input_revision": 0,
+        "files": [
+            {
+                "file": original,
+                "selection": "selected",
+                "validation_id": "validation-old",
+                "validation": {"state": "valid", "reasons": []},
+                "match": {"state": "unmatched", "gaps": [], "rule": None, "document_type": "控制计划", "metadata": {"customer": None, "model": None, "part": None, "part_number": None}},
+            }
+        ],
+    }
+    imported = []
+    commands = []
+    page.route(
+        "**/api/audit-customers", lambda route: route.fulfill(json={"customers": [{"customer_id": "uaes", "key": "UAES", "name": "UAES", "coverage": None}], "unregistered": [], "type_names": {}})
+    )
+
+    def audit_tasks(route):
+        if route.request.method == "POST":
+            commands.append(route.request.post_data_json)
+            return route.fulfill(status=409, json={"error": "test_unexpected_write"})
+        return route.fulfill(json=task)
+
+    def attachment(route):
+        if route.request.method == "POST":
+            imported.append(route.request.post_data_json)
+            return route.fulfill(status=201, json={**original, "id": "new-version", "file_id": "new-file"})
+        return route.fulfill(
+            json={"name": "交付批次", "work_item_url": work_item, "task_id": TASK, "files": [{"uid": "new-uid", "name": name, "size": "12 KB"}], "saved_versions": {"old-version": "old-uid"}}
+        )
+
+    def validate(route):
+        body = route.request.post_data_json
+        return route.fulfill(
+            json={
+                "id": body["request_id"],
+                "source_file_id": body["source_file_id"],
+                "source_file_version_id": body["source_file_version_id"],
+                "status": "succeeded",
+                "result": {"state": "valid", "reasons": []},
+            }
+        )
+
+    page.route("**/api/files/new-file/versions/new-version/validation", lambda route: route.fulfill(json={"validation": None}))
+    page.route("**/api/file-validations", validate)
+    page.route("**/api/audit-tasks", audit_tasks)
+    page.route(f"**/api/audit-tasks/{TASK}", audit_tasks)
+    page.route(f"**/api/integrations/meego/tasks/{TASK}/web-materials", attachment)
+    page.goto(f"{WEB}/tasks/{TASK}")
+    next_step = page.get_by_role("button", name="重新选择飞书资料", exact=True)
+    expect(next_step).to_be_visible()
+    next_step.click()
+    pane = page.get_by_role("region", name="飞书工作项资料")
+    expect(pane.get_by_role("heading", name="交付批次")).to_be_visible()
+    expect(page.get_by_role("button", name="选择本地文件", exact=True)).to_have_count(0)
+    pane.get_by_role("button", name="使用所选 1 份资料").click()
+    expect(page.get_by_text("该附件已不在当前飞书工作项", exact=False)).to_be_visible()
+    expect(page.get_by_role("checkbox", name=f"选择 {name}", exact=True)).to_be_checked()
+    expect(page).to_have_url(f"{WEB}/tasks/{TASK}")
+    assert imported == [{"uid": "new-uid"}]
+    assert not commands
+
+
 def test_meego_web_writeback_reads_lost_reply_without_resending(browser_page):
     page = browser_page
     work_item = "https://project.feishu.cn/supplier/story/detail/73"
