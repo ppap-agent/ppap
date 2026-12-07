@@ -19,6 +19,10 @@
     {
       "id": "REPLACE_WITH_WORK_ITEM_BUTTON_RESOURCE_ID",
       "entry": "./src/features/ppap_tab/button.tsx"
+    },
+    {
+      "id": "REPLACE_WITH_CONFIGURATION_RESOURCE_ID",
+      "entry": "./src/features/configuration/index.tsx"
     }
   ]
 }

@@ -1,6 +1,6 @@
 // PPAP Product API client for the Meego plugin. The host session token lives in
 // memory only and is exchanged again from a fresh Meego auth code when it expires.
-import { PPAP_API_URL } from './config';
+import { pluginId, PPAP_API_URL } from './config';
 import { webTaskLink, type TaskLinkTarget } from './handoff-link';
 
 export type SessionReply =
@@ -25,12 +25,6 @@ export function setHostApp(app: 'plugin' | 'ai_node'): void {
 
 export function webBase(): string {
   return webUrl;
-}
-
-// Feishu Project serves each plugin from /b/plugin/pkg/<plugin id>/...; each customer enterprise may run its own
-// copy of this plugin, and its auth codes can only be exchanged with that copy's own credentials.
-function pluginId(): string {
-  return /\/pkg\/(MII_[A-Za-z0-9]+)\//.exec(window.location.pathname)?.[1] ?? '';
 }
 
 export async function startSession(): Promise<SessionReply> {

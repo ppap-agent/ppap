@@ -799,3 +799,123 @@ def test_unknown_writeback_offers_only_readback_until_the_comment_state_is_known
         case.checked()
     finally:
         page.close()
+
+
+@pytest.mark.parametrize("lose_receipt", [False, True])
+def test_configuration_reads_first_and_only_supplements_the_selected_type(browser, dist, lose_receipt):
+    page = host_page(browser, 375)
+    requests = []
+    types = [{"key": "technical", "name": "技术评审"}, {"key": "delivery", "name": "交付"}]
+    fields = [
+        {"alias": "ppap_files", "name": "PPAP 资料", "state": "ready", "detail": "沿用该附件字段。"},
+        {"alias": "ppap_conclusion", "name": "PPAP 审核结论", "state": "missing", "detail": "当前类型缺少此单选字段。"},
+        {"alias": "ppap_reports", "name": "PPAP 审核报告", "state": "conflict", "detail": "同名字段不是附件，不会覆盖。"},
+    ]
+
+    class Configuration(WorkItem):
+        def response(self, route):
+            req = route.request
+            if req.method != "POST" or not req.url.endswith("/integrations/meego/configuration"):
+                return super().response(route)
+            body = req.post_data_json
+            requests.append(body)
+            chosen = body.get("work_item_type_key")
+            if body.get("apply"):
+                assert chosen == "delivery"
+                fields[1].update(state="ready" if lose_receipt else "created", detail="已从飞书读回全部选项。")
+                if lose_receipt:
+                    return route.abort("failed")
+            return route.fulfill(
+                headers={"Access-Control-Allow-Origin": HOST},
+                json={
+                    "project_key": "space",
+                    "project_name": "质量空间",
+                    "types": types,
+                    "work_item_type_key": chosen,
+                    "fields": fields if chosen else [],
+                    "layout_verified": False,
+                },
+            )
+
+    try:
+        host = Configuration(page, dist)
+        host.open("configuration")
+        expect(page.get_by_text("选择要接入的工作项类型")).to_be_visible()
+        assert len(requests) == 1 and not requests[0].get("apply")
+        expect(page.get_by_role("button", name="补齐 PPAP 标准字段")).to_have_count(0)
+        page.get_by_role("combobox").select_option(label="交付")
+        expect(page.get_by_text("同名字段不是附件，不会覆盖。")).to_be_visible()
+        page.get_by_role("button", name="补齐 PPAP 标准字段").click()
+        expect(page.get_by_text("已从飞书读回全部选项。")).to_be_visible()
+        expect(page.get_by_text("字段已就绪。")).to_have_count(0)
+        expect(page.get_by_role("button", name="补齐 PPAP 标准字段")).to_have_count(0)
+        assert [bool(r.get("apply")) for r in requests] == [False, False, True] + ([False] if lose_receipt else [])
+        assert all(r["project_key"] == "space" and r["plugin_id"] == "MII_DEMO" for r in requests)
+        assert not host.sessions
+        host.checked()
+    finally:
+        page.close()
+
+
+def test_configuration_denied_does_not_offer_personal_binding_or_field_writes(browser, dist):
+    page = host_page(browser, 1280)
+    commands = []
+
+    class OrdinaryMember(WorkItem):
+        def response(self, route):
+            if route.request.method == "POST" and route.request.url.endswith("/integrations/meego/configuration"):
+                commands.append(route.request.post_data_json)
+                return route.fulfill(status=403, headers={"Access-Control-Allow-Origin": HOST}, json={"error": "meego_access_denied"})
+            return super().response(route)
+
+    try:
+        host = OrdinaryMember(page, dist)
+        host.open("configuration")
+        expect(page.get_by_role("alert")).to_contain_text("空间管理员")
+        expect(page.get_by_role("button", name="补齐 PPAP 标准字段")).to_have_count(0)
+        assert len(commands) == 1 and not commands[0].get("apply") and not host.sessions
+        host.checked()
+    finally:
+        page.close()
+
+
+def test_configuration_a_single_type_needs_no_selection_but_still_requires_explicit_action(browser, dist):
+    page = host_page(browser, 680)
+    requests = []
+    names = [("ppap_files", "PPAP 资料"), ("ppap_conclusion", "PPAP 审核结论"), ("ppap_reports", "PPAP 审核报告")]
+
+    class FreshSpace(WorkItem):
+        def response(self, route):
+            if route.request.method != "POST" or not route.request.url.endswith("/integrations/meego/configuration"):
+                return super().response(route)
+            body = route.request.post_data_json
+            requests.append(body)
+            chosen = body.get("work_item_type_key")
+            fields = [{"alias": a, "name": n, "state": "created" if body.get("apply") else "missing", "detail": ""} for a, n in names]
+            return route.fulfill(
+                headers={"Access-Control-Allow-Origin": HOST},
+                json={
+                    "project_key": "space",
+                    "project_name": "质量空间",
+                    "types": [{"key": "parts", "name": "零件送审"}],
+                    "work_item_type_key": chosen,
+                    "fields": fields if chosen else [],
+                    "layout_verified": False,
+                },
+            )
+
+    try:
+        host = FreshSpace(page, dist)
+        host.open("configuration")
+        create = page.get_by_role("button", name="补齐 PPAP 标准字段")
+        expect(create).to_be_enabled()
+        expect(page.get_by_role("combobox")).to_have_count(0)
+        assert all(not r.get("apply") for r in requests)
+        create.click()
+        expect(page.get_by_text("字段已就绪。")).to_be_visible()
+        expect(page.get_by_text("请回到工作项详情检查布局", exact=False)).to_be_visible()
+        expect(create).to_have_count(0)
+        assert [r["work_item_type_key"] for r in requests if r.get("apply")] == ["parts"]
+        host.checked()
+    finally:
+        page.close()

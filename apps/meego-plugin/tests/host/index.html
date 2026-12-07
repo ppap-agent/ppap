@@ -11,6 +11,7 @@
       const module = entry === 'control'
         ? await import('../../src/features/ppap_node/index.tsx')
         : entry === 'aiNode' ? await import('../../src/features/ai_node/index.tsx')
+        : entry === 'configuration' ? await import('../../src/features/configuration/index.tsx')
         : entry === 'button' ? await import('../../src/features/ppap_tab/button.tsx')
         : await import('../../src/features/ppap_tab/index.tsx');
       await (entry === 'modal' ? module.ppapReview : module.default)();

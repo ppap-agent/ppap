@@ -13,25 +13,13 @@ from dataclasses import dataclass
 
 import httpx
 
+from product.meego_fields import CONCLUSION, MATERIAL, REPORT, STANDARDS, active_options
 from product.settings import Settings
 
 TIMEOUT = httpx.Timeout(20.0)
 DOWNLOAD_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
 MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
-# A space opts in to a conclusion field by creating a single-select field with this alias or name.
-CONCLUSION_FIELD_ALIAS = "ppap_conclusion"
-CONCLUSION_FIELD_NAME = "PPAP 审核结论"
-# Report PDFs go to their own attachment field, never to the field the package is read from.
-REPORT_FIELD_ALIAS = "ppap_reports"
-REPORT_FIELD_NAME = "PPAP 审核报告"
-# The attachment field people put the PPAP package in; uploads from the PPAP tab go there.
-MATERIAL_FIELD_ALIAS = "ppap_files"
-MATERIAL_FIELD_NAME = "PPAP 资料"
 UPLOAD_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
-
-
-def _is_report_field(field: dict) -> bool:
-    return field.get("field_alias") == REPORT_FIELD_ALIAS or field.get("field_name") == REPORT_FIELD_NAME
 
 
 class MeegoError(Exception):
@@ -234,6 +222,12 @@ class MeegoClient:
         key = matches[0].get("user_key")
         return key if isinstance(key, str) and _safe_segment(key) else None
 
+    def field_catalog(self, user_key: str, project_key: str, type_key: str) -> list[dict]:
+        data = self._post(f"/open_api/{project_key}/field/all", {"work_item_type_key": type_key}, user_key, "field").get("data")
+        if not isinstance(data, list) or any(not isinstance(f, dict) or not isinstance(f.get("field_key"), str) or not f["field_key"] or not f.get("field_type_key") for f in data):
+            raise MeegoError("meego_field_failed")
+        return data
+
     def work_item_files(self, user_key: str, item: WorkItemRef) -> dict:
         payload = self._post(
             f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/query",
@@ -249,14 +243,13 @@ class MeegoClient:
             raise MeegoError("meego_work_item_not_found")
         if not isinstance(row.get("fields"), list):
             raise MeegoError("meego_work_item_failed")
+        # The package read and the upload target are the same field. Work-item values need not
+        # repeat its alias/name; never include unrelated business attachments or past reports.
+        source = self.material_field(user_key, item)
         files = []
-        field_keys = []
-        for field in row.get("fields") or []:
-            # Reports PPAP wrote back are results, not material to audit.
-            if not isinstance(field, dict) or field.get("field_type_key") != "multi_file" or _is_report_field(field):
+        for field in row["fields"]:
+            if not source or not isinstance(field, dict) or field.get("field_key") != source or field.get("field_type_key") != "multi_file":
                 continue
-            if field.get("field_key"):
-                field_keys.append(str(field["field_key"]))
             for value in field.get("field_value") or []:
                 if isinstance(value, dict) and value.get("uid") and value.get("name"):
                     files.append(
@@ -268,7 +261,7 @@ class MeegoClient:
                             "field_key": str(field.get("field_key") or ""),
                         }
                     )
-        return {"name": str(row.get("name") or ""), "files": files, "attachment_field_keys": field_keys}
+        return {"name": str(row.get("name") or ""), "files": files, "attachment_field_keys": [source] if source else []}
 
     def download(self, user_key: str, item: WorkItemRef, uid: str) -> bytes:
         headers = {"X-Plugin-Token": self.plugin_token(), "X-User-Key": user_key, "Content-Type": "application/json"}
@@ -304,13 +297,10 @@ class MeegoClient:
 
         A space opts in by creating it; it is found by its integration alias, else its name.
         """
-        payload = self._post(f"/open_api/{item.project_key}/field/all", {"work_item_type_key": item.work_item_type_key}, user_key, "field")
-        fields = [field for field in payload.get("data") or [] if isinstance(field, dict) and field.get("field_type_key") == "select"]
-        chosen = next((f for f in fields if f.get("field_alias") == CONCLUSION_FIELD_ALIAS), None) or next((f for f in fields if f.get("field_name") == CONCLUSION_FIELD_NAME), None)
-        if not chosen or not chosen.get("field_key"):
+        chosen, _ = CONCLUSION.resolve(self.field_catalog(user_key, item.project_key, item.work_item_type_key))
+        if not chosen:
             return None
-        options = {str(o.get("label") or ""): str(o.get("value") or "") for o in chosen.get("options") or [] if isinstance(o, dict) and o.get("is_disabled") != 1}
-        return str(chosen["field_key"]), {label: value for label, value in options.items() if label and value}
+        return str(chosen["field_key"]), active_options(chosen)
 
     def field_option(self, user_key: str, item: WorkItemRef, field_key: str) -> str | None:
         """The option id a single-select field holds on this work item now, or None when empty."""
@@ -342,20 +332,21 @@ class MeegoClient:
 
     def report_field(self, user_key: str, item: WorkItemRef) -> str | None:
         """The space's attachment field for written-back reports; a space opts in by creating it."""
-        payload = self._post(f"/open_api/{item.project_key}/field/all", {"work_item_type_key": item.work_item_type_key}, user_key, "field")
-        fields = [field for field in payload.get("data") or [] if isinstance(field, dict) and field.get("field_type_key") == "multi_file"]
-        chosen = next((f for f in fields if f.get("field_alias") == REPORT_FIELD_ALIAS), None) or next((f for f in fields if f.get("field_name") == REPORT_FIELD_NAME), None)
-        return str(chosen["field_key"]) if chosen and chosen.get("field_key") else None
+        chosen, _ = REPORT.resolve(self.field_catalog(user_key, item.project_key, item.work_item_type_key), legacy_report=True)
+        return str(chosen["field_key"]) if chosen else None
 
     def material_field(self, user_key: str, item: WorkItemRef) -> str | None:
         """The attachment field that holds the PPAP package: the one with the material alias or name,
         else the only attachment field that is not for reports. None when the space has no clear one."""
-        payload = self._post(f"/open_api/{item.project_key}/field/all", {"work_item_type_key": item.work_item_type_key}, user_key, "field")
-        fields = [f for f in payload.get("data") or [] if isinstance(f, dict) and f.get("field_type_key") == "multi_file" and not _is_report_field(f)]
-        chosen = next((f for f in fields if f.get("field_alias") == MATERIAL_FIELD_ALIAS), None) or next((f for f in fields if f.get("field_name") == MATERIAL_FIELD_NAME), None)
-        if chosen is None and len(fields) == 1:
-            chosen = fields[0]
-        return str(chosen["field_key"]) if chosen and chosen.get("field_key") else None
+        fields = self.field_catalog(user_key, item.project_key, item.work_item_type_key)
+        chosen, conflict = MATERIAL.resolve(fields)
+        if chosen:
+            return str(chosen["field_key"])
+        if conflict:
+            return None
+        # Older spaces may use a single generic attachment in the absence of a dedicated material field.
+        generic = [f for f in fields if f.get("field_type_key") == "multi_file" and not f.get("is_obsoleted") and not any(s.matches(f) for s in STANDARDS)]
+        return str(generic[0]["field_key"]) if len(generic) == 1 else None
 
     def field_file_names(self, user_key: str, item: WorkItemRef, field_key: str) -> set[str]:
         """Names of the files an attachment field holds now."""

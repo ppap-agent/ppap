@@ -1,0 +1,11 @@
+.ppap-configuration { box-sizing: border-box; max-width: 680px; padding: 16px; color: var(--semi-color-text-0); line-height: 1.5; overflow-wrap: anywhere; }
+.ppap-configuration h1 { font-size: 18px; margin: 0 0 4px; }
+.ppap-configuration h2 { font-size: 14px; margin: 0 0 6px; }
+.ppap-configuration p { margin: 4px 0; color: var(--semi-color-text-1); }
+.ppap-configuration section { margin-top: 18px; }
+.ppap-configuration ul { list-style: none; padding: 0; margin: 0; }
+.ppap-configuration li { padding: 8px 0; border-bottom: 1px solid var(--semi-color-border); }
+.ppap-configuration li div, .configuration-actions { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
+.ppap-configuration li span { color: var(--semi-color-text-2); }
+.configuration-actions { margin-top: 16px; }
+.ppap-configuration select { display: block; max-width: 100%; margin-top: 4px; padding: 6px 8px; font: inherit; color: var(--semi-color-text-0); background: var(--semi-color-bg-0); border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-small); }
