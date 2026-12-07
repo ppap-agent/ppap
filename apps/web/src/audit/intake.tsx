@@ -670,7 +670,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
         if (chosen && (row.selection === 'removed' || scope)) return {...row, selection: 'selected' as const, removal_reason: null}
         const uid = scope?.saved[row.file.id]
         if (row.selection === 'removed' || !uid && !scope?.replaceAll) return row
-        return uid && available.has(uid)
+        return !uid || available.has(uid)
           ? {...row, selection: 'unselected' as const, removal_reason: null}
           : {...row, selection: 'removed' as const, removal_reason: '该附件已不在当前飞书工作项'}
       })
