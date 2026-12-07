@@ -6,7 +6,9 @@ import json
 import re
 import urllib.parse
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from threading import Barrier
 
 import httpx
 import pytest
@@ -974,8 +976,8 @@ def test_material_comparison_distinguishes_omission_exclusion_and_unbound_source
     assert material_changes([*files, {"uid": "two", "name": "Drawing.pdf"}], [("one", True)]) is True
 
 
-@pytest.mark.parametrize("use_preparation", [False, True])
-def test_meego_work_item_browser_fallback_imports_and_reuses_the_first_recognition_without_accepting(auth_store_factory, use_preparation):
+@pytest.mark.parametrize("start_from", ["browser_draft", "host", "both"])
+def test_meego_work_item_has_one_first_task_across_host_and_browser(auth_store_factory, start_from):
     from product import build_product_store
 
     tenant = "meego-web-" + uuid.uuid4().hex
@@ -986,11 +988,13 @@ def test_meego_work_item_browser_fallback_imports_and_reuses_the_first_recogniti
     principal, browser = feishu_login(store, tenant)
     _, unbound = feishu_login(store, tenant, "colleague")
     entry = "/integrations/meego/work-items/proj_1/story/42/web-intake"
+    native = entry.removesuffix("/web-intake") + "/tasks"
     allowed = {"Origin": seed.settings.canonical_web_url()}
     foreign_origin = {"Origin": "https://projectplg.feishupkg.com"}
 
     with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         host = connect(client, browser)
+        bearer = {"Authorization": "Bearer " + host}
         assert client.get(entry).status_code == 401
         assert client.get(entry, headers={"Authorization": "Bearer " + host}).status_code == 401
         client.cookies.set(SESSION_COOKIE, unbound)
@@ -1024,7 +1028,7 @@ def test_meego_work_item_browser_fallback_imports_and_reuses_the_first_recogniti
             "files": [{"file_version_id": version["id"], "validation_id": validation_id, "selection": "selected", "removal_reason": None}],
         }
         task_id = body["request_id"]
-        if use_preparation:
+        if start_from == "browser_draft":
             task_id = str(uuid.uuid4())
             prepared = client.post(
                 "/drafts",
@@ -1041,16 +1045,50 @@ def test_meego_work_item_browser_fallback_imports_and_reuses_the_first_recogniti
         unrelated = {**body, "files": [{**body["files"][0], "file_version_id": str(uuid.uuid4())}]}
         assert client.post(entry + "/tasks", json=unrelated, headers=allowed).json() == {"error": "meego_material_changed"}
 
-        started = client.post(entry + "/tasks", json=body, headers=allowed)
+        assert client.post(native, json=body).status_code == 401
+        assert client.post(native.replace("/42/", "/41/"), json=body, headers=bearer).status_code == 404
+        assert client.post(native, json=unrelated, headers=bearer).json() == {"error": "meego_material_changed"}
+        duplicate_body = {key: body[key] for key in ("customer_preference", "files")} | {"request_id": str(uuid.uuid4())}
+        attempts = [(entry + "/tasks", body, allowed), (native, duplicate_body, bearer)]
+
+        def submit(attempt):
+            path, data, headers = attempt
+            return client.post(path, json=data, headers=headers)
+
+        if start_from == "both":
+            gate = Barrier(2, timeout=10)
+
+            def race(attempt):
+                gate.wait()
+                return submit(attempt)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(race, attempts))
+            assert sorted(reply.status_code for reply in results) == [202, 409], [reply.text for reply in results]
+            winner = next(index for index, reply in enumerate(results) if reply.status_code == 202)
+            started, conflict = results[winner], results[1 - winner]
+        else:
+            winner = int(start_from == "host")
+            started = submit(attempts[winner])
+            conflict = submit(attempts[1 - winner])
+
+        task_id = duplicate_body["request_id"] if winner else task_id
         assert started.status_code == 202, started.text
         assert started.json()["id"] == task_id and started.json()["state"] == "matching" and started.json()["round_id"] is None
-        assert client.post(entry + "/tasks", json=body, headers=allowed).json()["id"] == task_id
-        first_body = {key: body[key] for key in ("customer_preference", "files")}
-        conflict = client.post(entry + "/tasks", json={**first_body, "request_id": str(uuid.uuid4())}, headers=allowed)
         assert conflict.status_code == 409 and conflict.json() == {"error": "meego_task_exists", "task_id": task_id}
+        assert submit(attempts[winner]).json()["id"] == task_id
+        assert client.get(native + "/" + task_id, headers=bearer).json()["task"]["id"] == task_id
         assert client.get(entry).json()["task_id"] == task_id
+        revision_id = str(uuid.uuid4())
+        revision = {"files": body["files"], "customer_preference": "UAES", "task_id": task_id, "request_id": revision_id, "expected_revision": 0}
+        revised = client.post("/audit-tasks", json=revision, headers=bearer)
+        assert revised.status_code == 202, revised.text
+        assert revised.json()["id"] == task_id and revised.json()["input_revision"] == 1
+        receipt = client.get(f"/audit-tasks/{task_id}/recognitions/{revision_id}", headers=bearer)
+        assert receipt.json()["state"] == "accepted" and receipt.json()["input_revision"] == 1
         with seed._conn() as conn:
             assert store.draft_writeback(conn, task_id) == {"provider": "meego", "object_kind": "work_item", "object_ref": "proj_1/story/42"}
+            assert conn.execute("SELECT count(*) FROM product.audit_drafts WHERE tenant_id=%s AND task_fingerprint IS NOT NULL", (principal.tenant_id,)).fetchone() == (1,)
             assert conn.execute("SELECT count(*) FROM product.audit_rounds WHERE tenant_id=%s", (principal.tenant_id,)).fetchone() == (0,)
             assert conn.execute("SELECT count(*) FROM product.usage_events WHERE tenant_id=%s", (principal.tenant_id,)).fetchone() == (0,)
         assert client.delete("/integrations/meego/connection", headers={"Authorization": "Bearer " + host}).status_code == 200

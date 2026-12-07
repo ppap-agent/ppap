@@ -232,6 +232,110 @@ class WorkItem:
         assert not self.errors, self.errors
 
 
+def test_mobile_first_start_continues_the_task_already_prepared_on_web(browser, dist):
+    page = host_page(browser, 375)
+    commands = []
+
+    class FirstAudit(WorkItem):
+        def response(self, route):
+            request = route.request
+            url = urlsplit(request.url)
+            path = url.path.removeprefix("/ppap")
+            if url.hostname != "ppap.icoastline.com" or request.method == "OPTIONS":
+                return super().response(route)
+            headers = {"Access-Control-Allow-Origin": HOST}
+            if path == "/audit-customers/default":
+                return route.fulfill(json={"customer_preference": "UAES"}, headers=headers)
+            if path == "/integrations/meego/files/import":
+                return route.fulfill(json={"id": "test-version", "file_id": "test-file"}, headers=headers)
+            if path == "/file-validations":
+                return route.fulfill(json={"id": "validated"}, headers=headers)
+            if path == "/file-validations/validated":
+                return route.fulfill(json={"id": "validated", "status": "succeeded", "result": {"state": "valid"}}, headers=headers)
+            if request.method == "POST" and path == ITEM + "/tasks":
+                commands.append(request.post_data_json)
+                task = {**synthetic_round("task-new", None, active=True), "state": "pending_confirm", "creator": {"name": "网页同事", "mine": False}}
+                self.summary["active"] = task
+                self.active_details = {"task": {**task, "files": [], "customer_preference": "UAES"}, "sources": {}, "release": None}
+                return route.fulfill(status=409, json={"error": "meego_task_exists", "task_id": "task-new"}, headers=headers)
+            return super().response(route)
+
+    try:
+        case = FirstAudit(page, dist, active=False)
+        case.summary.update(last=None, materials_changed=None)
+        case.live_files = [{"uid": "origin-v1", "name": "控制计划.xlsx", "field_key": "material", "size": 3}]
+        case.open()
+        page.get_by_role("button", name="查看资料", exact=True).click()
+        page.get_by_role("button", name="准备审核 1 份资料", exact=True).click()
+        expect(page.get_by_text("这个工作项已有审核，请继续现有任务。")).to_be_visible()
+        expect(page.get_by_text("网页同事 已准备一次审核，等待其确认。")).to_be_visible()
+        expect(page.get_by_role("button", name="准备审核 1 份资料", exact=True)).to_have_count(0)
+        handoff = urlsplit(page.get_by_role("link", name="在 PPAP 网页打开本次审核").get_attribute("href"))
+        assert urlsplit(parse_qs(handoff.query)["return_to"][0]).path == "/tasks/task-new"
+        assert len(commands) == 1 and commands[0]["files"][0]["file_version_id"] == "test-version"
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_reselect_after_same_name_replacement_revises_the_original_draft(browser, dist):
+    page = host_page(browser, 375)
+    revisions = []
+
+    class PendingAudit(WorkItem):
+        def response(self, route):
+            request = route.request
+            url = urlsplit(request.url)
+            path = url.path.removeprefix("/ppap")
+            if url.hostname != "ppap.icoastline.com" or request.method == "OPTIONS":
+                return super().response(route)
+            headers = {"Access-Control-Allow-Origin": HOST}
+            if path == "/audit-tasks/task-new/precheck":
+                return route.fulfill(json={"conclusion": "not_run", "files": [], "blocks": [], "warnings": []}, headers=headers)
+            if path == "/integrations/meego/files/import":
+                assert request.post_data_json["uid"] == "new-uid"
+                return route.fulfill(json={"id": "new-version", "file_id": "new-file"}, headers=headers)
+            if path == "/file-validations":
+                return route.fulfill(json={"id": "new-check"}, headers=headers)
+            if path == "/file-validations/new-check":
+                return route.fulfill(json={"id": "new-check", "status": "succeeded", "result": {"state": "valid"}}, headers=headers)
+            if request.method == "POST" and path == "/audit-tasks":
+                revisions.append(request.post_data_json)
+                self.summary["active"]["state"] = "matching"
+                self.active_details["task"]["state"] = "matching"
+                return route.fulfill(json=self.active_details["task"], headers=headers)
+            return super().response(route)
+
+    try:
+        case = PendingAudit(page, dist, active=False)
+        active = {**synthetic_round("task-new", None, active=True), "state": "pending_confirm", "creator": {"name": "我", "mine": True}}
+        case.summary.update(last=None, active=active)
+        case.live_files = [{"uid": "new-uid", "name": "同名控制计划.xlsx", "field_key": "material", "size": 3}]
+        old = {
+            "file": {"id": "old-version", "file_id": "old-file", "original_filename": "同名控制计划.xlsx"},
+            "selection": "selected",
+            "validation_id": "old-check",
+            "match": None,
+        }
+        case.active_details = {
+            "task": {**active, "files": [old], "customer_preference": "UAES", "input_revision": 2},
+            "sources": {"old-version": "old-uid"},
+            "release": None,
+        }
+        case.open()
+        page.get_by_role("button", name="核对并确认", exact=True).click()
+        page.get_by_role("button", name="重新选择资料", exact=True).click()
+        page.get_by_role("button", name="更新本轮送审资料", exact=True).click()
+        expect(page.get_by_role("button", name="更新本轮送审资料", exact=True)).to_have_count(0)
+        assert len(revisions) == 1
+        command = revisions[0]
+        assert command["task_id"] == "task-new" and command["expected_revision"] == 2
+        assert [(row["file_version_id"], row["selection"]) for row in command["files"]] == [("new-version", "selected"), ("old-version", "removed")]
+        case.checked()
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize(("entry", "width"), [("tab", 1280), ("tab", 375), ("control", 375), ("button", 375), ("aiNode", 375)])
 def test_first_paint_distinguishes_rounds_and_only_reads_summary(browser, dist, entry, width):
     page = host_page(browser, width)
