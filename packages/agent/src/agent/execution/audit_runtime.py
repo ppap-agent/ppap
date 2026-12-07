@@ -173,6 +173,10 @@ def _evidence_references(
         return data
     versions = {target_id}
     evidence = data.get("evidence") or {}
+    points = data.get("diagnostic_points") or []
+    for point in points:
+        versions.update(point.get("checked_versions") or ())
+    original_locators = {}
     for source in evidence.get("sources", ()):
         locator = source.get("locator", "")
         if isinstance(locator, str) and locator.startswith("{"):
@@ -184,8 +188,13 @@ def _evidence_references(
                 if (page_locator := _page_locator(parsed, target_id, paths, pages if pages is not None else {})) is not None:
                     parsed = page_locator
                     source["locator"] = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+                    original_locators[locator] = source["locator"]
             if isinstance(parsed, dict) and parsed.get("file_version_id"):
                 versions.add(str(parsed["file_version_id"]))
+    for point in points:
+        for source in point.get("sources", ()):
+            if source["locator"] in original_locators:
+                source["locator"] = original_locators[source["locator"]]
     data["evidence_file_version_ids"] = sorted(versions)
     return data
 

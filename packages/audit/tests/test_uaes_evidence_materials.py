@@ -79,10 +79,14 @@ def test_drawing_joins_the_unique_part_before_checking_name(tmp_path):
         path = workbook(tmp_path / "ref.xlsx", "原图", [["图纸"], ["项目", "P75"], ["零件号", number], ["名称", "衬套"]])
         result = clause_3(form, reference(path, "图纸"))
         assert result.status == status, result.suggestions
-        assert result.supply is None if status == "PASS" else result.supply.part_number == "b75-X"
+        assert (
+            not any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
+            if status == "PASS"
+            else next(p.part_number for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == "b75-X"
+        )
         if status == "NG":
             (point,) = result.diagnostic_points
-            assert point.kind == "mismatch" and point.expected == "b75-X" and point.actual == "B75-X"
+            assert point.kind == "wrong_document" and point.part_number == "b75-X" and point.found_part_number == "B75-X"
             assert [json.loads(source.locator)["file_version_id"] for source in point.sources] == ["item.xlsx", "counterpart"]
         else:
             assert not result.diagnostic_points

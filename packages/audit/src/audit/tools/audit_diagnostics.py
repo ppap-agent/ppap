@@ -6,7 +6,7 @@ from dataclasses import replace
 from decimal import Decimal
 
 from audit.clauses import Verdict
-from audit.contracts import ConditionFailedPoint, DiagnosticPoint, EvidenceSource, MismatchPoint, OutOfRangePoint
+from audit.contracts import ConditionFailedPoint, DiagnosticPoint, EvidenceSource, MismatchPoint, MissingDocumentPoint, OutOfRangePoint, WrongDocumentPoint
 from audit.tools.quantity_ir import Quantity, QuantityKey, format_amount
 
 LocatedComponents = dict[QuantityKey, tuple[EvidenceSource, ...]]
@@ -60,7 +60,7 @@ def diagnosed(result: Verdict, *points: DiagnosticPoint | None, complete: bool |
         if point not in unique:
             unique.append(point)
     all_anchored = all(point is not None for point in points)
-    covers_result = complete and all_anchored and (bool(unique or result.supply or result.supply_needs) or result.status in {"PASS", "NA"})
+    covers_result = complete and all_anchored and (bool(unique) or result.status in {"PASS", "NA"})
     return replace(result, diagnostic_points=tuple(unique), diagnostic_complete=bool(covers_result) or (complete is None and result.diagnostic_complete and not points))
 
 
@@ -87,3 +87,17 @@ def visual_witnesses(sources: Iterable[EvidenceSource], field: str, value: objec
         if type(observed) is type(value) and observed == value:
             found.append(source)
     return _unique(found)
+
+
+def missing_document(document: str, *, part_number: str | None = None) -> MissingDocumentPoint:
+    return MissingDocumentPoint(point_id=f"document:{document}:{part_number or ''}", document=document, part_number=part_number)
+
+
+def wrong_document(document: str, *, part_number: str, found: str, source: EvidenceSource, expected: EvidenceSource | None = None) -> WrongDocumentPoint:
+    return WrongDocumentPoint(
+        point_id=f"wrong-document:{document}:{part_number}:{source.locator}",
+        document=document,
+        part_number=part_number,
+        found_part_number=found,
+        sources=(expected, source) if expected is not None and expected != source else (source,),
+    )

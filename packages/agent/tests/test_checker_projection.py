@@ -156,30 +156,28 @@ def test_clause_projects_every_distinct_related_document_obligation(tmp_path: Pa
     from agent.mapping import checker_response
     from agent.protocol import ExecuteRequest, FrozenFile
     from audit.clauses import Verdict, clause, ng
-    from audit.contracts import GroupContextInput, SupplyNeed
+    from audit.contracts import GroupContextInput
+    from audit.tools.audit_diagnostics import missing_document
     from documents.original import Original
 
-    first = SupplyNeed(kind="missing", document="测量报告", part_number="A")
-    second = SupplyNeed(kind="missing", document="测量报告", part_number="B")
+    first = missing_document("测量报告", part_number="A")
+    second = missing_document("测量报告", part_number="B")
 
     @clause("A")
     def missing_reports(doc: Original, batch: GroupContextInput) -> Verdict:
-        return ng("两个零件各缺一个报告。", None, supply=first, supply_needs=(first, second))
+        return ng("两个零件各缺一个报告。", None, diagnostic_points=(first, second), diagnostic_complete=True)
 
-    result = missing_reports(tmp_path / "target.xlsx")
+    result = missing_reports(Original("version-1", tmp_path / "target.xlsx"))
     assert result.status == "NG"
-    assert result.supply == first
-    assert result.supply_needs == (first, second)
+    assert [point.part_number for point in result.diagnostic_points if point.kind == "missing_document"] == ["A", "B"]
     body = {"rules": [{"id": "A", "category": "独立补件", "rule_to_check": "每个零件均须有报告"}]}
     frozen = FrozenFile(file_version_id="version-1", file_id="file-1", role="target", filename="target.xlsx", sha256="a" * 64, rule_version_id="rule-1", rule_body=body)
     request = ExecuteRequest(protocol_revision="test", round_id="round-1", files=[frozen], executor="ppap-checker-core", executor_revision="rev", job_id="job-1")
     response = checker_response(request, [(frozen, [result])])
-    independent = result.model_copy(update={"supply": None})
-    assert checker_response(request, [(frozen, [independent])]).findings[0] == response.findings[0]
     finding = response.findings[0]
     assert finding.status == "NG"
-    assert finding.locator["semantic"]["supply"] == first.model_dump(exclude_none=True)
-    assert finding.locator["semantic"]["supply_needs"] == [need.model_dump(exclude_none=True) for need in (first, second)]
+    points = finding.locator["semantic"]["diagnostic_points"]
+    assert [(point["part_number"], point["checked_versions"]) for point in points] == [("A", ["version-1"]), ("B", ["version-1"])]
 
 
 def test_citations_do_not_repair_a_known_zero_assertion_pass() -> None:
@@ -193,7 +191,7 @@ def test_citations_do_not_repair_a_known_zero_assertion_pass() -> None:
 def test_typed_field_finding_requires_a_cited_target_location():
     from agent.mapping import checker_response
     from agent.protocol import ExecuteRequest, FrozenFile
-    from audit.contracts import AuditEvidence, AuditResultItem, MissingRequiredField
+    from audit.contracts import AuditEvidence, AuditResultItem, MissingFieldPoint
     from audit.tools.read import evidence_source
 
     body = {"rule_profile": "v3", "type": PpapDocumentType.PROCESS_FLOW_CHART.get_type_name(), "rules": [{"id": "A", "category": "范围", "rule_to_check": "填写期限"}]}
@@ -215,14 +213,14 @@ def test_typed_field_finding_requires_a_cited_target_location():
     )
 
     for anchor in (cited, wrong_target, not_cited):
-        checked = result.model_copy(update={"field_findings": (MissingRequiredField(field="期限", checked_at=anchor),)})
+        checked = result.model_copy(update={"diagnostic_points": (MissingFieldPoint(point_id="deadline", field="期限", sources=(anchor,)),)})
         finding = checker_response(request, [(target, [checked])]).findings[0]
         assert finding.status == "NG" and finding.locator is not None
         semantic = finding.locator["semantic"]
         if anchor == cited:
-            assert semantic["field_findings"] == [{"kind": "missing_required_field", "field": "期限", "locator": location}]
+            assert semantic["diagnostic_points"][0]["sources"][0]["locator"] == location
         else:
-            assert "field_findings" not in semantic
+            assert not any(point["kind"] == "missing_required_field" for point in semantic.get("diagnostic_points", ()))
 
 
 def test_point_projection_refuses_unbound_evidence_duplicate_ids_and_unproven_field_actions():
@@ -292,7 +290,8 @@ def test_run_projector_keeps_located_sibling_and_sanitizes_reader_metadata():
     assert finding.status == "NG" and finding.suggestions == "两项分别核实"
     semantic = finding.locator["semantic"]
     assert not semantic["diagnostic_complete"]
-    (point,) = semantic["diagnostic_points"]
+    point, gap = semantic["diagnostic_points"]
+    assert gap["kind"] == "diagnostic_unavailable"
     assert point["point_id"] == "standalone"
     assert point["sources"][0]["locator"] == {"kind": "pdf_page", "page": 2, "region": [1, 2, 30, 40]}
 

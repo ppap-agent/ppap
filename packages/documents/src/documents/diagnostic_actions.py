@@ -1,35 +1,13 @@
 """Customer actions from one frozen result. No judging, guessing a fix target, or reading documents."""
 
-import hashlib
-import json
 from collections.abc import Collection, Iterable
-
-
-def supply_obligations(check: dict, *, visible_file_ids: Collection[str]) -> list[dict]:
-    semantic = ((check.get("finding") or {}).get("locator") or {}).get("semantic") or {}
-    if not isinstance(semantic, dict):
-        return []
-    # Old obligations do not bind individual evidence. Do not expose their values when
-    # any original contributing to this check is outside the recipient's evidence scope.
-    if any(isinstance(src, dict) and src.get("file_version_id") not in visible_file_ids for src in semantic.get("sources") or ()):
-        return []
-    extra = semantic.get("supply_needs")
-    result = []
-    for need in (semantic.get("supply"), *(extra if isinstance(extra, list) else [])):
-        if (
-            isinstance(need, dict)
-            and need.get("kind") in {"missing", "source_mismatch"}
-            and need.get("document")
-            and (not need.get("found_file_version_id") or need["found_file_version_id"] in visible_file_ids)
-            and need not in result
-        ):
-            result.append(need)
-    return result
 
 
 def _instruction(point: dict) -> tuple[str, str] | None:
     for name in {
         "missing_required_field": ("field",),
+        "missing_document": ("document",),
+        "wrong_document": ("document", "part_number", "found_part_number"),
         "mismatch": ("field", "expected", "actual", "expected_role", "actual_role"),
         "out_of_range": ("field", "unit", "value"),
         "condition_failed": ("requirement", "observation"),
@@ -40,6 +18,15 @@ def _instruction(point: dict) -> tuple[str, str] | None:
         if not isinstance(point.get(name), str) or not point[name].strip():
             return None
     match point["kind"]:
+        case "execution_failed":
+            return "reread", "检查执行失败，尚未取得业务结论。"
+        case "diagnostic_unavailable":
+            return "reread", "尚未取得可核验的诊断依据；先核对原件，不据此要求整改。"
+        case "missing_document" | "wrong_document":
+            subject = f"零件号 {point['part_number']} 的" if point.get("part_number") else ""
+            if point["kind"] == "missing_document":
+                return "supply", f"补交{subject}《{point['document']}》。"
+            return "supply", f"换交{subject}《{point['document']}》；当前提交的零件号为 {point['found_part_number']}。"
         case "missing_required_field":
             return "complete_field", f"在所示原件位置写明{point['field']}。"
         case "mismatch":
@@ -64,7 +51,7 @@ def _instruction(point: dict) -> tuple[str, str] | None:
     return None
 
 
-def _project_point(point: dict, evidence: list[dict], target: str, status: str) -> dict | None:
+def _project_point(point: dict, evidence: list[dict], target: str, status: str, visible: Collection[str]) -> dict | None:
     sources = []
     if not isinstance(point["point_id"], str) or not point["point_id"] or not isinstance(point["sources"], list):
         return None
@@ -74,14 +61,23 @@ def _project_point(point: dict, evidence: list[dict], target: str, status: str) 
         if match is None:
             return None
         sources.append(match)
-    if not sources or point["kind"] == "missing_required_field" and any(e["file_version_id"] != target for e in sources):
+    kind = point["kind"]
+    if kind in {"missing_document", "wrong_document"}:
+        checked = point.get("checked_versions")
+        if not isinstance(checked, list) or target not in checked or not all(version in visible for version in checked):
+            return None
+        if kind == "wrong_document" and not any(e["file_version_id"] != target for e in sources):
+            return None
+    elif kind not in {"execution_failed", "diagnostic_unavailable"} and not sources:
+        return None
+    if kind == "missing_required_field" and any(e["file_version_id"] != target for e in sources):
         return None
     if point["kind"] == "mismatch" and len(sources) < 2:
         return None
     if not (action := _instruction(point)):
         return None
     kind, instruction = action
-    if status == "UNABLE" and kind not in {"blocked", "reread", "clarify"}:
+    if status != "NG" and kind not in {"blocked", "reread", "clarify"}:
         return None
     row = dict(point_id=point["point_id"], kind=point["kind"], action_kind=kind, instruction=instruction, sources=sources)
     if kind == "blocked":
@@ -96,7 +92,7 @@ def project_diagnostic_actions(check: dict, *, visible_file_ids: Collection[str]
     """
     finding = check.get("finding") or {}
     semantic = (finding.get("locator") or {}).get("semantic")
-    if not isinstance(semantic, dict) or semantic.get("diagnostic_schema_version") != "1" or target_file_version_id not in visible_file_ids or finding.get("status") not in {"NG", "UNABLE"}:
+    if not isinstance(semantic, dict) or semantic.get("diagnostic_schema_version") != "1" or target_file_version_id not in visible_file_ids or finding.get("status") not in {"NG", "UNABLE", "ERR"}:
         return []
     actions = []
     evidence = [e for e in check["evidence"] if e.get("file_version_id") in visible_file_ids and e.get("locator")]
@@ -105,25 +101,12 @@ def project_diagnostic_actions(check: dict, *, visible_file_ids: Collection[str]
     for point in points if isinstance(points, list) else []:
         # An incomplete historical/foreign row cannot authorize an action or hide its original verdict.
         try:
-            row = _project_point(point, evidence, target_file_version_id, finding["status"])
+            row = _project_point(point, evidence, target_file_version_id, finding["status"], visible_file_ids)
         except (KeyError, TypeError):
             continue
         if row and row["point_id"] not in seen:
             actions.append(row)
             seen.add(row["point_id"])
-    if finding["status"] == "NG":
-        for need in supply_obligations(check, visible_file_ids=visible_file_ids):
-            document, part, wrong = need["document"], need.get("part_number"), need.get("found_file_version_id")
-            subject = f"零件号 {part} 的" if part else ""
-            verb = "补交" if need["kind"] == "missing" else "换交"
-            # Legacy obligations have no rule-local point ID; key them by their frozen business scope,
-            # not by a row number that could disclose a hidden item. A source never grants edit authority.
-            scope = json.dumps([need["kind"], document, part, wrong, need.get("found_part_number")], ensure_ascii=False, separators=(",", ":"))
-            point_id = "supply:" + hashlib.sha256(scope.encode()).hexdigest()
-            while point_id in seen:
-                point_id = "supply:" + point_id
-            actions.append(dict(point_id=point_id, kind="missing_document" if verb == "补交" else "wrong_document", action_kind="supply", instruction=f"{verb}{subject}《{document}》。", sources=[]))
-            seen.add(point_id)
     return actions
 
 

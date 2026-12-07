@@ -50,7 +50,7 @@ def public_finding(finding: dict, visible_file_ids: set[str], *, full_round: boo
     semantic = locator.get("semantic")
     if not isinstance(semantic, dict):
         return finding
-    public = {key: value for key, value in semantic.items() if key not in {"field_findings", "diagnostic_points", "diagnostic_schema_version", "diagnostic_complete"}}
+    public = {key: value for key, value in semantic.items() if key not in {"field_findings", "supply", "supply_needs", "diagnostic_points", "diagnostic_schema_version", "diagnostic_complete"}}
     review = public.get("deep_review")
     if isinstance(review, dict) and review.get("decision") == "amended":
         # The edit receipt includes old evidence; only the accepted, currently visible sources are public.

@@ -162,7 +162,7 @@ def test_located_deviation_does_not_establish_complete_approval_diagnostics(tmp_
     book.close()
 
     result = inspection.clause_1(path)
-    assert result.status == "NG" and result.supply is not None
+    assert result.status == "NG" and any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
     (point,) = points_with(result, "measurement-outside")
     assert [json.loads(source.locator)["cell"] for source in point.sources] == ["B3", "D3"]
     assert not result.diagnostic_complete

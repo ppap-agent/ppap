@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from audit.clauses import Verdict, VerdictStatus, required_status
-from audit.contracts import EvidenceSource, MissingFieldPoint, MissingRequiredField
+from audit.contracts import EvidenceSource, MissingFieldPoint
 
 
 def require(condition: bool | None, *, passed: str, failed: str, unknown: str) -> Verdict:
@@ -17,15 +17,14 @@ def require(condition: bool | None, *, passed: str, failed: str, unknown: str) -
     return Verdict("UNABLE", unknown, None, assertions=0)
 
 
-def require_field(present: bool | None, *, field: str, checked_at: EvidenceSource, point_id: str | None = None, passed: str, failed: str, unknown: str) -> Verdict:
+def require_field(present: bool | None, *, field: str, checked_at: EvidenceSource, point_id: str, passed: str, failed: str, unknown: str) -> Verdict:
     """Require a field at a fully checked original location; unknown presence is not absence."""
     result = require(present, passed=passed, failed=failed, unknown=unknown)
     if present is False:
         return replace(
             result,
-            field_findings=(MissingRequiredField(field=field, checked_at=checked_at),),
-            diagnostic_points=(MissingFieldPoint(point_id=point_id, field=field, sources=(checked_at,)),) if point_id else (),
-            diagnostic_complete=bool(point_id),
+            diagnostic_points=(MissingFieldPoint(point_id=point_id, field=field, sources=(checked_at,)),),
+            diagnostic_complete=True,
         )
     return result
 
@@ -33,8 +32,7 @@ def require_field(present: bool | None, *, field: str, checked_at: EvidenceSourc
 def rule_all(*findings: Verdict, passed: str | None = None) -> Verdict:
     """Conjoin requirements read in one clause scope; retain all proved failures.
 
-    Children carry local field findings. Attach clause-wide evidence, supply
-    obligations and other output metadata at the clause boundary, after combining.
+    Children carry typed points. Attach clause-wide evidence after combining.
     An empty or unresolved set of requirements does not prove compliance.
     """
     if not findings:
@@ -46,7 +44,6 @@ def rule_all(*findings: Verdict, passed: str | None = None) -> Verdict:
     if status == "PASS" and passed is not None:
         return Verdict("PASS", passed, None, assertions=assertions)
     reasons = [finding.reason.rstrip("。") for finding in findings if finding.reason and (status == "PASS" or finding.status != "PASS")]
-    field_findings = tuple(point for finding in findings if finding.status == "NG" for point in finding.field_findings)
     relevant = [finding for finding in findings if finding.status not in {"PASS", "NA"}]
     points = tuple(point for finding in relevant for point in finding.diagnostic_points)
     return Verdict(
@@ -54,7 +51,6 @@ def rule_all(*findings: Verdict, passed: str | None = None) -> Verdict:
         "；".join(reasons) + ("。" if reasons else ""),
         None,
         assertions=assertions,
-        field_findings=field_findings,
         diagnostic_points=points,
         diagnostic_complete=bool(relevant) and all(finding.diagnostic_complete for finding in relevant),
     )
@@ -62,7 +58,7 @@ def rule_all(*findings: Verdict, passed: str | None = None) -> Verdict:
 
 def _conditions(findings: tuple[Verdict, ...]) -> None:
     for finding in findings:
-        if replace(finding, assertions=None, field_findings=(), diagnostic_points=(), diagnostic_complete=False) != Verdict(finding.status, finding.reason, None):
+        if replace(finding, assertions=None, diagnostic_points=(), diagnostic_complete=False) != Verdict(finding.status, finding.reason, None):
             raise ValueError("rule composition expects conditions without separate output metadata")
 
 

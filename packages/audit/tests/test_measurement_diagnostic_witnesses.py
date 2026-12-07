@@ -59,11 +59,11 @@ def test_absent_kappa_coverage_points_to_demanding_row_not_an_edit(tmp_path):
     target = book(tmp_path, "study", {"Kappa": [["Kappa"], ["零件号", "K-551"], ["量具名称", "塞规"], ["测量参数", "内圆"], ["结论", "可接受"]]})
     plan = book(tmp_path, "quality", {"PGQP1": [["Part No/零件号:", "K-551"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["定位孔", "SC", "塞规"]]})
     outcome = clause_3(target, batch(测量系统分析评价=[target], E12=[plan]))
-    (point,) = outcome.diagnostic_points
+    point, supply = outcome.diagnostic_points
     assert point.kind == "condition_failed"
     assert locations(point) == {("quality", "PGQP1", f"{col}3") for col in "ABC"} | {("study", "Kappa", "B2"), ("study", "Kappa", "B4")}
     assert "《" not in point.observation and not outcome.diagnostic_complete
-    assert outcome.supply.document == "Kappa报告" and outcome.supply.part_number == "K-551"
+    assert supply.kind == "missing_document" and supply.document == "Kappa报告" and supply.part_number == "K-551"
 
 
 @pytest.mark.parametrize("first,remaining", [(None, {"1.21", "1.34"}), ("跟踪改善", {"1.34"})])

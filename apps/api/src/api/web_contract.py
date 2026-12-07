@@ -407,16 +407,6 @@ class SemanticDiagnostic(TypedDict):
     blocks_pass: NotRequired[bool]
 
 
-class SupplyNeed(TypedDict):
-    """Related original to supply (missing) or replace (source_mismatch)."""
-
-    kind: Literal["missing", "source_mismatch"]
-    document: str
-    part_number: NotRequired[str]
-    found_part_number: NotRequired[str]
-    found_file_version_id: NotRequired[str]
-
-
 class SeverityOverride(TypedDict):
     """Checker-assigned level of an NG that differs from the rule default."""
 
@@ -440,8 +430,6 @@ class SemanticEvidence(TypedDict):
     binding: NotRequired[str]
     evidence_incomplete: NotRequired[bool]
     diagnostics: NotRequired[list[SemanticDiagnostic]]
-    supply: NotRequired[SupplyNeed]
-    supply_needs: NotRequired[list[SupplyNeed]]
     severity: NotRequired[Literal["A", "B", "C"]]
     severity_override: NotRequired[SeverityOverride]
     deep_review: NotRequired[DeepClauseReview]

@@ -97,7 +97,7 @@ def test_partial_related_pdf_cannot_prove_no_inspections_nor_erase_a_witness(tmp
     assert {"file:plan-pdf;page:1", "file:plan-pdf;page:2"} <= {source.locator for source in result.evidence.sources}
     assert any("二页.pdf" in item.message and "2页" in item.message for item in result.evidence.diagnostics)
     if expected == "NG":
-        assert result.supply.document == "Kappa报告"
+        assert next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "Kappa报告"
 
 
 def test_all_independent_supply_obligations_reach_the_clause_result(tmp_path):
@@ -109,8 +109,10 @@ def test_all_independent_supply_obligations_reach_the_clause_result(tmp_path):
     a, b, duplicate = plan("planA", "F123456780"), plan("planB", "F123456781"), plan("repeatA", "F123456780")
     result = clause_4(target, submitted(测量系统分析评价=[target], 控制计划=[a, b, duplicate]))
     assert result.status == "NG", result.suggestions
-    assert [(need.document, need.part_number) for need in result.supply_needs] == [("Kappa报告", "F123456780"), ("Kappa报告", "F123456781")]
-    assert result.supply == result.supply_needs[0]
+    assert [(need.document, need.part_number) for need in [p for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}]] == [
+        ("Kappa报告", "F123456780"),
+        ("Kappa报告", "F123456781"),
+    ]
 
 
 @pytest.mark.parametrize("operation", ["自动装箱", "出货检验"])

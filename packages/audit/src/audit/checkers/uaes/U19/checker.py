@@ -10,9 +10,9 @@ from audit.checker_lib.uaes.engineering_approval import ApprovalReport, current_
 from audit.checker_lib.uaes.resources import combine
 from audit.checker_lib.uaes.resources.engineering_approval import COVER, DEVIATIONS, FORMATS, PDF_SPECS, ROLE_NAMES, ROLES
 from audit.clauses import Verdict, clause, ng, ok, unable
-from audit.contracts import DiagnosticPoint, EvidenceSource, MismatchPoint, SupplyNeed, UnreadPoint
+from audit.contracts import DiagnosticPoint, EvidenceSource, MismatchPoint, UnreadPoint
 from audit.engine.rule_engine import Decision, GuardStop
-from audit.tools.audit_diagnostics import condition_failure, diagnosed
+from audit.tools.audit_diagnostics import condition_failure, diagnosed, missing_document
 from audit.tools.batch import version_of
 from audit.tools.compare import all_of, any_of
 from audit.tools.rules import require, require_field
@@ -151,16 +151,12 @@ def clause_1(report: ApprovalReport) -> Verdict:
         gaps.append(UnreadPoint(point_id="cover-deadline-reading", scope="封面本次整改承诺期限", reason="；".join(open_points), sources=(remark_source,)))
     covered_open = len(open_points)
 
-    def conclude(*, supply: SupplyNeed | None = None) -> Verdict:
+    def conclude() -> Verdict:
         if failures:
             unresolved = "另：" + "；".join(open_points) + "。" if open_points else ""
-            # The typed projection may replace the clause fallback only when each proved failure has an action.
-            legacy_coverage = deadline_requirement is not None and len(failures) == 1 + (supply is not None)
             result = ng(
                 route + "；".join(failures) + "。" + unresolved,
                 None,
-                supply=supply,
-                field_findings=deadline_requirement.field_findings if legacy_coverage and deadline_requirement is not None else (),
             )
             return diagnosed(result, *violations, *gaps, complete=covered_open == len(open_points))
         return diagnosed(unable(route + "；".join(open_points) + "。", None), *gaps, complete=covered_open == len(open_points))
@@ -181,9 +177,9 @@ def clause_1(report: ApprovalReport) -> Verdict:
 
     lists, list_issues = report.deviation_lists(ctx, part, name)
     if not lists and not list_issues:
-        need = SupplyNeed(kind="missing", document="偏差认可汇总清单", part_number=part or None)
+        violations.append(missing_document("偏差认可汇总清单", part_number=part or None))
         failures.append(f"文件内及同批次没有零件号“{part}”、零件名称“{name}”的偏差认可汇总清单")
-        return conclude(supply=need)
+        return conclude()
     if len(lists) > 1:
         list_issues.append(f"文件内及同批次有{len(lists)}份同零件的偏差认可汇总清单，尚不能确定按哪一份核对")
     if list_issues:

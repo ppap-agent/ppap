@@ -590,7 +590,7 @@ def clause_6(read: PlanFacts) -> Verdict:
             if unread:
                 return None, f"同批图纸{'、'.join(unread)}的物料编号未能读出，尚不能确认是否有物料编号“{part}”的图纸", None
             others = [(original_name(item), *identities[item.audit_id][1:]) for item in drawings]
-            read.need("图纸", part=part, found=sorted(others[0][1])[0])
+            read.wrong_drawings(part, drawings)
             listed = "、".join(f"“{title}”（{field}{'、'.join(sorted(numbers))}）" for title, numbers, field in others)
             return False, f"同批次没有物料编号“{part}”的图纸独立文件：同批图纸{listed}与控制计划物料编号不同{lists}，第3项不满足", None
         if not name:
@@ -863,7 +863,7 @@ def clause_8(read: PlanFacts) -> Verdict:
     # 修订 6: without a purchased-part quality plan, or with one that has no PGQP1 table, this clause fails as well;
     # that missing document is counted once for the package, not again here.
     found, missing, notes, opened = read.sources_by_identity(COUNTERPARTS, required=(_PFD, _PFMEA, _PGQP1), tables={_PGQP1: "PGQP1"}, table_required=True)
-    read.supply_needs[:] = [need for need in read.supply_needs if not str(need.document).startswith("采购件质量计划")]
+    read.document_points[:] = [need for need in read.document_points if not str(need.document).startswith("采购件质量计划")]
     if missing:
         extra = "；另" + "；".join(opened) + "，需人工复核" if opened else ""
         table = "（采购件质量计划须含PGQP1表）" if any("采购件质量计划" in text for text in missing) else ""
@@ -1448,7 +1448,7 @@ def clause_13(read: PlanFacts) -> Verdict:
     if not read.batch_files(_PGQP1):
         return Verdict("NA", "不适用：同批次未提交采购件质量计划（PGQP1），本条无比对对象。", None)
     item, why = read.counterpart(scope, _PGQP1, "采购件质量计划", pgqp1, read.part_number(scope))
-    read.supply_needs.clear()
+    read.document_points.clear()
     if item is None:
         return Verdict("NA", f"不适用：{why}，同批次没有本零件的PGQP1，本条无比对对象。", None)
     with read.reading(item, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):

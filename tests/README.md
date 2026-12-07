@@ -178,3 +178,5 @@ docker compose -f deploy/isolated-dev/compose.yaml -f deploy/isolated-dev/deep-l
 ```
 
 Fact-answer and checker-workspace journeys under `tests/integration/product/` document their own scope and local-only overrides in their module docstrings; they run with the Product integration prerequisites above.
+
+审核诊断的结果合同由 `packages/audit/tests/test_checker_core.py` 验证，发布边界由 agent、documents 和 product 的对应测试验证。这些测试属于现有 Tests 的 Python 模块分片及 CI Gate，无独立工作流。

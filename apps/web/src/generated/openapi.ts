@@ -5275,9 +5275,6 @@ export interface components {
             severity_override?: components["schemas"]["SeverityOverride"];
             /** Sources */
             sources: components["schemas"]["SemanticSource"][];
-            supply?: components["schemas"]["SupplyNeed"];
-            /** Supply Needs */
-            supply_needs?: components["schemas"]["SupplyNeed"][];
             /** Verification Scope */
             verification_scope?: string;
         };
@@ -5445,25 +5442,6 @@ export interface components {
             model_config_revision: string;
             /** Tool Config Revision */
             tool_config_revision: string;
-        };
-        /**
-         * SupplyNeed
-         * @description Related original to supply (missing) or replace (source_mismatch).
-         */
-        SupplyNeed: {
-            /** Document */
-            document: string;
-            /** Found File Version Id */
-            found_file_version_id?: string;
-            /** Found Part Number */
-            found_part_number?: string;
-            /**
-             * Kind
-             * @enum {string}
-             */
-            kind: "missing" | "source_mismatch";
-            /** Part Number */
-            part_number?: string;
         };
         /** TaskDocumentResponse */
         TaskDocumentResponse: {

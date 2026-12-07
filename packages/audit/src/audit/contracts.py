@@ -102,14 +102,6 @@ class EvidenceSource(BaseModel):
     excerpt: str = Field(default="", max_length=500)
 
 
-class MissingRequiredField(BaseModel):
-    """An applicable field requirement whose absence was established at this original location."""
-
-    kind: Literal["missing_required_field"] = "missing_required_field"
-    field: str = Field(min_length=1, max_length=200)
-    checked_at: EvidenceSource
-
-
 _Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
@@ -201,8 +193,56 @@ class ConditionFailedPoint(_LocatedPoint):
     observation: _Text
 
 
+class _DocumentPoint(BaseModel):
+    """A document obligation located in a checked submission, not at a cell."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    point_id: _Text
+    document: _Text
+    part_number: _Text | None = None
+    # Bound by the clause runner to the submitted inventory, never synthesized as a source position.
+    checked_versions: tuple[_Text, ...] = ()
+    sources: tuple[EvidenceSource, ...] = ()
+
+
+class MissingDocumentPoint(_DocumentPoint):
+    kind: Literal["missing_document"] = "missing_document"
+
+
+class WrongDocumentPoint(_DocumentPoint):
+    """The supplied candidate identifies a different part at a verified original location."""
+
+    kind: Literal["wrong_document"] = "wrong_document"
+    found_part_number: _Text
+    sources: tuple[EvidenceSource, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def distinct_part_numbers(self):
+        if not self.part_number or "".join(self.part_number.split()) == "".join(self.found_part_number.split()):
+            raise ValueError("wrong document requires two distinct part numbers")
+        return self
+
+
+class ExecutionDiagnostic(BaseModel):
+    """Host-observed inability to execute or publish a verified diagnosis; never a supplier obligation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    kind: Literal["execution_failed", "diagnostic_unavailable"]
+    point_id: Literal["execution"] = "execution"
+    sources: tuple[()] = ()
+
+
 DiagnosticPoint = Annotated[
-    MissingFieldPoint | BlockedByPoint | MismatchPoint | OutOfRangePoint | UnreadPoint | RuleUnderspecifiedPoint | ConditionFailedPoint,
+    MissingFieldPoint
+    | BlockedByPoint
+    | MismatchPoint
+    | OutOfRangePoint
+    | UnreadPoint
+    | RuleUnderspecifiedPoint
+    | ConditionFailedPoint
+    | MissingDocumentPoint
+    | WrongDocumentPoint
+    | ExecutionDiagnostic,
     Field(discriminator="kind"),
 ]
 
@@ -218,16 +258,6 @@ class AuditEvidence(BaseModel):
     conversion_strategies: tuple[str, ...] = ()
     sources: tuple[EvidenceSource, ...] = ()
     diagnostics: tuple[EvidenceDiagnostic, ...] = ()
-
-
-class SupplyNeed(BaseModel):
-    """A related original this clause needs: absent, or present for another part."""
-
-    kind: Literal["missing", "source_mismatch"]
-    document: str = Field(min_length=1, max_length=200)
-    part_number: Optional[str] = Field(default=None, max_length=200)
-    found_part_number: Optional[str] = Field(default=None, max_length=200)
-    found_file_version_id: Optional[str] = Field(default=None, max_length=200)
 
 
 class SeverityOverride(BaseModel):
@@ -247,7 +277,6 @@ class AuditResultItem(BaseModel):
     status: str
     suggestions: str
     evidence: Optional[AuditEvidence] = None
-    field_findings: tuple[MissingRequiredField, ...] = ()
     diagnostic_points: tuple[DiagnosticPoint, ...] = ()
     diagnostic_complete: bool = False
     # Set by the validating host if the optional typed projection could not be frozen.
@@ -260,8 +289,6 @@ class AuditResultItem(BaseModel):
     clarifications: list[dict[str, Any]] = Field(default_factory=list)
     fact_questions: list[FactQuestion] = Field(default_factory=list, max_length=64)
     fact_evaluation: BooleanFactEvaluation | None = None
-    supply: SupplyNeed | None = None
-    supply_needs: tuple[SupplyNeed, ...] = ()
     # A level the checker assigns to an NG. It overrides the rule's default and
     # needs a factual reason; validate_results keeps level and verdict apart.
     severity: Optional[Literal["A", "B", "C"]] = None

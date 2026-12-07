@@ -568,6 +568,7 @@ def cover_by_keys(read: Rows) -> Verdict:
         return ng("同批次没有提交采购件质量计划（PGQP1），整份未交，不以特殊特性清单或图纸替代比对，判不通过。", None)
     part, unread = read.part_number(ctx)
     others, rows, has_table, unresolved_parts = [], [], False, []
+    wrong_part_sites: list[tuple[str, EvidenceSource]] = []
     for plan in plans:
         with read.reading(plan, pgqp1.PDF_SPECS, ("PGQP1",)):
             if gap := read.facts.coverage_gap(plan):
@@ -576,7 +577,7 @@ def cover_by_keys(read: Rows) -> Verdict:
                 has_table = True
                 if part is None:
                     raise incomplete(f"{unread}，无法确定本文件零件号，尚不能配对同零件号的采购件质量计划，需人工复核。")
-                numbers = sorted(read.header_parts(sheet, read.section(sheet, "重要特性区").resolved.header_row - 1))
+                numbers = sorted(read.header_parts(sheet, read.section(sheet, "重要特性区").resolved.header_row - 1, sites=wrong_part_sites))
                 matches = same_unique([part], numbers, key=lambda value: value)
                 if matches is None:
                     unresolved_parts.append(original_name(plan))
@@ -614,7 +615,7 @@ def cover_by_keys(read: Rows) -> Verdict:
         raise incomplete(f"PGQP1“{'、'.join(unresolved_parts)}”没有可唯一识读的零件号，不能断定没有同零件号文件。")
     if not rows:
         if others:
-            read.need("采购件质量计划（PGQP1）", part=part, found=others[0])
+            read.wrong_documents("采购件质量计划（PGQP1）", part, wrong_part_sites)
             return ng(f"同批次PGQP1的零件号为{'、'.join(sorted(set(others)))}，与PFMEA零件号{part}不同，没有同零件号的采购件质量计划，判不通过。", None)
         return ng(f"同批次零件号{part}的PGQP1表中没有重要特性行，判不通过。", None)
     items = read.items(ctx)

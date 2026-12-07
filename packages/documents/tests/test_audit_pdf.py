@@ -383,7 +383,37 @@ def test_copied_pdf_text_preserves_ascii_ff_fi_fl_identities_and_a_different_ide
         assert expanded_ligatures not in copied and expanded_ligatures not in visible and not _on_page(document, expanded_ligatures)
 
 
-def test_every_check_is_listed_and_remediation_holds_only_failed_items_merged_by_location():
+def _typed(check, *points, status="NG"):
+    finding = check.setdefault("finding", {})
+    finding["status"] = status
+    locator = finding.setdefault("locator", {})
+    locator.setdefault("semantic", {}).update(diagnostic_schema_version="1", diagnostic_complete=True, diagnostic_points=list(points))
+
+
+def _missing(document, part=None, *, scope=("version-one",)):
+    return {
+        "kind": "missing_document",
+        "point_id": f"{document}:{part}",
+        "checked_versions": list(scope),
+        "document": document,
+        "part_number": part,
+        "sources": [],
+    }
+
+
+def _wrong(document, expected, actual, version, *, scope):
+    return {
+        "kind": "wrong_document",
+        "point_id": version,
+        "checked_versions": list(scope),
+        "document": document,
+        "part_number": expected,
+        "found_part_number": actual,
+        "sources": [{"file_version_id": version, "locator": {"kind": "xlsx_cell", "sheet": "表头", "cell": "B2"}, "excerpt": actual}],
+    }
+
+
+def test_every_check_is_listed_but_historical_free_text_cannot_authorize_a_repair():
     source = report_source()
     base = source["audit"]["checks"][0]
     checks = []
@@ -392,57 +422,31 @@ def test_every_check_is_listed_and_remediation_holds_only_failed_items_merged_by
         check["rule_item"].update(id=f"R{number}", category=f"类别{number}")
         check["finding"] = {"status": "NG", "suggestions": f"第{number}项缺值。"} if number in {3, 7} else {"status": "PASS", "suggestions": "已核实。"}
         checks.append(check)
-    missing = deepcopy(base)
-    missing["rule_item"].update(id="R46", category="图纸")
-    missing["evidence"] = []
-    missing["finding"] = {"status": "NG", "suggestions": "缺少图纸。", "locator": {"semantic": {"supply": {"kind": "missing", "document": "图纸", "part_number": "P1"}}}}
-    mismatch = deepcopy(missing)
-    mismatch["rule_item"].update(id="R47", category="材料证明")
-    supply = {"kind": "source_mismatch", "document": "材料证明", "part_number": "P1", "found_part_number": "P2"}
-    mismatch["finding"] = {"status": "NG", "suggestions": "比对源零件号不一致。", "locator": {"semantic": {"supply": supply}}}
-    unknown = deepcopy(missing)
-    unknown["rule_item"].update(id="R48", category="检具")
-    unknown["finding"] = {"status": "UNABLE", "suggestions": "未能确认。", "locator": {"semantic": {"supply": {"kind": "missing", "document": "检具清单"}}}}
-    source["audit"]["checks"] = [*checks, missing, mismatch, unknown]
-    source["audit"]["counts"] = {"pass_count": 43, "ng_count": 4, "unknown_count": 1}
+    source["audit"]["checks"] = checks
+    source["audit"]["counts"] = {"pass_count": 43, "ng_count": 2, "unknown_count": 0}
     with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
         text = "".join(_pages(document))
-        appendix = _chapter(text, "九、附录 · 检查项全量结果")
-        for number in range(1, 49):
-            assert f"R{number}·" in appendix
-        remediation = _chapter(text, "七、整改建议汇总")
-        # Two problems at one location merge into one point; with no correct value in the result, the action is 增补 at the place.
-        assert "①增补：在「尺寸检验报告.xlsx·工作表「检验」A2」补齐审核项「类别3」要求的内容（现状：第3项缺值）" in remediation
-        assert "②增补：在「尺寸检验报告.xlsx·工作表「检验」A2」补齐审核项「类别7」要求的内容（现状：第7项缺值）" in remediation
-        assert "改值：使" not in remediation
-        assert "已核实" not in remediation
-        assert "增补零件号P1的《图纸》" in remediation and "增补零件号P1的《材料证明》，删除本批零件号不一致的《材料证明》" in remediation
-        assert "建议截止日" in remediation and "整改益处" in remediation and "修订后自查要点" in remediation
-        register = _chapter(text, "六、状态登记")
-        assert "需补交文件清单补交：零件号P1的《图纸》换交：《材料证明》（零件号P1）" in register
-        # An undecided clause is not a file to supply.
-        assert "检具清单" not in remediation and "检具清单" not in register
-        assert "需补交或换交的关联文件：2份" in _chapter(text, "三、问题总览")
+    appendix = _chapter(text, "九、附录 · 检查项全量结果")
+    for number in range(1, 46):
+        assert f"R{number}·" in appendix
+    assert "第3项缺值" in appendix and "第7项缺值" in appendix
+    remediation = _chapter(text, "七、整改建议汇总")
+    assert "仍有不符合项" in remediation
+    assert "补齐审核项" not in remediation and "增补" not in remediation
 
 
 def test_one_clause_retains_two_independent_supply_obligations():
     source = report_source()
     check = deepcopy(source["audit"]["checks"][0])
-    first = {"kind": "missing", "document": "测量报告", "part_number": "A"}
-    second = {**first, "part_number": "B"}
-    check["finding"] = {
-        "status": "NG",
-        "suggestions": "A 和 B 均缺少各自的报告。",
-        "locator": {"semantic": {"supply": first, "supply_needs": [first, second]}},
-    }
+    _typed(check, _missing("测量报告", "A"), _missing("测量报告", "B"))
     source["audit"]["checks"] = [check]
     source["audit"]["counts"] = {"pass_count": 0, "ng_count": 1, "unknown_count": 0}
     with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
         text = "".join(_pages(document))
         assert "需补交或换交的关联文件：2份" in _chapter(text, "三、问题总览")
         for part in ("A", "B"):
-            assert f"补交：零件号{part}的《测量报告》" in _chapter(text, "六、状态登记")
-            assert f"增补零件号{part}的《测量报告》" in _chapter(text, "七、整改建议汇总")
+            assert f"补交零件号{part}的《测量报告》" in _chapter(text, "六、状态登记")
+            assert f"补交零件号{part}的《测量报告》" in _chapter(text, "七、整改建议汇总")
 
 
 def test_all_pass_report_says_no_remediation_and_no_supply():
@@ -471,6 +475,7 @@ def _graded_source(levels):
             semantic["severity_override"] = override
         check["finding"] = {"status": "NG", "suggestions": f"第{number}项缺值。", "locator": {"semantic": semantic}}
         check["evidence"][0]["locator"] = {"kind": "xlsx_cell", "sheet": "检验", "cell": f"A{number}"}
+        _typed(check, {"kind": "condition_failed", "point_id": check["rule_item"]["id"], "requirement": "须填写本项", "observation": check["finding"]["suggestions"], "sources": check["evidence"]})
         checks.append(check)
     source["audit"]["checks"] = checks
     source["audit"]["counts"] = {"pass_count": 0, "ng_count": len(checks)}
@@ -623,7 +628,7 @@ def test_a_row_taller_than_a_page_runs_on_over_pages_without_losing_evidence():
         assert all(f"证据片段{number}" in text for number in (1, 40))
 
 
-def test_one_action_is_one_point_and_a_precheck_request_joins_the_ng_that_asks_for_the_same_file():
+def test_same_typed_document_obligation_keeps_both_bases_and_highest_urgency():
     source = report_source()
     base = source["audit"]["checks"][0]
     checks = []
@@ -631,29 +636,25 @@ def test_one_action_is_one_point_and_a_precheck_request_joins_the_ng_that_asks_f
         check = deepcopy(base)
         check["rule_item"].update(id=f"R{number}", category=f"类别{number}")
         check["evidence"] = []
-        check["finding"] = {"status": "NG", "suggestions": f"缺少{document}。", "locator": {"semantic": {"severity": level, "supply": {"kind": "missing", "document": document}}}}
+        check["finding"] = {"status": "NG", "suggestions": f"缺少{document}。", "locator": {"semantic": {"severity": level}}}
+        _typed(check, _missing(document, "P1"))
         checks.append(check)
     source["audit"]["checks"] = checks
     source["audit"]["counts"] = {"pass_count": 0, "ng_count": 3, "unknown_count": 0}
-    source["precheck_warnings"] = [{**_warning("W01", "缺少同零件的《过程流程图》。"), "location": "尺寸检验报告.xlsx"}]
     with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
         remediation = _chapter("".join(_pages(document)), "七、整改建议汇总")
     overview = remediation.split("P1立即整改")[0]
-    # Two clauses asking for the drawing are one point at the more urgent level; each keeps its basis.
-    assert overview.count("增补《图纸》") == 1 and overview.count("增补《过程流程图》") == 1
+    assert overview.count("补交零件号P1的《图纸》") == 1 and overview.count("补交零件号P1的《过程流程图》") == 1
     assert "依据：第1项·审核项R1（类别1）" in remediation and "依据：第2项·审核项R2（类别2）" in remediation
-    # The precheck asks for the same flow chart: no second point, its basis joins the NG.
-    assert "增补同零件的《过程流程图》" not in remediation and "依据：预检W01" in remediation
     assert "本次无P2项" in remediation
 
 
 def test_same_obligation_across_clauses_is_counted_once_but_distinct_wrong_sources_are_not():
     source = report_source()
     source["originals"].update({"wrong-1": "旧提交甲.xlsx", "wrong-2": "旧提交乙.xlsx"})
-    missing = {"kind": "missing", "document": "采购件质量计划（PGQP1）", "part_number": "A"}
-    mismatches = [
-        {"kind": "source_mismatch", "document": "测量报告", "part_number": "A", "found_part_number": part, "found_file_version_id": version} for part, version in (("B", "wrong-1"), ("C", "wrong-2"))
-    ]
+    inventory = tuple(source["originals"])
+    missing = _missing("采购件质量计划（PGQP1）", "A", scope=inventory)
+    mismatches = [_wrong("测量报告", "A", part, version, scope=inventory) for part, version in (("B", "wrong-1"), ("C", "wrong-2"))]
     base = source["audit"]["checks"][0]
     checks = []
     for clause, cell in (("U:1", "A2"), ("U:2", "B9")):
@@ -663,8 +664,9 @@ def test_same_obligation_across_clauses_is_counted_once_but_distinct_wrong_sourc
         check["finding"] = {
             "status": "NG",
             "suggestions": "缺计划，另有两个错件。",
-            "locator": {"semantic": {"supply": missing, "supply_needs": [missing, *mismatches]}},
         }
+        check["evidence"].extend(point["sources"][0] for point in mismatches)
+        _typed(check, missing, *mismatches)
         checks.append(check)
     source["audit"]["checks"] = checks
     source["audit"]["counts"] = {"pass_count": 0, "ng_count": 2, "unknown_count": 0}
@@ -672,10 +674,10 @@ def test_same_obligation_across_clauses_is_counted_once_but_distinct_wrong_sourc
         text = "".join(_pages(document))
         assert "需补交或换交的关联文件：3份" in _chapter(text, "三、问题总览")
         status = _chapter(text, "六、状态登记")
-        assert status.count("补交：零件号A的《采购件质量计划（PGQP1）》") == 1
+        assert status.count("补交零件号A的《采购件质量计划（PGQP1）》") == 1
         for name, part in (("旧提交甲.xlsx", "B"), ("旧提交乙.xlsx", "C")):
-            assert f"当前错件：《{name}》（原件零件号{part}）" in status
-            assert f"删除《{name}》（原件零件号{part}）" in _chapter(text, "七、整改建议汇总")
+            assert f"当前提交的零件号为{part}" in status
+            assert f"{name}·工作表「表头」B2" in _chapter(text, "七、整改建议汇总")
         assert "依据：第2项·审核项U:2（零件号）相关证据位置：尺寸检验报告.xlsx·工作表「检验」B9" in _chapter(text, "七、整改建议汇总")
         appendix = _chapter(text, "九、附录 · 检查项全量结果")
         assert "U:1·" in appendix and "U:2·" in appendix
@@ -690,6 +692,7 @@ def test_cross_document_locations_support_the_clause_not_a_guessed_edit_target()
     check["evidence"] = [ref, target, target]
     check["rule_item"].update(category="标识要求", rule_to_check="两份原件的标识须一致")
     check["finding"]["suggestions"] = "两份原件的标识不一致。"
+    _typed(check, {"kind": "mismatch", "point_id": "value", "field": "标识", "expected": "A", "actual": "B", "expected_role": "待审文件", "actual_role": "参考文件", "sources": [target, ref]})
     # A second clause has the same displayed category, message and positions, but no common bound obligation.
     other = deepcopy(check)
     other["rule_item"]["id"] = "2"
@@ -699,40 +702,24 @@ def test_cross_document_locations_support_the_clause_not_a_guessed_edit_target()
         chapters = "".join(_pages(document))
     remediation = _chapter(chapters, "七、整改建议汇总")
     overview, detail = remediation.split("未定级的不符合项", 1)
-    assert overview.count("对照审核项「标识要求」的原件记录，查明哪一处需要整改") == 2
+    assert overview.count("两处不一致，尚不能确定应改哪一处") == 2
     assert "增补：在「对照表.xlsx" not in remediation
-    assert "位置：对照表.xlsx·工作表「规格」K9" in detail
+    assert "对照表.xlsx·工作表「规格」K9" in detail
     for clause in ("1", "2"):
-        assert f"依据：第{clause}项·审核项{clause}（标识要求）相关证据位置：尺寸检验报告.xlsx·工作表「检验」A2" in detail
-    assert detail.count("相关证据位置：尺寸检验报告.xlsx·工作表「检验」A2") == 2
+        assert f"第{clause}项·审核项{clause}（标识要求）" in detail
+    assert "尺寸检验报告.xlsx·工作表「检验」A2" in detail
     assert "相关证据位置" not in overview
     appendix = _chapter(chapters, "九、附录 · 检查项全量结果")
     assert "1·标识要求NG" in appendix and "2·标识要求NG" in appendix
 
 
-def test_w01_uses_the_exact_missing_part_not_the_first_rendered_document():
-    from documents.audit_pdf import _remediation_items
+def test_document_obligation_is_not_shown_if_the_checked_submission_is_not_visible():
+    from documents.diagnostic_actions import project_diagnostic_actions
 
-    source = report_source()
-    base = source["audit"]["checks"][0]
-    source["precheck_warnings"] = [_warning("W01", "缺少同零件的《图纸》（零件号 B），跨文件比对未完成。")]
-    for order in (("A", "B"), ("B", "A")):
-        rows = []
-        for part in order:
-            check = deepcopy(base)
-            check["rule_item"]["id"] = part
-            check["finding"] = {"status": "NG", "locator": {"semantic": {"supply": {"kind": "missing", "document": "图纸", "part_number": part}}}}
-            rows.append(check)
-        source["audit"]["checks"] = rows
-        items = _remediation_items(source)
-        assert len(items) == 2
-        assert [item["action"] for item in items if any("预检 W01" in basis for basis in item["basis"])] == ["增补零件号 B 的《图纸》"]
-
-    # A wrong source is a separate replacement, not proof the missing-file warning is its basis.
-    rows[0]["finding"]["locator"]["semantic"]["supply"].update(kind="source_mismatch", found_part_number="A", found_file_version_id="wrong")
-    items = _remediation_items(source)
-    assert len(items) == 3
-    assert [item["action"] for item in items if any("预检 W01" in basis for basis in item["basis"])] == ["增补同零件的《图纸》（零件号 B）"]
+    check = report_source()["audit"]["checks"][0]
+    _typed(check, _missing("图纸", "P1", scope=("version-one", "restricted")))
+    assert project_diagnostic_actions(check, visible_file_ids={"version-one"}, target_file_version_id="version-one") == []
+    assert len(project_diagnostic_actions(check, visible_file_ids={"version-one", "restricted"}, target_file_version_id="version-one")) == 1
 
 
 def test_field_and_document_actions_are_both_visible_with_the_correct_field_location():
@@ -740,16 +727,11 @@ def test_field_and_document_actions_are_both_visible_with_the_correct_field_loca
     check = source["audit"]["checks"][0]
     field_locator = {"kind": "xlsx_cell", "sheet": "封面", "cell": "A9"}
     check["evidence"].append({"file_version_id": "version-one", "locator": field_locator, "excerpt": "偏差认可"})
-    check["finding"]["locator"] = {
-        "semantic": {
-            "supply": {"kind": "missing", "document": "偏差认可汇总清单", "part_number": "P1"},
-            "field_findings": [{"kind": "missing_required_field", "field": "整改承诺的完成期限", "locator": field_locator}],
-        }
-    }
+    _typed(check, _missing("偏差认可汇总清单", "P1"), {"kind": "missing_required_field", "point_id": "deadline", "field": "整改承诺的完成期限", "sources": [check["evidence"][-1]]})
     with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
         remediation = _chapter("".join(_pages(document)), "七、整改建议汇总")
-        assert "工作表「封面」A9」写明整改承诺的完成期限" in remediation
-        assert "增补零件号P1的《偏差认可汇总清单》" in remediation
+        assert "写明整改承诺的完成期限" in remediation
+        assert "补交零件号P1的《偏差认可汇总清单》" in remediation
         assert "工作表「检验」A2」写明整改承诺" not in remediation
 
 
@@ -758,15 +740,7 @@ def test_typed_cea_field_and_document_remain_independent_in_report():
     check = source["audit"]["checks"][0]
     evidence = check["evidence"][0]
     field = {"kind": "missing_required_field", "field": "承诺期限"}
-    check["finding"]["locator"] = {
-        "semantic": {
-            "diagnostic_schema_version": "1",
-            "diagnostic_complete": True,
-            "field_findings": [{**field, "locator": evidence["locator"]}],
-            "diagnostic_points": [{**field, "point_id": "deadline", "sources": [evidence]}],
-            "supply": {"kind": "missing", "document": "偏差清单", "part_number": "P1"},
-        }
-    }
+    _typed(check, {**field, "point_id": "deadline", "sources": [evidence]}, _missing("偏差清单", "P1"))
     with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
         remediation = _chapter("".join(_pages(document)), "七、整改建议汇总")
         overview = remediation.split("P1立即整改")[0]

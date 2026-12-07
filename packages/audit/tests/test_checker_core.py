@@ -131,7 +131,7 @@ def test_frozen_diagnostics_cannot_relabel_or_erase_an_independent_checker_resul
     row = next(row for row in frozen if row["clause_id"] == "first")
     assert row["status"] == ("ERR" if scenario == "graded_err" else "NG")
     assert row["evidence"]["sources"] == [observed]
-    assert row["diagnostic_points"] == ([point] if scenario == "valid" else [])
+    assert [p["kind"] for p in row["diagnostic_points"]] == ["missing_required_field" if scenario == "valid" else "execution_failed" if scenario == "graded_err" else "diagnostic_unavailable"]
     assert row["diagnostic_complete"] == (scenario == "valid")
     assert row["diagnostic_rejected"] == (scenario != "valid")
 
@@ -157,5 +157,35 @@ def test_freeze_keeps_independent_proved_point_when_another_witness_does_not_sur
     output = validate_results([result(status="NG", diagnostic_points=[good, evicted], diagnostic_complete=True, evidence=evidence)], target=graded_target(), inputs=inputs())
     row = next(row for row in output["findings"] if row["clause_id"] == "first")
     assert row["status"] == "NG"
-    assert row["diagnostic_points"] == [good]
+    assert row["diagnostic_points"][0] == good
+    assert [point["kind"] for point in row["diagnostic_points"]] == ["condition_failed", "diagnostic_unavailable"]
     assert row["diagnostic_rejected"] and not row["diagnostic_complete"]
+
+
+def test_document_diagnostic_requires_frozen_submission_and_wrong_original_identity():
+    witness = {"kind": "structure", "locator": '{"file_version_id":"peer","kind":"xlsx_cell","sheet":"封面","cell":"B3"}', "excerpt": "P-B"}
+    evidence = {"used": "structure", "required": "structure", "sources": [witness], "source_format": "xlsx", "prepared_format": "xlsx"}
+    missing = {"kind": "missing_document", "point_id": "draw", "document": "图纸", "part_number": "P-A", "checked_versions": ["file", "peer"], "sources": []}
+    wrong = {**missing, "kind": "wrong_document", "point_id": "plan", "document": "控制计划", "found_part_number": "P-B", "sources": [witness]}
+
+    def freeze(*points):
+        data = result(status="NG", evidence=evidence, evidence_file_version_ids=["file", "peer"], diagnostic_points=points, diagnostic_complete=True)
+        return validate_results([data], target=target(), inputs=inputs())["findings"][1]
+
+    assert [p["kind"] for p in freeze(missing, wrong)["diagnostic_points"]] == ["missing_document", "wrong_document"]
+    for rejected in ({**missing, "checked_versions": ["file", "foreign"]}, {**wrong, "found_part_number": "P-C"}, {**wrong, "sources": []}):
+        row = freeze(rejected, {**missing, "point_id": "independent"})
+        assert row["status"] == "NG"
+        assert [p["kind"] for p in row["diagnostic_points"]] == ["missing_document", "diagnostic_unavailable"]
+        assert row["diagnostic_complete"] is False
+
+
+def test_old_prose_or_supply_payload_never_authorizes_a_new_diagnostic_action():
+    row = validate_results(
+        [result(status="NG", suggestions="请补交报告", supply={"kind": "missing", "document": "报告"})],
+        target=target(),
+        inputs=inputs(),
+    )["findings"][1]
+    assert row["status"] == "NG"
+    assert [p["kind"] for p in row["diagnostic_points"]] == ["diagnostic_unavailable"]
+    assert "supply" not in row

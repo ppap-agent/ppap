@@ -11,9 +11,9 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from audit.contracts import AuditResultItem
+from audit.contracts import AuditResultItem, DiagnosticPoint
 
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
 _ENTRYPOINT = re.compile(r"^[a-zA-Z_]\w*:[a-zA-Z_]\w*$")
@@ -288,28 +288,41 @@ def _graded(checked: dict, rule: Mapping[str, Any]) -> dict:
     return checked
 
 
+_DIAGNOSTIC = TypeAdapter(DiagnosticPoint)
+
+
 def _validated_item(data: dict) -> dict:
-    """Reject an invalid optional projection, not the independently validated business finding."""
-    try:
-        return AuditResultItem.model_validate(data).model_dump(mode="json")
-    except ValidationError as exc:
-        if not all(error["loc"] and error["loc"][0] in {"diagnostic_points", "diagnostic_complete", "diagnostic_rejected"} for error in exc.errors()):
-            raise
-    legacy = {**data, "diagnostic_points": (), "diagnostic_complete": False, "diagnostic_rejected": True}
-    return AuditResultItem.model_validate(legacy).model_dump(mode="json")
+    """Preserve independent business findings and valid sibling points when a producer returns malformed diagnostics."""
+    points = data.get("diagnostic_points", ())
+    if not isinstance(points, (list, tuple)):
+        return AuditResultItem.model_validate({**data, "diagnostic_points": (), "diagnostic_complete": False, "diagnostic_rejected": True}).model_dump(mode="json")
+    valid: list[DiagnosticPoint] = []
+    rejected = data.get("diagnostic_rejected") is True
+    for point in points:
+        try:
+            valid.append(_DIAGNOSTIC.validate_python(point))
+        except ValidationError:
+            rejected = True
+    return AuditResultItem.model_validate({**data, "diagnostic_points": valid, "diagnostic_rejected": rejected}).model_dump(mode="json")
 
 
-def _freeze_points(row: dict, references: Sequence[str], rule_text: str) -> None:
+def _freeze_points(row: dict, references: Sequence[str], rule_text: str, target_version: str) -> None:
     """Accept only points supported by the *final* decision and this run's actual evidence."""
     points = row.get("diagnostic_points") or []
-    if not points and not row.get("diagnostic_complete"):
-        return
     observed = (row.get("evidence") or {}).get("sources") or []
     counts = Counter(point["point_id"] for point in points)
     valid_points = []
-    structured_defect = bool(row.get("supply") or row.get("supply_needs"))
+    structured_defect = False
     for point in points:
-        gap = point["kind"] in {"unread", "rule_underspecified", "blocked_by"}
+        kind = point["kind"]
+        if kind in {"execution_failed", "diagnostic_unavailable"}:
+            # Re-validation recomputes the host notice from validated business points.
+            continue
+        if kind in {"missing_document", "wrong_document"}:
+            scope = point["checked_versions"]
+            if not scope or target_version not in scope or len(scope) != len(set(scope)) or not set(scope) <= set(references):
+                continue
+        gap = kind in {"unread", "rule_underspecified", "blocked_by"}
         if counts[point["point_id"]] != 1 or not (row["status"] == "NG" or gap and row["status"] in {"UNABLE", "ERR"}):
             continue
         if point["kind"] in {"out_of_range", "rule_underspecified"} and point["rule_quote"] not in rule_text:
@@ -321,12 +334,29 @@ def _freeze_points(row: dict, references: Sequence[str], rule_text: str) -> None
                 break
             if source not in observed or not isinstance(loc, dict) or loc.get("file_version_id") not in references:
                 break
+            if kind == "missing_required_field" and loc["file_version_id"] != target_version:
+                break
+            if kind in {"missing_document", "wrong_document"} and loc["file_version_id"] not in point["checked_versions"]:
+                break
         else:
+            if kind == "wrong_document" and not any(
+                json.loads(source["locator"])["file_version_id"] != target_version and "".join(source["excerpt"].split()) == "".join(point["found_part_number"].split()) for source in point["sources"]
+            ):
+                continue
             valid_points.append(point)
             structured_defect |= not gap
-    complete = not row.get("diagnostic_complete") or row["status"] not in {"NG", "UNABLE", "ERR"} or (structured_defect if row["status"] == "NG" else bool(valid_points))
-    if len(valid_points) != len(points) or not complete or row.get("diagnostic_rejected"):
-        row.update(diagnostic_points=valid_points, diagnostic_complete=False, diagnostic_rejected=True)
+    producer_points = [p for p in points if p["kind"] not in {"execution_failed", "diagnostic_unavailable"}]
+    missing = (row["status"] == "NG" and not structured_defect) or (row["status"] == "UNABLE" and not valid_points)
+    rejected = bool(row.get("diagnostic_rejected") or len(producer_points) != len(valid_points))
+    if row["status"] == "ERR":
+        valid_points.append({"kind": "execution_failed", "point_id": "execution", "sources": []})
+    elif missing or rejected:
+        valid_points.append({"kind": "diagnostic_unavailable", "point_id": "execution", "sources": []})
+    row.update(
+        diagnostic_points=valid_points,
+        diagnostic_complete=bool(row.get("diagnostic_complete") and not rejected and not missing and row["status"] != "ERR"),
+        diagnostic_rejected=rejected,
+    )
 
 
 def validate_results(results: Sequence[AuditResultItem | dict], *, target: FrozenTarget, inputs: Sequence[FrozenInput]) -> dict:
@@ -367,7 +397,7 @@ def validate_results(results: Sequence[AuditResultItem | dict], *, target: Froze
                     raise ValueError("result_invalid_file_reference")
         rule = next(row for row in target.rules["rules"] if row.get("id") == clause)
         checked = _graded(checked, rule)
-        _freeze_points(checked, references, rule.get("rule_to_check") or "")
+        _freeze_points(checked, references, rule.get("rule_to_check") or "", target.file_version_id)
         by_clause[clause] = {**checked, "file_version_id": target.file_version_id, "evidence_file_version_ids": list(references)}
     findings, coverage = [], []
     for clause in clause_ids(target.rules):
@@ -386,6 +416,7 @@ def validate_results(results: Sequence[AuditResultItem | dict], *, target: Froze
                     "item": "",
                     "priority": "",
                     "suggestions": "Checker returned no result.",
+                    "diagnostic_points": [{"kind": "execution_failed", "point_id": "execution", "sources": []}],
                     "evidence_file_version_ids": [target.file_version_id],
                 }
             )

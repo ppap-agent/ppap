@@ -32,7 +32,7 @@ from audit.checker_lib.uaes.tables import open_tables, required_section, sheet_e
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
 from audit.clauses import Finish, Verdict
-from audit.contracts import EvidenceSource, GroupContextInput
+from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.tools.batch import candidate_files, original_name, version_of
@@ -838,9 +838,10 @@ class PlanFacts(TableRead):
         if not files:
             self.need(label)
             return None, f"同批次没有{label}"
-        same, other, unknown, found = [], [], [], []
+        same, other, unknown = [], [], []
+        found: list[tuple[str, EvidenceSource]] = []
         for item in files:
-            parts = self.parts_of(ctx, item, document)
+            parts, anchors = self.parts_of(ctx, item, document)
             name = original_name(item)
             if parts == {mine}:
                 same.append(item)
@@ -848,7 +849,7 @@ class PlanFacts(TableRead):
                 unknown.append(f"{name}（件号不唯一：{'、'.join(sorted(parts))}）")
             elif parts:
                 other.append(f"{name}（零件号{'、'.join(sorted(parts))}）")
-                found += sorted(parts)
+                found.extend((part, anchor) for part, anchor in anchors if part in parts)
             else:
                 unknown.append(name)
         if len(same) > 1:
@@ -857,10 +858,10 @@ class PlanFacts(TableRead):
             return same[0], ""
         if unknown:
             raise unable(f"同批次{label}{'、'.join(unknown)}未能读出零件号，尚不能确认是否与本控制计划（{mine}）同零件号，需人工复核。")
-        self.need(label, part=mine, found=found[0])
+        self.wrong_documents(label, mine, found)
         return None, f"源错配：同批次{label}{'、'.join(other)}与本控制计划零件号{mine}不同，没有同零件号的{label}"
 
-    def parts_of(self, ctx: RuleContext, item: Any, document: Any) -> set[str]:
+    def parts_of(self, ctx: RuleContext, item: Any, document: Any) -> tuple[set[str], list[tuple[str, EvidenceSource]]]:
         """Only the document's explicit identity role establishes its submitted part."""
         aliases = dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"]
         with self.reading(item, document.PDF_SPECS, tuple(sheet.canonical_name for sheet in document.DOCUMENT[0])):
@@ -868,6 +869,7 @@ class PlanFacts(TableRead):
             # A purchase plan without the optional PGQP1 sheet can still identify itself on its cover.
             sheets = sheets or [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
             parts = set()
+            anchors: list[tuple[str, EvidenceSource]] = []
             for sheet in sheets:
                 ends = []
                 for section in document.DOCUMENT[1]:
@@ -878,8 +880,12 @@ class PlanFacts(TableRead):
                             raise
                 # Without a readable detail table retain explicit header facts; never scan unlabelled IDs.
                 end = min(ends) - 1 if ends else None
-                parts.update(_parts(value for value, _ in self._fields(sheet, aliases, stop=end)))
-            return parts
+                for value, where in self._fields(sheet, aliases, stop=end):
+                    parsed = _parts((value,))
+                    parts.update(parsed)
+                    if parsed == {value.strip()}:
+                        anchors.extend((value.strip(), anchor) for anchor in self.anchor(where))
+            return parts, anchors
 
     @staticmethod
     def pdf_text(item: Any) -> str:
@@ -1251,7 +1257,7 @@ class PlanFacts(TableRead):
         for kind, (label, layout) in kinds.items():
             if not self.batch_files(kind):
                 continue
-            previous = tuple(self.supply_needs)
+            previous = tuple(self.document_points)
             try:
                 item, why = self.counterpart(ctx, kind, label, layout, mine)
             except GuardStop as stop:
@@ -1262,7 +1268,7 @@ class PlanFacts(TableRead):
             finally:
                 if kind not in required:
                     # An optional attachment does not create or erase a required supply request.
-                    self.supply_needs[:] = previous
+                    self.document_points[:] = previous
             if item is None:
                 if kind in required:
                     missing.append(why)
@@ -1448,14 +1454,25 @@ class PlanFacts(TableRead):
             suffix = Path(str(item.file_url)).suffix.lower()
             try:
                 if suffix == ".pdf":
-                    pages = drawing_pages(item, read_image=self.transcribe, witness=self.facts.reads.record, cache=self.__dict__.setdefault("_drawing_pages", {}), until_drawing=True)
+                    pages = drawing_pages(
+                        item, read_image=self.transcribe, witness=self.facts.reads.record, cache=self.__dict__.setdefault("_drawing_pages", {}), until_drawing=True, located_roles=True
+                    )
                     kind, numbers, where, field = drawing_identity(pages)
                     cache[key] = (kind, numbers, field if kind == "drawing" else where)
+                    if kind == "drawing":
+                        record = next(page for page in pages if page["kind"] == "drawing")
+                        anchor = record.get("sites", {}).get("part_number" if record.get("part_field") else "number")
+                        if anchor:
+                            self._drawing_identity_sites()[key] = [(number, anchor) for number in numbers]
                 elif suffix in {".xlsx", ".xlsm", ".xls"}:
-                    data = self._drawing_spreadsheet(ctx, item)
+                    places: dict[str, list[tuple[str, Place]]] = {}
+                    data = self._drawing_spreadsheet(ctx, item, places=places)
                     numbers = drawing_parts(data["part"], data["drawing_number"], part_field=bool(data["part_label"]))
                     field = "物料编号/零件号" if data["part_label"] else "图号（没有物料编号/零件号栏）"
                     cache[key] = ("drawing", numbers, field) if len(numbers) == 1 else ("open", set(), f"{original_name(item)}的{field}未能唯一读出")
+                    if len(numbers) == 1:
+                        role = "part" if data["part_label"] else "drawing_number"
+                        self._drawing_identity_sites()[key] = [(value, anchor) for value, place in places.get(role, ()) if "".join(value.split()) in numbers for anchor in self.anchor(place)]
                 else:
                     cache[key] = ("open", set(), f"{original_name(item)}不是可读取标题栏的格式")
             except GuardStop as stop:
@@ -1464,6 +1481,12 @@ class PlanFacts(TableRead):
                     raise
                 cache[key] = ("open", set(), stop.message)
         return cache[key]
+
+    def _drawing_identity_sites(self) -> dict[str, list[tuple[str, EvidenceSource]]]:
+        return self.__dict__.setdefault("_drawing_identity_evidence", {})
+
+    def wrong_drawings(self, part: str, drawings: list[AuditInput]) -> None:
+        self.wrong_documents("图纸", part, (candidate for item in drawings for candidate in self._drawing_identity_sites().get(version_of(item), ())))
 
     def drawing_inventory(self, ctx, *, columns):
         """One same-part independent drawing with an explicitly complete native inventory; a drawing of this round is of
@@ -1489,7 +1512,7 @@ class PlanFacts(TableRead):
                 return False, f"同批次未提交图纸独立文件{lists}。", []
             if all(identities[item.audit_id][0] == "drawing" and "".join(mine.split()) not in identities[item.audit_id][1] for item in drawings):
                 others = [(original_name(item), sorted(identities[item.audit_id][1]), identities[item.audit_id][2]) for item in drawings]
-                self.need("图纸", part=mine, found=others[0][1][0])
+                self.wrong_drawings(mine, drawings)
                 listed = "、".join(f"“{title}”（{field}{'、'.join(parts)}）" for title, parts, field in others)
                 return False, f"同批次没有物料编号“{mine}”的图纸独立文件：同批图纸{listed}与控制计划物料编号不同{lists}，请提交本零件的图纸。", []
         if len(ids[0]) != 1:

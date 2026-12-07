@@ -12,7 +12,3 @@ class UnknownFact(Exception):
 
 class MissingFact(Exception):
     """An observed complete structure lacks a required literal fact."""
-
-    def __init__(self, message, *, need=None):
-        super().__init__(message)
-        self.need = need

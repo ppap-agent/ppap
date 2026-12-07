@@ -82,7 +82,7 @@ def test_each_plan_has_to_pass_once_when_another_has_no_outgoing_inspection(tmp_
     result = clause_4(target, group(("测量系统分析评价", [target]), ("控制计划", [inactive, active])))
     assert result.status == "NG"
     assert "plan-two.xlsx" in result.suggestions and "plan-one.xlsx" not in result.suggestions
-    assert result.supply and result.supply.document == "Kappa报告"
+    assert any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points) and next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "Kappa报告"
 
 
 @pytest.mark.parametrize("note", [None, "valid", "changed", "corrupt"])
@@ -226,7 +226,10 @@ def test_unread_control_plan_does_not_mask_independent_outgoing_inspection(tmp_p
     assert "计划附件.pdf" in result.suggestions and "reference.pdf" not in result.suggestions
     if expected == "NG":
         assert "出货检验" in result.suggestions
-        assert result.supply and result.supply.document == "Kappa报告"
+        assert (
+            any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
+            and next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "Kappa报告"
+        )
         assert result.evidence and any(e.excerpt == "出货检验" for e in result.evidence.sources)
 
 
@@ -287,8 +290,12 @@ def test_repeated_kappa_gaps_keep_every_location_beyond_the_evidence_budget(tmp_
         ],
     )
     result = clause_4(target, group(("测量系统分析评价", [target]), ("控制计划", [plan])))
-    assert result.status == "NG" and result.supply and result.supply.document == "Kappa报告"
-    assert result.supply.part_number == "F123456789"
+    assert (
+        result.status == "NG"
+        and any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
+        and next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "Kappa报告"
+    )
+    assert next(p.part_number for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == "F123456789"
     assert result.suggestions.count("Kappa独立文件") == 1
     assert "“控制计划A”第3–92行（出货检验／人工）" in result.suggestions
     assert "“控制计划B”第3、5行（出货检验／人工）" in result.suggestions
@@ -451,7 +458,7 @@ def test_msa_3_and_6_cover_every_pgqp1_entry_not_just_the_read_page(tmp_path, mo
     for entry in (clause_3, clause_6):
         result = entry(target, group(("测量系统分析评价", [target]), ("E12", [plan])))
         assert result.status == ("PASS" if complete else "UNABLE"), result.suggestions
-        assert result.supply is None
+        assert not any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
         if not complete:
             assert any("第2页未能定位表格" in d.message for d in result.evidence.diagnostics)
 

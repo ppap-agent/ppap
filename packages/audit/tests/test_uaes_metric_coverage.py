@@ -118,11 +118,11 @@ def test_unread_submitted_plan_or_drawing_is_not_a_missing_one(tmp_path):
     path = source(tmp_path / "renamed.xlsx", {"能力认证报告": report()})
     absent = directory_marked_records(path)
     assert absent.status == "NG"
-    assert absent.supply is not None and absent.supply.kind == "missing"
+    assert any(p.kind == "missing_document" for p in absent.diagnostic_points)
     known_plan = directory_marked_records(path, GroupContextInput(unavailable_files={"submitted-but-unread": "E12"}))
-    assert known_plan.status == "ERR" and known_plan.supply is None
+    assert known_plan.status == "ERR" and not any(p.kind in {"missing_document", "wrong_document"} for p in known_plan.diagnostic_points)
     unknown_source = complete_key_agreement(path, GroupContextInput(unavailable_files={"submitted-but-unread": "unknown"}))
-    assert unknown_source.status == "UNABLE" and unknown_source.supply is None
+    assert unknown_source.status == "UNABLE" and not any(p.kind in {"missing_document", "wrong_document"} for p in unknown_source.diagnostic_points)
 
 
 def test_native_study_cites_measured_index_not_only_the_directory(tmp_path):
@@ -493,7 +493,7 @@ def test_partial_related_pgqp1_cannot_close_coverage_or_erase_a_witness(tmp_path
     monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: ({(0, r, c): (1, [10, 10, 30, 30]) for r in range(1, 6) for c in range(1, 6)}, 1.0))
     outcome = clause_entry(target, audit_batch(E12=original))
     assert outcome.status == expected, outcome.suggestions
-    assert outcome.supply is None
+    assert not any(p.kind in {"missing_document", "wrong_document"} for p in outcome.diagnostic_points)
     if not complete:
         assert any("第2页未能定位表格" in item.message for item in outcome.evidence.diagnostics)
     if expected == "NG":
@@ -504,7 +504,7 @@ def test_missing_pgqp1_uses_the_documented_directory_part_for_both_clauses(tmp_p
     target = source(tmp_path / "study.xlsx", {"目录": [["零件号", "Valve-X"], ["特性名称"], ["阀芯外径"]], "研究": report()})
     for entry in (directory_marked_records, directory_and_record_coverage):
         outcome = entry(target)
-        assert outcome.status == "NG" and outcome.supply.part_number == "Valve-X"
+        assert outcome.status == "NG" and next(p.part_number for p in outcome.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == "Valve-X"
 
 
 @pytest.mark.parametrize(("complete", "reaction", "expected"), [(True, None, "PASS"), (False, None, "UNABLE"), (False, "隔离复验", "PASS")])

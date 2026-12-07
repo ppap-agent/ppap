@@ -1,13 +1,12 @@
 """Render an already accepted, frozen per-file machine result as a PDF: a cover and ten chapters."""
 
-import json
 import re
 from collections.abc import Iterator
 from datetime import datetime
 from html import escape
 from zoneinfo import ZoneInfo
 
-from documents.diagnostic_actions import report_checks, supply_obligations
+from documents.diagnostic_actions import report_checks
 from documents.location import location_label
 from documents.report_layout import Chapter, Table, chapter_title, dash, render_report, text
 
@@ -84,35 +83,6 @@ def _code(check: dict) -> str:
 def _semantic(check: dict) -> dict:
     semantic = ((check.get("finding") or {}).get("locator") or {}).get("semantic")
     return semantic if isinstance(semantic, dict) else {}
-
-
-def _supply_identity(source: dict, check: dict, need: dict) -> tuple[str, ...] | None:
-    """Identity for this frozen report; weak legacy scope is never a part number."""
-    part = need.get("part_number")
-    if need["kind"] == "missing":
-        if part:
-            return ("missing", need["document"], part)
-        if not _semantic(check).get("supply_needs"):
-            for evidence in check["evidence"]:
-                if locator := evidence.get("locator"):
-                    return ("legacy_missing", need["document"], evidence["file_version_id"], json.dumps(locator, sort_keys=True))
-            return ("legacy_missing", need["document"], source["audit"]["file_version_id"], "")
-    elif part and (wrong := need.get("found_file_version_id")):
-        return ("source_mismatch", need["document"], part, wrong, need.get("found_part_number") or "")
-    return None
-
-
-def _report_supplies(source: dict) -> list[dict]:
-    needs: list[dict] = []
-    identified = set()
-    for _number, check in _failed(source["audit"]):
-        for need in supply_obligations(check, visible_file_ids=source["originals"]):
-            key = _supply_identity(source, check, need)
-            if key is None or key not in identified:
-                needs.append(need)
-                if key is not None:
-                    identified.add(key)
-    return needs
 
 
 def _level(check: dict) -> str | None:
@@ -301,23 +271,8 @@ def _problems(source: dict, levels: set) -> list:
     return blocks
 
 
-def _wrong_source(source: dict, need: dict) -> str:
-    version = need.get("found_file_version_id")
-    filename = source["originals"].get(version)
-    part = need.get("found_part_number")
-    if not filename:
-        return f"原件零件号 {part}" if version and part else ""
-    return f"《{filename}》" + (f"（原件零件号 {part}）" if part else "")
-
-
-def _supply_line(source: dict, supply: dict) -> str:
-    document, part = supply["document"], supply.get("part_number")
-    if supply["kind"] == "missing":
-        return f"补交：零件号 {part} 的《{document}》" if part else f"补交：《{document}》"
-    action = f"换交：《{document}》（零件号 {part}）" if part else f"换交：《{document}》"
-    if original := _wrong_source(source, supply):
-        action += f"，当前错件：{original}"
-    return action
+def _report_supplies(source: dict) -> dict[tuple[str, ...], str]:
+    return {identity: action for _number, check in _failed(source["audit"]) for action, identity, _location in _ng_actions(source, check) if identity[0] == "document"}
 
 
 def _register(source: dict) -> list:
@@ -328,7 +283,7 @@ def _register(source: dict) -> list:
         "<p class='meta'>「待审核」项未计为 PASS，不计入 A / B / C 与问题总数，须对照原件人工审核。</p>",
     ]
     supplies = _report_supplies(source)
-    lines = [f"<p>{text(_supply_line(source, supply))}</p>" for supply in supplies] or ["<p>本次没有需补交或换交的关联文件。</p>"]
+    lines = [f"<p>{text(action)}</p>" for action in supplies.values()] or ["<p>本次没有已核实的补交或换交要求。</p>"]
     blocks.append("<h3>需补交文件清单</h3>" + "".join(lines))
     return blocks
 
@@ -340,76 +295,30 @@ def _plain(value: str) -> str:
 
 
 def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...], str]]:
-    """Project actionable findings with their own locations; legacy results keep their existing projection."""
+    """Render only verified actions; never infer an edit from an old finding or from prose."""
     actions: list[tuple[str, tuple[str, ...], str]] = []
     target = source["audit"]["file_version_id"]
-    rule = check["rule_item"]
-    identity: tuple[str, ...]
-    semantic = _semantic(check)
-    projected = check.get("diagnostic_actions", ())
-    points = semantic.get("diagnostic_points")
-    raw_points = {p["point_id"]: p for p in points if isinstance(p, dict) and isinstance(p.get("point_id"), str)} if isinstance(points, list) else {}
-    migrated_fields = set()
-    for row in projected:
-        # Registered impacts, system rereads and policy questions are visible in the
-        # result, not supplier remediation. Existing supply grouping is handled below.
-        if row["action_kind"] not in {"complete_field", "verify"}:
+    clause_id = check["rule_item"]["id"]
+    points = {p["point_id"]: p for p in _semantic(check).get("diagnostic_points") or () if isinstance(p, dict) and isinstance(p.get("point_id"), str)}
+    for row in check.get("diagnostic_actions", ()):
+        if row["action_kind"] not in {"complete_field", "verify", "supply"}:
             continue
+        point = points[row["point_id"]]
         locations = [f"{source['originals'][e['file_version_id']]} · {location_label(e['locator'])}" for e in row["sources"]]
-        if row["action_kind"] == "complete_field":
-            field = raw_points[row["point_id"]]["field"]
-            migrated_fields.add((field, json.dumps(row["sources"][0]["locator"], sort_keys=True)))
-            identity = ("missing_required_field", rule["id"], field, target, row["point_id"])
-        else:
-            identity = ("diagnostic", target, rule["id"], row["point_id"])
         position = "；".join(dict.fromkeys(locations))
-        actions.append((row["instruction"], identity, f"需核对的原件：{position}" if row["action_kind"] == "verify" else position))
-    for point in semantic.get("field_findings") or ():
-        if not isinstance(point, dict) or point.get("kind") != "missing_required_field":
-            continue
-        field, locator = point.get("field"), point.get("locator")
-        if not isinstance(field, str) or not field or not isinstance(locator, dict):
-            continue
-        if not any(e["file_version_id"] == target and e.get("locator") == locator for e in check["evidence"]):
-            continue
-        location = f"{source['originals'][target]} · {location_label(locator)}"
-        identity = ("missing_required_field", rule["id"], field, json.dumps(locator, sort_keys=True))
-        if (field, identity[-1]) not in migrated_fields:
-            actions.append((f"增补：在「{location}」写明{field}", identity, location))
-    supply_actions = [row["instruction"] for row in projected if row["action_kind"] == "supply"]
-    for index, supply in enumerate(supply_obligations(check, visible_file_ids=source["originals"])):
-        document, part = supply["document"], supply.get("part_number")
-        prefix = f"增补零件号 {part} 的" if part else "增补"
-        if supply["kind"] == "missing":
-            action = f"{prefix}《{document}》"
+        if row["action_kind"] == "supply":
+            # Only a known full part and document role identify a shared obligation in this round.
+            if part := point.get("part_number"):
+                wrong_versions = tuple(sorted({e["file_version_id"] for e in row["sources"] if e["file_version_id"] != target})) if row["kind"] == "wrong_document" else ()
+                identity = ("document", row["kind"], point["document"], part, *wrong_versions)
+            else:
+                identity = ("document", target, clause_id, row["point_id"])
+            actions.append((row["instruction"], identity, position or "本次提交的文件集"))
+        elif row["action_kind"] == "complete_field":
+            actions.append((row["instruction"], ("missing_required_field", clause_id, point["field"], target, row["point_id"]), position))
         else:
-            match = prefix if part else "增补与被审文件零件号一致的"
-            wrong = _wrong_source(source, supply) or f"本批零件号不一致的《{document}》"
-            action = f"{match}《{document}》，删除{wrong}"
-        # When the obligation is not uniquely bound, it must not collapse
-        # with an identically worded request from another check or position.
-        identity = _supply_identity(source, check, supply) or ("unbound_supply", check["rule_item"]["id"], str(index))
-        if index < len(supply_actions):
-            actions.append((supply_actions[index], identity, "本次提交的文件集"))
-        else:
-            actions.append((action, identity, _first_location(source, check)))
-    if actions:
-        return actions
-    if semantic.get("diagnostic_schema_version") is not None:
-        # With structured observations but no verified edit target, do not turn a
-        # read gap, hidden source or future point type into a supplier edit.
-        return []
-    current = _plain((check.get("finding") or {}).get("suggestions") or "")
-    # One executable sentence (PRD §2.11 六): the 审核项 names the requirement; its full clause text stays in 依据 and chapter 九.
-    requirement = rule.get("category") or rule["id"]
-    if any(e["file_version_id"] != source["audit"]["file_version_id"] for e in check["evidence"]):
-        # A reference is evidence, not an instruction to edit it. No target or replacement value is bound here.
-        action = f"对照审核项「{requirement}」的原件记录，查明哪一处需要整改"
-    else:
-        action = f"增补：在「{_first_location(source, check)}」补齐审核项「{requirement}」要求的内容"
-    action += f"（现状：{current.rstrip('。')}）" if current else ""
-    # A common label, message or source position is not proof of a shared obligation.
-    return [(action, ("unbound_clause", rule["id"]), _first_location(source, check))]
+            actions.append((row["instruction"], ("diagnostic", target, clause_id, row["point_id"]), f"需核对的原件：{position}"))
+    return actions
 
 
 def _warning_action(warning: dict) -> str:
@@ -427,8 +336,8 @@ def _warning_action(warning: dict) -> str:
 def _remediation_items(source: dict) -> list[dict]:
     """Every problem as a remediation point, ordered by priority and then by the clause order of the file.
 
-    One action is one point: problems that call for the same action at the same place share it and list
-    every basis. A precheck request for a file an NG already asks to supply joins that NG's point."""
+    One obligation is one point with all its bases. Precheck has its own input scope;
+    similar warning prose is not proof that it refers to the same obligation."""
     items: list[dict] = []
     by_action: dict[tuple[str, ...], dict] = {}
 
@@ -456,20 +365,6 @@ def _remediation_items(source: dict) -> list[dict]:
     for warning in _warnings(source):
         basis, self_check = f"预检 {warning['code']} {warning['title']}", f"预检 {warning['code']}「{warning['title']}」不再出现"
         action = _warning_action(warning)
-        if warning["code"] == "W01" and warning.get("scope") == "file":
-            if match := _W01_MISSING.match(warning["problem"]):
-                _wording, document, part = match.groups()
-                key: tuple[str, ...]
-                if part:
-                    key = ("missing", document, part.strip())
-                elif warning["location"] == source["filename"]:
-                    key = ("legacy_missing", document, source["audit"]["file_version_id"], "")
-                else:
-                    key = ()
-                if owner := by_action.get(key):
-                    owner["basis"].append(basis)
-                    owner["self_check"].append(self_check)
-                    continue
         add("C", warning["location"], action, basis, self_check)
     order = (*LEVELS, None)
     return sorted(items, key=lambda item: order.index(item["level"]))

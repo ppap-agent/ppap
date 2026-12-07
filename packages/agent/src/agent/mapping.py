@@ -215,28 +215,12 @@ def checker_response(
                 semantic["fact_questions"] = [question.model_dump(mode="json") for question in matched_result.fact_questions if question.file_version_id == target.file_version_id]
                 if matched_result.fact_evaluation is not None and matched_result.fact_evaluation.file_version_id == target.file_version_id:
                     semantic["fact_evaluation"] = matched_result.fact_evaluation.model_dump(mode="json")
-            # Only an unfinished or failed clause can ask for another original.
-            if matched_result and matched_result.status in {"UNABLE", "NG"}:
-                obligations = []
-                for need in (matched_result.supply, *matched_result.supply_needs):
-                    if need is not None and need not in obligations:
-                        obligations.append(need)
-                if obligations:
-                    semantic["supply"] = obligations[0].model_dump(mode="json", exclude_none=True)
-                    if len(obligations) > 1:
-                        semantic["supply_needs"] = [need.model_dump(mode="json", exclude_none=True) for need in obligations]
-            if matched_result and status == "NG" and matched_result.field_findings:
-                fields = []
-                for point in matched_result.field_findings:
-                    anchor = _public_source(point.checked_at, fallback_version=target.file_version_id, file_facts=file_facts, frozen_sha256=frozen_sha256)
-                    # An evidence reference is not authority to edit another file.
-                    if anchor is not None and anchor in sources and anchor["file_version_id"] == target.file_version_id:
-                        fields.append({"kind": point.kind, "field": point.field, "locator": anchor["locator"]})
-                if len(fields) == len(matched_result.field_findings):
-                    semantic["field_findings"] = fields
-            if matched_result and matched_result.diagnostic_points and status in {"NG", "UNABLE"}:
+            # This marker describes the execution contract, not the presence of evidence.
+            semantic["diagnostic_schema_version"] = "1"
+            if status in {"NG", "UNABLE", "ERR"}:
+                proposed = matched_result.diagnostic_points if matched_result else ()
                 points = _checked_diagnostic_points(
-                    matched_result.diagnostic_points,
+                    proposed,
                     status=status,
                     target_version=target.file_version_id,
                     rule_text=str(semantic["rule_text"]),
@@ -244,10 +228,13 @@ def checker_response(
                     file_facts=file_facts,
                     frozen_sha256=frozen_sha256,
                 )
-                if points:
-                    semantic["diagnostic_schema_version"] = "1"
-                    semantic["diagnostic_points"] = points
-                    semantic["diagnostic_complete"] = matched_result.diagnostic_complete and len(points) == len(matched_result.diagnostic_points)
+                bound = len(points) == len(proposed)
+                if not points or not bound:
+                    notice = "execution_failed" if status == "ERR" else "diagnostic_unavailable"
+                    if not any(point["kind"] == notice for point in points):
+                        points.append({"kind": notice, "point_id": "execution", "sources": []})
+                semantic["diagnostic_points"] = points
+                semantic["diagnostic_complete"] = bool(proposed and bound and matched_result and matched_result.diagnostic_complete)
             # Level and its override are report facts; the verdict is unchanged.
             if matched_result and matched_result.status == "NG" and status == "NG":
                 if matched_result.severity:
@@ -615,7 +602,7 @@ def _public_source(source, *, fallback_version: str, file_facts: Mapping[str, tu
 def _checked_diagnostic_points(
     points: tuple[DiagnosticPoint, ...],
     *,
-    status: Literal["NG", "UNABLE"],
+    status: Literal["NG", "UNABLE", "ERR"],
     target_version: str,
     cited: list[dict],
     rule_text: str = "",
@@ -626,7 +613,9 @@ def _checked_diagnostic_points(
     counts = Counter(point.point_id for point in points)
     published = []
     for point in points:
-        if counts[point.point_id] != 1 or status == "UNABLE" and point.kind not in {"blocked_by", "unread", "rule_underspecified"}:
+        if counts[point.point_id] != 1 or status == "UNABLE" and point.kind not in {"blocked_by", "unread", "rule_underspecified", "diagnostic_unavailable"}:
+            continue
+        if point.kind in {"missing_document", "wrong_document"} and (target_version not in point.checked_versions or not set(point.checked_versions) <= file_facts.keys()):
             continue
         if point.kind in {"rule_underspecified", "out_of_range"} and point.rule_quote not in rule_text:
             continue

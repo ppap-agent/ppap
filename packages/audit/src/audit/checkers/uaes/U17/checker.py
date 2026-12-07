@@ -3,7 +3,6 @@
 import re
 import unicodedata
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 
 from audit.checker_lib.uaes.diagnostic_sites import occurrence
@@ -41,11 +40,11 @@ from audit.checker_lib.uaes.resources.warrant import (
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS
 from audit.checker_lib.uaes.warrant import ReferenceIssue, WarrantFacts, read_form
 from audit.clauses import Verdict, clause, na, ng
-from audit.contracts import DiagnosticPoint, EvidenceSource, MismatchPoint, SupplyNeed, UnreadPoint
+from audit.contracts import DiagnosticPoint, EvidenceSource, MismatchPoint, UnreadPoint
 from audit.engine.rule_engine import Decision, GuardStop
 from audit.engine.rule_engine.context import unable as unread_field
 from audit.kinds import PpapDocumentType
-from audit.tools.audit_diagnostics import condition_failure, diagnosed
+from audit.tools.audit_diagnostics import condition_failure, diagnosed, missing_document, wrong_document
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name
 from audit.tools.compare import compact
 from audit.tools.form_fields import FormFields, filled, presence, selected
@@ -440,7 +439,7 @@ def clause_6(source: WarrantFacts) -> Verdict:
             missing_approval = ng(
                 "零件提交保证书未获偏差即提交：" + ("勾选“否”（不满足所有要求）" if verdict is False else "、".join(rejected)) + "，同批次没有顾客工程批准或偏差许可。",
                 None,
-                supply=SupplyNeed(kind="missing", document="顾客工程批准或偏差许可"),
+                diagnostic_points=(missing_document("顾客工程批准或偏差许可"),),
             )
             return diagnosed(missing_approval, *points, complete=not unknown)
         if filled_results.status != "PASS":
@@ -490,7 +489,6 @@ def clause_7(source: WarrantFacts) -> Verdict:
     matched: list[str] = []
     mismatches: list[DiagnosticPoint | None] = []
     errors = ["同批次另有未能读取的原件，不能核全控制计划"] if unavailable_plan else []
-    supply = None
 
     def unique(
         entries: list[tuple[str, Place]], key: Callable[[str], str], label: str, document: str, cite: Callable[[Place], EvidenceSource | None]
@@ -536,8 +534,11 @@ def clause_7(source: WarrantFacts) -> Verdict:
                 if identified is not None and number is not None:
                     theirs, where, actual = identified
                     if _identity(number) != _identity(theirs):
-                        supply = supply or SupplyNeed(kind="source_mismatch", document="控制计划", part_number=number, found_part_number=theirs)
-                        mismatches.append(mismatch("customer_part_number", "零件号", number, theirs, actual))
+                        if actual:
+                            basis = source.sources_for("customer_part_number")
+                            mismatches.append(wrong_document("控制计划", part_number=number, found=theirs, source=actual, expected=basis[0] if len(basis) == 1 else None))
+                        else:
+                            mismatches.append(None)
                         failures.append(f"客户零件号“{number}”与{where}零件号“{theirs}”不一致（比对源错配）")
                 named = unique(header["name"], compact, "零件名称", document, cite)
                 if named is None or name is None:
@@ -579,4 +580,4 @@ def clause_7(source: WarrantFacts) -> Verdict:
         failed=defect + ("。另未核实：" + "；".join(unsure) if unsure else "") + "。",
         unknown="；".join(unsure) + "，需人工判断。",
     )
-    return explain_fields(replace(result, supply=supply), fields, source, extra=mismatches, complete=not unsure)
+    return explain_fields(result, fields, source, extra=mismatches, complete=not unsure)

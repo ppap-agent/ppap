@@ -47,9 +47,9 @@ from audit.checker_lib.uaes.resources.material_list import (
 )
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.clauses import Verdict, clause, na, ng, ok, unable
-from audit.contracts import DiagnosticPoint, MismatchPoint, MissingFieldPoint, SupplyNeed, UnreadPoint
+from audit.contracts import DiagnosticPoint, MismatchPoint, MissingFieldPoint, UnreadPoint
 from audit.engine.rule_engine import Decision, GuardStop
-from audit.tools.audit_diagnostics import condition_failure, diagnosed, visual_witnesses
+from audit.tools.audit_diagnostics import condition_failure, diagnosed, missing_document, visual_witnesses, wrong_document
 from audit.tools.batch import candidate_files, counterpart_kind_matches, original_name
 from audit.tools.compare import all_of, compact, match_by_keys, missing
 from audit.tools.label_binding import bind_label
@@ -309,7 +309,7 @@ def clause_3(form: MaterialList) -> Verdict:
     sheet = sheets[0]
     refs = candidate_files(form.batch, form.doc.file_version_id, DRAWING, customer="UAES")
     if not refs.items:
-        return ng("同批次没有图纸独立文件。", None, supply=SupplyNeed(kind="missing", document="图纸"))
+        return ng("同批次没有图纸独立文件。", None, diagnostic_points=(missing_document("图纸"),))
     part = form.field_value(ctx, sheet, "零件号", PART_NUMBER)
 
     def own_site(aliases):
@@ -344,12 +344,17 @@ def clause_3(form: MaterialList) -> Verdict:
     if not same:
         if unknown:
             return unable("尚不能确认图纸类型或本件零件号：" + "、".join(unknown) + lists + "。", None)
-        need = SupplyNeed(kind="missing", document="图纸", part_number=part)
+        need = missing_document("图纸", part_number=part)
         if not drawings:
-            return ng("同批次没有图纸独立文件" + lists + "。", None, supply=need)
+            return ng("同批次没有图纸独立文件" + lists + "。", None, diagnostic_points=(need,))
         details = "；".join(f"{r['where']} {r['part_basis']}“{r['part']}”" for r in drawings)
-        points = [mismatch("part", "零件号", part, r["part"], own_site(PART_NUMBER), r.get("sites", {}).get("part_number" if r.get("part_field") else "number")) for r in drawings]
-        return diagnosed(ng(f"比对源错配：清单零件号“{part}”；{details}。没有同号图纸，未比较零件名称{lists}。", None, supply=need), *points, complete=True)
+        wrong_points: list[DiagnosticPoint | None] = [
+            wrong_document("图纸", part_number=part, found=r["part"], source=anchor, expected=own_site(PART_NUMBER))
+            if (anchor := r.get("sites", {}).get("part_number" if r.get("part_field") else "number"))
+            else None
+            for r in drawings
+        ]
+        return diagnosed(ng(f"比对源错配：清单零件号“{part}”；{details}。没有同号图纸，未比较零件名称{lists}。", None), *wrong_points, complete=True)
     # Project and designation cannot obscure an already established wrong-number source.
     try:
         project = form.field_value(ctx, sheet, "UAES项目编号", PROJECT)

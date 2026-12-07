@@ -1073,7 +1073,7 @@ class Rows(TableRead):
         column = columns[id(sheet.ws)]
         return (str(self.raw(sheet, item.row, column) or "").strip(), column) if column else ("", None)
 
-    def header_parts(self, sheet, stop):
+    def header_parts(self, sheet, stop, *, sites=None):
         """Only a part-number field above the actual table, never unrelated codes or values in other files."""
         _, cols = sheet_extent(sheet)
         parts = set()
@@ -1101,7 +1101,9 @@ class Rows(TableRead):
                 else:
                     col = right
             if number := _number_field(value):
-                self.cite(sheet, row, col)
+                source = self.facts.cite(sheet, row, col)
+                if sites is not None:
+                    sites.append((number, source))
                 parts.add(number)
         return parts
 

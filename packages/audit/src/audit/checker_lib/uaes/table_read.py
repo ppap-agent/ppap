@@ -1,6 +1,6 @@
 """Source-scoped operations on frozen table originals. No clause or customer decision is dispatched here."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import replace
 from typing import Any, Literal, TypeVar
@@ -14,10 +14,11 @@ from audit.checker_lib.excel import load_workbook
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.tables import TableFacts, open_tables
 from audit.clauses import Finish, Verdict
-from audit.contracts import AuditInput, GroupContextInput, SupplyNeed
+from audit.contracts import AuditInput, EvidenceSource, GroupContextInput, MissingDocumentPoint, WrongDocumentPoint
 from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.engine.rule_engine.fluent import Row
+from audit.tools.audit_diagnostics import missing_document, wrong_document
 from audit.tools.audit_ir import FieldFact, read_field
 
 
@@ -29,7 +30,7 @@ class TableRead:
         self.scope = facts.scope
         self.target = batch.by_audit_id[doc.file_version_id]
         self._formulas: dict[str, Any] = {}
-        self.supply_needs: list[SupplyNeed] = []
+        self.document_points: list[MissingDocumentPoint | WrongDocumentPoint] = []
 
     def batch_files(self, *kinds: str) -> list[AuditInput]:
         return list({item.audit_id: item for kind in kinds for item in self.batch.get_files_by_type(kind) if item.audit_id != self.target.audit_id}.values())
@@ -76,17 +77,21 @@ class TableRead:
         """The file a PDF text reader opens for this file (or `item`); scanned pages transcribed into it are noted in the basis."""
         return self.facts.readable_path(item or self.target)
 
-    def need(self, document: str, *, part: str | None = None, found: str | None = None) -> None:
-        obligation = SupplyNeed(kind="source_mismatch" if found else "missing", document=document, part_number=part, found_part_number=found)
-        if obligation not in self.supply_needs:
-            self.supply_needs.append(obligation)
+    def need(self, document: str, *, part: str | None = None) -> None:
+        point = missing_document(document, part_number=part)
+        if point not in self.document_points:
+            self.document_points.append(point)
+
+    def wrong_documents(self, document: str, part: str, found: Iterable[tuple[str, EvidenceSource]]) -> None:
+        for value, source in found:
+            if "".join(value.split()) != "".join(part.split()):
+                point = wrong_document(document, part_number=part, found=value, source=source)
+                if point not in self.document_points:
+                    self.document_points.append(point)
 
     def finish(self, decision: Verdict) -> Verdict:
-        needs: list[SupplyNeed] = []
-        for need in (decision.supply, *decision.supply_needs, *(self.supply_needs if decision.status == "NG" else ())):
-            if need is not None and need not in needs:
-                needs.append(need)
-        return self.facts.finish(replace(decision, supply=next(iter(needs), None), supply_needs=tuple(needs), priority=decision.priority or "P1"))
+        points = (*decision.diagnostic_points, *(self.document_points if decision.status == "NG" else ()))
+        return self.facts.finish(replace(decision, diagnostic_points=tuple(point for i, point in enumerate(points) if point not in points[:i]), priority=decision.priority or "P1"))
 
     def close(self) -> None:
         for book in self._formulas.values():

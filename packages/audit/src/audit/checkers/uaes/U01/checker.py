@@ -25,9 +25,9 @@ from audit.checker_lib.uaes.resources.inspection import (
     REPORTS,
 )
 from audit.clauses import Verdict, clause, na, ng, ok, unable
-from audit.contracts import DiagnosticPoint, EvidenceSource, MismatchPoint, SupplyNeed, UnreadPoint
+from audit.contracts import DiagnosticPoint, EvidenceSource, MismatchPoint, UnreadPoint
 from audit.engine.rule_engine import Row
-from audit.tools.audit_diagnostics import condition_failure, diagnosed
+from audit.tools.audit_diagnostics import condition_failure, diagnosed, missing_document
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, related_files, version_of
 from audit.tools.compare import any_of, compact, same_unique
 from audit.tools.quantity_ir import same_spec_text
@@ -166,7 +166,7 @@ def clause_1(inspection: InspectionReports) -> Verdict:
             return unable(f"{listed}；本批有无法读取的批准资料，尚不能确认是否覆盖该超差项。", None)
         if not approvals and not any(inline for _, _, inline, _ in exceedances):
             return diagnosed(
-                ng(f"{listed}；同批次没有顾客工程批准或偏差许可，按超差判不通过。", None, supply=SupplyNeed(kind="missing", document="顾客工程批准或偏差许可")),
+                ng(f"{listed}；同批次没有顾客工程批准或偏差许可，按超差判不通过。", None, diagnostic_points=(missing_document("顾客工程批准或偏差许可"),)),
                 *(point for group in deviations_by_item for point in group),
                 complete=False,  # The located measurements do not locate the missing approval.
             )
@@ -246,7 +246,7 @@ def clause_1(inspection: InspectionReports) -> Verdict:
             decision = ng(
                 f"{listed}；检验报告零件号{part}；{suffix}；至少一项超差无对应批准。",
                 None,
-                supply=SupplyNeed(kind="missing", document="覆盖该超差项的顾客工程批准或偏差许可", part_number=part or None),
+                diagnostic_points=(missing_document("覆盖该超差项的顾客工程批准或偏差许可", part_number=part or None),),
             )
             # The measured deviation is located, but the typed points do not bind the authorization decision.
             return diagnosed(decision, *(point for state, group in zip(states, deviations_by_item, strict=True) if state == "uncovered" for point in group), complete=False)
@@ -445,7 +445,7 @@ def clause_4(inspection: InspectionReports) -> Verdict:
         return ng(
             f"同批次没有物料编号“{part}”、物料名称“{name}”的气泡图，ISIR内也没有气泡图页，缺少气泡图。",
             None,
-            supply=SupplyNeed(kind="missing", document="气泡图", part_number=None if part == "未写" else part),
+            diagnostic_points=(missing_document("气泡图", part_number=None if part == "未写" else part),),
         )
     drawings = [(inspection.doc.path, title, inspection.doc.file_version_id, None) for title in embedded]
     drawings.extend((Path(item.file_url), None, version_of(item), (item.file_metadata or {}).get("source_sha256")) for item in found)

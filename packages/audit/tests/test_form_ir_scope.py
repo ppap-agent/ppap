@@ -122,7 +122,7 @@ def test_figure_caption_in_original_does_not_demand_resubmission(tmp_path):
     ws.append(["Part Number/零件号：A1", "Part Name/零件名称：壳体"])
     book.save(path)
     result = inspection.clause_4(path)
-    assert result.status == "UNABLE" and result.supply is None
+    assert result.status == "UNABLE" and not any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
     assert any(json.loads(s.locator).get("cell") == "A1" and s.excerpt == "气泡图" for s in result.evidence.sources)
 
 

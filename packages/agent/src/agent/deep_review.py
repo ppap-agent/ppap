@@ -325,9 +325,9 @@ def _source_edits(finding: Mapping[str, Any], patches: Sequence[PointEdit], snap
 
 
 def _protected_reason(finding: Mapping[str, Any]) -> str | None:
-    if finding.get("diagnostic_points") or finding.get("diagnostic_rejected") or finding.get("field_findings"):
+    if any(p["kind"] not in {"diagnostic_unavailable", "execution_failed"} for p in finding.get("diagnostic_points", ())) or finding.get("diagnostic_rejected"):
         return "independent_points_require_scoped_review"
-    if any(finding.get(key) for key in ("clarifications", "fact_questions", "fact_evaluation", "supply", "supply_needs")):
+    if any(finding.get(key) for key in ("clarifications", "fact_questions", "fact_evaluation")):
         return "unresolved_obligations"
     return None
 
@@ -454,7 +454,7 @@ def stage_review(
 
 
 def _program_view(clause: str, finding: Mapping[str, Any], snapshot_digest: str) -> dict[str, Any]:
-    keep = ("status", "suggestions", "evidence", "checks_performed", "assertions_performed", "scope", "empty_scope_basis", "clarifications", "fact_questions", "supply", "supply_needs", "severity")
+    keep = ("status", "suggestions", "evidence", "checks_performed", "assertions_performed", "scope", "empty_scope_basis", "clarifications", "fact_questions", "severity")
     view = {"clause_id": clause, **{key: finding[key] for key in keep if finding.get(key) not in (None, "", [], {})}}
     if points := finding.get("diagnostic_points"):
         view.update(diagnostic_points=points, base_receipt=_receipt(finding, snapshot_digest))
