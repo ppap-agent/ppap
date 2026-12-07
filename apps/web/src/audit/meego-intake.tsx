@@ -22,6 +22,11 @@ function failureText(error: unknown) {
 
 export type MeegoSelection = {saved: Record<string, string>; available: string[]; replaceAll?: boolean}
 type SavedSelection = {id: string; files: {file: FileVersion; selection: string}[]}
+function sourceSelection(value: Package, rows: SavedSelection['files'] | undefined, imported: Record<string, string>, isReaudit: boolean) {
+  const saved = {...value.saved_versions, ...imported}
+  const previous = new Map(rows?.flatMap(row => saved[row.file.id] ? [[saved[row.file.id], row.selection] as const] : []))
+  return value.files.filter(file => previous.get(file.uid) === 'selected' || !isReaudit && !previous.has(file.uid)).map(file => file.uid)
+}
 type ItemContext = {item: MeegoIntakeAddress; task?: never; round?: never} |
   {item?: never; task: SavedSelection; round?: never} |
   {item?: never; task?: never; round: SavedSelection}
@@ -44,15 +49,14 @@ export function MeegoIntake({item, task, round, disabled, prepared, onFiles}: It
   const path = item ? meegoWebIntakePath(item) : `/integrations/meego/${round ? 'rounds' : 'tasks'}/${encodeURIComponent(scoped!.id)}/web-materials`
   const savedFiles = useRef(scoped?.files)
   savedFiles.current = scoped?.files
+  const importedVersions = useRef<Record<string, string>>({})
   useEffect(() => {
     const abort = new AbortController()
     const epoch = ++current.current
     void request<Package>(path, 'GET', undefined, abort.signal).then(value => {
       if (current.current !== epoch) return
       setView({kind: 'ready', item: value})
-      const saved = value.saved_versions || {}
-      const previous = new Map(savedFiles.current?.flatMap(row => saved[row.file.id] ? [[saved[row.file.id], row.selection] as const] : []))
-      setSelected(value.files.filter(file => previous.get(file.uid) === 'selected' || !isReaudit && !previous.has(file.uid)).map(file => file.uid))
+      setSelected(sourceSelection(value, savedFiles.current, importedVersions.current, isReaudit))
     }).catch(error => {
       if (current.current === epoch) setView({kind: 'error', message: failureText(error)})
     })
@@ -67,8 +71,9 @@ export function MeegoIntake({item, task, round, disabled, prepared, onFiles}: It
     setBusy(true); setNotice('')
     const epoch = current.current
     const files = view.item.files.filter(file => selected.includes(file.uid))
+    const saved = {...view.item.saved_versions, ...importedVersions.current}
     const results = await Promise.allSettled(files.map(async file => {
-      const reused = scoped?.files.find(row => view.item.saved_versions?.[row.file.id] === file.uid)?.file
+      const reused = scoped?.files.find(row => saved[row.file.id] === file.uid)?.file
       if (reused) return reused
       const imported = await request<FileVersion>(path, 'POST', {uid: file.uid})
       if (imported.status !== 'ready' || !imported.id || !imported.file_id) throw new Error('附件接收尚未确认')
@@ -83,7 +88,10 @@ export function MeegoIntake({item, task, round, disabled, prepared, onFiles}: It
       setNotice(`以下附件未接收：${unresolved.map(file => file.name).join('、')}。原送审范围未变，请重试本次选择。`)
       return
     }
-    if (imported.length) onFiles(imported, scoped ? {saved: view.item.saved_versions || {}, available: view.item.files.map(file => file.uid), replaceAll: isReaudit} : undefined)
+    if (isReaudit) results.forEach((result, index) => {
+      if (result.status === 'fulfilled') importedVersions.current[result.value.id] = files[index].uid
+    })
+    if (imported.length) onFiles(imported, scoped ? {saved: {...saved, ...importedVersions.current}, available: view.item.files.map(file => file.uid), replaceAll: isReaudit} : undefined)
     setSelected(unresolved.map(file => file.uid))
     if (!unresolved.length) setSourceOpen(false)
     setNotice(unresolved.length ? `接收了 ${imported.length} 份；以下 ${unresolved.length} 份未确认：${unresolved.map(file => file.name).join('、')}。已接收的会保留，可以重试同一批未确认资料。`
@@ -98,7 +106,10 @@ export function MeegoIntake({item, task, round, disabled, prepared, onFiles}: It
     {view.kind === 'error' && <Alert variant="destructive"><AlertTitle>无法打开工作项资料</AlertTitle><AlertDescription><p>{view.message}</p><Button variant="outline" size="sm" onClick={readAgain}>重新读取</Button></AlertDescription></Alert>}
     {view.kind === 'ready' && (!scoped && view.item.task_id ? <div className="flex flex-wrap items-center gap-3">
       <Button asChild><a href={taskAddress(view.item.task_id)}>继续这次审核</a></Button><span className="text-sm text-muted-foreground">这份工作项已有审核，不再新建。</span>
-    </div> : view.item.files.length ? (prepared && !sourceOpen && !selected.length ? <Button variant="ghost" size="sm" onClick={() => setSourceOpen(true)}>调整工作项附件</Button> : <>
+    </div> : view.item.files.length ? (prepared && !sourceOpen && !selected.length ? <Button variant="ghost" size="sm" onClick={() => {
+      if (isReaudit) setSelected(sourceSelection(view.item, scoped?.files, importedVersions.current, true))
+      setSourceOpen(true)
+    }}>调整工作项附件</Button> : <>
       {view.item.files.length > pageSize && <Input aria-label="搜索工作项附件" placeholder="搜索全部附件" value={query} onChange={event => {setQuery(event.target.value); setOffset(0)}}/>}
       <fieldset disabled={disabled || busy} className="space-y-1"><legend className="text-sm font-medium">选择工作项附件</legend>
         {filtered.slice(offset, offset + pageSize).map(file => <label key={file.uid} className="flex min-h-9 items-center gap-2 text-sm">

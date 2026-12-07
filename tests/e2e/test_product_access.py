@@ -397,7 +397,8 @@ def test_meego_web_can_reselect_same_name_replacement_on_the_existing_task(brows
     assert not commands
 
 
-def test_meego_reaudit_chooses_current_attachment_without_local_upload(browser_page):
+@pytest.mark.parametrize("keep_replacement", [True, False])
+def test_meego_reaudit_chooses_current_attachment_without_local_upload(browser_page, keep_replacement):
     page = browser_page
     login_config(page)
     page.route("**/api/me", lambda route: route.fulfill(json=PRINCIPAL))
@@ -416,6 +417,7 @@ def test_meego_reaudit_chooses_current_attachment_without_local_upload(browser_p
         "sha256": None,
     }
     replacement = {**original, "id": "replacement-version", "file_id": "replacement-file"}
+    extra = {**original, "id": "extra-version", "file_id": "extra-file", "original_filename": "检验报告.xlsx"}
     page.route(
         f"**/api/rounds/{ROUND}/reaudit-inputs",
         lambda route: route.fulfill(
@@ -431,13 +433,16 @@ def test_meego_reaudit_chooses_current_attachment_without_local_upload(browser_p
     def inventory(route):
         if route.request.method == "POST":
             imports.append(route.request.post_data_json)
-            return route.fulfill(status=201, json=replacement)
+            return route.fulfill(status=201, json=replacement if imports[-1]["uid"] == "replacement-uid" else extra)
         return route.fulfill(
             json={
                 "name": "供应商补件",
                 "work_item_url": "https://project.feishu.cn/supplier/story/detail/73",
                 "task_id": None,
-                "files": [{"uid": "replacement-uid", "name": original["original_filename"], "size": "12 KB"}],
+                "files": [
+                    {"uid": "replacement-uid", "name": original["original_filename"], "size": "12 KB"},
+                    {"uid": "extra-uid", "name": extra["original_filename"], "size": "12 KB"},
+                ],
                 "saved_versions": {original["id"]: "previous-uid"},
             }
         )
@@ -468,7 +473,8 @@ def test_meego_reaudit_chooses_current_attachment_without_local_upload(browser_p
     page.route("**/api/drafts", prep)
     page.route("**/api/drafts/*", prep)
     page.route("**/api/audit-tasks", tasks)
-    page.route("**/api/files/replacement-file/versions/replacement-version/validation", lambda route: route.fulfill(json={"validation": None}))
+    for file in (replacement, extra):
+        page.route(f"**/api/files/{file['file_id']}/versions/{file['id']}/validation", lambda route: route.fulfill(json={"validation": None}))
     page.route("**/api/file-validations", validate)
     page.goto(f"{WEB}/tasks/new?fromRound={ROUND}")
     materials = page.get_by_role("region", name="飞书工作项资料")
@@ -481,10 +487,22 @@ def test_meego_reaudit_chooses_current_attachment_without_local_upload(browser_p
     materials.get_by_role("button", name="使用所选 1 份资料").click()
     expect(page.get_by_role("button", name="开始识别", exact=True)).to_be_enabled()
     assert imports == [{"uid": "replacement-uid"}] and starts == []
+    materials.get_by_role("button", name="调整工作项附件").click()
+    expect(current).to_be_checked()
+    if not keep_replacement:
+        current.uncheck()
+    materials.get_by_role("checkbox", name=re.compile("检验报告")).check()
+    materials.get_by_role("button", name=f"使用所选 {2 if keep_replacement else 1} 份资料").click()
+    expect(page.get_by_role("region", name="已添加").get_by_text(extra["original_filename"], exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="开始识别", exact=True)).to_be_enabled()
+    assert imports == [{"uid": "replacement-uid"}, {"uid": "extra-uid"}] and starts == []
     with page.expect_response(lambda response: response.request.method == "POST" and response.url.endswith("/api/audit-tasks")):
         page.get_by_role("button", name="开始识别", exact=True).click()
     assert starts[0]["predecessor_id"] == ROUND
-    assert [f["file_version_id"] for f in starts[0]["files"] if f["selection"] == "selected"] == [replacement["id"]]
+    expected = [replacement["id"], extra["id"]] if keep_replacement else [extra["id"]]
+    assert [f["file_version_id"] for f in starts[0]["files"] if f["selection"] == "selected"] == expected
+    if not keep_replacement:
+        assert any(f["file_version_id"] == replacement["id"] and f["selection"] == "unselected" for f in starts[0]["files"])
 
 
 def test_meego_web_writeback_reads_lost_reply_without_resending(browser_page):
