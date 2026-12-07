@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Protocol, cast
@@ -152,7 +153,7 @@ class _PswEvidenceHost(Protocol):
     def get_rule_by_index(self, ith: int) -> Optional[dict[str, Any]]: ...
 
 
-def _original_pdf_sources(audit: AuditInput, sources: list[EvidenceSource]) -> tuple[EvidenceSource, ...]:
+def _original_pdf_sources(audit: AuditInput, sources: Sequence[EvidenceSource]) -> tuple[EvidenceSource, ...]:
     """Expose actual original page geometry, never a prepared grid location."""
     if Path(audit.file_url).suffix.casefold() != ".pdf" or not sources:
         return tuple(sources)
@@ -169,8 +170,7 @@ def _original_pdf_sources(audit: AuditInput, sources: list[EvidenceSource]) -> t
             try:
                 raw = json.loads(source.locator)
             except (ValueError, TypeError):
-                located.append(source)
-                continue
+                raw = None
             page = raw.get("page") if isinstance(raw, dict) else None
             if (
                 isinstance(raw, dict)
@@ -186,10 +186,12 @@ def _original_pdf_sources(audit: AuditInput, sources: list[EvidenceSource]) -> t
                 region = raw.get("bbox")
                 if isinstance(region, list) and valid_pdf_bbox(region, original_page.rect.width, original_page.rect.height):
                     locator = {"kind": "pdf_page", "file_version_id": audit.audit_id, "page": page, "region": list(region)}
-                    source = source.model_copy(update={"locator": json.dumps(locator, ensure_ascii=False, separators=(",", ":"))})
-            # Unrecognized/foreign locations stay explicit and fail the public
-            # projection; do not drop them or substitute the target identity.
-            located.append(source)
+                    located.append(source.model_copy(update={"locator": json.dumps(locator, ensure_ascii=False, separators=(",", ":"))}))
+                    continue
+            # The public mapper does not have the original PDF geometry. Keep
+            # failed verification explicit, without forwarding raw coordinates
+            # that the mapper could accept based on shape alone.
+            located.append(source.model_copy(update={"locator": "pdf://unmapped-read"}))
     return tuple(located)
 
 
