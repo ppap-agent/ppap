@@ -1,5 +1,5 @@
 import {readMeegoIntakeAddress} from '../../../meego-plugin/src/shared/meego-intake-address'
-import {MeegoIntake} from './meego-intake'
+import {MeegoIntake, type MeegoSelection} from './meego-intake'
 import {ReadSkeleton} from '../components/read-skeleton'
 // Stitch: projects/13261964020862199279/screens/5bc532c5a9a142a8a378434ddfe73fd5
 import {useContext, useEffect, useRef, useState, type ReactNode} from 'react'
@@ -655,11 +655,20 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
     if (!customerReady || confirmationLocked || inputLocked || recognizing || workbench) return
     uploads.add(localFiles.map(file => ({kind: 'local', file, destination}))); setLocalFiles([]); setError('')
   }
-  function receiveMeego(originals: AuditTaskFile['file'][]) {
+  function receiveMeego(originals: AuditTaskFile['file'][], scope?: MeegoSelection) {
     if (!activeUploadDraftId.current) activeUploadDraftId.current = crypto.randomUUID()
+    const available = new Set(scope?.available)
     setFiles(rows => {
       const versions = new Map(originals.map(file => [file.id, file]))
-      const next = rows.map(row => versions.delete(row.file.id) && row.selection === 'removed' ? {...row, selection: 'selected' as const, removal_reason: null} : row)
+      const next = rows.map(row => {
+        const chosen = versions.delete(row.file.id)
+        if (chosen && (row.selection === 'removed' || scope)) return {...row, selection: 'selected' as const, removal_reason: null}
+        const uid = scope?.saved[row.file.id]
+        if (!uid || row.selection === 'removed') return row
+        return available.has(uid)
+          ? {...row, selection: 'unselected' as const, removal_reason: null}
+          : {...row, selection: 'removed' as const, removal_reason: '该附件已不在当前飞书工作项'}
+      })
       return [...next, ...[...versions.values()].map(file => ({file, selection: 'selected' as const, removal_reason: null, validation: {state: 'pending' as const, reasons: ['文件待检查。']}, match: null}))]
     })
   }
@@ -1179,13 +1188,15 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
           </div>}
         </>}>
         {notices}
-        {step === 'upload' && <section aria-label="上传文件" data-dragging={dragging} className="rounded-lg border border-transparent bg-card transition-colors data-[dragging=true]:border-primary" onDragOver={event => {event.preventDefault(); setDragging(true)}} onDragLeave={event => {if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false)}} onDrop={event => {event.preventDefault(); setDragging(false); if (!meegoJourney) receive(Array.from(event.dataTransfer.files))}}>
+        {step === 'upload' && <section aria-label="上传文件" data-dragging={dragging} className="rounded-lg border border-transparent bg-card transition-colors data-[dragging=true]:border-primary" onDragOver={event => {event.preventDefault(); setDragging(true)}} onDragLeave={event => {if (!event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false)}} onDrop={event => {event.preventDefault(); setDragging(false); if (!meegoJourney && task?.source?.kind !== 'meego_work_item') receive(Array.from(event.dataTransfer.files))}}>
           <fieldset disabled={recognizing} className="min-w-0 space-y-5 p-6 max-xl:p-4">
           {surface === 'audit' && <CustomerMode key={draftEpoch.current} value={customer} ready={customerReady} options={customerChoices} adapter={adapter.customerDefaults} onInitialDefault={initializeCustomer} onRefresh={onRefreshCustomers} onChange={changeCustomer} coverage={coverageOf} typeSetMissing={value => customerTypeSetMissing(coverageSource, value)}/>}
-          {meegoJourney && (meego ? <MeegoIntake key={meego.project_key + '/' + meego.work_item_type_key + '/' + meego.work_item_id}
+          {task?.source?.kind === 'meego_work_item' && task.creator.mine && task.state === 'pending_confirm' &&
+            <MeegoIntake key={task.id + ':' + task.input_revision} task={task} disabled={inputLocked || recognizing || confirmationLocked} prepared={false} onFiles={receiveMeego}/>}
+          {meegoJourney && !task && (meego ? <MeegoIntake key={meego.project_key + '/' + meego.work_item_type_key + '/' + meego.work_item_id}
             item={meego} disabled={inputLocked || recognizing || Boolean(task)} prepared={files.length > 0} onFiles={receiveMeego}/>
             : <Alert variant="destructive"><AlertTitle>飞书工作项链接无效</AlertTitle><AlertDescription>请从原工作项重新打开，不会改审其他资料。</AlertDescription></Alert>)}
-          {!meegoJourney && <div className={compactUpload ? 'flex flex-wrap items-center gap-3 rounded-md border border-dashed border-primary-line px-4 py-3' : 'flex flex-col items-center gap-3 rounded-md border border-dashed border-primary-line bg-primary-soft/40 px-4 py-8 text-center'}>
+          {!meegoJourney && task?.source?.kind !== 'meego_work_item' && <div className={compactUpload ? 'flex flex-wrap items-center gap-3 rounded-md border border-dashed border-primary-line px-4 py-3' : 'flex flex-col items-center gap-3 rounded-md border border-dashed border-primary-line bg-primary-soft/40 px-4 py-8 text-center'}>
             <div className="flex flex-wrap items-center gap-2">
               {compactUpload && hasUploadWork && <span className="text-sm font-medium">继续添加</span>}
               {host.localFiles && <Button variant="outline" disabled={!customerReady} onClick={() => input.current?.click()}>选择本地文件</Button>}
@@ -1217,7 +1228,7 @@ export function AuditIntake({adapter, rules, onRefreshCustomers, renderOriginal,
             {(noMatches ? endInputsDirty : recognitionDirty) && <div className="flex flex-wrap items-center gap-3"><p role="status" className="text-muted-foreground">文件或规则选择已有变更，请重新识别后再开始审核。</p><Button variant="outline" size="sm" disabled={recognitionLocked || Boolean(blocked)} onClick={() => void startMatching()}>重新识别</Button></div>}
             {confirmation?.message && <Alert data-request-id={confirmation.requestId} variant={confirmation.phase === 'rejected' ? 'default' : 'destructive'}><AlertTitle>{confirmation.phase === 'rejected' ? '本次未被接收' : '提交结果待确认'}</AlertTitle><AlertDescription><p>{confirmation.staleBasisDigest && task.confirmation_basis_digest && !basisNeedsRefresh ? '已读取当前审核依据，请核对后重新确认。' : confirmation.message}</p><Button variant="outline" size="sm" onClick={() => openSupport({scenario: '确认审核', traceId: confirmation.traceId, facts: [{label: '任务标识', value: task.id}, {label: '确认请求', value: confirmation.requestId}, {label: '接收状态', value: confirmation.phase === 'rejected' ? '明确未被接收' : '尚未确认'}, {label: '服务说明', value: confirmation.message}]})}>联系支持</Button></AlertDescription></Alert>}
             {task.state === 'pending_confirm' && matched.length > 0 && !confirmationLocked && (basisNeedsRefresh || !task.confirmation_basis_digest || !scope) && <Alert><AlertTitle>请刷新审核依据</AlertTitle><AlertDescription><p>刷新只读取当前规则，不会开始审核。核对后需要再次确认。</p><Button variant="outline" size="sm" onClick={() => void recover(task.id)}>刷新审核依据</Button></AlertDescription></Alert>}
-            <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-wrap items-center gap-2"><Button variant="outline" disabled={confirmationLocked || endStatus[task.id] === 'sending' || endStatus[task.id] === 'unknown'} onClick={() => setStep('upload')}><Icon icon={iconArrowLeft}/>上一步</Button>{/* The same files can be recognized again, e.g. after a rule changed under them. */}{task.state === 'pending_confirm' && !noMatches && !recognitionDirty && <Button variant="outline" disabled={recognitionLocked || confirmationLocked || inputLocked || Boolean(blocked)} onClick={() => void startMatching()}><Icon icon={iconArrowsRotate} aria-hidden="true"/>重新识别</Button>}{task.state === 'pending_confirm' && adapter.deepMode && !recognitionDirty && !noMatches && (() => {
+            <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex flex-wrap items-center gap-2"><Button variant="outline" disabled={confirmationLocked || endStatus[task.id] === 'sending' || endStatus[task.id] === 'unknown'} onClick={() => setStep('upload')}><Icon icon={iconArrowLeft}/>{task.source?.kind === 'meego_work_item' ? '重新选择飞书资料' : '上一步'}</Button>{/* The same files can be recognized again, e.g. after a rule changed under them. */}{task.state === 'pending_confirm' && !noMatches && !recognitionDirty && <Button variant="outline" disabled={recognitionLocked || confirmationLocked || inputLocked || Boolean(blocked)} onClick={() => void startMatching()}><Icon icon={iconArrowsRotate} aria-hidden="true"/>重新识别</Button>}{task.state === 'pending_confirm' && adapter.deepMode && !recognitionDirty && !noMatches && (() => {
               // Deep mode is part of the start decision, so it sits with it; it does not change the points, so it stays apart from them.
               const control = deepModeControl(task, deepSaving === task.id || confirmationLocked)
               return <div className="flex items-center gap-2 border-l pl-3"><Label htmlFor="deep-mode">{deepModeTitle}</Label><Tooltip><TooltipTrigger asChild><span><Switch id="deep-mode" aria-describedby="deep-mode-description" checked={task.deep_mode} disabled={control.disabled} onCheckedChange={value => void changeDeepMode(task, value)}/></span></TooltipTrigger><TooltipContent className="max-w-80">{deepModeDescription}</TooltipContent></Tooltip><span id="deep-mode-description" className="sr-only">{deepModeDescription}</span>{control.reason && <span role="status" className="text-xs text-muted-foreground">{control.reason}</span>}{deepError?.taskId === task.id && <span role="alert" className="text-xs text-destructive">{deepError.message}</span>}</div>

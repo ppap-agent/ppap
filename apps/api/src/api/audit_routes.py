@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import date
 from typing import Literal, cast
 
@@ -14,7 +15,7 @@ from api.access import object_denied
 from api.signing import signing
 
 
-def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_for) -> None:
+def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_for, check_meego_materials: Callable[[Request, str, set[str]], None] | None = None) -> None:
     def require_principal(request: Request):
         principal = principal_of(request)
         if not principal:
@@ -53,6 +54,8 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
                 "task_not_zero_match",
                 "task_revision_conflict",
                 "task_confirmation_changed",
+                "meego_material_changed",
+                "meego_material_unavailable",
                 "suite_artifact_missing",
                 "task_file_provenance_required",
                 "file_validation_required",
@@ -236,6 +239,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
                     usage_policy=lambda actor: quota_for(request, actor),
                     expected_confirmation_basis_digest=body.get("expected_confirmation_basis_digest"),
                     require_confirmation_basis=True,
+                    check_meego_materials=(lambda target, refs: check_meego_materials(request, target, refs)) if check_meego_materials is not None else None,
                 ),
                 status_code=201,
             )

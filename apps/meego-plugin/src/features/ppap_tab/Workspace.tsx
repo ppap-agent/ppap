@@ -19,7 +19,7 @@ import './workspace-layout.css';
 import { buildPackage, currentTemplate, customerName, documentTypeName, pendingStart, rectification, rememberedTemplate, rememberStart, rememberTemplate, requiredTypes, standing, templateName, templateOwner, templates, verdict } from './ledger';
 import type { Doc } from './ledger';
 import { bucketColor, conclusionLabel, openCount, pendingNote, verdictLabel, when, withRuleVersion } from './model';
-import type { Attachment, Choice, FileVersion, Job, Task, TaskFile } from './model';
+import type { Choice, FileVersion, Job, Task, TaskFile } from './model';
 import { bytes, call, newId, PpapError, save, say, taskLink, waitFor } from './ppap';
 
 const { Text } = Typography;
@@ -84,24 +84,6 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
     setPanel(next);
     onViewChange(next);
   }
-  const confirmationAttachmentSet = useRef<{ key:string; uids:Set<string> } | null>(null);
-  useEffect(() => {
-    if (panel !== 'confirm') { confirmationAttachmentSet.current = null; return; }
-    if (data.view !== 'confirm' || !flight) return;
-    const key = JSON.stringify([flight.id, flight.input_revision, flight.confirmation_basis_digest]);
-    if (confirmationAttachmentSet.current?.key !== key)
-      confirmationAttachmentSet.current = { key, uids: new Set(data.attachments.map(file => file.uid)) };
-  }, [panel, data, flight]);
-  async function verifyMaterials() {
-    const baseline = confirmationAttachmentSet.current;
-    if (!baseline || !flight || baseline.key !== JSON.stringify([flight.id, flight.input_revision, flight.confirmation_basis_digest])) return false;
-    const fresh = await call<{ files: Attachment[] }>(`${itemPath(item)}/files`);
-    const now = new Set(fresh.files.map(file => file.uid));
-    // A refresh of the summary must not replace the inventory this person saw.
-    return now.size === baseline.uids.size && [...baseline.uids].every(uid => now.has(uid)) &&
-      flight.files.filter(row => row.selection === 'selected').every(row => now.has(data.sources[row.file.id]));
-  }
-
   // A package is everything attached, so each attachment starts selected; a person's own choices are kept.
   useEffect(() => {
     const fresh = docs.filter(doc => !seen.current.has(doc.attachment.uid) && doc.state !== 'unsupported');
@@ -540,7 +522,7 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
       {currentPanel === 'confirm' && !confirmable && <Text>当前任务没有可由你确认的送审范围。</Text>}
       {currentPanel === 'confirm' && flight && confirmable && <Confirm key={flight.id + ':' + flight.input_revision + ':' + flight.confirmation_basis_digest}
         task={flight} rules={data.rules} customers={data.customers} space={item.project_key} revise={revise} refresh={refresh}
-        verifyMaterials={verifyMaterials} onReselect={() => {
+        onReselect={() => {
           const prior = new Map(flight.files.map(row => [data.sources[row.file.id], row.selection]));
           setPicked(new Set(data.attachments.filter(file => {
             const selection = prior.get(file.uid);

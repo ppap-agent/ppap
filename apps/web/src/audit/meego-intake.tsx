@@ -9,7 +9,7 @@ import {taskAddress} from './routes'
 
 type FileVersion = components['schemas']['FileVersion']
 type Attachment = {uid: string; name: string; size: string}
-type Package = {name: string; work_item_url: string; files: Attachment[]; task_id: string | null}
+type Package = {name: string; work_item_url: string; files: Attachment[]; task_id: string | null; saved_versions?: Record<string, string>}
 type View = {kind: 'loading'} | {kind: 'error'; message: string} | {kind: 'ready'; item: Package}
 function failureText(error: unknown) {
   if (error instanceof Error && 'code' in error) {
@@ -20,7 +20,12 @@ function failureText(error: unknown) {
   return error instanceof Error ? error.message : '暂时无法读取工作项资料。'
 }
 
-export function MeegoIntake({item, disabled, prepared, onFiles}: {item: MeegoIntakeAddress; disabled: boolean; prepared: boolean; onFiles: (files: FileVersion[]) => void}) {
+export type MeegoSelection = {saved: Record<string, string>; available: string[]}
+type ItemContext = {item: MeegoIntakeAddress; task?: never} |
+  {item?: never; task: {id: string; files: {file: FileVersion; selection: string}[]}}
+export function MeegoIntake({item, task, disabled, prepared, onFiles}: ItemContext & {
+  disabled: boolean; prepared: boolean; onFiles: (files: FileVersion[], selection?: MeegoSelection) => void
+}) {
   const [view, setView] = useState<View>({kind: 'loading'})
   const [selected, setSelected] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
@@ -32,14 +37,18 @@ export function MeegoIntake({item, disabled, prepared, onFiles}: {item: MeegoInt
   const pageSize = 12
   const inFlight = useRef(false)
   const current = useRef(0)
-  const path = meegoWebIntakePath(item)
+  const path = item ? meegoWebIntakePath(item) : `/integrations/meego/tasks/${encodeURIComponent(task.id)}/web-materials`
+  const savedFiles = useRef(task?.files)
+  savedFiles.current = task?.files
   useEffect(() => {
     const abort = new AbortController()
     const epoch = ++current.current
     void request<Package>(path, 'GET', undefined, abort.signal).then(value => {
       if (current.current !== epoch) return
       setView({kind: 'ready', item: value})
-      setSelected(value.files.map(file => file.uid))
+      const saved = value.saved_versions || {}
+      const previous = new Map(savedFiles.current?.flatMap(row => saved[row.file.id] ? [[saved[row.file.id], row.selection] as const] : []))
+      setSelected(value.files.filter(file => !previous.has(file.uid) || previous.get(file.uid) === 'selected').map(file => file.uid))
     }).catch(error => {
       if (current.current === epoch) setView({kind: 'error', message: failureText(error)})
     })
@@ -49,12 +58,14 @@ export function MeegoIntake({item, disabled, prepared, onFiles}: {item: MeegoInt
     setView({kind: 'loading'}); setNotice(''); setOffset(0); setQuery(''); refresh(n => n + 1)
   }
   async function importFiles() {
-    if (view.kind !== 'ready' || disabled || inFlight.current || !selected.length || view.item.task_id) return
+    if (view.kind !== 'ready' || disabled || inFlight.current || !selected.length || !task && view.item.task_id) return
     inFlight.current = true
     setBusy(true); setNotice('')
     const epoch = current.current
     const files = view.item.files.filter(file => selected.includes(file.uid))
     const results = await Promise.allSettled(files.map(async file => {
+      const reused = task?.files.find(row => view.item.saved_versions?.[row.file.id] === file.uid)?.file
+      if (reused) return reused
       const imported = await request<FileVersion>(path, 'POST', {uid: file.uid})
       if (imported.status !== 'ready' || !imported.id || !imported.file_id) throw new Error('附件接收尚未确认')
       return imported
@@ -63,8 +74,12 @@ export function MeegoIntake({item, disabled, prepared, onFiles}: {item: MeegoInt
     if (current.current !== epoch) return
     setBusy(false)
     const imported = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
-    if (imported.length) onFiles(imported)
     const unresolved = files.filter((_, i) => results[i].status === 'rejected')
+    if (task && unresolved.length) {
+      setNotice(`以下附件未接收：${unresolved.map(file => file.name).join('、')}。原送审范围未变，请重试本次选择。`)
+      return
+    }
+    if (imported.length) onFiles(imported, task ? {saved: view.item.saved_versions || {}, available: view.item.files.map(file => file.uid)} : undefined)
     setSelected(unresolved.map(file => file.uid))
     if (!unresolved.length) setSourceOpen(false)
     setNotice(unresolved.length ? `接收了 ${imported.length} 份；以下 ${unresolved.length} 份未确认：${unresolved.map(file => file.name).join('、')}。已接收的会保留，可以重试同一批未确认资料。`
@@ -77,7 +92,7 @@ export function MeegoIntake({item, disabled, prepared, onFiles}: {item: MeegoInt
       <p className="text-sm text-muted-foreground">从这个工作项接收附件，不用重新上传。核对并确认后才开始审核。</p></header>
     {view.kind === 'loading' && <p role="status">正在读取工作项附件…</p>}
     {view.kind === 'error' && <Alert variant="destructive"><AlertTitle>无法打开工作项资料</AlertTitle><AlertDescription><p>{view.message}</p><Button variant="outline" size="sm" onClick={readAgain}>重新读取</Button></AlertDescription></Alert>}
-    {view.kind === 'ready' && (view.item.task_id ? <div className="flex flex-wrap items-center gap-3">
+    {view.kind === 'ready' && (!task && view.item.task_id ? <div className="flex flex-wrap items-center gap-3">
       <Button asChild><a href={taskAddress(view.item.task_id)}>继续这次审核</a></Button><span className="text-sm text-muted-foreground">这份工作项已有审核，不再新建。</span>
     </div> : view.item.files.length ? (prepared && !sourceOpen && !selected.length ? <Button variant="ghost" size="sm" onClick={() => setSourceOpen(true)}>调整工作项附件</Button> : <>
       {view.item.files.length > pageSize && <Input aria-label="搜索工作项附件" placeholder="搜索全部附件" value={query} onChange={event => {setQuery(event.target.value); setOffset(0)}}/>}

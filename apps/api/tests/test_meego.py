@@ -1095,6 +1095,155 @@ def test_meego_work_item_has_one_first_task_across_host_and_browser(auth_store_f
         assert client.get(entry).json() == {"error": "meego_connection_required"}
 
 
+@pytest.mark.parametrize("surface", ["host", "web"])
+def test_acceptance_checks_the_current_meego_original_but_not_an_accepted_replay(auth_store_factory, surface):
+    from io import BytesIO
+
+    from documents.ai import AIResult
+    from openpyxl import Workbook
+    from product import build_product_store
+    from product.rules import install_customer_presets
+    from product.seed_standard_suites import install_official_sources
+    from product.store.suites import SuiteStore, repository_leaves
+    from worker import process_claimed
+
+    calls = []
+    tenant = f"meego-confirm-{uuid.uuid4()}"
+    fake = FakeMeego(tenant)
+    replacement_uid = "same-name-new-attachment"
+    fake.files[0]["name"] = "控制计划.xlsx"
+
+    def provider(request):
+        path = request.url.path
+        if path.endswith("/partner_ai/v1/tenant_ai_items/test-item"):
+            calls.append("quota")
+            return httpx.Response(200, json={"code": 0, "data": {"tenant_ai_item": {"enabled": True, "user_quota": 1000, "ai_package_purchased": True}}})
+        if path.endswith("/file/download"):
+            workbook = Workbook()
+            workbook.active.append(["控制计划", "零件号", json.loads(request.content)["uuid"]])
+            stream = BytesIO()
+            workbook.save(stream)
+            workbook.close()
+            return httpx.Response(200, content=stream.getvalue(), headers={"Content-Type": "application/octet-stream"})
+        if path.endswith("/work_item/story/query"):
+            calls.append("inventory")
+        return fake(request)
+
+    def recognize(operation, **_):
+        return AIResult({"document_type": "控制计划"} if operation == "document_classification" else {"part_number": "P-1", "customer": "UAES"})
+
+    seed = auth_store_factory(settings_for(usage_charge_enabled=True, feishu_ai_item_id="test-item", git_sha="a" * 40))
+    api = build_product_store(seed.settings, objects=seed.objects, role="api")
+    worker = build_product_store(seed.settings, objects=seed.objects, role="worker")
+    owner, browser = feishu_login(api, tenant)
+    suites = SuiteStore(seed.settings, seed.objects, role="migrator")
+    leaves = repository_leaves()
+    plan = leaves["UAES:U08"]
+    install_official_sources(suites, [plan, *(leaves[key] for key in plan.related_suite_keys)])
+    with seed._conn() as conn:
+        install_customer_presets(conn, owner.tenant_id)
+
+    item = "/integrations/meego/work-items/proj_1/story/42"
+    with httpx.Client(transport=httpx.MockTransport(provider)) as http, TestClient(create_app(api.settings, auth_store=api, http=http)) as client:
+        bearer = {"Authorization": "Bearer " + connect(client, browser)}
+        headers = bearer if surface == "host" else {"Origin": seed.settings.canonical_web_url()}
+        if surface == "web":
+            client.cookies.set(SESSION_COOKIE, browser)
+        command_path = item + ("/tasks" if surface == "host" else "/web-intake/tasks")
+
+        def import_original(uid, task_id=None):
+            if surface == "host":
+                response = client.post(
+                    "/integrations/meego/files/import",
+                    json={"request_id": str(uuid.uuid4()), "project_key": "proj_1", "work_item_type_key": "story", "work_item_id": "42", "uid": uid},
+                    headers=headers,
+                )
+            else:
+                source_path = f"/integrations/meego/tasks/{task_id}/web-materials" if task_id else item + "/web-intake"
+                response = client.post(source_path, json={"uid": uid}, headers=headers)
+            assert response.status_code == 201, response.text
+            version = response.json()
+            validation_id = str(uuid.uuid4())
+            validation = client.post("/file-validations", json={"request_id": validation_id, "source_file_id": version["file_id"], "source_file_version_id": version["id"]}, headers=headers)
+            assert validation.status_code == 202, validation.text
+            process_claimed(worker, worker.claim_job("validate"), "validate")
+            return {"file_version_id": version["id"], "validation_id": validation_id, "selection": "selected", "removal_reason": None}
+
+        def command(task_path, revision):
+            response = client.get(task_path, headers=headers)
+            assert response.status_code == 200, response.text
+            current = response.json()
+            assert current["state"] == "pending_confirm", current
+            assert current["input_revision"] == revision and current["round_id"] is None
+            assert current["confirmation_basis_digest"], json.dumps(current["files"], ensure_ascii=False)
+            return {"expected_revision": revision, "expected_confirmation_basis_digest": current["confirmation_basis_digest"], "request_id": str(uuid.uuid4())}
+
+        original = import_original(FILE_UID)
+        created = client.post(command_path, json={"request_id": str(uuid.uuid4()), "customer_preference": "UAES", "files": [original]}, headers=headers)
+        assert created.status_code == 202, created.text
+        task_id = created.json()["id"]
+        task_path = f"/audit-tasks/{task_id}"
+        process_claimed(worker, worker.claim_job("match-original"), "match-original", rule_ai=recognize)
+        stale = command(task_path, 0)
+
+        # Only Feishu changes: PPAP still holds the original basis/revision, and the name is identical.
+        fake.files[0]["uid"] = replacement_uid
+        calls.clear()
+        blocked = client.post(task_path + "/confirm", json=stale, headers=headers)
+        assert blocked.status_code == 409 and blocked.json() == {"error": "meego_material_changed"}
+        assert calls == ["inventory"]
+        receipt = client.get(task_path, params={"request_id": stale["request_id"]}, headers=headers).json()
+        assert receipt["id"] == task_id and receipt["state"] == "pending_confirm" and receipt["round_id"] is None
+        assert receipt["acceptance"]["state"] == "rejected"
+        with seed._conn() as conn:
+            for table in ("audit_rounds", "usage_events"):
+                assert conn.execute(f"SELECT COUNT(*) FROM product.{table} WHERE tenant_id=%s", (owner.tenant_id,)).fetchone() == (0,)
+
+        if surface == "web":
+            materials = client.get(f"/integrations/meego/tasks/{task_id}/web-materials", headers=headers)
+            assert materials.status_code == 200 and materials.json()["files"][0]["uid"] == replacement_uid
+            assert materials.json()["saved_versions"] == {original["file_version_id"]: FILE_UID}
+        new_file = import_original(replacement_uid, task_id)
+        revision = client.post(
+            "/audit-tasks",
+            json={
+                "task_id": task_id,
+                "request_id": str(uuid.uuid4()),
+                "expected_revision": 0,
+                "customer_preference": "UAES",
+                "files": [new_file, {**original, "selection": "removed", "removal_reason": "工作项已换成新附件"}],
+            },
+            headers=headers,
+        )
+        assert revision.status_code == 202, revision.text
+        process_claimed(worker, worker.claim_job("match-replacement"), "match-replacement", rule_ai=recognize)
+        ready = command(task_path, 1)
+        fake.deny_work_item = True
+        unavailable = client.post(task_path + "/confirm", json=ready, headers=headers)
+        assert unavailable.status_code == 409 and unavailable.json() == {"error": "meego_material_unavailable"}
+        fake.deny_work_item = False
+        ready = command(task_path, 1)
+        accepted = client.post(task_path + "/confirm", json=ready, headers=headers)
+        assert accepted.status_code == 201, accepted.text
+        result = accepted.json()
+        assert result["id"] == task_id and result["acceptance"]["state"] == "accepted"
+        assert result["confirmation_scope"]["target_file_version_ids"] == [new_file["file_version_id"]]
+
+        # The original receipt must stay readable even when the work item cannot be read.
+        with seed._conn() as conn:
+            usage = conn.execute("SELECT id, file_version_id, consumed_points FROM product.usage_events WHERE tenant_id=%s ORDER BY id", (owner.tenant_id,)).fetchall()
+        assert {event[1] for event in usage} == {uuid.UUID(new_file["file_version_id"])} and sum(event[2] for event in usage) == 500
+        calls.clear()
+        fake.deny_work_item = True
+        replay = client.post(task_path + "/confirm", json=ready, headers=headers)
+        assert replay.status_code == 201 and replay.json()["round_id"] == result["round_id"]
+        assert replay.json()["acceptance"] == result["acceptance"]
+        assert not calls
+        with seed._conn() as conn:
+            assert conn.execute("SELECT id FROM product.audit_rounds WHERE tenant_id=%s", (owner.tenant_id,)).fetchall() == [(uuid.UUID(result["round_id"]),)]
+            assert conn.execute("SELECT id, file_version_id, consumed_points FROM product.usage_events WHERE tenant_id=%s ORDER BY id", (owner.tenant_id,)).fetchall() == usage
+
+
 def test_meego_web_uses_the_same_writeback_receipt_and_deduplication_without_host_ui(auth_store_factory, monkeypatch):
     tenant = "meego-web-writeback-" + uuid.uuid4().hex
     fake = FakeMeego(tenant)

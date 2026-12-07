@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import logging
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from html import escape
 from urllib.parse import quote
@@ -53,7 +54,7 @@ def material_changes(files: list[dict], scope: list[tuple[str | None, bool]]) ->
     return bool(intake - {uid for uid, _ in scope})
 
 
-def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, http, settings, quota_for) -> None:
+def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, http, settings, quota_for) -> Callable[[Request, str, set[str]], None]:
     ai_client = MeegoClient(http, settings, ai_node=True)
     clients: dict[str, MeegoClient] = {}
 
@@ -381,6 +382,26 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return binding, listed
         return meego_failure(failure)
 
+    def check_materials(request: Request, target: str, source_refs: set[str]) -> None:
+        """Verify the work-item authorization and live identities, not filenames."""
+        item = WorkItemRef.parse(target)
+        if getattr(request.state, "meego_binding", None) is not None:
+            access = read_item(request, item.project_key, item.work_item_type_key, item.work_item_id)
+            if isinstance(access, JSONResponse):
+                raise ValueError("meego_material_unavailable")
+            listed = access[4]
+        else:
+            session = browser_session(request)
+            if isinstance(session, JSONResponse):
+                raise ValueError("meego_material_unavailable")
+            browser_access = browser_work_item(session, item)
+            if isinstance(browser_access, JSONResponse):
+                raise ValueError("meego_material_unavailable")
+            _, listed = browser_access
+        current = {f"{target}/{row['uid']}" for row in listed["files"]}
+        if not source_refs <= current:
+            raise ValueError("meego_material_changed")
+
     def web_item(project_key: str, work_item_type_key: str, work_item_id: str, request: Request):
         session = browser_session(request)
         if isinstance(session, JSONResponse):
@@ -413,9 +434,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             headers={"Cache-Control": "private, no-store"},
         )
 
-    @app.post(item_base + "/web-intake", include_in_schema=False)
-    def meego_web_import(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
-        context = web_item(project_key, work_item_type_key, work_item_id, request)
+    def import_web_material(context, body: dict) -> JSONResponse:
         if isinstance(context, JSONResponse):
             return context
         principal, client, user_key, item, listed = context
@@ -435,6 +454,60 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         except (KeyError, ValueError) as exc:
             return JSONResponse({"error": str(exc) if isinstance(exc, ValueError) else "access_denied"}, status_code=409 if isinstance(exc, ValueError) else 403)
         return JSONResponse(version.public(), status_code=202 if version.status == "staging" else 201, headers={"Cache-Control": "private, no-store"})
+
+    @app.post(item_base + "/web-intake", include_in_schema=False)
+    def meego_web_import(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
+        return import_web_material(web_item(project_key, work_item_type_key, work_item_id, request), body)
+
+    def task_materials(task_id: str, request: Request):
+        session = browser_session(request)
+        if isinstance(session, JSONResponse):
+            return session
+        principal = session.principal
+        try:
+            with store._conn() as conn:
+                store._task_draft(conn, principal, task_id, modify=True)
+                target = store.draft_writeback(conn, task_id)
+            if not target or target["provider"] != "meego":
+                raise KeyError("missing")
+            task = store.get_audit_task(principal, task_id)
+            if task["state"] != "pending_confirm" or task.get("acceptance", {}).get("state") == "pending":
+                return JSONResponse({"error": "task_input_locked"}, status_code=409)
+            item = WorkItemRef.parse(target["object_ref"])
+        except (KeyError, ValueError):
+            return JSONResponse({"error": "access_denied"}, status_code=403)
+        access = browser_work_item(session, item)
+        if isinstance(access, JSONResponse):
+            return access
+        binding, listed = access
+        return (principal, client_of(binding["plugin_id"]), binding["user_key"], item, listed), task
+
+    @app.get("/integrations/meego/tasks/{task_id}/web-materials", include_in_schema=False)
+    def meego_task_materials(task_id: str, request: Request) -> JSONResponse:
+        scoped = task_materials(task_id, request)
+        if isinstance(scoped, JSONResponse):
+            return scoped
+        (_, _, _, item, listed), task = scoped
+        versions = store.file_sources([row["file"]["id"] for row in task["files"]], "meego")
+        prefix = item.object_ref() + "/"
+        return JSONResponse(
+            {
+                "name": listed["name"],
+                "work_item_url": work_item_url(settings, item),
+                "files": listed["files"],
+                "task_id": task_id,
+                "saved_versions": {vid: ref.removeprefix(prefix) for vid, ref in versions.items() if ref.startswith(prefix)},
+            },
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+    @app.post("/integrations/meego/tasks/{task_id}/web-materials", include_in_schema=False)
+    def meego_task_import(task_id: str, body: dict, request: Request) -> JSONResponse:
+        scoped = task_materials(task_id, request)
+        if isinstance(scoped, JSONResponse):
+            return scoped
+        context, _ = scoped
+        return import_web_material(context, body)
 
     def start_item_audit(context, body: dict, request: Request) -> JSONResponse:
         """The first task and its work-item binding are one command, regardless of entry point."""
@@ -1068,3 +1141,5 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # The comment already landed; a field the person cannot edit does not undo it.
             emit("meego_field_writeback_failed", level=logging.WARNING, code=exc.code)
             return "failed"
+
+    return check_materials
