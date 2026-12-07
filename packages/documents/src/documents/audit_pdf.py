@@ -1,6 +1,5 @@
 """Render an already accepted, frozen per-file machine result as a PDF: a cover and ten chapters."""
 
-import re
 from collections.abc import Iterator
 from datetime import datetime
 from html import escape
@@ -33,11 +32,6 @@ BENEFIT = {
 STAT_COLORS = (("PASS", "#2ea121"), ("NG", "#d83931"), ("待审核", "#de7802"), ("不适用", "#8f959e"))
 DETAIL_HEAD = ("序号", "审核项", "结果", "严重程度", "问题性质", "判定依据", "说明", "位置")
 DETAIL_NOWRAP = (0, 2, 3, 4)
-# PRD §2.11 六（4）: empty phrases and references never reach a remediation point.
-EMPTY_PHRASES = re.compile(r"[，,；;]?\s*(?:请核实|请确认|建议完善|需补充相关内容|同上|见前文)[^。；;]*[。；;]?")
-# Precheck warning codes -> the remediation action they call for (改值 / 增补 / 删除 / 重做映射).
-WARNING_ACTION = {"W01": "增补", "W02": "增补", "W03": "改值", "W04": "改值", "W05": "增补", "W06": "改值"}
-_W01_MISSING = re.compile(r"缺少(同零件的《([^》]+)》(?:（零件号\s+([^）]+)）)?)[，。]")
 
 
 def _text(value) -> str:
@@ -288,49 +282,18 @@ def _register(source: dict) -> list:
     return blocks
 
 
-def _plain(value: str) -> str:
-    """A frozen checker message without the empty phrases a remediation point may not carry."""
-    cleaned = EMPTY_PHRASES.sub("", value or "").strip()
-    return cleaned + ("" if not cleaned or cleaned[-1] in "。；;.!?！？" else "。")
-
-
 def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...], str]]:
     """Render only verified actions; never infer an edit from an old finding or from prose."""
     actions: list[tuple[str, tuple[str, ...], str]] = []
-    target = source["audit"]["file_version_id"]
-    clause_id = check["rule_item"]["id"]
-    points = {p["point_id"]: p for p in _semantic(check).get("diagnostic_points") or () if isinstance(p, dict) and isinstance(p.get("point_id"), str)}
     for row in check.get("diagnostic_actions", ()):
         if row["action_kind"] not in {"complete_field", "verify", "supply"}:
             continue
-        point = points[row["point_id"]]
         locations = [f"{source['originals'][e['file_version_id']]} · {location_label(e['locator'])}" for e in row["sources"]]
         position = "；".join(dict.fromkeys(locations))
-        if row["action_kind"] == "supply":
-            # Only a known full part and document role identify a shared obligation in this round.
-            if part := point.get("part_number"):
-                wrong_versions = tuple(sorted({e["file_version_id"] for e in row["sources"] if e["file_version_id"] != target})) if row["kind"] == "wrong_document" else ()
-                identity = ("document", row["kind"], point["document"], part, *wrong_versions)
-            else:
-                identity = ("document", target, clause_id, row["point_id"])
-            actions.append((row["instruction"], identity, position or "本次提交的文件集"))
-        elif row["action_kind"] == "complete_field":
-            actions.append((row["instruction"], ("missing_required_field", clause_id, point["field"], target, row["point_id"]), position))
-        else:
-            actions.append((row["instruction"], ("diagnostic", target, clause_id, row["point_id"]), f"需核对的原件：{position}"))
+        if row["action_kind"] == "verify":
+            position = f"需核对的原件：{position}"
+        actions.append((row["instruction"], tuple(row["obligation_key"]), position or "本次提交的文件集"))
     return actions
-
-
-def _warning_action(warning: dict) -> str:
-    code, problem, filename = warning["code"], warning["problem"], warning.get("filename") or ""
-    if warning.get("scope") == "file":
-        if code == "W02" and (found := re.search(r"未识别到(.+?)。", problem)):
-            return f"增补：在《{filename}》表头填写{found.group(1)}"
-        if code == "W01" and (found := _W01_MISSING.match(problem)):
-            return f"增补{found.group(1)}"
-        if code == "W05":
-            return f"增补《{filename}》的可读原件（可编辑的 Excel / Word 或文字版 PDF）"
-    return f"{WARNING_ACTION.get(code, '改值')}：{warning['location']}——{_plain(problem).rstrip('。')}"
 
 
 def _remediation_items(source: dict) -> list[dict]:
@@ -364,8 +327,10 @@ def _remediation_items(source: dict) -> list[dict]:
             add(_level(check), location, action, label, self_check, identity, places)
     for warning in _warnings(source):
         basis, self_check = f"预检 {warning['code']} {warning['title']}", f"预检 {warning['code']}「{warning['title']}」不再出现"
-        action = _warning_action(warning)
-        add("C", warning["location"], action, basis, self_check)
+        # For precheck, the upstream warning owns the action. Its problem
+        # text alone cannot authorize a different or historical recommendation.
+        if isinstance(recorded_action := warning.get("action"), str) and recorded_action.strip():
+            add("C", warning["location"], recorded_action.strip(), basis, self_check)
     order = (*LEVELS, None)
     return sorted(items, key=lambda item: order.index(item["level"]))
 
@@ -375,7 +340,7 @@ def _remediation(source: dict) -> list:
     Only frozen results and the file's precheck warnings: no rewritten advice, no model call."""
     items = _remediation_items(source)
     if not items:
-        if _failed(source["audit"]):
+        if _failed(source["audit"]) or _warnings(source):
             return ["<p>仍有不符合项；现有证据未确定可具体指派的整改，请对照问题明细复核。</p>"]
         return ["<p>本次未发现问题项，无需整改。</p>"]
     marks = "①②③④⑤⑥⑦⑧⑨⑩"

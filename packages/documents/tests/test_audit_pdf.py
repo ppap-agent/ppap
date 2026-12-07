@@ -595,8 +595,8 @@ def test_precheck_warnings_are_c_class_problems_with_concrete_remediation():
     audit["conclusion"] = "PASS"
     audit["checks"][0]["finding"] = {"status": "PASS", "suggestions": "已核实。"}
     source["precheck_warnings"] = [
-        _warning("W02", "文件中未识别到零件号。"),
-        _warning("W03", "C3 日期写法：应为 yyyy-mm-dd，请核实。", "尺寸检验报告.xlsx › 封面!B4", "content"),
+        {**_warning("W02", "文件中未识别到图号。"), "action": "增补：在《尺寸检验报告.xlsx》表头填写零件号"},
+        {**_warning("W03", "C3 日期写法：应为 yyyy-mm-dd，请核实。", "尺寸检验报告.xlsx › 封面!B4", "content"), "action": "按 yyyy-mm-dd 写日期"},
     ]
     with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
         text = "".join(_pages(document))
@@ -609,7 +609,7 @@ def test_precheck_warnings_are_c_class_problems_with_concrete_remediation():
     remediation = _chapter(text, "七、整改建议汇总")
     assert "本次无P1项" in remediation and "本次无P2项" in remediation
     assert "P3增补：在《尺寸检验报告.xlsx》表头填写零件号尺寸检验报告.xlsx15个工作日" in remediation
-    assert "改值：尺寸检验报告.xlsx›封面!B4——C3日期写法：应为yyyy-mm-dd" in remediation
+    assert "按yyyy-mm-dd写日期" in remediation and "图号" not in remediation
     assert "请核实" not in remediation and "同上" not in remediation
     # Warnings are not audit items: the four result values count only the clauses.
     assert "PASS1NG0待审核0不适用0" in summary

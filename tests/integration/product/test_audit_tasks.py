@@ -2386,8 +2386,8 @@ def test_a_committed_deep_result_adds_no_charge(matched_task, deep_offered, stat
         http.close()
 
 
-@pytest.mark.parametrize("typed", [False, True])
-def test_leased_audit_result_cannot_publish_unverified_remediation(matched_task, typed):
+@pytest.mark.parametrize("case", ["legacy", "typed", "wrong_rule"])
+def test_leased_audit_result_cannot_publish_unverified_remediation(matched_task, case):
     client, worker, path, _body, rule = matched_task
     accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 0))
     assert accepted.status_code == 201, accepted.text
@@ -2403,12 +2403,14 @@ def test_leased_audit_result_cannot_publish_unverified_remediation(matched_task,
         "sources": [anchor],
         "supply": {"kind": "missing", "document": "不应出现的旧补件动作"},
     }
-    if typed:
+    if case != "legacy":
         semantic.update(
             diagnostic_schema_version="1",
             diagnostic_complete=True,
             diagnostic_points=[point, {**point, "point_id": "foreign", "sources": [{**anchor, "file_version_id": str(uuid.uuid4())}]}, {"kind": "invented", "sources": []}],
         )
+    if case == "wrong_rule":
+        semantic["rule_version_id"] = str(uuid.uuid4())
     finding = {
         "item_key": f"{version}:rule:1",
         "classification": "身份",
@@ -2425,9 +2427,11 @@ def test_leased_audit_result_cannot_publish_unverified_remediation(matched_task,
     saved = stored[2]["semantic"]
     assert saved["diagnostic_schema_version"] == "1" and not saved["diagnostic_complete"]
     assert "supply" not in saved
-    assert [p["kind"] for p in saved["diagnostic_points"]] == (["missing_required_field", "diagnostic_unavailable"] if typed else ["diagnostic_unavailable"])
+    assert [p["kind"] for p in saved["diagnostic_points"]] == (["missing_required_field", "diagnostic_unavailable"] if case == "typed" else ["diagnostic_unavailable"])
     check = client.get(path).json()["files"][0]["audit"]["checks"][0]
     actions = [row for row in check["diagnostic_actions"] if row["action_kind"] != "reread"]
-    assert [row["point_id"] for row in actions] == (["part"] if typed else [])
-    if typed:
+    assert [row["point_id"] for row in actions] == (["part"] if case == "typed" else [])
+    if case == "wrong_rule":
+        assert saved["sources"] == [] and check["evidence"] == []
+    if case == "typed":
         assert actions[0]["sources"][0]["locator"] == anchor["locator"]

@@ -85,6 +85,20 @@ def _project_point(point: dict, evidence: list[dict], target: str, status: str, 
     return row
 
 
+def _obligation(point: dict, action: dict, target: str, clause: str) -> list[str]:
+    """Identity is shared across channels; a locator or wording alone can't merge two obligations."""
+    match action["action_kind"]:
+        case "supply" if part := point.get("part_number"):
+            other = sorted({source["file_version_id"] for source in action["sources"] if source["file_version_id"] != target}) if point["kind"] == "wrong_document" else []
+            return ["document", point["kind"], point["document"], part, *other]
+        case "supply":
+            return ["document", target, clause, point["point_id"]]
+        case "complete_field":
+            return ["missing_required_field", clause, point["field"], target, point["point_id"]]
+        case _:
+            return ["diagnostic", target, clause, point["point_id"]]
+
+
 def project_diagnostic_actions(check: dict, *, visible_file_ids: Collection[str], target_file_version_id: str) -> list[dict]:
     """Present authorized evidence, never a source or value from a partially visible comparison.
 
@@ -105,6 +119,8 @@ def project_diagnostic_actions(check: dict, *, visible_file_ids: Collection[str]
         except (KeyError, TypeError):
             continue
         if row and row["point_id"] not in seen:
+            clause = str((check.get("rule_item") or {}).get("id") or semantic.get("clause_id") or "")
+            row["obligation_key"] = _obligation(point, row, target_file_version_id, clause)
             actions.append(row)
             seen.add(row["point_id"])
     return actions

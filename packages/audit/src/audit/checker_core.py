@@ -364,18 +364,18 @@ def _freeze_points(row: dict, references: Sequence[str], rule_text: str, target_
     )
 
 
-def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen_rules: Mapping[str, tuple[str, Mapping[str, str]]]) -> dict:
-    """Verify product-shaped points using the same rules as the executor, against persisted round inputs."""
-    raw = finding.get("locator")
-    locator = dict(raw) if isinstance(raw, dict) else {}
-    raw_semantic = locator.get("semantic")
-    semantic = dict(raw_semantic) if isinstance(raw_semantic, dict) else {}
-    target = locator.get("file_version_id")
-    clause = locator.get("rule_item_id")
-    frozen = frozen_rules.get(target) if isinstance(target, str) else None
-    declared = frozen is not None and isinstance(clause, str) and clause in frozen[1]
-    same_rule = declared and frozen is not None and semantic.get("clause_id") == clause and semantic.get("rule_version_id") == frozen[0] and not semantic.get("binding")
-    rule_text = frozen[1][str(clause)] if declared and frozen is not None else ""
+def freeze_projected_points(
+    proposed: object,
+    sources: object,
+    *,
+    references: Sequence[str],
+    rule_text: str,
+    target: str,
+    status: str,
+    complete: bool = False,
+    rejected: bool = False,
+) -> tuple[dict, list[dict]]:
+    """Normalize the public carrier and apply the same point rules used inside the executor."""
 
     # The public carrier has a locator object and a separate version ID. Normalize
     # both the clause's evidence and point witnesses to the executor's source shape.
@@ -392,13 +392,11 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
         return anchor["locator"], anchor["kind"], anchor["excerpt"]
 
     observed: dict[tuple[str, str, str], dict] = {}
-    if isinstance(sources := semantic.get("sources"), list):
+    if isinstance(sources, list):
         for source in sources:
             if (anchor := witness(source)) is not None:
                 observed[identity(anchor)] = source
 
-    proposed = semantic.get("diagnostic_points", ())
-    rejected = False
     normalized = []
     if isinstance(proposed, (list, tuple)):
         for point in proposed:
@@ -407,9 +405,6 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
                 continue
             if point.get("kind") in ("diagnostic_unavailable", "execution_failed"):
                 rejected |= point.get("kind") == "diagnostic_unavailable"
-                continue
-            if not same_rule or semantic.get("diagnostic_schema_version") != "1":
-                rejected = True
                 continue
             anchors = [witness(source) for source in point["sources"]]
             if any(anchor is None or identity(anchor) not in observed for anchor in anchors):
@@ -420,23 +415,54 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
         rejected = True
     parsed, invalid = _parse_points(normalized)
     row: dict[str, Any] = {
-        "status": finding.get("status"),
+        "status": status,
         "diagnostic_points": [point.model_dump(mode="json", exclude_none=True) for point in parsed],
         "diagnostic_rejected": rejected or invalid,
-        "diagnostic_complete": semantic.get("diagnostic_complete") is True,
+        "diagnostic_complete": complete,
         "evidence": {"sources": [witness(source) for source in observed.values()]},
     }
-    _freeze_points(row, references, rule_text, target if isinstance(target, str) else "")
+    _freeze_points(row, references, rule_text, target)
+    row["diagnostic_points"] = [{**point, "sources": [observed[identity(anchor)] for anchor in point["sources"]]} for point in row["diagnostic_points"]]
+    return row, list(observed.values())
+
+
+def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen_rules: Mapping[str, tuple[str, Mapping[str, str]]]) -> dict:
+    """Verify product-shaped points using the same rules as the executor, against persisted round inputs."""
+    raw = finding.get("locator")
+    locator = dict(raw) if isinstance(raw, dict) else {}
+    raw_semantic = locator.get("semantic")
+    semantic = dict(raw_semantic) if isinstance(raw_semantic, dict) else {}
+    target = locator.get("file_version_id")
+    clause = locator.get("rule_item_id")
+    frozen = frozen_rules.get(target) if isinstance(target, str) else None
+    declared = frozen is not None and isinstance(clause, str) and clause in frozen[1]
+    same_rule = declared and frozen is not None and semantic.get("clause_id") == clause and semantic.get("rule_version_id") == frozen[0] and not semantic.get("binding")
+    rule_text = frozen[1][str(clause)] if declared and frozen is not None else ""
+
+    proposed = semantic.get("diagnostic_points", ())
+    bound = same_rule and semantic.get("diagnostic_schema_version") == "1"
+    row, sources = freeze_projected_points(
+        proposed if bound else (),
+        semantic.get("sources") if same_rule else (),
+        references=references,
+        rule_text=rule_text,
+        target=target if isinstance(target, str) else "",
+        status=finding.get("status") or "",
+        complete=bool(bound and semantic.get("diagnostic_complete") is True),
+        rejected=bool(proposed and not bound),
+    )
+    if not same_rule:
+        semantic = {"evidence_incomplete": True, **({"binding": semantic["binding"]} if isinstance(semantic.get("binding"), str) else {})}
     for key in ("supply", "supply_needs", "field_findings"):
         semantic.pop(key, None)
     semantic.update(
         rule_version_id=frozen[0] if declared and frozen is not None else "",
         clause_id=clause if isinstance(clause, str) else "",
         rule_text=rule_text,
-        sources=list(observed.values()),
+        sources=sources,
         diagnostic_schema_version="1",
         diagnostic_complete=row["diagnostic_complete"],
-        diagnostic_points=[{**point, "sources": [observed[identity(anchor)] for anchor in point["sources"]]} for point in row["diagnostic_points"]],
+        diagnostic_points=row["diagnostic_points"],
     )
     # Keep legacy reasoning, scope and history; a new remediation must only
     # consume the checked points above, never the recorded prose.

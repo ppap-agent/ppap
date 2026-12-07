@@ -2355,6 +2355,8 @@ export interface components {
             instruction: string;
             /** Kind */
             kind: string;
+            /** Obligation Key */
+            obligation_key?: string[];
             /** Point Id */
             point_id: string;
             /** Sources */

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
-from collections import Counter
 from collections.abc import Mapping
 from typing import Literal, cast
 
 from audit.audits import REFERENCE, TARGET, RoundWork
+from audit.checker_core import freeze_projected_points
 from audit.contracts import DiagnosticPoint
 from audit.models import public_locator
 
@@ -610,30 +610,18 @@ def _checked_diagnostic_points(
     frozen_sha256: Mapping[str, str],
 ) -> list[dict]:
     """Publish independent, located points; the caller retains the full original finding when partial."""
-    counts = Counter(point.point_id for point in points)
-    published = []
-    for point in points:
-        if counts[point.point_id] != 1 or status == "UNABLE" and point.kind not in {"blocked_by", "unread", "rule_underspecified", "diagnostic_unavailable"}:
-            continue
-        if point.kind in {"missing_document", "wrong_document"} and (target_version not in point.checked_versions or not set(point.checked_versions) <= file_facts.keys()):
-            continue
-        if point.kind in {"rule_underspecified", "out_of_range"} and point.rule_quote not in rule_text:
-            continue
-        checked = []
-        for witness in point.sources:
-            anchor = _public_source(witness, fallback_version=target_version, file_facts=file_facts, frozen_sha256=frozen_sha256)
-            if anchor is None or anchor not in cited:
-                break
-            if point.kind == "missing_required_field" and anchor["file_version_id"] != target_version:
-                break
-            checked.append(anchor)
-        else:
-            # Compare operand slots before deduplication; a unit source cannot replace an operand.
-            if point.kind == "mismatch" and not any(checked[0][key] != checked[1][key] for key in ("file_version_id", "locator")):
-                continue
-            distinct_sources = [source for index, source in enumerate(checked) if source not in checked[:index]]
-            published.append({**point.model_dump(mode="json", exclude={"sources"}, exclude_none=True), "sources": distinct_sources})
-    return published
+    proposed = [
+        {
+            **point.model_dump(mode="json", exclude={"sources"}, exclude_none=True),
+            "sources": [_public_source(witness, fallback_version=target_version, file_facts=file_facts, frozen_sha256=frozen_sha256) for witness in point.sources],
+        }
+        for point in points
+    ]
+    row, _ = freeze_projected_points(proposed, cited, references=tuple(file_facts), rule_text=rule_text, target=target_version, status=status)
+    # The caller publishes one notice for any dropped point, including a point
+    # rejected earlier by the runtime. Only carry through notices already present.
+    carried = {point.kind for point in points if point.kind in ("diagnostic_unavailable", "execution_failed")}
+    return [point for point in row["diagnostic_points"] if point["kind"] not in {"diagnostic_unavailable", "execution_failed"} or point["kind"] in carried]
 
 
 def product_result(response: ExecuteResponse, work: RoundWork) -> dict:

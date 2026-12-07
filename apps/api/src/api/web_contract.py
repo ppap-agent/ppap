@@ -874,6 +874,7 @@ class AuditDiagnosticAction(TypedDict):
     action_kind: Literal["complete_field", "verify", "blocked", "supply", "reread", "clarify"]
     instruction: str
     sources: list[AuditEvidenceReference]
+    obligation_key: NotRequired[list[str]]
     dependency_resolved: NotRequired[bool]
     dependency_clause_id: NotRequired[str]
     dependency_point_id: NotRequired[str]
