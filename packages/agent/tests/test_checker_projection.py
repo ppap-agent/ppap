@@ -188,3 +188,38 @@ def test_citations_do_not_repair_a_known_zero_assertion_pass() -> None:
     assert unproven_pass("PASS", 100, None, "只读了原件", assertions=0) == "零断言不能判为通过。"
     assert unproven_pass("PASS", 100, None, "旧入口未提供独立断言计数") is None
     assert unproven_pass("PASS", 0, "规则明确了空范围", "原件确实没有项目", assertions=0) is None
+
+
+def test_typed_field_finding_requires_a_cited_target_location():
+    from agent.mapping import checker_response
+    from agent.protocol import ExecuteRequest, FrozenFile
+    from audit.contracts import AuditEvidence, AuditResultItem, MissingRequiredField
+    from audit.tools.read import evidence_source
+
+    body = {"rule_profile": "v3", "type": PpapDocumentType.PROCESS_FLOW_CHART.get_type_name(), "rules": [{"id": "A", "category": "范围", "rule_to_check": "填写期限"}]}
+    target = FrozenFile(file_version_id="target", file_id="file-1", role="target", filename="target.xlsx", sha256="a" * 64, rule_version_id="rule-1", rule_body=body)
+    reference = FrozenFile(file_version_id="reference", file_id="file-2", role="reference", filename="reference.xlsx", sha256="b" * 64)
+    request = ExecuteRequest(protocol_revision="test", round_id="round-1", files=[target, reference], executor="ppap-checker-core", executor_revision="rev", job_id="job-1")
+    location = {"kind": "xlsx_cell", "sheet": "封面", "cell": "A9"}
+    cited = evidence_source("target", location, "偏差认可")
+    wrong_target = evidence_source("reference", location, "偏差认可")
+    not_cited = evidence_source("target", {**location, "cell": "A10"}, "偏差认可")
+    result = AuditResultItem(
+        classification="范围",
+        item="填写期限",
+        priority="P1",
+        status="NG",
+        suggestions="未填写期限。",
+        clause_id="A",
+        evidence=AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(cited, wrong_target)),
+    )
+
+    for anchor in (cited, wrong_target, not_cited):
+        checked = result.model_copy(update={"field_findings": (MissingRequiredField(field="期限", checked_at=anchor),)})
+        finding = checker_response(request, [(target, [checked])]).findings[0]
+        assert finding.status == "NG" and finding.locator is not None
+        semantic = finding.locator["semantic"]
+        if anchor == cited:
+            assert semantic["field_findings"] == [{"kind": "missing_required_field", "field": "期限", "locator": location}]
+        else:
+            assert "field_findings" not in semantic

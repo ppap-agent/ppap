@@ -733,3 +733,21 @@ def test_w01_uses_the_exact_missing_part_not_the_first_rendered_document():
     items = _remediation_items(source)
     assert len(items) == 3
     assert [item["action"] for item in items if any("预检 W01" in basis for basis in item["basis"])] == ["增补同零件的《图纸》（零件号 B）"]
+
+
+def test_field_and_document_actions_are_both_visible_with_the_correct_field_location():
+    source = report_source()
+    check = source["audit"]["checks"][0]
+    field_locator = {"kind": "xlsx_cell", "sheet": "封面", "cell": "A9"}
+    check["evidence"].append({"file_version_id": "version-one", "locator": field_locator, "excerpt": "偏差认可"})
+    check["finding"]["locator"] = {
+        "semantic": {
+            "supply": {"kind": "missing", "document": "偏差认可汇总清单", "part_number": "P1"},
+            "field_findings": [{"kind": "missing_required_field", "field": "整改承诺的完成期限", "locator": field_locator}],
+        }
+    }
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        remediation = _chapter("".join(_pages(document)), "七、整改建议汇总")
+        assert "工作表「封面」A9」写明整改承诺的完成期限" in remediation
+        assert "增补零件号P1的《偏差认可汇总清单》" in remediation
+        assert "工作表「检验」A2」写明整改承诺" not in remediation

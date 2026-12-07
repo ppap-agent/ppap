@@ -206,3 +206,35 @@ def test_a_promise_read_as_another_statement_does_not_prove_a_missing_deadline(t
     item = clause_1(save(book, tmp_path / "工程认可.xlsx"))
     assert item.status == "UNABLE", item.suggestions
     assert "读作历史、其他对象、否定或假设的说法" in item.suggestions and "缺期限" not in item.suggestions
+
+
+@pytest.mark.parametrize(("has_deadline", "has_list"), [(False, False), (True, False), (False, True), (True, True)])
+def test_independent_deadline_and_list_obligations(tmp_path, monkeypatch, has_deadline, has_list):
+    book = Workbook()
+    cover(book, "偏差认可，截止2099-12-31" if has_deadline else "偏差认可")
+    if has_list:
+        deviation(book, "偏差清单", "P1", "2099-12-31")
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval.promise_reading", lambda remarks, promise: "current_commitment")
+    result = clause_1(save(book, tmp_path / "工程认可.xlsx"))
+
+    assert result.status == ("PASS" if has_deadline and has_list else "NG")
+    assert (result.supply is not None) is not has_list
+    assert len(result.field_findings) == (0 if has_deadline else 1)
+    if not has_deadline:
+        (point,) = result.field_findings
+        assert point.field == "整改承诺的完成期限"
+        assert point.checked_at in result.evidence.sources
+        assert json.loads(point.checked_at.locator)["cell"] == "A9"
+
+
+def test_other_unmigrated_failures_keep_the_legacy_projection(tmp_path, monkeypatch):
+    book = Workbook()
+    cover(book, "偏差认可")
+    deviation(book, "偏差清单", "P1", "2001-01-01")
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
+    result = clause_1(save(book, tmp_path / "工程认可.xlsx"))
+
+    assert result.status == "NG"
+    assert "缺期限" in result.suggestions and "2001-01-01" in result.suggestions
+    assert not result.field_findings

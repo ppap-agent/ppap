@@ -24,7 +24,7 @@ from audit.checker_lib.uaes.resources.engineering_approval import CATEGORIES, FO
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, sheet_extent
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import Finish, Verdict
-from audit.contracts import AuditInput, GroupContextInput
+from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
@@ -32,7 +32,7 @@ from audit.engine.runtime import get_runtime
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
-from audit.tools.read import FormInputError, table_view
+from audit.tools.read import FormInputError, evidence_source, table_view
 from audit.tools.visual import Presence, transcribe
 
 _DATE = re.compile(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}")
@@ -330,8 +330,11 @@ class ApprovalReport:
     def pdf(self) -> bool:
         return str(self.doc.path).lower().endswith(".pdf")
 
-    def pdf_witness(self, page: int, bounds: Any, text: str) -> None:
-        self.tables.reads.record({"kind": "pdf_region", "page": page, "bbox": [round(float(value), 2) for value in bounds], "coordinate_system": "pdf_points_unrotated"}, text)
+    def pdf_witness(self, page: int, bounds: Any, text: str) -> EvidenceSource:
+        locator = {"kind": "pdf_region", "page": page, "bbox": [round(float(value), 2) for value in bounds], "coordinate_system": "pdf_points_unrotated"}
+        source = evidence_source(self.doc.file_version_id, locator, text)
+        self.tables.reads.include((source,))
+        return source
 
     def page_image(self) -> bytes:
         import fitz
@@ -545,7 +548,7 @@ class ApprovalReport:
             found.extend((day, current or f"第{row.row_index}行") for day in dates if day is not None)
         return found, unread
 
-    def remark(self, sheet: Sheet) -> str:
+    def remark(self, sheet: Sheet) -> tuple[str, EvidenceSource]:
         rows, columns = sheet_extent(sheet)
         cells = [cell for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns) if compact(REMARK) in compact(cell.value())]
         if len(cells) != 1:
@@ -570,10 +573,8 @@ class ApprovalReport:
                 ]
             if len(matches) != 1:
                 raise unable("封面备注未能唯一对应到 PDF 原页的备注栏，需复核原件。")
-            self.pdf_witness(1, matches[0], remarks)
-        else:
-            self.tables.cite(sheet, cell.row_index, cell.col_index)
-        return remarks
+            return remarks, self.pdf_witness(1, matches[0], remarks)
+        return remarks, self.tables.cite(sheet, cell.row_index, cell.col_index)
 
     def table_signatures(self, sheet: Sheet) -> dict[str, tuple[str, date | None]] | None:
         """Read names and dates only in a uniquely labelled sign-off field on this cover."""

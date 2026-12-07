@@ -13,7 +13,7 @@ from audit.contracts import SupplyNeed
 from audit.engine.rule_engine import Decision, GuardStop
 from audit.tools.batch import version_of
 from audit.tools.compare import all_of, any_of
-from audit.tools.rules import require
+from audit.tools.rules import require, require_field
 from audit.tools.visual import is_present
 
 READ = partial(read_approval, resource=combine(COVER, DEVIATIONS), layouts=PDF_SPECS)
@@ -33,7 +33,7 @@ def clause_1(report: ApprovalReport) -> Verdict:
     if any_of(is_present(mark, unreadable=None) for mark in marks.values()) is None:
         return unable("未能从原件核实四项否决栏，需人工复核。", None)
 
-    remarks = report.remark(sheet)
+    remarks, remark_source = report.remark(sheet)
     basis = f"封面备注“{remarks}”"
     stated, denied, unclear = current_assertions(remarks)
     approvals = stated & {"full_approval", "conditional_approval"}
@@ -77,6 +77,7 @@ def clause_1(report: ApprovalReport) -> Verdict:
     unsure = [promise for promise, reading in readings if reading in {"unclear", "unread"}]
     undated = [promise for promise, reading in readings if reading == "undated"]
     deadline: date | None = None
+    deadline_requirement: Verdict | None = None
     if undated:
         open_points.append("封面备注中" + "、".join(f"“{promise.text}”" for promise in undated) + "的承诺期限未能读为日期，需人工复核")
     if unsure:
@@ -96,12 +97,27 @@ def clause_1(report: ApprovalReport) -> Verdict:
         open_points.append(f"封面备注“{remarks}”中写有日期，但未能读出整改承诺的最晚期限（…前完成／截止…；预计整改时间不算），需人工复核")
     elif not readings:
         stated_route = "备注写偏差认可或条件认可，" if "conditional_approval" in approvals else ""
-        failures.append(f"{stated_route}封面没有任何整改承诺期限，缺期限即不满足此项，请在封面写明整改承诺的完成期限")
+        deadline_requirement = require_field(
+            False,
+            field="整改承诺的完成期限",
+            checked_at=remark_source,
+            passed="封面写明了整改承诺期限",
+            failed=f"{stated_route}封面没有任何整改承诺期限，缺期限即不满足此项，请在封面写明整改承诺的完成期限",
+            unknown="尚未核实封面的整改承诺期限",
+        )
+        failures.append(deadline_requirement.reason)
 
     def conclude(*, supply: SupplyNeed | None = None) -> Verdict:
         if failures:
             unresolved = "另：" + "；".join(open_points) + "。" if open_points else ""
-            return ng(route + "；".join(failures) + "。" + unresolved, None, supply=supply)
+            # The typed projection may replace the clause fallback only when each proved failure has an action.
+            coverage = deadline_requirement is not None and len(failures) == 1 + (supply is not None)
+            return ng(
+                route + "；".join(failures) + "。" + unresolved,
+                None,
+                supply=supply,
+                field_findings=deadline_requirement.field_findings if coverage and deadline_requirement is not None else (),
+            )
         return unable(route + "；".join(open_points) + "。", None)
 
     try:

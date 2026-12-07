@@ -346,10 +346,22 @@ def _plain(value: str) -> str:
     return cleaned + ("" if not cleaned or cleaned[-1] in "。；;.!?！？" else "。")
 
 
-def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...]]]:
-    """The action for one NG: 增补 a file named by the evidence, or 增补 at its location what the clause requires.
-    A frozen result never carries the correct value, so the action is never 改值 with an invented value (#338 五)."""
-    actions: list[tuple[str, tuple[str, ...]]] = []
+def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...], str]]:
+    """Project actionable findings with their own locations; legacy results keep their existing projection."""
+    actions: list[tuple[str, tuple[str, ...], str]] = []
+    target = source["audit"]["file_version_id"]
+    rule = check["rule_item"]
+    for point in _semantic(check).get("field_findings") or ():
+        if not isinstance(point, dict) or point.get("kind") != "missing_required_field":
+            continue
+        field, locator = point.get("field"), point.get("locator")
+        if not isinstance(field, str) or not field or not isinstance(locator, dict):
+            continue
+        if not any(e["file_version_id"] == target and e.get("locator") == locator for e in check["evidence"]):
+            continue
+        location = f"{source['originals'][target]} · {location_label(locator)}"
+        identity: tuple[str, ...] = ("missing_required_field", rule["id"], field, json.dumps(locator, sort_keys=True))
+        actions.append((f"增补：在「{location}」写明{field}", identity, location))
     for index, supply in enumerate(_supplies(check)):
         document, part = supply["document"], supply.get("part_number")
         prefix = f"增补零件号 {part} 的" if part else "增补"
@@ -362,10 +374,9 @@ def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...]]]:
         # When the obligation is not uniquely bound, it must not collapse
         # with an identically worded request from another check or position.
         identity = _supply_identity(source, check, supply) or ("unbound_supply", check["rule_item"]["id"], str(index))
-        actions.append((action, identity))
+        actions.append((action, identity, _first_location(source, check)))
     if actions:
         return actions
-    rule = check["rule_item"]
     current = _plain((check.get("finding") or {}).get("suggestions") or "")
     # One executable sentence (PRD §2.11 六): the 审核项 names the requirement; its full clause text stays in 依据 and chapter 九.
     requirement = rule.get("category") or rule["id"]
@@ -376,7 +387,7 @@ def _ng_actions(source: dict, check: dict) -> list[tuple[str, tuple[str, ...]]]:
         action = f"增补：在「{_first_location(source, check)}」补齐审核项「{requirement}」要求的内容"
     action += f"（现状：{current.rstrip('。')}）" if current else ""
     # A common label, message or source position is not proof of a shared obligation.
-    return [(action, ("unbound_clause", rule["id"]))]
+    return [(action, ("unbound_clause", rule["id"]), _first_location(source, check))]
 
 
 def _warning_action(warning: dict) -> str:
@@ -415,8 +426,9 @@ def _remediation_items(source: dict) -> list[dict]:
         rule = check["rule_item"]
         label = f"第 {number} 项 · 审核项 {rule['id']}（{rule['category']}）"
         places = tuple(_located_evidence(source, check))
-        for action, identity in _ng_actions(source, check):
-            add(_level(check), places[0] if places else source["filename"], action, label, label + "已满足", identity, places)
+        for action, identity, location in _ng_actions(source, check):
+            self_check = f"已写明{identity[2]}" if identity[0] == "missing_required_field" else label + "已满足"
+            add(_level(check), location, action, label, self_check, identity, places)
     for warning in _warnings(source):
         basis, self_check = f"预检 {warning['code']} {warning['title']}", f"预检 {warning['code']}「{warning['title']}」不再出现"
         action = _warning_action(warning)

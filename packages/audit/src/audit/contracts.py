@@ -101,6 +101,14 @@ class EvidenceSource(BaseModel):
     excerpt: str = Field(default="", max_length=500)
 
 
+class MissingRequiredField(BaseModel):
+    """An applicable field requirement whose absence was established at this original location."""
+
+    kind: Literal["missing_required_field"] = "missing_required_field"
+    field: str = Field(min_length=1, max_length=200)
+    checked_at: EvidenceSource
+
+
 class AuditEvidence(BaseModel):
     """Per-result evidence provenance exposed by the audit interface."""
 
@@ -141,6 +149,7 @@ class AuditResultItem(BaseModel):
     status: str
     suggestions: str
     evidence: Optional[AuditEvidence] = None
+    field_findings: tuple[MissingRequiredField, ...] = ()
     clause_id: Optional[str] = None
     checks_performed: Optional[int] = None
     assertions_performed: int | None = Field(default=None, ge=0)

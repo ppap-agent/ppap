@@ -12,7 +12,7 @@ from typing import Any, Literal, TypeVar, cast, overload
 from documents.original import Original
 
 from audit.clause_scope import ClauseScope, finalize_clause
-from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, GroupContextInput, SupplyNeed, UnavailableSourceError
+from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, GroupContextInput, MissingRequiredField, SupplyNeed, UnavailableSourceError
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 
 logger = logging.getLogger(__name__)
@@ -54,6 +54,7 @@ class Verdict:
     supply_needs: tuple[SupplyNeed, ...] = ()
     # When known, count conclusive rule assertions, not source reads or citations.
     assertions: int | None = None
+    field_findings: tuple[MissingRequiredField, ...] = ()
 
 
 def required_status(first: Verdict, *others: Verdict) -> VerdictStatus:
@@ -75,8 +76,9 @@ def ng(
     severity: Literal["A", "B", "C"] | None = None,
     severity_reason: str | None = None,
     supply_needs: tuple[SupplyNeed, ...] = (),
+    field_findings: tuple[MissingRequiredField, ...] = (),
 ) -> Verdict:
-    return Verdict("NG", reason, evidence, scope, supply, severity, severity_reason, supply_needs=supply_needs)
+    return Verdict("NG", reason, evidence, scope, supply, severity, severity_reason, supply_needs=supply_needs, field_findings=field_findings)
 
 
 def unable(
@@ -152,6 +154,7 @@ class Clause:
             status=status,
             suggestions=reason,
             evidence=verdict.evidence,
+            field_findings=verdict.field_findings if status == "NG" else (),
             checks_performed=None if verdict.scope is None and verdict.evidence is None and verdict.status in {"UNABLE", "ERR"} else scope.execution_count,
             assertions_performed=verdict.assertions,
             empty_scope_basis=empty_basis,

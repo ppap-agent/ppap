@@ -223,6 +223,15 @@ def checker_response(
                     semantic["supply"] = obligations[0].model_dump(mode="json", exclude_none=True)
                     if len(obligations) > 1:
                         semantic["supply_needs"] = [need.model_dump(mode="json", exclude_none=True) for need in obligations]
+            if matched_result and status == "NG" and matched_result.field_findings:
+                fields = []
+                for point in matched_result.field_findings:
+                    anchor = _public_source(point.checked_at, fallback_version=target.file_version_id, file_facts=file_facts, frozen_sha256=frozen_sha256)
+                    # An evidence reference is not authority to edit another file.
+                    if anchor is not None and anchor in sources and anchor["file_version_id"] == target.file_version_id:
+                        fields.append({"kind": point.kind, "field": point.field, "locator": anchor["locator"]})
+                if len(fields) == len(matched_result.field_findings):
+                    semantic["field_findings"] = fields
             # Level and its override are report facts; the verdict is unchanged.
             if matched_result and matched_result.status == "NG" and status == "NG":
                 if matched_result.severity:

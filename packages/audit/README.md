@@ -161,3 +161,5 @@ RESOURCE = {
 - 叶子的结构和条款登记由 `packages/audit/tests/test_predefined_checker_directory.py` 检查。改完叶子或条文先跑 `uv run --no-sync python -m scripts.compile_preset_rules`（改条文后重编，CI 用 `--check`），再跑它。
 - 判定方法用真实样本测，测试放在 `tests/corpus/contracts/tests/`。样本试跑（`corpus_contracts.uaes_samples.run_batch`、`candidate_run`）按线上规则出结论，零核对的「通过」同样显示为技术错误。叶子要用 `audit.standard_suites._load_leaf` 读出，再交给 `agent.execution.audit_runtime.run_audit`（或 `_load_program`）按产品路径执行。不要按文件路径用 `importlib` 加载模块，仓库约定测试会拒绝。
 - 只跑受影响的测试。
+
+已接入类型化诊断的路径在判据成立时交出具体反例，而非让报告反查文案。首条路径使用 `require_field`：只有已查明某个必需字段缺失时才生成 `MissingRequiredField`，并引用该目标原件的已查位置；不确定时不生成补填动作。另有未迁移的独立问题时保留旧投影，不能只展示已接入的那部分。见 [#380](https://github.com/ppap-agent/ppap/issues/380)。
