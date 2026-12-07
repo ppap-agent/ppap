@@ -63,6 +63,7 @@ export default defineConfig({
     },
   },
   server: {
+    fs: {allow: [__dirname, path.resolve(__dirname, '../meego-plugin/src/shared')]},
     proxy: {
       '/api': {target: process.env.PPAP_PUBLIC_API_URL || 'http://127.0.0.1:8080', changeOrigin: true, rewrite: path => path.replace(/^\/api/, '')},
     },

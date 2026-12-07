@@ -142,11 +142,13 @@ jobs:
             pnpm api-types
           )
           git diff --exit-code -- apps/web/src/generated/openapi.ts
-          # The Meego plugin ships outside the images; its type check is its only gate before release.
+          # Exercise real plugin entries with a simulated host; tenant/mobile acceptance remains separate.
           (
             cd apps/meego-plugin
             corepack yarn@1.22.22 install --frozen-lockfile --ignore-scripts
             npx --yes -p typescript@5.6.3 tsc -p tsconfig.json --noEmit
+            node --experimental-strip-types --test tests/*.test.mjs
+            uv run --locked --group e2e pytest -q tests/host_ui.py
           )
           # Deep's Pi runner ships as source in the deep image; its type check and offline SDK test run here.
           (

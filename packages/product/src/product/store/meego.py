@@ -264,3 +264,44 @@ class MeegoStore:
     def set_task_target(self, principal: Principal, task_id: str, item: WorkItemRef) -> None:
         """Attach the work item as the task's writeback target; acceptance copies it to the round."""
         self.product.set_task_writeback(principal, task_id, {"provider": "meego", "object_kind": "work_item", "object_ref": item.object_ref()})
+
+    def task_standing(self, conn, principal: Principal, item: WorkItemRef, task: dict) -> tuple[dict, list[tuple[str | None, bool]]]:
+        """Project one selected task at its frozen scope. Never load the history's other reports or findings."""
+        from product.store.fact_answers import confirmed_results
+        from product.store.task_view import task_round_view
+
+        header = {key: task[key] for key in ("id", "number", "state", "round_id", "created_at", "creator")}
+        if not task["round_id"]:
+            return {**header, "conclusion": None, "progress": {"completed": 0, "total": task["selected_count"]}, "attention_count": None}, []
+        self.product._task_draft(conn, principal, task["id"], modify=False)
+        # Review suggestions are detail-only. Only recorded reviews and confirmed facts
+        # affect standing; the caller already selected a round from this tenant's drafts.
+        round = self.product._round_public(conn, task["round_id"])
+        if not round or round["source_draft_id"] != task["id"] or self.product.draft_writeback(conn, task["id"]) != {"provider": "meego", "object_kind": "work_item", "object_ref": item.object_ref()}:
+            raise KeyError("missing")
+        ids = [row["file_version_id"] for row in round["inputs"]]
+        self.product._prepared_items(conn, principal, [{"file_version_id": vid, "role": "reference"} for vid in ids])
+        reports, _ = self.product._task_file_reports(conn, principal.tenant_id, task["id"], round["id"], round["result_attempt"], mine=task["creator"]["mine"])
+        round["fact_results"] = confirmed_results(conn, round["id"])
+        # Let the Web/worker task projection apply confirmed facts and pending reports.
+        view = task_round_view({"files": [{"file": {"id": vid}, "selection": "selected"} for vid in ids]}, round, reports)
+        rows = conn.execute(
+            """SELECT i.file_version_id, s.object_ref FROM product.draft_items i
+               LEFT JOIN product.file_version_sources s ON s.file_version_id=i.file_version_id AND s.provider='meego'
+                 AND s.object_kind='work_item_file'
+               WHERE i.draft_id=%s""",
+            (task["id"],),
+        ).fetchall()
+        prefix = item.object_ref() + "/"
+        sources = {str(vid): ref[len(prefix) :] if ref and ref.startswith(prefix) else None for vid, ref in rows}
+        checks = [check for row in view["files"] if row.get("audit") for check in row["audit"]["checks"]]
+        progress = dict(view["progress"])
+        if view["execution"] in {"queued", "running"}:
+            progress["completed"] = sum(row.get("run_state") == "done" for row in view["files"])
+        return {
+            **header,
+            "state": view["state"],
+            "conclusion": view["conclusion"],
+            "progress": progress,
+            "attention_count": sum(bool(check["attention"]) for check in checks) if view["state"] == "completed" and checks else None,
+        }, [(sources.get(vid), vid in ids) for vid in sources.keys() | set(ids)]

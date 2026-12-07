@@ -27,32 +27,11 @@ export function taskResultCounts(task: Task) {
     return total
   }, {items: 0, pass_count: 0, ng_count: 0, unknown_count: 0, not_covered_count: 0, error_count: 0})
 }
-type FileAudit = NonNullable<TaskFile['audit']>
-/** 待审核 clauses of a file (无法判断 / 未覆盖), never counted as PASS: as they stand now, or as the machine left them. */
-export function pendingCount(audit: Pick<FileAudit, 'checks' | 'counts'>, machine = false): number {
-  if (machine) return audit.counts.unknown_count + audit.counts.not_covered_count
-  return audit.checks.filter(check => check.outcome ? check.outcome === 'UNABLE' || check.outcome === 'uncovered' : check.execution === 'completed' && (check.coverage === 'executed' ? check.finding?.status === 'UNABLE' : !check.finding)).length
-}
-/** 「另 N 项待审核」 beside a file label aggregated over its reviewed clauses (PRD IL-12.08); empty when none is pending or nothing was reviewed. */
-export function pendingNote(audit: Pick<FileAudit, 'checks' | 'counts' | 'conclusion' | 'confirmed_conclusion'>, machine = false): string {
-  const count = pendingCount(audit, machine)
-  const conclusion = machine ? audit.conclusion : audit.confirmed_conclusion ?? audit.conclusion
-  return count && (conclusion === 'PASS' || conclusion === 'NG') ? `另 ${count} 项待审核` : ''
-}
-/** A checker's run notes (assertion counts, diagnostic codes) are for whoever maintains the check, not the reason for the result. */
-export function programNotice(check: components['schemas']['AuditClauseEvaluation']): string | null {
-  return check.verification_scope === 'checker_execution' && check.scope_notice ? check.scope_notice : null
-}
+export {pendingCount, pendingNote, programNotice, clauseObservation} from '../../../meego-plugin/src/shared/audit-display.ts'
 /** People know a clause by its place in the rule and its name; the source id stays in a tooltip. */
 export function clauseLabel(clauses: readonly {id: string; category: string}[], id: string): string {
   const index = clauses.findIndex(row => row.id === id)
   return index < 0 ? id : `第 ${index + 1} 条 · ${clauses[index].category}`
-}
-
-export function clauseObservation(check: components['schemas']['AuditClauseEvaluation']): string {
-  if (check.execution === 'queued' || check.execution === 'running') return '本项审核中…'
-  const notice = programNotice(check) ? null : check.scope_notice === 'manual-only' || check.scope_notice === 'unsupported' ? '本条要求未完成自动检查，请核对原件并记录人工复核。' : check.scope_notice
-  return [...new Set([check.finding?.suggestions || check.finding?.classification, notice].filter(Boolean))].join('；') || '未取得判定理由。'
 }
 
 /** Wire property order is irrelevant; array order and all snapshot values are not. */

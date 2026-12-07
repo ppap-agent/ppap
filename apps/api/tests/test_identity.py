@@ -326,6 +326,7 @@ class HttpAuthTests(unittest.TestCase):
             "http://127.0.0.1:4173/audit?share=frozen-share",
             "http://127.0.0.1:4173/?round=frozen-round&clause=rule-2",
             "http://127.0.0.1:4173/tasks/frozen-task?file=frozen-file&report=frozen-report#clause-2",
+            "http://127.0.0.1:4173/tasks/task?expectedRound=frozen-round&file=original&clause=CP%3A8&focus=review",
             "http://127.0.0.1:4173/files?archiveDoc=frozen-document&auditRef=frozen-round",
         ):
             with self.subTest(target=target):
@@ -345,6 +346,26 @@ class HttpAuthTests(unittest.TestCase):
                 self.assertEqual(landed.status_code, 302)
                 self.assertEqual(landed.headers["location"], target or "http://127.0.0.1:4173/tasks/new")
                 self.assertEqual(landed.cookies.get("ppap_edition"), "current")
+
+    def test_cancelled_edition_login_stops_and_explicit_retry_retains_the_target(self):
+        from html import unescape
+        from urllib.parse import parse_qs, urlsplit
+
+        client = self._oauth_client(_TokenHttp())
+        target = "http://127.0.0.1:4173/tasks/task?expectedRound=round&file=version&clause=CP%3A8&focus=review"
+        start = client.get("/enter-current", params={"return_to": target}, follow_redirects=False)
+        login = urlsplit(start.headers["location"])
+        provider = client.get(login.path + "?" + login.query, follow_redirects=False)
+        state = parse_qs(urlsplit(provider.headers["location"]).query)["state"][0]
+        callback = client.get("/login/feishu/callback", params={"state": state, "error": "access_denied"}, follow_redirects=False)
+        stopped = client.get(callback.headers["location"], follow_redirects=False)
+        self.assertEqual(stopped.status_code, 401)
+        self.assertIn("已取消飞书登录", stopped.text)
+        self.assertNotIn("location", stopped.headers)
+        self.assertFalse(stopped.cookies.get("ppap_edition"))
+        self.assertIn('href="', stopped.text)
+        retry_url = unescape(stopped.text.split('href="', 1)[1].split('"', 1)[0])
+        self.assertEqual(retry_url, start.headers["location"])
 
     def test_enter_current_rejects_foreign_and_recursive_destinations(self):
         with _clean_env(

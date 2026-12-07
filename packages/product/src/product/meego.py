@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import httpx
@@ -229,12 +230,19 @@ class MeegoClient:
         rows = payload.get("data") or []
         if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
             raise MeegoError("meego_work_item_not_found")
-        row = rows[0]
+        row = next((row for row in rows if isinstance(row, dict) and str(row.get("id")) == item.work_item_id), None)
+        if row is None:
+            raise MeegoError("meego_work_item_not_found")
+        if not isinstance(row.get("fields"), list):
+            raise MeegoError("meego_work_item_failed")
         files = []
+        field_keys = []
         for field in row.get("fields") or []:
             # Reports PPAP wrote back are results, not material to audit.
             if not isinstance(field, dict) or field.get("field_type_key") != "multi_file" or _is_report_field(field):
                 continue
+            if field.get("field_key"):
+                field_keys.append(str(field["field_key"]))
             for value in field.get("field_value") or []:
                 if isinstance(value, dict) and value.get("uid") and value.get("name"):
                     files.append(
@@ -246,7 +254,7 @@ class MeegoClient:
                             "field_key": str(field.get("field_key") or ""),
                         }
                     )
-        return {"name": str(row.get("name") or ""), "files": files}
+        return {"name": str(row.get("name") or ""), "files": files, "attachment_field_keys": field_keys}
 
     def download(self, user_key: str, item: WorkItemRef, uid: str) -> bytes:
         headers = {"X-Plugin-Token": self.plugin_token(), "X-User-Key": user_key, "Content-Type": "application/json"}
@@ -387,26 +395,31 @@ class MeegoClient:
     def _comment_object(self, item: WorkItemRef) -> dict:
         return {"type": "WORKITEM", "work_item_type_key": item.work_item_type_key, "work_item_id": item.work_item_id}
 
-    def comment_texts(self, user_key: str, item: WorkItemRef, *, pages: int = 5) -> list[str]:
-        texts: list[str] = []
+    def comment_texts(self, user_key: str, item: WorkItemRef) -> Iterator[str]:
+        """Read until the marker is found by the caller or absence is established."""
         cursor = ""
-        for _ in range(pages):
+        seen = {cursor}
+        while True:
             payload = self._post(
                 "/open_api/comment/query",
                 {"object": self._comment_object(item), "project_key": item.project_key, "paginator": {"direction": "DESC", "cursor": cursor, "page_size": 50}},
                 user_key,
                 "comment_query",
             )
-            data = payload.get("data") or {}
-            for comment in data.get("comments") or []:
+            data = payload.get("data")
+            if not isinstance(data, dict) or not isinstance(data.get("comments"), list):
+                raise MeegoError("meego_unavailable")
+            for comment in data["comments"]:
                 if not isinstance(comment, dict) or comment.get("status") == "DELETED":
                     continue
                 rich = (comment.get("content") or {}).get("rich_text") or {}
-                texts.append(str(rich.get("doc_text") or ""))
+                yield str(rich.get("doc_text") or "")
             cursor = str(data.get("next_cursor") or "")
             if not cursor:
-                break
-        return texts
+                return
+            if cursor in seen:
+                raise MeegoError("meego_unavailable")
+            seen.add(cursor)
 
     def add_comment(self, user_key: str, item: WorkItemRef, paragraphs: list[str]) -> str:
         rich = [{"type": "paragraph", "content": [{"type": "text", "text": text}]} for text in paragraphs if text]

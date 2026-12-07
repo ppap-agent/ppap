@@ -1,0 +1,27 @@
+.workspace-views, .workspace-pager, .detail-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.workspace-views { border-bottom: 1px solid var(--semi-color-border); }
+.workspace-views button { border: 0; border-bottom: 2px solid transparent; background: none; color: var(--semi-color-text-2); padding: 6px 10px; min-height: 36px; font: inherit; cursor: pointer; }
+.workspace-views [aria-pressed=true] { color: var(--semi-color-primary); border-bottom-color: currentColor; font-weight: 600; }
+.review-rows { list-style: none; padding: 0; margin: 0; }
+.review-select { width: 100%; min-width: 0; display: grid; gap: 4px; text-align: start; overflow-wrap: anywhere; padding: 8px; border: 0; border-bottom: 1px solid var(--semi-color-border); background: transparent; color: var(--semi-color-text-0); font: inherit; cursor: pointer; }
+.review-select:hover, .review-select[aria-current] { background: var(--semi-color-fill-0); }
+.review-select[aria-current] { box-shadow: inset 3px 0 var(--semi-color-primary); }
+.review-select:focus-visible, .workspace-views button:focus-visible { outline: 2px solid var(--semi-color-primary); outline-offset: -2px; }
+.review-filename { color: var(--semi-color-text-2); font-size: 12px; }
+.review-label { overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.workspace-pager { justify-content: center; }
+.workspace .detail-title { font-size: 14px; margin: 0 0 8px; }
+.detail-actions { margin-bottom: 8px; }
+.review-pane .issue .back { display: inline-flex; }
+.workspace .office { min-height: min(360px, 55vh); }
+.review-pane.reading .issues, .review-pane:not(.reading) .detail { display: none; }
+@container ppap (min-width: 680px) {
+  .review-pane.reading .issues { display: flex; }
+  .review-pane:not(.reading) .detail { display: block; }
+}
+/* On a phone the selected finding is its own screen. Keep the local back action
+   and any modal close button, not a second copy of the work-item summary and controls. */
+@container ppap (max-width: 679.99px) {
+  .workspace:has(.review-pane.reading) > :is(.hero, .workspace-views, .flow, [aria-label="写回回执"]) { display: none; }
+  .review-pane.reading .detail-title { margin-bottom: 4px; }
+}

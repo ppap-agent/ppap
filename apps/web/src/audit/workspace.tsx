@@ -26,7 +26,7 @@ import {hasExecutionError, subjectLabel, summarizeTask, taskSubject} from './tas
 import {displayTime} from '../helpers'
 import {FactQuestions} from './fact-questions'
 import {factMachineFindings} from './fact-answers-contract'
-import {checkStatusLabel, conclusionLabel, executionLabel, reportLabel, resultLabel, resultTone, uncoveredLabel, type ResultTone} from './status-labels'
+import {checkStatusLabel, conclusionLabel, executionLabel, noConclusionLabel, reportLabel, resultLabel, resultTone, uncoveredLabel, type ResultTone} from './status-labels'
 import {deepReviewNotice} from './deep-mode'
 import {AuditBasis} from './audit-basis'
 import {RoundSignoffStrip, useRoundSignoff} from './signoff'
@@ -176,7 +176,7 @@ export function AuditWorkspace({task, busy, readError, onReadSupport, onRead, on
   const fileGroups = [{title: '审核文件', rows: targets}, {title: '比对资料', rows: references}].filter(group => group.rows.length)
   const rowView = (row: typeof queue[number]) => {
     const invalid = resultConsistencyError(task, row)
-    const state = row.match?.state === 'reference' ? '比对资料' : invalid ? '结果待确认' : row.audit ? row.audit.execution === 'completed' ? fileConclusion(row.audit) ? conclusionLabel[fileConclusion(row.audit)!] ?? '结果未知' : '结果未知' : executionLabel[row.audit.execution] : '等待读取结果'
+    const state = row.match?.state === 'reference' ? '比对资料' : invalid ? '结果待确认' : row.audit ? row.audit.execution === 'completed' ? conclusionLabel[fileConclusion(row.audit) ?? ''] ?? noConclusionLabel : executionLabel[row.audit.execution] : '等待读取结果'
     const place = running && !invalid ? row.run_state : undefined
     const badge = place ? runLabel[place] : queueStatusLabel(state)
     const tone = place ? runTone[place] : stateTone(row, invalid)

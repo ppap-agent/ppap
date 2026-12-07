@@ -2,7 +2,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from product.meego import WorkItemRef
-from product.meego_writeback import marker, report_names, summary, task_link, writeback_state
+from product.meego_writeback import legacy_report_names, marker, report_names, summary, task_link, writeback_state
 from product.store.task_view import overall
 
 
@@ -111,20 +111,37 @@ def test_work_item_references_reject_paths():
             WorkItemRef.parse(bad)
 
 
-def test_report_names_tell_same_named_files_of_one_round_apart_and_never_drift():
-    names = report_names(["PFMEA.xlsx", "控制计划.xlsx", "pfmea.xls", "PFMEA.xlsx"], "2026-11-16T07:30:00Z")
-    # The first keeps the plain name, so a report already attached under it is still recognised.
-    assert names == [
+def test_report_names_tell_rounds_and_same_named_files_apart():
+    filenames = ["PFMEA.xlsx", "PFMEA · 第 2 份.xlsx", "PFMEA.xlsx", "控制计划.xlsx"]
+    first = "929f35fe-38ba-4e01-a2ae-fe5c1f2cf51b"
+    second = "a4f08627-fd6f-40d3-ab66-0e991018318d"
+    names = report_names(filenames, "2026-11-16T07:30:00Z", first)
+    assert names[0] == f"PPAP 审核报告 · PFMEA · 2026-11-16 1530 · {first}-1.pdf"
+    assert len(set(names)) == len(names)
+    assert names == report_names(filenames, "2026-11-16T15:30:00+08:00", first)
+    assert set(names).isdisjoint(report_names(filenames, "2026-11-16T07:30:01Z", second))
+    # A name decides whether a report was already attached, so a round without its start time has none.
+    for start in (None, ""):
+        with pytest.raises(ValueError):
+            report_names(filenames, start, first)
+    with pytest.raises(ValueError):
+        report_names(filenames, "2026-11-16T07:30:00Z", "unknown")
+
+
+def test_report_name_shortens_only_the_supplier_stem_when_it_is_long():
+    identity = "929f35fe-38ba-4e01-a2ae-fe5c1f2cf51b"
+    first, second = report_names(["控制计划" * 100] * 2, "2026-11-16T07:30:00Z", identity)
+    assert len(first.encode()) <= 255 and first.endswith(f" · {identity}-1.pdf")
+    assert len(second.encode()) <= 255 and second.endswith(f" · {identity}-2.pdf")
+
+
+def test_legacy_report_names_keep_exact_matching_for_the_unattributed_archive():
+    assert legacy_report_names(["PFMEA.xlsx", "控制计划.xlsx", "pfmea.xls", "PFMEA.xlsx"], "2026-11-16T07:30:00Z") == [
         "PPAP 审核报告 · PFMEA · 2026-11-16 1530.pdf",
         "PPAP 审核报告 · 控制计划 · 2026-11-16 1530.pdf",
         "PPAP 审核报告 · pfmea · 第 2 份 · 2026-11-16 1530.pdf",
         "PPAP 审核报告 · PFMEA · 第 3 份 · 2026-11-16 1530.pdf",
     ]
-    assert len(set(names)) == len(names)
-    # A name decides whether a report was already attached, so a round without its start time has none.
-    for start in (None, ""):
-        with pytest.raises(ValueError):
-            report_names(["PFMEA.xlsx"], start)
 
 
 def test_a_work_item_opens_at_its_feishu_project_address_by_space_key():

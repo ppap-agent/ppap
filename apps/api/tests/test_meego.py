@@ -338,7 +338,7 @@ def test_writeback_reads_back_before_writing_and_never_rewrites_after_unknown(au
     monkeypatch.setattr(store, "get_audit_task", lambda who, task_id: finished_task(task_id))
     # Each round written back is the work item's latest one when it is written.
     newest = [round_id]
-    monkeypatch.setattr(store, "list_audit_tasks", lambda who, limit, offset, target=None: [finished_task("t-" + newest[0])])
+    monkeypatch.setattr(store, "list_audit_tasks", lambda who, limit, offset, target=None, **_: [finished_task("t-" + newest[0])])
     with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         bearer = {"Authorization": "Bearer " + connect(client, browser)}
         written = client.post(f"/integrations/meego/rounds/{round_id}/writeback", headers=bearer)
@@ -479,7 +479,7 @@ def test_writeback_sets_the_conclusion_field_only_for_the_latest_round_and_reads
         {"id": "t-" + older, "round_id": older, "state": "completed", "created_at": "2026-11-15T02:00:00+00:00"},
         {"id": "draft", "round_id": None, "state": "pending_confirm", "created_at": "2026-11-16T03:00:00+00:00"},
     ]
-    monkeypatch.setattr(store, "list_audit_tasks", lambda who, limit, offset, target=None: rounds)
+    monkeypatch.setattr(store, "list_audit_tasks", lambda who, limit, offset, target=None, **_: rounds)
     with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         bearer = {"Authorization": "Bearer " + connect(client, browser)}
         # A space without the field still gets the comment.
@@ -511,10 +511,11 @@ def test_writeback_attaches_each_report_once_per_round_outside_the_audited_attac
     store = auth_store_factory(settings_for(), reset=False, role="api")
     principal, browser = feishu_login(store, tenant)
     round_id = str(uuid.uuid4())
+    latest = [round_id]
     monkeypatch.setattr(store, "resource", lambda rid: Resource(rid, principal.tenant_id, "audit_round", created_by=principal.user_id))
     monkeypatch.setattr(store, "get_round", lambda rid: {"id": rid, "source_draft_id": "t-" + rid})
     monkeypatch.setattr(store, "round_writeback", lambda rid: {"provider": "meego", "object_kind": "work_item", "object_ref": "proj_1/story/42"})
-    monkeypatch.setattr(store, "list_audit_tasks", lambda who, limit, offset, target=None: [finished_task("t-" + round_id)])
+    monkeypatch.setattr(store, "list_audit_tasks", lambda who, limit, offset, target=None, **_: [finished_task("t-" + latest[0])])
 
     def with_report(task_id):
         task = finished_task(task_id)
@@ -530,21 +531,38 @@ def test_writeback_attaches_each_report_once_per_round_outside_the_audited_attac
         bearer = {"Authorization": "Bearer " + connect(client, browser)}
         # A space without the report field still gets the comment.
         assert client.post(f"/integrations/meego/rounds/{round_id}/writeback", headers=bearer).json()["reports"]["state"] == "not_configured"
-        fake.reports = []
+        old_name = "PPAP 审核报告 · PFMEA · 2026-11-16 1530.pdf"
+        fake.reports = [{"name": old_name, "uid": "legacy"}]
+        old_receipt = client.get(f"/integrations/meego/rounds/{round_id}/writeback", headers=bearer)
+        assert old_receipt.json()["reports"] == {"state": "legacy_unattributed", "found": 0, "total": 1}
         first = client.post(f"/integrations/meego/rounds/{round_id}/writeback", headers=bearer).json()
         assert first["reports"] == {"state": "written", "written": 1, "total": 1}
-        assert [row["name"] for row in fake.reports] == ["PPAP 审核报告 · PFMEA · 2026-11-16 1530.pdf"]
+        assert fake.reports[0]["name"] == old_name
+        assert round_id in fake.reports[1]["name"]
         assert asked[0]["round_id"] == round_id and asked[0]["file_version_id"] == "v-1"
+        fake.conclusion_options = {"不符合": "opt_ng"}
+        fake.conclusion = "opt_ng"
+        receipt = client.get(f"/integrations/meego/rounds/{round_id}/writeback", headers=bearer)
+        assert receipt.status_code == 200
+        assert receipt.json() == {"round_id": round_id, "comment": "present", "field": "matches", "reports": {"state": "observed", "found": 1, "total": 1}}
+        assert len(fake.comments) == 1 and fake.field_updates == 0 and fake.uploads == 1 and fake.node_calls == []
+        assert client.get(f"/integrations/meego/rounds/{round_id}/writeback").status_code == 401
         # Written back again: the name is already there, nothing is sent twice.
         assert client.post(f"/integrations/meego/rounds/{round_id}/writeback", headers=bearer).json()["reports"]["written"] == 1
         assert fake.uploads == 1
         # Reports are results; the package read from the work item does not include them.
         files = client.get("/integrations/meego/work-items/proj_1/story/42/files", headers=bearer).json()
         assert [row["name"] for row in files["files"]] == ["PFMEA.xlsx"]
-        # A lost upload reply is settled by reading the field back, not by sending again.
-        fake.reports, fake.fail_upload_unknown = [], True
-        landed = client.post(f"/integrations/meego/rounds/{round_id}/writeback", headers=bearer).json()["reports"]
+        # A second round in the same minute cannot claim the first round's PDF, even with the same filename.
+        next_round = latest[0] = str(uuid.uuid4())
+        before = client.get(f"/integrations/meego/rounds/{next_round}/writeback", headers=bearer).json()
+        assert before["reports"] == {"state": "legacy_unattributed", "found": 0, "total": 1}
+        # A lost upload reply is settled by reading back the new round-specific name.
+        fake.fail_upload_unknown = True
+        landed = client.post(f"/integrations/meego/rounds/{next_round}/writeback", headers=bearer).json()["reports"]
         assert landed["state"] == "written" and fake.uploads == 2
+        assert next_round in fake.reports[-1]["name"]
+        assert client.get(f"/integrations/meego/rounds/{next_round}/writeback", headers=bearer).json()["reports"]["found"] == 1
 
 
 @pytest.mark.parametrize("code", [1000052062, 1000052063, 30005])
@@ -653,7 +671,7 @@ def test_writeback_completes_the_waiting_ai_node_only_for_a_conforming_latest_ro
     monkeypatch.setattr(store, "round_writeback", lambda rid: {"provider": "meego", "object_kind": "work_item", "object_ref": "proj_1/story/42"})
     monkeypatch.setattr(store, "get_audit_task", lambda who, task_id: task_of(task_id))
     latest = [{"id": "t-" + round_id, "round_id": round_id, "state": "completed", "created_at": "2026-11-16T02:00:00+00:00"}]
-    monkeypatch.setattr(store, "list_audit_tasks", lambda who, limit, offset, target=None: latest)
+    monkeypatch.setattr(store, "list_audit_tasks", lambda who, limit, offset, target=None, **_: latest)
     writeback = f"/integrations/meego/rounds/{round_id}/writeback"
     with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         bearer = {"Authorization": "Bearer " + connect(client, browser)}
@@ -706,7 +724,7 @@ def test_the_round_creator_releases_a_non_conforming_latest_round_without_changi
         {"id": "t-" + round_id, "round_id": round_id, "state": "completed", "created_at": "2026-11-16T02:00:00+00:00"},
         {"id": "t-" + older, "round_id": older, "state": "completed", "created_at": "2026-11-15T02:00:00+00:00"},
     ]
-    monkeypatch.setattr(store, "list_audit_tasks", lambda who, limit, offset, target=None: rounds)
+    monkeypatch.setattr(store, "list_audit_tasks", lambda who, limit, offset, target=None, **_: rounds)
     release = f"/integrations/meego/rounds/{round_id}/release"
     with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         bearer = {"Authorization": "Bearer " + connect(client, browser)}
@@ -783,7 +801,7 @@ def test_a_reviewer_objection_keeps_a_conforming_round_from_completing_the_node_
     monkeypatch.setattr(store, "round_writeback", lambda rid: {"provider": "meego", "object_kind": "work_item", "object_ref": "proj_1/story/42"})
     monkeypatch.setattr(store, "get_audit_task", lambda who, task_id: task_of(task_id))
     latest = [{"id": "t-" + round_id, "round_id": round_id, "state": "completed", "created_at": "2026-11-16T02:00:00+00:00"}]
-    monkeypatch.setattr(store, "list_audit_tasks", lambda who, limit, offset, target=None: latest)
+    monkeypatch.setattr(store, "list_audit_tasks", lambda who, limit, offset, target=None, **_: latest)
     with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         bearer = {"Authorization": "Bearer " + connect(client, browser)}
         assert client.post("/integrations/meego/ai-node/events", json=node_event(8001, "running")).status_code == 200
@@ -833,3 +851,111 @@ def test_plugin_settings_list_the_default_plugin_first_and_only_those_with_a_sec
     assert settings.meego_plugin_secret_for(CUSTOMER_PLUGIN) == "customer-secret"
     assert settings.meego_plugin_secret_for("MII_OTHER") == ""
     assert Settings(meego_plugin_id="", meego_plugin_secret="", meego_plugins={CUSTOMER_PLUGIN: "x"}).meego_enabled()
+
+
+def test_authorized_item_summary_and_pageable_rounds_share_one_frozen_standing(auth_store_factory, monkeypatch):
+    """A result survives 51 newer drafts. A newer result doesn't hide a still-active round."""
+    from product import build_product_store
+    from psycopg.types.json import Jsonb
+
+    tenant = "meego-summary-" + uuid.uuid4().hex
+    fake = FakeMeego(tenant)
+    seed = auth_store_factory(settings_for(), reset=False)
+    store = build_product_store(seed.settings, objects=seed.objects, role="api")
+    owner, browser = feishu_login(store, tenant)
+    prefix = "/integrations/meego/work-items/proj_1/story/42"
+    target = {"provider": "meego", "object_kind": "work_item", "object_ref": "proj_1/story/42"}
+    version = store.receive_meego_upload(owner, str(uuid.uuid4()), target["object_ref"], FILE_UID, "PFMEA.xlsx", lambda: (b"file", "application/octet-stream"))
+    rid = str(uuid.uuid4())
+    rule = {"rules": [{"id": "1", "rule_to_check": "件号不同则不符合。"}]}
+    with seed._conn() as conn:
+        conn.execute("INSERT INTO product.rule_versions (id,tenant_id,title,body) VALUES (%s,%s,'件号',%s)", (rid, owner.tenant_id, Jsonb(rule)))
+
+    def seed_task(seq, *, accepted=False, other_item=False):
+        task, round_id = str(uuid.uuid4()), str(uuid.uuid4()) if accepted else None
+        created = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(minutes=seq)
+        with seed._conn() as conn:
+            conn.execute("INSERT INTO product.resources (id, tenant_id, kind) VALUES (%s,%s,'audit_draft')", (task, owner.tenant_id))
+            conn.execute(
+                """INSERT INTO product.audit_drafts (id,tenant_id,created_by,status,task_fingerprint,task_day,task_sequence,created_at,customer_preference)
+                   VALUES (%s,%s,%s,%s,'fingerprint',current_date,%s,%s,'uaes')""",
+                (task, owner.tenant_id, owner.user_id, "accepted" if accepted else "open", seq, created),
+            )
+            seed.save_draft_writeback(conn, task, {**target, "object_ref": "proj_1/story/999"} if other_item else target)
+            conn.execute("INSERT INTO product.draft_items(draft_id,file_version_id,role) VALUES (%s,%s,'target')", (task, version.id))
+            if round_id:
+                conn.execute("INSERT INTO product.resources (id, tenant_id, kind) VALUES (%s,%s,'audit_round')", (round_id, owner.tenant_id))
+                conn.execute(
+                    """INSERT INTO product.audit_rounds (id,tenant_id,created_by,source_draft_id,idempotency_key,request_fingerprint,execution,result_attempt)
+                       VALUES (%s,%s,%s,%s,%s,'fingerprint','completed',1)""",
+                    (round_id, owner.tenant_id, owner.user_id, task, round_id),
+                )
+                conn.execute(
+                    """INSERT INTO product.round_inputs(round_id,file_version_id,role,rule_version_id,rule_title,rule_body)
+                       VALUES (%s,%s,'target',%s,'件号',%s)""",
+                    (round_id, version.id, rid, Jsonb(rule)),
+                )
+                conn.execute(
+                    """INSERT INTO product.findings(id,round_id,item_key,classification,item,status,locator) VALUES (%s,%s,'1','规则','件号','NG',%s)""",
+                    (str(uuid.uuid4()), round_id, Jsonb({"file_version_id": version.id, "rule_item_id": "1"})),
+                )
+        return task, round_id
+
+    with httpx.Client(transport=httpx.MockTransport(fake)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        bearer = {"Authorization": "Bearer " + connect(client, browser)}
+        bare = client.get(prefix + "/summary", headers=bearer)
+        assert bare.status_code == 200, bare.text
+        assert bare.json()["active"] is bare.json()["last"] is bare.json()["materials_changed"] is bare.json()["comment_written"] is None
+        assert bare.json()["attachment_field_keys"] == ["field_files"]
+        past, round_id = seed_task(1, accepted=True)
+        for seq in range(2, 53):
+            active, _ = seed_task(seq)
+        foreign, _ = seed_task(53, other_item=True)
+        fake.comments.append(f"PPAP 审核轮次 {round_id}")
+        # No full task or round history hydration on the summary/history path.
+        with monkeypatch.context() as m:
+            m.setattr(store, "get_audit_task", lambda *args: pytest.fail("eager detail read"))
+            m.setattr(store, "_round_histories", lambda *args: pytest.fail("eager round-history projection"))
+            summary = client.get(prefix + "/summary", headers=bearer)
+            assert summary.status_code == 200, summary.text
+            data = summary.json()
+            assert (data["active"]["id"], data["active"]["state"], data["active"]["progress"]) == (active, "pending_confirm", {"completed": 0, "total": 1})
+            assert (data["last"]["id"], data["last"]["conclusion"], data["last"]["attention_count"]) == (past, "NG", 1)
+            assert data["materials_changed"] is False and data["comment_written"] is True
+            second, _ = seed_task(54, accepted=True)
+            fake.files = [{**fake.files[0], "uid": "replacement-with-same-name"}]
+            data = client.get(prefix + "/summary", headers=bearer).json()
+            assert (data["last"]["id"], data["active"]["id"], data["materials_changed"], data["comment_written"]) == (second, active, True, False)
+            first = client.get(prefix + "/history?limit=1", headers=bearer).json()
+            later = client.get(prefix + "/history?limit=1&offset=1", headers=bearer).json()
+            assert [entry["id"] for page in [first, later] for entry in page["audits"]] == [second, past]
+            assert first["next_offset"] == 1 and later["next_offset"] is None
+            assert "files" not in first["audits"][0]
+        assert client.get(prefix + "/tasks/" + foreign, headers=bearer).status_code == 403
+        detail = client.get(prefix + "/tasks/" + past, headers=bearer)
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["sources"] == {version.id: FILE_UID}
+        assert detail.json()["task"]["conclusion"] == "NG"
+        assert client.get(prefix + "/summary").status_code == 401
+
+        def host(request):
+            if request.url.path == "/open_api/comment/query":
+                return httpx.Response(503, json={"err_code": 503})
+            if "/no_access/" in request.url.path:
+                return httpx.Response(403, json={"err_code": 30005})
+            return fake(request)
+
+        with httpx.Client(transport=httpx.MockTransport(host)) as other_http, TestClient(create_app(store.settings, auth_store=store, http=other_http)) as other:
+            assert other.get(prefix + "/summary", headers=bearer).json()["comment_written"] is None
+            for path in ["/summary", "/history", "/tasks/" + past]:
+                assert other.get(prefix.replace("proj_1", "no_access") + path, headers=bearer).status_code == 403
+
+
+def test_material_comparison_distinguishes_omission_exclusion_and_unbound_sources():
+    from api.meego_routes import material_changes
+
+    files = [{"uid": "one", "name": "Drawing.pdf"}, {"uid": "unsupported", "name": "Note.txt"}]
+    assert material_changes(files, [("one", True), ("excluded", False)]) is False
+    assert material_changes(files, [("replaced", True), (None, False)]) is True
+    assert material_changes(files, [(None, True)]) is None
+    assert material_changes([*files, {"uid": "two", "name": "Drawing.pdf"}], [("one", True)]) is True

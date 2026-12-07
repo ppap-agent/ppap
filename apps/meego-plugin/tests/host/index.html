@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>飞书项目插件 · 隔离验收</title>
+  <body>
+    <script type="module">
+      import '@douyinfe/semi-ui/dist/css/semi.min.css';
+      const entry = new URLSearchParams(location.search).get('entry');
+      const module = entry === 'control'
+        ? await import('../../src/features/ppap_node/index.tsx')
+        : entry === 'aiNode' ? await import('../../src/features/ai_node/index.tsx')
+        : entry === 'button' ? await import('../../src/features/ppap_tab/button.tsx')
+        : await import('../../src/features/ppap_tab/index.tsx');
+      await (entry === 'modal' ? module.ppapReview : module.default)();
+    </script>
+  </body>
+</html>

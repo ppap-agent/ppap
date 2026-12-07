@@ -1,3 +1,5 @@
+import type {components} from '../generated/openapi'
+
 export type ProductSurface = 'audit' | 'archive' | 'requirements' | 'usage' | 'templates' | 'receipts'
 
 const paths: Record<ProductSurface, string> = {
@@ -60,6 +62,17 @@ export function readAuditRoute(url: URL): {surface: ProductSurface; taskId: stri
   // PPAP Audit is the new-audit page; an address naming no other page lands there.
   const surface = view && Object.hasOwn(paths, view) ? view as ProductSurface : 'audit'
   return {surface, taskId: url.searchParams.get('task')}
+}
+
+/** Validate the full requested destination in one authorized snapshot; never find a matching clause on another file. */
+export function unavailableTaskTarget(task: Pick<components['schemas']['AuditTask'], 'round_id' | 'files'>, params: URLSearchParams): string | null {
+  const expectedRound = params.get('expectedRound'), fileId = params.get('file'), clause = params.get('clause')
+  if (expectedRound !== null && (!expectedRound || task.round_id !== expectedRound)) return '此链接指定的审核轮次与任务不一致。'
+  if (fileId === null && clause === null) return null
+  const file = task.files.find(row => row.selection === 'selected' && row.file.id === fileId)
+  if (!file) return '此链接指定的文件不在本轮可查看的资料中。'
+  if (clause !== null && (!clause || !file.audit || file.audit.round_id !== task.round_id || file.audit.file_version_id !== fileId || !file.audit.checks.some(check => check.rule_item.id === clause))) return '此链接指定的条款不在这份文件的本轮审核结果中。'
+  return null
 }
 
 /** A share is not a task grant; a Round link (Feishu write-back) opens the task that Round belongs to. */

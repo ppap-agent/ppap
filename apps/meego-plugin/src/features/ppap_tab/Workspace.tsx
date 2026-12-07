@@ -1,26 +1,30 @@
 // One surface for a work item's PPAP package: what is attached, what the latest round
-// concluded about it, what is still missing, and what needs a person. Starting, confirming and
-// following an audit all happen on the document list itself.
+// concluded about it, and which work remains. Only the selected view loads its details.
 import { IconDownload, IconEyeOpened, IconMore } from '@douyinfe/semi-icons';
-import { Banner, Button, Collapse, Dropdown, Empty, List, Modal, Progress, Radio, RadioGroup, Select, Space, Spin, Table, Tag, TextArea, Tooltip, Typography } from '@douyinfe/semi-ui';
+import { Banner, Button, Dropdown, Empty, Input, Modal, Progress, Select, Space, Spin, Table, Tag, TextArea, Tooltip, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
-import type { Data, Item } from './data';
+import type { Data, Item, WorkspaceView } from './data';
 import { itemPath, outsideText } from './data';
 import { Confirm, ConfirmRow, useRevise } from './Confirm';
 import type { Revise } from './Confirm';
 import { PdfView } from './Evidence';
 import { Guide } from './Guide';
-import { Issue, openFacts } from './Issue';
-import { buildPackage, currentTemplate, customerName, documentTypeName, openTotals, pendingStart, rectification, rememberedTemplate, rememberStart, rememberTemplate, requiredTypes, standing, templateName, templateOwner, templates, unaudited, verdict } from './ledger';
-import type { Doc, OpenIssue, Package } from './ledger';
-import { bucket, bucketColor, bucketLabel, byUrgency, conclusionLabel, openCount, pendingNote, reviewOf, verdictLabel, when, withRuleVersion } from './model';
-import type { Choice, FactView, FileVersion, Job, Task, TaskFile } from './model';
+import { PageButtons, ReviewPane } from './ReviewPane';
+import { FrozenReview, RoundHistory } from './RoundHistory';
+import { noConclusionLabel } from '../../shared/audit-display';
+import { WritebackReceipt } from './WritebackReceipt';
+import './workspace-layout.css';
+import { buildPackage, currentTemplate, customerName, documentTypeName, pendingStart, rectification, rememberedTemplate, rememberStart, rememberTemplate, requiredTypes, standing, templateName, templateOwner, templates, unaudited, verdict } from './ledger';
+import type { Doc } from './ledger';
+import { bucketColor, conclusionLabel, openCount, pendingNote, verdictLabel, when, withRuleVersion } from './model';
+import type { Attachment, Choice, FileVersion, Job, Task, TaskFile } from './model';
 import { bytes, call, newId, PpapError, save, say, taskLink, waitFor } from './ppap';
 
 const { Text } = Typography;
-type Props = { item: Item; data: Data; user: string; stalled: boolean; refresh: () => Promise<void>; onWritten: (roundId: string) => void; onDisconnect: () => void };
-type Input = { file_version_id: string; validation_id: string; selection: 'selected'; removal_reason: null; preferred_rule_version_id?: string; reference_only?: boolean };
+export type { WorkspaceView } from './data';
+export type WorkspaceTarget = { view: WorkspaceView; taskId?: string; roundId?: string; fileId?: string; clauseId?: string };
+type Props = { initial?: WorkspaceTarget; onViewChange: (view: WorkspaceView) => void; onExpand?: (target: WorkspaceTarget) => void; item: Item; data: Data; user: string; stalled: boolean; refresh: () => Promise<void>; onDisconnect: () => void };
+type FileInput = { file_version_id: string; validation_id: string; selection: 'selected'; removal_reason: null; preferred_rule_version_id?: string; reference_only?: boolean };
 type Carried = { file: FileVersion; validation_id?: string; validation?: { state?: string }; preferred_rule_version_id?: string; reference_only?: boolean; rule_options?: Choice[] };
 
 const reportReady = (row: TaskFile) => Boolean(row.audit?.report.state === 'ready' && row.audit.report.report_id && row.audit.report.artifact && row.audit.result_attempt !== null);
@@ -30,7 +34,7 @@ const reportPath = (task: Task, row: TaskFile) => {
   return `/audit-tasks/${task.id}/reports/${audit.report.report_id}/pdf?${query}`;
 };
 
-export function Workspace({ item, data, user, stalled, refresh, onWritten, onDisconnect }: Props) {
+export function Workspace({ initial, onExpand, onViewChange, item, data, user, stalled, refresh, onDisconnect }: Props) {
   const pack = useMemo(() => buildPackage(data.attachments, data.tasks, data.sources), [data]);
   const { docs, flight, latest } = pack;
   const view = useMemo(() => standing(latest, pack.previous), [latest, pack.previous]);
@@ -57,19 +61,43 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
   const [busy, setBusy] = useState('');
   const [notice, setNotice] = useState('');
   const [guide, setGuide] = useState(false);
-  const [open, setOpen] = useState<{ file: string; clause: string } | null>(null);
-  const [report, setReport] = useState<TaskFile | null>(null);
+  const [panel, setPanel] = useState<WorkspaceView>(initial?.view ?? 'materials');
+  const [fileQuery, setFileQuery] = useState('');
+  const [fileOffset, setFileOffset] = useState(0);
+  const [readback, setReadback] = useState<{ round: string; attempt: number }>();
+  const writing = useRef(false);
+  const [reportId, setReportId] = useState<{ round: string; file: string; artifact: string } | null>(null);
+  const report = latest?.round_id === reportId?.round && reportId
+    ? latest?.files.find(row => row.file.id === reportId.file && reportReady(row) && row.audit!.report.artifact!.artifact_id === reportId.artifact)
+    : null;
+  const [reviewFile, setReviewFile] = useState<{ round: string; file: string } | null>(null);
+  const [draftTarget, setDraftTarget] = useState(initial?.view === 'confirm' ? initial.taskId : undefined);
   const [reselect, setReselect] = useState(false);
-  const [scope, setScope] = useState<'attention' | 'all'>('attention');
   const revise = useRevise(refresh, setBusy, setNotice);
-  // Every clause of the latest round, for a person who wants to see what conformed too.
-  const shown: OpenIssue[] = useMemo(() => {
-    if (scope === 'attention' || !latest) return view.issues;
-    const changes = new Map(view.issues.map(issue => [issue.row.file.id + '|' + issue.check.rule_item.id, issue.change]));
-    return latest.files
-      .filter(row => row.selection === 'selected' && row.audit)
-      .flatMap(row => row.audit!.checks.slice().sort(byUrgency).map(check => ({ row, check, change: changes.get(row.file.id + '|' + check.rule_item.id) ?? null })));
-  }, [scope, latest, view.issues]);
+  const changed = data.summary.materials_changed;
+  function switchPanel(next: WorkspaceView) {
+    setReportId(null);
+    if (next === 'confirm') setDraftTarget(data.summary.active?.id);
+    setPanel(next);
+    onViewChange(next);
+  }
+  const confirmationAttachmentSet = useRef<{ key:string; uids:Set<string> } | null>(null);
+  useEffect(() => {
+    if (panel !== 'confirm') { confirmationAttachmentSet.current = null; return; }
+    if (data.view !== 'confirm' || !flight) return;
+    const key = JSON.stringify([flight.id, flight.input_revision, flight.confirmation_basis_digest]);
+    if (confirmationAttachmentSet.current?.key !== key)
+      confirmationAttachmentSet.current = { key, uids: new Set(data.attachments.map(file => file.uid)) };
+  }, [panel, data, flight]);
+  async function verifyMaterials() {
+    const baseline = confirmationAttachmentSet.current;
+    if (!baseline || !flight || baseline.key !== JSON.stringify([flight.id, flight.input_revision, flight.confirmation_basis_digest])) return false;
+    const fresh = await call<{ files: Attachment[] }>(`${itemPath(item)}/files`);
+    const now = new Set(fresh.files.map(file => file.uid));
+    // A refresh of the summary must not replace the inventory this person saw.
+    return now.size === baseline.uids.size && [...baseline.uids].every(uid => now.has(uid)) &&
+      flight.files.filter(row => row.selection === 'selected').every(row => now.has(data.sources[row.file.id]));
+  }
 
   // A package is everything attached, so each attachment starts selected; a person's own choices are kept.
   useEffect(() => {
@@ -92,8 +120,9 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
   // Nothing is accepted or charged until the person confirms. Once anyone has a task here, every
   // further audit is a person's own choice.
   const autoStarted = useRef(false);
+  const preparing = useRef(false);
   useEffect(() => {
-    if (!nodeWaiting || autoStarted.current || data.tasks.length || busy || !chosen.length || !customer) return;
+    if (panel !== 'materials' || data.view !== 'materials' || !nodeWaiting || autoStarted.current || data.tasks.length || busy || !chosen.length || !customer) return;
     autoStarted.current = true;
     void start();
   });
@@ -120,6 +149,8 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
       setNotice('请先选择审核客户：在「审核模板」中选一个客户的模板。');
       return;
     }
+    if (preparing.current) return;
+    preparing.current = true;
     // The same start (same package, same earlier round, same customer) retried after its reply was lost
     // or its link to the work item failed: read the audit back and link it, never create a second one.
     const key = itemPath(item);
@@ -129,7 +160,7 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
       if (pending?.from === from) {
         setBusy('正在提交…');
         const found = await call<Task>(`/audit-tasks/${pending.task}`).then(
-          () => true,
+          task => task.id === pending.task && task.creator.mine,
           failure => {
             // PPAP answers a task that does not exist as not accessible; this id was this person's own.
             if (failure instanceof PpapError && (failure.status === 403 || failure.status === 404)) return false;
@@ -147,7 +178,7 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
       rememberStart(key, null);
       const earlier = latest?.round_id ? await call<{ customer_preference: string | null; files: Carried[] }>(`/rounds/${latest.round_id}/reaudit-inputs`) : null;
       const carried = new Map((earlier?.files ?? []).map(entry => [entry.file.id, entry]));
-      const inputs: Input[] = [];
+      const inputs: FileInput[] = [];
       const skipped: string[] = [];
       for (const [index, doc] of chosen.entries()) {
         setBusy(`正在准备资料 ${index + 1}/${chosen.length}…`);
@@ -178,36 +209,48 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
     } catch (failure) {
       setNotice(say(failure));
     } finally {
+      preparing.current = false;
       setBusy('');
     }
   }
 
   async function writeBack() {
-    if (!latest?.round_id) return;
+    if (!latest?.round_id || writing.current) return;
+    writing.current = true;
+    const round = latest.round_id;
     setBusy('写回中…');
     setNotice('');
     try {
-      const reply = await call<{ field: string; reports?: { state: string; written: number; total: number }; node?: string }>(`/integrations/meego/rounds/${latest.round_id}/writeback`, { method: 'POST' });
-      onWritten(latest.round_id);
+      const reply = await call<{ round_id: string; state: string; field: string; reports?: { state: string; written: number; total: number }; node?: string }>(`/integrations/meego/rounds/${latest.round_id}/writeback`, { method: 'POST' });
+      if (reply.round_id !== latest.round_id || !['written', 'already_written'].includes(reply.state)) {
+        setNotice('尚未取得本轮写回回执，请先核对工作项。');
+        return;
+      }
+      const comment = reply.state === 'already_written' ? `${latest.number} 的评论已存在，未重复发布` : `${latest.number} 的结论已写入工作项评论`;
       const field = { written: '，并更新了“PPAP 审核结论”字段', unchanged: '，“PPAP 审核结论”字段已是该结论', not_configured: '' }[reply.field] ?? '';
       const reports = reply.reports?.state === 'written' && reply.reports.written > 0 ? `，${reply.reports.written} 份审核报告已在“PPAP 审核报告”字段` : '';
-      void window.JSSDK.toast.success('已写入工作项评论区' + field + reports + (reply.node === 'completed' ? '，流程节点已完成' : ''));
+      void window.JSSDK.toast.success(comment + field + reports + (reply.node === 'completed' ? '，流程节点已完成' : ''));
       // One notice at a time, the one the person can act on first.
       const notes: string[] = [];
       if (reply.field === 'not_configured') notes.push('这个空间还没有“PPAP 审核结论”字段，管理员添加后，结论会同时写入字段，可用于流转条件和视图筛选。');
-      else if (reply.field === 'failed' || reply.field === 'unknown') notes.push('“PPAP 审核结论”字段没有更新成功，请检查你对这个字段的编辑权限后再写回一次。');
+      else if (reply.field === 'unknown') notes.push('结论字段写回结果尚未核实；请先读回工作项。');
+      else if (reply.field === 'failed') notes.push('结论字段更新失败，请核对字段权限。');
       if (reply.reports?.state === 'not_configured') notes.push('这个空间还没有“PPAP 审核报告”附件字段，管理员添加后，逐文件审核报告会一并写回。');
       else if (reply.reports?.state === 'pending') notes.push('有审核报告还在生成，生成后再写回一次即可补上。');
-      else if (reply.reports?.state === 'failed' || reply.reports?.state === 'unknown') notes.push('审核报告没有全部附上，请稍后再写回一次；已附上的不会重复。');
+      else if (reply.reports?.state === 'unknown') notes.push('报告附件写回结果尚未核实；请先读回工作项。');
+      else if (reply.reports?.state === 'failed') notes.push('审核报告未能全部附上。');
       if (reply.node === 'review_objection') notes.push('复核人对这次“符合”的结论有异议，流程节点继续等待：重新审核整包，或人工放行。');
       else if (reply.node === 'not_passed') notes.push('结论不是“符合”，流程节点继续等待：整改后重新审核整包；确需例外时，可以人工放行。');
-      else if (reply.node === 'failed' || reply.node === 'unknown') notes.push('流程节点没有自动完成，请稍后再写回一次。');
+      else if (reply.node === 'unknown') notes.push('流程节点是否完成尚未核实，请读回节点状态。');
+      else if (reply.node === 'failed') notes.push('流程节点没有自动完成。');
       else if (reply.node === 'not_configured') notes.push('流程里的 PPAP 节点尚未配置完成，请联系管理员。');
-      if (notes.length) setNotice('结论已写入评论区。' + notes.join(''));
+      if (notes.length) setNotice(comment + '。' + notes.join(''));
       await refresh();
     } catch (failure) {
       setNotice(say(failure));
     } finally {
+      writing.current = false;
+      setReadback(last => ({ round, attempt: (last?.attempt ?? 0) + 1 }));
       setBusy('');
     }
   }
@@ -231,65 +274,8 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
     }
   }
 
-  // Files and folders go into the work item's own attachment field with the person's Meego identity,
-  // so the work item stays the one place that holds the package; the list below then reads them as usual.
-  const filePicker = useRef<HTMLInputElement>(null);
-  const folderPicker = useRef<HTMLInputElement>(null);
-  async function upload(list: FileList | null) {
-    // Hidden and system files in a folder are not PPAP material.
-    const files = [...(list ?? [])].filter(file => !file.name.startsWith('.') && !['Thumbs.db', 'desktop.ini'].includes(file.name));
-    if (!files.length) return;
-    // A folder may hold two files of one name in different subfolders; the work item keeps names, so the first one goes.
-    const seen = new Set<string>();
-    const unique = files.filter(file => !seen.has(file.name) && Boolean(seen.add(file.name)));
-    const repeated = files.length - unique.length;
-    if (docs.length + unique.length > ATTACHMENT_LIMIT) {
-      setNotice(`一个附件字段最多 ${ATTACHMENT_LIMIT} 份文件，这次选了 ${unique.length} 份，已有 ${docs.length} 份。请分开上传或减少文件。`);
-      return;
-    }
-    setNotice('');
-    const existed: string[] = [];
-    const failed: string[] = [];
-    for (const [index, file] of unique.entries()) {
-      setBusy(`正在上传 ${index + 1}/${unique.length}…`);
-      try {
-        const reply = await call<{ state: string }>(`${itemPath(item)}/files?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file });
-        if (reply.state === 'exists') existed.push(file.name);
-      } catch (failure) {
-        failed.push(`${file.name}（${say(failure)}）`);
-      }
-    }
-    setBusy('');
-    const notes = [
-      `已上传 ${unique.length - existed.length - failed.length} 份。`,
-      existed.length ? `${existed.length} 份同名文件已在工作项里，没有重复上传。` : '',
-      repeated ? `文件夹里有 ${repeated} 份同名文件，只上传了第一份。` : '',
-      failed.length ? `没有上传成功：${failed.join('；')}` : '',
-    ];
-    setNotice(notes.filter(Boolean).join(''));
-    await refresh().catch(failure => setNotice(say(failure)));
-  }
-  const uploader = (
-    <>
-      <input ref={filePicker} type="file" multiple hidden onChange={event => { void upload(event.target.files); event.target.value = ''; }} />
-      <input ref={folderPicker} type="file" multiple hidden {...{ webkitdirectory: '' }} onChange={event => { void upload(event.target.files); event.target.value = ''; }} />
-      <Dropdown
-        trigger="click"
-        clickToHide
-        position="bottomRight"
-        render={
-          <Dropdown.Menu>
-            <Dropdown.Item onClick={() => filePicker.current?.click()}>选择文件</Dropdown.Item>
-            <Dropdown.Item onClick={() => folderPicker.current?.click()}>选择文件夹</Dropdown.Item>
-          </Dropdown.Menu>
-        }
-      >
-        <Button disabled={Boolean(busy)}>上传资料</Button>
-      </Dropdown>
-    </>
-  );
-
   async function download(row: TaskFile) {
+    if (!latest?.round_id || latest.round_id !== row.audit?.round_id || !reportReady(row)) return;
     try {
       save(await bytes(reportPath(latest!, row)), row.audit!.report.artifact!.filename);
     } catch (failure) {
@@ -298,6 +284,7 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
   }
 
   async function regenerate(row: TaskFile) {
+    if (!latest?.round_id || latest.round_id !== row.audit?.round_id || !row.audit.report.regenerate_allowed) return;
     const audit = row.audit!;
     setBusy('正在重新生成报告…');
     setNotice('');
@@ -331,108 +318,73 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
     }
   }
 
-  const ngCount = view.issues.filter(issue => bucket(issue.check) === 'NG').length;
-  const totals = openTotals(latest);
+  const ngCount = view.issues.filter(issue => issue.check.outcome === 'NG').length;
   const written = latest?.round_id ? (data.written === null ? null : data.written.includes(latest.round_id)) : null;
   // Writing back and releasing speak for the round on the work item: only its creator does either.
-  const writable = !flight && mine && Boolean(latest?.round_id) && ['PASS', 'NG', 'UNKNOWN'].includes(total);
-  const current = open && shown.find(issue => issue.row.file.id === open.file && issue.check.rule_item.id === open.clause);
+  const writable = !data.summary.active && mine && Boolean(latest?.round_id) && ['PASS', 'NG', 'UNKNOWN'].includes(total);
   const startLabel = !latest ? `审核 ${chosen.length} 份资料` : mine ? `重新审核整包（${chosen.length} 份）` : `由我重新审核整包（${chosen.length} 份）`;
   // Once the package has changed, the next step is a new round; until then it is sharing the conclusion.
-  const startFirst = !latest || pack.stale || !writable || written === true;
+  const startFirst = !latest || changed === true || !writable || written === true;
   const released = latest?.round_id ? data.releases[latest.round_id] : undefined;
   // Only the latest, unchanged, written-back round of a waiting node can be released.
   // A reviewer's objection keeps a conforming round from completing the node on its own; the conclusion stays as found.
   const objection = Boolean(latest?.objection);
-  const releasable = nodeWaiting && mine && !released && !pack.stale && (total === 'NG' || total === 'UNKNOWN' || (total === 'PASS' && objection));
+  const releasable = !data.summary.active && nodeWaiting && mine && !released && changed === false && (total === 'NG' || total === 'UNKNOWN' || (total === 'PASS' && objection));
   // Written back and conforming, the node completes itself, unless a reviewer objects.
   const waitingText =
-    total === 'PASS' && objection && !pack.stale
+    total === 'PASS' && objection && changed === false
       ? '流程正在等待 PPAP 审核：复核人对这次“符合”的结论有异议，写回后流程仍会等待。重新审核整包，或由发起人人工放行。'
       : '流程正在等待 PPAP 审核：核对资料并确认后开始审核；结论为“符合”并写回后，流程自动进入下一步。';
 
   // One primary action, chosen by where the package stands; the rest wait in the menu.
-  const canStart = choosing && chosen.length > 0;
+  const canStart = panel === 'materials' && data.view === 'materials' && choosing && chosen.length > 0;
   const canWrite = writable && written !== true;
   const primary: 'start' | 'write' | null = canStart && startFirst ? 'start' : canWrite ? 'write' : canStart ? 'start' : null;
   const outside = data.aiNode?.status === 'completed' && Boolean(data.aiNode.outside);
   // Where the flow stands, said once: the first of these that applies.
   const flow: { tone: Tone; text: string; spin?: boolean; action?: { label: string; run: () => void } } | null =
-    total === 'ERROR' && !flight
+    total === 'ERROR' && !data.summary.active
       ? { tone: 'warning', text: '上次审核出现技术错误，结果不完整，不能写回。请重新审核。' }
       : stalled
         ? { tone: 'info', text: '处理时间较长。', action: { label: '刷新', run: () => void refresh() } }
-        : flight && flight.state !== 'pending_confirm' && flight.state !== 'matching'
-          ? { tone: 'info', spin: true, text: `审核进行中${flight.progress ? `，已完成 ${flight.progress.completed}/${flight.progress.total} 份` : ''}。可以离开这个页面，审核会继续。` }
-          : foreign && flight!.state === 'pending_confirm'
+        : foreign && flight!.state === 'pending_confirm'
             ? { tone: 'info', text: `${flight!.creator.name || '同事'} 已准备一次审核，等待其确认。你也可以由自己审核整包。` }
-          : pack.stale && !flight
-            ? { tone: 'warning', text: `资料在上次审核后有变化${staleWords(pack)}。当前结论针对的是变化前的资料，重新审核整包后才反映现状。` }
-            : outside
+          : outside
               ? { tone: 'warning', text: `${outsideText}审核结论保持为“${verdictLabel[total]}”。` }
               : nodeWaiting
                 ? { tone: 'info', text: waitingText }
                 : released
                   ? { tone: 'neutral', text: `${released.by || '有人'} 于 ${when(released.at)} 人工放行了这次审核${data.aiNode?.status === 'completed' ? '，流程已进入下一步' : ''}。理由：${released.reason}。审核结论保持为“${verdictLabel[total]}”。` }
                   : null;
-  const meta = [
-    `${docs.length} 份资料`,
-    latest && !mine && `${latest.creator.name || '同事'} 发起`,
-    latest && when(latest.round_started_at ?? latest.created_at),
-    latest && (ngCount ? `不符合 ${ngCount} 项` : ''),
-    latest && (totals.open ? `待处理 ${totals.open} 项` : ''),
-    latest && (totals.pending ? `另 ${totals.pending} 项待审核` : ''),
-    latest?.round_id && written !== null && (written ? '已写回' : '尚未写回'),
-  ].filter(Boolean);
-  const issuesFirst = Boolean(latest && view.issues.length);
-  const issuesRef = useRef<HTMLElement>(null);
-  const goToIssues = () => {
-    setScope('attention');
-    issuesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const confirmable = data.summary.active?.state === 'pending_confirm' && data.summary.active.creator.mine && !reselect;
+  const currentPanel = panel;
+  const fileNeedle = fileQuery.trim().toLocaleLowerCase();
+  const filteredDocs = docs.filter(doc => !fileNeedle || [doc.attachment.name, doc.type ?? '', data.fields[doc.attachment.field_key] ?? ''].some(value => value.toLocaleLowerCase().includes(fileNeedle)));
+  const pageSize = 12;
+  const fileFirst = Math.min(fileOffset, Math.max(0, Math.floor((filteredDocs.length - 1) / pageSize) * pageSize));
+  const pageDocs = filteredDocs.slice(fileFirst, fileFirst + pageSize);
+  const goToIssues = (row: TaskFile) => {
+    if (!row.audit) return;
+    setReviewFile({ round: row.audit.round_id, file: row.file.id });
+    switchPanel('attention');
   };
-
-  const issuesSection = latest && (
-    <section className="section" ref={issuesRef} aria-labelledby="ppap-issues">
-      <div className="section-head">
-        <h3 id="ppap-issues">需要处理<span className="count">{view.issues.length}</span></h3>
-        <RadioGroup type="button" buttonSize="small" aria-label="显示范围" value={scope} onChange={event => setScope(event.target.value as 'attention' | 'all')}>
-          <Radio value="attention">待处理</Radio>
-          <Radio value="all">全部检查项</Radio>
-        </RadioGroup>
-      </div>
-      {shown.length === 0 ? (
-        <Text type="tertiary">没有待处理的问题{view.resolved.length ? `，上一次的 ${view.resolved.length} 个问题已解决` : ''}。</Text>
-      ) : (
-        <div className={current ? 'split has-detail' : 'split'}>
-          <nav className="issues" aria-label="检查项">
-            <IssueList issues={shown} facts={data.facts} current={open} onOpen={issue => setOpen({ file: issue.row.file.id, clause: issue.check.rule_item.id })} />
-            {view.resolved.length > 0 && (
-              <Collapse>
-                <Collapse.Panel header={`已解决 ${view.resolved.length} 项`} itemKey="resolved">
-                  <List size="small" dataSource={view.resolved} renderItem={entry => <List.Item main={<Text ellipsis={{ showTooltip: true, rows: 2 }}>{entry.check.rule_item.rule_to_check}</Text>} extra={<Tag color="green" type="light" size="small">已解决</Tag>} />} />
-                </Collapse.Panel>
-              </Collapse>
-            )}
-          </nav>
-          <section className="detail">
-            {current ? (
-              <Issue task={latest} row={current.row} check={current.check} position={current.row.audit!.checks.indexOf(current.check) + 1} stale={pack.stale} facts={data.facts} onBack={() => setOpen(null)} onChanged={refresh} />
-            ) : (
-              <Text type="tertiary" className="placeholder">选择一项，对照原件核对并记录复核。</Text>
-            )}
-          </section>
-        </div>
-      )}
-    </section>
-  );
-
+  const switchFilePage = (delta: number) => setFileOffset(Math.max(0, fileFirst + delta * pageSize));
+  const changedDraft = panel === 'confirm' && draftTarget && flight?.state === 'pending_confirm' && draftTarget !== flight.id;
+  const requestedFrozenRound = panel === 'attention' && initial?.view === 'attention' && initial.taskId && initial.roundId &&
+    (initial.taskId !== latest?.id || initial.roundId !== latest?.round_id) ? { id: initial.taskId, round_id: initial.roundId } : null;
   const docsSection = (
     <section className="section" aria-labelledby="ppap-docs">
       <div className="section-head">
         <h3 id="ppap-docs">资料<span className="count">{docs.length}</span></h3>
-        {docs.length > 0 && uploader}
+        <Text type="tertiary" size="small">在工作项附件字段添加或更换资料</Text>
       </div>
-      <DocTable uploader={uploader} docs={docs} fields={data.fields} typeNames={data.typeNames} flight={flight} revise={revise} selectable={choosing && !busy} busy={Boolean(busy)} picked={picked} onPick={setPicked} onIssues={goToIssues} onReport={setReport} onDownload={row => void download(row)} onRegenerate={row => void regenerate(row)} onRefresh={() => void refresh().catch(failure => setNotice(say(failure)))} />
+      {docs.length > 0 && <Input aria-label="搜索全部资料" placeholder="搜索文件名、类型或附件字段" showClear value={fileQuery} onChange={value => { setFileQuery(value); setFileOffset(0); }} />}
+      {fileNeedle && !pageDocs.length ? <Text type="tertiary">没有符合筛选条件的资料。</Text> : <DocTable docs={pageDocs} fields={data.fields} typeNames={data.typeNames} flight={flight} revise={revise} selectable={choosing && !busy} busy={Boolean(busy)} picked={picked} onPick={keys => setPicked(previous => {
+        const next = new Set(previous);
+        pageDocs.forEach(doc => keys.has(doc.attachment.uid) ? next.add(doc.attachment.uid) : next.delete(doc.attachment.uid));
+        return next;
+      })} onIssues={goToIssues} onReport={row => { if (row.audit?.report.artifact) setReportId({ round: row.audit.round_id, file: row.file.id, artifact: row.audit.report.artifact.artifact_id }); }} onDownload={row => void download(row)} onRegenerate={row => void regenerate(row)} onRefresh={() => void refresh().catch(failure => setNotice(say(failure)))} />}
+      <PageButtons offset={fileFirst} count={pageDocs.length} more={fileFirst + pageSize < filteredDocs.length} previous={() => switchFilePage(-1)} next={() => switchFilePage(1)}>资料分页</PageButtons>
       {customer && missing.length > 0 && (
         <div className="missing">
           <Text type="tertiary">{customerName(data.customers, customer)} 要求的资料中，还有 {missing.length} 类没有提交。</Text>
@@ -448,18 +400,17 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
     </section>
   );
 
+  if (data.view !== panel) return <p role="status"><Spin size="small" /> 正在读取所选视图…</p>;
+  if (requestedFrozenRound) return <div className="workspace">
+    <p>正在查看指定轮次的冻结资料，不是本轮资料。</p>
+    <FrozenReview key={requestedFrozenRound.round_id} item={item} target={requestedFrozenRound} initial={initial} onExpand={onExpand} />
+  </div>;
+  if (changedDraft) return <div role="status">本工作项的待确认任务已变，没有改为确认新的任务。 <Button onClick={() => switchPanel('materials')}>返回工作项资料</Button></div>;
   return (
     <div className="workspace">
       <header className="hero">
-        <div className="hero-main">
-          <span className={`hero-verdict tone-${toneOf(total)}`}>
-            <span className="dot" aria-hidden="true" />
-            {verdictLabel[total]}
-          </span>
-          <span className="hero-meta">{meta.join(' · ')}</span>
-        </div>
         <div className="hero-actions">
-          {choosing && (!customer || !latest && allTemplates.size > 1) && (
+          {currentPanel === 'materials' && data.view === 'materials' && choosing && (!customer || !latest && allTemplates.size > 1) && (
             <Select
               size="default"
               aria-label="审核模板"
@@ -475,6 +426,7 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
             />
           )}
           {releasable && <Button type="warning" disabled={Boolean(busy)} onClick={() => setReleasing(true)}>人工放行</Button>}
+          {confirmable && currentPanel !== 'confirm' && <Button theme="solid" type="primary" disabled={Boolean(busy)} onClick={() => switchPanel('confirm')}>核对送审范围</Button>}
           {primary === 'start' && <Button theme="solid" type="primary" loading={Boolean(busy)} onClick={() => void start()}>{startLabel}</Button>}
           {primary === 'write' && <Button theme="solid" type="primary" loading={Boolean(busy)} onClick={() => void writeBack()}>写回工作项</Button>}
           <Dropdown
@@ -488,7 +440,7 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
                 {/* Writing back again is safe: the comment is not repeated, and the conclusion field is brought up to date. */}
                 {writable && written === true && <Dropdown.Item disabled={Boolean(busy)} onClick={() => void writeBack()}>重新写回</Dropdown.Item>}
                 {ngCount > 0 && <Dropdown.Item onClick={() => void copyList()}>复制整改清单</Dropdown.Item>}
-                {(flight ?? latest) && <Dropdown.Item onClick={() => window.JSSDK.navigation.open(taskLink((flight ?? latest)!.id), '_blank')}>在 PPAP 中打开这次审核</Dropdown.Item>}
+                {(flight ?? latest) && <Dropdown.Item onClick={() => window.JSSDK.navigation.open(taskLink((flight ?? latest)!.id, { roundId: (flight ?? latest)?.round_id ?? undefined }), '_blank')}>在 PPAP 中打开这次审核</Dropdown.Item>}
                 <Dropdown.Item onClick={() => setGuide(true)}>使用说明</Dropdown.Item>
                 <Dropdown.Divider />
                 <Dropdown.Title>以 {user} 的 PPAP 身份使用</Dropdown.Title>
@@ -503,7 +455,7 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
       <Guide visible={guide} onClose={() => setGuide(false)} />
       {busy && <p className="flow tone-info" role="status"><Spin size="small" /><span>{busy}</span></p>}
       {notice && <Banner type="warning" fullMode={false} description={notice} onClose={() => setNotice('')} />}
-      {flow && !busy && (
+      {flow && !busy && currentPanel !== 'history' && (
         <p className={`flow tone-${flow.tone}`} role="status">
           {flow.spin ? <Spin size="small" /> : <span className="dot" aria-hidden="true" />}
           <span>
@@ -527,55 +479,45 @@ export function Workspace({ item, data, user, stalled, refresh, onWritten, onDis
           <TextArea aria-label="放行理由" value={reason} maxLength={500} autosize={{ minRows: 2, maxRows: 6 }} onChange={setReason} placeholder="例如：客户已书面接受该偏差" />
         </Space>
       </Modal>
-      {flight && !foreign && flight.state === 'pending_confirm' && !reselect && <Confirm task={flight} rules={data.rules} customers={data.customers} space={item.project_key} revise={revise} refresh={refresh} onReselect={() => setReselect(true)} />}
+      {latest?.round_id && !initial?.clauseId && <WritebackReceipt key={latest.round_id} roundId={latest.round_id} readAfter={readback?.round === latest.round_id ? readback.attempt : 0} />}
+      <nav className="workspace-views" aria-label="工作项审核视图">
+        {([['attention','待处理'],['materials','资料'],['history','轮次']] as const).map(([id,label]) => <button type="button" key={id}
+          aria-pressed={currentPanel === id} onClick={() => { setReviewFile(null); switchPanel(id); }}>{label}</button>)}
+      </nav>
+      {currentPanel === 'confirm' && !confirmable && <Text>当前任务没有可由你确认的送审范围。</Text>}
+      {currentPanel === 'confirm' && flight && confirmable && <Confirm key={flight.id + ':' + flight.input_revision + ':' + flight.confirmation_basis_digest}
+        task={flight} rules={data.rules} customers={data.customers} space={item.project_key} revise={revise} refresh={refresh}
+        verifyMaterials={verifyMaterials} onReselect={() => { setReselect(true); switchPanel('materials'); }} />}
 
       {report && latest ? (
         <article className="report-view" aria-label="审核报告">
           <div className="report-head">
-            <Button size="small" theme="borderless" onClick={() => setReport(null)}>返回</Button>
+            <Button size="small" theme="borderless" onClick={() => setReportId(null)}>返回</Button>
             <Text strong ellipsis={{ showTooltip: true }}>{report.audit!.report.artifact!.filename}</Text>
             <Button size="small" icon={<IconDownload />} onClick={() => void download(report)}>下载</Button>
           </div>
           <PdfView key={report.file.id} name={report.audit!.report.artifact!.filename} load={() => bytes(reportPath(latest, report))} />
         </article>
-      ) : issuesFirst ? (
-        <>
-          {issuesSection}
-          {docsSection}
-        </>
-      ) : (
-        <>
-          {docsSection}
-          {issuesSection}
-        </>
-      )}
+      ) : currentPanel === 'attention' ? latest
+        ? <ReviewPane key={latest.round_id!} task={latest} fileFilter={reviewFile?.round === latest.round_id ? reviewFile?.file : undefined} facts={data.facts} stale={changed === true} initial={initial} onExpand={onExpand} onChanged={refresh} />
+        : <Text type="tertiary">还没有已完成的审核结果。</Text>
+        : currentPanel === 'materials' ? docsSection : currentPanel === 'history' ? <RoundHistory item={item} onExpand={onExpand} /> : null}
     </div>
   );
 }
 
 type Tone = 'pass' | 'ng' | 'warning' | 'info' | 'neutral';
-const toneOf = (total: keyof typeof verdictLabel): Tone => (total === 'PASS' ? 'pass' : total === 'NG' ? 'ng' : total === 'NONE' ? 'neutral' : 'warning');
-
-function staleWords(pack: Package): string {
-  const added = pack.docs.filter(doc => doc.state === 'added').length;
-  const parts = [added ? `新增 ${added} 份` : '', pack.removed.length ? `移除 ${pack.removed.length} 份` : ''].filter(Boolean);
-  return parts.length ? `（${parts.join('，')}）` : '';
-}
-
-// Feishu Project keeps at most this many files in one attachment field.
-const ATTACHMENT_LIMIT = 50;
 
 // The documents ---------------------------------------------------------
 
-type DocTableProps = { uploader: ReactNode; docs: Doc[]; fields: Record<string, string>; typeNames: Record<string, string> | null; flight: Task | null; revise: Revise; selectable: boolean; busy: boolean; picked: Set<string>; onPick: (next: Set<string>) => void; onIssues: () => void; onReport: (row: TaskFile) => void; onDownload: (row: TaskFile) => void; onRegenerate: (row: TaskFile) => void; onRefresh: () => void };
+type DocTableProps = { docs: Doc[]; fields: Record<string, string>; typeNames: Record<string, string> | null; flight: Task | null; revise: Revise; selectable: boolean; busy: boolean; picked: Set<string>; onPick: (next: Set<string>) => void; onIssues: (row: TaskFile) => void; onReport: (row: TaskFile) => void; onDownload: (row: TaskFile) => void; onRegenerate: (row: TaskFile) => void; onRefresh: () => void };
 
 function DocTable(props: DocTableProps) {
   const { docs, fields, typeNames, selectable, picked } = props;
   if (!docs.length)
     return (
-      <Empty title="这个工作项还没有资料" description="上传这一包 PPAP 文件，可以一次选择整个文件夹。在工作项里直接添加的附件，刷新后也会出现。">
+      <Empty title="这个工作项还没有资料" description="在工作项的资料附件字段添加文件，回来后刷新。">
         <Space>
-          {props.uploader}
           <Button theme="borderless" onClick={props.onRefresh}>刷新</Button>
         </Space>
       </Empty>
@@ -605,7 +547,8 @@ function DocTable(props: DocTableProps) {
       rowSelection={
         selectable
           ? {
-              selectedRowKeys: [...picked],
+              selectedRowKeys: docs.filter(doc => picked.has(doc.attachment.uid)).map(doc => doc.attachment.uid),
+              getCheckboxProps: (doc: Doc) => ({ disabled: doc.state === 'unsupported' }),
               onChange: keys => props.onPick(new Set((keys || []).map(String))),
             }
           : undefined
@@ -614,7 +557,7 @@ function DocTable(props: DocTableProps) {
   );
 }
 
-function DocStatus({ doc, onIssues, onReport, onDownload, onRegenerate }: { doc: Doc; onIssues: () => void; onReport: (row: TaskFile) => void; onDownload: (row: TaskFile) => void; onRegenerate: (row: TaskFile) => void }) {
+function DocStatus({ doc, onIssues, onReport, onDownload, onRegenerate }: { doc: Doc; onIssues: (row: TaskFile) => void; onReport: (row: TaskFile) => void; onDownload: (row: TaskFile) => void; onRegenerate: (row: TaskFile) => void }) {
   const row = doc.row;
   const audit = row?.audit;
   switch (doc.state) {
@@ -649,12 +592,12 @@ function DocStatus({ doc, onIssues, onReport, onDownload, onRegenerate }: { doc:
       // 待审核 clauses are named once, beside the conclusion; 待处理 counts the rest that need a person.
       const waiting = pendingNote(audit!);
       const open = openCount(audit!);
-      const conclusion = audit!.confirmed_conclusion;
+      const conclusion = audit!.confirmed_conclusion ?? audit!.conclusion;
       return (
         <Space wrap>
-          <Tag color={bucketColor(conclusion)} type="light">{conclusion ? conclusionLabel[conclusion] : '待审核'}</Tag>
+          <Tag color={bucketColor(conclusion)} type="light">{conclusion ? conclusionLabel[conclusion] : noConclusionLabel}</Tag>
           {waiting && <Text>{waiting}</Text>}
-          {open > 0 && <Text link onClick={onIssues}>{open} 项待处理</Text>}
+          {open > 0 && <Button size="small" theme="borderless" onClick={() => onIssues(row!)}>{open} 项待处理</Button>}
           {reportReady(row!) && (
             <span className="row-actions">
               <Tooltip content="查看报告">
@@ -683,50 +626,4 @@ function Unaudited({ state, reason }: { state: string; reason?: string | null })
       </Space>
     );
   return <Text type="tertiary">{state === 'reference' ? '作为参考资料，未单独审核' : state === 'unread' ? '识别失败，未审核' : '无适配规则，未审核'}</Text>;
-}
-
-// What needs a person ------------------------------------------------------
-
-function IssueList({ issues, facts, current, onOpen }: { issues: OpenIssue[]; facts: FactView | null; current: { file: string; clause: string } | null; onOpen: (issue: OpenIssue) => void }) {
-  const groups = useMemo(() => {
-    const byFile = new Map<string, OpenIssue[]>();
-    issues.forEach(issue => byFile.set(issue.row.file.id, [...(byFile.get(issue.row.file.id) || []), issue]));
-    return [...byFile.values()];
-  }, [issues]);
-  return (
-    <Collapse defaultActiveKey={groups.map(group => group[0].row.file.id)} keepDOM>
-      {groups.map(group => (
-        <Collapse.Panel key={group[0].row.file.id} itemKey={group[0].row.file.id} header={<Text ellipsis={{ showTooltip: true }} strong>{group[0].row.file.original_filename} · {group.length} 项</Text>}>
-          <List
-            size="small"
-            dataSource={group}
-            renderItem={issue => {
-              const kind = bucket(issue.check);
-              const on = current?.file === issue.row.file.id && current.clause === issue.check.rule_item.id;
-              const openIt = () => onOpen(issue);
-              return (
-                <List.Item
-                  className={on ? 'issue-row on' : 'issue-row'}
-                  onClick={openIt}
-                  main={
-                    // The clause gets the row's full width; its state sits under it, not in a column beside it.
-                    <span className="issue-text" role="button" tabIndex={0} aria-current={on ? 'true' : undefined} onKeyDown={event => (event.key === 'Enter' || event.key === ' ') && (event.preventDefault(), openIt())}>
-                      <Text ellipsis={{ showTooltip: true, rows: 3 }}>{issue.check.rule_item.rule_to_check}</Text>
-                      <Space spacing={4} wrap>
-                        <Tag size="small" color={bucketColor(kind)} type="light">{bucketLabel(kind)}</Tag>
-                        {issue.change && <Tag size="small" color={issue.change === 'added' ? 'red' : 'grey'} type="ghost">{issue.change === 'added' ? '新出现' : '仍存在'}</Tag>}
-                        {openFacts(facts, issue.check).length > 0 && <Tag size="small" color="blue" type="ghost">待确认事实</Tag>}
-                        {issue.check.confirmation && <Tag size="small" color="grey" type="ghost">依据确认的事实</Tag>}
-                        {issue.check.objected ? <Tag size="small" color="orange" type="ghost">复核有异议</Tag> : reviewOf(issue.check) && <Tag size="small" color="blue" type="ghost">已复核</Tag>}
-                      </Space>
-                    </span>
-                  }
-                />
-              );
-            }}
-          />
-        </Collapse.Panel>
-      ))}
-    </Collapse>
-  );
 }
