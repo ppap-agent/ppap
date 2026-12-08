@@ -1628,6 +1628,47 @@ class FieldDefinitionHost(FakeMeego):
         return super().__call__(request)
 
 
+def test_enterprise_plugin_configuration_uses_only_its_registered_installation(auth_store_factory):
+    host = FieldDefinitionHost()
+    host.plugin_token = "c-token"
+    enterprise = host.enterprise
+    installation = host.tenant
+    other_installation = "saas_" + uuid.uuid4().hex
+    settings = settings_for(
+        meego_plugins={CUSTOMER_PLUGIN: "customer-secret"},
+        meego_configuration_installations={CUSTOMER_PLUGIN: {"meego_tenant_key": installation, "project_key": "A", "ppap_tenant_key": enterprise}},
+        current_tenant_allowlist=enterprise,
+        meego_tenant_overrides={other_installation: enterprise},
+    )
+    store = auth_store_factory(settings, reset=False, role="api")
+    project_reads = []
+
+    def route(request: httpx.Request) -> httpx.Response:
+        assert request.url.path != "/open_api/commercial/tenant", "An enterprise plugin cannot use the ISV API"
+        if request.url.path == "/open_api/projects/detail":
+            project_reads.append(json.loads(request.content)["project_keys"])
+        return host(request)
+
+    path = "/integrations/meego/configuration"
+    body = {"plugin_id": CUSTOMER_PLUGIN, "code": "good-code", "project_key": "A", "work_item_type_key": "story", "apply": True}
+    with httpx.Client(transport=httpx.MockTransport(route)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        host.tenant = other_installation
+        denied = client.post(path, json={**body, "plugin_id": f" {CUSTOMER_PLUGIN} ", "tenant_key": installation, "feishu_tenant_key": enterprise})
+        assert denied.status_code == 403 and denied.json()["error"] == "meego_access_denied"
+        host.tenant = installation
+        settings.current_tenant_allowlist = "another-feishu-enterprise"
+        denied = client.post(path, json=body)
+        assert denied.status_code == 403 and denied.json()["error"] == "tenant_not_allowed"
+        settings.current_tenant_allowlist = enterprise
+        assert client.post(path, json={**body, "project_key": "B"}).status_code == 403
+        assert project_reads == [] and host.writes == [] and host.scope_reads == []
+
+        configured = client.post(path, json=body)
+        assert configured.status_code == 200, configured.text
+        assert [field["state"] for field in configured.json()["fields"]] == ["created"] * 3
+        assert project_reads == [["A"]] and len(host.writes) == 3 and set(host.code_tokens) == {"c-token"}
+
+
 def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type_without_ppap_binding(auth_store_factory):
     host = FieldDefinitionHost()
     store = auth_store_factory(settings_for(), reset=False, role="api")

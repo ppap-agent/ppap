@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
 from audit.policy import DEEP_REVIEW_SECONDS, DEEP_REVIEW_SECONDS_RANGE, DeepExecutionPolicy
-from pydantic import Field, SecretStr, model_validator
+from pydantic import BaseModel, Field, SecretStr, StringConstraints, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from product.standard_policy import config_digest
@@ -22,6 +22,12 @@ ISOLATED_DEV_PLATFORM_OPERATORS = "isolated-dev-a:ou_alice,isolated-dev-b:ou_car
 
 def _held_production_secret(value: str) -> bool:
     return bool(value.strip()) and value != ISOLATED_DEV_SECRET
+
+
+class MeegoConfigurationInstallation(BaseModel):
+    meego_tenant_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    project_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    ppap_tenant_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class Settings(BaseSettings):
@@ -99,12 +105,13 @@ class Settings(BaseSettings):
     # enterprise. They cannot send, confirm or publish anything; a platform operator does that.
     clause_reviewers: str = Field(default="", alias="PPAP_CLAUSE_REVIEWERS")
     mcp_allowed_origins: list[str] = Field(default_factory=list, alias="PPAP_MCP_ALLOWED_ORIGINS")
-    # Feishu Project (Meego) plugin host. Off unless a plugin credential is configured; the Feishu
-    # enterprise behind a Feishu Project tenant is read from Feishu Project, then the allowlist applies.
+    # Feishu Project (Meego) plugin host. Off unless a plugin credential is configured.
     meego_plugin_id: str = Field(default="", alias="PPAP_MEEGO_PLUGIN_ID")
     meego_plugin_secret: str = Field(default="", alias="PPAP_MEEGO_PLUGIN_SECRET")
     # More plugins, one per customer enterprise that builds its own: plugin ID -> plugin secret (JSON).
     meego_plugins: dict[str, str] = Field(default_factory=dict, alias="PPAP_MEEGO_PLUGINS")
+    # Approved installations of a customer's self-built plugin, for field configuration only.
+    meego_configuration_installations: dict[str, MeegoConfigurationInstallation] = Field(default_factory=dict, alias="PPAP_MEEGO_CONFIGURATION_INSTALLATIONS")
     # The AI node app is its own Feishu Project plugin; its webhook events are signed with this token.
     meego_ai_node_plugin_id: str = Field(default="", alias="PPAP_MEEGO_AI_NODE_PLUGIN_ID")
     meego_ai_node_token: str = Field(default="", alias="PPAP_MEEGO_AI_NODE_TOKEN")

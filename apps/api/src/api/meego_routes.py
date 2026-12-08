@@ -108,13 +108,20 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return JSONResponse({"error": "invalid_work_item_type"}, status_code=400)
         if not isinstance(plugin, str) or not settings.meego_plugin_secret_for(plugin):
             return JSONResponse({"error": "meego_plugin_unknown"}, status_code=403)
+        plugin = plugin.strip()
         client = client_of(plugin)
         try:
             user = client.exchange_code(code)
         except MeegoError as exc:
             return JSONResponse({"error": "meego_auth_failed"}, status_code=502 if exc.code == "meego_unavailable" else 401)
         try:
-            enterprise = settings.meego_tenant_overrides.get(user.tenant_key) or client.feishu_tenant(user.tenant_key)
+            installation = settings.meego_configuration_installations.get(plugin)
+            if installation:
+                if (user.tenant_key, project) != (installation.meego_tenant_key, installation.project_key):
+                    return JSONResponse({"error": "meego_access_denied"}, status_code=403)
+                enterprise = installation.ppap_tenant_key
+            else:
+                enterprise = settings.meego_tenant_overrides.get(user.tenant_key) or client.feishu_tenant(user.tenant_key)
             if not settings.tenant_allowed(enterprise):
                 return JSONResponse({"error": "tenant_not_allowed"}, status_code=403)
             result = MeegoConfiguration(client, user.user_key, project).prepare(kind, apply=apply)

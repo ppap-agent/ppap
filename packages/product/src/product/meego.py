@@ -176,7 +176,7 @@ class MeegoClient:
         return MeegoUser(user_key, tenant_key, person.get("name", ""), person.get("email", ""), person.get("out_id", ""))
 
     def feishu_tenant(self, meego_tenant_key: str, *, verify: bool = False) -> str:
-        """The Feishu enterprise (``tenant_key_lark``) of a Feishu Project tenant this plugin is installed in."""
+        """Resolve the Feishu enterprise via the ISV API: /b/helpcenter/1p8d7djs/x86fpblb."""
         key = (self.base, meego_tenant_key)
         with self._lock:
             if not verify and key in self._enterprises:
