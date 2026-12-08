@@ -4,9 +4,8 @@
     report  anywhere; summarizes one run directory into summary.json and summary.md
 
 The checkers are always the installed leaves (packages/audit/src/audit/checkers/uaes), what customers run. The revision
-names only what they are read against: the benchmark of that revision (candidates/m<N>/benchmark: its batches, originals
-and model reference judgments) and its signed clause text (m<N>/条文). Installed clause text that differs from the
-revision's is listed and its rows marked; nothing falls back to another revision.
+names only the benchmark they are read against (candidates/m<N>/benchmark: its batches, originals and model reference
+judgments, which follow the rule mainline); nothing falls back to another revision.
 
 Each benchmark batch is resubmitted from its originals and submission roles alone, through the product path
 (recognition, precheck) as a sample batch is; only the audit runs the way the Controller does: the bound local gateway,
@@ -21,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import hashlib
 import json
 import statistics
 import sys
@@ -37,39 +35,12 @@ RULEBOOK = ROOT / "assets/uaes/rulebook/v1.0"
 PRICES = Path(__file__).with_name("prices.json")
 
 
-def revision_paths(revision: str) -> tuple[Path, Path]:
-    """The revision's benchmark and signed clause text; a revision without either cannot be benched."""
-    benchmark, clauses = RULEBOOK / "candidates" / revision / "benchmark", RULEBOOK / revision / "条文"
-    for path, what in ((benchmark / "reference-judgments.jsonl", "基准"), (clauses, "签署条文")):
-        if not path.exists():
-            raise SystemExit(f"修订 {revision} 没有{what}：{path.relative_to(ROOT)}")
-    return benchmark, clauses
-
-
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode()).hexdigest()
-
-
-def clause_check(revision: str) -> dict[str, Any]:
-    """Installed clause text against the revision's: clauses whose wording differs are listed, never hidden."""
-    from audit.standard_suites import predefined_directory_suites
-
-    _benchmark, clauses = revision_paths(revision)
-    signed = {str(rule["id"]): _digest(rule["rule_to_check"]) for path in sorted(clauses.glob("*.json")) for rule in json.loads(path.read_text(encoding="utf-8"))["rules"]}
-    installed: dict[str, str] = {}
-    leaves: dict[str, str] = {}
-    for suite in predefined_directory_suites():
-        if suite.source_path.startswith("uaes/"):
-            leaves[suite.source_path] = suite.revision_digest
-            for rule in json.loads(suite.files["rules.json"])["rules"]:
-                installed[str(rule["id"])] = _digest(rule["rule_to_check"])
-    return {
-        "revision": revision,
-        "leaves": dict(sorted(leaves.items())),
-        "changed": sorted(clause for clause in installed.keys() & signed.keys() if installed[clause] != signed[clause]),
-        "not_in_revision": sorted(installed.keys() - signed.keys()),
-        "not_installed": sorted(signed.keys() - installed.keys()),
-    }
+def benchmark_path(revision: str) -> Path:
+    """The revision's benchmark; a revision without one cannot be benched."""
+    benchmark = RULEBOOK / "candidates" / revision / "benchmark"
+    if not (benchmark / "reference-judgments.jsonl").exists():
+        raise SystemExit(f"修订 {revision} 没有基准：{benchmark.relative_to(ROOT)}")
+    return benchmark
 
 
 # ---- run (inside the deep image) ------------------------------------------------------------
@@ -213,7 +184,7 @@ def run_batches(revision: str, names: list[str], shard: tuple[int, int], out: Pa
     from product.settings import load_settings
     from product.store.model_credentials import platform_selection
 
-    benchmark, _clauses = revision_paths(revision)
+    benchmark = benchmark_path(revision)
     settings = load_settings()
     selection = platform_selection()
     identity = selection.identity
@@ -396,7 +367,7 @@ def _jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def summarize(lines: list[dict], benchmark: Path, changed: set[str], prices: dict) -> dict:
+def summarize(lines: list[dict], benchmark: Path, prices: dict) -> dict:
     """The program's and the reviewed verdicts beside the reference judgments, over the benchmark's fixed expected rows."""
     from corpus_contracts.benchmark_diff import CATEGORIES, category
 
@@ -430,7 +401,6 @@ def summarize(lines: list[dict], benchmark: Path, changed: set[str], prices: dic
             counter["rows"] += 1
             counter["program_agrees"] += program == verdict
             counter["deep_agrees"] += deep == verdict
-        totals["clause_changed"] += row["clause"] in changed
         if program != deep:
             kind = "fixed" if deep == verdict else "broke" if program == verdict else "wrong_to_wrong"
             totals[kind] += 1
@@ -485,7 +455,6 @@ def summarize(lines: list[dict], benchmark: Path, changed: set[str], prices: dic
                 "unable_settled_agrees",
                 "rows_not_reviewed",
                 "corrections_rejected",
-                "clause_changed",
             )
         },
         "categories": {name: {"program": program_categories[name], "deep": deep_categories[name]} for name in CATEGORIES},
@@ -528,18 +497,12 @@ def _usage_row(name: str, usage: dict) -> str:
 
 
 def render(summary: dict, meta: dict) -> str:
-    clauses = meta.get("clauses") or {}
     lines = [f"# 深度审核评估 {meta.get('name', '')}", ""]
     lines += [f"- {key}：{value}" for key, value in meta.items() if key not in {"name", "clauses"}]
     lines += [
         "",
-        f"检查程序：已安装的 UAES 叶子（{len(clauses.get('leaves', {}))} 个）。对照修订 {clauses.get('revision', '?')} 的基准与签署条文；参考判定是模型判定，不是人工真值，只看差异。",
+        f"检查程序：已安装的 UAES 叶子。对照修订 {meta.get('revision', '?')} 的基准；参考判定是模型判定，不是人工真值，只看差异。",
     ]
-    if clauses.get("changed"):
-        lines.append(f"已安装条文与该修订写法不同的条款（{len(clauses['changed'])} 条，涉及 {summary['clause_changed']} 行，仍参与对照）：{'、'.join(clauses['changed'])}。")
-    for key, label in (("not_in_revision", "该修订没有的已安装条款"), ("not_installed", "该修订有、未安装的条款")):
-        if clauses.get(key):
-            lines.append(f"{label}：{'、'.join(clauses[key])}。")
     rows = summary["rows"] or 1
     check, review, batch = summary["check_seconds_per_file"], summary["review_seconds_per_file"], summary["seconds_per_batch"]
     request = summary.get("review_request_seconds") or _spread([])
@@ -659,8 +622,8 @@ def resources(path: Path) -> dict[str, dict[str, float]]:
 
 def report(run: Path) -> dict:
     meta = json.loads((run / "meta.json").read_text(encoding="utf-8"))
-    benchmark, _clauses = revision_paths(meta["revision"])
-    summary = summarize(_jsonl(run / "results.jsonl"), benchmark, set((meta.get("clauses") or {}).get("changed", [])), json.loads(PRICES.read_text(encoding="utf-8"))["models"])
+    benchmark = benchmark_path(meta["revision"])
+    summary = summarize(_jsonl(run / "results.jsonl"), benchmark, json.loads(PRICES.read_text(encoding="utf-8"))["models"])
     summary["resources"] = resources(run / "resources.tsv")
     (run / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
     (run / "summary.md").write_text(render(summary, meta), encoding="utf-8")
@@ -671,21 +634,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     run = commands.add_parser("run", help="execute benchmark batches inside the deep image")
-    run.add_argument("--revision", required=True, help="the rulebook revision read against, e.g. m4: its benchmark and signed clauses")
+    run.add_argument("--revision", required=True, help="the rulebook revision whose benchmark is read against, e.g. m6")
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--shard", default="0/1", help="k/n: run batches whose position modulo n is k")
     run.add_argument("--batch", action="append", default=[], help="only this benchmark batch (repeatable)")
-    clauses = commands.add_parser("clauses", help="print installed clause text against the revision's, as JSON")
-    clauses.add_argument("--revision", required=True)
     summary = commands.add_parser("report", help="summarize one run directory")
     summary.add_argument("run", type=Path)
     args = parser.parse_args(argv)
     if args.command == "report":
         result = report(args.run)
         print(json.dumps({key: value for key, value in result.items() if key != "details"}, ensure_ascii=False, indent=1))
-        return 0
-    if args.command == "clauses":
-        print(json.dumps(clause_check(args.revision), ensure_ascii=False))
         return 0
     shard, shards = (int(part) for part in args.shard.split("/"))
     return run_batches(args.revision, args.batch, (shard, shards), args.out)

@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Run deep mode with the installed UAES checkers over a rulebook revision's benchmark, in the deep image built from HEAD.
 #
-#   bench/deep-audit/run.sh --revision m4 [--name NAME] [--jobs N] [--effort low|medium|high|xhigh] [--concurrency N] [--limits deep] [-- --batch NAME ...]
+#   bench/deep-audit/run.sh --revision m6 [--name NAME] [--jobs N] [--effort low|medium|high|xhigh] [--concurrency N] [--limits deep] [-- --batch NAME ...]
 #
-# --revision is required: the run is read against that revision's benchmark and signed clauses; installed clause
-# text that differs from it is listed in meta.json and the summary.
+# --revision is required: the run is read against that revision's benchmark, whose reference follows the rule mainline.
 #
 # Non-secret deep configuration is the deployed one (deploy/tke/current.yaml); the model endpoints
 # and keys come from the repository-root .env. The models are the configured ones; only the
@@ -46,8 +45,8 @@ if [[ -n "$(git status --porcelain --untracked-files=no -- packages apps/api app
   echo "commit or stash changes the deep image or the benchmark reads first" >&2
   exit 2
 fi
-# Fails when the revision has no benchmark or signed clauses; never falls back to another revision.
-CLAUSES=$(uv run --no-sync python bench/deep-audit/deep_eval.py clauses --revision "$REVISION")
+# Fails when the revision has no benchmark; never falls back to another revision.
+[[ -f "assets/uaes/rulebook/v1.0/candidates/$REVISION/benchmark/reference-judgments.jsonl" ]] || { echo "修订 $REVISION 没有基准" >&2; exit 2; }
 SHA=$(git rev-parse HEAD)
 IMAGE="ppap-deep:${SHA}"
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
@@ -93,7 +92,7 @@ REVIEW_MODEL=$(grep '^PPAP_MODEL_CODING_MODEL=' "$ENV_FILE" | cut -d= -f2-)
 REVIEW_EFFORT=$(grep '^PPAP_MODEL_CODING_REASONING_EFFORT=' "$ENV_FILE" | cut -d= -f2-)
 
 cat >"$OUT/meta.json" <<EOF
-{"name": "$NAME", "revision": "$REVISION", "commit": "$SHA", "image": "$IMAGE", "jobs": $JOBS, "review_model": "$REVIEW_MODEL", "review_effort": "$REVIEW_EFFORT", "review_seconds": "$(grep '^PPAP_DEEP_REVIEW_SECONDS=' "$ENV_FILE" | cut -d= -f2-)", "review_concurrency": "$(grep '^PPAP_DEEP_REVIEW_CONCURRENCY=' "$ENV_FILE" | cut -d= -f2-)", "limits": "${LIMIT_ARGS[*]:-none}", "options": "$*", "started": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "clauses": $CLAUSES}
+{"name": "$NAME", "revision": "$REVISION", "commit": "$SHA", "image": "$IMAGE", "jobs": $JOBS, "review_model": "$REVIEW_MODEL", "review_effort": "$REVIEW_EFFORT", "review_seconds": "$(grep '^PPAP_DEEP_REVIEW_SECONDS=' "$ENV_FILE" | cut -d= -f2-)", "review_concurrency": "$(grep '^PPAP_DEEP_REVIEW_CONCURRENCY=' "$ENV_FILE" | cut -d= -f2-)", "limits": "${LIMIT_ARGS[*]:-none}", "options": "$*", "started": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"}
 EOF
 
 pids=()

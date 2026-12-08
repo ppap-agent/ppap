@@ -5,8 +5,7 @@
 ## 跑什么、对照什么
 
 - **检查程序**：永远是已安装的 UAES 叶子（`packages/audit/src/audit/checkers/uaes`），不换候选、不用旧版本；是否和线上实际执行一致须另行读回。
-- **对照的修订**：每次运行必须用 `--revision` 指定，例如 `m4`。用该修订的基准 `assets/uaes/rulebook/v1.0/candidates/<修订>/benchmark`（批次、原件、模型参考判定）和签署条文 `assets/uaes/rulebook/v1.0/<修订>/条文`。修订没有基准或条文就报错，不退回别的修订。
-- **条文核对**：运行前逐条比较已安装条文与该修订条文，写法不同的条款写进 `meta.json`，在汇总开头列出，相关行照常对照。例如线上是修订 5 的条文（修订 4 加上已答复的卡片），对照 `m4` 时会列出改了写法的 10 条。
+- **对照的修订**：每次运行必须用 `--revision` 指定，例如 `m6`。只用该修订的基准 `assets/uaes/rulebook/v1.0/candidates/<修订>/benchmark`（批次、原件、模型参考判定）；参考随规则主线的条文优化同步改判。修订没有基准就报错，不退回别的修订。
 - **参考判定**是带原件证据的独立模型参考；报告一致率和差异，不称准确率。
 
 ## 走的是哪条路径
@@ -24,22 +23,18 @@
 需要 Docker、本仓 `.env` 中的平台模型配置，以及干净的工作区（镜像与基准必须是同一提交）。
 
 ```bash
-bench/deep-audit/run.sh --revision m4 --jobs 4
+bench/deep-audit/run.sh --revision m6 --jobs 4
 ```
 
 ```bash
-bench/deep-audit/run.sh --revision m4 --name effort-high --jobs 4 --effort high
+bench/deep-audit/run.sh --revision m6 --name effort-high --jobs 4 --effort high
 ```
 
 ```bash
-bench/deep-audit/run.sh --revision m4 --name trial --jobs 1 -- --batch F01R10DP4Z_名称待确认
+bench/deep-audit/run.sh --revision m6 --name trial --jobs 1 -- --batch F01R10DP4Z_名称待确认
 ```
 
-`--` 之后的参数传给 `deep_eval.py run`：`--batch`（可重复，批次名见基准的 `batches.jsonl`）。只看条文核对：
-
-```bash
-uv run --no-sync python bench/deep-audit/deep_eval.py clauses --revision m4
-```
+`--` 之后的参数传给 `deep_eval.py run`：`--batch`（可重复，批次名见基准的 `batches.jsonl`）。
 
 结果写在 `bench/deep-audit/runs/<名称>/`（不入库）：`results.jsonl` 与 `candidate_run --benchmark --json` 同一格式（识别、检查用时、每条结论），结论行另带程序原结论、复核决定与理由、文件复核状态，每批一行 `deep` 记每份文件的复核状态、检查与复核耗时和逐次请求；也可以直接交给 `corpus_contracts.benchmark_diff` 看复核后的差异。`summary.json` 与 `summary.md` 为汇总，并逐条列出新增与参考不符的 PASS、改成不一致和订正被拒。重算汇总：
 

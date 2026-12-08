@@ -71,12 +71,12 @@ def test_failed_rounds_are_counted_apart_and_their_spend_is_kept(tmp_path):
     assert summary["usage"]["failed_batches"]["usd"] > 0
 
 
-def test_summary_names_the_revision_and_the_clauses_whose_text_differs(tmp_path):
+def test_summary_names_the_run_and_the_revision_it_is_read_against(tmp_path):
     batch, _rows, ng = _ng_rows()
-    meta = {"name": "trial", "revision": "m4", "commit": "abc", "clauses": {"revision": "m4", "leaves": {"uaes/U08": "x"}, "changed": [ng[0]["clause"]]}}
+    meta = {"name": "trial", "revision": "m4", "commit": "abc"}
     _report(tmp_path, [_finding(ng[0], "NG", "NG"), {"kind": "deep", "batch": batch, "seconds": 3, "targets": [], "requests": []}], meta)
     text = (tmp_path / "summary.md").read_text(encoding="utf-8")
-    assert "深度审核评估 trial" in text and "commit：abc" in text and "对照修订 m4" in text and ng[0]["clause"] in text
+    assert "深度审核评估 trial" in text and "commit：abc" in text and "对照修订 m4 的基准" in text
 
 
 def test_a_revision_without_a_benchmark_is_refused(tmp_path):
