@@ -64,7 +64,7 @@ def _revision(revision: str) -> dict[str, Any]:
     audit them by: the ones audits use, UAES's rule mainline (docs/rules.md「规则主线」). A clause is its whole text,
     the rule and its judging details (「判定细则」); nothing is given beside it."""
     base = RULEBOOK / "candidates" / revision / "benchmark"
-    if not (base / "reference-judgments.jsonl").is_file():
+    if not (base / "expected-rows.jsonl").is_file():
         sys.exit(f"修订 {revision} 没有基准")
     # The clause files audits are given: where the compiled presets say UAES's mainline is (scripts/compile_preset_rules.py).
     clauses = (ROOT / next(preset.source_path for preset in customer_presets() if preset.customer == "UAES")).parent
@@ -512,7 +512,7 @@ def status(args: argparse.Namespace) -> None:
 
 def _latest_revision() -> str | None:
     """The newest rulebook revision that has a benchmark: what a new full run audits by default."""
-    found = [path.parents[1].name for path in (RULEBOOK / "candidates").glob("m*/benchmark/reference-judgments.jsonl")]
+    found = [path.parents[1].name for path in (RULEBOOK / "candidates").glob("m*/benchmark/expected-rows.jsonl")]
     numbered = [name for name in found if re.fullmatch(r"m\d+", name)]
     return max(numbered, key=lambda name: int(name[1:])) if numbered else None
 

@@ -1,0 +1,64 @@
+{
+ "date": "2026-12-04",
+ "commit": "3da1f0abc071d573f5baa2455dc8a61ac3a18f94",
+ "checkers": "packages/audit/src/audit/checkers/uaes",
+ "rules": "条文取自 assets/uaes/rulebook/v1.0/m6/工作稿/条文/（检查程序叶子不再有 rules.json；变更记录至 2026-12-04）",
+ "benchmark": "assets/uaes/rulebook/v1.0/candidates/m6/benchmark",
+ "image": {
+  "tag": "ppap-app:c5c819193b34c8ccc0222587d003ca7063e07491",
+  "id": "79e93e612113"
+ },
+ "models": {
+  "text": "grok-4.7",
+  "text_reasoning_effort": "low",
+  "vision": "deepseek-flash",
+  "vision_reasoning_effort": "none"
+ },
+ "command": "tests/corpus/in-app-image.sh -m corpus_contracts.candidate_run packages/audit/src/audit/checkers/uaes --benchmark assets/uaes/rulebook/v1.0/candidates/m6/benchmark --batch <批次> ... --json",
+ "groups": [
+  {
+   "batches": [
+    "F01R20V040_磁性罩",
+    "F01RD0YA40_机加工壳体",
+    "F01RD0YA40_机加工壳体/MSA-test-缺少Kappa、粗糙度仪的Cgk不合格、缺少粗糙度仪的GRR"
+   ],
+   "seconds": 734
+  },
+  {
+   "batches": [
+    "F01R10Y527_节气门壳体",
+    "F01R20Y574_节气门壳体",
+    "F01RD0YA40_机加工壳体/A40 CPK-机加工 - test-缺32号关键尺寸、2号尺寸出错、16号尺寸NG.xlsx",
+    "F01RD0YA40_机加工壳体/控制计划-A40 -test-缺少清洗工序、125号关键尺寸无SPC管控、关键尺寸14.9遗漏 .xlsx"
+   ],
+   "seconds": 896
+  },
+  {
+   "batches": [
+    "F01R10Y776_机加壳体",
+    "F01RD0YA40_机加工壳体/F-PU-206_零件提交保证书_PartSubmissionWarrant_V03 -test-零件名称无、零件号错误、无签字盖章.xls"
+   ],
+   "seconds": 769
+  },
+  {
+   "batches": [
+    "F01R10DP4Z_名称待确认",
+    "F01R10Y777_毛坯壳体",
+    "F01R204778_水管内接头",
+    "F01RD0YC50_机加工壳体",
+    "F01RL0Y033_节气门壳体",
+    "通用文件/其他通用文件/6.2 分供方清单受控.xlsx",
+    "通用文件/其他通用文件/CPO-45薄膜电容器控制计划.xlsx",
+    "通用文件/其他通用文件/PFMEA_脱敏版.pdf",
+    "通用文件/其他通用文件/PSW_Bosch signed.pdf",
+    "通用文件/通用规范/1.3  原材料规范N28_AS0715_S004_2019-05-06 (2).pdf"
+   ],
+   "seconds": 347
+  }
+ ],
+ "alignment": {
+  "command": "uv run --no-sync python -m corpus_contracts.benchmark_diff assets/uaes/rulebook/v1.0/candidates/m6/benchmark assets/uaes/rulebook/v1.0/candidates/m6/runs/2026-12-04-3da1f0/results.jsonl",
+  "reference_commit": "a7343cb4",
+  "reference_blob": "67cb44ef944b87402b178b71a4d9391d7888fa12"
+ }
+}

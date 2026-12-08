@@ -46,7 +46,7 @@ if [[ -n "$(git status --porcelain --untracked-files=no -- packages apps/api app
   exit 2
 fi
 # Fails when the revision has no benchmark; never falls back to another revision.
-[[ -f "assets/uaes/rulebook/v1.0/candidates/$REVISION/benchmark/reference-judgments.jsonl" ]] || { echo "修订 $REVISION 没有基准" >&2; exit 2; }
+[[ -f "assets/uaes/rulebook/v1.0/candidates/$REVISION/benchmark/expected-rows.jsonl" ]] || { echo "修订 $REVISION 没有基准" >&2; exit 2; }
 SHA=$(git rev-parse HEAD)
 IMAGE="ppap-deep:${SHA}"
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then

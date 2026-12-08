@@ -36,9 +36,9 @@ PRICES = Path(__file__).with_name("prices.json")
 
 
 def benchmark_path(revision: str) -> Path:
-    """The revision's benchmark; a revision without one cannot be benched."""
+    """The revision's benchmark: its fixed comparison scope; a revision without one (such as m3's archived reference) cannot be benched."""
     benchmark = RULEBOOK / "candidates" / revision / "benchmark"
-    if not (benchmark / "reference-judgments.jsonl").exists():
+    if not (benchmark / "expected-rows.jsonl").exists():
         raise SystemExit(f"修订 {revision} 没有基准：{benchmark.relative_to(ROOT)}")
     return benchmark
 

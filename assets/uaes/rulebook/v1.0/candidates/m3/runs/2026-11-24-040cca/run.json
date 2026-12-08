@@ -1,0 +1,9 @@
+{
+ "date": "2026-11-24",
+ "commit": "040cca3997e186c77975d3d987f00282f2c9f9db",
+ "checkers": "assets/uaes/rulebook/v1.0/candidates/uaes（修订 3 候选叶子，已删除，见提交 040cca39）",
+ "rules": "条文取自 assets/uaes/rulebook/v1.0/m3/条文/",
+ "benchmark": "assets/uaes/rulebook/v1.0/candidates/m3/benchmark（只有参考判定，没有固定比对范围）",
+ "command": "tests/corpus/in-app-image.sh -m corpus_contracts.candidate_run assets/uaes/rulebook/v1.0/candidates/uaes/<Uxx> --part <批次> --json",
+ "note": "原先按叶子分存在 candidates/runs/<Uxx>/<批次>.json，归档时按叶子、批次顺序合成本文件，内容未改。"
+}
