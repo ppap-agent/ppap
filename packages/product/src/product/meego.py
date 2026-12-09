@@ -39,6 +39,7 @@ class MeegoUser:
     name: str = ""
     email: str = ""
     out_id: str = ""
+    status: str = ""
 
 
 @dataclass(frozen=True)
@@ -173,7 +174,7 @@ class MeegoClient:
         if not user_key or not tenant_key:
             raise MeegoError("meego_auth_failed")
         person = (profile or self).user(user_key, allowed_statuses=allowed_statuses)
-        return MeegoUser(user_key, tenant_key, person.get("name", ""), person.get("email", ""), person.get("out_id", ""))
+        return MeegoUser(user_key, tenant_key, person["name"], person["email"], person["out_id"], person["status"])
 
     def feishu_tenant(self, meego_tenant_key: str, *, verify: bool = False) -> str:
         """Resolve the Feishu enterprise via the ISV API: /b/helpcenter/1p8d7djs/x86fpblb."""
@@ -210,7 +211,17 @@ class MeegoClient:
         raw_names = row.get("name")
         names: dict = raw_names if isinstance(raw_names, dict) else {}
         name = str(row.get("name_cn") or names.get("zh_cn") or names.get("default") or row.get("name_en") or "")
-        return {"name": name, "email": str(row.get("email") or ""), "out_id": str(row.get("out_id") or "")}
+        return {"name": name, "email": str(row.get("email") or ""), "out_id": str(row.get("out_id") or ""), "status": status}
+
+    def administered_space(self, user_key: str, project_key: str) -> dict:
+        data = self._post("/open_api/projects/detail", {"project_keys": [project_key], "user_key": user_key}, user_key, "project").get("data")
+        project = data.get(project_key) if isinstance(data, dict) else None
+        if not isinstance(project, dict) or project.get("project_key") != project_key:
+            raise MeegoError("meego_access_denied")
+        administrators = project.get("administrators")
+        if not isinstance(administrators, list) or user_key not in administrators:
+            raise MeegoError("meego_access_denied")
+        return project
 
     def user_by_union_id(self, tenant_key: str, union_id: str) -> str | None:
         """Vendor's exact, tenant-scoped lookup. Never fall back to name, e-mail or open ID."""

@@ -28,6 +28,7 @@ class MeegoConfigurationInstallation(BaseModel):
     meego_tenant_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     project_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     ppap_tenant_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    allow_initialized_tab: bool = False
 
 
 class Settings(BaseSettings):

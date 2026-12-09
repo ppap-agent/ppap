@@ -17,10 +17,7 @@ class MeegoConfiguration:
     def space(self) -> tuple[str, list[dict]]:
         # The context supplied by the UI locates the target; the server asks Feishu who administers THAT target.
         p = self.project_key
-        data = self.client._post("/open_api/projects/detail", {"project_keys": [p], "user_key": self.user_key}, self.user_key, "project").get("data")
-        project = data.get(p) if isinstance(data, dict) else None
-        if not isinstance(project, dict) or project.get("project_key") != p or not isinstance(project.get("administrators"), list) or self.user_key not in project["administrators"]:
-            raise MeegoError("meego_access_denied")
+        project = self.client.administered_space(self.user_key, p)
         try:
             response = self.client.http.get(
                 self.client.base + f"/open_api/{p}/work_item/all-types",

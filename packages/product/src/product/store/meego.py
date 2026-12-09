@@ -21,6 +21,7 @@ from product.meego import WorkItemRef
 
 TICKET_TTL = timedelta(minutes=10)
 HOST_SESSION_TTL = timedelta(hours=2)
+ADMIN_HOST_PREFIX = "meego-admin:"
 
 
 def _now() -> datetime:
@@ -132,7 +133,7 @@ class MeegoStore:
         principal = session.principal
         with self.connection() as conn:
             return conn.execute(
-                """SELECT b.plugin_id, b.user_key FROM product.meego_bindings b
+                """SELECT b.plugin_id, b.user_key, b.meego_tenant_key FROM product.meego_bindings b
                    JOIN product.provider_authorizations a ON a.id=b.provider_authorization_id
                      AND a.user_id=b.user_id AND a.tenant_id=b.tenant_id
                    WHERE b.user_id=%s AND b.tenant_id=%s AND b.revoked_at IS NULL
@@ -154,8 +155,10 @@ class MeegoStore:
                 (principal.tenant_id, principal.user_id),
             ).fetchall()
 
-    def create_host_session(self, binding: dict) -> tuple[str, datetime]:
+    def create_host_session(self, binding: dict, *, requires_space_admin: bool = False) -> tuple[str, datetime]:
         raw = new_token()
+        if requires_space_admin:
+            raw = ADMIN_HOST_PREFIX + raw
         expires_at = _now() + HOST_SESSION_TTL
         bound = binding.get("refresh_expires_at") if binding.get("refreshable") else binding.get("access_expires_at")
         if bound is not None and bound < expires_at:

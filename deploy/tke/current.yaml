@@ -46,7 +46,7 @@ data:
   # Released tenants: coastline's four, 联合汽车电子 (联电) and the ISV test tenant isv测试企业1. Acceptance charges points.
   PPAP_CURRENT_TENANT_ALLOWLIST: 2caeb428f08e175d,16e7179eb1abd75d,16fad24b7282175e,175b8362d5ce575f,11c1ad08115b175e,15ffabcb65275758
   # Limit field configuration for the UAES enterprise plugin to its vendor UAT space.
-  PPAP_MEEGO_CONFIGURATION_INSTALLATIONS: '{"MII_6B16571583C0CD0B":{"meego_tenant_key":"saas_c80605d7-5212-4794-af0d-b5dc4d627562","project_key":"6a1d4e43174ec8f181ea8c0c","ppap_tenant_key":"11c1ad08115b175e"}}'
+  PPAP_MEEGO_CONFIGURATION_INSTALLATIONS: '{"MII_6B16571583C0CD0B":{"meego_tenant_key":"saas_c80605d7-5212-4794-af0d-b5dc4d627562","project_key":"6a1d4e43174ec8f181ea8c0c","ppap_tenant_key":"11c1ad08115b175e","allow_initialized_tab":true}}'
   PPAP_USAGE_CHARGE_ENABLED: "true"
   # Feishu's usage reconciliation query also answers legacy UAC's records until legacy retires.
   PPAP_LEGACY_USAGE_SEARCH_URL: http://uac/feishu/partner_ai/ai_item_uses/search

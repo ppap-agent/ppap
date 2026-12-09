@@ -22,12 +22,12 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from product.feishu import FeishuError, authorize_url, user_info
 from product.files import ObjectMissing
-from product.identity import SESSION_COOKIE, new_token
+from product.identity import SESSION_COOKIE, Session, new_token
 from product.logs import emit
 from product.meego import MAX_DOWNLOAD_BYTES, MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item, work_item_url
 from product.meego_configuration import MeegoConfiguration
 from product.meego_writeback import CONCLUSION_LABEL, conclusion_option, legacy_report_names, marker, report_names, summary, task_link
-from product.store.meego import MeegoConnectError, MeegoStore
+from product.store.meego import ADMIN_HOST_PREFIX, MeegoConnectError, MeegoStore
 from product.store.store import _as_uuid
 from product.writeback_targets import MeegoFirstTaskExists
 
@@ -55,7 +55,7 @@ def material_changes(files: list[dict], scope: list[tuple[str | None, bool]]) ->
     return bool(intake - {uid for uid, _ in scope})
 
 
-def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, http, settings, quota_for) -> Callable[[Request, str, set[str]], None]:
+def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, http, settings, quota_for) -> tuple[Callable[[Request, str, set[str]], None], Callable[[str, Session, dict], bool]]:
     ai_client = MeegoClient(http, settings, ai_node=True)
     clients: dict[str, MeegoClient] = {}
 
@@ -64,6 +64,43 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if plugin_id not in clients:
             clients[plugin_id] = MeegoClient(http, settings, plugin_id=plugin_id)
         return clients[plugin_id]
+
+    def tab_installation(plugin_id: str):
+        installation = settings.meego_configuration_installations.get(plugin_id)
+        return installation if installation and installation.allow_initialized_tab else None
+
+    def check_tab_identity(binding: dict, enterprise: str, *, requires_admin: bool = False) -> str | None:
+        installation = tab_installation(binding["plugin_id"])
+        if installation is None:
+            if requires_admin:
+                raise MeegoError("meego_access_denied")
+            return None
+        if (
+            binding["meego_tenant_key"] != installation.meego_tenant_key
+            or enterprise != installation.ppap_tenant_key
+            or not settings.tenant_allowed(enterprise)
+            or not settings.meego_plugin_secret_for(binding["plugin_id"])
+        ):
+            raise MeegoError("meego_access_denied")
+        client = client_of(binding["plugin_id"])
+        user_key = binding["user_key"]
+        profile = client.user(user_key, allowed_statuses=("activated", "initialized"))
+        if requires_admin or profile["status"] == "initialized":
+            client.administered_space(user_key, installation.project_key)
+        return installation.project_key
+
+    def validate_host_session(raw: str, session: Session, binding: dict) -> bool:
+        try:
+            binding["project_key"] = check_tab_identity(binding, session.principal.tenant_key, requires_admin=raw.startswith(ADMIN_HOST_PREFIX))
+        except MeegoError as exc:
+            emit("meego_host_access_denied", level=logging.WARNING, code=exc.code)
+            return False
+        return True
+
+    def require_project(binding: dict, project_key: str) -> None:
+        allowed = binding.get("project_key")
+        if allowed is not None and allowed != project_key:
+            raise MeegoError("meego_access_denied")
 
     api_base = settings.public_api_url.rstrip("/")
     web_base = settings.canonical_web_url()
@@ -81,6 +118,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if not settings.meego_plugin_secret_for(str(binding.get("plugin_id") or "")):
             # The plugin this connection was made through is no longer served.
             return None, None, JSONResponse({"error": "meego_plugin_unknown"}, status_code=403)
+        try:
+            if "project_key" in request.path_params:
+                require_project(binding, request.path_params["project_key"])
+        except MeegoError as exc:
+            return None, None, meego_failure(exc)
         return session, binding, None
 
     def meego_failure(exc: MeegoError) -> JSONResponse:
@@ -152,15 +194,29 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if not settings.meego_plugin_secret_for(plugin_id):
             return JSONResponse({"error": "meego_plugin_unknown"}, status_code=403)
         client = client_of(plugin_id)
+        installation = tab_installation(plugin_id) if not ai_node else None
         try:
-            user = ai_client.exchange_code(code, profile=client) if ai_node else client.exchange_code(code)
+            if ai_node:
+                user = ai_client.exchange_code(code, profile=client)
+            else:
+                statuses = ("activated", "initialized") if installation else None
+                user = client.exchange_code(code, allowed_statuses=statuses)
         except MeegoError as exc:
             emit("meego_auth_failed", level=logging.WARNING, code=exc.code)
             return JSONResponse({"error": "meego_auth_failed"}, status_code=502 if exc.code == "meego_unavailable" else 401)
         # Feishu Project says which Feishu enterprise this tenant is; the person must sign in to PPAP in that enterprise.
         try:
-            feishu_tenant = str(settings.meego_tenant_overrides.get(user.tenant_key) or "").strip() or client.feishu_tenant(user.tenant_key)
+            if installation:
+                if user.tenant_key != installation.meego_tenant_key:
+                    return JSONResponse({"error": "meego_access_denied"}, status_code=403)
+                if user.status == "initialized":
+                    client.administered_space(user.user_key, installation.project_key)
+                feishu_tenant = installation.ppap_tenant_key
+            else:
+                feishu_tenant = str(settings.meego_tenant_overrides.get(user.tenant_key) or "").strip() or client.feishu_tenant(user.tenant_key)
         except MeegoError as exc:
+            if installation:
+                return meego_failure(exc)
             emit("meego_tenant_unknown", level=logging.WARNING, code=exc.code, meego_tenant=user.tenant_key, plugin_id=plugin_id)
             return JSONResponse({"error": "meego_tenant_unknown"}, status_code=502)
         if not settings.tenant_allowed(feishu_tenant):
@@ -175,7 +231,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             binding = None
         if binding is not None:
             try:
-                raw, expires_at = meego.create_host_session(binding)
+                raw, expires_at = meego.create_host_session(binding, requires_space_admin=user.status == "initialized")
                 loaded = meego.load_host_session(raw)
                 if loaded is not None:
                     session, _ = loaded
@@ -291,8 +347,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return JSONResponse({"error": "invalid_file_name"}, status_code=400)
         try:
             item = work_item(project_key, work_item_type_key, work_item_id)
+            if binding.get("project_key"):
+                client_of(binding["plugin_id"]).work_item_files(binding["user_key"], item)
         except ValueError:
             return JSONResponse({"error": "invalid_work_item"}, status_code=400)
+        except MeegoError as exc:
+            return meego_failure(exc)
         chunks, total = [], 0
         async for chunk in request.stream():
             total += len(chunk)
@@ -399,7 +459,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 unavailable |= err.unknown or err.code in {"meego_unavailable", "meego_tenant_failed", "meego_plugin_token_failed"}
                 continue
             if key:
-                actors.setdefault((tenant, key), []).append({"plugin_id": plugin, "user_key": key})
+                actors.setdefault((tenant, key), []).append({"plugin_id": plugin, "user_key": key, "meego_tenant_key": tenant})
         if len(actors) == 1:
             return next(iter(actors.values()))
         if unavailable:
@@ -415,6 +475,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         failure = MeegoError("meego_access_denied")
         for binding in links:
             try:
+                binding["project_key"] = check_tab_identity(binding, session.principal.tenant_key)
+                require_project(binding, item.project_key)
                 listed = client_of(binding["plugin_id"]).work_item_files(binding["user_key"], item)
             except MeegoError as exc:
                 if exc.code not in {"meego_access_denied", "meego_work_item_not_found", "meego_user_inactive"}:
@@ -749,6 +811,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         client = client_of(binding["plugin_id"])
         try:
             item = item_of(body)
+            require_project(binding, item.project_key)
             listed = client.work_item_files(binding["user_key"], item)
             match = next((f for f in listed["files"] if f["uid"] == uid), None)
             if match is None:
@@ -768,6 +831,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return denied
         try:
             item = item_of(body)
+            require_project(binding, item.project_key)
             client_of(binding["plugin_id"]).work_item_files(binding["user_key"], item)
             meego.set_task_target(session.principal, task_id, item)
         except MeegoError as exc:
@@ -873,6 +937,13 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if isinstance(access, JSONResponse):
                 return access
             binding, _ = access
+        elif binding is not None:
+            try:
+                require_project(binding, item.project_key)
+                if binding.get("project_key"):
+                    client_of(binding["plugin_id"]).work_item_files(binding["user_key"], item)
+            except MeegoError as exc:
+                return meego_failure(exc)
         try:
             # Both clients write the same frozen conclusion displayed by the Web task.
             task = store.get_audit_task(session.principal, str(round_body["source_draft_id"]))
@@ -1212,4 +1283,4 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             emit("meego_field_writeback_failed", level=logging.WARNING, code=exc.code)
             return "failed"
 
-    return check_materials
+    return check_materials, validate_host_session

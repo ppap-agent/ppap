@@ -1683,6 +1683,67 @@ def test_enterprise_plugin_configuration_uses_only_its_registered_installation(a
         assert project_reads == [["A"], ["A"]] and len(host.writes) == 3 and set(host.code_tokens) == {"c-token"}
 
 
+def test_initialized_tab_preserves_live_uaes_admin_and_work_item_authority(auth_store_factory):
+    host = FieldDefinitionHost()
+    host.plugin_token = "c-token"
+    host.user_status = "initialized"
+    host.definitions = [{"field_key": "field_files", "field_alias": "ppap_files", "field_type_key": "multi_file", "field_name": "PPAP 资料"}]
+    settings = settings_for(
+        meego_plugins={CUSTOMER_PLUGIN: "customer-secret"},
+        meego_configuration_installations={CUSTOMER_PLUGIN: {"meego_tenant_key": host.tenant, "project_key": "A", "ppap_tenant_key": host.enterprise, "allow_initialized_tab": True}},
+        current_tenant_allowlist=host.enterprise,
+    )
+    store = auth_store_factory(settings, reset=False, role="api")
+    principal, browser = feishu_login(store, host.enterprise)
+    session = "/integrations/meego/session"
+    prefix = "/integrations/meego/work-items/A/story/42"
+    auth = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN}
+
+    def route(request: httpx.Request) -> httpx.Response:
+        assert request.url.path not in {"/open_api/commercial/tenant", "/open_api/B/work_item/story/query"}
+        return host(request)
+
+    with httpx.Client(transport=httpx.MockTransport(route)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        assert client.post(session, json={**auth, "code": "bad-code"}).status_code == 401
+        host.space_admin = False
+        assert client.post(session, json=auth).status_code == 403
+        host.space_admin = True
+        tenant = host.tenant
+        host.tenant = "saas_other"
+        assert client.post(session, json=auth).status_code == 403
+        host.tenant = tenant
+        token = connect(client, browser, CUSTOMER_PLUGIN)
+        headers = {"Authorization": "Bearer " + token}
+        assert client.get("/integrations/meego/me", headers=headers).json()["display_name"] == principal.display_name
+        assert client.get(prefix + "/summary", headers=headers).json()["attachment_count"] == 1
+        assert client.get(prefix + "/files", headers=headers).json()["files"][0]["name"] == "PFMEA.xlsx"
+        assert client.get(prefix + "/history", headers=headers).json()["audits"] == []
+        assert client.get(prefix.replace("/A/", "/B/") + "/files", headers=headers).status_code == 403
+        assert (
+            client.post(
+                "/integrations/meego/files/import",
+                headers=headers,
+                json={"project_key": "B", "work_item_type_key": "story", "work_item_id": "42", "request_id": str(uuid.uuid4()), "uid": FILE_UID},
+            ).status_code
+            == 403
+        )
+        host.deny_work_item = True
+        assert client.get(prefix + "/summary", headers=headers).status_code == 403
+        host.deny_work_item = False
+        host.space_admin = False
+        assert client.get(prefix + "/files", headers=headers).status_code == 401
+        assert client.get("/audit-tasks", headers=headers).status_code == 401
+        host.space_admin = True
+        for status in ("frozen", "resigned", "", "unknown"):
+            host.user_status = status
+            assert client.post(session, json=auth).status_code == 401
+            assert client.get(prefix + "/files", headers=headers).status_code == 401
+        host.user_status = "initialized"
+        settings.meego_configuration_installations[CUSTOMER_PLUGIN].allow_initialized_tab = False
+        assert client.get(prefix + "/summary", headers=headers).status_code == 401
+        assert host.downloads == host.uploads == 0
+
+
 def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type_without_ppap_binding(auth_store_factory):
     host = FieldDefinitionHost()
     store = auth_store_factory(settings_for(), reset=False, role="api")
