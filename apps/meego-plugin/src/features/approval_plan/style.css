@@ -1,0 +1,16 @@
+.ppap-plan { box-sizing: border-box; max-width: 960px; padding: 20px 24px; color: var(--semi-color-text-0); line-height: 1.5; overflow-wrap: anywhere; }
+.ppap-plan h1 { font-size: 18px; margin: 0 0 4px; }
+.ppap-plan h2 { font-size: 14px; margin: 0 0 6px; }
+.ppap-plan p { margin: 4px 0; color: var(--semi-color-text-1); }
+.ppap-plan section { margin-top: 20px; }
+.ppap-plan ul { list-style: none; padding: 0; margin: 0; }
+.ppap-plan li { padding: 10px 0; border-bottom: 1px solid var(--semi-color-border); }
+.plan-row, .plan-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+.plan-row strong { flex: 1 1 220px; min-width: 0; }
+.plan-row > span { color: var(--semi-color-text-1); }
+.plan-actions { margin-top: 12px; }
+.plan-choice { margin: 10px 0 2px; padding: 12px 14px; border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); }
+.plan-choice legend { padding: 0 4px; font-weight: 600; }
+.plan-choice label { display: block; margin: 4px 0; }
+.plan-limit input { display: block; width: 120px; margin: 4px 0; padding: 6px 8px; font: inherit; color: var(--semi-color-text-0); background: var(--semi-color-bg-0); border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-small); }
+.plan-limit > span { color: var(--semi-color-text-2); }

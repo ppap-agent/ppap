@@ -23,6 +23,10 @@
     {
       "id": "REPLACE_WITH_CONFIGURATION_RESOURCE_ID",
       "entry": "./src/features/configuration/index.tsx"
+    },
+    {
+      "id": "REPLACE_WITH_APPROVAL_PLAN_RESOURCE_ID",
+      "entry": "./src/features/approval_plan/index.tsx"
     }
   ]
 }

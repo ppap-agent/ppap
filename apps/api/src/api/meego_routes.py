@@ -360,7 +360,27 @@ def register_meego_routes(
         binding = getattr(request.state, "meego_binding", None)
         if principal.provider != PROVIDER_MEEGO or not binding or not binding.get("member"):
             return None
-        return SubmissionGate(binding["plugin_id"], binding["meego_tenant_key"], binding["user_key"])
+        gate = SubmissionGate(binding["plugin_id"], binding["meego_tenant_key"], binding["user_key"])
+        # The work item is read as this person while its attachments are checked; the gate keeps its name.
+        request.state.meego_gate = gate
+        return gate
+
+    def approval_plan(principal, space: Space) -> dict:
+        """What the enterprise decides on, in the terms of the page: each work item with its link and how its last audit ended."""
+        plan = approvals.listing(principal, space)
+        with store.task_snapshot() as snapshot:
+            for row in plan["waiting"]:
+                item = WorkItemRef.parse(row["work_item"])
+                row["work_item_url"] = work_item_url(settings, item)
+                row["previous_conclusion"] = None
+                try:
+                    if head := latest_completed(store.list_audit_tasks(principal, target=item_target(item), projection="item_head", snapshot=snapshot)):
+                        row["previous_conclusion"] = meego.task_standing(snapshot, principal, item, head)[0]["conclusion"]
+                except (KeyError, ValueError):
+                    pass  # The plan still says what is asked; how the last round ended is on the work item.
+        for row in plan["approvals"]:
+            row["work_item_url"] = work_item_url(settings, WorkItemRef.parse(row["work_item"])) if row["work_item"] else None
+        return plan
 
     def approval_space(request: Request, project_key: str):
         """The space whose spending the caller decides on: a person of the registered enterprise with their own PPAP account."""
@@ -410,7 +430,7 @@ def register_meego_routes(
         context = approval_space(request, project_key)
         if isinstance(context, JSONResponse):
             return context
-        return JSONResponse(approvals.listing(*context), headers={"Cache-Control": "no-store"})
+        return JSONResponse(approval_plan(*context), headers={"Cache-Control": "no-store"})
 
     @app.post(approvals_path, include_in_schema=False, dependencies=[Depends(signing)])
     def meego_approve(project_key: str, body: dict, request: Request) -> JSONResponse:
@@ -429,7 +449,7 @@ def register_meego_routes(
             code = str(exc)
             return JSONResponse({"error": code}, status_code=400 if code == "invalid_approval" else 409)
         settle(space)
-        listing = approvals.listing(principal, space)
+        listing = approval_plan(principal, space)
         # As it stands once what waited was accepted under it.
         approved = next((row for row in listing["approvals"] if row["id"] == approved["id"]), approved)
         return JSONResponse({"approval": approved, **listing}, status_code=201, headers={"Cache-Control": "no-store"})
@@ -445,7 +465,7 @@ def register_meego_routes(
             withdrawn = approvals.withdraw(principal, space, approval_id)
         except KeyError:
             return JSONResponse({"error": "access_denied"}, status_code=403)
-        return JSONResponse({"approval": withdrawn, **approvals.listing(principal, space)}, headers={"Cache-Control": "no-store"})
+        return JSONResponse({"approval": withdrawn, **approval_plan(principal, space)}, headers={"Cache-Control": "no-store"})
 
     @app.get("/integrations/meego/work-items/{project_key}/{work_item_type_key}/{work_item_id}/files", include_in_schema=False)
     def meego_files(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
@@ -621,6 +641,8 @@ def register_meego_routes(
             if isinstance(access, JSONResponse):
                 raise ValueError("meego_material_unavailable")
             listed = access[4]
+            if (gate := getattr(request.state, "meego_gate", None)) is not None:
+                gate.work_item_name = str(listed.get("name") or "")
         else:
             session = browser_session(request)
             if isinstance(session, JSONResponse):

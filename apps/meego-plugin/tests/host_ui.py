@@ -175,7 +175,7 @@ class WorkItem:
                 return route.fulfill(body=file.read_bytes(), content_type=mimetypes.guess_type(str(file))[0] or "application/octet-stream")
         if url.hostname == "ppap.icoastline.com" and url.path.startswith("/ppap/"):
             path = url.path.removeprefix("/ppap")
-            cors = {"Access-Control-Allow-Origin": HOST, "Access-Control-Allow-Headers": "Authorization,Content-Type", "Access-Control-Allow-Methods": "GET,POST,PUT,OPTIONS"}
+            cors = {"Access-Control-Allow-Origin": HOST, "Access-Control-Allow-Headers": "Authorization,Content-Type", "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS"}
             if req.method == "OPTIONS":
                 return route.fulfill(status=204, headers=cors)
 
@@ -596,6 +596,136 @@ def test_a_member_submits_and_sees_it_wait_for_the_enterprises_approval(browser,
         expect(page.get_by_role("button", name="确认并开始审核")).to_have_count(0)
         expect(page.locator("body")).to_contain_text("本轮已提交，等待企业批准")
         assert [(command["expected_revision"], command["expected_confirmation_basis_digest"]) for command in sent] == [(2, "a" * 64)]
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_the_approval_plan_shows_what_waits_only_to_the_enterprise_and_approves_by_scope(browser, dist):
+    page = host_page(browser, 1280)
+    plans = "/integrations/meego/spaces/space/approvals"
+    sent = []
+
+    def waiting(ident, name, ordinal, previous):
+        ref = "space/story/" + ident
+        return {
+            "id": "submission-" + ident,
+            "work_item": ref,
+            "work_item_name": name,
+            "work_item_url": "https://project.feishu.cn/space/story/detail/" + ident,
+            "submitted_by": "供应商张三",
+            "target_count": 2,
+            "points": 1000,
+            "ordinal": ordinal,
+            "previous_conclusion": previous,
+            "input_revision": 1,
+            "state": "waiting",
+            "reason": None,
+            "submitted_at": "2026-12-09T08:00:00Z",
+            "task_id": "task-" + ident,
+        }
+
+    class Plan(WorkItem):
+        allowed = True
+        plan = {"approvals": [], "waiting": [waiting("17", "支架总成 PPAP", 2, "NG"), waiting("18", "", 1, None)], "waiting_points": 2000}
+
+        def response(self, route):
+            request = route.request
+            url = urlsplit(request.url)
+            path = url.path.removeprefix("/ppap")
+            if url.hostname != "ppap.icoastline.com" or request.method == "OPTIONS" or not path.startswith(plans):
+                return super().response(route)
+            headers = {"Access-Control-Allow-Origin": HOST}
+            self.calls.append((request.method, path))
+            if request.headers.get("authorization") != "Bearer fixture" or not self.allowed or self.identity == "meego":
+                return route.fulfill(status=403, json={"error": "access_denied"}, headers=headers)
+            approval = None
+            if request.method == "POST":
+                sent.append(request.post_data_json)
+                approval = {
+                    "id": "approval-1",
+                    "scope": sent[-1]["scope"],
+                    "target": sent[-1].get("target"),
+                    "work_item": "space/story/17",
+                    "work_item_name": "支架总成 PPAP",
+                    "work_item_url": "https://project.feishu.cn/space/story/detail/17",
+                    "max_audits": sent[-1].get("max_audits"),
+                    "used_audits": 1,
+                    "approved_by": "联电李四",
+                    "approved_at": "2026-12-09T09:00:00Z",
+                    "withdrawn_at": None,
+                }
+                self.plan = {"approvals": [approval], "waiting": self.plan["waiting"][1:], "waiting_points": 1000}
+            elif request.method == "DELETE":
+                approval = self.plan["approvals"][0]
+                self.plan = {**self.plan, "approvals": []}
+            return route.fulfill(status=201 if request.method == "POST" else 200, json={**self.plan, **({"approval": approval} if approval else {})}, headers=headers)
+
+    try:
+        case = Plan(page, dist, active=False)
+        # A member of the space without a PPAP account of the enterprise: nothing of the plan is asked for or shown.
+        case.identity = "meego"
+        case.open("page")
+        expect(page.get_by_role("heading", name="PPAP 批准计划")).to_be_visible()
+        expect(page.get_by_text("这里没有需要你批准的提交。")).to_be_visible()
+        expect(page.locator("body")).not_to_contain_text("支架总成")
+        assert all(path == "/integrations/meego/session" for _method, path in case.calls)
+        # A connected person the space's enterprise does not count among its own is answered the same way.
+        case.identity, case.allowed = "ppap", False
+        page.get_by_role("button", name="我是该企业成员，连接 PPAP 账号").click()
+        page.get_by_role("button", name="我已完成连接").click()
+        expect(page.get_by_text("这里没有需要你批准的提交。")).to_be_visible()
+        expect(page.get_by_role("button", name="我是该企业成员，连接 PPAP 账号")).to_have_count(0)
+
+        # The enterprise's own person sees what waits, in the terms the decision needs.
+        case.allowed = True
+        page.reload()
+        section = page.get_by_role("region", name="等待批准")
+        expect(section.get_by_role("heading")).to_have_text("等待批准（2 条，全部批准共 2000 点）")
+        first, second = section.get_by_role("listitem").all()
+        expect(first).to_contain_text("支架总成 PPAP")
+        expect(first).to_contain_text("2 份资料 · 1000 点")
+        expect(first).to_contain_text("第 2 次提交")
+        expect(first).to_contain_text("上一轮不符合")
+        expect(second).to_contain_text("工作项 18")
+        expect(second).to_contain_text("此前未审核")
+        first.get_by_role("link", name="支架总成 PPAP").click()
+        assert page.evaluate("window.lastNavigation") == "https://project.feishu.cn/space/story/detail/17"
+
+        # The suggested approval is the work item with a limit; nothing is sent until it is confirmed.
+        first.get_by_role("button", name="批准…").click()
+        expect(first.get_by_role("radio", name="这个工作项：本次和之后的提交都自动开始审核")).to_be_checked()
+        limit = first.get_by_role("spinbutton", name="最多审核次数")
+        expect(limit).to_have_value("3")
+        limit.fill("0")
+        first.get_by_role("button", name="确认批准").click()
+        expect(first.get_by_role("alert")).to_contain_text("次数上限请填 1 到 10000 的整数")
+        assert sent == []
+        limit.fill("2")
+        first.get_by_role("button", name="确认批准").click()
+        expect(page.get_by_text("已批准，1 条提交开始审核。")).to_be_visible()
+        assert sent == [{"scope": "work_item", "target": "space/story/17", "max_audits": 2}]
+        expect(section.get_by_role("listitem")).to_have_count(1)
+        in_force = page.get_by_role("region", name="生效中的批准")
+        expect(in_force.get_by_role("listitem")).to_contain_text("已审核 1 / 2 次")
+        expect(in_force.get_by_role("listitem")).to_contain_text("联电李四 于 2026-12-09 批准")
+
+        # The other scopes: one submission carries no limit, the whole space may go without one.
+        remaining = section.get_by_role("listitem")
+        remaining.get_by_role("button", name="批准…").click()
+        remaining.get_by_role("radio", name="仅本次提交（1000 点）").check()
+        expect(remaining.get_by_role("spinbutton")).to_have_count(0)
+        remaining.get_by_role("radio", name="整个空间：所有工作项的提交都自动开始审核").check()
+        expect(remaining.get_by_role("spinbutton", name="最多审核次数")).to_have_value("")
+        remaining.get_by_role("button", name="取消").click()
+
+        in_force.get_by_role("button", name="撤回").click()
+        expect(page.get_by_text("已撤回。已经开始的审核不受影响，之后的提交需要重新批准。")).to_be_visible()
+        expect(in_force).to_contain_text("还没有批准。")
+        assert ("DELETE", plans + "/approval-1") in case.calls
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.set_viewport_size({"width": 375, "height": 720})
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
         case.checked()
     finally:
         page.close()

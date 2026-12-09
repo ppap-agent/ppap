@@ -1887,15 +1887,17 @@ def test_a_registered_member_needs_no_ppap_account_to_see_and_prepare_but_cannot
         assert client.get(item + "/summary", headers={"Authorization": "Bearer " + again["token"]}).status_code == 401
 
 
-def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(auth_store_factory):
+def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(auth_store_factory, monkeypatch):
     """#388: the supplier submits, the enterprise that pays approves, and the usage belongs to the approver."""
     from io import BytesIO
 
+    from api.notifications import dispatch_approval_notification
     from documents.ai import AIResult
     from openpyxl import Workbook
     from product import build_product_store
     from product.rules import install_customer_presets
     from product.seed_standard_suites import install_official_sources
+    from product.store import meego_approvals
     from product.store.suites import SuiteStore, repository_leaves
     from worker import process_claimed
 
@@ -2021,6 +2023,9 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
         assert listed.json()["approvals"] == [] and listed.json()["waiting_points"] == 500
         (row,) = listed.json()["waiting"]
         assert (row["id"], row["work_item"], row["submitted_by"], row["ordinal"], row["points"]) == (request_id, "A/story/42", "飞书项目用户", 1, 500)
+        assert (row["work_item_name"], row["previous_conclusion"]) == ("PPAP 交付", None) and row["work_item_url"].endswith("/A/story/detail/42")
+        # Nobody of the enterprise had connected here when it was submitted: there was no one to tell.
+        assert meego_approvals.claim_notice(api, "test-notifier") is None
         assert client.get(approvals.replace("/A/", "/B/"), headers=approver).status_code == 403
         assert client.post(approvals, json={"scope": "work_item", "target": "B/story/42"}, headers=approver).status_code == 400
         assert client.post(approvals, json={"scope": "space", "max_audits": 0}, headers=approver).status_code == 400
@@ -2059,17 +2064,36 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
             path = "/audit-tasks/" + started.json()["id"]
             return path, submit(path, supplier)
 
-        # The single approval is used: the next submission waits again.
+        # The single approval is used: the next submission waits again, and the enterprise's connected people are told once.
         second_path, outcome = resubmit(round_one)
         assert outcome.status_code == 202 and outcome.json()["submission"]["state"] == "waiting", outcome.text
         assert counts() == (1, {first.user_id: 500})
+        # The notice is the API's to send: an audit Worker never takes it.
+        assert worker.claim_job("not-a-notifier") is None
+        delivered = []
+
+        def feishu(request):
+            delivered.append(json.loads(request.content))
+            return httpx.Response(200, json={"code": 0, "data": {"message_id": "om_waiting"}})
+
+        monkeypatch.setattr("api.notifications.tenant_access_token", lambda *args: "tenant-token")
+        notifying = api.settings.model_copy(update={"feishu_app_secret": "secret", "feishu_notifications_enabled": True})
+        with httpx.Client(transport=httpx.MockTransport(feishu)) as http:
+            assert dispatch_approval_notification(api, http, notifying, "notifier")
+            assert not dispatch_approval_notification(api, http, notifying, "notifier")
+        (message,) = delivered
+        # It says how much waits and where to decide, and opens the space.
+        assert message["receive_id"] == first.subject
+        for said in ("有 1 条审核提交等待批准，共 500 点", "PPAP 交付", "PPAP 批准计划", notifying.meego_base_url.rstrip("/") + "/A"):
+            assert said in message["content"], said
 
         # One work item, up to one audit: what waits is accepted, and the next one waits.
         acting(first_key)
         approved = client.post(approvals, json={"scope": "work_item", "target": "A/story/42", "max_audits": 1}, headers=approver)
         assert approved.status_code == 201 and approved.json()["waiting"] == [], approved.text
         by_work_item = approved.json()["approval"]
-        assert (by_work_item["max_audits"], by_work_item["used_audits"]) == (1, 1)
+        assert (by_work_item["max_audits"], by_work_item["used_audits"], by_work_item["work_item_name"]) == (1, 1, "PPAP 交付")
+        assert by_work_item["work_item_url"].endswith("/A/story/detail/42")
         assert counts() == (2, {first.user_id: 1000})
         acting(supplier_key)
         round_two = client.get(second_path, headers=supplier).json()["round_id"]
@@ -2078,7 +2102,9 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
         assert outcome.status_code == 202 and outcome.json()["submission"]["state"] == "waiting", outcome.text
         acting(first_key)
         (row,) = client.get(approvals, headers=approver).json()["waiting"]
-        assert row["ordinal"] == 3
+        # The plan says which submission of the work item this is and how its last audit ended
+        # (the synthetic rounds finish without coverage, which stands as no conclusion).
+        assert row["ordinal"] == 3 and row["previous_conclusion"] == "UNKNOWN", row
         assert counts() == (2, {first.user_id: 1000})
 
         # The approval is the enterprise's: another of its people withdraws it and approves the whole space.

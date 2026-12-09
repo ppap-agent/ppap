@@ -3367,7 +3367,8 @@ class AuthStore:
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
                     """,
-                    (["feishu_notification", "task_confirmation"], list(FILE_PREPARATION_KINDS)),
+                    # Notices are sent by the API process alone; a Worker holds no Feishu credentials.
+                    (["feishu_notification", "task_confirmation", "rule_answers_notification", "meego_approval_notification"], list(FILE_PREPARATION_KINDS)),
                 ).fetchone()
                 if not row:
                     return None

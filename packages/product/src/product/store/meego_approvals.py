@@ -12,14 +12,19 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from product.feishu_usage import audit_usage_points
 from product.identity import PROVIDER_FEISHU, PROVIDER_MEEGO, Principal
 from product.meego import WorkItemRef
 
 SCOPES = ("submission", "work_item", "space")
+NOTICE_KIND = "meego_approval_notification"
+# At most one notice per person and space in this time; what is submitted meanwhile is told together when it is up.
+NOTICE_WINDOW = timedelta(minutes=10)
 
 
 class ApprovalRequired(ValueError):
@@ -57,6 +62,8 @@ class SubmissionGate:
         self.plugin_id, self.meego_tenant_key, self.user_key = plugin_id, meego_tenant_key, user_key
         # The submission left waiting by this request, if it was not accepted.
         self.waiting: dict | None = None
+        # The work item's name as this person read it while submitting; the approval plan shows it.
+        self.work_item_name = ""
         self._approval_id: str | None = None
 
     def _space(self, principal: Principal, object_ref: str) -> Space:
@@ -95,14 +102,16 @@ class SubmissionGate:
         if known and known[4] in {"replaced", "rejected"}:
             # The same task, unchanged, submitted again after it was set aside.
             conn.execute("UPDATE product.meego_submissions SET state = 'waiting', reason = NULL, closed_at = NULL, created_at = now() WHERE id = %s", (key,))
+            _queue_notices(conn, self._space(principal, object_ref))
         elif not known:
             conn.execute(
                 """INSERT INTO product.meego_submissions
                    (id, tenant_id, draft_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref,
-                    input_revision, confirmation_basis_digest, target_count, state)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'waiting')""",
-                (key, principal.tenant_id, task_id, principal.user_id, self.plugin_id, self.meego_tenant_key, self.user_key, object_ref, revision, digest, target_count),
+                    input_revision, confirmation_basis_digest, target_count, state, work_item_name)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'waiting', %s)""",
+                (key, principal.tenant_id, task_id, principal.user_id, self.plugin_id, self.meego_tenant_key, self.user_key, object_ref, revision, digest, target_count, self.work_item_name[:500]),
             )
+            _queue_notices(conn, self._space(principal, object_ref))
         self.waiting = submission_of(conn, principal.tenant_id, task_id)
 
     def accepted(self, conn, principal: Principal, key: str, task_id: str, revision: int, digest: str, object_ref: str, target_count: int, round_id: str) -> None:
@@ -116,8 +125,8 @@ class SubmissionGate:
         saved = conn.execute(
             """INSERT INTO product.meego_submissions
                (id, tenant_id, draft_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref,
-                input_revision, confirmation_basis_digest, target_count, state, approval_id, round_id, closed_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'accepted', %s, %s, now())
+                input_revision, confirmation_basis_digest, target_count, state, approval_id, round_id, closed_at, work_item_name)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'accepted', %s, %s, now(), %s)
                ON CONFLICT (id) DO UPDATE SET state = 'accepted', approval_id = EXCLUDED.approval_id, round_id = EXCLUDED.round_id,
                     closed_at = now(), reason = NULL
                WHERE product.meego_submissions.state = 'waiting' AND product.meego_submissions.draft_id = EXCLUDED.draft_id
@@ -137,6 +146,7 @@ class SubmissionGate:
                 target_count,
                 self._approval_id,
                 round_id,
+                self.work_item_name[:500],
             ),
         ).fetchone()
         if not saved:
@@ -180,6 +190,9 @@ class MeegoApprovals:
             "id": str(row["id"]),
             "scope": row["scope"],
             "target": row["target"] or None,
+            # The work item a work-item or single-submission approval is about, as its submitter named it.
+            "work_item": row["work_item"],
+            "work_item_name": row["work_item_name"] or "",
             "max_audits": row["max_audits"],
             "used_audits": row["used"],
             "approved_by": self.product._display_name(conn, str(row["tenant_id"]), str(row["approved_by"])),
@@ -187,8 +200,12 @@ class MeegoApprovals:
             "withdrawn_at": row["withdrawn_at"].isoformat() if row["withdrawn_at"] else None,
         }
 
-    _APPROVAL = """SELECT a.*, (SELECT COUNT(*) FROM product.meego_submissions s WHERE s.approval_id = a.id) AS used
-                   FROM product.meego_approvals a"""
+    _APPROVAL = """SELECT a.*, (SELECT COUNT(*) FROM product.meego_submissions s WHERE s.approval_id = a.id) AS used,
+                          COALESCE(about.object_ref, CASE WHEN a.scope = 'work_item' THEN a.target END) AS work_item, about.work_item_name
+                   FROM product.meego_approvals a
+                   LEFT JOIN LATERAL (SELECT s.object_ref, s.work_item_name FROM product.meego_submissions s
+                        WHERE s.tenant_id = a.tenant_id AND ((a.scope = 'work_item' AND s.object_ref = a.target) OR (a.scope = 'submission' AND s.id::text = a.target))
+                        ORDER BY s.created_at DESC LIMIT 1) about ON true"""
     _SPACE = "a.tenant_id = %s AND a.plugin_id = %s AND a.meego_tenant_key = %s AND a.project_key = %s"
 
     def approve(self, principal: Principal, space: Space, scope: str, target: str, max_audits: int | None, *, usage_policy=None) -> dict:
@@ -259,6 +276,7 @@ class MeegoApprovals:
                         **_public_submission(row),
                         "task_id": str(row["draft_id"]),
                         "work_item": row["object_ref"],
+                        "work_item_name": row["work_item_name"],
                         "submitted_by": self.product._display_name(conn, space.tenant_id, str(row["submitted_by"])),
                         # How many times this work item has been submitted, this one included.
                         "ordinal": row["ordinal"],
@@ -303,3 +321,88 @@ class MeegoApprovals:
                 "UPDATE product.meego_submissions SET state = 'rejected', reason = %s, closed_at = now() WHERE id = %s AND state = 'waiting'",
                 (reason[:200], submission_id),
             )
+
+
+# Notices ---------------------------------------------------------------------
+
+
+def work_item_label(name: str, object_ref: str) -> str:
+    """How a work item is called where its name may be missing: by name, else by its number."""
+    return name or "工作项 " + object_ref.rsplit("/", 1)[-1]
+
+
+def _queue_notices(conn, space: Space) -> None:
+    """In the submission's own transaction: tell the enterprise's people who connected their PPAP account through this
+    plugin that something waits. The first notice goes out at once; what is submitted within the window after it is told
+    together in one more when the window is up, so nobody gets a message per submission and none goes untold."""
+    now = datetime.now(timezone.utc)
+    people = conn.execute(
+        """SELECT DISTINCT user_id::text FROM product.meego_bindings
+           WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND revoked_at IS NULL AND provider_authorization_id IS NOT NULL""",
+        space.key[:3],
+    ).fetchall()
+    where = ":".join(space.key[1:])
+    for (user,) in sorted(people):
+        last = conn.execute(
+            f"""SELECT id, status, payload->>'due' FROM engine.jobs WHERE tenant_id = %s AND kind = '{NOTICE_KIND}'
+               AND payload->>'space' = %s AND payload->>'user_id' = %s ORDER BY created_at DESC, id DESC LIMIT 1""",
+            (space.tenant_id, where, user),
+        ).fetchone()
+        if last is not None and last[1] == "queued":
+            continue  # not sent yet: it tells this submission too
+        due = now
+        if last is not None and datetime.fromisoformat(last[2]) + NOTICE_WINDOW > now:
+            due = datetime.fromisoformat(last[2]) + NOTICE_WINDOW
+        payload = {"space": where, "user_id": user, "plugin_id": space.plugin_id, "meego_tenant_key": space.meego_tenant_key, "project_key": space.project_key, "due": due.isoformat()}
+        conn.execute(
+            f"""INSERT INTO engine.jobs (id, tenant_id, kind, payload, status, result, lease_until, created_at)
+               VALUES (%s, %s, '{NOTICE_KIND}', %s, 'queued', '{{"state":"queued","reason":null}}'::jsonb, %s, clock_timestamp())""",
+            (str(uuid.uuid4()), space.tenant_id, Jsonb(payload), due if due > now else None),
+        )
+
+
+def claim_notice(store, worker_ident: str) -> dict | None:
+    """One due notice, with what it tells: how much waits in the space now. A person whose PPAP connection has ended is
+    not sent anything, and a notice with nothing left to tell is dropped: the next due one is looked at."""
+    while True:
+        with store._conn() as conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
+            row = conn.execute(
+                f"""SELECT id, tenant_id, payload FROM engine.jobs WHERE kind = '{NOTICE_KIND}' AND status = 'queued'
+                   AND (lease_until IS NULL OR lease_until < now()) ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1""",
+            ).fetchone()
+            if row is None:
+                return None
+            ident, tenant_id, payload = str(row[0]), str(row[1]), row[2]
+            space = Space(tenant_id, payload["plugin_id"], payload["meego_tenant_key"], payload["project_key"])
+            _lock(conn, space)
+            identity = conn.execute(
+                """SELECT i.tenant_key, i.subject FROM product.identities i JOIN product.tenants t ON t.provider = i.provider AND t.external_key = i.tenant_key
+                   JOIN product.memberships m ON m.user_id = i.user_id AND m.tenant_id = t.id
+                   JOIN product.meego_bindings b ON b.user_id = i.user_id AND b.tenant_id = t.id AND b.plugin_id = %s AND b.meego_tenant_key = %s
+                        AND b.revoked_at IS NULL AND b.provider_authorization_id IS NOT NULL
+                   WHERE i.user_id = %s AND t.id = %s AND i.provider = %s AND i.app_id = %s LIMIT 1""",
+                (space.plugin_id, space.meego_tenant_key, payload["user_id"], tenant_id, PROVIDER_FEISHU, store.settings.feishu_app_id),
+            ).fetchone()
+            waiting = MeegoApprovals._waiting(cur, space)
+            dropped = "recipient_unavailable" if identity is None else "nothing_to_tell" if not waiting else None
+            if dropped:
+                conn.execute(
+                    "UPDATE engine.jobs SET status = 'cancelled', result = %s, lease_until = NULL, updated_at = now() WHERE id = %s", (Jsonb({"state": "suppressed", "reason": dropped}), ident)
+                )
+                continue
+            conn.execute(
+                """UPDATE engine.jobs SET status = 'leased', attempt = attempt + 1, lease_owner = %s, lease_until = now() + interval '90 seconds',
+                   result = '{"state":"dispatching","reason":null}'::jsonb, updated_at = now() WHERE id = %s""",
+                (worker_ident, ident),
+            )
+            return {
+                "id": ident,
+                "kind": NOTICE_KIND,
+                "tenant_key": identity[0],
+                "receive_id": identity[1],
+                "worker": worker_ident,
+                "project_key": space.project_key,
+                "count": len(waiting),
+                "points": sum(audit_usage_points(item["target_count"]) for item in waiting),
+                "work_items": list(dict.fromkeys(work_item_label(item["work_item_name"], item["object_ref"]) for item in waiting)),
+            }

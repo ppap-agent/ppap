@@ -15,7 +15,7 @@ PPAP 唯一公开 HTTP API（含同进程的 `/mcp`）。isolated-dev 的构建�
 - **MCP 委托**绑定身份、客户端和固定资源地址；Scope 只缩小当前用户权限，每次调用和任务推进的每一步都重新检查授权。浏览器 Cookie 不能直接调 MCP。授权码用 S256 PKCE 且只能兑换一次；刷新令牌轮换，重用旧刷新令牌会撤销整个委托。飞书凭据续期先持久 claim，并发返回 `provider_refresh_in_progress`；中断后不释放刷新权，要求重新登录。
 - `product.provider_authorizations` 是飞书凭据的唯一续期入口；浏览器会话与 MCP 委托各自有有效期和撤销，引用同一条凭据记录，不按用户找「最新令牌」替换。Worker 不可读。
 - 有请求 ID 的飞书与飞书项目导入共用 `_receive_import_upload` 和 `file_versions.upload_request`：来源绑定先于外部读取，内容摘要先于对象写入，恢复先核对已有对象。
-- **通知**（审核任务、报告 ZIP、符合条件的规则答复提醒）复用 `engine.jobs`，意图与业务事务一起提交，只由 API 进程领取和发送；Worker 不领取通知，也不持有飞书凭据。发送前以当前 claim 持久化发送边界；越过边界后超时不能证明未送达，未知保留，不自动重发。有效消息 ID 才算发送成功，不代表已读。发规则卡片只写问卷，不直接发飞书通知。卡片格式和「确认规则并开始审核」按钮见 [飞书外部事实](#飞书外部事实)；并发模型见 [NotificationDispatch](../../docs/models/NotificationDispatch.tla)（只证明安全性，不证明送达）。
+- **通知**（审核任务、报告 ZIP、符合条件的规则答复提醒、飞书项目提交等待批准的提醒）复用 `engine.jobs`，意图与业务事务一起提交，只由 API 进程领取和发送；Worker 不领取通知，也不持有飞书凭据。发送前以当前 claim 持久化发送边界；越过边界后超时不能证明未送达，未知保留，不自动重发。有效消息 ID 才算发送成功，不代表已读。发规则卡片只写问卷，不直接发飞书通知。卡片格式和「确认规则并开始审核」按钮见 [飞书外部事实](#飞书外部事实)；并发模型见 [NotificationDispatch](../../docs/models/NotificationDispatch.tla)（只证明安全性，不证明送达）。
 
 ## MCP
 

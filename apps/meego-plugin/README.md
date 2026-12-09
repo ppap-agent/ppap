@@ -18,6 +18,7 @@
 - 首次使用时，插件用 `JSSDK.utils.getAuthCode()` 获取授权码，交给 `POST /integrations/meego/session`；PPAP 返回一个连接链接。用户在浏览器里用飞书账号登录 PPAP，并在确认页确认后，飞书项目身份才会绑定到这份飞书授权上。
 - 登记安装的空间不要求先连接（#388）：没有连接过 PPAP 的成员直接以飞书项目身份进入，归到登记的 PPAP 企业下，会话回复里 `identity` 为 `meego`。这样的成员可以查看该工作项的资料、审核结果和报告，也可以准备一次审核（导入、识别、预检、算点数），然后提交。该企业的人可用 `POST /integrations/meego/connect-link` 取连接链接，连接自己的 PPAP 账号后 `identity` 变为 `ppap`，原来的成员会话随即失效。撤销登记后成员会话立即失效。
 - 提交与批准（#388）：成员的提交走原有的确认接口 `POST /audit-tasks/{task_id}/confirm`。有批准覆盖就直接受理（201）；没有就留作待批准（202，任务里的 `submission.state` 为 `waiting`），不冻结、不入队、不计用量。一个工作项同时只有一份待批准，新的提交替换旧的。批准属于登记的企业，不绑定人：`GET/POST /integrations/meego/spaces/{project_key}/approvals` 列出和新建，`DELETE …/approvals/{approval_id}` 撤回；只有连接了 PPAP 账号的该企业成员能调用，成员身份调用一律 403。一条批准的范围是单次提交（`submission`）、一个工作项（`work_item`）或整个空间（`space`），可带次数上限 `max_audits`；同一范围再批准一次即替换原来那条。批准时用批准人本人的飞书授权确认一次飞书 AI 资格，之后范围内的提交不再逐次核对。批准后服务端以提交人身份核对工作项附件并受理等待中的提交；附件或审核依据已变的提交关闭为 `rejected`，由提交人重新提交。轮次的创建人是提交人，用量归属批准人，提交、批准与轮次的对应记在 `product.meego_submissions`。批准和撤回是签字动作，记入本人的操作回执。
+- 批准计划（#388）：空间左侧的导航页「PPAP 批准计划」（`src/features/approval_plan`）是上述批准接口的界面。入口对空间成员都可见，内容由 PPAP 把关：只以飞书项目身份使用的成员、不属于登记企业的人，页面不请求也不显示任何提交。列表每行是一条等待中的提交：工作项（名称取提交人提交时读到的，链接回工作项）、份数、点数、第几次提交、上一轮结论，标题给出全部批准的总点数；批准时选范围，默认“这个工作项”并带次数上限（界面预填 3，可改可清空），“仅本次提交”不带上限，“整个空间”默认不设上限。有提交开始等待时，飞书通知发给在这个插件下连接了 PPAP 账号的该企业成员，写明条数和总点数；同一人同一空间十分钟内最多一条，期间新到的提交合并到窗口结束时的下一条，发送时已没有等待的提交则不发。
 - 之后每次打开标签页，插件都换取一个 2 小时有效的宿主会话令牌，并通过 `Authorization: Bearer` 调用 PPAP 接口。令牌只保存在内存里，网页的 Cookie 会话不能当作令牌使用。
 - 附件由 PPAP 后端直接从飞书项目下载，不经过插件页面上传。写回时先查评论里是否已有本轮的标记；结果不确定时只读回，不会重复写入。
 
@@ -56,6 +57,7 @@ lpm ai docs --site-domain https://project.feishu.cn "x-auth-mode 强制鉴权"  
    | 移动端工作项详情页签 | 对应移动 resourceId，也指向 `src/features/ppap_tab/index.tsx` |
    | 工作项／节点自定义按钮（选择打开插件 UI） | `src/features/ppap_tab/button.tsx` |
    | 节点表单控件 | `src/features/ppap_node/index.tsx` |
+   | [导航页（Page）](https://project.feishu.cn/b/helpcenter/1p8d7djs/cgz5y882)，名称「PPAP 批准计划」，网页端和移动端 | `src/features/approval_plan/index.tsx` |
    | 桌面全屏复核弹窗 | **不是独立 resourceId**；详情页签模块的命名导出 `ppapReview` |
    | 流程 AI 节点卡片 | `src/features/ai_node/index.tsx`，用[独立 AI 应用配置](../meego-ai-node/README.md)构建 |
 
