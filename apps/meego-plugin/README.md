@@ -19,6 +19,23 @@
 - 之后每次打开标签页，插件都换取一个 2 小时有效的宿主会话令牌，并通过 `Authorization: Bearer` 调用 PPAP 接口。令牌只保存在内存里，网页的 Cookie 会话不能当作令牌使用。
 - 附件由 PPAP 后端直接从飞书项目下载，不经过插件页面上传。写回时先查评论里是否已有本轮的标记；结果不确定时只读回，不会重复写入。
 
+## 平台规则与查证方法
+
+判断飞书项目的身份、权限或接口行为时，先查官方文档，再对照代码。开发者手册在网页搜索里基本搜不到，用官方 CLI 的文档检索：
+
+```sh
+lpm ai docs --site-domain https://project.feishu.cn "x-auth-mode 强制鉴权"   # 需先 lpm login；加 --format json 取原文和链接
+```
+
+它返回相关文档片段、标题和链接；结论引用返回的链接，文档没写的不推断。已核实并被本集成依赖的规则：
+
+- **资源访问**：接口能否读写同时取决于插件是否申请了对应权限、空间是否安装了该版本插件、用户本人对该空间或数据是否有访问或编辑权限。空间管理员身份不在条件里。[权限管理](https://project.feishu.cn/b/helpcenter/1p8d7djs/5bkub0oc)
+- **两种凭证**：用户凭证（`user_access_token`）始终按本人权限校验。插件凭证加 `X-User-Key` 时，写接口按本人校验；部分只读接口默认为兼容模式，可能返回该用户无权读取的内容，带 `x-auth-mode: 1` 才严格校验。受影响的接口包括工作项查询、评论查询、流程查询和字段元数据，完整清单见 [x-auth-mode 模式说明](https://project.feishu.cn/b/helpcenter/1p8d7djs/x7bjo7aw)。
+- **换取身份**：授权码换回用户凭证、14 天有效的刷新凭证、`user_key` 和用户所属租户 `saas_tenant_key`。[获取访问凭证](https://project.feishu.cn/b/helpcenter/1p8d7djs/4id4bvnf)
+- **用户状态**：`initialized` 初始（未登录过）、`activated` 使用中、`frozen` 冻结、`resigned` 离职；查用户详情用插件凭证时不需要 `X-User-Key`。状态与是否外部成员、是否管理员无关。[获取用户详情](https://project.feishu.cn/b/helpcenter/1p8d7djs/xqbea3rp)
+- **外部成员**：其他企业的人经“企业互联”进入主企业开放的空间，占用主企业席位，须是飞书企业用户；在空间成员里带“外部”标签，可按用户组和工作项角色授权。仅旗舰版和行业专版可用。[企业互联](https://project.feishu.cn/b/helpcenter/1ykiuvvj/1d4ogm3x)
+- **节点流转**：节点可设为达到完成标准后自动完成，自动流转的节点不支持回滚。AI 节点的 AI 状态为 done 后才能完成。[节点流转](https://www.feishu.cn/content/flf3pikp)、[完成 AI 节点](https://project.feishu.cn/b/helpcenter/1p8d7djs/xrny90gr)
+
 ## 部署
 
 插件可以有多份：我们自己的一份（默认插件，`PPAP_MEEGO_PLUGIN_ID`），以及在自己企业里建插件的每家客户各一份（`PPAP_MEEGO_PLUGINS`）。各份用同一份构建；插件页面从自己的地址（`/pkg/<插件 ID>/`）取出插件 ID，连接时交给 PPAP，PPAP 用这一份的凭证换取身份、调用飞书项目接口。连接记在插件 ID 上，同一个人在两份插件里各连接一次。
