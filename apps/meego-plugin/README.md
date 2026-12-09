@@ -67,6 +67,7 @@ API 进程的配置（见 `.env.example`；值记在仓库根目录不入 Git �
 - `PPAP_MEEGO_PLUGIN_ID`、`PPAP_MEEGO_PLUGIN_SECRET`：默认插件。
 - `PPAP_MEEGO_PLUGINS`：客户自建插件的凭据，JSON 的“插件 ID → Secret”。删掉插件条目会使该插件的连接失效。
 - `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS`：企业自建插件的字段配置登记，JSON 的“插件 ID → `{"meego_tenant_key":"saas_…","project_key":"…","ppap_tenant_key":"…"}`”。登记已授权的飞书项目租户、空间和批准该空间接入的 PPAP 企业。配置页校验飞书返回的项目租户、当前空间、企业放行名单及空间管理员。线上由 API 从 `ppap-current` ConfigMap 读取。
+- 配置页要求飞书项目账号为 `activated`。已登记的安装也接受 `initialized` 的空间管理员，仍须通过飞书授权码、项目租户及实时管理员校验。`frozen`、`resigned` 和其他状态均拒绝。这项规则只适用于字段配置。
 - 插件内连接 PPAP 时，仍通过飞书项目的“获取安装企业信息”查询企业，员工须用同一企业的飞书账号登录 PPAP 确认连接。[租户查询限于 ISV 场景](https://project.feishu.cn/b/helpcenter/1p8d7djs/x86fpblb)。企业自建插件的配置页登记不建立员工账号连接。查不到时，页签提示无法确认所属企业，日志事件为 `meego_tenant_unknown`。
 - `PPAP_MEEGO_TENANT_OVERRIDES`：例外，“飞书项目租户 → 飞书企业”的 JSON，命中时不再查询。只用于我们自己的演示空间：Meego大厂的测试空间记在海岸线下，资料进入海岸线的 PPAP。客户企业不加例外。
 - `PPAP_CURRENT_TENANT_ALLOWLIST` 非空时，该企业必须在名单中，这就是放行开关；不在名单时日志事件 `meego_tenant_not_allowed` 带有飞书企业 key，加进名单即放行。

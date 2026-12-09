@@ -109,15 +109,19 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if not isinstance(plugin, str) or not settings.meego_plugin_secret_for(plugin):
             return JSONResponse({"error": "meego_plugin_unknown"}, status_code=403)
         plugin = plugin.strip()
+        installation = settings.meego_configuration_installations.get(plugin)
+        if installation and project != installation.project_key:
+            return JSONResponse({"error": "meego_access_denied"}, status_code=403)
         client = client_of(plugin)
         try:
-            user = client.exchange_code(code)
+            # Some external administrators sign in successfully but still have an initialized vendor profile.
+            statuses = ("activated", "initialized") if installation else ("activated",)
+            user = client.exchange_code(code, allowed_statuses=statuses)
         except MeegoError as exc:
             return JSONResponse({"error": "meego_auth_failed"}, status_code=502 if exc.code == "meego_unavailable" else 401)
         try:
-            installation = settings.meego_configuration_installations.get(plugin)
             if installation:
-                if (user.tenant_key, project) != (installation.meego_tenant_key, installation.project_key):
+                if user.tenant_key != installation.meego_tenant_key:
                     return JSONResponse({"error": "meego_access_denied"}, status_code=403)
                 enterprise = installation.ppap_tenant_key
             else:

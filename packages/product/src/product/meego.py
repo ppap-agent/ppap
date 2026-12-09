@@ -156,7 +156,7 @@ class MeegoClient:
             raise MeegoError(f"meego_{stage}_failed", unknown=True) from None
         return self._json(response, stage)
 
-    def exchange_code(self, code: str, profile: MeegoClient | None = None) -> MeegoUser:
+    def exchange_code(self, code: str, profile: MeegoClient | None = None, *, allowed_statuses: tuple[str, ...] | None = None) -> MeegoUser:
         """Exchange a host auth code issued to this client's app; ``profile`` reads the person's profile when this app cannot."""
         try:
             response = self.http.post(
@@ -172,7 +172,7 @@ class MeegoClient:
         tenant_key = str(data.get("saas_tenant_key") or "").strip()
         if not user_key or not tenant_key:
             raise MeegoError("meego_auth_failed")
-        person = (profile or self).user(user_key)
+        person = (profile or self).user(user_key, allowed_statuses=allowed_statuses)
         return MeegoUser(user_key, tenant_key, person.get("name", ""), person.get("email", ""), person.get("out_id", ""))
 
     def feishu_tenant(self, meego_tenant_key: str, *, verify: bool = False) -> str:
@@ -198,12 +198,14 @@ class MeegoClient:
             self._enterprises[key] = enterprise
         return enterprise
 
-    def user(self, user_key: str) -> dict[str, str]:
+    def user(self, user_key: str, *, allowed_statuses: tuple[str, ...] | None = None) -> dict[str, str]:
         payload = self._post("/open_api/user/query", {"user_keys": [user_key]}, user_key, "user")
         rows = payload.get("data") or []
         row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
         status = str(row.get("status") or "")
-        if status and status != "activated":
+        if allowed_statuses is not None and row.get("user_key") != user_key:
+            raise MeegoError("meego_auth_failed")
+        if status not in (allowed_statuses if allowed_statuses is not None else ("", "activated")):
             raise MeegoError("meego_user_inactive")
         raw_names = row.get("name")
         names: dict = raw_names if isinstance(raw_names, dict) else {}

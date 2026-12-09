@@ -55,6 +55,7 @@ class FakeMeego:
         # The Feishu enterprise Feishu Project reports for this tenant; empty means the plugin may not read it.
         self.enterprise = enterprise
         self.user_key = str(uuid.uuid4().int)[:19]
+        self.user_status = "activated"
         self.comments: list[str] = []
         self.downloads = 0
         self.fail_comment_unknown = False
@@ -125,7 +126,7 @@ class FakeMeego:
             self.union_lookups.append(body)
             return httpx.Response(200, json={"err_code": 0, "data": self.union_user_rows})
         if path == "/open_api/user/query":
-            return httpx.Response(200, json={"err_code": 0, "data": [{"user_key": self.user_key, "name_cn": "飞书项目用户", "status": "activated", "out_id": "on_x"}]})
+            return httpx.Response(200, json={"err_code": 0, "data": [{"user_key": self.user_key, "name_cn": "飞书项目用户", "status": self.user_status, "out_id": "on_x"}]})
         if path.endswith("/work_item/story/query"):
             assert request.headers.get("X-User-Key") == self.user_key
             if self.deny_work_item:
@@ -1572,6 +1573,7 @@ class FieldDefinitionHost(FakeMeego):
 
     def __init__(self):
         super().__init__("feishu-config-uat")
+        self.space_admin = True
         self.definitions: list[dict] = []
         self.writes: list[dict] = []
         self.lose_ack = False
@@ -1588,7 +1590,7 @@ class FieldDefinitionHost(FakeMeego):
             project = body["project_keys"][0]
             assert body["user_key"] == self.user_key == request.headers["X-User-Key"]
             assert request.headers["X-Plugin-Token"] == self.plugin_token
-            return httpx.Response(200, json={"data": {project: {"project_key": project, "name": "测试空间", "administrators": [self.user_key] if project == "A" else []}}})
+            return httpx.Response(200, json={"data": {project: {"project_key": project, "name": "测试空间", "administrators": [self.user_key] if project == "A" and self.space_admin else []}}})
         if path == "/open_api/A/work_item/all-types":
             assert request.method == "GET" and request.headers["X-User-Key"] == self.user_key
             types = [{"type_key": k, "name": k, "is_disable": enabled} for k, enabled in (("story", 2), ("issue", 2), ("retired", 1))]
@@ -1631,6 +1633,7 @@ class FieldDefinitionHost(FakeMeego):
 def test_enterprise_plugin_configuration_uses_only_its_registered_installation(auth_store_factory):
     host = FieldDefinitionHost()
     host.plugin_token = "c-token"
+    host.user_status = "initialized"
     enterprise = host.enterprise
     installation = host.tenant
     other_installation = "saas_" + uuid.uuid4().hex
@@ -1661,12 +1664,23 @@ def test_enterprise_plugin_configuration_uses_only_its_registered_installation(a
         assert denied.status_code == 403 and denied.json()["error"] == "tenant_not_allowed"
         settings.current_tenant_allowlist = enterprise
         assert client.post(path, json={**body, "project_key": "B"}).status_code == 403
+        assert client.post(path, json={**body, "code": "bad-code"}).status_code == 401
+        for status in ("frozen", "resigned", "", "unknown"):
+            host.user_status = status
+            assert client.post(path, json=body).status_code == 401
         assert project_reads == [] and host.writes == [] and host.scope_reads == []
 
+        host.user_status = "initialized"
+        assert client.post("/integrations/meego/session", json={"plugin_id": CUSTOMER_PLUGIN, "code": "good-code"}).status_code == 401
+        host.space_admin = False
+        assert client.post(path, json=body).status_code == 403
+        assert project_reads == [["A"]] and host.writes == [] and host.scope_reads == []
+
+        host.space_admin = True
         configured = client.post(path, json=body)
         assert configured.status_code == 200, configured.text
         assert [field["state"] for field in configured.json()["fields"]] == ["created"] * 3
-        assert project_reads == [["A"]] and len(host.writes) == 3 and set(host.code_tokens) == {"c-token"}
+        assert project_reads == [["A"], ["A"]] and len(host.writes) == 3 and set(host.code_tokens) == {"c-token"}
 
 
 def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type_without_ppap_binding(auth_store_factory):
@@ -1676,6 +1690,9 @@ def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type_without_p
     auth = {"code": "good-code", "project_key": "A"}
     apply = {**auth, "work_item_type_key": "story", "apply": True}
     with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
+        host.user_status = "initialized"
+        assert client.post(path, json=apply).status_code == 401 and not host.writes
+        host.user_status = "activated"
         assert client.post(path, json={**apply, "code": "bad"}).status_code == 401
         assert client.post(path, json={**apply, "project_key": "B", "user_key": "fake-admin"}).status_code == 403
         assert client.post(path, json={**apply, "plugin_id": "MII_UNKNOWN"}).status_code == 403
