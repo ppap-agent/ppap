@@ -41,10 +41,11 @@ data:
   # Task notifications (待确认 / 开始审核 / 审核完成) go out from the API; the queued backlog is sent too (decided 2026-11-21).
   PPAP_FEISHU_NOTIFICATIONS_ENABLED: "true"
   # 海岸线 (PPAP's own developer tenant) gets a larger trial for acceptance runs; isv测试企业1 has none, so its
-  # acceptance charges its purchased Feishu AI package (paid-usage verification).
-  FEISHU_TRIAL_QUOTA_OVERRIDES: '{"2caeb428f08e175d": 200000, "15ffabcb65275758": 0}'
-  # Released tenants: coastline's four, 联合汽车电子 (联电) and the ISV test tenant isv测试企业1. Acceptance charges points.
-  PPAP_CURRENT_TENANT_ALLOWLIST: 2caeb428f08e175d,16e7179eb1abd75d,16fad24b7282175e,175b8362d5ce575f,11c1ad08115b175e,15ffabcb65275758
+  # acceptance charges its purchased Feishu AI package (paid-usage verification). Meego大厂 (the Feishu Project demo
+  # enterprise hosting our plugin spaces) gets 100000 points for the independent Feishu Project route (2026-12-10).
+  FEISHU_TRIAL_QUOTA_OVERRIDES: '{"2caeb428f08e175d": 200000, "15ffabcb65275758": 0, "135d2ce1c08fd75e": 100000}'
+  # Released tenants: coastline's four, 联合汽车电子 (联电), the ISV test tenant isv测试企业1 and Meego大厂. Acceptance charges points.
+  PPAP_CURRENT_TENANT_ALLOWLIST: 2caeb428f08e175d,16e7179eb1abd75d,16fad24b7282175e,175b8362d5ce575f,11c1ad08115b175e,15ffabcb65275758,135d2ce1c08fd75e
   # Registered installations, plugin -> its spaces: the UAES enterprise plugin in its vendor UAT space,
   # and our own plugin in our two demo spaces (#388). A registered plugin works only in its listed spaces.
   PPAP_MEEGO_CONFIGURATION_INSTALLATIONS: '{"MII_6B16571583C0CD0B":[{"meego_tenant_key":"saas_c80605d7-5212-4794-af0d-b5dc4d627562","project_key":"6a1d4e43174ec8f181ea8c0c","ppap_tenant_key":"11c1ad08115b175e","allow_initialized_tab":true}],"MII_6AFA8A48B3C04D11":[{"meego_tenant_key":"saas_6e9c856b-8700-4ab3-b722-0c71ea9b3380","project_key":"6afa8c695111c30e59b3bd22","ppap_tenant_key":"2caeb428f08e175d","allow_initialized_tab":true},{"meego_tenant_key":"saas_6e9c856b-8700-4ab3-b722-0c71ea9b3380","project_key":"6afa750a25e5f475d94d142a","ppap_tenant_key":"2caeb428f08e175d","allow_initialized_tab":true}]}'
