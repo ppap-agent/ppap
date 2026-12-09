@@ -97,7 +97,9 @@ export type Task = {
   predecessor_id?: string | null;
   round_id: string | null;
   round_started_at?: string | null;
-  completion_reason: 'no_matching_rules' | 'processed' | null;
+  completion_reason: 'no_matching_rules' | 'processed' | 'replaced' | null;
+  // Whether this person reviews the round: a work item's round is reviewed by the enterprise's people, not by the member who submitted it.
+  can_review?: boolean;
   estimated_points: number | null;
   // What confirming would accept, as the server saved it; absent until the scope is settled.
   confirmation_scope?: { target_file_version_ids: string[]; reference_file_version_ids: string[]; excluded_files: { file_version_id: string; reason: string }[] } | null;

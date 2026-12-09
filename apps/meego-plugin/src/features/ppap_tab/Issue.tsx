@@ -56,7 +56,9 @@ export function Issue({ task, row, check, position, stale, facts, reviewDrafts, 
   const original = useRef<HTMLDivElement>(null);
   const shell = useRef<HTMLElement>(null);
   const [wideReview, setWideReview] = useState(false);
-  const [pane, setPane] = useState<'reason' | 'original' | 'review'>(() => task.creator.mine && task.round_id && check.review_item_key && reviewDrafts.has(reviewDraftKey(task.round_id, check.review_item_key)) ? 'review' : 'reason');
+  // An older server says nothing: then only the round's creator reviews, as before.
+  const reviewer = task.can_review ?? task.creator.mine;
+  const [pane, setPane] = useState<'reason' | 'original' | 'review'>(() => reviewer && task.round_id && check.review_item_key && reviewDrafts.has(reviewDraftKey(task.round_id, check.review_item_key)) ? 'review' : 'reason');
   useLayoutEffect(() => {
     const host = shell.current?.closest('#app');
     if (!host) return;
@@ -75,7 +77,7 @@ export function Issue({ task, row, check, position, stale, facts, reviewDrafts, 
     setPane('original');
     requestAnimationFrame(() => original.current?.focus());
   }
-  const canReview = Boolean(check.review_item_key && task.round_id && (task.creator.mine || reviewOf(check)));
+  const canReview = Boolean(check.review_item_key && task.round_id && (reviewer || reviewOf(check)));
   const actions = check.diagnostic_actions ?? [];
 
   return (
@@ -142,7 +144,7 @@ export function Issue({ task, row, check, position, stale, facts, reviewDrafts, 
             </Paragraph>
           </>
         )}
-        {task.creator.mine && facts?.round_id === task.round_id && openFacts(facts, check).map(question => <FactForm key={question.file_version_id + question.field} roundId={task.round_id!} revision={facts.revision} question={question} onChanged={onChanged} />)}
+        {reviewer && facts?.round_id === task.round_id && openFacts(facts, check).map(question => <FactForm key={question.file_version_id + question.field} roundId={task.round_id!} revision={facts.revision} question={question} onChanged={onChanged} />)}
 
         {/* A checker's result without a located original says nothing here; a model's asks the person to check the original. */}
         {(check.evidence.length > 0 || check.verification_scope !== 'checker_execution') && <Text strong className="label">原件依据</Text>}
@@ -169,7 +171,7 @@ export function Issue({ task, row, check, position, stale, facts, reviewDrafts, 
       </div>
       {canReview && check.review_item_key && task.round_id && (
         <div className="issue-review">
-          <ReviewForm key={check.review_item_key} roundId={task.round_id} itemKey={check.review_item_key} check={check} files={frozen} editable={task.creator.mine} drafts={reviewDrafts} onChanged={onChanged} />
+          <ReviewForm key={check.review_item_key} roundId={task.round_id} itemKey={check.review_item_key} check={check} files={frozen} editable={reviewer} drafts={reviewDrafts} onChanged={onChanged} />
         </div>
       )}
       </div>

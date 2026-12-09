@@ -23,11 +23,11 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
             return None, JSONResponse({"error": "unauthenticated"}, status_code=401)
         return principal, None
 
-    def require_object(request: Request, resource_id: str, modify: bool = False):
+    def require_object(request: Request, resource_id: str, modify: bool = False, review: bool = False):
         principal, denied = require_principal(request)
         if denied:
             return None, denied
-        return principal, object_denied(store, principal, resource_id, modify=modify)
+        return principal, object_denied(store, principal, resource_id, modify=modify, review=review)
 
     def fail(exc: Exception) -> JSONResponse:
         if isinstance(exc, KeyError):
@@ -49,6 +49,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
                 "review_hint_response_conflict",
                 "model_configuration_changed",
                 "task_input_locked",
+                "work_item_audit_in_progress",
                 "writeback_target_conflict",
                 "validation_scope_mismatch",
                 "customer_scope_conflict",
@@ -505,7 +506,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
     def review_document_pair(round_id: str, body: dict, request: Request):
         from product.store.review_hints import declare_pair
 
-        principal, denied = require_object(request, round_id, modify=True)
+        principal, denied = require_object(request, round_id, review=True)
         if denied:
             return denied
         try:
@@ -526,7 +527,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
     def review_hint_response(round_id: str, body: dict, request: Request):
         from product.store.review_hints import respond
 
-        principal, denied = require_object(request, round_id, modify=True)
+        principal, denied = require_object(request, round_id, review=True)
         if denied:
             return denied
         try:
@@ -591,7 +592,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
 
     @app.put("/rounds/{round_id}/reviews", response_model=wc.Round, openapi_extra=wc.openapi_body(wc.ReviewRequest))
     def rounds_review(round_id: str, body: dict, request: Request) -> JSONResponse:
-        principal, denied = require_object(request, round_id, modify=True)
+        principal, denied = require_object(request, round_id, review=True)
         if denied:
             return denied
         try:

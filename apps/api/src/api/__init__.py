@@ -86,7 +86,7 @@ from api.feishu_jsapi_routes import register_feishu_jsapi_routes
 from api.intents import register_intent_routes
 from api.mcp_pages import page
 from api.meego_routes import register_meego_routes
-from api.notifications import run_task_notifications
+from api.notifications import run_meego_writebacks, run_task_notifications
 from api.office_routes import register_office_routes
 from api.precheck_routes import register_precheck_routes
 from api.receipts import register_receipt_routes
@@ -180,6 +180,8 @@ def create_app(
         if settings.feishu_app_id and settings.feishu_app_secret:
             notifier = threading.Thread(target=run_task_notifications, args=(store, settings, stop), name="ppap-notifier", daemon=True)
             notifier.start()
+        if settings.meego_enabled():
+            threading.Thread(target=run_meego_writebacks, args=(store, _app.state.write_meego_round, stop), name="ppap-meego-writeback", daemon=True).start()
         if settings.usage_charge_enabled and settings.feishu_app_id and settings.feishu_app_secret:
             usage_reporter = threading.Thread(target=run_pending_usage, args=(store, settings, stop), name="ppap-usage", daemon=True)
             usage_reporter.start()
@@ -1013,7 +1015,7 @@ def create_app(
             raise FeishuUsageError("feishu_user_token_missing")
         return query_tenant_ai_item(http, session.access_token, settings.feishu_ai_item_id)
 
-    check_meego_materials, validate_meego_host, meego_submission_gate = register_meego_routes(app, store, meego_store, session_of, http, settings, quota_for)
+    check_meego_materials, validate_meego_host, meego_submission_gate, app.state.write_meego_round = register_meego_routes(app, store, meego_store, session_of, http, settings, quota_for)
     register_audit_routes(app, store, principal_of, quota_for, check_meego_materials, meego_submission_gate)
     register_precheck_routes(app, store, principal_of)
     register_task_event_routes(app, store, principal_of)

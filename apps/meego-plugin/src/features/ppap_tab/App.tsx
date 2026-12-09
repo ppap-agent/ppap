@@ -228,7 +228,9 @@ export default function App({ host }: { host: Host }) {
   const initialView = summary.active?.state === 'pending_confirm' && summary.active.creator.mine
     ? { view: 'confirm' as const, taskId: summary.active.id }
     : { view: summary.active || !summary.last ? 'materials' as const : 'attention' as const };
-  const primary = initialView.view === 'confirm' ? '核对并确认' : summary.active ? '查看本轮进度' : summary.last ? (summary.last.attention_count ? '查看待处理' : '查看审核结果') : '查看资料';
+  // What another person prepared and nobody accepted is not a round in progress: the materials are where this person starts their own.
+  const othersDraft = summary.active?.state === 'pending_confirm' && !summary.active.creator.mine;
+  const primary = initialView.view === 'confirm' ? '核对并确认' : othersDraft ? '查看资料' : summary.active ? '查看本轮进度' : summary.last ? (summary.last.attention_count ? '查看待处理' : '查看审核结果') : '查看资料';
 
   return (
     <main className="ppap">

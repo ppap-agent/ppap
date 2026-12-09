@@ -2548,12 +2548,14 @@ export interface components {
         };
         /**
          * AuditHistoryDetail
-         * @description One frozen result of a task, readable by the whole enterprise; creator.mine says who may change it.
+         * @description One frozen result of a task, readable by the whole enterprise; creator.mine says who may change it, can_review who reviews it.
          *
          *     report_share, when present, belongs to this single full report reference.
          *     Do not inherit the source task's latest, unrelated share operation.
          */
         AuditHistoryDetail: {
+            /** Can Review */
+            can_review: boolean;
             creator: components["schemas"]["AuditTaskCreator"];
             entry: components["schemas"]["AuditHistoryEntry"];
             file: components["schemas"]["AuditTaskFile"];
@@ -3066,9 +3068,11 @@ export interface components {
          */
         AuditTask: {
             acceptance?: components["schemas"]["AuditAcceptance"];
+            /** Can Review */
+            can_review?: boolean;
             completion_estimate?: components["schemas"]["AuditCompletionEstimate"] | null;
             /** Completion Reason */
-            completion_reason: ("no_matching_rules" | "processed") | null;
+            completion_reason: ("no_matching_rules" | "processed" | "replaced") | null;
             /** Conclusion */
             conclusion?: ("PASS" | "NG" | "UNKNOWN" | "ERROR") | null;
             /** Confirmation Basis Digest */
@@ -3240,7 +3244,7 @@ export interface components {
         /** AuditTaskSummary */
         AuditTaskSummary: {
             /** Completion Reason */
-            completion_reason: ("no_matching_rules" | "processed") | null;
+            completion_reason: ("no_matching_rules" | "processed" | "replaced") | null;
             /** Created At */
             created_at: string;
             creator: components["schemas"]["AuditTaskCreator"];

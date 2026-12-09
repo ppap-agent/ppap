@@ -20,7 +20,7 @@ import { buildPackage, currentTemplate, customerName, documentTypeName, pendingS
 import type { Doc } from './ledger';
 import { bucketColor, conclusionLabel, openCount, pendingNote, verdictLabel, when, withRuleVersion } from './model';
 import type { Choice, FileVersion, Job, Task, TaskFile } from './model';
-import { bytes, call, newId, PpapError, save, say, taskLink, waitFor } from './ppap';
+import { actingAsMember, bytes, call, newId, PpapError, save, say, taskLink, waitFor } from './ppap';
 
 const { Text } = Typography;
 export type { WorkspaceView } from './data';
@@ -91,10 +91,11 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
     docs.forEach(doc => seen.current.add(doc.attachment.uid));
   }, [docs]);
 
-  // One first task belongs to this work item, whichever entry point prepared it.
+  // The work item carries one audit at a time. What another person prepared and nobody has accepted yet does not
+  // hold it: whoever has the work item may prepare their own, and the one accepted takes the other's place.
   const foreign = Boolean(flight && !flight.creator.mine);
   const revising = flight?.id === reselectTask && flight.state === 'pending_confirm' && flight.creator.mine ? flight : null;
-  const choosing = reselectTask ? Boolean(revising) : !flight || Boolean(latest?.round_id && flight.state === 'pending_confirm' && foreign);
+  const choosing = reselectTask ? Boolean(revising) : !flight || Boolean(flight.state === 'pending_confirm' && foreign);
   const mine = Boolean(latest?.creator.mine);
   const chosen = docs.filter(doc => picked.has(doc.attachment.uid));
   const nodeWaiting = data.aiNode?.status === 'running';
@@ -343,8 +344,10 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
   }
 
   const written = latest?.round_id ? (data.written === null ? null : data.written.includes(latest.round_id)) : null;
-  // Writing back and releasing speak for the round on the work item: only its creator does either.
-  const writable = !data.summary.active && mine && Boolean(latest?.round_id) && ['PASS', 'NG', 'UNKNOWN'].includes(total);
+  // PPAP writes a finished round back by itself. Anyone of the enterprise may also do it by hand; a member who
+  // submitted does not, and never releases. Releasing stays with the round's creator.
+  const supplier = actingAsMember();
+  const writable = !data.summary.active && !supplier && Boolean(latest?.round_id) && ['PASS', 'NG', 'UNKNOWN'].includes(total);
   const startLabel = revising ? '更新本轮送审资料' : !latest ? `准备审核 ${chosen.length} 份资料` : mine ? `重新审核整包（${chosen.length} 份）` : `由我重新审核整包（${chosen.length} 份）`;
   // Once the package has changed, the next step is a new round; until then it is sharing the conclusion.
   const startFirst = !latest || changed === true || !writable || written === true;
@@ -352,7 +355,7 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
   // Only the latest, unchanged, written-back round of a waiting node can be released.
   // A reviewer's objection keeps a conforming round from completing the node on its own; the conclusion stays as found.
   const objection = Boolean(latest?.objection);
-  const releasable = !data.summary.active && nodeWaiting && mine && !released && changed === false && (total === 'NG' || total === 'UNKNOWN' || (total === 'PASS' && objection));
+  const releasable = !data.summary.active && nodeWaiting && mine && !supplier && !released && changed === false && (total === 'NG' || total === 'UNKNOWN' || (total === 'PASS' && objection));
   // Written back and conforming, the node completes itself, unless a reviewer objects.
   const waitingText =
     total === 'PASS' && objection && changed === false
@@ -362,7 +365,10 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
   // One primary action, chosen by where the package stands; the rest wait in the menu.
   const canStart = panel === 'materials' && data.view === 'materials' && choosing && chosen.length > 0;
   // Unreadable comments are not proof of failure. Offer readback, not a second write.
-  const canWrite = writable && written === false;
+  // PPAP may already have written a conforming round back by itself; that never completes the waiting node, so
+  // writing back stays the step that does.
+  const completes = written === true && nodeWaiting && total === 'PASS' && !objection && changed === false;
+  const canWrite = writable && (written === false || completes);
   const primary: 'start' | 'write' | null = canStart && startFirst ? 'start' : canWrite ? 'write' : canStart ? 'start' : null;
   const outside = data.aiNode?.status === 'completed' && Boolean(data.aiNode.outside);
   // Where the flow stands, said once: the first of these that applies.
@@ -372,7 +378,7 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
       : stalled
         ? { tone: 'info', text: '处理时间较长。', action: { label: '刷新', run: () => void refresh() } }
         : foreign && flight!.state === 'pending_confirm'
-            ? { tone: 'info', text: `${flight!.creator.name || '同事'} 已准备一次审核，等待其确认。${latest?.round_id ? '你也可以由自己审核整包。' : ''}` }
+            ? { tone: 'info', text: `${flight!.creator.name || '同事'} 已准备一次审核，尚未受理。你也可以自己准备并提交，新的提交会替换它。` }
           : outside
               ? { tone: 'warning', text: `${outsideText}审核结论保持为“${verdictLabel[total]}”。` }
               : nodeWaiting
@@ -476,7 +482,7 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
                 {primary !== 'start' && canStart && <Dropdown.Item disabled={Boolean(busy)} onClick={() => void start()}>{startLabel}</Dropdown.Item>}
                 {primary !== 'write' && canWrite && <Dropdown.Item disabled={Boolean(busy)} onClick={() => void writeBack()}>写回工作项</Dropdown.Item>}
                 {/* Writing back again is safe: the comment is not repeated, and the conclusion field is brought up to date. */}
-                {writable && written === true && <Dropdown.Item disabled={Boolean(busy)} onClick={() => void writeBack()}>重新写回</Dropdown.Item>}
+                {writable && written === true && !completes && <Dropdown.Item disabled={Boolean(busy)} onClick={() => void writeBack()}>重新写回</Dropdown.Item>}
                 {rectificationText && <Dropdown.Item onClick={() => void copyList(rectificationText)}>复制整改清单</Dropdown.Item>}
                 <Dropdown.Item onClick={() => setGuide(true)}>使用说明</Dropdown.Item>
                 <Dropdown.Divider />

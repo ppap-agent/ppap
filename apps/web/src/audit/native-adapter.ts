@@ -236,6 +236,7 @@ const confirmationRefusals: Record<string, string> = {
   ...usageRefusals,
   audit_task_charging_unavailable: '当前环境尚未开放本次审核计费，审核没有开始。',
   meego_material_changed: '飞书工作项的送审或比对附件已变更，审核没有开始。请重新选择资料，再核对并确认。',
+  work_item_audit_in_progress: '这个飞书工作项正在审核，审核没有开始。等这一轮结束后再确认。',
   meego_material_unavailable: '暂时无法核对飞书工作项附件，审核没有开始。请检查连接和访问权限后再试。',
   task_confirmation_changed: '审核依据已变化，审核没有开始。请刷新审核依据，核对后重新确认。',
   suite_artifact_missing: '所选检查程序缺失，审核没有开始。请先恢复该版本的程序文件，再核对审核依据。',

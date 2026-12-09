@@ -27,6 +27,7 @@ from product.logs import emit
 from product.meego import MAX_DOWNLOAD_BYTES, MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item, work_item_url
 from product.meego_configuration import MeegoConfiguration
 from product.meego_writeback import CONCLUSION_LABEL, conclusion_option, legacy_report_names, marker, report_names, summary, task_link
+from product.store import meego_writebacks
 from product.store.meego import REGISTERED_HOST_PREFIX, MeegoConnectError, MeegoStore
 from product.store.meego_approvals import MeegoApprovals, Space, SubmissionGate
 from product.store.store import _as_uuid
@@ -63,7 +64,7 @@ def material_changes(files: list[dict], scope: list[tuple[str | None, bool]]) ->
 
 def register_meego_routes(
     app: FastAPI, store, meego: MeegoStore, session_of, http, settings, quota_for
-) -> tuple[Callable[[Request, str, set[str]], None], Callable[[str, Session, dict], bool], Callable[[Request, object], SubmissionGate | None]]:
+) -> tuple[Callable[[Request, str, set[str]], None], Callable[[str, Session, dict], bool], Callable[[Request, object], SubmissionGate | None], Callable[[dict], dict]]:
     ai_client = MeegoClient(http, settings, ai_node=True)
     approvals = MeegoApprovals(store)
     clients: dict[str, MeegoClient] = {}
@@ -847,6 +848,8 @@ def register_meego_routes(
         except (ValueError, KeyError):
             return JSONResponse({"error": "access_denied"}, status_code=403)
         if last is not None:
+            # A writeback that found nobody able to write is taken up again as this person, if the enterprise's own.
+            meego_writebacks.nudge(store, principal, item.object_ref())
             try:
                 written = any(marker(last["round_id"]) in text for text in client.comment_texts(user_key, item))
             except MeegoError as exc:
@@ -897,7 +900,13 @@ def register_meego_routes(
             return JSONResponse({"error": "access_denied"}, status_code=403)
         prefix = item.object_ref() + "/"
         sources = store.file_sources([row["file"]["id"] for row in task["files"]], "meego")
-        return JSONResponse({"task": task, "sources": {vid: ref[len(prefix) :] for vid, ref in sources.items() if ref.startswith(prefix)}, "release": release(principal, item, task.get("round_id"))})
+        return JSONResponse(
+            {
+                "task": task,
+                "sources": {vid: ref[len(prefix) :] for vid, ref in sources.items() if ref.startswith(prefix)},
+                "release": release(principal, item, task.get("round_id")),
+            }
+        )
 
     @app.get("/integrations/meego/work-items/{project_key}/{work_item_type_key}/{work_item_id}/audits", include_in_schema=False)
     def meego_audits(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
@@ -1062,8 +1071,13 @@ def register_meego_routes(
         await asyncio.to_thread(meego.record_ai_node, item, state_key, status, outside=outside)
         return JSONResponse({})
 
-    def round_context(round_id: str, request: Request, *, modify: bool = True, browser: bool = False):
-        """The caller, finished task and its exact work item. Writes require the round's creator."""
+    def round_context(round_id: str, request: Request, *, modify: bool = True, browser: bool = False, shared: bool = False):
+        """The caller, finished task and its exact work item.
+
+        A round from a work item follows the work item and the enterprise (#388): writing it back (``shared``) is open
+        to any person of the enterprise, since the server writes it anyway; releasing stays with the round's creator.
+        A member acting with the Feishu Project identity alone does neither.
+        """
         if browser:
             session = browser_session(request)
             if isinstance(session, JSONResponse):
@@ -1073,8 +1087,10 @@ def register_meego_routes(
             session, binding, denied = host(request)
             if denied:
                 return denied
-        if denied := object_denied(store, session.principal, round_id, modify=modify):
+        if denied := object_denied(store, session.principal, round_id, modify=modify and not shared):
             return denied
+        if modify and session.principal.provider == PROVIDER_MEEGO:
+            return JSONResponse({"error": "access_denied"}, status_code=403)
         round_body = store.get_round(round_id)
         if round_body is None:
             return JSONResponse({"error": "access_denied"}, status_code=403)
@@ -1168,7 +1184,7 @@ def register_meego_routes(
         if browser:
             receipt["work_item_url"] = work_item_url(settings, item)
             latest = is_latest(session.principal, item, task)
-            receipt["can_write"] = latest and object_denied(store, session.principal, identity, modify=True) is None
+            receipt["can_write"] = latest and session.principal.provider != PROVIDER_MEEGO
             released = meego.round_release(session.principal.tenant_id, identity) is not None
             receipt["node_pending"] = read_node_pending(user_key, item) if latest and node_completion_block(task, released) is None else False
         return JSONResponse(receipt, headers={"Cache-Control": "private, no-store"})
@@ -1200,7 +1216,7 @@ def register_meego_routes(
         Only the work item's latest finished round speaks for it, so an older round is never written,
         whoever started it.
         """
-        context = round_context(round_id, request, browser=browser)
+        context = round_context(round_id, request, browser=browser, shared=True)
         if isinstance(context, JSONResponse):
             return context
         session, binding, round_id, task, item = context
@@ -1223,6 +1239,75 @@ def register_meego_routes(
             except MeegoError as exc:
                 return meego_failure(exc)
         return JSONResponse({"state": state, "field": field, "reports": reports, "node": node, "round_id": round_id, "link": link})
+
+    def write_round_back(job: dict) -> dict:
+        """The server writes a finished round to its work item: comment, conclusion field and reports (#388).
+
+        Feishu Project takes a write only in a person's name and judges that person's rights itself, so each of the
+        round's writers is tried in order until one can write all of it. The PPAP node is never completed here:
+        whoever may complete it in Feishu Project does so by the conclusion.
+        """
+        round_id = job["round_id"]
+        plan = meego_writebacks.plan(store, job["tenant_id"], round_id, job.get("preferred"))
+        try:
+            item = WorkItemRef.parse(job["object_ref"])
+        except ValueError:
+            plan = None
+        if plan is None:
+            return {"state": "not_writable", "reason": "writeback_target_missing"}
+        if not any(installation.project_key == item.project_key for installation in settings.meego_configuration_installations.values()):
+            # Registering an installation is what lets the server write in its space; elsewhere a person writes the round back.
+            return {"state": "not_writable", "reason": "installation_not_registered"}
+        note = "由 PPAP 写回。" + (
+            f"提交人：{plan['submitter'] or '（未显示姓名）'}；批准人：{plan['approver'] or '（未显示姓名）'}。"
+            if plan["approver"] is not None
+            else f"发起人：{plan['submitter'] or '（未显示姓名）'}。"
+        )
+        outcome: dict = {"state": "waiting_writer", "reason": "no_writer"}
+        for writer in plan["writers"]:
+            principal, plugin_id, user_key = writer["principal"], writer["plugin_id"], writer["user_key"]
+            registered = settings.meego_configuration_installations.get(plugin_id)
+            if not settings.meego_plugin_secret_for(plugin_id) or (registered and registered.project_key != item.project_key):
+                continue
+            try:
+                task = store.get_audit_task(principal, plan["task_id"])
+                if str(task.get("round_id") or "") != round_id:
+                    return {"state": "not_writable", "reason": "writeback_target_missing"}
+                lines = [*summary(task, web_base), note]
+            except ValueError as exc:
+                # Unfinished or with technical errors: there is no conclusion to write.
+                return {"state": "not_writable", "reason": str(exc) or "round_incomplete"}
+            except KeyError:
+                continue
+            who = {"written_as": principal.user_id, "user_key": user_key, "plugin_id": plugin_id}
+            with item_lock(item) as locked:
+                if not locked:
+                    return {"state": "retry", "reason": "writeback_in_progress"}
+                if not is_latest(principal, item, task):
+                    # Only the work item's latest finished round speaks for it.
+                    return {"state": "not_writable", "reason": "writeback_older_round"}
+                client = client_of(plugin_id)
+                try:
+                    comment = write_comment(client, user_key, item, lines, marker(round_id))
+                    if isinstance(comment, JSONResponse):
+                        return {"state": "unknown", "reason": "meego_writeback_unknown", **who}
+                    field = write_field(client, user_key, item, task)
+                    reports = write_reports(client, principal, user_key, item, task)
+                except MeegoError as exc:
+                    if exc.unknown:
+                        return {"state": "unknown", "reason": exc.code, **who}
+                    # This person cannot write here; Feishu Project decides that, the next one is tried.
+                    emit("meego_server_writeback_refused", level=logging.WARNING, code=exc.code)
+                    continue
+            wrote = {**who, "comment": comment, "field": field, "reports": reports}
+            if field == "unknown" or reports["state"] == "unknown":
+                return {"state": "unknown", "reason": "meego_writeback_unknown", **wrote}
+            if field == "failed" or reports["state"] == "failed":
+                # The comment stands; what this person could not write is left to the next.
+                outcome = {"state": "waiting_writer", "reason": "partly_written", "partial": True, **wrote}
+                continue
+            return {"state": "written", "reason": None, **wrote}
+        return outcome
 
     @app.post("/integrations/meego/rounds/{round_id}/release", include_in_schema=False)
     def meego_release(round_id: str, body: dict, request: Request) -> JSONResponse:
@@ -1436,4 +1521,4 @@ def register_meego_routes(
             emit("meego_field_writeback_failed", level=logging.WARNING, code=exc.code)
             return "failed"
 
-    return check_materials, validate_host_session, submission_gate
+    return check_materials, validate_host_session, submission_gate, write_round_back

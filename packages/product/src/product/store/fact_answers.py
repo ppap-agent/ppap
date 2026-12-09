@@ -11,7 +11,7 @@ from documents.location import location_label
 from psycopg.types.json import Jsonb
 from pydantic import ValidationError
 
-from product.identity import can_modify, can_read
+from product.identity import can_read, can_review
 
 
 def _uuid(value):
@@ -27,7 +27,9 @@ def _authorize(store, conn, principal, round_id, *, write=False):
         raise KeyError("missing")
     versions = [str(row[0]) for row in conn.execute("SELECT file_version_id FROM product.round_inputs WHERE round_id=%s", (round_id,)).fetchall()]
     resource = store._resource(conn, round_id)
-    if not resource or resource.kind != "audit_round" or not (can_modify if write else can_read)(principal, resource):
+    if not resource or resource.kind != "audit_round" or not can_read(principal, resource):
+        raise KeyError("missing")
+    if write and not can_review(principal, resource, from_work_item=store._round_from_work_item(conn, round_id)):
         raise KeyError("missing")
     store._prepared_items(conn, principal, [{"file_version_id": version, "role": "reference"} for version in versions])
 

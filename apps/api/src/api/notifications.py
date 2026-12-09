@@ -12,7 +12,7 @@ from product.feishu_notifications import approval_waiting_card, rule_answers_car
 from product.feishu_usage import FeishuUsageError, tenant_access_token
 from product.logs import emit
 from product.settings import Settings
-from product.store import AuthStore, meego_approvals, rule_questionnaires
+from product.store import AuthStore, meego_approvals, meego_writebacks, rule_questionnaires
 
 
 def dispatch_task_notification(store: AuthStore, http, settings: Settings, worker_ident: str, *, task_id: str | None = None) -> bool:
@@ -71,6 +71,33 @@ def dispatch_approval_notification(store: AuthStore, http, settings: Settings, w
     space = settings.meego_base_url.rstrip("/") + "/" + claimed["project_key"]
     _send_rule_notice(store, http, settings, claimed, lambda c: approval_waiting_card(c, space))
     return True
+
+
+def dispatch_meego_writeback(store: AuthStore, write, worker_ident: str) -> bool:
+    """One finished round written back to its Feishu Project work item (#388). ``write`` is the API's own writer."""
+    claimed = meego_writebacks.claim(store, worker_ident)
+    if claimed is None:
+        return False
+    try:
+        result = write(claimed)
+    except Exception as exc:
+        # Whether anything was sent is not known here; every step reads the work item first when it is taken up again.
+        emit("meego_server_writeback_failed", level=logging.WARNING, code=type(exc).__name__)
+        result = {"state": "unknown", "reason": "writeback_interrupted"}
+    meego_writebacks.finish(store, claimed, result)
+    emit("meego_server_writeback", state=result["state"], reason=result.get("reason"))
+    return True
+
+
+def run_meego_writebacks(store: AuthStore, write, stop: threading.Event) -> None:
+    worker_ident = "api-writeback-" + str(uuid.uuid4())
+    while not stop.is_set():
+        worked = False
+        try:
+            worked = dispatch_meego_writeback(store, write, worker_ident)
+        except Exception:
+            emit("meego_server_writeback_unavailable", level=logging.WARNING)
+        stop.wait(0.1 if worked else 5)
 
 
 def run_task_notifications(store: AuthStore, settings: Settings, stop: threading.Event) -> None:

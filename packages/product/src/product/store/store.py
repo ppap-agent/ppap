@@ -78,6 +78,7 @@ from product.identity import (
     Session,
     can_modify,
     can_read,
+    can_review,
     identity_key,
     new_token,
     token_hash,
@@ -88,7 +89,9 @@ from product.rules import (
 )
 from product.settings import Settings
 from product.storage import S3Objects
-from product.store.meego_approvals import ApprovalRequired, submission_of
+from product.store.meego_approvals import ApprovalRequired, in_flight, submission_of, supersede
+from product.store.meego_writebacks import KIND as MEEGO_WRITEBACK
+from product.store.meego_writebacks import queue as queue_meego_writeback
 from product.store.provider_auth import ProviderAuthStore, create_authorization
 from product.store.task_view import file_round_audit, has_execution_error, report_eligible, round_file_audits, round_read_view, task_round_view
 from product.store.upload_preparation import PREPARATION_KEY, normalize_preparation, preparation_inputs, validate_preparation_update
@@ -481,6 +484,22 @@ class AuthStore:
             return None
         with self._conn() as conn:
             return self._resource(conn, resource_id)
+
+    def round_from_work_item(self, round_id: str) -> bool:
+        with self._conn() as conn:
+            return self._round_from_work_item(conn, round_id)
+
+    @staticmethod
+    def _round_from_work_item(conn, round_id: str) -> bool:
+        """A round started from a Feishu Project work item: it follows the work item and the enterprise, not its creator (#388)."""
+        return bool(
+            _as_uuid(str(round_id))
+            and conn.execute("SELECT 1 FROM product.round_writeback_targets WHERE round_id = %s AND provider = 'meego' AND object_kind = 'work_item'", (str(round_id),)).fetchone()
+        )
+
+    def _may_review(self, conn, principal: Principal, round_id: str, created_by) -> bool:
+        """Whether this person reviews the round and confirms its original facts, said once for every page."""
+        return can_review(principal, Resource(str(round_id), principal.tenant_id, "audit_round", str(created_by)), from_work_item=self._round_from_work_item(conn, round_id))
 
     @staticmethod
     def _resource(conn, resource_id: str) -> Resource | None:
@@ -1378,7 +1397,9 @@ class AuthStore:
                 return self._recognition_public(conn, principal, task_id)
             if meego_first_target is not None:
                 item_tasks = self.list_audit_tasks(principal, target=target, projection="item_head", snapshot=conn)
-                if item_tasks:
+                # What another person prepared and nobody accepted does not hold the work item: this person may prepare
+                # their own, and whichever is submitted replaces the other (#388). Anything else is continued or re-audited.
+                if item_tasks and not all(row["state"] != "completed" and not row["round_id"] and not row["creator"]["mine"] for row in item_tasks):
                     current = next((row for row in item_tasks if row["state"] != "completed"), item_tasks[0])
                     raise MeegoFirstTaskExists(current["id"])
             if promoting:
@@ -1677,6 +1698,10 @@ class AuthStore:
             (round_id,),
         ).fetchone():
             self._queue_task_notification(conn, task_id, "completed", round_id)
+            owner = conn.execute("SELECT tenant_id FROM product.audit_drafts WHERE id = %s", (task_id,)).fetchone()
+            if owner:
+                # A round from a Feishu Project work item goes back to it without anyone opening the work item (#388).
+                queue_meego_writeback(conn, str(owner[0]), str(round_id))
 
     def claim_task_notification(self, worker_ident: str, *, task_id: str | None = None) -> tuple[ClaimedJob, Principal] | None:
         if task_id is not None and not _as_uuid(task_id):
@@ -1914,7 +1939,12 @@ class AuthStore:
                 }
             )
         mine = str(draft["created_by"]) == principal.user_id
-        return {"round_id": round_id, "files": projected, "creator": {"name": self._display_name(conn, draft["tenant_id"], draft["created_by"]), "mine": mine}}
+        return {
+            "round_id": round_id,
+            "files": projected,
+            "creator": {"name": self._display_name(conn, draft["tenant_id"], draft["created_by"]), "mine": mine},
+            "can_review": self._may_review(conn, principal, round_id, draft["created_by"]),
+        }
 
     @staticmethod
     def _analysis_snapshot_bound(payload: dict, result: dict, task_id: str, revision: int, version_id: str) -> bool:
@@ -2028,6 +2058,7 @@ class AuthStore:
             return {
                 "entry": entry,
                 "creator": task["creator"],
+                "can_review": task["can_review"],
                 "file": file,
                 "frozen_file_version_ids": [str(row[0]) for row in inputs],
                 "originals": originals,
@@ -2476,6 +2507,7 @@ class AuthStore:
             # Confirmed original facts settle clauses the machine could not decide; the task view states both.
             round["fact_results"] = confirmed_results(conn, round["id"])
             task = self._display_projection(conn, principal, task_round_view(task, round, reports))
+            task["can_review"] = self._may_review(conn, principal, round["id"], draft["created_by"])
             task["successor_tasks"] = [
                 {"id": str(row[0]), "number": f"PPAP-{row[1]:%Y%m%d}-{row[2]:03d}"}
                 for row in conn.execute(
@@ -2610,7 +2642,8 @@ class AuthStore:
         )
         params: tuple = ()
         if api_list:
-            selector = "SELECT * FROM visible WHERE (%s = '' OR state = %s) ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s"
+            # A task replaced before it was accepted (#388) is kept, closed, and not listed.
+            selector = "SELECT * FROM visible WHERE task_completion_reason IS DISTINCT FROM 'replaced' AND (%s = '' OR state = %s) ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s"
             params = (state, state, limit, offset)
         elif target and projection == "item_head":
             selector, params = f"SELECT * FROM (({active}) UNION ALL ({latest_result})) candidates {order}", ()
@@ -3367,8 +3400,8 @@ class AuthStore:
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
                     """,
-                    # Notices are sent by the API process alone; a Worker holds no Feishu credentials.
-                    (["feishu_notification", "task_confirmation", "rule_answers_notification", "meego_approval_notification"], list(FILE_PREPARATION_KINDS)),
+                    # Notices and work-item writebacks are the API process's alone; a Worker holds no Feishu credentials.
+                    (["feishu_notification", "task_confirmation", "rule_answers_notification", "meego_approval_notification", MEEGO_WRITEBACK], list(FILE_PREPARATION_KINDS)),
                 ).fetchone()
                 if not row:
                     return None
@@ -4280,6 +4313,10 @@ class AuthStore:
             execution_payload["analysis_mode"] = "deep"
         target_count = sum(1 for item in prepared if item["role"] == "target")
         payer = principal.user_id
+        work_item = target["object_ref"] if target and target["provider"] == "meego" and target["object_kind"] == "work_item" else None
+        if work_item and in_flight(conn, principal.tenant_id, work_item):
+            # One audit of a work item at a time: the next submission waits for this round to end.
+            raise ValueError("work_item_audit_in_progress")
         if principal.provider == PROVIDER_MEEGO:
             # Submitting is not spending (#388): the enterprise's approval decides, and its approver owns the usage.
             # Eligibility was confirmed when the approval was given; it is not asked again per submission.
@@ -4350,6 +4387,9 @@ class AuthStore:
         )
         conn.execute("UPDATE product.audit_drafts SET status = %s, updated_at = now() WHERE id = %s", (DRAFT_ACCEPTED, task_id))
         self._record_round_usage(conn, principal.tenant_id, payer, round_id, prepared)
+        if work_item:
+            # Whatever else was prepared or waited on this work item is replaced by the round now accepted.
+            supersede(conn, principal.tenant_id, work_item, task_id)
         if principal.provider == PROVIDER_MEEGO:
             approval.accepted(conn, principal, key, task_id, task_revision, str(basis), object_ref, target_count, round_id)
         self._queue_task_notification(conn, task_id, "started", round_id)

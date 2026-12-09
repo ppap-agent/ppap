@@ -756,7 +756,6 @@ def test_the_round_creator_releases_a_non_conforming_latest_round_without_changi
         bearer = {"Authorization": "Bearer " + connect(client, browser)}
         assert client.post("/integrations/meego/ai-node/events", json=node_event(8001, "stopped")).status_code == 200
         assert client.post(release, headers=bearer, json={"reason": "客户已书面接受偏差"}).status_code == 403
-        assert client.post(f"/integrations/meego/rounds/{round_id}/writeback", headers=bearer).status_code == 403
         creator["value"] = principal.user_id
         assert client.post(release, headers=bearer, json={"reason": "  "}).status_code == 400
         # Nothing waits on PPAP: there is nothing to release.
@@ -1481,7 +1480,8 @@ def test_meego_web_uses_the_same_writeback_receipt_and_deduplication_without_hos
         assert client.post(web, headers=origin).json() == {"error": "writeback_older_round"}
         newest[0] = identity
 
-        # Another linked colleague can read the authorized work item's receipt, but cannot write this round.
+        # A round from a work item follows the enterprise (#388): another linked colleague reads the receipt and may
+        # write the round back as well. It is already on the work item, so nothing is written a second time.
         other = FakeMeego(tenant)
         other.tenant = fake.tenant
         other.comments = list(fake.comments)
@@ -1491,8 +1491,9 @@ def test_meego_web_uses_the_same_writeback_receipt_and_deduplication_without_hos
             connect(other_client, other_cookie)
             other_client.cookies.set(SESSION_COOKIE, other_cookie)
             details = other_client.get(web)
-            assert details.status_code == 200 and details.json()["comment"] == "present" and details.json()["can_write"] is False
-            assert other_client.post(web, headers=origin).status_code == 403
+            assert details.status_code == 200 and details.json()["comment"] == "present" and details.json()["can_write"] is True
+            again = other_client.post(web, headers=origin)
+            assert again.status_code == 200 and again.json()["state"] == "already_written", again.text
             assert len(other.comments) == 1
 
         # A separate node can still need work after the comment and field landed.
@@ -1891,13 +1892,15 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
     """#388: the supplier submits, the enterprise that pays approves, and the usage belongs to the approver."""
     from io import BytesIO
 
-    from api.notifications import dispatch_approval_notification
+    from api.access import object_denied
+    from api.notifications import dispatch_approval_notification, dispatch_meego_writeback
     from documents.ai import AIResult
     from openpyxl import Workbook
     from product import build_product_store
+    from product.meego_writeback import marker
     from product.rules import install_customer_presets
     from product.seed_standard_suites import install_official_sources
-    from product.store import meego_approvals
+    from product.store import meego_approvals, meego_writebacks
     from product.store.suites import SuiteStore, repository_leaves
     from worker import process_claimed
 
@@ -1905,12 +1908,26 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
     host.plugin_token = "c-token"
     host.space_admin = False
     host.files[0]["name"] = "控制计划.xlsx"
-    host.definitions = [{"field_key": "field_files", "field_alias": "ppap_files", "field_type_key": "multi_file", "field_name": "PPAP 资料"}]
+    options = [{"label": label, "value": value, "is_disabled": 2} for label, value in (("符合", "opt_pass"), ("不符合", "opt_ng"), ("待审核", "opt_unknown"))]
+    host.definitions = [
+        {"field_key": "field_files", "field_alias": "ppap_files", "field_type_key": "multi_file", "field_name": "PPAP 资料"},
+        {"field_key": "field_ppap", "field_alias": "ppap_conclusion", "field_type_key": "select", "field_name": "PPAP 审核结论", "options": options},
+    ]
+    host.conclusion = "opt_none"
     eligible = {"enabled": True}
     eligibility_checks = []
+    # Whose name each comment was written in, and whom Feishu Project refuses to let write.
+    wrote_as, cannot_write = [], set()
+    # The test sets the server's writebacks off itself, one at a time.
+    monkeypatch.setattr("api.run_meego_writebacks", lambda *args: None)
 
     def route(request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if path == "/open_api/comment/create" or (request.method == "PUT" and path.endswith("/work_item/story/42")):
+            if request.headers["X-User-Key"] in cannot_write:
+                return httpx.Response(403, json={"err_code": 30005})
+            if path == "/open_api/comment/create":
+                wrote_as.append(request.headers["X-User-Key"])
         if path.endswith("/partner_ai/v1/tenant_ai_items/test-item"):
             eligibility_checks.append(request.headers["Authorization"])
             return httpx.Response(200, json={"code": 0, "data": {"tenant_ai_item": {"enabled": eligible["enabled"], "user_quota": 1000, "ai_package_purchased": True}}})
@@ -1947,8 +1964,9 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
     with seed._conn() as conn:
         install_customer_presets(conn, first.tenant_id)
 
-    supplier_key, first_key, second_key = host.user_key, str(uuid.uuid4().int)[:19], str(uuid.uuid4().int)[:19]
-    host.others = {supplier_key}
+    supplier_key, first_key, second_key, peer_key = host.user_key, *(str(uuid.uuid4().int)[:19] for _ in range(3))
+    # Everyone here has the work item; what each may do with it is the subject.
+    host.others = {supplier_key, first_key, second_key, peer_key}
     auth = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN}
     item = "/integrations/meego/work-items/A/story/42"
     approvals = "/integrations/meego/spaces/A/approvals"
@@ -1974,8 +1992,17 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
             job = worker.claim_job("complete")
             assert job.kind == "audit" and job.round_id == round_id
             assert worker.complete_job(job, "complete", {"findings": [], "coverage": {}}, "succeeded")
-            with seed._conn() as conn, conn.transaction():
-                conn.execute("UPDATE engine.jobs SET status='succeeded' WHERE audit_round_id=%s AND kind='report_pdf'", (round_id,))
+            # The round ends when its reports do. Here none can be made; the Worker that says so queues the writeback.
+            while (report := worker.claim_job("report")) is not None:
+                assert report.kind == "report_pdf"
+                assert worker.complete_job(report, "report", {"error": "report_pdf_failed"}, "failed")
+
+        def write_back():
+            """The server's due writebacks, as the API process carries them out; how each ended."""
+            while dispatch_meego_writeback(api, client.app.state.write_meego_round, "writer"):
+                pass
+            with seed._conn() as conn:
+                return {payload["round_id"]: (status, result) for payload, status, result in conn.execute("SELECT payload, status, result FROM engine.jobs WHERE kind='meego_writeback'").fetchall()}
 
         # The supplier prepares and submits with the Feishu Project identity alone.
         entered = client.post("/integrations/meego/session", json=auth).json()
@@ -1990,6 +2017,16 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
         assert client.post("/file-validations", json={"request_id": validation_id, "source_file_id": version["file_id"], "source_file_version_id": version["id"]}, headers=supplier).status_code == 202
         process_claimed(worker, worker.claim_job("validate"), "validate")
         file = {"file_version_id": version["id"], "validation_id": validation_id, "selection": "selected", "removal_reason": None}
+        # A colleague of the supplier's prepared the work item's audit first and left it unsubmitted. That does not
+        # hold the work item: whoever has it may prepare their own, and the one submitted takes the other's place.
+        acting(peer_key)
+        peer = {"Authorization": "Bearer " + client.post("/integrations/meego/session", json=auth).json()["token"]}
+        left = client.post(item + "/tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "UAES", "files": [file]}, headers=peer)
+        assert left.status_code == 202, left.text
+        process_claimed(worker, worker.claim_job("match-left"), "match-left", rule_ai=recognize)
+        again = client.post(item + "/tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "UAES", "files": [file]}, headers=peer)
+        assert (again.status_code, again.json()["task_id"]) == (409, left.json()["id"]), again.text
+        acting(supplier_key)
         created = client.post(item + "/tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "UAES", "files": [file]}, headers=supplier)
         assert created.status_code == 202, created.text
         task_path = "/audit-tasks/" + created.json()["id"]
@@ -1997,6 +2034,9 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
 
         waiting = submit(task_path, supplier)
         assert waiting.status_code == 202, waiting.text
+        closed = client.get("/audit-tasks/" + left.json()["id"], headers=supplier).json()
+        assert (closed["state"], closed["completion_reason"], closed["round_id"]) == ("completed", "replaced", None), closed
+        assert client.get(item + "/summary", headers=supplier).json()["active"]["id"] == created.json()["id"]
         replaced = waiting.json()["submission"]
         assert (replaced["state"], replaced["target_count"], replaced["points"]) == ("waiting", 1, 500)
         # Submitting again replaces what waits; repeating a request changes nothing.
@@ -2054,7 +2094,39 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
         # A repeated request is the same acceptance.
         assert submit_again(client, task_path, supplier, request_id, task) == round_one
         assert counts() == (1, {first.user_id: 500})
+        # While the round is audited nothing takes its place: a second submission of the work item is not accepted.
+        early = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "predecessor_id": round_one, "customer_preference": "UAES", "files": [file]}, headers=supplier)
+        assert early.status_code == 409 and early.json()["error"] == "reaudit_source_not_finished", early.text
         finish(round_one)
+
+        # The round goes back to the work item with nobody there, in the approver's name; the comment says whose
+        # submission and whose approval it was, so the approver is not taken for its author.
+        assert host.comments == [] and write_back()[round_one][0] == "succeeded"
+        (comment,) = host.comments
+        assert marker(round_one) in comment and "由 PPAP 写回。提交人：飞书项目用户；批准人：" + first.display_name in comment
+        assert wrote_as == [first_key] and host.conclusion == "opt_unknown"
+        assert write_back()[round_one][1]["written_as"] == first.user_id
+        # The result is the enterprise's to review and the server's to write: the supplier who submitted does neither.
+        acting(supplier_key)
+        for method, path, body in (
+            ("PUT", f"/rounds/{round_one}/reviews", {"item_key": "x", "judgment": "confirm", "rationale": "", "next_step": "", "version": 0}),
+            ("PUT", f"/rounds/{round_one}/review-hints", {"item_key": "x", "action": "dismiss"}),
+            (
+                "POST",
+                f"/audit-rounds/{round_one}/fact-answers",
+                {"operation_id": str(uuid.uuid4()), "expected_revision": 0, "file_version_id": version["id"], "field": "x", "expected_question_fingerprint": "a" * 64, "value": True},
+            ),
+            ("POST", f"/integrations/meego/rounds/{round_one}/writeback", None),
+            ("POST", f"/integrations/meego/rounds/{round_one}/release", {"reason": "客户已接受"}),
+        ):
+            assert client.request(method, path, json=body, headers=supplier).status_code == 403, path
+        assert client.get(item + "/tasks/" + created.json()["id"], headers=supplier).json()["task"]["can_review"] is False
+        acting(first_key)
+        assert client.get(task_path, headers=approver).json()["can_review"] is True
+        # A person of the enterprise who did not start the round may review it (the synthetic round has no item to review).
+        assert object_denied(api, first, round_one, review=True) is None and object_denied(api, first, round_one, modify=True) is not None
+        again = client.post(f"/integrations/meego/rounds/{round_one}/writeback", headers=approver)
+        assert again.status_code == 200 and again.json()["state"] == "already_written" and len(host.comments) == 1, again.text
 
         def resubmit(previous):
             acting(supplier_key)
@@ -2098,6 +2170,16 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
         acting(supplier_key)
         round_two = client.get(second_path, headers=supplier).json()["round_id"]
         finish(round_two)
+        # The approver can no longer write on the work item, and nobody else of the enterprise is connected: the
+        # result stays in PPAP, where the supplier reads it, until someone who can write opens the work item.
+        cannot_write.add(first_key)
+        assert write_back()[round_two][1]["state"] == "waiting_writer" and len(host.comments) == 1
+        with seed._conn() as conn, conn.transaction():
+            conn.execute("UPDATE engine.jobs SET attempt = %s, lease_until = NULL WHERE kind='meego_writeback' AND status='queued'", (meego_writebacks.RETRIES + 1,))
+        status, result = write_back()[round_two]
+        assert (status, result["state"]) == ("queued", "waiting_writer") and not dispatch_meego_writeback(api, client.app.state.write_meego_round, "writer")
+        assert client.get(item + "/summary", headers=supplier).json()["last"]["round_id"] == round_two
+        assert write_back()[round_two][1]["state"] == "waiting_writer", "a member opening the work item is nobody to write as"
         third_path, outcome = resubmit(round_two)
         assert outcome.status_code == 202 and outcome.json()["submission"]["state"] == "waiting", outcome.text
         acting(first_key)
@@ -2117,6 +2199,23 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
         assert whole.status_code == 201 and whole.json()["waiting"] == [], whole.text
         assert whole.json()["approval"]["approved_by"] == second.display_name
         assert counts() == (3, {first.user_id: 1000, second.user_id: 500})
+        # The other person of the enterprise opens the work item: the round that waited is written in their name, once.
+        assert client.get(item + "/summary", headers=other).status_code == 200
+        status, result = write_back()[round_two]
+        assert (status, result["state"], result["written_as"]) == ("succeeded", "written", second.user_id), result
+        assert wrote_as == [first_key, second_key] and marker(round_two) in host.comments[1]
+        assert "批准人：" + first.display_name in host.comments[1]
+        # The round now being audited holds the work item: nothing else is accepted for it until it ends.
+        acting(supplier_key)
+        with seed._conn() as conn, conn.transaction():
+            # Keep the Worker off the running audit while the next submission is prepared.
+            conn.execute("UPDATE engine.jobs SET lease_until = now() + interval '1 hour' WHERE kind='audit' AND status='queued'")
+        _, outcome = resubmit(round_two)
+        assert outcome.status_code == 409 and outcome.json()["error"] == "work_item_audit_in_progress", outcome.text
+        with seed._conn() as conn, conn.transaction():
+            conn.execute("UPDATE engine.jobs SET lease_until = NULL WHERE kind='audit' AND status='queued'")
+        assert counts() == (3, {first.user_id: 1000, second.user_id: 500})
+        acting(second_key)
 
         # Under the space's approval a submission is accepted at once, though the approver's PPAP connection has ended.
         assert client.delete("/integrations/meego/connection", headers=other).json() == {"disconnected": True}

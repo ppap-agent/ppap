@@ -118,6 +118,8 @@ class WorkItem:
         self.office_ready = False
         self.active_details = None
         self.live_files = None
+        # What a read of the work item finds of the last round's writeback.
+        self.receipt = {"round_id": "round-old", "comment": "unknown", "field": "not_configured", "reports": {"state": "not_configured", "found": None, "total": 0}}
         self.summary = {
             "active": self.active,
             "last": self.last,
@@ -216,7 +218,7 @@ class WorkItem:
                 if path == "/audit-rounds/round-old/fact-answers":
                     return answer({"round_id": "round-old", "revision": 1, "questions": []})
                 if path == "/integrations/meego/rounds/round-old/writeback":
-                    return answer({"round_id": "round-old", "comment": "unknown", "field": "not_configured", "reports": {"state": "not_configured", "found": None, "total": 0}})
+                    return answer(self.receipt)
                 if path == "/rounds/round-old/files/ref/versions/ref-v1/download" and self.pdf:
                     return route.fulfill(body=self.pdf, content_type="application/pdf", headers=cors)
                 if re.fullmatch(r"/files/(plan|ref)/versions/[^/]+/office", path):
@@ -258,7 +260,8 @@ def test_mobile_first_start_continues_the_task_already_prepared_on_web(browser, 
                 return route.fulfill(json={"id": "validated", "status": "succeeded", "result": {"state": "valid"}}, headers=headers)
             if request.method == "POST" and path == ITEM + "/tasks":
                 commands.append(request.post_data_json)
-                task = {**synthetic_round("task-new", None, active=True), "state": "pending_confirm", "creator": {"name": "网页同事", "mine": False}}
+                # The person had already prepared this work item's audit on the web.
+                task = {**synthetic_round("task-new", None, active=True), "state": "pending_confirm", "creator": {"name": "我", "mine": True}}
                 self.summary["active"] = task
                 self.active_details = {"task": {**task, "files": [], "customer_preference": "UAES"}, "sources": {}, "release": None}
                 return route.fulfill(status=409, json={"error": "meego_task_exists", "task_id": "task-new"}, headers=headers)
@@ -272,11 +275,102 @@ def test_mobile_first_start_continues_the_task_already_prepared_on_web(browser, 
         page.get_by_role("button", name="查看资料", exact=True).click()
         page.get_by_role("button", name="准备审核 1 份资料", exact=True).click()
         expect(page.get_by_text("这个工作项已有审核，请继续现有任务。")).to_be_visible()
-        expect(page.get_by_text("网页同事 已准备一次审核，等待其确认。")).to_be_visible()
         expect(page.get_by_role("button", name="准备审核 1 份资料", exact=True)).to_have_count(0)
         handoff = urlsplit(page.get_by_role("link", name="在 PPAP 网页打开本次审核").get_attribute("href"))
         assert urlsplit(parse_qs(handoff.query)["return_to"][0]).path == "/tasks/task-new"
         assert len(commands) == 1 and commands[0]["files"][0]["file_version_id"] == "test-version"
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_what_another_person_prepared_but_nobody_accepted_does_not_hold_the_work_item(browser, dist):
+    """#388: until a submission is accepted, whoever has the work item may prepare their own; it takes the other's place."""
+    page = host_page(browser, 375)
+    commands = []
+
+    class Replacing(WorkItem):
+        def response(self, route):
+            request = route.request
+            url = urlsplit(request.url)
+            path = url.path.removeprefix("/ppap")
+            if url.hostname != "ppap.icoastline.com" or request.method == "OPTIONS":
+                return super().response(route)
+            headers = {"Access-Control-Allow-Origin": HOST}
+            if path == "/audit-customers/default":
+                return route.fulfill(json={"customer_preference": "UAES"}, headers=headers)
+            if path == "/integrations/meego/files/import":
+                return route.fulfill(json={"id": "test-version", "file_id": "test-file"}, headers=headers)
+            if path == "/file-validations":
+                return route.fulfill(json={"id": "validated"}, headers=headers)
+            if path == "/file-validations/validated":
+                return route.fulfill(json={"id": "validated", "status": "succeeded", "result": {"state": "valid"}}, headers=headers)
+            if request.method == "POST" and path == ITEM + "/tasks":
+                commands.append(request.post_data_json)
+                task = {**synthetic_round("task-new", None, active=True), "state": "pending_confirm", "creator": {"name": "我", "mine": True}}
+                self.summary["active"] = task
+                self.active_details = {"task": {**task, "files": [], "customer_preference": "UAES"}, "sources": {}, "release": None}
+                return route.fulfill(status=202, json=task, headers=headers)
+            return super().response(route)
+
+    try:
+        case = Replacing(page, dist, active=False)
+        case.identity = "meego"
+        theirs = {**synthetic_round("task-new", None, active=True), "state": "pending_confirm", "creator": {"name": "供应商同事", "mine": False}}
+        case.summary.update(last=None, materials_changed=None, active=theirs)
+        case.active_details = {"task": {**theirs, "files": [], "customer_preference": "UAES"}, "sources": {}, "release": None}
+        case.live_files = [{"uid": "origin-v1", "name": "控制计划.xlsx", "field_key": "material", "size": 3}]
+        case.open()
+        page.get_by_role("button", name="查看资料", exact=True).click()
+        expect(page.get_by_text("供应商同事 已准备一次审核，尚未受理。你也可以自己准备并提交，新的提交会替换它。")).to_be_visible()
+        page.get_by_role("button", name="准备审核 1 份资料", exact=True).click()
+        expect(page.get_by_role("button", name="核对送审范围", exact=True)).to_be_visible()
+        expect(page.get_by_text("供应商同事 已准备一次审核")).to_have_count(0)
+        assert len(commands) == 1 and commands[0]["files"][0]["file_version_id"] == "test-version"
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_a_finished_round_is_reviewed_and_written_back_by_the_enterprise_not_by_the_member_who_submitted(browser, dist):
+    """#388: the result is the enterprise's to review; PPAP writes it back by itself, and the member is told so."""
+    page = host_page(browser, 375)
+    try:
+        case = WorkItem(page, dist, active=False)
+        case.identity = "meego"
+        case.last["creator"]["mine"] = True
+        case.details["task"]["can_review"] = False
+        case.receipt["comment"] = "not_observed"
+        case.details["task"]["files"][0]["audit"]["checks"][-1]["review_item_key"] = "clause-14"
+        case.summary["comment_written"] = False
+        case.open()
+        page.get_by_role("button", name="查看待处理").click()
+        expect(page.get_by_text("结论还没写回工作项，PPAP 会自动写回，无需你操作。", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="写回工作项", exact=True)).to_have_count(0)
+        expect(page.get_by_role("button", name="人工放行", exact=True)).to_have_count(0)
+        page.get_by_role("textbox", name="搜索本轮检查项").fill("CP:14")
+        page.locator('[data-clause="CP:14"]').click()
+        expect(page.get_by_role("region", name="人工复核", exact=True)).to_have_count(0)
+        case.checked()
+    finally:
+        page.close()
+
+    page = host_page(browser, 375)
+    try:
+        # A person of the enterprise who did not start the round reviews it and may write it back by hand.
+        case = WorkItem(page, dist, active=False)
+        case.details["task"]["can_review"] = True
+        case.receipt["comment"] = "not_observed"
+        case.details["task"]["files"][0]["audit"]["checks"][-1]["review_item_key"] = "clause-14"
+        case.summary["comment_written"] = False
+        case.open()
+        page.get_by_role("button", name="查看待处理").click()
+        expect(page.get_by_role("button", name="写回工作项", exact=True)).to_be_visible()
+        expect(page.get_by_text("结论还没写回工作项。", exact=True)).to_be_visible()
+        page.get_by_role("textbox", name="搜索本轮检查项").fill("CP:14")
+        page.locator('[data-clause="CP:14"]').click()
+        page.get_by_role("navigation", name="检查项详情视图").get_by_role("button", name="复核", exact=True).click()
+        expect(page.get_by_role("region", name="人工复核", exact=True).get_by_role("button", name="保存复核")).to_be_visible()
         case.checked()
     finally:
         page.close()

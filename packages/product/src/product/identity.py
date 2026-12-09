@@ -146,5 +146,18 @@ def can_modify(principal: Principal, resource: Resource) -> bool:
     return can_read(principal, resource) and resource.created_by == principal.user_id
 
 
+def can_review(principal: Principal, resource: Resource, *, from_work_item: bool) -> bool:
+    """Who may review a round: record reviews, answer review hints and confirm original facts.
+
+    A round started from a Feishu Project work item follows the work item and the enterprise, not its creator (#388):
+    its files are the supplier's, its review is the enterprise's. Anyone who enters PPAP as a person of the enterprise
+    reviews it; a member acting with the Feishu Project identity alone does not, even on a round they submitted.
+    Every other round is reviewed by its creator.
+    """
+    if from_work_item:
+        return can_read(principal, resource) and principal.provider != PROVIDER_MEEGO
+    return can_modify(principal, resource)
+
+
 def constant_time_equal(left: str, right: str) -> bool:
     return hmac.compare_digest(left, right)

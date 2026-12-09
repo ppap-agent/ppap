@@ -55,6 +55,39 @@ def _lock(conn, space: Space) -> None:
     conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("meego-approval:" + ":".join(space.key),))
 
 
+def supersede(conn, tenant_id: str, object_ref: str, task_id: str) -> None:
+    """A work item has one submission at a time: this task's takes the place of whatever was prepared or waited there.
+
+    Whoever has the work item may replace what was not accepted yet, whoever prepared it. What is replaced is void:
+    never accepted, never charged. Its records stay, closed. A round already accepted is not touched.
+    """
+    conn.execute(
+        "UPDATE product.meego_submissions SET state = 'replaced', closed_at = now() WHERE tenant_id = %s AND object_ref = %s AND state = 'waiting' AND draft_id <> %s",
+        (tenant_id, object_ref, task_id),
+    )
+    conn.execute(
+        """UPDATE product.audit_drafts d SET task_completion_reason = 'replaced', updated_at = now()
+           WHERE d.tenant_id = %s AND d.id <> %s AND d.task_fingerprint IS NOT NULL AND d.task_completion_reason IS NULL AND d.status = 'open'
+             AND NOT EXISTS (SELECT 1 FROM product.audit_rounds r WHERE r.source_draft_id = d.id)
+             AND %s = COALESCE(
+                 (SELECT w.object_ref FROM product.draft_writeback_targets w WHERE w.draft_id = d.id AND w.provider = 'meego' AND w.object_kind = 'work_item'),
+                 (SELECT w.object_ref FROM product.round_writeback_targets w WHERE w.round_id = d.predecessor_id AND w.provider = 'meego' AND w.object_kind = 'work_item'))""",
+        (tenant_id, task_id, object_ref),
+    )
+
+
+def in_flight(conn, tenant_id: str, object_ref: str) -> bool:
+    """A round of this work item is still being audited: nothing takes its place until it ends."""
+    return bool(
+        conn.execute(
+            """SELECT 1 FROM product.audit_rounds r JOIN product.round_writeback_targets w ON w.round_id = r.id
+               WHERE r.tenant_id = %s AND w.provider = 'meego' AND w.object_kind = 'work_item' AND w.object_ref = %s
+                 AND r.execution NOT IN ('completed', 'failed') LIMIT 1""",
+            (tenant_id, object_ref),
+        ).fetchone()
+    )
+
+
 class SubmissionGate:
     """What accepting one member's submission asks of the enterprise's approvals."""
 
@@ -99,6 +132,7 @@ class SubmissionGate:
                 "UPDATE product.meego_submissions SET state = 'replaced', closed_at = now() WHERE tenant_id = %s AND object_ref = %s AND state = 'waiting'",
                 (principal.tenant_id, object_ref),
             )
+            supersede(conn, principal.tenant_id, object_ref, task_id)
         if known and known[4] in {"replaced", "rejected"}:
             # The same task, unchanged, submitted again after it was set aside.
             conn.execute("UPDATE product.meego_submissions SET state = 'waiting', reason = NULL, closed_at = NULL, created_at = now() WHERE id = %s", (key,))

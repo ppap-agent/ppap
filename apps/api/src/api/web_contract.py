@@ -1236,7 +1236,7 @@ class AuditTaskIdentity(TypedDict):
     round_id: str | None
     # The chosen rule set's key; None only on tasks from before every task named one (they are re-recognized under a chosen one).
     customer_preference: str | None
-    completion_reason: Literal["no_matching_rules", "processed"] | None
+    completion_reason: Literal["no_matching_rules", "processed", "replaced"] | None
     estimated_points: int | None
     input_revision: NotRequired[int]
     recognition_request_id: NotRequired[str]
@@ -1335,7 +1335,7 @@ class AuditTaskSummary(TypedDict):
     updated_at: str
     creator: AuditTaskCreator
     round_id: str | None
-    completion_reason: Literal["no_matching_rules", "processed"] | None
+    completion_reason: Literal["no_matching_rules", "processed", "replaced"] | None
     deep_mode: bool
     files: list[AuditTaskSummaryFile]
     subject: NotRequired[AuditTaskSubject]
@@ -1406,6 +1406,9 @@ class AuditTask(AuditTaskIdentity):
     conclusion: NotRequired[Literal["PASS", "NG", "UNKNOWN", "ERROR"] | None]
     machine_conclusion: NotRequired[Literal["PASS", "NG", "UNKNOWN", "ERROR"] | None]
     objection: NotRequired[bool]
+    # Present once the task has a round: whether this person reviews it and confirms its original facts. The round's
+    # creator does; a round started from a Feishu Project work item is reviewed by the enterprise's own people instead.
+    can_review: NotRequired[bool]
     acceptance: NotRequired[AuditAcceptance]
     submission: NotRequired[AuditSubmission]
     progress: NotRequired[AuditProgress]
@@ -1512,7 +1515,7 @@ class AuditArchiveOriginal(TypedDict):
 
 
 class AuditHistoryDetail(TypedDict):
-    """One frozen result of a task, readable by the whole enterprise; creator.mine says who may change it.
+    """One frozen result of a task, readable by the whole enterprise; creator.mine says who may change it, can_review who reviews it.
 
     report_share, when present, belongs to this single full report reference.
     Do not inherit the source task's latest, unrelated share operation.
@@ -1520,6 +1523,7 @@ class AuditHistoryDetail(TypedDict):
 
     entry: AuditHistoryEntry
     creator: AuditTaskCreator
+    can_review: bool
     file: AuditTaskFile
     frozen_file_version_ids: list[str]
     originals: list[AuditArchiveOriginal]
