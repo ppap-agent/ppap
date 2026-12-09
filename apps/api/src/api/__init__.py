@@ -251,9 +251,11 @@ def create_app(
             if not session:
                 return None
         refresh_possible = session.needs_refresh(datetime.now(timezone.utc))
+        # A card click carries no Feishu user token of its own, and a member acting with the Feishu Project
+        # identity alone has no Feishu authorization (#388): for both there is nothing to renew.
+        tokenless = isinstance(carded, Session) or bool(host_token and (request.state.meego_binding or {}).get("member"))
         try:
-            # A card click carries no Feishu user token of its own; there is nothing to renew.
-            session = session if isinstance(carded, Session) else store.fresh_provider_session(session, lambda token: refresh_user_token(http, settings, token))
+            session = session if tokenless else store.fresh_provider_session(session, lambda token: refresh_user_token(http, settings, token))
         except ProviderAuthError as exc:
             if exc.status == 503:
                 raise HTTPException(503, exc.code, headers={"Retry-After": "5"}) from None

@@ -195,7 +195,13 @@ def connect(client: TestClient, browser: str, plugin_id: str | None = None) -> s
     plugin = {"plugin_id": plugin_id} if plugin_id else {}
     started = client.post("/integrations/meego/session", json={"code": "good-code", **plugin})
     assert started.status_code == 200
-    assert started.json()["state"] == "connect_required"
+    if started.json()["state"] == "connected":
+        # A registered installation admits the member at once; connecting a PPAP account is their own later step.
+        assert started.json()["identity"] == "meego"
+        started = client.post("/integrations/meego/connect-link", headers={"Authorization": "Bearer " + started.json()["token"]})
+        assert started.status_code == 200, started.text
+    else:
+        assert started.json()["state"] == "connect_required"
     path = started.json()["connect_url"].split("://", 1)[1].split("/", 1)[1]
     client.cookies.set(SESSION_COOKIE, browser)
     page = client.get("/" + path)
@@ -206,7 +212,7 @@ def connect(client: TestClient, browser: str, plugin_id: str | None = None) -> s
     assert done.status_code == 200 and "连接成功" in done.text
     client.cookies.clear()
     session = client.post("/integrations/meego/session", json={"code": "good-code", **plugin})
-    assert session.json()["state"] == "connected"
+    assert session.json()["state"] == "connected" and session.json().get("identity") == "ppap"
     return session.json()["token"]
 
 
@@ -1743,6 +1749,140 @@ def test_registered_tab_admits_non_admins_under_their_own_work_item_rights(auth_
         settings.meego_configuration_installations[CUSTOMER_PLUGIN].allow_initialized_tab = False
         assert client.get(prefix + "/summary", headers=headers).status_code == 401
         assert host.downloads == host.uploads == 0
+
+
+def test_a_registered_member_needs_no_ppap_account_to_see_and_prepare_but_cannot_spend(auth_store_factory):
+    """#388: the Feishu Project identity alone opens the tab; accepting an audit waits for the enterprise's approval."""
+    from io import BytesIO
+
+    from documents.ai import AIResult
+    from openpyxl import Workbook
+    from product import build_product_store
+    from product.rules import install_customer_presets
+    from product.seed_standard_suites import install_official_sources
+    from product.store.suites import SuiteStore, repository_leaves
+    from worker import process_claimed
+
+    host = FieldDefinitionHost()
+    host.plugin_token = "c-token"
+    host.space_admin = False
+    host.files[0]["name"] = "控制计划.xlsx"
+    host.definitions = [{"field_key": "field_files", "field_alias": "ppap_files", "field_type_key": "multi_file", "field_name": "PPAP 资料"}]
+    feishu_calls = []
+
+    def route(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        assert path not in {"/open_api/commercial/tenant", "/open_api/projects/detail"}
+        if "/open-apis/" in path:
+            feishu_calls.append(path)
+        if path.endswith("/file/download"):
+            workbook = Workbook()
+            workbook.active.append(["控制计划", "零件号", "P-1"])
+            stream = BytesIO()
+            workbook.save(stream)
+            workbook.close()
+            return httpx.Response(200, content=stream.getvalue(), headers={"Content-Type": "application/octet-stream"})
+        return host(request)
+
+    def recognize(operation, **_):
+        return AIResult({"document_type": "控制计划"} if operation == "document_classification" else {"part_number": "P-1", "customer": "UAES"})
+
+    seed = auth_store_factory(
+        settings_for(
+            usage_charge_enabled=True,
+            feishu_ai_item_id="test-item",
+            git_sha="a" * 40,
+            meego_plugins={CUSTOMER_PLUGIN: "customer-secret"},
+            meego_configuration_installations={CUSTOMER_PLUGIN: {"meego_tenant_key": host.tenant, "project_key": "A", "ppap_tenant_key": host.enterprise, "allow_initialized_tab": True}},
+            current_tenant_allowlist=host.enterprise,
+        )
+    )
+    api = build_product_store(seed.settings, objects=seed.objects, role="api")
+    worker = build_product_store(seed.settings, objects=seed.objects, role="worker")
+    # Somebody of the enterprise has signed in before, so its rules are installed; the member never does.
+    owner, owner_browser = feishu_login(api, host.enterprise)
+    _, stranger_browser = feishu_login(api, "another-enterprise-" + uuid.uuid4().hex, "stranger")
+    suites = SuiteStore(seed.settings, seed.objects, role="migrator")
+    leaves = repository_leaves()
+    plan = leaves["UAES:U08"]
+    install_official_sources(suites, [plan, *(leaves[key] for key in plan.related_suite_keys)])
+    with seed._conn() as conn:
+        install_customer_presets(conn, owner.tenant_id)
+
+    auth = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN}
+    item = "/integrations/meego/work-items/A/story/42"
+    with httpx.Client(transport=httpx.MockTransport(route)) as http, TestClient(create_app(api.settings, auth_store=api, http=http)) as client:
+        entered = client.post("/integrations/meego/session", json=auth)
+        assert entered.status_code == 200, entered.text
+        assert (entered.json()["state"], entered.json()["identity"], entered.json()["display_name"]) == ("connected", "meego", "飞书项目用户")
+        member = {"Authorization": "Bearer " + entered.json()["token"]}
+        assert client.get("/integrations/meego/me", headers=member).json()["identity"] == "meego"
+        # Entering again is the same member, not a second one.
+        assert client.post("/integrations/meego/session", json=auth).json()["identity"] == "meego"
+        with seed._conn() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM product.identities WHERE provider='meego' AND app_id=%s", (CUSTOMER_PLUGIN,)).fetchone() == (1,)
+            assert conn.execute("SELECT COUNT(*) FROM product.meego_bindings WHERE plugin_id=%s AND revoked_at IS NULL", (CUSTOMER_PLUGIN,)).fetchone() == (1,)
+
+        # What the member may read is what Feishu Project lets this person read.
+        assert client.get(item + "/summary", headers=member).json()["attachment_count"] == 1
+        assert client.get(item + "/history", headers=member).json()["audits"] == []
+        assert client.get(item.replace("/A/", "/B/") + "/summary", headers=member).status_code == 403
+        host.deny_work_item = True
+        assert client.get(item + "/summary", headers=member).status_code == 403
+        host.deny_work_item = False
+        assert client.delete("/integrations/meego/connection", headers=member).status_code == 409
+
+        # Preparing is free and needs no Feishu eligibility.
+        imported = client.post(
+            "/integrations/meego/files/import", json={"request_id": str(uuid.uuid4()), "project_key": "A", "work_item_type_key": "story", "work_item_id": "42", "uid": FILE_UID}, headers=member
+        )
+        assert imported.status_code == 201, imported.text
+        version = imported.json()
+        validation_id = str(uuid.uuid4())
+        assert client.post("/file-validations", json={"request_id": validation_id, "source_file_id": version["file_id"], "source_file_version_id": version["id"]}, headers=member).status_code == 202
+        process_claimed(worker, worker.claim_job("validate"), "validate")
+        files = [{"file_version_id": version["id"], "validation_id": validation_id, "selection": "selected", "removal_reason": None}]
+        created = client.post(item + "/tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "UAES", "files": files}, headers=member)
+        assert created.status_code == 202, created.text
+        task_path = "/audit-tasks/" + created.json()["id"]
+        process_claimed(worker, worker.claim_job("match-original"), "match-original", rule_ai=recognize)
+        task = client.get(task_path, headers=member).json()
+        assert task["state"] == "pending_confirm" and task["confirmation_basis_digest"], task
+
+        # Submitting is not spending: nothing is accepted or charged until the enterprise approves.
+        command = {"expected_revision": task["input_revision"], "expected_confirmation_basis_digest": task["confirmation_basis_digest"], "request_id": str(uuid.uuid4())}
+        refused = client.post(task_path + "/confirm", json=command, headers=member)
+        assert refused.status_code == 409 and refused.json() == {"error": "approval_required"}, refused.text
+        with seed._conn() as conn:
+            for table in ("audit_rounds", "usage_events"):
+                assert conn.execute(f"SELECT COUNT(*) FROM product.{table} WHERE tenant_id=%s", (owner.tenant_id,)).fetchone() == (0,)
+        assert feishu_calls == []
+
+        # Connecting a PPAP account is for people of that enterprise only.
+        link = client.post("/integrations/meego/connect-link", headers=member).json()["connect_url"]
+        path = "/" + link.split("://", 1)[1].split("/", 1)[1]
+        client.cookies.set(SESSION_COOKIE, stranger_browser)
+        assert client.get(path).status_code == 400
+        client.cookies.clear()
+        connected = {"Authorization": "Bearer " + connect(client, owner_browser, CUSTOMER_PLUGIN)}
+        assert client.get("/integrations/meego/me", headers=connected).json() == {
+            "display_name": owner.display_name,
+            "meego_name": "飞书项目用户",
+            "web_url": seed.settings.canonical_web_url(),
+            "identity": "ppap",
+        }
+        assert client.post("/integrations/meego/connect-link", headers=connected).status_code == 409
+        # The member's own session ended with the connection; what they prepared stays in the enterprise.
+        assert client.get(item + "/summary", headers=member).status_code == 401
+        seen = client.get(task_path, headers=connected)
+        assert seen.status_code == 200 and seen.json()["state"] == "pending_confirm"
+
+        # Withdrawing the registration ends a session that only the registration admits.
+        assert client.delete("/integrations/meego/connection", headers=connected).json() == {"disconnected": True}
+        again = client.post("/integrations/meego/session", json=auth).json()
+        assert again["identity"] == "meego"
+        api.settings.meego_configuration_installations[CUSTOMER_PLUGIN].allow_initialized_tab = False
+        assert client.get(item + "/summary", headers={"Authorization": "Bearer " + again["token"]}).status_code == 401
 
 
 def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type_without_ppap_binding(auth_store_factory):

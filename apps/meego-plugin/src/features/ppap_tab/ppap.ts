@@ -4,7 +4,8 @@ import { pluginId, PPAP_API_URL } from './config';
 import { webTaskLink, type TaskLinkTarget } from './handoff-link';
 
 export type SessionReply =
-  | { state: 'connected'; token: string; expires_at: string; display_name: string; meego_name: string; web_url: string }
+  // identity 'meego': a member of a registered installation acting with the Feishu Project identity alone, without a PPAP account.
+  | { state: 'connected'; token: string; expires_at: string; display_name: string; meego_name: string; web_url: string; identity?: 'meego' | 'ppap' }
   | { state: 'connect_required'; connect_url: string; expires_at: string; meego_name: string };
 
 export class PpapError extends Error {
@@ -15,6 +16,7 @@ export class PpapError extends Error {
 
 let token = '';
 let webUrl = '';
+let member = false;
 // Which Feishu Project app this page belongs to: the plugin, or the AI node app whose card reuses the plugin's.
 // Auth codes are issued per app; the person's PPAP connection is the same for both.
 let hostApp: 'plugin' | 'ai_node' = 'plugin';
@@ -26,6 +28,14 @@ export function setHostApp(app: 'plugin' | 'ai_node'): void {
 export function webBase(): string {
   return webUrl;
 }
+
+/** Acting with the Feishu Project identity alone: may see and prepare, but an audit starts only once the enterprise approves it. */
+export function actingAsMember(): boolean {
+  return member;
+}
+
+/** A link for a person of the space's enterprise to connect their own PPAP account. */
+export const connectLink = () => call<{ connect_url: string }>('/integrations/meego/connect-link', { method: 'POST' });
 
 export async function startSession(): Promise<SessionReply> {
   const { code } = await window.JSSDK.utils.getAuthCode();
@@ -40,6 +50,7 @@ export async function startSession(): Promise<SessionReply> {
   if (body.state === 'connected') {
     token = body.token;
     webUrl = body.web_url;
+    member = body.identity === 'meego';
   }
   return body as SessionReply;
 }
@@ -123,6 +134,9 @@ const errorText: Record<string, string> = {
   meego_access_denied: '你没有这个工作项的访问权限。',
   file_too_large: '附件超过 200 MB，无法导入。',
   connect_required: '连接已失效，请重新连接 PPAP。',
+  approval_required: '开始审核需要空间所属企业批准，批准功能即将开放。该企业的成员可以先连接自己的 PPAP 账号，再开始审核。',
+  already_connected: '你已经连接了 PPAP 账号，请刷新页面。',
+  not_connected: '你还没有连接 PPAP 账号。',
   writeback_in_progress: '正在写回，请稍后刷新查看。',
   meego_task_exists: '这个工作项已有审核，请继续现有任务。',
   meego_material_changed: '工作项附件已变更，请核对资料后再试。',

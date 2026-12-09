@@ -98,7 +98,7 @@
 | 网页 `/tasks/new`（经 `/enter-current`） | 质量工程师 | 本地上传或飞书云文档选择 | 主入口；`/files`、`/requirements`、`/usage` 分别是文件、规则、用量 |
 | MCP | 用户的 AI 客户端（Claude、Codex、豆包等） | 只收飞书文件夹或文件链接 | 合同见 [apps/api/README.md](../apps/api/README.md#mcp) |
 | 云文档插件 `/addon` | 在飞书文档里 | 当前文档关联的文件 | 用 `POST /login/feishu/addon` 换 2 小时 Bearer 会话，不用 Cookie |
-| 飞书项目插件与 AI 节点 | 在飞书项目工作项里 | 工作项附件（整包） | 见 [apps/meego-plugin](../apps/meego-plugin/README.md)、[apps/meego-ai-node](../apps/meego-ai-node/README.md)；身份须在 PPAP 确认页绑定，结论以带轮次标记的评论写回 |
+| 飞书项目插件与 AI 节点 | 在飞书项目工作项里 | 工作项附件（整包） | 见 [apps/meego-plugin](../apps/meego-plugin/README.md)、[apps/meego-ai-node](../apps/meego-ai-node/README.md)；身份须在 PPAP 确认页绑定（登记安装的空间成员不必绑定即可查看和准备，开始审核须经企业批准），结论以带轮次标记的评论写回 |
 
 **一次审核怎么走**
 1. **选客户并导入资料**：文件逐份冻结为文件版本；飞书导入用用户自己的授权，按来源推导请求 ID，重做读回同一次导入。

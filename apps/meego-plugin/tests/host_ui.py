@@ -108,6 +108,8 @@ class WorkItem:
         self.calls = []
         self.sessions = []
         self.connected = True
+        # "meego": a member of a registered installation without a PPAP account; None: a server that does not say.
+        self.identity = None
         self.unexpected = []
         self.active = synthetic_round("task-new", "round-new", active=True) if active else None
         self.last = synthetic_round("task-old", "round-old")
@@ -185,7 +187,9 @@ class WorkItem:
                 self.sessions.append(req.post_data_json)
                 if not self.connected:
                     return answer({"state": "connect_required", "connect_url": "https://ppap.example/connect"})
-                return answer({"state": "connected", "token": "fixture", "web_url": "https://ppap.example", "display_name": "只读同事"})
+                return answer({"state": "connected", "token": "fixture", "web_url": "https://ppap.example", "display_name": "只读同事", **({"identity": self.identity} if self.identity else {})})
+            if req.method == "POST" and path == "/integrations/meego/connect-link" and req.headers.get("authorization") == "Bearer fixture":
+                return answer({"connect_url": "https://ppap.example/connect"})
             if req.method == "PUT" and path == "/rounds/round-old/reviews" and req.headers.get("authorization") == "Bearer fixture" and self.details["task"]["creator"]["mine"]:
                 data = req.post_data_json
                 self.review_requests.append(data)
@@ -508,6 +512,31 @@ def test_button_cold_session_does_not_read_audit_before_connection(browser, dist
         page.get_by_role("button", name="我已完成连接").click()
         expect(page.get_by_role("button", name="查看本轮进度")).to_be_visible()
         assert ("GET", ITEM + "/summary") in case.calls
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_a_member_without_a_ppap_account_sees_the_work_item_and_may_connect_one(browser, dist):
+    page = host_page(browser, 1280)
+    try:
+        case = WorkItem(page, dist)
+        case.identity = "meego"
+        case.open("tab")
+        # No connection step stands between the member and the work item's audits (#388).
+        expect(page.get_by_role("button", name="查看本轮进度")).to_be_visible()
+        note = page.get_by_label("当前身份")
+        expect(note).to_contain_text("飞书项目身份")
+        expect(note).to_contain_text("需要空间所属企业批准")
+        assert ("POST", "/integrations/meego/connect-link") not in case.calls
+        # Connecting a PPAP account is the person's own later step; the link is asked for only then.
+        note.get_by_role("button", name="连接 PPAP 账号").click()
+        note.get_by_role("link", name="连接 PPAP", exact=True).click()
+        assert page.evaluate("window.lastNavigation") == "https://ppap.example/connect"
+        case.identity = "ppap"
+        note.get_by_role("button", name="我已完成连接").click()
+        expect(page.get_by_label("当前身份")).to_have_count(0)
+        expect(page.get_by_role("button", name="查看本轮进度")).to_be_visible()
         case.checked()
     finally:
         page.close()

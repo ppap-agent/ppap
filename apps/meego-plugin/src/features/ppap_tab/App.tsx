@@ -7,7 +7,7 @@ import { Guide } from './Guide';
 import { HostLink } from './HostLink';
 import { REVIEW_ENTRY } from './host';
 import type { EntryContext, Host } from './host';
-import { call, say, startSession, taskLink } from './ppap';
+import { call, connectLink, say, startSession, taskLink } from './ppap';
 import { summaryLines } from './summary';
 import type { ItemSummary } from './summary';
 import type { ReviewDraft } from './ReviewForm';
@@ -20,6 +20,8 @@ type Screen = { kind: 'loading' } | { kind: 'connect'; url: string } | { kind: '
 export default function App({ host }: { host: Host }) {
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
   const [user, setUser] = useState('');
+  const [member, setMember] = useState(false);
+  const [accountLink, setAccountLink] = useState('');
   const [guide, setGuide] = useState(false);
   const reviewDrafts = useRef(new Map<string, ReviewDraft>()).current;
   const [leaving, setLeaving] = useState(false);
@@ -47,6 +49,8 @@ export default function App({ host }: { host: Host }) {
       const reply = await startSession();
       if (reply.state === 'connect_required') return setScreen({ kind: 'connect', url: reply.connect_url });
       setUser(reply.display_name);
+      setMember(reply.identity === 'meego');
+      setAccountLink('');
       setTarget(entry.initial);
       setScreen({ kind: 'ready', context: entry });
     } catch (failure) {
@@ -249,6 +253,13 @@ export default function App({ host }: { host: Host }) {
           </nav>
         </>}
       </header>
+      {member && !target && <section className="work-item-note" aria-label="当前身份">
+        <p>你正以飞书项目身份查看。开始审核需要空间所属企业批准；该企业的成员可以连接自己的 PPAP 账号后直接开始。</p>
+        <div className="actions">
+          {accountLink ? <><HostLink href={accountLink}>连接 PPAP</HostLink><Button onClick={() => void connect()}>我已完成连接</Button></>
+            : <Button theme="borderless" onClick={() => void connectLink().then(reply => setAccountLink(reply.connect_url), failure => setSummaryError(say(failure)))}>连接 PPAP 账号</Button>}
+        </div>
+      </section>}
       {leaving && <section className="work-item-note" role="alert">
         <p>这次复核还有未保存的修改。返回工作项会放弃这些修改。</p>
         <div className="actions"><Button onClick={() => setLeaving(false)}>继续复核</Button>
@@ -275,7 +286,7 @@ export default function App({ host }: { host: Host }) {
             void readDetails(summary);
           }}
           onExpand={host.desktopTab ? next => void openWide(next) : undefined}
-          onDisconnect={() => void disconnect().catch(failure => setDetailError(say(failure)))}
+          onDisconnect={member ? undefined : () => void disconnect().catch(failure => setDetailError(say(failure)))}
         />
       </Suspense>}
     </main>

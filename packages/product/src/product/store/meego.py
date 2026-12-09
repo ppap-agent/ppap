@@ -3,6 +3,8 @@
 A binding ties one Meego identity (plugin, Meego tenant, user_key) to one
 existing Feishu provider authorization. It is created only after the person
 confirms it in a PPAP browser page that already carries their PPAP session.
+A member of a registered installation who has not connected a PPAP account has
+a binding without an authorization: the Feishu Project identity alone (#388).
 Host sessions are ordinary product.sessions rows with channel 'meego'; they are
 accepted only as Bearer tokens and stop working when the binding is revoked.
 """
@@ -16,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 
 from psycopg.rows import dict_row
 
-from product.identity import Principal, Session, new_token, token_hash
+from product.identity import PROVIDER_MEEGO, Principal, Session, new_token, token_hash
 from product.meego import WorkItemRef
 
 TICKET_TTL = timedelta(minutes=10)
@@ -123,11 +125,25 @@ class MeegoStore:
                 """SELECT b.*, a.refresh_expires_at, a.access_expires_at, COALESCE(a.refresh_token, '') <> '' AS refreshable,
                           t.external_key AS feishu_tenant_key
                    FROM product.meego_bindings b
-                   JOIN product.provider_authorizations a ON a.id=b.provider_authorization_id
+                   LEFT JOIN product.provider_authorizations a ON a.id=b.provider_authorization_id
                    JOIN product.tenants t ON t.id=b.tenant_id
                    WHERE b.plugin_id=%s AND b.meego_tenant_key=%s AND b.user_key=%s AND b.revoked_at IS NULL""",
                 (plugin_id, meego_tenant_key, user_key),
             ).fetchone()
+
+    def member_binding(self, principal: Principal, plugin_id: str, meego_tenant_key: str, user_key: str, meego_name: str) -> dict:
+        """The binding of a Feishu Project member who acts without a PPAP account; one already active is kept."""
+        with self.connection() as conn:
+            conn.execute(
+                """INSERT INTO product.meego_bindings (id, plugin_id, meego_tenant_key, user_key, meego_name, user_id, tenant_id)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (plugin_id, meego_tenant_key, user_key) WHERE revoked_at IS NULL DO NOTHING""",
+                (str(uuid.uuid4()), plugin_id, meego_tenant_key, user_key, meego_name[:200], principal.user_id, principal.tenant_id),
+            )
+        binding = self.active_binding(plugin_id, meego_tenant_key, user_key)
+        if binding is None:
+            raise MeegoConnectError("connect_login_required")
+        return binding
 
     def web_bindings(self, session: Session) -> list[dict]:
         """Re-use only Meego identities this exact Feishu browser account previously connected."""
@@ -186,14 +202,16 @@ class MeegoStore:
                    JOIN product.meego_bindings b ON b.id=s.meego_binding_id AND b.revoked_at IS NULL
                         AND b.user_id=s.user_id AND b.tenant_id=s.tenant_id
                    JOIN product.tenants t ON t.id=s.tenant_id
-                   JOIN product.provider_authorizations a ON a.id=s.provider_authorization_id
+                   LEFT JOIN product.provider_authorizations a ON a.id=s.provider_authorization_id
                         AND a.user_id=s.user_id AND a.tenant_id=s.tenant_id
-                   JOIN product.identities i ON i.user_id=s.user_id AND i.provider=t.provider AND i.tenant_key=t.external_key
-                        AND i.provider=a.provider AND i.app_id=a.app_id AND i.subject=a.subject
+                   JOIN product.identities i ON i.user_id=s.user_id AND i.tenant_key=t.external_key AND (
+                        (a.id IS NOT NULL AND i.provider=t.provider AND i.provider=a.provider AND i.app_id=a.app_id AND i.subject=a.subject)
+                        OR (s.provider_authorization_id IS NULL AND i.provider=%s AND i.app_id=b.plugin_id AND i.subject=b.user_key))
                    JOIN product.memberships m ON m.user_id=s.user_id AND m.tenant_id=s.tenant_id
                    WHERE s.token_hash=%s AND s.channel='meego' AND s.revoked_at IS NULL AND s.expires_at > now()
+                     AND (s.provider_authorization_id IS NULL) = (b.provider_authorization_id IS NULL)
                    LIMIT 1""",
-                (token_hash(raw),),
+                (PROVIDER_MEEGO, token_hash(raw)),
             ).fetchone()
         if not row:
             return None
@@ -205,7 +223,7 @@ class MeegoStore:
             row["refresh_token"] or "",
             row["access_expires_at"],
             row["refresh_expires_at"],
-            str(row["provider_authorization_id"]),
+            str(row["provider_authorization_id"] or ""),
         )
         binding = {
             "id": str(row["binding_id"]),
@@ -213,6 +231,8 @@ class MeegoStore:
             "meego_tenant_key": row["meego_tenant_key"],
             "plugin_id": row["plugin_id"],
             "meego_name": row["meego_name"],
+            # Acting with the Feishu Project identity alone, without a connected PPAP account.
+            "member": row["provider_authorization_id"] is None,
         }
         return session, binding
 

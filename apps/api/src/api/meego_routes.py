@@ -96,7 +96,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     def validate_host_session(raw: str, session: Session, binding: dict) -> bool:
         try:
-            binding["project_key"] = check_tab_identity(binding, session.principal.tenant_key, registered_only=raw.startswith(REGISTERED_HOST_PREFIX))
+            # Acting with the Feishu Project identity alone exists only under a registration.
+            registered_only = raw.startswith(REGISTERED_HOST_PREFIX) or bool(binding.get("member"))
+            binding["project_key"] = check_tab_identity(binding, session.principal.tenant_key, registered_only=registered_only)
         except MeegoError as exc:
             emit("meego_host_access_denied", level=logging.WARNING, code=exc.code)
             return False
@@ -231,9 +233,18 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if binding is not None and binding["feishu_tenant_key"] != feishu_tenant:
             # A connection made into another enterprise's PPAP is not reused; the person connects again.
             binding = None
+        if binding is None and installation:
+            # In a registered installation a member needs no PPAP account (#388): the Feishu Project identity,
+            # in the enterprise the registration names, is enough to see the work item's audits and prepare one.
+            try:
+                member = store.upsert_meego_member(feishu_tenant, plugin_id, user.user_key, user.name)
+                binding = meego.member_binding(member, plugin_id, user.tenant_key, user.user_key, user.name)
+            except MeegoConnectError:
+                binding = None
         if binding is not None:
             try:
-                raw, expires_at = meego.create_host_session(binding, registered_only=user.status == "initialized")
+                member_only = binding["provider_authorization_id"] is None
+                raw, expires_at = meego.create_host_session(binding, registered_only=member_only or user.status == "initialized")
                 loaded = meego.load_host_session(raw)
                 if loaded is not None:
                     session, _ = loaded
@@ -245,6 +256,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                             "display_name": session.principal.display_name,
                             "meego_name": user.name,
                             "web_url": web_base,
+                            # "meego": the Feishu Project identity alone; "ppap": a connected PPAP account.
+                            "identity": "meego" if member_only else "ppap",
                         }
                     )
             except MeegoConnectError:
@@ -311,13 +324,27 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         session, binding, denied = host(request)
         if denied:
             return denied
-        return JSONResponse({"display_name": session.principal.display_name, "meego_name": binding["meego_name"], "web_url": web_base})
+        identity = "meego" if binding.get("member") else "ppap"
+        return JSONResponse({"display_name": session.principal.display_name, "meego_name": binding["meego_name"], "web_url": web_base, "identity": identity})
+
+    @app.post("/integrations/meego/connect-link", include_in_schema=False)
+    def meego_connect_link(request: Request) -> JSONResponse:
+        """A member acting with the Feishu Project identity asks to connect a PPAP account of the same enterprise."""
+        session, binding, denied = host(request)
+        if denied:
+            return denied
+        if not binding.get("member"):
+            return JSONResponse({"error": "already_connected"}, status_code=409)
+        ticket, expires_at = meego.create_ticket(binding["plugin_id"], binding["meego_tenant_key"], binding["user_key"], binding["meego_name"], session.principal.tenant_key)
+        return JSONResponse({"connect_url": connect_page_url(ticket), "expires_at": expires_at.isoformat()}, headers={"Cache-Control": "no-store"})
 
     @app.delete("/integrations/meego/connection", include_in_schema=False)
     def meego_disconnect(request: Request) -> JSONResponse:
         session, binding, denied = host(request)
         if denied:
             return denied
+        if binding.get("member"):
+            return JSONResponse({"error": "not_connected"}, status_code=409)
         meego.revoke_binding(binding["id"], session.principal.user_id)
         return JSONResponse({"disconnected": True})
 

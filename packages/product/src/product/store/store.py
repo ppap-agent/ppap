@@ -72,6 +72,7 @@ from product.fixtures import (
 from product.identity import (
     DOCS_TOKEN_PREFIX,
     PROVIDER_FEISHU,
+    PROVIDER_MEEGO,
     Principal,
     Resource,
     Session,
@@ -300,12 +301,26 @@ class AuthStore:
         provider, app_id, tenant_key, subject = identity_key(PROVIDER_FEISHU, self.settings.feishu_app_id, tenant_key, subject)
         for _ in range(3):
             try:
-                return self._upsert_feishu_identity_once(provider, app_id, tenant_key, subject, display_name)
+                return self._upsert_identity_once(provider, app_id, tenant_key, subject, display_name)
             except UniqueViolation:
                 continue
         raise RuntimeError("identity_upsert_conflict")
 
-    def _upsert_feishu_identity_once(self, provider: str, app_id: str, tenant_key: str, subject: str, display_name: str) -> Principal:
+    def upsert_meego_member(self, enterprise_key: str, plugin_id: str, user_key: str, display_name: str = "") -> Principal:
+        """The member of a registered Feishu Project installation, in the enterprise the registration names (#388).
+
+        The identity is the plugin and the Feishu Project user key; ``tenant_key`` stays the enterprise's
+        own key, as it is for every member of that enterprise.
+        """
+        provider, app_id, tenant_key, subject = identity_key(PROVIDER_MEEGO, plugin_id, enterprise_key, user_key)
+        for _ in range(3):
+            try:
+                return self._upsert_identity_once(provider, app_id, tenant_key, subject, display_name)
+            except UniqueViolation:
+                continue
+        raise RuntimeError("identity_upsert_conflict")
+
+    def _upsert_identity_once(self, provider: str, app_id: str, tenant_key: str, subject: str, display_name: str) -> Principal:
         with self._conn() as conn:
             with conn.transaction():
                 existing = conn.execute(
@@ -314,13 +329,20 @@ class AuthStore:
                     FROM product.identities i
                     JOIN product.memberships m ON m.user_id = i.user_id
                     JOIN product.tenants t ON t.id = m.tenant_id
-                        AND t.provider = i.provider AND t.external_key = i.tenant_key
+                        AND t.provider = %s AND t.external_key = i.tenant_key
                     WHERE i.provider = %s AND i.app_id = %s AND i.tenant_key = %s AND i.subject = %s
                     """,
-                    (provider, app_id, tenant_key, subject),
+                    (PROVIDER_FEISHU, provider, app_id, tenant_key, subject),
                 ).fetchone()
                 if existing:
                     user_id, tenant_id, role, name = existing
+                    if provider == PROVIDER_MEEGO and display_name and display_name != name:
+                        # Feishu Project is where this person's name is kept; a Feishu identity is named at sign-in.
+                        conn.execute(
+                            "UPDATE product.identities SET display_name = %s WHERE provider = %s AND app_id = %s AND tenant_key = %s AND subject = %s",
+                            (display_name, provider, app_id, tenant_key, subject),
+                        )
+                        name = display_name
                     from product.rules import install_customer_presets
 
                     install_customer_presets(conn, str(tenant_id))
@@ -335,7 +357,7 @@ class AuthStore:
                     ON CONFLICT (provider, external_key) DO UPDATE SET display_name = EXCLUDED.display_name
                     RETURNING id
                     """,
-                        (provider, tenant_key, "feishu:" + tenant_key),
+                        (PROVIDER_FEISHU, tenant_key, "feishu:" + tenant_key),
                     ).fetchone(),
                 )[0]
                 user_id = cast(tuple[Any, ...], conn.execute("INSERT INTO product.users (id) VALUES (gen_random_uuid()) RETURNING id").fetchone())[0]
@@ -1392,7 +1414,9 @@ class AuthStore:
                 if str(prior_job[0]) != principal.tenant_id:
                     raise KeyError("missing")
                 raise ValueError("idempotency_conflict")
-            self._check_usage_policy(conn, principal, usage_policy)
+            if principal.provider != PROVIDER_MEEGO:
+                # A Feishu Project member only prepares; the enterprise's own eligibility is checked when it approves (#388).
+                self._check_usage_policy(conn, principal, usage_policy)
             if predecessor:
                 inherited = self._reaudit_source(conn, principal, predecessor)["target"]
                 if inherited and inherited["provider"] == "meego" and inherited["object_kind"] == "work_item":
@@ -1521,9 +1545,9 @@ class AuthStore:
 
     @staticmethod
     def _display_name(conn, tenant_id, user_id) -> str:
-        """How a member of the enterprise is named there (their identity in its provider)."""
+        """How a member of the enterprise is named there: by their Feishu identity, or their Feishu Project one (#388)."""
         row = conn.execute(
-            """SELECT i.display_name FROM product.identities i JOIN product.tenants t ON t.provider = i.provider AND t.external_key = i.tenant_key
+            """SELECT i.display_name FROM product.identities i JOIN product.tenants t ON t.external_key = i.tenant_key
             WHERE i.user_id = %s AND t.id = %s ORDER BY i.display_name <> '' DESC LIMIT 1""",
             (user_id, tenant_id),
         ).fetchone()
@@ -4237,6 +4261,9 @@ class AuthStore:
         if deep_mode:
             # Standard payloads stay byte-identical; only deep jobs name a mode.
             execution_payload["analysis_mode"] = "deep"
+        if principal.provider == PROVIDER_MEEGO:
+            # Submitting is not spending: nothing is accepted until the enterprise approves it (#388).
+            raise ValueError("approval_required")
         self._check_usage_policy(conn, principal, usage_policy, audit_usage_points(sum(1 for item in prepared if item["role"] == "target")))
         # The task as confirmed, read before unmatched files left the audit.
         precheck = self._freeze_precheck(principal, task)

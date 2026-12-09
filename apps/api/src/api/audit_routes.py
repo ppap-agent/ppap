@@ -38,6 +38,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
             if code
             in {
                 "idempotency_conflict",
+                "approval_required",
                 "draft_already_accepted",
                 "draft_revision_conflict",
                 "upload_preparation_identity_conflict",

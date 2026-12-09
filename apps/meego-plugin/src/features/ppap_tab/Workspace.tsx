@@ -25,7 +25,7 @@ import { bytes, call, newId, PpapError, save, say, taskLink, waitFor } from './p
 const { Text } = Typography;
 export type { WorkspaceView } from './data';
 export type WorkspaceTarget = { view: WorkspaceView; taskId?: string; roundId?: string; fileId?: string; clauseId?: string };
-type Props = { reviewDrafts: Map<string, ReviewDraft>; initial?: WorkspaceTarget; onViewChange: (view: WorkspaceView) => void; onExpand?: (target: WorkspaceTarget) => void; item: Item; data: Data; user: string; stalled: boolean; refresh: () => Promise<void>; onDisconnect: () => void };
+type Props = { reviewDrafts: Map<string, ReviewDraft>; initial?: WorkspaceTarget; onViewChange: (view: WorkspaceView) => void; onExpand?: (target: WorkspaceTarget) => void; item: Item; data: Data; user: string; stalled: boolean; refresh: () => Promise<void>; /** Absent for a member acting with the Feishu Project identity alone: there is no PPAP connection to end. */ onDisconnect?: () => void };
 type FileInput = { file_version_id: string; validation_id: string | null; selection: TaskFile['selection']; removal_reason: string | null; preferred_rule_version_id?: string; reference_only?: boolean; replacement_of_file_version_id?: string };
 type Carried = { file: FileVersion; validation_id?: string; validation?: { state?: string }; preferred_rule_version_id?: string; reference_only?: boolean; rule_options?: Choice[] };
 
@@ -479,8 +479,8 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
                 {rectificationText && <Dropdown.Item onClick={() => void copyList(rectificationText)}>复制整改清单</Dropdown.Item>}
                 <Dropdown.Item onClick={() => setGuide(true)}>使用说明</Dropdown.Item>
                 <Dropdown.Divider />
-                <Dropdown.Title>以 {user} 的 PPAP 身份使用</Dropdown.Title>
-                <Dropdown.Item onClick={onDisconnect}>断开连接</Dropdown.Item>
+                <Dropdown.Title>以 {user} 的{onDisconnect ? ' PPAP ' : '飞书项目'}身份使用</Dropdown.Title>
+                {onDisconnect && <Dropdown.Item onClick={onDisconnect}>断开连接</Dropdown.Item>}
               </Dropdown.Menu>
             }
           >
