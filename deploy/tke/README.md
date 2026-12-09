@@ -113,7 +113,7 @@ export KUBECONFIG="$HOME/Projects/work/hax/runtime/tke-cls-6e71r2cz/headscale-ip
 | `PPAP_FEISHU_USAGE_SEARCH_SIGNING_KEY` | Secret `ppap-current`（值记在仓库根目录不入 Git 的 `.env`；与旧版 UAC 签名用的是同一把） | API（飞书用量对账查询的响应签名）|
 | `PPAP_LEGACY_USAGE_SEARCH_URL` | ConfigMap `ppap-current` | API（对账查询转查旧版 UAC；旧版退役时删除）|
 | `PPAP_MEEGO_PLUGIN_ID`、`PPAP_MEEGO_PLUGIN_SECRET`、`PPAP_MEEGO_PLUGINS` | Secret `ppap-current`（值记在仓库根目录不入 Git 的 `.env`） | API（飞书项目插件：默认插件、客户企业自建插件的凭证表）|
-| `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS` | ConfigMap `ppap-current` | API（企业自建插件获准配置字段的飞书项目租户与空间）|
+| `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS` | ConfigMap `ppap-current` | API（飞书项目的登记安装：插件 → 它登记的各个空间。登记的空间里成员不必连接 PPAP 账号、提交由企业批准、结论由服务端写回；格式和含义见[插件说明](../../apps/meego-plugin/README.md#3-ppap-后端放行)）|
 | `PPAP_MEEGO_AI_NODE_PLUGIN_ID`、`PPAP_MEEGO_AI_NODE_TOKEN`、`PPAP_MEEGO_AI_NODE_PLUGIN_SECRET` | Secret `ppap-current`（值记在仓库根目录不入 Git 的 `.env`） | API（飞书项目 AI 节点：事件验签、完成节点）|
 
 已有 Secret 使用按 key 合并更新，保留其余数据。例如，`PPAP_SECRET_ENV_FILE` 指向权限为 `0600`、不入 Git 的生产文件，且**只包含本次已确认要更新到 `ppap-current` 的 key**。下面的管道自动更新这些 key，不将密钥放入命令参数或输出：

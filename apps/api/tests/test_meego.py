@@ -1651,10 +1651,15 @@ def test_enterprise_plugin_configuration_uses_only_its_registered_installation(a
     other_installation = "saas_" + uuid.uuid4().hex
     settings = settings_for(
         meego_plugins={CUSTOMER_PLUGIN: "customer-secret"},
-        meego_configuration_installations={CUSTOMER_PLUGIN: {"meego_tenant_key": installation, "project_key": "A", "ppap_tenant_key": enterprise}},
+        meego_configuration_installations={CUSTOMER_PLUGIN: [{"meego_tenant_key": installation, "project_key": "A", "ppap_tenant_key": enterprise}]},
         current_tenant_allowlist=enterprise,
         meego_tenant_overrides={other_installation: enterprise},
     )
+    registered = {"meego_tenant_key": installation, "project_key": "A", "ppap_tenant_key": enterprise}
+    for conflict in ({**registered, "project_key": "C", "ppap_tenant_key": "another-feishu-enterprise"}, registered):
+        # A person signs in before a space is known, so one plugin and tenant name one enterprise; a space is listed once.
+        with pytest.raises(ValueError):
+            settings_for(meego_configuration_installations={CUSTOMER_PLUGIN: [registered, conflict]})
     store = auth_store_factory(settings, reset=False, role="api")
     project_reads = []
 
@@ -1703,7 +1708,13 @@ def test_registered_tab_admits_non_admins_under_their_own_work_item_rights(auth_
     host.definitions = [{"field_key": "field_files", "field_alias": "ppap_files", "field_type_key": "multi_file", "field_name": "PPAP 资料"}]
     settings = settings_for(
         meego_plugins={CUSTOMER_PLUGIN: "customer-secret"},
-        meego_configuration_installations={CUSTOMER_PLUGIN: {"meego_tenant_key": host.tenant, "project_key": "A", "ppap_tenant_key": host.enterprise, "allow_initialized_tab": True}},
+        # One plugin serves every space it is registered in, and no other.
+        meego_configuration_installations={
+            CUSTOMER_PLUGIN: [
+                {"meego_tenant_key": host.tenant, "project_key": "A", "ppap_tenant_key": host.enterprise, "allow_initialized_tab": True},
+                {"meego_tenant_key": host.tenant, "project_key": "C", "ppap_tenant_key": host.enterprise, "allow_initialized_tab": True},
+            ]
+        },
         current_tenant_allowlist=host.enterprise,
     )
     store = auth_store_factory(settings, reset=False, role="api")
@@ -1729,6 +1740,7 @@ def test_registered_tab_admits_non_admins_under_their_own_work_item_rights(auth_
         assert client.get(prefix + "/summary", headers=headers).json()["attachment_count"] == 1
         assert client.get(prefix + "/files", headers=headers).json()["files"][0]["name"] == "PFMEA.xlsx"
         assert client.get(prefix + "/history", headers=headers).json()["audits"] == []
+        assert client.get(prefix.replace("/A/", "/C/") + "/summary", headers=headers).status_code == 200
         assert client.get(prefix.replace("/A/", "/B/") + "/files", headers=headers).status_code == 403
         assert (
             client.post(
@@ -1749,7 +1761,10 @@ def test_registered_tab_admits_non_admins_under_their_own_work_item_rights(auth_
             assert client.post(session, json=auth).status_code == 401
             assert client.get(prefix + "/files", headers=headers).status_code == 401
         host.user_status = "initialized"
-        settings.meego_configuration_installations[CUSTOMER_PLUGIN].allow_initialized_tab = False
+        settings.meego_configuration_installations[CUSTOMER_PLUGIN][0].allow_initialized_tab = False
+        assert client.get(prefix + "/summary", headers=headers).status_code == 403
+        assert client.get(prefix.replace("/A/", "/C/") + "/summary", headers=headers).status_code == 200
+        settings.meego_configuration_installations[CUSTOMER_PLUGIN][1].allow_initialized_tab = False
         assert client.get(prefix + "/summary", headers=headers).status_code == 401
         assert host.downloads == host.uploads == 0
 
@@ -1796,7 +1811,7 @@ def test_a_registered_member_needs_no_ppap_account_to_see_and_prepare_but_cannot
             feishu_ai_item_id="test-item",
             git_sha="a" * 40,
             meego_plugins={CUSTOMER_PLUGIN: "customer-secret"},
-            meego_configuration_installations={CUSTOMER_PLUGIN: {"meego_tenant_key": host.tenant, "project_key": "A", "ppap_tenant_key": host.enterprise, "allow_initialized_tab": True}},
+            meego_configuration_installations={CUSTOMER_PLUGIN: [{"meego_tenant_key": host.tenant, "project_key": "A", "ppap_tenant_key": host.enterprise, "allow_initialized_tab": True}]},
             current_tenant_allowlist=host.enterprise,
         )
     )
@@ -1884,7 +1899,7 @@ def test_a_registered_member_needs_no_ppap_account_to_see_and_prepare_but_cannot
         assert client.delete("/integrations/meego/connection", headers=connected).json() == {"disconnected": True}
         again = client.post("/integrations/meego/session", json=auth).json()
         assert again["identity"] == "meego"
-        api.settings.meego_configuration_installations[CUSTOMER_PLUGIN].allow_initialized_tab = False
+        api.settings.meego_configuration_installations[CUSTOMER_PLUGIN][0].allow_initialized_tab = False
         assert client.get(item + "/summary", headers={"Authorization": "Bearer " + again["token"]}).status_code == 401
 
 
@@ -1949,7 +1964,7 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
             feishu_ai_item_id="test-item",
             git_sha="a" * 40,
             meego_plugins={CUSTOMER_PLUGIN: "customer-secret"},
-            meego_configuration_installations={CUSTOMER_PLUGIN: {"meego_tenant_key": host.tenant, "project_key": "A", "ppap_tenant_key": host.enterprise, "allow_initialized_tab": True}},
+            meego_configuration_installations={CUSTOMER_PLUGIN: [{"meego_tenant_key": host.tenant, "project_key": "A", "ppap_tenant_key": host.enterprise, "allow_initialized_tab": True}]},
             current_tenant_allowlist=host.enterprise,
         )
     )
@@ -2082,6 +2097,8 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
         assert approved.status_code == 201, approved.text
         assert approved.json()["waiting"] == [] and approved.json()["approval"]["approved_by"] == first.display_name
         assert (approved.json()["approval"]["scope"], approved.json()["approval"]["used_audits"]) == ("submission", 1)
+        # Spent by the audit it started: nothing of it is left in force.
+        assert approved.json()["approvals"] == []
         assert counts() == (1, {first.user_id: 500})
         checks = len(eligibility_checks)
         acting(supplier_key)
@@ -2194,7 +2211,8 @@ def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(au
         other = {"Authorization": "Bearer " + connect(client, second_browser, CUSTOMER_PLUGIN)}
         withdrawn = client.delete(approvals + "/" + by_work_item["id"], headers=other)
         assert withdrawn.status_code == 200 and withdrawn.json()["approval"]["withdrawn_at"], withdrawn.text
-        assert [entry["scope"] for entry in withdrawn.json()["approvals"]] == ["submission"]
+        # The approval of the one submission was spent when that submission was audited.
+        assert withdrawn.json()["approvals"] == []
         whole = client.post(approvals, json={"scope": "space"}, headers=other)
         assert whole.status_code == 201 and whole.json()["waiting"] == [], whole.text
         assert whole.json()["approval"]["approved_by"] == second.display_name

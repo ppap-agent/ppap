@@ -75,44 +75,43 @@ def register_meego_routes(
             clients[plugin_id] = MeegoClient(http, settings, plugin_id=plugin_id)
         return clients[plugin_id]
 
-    def tab_installation(plugin_id: str):
-        installation = settings.meego_configuration_installations.get(plugin_id)
-        return installation if installation and installation.allow_initialized_tab else None
+    def registered_spaces(plugin_id: str) -> list:
+        """The spaces a plugin is registered in; none for a plugin that works wherever it is installed."""
+        return settings.meego_configuration_installations.get(plugin_id, [])
 
-    def check_tab_identity(binding: dict, enterprise: str, *, registered_only: bool = False) -> str | None:
-        """A registered installation's space, for a person who is not frozen or resigned.
+    def tab_spaces(plugin_id: str) -> list:
+        return [space for space in registered_spaces(plugin_id) if space.allow_initialized_tab]
+
+    def check_tab_identity(binding: dict, enterprise: str, *, registered_only: bool = False) -> frozenset[str] | None:
+        """The registered spaces of a plugin open to a person who is not frozen or resigned.
 
         Being a space administrator is not required (#388): each read and write is checked by
         Feishu Project against this person's own rights on the work item.
         """
-        installation = tab_installation(binding["plugin_id"])
-        if installation is None:
+        registered = tab_spaces(binding["plugin_id"])
+        if not registered:
             if registered_only:
                 raise MeegoError("meego_access_denied")
             return None
-        if (
-            binding["meego_tenant_key"] != installation.meego_tenant_key
-            or enterprise != installation.ppap_tenant_key
-            or not settings.tenant_allowed(enterprise)
-            or not settings.meego_plugin_secret_for(binding["plugin_id"])
-        ):
+        spaces = frozenset(space.project_key for space in registered if space.meego_tenant_key == binding["meego_tenant_key"] and space.ppap_tenant_key == enterprise)
+        if not spaces or not settings.tenant_allowed(enterprise) or not settings.meego_plugin_secret_for(binding["plugin_id"]):
             raise MeegoError("meego_access_denied")
         client_of(binding["plugin_id"]).user(binding["user_key"], allowed_statuses=TAB_STATUSES)
-        return installation.project_key
+        return spaces
 
     def validate_host_session(raw: str, session: Session, binding: dict) -> bool:
         try:
             # Acting with the Feishu Project identity alone exists only under a registration.
             registered_only = raw.startswith(REGISTERED_HOST_PREFIX) or bool(binding.get("member"))
-            binding["project_key"] = check_tab_identity(binding, session.principal.tenant_key, registered_only=registered_only)
+            binding["project_keys"] = check_tab_identity(binding, session.principal.tenant_key, registered_only=registered_only)
         except MeegoError as exc:
             emit("meego_host_access_denied", level=logging.WARNING, code=exc.code)
             return False
         return True
 
     def require_project(binding: dict, project_key: str) -> None:
-        allowed = binding.get("project_key")
-        if allowed is not None and allowed != project_key:
+        allowed = binding.get("project_keys")
+        if allowed is not None and project_key not in allowed:
             raise MeegoError("meego_access_denied")
 
     api_base = settings.public_api_url.rstrip("/")
@@ -164,19 +163,20 @@ def register_meego_routes(
         if not isinstance(plugin, str) or not settings.meego_plugin_secret_for(plugin):
             return JSONResponse({"error": "meego_plugin_unknown"}, status_code=403)
         plugin = plugin.strip()
-        installation = settings.meego_configuration_installations.get(plugin)
-        if installation and project != installation.project_key:
+        registered = [space for space in registered_spaces(plugin) if space.project_key == project]
+        if registered_spaces(plugin) and not registered:
             return JSONResponse({"error": "meego_access_denied"}, status_code=403)
         client = client_of(plugin)
         try:
             # Some external administrators sign in successfully but still have an initialized vendor profile.
-            statuses = ("activated", "initialized") if installation else ("activated",)
+            statuses = ("activated", "initialized") if registered else ("activated",)
             user = client.exchange_code(code, allowed_statuses=statuses)
         except MeegoError as exc:
             return JSONResponse({"error": "meego_auth_failed"}, status_code=502 if exc.code == "meego_unavailable" else 401)
         try:
-            if installation:
-                if user.tenant_key != installation.meego_tenant_key:
+            if registered:
+                installation = next((space for space in registered if space.meego_tenant_key == user.tenant_key), None)
+                if installation is None:
                     return JSONResponse({"error": "meego_access_denied"}, status_code=403)
                 enterprise = installation.ppap_tenant_key
             else:
@@ -207,25 +207,27 @@ def register_meego_routes(
         if not settings.meego_plugin_secret_for(plugin_id):
             return JSONResponse({"error": "meego_plugin_unknown"}, status_code=403)
         client = client_of(plugin_id)
-        installation = tab_installation(plugin_id) if not ai_node else None
+        registered = tab_spaces(plugin_id) if not ai_node else []
         try:
             if ai_node:
                 user = ai_client.exchange_code(code, profile=client)
             else:
-                user = client.exchange_code(code, allowed_statuses=TAB_STATUSES if installation else None)
+                user = client.exchange_code(code, allowed_statuses=TAB_STATUSES if registered else None)
         except MeegoError as exc:
             emit("meego_auth_failed", level=logging.WARNING, code=exc.code)
             return JSONResponse({"error": "meego_auth_failed"}, status_code=502 if exc.code == "meego_unavailable" else 401)
         # Feishu Project says which Feishu enterprise this tenant is; the person must sign in to PPAP in that enterprise.
         try:
-            if installation:
-                if user.tenant_key != installation.meego_tenant_key:
+            if registered:
+                # Settings allow one enterprise per plugin and Feishu Project tenant.
+                installation = next((space for space in registered if space.meego_tenant_key == user.tenant_key), None)
+                if installation is None:
                     return JSONResponse({"error": "meego_access_denied"}, status_code=403)
                 feishu_tenant = installation.ppap_tenant_key
             else:
                 feishu_tenant = str(settings.meego_tenant_overrides.get(user.tenant_key) or "").strip() or client.feishu_tenant(user.tenant_key)
         except MeegoError as exc:
-            if installation:
+            if registered:
                 return meego_failure(exc)
             emit("meego_tenant_unknown", level=logging.WARNING, code=exc.code, meego_tenant=user.tenant_key, plugin_id=plugin_id)
             return JSONResponse({"error": "meego_tenant_unknown"}, status_code=502)
@@ -239,7 +241,7 @@ def register_meego_routes(
         if binding is not None and binding["feishu_tenant_key"] != feishu_tenant:
             # A connection made into another enterprise's PPAP is not reused; the person connects again.
             binding = None
-        if binding is None and installation:
+        if binding is None and registered:
             # In a registered installation a member needs no PPAP account (#388): the Feishu Project identity,
             # in the enterprise the registration names, is enough to see the work item's audits and prepare one.
             try:
@@ -366,6 +368,10 @@ def register_meego_routes(
         request.state.meego_gate = gate
         return gate
 
+    def linked(approval: dict) -> dict:
+        approval["work_item_url"] = work_item_url(settings, WorkItemRef.parse(approval["work_item"])) if approval["work_item"] else None
+        return approval
+
     def approval_plan(principal, space: Space) -> dict:
         """What the enterprise decides on, in the terms of the page: each work item with its link and how its last audit ended."""
         plan = approvals.listing(principal, space)
@@ -379,8 +385,7 @@ def register_meego_routes(
                         row["previous_conclusion"] = meego.task_standing(snapshot, principal, item, head)[0]["conclusion"]
                 except (KeyError, ValueError):
                     pass  # The plan still says what is asked; how the last round ended is on the work item.
-        for row in plan["approvals"]:
-            row["work_item_url"] = work_item_url(settings, WorkItemRef.parse(row["work_item"])) if row["work_item"] else None
+        plan["approvals"] = [linked(row) for row in plan["approvals"]]
         return plan
 
     def approval_space(request: Request, project_key: str):
@@ -388,8 +393,8 @@ def register_meego_routes(
         session, binding, denied = host(request)
         if denied:
             return denied
-        installation = tab_installation(binding["plugin_id"])
-        if binding.get("member") or not installation or (installation.meego_tenant_key, installation.project_key) != (binding["meego_tenant_key"], project_key):
+        registered = any((space.meego_tenant_key, space.project_key) == (binding["meego_tenant_key"], project_key) for space in tab_spaces(binding["plugin_id"]))
+        if binding.get("member") or not registered:
             # Whoever cannot approve sees no submission either.
             return JSONResponse({"error": "access_denied"}, status_code=403)
         return session.principal, Space(session.principal.tenant_id, binding["plugin_id"], binding["meego_tenant_key"], project_key)
@@ -450,10 +455,9 @@ def register_meego_routes(
             code = str(exc)
             return JSONResponse({"error": code}, status_code=400 if code == "invalid_approval" else 409)
         settle(space)
-        listing = approval_plan(principal, space)
-        # As it stands once what waited was accepted under it.
-        approved = next((row for row in listing["approvals"] if row["id"] == approved["id"]), approved)
-        return JSONResponse({"approval": approved, **listing}, status_code=201, headers={"Cache-Control": "no-store"})
+        # As it stands once what waited was accepted under it; an approval of one submission is then spent and no longer listed.
+        approved = linked(approvals.read(principal, space, approved["id"]))
+        return JSONResponse({"approval": approved, **approval_plan(principal, space)}, status_code=201, headers={"Cache-Control": "no-store"})
 
     @app.delete(approvals_path + "/{approval_id}", include_in_schema=False, dependencies=[Depends(signing)])
     def meego_withdraw_approval(project_key: str, approval_id: str, request: Request) -> JSONResponse:
@@ -496,7 +500,7 @@ def register_meego_routes(
             return JSONResponse({"error": "invalid_file_name"}, status_code=400)
         try:
             item = work_item(project_key, work_item_type_key, work_item_id)
-            if binding.get("project_key"):
+            if binding.get("project_keys"):
                 client_of(binding["plugin_id"]).work_item_files(binding["user_key"], item)
         except ValueError:
             return JSONResponse({"error": "invalid_work_item"}, status_code=400)
@@ -624,7 +628,7 @@ def register_meego_routes(
         failure = MeegoError("meego_access_denied")
         for binding in links:
             try:
-                binding["project_key"] = check_tab_identity(binding, session.principal.tenant_key)
+                binding["project_keys"] = check_tab_identity(binding, session.principal.tenant_key)
                 require_project(binding, item.project_key)
                 listed = client_of(binding["plugin_id"]).work_item_files(binding["user_key"], item)
             except MeegoError as exc:
@@ -1109,7 +1113,7 @@ def register_meego_routes(
         elif binding is not None:
             try:
                 require_project(binding, item.project_key)
-                if binding.get("project_key"):
+                if binding.get("project_keys"):
                     client_of(binding["plugin_id"]).work_item_files(binding["user_key"], item)
             except MeegoError as exc:
                 return meego_failure(exc)
@@ -1255,7 +1259,7 @@ def register_meego_routes(
             plan = None
         if plan is None:
             return {"state": "not_writable", "reason": "writeback_target_missing"}
-        if not any(installation.project_key == item.project_key for installation in settings.meego_configuration_installations.values()):
+        if not any(space.project_key == item.project_key for spaces in settings.meego_configuration_installations.values() for space in spaces):
             # Registering an installation is what lets the server write in its space; elsewhere a person writes the round back.
             return {"state": "not_writable", "reason": "installation_not_registered"}
         note = "由 PPAP 写回。" + (
@@ -1266,8 +1270,8 @@ def register_meego_routes(
         outcome: dict = {"state": "waiting_writer", "reason": "no_writer"}
         for writer in plan["writers"]:
             principal, plugin_id, user_key = writer["principal"], writer["plugin_id"], writer["user_key"]
-            registered = settings.meego_configuration_installations.get(plugin_id)
-            if not settings.meego_plugin_secret_for(plugin_id) or (registered and registered.project_key != item.project_key):
+            spaces = registered_spaces(plugin_id)
+            if not settings.meego_plugin_secret_for(plugin_id) or (spaces and not any(space.project_key == item.project_key for space in spaces)):
                 continue
             try:
                 task = store.get_audit_task(principal, plan["task_id"])

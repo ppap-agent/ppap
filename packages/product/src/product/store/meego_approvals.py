@@ -296,12 +296,25 @@ class MeegoApprovals:
                 raise KeyError("missing")
             return self._public(conn, row)
 
+    def read(self, principal: Principal, space: Space, approval_id: str) -> dict:
+        """One approval of the enterprise as it stands, in force or not."""
+        if principal.provider != PROVIDER_FEISHU or principal.tenant_id != space.tenant_id:
+            raise KeyError("missing")
+        with self.product._conn() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(self._APPROVAL + f" WHERE {self._SPACE} AND a.id::text = %s", (*space.key, approval_id))
+            row = cur.fetchone()
+            if not row:
+                raise KeyError("missing")
+            return self._public(conn, row)
+
     def listing(self, principal: Principal, space: Space) -> dict:
         """What the enterprise decides on in this space: its approvals in force and the submissions that wait."""
         if principal.provider != PROVIDER_FEISHU or principal.tenant_id != space.tenant_id:
             raise KeyError("missing")
         with self.product._conn() as conn, conn.cursor(row_factory=dict_row) as cur:
-            cur.execute(self._APPROVAL + f" WHERE {self._SPACE} AND a.withdrawn_at IS NULL ORDER BY a.approved_at DESC, a.id", space.key)
+            # An approval of one submission is spent once that submission is audited: nothing is left to withdraw.
+            spent = "a.scope = 'submission' AND EXISTS (SELECT 1 FROM product.meego_submissions s WHERE s.approval_id = a.id)"
+            cur.execute(self._APPROVAL + f" WHERE {self._SPACE} AND a.withdrawn_at IS NULL AND NOT ({spent}) ORDER BY a.approved_at DESC, a.id", space.key)
             approvals = [self._public(conn, row) for row in cur.fetchall()]
             waiting = []
             for row in self._waiting(cur, space):

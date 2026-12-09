@@ -111,8 +111,9 @@ class Settings(BaseSettings):
     meego_plugin_secret: str = Field(default="", alias="PPAP_MEEGO_PLUGIN_SECRET")
     # More plugins, one per customer enterprise that builds its own: plugin ID -> plugin secret (JSON).
     meego_plugins: dict[str, str] = Field(default_factory=dict, alias="PPAP_MEEGO_PLUGINS")
-    # Approved installations of a customer's self-built plugin, for field configuration only.
-    meego_configuration_installations: dict[str, MeegoConfigurationInstallation] = Field(default_factory=dict, alias="PPAP_MEEGO_CONFIGURATION_INSTALLATIONS")
+    # Registered installations: plugin ID -> the spaces it is registered in. A registered space admits its members
+    # without a PPAP account and is written back by the server (#388); a registered plugin works only in its spaces.
+    meego_configuration_installations: dict[str, list[MeegoConfigurationInstallation]] = Field(default_factory=dict, alias="PPAP_MEEGO_CONFIGURATION_INSTALLATIONS")
     # The AI node app is its own Feishu Project plugin; its webhook events are signed with this token.
     meego_ai_node_plugin_id: str = Field(default="", alias="PPAP_MEEGO_AI_NODE_PLUGIN_ID")
     meego_ai_node_token: str = Field(default="", alias="PPAP_MEEGO_AI_NODE_TOKEN")
@@ -133,6 +134,20 @@ class Settings(BaseSettings):
     # Names kept from the migrated engine.
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "text"
+
+    @model_validator(mode="after")
+    def one_enterprise_per_installed_tenant(self) -> Self:
+        for plugin, spaces in self.meego_configuration_installations.items():
+            enterprises: dict[str, str] = {}
+            seen: set[tuple[str, str]] = set()
+            for space in spaces:
+                # A person signs in before any space is known: the plugin and the Feishu Project tenant name the enterprise.
+                if enterprises.setdefault(space.meego_tenant_key, space.ppap_tenant_key) != space.ppap_tenant_key:
+                    raise ValueError(f"Plugin {plugin} registers one Feishu Project tenant under two enterprises")
+                if (space.meego_tenant_key, space.project_key) in seen:
+                    raise ValueError(f"Plugin {plugin} registers one space twice")
+                seen.add((space.meego_tenant_key, space.project_key))
+        return self
 
     @model_validator(mode="after")
     def production_must_not_inherit_isolated_dev(self) -> Self:

@@ -70,13 +70,19 @@ lpm ai docs --site-domain https://project.feishu.cn "x-auth-mode 强制鉴权"  
 
 ```sh
 cp plugin.config.example.json plugin.config.json   # 填入这一份插件的 ID、Secret 和已配置构成各自的 resourceId；该文件不入库
-npx -p @lark-project/cli@2.9.0 lpm start          # 本地调试，需要信任 CLI 生成的本地根证书，并允许浏览器访问本地网络
-npx -p @lark-project/cli@2.9.0 lpm login --site-domain https://project.feishu.cn   # 首次发布前登录一次（浏览器授权），凭据存在 ~/.lpm
-npx -p @lark-project/cli@2.9.0 lpm release --source-type remote   # 构建并上传产物，输出产物版本
-npx -p @lark-project/cli@2.9.0 lpm publish --artifact-version <产物版本> --release-notes "<中文说明>"   # 创建并上架新版本
+npx -p @lark-project/cli@2.9.1 lpm start          # 本地调试，需要信任 CLI 生成的本地根证书，并允许浏览器访问本地网络
+npx -p @lark-project/cli@2.9.1 lpm login --site-domain https://project.feishu.cn   # 首次发布前登录一次（浏览器授权），凭据存在 ~/.lpm
+npx -p @lark-project/cli@2.9.1 lpm release --source-type remote   # 构建并上传产物，输出产物版本
+npx -p @lark-project/cli@2.9.1 lpm publish --artifact-version <产物版本> --release-notes "<中文说明>"   # 创建并上架新版本
 ```
 
 CLI 用 `-y` 跑固定版本；较旧版本会自动升级并要求重跑。`lpm publish` 不传 `--project-key` 时沿用上一版的使用范围（指定空间）和插件商店设置（不上架），版本号自动加一；它只支持手动升级，发布后由空间管理员在插件管理里点“更新插件”。配置里的 `app_type` 须为 `normal`。在开发者后台手工建版本时，发布为“企业插件”，插件商店“不发布”，已安装版本选“自动更新”；建好后在版本详情核对**产物版本**，选错会把插件退回旧构建。新版本通常几分钟后生效，可看页签 iframe 地址里 `/pkg/<插件 ID>/<编号>/` 的编号确认。
+
+同一个工程目录给每一份插件各发一次：`plugin.config.json` 指向当前要发的那一份，另一份的配置放在同目录的 `.plugin.config.json.keep`（同样不入库），发之前打开核对 `pluginId`，拿错会把点位或版本推到另一份插件上。CLI 有三处会动本地文件，发布前后要收拾：
+
+- `lpm update --source-type=local` 推送点位后，会把 `plugin.config.json` 里新资源的入口改成它生成的模板路径，并生成 `src/features/<resourceId>/` 模板目录：把入口改回上表的本地入口，删掉模板目录。
+- 推送点位留下的 `point.config.local.json` 不入库；`lpm check diff` 要读它，发布完再删。
+- `lpm publish` 成功后会清空 `.lpm-cache/`，要留的东西不要放在里面。
 
 发布顺序：先部署并读回后端的工作项摘要、分页历史、冻结轮次详情与分项写回回执，再发布同一版本的页签／节点控件及独立 AI 卡片，最后由测试空间更新并验收。新报告附件名同时标记完整的轮次 ID 和冻结清单中的位置；未带标识的旧附件保留原样，不据同名认定属于本轮。
 
@@ -88,11 +94,11 @@ API 进程的配置（见 `.env.example`；值记在仓库根目录不入 Git �
 
 - `PPAP_MEEGO_PLUGIN_ID`、`PPAP_MEEGO_PLUGIN_SECRET`：默认插件。
 - `PPAP_MEEGO_PLUGINS`：客户自建插件的凭据，JSON 的“插件 ID → Secret”。删掉插件条目会使该插件的连接失效。
-- `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS`：企业自建插件的字段配置登记，JSON 的“插件 ID → `{"meego_tenant_key":"saas_…","project_key":"…","ppap_tenant_key":"…"}`”。登记已授权的飞书项目租户、空间和批准该空间接入的 PPAP 企业。配置页校验飞书返回的项目租户、当前空间、企业放行名单及空间管理员。线上由 API 从 `ppap-current` ConfigMap 读取。
+- `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS`：登记安装，JSON 的“插件 ID → 它登记的各个空间”，每个空间一条 `{"meego_tenant_key":"saas_…","project_key":"…","ppap_tenant_key":"…","allow_initialized_tab":true}`：飞书项目租户、空间和批准该空间接入的 PPAP 企业。一个插件可以登记多个空间和多个租户；同一插件下一个飞书项目租户只对应一个 PPAP 企业，一个空间只登记一次，否则 API 启动即报错。登记决定三件事：配置页只在登记的空间可用，并校验飞书返回的项目租户、当前空间、企业放行名单及空间管理员；带 `allow_initialized_tab` 的空间走 #388 的流程（成员不必连接 PPAP 账号、提交由企业批准）；结论由服务端自动写回。登记过的插件在没登记的空间一律拒绝，没登记过的插件照旧在安装它的空间使用。线上由 API 从 `ppap-current` ConfigMap 读取，增删登记要整套部署。
 - 配置页要求飞书项目账号为 `activated`。已登记的安装也接受 `initialized` 的空间管理员，仍须通过飞书授权码、项目租户及实时管理员校验。`frozen`、`resigned` 和其他状态均拒绝。
-- UAES UAT 安装启用 `allow_initialized_tab`。页签从登记解析企业，保留本人连接 PPAP 和原有业务权限校验。进入页签不要求空间管理员（#388）：凭有效授权码即可，`initialized` 账号同样接受，只拒绝 `frozen`、`resigned` 和其他状态；每次读写由飞书项目按本人对该工作项的权限校验，范围限于登记空间。撤销登记后，`initialized` 账号已有的页签会话立即失效。
+- UAES UAT 安装和我们自己的两个演示空间启用 `allow_initialized_tab`。页签从登记解析企业，保留本人连接 PPAP 和原有业务权限校验。进入页签不要求空间管理员（#388）：凭有效授权码即可，`initialized` 账号同样接受，只拒绝 `frozen`、`resigned` 和其他状态；每次读写由飞书项目按本人对该工作项的权限校验，范围限于登记空间。撤销登记后，`initialized` 账号已有的页签会话立即失效。
 - 其他插件内连接 PPAP 时，通过飞书项目的“获取安装企业信息”查询企业，员工须用同一企业的飞书账号登录 PPAP 确认连接。查不到时，页签提示无法确认所属企业，日志事件为 `meego_tenant_unknown`。[租户查询说明](https://project.feishu.cn/b/helpcenter/1p8d7djs/x86fpblb)
-- `PPAP_MEEGO_TENANT_OVERRIDES`：例外，“飞书项目租户 → 飞书企业”的 JSON，命中时不再查询。只用于我们自己的演示空间：Meego大厂的测试空间记在海岸线下，资料进入海岸线的 PPAP。客户企业不加例外。
+- `PPAP_MEEGO_TENANT_OVERRIDES`：例外，“飞书项目租户 → 飞书企业”的 JSON，命中时不再查询。只用于我们自己的演示空间：Meego大厂的测试空间记在海岸线下，资料进入海岸线的 PPAP。演示空间在飞书账号“Meego大厂”的工作区“1104商业版测试环境”里，空间名「PPAP 插件开发测试」，地址 `/ppap-plugin-dev`；海岸线自己的飞书项目工作区已到期停用。客户企业不加例外。
 - `PPAP_CURRENT_TENANT_ALLOWLIST` 非空时，该企业必须在名单中，这就是放行开关；不在名单时日志事件 `meego_tenant_not_allowed` 带有飞书企业 key，加进名单即放行。
 - 需要时用 `FEISHU_TRIAL_QUOTA_OVERRIDES` 给该企业单独配试用点数。
 
@@ -105,6 +111,8 @@ Secret 只注入 API。页签宿主域 `https://projectplg.feishupkg.com`（`PPA
 点击「补齐 PPAP 标准字段」只补缺项：**PPAP 资料**（待审附件）、**PPAP 审核结论**（单选：符合／不符合／尚有未确定项）、**PPAP 审核报告**（附件，对接标识 `ppap_reports`，不进入送审资料）。原有兼容字段沿用，冲突逐项显示，不改名或覆盖；提交回执不明时先重新检查，不反复点击创建。按飞书的[创建字段](https://project.feishu.cn/b/helpcenter/1p8d7djs/3ywaejjy)和[选项格式](https://project.feishu.cn/b/helpcenter/1p8d7djs/1x1d372l#530838f4)，同一类型内对接标识唯一；新增选项只传标签，不预设选项 ID，审核写回使用读回的真实 ID。旧空间没有专用资料字段时用唯一的非报告附件，这个兼容行为不等于该字段是标准资料字段。
 
 同一工作项里的发票、成本清单、历史报告等其他附件不是 PPAP 资料；资料读取和上传使用同一个字段标识。当前空间来自配置页，[有权配置](https://project.feishu.cn/b/helpcenter/1p8d7djs/2cicquna)则由服务端用本人的飞书身份查该目标空间的管理员列表确认，不以能打开页面代替授权。
+
+**导航页默认收在「更多」里。** 更新到带「PPAP 批准计划」的版本后，空间管理员在空间的导航配置里把它提到导航主列表，否则企业人员找不到批准入口。
 
 **字段就绪不等于已加入布局。** 回到工作项详情核对这三个字段；如未显示，在「空间配置 → 工作项管理 → 详情页布局」加入字段（不在布局中的附件无法在界面删除）。这里不改流程、布局、工作项数据，不发起审核或扣费。需要门禁时，管理员另在节点表单放结论卡片，设置“PPAP 审核结论 等于 符合”的流转条件；已有工作项模板另行升级。
 

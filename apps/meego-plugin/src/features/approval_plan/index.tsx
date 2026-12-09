@@ -149,7 +149,7 @@ function ApprovalPlan() {
         <div className="plan-row">
           <strong>{approval.scope === 'space' ? '整个空间' : approval.work_item_url
             ? <HostLink href={approval.work_item_url}>{itemName(approval)}</HostLink> : itemName(approval)}{approval.scope === 'submission' && '（单次提交）'}</strong>
-          <span>{approval.max_audits === null ? `已审核 ${approval.used_audits} 次，不设上限` : `已审核 ${approval.used_audits} / ${approval.max_audits} 次`}</span>
+          <span>{approval.scope === 'submission' ? '尚未开始审核' : approval.max_audits === null ? `已审核 ${approval.used_audits} 次，不设上限` : `已审核 ${approval.used_audits} / ${approval.max_audits} 次`}</span>
           <span>{approval.approved_by || '企业成员'} 于 {day(approval.approved_at)} 批准</span>
           <Button disabled={busy} onClick={() => void withdraw(approval)}>撤回</Button>
         </div>
