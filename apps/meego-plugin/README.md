@@ -30,7 +30,7 @@ lpm ai docs --site-domain https://project.feishu.cn "x-auth-mode 强制鉴权"  
 它返回相关文档片段、标题和链接；结论引用返回的链接，文档没写的不推断。已核实并被本集成依赖的规则：
 
 - **资源访问**：接口能否读写同时取决于插件是否申请了对应权限、空间是否安装了该版本插件、用户本人对该空间或数据是否有访问或编辑权限。空间管理员身份不在条件里。[权限管理](https://project.feishu.cn/b/helpcenter/1p8d7djs/5bkub0oc)
-- **两种凭证**：用户凭证（`user_access_token`）始终按本人权限校验。插件凭证加 `X-User-Key` 时，写接口按本人校验；部分只读接口默认为兼容模式，可能返回该用户无权读取的内容，带 `x-auth-mode: 1` 才严格校验。受影响的接口包括工作项查询、评论查询、流程查询和字段元数据，完整清单见 [x-auth-mode 模式说明](https://project.feishu.cn/b/helpcenter/1p8d7djs/x7bjo7aw)。
+- **两种凭证**：用户凭证（`user_access_token`）始终按本人权限校验。插件凭证加 `X-User-Key` 时，写接口按本人校验；部分只读接口默认为兼容模式，可能返回该用户无权读取的内容，带 `x-auth-mode: 1` 才严格校验；本集成以某人身份发出的请求一律带这个请求头（`MeegoClient.person_headers`）。受影响的接口包括工作项查询、评论查询、流程查询和字段元数据，完整清单见 [x-auth-mode 模式说明](https://project.feishu.cn/b/helpcenter/1p8d7djs/x7bjo7aw)。
 - **换取身份**：授权码换回用户凭证、14 天有效的刷新凭证、`user_key` 和用户所属租户 `saas_tenant_key`。[获取访问凭证](https://project.feishu.cn/b/helpcenter/1p8d7djs/4id4bvnf)
 - **用户状态**：`initialized` 初始（未登录过）、`activated` 使用中、`frozen` 冻结、`resigned` 离职；查用户详情用插件凭证时不需要 `X-User-Key`。状态与是否外部成员、是否管理员无关。[获取用户详情](https://project.feishu.cn/b/helpcenter/1p8d7djs/xqbea3rp)
 - **外部成员**：其他企业的人经“企业互联”进入主企业开放的空间，占用主企业席位，须是飞书企业用户；在空间成员里带“外部”标签，可按用户组和工作项角色授权。仅旗舰版和行业专版可用。[企业互联](https://project.feishu.cn/b/helpcenter/1ykiuvvj/1d4ogm3x)
@@ -85,7 +85,7 @@ API 进程的配置（见 `.env.example`；值记在仓库根目录不入 Git �
 - `PPAP_MEEGO_PLUGINS`：客户自建插件的凭据，JSON 的“插件 ID → Secret”。删掉插件条目会使该插件的连接失效。
 - `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS`：企业自建插件的字段配置登记，JSON 的“插件 ID → `{"meego_tenant_key":"saas_…","project_key":"…","ppap_tenant_key":"…"}`”。登记已授权的飞书项目租户、空间和批准该空间接入的 PPAP 企业。配置页校验飞书返回的项目租户、当前空间、企业放行名单及空间管理员。线上由 API 从 `ppap-current` ConfigMap 读取。
 - 配置页要求飞书项目账号为 `activated`。已登记的安装也接受 `initialized` 的空间管理员，仍须通过飞书授权码、项目租户及实时管理员校验。`frozen`、`resigned` 和其他状态均拒绝。
-- UAES UAT 安装启用 `allow_initialized_tab`。页签从登记解析企业，保留本人连接 PPAP 和原有业务权限校验。`initialized` 账号通过有效授权码和实时空间管理员校验后才可进入；各阶段继续校验管理员身份及具体工作项权限，范围限于登记空间。
+- UAES UAT 安装启用 `allow_initialized_tab`。页签从登记解析企业，保留本人连接 PPAP 和原有业务权限校验。进入页签不要求空间管理员（#388）：凭有效授权码即可，`initialized` 账号同样接受，只拒绝 `frozen`、`resigned` 和其他状态；每次读写由飞书项目按本人对该工作项的权限校验，范围限于登记空间。撤销登记后，`initialized` 账号已有的页签会话立即失效。
 - 其他插件内连接 PPAP 时，通过飞书项目的“获取安装企业信息”查询企业，员工须用同一企业的飞书账号登录 PPAP 确认连接。查不到时，页签提示无法确认所属企业，日志事件为 `meego_tenant_unknown`。[租户查询说明](https://project.feishu.cn/b/helpcenter/1p8d7djs/x86fpblb)
 - `PPAP_MEEGO_TENANT_OVERRIDES`：例外，“飞书项目租户 → 飞书企业”的 JSON，命中时不再查询。只用于我们自己的演示空间：Meego大厂的测试空间记在海岸线下，资料进入海岸线的 PPAP。客户企业不加例外。
 - `PPAP_CURRENT_TENANT_ALLOWLIST` 非空时，该企业必须在名单中，这就是放行开关；不在名单时日志事件 `meego_tenant_not_allowed` 带有飞书企业 key，加进名单即放行。

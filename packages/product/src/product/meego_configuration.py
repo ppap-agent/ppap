@@ -21,7 +21,7 @@ class MeegoConfiguration:
         try:
             response = self.client.http.get(
                 self.client.base + f"/open_api/{p}/work_item/all-types",
-                headers={"X-Plugin-Token": self.client.plugin_token(), "X-User-Key": self.user_key},
+                headers=self.client.person_headers(self.user_key),
                 timeout=TIMEOUT,
             )
         except httpx.HTTPError:

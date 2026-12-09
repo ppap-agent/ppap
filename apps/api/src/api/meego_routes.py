@@ -27,12 +27,16 @@ from product.logs import emit
 from product.meego import MAX_DOWNLOAD_BYTES, MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item, work_item_url
 from product.meego_configuration import MeegoConfiguration
 from product.meego_writeback import CONCLUSION_LABEL, conclusion_option, legacy_report_names, marker, report_names, summary, task_link
-from product.store.meego import ADMIN_HOST_PREFIX, MeegoConnectError, MeegoStore
+from product.store.meego import REGISTERED_HOST_PREFIX, MeegoConnectError, MeegoStore
 from product.store.store import _as_uuid
 from product.writeback_targets import MeegoFirstTaskExists
 
 from api.access import object_denied
 from api.mcp_auth import page
+
+# In a registered installation only a frozen or resigned account is refused; "initialized" is a profile
+# state some signed-in external members keep, not a sign-in failure (apps/meego-plugin/README.md).
+TAB_STATUSES = ("activated", "initialized")
 
 CONNECT_MESSAGES = {
     "connect_ticket_invalid": "连接链接无效。请回到飞书项目重新点击“连接 PPAP”。",
@@ -69,10 +73,15 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         installation = settings.meego_configuration_installations.get(plugin_id)
         return installation if installation and installation.allow_initialized_tab else None
 
-    def check_tab_identity(binding: dict, enterprise: str, *, requires_admin: bool = False) -> str | None:
+    def check_tab_identity(binding: dict, enterprise: str, *, registered_only: bool = False) -> str | None:
+        """A registered installation's space, for a person who is not frozen or resigned.
+
+        Being a space administrator is not required (#388): each read and write is checked by
+        Feishu Project against this person's own rights on the work item.
+        """
         installation = tab_installation(binding["plugin_id"])
         if installation is None:
-            if requires_admin:
+            if registered_only:
                 raise MeegoError("meego_access_denied")
             return None
         if (
@@ -82,16 +91,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             or not settings.meego_plugin_secret_for(binding["plugin_id"])
         ):
             raise MeegoError("meego_access_denied")
-        client = client_of(binding["plugin_id"])
-        user_key = binding["user_key"]
-        profile = client.user(user_key, allowed_statuses=("activated", "initialized"))
-        if requires_admin or profile["status"] == "initialized":
-            client.administered_space(user_key, installation.project_key)
+        client_of(binding["plugin_id"]).user(binding["user_key"], allowed_statuses=TAB_STATUSES)
         return installation.project_key
 
     def validate_host_session(raw: str, session: Session, binding: dict) -> bool:
         try:
-            binding["project_key"] = check_tab_identity(binding, session.principal.tenant_key, requires_admin=raw.startswith(ADMIN_HOST_PREFIX))
+            binding["project_key"] = check_tab_identity(binding, session.principal.tenant_key, registered_only=raw.startswith(REGISTERED_HOST_PREFIX))
         except MeegoError as exc:
             emit("meego_host_access_denied", level=logging.WARNING, code=exc.code)
             return False
@@ -199,8 +204,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if ai_node:
                 user = ai_client.exchange_code(code, profile=client)
             else:
-                statuses = ("activated", "initialized") if installation else None
-                user = client.exchange_code(code, allowed_statuses=statuses)
+                user = client.exchange_code(code, allowed_statuses=TAB_STATUSES if installation else None)
         except MeegoError as exc:
             emit("meego_auth_failed", level=logging.WARNING, code=exc.code)
             return JSONResponse({"error": "meego_auth_failed"}, status_code=502 if exc.code == "meego_unavailable" else 401)
@@ -209,8 +213,6 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if installation:
                 if user.tenant_key != installation.meego_tenant_key:
                     return JSONResponse({"error": "meego_access_denied"}, status_code=403)
-                if user.status == "initialized":
-                    client.administered_space(user.user_key, installation.project_key)
                 feishu_tenant = installation.ppap_tenant_key
             else:
                 feishu_tenant = str(settings.meego_tenant_overrides.get(user.tenant_key) or "").strip() or client.feishu_tenant(user.tenant_key)
@@ -231,7 +233,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             binding = None
         if binding is not None:
             try:
-                raw, expires_at = meego.create_host_session(binding, requires_space_admin=user.status == "initialized")
+                raw, expires_at = meego.create_host_session(binding, registered_only=user.status == "initialized")
                 loaded = meego.load_host_session(raw)
                 if loaded is not None:
                     session, _ = loaded

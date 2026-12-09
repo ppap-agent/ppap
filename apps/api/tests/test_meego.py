@@ -85,6 +85,8 @@ class FakeMeego:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         body = json.loads(request.content or b"{}") if request.method == "POST" and "json" in request.headers.get("content-type", "") else {}
+        # Acting as a person always asks Feishu Project for strict per-person read checks (#388).
+        assert not request.headers.get("X-User-Key") or request.headers.get("x-auth-mode") == "1"
         if path == "/open-apis/authen/v1/user_info":
             data = self.browser_identities.get(request.headers.get("Authorization", ""), {"tenant_key": self.enterprise, "open_id": "unverified"})
             return httpx.Response(200, json={"code": 0, "data": data})
@@ -1586,6 +1588,7 @@ class FieldDefinitionHost(FakeMeego):
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         body = json.loads(request.content or b"{}") if request.method == "POST" else {}
+        assert not request.headers.get("X-User-Key") or request.headers.get("x-auth-mode") == "1"
         if path == "/open_api/projects/detail":
             project = body["project_keys"][0]
             assert body["user_key"] == self.user_key == request.headers["X-User-Key"]
@@ -1683,10 +1686,11 @@ def test_enterprise_plugin_configuration_uses_only_its_registered_installation(a
         assert project_reads == [["A"], ["A"]] and len(host.writes) == 3 and set(host.code_tokens) == {"c-token"}
 
 
-def test_initialized_tab_preserves_live_uaes_admin_and_work_item_authority(auth_store_factory):
+def test_registered_tab_admits_non_admins_under_their_own_work_item_rights(auth_store_factory):
     host = FieldDefinitionHost()
     host.plugin_token = "c-token"
     host.user_status = "initialized"
+    host.space_admin = False
     host.definitions = [{"field_key": "field_files", "field_alias": "ppap_files", "field_type_key": "multi_file", "field_name": "PPAP 资料"}]
     settings = settings_for(
         meego_plugins={CUSTOMER_PLUGIN: "customer-secret"},
@@ -1700,14 +1704,12 @@ def test_initialized_tab_preserves_live_uaes_admin_and_work_item_authority(auth_
     auth = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN}
 
     def route(request: httpx.Request) -> httpx.Response:
-        assert request.url.path not in {"/open_api/commercial/tenant", "/open_api/B/work_item/story/query"}
+        # The tab never asks who administers the space: the person's rights on the work item decide.
+        assert request.url.path not in {"/open_api/commercial/tenant", "/open_api/B/work_item/story/query", "/open_api/projects/detail"}
         return host(request)
 
     with httpx.Client(transport=httpx.MockTransport(route)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         assert client.post(session, json={**auth, "code": "bad-code"}).status_code == 401
-        host.space_admin = False
-        assert client.post(session, json=auth).status_code == 403
-        host.space_admin = True
         tenant = host.tenant
         host.tenant = "saas_other"
         assert client.post(session, json=auth).status_code == 403
@@ -1730,10 +1732,9 @@ def test_initialized_tab_preserves_live_uaes_admin_and_work_item_authority(auth_
         host.deny_work_item = True
         assert client.get(prefix + "/summary", headers=headers).status_code == 403
         host.deny_work_item = False
-        host.space_admin = False
-        assert client.get(prefix + "/files", headers=headers).status_code == 401
-        assert client.get("/audit-tasks", headers=headers).status_code == 401
-        host.space_admin = True
+        for status in ("activated", "initialized"):
+            host.user_status = status
+            assert client.get(prefix + "/files", headers=headers).status_code == 200
         for status in ("frozen", "resigned", "", "unknown"):
             host.user_status = status
             assert client.post(session, json=auth).status_code == 401

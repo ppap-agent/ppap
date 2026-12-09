@@ -21,7 +21,8 @@ from product.meego import WorkItemRef
 
 TICKET_TTL = timedelta(minutes=10)
 HOST_SESSION_TTL = timedelta(hours=2)
-ADMIN_HOST_PREFIX = "meego-admin:"
+# A session that only a registered installation admits; it ends at once when the registration is withdrawn.
+REGISTERED_HOST_PREFIX = "meego-registered:"
 
 
 def _now() -> datetime:
@@ -155,10 +156,10 @@ class MeegoStore:
                 (principal.tenant_id, principal.user_id),
             ).fetchall()
 
-    def create_host_session(self, binding: dict, *, requires_space_admin: bool = False) -> tuple[str, datetime]:
+    def create_host_session(self, binding: dict, *, registered_only: bool = False) -> tuple[str, datetime]:
         raw = new_token()
-        if requires_space_admin:
-            raw = ADMIN_HOST_PREFIX + raw
+        if registered_only:
+            raw = REGISTERED_HOST_PREFIX + raw
         expires_at = _now() + HOST_SESSION_TTL
         bound = binding.get("refresh_expires_at") if binding.get("refreshable") else binding.get("access_expires_at")
         if bound is not None and bound < expires_at:

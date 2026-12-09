@@ -1,7 +1,10 @@
 """Feishu Project (Meego) OpenAPI client for the plugin host.
 
 Every work-item call carries the plugin token plus the bound person's
-``X-User-Key``, so Meego applies that person's own space and object rights.
+``X-User-Key`` and ``x-auth-mode: 1``, so Meego applies that person's own space
+and object rights. Without the mode header some reads fall back to a compatible
+mode that may return what the person cannot see:
+https://project.feishu.cn/b/helpcenter/1p8d7djs/x7bjo7aw
 """
 
 from __future__ import annotations
@@ -145,10 +148,13 @@ class MeegoClient:
             self._tokens[key] = (token, time.monotonic() + expire)
         return token
 
+    def person_headers(self, user_key: str) -> dict[str, str]:
+        """Plugin token used as this person, with reads strictly limited to what they may see."""
+        return {"X-Plugin-Token": self.plugin_token(), "X-User-Key": user_key, "x-auth-mode": "1"}
+
     def _post(self, path: str, body: dict, user_key: str, stage: str, *, timeout=TIMEOUT) -> dict:
-        headers = {"X-Plugin-Token": self.plugin_token(), "Content-Type": "application/json"}
-        if user_key:
-            headers["X-User-Key"] = user_key
+        headers = self.person_headers(user_key) if user_key else {"X-Plugin-Token": self.plugin_token()}
+        headers["Content-Type"] = "application/json"
         try:
             response = self.http.post(self.base + path, json=body, headers=headers, timeout=timeout)
         except (httpx.ConnectError, httpx.ConnectTimeout):
@@ -277,7 +283,7 @@ class MeegoClient:
         return {"name": str(row.get("name") or ""), "files": files, "attachment_field_keys": [source] if source else []}
 
     def download(self, user_key: str, item: WorkItemRef, uid: str) -> bytes:
-        headers = {"X-Plugin-Token": self.plugin_token(), "X-User-Key": user_key, "Content-Type": "application/json"}
+        headers = {**self.person_headers(user_key), "Content-Type": "application/json"}
         url = f"{self.base}/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}/file/download"
         try:
             with self.http.stream("POST", url, json={"uuid": uid}, headers=headers, timeout=DOWNLOAD_TIMEOUT) as response:
@@ -296,7 +302,7 @@ class MeegoClient:
         return b"".join(chunks)
 
     def _put(self, path: str, body: dict, user_key: str, stage: str) -> dict:
-        headers = {"X-Plugin-Token": self.plugin_token(), "X-User-Key": user_key, "Content-Type": "application/json"}
+        headers = {**self.person_headers(user_key), "Content-Type": "application/json"}
         try:
             response = self.http.put(self.base + path, json=body, headers=headers, timeout=TIMEOUT)
         except (httpx.ConnectError, httpx.ConnectTimeout):
@@ -380,7 +386,7 @@ class MeegoClient:
 
     def upload_file(self, user_key: str, item: WorkItemRef, field_key: str, name: str, content: bytes, content_type: str) -> None:
         """Append one file to an attachment field."""
-        headers = {"X-Plugin-Token": self.plugin_token(), "X-User-Key": user_key}
+        headers = self.person_headers(user_key)
         url = f"{self.base}/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}/file/upload"
         try:
             response = self.http.post(url, headers=headers, data={"field_key": field_key}, files={"file": (name, content, content_type)}, timeout=UPLOAD_TIMEOUT)
