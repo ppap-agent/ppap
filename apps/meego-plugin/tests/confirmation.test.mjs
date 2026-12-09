@@ -106,3 +106,19 @@ test('an accepted receipt carrying a different frozen scope, exclusion reason or
     assert.equal((await readAcceptance({read, send:noWrite}, draft, 'request')).state, 'unknown');
   }
 });
+test('a submission waiting for approval is neither an acceptance nor an unknown receipt, and is sent once per basis', async () => {
+  const sent = [];
+  const waiting = id => ({ ...draft, submission: { id, state: 'waiting', input_revision: draft.input_revision, target_count: 1, points: 500 } });
+  const api = { read: async () => draft, send: async (_, id) => { sent.push(id); return waiting(id); } };
+  const first = await confirmScope(draft, api, ready);
+  assert.equal(first.state, 'submitted');
+  assert.equal((await confirmScope(waiting(sent[0]), { ...api, read: async () => waiting(sent[0]) }, ready)).state, 'submitted');
+  assert.equal(sent[0], sent[1]);
+  // The lost reply of a submission is read back like any other receipt.
+  assert.equal((await readAcceptance({ read: async () => waiting(sent[0]), send: noWrite }, draft, sent[0])).state, 'submitted');
+  // Covered by an approval but no longer acceptable as submitted: the person is told why, not that it is still waiting.
+  const refused = { ...draft, submission: { ...waiting(sent[0]).submission, state: 'rejected', reason: 'meego_material_changed' } };
+  const result = await readAcceptance({ read: async () => refused, send: noWrite }, draft, sent[0]);
+  assert.equal(result.state, 'changed');
+  assert.match(result.message, /附件有变化/);
+});

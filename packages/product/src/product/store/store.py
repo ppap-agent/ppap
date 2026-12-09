@@ -88,6 +88,7 @@ from product.rules import (
 )
 from product.settings import Settings
 from product.storage import S3Objects
+from product.store.meego_approvals import ApprovalRequired, submission_of
 from product.store.provider_auth import ProviderAuthStore, create_authorization
 from product.store.task_view import file_round_audit, has_execution_error, report_eligible, round_file_audits, round_read_view, task_round_view
 from product.store.upload_preparation import PREPARATION_KEY, normalize_preparation, preparation_inputs, validate_preparation_update
@@ -2043,7 +2044,10 @@ class AuthStore:
         expected_confirmation_basis_digest: str | None = None,
         require_confirmation_basis: bool = False,
         check_meego_materials: Callable[[str, set[str]], None] | None = None,
+        approval=None,
     ) -> dict:
+        """``approval`` gates a submission made with the Feishu Project identity alone (#388): it is accepted
+        under an approval of the enterprise, or left waiting for one with nothing accepted or charged."""
         parsed_task, key = _as_uuid(task_id), _as_uuid(request_id)
         if not parsed_task or not key or type(expected_revision) is not int or expected_revision < 0:
             raise ValueError("invalid_task_confirmation")
@@ -2081,7 +2085,14 @@ class AuthStore:
                         expected_confirmation_basis_digest=expected_confirmation_basis_digest,
                         require_confirmation_basis=require_confirmation_basis,
                         check_meego_materials=check_meego_materials,
+                        approval=approval,
                     )
+            except ApprovalRequired as uncovered:
+                if approval is None:
+                    raise
+                # Everything about the submission was checked as for an acceptance; only the enterprise's approval is missing.
+                approval.wait(conn, principal, key, parsed_task, expected_revision, expected_confirmation_basis_digest, uncovered.object_ref, uncovered.target_count)
+                return self._recognition_public(conn, principal, parsed_task)
             except ValueError as error:
                 reasons = {
                     "task_confirmation_changed": "审核依据已更新，本次未受理。请刷新并核对后重新确认。",
@@ -2447,6 +2458,10 @@ class AuthStore:
             confirmation = self._task_confirmation_receipt(conn, principal, task_id)
             if confirmation:
                 task["acceptance"] = confirmation
+            # Submitted from a Feishu Project space and not accepted: waiting for the enterprise's approval, or closed (#388).
+            submission = submission_of(conn, principal.tenant_id, task_id)
+            if submission:
+                task["submission"] = submission
         if accepted:
             task["acceptance"] = {"request_id": accepted[1], "state": "accepted", "reason": None}
             task["updated_at"] = max(updated, accepted[2]).isoformat()
@@ -4148,6 +4163,7 @@ class AuthStore:
         expected_confirmation_basis_digest: str | None = None,
         require_confirmation_basis: bool = False,
         check_meego_materials: Callable[[str, set[str]], None] | None = None,
+        approval=None,
     ) -> dict:
         # Serialize one tenant/key before reading existing acceptance, including
         # competing requests from different tasks. Hash collisions only serialize.
@@ -4261,10 +4277,18 @@ class AuthStore:
         if deep_mode:
             # Standard payloads stay byte-identical; only deep jobs name a mode.
             execution_payload["analysis_mode"] = "deep"
+        target_count = sum(1 for item in prepared if item["role"] == "target")
+        payer = principal.user_id
         if principal.provider == PROVIDER_MEEGO:
-            # Submitting is not spending: nothing is accepted until the enterprise approves it (#388).
-            raise ValueError("approval_required")
-        self._check_usage_policy(conn, principal, usage_policy, audit_usage_points(sum(1 for item in prepared if item["role"] == "target")))
+            # Submitting is not spending (#388): the enterprise's approval decides, and its approver owns the usage.
+            # Eligibility was confirmed when the approval was given; it is not asked again per submission.
+            object_ref = target["object_ref"] if target and target["provider"] == "meego" else ""
+            covered = approval.cover(conn, principal, key, object_ref) if approval is not None and object_ref and basis_ready else None
+            if covered is None:
+                raise ApprovalRequired(object_ref, target_count)
+            payer = covered
+        else:
+            self._check_usage_policy(conn, principal, usage_policy, audit_usage_points(target_count))
         # The task as confirmed, read before unmatched files left the audit.
         precheck = self._freeze_precheck(principal, task)
         job_id = str(uuid.uuid4())
@@ -4324,7 +4348,9 @@ class AuthStore:
             ),
         )
         conn.execute("UPDATE product.audit_drafts SET status = %s, updated_at = now() WHERE id = %s", (DRAFT_ACCEPTED, task_id))
-        self._record_round_usage(conn, principal, round_id, prepared)
+        self._record_round_usage(conn, principal.tenant_id, payer, round_id, prepared)
+        if principal.provider == PROVIDER_MEEGO:
+            approval.accepted(conn, principal, key, task_id, task_revision, str(basis), object_ref, target_count, round_id)
         self._queue_task_notification(conn, task_id, "started", round_id)
         return cast(dict, self._round_public(conn, round_id))
 
@@ -4368,15 +4394,16 @@ class AuthStore:
         if partner.user_quota < max(0, int(charge_points) - remaining):
             raise ValueError("usage_balance_empty")
 
-    def _record_round_usage(self, conn, principal, round_id, prepared) -> None:
+    def _record_round_usage(self, conn, tenant_id: str, user_id: str, round_id, prepared) -> None:
+        """``user_id`` owns the usage: the person who confirmed, or the approver of a submission accepted under an approval."""
         if not self.settings.usage_charge_enabled:
             return
         item_id = self.settings.feishu_ai_item_id.strip()
-        if not item_id or principal.provider != PROVIDER_FEISHU:
+        if not item_id:
             raise ValueError("usage_quota_unavailable")
-        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("usage:" + principal.tenant_id + ":" + item_id,))
-        consumed = self._trial_ledger_consumed(conn, principal.tenant_id, item_id)
-        remaining = remaining_trial_points(self._trial_quota(conn, principal.tenant_id), consumed)
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("usage:" + tenant_id + ":" + item_id,))
+        consumed = self._trial_ledger_consumed(conn, tenant_id, item_id)
+        remaining = remaining_trial_points(self._trial_quota(conn, tenant_id), consumed)
         for row in prepared:
             if row["role"] != "target":
                 continue
@@ -4389,8 +4416,8 @@ class AuthStore:
                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (
                         str(uuid.uuid4()),
-                        principal.tenant_id,
-                        principal.user_id,
+                        tenant_id,
+                        user_id,
                         item_id,
                         amount,
                         trial,

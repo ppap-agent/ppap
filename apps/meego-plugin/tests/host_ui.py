@@ -527,7 +527,7 @@ def test_a_member_without_a_ppap_account_sees_the_work_item_and_may_connect_one(
         expect(page.get_by_role("button", name="查看本轮进度")).to_be_visible()
         note = page.get_by_label("当前身份")
         expect(note).to_contain_text("飞书项目身份")
-        expect(note).to_contain_text("需要空间所属企业批准")
+        expect(note).to_contain_text("由空间所属企业批准后开始")
         assert ("POST", "/integrations/meego/connect-link") not in case.calls
         # Connecting a PPAP account is the person's own later step; the link is asked for only then.
         note.get_by_role("button", name="连接 PPAP 账号").click()
@@ -537,6 +537,65 @@ def test_a_member_without_a_ppap_account_sees_the_work_item_and_may_connect_one(
         note.get_by_role("button", name="我已完成连接").click()
         expect(page.get_by_label("当前身份")).to_have_count(0)
         expect(page.get_by_role("button", name="查看本轮进度")).to_be_visible()
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_a_member_submits_and_sees_it_wait_for_the_enterprises_approval(browser, dist):
+    page = host_page(browser, 375)
+    sent = []
+
+    class Submitting(WorkItem):
+        def response(self, route):
+            request = route.request
+            url = urlsplit(request.url)
+            path = url.path.removeprefix("/ppap")
+            if url.hostname != "ppap.icoastline.com" or request.method == "OPTIONS":
+                return super().response(route)
+            headers = {"Access-Control-Allow-Origin": HOST}
+            if path == "/audit-tasks/task-new/precheck":
+                return route.fulfill(json={"conclusion": "not_run", "files": [], "blocks": [], "warnings": []}, headers=headers)
+            if path == "/integrations/feishu/usage/quota":
+                # A member has no Feishu authorization of their own: the enterprise's eligibility is not theirs to ask.
+                return route.fulfill(status=409, json={"error": "usage_quota_unavailable"}, headers=headers)
+            if path == "/audit-tasks/task-new" and request.method == "GET":
+                return route.fulfill(json=self.active_details["task"], headers=headers)
+            if path == "/audit-tasks/task-new/confirm":
+                sent.append(request.post_data_json)
+                submission = {"id": sent[-1]["request_id"], "state": "waiting", "reason": None, "input_revision": 2, "target_count": 1, "points": 500, "submitted_at": "2026-12-09T08:00:00Z"}
+                self.active_details["task"]["submission"] = submission
+                self.summary["active"]["submission"] = submission
+                return route.fulfill(status=202, json=self.active_details["task"], headers=headers)
+            return super().response(route)
+
+    try:
+        case = Submitting(page, dist, active=False)
+        case.identity = "meego"
+        active = {**synthetic_round("task-new", None, active=True), "state": "pending_confirm", "creator": {"name": "我", "mine": True}}
+        case.summary.update(last=None, active=active)
+        case.live_files = [{"uid": "plan-uid", "name": "控制计划.xlsx", "field_key": "material", "size": 3}]
+        rule = {"id": "rule-1", "title": "控制计划", "body": {}}
+        row = {
+            "file": {"id": "plan-version", "file_id": "plan-file", "original_filename": "控制计划.xlsx"},
+            "selection": "selected",
+            "validation_id": "plan-check",
+            "validation": {"state": "valid"},
+            "match": {"state": "matched", "rule": rule, "document_type": "控制计划", "metadata": {}},
+        }
+        scope = {"target_file_version_ids": ["plan-version"], "reference_file_version_ids": [], "excluded_files": []}
+        task = {**active, "files": [row], "customer_preference": "UAES", "input_revision": 2, "completion_reason": None, "confirmation_basis_digest": "a" * 64, "confirmation_scope": scope}
+        case.active_details = {"task": task, "sources": {"plan-version": "plan-uid"}, "release": None}
+        case.open()
+        page.get_by_role("button", name="核对并确认", exact=True).click()
+        expect(page.get_by_text("提交不扣点。企业批准后才开始审核。")).to_be_visible()
+        page.get_by_role("button", name="提交审核", exact=True).click()
+        # Submitted is not started: the person is told who decides next, and cannot send it twice.
+        expect(page.get_by_text("已提交 1 份资料（500 点），等待企业批准。批准后会自动开始审核。")).to_be_visible()
+        expect(page.get_by_role("button", name="已提交", exact=True)).to_be_disabled()
+        expect(page.get_by_role("button", name="确认并开始审核")).to_have_count(0)
+        expect(page.locator("body")).to_contain_text("本轮已提交，等待企业批准")
+        assert [(command["expected_revision"], command["expected_confirmation_basis_digest"]) for command in sent] == [(2, "a" * 64)]
         case.checked()
     finally:
         page.close()

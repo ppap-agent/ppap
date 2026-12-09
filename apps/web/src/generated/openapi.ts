@@ -3017,6 +3017,29 @@ export interface components {
             targets: components["schemas"]["AuditShareTarget"][];
         };
         /**
+         * AuditSubmission
+         * @description A task submitted from a Feishu Project space with the Feishu Project identity alone: accepted only under an approval of the enterprise.
+         */
+        AuditSubmission: {
+            /** Id */
+            id: string;
+            /** Input Revision */
+            input_revision: number;
+            /** Points */
+            points: number;
+            /** Reason */
+            reason: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "waiting" | "accepted" | "replaced" | "rejected";
+            /** Submitted At */
+            submitted_at: string;
+            /** Target Count */
+            target_count: number;
+        };
+        /**
          * AuditSupportInfo
          * @description Current confirmed service configuration, not invented fallback contacts.
          */
@@ -3106,6 +3129,7 @@ export interface components {
              * @enum {string}
              */
             state: "matching" | "pending_confirm" | "reviewing" | "completed";
+            submission?: components["schemas"]["AuditSubmission"];
             /** Successor Tasks */
             successor_tasks?: components["schemas"]["RelatedAuditTask"][];
             /** Updated At */

@@ -81,6 +81,8 @@ class FakeMeego:
         self.union_lookups: list[dict] = []
         self.deny_work_item = False
         self.plugin_token = "p-token"
+        # People of the space other than the one acting now: PPAP may read a work item as them while they are away (#388).
+        self.others: set[str] = set()
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -130,7 +132,7 @@ class FakeMeego:
         if path == "/open_api/user/query":
             return httpx.Response(200, json={"err_code": 0, "data": [{"user_key": self.user_key, "name_cn": "飞书项目用户", "status": self.user_status, "out_id": "on_x"}]})
         if path.endswith("/work_item/story/query"):
-            assert request.headers.get("X-User-Key") == self.user_key
+            assert request.headers.get("X-User-Key") in {self.user_key, *self.others}
             if self.deny_work_item:
                 return httpx.Response(403, json={"err_code": 30005})
             fields = [{"field_key": "field_files", "field_type_key": "multi_file", "field_alias": "", "field_name": "附件", "field_value": self.files}]
@@ -1605,7 +1607,7 @@ class FieldDefinitionHost(FakeMeego):
             types = [{"type_key": k, "name": k, "is_disable": enabled} for k, enabled in (("story", 2), ("issue", 2), ("retired", 1))]
             return httpx.Response(200, json={"data": types})
         if path == "/open_api/A/field/all":
-            assert request.headers["X-User-Key"] == self.user_key and body == {"work_item_type_key": "story"}
+            assert request.headers["X-User-Key"] in {self.user_key, *self.others} and body == {"work_item_type_key": "story"}
             self.scope_reads.append(body)
             return httpx.Response(200, json={"data": self.definitions})
         if path == "/open_api/A/field/story/create":
@@ -1851,8 +1853,8 @@ def test_a_registered_member_needs_no_ppap_account_to_see_and_prepare_but_cannot
 
         # Submitting is not spending: nothing is accepted or charged until the enterprise approves.
         command = {"expected_revision": task["input_revision"], "expected_confirmation_basis_digest": task["confirmation_basis_digest"], "request_id": str(uuid.uuid4())}
-        refused = client.post(task_path + "/confirm", json=command, headers=member)
-        assert refused.status_code == 409 and refused.json() == {"error": "approval_required"}, refused.text
+        submitted = client.post(task_path + "/confirm", json=command, headers=member)
+        assert submitted.status_code == 202 and submitted.json()["submission"]["state"] == "waiting", submitted.text
         with seed._conn() as conn:
             for table in ("audit_rounds", "usage_events"):
                 assert conn.execute(f"SELECT COUNT(*) FROM product.{table} WHERE tenant_id=%s", (owner.tenant_id,)).fetchone() == (0,)
@@ -1883,6 +1885,238 @@ def test_a_registered_member_needs_no_ppap_account_to_see_and_prepare_but_cannot
         assert again["identity"] == "meego"
         api.settings.meego_configuration_installations[CUSTOMER_PLUGIN].allow_initialized_tab = False
         assert client.get(item + "/summary", headers={"Authorization": "Bearer " + again["token"]}).status_code == 401
+
+
+def test_a_members_submission_is_accepted_only_under_the_enterprises_approval(auth_store_factory):
+    """#388: the supplier submits, the enterprise that pays approves, and the usage belongs to the approver."""
+    from io import BytesIO
+
+    from documents.ai import AIResult
+    from openpyxl import Workbook
+    from product import build_product_store
+    from product.rules import install_customer_presets
+    from product.seed_standard_suites import install_official_sources
+    from product.store.suites import SuiteStore, repository_leaves
+    from worker import process_claimed
+
+    host = FieldDefinitionHost()
+    host.plugin_token = "c-token"
+    host.space_admin = False
+    host.files[0]["name"] = "控制计划.xlsx"
+    host.definitions = [{"field_key": "field_files", "field_alias": "ppap_files", "field_type_key": "multi_file", "field_name": "PPAP 资料"}]
+    eligible = {"enabled": True}
+    eligibility_checks = []
+
+    def route(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/partner_ai/v1/tenant_ai_items/test-item"):
+            eligibility_checks.append(request.headers["Authorization"])
+            return httpx.Response(200, json={"code": 0, "data": {"tenant_ai_item": {"enabled": eligible["enabled"], "user_quota": 1000, "ai_package_purchased": True}}})
+        if path.endswith("/file/download"):
+            workbook = Workbook()
+            workbook.active.append(["控制计划", "零件号", "P-1"])
+            stream = BytesIO()
+            workbook.save(stream)
+            workbook.close()
+            return httpx.Response(200, content=stream.getvalue(), headers={"Content-Type": "application/octet-stream"})
+        return host(request)
+
+    def recognize(operation, **_):
+        return AIResult({"document_type": "控制计划"} if operation == "document_classification" else {"part_number": "P-1", "customer": "UAES"})
+
+    seed = auth_store_factory(
+        settings_for(
+            usage_charge_enabled=True,
+            feishu_ai_item_id="test-item",
+            git_sha="a" * 40,
+            meego_plugins={CUSTOMER_PLUGIN: "customer-secret"},
+            meego_configuration_installations={CUSTOMER_PLUGIN: {"meego_tenant_key": host.tenant, "project_key": "A", "ppap_tenant_key": host.enterprise, "allow_initialized_tab": True}},
+            current_tenant_allowlist=host.enterprise,
+        )
+    )
+    api = build_product_store(seed.settings, objects=seed.objects, role="api")
+    worker = build_product_store(seed.settings, objects=seed.objects, role="worker")
+    first, first_browser = feishu_login(api, host.enterprise, "first")
+    second, second_browser = feishu_login(api, host.enterprise, "second")
+    suites = SuiteStore(seed.settings, seed.objects, role="migrator")
+    leaves = repository_leaves()
+    plan = leaves["UAES:U08"]
+    install_official_sources(suites, [plan, *(leaves[key] for key in plan.related_suite_keys)])
+    with seed._conn() as conn:
+        install_customer_presets(conn, first.tenant_id)
+
+    supplier_key, first_key, second_key = host.user_key, str(uuid.uuid4().int)[:19], str(uuid.uuid4().int)[:19]
+    host.others = {supplier_key}
+    auth = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN}
+    item = "/integrations/meego/work-items/A/story/42"
+    approvals = "/integrations/meego/spaces/A/approvals"
+
+    def counts():
+        with seed._conn() as conn:
+            rounds = conn.execute("SELECT COUNT(*) FROM product.audit_rounds WHERE tenant_id=%s", (first.tenant_id,)).fetchone()[0]
+            usage = conn.execute("SELECT user_id::text, SUM(consumed_points) FROM product.usage_events WHERE tenant_id=%s GROUP BY 1", (first.tenant_id,)).fetchall()
+        return rounds, dict(usage)
+
+    with httpx.Client(transport=httpx.MockTransport(route)) as http, TestClient(create_app(api.settings, auth_store=api, http=http)) as client:
+
+        def acting(user_key):
+            host.user_key = user_key
+
+        def submit(task_path, headers, request_id=None):
+            task = client.get(task_path, headers=headers).json()
+            assert task["state"] == "pending_confirm" and task["confirmation_basis_digest"], task
+            command = {"expected_revision": task["input_revision"], "expected_confirmation_basis_digest": task["confirmation_basis_digest"], "request_id": request_id or str(uuid.uuid4())}
+            return client.post(task_path + "/confirm", json=command, headers=headers)
+
+        def finish(round_id):
+            job = worker.claim_job("complete")
+            assert job.kind == "audit" and job.round_id == round_id
+            assert worker.complete_job(job, "complete", {"findings": [], "coverage": {}}, "succeeded")
+            with seed._conn() as conn, conn.transaction():
+                conn.execute("UPDATE engine.jobs SET status='succeeded' WHERE audit_round_id=%s AND kind='report_pdf'", (round_id,))
+
+        # The supplier prepares and submits with the Feishu Project identity alone.
+        entered = client.post("/integrations/meego/session", json=auth).json()
+        assert entered["identity"] == "meego"
+        supplier = {"Authorization": "Bearer " + entered["token"]}
+        imported = client.post(
+            "/integrations/meego/files/import", json={"request_id": str(uuid.uuid4()), "project_key": "A", "work_item_type_key": "story", "work_item_id": "42", "uid": FILE_UID}, headers=supplier
+        )
+        assert imported.status_code == 201, imported.text
+        version = imported.json()
+        validation_id = str(uuid.uuid4())
+        assert client.post("/file-validations", json={"request_id": validation_id, "source_file_id": version["file_id"], "source_file_version_id": version["id"]}, headers=supplier).status_code == 202
+        process_claimed(worker, worker.claim_job("validate"), "validate")
+        file = {"file_version_id": version["id"], "validation_id": validation_id, "selection": "selected", "removal_reason": None}
+        created = client.post(item + "/tasks", json={"request_id": str(uuid.uuid4()), "customer_preference": "UAES", "files": [file]}, headers=supplier)
+        assert created.status_code == 202, created.text
+        task_path = "/audit-tasks/" + created.json()["id"]
+        process_claimed(worker, worker.claim_job("match-original"), "match-original", rule_ai=recognize)
+
+        waiting = submit(task_path, supplier)
+        assert waiting.status_code == 202, waiting.text
+        replaced = waiting.json()["submission"]
+        assert (replaced["state"], replaced["target_count"], replaced["points"]) == ("waiting", 1, 500)
+        # Submitting again replaces what waits; repeating a request changes nothing.
+        request_id = str(uuid.uuid4())
+        for _ in range(2):
+            again = submit(task_path, supplier, request_id)
+            assert again.status_code == 202 and again.json()["submission"]["id"] == request_id
+        with seed._conn() as conn:
+            states = conn.execute("SELECT id::text, state FROM product.meego_submissions WHERE tenant_id=%s", (first.tenant_id,)).fetchall()
+        assert dict(states) == {replaced["id"]: "replaced", request_id: "waiting"}
+        assert counts() == (0, {}) and eligibility_checks == []
+        assert client.get(item + "/summary", headers=supplier).json()["active"]["submission"]["state"] == "waiting"
+        assert client.get(item + "/tasks/" + created.json()["id"], headers=supplier).json()["task"]["submission"]["id"] == request_id
+        # Whoever cannot approve sees no submission and decides nothing.
+        assert client.get(approvals, headers=supplier).status_code == 403
+        assert client.post(approvals, json={"scope": "space"}, headers=supplier).status_code == 403
+        assert counts() == (0, {})
+
+        # A person of the enterprise with their own PPAP account sees what waits.
+        acting(first_key)
+        approver = {"Authorization": "Bearer " + connect(client, first_browser, CUSTOMER_PLUGIN)}
+        listed = client.get(approvals, headers=approver)
+        assert listed.status_code == 200, listed.text
+        assert listed.json()["approvals"] == [] and listed.json()["waiting_points"] == 500
+        (row,) = listed.json()["waiting"]
+        assert (row["id"], row["work_item"], row["submitted_by"], row["ordinal"], row["points"]) == (request_id, "A/story/42", "飞书项目用户", 1, 500)
+        assert client.get(approvals.replace("/A/", "/B/"), headers=approver).status_code == 403
+        assert client.post(approvals, json={"scope": "work_item", "target": "B/story/42"}, headers=approver).status_code == 400
+        assert client.post(approvals, json={"scope": "space", "max_audits": 0}, headers=approver).status_code == 400
+
+        # Eligibility is confirmed with the approver's own Feishu authorization, at approval.
+        eligible["enabled"] = False
+        refused = client.post(approvals, json={"scope": "submission", "target": request_id}, headers=approver)
+        assert refused.status_code == 409 and refused.json() == {"error": "usage_ai_disabled"}
+        assert eligibility_checks == ["Bearer user-access-first"] and counts() == (0, {})
+        eligible["enabled"] = True
+
+        # One submission: accepted as submitted, the supplier away; the usage is the approver's.
+        approved = client.post(approvals, json={"scope": "submission", "target": request_id}, headers=approver)
+        assert approved.status_code == 201, approved.text
+        assert approved.json()["waiting"] == [] and approved.json()["approval"]["approved_by"] == first.display_name
+        assert (approved.json()["approval"]["scope"], approved.json()["approval"]["used_audits"]) == ("submission", 1)
+        assert counts() == (1, {first.user_id: 500})
+        checks = len(eligibility_checks)
+        acting(supplier_key)
+        task = client.get(task_path, headers=supplier).json()
+        assert task["acceptance"]["state"] == "accepted" and task["creator"]["mine"], task
+        round_one = task["round_id"]
+        with seed._conn() as conn:
+            assert conn.execute("SELECT i.provider FROM product.audit_rounds r JOIN product.identities i ON i.user_id=r.created_by WHERE r.id=%s", (round_one,)).fetchone() == ("meego",)
+            assert conn.execute("SELECT state, round_id::text FROM product.meego_submissions WHERE id=%s", (request_id,)).fetchone() == ("accepted", round_one)
+        # A repeated request is the same acceptance.
+        assert submit_again(client, task_path, supplier, request_id, task) == round_one
+        assert counts() == (1, {first.user_id: 500})
+        finish(round_one)
+
+        def resubmit(previous):
+            acting(supplier_key)
+            started = client.post("/audit-tasks", json={"request_id": str(uuid.uuid4()), "predecessor_id": previous, "customer_preference": "UAES", "files": [file]}, headers=supplier)
+            assert started.status_code == 202, started.text
+            process_claimed(worker, worker.claim_job("match-reaudit"), "match-reaudit", rule_ai=recognize)
+            path = "/audit-tasks/" + started.json()["id"]
+            return path, submit(path, supplier)
+
+        # The single approval is used: the next submission waits again.
+        second_path, outcome = resubmit(round_one)
+        assert outcome.status_code == 202 and outcome.json()["submission"]["state"] == "waiting", outcome.text
+        assert counts() == (1, {first.user_id: 500})
+
+        # One work item, up to one audit: what waits is accepted, and the next one waits.
+        acting(first_key)
+        approved = client.post(approvals, json={"scope": "work_item", "target": "A/story/42", "max_audits": 1}, headers=approver)
+        assert approved.status_code == 201 and approved.json()["waiting"] == [], approved.text
+        by_work_item = approved.json()["approval"]
+        assert (by_work_item["max_audits"], by_work_item["used_audits"]) == (1, 1)
+        assert counts() == (2, {first.user_id: 1000})
+        acting(supplier_key)
+        round_two = client.get(second_path, headers=supplier).json()["round_id"]
+        finish(round_two)
+        third_path, outcome = resubmit(round_two)
+        assert outcome.status_code == 202 and outcome.json()["submission"]["state"] == "waiting", outcome.text
+        acting(first_key)
+        (row,) = client.get(approvals, headers=approver).json()["waiting"]
+        assert row["ordinal"] == 3
+        assert counts() == (2, {first.user_id: 1000})
+
+        # The approval is the enterprise's: another of its people withdraws it and approves the whole space.
+        acting(second_key)
+        other = {"Authorization": "Bearer " + connect(client, second_browser, CUSTOMER_PLUGIN)}
+        withdrawn = client.delete(approvals + "/" + by_work_item["id"], headers=other)
+        assert withdrawn.status_code == 200 and withdrawn.json()["approval"]["withdrawn_at"], withdrawn.text
+        assert [entry["scope"] for entry in withdrawn.json()["approvals"]] == ["submission"]
+        whole = client.post(approvals, json={"scope": "space"}, headers=other)
+        assert whole.status_code == 201 and whole.json()["waiting"] == [], whole.text
+        assert whole.json()["approval"]["approved_by"] == second.display_name
+        assert counts() == (3, {first.user_id: 1000, second.user_id: 500})
+
+        # Under the space's approval a submission is accepted at once, though the approver's PPAP connection has ended.
+        assert client.delete("/integrations/meego/connection", headers=other).json() == {"disconnected": True}
+        acting(supplier_key)
+        round_three = client.get(third_path, headers=supplier).json()["round_id"]
+        finish(round_three)
+        fourth_path, outcome = resubmit(round_three)
+        assert outcome.status_code == 201 and outcome.json()["acceptance"]["state"] == "accepted", outcome.text
+        assert counts() == (4, {first.user_id: 1000, second.user_id: 1000})
+        assert len(eligibility_checks) == checks + 2
+        finish(outcome.json()["round_id"])
+
+        # Withdrawn, nothing more is accepted.
+        acting(first_key)
+        space_approval = next(entry for entry in client.get(approvals, headers=approver).json()["approvals"] if entry["scope"] == "space")
+        assert client.delete(approvals + "/" + space_approval["id"], headers=approver).status_code == 200
+        _, outcome = resubmit(outcome.json()["round_id"])
+        assert outcome.status_code == 202 and outcome.json()["submission"]["state"] == "waiting", outcome.text
+        assert counts() == (4, {first.user_id: 1000, second.user_id: 1000})
+
+
+def submit_again(client, task_path, headers, request_id, task) -> str:
+    command = {"expected_revision": task["input_revision"], "expected_confirmation_basis_digest": task["confirmation_basis_digest"], "request_id": request_id}
+    replay = client.post(task_path + "/confirm", json=command, headers=headers)
+    assert replay.status_code == 201, replay.text
+    return replay.json()["round_id"]
 
 
 def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type_without_ppap_binding(auth_store_factory):

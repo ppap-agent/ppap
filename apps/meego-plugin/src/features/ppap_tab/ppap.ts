@@ -134,7 +134,7 @@ const errorText: Record<string, string> = {
   meego_access_denied: '你没有这个工作项的访问权限。',
   file_too_large: '附件超过 200 MB，无法导入。',
   connect_required: '连接已失效，请重新连接 PPAP。',
-  approval_required: '开始审核需要空间所属企业批准，批准功能即将开放。该企业的成员可以先连接自己的 PPAP 账号，再开始审核。',
+  approval_required: '开始审核需要空间所属企业批准。',
   already_connected: '你已经连接了 PPAP 账号，请刷新页面。',
   not_connected: '你还没有连接 PPAP 账号。',
   writeback_in_progress: '正在写回，请稍后刷新查看。',

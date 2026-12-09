@@ -7,8 +7,8 @@ import { currentTemplate, rememberedTemplate, rememberTemplate, templateName, te
 import type { RegisteredCustomer, Rule } from './ledger';
 import { checkerUnavailable, matchLabel, newerRuleOf, ruleName, ruleVersionChoice, withRuleVersion } from './model';
 import type { Precheck, PrecheckFinding, RuleVersionChoice, Task, TaskFile } from './model';
-import { actingAsMember, call, newId, PpapError, say, taskLink } from './ppap';
-import { confirmScope, readAcceptance } from './confirmation-intent';
+import { actingAsMember, call, newId, say, taskLink } from './ppap';
+import { confirmScope, notAccepted, readAcceptance } from './confirmation-intent';
 import type { ConfirmTask } from './confirmation-intent';
 
 const acceptanceApi = {
@@ -198,7 +198,8 @@ export function Confirm({ task, rules, customers, space, revise, refresh, onRese
         ? await readAcceptance(acceptanceApi, task, pendingRequest)
         : await confirmScope(task, acceptanceApi, async () => mounted.current, { seenRejection: rejection, retryRequest: pendingRequest });
       if (!mounted.current) return;
-      setNotice(result.message);
+      // A waiting submission is shown from the task itself, with what was submitted.
+      setNotice(result.state === 'submitted' ? '' : result.message);
       if (result.state === 'rejected') setRejection(result.request);
       if (!readOnly) setSubmitted(result.state === 'unknown' && result.submitted ? result.request : undefined);
       setPendingRequest(result.state === 'unknown' ? result.request : undefined);
@@ -267,12 +268,14 @@ export function Confirm({ task, rules, customers, space, revise, refresh, onRese
   const balance = !quota || short ? '' : quota.usage_charge_enabled === false ? '本环境不扣点' : typeof quota.remaining_trial_ai_points === 'number' && quota.remaining_trial_ai_points > 0 ? `试用额度剩余 ${quota.remaining_trial_ai_points} 点` : quota.message;
 
   const locked = busy || Boolean(pendingRequest);
-  // A member without a PPAP account prepares the audit; the enterprise that pays approves it before it starts (#388).
-  const waitsApproval = actingAsMember() && !noMatches;
+  // A member without a PPAP account submits; the enterprise that pays approves, and the audit then starts by itself (#388).
+  const submits = actingAsMember() && !noMatches;
+  const submission = task.submission?.input_revision === task.input_revision ? task.submission : undefined;
+  const waiting = submission?.state === 'waiting';
   if (!task.creator.mine || task.state !== 'pending_confirm') return <Text>请由本轮发起人核对当前任务。</Text>;
   return (
     <section className="confirm" aria-label="开始审核前的核对">
-      <Title heading={6}>核对识别结果后开始审核</Title>
+      <Title heading={6}>{submits ? '核对识别结果后提交审核' : '核对识别结果后开始审核'}</Title>
       {newerRules.length > 0 && (
         <Banner
           type="info"
@@ -329,7 +332,9 @@ export function Confirm({ task, rules, customers, space, revise, refresh, onRese
       </details>
       {short && <Banner type="warning" fullMode={false} closeIcon={null} description={<>{quota!.accept_reason || quota!.message} <Button theme="borderless" size="small" onClick={() => refreshQuota(n => n + 1)}>重新查询可用额度</Button></>} />}
       {(notice || task.acceptance?.state === 'rejected') && <Banner type="info" fullMode={false} closeIcon={null} description={notice || task.acceptance?.reason || '上次确认未受理，核对后可以重新确认。'} />}
-      {waitsApproval && <Banner type="info" fullMode={false} closeIcon={null} description={say(new PpapError('approval_required', 409))} />}
+      {waiting && <Banner type="info" fullMode={false} closeIcon={null} description={`已提交 ${submission.target_count} 份资料（${submission.points} 点），等待企业批准。批准后会自动开始审核。`} />}
+      {submission?.state === 'rejected' && !notice && <Banner type="warning" fullMode={false} closeIcon={null} description={notAccepted(submission)} />}
+      {submits && !submission && <Text type="tertiary" size="small">提交不扣点。企业批准后才开始审核。</Text>}
       {precheck === null && <Text type="tertiary" role="status"><Spin size="small" /> 正在做数据预检…</Text>}
       {precheck === 'unavailable' && <Text type="tertiary">预检结果暂时无法读取，不影响识别与审核。</Text>}
       {result && <Text type={result.conclusion === 'fail' ? 'danger' : 'tertiary'}>预检 · {precheckRating(result)}</Text>}
@@ -352,7 +357,7 @@ export function Confirm({ task, rules, customers, space, revise, refresh, onRese
         ) : noMatches ? (
           <Button theme="solid" type="primary" loading={busy} onClick={() => void end()}>结束，不审核</Button>
         ) : task.confirmation_basis_digest && task.input_revision !== undefined ? (
-          <Button theme="solid" type="primary" loading={busy} disabled={holds.length > 0 || precheck === null || short || !targets || waitsApproval} onClick={() => void confirm(false)}>确认并开始审核</Button>
+          <Button theme="solid" type="primary" loading={busy} disabled={holds.length > 0 || precheck === null || short || !targets || waiting} onClick={() => void confirm(false)}>{waiting ? '已提交' : submits ? '提交审核' : '确认并开始审核'}</Button>
         ) : (
           <HostLink href={taskLink(task.id)}>在 PPAP 网页核对</HostLink>
         )}

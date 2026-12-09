@@ -465,7 +465,8 @@ export function Workspace({ reviewDrafts, initial, onExpand, onViewChange, item,
           }}>返回核对</Button>}
           {primary === 'start' && <Button theme="solid" type="primary" loading={Boolean(busy)} onClick={() => void start()}>{startLabel}</Button>}
           {primary === 'write' && <Button theme="solid" type="primary" loading={Boolean(busy)} onClick={() => void writeBack()}>写回工作项</Button>}
-          {(flight ?? latest) && <HostLink href={taskLink((flight ?? latest)!.id, { roundId: (flight ?? latest)?.round_id })}>在 PPAP 网页打开本次审核</HostLink>}
+          {/* The PPAP web asks for a PPAP account; a member acting with the Feishu Project identity alone has none. */}
+          {(flight ?? latest) && onDisconnect && <HostLink href={taskLink((flight ?? latest)!.id, { roundId: (flight ?? latest)?.round_id })}>在 PPAP 网页打开本次审核</HostLink>}
           <Dropdown
             trigger="click"
             clickToHide

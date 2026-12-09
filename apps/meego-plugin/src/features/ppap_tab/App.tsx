@@ -254,7 +254,7 @@ export default function App({ host }: { host: Host }) {
         </>}
       </header>
       {member && !target && <section className="work-item-note" aria-label="当前身份">
-        <p>你正以飞书项目身份查看。开始审核需要空间所属企业批准；该企业的成员可以连接自己的 PPAP 账号后直接开始。</p>
+        <p>你正以飞书项目身份使用。你提交的审核由空间所属企业批准后开始；该企业的成员可以连接自己的 PPAP 账号。</p>
         <div className="actions">
           {accountLink ? <><HostLink href={accountLink}>连接 PPAP</HostLink><Button onClick={() => void connect()}>我已完成连接</Button></>
             : <Button theme="borderless" onClick={() => void connectLink().then(reply => setAccountLink(reply.connect_url), failure => setSummaryError(say(failure)))}>连接 PPAP 账号</Button>}

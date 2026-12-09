@@ -18,21 +18,23 @@ from contextlib import contextmanager
 from html import escape
 from urllib.parse import quote
 
-from fastapi import FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from product.feishu import FeishuError, authorize_url, user_info
 from product.files import ObjectMissing
-from product.identity import SESSION_COOKIE, Session, new_token
+from product.identity import PROVIDER_MEEGO, SESSION_COOKIE, Session, new_token
 from product.logs import emit
 from product.meego import MAX_DOWNLOAD_BYTES, MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item, work_item_url
 from product.meego_configuration import MeegoConfiguration
 from product.meego_writeback import CONCLUSION_LABEL, conclusion_option, legacy_report_names, marker, report_names, summary, task_link
 from product.store.meego import REGISTERED_HOST_PREFIX, MeegoConnectError, MeegoStore
+from product.store.meego_approvals import MeegoApprovals, Space, SubmissionGate
 from product.store.store import _as_uuid
 from product.writeback_targets import MeegoFirstTaskExists
 
 from api.access import object_denied
 from api.mcp_auth import page
+from api.signing import signing
 
 # In a registered installation only a frozen or resigned account is refused; "initialized" is a profile
 # state some signed-in external members keep, not a sign-in failure (apps/meego-plugin/README.md).
@@ -59,8 +61,11 @@ def material_changes(files: list[dict], scope: list[tuple[str | None, bool]]) ->
     return bool(intake - {uid for uid, _ in scope})
 
 
-def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, http, settings, quota_for) -> tuple[Callable[[Request, str, set[str]], None], Callable[[str, Session, dict], bool]]:
+def register_meego_routes(
+    app: FastAPI, store, meego: MeegoStore, session_of, http, settings, quota_for
+) -> tuple[Callable[[Request, str, set[str]], None], Callable[[str, Session, dict], bool], Callable[[Request, object], SubmissionGate | None]]:
     ai_client = MeegoClient(http, settings, ai_node=True)
+    approvals = MeegoApprovals(store)
     clients: dict[str, MeegoClient] = {}
 
     def client_of(plugin_id: str) -> MeegoClient:
@@ -347,6 +352,100 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return JSONResponse({"error": "not_connected"}, status_code=409)
         meego.revoke_binding(binding["id"], session.principal.user_id)
         return JSONResponse({"disconnected": True})
+
+    # Submissions and approvals (#388) ----------------------------------------
+
+    def submission_gate(request: Request, principal) -> SubmissionGate | None:
+        """A member acting with the Feishu Project identity alone submits; the enterprise's approvals decide acceptance."""
+        binding = getattr(request.state, "meego_binding", None)
+        if principal.provider != PROVIDER_MEEGO or not binding or not binding.get("member"):
+            return None
+        return SubmissionGate(binding["plugin_id"], binding["meego_tenant_key"], binding["user_key"])
+
+    def approval_space(request: Request, project_key: str):
+        """The space whose spending the caller decides on: a person of the registered enterprise with their own PPAP account."""
+        session, binding, denied = host(request)
+        if denied:
+            return denied
+        installation = tab_installation(binding["plugin_id"])
+        if binding.get("member") or not installation or (installation.meego_tenant_key, installation.project_key) != (binding["meego_tenant_key"], project_key):
+            # Whoever cannot approve sees no submission either.
+            return JSONResponse({"error": "access_denied"}, status_code=403)
+        return session.principal, Space(session.principal.tenant_id, binding["plugin_id"], binding["meego_tenant_key"], project_key)
+
+    def settle(space: Space) -> None:
+        """Accept what the space's approvals now cover, each as its submitter left it.
+
+        The submitter is not present: their files are checked against the work item as that person, through the plugin.
+        A submission that can no longer be accepted as submitted is closed with the reason; the person submits again.
+        """
+        for row, submitter in approvals.waiting(space):
+
+            def unchanged(target: str, source_refs: set[str], row=row) -> None:
+                try:
+                    listed = client_of(row["plugin_id"]).work_item_files(row["user_key"], WorkItemRef.parse(target))
+                except (MeegoError, ValueError):
+                    raise ValueError("meego_material_unavailable") from None
+                if not source_refs <= {f"{target}/{file['uid']}" for file in listed["files"]}:
+                    raise ValueError("meego_material_changed")
+
+            try:
+                store.confirm_audit_task(
+                    submitter,
+                    str(row["draft_id"]),
+                    str(row["id"]),
+                    row["input_revision"],
+                    expected_confirmation_basis_digest=row["confirmation_basis_digest"],
+                    require_confirmation_basis=True,
+                    check_meego_materials=unchanged,
+                    approval=SubmissionGate(row["plugin_id"], row["meego_tenant_key"], row["user_key"]),
+                )
+            except (KeyError, ValueError) as exc:
+                approvals.reject(str(row["id"]), str(exc) if isinstance(exc, ValueError) else "access_denied")
+
+    approvals_path = "/integrations/meego/spaces/{project_key}/approvals"
+
+    @app.get(approvals_path, include_in_schema=False)
+    def meego_approvals(project_key: str, request: Request) -> JSONResponse:
+        context = approval_space(request, project_key)
+        if isinstance(context, JSONResponse):
+            return context
+        return JSONResponse(approvals.listing(*context), headers={"Cache-Control": "no-store"})
+
+    @app.post(approvals_path, include_in_schema=False, dependencies=[Depends(signing)])
+    def meego_approve(project_key: str, body: dict, request: Request) -> JSONResponse:
+        """Approve as the enterprise: one submission, one work item or the whole space, optionally up to a number of audits."""
+        context = approval_space(request, project_key)
+        if isinstance(context, JSONResponse):
+            return context
+        principal, space = context
+        if not set(body) <= {"scope", "target", "max_audits"}:
+            return JSONResponse({"error": "invalid_approval"}, status_code=400)
+        try:
+            approved = approvals.approve(principal, space, str(body.get("scope") or ""), str(body.get("target") or ""), body.get("max_audits"), usage_policy=lambda actor: quota_for(request, actor))
+        except KeyError:
+            return JSONResponse({"error": "access_denied"}, status_code=403)
+        except ValueError as exc:
+            code = str(exc)
+            return JSONResponse({"error": code}, status_code=400 if code == "invalid_approval" else 409)
+        settle(space)
+        listing = approvals.listing(principal, space)
+        # As it stands once what waited was accepted under it.
+        approved = next((row for row in listing["approvals"] if row["id"] == approved["id"]), approved)
+        return JSONResponse({"approval": approved, **listing}, status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.delete(approvals_path + "/{approval_id}", include_in_schema=False, dependencies=[Depends(signing)])
+    def meego_withdraw_approval(project_key: str, approval_id: str, request: Request) -> JSONResponse:
+        """Withdraw an approval of the enterprise, whoever gave it; what was accepted under it stands."""
+        context = approval_space(request, project_key)
+        if isinstance(context, JSONResponse):
+            return context
+        principal, space = context
+        try:
+            withdrawn = approvals.withdraw(principal, space, approval_id)
+        except KeyError:
+            return JSONResponse({"error": "access_denied"}, status_code=403)
+        return JSONResponse({"approval": withdrawn, **approvals.listing(principal, space)}, headers={"Cache-Control": "no-store"})
 
     @app.get("/integrations/meego/work-items/{project_key}/{work_item_type_key}/{work_item_id}/files", include_in_schema=False)
     def meego_files(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
@@ -717,6 +816,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 tasks = store.list_audit_tasks(principal, target=item_target(item), projection="item_head", snapshot=snapshot)
                 if flight := next((row for row in tasks if row["state"] != "completed"), None):
                     active, _ = meego.task_standing(snapshot, principal, item, flight)
+                    if not active["round_id"]:
+                        # Submitted and waiting for the enterprise's approval, or closed without being accepted (#388).
+                        active["submission"] = approvals.task_submission(principal.tenant_id, active["id"])
                 if head := latest_completed(tasks):
                     last, sources = meego.task_standing(snapshot, principal, item, head)
                     changed = material_changes(material["files"], sources)
@@ -1312,4 +1414,4 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             emit("meego_field_writeback_failed", level=logging.WARNING, code=exc.code)
             return "failed"
 
-    return check_materials, validate_host_session
+    return check_materials, validate_host_session, submission_gate

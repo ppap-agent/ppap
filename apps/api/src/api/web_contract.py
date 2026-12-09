@@ -1011,6 +1011,18 @@ class AuditAcceptance(TypedDict):
     reason: str | None
 
 
+class AuditSubmission(TypedDict):
+    """A task submitted from a Feishu Project space with the Feishu Project identity alone: accepted only under an approval of the enterprise."""
+
+    id: str
+    state: Literal["waiting", "accepted", "replaced", "rejected"]
+    reason: str | None
+    input_revision: int
+    target_count: int
+    points: int
+    submitted_at: str
+
+
 class AuditReportUpdate(TypedDict):
     reference: AuditReportReference
     receipt: AuditAcceptance
@@ -1395,6 +1407,7 @@ class AuditTask(AuditTaskIdentity):
     machine_conclusion: NotRequired[Literal["PASS", "NG", "UNKNOWN", "ERROR"] | None]
     objection: NotRequired[bool]
     acceptance: NotRequired[AuditAcceptance]
+    submission: NotRequired[AuditSubmission]
     progress: NotRequired[AuditProgress]
     run: NotRequired["AuditRun"]
     completion_estimate: NotRequired[AuditCompletionEstimate | None]

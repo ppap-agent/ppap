@@ -16,7 +16,7 @@ from api.access import object_denied
 from api.signing import signing
 
 
-def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_for, check_meego_materials: Callable[[Request, str, set[str]], None] | None = None) -> None:
+def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_for, check_meego_materials: Callable[[Request, str, set[str]], None] | None = None, submission_gate=None) -> None:
     def require_principal(request: Request):
         principal = principal_of(request)
         if not principal:
@@ -232,19 +232,23 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
             # operation; the store rejects every new confirmation without it.
             if set(body) not in ({"request_id", "expected_revision"}, {"request_id", "expected_revision", "expected_confirmation_basis_digest"}):
                 raise ValueError("invalid_task_confirmation")
-            return JSONResponse(
-                store.confirm_audit_task(
-                    principal,
-                    task_id,
-                    body["request_id"],
-                    body["expected_revision"],
-                    usage_policy=lambda actor: quota_for(request, actor),
-                    expected_confirmation_basis_digest=body.get("expected_confirmation_basis_digest"),
-                    require_confirmation_basis=True,
-                    check_meego_materials=(lambda target, refs: check_meego_materials(request, target, refs)) if check_meego_materials is not None else None,
-                ),
-                status_code=201,
+            # A submission made with the Feishu Project identity alone is the enterprise's to approve (#388).
+            gate = submission_gate(request, principal) if submission_gate is not None else None
+            task = store.confirm_audit_task(
+                principal,
+                task_id,
+                body["request_id"],
+                body["expected_revision"],
+                usage_policy=lambda actor: quota_for(request, actor),
+                expected_confirmation_basis_digest=body.get("expected_confirmation_basis_digest"),
+                require_confirmation_basis=True,
+                check_meego_materials=(lambda target, refs: check_meego_materials(request, target, refs)) if check_meego_materials is not None else None,
+                approval=gate,
             )
+            if gate is not None and gate.waiting is not None:
+                # Submitted, not accepted: nothing was frozen, queued or charged.
+                return JSONResponse(task, status_code=202)
+            return JSONResponse(task, status_code=201)
         except (KeyError, ValueError) as exc:
             return fail(exc)
 

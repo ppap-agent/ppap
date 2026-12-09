@@ -4,9 +4,11 @@
 import type { Task } from './model';
 
 type Receipt = { request_id: string; state: 'pending' | 'accepted' | 'rejected'; reason?: string | null };
-export type ConfirmTask = Task & { acceptance?: Receipt };
+// A member acting with the Feishu Project identity alone submits; the enterprise that pays approves (#388).
+export type Submission = { id: string; state: 'waiting' | 'accepted' | 'replaced' | 'rejected'; reason?: string | null; input_revision: number; target_count: number; points: number; submitted_at: string };
+export type ConfirmTask = Task & { acceptance?: Receipt; submission?: Submission };
 export type ConfirmResult =
-  | { state: 'accepted' | 'changed'; message: string }
+  | { state: 'accepted' | 'changed' | 'submitted'; message: string }
   | { state: 'rejected'; message: string; request: string }
   | { state: 'unknown'; request: string; message: string; pending: boolean; submitted?: true };
 type Api = {
@@ -40,8 +42,21 @@ function receipt(task: ConfirmTask, before: ConfirmTask, request: string): Confi
     }
     if (task.acceptance.state === 'pending' && !task.round_id && task.state === 'pending_confirm') return unknown(request, true);
   }
+  if (task.id === before.id && task.submission?.id === request && !task.round_id && task.state === 'pending_confirm') {
+    // Submitted is not accepted: nothing is frozen or charged until the enterprise approves.
+    if (task.submission.state === 'waiting') return { state: 'submitted', message: '已提交，等待企业批准。批准后会自动开始审核。' };
+    if (task.submission.state === 'rejected') return { state: 'changed', message: notAccepted(task.submission) };
+  }
   return unknown(request);
 }
+const refusals: Record<string, string> = {
+  meego_material_changed: '提交后工作项的附件有变化，这次提交未受理。请重新选择资料后再提交。',
+  meego_material_unavailable: '批准时无法核对工作项的附件，这次提交未受理。请确认你仍能访问这个工作项后再提交。',
+  task_confirmation_changed: '审核依据在提交后有更新，这次提交未受理。请核对后再提交。',
+};
+/** Why a submission that an approval covered was still not accepted, in the submitter's terms. */
+export const notAccepted = (submission: Submission) => refusals[submission.reason || ''] || '这次提交未受理。请核对资料和规则后再提交。';
+
 function unknown(request: string, pending = false): ConfirmResult {
   return { pending, state: 'unknown', request, message: '尚未取得受理回执。请读取原请求的结果，不要重复开始审核。' };
 }
