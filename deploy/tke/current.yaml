@@ -7,7 +7,7 @@ metadata:
     k8s-app: ppap-current
 data:
   PPAP_PROFILE: production
-  PPAP_BUILD_SHA: 371dc846f50bdefca2bca8a9b264c2f8505d6965
+  PPAP_BUILD_SHA: bba8f5e842d3700ab659b2a7720c8d8f4013c322
   PPAP_WEB_URL: https://ppap.icoastline.com
   PPAP_PUBLIC_API_URL: https://ppap.icoastline.com/ppap
   PPAP_ONLYOFFICE_URL: https://ppap.icoastline.com/office
@@ -430,7 +430,7 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: api
-          image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:426a54947daccd9d9d8afa28e132780bb4a72bf153c2cb6c97ce8ea0db0f0e6c
+          image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:95099fa373cd7416e072a40a403593cc6e8fdcc16ffc34aed70d7c53033d5fe6
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
@@ -609,7 +609,7 @@ spec:
           emptyDir: {}
       containers:
         - name: deep
-          image: icoastline.tencentcloudcr.com/ppap-feishu/current-deep@sha256:5eefb69b52c8218e0c3f6af31d4985ea78a2ac4ca42e34b5356c4366ec7a44e3
+          image: icoastline.tencentcloudcr.com/ppap-feishu/current-deep@sha256:9dd6db8a96b460dcdce3e056615fa8cf0220b350b2404ab83f28a1ffefd568dd
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:
@@ -686,7 +686,7 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 3
         - name: worker
-          image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:426a54947daccd9d9d8afa28e132780bb4a72bf153c2cb6c97ce8ea0db0f0e6c
+          image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:95099fa373cd7416e072a40a403593cc6e8fdcc16ffc34aed70d7c53033d5fe6
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:
@@ -789,7 +789,7 @@ spec:
       automountServiceAccountToken: false
       containers:
         - name: web
-          image: icoastline.tencentcloudcr.com/ppap-feishu/current-web@sha256:9633dee2f1d0103b0b9724e7da1b0cc15adf6b3da036dd872504d2f79b75f3ce
+          image: icoastline.tencentcloudcr.com/ppap-feishu/current-web@sha256:3f5bec0fe346acc924c3aebcf09b3d725d280d7b1f27d69b37c28a3ee43e663c
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 4173
@@ -846,7 +846,7 @@ spec:
           restartPolicy: Never
           containers:
             - name: sync
-              image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:426a54947daccd9d9d8afa28e132780bb4a72bf153c2cb6c97ce8ea0db0f0e6c
+              image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:95099fa373cd7416e072a40a403593cc6e8fdcc16ffc34aed70d7c53033d5fe6
               imagePullPolicy: IfNotPresent
               command: ["python", "/sync/legacy-ticket-sync.py"]
               envFrom:
@@ -935,7 +935,7 @@ spec:
       restartPolicy: Never
       containers:
         - name: seed-suites
-          image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:426a54947daccd9d9d8afa28e132780bb4a72bf153c2cb6c97ce8ea0db0f0e6c
+          image: icoastline.tencentcloudcr.com/ppap-feishu/current-app@sha256:95099fa373cd7416e072a40a403593cc6e8fdcc16ffc34aed70d7c53033d5fe6
           imagePullPolicy: IfNotPresent
           command: ["python", "-m", "product.seed_standard_suites", "--apply", "--verify-release"]
           envFrom:
