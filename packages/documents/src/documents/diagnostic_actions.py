@@ -41,7 +41,8 @@ def _instruction(point: dict) -> tuple[str, str] | None:
             if limits:
                 return "verify", f"核对{point['field']}：原件记录为 {point['value']} {unit}，条款要求{' 且 '.join(limits)}。"
         case "condition_failed":
-            return "verify", f"要求：{point['requirement']}。原件：{point['observation']}。请核对所列依据。"
+            requirement, observation = (str(point[key]).strip().rstrip("。；;. ") for key in ("requirement", "observation"))
+            return "verify", f"要求：{requirement}。原件：{observation}。请核对所列依据。"
         case "blocked_by":
             return "blocked", "前提尚未确认，本项暂不能完成核对；前提明确后重新检查本项。"
         case "unread":

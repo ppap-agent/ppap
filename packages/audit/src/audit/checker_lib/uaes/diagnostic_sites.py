@@ -29,11 +29,19 @@ def cell_site(read: TableRead | TableFacts, sheet: Sheet, row: int, column: int 
 
 
 def examined_range(read: TableRead | TableFacts, sheet: Sheet, top: int, left: int, bottom: int, right: int) -> EvidenceSource | None:
-    """Identify a native range the caller already examined. Geometry alone does not prove absence."""
+    """Identify a native range the caller already examined. Geometry alone does not prove absence.
+
+    A PDF original has no cells: the range is the one original page its mapped cells were converted from (evidence of a
+    PDF is located by page). A range over several pages, or none of whose cells were mapped back, has no site."""
     facts = read if isinstance(read, TableFacts) else read.facts
     version = facts.scope.version_for_worksheet(sheet.ws)
     doc, _ = facts.originals[version]
-    site = native_range_site(doc, sheet.title, top, left, bottom, right)
+    if doc.path.suffix.lower() == ".pdf":
+        pages = {facts.page_of(sheet.ws, row, column) for row in range(top, bottom + 1) for column in range(left, right + 1)} - {None}
+        (page,) = pages if len(pages) == 1 else (None,)
+        site = None if page is None else evidence_source(doc.file_version_id, {"kind": "pdf_page", "page": page}, "")
+    else:
+        site = native_range_site(doc, sheet.title, top, left, bottom, right)
     if site is not None:
         facts.reads.include((site,))
     return site

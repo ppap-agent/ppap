@@ -78,7 +78,9 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         return replace(decision, evidence=add_sources(certificate.evidence, reads.sources, scope=certificate.scope), scope=certificate.scope)
 
     if deadline is not None and deadline <= today:
-        expired = condition_failure(point_id="certificate-validity", requirement="证书截止日期晚于审核日期", observation=f"原件截至{deadline}，审核日期为{today}", sources=certificate.deadline_sources)
+        expired = condition_failure(
+            point_id="certificate-validity", requirement="证书截止日期晚于审核日期", observation=f"证书截止日期为{deadline}，审核日期为{today}", sources=certificate.deadline_sources
+        )
         return finish(diagnosed(ng(f"实验室资质证书证书截止日期{deadline}不晚于当前日期，资质已到期。", None), expired))
 
     reading, visual_error = read_visual_fields(batch.by_audit_id[doc.file_version_id], FIELDS, native=certificate.scope is None)
@@ -135,18 +137,25 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         field("issuer_seal", absent="证书上没有发证机关印章", illegible="发证机关印章无法辨识", unknown="发证机关印章尚未能从原件核实"),
         field("lab_name", absent="被认可机构名称不可读", illegible="被认可机构名称不可读", unknown="被认可机构名称尚未能从原件核实"),
     ]
-    for key, (state, reason) in zip(("iso17025", "accreditation", "issuer_seal", "lab_name"), checks, strict=True):
+    for key, (state, _reason) in zip(("iso17025", "accreditation", "issuer_seal", "lab_name"), checks, strict=True):
         if state is not False:
             continue
         if key == "accreditation":
             # Listed marks are alternatives; never ask for each missing logo individually.
             by_mark = [visual_witnesses(reading.sources, mark, False) for mark in MARKS]
             sources = tuple(source for witnesses in by_mark for source in witnesses) if all(by_mark) else ()
-            requirement = "证书具有所列认可机构之一的有效认可标识"
+            requirement = "证书具备下列任一认可标识或其等效写法：CNAS（中国合格评定国家认可委员会）、DAkkS、A2LA、UKAS、ILAC-MRA 互认标志，或其他 ILAC 互认成员机构的认可标识"
         else:
             sources = visual_witnesses(reading.sources, key, False) if marks.get(key) == "absent" else ()
-            requirement = {"iso17025": "证书符合 ISO/IEC 17025 认可要求", "issuer_seal": "证书有发证机关的印章", "lab_name": "被认可的实验室名称可辨识"}[key]
-        points.append(condition_failure(point_id=key, requirement=requirement, observation=reason, sources=sources))
+            requirement = {"iso17025": "证书为 ISO/IEC 17025 实验室认可证书", "issuer_seal": "证书载有发证机关印章", "lab_name": "证书上被认可机构名称可读"}[key]
+        # Sources exist only for an observed absence, so each observation states that absence.
+        observation = {
+            "iso17025": "证书没有写明按 ISO/IEC 17025 认可所列实验室",
+            "accreditation": "证书上没有认可机构的认可标识",
+            "issuer_seal": "证书上没有发证机关印章",
+            "lab_name": "证书上没有可读的被认可机构名称",
+        }[key]
+        points.append(condition_failure(point_id=key, requirement=requirement, observation=observation, sources=sources))
     for title, issuers, issuer_sources, issued_on, report_date_sources in reports:
         if holder is None:
             checks.append((None, f"同批报告{title}的出具实验室需与证书人工比对（证书上的实验室名称未能读出）"))
@@ -170,7 +179,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             if covered is False:
                 pair = (*issuer_sources, *exclusions) if issuer_sources and exclusions else ()
                 points.append(
-                    condition_failure(point_id=occurrence("excluded-lab", pair), requirement="报告出具机构应在证书认可范围内", observation=f"报告出具机构“{issuer}”被证书明确排除", sources=pair)
+                    condition_failure(point_id=occurrence("excluded-lab", pair), requirement="出具试验报告的实验室在证书认可范围内", observation=f"证书明确排除了报告出具机构“{issuer}”", sources=pair)
                 )
                 checks.append((False, f"证书明确排除同批报告《{title}》的出具实验室“{issuer}”，不覆盖该报告"))
             elif covered is None:
@@ -183,7 +192,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
                 condition_failure(
                     point_id=occurrence("report-within-validity", dates_evidence),
                     requirement="报告签发日期不晚于证书截止日期",
-                    observation=f"报告签发于{issued_on}，证书截至{deadline}",
+                    observation=f"报告签发于{issued_on}，晚于证书截止日期{deadline}",
                     sources=dates_evidence,
                 )
             )

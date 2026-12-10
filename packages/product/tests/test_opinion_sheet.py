@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 
-from product.opinion_sheet import GENERIC_FIX, build_opinion
+from product.opinion_sheet import GENERIC_FIX, LEAD, build_opinion
 from product.store.task_view import round_file_audits
 
 LONG = "控制计划须写明每道工序的检验频次，频次须与过程流程图一致，并按特殊特性符号标注客户指定的特殊特性，缺一不可。" * 2
@@ -91,14 +91,14 @@ def test_ng_without_actions_keeps_the_checkers_words_and_ng_with_actions_uses_th
     # The A-level clause comes first; without a verified action it keeps the checker's words and a generic fix.
     assert (first["severity"], first["problem"], first["fix"], first["location"], first["basis"]) == ("A", "检验频次写成每天，条款要求每班", GENERIC_FIX, "工作表「CP」D5", "《控制计划》第 2 条")
     # A verified action: the problem from its operands, the fix in its own words, nothing read back from prose.
-    assert (second["severity"], second["problem"], second["fix"], second["location"]) == ("B", "缺少件号", "在所示原件位置写明件号。", "工作表「CP」C12")
-    assert sheet.counts == {"supplier": 2, "customer": 0, "technical": 0, "files": 1}
+    assert (second["severity"], second["problem"], second["fix"], second["location"]) == ("B", "缺少件号", "写明件号。", "工作表「CP」C12")
+    assert sheet.counts == {"supplier": 2, "customer": 0, "technical": 0, "files": 1, "missing": 0}
     # One line per item, grouped by file; the conclusion is the field's alone and is never repeated here.
-    assert sheet.summary == "PPAP 第 1 轮意见 · 需修改 2 处（1 个文件）"
+    assert sheet.summary == "PPAP 第 1 轮意见 · 需修改 2 处"
     assert sheet.markdown == (
-        "**PPAP 第 1 轮意见 · 需修改 2 处（1 个文件）**\n\n**控制计划.xlsx**\n\n"
+        "**PPAP 第 1 轮意见 · 需修改 2 处**\n\n" + LEAD + "\n\n**控制计划：控制计划.xlsx**\n\n"
         "1）工作表「CP」D5：检验频次写成每天，条款要求每班 → 按依据条款修改后重新提交。（《控制计划》第 2 条）\n\n"
-        "2）工作表「CP」C12：缺少件号 → 在所示原件位置写明件号。（《控制计划》第 1 条）\n"
+        "2）工作表「CP」C12：缺少件号 → 写明件号。（《控制计划》第 1 条）\n"
     )
 
 
@@ -116,15 +116,16 @@ def test_one_missing_document_across_files_is_one_item_under_the_missing_documen
 
     # Groups follow the files' order; the same field in two files is two obligations (INV-05). A PDF is located to its page.
     *fields, supply = sheet.supplier
-    assert [(row["group"], row["location"], row["problem"], row["number"]) for row in fields] == [("控制计划.xlsx", "工作表「CP」B2", "缺少件号", 1), ("过程流程图.pdf", "第 2 页", "缺少件号", 2)]
+    expected = [("控制计划：控制计划.xlsx", "工作表「CP」B2", "缺少件号", 1), ("过程流程图：过程流程图.pdf", "第 2 页", "缺少件号", 2)]
+    assert [(row["group"], row["location"], row["problem"], row["number"]) for row in fields] == expected
     # The same document for the same part is one obligation (INV-07), at its most urgent level (INV-08), with every basis (INV-09).
     assert (supply["group"], supply["file"], supply["severity"], supply["number"]) == ("缺少的文件", "控制计划.xlsx、过程流程图.pdf", "A", 3)
     assert supply["problem"] == "缺少零件号 L120-01 的《潜在过程失效模式及后果分析》"
-    assert supply["fix"].startswith("补交零件号 L120-01 的《潜在过程失效模式及后果分析》。")
+    assert supply["fix"] == "补交。"
     assert supply["basis"] == "《控制计划》第 1 条；《过程流程图》第 1 条"
     # Numbering runs on across groups; each group's list starts at its own number.
-    assert "**过程流程图.pdf**\n\n2）第 2 页：缺少件号" in sheet.markdown and "**缺少的文件**\n\n3）缺少零件号 L120-01" in sheet.markdown
-    assert sheet.counts["files"] == 2 and sheet.summary == "PPAP 第 1 轮意见 · 需修改 3 处（2 个文件）" and sheet.conclusion == "NG"
+    assert "**过程流程图：过程流程图.pdf**\n\n2）第 2 页：缺少件号" in sheet.markdown and "**缺少的文件**\n\n3）缺少零件号 L120-01" in sheet.markdown
+    assert sheet.counts["files"] == 2 and sheet.summary == "PPAP 第 1 轮意见 · 需修改 3 处（改 2 处、补交 1 份文件）" and sheet.conclusion == "NG"
 
 
 def test_a_required_type_nobody_submitted_is_listed_under_the_missing_documents_without_a_basis():
@@ -139,9 +140,9 @@ def test_a_required_type_nobody_submitted_is_listed_under_the_missing_documents_
 
     assert sheet.conclusion == "NG"
     (missing,) = sheet.supplier
-    assert (missing["group"], missing["location"], missing["problem"], missing["fix"], missing["basis"]) == ("缺少的文件", "", "潜在过程失效模式及后果分析", "补交《潜在过程失效模式及后果分析》。", "")
+    assert (missing["group"], missing["location"], missing["problem"], missing["fix"], missing["basis"]) == ("缺少的文件", "", "潜在过程失效模式及后果分析", "补交。", "")
     # Only files handed in count as files to fix; no file list is repeated in the opinion.
-    assert sheet.markdown == "**PPAP 第 1 轮意见 · 需修改 1 处**\n\n**缺少的文件**\n\n1）潜在过程失效模式及后果分析 → 补交《潜在过程失效模式及后果分析》。\n"
+    assert sheet.markdown == "**PPAP 第 1 轮意见 · 需修改 1 处（补交 1 份文件）**\n\n" + LEAD + "\n\n**缺少的文件**\n\n1）潜在过程失效模式及后果分析 → 补交。\n"
 
 
 def test_what_the_audit_cannot_decide_is_for_the_sqe_with_what_to_check_and_no_reasons_from_the_checker():
@@ -169,7 +170,7 @@ def test_what_the_audit_cannot_decide_is_for_the_sqe_with_what_to_check_and_no_r
         "- PSW.pdf 第 3 页：核对《零件提交保证书》第 3 条（须注明图纸版本）\n"
         "- PSW.pdf：核对《零件提交保证书》第 4 条（须写明重量）\n"
     )
-    assert sheet.counts == {"supplier": 0, "customer": 4, "technical": 0, "files": 0}
+    assert sheet.counts == {"supplier": 0, "customer": 4, "technical": 0, "files": 0, "missing": 0}
 
 
 def test_a_check_ppap_could_not_finish_is_for_the_sqe_and_a_round_that_did_not_run_to_its_end_is_incomplete():
@@ -232,8 +233,9 @@ def test_an_item_the_previous_round_raised_already_says_so_by_type_and_clause_wh
     sheet = opinion(now, files, required, number=2, previous=previous)
 
     # CP:1 is still NG; CP:3 is new; one FMEA now against two before cannot be paired; 过程特殊特性清单 is still missing.
-    assert [(row["group"], row["change"]) for row in sheet.supplier] == [("控制计划.xlsx", "unchanged"), ("控制计划.xlsx", "new"), ("PFMEA.xlsx", "uncomparable"), ("缺少的文件", "unchanged")]
-    assert sheet.summary == "PPAP 第 2 轮意见 · 需修改 4 处（2 个文件）"
+    plan, fmea = "控制计划：控制计划.xlsx", "潜在过程失效模式及后果分析：PFMEA.xlsx"
+    assert [(row["group"], row["change"]) for row in sheet.supplier] == [(plan, "unchanged"), (plan, "new"), (fmea, "uncomparable"), ("缺少的文件", "unchanged")]
+    assert sheet.summary == "PPAP 第 2 轮意见 · 需修改 4 处（改 3 处、补交 1 份文件）"
     assert "1）件号为空 → 按依据条款修改后重新提交。（《控制计划》第 1 条）〔上一轮已提出〕" in sheet.markdown
     assert sheet.markdown.count("〔上一轮已提出〕") == 2
 
@@ -257,8 +259,9 @@ def test_text_from_originals_and_checkers_cannot_become_a_link_mention_html_or_a
     sheet = opinion(round, [file_row("plan", name, "控制计划")], ["T11"])
 
     title, *body = sheet.markdown.splitlines()
-    assert title == "**PPAP 第 1 轮意见 · 需修改 1 处（1 个文件）**" and [line for line in body if line] == [
-        "**控制计划｜v2 ＜b＞＠张三＜/b＞.xlsx**",
+    assert title == "**PPAP 第 1 轮意见 · 需修改 1 处**" and [line for line in body if line] == [
+        LEAD,
+        "**控制计划：控制计划｜v2 ＜b＞＠张三＜/b＞.xlsx**",
         "1）工作表「CP」C3：A｜B ｀code｀ ＜img src=x onerror=alert(1)＞ ＠所有人 ［点我］(https：//evil.example/x) www．evil.example 1. 新行 ＜!-- mention:{} --＞"
         " → 按依据条款修改后重新提交。（《控制计划》第 1 条）",
     ]
@@ -278,7 +281,7 @@ def test_the_same_input_gives_the_same_text_and_a_text_too_long_drops_the_last_i
 
     short = opinion(round, files, ["T11", "T17"], limit=3000)
     assert len(short.markdown) <= 3000 < len(whole.markdown)
-    assert short.markdown.startswith("**PPAP 第 1 轮意见 · 需修改 61 处（2 个文件）**\n") and short.counts == whole.counts
+    assert short.markdown.startswith("**PPAP 第 1 轮意见 · 需修改 61 处**\n") and short.counts == whole.counts
     listed = [line for line in short.markdown.splitlines() if line[:1].isdigit()]
     unlisted = int(short.markdown.split("另有 ", 1)[1].split(" 处未列出", 1)[0])
     assert len(listed) + unlisted == 61 and "改好其余各处后重新提交预审可看到。" in short.markdown
@@ -297,7 +300,7 @@ def test_a_finding_that_only_waits_on_another_files_fix_is_named_on_that_item_no
     sheet = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划"), file_row("msa", "MSA.xlsx", "测量系统分析评价")], ["T07", "T11"])
 
     (row,) = sheet.supplier
-    assert row["fix"] == "在所示原件位置写明件号。改好后将一并重新核对《测量系统分析评价》第 2 条。"
+    assert row["fix"] == "写明件号。改好后将一并重新核对《测量系统分析评价》第 2 条。"
     assert sheet.customer == [] and sheet.conclusion == "NG"
 
 
@@ -322,5 +325,41 @@ def test_a_failed_condition_or_two_values_that_disagree_say_each_thing_once():
     stamp_row, version_row = opinion(round, [file_row("flow", "流程图.pdf", "过程流程图")]).supplier
 
     # The problem is what the original shows; the fix is what to make true. No requirement restated, no doubled stop.
-    assert (stamp_row["problem"], stamp_row["fix"]) == ("已逐页查看原件全部1页，未见受控章", "按要求改正：原件上有可辨识的受控章。")
+    assert (stamp_row["problem"], stamp_row["fix"]) == ("已逐页查看原件全部1页，未见受控章", "需要：原件上有可辨识的受控章。")
     assert (version_row["problem"], version_row["fix"]) == ("版本不一致：封面为「A01」，页脚为「A02」", "核对封面和页脚，改成一致。")
+
+
+def test_a_later_round_says_how_many_of_the_previous_rounds_items_are_fixed_and_which_files_to_change():
+    clauses = [("CP:1", "须写明件号"), ("CP:2", "须有批准签字")]
+    before = frozen([target("plan-1", "控制计划", clauses)], [result("plan-1", "CP:1", "NG", suggestions="件号为空"), result("plan-1", "CP:2", "NG", suggestions="无签字")])
+    previous = bundle(before, [file_row("plan-1", "控制计划.xlsx", "控制计划")])
+    now = frozen([target("plan-2", "控制计划", clauses)], [result("plan-2", "CP:1", "NG", suggestions="件号为空"), result("plan-2", "CP:2", "PASS")])
+    sheet = opinion(now, [file_row("plan-2", "控制计划.xlsx", "控制计划")], number=2, previous=previous)
+    assert sheet.markdown.split("\n\n")[1:3] == ["上一轮提出的 2 处，已改好 1 处。", LEAD]
+    assert sheet.fix_files == ("plan-2",)
+
+    still = frozen([target("plan-2", "控制计划", clauses)], [result("plan-2", "CP:1", "NG", suggestions="件号为空"), result("plan-2", "CP:2", "NG", suggestions="无签字")])
+    assert "上一轮提出的 2 处都还没有改好。" in opinion(still, [file_row("plan-2", "控制计划.xlsx", "控制计划")], number=2, previous=previous).markdown
+    done = frozen([target("plan-2", "控制计划", clauses)], [result("plan-2", "CP:1", "PASS"), result("plan-2", "CP:2", "PASS")])
+    passed = opinion(done, [file_row("plan-2", "控制计划.xlsx", "控制计划")], number=2, previous=previous)
+    assert passed.markdown == "**PPAP 第 2 轮意见 · 无需修改**\n\n上一轮提出的 2 处都已改好。\n" and passed.fix_files == ()
+
+
+def test_a_value_out_of_range_states_the_limits_and_file_names_stay_searchable():
+    point = {"point_id": "hole", "kind": "out_of_range", "rule_quote": "孔径≤10.1 mm", "field": "孔径", "value": "10.2", "unit": "mm", "upper": "10.1", "upper_inclusive": True}
+    point["sources"] = [cell("pce", "D9")]
+    round = frozen([target("pce", "初始过程能力研究", [("PCE:1", "孔径≤10.1 mm")])], [result("pce", "PCE:1", "NG", sources=[cell("pce", "D9")], points=[point])])
+    sheet = opinion(round, [file_row("pce", "PCE_v2_final.xlsx", "初始过程能力研究")])
+    (row,) = sheet.supplier
+    assert (row["problem"], row["fix"]) == ("孔径为 10.2 mm，条款要求≤ 10.1 mm", "核对后改正。")
+    # Feishu Project leaves an underscore inside a word alone; one at a word's edge would start emphasis.
+    assert "：PCE_v2_final.xlsx**" in sheet.markdown and "＿" not in sheet.markdown
+
+
+def test_a_previous_round_that_did_not_finish_listed_nothing_so_nothing_compares_with_it():
+    clauses = [("CP:1", "须写明件号")]
+    before = frozen([target("plan-1", "控制计划", clauses)], [result("plan-1", "CP:1", "NG", suggestions="件号为空")], execution="failed")
+    previous = {**bundle(before, [file_row("plan-1", "控制计划.xlsx", "控制计划")]), "required_types": ["T09", "T11"], "execution": "failed"}
+    now = frozen([target("plan-2", "控制计划", clauses)], [result("plan-2", "CP:1", "NG", suggestions="件号为空")])
+    sheet = opinion(now, [file_row("plan-2", "控制计划.xlsx", "控制计划")], ["T09", "T11"], number=2, previous=previous)
+    assert "上一轮" not in sheet.markdown and all(row["change"] is None for row in sheet.supplier)

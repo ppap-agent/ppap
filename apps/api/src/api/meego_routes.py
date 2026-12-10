@@ -482,6 +482,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # A submission preparing or waiting whose files changed since it read them will not be accepted as it is.
             standing["materials"]["submission_changed"] = submissions.in_hand_changed(conn, principal.tenant_id, item.object_ref(), uids)
             standing["writeback"] = submissions.writeback_state(conn, round)
+            # What the last round asked to change that is still as it was: the control asks before auditing it again.
+            standing["materials"]["unfixed"] = submissions.unfixed(conn, round, item.object_ref(), material["files"])
             # How long an audit takes here, only while one is on its way.
             on_its_way = (round or {}).get("state") == "running" or (submission or {}).get("state") == "preparing"
             measured = audit_duration_estimate(conn, principal.tenant_id) if on_its_way else None

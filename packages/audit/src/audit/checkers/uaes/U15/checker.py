@@ -52,16 +52,21 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     )
     findings: list[Verdict] = []
 
-    def absent(point_id: str, description: str) -> Verdict:
+    def absent(point_id: str, description: str, requirement: str, observation: str) -> Verdict:
         scope = tuple(reads.record(area, inspected) for area, inspected in text.search_areas)
         if text.unread:
             return unable("原件仍有未读内容，尚未核实" + description, None)
-        return diagnosed(ng("原件中没有" + description, None), condition_failure(point_id=point_id, requirement=description, observation="完整核对原件，未见所列内容", sources=scope), complete=True)
+        return diagnosed(ng("原件中没有" + description, None), condition_failure(point_id=point_id, requirement=requirement, observation=observation, sources=scope), complete=True)
 
-    for required, observed, label in ((AREAS, form.areas, "试装单"), (FLOW, form.flow, "流转记录")):
+    for required, observed, label, target in (
+        (AREAS, form.areas, "试装单", "试装单包含“流转记录”“试装结论”“检验结论”三个区域"),
+        (FLOW, form.flow, "流转记录", "流转记录中同时有“流程结束”“流程完成”两项内容"),
+    ):
         absent_words = missing(required, observed)
         words = "、".join(f"“{word}”" for word in absent_words or required)
-        findings.append(absent(f"section:{label}", label + "中的" + words) if absent_words else ok(label + "有" + words, None))
+        findings.append(
+            absent(f"section:{label}", label + "中的" + words, target, label + "中没有" + "".join(f"“{word}”" for word in absent_words)) if absent_words else ok(label + "有" + words, None)
+        )
 
     for label, positive, negative in CHOICES:
         marks = form.picks.get(label, set())
@@ -72,17 +77,18 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             findings.append(diagnosed(verdict, UnreadPoint(point_id=point_id, scope=label, reason=verdict.reason, sources=sources) if sources else None, complete=True))
         elif (False, True) in marks:
             verdict = ng(f"{label}勾选的是“{negative}”", None)
-            findings.append(diagnosed(verdict, condition_failure(point_id=point_id, requirement=f"{label}勾选“{positive}”", observation=verdict.reason, sources=sources), complete=True))
+            findings.append(diagnosed(verdict, condition_failure(point_id=point_id, requirement=f"{label}勾选“{positive}”", observation=f"{label}勾选了“{negative}”", sources=sources), complete=True))
         elif (True, False) in marks:
             findings.append(ok(f"{label}勾选“{positive}”", None))
         else:
-            findings.append(absent(point_id, f"“{label}”的勾选"))
+            findings.append(absent(point_id, f"“{label}”的勾选", f"{label}勾选“{positive}”", f"{label}没有勾选"))
 
     present = [role for role in ROLES if role in form.roles]
+    slots = "有UAES侧工艺、质量、项目工程师签字栏，至少两方用手写签名或电子签章签署；模板设全部三栏的，三栏都签"
     if not present:
-        findings.append(absent("responsible-slots", "UAES工艺、质量、项目工程师签字栏"))
+        findings.append(absent("responsible-slots", "UAES工艺、质量、项目工程师签字栏", slots, "没有UAES侧工艺、质量、项目工程师签字栏"))
     elif len(present) < 2 and not text.unread:
-        findings.append(absent("responsible-slots", "至少两个UAES责任职能签字栏"))
+        findings.append(absent("responsible-slots", "至少两个UAES责任职能签字栏", slots, f"UAES侧只有{present[0]}签字栏"))
     else:
         fields = {role: f"UAES侧“{role}”职能栏有手写签名或电子签章；打印体姓名、空白、只写“/”或“N/A”为false；供应商方签字不算。" for role in present}
         reading, error = read_visual_fields(batch.by_audit_id[doc.file_version_id], fields, native=False)
@@ -101,7 +107,12 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
                     diagnosed(
                         ng(f"UAES侧{unsigned}栏未签，请补签" + (f"；尚未核实{unknown}栏的签署" if unknown else ""), None),
                         *(
-                            condition_failure(point_id=f"signature:{role}", requirement=f"UAES侧{role}签署", observation="该栏未签", sources=visual_witnesses(reading.sources, role, False))
+                            condition_failure(
+                                point_id=f"signature:{role}",
+                                requirement=f"UAES侧{role}栏有手写签名或电子签章；打印体姓名、空白、只写“/”或“N/A”都不算签字",
+                                observation=f"UAES侧{role}栏没有签字",
+                                sources=visual_witnesses(reading.sources, role, False),
+                            )
                             for role in present
                             if states[role] is False
                         ),

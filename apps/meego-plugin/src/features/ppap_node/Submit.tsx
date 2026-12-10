@@ -3,10 +3,10 @@
 // own, so the person may leave. An unknown receipt is read back by its request id, never sent again blindly.
 import { Button, Spin, Tag, Typography } from '@douyinfe/semi-ui';
 import { useCallback, useEffect, useRef, useState, type ComponentProps } from 'react';
-import { toast, useReturn } from '../../shared/feedback';
+import { confirm, toast, useReturn } from '../../shared/feedback';
 import { itemPath, workItem, type Item } from '../../shared/host';
 import { call, explain, newId, PpapError, refused, say, startSession } from '../../shared/ppap';
-import { moving, view, type Submission, type Summary, type Tone } from './status';
+import { caution, moving, view, type Submission, type Summary, type Tone } from './status';
 import './style.css';
 
 const { Text } = Typography;
@@ -149,6 +149,14 @@ export default function Submit({ context, watch }: Props) {
     if (!ready || busy) return;
     const path = `${itemPath(ready.item)}/submissions`;
     const again = unconfirmed.current;
+    // A new submission audits and charges every file: ask first when what the last round raised is still as it was.
+    // Reading back one already sent asks nothing.
+    const ask = again ? null : caution(ready.summary);
+    if (ask) {
+      setBusy(true);
+      const go = await confirm(ask).finally(() => setBusy(false));
+      if (!go) return;
+    }
     const pending = again ?? { id: newId(), before: ready.summary.submission?.request_id ?? null };
     const { id } = pending;
     unconfirmed.current = pending;

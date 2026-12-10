@@ -34,8 +34,12 @@ CONCLUSION_LABELS = {"NG": "不符合", "UNKNOWN": "待审核", "PASS": "符合"
 SUPPLIER_ACTIONS = frozenset({"supply", "complete_field", "verify"})
 LEVELS = ("A", "B", "C", None)
 GENERIC_FIX = "按依据条款修改后重新提交。"
-INCOMPLETE_NOTE = "另请对照依据条款全面核对本条。"
+INCOMPLETE_NOTE = "本条还有其他要求，改好后会一并重新判定。"
+# What the supplier does with the list, and where to say an item looks wrong (#389 roles: 认为判错就在评论里 @SQE).
+LEAD = "以下各项都改好、补齐后，更新「PPAP 资料」，再提交预审。认为哪一项判得不对，在评论里 @SQE 说明。"
 MISSING_GROUP = "缺少的文件"
+# Units a checker names for a ratio (Kappa, Cpk): a number reads as itself.
+DIMENSIONLESS = {"无量纲", "无单位"}
 SQE_CHECKS = "这一项需要 SQE 核对"
 # A clause quoted as what an SQE checks is cut to about this many characters.
 BASIS_CHARS = 60
@@ -58,7 +62,8 @@ _CONTROL = re.compile(r"[\000-\010\013\014\016-\037]")
 @dataclass(frozen=True)
 class Opinion:
     """One round's opinion. ``conclusion`` is NG / UNKNOWN / PASS, or INCOMPLETE, which is never written to the field;
-    ``summary`` is its first line; ``supplier`` and ``customer`` are the items it lists, in order."""
+    ``summary`` is its first line; ``supplier`` and ``customer`` are the items it lists, in order; ``fix_files`` the file
+    versions the supplier changes (documents to hand in are not among them)."""
 
     conclusion: str
     summary: str
@@ -66,6 +71,7 @@ class Opinion:
     counts: dict[str, int]
     supplier: list[dict]
     customer: list[dict]
+    fix_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -115,14 +121,17 @@ def _clean(value: object) -> str:
 
 
 # Characters that would turn text from an original or a checker into a link, a mention, HTML, code, emphasis or a list:
-# replaced by their full-width forms, which read the same and are inert in every parser.
-_MARKDOWN = str.maketrans({"|": "｜", "<": "＜", ">": "＞", "@": "＠", "[": "［", "]": "］", "`": "｀", "\\": "＼", "*": "＊", "_": "＿", "~": "～", "&": "＆"})
+# replaced by their full-width forms, which read the same and are inert in every parser. Feishu Project ignores backslash
+# escapes, so this is the only way. Read back there on 2026-12-10: "&" and an underscore inside a word (CP_v2.xlsx) stay
+# as typed, so they are kept and a file name stays searchable; an underscore at a word's edge starts emphasis.
+_MARKDOWN = str.maketrans({"|": "｜", "<": "＜", ">": "＞", "@": "＠", "[": "［", "]": "］", "`": "｀", "\\": "＼", "*": "＊", "~": "～"})
+_EDGE_UNDERSCORE = re.compile(r"(?<![^\W_])_|_(?![^\W_])")
 
 
 def inert(text: object) -> str:
     """Text from outside PPAP (an original, a checker, a person's name) as one line of Markdown that never becomes a
     link, a mention, HTML, code or emphasis."""
-    text = _clean(text).translate(_MARKDOWN).replace("://", "：//")
+    text = _EDGE_UNDERSCORE.sub("＿", _clean(text).translate(_MARKDOWN)).replace("://", "：//")
     return re.sub(r"(?i)(www)\.", r"\1．", text)
 
 
@@ -190,21 +199,41 @@ def _problem(check: dict, action: dict) -> str:
     if kind == "mismatch" and all(value[key] for key in ("field", "expected", "actual", "expected_role", "actual_role")):
         return f"{value['field']}不一致：{value['expected_role']}为「{value['expected']}」，{value['actual_role']}为「{value['actual']}」"
     if kind == "out_of_range" and value["field"] and value["value"]:
-        return f"{value['field']}为 {' '.join(filter(None, (value['value'], value['unit'])))}，不在条款要求的范围内"
+        unit = "" if value["unit"] in DIMENSIONLESS else value["unit"]
+        found = f"{value['field']}为 {' '.join(filter(None, (value['value'], unit)))}"
+        limits = _limits(_point(check, action.get("point_id")), unit)
+        return found + (f"，条款要求{limits}" if limits else "，不在条款要求的范围内")
     if kind == "condition_failed" and value["observation"]:
         return value["observation"]
     return _clean((check.get("finding") or {}).get("suggestions")) or PROBLEMS.get(str(kind), "不符合条款要求")
 
 
+def _limits(point: dict, unit: str) -> str:
+    """「≥ 1.33 且 ≤ 2」 from an out-of-range point's bounds; empty without one."""
+    parts = []
+    for bound, inclusive, closed, open_ in (("lower", "lower_inclusive", "≥", ">"), ("upper", "upper_inclusive", "≤", "<")):
+        if point.get(bound) is not None:
+            parts.append(f"{closed if point.get(inclusive) else open_} {_clean(point[bound])}" + (f" {unit}" if unit else ""))
+    return " 且 ".join(parts)
+
+
 def _fix(check: dict, action: dict) -> str:
-    """怎么改: what the supplier makes true. Where the action's own words only restate the problem (a failed condition,
-    two values that disagree), the fix names the target instead, so the line says each thing once."""
+    """怎么改: what the supplier does, never the problem again. The problem says what the original shows; the fix says
+    what to make true (the checker's requirement), or the one thing to do for a missing or wrong document."""
     value = _operands(check, action)
     kind = action.get("kind")
     if kind == "condition_failed" and value["requirement"]:
-        return f"按要求改正：{value['requirement']}。"
+        return f"需要：{value['requirement']}。"
     if kind == "mismatch" and all(value[key] for key in ("expected_role", "actual_role")):
         return f"核对{value['expected_role']}和{value['actual_role']}，改成一致。"
+    if kind == "missing_document":
+        return "补交。"
+    if kind == "wrong_document" and value["document"]:
+        return f"换成零件号 {value['part_number']} 的《{value['document']}》。" if value["part_number"] else f"换成正确的《{value['document']}》。"
+    if kind == "missing_required_field" and value["field"]:
+        return f"写明{value['field']}。"
+    if kind == "out_of_range":
+        return "核对后改正。"
     return _clean(action.get("instruction"))
 
 
@@ -282,7 +311,7 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
     owners: dict[tuple[str, str, str], _Item] = {}
     for position, code in enumerate(round.missing):
         name = type_names().get(code, code)
-        items.append(round.item(files=[name], texts=[name], actions=[f"补交《{name}》。"], order=(-1, position, 0), members=[("missing", code)], missing=True))
+        items.append(round.item(files=[name], texts=[name], actions=["补交。"], order=(-1, position, 0), members=[("missing", code)], missing=True))
     for fid, audit in round.audits:
         for index, check in enumerate(audit["checks"]):
             if check.get("outcome") != "NG":
@@ -410,7 +439,8 @@ def _supplier_rows(round: _Round, items: list[_Item]) -> list[tuple[str, list[di
     ordered = sorted((key for key in groups if key), key=lambda key: [round.index.get(fid, len(round.index)) for fid in key]) + ([()] if () in groups else [])
     found = []
     for key in ordered:
-        label = "、".join(round.name(fid) for fid in key) or MISSING_GROUP
+        documents = list(dict.fromkeys(round.document(fid) for fid in key))
+        label = f"{'、'.join(documents)}：{'、'.join(round.name(fid) for fid in key)}" if key else MISSING_GROUP
         rows = []
         for item in groups[key]:
             fixes = [*item.actions, *([INCOMPLETE_NOTE] if item.incomplete else []), *(["改好后将一并重新核对" + "、".join(item.rechecks)] if item.rechecks else [])]
@@ -441,16 +471,44 @@ def _check_line(row: dict) -> str:
     return f"- {where}：{inert(row['check'])}" if where else f"- {inert(row['check'])}"
 
 
-def _title(number: int, fixes: int, files: int) -> str:
-    if not fixes:
+def _title(number: int, fixes: int, missing: int) -> str:
+    """需修改 counts every item, as the comment and the control do; what part is a document to hand in is said apart."""
+    if not fixes + missing:
         return f"PPAP 第 {number} 轮意见 · 无需修改"
-    return f"PPAP 第 {number} 轮意见 · 需修改 {fixes} 处" + (f"（{files} 个文件）" if files else "")
+    split = f"（改 {fixes} 处、补交 {missing} 份文件）" if fixes and missing else f"（补交 {missing} 份文件）" if missing else ""
+    return f"PPAP 第 {number} 轮意见 · 需修改 {fixes + missing} 处{split}"
 
 
-def _render(title: str, groups: list[tuple[str, list[dict]]], checks: list[dict], unlisted: int, unlisted_checks: int) -> str:
+def _progress(current: _Round, before: _Round, earlier: list[_Item]) -> str:
+    """How the previous round's items stand now. An item is fixed when every clause behind it now passes (a missing type
+    now handed in) and still open when each is NG again; anything not comparable keeps the sentence out."""
+    if not earlier:
+        return ""
+    fixed = still = 0
+    for item in earlier:
+        outcomes: list[str | None] = []
+        for fid, clause in item.members:
+            if fid == "missing":
+                outcomes.append("NG" if clause in current.missing else "PASS")
+            elif fid == "unmapped":
+                outcomes.append(None)
+            else:
+                outcomes.append((_comparable(before, current, fid, clause) or {}).get("outcome"))
+        fixed += all(outcome == "PASS" for outcome in outcomes)
+        still += all(outcome == "NG" for outcome in outcomes)
+    if fixed == len(earlier):
+        return f"上一轮提出的 {len(earlier)} 处都已改好。"
+    if fixed:
+        return f"上一轮提出的 {len(earlier)} 处，已改好 {fixed} 处。"
+    return f"上一轮提出的 {len(earlier)} 处都还没有改好。" if still == len(earlier) else ""
+
+
+def _render(title: str, lead: list[str], groups: list[tuple[str, list[dict]]], checks: list[dict], unlisted: int, unlisted_checks: int) -> str:
     """Feishu Project rich text, numbered across groups. The numbers are plain text, one paragraph per item: Feishu
     Project restarts every Markdown ordered list at 1 whatever its start, so 「4）」 is the only way to keep 4."""
     lines = [f"**{title}**"]
+    for sentence in lead:
+        lines += ["", sentence]
     number = 0
     for label, rows in groups:
         if not rows:
@@ -469,11 +527,11 @@ def _render(title: str, groups: list[tuple[str, list[dict]]], checks: list[dict]
     return "\n".join(lines) + "\n"
 
 
-def _fit(title: str, groups: list[tuple[str, list[dict]]], checks: list[dict], limit: int) -> str:
+def _fit(title: str, lead: list[str], groups: list[tuple[str, list[dict]]], checks: list[dict], limit: int) -> str:
     """The text whole, else without the last items of the longest groups (the SQE's list counting as one)."""
     groups, checks = [(label, list(rows)) for label, rows in groups], list(checks)
     unlisted = unlisted_checks = 0
-    text = _render(title, groups, checks, 0, 0)
+    text = _render(title, lead, groups, checks, 0, 0)
     excess = len(text) - limit
     while excess > 0:
         longest = max((rows for _label, rows in groups), key=len, default=[])
@@ -487,7 +545,7 @@ def _fit(title: str, groups: list[tuple[str, list[dict]]], checks: list[dict], l
             break
         if excess <= 0:
             # Line numbers and the added sentences change the length a little: measured again.
-            text = _render(title, groups, checks, unlisted, unlisted_checks)
+            text = _render(title, lead, groups, checks, unlisted, unlisted_checks)
             excess = len(text) - limit
     return text
 
@@ -522,16 +580,21 @@ def build_opinion(
     ``audits`` is ``round_file_audits(round, <all input file ids>, for_report=True)``; ``files`` the task's file rows in
     their frozen order (removed and reference files included); ``round_inputs`` the round's ``inputs``; ``customer`` the
     chosen rule set (registered key or id); ``required_types`` the space's 应交 type codes; ``execution`` the round's.
-    ``previous`` is the predecessor round as ``{"audits", "files", "round_inputs"[, "required_types"]}``, or None for a
-    first round.
+    ``previous`` is the predecessor round as ``{"audits", "files", "round_inputs"[, "required_types", "execution"]}``, or
+    None for a first round.
     """
     required_types = list(required_types)
     round, supplier, customer_items, technical = _project({"audits": audits, "files": files, "round_inputs": round_inputs}, customer, required_types)
-    if previous is not None:
+    progress = ""
+    # A previous round that did not run to its end listed nothing: nothing in it was raised, so nothing compares.
+    if previous is not None and previous.get("execution", "completed") != "failed":
         before = _Round(previous["audits"], previous["files"], previous["round_inputs"], customer, previous.get("required_types", required_types))
         _compare(round, supplier, before)
-    fixed_files = len({fid for item in supplier if not item.missing for fid in item.fids})
-    counts = {"supplier": len(supplier), "customer": len(customer_items), "technical": len(technical), "files": fixed_files}
+        progress = _progress(round, before, _supplier(before)[0])
+    fix_files = tuple(sorted({fid for item in supplier if not item.missing for fid in item.fids}))
+    fixed_files = len(fix_files)
+    missing = sum(item.missing for item in supplier)
+    counts = {"supplier": len(supplier), "customer": len(customer_items), "technical": len(technical), "files": fixed_files, "missing": missing}
     groups = _supplier_rows(round, supplier)
     checks = [{"file": "、".join(item.files), "location": "、".join(item.locations), "check": _join(item.actions) or SQE_CHECKS} for item in [*customer_items, *technical]]
     rows = [{"number": index, **row} for index, row in enumerate((row for _label, group in groups for row in group), 1)]
@@ -540,5 +603,6 @@ def build_opinion(
         markdown = incomplete_markdown(number, [round.name(fid) for fid in unfinished])
         return Opinion("INCOMPLETE", markdown.split("\n", 1)[0].strip("*"), markdown, counts, rows, checks)
     conclusion = "NG" if supplier else "UNKNOWN" if customer_items or technical else "PASS"
-    title = _title(number, len(supplier), fixed_files)
-    return Opinion(conclusion, title, _fit(title, groups, checks, limit), counts, rows, checks)
+    title = _title(number, len(supplier) - missing, missing)
+    lead = [sentence for sentence in (progress, LEAD if supplier else "") if sentence]
+    return Opinion(conclusion, title, _fit(title, lead, groups, checks, limit), counts, rows, checks, fix_files)

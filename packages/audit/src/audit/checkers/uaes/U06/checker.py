@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -114,7 +115,7 @@ def minimum_count_and_value(read: ReportTableReads) -> Verdict:
                 errors.append(_placed(f"{report.where}{error}", error, report.where))
                 if isinstance(error, Place) and error.cell and not read.pdf:
                     src = read.facts.cite(*error.cell)
-                    invalid = condition_failure(point_id=f"{report.where}/{field}/invalid", requirement=f"{field}应为有效测量数值", observation=str(error), sources=(src,))
+                    invalid = condition_failure(point_id=f"{report.where}/{field}/invalid", requirement=_MEASURED[field], observation=_bare(error), sources=(src,))
                     if invalid:
                         points.append(invalid)
             elif value is None or (field == "读数次数" and report.bounded and value >= _MIN_READINGS):
@@ -161,14 +162,14 @@ def explicit_minimum_value(read: ReportTableReads) -> Verdict:
             errors.append(_placed(f"{report.where}{error}", error, report.where))
             if isinstance(error, Place) and error.cell and not read.pdf:
                 src = read.facts.cite(*error.cell)
-                invalid = condition_failure(point_id=f"{report.where}/Ppk/invalid", requirement="Ppk应为有效测量数值", observation=str(error), sources=(src,))
+                invalid = condition_failure(point_id=f"{report.where}/Ppk/invalid", requirement=_MEASURED["Ppk"], observation=_bare(error), sources=(src,))
                 if invalid:
                     points.append(invalid)
         elif ppk is None and report.only_cpk:
             observation = f"工艺能力认证报告{report.where}仅列出Cpk而没有给出Ppk值"
             failures.append(observation)
             if report.ppk_scope:
-                missing_ppk = condition_failure(point_id=f"{report.where}/Ppk/missing", requirement="研究报告给出Ppk，而非仅列Cpk", observation=observation, sources=(report.ppk_scope,))
+                missing_ppk = condition_failure(point_id=f"{report.where}/Ppk/missing", requirement=_MEASURED["Ppk"], observation="只列出Cpk，没有Ppk值", sources=(report.ppk_scope,))
                 if missing_ppk:
                     points.append(missing_ppk)
         elif ppk is None:
@@ -245,6 +246,31 @@ def unwritten_cpk(at: str, name: object, absent: bool) -> str:
     return f"能力汇总{at}“{name}”清单未写CPK结果（{where}），同行反应计划和备注也空白。"
 
 
+def unwritten_cpk_seen(value: object, absent: bool) -> str:
+    if absent:
+        # The whole list lacks the column; naming the feature would read as if it had its own list.
+        return "清单没有CPK栏，该行反应计划和备注也空白"
+    return f"CPK结果{_blank(value)}，反应计划和备注也空白"
+
+
+def _blank(value: object) -> str:
+    return "只写“/”" if compact(value) == "/" else "空白"
+
+
+def _bare(error: object) -> str:
+    """A read error as the original shows it, without the converted row it was found on."""
+    return re.sub(r"（第\d+行）", "", str(error))
+
+
+# What the fix leaves in the original (PCE:1, PCE:2, PCE:3).
+_MEASURED = {
+    "读数次数": "读数次数写出实测数值，不少于125",
+    "Cpk": "Cpk写出实测数值，不低于1.33",
+    "Ppk": "报告给出Ppk实测数值，不低于1.67",
+}
+_ON_TARGET = "CPK、PPK结果都填写且不低于目标值（目标以PGQP1为准，其次报告自带；都未载明的按Cpk≥1.33、Ppk≥1.67），否则在该行反应计划或备注写明内容"
+
+
 _CPK_HINT = "请在汇总清单填入该特性的CPK目标值和研究页的实测CPK，低于目标的写明反应计划；确实不填CPK的，在反应计划或备注写明原因。"
 
 
@@ -305,19 +331,18 @@ def check_summary_rows(read: ReportTableReads, failures: list[Verdict]) -> Verdi
                     plans.append(marked[r])
             planned = any_of(plans) if plans else False
 
-            def failed_row(observation: str, *operands: EvidenceSource, hint: str = "") -> None:
+            def failed_row(reason: str, observation: str, *operands: EvidenceSource, hint: str = "", named: bool = True) -> None:
                 # It is the combined requirement that fails. Do not instruct the supplier to rewrite a
                 # measured Cpk, or present the alternative "reaction plan / explanation" as two missing fields.
-                point = condition_failure(
-                    point_id=f"{ws.title}/{r}/results-or-reaction", requirement="特性行能力结果满足目标，或同行有反应计划或说明", observation=observation, sources=(*operands, *row_evidence)
-                )
-                failures.append(diagnosed(ng(observation + hint, None), point, complete=bool(row_evidence) and not target_gaps and not marks))
+                seen = f"“{raw['name']}”{observation}" if named else observation
+                point = condition_failure(point_id=f"{ws.title}/{r}/results-or-reaction", requirement=_ON_TARGET, observation=seen, sources=(*operands, *row_evidence))
+                failures.append(diagnosed(ng(reason + hint, None), point, complete=bool(row_evidence) and not target_gaps and not marks))
 
             # No CPK result is not a result at or above its target, whatever the target: the row is not on target.
             cpk_blank = cpk_absent or ("Cpk" in cols and compact(raw.get("Cpk")) in {"", "/"} and not read.uncomputed(sheet, r, cols["Cpk"]))
             if cpk_blank and planned is False:
                 operand = read.facts.cite(sheet, r, cols["Cpk"] if "Cpk" in cols else cols["name"])
-                failed_row(unwritten_cpk(at, raw["name"], cpk_absent), operand, hint=_CPK_HINT)
+                failed_row(unwritten_cpk(at, raw["name"], cpk_absent), unwritten_cpk_seen(raw.get("Cpk"), cpk_absent), operand, hint=_CPK_HINT, named=not cpk_absent)
                 continue
             if target_gaps:
                 # A valid plan on this row satisfies either side of the threshold
@@ -362,6 +387,7 @@ def check_summary_rows(read: ReportTableReads, failures: list[Verdict]) -> Verdi
                 operand = read.facts.cite(sheet, r, cols["Ppk"])
                 failed_row(
                     f"能力汇总{at}“{raw['name']}”Cpk达标，但Ppk结果没有填写（空白或只写“/”），同行反应计划和备注也空白。",
+                    f"Cpk达标，Ppk结果{_blank(raw.get('Ppk'))}，反应计划和备注也空白",
                     operand,
                     hint="请在该行填入Ppk目标值和研究页的实测Ppk，低于目标的写明反应计划；确实不填Ppk的，在反应计划或备注写明原因。",
                 )
@@ -369,10 +395,10 @@ def check_summary_rows(read: ReportTableReads, failures: list[Verdict]) -> Verdi
             row_state = any_of((all_of(comparisons), planned))
             if row_state is False:
                 if not below:
-                    failed_row(unwritten_cpk(at, raw["name"], cpk_absent), hint=_CPK_HINT)
+                    failed_row(unwritten_cpk(at, raw["name"], cpk_absent), unwritten_cpk_seen(raw.get("Cpk"), cpk_absent), hint=_CPK_HINT, named=not cpk_absent)
                 else:
                     measured = "；".join(f"{k}为{a}，低于目标{t}" for k, a, t in below)
-                    failed_row(f"能力汇总{at}“{raw['name']}”{measured}，同行没有反应计划或备注。")
+                    failed_row(f"能力汇总{at}“{raw['name']}”{measured}，同行没有反应计划或备注。", f"{measured}，没有反应计划或备注")
                 continue
             if below:
                 low_rows += 1
@@ -491,7 +517,10 @@ def check_local_studies(read: ReportTableReads, scoped: DirectorySources) -> Ver
                             err = candidate.errors.get(key)
                             if isinstance(err, Place) and err.cell:
                                 invalid = condition_failure(
-                                    point_id=f"{name}/{study_sheet.title}/{key}", requirement="定量过程特性研究应提供可读的实测指数", observation=f"{key}：{err}", sources=(read.facts.cite(*err.cell),)
+                                    point_id=f"{name}/{study_sheet.title}/{key}",
+                                    requirement=f"“{name}”的能力研究页给出Cpk或Ppk实测值",
+                                    observation=_bare(err),
+                                    sources=(read.facts.cite(*err.cell),),
                                 )
                                 if invalid:
                                     study_points.append(invalid)
@@ -685,8 +714,8 @@ def compare_coverage(read: ReportTableReads, scoped: DirectorySources, absent: s
                 points.append(
                     condition_failure(
                         point_id=f"directory/{name}",
-                        requirement=f"确认同套目录应包含PGQP1所列“{name}”",
-                        observation=f"PGQP1列有“{name}”，已核实的目录未列",
+                        requirement=f"过程能力分析报告目录按PGQP1写的名称列出“{name}”",
+                        observation=f"目录没有列出“{name}”",
                         sources=(required, *scoped.directory_scopes),
                     )
                     if scoped.directory_scopes

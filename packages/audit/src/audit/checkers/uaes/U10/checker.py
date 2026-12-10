@@ -24,7 +24,16 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
         # The unrecognisable-imprint case has a different predicate than proved absence.
         sources = visual_witnesses(reads.sources, "controlled_stamp", False)
         if sources:
-            stamp = diagnosed(stamp, condition_failure(point_id="controlled-imprint", requirement="受控印章", observation=stamp.reason, sources=sources), complete=True)
+            stamp = diagnosed(
+                stamp,
+                condition_failure(
+                    point_id="controlled-imprint",
+                    requirement="盖受控章，章内文字和受控标识清晰可辨",
+                    observation="疑似印章的章内文字或受控标识认不出" if "无法辨识" in stamp.reason else "没有受控章",
+                    sources=sources,
+                ),
+                complete=True,
+            )
     counterparts: dict[Literal["图纸", "ISIR材料报告"], list[AuditInput]] = {
         "图纸": related_files(batch, doc.file_version_id, DRAWING, customer="UAES"),
         "ISIR材料报告": related_files(batch, doc.file_version_id, ISIR, customer="UAES"),
@@ -133,7 +142,12 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
         failures.append(
             diagnosed(
                 ng(f"{shown}；各份文件写出的执行标准号不止一个（{listed}），牌号不能算一致", None),
-                condition_failure(point_id="peer-standards", requirement="关联材料文件执行标准一致", observation=listed, sources=sources),
+                condition_failure(
+                    point_id="peer-standards",
+                    requirement="各份文件写出的执行标准号相同（编号相同、年代号不同也算不同）",
+                    observation="各份文件写的执行标准号不同：" + "、".join(f"“{value}”" for value in written),
+                    sources=sources,
+                ),
                 complete=True,
             )
         )

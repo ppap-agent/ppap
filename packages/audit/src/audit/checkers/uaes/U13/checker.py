@@ -11,6 +11,10 @@ from audit.tools.binary import read_header
 from audit.tools.rules import require
 from documents.original import Original
 
+_FORMATS = "jpg／jpeg／png／bmp／tif／tiff"
+# What the supplier submitted, in plain words, for a non-picture container.
+_KINDS = {"PDF": "PDF文档", "ZIP": "Office文档（如xlsx、docx）", "OLE": "Office文档（如xls、doc）"}
+
 
 @clause("PHOTO:1", title="生产件样品照片按文件头判定图片格式")
 def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
@@ -20,7 +24,12 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     if observed.size < 4:
         return diagnosed(
             ng(f"文件{name}为{observed.size}字节，文件头不足4字节，无法判型，属文件对象不可获取，请补交原始图片文件。", evidence),
-            condition_failure(point_id="original-object", requirement="可读取的原始照片文件", observation=f"原件共 {observed.size} 字节，不足以识别图片格式", sources=(observed.source,)),
+            condition_failure(
+                point_id="original-object",
+                requirement=f"补交可读的原始照片文件，格式为{_FORMATS}之一",
+                observation="文件是空的" if observed.size == 0 else f"文件只有{observed.size}字节，不是完整的图片",
+                sources=(observed.source,),
+            ),
             complete=True,
         )
     # A container with embedded pictures does not satisfy the requirement for a picture original.
@@ -39,6 +48,13 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     )
     if not supported:
         decision = diagnosed(
-            decision, condition_failure(point_id="image-carrier", requirement="原始载体是条文列举的图片格式", observation=observed.description, sources=(observed.source,)), complete=True
+            decision,
+            condition_failure(
+                point_id="image-carrier",
+                requirement=f"改交图片格式的原始照片文件，格式为{_FORMATS}之一；.pdf／.xlsx／.xls／.docx 等文档容器即使内含照片也不算",
+                observation=f"文件实际是{_KINDS.get(observed.format, observed.description)}" if observed.format else "文件不是图片格式",
+                sources=(observed.source,),
+            ),
+            complete=True,
         )
     return replace(decision, evidence=evidence)

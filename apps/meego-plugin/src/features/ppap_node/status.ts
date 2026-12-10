@@ -25,8 +25,12 @@ export type Round = {
 export type Summary = {
   configured: boolean;
   /** `changed`: the attachments are no longer those the latest round read. `submission_changed`: they are no longer
-   * those the submission preparing or waiting read, which will then not start. */
-  materials: { count: number; changed?: boolean; submission_changed?: boolean } | null;
+   * those the submission preparing or waiting read, which will then not start. `unfixed`: what the latest round, ended
+   * 不符合, asked to change that is still as it was: attachments not replaced, documents not handed in. */
+  materials: {
+    count: number; changed?: boolean; submission_changed?: boolean;
+    unfixed?: { names: string[]; missing: number } | null;
+  } | null;
   submission: Submission | null;
   round: Round | null;
   field_conclusion: string | null;
@@ -115,7 +119,11 @@ function standing(summary: Summary, reason: Reason): View {
     return empty ? upload : line('上一轮没有审完，请重新提交预审。', { tone: 'warning', action: again(true) });
   }
   if (materials?.changed || (submission?.state === 'waiting' && materials?.submission_changed) || summary.field_stale) {
-    return empty ? upload : line('资料改过，重新提交预审后才能完成本节点。', { tone: 'warning', action: again(true) });
+    if (empty) return upload;
+    const left = materials?.changed ? leftover(materials.unfixed) : '';
+    return left
+      ? line(`${left}，见「PPAP 审核意见」。`, { tone: 'warning', action: again(false) })
+      : line('资料改过，重新提交预审后才能完成本节点。', { tone: 'warning', action: again(true) });
   }
   // A result that could not be written is the admin's to retry; files changed since make it moot (above).
   if (summary.writeback === 'failed') return line('结果还没写进工作项，请联系空间管理员。', { tone: 'muted' });
@@ -126,6 +134,29 @@ function standing(summary: Summary, reason: Reason): View {
   if (conclusion && SETTLED.has(conclusion)) return line('可以完成本节点。', { tag });
   if (empty) return upload;
   return line(`将审核「PPAP 资料」里的 ${count} 份文件。`, { action: { label: '提交预审', primary: true, disabled: !summary.can_submit } });
+}
+
+/** 「上一轮要改的 2 份文件还没替换、1 份还没补交」, or empty when nothing the last round raised is left as it was. */
+function leftover(unfixed: { names: string[]; missing: number } | null | undefined): string {
+  const names = unfixed?.names.length ?? 0;
+  const missing = unfixed?.missing ?? 0;
+  const parts = [names ? `${names} 份文件还没替换` : '', missing ? `${missing} 份还没补交` : ''].filter(Boolean);
+  return parts.length ? `上一轮要改的 ${parts.join('、')}` : '';
+}
+
+/** What to ask before submitting again: each submission audits and charges every file, and something the last round
+ * asked to change is still as it was. Null when there is nothing to ask. */
+export function caution({ materials }: Summary): { title: string; content: string; confirmText: string } | null {
+  const unfixed = materials?.unfixed;
+  if (!unfixed || (!unfixed.names.length && !unfixed.missing)) return null;
+  const files = unfixed.names.map(name => `《${name}》`).join('');
+  const said = [files ? `${files}还是上一轮的文件` : '', unfixed.missing ? `还有 ${unfixed.missing} 份文件没有补交` : ''].filter(Boolean).join('，');
+  const count = materials?.count ?? 0;
+  return {
+    title: '重新提交预审',
+    content: `${said}。重新提交会审核全部 ${count} 份文件并扣点。`,
+    confirmText: '仍然提交',
+  };
 }
 
 /** The control's line. A submission whose receipt never arrived is said so, keeping the action to click again. */

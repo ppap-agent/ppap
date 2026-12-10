@@ -832,7 +832,7 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
         # Until the space is configured nothing is taken.
         summary = client.get(ITEM + "/summary", headers=supplier).json()
         assert (summary["configured"], summary["can_submit"], summary["block"]["code"]) == (False, False, "meego_space_not_configured")
-        assert summary["materials"] == {"count": 1, "changed": False, "submission_changed": False} and summary["submission"] is None and summary["round"] is None
+        assert summary["materials"] == {"count": 1, "changed": False, "submission_changed": False, "unfixed": None} and summary["submission"] is None and summary["round"] is None
         assert summary["field_stale"] is False and (summary["node"], summary["work_item"], summary["writeback"], summary["estimate"]) == (None, {"ended": False}, None, None)
         refused = space.submit(supplier)
         assert (refused.status_code, refused.json()["error"]) == (409, "meego_space_not_configured") and refused.json()["message"]
@@ -1004,7 +1004,7 @@ def test_a_submission_whose_materials_changed_before_acceptance_is_not_accepted_
         # The supplier adds a file while it waits: every file it audits is still there, but the set is not the same.
         host.files.append({"uid": "added-file", "name": "PFMEA.xlsx", "size": "1KB", "type": "application/vnd.ms-excel"})
         space.acting(space.supplier_key)
-        assert client.get(ITEM + "/summary", headers=supplier).json()["materials"] == {"count": 2, "changed": False, "submission_changed": True}
+        assert client.get(ITEM + "/summary", headers=supplier).json()["materials"] == {"count": 2, "changed": False, "submission_changed": True, "unfixed": None}
         space.acting(space.admin_key)
         approved = client.post(APPROVALS, json={"scope": "space"}, headers=admin)
         assert approved.status_code == 201 and approved.json()["settled"] == {"accepted": 0, "waiting": 0, "not_accepted": 1}
@@ -1019,7 +1019,7 @@ def test_a_submission_whose_materials_changed_before_acceptance_is_not_accepted_
         space.prepare()
         assert space.submission(again)[0] == "accepted" and space.charged()[0] == 1
         space.acting(space.supplier_key)
-        assert client.get(ITEM + "/summary", headers=supplier).json()["materials"] == {"count": 2, "changed": False, "submission_changed": False}
+        assert client.get(ITEM + "/summary", headers=supplier).json()["materials"] == {"count": 2, "changed": False, "submission_changed": False, "unfixed": None}
 
 
 def test_a_feishu_project_session_opens_only_the_plugin_routes(auth_store_factory, monkeypatch):
@@ -1301,7 +1301,8 @@ def test_materials_changed_after_a_round_clear_its_conclusion_when_feishu_projec
         approved = client.post(APPROVALS, json={"scope": "space"}, headers=space.admin)
         assert approved.json()["settled"] == {"accepted": 1, "waiting": 0, "not_accepted": 0}
         shown = space.summary()
-        assert (shown["round"]["state"], shown["round"]["settled"], shown["materials"], shown["field_stale"]) == ("running", False, {"count": 1, "changed": False, "submission_changed": False}, False)
+        unchanged = {"count": 1, "changed": False, "submission_changed": False, "unfixed": None}
+        assert (shown["round"]["state"], shown["round"]["settled"], shown["materials"], shown["field_stale"]) == ("running", False, unchanged, False)
         space.write_all()
         assert host.values["field_opinion"] == "**PPAP 第 1 轮审核中**\n"
 
@@ -1313,11 +1314,33 @@ def test_materials_changed_after_a_round_clear_its_conclusion_when_feishu_projec
         shown = space.summary()
         assert shown["round"]["settled"] is True and shown["field_stale"] is False and shown["field_conclusion"] in {"符合", "待审核"} and shown["writeback"] == "done"
 
+        # Had the round asked to change its file, the control would name it while 「PPAP 资料」 still holds it as it was.
+        with space.seed._conn() as conn:
+            (version,) = conn.execute("SELECT file_version_id FROM product.round_inputs WHERE round_id = %s AND role = 'target'", (round_id,)).fetchone()
+            stored = meego_writebacks.stored_opinion(conn, round_id)
+            assert stored["fix_files"] == []
+            ng = {**stored, "conclusion": "NG", "fix_files": [str(version)], "counts": {**stored["counts"], "missing": 1}}
+            conn.execute(
+                "UPDATE engine.jobs SET payload = jsonb_set(payload, '{opinion}', %s::jsonb) WHERE id = %s",
+                (json.dumps(ng), meego_writebacks.job_id(round_id, meego_writebacks.RESULT)),
+            )
+        name = host.files[0]["name"]
+        assert space.summary()["materials"]["unfixed"] == {"names": [name], "missing": 1}
+        kept = list(host.files)
+        host.files[:] = [{**host.files[0], "uid": "replaced-file"}]
+        assert space.summary()["materials"]["unfixed"] is None
+        host.files[:] = kept
+        with space.seed._conn() as conn:
+            conn.execute(
+                "UPDATE engine.jobs SET payload = jsonb_set(payload, '{opinion}', %s::jsonb) WHERE id = %s",
+                (json.dumps(stored), meego_writebacks.job_id(round_id, meego_writebacks.RESULT)),
+            )
+
         # A person releases the work item, then the supplier adds a file: the conclusion no longer speaks for the materials.
         host.values["field_ppap"] = "704"
         host.files.append({"uid": "added-file", "name": "PFMEA.xlsx", "size": "1KB", "type": "application/vnd.ms-excel"})
         shown = space.summary()
-        assert (shown["materials"], shown["field_stale"], shown["field_conclusion"]) == ({"count": 2, "changed": True, "submission_changed": False}, True, "人工放行")
+        assert (shown["materials"], shown["field_stale"], shown["field_conclusion"]) == ({"count": 2, "changed": True, "submission_changed": False, "unfixed": None}, True, "人工放行")
 
         # Not signed with the plugin's callback token, signed long ago, or not signed: refused, nothing queued.
         unsigned = [{**materials_event("e0"), "signature": signature} for signature in ("", "签名")]

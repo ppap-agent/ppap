@@ -49,6 +49,17 @@ from audit.tools.rules import require
 from audit.tools.visual import is_present
 from documents.files.text_rows import scanned_pages
 
+# Supplier signatures and stamp: the target state, and what an original lacking it shows.
+SIGNATURES = {
+    "prepared": "供应商编制栏有手写签字（或电子手写签名图层），不是打印体姓名",
+    "checked": "供应商审核栏有手写签字（或电子手写签名图层），不是打印体姓名",
+    "approved": "供应商批准栏有手写签字（或电子手写签名图层），不是打印体姓名",
+    "stamp": "签署区至少有一处印章（受控章或公章，含电子签章图层）",
+}
+UNSIGNED = {"prepared": "编制栏没有手写签字", "checked": "审核栏没有手写签字", "approved": "批准栏没有手写签字", "stamp": "签署区没有印章"}
+# SCL:2's four column kinds, with the header names the clause accepts for each.
+COLUMN_FORMS = {"编号/序号": "“编号/序号”", "特性名称": "“产品特性/过程特性/特殊特性名称”", "特性及公差": "“特性及公差/特性值”", "特性类型/类别": "“特性类型/特性类别”"}
+
 
 def feature_receipt(form, peer):
     if peer is not None and peer.source is not None:
@@ -109,7 +120,10 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
                     end = row.section.header_row - 1
                     points.append(
                         condition_failure(
-                            point_id=f"material-name:{title}", requirement="表头应写明物料名称", observation=msg, sources=sites(examined_range(form.tables, sheet, 1, 1, end, sheet_extent(sheet)[1]))
+                            point_id=f"material-name:{title}",
+                            requirement="表头设“物料名称”栏并填写内容",
+                            observation="表头没有写物料名称",
+                            sources=sites(examined_range(form.tables, sheet, 1, 1, end, sheet_extent(sheet)[1])),
                         )
                     )
                 continue
@@ -120,7 +134,14 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
             if not parts_in(text) or not re.search(r"[一-鿿A-Za-z]{2,}", name):
                 written = form.tables.cite(row.ws, row.row_index, row.columns["零件"].header_col)
                 problems.append(f"“{title}”第{row.row_index}行产品名称/零件号“{text.strip()}”缺物料{'编号' if not parts_in(text) else '名称'}")
-                points.append(condition_failure(point_id=f"material:{title}:{row.row_index}", requirement="物料行同时写明名称与零件号", observation=problems[-1], sources=(written,)))
+                points.append(
+                    condition_failure(
+                        point_id=f"material:{title}:{row.row_index}",
+                        requirement="每行的产品名称/零件号同时写明物料名称和物料编号",
+                        observation=f"产品名称/零件号写的是“{text.strip()}”，没有物料{'编号' if not parts_in(text) else '名称'}",
+                        sources=(written,),
+                    )
+                )
                 break
     else:
         names = [value for sheet in worksheets(ctx) for value in labelled(sheet, PART_NAME) if compact(value)]
@@ -130,7 +151,7 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
             msg = f"物料{'、'.join(missing)}字段不存在或内容为空"
             problems.append(msg)
             locations = sites(*(examined_range(form.tables, sheet, 1, 1, *sheet_extent(sheet)) for sheet in worksheets(ctx)))
-            points.append(condition_failure(point_id="labelled-material", requirement="原件列有物料名称和编号", observation=msg, sources=locations))
+            points.append(condition_failure(point_id="labelled-material", requirement="写明物料名称和物料编号，两栏都填内容", observation=f"没有写物料{'、'.join(missing)}", sources=locations))
     # Header fields: the rows above the characteristic rows, the table header included.
     sheets = Table(ctx).find_sheets("特殊特性清单", on_missing=Decision.IGNORE)
     if sheets:
@@ -143,7 +164,7 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
             msg = f"表头（第1～{top}行）缺{'、'.join(absent)}字段"
             problems.append(msg)
             region = sites(examined_range(form.tables, sheet, 1, 1, top, columns))
-            points.extend(condition_failure(point_id=f"header:{field}", requirement=f"清单表头列有{field}", observation=f"已核表头未见{field}", sources=region) for field in absent)
+            points.extend(condition_failure(point_id=f"header:{field}", requirement=f"表头写明{field}", observation=f"表头没有{field}", sources=region) for field in absent)
     elif reason := form.unreadable():
         return unable(f"{reason}，表头与签署尚未读取，需人工复核。", None)
     if problems:
@@ -156,20 +177,12 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
         result = ng(f"{scope}。{material_basis}；原件没有任何图片，编制、审核、批准栏没有手写签字或电子签名图层，也没有印章，签署不闭环。", None)
         return diagnosed(
             result,
-            *(
-                condition_failure(point_id=key, requirement=role, observation="原件未含任何图形或嵌入对象", sources=(inventory,))
-                for key, role in (("prepared", "编制签字"), ("checked", "审核签字"), ("approved", "批准签字"), ("stamp", "印章"))
-            ),
+            *(condition_failure(point_id=key, requirement=SIGNATURES[key], observation=UNSIGNED[key], sources=(inventory,)) for key in ("prepared", "checked", "approved", "stamp")),
             complete=not open_scope,
         )
     if open_scope:
         return unable(f"表头字段齐全；{open_scope}", None)
-    fields = {
-        "prepared": "供应商编制栏有手写签字（或电子手写签名图层），不是打印体姓名",
-        "checked": "供应商审核栏有手写签字（或电子手写签名图层），不是打印体姓名",
-        "approved": "供应商批准栏有手写签字（或电子手写签名图层），不是打印体姓名",
-        "stamp": "签署区至少有一处印章（受控章或公章，含电子签章图层）",
-    }
+    fields = SIGNATURES
     observed, error = read_visual_fields(form.batch.by_audit_id[form.doc.file_version_id], fields, native=False)
     form.tables.reads.include(observed.sources)
     if error:
@@ -184,7 +197,7 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
     )
     for key, present in signed.items():
         if present is False:
-            points.append(condition_failure(point_id=key, requirement=fields[key], observation="签署核查未见该项", sources=visual_witnesses(observed.sources, key, False)))
+            points.append(condition_failure(point_id=key, requirement=fields[key], observation=UNSIGNED[key], sources=visual_witnesses(observed.sources, key, False)))
     return diagnosed(replace(signature, reason=f"{scope}；物料字段与表头字段齐全；签署：{signature.reason}"), *points, complete=all(v is not None for v in signed.values()))
 
 
@@ -197,37 +210,52 @@ def required_record_fields(form: FeatureList) -> Verdict:
             return unable(f"{reason}，尚不能确认特殊特性清单的四类列，需人工复核。", None)
         return ng("原件中未见编号/序号、特性名称、特性及公差、特性类型四类列表头，缺列不通过。", None)
     part, rows, scope = form.scoped(ctx)
+    columns_missing: list[str] = []
+    points: list[DiagnosticPoint | None] = []
     for sheet in sheets:
         if rows and sheet.title not in {title for title, _row, _columns in rows}:
             continue
         columns = required_section(sheet, "特殊特性区").columns(optional=("特性编号", *NAMES, "特性值", "特性类别"))
         missing = missing_fields(columns, {"编号/序号": ("特性编号",), "特性名称": NAMES, "特性及公差": ("特性值",), "特性类型/类别": ("特性类别",)})
         if missing:
-            reminder = "；" + NO_PART_COLUMN.strip("（）") if NO_PART_COLUMN in scope else ""
-            result = ng(f"按本件号{part}过滤。特殊特性清单“{sheet.title}”缺少{'、'.join(missing)}列；按列结构判定，参与逐行必填判定0行（不表示表体无记录）{reminder}。", None)
+            # Every sheet's missing columns are reported; the first keeps the plain point ids.
+            suffix = f":{sheet.title}" if columns_missing else ""
+            columns_missing.append(f"特殊特性清单“{sheet.title}”缺少{'、'.join(missing)}列")
             header = required_section(sheet, "特殊特性区").resolved.header_row
             region = sites(examined_range(form.tables, sheet, header, 1, header, sheet_extent(sheet)[1]))
-            # Other sheets and the independently required row values have not been examined.
-            return diagnosed(result, *(condition_failure(point_id=f"column:{field}", requirement=f"清单列有{field}", observation=f"未见{field}列", sources=region) for field in missing))
+            points.extend(condition_failure(point_id=f"column:{field}{suffix}", requirement=f"清单设{COLUMN_FORMS[field]}列", observation=f"没有{field}列", sources=region) for field in missing)
+    if columns_missing and not rows:
+        reminder = "；" + NO_PART_COLUMN.strip("（）") if NO_PART_COLUMN in scope else ""
+        result = ng(f"按本件号{part}过滤。{'；'.join(columns_missing)}；按列结构判定，参与逐行必填判定0行（不表示表体无记录）{reminder}。", None)
+        return diagnosed(result, *points)
     if not rows:
         return ng(f"{scope}：清单中没有本件号的特性行，应填内容缺失。", None)
     problems, ordinary, unresolved, exempt = [], [], [], []
-    points: list[DiagnosticPoint | None] = []
     for title, row, columns in rows:
         name = next((str(row.value(column)).strip() for column in NAMES if filled(row, column, columns)), "")
         value = str(row.value("特性值")).strip() if filled(row, "特性值", columns) else ""
         mark = str(row.value("特性类别") or "").strip() if "特性类别" in columns else ""
         where = f"“{title}”第{row.row_index}行" + (f"（{name or value}）" if name or value else "")
-        blank = [label for present, label in ((filled(row, "特性编号", columns), "编号/序号"), (bool(name), "特性名称"), (bool(value), "特性及公差")) if not present]
-        if normalized(mark) in ORDINARY:
-            if declared := self_declared_class(name):
-                blank.append("特性类型/类别（名称自标类别" + declared + "）")
+        # A column the sheet lacks is reported once as a missing column, not again on each row.
+        blank = [
+            label
+            for present, label, keys in ((filled(row, "特性编号", columns), "编号/序号", ("特性编号",)), (bool(name), "特性名称", NAMES), (bool(value), "特性及公差", ("特性值",)))
+            if not present and any(key in columns for key in keys)
+        ]
+        own = ""
+        if "特性类别" in columns and normalized(mark) in ORDINARY:
+            if own := self_declared_class(name):
+                blank.append("特性类型/类别（名称自标类别" + own + "）")
             elif not blank:
                 exempt.append((row, columns, name, value))
         if blank:
             primary = {"编号/序号": "特性编号", "特性及公差": "特性值"}.get(blank[0], "特性类别" if blank[0].startswith("特性类型") else next((c for c in NAMES if c in columns), None))
             if primary in columns:
-                form.tables.cite(row.ws, row.row_index, columns[primary].header_col)
+                # After a proved missing column a cite only adds evidence: an unmapped PDF cell must not turn the NG into UNABLE.
+                if columns_missing:
+                    cell_site(form.tables, row.ws, row.row_index, columns[primary].header_col)
+                else:
+                    form.tables.cite(row.ws, row.row_index, columns[primary].header_col)
             for label in blank:
                 candidates = {
                     "编号/序号": ("特性编号",),
@@ -245,22 +273,31 @@ def required_record_fields(form: FeatureList) -> Verdict:
                 if len(receipts) == 1 and not receipts[0].excerpt.strip() and not label.startswith("特性类型"):
                     points.append(MissingFieldPoint(point_id=point_id, field=label, sources=receipts))
                 else:
-                    points.append(condition_failure(point_id=point_id, requirement=label, observation=f"{where}未按要求写明{label}", sources=receipts))
+                    typed = label.startswith("特性类型")
+                    points.append(
+                        condition_failure(
+                            point_id=point_id,
+                            requirement=f"在特性类型/特性类别列填写类别“{own}”" if typed else "每条特性记录填写编号/序号" if label == "编号/序号" else f"编号/序号有值的行填写{label}",
+                            observation=f"特性名称“{name}”自标类别{own}，特性类型/类别{'填“/”' if mark else '空着'}" if typed else f"{label}空着",
+                            sources=receipts,
+                        )
+                    )
             problems.append(f"{where}{'、'.join(blank)}为空")
     wanted = {(_independent_name(name, value), _spec_key(value)) for _row, _columns, name, value in exempt}
-    skipped_plan = bool(problems and exempt)
-    marked, pending = form.plan_marks(part, wanted) if not problems else ({}, set())
+    skipped_plan = bool((problems or columns_missing) and exempt)
+    marked, pending = form.plan_marks(part, wanted) if not problems and not columns_missing else ({}, set())
     for row, columns, name, value in exempt:
         key = (_independent_name(name, value), _spec_key(value))
         if key in marked:
             written = tuple(form.tables.cite(row.ws, row.row_index, columns[field].header_col) for field in (*NAMES, "特性值", "特性类别") if field in columns)
             problems.append(f"清单“{row.ws.title}”第{row.row_index}行“{name}”类别为空或“/”；{marked[key]}，不属于普通行豁免")
             peer = marked[key].source
+            tag = re.search(r"标为“(.+)”$", str(marked[key]))
             points.append(
                 condition_failure(
                     point_id=f"class:{row.ws.title}:{row.row_index}",
-                    requirement="同件同特性经控制计划明确分类时，清单须填类别",
-                    observation=problems[-1],
+                    requirement="控制计划已分类的特殊特性，清单在特性类型/特性类别列填写类别",
+                    observation=f"特性类型/类别{'填“/”' if str(row.value('特性类别') or '').strip() else '空着'}，控制计划把同一特性{f'标为“{tag[1]}”' if tag else '列为特殊特性'}",
                     sources=(peer, *written) if peer is not None and written else (),
                 )
             )
@@ -277,9 +314,9 @@ def required_record_fields(form: FeatureList) -> Verdict:
             ordinary.append(f"第{row.row_index}行")
     note = f"；{('、'.join(ordinary[:5]))}为仅作过程参考的普通行，特性类别留空或“/”，按已按规填写计（留痕）" if ordinary else ""
     result = require(
-        False if problems else None if unresolved else True,
+        False if problems or columns_missing else None if unresolved else True,
         passed=f"{scope}；四类列齐全，各行编号、特性名称、特性及公差、特性类别均已填写{note}。",
-        failed=f"{scope}。" + "；".join(problems[:5]) + (f"等{len(problems)}行" if len(problems) > 5 else "") + "。",
+        failed=f"{scope}。" + "；".join([*columns_missing, *problems[:5]]) + (f"等{len(problems)}行" if len(problems) > 5 else "") + "。",
         unknown=f"{scope}；控制计划的本件号、特性与分类未能完整对应，{'、'.join(unresolved[:5])}暂不能按普通行豁免。",
     )
     return diagnosed(result, *points, complete=not unresolved and not skipped_plan)
@@ -300,8 +337,8 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
         bound = sites(*(cell_site(form.tables, *at) for at in (*form.row_id_places, *form.peer_id_places))) if form.row_id_places and form.peer_id_places else ()
         point = condition_failure(
             point_id="part-scope",
-            requirement="特殊特性行与同批比对原件须能按同一件号配对",
-            observation=f"清单行件号为{'、'.join(sorted(listed))}；PGQP1表头件号为{'、'.join(sorted(peers))}，两者无交集",
+            requirement="同批提交零件号与清单件号一致的 PGQP1",
+            observation=f"清单行件号为{'、'.join(sorted(listed))}，PGQP1 表头零件号为{'、'.join(sorted(peers))}",
             sources=bound,
         )
         # Does not explain the full selection semantics of other submitted documents.
@@ -455,11 +492,17 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
                         searched = searched_keys(form, rows)
                     peer = feature_receipt(form, feature.mark_place)
                     keys = sites(*(feature_receipt(form, value) for value in feature.key_places))
+                    shown = " ".join(str(key) for key in (feature.name, feature.spec) if key)
+                    keyed = bool(feature.name and feature.spec)
                     points.append(
                         condition_failure(
                             point_id=occurrence("coverage", (peer,) if peer else ()),
-                            requirement="已识别特殊标记能按特性名称与完整规格公差配对",
-                            observation=message,
+                            requirement=f"清单为{_kind}中标为特殊特性的{f'“{shown}”' if keyed else '这一项'}设对应行，特性名称、规格公差与{_kind}一致",
+                            observation=(
+                                f"清单中没有名称和规格公差都与“{shown}”相同的行"
+                                if keyed
+                                else f"{_kind}的特殊特性标记“{feature.mark}”旁{f'只写了“{shown}”' if shown else '没有写特性名称和规格公差'}，与清单对不上"
+                            ),
                             sources=(peer, *keys, *searched) if peer and keys and searched else (),
                         )
                     )

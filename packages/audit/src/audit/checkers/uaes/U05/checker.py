@@ -66,11 +66,27 @@ class Limits:
 
 LIMITS = Limits(Decimal(10), Decimal(30), Decimal(5), Decimal("0.75"))
 
+# What a plan row's core field should hold (MSA:1); "/", "N/A", "—", "无" declare the first four not applicable.
+_PLAN_VALUE = {
+    "零件号": "填写零件号／适用范围（项目名、机种名等也算），不适用的写“/”“N/A”“—”或“无”",
+    "特性名称": "填写特性名称（测量项目／测量参数），不适用的写“/”“N/A”“—”或“无”",
+    "量具名称": "填写测量设备／量具名称，不适用的写“/”“N/A”“—”或“无”",
+    "量具编号": "填写量具编号／设备代码，不适用的写“/”“N/A”“—”或“无”",
+    "计划分析类型": "写明 GR&R、Kappa、Cgk、稳定性、偏倚、线性等分析类型之一",
+}
+
+# The conclusion wordings MSA:2 accepts for each kind of study; MSA:1's list for any other.
+_ACCEPTED = {
+    "GRR": "结论写“测量系统可以接受”或意思相同的表述（如“合格”“OK”）",
+    "Kappa": "结论写“Acceptable”（含可接受、合格、Good、PASS 等等价写法）",
+    "": "结论写“可接受”“合格”“通过”“OK”或 Acceptable、Gauge is OK、Gage is OK、Measurement system is acceptable、Good、PASS、满足要求、符合要求、能接受等等价写法",
+}
+
 
 def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | None = None, *, quoted_bounds: bool = False) -> Iterator[Verdict]:
     """Independent conditions on one original, used by both the per-file and the batch requirement."""
 
-    def witnessed(decision: Verdict, role: str, values, requirement: str, *, quote: str = "", bound: tuple[str, Decimal] | None = None, supports: tuple[str, ...] = ()) -> Verdict:
+    def witnessed(decision: Verdict, role: str, values, requirement: str, observation: str, *, quote: str = "", bound: tuple[str, Decimal] | None = None, supports: tuple[str, ...] = ()) -> Verdict:
         if decision.status != "NG" or read is None:
             return decision
         values = tuple(dict.fromkeys(values))
@@ -83,7 +99,7 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
                     OutOfRangePoint(
                         point_id=f"{report.where}/{role}/{value}",
                         sources=sources,
-                        field=role,
+                        field={"overall": "总体 Kappa"}.get(role, role),
                         value=value,
                         unit="%" if role == "%GRR" else "无量纲",
                         rule_quote=quote,
@@ -97,12 +113,13 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
         measurements = read.cited_observations(report, role, values)
         documents = [read.cited_observations(report, name, report.supports.get(name, ())) for name in supports]
         sources = (*measurements, *(source for group in documents for source in group))
-        point = condition_failure(point_id=f"{report.where}/{role}", requirement=requirement, observation=decision.reason, sources=sources) if measurements else None
+        point = condition_failure(point_id=f"{report.where}/{role}", requirement=requirement, observation=observation, sources=sources) if measurements else None
         return diagnosed(decision, point, complete=all(documents))
 
     ratings = [(value, literal_rating(value) or facts.get(("conclusion", value), "unknown")) for value in report.conclusions]
     raw = "；".join(value for value, _ in ratings)
     tentative = any(state == "marginal" for _, state in ratings)
+    rejected = [value for value, state in ratings if state not in {"unknown", "accept"}]
     yield witnessed(
         require(
             all_of(None if state == "unknown" else state == "accept" for _, state in ratings),
@@ -111,8 +128,9 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
             unknown=f"{report.label}未读到结论" if not ratings else f"{report.label}结论“{raw}”不能确定是否为可接受的写法",
         ),
         "conclusion",
-        (value for value, state in ratings if state not in {"unknown", "accept"}),
-        "研究报告结论应为可接受",
+        rejected,
+        ("整改后复评，" if tentative else "") + _ACCEPTED.get(report.kind, _ACCEPTED[""]),
+        "结论写" + "、".join(f"“{value}”" for value in rejected) + ("，属有条件接受／临界类" if tentative else ""),
     )
 
     def documented(*roles: str) -> bool | None:
@@ -135,6 +153,7 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
                 "%GRR",
                 (grr,),
                 f"%GRR不高于{limits.reject_grr}%",
+                f"%GRR为{grr.normalize()}%",
                 quote="%GRR > 30%",
                 bound=("upper", limits.reject_grr),
             )
@@ -148,7 +167,8 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
                     ),
                     "%GRR",
                     (grr,),
-                    "临界区间须有本次客户批准或整改说明",
+                    f"%GRR不高于{limits.approved_grr}%，或附本次研究的客户批准或整改说明",
+                    f"%GRR为{grr.normalize()}%，没有附客户批准或整改说明",
                     supports=("approval", "correction"),
                 )
         yield witnessed(
@@ -160,7 +180,8 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
             ),
             "ndc",
             (ndc,),
-            "ndc达标或有公差带豁免说明",
+            f"ndc不小于{limits.minimum_ndc}，或附公差带豁免说明",
+            f"ndc为{ndc}，没有公差带豁免说明",
             supports=("waiver",),
         )
     if report.kind == "Kappa":
@@ -176,6 +197,7 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
             "overall" if report.overall else "Kappa",
             low,
             f"Kappa不低于{limits.minimum_kappa}",
+            "Kappa为" + "、".join(str(v) for v in low),
             quote="Kappa < 0.75",
             bound=("lower", limits.minimum_kappa),
         )
@@ -226,7 +248,7 @@ def clause_1(read: MsaFacts) -> Verdict:
                 read.named(row.fields[name])
         where = read.named(row.place) if row.place is not None else f"“{row.sheet}”第{row.row}行"
 
-        def record_field(name: str, text: str) -> None:
+        def record_field(name: str, text: str, observation: str = "") -> None:
             problems.append(text)
             if name == "零件号":
                 return  # All-row absence is the independently linkable plan-identity obligation.
@@ -241,7 +263,7 @@ def clause_1(read: MsaFacts) -> Verdict:
                 ws, rr, cc = place.cell
                 if not read.uncomputed(Sheet(ctx, ws), rr, cc):
                     row_points.append(MissingFieldPoint(point_id=f"{where}/{name}", field=label, sources=sources))
-            elif point := condition_failure(point_id=f"{where}/{name}", requirement=f"计划行填写有效的{label}", observation=text, sources=sources):
+            elif point := condition_failure(point_id=f"{where}/{name}", requirement=_PLAN_VALUE.get(name, f"填写{label}"), observation=observation, sources=sources):
                 row_points.append(point)
 
         if "序号" in row.values and not row.values["序号"]:
@@ -256,11 +278,11 @@ def clause_1(read: MsaFacts) -> Verdict:
                 record_field(name, f"{where}{label}为空")
             elif name == "计划分析类型":
                 if value in _PLACEHOLDERS or value in _DECLARED_NA:
-                    record_field(name, f"{where}计划分析类型填的是占位词“{row.values[name]}”")
+                    record_field(name, f"{where}计划分析类型填的是占位词“{row.values[name]}”", f"填的是占位词“{row.values[name]}”")
                 elif not any(term in value for term in _ANALYSIS):
-                    record_field(name, f"{where}计划分析类型“{row.values[name]}”未写明GR&R、Kappa、Cgk、稳定性、偏倚、线性中的任一种")
+                    record_field(name, f"{where}计划分析类型“{row.values[name]}”未写明GR&R、Kappa、Cgk、稳定性、偏倚、线性中的任一种", f"写的是“{row.values[name]}”，没写明分析类型")
             elif value in _PLACEHOLDERS and value not in _DECLARED_NA:
-                record_field(name, f"{where}{label}填的是占位词“{row.values[name]}”")
+                record_field(name, f"{where}{label}填的是占位词“{row.values[name]}”", f"填的是占位词“{row.values[name]}”")
         if row.values.get("_extra"):
             notes.append(f"{where}{row.values['_extra']}为空")
     plans = read.batch_files(_CP)
@@ -536,8 +558,8 @@ def clause_2(read: MsaFacts) -> Verdict:
                     if matches_feature is False and operands and refs and part_refs:
                         point = condition_failure(
                             point_id=f"{key}/{part}/{feature}/{where}/{index}",
-                            requirement=f"计划量具应有同件号同特性的{label}",
-                            observation=f"计划表{where}所列特性与所核同件号研究的特性不对应",
+                            requirement=f"有零件号、量具名称与计划行相同，且写明所判特性“{feature}”的{label}",
+                            observation=f"计划行特性为“{feature}”，同零件号同量具的{_studied('所判特性', candidate.studied)}",
                             sources=(*operands, *part_refs, *refs),
                         )
                         if point:
@@ -652,8 +674,8 @@ def clause_3(read: MsaFacts) -> Verdict:
                     points.append(
                         condition_failure(
                             point_id=f"{part}/{row}/{name}/{gauge}/candidate/{index}",
-                            requirement="同零件号的Kappa研究应覆盖该计数型量具所判特性",
-                            observation=f"“{name}”（{special}）使用{gauge}；所核同件号研究列出的特性与此项不对应",
+                            requirement=f"有零件号为{part}、载明所判特性“{name}”的Kappa独立文件（以评价者为对象）",
+                            observation=f"“{name}”用“{gauge}”判定，零件号为{part}的Kappa{_studied('所判特性', candidate.studied)}",
                             sources=(*sources, *candidate_part, *compared),
                         )
                     )
@@ -666,6 +688,15 @@ def clause_3(read: MsaFacts) -> Verdict:
     if study_gaps:
         return unable("；".join(study_gaps) + "。", None)
     return ok(f"PGQP1重要特性中{len(counting)}个计数型量具项目均有同零件号{part}、载明所判特性的Kappa研究。", None)
+
+
+def _quoted(values) -> str:
+    return "、".join(f"“{value}”" for value in dict.fromkeys(values) if _c(value))
+
+
+def _studied(what: str, values) -> str:
+    """What the compared study writes for ``what``, or that it writes nothing there."""
+    return f"研究{what}为{quoted}" if (quoted := _quoted(values)) else f"研究没有写{what}"
 
 
 def _located_rows(groups: dict[tuple[str, str, str], set[int]]) -> str:
@@ -769,8 +800,8 @@ def clause_4(read: MsaFacts) -> Verdict:
                         comparisons.append(
                             condition_failure(
                                 point_id=f"{plan.audit_id}/{sheet}/{op}/{method}/candidate/{index}",
-                                requirement="人工检测应有能对应其工序的同件号Kappa研究",
-                                observation=f"{_located_rows({key: row_ids})}的方法与所核同件号研究列出的量具不相同",
+                                requirement=f"有零件号为{part}、量具名称为“{method}”或“综合检具”，或以“{op}”检验人员为分析对象的Kappa独立文件",
+                                observation=f"“{op}”用“{method}”检测，零件号为{part}的Kappa{_studied('量具名称', candidate.names)}",
                                 sources=(*witnesses[key], *part_refs, *gauge_refs),
                             )
                         )
@@ -1006,7 +1037,14 @@ def clause_6(read: MsaFacts) -> Verdict:
         if not _c(gauge) or _c(gauge) in _PLACEHOLDERS:
             if read.mine(main):
                 refs = read.feature_witness(where, name, requirement, gauge) if plans else read.cite_feature(where)
-                owned_points.append(condition_failure(point_id=f"{part}/{where}/gauge", requirement="特殊特性应有相应量具", observation=f"{desc}未列出相应量具", sources=refs))
+                owned_points.append(
+                    condition_failure(
+                        point_id=f"{part}/{where}/gauge",
+                        requirement=f"写明特殊特性“{name or requirement}”所用的测量设备／量具",
+                        observation=f"测量设备／量具填的是占位词“{gauge}”" if _c(gauge) else "没有写测量设备／量具",
+                        sources=refs,
+                    )
+                )
             defects.append((f"{desc}没有对应的测量设备/量具", main))
             continue
         gauges.setdefault(family, []).append(desc)
@@ -1062,8 +1100,8 @@ def clause_6(read: MsaFacts) -> Verdict:
                         owned_points.append(
                             condition_failure(
                                 point_id=f"{part}/{where}/{family}/study/{index}",
-                                requirement="量具研究须覆盖同零件同特性",
-                                observation=f"{where}的特性与所核同件号研究所列特性不对应",
+                                requirement=f"有零件号为{part}、量具为“{gauge}”、写明所测特性“{name or requirement}”的{'GR&R报告' if kinds == ('GRR',) else '分析报告'}",
+                                observation=f"特性为“{name or requirement}”，零件号为{part}的同量具{_studied('所判特性', candidate.studied)}",
                                 sources=(*refs, *compared_part, *observed_features),
                             )
                         )

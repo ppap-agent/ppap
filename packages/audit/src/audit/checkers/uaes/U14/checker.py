@@ -39,22 +39,28 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         # Two acceptable imprints are alternatives of ONE obligation; never demand both.
         keys = ("unreadable_imprint",) if signed.unreadable_imprint else IMPRINT_ROLES
         witnesses = tuple(s for key in keys for s in signed.witnesses[key]) if all(signed.witnesses.get(key) for key in keys) else ()
+        observed = "疑似印章的章内文字或受控标识认不出" if signed.unreadable_imprint else "没有受控章，供方签署栏也没有合同章"
         required_imprint = diagnosed(
-            required_imprint, condition_failure(point_id="imprint", requirement="受控章或供方签署栏合同章", observation=required_imprint.reason, sources=witnesses), complete=True
+            required_imprint,
+            condition_failure(point_id="imprint", requirement="盖受控章，或在供方签署栏盖合同章；章内文字和受控标识清晰可辨", observation=observed, sources=witnesses),
+            complete=True,
         )
     if required_roles.status == "NG":
         required_roles = diagnosed(
             required_roles,
             *(
-                condition_failure(point_id=f"signature:{key}", requirement=f"{label}责任签署", observation=f"已核范围内未见{label}负责人签字", sources=signed.witnesses.get(key, ()))
+                condition_failure(point_id=f"signature:{key}", requirement=f"设{label}责任签署栏，并由{label}负责人签字", observation=f"没有{label}负责人签字", sources=signed.witnesses.get(key, ()))
                 for key, label in (("customer", "需方"), ("supplier", "供方"))
                 if signed.marks[key] is False
             ),
             complete=all(signed.marks[key] is not None for key in SIGNATURE_ROLES),
         )
     if required_slots.status == "NG":
+        sides = "、".join(side for side in ("需方", "供方") if side + "责任签署栏空白" in signed.blank_slot)
         required_slots = diagnosed(
-            required_slots, condition_failure(point_id="blank-slot", requirement="已设责任栏完成签署", observation=signed.blank_slot, sources=signed.witnesses.get("blank", ())), complete=True
+            required_slots,
+            condition_failure(point_id="blank-slot", requirement="供需双方已设的责任签署栏都由对应负责人签字", observation=f"{sides}责任签署栏空白未签", sources=signed.witnesses.get("blank", ())),
+            complete=True,
         )
     reading_errors = (Verdict("ERR", signed.failure, None),) if signed.failure else ()
     requirements = (required_imprint, required_roles, required_slots, *reading_errors)

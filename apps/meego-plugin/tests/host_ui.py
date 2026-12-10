@@ -365,6 +365,31 @@ def test_submitting_sends_one_request_id_with_the_node_and_shows_the_wait_for_ap
         page.close()
 
 
+def test_submitting_again_with_a_file_the_last_round_raised_unchanged_asks_first(browser, dist):
+    page = host_page(browser, 375)
+    try:
+        case = Host(page, dist)
+        case.summary.update(materials={"count": 4, "changed": True, "unfixed": {"names": ["控制计划_v2.xlsx"], "missing": 0}})
+        case.open()
+        card = control(page)
+        expect(card.get_by_role("status")).to_have_text("上一轮要改的 1 份文件还没替换，见「PPAP 审核意见」。")
+        page.evaluate("window.confirmAnswer = false")
+        card.get_by_role("button", name="重新提交预审").click()
+        eventually(page, lambda: len(case.confirms()) == 1)
+        assert case.confirms()[0]["content"] == "《控制计划_v2.xlsx》还是上一轮的文件。重新提交会审核全部 4 份文件并扣点。"
+        assert case.confirms()[0]["confirmText"] == "仍然提交"
+        expect(card.get_by_role("button", name="重新提交预审")).to_be_enabled()
+        assert not case.posts
+        page.evaluate("window.confirmAnswer = true")
+        card.get_by_role("button", name="重新提交预审").click()
+        expect(card.get_by_role("status")).to_have_text(WAITING)
+        assert len(case.posts) == 1 and len(case.confirms()) == 2
+        case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize("received", [True, False])
 def test_an_unknown_receipt_is_read_back_never_blindly_sent_again(browser, dist, received):
     page = host_page(browser, 375)

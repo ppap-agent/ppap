@@ -83,8 +83,8 @@ def measured_violations(inspection, report, row, requirement, over, *, approval=
         # The range is imposed by this report's requirement cell, not by a numeric literal in the frozen clause.
         yield condition_failure(
             point_id=occurrence("measurement-outside", pair),
-            requirement=f"本项原件要求为“{requirement}”" + ("，超差须有对应的顾客批准或偏差许可" if approval else "，实测值须符合要求"),
-            observation=f"本项实测值“{value}”超出要求",
+            requirement=f"实测值在要求“{requirement}”范围内" + ("；超差时同批提交具体指向该超差项的顾客工程批准或偏差许可，或在已写明超差量的该行由顾客工程师在“顾客工程师”栏签名" if approval else ""),
+            observation=f"实测值“{value}”超出要求“{requirement}”",
             sources=pair,
         )
 
@@ -105,7 +105,7 @@ def clause_1(inspection: InspectionReports) -> Verdict:
         inspection.cite_sheet_names()
         if inspection.tables.limitation:
             return unable(f"未找到尺寸报告，但原件表格未能完整读出（{inspection.tables.limitation.rstrip('。')}），尚不能确认是否缺少，需人工复核。", None)
-        point = condition_failure(point_id="missing-dimension-report", requirement="提交物应包含尺寸报告", observation="可识别的报告中没有尺寸报告", sources=inspection.report_inventory())
+        point = condition_failure(point_id="missing-dimension-report", requirement="文件中有尺寸报告", observation="没有尺寸报告", sources=inspection.report_inventory())
         return diagnosed(ng("缺少尺寸报告。", None), point, complete=True)
     notes, wrong, outside, unknown, skipped = [], [], [], [], 0
     exceedances: list[tuple[str, str, str | None, bool]] = []
@@ -121,7 +121,10 @@ def clause_1(inspection: InspectionReports) -> Verdict:
             area = sites(examined_range(inspection.tables, report.sheet, report.header, min(report.band), max((r.row_index for r in report.rows), default=report.header), max(report.band)))
             count_points.append(
                 condition_failure(
-                    point_id=occurrence("measurement-column-count", area), requirement="有读数的实测值列数须为3或其正整数倍", observation=f"该报告有读数的列数为{len(filled)}", sources=area
+                    point_id=occurrence("measurement-column-count", area),
+                    requirement="有读数的实测值列数为3或3的倍数（整列只填“/”的列不算有读数）",
+                    observation=f"有读数的实测值列为{len(filled)}列",
+                    sources=area,
                 )
             )
             continue
@@ -272,9 +275,7 @@ def clause_2(inspection: InspectionReports) -> Verdict:
     violations = ["文件缺少" + "、".join(missing)] if missing else []
     unknown, reminders, evaluation_gaps, checked = [], [], [], 0
     inventory = inspection.report_inventory() if missing else ()
-    points: list[DiagnosticPoint | None] = [
-        condition_failure(point_id=f"missing-report:{title}", requirement=f"提交物应包括{title}", observation="已核对的报告中未出现该报告", sources=inventory) for title in missing
-    ]
+    points: list[DiagnosticPoint | None] = [condition_failure(point_id=f"missing-report:{title}", requirement=f"文件中有{title}", observation=f"没有{title}", sources=inventory) for title in missing]
     for report in reports:
         if report.evaluation_gap:
             evaluation_gaps.append(report.evaluation_gap)
@@ -290,7 +291,13 @@ def clause_2(inspection: InspectionReports) -> Verdict:
             violations.append(f"“{report.sheet.title}”要求列没有内容")
             column = report.rows[0].columns[f"{report.title}要求"].header_col if report.rows else None
             area = sites(examined_range(inspection.tables, report.sheet, report.header, column, max(r.row_index for r in report.rows), column)) if column is not None else ()
-            points.append(condition_failure(point_id=occurrence("empty-requirements", area), requirement="该报告应列明要求或适用的整表豁免", observation="要求列没有有效内容", sources=area))
+            target = (
+                "“要求”列写明要求；确无对应试验时，在分部表头或首行整表标注“无此项要求”“不适用”“N/A”“无”“见总成级试验”之一"
+                if report.title in EXEMPT_REPORTS
+                else "“要求”列逐项写明要求（本报告不能整表标注不适用）"
+            )
+            observation = "“要求”列只有不适用一类的标注" if rows else "“要求”列没有内容"
+            points.append(condition_failure(point_id=occurrence("empty-requirements", area), requirement=target, observation=observation, sources=area))
             continue
         for row in rows:
             checked += 1
@@ -317,7 +324,7 @@ def clause_2(inspection: InspectionReports) -> Verdict:
                 area = sites(source)
                 points.append(
                     condition_failure(
-                        point_id=occurrence("evaluation-not-ok", area), requirement="本项结果应为 OK", observation=f"原件结果栏标记为“{source.excerpt}”" if source else "原件结果不是 OK", sources=area
+                        point_id=occurrence("evaluation-not-ok", area), requirement="同行“结果”为“OK”", observation=f"“结果”栏写的是“{source.excerpt}”" if source else "“结果”不是“OK”", sources=area
                     )
                 )
                 violations.append(Place.of(f"{where}结果不是OK", report.sheet, row.row_index, report.nok_column or report.ok_column or 1))
@@ -356,7 +363,7 @@ def clause_3(inspection: InspectionReports) -> Verdict:
     unknown, signed, seals, open_seal = [], [], [], False
 
     inventory = inspection.report_inventory() if missing else ()
-    points = [condition_failure(point_id=f"missing-report:{title}", requirement=f"提交物应包括{title}", observation="已核对的报告中未出现该报告", sources=inventory) for title in missing]
+    points = [condition_failure(point_id=f"missing-report:{title}", requirement=f"文件中有{title}", observation=f"没有{title}", sources=inventory) for title in missing]
     seal_regions = []
     for report in applicable:
         area = inspection.signature_area(report)
@@ -379,7 +386,9 @@ def clause_3(inspection: InspectionReports) -> Verdict:
                 unknown.append(f"“{report.sheet.title}”供应商签署区与邻栏图片重叠，无法确定签字归属")
             else:
                 unsigned.append(f"“{report.sheet.title}”供应商负责人处没有签字")
-                points.append(condition_failure(point_id=occurrence("supplier-signature", region), requirement="供应商负责人在对应区域签字", observation="签署区没有签字图形", sources=region))
+                points.append(
+                    condition_failure(point_id=occurrence("supplier-signature", region), requirement="“供应商负责人”区域有供应商负责人的签字", observation="“供应商负责人”区域没有签字", sources=region)
+                )
             continue
         facts = [(anchor, inspection.picture(data)) for anchor, data in inside]
         for anchor, fact in facts:
@@ -394,7 +403,11 @@ def clause_3(inspection: InspectionReports) -> Verdict:
             unknown.append(f"“{report.sheet.title}”供应商负责人处图片是否为手写签名")
         else:
             unsigned.append(f"“{report.sheet.title}”供应商负责人处没有手写签字")
-            points.append(condition_failure(point_id=occurrence("supplier-signature", region), requirement="供应商负责人在对应区域签字", observation="区内图片均未显示手写签字", sources=region))
+            points.append(
+                condition_failure(
+                    point_id=occurrence("supplier-signature", region), requirement="“供应商负责人”区域有供应商负责人的签字", observation="“供应商负责人”区域的图片都不是签字", sources=region
+                )
+            )
         supplier = inspection.supplier(report)
         stamps = []
         for anchor, fact in facts:
@@ -426,7 +439,12 @@ def clause_3(inspection: InspectionReports) -> Verdict:
         if open_seal:
             return unable("供应商负责人均已签字；签署区图片是否为供应商印章未能核实，需人工复核。", None)
         evidence = tuple(source for region in seal_regions for source in region) if all(seal_regions) else ()
-        point = condition_failure(point_id="supplier-seal", requirement="适用报告签署区至少有一处有效供应商印章", observation="已核的签署区均无有效供应商印章", sources=evidence)
+        point = condition_failure(
+            point_id="supplier-seal",
+            requirement="须签字报告的签署区合计至少有一处供应商有效印章（供应商的“质量检验专用章”、电子章图片都算有效印章）",
+            observation="签署区都没有供应商有效印章",
+            sources=evidence,
+        )
         return diagnosed(ng("要求的供应商负责人均已签字（" + "、".join(signed) + "），但签署区没有任何有效印章，签署不完整。", None), point, complete=True)
     return ok("有要求的报告（" + "、".join(signed) + "）供应商负责人均已签字，签署区有供应商印章（" + "、".join(seals) + "）。", None)
 
@@ -499,12 +517,22 @@ def clause_4(inspection: InspectionReports) -> Verdict:
                         area = (index_sites[key], *drawing.pages) if drawing.pages else ()
                         points.append(
                             condition_failure(
-                                point_id=f"missing-drawing-index:{key}", requirement="报告的尺寸编号应在图纸中有对应标注", observation=f"完整气泡图缺少报告中列出的编号{key}", sources=area
+                                point_id=f"missing-drawing-index:{key}",
+                                requirement=f"气泡图上有与报告{key}号尺寸对应的{key}号气泡",
+                                observation=f"报告有{key}号尺寸，气泡图上没有{key}号气泡",
+                                sources=area,
                             )
                         )
                     for key in sorted(extra):
                         area = (drawing.entry_sites[key], *index_sites.values()) if key in drawing.entry_sites else ()
-                        points.append(condition_failure(point_id=f"missing-report-index:{key}", requirement="气泡编号应在报告中有对应尺寸项", observation=f"报告中没有图上的编号{key}", sources=area))
+                        points.append(
+                            condition_failure(
+                                point_id=f"missing-report-index:{key}",
+                                requirement=f"报告中有与{key}号气泡对应的{key}号尺寸项",
+                                observation=f"气泡图有{key}号气泡，报告中没有{key}号尺寸项",
+                                sources=area,
+                            )
+                        )
                     return diagnosed(
                         ng(f"气泡图与 ISIR 未闭环（共{len(absent) + len(extra)}个缺号）：图上缺{'、'.join(sorted(absent)) or '无'}；报告缺{'、'.join(sorted(extra)) or '无'}。", None),
                         *points,

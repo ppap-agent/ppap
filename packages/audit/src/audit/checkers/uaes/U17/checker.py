@@ -101,20 +101,77 @@ _SUBMISSION_DATA = re.compile(
 )
 
 
-def field_point(source: WarrantFacts, name: str, label: str, state: bool | None, reason: str) -> DiagnosticPoint | None:
+# The supplier reads a field by its printed Chinese name; two fields printed only as “日期” are named by their role.
+_NAMES = {
+    "engineering_change_level_date": "编制日期",
+    "additional_engineering_changes_date": "修订日期",
+    REASON_OTHER[0]: "“其它----请说明”旁边的说明",
+    MEETS[0]: "这些结果满足所有图样和规范要求",
+    SEAL[0]: "印章",
+}
+
+
+def _name(name: str, label: str) -> str:
+    return _NAMES.get(name) or label.split("（", 1)[0]
+
+
+# The state the supplier must reach, as the clause states it; a field not listed here only has to be filled.
+_TARGETS = {
+    "additional_engineering_changes": "有“其他工程更改”栏并填写内容；全新开发首次提交且确无附加设变的，可填“N/A”“/”“-”",
+    SAFETY[0]: "有“安全及政府条例”栏，对应选项必须且只能勾选一项",
+    WEIGHT[0]: "零件净重同时写出数值与单位kg，小数位按模板规定（要求2位的，2位或2位以上都可以）",
+    ORDER[0]: "按模板要求填写采购订单号",
+    TOOLING[0]: "按模板要求填写模具/工装编号",
+    EXPLANATION[0]: (
+        "说明／解释／备注栏至少写出一项与本次提交相关的具体信息，如生产节拍、模腔数／工位数、基准版本、检具状态、分供方变更、试装批次等；只写引用的，须精确指向随附附页上与本次提交有关的具体数据"
+    ),
+    SUPPLIER_AREA[0]: "有“供方制造厂资料”区域",
+    SUPPLIER_NAME[0]: "“供方制造厂资料”下有“公司名称”字段且有值",
+    CUSTOMER_AREA[0]: "有“买方资料”区域",
+    SUBSTANCES[0]: "有“是否报告了受客户关注的材料信息”字段，且对应选项恰好勾选一项",
+    IMDS[0]: "有“以IMDS或者其它客户格式递交”字段且有值",
+    SIGNATURE[0]: "有“供方代表签字”字段，且有手写签名（嵌入文件的手写签名图片也算）",
+    SEAL[0]: "文件上有印章（电子章图片也算）",
+    REASON[0]: "有“提交原因”字段，且至少勾选一项",
+    REASON_OTHER[0]: "勾选“其它----请说明”时，旁边的说明内容非空",
+    LEVEL[0]: "有“要求提交的等级”字段，且等级选项有且仅有一项被勾选",
+    RESULTS_AREA[0]: "有“提交结果”区，含尺寸结果、材料／性能结果、外观结果、统计过程数据四项",
+    MEETS[0]: "“这些结果满足所有图样和规范要求”一项勾选“是”或“否”",
+    **{name: f"“买方资料”下有“{_name(name, label)}”字段且有值" for name, label in CUSTOMER.items()},
+    **{name: f"“{_name(name, label)}”有勾选或明确取值" for name, label in RESULTS.items()},
+}
+
+
+_NO_SEAL = "原件上未找到印章"
+
+
+def _observed(name: str, label: str, reason: str) -> str:
+    """The reason without the bilingual template label or a closing full stop."""
+    if reason == _NO_SEAL:
+        return "没有印章"
+    text = reason.replace(label, _name(name, label)).rstrip("。")
+    absent = re.fullmatch(r"缺少(.+)字段", text)
+    if name == REASON_OTHER[0] and absent:
+        return "勾选了“其它----请说明”，但旁边没有说明栏"
+    return f"没有“{absent[1]}”{'区域' if name.endswith('_area') else '栏'}" if absent else text
+
+
+def field_point(source: WarrantFacts, name: str, label: str, state: bool | None, reason: str, observation: str | None = None) -> DiagnosticPoint | None:
     receipts = source.sources_for(name)
     if state is None:
         return UnreadPoint(point_id=name, scope=label, reason=reason, sources=receipts) if receipts else None
     # A page or a field label can witness a violation, but is not necessarily the cell to edit.
-    return condition_failure(point_id=name, requirement=label, observation=reason, sources=receipts)
+    requirement = _TARGETS.get(name) or f"有“{_name(name, label)}”栏并填写内容"
+    return condition_failure(point_id=name, requirement=requirement, observation=observation or _observed(name, label, reason), sources=receipts)
 
 
-def explain_fields(result: Verdict, fields: FormFields, source: WarrantFacts, *, extra=(), complete: bool = True) -> Verdict:
-    points = [field_point(source, *issue) for issue in fields.issues]
+def explain_fields(result: Verdict, fields: FormFields, source: WarrantFacts, *, extra=(), complete: bool = True, observations: dict[str, str] | None = None) -> Verdict:
+    """`observations` replaces the observation of an issue, keyed by its reason, where the reason names a place."""
+    points = [field_point(source, *issue, (observations or {}).get(issue[3])) for issue in fields.issues]
     return diagnosed(result, *points, *extra, complete=complete and len(fields.issues) == len(fields.failed) + len(fields.unknown))
 
 
-def field_requirements(fields: FormFields, source: WarrantFacts, passed: str, notes: list[str] | None = None) -> Verdict:
+def field_requirements(fields: FormFields, source: WarrantFacts, passed: str, notes: list[str] | None = None, observations: dict[str, str] | None = None) -> Verdict:
     """`notes` are reminders that do not decide the clause; they are added to whatever the conclusion is."""
     extra = "".join(f"{note.rstrip('。')}。" for note in notes or ())
     failed, unknown = fields.failed, fields.unknown
@@ -124,7 +181,7 @@ def field_requirements(fields: FormFields, source: WarrantFacts, passed: str, no
         failed=_SUBJECT + "；".join(failed) + "。" + extra,
         unknown=f"未能从{_SUBJECT}原件辨识{'、'.join(unknown)}，需人工复核。" + extra,
     )
-    return explain_fields(result, fields, source)
+    return explain_fields(result, fields, source, observations=observations)
 
 
 # PSW:1: a field holding only one of these words has a value, with a reminder naming the field.
@@ -162,10 +219,12 @@ def clause_1(source: WarrantFacts) -> Verdict:
         elif not actual.strip() or compact(actual) in PLACEHOLDERS:
             source.field_witness(EXPLANATION[0], reference.locator, actual or "空白", version=reference.version)
             fields.issue(*EXPLANATION, False, f"说明栏所指{location}为空或只有占位词，没有具体数据")
+            observations[fields.failed[-1]] = "说明栏所指的附页为空或只有占位词，没有具体数据"
         else:
             fields.issue(*EXPLANATION, None, f"说明栏所指{location}未能确认本次提交的具体数据")
 
     fields = FormFields(source.transcription(), source.note)
+    observations: dict[str, str] = {}
     pending: list[str] = []
     options = (fields.raw.get(REASON[0]) or {}).get("options") or []
     exempt = any(option.get("checked") is True and any(word in compact(option.get("label")) for word in ("首次提交", "initialsubmission")) for option in options)
@@ -189,6 +248,7 @@ def clause_1(source: WarrantFacts) -> Verdict:
             fields.issue(*WEIGHT, None, f"净重栏有多个数值：“{weight}”")
         elif not numbers:
             fields.issue(*WEIGHT, False, f"零件净重“{weight}”没有可对应的数值与单位kg")
+            observations[fields.failed[-1]] = f"零件净重写的是“{weight}”，没有以kg为单位的数值"
         else:
             number = numbers[0]
             printed = " ".join(filter(None, (declaration, text)))
@@ -215,7 +275,7 @@ def clause_1(source: WarrantFacts) -> Verdict:
         if explanation is not None:
             inspect_reference(explanation)
     exemption = "；首次提交，其他工程更改按豁免处理" if exempt else ""
-    return field_requirements(fields, source, f"零件身份、工程更改级别及两个日期、零件净重、说明栏均已填写，安全及政府条例恰好勾选一项{exemption}。", pending)
+    return field_requirements(fields, source, f"零件身份、工程更改级别及两个日期、零件净重、说明栏均已填写，安全及政府条例恰好勾选一项{exemption}。", pending, observations)
 
 
 @clause("PSW:2", title="供方和买方资料材料申报及IMDS", formats=FORMATS, read=read_form)
@@ -242,7 +302,7 @@ def clause_3(source: WarrantFacts) -> Verdict:
         source.note(name, "未见供方代表签字栏")
         msg = "零件提交保证书中缺少供方代表签字字段。"
         # The independent seal check has not run. Do not imply that the missing signature is the only defect.
-        return diagnosed(ng(msg, None), field_point(source, name, label, False, msg))
+        return diagnosed(ng(msg, None), field_point(source, name, label, False, msg, "没有“供方代表签字”栏"))
     contact, invalid, errors = [], [], []
     # Contact details are reported, but the conclusion rests on the signature field, the handwriting and the seal.
     decided_failed, decided_unknown = len(failed), len(unknown)
@@ -298,7 +358,7 @@ def clause_3(source: WarrantFacts) -> Verdict:
             raise
         seen = None
     if seen is False:
-        fields.issue(*SEAL, False, "原件上未找到印章")
+        fields.issue(*SEAL, False, _NO_SEAL)
     elif seen is None:
         fields.issue(*SEAL, None, "原件上是否有印章")
     extra = "".join(f"{note}。" for note in notes)
@@ -318,7 +378,7 @@ def clause_4(source: WarrantFacts) -> Verdict:
     if (fields.raw.get(name) or {}).get("present") is False:
         source.note(name, f"未见{label}字段")
         msg = "零件提交保证书缺少“提交原因”字段。"
-        return diagnosed(ng(msg, None), field_point(source, *REASON, False, msg), complete=True)
+        return diagnosed(ng(msg, None), field_point(source, *REASON, False, msg, "没有“提交原因”栏"), complete=True)
     checked = fields.require(name, label, selected)
     options = (fields.raw.get(name) or {}).get("options") or []
     if any(option.get("checked") is None and any(word in compact(option.get("label")) for word in OTHER) for option in options):
@@ -328,7 +388,7 @@ def clause_4(source: WarrantFacts) -> Verdict:
     if checked is not None:
         if not checked:
             msg = "零件提交保证书“提交原因”没有勾选任何选项。"
-            return diagnosed(ng(msg, None), field_point(source, *REASON, False, msg), complete=True)
+            return diagnosed(ng(msg, None), field_point(source, *REASON, False, msg, "“提交原因”没有勾选任何选项"), complete=True)
         if any(word in compact(option.get("label")) for option in checked for word in OTHER):
             fields.require(*REASON_OTHER, filled, blank=HOLLOW)
     other = any(word in compact(option.get("label")) for option in checked or [] for word in OTHER)
@@ -342,7 +402,7 @@ def clause_5(source: WarrantFacts) -> Verdict:
     if (fields.raw.get(name) or {}).get("present") is False:
         source.note(name, f"未见{label}字段")
         msg = "零件提交保证书缺少“要求提交的等级”字段。"
-        return diagnosed(ng(msg, None), field_point(source, *LEVEL, False, msg), complete=True)
+        return diagnosed(ng(msg, None), field_point(source, *LEVEL, False, msg, "没有“要求提交的等级”栏"), complete=True)
 
     def level(label: str) -> str:
         match = _PSW_LEVEL.search(unicodedata.normalize("NFKC", label))
@@ -358,7 +418,7 @@ def clause_6(source: WarrantFacts) -> Verdict:
     area = facts.get(RESULTS_AREA[0]) or {}
     if area.get("present") is False:
         msg = "零件提交保证书没有“提交结果”区。"
-        return diagnosed(ng(msg, None), field_point(source, *RESULTS_AREA, False, msg))
+        return diagnosed(ng(msg, None), field_point(source, *RESULTS_AREA, False, msg, "没有“提交结果”区"))
     if area.get("present") is None:
         raise unread_field("未能从零件提交保证书原件辨识“提交结果”区，需人工复核。")
     missing, unknown, rejected = [], [], []
@@ -370,7 +430,7 @@ def clause_6(source: WarrantFacts) -> Verdict:
         value = str(result.get("value") or "").strip()
         if result.get("present") is False:
             missing.append(f"{label}（未设该项）")
-            points.append(field_point(source, name, label, False, missing[-1]))
+            points.append(field_point(source, name, label, False, missing[-1], f"没有“{_name(name, label)}”一项"))
         elif value and rejection(value) is True:
             rejected_keys.append(name)
             rejected.append(f"{label}“{value}”")
@@ -394,7 +454,7 @@ def clause_6(source: WarrantFacts) -> Verdict:
     verdict = None
     if meets.get("present") is False:
         missing.append("“这些结果满足所有图样和规范要求”一项（未设该项）")
-        points.append(field_point(source, *MEETS, False, missing[-1]))
+        points.append(field_point(source, *MEETS, False, missing[-1], "没有“这些结果满足所有图样和规范要求”一项"))
     elif meets.get("present") is None or any(option.get("checked") is None for option in meets.get("options") or []):
         unknown.append("“这些结果满足所有图样和规范要求”的是/否勾选")
         points.append(field_point(source, *MEETS, None, unknown[-1]))
@@ -403,7 +463,9 @@ def clause_6(source: WarrantFacts) -> Verdict:
         source.note(MEETS[0], "、".join(checked) or "未勾选")
         if len(checked) != 1:
             missing.append("“这些结果满足所有图样和规范要求”" + ("未勾选“是”或“否”，结论缺失" if not checked else "同时勾选了“是”和“否”"))
-            points.append(field_point(source, *MEETS, False, missing[-1]))
+            points.append(
+                field_point(source, *MEETS, False, missing[-1], "“这些结果满足所有图样和规范要求”的“是”“否”都没勾选" if not checked else "“这些结果满足所有图样和规范要求”的“是”“否”都勾选了")
+            )
         elif checked[0] in {"yes", "是", "no", "否"}:
             verdict = checked[0] in {"yes", "是"}
         else:
@@ -411,10 +473,16 @@ def clause_6(source: WarrantFacts) -> Verdict:
             points.append(field_point(source, *MEETS, None, unknown[-1]))
     if verdict is True and rejected:
         answer = source.sources_for(MEETS[0])
-        for key, description in zip(rejected_keys, rejected):
+        for key in rejected_keys:
             operands = source.sources_for(key)
+            written = str((facts.get(key) or {}).get("value") or "").strip()
             points.append(
-                condition_failure(point_id=f"conclusion:{key}", requirement="提交结论与各项结果一致", observation=f"勾选满足所有要求，但{description}", sources=(*answer, *operands))
+                condition_failure(
+                    point_id=f"conclusion:{key}",
+                    requirement="结论与结果一致：勾选“是”时，四项结果都不能标“不合格／不满足／NG”",
+                    observation=f"结论勾选“是”，但{_name(key, RESULTS[key])}写的是“{written}”",
+                    sources=(*answer, *operands),
+                )
                 if answer and operands
                 else None
             )

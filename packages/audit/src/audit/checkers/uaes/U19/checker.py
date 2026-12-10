@@ -19,6 +19,7 @@ from audit.tools.rules import require, require_field
 from audit.tools.visual import is_present
 
 READ = partial(read_approval, resource=combine(COVER, DEVIATIONS), layouts=PDF_SPECS)
+_ROUTE = "备注写明本次认可结论，能归入“完全认可”或“偏差认可／条件认可”之一，且前后表述不冲突"
 
 
 @clause("CEA:1", title="否决前置与完全认可或偏差认可两路判定", formats=FORMATS, read=READ)
@@ -31,14 +32,27 @@ def clause_1(report: ApprovalReport) -> Verdict:
     if marked:
         return diagnosed(
             ng(f"封面否决列{'、'.join(marked)}有否决标记，为否决件，直接不通过。", None),
-            *(condition_failure(point_id=f"veto:{name}", requirement="否决前置条件", observation=f"封面{name}否决栏有标记", sources=tuple(report.mark_sources.get(name, ()))) for name in marked),
+            *(
+                condition_failure(
+                    point_id=f"veto:{name}",
+                    requirement="封面“否决/Reject”列中尺寸、材料、性能、试装四项均不标否决",
+                    observation=f"{name}一项标有否决",
+                    sources=tuple(report.mark_sources.get(name, ())),
+                )
+                for name in marked
+            ),
             complete=True,
         )
     if "unreadable" in marks.values():
         return diagnosed(
             ng("封面否决列的勾选经视觉层取证后仍无法读出，判不通过，请人工复核。", None),
             *(
-                condition_failure(point_id=f"veto:{name}", requirement="否决栏可辨识", observation=f"视觉查验后仍不可辨识{name}否决栏", sources=tuple(report.mark_sources.get(name, ())))
+                condition_failure(
+                    point_id=f"veto:{name}",
+                    requirement="封面“否决/Reject”列的标记清楚，能看出尺寸、材料、性能、试装各项是否否决",
+                    observation=f"{name}一项的否决栏标记看不清",
+                    sources=tuple(report.mark_sources.get(name, ())),
+                )
                 for name, mark in marks.items()
                 if mark == "unreadable"
             ),
@@ -53,10 +67,10 @@ def clause_1(report: ApprovalReport) -> Verdict:
     approvals = stated & {"full_approval", "conditional_approval"}
     if approvals & denied or approvals and stated & {"refusal", "no_decision"}:
         result = ng(f"{basis}本次认可表述相互冲突，认可结论无法辨识，判不通过，请人工复核。", None)
-        return diagnosed(result, condition_failure(point_id="approval-route", requirement="本次认可结论可辨识", observation=result.reason, sources=(remark_source,)), complete=True)
+        return diagnosed(result, condition_failure(point_id="approval-route", requirement=_ROUTE, observation="备注中本次认可的表述相互冲突", sources=(remark_source,)), complete=True)
     if not approvals:
         result = ng(f"{basis}不能归入完全认可或偏差／条件认可，认可结论无法辨识，判不通过，请人工复核。", None)
-        return diagnosed(result, condition_failure(point_id="approval-route", requirement="本次认可结论可辨识", observation=result.reason, sources=(remark_source,)), complete=True)
+        return diagnosed(result, condition_failure(point_id="approval-route", requirement=_ROUTE, observation="备注没有写明完全认可或偏差／条件认可", sources=(remark_source,)), complete=True)
     deviating = {"deviation", "out_of_tolerance", "rectification_commitment"}
     if approvals == {"full_approval"} and not stated & deviating:
         if unclear & deviating:
@@ -76,8 +90,8 @@ def clause_1(report: ApprovalReport) -> Verdict:
                 *(
                     condition_failure(
                         point_id=f"sign-off:{role}",
-                        requirement=f"{ROLE_NAMES[role]}签名和日期齐全",
-                        observation=f"{ROLE_NAMES[role]}的已查验签署栏缺少签名或日期",
+                        requirement=f"{role}栏有签名和日期（手写签名、签章或电子审批系统生成的姓名都算签名）",
+                        observation=f"{role}栏" + ("没有签名和日期" if not name and day is None else "没有签名" if not name else "没有日期"),
                         sources=report.signature_sources.get(role, ()),
                     )
                     for role, (name, day) in signed.items()
@@ -97,7 +111,11 @@ def clause_1(report: ApprovalReport) -> Verdict:
         )
         if result.status == "NG":
             sources = tuple(s for role in ROLES for s in report.signature_sources[role]) if all(report.signature_sources.get(role) for role in ROLES) else ()
-            return diagnosed(result, condition_failure(point_id="sign-off-order", requirement="组长≤审核≤批准", observation=signature_summary, sources=sources), complete=True)
+            return diagnosed(
+                result,
+                condition_failure(point_id="sign-off-order", requirement="签字日期满足组长≤审核≤批准", observation=f"签字日期依次为：{signature_summary}", sources=sources),
+                complete=True,
+            )
         return result
 
     route = basis + "按偏差／条件认可路径判定；"
@@ -126,7 +144,14 @@ def clause_1(report: ApprovalReport) -> Verdict:
         if not undated and max([*current, *(promise.day for promise in unsure if promise.day)]) <= today:
             others = "及其他待确认的期限均" if unsure else ""
             failures.append(f"封面整改承诺的最晚期限{latest}{others}不晚于当前日期{today}")
-            violations.append(condition_failure(point_id="cover-validity", requirement="封面整改承诺最晚期限晚于审核日", observation=failures[-1], sources=(remark_source,)))
+            violations.append(
+                condition_failure(
+                    point_id="cover-validity",
+                    requirement="封面整改承诺的最晚期限晚于审核日（不取“预计整改时间”）",
+                    observation=f"整改承诺的最晚期限{latest}{'及其他期限' if unsure else ''}不晚于审核日{today}",
+                    sources=(remark_source,),
+                )
+            )
     elif readings and not undated and not unsure:
         # Reading every promised date as another statement does not prove the cover lacks a deadline.
         written = "、".join(f"“{promise.text}”" for promise, _reading in readings)
@@ -218,7 +243,10 @@ def clause_1(report: ApprovalReport) -> Verdict:
     for source, dates in by_cell.values():
         violations.append(
             condition_failure(
-                point_id=occurrence("list-validity", (source,)), requirement="临时偏差有效期晚于审核日", observation=f"有效期{'、'.join(map(str, sorted(dates)))}不晚于审核日{today}", sources=(source,)
+                point_id=occurrence("list-validity", (source,)),
+                requirement="清单备注中“临时偏差至<日期>”的有效期晚于审核日",
+                observation=f"临时偏差有效期{'、'.join(map(str, sorted(dates)))}不晚于审核日{today}",
+                sources=(source,),
             )
         )
     if deadline is not None and not unread_dates and not gap:

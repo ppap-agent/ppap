@@ -83,12 +83,12 @@ def clause_1(form: MaterialList) -> Verdict:
     absent_fields: list[str] = []
     points: list[DiagnosticPoint | None] = []
 
-    def field_point(name, observed, sources, *, blank=False):
+    def field_point(name, observed, sources, *, blank=False, requirement=None):
         key = occurrence(name, sources)
         if blank and sources:
             points.append(MissingFieldPoint(point_id=key, field=name, sources=sources))
         else:
-            points.append(condition_failure(point_id=key, requirement=f"材料清单须填报{name}", observation=observed, sources=sources))
+            points.append(condition_failure(point_id=key, requirement=requirement or f"“{name}”填写实际内容", observation=observed, sources=sources))
 
     def required_labels(schema: dict, observed) -> list[str]:
         seen = {name for name, spellings in schema.items() if any(label_contains(text, spellings) for text in observed)}
@@ -124,15 +124,15 @@ def clause_1(form: MaterialList) -> Verdict:
                     unknown.append(f"表头{name}的相邻格也是字段标签，未定位填写位置")
                 elif raw is None or not str(raw).strip():
                     empty.append(place)
-                    field_point(name, "表头字段未填写", sites(cell_site(form.tables, sheet, field.row_index, field.col_index)), blank=True)
+                    field_point(name, f"“{name}”未填写", sites(cell_site(form.tables, sheet, field.row_index, field.col_index)), blank=True)
                 elif filler := _template_filler(raw):
                     empty.append(Place.of(f"表头{name}仍是模板占位“{filler}”", sheet, field.row_index, field.col_index))
-                    field_point(name, f"填写位置仍是模板占位：{filler}", sites(cell_site(form.tables, sheet, field.row_index, field.col_index)))
+                    field_point(name, f"“{name}”仍是模板占位“{filler}”", sites(cell_site(form.tables, sheet, field.row_index, field.col_index)))
                 elif joint and len([v for v in re.split(r"[/／;；\n]", str(raw)) if v.strip()]) != 2:
                     unknown.append(f"表头共用栏的名称和代码未能分别定位：{raw}")
             if not seen and name in HEADER_REQUIRED:
                 absent_fields.append(f"表头“{name}”")
-                field_point(name, "表头已检查区域无此栏", sites(examined_range(form.tables, sheet, 1, 1, header - 1, sheet_extent(sheet)[1])))
+                field_point(name, f"表头没有“{name}”栏", sites(examined_range(form.tables, sheet, 1, 1, header - 1, sheet_extent(sheet)[1])), requirement=f"表头设“{name}”栏并填写")
         # Record columns, named by the header rows above the data.
         _rows, width = sheet_extent(sheet)
         leaves: dict[int, tuple[str, str | None]] = {}
@@ -150,7 +150,12 @@ def clause_1(form: MaterialList) -> Verdict:
             leaves[column] = (form.leaf_label(texts), group)
         for name in required_labels(RECORD_REQUIRED, heads.values()):
             absent_fields.append(f"表体“{name}”列")
-            field_point(name, "记录区的栏目标题没有此栏", sites(examined_range(form.tables, sheet, header, 1, serial.data_start_row - 1, width)))
+            field_point(
+                name,
+                f"表体没有“{name}”列",
+                sites(examined_range(form.tables, sheet, header, 1, serial.data_start_row - 1, width)),
+                requirement=f"表体设“{name}”列，每条记录都填写",
+            )
         pictures = form.pictures(sheet)
         for row in section.rows("材料序号"):
             index = row.row_index
@@ -175,12 +180,18 @@ def clause_1(form: MaterialList) -> Verdict:
                 else:
                     state = f"仍是模板占位“{fillers[column]}”" if column in fillers else "未填"
                     blank_cells.setdefault((sheet.title, label, state), []).append((sheet, index, column))
-                    field_point(label, state, sites(cell_site(form.tables, sheet, index, column)), blank=column not in fillers and PICTURE not in label)
+                    field_point(
+                        label,
+                        f"“{label}”{state}",
+                        sites(cell_site(form.tables, sheet, index, column)),
+                        blank=column not in fillers and PICTURE not in label,
+                        requirement=f"“{label}”栏放入零件图片" if PICTURE in label and column not in fillers else None,
+                    )
             first = {group: min(column for column, (_label, member) in leaves.items() if member == group) for group in empty_groups}
             for group in sorted(empty_groups):
                 blank_cells.setdefault((sheet.title, group, "未选择"), []).append((sheet, index, first[group]))
                 group_cells = sites(*(cell_site(form.tables, sheet, index, col) for col, (_label, member) in leaves.items() if member == group))
-                field_point(group, "本行该组的各个选项均未填写", group_cells)
+                field_point(group, f"“{group}”各选项都没有填写", group_cells, requirement=f"“{group}”在各选项中填写一项")
     places = [form.tables.named(place) for place in empty]
     for (_title, label, state), cells in blank_cells.items():
         for sheet, row, column in cells:
@@ -233,7 +244,9 @@ def clause_2(form: MaterialList) -> Verdict:
             drawn, _rows = form.sign_line(ctx, sheet, found[0], pictures)
             if not drawn:
                 area = sites(examined_range(form.tables, sheet, _rows[0], found[0].col_index, _rows[1], width))
-                points.append(condition_failure(point_id=occurrence(role, area), requirement=f"{role}栏须签署", observation="签署行无文字、图片或手写图形", sources=area))
+                signer = role.removesuffix("签字")
+                ways = "手写签名、电子签名或系统打印的签署人姓名" if role.startswith("UAES") else "手写签名或电子签名"
+                points.append(condition_failure(point_id=occurrence(role, area), requirement=f"“{signer}”栏有{ways}", observation=f"“{signer}”签字栏空白", sources=area))
                 blank.append(role.replace("签字", ""))
             else:
                 fields[f"must_{index}"] = (
@@ -256,7 +269,8 @@ def clause_2(form: MaterialList) -> Verdict:
                 supplier_extra.append(name)
             if not drawn:
                 area = sites(examined_range(form.tables, sheet, _rows[0], cell.col_index, _rows[1], width))
-                points.append(condition_failure(point_id=occurrence(name, area), requirement=f"{name}栏须签署", observation="签署行无文字、图片或手写图形", sources=area))
+                stamped = "，供应商签署区盖有带供应商公司名称的印章" if name in SUPPLIER_EXTRA else ""
+                points.append(condition_failure(point_id=occurrence(name, area), requirement=f"“{name}”栏有手写签字{stamped}", observation=f"“{name}”栏空白", sources=area))
                 extra_blank.append(name)
             else:
                 fields[key] = f"“{name}”签署栏有手写签字（打印体姓名不算）；栏位空白为false。"
@@ -289,8 +303,19 @@ def clause_2(form: MaterialList) -> Verdict:
         for key, value in values.items():
             if value is not False:
                 continue
-            name = SIGNATURES[int(key.split("_")[1])] if key.startswith("must_") else extra_names.get(key, "供应商有效印章")
-            points.append(condition_failure(point_id=key, requirement=f"签署区须有{name}", observation=f"原件未见相应的有效{name}", sources=visual_witnesses(observed.sources, key, False)))
+            if key.startswith("must_"):
+                role = SIGNATURES[int(key.split("_")[1])]
+                signer = role.removesuffix("签字")
+                if role.startswith("UAES"):
+                    requirement, observation = f"“{signer}”栏有手写签名、电子签名或系统打印的签署人姓名", f"“{signer}”栏没有签字"
+                else:
+                    requirement, observation = f"“{signer}”栏有手写签名或电子签名", f"“{signer}”栏没有手写签名或电子签名"
+            elif key in extra_names:
+                requirement, observation = f"“{extra_names[key]}”栏有手写签字", f"“{extra_names[key]}”栏没有手写签字"
+            else:
+                requirement = "供应商签署区（编制、审核、批准栏或共用盖章处）至少有一处带供应商公司名称的印章，只有“受控文件”章不算"
+                observation = "供应商签署区没有带供应商公司名称的印章"
+            points.append(condition_failure(point_id=key, requirement=requirement, observation=observation, sources=visual_witnesses(observed.sources, key, False)))
         return diagnosed(ng("材料产品及分供清单" + "；".join(problems) + "。" + pending, None), *points, complete=not unlocated and all(v is not None for v in values.values()))
     if unlocated:
         return unable(pending, None)
@@ -380,7 +405,7 @@ def clause_3(form: MaterialList) -> Verdict:
         points = []
         for r in eligible:
             area = sites(r.get("sites", {}).get("status"))
-            points.append(condition_failure(point_id=occurrence("drawing-current", area), requirement="使用本件在用图纸比对", observation=f"所交图纸标记为“{r['status']}”", sources=area))
+            points.append(condition_failure(point_id=occurrence("drawing-current", area), requirement="同批提交本件在用的图纸", observation=f"图纸标记为“{r['status']}”", sources=area))
         return diagnosed(ng(f"同项目、同件号“{part}”的图纸均明确标记为非在用。", None), *points, complete=True)
     matches = [r for r in usable if name in complete_designations(r.get("name", ""))[0]]
     current = next((r for r in matches if compact(r.get("status")) in ACTIVE), None)
@@ -444,8 +469,8 @@ def clause_4(form: MaterialList) -> Verdict:
                 points.append(
                     condition_failure(
                         point_id=occurrence(f"coverage:{entry.kind}:{entry.text}", both),
-                        requirement="流程图所列的必需项目在分供清单中应可追溯",
-                        observation=f"流程图列有“{entry.text}”，已读清单无{entry.kind}记录",
+                        requirement=(f"分供清单中有与流程图原材料“{entry.text}”对应的记录" if entry.kind == "材料" else f"分供清单中有与流程图外协工序“{entry.text}”对应的记录"),
+                        observation=f"流程图有“{entry.text}”，分供清单没有对应的{'原材料' if entry.kind == '材料' else '外协工序'}记录",
                         sources=both,
                     )
                 )

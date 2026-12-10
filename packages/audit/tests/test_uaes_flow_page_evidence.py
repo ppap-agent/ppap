@@ -61,3 +61,34 @@ def test_a_missing_symbol_on_another_step_survives_an_unreadable_counterpart(tmp
         # three-file correspondence is a further way to pass, not a condition (product owner, 2026-12-05).
         assert result.status == "PASS", result.suggestions
         assert "集成式测试工位" in result.suggestions
+
+
+def test_every_symbol_defect_of_a_chart_is_its_own_point_and_a_fix_clears_only_its_own(tmp_path):
+    from audit.checkers.uaes.U16.checker import compare_symbols
+    from openpyxl import Workbook
+
+    def chart(rows):
+        path = tmp_path / "flow.xlsx"
+        book = Workbook()
+        book.active.title = "过程流程图"
+        for row in rows:
+            book.active.append(row)
+        book.save(path)
+        book.close()
+        return compare_symbols(path)
+
+    rows = [
+        ["STP工序号", "加工", "检验", "过程描述\nProcess description"],
+        ["10", "○", None, "最终检验"],
+        ["20", None, None, "装配"],
+        ["30", "○", None, "进货检验"],
+        ["注释Notes", "○加工", "□检验"],
+    ]
+    result = chart(rows)
+    assert result.status == "NG" and result.diagnostic_complete, result.suggestions
+    found = {point.sources[0].excerpt: point.point_id.split(":")[0] for point in result.diagnostic_points}
+    assert found == {"最终检验": "inspection-symbol", "装配": "operation-symbol", "进货检验": "inspection-symbol"}
+    rows[2][1] = "○"
+    result = chart(rows)
+    assert result.status == "NG" and result.diagnostic_complete, result.suggestions
+    assert {point.sources[0].excerpt for point in result.diagnostic_points} == {"最终检验", "进货检验"}

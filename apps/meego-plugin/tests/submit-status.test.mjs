@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { duration, moving, tagColor, UNCONFIRMED, view } from '../src/features/ppap_node/status.ts';
+import { caution, duration, moving, tagColor, UNCONFIRMED, view } from '../src/features/ppap_node/status.ts';
 
 const round = { id: 'r', number: 2, state: 'completed', outcome: null, supplier_items: 3, settled: true };
 const submission = (state, extra = {}) => ({ request_id: 'q', state, reason_code: null, reason: null, submitted_at: '2026-12-10T00:00:00Z', submitted_by: '张三', ...extra });
@@ -35,6 +35,9 @@ test('each state is one sentence with at most one action, first match wins', () 
     ['incomplete', summary({ round: { ...round, outcome: 'incomplete' } }), '上一轮没有审完，请重新提交预审。', primary('重新提交预审'), null],
     ['failed', summary({ round: { ...round, state: 'failed' } }), '上一轮没有审完，请重新提交预审。', primary('重新提交预审'), null],
     ['changed after the round', summary({ round, materials: { count: 4, changed: true }, field_conclusion: '符合' }), '资料改过，重新提交预审后才能完成本节点。', primary('重新提交预审'), null],
+    ['changed, but what the round raised is still there', summary({ round, materials: { count: 4, changed: true, unfixed: { names: ['控制计划.xlsx', 'PFMEA.xlsx'], missing: 0 } }, field_conclusion: '不符合' }), '上一轮要改的 2 份文件还没替换，见「PPAP 审核意见」。', secondary('重新提交预审'), null],
+    ['changed, a file not replaced and one not handed in', summary({ round, materials: { count: 3, changed: true, unfixed: { names: ['控制计划.xlsx'], missing: 1 } } }), '上一轮要改的 1 份文件还没替换、1 份还没补交，见「PPAP 审核意见」。', secondary('重新提交预审'), null],
+    ['changed, everything raised replaced', summary({ round, materials: { count: 4, changed: true, unfixed: null } }), '资料改过，重新提交预审后才能完成本节点。', primary('重新提交预审'), null],
     ['changed after the submission', summary({ round, submission: submission('waiting'), materials: { count: 4, submission_changed: true } }), '资料改过，重新提交预审后才能完成本节点。', primary('重新提交预审'), null],
     ['field of earlier files', summary({ round, field_conclusion: '人工放行', field_stale: true }), '资料改过，重新提交预审后才能完成本节点。', primary('重新提交预审'), null],
     ['not met', summary({ round, field_conclusion: '不符合' }), '需修改 3 处，见「PPAP 审核意见」，改好替换文件后重新提交。', secondary('重新提交预审'), '不符合'],
@@ -109,4 +112,13 @@ test('the control keeps reading while something will change without the person',
     [summary({ round, writeback: 'failed' }), false],
   ];
   for (const [value, expected] of cases) assert.equal(moving(value), expected, JSON.stringify([value.submission, value.round, value.writeback]));
+});
+
+test('submitting again asks first only while something the last round raised is still as it was', () => {
+  assert.equal(caution(summary({ round, field_conclusion: '不符合' })), null);
+  assert.equal(caution(summary({ round, materials: { count: 3, unfixed: null } })), null);
+  assert.deepEqual(caution(summary({ round, materials: { count: 4, changed: true, unfixed: { names: ['控制计划.xlsx', 'PFMEA.xlsx'], missing: 0 } } })), {
+    title: '重新提交预审', content: '《控制计划.xlsx》《PFMEA.xlsx》还是上一轮的文件。重新提交会审核全部 4 份文件并扣点。', confirmText: '仍然提交',
+  });
+  assert.equal(caution(summary({ round, materials: { count: 3, unfixed: { names: [], missing: 1 } } })).content, '还有 1 份文件没有补交。重新提交会审核全部 3 份文件并扣点。');
 });

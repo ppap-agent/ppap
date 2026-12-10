@@ -398,6 +398,28 @@ def materials_standing(conn, round: dict | None, current_uids: list[str]) -> dic
     return {"changed": audited is not None and audited != current, **standing}
 
 
+def unfixed(conn, round: dict | None, object_ref: str, files: list[dict]) -> dict | None:
+    """What the finished round asked the supplier to change that 「PPAP 资料」 (``files``: uid and name) still holds as
+    it was: ``names`` of the attachments to change that were not replaced (same uid), and ``missing``, the documents to
+    hand in, while nothing was added since. None unless the round ended 不符合 with its result written, or when its
+    opinion was kept before it named the files (a later submission audits the whole set again either way)."""
+    if round is None or round.get("outcome") != "complete" or writeback_state(conn, round) != "done":
+        return None
+    opinion = stored_opinion(conn, round["id"])
+    if not opinion or opinion.get("conclusion") != "NG" or "fix_files" not in opinion:
+        return None
+    rows = conn.execute(
+        "SELECT object_ref FROM product.file_version_sources WHERE file_version_id = ANY(%s::uuid[]) AND provider = 'meego'",
+        (opinion["fix_files"],),
+    ).fetchall()
+    kept = {ref[len(object_ref) + 1 :] for (ref,) in rows if ref.startswith(object_ref + "/")}
+    audited = audited_uids(conn, round["id"])
+    added = audited is None or not {file["uid"] for file in files} <= audited
+    missing = 0 if added else int(opinion["counts"].get("missing", 0))
+    names = [file["name"] for file in files if file["uid"] in kept]
+    return {"names": names, "missing": missing} if names or missing else None
+
+
 def in_hand_changed(conn, tenant_id: str, object_ref: str, current_uids: list[str]) -> bool:
     """The work item's submission preparing or waiting read other attachments than 「PPAP 资料」 holds now: it would be
     refused at acceptance (``api.meego_submit.materials_unchanged``). False when there is none, or it has not read them yet."""

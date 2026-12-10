@@ -93,6 +93,8 @@ class FlowChart:
         identification = ctx.optional_column(section.resolved, "标识")
         self.identification = [] if identification is None else [identification.header_col]
         self._drawings: list[Drawing] | None = None
+        # The original PDF page whose operations ``_pdf_marks`` found without any key-operation mark.
+        self.examined_page: int | None = None
         self.operations, self.end = self._operations()
         if not self.operations:
             raise unable(f"过程流程图“{self.sheet.title}”没有可确认的工序行，需人工复核。")
@@ -329,6 +331,7 @@ class FlowChart:
                 inside = [span for span in spans if cell.contains(fitz.Point((span["bbox"][0] + span["bbox"][2]) / 2, (span["bbox"][1] + span["bbox"][3]) / 2))]
                 if len({bool(span["flags"] & 16 or "bold" in span["font"].lower()) for span in inside}) > 1:
                     return None
+            self.examined_page = page.number + 1
         return False
 
 

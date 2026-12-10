@@ -156,3 +156,14 @@ def test_missing_classification_requires_fully_identified_header_not_a_table_loo
     rows[1].append("△")
     result = cover_by_identity_and_keys(book(path, "PFMEA", rows))
     assert result.status == "NG" and not result.diagnostic_points and not result.diagnostic_complete
+
+
+def test_every_unmarked_numbered_name_is_its_own_point(tmp_path):
+    header = ["项目/功能", "要求", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "CLASS类别"]
+    rows = [header, ["71#平行度5", "0.1", "超差", "夹持偏移", 5, 4, 6, "5"], ["72#垂直度5", "0.2", "超差", "夹持偏移", 5, 4, 6, None], ["73#位置度5", "0.3", "超差", "夹持偏移", 5, 4, 6, None]]
+    found = points(cover_by_identity_and_keys(book(tmp_path / "marks.xlsx", "PFMEA", rows)))
+    assert [p.point_id.split(":")[0] for p in found] == ["marked-row-classification"] * 2
+    assert [[loc["cell"] for loc in locs(p)] for p in found] == [["A3", "H3"], ["A4", "H4"]]
+    rows[2][-1] = "5"
+    (remain,) = points(cover_by_identity_and_keys(book(tmp_path / "marks.xlsx", "PFMEA", rows)))
+    assert [loc["cell"] for loc in locs(remain)] == ["A4", "H4"]

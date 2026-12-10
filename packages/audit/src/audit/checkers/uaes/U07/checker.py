@@ -58,6 +58,18 @@ def _failed_at(code: str, requirement: str, observed: str, *required: EvidenceSo
     return condition_failure(point_id=occurrence(code, bound), requirement=requirement, observation=observed, sources=bound)
 
 
+def _absent_action(name: str, raw: object, combined: bool, has_column: bool) -> str:
+    """What the original shows for one missing high-risk action fact."""
+    text = "" if raw is None else str(raw).strip()
+    if not has_column:
+        return f"没有{name}栏"
+    if not text:
+        return f"{name}空着"
+    if combined and name != "建议措施":
+        return f"责任人与日期合栏写的是“{text}”，没有{'日期' if name == '目标完成日期' else '责任人'}"
+    return f"{name}写的是“{text}”"
+
+
 def _ranges(read: Rows, items: list[Item], *roles: str) -> tuple[EvidenceSource | None, ...]:
     """The actual PFMEA body rows/columns checked, not arbitrary evidence elsewhere in the workbook."""
     intervals: dict[tuple[int, int], tuple[Sheet, int, int]] = {}
@@ -82,22 +94,23 @@ def _record_site(read: Rows, item: Item, field: str) -> EvidenceSource | None:
 
 
 def excluded_values(s, o, d):
+    """(field, forbidden categories, NG explanation, the target state the supplier must reach)."""
     if s < 9:
-        yield EFFECT, {"safety"}, f"安全或法规后果，S={s}低于9"
+        yield EFFECT, {"safety"}, f"安全或法规后果，S={s}低于9", "安全或法规后果的 S 评 9～10"
     if not 2 <= s <= 4:
-        yield EFFECT, {"minor_only"}, f"仅轻微外观后果，S={s}不在2～4"
+        yield EFFECT, {"minor_only"}, f"仅轻微外观后果，S={s}不在2～4", "仅轻微外观后果的 S 评 2～4"
     if o <= 3:
-        yield PREVENT, {"absent", "instruction_only"}, f"无预防控制或仅人工指导书，O={o}≤3"
+        yield PREVENT, {"absent", "instruction_only"}, f"无预防控制或仅人工指导书，O={o}≤3", "无预防控制或只有人工指导书的，O 不评 3 及以下"
     if o >= 8:
-        yield PREVENT, {"physical"}, f"有物理防错，O={o}≥8"
+        yield PREVENT, {"physical"}, f"有物理防错，O={o}≥8", "有物理防错的，O 不评 8 及以上"
     if s >= 9 and o == 1:
-        yield PREVENT, {"absent", "instruction_only", "other"}, f"S={s}≥9，未设物理防错或全自动锁死，O=1"
+        yield PREVENT, {"absent", "instruction_only", "other"}, f"S={s}≥9，未设物理防错或全自动锁死，O=1", "S≥9 而没有物理防错或全自动锁死的，O 不评 1"
     if d < 10:
-        yield DETECT, {"absent"}, f"无探测措施，D={d}<10"
+        yield DETECT, {"absent"}, f"无探测措施，D={d}<10", "无探测措施的，D 评 10"
     if d <= 3:
-        yield DETECT, {"manual_spot"}, f"人工抽检，D={d}≤3"
+        yield DETECT, {"manual_spot"}, f"人工抽检，D={d}≤3", "人工抽检的，D 不评 3 及以下"
     if d >= 8:
-        yield DETECT, {"automatic_poka"}, f"自动防错，D={d}≥8"
+        yield DETECT, {"automatic_poka"}, f"自动防错，D={d}≥8", "自动防错的，D 不评 8 及以上"
 
 
 @clause("PFMEA:1", title="经验教训引用与修改记录", formats=FORMATS, read=TABLES)
@@ -149,9 +162,27 @@ def require_citation_and_record(read: Rows) -> Verdict:
         unknown="",
     )
     if citation.status == "NG":
-        citation = diagnosed(citation, _failed_at("lesson-citation", "在表头、附录、变更履历或修订说明中写明具体的经验来源", citation.reason, *coverage), complete=True)
+        citation = diagnosed(
+            citation,
+            _failed_at(
+                "lesson-citation",
+                "在表头、附录、变更履历或修订说明中引用历史问题、客户抱怨、过往失效案例或类似产品问题，写明具体的问题、批次或产品",
+                "没有引用具体的历史问题、客户抱怨、过往失效案例或类似产品问题",
+                *coverage,
+            ),
+            complete=True,
+        )
     if revision.status == "NG":
-        revision = diagnosed(revision, _failed_at("revision-record", "至少一条修改记录同时具备全部四个字段", revision.reason, *coverage), complete=True)
+        revision = diagnosed(
+            revision,
+            _failed_at(
+                "revision-record",
+                "设修改记录或变更履历（独立工作表、末页表尾或表头履历块均可），至少一条记录同时写明版本号、修改日期、修改内容描述与修改人",
+                "修改记录没有一条同时写明版本号、修改日期、修改内容描述与修改人" if partial else "没有修改记录或变更履历",
+                *coverage,
+            ),
+            complete=True,
+        )
     return rule_all(citation, revision)
 
 
@@ -192,9 +223,9 @@ def compare_row_values(read: Rows) -> Verdict:
     points: list[DiagnosticPoint | None] = []
     all_scored = True
 
-    def fail(kind: str, text: str, code: str, requirement: str, *sources: EvidenceSource | None) -> None:
+    def fail(kind: str, text: str, code: str, requirement: str, observation: str, *sources: EvidenceSource | None) -> None:
         found.setdefault(kind, []).append(text)
-        points.append(_failed_at(code, requirement, text, *sources))
+        points.append(_failed_at(code, requirement, observation, *sources))
 
     columns_by_sheet: dict[str, dict[str, int]] = {}
     by_condition: dict[tuple[str, ...], tuple[Item, tuple[int, int, int]]] = {}
@@ -229,7 +260,8 @@ def compare_row_values(read: Rows) -> Verdict:
                     "6",
                     f"{where}初始{letter}填占位词“{str(raw).strip()}”",
                     f"score-{letter}",
-                    "每个失效起因行填写实质评分而非占位",
+                    f"每个失效起因行的初始{letter}填 1～10 的整数，不填占位词",
+                    f"初始{letter}填的是占位词“{str(raw).strip()}”",
                     cell_site(read, sheet, item.row, column),
                     _record_site(read, item, "失效起因"),
                 )
@@ -257,7 +289,7 @@ def compare_row_values(read: Rows) -> Verdict:
                         )
                     )
                 else:
-                    fail("1", text, f"score-{letter}", "初始评分为 1 至 10 的整数", source)
+                    fail("1", text, f"score-{letter}", f"初始{letter}填 1～10 的整数", f"初始{letter}写的是“{value}”", source)
                 continue
             if number is not None:
                 scores[name] = number
@@ -282,7 +314,8 @@ def compare_row_values(read: Rows) -> Verdict:
                     "5",
                     f"{first.where()}与{where}失效模式、起因及控制相同，S/O/D却为{'/'.join(map(str, earlier))}与{s}/{o}/{d}",
                     "equal-condition-scores",
-                    "相同失效模式、起因和控制的评分一致",
+                    "失效模式、失效起因和控制都相同的行，S/O/D 评分一致",
+                    f"失效模式、失效起因和控制都相同的两行，S/O/D 分别为{'/'.join(map(str, earlier))}和{s}/{o}/{d}",
                     *(_record_site(read, entry, role) for entry in (first, item) for role in (*same_fields, *_SCORES)),
                 )
             by_condition.setdefault(condition, (item, initial))
@@ -303,7 +336,8 @@ def compare_row_values(read: Rows) -> Verdict:
                     "7",
                     f"{where}RPN{supplied}，不等于S×O×D={s}×{o}×{d}={risk_value}",
                     "risk-product",
-                    "RPN 等于本行 S、O、D 的乘积",
+                    f"RPN 等于本行 S×O×D，即 {s}×{o}×{d}＝{risk_value}",
+                    f"RPN 写的是“{str(raw).strip()}”" if rpn is None and raw is not None and str(raw).strip() else f"RPN 写的是 {rpn}" if rpn is not None else "RPN 空着",
                     cell_site(read, sheet, item.row, extra["RPN"]),
                     *(_record_site(read, item, role) for role in _SCORES),
                 )
@@ -315,7 +349,8 @@ def compare_row_values(read: Rows) -> Verdict:
                     "7",
                     f"{where}AP为“{raw}”，按S/O/D={s}/{o}/{d}查表应为{ap}",
                     "risk-priority",
-                    "AP 与本行 S、O、D 对应等级一致",
+                    f"AP 等于按本行 S/O/D＝{s}/{o}/{d} 查行动优先级表的等级 {ap}",
+                    f"AP 写的是“{raw}”" if raw else "AP 空着",
                     cell_site(read, sheet, item.row, extra["AP"]),
                     *(_record_site(read, item, role) for role in _SCORES),
                 )
@@ -340,7 +375,13 @@ def compare_row_values(read: Rows) -> Verdict:
                     "高风险",
                     f"{where}{why}属高风险，{'、'.join(name for name, seen in present.items() if not seen)}没有实质内容",
                     "risk-action",
-                    "高风险项的建议措施、责任人及目标日期均有实质内容",
+                    "高风险项在第 6 步写明建议措施、责任人与目标完成日期，不留空，不填“无”“N/A”",
+                    f"{why}，属高风险项，"
+                    + "；".join(
+                        _absent_action(name, raw, combined, ("目标日期" if name == "目标完成日期" else name) in extra)
+                        for name, raw in (("建议措施", action), ("责任人", owner), ("目标完成日期", owner if combined else date))
+                        if not present[name]
+                    ),
                     *(_record_site(read, item, role) for role in _SCORES),
                     *(cell_site(read, sheet, item.row, extra.get("目标日期" if name == "目标完成日期" else name)) for name, seen in present.items() if not seen),
                 )
@@ -357,7 +398,8 @@ def compare_row_values(read: Rows) -> Verdict:
                         "措施后",
                         f"{where}已填采取的措施，改进后{name}为“{'' if value is None else str(value).strip()}”，不是1～10的整数",
                         f"revised-score-{name}",
-                        "已采取措施须填写有效的改进后评分",
+                        "已填采取的措施的行，改进后 S′、O′、D′ 都填 1～10 的整数",
+                        f"已填采取的措施，改进后{name[0]}′写的是“{str(value).strip()}”" if value is not None and str(value).strip() else f"已填采取的措施，改进后{name[0]}′空着",
                         cell_site(read, sheet, item.row, extra["采取的措施"]),
                         cell_site(read, sheet, item.row, extra.get(name)),
                     )
@@ -372,7 +414,8 @@ def compare_row_values(read: Rows) -> Verdict:
                             "措施后",
                             f"{where}改进后AP={revised_ap}高于初始AP={ap}",
                             "revised-priority",
-                            "措施后的风险等级不得升高",
+                            "改进后的 AP 不高于初始 AP",
+                            f"改进后 AP＝{revised_ap}，高于初始 AP＝{ap}",
                             *(_record_site(read, item, role) for role in _SCORES),
                             *(cell_site(read, sheet, item.row, extra[name]) for name in revised),
                         )
@@ -381,7 +424,8 @@ def compare_row_values(read: Rows) -> Verdict:
                         "措施后",
                         f"{where}改进后RPN={prod(followup)}高于初始RPN={risk_value}",
                         "revised-rpn",
-                        "措施后的风险值不得升高",
+                        "改进后的 RPN 不高于初始 RPN",
+                        f"改进后 RPN＝{prod(followup)}，高于初始 RPN＝{risk_value}",
                         *(_record_site(read, item, role) for role in _SCORES),
                         *(cell_site(read, sheet, item.row, extra[name]) for name in revised),
                     )
@@ -393,7 +437,8 @@ def compare_row_values(read: Rows) -> Verdict:
                             "措施后",
                             f"{where}改进后S′={followup[0]}低于S={s}，采取的措施“{' '.join(str(taken).split())[:60]}”没有设计变更依据",
                             "severity-change",
-                            "降低严重度须有设计变更依据",
+                            "S′ 低于 S 时，采取的措施写明已实施的设计变更；没有设计变更的，S′ 不低于 S",
+                            f"改进后 S′＝{followup[0]}，低于 S＝{s}，采取的措施没有写设计变更",
                             _record_site(read, item, "严重度"),
                             cell_site(read, sheet, item.row, extra["S'"]),
                             cell_site(read, sheet, item.row, extra["采取的措施"]),
@@ -402,7 +447,7 @@ def compare_row_values(read: Rows) -> Verdict:
                         gaps.append(f"{where}采取的措施“{taken}”未能确认设计变更已经实施")
     early_ng = bool(found)
     skipped_checks = early_ng and (
-        any(any(field not in item.unresolved for field, _, _ in excluded_values(s, o, d)) for item, s, o, d in deferred_descriptions)
+        any(any(field not in item.unresolved for field, *_ in excluded_values(s, o, d)) for item, s, o, d in deferred_descriptions)
         or any(not {"AP", "RPN"}.intersection(columns) for columns in columns_by_sheet.values())
     )
     if not early_ng:
@@ -410,21 +455,22 @@ def compare_row_values(read: Rows) -> Verdict:
             if not {"AP", "RPN"}.intersection(columns):
                 gaps.append(f"工作表“{title}”未定位用于核对风险值的RPN或AP列")
         constraints = [(item, tuple(condition for condition in excluded_values(s, o, d) if condition[0] not in item.unresolved)) for item, s, o, d in deferred_descriptions]
-        lookup = read_categories(read, ((item, dict.fromkeys(field for field, _, _ in conditions)) for item, conditions in constraints))
+        lookup = read_categories(read, ((item, dict.fromkeys(field for field, *_ in conditions)) for item, conditions in constraints))
         for item, conditions in constraints:
-            for field in dict.fromkeys(field for field, _, _ in conditions):
+            for field in dict.fromkeys(field for field, *_ in conditions):
                 kind, quote = lookup(item, field)
                 if kind is None or kind == "unknown":
                     gaps.append(f"{item.where()}的{field}未读清")
                     continue
-                for role, forbidden, explanation in conditions:
+                for role, forbidden, explanation, target in conditions:
                     if role == field and kind in forbidden:
                         read.at(item, {EFFECT: "严重度", PREVENT: "频度", DETECT: "探测度"}[field])
                         fail(
                             {EFFECT: "2", PREVENT: "3", DETECT: "4"}[field],
                             f"{item.where()}{field}“{quote}”：{explanation}",
                             f"description-{field}-{'-'.join(sorted(forbidden))}",
-                            f"{field}的描述及已确认类别应支持对应评分",
+                            target,
+                            f"{field}写的是“{quote}”，{explanation}",
                             _record_site(read, item, field),
                             *(_record_site(read, item, role) for role in _SCORES),
                         )
@@ -473,12 +519,20 @@ def cover_by_identity_and_keys(read: Rows) -> Verdict:
                 item.values["类别"] = mark
         if not any("类别" in item.columns for item in items):
             result = ng("PFMEA未设特殊特性或分类列（第1项）。", None)
-            return diagnosed(result, _failed_at("classification-column", "PFMEA 表头须包含特殊特性或分类列", result.reason, *read.known_header_sites(items)))
+            return diagnosed(result, _failed_at("classification-column", "表头设“特殊特性”列或“分类”列", "表头没有“特殊特性”列或“分类”列", *read.known_header_sites(items)))
         if any_of(bool(mark_tokens(item.values.get("类别", ""))) for item in items) is not True:
             if read.unreadable() or any(read.graphic_at(item, item.columns["类别"]) for item in items if "类别" in item.columns):
                 raise incomplete("PFMEA特殊特性/分类列中的原件图形或页面未能读取，不能确认该列是否空白。")
             result = ng("可读原件的PFMEA特殊特性/分类列无符号标识（第1项）。", None)
-            return diagnosed(result, _failed_at("classification-symbols", "特殊特性或分类列标明类别符号", result.reason, *_ranges(read, items, "类别")))
+            return diagnosed(
+                result,
+                _failed_at(
+                    "classification-symbols",
+                    "“特殊特性”列或“分类”列给关键、重要或特殊特性标上符号：CC／SC／YC／YS／★ 等，或同批特殊特性清单图例定义的符号",
+                    "“特殊特性”列或“分类”列没有任何符号",
+                    *_ranges(read, items, "类别"),
+                ),
+            )
         if missing := missing_value_at_marked_row(read, items):
             return missing
     except GuardStop as stop:
@@ -790,8 +844,8 @@ def cover_by_number_and_name(read: Rows) -> Verdict:
                     points.append(
                         _failed_at(
                             f"process-coverage:{step}",
-                            "PFD每道主工序在PFMEA有对应的工序及失效分析",
-                            missed,
+                            f"PFMEA 覆盖过程流程图工序{step}“{description}”，并做失效分析",
+                            f"PFMEA 没有过程流程图工序{step}“{description}”的失效分析",
                             _place_site(read, written),
                             _place_site(read, description),
                             *(examined_range(read, sh, lo, col, hi, col) for sh, lo, col, hi in step_columns),
@@ -915,8 +969,12 @@ def compare_columns(
                 points.append(
                     _failed_at(
                         "characteristic-coverage",
-                        "按独立的特性名称与规格在 PFMEA 中配对",
-                        failures[-1],
+                        (
+                            f"在功能/要求/产品特性或过程特性中写出特殊特性清单的特性“{name} {value}”并分析，或在失效模式、失效原因中写出相关失效模式；特性名称、公差/规格与符号三项与清单一致"
+                            if strict_keys
+                            else f"在功能/要求/过程特性中写出 PGQP1 的特性“{name} {value}”，或写出与它相关的失效模式；名称、公差/规格与特殊特性符号三项都写出并与 PGQP1 相同"
+                        ),
+                        f"没有名称和公差都与“{name} {value}”相同的特性",
                         _place_site(read, name),
                         _place_site(read, value),
                         *_ranges(read, items, "功能", "要求", "失效模式", "失效起因"),
@@ -1055,6 +1113,8 @@ def missing_value_at_marked_row(read: Rows, items):
         if suffix and code and not unknown_marks(code) and mark_class(suffix) == mark_class(code):
             conventions.add((id(item.sheet.ws), mark_class(suffix)))
 
+    found: list[str] = []
+    points: list[DiagnosticPoint | None] = []
     for item in items:
         name, name_col = item.values.get("功能", ""), item.columns.get("功能")
         suffix = own_class(name)
@@ -1065,18 +1125,21 @@ def missing_value_at_marked_row(read: Rows, items):
             continue
         if read.raw(item.sheet, item.row, category) not in (None, ""):
             continue
-        place = read.at(item, "功能", "类别")
         if read.graphic_at(item, category):
-            raise incomplete(f"{place}的类别栏可能含图形，不能认定漏标，需人工复核。")
-        result = ng(f"{place}“{name}”按本表标注为{suffix}类，但该行独立类别栏为空，已知特殊特性漏标（第1项）。", None)
-        return diagnosed(
-            result,
+            if found:
+                continue  # An earlier row already proves the omission; this one is not claimed.
+            raise incomplete(f"{read.at(item, '功能', '类别')}的类别栏可能含图形，不能认定漏标，需人工复核。")
+        place = read.at(item, "功能", "类别")
+        found.append(f"{place}“{name}”按本表标注为{suffix}类，但该行独立类别栏为空")
+        points.append(
             _failed_at(
                 "marked-row-classification",
-                "原件已标注的特殊特性须在该行独立类别栏标记",
-                result.reason,
+                f"在本行“特殊特性”列或“分类”列标出类别{suffix}",
+                f"特性名称“{name}”带类别号{suffix}，本行类别栏空着",
                 cell_site(read, item.sheet, item.row, name_col),
                 cell_site(read, item.sheet, item.row, category),
-            ),
+            )
         )
-    return None
+    if not found:
+        return None
+    return diagnosed(ng("；".join(found) + "，已知特殊特性漏标（第1项）。", None), *points)

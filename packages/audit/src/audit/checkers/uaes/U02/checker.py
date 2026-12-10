@@ -43,7 +43,14 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
 
         def missing_labels(reason):
             points = [
-                condition_failure(point_id=f"missing-label:{label}", requirement=f"测量比较报告应有“{label}”", observation="已检查的报告正文和表格未见对应标签", sources=labels.searched)
+                condition_failure(
+                    point_id=f"missing-label:{label}",
+                    requirement=(
+                        "文件中有测量比较报告，标题写明“测量比较报告”" if label == TITLE else f"报告底部有“{label}”字段，对应区域有签字" + ("并加盖供应商有效印章" if label == "供应商" else "")
+                    ),
+                    observation="没有“测量比较报告”标题" if label == TITLE else f"报告底部没有“{label}”字段",
+                    sources=labels.searched,
+                )
                 for label in labels.missing
             ]
             return finish(diagnosed(ng(reason, None), *points, complete=True))
@@ -79,8 +86,8 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         decision = unable(decision.reason + "；" + labels.conversion_gap, None)
     if decision.status == "NG":
         points = [
-            condition_failure(point_id=key, requirement=f"{role}签署区须有{mark}", observation=f"原件签署区没有{mark}", sources=visual_witnesses(reading.sources, key, False))
-            for key, role, mark in [*((f"sign_{index}", name, "签字") for index, name in enumerate(SIGNERS)), ("supplier_seal", "供应商", "有效印章")]
+            condition_failure(point_id=key, requirement=f"“{role}”区域有{mark}", observation=f"“{role}”区域没有{mark}", sources=visual_witnesses(reading.sources, key, False))
+            for key, role, mark in [*((f"sign_{index}", name, "签字") for index, name in enumerate(SIGNERS)), ("supplier_seal", "供应商", "供应商有效印章")]
             if reading.state(key) == "absent"
         ]
         decision = diagnosed(decision, *points, complete=all(state in {"present", "absent"} for state in (*signatures.values(), seal)) and not labels.conversion_gap)

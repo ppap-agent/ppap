@@ -15,6 +15,18 @@ from audit.tools.visual import is_present
 from documents.original import Original
 
 
+def _content_requirement(label: str) -> str:
+    if label.startswith("含"):
+        return "文件内容标题含“包装方案”"
+    return f"有{label.removesuffix('实质内容')}内容块并写有实际内容，小标题可以不同"
+
+
+def _content_observation(label: str) -> str:
+    if label.startswith("含"):
+        return "文件内容标题不含“包装方案”"
+    return f"没有{label.removesuffix('实质内容')}的实际内容"
+
+
 @clause("PKG:1", title="包装方案标题、六个内容块与供应商签署", formats=frozenset({".xlsx", ".xlsm", ".xls", ".docx", ".pdf"}))
 def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdict:
     form = read_form_text(doc)
@@ -35,7 +47,9 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
         )
         if sections.status == "NG":
             sections = diagnosed(
-                sections, *(condition_failure(point_id=f"content:{label}", requirement=label, observation="在原件已核对范围内没有该项实质内容", sources=scope) for label in missing), complete=True
+                sections,
+                *(condition_failure(point_id=f"content:{label}", requirement=_content_requirement(label), observation=_content_observation(label), sources=scope) for label in missing),
+                complete=True,
             )
         findings.append(sections)
 
@@ -50,7 +64,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
             findings.append(
                 diagnosed(
                     ng("原件中没有供应商编制、审核、批准签署栏" if not roles else f"原件中没有{labels}签署栏", None),
-                    *(condition_failure(point_id=f"slot:{role}", requirement=f"供应商{role}签署栏", observation="已核对原件签署栏，未设此职能栏", sources=scope) for role in absent),
+                    *(condition_failure(point_id=f"slot:{role}", requirement=f"设供应商“{role}”签署栏，栏内手写签字", observation=f"没有供应商“{role}”签署栏", sources=scope) for role in absent),
                     complete=True,
                 )
             )
@@ -72,7 +86,10 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
                             ng("、".join(unsigned) + "栏没有手写签字", None),
                             *(
                                 condition_failure(
-                                    point_id=f"sign:{role}", requirement=f"供应商{role}栏签字", observation="已查验该签署栏，未见签字", sources=visual_witnesses(marks.sources, f"sign_{i}", False)
+                                    point_id=f"sign:{role}",
+                                    requirement=f"供应商“{role}”栏手写签字（纯打印体姓名不算，电子手写签名也算）",
+                                    observation="没有手写签字",
+                                    sources=visual_witnesses(marks.sources, f"sign_{i}", False),
                                 )
                                 for i, role in enumerate(roles)
                                 if signed[role] is False
@@ -85,7 +102,10 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
                         diagnosed(
                             ng("编制、审核、批准签署区没有受控印章或公章（只盖“质量部专用章”这类普通部门专用章的不算），请在签署区加盖受控章或公章", None),
                             condition_failure(
-                                point_id="seal", requirement="签署区的受控章或公章", observation="已查验签署区，未见两种认可印章中的任何一种", sources=visual_witnesses(marks.sources, "seal", False)
+                                point_id="seal",
+                                requirement="签署区盖受控印章或公章（电子签章也算），一处即可；章面没有“受控”字样的普通部门专用章（如“质量部专用章”）不算",
+                                observation="没有受控印章或公章",
+                                sources=visual_witnesses(marks.sources, "seal", False),
                             ),
                             complete=True,
                         )

@@ -152,11 +152,12 @@ def test_absent_section_failure_does_not_claim_its_independent_requirements_chec
     assert [point.point_id for point in result.diagnostic_points] == [key]
 
 
-def test_missing_list_column_does_not_claim_row_contents_checked(tmp_path):
+def test_missing_list_column_still_checks_the_row_contents_it_has(tmp_path):
     target = Original("list", workbook(tmp_path / "mixed-layout.xlsx", "产品特殊特性清单", [("零件号", "编号", "特性名称", "分类"), ("CAP-401", None, "直径", "CC")]))
     result = scl.required_record_fields(target, submit(target))
-    assert result.status == "NG" and not result.diagnostic_complete
-    assert [point.point_id for point in result.diagnostic_points] == ["column:特性及公差"]
+    assert result.status == "NG" and result.diagnostic_complete
+    # The absent column is reported once; the row's own blank number is a separate point.
+    assert [point.point_id for point in result.diagnostic_points] == ["column:特性及公差", "record:产品特殊特性清单:2:特性编号"]
 
 
 def test_crossfile_negative_join_cites_only_compared_fields_and_rows_of_this_part(tmp_path):

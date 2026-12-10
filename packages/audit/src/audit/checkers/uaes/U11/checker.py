@@ -1,10 +1,11 @@
 """UAES sample history. Verify the change table and the completeness of each delivery record."""
 
+import unicodedata
 from dataclasses import replace
 from datetime import date
 
 from audit.checker_lib.uaes.resources.sample_history import CHANGE, DELIVERY, DIMENSIONS, FIELDS
-from audit.checker_lib.uaes.sample_history import read_history
+from audit.checker_lib.uaes.sample_history import read_history, sample_date
 from audit.checker_lib.uaes.tables import PLACEHOLDERS
 from audit.clauses import Verdict, clause, na, ng, ok, unable
 from audit.contracts import GroupContextInput, MissingFieldPoint, UnreadPoint
@@ -16,6 +17,33 @@ from documents.original import Original
 
 _UNSURE = ("履历", "其他", "其它", "备注")
 _FORMATS = frozenset({".xlsx", ".xlsm", ".xls", ".pdf", ".docx"})
+
+# What each fix should leave in the original, in the clause's own words (SSH:1, SSH:2).
+_CHANGE_LIST = "有“工程更改一览表”，表中有“项目”“零件号”“变更内容简述”“变更原因”“时间”五个字段"
+_CHANGE_COLUMNS = {
+    "项目": "表头有“项目”列，名称含义相近的也算",
+    "零件号": "表头有“零件号”列，名称含义相近的也算",
+    "变更内容简述": "表头有“变更内容简述”列，名称含义相近的也算",
+    "变更原因": "表头有“变更原因”列，名称含义相近的也算",
+    "时间": "表头有“时间”列，也可写“日期”“变更时间”“变更日期”",
+}
+_HISTORY_HEADER = "有样品阶段履历表头，含批次、数量、送样日期、交付目的、工程设变状态五类维度列"
+_DELIVERY_COLUMNS = {
+    "批次": "表头有“批次”列，也可写“样件批次号”“样件编号”“试制批号”",
+    "数量": "表头有“数量”列（送样数量或生产数量），也可写“送样件数”",
+    "送样日期": "表头有“送样日期”列，也可写“日期”“时间”“送样日”",
+    "交付目的": "表头有“交付目的”列，也可写“变更内容”“设变说明”“目的”",
+    "工程设变状态": "表头有“工程设变状态”列，也可写“设变状态”“更改状态”",
+}
+_RECORDS = "表头下有送样记录，每行除批次号外还填写数量、送样日期、交付目的和工程设变状态"
+_DELIVERY_VALUES = {
+    "批次": "每一有效行写明批次／样件批次号",
+    "数量": "每一有效行写明数量（送样数量或生产数量）",
+    "送样日期": "每一有效行写明送样日期",
+    "交付目的": "每一有效行写明交付目的（首次送样、设计验证、工装验证、量产确认、工程更改验证等）",
+    "工程设变状态": "每一有效行写明工程设变状态（已设变／未设变／无设变，或对应的更改等级）",
+}
+_PAST_DATE = "送样日期写已发生的送样日期，不晚于审核当天"
 
 
 @clause("SSH:1", title="工程更改一览表及五个字段", formats=_FORMATS)
@@ -31,7 +59,7 @@ def required_columns(doc: Original, batch: GroupContextInput) -> Verdict:
             scope = tuple(source for sheet in history.sheets for source in history.inspected(sheet, 1, sheet.ws.max_row))
             return diagnosed(
                 history.conclude(ng, "文件中没有“工程更改一览表”。"),
-                condition_failure(point_id="change-list", requirement=CHANGE, observation="已核对工作表，没有工程更改一览表", sources=scope),
+                condition_failure(point_id="change-list", requirement=_CHANGE_LIST, observation="没有“工程更改一览表”", sources=scope),
                 complete=True,
             )
 
@@ -46,7 +74,10 @@ def required_columns(doc: Original, batch: GroupContextInput) -> Verdict:
                 scope = history.header_witnesses(header)
                 return diagnosed(
                     ng(f"{where}缺少{'、'.join(missing)}字段。", None),
-                    *(condition_failure(point_id=f"{header.sheet.title}:{header.row}:column:{name}", requirement=name, observation="本表表头缺少该字段", sources=scope) for name in missing),
+                    *(
+                        condition_failure(point_id=f"{header.sheet.title}:{header.row}:column:{name}", requirement=_CHANGE_COLUMNS[name], observation=f"表头没有“{name}”列", sources=scope)
+                        for name in missing
+                    ),
                     complete=True,
                 )
             pairs = "；".join(f"{name}：{'、'.join(text for _column, text in columns)}" for name, columns in header.columns.items())
@@ -73,7 +104,7 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdic
             scope = tuple(source for sheet in history.sheets for source in history.inspected(sheet, 1, sheet.ws.max_row))
             return diagnosed(
                 history.conclude(ng, "样品阶段履历中没有可识别的履历表头，缺批次、数量、送样日期、交付目的、工程设变状态五类维度列。"),
-                condition_failure(point_id="history-header", requirement="送样履历表头", observation="核对原表，未识别到五维度履历表头", sources=scope),
+                condition_failure(point_id="history-header", requirement=_HISTORY_HEADER, observation="没有样品阶段履历表头", sources=scope),
                 complete=True,
             )
         if carrier == CHANGE and all(not {"批次", "数量"} & header.columns.keys() for header in headers):
@@ -92,7 +123,10 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdic
                 scope = history.header_witnesses(header)
                 return diagnosed(
                     ng(f"{where}缺{'、'.join(missing)}维度列（按条款映射到的：{pairs or '无'}）。", None),
-                    *(condition_failure(point_id=f"{header.sheet.title}:{header.row}:column:{name}", requirement=name, observation="本表表头缺少该维度列", sources=scope) for name in missing),
+                    *(
+                        condition_failure(point_id=f"{header.sheet.title}:{header.row}:column:{name}", requirement=_DELIVERY_COLUMNS[name], observation=f"表头没有“{name}”列", sources=scope)
+                        for name in missing
+                    ),
                     complete=True,
                 )
             records = history.records(header, date_field="送样日期", count_field="数量", text_field="交付目的", batch_field="批次", placeholders=PLACEHOLDERS, today=date.today())
@@ -100,7 +134,7 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdic
                 scope = history.inspected(header.sheet, header.row, header.end_row)
                 return diagnosed(
                     ng(f"{where}下没有有效行。", None),
-                    condition_failure(point_id=f"{header.sheet.title}:{header.row}:records", requirement="有效送样记录", observation="表头以下已核对，未见有效送样记录", sources=scope),
+                    condition_failure(point_id=f"{header.sheet.title}:{header.row}:records", requirement=_RECORDS, observation="表头下没有送样记录", sources=scope),
                     complete=True,
                 )
             problems = []
@@ -132,7 +166,14 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdic
                         if kind == "blank" and sources and not sources[0].excerpt.strip():
                             points.append(MissingFieldPoint(point_id=point_id, field=field, sources=sources))
                         else:
-                            points.append(condition_failure(point_id=point_id, requirement=field, observation=str(place), sources=sources))
+                            shown = unicodedata.normalize("NFKC", str(_sheet.cell(row, column).value() or "")).strip()
+                            if kind == "future":
+                                day = sample_date(_sheet.cell(row, column).value())
+                                requirement, observation = _PAST_DATE, f"送样日期为{day.isoformat() if day else shown}，晚于审核当天"
+                            else:
+                                requirement = _DELIVERY_VALUES[field]
+                                observation = f"填的是占位词“{shown}”" if kind == "placeholder" else f"只有“{shown}”，没有填写内容"
+                            points.append(condition_failure(point_id=point_id, requirement=requirement, observation=observation, sources=sources))
                 complete = diagnosed(complete, *points, complete=True)
             dates = require(
                 None if uncertainty else True,

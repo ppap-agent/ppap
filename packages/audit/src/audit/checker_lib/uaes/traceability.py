@@ -91,8 +91,8 @@ class AreaFindings:
     holes: list[str] = field(default_factory=list)
     placeholders: list[str] = field(default_factory=list)
     unread: list[str] = field(default_factory=list)
-    # Keys are the findings themselves; the subject and original observation are assigned together.
-    witnesses: dict[str, tuple[str, tuple[EvidenceSource, ...]]] = field(default_factory=dict)
+    # Keys are the findings themselves; the subject, original witnesses and what the supplier sees there are assigned together.
+    witnesses: dict[str, tuple[str, tuple[EvidenceSource, ...], str]] = field(default_factory=dict)
 
 
 class TraceTable:
@@ -178,7 +178,7 @@ class TraceTable:
             # Retain the inspected scope for negative evidence; a sheet can have only its title.
             description = f"“{area}”（表中没有该区域）"
             result.missing.append(description)
-            result.witnesses[description] = (area, self.region(reads, 1, 1, self.data["rows"], self.data["cols"]))
+            result.witnesses[description] = (area, self.region(reads, 1, 1, self.data["rows"], self.data["cols"]), f"表中没有“{area}”区域")
         ordered = sorted(self.headings)
         for i, (row, col, area) in enumerate(ordered):
             self.cell(reads, (row, col))
@@ -202,7 +202,7 @@ class TraceTable:
             if state in {"known", "unknown_excel_error"} and placeholder(value):
                 placeholders.append(point)
                 description = f"“{area}”{self.place(point)}填“{raw}”"
-                result.witnesses[description] = (area, self.cell(reads, point))
+                result.witnesses[description] = (area, self.cell(reads, point), f"“{area}”中填的是占位词“{raw}”")
                 result.placeholders.append(description)
             elif state != "known":
                 unknown.append(point)
@@ -221,7 +221,7 @@ class TraceTable:
             else:
                 description = bounds + "只有模板、空格或占位词"
                 result.missing.append(description)
-                result.witnesses[description] = (area, self.region(reads, start, 1, end, self.data["cols"]))
+                result.witnesses[description] = (area, self.region(reads, start, 1, end, self.data["cols"]), f"“{area}”只有标题、列头、空白或占位词")
             return
         if unknown:
             result.unread.append(bounds + "有未能读取的单元格")
@@ -258,7 +258,7 @@ class TraceTable:
                     description = detail + "整" + name + "未填写"
                     result.holes.append(description)
                     cell_extent = (index, min(occupied[1]), index, max(occupied[1])) if axis == 0 else (min(occupied[0]), index, max(occupied[0]), index)
-                    result.witnesses[description] = (area, self.region(reads, *cell_extent))
+                    result.witnesses[description] = (area, self.region(reads, *cell_extent), f"“{area}”已有内容之间空了一整{name}")
 
 
 @dataclass(frozen=True)
@@ -339,7 +339,7 @@ def _ungrouped(form: FormText, reads: OriginalReads, areas: dict[str, tuple[str,
             if value and placeholder(value):
                 description = f"“{area}”填“{value}”"
                 results.placeholders.append(description)
-                results.witnesses[description] = (area, (reads.record(loc, line),))
+                results.witnesses[description] = (area, (reads.record(loc, line),), f"“{area}”中填的是占位词“{value}”")
     for area in areas:
         if area not in seen:
             (results.unread if form.unread else results.missing).append(area)

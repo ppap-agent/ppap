@@ -469,9 +469,17 @@ def round_opinion(store, tenant_id: str, round_id: str, head: dict, number: int,
         settings = space_settings(store, space, head["work_item_type_key"])
         required, source = (list(settings["required_types"]), "space_settings") if settings else ([], "none")
     previous = None
-    if round.get("predecessor_id") and (before := _bundle(store, head["reader"], round["predecessor_id"], counted.get("previous"))):
-        frozen = _frozen_settings(store, round["predecessor_id"])
-        previous = {**before[1], "required_types": frozen[1] if frozen else required}
+    # The previous round as its own opinion showed it: the answers it counted and the types it required. A round that
+    # listed nothing (it did not run to its end) is no previous round for the supplier: nothing compares with it.
+    predecessor = round.get("predecessor_id")
+    with store._conn() as conn:
+        shown = (stored_opinion(conn, predecessor) or {}) if predecessor else {}
+    listed = shown.get("conclusion") != "INCOMPLETE"
+    if predecessor and listed and (before := _bundle(store, head["reader"], predecessor, counted.get("previous", (shown.get("answers") or {}).get("round")))):
+        frozen = _frozen_settings(store, predecessor)
+        earlier = shown.get("required_types")
+        required_then = list(earlier) if earlier is not None else frozen[1] if frozen else required
+        previous = {**before[1], "required_types": required_then, "execution": before[0]["execution"]}
         previous_answers = before[2]
     opinion = build_opinion(number=number, customer=customer, required_types=required, previous=previous, execution=round["execution"], **bundle)
     facts = {
@@ -479,6 +487,8 @@ def round_opinion(store, tenant_id: str, round_id: str, head: dict, number: int,
         "conclusion": opinion.conclusion,
         "counts": opinion.counts,
         "summary": opinion.summary,
+        # The files to change, so the control can tell which of them 「PPAP 资料」 still holds as they were.
+        "fix_files": list(opinion.fix_files),
         "required_types": required,
         "required_from": source,
         "answers": {"round": answers, "previous": previous_answers},
