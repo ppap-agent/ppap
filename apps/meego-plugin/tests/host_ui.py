@@ -770,6 +770,10 @@ def test_a_waiting_submission_is_approved_once_or_for_its_work_item(browser, dis
         case.handlers.append(plan)
         case.open("page")
         waiting = page.get_by_role("region", name="等待批准")
+        # On a narrow page the table scrolls sideways, but the action column stays pinned in view.
+        expect(waiting.get_by_role("button", name="只批准这一次").first).to_be_visible()
+        box = waiting.get_by_role("button", name="只批准这一次").first.bounding_box()
+        assert box and box["x"] >= 0 and box["x"] + box["width"] <= 375
         # Cancelled in the host's confirmation: nothing is sent.
         page.evaluate("window.confirmAnswer = false")
         waiting.get_by_role("button", name="只批准这一次").first.click()
@@ -788,7 +792,8 @@ def test_a_waiting_submission_is_approved_once_or_for_its_work_item(browser, dis
         plan.lose_next = True
         waiting.get_by_role("button", name="批准这个工作项").click()
         eventually(page, lambda: len(plan.sent) == 2)
-        assert case.confirms()[-1]["content"] == "之后「壳体 PPAP」的提交都直接审核，上限 50,000 点，可在下方修改。"
+        assert case.confirms()[-1]["content"] == "「壳体 PPAP」这次提交 2 份文件，现在扣 1,000 点；之后的提交都直接审核，上限 50,000 点，可在下方修改。"
+        assert case.confirms()[-1]["confirmText"] == "批准并扣 1,000 点"
         assert plan.sent[-1] == {"scope": "work_item", "target": "space/story/18", "max_points": 50000}
         expect(page.locator(".semi-banner-warning")).to_contain_text("不确定是否已批准，已重新读取，请核对。")
         others = page.get_by_role("region", name="其他批准")

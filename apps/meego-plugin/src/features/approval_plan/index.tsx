@@ -36,7 +36,7 @@ type Screen = { kind: 'loading' } | { kind: 'error'; text: string } | { kind: 'a
 type Body = { scope: Scope; target?: string; max_points: number | null };
 
 const MAX_POINTS = 100_000_000;
-// The tables share one width; narrower pages scroll them sideways.
+// The tables share one width; narrower pages scroll them sideways with the action column pinned in view.
 const TABLE_WIDTH = 880;
 const number = (value: number) => value.toLocaleString('zh-CN');
 const CAP_RULE = '上限请填 500 的整数倍，或清空表示不设上限。';
@@ -172,7 +172,9 @@ function ApprovalPlan() {
   async function approveItem(plan: Plan, row: Waiting) {
     const cap = plan.suggested_max_points ?? null;
     const limit = cap === null ? '不设上限' : `上限 ${number(cap)} 点`;
-    if (!await confirm({ title: '批准这个工作项', content: `之后「${nameOf(row.work_item)}」的提交都直接审核，${limit}，可在下方修改。`, confirmText: '批准' })) return;
+    const points = number(row.points);
+    // The waiting submission starts now and is the first charge against the cap.
+    if (!await confirm({ title: '批准这个工作项', content: `「${nameOf(row.work_item)}」这次提交 ${row.target_count} 份文件，现在扣 ${points} 点；之后的提交都直接审核，${limit}，可在下方修改。`, confirmText: `批准并扣 ${points} 点` })) return;
     await send({ scope: 'work_item', target: row.work_item.ref, max_points: cap }, '已批准', APPROVAL_UNSURE);
   }
 
@@ -239,7 +241,7 @@ function ApprovalPlan() {
         { title: '提交时间', dataIndex: 'submitted_at', width: 150, render: (value: string) => <span className="plan-nowrap">{beijingMinute(value)}</span> },
         { title: '文件', dataIndex: 'points', width: 130, render: (_: unknown, row: Waiting) => <span className="plan-nowrap">{row.target_count} 份 · {number(row.points)} 点</span> },
         // One that an approval in force covers starts on its own: nothing to decide.
-        { title: '', dataIndex: 'submission_id', width: 240, align: 'right', render: (_: unknown, row: Waiting) => !row.covered && <div className="ppap-row plan-actions">
+        { title: '', dataIndex: 'submission_id', width: 240, align: 'right', fixed: 'right', render: (_: unknown, row: Waiting) => !row.covered && <div className="ppap-row plan-actions">
           <Button size="small" type="tertiary" disabled={busy} onClick={() => void approveOnce(row)}>只批准这一次</Button>
           {row.work_item.ref && !itemApproved(row.work_item.ref) && <Button size="small" type="tertiary" disabled={busy} onClick={() => void approveItem(plan, row)}>批准这个工作项</Button>}
         </div> },
@@ -290,7 +292,7 @@ function ApprovalPlan() {
         </div> },
         { title: '已用 / 上限', dataIndex: 'used_points', width: 180, render: (_: unknown, approval: Approval) => approval.scope === 'submission' ? '—' : usage(approval).replace('已用 ', '') },
         { title: '批准', dataIndex: 'approved_at', width: 220, render: (_: unknown, approval: Approval) => <span className="plan-nowrap">{approvedBy(approval)}</span> },
-        { title: '', dataIndex: 'id', width: 200, align: 'right', render: (_: unknown, approval: Approval) => <div className="plan-cell plan-actions">
+        { title: '', dataIndex: 'id', width: 200, align: 'right', fixed: 'right', render: (_: unknown, approval: Approval) => <div className="plan-cell plan-actions">
           {capEditor(approval) || <div className="ppap-row">
             {approval.scope === 'work_item' && <Button size="small" type="tertiary" disabled={busy} onClick={() => startEditing(approval)}>修改上限</Button>}
             <Button size="small" type="danger" disabled={busy} onClick={() => void withdraw(approval)}>撤回</Button>

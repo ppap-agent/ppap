@@ -308,3 +308,19 @@ def test_a_clause_settled_by_a_confirmed_original_fact_reads_as_that_confirmatio
     sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")], ["T17"])
     assert sheet.conclusion == "NG" and sheet.customer == []
     assert [(row["problem"], row["location"]) for row in sheet.supplier] == [("人工确认原件存在不满足项：签字栏为空", "第 1 页")]
+
+
+def test_a_failed_condition_or_two_values_that_disagree_say_each_thing_once():
+    stamp, left, right = block("flow", 1), cell("flow", "B2", "A01", sheet="封面"), cell("flow", "B9", "A02", sheet="封面")
+    clauses = [("PFD:3", "原件上有可辨识的受控章"), ("PFD:5", "封面与页脚版本一致")]
+    condition = {"point_id": "stamp", "kind": "condition_failed", "requirement": "原件上有可辨识的受控章。", "observation": "已逐页查看原件全部1页，未见受控章。", "sources": [stamp]}
+    mismatch = {"point_id": "version", "kind": "mismatch", "field": "版本", "expected": "A01", "actual": "A02", "expected_role": "封面", "actual_role": "页脚", "sources": [left, right]}
+    round = frozen(
+        [target("flow", "过程流程图", clauses)],
+        [result("flow", "PFD:3", "NG", sources=[stamp], points=[condition]), result("flow", "PFD:5", "NG", sources=[left, right], points=[mismatch])],
+    )
+    stamp_row, version_row = opinion(round, [file_row("flow", "流程图.pdf", "过程流程图")]).supplier
+
+    # The problem is what the original shows; the fix is what to make true. No requirement restated, no doubled stop.
+    assert (stamp_row["problem"], stamp_row["fix"]) == ("已逐页查看原件全部1页，未见受控章", "按要求改正：原件上有可辨识的受控章。")
+    assert (version_row["problem"], version_row["fix"]) == ("版本不一致：封面为「A01」，页脚为「A02」", "核对封面和页脚，改成一致。")

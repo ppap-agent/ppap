@@ -170,10 +170,15 @@ def _point(check: dict, point_id: object) -> dict:
     return next((point for point in points if isinstance(point, dict) and point.get("point_id") == point_id), {}) if isinstance(points, list) else {}
 
 
-def _problem(check: dict, action: dict) -> str:
-    """问题 (实际与要求) from the verified point's structured operands; never from prose."""
+def _operands(check: dict, action: dict) -> dict[str, str]:
+    """The verified point's operands as phrases: one line each, without the sentence end a template adds."""
     point = _point(check, action.get("point_id"))
-    value = {key: _clean(point.get(key)) for key in OPERANDS}
+    return {key: _clean(point.get(key)).rstrip("。；;. ") for key in OPERANDS}
+
+
+def _problem(check: dict, action: dict) -> str:
+    """问题 (what the original shows) from the verified point's structured operands; never from prose."""
+    value = _operands(check, action)
     kind = action.get("kind")
     part = f"零件号 {value['part_number']} 的" if value["part_number"] else ""
     if kind == "missing_document" and value["document"]:
@@ -187,8 +192,20 @@ def _problem(check: dict, action: dict) -> str:
     if kind == "out_of_range" and value["field"] and value["value"]:
         return f"{value['field']}为 {' '.join(filter(None, (value['value'], value['unit'])))}，不在条款要求的范围内"
     if kind == "condition_failed" and value["observation"]:
-        return f"原件：{value['observation']}" + (f"；要求：{value['requirement']}" if value["requirement"] else "")
+        return value["observation"]
     return _clean((check.get("finding") or {}).get("suggestions")) or PROBLEMS.get(str(kind), "不符合条款要求")
+
+
+def _fix(check: dict, action: dict) -> str:
+    """怎么改: what the supplier makes true. Where the action's own words only restate the problem (a failed condition,
+    two values that disagree), the fix names the target instead, so the line says each thing once."""
+    value = _operands(check, action)
+    kind = action.get("kind")
+    if kind == "condition_failed" and value["requirement"]:
+        return f"按要求改正：{value['requirement']}。"
+    if kind == "mismatch" and all(value[key] for key in ("expected_role", "actual_role")):
+        return f"核对{value['expected_role']}和{value['actual_role']}，改成一致。"
+    return _clean(action.get("instruction"))
 
 
 class _Round:
@@ -285,7 +302,7 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
                 key = json.dumps(action.get("obligation_key") or [fid, clause, action.get("point_id")], ensure_ascii=False)
                 row = merged.setdefault(key, _Item())
                 row.add("files", [round.name(fid)]).add("fids", [fid]).add("locations", round.places(fid, action.get("sources", ())))
-                row.add("texts", [_problem(check, action)]).add("actions", [_clean(action.get("instruction"))])
+                row.add("texts", [_problem(check, action)]).add("actions", [_fix(check, action)])
                 row.incomplete |= semantic.get("diagnostic_complete") is not True
                 row.missing |= action.get("kind") == "missing_document"
                 owners[(fid, clause, str(action.get("point_id")))] = row
