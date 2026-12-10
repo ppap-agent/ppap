@@ -1,4 +1,3 @@
-import {meegoWebIntakePath} from '../../../meego-plugin/src/shared/meego-intake-address.ts'
 import {apiUrl, readLocalUpload, request, uploadLocalVersion, withResponseTrace, type FeishuFileImportRequest} from '../api.ts'
 import {nativeTaskEvents} from './task-events.ts'
 import type {components, operations} from '../generated/openapi.ts'
@@ -235,9 +234,7 @@ const removals = (task: AuditTask) => task.files.filter(row => row.selection ===
 const confirmationRefusals: Record<string, string> = {
   ...usageRefusals,
   audit_task_charging_unavailable: '当前环境尚未开放本次审核计费，审核没有开始。',
-  meego_material_changed: '飞书工作项的送审或比对附件已变更，审核没有开始。请重新选择资料，再核对并确认。',
-  work_item_audit_in_progress: '这个飞书工作项正在审核，审核没有开始。等这一轮结束后再确认。',
-  meego_material_unavailable: '暂时无法核对飞书工作项附件，审核没有开始。请检查连接和访问权限后再试。',
+  meego_submit_in_work_item: '这次审核来自飞书项目工作项，审核没有开始。请在工作项里点「提交预审」。',
   task_confirmation_changed: '审核依据已变化，审核没有开始。请刷新审核依据，核对后重新确认。',
   suite_artifact_missing: '所选检查程序缺失，审核没有开始。请先恢复该版本的程序文件，再核对审核依据。',
   task_revision_conflict: '任务文件已在其他页面更新。本次确认未被接收，请核对当前任务。',
@@ -340,25 +337,14 @@ export function createNativeAuditAdapter(options: {customers: {value: string; la
       return currentRules(rules).map(rule => ({id: rule.id, title: rule.title, type: rule.type ?? undefined, template: ruleTemplateKey(rule), customers: rule.customers ?? [], customer_scope: rule.customer_scope}))
     },
     prepareReaudit: roundId => request(`/rounds/${encoded(roundId)}/reaudit-inputs`),
-    async match(files, customer, previous, requestId, predecessorId, preparation, meego) {
-      const source = !previous && meego ? meegoWebIntakePath(meego) : null
-      try {
-        return await request<AuditTask>(source ? source + '/tasks' : '/audit-tasks', 'POST', {
-          request_id: requestId,
-          customer_preference: customer,
-          ...(previous ? {task_id: previous.id, expected_revision: previous.input_revision ?? 0} : {}),
-          ...(!previous && preparation ? {source_draft_id: preparation.id, expected_draft_revision: preparation.revision} : {}),
-          ...((previous?.predecessor_id || predecessorId) ? {predecessor_id: previous?.predecessor_id || predecessorId} : {}),
-          files: files.map(row => ({file_version_id: row.file.id, validation_id: row.validation_id ?? null, selection: row.selection, removal_reason: row.removal_reason, preferred_rule_version_id: row.preferred_rule_version_id, reference_only: row.reference_only, replacement_of_file_version_id: row.replacement_of_file_version_id})),
-        })
-      } catch (failure) {
-        if (source && failure instanceof Error && 'code' in failure && failure.code === 'meego_task_exists') {
-          const existing = await request<{task_id: string | null}>(source).catch(() => null)
-          throw Object.assign(failure, {existingMeegoTask: existing?.task_id || null})
-        }
-        throw failure
-      }
-    },
+    match: (files, customer, previous, requestId, predecessorId, preparation) => request<AuditTask>('/audit-tasks', 'POST', {
+      request_id: requestId,
+      customer_preference: customer,
+      ...(previous ? {task_id: previous.id, expected_revision: previous.input_revision ?? 0} : {}),
+      ...(!previous && preparation ? {source_draft_id: preparation.id, expected_draft_revision: preparation.revision} : {}),
+      ...((previous?.predecessor_id || predecessorId) ? {predecessor_id: previous?.predecessor_id || predecessorId} : {}),
+      files: files.map(row => ({file_version_id: row.file.id, validation_id: row.validation_id ?? null, selection: row.selection, removal_reason: row.removal_reason, preferred_rule_version_id: row.preferred_rule_version_id, reference_only: row.reference_only, replacement_of_file_version_id: row.replacement_of_file_version_id})),
+    }),
     readRecognition: (id, requestId) => request(`${taskPath(id)}/recognitions/${encoded(requestId)}`),
     readTask: (id, requestId) => request<AuditTask>(`${taskPath(id)}${requestId ? `?request_id=${encoded(requestId)}` : ''}`),
     async confirm(task, requestId) {

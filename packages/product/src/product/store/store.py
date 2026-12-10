@@ -9,6 +9,7 @@ from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from functools import partial
 from typing import Any, cast
 
 import psycopg
@@ -89,7 +90,8 @@ from product.rules import (
 )
 from product.settings import Settings
 from product.storage import S3Objects
-from product.store.meego_approvals import ApprovalRequired, in_flight, submission_of, supersede
+from product.store.meego_approvals import ApprovalRequired, close_other_drafts, in_flight
+from product.store.meego_submissions import KIND as MEEGO_SUBMISSION
 from product.store.meego_writebacks import KIND as MEEGO_WRITEBACK
 from product.store.meego_writebacks import queue as queue_meego_writeback
 from product.store.provider_auth import ProviderAuthStore, create_authorization
@@ -1263,17 +1265,6 @@ class AuthStore:
                 result["source"] = {"kind": "meego_work_item"}
             return result
 
-    def reaudit_meego_scope(self, principal: Principal, predecessor_id: str) -> tuple[str, list[str]]:
-        """Resolve only the work item bound to an authorized previous audit."""
-        with self._conn() as conn:
-            source = self._reaudit_source(conn, principal, predecessor_id)
-            target = source["target"]
-            if not target or target["provider"] != "meego" or target["object_kind"] != "work_item":
-                raise KeyError("missing")
-            versions = list(source["inputs"])
-            self._prepared_items(conn, principal, [{"file_version_id": vid, "role": "reference"} for vid in versions])
-            return target["object_ref"], versions
-
     def create_audit_task(self, principal: Principal, body: dict, *, usage_policy=None, meego_first_target: str | None = None) -> dict:
         request_id = _as_uuid(str(body.get("request_id") or ""))
         revising = "task_id" in body or "expected_revision" in body
@@ -1692,16 +1683,15 @@ class AuthStore:
         )
 
     def _queue_finished_notification(self, conn, task_id: str, round_id: str) -> None:
+        # A round finished by a release that queued its work item's writeback only after its reports: its last report
+        # queues it now. Queued once per round, so the round's own completion having queued it changes nothing.
+        queue_meego_writeback(conn, round_id)
         if not conn.execute(
             """SELECT 1 FROM engine.jobs WHERE audit_round_id = %s AND kind = 'report_pdf'
             AND status IN ('queued', 'leased') AND NOT (payload ? 'regeneration_request_id')""",
             (round_id,),
         ).fetchone():
             self._queue_task_notification(conn, task_id, "completed", round_id)
-            owner = conn.execute("SELECT tenant_id FROM product.audit_drafts WHERE id = %s", (task_id,)).fetchone()
-            if owner:
-                # A round from a Feishu Project work item goes back to it without anyone opening the work item (#388).
-                queue_meego_writeback(conn, str(owner[0]), str(round_id))
 
     def claim_task_notification(self, worker_ident: str, *, task_id: str | None = None) -> tuple[ClaimedJob, Principal] | None:
         if task_id is not None and not _as_uuid(task_id):
@@ -2084,6 +2074,10 @@ class AuthStore:
             raise ValueError("invalid_task_confirmation")
         rejection = None
         with self._conn() as conn, conn.transaction():
+            if approval is not None:
+                # A submission from a work item takes its space's turn before anything else, as submitting and
+                # approving there do: neither then waits on what the other holds.
+                approval.lock(conn, principal)
             # Lock an existing confirmation before its admission lock, matching
             # the card worker's order. A lost HTTP rejection is read from the
             # same receipt store; no new operation ledger is needed.
@@ -2127,8 +2121,9 @@ class AuthStore:
             except ValueError as error:
                 reasons = {
                     "task_confirmation_changed": "审核依据已更新，本次未受理。请刷新并核对后重新确认。",
-                    "meego_material_changed": "飞书工作项的送审或比对附件已变更，本次未受理。请重新选择资料，再核对并确认。",
-                    "meego_material_unavailable": "暂时无法核对飞书工作项附件，本次未受理。请检查连接和工作项访问权限，再试一次。",
+                    "meego_material_changed": "受理前「PPAP 资料」有变动，本次未受理，请重新提交预审。",
+                    "meego_material_unavailable": "受理前读不到「PPAP 资料」，本次未受理，请稍后重新提交预审。",
+                    "meego_submit_in_work_item": "这次审核来自飞书项目工作项，本次未受理。请在工作项里点「提交预审」。",
                 }
                 rejection = str(error)
                 reason = reasons.get(rejection)
@@ -2489,10 +2484,6 @@ class AuthStore:
             confirmation = self._task_confirmation_receipt(conn, principal, task_id)
             if confirmation:
                 task["acceptance"] = confirmation
-            # Submitted from a Feishu Project space and not accepted: waiting for the enterprise's approval, or closed (#388).
-            submission = submission_of(conn, principal.tenant_id, task_id)
-            if submission:
-                task["submission"] = submission
         if accepted:
             task["acceptance"] = {"request_id": accepted[1], "state": "accepted", "reason": None}
             task["updated_at"] = max(updated, accepted[2]).isoformat()
@@ -2624,13 +2615,13 @@ class AuthStore:
             raise ValueError("invalid_task_state")
         needle = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         target_filter = [str((target or {}).get(key) or "") for key in ("provider", "provider", "object_kind", "object_ref")]
-        # Work-item summaries and history use the same task state and tenant scope
-        # as the Web list, but never expand all prior files, reviews or findings.
+        # A work item's current task (item_head) uses the same task state and tenant scope
+        # as the Web list, but never expands all prior files, reviews or findings.
         api_list = projection == "list"
         order = "ORDER BY created_at DESC, id DESC"
         active = f"SELECT * FROM visible WHERE state IN ('matching', 'pending_confirm', 'reviewing') {order} LIMIT 1"
         latest_result = f"SELECT * FROM visible WHERE round_id IS NOT NULL AND state = 'completed' {order} LIMIT 1"
-        # Only the Web list orders by activity. Do not scan jobs and reviews for discarded object-history rows.
+        # Only the Web list orders by activity. Do not scan jobs and reviews for a work item's candidate rows.
         activity = (
             """GREATEST(d.updated_at, r.created_at,
                     (SELECT max(j.updated_at) FROM product.draft_items i JOIN engine.jobs j ON j.id = i.analysis_job_id WHERE i.draft_id = d.id),
@@ -2647,8 +2638,6 @@ class AuthStore:
             params = (state, state, limit, offset)
         elif target and projection == "item_head":
             selector, params = f"SELECT * FROM (({active}) UNION ALL ({latest_result})) candidates {order}", ()
-        elif target and projection == "item_history":
-            selector, params = f"SELECT * FROM visible WHERE round_id IS NOT NULL {order} LIMIT %s OFFSET %s", (limit, offset)
         else:
             raise ValueError("invalid_task_projection")
         with self.task_snapshot() if snapshot is None else nullcontext(snapshot) as conn:
@@ -3400,8 +3389,8 @@ class AuthStore:
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
                     """,
-                    # Notices and work-item writebacks are the API process's alone; a Worker holds no Feishu credentials.
-                    (["feishu_notification", "task_confirmation", "rule_answers_notification", "meego_approval_notification", MEEGO_WRITEBACK], list(FILE_PREPARATION_KINDS)),
+                    # Notices and work-item writebacks and submissions are the API process's alone; a Worker holds no Feishu credentials.
+                    (["feishu_notification", "task_confirmation", "rule_answers_notification", MEEGO_SUBMISSION, MEEGO_WRITEBACK], list(FILE_PREPARATION_KINDS)),
                 ).fetchone()
                 if not row:
                     return None
@@ -3599,6 +3588,9 @@ class AuthStore:
                     )
                 if outcome == "succeeded":
                     self._queue_file_reports(conn, claimed, result)
+                # A round from a Feishu Project work item goes back to it as soon as it ends, without anyone opening
+                # the work item and without waiting for report files (#388/#389).
+                queue_meego_writeback(conn, str(claimed.round_id))
                 if task_id:
                     self._queue_finished_notification(conn, task_id, claimed.round_id)
                 return True
@@ -4285,18 +4277,36 @@ class AuthStore:
         if target is None and predecessor_id:
             # Other integrations retain their existing round-only inheritance.
             target = self._target_row(conn, "round_writeback_targets", "round_id", predecessor_id)
+        live_materials: Callable[[], None] | None = None
         if target and target["provider"] == "meego":
             # The reviewed inputs and this check use the same locked task revision.
             # Replays return above: a later vendor change cannot invalidate the receipt.
             if check_meego_materials is None:
-                raise ValueError("meego_material_unavailable")
+                # Only a submission from the work item checks its attachments (#389); nothing else accepts it.
+                raise ValueError("meego_submit_in_work_item")
             source_refs = self.file_sources([item["file_version_id"] for item in prepared], "meego", snapshot=conn)
             # Every frozen file must itself be a Meego attachment. file_sources
             # omits a file with no Meego row, and that smaller set would still
             # pass the live subset check below.
             if any(item["file_version_id"] not in source_refs for item in prepared):
                 raise ValueError("meego_material_changed")
-            check_meego_materials(target["object_ref"], set(source_refs.values()))
+            live_materials = partial(check_meego_materials, target["object_ref"], set(source_refs.values()))
+        target_count = sum(1 for item in prepared if item["role"] == "target")
+        payer = principal.user_id
+        work_item = target["object_ref"] if target and target["provider"] == "meego" and target["object_kind"] == "work_item" else None
+        if work_item and in_flight(conn, principal.tenant_id, work_item):
+            # One audit of a work item at a time: the next submission waits for this round to end.
+            raise ValueError("work_item_audit_in_progress")
+        object_ref = target["object_ref"] if target and target["provider"] == "meego" else ""
+        if principal.provider == PROVIDER_MEEGO:
+            # Submitting is not spending (#388): a space administrator's approval decides, and its approver owns the
+            # usage. A submission no approval covers waits before Feishu Project is asked anything about it.
+            covered = approval.cover(conn, principal, key, object_ref) if approval is not None and object_ref and basis_ready else None
+            if covered is None:
+                raise ApprovalRequired(object_ref, target_count)
+            payer = covered
+        if live_materials is not None:
+            live_materials()
         round_id = str(uuid.uuid4())
         from product.store.suites import SuiteStore, freeze_round_execution
 
@@ -4311,20 +4321,9 @@ class AuthStore:
         if deep_mode:
             # Standard payloads stay byte-identical; only deep jobs name a mode.
             execution_payload["analysis_mode"] = "deep"
-        target_count = sum(1 for item in prepared if item["role"] == "target")
-        payer = principal.user_id
-        work_item = target["object_ref"] if target and target["provider"] == "meego" and target["object_kind"] == "work_item" else None
-        if work_item and in_flight(conn, principal.tenant_id, work_item):
-            # One audit of a work item at a time: the next submission waits for this round to end.
-            raise ValueError("work_item_audit_in_progress")
         if principal.provider == PROVIDER_MEEGO:
-            # Submitting is not spending (#388): the enterprise's approval decides, and its approver owns the usage.
-            # Eligibility was confirmed when the approval was given; it is not asked again per submission.
-            object_ref = target["object_ref"] if target and target["provider"] == "meego" else ""
-            covered = approval.cover(conn, principal, key, object_ref) if approval is not None and object_ref and basis_ready else None
-            if covered is None:
-                raise ApprovalRequired(object_ref, target_count)
-            payer = covered
+            # Paid from the enterprise's PPAP points only; Feishu AI is never asked.
+            self._check_ppap_points(conn, principal.tenant_id, audit_usage_points(target_count))
         else:
             self._check_usage_policy(conn, principal, usage_policy, audit_usage_points(target_count))
         # The task as confirmed, read before unmatched files left the audit.
@@ -4386,10 +4385,10 @@ class AuthStore:
             ),
         )
         conn.execute("UPDATE product.audit_drafts SET status = %s, updated_at = now() WHERE id = %s", (DRAFT_ACCEPTED, task_id))
-        self._record_round_usage(conn, principal.tenant_id, payer, round_id, prepared)
+        self._record_round_usage(conn, principal.tenant_id, payer, round_id, prepared, points_only=principal.provider == PROVIDER_MEEGO)
         if work_item:
-            # Whatever else was prepared or waited on this work item is replaced by the round now accepted.
-            supersede(conn, principal.tenant_id, work_item, task_id)
+            # Whatever else was prepared on this work item is closed by the round now accepted.
+            close_other_drafts(conn, principal.tenant_id, work_item, task_id)
         if principal.provider == PROVIDER_MEEGO:
             approval.accepted(conn, principal, key, task_id, task_revision, str(basis), object_ref, target_count, round_id)
         self._queue_task_notification(conn, task_id, "started", round_id)
@@ -4435,8 +4434,30 @@ class AuthStore:
         if partner.user_quota < max(0, int(charge_points) - remaining):
             raise ValueError("usage_balance_empty")
 
-    def _record_round_usage(self, conn, tenant_id: str, user_id: str, round_id, prepared) -> None:
-        """``user_id`` owns the usage: the person who confirmed, or the approver of a submission accepted under an approval."""
+    def _check_ppap_points(self, conn, tenant_id: str, points: int) -> None:
+        """The enterprise's PPAP points cover ``points``: checked under the lock its usage is recorded under."""
+        if not self.settings.usage_charge_enabled:
+            return
+        item_id = self.settings.feishu_ai_item_id.strip()
+        if not item_id:
+            raise ValueError("usage_quota_unavailable")
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("usage:" + tenant_id + ":" + item_id,))
+        if remaining_trial_points(self._trial_quota(conn, tenant_id), self._trial_ledger_consumed(conn, tenant_id, item_id)) < points:
+            raise ValueError("points_insufficient")
+
+    def ppap_points(self, tenant_id: str) -> dict:
+        """The enterprise's PPAP points: what it has, what its audits used, what remains."""
+        item_id = self.settings.feishu_ai_item_id.strip()
+        with self._conn() as conn:
+            total = self._trial_quota(conn, tenant_id)
+            used = self._trial_ledger_consumed(conn, tenant_id, item_id) if item_id else 0
+        return {"total": total, "used": used, "remaining": remaining_trial_points(total, used)}
+
+    def _record_round_usage(self, conn, tenant_id: str, user_id: str, round_id, prepared, *, points_only: bool = False) -> None:
+        """``user_id`` owns the usage: the person who confirmed, or the approver of a submission accepted under an approval.
+
+        ``points_only``: the round is paid from the enterprise's PPAP points alone, never reported to Feishu.
+        """
         if not self.settings.usage_charge_enabled:
             return
         item_id = self.settings.feishu_ai_item_id.strip()
@@ -4450,6 +4471,8 @@ class AuthStore:
                 continue
             version = row["file_version_id"]
             for amount, trial in split_trial_and_partner(remaining, audit_usage_points(1)):
+                if points_only and not trial:
+                    raise ValueError("points_insufficient")
                 conn.execute(
                     """INSERT INTO product.usage_events
                        (id, tenant_id, user_id, ai_item_id, consumed_points, is_free_trial,

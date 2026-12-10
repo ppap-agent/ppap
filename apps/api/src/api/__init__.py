@@ -85,7 +85,8 @@ from api.card_actions import handle_card_call
 from api.feishu_jsapi_routes import register_feishu_jsapi_routes
 from api.intents import register_intent_routes
 from api.mcp_pages import page
-from api.meego_routes import register_meego_routes
+from api.meego_routes import MEEGO_ROUTES, register_meego_routes
+from api.meego_submit import run_meego_submissions
 from api.notifications import run_meego_writebacks, run_task_notifications
 from api.office_routes import register_office_routes
 from api.precheck_routes import register_precheck_routes
@@ -182,6 +183,7 @@ def create_app(
             notifier.start()
         if settings.meego_enabled():
             threading.Thread(target=run_meego_writebacks, args=(store, _app.state.write_meego_round, stop), name="ppap-meego-writeback", daemon=True).start()
+            threading.Thread(target=run_meego_submissions, args=(_app.state.meego_submissions, stop), name="ppap-meego-submission", daemon=True).start()
         if settings.usage_charge_enabled and settings.feishu_app_id and settings.feishu_app_secret:
             usage_reporter = threading.Thread(target=run_pending_usage, args=(store, settings, stop), name="ppap-usage", daemon=True)
             usage_reporter.start()
@@ -238,7 +240,12 @@ def create_app(
             session = current.session
             raw = ""
         elif host_token:
-            # Meego plugin host session: Bearer only, never a browser cookie.
+            # Meego plugin host session: Bearer only, never a browser cookie. It serves the plugin's own routes and
+            # nothing else: there each read is checked by Feishu Project against this person's rights on the work item,
+            # while the enterprise's task, round, file and history routes would show every supplier's (#388).
+            route = getattr(request.scope.get("route"), "path", None) or request.url.path
+            if not route.startswith(MEEGO_ROUTES):
+                return None
             loaded = meego_store.load_host_session(host_token)
             if loaded is None:
                 return None
@@ -253,9 +260,9 @@ def create_app(
             if not session:
                 return None
         refresh_possible = session.needs_refresh(datetime.now(timezone.utc))
-        # A card click carries no Feishu user token of its own, and a member acting with the Feishu Project
-        # identity alone has no Feishu authorization (#388): for both there is nothing to renew.
-        tokenless = isinstance(carded, Session) or bool(host_token and (request.state.meego_binding or {}).get("member"))
+        # A card click carries no Feishu user token of its own, and a Feishu Project host session acts with the
+        # Feishu Project identity alone (#388): for both there is nothing to renew.
+        tokenless = isinstance(carded, Session) or bool(host_token)
         try:
             session = session if tokenless else store.fresh_provider_session(session, lambda token: refresh_user_token(http, settings, token))
         except ProviderAuthError as exc:
@@ -272,12 +279,7 @@ def create_app(
                 session = app.state.mcp_store.delegation(delegated.id).session
             except McpError:
                 return None
-        elif host_token and refresh_possible:
-            reloaded = meego_store.load_host_session(host_token)
-            if reloaded is None:
-                return None
-            session, request.state.meego_binding = reloaded
-        if host_token and session and not validate_meego_host(host_token, session, request.state.meego_binding):
+        if host_token and session and not validate_meego_host(session, request.state.meego_binding):
             request.state.meego_binding = None
             return None
         if session:
@@ -1015,8 +1017,8 @@ def create_app(
             raise FeishuUsageError("feishu_user_token_missing")
         return query_tenant_ai_item(http, session.access_token, settings.feishu_ai_item_id)
 
-    check_meego_materials, validate_meego_host, meego_submission_gate, app.state.write_meego_round = register_meego_routes(app, store, meego_store, session_of, http, settings, quota_for)
-    register_audit_routes(app, store, principal_of, quota_for, check_meego_materials, meego_submission_gate)
+    validate_meego_host, app.state.write_meego_round, app.state.meego_submissions = register_meego_routes(app, store, meego_store, session_of, http, settings)
+    register_audit_routes(app, store, principal_of, quota_for)
     register_precheck_routes(app, store, principal_of)
     register_task_event_routes(app, store, principal_of)
     from api.fact_answers import register_fact_answer_routes

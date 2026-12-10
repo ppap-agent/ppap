@@ -5,24 +5,20 @@
   "app_type": "normal",
   "resources": [
     {
-      "id": "REPLACE_WITH_DETAIL_TAB_RESOURCE_ID",
-      "entry": "./src/features/ppap_tab/index.tsx"
+      "id": "REPLACE_WITH_CONFIGURATION_RESOURCE_ID",
+      "entry": "./src/features/configuration/index.tsx"
     },
     {
       "id": "REPLACE_WITH_NODE_CONTROL_RESOURCE_ID",
       "entry": "./src/features/ppap_node/index.tsx"
     },
     {
-      "id": "REPLACE_WITH_MOBILE_DETAIL_TAB_RESOURCE_ID",
-      "entry": "./src/features/ppap_tab/index.tsx"
+      "id": "REPLACE_WITH_MOBILE_NODE_CONTROL_RESOURCE_ID",
+      "entry": "./src/features/ppap_node/index.tsx"
     },
     {
-      "id": "REPLACE_WITH_WORK_ITEM_BUTTON_RESOURCE_ID",
-      "entry": "./src/features/ppap_tab/button.tsx"
-    },
-    {
-      "id": "REPLACE_WITH_CONFIGURATION_RESOURCE_ID",
-      "entry": "./src/features/configuration/index.tsx"
+      "id": "REPLACE_WITH_SUBMIT_BUTTON_RESOURCE_ID",
+      "entry": "./src/features/ppap_node/button.tsx"
     },
     {
       "id": "REPLACE_WITH_APPROVAL_PLAN_RESOURCE_ID",

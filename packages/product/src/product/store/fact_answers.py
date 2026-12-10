@@ -78,9 +78,17 @@ def _results(records):
     return list(latest.values())
 
 
-def confirmed_results(conn, round_id) -> dict:
-    """The round's latest result per clause recomputed from confirmed original facts, by item key."""
-    return {result["item_key"]: result for result in _results(_records(conn, round_id))}
+def confirmed_results(conn, round_id, *, answers: int | None = None) -> dict:
+    """The round's latest result per clause recomputed from confirmed original facts, by item key. With ``answers``,
+    from the first that many answers only: as they stood when something was computed from them once."""
+    records = _records(conn, round_id)
+    return {result["item_key"]: result for result in _results(records if answers is None else records[:answers])}
+
+
+def answer_count(conn, round_id) -> int:
+    """How many fact answers the round has had so far."""
+    row = conn.execute("SELECT COUNT(*) FROM product.original_fact_answers WHERE round_id=%s", (round_id,)).fetchone()
+    return int(row[0]) if row else 0
 
 
 def _view(conn, round_id):

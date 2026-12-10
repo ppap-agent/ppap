@@ -200,41 +200,6 @@ def send_task_notification(http, tenant_token: str, notification_id: str, receiv
     return {"state": "unknown", "message_id": None, "reason": "send_receipt_unknown"}
 
 
-def approval_waiting_card(claimed: dict, space_url: str) -> dict:
-    """Submissions wait for the enterprise's approval in a Feishu Project space (#388), for its people who connected PPAP there.
-    Approving is done on the space's own page; the card opens the space and says where."""
-    names = claimed["work_items"]
-    which = "、".join(names[:3]) + (f" 等 {len(names)} 个工作项" if len(names) > 3 else "")
-    summary = f"有 {claimed['count']} 条审核提交等待批准，共 {claimed['points']} 点"
-    return {
-        "schema": "2.0",
-        "config": {"summary": {"content": summary}},
-        "header": {
-            "template": "blue",
-            "title": {"tag": "plain_text", "content": "PPAP 审核等待批准"},
-            "subtitle": {"tag": "plain_text", "content": which},
-            "padding": "12px 16px 12px 16px",
-        },
-        "body": {
-            "direction": "vertical",
-            "padding": "16px",
-            "vertical_spacing": "12px",
-            "elements": [
-                {"tag": "markdown", "content": _markdown(summary) + "。<br>批准后才开始审核并计用量；不批准不产生用量。"},
-                {"tag": "markdown", "content": "<font color='grey'>在空间左侧导航打开「PPAP 批准计划」处理。</font>"},
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "打开飞书项目空间"},
-                    "type": "primary_filled",
-                    "size": "large",
-                    "width": "fill",
-                    "behaviors": [{"type": "open_url", "default_url": space_url}],
-                },
-            ],
-        },
-    }
-
-
 def rule_answers_card(customer: str, claimed: dict, web_url: str) -> dict:
     """Answers arrived on a rulebook version being clarified (#354), for whoever prepares it. It opens the first answered
     card on the rules page; turning these off is on that page (a card button waits for the new card callback, #218)."""

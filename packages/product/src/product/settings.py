@@ -28,6 +28,7 @@ class MeegoConfigurationInstallation(BaseModel):
     meego_tenant_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     project_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     ppap_tenant_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    # Read for older registrations; every registered space now works the same way (#389).
     allow_initialized_tab: bool = False
 
 
@@ -111,18 +112,13 @@ class Settings(BaseSettings):
     meego_plugin_secret: str = Field(default="", alias="PPAP_MEEGO_PLUGIN_SECRET")
     # More plugins, one per customer enterprise that builds its own: plugin ID -> plugin secret (JSON).
     meego_plugins: dict[str, str] = Field(default_factory=dict, alias="PPAP_MEEGO_PLUGINS")
-    # Registered installations: plugin ID -> the spaces it is registered in. A registered space admits its members
-    # without a PPAP account and is written back by the server (#388); a registered plugin works only in its spaces.
+    # Registered installations: plugin ID -> the spaces it is registered in, each with the enterprise that pays for it.
+    # Only a registered space can use PPAP from Feishu Project; its members act with their Feishu Project identity (#388).
     meego_configuration_installations: dict[str, list[MeegoConfigurationInstallation]] = Field(default_factory=dict, alias="PPAP_MEEGO_CONFIGURATION_INSTALLATIONS")
-    # The AI node app is its own Feishu Project plugin; its webhook events are signed with this token.
-    meego_ai_node_plugin_id: str = Field(default="", alias="PPAP_MEEGO_AI_NODE_PLUGIN_ID")
-    meego_ai_node_token: str = Field(default="", alias="PPAP_MEEGO_AI_NODE_TOKEN")
-    # The AI node app's own secret: only it may set the node's AI status and complete the node.
-    meego_ai_node_plugin_secret: str = Field(default="", alias="PPAP_MEEGO_AI_NODE_PLUGIN_SECRET")
+    # The callback token each plugin's event subscription (插件功能 → 监听事件) signs its events with: plugin ID -> token
+    # (JSON). A plugin without one has its events refused; its work items still show when the materials changed.
+    meego_event_tokens: dict[str, str] = Field(default_factory=dict, alias="PPAP_MEEGO_EVENT_TOKENS")
     meego_base_url: str = Field(default="https://project.feishu.cn", alias="PPAP_MEEGO_BASE_URL")
-    # Exceptions to the enterprise Feishu Project reports: Feishu Project tenant -> Feishu tenant (JSON).
-    # Only for our own demo tenants whose material may live in our enterprise.
-    meego_tenant_overrides: dict[str, str] = Field(default_factory=dict, alias="PPAP_MEEGO_TENANT_OVERRIDES")
     meego_plugin_origins: list[str] = Field(default_factory=lambda: ["https://projectplg.feishupkg.com"], alias="PPAP_MEEGO_PLUGIN_ORIGINS")
     support_phone: str = Field(default="", alias="PPAP_SUPPORT_PHONE", max_length=200)
     support_email: str = Field(default="", alias="PPAP_SUPPORT_EMAIL", max_length=320)
@@ -269,9 +265,6 @@ class Settings(BaseSettings):
         if pid and pid == self.meego_plugin_id.strip():
             return self.meego_plugin_secret.strip()
         return str(self.meego_plugins.get(pid) or "").strip()
-
-    def meego_ai_node_enabled(self) -> bool:
-        return bool(self.meego_enabled() and self.meego_ai_node_plugin_id.strip() and self.meego_ai_node_token.strip() and self.meego_ai_node_plugin_secret.strip())
 
     def trial_quota_points(self, tenant_key: str) -> int:
         """The free trial points of one Feishu tenant."""

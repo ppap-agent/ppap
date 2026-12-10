@@ -1011,18 +1011,6 @@ class AuditAcceptance(TypedDict):
     reason: str | None
 
 
-class AuditSubmission(TypedDict):
-    """A task submitted from a Feishu Project space with the Feishu Project identity alone: accepted only under an approval of the enterprise."""
-
-    id: str
-    state: Literal["waiting", "accepted", "replaced", "rejected"]
-    reason: str | None
-    input_revision: int
-    target_count: int
-    points: int
-    submitted_at: str
-
-
 class AuditReportUpdate(TypedDict):
     reference: AuditReportReference
     receipt: AuditAcceptance
@@ -1402,7 +1390,7 @@ class AuditTask(AuditTaskIdentity):
     has_execution_error: NotRequired[bool]
     # Where the task came from, as a way back (a Feishu Project work item).
     source: NotRequired["AuditTaskSource"]
-    # The round's standing, defined once: what writeback, release, the flow node and every page read.
+    # The round's standing, defined once; every page reads it.
     conclusion: NotRequired[Literal["PASS", "NG", "UNKNOWN", "ERROR"] | None]
     machine_conclusion: NotRequired[Literal["PASS", "NG", "UNKNOWN", "ERROR"] | None]
     objection: NotRequired[bool]
@@ -1410,7 +1398,6 @@ class AuditTask(AuditTaskIdentity):
     # creator does; a round started from a Feishu Project work item is reviewed by the enterprise's own people instead.
     can_review: NotRequired[bool]
     acceptance: NotRequired[AuditAcceptance]
-    submission: NotRequired[AuditSubmission]
     progress: NotRequired[AuditProgress]
     run: NotRequired["AuditRun"]
     completion_estimate: NotRequired[AuditCompletionEstimate | None]

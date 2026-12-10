@@ -1,11 +1,13 @@
-"""Configure standard field definitions, never instance values, layouts, or a PPAP activation record."""
+"""Configure standard field definitions and the conclusion field's options, never instance values, layouts, or a PPAP activation record."""
 
 from __future__ import annotations
+
+import uuid
 
 import httpx
 
 from product.meego import TIMEOUT, MeegoClient, MeegoError, _safe_segment
-from product.meego_fields import STANDARDS
+from product.meego_fields import STANDARDS, StandardField, missing_options
 
 
 class MeegoConfiguration:
@@ -42,27 +44,46 @@ class MeegoConfiguration:
         if type_key not in {t["key"] for t in types}:
             raise ValueError("invalid_work_item_type")
         catalog = self.client.field_catalog(self.user_key, self.project_key, type_key)
-        # Two admins may click at the same time. Both send the SAME alias, unique per Feishu type:
-        # one can create; the other re-reads it. Never change the alias or send a second write after an uncertain receipt.
         for standard in STANDARDS:
             row = standard.inspect(catalog)
-            if apply and row["state"] == "missing":
-                receipt, failure = None, None
-                try:
-                    receipt = self.client._post(f"/open_api/{self.project_key}/field/{type_key}/create", standard.creation(), self.user_key, "field_create").get("data")
-                except MeegoError as exc:
-                    if exc.code == "meego_access_denied":
-                        raise
-                    failure = exc
-                # Even a success or a duplicate error is not proof that type, options and key are compatible.
-                catalog = self.client.field_catalog(self.user_key, self.project_key, type_key)
-                row = standard.inspect(catalog)
-                if row["state"] == "ready" and receipt and receipt == row["field_key"]:
-                    row.update(state="created", detail="已创建，并已从飞书读回核实。")
-                elif row["state"] == "missing":
-                    if failure and not failure.unknown:
-                        row.update(state="failed", detail="飞书未受理创建，请检查插件权限和字段配置后重新检查。")
-                    else:
-                        row.update(state="unknown", detail="尚未读回该字段。请重新检查，不要另建同义字段。")
+            if apply and row["state"] in {"missing", "options_missing"}:
+                catalog, row = self._apply(standard, type_key, catalog, row)
             result["fields"].append(row)
         return result
+
+    def _apply(self, standard: StandardField, type_key: str, catalog: list[dict], row: dict) -> tuple[list[dict], dict]:
+        """Create the field or add its missing options once, then judge only by what Feishu reads back.
+
+        Two admins may click at the same time. Both send the SAME alias, unique per Feishu type: one can create; the
+        other re-reads it. Never change the alias or send a second write after an uncertain receipt.
+        """
+        creating = row["state"] == "missing"
+        receipt, failure = None, None
+        try:
+            if creating:
+                receipt = self.client._post(f"/open_api/{self.project_key}/field/{type_key}/create", standard.creation(), self.user_key, "field_create").get("data")
+            else:
+                field, _ = standard.resolve(catalog)
+                assert field is not None
+                changes = missing_options(field)
+                # The same change to the same field sends the same key, so a repeated click is not a second write.
+                key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"meego-field-options:{self.project_key}/{type_key}/{field['field_key']}:{changes}"))
+                self.client.update_field_options(self.user_key, self.project_key, type_key, str(field["field_key"]), changes, key)
+        except MeegoError as exc:
+            if exc.code == "meego_access_denied":
+                raise
+            failure = exc
+        # Even a success or a duplicate error is not proof that type, options and key are compatible.
+        catalog = self.client.field_catalog(self.user_key, self.project_key, type_key)
+        after = standard.inspect(catalog)
+        field, _ = standard.resolve(catalog)
+        if after["state"] == "ready" and not creating:
+            after.update(detail="已补齐选项，并已从飞书读回核实。")
+        elif after["state"] == "ready" and field and receipt == field["field_key"]:
+            after.update(state="created", detail="已创建，并已从飞书读回核实。")
+        elif after["state"] == row["state"]:
+            if failure and not failure.unknown:
+                after.update(state="failed", detail="飞书未受理修改，请检查插件权限和字段配置后重新检查。")
+            else:
+                after.update(state="unknown", detail="尚未读回这次修改。请重新检查，不要另建同义字段或选项。")
+        return catalog, after

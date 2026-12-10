@@ -1,4 +1,3 @@
-import type {MeegoIntakeAddress} from '../../../meego-plugin/src/shared/meego-intake-address.ts'
 import {useRef, useState} from 'react'
 import {requestTrace} from '../api.ts'
 import type {components} from '../generated/openapi'
@@ -8,11 +7,11 @@ import {rememberRequest} from './routes.ts'
 type Task = components['schemas']['AuditTask']
 export type AuditRecognitionRead = components['schemas']['AuditRecognitionRead']
 export type AuditRecognitionAdapter = {
-  match: (files: Task['files'], customer: string, previous: Task | null, requestId: string, predecessorId?: string, preparation?: {id: string; revision: number}, meego?: MeegoIntakeAddress) => Promise<Task>
+  match: (files: Task['files'], customer: string, previous: Task | null, requestId: string, predecessorId?: string, preparation?: {id: string; revision: number}) => Promise<Task>
   readRecognition: (taskId: string, requestId: string) => Promise<AuditRecognitionRead>
 }
-type RecognitionInput = {files: Task['files']; customer: string; previous: Task | null; predecessorId?: string; preparation?: {id: string; revision: number}; meego?: MeegoIntakeAddress}
-export type RecognitionObservation = {requestId: string; taskId: string; phase: 'sending' | 'reading' | 'unknown' | 'accepted' | 'rejected' | 'conflict'; message: string; traceId?: string; currentRevision?: number; currentState?: Task['state']; existingMeegoTask?: string}
+type RecognitionInput = {files: Task['files']; customer: string; previous: Task | null; predecessorId?: string; preparation?: {id: string; revision: number}}
+export type RecognitionObservation = {requestId: string; taskId: string; phase: 'sending' | 'reading' | 'unknown' | 'accepted' | 'rejected' | 'conflict'; message: string; traceId?: string; currentRevision?: number; currentState?: Task['state']}
 /** A matched rule is labelled with its rule set (the customer requirements it audits against); the customer a file writes stays one of the file's own recognized facts. */
 export function ruleCustomer(rule: NonNullable<Task['files'][number]['match']>['rule']): string {
   return rule?.body.kind === 'engine' ? rule.body.customers?.[0] ?? '' : ''
@@ -61,7 +60,7 @@ export function createTaskRecognition(adapter: AuditRecognitionAdapter, onAccept
     const operation = remember(key, frozen, {requestId, taskId, ...trace, phase: readOnly ? 'reading' : 'sending', message: readOnly ? current!.observation.message : ''})
     try {
       const receipt = readOnly ? await adapter.readRecognition(taskId, requestId) : null
-      const next = readOnly ? receipt?.task : await adapter.match(structuredClone(frozen.files), frozen.customer, structuredClone(frozen.previous), requestId, frozen.predecessorId, frozen.preparation, frozen.meego)
+      const next = readOnly ? receipt?.task : await adapter.match(structuredClone(frozen.files), frozen.customer, structuredClone(frozen.previous), requestId, frozen.predecessorId, frozen.preparation)
       if (operations.get(key) !== operation) return
       const acceptedRevision = frozen.previous ? (frozen.previous.input_revision ?? 0) + 1 : 0
       if (receipt?.state === 'accepted' && receipt.request_id === requestId && receipt.task_id === taskId && receipt.input_revision === acceptedRevision && next?.id === taskId && ((next.input_revision ?? -1) > acceptedRevision || next.input_revision === acceptedRevision && ['reviewing', 'completed'].includes(next.state))) {
@@ -74,11 +73,7 @@ export function createTaskRecognition(adapter: AuditRecognitionAdapter, onAccept
       const status = failure instanceof Error && 'status' in failure ? failure.status : null
       const rejected = !readOnly && (status === 400 || status === 409)
       const traceId = requestTrace(failure) || trace.traceId
-      const alreadyExists = !readOnly && Boolean(frozen.meego) && failure instanceof Error && 'code' in failure && failure.code === 'meego_task_exists'
-      const existingMeegoTask = alreadyExists && 'existingMeegoTask' in failure && typeof failure.existingMeegoTask === 'string' ? failure.existingMeegoTask : undefined
-      remember(key, frozen, {requestId, taskId, ...(traceId ? {traceId} : {}), ...(existingMeegoTask ? {existingMeegoTask} : {}), phase: rejected ? 'rejected' : 'unknown', message: alreadyExists
-        ? '这个工作项已有审核，没有新建。请继续现有审核，或重新读取工作项。'
-        : rejected ? '本次识别请求已明确拒绝。文件与选择已保留；请核对输入，再明确重新开始识别。' : unknownMessage})
+      remember(key, frozen, {requestId, taskId, ...(traceId ? {traceId} : {}), phase: rejected ? 'rejected' : 'unknown', message: rejected ? '本次识别请求已明确拒绝。文件与选择已保留；请核对输入，再明确重新开始识别。' : unknownMessage})
     }
   }
   return {

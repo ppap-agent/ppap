@@ -8,11 +8,11 @@ import uuid
 
 import httpx
 from product.customers import find
-from product.feishu_notifications import approval_waiting_card, rule_answers_card, send_task_notification
+from product.feishu_notifications import rule_answers_card, send_task_notification
 from product.feishu_usage import FeishuUsageError, tenant_access_token
 from product.logs import emit
 from product.settings import Settings
-from product.store import AuthStore, meego_approvals, meego_writebacks, rule_questionnaires
+from product.store import AuthStore, meego_writebacks, rule_questionnaires
 
 
 def dispatch_task_notification(store: AuthStore, http, settings: Settings, worker_ident: str, *, task_id: str | None = None) -> bool:
@@ -61,20 +61,8 @@ def dispatch_answer_notification(store: AuthStore, http, settings: Settings, wor
     return True
 
 
-def dispatch_approval_notification(store: AuthStore, http, settings: Settings, worker_ident: str) -> bool:
-    """Submissions waiting for approval in a Feishu Project space, to the enterprise's people connected there (#388). One send per job, never repeated."""
-    if not (settings.feishu_notifications_enabled and settings.feishu_app_id and settings.feishu_app_secret):
-        return False
-    claimed = meego_approvals.claim_notice(store, worker_ident)
-    if claimed is None:
-        return False
-    space = settings.meego_base_url.rstrip("/") + "/" + claimed["project_key"]
-    _send_rule_notice(store, http, settings, claimed, lambda c: approval_waiting_card(c, space))
-    return True
-
-
 def dispatch_meego_writeback(store: AuthStore, write, worker_ident: str) -> bool:
-    """One finished round written back to its Feishu Project work item (#388). ``write`` is the API's own writer."""
+    """One round written back to its Feishu Project work item, as it is accepted or as it ends (#388/#389). ``write`` is the API's own writer."""
     claimed = meego_writebacks.claim(store, worker_ident)
     if claimed is None:
         return False
@@ -114,8 +102,4 @@ def run_task_notifications(store: AuthStore, settings: Settings, stop: threading
                 worked = dispatch_answer_notification(store, http, settings, worker_ident) or worked
             except Exception:
                 emit("rule_answer_notification_unavailable", level=logging.WARNING)
-            try:
-                worked = dispatch_approval_notification(store, http, settings, worker_ident) or worked
-            except Exception:
-                emit("approval_notification_unavailable", level=logging.WARNING)
             stop.wait(0.1 if worked else 5)

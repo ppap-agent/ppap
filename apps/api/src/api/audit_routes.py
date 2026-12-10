@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 from datetime import date
 from typing import Literal, cast
 
@@ -16,7 +15,7 @@ from api.access import object_denied
 from api.signing import signing
 
 
-def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_for, check_meego_materials: Callable[[Request, str, set[str]], None] | None = None, submission_gate=None) -> None:
+def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_for) -> None:
     def require_principal(request: Request):
         principal = principal_of(request)
         if not principal:
@@ -49,7 +48,6 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
                 "review_hint_response_conflict",
                 "model_configuration_changed",
                 "task_input_locked",
-                "work_item_audit_in_progress",
                 "writeback_target_conflict",
                 "validation_scope_mismatch",
                 "customer_scope_conflict",
@@ -57,8 +55,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
                 "task_not_zero_match",
                 "task_revision_conflict",
                 "task_confirmation_changed",
-                "meego_material_changed",
-                "meego_material_unavailable",
+                "meego_submit_in_work_item",
                 "suite_artifact_missing",
                 "task_file_provenance_required",
                 "file_validation_required",
@@ -233,8 +230,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
             # operation; the store rejects every new confirmation without it.
             if set(body) not in ({"request_id", "expected_revision"}, {"request_id", "expected_revision", "expected_confirmation_basis_digest"}):
                 raise ValueError("invalid_task_confirmation")
-            # A submission made with the Feishu Project identity alone is the enterprise's to approve (#388).
-            gate = submission_gate(request, principal) if submission_gate is not None else None
+            # An audit of a Feishu Project work item is submitted from the work item, never confirmed here (#389).
             task = store.confirm_audit_task(
                 principal,
                 task_id,
@@ -243,12 +239,7 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
                 usage_policy=lambda actor: quota_for(request, actor),
                 expected_confirmation_basis_digest=body.get("expected_confirmation_basis_digest"),
                 require_confirmation_basis=True,
-                check_meego_materials=(lambda target, refs: check_meego_materials(request, target, refs)) if check_meego_materials is not None else None,
-                approval=gate,
             )
-            if gate is not None and gate.waiting is not None:
-                # Submitted, not accepted: nothing was frozen, queued or charged.
-                return JSONResponse(task, status_code=202)
             return JSONResponse(task, status_code=201)
         except (KeyError, ValueError) as exc:
             return fail(exc)

@@ -113,8 +113,8 @@ export KUBECONFIG="$HOME/Projects/work/hax/runtime/tke-cls-6e71r2cz/headscale-ip
 | `PPAP_FEISHU_USAGE_SEARCH_SIGNING_KEY` | Secret `ppap-current`（值记在仓库根目录不入 Git 的 `.env`；与旧版 UAC 签名用的是同一把） | API（飞书用量对账查询的响应签名）|
 | `PPAP_LEGACY_USAGE_SEARCH_URL` | ConfigMap `ppap-current` | API（对账查询转查旧版 UAC；旧版退役时删除）|
 | `PPAP_MEEGO_PLUGIN_ID`、`PPAP_MEEGO_PLUGIN_SECRET`、`PPAP_MEEGO_PLUGINS` | Secret `ppap-current`（值记在仓库根目录不入 Git 的 `.env`） | API（飞书项目插件：默认插件、客户企业自建插件的凭证表）|
-| `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS` | ConfigMap `ppap-current` | API（飞书项目的登记安装：插件 → 它登记的各个空间。登记的空间里成员不必连接 PPAP 账号、提交由企业批准、结论由服务端写回；格式和含义见[插件说明](../../apps/meego-plugin/README.md#3-ppap-后端放行)）|
-| `PPAP_MEEGO_AI_NODE_PLUGIN_ID`、`PPAP_MEEGO_AI_NODE_TOKEN`、`PPAP_MEEGO_AI_NODE_PLUGIN_SECRET` | Secret `ppap-current`（值记在仓库根目录不入 Git 的 `.env`） | API（飞书项目 AI 节点：事件验签、完成节点）|
+| `PPAP_MEEGO_EVENT_TOKENS` | Secret `ppap-current`（同上） | API（各插件「监听事件」的回调 token，插件 ID → token；验「资料变更事件」的签名，见 [API 合同](../../apps/api/README.md)）|
+| `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS` | ConfigMap `ppap-current` | API（飞书项目的登记：插件 → 它登记的各个空间及付点数的企业。只有登记的空间能用，成员以本人飞书项目身份提交，空间管理员批准，扣企业 PPAP 点数，结果由服务端写回工作项；格式和含义见[插件说明](../../apps/meego-plugin/README.md#3-登记空间)）|
 
 已有 Secret 使用按 key 合并更新，保留其余数据。例如，`PPAP_SECRET_ENV_FILE` 指向权限为 `0600`、不入 Git 的生产文件，且**只包含本次已确认要更新到 `ppap-current` 的 key**。下面的管道自动更新这些 key，不将密钥放入命令参数或输出：
 
@@ -127,12 +127,12 @@ kubectl -n ppap-test create secret generic ppap-current \
   | kubectl -n ppap-test patch secret ppap-current --type=merge --patch-file=/dev/stdin
 ```
 
-值记在仓库根目录 `.env`（`0600`、不入 Git）里的 key，按前缀只取本次要同步的那几个，不把整份开发 `.env` 当作生产配置。例如同步飞书项目 AI 节点的三个 key：
+值记在仓库根目录 `.env`（`0600`、不入 Git）里的 key，按前缀只取本次要同步的那几个，不把整份开发 `.env` 当作生产配置。例如同步飞书项目插件的凭证和回调 token：
 
 ```sh
 set -euo pipefail
 set +x
-grep '^PPAP_MEEGO_AI_NODE_' .env \
+grep -E '^PPAP_MEEGO_(PLUGIN_ID|PLUGIN_SECRET|PLUGINS|EVENT_TOKENS)=' .env \
   | kubectl -n ppap-test create secret generic ppap-current --from-env-file=/dev/stdin --dry-run=client -o json \
   | python3 -c 'import json, sys; json.dump({"data": json.load(sys.stdin)["data"]}, sys.stdout)' \
   | kubectl -n ppap-test patch secret ppap-current --type=merge --patch-file=/dev/stdin

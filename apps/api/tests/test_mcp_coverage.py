@@ -12,7 +12,7 @@ LITERAL = re.compile(r'f?"(/[^"\s]*)"')
 
 # Routes MCP does not reach, and why. A key ending in "/" covers every route under it; any other key is one route.
 LEFT_TO_WEB = {
-    "/integrations/meego/": "飞书项目插件与 AI 节点自己的入口",
+    "/integrations/meego/": "飞书项目插件自己的入口",
     "/login/": "网页登录",
     "/logout": "网页登录",
     "/oauth/": "MCP 授权本身",

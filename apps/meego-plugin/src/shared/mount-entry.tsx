@@ -2,9 +2,10 @@ import React, { Suspense } from 'react';
 import ReactDOM from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { isMobileHost } from './host';
+import './base.css';
 
-/** Mobile resources bundle React; desktop may opt in to host-supplied modules and themes. */
-export async function mountEntry(view: React.ReactNode, containerId?: string) {
+/** Mobile resources bundle React; desktop may opt in to host-supplied modules and the host's Semi theme. */
+export async function mountEntry(view: React.ReactNode) {
   const mobile = isMobileHost();
   if (!mobile) {
     // LPM can share React in Web; the mobile runtime doesn't offer this API.
@@ -15,11 +16,10 @@ export async function mountEntry(view: React.ReactNode, containerId?: string) {
     }
   }
   const container = document.createElement('div');
-  if (containerId) container.id = containerId;
   document.body.appendChild(container);
   const root = createRoot(container);
   root.render(
-    <Suspense fallback={<p role="status" style={{ padding: 16 }}>正在加载 PPAP 审核…</p>}>
+    <Suspense fallback={<p role="status" style={{ padding: 16 }}>正在加载…</p>}>
       {view}
     </Suspense>,
   );
