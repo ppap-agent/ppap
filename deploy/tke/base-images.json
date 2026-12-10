@@ -4,11 +4,11 @@
     "image": "icoastline.tencentcloudcr.com/ppap-feishu/current-system@sha256:52c9b95da7aba6c9d779ca176c639de13a21291b6dcbb26de211200ccf82cb64"
   },
   "deps": {
-    "inputs": "9a9dcd8537d3d863371ff6cb79426b9aea85ffaabf23838d932503b2f47c3588",
-    "image": "icoastline.tencentcloudcr.com/ppap-feishu/current-deps@sha256:f4da7452df4ce09b5512cc531950b4d50db9ec270d943635a7d28b5c0560170f"
+    "inputs": "486ba3f35f3fb6a44681480c138771a51d6033a754352cd0b0b9e703444aa5fb",
+    "image": "icoastline.tencentcloudcr.com/ppap-feishu/current-deps@sha256:b41b98920d248d33be758712f4ec9d0acf49c1f97aff9b609031e7b12c9fafe9"
   },
   "deep-base": {
-    "inputs": "4f9eb735426aae36e2da8c1406993e991b136106a99a39082dab4e22367ed76f",
-    "image": "icoastline.tencentcloudcr.com/ppap-feishu/current-deep-base@sha256:500310d42523cee2b37165357bd8814c14d0333456e109b97e4b8691a363599a"
+    "inputs": "71907d7631239fcfa55d0aaa5d5a18a8cc157f3640a71dc31c209ff3ccea2824",
+    "image": "icoastline.tencentcloudcr.com/ppap-feishu/current-deep-base@sha256:987aeed11cc3f119caea2a410cae3c6a5c56574f13c8009434fe37a49c453aed"
   }
 }
