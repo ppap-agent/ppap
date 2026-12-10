@@ -1,0 +1,39 @@
+# 飞书项目插件：怎么开发
+
+改 `apps/meego-plugin` 之前，先读本文件和[插件说明](README.md)。插件说明讲入口、身份、写回和已核实的平台规则。产品形态以 #389、#388 为准。
+
+## 先从角色要办的事出发
+
+设计任何界面或写回物之前，先写清楚供应商、SQE、空间管理员各自在这一步要办成什么，再判断最少需要看到什么、点什么。说不出为谁、解决什么的元素不做。
+
+## 界面用飞书项目自己的组件
+
+可以画界面，但组件按下面的顺序找，前一层有合适的，就不用后一层：
+
+1. **宿主组件**：比如 `window.JSSDK.toast`、`window.JSSDK.modal.confirm`。它们由飞书项目渲染在插件 iframe 之外，外观和原生一致。见 [modal](https://project.feishu.cn/b/helpcenter/1p8d7djs/jj1uma7o)。
+2. **客户端组件库 `@lark-project/ui-kit-plugin`**：飞书项目在运行时注入给插件。
+   - 分两类：基础组件（如 Popover），业务组件（如人员选择 UserSelect、工作项选择 WorkItemFinder）。
+   - 网页端从 `@lark-project/ui-kit-plugin` 引入，移动端从 `@lark-project/ui-kit-plugin/mobile` 引入。类型包装成 devDependency。
+   - 见[使用客户端组件库](https://project.feishu.cn/b/helpcenter/1p8d7djs/aa6btca8)和[客户端官方示例插件](https://project.feishu.cn/b/helpcenter/1p8d7djs/g75kawcq)。
+3. **Semi Design（`@douyinfe/semi-ui`）**：飞书项目本身就是基于 Semi 搭的。用法按官方的 [Semi 设计规范](https://project.feishu.cn/b/helpcenter/1p8d7djs/3tobqluh)，拼法照飞书项目自己的页面：
+   - 列表用 Table，键值用 Descriptions，设置用 Form；
+   - 空态用 Empty，成功反馈用轻提示；
+   - 不要用一串标题加段落把页面排成文档。
+4. **自写 CSS 只管布局**：颜色、字号、间距用 Semi 变量（`--semi-color-*` 等），跟随宿主的主题和深浅色。
+
+能用飞书项目的字段、视图、待办、评论、流转条件表达的东西，不在插件里另画一份。
+
+## 查平台能力
+
+- 用 `lpm ai docs --site-domain https://project.feishu.cn "<问题>" --format json` 查，用法见插件说明「平台规则与查证方法」。结果缓存在 `.lpm-cache/mcp/`。
+- 检索片段可能被截断，比如脚本模式支持哪些客户端接口。遇到截断，打开返回的链接读全文，不凭片段推断。
+
+## 验收
+
+- **类型检查**：在本目录运行 `npx --yes -p typescript@5.6.3 tsc -p tsconfig.json --noEmit`。
+- **测试**：宿主界面测试在 `tests/host_ui.py`，前端单测是 `tests/*.test.mjs`。只跑受影响的。
+- **实际看效果**：在演示空间的真实飞书项目里看，网页宽度 1440 和 900 都要看。
+  - 演示空间：「PPAP 插件开发测试」`/ppap-plugin-dev`，「显然恒动-Megoo项目」`/evermoion`。
+  - 手机端要用真机看。
+  - 不动联电的空间和它的配置。
+- **发布**：只改插件时，本地类型检查通过就可以发布，但发布前要负责人说「确认发布」。流程见插件说明「构建与发布」。

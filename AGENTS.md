@@ -19,6 +19,7 @@ PPAP 审核供应商的质量文件，给出可核验的结论和可执行的整
 | 实现或复核 checker | [检查程序规范](packages/audit/README.md)；需要对照取证和独立参考时用 [PPAP 优化技能](.agents/skills/audit-checker-optimization/SKILL.md) |
 | 深度执行或独立审核评测 | 深度运行看 [Deep 部署](deploy/deep/README.md)；独立 Pure Audit 看 [auditor](packages/auditor/README.md)，不接入生产 |
 | API、租户与对象授权、MCP、飞书签字或交付 | [API 合同](apps/api/README.md)，授权见其[授权与签字](apps/api/README.md#授权与签字)；开发 coding agent 默认不加载产品 MCP |
+| 飞书项目插件的界面、点位或发布 | [插件开发说明](apps/meego-plugin/AGENTS.md)，机制见[插件说明](apps/meego-plugin/README.md) |
 | Web、视觉、接口生成 | [Web 开发说明](apps/web/README.md)；按项目 `product-design-loop` 技能用真实构建产物验收 |
 | 测试、配置、部署或迁移 | [测试入口](tests/README.md)、[本地环境](deploy/isolated-dev/README.md)、[发布 SOP](deploy/tke/README.md#发布-sop)、[数据库迁移](migrations/README.md) |
 
