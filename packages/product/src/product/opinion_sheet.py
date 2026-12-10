@@ -433,7 +433,7 @@ def _supplier_rows(round: _Round, items: list[_Item]) -> list[tuple[str, list[di
 def _supplier_line(number: int, row: dict) -> str:
     text = (f"{inert(row['location'])}：" if row["location"] else "") + f"{inert(row['problem'])} → {inert(row['fix'])}"
     text += f"（{inert(row['basis'])}）" if row["basis"] else ""
-    return f"{number}. {text}" + ("〔上一轮已提出〕" if row["change"] == "unchanged" else "")
+    return f"{number}）{text}" + ("〔上一轮已提出〕" if row["change"] == "unchanged" else "")
 
 
 def _check_line(row: dict) -> str:
@@ -448,16 +448,17 @@ def _title(number: int, fixes: int, files: int) -> str:
 
 
 def _render(title: str, groups: list[tuple[str, list[dict]]], checks: list[dict], unlisted: int, unlisted_checks: int) -> str:
-    """Feishu Project rich text: each group's items an ordered list starting at its first number, numbered across groups."""
+    """Feishu Project rich text, numbered across groups. The numbers are plain text, one paragraph per item: Feishu
+    Project restarts every Markdown ordered list at 1 whatever its start, so 「4）」 is the only way to keep 4."""
     lines = [f"**{title}**"]
     number = 0
     for label, rows in groups:
         if not rows:
             continue
         lines += ["", f"**{inert(label)}**", ""]
-        for row in rows:
+        for index, row in enumerate(rows):
             number += 1
-            lines.append(_supplier_line(number, row))
+            lines += ([""] if index else []) + [_supplier_line(number, row)]
     if unlisted:
         lines += ["", f"另有 {unlisted} 处未列出，改好其余各处后重新提交预审可看到。"]
     if checks or unlisted_checks:
@@ -480,7 +481,7 @@ def _fit(title: str, groups: list[tuple[str, list[dict]]], checks: list[dict], l
             excess -= len(_check_line(checks.pop())) + 1
             unlisted_checks += 1
         elif longest:
-            excess -= len(_supplier_line(0, longest.pop())) + 1
+            excess -= len(_supplier_line(0, longest.pop())) + 2
             unlisted += 1
         else:
             break

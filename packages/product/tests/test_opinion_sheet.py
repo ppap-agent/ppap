@@ -97,8 +97,8 @@ def test_ng_without_actions_keeps_the_checkers_words_and_ng_with_actions_uses_th
     assert sheet.summary == "PPAP 第 1 轮意见 · 需修改 2 处（1 个文件）"
     assert sheet.markdown == (
         "**PPAP 第 1 轮意见 · 需修改 2 处（1 个文件）**\n\n**控制计划.xlsx**\n\n"
-        "1. 工作表「CP」D5：检验频次写成每天，条款要求每班 → 按依据条款修改后重新提交。（《控制计划》第 2 条）\n"
-        "2. 工作表「CP」C12：缺少件号 → 在所示原件位置写明件号。（《控制计划》第 1 条）\n"
+        "1）工作表「CP」D5：检验频次写成每天，条款要求每班 → 按依据条款修改后重新提交。（《控制计划》第 2 条）\n\n"
+        "2）工作表「CP」C12：缺少件号 → 在所示原件位置写明件号。（《控制计划》第 1 条）\n"
     )
 
 
@@ -123,7 +123,7 @@ def test_one_missing_document_across_files_is_one_item_under_the_missing_documen
     assert supply["fix"].startswith("补交零件号 L120-01 的《潜在过程失效模式及后果分析》。")
     assert supply["basis"] == "《控制计划》第 1 条；《过程流程图》第 1 条"
     # Numbering runs on across groups; each group's list starts at its own number.
-    assert "**过程流程图.pdf**\n\n2. 第 2 页：缺少件号" in sheet.markdown and "**缺少的文件**\n\n3. 缺少零件号 L120-01" in sheet.markdown
+    assert "**过程流程图.pdf**\n\n2）第 2 页：缺少件号" in sheet.markdown and "**缺少的文件**\n\n3）缺少零件号 L120-01" in sheet.markdown
     assert sheet.counts["files"] == 2 and sheet.summary == "PPAP 第 1 轮意见 · 需修改 3 处（2 个文件）" and sheet.conclusion == "NG"
 
 
@@ -141,7 +141,7 @@ def test_a_required_type_nobody_submitted_is_listed_under_the_missing_documents_
     (missing,) = sheet.supplier
     assert (missing["group"], missing["location"], missing["problem"], missing["fix"], missing["basis"]) == ("缺少的文件", "", "潜在过程失效模式及后果分析", "补交《潜在过程失效模式及后果分析》。", "")
     # Only files handed in count as files to fix; no file list is repeated in the opinion.
-    assert sheet.markdown == "**PPAP 第 1 轮意见 · 需修改 1 处**\n\n**缺少的文件**\n\n1. 潜在过程失效模式及后果分析 → 补交《潜在过程失效模式及后果分析》。\n"
+    assert sheet.markdown == "**PPAP 第 1 轮意见 · 需修改 1 处**\n\n**缺少的文件**\n\n1）潜在过程失效模式及后果分析 → 补交《潜在过程失效模式及后果分析》。\n"
 
 
 def test_what_the_audit_cannot_decide_is_for_the_sqe_with_what_to_check_and_no_reasons_from_the_checker():
@@ -234,7 +234,7 @@ def test_an_item_the_previous_round_raised_already_says_so_by_type_and_clause_wh
     # CP:1 is still NG; CP:3 is new; one FMEA now against two before cannot be paired; 过程特殊特性清单 is still missing.
     assert [(row["group"], row["change"]) for row in sheet.supplier] == [("控制计划.xlsx", "unchanged"), ("控制计划.xlsx", "new"), ("PFMEA.xlsx", "uncomparable"), ("缺少的文件", "unchanged")]
     assert sheet.summary == "PPAP 第 2 轮意见 · 需修改 4 处（2 个文件）"
-    assert "1. 件号为空 → 按依据条款修改后重新提交。（《控制计划》第 1 条）〔上一轮已提出〕" in sheet.markdown
+    assert "1）件号为空 → 按依据条款修改后重新提交。（《控制计划》第 1 条）〔上一轮已提出〕" in sheet.markdown
     assert sheet.markdown.count("〔上一轮已提出〕") == 2
 
     # A clause whose wording changed is no longer the same requirement.
@@ -259,7 +259,7 @@ def test_text_from_originals_and_checkers_cannot_become_a_link_mention_html_or_a
     title, *body = sheet.markdown.splitlines()
     assert title == "**PPAP 第 1 轮意见 · 需修改 1 处（1 个文件）**" and [line for line in body if line] == [
         "**控制计划｜v2 ＜b＞＠张三＜/b＞.xlsx**",
-        "1. 工作表「CP」C3：A｜B ｀code｀ ＜img src=x onerror=alert(1)＞ ＠所有人 ［点我］(https：//evil.example/x) www．evil.example 1. 新行 ＜!-- mention:{} --＞"
+        "1）工作表「CP」C3：A｜B ｀code｀ ＜img src=x onerror=alert(1)＞ ＠所有人 ［点我］(https：//evil.example/x) www．evil.example 1. 新行 ＜!-- mention:{} --＞"
         " → 按依据条款修改后重新提交。（《控制计划》第 1 条）",
     ]
     # The rows keep the text as written, on one line.
@@ -283,7 +283,7 @@ def test_the_same_input_gives_the_same_text_and_a_text_too_long_drops_the_last_i
     unlisted = int(short.markdown.split("另有 ", 1)[1].split(" 处未列出", 1)[0])
     assert len(listed) + unlisted == 61 and "改好其余各处后重新提交预审可看到。" in short.markdown
     # The longest group lost its last items; the shorter one and the SQE's item stand, numbered on.
-    assert listed[-1].startswith(f"{len(listed)}. 签字栏为空") and "- PSW.pdf：核对《零件提交保证书》第 2 条（须写明重量）" in short.markdown
+    assert listed[-1].startswith(f"{len(listed)}）签字栏为空") and "- PSW.pdf：核对《零件提交保证书》第 2 条（须写明重量）" in short.markdown
 
 
 def test_a_finding_that_only_waits_on_another_files_fix_is_named_on_that_item_not_listed_again():

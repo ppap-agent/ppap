@@ -439,7 +439,7 @@ def test_materials_that_changed_after_the_round_are_read_again_and_clear_what_sp
     assert steps.release("admin", "v2") == {"state": "written"} and host.values["f_conclusion"] is None
     assert steps.release("admin", "v2") == {"state": "unchanged"}
     # The opinion opens by saying so; all it said stays, its title too.
-    opinion = "**PPAP 第 1 轮意见 · 需修改 1 处（1 个文件）**\n\n**控制计划.xlsx**\n\n1. 件号栏为空 → 按依据条款修改后重新提交。\n"
+    opinion = "**PPAP 第 1 轮意见 · 需修改 1 处（1 个文件）**\n\n**控制计划.xlsx**\n\n1）件号栏为空 → 按依据条款修改后重新提交。\n"
     host.values["f_opinion"] = opinion
     assert steps.notice("admin", 1, "v2") == {"state": "written"}
     assert host.values["f_opinion"] == "**资料在第 1 轮之后改过，需要重新提交预审**\n\n" + opinion and materials_text(1) == "资料在第 1 轮之后改过，需要重新提交预审"
