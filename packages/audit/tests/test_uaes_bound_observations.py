@@ -211,4 +211,4 @@ def test_list_name_does_not_borrow_another_fields_value(tmp_path):
         "特殊特性清单",
     )
     item = required_fields_and_marks(path)
-    assert item.status == "NG" and "缺物料名称" in item.suggestions, item.suggestions
+    assert item.status == "NG" and "表头未见物料名称" in item.suggestions, item.suggestions

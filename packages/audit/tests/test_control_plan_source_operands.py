@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -68,6 +69,13 @@ def test_explicit_stage_without_checkbox(tmp_path):
     assert not item.diagnostic_complete  # the independent stamp was not read
 
 
+def test_undetermined_plan_type_asks_for_no_repair(tmp_path):
+    p = plan(tmp_path, ("控制计划类型", "小批量"), (OP, MEASURE), ("拉伸", "量规"))
+    item = cp.clause_3(p)
+    assert item.status == "UNABLE"
+    assert not [point for point in item.diagnostic_points if point.point_id == "production-type"]
+
+
 @pytest.mark.parametrize(("mark", "expected"), [("X", "PASS"), ("", "NG")])
 def test_special_mark_is_not_anchored_by_an_unrelated_method(tmp_path, mark, expected):
     p = plan(tmp_path, (OP, MEASURE, "特殊特性", "产品特性"), ("整形", "量规", "", "孔厚"), ("车削", "", mark, "厚度"))
@@ -79,6 +87,16 @@ def test_capability_requires_asserted_not_merely_mentioned(tmp_path, control, ex
     p = plan(tmp_path, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性", "控制方法"), ("车削", "量规", "外径", "20±0.2", "CC", control))
     item = cp.clause_5(p)
     assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(("mark", "complete"), [("SC", True), ("", False)])
+def test_capability_diagnosis_is_incomplete_when_a_mark_cell_has_no_text(tmp_path, mark, complete):
+    # A workbook's drawn symbol is not read: a dimension row without a written mark was not checked.
+    head = (OP, MEASURE, "产品特性", "规格/描述", "特殊特性", "控制方法")
+    p = plan(tmp_path, head, ("机加工", "量规", "外径", "Φ10±0.1", "SC", "首件"), ("机加工", "量规", "长度", "20±0.2", mark, "首件"))
+    item = cp.clause_5(p)
+    assert item.status == "NG", item.suggestions
+    assert item.diagnostic_complete is complete
 
 
 @pytest.mark.parametrize(("collide", "expected"), [(False, "PASS"), (True, "UNABLE")])
@@ -101,6 +119,31 @@ def test_independent_header_values_have_disjoint_original_slots(tmp_path, collid
     d = book(tmp_path / "sheet.xlsx", "图纸", [PART, ("项目", "TH"), ("零件名称", "弹簧"), ("审核日期", "2025-05-18")])
     item = cp.clause_6(p, batch(图纸=d))
     assert item.status == expected, item.suggestions
+
+
+def test_unrecognised_history_records_are_not_reported_as_complete(tmp_path):
+    # A titled revision log whose columns the reader does not recognise proves no record is missing.
+    p = plan(
+        tmp_path,
+        ("控制计划编号", "CP-027"),
+        ("供应商名称", "乙方"),
+        ("供应商代码", "V100"),
+        ("编制人", "李"),
+        ("版本号", "A"),
+        ("创建日期", "2025-05-26"),
+        ("零件名称", "弹簧"),
+        PART,
+        ("项目", "TH"),
+        (OP, MEASURE),
+        ("车削", "量规"),
+        extra=("变更履历", [("Rev.", "Description", "Date"), ("A", "首次发行", "2025-05-20")]),
+    )
+    d = book(tmp_path / "sheet.xlsx", "图纸", [PART, ("项目", "TH"), ("零件名称", "弹簧"), ("审核日期", "2025-05-18")])
+    item = cp.clause_6(p, batch(图纸=d))
+    assert item.status == "NG", item.suggestions
+    (point,) = [p for p in item.diagnostic_points if p.point_id == "change-history"]
+    assert point.observation == "未读出带日期的变更履历记录"
+    assert not item.diagnostic_complete
 
 
 def related(tmp, operation, items):
@@ -311,6 +354,49 @@ def test_qualitative_acceptance_is_not_just_a_name_op_or_class(tmp_path, grade, 
     assert verdict.status == expected, verdict.suggestions
 
 
+def test_an_unpaired_qualitative_row_names_only_what_its_sources_show(tmp_path):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("去毛刺工序", "目视", "外观", "无毛刺", "B"))
+    group = related(tmp_path, "去毛刺工序", [])
+    purchase(tmp_path, PART, (*PG_HEADER, "规格/公差", "对应工序"), ("外观", "B", "目视", "", "无毛刺", "去毛刺"))
+    verdict = cp.clause_8(p, group)
+    assert verdict.status == "NG", verdict.suggestions
+    # Only rows under the same operation name were compared; PGQP1's 对应工序 cell is no source of a point, so none is given.
+    assert not [point for point in verdict.diagnostic_points if point.point_id.startswith("pair:")]
+    assert "外观 无毛刺" in verdict.suggestions and not verdict.diagnostic_complete
+
+
+def test_a_pgqp1_characteristic_absent_by_name_asks_only_for_what_its_cells_show(tmp_path):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("去毛刺工序", "目视", "尺寸", "10±0.1", "B"))
+    group = related(tmp_path, "去毛刺工序", [])
+    purchase(tmp_path, PART, (*PG_HEADER, "规格/公差", "对应工序"), ("外观", "B", "目视", "", "无毛刺", "去毛刺"))
+    verdict = cp.clause_8(p, group)
+    assert verdict.status == "NG", verdict.suggestions
+    (point,) = [point for point in verdict.diagnostic_points if point.point_id.startswith("pair:外观")]
+    # The point cites no operation cell of PGQP1, so its requirement states no partial pairing basis.
+    assert "工序" not in point.requirement and "都相同" not in point.requirement and "外观 无毛刺" in point.requirement
+
+
+@pytest.mark.parametrize(("blank_marked_row", "complete"), [(False, True), (True, False)])
+def test_a_marked_flow_row_without_a_characteristic_leaves_the_diagnosis_incomplete(tmp_path, blank_marked_row, complete):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "孔径", "10±0.2", ""))
+    rows = [PART, ("过程描述", "产品特性", "特殊特性"), ("粗磨", "孔径", "")] + ([("粗磨", None, "SC")] if blank_marked_row else [])
+    flow = book(tmp_path / "flow.xlsx", "流程图", rows)
+    fmea = book(tmp_path / "risk.xlsx", "PFMEA", [PART, ("工序/功能/要求", "级别"), ("粗磨", None)])
+    pg = purchase(tmp_path, PART, ("Process/工艺", "Description/描述"), ("粗磨", "记录"), ("3.Special requirements",), PG_HEADER, ("外径", "Φ10±0.1", "量规"))
+    item = cp.clause_8(p, batch(**{"过程流程图": flow, "潜在过程失效模式及后果分析": fmea, "E12": pg}))
+    # The verdict stands either way; a marked row whose characteristic cells are empty was never compared.
+    assert item.status == "NG" and item.diagnostic_complete is complete, item.suggestions
+
+
+def test_an_unpaired_sampling_point_cites_the_requirement_it_quotes(tmp_path):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "样本容量", "频率"), ("成形", "量规", "壁厚", "12±0.2", "5件", "每2小时"))
+    pg = purchase(tmp_path, PART, PG_HEADER, ("外径", "Φ10±0.1", "量规", "5件/2h"))
+    verdict = cp.clause_13(p, batch(E12=pg))
+    assert verdict.status == "NG", verdict.suggestions
+    (point,) = [point for point in verdict.diagnostic_points if point.point_id.startswith("sample-pair")]
+    assert "5件/2h" in point.requirement and any(source.excerpt == "5件/2h" for source in point.sources)
+
+
 @pytest.mark.parametrize(("spec", "expected"), [("0.012±0.0002 m", "PASS"), ("0.12±0.0002 m", "NG"), ("12±0.2", "UNABLE")])
 def test_physical_equivalence_does_not_guess_a_missing_unit(tmp_path, spec, expected):
     p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述"), ("出货检验", "量规", "孔径", spec))
@@ -380,3 +466,118 @@ def test_same_row_competing_specifications_are_not_an_existence_search(tmp_path,
     for entry in (cp.clause_9, cp.clause_13):
         result = entry(p, batch(E12=pg))
         assert result.status == expected, result.suggestions
+
+
+def test_observations_name_only_the_words_looked_for(tmp_path):
+    rows = ((OP, MEASURE, "规格/描述", "控制方法"), ("来料检验", "", "批次号", "先进先出"), ("入库", "", "批次号", "先进先出"))
+    # “交货” is not a registered shipping word: the observation names the words searched, not a missing stage.
+    item = cp.clause_2(plan(tmp_path, *rows, ("成品交货", "", "批次号", "先进先出")))
+    assert item.status == "NG"
+    (point,) = [p for p in item.diagnostic_points if p.point_id == "stage:出货"]
+    assert point.observation.startswith(cp.PLAN_ROWS_READ + "中，工序名称未见含“出货”")
+    assert not item.diagnostic_complete
+    # A row with only the operation's name is not among the rows read: it is not called absent, the diagnosis stays open.
+    item = cp.clause_2(plan(tmp_path, *rows, ("车削", "量规", "", ""), ("发运",)))
+    assert item.status == "NG" and not item.diagnostic_complete
+    # “发运” is written but the row went to 出入库 by “仓”: nothing is said of the rows.
+    item = cp.clause_2(plan(tmp_path, *rows, ("成品仓储及发运", "", "批次号", "先进先出")))
+    assert item.status == "NG" and not item.diagnostic_complete
+    assert not [p for p in item.diagnostic_points if p.point_id == "stage:出货"]
+
+
+def test_header_and_history_observations_name_the_labels_searched(tmp_path):
+    p = plan(
+        tmp_path,
+        ("控制计划编号", "CP-1"),
+        ("供方名称", "甲公司"),
+        ("供应商代码", "A1"),
+        ("编制人", "张"),
+        ("版本号", "A"),
+        ("受控日期", "2026-01-01"),
+        ("零件名称", "壳"),
+        PART,
+        ("项目", "TH"),
+        (OP, MEASURE),
+        ("车削", "量规"),
+        extra=("修订历史", [("版本", "日期", "修订内容", "修订人"), ("A", "2026-01-01", "首版", "张")]),
+    )
+    d = book(tmp_path / "sheet.xlsx", "图纸", [PART, ("项目", "TH"), ("零件名称", "壳"), ("审核日期", "2025-05-18")])
+    item = cp.clause_6(p, batch(图纸=d))
+    assert item.status == "NG"
+    seen = {p.point_id: p.observation for p in item.diagnostic_points}
+    assert seen["header:供应商名称"].startswith("表头未见以“供应商/工厂”") and "没有" not in seen["header:供应商名称"]
+    assert "未读到变更履历" in seen["change-history"] and "没有变更履历" not in seen["change-history"]
+
+
+def test_operation_list_name_is_not_called_unseen(tmp_path):
+    # The same list name on both sides is never equal to one split item: the gap stands, nothing is said of the plan.
+    item = cp.clause_7(plan(tmp_path, PART, (OP, MEASURE), ("去毛刺、清洗", "量规")), related(tmp_path, "去毛刺、清洗", []))
+    assert item.status == "NG" and not item.diagnostic_complete
+    assert not any("去毛刺、清洗" in p.observation for p in item.diagnostic_points if p.kind == "condition_failed")
+
+
+def test_name_and_tolerance_in_one_characteristic_cell_states_no_repair(tmp_path):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "孔径 10±0.2", "", "SC"))
+    item = cp.clause_8(p, related(tmp_path, "粗磨", [("孔径", "10±0.2", "量规")]))
+    assert item.status == "NG" and not item.diagnostic_complete
+    assert not [p for p in item.diagnostic_points if p.point_id.startswith("pair:孔径")]
+
+
+def test_a_proved_header_failure_opens_no_drawing(tmp_path, monkeypatch):
+    def opened(*args):
+        raise AssertionError("drawing read after a proved failure")
+
+    monkeypatch.setattr(cp.PlanFacts, "drawing_identity", opened)
+    p = plan(tmp_path, ("控制计划编号", "CP-1"), ("供方名称", "甲公司"), ("零件名称", "壳"), PART, (OP, MEASURE), ("车削", "量规"))
+    d = book(tmp_path / "sheet.xlsx", "图纸", [PART, ("零件名称", "壳"), ("审核日期", "2025-05-18")])
+    item = cp.clause_6(p, batch(图纸=d))
+    assert item.status == "NG" and not item.diagnostic_complete, item.suggestions
+
+
+def _opened_after_selection(monkeypatch):
+    """Counterparts the clause opens once the same-part files are selected (selection reads each file's identity)."""
+    seen: list[str] = []
+    reading, important, select = cp.PlanFacts.reading, cp.PlanFacts.important, cp.PlanFacts.sources_by_identity
+
+    def selected(self, *args, **kwargs):
+        found = select(self, *args, **kwargs)
+        seen.clear()
+        return found
+
+    monkeypatch.setattr(cp.PlanFacts, "sources_by_identity", selected)
+    monkeypatch.setattr(cp.PlanFacts, "reading", lambda self, item, *a, **k: seen.append(Path(str(item.file_url)).stem) or reading(self, item, *a, **k))
+    monkeypatch.setattr(cp.PlanFacts, "important", lambda self, ctx, item: seen.append(Path(str(item.file_url)).stem) or important(self, ctx, item))
+    return seen
+
+
+def test_an_operation_proved_missing_opens_no_later_counterpart(tmp_path, monkeypatch):
+    seen = _opened_after_selection(monkeypatch)
+    item = cp.clause_7(plan(tmp_path, PART, (OP, MEASURE), ("车削", "量规"), ("粗磨",)), related(tmp_path, "粗磨", []))
+    assert item.status == "NG" and not item.diagnostic_complete, item.suggestions
+    assert seen == ["flow"]
+    (point,) = [p for p in item.diagnostic_points if p.point_id.startswith("operation:")]
+    assert point.observation.startswith("控制计划" + cp.PLAN_ROWS_READ + "中")
+
+
+def test_a_characteristic_proved_unpaired_opens_no_later_counterpart(tmp_path, monkeypatch):
+    seen = _opened_after_selection(monkeypatch)
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "外径", "5±0.1", "SC"))
+    group = related(tmp_path, "粗磨", [("孔径", "10±0.2", "量规")])
+    book(tmp_path / "flow.xlsx", "流程图", [PART, ("过程描述", "产品特性", "特殊特性"), ("粗磨", "孔径 10±0.2", "SC")])
+    item = cp.clause_8(p, group)
+    assert item.status == "NG" and not item.diagnostic_complete, item.suggestions
+    assert seen == ["flow"]
+
+
+def test_a_test_item_proved_absent_sends_no_frequency_to_the_reader(tmp_path, monkeypatch):
+    def reader(task, rows, instruction, schema):
+        assert task != "cp_test_application" or not rows, rows
+        assert not rows, (task, rows)
+        return []
+
+    monkeypatch.setattr(cp, "_read_rows", reader)
+    pg = purchase(tmp_path, *PG_AUDIT, ("盐雾", "型式试验 96h"), ("材料", "材料三方检验/年"))
+    p = plan(tmp_path, PART, PLAN_TEST, ("年度试验", "第三方实验室", "材料", "材料三方检验", "每季度", "试验报告"))
+    item = cp.clause_10(p, batch(E12=pg))
+    assert item.status == "NG" and not item.diagnostic_complete, item.suggestions
+    assert [point.point_id for point in item.diagnostic_points] == ["product-test:0"]

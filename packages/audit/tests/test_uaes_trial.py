@@ -61,17 +61,25 @@ def test_all_six_requirements_have_original_witnesses(form, monkeypatch):
     assert any(version != "psw-version" and "AB-1" in excerpt for version, excerpt in sources)
 
 
-def test_independent_shortcomings_and_unknowns_are_reported(form, monkeypatch):
-    signs(monkeypatch, {"工艺": False, "项目": None})
+def test_a_proved_selection_failure_stops_further_reads(form, monkeypatch):
+    read: list[str] = []
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", lambda item, fields, witness, **kwargs: read.append(item.file_url) or {})
     result = check(form, rows("□通过 ☑未通过", roles=("工艺", "质量", "项目")), reference="ab1")
-    assert result.status == "NG"
-    assert all(term in result.suggestions for term in ("勾选的是“未通过”", "工艺栏未签", "尚未核实项目栏", "比对源错配"))
+    assert result.status == "NG" and "勾选的是“未通过”" in result.suggestions
     points = {point.point_id: point for point in result.diagnostic_points}
     assert points["selection:试装结论"].kind == "condition_failed"
-    assert (points["part-number"].expected, points["part-number"].actual) == ("ab1", "AB-1")
-    assert json.loads(points["part-number"].sources[0].locator)["file_version_id"] == "psw-version"
+    # Neither the UAES signatures nor the PSW part number are read after the proved failure.
+    assert not read and "part-number" not in points and "比对源错配" not in result.suggestions and not result.diagnostic_complete
+    assert all(json.loads(s.locator).get("file_version_id") != "psw-version" for s in result.evidence.sources)
+
+
+def test_unsigned_and_unknown_signatures_are_reported_without_the_part_number(form, monkeypatch):
+    signs(monkeypatch, {"工艺": False, "项目": None})
+    result = check(form, rows(roles=("工艺", "质量", "项目")), reference="ab1")
+    assert result.status == "NG"
+    assert "工艺栏未签" in result.suggestions and "尚未核实项目栏" in result.suggestions and "比对源错配" not in result.suggestions
     # A generic visual stub is not a source for the missing signature of some specific role.
-    assert "signature:工艺" not in points and not result.diagnostic_complete
+    assert "signature:工艺" not in {point.point_id for point in result.diagnostic_points} and not result.diagnostic_complete
 
 
 def test_both_boxes_and_missing_mark_have_distinct_outcomes(form, monkeypatch):
@@ -83,7 +91,12 @@ def test_both_boxes_and_missing_mark_have_distinct_outcomes(form, monkeypatch):
 def test_missing_sections_on_fully_readable_blank_form(form):
     result = clause_1(form("空表", [["试装单"]]))
     assert result.status == "NG"
-    assert all(term in result.suggestions for term in ("流转记录", "流程结束", "签字栏", "基准"))
+    assert all(term in result.suggestions for term in ("流转记录", "签字栏")) and "基准" not in result.suggestions
+    # The routing area was not identified, so its flow states were never read and are not claimed absent.
+    assert "流程结束" not in result.suggestions and "section:流转记录" not in {point.point_id for point in result.diagnostic_points}
+    # The conclusion areas were not identified either, so their choice marks were never read.
+    assert not {"selection:试装结论", "selection:检验结论"} & {point.point_id for point in result.diagnostic_points}
+    assert "的勾选" not in result.suggestions
     assert result.evidence.sources
 
 

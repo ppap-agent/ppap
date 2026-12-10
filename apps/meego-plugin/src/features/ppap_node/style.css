@@ -1,9 +1,30 @@
-/* Layout only: one line in the node form, as tall as a field value; the same in the mobile control. */
-.ppap-submit { box-sizing: border-box; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 32px; padding: 4px 0; min-width: 0; overflow-wrap: anywhere; font-size: 14px; line-height: 22px; }
+/* Layout only. The first line is as tall as a field value. Baselines line up: a
+   sentence that wraps keeps its tag and its button on its first line. A line without a button sits in the middle of
+   the same height, so the words do not move when a state brings or takes the button. */
+.ppap-submit { box-sizing: border-box; display: flex; flex-wrap: wrap; align-items: baseline; align-content: center; gap: 4px 8px; min-height: 32px; padding: 4px 0; min-width: 0; overflow-wrap: anywhere; font-size: 14px; line-height: 22px; }
 .ppap-submit-text { flex: 1 1 220px; min-width: 0; }
 /* The action stays at the end of the line, also when it wraps below the sentence. */
 .ppap-submit > .semi-button { margin-left: auto; }
-/* A narrow control (phones): the action goes below the sentence and takes the whole width. */
-@media (max-width: 360px) {
-  .ppap-submit > .semi-button { flex: 1 1 100%; }
-}
+
+/* The node form: the line, the required documents, then the round's items. Never a scroll box of its own. */
+.ppap-node { box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 4px 0; min-width: 0; overflow-wrap: anywhere; }
+.ppap-node > .ppap-submit { padding: 0; }
+.ppap-items { border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); overflow: hidden; margin-top: 6px; }
+/* The three long columns share what the fixed ones leave, evenly; the table fills the box and scrolls below its width. */
+.ppap-items table { table-layout: fixed; min-width: 100%; }
+.ppap-items-area { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+/* A row reads from its top: number, place and basis stay on the first line of a long text. */
+.ppap-items .semi-table-tbody .semi-table-row-cell { vertical-align: top; }
+.ppap-nowrap { white-space: nowrap; }
+.ppap-items-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+
+/* The phone's page (the host's 「查看详情」 opens it), in every state: the line, the required documents, the items by file,
+   the action in a bar kept at the bottom of the screen. Tag, group titles, items and the action share one left edge. */
+.ppap-full { padding: 12px 16px 16px; gap: 12px; }
+.ppap-item-list { display: flex; flex-direction: column; gap: 12px; }
+.ppap-item-list .semi-list-header, .ppap-item-list .semi-list-item { padding-left: 0; padding-right: 0; }
+/* Groups shown closed open from their titles, on the same left edge. */
+.ppap-item-list .semi-collapse-header { margin: 0; padding-left: 0; padding-right: 0; }
+.ppap-item-list .semi-collapse-content { padding: 0; }
+.ppap-full-action { position: sticky; bottom: 0; margin-top: auto; padding: 8px 0; background: var(--semi-color-bg-0); border-top: 1px solid var(--semi-color-border); }
+.ppap-item { display: flex; flex-direction: column; gap: 2px; }

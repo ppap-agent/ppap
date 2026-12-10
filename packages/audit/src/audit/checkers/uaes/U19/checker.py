@@ -41,7 +41,8 @@ def clause_1(report: ApprovalReport) -> Verdict:
                 )
                 for name in marked
             ),
-            complete=True,
+            # The veto stops before the route and its branch requirements are read, so the vetoes are not the whole defect.
+            complete=False,
         )
     if "unreadable" in marks.values():
         return diagnosed(
@@ -56,7 +57,7 @@ def clause_1(report: ApprovalReport) -> Verdict:
                 for name, mark in marks.items()
                 if mark == "unreadable"
             ),
-            complete=True,
+            complete=False,
         )
     if any_of(is_present(mark, unreadable=None) for mark in marks.values()) is None:
         return unable("未能从原件核实四项否决栏，需人工复核。", None)
@@ -67,15 +68,15 @@ def clause_1(report: ApprovalReport) -> Verdict:
     approvals = stated & {"full_approval", "conditional_approval"}
     if approvals & denied or approvals and stated & {"refusal", "no_decision"}:
         result = ng(f"{basis}本次认可表述相互冲突，认可结论无法辨识，判不通过，请人工复核。", None)
-        return diagnosed(result, condition_failure(point_id="approval-route", requirement=_ROUTE, observation="备注中本次认可的表述相互冲突", sources=(remark_source,)), complete=True)
+        return diagnosed(result, condition_failure(point_id="approval-route", requirement=_ROUTE, observation="备注中本次认可的表述相互冲突", sources=(remark_source,)), complete=False)
     if not approvals:
         result = ng(f"{basis}不能归入完全认可或偏差／条件认可，认可结论无法辨识，判不通过，请人工复核。", None)
-        return diagnosed(result, condition_failure(point_id="approval-route", requirement=_ROUTE, observation="备注没有写明完全认可或偏差／条件认可", sources=(remark_source,)), complete=True)
+        return diagnosed(result, condition_failure(point_id="approval-route", requirement=_ROUTE, observation="备注没有写明本次为完全认可或偏差／条件认可", sources=(remark_source,)), complete=False)
     deviating = {"deviation", "out_of_tolerance", "rectification_commitment"}
     if approvals == {"full_approval"} and not stated & deviating:
         if unclear & deviating:
             result = unable(f"{basis}写有完全认可，但其中偏差、超差或整改承诺的表述肯否未能读清，不能确定认可路径，需人工复核。", None)
-            return diagnosed(result, UnreadPoint(point_id="approval-route", scope="本次完全认可是否附带偏差或承诺", reason=result.reason, sources=(remark_source,)), complete=True)
+            return diagnosed(result, UnreadPoint(point_id="approval-route", scope="本次完全认可是否附带偏差或承诺", reason=result.reason, sources=(remark_source,)), complete=False)
         route = basis + "按完全认可路径判定；"
         na = "偏差认可汇总清单、整改期限、临时偏差有效期、两处期限一致性四项在完全认可路径下无判定对象，记不适用（仅作提醒）。"
         signed = report.signed_dates(sheet)
@@ -84,20 +85,22 @@ def clause_1(report: ApprovalReport) -> Verdict:
             return unable("封面完全认可；尚未核实组长、审核、批准的签名与日期，需人工复核。", None)
         if not complete:
             missing = [ROLE_NAMES[role] for role, (name, day) in signed.items() if not name or day is None]
-            result = ng(route + "封面完全认可，但" + "、".join(missing) + "缺少签名或日期。" + na, None)
+            days = [day for role in ROLES if role in signed and (day := signed[role][1]) is not None]
+            result = ng(route + "封面完全认可，但" + "、".join(missing) + "未见签名或没有读出可识别的日期。" + na, None)
             return diagnosed(
                 result,
                 *(
                     condition_failure(
                         point_id=f"sign-off:{role}",
                         requirement=f"{role}栏有签名和日期（手写签名、签章或电子审批系统生成的姓名都算签名）",
-                        observation=f"{role}栏" + ("没有签名和日期" if not name and day is None else "没有签名" if not name else "没有日期"),
+                        observation=f"{role}栏" + ("未见签名，也没有读出日期" if not name and day is None else "未见签名" if not name else "没有读出可识别的日期"),
                         sources=report.signature_sources.get(role, ()),
                     )
                     for role, (name, day) in signed.items()
                     if not name or day is None
                 ),
-                complete=True,
+                # A missing date leaves the 组长≤审核≤批准 order unchecked; a read order violation is not listed here.
+                complete=len(days) == len(signed) and days == sorted(days),
             )
         # The order is the roles' order, 组长 → 审核 → 批准, not where the reader met them on the cover.
         ordered = [(role, *signed[role]) for role in ROLES if role in signed]
@@ -166,7 +169,7 @@ def clause_1(report: ApprovalReport) -> Verdict:
             point_id="deadline",
             checked_at=remark_source,
             passed="封面写明了整改承诺期限",
-            failed=f"{stated_route}封面没有任何整改承诺期限，缺期限即不满足此项，请在封面写明整改承诺的完成期限",
+            failed=f"{stated_route}封面备注中未见整改承诺期限，缺期限即不满足此项，请在封面写明整改承诺的完成期限",
             unknown="尚未核实封面的整改承诺期限",
         )
         failures.append(deadline_requirement.reason)
@@ -176,15 +179,20 @@ def clause_1(report: ApprovalReport) -> Verdict:
         gaps.append(UnreadPoint(point_id="cover-deadline-reading", scope="封面本次整改承诺期限", reason="；".join(open_points), sources=(remark_source,)))
     covered_open = len(open_points)
 
-    def conclude() -> Verdict:
+    def conclude(complete: bool = True) -> Verdict:
+        complete = complete and covered_open == len(open_points)
         if failures:
             unresolved = "另：" + "；".join(open_points) + "。" if open_points else ""
             result = ng(
                 route + "；".join(failures) + "。" + unresolved,
                 None,
             )
-            return diagnosed(result, *violations, *gaps, complete=covered_open == len(open_points))
-        return diagnosed(unable(route + "；".join(open_points) + "。", None), *gaps, complete=covered_open == len(open_points))
+            return diagnosed(result, *violations, *gaps, complete=complete)
+        return diagnosed(unable(route + "；".join(open_points) + "。", None), *gaps, complete=complete)
+
+    if failures:
+        # A proved cover-deadline failure ends the clause; the part identity and the list are not read.
+        return conclude(complete=False)
 
     try:
         part, name = report.identity(ctx, sheet)
@@ -194,7 +202,7 @@ def clause_1(report: ApprovalReport) -> Verdict:
         open_points.append(stop.message.rstrip("。"))
         return conclude()
     if not part or not name:
-        reason = "封面零件号或零件名称未填，不能确定比对件"
+        reason = "封面零件号或零件名称旁未读到取值，不能确定比对件"
         if not failures and not open_points:
             return unable(reason + "。", None)
         open_points.append(reason)
@@ -203,8 +211,9 @@ def clause_1(report: ApprovalReport) -> Verdict:
     lists, list_issues = report.deviation_lists(ctx, part, name)
     if not lists and not list_issues:
         violations.append(missing_document("偏差认可汇总清单", part_number=part or None))
-        failures.append(f"文件内及同批次没有零件号“{part}”、零件名称“{name}”的偏差认可汇总清单")
-        return conclude()
+        failures.append(f"文件内及同批次未见可识别的零件号“{part}”、零件名称“{name}”的偏差认可汇总清单")
+        # The list's fields, its temporary-deviation date and the deadline agreement stay unchecked.
+        return conclude(complete=False)
     if len(lists) > 1:
         list_issues.append(f"文件内及同批次有{len(lists)}份同零件的偏差认可汇总清单，尚不能确定按哪一份核对")
     if list_issues:

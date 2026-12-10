@@ -13,7 +13,7 @@ from documents.original import Original
 
 _FORMATS = "jpg／jpeg／png／bmp／tif／tiff"
 # What the supplier submitted, in plain words, for a non-picture container.
-_KINDS = {"PDF": "PDF文档", "ZIP": "Office文档（如xlsx、docx）", "OLE": "Office文档（如xls、doc）"}
+_KINDS = {"PDF": "PDF文档", "ZIP": "ZIP压缩容器（如xlsx、docx、zip）", "OLE": "OLE复合文档容器（如xls、doc）"}
 
 
 @clause("PHOTO:1", title="生产件样品照片按文件头判定图片格式")
@@ -37,7 +37,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     if observed.format in {"PDF", "ZIP", "OLE"}:
         count = observed.embedded
         inside = f"该容器内含{count}个图像对象，" if count else "" if count == 0 else "容器内的图像对象未统计，"
-        failure = f"文件{name}为{observed.description}，载体不符：非图片容器不能代替图片文件，{inside}建议供应商改交原始图片文件（整改指向是改交载体，不是重拍照片）。"
+        failure = f"文件{name}为{_KINDS[observed.format]}，载体不符：非图片容器不能代替图片文件，{inside}建议供应商改交原始图片文件（整改指向是改交载体，不是重拍照片）。"
     else:
         failure = f"文件{name}的文件头为{observed.description}，不属条文所列图片格式（jpg／jpeg／png／bmp／tif／tiff），扩展名不作为依据。"
     decision = require(
@@ -52,7 +52,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             condition_failure(
                 point_id="image-carrier",
                 requirement=f"改交图片格式的原始照片文件，格式为{_FORMATS}之一；.pdf／.xlsx／.xls／.docx 等文档容器即使内含照片也不算",
-                observation=f"文件实际是{_KINDS.get(observed.format, observed.description)}" if observed.format else "文件不是图片格式",
+                observation=f"文件实际是{_KINDS.get(observed.format, observed.description)}" if observed.format else f"文件头不属于{_FORMATS}中的任何一种",
                 sources=(observed.source,),
             ),
             complete=True,

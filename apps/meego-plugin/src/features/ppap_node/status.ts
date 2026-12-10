@@ -1,6 +1,7 @@
 // The work item's PPAP standing as the server states it (GET …/summary?node_id=), worded as one line: the value of
-// 「PPAP 审核结论」, one sentence and at most one action. The control never decides whether a submission may be made;
-// the conclusion is only ever the field's. Kept free of runtime imports so node tests can load it.
+// 「PPAP 审核结论」, one sentence and at most one action, and whether the round's items are drawn below it. The control
+// never decides whether a submission may be made; the conclusion is only ever the field's. Kept free of runtime imports
+// so node tests can load it.
 
 export type Submission = {
   request_id: string;
@@ -18,6 +19,8 @@ export type Round = {
   /** `incomplete`: the round did not finish; the conclusion field is left empty. */
   outcome?: string | null;
   supplier_items: number | null;
+  /** What SQE checks at approval in this round; null when the round's opinion was not kept. */
+  check_items?: number | null;
   /** The round's result is kept, or its writeback to the work item is over; false while either is under way. */
   settled?: boolean;
 };
@@ -25,12 +28,8 @@ export type Round = {
 export type Summary = {
   configured: boolean;
   /** `changed`: the attachments are no longer those the latest round read. `submission_changed`: they are no longer
-   * those the submission preparing or waiting read, which will then not start. `unfixed`: what the latest round, ended
-   * 不符合, asked to change that is still as it was: attachments not replaced, documents not handed in. */
-  materials: {
-    count: number; changed?: boolean; submission_changed?: boolean;
-    unfixed?: { names: string[]; missing: number } | null;
-  } | null;
+   * those the submission preparing or waiting read, which will then not start. */
+  materials: { count: number; changed?: boolean; submission_changed?: boolean } | null;
   submission: Submission | null;
   round: Round | null;
   field_conclusion: string | null;
@@ -47,18 +46,33 @@ export type Summary = {
   writeback?: 'done' | 'pending' | 'failed' | null;
   /** One file's audit time in this enterprise (median and 90th percentile seconds), when enough were measured. */
   estimate?: { per_file_seconds: { low: number; high: number } | null } | null;
+  /** The document types the space expects for this work item type, in the customer's order. */
+  required_documents?: string[];
+  /** The round whose items PPAP kept and wrote into the work item (GET …/items has them), else null. */
+  items_round?: string | null;
 };
+
+/** One row of a file's group: an item numbered k-n, or a pointer to an item numbered in another file's group. */
+export type ItemRow =
+  | { kind: 'item'; number: string; location: string; problem: string; fix: string; basis: string }
+  | { kind: 'see_also'; number: string; target: string; target_document: string };
+export type ItemGroup = { key: string; kind: 'file' | 'missing'; document: string; file: string | null; count: number; rows: ItemRow[] };
+/** GET …/items: the round's items as written into 「PPAP 审核意见」. */
+export type RoundItems = { state: 'shown' | 'none'; round: { id: string; number: number } | null; groups: ItemGroup[] };
 
 export type Tone = 'normal' | 'muted' | 'warning' | 'danger';
 export type Action = { label: string; primary: boolean; disabled: boolean };
+/** hidden: no items, nothing said of them. record: the round's items were not kept, 「PPAP 审核意见」 has them.
+ * collapsed / expanded: GET …/items is drawn, its groups closed or open at first. */
+export type Items = 'hidden' | 'record' | 'collapsed' | 'expanded';
 export type View = {
   tag: { text: string; color: string; solid: boolean } | null;
   text: string;
   tone: Tone;
   action: Action | null;
   spinning: boolean;
+  items: Items;
 };
-
 /** Words for a reason code, preferring the sentence PPAP sent. */
 export type Reason = (code: string | null | undefined, message?: string | null) => string;
 
@@ -85,7 +99,16 @@ export function duration(estimate: Summary['estimate'], count: number): string {
   return `约 ${Math.max(1, Math.ceil(seconds / 60))} 分钟`;
 }
 
-const line = (text: string, extra: Partial<View> = {}): View => ({ tag: null, text, tone: 'normal', action: null, spinning: false, ...extra });
+const line = (text: string, extra: Partial<View> = {}): View => ({ tag: null, text, tone: 'normal', action: null, spinning: false, items: 'hidden', ...extra });
+
+/** Items of the latest round are drawn when PPAP kept them; a round written before that has them in the record only,
+ * and points there only when it has items to fix. */
+function items(summary: Summary, wanted: 'collapsed' | 'expanded'): Items {
+  if (summary.items_round) return wanted;
+  const { round, writeback } = summary;
+  const listed = (round?.supplier_items ?? 0) > 0;
+  return listed && round?.state === 'completed' && round.outcome === 'complete' && writeback === 'done' ? 'record' : 'hidden';
+}
 
 /** Where things stand, by priority: the first state that holds is the one shown. */
 function standing(summary: Summary, reason: Reason): View {
@@ -97,66 +120,54 @@ function standing(summary: Summary, reason: Reason): View {
   const upload = line('把应交文件上传到「PPAP 资料」，再提交预审。', { tone: 'muted', action: { label: '提交预审', primary: true, disabled: true } });
   const again = (primary: boolean): Action => ({ label: '重新提交预审', primary, disabled: !summary.can_submit });
 
-  if (summary.node?.state === 'done' || code === 'node_done') return line('本节点已完成。', { tag, tone: 'muted' });
-  if (summary.work_item?.ended || code === 'work_item_ended') return line('工作项已结束。', { tag, tone: 'muted' });
+  const earlier = () => items(summary, 'collapsed');
+  if (summary.node?.state === 'done' || code === 'node_done') return line('本节点已完成。', { tag, tone: 'muted', items: earlier() });
+  if (summary.work_item?.ended || code === 'work_item_ended') return line('工作项已结束。', { tag, tone: 'muted', items: earlier() });
   if (code && !WORDED_LATER.has(code)) return line(reason(code, block?.message) || '现在不能提交预审，请联系空间管理员。');
   const auditing = () => {
     const about = duration(summary.estimate, count);
     const files = count > 0 ? ` ${count} 份文件` : '';
-    return line(`正在审核${files}，${about ? about + '，' : ''}结果会写进「PPAP 审核意见」。`, { tone: 'muted', spinning: true });
+    return line(`正在审核${files}，${about ? about + '，' : ''}结果出来后列在这里。`, { tone: 'muted', spinning: true });
   };
   if (submission?.state === 'preparing' || round?.state === 'running' || round?.settled === false
     || (submission?.state === 'accepted' && !round) || (code !== null && IN_PROGRESS.has(code))) return auditing();
-  if (submission?.state === 'waiting' && !materials?.submission_changed) return line('已提交，等待空间管理员批准后开始审核。', { tone: 'muted' });
+  if (submission?.state === 'waiting' && !materials?.submission_changed) return line('已提交，等待空间管理员批准后开始审核。', { tone: 'muted', items: earlier() });
   if (submission?.state === 'blocked') {
     return line(reason(submission.reason_code, submission.reason) || '这次提交没有开始审核，请重新提交预审。', {
-      tone: 'danger', action: summary.can_submit ? again(false) : null,
+      tone: 'danger', action: summary.can_submit ? again(false) : null, items: earlier(),
     });
   }
   // The result still being written into the work item is the audit finishing, not a failure.
   if (summary.writeback === 'pending') return auditing();
   if (round?.state === 'failed' || round?.outcome === 'incomplete') {
-    return empty ? upload : line('上一轮没有审完，请重新提交预审。', { tone: 'warning', action: again(true) });
+    return empty ? upload : line(`第 ${round.number} 轮没有审完，请重新提交预审。`, { tone: 'warning', action: again(true) });
   }
   if (materials?.changed || (submission?.state === 'waiting' && materials?.submission_changed) || summary.field_stale) {
-    if (empty) return upload;
-    const left = materials?.changed ? leftover(materials.unfixed) : '';
-    return left
-      ? line(`${left}，见「PPAP 审核意见」。`, { tone: 'warning', action: again(false) })
-      : line('资料改过，重新提交预审后才能完成本节点。', { tone: 'warning', action: again(true) });
+    return empty ? upload : line('资料改过，重新提交预审后才能完成本节点。', { tone: 'warning', action: again(true), items: earlier() });
   }
   // A result that could not be written is the admin's to retry; files changed since make it moot (above).
   if (summary.writeback === 'failed') return line('结果还没写进工作项，请联系空间管理员。', { tone: 'muted' });
   if (conclusion === '不符合') {
-    const items = round?.supplier_items;
-    return line(`需修改${typeof items === 'number' && items > 0 ? ` ${items} 处` : ''}，见「PPAP 审核意见」，改好替换文件后重新提交。`, { tag, action: again(false) });
+    const n = round?.supplier_items;
+    const some = typeof n === 'number' && n > 0;
+    const drawn = some ? items(summary, 'expanded') : 'hidden';
+    // A conclusion a person set matches no round's items: no round is named.
+    const text = some && round
+      ? `第 ${round.number} 轮需修改 ${n} 处，改好后更新「PPAP 资料」，再提交预审。`
+      : '结论为不符合，原因见评论和「PPAP 审核意见」，改好后更新「PPAP 资料」，再提交预审。';
+    return line(text, { tag, action: again(false), items: drawn });
   }
-  if (conclusion && SETTLED.has(conclusion)) return line('可以完成本节点。', { tag });
+  if (conclusion && SETTLED.has(conclusion)) {
+    const checks = round?.check_items;
+    const more = conclusion === '待审核' && typeof checks === 'number' && checks > 0 ? `另有 ${checks} 项由 SQE 在审批时核对。` : '';
+    const released = conclusion === '人工放行' && (round?.supplier_items ?? 0) > 0;
+    return line(`可以完成本节点。${more}`, { tag, items: released ? earlier() : 'hidden' });
+  }
   if (empty) return upload;
-  return line(`将审核「PPAP 资料」里的 ${count} 份文件。`, { action: { label: '提交预审', primary: true, disabled: !summary.can_submit } });
-}
-
-/** 「上一轮要改的 2 份文件还没替换、1 份还没补交」, or empty when nothing the last round raised is left as it was. */
-function leftover(unfixed: { names: string[]; missing: number } | null | undefined): string {
-  const names = unfixed?.names.length ?? 0;
-  const missing = unfixed?.missing ?? 0;
-  const parts = [names ? `${names} 份文件还没替换` : '', missing ? `${missing} 份还没补交` : ''].filter(Boolean);
-  return parts.length ? `上一轮要改的 ${parts.join('、')}` : '';
-}
-
-/** What to ask before submitting again: each submission audits and charges every file, and something the last round
- * asked to change is still as it was. Null when there is nothing to ask. */
-export function caution({ materials }: Summary): { title: string; content: string; confirmText: string } | null {
-  const unfixed = materials?.unfixed;
-  if (!unfixed || (!unfixed.names.length && !unfixed.missing)) return null;
-  const files = unfixed.names.map(name => `《${name}》`).join('');
-  const said = [files ? `${files}还是上一轮的文件` : '', unfixed.missing ? `还有 ${unfixed.missing} 份文件没有补交` : ''].filter(Boolean).join('，');
-  const count = materials?.count ?? 0;
-  return {
-    title: '重新提交预审',
-    content: `${said}。重新提交会审核全部 ${count} 份文件并扣点。`,
-    confirmText: '仍然提交',
-  };
+  const files = `将审核「PPAP 资料」里的 ${count} 份文件。`;
+  // A round written with no conclusion (the field lacks its option, or a person cleared it): its items stay in view.
+  if (round) return line(files, { action: again(true), items: earlier() });
+  return line(files, { action: { label: '提交预审', primary: true, disabled: !summary.can_submit } });
 }
 
 /** The control's line. A submission whose receipt never arrived is said so, keeping the action to click again. */

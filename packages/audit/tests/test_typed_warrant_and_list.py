@@ -139,6 +139,29 @@ def test_warrant_rejection_needs_both_the_yes_and_the_negative_original_not_the_
     assert not result.diagnostic_complete  # Other results are still unread.
 
 
+@pytest.mark.parametrize("meets", [True, None])
+def test_unsettled_result_keeps_the_results_diagnosis_incomplete(tmp_path, monkeypatch, meets):
+    doc = warrant(tmp_path)
+
+    def transcribe(image, prompt, schema, subject, **kwargs):
+        rest = {"present": True, "value": "OK", "bbox": [180, 320, 580, 370]} if meets else {"present": False}
+        return {
+            "results_area": {"present": True, "bbox": [100, 180, 990, 700]},
+            "dimensional": rest,
+            "material": {"present": True, "value": "NG" if meets else "OK", "bbox": [180, 250, 580, 310]},
+            "appearance": {"present": True, "value": "部分不合格", "bbox": [180, 380, 580, 430]},
+            "statistical": {"present": True, "value": "OK", "bbox": [180, 440, 580, 490]},
+            "meets_requirements": {"present": True, "options": [{"label": "是", "checked": True}], "bbox": [115, 521, 620, 553]},
+        }
+
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
+    result = psw.clause_6(doc, submit(doc))
+    assert result.status == "NG", result.suggestions
+    unread = next(p for p in result.diagnostic_points if p.point_id == "appearance")
+    assert unread.kind == "unread" and unread.sources
+    assert not result.diagnostic_complete  # Whether the appearance result is a rejection was not settled.
+
+
 @pytest.mark.parametrize(("clause", "key"), [(psw.clause_3, "supplier_authorized_signature"), (psw.clause_6, "results_area")])
 def test_absent_section_failure_does_not_claim_its_independent_requirements_checked(tmp_path, monkeypatch, clause, key):
     doc = warrant(tmp_path)
@@ -152,12 +175,11 @@ def test_absent_section_failure_does_not_claim_its_independent_requirements_chec
     assert [point.point_id for point in result.diagnostic_points] == [key]
 
 
-def test_missing_list_column_still_checks_the_row_contents_it_has(tmp_path):
+def test_missing_list_column_does_not_claim_row_contents_checked(tmp_path):
     target = Original("list", workbook(tmp_path / "mixed-layout.xlsx", "产品特殊特性清单", [("零件号", "编号", "特性名称", "分类"), ("CAP-401", None, "直径", "CC")]))
     result = scl.required_record_fields(target, submit(target))
-    assert result.status == "NG" and result.diagnostic_complete
-    # The absent column is reported once; the row's own blank number is a separate point.
-    assert [point.point_id for point in result.diagnostic_points] == ["column:特性及公差", "record:产品特殊特性清单:2:特性编号"]
+    assert result.status == "NG" and not result.diagnostic_complete
+    assert [point.point_id for point in result.diagnostic_points] == ["column:特性及公差"]
 
 
 def test_crossfile_negative_join_cites_only_compared_fields_and_rows_of_this_part(tmp_path):
@@ -189,3 +211,22 @@ def test_crossfile_negative_join_cites_only_compared_fields_and_rows_of_this_par
     located = anchors(result, next(p for p in result.diagnostic_points if p.point_id.startswith("coverage:")))
     assert {(loc["start"], loc["end"]) for loc in located if loc["file_version_id"] == "list"} == {("C3", "C3"), ("D3", "D3"), ("C5", "C5"), ("D5", "D5")}
     assert {loc["cell"] for loc in located if loc["file_version_id"] == "pg"} == {"A3", "B3", "D3"}
+
+
+def test_absent_customer_area_does_not_claim_its_unchecked_fields(tmp_path, monkeypatch):
+    doc = warrant(tmp_path)
+
+    def transcribe(image, prompt, schema, subject, **kwargs):
+        box = {"bbox": [100, 100, 400, 140]}
+        return {
+            "organization_area": {"present": True, **box},
+            "supplier_name": {"present": True, "value": "ACME", **box},
+            "customer_area": {"present": False},
+            "substances_of_concern_reported": {"present": True, "options": [{"label": "Yes", "checked": True}, {"label": "No", "checked": False}], **box},
+            "imds_submission": {"present": True, "value": "IMDS 123", **box},
+        }
+
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
+    result = psw.clause_2(doc, submit(doc))
+    assert result.status == "NG" and not result.diagnostic_complete
+    assert [point.point_id for point in result.diagnostic_points] == ["customer_area"]

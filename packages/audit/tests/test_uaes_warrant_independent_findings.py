@@ -5,7 +5,7 @@ from pathlib import Path
 
 import fitz
 import pytest
-from audit.checkers.uaes.U17.checker import clause_3, clause_6, clause_7
+from audit.checkers.uaes.U17.checker import clause_1, clause_3, clause_6, clause_7
 from audit.contracts import AuditInput, GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop
 from documents.original import Original
@@ -50,7 +50,9 @@ def test_exact_mismatch_and_its_coordinate_survive_an_unclear_peer(tmp_path, mis
         next(p.part_number for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}),
         next(p.found_part_number for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}),
     ) == ("P-111", "P-999")
-    assert "incomplete.xlsx" in result.suggestions and "另未核实" in result.suggestions
+    # The unclear plan read first stays open beside the mismatch; read after the mismatch, it is never opened.
+    assert ("incomplete.xlsx" in result.suggestions and "另未核实" in result.suggestions) is missing_first
+    assert not result.diagnostic_complete
     assert "B2零件号“P-999”" in result.suggestions and "B1零件号" not in result.suggestions
     assert result.evidence
     located = [(json.loads(source.locator), source.excerpt) for source in result.evidence.sources]
@@ -74,7 +76,7 @@ def test_unknown_part_identity_is_not_a_proved_mismatch_but_name_is_independent(
         assert {"P-111", "P-999"} <= {source.excerpt for source in result.evidence.sources}
 
 
-def test_missing_peer_is_na_but_a_technical_error_keeps_verified_mismatch_in_the_reason(tmp_path):
+def test_missing_peer_is_na_and_a_proved_mismatch_stops_before_the_broken_plan(tmp_path):
     doc = warrant(tmp_path / "warrant.pdf", "Customer Part Number: P-111", "Part Name: Valve body")
     mismatch = plan(tmp_path, "mismatch", ("零件号", "P-999"), ("零件名称", "Valve body"))
     broken_path = tmp_path / "broken.xlsx"
@@ -83,8 +85,8 @@ def test_missing_peer_is_na_but_a_technical_error_keeps_verified_mismatch_in_the
 
     assert clause_7(doc, group(doc)).status == "NA"
     result = clause_7(doc, group(doc, mismatch, broken))
-    assert result.status == "ERR"
-    assert "broken.xlsx" in result.suggestions and "P-999" in result.suggestions
+    assert result.status == "NG" and not result.diagnostic_complete
+    assert "broken.xlsx" not in result.suggestions and "P-999" in result.suggestions
     assert result.evidence and any(source.excerpt == "P-999" for source in result.evidence.sources)
 
 
@@ -145,3 +147,116 @@ def test_verified_negative_needs_approval_even_if_another_result_is_unreadable(t
         )
         assert "未获偏差即提交" in result.suggestions
         assert result.evidence and any(source.excerpt == "否" for source in result.evidence.sources)
+
+
+def test_a_printed_signature_ends_the_clause_before_the_seal_is_read(tmp_path, monkeypatch):
+    doc = warrant(tmp_path / "warrant.pdf")
+    subjects: list[str] = []
+
+    def transcribe(image, prompt, schema, subject, **kwargs):
+        subjects.append(subject)
+        if subject == "供方签署栏局部":
+            return {"label": "Supplier Authorized Signature", "entire_field": True, "mark": "printed_text", "detail": "签署线只有打印体姓名"}
+        data = {"supplier_authorized_signature": {"present": True, "field_box": [130, 630, 470, 690]}}
+        return {key: {**fact, "bbox": [100, 600, 450, 618]} for key, fact in data.items()}
+
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
+
+    result = clause_3(doc)
+
+    assert result.status == "NG" and "未见手写签名" in result.suggestions
+    assert "印章全页分区定位" not in subjects and "印章" not in result.suggestions and not result.diagnostic_complete
+
+
+def test_a_warrant_own_failure_opens_no_plan_and_claims_no_plan_comparison(tmp_path):
+    doc = warrant(tmp_path / "warrant.pdf", "Customer Part Number: TBD", "Part Name: Valve body")
+    untouched = plan(tmp_path, "p", ("零件号", "P-111"), ("零件名称", "Valve body"))
+
+    result = clause_7(doc, group(doc, untouched))
+
+    assert result.status == "NG" and not result.diagnostic_complete
+    assert "TBD" in result.suggestions and "表头不一致" not in result.suggestions and "p.xlsx" not in result.suggestions
+
+
+def test_unseen_contact_field_is_stated_as_unseen_not_missing(tmp_path, monkeypatch):
+    doc = warrant(tmp_path / "warrant.pdf")
+
+    def transcribe(image, prompt, schema, subject, **kwargs):
+        if subject == "供方签署栏局部":
+            return {"label": "Supplier Authorized Signature", "entire_field": True, "mark": "handwriting", "detail": "签署线确有笔迹"}
+        if subject == "印章全页分区定位":
+            raise GuardStop(Decision.UNABLE, "独立印迹读取没有完成")
+        data = {
+            "supplier_authorized_signature": {"present": True, "field_box": [130, 630, 470, 690]},
+            "print_name": {"present": True, "value": "Alex"},
+            "title": {"present": True, "value": "Quality engineer", "role_as_written": "Quality engineer"},
+            "phone": {"present": False},
+            "email": {"present": True, "value": "alex@example.com"},
+            "signed_date": {"present": True, "value": "2026-09-17"},
+        }
+        return {key: {**fact, "bbox": [100, 600 + i * 20, 450, 618 + i * 20]} for i, (key, fact) in enumerate(data.items())}
+
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
+
+    result = clause_3(doc)
+
+    assert "未见“电话号码”栏" in result.suggestions and "缺少" not in result.suggestions
+
+
+def test_unrecognised_signing_date_is_unclear_not_invalid(tmp_path, monkeypatch):
+    doc = warrant(tmp_path / "warrant.pdf")
+
+    def transcribe(image, prompt, schema, subject, **kwargs):
+        if subject == "供方签署栏局部":
+            return {"label": "Supplier Authorized Signature", "entire_field": True, "mark": "handwriting", "detail": "签署线确有笔迹"}
+        if subject == "印章全页分区定位":
+            raise GuardStop(Decision.UNABLE, "独立印迹读取没有完成")
+        data = {
+            "supplier_authorized_signature": {"present": True, "field_box": [130, 630, 470, 690]},
+            "print_name": {"present": True, "value": "Alex"},
+            "title": {"present": True, "value": "Quality engineer", "role_as_written": "Quality engineer"},
+            "phone": {"present": True, "value": "4155550100"},
+            "email": {"present": True, "value": "alex@example.com"},
+            "signed_date": {"present": True, "value": "12-May-2024"},
+        }
+        return {key: {**fact, "bbox": [100, 600 + i * 20, 450, 618 + i * 20]} for i, (key, fact) in enumerate(data.items())}
+
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
+
+    result = clause_3(doc)
+
+    # The pattern only failed to recognise the date; it does not prove the value is not a date.
+    assert "不是日期" not in result.suggestions and "联系信息不完整" not in result.suggestions
+    assert "签署日期“12-May-2024”是否为日期" in result.suggestions
+
+
+@pytest.mark.parametrize(("changes", "waived"), [("N/A", True), ("ECN-2024-01", False)])
+def test_first_submission_exemption_is_stated_only_when_used(tmp_path, monkeypatch, changes, waived):
+    doc = warrant(tmp_path / "warrant.pdf")
+
+    def transcribe(image, prompt, schema, subject, **kwargs):
+        values = {
+            "part_name": "Valve body",
+            "customer_part_number": "P-111",
+            "drawing_number": "D-111",
+            "organization_part_number": "S-111",
+            "engineering_change_level": "A",
+            "engineering_change_level_date": "2026-09-01",
+            "additional_engineering_changes": changes,
+            "additional_engineering_changes_date": "2026-09-02",
+            "weight": "0.25 kg",
+            "purchase_order": "PO-1",
+            "tooling_number": "T-1",
+            "explanation": "生产节拍: 30秒",
+        }
+        data = {key: {"present": True, "value": value} for key, value in values.items()}
+        data["safety_government_regulation"] = {"present": True, "options": [{"label": "是", "checked": True}, {"label": "否", "checked": False}]}
+        data["reason_for_submission"] = {"present": True, "options": [{"label": "首次提交", "checked": True}]}
+        return {key: {**fact, "bbox": [100, 300 + i * 20, 450, 318 + i * 20]} for i, (key, fact) in enumerate(data.items()) if key in schema["properties"]}
+
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
+
+    result = clause_1(doc)
+
+    assert result.status == "PASS", result.suggestions
+    assert ("按豁免处理" in result.suggestions) is waived

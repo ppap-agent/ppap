@@ -60,7 +60,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         required_slots = diagnosed(
             required_slots,
             condition_failure(point_id="blank-slot", requirement="供需双方已设的责任签署栏都由对应负责人签字", observation=f"{sides}责任签署栏空白未签", sources=signed.witnesses.get("blank", ())),
-            complete=True,
+            complete=signed.all_roles_inventoried,
         )
     reading_errors = (Verdict("ERR", signed.failure, None),) if signed.failure else ()
     requirements = (required_imprint, required_roles, required_slots, *reading_errors)

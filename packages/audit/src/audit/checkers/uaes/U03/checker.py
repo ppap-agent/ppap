@@ -151,7 +151,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         # Sources exist only for an observed absence, so each observation states that absence.
         observation = {
             "iso17025": "证书没有写明按 ISO/IEC 17025 认可所列实验室",
-            "accreditation": "证书上没有认可机构的认可标识",
+            "accreditation": "原件没有本证书向所列实验室实际签发的任一认可标识",
             "issuer_seal": "证书上没有发证机关印章",
             "lab_name": "证书上没有可读的被认可机构名称",
         }[key]
@@ -179,7 +179,12 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             if covered is False:
                 pair = (*issuer_sources, *exclusions) if issuer_sources and exclusions else ()
                 points.append(
-                    condition_failure(point_id=occurrence("excluded-lab", pair), requirement="出具试验报告的实验室在证书认可范围内", observation=f"证书明确排除了报告出具机构“{issuer}”", sources=pair)
+                    condition_failure(
+                        point_id=occurrence("excluded-lab", pair),
+                        requirement="证书上的被认可实验室名称与出具试验报告的实验室名称一致",
+                        observation=f"证书明确排除了报告出具机构“{issuer}”",
+                        sources=pair,
+                    )
                 )
                 checks.append((False, f"证书明确排除同批报告《{title}》的出具实验室“{issuer}”，不覆盖该报告"))
             elif covered is None:

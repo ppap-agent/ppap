@@ -7,11 +7,12 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from product.meego import MeegoClient, MeegoError, WorkItemRef, work_item, work_item_url
-from product.meego_fields import CONCLUSION_OPTIONS
+from product.meego_fields import CHECKS, CONCLUSION_OPTIONS
 from product.meego_writeback import (
     DONE,
     RELEASE_LABEL,
     Steps,
+    checks_marks,
     comment_marks,
     comment_text,
     conclusion_option,
@@ -88,7 +89,7 @@ class WorkItem:
         return {"files": [{"uid": uid, "name": uid + ".xlsx"} for uid in self.materials]}
 
     def set_markdown(self, user_key, item, key, markdown, idempotency):
-        lost = self._write(user_key, "opinion", idempotency)
+        lost = self._write(user_key, "checks" if key == "f_checks" else "opinion", idempotency)
         self.values[key] = markdown
         if lost:
             raise MeegoError("meego_unavailable", unknown=True)
@@ -137,7 +138,7 @@ def frozen_round(execution="completed", findings=()):
 def opinion_of(round, number=2):
     files = [{"file": {"id": "plan", "original_filename": "控制计划.xlsx"}, "selection": "selected", "removal_reason": None, "match": {"state": "matched", "document_type": "控制计划"}}]
     audits = round_file_audits(round, {"plan"}, for_report=True)
-    return build_opinion(number=number, customer="UAES", required_types=[], previous=None, audits=audits, files=files, round_inputs=round["inputs"], execution=round["execution"])
+    return build_opinion(number=number, customer="UAES", required_types=[], audits=audits, files=files, round_inputs=round["inputs"], execution=round["execution"])
 
 
 def remembering() -> tuple[dict, object]:
@@ -251,7 +252,7 @@ def test_the_comment_is_one_line_that_mentions_the_submitter_and_points_to_the_o
         shown = mention("7012345678901234567", name, "").split("<!-- mention:", 1)[0]
         assert not re.search(r"[\[\]<>@*]|://|www\.", shown.removeprefix("@")), shown
     assert [comment_text(2, "@甲", case, fixes) for case, fixes in (("result", 3), ("result", 0), ("changed", 0), ("incomplete", 0), ("later", 3))] == [
-        "@甲 第 2 轮：需修改 3 处，详见「PPAP 审核意见」",
+        "@甲 第 2 轮：需修改 3 处，逐条见交资料节点里的「PPAP 预审」，全文见「PPAP 审核意见」",
         "@甲 第 2 轮：无需修改，详见「PPAP 审核意见」",
         "@甲 第 2 轮：资料在审核期间改过，请重新提交预审",
         "@甲 第 2 轮没有审完，请重新提交预审",
@@ -458,3 +459,31 @@ def test_a_result_for_changed_materials_writes_no_conclusion_and_leaves_one_a_pe
     host.values["f_conclusion"] = IDS[RELEASE_LABEL]
     assert steps.withhold("approver", lambda current: None) == {"state": "kept", "label": RELEASE_LABEL} and host.values["f_conclusion"] == IDS[RELEASE_LABEL]
     assert "withheld" in DONE
+
+
+def test_what_the_sqe_checks_has_its_own_field_written_and_read_back_by_its_own_marks():
+    checks_field = {"field_key": "f_checks", "field_alias": "ppap_checks", "field_name": "PPAP 核对项", "field_type_key": "multi_text"}
+    host = WorkItem([*DEFINITIONS, checks_field])
+    unable = {"item_key": "plan:rule:CP:1", "item": "须写明件号", "status": "UNABLE", "suggestions": "件号看不清", "review": None}
+    semantic = {"rule_version_id": "rule-plan", "clause_id": "CP:1", "rule_text": "须写明件号", "sources": [], "diagnostic_schema_version": "1"}
+    unable["locator"] = {"file_version_id": "plan", "rule_item_id": "CP:1", "semantic": semantic}
+    round = frozen_round(findings=[unable])
+    round["coverage"] = {"rule_items": [{"file_version_id": "plan", "id": "CP:1", "coverage": "executed", "item_key": "plan:rule:CP:1"}]}
+    opinion = opinion_of(round)
+    assert opinion.conclusion == "UNKNOWN" and opinion.markdown.endswith("另有 1 项由 SQE 在审批时核对。\n")
+    assert opinion.checks_markdown.startswith("**第 2 轮有 1 项要在审批时核对，逐项结论写在完成意见里。**\n\n2-S1）控制计划（控制计划.xlsx）：")
+
+    # Under way, it says so as 「PPAP 审核意见」 does; then the round's own text replaces it, read back by its marks.
+    opened = Steps(host, ITEM, ROUND, "open")
+    assert opened.text("approver", open_text(2), [open_mark(2)], CHECKS, "checks") == {"state": "written"} and host.values["f_checks"] == "**PPAP 第 2 轮审核中**\n"
+    result = Steps(host, ITEM, ROUND, "result")
+    assert result.text("approver", opinion.checks_markdown, checks_marks(2), CHECKS, "checks") == {"state": "written"}
+    assert host.values["f_checks"] == opinion.checks_markdown and result.text("admin", opinion.checks_markdown, checks_marks(2), CHECKS, "checks") == {"state": "unchanged"}
+    # A later round's text is not taken for this one's, nor a round that did not run to its end for another's.
+    assert not any(mark in opinion.checks_markdown for mark in checks_marks(12)) and not any(mark in "**第 2 轮没有要 SQE 核对的项。**" for mark in checks_marks(1))
+    assert {what for _, what in host.writes} == {"checks"} and host.keys["checks"].isdisjoint(host.keys.get("opinion", set()))
+    # The materials change: it opens with the same line as 「PPAP 审核意见」, all it said stays.
+    assert Steps(host, ITEM, ROUND, "materials").notice("admin", 2, "v2", CHECKS, "checks_notice") == {"state": "written"}
+    assert host.values["f_checks"] == "**资料在第 2 轮之后改过，需要重新提交预审**\n\n" + opinion.checks_markdown
+    # A space that has no such field yet skips the step.
+    assert Steps(WorkItem(), ITEM, ROUND, "result").text("approver", opinion.checks_markdown, checks_marks(2), CHECKS, "checks") == {"state": "not_configured"}

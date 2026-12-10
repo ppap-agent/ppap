@@ -13,8 +13,10 @@ first. Only Feishu Project identities are used. When Feishu Project refuses all 
 administrator opens the approval plan, and is then tried as them first; when Feishu Project does not answer, it is
 simply tried again later.
 
-The result writeback also computes the round's opinion once and keeps its conclusion and counts on the job: what the
-work item's PPAP control shows for a finished round is read from there.
+The result writeback also computes the round's opinion once and keeps its conclusion and counts on the job
+(``payload.opinion``), with the items themselves (``payload.sheet``, ``opinion_sheet.sheet_json``): every later attempt
+renders the records from that copy, and the node control lists it (``round_items``), so a release never renumbers what
+the work item already shows. The items are read only there: what is polled reads the job without them.
 
 A writeback Feishu Project refused as a request (not for want of rights) stops as failed, with the reason in plain
 words; it and those waiting for someone who may write are listed in the approval plan (``unfinished``), and it is
@@ -260,6 +262,21 @@ def stored_opinion(conn, round_id: str) -> dict | None:
     return row[0] if row and isinstance(row[0], dict) else None
 
 
+def items_kept(conn, round_id: str) -> bool:
+    """The round's items are kept and its result is written to the work item: the node control can list them."""
+    row = conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s AND kind = %s AND status = 'succeeded' AND payload ? 'sheet'", (job_id(round_id, RESULT), KIND)).fetchone()
+    return row is not None
+
+
+def kept_items(conn, round_id: str) -> tuple[dict, int | None] | None:
+    """The round's kept items (``opinion_sheet.sheet_json``) and its number, once its result is written (``items_kept``)."""
+    row = conn.execute(
+        "SELECT payload->'sheet', payload->'opinion'->'number' FROM engine.jobs WHERE id = %s AND kind = %s AND status = 'succeeded' AND payload ? 'sheet'",
+        (job_id(round_id, RESULT), KIND),
+    ).fetchone()
+    return (row[0], row[1] if isinstance(row[1], int) else None) if row and isinstance(row[0], dict) else None
+
+
 def audited_uids(conn, round_id: str) -> frozenset[str] | None:
     """The attachments of 「PPAP 资料」, by uid, that the round was submitted with, as preparing read them. None when
     that is not known (rounds submitted before it was kept): the files such a round audited are often only part of what
@@ -269,9 +286,10 @@ def audited_uids(conn, round_id: str) -> frozenset[str] | None:
 
 
 def jobs_of(conn, round_id: str) -> dict[str, dict | None]:
-    """The round's writebacks as they stand, by phase: status, payload and result, or None when there is none."""
+    """The round's writebacks as they stand, by phase: status, payload (without the kept items) and result, or None when
+    there is none."""
     ids = {job_id(round_id, phase): phase for phase in (OPEN, RESULT, MATERIALS)}
-    rows = conn.execute("SELECT id::text, status, payload, result FROM engine.jobs WHERE id = ANY(%s::uuid[]) AND kind = %s", (list(ids), KIND)).fetchall()
+    rows = conn.execute("SELECT id::text, status, payload - 'sheet', result FROM engine.jobs WHERE id = ANY(%s::uuid[]) AND kind = %s", (list(ids), KIND)).fetchall()
     found: dict[str, dict | None] = dict.fromkeys(ids.values())
     for row in rows:
         found[ids[row[0]]] = {"status": row[1], "payload": row[2] or {}, "result": row[3] or {}}
@@ -434,12 +452,6 @@ def _bundle(store, reader: Principal, round_id: str, answers: int | None) -> tup
     return round, {"audits": audits, "files": task["files"], "round_inputs": round["inputs"]}, answers
 
 
-def _frozen_settings(store, round_id: str) -> tuple[str | None, list[str]] | None:
-    with store._conn() as conn:
-        row = conn.execute("SELECT customer, required_types FROM product.meego_submissions WHERE round_id = %s AND state = 'accepted' LIMIT 1", (round_id,)).fetchone()
-    return (row[0], list(row[1] or [])) if row and row[0] is not None else None
-
-
 def round_opinion(store, tenant_id: str, round_id: str, head: dict, number: int, kept: dict | None = None):
     """The round's opinion (``product.opinion_sheet``) and the facts kept about it.
 
@@ -458,7 +470,6 @@ def round_opinion(store, tenant_id: str, round_id: str, head: dict, number: int,
     if current is None:
         raise ValueError("round_without_task")
     round, bundle, answers = current
-    previous_answers = None
     customer = head["customer"] or store.round_customer(round_id)
     if kept:
         required, source = list(kept["required_types"]), kept["required_from"]
@@ -468,29 +479,14 @@ def round_opinion(store, tenant_id: str, round_id: str, head: dict, number: int,
         space = Space(tenant_id, head["plugin_id"], head["meego_tenant_key"], head["project_key"])
         settings = space_settings(store, space, head["work_item_type_key"])
         required, source = (list(settings["required_types"]), "space_settings") if settings else ([], "none")
-    previous = None
-    # The previous round as its own opinion showed it: the answers it counted and the types it required. A round that
-    # listed nothing (it did not run to its end) is no previous round for the supplier: nothing compares with it.
-    predecessor = round.get("predecessor_id")
-    with store._conn() as conn:
-        shown = (stored_opinion(conn, predecessor) or {}) if predecessor else {}
-    listed = shown.get("conclusion") != "INCOMPLETE"
-    if predecessor and listed and (before := _bundle(store, head["reader"], predecessor, counted.get("previous", (shown.get("answers") or {}).get("round")))):
-        frozen = _frozen_settings(store, predecessor)
-        earlier = shown.get("required_types")
-        required_then = list(earlier) if earlier is not None else frozen[1] if frozen else required
-        previous = {**before[1], "required_types": required_then, "execution": before[0]["execution"]}
-        previous_answers = before[2]
-    opinion = build_opinion(number=number, customer=customer, required_types=required, previous=previous, execution=round["execution"], **bundle)
+    opinion = build_opinion(number=number, customer=customer, required_types=required, execution=round["execution"], **bundle)
     facts = {
         "number": number,
         "conclusion": opinion.conclusion,
         "counts": opinion.counts,
         "summary": opinion.summary,
-        # The files to change, so the control can tell which of them 「PPAP 资料」 still holds as they were.
-        "fix_files": list(opinion.fix_files),
         "required_types": required,
         "required_from": source,
-        "answers": {"round": answers, "previous": previous_answers},
+        "answers": {"round": answers},
     }
     return opinion, facts

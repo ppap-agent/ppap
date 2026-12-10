@@ -1,9 +1,11 @@
 """The actual rejection column, approval route and the selected part's deviation list."""
 
 import json
+from datetime import date
 
 import pytest
-from audit.checker_lib.uaes.engineering_approval import RemarkFact, promises
+from audit.checker_lib.uaes.engineering_approval import ApprovalReport, RemarkFact, promises
+from audit.checker_lib.uaes.resources.engineering_approval import ROLES
 from audit.checkers.uaes.U19.checker import clause_1
 from audit.contracts import AuditInput, GroupContextInput
 from openpyxl import Workbook
@@ -67,6 +69,22 @@ def test_coloured_reject_cell_requires_located_visual_fact(tmp_path, monkeypatch
         assert "材料有否决标记" in result.suggestions
 
 
+@pytest.mark.parametrize("other", [False, None])
+def test_veto_points_never_claim_completeness_because_the_route_is_unread(tmp_path, monkeypatch, other):
+    book = Workbook()
+    sheet = cover(book, "完全认可")
+    sheet["D5"].fill = PatternFill("solid", fgColor="FF8080")
+
+    def marks(item, fields, witness, **kwargs):
+        witness({"kind": "xlsx_cell", "sheet": "封面", "cell": "D5", "fact": "材料", "coverage": "complete", "observed_value": True}, "材料否决栏", visual=True)
+        return {key: True if key == "材料" else other for key in fields}
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", marks)
+    result = clause_1(save(book, tmp_path / "认可.xlsx"))
+    assert result.status == "NG" and "材料有否决标记" in result.suggestions
+    assert result.diagnostic_complete is False
+
+
 def test_excel_text_containing_letter_x_is_not_a_reject_mark(tmp_path, monkeypatch):
     book = Workbook()
     cover(book, "完全认可")["D4"] = "example"
@@ -102,6 +120,8 @@ def test_deadlines_come_from_the_matching_sheet_of_the_reference(tmp_path, monke
         assert "2001-01-01" not in item.suggestions
     else:
         assert next(p.document for p in item.diagnostic_points if p.kind == "missing_document") == "偏差认可汇总清单"
+        # The list's fields, its temporary-deviation date and the deadline agreement were not checked.
+        assert not item.diagnostic_complete
 
 
 def test_two_matching_lists_leave_the_choice_open(tmp_path, monkeypatch):
@@ -141,7 +161,7 @@ def test_unknown_cover_deadline_cannot_hide_missing_required_deviation_list(tmp_
     monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
     item = clause_1(save(book, tmp_path / "工程认可.xlsx"))
     assert item.status == "NG", item.suggestions
-    assert "未能读为日期" in item.suggestions and "没有零件号“P1”" in item.suggestions
+    assert "未能读为日期" in item.suggestions and "未见可识别的零件号“P1”" in item.suggestions
     assert next(p.document for p in item.diagnostic_points if p.kind == "missing_document") == "偏差认可汇总清单"
 
 
@@ -221,7 +241,8 @@ def test_independent_deadline_and_list_obligations(tmp_path, monkeypatch, has_de
     result = clause_1(save(book, tmp_path / "工程认可.xlsx"))
 
     assert result.status == ("PASS" if has_deadline and has_list else "NG")
-    assert any(point.kind == "missing_document" for point in result.diagnostic_points) is not has_list
+    # A proved missing deadline ends the clause before the list is looked for.
+    assert any(point.kind == "missing_document" for point in result.diagnostic_points) is (has_deadline and not has_list)
     fields = [point for point in result.diagnostic_points if point.kind == "missing_required_field"]
     assert len(fields) == (0 if has_deadline else 1)
     if not has_deadline:
@@ -231,7 +252,7 @@ def test_independent_deadline_and_list_obligations(tmp_path, monkeypatch, has_de
         assert json.loads(point.sources[0].locator)["cell"] == "A9"
 
 
-def test_missing_deadline_and_expired_list_row_keep_independent_witnesses(tmp_path, monkeypatch):
+def test_missing_deadline_stops_before_the_expired_list(tmp_path, monkeypatch):
     book = Workbook()
     cover(book, "偏差认可")
     deviation(book, "偏差清单", "P1", "2001-01-01")
@@ -240,7 +261,30 @@ def test_missing_deadline_and_expired_list_row_keep_independent_witnesses(tmp_pa
     result = clause_1(save(book, tmp_path / "工程认可.xlsx"))
 
     assert result.status == "NG"
-    assert "缺期限" in result.suggestions and "2001-01-01" in result.suggestions
-    assert result.diagnostic_complete
-    assert {(p.point_id.split(":")[0], json.loads(p.sources[0].locator)["cell"]) for p in result.diagnostic_points} == {("deadline", "A9"), ("list-validity", "D4"), ("list-validity", "D5")}
-    assert len({p.point_id for p in result.diagnostic_points}) == 3
+    assert "缺期限" in result.suggestions and "2001-01-01" not in result.suggestions
+    assert not result.diagnostic_complete
+    assert {(p.point_id.split(":")[0], json.loads(p.sources[0].locator)["cell"]) for p in result.diagnostic_points} == {("deadline", "A9")}
+
+
+@pytest.mark.parametrize(
+    ("leader", "approved", "complete"),
+    [
+        (("张三", None), date(2024, 6, 20), False),  # The order with the leader's date is unchecked.
+        (("", date(2024, 6, 1)), date(2024, 6, 1), False),  # 审核 after 批准 is read but not listed.
+        (("", date(2024, 6, 1)), date(2024, 6, 20), True),
+    ],
+)
+def test_full_approval_sign_off_points_claim_completeness_only_when_the_order_was_checked(tmp_path, monkeypatch, leader, approved, complete):
+    book = Workbook()
+    cover(book, "完全认可")
+
+    def signed_dates(self, sheet):
+        self.signature_sources = {role: (self.tables.cite(sheet, 1, 1),) for role in ROLES}
+        return {"组长": leader, "审核": ("李四", date(2024, 6, 10)), "批准": ("王五", approved)}
+
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", lambda text: [RemarkFact(kind="full_approval", assertion="affirmed", scope="current_approval", quote=text)])
+    monkeypatch.setattr(ApprovalReport, "signed_dates", signed_dates)
+    result = clause_1(save(book, tmp_path / "认可.xlsx"))
+    assert result.status == "NG"
+    assert [point.point_id for point in result.diagnostic_points] == ["sign-off:组长"]
+    assert result.diagnostic_complete is complete

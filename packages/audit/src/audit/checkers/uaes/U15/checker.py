@@ -52,23 +52,29 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
     )
     findings: list[Verdict] = []
 
-    def absent(point_id: str, description: str, requirement: str, observation: str) -> Verdict:
-        scope = tuple(reads.record(area, inspected) for area, inspected in text.search_areas)
+    def absent(point_id: str, description: str, requirement: str, observation: str, sources: tuple[EvidenceSource, ...] = ()) -> Verdict:
+        scope = sources or tuple(reads.record(area, inspected) for area, inspected in text.search_areas)
         if text.unread:
             return unable("原件仍有未读内容，尚未核实" + description, None)
-        return diagnosed(ng("原件中没有" + description, None), condition_failure(point_id=point_id, requirement=requirement, observation=observation, sources=scope), complete=True)
+        return diagnosed(ng("原件中未见" + description, None), condition_failure(point_id=point_id, requirement=requirement, observation=observation, sources=scope), complete=True)
 
     for required, observed, label, target in (
         (AREAS, form.areas, "试装单", "试装单包含“流转记录”“试装结论”“检验结论”三个区域"),
         (FLOW, form.flow, "流转记录", "流转记录中同时有“流程结束”“流程完成”两项内容"),
     ):
+        if label == "流转记录" and ROUTING_AREA not in form.areas:
+            # The routing area was not identified, so its states were never read.
+            continue
         absent_words = missing(required, observed)
         words = "、".join(f"“{word}”" for word in absent_words or required)
         findings.append(
-            absent(f"section:{label}", label + "中的" + words, target, label + "中没有" + "".join(f"“{word}”" for word in absent_words)) if absent_words else ok(label + "有" + words, None)
+            absent(f"section:{label}", label + "中的" + words, target, label + "中未见" + "".join(f"“{word}”" for word in absent_words)) if absent_words else ok(label + "有" + words, None)
         )
 
     for label, positive, negative in CHOICES:
+        if label not in form.areas:
+            # The area was not identified, so its choice marks were never read; section:试装单 covers the absence.
+            continue
         marks = form.picks.get(label, set())
         sources = tuple(form.choice_sources.get(label, ()))
         point_id = f"selection:{label}"
@@ -81,14 +87,17 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         elif (True, False) in marks:
             findings.append(ok(f"{label}勾选“{positive}”", None))
         else:
-            findings.append(absent(point_id, f"“{label}”的勾选", f"{label}勾选“{positive}”", f"{label}没有勾选"))
+            findings.append(absent(point_id, f"“{label}”的勾选", f"{label}勾选“{positive}”", f"未读到{label}的勾选", sources))
 
     present = [role for role in ROLES if role in form.roles]
-    slots = "有UAES侧工艺、质量、项目工程师签字栏，至少两方用手写签名或电子签章签署；模板设全部三栏的，三栏都签"
+    slots = "UAES侧工艺、质量、项目工程师三方中至少两方的签字栏用手写签名或电子签章签署；模板设全部三栏的，三栏都签"
     if not present:
-        findings.append(absent("responsible-slots", "UAES工艺、质量、项目工程师签字栏", slots, "没有UAES侧工艺、质量、项目工程师签字栏"))
+        findings.append(absent("responsible-slots", "UAES工艺、质量、项目工程师签字栏", slots, "未见UAES侧工艺、质量、项目工程师签字栏"))
     elif len(present) < 2 and not text.unread:
-        findings.append(absent("responsible-slots", "至少两个UAES责任职能签字栏", slots, f"UAES侧只有{present[0]}签字栏"))
+        findings.append(absent("responsible-slots", "至少两个UAES责任职能签字栏", slots, f"UAES侧只读到{present[0]}签字栏"))
+    elif any(finding.status == "NG" for finding in findings):
+        # A proved failure ends the clause: no new reads, so the points do not cover the rest.
+        return replace(rule_all(*findings), evidence=reads.evidence, scope=reads.scope, diagnostic_complete=False)
     else:
         fields = {role: f"UAES侧“{role}”职能栏有手写签名或电子签章；打印体姓名、空白、只写“/”或“N/A”为false；供应商方签字不算。" for role in present}
         reading, error = read_visual_fields(batch.by_audit_id[doc.file_version_id], fields, native=False)
@@ -123,6 +132,9 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
                 findings.append(unable("尚未核实UAES侧全部适用的签字栏及其签署", None))
             else:
                 findings.append(ok("UAES侧" + "、".join(present) + "栏均已签署", None))
+
+    if any(finding.status == "NG" for finding in findings):
+        return replace(rule_all(*findings), evidence=reads.evidence, scope=reads.scope, diagnostic_complete=False)
 
     primary = [item for kind, items in batch.by_doc_type.items() if kind in BASELINE_KINDS for item in items if item.audit_id != doc.file_version_id]
     primary_gap = has_unavailable_counterpart(batch, BASELINE_KINDS, customer="UAES")

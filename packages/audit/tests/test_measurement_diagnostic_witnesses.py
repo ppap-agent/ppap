@@ -86,3 +86,14 @@ def test_missing_foreign_requirement_does_not_hide_disjoint_missing_study(tmp_pa
     assert set(points) == {"directory/另一个孔"}
     assert {("requirements", "PGQP1", "A4"), ("submitted", "目录", "A2"), ("submitted", "目录", "A3")} == locations(points["directory/另一个孔"])
     assert "阀芯外径" in outcome.suggestions and not outcome.diagnostic_complete  # no cited study inventory
+
+
+def test_parameter_split_from_description_is_quoted_by_its_name(tmp_path):
+    directory = book(tmp_path, "submitted", {"目录": [["零件号", "Cast-9"], ["特性名称", "过程", "特性类型"], ["壁厚", "√", "定量"]]})
+    plan = [["零件号", "Cast-9"], ["关键工序"], ["工艺", "工艺描述"], ["压铸", "铸造压力(MPa)：80，模温(°C)：200"], ["3.特殊要求"]]
+    outcome = directory_and_record_coverage(directory, batch(E12=[book(tmp_path, "requirements", {"PGQP1": plan})]))
+    assert outcome.status == "NG"
+    points = {p.point_id: p for p in outcome.diagnostic_points}
+    assert set(points) == {"directory/铸造压力", "directory/模温"}
+    assert points["directory/模温"].observation == "目录没有列出“模温”"
+    assert "“铸造压力”" in outcome.suggestions and "：80" not in outcome.suggestions

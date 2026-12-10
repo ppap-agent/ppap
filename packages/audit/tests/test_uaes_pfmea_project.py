@@ -41,7 +41,7 @@ def test_a_revision_record_does_not_replace_the_concrete_citation(tmp_path, cita
     ("rating", "effect", "risk", "owner_and_date", "expected", "finding"),
     [
         (9, "安全", 360, "王工 2026-05-01", "PASS", "RPN均等于"),
-        (9, "安全", 360, "2026-05-01", "NG", "责任人没有实质内容"),
+        (9, "安全", 360, "2026-05-01", "NG", "责任人未读出实质内容"),
         (9, "安全", 359, "王工 2026-05-01", "NG", "RPN=359"),
         (12, "#VALUE!", 480, "王工 2026-05-01", "NG", "S为“12”"),
         (9, "#VALUE!", 360, "王工 2026-05-01", "UNABLE", "失效后果"),
@@ -126,3 +126,25 @@ def test_cannot_hide_an_absent_feature_list_with_an_unreadable_classification_pi
     assert result.status == "NG", result.suggestions
     assert "未提交独立特殊特性清单" in result.suggestions
     assert any(p.kind == "missing_document" for p in result.diagnostic_points)
+
+
+def test_without_a_cause_column_item_six_is_reported_unchecked(tmp_path):
+    from audit.checkers.uaes.U07.checker import compare_row_values
+    from openpyxl import Workbook
+
+    path = tmp_path / "no-cause-column.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "PFMEA A"
+    labels = ("潜在失效模式", "潜在失效后果", "严重度", "频度", "探测度", "探测\nDetect", "RPN", "建议措施", "责任人/目标完成日期")
+    values = ("变形", "安全", 9, 4, 10, "无探测措施", 360, "增加定位肩", "王工 2026-05-01")
+    for col, (label, value) in enumerate(zip(labels, values, strict=True), start=4):
+        sheet.cell(4, col, label)
+        sheet.cell(9, col, value)
+    book.save(path)
+    book.close()
+    result = compare_row_values(path)
+    # Every row is scored, but with no cause column no row was checked as a failure-cause row.
+    assert result.status == "PASS", result.suggestions
+    assert "第6项未核对" in result.suggestions
+    assert "无空白或占位" not in result.suggestions

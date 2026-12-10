@@ -176,7 +176,9 @@ def test_same_broad_legend_is_not_an_independent_activity_type(tmp_path, monkeyp
         monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: receipt))
     result = compare_symbols(path)
     assert result.status == expected, result.suggestions
-    assert ("不能据此判符号混用" if expected == "UNABLE" else "实际工序的活动类别同为") in result.suggestions
+    # A table names the lane a symbol stands in; a page reading names the operation's own activity.
+    conflict = "“加工”栏中的工序用了不同符号" if source == "native" else "实际工序的活动类别同为"
+    assert ("不能据此判符号混用" if expected == "UNABLE" else conflict) in result.suggestions
 
 
 def write_flow_pdf(path, *tables):

@@ -10,7 +10,7 @@ from audit.contracts import EvidenceSource
 from audit.tools.read import evidence_source
 
 _IMAGE_SUFFIXES = {"JPEG": ("jpg", "jpeg"), "PNG": ("png",), "BMP": ("bmp",), "TIFF": ("tif", "tiff"), "GIF": ("gif",), "WebP": ("webp",)}
-_FORMAT_NAMES = {"PDF": "PDF文档", "ZIP": "Office文档（xlsx/docx等压缩容器）", "OLE": "Office文档（xls/doc等旧版容器）", "GIF": "GIF图像", "WebP": "WebP图像"}
+_FORMAT_NAMES = {"PDF": "PDF文档", "ZIP": "ZIP压缩容器（xlsx/docx/zip等）", "OLE": "OLE复合文档容器（xls/doc等）", "GIF": "GIF图像", "WebP": "WebP图像"}
 
 
 @dataclass(frozen=True)

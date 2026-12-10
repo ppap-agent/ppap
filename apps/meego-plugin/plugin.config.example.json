@@ -14,7 +14,7 @@
     },
     {
       "id": "REPLACE_WITH_MOBILE_NODE_CONTROL_RESOURCE_ID",
-      "entry": "./src/features/ppap_node/index.tsx"
+      "entry": "./src/features/ppap_node/mobile.tsx"
     },
     {
       "id": "REPLACE_WITH_APPROVAL_PLAN_RESOURCE_ID",

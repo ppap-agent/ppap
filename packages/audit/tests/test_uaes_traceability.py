@@ -70,19 +70,20 @@ def test_five_areas_with_signed_original(original, signed):
     assert result.evidence.used == "both"
 
 
-def test_one_empty_area_is_distinct_from_a_local_blank_or_a_placeholder(original, signed):
+def test_one_empty_area_is_distinct_from_a_local_blank_or_a_placeholder(original, monkeypatch):
     rows = form([["零件号码"]])
     position = rows.index(["工序30"])
     rows[position : position + 1] = [["工序10"], [], ["工序30"], ["TBD"], ["工序50"]]
-    signed(supplier_signature=False, supplier_seal=None)
+    read: list[str] = []
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", lambda item, fields, witness, **kwargs: read.append(item.file_url) or {})
     result = clause_1(original(rows))
     assert result.status == "NG"
-    assert all(text in result.suggestions for text in ("区域整块缺失1处（致命）", "局部空洞1处（主要）", "填占位词1处", "签署栏缺少手写签字", "尚未核实供应商有效印章"))
+    assert all(text in result.suggestions for text in ("区域整块缺失1处（致命）", "局部空洞1处（主要）", "填占位词："))
     assert any(s.excerpt == "TBD" for s in result.evidence.sources)
     (placeholder,) = [point for point in result.diagnostic_points if point.point_id.startswith("placeholder:")]
     assert placeholder.kind == "condition_failed" and placeholder.sources[0].excerpt == "TBD"
-    # Unknown seal and the unbound generic signature receipt must never project an edit here.
-    assert not result.diagnostic_complete
+    # Proved content failures end the clause: the sign-off is not read, so the points do not cover it.
+    assert not read and "签" not in result.suggestions and not result.diagnostic_complete
     assert all(json.loads(s.locator)["file_version_id"].startswith("追溯.") for s in result.evidence.sources)
 
 
@@ -97,8 +98,20 @@ def test_duplicate_headings_cannot_be_resolved_by_selecting_a_favourable_area(or
 
 
 def test_signature_evidence_alone_cannot_prove_area_content(original, signed):
-    result = clause_1(original([["供应商零件追溯"]]))
-    assert result.status == "NG" and "区域整块缺失5处" in result.suggestions
+    path = original([["供应商零件追溯"]])
+    result = clause_1(path)
+    assert result.status == "NG" and "未见区域标题5处" in result.suggestions and "致命" not in result.suggestions
+    # An untitled area's content was never inspected; it is asked to be set up under its name, not to be filled.
+    assert not any("只有标题、列头" in p.requirement for p in result.diagnostic_points)
+    # The Word original here has the title paragraph and an empty table, so there is no cell to cite.
+    if path.suffix == ".xlsx":
+        assert "表内有“基本信息”区域，并填写实质内容" in {p.requirement for p in result.diagnostic_points}
+
+
+def test_an_empty_area_points_at_its_cells_in_both_formats(original, signed):
+    result = clause_1(original(form([["零件号码"]])))
+    assert result.status == "NG" and "区域整块缺失1处（致命）" in result.suggestions
+    assert any(point.point_id.startswith("region:基本信息") and point.sources for point in result.diagnostic_points)
 
 
 def test_readable_grid_and_unknown_signature_are_separate(original, signed):
@@ -150,3 +163,33 @@ def test_pdf_table_cells_remain_locatable_on_the_original_pages(tmp_path, monkey
     cells = [json.loads(s.locator) for s in result.evidence.sources if json.loads(s.locator)["kind"] == "pdf_cell"]
     assert {loc["page"] for loc in cells} == set(range(1, len(pages) + 1))
     assert all(len(loc["bbox"]) == 4 for loc in cells)
+
+
+@pytest.mark.parametrize("printed", ["TBD", "ＴＢＤ"])
+def test_ungrouped_placeholder_quotes_the_printed_value_of_its_own_line(tmp_path, signed, printed):
+    path = tmp_path / "追溯.docx"
+    doc = Document()
+    for text in ("供应商零件追溯", f"基本信息：{printed}", "零件号 A123 批次 B01", "分供方追溯：供方批次B2", "生产过程追溯：工序30", "交付追溯：交付记录D01", "追溯状态总结：可按批次查到"):
+        doc.add_paragraph(text)
+    doc.save(path)
+
+    result = clause_1(path)
+
+    observations = [point.observation for point in result.diagnostic_points if point.point_id.startswith("placeholder:")]
+    assert observations == [f"“基本信息”标题后填的是“{printed}”"]
+    assert "tbd" not in result.suggestions
+
+
+def test_a_repeated_ungrouped_placeholder_is_one_finding_citing_both_lines(tmp_path, signed):
+    path = tmp_path / "追溯.docx"
+    doc = Document()
+    for text in ("供应商零件追溯", "基本信息：/", "零件号 A123", "基本信息：/", "分供方追溯：供方批次B2", "生产过程追溯：工序30", "交付追溯：交付记录D01", "追溯状态总结：可按批次查到"):
+        doc.add_paragraph(text)
+    doc.save(path)
+
+    result = clause_1(path)
+
+    (point,) = [point for point in result.diagnostic_points if point.point_id.startswith("placeholder:")]
+    assert len({source.locator for source in point.sources}) == 2
+    assert "填占位词：“基本信息”填“/”" in result.suggestions
+    assert "填占位词1处" not in result.suggestions

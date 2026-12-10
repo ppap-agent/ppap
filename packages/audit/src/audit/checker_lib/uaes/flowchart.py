@@ -93,8 +93,6 @@ class FlowChart:
         identification = ctx.optional_column(section.resolved, "标识")
         self.identification = [] if identification is None else [identification.header_col]
         self._drawings: list[Drawing] | None = None
-        # The original PDF page whose operations ``_pdf_marks`` found without any key-operation mark.
-        self.examined_page: int | None = None
         self.operations, self.end = self._operations()
         if not self.operations:
             raise unable(f"过程流程图“{self.sheet.title}”没有可确认的工序行，需人工复核。")
@@ -231,13 +229,14 @@ class FlowChart:
 
     # Placed drawings of a spreadsheet original.
 
-    def drawings_in(self, area: tuple[int, int, int, int]) -> bool:
-        """Pictures or shapes other than connector lines over the area (rows and columns, inclusive)."""
+    def drawings_in(self, area: tuple[int, int, int, int], *, lines: bool = False) -> bool:
+        """Pictures or shapes other than connector lines over the area (rows and columns, inclusive); with ``lines``, the
+        connector lines instead."""
         if self.pdf:
             return False
         top, left, bottom, right = area
         for drawing in self.drawings():
-            if drawing.connector:
+            if drawing.connector is not lines:
                 continue
             place = drawing.place
             if place is None or not (place[0] > bottom or place[2] < top or place[1] > right or place[3] < left):
@@ -331,7 +330,6 @@ class FlowChart:
                 inside = [span for span in spans if cell.contains(fitz.Point((span["bbox"][0] + span["bbox"][2]) / 2, (span["bbox"][1] + span["bbox"][3]) / 2))]
                 if len({bool(span["flags"] & 16 or "bold" in span["font"].lower()) for span in inside}) > 1:
                     return None
-            self.examined_page = page.number + 1
         return False
 
 

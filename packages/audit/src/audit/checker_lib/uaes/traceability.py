@@ -88,6 +88,8 @@ def _substance(value: str, header_labels: set[str], hints: tuple[str, ...]) -> b
 @dataclass
 class AreaFindings:
     missing: list[str] = field(default_factory=list)
+    # Areas whose heading was not recognised: their content was not inspected, so they are not proved empty.
+    untitled: list[str] = field(default_factory=list)
     holes: list[str] = field(default_factory=list)
     placeholders: list[str] = field(default_factory=list)
     unread: list[str] = field(default_factory=list)
@@ -156,7 +158,7 @@ class TraceTable:
             reads.include((source,))
             return (source,)
         # Word has cell locations, not spreadsheet ranges. Cite both extents of the already-inspected native region.
-        if self.format == "docx":
+        if self.format == ".docx":
             corners = tuple(dict.fromkeys(((top, left), (bottom, right))))
             return tuple(s for cell in corners for s in self.cell(reads, cell))
         return ()
@@ -176,9 +178,9 @@ class TraceTable:
             if area in present:
                 continue
             # Retain the inspected scope for negative evidence; a sheet can have only its title.
-            description = f"“{area}”（表中没有该区域）"
-            result.missing.append(description)
-            result.witnesses[description] = (area, self.region(reads, 1, 1, self.data["rows"], self.data["cols"]), f"表中没有“{area}”区域")
+            description = f"“{area}”（表中未见标题为该名称的区域）"
+            result.untitled.append(description)
+            result.witnesses[description] = (area, self.region(reads, 1, 1, self.data["rows"], self.data["cols"]), f"表中未见标题为“{area}”的区域")
         ordered = sorted(self.headings)
         for i, (row, col, area) in enumerate(ordered):
             self.cell(reads, (row, col))
@@ -202,7 +204,7 @@ class TraceTable:
             if state in {"known", "unknown_excel_error"} and placeholder(value):
                 placeholders.append(point)
                 description = f"“{area}”{self.place(point)}填“{raw}”"
-                result.witnesses[description] = (area, self.cell(reads, point), f"“{area}”中填的是占位词“{raw}”")
+                result.witnesses[description] = (area, self.cell(reads, point), f"“{area}”{self.place(point)}只填了“{raw}”")
                 result.placeholders.append(description)
             elif state != "known":
                 unknown.append(point)
@@ -219,9 +221,9 @@ class TraceTable:
             if unknown or obscured or self.format == ".xls":
                 result.unread.append(bounds + "未取得可确认的实质内容")
             else:
-                description = bounds + "只有模板、空格或占位词"
+                description = bounds + "未读到实质内容"
                 result.missing.append(description)
-                result.witnesses[description] = (area, self.region(reads, start, 1, end, self.data["cols"]), f"“{area}”只有标题、列头、空白或占位词")
+                result.witnesses[description] = (area, self.region(reads, start, 1, end, self.data["cols"]), f"“{area}”中未读到实质内容")
             return
         if unknown:
             result.unread.append(bounds + "有未能读取的单元格")
@@ -255,10 +257,10 @@ class TraceTable:
                 if hidden or self.format == ".xls":
                     result.unread.append(detail + "可能有未读取内容")
                 else:
-                    description = detail + "整" + name + "未填写"
+                    description = detail + "整" + name + "没有实质内容"
                     result.holes.append(description)
                     cell_extent = (index, min(occupied[1]), index, max(occupied[1])) if axis == 0 else (min(occupied[0]), index, max(occupied[0]), index)
-                    result.witnesses[description] = (area, self.region(reads, *cell_extent), f"“{area}”已有内容之间空了一整{name}")
+                    result.witnesses[description] = (area, self.region(reads, *cell_extent), f"“{area}”已有内容之间有一整{name}没有实质内容")
 
 
 @dataclass(frozen=True)
@@ -293,7 +295,7 @@ def read_regions(doc: Original, form: FormText, reads: OriginalReads, *, areas: 
         if not outside:
             if form.unread:
                 return LocateIssue("unknown", "原件仍有未读内容，尚未核实“供应商零件追溯”表")
-            return LocateIssue("absent", "原件中没有“供应商零件追溯”表")
+            return LocateIssue("absent", "原件中未见标题为“供应商零件追溯”的表")
         if tables or form.unread or len(form.entries) > len(outside):
             return _ungrouped(form, reads, areas)
         findings = AreaFindings(missing=list(areas))
@@ -306,17 +308,18 @@ def read_regions(doc: Original, form: FormText, reads: OriginalReads, *, areas: 
     if len({row for row, _, _ in table.headings}) != len(table.headings) or len({name for _, _, name in table.headings}) != len(table.headings):
         return LocateIssue("unknown", "追溯区域标题同行并列或重复，无法确定各区边界")
     findings = table.areas(reads)
-    if findings.missing or findings.holes:
+    if findings.untitled or findings.missing or findings.holes:
         form.cite_scope(reads.record)
         # Missing words or apparently empty lines are not established when a drawing
         # or a continuation page outside the chosen grid may contain those values.
         outside_grid = fmt == ".docx" and form.unread or fmt == ".pdf" and (form.unread or len(doc.snapshot["pages"]) > 1 and not (prepared and len(tables) == 1))
         if outside_grid:
-            for description in findings.missing + findings.holes:
+            for description in findings.untitled + findings.missing + findings.holes:
                 area = description.split("”", 1)[0] + "”"
                 message = area + "仍有未读取内容，无法确认区域或内部空洞"
                 if message not in findings.unread:
                     findings.unread.append(message)
+            findings.untitled.clear()
             findings.missing.clear()
             findings.holes.clear()
     if fmt == ".pdf" and data["coverage"].get("unresolved_pages"):
@@ -337,12 +340,24 @@ def _ungrouped(form: FormText, reads: OriginalReads, areas: dict[str, tuple[str,
             seen.add(area)
             reads.record(loc, line)
             if value and placeholder(value):
-                description = f"“{area}”填“{value}”"
+                # Quote the printed value of this one line, not its comparison form.
+                written = re.split(r"[:：﹕︓]", line, maxsplit=1)[-1].strip().rstrip(":：﹕︓")
+                description = f"“{area}”填“{written}”"
+                source = reads.record(loc, line)
+                if description in results.witnesses:
+                    # The same placeholder written again in this area is one finding citing every place.
+                    _, sources, observed = results.witnesses[description]
+                    results.witnesses[description] = (area, (*sources, source), observed)
+                    continue
                 results.placeholders.append(description)
-                results.witnesses[description] = (area, (reads.record(loc, line),), f"“{area}”中填的是占位词“{value}”")
+                results.witnesses[description] = (area, (source,), f"“{area}”标题后填的是“{written}”")
     for area in areas:
         if area not in seen:
-            (results.unread if form.unread else results.missing).append(area)
+            if form.unread:
+                results.unread.append(area)
+            else:
+                # Only the line forms above were read; the area may still be written another way.
+                results.untitled.append(f"“{area}”（未见单独成行或“名称：内容”写法的该区域标题）")
     if seen or form.unread:
-        results.unread.append("原件没有可唯一确定的五区行列边界，不能核实各区内容和内部空洞")
+        results.unread.append("未能把各区对应到一张已识别的追溯表，不能核实各区内容和内部空洞")
     return results

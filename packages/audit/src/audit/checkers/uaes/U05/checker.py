@@ -130,7 +130,7 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
         "conclusion",
         rejected,
         ("整改后复评，" if tentative else "") + _ACCEPTED.get(report.kind, _ACCEPTED[""]),
-        "结论写" + "、".join(f"“{value}”" for value in rejected) + ("，属有条件接受／临界类" if tentative else ""),
+        "结论写" + "、".join(f"“{value}”" for value in rejected),
     )
 
     def documented(*roles: str) -> bool | None:
@@ -147,13 +147,13 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
                 require(
                     grr <= limits.reject_grr,
                     passed=f"%GRR为{grr}%，不高于{limits.reject_grr}%",
-                    failed=f"{report.label}%GRR为{grr.normalize()}%，大于{limits.reject_grr}%，即使结论写可接受也按数据失真判不通过",
+                    failed=f"{report.label}%GRR为{format(grr.normalize(), 'f')}%，大于{limits.reject_grr}%，即使结论写可接受也按数据失真判不通过",
                     unknown="",
                 ),
                 "%GRR",
                 (grr,),
-                f"%GRR不高于{limits.reject_grr}%",
-                f"%GRR为{grr.normalize()}%",
+                f"%GRR不高于{limits.approved_grr}%；{limits.approved_grr}%～{limits.reject_grr}%须附本次研究的客户批准或整改说明",
+                f"%GRR为{format(grr.normalize(), 'f')}%",
                 quote="%GRR > 30%",
                 bound=("upper", limits.reject_grr),
             )
@@ -168,7 +168,7 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
                     "%GRR",
                     (grr,),
                     f"%GRR不高于{limits.approved_grr}%，或附本次研究的客户批准或整改说明",
-                    f"%GRR为{grr.normalize()}%，没有附客户批准或整改说明",
+                    f"%GRR为{format(grr.normalize(), 'f')}%，没有附客户批准或整改说明",
                     supports=("approval", "correction"),
                 )
         yield witnessed(
@@ -555,7 +555,7 @@ def clause_2(read: MsaFacts) -> Verdict:
                 for index, (candidate, matches_feature) in enumerate(readings):
                     refs = read.cited_observations(candidate, "feature", candidate.studied)
                     part_refs = read.cited_observations(candidate, "part", (part,))
-                    if matches_feature is False and operands and refs and part_refs:
+                    if not matched and matches_feature is False and operands and refs and part_refs:
                         point = condition_failure(
                             point_id=f"{key}/{part}/{feature}/{where}/{index}",
                             requirement=f"有零件号、量具名称与计划行相同，且写明所判特性“{feature}”的{label}",
@@ -667,15 +667,16 @@ def clause_3(read: MsaFacts) -> Verdict:
             sources = read.feature_witness(f"PGQP1第{row}行", name, special, gauge)
             # Each negative comparison needs both operands. An unlocated/missing study is
             # still a supply obligation, not a per-cell defect or authority to disclose a filename.
+            shown = "或".join(f"“{v}”" for v in dict.fromkeys((name, special)) if _c(v) in terms)
             for index, candidate in enumerate(same):
                 compared = read.cited_observations(candidate, "feature", candidate.studied)
                 candidate_part = read.cited_observations(candidate, "part", (part,))
-                if sources and compared and candidate_part:
+                if sources and compared and candidate_part and shown:
                     points.append(
                         condition_failure(
                             point_id=f"{part}/{row}/{name}/{gauge}/candidate/{index}",
-                            requirement=f"有零件号为{part}、载明所判特性“{name}”的Kappa独立文件（以评价者为对象）",
-                            observation=f"“{name}”用“{gauge}”判定，零件号为{part}的Kappa{_studied('所判特性', candidate.studied)}",
+                            requirement=f"有零件号为{part}、载明所判特性{shown}的Kappa独立文件（以评价者为对象）",
+                            observation=f"{shown}用“{gauge}”判定，零件号为{part}的Kappa{_studied('所判特性', candidate.studied)}",
                             sources=(*sources, *candidate_part, *compared),
                         )
                     )

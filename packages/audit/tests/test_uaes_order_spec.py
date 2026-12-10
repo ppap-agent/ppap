@@ -80,6 +80,44 @@ def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path,
         assert "第2页未能看过" in result.suggestions
 
 
+def test_blank_slot_found_before_later_pages_are_read_does_not_claim_a_full_list(tmp_path, monkeypatch):
+    path = tmp_path / "订货规范.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        for height, label in [(50, "supplier signature"), (200, "customer signature"), (350, "controlled stamp"), (500, "customer signature")]:
+            page.insert_text((50, height), label)
+        doc.new_page().insert_text((50, 50), "supplier signature")
+        doc.save(path)
+
+    def transcribe(images, prompt, schema, *, name="transcription"):
+        if name == "order_fields":
+            slot = {"kind": "supplier_slot", "label": "supplier signature", "state": "blank", "bbox": [0.07, 0.03, 0.30, 0.07]}
+            return {
+                "pages": [
+                    {
+                        "page": 1,
+                        "party_slots": "present",
+                        "seals_complete": True,
+                        "objects": [
+                            {**slot, "state": "signed"},
+                            {"kind": "customer_slot", "label": "customer signature", "state": "signed", "bbox": [0.07, 0.21, 0.30, 0.25]},
+                            {"kind": "controlled_stamp", "label": "受控", "state": "visible", "bbox": [0.07, 0.39, 0.30, 0.43]},
+                            {"kind": "customer_slot", "label": "customer signature", "state": "blank", "bbox": [0.07, 0.57, 0.30, 0.61]},
+                        ],
+                    },
+                    {"page": 2, "party_slots": "present", "seals_complete": True, "objects": [slot]},
+                ]
+            }
+        return {"visible": True}
+
+    monkeypatch.setattr("audit.checker_lib.uaes.order_spec.transcribe", transcribe)
+    result = clause_1(path)
+    assert result.status == "NG"
+    assert [point.point_id for point in result.diagnostic_points] == ["blank-slot"]
+    # Page 2 was never inventoried after the first blank slot, so the listed blanks are not the full set.
+    assert not result.diagnostic_complete
+
+
 def _unsigned_order_spec(path, pages):
     """A native order specification of `pages` pages: an internal revision table on page 1, no supplier or customer slot."""
     with fitz.open() as doc:

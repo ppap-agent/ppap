@@ -18,7 +18,7 @@ from psycopg.types.json import Jsonb
 from product.customers import CUSTOMERS, find, type_code, type_names
 from product.identity import PROVIDER_MEEGO, Principal
 from product.store.meego_approvals import Space, close_other_drafts, in_flight, lock_space
-from product.store.meego_writebacks import RESULT, audited_uids, conclusion_standing, jobs_of, stored_opinion, work_item_rounds
+from product.store.meego_writebacks import RESULT, audited_uids, conclusion_standing, items_kept, jobs_of, kept_items, stored_opinion, work_item_rounds
 
 KIND = "meego_submission"
 # A submission still preparing after this long is ended: something it waits for is not coming.
@@ -329,7 +329,10 @@ def round_outcome(product, conn, tenant_id: str, round_id: str) -> dict:
     """
     history = product._round_histories(conn, [round_id])[0]
     if opinion := stored_opinion(conn, round_id):
-        return {"conclusion": opinion["conclusion"], "supplier_items": opinion["counts"]["supplier"], "finished_at": history["updated_at"]}
+        counts = opinion["counts"]
+        # A round that did not run to its end lists nothing for the SQE, whatever its checks counted.
+        checks = 0 if opinion["conclusion"] == "INCOMPLETE" else counts.get("customer", 0) + counts.get("technical", 0)
+        return {"conclusion": opinion["conclusion"], "supplier_items": counts["supplier"], "check_items": checks, "finished_at": history["updated_at"]}
     counts = history["result_counts"]
     settings = conn.execute(
         "SELECT customer, required_types FROM product.meego_submissions WHERE round_id = %s AND tenant_id = %s AND state = 'accepted' LIMIT 1",
@@ -346,25 +349,47 @@ def round_outcome(product, conn, tenant_id: str, round_id: str) -> dict:
     supplier = counts["NG"] + missing
     undecided = counts["UNABLE"] + history["uncovered_count"] or history["has_execution_error"] or counts["ERR"] > 0
     conclusion = "INCOMPLETE" if history["execution"] == "failed" else "NG" if supplier else "UNKNOWN" if undecided else "PASS"
-    return {"conclusion": conclusion, "supplier_items": supplier, "finished_at": history["updated_at"]}
+    # How many items the SQE checks is known only from the round's own opinion.
+    return {"conclusion": conclusion, "supplier_items": supplier, "check_items": None, "finished_at": history["updated_at"]}
 
 
 def round_summary(product, conn, tenant_id: str, object_ref: str) -> dict | None:
     """The work item's latest accepted round as its PPAP control reads it. ``outcome``: "incomplete" for a finished round
     that did not run to its end (no conclusion is written for it), "complete" for any other finished one. ``settled``:
     what the round decided is kept, or its result writeback ended; until then a finished round's figures may change.
-    The conclusion itself is the field's alone."""
+    ``check_items``: how many items the SQE checks at approval, once the round's opinion is kept. The conclusion itself
+    is the field's alone."""
     row = latest_round(conn, tenant_id, object_ref)
     if row is None:
         return None
     state = {"completed": "completed", "failed": "failed"}.get(row["execution"], "running")
-    summary = {"id": str(row["id"]), "number": row["number"], "state": state, "outcome": None, "supplier_items": None, "finished_at": None, "settled": False}
+    summary = {"id": str(row["id"]), "number": row["number"], "state": state, "outcome": None, "supplier_items": None, "check_items": None, "finished_at": None, "settled": False}
     if state != "running":
         outcome = round_outcome(product, conn, tenant_id, str(row["id"]))
         # A round that failed is incomplete also when an earlier version kept another conclusion for it.
         incomplete = outcome["conclusion"] == "INCOMPLETE" or state == "failed"
-        summary.update(outcome=("incomplete" if incomplete else "complete"), supplier_items=outcome["supplier_items"], finished_at=outcome["finished_at"])
+        checks = 0 if incomplete and outcome["check_items"] is not None else outcome["check_items"]
+        summary.update(outcome=("incomplete" if incomplete else "complete"), supplier_items=outcome["supplier_items"], check_items=checks, finished_at=outcome["finished_at"])
     return summary
+
+
+def items_round(conn, round: dict | None) -> str | None:
+    """The latest round (``round_summary``) when the node control can list its items: they are kept, and its result is
+    written to the work item, so 「PPAP 审核意见」 holds this round. None otherwise (still running, not written, did not run
+    to its end, or ended before items were kept)."""
+    return round["id"] if round is not None and round["state"] != "running" and items_kept(conn, round["id"]) else None
+
+
+def round_items(conn, tenant_id: str, object_ref: str) -> dict:
+    """The supplier's items of the work item's latest round as the node control lists them, by the same test as
+    ``items_round``. Nothing is computed again: they are the copy the round's records were written from. What the SQE
+    checks is not listed: it is in 「PPAP 核对项」 in the approval node."""
+    row = latest_round(conn, tenant_id, object_ref)
+    kept = kept_items(conn, str(row["id"])) if row is not None and row["execution"] in {"completed", "failed"} else None
+    if row is None or kept is None:
+        return {"state": "none", "round": None, "groups": []}
+    sheet, number = kept
+    return {"state": "shown", "round": {"id": str(row["id"]), "number": number if number is not None else row["number"]}, "groups": sheet["groups"]}
 
 
 def writeback_state(conn, round: dict | None) -> str | None:
@@ -396,28 +421,6 @@ def materials_standing(conn, round: dict | None, current_uids: list[str]) -> dic
     standing = conclusion_standing(conn, round["id"], round["state"] != "running", current)
     round["settled"] = standing.pop("settled")
     return {"changed": audited is not None and audited != current, **standing}
-
-
-def unfixed(conn, round: dict | None, object_ref: str, files: list[dict]) -> dict | None:
-    """What the finished round asked the supplier to change that 「PPAP 资料」 (``files``: uid and name) still holds as
-    it was: ``names`` of the attachments to change that were not replaced (same uid), and ``missing``, the documents to
-    hand in, while nothing was added since. None unless the round ended 不符合 with its result written, or when its
-    opinion was kept before it named the files (a later submission audits the whole set again either way)."""
-    if round is None or round.get("outcome") != "complete" or writeback_state(conn, round) != "done":
-        return None
-    opinion = stored_opinion(conn, round["id"])
-    if not opinion or opinion.get("conclusion") != "NG" or "fix_files" not in opinion:
-        return None
-    rows = conn.execute(
-        "SELECT object_ref FROM product.file_version_sources WHERE file_version_id = ANY(%s::uuid[]) AND provider = 'meego'",
-        (opinion["fix_files"],),
-    ).fetchall()
-    kept = {ref[len(object_ref) + 1 :] for (ref,) in rows if ref.startswith(object_ref + "/")}
-    audited = audited_uids(conn, round["id"])
-    added = audited is None or not {file["uid"] for file in files} <= audited
-    missing = 0 if added else int(opinion["counts"].get("missing", 0))
-    names = [file["name"] for file in files if file["uid"] in kept]
-    return {"names": names, "missing": missing} if names or missing else None
 
 
 def in_hand_changed(conn, tenant_id: str, object_ref: str, current_uids: list[str]) -> bool:

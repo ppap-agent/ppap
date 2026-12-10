@@ -104,7 +104,7 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdic
             scope = tuple(source for sheet in history.sheets for source in history.inspected(sheet, 1, sheet.ws.max_row))
             return diagnosed(
                 history.conclude(ng, "样品阶段履历中没有可识别的履历表头，缺批次、数量、送样日期、交付目的、工程设变状态五类维度列。"),
-                condition_failure(point_id="history-header", requirement=_HISTORY_HEADER, observation="没有样品阶段履历表头", sources=scope),
+                condition_failure(point_id="history-header", requirement=_HISTORY_HEADER, observation="表名和单元格中都未见“样品提交履历”“送样履历”或“工程更改一览表”字样", sources=scope),
                 complete=True,
             )
         if carrier == CHANGE and all(not {"批次", "数量"} & header.columns.keys() for header in headers):
@@ -134,7 +134,7 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Verdic
                 scope = history.inspected(header.sheet, header.row, header.end_row)
                 return diagnosed(
                     ng(f"{where}下没有有效行。", None),
-                    condition_failure(point_id=f"{header.sheet.title}:{header.row}:records", requirement=_RECORDS, observation="表头下没有送样记录", sources=scope),
+                    condition_failure(point_id=f"{header.sheet.title}:{header.row}:records", requirement=_RECORDS, observation="表头下没有有效行", sources=scope),
                     complete=True,
                 )
             problems = []

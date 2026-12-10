@@ -2,7 +2,7 @@
 // PPAP checks and fixes what it can (the customer's rules and required files, the fields); the rest is done in Feishu
 // Project and only described. Every request carries a fresh auth code; no session.
 import { Banner, Button, Checkbox, Empty, Form, List, Select, Spin, Tag, Typography } from '@douyinfe/semi-ui';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { pluginId, PPAP_API_URL } from '../../shared/config';
 import { toast, useReturn } from '../../shared/feedback';
 import { mountEntry } from '../../shared/mount-entry';
@@ -34,12 +34,24 @@ const statusTag: Record<Status, ReactNode> = {
   todo: <Tag color="orange" type="light">待处理</Tag>,
   manual: <Tag color="grey" type="light">需手动</Tag>,
 };
-// What only Feishu Project can do; PPAP cannot check it yet.
-const MANUAL = [
-  { title: '节点表单', text: '在供应商交资料的节点表单里，依次放「PPAP 资料」字段、「PPAP 预审」控件和「PPAP 审核意见」字段。' },
-  { title: '流转条件', text: '给这个节点设完成条件：「PPAP 审核结论」为 符合、待审核 或 人工放行。' },
-  { title: '结论字段权限', text: '「PPAP 审核结论」只给 SQE 和空间管理员编辑，供应商只读。' },
-  { title: 'SQE 必填结论', text: '在 SQE 审批节点的「节点流转 → 节点必填字段」里选「整体完成结论」。' },
+// What only Feishu Project can do; PPAP cannot check it, only describe it. Each step on a line of its own.
+const MANUAL: { title: string; steps: string[] }[] = [
+  { title: '交资料节点表单', steps: [
+    '在供应商交资料的节点表单里，依次放「PPAP 资料」字段和「PPAP 预审」控件。不放「PPAP 审核意见」和「PPAP 审核结论」。',
+    '给这个节点加一个到达事件，把「PPAP 资料」的编辑权限放开给供应商角色和空间管理员。',
+  ] },
+  { title: '流转条件', steps: [
+    '给这个节点设完成条件：「PPAP 审核结论」为 符合、待审核 或 人工放行。',
+    '失败提示写：「PPAP 审核结论」为符合、待审核或人工放行时才能完成。请在「PPAP 预审」里提交预审，按列出的各项改好后再提交。',
+  ] },
+  { title: '结论字段权限', steps: ['「PPAP 审核结论」只给 SQE 和空间管理员编辑，供应商只读。'] },
+  { title: 'SQE 审批节点', steps: [
+    '节点表单依次放「PPAP 审核结论」「PPAP 核对项」「PPAP 资料」。',
+    '「节点流转 → 节点必填字段」里选「整体完成结论」。',
+    '打开整体完成意见，SQE 在那里写逐项核对结论。',
+    '加一个到达事件，把「PPAP 资料」限制为只有空间管理员能改。',
+  ] },
+  { title: '详情页', steps: ['工作项详情的 PPAP 分组改为单栏，依次放「PPAP 审核结论」「PPAP 审核意见」，不放「PPAP 资料」。'] },
 ];
 
 async function request(space: string, type: string | null, change: Change = {}): Promise<Plan> {
@@ -222,7 +234,10 @@ function Configuration() {
       action: fields.fixable && <Button theme="solid" type="primary" loading={busy === 'apply'} disabled={busy !== null}
         onClick={() => void run(plan.work_item_type_key, { apply: true })}>补齐字段</Button>,
     },
-    ...MANUAL.map(row => ({ ...row, status: 'manual' as Status })),
+    ...MANUAL.map(({ title, steps }) => ({
+      title, status: 'manual' as Status,
+      text: <Text type="tertiary">{steps.map((step, i) => <Fragment key={i}>{i > 0 && <br />}{step}</Fragment>)}</Text>,
+    })),
   ];
 
   return <main className="ppap-page ppap-configuration">

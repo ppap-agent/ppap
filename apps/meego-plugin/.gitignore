@@ -11,3 +11,5 @@ plugin.config.json
 .plugin.config.json.keep
 # Written by `lpm local-config set` when pushing points; `lpm check diff` reads it.
 point.config.local.json
+# Code templates `lpm update` downloads while it pulls points; removed when it finishes, left behind when it fails.
+.template/

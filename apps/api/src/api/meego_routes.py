@@ -6,7 +6,8 @@ enterprise the space is registered to, and Feishu Project checks each read and w
 A supplier asks for a pre-audit with one command; the server prepares and confirms it, and a space administrator's
 approval, optionally up to a number of PPAP points, decides whether it is accepted. Nothing is submitted once the
 node the control sits in is done or the work item has ended. Each round's opinion, conclusion (none for a round that
-did not run to its end) and one comment are written back to the work item. Feishu Project's own events tell the server
+did not run to its end), what the SQE checks at approval and one comment are written back to the work item, and the
+node control lists the round's items as they were written. Feishu Project's own events tell the server
 when a work item's 「PPAP 资料」 changed, so a conclusion that no longer speaks for them is cleared.
 """
 
@@ -23,14 +24,15 @@ from contextlib import contextmanager
 import psycopg
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
+from product.customers import type_names
 from product.feishu_usage import AUDIT_COST_PER_FILE
 from product.identity import Session
 from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item
 from product.meego_configuration import MeegoConfiguration
-from product.meego_fields import CONCLUSION, LEGACY_UNKNOWN_OPTION, MATERIAL, RESERVED, active_options, option_color
-from product.meego_writeback import Steps, comment_marks, comment_text, materials_text, mention, open_mark, open_text, opinion_marks, run
-from product.opinion_sheet import incomplete_markdown, inert
+from product.meego_fields import CHECKS, CONCLUSION, LEGACY_UNKNOWN_OPTION, MATERIAL, RESERVED, active_options, option_color
+from product.meego_writeback import Steps, checks_marks, comment_marks, comment_text, materials_text, mention, open_mark, open_text, opinion_marks, run
+from product.opinion_sheet import incomplete_markdown, inert, render, render_checks, sheet_from_json, sheet_json
 from product.store import meego_submissions as submissions
 from product.store import meego_writebacks
 from product.store.durations import audit_duration_estimate
@@ -467,13 +469,16 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     @app.get(item_base + "/summary", include_in_schema=False)
     def meego_summary(project_key: str, work_item_type_key: str, work_item_id: str, request: Request, node_id: str | None = None) -> JSONResponse:
         """What the work item's PPAP control shows: the latest submission and round, the node it sits in, the conclusion
-        field and whether to submit."""
+        field and whether to submit; the document types to hand in, and which round's items it can list (``/items``)."""
         context = read_item(request, project_key, work_item_type_key, work_item_id)
         if isinstance(context, JSONResponse):
             return context
         principal, client, user_key, item, material = context
         standing = item_standing(principal, request.state.meego_binding, item, material, node_of(client, user_key, item, as_node(node_id)))
-        standing.pop("settings")
+        settings = standing.pop("settings")
+        # Their names only, in the order the customer's type set lists them (as they were saved).
+        names = type_names()
+        standing["required_documents"] = [names.get(code, code) for code in (settings or {}).get("required_types", ())]
         uids = [file["uid"] for file in material["files"]]
         round, submission = standing["round"], standing["submission"]
         with store._conn() as conn:
@@ -482,8 +487,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # A submission preparing or waiting whose files changed since it read them will not be accepted as it is.
             standing["materials"]["submission_changed"] = submissions.in_hand_changed(conn, principal.tenant_id, item.object_ref(), uids)
             standing["writeback"] = submissions.writeback_state(conn, round)
-            # What the last round asked to change that is still as it was: the control asks before auditing it again.
-            standing["materials"]["unfixed"] = submissions.unfixed(conn, round, item.object_ref(), material["files"])
+            standing["items_round"] = submissions.items_round(conn, round)
             # How long an audit takes here, only while one is on its way.
             on_its_way = (round or {}).get("state") == "running" or (submission or {}).get("state") == "preparing"
             measured = audit_duration_estimate(conn, principal.tenant_id) if on_its_way else None
@@ -495,6 +499,18 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         # (nor wrote its own), or the materials changed since and nothing cleared it for them.
         standing["field_stale"] = bool(shown is not None and standing["round"] is not None and (not facts["established"] or (facts["changed"] and not facts["cleared_for_current"])))
         return JSONResponse(standing, headers={"Cache-Control": "private, no-store"})
+
+    @app.get(item_base + "/items", include_in_schema=False)
+    def meego_items(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
+        """The latest round's supplier items as its records were written from them: grouped by file and numbered.
+        Whoever may read the work item reads them, as for ``/summary``; nothing is computed again."""
+        context = read_item(request, project_key, work_item_type_key, work_item_id)
+        if isinstance(context, JSONResponse):
+            return context
+        principal, _, _, item, _ = context
+        with store._conn() as conn:
+            listed = submissions.round_items(conn, principal.tenant_id, item.object_ref())
+        return JSONResponse(listed, headers={"Cache-Control": "private, no-store"})
 
     @app.post(item_base + "/submissions", include_in_schema=False)
     def meego_submit(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
@@ -605,6 +621,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             [
                 ("clear", lambda user_key: steps.clear(user_key, remember)),
                 ("opinion", lambda user_key: steps.text(user_key, open_text(number), [open_mark(number)])),
+                ("checks", lambda user_key: steps.text(user_key, open_text(number), [open_mark(number)], CHECKS, "checks")),
             ],
             plan["writers"],
             receipts,
@@ -614,7 +631,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     def write_materials(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, state: dict) -> dict:
         """Feishu Project said 「PPAP 资料」 changed. Read them as a space administrator: when they are no longer the files
         the round audited, 「PPAP 审核结论」 is cleared, 人工放行 too (it was given for those files), and 「PPAP 审核意见」
-        opens by saying the materials changed after the round. Nothing else is written."""
+        and 「PPAP 核对项」 open by saying the materials changed after the round. Nothing else is written."""
         steps = Steps(client, item, job["round_id"], meego_writebacks.MATERIALS)
         receipts = dict(job.get("steps") or {})
 
@@ -629,21 +646,38 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # Cleared for exactly these files already: whatever the field holds now a person set since.
             return {"state": "written", "reason": "materials_cleared"}
         number, seen = state["number"], hashlib.sha256("\n".join(current).encode()).hexdigest()[:32]
-        done = run([("release", lambda user_key: steps.release(user_key, seen)), ("notice", lambda user_key: steps.notice(user_key, number, seen))], plan["writers"], receipts, save)
+        done = run(
+            [
+                ("release", lambda user_key: steps.release(user_key, seen)),
+                ("notice", lambda user_key: steps.notice(user_key, number, seen)),
+                ("checks_notice", lambda user_key: steps.notice(user_key, number, seen, CHECKS, "checks_notice")),
+            ],
+            plan["writers"],
+            receipts,
+            save,
+        )
         if done["state"] == "written":
             meego_writebacks.note(store, job, {"cleared": current})
         return done
 
     def write_result(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, state: dict) -> dict:
-        """The round ended: its opinion, its conclusion (none for a round that did not run to its end), then one comment
-        telling the submitter."""
+        """The round ended: its record and what the SQE checks, its conclusion (none for a round that did not run to its
+        end), then one comment telling the submitter.
+
+        The round's items are computed once and kept with its facts (``payload.sheet``); every later attempt renders the
+        records from them, so what is written, and what the node control lists, never changes with a release."""
         round_id, number = job["round_id"], state["number"]
         opened = meego_writebacks.close_open(store, round_id)
         kept = job.get("opinion")
-        opinion = None
-        if not (kept or {}).get("unavailable"):
+        conclusion, markdown, checks, fixes = "INCOMPLETE", incomplete_markdown(number), incomplete_markdown(number), 0
+        if kept and isinstance(job.get("sheet"), dict) and not kept.get("unavailable"):
+            sheet = sheet_from_json(job["sheet"])
+            conclusion, markdown, checks, fixes = kept["conclusion"], render(sheet, kept["summary"]), render_checks(number, sheet), kept["counts"]["supplier"]
+        elif not (kept or {}).get("unavailable"):
+            # First computed here, or kept before its items were (then computed again from the kept facts).
             try:
                 opinion, facts = meego_writebacks.round_opinion(store, job["tenant_id"], round_id, plan, number, kept)
+                conclusion, markdown, checks, fixes = opinion.conclusion, opinion.markdown, opinion.checks_markdown, opinion.counts["supplier"]
             except psycopg.Error:
                 raise
             except Exception:
@@ -651,12 +685,16 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 # end as far as the work item is concerned: no conclusion, and the supplier submits again. Kept as
                 # such, so a later attempt writes the same and the control reads the same.
                 emit("meego_opinion_unavailable", level=logging.WARNING, execution=state["execution"])
-                facts = {"number": number, "conclusion": "INCOMPLETE", "counts": {"supplier": 0, "customer": 0, "technical": 0, "files": 0}, "unavailable": True}
+                opinion, facts = None, {"number": number, "conclusion": "INCOMPLETE", "counts": {"supplier": 0, "customer": 0, "technical": 0, "files": 0}, "unavailable": True}
             if "opinion" not in job:
-                meego_writebacks.note(store, job, {"opinion": facts})
-        conclusion = opinion.conclusion if opinion is not None else "INCOMPLETE"
-        markdown = opinion.markdown if opinion is not None else incomplete_markdown(number)
-        fixes = opinion.counts["supplier"] if opinion is not None else 0
+                sheet_kept = {"sheet": sheet_json(opinion.sheet)} if opinion is not None and opinion.sheet is not None else {}
+                meego_writebacks.note(store, job, {"opinion": facts, **sheet_kept})
+            elif kept and opinion is not None and opinion.sheet is not None:
+                # Its facts were kept by an earlier release, its items were not: they are kept now, beside the facts
+                # (left as they are), and this attempt renders as every later one will.
+                meego_writebacks.note(store, job, {"sheet": sheet_json(opinion.sheet)})
+                sheet = sheet_from_json(job["sheet"])
+                conclusion, markdown, checks, fixes = kept["conclusion"], render(sheet, kept["summary"]), render_checks(number, sheet), kept["counts"]["supplier"]
         steps = Steps(client, item, round_id, meego_writebacks.RESULT)
         receipts = dict(job.get("steps") or {})
         latest = state["latest"]
@@ -692,6 +730,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             text = (f"**{materials_text(number)}**\n\n" if changed() else "") + markdown
             return steps.text(user_key, text, opinion_marks(number))
 
+        def checks_text(user_key: str) -> dict:
+            # A work item without 「PPAP 核对项」 (「补齐字段」 adds it) gets nothing here: the step counts as done and
+            # 「PPAP 审核意见」 stays the supplier's record.
+            text = (f"**{materials_text(number)}**\n\n" if changed() else "") + checks
+            return steps.text(user_key, text, checks_marks(number), CHECKS, "checks")
+
         def conclude(user_key: str) -> dict:
             # A conclusion speaks for the files the round audited, and only once it ran to its end.
             return steps.withhold(user_key, baseline) if changed() or conclusion == "INCOMPLETE" else steps.conclusion(user_key, conclusion, baseline)
@@ -701,6 +745,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             [
                 ("materials", lambda user_key: steps.materials(user_key, plan["audited"])),
                 ("opinion", opinion_text),
+                ("checks", checks_text),
                 ("conclusion", conclude),
                 ("comment", comment),
             ]

@@ -1,7 +1,7 @@
 import pytest
 from product.meego_fields import LEGACY, REPORT, STANDARDS, missing_options
 
-material, conclusion, opinion = STANDARDS
+material, conclusion, opinion, checks = STANDARDS
 
 
 @pytest.mark.parametrize(
@@ -20,6 +20,9 @@ material, conclusion, opinion = STANDARDS
         (opinion, [{"field_type_key": "multi_text", "field_name": "PPAP 审核意见"}], "ready"),
         (opinion, [{"field_type_key": "text", "field_name": "PPAP 审核意见"}], "conflict"),
         (opinion, [{"field_type_key": "multi_text", "field_name": "审核意见"}], "missing"),
+        (checks, [{"field_type_key": "multi_text", "field_name": "PPAP 核对项"}], "ready"),
+        # The SQE's record is never taken for the supplier's, nor the other way round.
+        (checks, [{"field_type_key": "multi_text", "field_name": "PPAP 核对项", "field_alias": "ppap_opinion"}], "conflict"),
     ],
 )
 def test_exact_role_and_type_not_any_attachment_or_duplicate_name(spec, fields, expected):
@@ -28,7 +31,7 @@ def test_exact_role_and_type_not_any_attachment_or_duplicate_name(spec, fields, 
 
 def test_fields_of_earlier_versions_are_reserved_and_never_created():
     assert REPORT in LEGACY and not set(LEGACY) & set(STANDARDS)
-    assert [standard.name for standard in STANDARDS] == ["PPAP 资料", "PPAP 审核结论", "PPAP 审核意见"]
+    assert [standard.name for standard in STANDARDS] == ["PPAP 资料", "PPAP 审核结论", "PPAP 审核意见", "PPAP 核对项"]
     assert [standard.name for standard in LEGACY] == ["PPAP 审核报告", "PPAP 意见表", "PPAP 轮次"]
 
 

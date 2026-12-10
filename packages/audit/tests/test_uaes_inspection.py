@@ -5,7 +5,7 @@ import json
 import pytest
 from audit.checkers.uaes.U01.checker import clause_1, clause_2, clause_3, clause_4
 from audit.contracts import GroupContextInput
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 TITLES = ("尺寸报告", "材料报告", "功能报告", "可靠性报告")
 
@@ -51,6 +51,17 @@ def test_all_four_reports_require_conforming_results_and_supplier_signatures(tmp
     signed = clause_3(path)
     assert signed.status == "NG" and all(title in signed.suggestions for title in TITLES)
     assert all(json.loads(source.locator)["file_version_id"] == path.name for source in signed.evidence.sources)
+
+
+def test_missing_reports_alone_complete_the_signature_diagnosis(tmp_path):
+    path = original(tmp_path, TITLES[:2])
+    book = load_workbook(path)
+    for sheet in book.worksheets:
+        sheet["B3"] = None
+    book.save(path)
+    checked = clause_3(path)
+    assert checked.status == "NG" and "缺少功能报告、可靠性报告" in checked.suggestions
+    assert checked.diagnostic_complete
 
 
 def test_a_missing_report_and_a_measured_defect_are_both_reported(tmp_path):

@@ -22,3 +22,8 @@ def test_field_reads_keep_one_witness_scope_and_distinguish_missing_from_unknown
     assert form.failed == ["明确空栏为空", "缺少确认未设栏字段"]
     assert form.unknown == ["原件未核实"]
     assert events == [("value", "0"), ("blank", "空白"), ("choice", "B")]
+
+
+def test_a_hollow_box_is_stated_as_what_was_written_not_as_blank():
+    read = filled({"present": True, "value": "☐"}, "零件名称", blank={"□", "☐"})
+    assert read.satisfied is False and read.reason == "零件名称只填了“☐”" and read.excerpt == "☐"

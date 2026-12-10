@@ -892,3 +892,15 @@ def test_existing_header_with_unread_value_is_not_a_proven_missing_identity_fiel
     root, dependent = clause_1(plan, batch), clause_6(plan, batch)
     assert (root.status, dependent.status) == ("NG", "UNABLE")
     assert not root.diagnostic_points and not dependent.diagnostic_points
+
+
+def test_a_report_count_shortfall_does_not_point_at_another_characteristics_study(tmp_path):
+    """The shortfall is the number of matching studies; a study of another characteristic is not its counterexample."""
+    plan = [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "F1-0042", "6.5–6.8 mm", "卡尺", "A1", "GR&R"], [2, "F1-0042", "6.5–6.8 mm", "卡尺", "A2", "GR&R"]]
+
+    def study(parameter):
+        return [["重复性与再现性"], ["零件号", "F1-0042"], ["量具名称", "卡尺"], ["测量参数(mm)", parameter], ["参数规格(mm)", "+0.2/−0.1"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]
+
+    outcome = clause_2(source(tmp_path, "measurement", [("计划", plan), ("统计1", study("6.6")), ("统计2", study("9.6"))]))
+    assert outcome.status == "NG" and "同类量具报告份数不足" in outcome.suggestions
+    assert not any(point.point_id.startswith("卡尺/F1-0042/") for point in outcome.diagnostic_points)

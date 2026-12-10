@@ -36,8 +36,10 @@ def filled(raw: Mapping[str, Any], label: str, *, blank: Collection[str], empty:
     value = raw.get("value")
     if not isinstance(value, str):
         return FieldRead(None, reason=label)
-    if not value.strip() or value.strip() in blank:
+    if not value.strip():
         return FieldRead(False, reason=f"{label}为空", excerpt=value or "空白")
+    if value.strip() in blank:
+        return FieldRead(False, reason=f"{label}只填了“{value.strip()}”", excerpt=value)
     if compact(value) in empty:
         return FieldRead(False, reason=f"{label}填“{value.strip()}”，未填写内容", excerpt=value)
     return FieldRead(True, value, excerpt=value)

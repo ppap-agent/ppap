@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 from audit.checker_lib.uaes.diagnostic_sites import native_pdf_locator
 from audit.checker_lib.uaes.flowchart import placed_drawings
 from audit.checker_lib.uaes.identity import pair_identity
-from audit.checker_lib.uaes.resources import combine
+from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS, combine
 from audit.checker_lib.uaes.resources import flowchart as flow_resources
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
@@ -164,6 +164,12 @@ class DrawingRead:
     reviewed_scope: str | None = None
     visual: bool = False
     examined: tuple[EvidenceSource, ...] = ()
+    # Some drawing layer was not read (no flow sheet located, drawings on another sheet, or text not anchored to a cell).
+    partial: bool = False
+
+
+# The cells read of a sheet larger than the read extent.
+READ_EXTENT = f"各工作表前{WHOLE_SHEET_ROWS}行、前{WHOLE_SHEET_COLS}列的单元格"
 
 
 class SymbolRegion(BaseModel):
@@ -195,6 +201,8 @@ class SymbolPage(BaseModel):
     operations: list[OperationRegion]
     legend: list[DefinitionRegion]
     standard_references: list[SymbolRegion]
+    # Set only when the model read the whole page's legend; a legend completed from the text layer has no such witness.
+    _legend_scope: EvidenceSource | None = PrivateAttr(default=None)
 
 
 SYMBOL_PROMPT = (
@@ -519,7 +527,8 @@ class Chart(TableRead):
 
     def node_annotations(self, ctx: RuleContext):
         """Text written in the drawing layer of each flow chart sheet. A drawing layer that cannot be read leaves the chart
-        not completely read, so a missing node then stays open."""
+        not completely read, so a missing node then stays open. Text in a drawing not anchored to cells, drawings on any
+        other sheet, or no flow sheet at all leave the drawing layer partly unread."""
         path = Path(str(self.doc.path))
         suffix = path.suffix.lower()
         if suffix not in {".xlsx", ".xlsm", ".xls"}:
@@ -533,14 +542,21 @@ class Chart(TableRead):
                     # copy carries the same shapes and text on the same cells.
                     source = str(Path(folder) / "drawings.xlsx")
                     Path(source).write_bytes(self.printable())
-                for sheet in Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE) if ctx.workbook is not None else []:
+                flows = Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE) if ctx.workbook is not None else []
+                titles = {sheet.title for sheet in flows}
+                partial = not flows or any(placed_drawings(source, ws.title) for ws in (ctx.workbook.worksheets if ctx.workbook else ()) if ws.title not in titles)
+                for sheet in flows:
                     for drawing in placed_drawings(source, sheet.title):
-                        if drawing.place is None or not drawing.text.strip():
+                        if not drawing.text.strip():
+                            continue
+                        if drawing.place is None:
+                            partial = True
                             continue
                         row, col, _, _ = drawing.place
                         note = drawing.text.strip()
                         disposition = bool(re.fullmatch(r"不(?:合格|良)(?:品|件)(?:处理|处置|隔离|返工|返修|报废)", compact(note)))
                         found.append((f"“{sheet.title}”{get_column_letter(col)}{row}处流程图标注", note, (sheet, row, col), disposition))
+                self.__dict__["_drawings_partial"] = partial
         except _UNREAD:
             self.__dict__["_drawings_unread"] = True
         yield from found
@@ -600,9 +616,14 @@ class Chart(TableRead):
                     visual=True,
                 )
             )
+        # Only the drawing layer actually read is named; cells beyond the read extent are not said read.
+        partial = bool(self.__dict__.get("_drawings_partial"))
+        whole = all(sheet_extent(Sheet(ctx, ws)) == (ws.max_row, ws.max_column) for ws in ctx.workbook.worksheets) if ctx.workbook else True
+        cells = ("已读完各工作表单元格" if partial else "已读完流程图单元格") if whole else "已读" + READ_EXTENT
         if pages:
-            return DrawingRead(reviewed_scope=f"已读完流程图全部工序、单元格与绘图层标注，并逐页看过流程图原图（共{len(pages)}页）", visual=True, examined=tuple(examined))
-        return DrawingRead(reviewed_scope="已读完流程图全部工序、单元格与绘图层（流程图页没有图形）")
+            layer = "" if partial else "与绘图层标注"
+            return DrawingRead(reviewed_scope=f"{cells}{layer}，并逐页查看流程图原图中的不合格分支箭头（共{len(pages)}页）", visual=True, examined=tuple(examined), partial=partial)
+        return DrawingRead(reviewed_scope=cells + ("" if partial else "与绘图层（流程图页没有图形）"), partial=partial)
 
     def inspect_page_drawings(self, path: Path) -> DrawingRead:
         """Every page of a PDF flow chart looked at for a disposition branch. Its text layer and tables were already read
@@ -649,7 +670,8 @@ class Chart(TableRead):
                     visual=True,
                 )
             )
-        return DrawingRead(reviewed_scope=f"已读完原件全部{len(pages)}页的工序与文字，并逐页看过原图（共{len(pages)}页）", visual=True, examined=tuple(examined))
+        scope = f"已读原件各页的表格与文字行（含流程符号或作业指导引用的文字行未计入），并逐页查看原图中的不合格分支箭头（共{len(pages)}页）"
+        return DrawingRead(reviewed_scope=scope, visual=True, examined=tuple(examined))
 
     def version(self) -> str:
         return str((self.target.file_metadata or {}).get("file_version_id") or self.target.audit_id)

@@ -380,3 +380,30 @@ def test_named_release_covers_warrant_result_only_for_the_customer_and_part(tmp_
     monkeypatch.setattr(warrant, "read_releases", release)
     result = warrant.clause_6(doc, batch)
     assert result.status == status, result.suggestions
+
+
+def test_unread_reason_selection_is_one_open_point(tmp_path, monkeypatch):
+    # The unread 其它 box adds no second point with the same id beside an already unread selection (PSW:4).
+    doc = warrant_pdf(tmp_path / "form.pdf")
+    facts = {"reason_for_submission": checked(("首次", None), ("其它", None)), "reason_other_text": {"present": True, "value": ""}}
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", reply(facts))
+    result = warrant.clause_4(doc)
+    assert result.status == "UNABLE"
+    assert [point.point_id for point in result.diagnostic_points] == ["reason_for_submission"]
+
+
+def test_a_proved_field_failure_does_not_open_the_explanation_reference(tmp_path, monkeypatch):
+    doc = warrant_pdf(tmp_path / "form.pdf")
+    facts = {
+        **{k: {"present": True, "value": "A-1"} for k in IDENTITY},
+        "weight": {"present": True, "value": "1.00 kg"},
+        "safety_government_regulation": checked(("是", True), ("否", True)),
+        "purchase_order": {"present": False},
+        "tooling_number": {"present": False},
+        "explanation": {"present": True, "value": "见附页1"},
+    }
+    opened: list[str] = []
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", reply(facts))
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.WarrantFacts.read_reference", lambda self, value: opened.append(value))
+    result = warrant.clause_1(doc)
+    assert result.status == "NG" and not opened and not result.diagnostic_complete

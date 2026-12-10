@@ -143,7 +143,43 @@ def test_two_columns_for_one_role_are_not_resolved_by_first_matching_heading(tmp
     assert "未能唯一定位该类生产资源列" in item.suggestions
 
 
-def test_independent_header_history_and_drawing_failures_are_retained_together(tmp_path):
+def test_production_heading_sharing_the_first_column_is_not_reported_as_absent(tmp_path):
+    from audit.checkers.uaes.U08.checker import clause_1
+
+    for heading in ("机器/装置/夹具/工装", "设备/工装"):
+        rows = [("", "", heading), ("工序名称/操作描述", "评价/测量技术", "生产设备"), ("清洗", "目视", None), ("车削", "量规", "车床")]
+        item = clause_1(_submit_workbook(tmp_path / "plan.xlsx", [("控制计划", rows)]))
+        assert item.status == "NG"
+        assert "未另设该类生产资源列" in item.suggestions and "表头未见列名恰为该类登记写法的生产资源列" not in item.suggestions
+        (point,) = item.diagnostic_points
+        assert "在同一列" in point.observation and "未见" not in point.observation
+        # The first way's column is named by its kind, not by a heading the original may not use.
+        assert "“机器/装置/夹具/工装”" not in point.observation
+
+
+def test_differing_header_contents_are_not_called_missing_cells(tmp_path):
+    from audit.checkers.uaes.U08.checker import clause_6
+
+    rows = [("零件名称", "弹簧", "零件名称", "压簧"), ("零件号", "TX-42"), ("控制计划编号", "CP-001"), ("供应商名称", "某公司"), ("供应商代码", "S01")]
+    rows += [("编制人", "张三"), ("版本号", "A"), ("创建日期", "2026-05-22"), ("工序名称/操作描述", "评价/测量技术"), ("铆接", "量规")]
+    item = clause_6(_submit_workbook(tmp_path / "plan.xlsx", [("控制计划", rows), ("变更履历", [("日期", "变更内容"), ("2026-05-22", "初版")])]))
+    assert item.status == "NG"
+    assert "零件名称（多处写有不同内容）" in item.suggestions
+    assert "没有字段格" not in item.suggestions and "补齐" not in item.suggestions
+
+
+def test_differing_plan_numbers_are_not_called_unfilled(tmp_path):
+    from audit.checkers.uaes.U08.checker import clause_6
+
+    rows = [("零件名称", "弹簧"), ("零件号", "TX-42"), ("控制计划编号", "CP-A01", "控制计划编号", "CP-A02"), ("供应商名称", "某公司"), ("供应商代码", "S01")]
+    rows += [("编制人", "张三"), ("版本号", "A"), ("创建日期", "2026-05-22"), ("工序名称/操作描述", "评价/测量技术"), ("铆接", "量规")]
+    item = clause_6(_submit_workbook(tmp_path / "plan.xlsx", [("控制计划", rows), ("变更履历", [("日期", "变更内容"), ("2026-05-22", "初版")])]))
+    assert item.status == "NG"
+    assert "控制计划编号（多处写有不同内容）" in item.suggestions
+    assert "视为未填）" not in item.suggestions and "补齐" not in item.suggestions
+
+
+def test_independent_header_and_history_failures_are_retained_together(tmp_path):
     from audit.checkers.uaes.U08.checker import clause_6
 
     book = Workbook()
@@ -157,15 +193,11 @@ def test_independent_header_history_and_drawing_failures_are_retained_together(t
 
     item = clause_6(source)
     assert item.status == "NG"
-    assert "独立表头字段缺失" in item.suggestions
-    assert "没有可用的独立变更履历记录" in item.suggestions
-    assert "未提交图纸独立文件" in item.suggestions
-    assert (
-        any(p.kind in {"missing_document", "wrong_document"} for p in item.diagnostic_points)
-        and next(p.document for p in item.diagnostic_points if p.kind == "missing_document") == "图纸"
-        and next(p.part_number for p in item.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == "TX-42"
-    )
+    assert "独立表头字段未见以登记标签命名的字段格或视为未填" in item.suggestions
+    assert "未读到变更履历；表头日期不能替代最后一条变更日期" in item.suggestions
     assert {"change-history", "header:编制人"} <= {point.point_id for point in item.diagnostic_points}
+    # The proved failures end the reading: the drawing (items 3 and 4) is not looked for, so the diagnosis stays open.
+    assert "图纸" not in item.suggestions and not item.diagnostic_complete
 
 
 def _submit_workbook(path, sheets):
@@ -197,11 +229,11 @@ def test_unreadable_continuation_does_not_erase_two_failed_resource_alternatives
     assert item.status == expected
     assert "续页控制计划" in item.suggestions
     if expected == "NG":
-        assert "机加工" in item.suggestions and "无该类生产资源列" in item.suggestions
+        assert "机加工" in item.suggestions and "表头未见列名恰为该类登记写法的生产资源列" in item.suggestions
         assert any(json.loads(source.locator).get("cell") == "B2" and source.excerpt == "" for source in item.evidence.sources)
 
 
-def test_technical_drawing_failure_keeps_error_and_includes_proved_independent_defects(tmp_path):
+def test_proved_independent_defects_leave_a_broken_drawing_unopened(tmp_path):
     from audit.checkers.uaes.U08.checker import clause_6
 
     plan = _submit_workbook(
@@ -211,9 +243,9 @@ def test_technical_drawing_failure_keeps_error_and_includes_proved_independent_d
     drawing = tmp_path / "drawing.xlsx"
     drawing.write_bytes(b"partial upload")
     item = clause_6(plan, _same_round(图纸=drawing))
-    assert item.status == "ERR"  # The incomplete technical check still prevents sign-off.
-    assert "图纸身份或日期核查未完成" in item.suggestions and "已核实不符合" in item.suggestions
-    assert "独立表头字段缺失" in item.suggestions and "没有可用的独立变更履历记录" in item.suggestions
+    assert item.status == "NG" and not item.diagnostic_complete  # proved before the drawing would be opened
+    assert "图纸身份或日期核查未完成" not in item.suggestions
+    assert "独立表头字段未见以登记标签命名的字段格或视为未填" in item.suggestions and "未读到变更履历；表头日期不能替代" in item.suggestions
     assert not any(p.kind in {"missing_document", "wrong_document"} for p in item.diagnostic_points) and "未提交图纸" not in item.suggestions
 
 
@@ -250,8 +282,41 @@ def test_cross_document_gaps_survive_unreadable_independent_peer(tmp_path, fault
     for check, expected_value in ((clause_7, "抛丸"), (clause_8, "孔径 30±0.1")):
         item = check(plan, batch)
         assert item.status == ("UNABLE" if covered else "NG"), item.suggestions
-        assert "PFMEA" in item.suggestions and "需人工复核" in item.suggestions
+        # A gap proved in the flow chart ends the reading: a PFMEA whose table is unreadable is then never opened.
+        assert ("PFMEA" in item.suggestions and "需人工复核" in item.suggestions) == (covered or fault == "unreadable-identity")
         if not covered:
+            assert not item.diagnostic_complete
             assert expected_value in item.suggestions
-            assert "未在控制计划工序名称/操作描述列出现" in item.suggestions or "配对不上" in item.suggestions
+            assert "工序名称/操作描述中未读到以下工序" in item.suggestions or "配对不上" in item.suggestions
             assert any(json.loads(source.locator).get("file_version_id") == "flow" and source.excerpt == expected_value for source in item.evidence.sources)
+
+
+def test_a_name_starting_with_a_negating_character_is_never_said_to_be_unread(tmp_path):
+    from audit.checkers.uaes.U08.checker import clause_7
+
+    part = ("零件号", "TX-42")
+    plan = _submit_workbook(tmp_path / "plan.xlsx", [("生产控制计划", [part, ("工序名称/操作描述", "评价/测量技术", "产品特性"), ("不合格品处理", "目视", "外观")])])
+    pfd = _submit_workbook(tmp_path / "flow.xlsx", [("流程图", [part, ("过程描述", "产品特性", "特殊特性"), ("不合格品处理", "外观", "/")])])
+    fmea = _submit_workbook(tmp_path / "risk.xlsx", [("PFMEA", [part, ("说明", "未取得表格")])])
+    pgqp1 = _submit_workbook(tmp_path / "purchase.xlsx", [("PGQP1", [part, ("Process/工艺", "Description/描述"), ("不合格品处理", "记录")])])
+    item = clause_7(plan, _same_round(**{"过程流程图": pfd, "潜在过程失效模式及后果分析": fmea, "E12": pgqp1}))
+    assert item.status == "NG", item.suggestions  # the verdict is unchanged; only its wording is
+    assert "未读到以下工序" not in item.suggestions
+    assert "未按单个工序比对：过程流程图“不合格品处理”" in item.suggestions
+    assert "并列或否定" not in item.suggestions  # the name is described by how it is written, not called a negation
+
+
+@pytest.mark.parametrize("name", ["仅目视检查", "Notching"])
+def test_a_name_the_plan_comparison_cannot_match_whole_is_never_said_to_be_unread(tmp_path, name):
+    from audit.checkers.uaes.U08.checker import clause_7
+
+    part = ("零件号", "TX-42")
+    plan = _submit_workbook(tmp_path / "plan.xlsx", [("生产控制计划", [part, ("工序名称/操作描述", "评价/测量技术", "产品特性"), (name, "目视", "外观")])])
+    pfd = _submit_workbook(tmp_path / "flow.xlsx", [("流程图", [part, ("过程描述", "产品特性", "特殊特性"), (name, "外观", "/")])])
+    fmea = _submit_workbook(tmp_path / "risk.xlsx", [("PFMEA", [part, ("说明", "未取得表格")])])
+    pgqp1 = _submit_workbook(tmp_path / "purchase.xlsx", [("PGQP1", [part, ("Process/工艺", "Description/描述"), (name, "记录")])])
+    item = clause_7(plan, _same_round(**{"过程流程图": pfd, "潜在过程失效模式及后果分析": fmea, "E12": pgqp1}))
+    assert item.status == "NG", item.suggestions  # the verdict is unchanged; only its wording is
+    assert "未读到以下工序" not in item.suggestions and f"未按单个工序比对：过程流程图“{name}”" in item.suggestions
+    assert "（英文 not、without）" in item.suggestions
+    assert not [point for point in item.diagnostic_points if point.point_id.startswith("operation:")]

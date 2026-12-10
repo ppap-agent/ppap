@@ -54,7 +54,7 @@ def test_a_missing_symbol_on_another_step_survives_an_unreadable_counterpart(tmp
     result = compare_symbols(path, batch)
     if defective:
         assert result.status == "NG", result.suggestions
-        assert "工序20" in result.suggestions and "没有过程分类符号" in result.suggestions
+        assert "工序20" in result.suggestions and "未见过程分类符号" in result.suggestions
         assert any(json.loads(s.locator).get("cell") == "D3" and s.excerpt == "成品码放" for s in result.evidence.sources)
     else:
         # An integrated test station drawn with the processing symbol satisfies item 4 without its counterparts: the
@@ -85,10 +85,10 @@ def test_every_symbol_defect_of_a_chart_is_its_own_point_and_a_fix_clears_only_i
         ["注释Notes", "○加工", "□检验"],
     ]
     result = chart(rows)
-    assert result.status == "NG" and result.diagnostic_complete, result.suggestions
+    assert result.status == "NG" and not result.diagnostic_complete, result.suggestions
     found = {point.sources[0].excerpt: point.point_id.split(":")[0] for point in result.diagnostic_points}
     assert found == {"最终检验": "inspection-symbol", "装配": "operation-symbol", "进货检验": "inspection-symbol"}
     rows[2][1] = "○"
     result = chart(rows)
-    assert result.status == "NG" and result.diagnostic_complete, result.suggestions
+    assert result.status == "NG" and not result.diagnostic_complete, result.suggestions
     assert {point.sources[0].excerpt for point in result.diagnostic_points} == {"最终检验", "进货检验"}

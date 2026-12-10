@@ -1,9 +1,10 @@
 """PPAP field roles shared by the installer, the everyday intake and the server's writeback (#389).
 
-A space has three standard fields on a work item type: the supplier's 「PPAP 资料」, the round's 「PPAP 审核结论」 (a
-single select PPAP writes 符合 / 不符合 / 待审核 and an SQE may set to 人工放行) and 「PPAP 审核意见」 (rich text holding the
-latest round's opinion). Fields earlier versions created (「PPAP 审核报告」, 「PPAP 意见表」, 「PPAP 轮次」) stay reserved
-(``LEGACY``): never created, read as materials or written, and left as they are in spaces that still have them.
+A space has four standard fields on a work item type: the supplier's 「PPAP 资料」, the round's 「PPAP 审核结论」 (a
+single select PPAP writes 符合 / 不符合 / 待审核 and an SQE may set to 人工放行), 「PPAP 审核意见」 (rich text holding the
+latest round's record for the supplier) and 「PPAP 核对项」 (rich text holding what the SQE checks at approval in it).
+Fields earlier versions created (「PPAP 审核报告」, 「PPAP 意见表」, 「PPAP 轮次」) stay reserved (``LEGACY``): never created,
+read as materials or written, and left as they are in spaces that still have them.
 """
 
 from collections import Counter
@@ -114,7 +115,8 @@ class StandardField:
 MATERIAL = StandardField("ppap_files", "PPAP 资料", "multi_file")
 CONCLUSION = StandardField("ppap_conclusion", "PPAP 审核结论", "select")
 OPINION = StandardField("ppap_opinion", "PPAP 审核意见", "multi_text")
-STANDARDS = (MATERIAL, CONCLUSION, OPINION)
+CHECKS = StandardField("ppap_checks", "PPAP 核对项", "multi_text")
+STANDARDS = (MATERIAL, CONCLUSION, OPINION, CHECKS)
 # Reserved, never created or written: older spaces attached report PDFs or the opinion as a workbook to these, and
 # kept a round number. They stay where a space has them; reserved, they are never taken for the supplier's materials.
 REPORT = StandardField("ppap_reports", "PPAP 审核报告", "multi_file", strict_alias=True)

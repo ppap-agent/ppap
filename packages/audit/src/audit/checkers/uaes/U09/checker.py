@@ -23,7 +23,7 @@ def _content_requirement(label: str) -> str:
 
 def _content_observation(label: str) -> str:
     if label.startswith("含"):
-        return "文件内容标题不含“包装方案”"
+        return "没有读到含“包装方案”的文件内容标题"
     return f"没有{label.removesuffix('实质内容')}的实际内容"
 
 
@@ -33,7 +33,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
     reads = OriginalReads(doc)
     findings: list[Verdict] = []
     try:
-        missing, complete = missing_sections(form, reads)
+        missing, complete, assessed = missing_sections(form, reads)
     except Exception as exc:
         findings.append(read_failure(exc))
     else:
@@ -49,7 +49,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
             sections = diagnosed(
                 sections,
                 *(condition_failure(point_id=f"content:{label}", requirement=_content_requirement(label), observation=_content_observation(label), sources=scope) for label in missing),
-                complete=True,
+                complete=assessed,
             )
         findings.append(sections)
 

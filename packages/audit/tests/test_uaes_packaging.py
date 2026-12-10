@@ -204,3 +204,16 @@ def test_revision_record_reviser_is_not_the_preparer_sign_off(tmp_path, monkeypa
     result = required_content_and_marks(path)
     assert result.status == "NG", result.suggestions
     assert "原件中没有“编制”签署栏" in result.suggestions
+
+
+def test_untitled_form_does_not_claim_unread_blocks_missing(form, monkeypatch):
+    # Without the title, unclassified prose is not read after the proved failure; its blocks are not reported missing.
+    body = ["包装规范", "零件号：PN1", "外包装材料：纸箱600×400×300、PE袋、EPE隔板"]
+    path = form([*body, *SIGNATURES])
+    monkeypatch.setattr("audit.checker_lib.uaes.packaging.read_body_blocks", lambda *a: pytest.fail("no body read after a proved failure"))
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", lambda item, fields, witness, **kw: {f: True for f in fields})
+    monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", lambda item, fields, witness, **kw: {f: True for f in fields})
+    result = required_content_and_marks(path)
+    assert result.status == "NG"
+    assert "含“包装方案”的文件内容标题" in result.suggestions and "实质内容" not in result.suggestions
+    assert not result.diagnostic_complete

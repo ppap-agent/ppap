@@ -1,6 +1,7 @@
 """PHOTO:1 follows the encoded file type and cites the bytes that establish it."""
 
 import json
+import zipfile
 
 import pytest
 from audit.checkers.uaes.U13.checker import clause_1
@@ -28,6 +29,14 @@ def test_native_gif_named_jpeg_fails_the_clause(tmp_path):
     (point,) = result.diagnostic_points
     assert result.diagnostic_complete and point.kind == "condition_failed" and point.point_id == "image-carrier"
     assert point.sources == result.evidence.sources and "GIF" in point.observation
+
+
+def test_zip_container_is_named_by_its_header_not_as_an_office_document(tmp_path):
+    path = tmp_path / "photos.xlsx"  # A plain archive of pictures renamed by the supplier.
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("a.txt", "x")
+    result = clause_1(path)
+    assert result.status == "NG" and "ZIP压缩容器" in result.suggestions and "Office文档" not in result.suggestions
 
 
 @pytest.mark.parametrize("data", [b"", b"B", b"abc", b"123456"], ids=["empty", "one-byte", "three-bytes", "six-bytes"])

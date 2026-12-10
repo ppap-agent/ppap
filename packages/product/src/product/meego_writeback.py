@@ -1,10 +1,11 @@
 """What the server writes to a Feishu Project work item for one round, and how each write is settled (#389/#388).
 
-Every round is written twice. When it is accepted ("open"), 「PPAP 审核结论」 is cleared and 「PPAP 审核意见」 says the round
-is under way, so nobody moves the work item on with the previous round's result. When it ends ("result"), in this
-order: 「PPAP 审核意见」 gets the round's opinion; 「PPAP 审核结论」 gets the round's conclusion unless a person changed it
-while the round ran, and none at all for a round that did not run to its end; and one comment of one line, mentioning
-the submitter, points to the opinion. The comment comes last, so whoever it notifies finds the fields already showing
+Every round is written twice. When it is accepted ("open"), 「PPAP 审核结论」 is cleared and 「PPAP 审核意见」 and
+「PPAP 核对项」 say the round is under way, so nobody moves the work item on with the previous round's result. When it
+ends ("result"), in this order: 「PPAP 审核意见」 gets the round's record for the supplier and 「PPAP 核对项」 what the
+SQE checks at approval; 「PPAP 审核结论」 gets the round's conclusion unless a person changed it while the round ran,
+and none at all for a round that did not run to its end; and one comment of one line, mentioning the submitter, points
+to the node control and the record. The comment comes last, so whoever it notifies finds the fields already showing
 this round. Fields of earlier versions (「PPAP 意见表」, 「PPAP 轮次」) are left as they are.
 
 Each step reads the work item first and is recorded once done, so a step is never sent twice; a write whose outcome is
@@ -28,8 +29,8 @@ from collections.abc import Callable, Sequence
 
 from product.logs import emit
 from product.meego import MeegoError, WorkItemRef
-from product.meego_fields import CONCLUSION, LEGACY_UNKNOWN_OPTION, OPINION, active_options
-from product.opinion_sheet import CONCLUSION_LABELS, inert
+from product.meego_fields import CONCLUSION, LEGACY_UNKNOWN_OPTION, OPINION, StandardField, active_options
+from product.opinion_sheet import CONCLUSION_LABELS, incomplete_title, inert
 
 # Set only by an SQE in Feishu Project; PPAP never writes it.
 RELEASE_LABEL = "人工放行"
@@ -55,6 +56,8 @@ _TARGETS = {
     "release": "清空「PPAP 审核结论」",
     "opinion": "写入「PPAP 审核意见」",
     "notice": "写入「PPAP 审核意见」",
+    "checks": "写入「PPAP 核对项」",
+    "checks_notice": "写入「PPAP 核对项」",
     "comment": "添加评论",
 }
 
@@ -76,6 +79,12 @@ def opinion_marks(number: int) -> tuple[str, ...]:
     """What the round's opinion in 「PPAP 审核意见」 is known by, read back before it is written again: its title, which
     a round that did not run to its end words otherwise (``opinion_sheet``)."""
     return f"PPAP 第 {number} 轮意见", f"PPAP 第 {number} 轮没有审完", legacy_mark(number)
+
+
+def checks_marks(number: int) -> tuple[str, ...]:
+    """What round ``number``'s 「PPAP 核对项」 is known by (``opinion_sheet.render_checks``), or the line it shares with
+    「PPAP 审核意见」 for a round that did not run to its end."""
+    return f"第 {number} 轮有 ", f"第 {number} 轮没有要 SQE 核对的项", incomplete_title(number)
 
 
 def materials_text(number: int) -> str:
@@ -112,7 +121,10 @@ def comment_text(number: int, who: str, case: str, fixes: int = 0) -> str:
         return f"{who} 第 {number} 轮：资料在审核期间改过，请重新提交预审"
     if case == "incomplete":
         return f"{who} 第 {number} 轮没有审完，请重新提交预审"
-    return f"{who} 第 {number} 轮：" + (f"需修改 {fixes} 处" if fixes else "无需修改") + "，详见「PPAP 审核意见」"
+    if fixes:
+        # The node control lists every item; the detail page's group of the same name holds only the record.
+        return f"{who} 第 {number} 轮：需修改 {fixes} 处，逐条见交资料节点里的「PPAP 预审」，全文见「PPAP 审核意见」"
+    return f"{who} 第 {number} 轮：无需修改，详见「PPAP 审核意见」"
 
 
 def comment_marks(number: int) -> tuple[str, ...]:
@@ -163,9 +175,10 @@ class Steps:
         current = sorted(file["uid"] for file in self.client.work_item_files(user_key, self.item)["files"])
         return {"state": "checked", "changed": audited is not None and frozenset(current) != audited, "uids": current}
 
-    def text(self, user_key: str, markdown: str, marks: Sequence[str]) -> dict:
-        """Replace 「PPAP 审核意见」, unless it already carries one of this text's marks."""
-        field = self.client.standard_field(user_key, self.item, OPINION)
+    def text(self, user_key: str, markdown: str, marks: Sequence[str], standard: StandardField = OPINION, step: str = "opinion") -> dict:
+        """Replace a rich-text field (「PPAP 审核意见」 unless ``standard`` says otherwise), unless it already carries one
+        of this text's marks."""
+        field = self.client.standard_field(user_key, self.item, standard)
         if field is None:
             return {"state": "not_configured"}
         key = str(field["field_key"])
@@ -176,7 +189,7 @@ class Steps:
 
         if landed():
             return {"state": "unchanged"}
-        return {"state": _settle(lambda: self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, "opinion")), landed)}
+        return {"state": _settle(lambda: self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, step)), landed)}
 
     def clear(self, user_key: str, before: Callable[[str | None], str | None]) -> dict:
         """Open: clear 「PPAP 审核结论」, after recording what it held, so the round's result can tell a person's change from it.
@@ -249,9 +262,10 @@ class Steps:
             "state": _settle(lambda: self.client.set_field(user_key, self.item, key, None, self._key(user_key, "release", seen)), lambda: self.client.field_option(user_key, self.item, key) is None)
         }
 
-    def notice(self, user_key: str, number: int, seen: str) -> dict:
-        """The materials changed after round ``number``: 「PPAP 审核意见」 opens with a line saying so; all it said stays."""
-        field = self.client.standard_field(user_key, self.item, OPINION)
+    def notice(self, user_key: str, number: int, seen: str, standard: StandardField = OPINION, step: str = "notice") -> dict:
+        """The materials changed after round ``number``: the rich-text field (「PPAP 审核意见」 unless ``standard`` says
+        otherwise) opens with a line saying so; all it said stays."""
+        field = self.client.standard_field(user_key, self.item, standard)
         if field is None:
             return {"state": "not_configured"}
         key, line = str(field["field_key"]), materials_text(number)
@@ -261,7 +275,7 @@ class Steps:
         markdown = f"**{line}**\n" + (f"\n{current}" if current.strip() else "")
         return {
             "state": _settle(
-                lambda: self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, "notice", seen)),
+                lambda: self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, step, seen)),
                 lambda: line in self.client.field_markdown(user_key, self.item, key).partition("\n")[0],
             )
         }

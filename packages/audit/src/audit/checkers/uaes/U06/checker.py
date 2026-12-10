@@ -243,14 +243,14 @@ def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tup
 
 def unwritten_cpk(at: str, name: object, absent: bool) -> str:
     where = "汇总表没有CPK栏" if absent else "该行CPK结果空白或只写“/”"
-    return f"能力汇总{at}“{name}”清单未写CPK结果（{where}），同行反应计划和备注也空白。"
+    return f"能力汇总{at}“{name}”清单未写CPK结果（{where}），同行没有反应计划或备注。"
 
 
 def unwritten_cpk_seen(value: object, absent: bool) -> str:
     if absent:
         # The whole list lacks the column; naming the feature would read as if it had its own list.
-        return "清单没有CPK栏，该行反应计划和备注也空白"
-    return f"CPK结果{_blank(value)}，反应计划和备注也空白"
+        return "清单没有CPK栏，该行没有反应计划或备注"
+    return f"CPK结果{_blank(value)}，没有反应计划或备注"
 
 
 def _blank(value: object) -> str:
@@ -386,8 +386,8 @@ def check_summary_rows(read: ReportTableReads, failures: list[Verdict]) -> Verdi
             if ppk_blank and comparisons[0] is True and planned is False:
                 operand = read.facts.cite(sheet, r, cols["Ppk"])
                 failed_row(
-                    f"能力汇总{at}“{raw['name']}”Cpk达标，但Ppk结果没有填写（空白或只写“/”），同行反应计划和备注也空白。",
-                    f"Cpk达标，Ppk结果{_blank(raw.get('Ppk'))}，反应计划和备注也空白",
+                    f"能力汇总{at}“{raw['name']}”Cpk达标，但Ppk结果没有填写（空白或只写“/”），同行没有反应计划或备注。",
+                    f"Cpk达标，Ppk结果{_blank(raw.get('Ppk'))}，没有反应计划或备注",
                     operand,
                     hint="请在该行填入Ppk目标值和研究页的实测Ppk，低于目标的写明反应计划；确实不填Ppk的，在反应计划或备注写明原因。",
                 )
@@ -518,7 +518,7 @@ def check_local_studies(read: ReportTableReads, scoped: DirectorySources) -> Ver
                             if isinstance(err, Place) and err.cell:
                                 invalid = condition_failure(
                                     point_id=f"{name}/{study_sheet.title}/{key}",
-                                    requirement=f"“{name}”的能力研究页给出Cpk或Ppk实测值",
+                                    requirement="该特性的能力研究页给出Cpk或Ppk实测值",
                                     observation=_bare(err),
                                     sources=(read.facts.cite(*err.cell),),
                                 )
@@ -706,6 +706,12 @@ def compare_coverage(read: ReportTableReads, scoped: DirectorySources, absent: s
         else:
             lacking = [name for name in scoped.expected if name in absent - scoped.possible]
             points = []
+            # Quote each name as PGQP1 writes it; the compacted key only matches. A parameter split out of a 关键工序
+            # description cell is quoted by its name, itself a fragment of that cell, not by the whole description.
+            written = {}
+            for name in lacking:
+                raw = str(scoped.plan_sheet.ws[scoped.expected[name][0]].value).strip()
+                written[name] = raw if compact(raw) == name else name
             for name in lacking:
                 cell = scoped.plan_sheet.ws[scoped.expected[name][0]]
                 required = read.facts.cite(scoped.plan_sheet, cell.row, cell.column)
@@ -714,14 +720,14 @@ def compare_coverage(read: ReportTableReads, scoped: DirectorySources, absent: s
                 points.append(
                     condition_failure(
                         point_id=f"directory/{name}",
-                        requirement=f"过程能力分析报告目录按PGQP1写的名称列出“{name}”",
-                        observation=f"目录没有列出“{name}”",
+                        requirement=f"过程能力分析报告目录按PGQP1写的名称列出“{written[name]}”",
+                        observation=f"目录没有列出“{written[name]}”",
                         sources=(required, *scoped.directory_scopes),
                     )
                     if scoped.directory_scopes
                     else None
                 )
-            listed = "、".join(f"{scoped.expected[name][0]}“{name}”" for name in lacking[:5]) + (f"等{len(lacking)}项" if len(lacking) > 5 else "")
+            listed = "、".join(f"{scoped.expected[name][0]}“{written[name]}”" for name in lacking[:5]) + (f"等{len(lacking)}项" if len(lacking) > 5 else "")
             directory = diagnosed(ng(f"PGQP1 {listed}没有按PGQP1写的名称出现在同套已核实的目录中，请在过程能力分析报告目录中补列。", None), *points, complete=scoped.exhaustive and not scoped.possible)
     elif not scoped.exhaustive:
         directory = unknown("PGQP1的已读过程参数有目录记录，但工艺描述未能拆出完整特性集合。", None)

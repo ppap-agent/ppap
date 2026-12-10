@@ -21,17 +21,13 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
     reads = OriginalReads(doc)
     stamp = controlled_stamp(doc, batch.by_audit_id[doc.file_version_id], reads, unreadable_fails=True)
     if stamp.status == "NG":
-        # The unrecognisable-imprint case has a different predicate than proved absence.
+        # The unrecognisable-imprint case has a different predicate than proved absence: the pages read as having no
+        # stamp do not locate an illegible one, so only proved absence is diagnosed.
         sources = visual_witnesses(reads.sources, "controlled_stamp", False)
-        if sources:
+        if sources and "无法辨识" not in stamp.reason:
             stamp = diagnosed(
                 stamp,
-                condition_failure(
-                    point_id="controlled-imprint",
-                    requirement="盖受控章，章内文字和受控标识清晰可辨",
-                    observation="疑似印章的章内文字或受控标识认不出" if "无法辨识" in stamp.reason else "没有受控章",
-                    sources=sources,
-                ),
+                condition_failure(point_id="controlled-imprint", requirement="盖受控章", observation="没有受控章", sources=sources),
                 complete=True,
             )
     counterparts: dict[Literal["图纸", "ISIR材料报告"], list[AuditInput]] = {

@@ -246,7 +246,7 @@ def clause_2(form: MaterialList) -> Verdict:
                 area = sites(examined_range(form.tables, sheet, _rows[0], found[0].col_index, _rows[1], width))
                 signer = role.removesuffix("签字")
                 ways = "手写签名、电子签名或系统打印的签署人姓名" if role.startswith("UAES") else "手写签名或电子签名"
-                points.append(condition_failure(point_id=occurrence(role, area), requirement=f"“{signer}”栏有{ways}", observation=f"“{signer}”签字栏空白", sources=area))
+                points.append(condition_failure(point_id=occurrence(role, area), requirement=f"“{signer}”栏有{ways}", observation=f"“{signer}”签字标签右侧没有文字、图片或手写图形", sources=area))
                 blank.append(role.replace("签字", ""))
             else:
                 fields[f"must_{index}"] = (
@@ -270,7 +270,7 @@ def clause_2(form: MaterialList) -> Verdict:
             if not drawn:
                 area = sites(examined_range(form.tables, sheet, _rows[0], cell.col_index, _rows[1], width))
                 stamped = "，供应商签署区盖有带供应商公司名称的印章" if name in SUPPLIER_EXTRA else ""
-                points.append(condition_failure(point_id=occurrence(name, area), requirement=f"“{name}”栏有手写签字{stamped}", observation=f"“{name}”栏空白", sources=area))
+                points.append(condition_failure(point_id=occurrence(name, area), requirement=f"“{name}”栏有手写签字{stamped}", observation=f"“{name}”标签右侧没有文字、图片或手写图形", sources=area))
                 extra_blank.append(name)
             else:
                 fields[key] = f"“{name}”签署栏有手写签字（打印体姓名不算）；栏位空白为false。"
