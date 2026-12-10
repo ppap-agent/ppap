@@ -69,24 +69,19 @@ const errorText: Record<string, string> = {
   tenant_not_allowed: '你的企业还没有开通 PPAP，请联系空间管理员。',
   meego_plugin_unknown: '这个空间的 PPAP 插件还没有开通，请联系空间管理员。',
   meego_tenant_unknown: '无法确认这个空间所属的企业，请联系空间管理员。',
-  meego_disabled: 'PPAP 暂未开放飞书项目接入。',
+  meego_disabled: 'PPAP 暂未开放飞书项目接入，请联系空间管理员。',
   meego_auth_failed: '无法确认你的飞书项目身份，请刷新页面后重试。',
-  meego_access_denied: '你的账号不能访问这个工作项。',
+  meego_access_denied: '你的账号不能访问这个工作项，请联系空间管理员。',
   meego_space_admin_required: '只有本空间管理员可以查看和批准。',
-  meego_space_not_configured: '空间管理员还没有为这类工作项设置 PPAP 预审。',
-  materials_empty: '「PPAP 资料」里还没有文件，请先上传。',
-  material_field_missing: '这个工作项没有「PPAP 资料」字段，请联系空间管理员。',
-  submission_preparing: '上一次提交正在准备，请稍候。',
-  work_item_audit_in_progress: '本轮正在审核，结束后再提交。',
-  points_insufficient: '企业的 PPAP 点数不足，本次未受理，请联系空间管理员。',
-  submission_not_waiting: '这条提交已经不在等待批准，请刷新查看。',
-  invalid_approval: '批准内容不对，次数上限请填 1 到 10000 的整数，或不设上限。',
-  file_too_large: '有附件超过大小上限，无法读取。',
+  // Why a submission cannot be made comes with PPAP's own sentence; these are failures that come without one.
+  submission_not_waiting: '这条提交已经不在等待批准，请看最新列表。',
+  approval_not_found: '这条批准已经撤回或用完了，请看最新列表。',
+  invalid_approval: '上限请填 500 的整数倍，或清空表示不设上限。',
 };
 
-/** What a person reads for a failure: our wording for known codes, otherwise PPAP's own sentence. */
+/** What a person reads for a failure: PPAP's own sentence, else our wording for known codes. */
 export const say = (failure: unknown) =>
-  (failure instanceof PpapError && (errorText[failure.code] || failure.text)) || '操作没有完成，请稍后重试。';
+  (failure instanceof PpapError && (failure.text || errorText[failure.code])) || '操作没有完成，请稍后重试。';
 
 /** A reason PPAP states for a submission or a block is shown as given; our wording only when it gives none. */
 export const explain = (code: string | null | undefined, message?: string | null) =>

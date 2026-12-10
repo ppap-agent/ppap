@@ -8,8 +8,7 @@
     <script type="module">
       import '@douyinfe/semi-ui/dist/css/semi.min.css';
       const entry = new URLSearchParams(location.search).get('entry');
-      const module = entry === 'button' ? await import('../../src/features/ppap_node/button.tsx')
-        : entry === 'configuration' ? await import('../../src/features/configuration/index.tsx')
+      const module = entry === 'configuration' ? await import('../../src/features/configuration/index.tsx')
         : entry === 'page' ? await import('../../src/features/approval_plan/index.tsx')
         : await import('../../src/features/ppap_node/index.tsx');
       await module.default();

@@ -7,7 +7,7 @@ export function isMobileHost() {
     || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 }
 
-/** The work item of a control, button or tab context; a form of a work item not yet created has none. */
+/** The work item of a control's context; a form of a work item not yet created has none. */
 export function workItem(value: unknown): Item {
   if (!value || typeof value !== 'object') throw new Error('work_item_context_missing');
   const { spaceId, workObjectId, workItemId } = value as Record<string, unknown>;

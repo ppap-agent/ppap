@@ -6,7 +6,6 @@ import hashlib
 import json
 import re
 import time
-import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -281,7 +280,10 @@ class FieldDefinitionHost(FakeMeego):
         # Every write's idempotency key: who sent it, what, and the key.
         self.idempotency: list[tuple[str, str, str | None]] = []
         self.lose_comment_ack = False
-        self.uploads = 0
+        # Work item 42's status (获取工作项详情 work_item_status) and its node flow (获取工作流详情 workflow_nodes).
+        self.status: dict = {"state_key": "started", "is_archived_state": False}
+        self.nodes: list[dict] = [{"id": "node_ppap", "state_key": "ppap_review", "status": 2}]
+        self.workflow_reads: list[str] = []
 
     def write(self, request: httpx.Request, what: str) -> httpx.Response | None:
         writer = request.headers["X-User-Key"]
@@ -306,8 +308,6 @@ class FieldDefinitionHost(FakeMeego):
             elif kind == "multi_text" and self.values.get(key):
                 text = self.values[key]
                 fields.append({"field_key": key, "field_type_key": kind, "field_value": {"doc_text": text}, **({"field_value_markdown": {"markdown": text}} if markdown else {})})
-            elif kind == "number" and self.values.get(key) is not None:
-                fields.append({"field_key": key, "field_type_key": kind, "field_value": self.values[key]})
         return fields
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -317,37 +317,23 @@ class FieldDefinitionHost(FakeMeego):
         if path == "/open_api/A/work_item/story/query" and not self.metadata_only_files:
             assert request.headers.get("X-User-Key") in {self.user_key, *self.others}
             fields = self.item_fields(bool((body.get("expand") or {}).get("need_rich_text_mark_down")))
-            return httpx.Response(200, json={"err_code": 0, "data": [{"id": 42, "name": "PPAP 交付", "fields": fields}]})
+            return httpx.Response(200, json={"err_code": 0, "data": [{"id": 42, "name": "PPAP 交付", "fields": fields, "work_item_status": self.status}]})
+        if path == "/open_api/A/work_item/story/42/workflow/query":
+            # Read as the person, for node flows (/b/helpcenter/1p8d7djs/5hcmcl04).
+            assert request.headers["X-User-Key"] in {self.user_key, *self.others} and body == {"flow_type": 0}
+            self.workflow_reads.append(request.headers["X-User-Key"])
+            return httpx.Response(200, json={"err_code": 0, "data": {"workflow_nodes": self.nodes, "connections": []}})
         if request.method == "PUT" and path == "/open_api/A/work_item/story/42":
             update = body["update_fields"][0]
             if refused := self.write(request, update["field_key"]):
                 return refused
-            kind = next((f["field_type_key"] for f in self.definitions if f["field_key"] == update["field_key"]), None)
             if "field_value_markdown" in update:
                 self.values[update["field_key"]] = update["field_value_markdown"]["markdown"]
-            elif kind == "number":
-                # Feishu Project takes a number as a float (/b/helpcenter/1p8d7djs/1tj6ggll).
-                assert isinstance(update["field_value"], int | float)
-                self.values[update["field_key"]] = float(update["field_value"])
             else:
                 # Feishu Project takes an option as its label and id; null clears the field.
                 assert update["field_value"] is None or set(update["field_value"]) == {"label", "value"}
                 self.values[update["field_key"]] = update["field_value"] and update["field_value"]["value"]
             return httpx.Response(200, json={"err_code": 0, "err": {}})
-        if path == "/open_api/A/work_item/story/42/file/upload":
-            key = re.search(rb'name="field_key"\r\n\r\n([^\r\n]+)', request.content).group(1).decode()
-            name = urllib.parse.unquote(re.search(rb'filename\*?=(?:utf-8\'\')?"?([^"\r\n]+)', request.content).group(1).decode())
-            if refused := self.write(request, "upload " + name):
-                return refused
-            self.uploads += 1
-            (self.files if key == "field_files" else self.attachments.setdefault(key, [])).append({"uid": f"u{self.uploads}", "name": name})
-            return httpx.Response(200, json={"err_code": 0, "data": ["https://file/u"]})
-        if path == "/open_api/file/delete":
-            assert (body["project_key"], body["work_item_id"]) == ("A", "42")
-            if refused := self.write(request, "delete " + ",".join(body["uuids"])):
-                return refused
-            self.attachments[body["field_key"]] = [f for f in self.attachments.get(body["field_key"], []) if f["uid"] not in body["uuids"]]
-            return httpx.Response(200, json={"err_code": 0, "data": {}})
         if path == "/open_api/comment/query":
             assert body["need_rich_text_mark_down"] is True
             rows = [{"status": "NORMAL", "content": {"rich_text": {"doc_text": text, "markdown_content": {"markdown": text}}}} for text in reversed(self.comments)]
@@ -367,8 +353,8 @@ class FieldDefinitionHost(FakeMeego):
                 if change["action"] == 1:
                     next(o for o in definition["options"] if o["value"] == change["value"])["label"] = change["label"]
                 else:
-                    definition["options"].append({"label": change["label"], "value": str(701 + len(definition["options"])), "is_disabled": 2})
-            self.writes.append({"options": [change["label"] for change in body["field_value"]]})
+                    definition["options"].append({"label": change["label"], "value": str(701 + len(definition["options"])), "is_disabled": 2, "color": change.get("color")})
+            self.writes.append({"options": [(change["label"], change.get("color")) for change in body["field_value"]]})
             return httpx.Response(200, json={"err_code": 0, "data": {}})
         if path == "/open_api/projects/detail":
             project = body["project_keys"][0]
@@ -398,8 +384,9 @@ class FieldDefinitionHost(FakeMeego):
                 definition = {"field_key": key, "field_name": body["field_name"], "field_type_key": body["field_type_key"], "field_alias": alias}
                 if definition["field_type_key"] == "select":
                     assert body["value_type"] == 0
-                    assert body["field_value"] == [{"label": "符合"}, {"label": "不符合"}, {"label": "待审核"}, {"label": "人工放行"}]
-                    definition["options"] = [{"label": o["label"], "value": str(i + 701), "is_disabled": 2} for i, o in enumerate(body["field_value"])]
+                    colors = [{"label": "符合", "color": "green-1"}, {"label": "不符合", "color": "red-1"}, {"label": "待审核", "color": "orange-1"}, {"label": "人工放行", "color": "blue-1"}]
+                    assert body["field_value"] == colors
+                    definition["options"] = [{**o, "value": str(i + 701), "is_disabled": 2} for i, o in enumerate(body["field_value"])]
                 self.definitions.append(definition)
             if self.lose_ack:
                 raise httpx.ReadTimeout("lost create response", request=request)
@@ -472,8 +459,8 @@ def test_enterprise_plugin_configuration_uses_only_its_registered_installation(a
         host.space_admin = True
         configured = client.post(path, json=body)
         assert configured.status_code == 200, configured.text
-        assert [field["state"] for field in configured.json()["fields"]] == ["created"] * 5
-        assert project_reads == [["A"], ["A"]] and len(host.writes) == 5 and set(host.code_tokens) == {"c-token"}
+        assert [field["state"] for field in configured.json()["fields"]] == ["created"] * 3
+        assert project_reads == [["A"], ["A"]] and len(host.writes) == 3 and set(host.code_tokens) == {"c-token"}
 
 
 def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type_and_saves_what_suppliers_hand_in(auth_store_factory):
@@ -495,11 +482,11 @@ def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type_and_saves
             assert client.post(path, json={**apply, "work_item_type_key": kind}).status_code == 400
         index = client.post(path, json=auth).json()
         assert index["work_item_type_key"] is None and [t["key"] for t in index["work_item_types"]] == ["story", "issue"]
-        assert index["space"] == {"name": "测试空间"} and index["settings"] is None and "token" not in index
+        assert index["space"] == {"name": "测试空间"} and index["settings"] is None and index["configured_types"] == [] and "token" not in index
         assert host.scope_reads == []
         preview = client.post(path, json={**auth, "work_item_type_key": "story"}).json()
-        assert [f["state"] for f in preview["fields"]] == ["missing"] * 5 and not host.writes and preview["settings"] is None
-        assert [f["name"] for f in preview["fields"]] == ["PPAP 资料", "PPAP 审核结论", "PPAP 审核意见", "PPAP 意见表", "PPAP 轮次"]
+        assert [f["state"] for f in preview["fields"]] == ["missing"] * 3 and not host.writes and preview["settings"] is None
+        assert [f["name"] for f in preview["fields"]] == ["PPAP 资料", "PPAP 审核结论", "PPAP 审核意见"]
 
         # The space chooses a customer and the document types of its set a supplier must hand in.
         customer = next(row for row in preview["customers"] if len(row["types"]) >= 3)
@@ -511,6 +498,8 @@ def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type_and_saves
         saved = client.post(path, json={**story, "settings": {"customer": customer["key"], "required_types": [codes[2], codes[0]]}}).json()["settings"]
         assert (saved["customer"], saved["required_types"]) == (customer["key"], [codes[0], codes[2]]) and saved["updated_at"]
         assert client.post(path, json=story).json()["settings"] == saved
+        # The index names the types chosen for, so the page opens on one of them.
+        assert client.post(path, json=auth).json()["configured_types"] == ["story"]
     # Another type of the space is not configured by it.
     with store._conn() as conn:
         types = conn.execute("SELECT work_item_type_key FROM product.meego_space_settings WHERE meego_tenant_key = %s", (host.tenant,)).fetchall()
@@ -519,7 +508,7 @@ def test_install_config_is_scoped_to_feishu_admin_and_one_enabled_type_and_saves
 
 def test_configure_field_reconciles_lost_reply_and_partial_failure_then_real_consumers_use_the_readback(auth_store_factory):
     from product.meego import work_item
-    from product.meego_fields import CONCLUSION, OPINION, OPINION_SHEET, active_options
+    from product.meego_fields import CONCLUSION, OPINION, active_options, option_color
     from product.meego_writeback import conclusion_option
 
     host = FieldDefinitionHost()
@@ -530,25 +519,25 @@ def test_configure_field_reconciles_lost_reply_and_partial_failure_then_real_con
         host.lose_ack = True
         host.reject_alias = "ppap_conclusion"
         first = client.post(path, json=command).json()
-        assert [f["state"] for f in first["fields"]] == ["ready", "failed", "ready", "ready", "ready"]
+        assert [f["state"] for f in first["fields"]] == ["ready", "failed", "ready"]
         host.lose_ack, host.reject_alias = False, ""
         second = client.post(path, json=command).json()
-        assert [f["state"] for f in second["fields"]] == ["ready", "created", "ready", "ready", "ready"]
-        assert {f["field_alias"] for f in host.definitions} == {"ppap_files", "ppap_conclusion", "ppap_opinion", "ppap_opinion_sheet", "ppap_round"}
-        assert [f["field_alias"] for f in host.writes] == ["ppap_files", "ppap_conclusion", "ppap_opinion", "ppap_opinion_sheet", "ppap_round", "ppap_conclusion"]
-        # 「PPAP 轮次」 is a plain number field.
-        assert host.writes[4] == {"field_name": "PPAP 轮次", "field_alias": "ppap_round", "field_type_key": "number"}
+        assert [f["state"] for f in second["fields"]] == ["ready", "created", "ready"]
+        assert {f["field_alias"] for f in host.definitions} == {"ppap_files", "ppap_conclusion", "ppap_opinion"}
+        assert [f["field_alias"] for f in host.writes] == ["ppap_files", "ppap_conclusion", "ppap_opinion", "ppap_conclusion"]
         assert all(f["state"] == "ready" for f in client.post(path, json=command).json()["fields"])
-        assert len(host.writes) == 6
+        assert len(host.writes) == 4
 
         # Feed those actual definitions and generated IDs to the ordinary intake/writeback client.
         adapter = MeegoClient(http, store.settings)
         item = work_item("A", "story", "42")
         sources = adapter.material_field(host.user_key, item)
         conclusion = adapter.standard_field(host.user_key, item, CONCLUSION)
-        found = [adapter.standard_field(host.user_key, item, standard)["field_key"] for standard in (OPINION, OPINION_SHEET)]
-        assert (sources, conclusion["field_key"], found) == ("field_1", "field_5", ["field_2", "field_3"])
+        opinion = adapter.standard_field(host.user_key, item, OPINION)["field_key"]
+        assert (sources, conclusion["field_key"], opinion) == ("field_1", "field_3", "field_2")
         assert conclusion_option(active_options(conclusion), "UNKNOWN") == ("待审核", "703")
+        # Each conclusion is shown in its option's colour, as the field defines it.
+        assert [option_color(conclusion, value) for value in ("701", "702", "703", "704")] == ["green-1", "red-1", "orange-1", "blue-1"]
         host.definitions.append({"field_key": "other_field", "field_alias": "invoice_files", "field_name": "其他业务附件", "field_type_key": "multi_file"})
         host.metadata_only_files = True
         package = adapter.work_item_files(host.user_key, item)
@@ -566,18 +555,19 @@ def test_an_older_conclusion_field_gets_its_missing_options_keeping_the_one_it_r
         preview = client.post(path, json=command).json()["fields"][1]
         assert (preview["state"], preview["detail"]) == ("options_missing", "还缺选项「待审核」「人工放行」。") and not host.writes
         applied = client.post(path, json={**command, "apply": True}).json()["fields"]
-        assert (applied[1]["state"], applied[1]["detail"]) == ("ready", "已补齐选项，并已从飞书读回核实。")
+        assert (applied[1]["state"], applied[1]["detail"]) == ("ready", "已补齐选项，并已在飞书项目中核实。")
         # 尚有未确定项 became 待审核 under its own id, so work items that hold it now read 待审核.
         assert [(o["label"], o["value"]) for o in host.definitions[0]["options"]] == [("符合", "701"), ("不符合", "702"), ("待审核", "703"), ("人工放行", "704")]
-        assert {"options": ["待审核", "人工放行"]} in host.writes
+        # The renamed option keeps its colour; the added one is given its own.
+        assert {"options": [("待审核", None), ("人工放行", "blue-1")]} in host.writes
         writes = len(host.writes)
         # Nothing is left to add: applying again writes nothing.
-        assert [f["state"] for f in client.post(path, json={**command, "apply": True}).json()["fields"]] == ["ready"] * 5 and len(host.writes) == writes
+        assert [f["state"] for f in client.post(path, json={**command, "apply": True}).json()["fields"]] == ["ready"] * 3 and len(host.writes) == writes
 
 
 def test_field_setup_preserves_incompatible_customer_fields_and_does_not_claim_their_attachments(auth_store_factory):
     from product.meego import work_item
-    from product.meego_fields import OPINION_SHEET
+    from product.meego_fields import OPINION
 
     host = FieldDefinitionHost()
     host.definitions = [
@@ -588,13 +578,13 @@ def test_field_setup_preserves_incompatible_customer_fields_and_does_not_claim_t
     command = {"code": "good-code", "project_key": "A", "work_item_type_key": "story", "apply": True}
     with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client:
         plan = client.post("/integrations/meego/configuration", json=command).json()
-        assert [f["state"] for f in plan["fields"]] == ["conflict", "created", "created", "created", "created"]
-        assert [w["field_alias"] for w in host.writes] == ["ppap_conclusion", "ppap_opinion", "ppap_opinion_sheet", "ppap_round"]
+        assert [f["state"] for f in plan["fields"]] == ["conflict", "created", "created"]
+        assert [w["field_alias"] for w in host.writes] == ["ppap_conclusion", "ppap_opinion"]
         adapter = MeegoClient(http, store.settings)
         item = work_item("A", "story", "42")
-        # The customer's field keeps its attachments: it is neither the materials nor where PPAP attaches its sheets.
+        # The customer's field keeps its attachments: it is neither the materials nor any field PPAP writes.
         assert adapter.material_field(host.user_key, item) is None
-        assert adapter.standard_field(host.user_key, item, OPINION_SHEET)["field_key"] not in {"customer", "invoice"}
+        assert adapter.standard_field(host.user_key, item, OPINION)["field_key"] not in {"customer", "invoice"}
         host.metadata_only_files = True
         assert adapter.work_item_files(host.user_key, item)["files"] == []
 
@@ -607,7 +597,7 @@ def test_simultaneous_admins_create_one_copy_of_each_field(auth_store_factory):
     with httpx.Client(transport=httpx.MockTransport(host)) as http, TestClient(create_app(store.settings, auth_store=store, http=http)) as client, ThreadPoolExecutor(max_workers=2) as pool:
         answers = list(pool.map(lambda _: client.post("/integrations/meego/configuration", json=command), range(2)))
         assert all(a.status_code == 200 and all(r["state"] in ("ready", "created") for r in a.json()["fields"]) for a in answers)
-        assert len(host.definitions) == 5 and len({r["field_alias"] for r in host.definitions}) == 5
+        assert len(host.definitions) == 3 and len({r["field_alias"] for r in host.definitions}) == 3
 
 
 # The native flow (#389/#388): a supplier asks for a pre-audit, the server prepares it, a space administrator approves.
@@ -617,16 +607,18 @@ APPROVALS = "/integrations/meego/spaces/A/approvals"
 EVENTS = "/integrations/meego/events"
 OBJECT_REF = "A/story/42"
 EVENT_TOKEN = "callback-token"
-CONCLUSION_OPTIONS = [{"label": label, "value": str(701 + index), "is_disabled": 2} for index, label in enumerate(["符合", "不符合", "待审核", "人工放行"])]
+CONCLUSION_OPTIONS = [
+    {"label": label, "value": str(701 + index), "is_disabled": 2, "color": color}
+    for index, (label, color) in enumerate([("符合", "green-1"), ("不符合", "red-1"), ("待审核", "orange-1"), ("人工放行", "blue-1")])
+]
 
 
 def ppap_fields(host: FieldDefinitionHost) -> None:
-    """The space's PPAP fields beside 「PPAP 资料」, as configuring would create them."""
+    """The space's PPAP fields beside 「PPAP 资料」, as configuring would create them, and one an earlier version created."""
     host.definitions += [
         {"field_key": "field_ppap", "field_alias": "ppap_conclusion", "field_type_key": "select", "field_name": "PPAP 审核结论", "options": CONCLUSION_OPTIONS},
         {"field_key": "field_opinion", "field_alias": "ppap_opinion", "field_type_key": "multi_text", "field_name": "PPAP 审核意见"},
         {"field_key": "field_sheet", "field_alias": "ppap_opinion_sheet", "field_type_key": "multi_file", "field_name": "PPAP 意见表"},
-        {"field_key": "field_round", "field_alias": "ppap_round", "field_type_key": "number", "field_name": "PPAP 轮次"},
     ]
 
 
@@ -841,7 +833,7 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
         summary = client.get(ITEM + "/summary", headers=supplier).json()
         assert (summary["configured"], summary["can_submit"], summary["block"]["code"]) == (False, False, "meego_space_not_configured")
         assert summary["materials"] == {"count": 1, "changed": False, "submission_changed": False} and summary["submission"] is None and summary["round"] is None
-        assert summary["field_stale"] is False
+        assert summary["field_stale"] is False and (summary["node"], summary["work_item"], summary["writeback"], summary["estimate"]) == (None, {"ended": False}, None, None)
         refused = space.submit(supplier)
         assert (refused.status_code, refused.json()["error"]) == (409, "meego_space_not_configured") and refused.json()["message"]
         space.configure()
@@ -885,18 +877,26 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
 
         space.acting(space.admin_key)
         plan = client.get(APPROVALS, headers=admin).json()
-        assert plan["points"] == {"total": 2000, "used": 0, "remaining": 2000} and plan["suggested_max_audits"] == 20
+        assert plan["points"] == {"total": 2000, "used": 0, "remaining": 2000} and (plan["points_per_file"], plan["suggested_max_points"]) == (500, 50000)
         assert [row["submission_id"] for row in plan["waiting"]] == [second]
         waiting = plan["waiting"][0]
-        assert (waiting["target_count"], waiting["points"], waiting["previous_conclusion"], waiting["attempt"]) == (1, 500, None, 1)
+        assert (waiting["target_count"], waiting["points"], waiting["attempt"], waiting["covered"], waiting["reason"]) == (1, 500, 1, False, None)
+        assert "previous_conclusion" not in waiting
         assert waiting["work_item"]["ref"] == OBJECT_REF and waiting["work_item"]["name"] == "PPAP 交付"
+        # The host opens the work item by its three keys.
+        assert (waiting["work_item"]["project_key"], waiting["work_item"]["work_item_type_key"], waiting["work_item"]["work_item_id"]) == ("A", "story", "42")
 
-        approved = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, "max_audits": 20}, headers=admin)
+        # A limit is a whole number of files' cost, up to 100,000,000 points; the older limit by audits is gone.
+        for wrong in ({"max_points": 499}, {"max_points": 750}, {"max_points": 0}, {"max_points": 100_000_500}, {"max_points": "500"}, {"max_audits": 20}):
+            refused = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, **wrong}, headers=admin)
+            assert (refused.status_code, refused.json()["error"]) == (400, "invalid_approval"), wrong
+        approved = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, "max_points": 10000}, headers=admin)
         assert approved.status_code == 201, approved.text
         assert approved.json()["approval"]["scope"] == "work_item" and approved.json()["waiting"] == []
         # Where what this approval reached ended in this request.
         assert approved.json()["settled"] == {"accepted": 1, "waiting": 0, "not_accepted": 0} and approved.json()["writebacks"] == []
         assert approved.json()["points"] == {"total": 2000, "used": 500, "remaining": 1500}
+        assert {key: approved.json()["approval"][key] for key in ("max_points", "used_points", "exhausted")} == {"max_points": 10000, "used_points": 500, "exhausted": False}
         assert space.submission(second)[0] == "accepted"
         # The approver owns the usage, paid from PPAP points alone: nothing for Feishu to settle, Feishu AI never asked.
         with space.seed._conn() as conn:
@@ -907,7 +907,8 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
         space.acting(space.supplier_key)
         summary = client.get(ITEM + "/summary", headers=supplier).json()
         assert summary["block"]["code"] == "work_item_audit_in_progress" and summary["submission"]["state"] == "accepted"
-        assert summary["round"]["state"] == "running"
+        assert (summary["round"]["state"], summary["round"]["outcome"], summary["writeback"]) == ("running", None, None)
+        assert summary["estimate"] is None or set(summary["estimate"]) == {"per_file_seconds"}
         refused = space.submit(supplier)
         assert (refused.status_code, refused.json()["error"]) == (409, "work_item_audit_in_progress")
         # A request already taken is still answered with what became of it.
@@ -921,9 +922,10 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
             assert space.worker.complete_job(report, "test-worker", {"error": "report_pdf_failed"}, "failed")
         summary = client.get(ITEM + "/summary", headers=supplier).json()
         assert (summary["round"]["state"], summary["round"]["number"], summary["can_submit"]) == ("completed", 1, True), summary
-        assert summary["round"]["conclusion"] in {"符合", "待审核"} and summary["round"]["finished_at"]
+        assert summary["round"]["outcome"] == "complete" and summary["round"]["finished_at"] and "conclusion" not in summary["round"]
+        assert summary["estimate"] is None
 
-        # With the work item's approval withdrawn, the next one waits again, showing how the last round ended.
+        # With the work item's approval withdrawn, the next one waits again.
         space.acting(space.admin_key)
         approval_id = approved.json()["approval"]["id"]
         assert client.delete(APPROVALS + "/" + approval_id, headers=admin).status_code == 204
@@ -934,7 +936,6 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
         space.acting(space.admin_key)
         waiting = client.get(APPROVALS, headers=admin).json()["waiting"]
         assert [(row["submission_id"], row["attempt"]) for row in waiting] == [(third, 2)]
-        assert waiting[0]["previous_conclusion"] in {"PASS", "UNKNOWN"}
         approved = client.post(APPROVALS, json={"scope": "submission", "target": third}, headers=admin)
         assert approved.status_code == 201 and space.submission(third)[0] == "accepted"
         # A one-submission approval is spent once used.
@@ -968,7 +969,7 @@ def test_a_submission_the_points_do_not_cover_is_blocked_and_charges_nothing(aut
         space.prepare()
         assert space.submission(request_id)[:2] == ("blocked", "points_insufficient")
         shown = client.get(ITEM + f"/submissions/{request_id}", headers=supplier).json()["submission"]
-        assert shown["reason"] == "企业的 PPAP 点数不足，本次未受理，请联系空间管理员。"
+        assert shown["reason"] == "企业的 PPAP 点数不足，这次没有开始审核，请联系空间管理员。"
         assert space.charged() == (0, []) and space.feishu_calls == []
         # Blocked is final for that request; the supplier may submit again.
         summary = client.get(ITEM + "/summary", headers=supplier).json()
@@ -1010,7 +1011,7 @@ def test_a_submission_whose_materials_changed_before_acceptance_is_not_accepted_
         assert space.submission(waited)[:2] == ("blocked", "meego_material_changed") and space.charged() == (0, [])
         space.acting(space.supplier_key)
         shown = client.get(ITEM + f"/submissions/{waited}", headers=supplier).json()["submission"]
-        assert shown["reason"] == "受理前「PPAP 资料」有变动，本次未受理，请重新提交。"
+        assert shown["reason"] == "提交后「PPAP 资料」改过，请重新提交预审。"
 
         # Submitted again as the files are now, it is accepted.
         again = str(uuid.uuid4())
@@ -1052,7 +1053,7 @@ def test_an_approval_keeps_its_usage_when_its_limit_changes_and_waits_out_feishu
         assert space.submit(supplier, first).status_code == 202
         space.prepare()
         space.acting(space.admin_key)
-        approved = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, "max_audits": 1}, headers=admin)
+        approved = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, "max_points": 500}, headers=admin)
         assert approved.status_code == 201 and space.submission(first)[0] == "accepted"
         approval_id = approved.json()["approval"]["id"]
         audit = space.worker.claim_job("test-worker")
@@ -1066,15 +1067,18 @@ def test_an_approval_keeps_its_usage_when_its_limit_changes_and_waits_out_feishu
         space.prepare()
         assert space.submission(second)[0] == "waiting"
         space.acting(space.admin_key)
-        again = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, "max_audits": 1}, headers=admin)
+        again = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, "max_points": 500}, headers=admin)
         assert again.status_code == 201 and again.json()["approval"]["id"] == approval_id
         assert again.json()["settled"] == {"accepted": 0, "waiting": 1, "not_accepted": 0}
-        assert (again.json()["approval"]["used"], again.json()["approval"]["max_audits"]) == (1, 1)
+        assert {key: again.json()["approval"][key] for key in ("max_points", "used_points", "exhausted")} == {"max_points": 500, "used_points": 500, "exhausted": True}
         assert space.submission(second)[0] == "waiting"
+        # The plan says why the approval that names it does not cover it.
+        [waiting] = again.json()["waiting"]
+        assert (waiting["covered"], waiting["reason"]) == (False, "批准的点数上限不够：还剩 0 点，这次需要 500 点。请提高上限，或只批准这一次。")
 
         # Raised while Feishu Project cannot be reached to check the files: the submission keeps waiting, not ended.
         space.unreachable = {"/work_item/story/query"}
-        raised = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, "max_audits": 2}, headers=admin)
+        raised = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, "max_points": 1000}, headers=admin)
         assert raised.status_code == 201 and raised.json()["approval"]["id"] == approval_id
         assert space.submission(second)[:2] == ("waiting", None) and space.charged()[0] == 1
         # Once it answers, the submission is accepted under that approval without anyone approving again.
@@ -1083,25 +1087,21 @@ def test_an_approval_keeps_its_usage_when_its_limit_changes_and_waits_out_feishu
         assert space.submission(second)[0] == "accepted"
         space.acting(space.admin_key)
         shown = client.get(APPROVALS, headers=admin).json()["approvals"]
-        assert [(row["id"], row["used"], row["max_audits"]) for row in shown] == [(approval_id, 2, 2)]
+        assert [(row["id"], row["used_points"], row["max_points"], row["exhausted"]) for row in shown] == [(approval_id, 1000, 1000, True)]
         assert space.charged()[0] == 2
 
 
 def test_a_round_is_written_to_its_work_item_as_it_is_accepted_and_as_it_ends_by_whoever_may_write(auth_store_factory, monkeypatch):
     from api.notifications import dispatch_meego_writeback
-    from product.store import meego_submissions, meego_writebacks
+    from product.store import meego_writebacks
 
     with NativeSpace(auth_store_factory, monkeypatch, feishu_trial_quota_overrides={FieldDefinitionHost().enterprise: 2000}) as space:
         client, host = space.client, space.host
-        options = [{"label": label, "value": str(701 + index), "is_disabled": 2} for index, label in enumerate(["符合", "不符合", "待审核", "人工放行"])]
-        host.definitions += [
-            {"field_key": "field_ppap", "field_alias": "ppap_conclusion", "field_type_key": "select", "field_name": "PPAP 审核结论", "options": options},
-            {"field_key": "field_opinion", "field_alias": "ppap_opinion", "field_type_key": "multi_text", "field_name": "PPAP 审核意见"},
-            {"field_key": "field_sheet", "field_alias": "ppap_opinion_sheet", "field_type_key": "multi_file", "field_name": "PPAP 意见表"},
-        ]
-        # Before PPAP the work item read 不符合, and the supplier keeps a file of their own beside PPAP's workbooks.
+        options = CONCLUSION_OPTIONS
+        ppap_fields(host)
+        # Before PPAP the work item read 不符合, and a field an earlier version wrote holds a file it is left with.
         host.values["field_ppap"] = "702"
-        host.attachments["field_sheet"] = [{"uid": "mine", "name": "供应商说明.xlsx"}]
+        host.attachments["field_sheet"] = [{"uid": "mine", "name": "PPAP意见表-第1轮.xlsx"}]
         supplier = space.enter(space.supplier_key)
         space.configure()
         admin = space.enter(space.admin_key)
@@ -1118,33 +1118,35 @@ def test_a_round_is_written_to_its_work_item_as_it_is_accepted_and_as_it_ends_by
         assert space.submit(supplier).status_code == 202
         space.prepare()
         space.acting(space.admin_key)
-        approved = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, "max_audits": 20}, headers=admin)
+        approved = client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF, "max_points": 10000}, headers=admin)
         assert approved.status_code == 201, approved.text
 
         # Accepted: the work item says a round is under way and no longer shows the earlier conclusion, as the approver.
         assert writeback() and not writeback()
-        assert host.values["field_ppap"] is None and host.values["field_opinion"].startswith("第 1 轮审核中（共 1 份文件）")
+        assert host.values["field_ppap"] is None and host.values["field_opinion"] == "**PPAP 第 1 轮审核中**\n"
         assert {writer for writer, _ in host.item_writes} == {space.admin_key} and host.comments == []
         space.acting(space.supplier_key)
         assert client.get(ITEM + "/summary", headers=supplier).json()["field_conclusion"] is None
 
-        # Ended: its workbook, its opinion, its conclusion, then one comment telling the submitter. Report files are not waited for.
+        # Ended: its opinion, its conclusion, then one comment telling the submitter. Report files are not waited for.
         first = finish_round()
         assert writeback() and not writeback()
-        assert [file["name"] for file in host.attachments["field_sheet"]] == ["供应商说明.xlsx", "PPAP意见表-第1轮.xlsx"]
         with space.seed._conn() as conn:
             stored = meego_writebacks.stored_opinion(conn, first)
-            assert meego_submissions.previous_conclusion(space.api, conn, space.tenant_id, OBJECT_REF) == stored["conclusion"]
         label = {"PASS": "符合", "NG": "不符合", "UNKNOWN": "待审核"}[stored["conclusion"]]
         # The fact answers it counted are kept with it, so confirming one later does not change what was written.
         assert (stored["number"], stored["required_from"], stored["answers"]) == (1, "submission", {"round": 0, "previous": None})
         assert host.values["field_ppap"] == next(option["value"] for option in options if option["label"] == label)
-        assert "PPAP 第 1 轮审核意见" in host.values["field_opinion"] and stored["summary"] in host.values["field_opinion"]
+        assert host.values["field_opinion"].startswith(f"**{stored['summary']}**") and stored["summary"].startswith("PPAP 第 1 轮意见")
+        # A field of an earlier version is left as it is.
+        assert host.attachments["field_sheet"] == [{"uid": "mine", "name": "PPAP意见表-第1轮.xlsx"}] and not any(what == "field_sheet" for _, what in host.item_writes)
         [comment] = host.comments
-        assert comment.startswith("@飞书项目用户<!-- mention:") and f'"id": "{space.supplier_key}"' in comment
-        assert comment.splitlines()[0].endswith(stored["summary"]) and "提交人：" in comment and "批准人：" in comment
+        assert comment.startswith("@飞书项目用户<!-- mention:") and f'"id": "{space.supplier_key}"' in comment and "\n" not in comment
+        fixes = stored["counts"]["supplier"]
+        assert comment.endswith(f" 第 1 轮：需修改 {fixes} 处，详见「PPAP 审核意见」" if fixes else " 第 1 轮：无需修改，详见「PPAP 审核意见」")
         shown = client.get(ITEM + "/summary", headers=supplier).json()
-        assert (shown["round"]["conclusion"], shown["field_conclusion"]) == (label, label)
+        assert (shown["round"]["outcome"], shown["writeback"], shown["field_conclusion"]) == ("complete", "done", label)
+        assert shown["field_conclusion_color"] == next(option["color"] for option in options if option["label"] == label)
 
         # The next round. Feishu Project no longer lets the approver write: nothing is written until a space administrator
         # opens the approval plan, and then as them.
@@ -1160,15 +1162,14 @@ def test_a_round_is_written_to_its_work_item_as_it_is_accepted_and_as_it_ends_by
         host.space_admin = True
         assert client.get(APPROVALS, headers=other).status_code == 200
         assert writeback()
-        assert host.values.get("field_ppap") is None and host.values["field_opinion"].startswith("第 2 轮审核中")
+        assert host.values.get("field_ppap") is None and host.values["field_opinion"] == "**PPAP 第 2 轮审核中**\n"
         assert {writer for writer, _ in host.item_writes[writes:]} == {second_admin}
 
         # The approver comes first, then the space's other administrators, most recently seen first.
         second = finish_round()
         assert meego_writebacks.plan(space.api, space.tenant_id, second)["writers"] == [space.admin_key, second_admin]
         assert writeback() and not writeback()
-        assert [file["name"] for file in host.attachments["field_sheet"]] == ["供应商说明.xlsx", "PPAP意见表-第2轮.xlsx"]
-        assert len(host.comments) == 2 and "PPAP 第 2 轮审核意见" in host.comments[1]
+        assert len(host.comments) == 2 and " 第 2 轮：" in host.comments[1] and host.values["field_opinion"].startswith("**PPAP 第 2 轮意见")
         assert {writer for writer, _ in host.item_writes[writes:]} == {second_admin}
 
 
@@ -1178,9 +1179,8 @@ def test_a_writeback_waits_out_feishu_project_being_unreachable_and_leaves_a_con
 
     with NativeSpace(auth_store_factory, monkeypatch, feishu_trial_quota_overrides={FieldDefinitionHost().enterprise: 2000}) as space:
         client, host = space.client, space.host
-        options = [{"label": label, "value": str(701 + index), "is_disabled": 2} for index, label in enumerate(["符合", "不符合", "待审核", "人工放行"])]
         host.definitions += [
-            {"field_key": "field_ppap", "field_alias": "ppap_conclusion", "field_type_key": "select", "field_name": "PPAP 审核结论", "options": options},
+            {"field_key": "field_ppap", "field_alias": "ppap_conclusion", "field_type_key": "select", "field_name": "PPAP 审核结论", "options": CONCLUSION_OPTIONS},
             {"field_key": "field_opinion", "field_alias": "ppap_opinion", "field_type_key": "multi_text", "field_name": "PPAP 审核意见"},
         ]
         host.values["field_ppap"] = "702"
@@ -1216,7 +1216,7 @@ def test_a_writeback_waits_out_feishu_project_being_unreachable_and_leaves_a_con
         space.unreachable = set()
         assert writeback()
         assert job(meego_writebacks.OPEN)[0] == "succeeded" and host.values["field_ppap"] == "704"
-        assert host.values["field_opinion"].startswith("第 1 轮审核中")
+        assert host.values["field_opinion"] == "**PPAP 第 1 轮审核中**\n"
 
         # Its result is queued as the round ends, and again as its reports end, should the round's end not have (a round
         # a previous release finished).
@@ -1229,9 +1229,9 @@ def test_a_writeback_waits_out_feishu_project_being_unreachable_and_leaves_a_con
         with space.worker._conn() as conn, conn.transaction():
             space.worker._queue_finished_notification(conn, task_id, round_id)
         assert writeback() and job(meego_writebacks.RESULT)[0] == "succeeded"
-        assert host.values["field_ppap"] == "704" and "PPAP 第 1 轮审核意见" in host.values["field_opinion"]
+        assert host.values["field_ppap"] == "704" and host.values["field_opinion"].startswith("**PPAP 第 1 轮意见")
         [comment] = host.comments
-        assert "「PPAP 审核结论」在本轮审核期间已被改为「人工放行」，PPAP 没有覆盖。" in comment
+        assert " 第 1 轮：" in comment and "\n" not in comment
 
 
 class WrittenSpace(NativeSpace):
@@ -1303,14 +1303,15 @@ def test_materials_changed_after_a_round_clear_its_conclusion_when_feishu_projec
         shown = space.summary()
         assert (shown["round"]["state"], shown["round"]["settled"], shown["materials"], shown["field_stale"]) == ("running", False, {"count": 1, "changed": False, "submission_changed": False}, False)
         space.write_all()
-        assert host.values["field_round"] == 1.0
+        assert host.values["field_opinion"] == "**PPAP 第 1 轮审核中**\n"
 
         # Ended, its result not yet written: the widget keeps asking. Written: settled, and the field is the round's.
         round_id = space.finish_round()
-        assert space.summary()["round"]["settled"] is False
+        shown = space.summary()
+        assert (shown["round"]["settled"], shown["writeback"]) == (False, "pending")
         space.write_all()
         shown = space.summary()
-        assert shown["round"]["settled"] is True and shown["field_stale"] is False and shown["field_conclusion"] == shown["round"]["conclusion"]
+        assert shown["round"]["settled"] is True and shown["field_stale"] is False and shown["field_conclusion"] in {"符合", "待审核"} and shown["writeback"] == "done"
 
         # A person releases the work item, then the supplier adds a file: the conclusion no longer speaks for the materials.
         host.values["field_ppap"] = "704"
@@ -1323,7 +1324,7 @@ def test_materials_changed_after_a_round_clear_its_conclusion_when_feishu_projec
         for wrong in (materials_event("e0", token="another-token"), materials_event("e0", at=time.time() - 3600), *unsigned):
             refused = client.post(EVENTS, json=wrong)
             assert (refused.status_code, refused.json()["error"]) == (401, "invalid_signature")
-        # Another field (PPAP attaching a round's sheet too), another space, another event: taken and left.
+        # Another field (a field of an earlier PPAP version too), another space, another event: taken and left.
         others = (materials_event("e1", field_type="select", alias="ppap_conclusion"), materials_event("e1s", alias="ppap_opinion_sheet"), materials_event("e2", project="B"))
         for ignored in (*others, materials_event("e3", event_type=1001)):
             assert client.post(EVENTS, json=ignored).status_code == 200
@@ -1336,6 +1337,8 @@ def test_materials_changed_after_a_round_clear_its_conclusion_when_feishu_projec
         space.write_all()
         assert space.job(round_id, meego_writebacks.MATERIALS)[0] == "succeeded"
         assert host.values["field_ppap"] is None and host.values["field_opinion"].splitlines()[0] == f"**{materials_text(1)}**"
+        # All the opinion said stays below that line.
+        assert host.values["field_opinion"].splitlines()[2].startswith("**PPAP 第 1 轮意见")
         assert {writer for writer, _ in host.item_writes[writes:]} == {space.admin_key}
         assert {what for _, what in host.item_writes[writes:]} == {"field_ppap", "field_opinion"}
         shown = space.summary()
@@ -1393,7 +1396,7 @@ def test_a_round_submitted_before_its_attachments_were_kept_is_never_taken_for_c
 
 
 def test_a_round_whose_materials_changed_meanwhile_writes_no_conclusion_and_says_why(auth_store_factory, monkeypatch):
-    from product.meego_writeback import STALE_RESULT
+    from product.meego_writeback import materials_text
     from product.store import meego_writebacks
 
     with WrittenSpace(auth_store_factory, monkeypatch) as space:
@@ -1409,10 +1412,11 @@ def test_a_round_whose_materials_changed_meanwhile_writes_no_conclusion_and_says
         host.files[0] = {**host.files[0], "uid": "replaced-file"}
         round_id = space.finish_round()
         space.write_all()
-        assert host.values["field_ppap"] is None and host.values["field_opinion"].splitlines()[0] == f"**{STALE_RESULT}**"
-        assert [file["name"] for file in host.attachments["field_sheet"]] == ["PPAP意见表-第1轮.xlsx"] and host.values["field_round"] == 1.0
+        opinion = host.values["field_opinion"]
+        assert host.values["field_ppap"] is None and opinion.splitlines()[0] == f"**{materials_text(1)}**" and "**PPAP 第 1 轮意见" in opinion
+        assert host.attachments.get("field_sheet", []) == []
         [comment] = host.comments
-        assert STALE_RESULT in comment and "PPAP 第 1 轮审核意见" in comment
+        assert comment.endswith(" 第 1 轮：资料在审核期间改过，请重新提交预审")
         assert space.job(round_id, meego_writebacks.RESULT)[1]["steps"]["conclusion"]["state"] == "withheld"
         shown = space.summary()
         assert (shown["round"]["settled"], shown["materials"]["changed"], shown["field_stale"], shown["field_conclusion"]) == (True, True, False, None)
@@ -1440,7 +1444,7 @@ def test_the_approval_plan_lists_writebacks_that_wait_or_were_refused_and_a_refu
         host.space_admin = True
         assert client.get(APPROVALS, headers=other).status_code == 200
         space.write_all()
-        assert host.values["field_ppap"] is None and host.values["field_round"] == 1.0
+        assert host.values["field_ppap"] is None and host.values["field_opinion"] == "**PPAP 第 1 轮审核中**\n"
         keys = {writer: {key for who, what, key in host.idempotency if who == writer and what == "field_ppap"} for writer in (space.admin_key, second_admin)}
         assert len(keys[space.admin_key]) == len(keys[second_admin]) == 1 and keys[space.admin_key] != keys[second_admin]
         assert space.plan()["writebacks"] == []
@@ -1454,11 +1458,13 @@ def test_the_approval_plan_lists_writebacks_that_wait_or_were_refused_and_a_refu
         assert [who for who, what, _ in host.idempotency[tried:] if what == "field_opinion"] == [space.admin_key]
         assert space.job(round_id, "result")[0] == "failed"
         [failed] = space.plan()["writebacks"]
-        reason = "写入「PPAP 审核意见」时，内容超过了飞书项目的长度上限。空间管理员打开或刷新本页时，PPAP 会再试一次。"
+        reason = "写入「PPAP 审核意见」时，内容超过了飞书项目的长度上限，打开本页时会再试一次。"
         assert (failed["round_number"], failed["state"], failed["reason"]) == (1, "failed", reason)
-        assert space.summary()["round"]["settled"] is True
+        assert (failed["work_item"]["project_key"], failed["work_item"]["work_item_type_key"], failed["work_item"]["work_item_id"]) == ("A", "story", "42")
+        shown = space.summary()
+        assert (shown["round"]["settled"], shown["writeback"]) == (True, "failed")
 
-        # Attaching the round's sheet is not a change of 「PPAP 资料」; and a check of them that wrote nothing does not
+        # A field of an earlier PPAP version is not 「PPAP 资料」; and a check of them that wrote nothing does not
         # stand for the refused writeback, which stays listed.
         assert client.post(EVENTS, json=materials_event("sheet", alias="ppap_opinion_sheet")).status_code == 200
         assert space.job(round_id, "materials") is None
@@ -1471,7 +1477,7 @@ def test_the_approval_plan_lists_writebacks_that_wait_or_were_refused_and_a_refu
         host.reject_requests = {}
         assert space.plan()["writebacks"] == [failed]
         space.write_all()
-        assert space.job(round_id, "result")[0] == "succeeded" and "PPAP 第 1 轮审核意见" in host.values["field_opinion"]
+        assert space.job(round_id, "result")[0] == "succeeded" and host.values["field_opinion"].startswith("**PPAP 第 1 轮意见")
         assert len(host.comments) == 1 and space.plan()["writebacks"] == []
 
         # A refused writeback of a round no longer counts once a later round is written to the work item.
@@ -1483,12 +1489,10 @@ def test_the_approval_plan_lists_writebacks_that_wait_or_were_refused_and_a_refu
         assert space.job(second, "result")[0] == "failed" and len(host.comments) == 1
         space.submit_round()
         space.write_all()
-        assert host.values["field_opinion"].startswith("第 3 轮审核中") and space.plan()["writebacks"] == []
+        assert host.values["field_opinion"] == "**PPAP 第 3 轮审核中**\n" and space.plan()["writebacks"] == []
 
 
 def test_a_round_that_ends_after_a_later_one_was_accepted_only_adds_its_comment(auth_store_factory, monkeypatch):
-    from product.meego_writeback import LATER_ROUND
-
     with WrittenSpace(auth_store_factory, monkeypatch) as space:
         client, host = space.client, space.host
         space.submit_round()
@@ -1500,7 +1504,104 @@ def test_a_round_that_ends_after_a_later_one_was_accepted_only_adds_its_comment(
         space.submit_round()
         assert space.summary()["round"]["number"] == 2
         space.write_all()
-        assert host.attachments.get("field_sheet", []) == [] and host.values["field_round"] == 2.0
-        assert host.values.get("field_ppap") is None and host.values["field_opinion"].startswith("第 2 轮审核中")
+        assert host.attachments.get("field_sheet", []) == []
+        assert host.values.get("field_ppap") is None and host.values["field_opinion"] == "**PPAP 第 2 轮审核中**\n"
         [comment] = host.comments
-        assert "PPAP 第 1 轮审核意见" in comment and LATER_ROUND in comment
+        assert comment == "第 1 轮已结束，之后已有新的一轮，以「PPAP 审核意见」为准"
+
+
+def test_the_control_reads_its_node_and_the_work_item_and_takes_no_submission_once_either_is_over(auth_store_factory, monkeypatch):
+    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+        client, host = space.client, space.host
+        space.acting(space.supplier_key)
+        # The node the control sits in, matched by its id or its state key, as the supplier may see it.
+        for node_id in ("node_ppap", "ppap_review"):
+            shown = client.get(ITEM + "/summary", params={"node_id": node_id}, headers=space.supplier).json()
+            assert (shown["node"], shown["can_submit"]) == ({"id": node_id, "state": "in_progress"}, True)
+        assert set(host.workflow_reads) == {space.supplier_key}
+        # A node it cannot tell, or none named: nothing is held up.
+        reads = len(host.workflow_reads)
+        assert client.get(ITEM + "/summary", params={"node_id": "elsewhere"}, headers=space.supplier).json()["node"] is None
+        assert client.get(ITEM + "/summary", headers=space.supplier).json()["node"] is None and len(host.workflow_reads) == reads + 1
+        # Nor one named in a form the server does not know: the control works without it.
+        assert client.get(ITEM + "/summary", params={"node_id": "../x"}, headers=space.supplier).json()["node"] is None
+        assert client.post(ITEM + "/submissions", json={"request_id": str(uuid.uuid4()), "extra": 1}, headers=space.supplier).status_code == 400
+
+        # The node handed the materials on: nothing more is submitted from it.
+        host.nodes[0]["status"] = 3
+        shown = client.get(ITEM + "/summary", params={"node_id": "node_ppap"}, headers=space.supplier).json()
+        assert (shown["node"]["state"], shown["can_submit"], shown["block"]) == ("done", False, {"code": "node_done", "message": "本节点已完成，资料已交给 SQE 审批。"})
+        refused = client.post(ITEM + "/submissions", json={"request_id": str(uuid.uuid4()), "node_id": "node_ppap"}, headers=space.supplier)
+        assert (refused.status_code, refused.json()["error"]) == (409, "node_done")
+        host.nodes[0]["status"] = 2
+
+        # The work item was terminated, or reached its end state.
+        for status in ({"state_key": "closed", "is_archived_state": False}, {"state_key": "accepted", "is_archived_state": True}):
+            host.status = status
+            shown = client.get(ITEM + "/summary", headers=space.supplier).json()
+            assert (shown["work_item"], shown["block"]["code"], shown["block"]["message"]) == ({"ended": True}, "work_item_ended", "工作项已结束，不能再提交预审。")
+            refused = client.post(ITEM + "/submissions", json={"request_id": str(uuid.uuid4())}, headers=space.supplier)
+            assert (refused.status_code, refused.json()["error"]) == (409, "work_item_ended")
+        host.status = {"state_key": "started"}
+        assert client.post(ITEM + "/submissions", json={"request_id": str(uuid.uuid4()), "node_id": "node_ppap"}, headers=space.supplier).status_code == 202
+
+
+def test_a_round_that_did_not_run_to_its_end_writes_no_conclusion_and_asks_for_a_new_submission(auth_store_factory, monkeypatch):
+    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+        client, host = space.client, space.host
+        host.values["field_ppap"] = "702"
+        space.submit_round()
+        space.acting(space.admin_key)
+        assert client.post(APPROVALS, json={"scope": "space"}, headers=space.admin).status_code == 201
+        space.write_all()
+        audit = space.worker.claim_job("test-worker")
+        assert audit is not None and space.worker.complete_job(audit, "test-worker", {"error": "checker_crashed"}, "failed")
+        space.write_all()
+        assert host.values["field_ppap"] is None
+        assert host.values["field_opinion"] == "**PPAP 第 1 轮没有审完，请重新提交预审**\n\n没有审完的文件：控制计划.xlsx。\n"
+        [comment] = host.comments
+        assert comment.endswith(" 第 1 轮没有审完，请重新提交预审")
+        shown = space.summary()
+        assert (shown["round"]["state"], shown["round"]["outcome"], shown["writeback"], shown["field_conclusion"], shown["can_submit"]) == ("failed", "incomplete", "done", None, True)
+
+
+def test_a_round_whose_opinion_cannot_be_built_is_written_and_read_as_not_run_to_its_end(auth_store_factory, monkeypatch):
+    from product.store import meego_writebacks
+
+    def unbuildable(*args, **kwargs):
+        raise RuntimeError("opinion")
+
+    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+        client, host = space.client, space.host
+        host.values["field_ppap"] = "702"
+        space.submit_round()
+        space.acting(space.admin_key)
+        assert client.post(APPROVALS, json={"scope": "space"}, headers=space.admin).status_code == 201
+        space.write_all()
+        round_id = space.finish_round()
+        monkeypatch.setattr(meego_writebacks, "round_opinion", unbuildable)
+        space.write_all()
+        # Kept as such, so a later attempt writes the same and the control reads the same.
+        assert space.job(round_id, "result")[1]["opinion"]["conclusion"] == "INCOMPLETE"
+        assert host.values["field_ppap"] is None and host.values["field_opinion"].startswith("**PPAP 第 1 轮没有审完，请重新提交预审**")
+        [comment] = host.comments
+        assert comment.endswith(" 第 1 轮没有审完，请重新提交预审")
+        shown = space.summary()
+        assert (shown["round"]["state"], shown["round"]["outcome"], shown["writeback"], shown["can_submit"]) == ("completed", "incomplete", "done", True)
+
+
+def test_a_waiting_submission_of_a_work_item_that_ended_meanwhile_is_not_accepted_and_charges_nothing(auth_store_factory, monkeypatch):
+    with NativeSpace(auth_store_factory, monkeypatch, feishu_trial_quota_overrides={FieldDefinitionHost().enterprise: 2000}) as space:
+        client, host = space.client, space.host
+        supplier = space.enter(space.supplier_key)
+        space.configure()
+        admin = space.enter(space.admin_key)
+        waited = str(uuid.uuid4())
+        assert space.submit(supplier, waited).status_code == 202
+        space.prepare()
+        assert space.submission(waited)[0] == "waiting"
+        host.status = {"state_key": "closed", "is_archived_state": False}
+        space.acting(space.admin_key)
+        approved = client.post(APPROVALS, json={"scope": "space"}, headers=admin)
+        assert approved.status_code == 201 and approved.json()["settled"] == {"accepted": 0, "waiting": 0, "not_accepted": 1}
+        assert space.submission(waited)[:2] == ("blocked", "work_item_ended") and space.charged() == (0, [])

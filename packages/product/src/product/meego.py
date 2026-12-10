@@ -22,7 +22,6 @@ from product.settings import Settings
 TIMEOUT = httpx.Timeout(20.0)
 DOWNLOAD_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
 MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
-UPLOAD_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
 
 
 # Feishu Project's own answers that this person may not do this: /b/helpcenter/1p8d7djs/5aueo3jr (10301 the operator has
@@ -78,6 +77,18 @@ class WorkItemRef:
         if len(parts) != 3 or not all(_safe_segment(p) for p in parts) or not parts[2].isdigit():
             raise ValueError("invalid_work_item")
         return cls(*parts)
+
+
+# NodeStatus (/b/helpcenter/1p8d7djs/pue9fm91): 1 unreach, 2 reached, 3 passed.
+_NODE_STATES = {1: "unreached", 2: "in_progress", 3: "done"}
+# 终止 is the work item state "closed" (/b/helpcenter/1p8d7djs/z2ox1bjb: it excludes every other state when queried).
+ABORTED_STATE = "closed"
+
+
+def _ended(status: object) -> bool:
+    """The work item was terminated or reached its end state (获取工作项详情 work_item_status, /b/helpcenter/1p8d7djs/r9jxqxnd):
+    ``state_key`` "closed" or ``is_archived_state`` true. Anything else, or nothing read, is not taken for ended."""
+    return isinstance(status, dict) and (status.get("state_key") == ABORTED_STATE or status.get("is_archived_state") is True)
 
 
 def _safe_segment(value: str) -> bool:
@@ -286,7 +297,26 @@ class MeegoClient:
                             "field_key": str(field.get("field_key") or ""),
                         }
                     )
-        return {"name": str(row.get("name") or ""), "files": files, "attachment_field_keys": [source] if source else []}
+        return {"name": str(row.get("name") or ""), "files": files, "attachment_field_keys": [source] if source else [], "ended": _ended(row.get("work_item_status"))}
+
+    def node_state(self, user_key: str, item: WorkItemRef, node_id: str) -> str | None:
+        """Where one node of a node-flow work item stands for this person: "unreached", "in_progress" or "done".
+
+        Read with 获取工作流详情 (/b/helpcenter/1p8d7djs/5hcmcl04, flow_type 0 for node flows) as the person, strictly
+        (``person_headers``); ``workflow_nodes[].status`` is 1 not started, 2 in progress, 3 done (NodeStatus,
+        /b/helpcenter/1p8d7djs/pue9fm91). The node is matched by its id or its state key, as the host's context may give
+        either. None whenever it cannot be told: no such node, no rights, the interface not answering or answering
+        otherwise. Nothing is held up by that.
+        """
+        try:
+            payload = self._post(f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}/workflow/query", {"flow_type": 0}, user_key, "workflow")
+        except MeegoError:
+            return None
+        data = payload.get("data")
+        nodes = data.get("workflow_nodes") if isinstance(data, dict) else None
+        found = [node for node in nodes if isinstance(node, dict) and node_id in (node.get("id"), node.get("state_key"))] if isinstance(nodes, list) else []
+        status = found[0].get("status") if len(found) == 1 else None
+        return _NODE_STATES.get(status) if isinstance(status, int) else None
 
     def download(self, user_key: str, item: WorkItemRef, uid: str) -> bytes:
         headers = {**self.person_headers(user_key), "Content-Type": "application/json"}
@@ -357,25 +387,6 @@ class MeegoClient:
             idempotency=idempotency,
         )
 
-    def field_number(self, user_key: str, item: WorkItemRef, field_key: str) -> float | None:
-        """What a number field holds on this work item now, or None when empty."""
-        field = self._field_value(user_key, item, field_key)
-        value = field.get("field_value") if field else None
-        try:
-            return float(value) if value not in (None, "") else None
-        except (TypeError, ValueError):
-            return None
-
-    def set_number(self, user_key: str, item: WorkItemRef, field_key: str, value: int, idempotency: str) -> None:
-        """Set a number field: /b/helpcenter/1p8d7djs/1tj6ggll (数字, number: a float in and out)."""
-        self._put(
-            f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}",
-            {"update_fields": [{"field_key": field_key, "field_value": value}]},
-            user_key,
-            "field_update",
-            idempotency=idempotency,
-        )
-
     def field_markdown(self, user_key: str, item: WorkItemRef, field_key: str) -> str:
         """A rich-text field as Markdown, or its plain text when Feishu Project gives no Markdown; empty when it holds nothing."""
         field = self._field_value(user_key, item, field_key, markdown=True) or {}
@@ -414,29 +425,6 @@ class MeegoClient:
         # Older spaces may use a single generic attachment in the absence of a dedicated material field.
         generic = [f for f in fields if f.get("field_type_key") == "multi_file" and not f.get("is_obsoleted") and not any(s.matches(f) for s in RESERVED)]
         return str(generic[0]["field_key"]) if len(generic) == 1 else None
-
-    def field_files(self, user_key: str, item: WorkItemRef, field_key: str) -> list[dict]:
-        """The files an attachment field holds now: each one's uid and name."""
-        field = self._field_value(user_key, item, field_key) or {}
-        values = field.get("field_value")
-        return [{"uid": str(value["uid"]), "name": str(value.get("name") or "")} for value in values or [] if isinstance(value, dict) and value.get("uid")] if isinstance(values, list) else []
-
-    def upload_file(self, user_key: str, item: WorkItemRef, field_key: str, name: str, content: bytes, content_type: str, idempotency: str | None = None) -> None:
-        """Append one file to an attachment field."""
-        headers = {**self.person_headers(user_key), **({"X-IDEM-UUID": idempotency} if idempotency else {})}
-        url = f"{self.base}/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}/file/upload"
-        try:
-            response = self.http.post(url, headers=headers, data={"field_key": field_key}, files={"file": (name, content, content_type)}, timeout=UPLOAD_TIMEOUT)
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            raise MeegoError("meego_unavailable") from None
-        except httpx.HTTPError:
-            raise MeegoError("meego_upload_failed", unknown=True) from None
-        self._json(response, "upload")
-
-    def delete_files(self, user_key: str, item: WorkItemRef, field_key: str, uids: list[str], idempotency: str) -> None:
-        """Remove files from one attachment field of this work item: /b/helpcenter/1p8d7djs/lhvqwtl0."""
-        body = {"project_key": item.project_key, "work_item_id": item.work_item_id, "field_key": field_key, "uuids": uids}
-        self._post("/open_api/file/delete", body, user_key, "file_delete", idempotency=idempotency)
 
     def _comment_object(self, item: WorkItemRef) -> dict:
         return {"type": "WORKITEM", "work_item_type_key": item.work_item_type_key, "work_item_id": item.work_item_id}

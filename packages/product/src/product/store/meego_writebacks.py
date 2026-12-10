@@ -13,8 +13,8 @@ first. Only Feishu Project identities are used. When Feishu Project refuses all 
 administrator opens the approval plan, and is then tried as them first; when Feishu Project does not answer, it is
 simply tried again later.
 
-The result writeback also computes the round's opinion sheet once and keeps its conclusion and counts on the job: what
-the work item's widget and the approval plan show for a finished round is read from there.
+The result writeback also computes the round's opinion once and keeps its conclusion and counts on the job: what the
+work item's PPAP control shows for a finished round is read from there.
 
 A writeback Feishu Project refused as a request (not for want of rights) stops as failed, with the reason in plain
 words; it and those waiting for someone who may write are listed in the approval plan (``unfinished``), and it is
@@ -255,7 +255,7 @@ def close_open(store, round_id: str) -> dict:
 
 
 def stored_opinion(conn, round_id: str) -> dict | None:
-    """The finished round's conclusion and counts as its opinion sheet decided them, once the result writeback computed it."""
+    """The finished round's conclusion and counts as its opinion decided them, once the result writeback computed it."""
     row = conn.execute("SELECT payload->'opinion' FROM engine.jobs WHERE id = %s AND kind = %s", (job_id(round_id, RESULT), KIND)).fetchone()
     return row[0] if row and isinstance(row[0], dict) else None
 
@@ -304,9 +304,9 @@ def conclusion_standing(conn, round_id: str, finished: bool, current_uids: froze
     return {"established": established, "cleared_for_current": cleared, "settled": settled}
 
 
-_REASON_WAITING = "飞书项目不允许已知的空间管理员写入这个工作项。等有权限的空间管理员打开本页后，PPAP 会以他的身份补写。"
-# A refused writeback is tried again whenever a space administrator opens the approval plan (``nudge_space``).
-_REASON_RETRIED = "空间管理员打开或刷新本页时，PPAP 会再试一次。"
+# A waiting writeback goes first as whoever opens the approval plan; a refused one is tried again then (``nudge_space``).
+_REASON_WAITING = "打开过本页的空间管理员都不能修改这个工作项，请有修改权限的空间管理员打开本页。"
+_REASON_RETRIED = "，打开本页时会再试一次。"
 
 
 def unfinished(store, space, limit: int = 50) -> list[dict]:
@@ -340,7 +340,7 @@ def unfinished(store, space, limit: int = 50) -> list[dict]:
                 "work_item": work_item_link(store.settings, row["object_ref"], row["work_item_name"]),
                 "round_number": row["number"],
                 "state": "failed" if failed else "waiting",
-                "reason": str((row["result"] or {}).get("message") or "飞书项目没有收下这次写入。") + _REASON_RETRIED if failed else _REASON_WAITING,
+                "reason": str((row["result"] or {}).get("message") or "飞书项目没有收下这次写入").rstrip("。") + _REASON_RETRIED if failed else _REASON_WAITING,
             }
         )
     return found
@@ -353,8 +353,7 @@ def round_state(store, tenant_id: str, round_id: str) -> dict | None:
         cur.execute(
             f"""SELECT r.execution, w.object_ref,
                        (SELECT COUNT(*) FROM {rounds} AND (p.created_at, p.id) <= (r.created_at, r.id)) AS number,
-                       NOT EXISTS (SELECT 1 FROM {rounds} AND (p.created_at, p.id) > (r.created_at, r.id)) AS latest,
-                       (SELECT COUNT(*) FROM product.round_inputs i WHERE i.round_id = r.id AND i.role = 'target') AS files
+                       NOT EXISTS (SELECT 1 FROM {rounds} AND (p.created_at, p.id) > (r.created_at, r.id)) AS latest
                 FROM product.audit_rounds r JOIN product.round_writeback_targets w ON w.round_id = r.id AND {_TARGET}
                      LEFT JOIN product.meego_submissions s ON s.round_id = r.id AND s.state = 'accepted'
                 WHERE r.id = %s AND r.tenant_id = %s""",
@@ -405,9 +404,8 @@ def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> 
             "project_key": head["project_key"],
             "work_item_type_key": head["work_item_type_key"],
             "submitter_key": head["user_key"],
-            # Named in the comment so a reader does not take the writer for the author.
+            # Mentioned in the round's comment.
             "submitter": store._display_name(conn, tenant_id, str(head["submitted_by"])),
-            "approver": store._display_name(conn, tenant_id, str(head["approved_by"])) if head["approved_by"] else None,
             # The space settings the round was submitted under; None for submissions made before they were kept.
             "customer": head["customer"],
             "required_types": list(head["required_types"] or []),
@@ -419,7 +417,7 @@ def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> 
 
 
 def _bundle(store, reader: Principal, round_id: str, answers: int | None) -> tuple[dict, dict, int] | None:
-    """One round's frozen result as the opinion sheet reads it, with the fact answers it counted: the first ``answers``
+    """One round's frozen result as the opinion reads it, with the fact answers it counted: the first ``answers``
     of them, or all it has now when None."""
     from product.store.fact_answers import answer_count, confirmed_results
     from product.store.task_view import round_file_audits
@@ -443,12 +441,13 @@ def _frozen_settings(store, round_id: str) -> tuple[str | None, list[str]] | Non
 
 
 def round_opinion(store, tenant_id: str, round_id: str, head: dict, number: int, kept: dict | None = None):
-    """The round's opinion sheet (``product.opinion_sheet``) and the facts kept about it.
+    """The round's opinion (``product.opinion_sheet``) and the facts kept about it.
 
     The document types the supplier had to hand in are those of the space settings the round was submitted under; a
     submission made before those were kept uses the space's settings as they are now, and the facts say which. Once
-    kept, the same facts are used again, so the same round always gives the same sheet: the fact answers it counted
-    are those it had when first computed, and an answer confirmed later (on the web) does not change it.
+    kept, the same facts are used again, so the same round always gives the same opinion: the fact answers it counted
+    are those it had when first computed, and an answer confirmed later (on the web) does not change it. Its conclusion
+    is INCOMPLETE for a round that did not run to its end.
     """
     from product.opinion_sheet import build_opinion
     from product.store.meego_approvals import Space
@@ -474,7 +473,7 @@ def round_opinion(store, tenant_id: str, round_id: str, head: dict, number: int,
         frozen = _frozen_settings(store, round["predecessor_id"])
         previous = {**before[1], "required_types": frozen[1] if frozen else required}
         previous_answers = before[2]
-    opinion = build_opinion(number=number, customer=customer, required_types=required, previous=previous, **bundle)
+    opinion = build_opinion(number=number, customer=customer, required_types=required, previous=previous, execution=round["execution"], **bundle)
     facts = {
         "number": number,
         "conclusion": opinion.conclusion,

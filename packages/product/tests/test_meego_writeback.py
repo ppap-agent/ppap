@@ -12,20 +12,17 @@ from product.meego_writeback import (
     DONE,
     RELEASE_LABEL,
     Steps,
+    comment_marks,
     comment_text,
     conclusion_option,
-    fit,
-    is_sheet,
-    kept_text,
+    legacy_mark,
     materials_text,
     mention,
     open_mark,
     open_text,
-    round_mark,
+    opinion_marks,
     run,
-    sheet_name,
     step_id,
-    written_by,
 )
 from product.opinion_sheet import build_opinion
 from product.settings import Settings
@@ -39,8 +36,8 @@ DEFINITIONS = [
     {"field_key": "f_files", "field_alias": "ppap_files", "field_name": "PPAP 资料", "field_type_key": "multi_file"},
     {"field_key": "f_conclusion", "field_alias": "ppap_conclusion", "field_name": "PPAP 审核结论", "field_type_key": "select", "options": OPTIONS},
     {"field_key": "f_opinion", "field_alias": "ppap_opinion", "field_name": "PPAP 审核意见", "field_type_key": "multi_text"},
+    # Left from an earlier version: never written.
     {"field_key": "f_sheet", "field_alias": "ppap_opinion_sheet", "field_name": "PPAP 意见表", "field_type_key": "multi_file"},
-    {"field_key": "f_round", "field_alias": "ppap_round", "field_name": "PPAP 轮次", "field_type_key": "number"},
 ]
 
 
@@ -51,7 +48,6 @@ class WorkItem:
     def __init__(self, definitions=DEFINITIONS):
         self.definitions = definitions
         self.values: dict = {}
-        self.files: dict[str, list[dict]] = {"f_sheet": []}
         self.comments: list[str] = []
         self.writes: list[tuple[str, str]] = []
         self.refuse: dict[str, set[str]] = {}
@@ -88,13 +84,6 @@ class WorkItem:
     def field_markdown(self, user_key, item, key):
         return self.values.get(key) or ""
 
-    def field_number(self, user_key, item, key):
-        return self.values.get(key)
-
-    def set_number(self, user_key, item, key, value, idempotency):
-        self._write(user_key, "round", idempotency)
-        self.values[key] = float(value)
-
     def work_item_files(self, user_key, item):
         return {"files": [{"uid": uid, "name": uid + ".xlsx"} for uid in self.materials]}
 
@@ -103,19 +92,6 @@ class WorkItem:
         self.values[key] = markdown
         if lost:
             raise MeegoError("meego_unavailable", unknown=True)
-
-    def field_files(self, user_key, item, key):
-        return [dict(file) for file in self.files.get(key, [])]
-
-    def upload_file(self, user_key, item, key, name, content, content_type, idempotency):
-        lost = self._write(user_key, "upload", idempotency)
-        self.files.setdefault(key, []).append({"uid": f"u{len(self.writes)}", "name": name, "content": content})
-        if lost:
-            raise MeegoError("meego_upload_failed", unknown=True)
-
-    def delete_files(self, user_key, item, key, uids, idempotency):
-        self._write(user_key, "delete", idempotency)
-        self.files[key] = [file for file in self.files[key] if file["uid"] not in uids]
 
     def comment_texts(self, user_key, item):
         yield from reversed(self.comments)
@@ -135,23 +111,19 @@ def result_steps(host: WorkItem, opinion, number: int, receipts: dict, baseline)
     """The result writeback's steps in order, as the API runs them."""
     steps = Steps(host, ITEM, ROUND, "result")
 
+    incomplete = opinion.conclusion == "INCOMPLETE"
+
     def comment(user_key):
-        kept = receipts.get("conclusion") or {}
-        body = comment_text(
-            opinion.markdown,
-            opinion.summary,
-            number=number,
-            who=mention("sup", "供应商甲", "a@example.com"),
-            note="由 PPAP 写回。",
-            kept=kept_text(kept.get("label")) if kept.get("state") == "kept" else None,
-            attachment=sheet_name(number),
-        )
-        return steps.comment(user_key, body, round_mark(number))
+        case = "incomplete" if incomplete else "result"
+        body = comment_text(number, mention("sup", "供应商甲", "a@example.com"), case, opinion.counts["supplier"])
+        return steps.comment(user_key, body, comment_marks(number))
+
+    def conclude(user_key):
+        return steps.withhold(user_key, baseline) if incomplete else steps.conclusion(user_key, opinion.conclusion, baseline)
 
     return [
-        ("sheet", lambda user_key: steps.sheet(user_key, number, opinion.xlsx)),
-        ("opinion", lambda user_key: steps.text(user_key, fit(opinion.markdown, sheet_name(number)) + f"\n（{round_mark(number)}）\n", round_mark(number))),
-        ("conclusion", lambda user_key: steps.conclusion(user_key, opinion.conclusion, baseline)),
+        ("opinion", lambda user_key: steps.text(user_key, opinion.markdown, opinion_marks(number))),
+        ("conclusion", conclude),
         ("comment", comment),
     ]
 
@@ -165,56 +137,7 @@ def frozen_round(execution="completed", findings=()):
 def opinion_of(round, number=2):
     files = [{"file": {"id": "plan", "original_filename": "控制计划.xlsx"}, "selection": "selected", "removal_reason": None, "match": {"state": "matched", "document_type": "控制计划"}}]
     audits = round_file_audits(round, {"plan"}, for_report=True)
-    return build_opinion(number=number, customer="UAES", required_types=[], previous=None, audits=audits, files=files, round_inputs=round["inputs"])
-
-
-def test_the_round_s_workbook_is_attached_once_and_only_earlier_ppap_workbooks_are_removed():
-    host = WorkItem()
-    others = [
-        {"uid": "own", "name": "供应商自评意见表.xlsx"},
-        {"uid": "copy", "name": "PPAP意见表-第1轮.xlsx.bak"},
-        {"uid": "renamed", "name": "PPAP意见表-第1轮(1).xlsx"},
-    ]
-    host.files["f_sheet"] = [*others, {"uid": "old", "name": "PPAP意见表-第1轮.xlsx"}]
-    steps = Steps(host, ITEM, ROUND, "result")
-    assert steps.sheet("approver", 2, b"xlsx") == {"state": "written", "name": "PPAP意见表-第2轮.xlsx", "earlier": "written"}
-    assert [file["name"] for file in host.files["f_sheet"]] == [file["name"] for file in others] + ["PPAP意见表-第2轮.xlsx"]
-    assert host.writes == [("approver", "upload"), ("approver", "delete")]
-    # Taken up again: the workbook is there and nothing earlier is left, so nothing is sent.
-    assert steps.sheet("admin", 2, b"xlsx") == {"state": "unchanged", "name": "PPAP意见表-第2轮.xlsx", "earlier": "none"}
-    assert len(host.writes) == 2
-    assert [is_sheet(name) for name in ("PPAP意见表-第12轮.xlsx", "PPAP意见表-第1轮.xlsx.bak", "意见表-第1轮.xlsx", "PPAP意见表-第一轮.xlsx")] == [True, False, False, False]
-
-
-def test_a_workbook_upload_whose_reply_is_lost_is_read_back_not_sent_again():
-    host = WorkItem()
-    host.lose = {"upload"}
-    steps = Steps(host, ITEM, ROUND, "result")
-    assert steps.sheet("approver", 1, b"xlsx")["state"] == "written" and host.writes == [("approver", "upload")]
-    host.files["f_sheet"].clear()
-    host.drop, host.lose = {"upload"}, set()
-    assert steps.sheet("approver", 1, b"xlsx") == {"state": "unknown", "name": "PPAP意见表-第1轮.xlsx"}
-    # The same write of the same round always carries the same idempotency key.
-    assert len(host.keys["upload"]) == 1
-
-
-def test_a_refused_deletion_leaves_the_new_workbook_standing():
-    host = WorkItem()
-    host.files["f_sheet"] = [{"uid": "old", "name": "PPAP意见表-第1轮.xlsx"}]
-    host.refuse = {"approver": {"delete"}}
-    assert Steps(host, ITEM, ROUND, "result").sheet("approver", 2, b"xlsx")["earlier"] == "failed"
-    assert [file["name"] for file in host.files["f_sheet"]] == ["PPAP意见表-第1轮.xlsx", "PPAP意见表-第2轮.xlsx"]
-
-
-def test_a_long_sheet_keeps_its_summary_and_first_rows_and_points_to_the_workbook():
-    rows = "\n".join(f"| {index} | 控制计划.xlsx | {'检验频次与流程图不一致。' * 20} |" for index in range(1, 400))
-    files = "### 文件清单\n\n| 应交文件 | 本轮文件 | 结果 |\n|---|---|---|\n| 控制计划 | 控制计划.xlsx | 不符合 |\n"
-    markdown = f"**第 3 轮：需修改 399 处。**\n\n结论：**不符合**\n\n### 需要供应商处理\n\n| # | 文件 | 问题 |\n|---|---|---|\n{rows}\n\n{files}"
-    short = fit(markdown, "PPAP意见表-第3轮.xlsx", limit=20_000)
-    assert len(short) <= 20_000 and short.startswith("**第 3 轮：需修改 399 处。**\n")
-    assert "| # | 文件 | 问题 |\n|---|---|---|\n| 1 |" in short and "| 控制计划 | 控制计划.xlsx | 不符合 |" in short
-    assert re.search(r"（另有 \d+ 行未列出）", short) and short.rstrip().endswith("完整的表格见附件「PPAP意见表-第3轮.xlsx」。")
-    assert fit("**短**\n", "x.xlsx") == "**短**\n"
+    return build_opinion(number=number, customer="UAES", required_types=[], previous=None, audits=audits, files=files, round_inputs=round["inputs"], execution=round["execution"])
 
 
 def remembering() -> tuple[dict, object]:
@@ -234,13 +157,12 @@ def test_open_clears_the_conclusion_and_a_person_s_later_value_is_kept_by_the_re
     remembered, before = remembering()
     opened = Steps(host, ITEM, ROUND, "open")
     assert opened.clear("approver", before) == {"state": "written"} and host.values["f_conclusion"] is None
-    assert opened.text("approver", open_text(2, 3), open_mark(2)) == {"state": "written"}
-    assert host.values["f_opinion"].startswith("第 2 轮审核中（共 3 份文件）") and remembered == {"before": IDS["不符合"]}
+    assert opened.text("approver", open_text(2), [open_mark(2)]) == {"state": "written"}
+    assert host.values["f_opinion"] == "**PPAP 第 2 轮审核中**\n" and remembered == {"before": IDS["不符合"]}
     # While the round runs an SQE lets the work item pass.
     host.values["f_conclusion"] = IDS[RELEASE_LABEL]
     kept = Steps(host, ITEM, ROUND, "result").conclusion("approver", "NG", lambda current: None)
     assert kept == {"state": "kept", "label": RELEASE_LABEL} and host.values["f_conclusion"] == IDS[RELEASE_LABEL]
-    assert kept_text(kept["label"]) == "「PPAP 审核结论」在本轮审核期间已被改为「人工放行」，PPAP 没有覆盖。"
     # PPAP itself never writes 人工放行.
     assert all(conclusion_option(IDS, conclusion)[0] != RELEASE_LABEL for conclusion in ("PASS", "NG", "UNKNOWN"))
 
@@ -298,34 +220,46 @@ def test_the_round_s_comment_is_posted_once_and_a_lost_reply_is_read_back():
     host = WorkItem()
     host.lose = {"comment"}
     steps = Steps(host, ITEM, ROUND, "result")
-    assert steps.comment("approver", "第 2 轮\n（PPAP 第 2 轮审核意见）\n", round_mark(2)) == {"state": "written"}
-    assert steps.comment("admin", "第 2 轮\n（PPAP 第 2 轮审核意见）\n", round_mark(2)) == {"state": "unchanged"}
-    assert host.comments == ["第 2 轮\n（PPAP 第 2 轮审核意见）\n"]
+    first = comment_text(2, "@供应商甲", "result", 3)
+    assert steps.comment("approver", first, comment_marks(2)) == {"state": "written"}
+    # Read again, a comment of the round in any wording is the one: it is not posted again however the round now reads.
+    assert steps.comment("admin", comment_text(2, "@供应商甲", "changed"), comment_marks(2)) == {"state": "unchanged"}
+    assert host.comments == [first]
+    # A comment written before the comment became one line is still found by what it ended with.
+    host = WorkItem()
+    host.comments = [f"@供应商甲 第 2 轮：需修改 1 处。\n| 1 | 件号栏为空 |\n由 PPAP 写回。（{legacy_mark(2)}）\n"]
+    assert Steps(host, ITEM, ROUND, "result").comment("approver", first, comment_marks(2)) == {"state": "unchanged"}
+    # Another round's comment is not this one's.
+    host.comments = [comment_text(12, "@供应商甲", "result", 1), comment_text(1, "@供应商甲", "incomplete")]
+    assert Steps(host, ITEM, ROUND, "result").comment("approver", first, comment_marks(2)) == {"state": "written"}
     # A comment whose write was lost and is not found stays unknown: it is never sent again blindly.
     host = WorkItem()
     host.drop = {"comment"}
     receipts: dict = {}
-    steps = [("comment", lambda user_key: Steps(host, ITEM, ROUND, "result").comment(user_key, "x", round_mark(2)))]
+    steps = [("comment", lambda user_key: Steps(host, ITEM, ROUND, "result").comment(user_key, "x", comment_marks(2)))]
     outcome = run(steps, ["approver", "admin"], receipts, lambda saved: None)
     assert outcome == {"state": "unknown", "reason": "meego_writeback_unknown", "step": "comment"} and receipts["comment"]["state"] == "unknown"
     assert host.comments == [] and len(host.keys["comment"]) == 1
 
 
-def test_the_comment_mentions_the_submitter_then_gives_the_summary_and_the_sheet():
+def test_the_comment_is_one_line_that_mentions_the_submitter_and_points_to_the_opinion():
     note = mention("7012345678901234567", "张三>", "zs@example.com")
     data = json.loads(note.split("<!-- mention:", 1)[1].removesuffix(" -->"))
     assert note.startswith("@张三＞<!-- mention:") and data == {"id": "7012345678901234567", "cn_name": "张三>", "en_name": "张三>", "email": "zs@example.com", "blockType": "AT_USER_BLOCK"}
     # People name themselves: a name never becomes a link, a mention, a hidden comment or a heading.
     for name in ("[点此](https://evil.example)", "<!-- x -->", "@所有人", "www.evil.example", "**粗体**"):
-        shown = mention("7012345678901234567", name, "").split("<!-- mention:", 1)[0] + written_by(name, name)
+        shown = mention("7012345678901234567", name, "").split("<!-- mention:", 1)[0]
         assert not re.search(r"[\[\]<>@*]|://|www\.", shown.removeprefix("@")), shown
-    assert written_by(None, "") == "由 PPAP 写回。提交人：（未显示姓名）；批准人：（未显示姓名）。"
-    sheet = "**第 2 轮：需修改 1 处。**\n\n结论：**不符合**\n\n### 需要供应商处理\n\n| # | 问题 |\n|---|---|\n| 1 | 件号栏为空 |\n"
-    text = comment_text(sheet, "第 2 轮：需修改 1 处。", number=2, who=note, note="由 PPAP 写回。", kept=kept_text("人工放行"), attachment=None)
-    first, *rest = text.splitlines()
-    assert first == note + " 第 2 轮：需修改 1 处。" and "**第 2 轮" not in text
-    assert "| 1 | 件号栏为空 |" in rest and "「PPAP 审核结论」在本轮审核期间已被改为「人工放行」，PPAP 没有覆盖。" in rest
-    assert rest[-1] == "由 PPAP 写回。（PPAP 第 2 轮审核意见）"
+    assert [comment_text(2, "@甲", case, fixes) for case, fixes in (("result", 3), ("result", 0), ("changed", 0), ("incomplete", 0), ("later", 3))] == [
+        "@甲 第 2 轮：需修改 3 处，详见「PPAP 审核意见」",
+        "@甲 第 2 轮：无需修改，详见「PPAP 审核意见」",
+        "@甲 第 2 轮：资料在审核期间改过，请重新提交预审",
+        "@甲 第 2 轮没有审完，请重新提交预审",
+        "第 2 轮已结束，之后已有新的一轮，以「PPAP 审核意见」为准",
+    ]
+    for case in ("result", "changed", "incomplete", "later"):
+        text = comment_text(2, "@甲", case, 1)
+        assert "\n" not in text and any(mark in text for mark in comment_marks(2)) and not any(mark in text for mark in comment_marks(12))
 
 
 def test_each_step_is_written_by_the_first_writer_feishu_project_lets_write_it():
@@ -336,11 +270,11 @@ def test_each_step_is_written_by_the_first_writer_feishu_project_lets_write_it()
     saved = []
     outcome = run(result_steps(host, opinion, 2, receipts, lambda current: None), ["approver", "admin1", "admin2"], receipts, lambda done: saved.append(dict(done)))
     assert outcome == {"state": "written", "reason": None}
-    assert {name: receipt["by"] for name, receipt in receipts.items()} == {"sheet": "admin1", "opinion": "admin1", "conclusion": "admin1", "comment": "admin2"}
-    assert [writer for writer, _ in host.writes] == ["admin1", "admin1", "admin1", "admin2"] and len(saved) == 4
+    assert {name: receipt["by"] for name, receipt in receipts.items()} == {"opinion": "admin1", "conclusion": "admin1", "comment": "admin2"}
+    assert [writer for writer, _ in host.writes] == ["admin1", "admin1", "admin2"] and len(saved) == 3
     # Taken up again, nothing is sent twice.
     assert run(result_steps(host, opinion, 2, receipts, lambda current: None), ["approver"], receipts, lambda done: None)["state"] == "written"
-    assert len(host.writes) == 4
+    assert len(host.writes) == 3
 
 
 def test_when_nobody_can_write_a_step_the_rest_waits_and_a_later_writer_finishes_only_what_is_left():
@@ -350,32 +284,39 @@ def test_when_nobody_can_write_a_step_the_rest_waits_and_a_later_writer_finishes
     receipts: dict = {}
     waiting = run(result_steps(host, opinion, 2, receipts, lambda current: None), ["approver"], receipts, lambda done: None)
     assert waiting == {"state": "waiting_writer", "reason": "no_writer", "step": "conclusion", "partial": True}
-    assert set(receipts) == {"sheet", "opinion"} and host.comments == []
+    assert set(receipts) == {"opinion"} and host.comments == []
     # A space administrator opens the approval plan and is tried first.
     assert run(result_steps(host, opinion, 2, receipts, lambda current: None), ["admin", "approver"], receipts, lambda done: None)["state"] == "written"
     assert [what for writer, what in host.writes if writer == "admin"] == ["conclusion", "comment"]
-    assert all(receipts[name]["state"] in DONE for name in ("sheet", "opinion", "conclusion", "comment"))
+    assert all(receipts[name]["state"] in DONE for name in ("opinion", "conclusion", "comment"))
 
 
-def test_a_failed_round_still_tells_the_work_item_it_waits_for_a_person():
+def test_a_round_that_did_not_run_to_its_end_writes_no_conclusion_and_asks_for_a_new_submission():
     round = frozen_round("failed")
     round["failure"] = {"code": "execution_failed", "message": "审核执行失败。"}
     opinion = opinion_of(round)
-    assert opinion.conclusion == "UNKNOWN" and opinion.counts["technical"] == 1
+    assert opinion.conclusion == "INCOMPLETE"
     host = WorkItem()
+    # What the field held as the round began is not taken for this round's.
+    host.values["f_conclusion"] = IDS["符合"]
     receipts: dict = {}
-    assert run(result_steps(host, opinion, 2, receipts, lambda current: None), ["approver"], receipts, lambda done: None)["state"] == "written"
-    assert host.values["f_conclusion"] == IDS["待审核"] and "PPAP 未能完成的检查" in host.values["f_opinion"]
-    assert host.comments[0].splitlines()[0].endswith(opinion.summary) and round_mark(2) in host.comments[0]
-    assert [file["name"] for file in host.files["f_sheet"]] == ["PPAP意见表-第2轮.xlsx"]
+    assert run(result_steps(host, opinion, 2, receipts, lambda current: IDS["符合"]), ["approver"], receipts, lambda done: None)["state"] == "written"
+    assert host.values["f_conclusion"] is None and receipts["conclusion"]["state"] == "withheld"
+    assert host.values["f_opinion"] == "**PPAP 第 2 轮没有审完，请重新提交预审**\n\n没有审完的文件：控制计划.xlsx。\n"
+    (comment,) = host.comments
+    assert comment.startswith("@供应商甲<!-- mention:") and comment.endswith(" --> 第 2 轮没有审完，请重新提交预审")
+    # Read again, the opinion is the one: nothing is written twice.
+    assert Steps(host, ITEM, ROUND, "result").text("admin", opinion.markdown, opinion_marks(2)) == {"state": "unchanged"}
 
 
 def test_a_space_without_a_ppap_field_skips_that_step_only():
-    host = WorkItem([definition for definition in DEFINITIONS if definition["field_alias"] not in {"ppap_opinion_sheet", "ppap_conclusion"}])
+    host = WorkItem([definition for definition in DEFINITIONS if definition["field_alias"] != "ppap_conclusion"])
     opinion = opinion_of(frozen_round(findings=[]))
     receipts: dict = {}
     assert run(result_steps(host, opinion, 1, receipts, lambda current: None), ["approver"], receipts, lambda done: None)["state"] == "written"
-    assert (receipts["sheet"]["state"], receipts["conclusion"]["state"], receipts["comment"]["state"]) == ("not_configured", "not_configured", "written")
+    assert (receipts["opinion"]["state"], receipts["conclusion"]["state"], receipts["comment"]["state"]) == ("written", "not_configured", "written")
+    # A field of an earlier version is left as it is.
+    assert [what for _, what in host.writes] == ["opinion", "comment"] and "f_sheet" not in host.values
 
 
 def test_an_unknown_conclusion_finds_the_new_option_or_a_space_s_older_option_name():
@@ -478,19 +419,10 @@ def test_the_idempotency_key_of_a_write_names_its_writer():
     host = WorkItem()
     host.lose = {"comment"}
     steps = Steps(host, ITEM, ROUND, "result")
-    steps.comment("approver", "第 2 轮\n", round_mark(2))
+    steps.comment("approver", "第 2 轮\n", comment_marks(2))
     host.comments.clear()
-    steps.comment("admin", "第 2 轮\n", round_mark(2))
+    steps.comment("admin", "第 2 轮\n", comment_marks(2))
     assert host.keys["comment"] == {step_id(ROUND, "result", "comment", "approver"), step_id(ROUND, "result", "comment", "admin")}
-
-
-def test_the_round_field_holds_the_round_s_number_once():
-    host = WorkItem()
-    steps = Steps(host, ITEM, ROUND, "open")
-    assert steps.round("approver", 3) == {"state": "written"} and host.values["f_round"] == 3.0
-    assert steps.round("admin", 3) == {"state": "unchanged"} and [what for _, what in host.writes] == ["round"]
-    without = WorkItem([definition for definition in DEFINITIONS if definition["field_alias"] != "ppap_round"])
-    assert Steps(without, ITEM, ROUND, "open").round("approver", 3) == {"state": "not_configured"} and without.writes == []
 
 
 def test_materials_that_changed_after_the_round_are_read_again_and_clear_what_speaks_for_the_old_files():
@@ -506,12 +438,14 @@ def test_materials_that_changed_after_the_round_are_read_again_and_clear_what_sp
     host.values["f_conclusion"] = IDS[RELEASE_LABEL]
     assert steps.release("admin", "v2") == {"state": "written"} and host.values["f_conclusion"] is None
     assert steps.release("admin", "v2") == {"state": "unchanged"}
-    # The opinion opens by saying so; what it said after its first line stays.
-    host.values["f_opinion"] = "**第 1 轮：需修改 1 处。**\n\n| 1 | 件号栏为空 |\n"
+    # The opinion opens by saying so; all it said stays, its title too.
+    opinion = "**PPAP 第 1 轮意见 · 需修改 1 处（1 个文件）**\n\n**控制计划.xlsx**\n\n1. 件号栏为空 → 按依据条款修改后重新提交。\n"
+    host.values["f_opinion"] = opinion
     assert steps.notice("admin", 1, "v2") == {"state": "written"}
-    first, _, rest = host.values["f_opinion"].partition("\n")
-    assert first == f"**{materials_text(1)}**" and "| 1 | 件号栏为空 |" in rest
+    assert host.values["f_opinion"] == "**资料在第 1 轮之后改过，需要重新提交预审**\n\n" + opinion and materials_text(1) == "资料在第 1 轮之后改过，需要重新提交预审"
     assert steps.notice("admin", 1, "v2") == {"state": "unchanged"}
+    # Read again, the round's opinion still carries its mark.
+    assert Steps(host, ITEM, ROUND, "result").text("admin", "x", opinion_marks(1)) == {"state": "unchanged"}
 
 
 def test_a_result_for_changed_materials_writes_no_conclusion_and_leaves_one_a_person_set():

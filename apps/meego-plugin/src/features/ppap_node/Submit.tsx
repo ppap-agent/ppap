@@ -1,36 +1,31 @@
-// 「提交预审」 on a work item: the latest conclusion, why a submission is not possible now, and one action.
-// Submitting only sends the command; PPAP reads the attachments, checks and starts the audit on its own,
-// so the person may leave. An unknown receipt is read back by its request id, never sent again blindly.
+// 「PPAP 预审」 in a node form: one line like a field value — the value of 「PPAP 审核结论」, where things stand, and at
+// most one action. Submitting only sends the command; PPAP reads the attachments, checks and starts the audit on its
+// own, so the person may leave. An unknown receipt is read back by its request id, never sent again blindly.
 import { Button, Spin, Tag, Typography } from '@douyinfe/semi-ui';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ComponentProps } from 'react';
+import { toast, useReturn } from '../../shared/feedback';
 import { itemPath, workItem, type Item } from '../../shared/host';
 import { call, explain, newId, PpapError, refused, say, startSession } from '../../shared/ppap';
-import { moving, notes, outdated, shownConclusion, shownCounts, stateLine, type Submission, type Summary, type Tone } from './status';
+import { moving, view, type Submission, type Summary, type Tone } from './status';
 import './style.css';
 
 const { Text } = Typography;
 
-// Checked by workItem(); a form of a work item not yet created has no workItemId.
-type Where = { spaceId?: unknown; workItemId?: unknown };
+// Checked by workItem(); a form of a work item not yet created has no workItemId. nodeId is there in a node form.
+type Where = { spaceId?: unknown; workItemId?: unknown; nodeId?: unknown };
 type WatchKey = { key: string; type: string };
 type Off = () => void;
 export type Props = {
   context: () => Promise<Where>;
-  /** The host's listener for work item field changes, where this entry has one. */
+  /** The host's listener for work item field changes. */
   watch?: (options: { watchKeys: WatchKey[] }, callback: () => void) => Promise<Off>;
-  /** Present when the card runs in the host's modal (a button): closed once the submission is in PPAP's hands. */
-  close?: () => Promise<void>;
 };
-type Screen = { kind: 'loading' } | { kind: 'error'; text: string } | { kind: 'new' } | { kind: 'ready'; item: Item; summary: Summary };
+type Screen = { kind: 'loading' } | { kind: 'error'; text: string; retry: boolean } | { kind: 'new' } | { kind: 'ready'; item: Item; summary: Summary };
+
+type TagColor = ComponentProps<typeof Tag>['color'];
 
 const POLL_MS = 5000;
-const conclusionColor: Record<string, 'green' | 'red' | 'orange' | 'blue'> = { 符合: 'green', 不符合: 'red', 待审核: 'orange', 人工放行: 'blue' };
-const toneType: Record<Tone, 'secondary' | 'warning' | 'danger' | 'tertiary'> = { progress: 'secondary', waiting: 'warning', blocked: 'danger', done: 'secondary', idle: 'tertiary' };
-const reason = (submission: Submission) => explain(submission.reason_code, submission.reason);
-const handedOver: Record<string, string> = {
-  waiting: '已提交，等待空间管理员批准。',
-  accepted: '已受理，开始审核。结果会写回这个工作项。',
-};
+const toneType: Record<Tone, 'secondary' | 'warning' | 'danger' | 'tertiary' | undefined> = { normal: undefined, muted: 'secondary', warning: 'warning', danger: 'danger' };
 
 async function readBack(path: string): Promise<Submission | null> {
   try {
@@ -41,19 +36,18 @@ async function readBack(path: string): Promise<Submission | null> {
   }
 }
 
-export default function Submit({ context, watch, close }: Props) {
+export default function Submit({ context, watch }: Props) {
   const [screen, setScreen] = useState<Screen>({ kind: 'loading' });
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState('');
+  const [doubt, setDoubt] = useState(false);
   const [stale, setStale] = useState(false);
   const item = useRef<Item | null>(null);
+  const node = useRef('');
   const shown = useRef(false);
   const turn = useRef(0);
   // A submission whose receipt never arrived, and the latest submission shown when it was sent. While its fate is
   // unknown the next click reads it back under the same request id first; a summary showing it or a newer one settles it.
   const unconfirmed = useRef<{ id: string; before: string | null } | null>(null);
-  // The request this modal waits on before closing.
-  const mine = useRef<string | null>(null);
 
   const load = useCallback(async () => {
     const current = ++turn.current;
@@ -66,26 +60,27 @@ export default function Submit({ context, watch, close }: Props) {
           return;
         }
         item.current = workItem(where);
+        node.current = typeof where.nodeId === 'string' ? where.nodeId : '';
       }
       const target = item.current;
-      const summary = await call<Summary>(`${itemPath(target)}/summary`);
+      const query = node.current ? `?node_id=${encodeURIComponent(node.current)}` : '';
+      const summary = await call<Summary>(`${itemPath(target)}/summary${query}`);
       if (current !== turn.current) return;
       const pending = unconfirmed.current;
       const latest = summary.submission?.request_id ?? null;
       if (pending && latest && latest !== pending.before) {
         // PPAP has it, or a newer submission replaced it: the next click submits the files as they are then.
-        if (latest === pending.id) mine.current = pending.id;
         unconfirmed.current = null;
-        setNotice('');
+        setDoubt(false);
       }
       shown.current = true;
       setStale(false);
       setScreen({ kind: 'ready', item: target, summary });
     } catch (error) {
       if (current !== turn.current) return;
-      // A card already shown stays; only say that it may be out of date.
+      // A line already shown stays; only say that it may be out of date.
       if (shown.current) setStale(true);
-      else setScreen({ kind: 'error', text: say(error) });
+      else setScreen({ kind: 'error', text: say(error), retry: !refused(error) });
     }
   }, [context]);
 
@@ -100,18 +95,13 @@ export default function Submit({ context, watch, close }: Props) {
 
   useEffect(() => {
     void load();
-    const back = () => {
-      if (document.visibilityState === 'visible') soon();
-    };
-    document.addEventListener('visibilitychange', back);
-    window.addEventListener('focus', back);
     return () => {
       turn.current++;
       clearTimeout(queued.current);
-      document.removeEventListener('visibilitychange', back);
-      window.removeEventListener('focus', back);
     };
-  }, [load, soon]);
+  }, [load]);
+  // Clicking in the node form focuses this frame too: at most one read every five seconds.
+  useReturn(() => void load());
 
   const ready = screen.kind === 'ready' ? screen : null;
   const active = ready ? moving(ready.summary) : false;
@@ -130,7 +120,7 @@ export default function Submit({ context, watch, close }: Props) {
     };
   }, [active, load]);
 
-  // New attachments or a person's change of the conclusion show without a reload, where the host can tell.
+  // New attachments or a person's change of the conclusion show without a reload.
   const where = ready ? itemPath(ready.item) : '';
   useEffect(() => {
     const target = item.current;
@@ -155,24 +145,6 @@ export default function Submit({ context, watch, close }: Props) {
     };
   }, [where, watch, soon]);
 
-  // In a modal, close once the submission is accepted or waits for the space's approval; a refusal stays to be read.
-  const latest = ready?.summary.submission;
-  useEffect(() => {
-    if (!close || !latest || latest.request_id !== mine.current) return;
-    if (latest.state === 'blocked' || latest.state === 'replaced') {
-      mine.current = null;
-      return;
-    }
-    const text = handedOver[latest.state];
-    if (!text) return;
-    mine.current = null;
-    void Promise.resolve()
-      .then(() => window.JSSDK.toast.success(text))
-      .catch(() => undefined)
-      .then(() => close())
-      .catch(() => setNotice('请关闭这个窗口。'));
-  }, [close, latest]);
-
   async function submit() {
     if (!ready || busy) return;
     const path = `${itemPath(ready.item)}/submissions`;
@@ -183,12 +155,12 @@ export default function Submit({ context, watch, close }: Props) {
     // Still this request's to settle: a summary read meanwhile did not already show what became of it.
     const open = () => unconfirmed.current?.id === id;
     setBusy(true);
-    setNotice('');
     try {
       let submission = again ? await readBack(`${path}/${encodeURIComponent(id)}`) : null;
       if (!submission) {
         try {
-          submission = (await call<{ submission: Submission }>(path, { method: 'POST', body: { request_id: id } })).submission;
+          const body = { request_id: id, ...(node.current ? { node_id: node.current } : {}) };
+          submission = (await call<{ submission: Submission }>(path, { method: 'POST', body })).submission;
         } catch (error) {
           if (refused(error)) {
             unconfirmed.current = null;
@@ -196,18 +168,23 @@ export default function Submit({ context, watch, close }: Props) {
           }
           submission = await readBack(`${path}/${encodeURIComponent(id)}`);
           if (!submission) {
-            if (open()) setNotice('没有确认 PPAP 收到这次提交，请再点一次「提交预审」。');
+            if (open()) setDoubt(true);
             return;
           }
         }
       }
       unconfirmed.current = null;
-      mine.current = id;
+      setDoubt(false);
       const known = submission;
+      if (known.state === 'blocked') toast('error', explain(known.reason_code, known.reason) || '这次提交没有开始审核。');
+      else toast('success', '已提交预审');
       setScreen(previous => (previous.kind === 'ready' ? { ...previous, summary: { ...previous.summary, submission: known } } : previous));
     } catch (error) {
-      if (open()) setNotice('暂时无法确认提交结果。请稍后再点「提交预审」，会先核对这一次，不会重复提交。');
-      else if (refused(error)) setNotice(say(error));
+      if (open()) setDoubt(true);
+      else if (refused(error)) {
+        setDoubt(false);
+        toast('error', say(error));
+      }
     } finally {
       setBusy(false);
       void load();
@@ -215,47 +192,28 @@ export default function Submit({ context, watch, close }: Props) {
   }
 
   if (screen.kind === 'loading') {
-    return <div className="ppap-submit" data-modal={Boolean(close)}>
-      <div className="ppap-submit-line" role="status"><Spin size="small" /><Text type="tertiary">正在读取 PPAP 预审…</Text></div>
-    </div>;
+    return <div className="ppap-submit" role="status" aria-label="正在读取"><Spin size="small" /></div>;
   }
   if (screen.kind === 'new') {
-    return <div className="ppap-submit" data-modal={Boolean(close)}><Text type="tertiary">工作项创建后才能提交预审。</Text></div>;
+    return <section className="ppap-submit" aria-label="PPAP 预审"><Text type="tertiary">工作项创建后才能提交预审。</Text></section>;
   }
   if (screen.kind === 'error') {
-    return <div className="ppap-submit" data-modal={Boolean(close)}>
-      <Text type="tertiary" role="alert">{screen.text}</Text>
-      <div className="ppap-submit-action"><Button size="small" onClick={() => { setScreen({ kind: 'loading' }); void load(); }}>重试</Button></div>
-    </div>;
+    return <section className="ppap-submit" aria-label="PPAP 预审">
+      <Text className="ppap-submit-text" role="alert">{screen.text}</Text>
+      {screen.retry && <Button type="tertiary" onClick={() => { setScreen({ kind: 'loading' }); void load(); }}>重试</Button>}
+    </section>;
   }
 
-  const { summary } = screen;
-  const { round, block, materials } = summary;
-  const conclusion = shownConclusion(summary);
-  const state = stateLine(summary, reason);
-  const blocked = !summary.can_submit ? explain(block?.code, block?.message) || '现在不能提交预审。' : '';
-  const facts = [`资料 ${materials?.count ?? 0} 份`, round && `第 ${round.number} 轮`].filter(Boolean).join(' · ');
-  const counts = shownCounts(summary);
-  // A conclusion about files since replaced stays visible as the last round's, without its colour, also while a
-  // newer submission waits.
-  const color = !outdated(summary) && conclusion ? conclusionColor[conclusion] ?? 'grey' : 'grey';
-
-  return <section className="ppap-submit" data-modal={Boolean(close)} aria-label="PPAP 预审">
-    <div className="ppap-submit-line">
-      {conclusion && <Tag color={color} size="large">{conclusion}</Tag>}
-      <Text type="secondary">{facts}</Text>
-    </div>
-    {counts && <Text size="small">{counts}</Text>}
-    {notes(summary).map(note => <Text key={note} type="warning" size="small">{note}</Text>)}
-    <div className="ppap-submit-line" role="status">
-      {state.tone === 'progress' && <Spin size="small" />}
-      <Text type={toneType[state.tone]}>{state.text}</Text>
-    </div>
-    <div className="ppap-submit-action">
-      <Button theme="solid" type="primary" disabled={!summary.can_submit || busy} loading={busy} onClick={() => void submit()}>提交预审</Button>
-      {blocked && <Text type="warning" size="small">{blocked}</Text>}
-    </div>
-    {notice && <Text type="danger" size="small" role="alert">{notice}</Text>}
-    {stale && <Text type="tertiary" size="small">暂时无法刷新，稍后会再读取。</Text>}
+  const shownLine = view(screen.summary, { unconfirmed: doubt, reason: explain });
+  const { tag, action } = shownLine;
+  return <section className="ppap-submit" aria-label="PPAP 预审">
+    {tag && <Tag color={tag.color as TagColor} type={tag.solid ? 'solid' : 'light'}>{tag.text}</Tag>}
+    {shownLine.spinning && <Spin size="small" />}
+    <Text className="ppap-submit-text" type={toneType[shownLine.tone]} role="status">
+      {shownLine.text}
+      {stale && <Text type="quaternary"> · 暂未刷新</Text>}
+    </Text>
+    {action && <Button theme={action.primary ? 'solid' : 'light'} type={action.primary ? 'primary' : 'tertiary'}
+      disabled={action.disabled || busy} loading={busy} onClick={() => void submit()}>{action.label}</Button>}
   </section>;
 }

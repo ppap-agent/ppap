@@ -1,73 +1,112 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { moving, notes, outdated, shownConclusion, shownCounts, stateLine } from '../src/features/ppap_node/status.ts';
+import { duration, moving, tagColor, UNCONFIRMED, view } from '../src/features/ppap_node/status.ts';
 
-const round = { id: 'r', number: 2, state: 'completed', conclusion: '不符合', supplier_items: 3, customer_items: 1, finished_at: '2026-12-10T00:00:00Z' };
+const round = { id: 'r', number: 2, state: 'completed', outcome: null, supplier_items: 3, settled: true };
 const submission = (state, extra = {}) => ({ request_id: 'q', state, reason_code: null, reason: null, submitted_at: '2026-12-10T00:00:00Z', submitted_by: '张三', ...extra });
-const summary = extra => ({ configured: true, materials: { count: 3 }, submission: null, round: null, field_conclusion: null, can_submit: true, block: null, ...extra });
-const reason = row => row.reason ?? '';
-
-test('a release in the field stands for the finished round; a running round shows no conclusion', () => {
-  assert.equal(shownConclusion(summary({ round })), '不符合');
-  assert.equal(shownConclusion(summary({ round, field_conclusion: '人工放行' })), '人工放行');
-  assert.equal(shownConclusion(summary({ round, field_conclusion: '符合' })), '不符合');
-  assert.equal(shownConclusion(summary({ round: { ...round, state: 'running', conclusion: null }, field_conclusion: '人工放行' })), null);
-  assert.equal(shownConclusion(summary({})), null);
-  // A field still holding the result for earlier files is not this round's release.
-  assert.equal(shownConclusion(summary({ round, field_conclusion: '人工放行', field_stale: true })), '不符合');
+const summary = extra => ({
+  configured: true, materials: { count: 3 }, submission: null, round: null, field_conclusion: null, field_conclusion_color: null,
+  can_submit: true, block: null, node: null, work_item: null, writeback: null, estimate: null, ...extra,
 });
+const words = { node_done: '本节点已完成，资料已交给 SQE 审批。', meego_space_not_configured: '空间管理员还没有为这类工作项设置 PPAP 预审，请联系空间管理员。' };
+const reason = (code, message) => message || words[code] || '';
+const show = (value, options = {}) => view(value, { reason, ...options });
+const blocked = code => ({ can_submit: false, block: { code, message: null } });
 
-test('changed files ask for a new submission unless one made since is under way; a stale field is named', () => {
-  const changed = { count: 4, changed: true };
-  assert.deepEqual(notes(summary({ round, materials: changed })), ['资料在上次预审后有改动，请重新提交预审。']);
-  assert.equal(outdated(summary({ round, materials: changed })), true);
-  for (const state of ['preparing', 'waiting']) {
-    // No call to submit again, but the conclusion shown is still the earlier files': not coloured, and said so.
-    assert.deepEqual(notes(summary({ round, materials: changed, submission: submission(state) })), ['显示的是资料改动前那一轮的结论。'], state);
-    assert.equal(outdated(summary({ round, materials: changed, submission: submission(state) })), true, state);
-    assert.deepEqual(notes(summary({ round: { ...round, settled: false }, materials: changed, submission: submission(state) })), [], state);
-  }
-  assert.deepEqual(notes(summary({ round, materials: changed, submission: submission('blocked') })), ['资料在上次预审后有改动，请重新提交预审。']);
-  // Files changed after the submission under way read them: that one will not be accepted.
-  assert.deepEqual(notes(summary({ materials: { count: 4, submission_changed: true }, submission: submission('waiting') })), ['资料在提交后有改动，这次提交不会被受理，请重新提交预审。']);
-  assert.deepEqual(notes(summary({ materials: { count: 4, submission_changed: true }, submission: submission('blocked') })), []);
-  assert.deepEqual(notes(summary({ round, field_stale: true })), ['「PPAP 审核结论」里还是上一版资料的结果。']);
-  assert.deepEqual(notes(summary({ round })), []);
-});
-
-test('a submission not yet accepted is newer than the round; an accepted one shows its round', () => {
+test('each state is one sentence with at most one action, first match wins', () => {
+  const primary = (label, disabled = false) => ({ label, primary: true, disabled });
+  const secondary = (label, disabled = false) => ({ label, primary: false, disabled });
   const cases = [
-    [summary({}), '还没有提交预审', false],
-    [summary({ round, submission: submission('preparing') }), '准备中：正在读取资料并核对', true],
-    [summary({ round, submission: submission('waiting') }), '等待空间管理员批准', true],
-    [summary({ round, submission: submission('blocked', { reason: '企业的 PPAP 点数不足' }) }), '未受理：企业的 PPAP 点数不足', false],
-    [summary({ round: { ...round, state: 'running' }, submission: submission('accepted') }), '审核中', true],
-    [summary({ round, submission: submission('accepted') }), '已完成', false],
-    [summary({ submission: submission('accepted') }), '已受理，即将开始审核', true],
-    [summary({ round, submission: submission('replaced') }), '已完成', false],
-    [summary({ round: { ...round, state: 'failed' } }), '审核没有完成，可以重新提交', false],
-    // Finished but its result not yet stored, or its writeback still going: the card keeps reading.
-    [summary({ round: { ...round, settled: false } }), '审核完成，正在整理意见表', true],
-    [summary({ round: { ...round, state: 'failed', settled: false } }), '审核没有完成，可以重新提交', true],
-    [summary({ round: { ...round, settled: true } }), '已完成', false],
+    ['node done', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '符合', round }), '本节点已完成。', null, '符合'],
+    ['node done by block', summary({ ...blocked('node_done'), field_conclusion: '符合', round }), '本节点已完成。', null, '符合'],
+    ['work item ended', summary({ work_item: { ended: true }, field_conclusion: '不符合', round }), '工作项已结束。', null, '不符合'],
+    ['blocked', summary(blocked('meego_space_not_configured')), words.meego_space_not_configured, null, null],
+    ['preparing', summary({ submission: submission('preparing') }), '正在审核 3 份文件，结果会写进「PPAP 审核意见」。', null, null],
+    ['running', summary({ submission: submission('accepted'), round: { ...round, state: 'running', supplier_items: null } }), '正在审核 3 份文件，结果会写进「PPAP 审核意见」。', null, null],
+    ['accepted, round not yet seen', summary({ submission: submission('accepted') }), '正在审核 3 份文件，结果会写进「PPAP 审核意见」。', null, null],
+    ['running with the files taken out', summary({ round: { ...round, state: 'running' }, materials: { count: 0 }, ...blocked('materials_empty') }), '正在审核，结果会写进「PPAP 审核意见」。', null, null],
+    ['running, files unknown', summary({ round: { ...round, state: 'running' }, materials: null }), '正在审核，结果会写进「PPAP 审核意见」。', null, null],
+    ['putting the result together', summary({ round: { ...round, settled: false }, field_conclusion: '不符合' }), '正在审核 3 份文件，结果会写进「PPAP 审核意见」。', null, null],
+    ['waiting', summary({ round, submission: submission('waiting'), materials: { count: 3, changed: true } }), '已提交，等待空间管理员批准后开始审核。', null, null],
+    ['refused', summary({ submission: submission('blocked', { reason: '企业的 PPAP 点数不足，请联系空间管理员。' }) }), '企业的 PPAP 点数不足，请联系空间管理员。', secondary('重新提交预审'), null],
+    ['still being written', summary({ round, writeback: 'pending', field_conclusion: '不符合' }), '正在审核 3 份文件，结果会写进「PPAP 审核意见」。', null, null],
+    ['not written', summary({ round, writeback: 'failed', field_conclusion: '不符合' }), '结果还没写进工作项，请联系空间管理员。', null, null],
+    ['not written, files changed since', summary({ round, writeback: 'failed', materials: { count: 4, changed: true } }), '资料改过，重新提交预审后才能完成本节点。', primary('重新提交预审'), null],
+    ['incomplete', summary({ round: { ...round, outcome: 'incomplete' } }), '上一轮没有审完，请重新提交预审。', primary('重新提交预审'), null],
+    ['failed', summary({ round: { ...round, state: 'failed' } }), '上一轮没有审完，请重新提交预审。', primary('重新提交预审'), null],
+    ['changed after the round', summary({ round, materials: { count: 4, changed: true }, field_conclusion: '符合' }), '资料改过，重新提交预审后才能完成本节点。', primary('重新提交预审'), null],
+    ['changed after the submission', summary({ round, submission: submission('waiting'), materials: { count: 4, submission_changed: true } }), '资料改过，重新提交预审后才能完成本节点。', primary('重新提交预审'), null],
+    ['field of earlier files', summary({ round, field_conclusion: '人工放行', field_stale: true }), '资料改过，重新提交预审后才能完成本节点。', primary('重新提交预审'), null],
+    ['not met', summary({ round, field_conclusion: '不符合' }), '需修改 3 处，见「PPAP 审核意见」，改好替换文件后重新提交。', secondary('重新提交预审'), '不符合'],
+    ['met', summary({ round, field_conclusion: '符合' }), '可以完成本节点。', null, '符合'],
+    ['for SQE', summary({ round, field_conclusion: '待审核' }), '可以完成本节点。', null, '待审核'],
+    ['released', summary({ round, field_conclusion: '人工放行' }), '可以完成本节点。', null, '人工放行'],
+    ['not met, set by a person without items', summary({ round: { ...round, supplier_items: 0 }, field_conclusion: '不符合' }), '需修改，见「PPAP 审核意见」，改好替换文件后重新提交。', secondary('重新提交预审'), '不符合'],
+    ['not met, files taken out to replace them', summary({ round, field_conclusion: '不符合', materials: { count: 0 }, ...blocked('materials_empty') }), '需修改 3 处，见「PPAP 审核意见」，改好替换文件后重新提交。', secondary('重新提交预审', true), '不符合'],
+    ['no files', summary({ materials: { count: 0 }, ...blocked('materials_empty') }), '把应交文件上传到「PPAP 资料」，再提交预审。', primary('提交预审', true), null],
+    ['changed to no files', summary({ round, materials: { count: 0, changed: true }, ...blocked('materials_empty') }), '把应交文件上传到「PPAP 资料」，再提交预审。', primary('提交预审', true), null],
+    ['first time', summary({}), '将审核「PPAP 资料」里的 3 份文件。', primary('提交预审'), null],
   ];
-  for (const [value, text, polls] of cases) {
-    assert.equal(stateLine(value, reason).text, text);
-    assert.equal(moving(value), polls, text);
+  for (const [name, value, text, action, tag] of cases) {
+    const shown = show(value);
+    assert.equal(shown.text, text, name);
+    assert.deepEqual(shown.action, action, name);
+    assert.equal(shown.tag?.text ?? null, tag, name);
   }
 });
 
-test('until a finished round is settled its first conclusion and counts are not shown', () => {
-  // As PPAP sends it: the machine's first figures are there before the opinion sheet is kept.
-  for (const state of ['completed', 'failed']) {
-    const settling = summary({ round: { ...round, state, conclusion: '符合', supplier_items: 0, customer_items: 0, settled: false } });
-    assert.equal(shownConclusion(settling), null, state);
-    assert.equal(shownCounts(settling), '', state);
-  }
-  assert.equal(shownConclusion(summary({ round: { ...round, settled: false }, field_conclusion: '人工放行' })), null);
-  assert.equal(shownConclusion(summary({ round: { ...round, settled: true } })), '不符合');
-  assert.equal(shownCounts(summary({ round: { ...round, settled: true } })), '需修改 3 处 · 需客户判断 1 处');
-  assert.equal(shownCounts(summary({ round })), '需修改 3 处 · 需客户判断 1 处');
-  assert.equal(shownCounts(summary({ round: { ...round, state: 'failed' } })), '');
-  assert.equal(shownCounts(summary({ round: { ...round, state: 'running', supplier_items: null, customer_items: null } })), '');
+test('only states 2, 10 and 11 show the field, never a round conclusion; colours follow the urgency', () => {
+  assert.equal(show(summary({ round, field_conclusion: '不符合', materials: { count: 3, changed: true } })).tag, null);
+  assert.equal(show(summary({ round: { ...round, settled: false }, field_conclusion: '符合' })).tag, null);
+  assert.equal(show(summary({ round, submission: submission('waiting'), field_conclusion: '不符合' })).tag, null);
+  assert.equal(show(summary({ round: { ...round, outcome: 'incomplete' } })).tone, 'warning');
+  assert.equal(show(summary({ submission: submission('blocked', { reason: 'x' }) })).tone, 'danger');
+  assert.equal(show(summary({ submission: submission('preparing') })).spinning, true);
+  // A refused submission offers to submit again only when that is possible now.
+  assert.equal(show(summary({ submission: submission('blocked', { reason: 'x' }), ...blocked('work_item_audit_in_progress') })).text, '正在审核 3 份文件，结果会写进「PPAP 审核意见」。');
+  assert.equal(show(summary({ round, field_conclusion: '不符合', ...blocked('work_item_audit_in_progress'), submission: submission('accepted') })).text, '正在审核 3 份文件，结果会写进「PPAP 审核意见」。');
+});
+
+test('an unknown receipt asks to click again and keeps the action', () => {
+  const shown = show(summary({ round, field_conclusion: '不符合' }), { unconfirmed: true });
+  assert.equal(shown.text, UNCONFIRMED);
+  assert.equal(shown.tone, 'warning');
+  assert.deepEqual(shown.action, { label: '重新提交预审', primary: false, disabled: false });
+  assert.equal(shown.tag.text, '不符合');
+  assert.deepEqual(show(summary({}), { unconfirmed: true }).action, { label: '提交预审', primary: true, disabled: false });
+});
+
+test('the tag takes the option colour Feishu Project keeps', () => {
+  assert.deepEqual(tagColor('red-1'), { color: 'red', solid: false });
+  assert.deepEqual(tagColor('green-3'), { color: 'green', solid: true });
+  assert.deepEqual(tagColor('light-blue-1'), { color: 'light-blue', solid: false });
+  for (const unknown of [null, undefined, '', 'red', 'red-2', 'magenta-1']) assert.deepEqual(tagColor(unknown), { color: 'grey', solid: false }, String(unknown));
+  assert.deepEqual(show(summary({ round, field_conclusion: '不符合', field_conclusion_color: 'red-1' })).tag, { text: '不符合', color: 'red', solid: false });
+});
+
+test('the time estimate is said only when PPAP measured enough audits', () => {
+  assert.equal(duration(null, 3), '');
+  assert.equal(duration({ per_file_seconds: null }, 3), '');
+  assert.equal(duration({ per_file_seconds: { low: 60, high: 100 } }, 3), '约 5 分钟');
+  assert.equal(duration({ per_file_seconds: { low: 1, high: 2 } }, 1), '约 1 分钟');
+  assert.equal(duration({ per_file_seconds: { low: 1200, high: 1800 } }, 4), '约 2 小时');
+  assert.equal(duration({ per_file_seconds: { low: 60, high: 100 } }, 0), '');
+  const running = summary({ submission: submission('preparing'), estimate: { per_file_seconds: { low: 60, high: 100 } } });
+  assert.equal(show(running).text, '正在审核 3 份文件，约 5 分钟，结果会写进「PPAP 审核意见」。');
+});
+
+test('the control keeps reading while something will change without the person', () => {
+  const cases = [
+    [summary({}), false],
+    [summary({ submission: submission('preparing') }), true],
+    [summary({ submission: submission('waiting') }), true],
+    [summary({ submission: submission('accepted') }), true],
+    [summary({ round: { ...round, state: 'running' } }), true],
+    [summary({ round: { ...round, settled: false } }), true],
+    [summary({ round }), false],
+    [summary({ round, submission: submission('blocked') }), false],
+    [summary({ round, writeback: 'pending' }), true],
+    [summary({ round, writeback: 'failed' }), false],
+  ];
+  for (const [value, expected] of cases) assert.equal(moving(value), expected, JSON.stringify([value.submission, value.round, value.writeback]));
 });

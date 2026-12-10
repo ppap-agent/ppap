@@ -1,9 +1,16 @@
 /* Layout only. */
-.ppap-configuration section { display: flex; flex-direction: column; gap: 8px; }
+.configuration-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.configuration-head h5 { margin: 0; }
 .ppap-configuration .semi-banner { margin-top: 12px; }
-.configuration-status { margin-top: 12px; }
-.configuration-field { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
-.configuration-field.ppap-row { flex-direction: row; align-items: center; }
-.configuration-types { display: flex; flex-wrap: wrap; gap: 6px 16px; }
-.configuration-actions { margin-top: 4px; }
-.ppap-configuration .semi-list-item { padding-left: 0; padding-right: 0; }
+.ppap-configuration .semi-list { margin-top: 12px; }
+.ppap-configuration .semi-list-item { padding-left: 0; padding-right: 0; align-items: flex-start; }
+.configuration-status { margin-top: 24px; }
+.configuration-empty { margin-top: 40px; }
+.configuration-item, .configuration-lines { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.configuration-form { margin-top: 8px; }
+.configuration-all { margin-top: 4px; }
+/* Phones: an item's action goes below its text. */
+@media (max-width: 520px) {
+  .ppap-configuration .semi-list-item { flex-wrap: wrap; gap: 8px; }
+  .ppap-configuration .semi-list-item-extra { flex: 1 1 100%; margin-left: 0; }
+}

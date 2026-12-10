@@ -1,9 +1,9 @@
-/* Layout only: a compact block in the node form, the same in a button's modal and in the mobile control. */
-.ppap-submit { container-type: inline-size; box-sizing: border-box; display: flex; flex-direction: column; gap: 6px; padding: 8px 0; min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
-.ppap-submit[data-modal=true] { padding: 16px; }
-.ppap-submit-line, .ppap-submit-action { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
-.ppap-submit-action { margin-top: 2px; gap: 6px 12px; }
-/* A narrow control (phones): the action takes the whole width, its reason goes below it. */
-@container (max-width: 360px) {
-  .ppap-submit-action > .semi-button { flex: 1 1 100%; }
+/* Layout only: one line in the node form, as tall as a field value; the same in the mobile control. */
+.ppap-submit { box-sizing: border-box; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: 32px; padding: 4px 0; min-width: 0; overflow-wrap: anywhere; font-size: 14px; line-height: 22px; }
+.ppap-submit-text { flex: 1 1 220px; min-width: 0; }
+/* The action stays at the end of the line, also when it wraps below the sentence. */
+.ppap-submit > .semi-button { margin-left: auto; }
+/* A narrow control (phones): the action goes below the sentence and takes the whole width. */
+@media (max-width: 360px) {
+  .ppap-submit > .semi-button { flex: 1 1 100%; }
 }

@@ -1,9 +1,11 @@
 """Approvals in a Feishu Project space (#388/#389).
 
 The files are the supplier's, the spending is the enterprise's. A submission is accepted only under an approval a
-space administrator gave: one submission, one work item or the whole space, optionally up to a number of audits. An
-approval belongs to the space: any of its administrators may withdraw or replace it. The round's usage belongs to the
-approver, and is paid from the enterprise's PPAP points.
+space administrator gave: one submission, one work item or the whole space, optionally up to a number of PPAP points.
+What an approval used is what its accepted submissions cost (500 points a file, ``feishu_usage.AUDIT_COST_PER_FILE``),
+counted whether or not the enterprise's usage is billed; a submission is covered only when its own cost still fits.
+An approval belongs to the space: any of its administrators may withdraw or replace it. The round's usage belongs to
+the approver, and is paid from the enterprise's PPAP points.
 """
 
 from __future__ import annotations
@@ -13,14 +15,16 @@ from dataclasses import dataclass
 
 from psycopg.rows import dict_row
 
-from product.feishu_usage import audit_usage_points
+from product.feishu_usage import AUDIT_COST_PER_FILE, audit_usage_points
 from product.identity import PROVIDER_MEEGO, Principal
 from product.meego import WorkItemRef, work_item_url
 from product.store.meego_writebacks import queue_open, work_item_rounds
 
 SCOPES = ("submission", "work_item", "space")
-# What the approval plan proposes as the limit of a new approval.
-SUGGESTED_MAX_AUDITS = 20
+# What the approval plan proposes as the limit of a new approval, in points.
+SUGGESTED_MAX_POINTS = 50_000
+# A limit is a whole number of files' cost, up to this.
+MAX_POINTS = 100_000_000
 
 
 class ApprovalRequired(ValueError):
@@ -79,18 +83,37 @@ def in_flight(conn, tenant_id: str, object_ref: str) -> bool:
     )
 
 
-def covering(conn, space: Space, key: str, object_ref: str) -> tuple[str, str] | None:
-    """The approval (id, approver) that covers one submission of a work item: the most specific one that still has room."""
-    rows = conn.execute(
-        """SELECT a.id, a.approved_by, a.max_audits,
-                  (SELECT COUNT(*) FROM product.meego_submissions s WHERE s.approval_id = a.id) AS used
+# SQL: the points approval ``a`` has used, what its accepted submissions cost (accepted ones alone name it).
+_USED = f"(SELECT {AUDIT_COST_PER_FILE} * COALESCE(SUM(s.target_count), 0) FROM product.meego_submissions s WHERE s.approval_id = a.id)"
+
+
+def _scoped(conn, space: Space, key: str, object_ref: str) -> list[tuple[str, str, int | None, int]]:
+    """The approvals in force that name one submission of a work item, most specific first: (id, approver, limit, used)."""
+    return conn.execute(
+        f"""SELECT a.id::text, a.approved_by::text, a.max_points, {_USED}::bigint
            FROM product.meego_approvals a
            WHERE a.tenant_id = %s AND a.plugin_id = %s AND a.meego_tenant_key = %s AND a.project_key = %s AND a.withdrawn_at IS NULL
              AND ((a.scope = 'submission' AND a.target = %s) OR (a.scope = 'work_item' AND a.target = %s) OR a.scope = 'space')
            ORDER BY array_position(%s::text[], a.scope)""",
         (*space.key, key, object_ref, list(SCOPES)),
     ).fetchall()
-    return next(((str(approval_id), str(approver)) for approval_id, approver, limit, used in rows if limit is None or used < limit), None)
+
+
+def covering(conn, space: Space, key: str, object_ref: str, need: int) -> tuple[str, str] | None:
+    """The approval (id, approver) that covers one submission of a work item costing ``need`` points: the most specific
+    one whose limit still has room for all of it."""
+    return next(((approval_id, approver) for approval_id, approver, limit, used in _scoped(conn, space, key, object_ref) if limit is None or used + need <= limit), None)
+
+
+def short_of(conn, space: Space, key: str, object_ref: str, need: int) -> str | None:
+    """Why approvals that name this submission still do not cover it, for the space administrator: their limits have
+    no room for its cost. None when one covers it, or when none names it (it simply waits for an approval)."""
+    rows = _scoped(conn, space, key, object_ref)
+    if not rows or covering(conn, space, key, object_ref, need):
+        return None
+    # Every limit here is set: an approval without one would have covered it.
+    left = max(max(limit - used, 0) for _id, _approver, limit, used in rows if limit is not None)
+    return f"批准的点数上限不够：还剩 {left:,} 点，这次需要 {need:,} 点。请提高上限，或只批准这一次。"
 
 
 class SubmissionGate:
@@ -110,11 +133,11 @@ class SubmissionGate:
         """Before anything of the acceptance is locked: the space's turn, taken first as submitting and approving take it."""
         lock_space(conn, self._space(principal, self.object_ref))
 
-    def cover(self, conn, principal: Principal, key: str, object_ref: str) -> str | None:
-        """The approver whose approval covers this submission: the most specific one that still has room."""
+    def cover(self, conn, principal: Principal, key: str, object_ref: str, need: int) -> str | None:
+        """The approver whose approval covers this submission costing ``need`` points: the most specific one that still has room."""
         space = self._space(principal, object_ref)
         lock_space(conn, space)
-        found = covering(conn, space, key, object_ref)
+        found = covering(conn, space, key, object_ref, need)
         if found is None:
             return None
         self._approval_id = found[0]
@@ -170,9 +193,17 @@ def retake_waiting(conn, space: Space) -> None:
 
 
 def work_item_link(settings, object_ref: str, name: str) -> dict:
-    """A work item as the plan names it: by the name its submitter read, else by its number, with its address."""
+    """A work item as the plan names it: by the name its submitter read, else by its number, with its address and the
+    three keys the host opens it by."""
     item = WorkItemRef.parse(object_ref)
-    return {"ref": object_ref, "name": name or "工作项 " + item.work_item_id, "url": work_item_url(settings, item)}
+    return {
+        "ref": object_ref,
+        "name": name or "工作项 " + item.work_item_id,
+        "url": work_item_url(settings, item),
+        "project_key": item.project_key,
+        "work_item_type_key": item.work_item_type_key,
+        "work_item_id": item.work_item_id,
+    }
 
 
 class MeegoApprovals:
@@ -187,14 +218,16 @@ class MeegoApprovals:
             "target": row["target"],
             # The work item a work-item or single-submission approval is about, as its submitter named it.
             "work_item": work_item_link(self.product.settings, about, row["work_item_name"] or "") if about else None,
-            "max_audits": row["max_audits"],
-            "used": row["used"],
+            "max_points": row["max_points"],
+            "used_points": row["used_points"],
+            # No room left for even one file.
+            "exhausted": row["max_points"] is not None and row["used_points"] + AUDIT_COST_PER_FILE > row["max_points"],
             "approved_by": self.product._display_name(conn, str(row["tenant_id"]), str(row["approved_by"])),
             "approved_at": row["approved_at"].isoformat(),
             "withdrawn_at": row["withdrawn_at"].isoformat() if row["withdrawn_at"] else None,
         }
 
-    _APPROVAL = """SELECT a.*, (SELECT COUNT(*) FROM product.meego_submissions s WHERE s.approval_id = a.id) AS used,
+    _APPROVAL = f"""SELECT a.*, {_USED}::bigint AS used_points,
                           COALESCE(about.object_ref, CASE WHEN a.scope = 'work_item' THEN a.target END) AS work_item, about.work_item_name
                    FROM product.meego_approvals a
                    LEFT JOIN LATERAL (SELECT s.object_ref, s.work_item_name FROM product.meego_submissions s
@@ -219,16 +252,17 @@ class MeegoApprovals:
                 (*space.key, user_key, principal.user_id),
             )
 
-    def approve(self, principal: Principal, space: Space, scope: str, target: str, max_audits: int | None) -> dict:
-        """Approve for the space: one submission, one work item or the whole space, optionally up to a number of audits.
+    def approve(self, principal: Principal, space: Space, scope: str, target: str, max_points: int | None) -> dict:
+        """Approve for the space: one submission, one work item or the whole space, optionally up to a number of points,
+        a whole number of files' cost.
 
         Approving a scope that has an approval in force changes that approval's limit: what was
-        audited under it still counts. A fresh allowance is the limit raised, or a new approval once it is withdrawn.
+        used under it still counts. A fresh allowance is the limit raised, or a new approval once it is withdrawn.
         The space's waiting submissions are set to be taken up again in the same transaction, so what the approval
         now covers is accepted even if this request is not seen through.
         """
         self._admits(principal, space)
-        if scope not in SCOPES or (max_audits is not None and (type(max_audits) is not int or not 0 < max_audits <= 10_000)):
+        if scope not in SCOPES or (max_points is not None and (type(max_points) is not int or not 0 < max_points <= MAX_POINTS or max_points % AUDIT_COST_PER_FILE)):
             raise ValueError("invalid_approval")
         with self.product._conn() as conn, conn.transaction(), conn.cursor(row_factory=dict_row) as cur:
             lock_space(conn, space)
@@ -249,16 +283,16 @@ class MeegoApprovals:
                 if not cur.fetchone():
                     raise ValueError("submission_not_waiting")
             cur.execute(
-                f"UPDATE product.meego_approvals a SET max_audits = %s WHERE {self._SPACE} AND a.scope = %s AND a.target = %s AND a.withdrawn_at IS NULL RETURNING a.id",
-                (max_audits, *space.key, scope, target),
+                f"UPDATE product.meego_approvals a SET max_points = %s WHERE {self._SPACE} AND a.scope = %s AND a.target = %s AND a.withdrawn_at IS NULL RETURNING a.id",
+                (max_points, *space.key, scope, target),
             )
             changed = cur.fetchone()
             approval_id = str(changed["id"]) if changed else str(uuid.uuid4())
             if not changed:
                 cur.execute(
-                    """INSERT INTO product.meego_approvals (id, tenant_id, plugin_id, meego_tenant_key, project_key, scope, target, max_audits, approved_by)
+                    """INSERT INTO product.meego_approvals (id, tenant_id, plugin_id, meego_tenant_key, project_key, scope, target, max_points, approved_by)
                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                    (approval_id, *space.key, scope, target, max_audits, principal.user_id),
+                    (approval_id, *space.key, scope, target, max_points, principal.user_id),
                 )
             retake_waiting(conn, space)
             cur.execute(self._APPROVAL + " WHERE a.id = %s", (approval_id,))
@@ -298,19 +332,25 @@ class MeegoApprovals:
             spent = "a.scope = 'submission' AND NOT EXISTS (SELECT 1 FROM product.meego_submissions s WHERE s.id::text = a.target AND s.state = 'waiting')"
             cur.execute(self._APPROVAL + f" WHERE {self._SPACE} AND a.withdrawn_at IS NULL AND NOT ({spent}) ORDER BY a.approved_at DESC, a.id", space.key)
             approvals = [self._public(conn, row) for row in cur.fetchall()]
-            waiting = [
-                {
-                    "submission_id": str(row["id"]),
-                    "work_item": work_item_link(self.product.settings, row["object_ref"], row["work_item_name"]),
-                    "target_count": row["target_count"],
-                    "points": audit_usage_points(row["target_count"]),
-                    "submitted_by": self.product._display_name(conn, space.tenant_id, str(row["submitted_by"])),
-                    "submitted_at": row["created_at"].isoformat(),
-                    # Which round of the work item this would be, counted as the work item's rounds are numbered.
-                    "attempt": row["attempt"],
-                }
-                for row in self._waiting(cur, space)
-            ]
+            waiting = []
+            for row in self._waiting(cur, space):
+                need = audit_usage_points(row["target_count"])
+                key, object_ref = str(row["id"]), row["object_ref"]
+                waiting.append(
+                    {
+                        "submission_id": key,
+                        "work_item": work_item_link(self.product.settings, object_ref, row["work_item_name"]),
+                        "target_count": row["target_count"],
+                        "points": need,
+                        "submitted_by": self.product._display_name(conn, space.tenant_id, str(row["submitted_by"])),
+                        "submitted_at": row["created_at"].isoformat(),
+                        # Which round of the work item this would be, counted as the work item's rounds are numbered.
+                        "attempt": row["attempt"],
+                        # An approval in force covers it now (it is accepted shortly), or why the ones that name it do not.
+                        "covered": covering(conn, space, key, object_ref, need) is not None,
+                        "reason": short_of(conn, space, key, object_ref, need),
+                    }
+                )
         return {"waiting": waiting, "waiting_points": sum(row["points"] for row in waiting), "approvals": approvals}
 
     @staticmethod
@@ -326,10 +366,10 @@ class MeegoApprovals:
         return cur.fetchall()
 
     def covers(self, row: dict) -> bool:
-        """Some approval in force has room for this submission now. Accepting it checks again, in the space's turn."""
+        """Some approval in force has room for this submission's cost now. Accepting it checks again, in the space's turn."""
         space = Space(str(row["tenant_id"]), row["plugin_id"], row["meego_tenant_key"], WorkItemRef.parse(row["object_ref"]).project_key)
         with self.product._conn() as conn:
-            return covering(conn, space, str(row["id"]), row["object_ref"]) is not None
+            return covering(conn, space, str(row["id"]), row["object_ref"], audit_usage_points(row["target_count"])) is not None
 
     def waiting(self, space: Space) -> list[tuple[dict, Principal]]:
         """The space's waiting submissions with their submitters, oldest first."""

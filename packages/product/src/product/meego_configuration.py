@@ -78,12 +78,12 @@ class MeegoConfiguration:
         after = standard.inspect(catalog)
         field, _ = standard.resolve(catalog)
         if after["state"] == "ready" and not creating:
-            after.update(detail="已补齐选项，并已从飞书读回核实。")
+            after.update(detail="已补齐选项，并已在飞书项目中核实。")
         elif after["state"] == "ready" and field and receipt == field["field_key"]:
-            after.update(state="created", detail="已创建，并已从飞书读回核实。")
+            after.update(state="created", detail="已创建，并已在飞书项目中核实。")
         elif after["state"] == row["state"]:
             if failure and not failure.unknown:
-                after.update(state="failed", detail="飞书未受理修改，请检查插件权限和字段配置后重新检查。")
+                after.update(state="failed", detail="飞书项目没有接受这次修改，请检查插件权限和字段配置。")
             else:
-                after.update(state="unknown", detail="尚未读回这次修改。请重新检查，不要另建同义字段或选项。")
+                after.update(state="unknown", detail="还没有确认这次修改是否生效，请稍后再看，不要另建同名字段或选项。")
         return catalog, after

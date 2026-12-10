@@ -2,10 +2,10 @@
 
 Every round is written twice. When it is accepted ("open"), 「PPAP 审核结论」 is cleared and 「PPAP 审核意见」 says the round
 is under way, so nobody moves the work item on with the previous round's result. When it ends ("result"), in this
-order: the round's workbook goes to 「PPAP 意见表」 and earlier PPAP workbooks there are removed; 「PPAP 审核意见」 gets the
-opinion sheet; 「PPAP 审核结论」 gets the round's conclusion unless a person changed it while the round ran; and one
-comment, mentioning the submitter, records the round for good. The comment comes last, so whoever it notifies finds
-the fields already showing this round.
+order: 「PPAP 审核意见」 gets the round's opinion; 「PPAP 审核结论」 gets the round's conclusion unless a person changed it
+while the round ran, and none at all for a round that did not run to its end; and one comment of one line, mentioning
+the submitter, points to the opinion. The comment comes last, so whoever it notifies finds the fields already showing
+this round. Fields of earlier versions (「PPAP 意见表」, 「PPAP 轮次」) are left as they are.
 
 Each step reads the work item first and is recorded once done, so a step is never sent twice; a write whose outcome is
 unknown is read back, never sent again blindly. Feishu Project accepts a write only in a person's name and judges that
@@ -15,28 +15,24 @@ parameters, a missing field, a limit) ends the writeback with the reason, as no 
 
 Only the work item's latest round speaks for its fields: a round that ends after a later one was accepted adds its
 comment and nothing else. And a round's conclusion speaks only for the files it audited: when 「PPAP 资料」 no longer
-holds exactly those, the conclusion is not written and the work item says the materials changed (``materials_text``).
+holds exactly those, the conclusion is not written and the opinion opens by saying the materials changed
+(``materials_text``).
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import re
 import uuid
 from collections.abc import Callable, Sequence
 
 from product.logs import emit
 from product.meego import MeegoError, WorkItemRef
-from product.meego_fields import CONCLUSION, LEGACY_UNKNOWN_OPTION, OPINION, OPINION_SHEET, ROUND, active_options
+from product.meego_fields import CONCLUSION, LEGACY_UNKNOWN_OPTION, OPINION, active_options
 from product.opinion_sheet import CONCLUSION_LABELS, inert
 
 # Set only by an SQE in Feishu Project; PPAP never writes it.
 RELEASE_LABEL = "人工放行"
-XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-# Feishu Project documents no length limit for rich text or comments; a sheet longer than this keeps its summary and
-# the first rows of each table, and points to the workbook for the rest.
-MARKDOWN_LIMIT = 30_000
 # A step in one of these states is not sent again.
 DONE = frozenset({"written", "unchanged", "not_configured", "kept", "withheld"})
 # Why Feishu Project refused a request, in words a space administrator can act on, by its error code
@@ -48,7 +44,6 @@ _REFUSED = (
     ({30009, 1000050248, 20025}, "工作项上找不到要写的字段，请空间管理员在插件配置页重新检查字段"),
     ({20050}, "「PPAP 审核结论」的选项已被改动，请空间管理员在插件配置页重新检查字段"),
     ({20090}, "写入被空间的拦截规则挡下了"),
-    ({1000050174, 20024}, "意见表文件超过了飞书项目的大小上限"),
     ({1000053856}, "这个工作项的评论数已到上限"),
     ({20004, 20006, 1000050156, 1000050190, 1000051280}, "飞书项目认为写入的内容格式不对"),
 )
@@ -60,86 +55,44 @@ _TARGETS = {
     "release": "清空「PPAP 审核结论」",
     "opinion": "写入「PPAP 审核意见」",
     "notice": "写入「PPAP 审核意见」",
-    "sheet": "上传「PPAP 意见表」",
-    "round": "写入「PPAP 轮次」",
     "comment": "添加评论",
 }
-_SHEET = re.compile(r"^PPAP意见表-第\d+轮\.xlsx$")
 
 
-def sheet_name(number: int) -> str:
-    return f"PPAP意见表-第{number}轮.xlsx"
-
-
-def is_sheet(name: str) -> bool:
-    """A workbook PPAP attached for some round; nothing else in the field is ever removed."""
-    return bool(_SHEET.match(name or ""))
-
-
-def round_mark(number: int) -> str:
-    """Names the round's opinion in the field and in its comment; read back before anything is written again."""
+def legacy_mark(number: int) -> str:
+    """What opinions and comments of round ``number`` written before 2026-12-10 ended with: still taken as written."""
     return f"PPAP 第 {number} 轮审核意见"
 
 
 def open_mark(number: int) -> str:
-    return f"第 {number} 轮审核中"
+    return f"PPAP 第 {number} 轮审核中"
 
 
-def open_text(number: int, files: int) -> str:
-    return f"{open_mark(number)}（共 {files} 份文件），审核结束后这里会换成本轮的审核意见。\n"
+def open_text(number: int) -> str:
+    return f"**{open_mark(number)}**\n"
+
+
+def opinion_marks(number: int) -> tuple[str, ...]:
+    """What the round's opinion in 「PPAP 审核意见」 is known by, read back before it is written again: its title, which
+    a round that did not run to its end words otherwise (``opinion_sheet``)."""
+    return f"PPAP 第 {number} 轮意见", f"PPAP 第 {number} 轮没有审完", legacy_mark(number)
 
 
 def materials_text(number: int) -> str:
-    """The first line of 「PPAP 审核意见」 once 「PPAP 资料」 changed after round ``number`` was submitted."""
-    return f"资料已在第 {number} 轮之后更改，需重新提交预审"
-
-
-# A round's result whose materials changed after it was submitted: said in its opinion and its comment.
-STALE_RESULT = "本轮结论只对应提交时的文件，资料已改动，请重新提交预审。"
-# A round's result written after a later round was accepted: only its comment, as the record.
-LATER_ROUND = "本轮之后已有新的一轮受理，工作项上的字段显示的是最新一轮。"
+    """The line 「PPAP 审核意见」 opens with once 「PPAP 资料」 changed after round ``number`` was submitted."""
+    return f"资料在第 {number} 轮之后改过，需要重新提交预审"
 
 
 def refused_reason(step: str, platform: int | None) -> str:
     """Why a step stopped because Feishu Project refused the request, in plain words without its codes."""
     why = next((text for codes, text in _REFUSED if platform in codes), "飞书项目没有收下这次写入")
-    return f"{_TARGETS.get(step, '写回')}时，{why}。"
+    return f"{_TARGETS.get(step, '写入工作项')}时，{why}。"
 
 
 def conclusion_option(options: dict[str, str], conclusion: str) -> tuple[str, str] | None:
     """The field option (label, id) for a conclusion, by label; until a space renames its older option, 待审核 finds it."""
     labels = [CONCLUSION_LABELS[conclusion], *([LEGACY_UNKNOWN_OPTION] if conclusion == "UNKNOWN" else [])]
     return next(((label, options[label]) for label in labels if options.get(label)), None)
-
-
-def fit(markdown: str, attachment: str | None, limit: int = MARKDOWN_LIMIT) -> str:
-    """The sheet as it fits: whole, else the summary and the first rows of each table, pointing to the workbook."""
-    if len(markdown) <= limit:
-        return markdown
-    pointer = f"完整的表格见附件「{attachment}」。" if attachment else "表格过长，这里只列出前几行。"
-    lines = markdown.rstrip("\n").split("\n")
-    for keep in (50, 20, 10, 5, 0):
-        out: list[str] = []
-        index = 0
-        while index < len(lines):
-            line = lines[index]
-            if line.startswith("| ") and index + 1 < len(lines) and lines[index + 1].startswith("|---"):
-                end = index + 2
-                while end < len(lines) and lines[end].startswith("| "):
-                    end += 1
-                rows = lines[index + 2 : end]
-                if keep:
-                    out += [line, lines[index + 1], *rows[:keep]]
-                if len(rows) > keep:
-                    out.append(f"（另有 {len(rows) - keep} 行未列出）" if keep else f"（共 {len(rows)} 行，未列出）")
-                index = end
-                continue
-            out.append(line)
-            index += 1
-        text = "\n".join([*out, "", pointer]) + "\n"
-        if len(text) <= limit:
-            return text
-    return "\n".join([lines[0], "", pointer]) + "\n"
 
 
 def mention(user_key: str, name: str, email: str) -> str:
@@ -149,27 +102,29 @@ def mention(user_key: str, name: str, email: str) -> str:
     return f"@{inert(name) or '提交人'}<!-- mention:{data} -->"
 
 
-def written_by(submitter: str | None, approver: str | None) -> str:
-    """The comment's last line: PPAP wrote it, for whom and under whose approval. Names are each person's to choose."""
-    return f"由 PPAP 写回。提交人：{inert(submitter) or '（未显示姓名）'}；批准人：{inert(approver) or '（未显示姓名）'}。"
+def comment_text(number: int, who: str, case: str, fixes: int = 0) -> str:
+    """The round's one comment, one line by how it ended ("result", "changed", "incomplete" or "later"), mentioning the
+    submitter (``who``) unless a later round speaks for the work item. Whatever it says, a comment of the round found
+    on the work item is the one (``comment_marks``)."""
+    if case == "later":
+        return f"第 {number} 轮已结束，之后已有新的一轮，以「PPAP 审核意见」为准"
+    if case == "changed":
+        return f"{who} 第 {number} 轮：资料在审核期间改过，请重新提交预审"
+    if case == "incomplete":
+        return f"{who} 第 {number} 轮没有审完，请重新提交预审"
+    return f"{who} 第 {number} 轮：" + (f"需修改 {fixes} 处" if fixes else "无需修改") + "，详见「PPAP 审核意见」"
 
 
-def comment_text(opinion_markdown: str, summary: str, *, number: int, who: str, note: str, kept: str | None, attachment: str | None, notes: Sequence[str] = ()) -> str:
-    """The round's comment: the submitter and the summary first, then what the reader must know before the sheet
-    (``notes``), then the sheet, then who wrote it and why."""
-    body = fit(opinion_markdown, attachment).split("\n")
-    # The sheet opens with its summary in bold; the comment's first line already says it.
-    rest = body[1:] if body and summary in body[0] else body
-    lines = [f"{who} {summary}".strip(), *(f"**{text}**" for text in notes), *rest]
-    if kept:
-        lines += [kept, ""]
-    lines.append(f"{note}（{round_mark(number)}）")
-    return "\n".join(lines) + "\n"
-
-
-def kept_text(label: str | None) -> str:
-    shown = f"「{label}」" if label else "其他值"
-    return f"「PPAP 审核结论」在本轮审核期间已被改为{shown}，PPAP 没有覆盖。"
+def comment_marks(number: int) -> tuple[str, ...]:
+    """What a comment of round ``number`` says in every case, and what older ones ended with."""
+    return (
+        f"第 {number} 轮：需修改",
+        f"第 {number} 轮：无需修改",
+        f"第 {number} 轮：资料在审核期间改过",
+        f"第 {number} 轮没有审完",
+        f"第 {number} 轮已结束，之后已有新的一轮",
+        legacy_mark(number),
+    )
 
 
 def step_id(round_id: str, phase: str, step: str, writer: str, detail: str = "") -> str:
@@ -208,47 +163,20 @@ class Steps:
         current = sorted(file["uid"] for file in self.client.work_item_files(user_key, self.item)["files"])
         return {"state": "checked", "changed": audited is not None and frozenset(current) != audited, "uids": current}
 
-    def sheet(self, user_key: str, number: int, content: bytes) -> dict:
-        """Attach the round's workbook, then remove the workbooks PPAP attached for earlier rounds, and only those."""
-        field = self.client.standard_field(user_key, self.item, OPINION_SHEET)
-        if field is None:
-            return {"state": "not_configured"}
-        key, name = str(field["field_key"]), sheet_name(number)
-
-        def present() -> list[dict]:
-            return self.client.field_files(user_key, self.item, key)
-
-        files = present()
-        state = "unchanged"
-        if not any(file["name"] == name for file in files):
-            state = _settle(lambda: self.client.upload_file(user_key, self.item, key, name, content, XLSX, self._key(user_key, "sheet")), lambda: any(file["name"] == name for file in present()))
-            if state == "unknown":
-                return {"state": "unknown", "name": name}
-            files = present()
-        stale = sorted(file["uid"] for file in files if is_sheet(file["name"]) and file["name"] != name)
-        earlier = "none"
-        if stale:
-            try:
-                earlier = _settle(
-                    lambda: self.client.delete_files(user_key, self.item, key, stale, self._key(user_key, "sheet_delete", ",".join(stale))), lambda: not {f["uid"] for f in present()} & set(stale)
-                )
-            except MeegoError as exc:
-                # The new workbook stands; an older one left behind is removed with the next round.
-                emit("meego_sheet_delete_refused", level=logging.WARNING, code=exc.code)
-                earlier = "failed"
-        return {"state": state, "name": name, "earlier": earlier}
-
-    def text(self, user_key: str, markdown: str, mark: str) -> dict:
-        """Replace 「PPAP 审核意见」, unless it already carries this text's mark."""
+    def text(self, user_key: str, markdown: str, marks: Sequence[str]) -> dict:
+        """Replace 「PPAP 审核意见」, unless it already carries one of this text's marks."""
         field = self.client.standard_field(user_key, self.item, OPINION)
         if field is None:
             return {"state": "not_configured"}
         key = str(field["field_key"])
-        if mark in self.client.field_text(user_key, self.item, key):
+
+        def landed() -> bool:
+            text = self.client.field_text(user_key, self.item, key)
+            return any(mark in text for mark in marks)
+
+        if landed():
             return {"state": "unchanged"}
-        return {
-            "state": _settle(lambda: self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, "opinion")), lambda: mark in self.client.field_text(user_key, self.item, key))
-        }
+        return {"state": _settle(lambda: self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, "opinion")), landed)}
 
     def clear(self, user_key: str, before: Callable[[str | None], str | None]) -> dict:
         """Open: clear 「PPAP 审核结论」, after recording what it held, so the round's result can tell a person's change from it.
@@ -292,8 +220,9 @@ class Steps:
         return {"state": state, "label": target[0]}
 
     def withhold(self, user_key: str, baseline: Callable[[str | None], str | None]) -> dict:
-        """Result, the materials having changed since the round was submitted: no conclusion is written. A value the field
-        held as the round began is cleared, so it is not taken for this round's; one a person set since stays."""
+        """Result of a round whose materials changed since it was submitted, or that did not run to its end: no
+        conclusion is written. A value the field held as the round began is cleared, so it is not taken for this round's;
+        one a person set since stays."""
         field = self.client.standard_field(user_key, self.item, CONCLUSION)
         if field is None:
             return {"state": "not_configured"}
@@ -321,16 +250,15 @@ class Steps:
         }
 
     def notice(self, user_key: str, number: int, seen: str) -> dict:
-        """The materials changed after round ``number``: the first line of 「PPAP 审核意见」 says so; the rest stays."""
+        """The materials changed after round ``number``: 「PPAP 审核意见」 opens with a line saying so; all it said stays."""
         field = self.client.standard_field(user_key, self.item, OPINION)
         if field is None:
             return {"state": "not_configured"}
         key, line = str(field["field_key"]), materials_text(number)
         current = self.client.field_markdown(user_key, self.item, key)
-        first, _, rest = current.partition("\n")
-        if line in first:
+        if line in current.partition("\n")[0]:
             return {"state": "unchanged"}
-        markdown = f"**{line}**\n" + (rest if rest.strip() else "")
+        markdown = f"**{line}**\n" + (f"\n{current}" if current.strip() else "")
         return {
             "state": _settle(
                 lambda: self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, "notice", seen)),
@@ -338,21 +266,11 @@ class Steps:
             )
         }
 
-    def round(self, user_key: str, number: int) -> dict:
-        """「PPAP 轮次」 holds which round of the work item the fields speak for."""
-        field = self.client.standard_field(user_key, self.item, ROUND)
-        if field is None:
-            return {"state": "not_configured"}
-        key = str(field["field_key"])
-        if self.client.field_number(user_key, self.item, key) == number:
-            return {"state": "unchanged"}
-        return {"state": _settle(lambda: self.client.set_number(user_key, self.item, key, number, self._key(user_key, "round")), lambda: self.client.field_number(user_key, self.item, key) == number)}
-
-    def comment(self, user_key: str, markdown: str, mark: str) -> dict:
-        """The round's one comment; a comment carrying its mark already is the one."""
+    def comment(self, user_key: str, markdown: str, marks: Sequence[str]) -> dict:
+        """The round's one comment; a comment carrying one of its marks already is the one."""
 
         def landed() -> bool:
-            return any(mark in text for text in self.client.comment_texts(user_key, self.item))
+            return any(mark in text for text in self.client.comment_texts(user_key, self.item) for mark in marks)
 
         if landed():
             return {"state": "unchanged"}

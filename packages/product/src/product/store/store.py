@@ -4301,7 +4301,7 @@ class AuthStore:
         if principal.provider == PROVIDER_MEEGO:
             # Submitting is not spending (#388): a space administrator's approval decides, and its approver owns the
             # usage. A submission no approval covers waits before Feishu Project is asked anything about it.
-            covered = approval.cover(conn, principal, key, object_ref) if approval is not None and object_ref and basis_ready else None
+            covered = approval.cover(conn, principal, key, object_ref, audit_usage_points(target_count)) if approval is not None and object_ref and basis_ready else None
             if covered is None:
                 raise ApprovalRequired(object_ref, target_count)
             payer = covered

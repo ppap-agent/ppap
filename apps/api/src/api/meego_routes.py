@@ -4,8 +4,10 @@ Only spaces registered in `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS` use PPAP from
 with their own Feishu Project identity: the plugin exchanges a Meego auth code for a short Bearer host session in the
 enterprise the space is registered to, and Feishu Project checks each read and write against that person's rights.
 A supplier asks for a pre-audit with one command; the server prepares and confirms it, and a space administrator's
-approval decides whether it is accepted. Feishu Project's own events tell the server when a work item's 「PPAP 资料」
-changed, so a conclusion that no longer speaks for them is cleared.
+approval, optionally up to a number of PPAP points, decides whether it is accepted. Nothing is submitted once the
+node the control sits in is done or the work item has ended. Each round's opinion, conclusion (none for a round that
+did not run to its end) and one comment are written back to the work item. Feishu Project's own events tell the server
+when a work item's 「PPAP 资料」 changed, so a conclusion that no longer speaks for them is cleared.
 """
 
 from __future__ import annotations
@@ -18,19 +20,22 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 
+import psycopg
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
+from product.feishu_usage import AUDIT_COST_PER_FILE
 from product.identity import Session
 from product.logs import emit
 from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item
 from product.meego_configuration import MeegoConfiguration
-from product.meego_fields import CONCLUSION, LEGACY_UNKNOWN_OPTION, MATERIAL, RESERVED, active_options
-from product.meego_writeback import LATER_ROUND, STALE_RESULT, Steps, comment_text, fit, kept_text, mention, open_mark, open_text, round_mark, run, sheet_name, written_by
-from product.opinion_sheet import inert
+from product.meego_fields import CONCLUSION, LEGACY_UNKNOWN_OPTION, MATERIAL, RESERVED, active_options, option_color
+from product.meego_writeback import Steps, comment_marks, comment_text, materials_text, mention, open_mark, open_text, opinion_marks, run
+from product.opinion_sheet import incomplete_markdown, inert
 from product.store import meego_submissions as submissions
 from product.store import meego_writebacks
+from product.store.durations import audit_duration_estimate
 from product.store.meego import MeegoStore
-from product.store.meego_approvals import SUGGESTED_MAX_AUDITS, MeegoApprovals, Space, in_flight
+from product.store.meego_approvals import SUGGESTED_MAX_POINTS, MeegoApprovals, Space, in_flight
 from product.store.store import _as_uuid
 
 from api.meego_submit import SubmissionPreparer
@@ -47,7 +52,8 @@ EVENT_WINDOW_SECONDS = 20 * 60
 # 修改字段 (/b/helpcenter/1p8d7djs/lvojfwht); attachment fields are "multi-file" in events (/b/helpcenter/1p8d7djs/1tj6ggll).
 FIELD_CHANGED = 1009
 ATTACHMENT_EVENT_TYPES = ("multi-file", "multi_file")
-# Attachment fields that are never 「PPAP 资料」 (``StandardField.resolve``, ``MeegoClient.material_field``).
+# Attachment fields that are never 「PPAP 资料」, those of earlier versions included (``StandardField.resolve``,
+# ``MeegoClient.material_field``).
 NOT_MATERIALS = frozenset(standard.alias for standard in RESERVED if standard != MATERIAL)
 
 
@@ -193,6 +199,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 "fields": result["fields"],
                 "customers": submissions.offered_customers(),
                 "settings": saved,
+                # The types settings were chosen for, so the page opens on one of them.
+                "configured_types": submissions.configured_types(store, space),
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -273,7 +281,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
         fields = listed(data.get("field_info"))
         # Which attachment field it was is settled by reading the work item; any other kind of field is not ours to look
-        # at, nor PPAP's own attachment fields (PPAP attaching a round's sheet), which always carry their alias.
+        # at, nor the attachment fields of earlier PPAP versions, which always carry their alias.
         attachments = any(field.get("alias") == MATERIAL.alias or (field.get("field_type") in ATTACHMENT_EVENT_TYPES and field.get("alias") not in NOT_MATERIALS) for field in fields)
         project = str(data.get("project_key") or "")
         spaces = [space for space in registered_spaces(plugin_id) if space.project_key == project]
@@ -289,13 +297,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     # Approvals (#388) -----------------------------------------------------------
 
     def approval_plan(principal, space: Space) -> dict:
-        """What the space's administrators decide on, with each work item's last result and the enterprise's PPAP points."""
+        """What the space's administrators decide on, with the enterprise's PPAP points and what a file costs."""
         plan = approvals.listing(principal, space)
-        with store._conn() as conn:
-            for row in plan["waiting"]:
-                row["previous_conclusion"] = submissions.previous_conclusion(store, conn, principal.tenant_id, row["work_item"]["ref"])
         plan["points"] = store.ppap_points(principal.tenant_id)
-        plan["suggested_max_audits"] = SUGGESTED_MAX_AUDITS
+        plan["points_per_file"] = AUDIT_COST_PER_FILE
+        plan["suggested_max_points"] = SUGGESTED_MAX_POINTS
         # Results not yet in the space's work items: waiting for someone Feishu Project lets write, or refused as asked.
         plan["writebacks"] = meego_writebacks.unfinished(store, space)
         return plan
@@ -342,17 +348,17 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     @app.post(approvals_path, include_in_schema=False, dependencies=[Depends(signing)])
     def meego_approve(project_key: str, body: dict, request: Request) -> JSONResponse:
-        """Approve for the space: one submission, one work item or the whole space, optionally up to a number of audits.
-        Approving the same scope again changes its limit; what was audited under it still counts. What waits and is now
-        covered is accepted."""
+        """Approve for the space: one submission, one work item or the whole space, optionally up to a number of PPAP
+        points (a whole number of files' cost). Approving the same scope again changes its limit; what was used under it
+        still counts. What waits and is now covered is accepted."""
         context = approval_space(request, project_key)
         if isinstance(context, JSONResponse):
             return context
         principal, space = context
-        if not set(body) <= {"scope", "target", "max_audits"}:
+        if not set(body) <= {"scope", "target", "max_points"}:
             return JSONResponse({"error": "invalid_approval"}, status_code=400)
         try:
-            approved = approvals.approve(principal, space, str(body.get("scope") or ""), str(body.get("target") or ""), body.get("max_audits"))
+            approved = approvals.approve(principal, space, str(body.get("scope") or ""), str(body.get("target") or ""), body.get("max_points"))
         except KeyError:
             return refuse("meego_space_admin_required", 403)
         except ValueError as exc:
@@ -402,20 +408,26 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return meego_failure(exc)
         return session.principal, client, binding["user_key"], item, material
 
-    def field_conclusion(client: MeegoClient, user_key: str, item: WorkItemRef) -> str | None:
-        """What 「PPAP 审核结论」 holds now, read as the viewer; None when it cannot be read or is empty."""
+    def field_conclusion(client: MeegoClient, user_key: str, item: WorkItemRef) -> tuple[str | None, str | None]:
+        """What 「PPAP 审核结论」 holds now, read as the viewer, and that option's colour as the field defines it; None
+        when it cannot be read or is empty."""
         try:
             field = client.standard_field(user_key, item, CONCLUSION)
             if field is None:
-                return None
+                return None, None
             value = client.field_option(user_key, item, str(field["field_key"]))
         except MeegoError:
-            return None
+            return None, None
         label = next((label for label, option in active_options(field).items() if option == value), None) if value else None
         # A space not yet given the renamed option still shows its older name for 待审核.
-        return "待审核" if label == LEGACY_UNKNOWN_OPTION else label
+        return ("待审核" if label == LEGACY_UNKNOWN_OPTION else label), option_color(field, value) if label else None
 
-    def item_standing(principal, binding: dict, item: WorkItemRef, material: dict) -> dict:
+    def node_of(client: MeegoClient, user_key: str, item: WorkItemRef, node_id: str | None) -> dict | None:
+        """The node the PPAP control sits in, as this person may see it; None without one or when it cannot be read."""
+        state = client.node_state(user_key, item, node_id) if node_id else None
+        return {"id": node_id, "state": state} if state else None
+
+    def item_standing(principal, binding: dict, item: WorkItemRef, material: dict, node: dict | None) -> dict:
         """The work item's PPAP standing, and whether a pre-audit can be asked for now and if not, why."""
         space = Space(principal.tenant_id, binding["plugin_id"], binding["meego_tenant_key"], item.project_key)
         object_ref = item.object_ref()
@@ -425,6 +437,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             round = submissions.round_summary(store, conn, principal.tenant_id, object_ref)
             running = in_flight(conn, principal.tenant_id, object_ref)
         reasons = [
+            # The node handed the materials on, or the work item is over: nothing is submitted from it any more.
+            ((node or {}).get("state") == "done", "node_done"),
+            (material["ended"], "work_item_ended"),
             (configured is None, "meego_space_not_configured"),
             (not material["attachment_field_keys"], "material_field_missing"),
             (not material["files"], "materials_empty"),
@@ -438,27 +453,42 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             "materials": {"count": len(material["files"])},
             "submission": submission,
             "round": round,
+            "node": node,
+            "work_item": {"ended": material["ended"]},
             "can_submit": code is None,
             "block": {"code": code, "message": submissions.reason_for(code)} if code else None,
         }
 
+    def as_node(value: object) -> str | None:
+        """The node as the host's context names it (its id or state key); only ever compared, never put in a path. Anything
+        else counts as no node: the control then works without one."""
+        return value if isinstance(value, str) and 0 < len(value) <= 256 else None
+
     @app.get(item_base + "/summary", include_in_schema=False)
-    def meego_summary(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
-        """What the work item's PPAP widget shows: the latest submission and round, the conclusion field and whether to submit."""
+    def meego_summary(project_key: str, work_item_type_key: str, work_item_id: str, request: Request, node_id: str | None = None) -> JSONResponse:
+        """What the work item's PPAP control shows: the latest submission and round, the node it sits in, the conclusion
+        field and whether to submit."""
         context = read_item(request, project_key, work_item_type_key, work_item_id)
         if isinstance(context, JSONResponse):
             return context
         principal, client, user_key, item, material = context
-        standing = item_standing(principal, request.state.meego_binding, item, material)
+        standing = item_standing(principal, request.state.meego_binding, item, material, node_of(client, user_key, item, as_node(node_id)))
         standing.pop("settings")
         uids = [file["uid"] for file in material["files"]]
+        round, submission = standing["round"], standing["submission"]
         with store._conn() as conn:
             # 「PPAP 资料」 against what the latest round audited; completes the round with whether it is settled.
-            facts = submissions.materials_standing(conn, standing["round"], uids)
+            facts = submissions.materials_standing(conn, round, uids)
             # A submission preparing or waiting whose files changed since it read them will not be accepted as it is.
             standing["materials"]["submission_changed"] = submissions.in_hand_changed(conn, principal.tenant_id, item.object_ref(), uids)
+            standing["writeback"] = submissions.writeback_state(conn, round)
+            # How long an audit takes here, only while one is on its way.
+            on_its_way = (round or {}).get("state") == "running" or (submission or {}).get("state") == "preparing"
+            measured = audit_duration_estimate(conn, principal.tenant_id) if on_its_way else None
+        standing["estimate"] = measured if measured and measured["per_file_seconds"] else None
         standing["materials"]["changed"] = facts["changed"]
-        shown = standing["field_conclusion"] = field_conclusion(client, user_key, item)
+        shown, standing["field_conclusion_color"] = field_conclusion(client, user_key, item)
+        standing["field_conclusion"] = shown
         # What the field holds is not the latest round's for these materials: the round never cleared it as it began
         # (nor wrote its own), or the materials changed since and nothing cleared it for them.
         standing["field_stale"] = bool(shown is not None and standing["round"] is not None and (not facts["established"] or (facts["changed"] and not facts["cleared_for_current"])))
@@ -466,19 +496,21 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     @app.post(item_base + "/submissions", include_in_schema=False)
     def meego_submit(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
-        """Ask for a pre-audit of the work item's PPAP 资料. The server prepares and confirms it; the same request is taken once."""
-        request_id = _as_uuid(str(body.get("request_id") or "")) if set(body) == {"request_id"} else None
+        """Ask for a pre-audit of the work item's PPAP 资料, from the node the control sits in (``node_id``, when the host
+        gives one). The server prepares and confirms it; the same request is taken once."""
+        node_id = as_node(body.get("node_id"))
+        request_id = _as_uuid(str(body.get("request_id") or "")) if set(body) <= {"request_id", "node_id"} else None
         if not request_id:
             return JSONResponse({"error": "invalid_submission_request"}, status_code=400)
         context = read_item(request, project_key, work_item_type_key, work_item_id)
         if isinstance(context, JSONResponse):
             return context
-        principal, _, user_key, item, material = context
+        principal, client, user_key, item, material = context
         binding = request.state.meego_binding
         # The same request again is answered with what became of it, whatever the work item shows now.
         if known := submissions.read(store, principal.tenant_id, item.object_ref(), request_id):
             return JSONResponse({"submission": known}, headers={"Cache-Control": "no-store"})
-        standing = item_standing(principal, binding, item, material)
+        standing = item_standing(principal, binding, item, material, node_of(client, user_key, item, node_id))
         block = standing["block"]
         # A submission preparing or waiting is replaced by this one; anything else holds it.
         if block and block["code"] != "submission_preparing":
@@ -570,8 +602,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         return run(
             [
                 ("clear", lambda user_key: steps.clear(user_key, remember)),
-                ("opinion", lambda user_key: steps.text(user_key, open_text(number, state["files"]), open_mark(number))),
-                ("round", lambda user_key: steps.round(user_key, number)),
+                ("opinion", lambda user_key: steps.text(user_key, open_text(number), [open_mark(number)])),
             ],
             plan["writers"],
             receipts,
@@ -602,31 +633,31 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         return done
 
     def write_result(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, state: dict) -> dict:
-        """The round ended: its workbook, its opinion, its conclusion, then one comment telling the submitter."""
+        """The round ended: its opinion, its conclusion (none for a round that did not run to its end), then one comment
+        telling the submitter."""
         round_id, number = job["round_id"], state["number"]
         opened = meego_writebacks.close_open(store, round_id)
-        try:
-            opinion, facts = meego_writebacks.round_opinion(store, job["tenant_id"], round_id, plan, number, job.get("opinion"))
-        except Exception:
-            if state["execution"] != "failed":
+        kept = job.get("opinion")
+        opinion = None
+        if not (kept or {}).get("unavailable"):
+            try:
+                opinion, facts = meego_writebacks.round_opinion(store, job["tenant_id"], round_id, plan, number, kept)
+            except psycopg.Error:
                 raise
-            # A round that failed may leave nothing the sheet can read; the work item is still told, in plain words.
-            emit("meego_opinion_unavailable", level=logging.WARNING)
-            opinion, facts = None, None
-        if facts and "opinion" not in job:
-            meego_writebacks.note(store, job, {"opinion": facts})
-        if opinion is not None:
-            conclusion, summary, markdown = opinion.conclusion, opinion.summary, opinion.markdown
-        else:
-            conclusion, summary = "UNKNOWN", f"第 {number} 轮：PPAP 未能完成本轮审核，结论待审核。"
-            markdown = f"**{summary}**\n\n结论：**待审核**\n\n这不是文件本身的问题，不需要修改文件；可重新提交预审，或由客户核对。\n"
+            except Exception:
+                # A round whose opinion cannot be built (one that failed may leave nothing to read) did not run to its
+                # end as far as the work item is concerned: no conclusion, and the supplier submits again. Kept as
+                # such, so a later attempt writes the same and the control reads the same.
+                emit("meego_opinion_unavailable", level=logging.WARNING, execution=state["execution"])
+                facts = {"number": number, "conclusion": "INCOMPLETE", "counts": {"supplier": 0, "customer": 0, "technical": 0, "files": 0}, "unavailable": True}
+            if "opinion" not in job:
+                meego_writebacks.note(store, job, {"opinion": facts})
+        conclusion = opinion.conclusion if opinion is not None else "INCOMPLETE"
+        markdown = opinion.markdown if opinion is not None else incomplete_markdown(number)
+        fixes = opinion.counts["supplier"] if opinion is not None else 0
         steps = Steps(client, item, round_id, meego_writebacks.RESULT)
         receipts = dict(job.get("steps") or {})
-        mark = round_mark(number)
         latest = state["latest"]
-
-        def attachment() -> str | None:
-            return sheet_name(number) if (receipts.get("sheet") or {}).get("state") in {"written", "unchanged"} else None
 
         def changed() -> bool:
             # Read again on every attempt, as the first step: the materials as they are when this round is written.
@@ -644,33 +675,30 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return job["baseline"]
 
         def comment(user_key: str) -> dict:
-            kept = receipts.get("conclusion") or {}
-            try:
-                person = client.user(plan["submitter_key"])
-                who = mention(plan["submitter_key"], person["name"] or plan["submitter"] or "提交人", person["email"])
-            except MeegoError:
-                # Named without a mention: the comment still records the round.
-                who = inert(plan["submitter"]) or "提交人"
-            note = written_by(plan["submitter"], plan["approver"])
-            notes = [LATER_ROUND] if not latest else [STALE_RESULT] if changed() else []
-            body = comment_text(markdown, summary, number=number, who=who, note=note, kept=kept_text(kept.get("label")) if kept.get("state") == "kept" else None, attachment=attachment(), notes=notes)
-            return steps.comment(user_key, body, mark)
+            case = "later" if not latest else "changed" if changed() else "incomplete" if conclusion == "INCOMPLETE" else "result"
+            who = ""
+            if case != "later":
+                try:
+                    person = client.user(plan["submitter_key"])
+                    who = mention(plan["submitter_key"], person["name"] or plan["submitter"] or "提交人", person["email"])
+                except MeegoError:
+                    # Named without a mention: the comment still records the round.
+                    who = inert(plan["submitter"]) or "提交人"
+            return steps.comment(user_key, comment_text(number, who, case, fixes), comment_marks(number))
 
         def opinion_text(user_key: str) -> dict:
-            text = (f"**{STALE_RESULT}**\n\n" if changed() else "") + markdown
-            return steps.text(user_key, fit(text, attachment()) + f"\n（{mark}）\n", mark)
+            text = (f"**{materials_text(number)}**\n\n" if changed() else "") + markdown
+            return steps.text(user_key, text, opinion_marks(number))
 
         def conclude(user_key: str) -> dict:
-            # A conclusion speaks for the files the round audited: once they changed, none is written.
-            return steps.withhold(user_key, baseline) if changed() else steps.conclusion(user_key, conclusion, baseline)
+            # A conclusion speaks for the files the round audited, and only once it ran to its end.
+            return steps.withhold(user_key, baseline) if changed() or conclusion == "INCOMPLETE" else steps.conclusion(user_key, conclusion, baseline)
 
         # A round that ends after a later one was accepted adds its comment as the record, and touches nothing else.
         plan_steps = (
             [
                 ("materials", lambda user_key: steps.materials(user_key, plan["audited"])),
-                *([("sheet", lambda user_key: steps.sheet(user_key, number, opinion.xlsx))] if opinion is not None else []),
                 ("opinion", opinion_text),
-                ("round", lambda user_key: steps.round(user_key, number)),
                 ("conclusion", conclude),
                 ("comment", comment),
             ]

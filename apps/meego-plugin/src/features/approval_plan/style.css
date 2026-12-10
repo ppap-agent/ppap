@@ -1,17 +1,10 @@
 /* Layout only. */
-.ppap-plan { max-width: 960px; }
-.ppap-plan section { display: flex; flex-direction: column; gap: 8px; }
+.ppap-page.ppap-plan { max-width: 960px; }
+.ppap-plan section { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .ppap-plan .semi-banner { margin-top: 12px; }
-.plan-status { margin-top: 16px; }
-.plan-points { display: flex; flex-wrap: wrap; gap: 8px 32px; }
-.plan-points > div { display: flex; flex-direction: column; }
-.plan-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.plan-cap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
-.plan-decision { display: flex; flex-direction: column; gap: 12px; }
-.plan-refresh { margin-top: 16px; }
-.ppap-plan .semi-list-item { padding-left: 0; padding-right: 0; }
-/* Phones: a row's actions go below its text. */
-@media (max-width: 520px) {
-  .ppap-plan .semi-list-item { flex-wrap: wrap; gap: 8px; }
-  .ppap-plan .semi-list-item-extra { flex: 1 1 100%; margin-left: 0; }
-}
+.plan-status { margin-top: 24px; }
+.plan-empty { margin-top: 40px; }
+.plan-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.plan-actions { justify-content: flex-end; align-items: flex-end; }
+.plan-nowrap { white-space: nowrap; }
+.plan-actions { flex-wrap: nowrap; }

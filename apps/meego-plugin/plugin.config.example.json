@@ -17,10 +17,6 @@
       "entry": "./src/features/ppap_node/index.tsx"
     },
     {
-      "id": "REPLACE_WITH_SUBMIT_BUTTON_RESOURCE_ID",
-      "entry": "./src/features/ppap_node/button.tsx"
-    },
-    {
       "id": "REPLACE_WITH_APPROVAL_PLAN_RESOURCE_ID",
       "entry": "./src/features/approval_plan/index.tsx"
     }

@@ -1,10 +1,9 @@
 """PPAP field roles shared by the installer, the everyday intake and the server's writeback (#389).
 
-A space has five standard fields on a work item type: the supplier's 「PPAP 资料」, the round's 「PPAP 审核结论」 (a single
-select PPAP writes 符合 / 不符合 / 待审核 and an SQE may set to 人工放行), 「PPAP 审核意见」 (rich text holding the latest
-round's opinion sheet), 「PPAP 意见表」 (the same sheet as a workbook) and 「PPAP 轮次」 (a number: which round of the work
-item the fields speak for, so views and charts can count rounds). The earlier 「PPAP 审核报告」 field stays reserved: it
-is never created, read as materials or written.
+A space has three standard fields on a work item type: the supplier's 「PPAP 资料」, the round's 「PPAP 审核结论」 (a
+single select PPAP writes 符合 / 不符合 / 待审核 and an SQE may set to 人工放行) and 「PPAP 审核意见」 (rich text holding the
+latest round's opinion). Fields earlier versions created (「PPAP 审核报告」, 「PPAP 意见表」, 「PPAP 轮次」) stay reserved
+(``LEGACY``): never created, read as materials or written, and left as they are in spaces that still have them.
 """
 
 from collections import Counter
@@ -12,9 +11,12 @@ from dataclasses import dataclass
 
 # CreateField accepts custom labels; Feishu assigns option IDs. Writeback uses the IDs in the read-back definition.
 CONCLUSION_OPTIONS = ("符合", "不符合", "待审核", "人工放行")
+# Each option's colour when PPAP creates it (颜色名-1 light, -3 deep: /b/helpcenter/1p8d7djs/3ywaejjy). A space's own
+# colours stand: an existing option is never recoloured.
+CONCLUSION_COLORS = {"符合": "green-1", "不符合": "red-1", "待审核": "orange-1", "人工放行": "blue-1"}
 # Spaces that created their conclusion field before 2026-11-23 named 待审核 this; it is renamed in place, keeping its ID.
 LEGACY_UNKNOWN_OPTION = "尚有未确定项"
-KINDS = {"select": "单选。", "multi_file": "附件。", "multi_text": "富文本。", "number": "数字。"}
+KINDS = {"select": "单选。", "multi_file": "附件。", "multi_text": "富文本。"}
 
 
 def active_options(field: dict) -> dict[str, str]:
@@ -26,6 +28,13 @@ def active_options(field: dict) -> dict[str, str]:
     labels = Counter(o["label"] for o in candidates)
     ids = Counter(o["value"] for o in candidates if isinstance(o.get("value"), str))
     return {o["label"]: o["value"] for o in candidates if labels[o["label"]] == 1 and o.get("is_disabled") == 2 and isinstance(o.get("value"), str) and o["value"].strip() and ids[o["value"]] == 1}
+
+
+def option_color(field: dict, value: str | None) -> str | None:
+    """The colour Feishu Project keeps for the option ``value`` names (such as "red-1"), from the field's definition."""
+    options = field.get("options")
+    found = [o.get("color") for o in options if isinstance(o, dict) and o.get("value") == value] if value and isinstance(options, list) else []
+    return found[0] if len(found) == 1 and isinstance(found[0], str) and found[0] else None
 
 
 def _labelled(field: dict) -> set[str]:
@@ -47,7 +56,7 @@ def missing_options(field: dict) -> list[dict]:
         if label == "待审核" and LEGACY_UNKNOWN_OPTION in usable:
             changes.append({"label": label, "value": usable[LEGACY_UNKNOWN_OPTION], "action": 1})
         else:
-            changes.append({"label": label, "action": 0})
+            changes.append({"label": label, "color": CONCLUSION_COLORS[label], "action": 0})
     return changes
 
 
@@ -62,7 +71,7 @@ class StandardField:
     def creation(self) -> dict:
         body: dict = {"field_name": self.name, "field_alias": self.alias, "field_type_key": self.kind}
         if self.kind == "select":
-            body.update(value_type=0, field_value=[{"label": label} for label in CONCLUSION_OPTIONS])
+            body.update(value_type=0, field_value=[{"label": label, "color": CONCLUSION_COLORS[label]} for label in CONCLUSION_OPTIONS])
         return body
 
     def matches(self, field: dict) -> bool:
@@ -92,7 +101,7 @@ class StandardField:
 
         f, problem = self.resolve(fields)
         if f is None:
-            return row("conflict", problem) if problem else row("missing", "还没有此标准字段。")
+            return row("conflict", problem) if problem else row("missing", "还没有这个字段。")
         if self.kind == "select":
             usable, labelled = active_options(f), _labelled(f)
             if any(label in labelled and label not in usable for label in CONCLUSION_OPTIONS):
@@ -105,10 +114,9 @@ class StandardField:
 MATERIAL = StandardField("ppap_files", "PPAP 资料", "multi_file")
 CONCLUSION = StandardField("ppap_conclusion", "PPAP 审核结论", "select")
 OPINION = StandardField("ppap_opinion", "PPAP 审核意见", "multi_text")
-OPINION_SHEET = StandardField("ppap_opinion_sheet", "PPAP 意见表", "multi_file", strict_alias=True)
-# Field creation takes number fields: /b/helpcenter/1p8d7djs/3ywaejjy (数字 → number).
-ROUND = StandardField("ppap_round", "PPAP 轮次", "number")
-STANDARDS = (MATERIAL, CONCLUSION, OPINION, OPINION_SHEET, ROUND)
-# Reserved, never created or written: older spaces attached report PDFs here.
+STANDARDS = (MATERIAL, CONCLUSION, OPINION)
+# Reserved, never created or written: older spaces attached report PDFs or the opinion as a workbook to these, and
+# kept a round number. They stay where a space has them; reserved, they are never taken for the supplier's materials.
 REPORT = StandardField("ppap_reports", "PPAP 审核报告", "multi_file", strict_alias=True)
-RESERVED = (*STANDARDS, REPORT)
+LEGACY = (REPORT, StandardField("ppap_opinion_sheet", "PPAP 意见表", "multi_file", strict_alias=True), StandardField("ppap_round", "PPAP 轮次", "number"))
+RESERVED = (*STANDARDS, *LEGACY)

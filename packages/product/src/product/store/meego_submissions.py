@@ -18,33 +18,34 @@ from psycopg.types.json import Jsonb
 from product.customers import CUSTOMERS, find, type_code, type_names
 from product.identity import PROVIDER_MEEGO, Principal
 from product.store.meego_approvals import Space, close_other_drafts, in_flight, lock_space
-from product.store.meego_writebacks import audited_uids, conclusion_standing, stored_opinion, work_item_rounds
+from product.store.meego_writebacks import RESULT, audited_uids, conclusion_standing, jobs_of, stored_opinion, work_item_rounds
 
 KIND = "meego_submission"
 # A submission still preparing after this long is ended: something it waits for is not coming.
 PREPARATION_LIMIT = timedelta(hours=6)
 
-# What a person reads when a submission is not taken or ends without being accepted.
+# What a person reads when a submission cannot be made or ends without its audit starting: what happened, and what to
+# do or whom to ask.
 REASONS = {
-    "meego_space_not_configured": "空间管理员还没有为这类工作项设置 PPAP 预审。",
+    "meego_space_not_configured": "空间管理员还没有为这类工作项设置 PPAP 预审，请联系空间管理员。",
     "material_field_missing": "这个工作项没有「PPAP 资料」字段，请联系空间管理员。",
-    "materials_empty": "「PPAP 资料」里还没有文件，请先上传。",
-    "work_item_audit_in_progress": "本轮正在审核，结束后再提交。",
-    "submission_preparing": "上一次提交正在准备，请稍候。",
-    "points_insufficient": "企业的 PPAP 点数不足，本次未受理，请联系空间管理员。",
-    "attachment_unreadable": "有附件读不到，本次未受理。请检查附件后重新提交。",
-    "no_auditable_files": "「PPAP 资料」里没有可以审核的文件，本次未受理。请检查文件后重新提交。",
-    "precheck_blocked": "预检没有通过，本次未受理。请按提示修改文件后重新提交。",
-    "meego_access_denied": "提交人已不能读取这个工作项，本次未受理。",
-    "meego_unavailable": "暂时读不到飞书项目，本次未受理，请稍后重新提交。",
-    "meego_material_changed": "受理前「PPAP 资料」有变动，本次未受理，请重新提交。",
-    "meego_material_unavailable": "受理前读不到「PPAP 资料」，本次未受理，请稍后重新提交。",
-    "preparation_timeout": "准备时间过长，本次未受理，请重新提交。",
-    "recognition_failed": "资料识别没有完成，本次未受理，请稍后重新提交。",
+    "materials_empty": "「PPAP 资料」里还没有文件，请先上传应交文件。",
+    "work_item_audit_in_progress": "这个工作项正在审核，请等结果出来后再提交。",
+    "submission_preparing": "上一次提交正在准备，请稍等片刻。",
+    "node_done": "本节点已完成，资料已交给 SQE 审批。",
+    "work_item_ended": "工作项已结束，不能再提交预审。",
+    "points_insufficient": "企业的 PPAP 点数不足，这次没有开始审核，请联系空间管理员。",
+    "attachment_unreadable": "有附件读不到，这次没有开始审核，请检查附件后重新提交预审。",
+    "no_auditable_files": "「PPAP 资料」里没有可以审核的文件，请检查文件后重新提交预审。",
+    "precheck_blocked": "预检没有通过，请按提示修改文件后重新提交预审。",
+    "meego_access_denied": "提交人已不能查看这个工作项，请联系空间管理员。",
+    "meego_unavailable": "暂时连不上飞书项目，请稍后重新提交预审。",
+    "meego_material_changed": "提交后「PPAP 资料」改过，请重新提交预审。",
+    "meego_material_unavailable": "暂时读不到「PPAP 资料」，请稍后重新提交预审。",
+    "preparation_timeout": "准备时间过长，请重新提交预审。",
+    "recognition_failed": "文件识别没有完成，请稍后重新提交预审。",
 }
-FALLBACK_REASON = "提交没有完成，本次未受理，请重新提交。"
-
-_CONCLUSION_LABELS = {"PASS": "符合", "NG": "不符合", "UNKNOWN": "待审核"}
+FALLBACK_REASON = "提交没有完成，请重新提交预审。"
 
 
 def reason_for(code: str) -> str:
@@ -87,6 +88,17 @@ def space_settings(product, space: Space, type_key: str) -> dict | None:
         return _settings_public(conn, product, _settings_row(conn, space, type_key))
 
 
+def configured_types(product, space: Space) -> list[str]:
+    """The work item types the space chose settings for, the latest chosen first."""
+    with product._conn() as conn:
+        rows = conn.execute(
+            """SELECT work_item_type_key FROM product.meego_space_settings
+               WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s ORDER BY updated_at DESC, work_item_type_key""",
+            space.key,
+        ).fetchall()
+    return [row[0] for row in rows]
+
+
 def save_space_settings(product, principal: Principal, space: Space, type_key: str, settings: object) -> dict:
     """Save a space administrator's choice: a registered customer and the types of its set a supplier must hand in."""
     if not isinstance(settings, dict) or set(settings) != {"customer", "required_types"}:
@@ -124,7 +136,8 @@ def public(conn, product, row: dict) -> dict:
         "request_id": str(row["id"]),
         "state": row["state"],
         "reason_code": row["reason_code"],
-        "reason": row["reason"] or (reason_for(row["reason_code"]) if row["reason_code"] else None),
+        # Only a precheck keeps its own words (which files, what); any other reason reads as it is worded now.
+        "reason": (row["reason"] if row["reason_code"] == "precheck_blocked" else None) or (reason_for(row["reason_code"]) if row["reason_code"] else None),
         "submitted_at": row["created_at"].isoformat(),
         "submitted_by": product._display_name(conn, str(row["tenant_id"]), str(row["submitted_by"])) or None,
     }
@@ -229,7 +242,7 @@ def block(product, submission_id: str, code: str, reason: str | None = None, *, 
         row = conn.execute(
             """UPDATE product.meego_submissions SET state = 'blocked', reason_code = %s, reason = %s, closed_at = now()
                WHERE id = %s AND state = ANY(%s) RETURNING tenant_id, draft_id""",
-            (code, (reason or reason_for(code))[:1000], submission_id, list(states)),
+            (code, reason[:1000] if reason else None, submission_id, list(states)),
         ).fetchone()
         if row and row[1]:
             close_draft(conn, str(row[0]), str(row[1]))
@@ -307,17 +320,16 @@ def latest_round(conn, tenant_id: str, object_ref: str, *, finished: bool = Fals
 
 
 def round_outcome(product, conn, tenant_id: str, round_id: str) -> dict:
-    """A finished round in the work item's terms: as its opinion sheet decided once the server computed that sheet
-    for the work item (``meego_writebacks``), else from the machine results alone.
+    """A finished round in the work item's terms: as its opinion decided once the server computed it for the work item
+    (``meego_writebacks``), else from the audit results alone.
 
-    Supplier items are the clauses found not met and the required types not handed in; customer items are the clauses
-    the audit could not decide or does not cover. Any supplier item makes 不符合; otherwise a customer item or a technical
-    error leaves it 待审核; otherwise 符合.
+    A round that did not run to its end is INCOMPLETE. Otherwise supplier items are the clauses found not met and the
+    required types not handed in, and any makes 不符合; else a clause the audit could not decide, does not cover or did
+    not finish leaves it 待审核; else 符合.
     """
     history = product._round_histories(conn, [round_id])[0]
     if opinion := stored_opinion(conn, round_id):
-        counts = opinion["counts"]
-        return {"conclusion": opinion["conclusion"], "supplier_items": counts["supplier"], "customer_items": counts["customer"], "finished_at": history["updated_at"]}
+        return {"conclusion": opinion["conclusion"], "supplier_items": opinion["counts"]["supplier"], "finished_at": history["updated_at"]}
     counts = history["result_counts"]
     settings = conn.execute(
         "SELECT customer, required_types FROM product.meego_submissions WHERE round_id = %s AND tenant_id = %s AND state = 'accepted' LIMIT 1",
@@ -332,24 +344,42 @@ def round_outcome(product, conn, tenant_id: str, round_id: str) -> dict:
         }
         missing = sum(code not in handed for code in settings[1])
     supplier = counts["NG"] + missing
-    customer_items = counts["UNABLE"] + history["uncovered_count"]
-    error = history["execution"] == "failed" or history["has_execution_error"] or counts["ERR"] > 0
-    conclusion = "NG" if supplier else "UNKNOWN" if customer_items or error else "PASS"
-    return {"conclusion": conclusion, "supplier_items": supplier, "customer_items": customer_items, "finished_at": history["updated_at"]}
+    undecided = counts["UNABLE"] + history["uncovered_count"] or history["has_execution_error"] or counts["ERR"] > 0
+    conclusion = "INCOMPLETE" if history["execution"] == "failed" else "NG" if supplier else "UNKNOWN" if undecided else "PASS"
+    return {"conclusion": conclusion, "supplier_items": supplier, "finished_at": history["updated_at"]}
 
 
 def round_summary(product, conn, tenant_id: str, object_ref: str) -> dict | None:
-    """The work item's latest accepted round as the widget shows it. ``settled``: what the round decided is kept, or
-    its result writeback ended; until then a finished round's figures may still change."""
+    """The work item's latest accepted round as its PPAP control reads it. ``outcome``: "incomplete" for a finished round
+    that did not run to its end (no conclusion is written for it), "complete" for any other finished one. ``settled``:
+    what the round decided is kept, or its result writeback ended; until then a finished round's figures may change.
+    The conclusion itself is the field's alone."""
     row = latest_round(conn, tenant_id, object_ref)
     if row is None:
         return None
     state = {"completed": "completed", "failed": "failed"}.get(row["execution"], "running")
-    summary = {"id": str(row["id"]), "number": row["number"], "state": state, "conclusion": None, "supplier_items": None, "customer_items": None, "finished_at": None, "settled": False}
+    summary = {"id": str(row["id"]), "number": row["number"], "state": state, "outcome": None, "supplier_items": None, "finished_at": None, "settled": False}
     if state != "running":
         outcome = round_outcome(product, conn, tenant_id, str(row["id"]))
-        summary.update(outcome, conclusion=_CONCLUSION_LABELS[outcome["conclusion"]])
+        # A round that failed is incomplete also when an earlier version kept another conclusion for it.
+        incomplete = outcome["conclusion"] == "INCOMPLETE" or state == "failed"
+        summary.update(outcome=("incomplete" if incomplete else "complete"), supplier_items=outcome["supplier_items"], finished_at=outcome["finished_at"])
     return summary
+
+
+def writeback_state(conn, round: dict | None) -> str | None:
+    """Where writing the latest round's result into its work item stands: "done", "pending", or "failed" once Feishu
+    Project refused it or nobody it lets write was found (the approval plan lists those, for a space administrator to
+    act on); None before the round ends, and for one the server gave up as never writable (no space administrator can
+    help with that)."""
+    job = jobs_of(conn, round["id"])[RESULT] if round and round["state"] != "running" else None
+    if job is None or job["status"] == "cancelled":
+        return None
+    if job["status"] == "succeeded":
+        return "done"
+    if job["status"] == "failed" or job["result"].get("state") in {"failed", "waiting_writer"}:
+        return "failed"
+    return "pending"
 
 
 def materials_standing(conn, round: dict | None, current_uids: list[str]) -> dict:
@@ -376,9 +406,3 @@ def in_hand_changed(conn, tenant_id: str, object_ref: str, current_uids: list[st
         (tenant_id, object_ref),
     ).fetchone()
     return bool(row and row[0] is not None and frozenset(row[0]) != frozenset(current_uids))
-
-
-def previous_conclusion(product, conn, tenant_id: str, object_ref: str) -> str | None:
-    """How the work item's last finished round ended: PASS, NG or UNKNOWN."""
-    row = latest_round(conn, tenant_id, object_ref, finished=True)
-    return round_outcome(product, conn, tenant_id, str(row["id"]))["conclusion"] if row else None

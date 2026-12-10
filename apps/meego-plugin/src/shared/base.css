@@ -3,7 +3,6 @@ body { margin: 0; background: transparent; color: var(--semi-color-text-0); }
 .ppap-page { box-sizing: border-box; max-width: 760px; padding: 16px 20px 24px; line-height: 1.5; overflow-wrap: anywhere; }
 .ppap-page section { margin-top: 20px; }
 .ppap-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-width: 0; }
-.ppap-row > .grow { flex: 1 1 200px; min-width: 0; }
-.ppap-steps { margin: 6px 0 0; padding-left: 20px; }
-.ppap-steps li { margin: 4px 0; }
+/* Named for assistive technology only. */
+.ppap-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (max-width: 480px) { .ppap-page { padding: 12px; } }

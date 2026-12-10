@@ -1,15 +1,21 @@
-"""The opinion sheet (意见表) of one finished round: a pure projection of its frozen result (#389).
+"""The 审核意见 of one finished round: a pure projection of its frozen result (#389).
 
-No model call, no checker run and no document read (INV-11, INV-14): the same frozen inputs give the same sheet,
-Markdown and workbook bytes. The sheet decides the round's one conclusion for the Feishu Project field:
+No model call, no checker run and no document read (INV-11, INV-14): the same frozen inputs give the same text. It also
+decides the round's one conclusion for 「PPAP 审核结论」:
 
+- a round that did not run to its end (its execution failed) is INCOMPLETE: no conclusion is written for it, and the
+  supplier submits again;
 - anything the supplier must fix (an NG clause, a required document type nobody submitted) is 不符合 (NG);
-- otherwise anything left to the customer (无法判断, 未覆盖) or a check PPAP could not finish is 待审核 (UNKNOWN);
+- otherwise anything an SQE checks at approval (无法判断, 未覆盖, a single check PPAP could not finish) is 待审核 (UNKNOWN);
 - otherwise 符合 (PASS).
 
-Supplier actions are only the verified diagnostic actions (``documents.diagnostic_actions``), merged by their
-obligation key with the highest level kept (INV-05, INV-07, INV-08); an NG clause without one keeps its own row with
-the checker's words and a generic fix, never a fix read back from prose. Every finding stays visible (INV-01).
+The text never states the conclusion: the field does. It lists what the supplier fixes, numbered across groups of one
+file each (missing documents last), each item with where, what, how, on which clause and whether the previous round
+raised it already; then, apart, what the SQE checks at approval. Supplier items are only the verified diagnostic actions
+(``documents.diagnostic_actions``), merged by their obligation key with the highest level kept (INV-05, INV-07, INV-08);
+an NG clause without one keeps its own item with the checker's words and a generic fix, never a fix read back from
+prose. Every finding stays listed (INV-01) unless the text would outgrow what Feishu Project takes: then the longest
+groups lose their last items and the text says how many are not listed.
 """
 
 from __future__ import annotations
@@ -18,15 +24,8 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
-from io import BytesIO
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from documents.location import location_label
-from openpyxl import Workbook
-from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-from openpyxl.styles import Alignment, Font
-from openpyxl.writer.excel import ExcelWriter
 
 from product.customers import by_key, find, type_names
 from product.precheck import type_code
@@ -36,21 +35,12 @@ SUPPLIER_ACTIONS = frozenset({"supply", "complete_field", "verify"})
 LEVELS = ("A", "B", "C", None)
 GENERIC_FIX = "按依据条款修改后重新提交。"
 INCOMPLETE_NOTE = "另请对照依据条款全面核对本条。"
-REQUIRED_BASIS = "客户要求提交的文件"
-# Clause text in a Markdown cell is cut to about this many characters; the workbook keeps it whole.
+MISSING_GROUP = "缺少的文件"
+SQE_CHECKS = "这一项需要 SQE 核对"
+# A clause quoted as what an SQE checks is cut to about this many characters.
 BASIS_CHARS = 60
-SHEET = "意见表"
-SECTIONS = {
-    "supplier": ("需要供应商处理", ("#", "文件", "位置", "问题", "怎么改", "依据")),
-    "customer": ("需要客户判断", ("#", "文件", "位置", "为什么机器判不了", "客户要核对什么")),
-    "technical": ("PPAP 未能完成的检查", ("#", "文件", "说明")),
-    "files": ("文件清单", ("应交文件", "本轮文件", "结果")),
-}
-EMPTY = {"supplier": "没有需要供应商修改的地方。", "customer": "没有需要客户判断的项。"}
-NOTES = {
-    "customer": "这些项机器判不了，不需要供应商修改，由客户在审批时核对。",
-    "technical": "以下检查 PPAP 没有完成，不是文件本身的问题，不需要修改文件；可由客户核对，或重新提交预审。",
-}
+# Feishu Project documents no length for rich text but refuses a value too long (50006, /b/helpcenter/1p8d7djs/3e73r2k5).
+MARKDOWN_LIMIT = 30_000
 OPERANDS = ("document", "part_number", "found_part_number", "field", "expected", "actual", "expected_role", "actual_role", "value", "unit", "requirement", "observation")
 # 问题 of a verified action whose operands are not at hand.
 PROBLEMS = {
@@ -61,21 +51,21 @@ PROBLEMS = {
     "out_of_range": "数值不在条款要求的范围内",
     "condition_failed": "不满足条款要求",
 }
+# Characters no text may carry (the same set spreadsheet XML refuses).
+_CONTROL = re.compile(r"[\000-\010\013\014\016-\037]")
 
 
 @dataclass(frozen=True)
 class Opinion:
-    """One round's sheet. ``conclusion`` is NG / UNKNOWN / PASS; the rows hold the workbook's full cell text."""
+    """One round's opinion. ``conclusion`` is NG / UNKNOWN / PASS, or INCOMPLETE, which is never written to the field;
+    ``summary`` is its first line; ``supplier`` and ``customer`` are the items it lists, in order."""
 
     conclusion: str
     summary: str
     markdown: str
-    xlsx: bytes
     counts: dict[str, int]
     supplier: list[dict]
     customer: list[dict]
-    technical: list[dict]
-    files: list[dict]
 
 
 @dataclass(frozen=True)
@@ -89,32 +79,29 @@ class _Basis:
     def ref(self) -> str:
         return f"《{self.document}》{self.clause}"
 
-    def full(self) -> str:
-        return f"{self.ref()}：{self.text}" if self.text else self.ref()
-
-    def short(self) -> str:
+    def check(self) -> str:
+        """What an SQE checks when nothing more precise was found: the clause, its text cut short."""
         text = self.text if len(self.text) <= BASIS_CHARS else self.text[:BASIS_CHARS] + "…"
-        return f"{self.ref()}：{text}" if text else self.ref()
-
-
-# A cell is a list of parts joined by "；": plain text, or a basis shown whole in the workbook and cut in Markdown.
-Cell = list
+        return f"核对{self.ref()}" + (f"（{text}）" if text else "")
 
 
 @dataclass
 class _Item:
     files: list[str] = field(default_factory=list)
+    fids: list[str] = field(default_factory=list)
     locations: list[str] = field(default_factory=list)
     texts: list[str] = field(default_factory=list)
     actions: list = field(default_factory=list)
     bases: list = field(default_factory=list)
     level: str | None = None
     order: tuple = ()
-    # (file_version_id, clause_id) of each NG clause behind a supplier row, ("missing", type code) or ("unmapped", key).
+    # (file_version_id, clause_id) of each NG clause behind a supplier item, ("missing", type code) or ("unmapped", key).
     members: list[tuple[str, str]] = field(default_factory=list)
     incomplete: bool = False
     rechecks: list[str] = field(default_factory=list)
     change: str | None = None
+    # A document that is not there: listed under 缺少的文件, not under a file.
+    missing: bool = False
 
     def add(self, attribute: str, values: Iterable) -> _Item:
         bucket = getattr(self, attribute)
@@ -124,11 +111,11 @@ class _Item:
 
 def _clean(value: object) -> str:
     """One line of plain text: no control characters, every whitespace run one space."""
-    return re.sub(r"\s+", " ", ILLEGAL_CHARACTERS_RE.sub("", str(value if value is not None else ""))).strip()
+    return re.sub(r"\s+", " ", _CONTROL.sub("", str(value if value is not None else ""))).strip()
 
 
-# Characters that would turn text from an original or a checker into a link, a mention, HTML, code or emphasis, or
-# break a GFM table cell: replaced by their full-width forms, which read the same and are inert in every parser.
+# Characters that would turn text from an original or a checker into a link, a mention, HTML, code, emphasis or a list:
+# replaced by their full-width forms, which read the same and are inert in every parser.
 _MARKDOWN = str.maketrans({"|": "｜", "<": "＜", ">": "＞", "@": "＠", "[": "［", "]": "］", "`": "｀", "\\": "＼", "*": "＊", "_": "＿", "~": "～", "&": "＆"})
 
 
@@ -139,24 +126,16 @@ def inert(text: object) -> str:
     return re.sub(r"(?i)(www)\.", r"\1．", text)
 
 
-def _markdown(text: str) -> str:
-    return inert(text) or "—"
-
-
 def _join(parts: Iterable[str]) -> str:
     """Each part once, separated by "；" unless the previous part already ends a sentence."""
     text = ""
     for part in dict.fromkeys(part for part in parts if part):
         text += ("" if not text or text.endswith(("。", "；", "！", "？")) else "；") + part
-    return text or "—"
+    return text
 
 
-def _full(cell: Cell) -> str:
-    return _join(part.full() if isinstance(part, _Basis) else part for part in cell)
-
-
-def _short(cell: Cell) -> str:
-    return _join(_markdown(part.short() if isinstance(part, _Basis) else part) for part in cell if part)
+def _sentence(text: str) -> str:
+    return text if text.endswith(("。", "！", "？")) else text.rstrip("；") + "。"
 
 
 def _place(locator: object) -> str | None:
@@ -213,7 +192,7 @@ def _problem(check: dict, action: dict) -> str:
 
 
 class _Round:
-    """One round's frozen result as the sheet reads it: files in frozen order, their types and their checks."""
+    """One round's frozen result as the opinion reads it: files in frozen order, their types and their checks."""
 
     def __init__(self, audits: Mapping[str, dict], files: Sequence[dict], round_inputs: Sequence[dict], customer: str, required_types: Iterable[str]):
         registered = by_key(customer) or find(customer)
@@ -221,9 +200,9 @@ class _Round:
         scope = list(registered.type_set.types) if registered and registered.type_set else []
         required = list(dict.fromkeys(str(code) for code in required_types))
         self.required = [code for code in scope if code in required] + [code for code in required if code not in scope]
-        self.scope = set(scope)
         self.rows = [row for row in files if isinstance(row, dict) and isinstance(row.get("file"), dict)]
         self.inputs = {item["file_version_id"]: item for item in round_inputs}
+        self.targets = [item["file_version_id"] for item in round_inputs if item.get("role") == "target"]
         self.names = {row["file"]["id"]: _clean(row["file"].get("original_filename")) or "未命名文件" for row in self.rows}
         known = [row["file"]["id"] for row in self.rows]
         order = known + [item["file_version_id"] for item in round_inputs if item["file_version_id"] not in known]
@@ -262,14 +241,14 @@ class _Round:
     def item(self, fid: str | None = None, **values) -> _Item:
         item = _Item(**values)
         if fid is not None:
-            item.add("files", [self.name(fid)])
+            item.add("files", [self.name(fid)]).add("fids", [fid])
         return item
 
     def basis(self, fid: str, clause: dict) -> _Basis:
         return _Basis(self.document(fid), _clause_number(clause.get("id")), _clean(clause.get("rule_to_check")))
 
     def places(self, fid: str, sources: Iterable[dict]) -> list[str]:
-        """Every located source once; places in another file than the row's are prefixed with that file's name."""
+        """Every located source once; places in another file than the item's are prefixed with that file's name."""
         found = [(str(source.get("file_version_id")), place) for source in sources if isinstance(source, dict) and (place := _place(source.get("locator")))]
         own = {file for file, _place in found} <= {fid}
         return list(dict.fromkeys(place if own else f"{self.name(file)} {place}" for file, place in found))
@@ -280,13 +259,13 @@ class _Round:
 
 
 def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _Item]]:
-    """NG clauses (and the required types nobody submitted) as rows; the verified actions merged by obligation."""
+    """NG clauses (and the required types nobody submitted) as items; the verified actions merged by obligation."""
     items: list[_Item] = []
     merged: dict[str, _Item] = {}
     owners: dict[tuple[str, str, str], _Item] = {}
     for position, code in enumerate(round.missing):
         name = type_names().get(code, code)
-        items.append(round.item(files=[name], texts=["未提交"], actions=[f"补交《{name}》。"], bases=[REQUIRED_BASIS], order=(-1, position, 0), members=[("missing", code)]))
+        items.append(round.item(files=[name], texts=[name], actions=[f"补交《{name}》。"], order=(-1, position, 0), members=[("missing", code)], missing=True))
     for fid, audit in round.audits:
         for index, check in enumerate(audit["checks"]):
             if check.get("outcome") != "NG":
@@ -298,16 +277,17 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
             actions = [action for action in check.get("diagnostic_actions", ()) if action.get("action_kind") in SUPPLIER_ACTIONS]
             rows = []
             if not actions:
-                # A clause settled NG by a confirmed original fact reads as that confirmation, not the machine's doubt.
+                # A clause settled NG by a confirmed original fact reads as that confirmation, not the checker's doubt.
                 said = (check.get("confirmation") or {}).get("suggestions") or (check.get("finding") or {}).get("suggestions")
                 row = round.item(fid, texts=[_clean(said) or "不符合条款要求"], actions=[GENERIC_FIX])
                 rows.append(row.add("locations", round.places(fid, check.get("evidence", ()))))
             for action in actions:
                 key = json.dumps(action.get("obligation_key") or [fid, clause, action.get("point_id")], ensure_ascii=False)
                 row = merged.setdefault(key, _Item())
-                row.add("files", [round.name(fid)]).add("locations", round.places(fid, action.get("sources", ())))
+                row.add("files", [round.name(fid)]).add("fids", [fid]).add("locations", round.places(fid, action.get("sources", ())))
                 row.add("texts", [_problem(check, action)]).add("actions", [_clean(action.get("instruction"))])
                 row.incomplete |= semantic.get("diagnostic_complete") is not True
+                row.missing |= action.get("kind") == "missing_document"
                 owners[(fid, clause, str(action.get("point_id")))] = row
                 rows.append(row)
             for row in rows:
@@ -320,15 +300,14 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
                 row.add("bases", [round.basis(fid, check["rule_item"])]).add("members", [(fid, clause)])
         for finding in audit.get("unmapped_findings", ()):
             if finding.get("status") == "NG":
-                basis = _Basis(round.document(fid), "审核项", _clean(finding.get("item")))
                 text = _clean(finding.get("suggestions")) or "不符合条款要求"
                 order = (len(LEVELS), round.index[fid], len(audit["checks"]))
-                items.append(round.item(fid, texts=[text], actions=[GENERIC_FIX], bases=[basis], order=order, members=[("unmapped", str(finding.get("item_key")))]))
+                items.append(round.item(fid, texts=[text], actions=[GENERIC_FIX], order=order, members=[("unmapped", str(finding.get("item_key")))]))
     return sorted(items, key=lambda item: item.order), owners
 
 
 def _owner(owners: dict[tuple[str, str, str], _Item], action: dict) -> _Item | None:
-    """The supplier row a resolved dependent waits on: the one point it names, in the file the round linked."""
+    """The supplier item a resolved dependent waits on: the one point it names, in the file the round linked."""
     clause, point = str(action.get("dependency_clause_id")), str(action.get("dependency_point_id"))
     if owner_file := action.get("dependency_file_version_id"):
         return owners.get((owner_file, clause, point))
@@ -336,25 +315,9 @@ def _owner(owners: dict[tuple[str, str, str], _Item], action: dict) -> _Item | N
     return found[0] if len(found) == 1 else None
 
 
-def _why(check: dict) -> list[str]:
-    """Why the machine could not decide: its unread scopes and rule questions, else the checker's own words."""
-    reasons = []
-    for action in check.get("diagnostic_actions", ()):
-        point = _point(check, action.get("point_id"))
-        if action.get("kind") == "unread" and point:
-            reasons.append(f"未能读出{_clean(point.get('scope'))}：{_clean(point.get('reason')).rstrip('。')}。")
-        elif action.get("kind") == "rule_underspecified" and point:
-            reasons.append(f"条款写法需要澄清：{_clean(point.get('question'))}")
-        elif action.get("action_kind") == "blocked" and not action.get("dependency_resolved"):
-            reasons.append("前提尚未确认，本项暂不能完成核对。")
-    if reasons:
-        return reasons
-    if check.get("outcome") == "uncovered":
-        return [_clean(check.get("scope_notice")) or "本条没有自动检查。"]
-    return [text for text in (_clean((check.get("finding") or {}).get("suggestions")), _clean(check.get("scope_notice"))) if text][:1] or ["机器未能确定是否符合。"]
-
-
 def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _Item]) -> tuple[list[_Item], list[_Item]]:
+    """What an SQE checks at approval: what the audit could not decide or does not cover (with what to check), and the
+    checks PPAP did not finish."""
     customer: list[_Item] = []
     technical: list[_Item] = []
     for fid, audit in round.audits:
@@ -363,86 +326,38 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
             outcome = check.get("outcome")
             basis = round.basis(fid, check["rule_item"])
             if outcome in {"ERR", "running"}:
-                failed.append(round.item(fid, texts=["检查没有完成"], bases=[basis]))
+                failed.append(round.item(fid, actions=[f"{basis.ref()}，{SQE_CHECKS}"]))
                 continue
             if outcome not in {"UNABLE", "uncovered"}:
                 continue
             actions = list(check.get("diagnostic_actions", ()))
             waits = [owner for action in actions if action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and (owner := _owner(owners, action))]
             if actions and len(waits) == len(actions):
-                # A resolved dependent is no second item: its prerequisite's row says it is checked again (docs/audit.md).
+                # A resolved dependent is no second item: its prerequisite's item says it is checked again (docs/audit.md).
                 for owner in waits:
                     owner.add("rechecks", [basis.ref()])
                 continue
             questions = [question for question in _semantic(check).get("fact_questions") or () if isinstance(question, dict)]
             prompts = [_clean(question.get("prompt")) for question in questions]
-            row = round.item(fid, texts=_why(check), actions=[prompt for prompt in prompts if prompt] or [basis])
+            row = round.item(fid, actions=[prompt for prompt in prompts if prompt] or [basis.check()])
             customer.append(row.add("locations", round.places(fid, [*check.get("evidence", ()), *questions])))
         unmapped = audit.get("unmapped_findings", ())
         for finding in unmapped:
             if finding.get("status") not in {"NG", "ERR"}:
-                what = _clean(finding.get("suggestions")) or _clean(finding.get("item")) or "核对这份文件"
-                customer.append(round.item(fid, texts=["这项结果没有对应到具体条款，需要人工核对。"], actions=[what]))
-        errors = failed + [round.item(fid, texts=["有一项检查没有完成"]) for finding in unmapped if finding.get("status") == "ERR"]
+                customer.append(round.item(fid, actions=[_clean(finding.get("suggestions")) or _clean(finding.get("item")) or "核对这份文件"]))
+        errors = failed + [round.item(fid, actions=[SQE_CHECKS]) for finding in unmapped if finding.get("status") == "ERR"]
         if audit["checks"] and len(failed) == len(audit["checks"]) or not errors and audit.get("execution") == "review_failed":
-            errors = [round.item(fid, texts=["这份文件的检查没有完成。"])]
+            errors = [round.item(fid, actions=[SQE_CHECKS])]
         technical.extend(errors)
     for file_row in round.rows:
         fid, code = file_row["file"]["id"], round.codes.get(file_row["file"]["id"])
         if code in round.required and round.handed_in(file_row) and fid not in round.index:
-            # A required document handed in but given no result is not 符合: the customer checks it.
+            # A required document handed in but given no result is not 符合: the SQE checks it.
             name = type_names().get(str(code), str(code))
-            customer.append(round.item(fid, locations=["整份文件"], texts=[f"{_unaudited(round, file_row)}。"], actions=[f"核对《{name}》是否符合要求"]))
+            customer.append(round.item(fid, locations=["整份文件"], actions=[f"核对《{name}》是否符合要求"]))
     if not round.audits:
-        customer.append(round.item(texts=["本轮没有审核任何文件。"], actions=["核对提交的资料"]))
+        customer.append(round.item(actions=["核对提交的资料"]))
     return customer, technical
-
-
-def _unaudited(round: _Round, row: dict) -> str:
-    """Why a file of this round has no result of its own."""
-    fid, code, match = row["file"]["id"], round.codes.get(row["file"]["id"]), row.get("match") or {}
-    if row.get("selection") == "removed":
-        return _clean(row.get("removal_reason")) or "未纳入审核"
-    if row.get("selection") != "selected":
-        return "未选为送审文件，未审核"
-    if row.get("reference_only") or match.get("state") == "reference" or (round.inputs.get(fid) or {}).get("role") == "reference":
-        return "作为比对资料，未单独审核"
-    if code is None:
-        return "未能识别文件类型，未审核"
-    if code not in round.scope and code not in round.required:
-        return "不是应交文件类型，未审核"
-    return "没有可用的审核规则，未审核"
-
-
-def _file_result(audit: dict) -> str:
-    """A file's result by the same rule as the sheet's conclusion: what the supplier fixes, then what PPAP did not
-    finish, then what the customer decides."""
-    outcomes = {check.get("outcome") for check in audit["checks"]}
-    unmapped = {finding.get("status") for finding in audit.get("unmapped_findings", ())}
-    if "NG" in outcomes | unmapped:
-        return "不符合"
-    if outcomes & {"ERR", "running"} or "ERR" in unmapped or audit.get("execution") == "review_failed":
-        return "审核出错"
-    if outcomes & {"UNABLE", "uncovered"} or unmapped:
-        return "待审核"
-    return "不适用" if outcomes == {"NA"} else "符合"
-
-
-def _file_list(round: _Round) -> list[list[str]]:
-    """应交文件 / 本轮文件 / 结果: each required type with its files (or 未提交), then every other file of the round."""
-
-    def result(row: dict) -> str:
-        fid = row["file"]["id"]
-        return _file_result(round.by_file[fid]) if fid in round.by_file and round.handed_in(row) else _unaudited(round, row)
-
-    rows: list[list[str]] = []
-    listed: set[str] = set()
-    for code in round.required:
-        mine = [row for row in round.rows if round.codes.get(row["file"]["id"]) == code and round.handed_in(row)]
-        listed.update(row["file"]["id"] for row in mine)
-        rows += [[type_names().get(code, code), round.name(row["file"]["id"]), result(row)] for row in mine] or [[type_names().get(code, code), "—", "未提交"]]
-    rows += [["—", round.name(row["file"]["id"]), result(row)] for row in round.rows if row["file"]["id"] not in listed]
-    return rows
 
 
 def _comparable(owner: _Round, other: _Round, fid: str, clause: str) -> dict | None:
@@ -456,14 +371,9 @@ def _comparable(owner: _Round, other: _Round, fid: str, clause: str) -> dict | N
     return there
 
 
-def _compare(current: _Round, items: list[_Item], previous: _Round, before: list[_Item]) -> dict[str, int]:
-    """Spec §2: settled NG per (type, clause) where each round has exactly one document of the type; missing types by type.
-
-    Each current row is new, unchanged or uncomparable; a previous row counts as resolved when everything behind it is
-    now settled PASS (or submitted), and as uncomparable when its fate cannot be told and no current row carries it.
-    """
-    counts = dict.fromkeys(("resolved", "new", "unchanged", "uncomparable"), 0)
-    open_now = {(current.codes[fid], clause) for item in items for fid, clause in item.members if current.codes.get(fid)}
+def _compare(current: _Round, items: list[_Item], previous: _Round) -> None:
+    """Spec §2: each supplier item is unchanged (the previous round raised every clause behind it), new or uncomparable.
+    Settled NG compares per (type, clause) where each round has exactly one document of the type; missing types by type."""
     for item in items:
         outcomes: list[str | None] = []
         for fid, clause in item.members:
@@ -472,122 +382,102 @@ def _compare(current: _Round, items: list[_Item], previous: _Round, before: list
             else:
                 outcomes.append((_comparable(current, previous, fid, clause) or {}).get("outcome") if fid != "unmapped" else None)
         item.change = "uncomparable" if not set(outcomes) <= {"PASS", "NG"} else "unchanged" if "NG" in outcomes else "new"
-        counts[item.change] += 1
-    for item in before:
-        if any(previous.codes.get(fid) and (previous.codes[fid], clause) in open_now for fid, clause in item.members):
-            continue  # Still open: the current round's row counts it.
-        states = []
-        for fid, clause in item.members:
-            if fid == "missing":
-                states.append("resolved" if clause in current.submitted else "open")
-            else:
-                there = _comparable(previous, current, fid, clause) if fid != "unmapped" else None
-                states.append("resolved" if there and there.get("outcome") == "PASS" else "unknown")
-        if all(state == "resolved" for state in states):
-            counts["resolved"] += 1
-        elif "unknown" in states:
-            counts["uncomparable"] += 1
-    return counts
 
 
-def _supplier_cells(item: _Item) -> list[Cell]:
-    fixes: Cell = list(item.actions)
-    if item.incomplete:
-        fixes.append(INCOMPLETE_NOTE)
-    if item.rechecks:
-        fixes.append("改好后将一并重新核对" + "、".join(item.rechecks))
-    return [list(item.files), list(item.locations), list(item.texts), fixes, list(item.bases)]
+def _supplier_rows(round: _Round, items: list[_Item]) -> list[tuple[str, list[dict]]]:
+    """The supplier items grouped by their file(s), groups in the files' frozen order, missing documents last."""
+    groups: dict[tuple[str, ...], list[_Item]] = {}
+    for item in items:
+        key = () if item.missing else tuple(sorted(item.fids, key=lambda fid: round.index.get(fid, len(round.index))))
+        groups.setdefault(key, []).append(item)
+    ordered = sorted((key for key in groups if key), key=lambda key: [round.index.get(fid, len(round.index)) for fid in key]) + ([()] if () in groups else [])
+    found = []
+    for key in ordered:
+        label = "、".join(round.name(fid) for fid in key) or MISSING_GROUP
+        rows = []
+        for item in groups[key]:
+            fixes = [*item.actions, *([INCOMPLETE_NOTE] if item.incomplete else []), *(["改好后将一并重新核对" + "、".join(item.rechecks)] if item.rechecks else [])]
+            rows.append(
+                {
+                    "group": label,
+                    "file": "、".join(item.files),
+                    "location": "、".join(item.locations),
+                    "problem": _join(item.texts) or "不符合条款要求",
+                    "fix": _sentence(_join(fixes) or GENERIC_FIX),
+                    "basis": "；".join(dict.fromkeys(basis.ref() for basis in item.bases)),
+                    "severity": item.level,
+                    "change": item.change,
+                }
+            )
+        found.append((label, rows))
+    return found
 
 
-def _summary(number: int, counts: dict[str, int], compared: bool) -> str:
-    parts = [f"第 {number} 轮：应交 {counts['required']} 份，已交 {counts['submitted']} 份；需修改 {counts['supplier']} 处，需客户判断 {counts['customer']} 处。"]
-    if compared:
-        parts.append(f"比上一轮：已解决 {counts['resolved']} 处，新增 {counts['new']} 处，仍未改 {counts['unchanged']} 处。")
-        if counts["uncomparable"]:
-            parts.append(f"另有 {counts['uncomparable']} 处无法与上一轮对照。")
-    if counts["technical"]:
-        parts.append(f"另有 {counts['technical']} 项检查 PPAP 未能完成，不需要修改文件。")
-    return "".join(parts)
+def _supplier_line(number: int, row: dict) -> str:
+    text = (f"{inert(row['location'])}：" if row["location"] else "") + f"{inert(row['problem'])} → {inert(row['fix'])}"
+    text += f"（{inert(row['basis'])}）" if row["basis"] else ""
+    return f"{number}. {text}" + ("〔上一轮已提出〕" if row["change"] == "unchanged" else "")
 
 
-def _render_markdown(summary: str, conclusion: str, sections: dict[str, list[list[Cell]]]) -> str:
-    """Feishu Project rich text: GFM tables whose cells hold inline text only, every untrusted text made inert."""
-    lines = [f"**{summary}**", "", f"结论：**{CONCLUSION_LABELS[conclusion]}**"]
-    for key, rows in sections.items():
-        if key == "technical" and not rows:
-            continue
-        title, header = SECTIONS[key]
-        lines += ["", f"### {title}", ""]
-        if key in NOTES:
-            lines += [NOTES[key], ""]
+def _check_line(row: dict) -> str:
+    where = " ".join(part for part in (inert(row["file"]), inert(row["location"])) if part)
+    return f"- {where}：{inert(row['check'])}" if where else f"- {inert(row['check'])}"
+
+
+def _title(number: int, fixes: int, files: int) -> str:
+    if not fixes:
+        return f"PPAP 第 {number} 轮意见 · 无需修改"
+    return f"PPAP 第 {number} 轮意见 · 需修改 {fixes} 处" + (f"（{files} 个文件）" if files else "")
+
+
+def _render(title: str, groups: list[tuple[str, list[dict]]], checks: list[dict], unlisted: int, unlisted_checks: int) -> str:
+    """Feishu Project rich text: each group's items an ordered list starting at its first number, numbered across groups."""
+    lines = [f"**{title}**"]
+    number = 0
+    for label, rows in groups:
         if not rows:
-            lines.append(EMPTY[key])
             continue
-        lines += ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
-        lines += ["| " + " | ".join([str(number)] * (key != "files") + [_short(cell) for cell in cells]) + " |" for number, cells in enumerate(rows, 1)]
+        lines += ["", f"**{inert(label)}**", ""]
+        for row in rows:
+            number += 1
+            lines.append(_supplier_line(number, row))
+    if unlisted:
+        lines += ["", f"另有 {unlisted} 处未列出，改好其余各处后重新提交预审可看到。"]
+    if checks or unlisted_checks:
+        lines += ["", f"另有 {len(checks) + unlisted_checks} 项由 SQE 在审批时核对，你不用处理：", ""]
+        lines += [_check_line(row) for row in checks]
+        if unlisted_checks:
+            lines.append(f"- 另有 {unlisted_checks} 项未列出")
     return "\n".join(lines) + "\n"
 
 
-class _StableZip(ZipFile):
-    """Every entry at one fixed time, so the same sheet is the same bytes (INV-11)."""
+def _fit(title: str, groups: list[tuple[str, list[dict]]], checks: list[dict], limit: int) -> str:
+    """The text whole, else without the last items of the longest groups (the SQE's list counting as one)."""
+    groups, checks = [(label, list(rows)) for label, rows in groups], list(checks)
+    unlisted = unlisted_checks = 0
+    text = _render(title, groups, checks, 0, 0)
+    excess = len(text) - limit
+    while excess > 0:
+        longest = max((rows for _label, rows in groups), key=len, default=[])
+        if checks and len(checks) >= len(longest):
+            excess -= len(_check_line(checks.pop())) + 1
+            unlisted_checks += 1
+        elif longest:
+            excess -= len(_supplier_line(0, longest.pop())) + 1
+            unlisted += 1
+        else:
+            break
+        if excess <= 0:
+            # Line numbers and the added sentences change the length a little: measured again.
+            text = _render(title, groups, checks, unlisted, unlisted_checks)
+            excess = len(text) - limit
+    return text
 
-    def writestr(self, zinfo_or_arcname, data, compress_type=None, compresslevel=None):
-        if isinstance(zinfo_or_arcname, str):
-            zinfo_or_arcname = ZipInfo(zinfo_or_arcname, date_time=(1980, 1, 1, 0, 0, 0))
-            zinfo_or_arcname.compress_type = ZIP_DEFLATED
-            zinfo_or_arcname.external_attr = 0o600 << 16
-        super().writestr(zinfo_or_arcname, data, compress_type, compresslevel)
 
-    def write(self, filename, arcname=None, compress_type=None, compresslevel=None):
-        # openpyxl writes each worksheet from a temporary file, which would carry that file's time.
-        with open(filename, "rb") as source:
-            self.writestr(arcname or filename, source.read())
-
-
-def _render_xlsx(summary: str, conclusion: str, sections: dict[str, list[list[Cell]]]) -> bytes:
-    """One sheet with the same sections; full clause text; every cell from an original is text, never a formula."""
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = SHEET
-    workbook.properties.creator = "PPAP"
-    workbook.properties.created = workbook.properties.modified = datetime(2000, 1, 1)
-    wrap, bold = Alignment(wrap_text=True, vertical="top"), Font(bold=True)
-    position = 0
-
-    def write(values: Sequence[object], *, strong: bool = False) -> None:
-        nonlocal position
-        position += 1
-        for column, value in enumerate(values, 1):
-            cell = sheet.cell(row=position, column=column)
-            cell.value = value
-            if isinstance(value, str):
-                cell.data_type = "s"
-            cell.alignment = wrap
-            if strong:
-                cell.font = bold
-
-    write([summary], strong=True)
-    write([f"结论：{CONCLUSION_LABELS[conclusion]}"], strong=True)
-    for key, rows in sections.items():
-        if key == "technical" and not rows:
-            continue
-        title, header = SECTIONS[key]
-        write([])
-        write([title], strong=True)
-        if key in NOTES:
-            write([NOTES[key]])
-        if not rows:
-            write([EMPTY[key]])
-            continue
-        write(header, strong=True)
-        for number, cells in enumerate(rows, 1):
-            write([number] * (key != "files") + [_full(cell) for cell in cells])
-    for column, width in zip("ABCDEF", (16, 28, 30, 44, 44, 60)):
-        sheet.column_dimensions[column].width = width
-    buffer = BytesIO()
-    with _StableZip(buffer, "w", ZIP_DEFLATED, allowZip64=True) as archive:
-        ExcelWriter(workbook, archive).write_data()
-    return buffer.getvalue()
+def incomplete_markdown(number: int, files: Sequence[str] = ()) -> str:
+    """The opinion of a round that did not run to its end: no conclusion, and the supplier submits again."""
+    text = f"**PPAP 第 {number} 轮没有审完，请重新提交预审**\n"
+    return text + (f"\n没有审完的文件：{'、'.join(inert(name) for name in files)}。\n" if files else "")
 
 
 def _project(bundle: Mapping, customer: str, required_types: Iterable[str]) -> tuple[_Round, list[_Item], list[_Item], list[_Item]]:
@@ -606,49 +496,31 @@ def build_opinion(
     customer: str,
     required_types: Iterable[str],
     previous: Mapping | None = None,
+    execution: str = "completed",
+    limit: int = MARKDOWN_LIMIT,
 ) -> Opinion:
-    """The sheet of round ``number`` of a work item.
+    """The opinion of round ``number`` of a work item.
 
     ``audits`` is ``round_file_audits(round, <all input file ids>, for_report=True)``; ``files`` the task's file rows in
     their frozen order (removed and reference files included); ``round_inputs`` the round's ``inputs``; ``customer`` the
-    chosen rule set (registered key or id); ``required_types`` the space's 应交 type codes. ``previous`` is the
-    predecessor round as ``{"audits", "files", "round_inputs"[, "required_types"]}``, or None for a first round.
+    chosen rule set (registered key or id); ``required_types`` the space's 应交 type codes; ``execution`` the round's.
+    ``previous`` is the predecessor round as ``{"audits", "files", "round_inputs"[, "required_types"]}``, or None for a
+    first round.
     """
     required_types = list(required_types)
     round, supplier, customer_items, technical = _project({"audits": audits, "files": files, "round_inputs": round_inputs}, customer, required_types)
-    counts = {
-        "required": len(round.required),
-        "submitted": sum(code in round.submitted for code in round.required),
-        "supplier": len(supplier),
-        "customer": len(customer_items),
-        "technical": len(technical),
-        "resolved": 0,
-        "new": 0,
-        "unchanged": 0,
-        "uncomparable": 0,
-    }
     if previous is not None:
-        before, before_supplier, _customer, _technical = _project(previous, customer, previous.get("required_types", required_types))
-        counts.update(_compare(round, supplier, before, before_supplier))
+        before = _Round(previous["audits"], previous["files"], previous["round_inputs"], customer, previous.get("required_types", required_types))
+        _compare(round, supplier, before)
+    fixed_files = len({fid for item in supplier if not item.missing for fid in item.fids})
+    counts = {"supplier": len(supplier), "customer": len(customer_items), "technical": len(technical), "files": fixed_files}
+    groups = _supplier_rows(round, supplier)
+    checks = [{"file": "、".join(item.files), "location": "、".join(item.locations), "check": _join(item.actions) or SQE_CHECKS} for item in [*customer_items, *technical]]
+    rows = [{"number": index, **row} for index, row in enumerate((row for _label, group in groups for row in group), 1)]
+    if execution == "failed":
+        unfinished = list(dict.fromkeys(fid for item in technical for fid in item.fids)) or round.targets
+        markdown = incomplete_markdown(number, [round.name(fid) for fid in unfinished])
+        return Opinion("INCOMPLETE", markdown.split("\n", 1)[0].strip("*"), markdown, counts, rows, checks)
     conclusion = "NG" if supplier else "UNKNOWN" if customer_items or technical else "PASS"
-    sections: dict[str, list[list[Cell]]] = {
-        "supplier": [_supplier_cells(item) for item in supplier],
-        "customer": [[list(item.files), list(item.locations), list(item.texts), list(item.actions)] for item in customer_items],
-        "technical": [[list(item.files), [*item.texts, *item.bases]] for item in technical],
-        "files": [[[cell] for cell in row] for row in _file_list(round)],
-    }
-    summary = _summary(number, counts, previous is not None)
-    return Opinion(
-        conclusion=conclusion,
-        summary=summary,
-        markdown=_render_markdown(summary, conclusion, sections),
-        xlsx=_render_xlsx(summary, conclusion, sections),
-        counts=counts,
-        supplier=[
-            {"number": index, **dict(zip(("file", "location", "problem", "fix", "basis"), map(_full, cells))), "severity": item.level, "change": item.change}
-            for index, (item, cells) in enumerate(zip(supplier, sections["supplier"]), 1)
-        ],
-        customer=[{"number": index, **dict(zip(("file", "location", "reason", "check"), map(_full, cells)))} for index, cells in enumerate(sections["customer"], 1)],
-        technical=[{"number": index, **dict(zip(("file", "note"), map(_full, cells)))} for index, cells in enumerate(sections["technical"], 1)],
-        files=[dict(zip(("required", "file", "result"), map(_full, cells))) for cells in sections["files"]],
-    )
+    title = _title(number, len(supplier), fixed_files)
+    return Opinion(conclusion, title, _fit(title, groups, checks, limit), counts, rows, checks)

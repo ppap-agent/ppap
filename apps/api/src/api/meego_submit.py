@@ -35,10 +35,11 @@ class _Ended(Exception):
 
 
 def materials_unchanged(client: MeegoClient, user_key: str, material_uids: Collection[str] | None) -> Callable[[str, set[str]], None]:
-    """Before acceptance: the work item's PPAP 资料, read as this person, are still exactly the attachments preparing
-    read (``material_uids``), the files the round's conclusion will speak for; an added or removed attachment, audited
-    or not, is a change, as when the round's result is written. Every file to be audited is one of them. A submission
-    prepared before those were kept (None) only checks the files to be audited.
+    """Before acceptance: the work item has not ended (a submission left waiting meanwhile is not charged for it), and
+    its PPAP 资料, read as this person, are still exactly the attachments preparing read (``material_uids``), the files
+    the round's conclusion will speak for; an added or removed attachment, audited or not, is a change, as when the
+    round's result is written. Every file to be audited is one of them. A submission prepared before those were kept
+    (None) only checks the files to be audited.
 
     Feishu Project not answering is raised as it is: nothing is decided, and the acceptance is tried again later."""
 
@@ -51,11 +52,21 @@ def materials_unchanged(client: MeegoClient, user_key: str, material_uids: Colle
             raise ValueError("meego_material_unavailable") from None
         except ValueError:
             raise ValueError("meego_material_unavailable") from None
+        if listed["ended"]:
+            raise ValueError("work_item_ended")
         current = {str(file["uid"]) for file in listed["files"]}
         if not source_refs <= {f"{target}/{uid}" for uid in current} or (material_uids is not None and current != set(material_uids)):
             raise ValueError("meego_material_changed")
 
     return check
+
+
+def precheck_reason(holds: list[str]) -> str:
+    """One sentence for the control's line: the first two files held and how many in all."""
+    named = "；".join(holds[:2])
+    named = named if len(named) <= 80 else named[:79] + "…"
+    more = f"等 {len(holds)} 项" if len(holds) > 2 else ""
+    return f"预检没有通过：{named}{more}。请修改后重新提交预审。"
 
 
 def _id(submission_id: str, *parts: str) -> str:
@@ -158,9 +169,9 @@ class SubmissionPreparer:
             except MeegoError as exc:
                 if exc.code != "file_too_large":
                     raise
-                self._end(sid, "attachment_unreadable", f"附件《{file['name']}》超过大小上限，本次未受理。请处理后重新提交。")
+                self._end(sid, "attachment_unreadable", f"附件《{file['name']}》超过大小上限，这次没有开始审核，请处理后重新提交预审。")
             except ValueError:
-                self._end(sid, "attachment_unreadable", f"附件《{file['name']}》读不到，本次未受理。请检查附件后重新提交。")
+                self._end(sid, "attachment_unreadable", f"附件《{file['name']}》读不到，这次没有开始审核，请检查附件后重新提交预审。")
             if version.status != READY:
                 return keep  # another process is importing it
             versions[file["uid"]] = version
@@ -176,7 +187,7 @@ class SubmissionPreparer:
             reasons = "、".join(str(text) for text in result.get("reasons") or [] if text)
             entry = {"file_version_id": version.id, "validation_id": check["id"], "selection": "selected", "removal_reason": None}
             if check["status"] != "succeeded" or result.get("state") not in {"valid", "invalid"}:
-                self._end(sid, "attachment_unreadable", f"附件《{file['name']}》暂时无法检查{('：' + reasons) if reasons else ''}，本次未受理。请稍后重新提交。")
+                self._end(sid, "attachment_unreadable", f"附件《{file['name']}》暂时无法检查{('：' + reasons) if reasons else ''}，这次没有开始审核，请稍后重新提交预审。")
             if result["state"] == "invalid":
                 entry.update(selection="removed", removal_reason=(reasons or "文件无法读取") + "，未审核")
             elif version.sha256 in seen:
@@ -224,7 +235,7 @@ class SubmissionPreparer:
         if not task.get("confirmation_basis_digest"):
             self._end(sid, "recognition_failed")
         if holds := self._precheck_holds(who, task, targets):
-            self._end(sid, "precheck_blocked", "预检没有通过：" + "；".join(holds)[:800] + "。请修改后重新提交。")
+            self._end(sid, "precheck_blocked", precheck_reason(holds))
 
         try:
             self._confirm(row, who, task_id, task["input_revision"], task["confirmation_basis_digest"], [file["uid"] for file in files])
