@@ -271,6 +271,26 @@ def test_unbound_clause_does_not_prevent_review_of_a_bound_clause(tmp_path, monk
     assert {row["file_version_id"]: row.get("deep_review") for row in result.coverage.checker_execution["targets"]} == {"file-a": None, "file-b": {"state": "completed"}}
 
 
+def pending_scalar_checker(field, address, predicate):
+    """Frozen program fixture. The checker knows the predicate and cell, but could not read the observation."""
+    return f"""from audit.clauses import clause, clause_rule_text
+from audit.models import EvidenceSource, ExcelCell
+from audit.tools.audit_ir import Unread, check_non_empty, check_in_bounds, check_equals, check_in_set
+from audit.proofs import ClauseProof, Undetermined, UnreadGap
+
+def check(doc, batch):
+    if doc.file_version_id != "file-a":
+        return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell={address!r}))
+    original = Unread("No evidence", source)
+    arguments = dict(point_id="observation", field={field!r}, rule_quote=clause_rule_text(doc, batch))
+    return {predicate}
+
+check_a = clause("A")(check)
+check_b = clause("B")(check)
+""".encode()
+
+
 def test_a_checked_correction_replaces_the_verdict_and_keeps_the_program_one(tmp_path, monkeypatch):
     snapshot, sources, spec, suite = build()
     reason = "A2 至 B2 记录了工序及特殊特性，参考文件有签字"
@@ -356,7 +376,23 @@ def test_a_correction_whose_proof_does_not_check_out_keeps_the_program_verdict(t
     ],
 )
 def test_ng_corrections_publish_verified_proof_points(tmp_path, monkeypatch, program_status, rule, defect):
-    snapshot, sources, spec, suite = build(checker_code=legacy_checker(program_status), rule_a=rule)
+    if defect["kind"] == "target_defect":
+        # All four independent checker contracts predate the review proposal.
+        specifications = {
+            "non_empty": ("工序代码", "A3", "check_non_empty(original, **arguments)"),
+            "in_set": ("工序代码", "A2", "check_in_set(original, allowed=('OP20','OP30'), **arguments)"),
+            "in_bounds": ("尺寸", "C2", "check_in_bounds(original, unit='mm', upper=10, **arguments)"),
+            "equals": (
+                "签字人",
+                "E2",
+                "check_equals(original, authority_role='参考文件', authority_value='张三', authority_source=EvidenceSource.model_validate(" + repr(pdf_source("签字：张三")) + "), **arguments)",
+            ),
+        }
+        code = pending_scalar_checker(*specifications[defect["expect"]["kind"]])
+        program_status = "UNABLE"
+    else:
+        code = legacy_checker(program_status)
+    snapshot, sources, spec, suite = build(checker_code=code, rule_a=rule)
     controlled_pi(monkeypatch, correct_first([{"kind": "violated", "defect": defect}]))
     corrected = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
     assert corrected.status == "NG"
@@ -374,7 +410,7 @@ def test_a_verified_ng_correction_projects_a_diagnostic_action(tmp_path, monkeyp
     from documents.diagnostic_actions import project_diagnostic_actions
 
     rule = "工序代码必须填写"
-    snapshot, sources, spec, suite = build(rule_a=rule)
+    snapshot, sources, spec, suite = build(checker_code=pending_scalar_checker("工序代码", "A3", "check_non_empty(original, **arguments)"), rule_a=rule)
     defect = target_defect("工序代码", cell_source("A3", ""), "", {"kind": "non_empty"}, rule)
     controlled_pi(monkeypatch, correct_first([{"kind": "violated", "defect": defect}]))
     finding = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")].model_dump()
@@ -418,6 +454,44 @@ def test_not_applicable_correction_requires_a_basis_and_witness(tmp_path, monkey
     assert semantic["clause_proof"]["outcomes"][0]["basis"] == "条款限于 OP20 工序，原件为 OP10"
 
 
+@pytest.mark.parametrize(("address", "lower"), [("B2", "1.67"), ("B3", "1.33")], ids=["other-threshold", "other-operation"])
+def test_deep_cannot_change_a_frozen_cpk_check(tmp_path, monkeypatch, address, lower):
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "CP"
+    sheet.append(["工序", "Cpk"])
+    sheet.append(["OP10", 1.50])
+    sheet.append(["OP20", 1.00])
+    content = io.BytesIO()
+    book.save(content)
+    rule = "OP10 的 Cpk 必须 >1.33"
+    code = b"""from decimal import Decimal
+from audit.clauses import clause, clause_rule_text
+from audit.models import EvidenceSource, ExcelCell
+from audit.proofs import ClauseProof, Undetermined, UnreadGap
+from audit.tools.audit_ir import Read, check_in_bounds
+
+def check(doc, batch):
+    if doc.file_version_id != "file-a":
+        return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="B2"), excerpt="1.5")
+    return check_in_bounds(Read("1.5", source), point_id="observation", field="OP10 Cpk", rule_quote=clause_rule_text(doc,batch),
+                           unit="Cpk", lower=Decimal("1.33"), lower_inclusive=False)
+
+check_a = clause("A")(check)
+check_b = clause("B")(check)
+"""
+    snapshot, sources, spec, suite = build(target_bytes=content.getvalue(), checker_code=code, rule_a=rule)
+    actual = "1.5" if address == "B2" else "1"
+    defect = target_defect("OP10 Cpk", cell_source(address, actual), actual, {"kind": "in_bounds", "value": actual, "unit": "Cpk", "lower": lower, "lower_inclusive": False}, rule)
+    controlled_pi(monkeypatch, correct_first([{"kind": "violated", "defect": defect}]))
+    finding = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
+    assert finding.status == "PASS"
+    assert finding.locator["semantic"]["deep_review"]["rejection"] == "target_checkpoint_mismatch"
+
+
 def test_a_predicate_that_is_satisfied_cannot_change_the_program_verdict(tmp_path, monkeypatch):
     rule = "尺寸不得大于 20 mm"
     snapshot, sources, spec, suite = build(rule_a=rule)
@@ -431,10 +505,10 @@ def test_a_predicate_that_is_satisfied_cannot_change_the_program_verdict(tmp_pat
     assert result.coverage.checker_execution["targets"][0]["deep_review"] == {"state": "degraded", "reason": "deep_review_invalid"}
 
 
-@pytest.mark.parametrize("tamper", ["legacy_evidence", "status", "rule_quote", "source_digest"])
+@pytest.mark.parametrize("tamper", ["legacy_evidence", "status", "rule_quote", "source_digest", "blank_at_nonempty_cell"])
 def test_host_rejects_tampered_corrections_and_keeps_program_verdicts(tmp_path, monkeypatch, tamper):
     rule = "工序代码必须填写"
-    snapshot, sources, spec, suite = build(rule_a=rule)
+    snapshot, sources, spec, suite = build(checker_code=pending_scalar_checker("工序代码", "A3", "check_non_empty(original, **arguments)"), rule_a=rule)
     defect = target_defect("工序代码", cell_source("A3", ""), "", {"kind": "non_empty"}, rule)
     controlled_pi(monkeypatch, correct_first([{"kind": "violated", "defect": defect}]))
 
@@ -451,6 +525,8 @@ def test_host_rejects_tampered_corrections_and_keeps_program_verdicts(tmp_path, 
                 record["evidence"] = [cell_source("A2", "OP10")]
             elif tamper == "status":
                 record["status"] = "PASS"
+            elif tamper == "blank_at_nonempty_cell":
+                proven["source"]["locator"]["cell"] = "A2"
             elif tamper == "rule_quote":
                 proven["rule_quote"] = "伪造要求"
             else:
@@ -459,7 +535,7 @@ def test_host_rejects_tampered_corrections_and_keeps_program_verdicts(tmp_path, 
 
     result = run(tmp_path, snapshot, sources, spec, suite, TamperingGuest(tmp_path))
     kept = by_clause(result)[("file-a", "A")]
-    assert kept.status == "UNABLE" and kept.suggestions == "尚未核实original，No evidence。"
+    assert kept.status == "UNABLE" and "No evidence" in kept.suggestions
     assert "deep_review" not in kept.locator["semantic"]
     assert result.coverage.checker_execution["targets"][0]["deep_review"] == {"state": "degraded", "reason": "deep_review_invalid"}
 
@@ -629,14 +705,14 @@ check_b = clause("B")(check)
 """
 
 
-def test_a_question_beside_an_ng_verdict_does_not_stop_a_checked_correction(tmp_path, monkeypatch):
+def test_a_whole_clause_correction_preserves_an_unanswered_independent_question(tmp_path, monkeypatch):
     # The SQE's question on an NG clause is never answered into its verdict: nothing is left pending by it.
     snapshot, sources, spec, suite = build(checker_code=NG_ASKING)
 
     controlled_pi(monkeypatch, correct_first([met(cell_source("B2", "★"))], "B2 标有特殊特性"))
     found = by_clause(run(tmp_path, snapshot, sources, spec, suite))
-    assert found[("file-a", "A")].status == "PASS"
-    assert found[("file-a", "A")].locator["semantic"]["deep_review"]["decision"] == "corrected"
+    assert found[("file-a", "A")].status == "NG"
+    assert found[("file-a", "A")].locator["semantic"]["deep_review"]["rejection"] == "unresolved_obligations"
 
 
 def test_a_corrected_technical_failure_shows_no_diagnostic_text():
@@ -746,7 +822,7 @@ def test_same_verdict_edits_one_frozen_point_only(tmp_path, action):
     edit = {"point_id": "version", "source_index": 1, "action": action, "excerpt": "OP10"}
     records = point_review(tmp_path, snapshot, sources, result, [edit])
     raw = {"file-a": {"state": "completed", "reviews": records}, "file-b": {"state": "degraded", "reason": "deep_input_missing"}}
-    merged, states, audit = merge_reviews(snapshot, result, raw)
+    merged, states, audit = merge_reviews(snapshot, result, raw, OriginalReader(snapshot, sources, tmp_path))
     effective = merged["findings"][0]
     assert states["file-a"]["state"] == "completed" and effective["status"] == "NG"
     assert effective["proof"]["outcomes"][1] == result["findings"][0]["proof"]["outcomes"][1]
@@ -761,7 +837,7 @@ def test_same_verdict_edits_one_frozen_point_only(tmp_path, action):
 
     # A replay from another frozen round must never change the effective view.
     different_round = replace(snapshot, round_id="later")
-    rerun, states, audit = merge_reviews(different_round, result, raw)
+    rerun, states, audit = merge_reviews(different_round, result, raw, OriginalReader(different_round, sources, tmp_path))
     assert states["file-a"] == {"state": "degraded", "reason": "deep_review_invalid"}
     assert rerun["findings"][0] == result["findings"][0] and ("file-a", "A") not in audit
 
@@ -859,7 +935,7 @@ def test_narrowing_a_comparison_location_requires_a_unique_exact_operand_in_its_
         assert records[0]["decision"] == "rejected" and records[0]["rejection"] == rejection
         return
     raw = {"file-a": {"state": "completed", "reviews": records}, "file-b": {"state": "degraded", "reason": "deep_input_missing"}}
-    merged, _, history = merge_reviews(snapshot, result, raw)
+    merged, _, history = merge_reviews(snapshot, result, raw, OriginalReader(snapshot, sources, tmp_path))
     outcomes = merged["findings"][0]["proof"]["outcomes"]
     assert outcomes[0]["defect"]["left_source"]["locator"] == {"kind": "xlsx_cell", "sheet": "CP", "cell": "B2"}
     assert outcomes[0]["defect"]["right_value"] == "OP" and outcomes[1] == original["proof"]["outcomes"][1]
@@ -987,7 +1063,7 @@ check_b = clause("B")(check_a)
         assert [src["excerpt"] for src in pub_sem["sources"] if src["file_version_id"] == "reference"] == ["签字：张三"]
 
 
-def test_v2_single_defect_false_positive_can_be_overturned_with_verified_proof(tmp_path, monkeypatch):
+def test_value_from_another_operation_cannot_overturn_a_target_defect(tmp_path, monkeypatch):
     rule = "工序代码必须填写"
     code = """from audit.clauses import clause
 from audit.models import EvidenceSource, ExcelCell
@@ -1012,8 +1088,8 @@ check_b = clause("B")(check_a)
     snapshot, sources, spec, suite = build(checker_code=code, rule_a=rule)
     controlled_pi(monkeypatch, correct_first([met(cell_source("A2", "OP10"))], "原件 A2 已填写工序 OP10"))
     corrected = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
-    assert corrected.status == "PASS"
-    assert corrected.locator["semantic"]["deep_review"]["decision"] == "corrected"
+    assert corrected.status == "NG"
+    assert corrected.locator["semantic"]["deep_review"]["rejection"] == "checkpoint_not_satisfied"
 
 
 @pytest.mark.parametrize(
@@ -1079,7 +1155,7 @@ def test_v2_invalid_point_edit_is_rejected_without_corrupting_program_ng(tmp_pat
     from openpyxl import load_workbook
 
     book = load_workbook(io.BytesIO(workbook()))
-    book["CP"]["C2"] = "12.00"
+    book["CP"]["C2"] = "12 mm"
     out = io.BytesIO()
     book.save(out)
 
@@ -1096,9 +1172,9 @@ def check_a(doc, batch):
         field="尺寸",
         left_role="区域",
         right_role="单元格",
-        left_value="12.00",
+        left_value="12 mm",
         right_value="12",
-        left_source=EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelRange(sheet="CP", start="B2", end="C2"), excerpt=chr(9733) + "\\n12.00"),
+        left_source=EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelRange(sheet="CP", start="B2", end="C2"), excerpt=chr(9733) + "\\n12 mm"),
         right_source=EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="C2"), excerpt="12"),
     )
     return ClauseProof(outcomes=(Violated(defect=conflict),))
@@ -1113,7 +1189,7 @@ check_b = clause("B")(check_a)
             reviews[0].update(
                 decision="amend_evidence",
                 base_receipt=rows[0]["base_receipt"],
-                patches=[{"point_id": "code", "source_index": 0, "action": "narrow_to_cell", "cell": "C2", "excerpt": "12.00"}],
+                patches=[{"point_id": "code", "source_index": 0, "action": "narrow_to_cell", "cell": "C2", "excerpt": "12 mm"}],
             )
         return reviews
 
@@ -1183,4 +1259,4 @@ check_b = clause("B")(check_a)
     controlled_pi(monkeypatch, correct_first([met(cell_source("B2", "★"))], "引用无关列 B2"))
     unrelated_finding = by_clause(run(tmp_path, snapshot3, dict(sources3), spec3, suite3))[("file-a", "A")].model_dump()
     assert unrelated_finding["status"] == "NG"
-    assert unrelated_finding["locator"]["semantic"]["deep_review"]["rejection"] == "target_defect_unanswered"
+    assert unrelated_finding["locator"]["semantic"]["deep_review"]["rejection"] == "checkpoint_not_satisfied"

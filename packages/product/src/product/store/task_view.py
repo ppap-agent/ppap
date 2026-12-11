@@ -316,7 +316,9 @@ def _file_round_audit(round: dict, frozen: dict, visible_file_ids: set[str], *, 
     confirmed = round.get("fact_results") or {}
     for check in checks:
         machine_unable = check["coverage"] == "executed" and (check["finding"] or {}).get("status") == "UNABLE"
-        confirmation = confirmed.get(check.get("review_item_key")) if machine_unable else None
+        confirmation = confirmed.get(check.get("review_item_key"))
+        if not machine_unable and not (check["coverage"] == "executed" and (check["finding"] or {}).get("status") == "NG" and confirmation and confirmation.get("status") == "NG"):
+            confirmation = None
         if confirmation:
             check["confirmation"] = {key: deepcopy(confirmation[key]) for key in ("status", "suggestions", "confirmed_by", "confirmed_at", "sources")}
             if for_report and "proof_points" in confirmation:

@@ -312,10 +312,10 @@ class CoreRuntime:
             validated = _validate_output(snapshot, result, unavailable_sources=context.unavailable_sources)
             if raw_deep is None:
                 return validated, None, {}
-            from agent.deep_review import merge_reviews
+            from agent.deep_review import OriginalReader, merge_reviews
 
             try:
-                return merge_reviews(snapshot, validated, raw_deep)
+                return merge_reviews(snapshot, validated, raw_deep, OriginalReader(snapshot, sources, root))
             except ValueError as exc:
                 raise DeepError("deep_output_invalid") from exc
 

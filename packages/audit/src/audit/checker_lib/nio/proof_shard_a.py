@@ -21,8 +21,8 @@ from audit.customer_leaves import leaf_rules
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, PointOutcome, ReadScope, is_blank_token
-from audit.tools.audit_ir import RawFact, Read, Unread
+from audit.proofs import ClauseProof, PointOutcome, ReadScope, TargetCheckpoint, bound_value, is_blank_token
+from audit.tools.audit_ir import RawFact, Read, Unread, check_in_bounds
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     DocxTableContract,
@@ -355,6 +355,7 @@ class ClauseEvidence:
     outcomes: list[PointOutcome] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     _ids: set[str] = field(default_factory=set)
+    target_checks: list[TargetCheckpoint] = field(default_factory=list)
 
     def _scope_sources(self, sources: Sequence[EvidenceSource]) -> tuple[EvidenceSource, ...]:
         translated = []
@@ -455,6 +456,14 @@ class ClauseEvidence:
         requirement: str | None = None,
         basis: Sequence[EvidenceSource] = (),
     ) -> None:
+        source = self.carrier.translate_source(fact.source)
+        if not basis and isinstance(source.locator, ExcelCell) and bound_value(source.excerpt, "原值") == value:
+            proof = check_in_bounds(
+                Read(source.excerpt, source), point_id=unique_point_id(self._ids, field), field=field, rule_quote=self.rule_text, unit="原值", lower=low, upper=high, lower_inclusive=lower_inclusive
+            )
+            self.outcomes.extend(proof.outcomes)
+            self.target_checks.extend(proof.target_checks)
+            return
         if (low is None or value > low or lower_inclusive and value == low) and (high is None or value <= high):
             self.met(fact.source, *basis)
             return
@@ -498,4 +507,4 @@ def check_workbook(
             return finish_carrier(carrier, proof.outcomes, scope=proof.scope)
         evidence = ClauseEvidence(carrier, rule_text)
         check(evidence)
-        return finish_carrier(carrier, evidence.outcomes, notes=evidence.notes)
+        return finish_carrier(carrier, evidence.outcomes, notes=evidence.notes, target_checks=evidence.target_checks)

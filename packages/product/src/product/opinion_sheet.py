@@ -387,6 +387,12 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                 continue
             semantic = _semantic(check)
             questions = [question for question in semantic.get("fact_questions") or () if isinstance(question, dict)]
+            is_v2 = semantic.get("diagnostic_schema_version") == "2"
+            confirmation = check.get("confirmation") or {}
+            answered = {(s.get("file_version_id"), s.get("field")) for s in confirmation.get("sources", ()) if isinstance(s, dict)}
+            if confirmation and not is_v2 and outcome == "NG":
+                continue
+            questions = [q for q in questions if (q.get("file_version_id"), q.get("field")) not in answered]
             prompts = [_clean(question.get("prompt")) for question in questions]
             actions = list(check.get("diagnostic_actions", ()))
             gaps = [
@@ -396,10 +402,7 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                 and action.get("kind") not in {"diagnostic_unavailable", "execution_failed"}
                 and not (action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and _owner(owners, action) is not None)
             ]
-            # An NG clause's questions or open evidence/rule gaps are what the checker leaves to the SQE beside its
-            # supplier items. A clause settled NG by answered facts was asked already; its questions are not asked again.
-            machine_ng = outcome == "NG" and (check.get("finding") or {}).get("status") == "NG"
-            if outcome not in {"UNABLE", "uncovered"} and not (machine_ng and (any(prompts) or bool(gaps))):
+            if outcome not in {"UNABLE", "uncovered"} and not (outcome == "NG" and (any(prompts) or gaps)):
                 continue
             waits = [owner for action in actions if action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and (owner := _owner(owners, action))]
             if outcome != "NG" and actions and len(waits) == len(actions):
@@ -408,16 +411,18 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                     owner.add("rechecks", [basis.ref()])
                 continue
             asking = [(question, prompt) for question, prompt in zip(questions, prompts, strict=True) if prompt]
-            if not asking:
+            if asking:
+                gaps = [action for action in gaps if action.get("point_id") != "unanswered-fact"]
+            if (is_v2 and gaps) or not asking:
                 # What the checker could not decide says what to look at (reread, clarify, an unresolved prerequisite);
                 # without it, the clause alone.
                 row = round.item(fid, actions=[_clean(action["instruction"]) for action in gaps] or [basis.check()], bases=[basis])
                 sources = [source for action in gaps for source in action.get("sources", ())] or check.get("evidence", ())
                 customer.append(row.add("locations", round.places(fid, sources)).add("sites", round.sites(sources)))
-                continue
+                if not asking:
+                    continue
             # A question about the batch is a check of its own (asked once with every file asking it); the clause's
             # other questions are one check of this file. Historical Schema v1 rows predate merge_scope and used batch:.
-            is_v2 = semantic.get("diagnostic_schema_version") == "2"
             batch = [
                 (question, prompt)
                 for question, prompt in asking

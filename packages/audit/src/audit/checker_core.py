@@ -18,7 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 from audit.contracts import AuditResultItem, DiagnosticPoint, EvidenceSource, proof_result_fields
 from audit.fact_questions import BooleanFactEvaluation
 from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfBlock, PdfCell, PdfPage, WordCell, WordParagraph, public_locator
-from audit.proofs import ClauseProof, ConflictDefect, EqualsExpect, Met, PointOutcome, RuleGap, ScopeDefect, SupplyDefect, TargetDefect, Violated
+from audit.proofs import ClauseProof, ConflictDefect, EqualsExpect, InBoundsExpect, Met, PointOutcome, RuleGap, ScopeDefect, SupplyDefect, TargetCheckpoint, TargetDefect, Violated
 from audit.tools.compare import compact
 
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
@@ -522,18 +522,7 @@ class ProofCheckResult:
 
 
 _OVERSIZED_RANGE_SENTINEL = "\x1f"
-_LEADING_ZERO_CODE = re.compile(r"^[+-]?0\d")
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
-
-
-def _same_numeric_scalar(left: str, right: str) -> bool:
-    left_s, right_s = left.strip(), right.strip()
-    if not left_s or not right_s or _LEADING_ZERO_CODE.match(left_s) or _LEADING_ZERO_CODE.match(right_s):
-        return False
-    from audit.tools.read import decimal_value
-
-    expected, found = decimal_value(left_s), decimal_value(right_s)
-    return expected is not None and found is not None and expected == found
 
 
 def _compact_preserving_digit_spaces(text: str) -> str:
@@ -546,17 +535,15 @@ def _compact_preserving_digit_spaces(text: str) -> str:
     return re.sub(r"\s+", _replace, text)
 
 
-def _contains_excerpt(excerpt: str, original: str, locator: Locator) -> bool:
+def _contains_excerpt(excerpt: str, original: str) -> bool:
     if original in ("\0", _OVERSIZED_RANGE_SENTINEL) or "\0" in excerpt:
         return False
-    if isinstance(locator, ExcelCell) and _same_numeric_scalar(excerpt, original):
-        return True
     parts = excerpt.split()
     if not parts:
         return True
     compact_original = _compact_preserving_digit_spaces(original)
     body = r"[\s\0]*".join(re.escape(part) for part in parts)
-    prefix = r"(?<![0-9])" if parts[0][0].isascii() and parts[0][0].isdigit() else ""
+    prefix = r"(?<![0-9.+−-])" if parts[0][0].isascii() and parts[0][0].isdigit() else ""
     suffix = r"(?!\.?[0-9])" if parts[-1][-1].isascii() and parts[-1][-1].isdigit() else ""
     return re.search(prefix + body + suffix, compact_original) is not None
 
@@ -703,7 +690,7 @@ def _actual_matches_source(point: TargetDefect, original: str | None) -> bool:
     excerpt = point.source.excerpt.strip()
     if actual == excerpt:
         return True
-    if actual and isinstance(point.source.locator, ExcelCell) and _same_numeric_scalar(actual, excerpt):
+    if isinstance(point.expect, InBoundsExpect) and point.expect.is_violated_by(excerpt):
         return True
     witness_text = original if original is not None and original not in ("\0", _OVERSIZED_RANGE_SENTINEL) else point.source.excerpt
     lines = witness_text.splitlines()
@@ -735,6 +722,7 @@ class ProofChecker:
         allowed_versions: Collection[str],
         rule_text: str,
         text_reader: Callable[[str, Locator], str | None] | None = None,
+        frozen_target_checks: Sequence[TargetCheckpoint] | None = None,
     ) -> ProofCheckResult:
         # model_copy can bypass Pydantic validators. Revalidate all nested
         # values before checking their links to inputs and rules.
@@ -781,18 +769,46 @@ class ProofChecker:
                 if source in blank_sources:
                     if original.strip():
                         errors.append("excerpt_mismatch")
-                elif source.excerpt.strip() and not _contains_excerpt(source.excerpt, original, locator):
+                elif source.excerpt.strip() and not _contains_excerpt(source.excerpt, original):
                     errors.append("excerpt_mismatch")
 
+        checks = proof.target_checks if frozen_target_checks is None else frozen_target_checks
+        by_id = {check.point_id: check for check in checks}
+        if len(by_id) != len(checks):
+            errors.append("duplicate_checkpoint")
+        for check in checks:
+            if check.file_version_id != target_version or check.rule_quote not in rule_text:
+                errors.append("checkpoint_not_in_clause")
+        if frozen_target_checks is not None and proof.target_checks and proof.target_checks != tuple(frozen_target_checks):
+            errors.append("checkpoint_mismatch")
+        if checks and proof.status == "PASS":
+            witnesses_by_slot: dict[tuple[str, str, Locator], list[EvidenceSource]] = {}
+            for outcome in proof.outcomes:
+                if isinstance(outcome, Met):
+                    for source in outcome.witnesses:
+                        witnesses_by_slot.setdefault((source.file_version_id, source.kind, source.locator), []).append(source)
+            for check in checks:
+                witnesses = witnesses_by_slot.get((check.file_version_id, check.source_kind, check.locator), ())
+                if frozen_target_checks is not None and (check.source_kind != "structure" or not isinstance(check.locator, (ExcelCell, WordCell))):
+                    errors.append("checkpoint_not_satisfied")
+                elif not any(check.accepts(originals_by_source.get(w, w.excerpt)) for w in witnesses):
+                    errors.append("checkpoint_not_satisfied")
         for point in points:
             if isinstance(point, (TargetDefect, ScopeDefect, RuleGap)) and point.rule_quote not in rule_text:
                 errors.append("rule_quote_not_in_clause")
             if isinstance(point, TargetDefect):
+                registered = by_id.get(point.point_id)
+                if (frozen_target_checks is not None or registered is not None) and registered != TargetCheckpoint.from_defect(point):
+                    errors.append("target_checkpoint_mismatch")
+                original = originals_by_source.get(point.source)
+                if registered is not None and isinstance(point.source.locator, (ExcelCell, WordCell)) and original is not None:
+                    if not point.expect.is_violated_by(original):
+                        errors.append("checkpoint_not_violated")
                 if point.source.file_version_id != target_version:
                     errors.append("target_defect_wrong_version")
                 if point.source.kind == "structure" and not _actual_matches_source(point, originals_by_source.get(point.source)):
                     errors.append("actual_excerpt_mismatch")
-                if isinstance(point.expect, EqualsExpect) and not _contains_excerpt(point.expect.authority_value, point.expect.authority_source.excerpt, point.expect.authority_source.locator):
+                if isinstance(point.expect, EqualsExpect) and not _contains_excerpt(point.expect.authority_value, point.expect.authority_source.excerpt):
                     errors.append("authority_excerpt_mismatch")
             elif isinstance(point, SupplyDefect):
                 versions = set(point.checked_versions)
@@ -807,9 +823,11 @@ class ProofChecker:
                         errors.append("wrong_part_source_mismatch")
             elif isinstance(point, ConflictDefect):
                 for value, source in ((point.left_value, point.left_source), (point.right_value, point.right_source)):
-                    if source.kind == "structure" and not _contains_excerpt(value, source.excerpt, source.locator):
+                    if source.kind == "structure" and not _contains_excerpt(value, source.excerpt):
                         errors.append("conflict_excerpt_mismatch")
 
+        if frozen_target_checks is not None:
+            proof = proof.model_copy(update={"target_checks": tuple(frozen_target_checks)})
         return ProofCheckResult(not errors, tuple(dict.fromkeys(errors)), proof if not errors else None)
 
 

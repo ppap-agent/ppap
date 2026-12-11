@@ -58,6 +58,7 @@ from audit.proofs import (
     RuleGap,
     ScopeDefect,
     SupplyDefect,
+    TargetCheckpoint,
     TargetDefect,
     Undetermined,
     UnreadGap,
@@ -322,32 +323,6 @@ class CarrierWorkbook:
         return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan())
 
     @staticmethod
-    def _match_interleaved_pdf_prose(raw_excerpt: str, page_text: str, page_loc: PdfPage) -> str | None:
-        if "\n" not in raw_excerpt or len(raw_excerpt) < 24 or not re.search(r"[\u4e00-\u9fff]", raw_excerpt):
-            return None
-        spans = [(m.start(), m.end(), m.group(0)) for m in re.finditer(r"\S+", raw_excerpt)]
-        if len(spans) < 2 or len(spans) > 80:
-            return None
-        total_chars = sum(len(token) for _, _, token in spans)
-        matched_chars = sum(len(token) for _, _, token in spans if _contains_excerpt(token, page_text, page_loc))
-        if total_chars == 0 or matched_chars / total_chars < 0.85:
-            return None
-        best = ""
-        best_compact_len = 0
-        count = len(spans)
-        for start_idx in range(count):
-            for end_idx in range(count - 1, start_idx - 1, -1):
-                candidate = raw_excerpt[spans[start_idx][0] : spans[end_idx][1]]
-                compact_len = len(re.sub(r"\s+", "", candidate))
-                if compact_len <= best_compact_len or compact_len < 8:
-                    break
-                if re.search(r"[\u4e00-\u9fff]", candidate) and _contains_excerpt(candidate, page_text, page_loc):
-                    best = candidate
-                    best_compact_len = compact_len
-                    break
-        return best or None
-
-    @staticmethod
     def _pdf_excerpt_candidates(raw_excerpt: str) -> list[str]:
         candidates = [raw_excerpt]
         if hit := re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})(?:\s+00:00:00)?", raw_excerpt):
@@ -459,7 +434,7 @@ class CarrierWorkbook:
                 page_text = str(page.get("text") or "")
                 page_loc = PdfPage(page=idx)
                 for candidate in candidates:
-                    if candidate and _contains_excerpt(candidate, page_text, page_loc):
+                    if candidate and _contains_excerpt(candidate, page_text):
                         return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=page_loc, excerpt=candidate[:500])
                 if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", raw_excerpt):
                     try:
@@ -469,12 +444,10 @@ class CarrierWorkbook:
                     if expected_dec is not None:
                         for token in re.findall(r"[+-]?\d[\d,]*(?:\.\d+)?", page_text):
                             try:
-                                if Decimal(token.replace(",", "")) == expected_dec and _contains_excerpt(token, page_text, page_loc):
+                                if Decimal(token.replace(",", "")) == expected_dec and _contains_excerpt(token, page_text):
                                     return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=page_loc, excerpt=token[:500])
                             except Exception:
                                 continue
-                if prose_excerpt := self._match_interleaved_pdf_prose(raw_excerpt, page_text, page_loc):
-                    return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=page_loc, excerpt=prose_excerpt[:500])
             return None
 
         return None
@@ -1302,10 +1275,11 @@ def finish_carrier(
     *,
     scope: ReadScope | None = None,
     notes: Sequence[str] = (),
+    target_checks: Sequence[TargetCheckpoint] = (),
     extra_diagnostics: Sequence[EvidenceDiagnostic] = (),
 ) -> ClauseProof | PreparedProof:
     clean_notes = tuple(n.strip() for n in notes if n and n.strip())
     translated_scope = carrier.translate_scope(scope) if scope is not None else None
-    proof = ClauseProof(outcomes=tuple(outcomes), notes=clean_notes, scope=translated_scope)
+    proof = ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(target_checks), notes=clean_notes, scope=translated_scope)
     prepared = carrier.prepared_evidence(proof, extra_diagnostics=extra_diagnostics)
     return PreparedProof(proof=proof, evidence=prepared) if prepared is not None else proof

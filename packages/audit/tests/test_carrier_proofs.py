@@ -406,7 +406,7 @@ def test_unmapped_converted_pdf_cell_degrades_to_unread_without_filespan_excerpt
         assert all(not (s.locator.kind == "file_version" and s.excerpt) for gap in scope.unread for s in gap.sources)
 
 
-def test_interleaved_pdf_prose_maps_to_pdf_page_while_partial_fabrication_stays_unread(tmp_path, monkeypatch):
+def test_a_converted_pdf_cell_cannot_borrow_words_from_another_record(tmp_path, monkeypatch):
     from audit.tools.audit_ir import Unread
 
     pdf_path = tmp_path / "prose.pdf"
@@ -445,7 +445,5 @@ def test_interleaved_pdf_prose_maps_to_pdf_page_while_partial_fabrication_stays_
         )
         req_fact = rows[0].fields["试验要求"]
         note_fact = rows[0].fields["备注"]
-        assert isinstance(req_fact, Read)
-        assert req_fact.source.locator.kind == "pdf_page"
-        assert "头枕测试方案参考GB15083规定" in req_fact.source.excerpt
+        assert isinstance(req_fact, Unread)
         assert isinstance(note_fact, Unread)

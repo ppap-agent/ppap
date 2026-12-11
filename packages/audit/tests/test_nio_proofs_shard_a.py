@@ -263,6 +263,34 @@ def test_n08_weight_precision(value, number_format, places):
     assert weight_decimal_places(value, number_format) == places
 
 
+@pytest.mark.parametrize("number", [1, 3])
+@pytest.mark.parametrize(("cpk", "expected"), [(1.33, "NG"), (1.34, "PASS"), (1.50, "PASS")])
+def test_n10_published_cpk_requirement_and_checker_agree(tmp_path, number, cpk, expected):
+    from decimal import Decimal
+
+    from audit.checker_lib.nio.proof_shard_a import CAPACITY_CHARTS
+
+    clause_id = f"N10:{number}"
+    wording = next(rule["rule_to_check"] for rule in leaf_rules("蔚来", "N10")["rules"] if rule["id"] == clause_id)
+    book = Workbook()
+    _capacity(book, None)
+    book.active["B3"] = cpk
+    for chart in CAPACITY_CHARTS:
+        book[chart]["D1"] = cpk
+    path = tmp_path / "capability.xlsx"
+    book.save(path)
+    book.close()
+
+    proof = _read_proof(Original("target", path), "N10", number)
+    assert proof.status == expected
+    locations = {(c.locator.sheet, c.locator.cell) for c in proof.target_checks}
+    assert locations == ({("产品过程CCSC特性管理清单", "B3")} if number == 1 else {(chart, "D1") for chart in CAPACITY_CHARTS})
+    for check in proof.target_checks:
+        assert check.rule_quote == wording
+        assert check.expect.lower == Decimal("1.33") and not check.expect.lower_inclusive
+        assert check.expect.upper is None
+
+
 def test_n10_binds_cpk_within_short_term_capability_block_and_reports_gap_when_truncated(tmp_path):
     from audit.checker_lib.nio.proof_shard_a import CAPACITY_CHARTS
 

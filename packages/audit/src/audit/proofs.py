@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import Field, field_validator, model_serializer, model_validator
 
-from audit.models import Artifact, EvidenceSource, _Text, public_locator
+from audit.models import Artifact, EvidenceSource, Locator, _Text, public_locator
 from audit.tools.compare import compact
 
 MergeScope = Literal["clause", "file", "batch"]
@@ -82,9 +82,8 @@ def bound_value(actual: str, unit: str) -> Decimal | None:
     return decimal_value(value)
 
 
-class InBoundsExpect(Artifact):
+class BoundsCriterion(Artifact):
     kind: Literal["in_bounds"] = "in_bounds"
-    value: Decimal = Field(allow_inf_nan=False)
     unit: _Text
     lower: Decimal | None = Field(default=None, allow_inf_nan=False)
     upper: Decimal | None = Field(default=None, allow_inf_nan=False)
@@ -92,8 +91,20 @@ class InBoundsExpect(Artifact):
     upper_inclusive: bool = True
 
     @model_validator(mode="after")
-    def valid_violation(self) -> Self:
+    def valid_interval(self) -> Self:
         validate_bounds(self.lower, self.upper, self.lower_inclusive, self.upper_inclusive)
+        return self
+
+    def accepts(self, actual: str) -> bool:
+        amount = bound_value(actual, self.unit)
+        return amount is not None and not violates_bounds(amount, self.lower, self.upper, self.lower_inclusive, self.upper_inclusive)
+
+
+class InBoundsExpect(BoundsCriterion):
+    value: Decimal = Field(allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def valid_violation(self) -> Self:
         if not violates_bounds(self.value, self.lower, self.upper, self.lower_inclusive, self.upper_inclusive):
             raise ValueError("target_expect_not_violated")
         return self
@@ -175,6 +186,41 @@ class TargetDefect(Artifact):
             if (self.source.file_version_id, self.source.locator) == (authority.file_version_id, authority.locator):
                 raise ValueError("target_and_authority_require_distinct_locations")
         return self
+
+
+class TargetCheckpoint(Artifact):
+    """A mandatory scalar check from the round's checker, bound before Deep review."""
+
+    point_id: _Text
+    field: _Text
+    file_version_id: _Text
+    locator: Locator
+    source_kind: Literal["structure", "visual"]
+    rule_quote: _Text
+    expect: Annotated[NonEmptyExpect | InSetExpect | BoundsCriterion | EqualsExpect, Field(discriminator="kind")]
+    merge_scope: MergeScope = "clause"
+    unit_sources: tuple[EvidenceSource, ...] = ()
+
+    def accepts(self, actual: str) -> bool:
+        if isinstance(self.expect, BoundsCriterion):
+            return self.expect.accepts(actual)
+        return not self.expect.is_violated_by(actual)
+
+    @classmethod
+    def from_defect(cls, defect: TargetDefect) -> Self:
+        expect = defect.expect
+        criterion = BoundsCriterion.model_validate(expect.model_dump(exclude={"value"})) if isinstance(expect, InBoundsExpect) else expect
+        return cls(
+            point_id=defect.point_id,
+            field=defect.field,
+            file_version_id=defect.source.file_version_id,
+            locator=defect.source.locator,
+            source_kind=defect.source.kind,
+            rule_quote=defect.rule_quote,
+            expect=criterion,
+            merge_scope=defect.merge_scope,
+            unit_sources=defect.unit_sources,
+        )
 
 
 class ConflictDefect(Artifact):
@@ -402,6 +448,7 @@ def _outcome_reason(outcome: PointOutcome) -> str:
 
 
 class ClauseProof(Artifact):
+    target_checks: tuple[TargetCheckpoint, ...] = ()
     outcomes: tuple[PointOutcome, ...]
     notes: tuple[_Text, ...] = ()
     scope: ReadScope | None = None
@@ -425,6 +472,13 @@ class ClauseProof(Artifact):
         if self.scope is not None and self.scope.total == 0 and not self.scope.empty_basis:
             return "ERR"
         return "PASS"
+
+    def required_target_checks(self) -> tuple[TargetCheckpoint, ...]:
+        checks = {check.point_id: check for check in self.target_checks}
+        for outcome in self.outcomes:
+            if isinstance(outcome, Violated) and isinstance(outcome.defect, TargetDefect):
+                checks.setdefault(outcome.defect.point_id, TargetCheckpoint.from_defect(outcome.defect))
+        return tuple(checks.values())
 
     def cited_sources(self) -> tuple[EvidenceSource, ...]:
         sources = (source for outcome in self.outcomes for source in _outcome_sources(outcome))
@@ -475,6 +529,7 @@ def proof_all(*proofs: ClauseProof, scope: ReadScope | None = None, notes: tuple
     evaluation = unresolved[0].fact_evaluation if len(unresolved) == 1 and unresolved[0].status == "UNABLE" else None
     return ClauseProof(
         outcomes=outcomes,
+        target_checks=tuple(check for proof in proofs for check in proof.target_checks),
         scope=scope if scope is not None else _joined_scope(proofs),
         notes=(*[note for proof in proofs for note in proof.notes], *notes),
         fact_questions=questions,

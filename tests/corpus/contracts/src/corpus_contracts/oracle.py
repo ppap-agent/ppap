@@ -39,19 +39,20 @@ def suite_sources() -> dict[str, StandardSuite]:
     return {suite.source_path: suite for suite in predefined_directory_suites()}
 
 
-def _normalize_reviewed_contract(contract: dict) -> dict:
+def _normalize_reviewed_contract(contract: dict, *, historical: bool = False) -> dict:
     rules = json.loads(json.dumps(contract["rules"]))
     for item in rules.get("rules", []):
         item.pop("severity", None)
-    if isinstance(binding := rules.get("checker_binding"), dict):
-        rules["checker_binding"] = sorted(binding)
-    entrypoints = contract.get("entrypoints")
-    normalized_entries = sorted(entrypoints) if isinstance(entrypoints, (dict, list)) else entrypoints
-    return {
-        **contract,
-        "rules": rules,
-        "entrypoints": normalized_entries,
-    }
+    entrypoints = contract["entrypoints"]
+    if historical:
+        # The reviewed factory dispatched by clause ID. Only translate that retired
+        # entry symbol, and only on the historical side of the comparison.
+        def migrated(entries: dict[str, str]) -> dict[str, str]:
+            return {clause: f"checker:clause_{clause.rsplit(':', 1)[1]}" if entry == "checker:create_audit" else entry for clause, entry in entries.items()}
+
+        rules["checker_binding"] = migrated(rules["checker_binding"])
+        entrypoints = migrated(entrypoints)
+    return {**contract, "rules": rules, "entrypoints": entrypoints}
 
 
 def reviewed_contract(suite: StandardSuite) -> dict:
@@ -79,7 +80,7 @@ def reviewed_rules() -> dict:
         reviewed = json.loads(table(dataset, "reviewed-rules.json").read_text(encoding="utf-8"))
         if any(not key.startswith(dataset + "/") for key in reviewed):
             raise ValueError(f"{dataset}-reviewed-rules.json holds another customer's Suite")
-        merged.update({key: _normalize_reviewed_contract(value) for key, value in reviewed.items()})
+        merged.update({key: _normalize_reviewed_contract(value, historical=True) for key, value in reviewed.items()})
     return merged
 
 
