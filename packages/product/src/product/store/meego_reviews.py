@@ -19,7 +19,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from product.meego import node as flow_node
-from product.meego import node_time, same_node_visit, sources_visible
+from product.meego import node_time, personal_signature, same_node_visit, sources_visible
 from product.meego_review import returned_items
 from product.meego_writeback import DONE
 from product.store.meego_writebacks import kept_materials
@@ -62,6 +62,7 @@ def open(
     object_ref: str,
     node_key: str,
     node_began_at: datetime | None,
+    expects_signature: bool,
     reviewer_user_id: str,
     reviewer_key: str,
     content: dict,
@@ -77,6 +78,8 @@ def open(
     steps = {}
     if node_began_at and content["decision"] != "rejected":
         steps["node"] = {"state": "pending", "began_at": node_began_at.isoformat()}
+        if expects_signature:
+            steps["personal_confirmation"] = {"state": "pending"}
     values = (tenant_id, round_id, object_ref, node_key, reviewer_user_id, reviewer_key, content["decision"], Jsonb(content["items"]), content.get("category"), content.get("deadline"), Jsonb(steps))
     named = conn.execute("SELECT round_id::text FROM product.meego_reviews WHERE id = %s", (review_id,)).fetchone()
     if named is not None and named[0] != str(round_id):
@@ -155,27 +158,38 @@ def visit_status(handed: dict | None, flow: dict | None) -> str | None:
     return None
 
 
-def observe_completion(conn, row: dict, node: dict | None) -> bool:
-    """Settle the saved decision under the item lock if its original node visit has since finished.
-
-    The caller verified the latest round and its source files. Preserve the original node attempt and record
-    the platform fact separately: the reader did not sign, and the person who finished the node is unknown.
-    """
-    if not node or node["state"] != "done" or node["key"] != row["node_key"] or row["decision"] not in {"approved", "conditional"} or row["state"] not in IN_HAND:
-        return False
+def observe_node(conn, row: dict, node: dict | None) -> str | None:
+    """Reconcile the signed decision, the reviewer's native signature and the node's progress under the item lock."""
+    if not node or node["state"] not in {"ongoing", "done"} or node["key"] != row["node_key"] or row["decision"] not in {"approved", "conditional"} or row["state"] not in IN_HAND:
+        return None
     steps = row["steps"] or {}
     attempt = steps.get("node") or {}
-    began, finished = node["began_at"], node["finished_at"]
-    if not began or not finished or finished < max(began, row["created_at"]) or not same_node_visit(node, attempt.get("began_at")):
-        return False
-    if attempt.get("state") not in {"attempting", "refused", "unknown"}:
-        return False
+    if not same_node_visit(node, attempt.get("began_at")) or attempt.get("state") not in {"pending", "attempting", "refused", "unknown"}:
+        return None
     needed = ("fields", "checks", "upload") if row["decision"] == "conditional" else ("fields", "checks")
     if not all((steps.get(step) or {}).get("state") in DONE for step in needed):
-        return False
+        return None
+
+    kept = steps.get("personal_confirmation")
+    signed = personal_signature(node, row["reviewer_key"], row["created_at"], kept)
+    if attempt.get("state") == "pending" and not (signed and signed["state"] == "observed"):
+        return None
+    if signed is not None:
+        if signed["state"] == "observed" and signed != kept:
+            note(conn, row["round_id"], "personal_confirmation", signed)
+        elif kept is None:
+            note(conn, row["round_id"], "personal_confirmation", {"state": "pending"})
+        if signed["state"] == "unverified" or (node["state"] == "done" and signed["state"] != "observed"):
+            return "completion_unverified" if node["state"] == "done" else "signature_unverified"
+        if signed["state"] == "observed" and node["state"] == "ongoing":
+            return "awaiting_node"
+
+    began, finished = node["began_at"], node["finished_at"]
+    if node["state"] != "done" or not began or not finished or finished < max(began, row["created_at"]):
+        return None
     note(conn, row["round_id"], "observed_completion", {"state": "observed", "began_at": began.isoformat(), "at": finished.isoformat()})
     close(conn, row["round_id"], "done")
-    return True
+    return "done"
 
 
 def latest(conn, tenant_id: str, object_ref: str) -> dict | None:

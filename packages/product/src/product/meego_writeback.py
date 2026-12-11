@@ -34,7 +34,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 
 from product.logs import emit
-from product.meego import MeegoError, WorkItemRef, same_node_visit
+from product.meego import MeegoError, WorkItemRef, personal_signature, same_node_visit
 from product.meego import node as flow_node
 from product.meego_fields import CONCLUSION, LEGACY_UNKNOWN_OPTION, OPINION, StandardField, active_options
 from product.opinion_sheet import CONCLUSION_LABELS, incomplete_title, inert
@@ -336,8 +336,10 @@ class Steps:
         *,
         reason: str | None = None,
         fields: Sequence[Mapping] | None = None,
-        attempt: str = "",
+        attempt: str | None = "",
         review_visit: tuple[str | None, datetime] | None = None,
+        signature: Mapping | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> dict:
         """Complete ("confirm") or roll back ("rollback") the node ``node_key`` (its state key) as this one person.
 
@@ -368,6 +370,7 @@ class Steps:
             return flow_node(self.client.workflow(user_key, self.item), node_key)
 
         def observed(row: dict | None, state: str, *, sent: bool) -> dict | None:
+            signed = None
             if review_visit:
                 began = (row or {}).get("began_at")
                 finished = (row or {}).get("finished_at")
@@ -378,16 +381,30 @@ class Steps:
                     or (native_state == "done" and (not finished or not began or finished < max(began, review_visit[1])))
                 ):
                     return {"state": "unverified", "command_sent": sent, "observed_state": native_state, "observed_begin": began.isoformat() if began else None}
+                if row is not None:
+                    signed = personal_signature(row, user_key, review_visit[1], signature)
+                    if signed and (signed["state"] == "unverified" or (native_state == "done" and signed["state"] != "observed")):
+                        return {"state": "completion_unverified" if native_state == "done" else "signature_unverified"}
+                    if signed and signed["state"] == "observed" and native_state == "ongoing":
+                        return {"state": "awaiting_node", "signature": signed}
             if row is None or row["state"] != target:
                 return None
             at = row.get(moment)
-            return {"state": state, "at": at.isoformat() if isinstance(at, datetime) else None}
+            return {"state": state, "at": at.isoformat() if isinstance(at, datetime) else None, **({"signature": signed} if signed else {})}
 
-        if found := observed(read(), "unchanged", sent=False):
+        before = read()
+        if review_visit and before and "sub_status" in before and signature is None:
+            signature = {"state": "pending"}
+        if found := observed(before, "unchanged", sent=False):
             return found
+        if attempt is None:
+            # An older ambiguous receipt did not keep the command id. Only a native read can settle it.
+            return {"state": "command_unverified"}
         key = self._key(user_key, action, f"{node_key}:{attempt}")
         state = "written"
         refusal = None
+        if before_send:
+            before_send()
         try:
             self.client.operate_node(user_key, self.item, node_key, action, reason=reason, fields=fields, idempotency=key)
         except MeegoError as exc:

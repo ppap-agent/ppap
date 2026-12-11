@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
-from product.meego import MeegoClient, MeegoError, named_fields, node, successors, work_item
+from product.meego import MeegoClient, MeegoError, named_fields, node, personal_signature, successors, work_item
 from product.settings import Settings
 
 ITEM = work_item("space", "aqp", "7207296709")
@@ -362,6 +362,23 @@ def test_the_workflow_tells_each_node_s_state_owners_and_times_and_how_the_nodes
     assert successors(flow, "state_12") == ["state_35"] and successors(flow, "state_20") == ["state_12", "state_13"] and successors(flow, "state_47") == []
     # No such node, or nothing to look for.
     assert node(flow, "state_99") is None and node(flow, None) is None and node(None, "state_12") is None and successors(None, "state_12") is None
+
+
+def test_personal_confirmation_requires_one_current_reviewer_and_a_time_within_the_decided_visit():
+    # The native sample reports milliseconds. Its personal signature precedes the whole node's finish by 15 ms.
+    began = datetime.fromisoformat("2026-12-11T20:13:39.593+00:00")
+    finished = datetime.fromisoformat("2026-12-11T20:18:49.357+00:00")
+    person = {"owner": OWNER, "status": 1, "checked_time": 1797020329342}
+    step = {"owners": [OWNER], "began_at": began, "finished_at": finished, "sub_status": [person]}
+    expected = {"state": "observed", "at": "2026-12-11T20:18:49.342000+00:00"}
+    assert personal_signature(step, OWNER, began) == personal_signature(step, OWNER, began, expected) == expected
+    assert personal_signature(step, OWNER, finished) == {"state": "unverified"}
+    for entries in ([person, person], [{"owner": "peer", "status": 1, "checked_time": person["checked_time"]}], [{**person, "checked_time": 0}], [{**person, "checked_time": 1797020329358}]):
+        assert personal_signature({**step, "sub_status": entries}, OWNER, began) == {"state": "unverified"}
+    unsigned = {**step, "sub_status": [{**person, "status": 0, "checked_time": 0}]}
+    assert personal_signature(unsigned, OWNER, began) == {"state": "pending"}
+    assert personal_signature(unsigned, OWNER, began, expected) == {"state": "unverified"}
+    assert personal_signature({**step, "owners": []}, OWNER, began, expected) == {"state": "unverified"}
 
 
 def test_a_node_is_found_by_its_id_or_its_state_key_only_when_one_node_answers_to_it():

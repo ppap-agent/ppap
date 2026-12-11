@@ -14,7 +14,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -193,6 +193,10 @@ def _flow(data: object) -> dict | None:
                 "finished_at": node_time(row.get("actual_finish_time")),
             }
         )
+        statuses = row.get("sub_status")
+        if statuses not in (None, []):
+            entries = statuses if isinstance(statuses, list) else []
+            nodes[-1]["sub_status"] = [{key: item.get(key) for key in ("owner", "status", "checked_time")} for item in entries if isinstance(item, dict)]
     links = data.get("connections") if isinstance(data, dict) else None
     connections = None
     if isinstance(links, list) and all(isinstance(link, dict) and isinstance(link.get("source_state_key"), str) and isinstance(link.get("target_state_key"), str) for link in links):
@@ -210,6 +214,30 @@ def same_node_visit(row: Mapping | None, expected_begin: object) -> bool:
     """A node key can be reused after rollback. Both reads must identify the same actual start."""
     expected = node_time(expected_begin)
     return expected is not None and row is not None and row.get("began_at") == expected
+
+
+def personal_signature(node: Mapping, reviewer: str, since: datetime, kept: Mapping | None = None) -> dict | None:
+    """The original reviewer's signature on this visit. A filled opinion or another owner's signature proves nothing."""
+    if "sub_status" not in node and kept is None:
+        return None
+    statuses = node.get("sub_status")
+    entries = [entry for entry in statuses if isinstance(entry, dict) and entry.get("owner") == reviewer] if isinstance(statuses, list) else []
+    if len(entries) != 1 or reviewer not in (node.get("owners") or []):
+        return {"state": "unverified"}
+    entry = entries[0]
+    status, stamp = entry.get("status"), entry.get("checked_time")
+    prior = (kept or {}).get("at")
+    if type(status) is int and status == 0 and (stamp is None or (type(stamp) is int and stamp == 0)) and not prior:
+        return {"state": "pending"}
+    if type(status) is not int or status != 1 or type(stamp) is not int or stamp <= 0 or not node.get("began_at"):
+        return {"state": "unverified"}
+    try:
+        at = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=stamp)
+    except OverflowError:
+        return {"state": "unverified"}
+    if at < max(since, node["began_at"]) or at > (node.get("finished_at") or datetime.now(timezone.utc)) or (prior is not None and node_time(prior) != at):
+        return {"state": "unverified"}
+    return {"state": "observed", "at": at.isoformat()}
 
 
 def successors(flow: Mapping | None, key: str) -> list[str] | None:
@@ -479,7 +507,8 @@ class MeegoClient:
         (``person_headers``). ``nodes`` holds each node's ``id``, ``key`` (its state key, what node operations take),
         ``name``, ``state`` ("unreached", "ongoing" or "done": ``status`` 1, 2, 3 of NodeStatus,
         /b/helpcenter/1p8d7djs/pue9fm91), ``owners`` (user keys; a node not started yet carries them too) and
-        ``began_at`` / ``finished_at`` (aware times, None when it has none). ``connections`` are (source key, target
+        ``began_at`` / ``finished_at`` (aware times, None when it has none). A node with individual signatures includes
+        ``sub_status`` with each visible owner's status and native timestamp. ``connections`` are (source key, target
         key) pairs, or None when the answer carries none that read. None altogether whenever the flow cannot be told: no
         rights, the interface not answering or answering otherwise. Nothing is held up by that.
         """

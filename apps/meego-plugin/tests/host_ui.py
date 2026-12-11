@@ -423,6 +423,8 @@ def test_a_node_handed_in_or_an_ended_work_item_is_read_only(browser, dist, stat
         ("completion_unverified", "飞书中的评审节点已完成。本轮 SQE 决定已保存，尚无法确认这次节点完成对应本轮决定。"),
         ("visit_unverified", "本轮 SQE 决定已保存，无法核对当前节点是否对应这次决定。请在飞书查看节点进度。"),
         ("review_reopened", "飞书已重新开始评审节点。本轮 SQE 原决定已保存，请按当前节点办理评审。"),
+        ("awaiting_node", "本轮 SQE 决定为完全认可。飞书已记录 SQE 签字，评审节点仍在进行中。"),
+        ("signature_unverified", "本轮 SQE 决定已保存，暂时无法核对对应的飞书签字。请在飞书查看会签进度。"),
     ],
 )
 def test_supplier_reads_the_saved_decision_and_native_completion_without_signing(browser, dist, state, message):
@@ -2055,6 +2057,32 @@ def test_files_changed_after_the_hand_in_leave_only_a_rejection_with_one_sentenc
         }
         expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已退回，等供应商重新提交。")
         case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_sqe_waits_for_the_native_node_without_signing_or_retrying_again(browser, dist):
+    page = host_page(browser, 900)
+    try:
+        case = at_review(page, dist)
+        outcome = {"decision": "approved", "state": "awaiting_node", "reason": None}
+
+        def signed(_body):
+            case.summary.update(mode="readonly", review={"pending": 2, **outcome})
+            case.review["review"] = outcome
+            return 200, {"review": outcome}
+
+        case.confirm = signed
+        case.open()
+        card = control(page)
+        for key in ("2-S1", "2-S2"):
+            stance(card, key, "认可")
+        confirm_button(card).click()
+        expect(card.get_by_role("status")).to_have_text("本轮 SQE 决定为完全认可。飞书已记录 SQE 签字，评审节点仍在进行中。")
+        expect(actions(card)).to_have_count(0)
+        expect(card.get_by_role("radio")).to_have_count(0)
+        assert len(case.confirmations) == 1
         case.checked()
     finally:
         page.close()

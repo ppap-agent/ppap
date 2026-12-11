@@ -40,7 +40,7 @@ from product import meego_review
 from product.feishu_usage import AUDIT_COST_PER_FILE
 from product.identity import Principal, Session
 from product.logs import emit
-from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, same_node_visit, successors, work_item
+from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, personal_signature, same_node_visit, successors, work_item
 from product.meego import node as flow_node
 from product.meego_configuration import REFERENCE_KINDS, REVIEW_FIELDS, MeegoConfiguration, catalog, suggest
 from product.meego_fields import CHECKS, CONCLUSION, LEGACY_UNKNOWN_OPTION, active_options, option_color
@@ -642,10 +642,13 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     and facts["sources_visible"]
                     and not facts["changed"]
                 ):
-                    if meego_reviews.observe_completion(conn, reviewing, flow_node(flow, reviewing["node_key"])):
+                    observed = meego_reviews.observe_node(conn, reviewing, flow_node(flow, reviewing["node_key"]))
+                    if observed == "done":
                         handed["review_state"] = "done"
                         reviewing = None
                         review_state = None
+                    elif observed:
+                        review_state = observed
                 if facts["changed"] and handed["voided"] is None and handed["review_state"] != "done":
                     # No event told of it (or none came yet): the check it would have queued is queued here, once for
                     # what this person read. The check reads the work item as the round's writers and decides.
@@ -659,6 +662,19 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                             is not None
                         )
         mode = meego_review.mode(flow, node_id, user_key, handed)
+        if reviewing and not review_state and ((reviewing["steps"] or {}).get("personal_confirmation") or {}).get("state") == "observed":
+            # A read that could not reconcile the current signature still cannot ask for the recorded signature again.
+            review_state = "signature_unverified"
+        if reviewing and not review_state:
+            last_node = (reviewing["steps"] or {}).get("node") or {}
+            if last_node.get("state") == "unknown" and not last_node.get("attempt_id"):
+                review_state = "command_unverified"
+        return_changed_files = facts["changed"] or (handed or {}).get("voided") == meego_writebacks.MATERIALS
+        if mode == "confirm" and reviewing is None and not return_changed_files and me and me["began_at"] and "sub_status" in me:
+            signed = personal_signature(me, user_key, me["began_at"])
+            if signed and signed["state"] != "pending":
+                mode = "readonly"
+                review_state = "native_signed_first" if signed["state"] == "observed" else "native_signature_unavailable"
         if reviewing is not None and mode != "submit":
             # A partial review belongs to the person who decided, in the node where they decided. The original
             # reviewer can recover a rejection even after its first step marked the round returned.
@@ -1065,7 +1081,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         return {"code": row["reason_code"], "message": str(((row["steps"] or {}).get("stopped") or {}).get("message") or "")}
 
     def review_shown(row: dict | None, state: str | None = None) -> dict | None:
-        return {"decision": row["decision"], "state": state or row["state"], "reason": review_reason(row)} if row else None
+        return {"decision": row["decision"], "state": state or row["state"], "reason": None if state in {"awaiting_node", "signature_unverified"} else review_reason(row)} if row else None
 
     def review_setup(client: MeegoClient, user_key: str, item: WorkItemRef, chosen_for: Mapping | None) -> dict:
         """Where a review's result goes in the customer's own fields, as the space chose (``chosen_for``: its
@@ -1251,6 +1267,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return refuse("review_not_open", 409, "原决定对应的资料已变化或无法核对。这次没有继续执行，请刷新查看本轮状态。")
             if me["state"] != "ongoing" or not same_node_visit(me, visit):
                 return refuse("review_not_open", 409, "无法核对原决定对应的这次节点。这次没有继续执行，请刷新查看节点状态。")
+            if view["found"]["review_state"] in {"awaiting_node", "signature_unverified", "command_unverified"}:
+                return answer(row, view["found"]["review_state"])
         if row is None or row["state"] not in meego_reviews.IN_HAND:
             if view["found"]["mode"] != "confirm":
                 return refuse("review_not_open", 409, SAID["review_not_open"])
@@ -1275,6 +1293,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                         object_ref=seen.item.object_ref(),
                         node_key=me["key"],
                         node_began_at=me["began_at"],
+                        expects_signature="sub_status" in me,
                         reviewer_user_id=principal.user_id,
                         reviewer_key=seen.user_key,
                         content=content,
@@ -1415,20 +1434,35 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             keep(name, {**receipt, "by": user_key})
             if receipt["state"] == "unknown":
                 return row, "unknown"
-        # Asked for anew by each click: a completion refused before is not taken for this one.
         node_attempt = receipts.get("node") or {}
         visit = node_attempt.get("began_at")
-        if node_attempt.get("state") == "pending":
-            # All result writes have receipts. A process loss during the node call can now be settled by a later read.
-            keep("node", {"state": "attempting", "began_at": visit, "by": user_key})
-        receipt = steps.node(user_key, row["node_key"], "confirm", attempt=request_id, review_visit=(visit, row["created_at"]))
+        # Only a definitive refusal opens a new command. A new click after a lost acknowledgement is the same command.
+        attempt = node_attempt.get("attempt_id")
+        if node_attempt.get("state") == "refused":
+            attempt = request_id
+        elif not attempt and node_attempt.get("state") != "unknown":
+            attempt = row["id"]
+
+        def sending() -> None:
+            keep("node", {"state": "attempting", "began_at": visit, "by": user_key, "attempt_id": attempt})
+
+        receipt = steps.node(user_key, row["node_key"], "confirm", attempt=attempt, review_visit=(visit, row["created_at"]), signature=receipts.get("personal_confirmation"), before_send=sending)
+        if signed := receipt.pop("signature", None):
+            if signed != receipts.get("personal_confirmation"):
+                keep("personal_confirmation", signed)
+        if receipt["state"] in {"awaiting_node", "signature_unverified", "completion_unverified"}:
+            if "personal_confirmation" not in receipts:
+                keep("personal_confirmation", {"state": "pending"})
+            return row, receipt["state"]
         if receipt["state"] == "unchanged":
             keep("observed_completion", {"state": "observed", "began_at": visit, "at": receipt["at"]})
             return close("done"), None
         if receipt["state"] == "unverified":
             keep("unverified_node", receipt)
             return row, "visit_unverified"
-        keep("node", {**receipt, "by": user_key, **({"began_at": visit} if visit else {})})
+        if receipt["state"] == "command_unverified":
+            return row, "command_unverified"
+        keep("node", {**receipt, "by": user_key, "attempt_id": attempt, **({"began_at": visit} if visit else {})})
         if receipt["state"] == "refused":
             names = [field.get("name") or "" for field in receipt.get("fields") or ()]
             return stop("node", "node_pending", receipt["reason"], f"{node_refusal_text(receipt['reason'], names)}。"), None

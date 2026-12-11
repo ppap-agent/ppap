@@ -12,7 +12,7 @@ import {
   ADDED_LIMIT, byFile, DECISION_LABELS, emptyDraft, forecast, missing, payload, result, STANCE_LABELS, STANCES, WORDS_LIMIT,
   type Added, type Choice, type Draft, type Outcome, type ReviewItem, type ReviewRead, type Stance,
 } from './review';
-import { tagOf, REVIEW_VISIT_NOTICE, type View } from './status';
+import { tagOf, reviewNotice, type View } from './status';
 
 const { Text, Paragraph } = Typography;
 
@@ -132,7 +132,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
       setAnswered(review);
       if (review.state === 'done') toast('success', `已确认：${review.decision ? DECISION_LABELS[review.decision] : '已完成'}`);
       else if (review.state === 'returned') toast('success', '已退回给供应商');
-      if (review.state === 'done' || review.state === 'returned' || review.state === 'visit_unverified') void reload();
+      if (review.state === 'done' || review.state === 'returned' || reviewNotice(review)) void reload();
     } catch (error) {
       if (!refused(error)) {
         // PPAP may have it: what it has is read back, and the next click asks under the same id.
@@ -174,8 +174,8 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
   const retry = <Button theme="solid" type="primary" block={at === 'full'} disabled={busy} loading={busy} onClick={() => void send(true)}>再试一次</Button>;
 
   // After the click: where the confirmation stands. The summary read next changes what this node shows.
-  const visit = REVIEW_VISIT_NOTICE[settled?.state ?? ''];
-  if (visit) return said({ tag, text: visit, tone: 'warning', spinning: false });
+  const visit = reviewNotice(settled);
+  if (visit) return said({ tag, text: visit, tone: settled?.state === 'awaiting_node' ? 'normal' : 'warning', spinning: false });
   if (settled?.state === 'done') {
     return said({ tag, text: `已确认：${settled.decision ? DECISION_LABELS[settled.decision] : '已完成'}，本节点已完成。`, tone: 'muted', spinning: false });
   }

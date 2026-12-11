@@ -2594,14 +2594,16 @@ def test_reading_a_native_completion_settles_only_the_saved_review_on_its_origin
 
         # A saved personal confirmation cannot establish that the whole node finished.
         node["sub_status"] = [{"owner": space.sqe_key, "status": 1, "checked_time": int(datetime.now(timezone.utc).timestamp() * 1000)}]
-        assert space.summary("node_handin")["review"]["state"] == "node_pending"
+        assert space.summary("node_handin")["review"]["state"] == "awaiting_node"
+        before_reopen = space.stored_review(round_id)["steps"]
+        assert before_reopen["personal_confirmation"]["state"] == "observed" and before_reopen["node"] == saved["steps"]["node"]
         finished = datetime.now(timezone.utc).isoformat()
         node["actual_begin_time"] = finished
         shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
         assert (shown["mode"], shown["review"]["state"]) == ("readonly", "review_reopened")
         assert space.review().json()["review"]["state"] == "review_reopened"
         assert space.confirm().status_code == 409
-        assert space.stored_review(round_id)["steps"] == saved["steps"]
+        assert space.stored_review(round_id)["steps"] == before_reopen
         node.update(status=3, actual_finish_time=finished, actual_begin_time=finished)
         assert space.summary("node_handin")["review"]["state"] == "completion_unverified"
         assert space.review().json()["review"]["state"] == "completion_unverified"
@@ -2638,6 +2640,105 @@ def test_reading_a_native_completion_settles_only_the_saved_review_on_its_origin
         assert space.summary("node_handin")["review"]["state"] == "completion_unverified"
         assert space.stored_review(round_id) == settled
         assert (len(host.item_writes), len(host.node_calls), space.charged()) == (writes, calls, charged)
+
+
+def test_one_native_signature_is_never_repeated_and_does_not_complete_the_whole_node(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        round_id = space.handed_round(passed=True)
+        host = space.host
+        node = host.node("sqe_review")
+        node["owners"].append(space.supplier_key)
+        mine = {"owner": space.sqe_key, "status": 0, "checked_time": 0}
+        peer = {"owner": space.supplier_key, "status": 0, "checked_time": 0}
+        node["sub_status"] = [mine, peer]
+        host.inert_nodes.add(("sqe_review", "confirm"))
+        operate = host.operate
+
+        def sign_once(request, key, body):
+            response = operate(request, key, body)
+            if key == "sqe_review":
+                assert request.headers["X-User-Key"] == space.sqe_key and mine["status"] == 0
+                mine.update(status=1, checked_time=int(datetime.now(timezone.utc).timestamp() * 1000))
+                return httpx.Response(502, json={})  # Feishu kept the personal signature. The acknowledgement was lost.
+            return response
+
+        monkeypatch.setattr(host, "operate", sign_once)
+        request_id = str(uuid.uuid4())
+        outcome = {"decision": "approved", "state": "awaiting_node", "reason": None}
+        assert space.confirm(request_id, items=[]).json() == {"review": outcome}
+        saved = space.stored_review(round_id)
+        assert saved["steps"]["personal_confirmation"]["state"] == "observed"
+        assert peer["status"] == 0 and node["status"] == 2
+        counts = len(host.item_writes), len(host.node_calls), space.charged()
+        assert sum(key == "sqe_review" for _, key, _ in host.node_calls) == 1
+        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["mode"] == "readonly"
+        assert space.summary("node_handin")["review"]["state"] == "awaiting_node"
+        assert space.confirm().json() == space.confirm(request_id, items=[]).json() == {"review": outcome}
+        assert space.confirm(items=[]).status_code == 409
+
+        node.pop("sub_status")
+        assert space.summary("node_handin")["review"]["state"] == "signature_unverified"
+        assert space.confirm().json()["review"]["state"] == "signature_unverified"
+        node["sub_status"] = [peer]
+        node.update(status=3, actual_finish_time=datetime.now(timezone.utc).isoformat())
+        assert space.summary("node_handin")["review"]["state"] == "completion_unverified"
+        assert space.stored_review(round_id)["steps"]["personal_confirmation"] == saved["steps"]["personal_confirmation"]
+        peer.update(status=1, checked_time=int(datetime.now(timezone.utc).timestamp() * 1000))
+        node.update(sub_status=[mine, peer], actual_finish_time=datetime.now(timezone.utc).isoformat())
+        assert space.summary("node_handin")["review"]["state"] == "done"
+        assert (len(host.item_writes), len(host.node_calls), space.charged()) == counts
+
+
+def test_node_retry_keeps_an_unacknowledged_command_key_and_replaces_only_a_refused_one(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        round_id = space.handed_round(passed=True)
+        host = space.host
+        command = ("sqe_review", "confirm")
+        host.node_refusals[command] = (400, 20038, "Param missing", "评审结论(field_r1) required")
+        assert space.confirm(items=[]).json()["review"]["state"] == "node_pending"
+        host.node_refusals[command] = (502, 0, "", "")
+        assert space.confirm().json()["review"]["state"] == "unknown"
+        saved_id = space.stored_review(round_id)["steps"]["node"]["attempt_id"]
+        assert space.confirm().json()["review"]["state"] == "unknown"
+        assert space.stored_review(round_id)["steps"]["node"]["attempt_id"] == saved_id
+        del host.node_refusals[command]
+        assert space.confirm().json()["review"]["state"] == "done"
+        keys = [key for _, op, key in host.idempotency if op == "node:sqe_review:confirm"]
+        assert len(keys) == 4 and keys[0] != keys[1] and keys[1:] == [keys[1]] * 3
+
+
+def test_older_unacknowledged_node_without_a_command_key_is_only_reconciled_by_reading(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        round_id = space.handed_round(passed=True)
+        host = space.host
+        host.node_refusals["sqe_review", "confirm"] = (502, 0, "", "")
+        assert space.confirm(items=[]).json()["review"]["state"] == "unknown"
+        # This is how a pre-upgrade ambiguous receipt was persisted.
+        with space.seed._conn() as conn, conn.transaction():
+            conn.execute("UPDATE product.meego_reviews SET steps = steps #- '{node,attempt_id}' WHERE round_id = %s", (round_id,))
+        counts = len(host.node_calls), len(host.item_writes), space.charged()
+        shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
+        assert (shown["mode"], shown["review"]["state"]) == ("readonly", "command_unverified")
+        assert space.confirm().json()["review"]["state"] == "command_unverified"
+        host.node("sqe_review").update(status=3, actual_finish_time=datetime.now(timezone.utc).isoformat())
+        assert space.summary("node_handin")["review"]["state"] == "done"
+        assert (len(host.node_calls), len(host.item_writes), space.charged()) == counts
+
+
+def test_native_signature_given_before_the_ppap_decision_does_not_authorize_a_new_confirmation(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        round_id = space.handed_round(passed=True)
+        node = space.host.node("sqe_review")
+        counts = len(space.host.item_writes), len(space.host.node_calls), space.charged()
+        mine = {"owner": space.sqe_key, "status": 1, "checked_time": int(datetime.now(timezone.utc).timestamp() * 1000)}
+        node["sub_status"] = [mine]
+        for expected in ("native_signed_first", "native_signature_unavailable"):
+            shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
+            assert (shown["mode"], shown["review"]["state"]) == ("readonly", expected)
+            assert space.confirm(items=[]).status_code == 409
+            assert space.stored_review(round_id) is None
+            mine["checked_time"] = 0
+        assert (len(space.host.item_writes), len(space.host.node_calls), space.charged()) == counts
 
 
 def test_a_review_feishu_project_turned_down_leaves_the_round_as_it_was_and_is_given_anew_in_its_row(auth_store_factory, monkeypatch):

@@ -25,7 +25,7 @@ export type Form = {
   /** The fields an added item may point to. */
   fields?: { field_key: string; name: string }[];
 };
-export type ReviewState = 'writing' | 'node_pending' | 'completion_unverified' | 'visit_unverified' | 'review_reopened' | 'done' | 'returned' | 'failed' | 'unknown';
+export type ReviewState = 'writing' | 'node_pending' | 'awaiting_node' | 'signature_unverified' | 'command_unverified' | 'completion_unverified' | 'visit_unverified' | 'review_reopened' | 'done' | 'returned' | 'failed' | 'unknown';
 export type Outcome = { decision: Stance | null; state: ReviewState; reason: { code: string; message: string | null } | null };
 export type ReviewRead = {
   node_began_at: string | null;
