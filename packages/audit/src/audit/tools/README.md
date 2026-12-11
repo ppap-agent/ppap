@@ -32,9 +32,15 @@
 | 同批 | `audit.tools.batch` | `version_of(item)` | 本轮文件版本。旧输入使用其审核输入 ID。 |
 | 同批 | `audit.tools.batch` | `kind_matches("E07", ("照片",), customer="UAES")` | 按指定客户登记的文件类型名称及别名查找。 |
 | 同批 | `audit.tools.batch` | `counterpart_kind_matches("PFMEA", names, customer="UAES")` | 同批对端还可用登记为同一文件类型的其他名称匹配。 |
+| 读取 | `audit.tools.layout_extractors` | `select_sheets(book, file_version_id=..., include=..., content_anchors=...)` | 按页签名词、锚点文本或显式兜底选出工作表，并返回带搜索范围的 `ReadScope`，只做零赋值读取。 |
+| 读取 | `audit.tools.layout_extractors` | `bind_fields(sheet, specs, file_version_id=...)` | 按 `FieldBindSpec` 绑定表头内联、右侧或下方字段值，返回 `Read` / `MissingSlot` / `Unread` 与 `ReadScope`（`""`、`"/"`、`0`、`False` 原样保留为 `Read`）。 |
+| 读取 | `audit.tools.layout_extractors` | `scan_detail_rows(sheet, file_version_id=..., columns=..., required_columns=...)` | 定位单行或多行合并表头，逐行提取 `DetailRow`（含声明单位列的表头单位及完整 `ReadScope`）。 |
+| 读取 | `audit.tools.layout_extractors` | `observe_checkbox(options, file_version_id=..., cell_texts=..., visual_reading=...)` | 先读原生勾选符号，再按映射回退视觉观察；裸文字标签从不默认未勾选，保持 `Unread`。 |
+| 证明 | `audit.tools.audit_ir` | `check_non_empty` / `check_in_set` / `check_in_bounds` / `check_equals` | 在条款层对零赋值 `RawFact` 施加空白策略、允许集合、上下界或权威一致性谓词，产出可由宿主 `ProofChecker` 逐项核验的 `ClauseProof`。 |
+| 证明 | `audit.proofs` | `proof_all(*proofs)` / `proof_any(*alternatives, ...)` | 组合合取与析取条款证明，保留全部已证缺陷（4 类 `Defect`）与证据缺口（3 类 `Gap`）；任一析取分支读取未完备时只出 `UNABLE`，不伪造 `ScopeDefect`。 |
 | 读取 | `audit.tools.audit_ir` | `read_field(row, role, cite=..., uncomputed=...)` | `FieldFact` 保留字段值和表头各自的位置、状态及单位声明；`SourceCoverage` 保留被选原件的读取限制。只携带事实。 |
 | 定位 | `audit.tools.label_binding` | `bind_label(...).located(sheet, cell)` | 绑定显式标签，原格内联值或合并标签紧邻格；不跳到另一个字段。 |
-| 读取 | `audit.tools.quantity_ir` | `parse_spec(TextAt("11±0.1 mm"))` | 有明确单位的完整规格，保留分量与单位出处；用 `.components()` 或 `.bounds()` 选择比较表示。 |
+| 读取 | `audit.tools.quantity_ir` | `parse_spec(TextAt("11±0.1 mm"))` | 支持跨客户物理量纲与单边规格（`>=`、`≤`、`Min`、`Max` 等），保留分量与单位出处；用 `.components()`、`.bounds()` 或 `.one_sided()` 选择比较表示。 |
 | 读取 | `audit.tools.quantity_ir` | `parse_split_spec(TextAt("11 mm"), TextAt("±100 μm"))` | 名义值与偏差来自不同字段时按各自证据读取，不能拼接或借单位。 |
 | 比对 | `audit.tools.quantity_ir` | `same_spec_text("10±0.1", "110±0.1")` | 完整规格不匹配；未带单位的写法比较不是物理单位推断。 |
 | 比对 | `audit.tools.compare` | `all_of(values)`、`any_of(values)` | 组合真、假、未知。全部满足遇到反例即为假，任一满足遇到实例即为真。空输入返回未知。 |

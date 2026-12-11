@@ -9,6 +9,7 @@ from audit.audits import REFERENCE, TARGET, RoundWork
 from audit.checker_core import freeze_projected_points
 from audit.contracts import DiagnosticPoint, EvidenceSource
 from audit.models import public_locator
+from audit.proofs import Undetermined
 
 from agent.client import DeepError
 from agent.protocol import DeepCoverage, DeepFinding, ExecuteRequest, ExecuteResponse, FrozenFile
@@ -219,7 +220,13 @@ def checker_response(
                     semantic["fact_evaluation"] = matched_result.fact_evaluation.model_dump(mode="json")
             # This marker describes the execution contract, not the presence of evidence.
             semantic["diagnostic_schema_version"] = "1"
-            if status in {"NG", "UNABLE", "ERR"}:
+            if matched_result and matched_result.proof is not None and matched_result.proof.status == status:
+                proof = matched_result.proof
+                semantic["diagnostic_schema_version"] = "2"
+                semantic["clause_proof"] = proof.model_dump(mode="json")
+                semantic["proof_points"] = [point.model_dump(mode="json") for point in proof.proof_points()]
+                semantic["diagnostic_complete"] = not (proof.fact_questions or any(isinstance(outcome, Undetermined) for outcome in proof.outcomes))
+            elif status in {"NG", "UNABLE", "ERR"}:
                 proposed = matched_result.diagnostic_points if matched_result else ()
                 points = _checked_diagnostic_points(
                     proposed,

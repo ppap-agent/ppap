@@ -12,8 +12,9 @@ from typing import Any, Literal, TypeVar, cast, overload
 from documents.original import Original
 
 from audit.clause_scope import ClauseScope, finalize_clause
-from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, DiagnosticPoint, GroupContextInput, MissingDocumentPoint, UnavailableSourceError, WrongDocumentPoint
+from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, DiagnosticPoint, GroupContextInput, MissingDocumentPoint, UnavailableSourceError, WrongDocumentPoint, proof_result_fields
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
+from audit.proofs import ClauseProof, SupplyDefect, Violated
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +126,8 @@ def read_failure(cause: Exception, *, native: bool = False) -> Verdict:
     return Verdict("ERR", reason, None)
 
 
-Check = Callable[[Original, GroupContextInput], Verdict]
+CheckResult = Verdict | ClauseProof
+Check = Callable[[Original, GroupContextInput], CheckResult]
 
 
 @dataclass(frozen=True)
@@ -173,6 +175,24 @@ class Clause:
             fact_evaluation=verdict.fact_evaluation,
         )
 
+    def _proof_result(self, proof: ClauseProof, *, doc: Original, category: str, priority: str, checked_versions: tuple[str, ...]) -> AuditResultItem:
+        outcomes = tuple(
+            Violated(defect=outcome.defect.model_copy(update={"checked_versions": checked_versions}))
+            if isinstance(outcome, Violated) and isinstance(outcome.defect, SupplyDefect) and not outcome.defect.checked_versions
+            else outcome
+            for outcome in proof.outcomes
+        )
+        proof = proof.model_copy(update={"outcomes": outcomes})
+        return AuditResultItem.model_validate(
+            {
+                "clause_id": self.identifier,
+                "classification": category,
+                "item": self.title or category,
+                "priority": priority,
+                **proof_result_fields(proof, source_format=doc.path.suffix.lower().lstrip(".")),
+            }
+        )
+
     def __call__(self, source: Original | Path, batch: GroupContextInput | None = None, *, category: str = "规则审核", priority: str = "P0") -> AuditResultItem:
         """Check one original. A standalone file needs no audit task or platform setup."""
         from audit.tools.visual import rendering_original
@@ -202,6 +222,8 @@ class Clause:
         except ClauseReadError as exc:
             verdict = Verdict("ERR", str(exc), exc.evidence, scope=exc.scope, priority=exc.priority)
         checked_versions = tuple(sorted(batch.by_audit_id))
+        if isinstance(verdict, ClauseProof):
+            return self._proof_result(verdict, doc=doc, category=category, priority=priority, checked_versions=checked_versions)
         verdict = replace(
             verdict,
             diagnostic_points=tuple(
@@ -222,7 +244,7 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
 @overload
 def clause(
     identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, read: Callable[[Original, GroupContextInput], AbstractContextManager[tuple[_F, Finish] | Verdict]]
-) -> Callable[[Callable[[_F], Verdict]], Clause]: ...
+) -> Callable[[Callable[[_F], CheckResult]], Clause]: ...
 
 
 def clause(identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, read=None):
@@ -232,7 +254,7 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
         if read is None:
             return Clause(identifier, title, formats, check)
 
-        def check_original(doc: Original, batch: GroupContextInput) -> Verdict:
+        def check_original(doc: Original, batch: GroupContextInput) -> CheckResult:
             from documents.ai import AIError
             from documents.model_access import ModelUnavailable
             from fitz import FileDataError
@@ -255,7 +277,7 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
                     # Keep executor classification and redact exception text, which can include original data.
                     logger.error("Clause %s: %s", identifier, type(exc).__name__)
                     raise
-                return finish(decision)
+                return decision if isinstance(decision, ClauseProof) else finish(decision)
 
         return Clause(identifier, title, formats, check_original)
 
