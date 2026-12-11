@@ -348,9 +348,6 @@ class ReportTableReads(TableRead):
     def unavailable(self, *kinds: str) -> bool:
         return has_unavailable_counterpart(self.batch, kinds, customer="UAES")
 
-    def inventory(self) -> None:
-        self.scope.record_execution()
-
     def named(self, place: str) -> str:
         return self.facts.named(place)
 

@@ -58,7 +58,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
     if isinstance(regions, LocateIssue):
         # Only a missing table observed on a fully readable original is a defect.
         if regions.state == "error":
-            raise ClauseReadError(regions.reason, reads.evidence, scope=reads.scope)
+            raise ClauseReadError(regions.reason, reads.evidence, checks_performed=len(reads.sources))
         if regions.state == "absent":
             content_failed = True
             scope = tuple(reads.record(area, inspected) for area, inspected in form.search_areas)
@@ -132,7 +132,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
     elif failure:
         reason = "供应商签署栏的签字和印章未能读取：" + failure.message
         if failure.status == "ERR" and not any(isinstance(outcome, Violated) for outcome in outcomes):
-            raise ClauseReadError(f"{_CONTENT_PASSED}；{reason}" if content_passed else reason, reads.evidence, scope=reads.scope)
+            raise ClauseReadError(f"{_CONTENT_PASSED}；{reason}" if content_passed else reason, reads.evidence, checks_performed=len(reads.sources))
         outcomes.append(_gap("signature-read", "供应商签署栏的签字和印章", reason, read))
     elif unknown:
         outcomes.append(_gap("supplier-unverified", "供应商签署栏", "尚未核实" + "、".join(unknown), read))

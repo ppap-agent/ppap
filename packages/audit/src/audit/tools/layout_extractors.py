@@ -342,9 +342,29 @@ def _header_match(grid: WorksheetFacts, labels: Sequence[tuple[int, int, str]], 
     return False, None
 
 
-def _failure(title: str, reason: str, searched: EvidenceSource, header_sources: dict[str, EvidenceSource]) -> tuple[tuple[DetailRow, ...], dict[str, EvidenceSource], ReadScope]:
-    gap = _gap(f"{title}!表头", "明细表表头", reason, (searched,))
-    return (), header_sources, ReadScope(total=0, checked=0, unread=(gap,), searched_sources=(searched,))
+class MissingTableHeader(UnreadGap):
+    """Rows cannot bind because the complete header search proved that a required column is absent."""
+
+
+def _failure(
+    grid: WorksheetFacts, reason: str, searched: EvidenceSource, headers: dict[str, EvidenceSource], *, ambiguous: bool = False
+) -> tuple[tuple[DetailRow, ...], dict[str, EvidenceSource], ReadScope]:
+    sources = (searched,)
+    kind = UnreadGap
+    if not ambiguous:
+        loc = searched.locator
+        assert isinstance(loc, ExcelRange)
+        area = CellRange(f"{loc.start}:{loc.end}")
+        for row, col in area.cells:
+            fact = grid.read(row, col)
+            if isinstance(fact, Unread):
+                reason = fact.reason
+                sources = (fact.source,) if fact.source else (searched,)
+                break
+        else:
+            kind = MissingTableHeader
+    gap = kind(point_id=f"{grid.sheet.title}!表头", scope_label="明细表表头", reason=reason, sources=sources)
+    return (), headers, ReadScope(total=0, checked=0, unread=(gap,), searched_sources=(searched,))
 
 
 def scan_detail_rows(
@@ -407,7 +427,7 @@ def scan_detail_rows(
 
     if best is None:
         searched = grid.region(1, 1, min(grid.max_row, header_max_row + band - 1), last_col)
-        return _failure(title, f"工作表“{title}”前{header_max_row}行未找到明细表头", searched, {})
+        return _failure(grid, f"工作表“{title}”前{header_max_row}行未找到明细表头", searched, {})
     _, start, found = best
     searched_header = grid.region(start, 1, start + band - 1, last_col)
 
@@ -428,7 +448,7 @@ def scan_detail_rows(
     if missing or duplicated:
         parts = [f"缺少必需列{'、'.join(missing)}"] if missing else []
         parts += [f"必需列{'、'.join(duplicated)}在表头出现多处"] if duplicated else []
-        return _failure(title, f"工作表“{title}”表头未能确定：" + "；".join(parts), searched_header, header_sources)
+        return _failure(grid, f"工作表“{title}”表头未能确定：" + "；".join(parts), searched_header, header_sources, ambiguous=bool(duplicated))
 
     data_start = start + band
     header_scope = ReadScope(total=1, checked=1, unread=(), searched_sources=(searched_header,))

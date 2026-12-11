@@ -294,6 +294,36 @@ def test_annual_requirement_defects_are_proved(tmp_path, number, book, fragment)
     assert item.status == "NG" and fragment in item.suggestions, item.suggestions
 
 
+@pytest.mark.parametrize(("second_frequency", "status"), [(None, "UNABLE"), ("每年", "UNABLE"), ("每月", "NG")])
+def test_annual_unread_frequency_is_not_a_missing_row(tmp_path, second_frequency, status):
+    rows = {11: [*GOOD_TEST_ROW[:-1], "=1+1"]}
+    if second_frequency:
+        rows[12] = [*GOOD_TEST_ROW[:-1], second_frequency]
+    item = run("L16", 2, annual(rows), tmp_path)
+
+    assert item.status == status
+    assert item.proof is not None
+    points = item.proof.proof_points()
+    assert any(p.kind == "unread_gap" and any(getattr(s.locator, "cell", None) == "F11" for s in p.sources) for p in points)
+    assert not any(p.kind == "scope_defect" for p in points)
+    assert [p.source.locator.cell for p in points if p.kind == "target_defect"] == (["F12"] if status == "NG" else [])
+
+
+def test_capacity_known_bad_yield_remains_a_counterexample_with_another_unread_row(tmp_path):
+    book = capacity(良率=0.5)
+    sheet = book.active
+    sheet.append([cell.value for cell in sheet[5]])
+    sheet["G6"] = "=1+1"
+
+    item = run("L14", 4, book, tmp_path)
+    assert item.status == "NG"
+    points = item.proof.proof_points()
+    defects = [p for p in points if p.kind == "scope_defect"]
+    assert len(defects) == 1 and defects[0].scope.is_complete
+    assert "G5" in [getattr(s.locator, "cell", None) for s in defects[0].sources]
+    assert any(p.kind == "unread_gap" for p in points)
+
+
 def test_annual_rows_after_a_gap_and_slash_content_are_judged_by_their_own_values(tmp_path):
     gap = annual({11: GOOD_TEST_ROW, 20: [2, "盐雾试验", "48h", "GB/T 10125", "3", "每两年"]})
     slash = annual({11: [1, "盐雾试验", "48h", "/", "3", "每年"]})
@@ -509,3 +539,103 @@ def test_psw_disposition_dates_and_comments_do_not_borrow_other_fields(tmp_path)
     workbook = psw(disposition=conditional)
     workbook["PSW"]["H79"], workbook["PSW"]["C80"] = "供方联系人", "下一行的文字"
     assert run("L17", 10, workbook, tmp_path).status == "NG"
+
+
+@pytest.mark.parametrize(("heading", "expected"), [("数量备注", "NG"), ("#DIV/0!", "UNABLE"), ("=1+1", "UNABLE"), ("产出数量", "UNABLE")])
+def test_capacity_missing_column_requires_a_readable_unambiguous_header(tmp_path, heading, expected):
+    workbook = capacity()
+    sheet = workbook.active
+    sheet.cell(4, CAPACITY_HEADERS.index("良率") + 1, heading)
+    assert run("L14", 4, workbook, tmp_path).status == expected
+
+
+@pytest.mark.parametrize("number", [2, 4, 5, 6])
+@pytest.mark.parametrize(("line", "expected"), [("#DIV/0!", "UNABLE"), (" ", "PASS"), ("OP10", "NG")])
+def test_l14_checks_only_rows_with_a_read_process_name(tmp_path, number, line, expected):
+    workbook = capacity()
+    sheet = workbook.active
+    sheet.append([cell.value for cell in sheet[5]])
+    sheet["A6"] = "OP20"
+    # The first row has bad inputs for each formula and a blank mandatory field.
+    sheet["A5"], sheet["E5"], sheet["O5"], sheet["C5"] = line, 0, 1, None
+    item = run("L14", number, workbook, tmp_path)
+    assert item.status == expected
+    if expected == "NG" and number != 2:
+        defect = next(outcome.defect for outcome in item.proof.outcomes if outcome.kind == "violated")
+        assert "A5" in [source.locator.cell for source in defect.sources]
+
+
+@pytest.mark.parametrize(
+    ("number", "line", "map_anchor", "expected"), [(2, None, True, "NG"), (4, None, True, "PASS"), (4, "OP10", True, "NG"), (2, "OP10", False, "UNABLE"), (4, "OP10", False, "UNABLE")]
+)
+def test_l14_pdf_requires_original_process_evidence(tmp_path, monkeypatch, native_table_pdf, number, line, map_anchor, expected):
+    from documents.contracts import ConversionArtifact
+
+    workbook = capacity(良率=0.5)
+    sheet = workbook.active
+    sheet["A5"] = line
+    pdf = tmp_path / "original.pdf"
+    regions = native_table_pdf(pdf, sheet.values)
+    if not map_anchor:
+        del regions["A5"]
+        sheet["A5"] = None
+    converted = tmp_path / "converted.xlsx"
+    workbook.save(converted)
+    workbook.close()
+    monkeypatch.setattr(
+        "documents.conversion.pipeline.convert_pdf_to_excel_auto",
+        lambda *_args, **_opts: ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="fixture", cell_regions={0: regions}),
+    )
+    assert run_file("L14", number, pdf).status == expected
+
+
+@pytest.mark.parametrize("width", [16, 60])
+@pytest.mark.parametrize("has_image", [False, True])
+def test_missing_annual_header_requires_a_readable_original_region(tmp_path, width, has_image):
+    from io import BytesIO
+
+    from openpyxl.drawing.image import Image as Drawing
+    from PIL import Image
+
+    book = Workbook()
+    book.active.title = "表格"
+    book.active.cell(200, width, "结束")
+    if has_image:
+        data = BytesIO()
+        Image.new("RGB", (20, 20)).save(data, "PNG")
+        data.seek(0)
+        book.active.add_image(Drawing(data), "C3")
+    item = run("L16", 2, book, tmp_path)
+    assert item.status == ("UNABLE" if has_image else "NG")
+
+
+@pytest.mark.parametrize(("number", "expected_if_empty"), [(2, "NG"), (4, "PASS")])
+@pytest.mark.parametrize("drawn", [False, True])
+def test_l14_empty_process_column_must_be_readable_in_the_original(tmp_path, number, expected_if_empty, drawn):
+    from io import BytesIO
+
+    from openpyxl.drawing.image import Image as Drawing
+    from PIL import Image
+
+    book = capacity()
+    sheet = book.active
+    sheet.delete_rows(5)
+    sheet["X6"] = "备注"
+    if drawn:
+        data = BytesIO()
+        Image.new("RGB", (14, 12)).save(data, "PNG")
+        data.seek(0)
+        sheet.add_image(Drawing(data), "A5")
+    assert run("L14", number, book, tmp_path).status == ("UNABLE" if drawn else expected_if_empty)
+
+
+def test_l14_a_named_bad_process_survives_an_unread_neighbor(tmp_path):
+    workbook = capacity(良率=0.5)
+    sheet = workbook.active
+    sheet.append([cell.value for cell in sheet[5]])
+    sheet["A5"], sheet["A6"] = "#DIV/0!", "OP20"
+    item = run("L14", 4, workbook, tmp_path)
+    assert item.status == "NG" and item.proof.scope.unread
+    defects = [outcome.defect for outcome in item.proof.outcomes if outcome.kind == "violated"]
+    assert len(defects) == 1
+    assert {s.locator.cell for s in defects[0].sources} == {"A6", "E6", "F6", "G6"}

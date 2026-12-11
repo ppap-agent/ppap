@@ -10,7 +10,6 @@ from audit.checker_lib.nio.proof_shard_c import (
     PFMEA_FLOW_FIELDS,
     PFMEA_HEADINGS,
     PFMEA_SELF_FIELDS,
-    Cell,
     LocatedRow,
     Proof,
     Rows,
@@ -35,12 +34,11 @@ from audit.checker_lib.nio.proof_shard_c import (
     span,
     workbook,
 )
-from audit.clauses import Original, PreparedProof, clause
+from audit.clauses import Original, PreparedProof, clause, quote_clause
 from audit.contracts import GroupContextInput
-from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.proofs import ClauseProof, ConditionalCriterion, NonEmptyExpect
-from audit.tools.audit_ir import Read, check_pfmea_score, check_scalar
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, unique_point_id, violated_equals
+from audit.tools.audit_ir import Read, Unread, check_pfmea_score, check_scalar
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, check_calendar_day, unique_point_id
 from audit.tools.measurement_formula import ScoreOperands
 from audit.tools.pfmea_scores import PfmeaScoreFormula
 
@@ -71,32 +69,6 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
         return proof.finish()
 
 
-def _date_comparison(proof: Proof, label: str, actual: Cell, expected: Cell, endpoint: str) -> None:
-    if actual.unread or expected.unread:
-        proof.gap(f"“{label}”或变更履历中{endpoint}修订日期无法确认", actual.source, expected.source)
-        return
-    actual_date = normalize_excel_date(actual.text)
-    expected_date = normalize_excel_date(expected.text)
-    if not actual_date or not expected_date:
-        proof.miss(f"“{label}”或变更履历中{endpoint}修订日期为空或不是有效日期", actual.source, expected.source)
-    elif actual_date != expected_date:
-        proof.outcomes.append(
-            violated_equals(
-                proof.carrier,
-                point_id=unique_point_id(proof.points, "date"),
-                field=label,
-                source=actual.source,
-                authority_value=expected.text,
-                authority_source=expected.source,
-                authority_role=f"变更履历中{endpoint}修订日期",
-                rule_text=proof.rule_text,
-                preferred_quotes=(label,),
-            )
-        )
-    else:
-        proof.met(actual.source, expected.source)
-
-
 @clause("N02:2", formats=STANDARD_TABLE_FORMATS)
 def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     with read_clause(doc, batch, "N02:2", PFMEA, "PFMEA开始日期和修订日期应分别与变更履历首、末行修订日期一致") as proof:
@@ -113,7 +85,12 @@ def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
             proof.miss("变更履历工作表中缺少修订日期列", span(carrier, history))
             return proof.finish()
         header_row, column = date_label
-        dates = [value for number in range(header_row + 1, history.max_row + 1) if (value := cell(carrier, history, number, column)).unread or value.present()]
+        dates = []
+        for number in range(header_row + 1, history.max_row + 1):
+            value = cell(carrier, history, number, column)
+            observed = carrier.translate_fact(Unread("履历日期无法读取", value.source) if value.unread else Read(value.raw, value.source))
+            if isinstance(observed, Unread) or isinstance(observed, Read) and value.present():
+                dates.append(observed)
         if not dates:
             proof.miss("变更履历工作表中修订日期列无有效数据", span(carrier, history, left=column, right=column))
             return proof.finish()
@@ -122,7 +99,21 @@ def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
             if actual is None:
                 proof.miss(f"PFMEA工作表中缺少“{label}”字段", span(carrier, sheet))
             else:
-                _date_comparison(proof, label, actual, expected, endpoint)
+                # This template also allows a date after its own label in one cell.
+                prefix, separator, suffix = actual.source.excerpt.replace("：", ":").partition(":")
+                inline = prefix.strip() if separator and suffix.strip() == actual.text and any(key in normalize_key(prefix) for key in PFMEA_HEADINGS[label]) else None
+                target = Unread("表头日期无法读取", actual.source) if actual.unread else Read(actual.raw, actual.source, inline_label=inline)
+                checked = check_calendar_day(
+                    carrier,
+                    target,
+                    expected,
+                    point_id=unique_point_id(proof.points, "date"),
+                    field=label,
+                    authority_role=f"变更履历中{endpoint}修订日期",
+                    rule_text=quote_clause(proof.rule_text, label),
+                )
+                proof.outcomes.extend(checked.outcomes)
+                proof.target_checks.extend(checked.target_checks)
         return proof.finish()
 
 

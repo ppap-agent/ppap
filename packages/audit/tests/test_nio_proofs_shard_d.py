@@ -155,21 +155,22 @@ def test_n14_converted_table_rows_that_cannot_be_read_stay_unable(tmp_path, clau
     assert run(clause, path).status == "UNABLE"
 
 
-def test_n14_pdf_is_read_through_its_converted_table_and_cites_the_pdf(tmp_path, monkeypatch, native_table_pdf):
+@pytest.mark.parametrize(("line", "expected"), [("注塑", "NG"), (None, "UNABLE")])
+def test_n14_pdf_is_read_through_its_converted_table_and_cites_the_pdf(tmp_path, monkeypatch, native_table_pdf, line, expected):
     import fitz
 
     pdf = tmp_path / "original.pdf"
-    with closing(load_workbook(capacity(tmp_path, title="table_1", **{"良率": 0.5}))) as book:
+    with closing(load_workbook(capacity(tmp_path, title="table_1", **{"良率": 0.5, "线体/工序类别": line}))) as book:
         regions = native_table_pdf(pdf, book.active.values)
 
     def convert(file_ref, *, enable_cache=True):
-        fresh = capacity(tmp_path, title="table_1", **{"良率": 0.5})
+        fresh = capacity(tmp_path, title="table_1", **{"良率": 0.5, "线体/工序类别": line})
         return ConversionArtifact(success=True, xlsx_path=str(fresh), strategy_used="mock_pdf", cell_regions={0: regions}, temp_files=[])
 
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     item = n14.yield_is_qualified_over_output(Original(VERSION, pdf))
 
-    assert item.status == "NG"
+    assert item.status == expected
     assert item.evidence is not None and item.evidence.source_format == "pdf" and item.evidence.conversion_strategies == ("mock_pdf",)
 
     unmapped_pdf = tmp_path / "unmapped.pdf"
@@ -686,3 +687,64 @@ def test_n17_pdf_requires_a_signature_image_in_the_authorized_field(tmp_path, mo
         (defect,) = [point.defect for point in result.proof.outcomes if point.kind == "violated"]
         assert defect.sources[0].locator.page == 1
         assert defect.sources[0].locator.region[2] <= 350
+
+
+@pytest.mark.parametrize(("anchor", "expected"), [("注塑", "NG"), ("#DIV/0!", "UNABLE")])
+def test_n14_yield_needs_a_known_row_but_not_an_unrelated_row(tmp_path, anchor, expected):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "产能测试及评估"
+    sheet.append(["线体/工序类别", "合格品数", "产出数量", "良率"])
+    sheet.append([anchor, 9, 10, 1])
+    sheet.append(["涂装", "#DIV/0!", 10, 1])
+    item = run(n14.yield_is_qualified_over_output, save(tmp_path, workbook))
+    assert item.status == expected
+    assert item.proof.scope.unread
+    if expected == "NG":
+        defect = next(outcome.defect for outcome in item.proof.outcomes if outcome.kind == "violated")
+        assert {s.locator.cell for s in defect.sources} == {"A2", "B2", "C2", "D2"}
+
+
+def test_n17_a_project_after_the_scan_limit_is_not_an_empty_delivery_list(tmp_path):
+    path = psw(tmp_path, delivery=[])
+    workbook = load_workbook(path)
+    sheet = workbook["生产件批准交付物文件清单"]
+    sheet["A5001"] = "尺寸报告"
+    sheet["B5001"] = "报告.xlsx"
+    item = run(n17.deliverables_have_attachments, save(tmp_path, workbook))
+    assert item.status == "UNABLE"
+    assert not any(outcome.kind == "violated" for outcome in item.proof.outcomes)
+
+
+def test_n15_an_open_issue_requires_one_read_description(tmp_path):
+    clause = n15.open_status_has_issue_description
+    only_unread = run(clause, issues(tmp_path, status="No", rows=[["#DIV/0!"]]))
+    assert only_unread.status == "UNABLE"
+    described = run(clause, issues(tmp_path, status="No", rows=[["#DIV/0!"], ["划痕"]]))
+    assert described.status == "PASS"
+
+
+def test_n16_a_known_invalid_quantity_is_independent_of_an_unread_quantity(tmp_path):
+    item = run(n16.sample_quantity_has_a_digit, annual(tmp_path, samples=["若干", "#DIV/0!"]))
+    assert item.status == "NG"
+    assert item.proof.scope.unread
+    assert [s.locator.cell for s in next(outcome.defect for outcome in item.proof.outcomes if outcome.kind == "violated").sources] == ["C6"]
+
+
+@pytest.mark.parametrize(("heading", "expected"), [("数量备注", "NG"), ("#DIV/0!", "UNABLE"), ("=1+1", "UNABLE"), ("产出数量", "UNABLE")])
+def test_n14_missing_column_requires_a_readable_unambiguous_header(tmp_path, heading, expected):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "产能测试及评估"
+    sheet.append(["线体/工序类别", "合格品数", "产出数量", heading])
+    sheet.append(["注塑", 9, 10, 1])
+    assert run(n14.yield_is_qualified_over_output, save(tmp_path, workbook)).status == expected
+
+
+def test_independent_blanks_in_a_known_row_survive_another_unread_field(tmp_path):
+    capacity_result = run(n14.capacity_rows_filled, capacity(tmp_path, **{"合格品数": "#DIV/0!", "良率": None}))
+    issue_result = run(n15.corrective_actions_complete_and_current, issues(tmp_path, rows=[["划痕", None, "#DIV/0!", "张三", "Yes"]]))
+    for result in (capacity_result, issue_result):
+        assert result.status == "NG"
+        assert result.proof.scope.unread
+        assert any(outcome.kind == "violated" and outcome.defect.kind == "target_defect" for outcome in result.proof.outcomes)

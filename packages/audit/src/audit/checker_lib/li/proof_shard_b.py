@@ -26,7 +26,6 @@ from openpyxl.worksheet.worksheet import Worksheet
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.checkers.document_visual_checks import fixture_pdf_proof
-from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, FileSpan, PdfPage
 from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
@@ -144,49 +143,6 @@ def header_failure(scope: ReadScope) -> UnreadGap | None:
     return next((gap for gap in scope.unread if gap.point_id.endswith("!表头")), None)
 
 
-# ── Verifiable sources ────────────────────────────────────────────────────────────────────────────
-
-_RANGE_READ_LIMIT = 4096
-
-
-def sane_source(carrier: CarrierWorkbook, source: EvidenceSource) -> EvidenceSource:
-    """A source the host can re-read: a worksheet range holding a cell it cannot observe (a picture over it) is cited at its first cell."""
-    cited = carrier.translate_source(source)
-    locator = cited.locator
-    if not isinstance(locator, ExcelRange) or carrier.source_format not in {"xlsx", "xlsm", "xls"}:
-        return cited
-    first_row, first_col = _cell_position(locator.start)
-    last_row, last_col = _cell_position(locator.end)
-    if (last_row - first_row + 1) * (last_col - first_col + 1) > _RANGE_READ_LIMIT:
-        return cited
-    try:
-        observed = resolve(carrier.doc.snapshot, locator)
-    except ValueError:
-        observed = None
-    if observed is not None and observed.known:
-        return cited
-    start = ExcelCell(sheet=locator.sheet, cell=locator.start)
-    try:
-        head = resolve(carrier.doc.snapshot, start)
-    except ValueError:
-        head = None
-    if head is not None and head.known:
-        return EvidenceSource(file_version_id=cited.file_version_id, kind="structure", locator=start, excerpt="\n".join(head.values)[:500])
-    return EvidenceSource(file_version_id=cited.file_version_id, kind="structure", locator=FileSpan())
-
-
-def _cell_position(address: str) -> tuple[int, int]:
-    from openpyxl.utils.cell import coordinate_to_tuple
-
-    return coordinate_to_tuple(address)
-
-
-def sane_scope(carrier: CarrierWorkbook, scope: ReadScope) -> ReadScope:
-    unread = tuple(gap.model_copy(update={"sources": tuple(dict.fromkeys(sane_source(carrier, source) for source in gap.sources))}) for gap in scope.unread)
-    searched = tuple(dict.fromkeys(sane_source(carrier, source) for source in scope.searched_sources))
-    return scope.model_copy(update={"unread": unread, "searched_sources": searched})
-
-
 # ── Proof builder ─────────────────────────────────────────────────────────────────────────────────
 
 
@@ -204,11 +160,8 @@ class Builder:
     def pid(self, base: str) -> str:
         return unique_point_id(self.seen, base)
 
-    def scope(self, scope: ReadScope) -> ReadScope:
-        return sane_scope(self.carrier, scope)
-
     def sources(self, sources: Iterable[EvidenceSource | None]) -> tuple[EvidenceSource, ...]:
-        return tuple(dict.fromkeys(sane_source(self.carrier, source) for source in sources if source is not None))
+        return tuple(dict.fromkeys(self.carrier.translate_source(source) for source in sources if source is not None))
 
     def add_scope(self, scope: ReadScope | None) -> None:
         if scope is not None:
@@ -218,12 +171,12 @@ class Builder:
         self.witnesses.extend(source for source in sources if source is not None)
 
     def gap(self, base: str, label: str, reason: str, sources: Iterable[EvidenceSource | None] = ()) -> None:
-        self.outcomes.append(undetermined_unread(self.carrier, point_id=self.pid(base), scope_label=label, reason=reason, sources=self.sources(sources)))
+        self.outcomes.append(undetermined_unread(self.carrier, point_id=self.pid(base), scope_label=label, reason=reason, sources=tuple(s for s in sources if s is not None)))
 
     def scope_gaps(self, scope: ReadScope) -> None:
         """Rows and cells the reader could not observe stay open gaps on this clause."""
         for item in scope.unread:
-            self.outcomes.append(undetermined_unread(self.carrier, point_id=self.pid(item.point_id), scope_label=item.scope_label, reason=item.reason, sources=self.sources(item.sources)))
+            self.outcomes.append(undetermined_unread(self.carrier, point_id=self.pid(item.point_id), scope_label=item.scope_label, reason=item.reason, sources=item.sources))
 
     def violation(self, base: str, requirement: str, observation: str, sources: Sequence[EvidenceSource] = (), *, quotes: Sequence[str] = (), scope: ReadScope | None = None) -> None:
         self.outcomes.append(
@@ -235,7 +188,7 @@ class Builder:
                 rule_text=self.rule_text,
                 preferred_quotes=quotes,
                 sources=self.sources(sources),
-                scope=self.scope(scope) if scope is not None else None,
+                scope=self.carrier.translate_scope(scope) if scope is not None else None,
             )
         )
 
@@ -258,7 +211,7 @@ class Builder:
                     blank_tokens=tokens,
                     rule_text=self.rule_text,
                     preferred_quotes=quotes,
-                    scope=self.scope(scope) if scope is not None else None,
+                    scope=self.carrier.translate_scope(scope) if scope is not None else None,
                 )
             )
             return False
@@ -279,7 +232,7 @@ class Builder:
                 case_insensitive=case_insensitive,
                 rule_text=self.rule_text,
                 preferred_quotes=quotes,
-                scope=self.scope(scope) if scope is not None else None,
+                scope=self.carrier.translate_scope(scope) if scope is not None else None,
             )
         )
         return False
@@ -292,7 +245,7 @@ class Builder:
         joined = join_scopes(*self.scopes, scope) if (self.scopes or scope is not None) else None
         if joined is not None and joined.total == 0 and not joined.empty_basis:
             joined = ReadScope(total=1, checked=1, searched_sources=joined.searched_sources)
-        return finish_carrier(self.carrier, outcomes, scope=self.scope(joined) if joined is not None else None)
+        return finish_carrier(self.carrier, outcomes, scope=joined)
 
 
 @contextmanager
@@ -542,7 +495,7 @@ def _date_pair_check(builder: Builder, row: DetailRow, scope: ReadScope, start_r
             continue
         value = parse_date(fact.raw)
         if value is None:
-            builder.violation(f"r{row.row_index}:{role}", f"“{role}”须写成可识别的日期", f"{_label(row, role)}为“{written(fact.raw)}”，不是可识别的日期", (fact.source,), quotes=quotes, scope=scope)
+            builder.violation(f"r{row.row_index}:{role}", f"“{role}”须写成可识别的日期", f"{_label(row, role)}为“{written(fact.raw)}”，不是可识别的日期", (fact.source,), quotes=quotes)
             continue
         builder.witness(fact.source)
         parsed[role] = value
@@ -674,12 +627,12 @@ class Cells:
     def source(self, row: int, col: int) -> EvidenceSource:
         top, left = self.anchor(row, col)
         locator = ExcelCell(sheet=self.sheet.title, cell=ref(top, left))
-        return sane_source(self.carrier, EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=locator, excerpt=self.text(top, left)[:500]))
+        return self.carrier.translate_source(EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=locator, excerpt=self.text(top, left)[:500]))
 
     def region(self, first_row: int, first_col: int, last_row: int, last_col: int) -> EvidenceSource:
         last_row, last_col = min(max(1, last_row), self.max_row), min(max(1, last_col), self.max_col)
         locator = ExcelRange(sheet=self.sheet.title, start=ref(max(1, first_row), max(1, first_col)), end=ref(last_row, last_col))
-        return sane_source(self.carrier, EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=locator))
+        return self.carrier.translate_source(EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=locator))
 
     def labelled(self, aliases: Sequence[str], *, rows: int, cols: int, contains: bool = False, lines: bool = False) -> list[tuple[int, int]]:
         """Anchors of the cells whose text is (or, with ``contains``, includes) one alias, in reading order.
@@ -999,7 +952,7 @@ def _check_report_fields(builder: Builder, grid: Cells, quotes: Sequence[str]) -
                 source=fact.source,
                 rule_text=builder.rule_text,
                 preferred_quotes=("“结论”（“NA”“N/A”或只有“认可状态及后续是否有行动措施”提示文字视为空）",) + tuple(quotes),
-                scope=builder.scope(scope),
+                scope=builder.carrier.translate_scope(scope),
                 observation=f"“结论”为“{fact.source.excerpt.strip() or '空白'}”，只有提示文字或NA，未填写有效结论",
             )
         )

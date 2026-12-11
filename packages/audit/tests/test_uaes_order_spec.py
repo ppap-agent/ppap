@@ -231,7 +231,6 @@ def test_read_error_cannot_hide_an_independently_proved_signing_defect(tmp_path,
                 failure="后续识读失败",
             ),
             reads.evidence,
-            reads.scope,
         )
 
     monkeypatch.setattr("audit.checkers.uaes.U14.checker.read_signatures", read)

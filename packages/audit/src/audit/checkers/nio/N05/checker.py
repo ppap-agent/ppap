@@ -107,8 +107,11 @@ def _characteristics(proof: Proof, category: str) -> ClauseProof | PreparedProof
     for row in _detail(proof, required=required, roles=roles, anchors=_CHARACTERISTIC_ANCHORS, inherit=roles):
         kind, characteristic = (result_cell(row.fields[key]) for key in (type_label, char_label))
         assert kind is not None and characteristic is not None
-        if kind.unread:
-            proof.gap(f"“{type_label}”无法确认", kind.source)
+        if characteristic.present():
+            proof.met(characteristic.source)
+        elif kind.unread:
+            sources = (kind.source, characteristic.source) if characteristic.unread else (kind.source,)
+            proof.gap(f"“{type_label}”无法确认，不能确定同行是否需要填写“{char_label}”", *sources)
         elif kind.present():
             proof.empty(char_label, characteristic)
         else:

@@ -77,8 +77,6 @@ def _anchored_cell(ctx: RuleContext, ws: Any, row_index: int, col_index: int) ->
 
 def _remember_cell(ctx: RuleContext, ws: Any, cell: Any, *, allow_unresolved: bool = False) -> Any:
     unreadable = getattr(cell, "data_type", None) == "e"
-    if unreadable:
-        ctx.note_unreadable_cell()
     version = ctx.version_for_worksheet(ws)
     workbook = getattr(ws, "parent", None)
     if workbook is ctx.workbook or version:
@@ -143,7 +141,6 @@ class _RecordMixin:
         return value in _RecordMixin._token_set(tokens)
 
     def value(self, column_name: str, compact: bool = False) -> Any:
-        self.ctx.record_execution()
         raw = self.cell(column_name).value
         if not compact:
             return raw
@@ -193,7 +190,6 @@ class Row(_RecordMixin):
         return str(self.ws.title)
 
     def observation(self, column_name: str) -> Observation:
-        self.ctx.record_execution()
         column = self._resolved_column(column_name, strict=False)
         if column is None:
             return Observation("missing", None)
@@ -334,11 +330,9 @@ class Field:
         return self.ctx.resource.fields[self.field_name]
 
     def exists(self) -> bool:
-        self.ctx.record_execution()
         return self.resolved is not None
 
     def observation(self) -> Observation:
-        self.ctx.record_execution()
         if self.resolved is None or self.resolved.value_row is None or self.resolved.value_col is None:
             return Observation("missing", None)
         return _observe_cell(
@@ -348,7 +342,6 @@ class Field:
         )
 
     def value(self, compact: bool = False) -> Any:
-        self.ctx.record_execution()
         if self.resolved is None:
             return "" if compact else None
         if self.resolved.value_row is None or self.resolved.value_col is None:
@@ -616,24 +609,18 @@ class Section:
             return False
 
         start_row = max(column.data_start_row for column in scan_columns.values()) if direction == "down" else min(column.data_start_row for column in scan_columns.values())
-        finished = False
-        try:
-            for row_index in resolver.iter_anchor_rows(
-                self.ctx.ops,
-                section_spec,
-                self.resolved.ws,
-                anchor_col=anchor_col.header_col,
-                start_row=start_row,
-                anchor_is_filled=lambda row_idx: any(_anchor_filled(row_idx, column) for column in anchor_cols),
-                stop_row_predicate=(_row_hits_stop_marker if normalized_stop_markers else None),
-            ):
-                if _row_is_repeated_header(row_index):
-                    continue
-                yield Row(self.ctx, self.resolved.ws, columns, row_index, self.resolved)
-            finished = True
-        finally:
-            if not finished:
-                self.ctx.note_unresolved("扫描未完成，未扫描部分不能当成已检查")
+        for row_index in resolver.iter_anchor_rows(
+            self.ctx.ops,
+            section_spec,
+            self.resolved.ws,
+            anchor_col=anchor_col.header_col,
+            start_row=start_row,
+            anchor_is_filled=lambda row_idx: any(_anchor_filled(row_idx, column) for column in anchor_cols),
+            stop_row_predicate=(_row_hits_stop_marker if normalized_stop_markers else None),
+        ):
+            if _row_is_repeated_header(row_index):
+                continue
+            yield Row(self.ctx, self.resolved.ws, columns, row_index, self.resolved)
 
     def rows(
         self,
@@ -741,7 +728,6 @@ class Cell:
         ).value
 
     def value(self, compact: bool = False) -> Any:
-        self.ctx.record_execution()
         raw = self._raw_value()
         if not compact:
             return raw
@@ -762,7 +748,6 @@ class Cell:
         return self.ctx.ops.is_filled(self._raw_value())
 
     def exact(self, expected: str, *, case_insensitive: bool = True, compact: bool = False) -> bool:
-        self.ctx.record_execution()
         return _text_exact_match(
             self._raw_value(),
             expected,

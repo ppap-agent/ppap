@@ -140,6 +140,23 @@ def test_pfmea_ambiguous_lesson_is_relevant_only_in_the_citation_scope(tmp_path,
     assert ("笼统的经验表述" in result.suggestions) == header
 
 
+@pytest.mark.parametrize(("later_operation", "expected"), [(False, "UNABLE"), (True, "NG")])
+def test_pfmea_covers_later_flow_steps_after_an_unreadable_number(tmp_path, later_operation, expected):
+    flow_rows = [["STP工序号", "过程描述\nProcess description"], ["57", "压接"], ["代号待核", "超声探伤"]]
+    if later_operation:
+        flow_rows.append(["80", "喷漆"])
+    flow = write_book(tmp_path / "flow.xlsx", ("过程流程图", flow_rows))
+    pfmea = write_book(
+        tmp_path / "analysis.xlsx",
+        ("PFMEA", [["工序号", "项目/功能", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度"], ["57", "压接", "偏移", "定位", 5, 3, 4]]),
+    )
+    item = checked(cover_by_number_and_name, pfmea, batch("过程流程图", flow))
+    assert item.status == expected, item.suggestions
+    assert any("第3行" in gap.reason and "超声探伤" in gap.reason for gap in item.proof.scope.unread)
+    if later_operation:
+        assert any("喷漆" in o.defect.observation for o in item.proof.outcomes if o.kind == "violated")
+
+
 @pytest.mark.parametrize(("taken", "priority", "expected"), [("已完成设计变更", "H", "PASS"), ("调整夹具，无设计变更", "H", "NG"), ("已完成设计变更", "H/L", "NG"), ("拟修改设计", "H", "UNABLE")])
 def test_actual_change_and_single_action_priority(tmp_path, taken, priority, expected):
     headers = ["潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "探测\nDetect", "行动优先级", "建议措施", "责任人/目标完成日期", "采取的措施", "S", "O", "D"]
@@ -246,6 +263,23 @@ def test_controlled_code_and_legend_across_native_sheets(tmp_path, code, expecte
     second = [header, ["20", "DX", "压接"]]
     result = checked(compare_symbols, write_book(tmp_path / "flow.xlsx", ("过程流程图A", rows), ("过程流程图B", second)))
     assert result.status == expected, result.suggestions
+
+
+@pytest.mark.parametrize(("middle", "last_code", "expected"), [("备注", "XY", "NG"), ("备注", "PQ", "PASS"), ("注塑", "PQ", "UNABLE")])
+def test_flow_symbol_search_reads_beyond_a_note_or_unclassified_step(tmp_path, middle, last_code, expected):
+    rows = [
+        ["STP工序号", "过程分类代码", "过程描述\nProcess description"],
+        ["10", "PQ", "成品检验"],
+        [middle, "", "交接班说明" if middle == "备注" else "成型"],
+        ["20", last_code, "成品检验"],
+        ["注释Notes", "受控制图标准 DOC-77", "PQ＝□检验；DX＝○加工"],
+    ]
+    result = checked(compare_symbols, write_book(tmp_path / "flow.xlsx", ("过程流程图", rows)))
+    assert result.status == expected, result.suggestions
+    if expected == "NG":
+        assert any("XY" in o.defect.observation and "工序20" in o.defect.observation for o in result.proof.outcomes if o.kind == "violated")
+    if expected == "UNABLE":
+        assert any("第3行" in gap.reason and "注塑" in gap.reason for gap in result.proof.scope.unread)
 
 
 @pytest.mark.parametrize(("complete", "expected"), [(False, "UNABLE"), (True, "NG")])

@@ -28,12 +28,13 @@ from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.checkers.psw_visual_evidence import PswPolicy
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange
-from audit.proofs import ClauseProof, PointOutcome, ReadScope, is_blank_token
+from audit.proofs import ClauseProof, PointOutcome, ReadScope, Undetermined, is_blank_token
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
 from audit.tools.carrier_proofs import (
     DOCX_TABLE_FORMATS,
     PSW_DOCX_CONTRACT,
     CarrierWorkbook,
+    RequiredTable,
     finish_carrier,
     issue_proof,
     met_outcome,
@@ -92,11 +93,6 @@ def merge_scopes(*scopes: ReadScope | None) -> ReadScope | None:
     )
 
 
-def complete(scope: ReadScope) -> ReadScope:
-    """The searched region of a scope, as a finished read (used when a defect rests on an absence)."""
-    return ReadScope(total=1, checked=1, unread=(), searched_sources=scope.searched_sources)
-
-
 @dataclass
 class Draft:
     """Collects the outcomes of one clause over one or more worksheets of one carrier."""
@@ -115,11 +111,14 @@ class Draft:
     def pid(self, base: str) -> str:
         return unique_point_id(self.seen, base)
 
-    def _defect(self, outcome: PointOutcome) -> None:
-        if self.defects >= self.limit:
+    def _record(self, outcome: PointOutcome) -> None:
+        if isinstance(outcome, Undetermined):
+            self.gaps += 1
+        elif self.defects >= self.limit:
             self.dropped += 1
             return
-        self.defects += 1
+        else:
+            self.defects += 1
         self.outcomes.append(outcome)
 
     @property
@@ -147,7 +146,7 @@ class Draft:
         quotes: Sequence[str] = (),
         scope: ReadScope | None = None,
     ) -> None:
-        self._defect(
+        self._record(
             violated_scope(
                 self.carrier,
                 point_id=self.pid(base),
@@ -161,7 +160,7 @@ class Draft:
         )
 
     def blank(self, base: str, name: str, source: EvidenceSource, tokens: Sequence[str] = (), *, quotes: Sequence[str] = (), scope: ReadScope | None = None) -> None:
-        self._defect(
+        self._record(
             violated_non_empty(
                 self.carrier,
                 point_id=self.pid(base),
@@ -175,7 +174,7 @@ class Draft:
         )
 
     def not_in(self, base: str, name: str, source: EvidenceSource, allowed: Sequence[str], *, quotes: Sequence[str] = (), scope: ReadScope | None = None) -> None:
-        self._defect(
+        self._record(
             violated_in_set(
                 self.carrier,
                 point_id=self.pid(base),
@@ -201,7 +200,7 @@ class Draft:
     ) -> bool | None:
         """True when ``fact`` holds a value, False after reporting a missing or blank field, None after reporting a gap."""
         if isinstance(fact, MissingSlot):
-            self.fail(base, absent or f"表中须含“{name}”字段", f"表中未找到“{name}”字段", fact.searched.searched_sources, quotes=quotes, scope=complete(fact.searched))
+            self.fail(base, absent or f"表中须含“{name}”字段", f"表中未找到“{name}”字段", fact.searched.searched_sources, quotes=quotes, scope=fact.searched)
             return False
         if isinstance(fact, Unread):
             self.gap(base, f"“{name}”", fact.reason, (fact.source,))
@@ -241,41 +240,10 @@ def opened(doc: Original, batch: GroupContextInput, clause_id: str, doc_type: Pp
 # ── Table scanning ────────────────────────────────────────────────────────────────────────────────
 
 
-@dataclass(frozen=True)
-class TableRead:
-    rows: tuple[DetailRow, ...]
-    headers: dict[str, EvidenceSource]
-    scope: ReadScope
-    failure: Literal["missing", "ambiguous"] | None = None
-    reason: str = ""
-
-
-def scan_table(carrier: CarrierWorkbook, sheet: Worksheet, columns: dict[str, ColumnBindSpec], required: Sequence[str], *, bands: Sequence[int] = (1, 2), **options: Any) -> TableRead:
-    """One header row first, then a two-row header; the first reading that finds every required column wins."""
-    first: TableRead | None = None
-    for band in bands:
-        rows, headers, scope = carrier.scan_detail_rows(sheet, columns=columns, required_columns=tuple(required), header_band=band, **options)
-        failure: Literal["missing", "ambiguous"] | None = None
-        reason = ""
-        if not rows and scope.total == 0 and len(scope.unread) == 1 and scope.unread[0].point_id.endswith("!表头"):
-            reason = scope.unread[0].reason
-            failure = "ambiguous" if "出现多处" in reason else "missing"
-        result = TableRead(rows, headers, scope, failure, reason)
-        if failure is None:
-            return result
-        first = first or result
-    assert first is not None
-    return first
-
-
-def header_failure(draft: Draft, table: TableRead, sheet: Worksheet, requirement: str, *, quotes: Sequence[str] = ()) -> bool:
-    """Report a table whose header cannot be settled. True when the clause cannot go on."""
-    if table.failure is None:
+def header_failure(draft: Draft, table: RequiredTable, sheet: Worksheet, requirement: str, *, quotes: Sequence[str] = ()) -> bool:
+    if table.header_failure is None:
         return False
-    if table.failure == "ambiguous":
-        draft.gap(f"{sheet.title}!表头", "明细表表头", table.reason, table.scope.searched_sources)
-    else:
-        draft.fail(f"{sheet.title}!表头", requirement, table.reason, table.scope.searched_sources, quotes=quotes, scope=complete(table.scope))
+    draft.fail(f"{sheet.title}!表头", requirement, table.header_failure, table.scope.searched_sources, quotes=quotes, scope=table.scope)
     return True
 
 
@@ -328,7 +296,7 @@ def first_sheet(carrier: CarrierWorkbook, include: Sequence[str], exclude: Seque
 
 
 def no_sheet(draft: Draft, requirement: str, scope: ReadScope) -> Proof:
-    draft.fail("no-sheet", requirement, "原件没有可读取的工作表", scope.searched_sources, scope=complete(scope))
+    draft.fail("no-sheet", requirement, "原件没有可读取的工作表", scope.searched_sources, scope=scope)
     return draft.finish()
 
 
@@ -411,17 +379,15 @@ def capacity_header(doc: Original, batch: GroupContextInput, clause_id: str, rol
         return draft.finish(scope, summary="零件产能评估表表头字段齐全且均有内容")
 
 
-def capacity_table(draft: Draft, sheet: Worksheet, roles: Sequence[str], *, quotes: Sequence[str] = ()) -> TableRead | None:
+def capacity_table(draft: Draft, sheet: Worksheet, roles: Sequence[str], *, quotes: Sequence[str] = ()) -> RequiredTable | None:
     """The rows of the capacity section, or None after the reason they cannot be judged has been reported."""
     columns = {role: CAPACITY_COLUMNS[role] for role in dict.fromkeys((CAPACITY_ANCHOR, *roles))}
-    anchors = (CAPACITY_ANCHOR, *roles) if ocr_table(draft.carrier, sheet) else (CAPACITY_ANCHOR,)
-    table = scan_table(
-        draft.carrier,
+    table = draft.carrier.required_table(
         sheet,
         columns,
         tuple(columns),
         inherit_merged=(CAPACITY_ANCHOR,),
-        anchor_columns=anchors,
+        anchor_columns=(CAPACITY_ANCHOR,),
         stop_tokens=(),
     )
     if header_failure(draft, table, sheet, f"产能数据区须含{'、'.join(roles)}列", quotes=quotes):
@@ -430,7 +396,7 @@ def capacity_table(draft: Draft, sheet: Worksheet, roles: Sequence[str], *, quot
         if ocr_table(draft.carrier, sheet):
             draft.gap(f"{sheet.title}!数据行", "产能数据行", "PDF识别表中未识别到“线体/工序类别”数据行，不能确认产能数据。", table.scope.searched_sources)
         else:
-            draft.fail(f"{sheet.title}!数据行", "产能数据区须有“线体/工序类别”数据行", _NO_CAPACITY_ROWS, table.scope.searched_sources, quotes=quotes, scope=complete(table.scope))
+            draft.fail(f"{sheet.title}!数据行", "产能数据区须有“线体/工序类别”数据行", _NO_CAPACITY_ROWS, table.scope.searched_sources, quotes=quotes, scope=table.scope)
         return None
     return table
 
@@ -444,12 +410,10 @@ def capacity_complete(doc: Original, batch: GroupContextInput, clause_id: str) -
         if table is None:
             return draft.finish()
         for row in table.rows:
-            if row_gaps(draft, sheet, row, CAPACITY_ALL_COLUMNS):
+            if row_gaps(draft, sheet, row, (CAPACITY_ANCHOR,)):
                 continue
             for role in CAPACITY_ALL_COLUMNS:
-                fact = row.fields[role]
-                if isinstance(fact, Read):
-                    draft.filled(f"{sheet.title}!R{row.row_index}:{role}", role, fact, CAPACITY_BLANK, scope=table.scope)
+                draft.filled(f"{sheet.title}!R{row.row_index}:{role}", role, row.fields[role], CAPACITY_BLANK)
         return draft.finish(table.scope, summary="线体/工序类别有内容的各行所有列均有内容")
 
 
@@ -468,12 +432,13 @@ def capacity_risk(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
         conclusion = facts["产能评估总体结论"]
         conclusion_text = compact(conclusion.raw) if isinstance(conclusion, Read) else None
         for row in table.rows:
-            if row_gaps(draft, sheet, row, roles):
+            if row_gaps(draft, sheet, row, (CAPACITY_ANCHOR,)):
                 continue
+            row_gaps(draft, sheet, row, roles)
             marked = [role for role in roles if compact(text_of(row, role)) in {"中风险", "高风险"}]
             if not marked:
                 continue
-            cells = [fact.source for role in marked if (fact := read_of(row, role)) is not None]
+            cells = [fact.source for role in (CAPACITY_ANCHOR, *marked) if (fact := read_of(row, role)) is not None]
             if conclusion_text is None:
                 continue  # an unreadable or missing conclusion is already reported above
             if "条件通过" not in conclusion_text and "未通过" not in conclusion_text:
@@ -483,7 +448,6 @@ def capacity_risk(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
                     f"第{row.row_index}行存在中/高风险，但“产能评估总体结论”未体现“条件通过”或“未通过”",
                     [*cells, conclusion.source if isinstance(conclusion, Read) else None],
                     quotes=("则“产能评估总体结论”对应内容须包含“条件通过”或“未通过”",),
-                    scope=table.scope,
                 )
             else:
                 draft.witness(*cells)
@@ -520,15 +484,15 @@ def capacity_formula(
             return draft.finish()
         ocr = ocr_table(draft.carrier, sheet)
         for row in table.rows:
-            if row_gaps(draft, sheet, row, roles):
+            if row_gaps(draft, sheet, row, (CAPACITY_ANCHOR, *roles)):
                 continue
             values = {role: compact(text_of(row, role)).lower() for role in roles}
-            sources = [fact.source for role in roles if (fact := read_of(row, role)) is not None]
+            sources = [fact.source for role in (CAPACITY_ANCHOR, *roles) if (fact := read_of(row, role)) is not None]
             base = f"{sheet.title}!R{row.row_index}"
             if all(_number(value) for value in values.values()):
                 problem = evaluate(values)
                 if problem is not None:
-                    draft.fail(base, requirement, f"第{row.row_index}行{problem[0]}", sources, scope=table.scope)
+                    draft.fail(base, requirement, f"第{row.row_index}行{problem[0]}", sources)
                 else:
                     draft.witness(*sources)
             elif all(_blank_text(value) for value in values.values()):
@@ -537,7 +501,7 @@ def capacity_formula(
                 # A converted PDF table may have misread this row; it cannot pass unseen.
                 draft.gap(base, f"第{row.row_index}行", "PDF识别表数值无法识别，不能核对计算", sources)
             else:
-                draft.fail(base, requirement, f"第{row.row_index}行{'、'.join(roles)}存在空白或非数字的值", sources, scope=table.scope)
+                draft.fail(base, requirement, f"第{row.row_index}行{'、'.join(roles)}存在空白或非数字的值", sources)
         return draft.finish(table.scope, summary="各行数值满足计算关系")
 
 
@@ -631,7 +595,7 @@ def issues(doc: Original, batch: GroupContextInput, clause_id: str, *quotes: str
             return
         sheets, scope = carrier.select_sheets(include=(ISSUE_SHEET,), content_anchors=(ISSUE_SHEET,), fallback_all=carrier.source_format == "pdf")
         if not sheets:
-            draft.fail("no-sheet", "原件须含“项目问题清单汇总”表", "原件没有“项目问题清单汇总”工作表", scope.searched_sources, scope=complete(scope))
+            draft.fail("no-sheet", "原件须含“项目问题清单汇总”表", "原件没有“项目问题清单汇总”工作表", scope.searched_sources, scope=scope)
             yield None, None, draft.finish()
             return
         yield draft, sheets[0], None
@@ -648,14 +612,14 @@ def issue_header(doc: Original, batch: GroupContextInput, clause_id: str) -> Pro
         return draft.finish(scope, summary="车型、供应商名称、零件编号、零件名称均有内容")
 
 
-def issue_rows(draft: Draft, sheet: Worksheet, roles: Sequence[str], basis: str, quotes: Sequence[str] = ()) -> TableRead | None:
+def issue_rows(draft: Draft, sheet: Worksheet, roles: Sequence[str], basis: str, quotes: Sequence[str] = ()) -> RequiredTable | None:
     columns = {role: ISSUE_COLUMNS[role] for role in dict.fromkeys(("问题描述", *roles))}
 
     def has_issue(fields: Any) -> bool:
         fact = fields.get("问题描述")
         return not (isinstance(fact, Read) and is_blank(fact.raw, ISSUE_BLANK))
 
-    table = scan_table(draft.carrier, sheet, columns, tuple(columns), stop_tokens=ISSUE_STOP, row_filter=has_issue, empty_basis=basis)
+    table = draft.carrier.required_table(sheet, columns, tuple(columns), stop_tokens=ISSUE_STOP, row_filter=has_issue, empty_basis=basis)
     if header_failure(draft, table, sheet, f"问题跟踪区须含{'、'.join(columns)}列", quotes=quotes):
         return None
     return table
@@ -667,11 +631,9 @@ def issue_closure(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
             return early
         assert draft is not None and sheet is not None
         facts, scope = draft.carrier.bind_fields(sheet, ISSUE_STATUS, max_rows=260, max_cols=80)
-        closed = True
         for role in ISSUE_STATUS:
             fact = facts[role]
-            if not draft.filled(f"{sheet.title}!{role}", role, fact, (), absent=f"“项目问题清单汇总”表须含“{role}”字段", scope=scope) and not isinstance(fact, Read):
-                closed = False
+            draft.filled(f"{sheet.title}!{role}", role, fact, (), absent=f"“项目问题清单汇总”表须含“{role}”字段", scope=scope)
         if not draft.clean:
             return draft.finish(scope)
         statuses = {role: fact for role, fact in facts.items() if isinstance(fact, Read)}
@@ -680,14 +642,15 @@ def issue_closure(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
             draft.witness(*(fact.source for fact in statuses.values()))
             return draft.finish(scope, summary="四个关闭状态字段均不为“No”，无需问题描述")
         columns = {"问题描述": ISSUE_COLUMNS["问题描述"]}
-        table = scan_table(draft.carrier, sheet, columns, ("问题描述",), stop_tokens=ISSUE_STOP)
+        table = draft.carrier.required_table(sheet, columns, ("问题描述",), stop_tokens=ISSUE_STOP)
         if header_failure(draft, table, sheet, "问题跟踪区须含“问题描述”列"):
             return draft.finish(scope)
         described = [row for row in table.rows if (cell := read_of(row, "问题描述")) is not None and not is_blank(cell.raw, ISSUE_BLANK)]
         unread = [row for row in table.rows if isinstance(row.fields["问题描述"], Unread)]
         if described:
             draft.witness(*(cell.source for row in described[:3] if (cell := read_of(row, "问题描述")) is not None), *(statuses[role].source for role in opened_roles))
-        elif unread:
+            return draft.finish(scope, summary="关闭状态为“No”且已找到非空问题描述")
+        if unread:
             for row in unread:
                 row_gaps(draft, sheet, row, ("问题描述",))
         else:
@@ -697,9 +660,8 @@ def issue_closure(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
                 "关闭状态为“No”时，“问题描述”列下须有内容不为空的行",
                 f"{names}为“No”，但“问题描述”列下没有内容不为空的行",
                 [statuses[role].source for role in opened_roles],
-                scope=complete(table.scope),
+                scope=table.scope,
             )
-        del closed
         return draft.finish(merge_scopes(scope, table.scope), summary="关闭状态为“No”时问题描述列下有内容")
 
 
@@ -714,29 +676,27 @@ def issue_actions(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
             return draft.finish()
         current = now()
         for row in table.rows:
-            if row_gaps(draft, sheet, row, roles):
+            if row_gaps(draft, sheet, row, ("问题描述",)):
                 continue
+            description = read_of(row, "问题描述")
+            assert description is not None
             base = f"{sheet.title}!R{row.row_index}"
             for role in ("对应措施", "负责人"):
-                fact = read_of(row, role)
-                if fact is not None:
-                    draft.filled(f"{base}:{role}", role, fact, ISSUE_BLANK, scope=table.scope)
-            stamp = read_of(row, "时间节点")
-            if stamp is None:
+                draft.filled(f"{base}:{role}", role, row.fields[role], ISSUE_BLANK)
+            stamp = row.fields["时间节点"]
+            if not draft.filled(f"{base}:时间节点", "时间节点", stamp, ISSUE_BLANK):
                 continue
-            if not draft.filled(f"{base}:时间节点", "时间节点", stamp, ISSUE_BLANK, scope=table.scope):
-                continue
+            assert isinstance(stamp, Read)
             dates = deadline_dates(stamp.raw)
             if not dates:
-                draft.fail(f"{base}:时间节点", "“时间节点”须为日期", f"第{row.row_index}行“时间节点”不是有效日期", [stamp.source], scope=table.scope)
+                draft.fail(f"{base}:时间节点", "“时间节点”须为日期", f"第{row.row_index}行“时间节点”不是有效日期", [description.source, stamp.source])
             elif not all(item > current for item in dates):
                 draft.fail(
                     f"{base}:时间节点",
                     "“时间节点”须晚于当前时间",
                     f"第{row.row_index}行“时间节点”不晚于当前时间",
-                    [stamp.source],
+                    [description.source, stamp.source],
                     quotes=("“时间节点”下的内容须比当前时间（审核执行时刻）晚",),
-                    scope=table.scope,
                 )
         return draft.finish(table.scope, summary="有问题描述的各行措施、时间节点、负责人齐全且时间节点未过期")
 
@@ -784,7 +744,7 @@ def annual(doc: Original, batch: GroupContextInput, clause_id: str, *quotes: str
         sheets, scope = carrier.select_sheets(content_anchors=ANNUAL_ANCHORS)
         found = named or sheets
         if not found:
-            draft.fail("no-sheet", "原件须含年度试验要求表格", "原件没有名称为“表格”的工作表，也没有含年度试验要求表头的工作表", scope.searched_sources, scope=complete(scope))
+            draft.fail("no-sheet", "原件须含年度试验要求表格", "原件没有名称为“表格”的工作表，也没有含年度试验要求表头的工作表", scope.searched_sources, scope=scope)
             yield None, (), draft.finish(), scope
             return
         yield draft, found, None, scope
@@ -827,7 +787,6 @@ def check_supplier_format(draft: Draft, sheet: Worksheet, fact: Read[Any], scope
             f"供应商名称“{text}”不符合“供应商代码-供应商全称”格式",
             [fact.source],
             quotes=("且填写格式必须是：供应商代码-供应商全称",),
-            scope=scope,
         )
 
 
@@ -853,7 +812,7 @@ def annual_columns(
         assert draft is not None
         scopes: list[ReadScope] = []
         for sheet in sheets:
-            table = scan_table(draft.carrier, sheet, columns, tuple(columns), stop_tokens=stop)
+            table = draft.carrier.required_table(sheet, columns, tuple(columns), stop_tokens=stop)
             scopes.append(table.scope)
             if header_failure(draft, table, sheet, f"年度试验要求表格须含{'、'.join(columns)}列", quotes=quotes):
                 continue
@@ -863,11 +822,10 @@ def annual_columns(
                     for row in table.rows:
                         row_gaps(draft, sheet, row, tuple(columns))
                 else:
-                    draft.fail(f"{sheet.title}!数据行", f"年度试验要求表格须有{empty}", f"{sheet_ref(sheet)}没有{empty}", table.scope.searched_sources, quotes=quotes, scope=complete(table.scope))
+                    draft.fail(f"{sheet.title}!数据行", f"年度试验要求表格须有{empty}", f"{sheet_ref(sheet)}没有{empty}", table.scope.searched_sources, quotes=quotes, scope=table.scope)
                 continue
             for row in rows:
-                if not row_gaps(draft, sheet, row, tuple(columns)):
-                    row_check(draft, sheet, row, table.scope)
+                row_check(draft, sheet, row, table.scope)
         return draft.finish(merge_scopes(*scopes), summary="各行符合要求")
 
 
@@ -881,6 +839,8 @@ def filled_either(*roles: str) -> Callable[[DetailRow], bool]:
 def check_frequency(draft: Draft, sheet: Worksheet, row: DetailRow, scope: ReadScope) -> None:
     base = f"{sheet.title}!R{row.row_index}"
     item, frequency = read_of(row, "试验项目"), read_of(row, "测试频率")
+    if row_gaps(draft, sheet, row, ("试验项目", "测试频率")):
+        return
     assert item is not None and frequency is not None
     item_ok = draft.filled(f"{base}:试验项目", "试验项目", item, ISSUE_BLANK, scope=scope)
     freq_ok = draft.filled(f"{base}:测试频率", "测试频率", frequency, ISSUE_BLANK, scope=scope)
@@ -911,15 +871,12 @@ def check_sample_count(draft: Draft, sheet: Worksheet, row: DetailRow, scope: Re
             f"“样本数量”为“{fact.raw}”，不含阿拉伯数字",
             [fact.source],
             quotes=("每个填写的单元格都须包含阿拉伯数字",),
-            scope=scope,
         )
 
 
 def check_requirement_columns(draft: Draft, sheet: Worksheet, row: DetailRow, scope: ReadScope) -> None:
     for role in ("试验项目", "试验要求", "试验标准/方法"):
-        fact = read_of(row, role)
-        assert fact is not None
-        draft.filled(f"{sheet.title}!R{row.row_index}:{role}", role, fact, ISSUE_BLANK, quotes=("这三列下的内容均须不为空",), scope=scope)
+        draft.filled(f"{sheet.title}!R{row.row_index}:{role}", role, row.fields[role], ISSUE_BLANK, quotes=("这三列下的内容均须不为空",))
 
 
 ANNUAL_FREQUENCY = {"试验项目": _spec("试验项目"), "测试频率": _spec("测试频率")}
@@ -1198,13 +1155,11 @@ def psw_delivery(p: Psw) -> Proof:
         fact = fields.get("项目")
         return not isinstance(fact, Read) or (not is_blank(fact.raw, ("none", "nan")) and compact(fact.raw) != compact("零件认证相关"))
 
-    table = scan_table(p.carrier, sheet, columns, ("项目", "附件"), header_max_row=40, stop_tokens=("备注", "remarks"), row_filter=project_rows)
+    table = p.carrier.required_table(sheet, columns, ("项目", "附件"), header_max_row=40, stop_tokens=("备注", "remarks"), row_filter=project_rows)
     if header_failure(p.draft, table, sheet, "“生产件批准交付物文件清单”表须含“项目”“附件”列", quotes=("缺少“生产件批准交付物文件清单”表或其“项目”“附件”列时不通过",)):
         return p.draft.finish()
     if not table.rows:
-        p.draft.fail(
-            "delivery!rows", PSW_REQUIREMENT[1], "生产件批准交付物文件清单没有任何项目行", table.scope.searched_sources, quotes=("表中没有任何需检查的项目行时不通过",), scope=complete(table.scope)
-        )
+        p.draft.fail("delivery!rows", PSW_REQUIREMENT[1], "生产件批准交付物文件清单没有任何项目行", table.scope.searched_sources, quotes=("表中没有任何需检查的项目行时不通过",), scope=table.scope)
         return p.draft.finish()
     for row in table.rows:
         if row_gaps(p.draft, sheet, row, ("项目", "附件")):
@@ -1237,18 +1192,18 @@ def psw_weight(p: Psw) -> Proof:
             if places == 4:
                 p.draft.witness(fact.source)
             else:
-                psw_fail(p, "weight", f"重量小数位数应为4位，识别值={value:.{places}f}，小数位={places}", [fact.source], scope=complete(scope))
+                psw_fail(p, "weight", f"重量小数位数应为4位，识别值={value:.{places}f}，小数位={places}", [fact.source])
             return p.draft.finish(scope, summary="重量为数值且保留小数点后四位")
     shown = str(value or "").replace("\n", "").replace("\r", "").strip()
     number = re.search(r"[-+]?\d+(?:\.\d+)?", shown.replace(",", ""))
     if number is None:
-        psw_fail(p, "weight", f"重量字段非数值，识别值={shown or '空'}", [fact.source], scope=complete(scope))
+        psw_fail(p, "weight", f"重量字段非数值，识别值={shown or '空'}", [fact.source])
     else:
         digits = number.group(0).split(".", 1)[1] if "." in number.group(0) else ""
         if len(digits) == 4:
             p.draft.witness(fact.source)
         else:
-            psw_fail(p, "weight", f"重量小数位数应为4位，识别值={number.group(0)}，小数位={len(digits)}", [fact.source], scope=complete(scope))
+            psw_fail(p, "weight", f"重量小数位数应为4位，识别值={number.group(0)}，小数位={len(digits)}", [fact.source])
     return p.draft.finish(scope, summary="重量为数值且保留小数点后四位")
 
 
@@ -1295,7 +1250,7 @@ def psw_required(p: Psw) -> Proof:
         missing = frozenset(token.lower() for token in _DRAWING_NOISE) if role == "图纸号" else frozenset()
         base = f"required:{role}"
         if isinstance(fact, MissingSlot):
-            psw_fail(p, base, f"必填字段缺失或为空：{role}", fact.searched.searched_sources, scope=complete(fact.searched))
+            psw_fail(p, base, f"必填字段缺失或为空：{role}", fact.searched.searched_sources, scope=fact.searched)
         elif isinstance(fact, Unread):
             psw_gap(p, base, fact.reason, fact.source)
         elif effective_value(fact.raw, missing):

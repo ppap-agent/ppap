@@ -12,34 +12,6 @@ from audit.tools.table_layout import strict_section
 from openpyxl import Workbook
 
 
-def test_a_question_uses_the_bound_workbook_value_not_the_target_sheet() -> None:
-    target = Workbook()
-    target.active.title = "特殊特性清单"
-    target.active["B2"] = "目标文件的值"
-    related = Workbook()
-    related.active.title = "特殊特性清单"
-    related.active["B2"] = "关联文件的值"
-    resource = RuleResource(
-        sheets=MappingProxyType({}),
-        sections=MappingProxyType({}),
-        columns=MappingProxyType({}),
-        field_blocks=MappingProxyType({}),
-        fields=MappingProxyType({}),
-        tokens=DomainTokensModel(),
-    )
-    ctx = RuleContext(None, target, resource, file_version_id="target-version")
-    ctx.bind_workbook(target, "target-version")
-    ctx.bind_workbook(related, "related-version")
-    ctx.note_cell("特殊特性清单", 2, 2, file_version_id="related-version", excerpt="伪造摘录")
-    ctx.ask("list-meaning", "按哪份清单理解？", (("target", "目标", "按目标文件理解"), ("related", "关联", "按关联文件理解")))
-    source = ctx.questions()[0]["sources"][0]
-    assert source["document_id"] == "related-version"
-    assert source["excerpt"] == "关联文件的值"
-    assert source["locator"] == {"kind": "xlsx_cell", "sheet": "特殊特性清单", "cell": "B2"}
-    target.close()
-    related.close()
-
-
 def test_related_cell_reads_do_not_erase_the_target_file() -> None:
     resource = RuleResource(
         sheets=MappingProxyType({}),

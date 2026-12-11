@@ -798,7 +798,6 @@ class FeatureList:
 
     def peers(self, kind: str):
         items = self.batch.get_files_by_type(kind)
-        self.tables.scope.record_execution()  # The frozen inventory was checked, including a known empty result.
         return [item for item in items if item.audit_id != self.doc.file_version_id]
 
     def header_parts(self, ctx, *, places=None):

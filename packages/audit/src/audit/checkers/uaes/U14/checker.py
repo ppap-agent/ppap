@@ -34,7 +34,7 @@ def _defect(point_id: str, requirement: str, observation: str, quote: str, witne
 
 @clause("ORD:1", title="订货规范受控章与供需双方签署闭环", formats=frozenset({".xlsx", ".xlsm", ".xls", ".docx", ".pdf"}))
 def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
-    signed, evidence, scope = read_signatures(doc, batch.by_audit_id[doc.file_version_id])
+    signed, evidence = read_signatures(doc, batch.by_audit_id[doc.file_version_id])
     read = tuple(evidence.sources)
 
     def finish(outcomes: tuple[Met | Violated | Undetermined, ...]) -> PreparedProof:
@@ -44,7 +44,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
 
     if isinstance(signed, ReadAbort):
         if signed.status == "ERR":
-            raise ClauseReadError(signed.message, evidence, scope=scope, priority="P1")
+            raise ClauseReadError(signed.message, evidence, checks_performed=len(evidence.sources), priority="P1")
         return finish((_gap("order-read", "签署与印章", signed.message, read),))
 
     imprint = any_of(signed.marks[key] for key in IMPRINT_ROLES)
@@ -87,7 +87,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         outcomes.append(_gap("signature-coverage", "供需双方责任签署栏", signed.coverage_basis, read))
 
     if signed.failure and not any(isinstance(outcome, Violated) for outcome in outcomes):
-        raise ClauseReadError(signed.failure, evidence, scope=scope, priority="P1")
+        raise ClauseReadError(signed.failure, evidence, checks_performed=len(evidence.sources), priority="P1")
     if signed.failure:
         outcomes.append(_gap("read-error", "后续图像读取", signed.failure, read))
     if not outcomes:

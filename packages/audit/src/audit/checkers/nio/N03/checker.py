@@ -20,7 +20,6 @@ from audit.checker_lib.nio.proof_shard_c import (
     Proof,
     Rows,
     cell,
-    compare_conflict,
     contains_match,
     cp_detail,
     cp_header_locations,
@@ -51,9 +50,10 @@ from audit.checker_lib.nio.proof_shard_c import (
 )
 from audit.clauses import Original, PreparedProof, clause
 from audit.contracts import GroupContextInput
-from audit.models import EvidenceSource
+from audit.models import EvidenceSource, ExcelCell, PdfCell, PdfPage, WordCell
 from audit.proofs import ClauseProof
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from audit.tools.audit_ir import Read, Unread
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, unique_point_id, violated_conflict
 
 _CONDITIONAL_SPECIAL = {"关键特殊特性", "重要特殊特性", "[G]", "[Z]", "[SC]", "[CC]", "SC", "CC"}
 _SPECIAL_MARK = re.compile(r"\b(CC|SC|KPC|KCC)\b|[★☆◇◆●]", re.IGNORECASE)
@@ -346,7 +346,7 @@ def _lists(proof: Proof, batch: GroupContextInput, *, measures: bool) -> ClauseP
                 proof.miss("特殊特性清单未提取到有效特性项", *cross_witnesses(*lists))
         else:
             if measures:
-                _compare_scl_measures(proof, plan, lists, entries)
+                _compare_scl_measures(proof, plan, lists, entries, {item.file_version_id: item for item in (carrier, *references)})
             else:
                 _compare_scl_characteristics(proof, plan, entries)
             proof.met(*cross_witnesses(plan, *lists))
@@ -409,7 +409,20 @@ def clause_9(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
         return _pfmea_comparison(proof, batch, measures=True)
 
 
-def _compare_scl_measures(proof: Proof, plan: Rows, lists: list[Rows], entries: tuple[tuple[str, LocatedRow], ...]) -> None:
+def _scl_operand(row: LocatedRow, field: str, carriers: dict[str, CarrierWorkbook]) -> Read[str] | Unread | None:
+    cell = row.fields.get(field)
+    if cell is None:
+        return None
+    loc = cell.source.locator
+    located = isinstance(loc, (ExcelCell, PdfCell, WordCell)) or isinstance(loc, PdfPage) and loc.region is not None
+    if cell.unread or (not cell.text and not located):
+        return Unread("比对字段在原件中未能核实", cell.source)
+    fact = carriers[cell.source.file_version_id].translate_fact(Read(cell.text, cell.source))
+    assert isinstance(fact, (Read, Unread))
+    return fact
+
+
+def _compare_scl_measures(proof: Proof, plan: Rows, lists: list[Rows], entries: tuple[tuple[str, LocatedRow], ...], carriers: dict[str, CarrierWorkbook]) -> None:
     scl_index = {(normalize_key(row.value("char_class")), normalize_key(row.value("char_description"))): row for _, row in entries if row.value("char_description")}
     cp_features = tuple(_plan_features(plan.rows))
     plan_keys = {(label, normalize_key(name)) for _, label, name, _, _ in cp_features}
@@ -417,17 +430,39 @@ def _compare_scl_measures(proof: Proof, plan: Rows, lists: list[Rows], entries: 
         if key not in plan_keys and not plan.unread:
             proof.miss(f"特殊特性清单中有特性未在控制计划中体现：{row.value('char_description')}", *row.sources("char_class", "char_description"), *plan.sources)
     for role, label, name, _, row in cp_features:
-        if not any(row.value(field) for field in ("measurement_technique", "sample_size", "frequency", "spec_tolerance")):
+        operands = {field: _scl_operand(row, field, carriers) for field in ("measurement_technique", "sample_size", "frequency", "spec_tolerance")}
+        unread = [fact.source for fact in operands.values() if isinstance(fact, Unread) and fact.source is not None]
+        populated = any(isinstance(fact, Read) and fact.raw for fact in operands.values())
+        if not populated and not unread:
             continue
         match = scl_index.get((label, normalize_key(name)))
         if match is None:
-            if not any(table.unread for table in lists):
+            if not populated:
+                proof.gap("控制计划行是否需要比对尚未确认", *unread)
+            elif not any(table.unread for table in lists):
                 proof.miss(f"控制计划的{label}特性“{name}”在特殊特性清单中未找到对应项", *row.sources(role, "special_characteristic"), *cross_witnesses(*lists))
             continue
         for cp_field, scl_field, field_name in _SCL_MEASURES:
-            left, right = row.fields.get(cp_field), match.fields.get(scl_field)
-            if left is not None and right is not None and left.text and right.text and not contains_match(left.text, right.text):
-                compare_conflict(proof, field_name, left, right, "控制计划", "特殊特性清单")
+            left, right = operands[cp_field], _scl_operand(match, scl_field, carriers)
+            if left is None or right is None or (isinstance(left, Read) and not left.raw) or (isinstance(right, Read) and not right.raw):
+                continue
+            if isinstance(left, Unread) or isinstance(right, Unread):
+                proof.gap(f"“{field_name}”的比较值未能核实", *(fact.source for fact in (left, right) if isinstance(fact, Unread) and fact.source is not None))
+            elif contains_match(left.raw, right.raw):
+                proof.met(left.source, right.source)
+            else:
+                proof.outcomes.append(
+                    violated_conflict(
+                        point_id=unique_point_id(proof.points, "conflict"),
+                        field=field_name,
+                        left_role="控制计划",
+                        right_role="特殊特性清单",
+                        left_value=left.raw,
+                        right_value=right.raw,
+                        left_source=left.source,
+                        right_source=right.source,
+                    )
+                )
 
 
 @clause("N03:10", formats=STANDARD_TABLE_FORMATS)

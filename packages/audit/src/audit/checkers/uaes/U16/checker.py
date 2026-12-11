@@ -243,6 +243,8 @@ def require_marks_and_legend(read: Chart) -> ClauseProof:
         return _unread_pages(read, pages, "关键工序标记、特性符号和图例", "流程图含扫描页，关键工序标记、特性符号和图例要看原页图形，全图关键标识未能核实，未对扫描页作图像识读。")
     try:
         chart = read.chart(ctx)
+        if chart is not None and chart.unread_operations:
+            return _proof(read, *(_gap("key-mark-layout", "关键工序标记和特性栏", reason) for reason in chart.unread_operations))
         marked = None if chart is None else chart.key_operation()
     except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
@@ -386,6 +388,7 @@ def compare_symbols(read: Chart) -> ClauseProof:
     for sheet in sheets:
         try:
             chart = FlowChart(ctx, str(read.doc.path), sheet)
+            outcomes.extend(_gap("flow-table", "工序表", reason) for reason in chart.unread_operations)
             for mark, name in chart.legend().items():
                 names.setdefault(mark, set()).add(name)
                 symbol_locations.setdefault(mark, []).extend(cell_site(read, sheet, row, col) for row, col in chart.symbol_locations.get(mark, ()))
@@ -430,7 +433,7 @@ def compare_symbols(read: Chart) -> ClauseProof:
             outcomes.append(_gap("flow-table", "工序表", stop.message))
     outcomes.extend(symbol_consistency(read, uses, table=True))
     # Only the operation descriptions were matched for inspection words, and only when every flow sheet was read.
-    if not any_inspections and len(charts) == len(sheets):
+    if not any_inspections and len(charts) == len(sheets) and not any(chart.unread_operations for chart in charts):
         outcomes.append(_inspection_gap(read, "各工序过程描述中未认出检验类活动（检验、巡检、自检等字样），是否应设检验工序须请客户确认。"))
     result = _proof(read, *outcomes)
     if result.status == "UNABLE" and read.doc.path.suffix.lower() == ".pdf":

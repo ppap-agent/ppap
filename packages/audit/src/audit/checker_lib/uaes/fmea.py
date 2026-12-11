@@ -968,10 +968,11 @@ class Rows(TableRead):
                     product = next((column for column in range(text_column + 1, last + 1) if re.search(r"产品特性|productcharacteristic", _norm(self.raw(sheet, header, column)))), None)
                     for row in section.rows("工序号", "过程描述"):
                         step = "" if self.raw(sheet, row.row_index, step_column) is None else str(self.raw(sheet, row.row_index, step_column)).strip()
-                        if step and not step_ids(step):
-                            break
                         description = " ".join(str(row.value("过程描述") or "").split())
                         if not description or not self.anchored_here(sheet, row.row_index, text_column):
+                            continue
+                        if step and not step_ids(step):
+                            unread.append(f"{name}／{sheet.title}第{row.row_index}行“{description}”的工序号“{step}”未读清")
                             continue
                         characteristic = "" if product is None else " ".join(str(self.raw(sheet, row.row_index, product) or "").split())
                         step_site = self.facts.cite(sheet, row.row_index, step_column)
@@ -1265,7 +1266,6 @@ class Rows(TableRead):
                                 spec = Place.of(spec, sheet, row.row_index, columns[spec_key].header_col)
                             if mark_key in columns:
                                 mark = Place.of(mark, sheet, row.row_index, columns[mark_key].header_col)
-                            ctx.record_execution()  # evaluated ownership of this complete native row
                             # The 7th element marks a process characteristic; the 8th is the row's operation for either kind.
                             rows.append((label, row.row_index, name, spec, mark, cell, operation if name_key == "过程特性名称" else "", operation))
                     if not matched:

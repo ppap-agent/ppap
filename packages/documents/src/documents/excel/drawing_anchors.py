@@ -121,7 +121,7 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
                 item["range"] = _xlsx_anchor_range(first, last, measured)
                 if item["range"] is not None and _xlsx_has_offset(first, last):
                     item["measured_emu"] = measured
-            if item["range"] is None:
+            if item["range"] is None and kind != "sheet_background":
                 bounded = None
                 if kind in _XLSX_BOUNDED_KINDS and first is not None and (last is not None or extent is not None) and extents is not None:
                     bounded = _xlsx_anchor_bounds(first, last, extent, lambda axis, cell: _xlsx_size(extents, axis, cell))
@@ -182,6 +182,7 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
                     placements = [child for child in node.iter() if child.tag.rsplit("}", 1)[-1] in _XLSX_ANCHORS] if kind == "AlternateContent" else []
                     for placement in placements or [node]:
                         add(items, part, index, placement.tag.rsplit("}", 1)[-1], placement, rels=drawing_rels, extents=extents)
+            background = sheet_xml.find(f"{{{_XLSX_SS}}}picture")
             fallback_references = _placed_control_references(sheet_xml)
             for index, control in enumerate(sheet_xml.iter(), 1):
                 kind = control.tag.rsplit("}", 1)[-1]
@@ -204,7 +205,7 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
                             add(items, part, shape_index, "legacyDrawing", node, rels=legacy_rels, extents=extents, markers=_vml_markers(node))
                 else:
                     placement = next((node for node in control.iter() if node.tag.rsplit("}", 1)[-1] == "anchor"), control)
-                    add(items, sheet_part, index, kind, control, rels=sheet_rels, location=placement, extents=extents)
+                    add(items, sheet_part, index, "sheet_background" if control is background else kind, control, rels=sheet_rels, location=placement, extents=extents)
     return result
 
 
@@ -325,51 +326,47 @@ def _vml_markers(shape: ET.Element) -> tuple[dict[str, int] | None, dict[str, in
     return marker(*values[:4]), marker(*values[4:])
 
 
-def _xlsx_reach(cell: int, offset: int, size_of: Callable[[int], int], limit: int) -> tuple[int, list[int]]:
-    """Last cell an endpoint `offset` EMU past `cell`'s origin can fall in, with the sizes walked.
-
-    The sizes are lower bounds, so the real endpoint lies no later. A zero size
-    is unmeasured and leaves only the sheet edge as the bound.
-    """
+def _xlsx_endpoint_bounds(cell: int, offset: int, size_of: Callable[[int], int], limit: int) -> tuple[int, int, list[int]]:
+    """Bound a native endpoint by walking measured cell sizes in the offset's direction."""
+    if offset == 0:
+        # At a boundary, coverage starts in this cell or ends in the previous cell.
+        return cell, max(1, cell - 1), []
+    forward = offset > 0
+    near = cell if forward else max(1, cell - 1)
+    edge = limit if forward else 1
+    step = 1 if forward else -1
+    remaining = abs(offset)
     sizes: list[int] = []
-    while len(sizes) < _XLSX_REACH_CELLS and cell + len(sizes) <= limit:
-        size = size_of(cell + len(sizes))
+    far = edge
+    for current in range(near, edge + step, step):
+        if len(sizes) == _XLSX_REACH_CELLS:
+            break
+        size = size_of(current)
         sizes.append(size)
         if size == 0:
+            break  # Unmeasured. Keep the sheet edge on this side.
+        if remaining <= size:
+            far = current
             break
-        if offset <= size:
-            return cell + len(sizes) - 1, sizes
-        offset -= size
-    return limit, sizes
+        remaining -= size
+    return min(near, far), max(near, far), sizes
 
 
-def _xlsx_anchor_bounds(first: dict[str, int], last: dict[str, int] | None, extent: dict[str, int] | None, size_of: Callable[[str, int], int]) -> tuple[list[int], dict[str, list[int]]] | None:
-    """Every cell a placed object can cover when its offsets do not fit the measured cells.
-
-    The object ends at `last`, or `extent` EMUs past `first`. Neither endpoint
-    lies before its own cell, and either may be the later one, so both are
-    walked. A negative offset or an end cell before the start has no bound.
-    """
+def _xlsx_anchor_bounds(first: dict[str, int], last: dict[str, int] | None, extent: dict[str, int] | None, size_of: Callable[[str, int], int]) -> tuple[list[int], dict[str, list[int]]]:
+    """Bound the object between its two endpoints, or between its origin and its extent."""
     region: dict[str, tuple[int, int]] = {}
     walked: dict[str, list[int]] = {}
     for axis in ("row", "column"):
         offset = f"{axis}_offset_emu"
         start, start_offset = first[axis], first[offset]
         end, end_offset = (last[axis], last[offset]) if last is not None else (start, start_offset + extent[axis])  # type: ignore[index]
-        if start_offset < 0 or end_offset < 0 or end < start:
-            return None
-        walked[axis] = []
-        stop = start
-        for cell, distance in ((start, start_offset), (end, end_offset)):
-            if distance:
-                reached, sizes = _xlsx_reach(cell, distance, functools.partial(size_of, axis), _XLSX_LIMITS[axis])
-                walked[axis] += sizes
-                stop = max(stop, reached)
-            elif cell > start:
-                stop = max(stop, cell - 1)  # A zero-offset end is the next cell's boundary.
-        if not start_offset and not end_offset and end == start:
-            start = max(1, start - 1)  # A zero-size object on a boundary touches both cells.
-        region[axis] = (start, stop)
+        size = functools.partial(size_of, axis)
+        start_low, start_high, start_sizes = _xlsx_endpoint_bounds(start, start_offset, size, _XLSX_LIMITS[axis])
+        end_low, end_high, end_sizes = _xlsx_endpoint_bounds(end, end_offset, size, _XLSX_LIMITS[axis])
+        low, high = min(start_low, end_low), max(start_high, end_high)
+        # A zero-size object exactly on a boundary touches both adjoining cells.
+        region[axis] = min(low, high), max(low, high)
+        walked[axis] = start_sizes + end_sizes
     return [region["row"][0], region["column"][0], region["row"][1], region["column"][1]], walked
 
 

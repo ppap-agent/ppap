@@ -177,7 +177,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         reading, error = read_visual_fields(batch.by_audit_id[doc.file_version_id], fields, native=False)
         reads.include(reading.sources)
         if error and error.status == "ERR":
-            raise ClauseReadError(error.message, reads.evidence, scope=reads.scope)
+            raise ClauseReadError(error.message, reads.evidence, checks_performed=len(reads.sources))
         if error and error.status == "NG":
             findings.append(_defect("signatures", _SLOTS, error.message, _SIGNATURE, reading.sources))
         elif error or not reading.sources:
@@ -265,9 +265,9 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         except UnreadableOriginal as exc:
             if exc.evidence:
                 reads.include(exc.evidence.sources)
-            raise ClauseReadError(str(exc), reads.evidence, scope=reads.scope) from exc
+            raise ClauseReadError(str(exc), reads.evidence, checks_performed=len(reads.sources)) from exc
         except Exception as exc:
-            raise ClauseReadError("无法读取件号比对所需的原件。", reads.evidence, scope=reads.scope) from exc
+            raise ClauseReadError("无法读取件号比对所需的原件。", reads.evidence, checks_performed=len(reads.sources)) from exc
         else:
             detail = f"试装单件号“{'、'.join(sorted(own)) or '未读到'}”；同批{basis_role}“{'、'.join(sorted(basis))}”（{'、'.join(map(original_name, peers))}）"
             same = same_unique(own, basis, key=part_key)

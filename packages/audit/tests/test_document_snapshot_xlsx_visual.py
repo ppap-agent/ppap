@@ -270,21 +270,43 @@ def test_offsets_outside_the_measured_cell_are_native_hints_not_cell_coverage(tm
     visual = table["visual_evidence"][0]
     assert visual[endpoint][f"{axis}_offset_emu"] == offset
     assert visual["range"] is None
+    assert visual["unresolved_reason"] == "imprecise_anchor_geometry"
     if offset < 0:
-        # A placement before its own cell has no lower bound on its reach.
-        assert visual["unresolved_reason"] == "unsupported_anchor_geometry"
-        assert effective(table, 7, 5)["state"] == "unknown_visual_evidence"
+        # A negative endpoint reaches only cells before its own origin.
+        first = 2 if endpoint == "to" and offset == -1 else 1
+        assert visual["bounds"] == ([first, 2, 2, 2] if axis == "row" else [2, first, 2, 2])
+        if first == 1:
+            assert effective(table, *((1, 2) if axis == "row" else (2, 1)))["state"] == "unknown_visual_evidence"
     else:
-        # An offset past every measured cell reaches the sheet edge on its own axis only.
-        assert visual["unresolved_reason"] == "imprecise_anchor_geometry"
+        # The distant edge on one axis does not change the other axis.
         assert visual["bounds"] == ([2, 2, 1048576, 2] if axis == "row" else [2, 2, 2, 16384])
         assert effective(table, *((7, 2) if axis == "row" else (2, 7)))["state"] == "unknown_visual_evidence"
-        assert effective(table, 7, 5)["state"] == "known"
+    assert effective(table, 7, 5)["state"] == "known"
     assert all(effective(table, 2, column)["state"] == "known" for column in (2, 3, 4))
     assert effective(table, 3, 2)["state"] == "unknown_formula_cache"
     assert effective(observed["tables"][1], 7, 5)["state"] == "known"
     assert path.read_bytes() == original
     assert observed["source"]["sha256"] == hashlib.sha256(original).hexdigest()
+
+
+def test_worksheet_background_is_separate_from_a_cell_drawing(tmp_path):
+    path = image_workbook(tmp_path, two_cell=True)
+    with ZipFile(path) as archive:
+        parts = {item.filename: archive.read(item) for item in archive.infolist()}
+    sheet = ET.fromstring(parts["xl/worksheets/sheet1.xml"])
+    ET.SubElement(sheet, f"{{{SS}}}picture", {f"{{{REL}}}id": "background"})
+    parts["xl/worksheets/sheet1.xml"] = ET.tostring(sheet)
+    rels_part = "xl/worksheets/_rels/sheet1.xml.rels"
+    rels = ET.fromstring(parts[rels_part])
+    ET.SubElement(rels, f"{{{PKG}}}Relationship", {"Id": "background", "Type": f"{REL}/image", "Target": "../media/image1.png"})
+    parts[rels_part] = ET.tostring(rels)
+    rewrite(path, parts)
+
+    table = snapshot(path)["tables"][0]
+    assert table["background"]["references"][0]["part"] == "xl/media/image1.png"
+    assert len(table["visual_evidence"]) == 1
+    assert effective(table, 2, 2)["state"] == "unknown_visual_evidence"
+    assert effective(table, 6, 2)["state"] == "known"
 
 
 @pytest.mark.parametrize("kind", ["oneCellAnchor", "absoluteAnchor", "legacyDrawing", "control", "oleObject", "picture"])
@@ -344,8 +366,11 @@ def test_end_offset_includes_its_cell_and_a_boundary_end_does_not(tmp_path):
         (anchor((2, 2), (2, 2), first_offsets=(1, 1), offsets=(1000, 1000000)), {"column_width": 20}, [2, 2, 2, 3]),
         (anchor((2, 2), (2, 2), first_offsets=(1, 1), offsets=(1000, 1000)), {"hidden_row": True}, [2, 2, 1048576, 2]),
         (anchor((2, 2), (2, 2), first_offsets=(500, 1), offsets=(100, 1000)), {"row_height": 20}, [2, 2, 2, 2]),
+        (anchor((1, 1), (2, 3), first_offsets=(100000, 100000), offsets=(-50000, -140000)), {}, [1, 1, 1, 2]),
+        (anchor((4, 2), (5, 3), first_offsets=(-300000, 1)), {}, [2, 2, 4, 2]),
+        (anchor((3, 2), (4, 3), first_offsets=(-1, 1)), {"hidden_row": True}, [1, 2, 3, 2]),
     ],
-    ids=["taller-than-row", "wider-than-column", "hidden-row", "reversed-in-cell"],
+    ids=["taller-than-row", "wider-than-column", "hidden-row", "reversed-in-cell", "end-precedes-its-cell", "start-spans-previous-rows", "unknown-preceding-row"],
 )
 def test_offsets_that_do_not_fit_cover_every_cell_they_can_reach(tmp_path, placement, size, bounds):
     observed = snapshot(sized_workbook(tmp_path, [placement], **size))
