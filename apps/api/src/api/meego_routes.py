@@ -4,10 +4,11 @@ Only spaces registered in `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS` use PPAP from
 with their own Feishu Project identity: the plugin exchanges a Meego auth code for a short Bearer host session in the
 enterprise the space is registered to, and Feishu Project checks each read and write against that person's rights.
 A supplier asks for a pre-audit with one command; the server prepares and confirms it, and a space administrator's
-approval, optionally up to a number of PPAP points, decides whether it is accepted. Nothing is submitted once the
-node the control sits in is done or the work item has ended. Each round's opinion, conclusion (none for a round that
-did not run to its end), what the SQE checks at approval and one comment are written back to the work item, and the
-node control lists the round's items as they were written. Feishu Project's own events tell the server
+approval, optionally up to a number of PPAP points, decides whether it is accepted. Nothing is submitted while the
+node the control sits in has not started (files put in it then are not kept), once it is done or once the work item has
+ended; when the node's state cannot be read, nothing is held up for it. Each round's opinion, conclusion (none for a
+round that did not run to its end), what the SQE checks at approval and one comment are written back to the work item,
+and the node control lists the round's items as they were written. Feishu Project's own events tell the server
 when a work item's 「PPAP 资料」 changed, so a conclusion that no longer speaks for them is cleared.
 """
 
@@ -442,6 +443,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # The node handed the materials on, or the work item is over: nothing is submitted from it any more.
             ((node or {}).get("state") == "done", "node_done"),
             (material["ended"], "work_item_ended"),
+            # Not before the node has started: files put in it then are not kept. Unknown, nothing is held up.
+            ((node or {}).get("state") == "unreached", "node_not_started"),
             (configured is None, "meego_space_not_configured"),
             (not material["attachment_field_keys"], "material_field_missing"),
             (not material["files"], "materials_empty"),

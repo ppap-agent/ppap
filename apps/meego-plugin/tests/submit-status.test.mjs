@@ -12,6 +12,7 @@ const words = { node_done: '本节点已完成，资料已交给 SQE 审批。',
 const reason = (code, message) => message || words[code] || '';
 const show = (value, options = {}) => view(value, { reason, ...options });
 const blocked = code => ({ can_submit: false, block: { code, message: null } });
+const NOT_STARTED = '本节点还没开始，现在上传的文件不会保存。等节点开始后再上传资料、提交预审。';
 const NOT_MET = '第 2 轮需修改 3 处，改好后更新「PPAP 资料」，再提交预审。';
 const SET_BY_A_PERSON = '结论为不符合，原因见评论和「PPAP 审核意见」，改好后更新「PPAP 资料」，再提交预审。';
 
@@ -23,6 +24,9 @@ test('each state is one sentence with at most one action, first match wins', () 
     ['node done by block', summary({ ...blocked('node_done'), field_conclusion: '符合', round }), '本节点已完成。', null, '符合'],
     ['work item ended', summary({ work_item: { ended: true }, field_conclusion: '不符合', round }), '工作项已结束。', null, '不符合'],
     ['blocked', summary(blocked('meego_space_not_configured')), words.meego_space_not_configured, null, null],
+    // The node has not started: PPAP's sentence, no button, whatever an earlier round left.
+    ['node not started', summary({ node: { id: 'n', state: 'unreached' }, can_submit: false, block: { code: 'node_not_started', message: NOT_STARTED } }), NOT_STARTED, null, null],
+    ['node not started, an earlier round to fix', summary({ round, field_conclusion: '不符合', can_submit: false, block: { code: 'node_not_started', message: NOT_STARTED } }), NOT_STARTED, null, null],
     ['preparing', summary({ submission: submission('preparing') }), '已提交，正在准备审核 3 份文件。', null, null],
     ['preparing by block', summary({ round, field_conclusion: '不符合', ...blocked('submission_preparing') }), '已提交，正在准备审核 3 份文件。', null, null],
     ['preparing, files unknown', summary({ submission: submission('preparing'), materials: null }), '已提交，正在准备审核。', null, null],

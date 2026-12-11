@@ -289,6 +289,7 @@ def items_of(round_id, number):
 
 
 WAITING = "已提交，等待空间管理员批准后开始审核。"
+NOT_STARTED = "本节点还没开始，现在上传的文件不会保存。等节点开始后再上传资料、提交预审。"
 CHANGED = "资料改过，重新提交预审后才能完成本节点。"
 
 
@@ -613,6 +614,8 @@ def test_a_control_in_a_space_not_registered_sends_members_to_their_space_admin(
         ({"code": "material_field_missing", "message": "这个工作项没有「PPAP 资料」字段，请联系空间管理员。"}, "这个工作项没有「PPAP 资料」字段，请联系空间管理员。", None),
         ({"code": "materials_empty", "message": "「PPAP 资料」里还没有文件，请先上传应交文件。"}, "把应交文件上传到「PPAP 资料」，再提交预审。", "提交预审"),
         ({"code": "work_item_ended", "message": "工作项已结束，不能再提交预审。"}, "工作项已结束。", None),
+        # Files put into a node not yet started are not kept: PPAP's own sentence, nothing to click.
+        ({"code": "node_not_started", "message": NOT_STARTED}, NOT_STARTED, None),
     ],
 )
 def test_a_block_says_why_and_nothing_is_sent(browser, dist, block, text, button):
@@ -629,6 +632,26 @@ def test_a_block_says_why_and_nothing_is_sent(browser, dist, block, text, button
             expect(card.get_by_role("button", name=button)).to_be_disabled()
         else:
             expect(actions(card)).to_have_count(0)
+        assert not case.posts
+        case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("width", [1440, 900, 390])
+def test_a_node_not_yet_started_offers_no_submission_and_says_why_in_one_line(browser, dist, width):
+    page = host_page(browser, width)
+    try:
+        case = Host(page, dist)
+        # The server holds the submission up until the node starts, whatever an earlier round left.
+        case.summary.update(node={"id": "node_supply", "state": "unreached"}, can_submit=False, block={"code": "node_not_started", "message": NOT_STARTED})
+        case.open()
+        card = control(page)
+        expect(card.get_by_role("status")).to_have_text(NOT_STARTED)
+        expect(actions(card)).to_have_count(0)
+        # The phone page has no bar at the bottom without an action.
+        expect(page.locator(".ppap-full-action")).to_have_count(0)
         assert not case.posts
         case.fits()
         case.checked()
@@ -780,8 +803,9 @@ def test_a_large_round_starts_with_its_groups_closed_as_a_contents_list(browser,
 
 
 @pytest.mark.parametrize("width", [1440, 900])
-def test_a_long_round_keeps_the_control_within_the_hosts_800px_and_scrolls_only_the_table_box(browser, dist, width):
-    """Feishu Project grows the control's frame with its body up to 800px and scrolls the whole frame beyond that."""
+def test_a_long_round_keeps_the_control_within_640px_and_scrolls_only_the_table_box(browser, dist, width):
+    """Feishu Project grows the control's frame with its body up to 800px and scrolls the whole frame beyond that; a
+    900px-high window shows about 690px of the node form, so the control stops at 640px."""
     page = host_page(browser, width)
     try:
         case = Host(page, dist)
@@ -806,9 +830,13 @@ def test_a_long_round_keeps_the_control_within_the_hosts_800px_and_scrolls_only_
         expect(card.get_by_role("status")).to_have_text(NOT_MET)
         box = items_box(card)
         expect(box.get_by_role("gridcell", name="2-20", exact=True)).to_be_attached()
-        # The body the host measures is the control: never above the cap, so the frame itself never scrolls.
-        assert page.evaluate("document.body.getBoundingClientRect().height") <= 800
+        # The body the host measures is the control: never above 640px, so the frame never scrolls and the line and
+        # the table's bottom edge fit in what a 900px-high window shows of the node form.
+        height = page.evaluate("document.body.getBoundingClientRect().height")
+        assert 600 <= height <= 640
         assert page.evaluate("[box => box.scrollHeight > box.clientHeight + 100][0](document.querySelector('.ppap-items'))")
+        # The box's end does not hand the wheel on to the host page.
+        assert box.evaluate("box => getComputedStyle(box).overscrollBehaviorY") == "contain"
         # Scrolling the box keeps the line, its action and the column titles in view.
         box.evaluate("box => { box.scrollTop = box.scrollHeight; }")
         expect(box.get_by_role("gridcell", name="2-20", exact=True)).to_be_in_viewport()
@@ -1551,7 +1579,7 @@ MANUAL = (
     "「PPAP 审核结论」只给 SQE 和空间管理员编辑，供应商只读。",
     "节点表单依次放「PPAP 审核结论」「PPAP 核对项」「PPAP 资料」。",
     "「节点流转 → 节点必填字段」里选「整体完成结论」。",
-    "勾选「整体完成意见必填」，SQE 在那里写逐项核对结论。",
+    "SQE 在整体完成意见里写逐项核对结论。这是 SQE 的做法，飞书项目不强制：节点设置里的「需填写整体完成意见」拦不住不写意见就完成。",
     "加一个到达事件，把「PPAP 资料」限制为只有空间管理员能改。",
     "工作项详情的 PPAP 分组改为单栏，依次放「PPAP 审核结论」「PPAP 审核意见」，不放「PPAP 资料」。",
 )

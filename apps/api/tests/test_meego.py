@@ -354,7 +354,9 @@ class FieldDefinitionHost(FakeMeego):
                     next(o for o in definition["options"] if o["value"] == change["value"])["label"] = change["label"]
                 else:
                     definition["options"].append({"label": change["label"], "value": str(701 + len(definition["options"])), "is_disabled": 2, "color": change.get("color")})
-            self.writes.append({"options": [(change["label"], change.get("color")) for change in body["field_value"]]})
+            # Only the options: who may change the field stays the space administrator's, never sent.
+            assert set(body) == {"field_key", "field_value"}
+            self.writes.append({"options": [(change["label"], change.get("color"), change.get("config_order")) for change in body["field_value"]]})
             return httpx.Response(200, json={"err_code": 0, "data": {}})
         if path == "/open_api/projects/detail":
             project = body["project_keys"][0]
@@ -558,8 +560,8 @@ def test_an_older_conclusion_field_gets_its_missing_options_keeping_the_one_it_r
         assert (applied[1]["state"], applied[1]["detail"]) == ("ready", "已补齐选项，并已在飞书项目中核实。")
         # 尚有未确定项 became 待审核 under its own id, so work items that hold it now read 待审核.
         assert [(o["label"], o["value"]) for o in host.definitions[0]["options"]] == [("符合", "701"), ("不符合", "702"), ("待审核", "703"), ("人工放行", "704")]
-        # The renamed option keeps its colour; the added one is given its own.
-        assert {"options": [("待审核", None), ("人工放行", "blue-1")]} in host.writes
+        # The renamed option keeps its colour and place; the added one is given its own colour and goes last.
+        assert {"options": [("待审核", None, None), ("人工放行", "blue-1", 3)]} in host.writes
         writes = len(host.writes)
         # Nothing is left to add: applying again writes nothing.
         assert [f["state"] for f in client.post(path, json={**command, "apply": True}).json()["fields"]] == ["ready"] * 4 and len(host.writes) == writes
@@ -1551,6 +1553,29 @@ def test_the_control_reads_its_node_and_the_work_item_and_takes_no_submission_on
             refused = client.post(ITEM + "/submissions", json={"request_id": str(uuid.uuid4())}, headers=space.supplier)
             assert (refused.status_code, refused.json()["error"]) == (409, "work_item_ended")
         host.status = {"state_key": "started"}
+        assert client.post(ITEM + "/submissions", json={"request_id": str(uuid.uuid4()), "node_id": "node_ppap"}, headers=space.supplier).status_code == 202
+
+
+def test_no_submission_before_the_node_has_started_and_nothing_held_up_when_its_state_cannot_be_read(auth_store_factory, monkeypatch):
+    with WrittenSpace(auth_store_factory, monkeypatch) as space:
+        client, host = space.client, space.host
+        space.acting(space.supplier_key)
+        before = space.charged()
+        # The node the control sits in has not started: files put in it now are not kept, so nothing is submitted.
+        host.nodes[0]["status"] = 1
+        sentence = "本节点还没开始，现在上传的文件不会保存。等节点开始后再上传资料、提交预审。"
+        shown = client.get(ITEM + "/summary", params={"node_id": "node_ppap"}, headers=space.supplier).json()
+        assert (shown["node"], shown["can_submit"], shown["block"]) == ({"id": "node_ppap", "state": "unreached"}, False, {"code": "node_not_started", "message": sentence})
+        request_id = str(uuid.uuid4())
+        refused = client.post(ITEM + "/submissions", json={"request_id": request_id, "node_id": "ppap_review"}, headers=space.supplier)
+        assert (refused.status_code, refused.json()["error"], refused.json()["message"]) == (409, "node_not_started", sentence)
+        # Refused before anything is imported, frozen or charged.
+        assert space.submission(request_id) is None and space.charged() == before
+
+        # Its state cannot be read: nothing is held up for it, as before.
+        space.unreachable.add("/workflow/query")
+        shown = client.get(ITEM + "/summary", params={"node_id": "node_ppap"}, headers=space.supplier).json()
+        assert (shown["node"], shown["can_submit"], shown["block"]) == (None, True, None)
         assert client.post(ITEM + "/submissions", json={"request_id": str(uuid.uuid4()), "node_id": "node_ppap"}, headers=space.supplier).status_code == 202
 
 

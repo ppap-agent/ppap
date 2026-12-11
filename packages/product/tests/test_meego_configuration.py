@@ -57,11 +57,17 @@ def test_an_older_conclusion_field_renames_its_unknown_option_and_adds_what_it_l
     field = {"field_key": "existing", "field_name": "PPAP 审核结论", "field_type_key": "select", "options": legacy}
     row = conclusion.inspect([field])
     assert (row["state"], row["detail"]) == ("options_missing", "还缺选项「待审核」「人工放行」。")
-    # A renamed option keeps its colour; an added one gets PPAP's.
-    assert missing_options(field) == [{"label": "待审核", "value": "3", "action": 1}, {"label": "人工放行", "color": "blue-1", "action": 0}]
-    # Without the older option 待审核 is added like any other.
+    # A renamed option keeps its colour and place; an added one gets PPAP's colour and goes after all the others.
+    assert missing_options(field) == [{"label": "待审核", "value": "3", "action": 1}, {"label": "人工放行", "color": "blue-1", "action": 0, "config_order": 3}]
+    # Without the older option 待审核 is added like any other, in the conclusion's order.
     field["options"] = legacy[:2]
-    assert missing_options(field) == [{"label": "待审核", "color": "orange-1", "action": 0}, {"label": "人工放行", "color": "blue-1", "action": 0}]
+    assert missing_options(field) == [
+        {"label": "待审核", "color": "orange-1", "action": 0, "config_order": 2},
+        {"label": "人工放行", "color": "blue-1", "action": 0, "config_order": 3},
+    ]
+    # The order Feishu Project reads back counts, a disabled option's included.
+    field["options"] = [{**legacy[0], "order": 4}, {**legacy[1], "order": "7", "is_disabled": 1}]
+    assert [change["config_order"] for change in missing_options(field)] == [8, 9]
 
 
 def test_a_new_conclusion_field_gives_each_option_its_colour():

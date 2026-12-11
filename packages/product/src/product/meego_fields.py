@@ -48,8 +48,16 @@ def missing_options(field: dict) -> list[dict]:
     """What the conclusion field still lacks, as option changes: the older 尚有未确定项 renamed to 待审核 (same ID), the rest added.
 
     A label that has an option already, even a disabled or ambiguous one, is not added again: that is for a person.
+    Added options go after all the field's options, in ``CONCLUSION_OPTIONS`` order: sent without ``config_order``, an
+    added option landed second (demo space, 2026-12-11). FieldValue documents ``config_order`` only as 「选项排序」
+    (/b/helpcenter/1p8d7djs/1x1d372l) and 获取字段信息 reads each option's ``order`` as 「选项顺序」 (3tsposa2); neither
+    says where the count starts, so the next number after the highest ``order`` read back is sent (the number of options
+    when none is read): inferred.
     """
     usable, labelled = active_options(field), _labelled(field)
+    options = field["options"] if isinstance(field.get("options"), list) else []
+    orders = [int(o["order"]) for o in options if isinstance(o, dict) and (type(o.get("order")) is int or (isinstance(o.get("order"), str) and o["order"].isdigit()))]
+    after = max(orders) + 1 if orders else len(options)
     changes = []
     for label in CONCLUSION_OPTIONS:
         if label in labelled:
@@ -57,7 +65,8 @@ def missing_options(field: dict) -> list[dict]:
         if label == "待审核" and LEGACY_UNKNOWN_OPTION in usable:
             changes.append({"label": label, "value": usable[LEGACY_UNKNOWN_OPTION], "action": 1})
         else:
-            changes.append({"label": label, "color": CONCLUSION_COLORS[label], "action": 0})
+            changes.append({"label": label, "color": CONCLUSION_COLORS[label], "action": 0, "config_order": after})
+            after += 1
     return changes
 
 

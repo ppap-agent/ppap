@@ -34,6 +34,7 @@ REASONS = {
     "submission_preparing": "上一次提交正在准备，请稍等片刻。",
     "node_done": "本节点已完成，资料已交给 SQE 审批。",
     "work_item_ended": "工作项已结束，不能再提交预审。",
+    "node_not_started": "本节点还没开始，现在上传的文件不会保存。等节点开始后再上传资料、提交预审。",
     "points_insufficient": "企业的 PPAP 点数不足，这次没有开始审核，请联系空间管理员。",
     "attachment_unreadable": "有附件读不到，这次没有开始审核，请检查附件后重新提交预审。",
     "no_auditable_files": "「PPAP 资料」里没有可以审核的文件，请检查文件后重新提交预审。",
