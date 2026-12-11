@@ -14,11 +14,10 @@ from typing import Any, TypeVar, overload
 from documents.original import Original
 
 from audit.clause_scope import ClauseScope
-from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, EvidenceSource, ExecutionDiagnostic, GroupContextInput, UnavailableSourceError, proof_result_fields
+from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, ExecutionDiagnostic, GroupContextInput, UnavailableSourceError, proof_result_fields
 from audit.engine.rule_engine.context import ReadAbort, unable
 from audit.engine.rule_engine.contracts import Decision
-from audit.models import FileSpan
-from audit.proofs import BoundsCriterion, ClauseProof, FieldCriterion, ReadScope, ScopeDefect, SupplyDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import BoundsCriterion, ClauseProof, FieldCriterion, SupplyDefect, Undetermined, UnreadGap, Violated
 
 logger = logging.getLogger(__name__)
 _ACTIVE_CLAUSE_ID: ContextVar[str | None] = ContextVar("ppap_active_clause_id", default=None)
@@ -93,6 +92,10 @@ def read_failure(cause: Exception, *, native: bool = False) -> ReadAbort:
         return ReadAbort(Decision.ERR, "原件模型请求失败或结果尚未确认，尚未取得业务结论。")
     reason = "原件读取或检查执行失败，尚未取得业务结论。" if native else "原件读取失败，尚未取得业务结论。"
     return ReadAbort(Decision.ERR, reason)
+
+
+def _read_gap(reason: str, point_id: str = "read-unavailable") -> ClauseProof:
+    return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id=point_id, scope_label="原件读取", reason=reason)),))
 
 
 @dataclass(frozen=True)
@@ -190,16 +193,23 @@ class Clause:
                 checks_performed=None,
                 diagnostic_points=(ExecutionDiagnostic(kind="execution_failed", point_id="execution"),),
             )
-        except ClauseReadError as exc:
+        except (ClauseReadError, ReadAbort) as exc:
+            if isinstance(exc, ReadAbort):
+                if exc.status != "ERR":
+                    # A read can stop on any reference. Only the clause can prove a supplier defect.
+                    return self._proof_result(_read_gap(exc.message), doc=doc, category=category, priority=priority, checked_versions=checked_versions)
+                failure = ClauseReadError(exc.message, None)
+            else:
+                failure = exc
             return AuditResultItem(
                 clause_id=self.identifier,
                 classification=category,
                 item=self.title or category,
-                priority=exc.priority or priority,
+                priority=failure.priority or priority,
                 status="ERR",
-                suggestions=str(exc),
-                evidence=exc.evidence,
-                checks_performed=exc.scope.execution_count if exc.scope is not None else (1 if exc.evidence and exc.evidence.sources else 0),
+                suggestions=str(failure),
+                evidence=failure.evidence,
+                checks_performed=failure.scope.execution_count if failure.scope is not None else (1 if failure.evidence and failure.evidence.sources else 0),
                 diagnostic_points=(ExecutionDiagnostic(kind="execution_failed", point_id="execution"),),
             )
         finally:
@@ -260,7 +270,6 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
             from documents.model_access import ModelUnavailable
             from fitz import FileDataError
 
-            from audit.engine.rule_engine.context import ReadAbort
             from audit.tools.read import FormInputError
             from audit.tools.visual import VisualFactsUnavailable
 
@@ -274,31 +283,11 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
                     failure = read_failure(exc)
                     if failure.status == "ERR":
                         logger.error("Clause %s: %s", identifier, type(exc).__name__)
-                        placeholder = ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="read-error", scope_label="原件读取", reason=failure.message)),))
-                        finished = finish(placeholder)
+                        finished = finish(_read_gap(failure.message, "read-error"))
                         ev = finished.evidence if isinstance(finished, PreparedProof) else None
                         prio = finished.priority if isinstance(finished, PreparedProof) else None
                         raise ClauseReadError(failure.message, ev, priority=prio) from None
-                    if failure.status == "NG":
-                        file_source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
-                        decision = ClauseProof(
-                            outcomes=(
-                                Violated(
-                                    defect=ScopeDefect(
-                                        point_id="missing-structure",
-                                        scope=ReadScope(total=1, checked=1),
-                                        requirement="原件须包含条款要求的结构与字段",
-                                        observation=failure.message,
-                                        rule_quote=quote_clause(clause_rule_text(doc, batch)),
-                                        sources=(file_source,),
-                                    )
-                                ),
-                            )
-                        )
-                    else:
-                        decision = ClauseProof(
-                            outcomes=(Undetermined(gap=UnreadGap(point_id="read-unavailable", scope_label="原件读取", reason=failure.message)),),
-                        )
+                    decision = _read_gap(failure.message)
                 except Exception as exc:
                     # Keep executor classification and redact exception text, which can include original data.
                     logger.error("Clause %s: %s", identifier, type(exc).__name__)

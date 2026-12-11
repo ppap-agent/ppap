@@ -1,4 +1,4 @@
-from .context import MissingStructure, ReadAbort, RuleContext
+from .context import ReadAbort, RuleContext
 from .contracts import Decision
 from .fluent import (
     Cell,
@@ -12,7 +12,6 @@ from .fluent import (
 
 __all__ = [
     "ReadAbort",
-    "MissingStructure",
     "RuleContext",
     "Decision",
     "Table",

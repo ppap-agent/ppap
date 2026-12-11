@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import pytest
 from audit.clauses import PreparedProof, UnreadableOriginal, clause
 from audit.contracts import AuditEvidence
+from audit.engine.rule_engine import Decision, ReadAbort
 from audit.engine.rule_engine.context import unable
 from audit.tools.read import FormInputError
 from documents.ai import AIError
@@ -39,6 +40,7 @@ def test_checker_bug_reaches_executor_as_original_exception_without_logging_its_
         (AIError("provider-details"), "ERR"),
         (ModelUnavailable(), "UNABLE"),
         (unable("未能辨认表头"), "UNABLE"),
+        (ReadAbort(Decision.NG, "关联控制计划未定位表头"), "UNABLE"),
     ],
 )
 def test_known_reading_outcomes_keep_status_and_finished_evidence(tmp_path, exception, status, caplog):
@@ -51,6 +53,21 @@ def test_known_reading_outcomes_keep_status_and_finished_evidence(tmp_path, exce
     if status == "ERR":
         assert f"Clause sample:2: {type(exception).__name__}" in caplog.text
         assert str(exception) not in result.suggestions + caplog.text
+
+
+@pytest.mark.parametrize(("decision", "status"), [(Decision.NG, "UNABLE"), (Decision.ERR, "ERR")])
+def test_standalone_clause_distinguishes_a_read_gap_from_a_technical_failure(tmp_path, decision, status):
+    @clause("sample:4", title="控制计划量具覆盖")
+    def check(doc, batch):
+        raise ReadAbort(decision, "关联控制计划未能读取")
+
+    result = check(tmp_path / "original.xlsx", priority="P2")
+    assert (result.status, result.priority) == (status, "P2")
+    if decision == Decision.ERR:
+        assert result.proof is None and result.diagnostic_points[0].kind == "execution_failed"
+    else:
+        assert [point.kind for point in result.proof.proof_points()] == ["unread_gap"]
+        assert result.proof.cited_sources() == ()
 
 
 @pytest.mark.parametrize(("extension", "expected"), [(".txt", "UNABLE"), (".xlsx", "ERR")])

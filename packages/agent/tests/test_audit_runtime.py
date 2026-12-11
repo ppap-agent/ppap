@@ -84,6 +84,43 @@ def test_input_integrity_fails_before_execution(mutation):
         run_audit(snapshot, sources, programs)
 
 
+def test_unlocated_reference_read_only_projects_a_reread_for_both_clause_entrypoints():
+    from audit.proofs import ClauseProof
+    from documents.diagnostic_actions import project_diagnostic_actions
+
+    program = b"""from contextlib import contextmanager
+from pathlib import Path
+from audit.clauses import clause
+from audit.engine.rule_engine import Decision, ReadAbort
+
+def read_gauges(batch):
+    reference = Path(batch.by_audit_id["reference"].file_url)
+    if "Gauge" not in reference.read_text():
+        raise ReadAbort(Decision.NG, "Gauge column not located in the control plan")
+
+@contextmanager
+def reading(doc, batch):
+    yield batch, lambda proof: proof
+
+@clause("a")
+def check_a(doc, batch):
+    return read_gauges(batch)
+
+@clause("b", read=reading)
+def check_b(batch):
+    return read_gauges(batch)
+"""
+    rows = run_audit(*request(program, targets=1))["findings"]
+    assert [(row["clause_id"], row["status"]) for row in rows] == [("a", "UNABLE"), ("b", "UNABLE")]
+    for row in rows:
+        proof = ClauseProof.model_validate(row["proof"])
+        assert proof.cited_sources() == ()
+        points = [point.model_dump(mode="json") for point in proof.proof_points()]
+        finding = {"status": row["status"], "locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": points, "clause_id": row["clause_id"]}}}
+        actions = project_diagnostic_actions({"finding": finding, "evidence": []}, visible_file_ids={"target-0", "reference"}, target_file_version_id="target-0")
+        assert [(action["kind"], action["action_kind"]) for action in actions] == [("unread_gap", "reread")]
+
+
 def test_bare_function_is_not_a_checker_entrypoint():
     with pytest.raises(AuditRunError, match="^checker_invalid_entrypoint$"):
         run_audit(*request(b"def check_a(context): return None\n", clauses=("a",), targets=1))
