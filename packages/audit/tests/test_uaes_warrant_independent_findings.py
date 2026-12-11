@@ -4,11 +4,25 @@ from pathlib import Path
 
 import fitz
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U17.checker import clause_1, clause_3, clause_6, clause_7
 from audit.contracts import AuditInput, GroupContextInput
+from audit.customer_leaves import leaf_rules
 from audit.engine.rule_engine import Decision, GuardStop
+from audit.proofs import ClauseProof, ConflictDefect, SupplyDefect, UnreadGap
 from documents.original import Original
 from openpyxl import Workbook
+
+
+def checked_proof(result, doc, *peers):
+    proof = result.proof
+    assert isinstance(proof, ClauseProof)
+    text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U17")["rules"] if rule["id"] == result.clause_id)
+    versions = (doc.file_version_id, *(peer.audit_id for peer in peers))
+    checked = ProofChecker.verify_clause_proof(proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text)
+    assert checked.ok, checked.errors
+    assert proof.status == result.status
+    return proof
 
 
 def warrant(path: Path, *lines: str) -> Original:
@@ -45,13 +59,12 @@ def test_exact_mismatch_and_its_coordinate_survive_an_unclear_peer(tmp_path, mis
     result = clause_7(doc, group(doc, *files))
 
     assert result.status == "NG"
-    assert any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points) and (
-        next(p.part_number for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}),
-        next(p.found_part_number for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}),
-    ) == ("P-111", "P-999")
+    points = checked_proof(result, doc, *files).proof_points()
+    (supply,) = (p for p in points if isinstance(p, SupplyDefect))
+    assert (supply.mode, supply.part_number, supply.found_part_number) == ("wrong_part", "P-111", "P-999")
     # The unclear plan read first stays open beside the mismatch; read after the mismatch, it is never opened.
     assert ("incomplete.xlsx" in result.suggestions and "另未核实" in result.suggestions) is missing_first
-    assert not result.diagnostic_complete
+    assert {p.point_id for p in points if isinstance(p, UnreadGap)} == {"plan-header" if missing_first else "plans-unchecked"}
     assert "B2零件号“P-999”" in result.suggestions and "B1零件号" not in result.suggestions
     assert result.evidence
     located = [({**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id}, source.excerpt) for source in result.evidence.sources]
@@ -67,8 +80,10 @@ def test_unknown_part_identity_is_not_a_proved_mismatch_but_name_is_independent(
     result = clause_7(doc, group(doc, submission))
 
     assert result.status == expected
-    assert not any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
+    points = checked_proof(result, doc, submission).proof_points()
+    assert not any(isinstance(p, SupplyDefect) for p in points)
     if expected == "NG":
+        assert any(isinstance(p, ConflictDefect) for p in points)
         assert "Wheel housing”不一致" in result.suggestions
     elif expected == "UNABLE":
         assert result.evidence
@@ -84,7 +99,9 @@ def test_missing_peer_is_na_and_a_proved_mismatch_stops_before_the_broken_plan(t
 
     assert clause_7(doc, group(doc)).status == "NA"
     result = clause_7(doc, group(doc, mismatch, broken))
-    assert result.status == "NG" and not result.diagnostic_complete
+    assert result.status == "NG"
+    points = checked_proof(result, doc, mismatch, broken).proof_points()
+    assert any(isinstance(p, UnreadGap) and p.point_id == "plans-unchecked" for p in points)
     assert "broken.xlsx" not in result.suggestions and "P-999" in result.suggestions
     assert result.evidence and any(source.excerpt == "P-999" for source in result.evidence.sources)
 
@@ -139,11 +156,14 @@ def test_verified_negative_needs_approval_even_if_another_result_is_unreadable(t
     result = clause_6(doc, group(doc, unavailable=unavailable))
 
     assert result.status == expected
+    if expected == "ERR":
+        assert result.proof is None
+    else:
+        proof = checked_proof(result, doc)
     if expected == "NG":
-        assert (
-            any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
-            and next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "顾客工程批准或偏差许可"
-        )
+        (supply,) = (p for p in proof.proof_points() if isinstance(p, SupplyDefect))
+        assert (supply.mode, supply.document) == ("missing", "顾客工程批准或偏差许可")
+        assert any(isinstance(p, UnreadGap) and p.point_id == "dimensional" for p in proof.proof_points())
         assert "未获偏差即提交" in result.suggestions
         assert result.evidence and any(source.excerpt == "否" for source in result.evidence.sources)
 
@@ -164,7 +184,11 @@ def test_a_printed_signature_ends_the_clause_before_the_seal_is_read(tmp_path, m
     result = clause_3(doc)
 
     assert result.status == "NG" and "未见手写签名" in result.suggestions
-    assert "印章全页分区定位" not in subjects and "印章" not in result.suggestions and not result.diagnostic_complete
+    assert "印章全页分区定位" not in subjects
+    proof = checked_proof(result, doc)
+    (gap,) = (p for p in proof.proof_points() if isinstance(p, UnreadGap))
+    assert gap.point_id == "seal-unchecked" and "印章尚未核对" in result.suggestions
+    assert any("联系信息未能辨识" in note for note in proof.notes)
 
 
 def test_a_warrant_own_failure_opens_no_plan_and_claims_no_plan_comparison(tmp_path):
@@ -173,7 +197,9 @@ def test_a_warrant_own_failure_opens_no_plan_and_claims_no_plan_comparison(tmp_p
 
     result = clause_7(doc, group(doc, untouched))
 
-    assert result.status == "NG" and not result.diagnostic_complete
+    assert result.status == "NG"
+    points = checked_proof(result, doc, untouched).proof_points()
+    assert any(isinstance(p, UnreadGap) and p.point_id == "plans-unchecked" for p in points)
     assert "TBD" in result.suggestions and "表头不一致" not in result.suggestions and "p.xlsx" not in result.suggestions
 
 

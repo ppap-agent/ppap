@@ -1,8 +1,12 @@
 """Sample inspection reports use the measurement, the disposition of that item, and its own signature field."""
 
+import fitz
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U01.checker import clause_1, clause_2, clause_3, clause_4
-from audit.contracts import GroupContextInput
+from audit.contracts import AuditInput, GroupContextInput
+from audit.presets import customer_presets
+from audit.proofs import ConflictDefect, InSetExpect, Met, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap
 from openpyxl import Workbook, load_workbook
 
 TITLES = ("尺寸报告", "材料报告", "功能报告", "可靠性报告")
@@ -26,28 +30,60 @@ def original(tmp_path, titles=TITLES, *, values=(10, 10.1, 9.9), result="OK", bu
     return path
 
 
+def rule_text(clause_id):
+    return next(item.text for preset in customer_presets() if preset.customer == "UAES" for item in preset.clauses if item.id == clause_id)
+
+
+def sound(result, path):
+    """The proof passes the host verification against the frozen clause text, and names every point once."""
+    proof = result.proof
+    assert proof is not None and not result.diagnostic_points
+    versions = {path.name, *(source.file_version_id for source in proof.cited_sources())}
+    versions.update(version for point in proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
+    checked = ProofChecker.verify_clause_proof(proof, target_version=path.name, allowed_versions=versions, rule_text=rule_text(result.clause_id))
+    assert checked.ok, checked.errors
+    assert all(point.sources for point in proof.proof_points() if isinstance(point, ScopeDefect))
+    return proof
+
+
+def points(proof, key):
+    return [point for point in proof.proof_points() if point.point_id.split(":")[0] == key]
+
+
 def test_dimension_column_count_uses_only_columns_with_measured_values(tmp_path):
-    valid = clause_1(original(tmp_path))
+    path = original(tmp_path)
+    valid = clause_1(path)
     assert valid.status == "PASS", valid.suggestions
+    proof = sound(valid, path)
+    assert isinstance(proof.outcomes[0], Met)
     assert any(getattr(src.locator, "sheet", None) == TITLES[0] and src.excerpt == "10.1" for src in valid.evidence.sources)
-    invalid = clause_1(original(tmp_path, values=(10, None, 9.9)))
+    path = original(tmp_path, values=(10, None, 9.9))
+    invalid = clause_1(path)
     assert invalid.status == "NG" and "列数为2" in invalid.suggestions
+    (point,) = points(sound(invalid, path), "measurement-column-count")
+    assert isinstance(point, ScopeDefect) and point.rule_quote == "尺寸报告中“实测值”的列数必须为 3 或 3 的倍数"
 
 
 def test_out_of_tolerance_item_needs_its_own_release_even_when_row_says_ok(tmp_path):
     path = original(tmp_path, values=(10, 11, 10))
     missing = clause_1(path)
-    assert missing.status == "NG" and next(p.document for p in missing.diagnostic_points if p.kind == "missing_document") == "顾客工程批准或偏差许可"
+    proof = sound(missing, path)
+    assert missing.status == "NG"
+    (absent,) = (point for point in proof.proof_points() if isinstance(point, SupplyDefect))
+    assert (absent.mode, absent.document) == ("missing", "顾客工程批准或偏差许可")
+    (outside,) = points(proof, "measurement-outside")
+    assert [(source.locator.cell, source.excerpt) for source in outside.sources] == [("B3", "10±0.2"), ("D3", "11")]
     assert any(src.excerpt == "11" for src in missing.evidence.sources)
     unread = clause_1(path, GroupContextInput(unavailable_files={"reference": "顾客工程批准"}))
-    assert unread.status == "UNABLE" and not any(p.kind in {"missing_document", "wrong_document"} for p in unread.diagnostic_points)
+    assert unread.status == "UNABLE" and not any(isinstance(point, SupplyDefect) for point in sound(unread, path).proof_points())
 
 
 def test_all_four_reports_require_conforming_results_and_supplier_signatures(tmp_path):
     path = original(tmp_path)
-    assert clause_2(path).status == "PASS"
+    assert sound(clause_2(path), path).status == "PASS"
     signed = clause_3(path)
     assert signed.status == "NG" and all(title in signed.suggestions for title in TITLES)
+    assert {point.point_id.split(":")[0] for point in sound(signed, path).proof_points()} == {"supplier-signature"}
     assert all(source.file_version_id == path.name for source in signed.evidence.sources)
 
 
@@ -58,23 +94,42 @@ def test_missing_reports_alone_complete_the_signature_diagnosis(tmp_path):
         sheet["B3"] = None
     book.save(path)
     checked = clause_3(path)
-    assert checked.status == "NG" and "缺少功能报告、可靠性报告" in checked.suggestions
-    assert checked.diagnostic_complete
+    proof = sound(checked, path)
+    assert checked.status == "NG" and "缺少功能报告" in checked.suggestions and "缺少可靠性报告" in checked.suggestions
+    assert {point.point_id for point in proof.proof_points()} == {"missing-report:功能报告", "missing-report:可靠性报告"}
+    assert not any(isinstance(outcome, Undetermined) for outcome in proof.outcomes)
 
 
 def test_a_missing_report_and_a_measured_defect_are_both_reported(tmp_path):
-    checked = clause_2(original(tmp_path, TITLES[:-1], values=(10, 12, 10), result="NG"))
+    path = original(tmp_path, TITLES[:-1], values=(10, 12, 10), result="NG")
+    checked = clause_2(path)
+    proof = sound(checked, path)
     assert checked.status == "NG"
-    assert all(text in checked.suggestions for text in ("缺少可靠性报告", "实测值12超出要求范围", "结果不是OK"))
+    assert "缺少可靠性报告" in checked.suggestions
+    assert {point.point_id.split(":")[0] for point in proof.proof_points()} == {"missing-report", "measurement-outside", "evaluation-not-ok"}
+    # Each of the three reports present carries its own deviation and its own rejected result.
+    outside = points(proof, "measurement-outside")
+    assert len(outside) == 3 and {point.observation for point in outside} == {"实测值“12”超出要求“10±0.2”"}
+    assert {source.locator.sheet for point in outside for source in point.sources} == set(TITLES[:-1])
+    # A rejected result is the cell's own value against the allowed set, not a sentence about it.
+    rejected = points(proof, "evaluation-not-ok")
+    assert len(rejected) == 3
+    assert all(isinstance(point, TargetDefect) and point.actual == "NG" and point.source.locator.cell == "F3" for point in rejected)
+    assert all(point.expect == InSetExpect(allowed=("OK",), case_insensitive=True) for point in rejected)
 
 
 def test_bubble_drawing_absent_unavailable_and_present_but_unread(tmp_path):
-    missing = clause_4(original(tmp_path))
-    assert missing.status == "NG" and next(p.part_number for p in missing.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == "A1"
-    unread = clause_4(original(tmp_path), GroupContextInput(unavailable_files={"reference": "气泡图"}))
-    assert unread.status == "UNABLE" and not any(p.kind in {"missing_document", "wrong_document"} for p in unread.diagnostic_points)
-    page = clause_4(original(tmp_path, bubble=True))
+    path = original(tmp_path)
+    missing = clause_4(path)
+    (absent,) = (point for point in sound(missing, path).proof_points() if isinstance(point, SupplyDefect))
+    assert missing.status == "NG" and (absent.mode, absent.document, absent.part_number) == ("missing", "气泡图", "A1")
+    unread = clause_4(path, GroupContextInput(unavailable_files={"reference": "气泡图"}))
+    assert unread.status == "UNABLE" and not any(isinstance(point, SupplyDefect) for point in sound(unread, path).proof_points())
+    path = original(tmp_path, bubble=True)
+    page = clause_4(path)
     assert page.status == "UNABLE" and "ISIR内工作表“气泡图”" in page.suggestions
+    (gap,) = sound(page, path).proof_points()
+    assert isinstance(gap, UnreadGap) and any(source.excerpt == "气泡图" for source in gap.sources)
 
 
 @pytest.mark.parametrize("clause", [clause_1, clause_2, clause_3, clause_4])
@@ -104,7 +159,109 @@ def test_unlocated_evaluation_subcolumns_do_not_mask_measurement(tmp_path, value
     book.save(path)
     book.close()
     item = clause_2(path)
+    proof = sound(item, path)
     assert item.status == status and "未能定位OK与NOT OK两栏" in item.suggestions
+    assert any(isinstance(point, UnreadGap) and "未能定位OK与NOT OK两栏" in point.reason for point in proof.proof_points())
     if status == "NG":
-        assert "实测值12超出要求范围" in item.suggestions
+        (outside,) = (point for point in points(proof, "measurement-outside") if point.sources[0].locator.sheet == TITLES[0])
+        assert [(s.locator.cell, s.excerpt) for s in outside.sources] == [("B3", "10±0.2"), ("D3", "12")]
         assert any(s.excerpt == "12" and getattr(s.locator, "cell", None) == "D3" for s in item.evidence.sources)
+
+
+def test_measurement_and_disposition_have_separate_source_bound_lifetimes(tmp_path):
+    path = original(tmp_path)
+    for edits, expected in [({"D3": 12, "F3": "NG"}, {"measurement-outside", "evaluation-not-ok"}), ({"D3": 10}, {"evaluation-not-ok"}), ({"F3": "OK"}, set())]:
+        book = load_workbook(path)
+        for key, value in edits.items():
+            book.active[key] = value
+        book.save(path)
+        book.close()
+        result = clause_2(path)
+        proof = sound(result, path)
+        assert {point.point_id.split(":")[0] for point in proof.proof_points()} == expected
+        for point in points(proof, "measurement-outside"):
+            assert isinstance(point, ScopeDefect)
+            assert [(s.locator.cell, s.excerpt) for s in point.sources] == [("B3", "10±0.2"), ("D3", "12")]
+        assert (result.status == "PASS") == (not expected)
+
+
+def test_located_deviation_without_an_approval_files_the_missing_document_and_the_located_deviation(tmp_path):
+    path = original(tmp_path, values=(10, 10, 12))
+    result = clause_1(path)
+    proof = sound(result, path)
+    assert result.status == "NG"
+    assert [point.document for point in proof.proof_points() if isinstance(point, SupplyDefect)] == ["顾客工程批准或偏差许可"]
+    (outside,) = points(proof, "measurement-outside")
+    assert [source.locator.cell for source in outside.sources] == ["B3", "E3"]
+
+
+def test_unrecognized_rejection_mark_points_to_nok_not_ok(tmp_path):
+    path = original(tmp_path)
+    book = load_workbook(path)
+    sheet = book.active
+    sheet.insert_rows(3)
+    sheet.merge_cells("F2:G2")
+    sheet["F3"] = "OK"
+    sheet["G3"] = "NOT OK"
+    sheet["F4"] = "√"
+    sheet["G4"] = "不知道是否签核"
+    book.save(path)
+    book.close()
+    result = clause_2(path)
+    assert result.status == "UNABLE", result.suggestions
+    (gap,) = sound(result, path).proof_points()
+    assert isinstance(gap, UnreadGap) and gap.point_id.startswith("measurement-unread")
+    assert [(source.locator.cell, source.excerpt) for source in gap.sources] == [("G4", "不知道是否签核")]
+
+
+def test_same_number_drawing_inscription_mismatch_preserves_both_originals(tmp_path, monkeypatch):
+    report = original(tmp_path)
+    pdf_path = tmp_path / "气泡图.pdf"
+    with fitz.open() as pdf:
+        pdf.new_page().insert_text((50, 100), "Drawing no. 1 nominal tolerance.")
+        pdf.save(pdf_path)
+    monkeypatch.setattr(
+        "audit.checker_lib.uaes.inspection_drawing.transcribe",
+        lambda *_a, **_kw: {
+            "part": "A1",
+            "drawing_number": None,
+            "name": "壳体",
+            "subject_bbox": [650, 750, 950, 950],
+            "drawing": True,
+            "fully_examined": True,
+            "entries": [{"index": "1", "requirement": "10±0.5", "bbox": [200, 300, 500, 400]}],
+        },
+    )
+    peer = AuditInput(audit_id="drawing", file_url=str(pdf_path))
+    result = clause_4(report, GroupContextInput(by_doc_type={"气泡图": [peer]}, by_audit_id={"drawing": peer}))
+    assert result.status == "NG", result.suggestions
+    (point,) = sound(result, report).proof_points()
+    assert isinstance(point, ConflictDefect) and point.point_id == "specification:1"
+    assert (point.left_role, point.left_value, point.right_role, point.right_value) == ("气泡图", "10±0.5", "检验报告", "10±0.2")
+    assert (point.left_source.file_version_id, point.left_source.locator.kind, point.left_source.locator.page) == ("drawing", "pdf_page", 1)
+    assert (point.right_source.file_version_id, point.right_source.locator.cell) == (report.name, "B3")
+
+
+def test_a_title_block_for_another_part_is_a_conflict_between_the_two_originals(tmp_path, monkeypatch):
+    report = original(tmp_path)
+    pdf_path = tmp_path / "气泡图.pdf"
+    with fitz.open() as pdf:
+        pdf.new_page().insert_text((50, 100), "Drawing no. 1 nominal tolerance.")
+        pdf.save(pdf_path)
+    monkeypatch.setattr(
+        "audit.checker_lib.uaes.inspection_drawing.transcribe",
+        lambda *_a, **_kw: {
+            "part": "B2",
+            "drawing_number": None,
+            "name": "壳体",
+            "subject_bbox": [650, 750, 950, 950],
+            "drawing": True,
+            "fully_examined": True,
+            "entries": [{"index": "1", "requirement": "10±0.2", "bbox": [200, 300, 500, 400]}],
+        },
+    )
+    peer = AuditInput(audit_id="drawing", file_url=str(pdf_path))
+    result = clause_4(report, GroupContextInput(by_doc_type={"气泡图": [peer]}, by_audit_id={"drawing": peer}))
+    assert result.status == "NG", result.suggestions
+    (point,) = sound(result, report).proof_points()
+    assert isinstance(point, ConflictDefect) and (point.point_id, point.left_value, point.right_value) == ("part", "A1", "B2")

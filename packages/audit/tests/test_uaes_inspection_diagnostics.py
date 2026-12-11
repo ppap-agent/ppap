@@ -6,6 +6,7 @@ from audit.checkers.uaes.U01 import checker as inspection
 from audit.checkers.uaes.U02.checker import clause_1 as comparison
 from audit.checkers.uaes.U03.checker import clause_1 as certificate
 from audit.contracts import AuditInput, GroupContextInput
+from audit.proofs import ConflictDefect, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
 from openpyxl import Workbook, load_workbook
 
 
@@ -25,7 +26,8 @@ def reports(path):
 
 
 def points_with(result, key):
-    return [point for point in result.diagnostic_points if point.point_id.split(":")[0] == key]
+    assert result.proof is not None
+    return [point for point in result.proof.proof_points() if point.point_id.split(":")[0] == key]
 
 
 def test_measurement_and_disposition_have_separate_source_bound_lifetimes(tmp_path):
@@ -37,10 +39,13 @@ def test_measurement_and_disposition_have_separate_source_bound_lifetimes(tmp_pa
         book.save(path)
         book.close()
         result = inspection.clause_2(path)
-        assert {p.point_id.split(":")[0] for p in result.diagnostic_points} == expected
+        assert result.proof is not None
+        assert {p.point_id.split(":")[0] for p in result.proof.proof_points()} == expected
         for point in points_with(result, "measurement-outside"):
-            assert point.kind == "condition_failed"
+            assert isinstance(point, ScopeDefect)
             assert [(s.locator.cell, s.excerpt) for s in point.sources] == [("B3", "25±1"), ("D3", "28")]
+        for point in points_with(result, "evaluation-not-ok"):
+            assert isinstance(point, TargetDefect)
         assert (result.status == "PASS") == (not expected)
 
 
@@ -65,10 +70,10 @@ def test_same_number_drawing_inscription_mismatch_preserves_both_originals(tmp_p
     peer = AuditInput(audit_id="drawing", file_url=str(pdf_path))
     batch = GroupContextInput(by_doc_type={"气泡图": [peer]}, by_audit_id={"drawing": peer})
     result = inspection.clause_4(report, batch)
-    assert result.status == "NG", result.suggestions
-    (point,) = result.diagnostic_points
-    assert (point.kind, point.expected, point.actual) == ("mismatch", "25±2", "25±1")
-    expected, actual = [{**s.locator.model_dump(mode="json"), "file_version_id": s.file_version_id} for s in point.sources]
+    assert result.status == "NG" and result.proof is not None, result.suggestions
+    (point,) = result.proof.proof_points()
+    assert isinstance(point, ConflictDefect) and (point.left_value, point.right_value) == ("25±2", "25±1")
+    expected, actual = [{**s.locator.model_dump(mode="json"), "file_version_id": s.file_version_id} for s in (point.left_source, point.right_source)]
     assert (expected["file_version_id"], expected["kind"], expected["page"]) == ("drawing", "pdf_page", 1)
     assert (actual["file_version_id"], actual["cell"]) == (report.name, "B3")
 
@@ -81,10 +86,11 @@ def test_deadline_witness_is_bound_to_role_not_first_equal_date(tmp_path):
     book.save(path)
     book.close()
     result = certificate(path)
-    assert result.status == "NG"
-    (point,) = result.diagnostic_points
+    assert result.status == "NG" and result.proof is not None
+    (point,) = result.proof.proof_points()
+    assert isinstance(point, ScopeDefect)
     assert [s.locator.cell for s in point.sources] == ["B2"]
-    assert point.kind == "condition_failed" and "2000-03-04" in point.observation
+    assert "2000-03-04" in point.observation
 
 
 def test_signature_and_seal_observations_need_their_own_typed_witness(tmp_path, monkeypatch):
@@ -104,9 +110,12 @@ def test_signature_and_seal_observations_need_their_own_typed_witness(tmp_path, 
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
     result = comparison(path)
-    assert result.status == "NG" and not result.diagnostic_complete
-    assert {point.point_id for point in result.diagnostic_points} == {"sign_0", "supplier_seal"}
-    for point in result.diagnostic_points:
+    assert result.status == "NG" and result.proof is not None
+    defects = [point for point in result.proof.proof_points() if isinstance(point, ScopeDefect)]
+    gaps = [point for point in result.proof.proof_points() if isinstance(point, UnreadGap)]
+    assert {point.point_id for point in defects} == {"sign_0", "supplier_seal"}
+    assert [point.point_id for point in gaps] == ["sign_2"]
+    for point in defects:
         assert {source.locator.cell for source in point.sources} == {{"sign_0": "A3", "supplier_seal": "A4"}[point.point_id]}
 
 
@@ -127,8 +136,8 @@ def test_native_comparison_finds_signer_labels_outside_pdf_search_window(tmp_pat
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
     result = comparison(path)
-    assert result.status == "PASS", result.suggestions
-    assert not result.diagnostic_points
+    assert result.status == "PASS" and result.proof is not None, result.suggestions
+    assert not result.proof.proof_points()
     assert set(signer_cells) <= {getattr(source.locator, "cell", None) for source in result.evidence.sources}
 
 
@@ -146,9 +155,9 @@ def test_unrecognized_rejection_mark_points_to_nok_not_ok(tmp_path):
     book.close()
 
     result = inspection.clause_2(path)
-    assert result.status == "UNABLE", result.suggestions
-    (point,) = result.diagnostic_points
-    assert point.kind == "unread"
+    assert result.status == "UNABLE" and result.proof is not None, result.suggestions
+    (point,) = result.proof.proof_points()
+    assert isinstance(point, UnreadGap)
     assert [(source.locator.cell, source.excerpt) for source in point.sources] == [("G4", "不知道是否签核")]
 
 
@@ -160,7 +169,8 @@ def test_located_deviation_does_not_establish_complete_approval_diagnostics(tmp_
     book.close()
 
     result = inspection.clause_1(path)
-    assert result.status == "NG" and any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
+    assert result.status == "NG" and result.proof is not None
+    assert any(isinstance(p, SupplyDefect) and p.mode == "missing" for p in result.proof.proof_points())
     (point,) = points_with(result, "measurement-outside")
+    assert isinstance(point, ScopeDefect)
     assert [source.locator.cell for source in point.sources] == ["B3", "D3"]
-    assert not result.diagnostic_complete

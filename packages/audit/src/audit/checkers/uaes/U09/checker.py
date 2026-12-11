@@ -1,18 +1,22 @@
 """Require the listed content, filled supplier signature fields and a stamp."""
 
-from dataclasses import replace
-
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.packaging import SIGNERS, missing_sections, sign_fields, supplier_roles
 from audit.checker_lib.uaes.visual import read_visual_fields
-from audit.clauses import Verdict, clause, ng, read_failure, unable
-from audit.contracts import GroupContextInput
-from audit.tools.audit_diagnostics import condition_failure, diagnosed, visual_witnesses
+from audit.clauses import ClauseReadError, PreparedProof, clause, read_failure
+from audit.contracts import EvidenceSource, GroupContextInput
+from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.compare import all_of
 from audit.tools.read import read_form_text
-from audit.tools.rules import require, rule_all
 from audit.tools.visual import is_present
 from documents.original import Original
+
+_CONTENT_QUOTE = (
+    "文件内容标题必须包含“包装方案”；文件还必须同时包含“零件基础信息”“供应商基础信息”“包装设计的基本要求”"
+    "“针对该零件包装的特殊要求”“包装方案信息”“包装材料清单”六个内容块。以上七项全部满足才通过，否则不通过。"
+)
+_MARKS_QUOTE = "代表供应商的编制、审核、批准签署栏还须同时具备手写签字与受控印章或公章"
 
 
 def _content_requirement(label: str) -> str:
@@ -21,37 +25,42 @@ def _content_requirement(label: str) -> str:
     return f"有{label.removesuffix('实质内容')}内容块并写有实际内容，小标题可以不同"
 
 
-def _content_observation(label: str) -> str:
-    if label.startswith("含"):
-        return "没有读到含“包装方案”的文件内容标题"
-    return f"没有{label.removesuffix('实质内容')}的实际内容"
+def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...] = ()) -> Undetermined:
+    return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
+
+
+def _defect(point_id: str, requirement: str, observation: str, quote: str, sources: tuple[EvidenceSource, ...]) -> Violated | Undetermined:
+    """A located absence is a defect; one without a located witness is only an open reading."""
+    if not sources:
+        return _gap(point_id, requirement, observation + "，但缺少可定位的原件依据，需人工复核")
+    scope = ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)
+    return Violated(defect=ScopeDefect(point_id=point_id, requirement=requirement, observation=observation, rule_quote=quote, scope=scope, sources=sources))
 
 
 @clause("PKG:1", title="包装方案标题、六个内容块与供应商签署", formats=frozenset({".xlsx", ".xlsm", ".xls", ".docx", ".pdf"}))
-def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdict:
+def required_content_and_marks(doc: Original, batch: GroupContextInput) -> PreparedProof:
     form = read_form_text(doc)
     reads = OriginalReads(doc)
-    findings: list[Verdict] = []
+    outcomes: list[Met | Violated | Undetermined] = []
+    # A technical failure never replaces a defect already proved from the original.
+    errors: list[tuple[str, str, str]] = []
     try:
         missing, complete, assessed = missing_sections(form, reads)
     except Exception as exc:
-        findings.append(read_failure(exc))
+        unreadable = read_failure(exc)
+        if unreadable.status == "ERR":
+            errors.append(("content-read-error", "标题和内容块", unreadable.reason))
+        else:
+            outcomes.append(_gap("content-read", "标题和内容块", unreadable.reason))
     else:
         scope = tuple(reads.record(area, inspected) for area, inspected in form.search_areas) if missing else ()
         labels = "、".join(missing)
-        sections = require(
-            True if not missing else False if complete else None,
-            passed="标题及六个内容块有实际内容",
-            failed=f"原件缺少{labels}",
-            unknown=f"未能在可读取内容中确认{labels}，原件仍有未读取内容",
-        )
-        if sections.status == "NG":
-            sections = diagnosed(
-                sections,
-                *(condition_failure(point_id=f"content:{label}", requirement=_content_requirement(label), observation=_content_observation(label), sources=scope) for label in missing),
-                complete=assessed,
-            )
-        findings.append(sections)
+        if missing and not complete:
+            outcomes.append(_gap("content-unread", labels, f"未能在可读取内容中确认{labels}，原件仍有未读取内容", scope))
+        else:
+            outcomes.extend(_defect(f"content:{label}", _content_requirement(label), f"原件缺少{label}", _CONTENT_QUOTE, scope) for label in missing)
+            if missing and not assessed:
+                outcomes.append(_gap("content-unassessed", "六个内容块", "文件缺少“包装方案”内容标题，其余正文未归类读取，未据此判断各内容块是否缺失", scope))
 
     roles = supplier_roles(form, reads, doc)
     absent = [role for role in SIGNERS if role not in roles]
@@ -59,65 +68,58 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
         scope = tuple(reads.record(area, inspected) for area, inspected in form.search_areas)
         labels = "、".join(f"“{role}”" for role in absent)
         if form.unread:
-            findings.append(unable(f"尚未核实供应商{labels}签署栏", None))
+            outcomes.append(_gap("slot-unread", f"供应商{labels}签署栏", "原件仍有未读取内容", scope))
         else:
-            findings.append(
-                diagnosed(
-                    ng("原件中没有供应商编制、审核、批准签署栏" if not roles else f"原件中没有{labels}签署栏", None),
-                    *(condition_failure(point_id=f"slot:{role}", requirement=f"设供应商“{role}”签署栏，栏内手写签字", observation=f"没有供应商“{role}”签署栏", sources=scope) for role in absent),
-                    complete=True,
-                )
+            outcomes.extend(
+                _defect(f"slot:{role}", f"设供应商“{role}”签署栏，栏内手写签字", f"原件中没有“{role}”签署栏" if roles else f"原件中没有供应商“{role}”签署栏", _MARKS_QUOTE, scope) for role in absent
             )
     if roles:
         marks, failure = read_visual_fields(batch.by_audit_id[doc.file_version_id], sign_fields(roles), native=False)
         reads.include(marks.sources)
         if failure:
-            findings.append(Verdict(failure.status, "签字和印章未能读取：" + failure.reason, None))
+            reason = "签字和印章未能读取：" + failure.reason
+            if failure.status == "ERR":
+                errors.append(("signature-read-error", "签字和印章", reason))
+            else:
+                outcomes.append(_gap("signature-unread", "签字和印章", reason, marks.sources))
         elif not marks.sources:
-            findings.append(unable("签署区的签字和印章缺少可定位的原件依据，需人工复核", None))
+            outcomes.append(_gap("signature-sources", "签署区的签字和印章", "缺少可定位的原件依据，需人工复核"))
         else:
             signed = {role: is_present(marks.state(f"sign_{i}"), unreadable=None) for i, role in enumerate(roles)}
             seal = is_present(marks.state("seal"), unreadable=None)
             if all_of((*signed.values(), seal)) is not True:
-                unsigned = [f"“{role}”" for role, seen in signed.items() if seen is False]
-                if unsigned:
-                    findings.append(
-                        diagnosed(
-                            ng("、".join(unsigned) + "栏没有手写签字", None),
-                            *(
-                                condition_failure(
-                                    point_id=f"sign:{role}",
-                                    requirement=f"供应商“{role}”栏手写签字（纯打印体姓名不算，电子手写签名也算）",
-                                    observation="没有手写签字",
-                                    sources=visual_witnesses(marks, f"sign_{i}", False),
-                                )
-                                for i, role in enumerate(roles)
-                                if signed[role] is False
-                            ),
-                            complete=True,
+                for i, role in enumerate(roles):
+                    if signed[role] is False:
+                        outcomes.append(
+                            _defect(
+                                f"sign:{role}",
+                                f"供应商“{role}”栏手写签字（纯打印体姓名不算，电子手写签名也算）",
+                                f"“{role}”栏没有手写签字",
+                                _MARKS_QUOTE,
+                                # The field-level witness is preferred; without one the read signing area still locates the observation.
+                                visual_witnesses(marks, f"sign_{i}", False) or marks.sources,
+                            )
                         )
-                    )
+                    elif signed[role] is None:
+                        outcomes.append(_gap(f"sign:{role}", f"“{role}”栏手写签字", "尚未从原件核实，需人工复核", marks.sources))
                 if seal is False:
-                    findings.append(
-                        diagnosed(
-                            ng("编制、审核、批准签署区没有受控印章或公章（只盖“质量部专用章”这类普通部门专用章的不算），请在签署区加盖受控章或公章", None),
-                            condition_failure(
-                                point_id="seal",
-                                requirement="签署区盖受控印章或公章（电子签章也算），一处即可；章面没有“受控”字样的普通部门专用章（如“质量部专用章”）不算",
-                                observation="没有受控印章或公章",
-                                sources=visual_witnesses(marks, "seal", False),
-                            ),
-                            complete=True,
+                    outcomes.append(
+                        _defect(
+                            "seal",
+                            "签署区盖受控印章或公章（电子签章也算），一处即可；章面没有“受控”字样的普通部门专用章（如“质量部专用章”）不算",
+                            "编制、审核、批准签署区没有受控印章或公章（只盖“质量部专用章”这类普通部门专用章的不算），请在签署区加盖受控章或公章",
+                            _MARKS_QUOTE,
+                            visual_witnesses(marks, "seal", False) or marks.sources,
                         )
                     )
-                unclear = [f"“{role}”栏手写签字" for role, seen in signed.items() if seen is None]
-                if seal is None:
-                    unclear.append("签署区的受控印章或公章")
-                if unclear:
-                    findings.append(unable("尚未从原件核实" + "、".join(unclear) + "，需人工复核", None))
+                elif seal is None:
+                    outcomes.append(_gap("seal", "签署区的受控印章或公章", "尚未从原件核实，需人工复核", marks.sources))
 
-    finding = rule_all(
-        *findings,
-        passed="原件标题含“包装方案”，六个内容块均有实际内容；编制、审核、批准签署栏均有手写签字，签署区有印章。",
-    )
-    return replace(finding, reason=("包装方案" if finding.status == "NG" else "") + finding.reason, evidence=reads.evidence, scope=reads.scope)
+    sources = tuple(reads.sources)
+    if errors and not any(isinstance(outcome, Violated) for outcome in outcomes):
+        raise ClauseReadError(errors[0][2], reads.evidence, scope=reads.scope)
+    outcomes.extend(_gap(point_id, label, reason, sources) for point_id, label, reason in errors)
+    if not outcomes:
+        passed = "原件标题含“包装方案”，六个内容块均有实际内容；编制、审核、批准签署栏均有手写签字，签署区有印章"
+        outcomes.append(Met(witnesses=sources, summary=passed) if sources else _gap("original-facts", "原件事实", "未取得可追溯的原件事实，不能判为通过"))
+    return PreparedProof(ClauseProof(outcomes=tuple(outcomes), scope=ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)), evidence=reads.evidence)

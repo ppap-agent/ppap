@@ -13,6 +13,7 @@ from audit.checkers.uaes.U11 import checker as history
 from audit.checkers.uaes.U17 import checker as warrant
 from audit.checkers.uaes.U19 import checker as approval
 from audit.contracts import AuditInput, GroupContextInput
+from audit.proofs import SupplyDefect, UnreadGap
 from documents.original import Original
 from openpyxl import Workbook, load_workbook
 from openpyxl.drawing.image import Image as ExcelImage
@@ -121,7 +122,8 @@ def test_figure_caption_in_original_does_not_demand_resubmission(tmp_path):
     ws.append(["Part Number/零件号：A1", "Part Name/零件名称：壳体"])
     book.save(path)
     result = inspection.clause_4(path)
-    assert result.status == "UNABLE" and not any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
+    assert result.status == "UNABLE" and result.proof is not None
+    assert not any(isinstance(p, SupplyDefect) for p in result.proof.proof_points())
     assert any(getattr(s.locator, "cell", None) == "A1" and s.excerpt == "气泡图" for s in result.evidence.sources)
 
 
@@ -387,8 +389,8 @@ def test_unread_reason_selection_is_one_open_point(tmp_path, monkeypatch):
     facts = {"reason_for_submission": checked(("首次", None), ("其它", None)), "reason_other_text": {"present": True, "value": ""}}
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", reply(facts))
     result = warrant.clause_4(doc)
-    assert result.status == "UNABLE"
-    assert [point.point_id for point in result.diagnostic_points] == ["reason_for_submission"]
+    assert result.status == "UNABLE" and result.proof is not None
+    assert [point.point_id for point in result.proof.proof_points()] == ["reason_for_submission"]
 
 
 def test_a_proved_field_failure_does_not_open_the_explanation_reference(tmp_path, monkeypatch):
@@ -405,4 +407,5 @@ def test_a_proved_field_failure_does_not_open_the_explanation_reference(tmp_path
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", reply(facts))
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.WarrantFacts.read_reference", lambda self, value: opened.append(value))
     result = warrant.clause_1(doc)
-    assert result.status == "NG" and not opened and not result.diagnostic_complete
+    assert result.status == "NG" and not opened and result.proof is not None
+    assert any(isinstance(point, UnreadGap) for point in result.proof.proof_points())

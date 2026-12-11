@@ -13,4 +13,6 @@ def test_photo_reason_names_the_uploaded_file_not_the_worker_path(tmp_path):
     result = clause_1(doc, GroupContextInput(by_audit_id={item.audit_id: item}))
     assert result.status == "NG"
     assert "生产件照片.jpg" in result.suggestions and "source-2.jpg" not in result.suggestions
+    (point,) = result.proof.proof_points()
+    assert point.point_id == "original-object" and "生产件照片.jpg" in point.observation
     assert "source-2.jpg" in clause_1(path).suggestions  # standalone input has no upload metadata
