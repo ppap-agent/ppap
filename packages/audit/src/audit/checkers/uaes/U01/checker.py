@@ -35,7 +35,7 @@ from audit.proofs import (
     Met,
     NotApplicable,
     ReadScope,
-    RelationCheckpoint,
+    RelationCriterion,
     ScopeDefect,
     SupplyDefect,
     TargetDefect,
@@ -44,6 +44,7 @@ from audit.proofs import (
     ValueComparison,
     Violated,
 )
+from audit.tools.audit_ir import Read
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, related_files, version_of
 from audit.tools.compare import any_of, compact, same_unique
 from documents.table.address import ref
@@ -61,6 +62,7 @@ REQUIREMENT_COLUMN = "每份报告的“要求”列必须有内容"
 RESULT_OK = "同行“结果”为“OK”"
 SIGNATURE = "该报告下方的“供应商负责人”区域必须有对应签字"
 SEAL = "上述签署区还须加盖供应商有效印章"
+BUBBLE_SPEC_COMPARISON = RelationCriterion(left_role="气泡图", right_role="检验报告", target_side="right", comparison=ValueComparison.SPECIFICATION)
 BUBBLE_IDENTITY = "必须存在与当前物料编号、物料名称均一致的气泡图"
 BUBBLE_MISSING_INDEX = "ISIR 中每一个有编号的尺寸项，气泡图上须有同号气泡"
 REPORT_MISSING_INDEX = "气泡图上每一个气泡号，ISIR 中须有对应尺寸项"
@@ -621,7 +623,7 @@ def stated(value: str, source: EvidenceSource | None) -> bool:
     return source is not None and "".join(value.split()) in "".join(source.excerpt.split())
 
 
-@clause("IR:4", title="同物料号与名称的气泡图及双向对齐", formats=FORMATS, read=READ)
+@clause("IR:4", title="同物料号与名称的气泡图及双向对齐", formats=FORMATS, read=READ, field_criteria={BUBBLE_SPEC_COMPARISON.left_role: BUBBLE_SPEC_COMPARISON})
 def clause_4(inspection: InspectionReports) -> ClauseProof:
     identities: dict[str, dict[str, EvidenceSource]] = {}
     part, name = inspection.identity(identities)
@@ -731,21 +733,11 @@ def clause_4(inspection: InspectionReports) -> ClauseProof:
                     if not inscription or not reported or len(pair) != 2 or not stated(inscription, pair[0]) or not stated(reported, pair[1]):
                         outcomes.append(gap(f"specification-unread:{key}", field, f"{field}在报告或气泡图上未能定位到两端原值，无法比对", pair))
                         continue
-                    relation = RelationCheckpoint(
-                        point_id=f"specification:{key}",
-                        field=field,
-                        comparison=ValueComparison.SPECIFICATION,
-                        left_role="气泡图",
-                        right_role="检验报告",
-                        left_value=inscription,
-                        right_value=reported,
-                        left_source=pair[0],
-                        right_source=pair[1],
-                    )
+                    relation = BUBBLE_SPEC_COMPARISON.checkpoint(f"specification:{key}", field, left=Read(inscription, pair[0], inline_label=key), right=Read(reported, pair[1]))
                     relations.append(relation)
                     same = relation.evaluate()
                     if same is None:
-                        outcomes.append(gap(f"specification-unread:{key}", field, f"{field}在报告或气泡图上未能完整读出，无法比对", pair))
+                        outcomes.append(gap(relation.point_id, field, f"{field}在报告或气泡图上未能完整读出，无法比对", pair))
                     elif not same:
                         mismatches.append(f"{key}：报告“{reported}”，图纸“{inscription}”")
                         outcomes.append(Violated(defect=relation.violation()))

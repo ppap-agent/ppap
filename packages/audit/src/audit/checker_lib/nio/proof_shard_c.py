@@ -25,7 +25,7 @@ from audit.engine.checkers.control_plan_section_headers import detail_section_he
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, TargetCheckpoint, Violated
+from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, RelationCheckpoint, TargetCheckpoint, Violated
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     finish_carrier,
@@ -60,6 +60,7 @@ class Proof:
     outcomes: list[PointOutcome] = field(default_factory=list)
     points: set[str] = field(default_factory=set)
     target_checks: list[TargetCheckpoint] = field(default_factory=list)
+    relation_checks: list[RelationCheckpoint] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
     def met(self, *sources: EvidenceSource, summary: str = "") -> None:
@@ -111,7 +112,7 @@ class Proof:
         outcomes = self.outcomes
         if any(not isinstance(item, Met) for item in outcomes):
             outcomes = [item if not isinstance(item, Met) or item.summary else item.model_copy(update={"summary": "已核实部分比较项"}) for item in outcomes]
-        return finish_carrier(self.carrier, outcomes, notes=self.notes, target_checks=self.target_checks)
+        return finish_carrier(self.carrier, outcomes, notes=self.notes, target_checks=self.target_checks, relation_checks=self.relation_checks)
 
 
 @contextmanager
@@ -428,11 +429,6 @@ def table_rows(
             rows, headers, scope = recovered_rows, recovered_headers, recovered_scope
     locations = tuple(dict.fromkeys(safe_excel_source(carrier, source) for source in scope.searched_sources))
     return rows, headers, scope.model_copy(update={"searched_sources": locations})
-
-
-def contains_match(left: str, right: str) -> bool:
-    first, second = normalize_key(left), normalize_key(right)
-    return bool(first and second) and (first in second or second in first)
 
 
 def part_identity(proof: Proof, ref_carrier: CarrierWorkbook, left_sheets: Sequence[Worksheet], right_sheets: Sequence[Worksheet]) -> bool:

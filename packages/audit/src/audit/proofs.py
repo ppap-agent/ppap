@@ -3,20 +3,26 @@
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
-from typing import Annotated, Any, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
 from pydantic import Field, field_validator, model_serializer, model_validator
 
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.models import Artifact, EvidenceSource, Locator, _Text
-from audit.tools.compare import FieldLabel, compact
+from audit.tools.compare import FieldLabel, compact, contains_match
 from audit.tools.measurement_formula import MeasurementFormula, MeasurementOperands, ScoreOperands
 from audit.tools.pfmea_scores import PfmeaScoreFormula
 from audit.tools.quantity_ir import same_spec_text
+
+if TYPE_CHECKING:
+    from audit.tools.audit_ir import Read
+
 
 MergeScope = Literal["clause", "file", "batch"]
 
@@ -151,7 +157,6 @@ class ConditionalCriterion:
 
 
 ScalarCriterion = NonEmptyExpect | InSetExpect | BoundsCriterion | ConditionalCriterion | MeasurementFormula | PfmeaScoreFormula
-FieldCriterion = ScalarCriterion | tuple[ScalarCriterion, ...]
 
 
 class InBoundsExpect(BoundsCriterion):
@@ -306,10 +311,13 @@ class ValueComparison(StrEnum):
     TEXT = "text"
     COMPATIBILITY_TEXT = "compatibility_text"
     SPECIFICATION = "specification"
+    NORMALIZED_CONTAINMENT = "normalized_containment"
 
     def matches(self, left: str | None, right: str | None) -> bool | None:
         if not left or not right:
             return None
+        if self == ValueComparison.NORMALIZED_CONTAINMENT:
+            return contains_match(left, right)
         if left == right:
             return True
         if self == ValueComparison.SPECIFICATION:
@@ -317,6 +325,40 @@ class ValueComparison(StrEnum):
         if self == ValueComparison.COMPATIBILITY_TEXT:
             return unicodedata.normalize("NFKC", left) == unicodedata.normalize("NFKC", right)
         return False
+
+
+@dataclass(frozen=True, kw_only=True)
+class RelationCriterion:
+    """Ordered roles, the target document's side and the comparison selected by the clause."""
+
+    left_role: str
+    right_role: str
+    target_side: Literal["left", "right"]
+    comparison: ValueComparison
+
+    def accepts(self, relation: RelationCheckpoint, target_version: str) -> bool:
+        target = relation.left_source if self.target_side == "left" else relation.right_source
+        return target.file_version_id == target_version and (relation.left_role, relation.right_role, relation.comparison) == (self.left_role, self.right_role, self.comparison)
+
+    def checkpoint(self, point_id: str, field: str, *, left: Read[str], right: Read[str]) -> RelationCheckpoint:
+        check = RelationCheckpoint(
+            point_id=point_id,
+            field=field,
+            comparison=self.comparison,
+            left_role=self.left_role,
+            right_role=self.right_role,
+            left_value=left.raw,
+            left_source=left.source,
+            left_inline_label=left.inline_label,
+            right_value=right.raw,
+            right_source=right.source,
+            right_inline_label=right.inline_label,
+        )
+        record_checkpoint(check)
+        return check
+
+
+FieldCriterion = ScalarCriterion | RelationCriterion | tuple[ScalarCriterion | RelationCriterion, ...]
 
 
 class RelationCheckpoint(Artifact):
@@ -332,6 +374,11 @@ class RelationCheckpoint(Artifact):
     right_value: _Text
     left_source: EvidenceSource
     right_source: EvidenceSource
+    left_inline_label: FieldLabel | None = None
+    right_inline_label: FieldLabel | None = None
+
+    def operands(self) -> tuple[tuple[str, EvidenceSource, FieldLabel | None], ...]:
+        return ((self.left_value, self.left_source, self.left_inline_label), (self.right_value, self.right_source, self.right_inline_label))
 
     @model_validator(mode="after")
     def distinct_operands(self) -> Self:
@@ -342,20 +389,37 @@ class RelationCheckpoint(Artifact):
         return self
 
     def binds(self, defect: ConflictDefect) -> bool:
-        def operand(role: str, value: str, source: EvidenceSource) -> tuple:
-            return role, value, source.location_key
+        def binding(pair: RelationCheckpoint) -> tuple:
+            sites = tuple((value, source.location_key, label) for value, source, label in pair.operands())
+            return pair.point_id, pair.field, pair.comparison, pair.merge_scope, pair.left_role, pair.right_role, sites
 
-        return (
-            (self.point_id, self.field, self.comparison, self.merge_scope) == (defect.point_id, defect.field, defect.comparison, defect.merge_scope)
-            and operand(self.left_role, self.left_value, self.left_source) == operand(defect.left_role, defect.left_value, defect.left_source)
-            and operand(self.right_role, self.right_value, self.right_source) == operand(defect.right_role, defect.right_value, defect.right_source)
-        )
+        return binding(self) == binding(defect)
 
     def evaluate(self) -> bool | None:
         return self.comparison.matches(self.left_value, self.right_value)
 
     def violation(self, *, extra_sources: tuple[EvidenceSource, ...] = ()) -> ConflictDefect:
         return ConflictDefect(**self.model_dump(), extra_sources=extra_sources)
+
+
+Checkpoint = TargetCheckpoint | RelationCheckpoint
+_BOUND_CHECKS: ContextVar[set[Checkpoint] | None] = ContextVar("bound_checks", default=None)
+
+
+def record_checkpoint(check: Checkpoint) -> None:
+    if (bound := _BOUND_CHECKS.get()) is not None:
+        bound.add(check)
+
+
+@contextmanager
+def capture_checkpoints(enabled: bool) -> Iterator[set[Checkpoint] | None]:
+    """Collect the operands bound by the frozen program before it assembles the proof."""
+    bound: set[Checkpoint] | None = set() if enabled else None
+    token = _BOUND_CHECKS.set(bound)
+    try:
+        yield bound
+    finally:
+        _BOUND_CHECKS.reset(token)
 
 
 class ConflictDefect(RelationCheckpoint):
@@ -701,11 +765,11 @@ class ClauseProof(Artifact):
             }
         )
 
-    def evaluated_target_checks(self) -> set[TargetCheckpoint]:
-        found = set(self.target_checks)
+    def evaluated_checkpoints(self) -> set[Checkpoint]:
+        found: set[Checkpoint] = {*self.target_checks, *self.relation_checks}
         if operator := self.branch_proof():
             for branch in operator.branches:
-                found.update(branch.evaluated_target_checks())
+                found.update(branch.evaluated_checkpoints())
         return found
 
     def required_target_checks(self) -> tuple[TargetCheckpoint, ...]:

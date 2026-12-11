@@ -14,7 +14,6 @@ from audit.checker_lib.nio.proof_shard_c import (
     Proof,
     Rows,
     cell,
-    contains_match,
     cross_rows,
     cross_witnesses,
     effective_row_cell,
@@ -39,6 +38,7 @@ from audit.contracts import GroupContextInput
 from audit.proofs import ClauseProof, ConditionalCriterion, NonEmptyExpect
 from audit.tools.audit_ir import Read, Unread, check_pfmea_score, check_scalar
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, check_calendar_day, unique_point_id
+from audit.tools.compare import contains_match
 from audit.tools.measurement_formula import ScoreOperands
 from audit.tools.pfmea_scores import PfmeaScoreFormula
 

@@ -7,7 +7,7 @@ from audit.checker_core import ProofChecker, proof_text_reader
 from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
-from audit.proofs import ClauseProof, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
+from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap, ValueComparison
 from audit.standard_suites import predefined_directory_suites
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from documents.original import Original
@@ -224,6 +224,62 @@ def test_unread_field_does_not_erase_independent_blank(chain):
     assert any(isinstance(point, UnreadGap) for point in proof.proof_points())
 
 
+@pytest.mark.parametrize(("first", "second", "expected"), [(3, 5, "NG"), (5, 3, "NG"), (5, 5, "PASS")])
+def test_n03_compares_every_matching_special_characteristic_row(chain, first, second, expected):
+    _change(chain, "N04", {"K3": first, "H3": "目视(6);Gauge检具(8)", "C4": "产品", "D4": "直径", "H4": "gauge检具（８）", "J4": "每班", "K4": second})
+    _change(chain, "N03", {"H11": "目视(6)；ＧＡＵＧＥ 检、具（８）"})
+    proof = _verify("N03:10", chain, expected)
+
+    sizes = [check for check in proof.relation_checks if check.field == "数量与样本数"]
+    assert [(check.left_source.locator.cell, check.right_source.locator.cell, check.evaluate()) for check in sizes] == [("J11", "K3", first == 5), ("J11", "K4", second == 5)]
+    techniques = [check for check in proof.relation_checks if check.field == "评价测量技术与控制方法"]
+    assert [(check.left_value, check.right_value, check.evaluate()) for check in techniques] == [
+        ("目视(6)；ＧＡＵＧＥ 检、具（８）", "目视(6);Gauge检具(8)", True),
+        ("目视(6)；ＧＡＵＧＥ 检、具（８）", "gauge检具（８）", True),
+    ]
+    assert {point.checkpoint() for point in proof.proof_points() if isinstance(point, ConflictDefect)} == {check for check in sizes if not check.evaluate()}
+
+
+@pytest.mark.parametrize(("left", "right"), [("/", "/"), ("。", "（ ）"), ("每班首件", " /")])
+def test_n03_does_not_count_a_punctuation_only_value_as_a_matched_pair(chain, left, right):
+    _change(chain, "N03", {"I11": left})
+    _change(chain, "N04", {"J3": right})
+    assert ValueComparison.NORMALIZED_CONTAINMENT.matches(left, right) is None
+    proof = _verify("N03:10", chain, "PASS")
+    assert {check.field for check in proof.relation_checks} == {"数量与样本数", "评价测量技术与控制方法"}
+
+
+@pytest.mark.parametrize(("left", "right"), [("（ ）", "=1+2"), ("=1+2", "（ ）")])
+def test_n03_skips_the_known_empty_side_even_if_the_counterpart_formula_is_unread(chain, left, right):
+    _change(chain, "N03", {"I11": left})
+    _change(chain, "N04", {"J3": right})
+    proof = _verify("N03:10", chain, "PASS")
+    assert all(check.field != "频率与频次" for check in proof.relation_checks)
+
+
+@pytest.mark.parametrize(("identifier", "leaf", "cell", "value"), [("N03:10", "N03", "J11", 3), ("N03:9", "N03", "H11", "卡尺"), ("N03:9", "N02", "F11", "卡尺")])
+def test_n03_compares_the_identified_main_sheets(chain, identifier, leaf, cell, value):
+    from openpyxl import load_workbook
+
+    originals, _ = chain
+    original = originals[leaf]
+    book = load_workbook(original.path)
+    main = book.active
+    archive = book.copy_worksheet(main)
+    archive.title = "封存草稿"
+    archive[cell] = value
+    book.move_sheet(archive, offset=-book.index(archive))
+    book.active = main
+    book.save(original.path)
+    book.close()
+    originals[leaf] = Original(original.file_version_id, original.path)
+
+    proof = _verify(identifier, chain, "PASS")
+    assert all(getattr(source.locator, "sheet", None) != "封存草稿" for source in proof.cited_sources())
+    _change(chain, leaf, {cell: value})
+    _verify(identifier, chain, "NG")
+
+
 def test_n03_compares_read_sample_sizes_and_keeps_an_unread_operand(chain, tmp_path):
     from openpyxl import load_workbook
     from openpyxl.drawing.image import Image
@@ -377,3 +433,53 @@ def test_pfmea_score_reads_the_visible_merged_value_on_its_own_record(chain):
     checks = [c for c in proof.target_checks if c.locator.cell == "G11"]
     assert len(checks) == 2 and any(c.expect.kind == "in_bounds" for c in checks)
     assert all(point.source.locator.cell != "G11" for point in proof.proof_points() if isinstance(point, TargetDefect))
+
+
+@pytest.mark.parametrize(("side", "truncate_excerpt"), [("left", False), ("left", True), ("right", False), ("right", True), ("both", False)])
+def test_n03_containment_uses_the_complete_field_from_each_original(chain, side, truncate_excerpt):
+    from audit.proofs import Met, Violated
+
+    _change(chain, "N03", {"I11": "每班首件"})
+    _change(chain, "N04", {"J3": "每班末件"})
+    proof = _verify("N03:10", chain, "NG")
+    (conflict,) = [check for check in proof.relation_checks if check.evaluate() is False]
+    assert (conflict.left_source.locator.cell, conflict.right_source.locator.cell) == ("I11", "J3")
+    if side == "both":
+        shortened = conflict.model_copy(update={"left_value": "每班", "right_value": "每班", "comparison": ValueComparison.TEXT})
+    else:
+        source = getattr(conflict, f"{side}_source")
+        if truncate_excerpt:
+            source = source.model_copy(update={"excerpt": "每班"})
+        shortened = conflict.model_copy(update={f"{side}_value": "每班", f"{side}_source": source})
+    assert shortened.evaluate() is True
+    witness = Met(witnesses=(shortened.left_source, shortened.right_source))
+    forged = proof.model_copy(
+        update={
+            "relation_checks": tuple(shortened if check == conflict else check for check in proof.relation_checks),
+            "outcomes": tuple(witness if isinstance(outcome, Violated) and outcome.defect.point_id == conflict.point_id else outcome for outcome in proof.outcomes),
+        }
+    )
+    originals, _ = chain
+    paths = {item.file_version_id: item.path for item in originals.values()}
+    rule = next(row["rule_to_check"] for row in leaf_rules("蔚来", "N03")["rules"] if row["id"] == "N03:10")
+    assert forged.status == "PASS"
+    checked = ProofChecker.verify_clause_proof(
+        forged, target_version=originals["N03"].file_version_id, allowed_versions=paths, rule_text=rule, text_reader=proof_text_reader(paths), field_criteria=_checker("N03:10").field_criteria
+    )
+    assert checked.errors == (("relation_comparison_mismatch",) if side == "both" else ("relation_operand_mismatch",))
+
+
+def test_n03_carries_every_performed_comparison_into_its_proof(chain):
+    from dataclasses import replace
+
+    originals, batch = chain
+    registered = _checker("N03:10")
+
+    def drop_one_pair(doc, group):
+        proof = registered.check(doc, group)
+        assert isinstance(proof, ClauseProof) and proof.status == "PASS" and len(proof.relation_checks) == 3
+        return proof.model_copy(update={"relation_checks": proof.relation_checks[:-1]})
+
+    assert registered(originals["N03"], batch).status == "PASS"
+    incomplete = replace(registered, check=drop_one_pair)(originals["N03"], batch)
+    assert incomplete.status == "ERR"

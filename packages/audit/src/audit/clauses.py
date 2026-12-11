@@ -17,7 +17,7 @@ from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, Executio
 from audit.engine.rule_engine.context import ReadAbort, unable
 from audit.engine.rule_engine.contracts import Decision
 from audit.presets import preset_clause_text
-from audit.proofs import BoundsCriterion, ClauseProof, FieldCriterion, SupplyDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import BoundsCriterion, ClauseProof, FieldCriterion, RelationCheckpoint, SupplyDefect, Undetermined, UnreadGap, Violated, capture_checkpoints
 
 logger = logging.getLogger(__name__)
 _ACTIVE_CLAUSE_ID: ContextVar[str | None] = ContextVar("ppap_active_clause_id", default=None)
@@ -154,7 +154,6 @@ class Clause:
 
     def __call__(self, source: Original | Path, batch: GroupContextInput | None = None, *, category: str = "规则审核", priority: str = "P0") -> AuditResultItem:
         """Check one original. A standalone file needs no audit task or platform setup."""
-        from audit.tools.audit_ir import capture_target_checks
         from audit.tools.visual import rendering_original
 
         doc = Original(source.name, source) if isinstance(source, Path) else source
@@ -169,13 +168,16 @@ class Clause:
             return self._proof_result(ClauseProof(outcomes=(Undetermined(gap=gap),)), doc=doc, category=category, priority=priority, checked_versions=checked_versions)
         token = _ACTIVE_CLAUSE_ID.set(self.identifier)
         try:
-            with rendering_original(doc), capture_target_checks(self.field_criteria is not None) as bound:
+            with rendering_original(doc), capture_checkpoints(self.field_criteria is not None) as bound:
                 verdict = self.check(doc, batch)
                 if bound is not None:
                     proof = verdict.proof if isinstance(verdict, PreparedProof) else verdict
                     if isinstance(proof, ClauseProof):
                         fields = self.field_criteria or {}
-                        if any(point.field in fields or isinstance(point.expect, BoundsCriterion) for point in bound.symmetric_difference(proof.evaluated_target_checks())):
+                        if any(
+                            point.left_role in fields if isinstance(point, RelationCheckpoint) else point.field in fields or isinstance(point.expect, BoundsCriterion)
+                            for point in bound.symmetric_difference(proof.evaluated_checkpoints())
+                        ):
                             verdict = ClauseProof(outcomes=())
         except UnreadableOriginal as exc:
             return AuditResultItem(

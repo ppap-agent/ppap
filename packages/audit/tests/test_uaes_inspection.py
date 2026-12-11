@@ -7,7 +7,7 @@ from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.checkers.uaes.U01.checker import READ, clause_1, clause_2, clause_3, clause_4
 from audit.contracts import AuditInput, GroupContextInput
 from audit.presets import customer_presets
-from audit.proofs import ConflictDefect, InSetExpect, Met, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap
+from audit.proofs import ConflictDefect, InSetExpect, Met, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap, ValueComparison
 from documents.original import Original
 from openpyxl import Workbook, load_workbook
 
@@ -249,9 +249,7 @@ def test_unrecognized_rejection_mark_points_to_nok_not_ok(tmp_path):
     assert [(source.locator.cell, source.excerpt) for source in gap.sources] == [("G4", "不知道是否签核")]
 
 
-@pytest.mark.parametrize(("inscription", "status"), [("10±0.5", "NG"), ("10.00±0.20", "PASS"), ("待定", "UNABLE")])
-def test_same_number_drawing_inscription_compares_the_report_specification(tmp_path, monkeypatch, inscription, status):
-    report = original(tmp_path)
+def drawing_comparison(tmp_path, monkeypatch, inscription, report, *additional):
     pdf_path = tmp_path / "气泡图.pdf"
     with fitz.open() as pdf:
         pdf.new_page().insert_text((50, 100), "Drawing no. 1 nominal tolerance.")
@@ -265,13 +263,22 @@ def test_same_number_drawing_inscription_compares_the_report_specification(tmp_p
             "subject_bbox": [650, 750, 950, 950],
             "drawing": True,
             "fully_examined": True,
-            "entries": [{"index": "1", "requirement": inscription, "bbox": [200, 300, 500, 400]}],
+            "entries": [{"index": str(i), "requirement": text, "bbox": [200, 200 + 100 * i, 500, 300 + 100 * i]} for i, text in enumerate((inscription, *additional), 1)],
         },
     )
     peer = AuditInput(audit_id="drawing", file_url=str(pdf_path))
     result = clause_4(report, GroupContextInput(by_doc_type={"气泡图": [peer]}, by_audit_id={"drawing": peer}))
+    return result, pdf_path
+
+
+@pytest.mark.parametrize(("inscription", "status"), [("10±0.5", "NG"), ("10.00±0.20", "PASS"), ("待定", "UNABLE")])
+def test_same_number_drawing_inscription_compares_the_report_specification(tmp_path, monkeypatch, inscription, status):
+    report = original(tmp_path)
+    result, pdf_path = drawing_comparison(tmp_path, monkeypatch, inscription, report)
     assert result.status == status, result.suggestions
     checked = sound(result, report)
+    originals = {report.name: report, "drawing": pdf_path}
+    assert ProofChecker.verify_clause_proof(checked, target_version=report.name, allowed_versions=originals, rule_text=rule_text("IR:4"), text_reader=_proof_text_reader(originals)).ok
     (relation,) = checked.relation_checks
     assert (relation.point_id, relation.left_value, relation.right_value, relation.comparison) == ("specification:1", inscription, "10±0.2", "specification")
     points = checked.proof_points()
@@ -280,13 +287,41 @@ def test_same_number_drawing_inscription_compares_the_report_specification(tmp_p
         return
     (point,) = points
     if status == "UNABLE":
-        assert isinstance(point, UnreadGap) and point.point_id == "specification-unread:1"
+        assert isinstance(point, UnreadGap) and point.point_id == relation.point_id
         return
     assert isinstance(point, ConflictDefect) and point.point_id == "specification:1"
     assert point.comparison == "specification"
     assert (point.left_role, point.left_value, point.right_role, point.right_value) == ("气泡图", "10±0.5", "检验报告", "10±0.2")
     assert (point.left_source.file_version_id, point.left_source.locator.kind, point.left_source.locator.page) == ("drawing", "pdf_page", 1)
     assert (point.right_source.file_version_id, point.right_source.locator.cell) == (report.name, "B3")
+
+
+@pytest.mark.parametrize(
+    ("reported", "baseline", "trim_excerpt", "substitute_comparison"),
+    [("10", "UNABLE", False, False), ("10±0.2", "NG", False, False), ("10±0.2", "NG", True, False), ("10±0.2", "NG", False, True)],
+)
+def test_drawing_comparison_cannot_drop_the_tolerances_from_the_original_operands(tmp_path, monkeypatch, reported, baseline, trim_excerpt, substitute_comparison):
+    report = original(tmp_path)
+    book = load_workbook(report)
+    book["尺寸报告"]["B3"] = reported
+    book.save(report)
+    book.close()
+    result, drawing = drawing_comparison(tmp_path, monkeypatch, "10±0.5", report)
+    assert result.status == baseline
+    proof = result.proof
+    (relation,) = proof.relation_checks
+    assert relation.left_value == "10±0.5" and relation.right_value == reported
+    right = relation.right_source.model_copy(update={"excerpt": "10"}) if trim_excerpt else relation.right_source
+    truncated = relation.model_copy(update={"left_value": "10", "right_value": "10", "right_source": right})
+    if substitute_comparison:
+        truncated = truncated.model_copy(update={"comparison": ValueComparison.TEXT, "left_inline_label": None})
+    forged = proof.model_copy(update={"relation_checks": (truncated,), "outcomes": (Met(witnesses=(truncated.left_source, right)),)})
+    assert forged.status == "PASS"
+    paths = {report.name: report, "drawing": drawing}
+    checked = ProofChecker.verify_clause_proof(
+        forged, target_version=report.name, allowed_versions=paths, rule_text=rule_text("IR:4"), text_reader=_proof_text_reader(paths), field_criteria=clause_4.field_criteria
+    )
+    assert checked.errors == (("relation_comparison_mismatch",) if substitute_comparison else ("relation_operand_mismatch",))
 
 
 def test_a_title_block_for_another_part_is_a_conflict_between_the_two_originals(tmp_path, monkeypatch):
@@ -312,3 +347,24 @@ def test_a_title_block_for_another_part_is_a_conflict_between_the_two_originals(
     assert result.status == "NG", result.suggestions
     (point,) = sound(result, report).proof_points()
     assert isinstance(point, ConflictDefect) and (point.point_id, point.left_value, point.right_value) == ("part", "A1", "B2")
+
+
+def test_a_dimension_conflict_does_not_discharge_another_unread_tolerance(tmp_path, monkeypatch):
+    report = original(tmp_path)
+    book = load_workbook(report)
+    sheet = book["尺寸报告"]
+    sheet.insert_rows(4)
+    for column, value in enumerate([2, "8±0.1", 8, 8.1, 7.9, "OK"], 1):
+        sheet.cell(4, column, value)
+    book.save(report)
+    book.close()
+    result, drawing = drawing_comparison(tmp_path, monkeypatch, "10±0.5", report, "待定")
+    assert result.status == "NG"
+    proof = result.proof
+    assert [pair.evaluate() for pair in proof.relation_checks] == [False, None]
+    paths = {report.name: report, "drawing": drawing}
+    params = dict(target_version=report.name, allowed_versions=paths, rule_text=rule_text("IR:4"), text_reader=_proof_text_reader(paths))
+    assert ProofChecker.verify_clause_proof(proof, **params).ok
+    dropped = proof.model_copy(update={"outcomes": tuple(o for o in proof.outcomes if not isinstance(o, Undetermined))})
+    assert dropped.status == "NG"
+    assert not ProofChecker.verify_clause_proof(dropped, **params).ok

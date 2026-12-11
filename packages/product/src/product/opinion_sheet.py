@@ -372,6 +372,14 @@ def _owner(owners: dict[tuple[str, str, str], _Item], action: dict) -> _Item | N
     return found[0] if len(found) == 1 else None
 
 
+def _asked_reread(action: dict, questions: list[dict]) -> bool:
+    """A pending question already asks the SQE to resolve this same located gap."""
+    if action.get("kind") != "unread_gap" or not (sources := action.get("sources")):
+        return False
+    sites = [(q["file_version_id"], q["locator"]) for q in questions if q.get("file_version_id") and q.get("locator") and q.get("field") == action.get("point_id")]
+    return all((s.get("file_version_id"), s.get("locator")) in sites for s in sources)
+
+
 def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _Item]) -> tuple[list[_Item], list[_Item]]:
     """What an SQE checks at approval: what the audit could not decide or does not cover (with what to check), and the
     checks PPAP did not finish."""
@@ -415,7 +423,8 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                 continue
             asking = [(question, prompt) for question, prompt in zip(questions, prompts, strict=True) if prompt]
             if asking:
-                gaps = [action for action in gaps if action.get("point_id") != "unanswered-fact"]
+                pending_questions = [question for question, _ in asking]
+                gaps = [action for action in gaps if action.get("point_id") != "unanswered-fact" and not _asked_reread(action, pending_questions)]
             if (is_v2 and gaps) or not asking:
                 # What the checker could not decide says what to look at (reread, clarify, an unresolved prerequisite);
                 # without it, the clause alone.

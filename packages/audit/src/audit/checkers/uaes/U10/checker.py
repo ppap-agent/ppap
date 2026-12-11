@@ -160,21 +160,22 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Prep
                 relations.append(relation)
                 return None if relation.evaluate() else Violated(defect=relation.violation(extra_sources=(*left_sources[1:], *right_sources[1:])))
 
-            if mismatch := compare("grade", "材料牌号", grade, ref_grade):
-                outcomes.append(mismatch)
-                reminders.append(f"执行标准：材料规范写“{standard or '未写'}”，{source}写“{ref_standard or '未写'}”")
-            elif standard is not None and ref_standard is not None and (mismatch := compare("standard", "执行标准", standard, ref_standard)):
-                outcomes.append(mismatch)
-                reminders.append("执行标准号不同，牌号须在同一执行标准下才算同一材料")
-            else:
+            grade_issue = compare("grade", "材料牌号", grade, ref_grade)
+            standard_issue = compare("standard", "执行标准", standard, ref_standard) if standard is not None and ref_standard is not None else None
+            outcomes.extend(issue for issue in (grade_issue, standard_issue) if issue is not None)
+            if grade_issue is None and standard_issue is None:
                 matched.append(source)
-                if standard is not None and ref_standard is None and typ == "图纸":
-                    reminders.append(f"提醒：执行标准号只有一侧写了（材料规范写了“{standard}”，{source}只写了牌号）")
-                elif standard is None and ref_standard is not None:
-                    written.setdefault(ref_standard, []).append(source)
-                    _, sources = observed.operand("standard", ref_standard, record)
-                    standard_sources.setdefault(ref_standard, []).extend(sources)
-                    reminders.append(f"提醒：执行标准号只有一侧写了（材料规范只写了牌号，{source}写了“{ref_standard}”）")
+            if isinstance(grade_issue, Violated):
+                reminders.append(f"执行标准：材料规范写“{standard or '未写'}”，{source}写“{ref_standard or '未写'}”")
+            if isinstance(standard_issue, Violated):
+                reminders.append("执行标准号不同，牌号须在同一执行标准下才算同一材料")
+            if standard is not None and ref_standard is None and typ == "图纸":
+                reminders.append(f"提醒：执行标准号只有一侧写了（材料规范写了“{standard}”，{source}只写了牌号）")
+            elif standard is None and ref_standard is not None:
+                written.setdefault(ref_standard, []).append(source)
+                _, sources = observed.operand("standard", ref_standard, record)
+                standard_sources.setdefault(ref_standard, []).extend(sources)
+                reminders.append(f"提醒：执行标准号只有一侧写了（材料规范只写了牌号，{source}写了“{ref_standard}”）")
     if len(written) > 1:
         listed = "；".join(f"{'、'.join(sources)}写“{value}”" for value, sources in written.items())
         sources = tuple(s for value in written for s in standard_sources[value]) if all(standard_sources.values()) else ()

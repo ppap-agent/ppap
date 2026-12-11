@@ -186,7 +186,7 @@ def test_declared_disjunction_accounts_for_the_two_alternatives_and_keeps_the_de
     assert result.status == expected
     proof = ClauseProof.model_validate_json(result.proof.model_dump_json())
     assert proof.fact_evaluation is None and proof.composition is not None
-    assert {c.point_id for c in proof.evaluated_target_checks()} == {"OP10", "OP20"}
+    assert {c.point_id for c in proof.evaluated_checkpoints()} == {"OP10", "OP20"}
     actual = {"A1": a, "B1": b, "C1": "记录"}
     assert check_proof(proof, lambda _, loc: actual[loc.cell]).ok
     if expected == "PASS":
@@ -249,7 +249,7 @@ def test_confirmation_keeps_the_numeric_check_of_the_satisfied_branch():
     proof = verified.proof
     assert proof.status == "PASS" and not proof.fact_questions and proof.fact_evaluation is None
     assert proof.target_checks == scalar.target_checks
-    assert {c.point_id for c in proof.evaluated_target_checks()} == {"OP10", "另一证据"}
+    assert {c.point_id for c in proof.evaluated_checkpoints()} == {"OP10", "另一证据"}
 
 
 def test_positive_or_cannot_drop_witness_value_check():

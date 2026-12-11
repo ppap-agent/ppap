@@ -14,6 +14,16 @@ def compact(value: object) -> str:
     return "".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split()).casefold().rstrip(":：")
 
 
+def normalized_text_key(value: object) -> str:
+    """Ignore width, case, whitespace and punctuation; keep measurement symbols such as ±."""
+    return "".join(ch for ch in compact(value) if not unicodedata.category(ch).startswith("P"))
+
+
+def contains_match(left: str, right: str) -> bool | None:
+    first, second = normalized_text_key(left), normalized_text_key(right)
+    return (first in second or second in first) if first and second else None
+
+
 class FollowingLine(Artifact):
     """The field value occupies the next line after this label in the same original location."""
 
