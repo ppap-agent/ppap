@@ -318,6 +318,47 @@ def _file_round_audit(round: dict, frozen: dict, visible_file_ids: set[str], *, 
         confirmation = confirmed.get(check.get("review_item_key")) if machine_unable else None
         if confirmation:
             check["confirmation"] = {key: deepcopy(confirmation[key]) for key in ("status", "suggestions", "confirmed_by", "confirmed_at", "sources")}
+            if confirmation["status"] in {"PASS", "NA"}:
+                check.pop("diagnostic_actions", None)
+            elif confirmation["status"] == "NG":
+                points = confirmation.get("proof_points")
+                if isinstance(points, list) and points and version_id in visible:
+                    for source in confirmation.get("proof_sources", ()):
+                        if not isinstance(source, dict) or source.get("file_version_id") not in visible:
+                            continue
+                        loc = public_locator(source.get("locator"))
+                        excerpt = source.get("excerpt") if isinstance(source.get("excerpt"), str) else ""
+                        if loc and not any(e["file_version_id"] == source["file_version_id"] and e["locator"] == loc and e.get("excerpt", "") == excerpt for e in check["evidence"]):
+                            check["evidence"].append(
+                                {
+                                    "file_version_id": source["file_version_id"],
+                                    "locator": loc,
+                                    "label": location_label(loc),
+                                    "excerpt": excerpt,
+                                    "location_gap": None,
+                                    "rendition": "original",
+                                    "derived_file_version_id": None,
+                                }
+                            )
+                    confirmed_check = {
+                        **check,
+                        "finding": {
+                            "status": "NG",
+                            "locator": {
+                                "file_version_id": version_id,
+                                "semantic": {"diagnostic_schema_version": "2", "clause_id": str(check["rule_item"]["id"]), "proof_points": points},
+                            },
+                        },
+                    }
+                    actions = project_diagnostic_actions(confirmed_check, visible_file_ids=visible, target_file_version_id=version_id)
+                    if actions:
+                        check["diagnostic_actions"] = actions
+                    else:
+                        check.pop("diagnostic_actions", None)
+                    if for_report and isinstance(check.get("finding"), dict) and isinstance((check["finding"].get("locator") or {}).get("semantic"), dict):
+                        check["finding"]["locator"]["semantic"]["diagnostic_complete"] = bool(confirmation.get("diagnostic_complete"))
+                else:
+                    check.pop("diagnostic_actions", None)
         check["outcome"] = _outcome(check, confirmation)
         check["objected"] = (check.get("review") or {}).get("judgment") in OBJECTIONS
         check["attention"] = check["outcome"] not in {"PASS", "NA", "running"} or check["objected"]
