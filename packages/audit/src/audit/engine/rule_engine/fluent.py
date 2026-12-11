@@ -251,74 +251,6 @@ class Row(_RecordMixin):
     def group(self, group_name: str) -> str | None:
         return self.ctx.section_group_value(self.section, group_name, self.row_index)
 
-    def values_between(
-        self,
-        start_column_name: str,
-        stop_before_column_name: str,
-        *,
-        present_only: bool = True,
-        compact: bool = False,
-        strict: bool = True,
-    ) -> list[Any]:
-        start_column = self._resolved_column(start_column_name, strict=strict)
-        stop_column = self._resolved_column(stop_before_column_name, strict=strict)
-        if start_column is None or stop_column is None:
-            return []
-        if stop_column.header_col <= start_column.header_col:
-            raise ReadAbort(
-                Decision.NG,
-                (f"列带边界无效[{start_column_name}->{stop_before_column_name}] in 数据区[{self.section.section_name}]"),
-            )
-
-        seen_cells: set[tuple[int, int]] = set()
-        values: list[Any] = []
-        spec_by_col: dict[int, Any] = {column.header_col: self.ctx.resource.columns[column.column_name] for column in self.columns.values()}
-
-        def _spec_for_col(col_index: int) -> Any | None:
-            spec = spec_by_col.get(col_index)
-            if spec is not None:
-                return spec
-            for column_name, column_spec in self.ctx.resource.columns.items():
-                if column_spec.section_name != self.section.section_name:
-                    continue
-                resolved = self.ctx.optional_column(self.section, column_name)
-                if resolved is None or resolved.header_col != col_index:
-                    continue
-                resolved_spec = self.ctx.resource.columns[resolved.column_name]
-                spec_by_col[col_index] = resolved_spec
-                return resolved_spec
-            return None
-
-        for col_index in range(start_column.header_col, stop_column.header_col):
-            cell = _anchored_cell(self.ctx, self.ws, self.row_index, col_index)
-            if cell.row == self.row_index and cell.column < start_column.header_col:
-                continue
-            cell_key = (cell.row, cell.column)
-            if cell_key in seen_cells:
-                continue
-            seen_cells.add(cell_key)
-            # Column-band reads have the same evidence and uncertainty
-            # obligations as named-column reads.
-            _remember_cell(self.ctx, self.ws, cell)
-            raw_value = cell.value
-            if present_only:
-                spec = _spec_for_col(col_index)
-                if spec is None:
-                    if not self.ctx.ops.is_filled(raw_value):
-                        continue
-                elif not _value_is_non_empty(raw_value, spec, self.ctx.resource.tokens):
-                    continue
-            elif not self.ctx.ops.is_filled(raw_value):
-                continue
-            if not compact:
-                values.append(raw_value)
-                continue
-            if raw_value is None:
-                values.append("")
-                continue
-            values.append(self._compact_text(str(raw_value)))
-        return values
-
 
 @dataclass(frozen=True, slots=True)
 class Field:
@@ -443,22 +375,6 @@ class Section:
     def column(self, column_name: str) -> ResolvedColumn:
         return self.ctx.column(self.resolved, column_name)
 
-    def header_cell(self, column_name: str) -> Cell:
-        column = self.column(column_name)
-        return Cell(self.ctx, self.resolved.ws, self.resolved.header_row, column.header_col)
-
-    def find_header_right(
-        self,
-        column_name: str,
-        *,
-        max_offset: int = 8,
-        use_merged_anchor: bool = True,
-    ) -> Cell | None:
-        return self.header_cell(column_name).find_right(
-            max_offset=max_offset,
-            use_merged_anchor=use_merged_anchor,
-        )
-
     def columns(
         self,
         *required: str,
@@ -475,26 +391,6 @@ class Section:
                 resolved[name] = column
 
         return resolved
-
-    def first_value(
-        self,
-        column_name: str,
-        *,
-        lower: bool = False,
-        compact: bool = True,
-    ) -> str:
-        column_spec = self.ctx.resource.columns[column_name]
-        alias_tokens = {_RecordMixin._compact_text(str(alias)).lower() for alias in column_spec.aliases if str(alias).strip()}
-        columns = self.columns(column_name)
-        for row in self.rows_from(columns):
-            if not row.is_present(column_name):
-                continue
-            value = row.value(column_name, compact=compact)
-            text = "" if value is None else str(value)
-            if _RecordMixin._compact_text(text).lower() in alias_tokens:
-                continue
-            return text.lower() if lower else text
-        return ""
 
     def rows_from(
         self,
