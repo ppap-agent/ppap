@@ -43,19 +43,84 @@ def leaf_resource():
 
 @pytest.fixture
 def run_checks():
-    """Construct the class a leaf's carriers name for the original's suffix and run each clause through its own ``check(index)``."""
+    """Run a leaf's declared @clause functions (or legacy carrier class while migrating) over the given rules."""
     import importlib
+    import tempfile
+    from pathlib import Path
+    from urllib.parse import unquote, urlparse
 
-    from documents.files import get_file_extension_from_url
+    from audit.clauses import rebind_clause
+    from audit.contracts import AuditResultItem, GroupContextInput
+    from audit.standard_suites import _CHECKERS_ROOT, predefined_directory_suites
+    from documents.files import download_file_sync, get_file_extension_from_url
+    from documents.original import Original
 
     def run(audit, rule, group_context=None, *, leaf, count=None):
-        module, name = read_leaf_resource(leaf)["carriers"][get_file_extension_from_url(audit.file_url).lower()].split(":", 1)
-        agent = getattr(importlib.import_module(module), name)(audit, rule, group_context=group_context)
-        try:
-            return [agent.check(index) for index in range(len(rule.rules) if count is None else count)]
-        finally:
-            close = getattr(agent, "close", None)
-            if callable(close):
-                close()
+        if (_CHECKERS_ROOT / leaf / "resources.py").is_file():
+            module, name = read_leaf_resource(leaf)["carriers"][get_file_extension_from_url(audit.file_url).lower()].split(":", 1)
+            agent = getattr(importlib.import_module(module), name)(audit, rule, group_context=group_context)
+            try:
+                return [agent.check(index) for index in range(len(rule.rules) if count is None else count)]
+            finally:
+                close = getattr(agent, "close", None)
+                if callable(close):
+                    close()
+
+        suite = next(item for item in predefined_directory_suites() if item.source_path == leaf)
+        checker_module = importlib.import_module("audit.checkers." + leaf.replace("/", ".") + ".checker")
+        rows = list(rule.rules[: len(rule.rules) if count is None else count])
+        ext = get_file_extension_from_url(audit.file_url).lower() or ".bin"
+        parsed = urlparse(str(audit.file_url or ""))
+
+        with tempfile.TemporaryDirectory(prefix="ppap-run-checks-") as scratch:
+            if parsed.scheme in {"http", "https"}:
+                try:
+                    raw_bytes, _ = download_file_sync(str(audit.file_url), max_file_size=100 * 1024 * 1024)
+                except Exception as exc:
+                    return [
+                        AuditResultItem(
+                            clause_id=str(row.get("id") or ""),
+                            classification=str(row.get("category") or rule.type or "规则审核"),
+                            item=str(row.get("id") or ""),
+                            priority=str(row.get("priority") or "P0"),
+                            status="ERR",
+                            suggestions=str(exc),
+                            checks_performed=None,
+                        )
+                        for row in rows
+                    ]
+                local_path = Path(scratch) / f"remote{ext}"
+                local_path.write_bytes(raw_bytes)
+                local_audit = audit.model_copy(update={"file_url": str(local_path)})
+            else:
+                raw_local = parsed.path if parsed.scheme == "file" else str(audit.file_url)
+                local_path = Path(unquote(raw_local))
+                local_audit = audit
+
+            doc = Original(local_audit.audit_id, local_path)
+            batch = group_context or GroupContextInput()
+            batch = batch.model_copy(
+                update={
+                    "by_audit_id": {**batch.by_audit_id, local_audit.audit_id: local_audit},
+                    "rules_by_id": {**batch.rules_by_id, local_audit.audit_id: rule},
+                }
+            )
+            results = []
+            for index, row in enumerate(rows, 1):
+                raw_id = str(row.get("id") or index)
+                source_id = raw_id if raw_id in suite.entrypoints else f"{suite.source_entry}:{raw_id}"
+                if source_id not in suite.entrypoints and index <= len(suite.entrypoints):
+                    source_id = list(suite.entrypoints)[index - 1]
+                fn_name = suite.entrypoints[source_id].split(":", 1)[1]
+                clause_fn = rebind_clause(getattr(checker_module, fn_name), raw_id)
+                results.append(
+                    clause_fn(
+                        doc,
+                        batch,
+                        category=str(row.get("category") or rule.type or "规则审核"),
+                        priority=str(row.get("priority") or "P0"),
+                    )
+                )
+            return results
 
     return run
