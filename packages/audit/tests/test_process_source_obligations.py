@@ -456,3 +456,45 @@ def test_unreadable_pdf_does_not_erase_a_known_missing_step_in_another_original(
         result = checked(cover_by_number_and_name, study, context)
         assert result.status == "NG", result.suggestions
         assert any(s.excerpt == "68" and getattr(s.locator, "page", None) == 1 for s in result.evidence.sources)
+
+
+@pytest.mark.parametrize(
+    ("remaining", "related", "expected"),
+    [
+        (False, "none", "NG"),
+        (False, "unknown", "UNABLE"),
+        (False, "unavailable", "UNABLE"),
+        (False, "typed-unavailable", "UNABLE"),
+        (False, "declaration", "PASS"),
+        (False, "proposed", "NG"),
+        (False, "typed-note", "PASS"),
+        (False, "control-plan", "NG"),
+        (True, "unavailable", "PASS"),
+    ],
+)
+def test_pfd4_missing_node_depends_on_the_frozen_submission(tmp_path, remaining, related, expected):
+    rows = [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "进货检验"], ["20", "○", "出货检验"], ["30", "○", "成品入库"]]
+    if remaining:
+        rows.append(["40", "○", "返工"])
+    flow = write_book(tmp_path / "flow.xlsx", ("过程流程图", rows))
+    primary = AuditInput(audit_id=flow.name, file_url=str(flow))
+    items = {primary.audit_id: primary}
+    if related in {"unknown", "declaration", "proposed", "typed-note", "control-plan"}:
+        path = write_book(
+            tmp_path / "other.xlsx",
+            ("提交说明" if related not in {"unknown", "control-plan"} else "附件", [["不设独立异常处理工序" if related in {"declaration", "typed-note"} else "拟不设独立异常处理工序"]]),
+        )
+        items[path.name] = AuditInput(audit_id=path.name, file_url=str(path))
+    context = GroupContextInput(
+        by_audit_id=items,
+        by_doc_type={"控制计划": [items["other.xlsx"]]} if related in {"typed-note", "control-plan"} else {},
+        unavailable_files={"lost": None if related == "unavailable" else "控制计划"} if related in {"unavailable", "typed-unavailable"} else {},
+    )
+    result = checked(cover_groups, flow, context)
+    assert result.status == expected
+    if related == "proposed":
+        assert any(s.file_version_id == "other.xlsx" and s.locator.start == "A1" for s in result.proof.outcomes[0].defect.sources)
+    if related in {"declaration", "typed-note"}:
+        assert any(s.file_version_id == "other.xlsx" and s.locator.cell == "A1" for s in result.evidence.sources)
+    if expected == "UNABLE":
+        assert not any(o.kind == "violated" for o in result.proof.outcomes)

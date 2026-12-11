@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable, Iterable
 from functools import partial
 from itertools import groupby
+from pathlib import Path
 
 from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, native_range_site, native_text_table, occurrence, sites
 from audit.checker_lib.uaes.flowchart import FlowChart, controlled_reference, graphical_mark
@@ -37,13 +38,16 @@ from audit.checker_lib.uaes.visual import controlled_stamp, read_visual_fields
 from audit.clauses import ClauseReadError, clause
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
+from audit.kinds import PpapDocumentType
 from audit.models import FileSpan
 from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, RuleGap, ScopeDefect, Undetermined, UnreadGap, Violated
 from audit.tools.audit_diagnostics import visual_witnesses
+from audit.tools.batch import original_name
 from audit.tools.compare import all_of, compact, same_unique
 from audit.tools.read import evidence_source
 from audit.tools.visual import is_present
-from documents.table.reader import visual_region
+from documents.original import Original
+from documents.table.reader import EvidenceLimitError, visual_region
 
 _KEY_RULE = "文件中有关键工序标记（K、K1…、★、◆，以及加粗、底色、虚框等任一形式）"
 _FEATURE_RULE = "产品特性/过程特性列中的关键、重要、特殊特性有符号标注"
@@ -147,7 +151,6 @@ NO_STAMP = "没有受控章"
 ILLEGIBLE_STAMP = "有疑似印章，但章内文字或受控标识看不清"
 
 # PFD:4: each node class with the clause's own forms; a written declaration counts for incoming and shipping.
-# PFD:4: what the text outside operation rows was read for, per node (process_flow._DECLARATIONS, disposition branches).
 _DECLARED_READ = "免检、直送上线、供方自检等声明或不设该节点的说明"
 _WRITTEN = {
     "来料控制": "来料控制的" + _DECLARED_READ,
@@ -872,21 +875,67 @@ def _naming(read: Chart, node: str, phrase: str, operation: bool) -> str | None:
     return None
 
 
+def _node_region(doc: Original, sheet: Sheet, rows: int, cols: int) -> EvidenceSource | None:
+    native = native_text_table(doc, sheet.title)
+    try:
+        if native is None or any(native.cell(row, col)["state"] != "known" for row in range(1, rows + 1) for col in range(1, cols + 1)):
+            return None
+    except EvidenceLimitError:
+        return None
+    return native_range_site(doc, sheet.title, 1, 1, rows, cols)
+
+
+def _node_statements(read: Chart, witnessed: dict[str, str]) -> tuple[bool, list[EvidenceSource]]:
+    """Locate declarations in submitted notes. An unclassified or unread original may still hold one."""
+    known_types = {name for kind in PpapDocumentType if kind != PpapDocumentType.UNKNOWN for name in kind.value}
+    classified = {item.audit_id for kind, items in read.batch.by_doc_type.items() if kind in known_types for item in items}
+    pending = bool(read.batch.unavailable_files)
+    regions: list[EvidenceSource] = []
+    for item in read.batch.by_audit_id.values():
+        if item.audit_id == read.target.audit_id:
+            continue
+        name = original_name(item)
+        named = "提交说明" in name
+        if Path(item.file_url).suffix.lower() not in {".xls", ".xlsx", ".xlsm"}:
+            pending |= named or item.audit_id not in classified
+            continue
+        with read.reading(item, read.DOCUMENT_MODULE.PDF_SPECS) as ctx:
+            for ws in ctx.workbook.worksheets:
+                if not named and "提交说明" not in ws.title:
+                    pending |= item.audit_id not in classified
+                    continue
+                sheet = Sheet(ctx, ws)
+                rows, cols = sheet_extent(sheet)
+                for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=cols):
+                    for phrase in re.split(r"[；;。]", _text(cell.value())):
+                        for node in NODES:
+                            if node in witnessed or _naming(read, node, phrase, False) != "written":
+                                continue
+                            source = read.facts.cite(sheet, cell.row_index, cell.col_index, read_original_text=True)
+                            if compact(phrase) in compact(source.excerpt):
+                                witnessed[node] = f"{node}按提交说明（{name}，{sheet.title}第{cell.row_index}行）“{phrase[:90]}”"
+                    if len(witnessed) == len(NODES):
+                        return False, []
+                doc, _ = read.facts.originals[ctx.version_for_worksheet(ws)]
+                region = _node_region(doc, sheet, rows, cols) if (rows, cols) == (ws.max_row, ws.max_column) else None
+                if region is None:
+                    pending = True
+                else:
+                    regions.append(region)
+    return pending, regions
+
+
 @clause("PFD:4", title="四类核心控制节点", formats=FORMATS, read=TABLES)
 def cover_groups(read: Chart) -> ClauseProof:
     ctx = read.scope
     pdf = str(read.doc.path).lower().endswith(".pdf")
-    if pdf and (pages := read.unread_pages()):
-        return _unread_pages(read, pages, "控制节点或书面说明", "流程图含扫描页，未从扫描页核取控制节点或书面说明；请人工复核。")
+    unread_pages = read.unread_pages() if pdf else []
     # Four existential node classes may be proved on different flow sheets. Do not require a unique chart.
     places, cells_at, lines_at = [], {}, {}
     # Without an operation table no row is read as an operation: node names in cells count only as written declarations.
     located = False
-    # Where a missing node is to be added: the operation rows of each located flow sheet, step to description.
-    operation_areas: list[tuple[Sheet, int, int, int, int]] = []
     # Flow sheets whose operation table was left open (UNABLE): their rows were read as cells only, which the wording says.
     unlocated: list[str] = []
-    invalid_tables: list[Violated] = []
     for sheet in Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE) if ctx.workbook is not None else []:
         height, width = sheet_extent(sheet)
         try:
@@ -894,28 +943,14 @@ def cover_groups(read: Chart) -> ClauseProof:
             column = section.column("过程描述").header_col
             step_column = section.column("工序号").header_col
         except ReadAbort as stop:
-            if stop.decision == Decision.UNABLE:
-                unlocated.append(f"“{sheet.title}”")
-                continue
-            if stop.decision != Decision.NG:
+            if stop.decision not in {Decision.NG, Decision.UNABLE}:
                 raise
-            invalid_tables.append(
-                _violation(
-                    read,
-                    "flow-section",
-                    _NODE_RULE,
-                    "在流程图列明控制节点及对应工序或标注",
-                    stop.message,
-                    examined_range(read, sheet, 1, 1, height, width) if not pdf else None,
-                )
-            )
             unlocated.append(f"“{sheet.title}”")
             continue
         if section.resolved.header_row > height or max(column, step_column) > width:
             unlocated.append(f"“{sheet.title}”")
             continue
         located = True
-        operation_rows = []
         for row in section.rows("工序号", "过程描述"):
             if row.row_index > height:
                 break
@@ -926,9 +961,6 @@ def cover_groups(read: Chart) -> ClauseProof:
             loc = f"“{sheet.title}”第{row.row_index}行，工序{step}"
             cells_at[loc] = sheet, row.row_index, column
             places.append((loc, desc, True))
-            operation_rows.append(row.row_index)
-        if operation_rows:
-            operation_areas.append((sheet, min(operation_rows), min(step_column, column), max(operation_rows), max(step_column, column)))
     for sheet, row, col, text in read.cells(ctx):  # type: ignore[assignment]
         loc = f"“{sheet.title}”第{row}行第{col}列"
         cells_at[loc] = sheet, row, col  # type: ignore[assignment]
@@ -948,8 +980,6 @@ def cover_groups(read: Chart) -> ClauseProof:
     for loc, annotation, source, explicit_node in read.node_annotations(ctx):
         cells_at[loc] = source
         places.append((loc, annotation, explicit_node))
-    if not places:
-        return _proof(read, *invalid_tables, _gap("flow-text", "控制节点", "过程流程图未能读出任何工序或文字，需人工复核。"))
     witnessed: dict[str, str] = {}
     for node in NODES:
         for loc, raw, operation in places:
@@ -966,7 +996,12 @@ def cover_groups(read: Chart) -> ClauseProof:
             if node in witnessed:
                 break
 
+    pending_statement, statement_regions = _node_statements(read, witnessed) if len(witnessed) < len(NODES) else (False, [])
     missing = [node for node in NODES if node not in witnessed]
+    if missing and unread_pages:
+        return _unread_pages(read, unread_pages, "控制节点或书面说明", "流程图含扫描页，未从扫描页核取控制节点或书面说明；请人工复核。")
+    if missing and not places:
+        return _proof(read, _gap("flow-text", "控制节点", "过程流程图未能读出任何工序或文字，需人工复核。"))
     drawings = read.inspect_drawings(ctx, locate_arrow=missing == ["异常处理"]) if missing else DrawingRead()
     if missing == ["异常处理"] and drawings.witness:
         witnessed["异常处理"] = "异常处理" + drawings.witness
@@ -974,49 +1009,51 @@ def cover_groups(read: Chart) -> ClauseProof:
     leads = [f"{loc}“{raw[:65]}”" for loc, raw, _ in sorted(places, key=lambda entry: not entry[0].startswith("第")) if re.search(r"分选|sorting", raw, re.I)]
     clue = f"；原件有{leads[0]}，未从该表述确认异常去向" if "异常处理" in missing and leads else ""
     seen = "；".join(witnessed.values())
-    gaps: list[Undetermined] = []
-    if unlocated:
-        gaps.append(_gap("unlocated-operations", "工序行", f"工作表{'、'.join(unlocated)}未定位到工序表，其行未按工序核对。"))
     if not missing:
-        return _proof(read, *invalid_tables, *gaps, _met(_sources(read), "四类节点分别有下列工序、标注或书面说明：" + seen + "。"))
+        return _proof(read, _met(_sources(read), "四类节点分别有下列工序、标注或书面说明：" + seen + "。"))
+    if not located and any(_naming(read, node, phrase, True) == "node" for node in missing for _, text, _ in places for phrase in re.split(r"[；;。]", text)):
+        return _proof(read, _gap("unlocated-operations", "工序行", "原件中有可能对应缺失节点的文字，但未定位到工序或标注，需核实。"))
+    if unlocated:
+        reason = f"工作表{'、'.join(unlocated)}未定位到工序表，无法确认{'、'.join(missing)}是否缺失"
+        return _proof(read, _gap("unlocated-operations", "工序行", reason))
     if not drawings.reviewed_scope:
         reason = f"尚未取得{'、'.join(missing)}的对应工序、标注或书面说明{clue}。请工程复核。"
-        return _proof(read, *invalid_tables, *gaps, _gap("node-coverage", "控制节点", f"{seen}；{reason}" if seen else reason))
+        return _proof(read, _gap("node-coverage", "控制节点", f"{seen}；{reason}" if seen else reason))
 
-    # Cite the operation extent for a located table, or the cells searched when no operation table was located.
-    regions: list[EvidenceSource | None] = []
-    truncated = False
-    if not pdf:
-        for ws in ctx.workbook.worksheets if ctx.workbook else ():
-            sheet = Sheet(ctx, ws)
-            rows, cols = sheet_extent(sheet)
-            truncated |= (rows, cols) != (ws.max_row, ws.max_column)
-            regions.append(examined_range(read, sheet, 1, 1, rows, cols))
-        if regions and operation_areas and not truncated:
-            regions = [examined_range(read, *area) for area in operation_areas]
-    elif drawings.visual:
-        regions.extend(drawings.examined)
-
-    if truncated:
-        gaps.append(_gap("node-extent", "控制节点未读行列", f"仅核对{READ_EXTENT}，表格其余范围未读。"))
+    gaps: list[Undetermined] = []
     if skipped:
         gaps.append(_gap("node-lines", "其他页面文字行", "含符号或作业指导引用的文字行未作节点核对。"))
     if drawings.partial:
         gaps.append(_gap("node-annotations", "图形标注", "部分标注尚未核对。"))
-    gaps.append(_gap("node-submission", "节点的补充说明", "独立提交说明未核对。"))
 
-    aside = f"；工作表{'、'.join(unlocated)}里找不到列有工序号的工序表" if unlocated else ""
+    if pending_statement:
+        gaps.append(_gap("node-submission", "节点的补充说明", "本轮有关联原件尚未核实是否含节点豁免说明。"))
+
+    # Declarations may be anywhere in the chart. A failure needs a complete, readable search of all those cells.
+    regions: list[EvidenceSource] = list(drawings.examined)
+    if not pdf and not gaps:
+        for ws in ctx.workbook.worksheets if ctx.workbook else ():
+            sheet = Sheet(ctx, ws)
+            rows, cols = sheet_extent(sheet)
+            if (rows, cols) != (ws.max_row, ws.max_column):
+                gaps.append(_gap("node-extent", "控制节点未读行列", f"仅核对{READ_EXTENT}，表格其余范围未读。"))
+                break
+            site = _node_region(read.doc, sheet, rows, cols)
+            if site is None:
+                gaps.append(_gap("node-region", "控制节点查找范围", "原件表格中仍有无法核实的单元格。"))
+                break
+            regions.append(site)
+    if not regions and not gaps:
+        gaps.append(_gap("node-region", "控制节点查找范围", "未能在原件定位完整的节点查找范围。"))
+    if gaps:
+        return _proof(read, *gaps, notes=(seen,) if seen else ())
+
+    regions.extend(statement_regions)
     defects = []
     for node in missing:
-        if truncated:
-            observation = f"{READ_EXTENT}中未认出{node}的工序，文字中也未认出{_WRITTEN[node]}"
-        elif located:
-            observation = f"流程图{'单元格里' if drawings.partial else ''}没有{NODE_ABSENT[node]}"
-        else:
-            observation = f"流程图里找不到列有工序号的工序表，文字中也没有{_WRITTEN[node]}"
-        defects.append(_violation(read, f"node:{node}", _NODE_RULE, NODE_REQUIREMENTS[node], observation + aside, *regions, fixed_id=True))
-    notes = (drawings.reviewed_scope,) if not truncated else ()
-    return _proof(read, *invalid_tables, *defects, *gaps, notes=notes)
+        observation = f"流程图没有{NODE_ABSENT[node]}" if located else f"流程图里找不到列有工序号的工序表，文字中也没有{_WRITTEN[node]}"
+        defects.append(_violation(read, f"node:{node}", _NODE_RULE, NODE_REQUIREMENTS[node], observation, *regions, fixed_id=True))
+    return _proof(read, *defects, notes=(drawings.reviewed_scope,))
 
 
 def visual_requirements(read: Chart, fields: dict[str, str], description: str) -> ClauseProof:
