@@ -19,8 +19,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
-from audit.checker_core import ExecutionSnapshot, FrozenTarget, ProofChecker
-from audit.models import Locator, PdfPage, public_locator
+from audit.checker_core import ExecutionSnapshot, FrozenTarget, ProofChecker, proof_text_reader
+from audit.models import ExcelCell, ExcelRange, Locator, coerce_locator, public_locator
 from audit.proofs import (
     BlockedGap,
     ClauseProof,
@@ -44,7 +44,6 @@ CORRECTED_PREFIX = "深度复核订正"
 # One vocabulary with the web app (apps/web/src/audit/status-labels.ts).
 PROGRAM_STATUS_LABEL = {"PASS": "符合", "NG": "不符合", "UNABLE": "无法判断", "ERR": "技术错误", "NA": "不适用"}
 _IMAGES = frozenset({"png", "jpg", "jpeg", "webp"})
-_WORKBOOKS = frozenset({"xlsx", "xls", "xlsm"})
 # The public locators the original reader can open here; a pdf_page region is not one.
 _REVIEW_LOCATOR_KINDS = frozenset({"xlsx_cell", "xlsx_range", "pdf_page", "docx_paragraph", "docx_cell"})
 
@@ -116,109 +115,47 @@ class OriginalReader:
     def __init__(self, snapshot: ExecutionSnapshot, sources: Mapping[str, bytes], directory: Path) -> None:
         self.snapshot = snapshot
         self.inputs = {item.file_version_id: item for item in snapshot.inputs}
-        self.sources, self.directory = sources, directory
-        self._parsed: dict[str, Any] = {}
+        self._sources, self._directory = sources, directory
+        self._paths: dict[str, Path] = {}
+        self._read = proof_text_reader(self._paths)
         self._lock = threading.Lock()
 
-    def _path(self, version: str) -> Path:
-        item = self.inputs[version]
-        path = self.directory / f"{len(self._parsed)}-{abs(hash(version))}.{_suffix(item.filename) or 'bin'}"
-        path.write_bytes(self.sources[version])
-        return path
+    def _stage(self, version: str) -> None:
+        if version not in self._paths and version in self._sources:
+            path = self._directory / f"{len(self._paths)}-original.{_suffix(self.inputs[version].filename) or 'bin'}"
+            path.write_bytes(self._sources[version])
+            self._paths[version] = path
 
-    def _open(self, version: str) -> Any:
-        if version not in self._parsed:
-            kind = _suffix(self.inputs[version].filename)
-            if kind in _WORKBOOKS:
-                from documents.excel import load_excel_workbook
+    def locator_exists(self, version: str, locator: Locator) -> bool:
+        with self._lock:
+            self._stage(version)
+            return self._read.locator_exists(version, locator)
 
-                self._parsed[version] = load_excel_workbook(str(self._path(version)))
-            elif kind == "pdf":
-                import fitz
+    def __call__(self, version: str, locator: Locator) -> str | None:
+        if isinstance(locator, ExcelRange):
+            from openpyxl.utils.cell import range_boundaries
 
-                with fitz.open(stream=self.sources[version], filetype="pdf") as document:
-                    self._parsed[version] = [page.get_text() for page in document]
-            elif kind == "docx":
-                import docx
-
-                self._parsed[version] = docx.Document(str(self._path(version)))
-            else:
-                self._parsed[version] = None
-        return self._parsed[version]
-
-    def _cell(self, sheet: Any, ref: str) -> object:
-        for merged in sheet.merged_cells.ranges:
-            if ref in merged:
-                return sheet.cell(merged.min_row, merged.min_col).value
-        return sheet[ref].value
+            left, top, right, bottom = range_boundaries(f"{locator.start}:{locator.end}")
+            if (right - left + 1) * (bottom - top + 1) > 4000:
+                return None
+        with self._lock:
+            self._stage(version)
+            try:
+                return self._read(version, locator)
+            except ValueError:
+                return None
 
     def unique_operand_cell(self, version: str, area: Mapping[str, Any], cell: str, operand: str) -> bool:
-        """Find an exact (not normalized or fuzzy) original value inside the already-bound source range."""
-        from openpyxl.utils.cell import get_column_letter, range_boundaries
-
-        x1, y1, x2, y2 = range_boundaries(f"{area['start']}:{area['end']}")
-        if (x2 - x1 + 1) * (y2 - y1 + 1) > 4000:  # Same supported range as text_at.
-            return False
-        with self._lock:
-            book = self._open(version)
-            if not hasattr(book, "sheetnames") or area["sheet"] not in book.sheetnames:
-                return False
-            sheet = book[area["sheet"]]
-            found = False
-            for row in range(y1, y2 + 1):
-                for col in range(x1, x2 + 1):
-                    ref = f"{get_column_letter(col)}{row}"
-                    value = self._cell(sheet, ref)
-                    if value is not None and str(value) == operand:
-                        if ref != cell:
-                            return False
-                        found = True
-            return found
+        """Narrow a frozen range only if the whole range is readable and exactly one cell contains the operand."""
+        values = self(version, coerce_locator(area))
+        return values is not None and values.split("\0").count(operand) == 1 and self(version, ExcelCell(sheet=area["sheet"], cell=cell)) == operand
 
     def text_at(self, version: str, locator: Mapping[str, Any], *, verbatim: bool = False) -> str | None:
-        """The original text at a locator, or None when it cannot be read there."""
-        with self._lock:
-            return self._text_at(version, locator, verbatim=verbatim)
-
-    def _text_at(self, version: str, locator: Mapping[str, Any], *, verbatim: bool) -> str | None:
-        def text(value):
-            return ("" if value is None else str(value)) if verbatim else _normalize(value)
-
-        kind = _suffix(self.inputs[version].filename)
-        opened = self._open(version)
-        if locator["kind"] in {"xlsx_cell", "xlsx_range"}:
-            if kind not in _WORKBOOKS or locator["sheet"] not in opened.sheetnames:
-                return None
-            sheet = opened[locator["sheet"]]
-            from openpyxl.utils import get_column_letter
-            from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
-
-            max_row, max_col = max(1, sheet.max_row or 1), max(1, sheet.max_column or 1)
-            if locator["kind"] == "xlsx_cell":
-                row, col = coordinate_to_tuple(locator["cell"])
-                if row > max_row + 1 or col > max_col + 1:
-                    return None
-                return text(self._cell(sheet, locator["cell"]))
-            low_col, low_row, high_col, high_row = range_boundaries(f"{locator['start']}:{locator['end']}")
-            if high_row > max_row + 1 or high_col > max_col + 1 or (high_col - low_col + 1) * (high_row - low_row + 1) > 4000:
-                return None
-            return ("\0" if verbatim else "").join(text(self._cell(sheet, f"{get_column_letter(col)}{row}")) for row in range(low_row, high_row + 1) for col in range(low_col, high_col + 1))
-        if locator["kind"] == "pdf_page":
-            if kind != "pdf" or not 1 <= locator["page"] <= len(opened):
-                return None
-            return text(opened[locator["page"] - 1])
-        if locator["kind"] == "docx_paragraph":
-            if kind != "docx" or not 1 <= locator["paragraph"] <= len(opened.paragraphs):
-                return None
-            return text(opened.paragraphs[locator["paragraph"] - 1].text)
-        if locator["kind"] == "docx_cell":
-            if kind != "docx" or not 1 <= locator["table"] <= len(opened.tables):
-                return None
-            table = opened.tables[locator["table"] - 1]
-            if not 1 <= locator["row"] <= len(table.rows) or not 1 <= locator["column"] <= len(table.columns):
-                return None
-            return text(table.cell(locator["row"] - 1, locator["column"] - 1).text)
-        return None
+        typed = coerce_locator(locator)
+        text = self(version, typed)
+        if text is None or verbatim:
+            return text
+        return _normalize(text.replace("\0", "") if isinstance(typed, ExcelRange) else text)
 
 
 def _typed_locator(raw: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -486,6 +423,7 @@ def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_ver
         return "evidence_missing"
     if len(cited) > MAX_EVIDENCE:
         return "too_many_sources"
+    unread_locations = proof.unread_locations()
     blank_sources = {point.source for point in proof.proof_points() if isinstance(point, TargetDefect) and not point.source.excerpt.strip()}
     for source in cited:
         version = source.file_version_id
@@ -496,6 +434,10 @@ def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_ver
         locator = _typed_locator(source.locator.model_dump(mode="json"))
         if locator is None:
             return "locator_invalid"
+        if source in unread_locations:
+            if not reader.locator_exists(version, source.locator):
+                return "locator_not_in_original"
+            continue
         if source.kind == "visual":
             if not source.excerpt.strip():
                 return "evidence_missing"
@@ -519,21 +461,6 @@ def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_ver
     return None
 
 
-class _ReviewTextReader:
-    def __init__(self, reader: OriginalReader) -> None:
-        self._reader = reader
-
-    def locator_exists(self, version: str, locator: Locator) -> bool:
-        if version not in self._reader.inputs:
-            return False
-        if _suffix(self._reader.inputs[version].filename) in _IMAGES:
-            return isinstance(locator, PdfPage) and locator.page == 1 and locator.region is None
-        return self._reader.text_at(version, locator.model_dump(mode="json"), verbatim=True) is not None
-
-    def __call__(self, version: str, locator: Locator) -> str | None:
-        return self._reader.text_at(version, locator.model_dump(mode="json"), verbatim=True)
-
-
 def check_review(
     review: DeepReview,
     *,
@@ -551,7 +478,6 @@ def check_review(
     snapshot_digest = reader.snapshot.input_digest
     rules_by_id = {str(rule["id"]): str(rule.get("rule_to_check") or "") for rule in target.rules.get("rules", ()) if isinstance(rule, Mapping) and "id" in rule}
     allowed_versions = frozenset(reader.inputs) - unavailable
-    text_reader = _ReviewTextReader(reader)
 
     for clause, finding in program.items():
         item = by_clause[clause]
@@ -574,7 +500,7 @@ def check_review(
                     if source_error := _check_proof_sources(patched, reader, allowed_versions):
                         raise ValueError(source_error)
                     checked = ProofChecker.verify_clause_proof(
-                        patched, target_version=target.file_version_id, allowed_versions=allowed_versions, rule_text=rules_by_id.get(clause, ""), text_reader=text_reader
+                        patched, target_version=target.file_version_id, allowed_versions=allowed_versions, rule_text=rules_by_id.get(clause, ""), text_reader=reader
                     )
                     if not checked.ok:
                         raise ValueError(checked.errors[0])
@@ -612,7 +538,7 @@ def check_review(
                     target_version=target.file_version_id,
                     allowed_versions=allowed_versions,
                     rule_text=rules_by_id.get(clause, ""),
-                    text_reader=text_reader,
+                    text_reader=reader,
                     review_of=baseline,
                 )
                 if checked.ok and checked.proof is not None:

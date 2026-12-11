@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from io import BytesIO
-from typing import Any, Literal, overload
+from typing import Any
 
 import fitz
 from documents.contracts import ConversionArtifact
@@ -321,60 +321,20 @@ class Grid:
     def label(self, aliases: tuple[str, ...], *, rows: int, cols: int) -> tuple[int, int] | None:
         return resolver.find_field_label(self.ops, self.sheet, aliases=aliases, max_row=rows, max_col=cols)
 
-    @overload
-    def form_value(self, label: tuple[int, int], *, direction: Literal["right"], width: int = ..., stop_labels: tuple[str, ...] = ..., blanks: tuple[str, ...] = ...) -> CellFact: ...
-
-    @overload
-    def form_value(
-        self,
-        label: tuple[int, int],
-        *,
-        direction: Literal["right_band", "below_right"],
-        width: int = ...,
-        stop_labels: tuple[str, ...] = ...,
-        reject: tuple[str, ...] = ...,
-        blanks: tuple[str, ...] = ...,
-    ) -> RawFact[Any]: ...
-
-    def form_value(
-        self,
-        label: tuple[int, int],
-        *,
-        direction: Literal["right", "right_band", "below_right"],
-        width: int = 1,
-        stop_labels: tuple[str, ...] = (),
-        reject: tuple[str, ...] = (),
-        blanks: tuple[str, ...] = TEXT_BLANKS,
-    ) -> RawFact[Any]:
+    def right_value(self, label: tuple[int, int], *, width: int = 1, stop_labels: tuple[str, ...] = (), blanks: tuple[str, ...] = TEXT_BLANKS) -> CellFact:
         row, col = label
         merged = self.ops.get_detailed_merge_info(self.sheet, row, col)
         right = (merged.max_col if merged else col) + 1
-        bottom = merged.max_row if merged else row
-        if direction == "below_right":
-            return self.cell(bottom + 1, right)
-        row_end = min(self.sheet.max_row, bottom if merged else row + int(direction == "right_band"))
         stop_keys = {compact(value).lower() for value in stop_labels}
-        reject_keys = {*blanks, *(compact(value).lower() for value in reject)}
-        empty = None
-        for value_row in range(row, row_end + 1):
-            if value_row > row and compact(self.sheet.cell(value_row, col).value).lower() in stop_keys:
+        for value_col in range(right, min(self.sheet.max_column, right + width - 1) + 1):
+            fact = self.cell(row, value_col)
+            if isinstance(fact, Unread):
+                return fact
+            key = compact(fact.raw).lower()
+            if key in stop_keys:
                 break
-            for value_col in range(right, min(self.sheet.max_column, right + width - 1) + 1):
-                fact = self.cell(value_row, value_col)
-                if isinstance(fact, Unread):
-                    return fact
-                key = compact(fact.raw).lower()
-                if key in stop_keys:
-                    break
-                if key not in reject_keys:
-                    return fact
-                if key in blanks and empty is None:
-                    empty = fact
-        if direction == "right_band":
-            if empty is not None:
-                return empty
-            scope = ReadScope(total=1, checked=1, searched_sources=(self.region(row, row_end),))
-            return MissingSlot(scope)
+            if key not in blanks:
+                return fact
         return Read("", self.source(row, right) if right <= self.sheet.max_column else self.source(row, col))
 
 
@@ -575,7 +535,7 @@ def short_term_cpk(findings: Findings, candidates: Sequence[Grid], chart: str) -
                     in_short_term = False
                 elif value == "cpk" and in_short_term:
                     label = (cell.row, cell.column)
-                    fact = grid.form_value(label, direction="right", width=6, stop_labels=("短期过程能力", "长期过程能力", "Cpk"), blanks=("",))
+                    fact = grid.right_value(label, width=6, stop_labels=("短期过程能力", "长期过程能力", "Cpk"), blanks=("",))
                     if isinstance(fact, Read) and fact.raw == "":
                         if grid.carrier.source_format == "pdf":
                             return Unread("PDF 转换表中未找到 Cpk 数值，需核对原页。", grid.source(*label, str(cell.value)))

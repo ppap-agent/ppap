@@ -138,12 +138,13 @@ _CLAUSES = [pytest.param(entry, number, id=f"{entry}:{number}") for entry, count
 
 def _read_proof(original, entry, number, *, rule_text=None):
     identifier = f"{entry}:{number}"
-    suite = next(suite for suite in predefined_directory_suites() if suite.source_path == f"nio/{entry}")
+    directory, customer = ("li", "理想") if entry == "L05" else ("nio", "蔚来")
+    suite = next(suite for suite in predefined_directory_suites() if suite.source_path == f"{directory}/{entry}")
     assert set(suite.program_files) == {"checker.py"}
     function = suite.entrypoints[identifier].split(":", 1)[1]
-    clause = getattr(import_module(f"audit.checkers.nio.{entry}.checker"), function)
+    clause = getattr(import_module(f"audit.checkers.{directory}.{entry}.checker"), function)
     assert clause.formats == ({".xls", ".xlsx", ".xlsm", ".pdf", ".docx"} if entry == "N13" else {".xls", ".xlsx", ".xlsm", ".pdf"})
-    frozen = leaf_rules("蔚来", entry)
+    frozen = leaf_rules(customer, entry)
     expected_text = next(row["rule_to_check"] for row in frozen["rules"] if row["id"] == identifier)
     if rule_text is None:
         batch = GroupContextInput()
@@ -181,6 +182,80 @@ def test_nio_clause_proof(tmp_path, entry, number, complies):
     assert proof.status == ("PASS" if complies else "NG"), proof.derive_reason()
     assert proof.cited_sources()
     assert bool(proof.proof_points()) != complies
+
+
+@pytest.mark.parametrize(
+    ("rows", "status", "cells"),
+    [
+        ([("任务项一 测量系统分析计划", None), ("任务项二 测量系统分析报告", "OK")], "NG", ("B1", "B2")),
+        ([("任务项一 测量系统分析计划", "是否完成"), (None, "O K"), ("任务项二 测量系统分析报告", "OK")], "PASS", ("B2", "B3")),
+        ([("任务项一 测量系统分析计划", None), ("其他项目", "OK"), ("任务项二 测量系统分析报告", "OK")], "NG", ("B1", "B3")),
+        ([("任务项一 测量系统分析计划", "=B9"), ("任务项二 测量系统分析报告", "OK")], "UNABLE", ("B1", "B2")),
+    ],
+)
+@pytest.mark.parametrize("entry", ["L05", "N09"])
+def test_msa_each_task_owns_its_completion_cell(tmp_path, entry, rows, status, cells):
+    path = tmp_path / "tasks.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Summary"
+    for row in rows:
+        sheet.append(row)
+    book.save(path)
+    book.close()
+
+    proof = _read_proof(Original("target", path), entry, 1)
+    assert proof.status == status
+    assert {check.field: check.locator.cell for check in proof.target_checks} == dict(zip(("任务项一", "任务项二"), cells, strict=True))
+    assert all(check.expect.allowed == ("OK",) and not check.expect.case_insensitive for check in proof.target_checks)
+
+
+@pytest.mark.parametrize("entry", ["L05", "N09"])
+def test_msa_unread_task_label_cannot_assign_its_status_to_the_previous_task(tmp_path, entry):
+    path = tmp_path / "unread-label.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Summary"
+    sheet.append(["任务项一 测量系统分析计划", None])
+    sheet.append(["=A12", "OK"])
+    sheet.append(["任务项二 测量系统分析报告", "OK"])
+    book.save(path)
+    book.close()
+
+    proof = _read_proof(Original("target", path), entry, 1)
+    assert proof.status == "UNABLE"
+    assert [(check.field, check.locator.cell) for check in proof.target_checks] == [("任务项二", "B3")]
+    (gap,) = proof.proof_points()
+    assert gap.kind == "unread_gap"
+    assert [(source.locator.sheet, source.locator.cell) for source in gap.sources] == [("Summary", "A2")]
+
+
+@pytest.mark.parametrize("change", ["other_task", "ignore_case"])
+def test_n09_proof_cannot_change_the_completion_cell_or_frozen_predicate(tmp_path, change):
+    from audit.checkers.nio.N09.checker import clause_1
+
+    original = _save(tmp_path, "N09")
+    proof = _read_proof(original, "N09", 1)
+    first, second = proof.target_checks
+    first_met, second_met = proof.outcomes
+    if change == "other_task":
+        first = first.model_copy(update={"locator": second.locator})
+        first_met = first_met.model_copy(update={"witnesses": second_met.witnesses})
+        error = "checkpoint_mismatch"
+    else:
+        first = first.model_copy(update={"expect": first.expect.model_copy(update={"case_insensitive": True})})
+        error = "field_criterion_mismatch"
+    forged = proof.model_copy(update={"outcomes": (first_met, second_met), "target_checks": (first, second)})
+    verified = ProofChecker.verify_clause_proof(
+        forged,
+        target_version=original.file_version_id,
+        allowed_versions={original.file_version_id},
+        rule_text=first.rule_quote,
+        text_reader=_proof_text_reader({original.file_version_id: original.path}),
+        field_criteria=clause_1.field_criteria,
+        review_of=proof if change == "other_task" else None,
+    )
+    assert not verified.ok and error in verified.errors
 
 
 def test_n01_threshold_warning_and_independent_unread(tmp_path):
@@ -329,6 +404,28 @@ def test_n08_pdf_uses_carrier_conversion_and_original_location(tmp_path, monkeyp
     assert any(witness.locator == PdfCell(page=1, row=2, column=2) and witness.excerpt == str(weight) for witness in proof.cited_sources())
     assert not converted.exists()
     assert not auxiliary.exists()
+
+
+def test_n08_graphic_over_a_status_keeps_the_other_parts_failure(tmp_path):
+    from openpyxl.drawing.image import Image
+    from PIL import Image as Bitmap
+
+    path = tmp_path / "supplier.xlsx"
+    image_path = tmp_path / "status.png"
+    Bitmap.new("RGB", (8, 8), "black").save(image_path)
+    book = Workbook()
+    _supplier(book, 4)
+    book.active["M2"] = None
+    book.active.add_image(Image(image_path), "M2")
+    book.save(path)
+    book.close()
+
+    proof = _read_proof(Original("target", path), "N08", 4)
+    assert proof.status == "NG"
+    (defect,) = (p for p in proof.proof_points() if p.kind == "target_defect")
+    (gap,) = (p for p in proof.proof_points() if p.kind == "unread_gap")
+    assert defect.source.locator.cell == "M3"
+    assert [source.locator.cell for source in gap.sources] == ["M2"]
 
 
 def test_n08_note_between_parts_does_not_hide_the_next_weight(tmp_path):
@@ -492,3 +589,27 @@ def test_n10_chart_uses_the_first_written_value_even_if_it_is_not_numeric(tmp_pa
     proof = _read_proof(Original("target", path), "N10", 3)
     assert proof.status == "NG"
     assert {check.locator for check in proof.target_checks} == {ExcelCell(sheet=chart, cell="C1") for chart in CAPACITY_CHARTS}
+
+
+def test_n01_readable_header_cannot_make_a_bound_centering_value_unread(tmp_path):
+    from audit.checker_core import proof_text_reader
+    from audit.customer_leaves import leaf_rules
+    from audit.proofs import Met, Undetermined
+
+    path = tmp_path / "dimensions.xlsx"
+    book = Workbook()
+    _dimension(book, None)
+    book.active["M2"], book.active["M3"] = 0.33, -0.66
+    book.save(path)
+    book.close()
+    baseline = _read_proof(Original("target", path), "N01", 9)
+    first, second = baseline.target_checks
+    (header,) = first.unit_sources
+    assert baseline.status == "PASS" and header.locator.cell == "M1" and header.excerpt == "Centering"
+    assert (first.locator.cell, second.locator.cell) == ("M2", "M3")
+    last_value = next(source for source in baseline.cited_sources() if source.locator == second.locator)
+    gap = UnreadGap(point_id=first.point_id, scope_label=first.field, reason="第一行 Centering 无法读取", sources=(header,))
+    proposed = ClauseProof(outcomes=(Undetermined(gap=gap), Met(witnesses=(last_value, *second.unit_sources), summary="第二行 Centering 符合要求")))
+    rule = next(rule["rule_to_check"] for rule in leaf_rules("蔚来", "N01")["rules"] if rule["id"] == "N01:9")
+    checked = ProofChecker.verify_clause_proof(proposed, target_version="target", allowed_versions={"target"}, rule_text=rule, text_reader=proof_text_reader({"target": path}), review_of=baseline)
+    assert not checked.ok

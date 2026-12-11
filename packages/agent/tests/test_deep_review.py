@@ -521,12 +521,16 @@ def test_a_verified_ng_correction_projects_a_diagnostic_action(tmp_path, monkeyp
         ("NG", {"kind": "unread_gap", "point_id": "unread", "scope_label": "续表", "reason": "续表的特性列无法读取", "sources": [cell_source("B1", "特殊特性")]}),
     ],
 )
-def test_undetermined_corrections_publish_gaps(tmp_path, monkeypatch, program_status, gap):
+def test_rule_gap_can_reopen_a_pass_but_an_unrelated_gap_cannot_remove_a_defect(tmp_path, monkeypatch, program_status, gap):
     snapshot, sources, spec, suite = build(checker_code=legacy_checker(program_status), rule_a="参考文件须有有效签字")
     controlled_pi(monkeypatch, correct_first([{"kind": "undetermined", "gap": gap}]))
     corrected = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
-    assert corrected.status == "UNABLE"
     semantic = corrected.locator["semantic"]
+    if program_status == "NG":
+        assert corrected.status == "NG"
+        assert semantic["deep_review"]["rejection"] == "unresolved_non_scalar_obligation"
+        return
+    assert corrected.status == "UNABLE"
     assert semantic["deep_review"]["program_status"] == program_status
     assert semantic["diagnostic_schema_version"] == "2"
     assert semantic["proof_points"][0]["kind"] == gap["kind"]
@@ -546,14 +550,14 @@ def test_not_applicable_correction_requires_a_basis_and_witness(tmp_path, monkey
     assert semantic["clause_proof"]["outcomes"][0]["basis"] == "条款限于 OP20 工序，原件为 OP10"
 
 
-def cpk_round(*, criterion="limit", result="proof", check_second=False):
+def cpk_round(*, criterion="limit", result="proof", check_second=False, reading="1.5"):
     from openpyxl import Workbook
 
     book = Workbook()
     sheet = book.active
     sheet.title = "CP"
     sheet.append(["工序", "Cpk"])
-    sheet.append(["OP10", 1.50])
+    sheet.append(["OP10", float(reading)])
     sheet.append(["OP20", 1.00])
     content = io.BytesIO()
     book.save(content)
@@ -569,8 +573,8 @@ limit = BoundsCriterion(unit="Cpk", lower=Decimal("1.33"), lower_inclusive=False
 def check(doc, batch):
     if doc.file_version_id != "file-a":
         return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="B2"), excerpt="1.5")
-    proof = check_bounds(Read("1.5", source), {criterion}, point_id="observation", field="Cpk", rule_quote=clause_rule_text(doc,batch))
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="B2"), excerpt={reading!r})
+    proof = check_bounds(Read({reading!r}, source), {criterion}, point_id="observation", field="Cpk", rule_quote=clause_rule_text(doc,batch))
     if {check_second}:
         second = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="B3"), excerpt="1")
         second_proof = check_bounds(Read("1", second), limit, point_id="second", field="Cpk", rule_quote=clause_rule_text(doc,batch))
@@ -642,6 +646,26 @@ def test_deep_cannot_change_a_frozen_cpk_check(tmp_path, monkeypatch, address, l
     finding = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
     assert finding.status == "PASS"
     assert finding.locator["semantic"]["deep_review"]["rejection"] == "target_checkpoint_mismatch"
+
+
+@pytest.mark.parametrize(("reading", "baseline"), [("1.5", "PASS"), ("1.33", "NG")])
+@pytest.mark.parametrize("address", ["B2", "B3"])
+def test_review_cannot_make_a_frozen_cpk_unread(tmp_path, monkeypatch, reading, baseline, address):
+    snapshot, sources, spec, suite = cpk_round(reading=reading)
+    gap = dict(kind="unread_gap", point_id="observation", scope_label="OP10 的 Cpk", reason="无法读取该工序的结果", sources=[cell_source(address, reading if address == "B2" else "1")])
+    controlled_pi(monkeypatch, correct_first([{"kind": "undetermined", "gap": gap}]))
+    finding = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
+    assert finding.status == baseline
+    assert finding.locator["semantic"]["deep_review"]["decision"] == "rejected"
+
+
+def test_correctly_read_cpk_cannot_be_reopened_with_an_extra_unbound_obligation(tmp_path, monkeypatch):
+    snapshot, sources, spec, suite = cpk_round()
+    gap = dict(kind="unread_gap", point_id="new-operation", scope_label="额外工序", reason="尚未核实", sources=[cell_source("B3", "1")])
+    controlled_pi(monkeypatch, correct_first([met(cell_source("B2", "1.5")), {"kind": "undetermined", "gap": gap}]))
+    finding = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
+    assert finding.status == "PASS"
+    assert finding.locator["semantic"]["deep_review"]["rejection"] == "unbound_review_obligation"
 
 
 def test_a_predicate_that_is_satisfied_cannot_change_the_program_verdict(tmp_path, monkeypatch):
@@ -812,6 +836,67 @@ def test_excerpts_are_checked_against_the_original(tmp_path):
     assert check_evidence(ok[0], reader, frozenset({"v"}))[1] == "file_not_in_round"
     assert check_evidence(cite({"kind": "xlsx_cell", "sheet": "CP", "cell": "A2"}, "OP20"), reader, frozenset())[1] == "excerpt_not_in_original"
     assert check_evidence(cite({"kind": "pdf_page", "page": 1}, "OP10"), reader, frozenset())[1] == "locator_not_in_original"
+
+
+def test_struck_word_name_cannot_turn_a_registered_blank_field_into_a_pass(tmp_path, monkeypatch):
+    from docx import Document
+
+    paper = Document()
+    signature = paper.add_table(rows=1, cols=1).cell(0, 0)
+    signature.paragraphs[0].add_run("FORMER").font.strike = True
+    output = io.BytesIO()
+    paper.save(output)
+    code = (
+        CODE
+        + b"""
+from audit.clauses import clause_rule_text
+from audit.contracts import EvidenceSource
+from audit.evidence import resolve
+from audit.models import WordCell
+from audit.tools.audit_ir import Read, check_non_empty
+
+@clause("A")
+def check_a(doc, batch):
+    if doc.path.suffix != ".docx":
+        return check(doc, batch)
+    position = WordCell(table=1, row=1, column=1)
+    value, = resolve(doc.snapshot, position).values
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=position, excerpt=value)
+    return check_non_empty(Read(value, source), point_id="signature", field="author", rule_quote=clause_rule_text(doc, batch))
+"""
+    )
+    snapshot, sources, spec, suite = build(target_name="signed.docx", target_bytes=output.getvalue(), checker_code=code, rule_a="审批人须填写")
+    old_name = {"file_version_id": "file-a", "kind": "structure", "locator": {"kind": "docx_cell", "table": 1, "row": 1, "column": 1}, "excerpt": "FORMER"}
+    controlled_pi(monkeypatch, correct_first([met(old_name)], "审批栏有姓名"))
+    result = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
+    assert result.status == "NG"
+    review = result.locator["semantic"]["deep_review"]
+    assert (review["decision"], review["program_status"], review["proposed_status"], review["rejection"]) == ("rejected", "NG", "PASS", "excerpt_mismatch")
+
+
+def test_deep_does_not_treat_an_uncalculated_formula_as_blank_or_ignore_it_when_narrowing(tmp_path):
+    from agent.deep_review import _check_proof_sources
+    from audit.checker_core import ProofChecker
+    from audit.models import EvidenceSource, ExcelCell
+    from audit.proofs import Undetermined, UnreadGap
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet["A1"], sheet["B1"] = '="APPROVED"', "APPROVED"
+    stream = io.BytesIO()
+    book.save(stream)
+    reader = reader_for("approval.xlsx", stream.getvalue(), tmp_path)
+    assert reader("v", ExcelCell(sheet=sheet.title, cell="A1")) is None
+    assert reader("v", ExcelCell(sheet=sheet.title, cell="B1")) == "APPROVED"
+    area = {"kind": "xlsx_range", "sheet": sheet.title, "start": "A1", "end": "B1"}
+    assert not reader.unique_operand_cell("v", area, "B1", "APPROVED")
+    for cell, expected in (("A1", None), ("Z99", "locator_not_in_original")):
+        anchor = EvidenceSource(file_version_id="v", kind="structure", locator=ExcelCell(sheet=sheet.title, cell=cell), excerpt="")
+        proof = ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="approval", scope_label="审批人", reason="公式无缓存", sources=(anchor,))),))
+        assert _check_proof_sources(proof, reader, frozenset({"v"})) == expected
+        checked = ProofChecker.verify_clause_proof(proof, target_version="v", allowed_versions={"v"}, rule_text="审批人须填写", text_reader=reader)
+        assert checked.ok == (expected is None)
 
 
 def test_a_scanned_pdf_page_cannot_carry_a_correction(tmp_path):

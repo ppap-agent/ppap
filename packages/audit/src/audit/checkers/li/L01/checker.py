@@ -130,7 +130,7 @@ def _check_form(doc: Original, batch: GroupContextInput, number: int) -> ClauseP
             marked = required_label(findings, candidates, _IMPORTANCE, (_IMPORTANCE,), rows=40, cols=30)
             if marked is not None:
                 grid, label = marked
-                marks = findings.read(_IMPORTANCE, grid.form_value(label, direction="right", width=12))
+                marks = findings.read(_IMPORTANCE, grid.right_value(label, width=12))
                 if marks is not None and sum(text(marks.raw).count(mark) for mark in IMPORTANCE_CHECKS) != 1:
                     findings.defect(_IMPORTANCE, "重要度区分应恰好勾选一个选项", f"重要度标记不规范（“{marks.raw}”）", marks.source)
         else:
@@ -138,7 +138,7 @@ def _check_form(doc: Original, batch: GroupContextInput, number: int) -> ClauseP
                 found = required_label(findings, candidates, role, (role,), rows=400, cols=40)
                 if found is not None:
                     grid, label = found
-                    value = grid.form_value(label, direction="right", width=8, stop_labels=tuple(name for name in DIMENSION_FOOTER if name != role))
+                    value = grid.right_value(label, width=8, stop_labels=tuple(name for name in DIMENSION_FOOTER if name != role))
                     findings.nonempty(role, value, TEXT_BLANKS)
         return findings.finish()
 

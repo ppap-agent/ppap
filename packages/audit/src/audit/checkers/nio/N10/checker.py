@@ -2,6 +2,7 @@
 
 from decimal import Decimal
 
+from audit.checker_lib.excel import merge_bounds, read_cell
 from audit.checker_lib.nio.proof_shard_a import (
     CAPACITY_ALIASES,
     CAPACITY_CHARTS,
@@ -9,8 +10,6 @@ from audit.checker_lib.nio.proof_shard_a import (
     ClauseEvidence,
     Fact,
     check_workbook,
-    merge_bounds,
-    read_cell,
     read_table,
     region,
     same_row_header,

@@ -295,13 +295,13 @@ def check_bounds(fact: RawFact[Any], criterion: BoundsCriterion, *, point_id: st
     checks = _bound_check(fact, criterion, point_id, field, rule_quote)
     if isinstance(fact, Read):
         actual = _text_value(fact)
-        if criterion.accepts(actual):
+        decision = criterion.evaluate(actual)
+        if decision is True:
             witnesses = (fact.source, fact.label_source) if fact.label_source else (fact.source,)
             outcome = Met(witnesses=witnesses, summary=f"{field}符合条款要求")
             return ClauseProof(target_checks=checks, outcomes=(outcome,))
-        value = bound_value(actual, criterion.unit)
-        if value is not None or criterion.require_number:
-            expect = InBoundsExpect(value=value, **criterion.model_dump())
+        if decision is False:
+            expect = InBoundsExpect(value=bound_value(actual, criterion.unit), **criterion.model_dump())
             return _check_read(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote)
         fact = Unread(reason="无法从原件读取可比较的数值", source=fact.source)
     proof = _non_read(fact, point_id=point_id, field=field, rule_quote=rule_quote)

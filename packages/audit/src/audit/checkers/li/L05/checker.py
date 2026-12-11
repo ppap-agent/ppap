@@ -16,23 +16,23 @@ from audit.checker_lib.li.proof_shard_a import (
     rule_text,
     table_grids,
 )
+from audit.checker_lib.msa import TASK_COMPLETE, task_status
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource
-from audit.proofs import ClauseProof, InSetExpect
+from audit.proofs import ClauseProof
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, issue_proof
 from documents.original import Original
 
 _DOC_TYPE = PpapDocumentType.MSA_REPORT
-_TASK_STATUS = InSetExpect(allowed=("OK",))
 _TASK_LABELS = {
     "任务项一": ("任务项一测量系统分析计划", "任务项一测量系统分析计划&监控"),
     "任务项二": ("任务项二测量系统分析报告",),
 }
 
 
-@clause("L05:1", formats=STANDARD_TABLE_FORMATS, field_criteria=dict.fromkeys(_TASK_LABELS, _TASK_STATUS))
+@clause("L05:1", formats=STANDARD_TABLE_FORMATS, field_criteria=dict.fromkeys(_TASK_LABELS, TASK_COMPLETE))
 def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     rule = rule_text(doc, batch, "L05:1")
     with open_report(doc, doc_type=_DOC_TYPE) as carrier:
@@ -48,13 +48,11 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
             findings.missing("任务状态表", "未找到任务汇总表或测量系统分析计划表", scope.searched_sources, (*MSA_SUMMARY, *MSA_PLAN.titles))
         else:
             tasks = _TASK_LABELS if summary else {role: aliases[:1] for role, aliases in _TASK_LABELS.items()}
-            labels = tuple(label for aliases in tasks.values() for label in aliases)
             for role, aliases in tasks.items():
                 field = required_label(findings, candidates, role, aliases, rows=40, cols=30)
                 if field is not None:
                     grid, label = field
-                    facts = grid.form_value(label, direction="right_band" if summary else "below_right", stop_labels=labels, reject=("是否完成",), blanks=FORM_BLANKS)
-                    findings.require_set(role, facts, _TASK_STATUS)
+                    findings.add_proof(task_status(carrier, grid.sheet, label, summary=summary, field=role, rule_text=rule))
         return findings.finish()
 
 

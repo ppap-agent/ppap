@@ -33,6 +33,7 @@ from audit.proofs import (
     NotApplicable,
     PendingAll,
     PendingAny,
+    RelationCheckpoint,
     RuleGap,
     ScopeDefect,
     SupplyDefect,
@@ -363,6 +364,12 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
         if checked_proof is not None:
             for key_name in ("supply", "supply_needs", "field_findings", "diagnostic_points", "diagnostic_complete", "fact_questions", "fact_evaluation"):
                 semantic.pop(key_name, None)
+            projection = proof_result_fields(checked_proof, source_format=Path(str(locator.get("filename") or "")).suffix.lower().lstrip("."))
+            for key_name in ("checks_performed", "assertions_performed", "scope", "empty_scope_basis"):
+                if projection[key_name] is None:
+                    semantic.pop(key_name, None)
+                else:
+                    semantic[key_name] = projection[key_name]
             semantic.update(
                 rule_version_id=frozen[0] if declared and frozen is not None else "",
                 clause_id=clause if isinstance(clause, str) else "",
@@ -603,6 +610,69 @@ def _actual_matches_source(point: TargetDefect, original: str | None) -> bool:
     return False
 
 
+def _review_gap_errors(
+    proof: ClauseProof,
+    baseline: ClauseProof,
+    targets: Mapping[str, TargetCheckpoint],
+    relations: Mapping[str, RelationCheckpoint],
+    originals: Mapping[EvidenceSource, str],
+) -> list[str]:
+    """A gap must concern an obligation of this clause and its own original inputs."""
+    gaps = [p for p in proof.proof_points() if isinstance(p, (UnreadGap, RuleGap, BlockedGap))]
+    if proof.status == "UNABLE" and not gaps:
+        # A scope count or a question does not itself establish an unread fact.
+        return ["review_gap_missing"]
+    if not gaps or not (targets or relations):
+        return []
+
+    def slot(source: EvidenceSource) -> tuple[str, str, Locator]:
+        return source.file_version_id, source.kind, source.locator
+
+    # Freeze each supporting value along with its role in this checkpoint.
+    inputs = {c.point_id: {slot(s): s.excerpt for s in c.supporting_sources()} for c in targets.values()}
+    for pair in relations.values():
+        inputs[pair.point_id] = {slot(pair.left_source): pair.left_value, slot(pair.right_source): pair.right_value}
+    target_slots = {key: (c.file_version_id, c.source_kind, c.locator) for key, c in targets.items()}
+    other_slots = {slot(s) for s in baseline.cited_sources()} - set(target_slots.values())
+    for supporting in inputs.values():
+        other_slots.difference_update(supporting)
+
+    errors = []
+    for gap in gaps:
+        key = gap.point_id
+        if key not in inputs:
+            # A mixed clause may include a separate visual or scope obligation.
+            if other_slots.isdisjoint(slot(s) for s in gap.sources):
+                errors.append("unbound_review_obligation")
+            continue
+        if not isinstance(gap, UnreadGap):
+            if gap not in baseline.proof_points():
+                errors.append("unbound_review_obligation")
+            continue
+        cited = [s for s in gap.sources if slot(s) == target_slots.get(key) or slot(s) in inputs[key]]
+        if not cited:
+            errors.append("gap_checkpoint_mismatch")
+            continue
+        for source in cited:
+            original = originals.get(source)
+            if original is None:
+                break
+            if slot(source) == target_slots.get(key):
+                check = targets[key]
+                if not isinstance(check.locator, (ExcelCell, PdfCell, WordCell)):
+                    break
+                value = _field_value(original, check.inline_label)
+                if value is None or isinstance(check.expect, BoundsCriterion) and check.expect.evaluate(value) is None:
+                    break
+            else:
+                expected = inputs[key][slot(source)]
+                if not expected.strip() or not _contains_excerpt(expected, original):
+                    break
+        else:
+            errors.append("checkpoint_readable")
+    return errors
+
+
 class ProofChecker:
     @staticmethod
     def verify_clause_proof(
@@ -666,10 +736,11 @@ class ProofChecker:
         originals_by_source: dict[EvidenceSource, str] = {}
         frozen_target_checks = review_of.required_target_checks() if review_of is not None else None
         checks = proof.target_checks if frozen_target_checks is None else frozen_target_checks
-        operand_sources = (src for c in checks if isinstance(c.expect, BoundsCriterion) and c.expect.operands for src in c.expect.operands.sources())
+        supporting = tuple(source for check in checks for source in check.supporting_sources())
         comparisons = dict.fromkeys([c.expect for c in checks if isinstance(c.expect, EqualsExpect)] + [p.expect for p in points if isinstance(p, TargetDefect) and isinstance(p.expect, EqualsExpect)])
-        authorities = (expect.authority_source for expect in comparisons)
-        for source in dict.fromkeys((*proof.cited_sources(), *conditional_sources, *operand_sources, *authorities)):
+        location_only = proof.unread_locations().difference(conditional_sources, supporting)
+        exists_fn = getattr(text_reader, "locator_exists", None)
+        for source in dict.fromkeys((*proof.cited_sources(), *conditional_sources, *supporting)):
             version, locator = source.file_version_id, source.locator
             if version not in allowed_versions:
                 errors.append("source_version_not_frozen")
@@ -679,40 +750,39 @@ class ProofChecker:
                 continue
             if text_reader is None or isinstance(locator, FileSpan):
                 continue
-            if source.kind != "structure":
-                exists_fn = getattr(text_reader, "locator_exists", None)
-                try:
-                    exists = exists_fn(version, locator) if callable(exists_fn) else text_reader(version, locator) is not None
-                except (OSError, ValueError):
-                    exists = False
-                if not exists:
-                    errors.append("locator_not_in_original")
-                continue
             try:
+                if source.kind != "structure":
+                    exists = exists_fn(version, locator) if callable(exists_fn) else text_reader(version, locator) is not None
+                    if not exists:
+                        errors.append("locator_not_in_original")
+                    continue
                 original = text_reader(version, locator)
+                if original is None:
+                    if source not in location_only or not callable(exists_fn) or not exists_fn(version, locator):
+                        errors.append("locator_not_in_original")
+                    continue
             except (OSError, ValueError):
-                original = None
-            if original is None:
                 errors.append("locator_not_in_original")
-            else:
-                originals_by_source[source] = original
-                if source in blank_sources:
-                    if original.strip():
-                        errors.append("excerpt_mismatch")
-                elif source.excerpt.strip() and not _contains_excerpt(source.excerpt, original):
+                continue
+            originals_by_source[source] = original
+            if source in blank_sources:
+                if original.strip():
                     errors.append("excerpt_mismatch")
+            elif source.excerpt.strip() and not _contains_excerpt(source.excerpt, original):
+                errors.append("excerpt_mismatch")
 
         relations = proof.relation_checks if review_of is None else review_of.relation_checks
         baseline_points = review_of.proof_points() if review_of is not None else ()
         if review_of is not None:
             relations = tuple(dict.fromkeys((*relations, *(p.checkpoint() for p in baseline_points if isinstance(p, ConflictDefect)))))
-            if proof.status in {"PASS", "NA"} and any(isinstance(p, (ScopeDefect, SupplyDefect)) for p in baseline_points):
+            if proof.status != "NG" and any(isinstance(p, (ScopeDefect, SupplyDefect)) for p in baseline_points):
                 errors.append("unresolved_non_scalar_obligation")
         relation_by_id = {relation.point_id: relation for relation in relations}
         if len(relation_by_id) != len(relations):
             errors.append("duplicate_relation_checkpoint")
+        baseline_conflicts = {p.point_id for p in baseline_points if isinstance(p, ConflictDefect)}
         for relation in relations:
-            if proof.status == "PASS" and relation.evaluate() is not True:
+            if (proof.status == "PASS" or proof.status == "UNABLE" and relation.point_id in baseline_conflicts) and relation.evaluate() is not True:
                 errors.append("relation_not_satisfied")
             for operand, source in ((relation.left_value, relation.left_source), (relation.right_value, relation.right_source)):
                 if source.file_version_id not in allowed_versions or source.kind == "structure" and not _contains_excerpt(operand, source.excerpt):
@@ -764,7 +834,13 @@ class ProofChecker:
             bound_ids = by_id.keys() | relation_by_id.keys()
             if not bound_ids or any(isinstance(p, UnreadGap) and p.point_id not in bound_ids for p in baseline_points):
                 errors.append("unbound_review_obligation")
+        if review_of is not None:
+            errors.extend(_review_gap_errors(proof, review_of, by_id, relation_by_id, originals_by_source))
         reported_points = {p.point_id for p in points if isinstance(p, (TargetDefect, UnreadGap, RuleGap, BlockedGap))}
+        # A new gap cannot discharge an existing counterexample. Re-read the same operand
+        # and require a satisfying witness before retiring that defect.
+        if review_of is not None and proof.status == "UNABLE":
+            reported_points.difference_update(p.point_id for p in baseline_points if isinstance(p, TargetDefect))
         positive_checks = [c for c in checks if positive or c.point_id not in reported_points]
         if positive_checks or relations and proof.status == "PASS":
             witnesses_by_slot: dict[tuple[str, str, Locator], list[tuple[EvidenceSource, bool]]] = {}

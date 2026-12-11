@@ -1,5 +1,7 @@
 """测量系统分析评价。"""
 
+from audit.checker_lib.excel import read_cell
+from audit.checker_lib.msa import TASK_COMPLETE, task_status
 from audit.checker_lib.nio.proof_shard_a import (
     MSA_PLAN_ALIASES,
     MSA_PLAN_SHEETS,
@@ -13,8 +15,6 @@ from audit.checker_lib.nio.proof_shard_a import (
     check_workbook,
     fact_sources,
     label_cells,
-    merge_bounds,
-    read_cell,
     read_table,
     region,
 )
@@ -48,17 +48,9 @@ def _task_status(evidence: ClauseEvidence) -> None:
             label = next(label_cells(sheet, lambda raw: aliases_match(raw, keys), max_rows=40, max_cols=30), None)
             if label is None:
                 continue
-            first_row, first_col, last_row, last_col = merge_bounds(sheet, *label)
-            if summary:
-                end_row = last_row + int(first_row == last_row and first_col == last_col)
-                values = (read_cell(carrier, sheet, row, last_col + 1, inherit_merge=True) for row in range(first_row, end_row + 1))
-                decision = next(
-                    (value for value in values if isinstance(value, Unread) or not is_blank_token(value.raw, blank_tokens=(*WORKBOOK_BLANKS, "是否完成"))),
-                    read_cell(carrier, sheet, first_row, last_col + 1),
-                )
-            else:
-                decision = read_cell(carrier, sheet, last_row + 1, last_col + 1, inherit_merge=True)
-            evidence.allowed(field, decision, ("OK",), case_insensitive=False)
+            proof = task_status(carrier, sheet, label, summary=summary, field=field, rule_text=evidence.rule_text)
+            evidence.outcomes.extend(proof.outcomes)
+            evidence.target_checks.extend(proof.target_checks)
             break
         else:
             evidence.missing(field, f"未找到“{field}”字段", searched, labels=keys)
@@ -157,7 +149,7 @@ def _rr_conclusion(evidence: ClauseEvidence) -> None:
     evidence.missing("R&R可接受结论", "未找到“R&R<10%:该量具可接受”选项", searched, labels=MSA_RR_LABELS)
 
 
-@clause("N09:1", formats=STANDARD_TABLE_FORMATS)
+@clause("N09:1", formats=STANDARD_TABLE_FORMATS, field_criteria=dict.fromkeys(MSA_TASK_FIELDS, TASK_COMPLETE))
 def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return check_workbook(doc, batch, "N09:1", PpapDocumentType.MSA_REPORT, _task_status)
 

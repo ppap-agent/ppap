@@ -2369,6 +2369,52 @@ def test_a_committed_deep_result_adds_no_charge(matched_task, deep_offered, stat
         http.close()
 
 
+def test_leased_proof_controls_published_scope_and_counts(matched_task):
+    from audit.models import EvidenceSource, ExcelCell
+    from audit.proofs import ClauseProof, Met, ReadScope
+
+    client, worker, path, _body, rule = matched_task
+    accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 0))
+    assert accepted.status_code == 201, accepted.text
+    version = accepted.json()["files"][0]["file"]["id"]
+    job = worker.claim_job("scope-commit")
+    position = ExcelCell(sheet="Sheet", cell="C1")
+    label, part = (EvidenceSource(file_version_id=version, kind="structure", locator=position, excerpt=value) for value in ("零件号", "P-1"))
+    proof = ClauseProof(
+        outcomes=(Met(witnesses=(label,), summary="原件标出零件号字段"), Met(witnesses=(part,), summary="零件号填写为 P-1")),
+        scope=ReadScope(total=1, checked=1, searched_sources=(label, part)),
+    )
+    semantic = {
+        "rule_version_id": rule["id"],
+        "clause_id": "1",
+        "diagnostic_schema_version": "2",
+        "verification_scope": "checker_execution",
+        "clause_proof": proof.model_dump(mode="json"),
+        "sources": [source.model_dump(mode="json") for source in (label, part)],
+        "checks_performed": 0,
+        "assertions_performed": 99,
+        "scope": {"total": 10, "checked": 0, "unknown": 10},
+        "empty_scope_basis": "本文件不需要核对零件号",
+    }
+    finding = {
+        "item_key": f"{version}:rule:1",
+        "classification": "身份",
+        "item": "必须填写零件号",
+        "priority": "P0",
+        "status": "PASS",
+        "suggestions": proof.derive_reason(),
+        "locator": {"file_version_id": version, "rule_item_id": "1", "semantic": semantic},
+    }
+    coverage = {"rule_items": [{"item_key": finding["item_key"], "file_version_id": version, "id": "1", "status": "PASS", "coverage": "executed"}]}
+    assert worker.complete_job(job, "scope-commit", {"findings": [finding], "coverage": coverage}, "succeeded")
+    with worker._conn() as conn:
+        saved = conn.execute("SELECT locator FROM product.findings WHERE round_id = %s", (job.round_id,)).fetchone()[0]["semantic"]
+    assert (saved["checks_performed"], saved["assertions_performed"]) == (2, 2) and "empty_scope_basis" not in saved
+    check = client.get(path).json()["files"][0]["audit"]["checks"][0]
+    assert check["finding"]["status"] == "PASS" and check["scope"] == {"total": 1, "checked": 1, "unknown": 0}
+    assert check["scope_notice"] is None
+
+
 @pytest.mark.parametrize("case", ["legacy", "v1", "wrong_rule", "malformed_proof"])
 def test_leased_audit_result_cannot_publish_unverified_remediation(matched_task, case):
     client, worker, path, _body, rule = matched_task
