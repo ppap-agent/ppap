@@ -18,6 +18,7 @@ from xml.etree import ElementTree
 
 from documents.files.text_rows import scanned_pages
 from documents.original import Original
+from documents.table.reader import EvidenceBudget, TableReader
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, sites
@@ -35,6 +36,7 @@ from audit.clauses import Finish, PreparedProof
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
+from audit.models import PdfCell, PdfPage
 from audit.proofs import ClauseProof, ReadScope, RelationCheckpoint, RelationCriterion, ScopeDefect, Undetermined, UnreadGap, ValueComparison, Violated
 from audit.tools.audit_ir import Read
 from audit.tools.batch import candidate_files, original_name, version_of
@@ -713,6 +715,34 @@ class PlanFacts(TableRead):
         if first == last and left == right and min(first, left) > 0:
             return sites(cell_site(self, sheet, first, left))
         return sites(examined_range(self, sheet, first, left, last, right))
+
+    def missing_resource_heading(self, sheet, top: int, bottom: int, width: int, first_operation: int, op_col: int, labels: frozenset[str]) -> tuple[EvidenceSource, ...]:
+        if self.doc.path.suffix.lower() != ".pdf":
+            return self.window(sheet, top, 1, bottom, width)
+        # The converted grid identifies the band. Only the original table can prove it has no such column.
+        start = self.window(sheet, top, 1, top, 1)
+        end = self.window(sheet, first_operation, op_col, first_operation, op_col)
+        if not start or not end:
+            return ()
+        first, operation = start[0].locator, end[0].locator
+        if not isinstance(first, PdfCell) or not isinstance(operation, PdfCell) or first.page != operation.page or first.row >= operation.row:
+            return ()
+        tables = [t for t in self.doc.snapshot.get("tables", ()) if t.get("page") == first.page]
+        if len(tables) != 1:
+            return ()
+        table = tables[0]
+        reader = TableReader(table, EvidenceBudget())
+        boxes = []
+        for row in range(first.row, operation.row):
+            for col in range(1, table["cols"] + 1):
+                cell = reader.cell(row, col)
+                box = (cell.get("source") or {}).get("bbox")
+                if cell["state"] != "known" or not box or _cjk(str(cell["value"] or "")) in labels:
+                    return ()
+                boxes.append(box)
+        left, upper, right, lower = zip(*boxes, strict=True)
+        region = PdfPage(page=first.page, region=(min(left), min(upper), max(right), max(lower)))
+        return (EvidenceSource(file_version_id=self.doc.file_version_id, kind="structure", locator=region),)
 
     def windows(self, rows: list[PlanRow], *roles: str, require_readable: bool = False) -> tuple[EvidenceSource, ...]:
         """Bound only consecutive searched records. Exclude intervening rows belonging to another operation."""

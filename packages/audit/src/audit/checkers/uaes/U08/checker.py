@@ -402,7 +402,11 @@ def _check_1(read: PlanFacts) -> ClauseProof:
         for way, cols in enumerate(resource_cols):
             if len(cols) != 1:
                 if not cols:
-                    headings[way].append(read.window(sheet, max(1, header - 3), 1, min(header + 2, sheet_extent(sheet)[0]), width))
+                    heading = read.missing_resource_heading(sheet, max(1, header - 3), min(header + 2, sheet_extent(sheet)[0]), width, min(masters), op_col, aliases[way])
+                    if not heading:
+                        alternatives[way].append(("UNABLE", f"“{sheet.title}”的原件表头未能排除该类生产资源列"))
+                        continue
+                    headings[way].append(heading)
                     (sharing if named[way] else columnless[way]).append(sheet.title)
                 lacking = f"“{sheet.title}”未另设该类生产资源列" if named[way] else f"“{sheet.title}”表头未见列名恰为该类登记写法的生产资源列"
                 alternatives[way].append(("UNABLE" if len(cols) > 1 else "NG", f"“{sheet.title}”未能唯一定位该类生产资源列" if cols else lacking))
@@ -933,7 +937,10 @@ def _check_6(read: PlanFacts) -> ClauseProof:
     def drawing_date(part, name, project):
         """Never use the date of a different part, name, project, or an ambiguous drawing version."""
         nonlocal baseline_places
-        candidates = candidate_files(read.batch, read.target.audit_id, ("图纸", "drawing"), customer="UAES")
+        try:
+            candidates = candidate_files(read.batch, read.target.audit_id, ("图纸", "drawing"), customer="UAES")
+        except OSError as exc:
+            return None, str(exc), None
         if not candidates.items:
             read.need("图纸", part=part or None)
             return False, "同批次未提交图纸独立文件，第3项不满足", None

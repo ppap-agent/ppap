@@ -48,9 +48,13 @@ def related_files(batch: GroupContextInput | None, own: str, terms: tuple[str, .
     return [item for kind, items in batch.by_doc_type.items() if kind_matches(kind, terms, customer=customer) for item in items if item.audit_id != own]
 
 
+def _unidentified(kind: str | None) -> bool:
+    return not kind or compact(kind) in {"unknown", "未知", "未知类型"}
+
+
 def has_unavailable_counterpart(batch: GroupContextInput, terms: tuple[str, ...], *, customer: str) -> bool:
     """A submitted original of this type or an unidentified type could not be opened."""
-    return any(not kind or compact(kind) in {"unknown", "未知", "未知类型"} or counterpart_kind_matches(kind, terms, customer=customer) for kind in batch.unavailable_files.values())
+    return any(_unidentified(kind) or counterpart_kind_matches(kind, terms, customer=customer) for kind in batch.unavailable_files.values())
 
 
 def named_files(batch: GroupContextInput, own: str, terms: tuple[str, ...]) -> list[AuditInput]:
@@ -87,10 +91,11 @@ def candidate_files(group: GroupContextInput | None, own: str, terms: tuple[str,
 
     if group is None:
         return Related()
-    for kind in group.unavailable_files.values():
-        if not kind or counterpart_kind_matches(kind, terms, customer=customer):
-            raise OSError("本轮有已提供但无法读取的关联资料，不能完成本项核对。")
+    if has_unavailable_counterpart(group, terms, customer=customer):
+        raise OSError("本轮有已提供但无法读取的关联资料，不能完成本项核对。")
     typed = {item.audit_id for items in group.by_doc_type.values() for item in items}
-    found = {item.audit_id: item for kind, items in group.by_doc_type.items() if counterpart_kind_matches(kind, terms, customer=customer) for item in items if item.audit_id != own}
+    found = {
+        item.audit_id: item for kind, items in group.by_doc_type.items() if _unidentified(kind) or counterpart_kind_matches(kind, terms, customer=customer) for item in items if item.audit_id != own
+    }
     found |= {item.audit_id: item for item in group.by_audit_id.values() if item.audit_id != own and item.audit_id not in typed}
     return Related(list(found.values()))
