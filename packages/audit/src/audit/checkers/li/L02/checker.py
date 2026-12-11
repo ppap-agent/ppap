@@ -1,6 +1,8 @@
 """Li Auto L02 零部件设计验证计划和报告 (DVP&R): each clause reads its own columns from the original and proves its verdict."""
 
 from audit.checker_lib.li.proof_shard_b import (
+    DVP_HARD_TOOLING,
+    DVP_RESULTS,
     dvp_actual_dates,
     dvp_actual_result,
     dvp_header_clause,
@@ -11,6 +13,7 @@ from audit.checker_lib.li.proof_shard_b import (
 )
 from audit.clauses import clause
 from audit.contracts import GroupContextInput
+from audit.proofs import ConditionalCriterion
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from documents.original import Original
 
@@ -25,7 +28,7 @@ def clause_2(doc: Original, batch: GroupContextInput):
     return dvp_plan_complete(doc, batch)
 
 
-@clause("L02:3", title="试验类型为PV的行状态为硬模件", formats=STANDARD_TABLE_FORMATS)
+@clause("L02:3", title="试验类型为PV的行状态为硬模件", formats=STANDARD_TABLE_FORMATS, field_criteria={"状态": ConditionalCriterion(DVP_HARD_TOOLING)})
 def clause_3(doc: Original, batch: GroupContextInput):
     return dvp_pv_hard_tooling(doc, batch)
 
@@ -40,7 +43,7 @@ def clause_5(doc: Original, batch: GroupContextInput):
     return dvp_actual_dates(doc, batch)
 
 
-@clause("L02:6", title="实际试验结果合格", formats=STANDARD_TABLE_FORMATS)
+@clause("L02:6", title="实际试验结果合格", formats=STANDARD_TABLE_FORMATS, field_criteria={"实际试验结果": DVP_RESULTS})
 def clause_6(doc: Original, batch: GroupContextInput):
     return dvp_actual_result(doc, batch)
 

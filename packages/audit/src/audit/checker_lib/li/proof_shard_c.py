@@ -20,7 +20,6 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
 from audit.contracts import GroupContextInput
-from audit.customer_leaves import leaf_rules
 from audit.engine.checkers.control_plan_section_headers import detail_section_header_merge, detail_table_bounds
 from audit.engine.rule_engine import resolver
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
@@ -188,8 +187,7 @@ def open_process_workbook(doc: Original, *, doc_type: PpapDocumentType) -> Itera
 
 
 def frozen_text(doc: Original, batch: GroupContextInput, clause_id: str) -> str:
-    default = next(row["rule_to_check"] for row in leaf_rules("理想", clause_id.partition(":")[0])["rules"] if row["id"] == clause_id)
-    return clause_rule_text(doc, batch, default=default, clause_id=clause_id)
+    return clause_rule_text(doc, batch, customer="理想", clause_id=clause_id)
 
 
 def word(raw: object) -> str:

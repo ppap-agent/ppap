@@ -50,6 +50,14 @@ def preset_rule(customer: object, entry_id: object) -> CustomerPreset:
     raise ValueError("unknown_customer_rule")
 
 
+def preset_clause_text(customer: str, clause_id: str) -> str:
+    preset = preset_rule(customer, clause_id.partition(":")[0])
+    for clause in preset.clauses:
+        if clause.id == clause_id:
+            return clause.text
+    raise ValueError(f"unknown preset clause {clause_id}")
+
+
 def preset_document_type(preset: CustomerPreset) -> str:
     from audit.kinds import PpapDocumentType as T
 

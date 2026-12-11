@@ -14,7 +14,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
-from functools import cache
 from typing import Any, Literal
 
 from documents.original import Original
@@ -23,13 +22,13 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.checker_lib.psw import Form, prove_carrier, prove_pdf, unlocated_warrant
-from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text
+from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.checkers.psw_visual_evidence import PswPolicy
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange
-from audit.proofs import ClauseProof, PointOutcome, ReadScope, Undetermined, is_blank_token
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
+from audit.proofs import ClauseProof, ConditionalCriterion, InSetExpect, Met, NonEmptyExpect, PointOutcome, ReadScope, TargetCheckpoint, Undetermined, is_blank_token
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     DOCX_TABLE_FORMATS,
     PSW_DOCX_CONTRACT,
@@ -41,12 +40,11 @@ from audit.tools.carrier_proofs import (
     open_carrier_workbook,
     undetermined_unread,
     unique_point_id,
-    violated_in_set,
     violated_non_empty,
     violated_scope,
 )
 from audit.tools.compare import compact
-from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec
+from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec, WorksheetFacts
 from audit.tools.layout_extractors import bind_fields as bind_raw
 
 NIO_PSW = PswPolicy(typed_signature=False, date="required_date", comment_below=True, filled_disposition=True)
@@ -57,22 +55,8 @@ CAPACITY_BLANK = ("none", "nan")
 ISSUE_BLANK = ("none", "na", "nan")
 
 
-@cache
-def frozen_text(clause_id: str) -> str:
-    """The frozen clause text of an NIO clause, used only when a standalone call carries no rule input."""
-    from audit.customer_leaves import leaf_rules
-
-    try:
-        for row in leaf_rules("蔚来", clause_id.partition(":")[0])["rules"]:
-            if row.get("id") == clause_id:
-                return str(row.get("rule_to_check") or "")
-    except Exception:
-        return ""
-    return ""
-
-
 def rule_text_of(doc: Original, batch: GroupContextInput, clause_id: str) -> str:
-    return clause_rule_text(doc, batch, default=frozen_text(clause_id))
+    return clause_rule_text(doc, batch, customer="蔚来", clause_id=clause_id)
 
 
 def is_blank(raw: object, tokens: Sequence[str] = ()) -> bool:
@@ -93,6 +77,10 @@ def merge_scopes(*scopes: ReadScope | None) -> ReadScope | None:
     )
 
 
+RISK_FIELD = "整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险"
+RISK_CHOICE = InSetExpect(allowed=("Yes", "No"), case_insensitive=True)
+
+
 @dataclass
 class Draft:
     """Collects the outcomes of one clause over one or more worksheets of one carrier."""
@@ -102,28 +90,26 @@ class Draft:
     quotes: tuple[str, ...] = ()
     limit: int = 30
     outcomes: list[PointOutcome] = field(default_factory=list)
+    target_checks: list[TargetCheckpoint] = field(default_factory=list)
     seen: set[str] = field(default_factory=set)
     defects: int = 0
     dropped: int = 0
-    gaps: int = 0
     witnesses: list[EvidenceSource] = field(default_factory=list)
 
     def pid(self, base: str) -> str:
         return unique_point_id(self.seen, base)
 
     def _record(self, outcome: PointOutcome) -> None:
-        if isinstance(outcome, Undetermined):
-            self.gaps += 1
-        elif self.defects >= self.limit:
-            self.dropped += 1
-            return
-        else:
+        if not isinstance(outcome, Undetermined):
+            if self.defects >= self.limit:
+                self.dropped += 1
+                return
             self.defects += 1
         self.outcomes.append(outcome)
 
     @property
     def clean(self) -> bool:
-        return self.defects + self.dropped + self.gaps == 0
+        return not self.dropped and all(isinstance(outcome, Met) for outcome in self.outcomes)
 
     def witness(self, *sources: EvidenceSource | None) -> None:
         for source in sources:
@@ -131,7 +117,6 @@ class Draft:
                 self.witnesses.append(source)
 
     def gap(self, base: str, label: str, reason: str, sources: Sequence[EvidenceSource | None] = ()) -> None:
-        self.gaps += 1
         self.outcomes.append(
             undetermined_unread(self.carrier, point_id=self.pid(base), scope_label=label, reason=reason.strip() or "原件内容无法读取", sources=tuple(s for s in sources if s is not None))
         )
@@ -173,19 +158,11 @@ class Draft:
             )
         )
 
-    def not_in(self, base: str, name: str, source: EvidenceSource, allowed: Sequence[str], *, quotes: Sequence[str] = (), scope: ReadScope | None = None) -> None:
-        self._record(
-            violated_in_set(
-                self.carrier,
-                point_id=self.pid(base),
-                field=name,
-                source=source,
-                allowed=allowed,
-                rule_text=self.rule_text,
-                preferred_quotes=(*quotes, *self.quotes),
-                scope=scope,
-            )
-        )
+    def require_scalar(self, base: str, field: str, fact: RawFact[Any], criterion: InSetExpect | NonEmptyExpect, *quotes: str) -> bool:
+        proof = check_scalar(fact, criterion, point_id=self.pid(base), field=field, rule_quote=quote_clause(self.rule_text, *quotes, *self.quotes))
+        self.outcomes.extend(proof.outcomes)
+        self.target_checks.extend(proof.target_checks)
+        return proof.status == "PASS"
 
     def filled(
         self,
@@ -219,11 +196,11 @@ class Draft:
         if self.dropped:
             extra.append(f"另有{self.dropped}处同类问题未逐一列出")
         outcomes = list(self.outcomes)
-        if self.clean:
+        if self.clean and (self.witnesses or not outcomes):
             outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary))
         if not outcomes:
             outcomes.append(undetermined_unread(self.carrier, point_id=self.pid("unread"), scope_label="检查范围", reason="未取得可判断的原件内容"))
-        return finish_carrier(self.carrier, outcomes, scope=scope, notes=extra)
+        return finish_carrier(self.carrier, outcomes, scope=scope, notes=extra, target_checks=self.target_checks)
 
 
 @contextmanager
@@ -562,7 +539,7 @@ ISSUE_COLUMNS: dict[str, ColumnBindSpec] = {
     "对应措施": ColumnBindSpec(("对应措施",)),
     "时间节点": ColumnBindSpec(("时间节点",)),
     "负责人": ColumnBindSpec(("负责人",)),
-    "风险评估": ColumnBindSpec(("整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险", "SOP+3产能风险")),
+    "风险评估": ColumnBindSpec((RISK_FIELD, "SOP+3产能风险")),
 }
 ISSUE_STOP = ("理想PTC工程师", "PPAP通过条件")
 
@@ -711,15 +688,10 @@ def issue_risk(doc: Original, batch: GroupContextInput, clause_id: str) -> Proof
         if table is None:
             return draft.finish()
         for row in table.rows:
-            if row_gaps(draft, sheet, row, roles):
+            if row_gaps(draft, sheet, row, ("问题描述",)):
                 continue
-            fact = read_of(row, "风险评估")
-            if fact is None:
-                continue
-            if compact(fact.raw) not in {"yes", "no"}:
-                draft.not_in(f"{sheet.title}!R{row.row_index}:风险评估", "整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险", fact.source, ("Yes", "No"), scope=table.scope)
-            else:
-                draft.witness(fact.source)
+            fact = row.fields["风险评估"]
+            draft.require_scalar(f"{sheet.title}!R{row.row_index}:风险评估", RISK_FIELD, fact, RISK_CHOICE)
         return draft.finish(table.scope, summary="有问题描述的各行风险分类均为Yes或No")
 
 
@@ -728,8 +700,11 @@ def issue_risk(doc: Original, batch: GroupContextInput, clause_id: str) -> Proof
 _ANNUAL = PpapDocumentType.ANNUAL_TEST_REQUIREMENTS
 ANNUAL_ANCHORS = ("质量等级", "试验项目", "测试频率", "供应商代码-全称", "供应商名称", "样本数量", "车型")
 ANNUAL_LABELS = (*ANNUAL_ANCHORS, "试验要求", "试验标准/方法", "试验要求栏", "签署栏")
-QUALITY_LEVELS = ("关键件", "重要件", "一般件")
-BIENNIAL_ITEMS = {"ELV试验", "禁限用", "EMC试验"}
+QUALITY_LEVEL = InSetExpect(allowed=("关键件", "重要件", "一般件"))
+BIENNIAL_ITEMS = InSetExpect(allowed=("ELV试验", "禁限用", "EMC试验"))
+BIENNIAL_FREQUENCY = InSetExpect(allowed=("每两年",)), "对应行的“测试频率”列内容必须为“每两年”"
+OTHER_FREQUENCY = InSetExpect(allowed=("每年", "每半年")), "对应行的“测试频率”列内容必须为“每年”或“每半年”"
+FREQUENCY_CRITERIA = tuple(ConditionalCriterion(*branch) for branch in (BIENNIAL_FREQUENCY, OTHER_FREQUENCY))
 
 
 @contextmanager
@@ -751,7 +726,7 @@ def annual(doc: Original, batch: GroupContextInput, clause_id: str, *quotes: str
 
 
 def annual_field(
-    doc: Original, batch: GroupContextInput, clause_id: str, role: str, aliases: Sequence[str], check: Callable[[Draft, Worksheet, Read[Any], ReadScope], None], absent: str, *quotes: str
+    doc: Original, batch: GroupContextInput, clause_id: str, role: str, aliases: Sequence[str], check: Callable[[Draft, Worksheet, Read[Any], ReadScope], None] | InSetExpect, absent: str, *quotes: str
 ) -> Proof:
     with annual(doc, batch, clause_id, *quotes) as (draft, sheets, early, _):
         if early is not None:
@@ -763,17 +738,12 @@ def annual_field(
             facts, scope = draft.carrier.bind_fields(sheet, {role: spec}, max_rows=200, max_cols=60)
             scopes.append(scope)
             fact = facts[role]
-            if draft.filled(f"{sheet.title}!{role}", role, fact, ISSUE_BLANK, absent=absent, scope=scope):
+            if isinstance(check, InSetExpect):
+                draft.require_scalar(f"{sheet.title}!{role}", role, fact, check)
+            elif draft.filled(f"{sheet.title}!{role}", role, fact, ISSUE_BLANK, absent=absent, scope=scope):
                 assert isinstance(fact, Read)
                 check(draft, sheet, fact, scope)
         return draft.finish(merge_scopes(*scopes), summary=f"{role}符合要求")
-
-
-def check_quality_level(draft: Draft, sheet: Worksheet, fact: Read[Any], scope: ReadScope) -> None:
-    if "".join(str(fact.raw).split()) in QUALITY_LEVELS:
-        draft.witness(fact.source)
-    else:
-        draft.not_in(f"{sheet.title}!质量等级值", "质量等级", fact.source, QUALITY_LEVELS, quotes=("须与其中之一完全一致",), scope=scope)
 
 
 def check_supplier_format(draft: Draft, sheet: Worksheet, fact: Read[Any], scope: ReadScope) -> None:
@@ -838,23 +808,22 @@ def filled_either(*roles: str) -> Callable[[DetailRow], bool]:
 
 def check_frequency(draft: Draft, sheet: Worksheet, row: DetailRow, scope: ReadScope) -> None:
     base = f"{sheet.title}!R{row.row_index}"
-    item, frequency = read_of(row, "试验项目"), read_of(row, "测试频率")
-    if row_gaps(draft, sheet, row, ("试验项目", "测试频率")):
+    item, frequency = row.fields["试验项目"], row.fields["测试频率"]
+    if isinstance(item, Unread):
+        row_gaps(draft, sheet, row, ("试验项目", "测试频率"))
         return
-    assert item is not None and frequency is not None
-    item_ok = draft.filled(f"{base}:试验项目", "试验项目", item, ISSUE_BLANK, scope=scope)
-    freq_ok = draft.filled(f"{base}:测试频率", "测试频率", frequency, ISSUE_BLANK, scope=scope)
-    if not (item_ok and freq_ok):
+    if not draft.filled(f"{base}:试验项目", "试验项目", item, ISSUE_BLANK, scope=scope):
+        if isinstance(frequency, Unread):
+            row_gaps(draft, sheet, row, ("测试频率",))
         return
-    name = "".join(str(item.raw).split())
-    freq = "".join(str(frequency.raw).split())
-    if name in BIENNIAL_ITEMS:
-        if freq != "每两年":
-            draft.not_in(f"{base}:测试频率", "测试频率", frequency.source, ("每两年",), quotes=("对应行的“测试频率”列内容必须为“每两年”",), scope=scope)
-    elif freq not in {"每年", "每半年"}:
-        draft.not_in(f"{base}:测试频率", "测试频率", frequency.source, ("每年", "每半年"), quotes=("对应行的“测试频率”列内容必须为“每年”或“每半年”",), scope=scope)
-    else:
-        draft.witness(item.source, frequency.source)
+    original_item = draft.carrier.translate_fact(item)
+    if isinstance(original_item, Unread):
+        draft.gap(f"{base}:试验项目", "试验项目", original_item.reason, (original_item.source,))
+        return
+    assert isinstance(original_item, Read)
+    draft.outcomes.append(Met(witnesses=(original_item.source,), summary=f"试验项目为“{original_item.raw}”"))
+    criterion, quote = OTHER_FREQUENCY if BIENNIAL_ITEMS.is_violated_by(str(original_item.raw)) else BIENNIAL_FREQUENCY
+    draft.require_scalar(f"{base}:测试频率", "测试频率", frequency, criterion, quote)
 
 
 def check_sample_count(draft: Draft, sheet: Worksheet, row: DetailRow, scope: ReadScope) -> None:
@@ -1003,61 +972,6 @@ def displayed_places(number_format: str) -> int | None:
     return len(section.split(".", 1)[1]) - len(section.split(".", 1)[1].lstrip("0#?"))
 
 
-class Grid:
-    """One worksheet with merged ranges resolved: every cell of a merge reads as its top-left cell."""
-
-    def __init__(self, sheet: Worksheet) -> None:
-        self.sheet = sheet
-        self.rows = sheet.max_row or 1
-        self.cols = sheet.max_column or 1
-        self._merged: dict[tuple[int, int], tuple[int, int, int, int]] = {}
-        for area in sheet.merged_cells.ranges:
-            bounds = (area.min_row, area.min_col, area.max_row, area.max_col)
-            for row in range(area.min_row, area.max_row + 1):
-                for col in range(area.min_col, area.max_col + 1):
-                    self._merged[row, col] = bounds
-
-    def bounds(self, row: int, col: int) -> tuple[int, int, int, int]:
-        return self._merged.get((row, col), (row, col, row, col))
-
-    def value(self, row: int, col: int) -> Any:
-        top, left, _, _ = self.bounds(row, col)
-        return None if top > self.rows or left > self.cols else self.sheet.cell(top, left).value
-
-    def text(self, row: int, col: int) -> str:
-        value = self.value(row, col)
-        return "" if value is None else str(value)
-
-    def filled(self, row: int, col: int) -> bool:
-        value = self.value(row, col)
-        return value is not None and str(value).replace(" ", "").strip().lower() not in _NOTHING
-
-    def find_label(self, groups: Sequence[Sequence[str]], *, row_max: int, col_max: int, row_min: int = 1, col_min: int = 1) -> tuple[int, int] | None:
-        wanted = [tuple(key for token in group if (key := label_key(token))) for group in groups]
-        wanted = [group for group in wanted if group]
-        for row in range(row_min, min(self.rows, row_max) + 1):
-            parts: list[str] = []
-            for col in range(col_min, min(self.cols, col_max) + 1):
-                key = label_key(self.text(row, col))
-                if key:
-                    parts.append(key)
-                    if any(all(anchor in key for anchor in group) for group in wanted):
-                        return row, col
-            joined = "".join(parts)
-            if joined and any(all(anchor in joined for anchor in group) for group in wanted):
-                return next((row, col) for col in range(col_min, min(self.cols, col_max) + 1) if self.text(row, col).strip() and self.text(row, col).strip().lower() not in _NOTHING)
-        return None
-
-    def below(self, row: int, col: int, limit: int, stops: Sequence[str] = ()) -> Iterator[tuple[int, int]]:
-        bottom = self.bounds(row, col)[2]
-        for r in range(bottom + 1, min(self.rows, bottom + limit) + 1):
-            key = label_key(self.text(r, col))
-            if key and any(key.startswith(label_key(stop)) for stop in stops):
-                return
-            if self.filled(r, col):
-                yield r, col
-
-
 @dataclass
 class Psw:
     """One opened PSW original: its carrier, main sheet and the clause draft."""
@@ -1066,20 +980,6 @@ class Psw:
     sheet: Worksheet
     draft: Draft
     rule_no: int
-    _grid: Grid | None = None
-
-    @property
-    def grid(self) -> Grid:
-        if self._grid is None:
-            self._grid = Grid(self.sheet)
-        return self._grid
-
-    def source(self, row: int, col: int, sheet: Worksheet | None = None) -> EvidenceSource:
-        target = sheet or self.sheet
-        grid = self.grid if target is self.sheet else Grid(target)
-        top, left, _, _ = grid.bounds(row, col)
-        locator = ExcelCell(sheet=target.title, cell=ref(top, left))
-        return self.carrier.translate_source(EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=locator, excerpt=grid.text(top, left)[:500]))
 
     def region(self, first: tuple[int, int], last: tuple[int, int], sheet: Worksheet | None = None) -> EvidenceSource:
         target = sheet or self.sheet
@@ -1087,7 +987,7 @@ class Psw:
         return self.carrier.translate_source(EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=locator))
 
     def whole(self, rows: int = 120, cols: int = 30) -> EvidenceSource:
-        return self.region((1, 1), (max(1, min(self.grid.rows, rows)), max(1, min(self.grid.cols, cols))))
+        return self.region((1, 1), (max(1, min(self.sheet.max_row, rows)), max(1, min(self.sheet.max_column, cols))))
 
 
 def audit_of(doc: Original, batch: GroupContextInput) -> AuditInput:
@@ -1207,30 +1107,65 @@ def psw_weight(p: Psw) -> Proof:
     return p.draft.finish(scope, summary="重量为数值且保留小数点后四位")
 
 
-def supplier_cell(p: Psw) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
-    """The 供应商名称/供应商代码 label and the first real value written below it (a printed English sub-label is skipped)."""
-    grid = p.grid
-    label = grid.find_label((("供应商名称", "供应商代码"),), row_max=40, col_max=30)
+def supplier_label(grid: WorksheetFacts) -> tuple[int, int] | None:
+    for row in range(1, min(grid.max_row, 40) + 1):
+        labels = [label_key(grid.text(row, col)) for col in range(1, min(grid.max_col, 30) + 1)]
+        for col, text in enumerate(labels, 1):
+            if "供应商名称" in text and "供应商代码" in text:
+                return grid.anchor(row, col)
+        if any("供应商代码" in text for text in labels):
+            for col, text in enumerate(labels, 1):
+                if "供应商名称" in text:
+                    return grid.anchor(row, col)
+    return None
+
+
+_SUPPLIER_FIELD = "供应商名称/供应商代码的填写值"
+_SUPPLIER_REQUIRED = NonEmptyExpect(blank_tokens=("none", "nan"))
+
+
+def supplier_value(carrier: CarrierWorkbook, sheet: Worksheet) -> RawFact[Any]:
+    """First written cell in the supplier block, or the located facts from the search."""
+    grid = WorksheetFacts(sheet, carrier.file_version_id, carrier.uncomputed)
+    label = supplier_label(grid)
     if label is None:
-        return None, None
-    for row, col in grid.below(*label, limit=12, stops=("街道地址", "street address", "材料报告", "materials reporting")):
-        key = blank_token(grid.text(row, col))
-        if "organizationname" in key and "vendorcode" in key:
+        header = grid.region(1, 1, min(40, grid.max_row), min(30, grid.max_col))
+        return MissingSlot(ReadScope(total=1, checked=1, searched_sources=(carrier.translate_source(header),)))
+    first, col = grid.bounds(*label)[2] + 1, label[1]
+    blanks: list[Read[Any]] = []
+    boundaries = [carrier.translate_source(grid.source(*label, grid.text(*label)))]
+    stops = {label_token(alias) for aliases in PSW_FIELDS.values() for alias in aliases} | {"材料报告", "materialsreporting"}
+    for row in range(first, grid.max_row + 1):
+        if grid.anchor(row, col)[0] < row:
             continue
-        return label, (row, col)
-    return label, None
+        fact = carrier.translate_fact(grid.read(row, col))
+        if isinstance(fact, Unread):
+            return fact
+        assert isinstance(fact, Read)
+        if fact.source.locator.kind == "file_version":
+            return Unread("供应商栏的值格未能定位到原件", fact.source)
+        text = label_token(fact.raw)
+        if label_key(fact.raw) in {"organizationnamevendorcode", "organizationnameandvendorcode"}:
+            continue  # Bilingual caption directly below the Chinese label.
+        if text in stops:
+            boundaries.append(fact.source)
+            break
+        if fact.raw is not None and (not isinstance(fact.raw, str) or fact.raw.strip()):
+            return fact
+        blanks.append(fact)
+    if len(blanks) == 1:
+        return blanks[0]
+    searched = tuple(fact.source for fact in blanks) or tuple(boundaries)
+    return MissingSlot(ReadScope(total=len(searched), checked=len(searched), searched_sources=searched))
 
 
 def psw_supplier(p: Psw) -> Proof:
-    label, value = supplier_cell(p)
-    if label is None:
-        psw_fail(p, "supplier", "原件没有“供应商名称/供应商代码”字段", [p.whole(40, 30)], scope=ReadScope(total=1, checked=1, searched_sources=(p.whole(40, 30),)))
+    fact = supplier_value(p.carrier, p.sheet)
+    if not p.draft.require_scalar("supplier", _SUPPLIER_FIELD, fact, _SUPPLIER_REQUIRED):
         return p.draft.finish()
-    if value is None:
-        p.draft.blank("supplier", "供应商名称/供应商代码", p.source(*label), ("none", "nan"), quotes=PSW_QUOTES[4])
-        return p.draft.finish()
-    text = blank_token(p.grid.text(*value))
-    source = p.source(*value)
+    assert isinstance(fact, Read)
+    text = blank_token(str(fact.raw))
+    source = fact.source
     parts = [part.strip() for part in text.split("/")]
     if len(parts) == 2 and all(parts):
         p.draft.witness(source)
@@ -1257,13 +1192,7 @@ def psw_required(p: Psw) -> Proof:
             p.draft.witness(fact.source)
         else:
             p.draft.blank(base, role, fact.source, tuple(missing), quotes=PSW_QUOTES[6], scope=scope)
-    label, value = supplier_cell(p)
-    if label is None:
-        psw_fail(p, "required:供应商名称/供应商代码", "必填字段缺失或为空：供应商名称/供应商代码", [p.whole(40, 30)])
-    elif value is None:
-        p.draft.blank("required:供应商名称/供应商代码", "供应商名称/供应商代码", p.source(*label), ("none", "nan"), quotes=PSW_QUOTES[6])
-    else:
-        p.draft.witness(p.source(*value))
+    p.draft.require_scalar("supplier", _SUPPLIER_FIELD, supplier_value(p.carrier, p.sheet), _SUPPLIER_REQUIRED)
     return p.draft.finish(scope, summary="保证书各关键字段均有内容")
 
 

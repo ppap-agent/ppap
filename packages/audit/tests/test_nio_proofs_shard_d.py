@@ -10,13 +10,13 @@ from typing import Any
 import pytest
 from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
-from audit.checker_lib.nio.proof_shard_d import frozen_text
 from audit.checkers.nio.N14 import checker as n14
 from audit.checkers.nio.N15 import checker as n15
 from audit.checkers.nio.N16 import checker as n16
 from audit.checkers.nio.N17 import checker as n17
 from audit.clauses import Clause
 from audit.contracts import AuditResultItem
+from audit.presets import preset_clause_text
 from documents.contracts import ConversionArtifact
 from documents.original import Original
 from openpyxl import Workbook, load_workbook
@@ -32,8 +32,9 @@ def run(clause: Clause, path: Path, *, verify: bool = True) -> AuditResultItem:
             item.proof,
             target_version=VERSION,
             allowed_versions={VERSION},
-            rule_text=frozen_text(clause.identifier),
+            rule_text=preset_clause_text("蔚来", clause.identifier),
             text_reader=_proof_text_reader({VERSION: path}),
+            field_criteria=clause.field_criteria,
         )
         assert checked.ok, (clause.identifier, checked.errors)
     return item
@@ -203,6 +204,14 @@ def issues(tmp_path: Path, *, header: dict[str, Any] | None = None, status: str 
     return save(tmp_path, workbook)
 
 
+@pytest.mark.parametrize(("value", "expected"), [("No：", "NG"), ("ＮＯ", "NG"), ("n O", "PASS")])
+def test_risk_evaluates_the_whole_cell_with_its_frozen_case_policy(tmp_path, value, expected):
+    result = run(n15.risk_classification_is_yes_or_no, issues(tmp_path, rows=[["异响", "更换", "2099/12/31", "张三", value]]))
+    assert result.status == expected
+    (check,) = result.proof.target_checks
+    assert check.accepts(value) == (expected == "PASS")
+
+
 ISSUES = (n15.header_fields_filled, n15.open_status_has_issue_description, n15.corrective_actions_complete_and_current, n15.risk_classification_is_yes_or_no)
 
 
@@ -267,6 +276,20 @@ def annual(
     sheet.append(["盐雾", "48h", "GB/T 2423"])
     sheet.append(["ELV试验", "/", "IEC"])
     return save(tmp_path, workbook)
+
+
+def test_annual_frequency_and_quality_checkpoints_preserve_punctuation(tmp_path):
+    result = run(n16.test_frequency_matches_item, annual(tmp_path, frequency=[["ELV试验：", "每年"], ["禁限用", "每两年："]]))
+    assert result.status == "NG"
+    first, second = result.proof.target_checks
+    assert first.locator.cell == "B5" and first.accepts("每年")
+    assert second.locator.cell == "B6" and not second.accepts("每两年：")
+    unread = run(n16.test_frequency_matches_item, annual(tmp_path, frequency=[["ELV试验", "=1+1"]]))
+    assert unread.status == "UNABLE"
+    assert any(check.locator.cell == "B5" and check.accepts("每两年") for check in unread.proof.target_checks)
+    result = run(n16.quality_level_is_a_listed_level, annual(tmp_path, level="关键件："))
+    assert result.status == "NG"
+    assert result.proof.target_checks[0].locator.cell == "A2"
 
 
 ANNUAL = (
@@ -436,6 +459,44 @@ def test_n17_complete_warrant_passes_structure_clauses(tmp_path, index):
 
     assert item.status == "PASS"
     assert item.evidence is not None and item.evidence.sources
+
+
+@pytest.mark.parametrize("clause", [n17.supplier_name_slash_code, n17.key_fields_filled], ids=lambda c: c.identifier)
+@pytest.mark.parametrize(("value", "expected"), [(None, "NG"), ("=1+1", "UNABLE")])
+def test_warrant_supplier_missing_or_unread_uses_the_value_cell(tmp_path, clause, value, expected):
+    # A2 is the supplier caption. A3 is its only slot before the weight caption in A4.
+    result = run(clause, psw(tmp_path, supplier=value))
+    assert result.status == expected
+    (point,) = result.proof.proof_points()
+    if expected == "NG":
+        assert point.kind == "target_defect" and point.actual == ""
+        assert point.source.locator.cell == "A3"
+    else:
+        assert point.kind == "unread_gap" and [s.locator.cell for s in point.sources] == ["A3"]
+
+
+def test_warrant_supplier_zero_is_a_written_value_with_invalid_format(tmp_path):
+    path = psw(tmp_path, supplier=0)
+    assert run(n17.supplier_name_slash_code, path).status == "NG"
+    assert run(n17.key_fields_filled, path).status == "PASS"
+
+
+@pytest.mark.parametrize("clause", [n17.supplier_name_slash_code, n17.key_fields_filled], ids=lambda c: c.identifier)
+def test_warrant_supplier_skips_a_bilingual_caption_and_inspects_all_slots(tmp_path, clause):
+    path = psw(tmp_path, supplier="Organization Name / Vendor Code")
+    workbook = load_workbook(path)
+    workbook.active.insert_rows(4, amount=2)
+    workbook.save(path)
+    missing = run(clause, path)
+    assert missing.status == "NG"
+    (defect,) = missing.proof.proof_points()
+    assert defect.kind == "scope_defect"
+    assert [source.locator.cell for source in defect.scope.searched_sources] == ["A4", "A5"]
+
+    workbook.active["A5"] = "示例总公司/S001"
+    workbook.save(path)
+    workbook.close()
+    assert run(clause, path).status == "PASS"
 
 
 def test_n17_seal_and_signature_are_not_invented_for_a_workbook_without_pictures(tmp_path):

@@ -19,6 +19,7 @@ from audit.checkers.nio.N12 import checker as n12
 from audit.clauses import Clause
 from audit.contracts import AuditResultItem
 from audit.customer_leaves import leaf_rules
+from audit.presets import preset_clause_text
 from documents.contracts import ConversionArtifact
 from documents.original import Original
 from openpyxl import Workbook
@@ -56,8 +57,9 @@ def run(check: Clause, workbook: Workbook | Path, tmp_path: Path, name: str = "t
             item.proof,
             target_version="target",
             allowed_versions={"target"},
-            rule_text=shard.CLAUSE_TEXT[check.identifier],
+            rule_text=preset_clause_text("蔚来", check.identifier),
             text_reader=_proof_text_reader({"target": path}),
+            field_criteria=check.field_criteria,
         )
         assert checked.ok, (check.identifier, checked.errors)
     return item
@@ -66,9 +68,8 @@ def run(check: Clause, workbook: Workbook | Path, tmp_path: Path, name: str = "t
 # ── frozen text guards ────────────────────────────────────────────────────────────────────────────
 
 
-def test_clause_text_defaults_and_quotes_are_verbatim_passages_of_the_frozen_rules() -> None:
+def test_quotes_are_verbatim_passages_of_the_frozen_rules() -> None:
     frozen = {row["id"]: row["rule_to_check"] for leaf in ("N06", "N07", "N11", "N12") for row in leaf_rules("蔚来", leaf)["rules"]}
-    assert shard.CLAUSE_TEXT == frozen
     assert len(frozen) == 22
     for clause_id, quotes in shard.QUOTES.items():
         text = frozen[clause_id]

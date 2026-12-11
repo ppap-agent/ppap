@@ -1104,41 +1104,6 @@ def violated_non_empty(
     return violated_scope(carrier, point_id=point_id, merge_scope=merge_scope, requirement=f"“{field}”必须填写有效内容", observation=obs, rule_text=rq, sources=(witness,), scope=scope)
 
 
-def violated_in_set(
-    carrier: CarrierWorkbook,
-    *,
-    point_id: str,
-    field: str,
-    source: EvidenceSource,
-    allowed: Sequence[str],
-    case_insensitive: bool = True,
-    compact_match: bool = True,
-    rule_text: str,
-    preferred_quotes: Sequence[str] = (),
-    merge_scope: MergeScope = "clause",
-    scope: ReadScope | None = None,
-    observation: str | None = None,
-) -> Violated | Undetermined:
-    translated = carrier.translate_source(source)
-    rq = quote_clause(rule_text, *preferred_quotes)
-    actual = translated.excerpt
-    expect = InSetExpect(allowed=tuple(allowed), case_insensitive=case_insensitive, compact_match=compact_match)
-    if translated.file_version_id == carrier.file_version_id and actual.strip() and not isinstance(translated.locator, ExcelRange) and expect.is_violated_by(actual):
-        return Violated(
-            defect=TargetDefect(
-                point_id=point_id,
-                merge_scope=merge_scope,
-                field=field,
-                source=translated,
-                actual=actual,
-                expect=expect,
-                rule_quote=rq,
-            )
-        )
-    obs = observation or f"“{field}”实际为“{actual.strip() or '空白'}”，不在允许值（{'、'.join(allowed)}）内"
-    return violated_scope(carrier, point_id=point_id, merge_scope=merge_scope, requirement=f"“{field}”应为{'、'.join(allowed)}之一", observation=obs, rule_text=rq, sources=(translated,), scope=scope)
-
-
 def check_calendar_day(
     carrier: CarrierWorkbook,
     target: RawFact[Any],

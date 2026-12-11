@@ -6,7 +6,6 @@ import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from functools import lru_cache
 from zipfile import BadZipFile
 
 from documents.original import Original
@@ -17,7 +16,6 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text
 from audit.contracts import GroupContextInput
-from audit.customer_leaves import leaf_rules
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
@@ -298,11 +296,6 @@ def fact_sources(*facts: Fact) -> tuple[EvidenceSource, ...]:
     return tuple(dict.fromkeys(fact.source for fact in facts if isinstance(fact, (Read, Unread)) and fact.source is not None))
 
 
-@lru_cache(maxsize=5)
-def _frozen_texts(entry: str) -> dict[str, str]:
-    return {str(row["id"]): str(row["rule_to_check"]) for row in leaf_rules("蔚来", entry)["rules"]}
-
-
 @dataclass
 class ClauseEvidence:
     carrier: CarrierWorkbook
@@ -400,7 +393,7 @@ def check_workbook(
     *,
     docx_contract: DocxTableContract | None = None,
 ) -> ClauseProof | PreparedProof:
-    rule_text = clause_rule_text(doc, batch, default=_frozen_texts(identifier.split(":")[0])[identifier])
+    rule_text = clause_rule_text(doc, batch, customer="蔚来", clause_id=identifier)
     try:
         # Snapshot creation also checks source size and establishes the citation coordinate space.
         doc.snapshot

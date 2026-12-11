@@ -250,7 +250,8 @@ def _target(point: dict, evidence: list[dict], target: str) -> tuple[dict, list[
             if not allowed:
                 return None
             names = "、".join(f"「{a}」" for a in allowed)
-            problem, fix = f"{field}为{shown}，不在条款允许值（{names}）内", f"按条款将{field}改为{names}之一。"
+            problem = f"{field}为{shown}，不在条款允许值（{names}）内"
+            fix = f"依据原始记录核实{field}。填写有误时更正该栏，实际结果不符合条款时先整改并复核。"
             if exempt := expect.get("exempt_tokens"):
                 exemptions = "、".join(f"「{value}」" for value in exempt)
                 problem += f"，也不属于豁免值（{exemptions}）"

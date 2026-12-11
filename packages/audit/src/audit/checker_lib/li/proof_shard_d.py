@@ -22,14 +22,14 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.checker_lib.psw import Form, prove_carrier, prove_pdf, unlocated_warrant
-from audit.clauses import PreparedProof, UnreadableOriginal
+from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
 from audit.contracts import AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.engine.checkers.psw_visual_evidence import PswPolicy
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, PdfCell
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, Undetermined, Violated
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
+from audit.proofs import ClauseProof, ConditionalCriterion, InSetExpect, Met, PointOutcome, ReadScope, TargetCheckpoint, Undetermined, Violated
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     PSW_DOCX_CONTRACT,
     CarrierWorkbook,
@@ -40,7 +40,6 @@ from audit.tools.carrier_proofs import (
     open_carrier_workbook,
     undetermined_unread,
     unique_point_id,
-    violated_in_set,
     violated_non_empty,
     violated_scope,
 )
@@ -58,6 +57,10 @@ _NA = ("NA",)
 # ── Shared ledger ─────────────────────────────────────────────────────────────────────────────────
 
 
+RISK_FIELD = "整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险"
+RISK_CHOICE = InSetExpect(allowed=("Yes", "No"), case_insensitive=True)
+
+
 class Ledger:
     """Collects outcomes, witnesses and read scopes of one clause over one carrier, then closes them into one proof."""
 
@@ -65,6 +68,7 @@ class Ledger:
         self.carrier = carrier
         self.rule_text = rule_text
         self.outcomes: list[PointOutcome] = []
+        self.target_checks: list[TargetCheckpoint] = []
         self.witnesses: list[EvidenceSource] = []
         self.scopes: list[ReadScope] = []
         self.diagnostics: list[EvidenceDiagnostic] = []
@@ -158,20 +162,10 @@ class Ledger:
             )
         )
 
-    def not_in_set(self, base: str, field: str, source: EvidenceSource, allowed: Sequence[str], *, quotes: Sequence[str] = (), scope: ReadScope | None = None, observation: str | None = None) -> None:
-        self.add(
-            violated_in_set(
-                self.carrier,
-                point_id=self.point(base),
-                field=field,
-                source=source,
-                allowed=allowed,
-                rule_text=self.rule_text,
-                preferred_quotes=quotes,
-                scope=self.clean_scope(scope),
-                observation=observation,
-            )
-        )
+    def require_choice(self, base: str, field: str, fact: RawFact[Any], criterion: InSetExpect, *quotes: str) -> None:
+        proof = check_scalar(self.carrier.translate_fact(fact), criterion, point_id=self.point(base), field=field, rule_quote=quote_clause(self.rule_text, *quotes))
+        self.outcomes.extend(proof.outcomes)
+        self.target_checks.extend(proof.target_checks)
 
     def merged_scope(self) -> ReadScope | None:
         if not self.scopes:
@@ -195,7 +189,7 @@ class Ledger:
         if not outcomes:
             witnesses = tuple(dict.fromkeys(self.witnesses)) or (self.carrier.fallback_source(),)
             outcomes.append(Met(witnesses=witnesses[:30], summary=summary))
-        return finish_carrier(self.carrier, outcomes, scope=scope, notes=notes, extra_diagnostics=self.diagnostics)
+        return finish_carrier(self.carrier, outcomes, scope=scope, notes=notes, target_checks=self.target_checks, extra_diagnostics=self.diagnostics)
 
 
 def present(raw: object, *, na_blank: bool = True) -> bool:
@@ -749,7 +743,7 @@ ISSUE_STATUS = {
     "供应商追溯体系评审问题是否完全关闭？": ("供应商追溯体系评审问题是否完全关闭？", "供应商追溯体系评审问题是否完全关闭"),
     "其他专项问题": ("其他专项问题",),
 }
-_RISK_ALIASES = ("整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险", "整车/总成/性能性、SOP+3产能风险、安全性、法律法规风险", "SOP+3产能风险")
+_RISK_ALIASES = (RISK_FIELD, "整车/总成/性能性、SOP+3产能风险、安全性、法律法规风险", "SOP+3产能风险")
 _ISSUE_STOP = ("理想PTC工程师", "PPAP通过条件")
 
 
@@ -915,7 +909,7 @@ def issue_rule_3(doc: Original, rule_text: str, *, today: date | None = None) ->
 
 
 def issue_rule_4(doc: Original, rule_text: str) -> Proof:
-    quotes = ("列下内容是否为“Yes”或“No”", "整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险")
+    quotes = ("列下内容是否为“Yes”或“No”", RISK_FIELD)
     roles = ("问题描述", "风险评估")
     with _issue_open(doc) as carrier:
         if carrier.issue is not None:
@@ -931,13 +925,7 @@ def issue_rule_4(doc: Original, rule_text: str) -> Proof:
             return ledger.finish("")
         for row in _described(table):
             fact = row.fields["风险评估"]
-            if isinstance(fact, Unread):
-                ledger.unread(f"r{row.row_index}:risk", f"第{row.row_index}行风险评估", fact)
-            elif isinstance(fact, Read):
-                if compact(fact.raw) in {"yes", "no"}:
-                    ledger.witness(fact.source)
-                else:
-                    ledger.not_in_set(f"r{row.row_index}:risk", "整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险", fact.source, ("Yes", "No"), quotes=quotes, scope=table.scope)
+            ledger.require_choice(f"r{row.row_index}:risk", RISK_FIELD, fact, RISK_CHOICE, *quotes)
         return ledger.finish("“问题描述”不为空的各行，风险评估列均为“Yes”或“No”", empty_basis="没有“问题描述”不为空的行")
 
 
@@ -945,8 +933,11 @@ def issue_rule_4(doc: Original, rule_text: str) -> Proof:
 
 ANNUAL_TYPE = PpapDocumentType.ANNUAL_TEST_REQUIREMENTS
 _ANNUAL_SHEET: dict[str, Any] = {"include": ("表格",), "content_anchors": ("零部件年度试验要求", "试验要求栏"), "fallback_all": True}
-QUALITY_LEVELS = ("关键件", "重要件", "一般件")
-BIENNIAL_ITEMS = frozenset({"elv试验", "禁限用", "emc试验"})
+QUALITY_LEVEL = InSetExpect(allowed=("关键件", "重要件", "一般件"))
+BIENNIAL_ITEMS = InSetExpect(allowed=("ELV试验", "禁限用", "EMC试验"))
+BIENNIAL_FREQUENCY = InSetExpect(allowed=("每两年",)), "对应行的“测试频率”列内容必须为“每两年”"
+OTHER_FREQUENCY = InSetExpect(allowed=("每年", "每半年")), "对应行的“测试频率”列内容必须为“每年”或“每半年”"
+FREQUENCY_CRITERIA = tuple(ConditionalCriterion(*branch) for branch in (BIENNIAL_FREQUENCY, OTHER_FREQUENCY))
 _ANNUAL_STOP = ("签署栏",)
 
 
@@ -980,9 +971,7 @@ def annual_rule_1(doc: Original, rule_text: str) -> Proof:
     def body(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet) -> None:
         fact, scope = _below(carrier, sheet, "质量等级", ("质量等级",), reach=3)
         ledger.scope(scope)
-        if check_filled(ledger, "质量等级", fact, base=f"{sheet.title}:level", na_blank=True, quotes=quotes, scope=scope) and isinstance(fact, Read):
-            if compact(fact.raw) not in {compact(level) for level in QUALITY_LEVELS}:
-                ledger.not_in_set(f"{sheet.title}:level-value", "质量等级", fact.source, QUALITY_LEVELS, quotes=quotes, scope=scope)
+        ledger.require_choice(f"{sheet.title}:level", "质量等级", fact, QUALITY_LEVEL, *quotes)
 
     return _each_annual_sheet(doc, rule_text, body, "“质量等级”为“关键件”“重要件”“一般件”之一")
 
@@ -1039,7 +1028,7 @@ def annual_rule_2(doc: Original, rule_text: str) -> Proof:
         counted = 0
         for row in table.rows:
             item, freq = row.fields["试验项目"], row.fields["测试频率"]
-            if isinstance(item, Unread) or isinstance(freq, Unread):
+            if isinstance(item, Unread) or isinstance(freq, Unread) and not present(text_of(item)):
                 for role, fact in (("试验项目", item), ("测试频率", freq)):
                     if isinstance(fact, Unread):
                         ledger.unread(f"{sheet.title}:r{row.row_index}:{role}", f"第{row.row_index}行“{role}”", fact)
@@ -1047,37 +1036,16 @@ def annual_rule_2(doc: Original, rule_text: str) -> Proof:
             if not (present(text_of(item)) or present(text_of(freq))):
                 continue
             counted += 1
-            assert isinstance(item, Read) and isinstance(freq, Read)
-            ok = True
-            for role, fact in (("试验项目", item), ("测试频率", freq)):
-                if not present(fact.raw):
-                    ledger.blank(f"{sheet.title}:r{row.row_index}:{role}", role, fact.source, quotes=quotes, blank_tokens=_NA, scope=table.scope)
-                    ok = False
-            if not ok:
+            if not check_filled(ledger, "试验项目", item, base=f"{sheet.title}:r{row.row_index}:试验项目", na_blank=True, quotes=quotes, scope=table.scope):
                 continue
-            ledger.witness(item.source, freq.source)
-            name, value = compact(item.raw), compact(freq.raw)
-            if name in BIENNIAL_ITEMS:
-                if value != "每两年":
-                    ledger.not_in_set(
-                        f"{sheet.title}:r{row.row_index}:freq",
-                        "测试频率",
-                        freq.source,
-                        ("每两年",),
-                        quotes=quotes,
-                        scope=table.scope,
-                        observation=f"试验项目“{text_of(item)}”的测试频率为“{text_of(freq)}”，必须为“每两年”",
-                    )
-            elif value not in {"每年", "每半年"}:
-                ledger.not_in_set(
-                    f"{sheet.title}:r{row.row_index}:freq",
-                    "测试频率",
-                    freq.source,
-                    ("每年", "每半年"),
-                    quotes=quotes,
-                    scope=table.scope,
-                    observation=f"试验项目“{text_of(item)}”的测试频率为“{text_of(freq)}”，必须为“每年”或“每半年”",
-                )
+            original_item = carrier.translate_fact(item)
+            if isinstance(original_item, Unread):
+                ledger.unread(f"{sheet.title}:r{row.row_index}:试验项目", "试验项目", original_item)
+                continue
+            assert isinstance(original_item, Read)
+            ledger.add(Met(witnesses=(original_item.source,), summary=f"试验项目为“{original_item.raw}”"))
+            criterion, quote = OTHER_FREQUENCY if BIENNIAL_ITEMS.is_violated_by(str(original_item.raw)) else BIENNIAL_FREQUENCY
+            ledger.require_choice(f"{sheet.title}:r{row.row_index}:freq", "测试频率", freq, criterion, quote)
         if not counted:
             ledger.violate(f"{sheet.title}:rows", "须有试验频率数据行", "一张表中没有任何试验频率数据行", *table.scope.searched_sources, quotes=quotes, scope=table.scope)
 
