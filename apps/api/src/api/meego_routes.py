@@ -574,6 +574,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         """
         principal, client, user_key, item, listed = seen.principal, seen.client, seen.user_key, seen.item, seen.listed
         tenant_id, object_ref = principal.tenant_id, item.object_ref()
+        # The round's hand-in as it stood before the workflow was read: a workflow read while PPAP was completing the
+        # node may still show it under way, and that says nothing about a hand-in recorded after the read began.
+        with store._conn() as conn:
+            before = submissions.handoff(conn, tenant_id, object_ref)
         flow = client.workflow(user_key, item)
         me = flow_node(flow, node_id) if node_id else None
         field, label, color, concluded = conclusion_of(client, user_key, item)
@@ -593,7 +597,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     # Completed in Feishu Project itself (by the node's owner, say) while the conclusion let it be: handed in.
                     if submissions.mark_handin(conn, handed["round_id"], "done", at=hand_in["finished_at"]):
                         handed.update(handin="done", handin_reason=None, handed_at=hand_in["finished_at"] or datetime.now(timezone.utc))
-                submissions.void_if_reopened(conn, tenant_id, handed, flow)
+                if before is not None and (before["round_id"], before["handin"]) == (handed["round_id"], handed["handin"]):
+                    # Only a workflow read after this round was handed in can say its node began again; otherwise
+                    # the next read settles it.
+                    submissions.void_if_reopened(conn, tenant_id, handed, flow)
                 if facts["changed"] and handed["voided"] is None and handed["review_state"] != "done":
                     # No event told of it (or none came yet): the check it would have queued is queued here, once for
                     # what this person read. The check reads the work item as the round's writers and decides.

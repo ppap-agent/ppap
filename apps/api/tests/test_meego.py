@@ -7,6 +7,7 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import Barrier, Lock
@@ -287,6 +288,8 @@ class FieldDefinitionHost(FakeMeego):
         # How its nodes connect; None when the answer carries no connections.
         self.connections: list[dict] | None = []
         self.workflow_reads: list[str] = []
+        # Run once right after the next workflow read is answered: what changed while that answer was on its way.
+        self.after_workflow_read: Callable[[], None] | None = None
         # Every node operation asked for: who, the node's state key and the request's body.
         self.node_calls: list[tuple[str, str, dict]] = []
         # Node operations Feishu Project refuses, as it answers them: (state key, action) -> HTTP status, err_code, outer and inner words.
@@ -433,7 +436,11 @@ class FieldDefinitionHost(FakeMeego):
             # Read as the person, for node flows (/b/helpcenter/1p8d7djs/5hcmcl04).
             assert request.headers["X-User-Key"] in {self.user_key, *self.others} and body == {"flow_type": 0}
             self.workflow_reads.append(request.headers["X-User-Key"])
-            return httpx.Response(200, json={"err_code": 0, "data": {"workflow_nodes": self.nodes, **({} if self.connections is None else {"connections": self.connections})}})
+            answer = httpx.Response(200, json={"err_code": 0, "data": {"workflow_nodes": self.nodes, **({} if self.connections is None else {"connections": self.connections})}})
+            if hook := self.after_workflow_read:
+                self.after_workflow_read = None
+                hook()
+            return answer
         if request.method == "POST" and (operated := re.fullmatch(r"/open_api/A/workflow/story/42/node/([^/]+)/operate", path)):
             return self.operate(request, operated.group(1), body)
         if request.method == "POST" and path == "/open_api/A/work_item/story/42/file/upload":
@@ -2655,6 +2662,39 @@ def test_a_handin_node_reopened_by_other_means_voids_the_conclusion_with_or_with
         assert space.job(second, meego_writebacks.REOPENED)[0] == "queued"
         space.write_all()
         assert host.values["field_ppap"] is None and host.comments[comments:] == [host.comments[-1]] and host.comments[-1].endswith(" 节点在第 2 轮之后被退回，需要重新提交")
+
+
+def test_a_workflow_read_while_ppap_hands_the_round_in_never_voids_it(auth_store_factory, monkeypatch):
+    """The control reads the workflow while PPAP is completing the hand-in node: the answer still shows the node under
+    way, and the hand-in is recorded before the read is done. That read says nothing about the round handed in."""
+    from product.store import meego_submissions, meego_writebacks
+
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        round_id = space.handed_round(unable=1)
+        handed = space.handed()
+        comments = len(host.comments)
+        # As things stood just before PPAP completed the node: not handed in, the node under way.
+        with space.seed._conn() as conn:
+            conn.execute("UPDATE product.meego_submissions SET handin = NULL, handed_at = NULL WHERE round_id = %s", (round_id,))
+        done = dict(host.node("handin"))
+        host.node("handin").update(status=2, actual_finish_time="")
+
+        def handed_in_meanwhile() -> None:
+            host.node("handin").update(done)
+            with space.seed._conn() as conn:
+                assert meego_submissions.mark_handin(conn, round_id, "done", at=handed["handed_at"])
+
+        host.after_workflow_read = handed_in_meanwhile
+        shown = space.summary("node_handin")
+        assert host.after_workflow_read is None and shown["voided"] is None
+        assert space.handed()["voided"] is None and space.job(round_id, meego_writebacks.REOPENED) is None
+        # Read again, the workflow shows the node done: the round stands, handed in, and nobody was told otherwise.
+        shown = space.summary("node_handin")
+        assert shown["voided"] is None and space.handed()["handin"] == "done"
+        space.write_all()
+        assert host.values["field_ppap"] == "703" and len(host.comments) == comments
+        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["mode"] == "confirm"
 
 
 def test_only_bound_field_changes_void_the_conclusion(auth_store_factory, monkeypatch):
