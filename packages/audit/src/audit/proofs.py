@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal, Self
 
 from pydantic import Field, field_validator, model_serializer, model_validator
 
+from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.models import Artifact, EvidenceSource, Locator, _Text
 from audit.tools.compare import compact
 from audit.tools.measurement_formula import MeasurementFormula, MeasurementOperands, ScoreOperands
@@ -187,8 +188,17 @@ class EqualsExpect(Artifact):
     authority_role: _Text
     case_insensitive: bool = False
     compact_match: bool = True
+    comparison: Literal["text", "calendar_day"] = "text"
+
+    @model_validator(mode="after")
+    def valid_authority(self) -> Self:
+        if self.comparison == "calendar_day" and normalize_excel_date(self.authority_value) is None:
+            raise ValueError("calendar_day_requires_a_valid_authority_date")
+        return self
 
     def is_violated_by(self, actual: str) -> bool:
+        if self.comparison == "calendar_day":
+            return normalize_excel_date(actual) != normalize_excel_date(self.authority_value)
         return _match_text(actual, compact_match=self.compact_match, case_insensitive=self.case_insensitive) != _match_text(
             self.authority_value, compact_match=self.compact_match, case_insensitive=self.case_insensitive
         )

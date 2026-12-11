@@ -94,8 +94,11 @@ class FlowChart:
         identification = ctx.optional_column(section.resolved, "标识")
         self.identification = [] if identification is None else [identification.header_col]
         self._drawings: list[Drawing] | None = None
+        self.unread_operations: list[str] = []
         self.operations, self.end = self._operations()
         if not self.operations:
+            if self.unread_operations:
+                raise unable("；".join(self.unread_operations))
             raise unable(f"过程流程图“{self.sheet.title}”没有可确认的工序行，需人工复核。")
 
     @property
@@ -121,10 +124,10 @@ class FlowChart:
             step = self.text(index, self.step)
             description = str(row.value("过程描述") or "").strip()
             if step and not (_STEP_NUMBER.fullmatch(step) or _STEP_CODE.fullmatch(step)):
-                # Notes and sign-off rows follow the last numbered step.
-                if any(word in step.casefold() for word in _TRAILER) or not description:
-                    break
-                raise unable(f"过程流程图“{self.sheet.title}”第{index}行工序号“{step}”不是编号，未能确认是工序还是表尾说明，需人工复核。")
+                label = re.split(r"[\s:：/（(]", step.casefold(), maxsplit=1)[0]
+                if description and label not in _TRAILER:
+                    self.unread_operations.append(f"过程流程图“{self.sheet.title}”第{index}行工序号“{step}”不是编号，未能确认是工序还是说明，需人工复核。")
+                continue
             if not description:
                 continue
             merged = self.merge(index, self.operation)

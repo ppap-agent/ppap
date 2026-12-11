@@ -13,7 +13,6 @@ from typing import Any, TypeVar, overload
 
 from documents.original import Original
 
-from audit.clause_scope import ClauseScope
 from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, ExecutionDiagnostic, GroupContextInput, UnavailableSourceError, proof_result_fields
 from audit.engine.rule_engine.context import ReadAbort, unable
 from audit.engine.rule_engine.contracts import Decision
@@ -68,10 +67,10 @@ class UnreadableOriginal(RuntimeError):
 class ClauseReadError(RuntimeError):
     """A technical failure with the observations already made by this clause."""
 
-    def __init__(self, reason: str, evidence: AuditEvidence | None, *, scope: ClauseScope | None = None, priority: str | None = None) -> None:
+    def __init__(self, reason: str, evidence: AuditEvidence | None, *, checks_performed: int | None = None, priority: str | None = None) -> None:
         super().__init__(reason)
         self.evidence = evidence
-        self.scope = scope
+        self.checks_performed = checks_performed if checks_performed is not None else int(bool(evidence and evidence.sources))
         self.priority = priority
 
 
@@ -209,7 +208,7 @@ class Clause:
                 status="ERR",
                 suggestions=str(failure),
                 evidence=failure.evidence,
-                checks_performed=failure.scope.execution_count if failure.scope is not None else (1 if failure.evidence and failure.evidence.sources else 0),
+                checks_performed=failure.checks_performed,
                 diagnostic_points=(ExecutionDiagnostic(kind="execution_failed", point_id="execution"),),
             )
         finally:

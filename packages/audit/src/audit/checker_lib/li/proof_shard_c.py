@@ -22,7 +22,6 @@ from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, q
 from audit.contracts import GroupContextInput
 from audit.customer_leaves import leaf_rules
 from audit.engine.checkers.control_plan_section_headers import detail_section_header_merge, detail_table_bounds
-from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.engine.rule_engine import resolver
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.evidence import resolve
@@ -32,6 +31,7 @@ from audit.proofs import ClauseProof, Met, NonEmptyExpect, PointOutcome, ReadSco
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_pfmea_score, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
+    check_calendar_day,
     finish_carrier,
     issue_proof,
     met_outcome,
@@ -40,7 +40,6 @@ from audit.tools.carrier_proofs import (
     undetermined_unread,
     unique_point_id,
     violated_conflict,
-    violated_equals,
     violated_non_empty,
     violated_scope,
 )
@@ -699,50 +698,28 @@ def special_detail(proof: Proof, sheet: Sheet, required: Sequence[str], *, risk:
 
 
 def pfmea_dates(proof: Proof, fields: Mapping[str, RawFact[Any]], history: Sheet) -> None:
-    table = detail(
-        proof,
-        history,
-        {"修订日期": ("修订日期",)},
-        ("修订日期",),
-        header_anchors=("修订日期",),
-        row_anchors=("修订日期",),
-        min_hits=1,
-        max_rows=120,
-        max_cols=40,
-        band=1,
-        blank_streak=200,
-        blank=NA_BLANK,
-        expand=False,
-        compact_match=False,
-    )
-    if table is None or not require_rows(proof, table, "修订日期"):
+    header = history.find_label(("修订日期",), max_rows=120, max_cols=40)
+    if header is None:
+        proof.fail("修订日期", "在变更履历中提供修订日期列", "未找到修订日期列", history.region(1, min(120, history.ws.max_row), min(40, history.ws.max_column)))
         return
-    for name, index in (("PFMEA开始日期", table.rows[0]), ("PFMEA修订日期", table.rows[-1])):
-        fact = fields[name]
-        authority = table.fact(index, "修订日期")
-        if not proof.require(name, fact, NA_BLANK) or not proof.observe("修订日期", authority):
+    header_row, column = header
+    dates: list[RawFact[Any]] = []
+    for row in range(resolver.data_start_row(history.ops, history.ws, header_row, column), history.ws.max_row + 1):
+        merged = history.merge(row, column)
+        if merged is not None and merged.min_row != row:
             continue
-        assert isinstance(fact, Read) and isinstance(authority, Read)
-        issued, recorded = normalize_excel_date(fact.raw), normalize_excel_date(authority.raw)
-        if issued is None or recorded is None:
-            invalid = fact if issued is None else authority
-            proof.fail(name, "使用可识别的日期格式", "日期格式无效", invalid.source)
-        elif issued != recorded:
-            proof.outcomes.append(
-                violated_equals(
-                    proof.carrier,
-                    point_id=proof.point(name),
-                    field=name,
-                    source=fact.source,
-                    authority_value=word(authority.raw),
-                    authority_source=proof.carrier.translate_source(authority.source),
-                    authority_role="变更履历的修订日期",
-                    rule_text=proof.rule_text,
-                    preferred_quotes=("为同一天",),
-                )
-            )
-        else:
-            proof.met(authority.source)
+        date = history.carrier.translate_fact(history.cell(row, column))
+        if isinstance(date, Unread) or (filled(raw(date), NA_BLANK) and label_key(raw(date)) != "修订日期"):
+            dates.append(date)
+    if not dates:
+        proof.fail("修订日期", "填写至少一行修订日期", "变更履历没有修订日期", history.region(header_row))
+        return
+    for name, authority in (("PFMEA开始日期", dates[0]), ("PFMEA修订日期", dates[-1])):
+        checked = check_calendar_day(
+            proof.carrier, fields[name], authority, point_id=proof.point(name), field=name, authority_role="变更履历的修订日期", rule_text=quote_clause(proof.rule_text, "为同一天")
+        )
+        proof.outcomes.extend(checked.outcomes)
+        proof.target_checks.extend(checked.target_checks)
 
 
 def check_scores(proof: Proof, sheet: Sheet, formula: PfmeaScoreFormula) -> None:
@@ -1152,7 +1129,7 @@ def flow_comparison(proof: Proof, batch: GroupContextInput, pfmea: Sheet, *, spe
             if not proof.observe("过程步骤", step):
                 steps_complete = False
                 continue
-            records.setdefault(word(raw(step)), []).append((step, table.fact(row, "特殊特性") if special else None))
+            records.setdefault(word(raw(step)), []).append((step, proof.carrier.translate_fact(table.fact(row, "特殊特性")) if special else None))
 
         for reference in references:
             flow_sheets = select(reference, FLOW)
@@ -1198,11 +1175,11 @@ def flow_comparison(proof: Proof, batch: GroupContextInput, pfmea: Sheet, *, spe
                     continue
                 name = word(raw(step))
                 seen.add(name)
-                categories = tuple(flow.cell(row, col) for col in category_cols)
+                categories = tuple(reference.translate_fact(flow.cell(row, col)) for col in category_cols)
                 marks = tuple(fact for fact in categories if compact(raw(fact)).lower() in FLOW_GZ)
                 for category in categories:
                     if isinstance(category, Unread):
-                        proof.gap("特性类别", category.reason, *(reference.translate_source(source) for source in fact_sources(category)))
+                        proof.gap("特性类别", category.reason, *fact_sources(category))
                 if special and not marks:
                     proof.met(*step_sources)
                     continue
@@ -1221,7 +1198,10 @@ def flow_comparison(proof: Proof, batch: GroupContextInput, pfmea: Sheet, *, spe
                         continue
                     if not candidates or not proof.observe("特殊特性", *candidates):
                         continue
-                    mine = candidates[0]
+                    mine = next((fact for fact in candidates if word(raw(fact))), None)
+                    if mine is None:
+                        proof.fail("特殊特性", "PFMEA对应步骤须填写流程图标出的特殊特性", "对应步骤的特殊特性格均为空白", *fact_sources(*candidates, mark), *step_sources)
+                        continue
                     proof.outcomes.append(
                         violated_conflict(
                             point_id=proof.point("特殊特性"),
@@ -1230,11 +1210,9 @@ def flow_comparison(proof: Proof, batch: GroupContextInput, pfmea: Sheet, *, spe
                             right_role="过程流程图",
                             left_value=word(raw(mine)),
                             right_value=word(raw(mark)),
-                            left_source=proof.carrier.translate_source(fact_sources(mine)[0]),
-                            right_source=reference.translate_source(fact_sources(mark)[0]),
-                            extra_sources=step_sources,
-                            rule_text=proof.rule_text,
-                            preferred_quotes=("特殊特性",),
+                            left_source=fact_sources(mine)[0],
+                            right_source=fact_sources(mark)[0],
+                            extra_sources=tuple(dict.fromkeys((*step_sources, *fact_sources(*(candidate for candidate in candidates if candidate is not mine))))),
                         )
                     )
             if not special and flow_complete:

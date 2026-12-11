@@ -142,8 +142,12 @@ def verify(tmp_path, identifier, book, *, related=None, unavailable=False, froze
         batch.by_audit_id["reference"] = peer
     if unavailable:
         batch.unavailable_files["reference"] = "过程流程图"
-    result = check.check(target, batch)
-    proof = result.proof if isinstance(result, PreparedProof) else result
+    result = check(target, batch)
+    if unavailable:
+        assert result.status == "ERR" and result.proof is None
+        return result
+    proof = result.proof
+    assert proof is not None
     validated = ProofChecker.verify_clause_proof(proof, target_version="target", allowed_versions=paths, rule_text=text, text_reader=_proof_text_reader(paths), field_criteria=check.field_criteria)
     assert validated.ok, validated.errors
     return proof
@@ -197,8 +201,8 @@ def test_proofs_for_all_clauses(tmp_path, identifier, cell, bad_value):
 def test_flow_file_availability(tmp_path, identifier):
     proof = verify(tmp_path, identifier, pfmea_book())
     assert isinstance(proof.proof_points()[0], SupplyDefect)
-    with pytest.raises(UnreadableOriginal):
-        verify(tmp_path, identifier, pfmea_book(), unavailable=True)
+    result = verify(tmp_path, identifier, pfmea_book(), unavailable=True)
+    assert result.diagnostic_points[0].kind == "execution_failed"
 
     book = pfmea_book()
     book.create_sheet("过程流程图").append(["工序号", "工序名称", "特性类别"])
@@ -220,6 +224,32 @@ def test_control_plan_reads_each_merged_operation_row_and_preserves_frozen_quote
     assert isinstance(point, TargetDefect)
     assert point.source.locator == ExcelCell(sheet="控制计划", cell="D10")
     assert point.rule_quote == "供应商应在每道工序填写允许的检查频率。"
+
+
+@pytest.mark.parametrize(("identifier", "sheet", "cell"), [("L07:5", "PFMEA", "B10"), ("L07:2", "PFMEA", "B6"), ("L07:2", "变更履历", "A2")])
+def test_pfmea_comparison_keeps_an_unread_operand_at_its_original_cell(tmp_path, identifier, sheet, cell):
+    from openpyxl.drawing.image import Image
+    from PIL import Image as Bitmap
+
+    book = pfmea_book()
+    book[sheet][cell] = None
+    image = tmp_path / "unread.png"
+    Bitmap.new("RGB", (8, 8), "black").save(image)
+    book[sheet].add_image(Image(image), cell)
+    proof = verify(tmp_path, identifier, book, related=flow_book() if identifier == "L07:5" else None)
+    assert proof.status == "UNABLE"
+    assert all(isinstance(point, UnreadGap) and any(src.locator == ExcelCell(sheet=sheet, cell=cell) for src in point.sources) for point in proof.proof_points())
+
+
+def test_pfmea_missing_required_mark_is_a_located_blank(tmp_path):
+    book = pfmea_book()
+    book.active["B10"] = None
+    proof = verify(tmp_path, "L07:5", book, related=flow_book())
+    assert proof.status == "NG"
+    for defect in proof.proof_points():
+        assert defect.kind == "scope_defect"
+        assert any(source.file_version_id == "target" and source.locator == ExcelCell(sheet="PFMEA", cell="B10") and source.excerpt == "" for source in defect.sources)
+        assert any(source.file_version_id == "reference" and "G" in source.excerpt for source in defect.sources)
 
 
 def test_flow_reports_a_missing_connector_only_when_drawing_is_readable(tmp_path):

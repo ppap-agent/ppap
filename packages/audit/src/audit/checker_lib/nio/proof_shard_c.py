@@ -37,7 +37,6 @@ from audit.tools.carrier_proofs import (
     open_related_carriers,
     undetermined_unread,
     unique_point_id,
-    violated_conflict,
     violated_non_empty,
     violated_scope,
 )
@@ -186,7 +185,7 @@ def cell(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int) -> Cell
     if carrier.source_format in {"pdf", "docx"} and text.strip():
         mapped = carrier.try_translate_source(source)
         return Cell(raw.value, mapped if mapped is not None else carrier.fallback_source(), unread or mapped is None, raw.number_format or "")
-    return Cell(raw.value, carrier.translate_source(source), unread, raw.number_format or "")
+    return Cell(raw.value, carrier.translate_source(source, unread=unread or raw.value is None), unread, raw.number_format or "")
 
 
 def merge_at(sheet: Worksheet, row: int, col: int):
@@ -476,22 +475,6 @@ def part_identity(proof: Proof, ref_carrier: CarrierWorkbook, left_sheets: Seque
     else:
         proof.met(*left_sources, *right_sources)
     return True
-
-
-def compare_conflict(proof: Proof, label: str, left: Cell, right: Cell, left_role: str, right_role: str) -> None:
-    proof.outcomes.append(
-        violated_conflict(
-            point_id=unique_point_id(proof.points, "conflict"),
-            field=label,
-            left_role=left_role,
-            right_role=right_role,
-            left_value=left.source.excerpt or left.text,
-            right_value=right.source.excerpt or right.text,
-            left_source=left.source,
-            right_source=right.source,
-            rule_text=proof.rule_text,
-        )
-    )
 
 
 def cross_witnesses(*tables: Rows) -> tuple[EvidenceSource, ...]:

@@ -124,16 +124,18 @@ def snapshot(path: str | Path, *, limits: ReadLimits | None = None) -> dict[str,
                 table["merges"] = [[m.min_row, m.min_col, m.max_row, m.max_col] for m in sheet.merged_cells.ranges]
                 table["hidden_rows"] = [r for r, dim in sheet.row_dimensions.items() if dim.hidden]
                 table["hidden_columns"] = [c for c, dim in sheet.column_dimensions.items() if dim.hidden]
-                if visuals.get(sheet.title):
-                    table["visual_evidence"] = visuals[sheet.title]
-                    # A visual can extend beyond the last stored scalar cell.
-                    for visual in table["visual_evidence"]:
-                        if visual["range"] is not None:
-                            table["rows"] = max(table["rows"], visual["range"][2])
-                            table["cols"] = max(table["cols"], visual["range"][3])
-                        elif "from" in visual:
-                            table["rows"] = max(table["rows"], visual["from"]["row"])
-                            table["cols"] = max(table["cols"], visual["from"]["column"])
+                for visual in visuals.get(sheet.title, ()):
+                    if visual["kind"] == "sheet_background":
+                        table["background"] = visual
+                        continue
+                    table.setdefault("visual_evidence", []).append(visual)
+                    # A foreground object can extend beyond the last stored scalar cell.
+                    if visual["range"] is not None:
+                        table["rows"] = max(table["rows"], visual["range"][2])
+                        table["cols"] = max(table["cols"], visual["range"][3])
+                    elif "from" in visual:
+                        table["rows"] = max(table["rows"], visual["from"]["row"])
+                        table["cols"] = max(table["cols"], visual["from"]["column"])
                 result["tables"].append(table)
         result["limitations"] = [
             "Uninterpreted visual sources remain unknown on overlapping empty cells. Two-cell anchors whose offsets fit the measured cells have exact cell coverage; "

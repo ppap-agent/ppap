@@ -125,7 +125,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Prepa
 
     sources = tuple(reads.sources)
     if errors and not any(isinstance(outcome, Violated) for outcome in outcomes):
-        raise ClauseReadError(errors[0][2], reads.evidence, scope=reads.scope)
+        raise ClauseReadError(errors[0][2], reads.evidence, checks_performed=len(reads.sources))
     outcomes.extend(_gap(point_id, label, reason, sources) for point_id, label, reason in errors)
     if not outcomes:
         passed = "原件标题含“包装方案”，六个内容块均有实际内容；编制、审核、批准签署栏均有手写签字，签署区有印章"

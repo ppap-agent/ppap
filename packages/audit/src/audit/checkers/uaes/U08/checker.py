@@ -353,7 +353,7 @@ def _guarded(check: Callable[[PlanFacts], ClauseProof], read: PlanFacts) -> Clau
 
 
 def _technical(read: PlanFacts, reason: str) -> ClauseReadError:
-    return ClauseReadError(reason, read.facts.reads.evidence, scope=read.facts.reads.scope, priority="P1")
+    return ClauseReadError(reason, read.facts.reads.evidence, checks_performed=len(read.facts.reads.sources), priority="P1")
 
 
 def _headings(read, sheets):

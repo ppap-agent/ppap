@@ -3,11 +3,10 @@
 import importlib
 
 import pytest
-from audit.checker_core import ProofChecker
-from audit.clauses import Clause, PreparedProof
+from audit.checker_core import ProofChecker, proof_text_reader
+from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
-from audit.evidence import resolve
 from audit.proofs import ClauseProof, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
 from audit.standard_suites import predefined_directory_suites
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
@@ -133,18 +132,12 @@ def _verify(identifier, chain, expected, *, rule_text=None, batch=None):
     leaf = identifier.split(":")[0]
     original = originals[leaf]
     frozen_text = rule_text or next(row["rule_to_check"] for row in leaf_rules("蔚来", leaf)["rules"] if row["id"] == identifier)
-    output = _checker(identifier).check(original, batch)
-    proof = output.proof if isinstance(output, PreparedProof) else output
+    proof = _checker(identifier)(original, batch).proof
     assert isinstance(proof, ClauseProof)
     assert proof.status == expected, proof.derive_reason()
-    snapshots = {item.file_version_id: item.snapshot for item in originals.values()}
-
-    def original_text(version, locator):
-        observed = resolve(snapshots[version], locator)
-        return "\n".join(observed.values) if observed.known else None
-
+    paths = {item.file_version_id: item.path for item in originals.values()}
     checked = ProofChecker.verify_clause_proof(
-        proof, target_version=original.file_version_id, allowed_versions=snapshots, rule_text=frozen_text, text_reader=original_text, field_criteria=_checker(identifier).field_criteria
+        proof, target_version=original.file_version_id, allowed_versions=paths, rule_text=frozen_text, text_reader=proof_text_reader(paths), field_criteria=_checker(identifier).field_criteria
     )
     assert checked.ok, checked.errors
     return proof
@@ -229,6 +222,66 @@ def test_unread_field_does_not_erase_independent_blank(chain):
     proof = _verify("N05:1", chain, "NG")
     assert any(isinstance(point, TargetDefect) and point.field == "代码字段" for point in proof.proof_points())
     assert any(isinstance(point, UnreadGap) for point in proof.proof_points())
+
+
+def test_n03_compares_read_sample_sizes_and_keeps_an_unread_operand(chain, tmp_path):
+    from openpyxl import load_workbook
+    from openpyxl.drawing.image import Image
+    from PIL import Image as Bitmap
+
+    originals, _ = chain
+    target = originals["N03"]
+    book = load_workbook(target.path)
+    book.active["J11"] = None
+    book.save(target.path)
+    originals["N03"] = Original(target.file_version_id, target.path)
+    _verify("N03:10", chain, "PASS")  # The frozen clause skips a positively identified blank.
+
+    image = tmp_path / "unread.png"
+    Bitmap.new("RGB", (8, 8), "black").save(image)
+    book.active.add_image(Image(image), "J11")
+    book.save(target.path)
+    book.close()
+    originals["N03"] = Original(target.file_version_id, target.path)
+    proof = _verify("N03:10", chain, "UNABLE")
+    assert any(isinstance(point, UnreadGap) and any(source.locator.cell == "J11" for source in point.sources) for point in proof.proof_points())
+
+
+@pytest.mark.parametrize(("day", "status"), [(1, "PASS"), (2, "NG")])
+def test_calendar_day_is_bound_to_the_original_history_date(chain, day, status):
+    from datetime import datetime
+
+    from openpyxl import load_workbook
+
+    originals, _ = chain
+    target = originals["N02"]
+    book = load_workbook(target.path)
+    book.active["A6"] = f"PFMEA开始日期：2026/1/{day}"
+    book.active["B6"] = None
+    book["变更履历"]["A2"] = datetime(2026, 1, 1, 14, 30)
+    book.save(target.path)
+    book.close()
+    originals["N02"] = Original(target.file_version_id, target.path)
+    proof = _verify("N02:2", chain, status)
+    point = next(check for check in proof.target_checks if check.field == "PFMEA开始日期")
+    assert point.locator.cell == "A6" and point.inline_label == "PFMEA开始日期"
+    assert point.expect.authority_source.locator.cell == "A2"
+    assert point.expect.authority_value == point.expect.authority_source.excerpt == "2026-01-01T14:30:00"
+    assert point.expect.comparison == "calendar_day"
+    if status == "NG":
+        (defect,) = proof.proof_points()
+        assert isinstance(defect, TargetDefect)
+        assert defect.actual == "2026/1/2" and defect.source.locator == point.locator
+
+
+@pytest.mark.parametrize(
+    ("category", "characteristic", "status", "unread"),
+    [("#N/A", "直径", "PASS", set()), ("SC", None, "NG", set()), ("#N/A", None, "UNABLE", {"E6"}), ("#N/A", "#N/A", "UNABLE", {"D6", "E6"})],
+)
+def test_n05_conditional_characteristic_uses_a_known_consequent(chain, category, characteristic, status, unread):
+    _change(chain, "N05", {"D6": characteristic, "E6": category})
+    proof = _verify("N05:2", chain, status)
+    assert {s.locator.cell for gap in proof.proof_points() if isinstance(gap, UnreadGap) for s in gap.sources} == unread
 
 
 def test_parent_operation_without_operation_description_or_legend_is_excluded(chain):

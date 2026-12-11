@@ -40,13 +40,13 @@ def controlled_stamp(doc: Original, item: AuditInput, reads: OriginalReads) -> t
                 reads.record({"kind": "xlsx_range", "sheet": table["id"], "start": ref(first_row, first_column), "end": ref(last_row, last_column)}, text, visual=True)
                 return "present", "原件中盖有受控章（图片内文字“" + text.strip() + "”）。"
     except Exception as exc:
-        raise ClauseReadError("原件读取失败，尚未取得业务结论。", reads.evidence, scope=reads.scope, priority="P1") from exc
+        raise ClauseReadError("原件读取失败，尚未取得业务结论。", reads.evidence, checks_performed=len(reads.sources), priority="P1") from exc
     fields = {"controlled_stamp": "原件中存在真实的受控印迹。非受控、不受控等否定印文不是受控章；只有“受控章/受控/盖章处”标签或空白栏也不算。"}
     reading, error = read_visual_fields(item, fields, native=False, existential_fields=("controlled_stamp",))
     reads.include_visual(reading)
     if error:
         if error.status == "ERR":
-            raise ClauseReadError(error.message, reads.evidence, scope=reads.scope, priority="P1")
+            raise ClauseReadError(error.message, reads.evidence, checks_performed=len(reads.sources), priority="P1")
         return "unknown", error.message
     state = reading.state("controlled_stamp")
     return state, {

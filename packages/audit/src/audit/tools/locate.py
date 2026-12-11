@@ -14,7 +14,6 @@ from documents.pdf import PdfSpec
 from documents.table.address import ref
 from documents.table.reader import effective
 
-from audit.clause_scope import ClauseScope
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.evidence import cell_locator
@@ -95,7 +94,7 @@ class FormLabels:
     missing: tuple[str, ...]
     unread_reason: str | None
     inline_labels: bool
-    scope: ClauseScope | None
+    checks_performed: int | None
     conversion: AuditEvidence | None = None
     conversion_gap: str = ""
     searched: tuple[EvidenceSource, ...] = ()
@@ -127,7 +126,7 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
         body_scope = (evidence_source(doc.file_version_id, {"kind": "file_version", "part": "word/document.xml"}, ""),) if missing_fields and not unread else ()
         return FormLabels(tuple(sources), tuple(missing_fields), "unknown" if unread else None, True, None, searched=body_scope)
 
-    scope = ClauseScope()
+    checks_performed = 0
     title_source = None
     signers: dict[str, EvidenceSource] = {}
     ops = DefaultExcelOps()
@@ -195,17 +194,17 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
             else:
                 unbound_roles = True
             read.append(evidence_source(doc.file_version_id, {"kind": "pdf_page", "page": page}, text))
-            scope.record_execution()
+            checks_performed += 1
     missing: tuple[str, ...] = ()
     if title_source:
         if suffix != ".pdf":
             read.append(title_source)
-        scope.record_execution()
+        checks_performed += 1
     if not title_source and title not in page_hits:
         missing = (title,)
     else:
         for source in signers.values():
-            scope.record_execution()
+            checks_performed += 1
             if suffix != ".pdf" and source not in read:
                 read.append(source)
         missing = tuple(label for label in labels if label not in signers and label not in page_hits)
@@ -215,4 +214,4 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
     if missing and conversion_search_clipped and not uncertain:
         uncertain = "转换后表格超出读取范围，不能确认原件缺失"
     absence_scope = tuple(searched) if missing and not (gap or uncertain) else ()
-    return FormLabels(tuple(read), missing, uncertain, False, scope, conversion, "" if native_complete else gap, absence_scope)
+    return FormLabels(tuple(read), missing, uncertain, False, checks_performed, conversion, "" if native_complete else gap, absence_scope)

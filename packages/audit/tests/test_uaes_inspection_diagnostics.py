@@ -141,6 +141,27 @@ def test_native_comparison_finds_signer_labels_outside_pdf_search_window(tmp_pat
     assert set(signer_cells) <= {getattr(source.locator, "cell", None) for source in result.evidence.sources}
 
 
+def test_comparison_read_error_retains_the_actual_read_count(tmp_path, monkeypatch):
+    from audit.checker_lib.uaes.resources.measurement_comparison import SIGNERS, TITLE
+    from audit.engine.rule_engine import Decision, ReadAbort
+    from audit.tools.read import evidence_source
+    from audit.tools.visual import VisualReading
+
+    path = tmp_path / "comparison.xlsx"
+    book = Workbook()
+    book.active.append([TITLE])
+    book.active.append(list(SIGNERS))
+    book.save(path)
+    book.close()
+    # Reading a previously located cell a second time adds a read, but not a second source.
+    source = evidence_source(path.name, {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}, TITLE)
+    reading = VisualReading({}, frozenset(), (source,))
+    monkeypatch.setattr("audit.checkers.uaes.U02.checker.read_visual_fields", lambda *args, **kwargs: (reading, ReadAbort(Decision.ERR, "读取中断")))
+    result = comparison(path)
+    assert (result.status, result.checks_performed) == ("ERR", 6)
+    assert len(result.evidence.sources) == 5
+
+
 def test_unrecognized_rejection_mark_points_to_nok_not_ok(tmp_path):
     path = reports(tmp_path / "inspection.xlsx")
     book = load_workbook(path)

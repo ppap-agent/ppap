@@ -7,7 +7,6 @@ from typing import Any, cast
 
 from documents.original import Original
 
-from audit.clause_scope import ClauseScope
 from audit.contracts import AuditEvidence, EvidenceDiagnostic, EvidenceSource
 from audit.tools.read import evidence_source, retain_source
 from audit.tools.visual import VisualObservation, VisualReading
@@ -25,14 +24,12 @@ def original_evidence(source_format: str, sources: Sequence[EvidenceSource], *, 
     )
 
 
-def add_sources(evidence: AuditEvidence, observed: Sequence[EvidenceSource], *, scope: ClauseScope | None = None) -> AuditEvidence:
-    """Attach the newly read locations and count the reads in an explicitly tracked scope."""
+def add_sources(evidence: AuditEvidence, observed: Sequence[EvidenceSource]) -> AuditEvidence:
+    """Attach newly read locations to the evidence."""
     if not observed:
         return evidence
     sources = list(evidence.sources)
     for item in observed:
-        if scope is not None:
-            scope.record_execution()
         if item not in sources:
             sources.append(item)
     kinds = {item.kind for item in sources}
@@ -66,13 +63,6 @@ class OriginalReads:
     @property
     def evidence(self) -> AuditEvidence:
         return original_evidence(self.doc.path.suffix.lower()[1:], self.sources)
-
-    @property
-    def scope(self) -> ClauseScope:
-        scope = ClauseScope()
-        for _ in self.sources:
-            scope.record_execution()
-        return scope
 
 
 class Place(str):

@@ -13,7 +13,7 @@ from openpyxl import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.models import EvidenceSource, ExcelCell
-from audit.tools.audit_ir import RawFact, Read, Unread
+from audit.tools.audit_ir import Read, Unread
 from audit.tools.scan_transcription import UNREADABLE
 
 if TYPE_CHECKING:
@@ -50,17 +50,6 @@ def load_workbook_auto(file_url: str) -> Workbook:
         raise OSError("本轮冻结关联资料无法读取，不能完成本项核对。") from None
 
 
-def original_fact(carrier: CarrierWorkbook, fact: RawFact[object]) -> RawFact[object]:
-    if carrier.source_format in {"docx", "pdf"}:
-        return carrier.translate_fact(fact)
-    if isinstance(fact, Unread) and fact.source is not None:
-        return Unread(fact.reason, fact.source.model_copy(update={"excerpt": ""}))
-    if isinstance(fact, Read) and carrier.try_translate_source(fact.source) is None:
-        # A worksheet value alone cannot establish what was written in a cell covered by artwork.
-        return Unread("原件单元格的内容未能核实", fact.source.model_copy(update={"excerpt": ""}))
-    return fact
-
-
 def read_cell(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int, *, inherit_merge: bool = False) -> Read[object] | Unread:
     if inherit_merge:
         bounds = merge_bounds(sheet, row, col)
@@ -73,11 +62,10 @@ def read_cell(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int, *,
     elif isinstance(value, str) and UNREADABLE in value:
         reason = "单元格文字看不清"
     else:
-        translated = original_fact(carrier, Read("" if value is None else value, source))
+        translated = carrier.translate_fact(Read("" if value is None else value, source))
         assert isinstance(translated, (Read, Unread))
         return translated
-    original = carrier.try_translate_source(source) if carrier.source_format in {"pdf", "docx"} else source
-    return Unread(reason, original)
+    return Unread(reason, carrier.translate_source(source, unread=True))
 
 
 def merge_bounds(sheet: Worksheet, row: int, col: int) -> tuple[int, int, int, int]:

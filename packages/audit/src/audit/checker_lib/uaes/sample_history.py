@@ -92,7 +92,6 @@ class HistoryTables:
         source = evidence_source(self.doc.file_version_id, locator, " ".join(("" if value is None else str(value)).split()))
         if len(self.citations) < 40 and source not in self.citations:
             self.citations.append(source)
-            self.scope.record_execution()
 
     def inspected(self, sheet: Sheet, first: int, last: int) -> tuple[EvidenceSource, ...]:
         """A searched native region, not an invented cell for a field with no column. Converted cells are not PDF positions."""

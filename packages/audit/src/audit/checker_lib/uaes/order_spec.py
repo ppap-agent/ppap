@@ -19,7 +19,6 @@ from audit.checker_lib.uaes.resources.order_spec import (
     SIGNER_LABELS,
 )
 from audit.checker_lib.uaes.visual import read_visual_fields
-from audit.clause_scope import ClauseScope
 from audit.clauses import ClauseReadError, UnreadableOriginal
 from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import ReadAbort
@@ -354,7 +353,7 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
     )
 
 
-def read_signatures(doc: Original, item: AuditInput) -> tuple[MarkInventory | ReadAbort, AuditEvidence, ClauseScope]:
+def read_signatures(doc: Original, item: AuditInput) -> tuple[MarkInventory | ReadAbort, AuditEvidence]:
     reads = OriginalReads(doc)
     if doc.path.suffix.lower() == ".pdf":
         try:
@@ -362,8 +361,8 @@ def read_signatures(doc: Original, item: AuditInput) -> tuple[MarkInventory | Re
         except (OSError, RuntimeError, ValueError) as exc:
             if not reads.sources:
                 raise UnreadableOriginal("无法读取PDF原件，未取得审核结论。", reads.evidence) from exc
-            raise ClauseReadError("ORD:1 无法完成PDF原件读取，未取得审核结论。", reads.evidence, scope=reads.scope, priority="P1") from exc
+            raise ClauseReadError("ORD:1 无法完成PDF原件读取，未取得审核结论。", reads.evidence, checks_performed=len(reads.sources), priority="P1") from exc
     else:
         facts, observed = _office_signatures(item)
         reads.include(observed)
-    return facts, reads.evidence, reads.scope
+    return facts, reads.evidence

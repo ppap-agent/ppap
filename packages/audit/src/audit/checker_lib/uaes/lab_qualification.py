@@ -98,7 +98,7 @@ def read_deadline(doc: Original, *, aliases: tuple[str, ...], layout: PdfSpec, b
                         values.append(re.sub(r"\s", "", match.group(1)))
                         observed.append(evidence_source(doc.file_version_id, {"kind": "pdf_page", "page": page}, match.group()))
                         dated_sources.append((values[-1], observed[-1]))
-                evidence = add_sources(evidence, observed, scope=scope)
+                evidence = add_sources(evidence, observed)
     except (FormInputError, OSError, RuntimeError, ValueError) as exc:
         carrier = "PDF" if suffix == "pdf" else "Excel"
         raise UnreadableOriginal(f"无法读取{carrier}原件，未取得审核结论。", evidence) from exc

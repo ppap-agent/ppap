@@ -8,10 +8,7 @@ from types import MappingProxyType
 from typing import Any, NoReturn, Protocol
 
 from documents.original import scalar
-from documents.table.address import ref
 from openpyxl.worksheet.worksheet import Worksheet
-
-from audit.clause_scope import ClauseScope
 
 from . import resolver
 from .contracts import Decision, DomainTokensModel, RuleResource, SheetModel
@@ -126,7 +123,7 @@ class ExcelOps(Protocol):
     def detect_sheet_stamp_signals(self, ws: Worksheet) -> tuple[bool, bool]: ...
 
 
-class RuleContext(ClauseScope):
+class RuleContext:
     def __init__(
         self,
         ops: ExcelOps | None,
@@ -136,7 +133,6 @@ class RuleContext(ClauseScope):
         *,
         file_version_id: str = "",
     ) -> None:
-        super().__init__()
         self._ops = DefaultExcelOps() if ops is None else ops
         self._workbook = workbook
         self._resource = _EMPTY_RESOURCE if resource is None else resource
@@ -151,8 +147,6 @@ class RuleContext(ClauseScope):
         self._cell_index: set[tuple[str, str, int, int]] = set()
         self._cell_excerpts: dict[tuple[str, str, int, int], str] = {}
         self._cells_truncated = False
-        self._build_notes: list[tuple[str, str, str]] = []
-        self._build_seen: set[tuple[str, str, str]] = set()
         self._file_version_id = str(file_version_id or "").strip()
         self._workbook_versions: dict[int, str] = {}
         self._version_workbooks: dict[str, Any] = {}
@@ -224,7 +218,6 @@ class RuleContext(ClauseScope):
         merged = self._ops.get_detailed_merge_info(worksheet, row, column)
         source = worksheet.cell(row=merged.min_row, column=merged.min_col) if merged else worksheet.cell(row=row, column=column)
         if getattr(source, "data_type", None) == "e":
-            self.note_unreadable_cell()
             stored = ""
         else:
             value = getattr(source, "value", None)
@@ -254,49 +247,6 @@ class RuleContext(ClauseScope):
 
     def cell_reads_truncated(self) -> bool:
         return self._cells_truncated
-
-    def read_sources(self) -> list[dict[str, Any]]:
-        """Cells this check has read so far. A question keeps this set when the result is built."""
-        return self._question_sources()
-
-    def ask(self, question_id: str, question: str, candidates: tuple[tuple[str, str, str], ...] | list[tuple[str, str, str]]) -> None:
-        self.add_question(question_id, question, candidates, sources=self._question_sources())
-
-    def _question_sources(self) -> list[dict[str, Any]]:
-        sources: list[dict[str, Any]] = []
-        for version, sheet, row, column in self._cells:
-            cell = ref(row, column)
-            sources.append(
-                {
-                    "document_id": version or self._file_version_id,
-                    "locator": {"kind": "xlsx_cell", "sheet": sheet, "cell": cell},
-                    "excerpt": self.cell_excerpt(version, sheet, row, column),
-                }
-            )
-        return sources
-
-    def note_build(self, *, kind: str, location: str, basis: str) -> None:
-        """Keep a shared build fact. This is not an assertion and does not change status."""
-        kind_text = str(kind or "").strip()
-        location_text = str(location or "").strip()
-        basis_text = str(basis or "").strip()
-        if kind_text not in {"conflict", "exclusion"} or not location_text or not basis_text:
-            return
-        item = (kind_text, location_text, basis_text)
-        if item in self._build_seen:
-            return
-        self._build_seen.add(item)
-        self._build_notes.append(item)
-
-    def build_notes(self) -> tuple[tuple[str, str, str], ...]:
-        return tuple(self._build_notes)
-
-    def note_search(self, *, found: bool, exhausted: bool, label: str) -> None:
-        """A search miss is not confirmed absence unless the range was exhausted."""
-        self.record_execution()
-        if found or exhausted:
-            return
-        self.note_unresolved(f"{label}搜索未完成，不能确认不存在")
 
     def _raise_or_ignore(self, decision: Decision, message: str) -> None:
         if decision == Decision.IGNORE:
@@ -484,7 +434,6 @@ class RuleContext(ClauseScope):
             scan_columns.append(column.header_col)
 
         marker_map = {value.canonical_value: value.aliases for value in group_spec.values}
-        conflicts: list[tuple[int, str, tuple[str, ...]]] = []
 
         try:
             markers = resolver.find_section_group_markers(
@@ -492,20 +441,11 @@ class RuleContext(ClauseScope):
                 section.ws,
                 scan_columns=tuple(scan_columns),
                 marker_map=marker_map,
-                conflicts=conflicts,
             )
         except Exception as exc:
             self._fail(
                 Decision.ERR,
                 f"逻辑分区定位异常[{canonical_name}]: {exc}",
-            )
-
-        for row_number, text, values in conflicts:
-            joined = "、".join(values)
-            self.note_build(
-                kind="conflict",
-                location=f"{section.ws.title}!{row_number}",
-                basis=f"“{text}”同时匹配{joined}，不作为分区标记",
             )
 
         if not markers:
@@ -570,7 +510,6 @@ class RuleContext(ClauseScope):
             for row in ws.iter_rows(max_row=min(ws.max_row, spec.search_max_row), max_col=min(ws.max_column, spec.search_max_col)):
                 for cell in row:
                     if getattr(cell, "data_type", None) == "e":
-                        self.note_unreadable_cell()
                         self.note_cell(ws.title, cell.row, cell.column, file_version_id=self.version_for_worksheet(ws))
                         raise ReadAbort(Decision.UNABLE, f"字段[{canonical_name}]的搜索区域含不可读单元格，不能确认字段不存在")
 

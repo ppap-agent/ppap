@@ -13,7 +13,7 @@ from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.clauses import PreparedProof, clause, clause_rule_text, quote_clause, rebind_clause
 from audit.contracts import AuditInput, GroupContextInput, RuleInput
-from audit.tools.audit_ir import Read, check_in_bounds
+from audit.tools.audit_ir import Read, check_equals, check_in_bounds
 from audit.tools.carrier_proofs import (
     DOCX_TABLE_FORMATS,
     EQUIPMENT_DOCX_CONTRACT,
@@ -25,7 +25,6 @@ from audit.tools.carrier_proofs import (
     open_related_carriers,
     unique_point_id,
     violated_conflict,
-    violated_equals,
     violated_in_set,
     violated_non_empty,
     violated_scope,
@@ -295,6 +294,16 @@ def test_rebind_clause_resolves_custom_rule_text_and_unsupported_format_carries_
     assert DOCX_TABLE_FORMATS > STANDARD_TABLE_FORMATS
 
 
+@pytest.mark.parametrize(("authority_cell", "authority_value"), [("A1", "A"), ("B1", "A"), ("C1", ""), ("B1", "X")])
+def test_a_claim_of_conflict_needs_two_identified_values(authority_cell, authority_value):
+    from audit.models import EvidenceSource, ExcelCell
+
+    target = EvidenceSource(file_version_id="part", kind="structure", locator=ExcelCell(sheet="Sheet", cell="A1"), excerpt="A")
+    authority = target.model_copy(update={"locator": ExcelCell(sheet="Sheet", cell=authority_cell), "excerpt": "" if authority_cell == "C1" else "A"})
+    conflict = violated_conflict(point_id="part", field="零件号", left_role="报告", right_role="清单", left_value="A", right_value=authority_value, left_source=target, right_source=authority)
+    assert conflict.kind == "undetermined"
+
+
 def test_related_carriers_supply_defect_equals_and_conflict_verify(tmp_path: Path) -> None:
     target_path = tmp_path / "cp.xlsx"
     ref_path = tmp_path / "pfd.xlsx"
@@ -322,15 +331,8 @@ def test_related_carriers_supply_defect_equals_and_conflict_verify(tmp_path: Pat
             pfd_fields, _ = related[0].bind_fields(related[0].workbook.active, {"零件号": FieldBindSpec(("零件号",))})
             cp_part, pfd_part = cp_fields["零件号"], pfd_fields["零件号"]
             assert isinstance(cp_part, Read) and isinstance(pfd_part, Read)
-            eq_outcome = violated_equals(
-                carrier,
-                point_id="eq",
-                field="零件号",
-                source=cp_part.source,
-                authority_value=str(pfd_part.raw),
-                authority_source=pfd_part.source,
-                authority_role="过程流程图",
-                rule_text="零件号须与过程流程图一致",
+            eq = check_equals(
+                cp_part, point_id="eq", field="零件号", authority_value=str(pfd_part.raw), authority_source=pfd_part.source, authority_role="过程流程图", rule_quote="零件号须与过程流程图一致"
             )
             conf_outcome = violated_conflict(
                 point_id="conf",
@@ -341,9 +343,8 @@ def test_related_carriers_supply_defect_equals_and_conflict_verify(tmp_path: Pat
                 right_value=str(cp_part.raw),
                 left_source=pfd_part.source,
                 right_source=cp_part.source,
-                rule_text="零件号须与过程流程图一致",
             )
-            finished = finish_carrier(carrier, (eq_outcome, conf_outcome))
+            finished = finish_carrier(carrier, (*eq.outcomes, conf_outcome), target_checks=eq.target_checks)
             proof = finished.proof if isinstance(finished, PreparedProof) else finished
 
     checked = ProofChecker.verify_clause_proof(

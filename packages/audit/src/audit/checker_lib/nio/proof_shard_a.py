@@ -15,14 +15,13 @@ from fitz import FileDataError
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.checker_lib.excel import original_fact
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text
 from audit.contracts import GroupContextInput
 from audit.customer_leaves import leaf_rules
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, InSetExpect, PointOutcome, ReadScope, TargetCheckpoint, Undetermined, UnreadGap, is_blank_token
+from audit.proofs import ClauseProof, InSetExpect, PointOutcome, ReadScope, TargetCheckpoint, is_blank_token
 from audit.tools.audit_ir import RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
@@ -339,8 +338,7 @@ class ClauseEvidence:
     def unread(self, field: str, fact: Fact) -> bool:
         if not isinstance(fact, Unread):
             return False
-        original = original_fact(self.carrier, fact)
-        self.outcomes.append(Undetermined(gap=UnreadGap(point_id=unique_point_id(self._ids, field), scope_label=field, reason=fact.reason, sources=fact_sources(original))))
+        self.outcomes.append(undetermined_unread(self.carrier, point_id=unique_point_id(self._ids, field), scope_label=field, reason=fact.reason, sources=fact_sources(fact)))
         return True
 
     def fail(self, field: str, requirement: str, observation: str, sources: Sequence[EvidenceSource], *, scope: ReadScope | None = None) -> None:
@@ -388,7 +386,7 @@ class ClauseEvidence:
             self.unread(field, fact)
 
     def allowed(self, field: str, fact: Fact, criterion: InSetExpect) -> None:
-        proof = check_scalar(original_fact(self.carrier, fact), criterion, point_id=unique_point_id(self._ids, field), field=field, rule_quote=self.rule_text)
+        proof = check_scalar(self.carrier.translate_fact(fact), criterion, point_id=unique_point_id(self._ids, field), field=field, rule_quote=self.rule_text)
         self.outcomes.extend(proof.outcomes)
         self.target_checks.extend(proof.target_checks)
 

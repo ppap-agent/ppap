@@ -26,6 +26,7 @@ from documents.excel import ExcelLoader, load_excel_workbook
 from documents.original import Original
 from documents.pdf.observations import graphic_inside, valid_pdf_bbox
 from documents.table.address import ref
+from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableReader
 from documents.word import (
     WordDocument,
     WordImageEvidence,
@@ -39,9 +40,9 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.checker_core import _contains_excerpt
-from audit.checker_lib.excel import original_fact
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, quote_clause
 from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
+from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.engine.runtime import get_runtime
 from audit.evidence import native_pdf_cells, resolve
 from audit.kinds import PpapDocumentType
@@ -69,11 +70,12 @@ from audit.proofs import (
     proof_all,
 )
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_bounds, check_scalar
-from audit.tools.compare import compact
+from audit.tools.compare import compact, inline_field_value
 from audit.tools.layout_extractors import (
     ColumnBindSpec,
     DetailRow,
     FieldBindSpec,
+    MissingTableHeader,
     WorksheetFacts,
     bind_fields,
     observe_checkbox,
@@ -252,6 +254,17 @@ def _coord_to_row_col(address: str) -> tuple[int, int]:
     from openpyxl.utils.cell import coordinate_to_tuple
 
     return coordinate_to_tuple(address)
+
+
+@dataclass(frozen=True)
+class RequiredTable:
+    rows: tuple[DetailRow, ...]
+    scope: ReadScope
+    header_failure: str | None = None
+
+    @property
+    def found(self) -> bool:
+        return self.header_failure is None
 
 
 @dataclass
@@ -482,29 +495,34 @@ class CarrierWorkbook:
 
         return None
 
-    def translate_source(self, source: EvidenceSource) -> EvidenceSource:
+    def translate_source(self, source: EvidenceSource, *, unread: bool = False) -> EvidenceSource:
         if source.file_version_id != self.file_version_id or source.kind != "structure":
             return source
         matched = self.try_translate_source(source)
-        return matched if matched is not None else self.fallback_source()
+        if matched is not None:
+            return matched
+        if unread and self.source_format in {"xlsx", "xlsm", "xls"} and isinstance(source.locator, ExcelCell):
+            return source.model_copy(update={"excerpt": ""})
+        return self.fallback_source()
 
     def translate_scope(self, scope: ReadScope) -> ReadScope:
-        unread = tuple(gap.model_copy(update={"sources": tuple(dict.fromkeys(self.translate_source(s) for s in gap.sources))}) for gap in scope.unread)
+        unread = tuple(gap.model_copy(update={"sources": tuple(dict.fromkeys(self.translate_source(s, unread=True) for s in gap.sources))}) for gap in scope.unread)
         searched = tuple(dict.fromkeys(self.translate_source(s) for s in scope.searched_sources))
         return scope.model_copy(update={"unread": unread, "searched_sources": searched})
 
     def translate_fact(self, fact: RawFact[_T]) -> RawFact[_T]:
         if isinstance(fact, Read):
-            if self.source_format == "pdf" or self.source_format == "docx" and fact.raw is not None and str(fact.raw).strip():
-                matched = self.try_translate_source(fact.source)
-                if matched is None:
+            matched = self.try_translate_source(fact.source)
+            if matched is None:
+                if self.source_format in {"xlsx", "xlsm", "xls"} and isinstance(fact.source.locator, ExcelCell):
+                    return Unread("原件单元格的内容未能核实", fact.source.model_copy(update={"excerpt": ""}))
+                if self.source_format == "pdf" or self.source_format == "docx" and fact.raw is not None and str(fact.raw).strip():
                     return Unread("转换单元格内容未能在原件定位核实，需人工复核", self.fallback_source())
-                label = self.translate_source(fact.label_source) if fact.label_source is not None else None
-                return Read(fact.raw, matched, label, fact.inline_label)
+                matched = self.fallback_source()
             label = self.translate_source(fact.label_source) if fact.label_source is not None else None
-            return Read(fact.raw, self.translate_source(fact.source), label, fact.inline_label)
+            return Read(fact.raw, matched, label, fact.inline_label)
         if isinstance(fact, Unread):
-            src = self.translate_source(fact.source) if fact.source is not None else None
+            src = self.translate_source(fact.source, unread=True) if fact.source is not None else None
             return Unread(fact.reason, src)
         return MissingSlot(self.translate_scope(fact.searched))
 
@@ -591,7 +609,7 @@ class CarrierWorkbook:
             expected = ExcelCell(sheet=sheet.title, cell=ref(*grid.anchor(row, col)))
             if fact.source is None or fact.source.file_version_id != self.file_version_id or fact.source.locator != expected:
                 raise ClauseReadError("读取到的字段位置与本行的原件位置不一致。", None)
-            return original_fact(self, fact)
+            return self.translate_fact(fact)
 
         for row in range(first_row, grid.max_row + 1):
             key = read_at(row, key_col)
@@ -676,6 +694,67 @@ class CarrierWorkbook:
         if row_gaps:
             translated_scope = translated_scope.model_copy(update={"checked": max(0, translated_scope.checked - len(row_gaps)), "unread": (*translated_scope.unread, *row_gaps)})
         return tuple(translated_rows_list), translated_headers, translated_scope
+
+    def _readable_header_region(self, source: EvidenceSource) -> bool:
+        locator = source.locator
+        if not isinstance(locator, ExcelRange):
+            return False
+        table = next(t for t in self.doc.snapshot["tables"] if t["id"] == locator.sheet)
+        first_row, first_col = _coord_to_row_col(locator.start)
+        last_row, last_col = _coord_to_row_col(locator.end)
+        try:
+            reader = TableReader(table, EvidenceBudget())
+            return all(reader.cell(row, col)["state"] == "known" for row in range(first_row, last_row + 1) for col in range(first_col, last_col + 1))
+        except EvidenceLimitError:
+            return False
+
+    def required_table(
+        self,
+        sheet: Worksheet,
+        columns: Mapping[str, ColumnBindSpec],
+        required: Sequence[str],
+        *,
+        bands: tuple[int, int] = (1, 2),
+        header_max_row: int = 40,
+        inherit_merged: Collection[str] = (),
+        anchor_columns: Collection[str] = (),
+        row_filter: Callable[[Mapping[str, RawFact[Any]]], bool] | None = None,
+        stop_tokens: Collection[str] = (),
+        empty_basis: str | None = None,
+    ) -> RequiredTable:
+        """Bind one of the permitted header layouts. A missing column needs a readable original search in every candidate layout."""
+        searched: list[EvidenceSource] = []
+        unknown: RequiredTable | None = None
+        reason = ""
+        for band in bands:
+            rows, _, scope = self.scan_detail_rows(
+                sheet,
+                columns=columns,
+                required_columns=required,
+                header_band=band,
+                header_max_row=header_max_row,
+                inherit_merged=inherit_merged,
+                anchor_columns=anchor_columns,
+                row_filter=row_filter,
+                stop_tokens=stop_tokens,
+                empty_basis=empty_basis,
+            )
+            gap = next((gap for gap in scope.unread if gap.point_id.endswith("!表头")), None)
+            if gap is None:
+                return RequiredTable(rows, scope)
+            reason = gap.reason
+            if isinstance(gap, MissingTableHeader):
+                if all(self._readable_header_region(s) for s in gap.sources):
+                    searched.extend(gap.sources)
+                    continue
+                reason += "；查找范围未能完整定位到原件，无法确认原件缺列"
+                scope = scope.model_copy(update={"unread": (gap.model_copy(update={"reason": reason}),)})
+            if unknown is None:
+                unknown = RequiredTable((), scope, reason)
+        if unknown is not None:
+            return unknown
+        sources = tuple(dict.fromkeys(searched))
+        return RequiredTable((), ReadScope(total=len(sources), checked=len(sources), searched_sources=sources), reason)
 
     def observe_checkbox(
         self,
@@ -966,16 +1045,6 @@ def unique_point_id(seen: set[str], base: str) -> str:
     return candidate
 
 
-def complete_scope_from(scope: ReadScope | None, *fallback_sources: EvidenceSource) -> ReadScope:
-    if scope is not None and scope.is_complete:
-        if scope.searched_sources or not fallback_sources:
-            return scope
-        return scope.model_copy(update={"searched_sources": tuple(dict.fromkeys(fallback_sources))})
-    total = max(1, scope.total if scope is not None else 1)
-    searched = tuple(dict.fromkeys([*(scope.searched_sources if scope is not None else ()), *fallback_sources]))
-    return ReadScope(total=total, checked=total, unread=(), searched_sources=searched)
-
-
 def issue_proof(carrier: CarrierWorkbook, *, rule_text: str, requirement: str, preferred_quotes: Sequence[str] = ()) -> ClauseProof:
     """Convert a CarrierOpenIssue (PDF unconfirmed table or DOCX missing/ambiguous table) into a ClauseProof."""
     assert carrier.issue is not None
@@ -1007,7 +1076,7 @@ def violated_non_empty(
     merge_scope: MergeScope = "clause",
     scope: ReadScope | None = None,
     observation: str | None = None,
-) -> Violated:
+) -> Violated | Undetermined:
     translated = carrier.translate_source(source)
     rq = quote_clause(rule_text, *preferred_quotes)
     actual = translated.excerpt
@@ -1032,17 +1101,7 @@ def violated_non_empty(
         )
     obs = observation or (f"“{field}”填写为“{actual.strip()}”，未填写有效值" if actual.strip() else f"“{field}”为空白")
     witness = translated if not (isinstance(translated.locator, PdfPage) and not actual.strip()) else carrier.fallback_source()
-    return Violated(
-        defect=ScopeDefect(
-            point_id=point_id,
-            merge_scope=merge_scope,
-            requirement=f"“{field}”必须填写有效内容",
-            observation=obs,
-            rule_quote=rq,
-            scope=complete_scope_from(scope, witness),
-            sources=(witness,),
-        )
-    )
+    return violated_scope(carrier, point_id=point_id, merge_scope=merge_scope, requirement=f"“{field}”必须填写有效内容", observation=obs, rule_text=rq, sources=(witness,), scope=scope)
 
 
 def violated_in_set(
@@ -1059,7 +1118,7 @@ def violated_in_set(
     merge_scope: MergeScope = "clause",
     scope: ReadScope | None = None,
     observation: str | None = None,
-) -> Violated:
+) -> Violated | Undetermined:
     translated = carrier.translate_source(source)
     rq = quote_clause(rule_text, *preferred_quotes)
     actual = translated.excerpt
@@ -1077,81 +1136,40 @@ def violated_in_set(
             )
         )
     obs = observation or f"“{field}”实际为“{actual.strip() or '空白'}”，不在允许值（{'、'.join(allowed)}）内"
-    return Violated(
-        defect=ScopeDefect(
-            point_id=point_id,
-            merge_scope=merge_scope,
-            requirement=f"“{field}”应为{'、'.join(allowed)}之一",
-            observation=obs,
-            rule_quote=rq,
-            scope=complete_scope_from(scope, translated),
-            sources=(translated,),
-        )
-    )
+    return violated_scope(carrier, point_id=point_id, merge_scope=merge_scope, requirement=f"“{field}”应为{'、'.join(allowed)}之一", observation=obs, rule_text=rq, sources=(translated,), scope=scope)
 
 
-def violated_equals(
+def check_calendar_day(
     carrier: CarrierWorkbook,
+    target: RawFact[Any],
+    authority: RawFact[Any],
     *,
     point_id: str,
     field: str,
-    source: EvidenceSource,
-    authority_value: str,
-    authority_source: EvidenceSource,
     authority_role: str,
-    case_insensitive: bool = False,
-    compact_match: bool = True,
     rule_text: str,
-    preferred_quotes: Sequence[str] = (),
-    merge_scope: MergeScope = "clause",
-    scope: ReadScope | None = None,
-    observation: str | None = None,
-) -> Violated:
-    translated = carrier.translate_source(source)
-    rq = quote_clause(rule_text, *preferred_quotes)
-    actual = translated.excerpt
-    auth_val = authority_value.strip()
-    expect = EqualsExpect(
-        authority_value=auth_val,
-        authority_source=authority_source,
-        authority_role=authority_role,
-        case_insensitive=case_insensitive,
-        compact_match=compact_match,
-    )
-    distinct_loc = (translated.file_version_id, translated.locator) != (authority_source.file_version_id, authority_source.locator)
-    auth_in_excerpt = bool(auth_val) and "".join(auth_val.split()) in "".join(authority_source.excerpt.split())
-    if (
-        translated.file_version_id == carrier.file_version_id
-        and distinct_loc
-        and auth_in_excerpt
-        and actual.strip()
-        and not isinstance(translated.locator, ExcelRange)
-        and expect.is_violated_by(actual)
-    ):
-        return Violated(
-            defect=TargetDefect(
-                point_id=point_id,
-                merge_scope=merge_scope,
-                field=field,
-                source=translated,
-                actual=actual,
-                expect=expect,
-                rule_quote=rq,
-            )
-        )
-    obs = observation or f"“{field}”为“{actual.strip() or '空白'}”，与{authority_role}“{auth_val}”不一致"
-    all_sources = tuple(dict.fromkeys([translated, authority_source]))
-    return Violated(
-        defect=ScopeDefect(
-            point_id=point_id,
-            merge_scope=merge_scope,
-            requirement=f"“{field}”应与{authority_role}（{auth_val}）一致",
-            observation=obs,
-            rule_quote=rq,
-            scope=complete_scope_from(scope, *all_sources),
-            sources=all_sources,
-        )
-    )
+) -> ClauseProof:
+    target, authority = carrier.translate_fact(target), carrier.translate_fact(authority)
+    if isinstance(authority, Unread):
+        gap = undetermined_unread(carrier, point_id=point_id, scope_label=authority_role, reason=authority.reason, sources=(authority.source,) if authority.source else ())
+        return ClauseProof(outcomes=(gap,))
+    if isinstance(authority, MissingSlot):
+        return check_scalar(authority, NonEmptyExpect(), point_id=point_id, field=authority_role, rule_quote=rule_text)
+    if isinstance(target, (Read, Unread)) and target.source is not None and target.source.location_key == authority.source.location_key:
+        gap = undetermined_unread(carrier, point_id=point_id, scope_label=field, reason="表头字段和履历日期需要两个独立原件位置", sources=(authority.source,))
+        return ClauseProof(outcomes=(gap,))
+    recorded = authority.source.excerpt
+    if normalize_excel_date(recorded) is None:
+        invalid = violated_scope(carrier, point_id=point_id, requirement=f"{authority_role}须为有效日期", observation="原件的修订日期无法识别为日期", rule_text=rule_text, sources=(authority.source,))
+        return ClauseProof(outcomes=(invalid,))
+    if isinstance(target, Read):
+        actual = target.source.excerpt if target.inline_label is None else inline_field_value(target.source.excerpt, target.inline_label)
+        if actual is None:
+            target = Unread("表头日期在原件中未能核实", target.source)
+        else:
+            target = Read(actual, target.source, target.label_source, target.inline_label)
+    expect = EqualsExpect(authority_value=recorded, authority_source=authority.source, authority_role=authority_role, comparison="calendar_day")
+    return check_scalar(target, expect, point_id=point_id, field=field, rule_quote=rule_text)
 
 
 def violated_conflict(
@@ -1165,16 +1183,13 @@ def violated_conflict(
     left_source: EvidenceSource,
     right_source: EvidenceSource,
     extra_sources: Sequence[EvidenceSource] = (),
-    rule_text: str = "",
-    preferred_quotes: Sequence[str] = (),
     merge_scope: MergeScope = "clause",
-    scope: ReadScope | None = None,
-) -> Violated:
+) -> Violated | Undetermined:
     lv, rv = left_value.strip(), right_value.strip()
     distinct_roles_values = left_role.strip() != right_role.strip() and bool(lv) and bool(rv) and lv != rv
     distinct_locs = (left_source.file_version_id, left_source.locator) != (right_source.file_version_id, right_source.locator)
-    left_ok = left_source.kind != "structure" or "".join(lv.split()) in "".join(left_source.excerpt.split())
-    right_ok = right_source.kind != "structure" or "".join(rv.split()) in "".join(right_source.excerpt.split())
+    left_ok = left_source.kind != "structure" or _contains_excerpt(lv, left_source.excerpt)
+    right_ok = right_source.kind != "structure" or _contains_excerpt(rv, right_source.excerpt)
     if distinct_roles_values and distinct_locs and left_ok and right_ok:
         return Violated(
             defect=ConflictDefect(
@@ -1191,17 +1206,7 @@ def violated_conflict(
             )
         )
     sources = tuple(dict.fromkeys([left_source, right_source, *extra_sources]))
-    return Violated(
-        defect=ScopeDefect(
-            point_id=point_id,
-            merge_scope=merge_scope,
-            requirement=f"{left_role}与{right_role}的“{field}”应保持一致",
-            observation=f"{left_role}为“{lv or '空白'}”，{right_role}为“{rv or '空白'}”，两者不一致",
-            rule_quote=quote_clause(rule_text, *preferred_quotes),
-            scope=complete_scope_from(scope, *sources),
-            sources=sources,
-        )
-    )
+    return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=field, reason="两个独立原件位置未能证明这项差异", sources=sources, merge_scope=merge_scope))
 
 
 def violated_scope(
@@ -1215,8 +1220,16 @@ def violated_scope(
     sources: Sequence[EvidenceSource] = (),
     merge_scope: MergeScope = "clause",
     scope: ReadScope | None = None,
-) -> Violated:
+) -> Violated | Undetermined:
     translated = tuple(dict.fromkeys(carrier.translate_source(s) for s in sources)) or (carrier.fallback_source(),)
+    if scope is not None and not scope.is_complete:
+        unread_sources = tuple(source for gap in scope.unread for source in gap.sources)
+        reason = "；".join(dict.fromkeys(gap.reason for gap in scope.unread)) or f"仅核查 {scope.checked}/{scope.total} 项"
+        return undetermined_unread(carrier, point_id=point_id, merge_scope=merge_scope, scope_label=requirement, reason=reason, sources=unread_sources or translated)
+    if scope is None:
+        scope = ReadScope(total=1, checked=1, searched_sources=translated)
+    elif not scope.searched_sources:
+        scope = scope.model_copy(update={"searched_sources": translated})
     return Violated(
         defect=ScopeDefect(
             point_id=point_id,
@@ -1224,7 +1237,7 @@ def violated_scope(
             requirement=requirement,
             observation=observation,
             rule_quote=quote_clause(rule_text, *preferred_quotes),
-            scope=complete_scope_from(scope, *translated),
+            scope=scope,
             sources=translated,
         )
     )
@@ -1239,7 +1252,7 @@ def undetermined_unread(
     sources: Sequence[EvidenceSource] = (),
     merge_scope: MergeScope = "clause",
 ) -> Undetermined:
-    translated = tuple(dict.fromkeys(carrier.translate_source(s) for s in sources))
+    translated = tuple(dict.fromkeys(carrier.translate_source(s, unread=True) for s in sources))
     return Undetermined(
         gap=UnreadGap(
             point_id=point_id,

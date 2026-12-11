@@ -65,7 +65,7 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Prep
         no_grade_check = isinstance(stamp_outcome, Met) and all(isinstance(grade, NotApplicable) for grade in grades)
         outcomes = grades if no_grade_check else (stamp_outcome, *grades)
         if errors and not any(isinstance(outcome, Violated) for outcome in outcomes):
-            raise ClauseReadError("；".join(error.rstrip("。") for error in errors), reads.evidence, scope=reads.scope, priority="P1")
+            raise ClauseReadError("；".join(error.rstrip("。") for error in errors), reads.evidence, checks_performed=len(reads.sources), priority="P1")
         sources = tuple(reads.sources)
         proof = ClauseProof(
             outcomes=outcomes,
