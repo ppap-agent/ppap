@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import math
 from bisect import bisect_right
 from pathlib import Path
 from typing import Any
@@ -15,17 +14,12 @@ from ..excel.writer import (
     place_image_bytes_to_sheet,
     save_workbook,
 )
+from .observations import is_table_ruling
 from .result import GroupExtraction
 from .spec import OutputMode, OutputSpec, SheetNameMode
 
 logger = logging.getLogger(__name__)
 _PDF_POINT_TO_PIXEL = 96.0 / 72.0
-# A path whose every segment is horizontal or vertical is a table ruling, cell border,
-# underline or shading; anything else (a slanted stroke, a curve) is a mark. A segment
-# counts as horizontal/vertical when it leaves the axis by at most 0.5 pt or by 1 degree
-# (producers emit long rulings slightly skewed; a drawn mark is clearly slanted).
-_RULING_AXIS_TOLERANCE = 0.5
-_RULING_AXIS_SLOPE = math.tan(math.radians(1.0))
 # Neighbouring marks closer than this (pt) form one graphic (PyMuPDF's default).
 _VECTOR_CLUSTER_TOLERANCE = 3.0
 # A cluster smaller than 1 pt (about 0.35 mm, a normal stroke width) in both directions
@@ -249,7 +243,7 @@ def _render_vector_graphics(page: Any, *, dpi: int, limit: int) -> list[tuple[An
     except Exception as exc:
         logger.warning("Failed to read vector graphics of page %s: %s", page.number, exc)
         return []
-    marks = [drawing for drawing in drawings if not _is_ruling(drawing)]
+    marks = [drawing for drawing in drawings if not is_table_ruling(drawing)]
     if not marks:
         return []
     clusters = page.cluster_drawings(
@@ -276,29 +270,6 @@ def _render_vector_graphics(page: Any, *, dpi: int, limit: int) -> list[tuple[An
         pixmap = display_list.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, alpha=False)
         rendered.append((clip, pixmap.tobytes("png")))
     return rendered
-
-
-def _is_ruling(drawing: dict[str, Any]) -> bool:
-    """True for a path made only of axis-aligned lines and rectangles (grid, borders, shading)."""
-    for item in drawing.get("items") or ():
-        operator = item[0]
-        if operator == "re":
-            continue
-        if operator == "l":
-            segments = [(item[1], item[2])]
-        elif operator == "qu":
-            quad = item[1]
-            segments = [(quad.ul, quad.ur), (quad.ur, quad.lr), (quad.lr, quad.ll), (quad.ll, quad.ul)]
-        else:
-            return False
-        if not all(_axis_aligned(start, end) for start, end in segments):
-            return False
-    return True
-
-
-def _axis_aligned(start: Any, end: Any) -> bool:
-    short, long = sorted((abs(float(end.x) - float(start.x)), abs(float(end.y) - float(start.y))))
-    return short <= max(_RULING_AXIS_TOLERANCE, _RULING_AXIS_SLOPE * long)
 
 
 def _build_group_page_layouts(group: GroupExtraction) -> dict[int, dict[str, int | list[float]]]:

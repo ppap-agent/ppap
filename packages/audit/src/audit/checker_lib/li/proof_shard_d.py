@@ -21,6 +21,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from audit.checker_lib.psw import Form, prove_carrier, prove_pdf, unlocated_warrant
 from audit.clauses import PreparedProof, UnreadableOriginal
 from audit.contracts import AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
+from audit.engine.checkers.psw_visual_evidence import PswPolicy
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange
@@ -41,6 +42,8 @@ from audit.tools.carrier_proofs import (
 )
 from audit.tools.compare import compact
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec
+
+LI_PSW = PswPolicy(typed_signature=True, date="written_ymd", comment_below=False, filled_disposition=False)
 
 Proof = ClauseProof | PreparedProof
 
@@ -1407,9 +1410,7 @@ def _visual_or_form(doc: Original, batch: GroupContextInput | None, rule_no: int
                 if carrier.issue is None or carrier.source_format == "docx" and (rule_no in {3, 5} or carrier.issue.kind == "ambiguous_table"):
                     return unlocated_warrant(carrier, rule_no)
                 return issue_proof(carrier, rule_text=rule_text, requirement="零件提交保证书读取")
-            return prove_carrier(
-                Form(doc, audit, carrier, view.sheet), rule_no, rule_text=rule_text, typed_signature=True, date_policy="written_ymd", comment_below=False, filled_disposition=False, today=today
-            )
+            return prove_carrier(Form(doc, audit, carrier, view.sheet), rule_no, rule_text=rule_text, policy=LI_PSW, today=today)
 
     if doc.path.suffix.lower() != ".pdf":
         return from_form()
@@ -1421,7 +1422,7 @@ def _visual_or_form(doc: Original, batch: GroupContextInput | None, rule_no: int
         else:
             if (structured.proof if isinstance(structured, PreparedProof) else structured).status == "PASS":
                 return structured
-    return prove_pdf(doc, audit, rule_no, rule_text=rule_text, date_policy="written_ymd", signature_image_only=False, today=today)
+    return prove_pdf(doc, audit, rule_no, rule_text=rule_text, policy=LI_PSW, today=today)
 
 
 def psw_rule_3(doc: Original, batch: GroupContextInput | None, rule_text: str) -> Proof:

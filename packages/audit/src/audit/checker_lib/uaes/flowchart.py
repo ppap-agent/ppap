@@ -68,6 +68,7 @@ class Drawing:
     connector: bool
     picture: bool = False
     text: str = ""
+    plain_line_source: tuple[str, int] | None = None
 
 
 class FlowChart:
@@ -406,7 +407,7 @@ def _xlsx_drawings(path: str, title: str) -> list[Drawing]:
         for kind, part in targets(archive, sheet_part).values():
             if not kind.endswith("/drawing"):
                 continue
-            for node in ET.fromstring(archive.read(part)):
+            for index, node in enumerate(ET.fromstring(archive.read(part)), 1):
                 tag = node.tag.rsplit("}", 1)[-1]
                 if tag not in {"twoCellAnchor", "oneCellAnchor", "absoluteAnchor"}:
                     continue
@@ -420,7 +421,21 @@ def _xlsx_drawings(path: str, title: str) -> list[Drawing]:
                 pictures = any(element.tag.endswith(("}pic", "}graphicFrame")) for element in node.iter())
                 # Only native shape text, never text in a chart or inferred from a picture.
                 paragraphs = ["".join(t.text or "" for t in para.findall(".//{*}t")) for shape in node.findall(".//xdr:sp", namespaces) for para in shape.findall("xdr:txBody/{*}p", namespaces)]
-                found.append(Drawing(place, connector and not pictures, pictures, "\n".join(filter(None, paragraphs))))
+                # A simple unlabelled solid line can cross empty cells without hiding a process mark.
+                # Keep its native identity so only this checked object can be removed from the visual read gap.
+                text = "\n".join(filter(None, paragraphs))
+                line = node.find("xdr:sp/xdr:spPr/{*}ln", namespaces)
+                plain_line = (
+                    place is not None
+                    and shapes == {"line"}
+                    and line is not None
+                    and node.find("xdr:sp/xdr:style", namespaces) is None
+                    and line.find("{*}custDash") is None
+                    and all(dash.get("val") == "solid" for dash in line.findall("{*}prstDash"))
+                    and not text.strip()
+                    and not pictures
+                )
+                found.append(Drawing(place, connector and not pictures, pictures, text, (part, index) if plain_line else None))
         return found
 
 

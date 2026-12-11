@@ -224,7 +224,7 @@ def test_filled_square_in_the_disposition_row_follows_the_customer_clause(tmp_pa
     document.tables[1].cell(44, 1).text = "■ 批准"
     document.save(path)
     result = audit(path, WordVisualRuntime())[7]
-    assert result.status == ("PASS" if leaf == "nio/N17" else "UNABLE")
+    assert result.status == ("PASS" if leaf == "nio/N17" else "NG")
 
 
 def test_unassigned_graphics_do_not_prove_bare_options_unchecked(tmp_path, audit):

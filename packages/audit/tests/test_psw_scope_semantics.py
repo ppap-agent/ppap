@@ -2,6 +2,7 @@
 
 import fitz
 import pytest
+from audit.checker_lib.li.proof_shard_d import LI_PSW
 from audit.checkers.li.L17.checker import clause_3, clause_5
 from audit.contracts import AuditInput
 from audit.engine.checkers import psw_scope
@@ -119,7 +120,7 @@ def test_each_business_warrant_must_give_a_submission_reason(tmp_path, monkeypat
         return output
 
     monkeypatch.setattr(psw_scope, "observe_ocr_scopes", observe)
-    proof = psw_scope.prove_psw_pdf_rule(AuditInput(audit_id="original", file_url=str(path)), 7, rule_text="每份保证书须填写提交原因", cache={})
+    proof = psw_scope.prove_psw_pdf_rule(AuditInput(audit_id="original", file_url=str(path)), 7, rule_text="每份保证书须填写提交原因", cache={}, policy=LI_PSW)
     assert proof.status == expected
 
 

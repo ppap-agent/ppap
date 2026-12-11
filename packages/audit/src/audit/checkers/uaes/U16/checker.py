@@ -7,8 +7,8 @@ from collections.abc import Callable, Iterable
 from functools import partial
 from itertools import groupby
 
-from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, occurrence, sites
-from audit.checker_lib.uaes.flowchart import controlled_reference, graphical_mark
+from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, native_range_site, native_text_table, occurrence, sites
+from audit.checker_lib.uaes.flowchart import FlowChart, controlled_reference, graphical_mark
 from audit.checker_lib.uaes.materials import own_drawings, untyped_drawings
 from audit.checker_lib.uaes.process_flow import (
     _CHARACTERISTIC_MARK,
@@ -43,6 +43,7 @@ from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.compare import all_of, compact, same_unique
 from audit.tools.read import evidence_source
 from audit.tools.visual import is_present
+from documents.table.reader import visual_region
 
 _KEY_RULE = "文件中有关键工序标记（K、K1…、★、◆，以及加粗、底色、虚框等任一形式）"
 _FEATURE_RULE = "产品特性/过程特性列中的关键、重要、特殊特性有符号标注"
@@ -204,6 +205,37 @@ def _unread_pages(read: Chart, numbers: list[int], scope: str, reason: str) -> C
     return _proof(read, _gap("unread-pages", scope, f"{reason}未读页：{pages}。"))
 
 
+def _key_mark_ranges(read: Chart, chart: FlowChart, row_runs: list[list[int]], column_runs: list[list[int]]) -> tuple[EvidenceSource | None, ...]:
+    """An operation range is read only if every cell and every overlapping drawing was examined for this mark."""
+    reader = native_text_table(read.doc, chart.sheet.title)
+    if reader is None:
+        return (None,)
+    plain_lines = {drawing.plain_line_source for drawing in chart.drawings() if drawing.plain_line_source}
+    visuals = reader.table.get("visual_evidence", ())
+    unexamined = {index: visual_region(visual) for index, visual in enumerate(visuals) if (visual["source"]["part"], visual["source"]["anchor_index"]) not in plain_lines}
+    sites = []
+    for rows in row_runs:
+        for columns in column_runs:
+            top, left, bottom, right = rows[0], columns[0], rows[-1], columns[-1]
+            if any(area is None or not (area[0] > bottom or area[2] < top or area[1] > right or area[3] < left) for area in unexamined.values()):
+                return (None,)
+            visual_read = False
+            for row in rows:
+                for column in columns:
+                    cell = reader.cell(row, column)
+                    if cell["state"] == "known":
+                        continue
+                    if cell["state"] != "unknown_visual_evidence" or any(index in unexamined for index in cell["source"]["visual_evidence"]):
+                        return (None,)
+                    visual_read = True
+            site = native_range_site(read.doc, chart.sheet.title, top, left, bottom, right)
+            if site and visual_read:
+                # The drawing layer was inspected at these same coordinates. A text-only range cannot cover it.
+                site = site.model_copy(update={"kind": "visual"})
+            sites.append(site)
+    return tuple(sites)
+
+
 @clause("PFD:1", title="关键工序标记、特性符号与图例", formats=FORMATS, read=TABLES)
 def require_marks_and_legend(read: Chart) -> ClauseProof:
     ctx = read.scope
@@ -226,7 +258,7 @@ def require_marks_and_legend(read: Chart) -> ClauseProof:
         row_runs, runs = _runs(chart.operation_rows()), _runs(inspected_cols)
         # A PDF's graphic forms are read only in the step and description cells of one operation band: a vector mark
         # elsewhere on the page was never looked at, so the page cannot witness that no operation is marked.
-        where = (None,) if chart.pdf else tuple(checked_text_range(read, chart.sheet, rows[0], run[0], rows[-1], run[-1]) for rows in row_runs for run in runs)
+        where = (None,) if chart.pdf else _key_mark_ranges(read, chart, row_runs, runs)
         # The columns between the step and the description are named by position, not as classification lanes: their
         # headings may say anything. A code column outside them, left of the step or right of the description, is read too
         # and named by its heading.
@@ -343,8 +375,6 @@ def compare_symbols(read: Chart) -> ClauseProof:
     ctx = read.scope
     if pages := read.pictured_pages():
         return _unread_pages(read, pages, "工序图形符号及检验活动", "流程图有扫描页，图形符号要看原页图形，不能从其余页面认定全图符号及检验活动，未对扫描页作图像识读。")
-    from audit.checker_lib.uaes.flowchart import FlowChart
-
     sheets = Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE) if ctx.workbook is not None else []
     if not sheets:
         return compare_page_observations(read) if read.doc.path.suffix.lower() == ".pdf" else _proof(read, _gap("flow-table", "工序表", "未定位含工序号与描述的表格，无法查全符号。"))

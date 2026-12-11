@@ -16,8 +16,9 @@ from audit.tools.audit_ir import Read, Unread
 from audit.tools.visual import VisualFactsUnavailable
 
 from .ocr_visual_facts import observe_ocr_scopes
+from .psw_checkbox_evidence import OPTION_MARK_FIELDS
 from .psw_pdf_evidence import located_pdf_observations
-from .psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE_IMAGE_DESCRIPTION, PswDatePolicy, prove_psw_authorization, prove_psw_company_stamp, prove_psw_observation, psw_disposition
+from .psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE_IMAGE_DESCRIPTION, PswPolicy, prove_psw_authorization, prove_psw_company_stamp, prove_psw_observation, psw_disposition
 
 REFERENCE = "psw_reference_content"
 _REFERENCE_DESCRIPTION = (
@@ -54,7 +55,8 @@ def _missing_form(point_id: str, label: str, rule_text: str, sources: tuple[Evid
 class _Objects:
     """One execution-local projection; original files and business rules stay fixed."""
 
-    def __init__(self, audit: AuditInput, digest: str, cache: dict):
+    def __init__(self, audit: AuditInput, digest: str, cache: dict, policy: PswPolicy):
+        self.policy = policy
         from documents.pdf.observations import valid_pdf_bbox
 
         from audit.engine.checkers.pdf_field_region import pdf_field_region
@@ -95,13 +97,19 @@ class _Objects:
                             self.disposition_forms.add(number)
                     if len(signatures) > 1 or len(dispositions) > 1:
                         self.ambiguous.add(number)
-                    native = read_disposition_facts(
+
+                    def note_option(raw, excerpt, *, visual):
+                        self._note(raw, excerpt, visual=visual)
+                        self.facts[number][raw["fact"]] = raw["observed_value"]
+
+                    read_disposition_facts(
                         [item for item in _native_disposition_texts(page) if valid_pdf_bbox(item["pdf_bbox"], page.rect.width, page.rect.height)],
-                        self._note,
+                        note_option,
                         page=number,
                         source_sha256=digest,
+                        filled_disposition=policy.filled_disposition,
+                        submission=True,
                     )
-                    self.facts[number].update({field: value for field, value in native.items() if value is not None})
                 authorizations = page.search_for("部门章授权声明")
                 if authorizations:
                     self.authorization_pages.append(number)
@@ -203,7 +211,8 @@ class _Objects:
         numbers = sorted({int(scope.split(":")[1]) for scopes in selected.values() for scope in scopes})
         if len(numbers) > 10:
             raise VisualFactsUnavailable("本次所需原页超出有界视觉读取范围。")
-        images, context = _pdf_images(self.audit, numbers, self.digest, needed)
+        regions = {field.removesuffix("_mark") if field in OPTION_MARK_FIELDS else field: text for field, text in needed.items()}
+        images, context = _pdf_images(self.audit, numbers, self.digest, regions)
         sources = []
         try:
             observed = observe_ocr_scopes(images, needed, lambda *a, **kw: sources.append((a, kw)), field_scopes=selected, context_by_scope=context, request_cache=self.cache)
@@ -233,13 +242,37 @@ class _Objects:
             self.anchors.setdefault(key, []).append((raw, source))
         self.bound_count = len(self.sources)
 
-    def field(self, page: int, field: str) -> Read[Any] | Unread:
+    def observed(self, page: int, field: str) -> Read[Any] | Unread:
         value = self.facts[page].get(field)
         anchors = self.anchors.get((page, field), ())
         for raw, source in anchors:
             if value is not None and raw.get("observed_value") == value:
                 return Read(value, source)
         return Unread(f"第{page}页的该项原件事实未能确认。", anchors[0][1] if anchors else None)
+
+    def needs_mark(self, field: str) -> bool:
+        return f"{field}_mark" in OPTION_MARK_FIELDS and not (field in _DISPOSITION and self.policy.filled_disposition)
+
+    def confirm_marks(self, pages: list[int], fields: dict[str, str]) -> None:
+        for page in pages:
+            needed = {}
+            for field, description in fields.items():
+                observed = self.observed(page, field)
+                if self.needs_mark(field) and isinstance(observed, Read) and observed.raw is True and observed.source.kind == "visual":
+                    needed[f"{field}_mark"] = (
+                        f"只观察{description}所指的选项。实际复选框可确定处于选中状态（如框内有勾或叉），或文字附有☑☒✓✔√时填checked；仅印有实心方块■时填square；清晰未选填empty；无法辨别或无法对应此项时填null。"
+                    )
+            if needed:
+                self.read([page], needed)
+
+    def field(self, page: int, field: str) -> Read[Any] | Unread:
+        observed = self.observed(page, field)
+        if not self.needs_mark(field) or not isinstance(observed, Read) or observed.raw is not True or observed.source.kind != "visual":
+            return observed
+        mark = self.observed(page, f"{field}_mark")
+        if isinstance(mark, Read) and mark.raw in ("checked", "square"):
+            return Read(mark.raw == "checked", mark.source)
+        return Unread("未能核实此项使用了条文认可的勾选标记。", mark.source or observed.source)
 
     def scope_sources(self, pages: list[int]) -> tuple[EvidenceSource, ...]:
         return tuple(dict.fromkeys(source for (page, field), entries in self.anchors.items() if page in pages and field in {"", REFERENCE} for _, source in entries))
@@ -276,14 +309,16 @@ class _Objects:
         independent = self.disposition_forms if rule_no in {8, 9, 10} else self.form_pages
         return [pages] if len(pages) > 1 and not independent.issuperset(pages) else [[page] for page in pages]
 
-    def aggregate(self, rule_no: int, rule_text: str, date_policy: PswDatePolicy, authorization: ClauseProof | None = None, *, today: date | None = None) -> ClauseProof:
+    def aggregate(self, rule_no: int, rule_text: str, authorization: ClauseProof | None = None, *, today: date | None = None) -> ClauseProof:
         business = []
         unknown = bool(self.unresolved_pages)
         for pages in self.forms(rule_no):
             if any(page in self.ambiguous for page in pages):
                 unknown = True
                 continue
-            proof = prove_psw_observation(rule_no, self.fields(pages), rule_text=rule_text, point_id=f"psw-{rule_no}-p{pages[0]}", date_policy=date_policy, authorization=authorization, today=today)
+            proof = prove_psw_observation(
+                rule_no, self.fields(pages), rule_text=rule_text, point_id=f"psw-{rule_no}-p{pages[0]}", date_policy=self.policy.date, authorization=authorization, today=today
+            )
             if all(self.roles[page] is False for page in pages):
                 business.append(proof)
             else:
@@ -294,7 +329,7 @@ class _Objects:
             return _missing_form("warrant", "应有本次实际提交的保证书。", rule_text, self.scope_sources(self.pages))
         return proof_all(*business)
 
-    def evaluate(self, rule_no: int, rule_text: str, date_policy: PswDatePolicy, *, signature_image_only: bool = False, today: date | None = None) -> ClauseProof:
+    def evaluate(self, rule_no: int, rule_text: str, *, today: date | None = None) -> ClauseProof:
         required = PSW_RULE_FIELDS[rule_no]
         if _STAMP.intersection(required):
             first = {field: description for field, description in required.items() if field in _STAMP}
@@ -304,6 +339,8 @@ class _Objects:
             first = {field: text for field, text in required.items() if not field.startswith("authorization_")}
         self.read(self.warrants, first)
         self.bind_sources()
+        if rule_no in {8, 9, 10}:
+            self.confirm_marks(self.warrants, first)
         forms = [pages for pages in self.forms(rule_no) if not self.ambiguous.intersection(pages)]
         authorization = None
         if rule_no == 3 and any(prove_psw_company_stamp(self.fields(pages), rule_text=rule_text, point_id="stamp").status == "NG" for pages in forms):
@@ -316,7 +353,7 @@ class _Objects:
         elif rule_no == 5:
             # A missing stamp already proves this form fails. An unexamined signature remains an explicit gap.
             pages_to_read = [page for pages in forms if prove_psw_observation(rule_no, self.fields(pages), rule_text=rule_text, point_id="signature").status != "NG" for page in pages]
-            if signature_image_only:
+            if not self.policy.typed_signature:
                 from .pdf_field_region import empty_signature_image_region
 
                 with fitz.open(self.audit.file_url) as document:
@@ -338,7 +375,7 @@ class _Objects:
                                 "签字栏内没有签名图片或手写图形。",
                                 visual=False,
                             )
-            description = SIGNATURE_IMAGE_DESCRIPTION if signature_image_only else required["authorized_signature_present"]
+            description = SIGNATURE_IMAGE_DESCRIPTION if not self.policy.typed_signature else required["authorized_signature_present"]
             self.read(pages_to_read, {"authorized_signature_present": description})
         elif rule_no in {8, 9, 10}:
             branch = "approved_checked" if rule_no == 8 else "conditional_checked"
@@ -346,15 +383,19 @@ class _Objects:
             remaining = {field: text for field, text in required.items() if field not in first}
             if rule_no in {9, 10}:
                 # Date and comments share the conditional-approval read. Each clause uses only its own field.
-                remaining = {field: PSW_RULE_FIELDS[number][field] for number, field in ((9, "approval_date"), (10, "comments_present"))}
+                comment_slot = "右侧或紧邻下方" if self.policy.comment_below else "右侧"
+                remaining = {
+                    "approval_date": PSW_RULE_FIELDS[9]["approval_date"],
+                    "comments_present": f"只观察“补充评论”字段{comment_slot}的填写区。有文字（含/）为true，所需填写区均明确空白为false；其他栏的标题或文字不算，无法定位填写区为null。",
+                }
             self.read(selected_pages, remaining)
+            if rule_no == 8:
+                self.confirm_marks(selected_pages, remaining)
         self.bind_sources()
-        return self.aggregate(rule_no, rule_text, date_policy, authorization, today=today)
+        return self.aggregate(rule_no, rule_text, authorization, today=today)
 
 
-def prove_psw_pdf_rule(
-    audit: AuditInput, rule_no: int, *, rule_text: str, cache: dict, date_policy: PswDatePolicy = "required_date", signature_image_only: bool = False, today: date | None = None
-) -> ClauseProof:
+def prove_psw_pdf_rule(audit: AuditInput, rule_no: int, *, rule_text: str, cache: dict, policy: PswPolicy, today: date | None = None) -> ClauseProof:
     """Evaluate all PDF objects through one source-located scope boundary."""
     from audit.engine.checkers.visual_facts import _source_identity
 
@@ -362,16 +403,16 @@ def prove_psw_pdf_rule(
     if path.suffix.lower() != ".pdf" or not path.is_file():
         raise VisualFactsUnavailable("未取得本轮 PDF 原件。")
     digest = _source_identity(audit, cache)
-    key = ("psw_objects", audit.audit_id, digest, signature_image_only)
+    key = ("psw_objects", audit.audit_id, digest, policy)
     if key not in cache:
-        cache[key] = _Objects(audit, digest, cache)
+        cache[key] = _Objects(audit, digest, cache, policy)
     objects = cache[key]
     # Single and multiple PDF warrants use the same object/source boundary.
     from documents.ocr.env import ocr_policy_identity
 
     identity = ("ocr_policy", audit.audit_id)
-    policy = ocr_policy_identity()
-    if identity in cache and cache[identity] != policy:
+    ocr_policy = ocr_policy_identity()
+    if identity in cache and cache[identity] != ocr_policy:
         raise ValueError("OCR configuration changed during the audit")
-    cache[identity] = policy
-    return objects.evaluate(rule_no, rule_text, date_policy, signature_image_only=signature_image_only, today=today)
+    cache[identity] = ocr_policy
+    return objects.evaluate(rule_no, rule_text, today=today)

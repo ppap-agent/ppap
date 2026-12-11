@@ -9,6 +9,7 @@ from pathlib import Path
 import fitz
 import pytest
 from agent.mapping import _checker_finding
+from audit.checker_lib.li.proof_shard_d import LI_PSW
 from audit.contracts import AuditInput, AuditResultItem, proof_result_fields
 from audit.engine.checkers.psw_pdf_evidence import located_pdf_observations
 from audit.engine.checkers.psw_scope import _Objects
@@ -22,7 +23,7 @@ VERSION = "frozen-psw-version"
 def native_heading_sources(path):
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     audit = AuditInput(audit_id=VERSION, file_url=str(path), file_metadata={"source_sha256": digest})
-    objects = _Objects(audit, digest, {})
+    objects = _Objects(audit, digest, {}, LI_PSW)
     sources = tuple((args[0], args[1], bool(options.get("visual"))) for args, options in objects.sources if args[0].get("coverage") == "native_document_heading")
     assert {raw["page"] for raw, _, _ in sources} == {1, 6}
     return audit, digest, sources

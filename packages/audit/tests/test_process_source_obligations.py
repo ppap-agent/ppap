@@ -1,6 +1,5 @@
 """Native public-clause counterexamples; visual-substitution tests exercise receipt handling, not model accuracy."""
 
-from functools import cache
 from pathlib import Path
 
 import fitz
@@ -10,8 +9,6 @@ from audit.checker_lib.uaes.fmea import TABLES
 from audit.checkers.uaes.U07.checker import compare_row_values, cover_by_identity_and_keys, cover_by_keys, cover_by_number_and_name, require_citation_and_record
 from audit.checkers.uaes.U16.checker import compare_symbols, cover_groups, require_imprint, require_marks_and_legend
 from audit.contracts import AuditInput, GroupContextInput
-from audit.evidence import resolve
-from audit.models import PdfPage
 from audit.presets import preset_rule
 from audit.proofs import ClauseProof
 from documents.original import Original
@@ -36,27 +33,7 @@ def checked(clause, path, context=None):
         if version := (item.file_metadata or {}).get("file_version_id"):
             paths[version] = Path(item.file_url)
 
-    @cache
-    def snapshot(version):
-        return Original(version, paths[version]).snapshot
-
-    def original_text(version, locator):
-        if isinstance(locator, PdfPage):
-            if locator.region is None:
-                pages = snapshot(version)["pages"]
-                return pages[locator.page - 1]["text"] if locator.page <= len(pages) else None
-            with fitz.open(paths[version]) as document:
-                if locator.page > len(document):
-                    return None
-                page = document[locator.page - 1]
-                page.set_rotation(0)
-                left, top, right, bottom = locator.region
-                bounds = fitz.Rect(left or 0, top or 0, page.rect.width if right is None else right, page.rect.height if bottom is None else bottom)
-                return page.get_text(clip=bounds) if not bounds.is_empty and page.rect.contains(bounds) else None
-        observed = resolve(snapshot(version), locator)
-        return "\n".join(observed.values) if observed.known else None
-
-    verified = ProofChecker.verify_clause_proof(proof, target_version=path.name, allowed_versions=paths, rule_text=rule.text, text_reader=original_text)
+    verified = ProofChecker.verify_clause_proof(proof, target_version=path.name, allowed_versions=paths, rule_text=rule.text, text_reader=proof_text_reader(paths))
     assert verified.ok, verified.errors
     return result
 

@@ -4,12 +4,76 @@ from __future__ import annotations
 
 import functools
 import math
+import unicodedata
 from bisect import bisect_left, bisect_right
 from pathlib import Path
 from typing import Any
 
 from documents.read_limits import ReadLimits, within
 from documents.table.address import ref
+
+# A path whose every segment is horizontal or vertical is a table ruling, cell border,
+# underline or shading; anything else (a slanted stroke, a curve) is a mark. A segment
+# counts as horizontal/vertical when it leaves the axis by at most 0.5 pt or by 1 degree
+# (producers emit long rulings slightly skewed; a drawn mark is clearly slanted).
+_RULING_AXIS_TOLERANCE = 0.5
+_RULING_AXIS_SLOPE = math.tan(math.radians(1.0))
+
+
+def is_table_ruling(drawing: dict[str, Any]) -> bool:
+    """True for a path made only of axis-aligned lines and rectangles (grid, borders, shading)."""
+    for item in drawing.get("items") or ():
+        operator = item[0]
+        if operator == "re":
+            continue
+        if operator == "l":
+            segments = [(item[1], item[2])]
+        elif operator == "qu":
+            quad = item[1]
+            segments = [(quad.ul, quad.ur), (quad.ur, quad.lr), (quad.lr, quad.ll), (quad.ll, quad.ul)]
+        else:
+            return False
+        if not all(_axis_aligned(start, end) for start, end in segments):
+            return False
+    return True
+
+
+def _axis_aligned(start: Any, end: Any) -> bool:
+    short, long = sorted((abs(float(end.x) - float(start.x)), abs(float(end.y) - float(start.y))))
+    return short <= max(_RULING_AXIS_TOLERANCE, _RULING_AXIS_SLOPE * long)
+
+
+def native_form_text(page: Any) -> str | None:
+    """Read an unrotated native text form only when its graphics are explained by its grid and writing lines."""
+    import fitz
+    from pymupdf.table import DEFAULT_SNAP_TOLERANCE
+
+    text = page.get_text()
+    if not text.strip() or any(unicodedata.category(c) in {"Co", "Cn"} or c == "�" for c in text):
+        return None
+    if page.rotation or page.cropbox_position != fitz.Point(0, 0) or page.get_image_info() or page.first_annot or page.first_widget:
+        return None
+    if any(kind == "fill-shade" for kind, _ in page.get_bboxlog()):
+        return None
+    paths = page.get_drawings()
+    if not paths:
+        return text
+
+    cells = [cell for table in page.find_tables(paths=paths).tables for cell in table.cells if cell]
+    for path in paths:
+        if not path["items"] or not is_table_ruling(path):
+            return None
+        if len(path["items"]) == 1 and path["items"][0][0] == "re" and all(color is None or min(color) == 1 for color in (path["color"], path["fill"])):
+            continue
+        # Coloured blocks and marks inside cells can carry information even when drawn with straight edges.
+        box = path["rect"]
+        if not cells or max(min(box.width, box.height), path.get("width") or 0) > DEFAULT_SNAP_TOLERANCE:
+            return None
+        if box.width <= DEFAULT_SNAP_TOLERANCE and box.height <= DEFAULT_SNAP_TOLERANCE:
+            return None
+        if box.height > box.width and not any(any(abs(x - (box.x0 + box.x1) / 2) <= DEFAULT_SNAP_TOLERANCE for x in (cell[0], cell[2])) and cell[1] <= box.y1 and cell[3] >= box.y0 for cell in cells):
+            return None
+    return text
 
 
 def _finite(value: Any) -> bool:
