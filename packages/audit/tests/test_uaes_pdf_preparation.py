@@ -2,7 +2,7 @@
 
 import fitz
 import pytest
-from audit.checker_core import ProofChecker
+from audit.checker_core import ProofChecker, proof_text_reader
 from audit.checkers.uaes.U08.checker import clause_1
 from audit.presets import preset_rule
 from audit.proofs import ClauseProof, ScopeDefect, Undetermined, UnreadGap, Violated
@@ -20,8 +20,9 @@ def verified(item, original):
 
 
 # None: the resource cell holds only a drawn circle, which converts to an empty cell.
+@pytest.mark.parametrize("heading", ["设备/工装", "生产设备"])
 @pytest.mark.parametrize("last_resource,expected", [("设备2", "PASS"), ("", "NG"), (None, "UNABLE")])
-def test_uaes_reads_all_native_pdf_continuation_pages(tmp_path, last_resource, expected):
+def test_uaes_reads_all_native_pdf_continuation_pages(tmp_path, heading, last_resource, expected):
     path = tmp_path / "control-plan.pdf"
     with fitz.open() as document:
         for index, resource in enumerate(("设备1", last_resource)):
@@ -35,7 +36,7 @@ def test_uaes_reads_all_native_pdf_continuation_pages(tmp_path, last_resource, e
             cells = (
                 (40, 45, "Control Plan"),
                 (30, 85, "工序名称/操作描述"),
-                (180, 85, "设备/工装"),
+                (180, 85, heading),
                 (330, 85, "评价/测量技术"),
                 (30, 130, f"工序{index + 1}"),
                 (180, 130, resource),
@@ -54,7 +55,7 @@ def test_uaes_reads_all_native_pdf_continuation_pages(tmp_path, last_resource, e
     if expected == "NG":
         # The blank operation is on the continuation page, not the first.
         assert "工序2" in result.suggestions and "工序1" not in result.suggestions
-        # A converted page has no native cell range to cite: the defect stands on the cells read, and the diagnosis is left open.
+        # A step can be proved blank on the continuation page even when other steps still need review.
         (defect,) = [outcome.defect for outcome in proof.outcomes if isinstance(outcome, Violated)]
         assert isinstance(defect, ScopeDefect) and defect.sources and defect.scope.is_complete
         assert any(isinstance(outcome, Undetermined) for outcome in proof.outcomes)
@@ -128,3 +129,44 @@ def test_unresolved_graphic_control_cell_does_not_hide_plain_row_without_spc(tmp
     assert checked.ok, checked.errors
     assert "其中1行" in item.suggestions and "另有待核实项" in item.suggestions
     assert any(source.excerpt == "卡尺检查" and source.file_version_id == "cp-proof" for source in item.evidence.sources)
+
+
+@pytest.mark.parametrize(("other_heading", "expected"), [("设备/工装", "PASS"), ("检验编号", "NG"), (None, "UNABLE")])
+def test_only_a_readable_native_heading_can_rule_out_the_other_resource_column(tmp_path, other_heading, expected):
+    path = tmp_path / "production-resources.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=600, height=220)
+        for y in (20, 60, 100, 160):
+            page.draw_line((20, y), (580, y))
+        for x in (20, 580):
+            page.draw_line((x, 20), (x, 160))
+        for x in (180, 310, 440):
+            page.draw_line((x, 60), (x, 160))
+        for x, y, text in [
+            (35, 45, "Control Plan"),
+            (35, 85, "工序名称/操作描述"),
+            (195, 85, other_heading),
+            (325, 85, "生产设备"),
+            (455, 85, "评价/测量技术"),
+            (35, 130, "电镀"),
+            (195, 130, "产线"),
+            (455, 130, "目视"),
+        ]:
+            if text:
+                page.insert_text((x, y), text, fontname="china-s", fontsize=11)
+        if other_heading is None:
+            page.draw_circle((240, 80), 9)
+        pdf.save(path)
+    result = clause_1(Original("plan", path))
+    assert result.status == expected, result.suggestions
+    proof = verified(result, Original("plan", path))
+    checked = ProofChecker.verify_clause_proof(
+        proof, target_version="plan", allowed_versions={"plan"}, rule_text=preset_rule("UAES", "U08").clauses[0].text, text_reader=proof_text_reader({"plan": path})
+    )
+    assert checked.ok, checked.errors
+    if expected == "NG":
+        (failure,) = [outcome.defect for outcome in proof.outcomes if isinstance(outcome, Violated)]
+        assert any(s.locator.kind == "pdf_page" and s.locator.region is not None for s in failure.sources)
+        assert {(s.locator.row, s.locator.column) for s in failure.sources if s.locator.kind == "pdf_cell"} >= {(3, 1), (3, 3)}
+    elif expected == "UNABLE":
+        assert all(isinstance(point, UnreadGap) for point in proof.proof_points())

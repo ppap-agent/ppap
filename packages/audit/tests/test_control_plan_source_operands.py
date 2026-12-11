@@ -187,10 +187,9 @@ def test_capability_diagnosis_is_incomplete_when_a_mark_cell_has_no_text(tmp_pat
     assert complete(verified(item, p)) is whole
 
 
-@pytest.mark.parametrize(("collide", "expected"), [(False, "PASS"), (True, "UNABLE")])
-def test_independent_header_values_have_disjoint_original_slots(tmp_path, collide, expected):
+def _header_and_history_plan(tmp_path, *, collide=False):
     top = [(None, "控制计划编号") if collide else ("控制计划编号", "CP-027"), ("供应商名称", "乙方")]
-    p = plan(
+    return plan(
         tmp_path,
         *top,
         ("供应商代码", "V100"),
@@ -204,9 +203,38 @@ def test_independent_header_values_have_disjoint_original_slots(tmp_path, collid
         ("车削", "量规"),
         extra=("变更履历", [("变更日期", "修改说明"), ("2025-05-20", "首次发行")]),
     )
+
+
+@pytest.mark.parametrize(("collide", "expected"), [(False, "PASS"), (True, "UNABLE")])
+def test_independent_header_values_have_disjoint_original_slots(tmp_path, collide, expected):
+    p = _header_and_history_plan(tmp_path, collide=collide)
     d = book(tmp_path / "sheet.xlsx", "图纸", [PART, ("项目", "TH"), ("零件名称", "弹簧"), ("审核日期", "2025-05-18")])
     item = cp.clause_6(p, batch(图纸=d))
     assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(("kind", "expected"), [("未知", "PASS"), ("Unknown", "PASS"), ("未知类型", "PASS"), ("客户专用报告", "NG")])
+def test_explicitly_unidentified_peer_is_read_before_proving_a_missing_drawing(tmp_path, kind, expected):
+    p = _header_and_history_plan(tmp_path)
+    d = book(tmp_path / "peer.xlsx", "图纸", [PART, ("项目", "TH"), ("零件名称", "弹簧"), ("审核日期", "2025-05-18")])
+    group = batch(**{kind: d})
+    item = cp.clause_6(p, group)
+    assert item.status == expected
+    proof = verified(item, p, group)
+    if expected == "PASS":
+        assert any(source.file_version_id == d.stem for source in proof.cited_sources())
+    else:
+        assert any(isinstance(point, SupplyDefect) for point in proof.proof_points())
+
+
+@pytest.mark.parametrize(("kind", "expected"), [("未知", "UNABLE"), (None, "UNABLE"), ("图纸", "UNABLE"), ("客户专用报告", "NG")])
+def test_unavailable_frozen_peer_cannot_prove_the_drawing_was_not_submitted(tmp_path, kind, expected):
+    p = _header_and_history_plan(tmp_path)
+    group = GroupContextInput(unavailable_files={"peer": kind})
+    item = cp.clause_6(p, group)
+    assert item.status == expected
+    proof = verified(item, p, group)
+    assert any(isinstance(point, SupplyDefect) for point in proof.proof_points()) == (expected == "NG")
 
 
 def test_unrecognised_history_records_are_not_reported_as_complete(tmp_path):
