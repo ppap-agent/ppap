@@ -2568,6 +2568,49 @@ def test_a_review_whose_node_cannot_complete_keeps_what_it_wrote_and_only_comple
         assert len(keys) == 3 and len(set(keys)) == 3
 
 
+def test_reading_a_native_completion_settles_only_the_saved_review_on_its_original_visit(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        round_id = space.handed_round(passed=True)
+        host.node_refusals["sqe_review", "confirm"] = (400, 20038, "Param missing", "评审结论(field_r1) required")
+        assert space.confirm(items=[]).json()["review"]["state"] == "node_pending"
+        node = host.node("sqe_review")
+        visit = node["actual_begin_time"]
+        saved = space.stored_review(round_id)
+        writes, calls = len(host.item_writes), len(host.node_calls)
+        charged = space.charged()
+
+        # A saved personal confirmation cannot establish that the whole node finished.
+        node["sub_status"] = [{"owner": space.sqe_key, "status": 1, "checked_time": visit}]
+        assert space.summary("node_handin")["review"]["state"] == "node_pending"
+        finished = datetime.now(timezone.utc).isoformat()
+        node.update(status=3, actual_finish_time=finished, actual_begin_time=finished)
+        assert space.summary("node_handin")["review"]["state"] == "completion_unverified"
+        assert space.review().json()["review"]["state"] == "completion_unverified"
+        assert space.confirm().status_code == 409
+        assert space.stored_review(round_id)["state"] == "node_pending"
+
+        node["actual_begin_time"] = visit
+        original = host.files[0]
+        host.files[0] = {**original, "uid": "different-source"}
+        assert space.summary("node_handin")["evidence_limited"]
+        assert space.stored_review(round_id)["state"] == "node_pending"
+        host.files[0] = original
+        host.files.append({**original, "uid": "additional-source"})
+        assert space.summary("node_handin")["materials"]["changed"]
+        assert space.stored_review(round_id)["state"] == "node_pending"
+        host.files.pop()
+
+        # The reader sees the same completed visit and the same sources as the original SQE.
+        assert space.summary("node_handin")["review"]["state"] == "done"
+        assert space.review().json()["review"] == {"decision": "approved", "state": "done", "reason": None}
+        settled = space.stored_review(round_id)
+        assert (settled["id"], settled["reviewer_key"], settled["items"]) == (saved["id"], space.sqe_key, saved["items"])
+        assert settled["steps"]["node"] == saved["steps"]["node"]
+        assert settled["steps"]["observed_completion"] == {"state": "observed", "began_at": visit, "at": finished}
+        assert (len(host.item_writes), len(host.node_calls), space.charged()) == (writes, calls, charged)
+
+
 def test_a_review_feishu_project_turned_down_leaves_the_round_as_it_was_and_is_given_anew_in_its_row(auth_store_factory, monkeypatch):
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         host = space.host

@@ -13,11 +13,14 @@ transaction. Rows are read by round, never by the request's id, which changes wh
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from product.meego import sources_visible
 from product.meego_review import returned_items
+from product.meego_writeback import DONE
 from product.store.meego_writebacks import kept_materials
 
 # A review in one of these states is being carried out: a new request only goes on with it.
@@ -57,6 +60,7 @@ def open(
     round_id: str,
     object_ref: str,
     node_key: str,
+    node_began_at: datetime | None,
     reviewer_user_id: str,
     reviewer_key: str,
     content: dict,
@@ -69,15 +73,18 @@ def open(
     or answers what became of it. A 'failed' review is written anew in its row, under this request's id, with no
     receipts. A request id that already names another round's review is refused (``invalid_review_request``).
     """
-    values = (tenant_id, round_id, object_ref, node_key, reviewer_user_id, reviewer_key, content["decision"], Jsonb(content["items"]), content.get("category"), content.get("deadline"))
+    steps = {}
+    if node_began_at and content["decision"] != "rejected":
+        steps["node"] = {"state": "pending", "began_at": node_began_at.isoformat()}
+    values = (tenant_id, round_id, object_ref, node_key, reviewer_user_id, reviewer_key, content["decision"], Jsonb(content["items"]), content.get("category"), content.get("deadline"), Jsonb(steps))
     named = conn.execute("SELECT round_id::text FROM product.meego_reviews WHERE id = %s", (review_id,)).fetchone()
     if named is not None and named[0] != str(round_id):
         raise ValueError("invalid_review_request")
     created = _one(
         conn,
         f"""INSERT INTO product.meego_reviews
-            (id, tenant_id, round_id, object_ref, node_key, reviewer_user_id, reviewer_key, decision, items, category, deadline, state)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'writing')
+            (id, tenant_id, round_id, object_ref, node_key, reviewer_user_id, reviewer_key, decision, items, category, deadline, steps, state)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'writing')
             ON CONFLICT (round_id) DO NOTHING RETURNING {_COLUMNS}""",
         (review_id, *values),
     )
@@ -93,7 +100,7 @@ def open(
         conn,
         f"""UPDATE product.meego_reviews
             SET id = %s, object_ref = %s, node_key = %s, reviewer_user_id = %s, reviewer_key = %s, decision = %s, items = %s, category = %s, deadline = %s,
-                state = 'writing', reason_code = NULL, steps = '{{}}'::jsonb, created_at = now(), closed_at = NULL
+                steps = %s, state = 'writing', reason_code = NULL, created_at = now(), closed_at = NULL
             WHERE tenant_id = %s AND round_id = %s AND state = 'failed' RETURNING {_COLUMNS}""",
         (review_id, *values[2:], tenant_id, round_id),
     )
@@ -116,6 +123,29 @@ def close(conn, round_id: str, state: str, reason: str | None = None) -> None:
         "UPDATE product.meego_reviews SET state = %s, reason_code = %s, closed_at = CASE WHEN %s THEN now() END WHERE round_id = %s",
         (state, reason, state in ENDED, round_id),
     )
+
+
+def observe_completion(conn, row: dict, node: dict | None) -> bool:
+    """Settle the saved decision under the item lock if its original node visit has since finished.
+
+    The caller verified the latest round and its source files. Preserve the original node attempt and record
+    the platform fact separately: the reader did not sign, and the person who finished the node is unknown.
+    """
+    if not node or node["state"] != "done" or node["key"] != row["node_key"] or row["decision"] not in {"approved", "conditional"} or row["state"] not in IN_HAND:
+        return False
+    steps = row["steps"] or {}
+    attempt = steps.get("node") or {}
+    began, finished = node["began_at"], node["finished_at"]
+    if not began or not finished or finished < began or finished < row["created_at"] or attempt.get("began_at") != began.isoformat():
+        return False
+    if attempt.get("state") not in {"attempting", "refused", "unknown"}:
+        return False
+    needed = ("fields", "checks", "upload") if row["decision"] == "conditional" else ("fields", "checks")
+    if not all((steps.get(step) or {}).get("state") in DONE for step in needed):
+        return False
+    note(conn, row["round_id"], "observed_completion", {"state": "observed", "began_at": began.isoformat(), "at": finished.isoformat()})
+    close(conn, row["round_id"], "done")
+    return True
 
 
 def latest(conn, tenant_id: str, object_ref: str) -> dict | None:

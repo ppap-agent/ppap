@@ -33,7 +33,9 @@ test('each state is one sentence with at most one action, first match wins', () 
     // The supplier is told how many items wait for SQE, never what they say.
     ['handed in, items waiting for SQE', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '待审核', round, review: { pending: 2, decision: null, state: null } }), '已递交，有 2 项待 SQE 判断。', null, '待审核'],
     ['handed in, the count from the round', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '待审核', round: { ...round, check_items: 1 } }), '已递交，有 1 项待 SQE 判断。', null, '待审核'],
-    ['handed in, SQE confirmed', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '待审核', round, review: { pending: 2, decision: 'conditional', state: 'done' } }), '已递交。SQE 的评审结果：条件认可。', null, '待审核'],
+    ['handed in, SQE confirmed', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '待审核', round, review: { pending: 2, decision: 'conditional', state: 'done' } }), '已递交。SQE 的评审结果：条件认可。评审节点已完成。', null, '待审核'],
+    ['handed in, the review node is pending', summary({ node: { id: 'n', state: 'done' }, round, review: { pending: 0, decision: 'approved', state: 'node_pending' } }), '已递交。SQE 的评审结果：完全认可。评审节点尚未完成。', null, null],
+    ['completed node with an unverified visit', summary({ node: { id: 'n', state: 'done' }, round, review: { pending: 0, decision: 'approved', state: 'completion_unverified' } }), '飞书中的评审节点已完成。本轮 SQE 决定已保存，尚无法确认这次节点完成对应本轮决定。', null, null],
     ['handed in, files changed since', summary({ node: { id: 'n', state: 'done' }, round, voided: { cause: 'materials' }, review: { pending: 2, decision: null, state: null } }), '已递交。递交之后文件改过，结论已作废，SQE 确认时只能退回。', null, null],
     ['work item ended', summary({ work_item: { ended: true }, field_conclusion: '不符合', round }), '工作项已结束。', null, '不符合'],
     ['blocked', summary(blocked('meego_space_not_configured')), words.meego_space_not_configured, null, null],

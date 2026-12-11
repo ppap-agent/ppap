@@ -25,7 +25,7 @@ export type Form = {
   /** The fields an added item may point to. */
   fields?: { field_key: string; name: string }[];
 };
-export type ReviewState = 'writing' | 'node_pending' | 'done' | 'returned' | 'failed' | 'unknown';
+export type ReviewState = 'writing' | 'node_pending' | 'completion_unverified' | 'done' | 'returned' | 'failed' | 'unknown';
 export type Outcome = { decision: Stance | null; state: ReviewState; reason: { code: string; message: string | null } | null };
 export type ReviewRead = {
   /** Fields with files PPAP has no rules for: theirs to look at. */

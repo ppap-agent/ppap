@@ -12,7 +12,7 @@ import {
   ADDED_LIMIT, byFile, DECISION_LABELS, emptyDraft, forecast, missing, payload, result, STANCE_LABELS, STANCES, WORDS_LIMIT,
   type Added, type Choice, type Draft, type Outcome, type ReviewItem, type ReviewRead, type Stance,
 } from './review';
-import { tagOf, type View } from './status';
+import { tagOf, UNVERIFIED_REVIEW, type View } from './status';
 
 const { Text, Paragraph } = Typography;
 
@@ -168,6 +168,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
   const retry = <Button theme="solid" type="primary" block={at === 'full'} disabled={busy} loading={busy} onClick={() => void send(true)}>再试一次</Button>;
 
   // After the click: where the confirmation stands. The summary read next changes what this node shows.
+  if (settled?.state === 'completion_unverified') return said({ tag, text: UNVERIFIED_REVIEW, tone: 'warning', spinning: false });
   if (settled?.state === 'done') {
     return said({ tag, text: `已确认：${settled.decision ? DECISION_LABELS[settled.decision] : '已完成'}，本节点已完成。`, tone: 'muted', spinning: false });
   }

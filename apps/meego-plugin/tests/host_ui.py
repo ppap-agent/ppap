@@ -415,6 +415,29 @@ def test_a_node_handed_in_or_an_ended_work_item_is_read_only(browser, dist, stat
         page.close()
 
 
+@pytest.mark.parametrize(
+    ("state", "message"),
+    [
+        ("node_pending", "已递交。SQE 的评审结果：完全认可。评审节点尚未完成。"),
+        ("done", "已递交。SQE 的评审结果：完全认可。评审节点已完成。"),
+        ("completion_unverified", "飞书中的评审节点已完成。本轮 SQE 决定已保存，尚无法确认这次节点完成对应本轮决定。"),
+    ],
+)
+def test_supplier_reads_the_saved_decision_and_native_completion_without_signing(browser, dist, state, message):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        case.handed_in(review={"pending": 0, "decision": "approved", "state": state})
+        case.open()
+        card = control(page)
+        expect(card.get_by_role("status")).to_have_text(message)
+        expect(actions(card)).to_have_count(0)
+        assert not case.confirmations
+        case.checked()
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize("in_flight", [False, True])
 def test_files_changed_after_the_round_ask_for_a_new_submission(browser, dist, in_flight):
     page = host_page(browser, 320)

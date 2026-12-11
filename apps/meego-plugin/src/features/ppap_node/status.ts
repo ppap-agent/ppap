@@ -147,6 +147,7 @@ export type View = {
 export type Reason = (code: string | null | undefined, message?: string | null) => string;
 
 export const UNCONFIRMED = '没有确认 PPAP 收到这次提交，请再点一次。';
+export const UNVERIFIED_REVIEW = '飞书中的评审节点已完成。本轮 SQE 决定已保存，尚无法确认这次节点完成对应本轮决定。';
 const NOT_READ = '暂时读不到飞书项目，请稍后再点「刷新」。';
 const SETTLED = new Set(['符合', '待审核', '人工放行']);
 // Blocks a later state words better than its reason: work under way, an ended node or work item, no files.
@@ -218,8 +219,9 @@ function held(summary: Summary, reason: Reason): string {
 /** The node the files were handed in from, completed: where the round stands with SQE. */
 function handed(summary: Summary): string {
   if (filesChanged(summary)) return '已递交。递交之后文件改过，结论已作废，SQE 确认时只能退回。';
+  if (summary.review?.state === 'completion_unverified') return UNVERIFIED_REVIEW;
   const result = decided(summary);
-  if (result) return `已递交。SQE 的评审结果：${result}。`;
+  if (result) return `已递交。SQE 的评审结果：${result}。评审节点${summary.review?.state === 'done' ? '已完成' : '尚未完成'}。`;
   const pending = waiting(summary);
   return pending > 0 ? `已递交，有 ${pending} 项待 SQE 判断。` : '已递交。';
 }
@@ -372,6 +374,7 @@ export function glance(summary: Summary, reason: Reason): View {
   const done = handin?.state === 'done';
   if (filesChanged(summary)) return quiet(done ? `${k}：递交之后文件改过，结论已作废，等评审节点的负责人退回。` : `${k}：文件改过，等供应商重新提交。`);
   const tag = tagOf(summary);
+  if (review?.state === 'completion_unverified') return quiet(UNVERIFIED_REVIEW, { tag });
   const result = decided(summary);
   if (result) return quiet(review?.state === 'done' ? `${k}：SQE 已确认，${result}。` : `${k}：SQE 已表态（${result}），评审节点还没完成。`, { tag });
   const n = round.supplier_items ?? 0;
