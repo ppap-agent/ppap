@@ -613,10 +613,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     # what this person read. The check reads the work item as the round's writers and decides.
                     meego_writebacks.queue_void(conn, tenant_id, handed["round_id"], meego_writebacks.MATERIALS, asked=seen_key(facts["current"]))
         mode = meego_review.mode(flow, node_id, user_key, handed)
-        if mode == "readonly" and reviewing is not None and me is not None and me["key"] == reviewing["node_key"] and user_key in me["owners"]:
-            # A review not yet carried to its end stays its node's owner's to carry on, whatever its first steps did
-            # to the round (a rejection marks it returned before the node is rolled back).
-            mode = "confirm"
+        if reviewing is not None and mode != "submit":
+            # A partial review belongs to the person who decided, in the node where they decided. The original
+            # reviewer can recover a rejection even after its first step marked the round returned.
+            resume = me is not None and me["key"] == reviewing["node_key"] and user_key == reviewing["reviewer_key"] and user_key in me["owners"]
+            mode = "confirm" if resume else "readonly"
         state = (me or {}).get("state")
         audited = [file for file in listed["files"] if not file["reference"]]
         key = (handed or {}).get("node_key")
@@ -978,7 +979,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 # The round's items as kept once computed: its node may be handed in before its last comment is written.
                 kept = meego_writebacks.kept_items(conn, handed["round_id"], written=False)
                 earlier = meego_reviews.previous_rejected(conn, principal.tenant_id, item.object_ref(), user_key, before_round=handed["round_id"])
-        mine = row is not None and row["node_key"] == me["key"]
+        mine = row is not None and row["node_key"] == me["key"] and row["reviewer_key"] == user_key
+        if row is not None and row["state"] in meego_reviews.IN_HAND and not mine:
+            return refuse("review_not_open", 409, SAID["review_not_open"])
         if handed is None or round is None or kept is None or not (found["mode"] == "confirm" or mine):
             return refuse("review_not_open", 409, SAID["review_not_open"])
         sheet, number = kept
@@ -1078,6 +1081,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
         if row is not None and row["state"] in {"done", "returned"}:
             # The request that gave it, sent again after a lost reply, reads what became of it; any other is too late.
+            return answer(row) if row["id"] == request_id else refuse("review_not_open", 409, SAID["review_not_open"])
+        if row is not None and row["state"] in meego_reviews.IN_HAND and body.keys() & {"items", "added", "category", "deadline", "note"}:
+            # A replay reads its receipt. A fresh decision from an older form must not execute the saved one.
+            # The control sends no new decision when its reviewer explicitly resumes an incomplete operation.
             return answer(row) if row["id"] == request_id else refuse("review_not_open", 409, SAID["review_not_open"])
         if row is None or row["state"] not in meego_reviews.IN_HAND:
             if view["found"]["mode"] != "confirm":

@@ -2410,6 +2410,10 @@ def test_a_review_whose_node_cannot_complete_keeps_what_it_wrote_and_only_comple
         round_id = space.handed_round(unable=1)
         [item] = space.review().json()["items"]
         # The review node's own form has a required field the SQE left empty.
+        host.node("sqe_review")["owners"].append(space.admin_key)
+        host.nodes.append({**host.node("sqe_review"), "id": "node_parallel", "state_key": "parallel"})
+        host.connections.append({"source_state_key": "handin", "target_state_key": "parallel"})
+        assert space.review(who=space.admin_key, headers=space.admin).status_code == 200
         host.node_refusals[("sqe_review", "confirm")] = (400, 20038, "Param missing", "评审结论(field_r1) required")
         request_id = str(uuid.uuid4())
         first = space.confirm(request_id, items=[{"key": item["key"], "stance": "approved"}])
@@ -2422,10 +2426,20 @@ def test_a_review_whose_node_cannot_complete_keeps_what_it_wrote_and_only_comple
         assert (shown["mode"], shown["review"]) == ("confirm", {"pending": 1, "decision": "approved", "state": "node_pending"})
         assert space.review().json()["review"] == pending
 
-        # Asked again while the field is still empty, whatever the body now says: only the node is asked, and the
-        # review stays the one given.
         writes, calls = len(host.item_writes), len(host.node_calls)
-        again = space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "改主意了"}])
+        # A co-owner and the signer in a parallel successor see the pending decision, with nothing to resume.
+        for node_id, who, headers in (("node_review", space.admin_key, space.admin), ("node_parallel", space.sqe_key, space.sqe)):
+            assert space.summary(node_id, who=who, headers=headers)["mode"] == "readonly"
+            assert space.review(node_id, who=who, headers=headers).status_code == 409
+            refused = client.post(ITEM + "/review", json={"request_id": request_id, "node_id": node_id, "expected_round_id": round_id}, headers=headers)
+            assert (refused.status_code, refused.json()["error"]) == (409, "review_not_open")
+        # A second open form can't send a new decision that quietly executes the earlier approval.
+        changed = space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "改主意了"}])
+        assert (changed.status_code, changed.json()["error"]) == (409, "review_not_open")
+        assert space.confirm(request_id, items=[{"key": item["key"], "stance": "approved"}]).json() == {"review": pending}
+        assert len(host.item_writes) == writes and len(host.node_calls) == calls
+        # Explicitly resuming in the original node only tries the pending step.
+        again = space.confirm()
         assert again.json() == {"review": pending}
         assert len(host.item_writes) == writes and len(host.node_calls) == calls + 1 and host.node("handin")["status"] == 3
         assert space.stored_review(round_id)["id"] == request_id
@@ -2438,6 +2452,7 @@ def test_a_review_whose_node_cannot_complete_keeps_what_it_wrote_and_only_comple
         assert len(host.item_writes) == writes and len(host.node_calls) == calls + 2 and host.node("sqe_review")["status"] == 3
         kept = space.stored_review(round_id)
         assert (kept["id"], kept["state"], kept["reason_code"]) == (request_id, "done", None)
+        assert kept["steps"]["node"]["by"] == space.sqe_key and host.node("parallel")["status"] == 2
         # Each click asked Feishu Project under a key of its own: a refused completion is not taken for the next.
         keys = [key for who, what, key in host.idempotency if what == "node:sqe_review:confirm"]
         assert len(keys) == 3 and len(set(keys)) == 3
