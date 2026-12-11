@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
@@ -13,6 +14,7 @@ from typing import Any
 
 from documents.excel import ExcelLoadError
 from documents.files.text_rows import pdf_page_text, scanned_pages
+from documents.table.address import col_number, ref
 from fitz import FileDataError
 
 from audit.checker_lib.uaes.control_plan import PlanFacts, operation_owners
@@ -26,6 +28,8 @@ from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.fact_questions import FIELD_LIMIT, PROMPT_LIMIT, FactQuestion
+from audit.models import public_locator
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.quantity_ir import TextAt, parse_spec, parse_split_spec
@@ -302,6 +306,10 @@ class PlanRow:
     # When copies of the plan in several suite files write different gauge numbers on this row: each number written
     # and the files writing it. Not knowing which copy is wrong, each number counts as one gauge (product owner, 2026-12-06).
     copy_numbers: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # Where each copy writes that number: the 量具编号 cells, number -> places.
+    copy_places: dict[str, tuple[Place, ...]] = field(default_factory=dict)
+    # The 零件号 fields of this row's copies in the suite's other files: a part number is changed in every copy.
+    copy_parts: tuple[Place, ...] = ()
 
     @property
     def gauge(self) -> str:
@@ -607,6 +615,19 @@ class MsaFacts(TableRead):
                 raise
             return ()
 
+    def plan_part_sites(self, ctx: RuleContext) -> list[tuple[str, EvidenceSource]]:
+        """The part numbers this file's plan rows write (what its own clauses take as each row's 零件号) with their cells:
+        what another document says this file writes."""
+        found: list[tuple[str, EvidenceSource]] = []
+        for row in self.plans(ctx, self.target)[0]:
+            place = row.fields.get("零件号")
+            if place is None or place.cell is None:
+                continue
+            for number in (row.part_number, *row.part_candidates):
+                if _c(number) and _c(number) not in _PLACEHOLDERS | _DECLARED_NA:
+                    found.append((number.strip(), self.facts.cite(*place.cell)))
+        return found
+
     def plan_part(self, ctx: RuleContext, plan) -> str | None:
         """The one part number the same-round control plan states; None when it is not legible."""
         with self.open_item(plan, control_plan):
@@ -616,21 +637,93 @@ class MsaFacts(TableRead):
             except GuardStop:
                 return None
 
-    def column_values(self, item: AuditInput, layout: Any, sheet_name: str, section_name: str, column: str) -> list[str]:
-        """Read this labelled table column, possibly spanning several sheets."""
-        values: list[str] = []
+    def column_values(self, item: AuditInput, layout: Any, sheet_name: str, section_name: str, column: str) -> list[tuple[str, Place]]:
+        """Read this labelled table column, possibly spanning several sheets: each written value with the cell it is in."""
+        values: list[tuple[str, Place]] = []
         with self.open_item(item, layout) as ctx:
             for sheet in Table(ctx).find_sheets(sheet_name, on_missing=Decision.IGNORE):
                 try:
                     section = sheet.section(section_name)
                     for row in section.rows(column):
                         if text := _text(row.value(column)):
-                            values.append(text)
+                            values.append((text, Place.of(f"“{sheet.title}”第{row.row_index}行", sheet, row.row_index, row.columns[column].header_col)))
                 except GuardStop as stop:
                     if stop.decision != Decision.UNABLE:
                         raise
                     self.facts.unread_section(item, sheet, section_name)
         return values
+
+    def question(self, field: str, prompt: str, *cells: Any, span: bool = False) -> FactQuestion | None:
+        """A plain question for the SQE, at the first of ``cells`` (sheet, row, column) or source this file's facts can
+        cite; at the whole file when none can be. With ``span``, at the range covering every one of ``cells`` on that
+        first cell's sheet: a question about several cells points at all of them (one place per question). None when
+        the question is longer than an SQE is asked (the conclusion stands without it). A field longer than a question
+        is identified by (it may carry a long file name) keeps its start and a digest of the whole: still one field per
+        question, never an error in place of the conclusion."""
+        if len(prompt) > PROMPT_LIMIT:
+            return None
+        if len(field) > FIELD_LIMIT:
+            field = f"{field[: FIELD_LIMIT - 17]}:{hashlib.sha256(field.encode()).hexdigest()[:16]}"
+        version = self.doc.file_version_id
+        found: list[dict] = []
+        for cell in cells:
+            try:
+                source = cell if isinstance(cell, EvidenceSource) else self.facts.cite(*cell)
+            except GuardStop as stop:
+                if stop.status != "UNABLE":
+                    raise
+                continue
+            located = json.loads(source.locator)
+            if located.pop("file_version_id", version) != version:
+                continue
+            # A PDF region is shown as its page; only a place the record can publish is kept.
+            if located.get("kind") == "pdf_region" and isinstance(located.get("page"), int):
+                located = {"kind": "pdf_page", "page": located["page"]}
+            located = {key: value for key, value in located.items() if key not in {"bbox", "coordinate_system", "source_sha256", "prepared_sheet", "prepared_cell", "prepared_sha256"}}
+            if public_locator(located) is not None:
+                found.append(located)
+                if not span:
+                    break
+        if not found:
+            return FactQuestion(file_version_id=version, field=field, prompt=prompt, answer_type="text", locator={"kind": "file_version"})
+        first = found[0]
+        cells_here = [re.fullmatch(r"([A-Z]+)(\d+)", located["cell"]) for located in found if located.get("kind") == "xlsx_cell" and located.get("sheet") == first.get("sheet")]
+        if span and first.get("kind") == "xlsx_cell" and len(cells_here) > 1 and all(cells_here):
+            rows, columns = [int(m.group(2)) for m in cells_here if m], [col_number(m.group(1)) for m in cells_here if m]
+            first = {"kind": "xlsx_range", "sheet": first["sheet"], "start": ref(min(rows), min(columns)), "end": ref(max(rows), max(columns))}
+        return FactQuestion(file_version_id=version, field=field, prompt=prompt, answer_type="text", locator=first)
+
+    def report_sources(self, report: Report) -> tuple[EvidenceSource, ...]:
+        """The cells that say what a report is and what it concluded (``cite_report``), as sources."""
+        found: list[EvidenceSource] = []
+        for cell in (*report.identity_cells, *report.result_cells):
+            try:
+                source = cell if isinstance(cell, EvidenceSource) else self.facts.cite(*cell)
+            except GuardStop as stop:
+                if stop.status != "UNABLE":
+                    raise
+                continue
+            if source not in found:
+                found.append(source)
+        sources = (*found, *(source for source in report.pdf_evidence if source not in found))
+        # What a point cites is published evidence of this clause, as ``cite_report`` makes it.
+        self.facts.reads.include(sources)
+        return sources
+
+    def place_sources(self, places: Iterable[Place]) -> tuple[EvidenceSource, ...]:
+        """The cells these places name, each once; a place that cannot be cited is left out."""
+        found: list[EvidenceSource] = []
+        for place in places:
+            try:
+                source = place.source or (self.facts.cite(*place.cell) if place.cell is not None else None)
+            except GuardStop as stop:
+                if stop.status != "UNABLE":
+                    raise
+                continue
+            if source is not None and source not in found:
+                found.append(source)
+        self.facts.reads.include(found)
+        return tuple(found)
 
     def operation_rows(
         self,
@@ -820,6 +913,8 @@ class MsaFacts(TableRead):
         seen: dict[tuple, PlanRow] = {}
         # Per kept row: each readable gauge number its copies write (compacted) -> (as written, files writing it).
         numbers: dict[tuple, dict[str, tuple[str, list[str]]]] = {}
+        places: dict[tuple, dict[str, list[Place]]] = {}
+        parts: dict[tuple, list[Place]] = {}
         for item in self.suite():
             found, tables = self.plans(ctx, item)
             if tables and main is None:
@@ -834,16 +929,28 @@ class MsaFacts(TableRead):
                 kept = seen[key]
                 if (row.part_number, _c(row.values.get("特性名称"))) != (kept.part_number, _c(kept.values.get("特性名称"))):
                     continue  # Not a copy of the kept row.
+                if row is not kept and original_name(item) != original_name(kept.item) and (place := row.fields.get("零件号")) is not None:
+                    parts.setdefault(key, []).append(place)
                 number = _text(row.values.get("量具编号"))
                 if not _c(number) or _c(number) in _PLACEHOLDERS | _DECLARED_NA or UNREADABLE in number:
                     continue
                 files = numbers.setdefault(key, {}).setdefault(_c(number), (number, []))[1]
                 if original_name(item) not in files:
                     files.append(original_name(item))
+                if (place := row.fields.get("量具编号")) is not None:
+                    places.setdefault(key, {}).setdefault(_c(number), []).append(place)
         for key, written in numbers.items():
             if len(written) > 1 and len({name for _, files in written.values() for name in files}) > 1:
                 at = next(i for i, row in enumerate(rows) if row is seen[key])
-                rows[at] = replace(seen[key], copy_numbers={number: tuple(files) for number, files in written.values()})
+                where = places.get(key, {})
+                rows[at] = replace(
+                    seen[key],
+                    copy_numbers={number: tuple(files) for number, files in written.values()},
+                    copy_places={number: tuple(where.get(compacted, ())) for compacted, (number, _files) in written.items()},
+                )
+        for key, found_parts in parts.items():
+            at = next(i for i, row in enumerate(rows) if (_c(row.values.get("序号")), _c(row.gauge)) == key)
+            rows[at] = replace(rows[at], copy_parts=tuple(found_parts))
         return rows, main or self.suite()[0], scanned
 
     def file_gauges(self, ctx: RuleContext, item: Any, void: Callable[[Report], bool] | None = None) -> list[str]:
@@ -1370,6 +1477,8 @@ class MsaFacts(TableRead):
             "header": first.header,
             # Without a part/scope column, the inspected heading is the place to add one.
             "identity_header": heading_sources if not header_labelled and "零件号" not in roles and not any(UNREADABLE in h for s in segments for h in s.headings.values()) else (),
+            # The read heading, where a missing column or a missing gauge row is added; nothing when a heading is unreadable.
+            "heading": heading_sources if not any(UNREADABLE in h for s in segments for h in s.headings.values()) else (),
             "columns": {role: next(s.columns[role] for s in segments if role in s.columns) for role in roles},
             "roles": {*roles, *(("零件号",) if header_parts else ())},
             "item": item,
@@ -1465,7 +1574,9 @@ class MsaFacts(TableRead):
             report.numbers = [value for value in (*equipment, *self.glabel(grid, resources.GAUGE_NUMBER)) if _c(value) and _c(value) not in _PLACEHOLDERS]
             report.unnumbered = bool(equipment) and not report.numbers
         else:
-            report.numbers = [value for value in self.glabel(grid, (*resources.GAUGE_NUMBER, "编号")) if _c(value) not in _PLACEHOLDERS]
+            number_cells = [(r, c, value) for r, c, value in self.label_cells(grid, (*resources.GAUGE_NUMBER, "编号")) if _c(value) not in _PLACEHOLDERS]
+            report.numbers = [value for _r, _c2, value in number_cells]
+            report.observations["number"] = [(value, (ws, r, c)) for r, c, value in number_cells]
         # A dimension unit belongs to a declared measurement field or to an
         # explicit measurement-unit field, never to the gauge range or the plan.
         dimension_labels = {compact(label): field for field, aliases in resources.MEASUREMENT_FIELDS.items() for label in aliases}

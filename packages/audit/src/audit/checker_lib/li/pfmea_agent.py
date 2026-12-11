@@ -191,7 +191,7 @@ class PfmeaAgent(ExcelAgent):
                     break
             if has_main_rows:
                 return "NG", "PFMEA主数据区中“过程项功能”列未找到有效数据行。"
-            return "NG", "PFMEA主数据区未找到有效数据行（过程项功能/失效影响/现行探测控制均未命中）。"
+            return "NG", "PFMEA中没有写了过程项功能、失效影响或现行探测控制的分析行。"
 
         for row in rows:
             row.expect("过程项功能", context="过程项功能").expect_condition(

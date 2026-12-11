@@ -1,11 +1,11 @@
 // The round's items as PPAP wrote them into 「PPAP 审核意见」, one group per file so the supplier fixes one file at a time.
 // Pure display of GET …/items: the text is the record's, drawn as plain text; numbers are the record's k-n.
 import { Collapse, List, Table, Typography } from '@douyinfe/semi-ui';
-import type { ItemGroup, ItemRow } from './status';
+import { type ItemGroup, type ShownRow, shownRows } from './status';
 
 const { Text, Paragraph } = Typography;
 
-type Row = ItemRow & { group: string };
+type Row = ShownRow & { group: string };
 
 // Place, what the original shows and what is needed share what these leave, evenly: at the narrowest table each has
 // about 190, room for a sheet's name and its first cells on the three lines a place shows. A number such as 「1-156」
@@ -38,19 +38,19 @@ function Basis({ text }: { text: string }) {
   return <Text>{text.split(/(第 \d+ 条)/).map((part, index) => (index % 2 ? <span key={index} className="ppap-nowrap">{part}</span> : part))}</Text>;
 }
 
-const seeAlso = (row: Extract<ItemRow, { kind: 'see_also' }>) => `另见 ${row.number}（${row.target_document}）`;
-// A pointer row is one cell across the row; the other cells give way to it.
+// A group's 「另见」 are one row, one cell across the row; the other cells give way to it.
 const across = { children: null, props: { colSpan: 0 } };
 const text = (rows: number, key: 'location' | 'problem' | 'fix') => (_: unknown, row: Row) =>
   row.kind === 'see_also' ? across : <Paragraph style={{ margin: 0 }} ellipsis={more(rows)}>{row[key]}</Paragraph>;
 
-/** The web table: grouped by file, a group's header opens and closes it. */
+/** The web table: grouped by file, a group's header opens and closes it. Its box scrolls when the round is longer than
+ * the host lets the control be (style.css); the header stays at the top of the box. */
 export function ItemTable({ groups, round, open }: { groups: ItemGroup[]; round: number; open: boolean }) {
   const byKey = new Map(groups.map(group => [group.key, group]));
-  const rows: Row[] = groups.flatMap(group => group.rows.map(row => ({ ...row, group: group.key })));
+  const rows: Row[] = groups.flatMap(group => shownRows(group).map(row => ({ ...row, group: group.key })));
   return <div className="ppap-items" role="group" aria-label={`第 ${round} 轮要改的地方`}>
-    <Table<Row> size="small" pagination={false} dataSource={rows} scroll={{ x: TABLE }}
-      rowKey={(row?: Row) => (row?.kind === 'item' ? row.number : `${row?.group}:see:${row?.number}`)}
+    <Table<Row> size="small" pagination={false} dataSource={rows} scroll={{ x: TABLE }} sticky={{ top: 0 }}
+      rowKey={(row?: Row) => (row?.kind === 'item' ? row.number : `${row?.group}:see`)}
       groupBy="group" clickGroupedRowToExpand defaultExpandAllGroupRows={open && !large(groups)}
       renderGroupSection={key => {
         const group = byKey.get(String(key));
@@ -60,7 +60,7 @@ export function ItemTable({ groups, round, open }: { groups: ItemGroup[]; round:
         {
           title: '编号', dataIndex: 'number', width: NUMBER,
           render: (_: unknown, row: Row) => (row.kind === 'see_also'
-            ? { children: <Text type="tertiary">{seeAlso(row)}</Text>, props: { colSpan: 5 } }
+            ? { children: <Text type="tertiary">{row.line}</Text>, props: { colSpan: 5 } }
             : <Text className="ppap-nowrap">{row.number}</Text>),
         },
         { title: '位置', dataIndex: 'location', render: text(3, 'location') },
@@ -74,8 +74,8 @@ export function ItemTable({ groups, round, open }: { groups: ItemGroup[]; round:
   </div>;
 }
 
-const listed = (row: ItemRow) => <List.Item main={row.kind === 'see_also'
-  ? <Text type="tertiary">{seeAlso(row)}</Text>
+const listed = (row: ShownRow) => <List.Item main={row.kind === 'see_also'
+  ? <Text type="tertiary">{row.line}</Text>
   : <div className="ppap-item">
     {/* A place can list hundreds of cells: long text opens in place, as in the web table. */}
     {/* The colon is a suffix, which an ellipsis never cuts: a cut place still ends before the problem starts. */}
@@ -91,10 +91,10 @@ const listed = (row: ItemRow) => <List.Item main={row.kind === 'see_also'
 export function ItemList({ groups, round, open }: { groups: ItemGroup[]; round: number; open: boolean }) {
   return <div className="ppap-item-list" aria-label={`第 ${round} 轮要改的地方`} role="group">
     {open && !large(groups)
-      ? groups.map(group => <List key={group.key} size="small" split header={<Heading group={group} />} dataSource={group.rows} renderItem={listed} />)
+      ? groups.map(group => <List key={group.key} size="small" split header={<Heading group={group} />} dataSource={shownRows(group)} renderItem={listed} />)
       : <Collapse>
         {groups.map(group => <Collapse.Panel key={group.key} itemKey={group.key} header={<span><Heading group={group} /></span>}>
-          <List size="small" split dataSource={group.rows} renderItem={listed} />
+          <List size="small" split dataSource={shownRows(group)} renderItem={listed} />
         </Collapse.Panel>)}
       </Collapse>}
   </div>;

@@ -485,9 +485,9 @@ class ToolingApprovalAgent(ExcelAgent):
                     continue
 
                 if object_confirm_value:
-                    message = f"工作表 {sheet.title} 行号{row_index}列[实物确认]命中值[{object_confirm_value}]不属于允许值['有', '无']"
+                    message = f"工作表“{sheet.title}”第{row_index}行“实物确认”写的是“{object_confirm_value}”，应为“有”或“无”"
                 else:
-                    message = f"工作表 {sheet.title} 行号{row_index} ‘工艺类型’对应行存在空值，空值列: ['实物确认']"
+                    message = f"工作表“{sheet.title}”第{row_index}行“实物确认”空着"
 
                 if ctx.collect_ng_enabled:
                     ctx.record_ng(message)

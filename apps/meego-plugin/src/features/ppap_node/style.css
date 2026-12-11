@@ -6,13 +6,23 @@
 /* The action stays at the end of the line, also when it wraps below the sentence. */
 .ppap-submit > .semi-button { margin-left: auto; }
 
-/* The node form: the line, the required documents, then the round's items. Never a scroll box of its own. */
+/* The node form: the line, the required documents, then the round's items. */
 .ppap-node { box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; padding: 4px 0; min-width: 0; overflow-wrap: anywhere; }
 .ppap-node > .ppap-submit { padding: 0; }
+/* Feishu Project grows a web control's frame with its content up to 800px (the frame's own max-height, read on the live
+   node form 2026-12-11; no SDK call sets it) and scrolls the whole frame beyond that, line and action included. So the
+   control is never taller than 800px: the line and the required documents stay in view, and only the table's box
+   scrolls, inside its border, with its header kept at the top and a scrollbar that stays visible. */
+.ppap-web { max-height: 800px; }
+.ppap-web > *, .ppap-items-area > * { flex-shrink: 0; }
+.ppap-web > .ppap-items-area, .ppap-items-area > .ppap-items { flex-shrink: 1; min-height: 0; }
 .ppap-items { border: 1px solid var(--semi-color-border); border-radius: var(--semi-border-radius-medium); overflow: hidden; margin-top: 6px; }
+.ppap-web .ppap-items { overflow: hidden auto; }
+.ppap-web .ppap-items::-webkit-scrollbar { width: 8px; }
+.ppap-web .ppap-items::-webkit-scrollbar-thumb { border-radius: 4px; background: var(--semi-color-fill-2); }
 /* The three long columns share what the fixed ones leave, evenly; the table fills the box and scrolls below its width. */
 .ppap-items table { table-layout: fixed; min-width: 100%; }
-.ppap-items-area { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.ppap-items-area { display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
 /* A row reads from its top: number, place and basis stay on the first line of a long text. */
 .ppap-items .semi-table-tbody .semi-table-row-cell { vertical-align: top; }
 .ppap-nowrap { white-space: nowrap; }

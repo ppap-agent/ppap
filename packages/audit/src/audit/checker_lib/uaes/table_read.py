@@ -14,7 +14,7 @@ from audit.checker_lib.excel import load_workbook
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.tables import TableFacts, open_tables
 from audit.clauses import Finish, Verdict
-from audit.contracts import AuditInput, EvidenceSource, GroupContextInput, MissingDocumentPoint, WrongDocumentPoint
+from audit.contracts import AuditInput, ConditionFailedPoint, EvidenceSource, GroupContextInput, MissingDocumentPoint, WrongDocumentPoint
 from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.engine.rule_engine.fluent import Row
@@ -30,7 +30,7 @@ class TableRead:
         self.scope = facts.scope
         self.target = batch.by_audit_id[doc.file_version_id]
         self._formulas: dict[str, Any] = {}
-        self.document_points: list[MissingDocumentPoint | WrongDocumentPoint] = []
+        self.document_points: list[MissingDocumentPoint | WrongDocumentPoint | ConditionFailedPoint] = []
 
     def batch_files(self, *kinds: str) -> list[AuditInput]:
         return list({item.audit_id: item for kind in kinds for item in self.batch.get_files_by_type(kind) if item.audit_id != self.target.audit_id}.values())

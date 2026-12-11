@@ -35,6 +35,7 @@ from audit.clauses import Finish, Verdict
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
+from audit.tools.audit_diagnostics import condition_failure
 from audit.tools.batch import candidate_files, original_name, version_of
 from audit.tools.compare import compact, same_unique
 
@@ -830,7 +831,33 @@ class PlanFacts(TableRead):
         if len(parts) != 1:
             written = "、".join(sorted(parts)) or "无"
             raise unable(f"控制计划表头未能读出唯一的零件号（读到：{written}），尚不能按同零件号配对同批次文件，需人工复核。")
-        return next(iter(parts))
+        mine = next(iter(parts))
+        # Where this plan writes its part number: one side of a part number another file writes otherwise.
+        self.__dict__["_part_places"] = [place for sheet, stop in sheets for value, place in self._fields(sheet, aliases, stop=stop) if mine in _parts([value])]
+        return mine
+
+    def part_mismatch(self, label: str, mine: str, found: list[tuple[str, EvidenceSource]]) -> None:
+        """A same-type file writing another part number than this plan: which is the part submitted is not for the
+        checker to say, so both are named and the supplier makes them one (never "hand in the other part's file")."""
+        others = sorted({value for value, _source in found if "".join(value.split()) != "".join(mine.split())})
+        if not others:
+            return
+        own: list[EvidenceSource] = []
+        for place in self.__dict__.get("_part_places", ()):
+            try:
+                own.append(self.facts.cite(*place.cell))
+            except GuardStop as stop:
+                if stop.status != "UNABLE":
+                    raise
+        point = condition_failure(
+            # Every clause comparing this plan with that file states it alike: one thing to fix (``batch:``).
+            point_id=f"batch:part-mismatch:{label}",
+            requirement=f"确定本次送审的零件号，控制计划和《{label}》写成一致",
+            observation=f"控制计划写的零件号是 {mine}，《{label}》写的是 {'、'.join(others)}",
+            sources=(*own, *(source for value, source in found if value in others)),
+        )
+        if point is not None and point not in self.document_points:
+            self.document_points.append(point)
 
     def counterpart(self, ctx: RuleContext, kind: str, label: str, document: Any, mine: str) -> tuple[Any | None, str]:
         """The same-part original of `kind`: (item, "") or (None, why it is missing); unknown identity is UNABLE."""
@@ -858,7 +885,7 @@ class PlanFacts(TableRead):
             return same[0], ""
         if unknown:
             raise unable(f"同批次{label}{'、'.join(unknown)}未能读出零件号，尚不能确认是否与本控制计划（{mine}）同零件号，需人工复核。")
-        self.wrong_documents(label, mine, found)
+        self.part_mismatch(label, mine, found)
         return None, f"源错配：同批次{label}{'、'.join(other)}与本控制计划零件号{mine}不同，没有同零件号的{label}"
 
     def parts_of(self, ctx: RuleContext, item: Any, document: Any) -> tuple[set[str], list[tuple[str, EvidenceSource]]]:
@@ -1023,7 +1050,7 @@ class PlanFacts(TableRead):
             self.need("采购件质量计划（PGQP1）")
             return None, "同批次没有采购件质量计划（PGQP1）独立文件"
         mine = self.part_number(ctx)
-        item, why = self.counterpart(ctx, _PGQP1, "采购件质量计划", pgqp1, mine)
+        item, why = self.counterpart(ctx, _PGQP1, "采购件质量计划（PGQP1）", pgqp1, mine)
         if item is None:
             return None, why
         with self.reading(item, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):

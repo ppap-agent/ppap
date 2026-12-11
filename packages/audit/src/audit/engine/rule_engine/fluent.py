@@ -114,6 +114,12 @@ def _format_evidence_value(value: Any) -> str:
     return str(value).replace("\n", " ").replace("\r", " ").strip()
 
 
+def _written(name: str, value: Any) -> str:
+    """「“X”写的是“…”」, or 「“X”空着」 for an empty cell: an empty value is never quoted as a pair of empty quotes."""
+    text = _format_evidence_value(value)
+    return f"“{name}”写的是“{text}”" if text else f"“{name}”空着"
+
+
 def _raise_or_collect_ng(ctx: RuleContext, message: str) -> None:
     if ctx.collect_ng_enabled:
         ctx.record_ng(message)
@@ -201,10 +207,10 @@ class Row(_RecordMixin):
 
     def expect(self, *column_names: str, context: str = "") -> Row:
         if missing := self.missing(*column_names):
-            ctx_str = f"‘{context}’对应行" if context else "该行"
+            ctx_str = f"（{context}）" if context else ""
             _raise_or_collect_ng(
                 self.ctx,
-                f"工作表 {self.sheet_title} 行号{self.row_index} {ctx_str}存在空值，空值列: {missing}",
+                f"工作表“{self.sheet_title}”第{self.row_index}行{ctx_str}" + "、".join(f"“{name}”" for name in missing) + "空着",
             )
         return self
 
@@ -219,22 +225,18 @@ class Row(_RecordMixin):
     ) -> Row:
         if not self.exact(column_name, expected, case_insensitive=case_insensitive, compact=compact):
             ctx_str = f"（{context}）" if context else ""
-            actual_value = _format_evidence_value(self.value(column_name))
             _raise_or_collect_ng(
                 self.ctx,
-                f"工作表 {self.sheet_title} 行号{self.row_index}{ctx_str}列[{column_name}]命中值[{actual_value}]不等于期望值[{expected}]",
+                f"工作表“{self.sheet_title}”第{self.row_index}行{ctx_str}{_written(column_name, self.value(column_name))}，应为“{expected}”",
             )
         return self
 
     def expect_condition(self, column_name: str, predicate: Callable[[Any], bool], *, context: str = "") -> Row:
         value = self.value(column_name)
         if not predicate(value):
-            condition_text = context or getattr(predicate, "__name__", "") or "断言条件"
-            ctx_str = f"（{condition_text}）" if condition_text else ""
-            value_text = _format_evidence_value(value)
             _raise_or_collect_ng(
                 self.ctx,
-                f"工作表 {self.sheet_title} 行号{self.row_index}{ctx_str}列[{column_name}]命中值[{value_text}]未满足规则条件[{condition_text}]",
+                f"工作表“{self.sheet_title}”第{self.row_index}行{_written(column_name, value)}，不符合要求" + (f"：{context}" if context else ""),
             )
         return self
 
@@ -503,22 +505,18 @@ class FieldBlock:
     ) -> FieldBlock:
         if not self.exact(field_name, expected, case_insensitive=case_insensitive, compact=compact):
             ctx_str = f"（{context}）" if context else ""
-            actual_value = _format_evidence_value(self.value(field_name))
             _raise_or_collect_ng(
                 self.ctx,
-                f"字段区{ctx_str}字段[{field_name}]命中值[{actual_value}]不等于期望值[{expected}]",
+                f"表头{ctx_str}{_written(field_name, self.value(field_name))}，应为“{expected}”",
             )
         return self
 
     def expect_condition(self, field_name: str, predicate: Callable[[Any], bool], *, context: str = "") -> FieldBlock:
         value = self.value(field_name)
         if not predicate(value):
-            condition_text = context or getattr(predicate, "__name__", "") or "断言条件"
-            ctx_str = f"（{condition_text}）" if condition_text else ""
-            value_text = _format_evidence_value(value)
             _raise_or_collect_ng(
                 self.ctx,
-                f"字段区{ctx_str}字段[{field_name}]命中值[{value_text}]未满足规则条件[{condition_text}]",
+                f"表头{_written(field_name, value)}，不符合要求" + (f"：{context}" if context else ""),
             )
         return self
 
@@ -618,7 +616,7 @@ class Section:
         if anchor_col is None:
             raise GuardStop(
                 Decision.NG,
-                f"数据区[{self.resolved.section_name}]未命中任何行锚点列: {list(section_spec.row_anchors)}",
+                f"“{self.resolved.section_name}”没有" + "、".join(f"“{name}”" for name in section_spec.row_anchors) + "列",
             )
 
         anchor_cols = [anchor_col]

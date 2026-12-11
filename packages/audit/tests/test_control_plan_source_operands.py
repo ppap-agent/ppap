@@ -142,7 +142,7 @@ def test_unrecognised_history_records_are_not_reported_as_complete(tmp_path):
     item = cp.clause_6(p, batch(图纸=d))
     assert item.status == "NG", item.suggestions
     (point,) = [p for p in item.diagnostic_points if p.point_id == "change-history"]
-    assert point.observation == "未读出带日期的变更履历记录"
+    assert point.observation == "变更履历中没有写日期的记录"
     assert not item.diagnostic_complete
 
 
@@ -474,7 +474,7 @@ def test_observations_name_only_the_words_looked_for(tmp_path):
     item = cp.clause_2(plan(tmp_path, *rows, ("成品交货", "", "批次号", "先进先出")))
     assert item.status == "NG"
     (point,) = [p for p in item.diagnostic_points if p.point_id == "stage:出货"]
-    assert point.observation.startswith(cp.PLAN_ROWS_READ + "中，工序名称未见含“出货”")
+    assert point.observation.startswith(cp.PLAN_ROWS_READ + "中，工序名称都不含“出货”")
     assert not item.diagnostic_complete
     # A row with only the operation's name is not among the rows read: it is not called absent, the diagnosis stays open.
     item = cp.clause_2(plan(tmp_path, *rows, ("车削", "量规", "", ""), ("发运",)))
@@ -505,8 +505,8 @@ def test_header_and_history_observations_name_the_labels_searched(tmp_path):
     item = cp.clause_6(p, batch(图纸=d))
     assert item.status == "NG"
     seen = {p.point_id: p.observation for p in item.diagnostic_points}
-    assert seen["header:供应商名称"].startswith("表头未见以“供应商/工厂”") and "没有" not in seen["header:供应商名称"]
-    assert "未读到变更履历" in seen["change-history"] and "没有变更履历" not in seen["change-history"]
+    assert seen["header:供应商名称"] == "表头没有“供应商名称”栏"
+    assert seen["change-history"].startswith("没有“") and "没有变更履历" not in seen["change-history"]
 
 
 def test_operation_list_name_is_not_called_unseen(tmp_path):
@@ -581,3 +581,33 @@ def test_a_test_item_proved_absent_sends_no_frequency_to_the_reader(tmp_path, mo
     item = cp.clause_10(p, batch(E12=pg))
     assert item.status == "NG" and not item.diagnostic_complete, item.suggestions
     assert [point.point_id for point in item.diagnostic_points] == ["product-test:0"]
+
+
+def test_a_counterpart_of_another_part_names_both_numbers_and_asks_to_make_them_one(tmp_path):
+    p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述"), ("出货检验", "量规", "孔径", "12±0.2"))
+    pg = purchase(tmp_path, ("零件号", "Zb-28"), PG_HEADER, ("孔径", "12±0.2", "量规"))
+    verdict = cp.clause_9(p, batch(E12=pg))
+    assert verdict.status == "NG", verdict.suggestions
+    # Which number is the part submitted is not the checker's to say: no "hand in the other part's file".
+    assert not [point for point in verdict.diagnostic_points if point.kind == "wrong_document"]
+    (point,) = [point for point in verdict.diagnostic_points if point.point_id.startswith("batch:part-mismatch")]
+    assert point.observation == "控制计划写的零件号是 Zb-27，《采购件质量计划（PGQP1）》写的是 Zb-28"
+    assert point.requirement == "确定本次送审的零件号，控制计划和《采购件质量计划（PGQP1）》写成一致"
+    assert [(json.loads(source.locator)["sheet"], json.loads(source.locator)["cell"]) for source in point.sources] == [("供应商控制计划", "B1"), ("PGQP1", "B1")]
+
+
+def test_a_row_without_a_carrier_says_its_stage_and_operation(tmp_path):
+    p = plan(tmp_path, (OP, MEASURE, "规格/描述"), ("进料检验", "目检", "外观合格"), ("入库", "目检", "批号 FIFO"), ("发运", "目检", "批号 FIFO"))
+    outcome = cp.clause_2(p)
+    assert outcome.status == "NG", outcome.suggestions
+    (point,) = [point for point in outcome.diagnostic_points if point.point_id.startswith("carrier:")]
+    # Why this row needs a carrier: it is a receiving row, named by its stage and operation.
+    assert point.observation.startswith("进料环节工序“") and point.observation.endswith("进料检验”的这一行，规格/公差栏写“外观合格”，没写追溯标识方式")
+
+
+def test_an_empty_machine_column_is_said_without_the_other_headings_looked_for(tmp_path):
+    p = plan(tmp_path, (OP, MEASURE, "设备/工装"), ("自动清洗", "目检", ""))
+    outcome = cp.clause_1(p)
+    assert outcome.status == "NG", outcome.suggestions
+    (point,) = outcome.diagnostic_points
+    assert "表头没有标为" not in point.observation and "空着" in point.observation

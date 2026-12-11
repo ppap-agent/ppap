@@ -148,12 +148,12 @@ _NO_SEAL = "原件上未找到印章"
 def _observed(name: str, label: str, reason: str) -> str:
     """The reason without the bilingual template label or a closing full stop."""
     if reason == _NO_SEAL:
-        return "未见印章"
+        return "没有印章"
     text = reason.replace(label, _name(name, label)).rstrip("。")
     absent = re.fullmatch(r"缺少(.+)字段", text)
     if name == REASON_OTHER[0] and absent:
-        return "勾选了“其它----请说明”，但旁边未见说明栏"
-    return f"未见“{absent[1]}”{'区域' if name.endswith('_area') else '栏'}" if absent else text
+        return "勾选了“其它----请说明”，但旁边没有说明栏"
+    return f"没有“{absent[1]}”{'区域' if name.endswith('_area') else '栏'}" if absent else text
 
 
 def _stated(fields: FormFields, reason: str) -> str:
@@ -453,7 +453,7 @@ def clause_6(source: WarrantFacts) -> Verdict:
         value = str(result.get("value") or "").strip()
         if result.get("present") is False:
             missing.append(f"未见{label}一项")
-            points.append(field_point(source, name, label, False, missing[-1], f"未见“{_name(name, label)}”一项"))
+            points.append(field_point(source, name, label, False, missing[-1], f"没有“{_name(name, label)}”一项"))
         elif value and rejection(value) is True:
             rejected_keys.append(name)
             rejected.append(f"{label}“{value}”")
@@ -477,7 +477,7 @@ def clause_6(source: WarrantFacts) -> Verdict:
     verdict = None
     if meets.get("present") is False:
         missing.append("未见“这些结果满足所有图样和规范要求”一项")
-        points.append(field_point(source, *MEETS, False, missing[-1], "未见“这些结果满足所有图样和规范要求”一项"))
+        points.append(field_point(source, *MEETS, False, missing[-1], "没有“这些结果满足所有图样和规范要求”一项"))
     elif meets.get("present") is None or any(option.get("checked") is None for option in meets.get("options") or []):
         unknown.append("“这些结果满足所有图样和规范要求”的是/否勾选")
         points.append(field_point(source, *MEETS, None, unknown[-1]))
@@ -486,7 +486,7 @@ def clause_6(source: WarrantFacts) -> Verdict:
         source.note(MEETS[0], "、".join(checked) or "未见勾选")
         if len(checked) != 1:
             missing.append("“这些结果满足所有图样和规范要求”" + ("未见勾选“是”或“否”，结论缺失" if not checked else "勾选了多项：" + "、".join(checked)))
-            seen = "未见勾选" if not checked else "勾选了多项：" + "、".join(checked)
+            seen = "没有勾选" if not checked else "勾选了多项：" + "、".join(checked)
             points.append(field_point(source, *MEETS, False, missing[-1], "“这些结果满足所有图样和规范要求”" + seen))
         elif checked[0] in {"yes", "是", "no", "否"}:
             verdict = checked[0] in {"yes", "是"}
@@ -635,7 +635,7 @@ def clause_7(source: WarrantFacts) -> Verdict:
                             mismatches.append(wrong_document("控制计划", part_number=number, found=theirs, source=actual, expected=basis[0] if len(basis) == 1 else None))
                         else:
                             mismatches.append(None)
-                        failures.append(f"客户零件号“{number}”与{where}零件号“{theirs}”不一致（比对源错配）")
+                        failures.append(f"客户零件号“{number}”与{where}零件号“{theirs}”不一致")
                 named = unique(header["name"], compact, "零件名称", document, cite)
                 if named is None or name is None:
                     continue

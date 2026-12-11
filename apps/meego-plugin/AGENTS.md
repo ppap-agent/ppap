@@ -26,7 +26,7 @@
 几条已经踩过的：
 
 - 网页条目表按文件折叠用 Semi Table 的 `groupBy`、`renderGroupSection`、`clickGroupedRowToExpand`，不用 Collapse。Table 默认分页，会把一组拆到下一页，一定写 `pagination={false}`。手机整页没有表格，每份文件一个 List，要收起时用 Collapse 按组收起。
-- 网页端节点控件的宽度不随窗口自适应（约 888px），高度随内容变：长文本用 `scroll.x` 横向滚动和 Typography `ellipsis` 可展开，不缩小字号，不在控件里嵌一个滚动框。
+- 网页端节点控件的宽度不随窗口自适应（约 888px）；高度随 body 变（[客户端容器的自适应机制](https://project.feishu.cn/b/helpcenter/1p8d7djs/l1uyfrwa)），但宿主给控件框写了 `max-height: 800px`，超出时整框滚动，SDK 也没有设高度的接口（2026-12-11 在演示空间读到）。所以控件本身不超过 800px：第一行和应交行不动，只有条目表的框在边框里上下滚动，表头留在框顶。长文本用 `scroll.x` 横向滚动和 Typography `ellipsis` 可展开，不缩小字号。
 - 开发者后台的移动端控件不配概览尺寸：表单里只有飞书项目的「查看详情」，点开是能滚动的整页。移动端资源有自己的入口 `ppap_node/mobile.tsx`，直接画整页，不按 UA 猜，也不用 `getDisplayInfo`、`openFullScreenPlugin`；画成什么样见[设计说明](DESIGN.md)「手机」。手机效果只认真机。
 
 ## 查平台能力

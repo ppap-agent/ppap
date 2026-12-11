@@ -560,12 +560,14 @@ def test_polling_follows_the_submission_until_the_field_has_the_conclusion(brows
         case.open()
         card = control(page)
         status = card.get_by_role("status")
-        expect(status).to_have_text("正在审核 3 份文件，约 5 分钟，结果出来后列在这里。")
+        # Until PPAP knows whether the space admin must approve it, the submission is not called an audit.
+        expect(status).to_have_text("已提交，正在准备审核 3 份文件。")
         expect(card.locator(".semi-spin")).to_have_count(1)
         expect(actions(card)).to_have_count(0)
         case.summary.update(submission=submission("q-1", "accepted"), round=running_round(1))
         page.clock.run_for(5000)
         eventually(page, lambda: case.count("GET", ITEM + "/summary") == 2)
+        expect(status).to_have_text("正在审核 3 份文件，约 5 分钟，结果出来后列在这里。")
         # Finished, but its result is not written yet: the control keeps reading and shows no conclusion.
         case.summary.update(round=completed_round(id="round-1", number=1, supplier_items=0, settled=False))
         page.clock.run_for(5000)
@@ -716,7 +718,7 @@ def test_a_round_to_fix_lists_its_items_by_file_in_the_node_form(browser, dist, 
         # Place, problem and fix share evenly what the fixed ones leave, and the table fills the control.
         number, place, problem, fix, basis = box.locator("thead th").evaluate_all("cells => cells.map(cell => cell.getBoundingClientRect().width)")
         assert (round(number), round(basis)) == (72, 136) and abs(problem - fix) <= 1 and abs(place - fix) <= 1 and place >= 190
-        assert abs(box.locator("table").bounding_box()["width"] - box.bounding_box()["width"]) <= 2
+        assert abs(box.get_by_role("treegrid").bounding_box()["width"] - box.bounding_box()["width"]) <= 2
         # The round line is said only for items shown closed: this line already names the round.
         expect(card.get_by_text("以下是第", exact=False)).to_have_count(0)
         # Clicking a file's header closes and opens it.
@@ -772,6 +774,64 @@ def test_a_large_round_starts_with_its_groups_closed_as_a_contents_list(browser,
         expect(box.get_by_text("问题 1", exact=True)).to_be_visible()
         expect(box.get_by_text("问题 2", exact=True)).to_be_hidden()
         case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("width", [1440, 900])
+def test_a_long_round_keeps_the_control_within_the_hosts_800px_and_scrolls_only_the_table_box(browser, dist, width):
+    """Feishu Project grows the control's frame with its body up to 800px and scrolls the whole frame beyond that."""
+    page = host_page(browser, width)
+    try:
+        case = Host(page, dist)
+        items = items_of("round-2", 2)
+        row = {"kind": "item", "location": "工作表「控制计划」C12", "fix": "补上。", "basis": "《控制计划》第 1 条"}
+        # 5 files and 20 items: few enough that the groups start open, more than 800px tall.
+        items["groups"] = [
+            {
+                "key": f"g{g}",
+                "kind": "file",
+                "document": "控制计划",
+                "file": f"CP-{g}.xlsx",
+                "count": 4,
+                "rows": [{**row, "number": f"2-{4 * g + n - 3}", "problem": f"问题 {g}-{n}，" + "说明" * 40} for n in range(4)],
+            }
+            for g in range(1, 6)
+        ]
+        case.items = items
+        page.set_viewport_size({"width": width, "height": 1000})
+        case.open()
+        card = control(page)
+        expect(card.get_by_role("status")).to_have_text(NOT_MET)
+        box = items_box(card)
+        expect(box.get_by_role("gridcell", name="2-20", exact=True)).to_be_attached()
+        # The body the host measures is the control: never above the cap, so the frame itself never scrolls.
+        assert page.evaluate("document.body.getBoundingClientRect().height") <= 800
+        assert page.evaluate("[box => box.scrollHeight > box.clientHeight + 100][0](document.querySelector('.ppap-items'))")
+        # Scrolling the box keeps the line, its action and the column titles in view.
+        box.evaluate("box => { box.scrollTop = box.scrollHeight; }")
+        expect(box.get_by_role("gridcell", name="2-20", exact=True)).to_be_in_viewport()
+        assert box.evaluate("box => box.scrollTop") > 0
+        assert page.evaluate("document.scrollingElement.scrollTop") == 0
+        top = box.bounding_box()["y"]
+        assert abs(box.get_by_role("columnheader", name="原件上是什么").bounding_box()["y"] - top) <= 2
+        expect(card.get_by_role("status")).to_be_in_viewport()
+        expect(card.get_by_role("button", name="重新提交预审")).to_be_in_viewport()
+        case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_a_short_round_draws_its_table_at_its_own_height(browser, dist):
+    page = host_page(browser, 1440)
+    try:
+        case = Host(page, dist)
+        case.open()
+        box = items_box(control(page))
+        expect(box.get_by_role("gridcell", name="2-3", exact=True)).to_be_visible()
+        assert box.evaluate("box => box.scrollHeight <= box.clientHeight")
         case.checked()
     finally:
         page.close()
@@ -1292,6 +1352,37 @@ def test_a_waiting_submission_is_approved_once_or_for_its_work_item(browser, dis
         page.close()
 
 
+@pytest.mark.parametrize("width", [900, 1160])
+def test_a_waiting_row_keeps_its_files_and_its_actions_apart_beside_feishu_navigation(browser, dist, width):
+    """The page beside Feishu Project's navigation in a 1200 and a 1440 window: no sideways scroll, nothing overlaps."""
+    page = host_page(browser, width)
+    try:
+        case = Host(page, dist)
+        plan = Plan(case)
+        row = waiting_row("17", "PPAP 多文件验收 · F01R10Y776 机加壳体")
+        row.update(target_count=14, points=70000)
+        plan.plan["waiting"] = [row]
+        case.handlers.append(plan)
+        case.open("page")
+        waiting = page.get_by_role("region", name="等待批准")
+        cells = waiting.locator("tbody tr").first.locator("td")
+        expect(cells).to_have_count(4)
+        expect(cells.nth(1)).to_have_text("供应商张三2026-12-09 00:30")
+        files = cells.nth(2)
+        expect(files).to_have_text("14 份 · 70,000 点")
+        right = files.bounding_box()["x"] + files.bounding_box()["width"]
+        text = files.locator("span").bounding_box()
+        assert text["x"] + text["width"] <= right
+        for name in ("只批准这一次", "批准这个工作项"):
+            button = waiting.get_by_role("button", name=name).bounding_box()
+            assert button["x"] >= right and button["x"] + button["width"] <= width
+        assert waiting.locator(".semi-table-body").evaluate("body => body.scrollWidth <= body.clientWidth")
+        case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
 def test_an_approval_says_what_it_started_what_did_not_start_and_what_still_waits(browser, dist):
     page = host_page(browser, 375)
     try:
@@ -1455,12 +1546,12 @@ CUSTOMERS = [
 MANUAL = (
     "在供应商交资料的节点表单里，依次放「PPAP 资料」字段和「PPAP 预审」控件。不放「PPAP 审核意见」和「PPAP 审核结论」。",
     "给这个节点加一个到达事件，把「PPAP 资料」的编辑权限放开给供应商角色和空间管理员。",
-    "给这个节点设完成条件：「PPAP 审核结论」为 符合、待审核 或 人工放行。",
+    "给这个节点设完成条件，只加一条：「PPAP 审核结论」同时选中 符合、待审核、人工放行 三项（几条条件要同时成立，拆成三条就永远完成不了）。",
     "失败提示写：「PPAP 审核结论」为符合、待审核或人工放行时才能完成。请在「PPAP 预审」里提交预审，按列出的各项改好后再提交。",
     "「PPAP 审核结论」只给 SQE 和空间管理员编辑，供应商只读。",
     "节点表单依次放「PPAP 审核结论」「PPAP 核对项」「PPAP 资料」。",
     "「节点流转 → 节点必填字段」里选「整体完成结论」。",
-    "打开整体完成意见，SQE 在那里写逐项核对结论。",
+    "勾选「整体完成意见必填」，SQE 在那里写逐项核对结论。",
     "加一个到达事件，把「PPAP 资料」限制为只有空间管理员能改。",
     "工作项详情的 PPAP 分组改为单栏，依次放「PPAP 审核结论」「PPAP 审核意见」，不放「PPAP 资料」。",
 )

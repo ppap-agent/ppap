@@ -57,6 +57,38 @@ export type ItemRow =
   | { kind: 'item'; number: string; location: string; problem: string; fix: string; basis: string }
   | { kind: 'see_also'; number: string; target: string; target_document: string };
 export type ItemGroup = { key: string; kind: 'file' | 'missing'; document: string; file: string | null; count: number; rows: ItemRow[] };
+type SeeAlso = Extract<ItemRow, { kind: 'see_also' }>;
+/** A group's row as the control draws it: its items, then its 「另见」 as one line. */
+export type ShownRow = Extract<ItemRow, { kind: 'item' }> | { kind: 'see_also'; number: string; line: string };
+
+/** 「1-21～1-25、1-32」: three or more numbers in a row as a span. */
+function spans(numbers: string[]): string {
+  const value = (number: string) => Number(number.slice(number.lastIndexOf('-') + 1));
+  const parts: string[] = [];
+  let start = 0;
+  numbers.forEach((number, index) => {
+    if (index + 1 < numbers.length && value(numbers[index + 1]) === value(number) + 1) return;
+    const run = numbers.slice(start, index + 1);
+    parts.push(...(run.length >= 3 ? [`${run[0]}～${run[run.length - 1]}`] : run));
+    start = index + 1;
+  });
+  return parts.join('、');
+}
+
+/** A group's 「另见」 as one line, each group pointed to once after its numbers, as the record writes it:
+ * 「另见 1-21～1-25（潜在过程失效模式及后果分析）、1-123（控制计划）」. */
+export function seeAlsoLine(rows: SeeAlso[]): string {
+  const targets = new Map<string, SeeAlso[]>();
+  for (const row of rows) targets.set(row.target, [...(targets.get(row.target) ?? []), row]);
+  return `另见 ${[...targets.values()].map(same => `${spans(same.map(row => row.number))}（${same[0].target_document}）`).join('、')}`;
+}
+
+/** A group's items, then its 「另见」 as one line at the group's end. */
+export function shownRows(group: ItemGroup): ShownRow[] {
+  const items = group.rows.filter((row): row is Extract<ItemRow, { kind: 'item' }> => row.kind === 'item');
+  const seen = group.rows.filter((row): row is SeeAlso => row.kind === 'see_also');
+  return seen.length ? [...items, { kind: 'see_also', number: seen[0].number, line: seeAlsoLine(seen) }] : items;
+}
 /** GET …/items: the round's items as written into 「PPAP 审核意见」. */
 export type RoundItems = { state: 'shown' | 'none'; round: { id: string; number: number } | null; groups: ItemGroup[] };
 
@@ -78,9 +110,8 @@ export type Reason = (code: string | null | undefined, message?: string | null) 
 
 export const UNCONFIRMED = '没有确认 PPAP 收到这次提交，请再点一次。';
 const SETTLED = new Set(['符合', '待审核', '人工放行']);
-const IN_PROGRESS = new Set(['work_item_audit_in_progress', 'submission_preparing']);
 // Blocks a later state words better than its reason: work under way, an ended node or work item, no files.
-const WORDED_LATER = new Set([...IN_PROGRESS, 'materials_empty', 'node_done', 'work_item_ended']);
+const WORDED_LATER = new Set(['work_item_audit_in_progress', 'submission_preparing', 'materials_empty', 'node_done', 'work_item_ended']);
 // Feishu Project option colours Semi's Tag also has.
 const COLORS = new Set(['amber', 'blue', 'cyan', 'green', 'grey', 'indigo', 'light-blue', 'lime', 'orange', 'pink', 'purple', 'red', 'violet', 'yellow']);
 
@@ -129,8 +160,13 @@ function standing(summary: Summary, reason: Reason): View {
     const files = count > 0 ? ` ${count} 份文件` : '';
     return line(`正在审核${files}，${about ? about + '，' : ''}结果出来后列在这里。`, { tone: 'muted', spinning: true });
   };
-  if (submission?.state === 'preparing' || round?.state === 'running' || round?.settled === false
-    || (submission?.state === 'accepted' && !round) || (code !== null && IN_PROGRESS.has(code))) return auditing();
+  // Before PPAP knows whether the space admin must approve it, a submission is not yet an audit: saying so would read as
+  // going backwards when it then waits for approval.
+  if (submission?.state === 'preparing' || code === 'submission_preparing') {
+    return line(`已提交，正在准备审核${count > 0 ? ` ${count} 份文件` : ''}。`, { tone: 'muted', spinning: true });
+  }
+  if (round?.state === 'running' || round?.settled === false
+    || (submission?.state === 'accepted' && !round) || code === 'work_item_audit_in_progress') return auditing();
   if (submission?.state === 'waiting' && !materials?.submission_changed) return line('已提交，等待空间管理员批准后开始审核。', { tone: 'muted', items: earlier() });
   if (submission?.state === 'blocked') {
     return line(reason(submission.reason_code, submission.reason) || '这次提交没有开始审核，请重新提交预审。', {

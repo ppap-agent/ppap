@@ -173,7 +173,9 @@ _TOKEN = re.compile(r"sc/[12]|安全|关键|重要|主要|跑道框|[a-z]+|\d+|[
 
 
 def mark_tokens(value: Any) -> list[str]:
-    return _TOKEN.findall(_norm(value).replace("／", "/"))
+    # Codes written apart by a space are two codes (「3 5」 is 3 and 5, as 「3,5」), not one number.
+    spaced = re.sub(r"(?<=\d)\s+(?=\d)", ",", unicodedata.normalize("NFKC", "" if value is None else str(value)))
+    return _TOKEN.findall(_norm(spaced).replace("／", "/"))
 
 
 def mark_class(value: Any) -> frozenset[str]:
@@ -1107,10 +1109,10 @@ class Rows(TableRead):
                 parts.add(number)
         return parts
 
-    def _positional_parts(self, sheet, stop):
+    def _positional_parts(self, sheet, stop, *, sites=None):
         """A header value standing in the part-number place whose label cell is left blank (product owner, 2026-11-24):
         a whole code of letters and digits whose cell to the left is empty. Labelled values (an FMEA number, a date)
-        and bare numbers are not it."""
+        and bare numbers are not it. With ``sites``, (number, source) is added to it."""
         _, cols = sheet_extent(sheet)
         found = {}
         for cell in sheet.scan_non_empty(row_min=1, row_max=stop, col_min=2, col_max=cols):
@@ -1126,8 +1128,20 @@ class Rows(TableRead):
         if len(found) == 1:
             value, (row, col) = next(iter(found.items()))
             self.cite(sheet, row, col)
+            if sites is not None:
+                sites.append((value, self.facts.cite(sheet, row, col)))
             return {value}
         return set()
+
+    def part_sites(self, ctx) -> list[tuple[str, Any]]:
+        """``part_number``'s reading with where it is written, [(number, source)]: what another document says this
+        PFMEA writes. Empty unless it reads one number."""
+        stops = [(sheet, self.section(sheet, "PFMEA失效区").resolved.header_row - 1) for sheet in self.sheets(ctx)]
+        sites: list[tuple[str, Any]] = []
+        found = set().union(*(self.header_parts(sheet, stop, sites=sites) for sheet, stop in stops))
+        if not found:
+            found = set().union(*(self._positional_parts(sheet, stop, sites=sites) for sheet, stop in stops))
+        return sites if len(found) == 1 else []
 
     def part_number(self, ctx):
         found = set().union(*(self.header_parts(sheet, self.section(sheet, "PFMEA失效区").resolved.header_row - 1) for sheet in self.sheets(ctx)))

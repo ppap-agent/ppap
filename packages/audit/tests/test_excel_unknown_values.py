@@ -146,3 +146,12 @@ def test_exact_field_label_accepts_terminal_colon_without_matching_other_fields(
     finally:
         agent.close()
     assert result.status == expected
+
+
+def test_a_failed_expectation_says_an_empty_cell_is_empty():
+    from audit.engine.rule_engine.fluent import _written
+
+    # An empty value reads 「空着」, never a pair of empty quotes.
+    assert _written("计划开始", None) == "“计划开始”空着"
+    assert _written("计划开始", "  ") == "“计划开始”空着"
+    assert _written("完成PPAP", "N") == "“完成PPAP”写的是“N”"

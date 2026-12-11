@@ -54,10 +54,33 @@ def test_unsubmitted_and_unread_sources_are_not_equivalent(tmp_path):
 
 
 def test_mixed_ids_cannot_prove_presence_for_the_whole_batch(tmp_path):
-    source = submitted(tmp_path, [["Valve-81", "1", "行程", "25±0.3", "CC"], ["Valve-82", "2", "长度", "11±1", "SC"]])
+    source = submitted(tmp_path, [["Valve-81", "1", "行程", "25±0.3", "CC"], ["Valve-82", None, "长度", "11±1", None], ["Valve-81", "3", "宽度", "5±1", "SC"]])
     result = required_record_fields(source)
     assert result.status == "UNABLE"
     assert "Valve-81" in result.suggestions and "Valve-82" in result.suggestions
+    # What was read is said per part number; asked is this clause's conclusion on the rows of the part submitted (a
+    # fact of the batch, not asked of each list), at the rows across the four fields.
+    (question,) = result.fact_questions
+    assert question.prompt == (
+        "清单按零件号分开读到（编号、特性名称、特性及公差、特性类型）：Valve-81的2行（第3～5行间）都填了；Valve-82的1行（第4行）中，第4行的编号、特性类型空着。"
+        "按本次送审的零件号，这份清单该零件号的行是否都填了编号、特性名称、特性及公差、特性类型？"
+    )
+    assert (question.answer_type, question.locator["sheet"], question.locator["start"], question.locator["end"]) == ("text", "Ax-特殊特性清单", "A3", "E5")
+
+
+def test_a_master_list_of_many_part_numbers_is_asked_briefly_and_stays_unable(tmp_path):
+    rows = [[f"Valve-{index:03d}", str(index), "行程", "25±0.3", "CC"] for index in range(120)]
+    result = required_record_fields(submitted(tmp_path, rows))
+    assert result.status == "UNABLE"
+    (question,) = result.fact_questions
+    assert question.prompt.startswith("清单按零件号分开读到") and "Valve-007的1行（第10行）都填了；另有112个零件号的行。" in question.prompt
+
+
+def test_one_part_number_with_blank_rows_is_not_asked_as_a_mixed_list(tmp_path):
+    # Rows write one part number, some none: the part is unsettled, but no "several part numbers" question is asked.
+    source = submitted(tmp_path, [["Valve-81", "1", "行程", "25±0.3", "CC"], [None, "2", "长度", "11±1", "SC"]])
+    result = required_record_fields(source)
+    assert result.status == "UNABLE" and not result.fact_questions
 
 
 def test_a_resolved_reference_of_another_number_proves_a_mixed_list_mismatch_despite_an_unread_drawing(tmp_path):
@@ -73,4 +96,35 @@ def test_a_resolved_reference_of_another_number_proves_a_mixed_list_mismatch_des
     unread = AuditInput(audit_id="drawing", file_url=str(drawing))
     result = reciprocal_coverage(source, GroupContextInput(by_doc_type={"E12": [pg]}, by_audit_id={"pg": pg, "drawing": unread}))
     assert result.status == "NG", result.suggestions
-    assert "比对源错配" in result.suggestions and "Valve-80" in result.suggestions
+    assert "零件号不一致" in result.suggestions and "Valve-80" in result.suggestions
+
+
+def test_a_mixed_list_with_no_drawing_or_pgqp1_says_which_file_writes_which_number_and_where(tmp_path):
+    source = submitted(tmp_path, [["Valve-81", "1", "行程", "25±0.3", "CC"], ["Valve-82", "2", "长度", "11±1", "SC"]])
+    peers = {}
+    # A control plan's header form writes its number under the label: said, never used to settle the part.
+    for name, rows in (("flow.xlsx", [["零件号:", "Valve-81"]]), ("bom.xlsx", [["零件号:", "Valve-90"]]), ("cp.xlsx", [["Part Number零件号"], ["Valve-82"]])):
+        book = Workbook()
+        book.active.title = "表"
+        for row in rows:
+            book.active.append(row)
+        book.save(tmp_path / name)
+        book.close()
+        peers[name] = AuditInput(audit_id=name, file_url=str(tmp_path / name))
+    batch = GroupContextInput(by_doc_type={"过程流程图": [peers["flow.xlsx"]], "材料产品及分供清单": [peers["bom.xlsx"]], "控制计划": [peers["cp.xlsx"]]}, by_audit_id=peers)
+    result = reciprocal_coverage(source, batch)
+    assert result.status == "NG", result.suggestions
+    point, drawing, plan = result.diagnostic_points
+    assert point.point_id == "own-part" and point.requirement == "确定本次送审的零件号，各文件写成同一个；特殊特性清单可以保留其他零件号的行，但须有本次送审零件号的行"
+    # The drawing and the PGQP1 to hand in are documents to hand in, not words of this fix.
+    assert [(item.kind, item.document, item.part_number) for item in (drawing, plan)] == [("missing_document", "图纸", None), ("missing_document", "采购件质量计划（PGQP1）", None)]
+    # Plain words: which file writes which number; never that the audit could not settle it. The list's own rows (it may
+    # mix part numbers) are not a place to change: neither said nor cited, so every list of the batch says it alike.
+    assert point.observation == "同批各文件写的零件号不一致：《flow.xlsx》写Valve-81，《cp.xlsx》写Valve-82，《bom.xlsx》写Valve-90"
+    # The other files' cells the supplier makes one.
+    sites = [json.loads(src.locator) for src in point.sources]
+    assert [(site.get("file_version_id"), site["sheet"], site.get("cell")) for site in sites] == [("flow.xlsx", "表", "B1"), ("cp.xlsx", "表", "A2"), ("bom.xlsx", "表", "B1")]
+    # SCL:2 asks one question of this list: what it read per part number, then which part is submitted.
+    (question,) = required_record_fields(source, batch).fact_questions
+    assert question.field == "part-rows" and question.prompt.startswith("清单按零件号分开读到")
+    assert question.prompt.endswith("；没有Valve-90的行（《bom.xlsx》写的零件号）。按本次送审的零件号，这份清单该零件号的行是否都填了编号、特性名称、特性及公差、特性类型？")

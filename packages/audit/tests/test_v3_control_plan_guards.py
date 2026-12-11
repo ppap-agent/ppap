@@ -85,7 +85,7 @@ def test_detail_row_still_requires_frequency_after_a_section_heading(tmp_path):
     result = check_rule(tmp_path, workbook, 6)
 
     assert result.status == "NG"
-    assert "行号15" in result.suggestions
+    assert "第15行" in result.suggestions
     assert "频率/频次列为空" in result.suggestions
 
 
@@ -97,7 +97,7 @@ def test_sparse_special_characteristic_row_requires_control_method(tmp_path):
     result = check_rule(tmp_path, workbook, 5)
 
     assert result.status == "NG"
-    assert "行号15" in result.suggestions
+    assert "第15行" in result.suggestions
     assert "控制方法列为空" in result.suggestions
 
 

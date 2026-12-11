@@ -556,11 +556,11 @@ class ProcessFlowChartExcelAgent(ExcelAgent):
                 if any(keyword in process_name for keyword in _RULE8_INSPECT_KEYWORDS):
                     continue
                 if idx + 1 >= len(rows):
-                    return "NG", f"工序“{process_name}”命中返工/返修语义，但无后续工序。"
+                    return "NG", f"工序“{process_name}”是返工/返修工序，但后面没有接续的工序。"
                 next_process_name = str(rows[idx + 1].value("工序名称") or "")
                 if any(keyword in next_process_name for keyword in _RULE8_INSPECT_KEYWORDS):
                     continue
-                return "NG", f"工序“{process_name}”命中返工/返修语义，但下一行不是检验或重检。"
+                return "NG", f"工序“{process_name}”是返工/返修工序，但下一道不是检验或重检。"
         return "PASS", ""
 
     @rule("跨文件一致性审核（PFD与特殊特性清单）", clause_id="9")

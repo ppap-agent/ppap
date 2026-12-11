@@ -69,7 +69,7 @@ class ProcessSpecialCharacteristicAgent(ExcelAgent):
                 if not row.is_present(column_name):
                     missing.append(column_name)
             if missing:
-                return "NG", f"工作表{row.sheet_title} 行{row.row_index}存在空值，空值列: {missing}"
+                return "NG", f"工作表“{row.sheet_title}”第{row.row_index}行" + "、".join(f"“{name}”" for name in missing) + "空着"
             checked_rows += 1
 
         if checked_rows == 0:

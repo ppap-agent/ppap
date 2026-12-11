@@ -308,7 +308,7 @@ export default function Submit({ context, watch, layout: at = 'web' }: Props) {
       {list}
     </>, button);
   }
-  return <section className="ppap-node" aria-label="PPAP 预审">
+  return <section className="ppap-node ppap-web" aria-label="PPAP 预审">
     <div className="ppap-submit">{head(button)}</div>
     {requiredLine}
     {record}

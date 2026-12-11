@@ -618,16 +618,16 @@ def directory_sources(read: ReportTableReads, *, process_only: bool) -> Director
     if not plans and read.unavailable(_PGQP1):
         return unknown("同批有未能读取的资料，尚不能确认是否已提交采购件质量计划。", None)
     if not plans:
-        part = None
+        # None of the type is in the batch: one PGQP1 is missing whichever part is submitted, as every clause needing
+        # it says; a part number is named only when PGQP1s are there but none is this part's (below). The report's own
+        # directory is still read first, as before: what it reads and how it fails are this clause's.
         try:
-            own = read.directory(ctx)
+            read.directory(ctx)
         except GuardStop as stop:
             if stop.decision != Decision.UNABLE:
                 raise
-        else:
-            part = own[0] if own else None
         read.inventory()
-        read.need("采购件质量计划（PGQP1）", part=part)
+        read.need("采购件质量计划（PGQP1）")
         return ng("同批次没有《采购件质量计划》独立文件（整份未交）。", None)
     own = read.directory(ctx)
     if not own:

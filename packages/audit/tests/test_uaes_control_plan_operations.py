@@ -152,7 +152,7 @@ def test_production_heading_sharing_the_first_column_is_not_reported_as_absent(t
         assert item.status == "NG"
         assert "未另设该类生产资源列" in item.suggestions and "表头未见列名恰为该类登记写法的生产资源列" not in item.suggestions
         (point,) = item.diagnostic_points
-        assert "在同一列" in point.observation and "未见" not in point.observation
+        assert "是同一列" in point.observation and "未见" not in point.observation
         # The first way's column is named by its kind, not by a heading the original may not use.
         assert "“机器/装置/夹具/工装”" not in point.observation
 

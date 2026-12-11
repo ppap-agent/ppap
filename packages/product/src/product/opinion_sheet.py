@@ -17,7 +17,10 @@ did) with that file's places first; every other audited file it raised or has a 
 are only the verified diagnostic actions (``documents.diagnostic_actions``), merged by their obligation key with the
 highest level kept (INV-05, INV-07, INV-08; the level is no longer shown or used to sort); an NG clause without one
 keeps its own item with the checker's words and, as its fix, the clause's first sentence, never a fix read back from
-prose.
+prose. Beyond that only what is certainly one thing is merged: a missing document by its exact name and part number,
+and the same clause with the same words on the same places raised by several files of one type (a batch-level
+finding), once, in the first file; the same goes for the SQE's checks, never on a clause's fallback words alone. A
+group's 「另见」 are read as one line.
 
 The ``Sheet`` is kept with the round's result writeback the first time it is computed, and everything after reads that
 copy: 「PPAP 审核意见」 (the supplier's record), 「PPAP 核对项」 (the SQE's) and the node control. Only the records are
@@ -27,11 +30,13 @@ list.
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from documents.diagnostic_actions import BATCH_POINT as BATCH
 from documents.location import location_label
 
 from product.customers import by_key, find, type_names
@@ -135,9 +140,44 @@ class Opinion:
     sheet: Sheet | None
 
 
+# Paragraphs of a clause that are not its rule: the 判定细则 and what follows, what the clause applies to and what 「不适用」
+# means, and a category's shared reading (a heading 「本类目通用口径（…）」 and the paragraph under it).
+_RULINGS = re.compile(r"判定细则\s*")
+_ASIDE = re.compile(r"(适用子件|适用范围|适用对象|适用于|此处|“不适用”|「不适用」)")
+_SHARED = "通用口径"
+# A sentence ends at its full stop, or at a line break that does not go on with a list (「须同时满足：」「…；或」 then 「1. …」).
+_SENTENCE_END = re.compile(r"(?<=[。！？])|(?<![：:；;或\s])[ \t]*\n")
+# What the rule says about its verdict, dropped from each of its parts: an aside 「（同日视为满足……不判不通过）」, a
+# trailing 「，未勾选的按结论缺失判不通过」, a part that is the verdict alone 「任一条件不满足即不通过」.
+_VERDICT_ASIDE = re.compile(r"（[^（）]*(?:不?通过|判定)[^（）]*）")
+_VERDICT_TAIL = re.compile(r"[，,][^，,]*(?:不?通过|判定为\s*\w+)$")
+_VERDICT = re.compile(r"(?:不?通过|判定为\s*\w+)$")
+# A sentence that starts as the steps of a check (「识别…如果没有，则该项判定为NG」) is no requirement; a part that still
+# speaks of the verdict or of how PPAP checks is dropped alone. Words in quotes (「勾选“通过”」) are the original's.
+_STEPS_START = re.compile(r"^(识别|只检查|检查|当|若|如果|规则描述|不限模板)")
+_STEPS = re.compile(r"判定|判通过|无法判断|转人工|继续识别|比对列|逐行检查|按此检查|不通过|则通过|提醒|是否|视为|取其")
+_QUOTED = re.compile(r"“[^”]*”|「[^」]*」")
+# A part that explains or gives an example (「说明：…」「例：…」) is not the rule; a list item keeps its own number.
+_EXPLAINS = re.compile(r"^(说明|例|注)[：:]")
+_LIST_ITEM = re.compile(r"(?:^|[：:\s])\d+[.．、]\s*\D")
+# A requirement says what must be so.
+_OBLIGATION = re.compile(r"须|应|不得|不能|不可|缺一不可|必填|至少|有且仅有")
+
+
+def _parts(sentence: str) -> list[str]:
+    """A sentence's parts, split at 「；」 outside brackets: a bracketed aside (「（填写“NA”视为空；…）」) stays in its part."""
+    parts, depth, start = [], 0, 0
+    for index, char in enumerate(sentence):
+        depth += (char in "（(") - (char in "）)")
+        if char in "；;" and depth <= 0:
+            parts.append(sentence[start:index])
+            start = index + 1
+    return [*parts, sentence[start:]]
+
+
 @dataclass(frozen=True)
 class _Basis:
-    """依据: the document type, the clause number and the clause text."""
+    """依据: the document type, the clause number and the clause text, its paragraphs kept."""
 
     document: str
     clause: str
@@ -147,16 +187,51 @@ class _Basis:
         return f"《{self.document}》{self.clause}"
 
     def first(self) -> str:
-        """The clause's first sentence, whole, without its full stop."""
-        return re.split(r"(?<=[。！？])", self.text, maxsplit=1)[0].rstrip("。！？；; ")
+        """The clause's rule sentence, without its full stop: the first sentence of its rule, never what the clause
+        applies to, a reading its category shares, its 判定细则 or what it says about the verdict. Empty when the
+        clause has none (a clause written as the steps of a check)."""
+        paragraphs = [paragraph.strip() for paragraph in re.split(r"\n\s*\n", self.text) if paragraph.strip()]
+        start, shared = len(paragraphs), False
+        for index, paragraph in enumerate(paragraphs):
+            if _RULINGS.fullmatch(paragraph):
+                break
+            if _SHARED in paragraph and not re.search(r"[。！？；]", paragraph):
+                shared = True
+            elif shared:
+                shared = False
+            elif not _ASIDE.match(paragraph):
+                start = index
+                break
+        body = "\n\n".join(itertools.takewhile(lambda paragraph: not _RULINGS.fullmatch(paragraph), paragraphs[start:]))
+        raw = [part.strip().rstrip("。！？ ") for part in _parts(_VERDICT_ASIDE.sub("", _clean(_SENTENCE_END.split(body, maxsplit=1)[0])))]
+        # A sentence that starts as the steps of a check (「识别…」「若…」) is none of it a requirement.
+        if raw and _STEPS_START.match(raw[0]):
+            return ""
+        parts = []
+        for whole in raw:
+            part = whole
+            while _VERDICT_TAIL.search(part):
+                part = _VERDICT_TAIL.sub("", part)
+            if _LIST_ITEM.search(part):
+                # A numbered item is one of a list: kept once its verdict tail is gone, or no list is quoted at all
+                # (never a list with an item missing).
+                if not part or _VERDICT.search(part) or part.endswith("的") or _STEPS.search(_QUOTED.sub("", part)):
+                    return ""
+                parts.append(part)
+            # Outside a numbered item, a part that ended on the verdict is a condition for it (「没有该字段…的，均不通过」);
+            # a part that speaks of the verdict or of how PPAP checks is dropped alone; the sentence's other parts stay.
+            elif part == whole and part and not _VERDICT.search(part) and not part.endswith("的") and not _EXPLAINS.match(part) and not _STEPS.search(_QUOTED.sub("", part)):
+                parts.append(part)
+        sentence = "；".join(parts)
+        return sentence if _OBLIGATION.search(sentence) else ""
 
     def check(self) -> str:
-        """What an SQE checks when nothing more precise was found: the clause and its first sentence."""
+        """What an SQE checks when nothing more precise was found: the clause and its rule sentence."""
         return f"核对{self.ref()}" + (f"（{text}）" if (text := self.first()) else "")
 
     def need(self) -> str:
-        """What the supplier makes true when the checker named no fix: the clause's first sentence."""
-        return f"需要：{text}。" if (text := self.first()) else GENERIC_FIX
+        """What the supplier makes true when the checker named no fix: the clause's rule sentence."""
+        return f"需要：{text}。" if _worded(text := self.first()) else GENERIC_FIX
 
 
 @dataclass
@@ -171,10 +246,22 @@ class _Item:
     bases: list = field(default_factory=list)
     level: str | None = None
     order: tuple = ()
+    # Set when the items are listed (``_sheet``): this item says 「本条还有其他要求」.
     incomplete: bool = False
+    # The file and clause of each check behind the item that has more to check than its items say ("fid:clause"):
+    # 「本条还有其他要求」 is said once per file and clause, after the last of its items as the group lists them.
+    unfinished: list[str] = field(default_factory=list)
     rechecks: list[str] = field(default_factory=list)
     # A document that is not there: listed under 缺少的文件, not under a file.
     missing: bool = False
+    # Which document is not there: its name and part number, exactly as the checker or the 应交 list named them.
+    document: tuple[str, str] | None = None
+    # The files the checker read that part number from (the point's sources): only these are said to write it.
+    part_files: list[str] = field(default_factory=list)
+    # Files of a check merged from several files that have no place of their own in it: named bare in its location.
+    named: list[str] = field(default_factory=list)
+    # An SQE question the checker marks as about the batch (its field starts with BATCH): one answer for every file.
+    batch: bool = False
 
     def add(self, attribute: str, values: Iterable) -> _Item:
         bucket = getattr(self, attribute)
@@ -200,6 +287,23 @@ def inert(text: object) -> str:
     link, a mention, HTML, code or emphasis."""
     text = _EDGE_UNDERSCORE.sub("＿", _clean(text).translate(_MARKDOWN)).replace("://", "：//")
     return re.sub(r"(?i)(www)\.", r"\1．", text)
+
+
+def _worded(text: str) -> bool:
+    """Text that says something: not empty and not punctuation alone."""
+    return bool(re.search(r"\w", text))
+
+
+# A sentence end followed by more punctuation (「。；」) or a separator before one (「；。」): one sentence end.
+_STOP_THEN_MARK = re.compile(r"([。！？])[；;，,、\s]+")
+_MARK_THEN_STOP = re.compile(r"[；;，,、\s]+([。！？])")
+_EMPTY_NEED = re.compile(r"需要：\s*(?=[。；;！？]|$)")
+
+
+def _prose(text: str) -> str:
+    """Text joined from several parts as people write it: no 「。；」, no 「需要：」 with nothing after it."""
+    text = _MARK_THEN_STOP.sub(r"\1", _STOP_THEN_MARK.sub(r"\1", text))
+    return _EMPTY_NEED.sub("", text).strip()
 
 
 def _join(parts: Iterable[str]) -> str:
@@ -262,7 +366,8 @@ def _problem(check: dict, action: dict) -> str:
     if kind == "wrong_document" and value["document"] and value["found_part_number"]:
         return f"提交的《{value['document']}》零件号为 {value['found_part_number']}" + (f"，不是 {value['part_number']}" if value["part_number"] else "")
     if kind == "missing_required_field" and value["field"]:
-        return f"缺少{value['field']}"
+        # The point sits on the place to fill: the field is there and left empty, not missing from the form.
+        return f"“{value['field'].strip('“”')}”没有填写"
     if kind == "mismatch" and all(value[key] for key in ("field", "expected", "actual", "expected_role", "actual_role")):
         return f"{value['field']}不一致：{value['expected_role']}为「{value['expected']}」，{value['actual_role']}为「{value['actual']}」"
     if kind == "out_of_range" and value["field"] and value["value"]:
@@ -289,8 +394,9 @@ def _fix(check: dict, action: dict) -> str:
     what to make true (the checker's requirement), or the one thing to do for a missing or wrong document."""
     value = _operands(check, action)
     kind = action.get("kind")
-    if kind == "condition_failed" and value["requirement"]:
-        return f"需要：{value['requirement']}。"
+    if kind == "condition_failed":
+        # Without a requirement in words, what the clause asks for (``_row``), never the action's own text.
+        return f"需要：{value['requirement']}。" if _worded(value["requirement"]) else ""
     if kind == "mismatch" and all(value[key] for key in ("expected_role", "actual_role")):
         return f"核对{value['expected_role']}和{value['actual_role']}，改成一致。"
     if kind == "missing_document":
@@ -298,7 +404,7 @@ def _fix(check: dict, action: dict) -> str:
     if kind == "wrong_document" and value["document"]:
         return f"换成零件号 {value['part_number']} 的《{value['document']}》。" if value["part_number"] else f"换成正确的《{value['document']}》。"
     if kind == "missing_required_field" and value["field"]:
-        return f"写明{value['field']}。"
+        return f"需要：“{value['field'].strip('“”')}”填写实际内容。"
     if kind == "out_of_range":
         return "核对后改正。"
     return _clean(action.get("instruction"))
@@ -353,7 +459,7 @@ class _Round:
         return item
 
     def basis(self, fid: str, clause: dict) -> _Basis:
-        return _Basis(self.document(fid), _clause_number(clause.get("id")), _clean(clause.get("rule_to_check")))
+        return _Basis(self.document(fid), _clause_number(clause.get("id")), _CONTROL.sub("", str(clause.get("rule_to_check") or "")))
 
     def places(self, fid: str, sources: Iterable[dict]) -> list[str]:
         """Every located source once; places in another file than the item's are prefixed with that file's name (the
@@ -374,7 +480,7 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
     owners: dict[tuple[str, str, str], _Item] = {}
     for position, code in enumerate(round.missing):
         name = type_names().get(code, code)
-        items.append(round.item(files=[name], texts=[f"{name}：本次没有提交"], actions=["补交。"], order=(-1, position), missing=True))
+        items.append(round.item(files=[name], texts=[f"{name}：本次没有提交"], actions=["补交。"], order=(-1, position), missing=True, document=(name, "")))
     for fid, audit in round.audits:
         for index, check in enumerate(audit["checks"]):
             if check.get("outcome") != "NG":
@@ -397,10 +503,19 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
                 sources = action.get("sources", ())
                 row.add("files", [round.name(fid)]).add("fids", [fid]).add("locations", round.places(fid, sources)).add("sites", round.sites(sources))
                 row.add("texts", [_problem(check, action)]).add("actions", [_fix(check, action)])
-                row.incomplete |= semantic.get("diagnostic_complete") is not True
-                row.missing |= action.get("kind") == "missing_document"
+                if action.get("kind") == "missing_document":
+                    value = _operands(check, action)
+                    row.missing = True
+                    row.document = row.document or ((value["document"], value["part_number"]) if value["document"] else None)
+                    if value["part_number"]:
+                        row.add("part_files", [str(source.get("file_version_id")) for source in sources if isinstance(source, dict) and source.get("file_version_id")])
                 owners[(fid, clause, str(action.get("point_id")))] = row
                 rows.append(row)
+            if actions and semantic.get("diagnostic_complete") is not True:
+                # A document to hand in is handed in whole and never says it.
+                for row in rows:
+                    if not row.missing:
+                        row.add("unfinished", [f"{fid}:{clause}"])
             for row in rows:
                 if not row.order:
                     row.order, row.level = order, level
@@ -437,22 +552,34 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
             outcome = check.get("outcome")
             basis = round.basis(fid, check["rule_item"])
             if outcome in {"ERR", "running"}:
-                failed.append(round.item(fid, actions=[basis.check()]))
+                failed.append(round.item(fid, actions=[basis.check()], bases=[basis]))
                 continue
-            if outcome not in {"UNABLE", "uncovered"}:
+            questions = [question for question in _semantic(check).get("fact_questions") or () if isinstance(question, dict)]
+            prompts = [_clean(question.get("prompt")) for question in questions]
+            # An NG clause's questions are what the checker leaves to the SQE beside its verdict: asked, nothing else. A
+            # clause settled NG by answered facts was asked already; its questions are not asked again.
+            machine_ng = outcome == "NG" and (check.get("finding") or {}).get("status") == "NG"
+            if outcome not in {"UNABLE", "uncovered"} and not (machine_ng and any(prompts)):
                 continue
             actions = list(check.get("diagnostic_actions", ()))
             waits = [owner for action in actions if action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and (owner := _owner(owners, action))]
-            if actions and len(waits) == len(actions):
+            if outcome != "NG" and actions and len(waits) == len(actions):
                 # A resolved dependent is no second item: its prerequisite's item says it is checked again (docs/audit.md).
                 for owner in waits:
                     owner.add("rechecks", [basis.ref()])
                 continue
-            questions = [question for question in _semantic(check).get("fact_questions") or () if isinstance(question, dict)]
-            prompts = [_clean(question.get("prompt")) for question in questions]
-            row = round.item(fid, actions=[prompt for prompt in prompts if prompt] or [basis.check()])
-            sources = [*check.get("evidence", ()), *questions]
-            customer.append(row.add("locations", round.places(fid, sources)).add("sites", round.sites(sources)))
+            # A question about the batch is a check of its own (asked once with every file asking it); the clause's
+            # other questions are one check of this file.
+            asking = [(question, prompt) for question, prompt in zip(questions, prompts, strict=True) if prompt]
+            batch = [(question, prompt) for question, prompt in asking if str(question.get("field", "")).startswith(BATCH)]
+            own = [pair for pair in asking if pair not in batch]
+            for part in [part for part in (batch, own) if part] or [[]]:
+                row = round.item(fid, actions=[prompt for _question, prompt in part] or [basis.check()], bases=[basis])
+                row.batch = part is batch
+                # A question says where to look: its own place, not every cell the checker read on the way.
+                asked = [question for question, _prompt in part if _place(question.get("locator"))]
+                sources = asked or [*check.get("evidence", ()), *questions]
+                customer.append(row.add("locations", round.places(fid, sources)).add("sites", round.sites(sources)))
         unmapped = audit.get("unmapped_findings", ())
         for finding in unmapped:
             if finding.get("status") not in {"NG", "ERR"}:
@@ -470,6 +597,65 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
     if not round.audits:
         customer.append(round.item(actions=["核对提交的资料"]))
     return customer, technical
+
+
+def _absorb(kept: _Item, other: _Item, *, words: bool = True) -> None:
+    """``other`` is the same thing as ``kept``: one item, every file, place, clause and level of both kept (INV-01, INV-08)."""
+    kept.add("files", other.files).add("fids", other.fids).add("locations", other.locations).add("sites", other.sites)
+    kept.add("bases", other.bases).add("rechecks", other.rechecks).add("part_files", other.part_files).add("unfinished", other.unfinished)
+    if words:
+        kept.add("texts", other.texts).add("actions", other.actions)
+    if LEVELS.index(other.level) < LEVELS.index(kept.level):
+        kept.level = other.level
+    kept.order = min(kept.order, other.order) if kept.order and other.order else kept.order or other.order
+
+
+def _same_across_files(round: _Round, items: list[_Item]) -> list[_Item]:
+    """Items that are certainly one thing, as one item (INV-07): the same clauses, the same words and the same places
+    in the originals, each raised by another file (a batch-level finding every file of a type reports on the same
+    cells). The same words on each file's own places are as many things as places, each counted; a check whose only
+    words are the clause's fallback (``_Basis.check``) says nothing of its own and is never merged. Items of one file
+    are never merged here: two places in one file are two things unless the checker says otherwise (its obligation
+    key). An SQE question the checker marks as about the batch (``BATCH``) is one question across the files asking it,
+    wherever each puts it. A file of a merged item with no place of its own in it is named in its location (INV-04)."""
+    kinds: dict[tuple, list[_Item]] = {}
+    for item in items:
+        fallback = item.actions == [basis.check() for basis in item.bases]
+        places = tuple(sorted(dict.fromkeys(json.dumps([file, locator], ensure_ascii=False, sort_keys=True) for file, locator in item.sites)))
+        if not item.missing and item.bases and item.fids and places and not fallback and _worded("".join(item.texts + item.actions)):
+            # A question the checker marks as about the batch is one question wherever each file puts it.
+            kinds.setdefault((tuple(sorted({basis.ref() for basis in item.bases})), tuple(item.texts), tuple(item.actions), () if item.batch else places), []).append(item)
+    gone: set[int] = set()
+    for same in kinds.values():
+        files = [fid for item in same for fid in item.fids]
+        if len(same) < 2 or len(files) != len(set(files)):
+            continue
+        kept, *others = sorted(same, key=lambda item: item.order)
+        for other in others:
+            _absorb(kept, other, words=False)
+            gone.add(id(other))
+        if kept.batch and (placed := [(file, locator) for file, locator in kept.sites if locator.get("kind") != "file_version"]):
+            # A file asking a batch question at the whole file has no place of its own in it beside files that do: it
+            # is named, not shown as 「整份文件」.
+            kept.sites = placed
+        kept.named = [fid for fid in kept.fids if not any(file == fid for file, _locator in kept.sites)]
+        kept.fids.sort(key=lambda fid: round.index.get(fid, len(round.index)))
+    return [item for item in items if id(item) not in gone]
+
+
+def _same_document(items: list[_Item]) -> list[_Item]:
+    """Documents to hand in, each once: the same document name and the same part number, exactly (INV-05, INV-07). The
+    first keeps its words (an 应交 type nobody submitted says so); the others add the clauses that need it."""
+    kept: dict[tuple[str, str], _Item] = {}
+    merged = []
+    for item in sorted(items, key=lambda item: item.order):
+        if item.missing and item.document:
+            if (first := kept.get(item.document)) is not None:
+                _absorb(first, item, words=False)
+                continue
+            kept[item.document] = item
+        merged.append(item)
+    return merged
 
 
 def _cell(reference: object) -> tuple[int, int] | None:
@@ -605,25 +791,46 @@ def _location(round: _Round, item: _Item, fid: str) -> str:
     """Where the item is, read from the group of file ``fid``: each file's places with each sheet named once, that
     file's first and without its name (the group names it); another file's places after its name, each file apart
     with 「；」: 「工作表「目录」B4、D4；CP-A100.xlsx 工作表「控制计划」I5」."""
-    if not item.sites:
+    bare = [file for file in item.named if file != fid]
+    if not item.sites and not bare:
         return "、".join(item.locations)
     files: dict[str, list[dict]] = {}
     for file, locator in item.sites:
         files.setdefault(file, []).append(locator)
+    for file in bare:
+        files.setdefault(file, [])
     end = len(round.index)
     order = sorted(files, key=lambda file: (file != fid, round.index.get(file, end)))
-    return "；".join(_file_places(files[file]) if file == fid else f"{round.name(file)} {_file_places(files[file])}" for file in order)
+    return "；".join(_file_places(files[file]) if file == fid else " ".join(filter(None, (round.name(file), _file_places(files[file])))) for file in order)
 
 
 def _row(round: _Round, number: str, item: _Item, fid: str | None) -> Row:
     """One numbered item in the group of file ``fid``; None for the documents to hand in."""
     # Without a fix from the checker, what the clause asks for, in its own first sentence.
     actions = item.actions or [basis.need() for basis in item.bases] or [GENERIC_FIX]
-    fixes = [*actions, *([INCOMPLETE_NOTE] if item.incomplete else []), *(["改好后将一并重新核对" + "、".join(item.rechecks)] if item.rechecks else [])]
-    # A document to hand in has no place in a file and no basis to cite (#389): it is a new file to add.
+    # A document to hand in is handed in whole: 「本条还有其他要求」 has no clause to speak of there.
+    fixes = [*actions, *([INCOMPLETE_NOTE] if item.incomplete and fid else []), *(["改好后将一并重新核对" + "、".join(item.rechecks)] if item.rechecks else [])]
+    # A document to hand in has no place in a file and no basis to cite (#389): it is a new file to add. It says which
+    # documents need it, so the supplier knows what it is for.
     location = _location(round, item, fid) if fid else ""
     basis = "；".join(dict.fromkeys(basis.ref() for basis in item.bases)) if fid else ""
-    return Row(number, _clean(location), _clean(_join(item.texts) or "不符合条款要求"), _clean(_sentence(_join(fixes) or GENERIC_FIX)), _clean(basis))
+    problem = _join(item.texts) or "不符合条款要求"
+    if not fid and (users := _users(item)):
+        # A part number the checkers named is said with the files it was read from (the point's sources), so the
+        # supplier sees where it comes from and can tell a wrong number from a missing file. Without a source the
+        # part number may come from another file than the one needing the document: no file is named then.
+        part = item.document[1] if item.document else ""
+        writers = [round.name(file) for file in item.part_files] if part else []
+        named = "、".join(writers[:3]) + (f" 等 {len(writers)} 份文件" if len(writers) > 3 else "")
+        problem += f"（{users}要用到" + (f"；{named} 写的零件号是 {part}" if writers else "") + "）"
+    return Row(number, _clean(location), _prose(_clean(problem)), _prose(_clean(_sentence(_join(fixes) or GENERIC_FIX))), _clean(basis))
+
+
+def _users(item: _Item) -> str:
+    """「《控制计划》《过程流程图》」: the document types whose clauses need a missing document; three at most by name."""
+    documents = list(dict.fromkeys(basis.document for basis in item.bases))
+    named = "".join(f"《{document}》" for document in documents[:3])
+    return named + (f"等 {len(documents)} 类文件" if len(documents) > 3 else "")
 
 
 def _file_order(round: _Round) -> dict[str, tuple[int, int, int]]:
@@ -660,6 +867,12 @@ def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item
     ordered: list[tuple[str, str | None, list[_Item]]] = [(f"g{index}", fid, _in_file_order(placed.get(fid, []), fid)) for index, fid in enumerate(files, 1)]
     if missing:
         ordered.append(("missing", None, sorted(missing, key=lambda item: item.order)))
+    for _key, _owner, items in ordered:
+        # 「本条还有其他要求」 once per file and clause, after the last of its items as listed, not on each of them.
+        said: set[str] = set()
+        for item in reversed(items):
+            item.incomplete = bool(set(item.unfinished) - said)
+            said.update(item.unfinished)
     numbers: dict[int, tuple[str, str]] = {}
     count = 0
     for key, _fid, items in ordered:
@@ -683,18 +896,30 @@ def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item
 
     by_file: dict[str | None, list[_Item]] = {}
     for item in checks:
+        # A check of several files is listed under the first, as a supplier item is numbered there; a file the check
+        # has a place in leads one it only names.
+        item.fids.sort(key=lambda fid: (not any(file == fid for file, _locator in item.sites), rank.get(fid, last)))
         by_file.setdefault(item.fids[0] if item.fids else None, []).append(item)
     sorted_checks: list[_Item] = []
     for owner in sorted(by_file, key=lambda owner: check_key(by_file[owner][0])):
         # Checks keep their frozen order (customer before technical) as ties: sort is stable.
         sorted_checks += _in_file_order(by_file[owner], owner) if owner else by_file[owner]
+
+    def check_location(item: _Item) -> str:
+        if not item.fids:
+            return _clean("、".join(item.locations))
+        location = _clean(_location(round, item, item.fids[0]))
+        # Another file's places right after this file's name read as one name: set apart when this file has none.
+        own = any(file == item.fids[0] for file, _locator in item.sites) or not item.sites and not [file for file in item.named if file != item.fids[0]]
+        return location if own or not location else f"；{location}"
+
     listed = tuple(
         Check(
             f"{number}-S{index}",
             _clean(round.document(item.fids[0])) if item.fids else None,
             round.name(item.fids[0]) if item.fids else None,
-            _clean(_location(round, item, item.fids[0]) if item.fids else "、".join(item.locations)),
-            _clean(_join(item.actions) or SQE_CHECKS),
+            check_location(item),
+            _prose(_clean(_join(item.actions) or SQE_CHECKS)),
         )
         for index, item in enumerate(sorted_checks, 1)
     )
@@ -727,11 +952,32 @@ def sheet_from_json(data: Mapping) -> Sheet:
     return Sheet(groups, tuple(Check(check["number"], check["document"], check["file"], check["location"], check["check"]) for check in data["checks"]))
 
 
-def _supplier_line(row: Row | SeeAlso) -> str:
-    if isinstance(row, SeeAlso):
-        return f"另见 {row.number}（{inert(row.target_document)}）"
+def _supplier_line(row: Row) -> str:
     text = (f"{inert(row.location)}：" if row.location else "") + f"{inert(row.problem)} → {inert(row.fix)}"
     return f"{row.number}）{text}" + (f"（{inert(row.basis)}）" if row.basis else "")
+
+
+def _numbers(numbers: Sequence[str]) -> str:
+    """「1-21～1-25、1-32」: three or more numbers in a row as a span."""
+    values = [(number, int(number.rsplit("-", 1)[1])) for number in numbers]
+    parts: list[str] = []
+    start = 0
+    for index, (_number, value) in enumerate(values):
+        if index + 1 < len(values) and values[index + 1][1] == value + 1:
+            continue
+        run = values[start : index + 1]
+        parts += [f"{run[0][0]}～{run[-1][0]}"] if len(run) >= 3 else [number for number, _value in run]
+        start = index + 1
+    return "、".join(parts)
+
+
+def see_also_line(rows: Sequence[SeeAlso]) -> str:
+    """A group's 「另见」 as one line, each group pointed to once after its numbers: 「另见 1-21～1-25（潜在过程失效模式及后果分
+    析）、1-123（控制计划）」."""
+    targets: dict[str, list[SeeAlso]] = {}
+    for row in rows:
+        targets.setdefault(row.target, []).append(row)
+    return "另见 " + "、".join(f"{_numbers([row.number for row in same])}（{inert(same[0].target_document)}）" for same in targets.values())
 
 
 def _check_line(check: Check) -> str:
@@ -780,8 +1026,9 @@ def _record(title: str, sheet: Sheet, groups: list[tuple[Group, list[Row | SeeAl
     for group, rows in groups:
         if rows:
             lines += ["", _group_title(group)]
-            for row in rows:
-                lines += ["", _supplier_line(row)]
+            lines += [line for row in rows if isinstance(row, Row) for line in ("", _supplier_line(row))]
+            if seen := [row for row in rows if isinstance(row, SeeAlso)]:
+                lines += ["", see_also_line(seen)]
     if unlisted:
         lines += ["", CUT_SUPPLIER.format(count=unlisted)]
     if sheet.checks:
@@ -863,6 +1110,9 @@ def build_opinion(
     round = _Round(audits, files, round_inputs, customer, required_types)
     supplier, owners = _supplier(round)
     customer_items, technical = _customer_and_technical(round, owners)
+    # Merged once every item is whole (a prerequisite's item has its rechecks): what is certainly one thing, once.
+    supplier = _same_document(_same_across_files(round, supplier))
+    customer_items, technical = _same_across_files(round, customer_items), _same_across_files(round, technical)
     fixed_files = len({fid for item in supplier if not item.missing for fid in item.fids})
     missing = sum(item.missing for item in supplier)
     counts = {"supplier": len(supplier), "customer": len(customer_items), "technical": len(technical), "files": fixed_files}

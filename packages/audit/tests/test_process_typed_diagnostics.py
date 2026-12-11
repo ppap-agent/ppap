@@ -6,7 +6,7 @@ import fitz
 from audit.checkers.uaes.U07.checker import compare_row_values, cover_by_identity_and_keys, cover_by_keys, cover_by_number_and_name, require_citation_and_record
 from audit.checkers.uaes.U16.checker import compare_symbols, cover_groups, require_imprint, require_marks_and_legend
 from audit.contracts import AuditInput, GroupContextInput
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 
 def book(path, name, rows):
@@ -95,6 +95,25 @@ def test_score_verified_cells_and_distinct_arithmetic_operands(tmp_path):
     assert [p.point_id for p in points(compare_row_values(book(path, "PFMEA A", rows)))] == [limit.point_id]
 
 
+def test_a_high_risk_row_names_its_columns_as_the_original_does_and_asks_only_for_what_it_lacks(tmp_path):
+    path = tmp_path / "risk.xlsx"
+    head = ["潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "探测\nDetect", "RPN", "Recommended Action 建议措施", "Responsibility & Target Date 责任者与目标完成日期"]
+    rows = [head, ["变形", "安全", "偏移", 9, 2, 3, "目视", 54, "用已知成分的样块测量后进行比对", "进料检验员"], ["扭曲", "安全", "错位", 9, 2, 3, "目视", 54, None, None]]
+    found = [p for p in points(compare_row_values(book(path, "PFMEA", rows))) if p.point_id.startswith("risk-action")]
+    assert [(p.observation, p.requirement) for p in found] == [
+        ("S=9，属高风险项，“责任者与目标完成日期”栏写的是“进料检验员”，没有写目标完成日期", "在“责任者与目标完成日期”栏写明目标完成日期，不留空，不填“无”“N/A”"),
+        ("S=9，属高风险项，“建议措施”栏空着；“责任者与目标完成日期”栏空着", "在“建议措施”栏写明措施，在“责任者与目标完成日期”栏写明责任人和目标完成日期，不留空，不填“无”“N/A”"),
+    ]
+
+
+def test_an_empty_ap_cell_says_it_is_empty_and_a_written_one_what_it_says(tmp_path):
+    path = tmp_path / "ap.xlsx"
+    head = ["潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "探测\nDetect", "行动优先级", "建议措施", "责任人/目标完成日期"]
+    rows = [head, ["变形", "外观", "偏移", 5, 4, 6, "目视", None, "无", ""], ["扭曲", "外观", "错位", 5, 4, 6, "目视", "Z", "无", ""]]
+    found = [p for p in points(compare_row_values(book(path, "PFMEA", rows))) if p.point_id.startswith("risk-priority")]
+    assert [(p.observation, locs(p)[0]["cell"]) for p in found] == [("AP 空着", "H2"), ("AP 写的是“Z”", "H3")]
+
+
 def test_feature_class_is_not_a_defect_owned_by_the_reference_document(tmp_path):
     part = ["零件号", "P-943"]
     pf = book(
@@ -102,13 +121,137 @@ def test_feature_class_is_not_a_defect_owned_by_the_reference_document(tmp_path)
     )
     counterpart = book(tmp_path / "list.xlsx", "特殊特性清单", [part, ["特殊特性名称", "特性值", "特性类别"], ["椭圆度", "3±1", "SC"]])
     (mismatch,) = points(cover_by_identity_and_keys(pf, batch(counterpart, "T12")))
-    assert mismatch.kind == "mismatch" and (mismatch.expected, mismatch.actual) == ("SC", "CC")
-    assert [(site["sheet"], site["cell"]) for site in locs(mismatch)[:2]] == [("特殊特性清单", "C3"), ("PFMEA", "H3")]
+    # Said like the empty or several-row case: which characteristic, what each side marks, and the PFMEA row to mark.
+    assert mismatch.kind == "condition_failed"
+    assert (mismatch.requirement, mismatch.observation) == ("PFMEA第3行的类别栏标“SC”，与特殊特性清单一致", "特性“椭圆度 3±1”在特殊特性清单标“SC”，PFMEA第3行“椭圆度”的类别栏写的是“CC”")
+    assert [(site["sheet"], site["cell"]) for site in locs(mismatch)] == [("特殊特性清单", "C3"), ("PFMEA", "H3"), ("PFMEA", "A3")]
     pg = book(tmp_path / "pg.xlsx", "PGQP1", [part, ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备", "公差"], ["孔深", "SC", "光学仪", "13±1"]])
     (absent,) = points(cover_by_keys(pf, batch(pg, "E12")))
     assert absent.kind == "condition_failed"
     assert {(site["sheet"], site.get("cell")) for site in locs(absent)[:2]} == {("PGQP1", "A3"), ("PGQP1", "D3")}
     assert all(site["kind"] == "xlsx_range" and site["sheet"] == "PFMEA" for site in locs(absent)[2:])
+
+
+def test_feature_class_left_empty_or_alike_on_several_rows_is_located(tmp_path):
+    # An empty class cell is said empty; several paired rows writing the same are one point naming them all.
+    part = ["零件号", "P-943"]
+    head = ["项目/功能", "要求", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "CLASS类别"]
+    pf = book(
+        tmp_path / "study.xlsx",
+        "PFMEA",
+        [part, head, ["椭圆度", "3±1", "变形", "夹持偏移", 5, 4, 6, None], ["孔深", "9±1", "超深", "刀具磨损", 5, 4, 6, "CC"], ["孔深", "9±1", "过浅", "刀具磨损", 5, 4, 6, "CC"]],
+    )
+    counterpart = book(tmp_path / "list.xlsx", "特殊特性清单", [part, ["特殊特性名称", "特性值", "特性类别"], ["椭圆度", "3±1", "SC"], ["孔深", "9±1", "SC"]])
+    empty, alike = points(cover_by_identity_and_keys(pf, batch(counterpart, "T12")))
+    assert (empty.observation, empty.requirement) == ("特性“椭圆度 3±1”在特殊特性清单标“SC”，PFMEA第3行“椭圆度”的类别栏空着", "PFMEA第3行的类别栏标“SC”，与特殊特性清单一致")
+    assert [site["cell"] for site in locs(empty)] == ["C3", "H3", "A3"]
+    # Several PFMEA rows alike: each named by its own words, and only the one that is the counterpart takes the mark.
+    assert alike.observation == "特性“孔深 9±1”在特殊特性清单第4行标“SC”；PFMEA第4行“孔深”、第5行“孔深”的类别栏写的是“CC”"
+    assert alike.requirement == "PFMEA第4行、第5行中与特殊特性清单第4行对应的那一行，类别栏标“SC”"
+    assert [site["cell"] for site in locs(alike)] == ["C4", "H4", "H5", "A4", "A5"]
+
+
+def test_counterpart_rows_alike_but_marked_differently_never_ask_one_pfmea_row_for_both_marks(tmp_path):
+    part = ["零件号", "P-943"]
+    head = ["项目/功能", "要求", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "CLASS类别"]
+    pf = book(tmp_path / "study.xlsx", "PFMEA", [part, head, ["1#垂直度", "Φ0.05", "超差", "夹持偏移", 5, 4, 6, "CC"]])
+    rows = [["特殊特性名称", "特性值", "特性类别"], ["2#垂直度", "Φ0.05", "CC"], ["3#垂直度", "Φ0.05", "SC"]]
+    counterpart = book(tmp_path / "list.xlsx", "特殊特性清单", [part, *rows])
+    (point,) = points(cover_by_identity_and_keys(pf, batch(counterpart, "T12")))
+    assert point.observation == "特性“3#垂直度 Φ0.05”在特殊特性清单第4行标“SC”（同名同规格的第3行“2#垂直度 Φ0.05”标“CC”）；PFMEA第3行“1#垂直度”的类别栏写的是“CC”"
+    assert point.requirement == "PFMEA第3行与特殊特性清单第4行对应的，类别栏标“SC”；与同名同规格的另一行对应的，按那一行标"
+
+
+def test_two_lists_marking_one_characteristic_differently_ask_the_lists_made_one(tmp_path):
+    # The PFMEA row pairs with a row of each list; the lists disagree, so no mark of the PFMEA agrees with both: the
+    # lists are made one first, every row named by its file.
+    part = ["零件号", "P-943"]
+    head = ["项目/功能", "要求", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "CLASS类别"]
+    pf = book(tmp_path / "study.xlsx", "PFMEA", [part, head, ["1#垂直度", "Φ0.05", "超差", "夹持偏移", 5, 4, 6, "CC"]])
+    first = book(tmp_path / "a.xlsx", "特殊特性清单", [part, ["特殊特性名称", "特性值", "特性类别"], ["1#垂直度", "Φ0.05", "SC"], ["9#垂直度", "Φ0.05", "CC"]])
+    second = book(tmp_path / "b.xlsx", "特殊特性清单", [part, ["特殊特性名称", "特性值", "特性类别"], ["1#垂直度", "Φ0.05", "CC"]])
+    items = [AuditInput(audit_id=name, file_url=str(path)) for name, path in (("a", first), ("b", second))]
+    found = points(cover_by_identity_and_keys(pf, GroupContextInput(by_audit_id={item.audit_id: item for item in items}, by_doc_type={"T12": items})))
+    (point,) = [point for point in found if point.kind == "condition_failed" and "类别" in point.requirement]
+    assert point.observation == (
+        "名称（不计编号）和规格相同的3行，两份特殊特性清单标的类别不同：《a.xlsx》第3行“1#垂直度 Φ0.05”标“SC”；《a.xlsx》第4行“9#垂直度 Φ0.05”标“CC”；《b.xlsx》第3行“1#垂直度 Φ0.05”标“CC”；"
+        "PFMEA第3行“1#垂直度”的类别栏写的是“CC”"
+    )
+    assert point.requirement == "确定这一特性的类别，两份特殊特性清单都改成同一个类别，PFMEA第3行的类别栏照它标"
+    # Every list's class cell named is located, where the lists are made one.
+    assert {(site.get("file_version_id"), site["cell"]) for site in locs(point) if site["sheet"] == "特殊特性清单"} == {("a", "C3"), ("a", "C4"), ("b", "C3")}
+
+
+def test_classes_written_apart_by_a_space_are_two_classes(tmp_path):
+    # 「3 5」 is 3 and 5 (as 「3,5」), not an unknown code 35: the lists disagreeing on it is said like any other class.
+    part = ["零件号", "P-943"]
+    head = ["项目/功能", "要求", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "CLASS类别"]
+    pf = book(tmp_path / "study.xlsx", "PFMEA", [part, head, ["58#同轴度", "Φ0.08 C-D", "超差", "夹持偏移", 5, 4, 6, "3 5"]])
+    first = book(tmp_path / "a.xlsx", "特殊特性清单", [part, ["特殊特性名称", "特性值", "特性类别"], ["58#同轴度", "Φ0.08 C-D", "3 5"]])
+    second = book(tmp_path / "b.xlsx", "特殊特性清单", [part, ["特殊特性名称", "特性值", "特性类别"], ["60#同轴度3", "Φ0.08 C-D", "3"]])
+    items = [AuditInput(audit_id=name, file_url=str(path)) for name, path in (("a", first), ("b", second))]
+    found = points(cover_by_identity_and_keys(pf, GroupContextInput(by_audit_id={item.audit_id: item for item in items}, by_doc_type={"T12": items})))
+    (point,) = [point for point in found if point.kind == "condition_failed" and "类别" in point.requirement]
+    assert point.observation == (
+        "名称（不计编号）和规格相同的两行，两份特殊特性清单标的类别不同：《a.xlsx》第3行“58#同轴度 Φ0.08 C-D”标“3 5”；《b.xlsx》第3行“60#同轴度3 Φ0.08 C-D”标“3”；"
+        "PFMEA第3行“58#同轴度”的类别栏写的是“3 5”"
+    )
+
+
+def test_rows_of_one_list_asking_the_same_pfmea_rows_for_the_same_class_are_one_point(tmp_path):
+    # Two rows of one list alike by name and specification, marked alike, pair with the same PFMEA rows; the other list
+    # marks them differently. Both ask the same cells for the same thing: one point listing every row of both lists,
+    # still complete. With two lists, a row of one list alone is called by its file.
+    part = ["零件号", "P-943"]
+    head = ["项目/功能", "要求", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "CLASS类别"]
+    pf = book(
+        tmp_path / "study.xlsx",
+        "PFMEA",
+        [part, head, ["2#粗糙度", "Rz25", "超差", "刀具磨损", 5, 4, 6, "CC"], ["3#粗糙度", "Rz25", "超差", "刀具磨损", 5, 4, 6, "CC"], ["椭圆度", "3±1", "变形", "夹持偏移", 5, 4, 6, None]],
+    )
+    head = ["特殊特性名称", "特性值", "特性类别"]
+    first = book(tmp_path / "a.xlsx", "特殊特性清单", [part, head, ["3#粗糙度", "Rz25", "SC"], ["1#粗糙度", "Rz25", "SC"], ["椭圆度", "3±1", "SC"]])
+    second = book(tmp_path / "b.xlsx", "特殊特性清单", [part, head, ["2#粗糙度", "Rz25", "CC"], ["3#粗糙度", "Rz25", "CC"]])
+    items = [AuditInput(audit_id=name, file_url=str(path)) for name, path in (("a", first), ("b", second))]
+    result = cover_by_identity_and_keys(pf, GroupContextInput(by_audit_id={item.audit_id: item for item in items}, by_doc_type={"T12": items}))
+    alike, alone = points(result)
+    assert result.diagnostic_complete is True
+    assert alike.observation == (
+        "名称（不计编号）和规格相同的4行，两份特殊特性清单标的类别不同：《a.xlsx》第3行“3#粗糙度 Rz25”标“SC”；《a.xlsx》第4行“1#粗糙度 Rz25”标“SC”；"
+        "《b.xlsx》第3行“2#粗糙度 Rz25”标“CC”；《b.xlsx》第4行“3#粗糙度 Rz25”标“CC”；PFMEA第3行“2#粗糙度”、第4行“3#粗糙度”的类别栏写的是“CC”"
+    )
+    assert alike.requirement == "确定这几个特性各自的类别，两份特殊特性清单对同一特性标成一样，PFMEA第3行、第4行的类别栏照它标"
+    assert {(site.get("file_version_id"), site["cell"]) for site in locs(alike) if site["sheet"] == "特殊特性清单"} == {("a", "C3"), ("a", "C4"), ("b", "C3"), ("b", "C4")}
+    assert (alone.observation, alone.requirement) == ("《a.xlsx》第5行“椭圆度 3±1”标“SC”，PFMEA第5行“椭圆度”的类别栏空着", "PFMEA第5行的类别栏标“SC”，与《a.xlsx》一致")
+
+
+def test_two_list_rows_asking_one_pfmea_row_for_one_class_are_one_complete_point(tmp_path):
+    part = ["零件号", "P-943"]
+    head = ["项目/功能", "要求", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度", "CLASS类别"]
+    pf = book(tmp_path / "study.xlsx", "PFMEA", [part, head, ["粗糙度", "Ra1.6", "超差", "刀具磨损", 5, 4, 6, "CC"]])
+    counterpart = book(tmp_path / "list.xlsx", "特殊特性清单", [part, ["特殊特性名称", "特性值", "特性类别"], ["93#粗糙度", "Ra1.6", "SC"], ["91#粗糙度", "Ra1.6", "SC"]])
+    result = cover_by_identity_and_keys(pf, batch(counterpart, "T12"))
+    (point,) = points(result)
+    # Both failures are told by the one point: the clause's diagnosis is complete.
+    assert result.diagnostic_complete is True
+    assert point.observation == "特性“93#粗糙度 Ra1.6”、“91#粗糙度 Ra1.6”在特殊特性清单标“SC”，PFMEA第3行“粗糙度”的类别栏写的是“CC”"
+    assert point.requirement == "PFMEA第3行的类别栏标“SC”，与特殊特性清单一致"
+
+
+def test_same_failure_scored_differently_is_located_on_both_rows(tmp_path):
+    # The second row's failure mode is merged from the first: its scores still locate the point.
+    path = tmp_path / "same.xlsx"
+    book(
+        path,
+        "PFMEA",
+        [["潜在失效模式", "潜在失效原因", "预防控制", "探测控制", "严重度", "频度", "探测度"], ["变形", "夹持偏移", "首检", "目视", 6, 2, 3], [None, "夹持偏移", "首检", "目视", 7, 2, 3]],
+    )
+    workbook = load_workbook(path)
+    workbook.active.merge_cells("A2:A3")
+    workbook.save(path)
+    (same,) = [p for p in points(compare_row_values(path)) if p.point_id.startswith("equal-condition-scores")]
+    assert (same.requirement, same.observation) == ("同一失效的评分改成一致", "第2、3行失效模式、起因、控制相同，S/O/D 写成6/2/3和7/2/3")
+    assert {"E2", "F2", "G2", "E3", "F3", "G3"} <= {site["cell"] for site in locs(same)}
 
 
 def test_missing_step_keeps_source_and_checked_scope_without_a_fictitious_cell(tmp_path):
@@ -135,7 +278,7 @@ def test_flow_feature_cites_no_classification_lane_and_quotes_no_unread_words(tm
     (feature,) = points(require_marks_and_legend(book(tmp_path / "lane.xlsx", "过程流程图", rows)))
     assert [s["cell"] for s in locs(feature)] == ["D2"]
     # The cell read is quoted as written, its value included.
-    assert feature.observation == "特性栏写有“Critical characteristic: bore”，未见 CC、SC、YC、YS、★、◆ 符号"
+    assert feature.observation == "特性栏写有“Critical characteristic: bore”，没有 CC、SC、YC、YS、★、◆ 符号"
 
 
 def test_flow_feature_label_read_in_a_lane_cites_that_lane(tmp_path):
@@ -143,13 +286,13 @@ def test_flow_feature_label_read_in_a_lane_cites_that_lane(tmp_path):
     rows = [["STP工序号", "特性分类", "过程描述\nProcess description", "产品特性"], ["10", "关键特性：", "压接", "外径"], ["20", None, "装配", "长度"], ["注释Notes", "K 关键工序"]]
     (feature,) = [p for p in points(require_marks_and_legend(book(tmp_path / "lane.xlsx", "过程流程图", rows))) if p.point_id.startswith("feature-classification")]
     assert [s["cell"] for s in locs(feature)] == ["D2", "B2"]
-    assert feature.observation == "“特性分类”栏写有“关键特性：”，未见 CC、SC、YC、YS、★、◆ 符号"
+    assert feature.observation == "“特性分类”栏写有“关键特性：”，没有 CC、SC、YC、YS、★、◆ 符号"
 
 
 def test_flow_feature_quotes_the_whole_cell(tmp_path):
     rows = [["STP工序号", "加工", "过程描述\nProcess description", "产品特性"], ["10", "K", "压接", "特殊特性：无"], ["注释Notes", "K 关键工序"]]
     (feature,) = points(require_marks_and_legend(book(tmp_path / "none.xlsx", "过程流程图", rows)))
-    assert feature.observation == "特性栏写有“特殊特性：无”，未见 CC、SC、YC、YS、★、◆ 符号"
+    assert feature.observation == "特性栏写有“特殊特性：无”，没有 CC、SC、YC、YS、★、◆ 符号"
 
 
 def test_flow_feature_quote_starts_at_the_label(tmp_path):
@@ -157,7 +300,7 @@ def test_flow_feature_quote_starts_at_the_label(tmp_path):
     said = "外径Φ25±0.05mm，圆度0.01，表面粗糙度Ra0.8，端面跳动0.02，关键特性：外径"
     rows = [["STP工序号", "加工", "过程描述\nProcess description", "产品特性"], ["10", "K", "压接", said], ["注释Notes", "K 关键工序"]]
     (feature,) = points(require_marks_and_legend(book(tmp_path / "long.xlsx", "过程流程图", rows)))
-    assert feature.observation == "特性栏写有“…关键特性：外径”，未见 CC、SC、YC、YS、★、◆ 符号"
+    assert feature.observation == "特性栏写有“…关键特性：外径”，没有 CC、SC、YC、YS、★、◆ 符号"
 
 
 def test_flow_stamp_unread_by_the_image_reader_presumes_no_stamp(tmp_path, monkeypatch):
@@ -174,7 +317,7 @@ def test_flow_without_pictures_or_controlled_words_keeps_the_stamp_diagnosis_ope
     # Shapes and text boxes of the drawing layer are not all read: NG stands, but nothing is said of them.
     result = require_imprint(book(tmp_path / "plain.xlsx", "过程流程图", [["STP工序号", "过程描述"], ["10", "压接"]]))
     (point,) = points(result)
-    assert point.observation == "单元格中未见“受控”字样，原件未见嵌入图片" and result.diagnostic_complete is False
+    assert point.observation == "单元格里没有“受控”字样，文件里也没有图片" and result.diagnostic_complete is False
     assert "绘图层" not in result.suggestions
 
 
@@ -324,7 +467,7 @@ def test_flow_symbols_claim_only_the_lanes_read(tmp_path):
     rows = [["STP工序号", "分类", "过程描述\nProcess description", "加工", "检验"], ["10", None, "压接", "○", None], ["20", None, "装配", None, "□"], ["注释Notes", "○加工 □检验"]]
     result = compare_symbols(book(tmp_path / "right.xlsx", "过程流程图", rows))
     found = [p for p in points(result) if p.point_id.startswith("operation-symbol")]
-    assert found and all(p.observation == "本工序的“分类”栏未见过程分类符号" for p in found)
+    assert found and all(p.observation == "本工序的“分类”栏没有过程分类符号" for p in found)
     assert result.diagnostic_complete is False
     rows = [["STP工序号", "符号", "过程描述\nProcess description", "检验"], ["10", "○", "压接", None], ["20", "○", "最终检验", "□"], ["注释Notes", "○加工", "□检验"]]
     result = compare_symbols(book(tmp_path / "inspect.xlsx", "过程流程图", rows))
@@ -446,7 +589,7 @@ def test_illegible_imprint_cites_only_the_page_it_was_seen_on(tmp_path, monkeypa
     )
     monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: next(readings)))
     (imprint,) = points(require_imprint(path))
-    assert imprint.observation == "图像识读见疑似印章，未能辨认章内文字或受控标识"
+    assert imprint.observation == "有疑似印章，但章内文字或受控标识看不清"
     assert {s["page"] for s in locs(imprint)} == {2}
 
 
@@ -510,7 +653,7 @@ def test_flow_nodes_read_only_numbered_steps_as_operations(tmp_path):
     rows = [["STP工序号", "加工", "检验", "过程描述\nProcess description"], ["OP10", "○", None, "进货检验"], ["OP20", "○", None, "压接"]]
     rows += [["30A", "○", None, "返工"], ["OP40", "○", None, "出货检验"], ["OP50", "○", None, "成品入库"], ["注释Notes", "○加工", "□检验"]]
     result = cover_groups(book(tmp_path / "op.xlsx", "过程流程图", rows))
-    assert len(points(result)) == 4 and all(p.observation.startswith("以数字编号的工序行中未认出") for p in result.diagnostic_points)
+    assert len(points(result)) == 4 and all(p.observation.startswith("流程图没有") for p in result.diagnostic_points)
     rows = [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "返工"], ["见附页", "○", "进货检验"], ["30", "○", "出货检验"], ["40", "○", "成品入库"]]
     (point,) = points(cover_groups(book(tmp_path / "unread.xlsx", "过程流程图", rows)))
     assert point.point_id == "node:来料控制"
@@ -615,7 +758,7 @@ def test_flow_nodes_unanchored_text_box_keeps_the_drawing_layer_unclaimed(tmp_pa
     assert [p.point_id for p in points(result)] == ["node:异常处理"] and result.diagnostic_complete is False
     assert "绘图层" not in result.suggestions
     # The unread text box is not counted as text read: only the cells are said.
-    assert "其余单元格文字中未认出" in result.diagnostic_points[0].observation
+    assert result.diagnostic_points[0].observation.startswith("流程图单元格里没有异常处理工序或不合格分支")
 
 
 def test_flow_cells_beyond_the_read_extent_are_not_said_read(tmp_path):
@@ -664,19 +807,21 @@ def test_flow_nodes_say_what_was_read_for_them(tmp_path):
     rows = [["序", "内容"], ["10", "进货检验"], ["20", "出货检验"], ["30", "返工"], ["40", "成品入库"]]
     result = cover_groups(book(tmp_path / "flat.xlsx", "Flow", rows))
     assert len(points(result)) == 4 and result.diagnostic_complete is False
-    assert "对应工序" not in result.suggestions and all(p.observation.startswith("未定位到流程图的工序表") for p in result.diagnostic_points)
+    assert "对应工序" not in result.suggestions and all(p.observation.startswith("流程图里找不到列有工序号的工序表，") for p in result.diagnostic_points)
     # With a table, incoming control is read from operation rows only: the note under the table is no operation.
     head = ["STP工序号", "加工", "过程描述\nProcess description"]
     rows = [head, ["10", "○", "压接"], ["20", "○", "返工"], ["30", "○", "出货检验"], ["40", "○", "成品入库"], ["备注", "原材料由来料检验确认"]]
     result = cover_groups(book(tmp_path / "table.xlsx", "过程流程图", rows))
     (point,) = points(result)
-    assert point.observation == "以数字编号的工序行中未认出来料控制的对应工序，其余文字中未认出来料控制的免检、直送上线、供方自检等声明或不设该节点的说明"
+    assert point.observation == "流程图没有来料控制工序（进货检验、来料接收、原材料入库检验都没有），也没有写明免检、直送上线或供方自检"
+    # The place to add it is the operation rows, step to description.
+    assert [loc["start"] + ":" + loc["end"] for loc in locs(point)] == ["A2:C5"]
     # A separate submission note may state the node does not apply; it is not read, so the diagnosis is not complete.
     assert result.diagnostic_complete is False
     # "报废处理" is no whole disposition phrase: the row is said not recognised, not absent.
     rows = [head, ["10", "○", "进货检验"], ["20", "○", "报废处理"], ["30", "○", "出货检验"], ["40", "○", "成品入库"]]
     (point,) = points(cover_groups(book(tmp_path / "scrap.xlsx", "过程流程图", rows)))
-    assert point.observation.startswith("以数字编号的工序行中未认出异常处理的对应工序，") and "书面说明" not in point.observation
+    assert point.observation.startswith("流程图没有异常处理工序或不合格分支") and "书面说明" not in point.observation
 
 
 def test_flow_nodes_on_a_flow_sheet_without_a_header_fail_as_before(tmp_path):
@@ -772,7 +917,7 @@ def test_flow_page_tick_without_symbol_is_said_as_read():
     result = compare_page_observations(_PageRead(pages))
     # A tick is an accepted form: its unread symbol locates nothing for the supplier to fix.
     assert result.status == "NG" and not result.diagnostic_points and result.diagnostic_complete is False
-    assert "图像识读记为勾选或连线，但未读出所勾或所连的分类符号" in result.reason
+    assert "本工序有勾选或连线，但看不出所勾或所连的分类符号" in result.reason
 
 
 def test_flow_page_tick_without_symbol_keeps_reading_for_a_located_failure():
@@ -849,14 +994,14 @@ def test_flow_symbols_say_only_the_lanes_compared(tmp_path, monkeypatch):
     # Empty graphic lanes are not said to hold codes.
     rows = [["STP工序号", "加工", "检验", "过程描述\nProcess description", "过程分类代码"], ["10", None, None, "装配", "J"], ["20", None, None, "最终检验", "Q"], ["注释Notes", "J=加工；Q=检验"]]
     (point,) = points(compare_symbols(book(tmp_path / "codes.xlsx", "过程流程图", rows)))
-    assert point.observation == "“过程分类代码”栏只写了“J”、“Q”，标代码的工序行的“加工”“检验”栏未见图形符号"
+    assert point.observation == "“过程分类代码”栏只写了“J”、“Q”，标代码的工序行的“加工”“检验”栏没有图形符号"
     # What the code column holds is not called "no graphic symbol": only where the classification was written is said.
     assert "不算标准化" not in point.requirement + (point.observation or "")
     # A connector line over a lane is not read: only the lane's cells are said empty.
     monkeypatch.setattr(FlowChart, "drawings", lambda self: [Drawing((2, 2, 3, 2), True)])
     rows = [["STP工序号", "加工", "检验", "过程描述\nProcess description"], ["10", "○", None, "压接"], ["20", None, None, "装配"], ["30", None, "◇", "最终检验"], ["注释Notes", "○加工", "◇检验"]]
     (point,) = [p for p in points(compare_symbols(book(tmp_path / "line.xlsx", "过程流程图", rows))) if p.point_id.startswith("operation-symbol")]
-    assert point.observation == "本工序的“加工”“检验”栏单元格中未见过程分类符号，栏内连线未作分类识读"
+    assert point.observation == "本工序的“加工”“检验”栏单元格中没有过程分类符号"
 
 
 def test_flow_key_operation_names_a_code_lane_left_of_the_step(tmp_path):

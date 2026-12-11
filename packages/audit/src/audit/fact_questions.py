@@ -14,13 +14,18 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from audit.models import public_locator
 
+# The longest question an SQE is asked.
+PROMPT_LIMIT = 1000
+# The longest field a question is identified by.
+FIELD_LIMIT = 256
+
 
 class FactQuestion(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     file_version_id: str = Field(min_length=1, max_length=128)
-    field: str = Field(min_length=1, max_length=256)
-    prompt: str = Field(min_length=1, max_length=1000)
+    field: str = Field(min_length=1, max_length=FIELD_LIMIT)
+    prompt: str = Field(min_length=1, max_length=PROMPT_LIMIT)
     answer_type: Literal["boolean", "text"]
     locator: dict[str, Any]
 

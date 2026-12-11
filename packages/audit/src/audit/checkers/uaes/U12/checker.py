@@ -41,7 +41,7 @@ from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import Verdict, clause, na, ng, unable
 from audit.contracts import DiagnosticPoint, EvidenceSource, MismatchPoint, MissingFieldPoint, UnreadPoint
 from audit.engine.rule_engine import Decision, GuardStop, Table
-from audit.tools.audit_diagnostics import condition_failure, diagnosed, visual_witnesses
+from audit.tools.audit_diagnostics import condition_failure, diagnosed, missing_document, visual_witnesses
 from audit.tools.batch import candidate_files, original_name
 from audit.tools.compare import all_of, compact
 from audit.tools.read import evidence_source, worksheets
@@ -57,8 +57,10 @@ SIGNATURES = {
     "approved": "供应商批准栏有手写签字（或电子手写签名图层），不是打印体姓名",
     "stamp": "签署区至少有一处印章（受控章或公章，含电子签章图层）",
 }
-UNSIGNED = {"prepared": "未见编制栏的手写签字", "checked": "未见审核栏的手写签字", "approved": "未见批准栏的手写签字", "stamp": "签署区未见印章"}
+UNSIGNED = {"prepared": "编制栏没有手写签字", "checked": "审核栏没有手写签字", "approved": "批准栏没有手写签字", "stamp": "签署区没有印章"}
 # SCL:2's four column kinds, with the header names the clause accepts for each.
+# The four fields every row fills (SCL:2), by the columns that hold each.
+ROW_FIELDS = (("编号", ("特性编号",)), ("特性名称", NAMES), ("特性及公差", ("特性值",)), ("特性类型", ("特性类别",)))
 COLUMN_FORMS = {"编号/序号": "“编号/序号”", "特性名称": "“产品特性/过程特性/特殊特性名称”", "特性及公差": "“特性及公差/特性值”", "特性类型/类别": "“特性类型/特性类别”"}
 
 
@@ -138,7 +140,7 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
                     condition_failure(
                         point_id=f"material:{title}:{row.row_index}",
                         requirement="每行的产品名称/零件号同时写明物料名称和物料编号",
-                        observation=f"产品名称/零件号写的是“{text.strip()}”，未读出物料{'编号' if not parts_in(text) else '名称'}",
+                        observation=f"产品名称/零件号写的是“{text.strip()}”，没有写物料{'编号' if not parts_in(text) else '名称'}",
                         sources=(written,),
                     )
                 )
@@ -151,7 +153,7 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
             msg = f"各工作表未见{'、'.join(missing)}"
             problems.append(msg)
             locations = sites(*(examined_range(form.tables, sheet, 1, 1, *sheet_extent(sheet)) for sheet in worksheets(ctx)))
-            unseen = f"已核各工作表未见{'、'.join(missing)}"
+            unseen = f"各工作表都没有{'、'.join(missing)}"
             points.append(condition_failure(point_id="labelled-material", requirement="写明物料名称和物料编号，两栏都填内容", observation=unseen, sources=locations))
     # Header fields: the rows above the characteristic rows, the table header included.
     sheets = Table(ctx).find_sheets("特殊特性清单", on_missing=Decision.IGNORE)
@@ -165,7 +167,7 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
             msg = f"“{sheet.title}”表头（第1～{top}行）未见{'、'.join(absent)}字段"
             problems.append(msg)
             region = sites(examined_range(form.tables, sheet, 1, 1, top, columns))
-            points.extend(condition_failure(point_id=f"header:{field}", requirement=f"表头写明{field}", observation=f"已核表头未见{field}", sources=region) for field in absent)
+            points.extend(condition_failure(point_id=f"header:{field}", requirement=f"表头写明{field}", observation=f"表头没有{field}", sources=region) for field in absent)
     elif reason := form.unreadable():
         return unable(f"{reason}，表头与签署尚未读取，需人工复核。", None)
     # Without a located list sheet the header fields were never checked; the reason says so instead of calling them complete.
@@ -183,7 +185,7 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
         return diagnosed(
             result,
             *(
-                condition_failure(point_id=key, requirement=SIGNATURES[key], observation="原件未含任何图片、绘图或嵌入对象", sources=(inventory,))
+                condition_failure(point_id=key, requirement=SIGNATURES[key], observation="文件里没有任何签字、签名或印章的图片", sources=(inventory,))
                 for key in ("prepared", "checked", "approved", "stamp")
             ),
             complete=not open_scope and header_checked,
@@ -218,6 +220,9 @@ def required_record_fields(form: FeatureList) -> Verdict:
         if reason := form.unreadable():
             return unable(f"{reason}，尚不能确认特殊特性清单的四类列，需人工复核。", None)
         return ng("未定位到含编号/序号、特性名称、特性及公差、特性类型四类列中至少两类的清单表头，缺列不通过。", None)
+    # A list mixing part numbers no submitted original settles: the SQE picks the rows of the part submitted.
+    if form.own_part(ctx)[0] is None and not form.unreadable() and (questions := form.part_rows_question(ctx, ROW_FIELDS)):
+        return unable(f"{form.own_part(ctx)[1]}，尚不能按本件号过滤行范围，需人工复核。", None, fact_questions=questions)
     part, rows, scope = form.scoped(ctx)
     for sheet in sheets:
         if rows and sheet.title not in {title for title, _row, _columns in rows}:
@@ -230,7 +235,7 @@ def required_record_fields(form: FeatureList) -> Verdict:
             result = ng(f"按本件号{part}过滤。特殊特性清单“{sheet.title}”表头（第{header}行）未见{'、'.join(missing)}列；按列结构判定，参与逐行必填判定0行（不表示表体无记录）{reminder}。", None)
             region = sites(examined_range(form.tables, sheet, header, 1, header, sheet_extent(sheet)[1]))
             # A proved missing column fails the clause: other sheets and the row values are not read.
-            return diagnosed(result, *(condition_failure(point_id=f"column:{field}", requirement=f"清单设{COLUMN_FORMS[field]}列", observation=f"未见{field}列", sources=region) for field in missing))
+            return diagnosed(result, *(condition_failure(point_id=f"column:{field}", requirement=f"清单设{COLUMN_FORMS[field]}列", observation=f"没有{field}列", sources=region) for field in missing))
     points: list[DiagnosticPoint | None] = []
     if not rows:
         return ng(f"{scope}：已读清单行中未见本件号的特性行，应填内容缺失。", None)
@@ -373,11 +378,47 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
                     files.setdefault(number, []).append(name)
             per_number = (f"{number}见《{'》《'.join(names[:3])}》{f'等{len(names)}份' if len(names) > 3 else ''}" for number, names in sorted(files.items()))
             written = "；".join(per_number) or "同批其他文件中未读到标明的零件号"
-            return ng(
-                f"比对源错配：同批次未提交图纸与PGQP1，特殊特性清单为多件号混装（各行件号{'、'.join(sorted(listed))}）；同批各文件所写零件号：{written}。"
+            result = ng(
+                f"零件号不一致：同批次未提交图纸与PGQP1，特殊特性清单为多件号混装（各行件号{'、'.join(sorted(listed))}）；同批各文件所写零件号：{written}。"
                 "所交资料不能确定本件号，本条不通过。请确定本次送审的零件号并使各文件一致，提交该零件号的图纸和PGQP1。",
                 None,
             )
+            # What the other files write, read also under a label (a control plan's header form, a plan table's column),
+            # each number with the files writing it: the supplier makes them one. The list may mix part numbers; that
+            # is said as the background, not as the fault.
+            writing = form.stated_parts(below=True)
+            stated_numbers: set[str] = set().union(*writing.values()) if writing else set()
+            # Files writing the same numbers together: 「《a》《b》写X，《c》写Y、Z」.
+            by_numbers: dict[tuple[str, ...], list[str]] = {}
+            for name, numbers in sorted(writing.items()):
+                by_numbers.setdefault(tuple(sorted(numbers)), []).append(name)
+            others = "，".join(
+                f"{''.join(f'《{name}》' for name in names[:6])}{f'等{len(names)}份' if len(names) > 6 else ''}写{'、'.join(map(form.written, numbers))}"
+                for numbers, names in sorted(by_numbers.items())
+            )
+            # When the files write several numbers, that is the one thing to fix, said alike by every list of the
+            # batch: which numbers this list's own rows write is background (a list may mix them), not a place to
+            # change, so neither said nor cited, and the lists' items are one (``opinion_sheet``). A file writing one
+            # number this list has no row of is this list's own fact, at its rows.
+            several = len(stated_numbers) > 1
+            point = condition_failure(
+                point_id="own-part",
+                requirement="确定本次送审的零件号，各文件写成同一个；特殊特性清单可以保留其他零件号的行，但须有本次送审零件号的行",
+                observation=(
+                    f"同批各文件写的零件号不一致：{others}"
+                    if several
+                    else f"{others}，特殊特性清单各行写的是{'、'.join(sorted(listed))}，没有这个零件号的行"
+                    if stated_numbers and not stated_numbers & listed
+                    else others or "同批其他文件没有写零件号"
+                ),
+                sources=sites(
+                    *(() if several else (cell_site(form.tables, *at) for at in form.row_id_places)),
+                    *(source for number in sorted(stated_numbers) for source in form.stated_sources.get(number, ())),
+                ),
+            )
+            # The drawing and the PGQP1 to hand in are documents of their own: listed once under the documents to hand
+            # in, with every other clause needing them, not repeated in this fix.
+            return diagnosed(result, point, missing_document("图纸"), missing_document("采购件质量计划（PGQP1）"))
         return na("同批次未提交图纸与PGQP1，无跨表比对对象，本条不适用；未按全表统计，缺件只在包级计一次。", None)
     if form.own_part(ctx)[0] is None:
         listed, peers, labels, unread = form.identity_sets(ctx)
@@ -389,7 +430,7 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
             if unread:
                 labels.append("另有比对文件的件号未能读出")
             result = ng(
-                f"比对源错配：特殊特性清单为多件号混装（各行件号{'、'.join(sorted(listed)) or '未读'}），"
+                f"零件号不一致：特殊特性清单为多件号混装（各行件号{'、'.join(sorted(listed)) or '未读'}），"
                 + ("；".join(labels) or "同批其他文件中未读到标明的本件号")
                 + "。所交资料不能确定本件号，不逐格比对。请统一本批各文件写的零件号，使本件号能够确定，并提交零件号一致的PGQP1和图纸。",
                 None,
@@ -401,7 +442,8 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
             if stated := form.batch_parts():
                 labels.append(f"同批其他提交文件写明的零件号{'、'.join(sorted(stated))}")
             result = ng(
-                f"比对源错配：特殊特性清单各行件号{'、'.join(sorted(listed)) or '未读'}，{'；'.join(labels)}。各文件所写件号不能确定同一本件号，不逐格比对异号源。请提交零件号一致的PGQP1和图纸。", None
+                f"零件号不一致：特殊特性清单各行件号{'、'.join(sorted(listed)) or '未读'}，{'；'.join(labels)}。各文件所写件号不能确定同一本件号，未逐格比较。请提交零件号一致的PGQP1和图纸。",
+                None,
             )
             return disjoint_ids(result, listed, peers)
     part, rows, scope = form.scoped(ctx)
@@ -479,7 +521,7 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
             cross.append(MismatchPoint(point_id=occurrence("part", pair), field="零件号", expected_role="清单", expected=part, actual_role=role, actual=value, sources=pair) if pair else None)
         # A comparison source of another number is a source mismatch: the clause fails (revision 6). The cells are
         # not compared, and later sources are not read.
-        result = ng(f"{scope}。比对源错配：{'；'.join(mismatched)}，与本件号{part}不同，未逐格比较；请提交零件号一致的PGQP1和图纸。", None)
+        result = ng(f"{scope}。零件号不一致：{'；'.join(mismatched)}，与本件号{part}不同，未逐格比较；请提交零件号一致的PGQP1和图纸。", None)
         return diagnosed(result, *cross, complete=False)
     if not plans:
         notes.append("同批次未提交PGQP1，以已确认同号的图纸为唯一基准")
@@ -538,9 +580,9 @@ def reciprocal_coverage(form: FeatureList) -> Verdict:
                             point_id=occurrence(f"coverage:{feature.where}", (peer,) if peer else ()),
                             requirement=f"清单为{_kind}中标为特殊特性的{f'“{shown}”' if keyed else '这一项'}设对应行，特性名称、规格公差与{_kind}一致",
                             observation=(
-                                f"按特性名称与规格公差两键比对，本件号清单行中未配对到“{shown}”"
+                                f"清单中没有“{shown}”这一行"
                                 if keyed
-                                else f"{_kind}这一特殊特性项（标记“{feature.mark}”）{f'只读到“{shown}”' if shown else '未读到特性名称和规格公差'}，不能与清单按两键配对"
+                                else f"{_kind}这一特殊特性项（标记“{feature.mark}”）{f'只写了“{shown}”' if shown else '没有写特性名称和规格公差'}，清单中找不到对应行"
                             ),
                             sources=(peer, *keys, *searched) if peer and keys and searched else (),
                         )

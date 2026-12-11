@@ -66,9 +66,9 @@ KEY_OPERATION = "至少一道工序带关键工序标记（K、K1…、★、◆
 FEATURE_MARK = "产品特性、过程特性列中的关键、重要、特殊特性标上符号（CC、SC、YC、YS、★ 等）"
 # PFD:1 items read from the page image: what the clause asks and what the original shows when it is not met.
 MARK_POINTS = {
-    "key_operation": (KEY_OPERATION, "图像识读未见工序带关键工序标记（K、★、◆、加粗、底色、虚框等）"),
-    "characteristic_marks": (FEATURE_MARK, "图像识读未见特性按要求标有 CC、SC、YC、YS、★ 等符号"),
-    "legend": ("文件内有图例或注释，说明所用关键标识的含义", "图像识读未见图例或注释对所用每种关键标识说明含义"),
+    "key_operation": (KEY_OPERATION, "工序都没有关键工序标记（K、★、◆、加粗、底色、虚框等）"),
+    "characteristic_marks": (FEATURE_MARK, "特性没有标 CC、SC、YC、YS、★ 等符号"),
+    "legend": ("文件内有图例或注释，说明所用关键标识的含义", "没有图例或注释说明所用关键标识的含义"),
 }
 
 # PFD:2, item by item, in the clause's own words.
@@ -80,8 +80,8 @@ GRAPHIC_SYMBOLS = "工序活动用标准化图形符号表达并在图例中定�
 
 # PFD:3: a stamp, its words legible.
 CONTROLLED_STAMP = "流程图上盖受控章，章内文字和受控标识清晰可辨"
-NO_STAMP = "图像识读未见受控章"
-ILLEGIBLE_STAMP = "图像识读见疑似印章，未能辨认章内文字或受控标识"
+NO_STAMP = "没有受控章"
+ILLEGIBLE_STAMP = "有疑似印章，但章内文字或受控标识看不清"
 
 # PFD:4: each node class with the clause's own forms; a written declaration counts for incoming and shipping.
 # PFD:4: what the text outside operation rows was read for, per node (process_flow._DECLARATIONS, disposition branches).
@@ -89,16 +89,22 @@ _DECLARED_READ = "免检、直送上线、供方自检等声明或不设该节�
 _WRITTEN = {
     "来料控制": "来料控制的" + _DECLARED_READ,
     "发运控制": "发运控制的" + _DECLARED_READ,
-    "异常处理": "不设异常处理的说明或整句的不合格品处置标注（如“不合格品隔离”“不合格→返工”）",
+    "异常处理": "不设异常处理的说明或不合格品处置的写法（如“不合格品隔离”“不合格→返工”）",
     "成品仓储与交付": "不设成品仓储的说明",
 }
-_NOT_APPLICABLE = "；工艺客观上不具备该类节点的，在流程图或提交说明中书面写明"
-_DECLARED = "，或写明“免检”“顾客免检”“直送上线”“供方自检”等声明"
+# PFD:4, what the supplier is to add and what the chart lacks, in plain words: the node, its forms, the way out.
+_NOT_SET = "；确实不设的，在流程图上写明"
 NODE_REQUIREMENTS = {
-    "来料控制": "流程图上有来料控制的工序或标注（进货检验／来料接收／原材料入库检验）" + _DECLARED + _NOT_APPLICABLE,
-    "发运控制": "流程图上有发运控制的工序或标注（出货检验／GP12／发运前确认）" + _DECLARED + _NOT_APPLICABLE,
-    "异常处理": "流程图上有异常处理的工序或标注（不合格品处理／返工返修／隔离／报废／偏差处理之一）" + _NOT_APPLICABLE,
-    "成品仓储与交付": "流程图上有成品仓储与交付的工序或标注（成品入库、仓储、包装、发运）" + _NOT_APPLICABLE,
+    "来料控制": "加一道来料控制工序（进货检验、来料接收或原材料入库检验），或写明“免检”“直送上线”“供方自检”" + _NOT_SET,
+    "发运控制": "加一道发运控制工序（出货检验、GP12或发运前确认），或写明“免检”“顾客免检”" + _NOT_SET,
+    "异常处理": "加一道异常处理工序或不合格分支" + _NOT_SET,
+    "成品仓储与交付": "加成品入库、仓储、包装或发运工序" + _NOT_SET,
+}
+NODE_ABSENT = {
+    "来料控制": "来料控制工序（进货检验、来料接收、原材料入库检验都没有），也没有写明免检、直送上线或供方自检",
+    "发运控制": "发运控制工序（出货检验、GP12、发运前确认都没有），也没有写明免检",
+    "异常处理": "异常处理工序或不合格分支（不合格品处理、返工返修、隔离、报废、偏差处理都没有）",
+    "成品仓储与交付": "成品仓储与交付工序（成品入库、仓储、包装、发运都没有）",
 }
 
 
@@ -168,13 +174,14 @@ def require_marks_and_legend(read: Chart) -> Verdict:
             if chart.pdf
             else "工序号和过程描述栏的单元格样式（整格字体、填充、边框）中未见只用在部分工序上的加粗、底色或虚框"
         )
+        plain_style = ("表头所在页工序区的" if chart.pdf else "") + "工序号和过程描述栏也没有只用在部分工序上的加粗、底色或虚框"
         failures.append(
             _violation(
                 "key-operation",
                 KEY_OPERATION,
                 f"过程流程图“{chart.sheet.title}”工序行的{read_cols}未见 K、★、◆ 标记，{styled}，第1项不满足。",
                 *where,
-                observation=f"工序行的{read_cols}未见 K、★、◆ 标记，{styled}",
+                observation=f"工序行的{read_cols}没有 K、★、◆ 标记，{plain_style}",
             )
         )
     cells = [] if chart is None else read.cells(ctx)
@@ -214,7 +221,7 @@ def require_marks_and_legend(read: Chart) -> Verdict:
                             f"“{chart.sheet.title}”第{row}行{named}写有“{quoted}”，未见 CC、SC、YC、YS、★、◆ 类别符号；图例不能代替本行标注。",
                             *(cell_site(read, chart.sheet, row, col) for col in feature_cols),
                             *lane,
-                            observation=f"{named}写有“{quoted}”，未见 CC、SC、YC、YS、★、◆ 符号",
+                            observation=f"{named}写有“{quoted}”，没有 CC、SC、YC、YS、★、◆ 符号",
                         )
                     )
                     continue
@@ -429,7 +436,7 @@ def compare_page_observations(read: Chart) -> Verdict:
             if op.form == "plain_text" or not op.marks:
                 # A tick or a line read with no symbol behind it is said as read, not as no mark at all.
                 ticked = op.form in ("checked_lane", "linked_lane")
-                said = "图像识读记为勾选或连线，但未读出所勾或所连的分类符号" if ticked else "图像识读未见本工序的过程分类符号"
+                said = "本工序有勾选或连线，但看不出所勾或所连的分类符号" if ticked else "本工序没有过程分类符号"
                 unmarked = f"{loc}{said}。" if ticked else f"{loc}经图像识读，分类区域未见过程分类符号。"
                 # A tick or line is an accepted form: with its symbol unread, nothing is located for the supplier to fix.
                 outcomes.append(_violation(f"operation-symbol:{op.step}", OPERATION_SYMBOL, unmarked, None if ticked else op._site, observation=said, complete=not ticked))
@@ -448,7 +455,7 @@ def compare_page_observations(read: Chart) -> Verdict:
                                 LEGEND_COVERS,
                                 f"{loc}标注的“{symbol}”在已读图例中未见定义。",
                                 *bound,
-                                observation=f"已识读的图例中未见“{symbol}”的定义",
+                                observation=f"图例中没有“{symbol}”的定义",
                             )
                         )
                     else:
@@ -528,12 +535,13 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
         cite(chart.sheet, op.rows[0], chart.operation)
         if not op.unread_lane:
             lanes = _lanes_named(chart, chart.lanes)
-            said = f"{lanes}单元格中未见过程分类符号，栏内连线未作分类识读" if _lined(chart, op.rows, chart.lanes) else f"{lanes}未见过程分类符号"
+            lined_here = _lined(chart, op.rows, chart.lanes)
+            said = f"{lanes}单元格中没有过程分类符号" if lined_here else f"{lanes}没有过程分类符号"
             failures.append(
                 _violation(
                     "operation-symbol",
                     OPERATION_SYMBOL,
-                    f"{where}的{said}（单元格及图形解析，请人工复核）。",
+                    f"{where}的{said}{'，栏内连线未作分类识读' if lined_here else ''}（单元格及图形解析，请人工复核）。",
                     cell_site(read, chart.sheet, op.rows[0], chart.operation),
                     *(examined_range(read, chart.sheet, min(op.rows), col, max(op.rows), col) for col in chart.lanes),
                     # Only this operation's rows of the lanes were read: the observation says so.
@@ -563,15 +571,15 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
         empty = [column for column in chart.lanes if column not in chart.code_columns]
         lined = _lined(chart, [row for op, _ in labelled for row in op.rows], chart.lanes)
         # With no graphic lane between the step and the description, nothing read can say a graphic is absent.
-        graphic = f"，标代码的工序行的{_lanes_named(chart, empty)}{'单元格中' if lined else ''}未见图形符号" if empty else ""
+        graphic = f"，标代码的工序行的{_lanes_named(chart, empty)}{'单元格中' if lined else ''}没有图形符号" if empty else ""
         # What the code columns hold is quoted as read: a glyph written there is no "code".
         values = "、".join(f"“{symbol}”" for symbol in dict.fromkeys(symbol for op, _ in labelled for symbol in op.symbols))
-        said = f"{written}只写了{values}{graphic}" + ("，栏内连线未作分类识读" if lined else "")
+        said = f"{written}只写了{values}{graphic}"
         failures.append(
             _violation(
                 "classification-graphics",
                 GRAPHIC_SYMBOLS,
-                f"{said}，第1项不满足。",
+                f"{said}{'，栏内连线未作分类识读' if lined else ''}，第1项不满足。",
                 *lanes_read,
                 observation=said,
             )
@@ -611,7 +619,7 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
         else:
             read_cells = f"流程图工作表“{chart.sheet.title}”{extent}工序行以外的单元格中未读到符号图例"
             method = "单元格及图形解析"
-        failures.append(_violation("symbol-legend", LEGEND_COVERS, f"{read_cells}（{method}，请人工复核）。", None, observation=read_cells))
+        failures.append(_violation("symbol-legend", LEGEND_COVERS, f"{read_cells}（{method}，请人工复核）。", None, observation="工序行以外没有符号图例"))
         labelled = []
     for op, where in labelled:
         undefined = set(op.symbols) - legend.keys()
@@ -628,7 +636,7 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
                     # A definition the legend reader cannot hold is not "undefined": the point is not located.
                     None,
                     # Items 3 and 4 of this operation are left unchecked: the finding is not the whole diagnosis.
-                    observation=f"用了符号{'、'.join(f'“{mark}”' for mark in sorted(undefined))}，已读图例中未见其定义",
+                    observation=f"用了符号{'、'.join(f'“{mark}”' for mark in sorted(undefined))}，图例中没有它们的定义",
                 )
             )
             continue
@@ -752,7 +760,8 @@ def require_imprint(read: Chart) -> Verdict:
             CONTROLLED_STAMP,
             f"原件未见嵌入图片（查了媒体、图片库和页眉页脚），{searched}中未见“受控”字样。",
             *ranges,
-            observation=f"{searched}中未见“受控”字样，原件未见嵌入图片",
+            # Only cells and embedded pictures were looked at, not the drawing layer: said of those, never "no stamp".
+            observation=f"{'单元格' if searched == '单元格' else searched}里没有“受控”字样，文件里也没有图片",
         )
     # U16:3: "如果无法辨识则不通过，但判定依据需提醒用户进行人工复核".
     result = controlled_stamp(read.doc, read.target, read.facts.reads, unreadable_fails=True)
@@ -794,6 +803,8 @@ def cover_groups(read: Chart) -> Verdict:
     places, cells_at, lines_at = [], {}, {}
     # Without an operation table no row is read as an operation: node names in cells count only as written declarations.
     located = False
+    # Where a missing node is to be added: the operation rows of each located flow sheet, step to description.
+    operation_areas: list[tuple[Sheet, int, int, int, int]] = []
     # Flow sheets whose operation table was left open (UNABLE): their rows were read as cells only, which the wording says.
     unlocated: list[str] = []
     for sheet in Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE) if ctx.workbook is not None else []:
@@ -806,6 +817,7 @@ def cover_groups(read: Chart) -> Verdict:
             unlocated.append(f"“{sheet.title}”")
             continue
         located = True
+        operation_rows = []
         for row in section.rows("工序号", "过程描述"):
             step, desc = _text(row.value("工序号")), _text(row.value("过程描述"))
             # Only rows numbered with digits are read as operations; other rows count as cells, which the wording says.
@@ -814,6 +826,10 @@ def cover_groups(read: Chart) -> Verdict:
             loc = f"“{sheet.title}”第{row.row_index}行，工序{step}"
             cells_at[loc] = sheet, row.row_index, column
             places.append((loc, desc, True))
+            operation_rows.append(row.row_index)
+        if operation_rows:
+            step_column = section.column("工序号").header_col
+            operation_areas.append((sheet, min(operation_rows), min(step_column, column), max(operation_rows), max(step_column, column)))
     for sheet, row, col, text in read.cells(ctx):  # type: ignore[assignment]
         loc = f"“{sheet.title}”第{row}行第{col}列"
         cells_at[loc] = sheet, row, col  # type: ignore[assignment]
@@ -881,7 +897,9 @@ def cover_groups(read: Chart) -> Verdict:
     )
     if verdict.status != "NG":
         return verdict
-    # A category may be met anywhere in the original. Report its searched extent, not the first or last unrelated node.
+    # A category may be met anywhere in the original: a point is located only when every cell was read. A missing node
+    # is added among the operations, so the operation rows are its place; without an operation table the searched
+    # extent is, not the first or last unrelated node.
     regions: list[EvidenceSource | None] = []
     if not pdf:
         for ws in ctx.workbook.worksheets if ctx.workbook else ():
@@ -891,24 +909,27 @@ def cover_groups(read: Chart) -> Verdict:
                 regions = []
                 break
             regions.append(examined_range(read, sheet, 1, 1, rows, cols))
+        if regions and operation_areas:
+            regions = [examined_range(read, *area) for area in operation_areas]
     if drawings.visual:
         if not drawings.examined or not pdf and not regions:
             return verdict
-        regions.extend(drawings.examined)
+        # A rendered workbook page is no place in the original (its image coordinates cannot be published): only the
+        # pages of a PDF are cited.
+        if pdf:
+            regions.extend(drawings.examined)
     bound = sites(*regions)
-    aside = f"（{unread_sheets}）" if unread_sheets else ""
+    # A flow sheet whose operation table was not located: said as a limit of what the observation covers.
+    aside = f"；工作表{'、'.join(unlocated)}里找不到列有工序号的工序表" if unlocated else ""
     return diagnosed(
         verdict,
         *(
             condition_failure(
                 point_id=f"node:{node}",
                 requirement=NODE_REQUIREMENTS[node],
-                # The page images cited were looked at for a disposition branch only (drawings.visual is set for
-                # 异常处理 alone): the observation names that look too.
-                observation=(f"以数字编号的工序行中未认出{node}的对应工序，" if located else "未定位到流程图的工序表，")
-                + f"{in_text}未认出{_WRITTEN[node]}"
-                + (f"，逐页查看{'' if pdf else '流程图工作表'}原图未见不合格分支到异常处置的箭头" if drawings.visual and node == "异常处理" else "")
-                + aside,
+                # What the original shows; how it was read stays in the reason. Without an operation table nothing is
+                # said of operations; a drawing layer partly unread leaves only the cells said.
+                observation=(f"流程图{'单元格里' if drawings.partial else ''}没有{NODE_ABSENT[node]}" if located else f"流程图里找不到列有工序号的工序表，文字中也没有{_WRITTEN[node]}") + aside,
                 sources=bound,
             )
             for node in missing

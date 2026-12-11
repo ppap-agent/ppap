@@ -200,7 +200,7 @@ def test_unseen_contact_field_is_stated_as_unseen_not_missing(tmp_path, monkeypa
 
     result = clause_3(doc)
 
-    assert "未见“电话号码”栏" in result.suggestions and "缺少" not in result.suggestions
+    assert "没有“电话号码”栏" in result.suggestions and "缺少" not in result.suggestions
 
 
 def test_unrecognised_signing_date_is_unclear_not_invalid(tmp_path, monkeypatch):

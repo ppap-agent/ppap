@@ -388,9 +388,7 @@ def clause_3(inspection: InspectionReports) -> Verdict:
             else:
                 unsigned.append(f"“{report.sheet.title}”供应商负责人处没有签字")
                 points.append(
-                    condition_failure(
-                        point_id=occurrence("supplier-signature", region), requirement="“供应商负责人”区域有供应商负责人的签字", observation="“供应商负责人”区域内没有读出签字图片", sources=region
-                    )
+                    condition_failure(point_id=occurrence("supplier-signature", region), requirement="“供应商负责人”区域有供应商负责人的签字", observation="“供应商负责人”区域没有签字", sources=region)
                 )
             continue
         facts = [(anchor, inspection.picture(data)) for anchor, data in inside]
@@ -446,7 +444,7 @@ def clause_3(inspection: InspectionReports) -> Verdict:
         point = condition_failure(
             point_id="supplier-seal",
             requirement="须签字报告的签署区合计至少有一处供应商有效印章（供应商的“质量检验专用章”、电子章图片都算有效印章）",
-            observation=("签署区印章的章面单位为" + "、".join(dict.fromkeys(foreign)) if foreign else "签署区读出的图片都不是公司印章"),
+            observation=("签署区印章的章面单位为" + "、".join(dict.fromkeys(foreign)) if foreign else "签署区没有公司印章"),
             sources=evidence,
         )
         return diagnosed(ng("要求的供应商负责人均已签字（" + "、".join(signed) + "），但签署区没有任何有效印章，签署不完整。", None), point, complete=True)

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { duration, moving, tagColor, UNCONFIRMED, view } from '../src/features/ppap_node/status.ts';
+import { duration, moving, shownRows, tagColor, UNCONFIRMED, view } from '../src/features/ppap_node/status.ts';
 
 const round = { id: 'r', number: 2, state: 'completed', outcome: 'complete', supplier_items: 3, check_items: 0, settled: true };
 const submission = (state, extra = {}) => ({ request_id: 'q', state, reason_code: null, reason: null, submitted_at: '2026-12-10T00:00:00Z', submitted_by: '张三', ...extra });
@@ -23,7 +23,9 @@ test('each state is one sentence with at most one action, first match wins', () 
     ['node done by block', summary({ ...blocked('node_done'), field_conclusion: '符合', round }), '本节点已完成。', null, '符合'],
     ['work item ended', summary({ work_item: { ended: true }, field_conclusion: '不符合', round }), '工作项已结束。', null, '不符合'],
     ['blocked', summary(blocked('meego_space_not_configured')), words.meego_space_not_configured, null, null],
-    ['preparing', summary({ submission: submission('preparing') }), '正在审核 3 份文件，结果出来后列在这里。', null, null],
+    ['preparing', summary({ submission: submission('preparing') }), '已提交，正在准备审核 3 份文件。', null, null],
+    ['preparing by block', summary({ round, field_conclusion: '不符合', ...blocked('submission_preparing') }), '已提交，正在准备审核 3 份文件。', null, null],
+    ['preparing, files unknown', summary({ submission: submission('preparing'), materials: null }), '已提交，正在准备审核。', null, null],
     ['running', summary({ submission: submission('accepted'), round: { ...round, state: 'running', supplier_items: null } }), '正在审核 3 份文件，结果出来后列在这里。', null, null],
     ['accepted, round not yet seen', summary({ submission: submission('accepted') }), '正在审核 3 份文件，结果出来后列在这里。', null, null],
     ['running with the files taken out', summary({ round: { ...round, state: 'running' }, materials: { count: 0 }, ...blocked('materials_empty') }), '正在审核，结果出来后列在这里。', null, null],
@@ -98,8 +100,10 @@ test('the time estimate is said only when PPAP measured enough audits', () => {
   assert.equal(duration({ per_file_seconds: { low: 1, high: 2 } }, 1), '约 1 分钟');
   assert.equal(duration({ per_file_seconds: { low: 1200, high: 1800 } }, 4), '约 2 小时');
   assert.equal(duration({ per_file_seconds: { low: 60, high: 100 } }, 0), '');
-  const running = summary({ submission: submission('preparing'), estimate: { per_file_seconds: { low: 60, high: 100 } } });
-  assert.equal(show(running).text, '正在审核 3 份文件，约 5 分钟，结果出来后列在这里。');
+  const estimate = { per_file_seconds: { low: 60, high: 100 } };
+  assert.equal(show(summary({ submission: submission('accepted'), estimate })).text, '正在审核 3 份文件，约 5 分钟，结果出来后列在这里。');
+  // Preparing may still turn into waiting for approval: no time is promised before the audit starts.
+  assert.equal(show(summary({ submission: submission('preparing'), estimate })).text, '已提交，正在准备审核 3 份文件。');
 });
 
 test('the control keeps reading while something will change without the person', () => {
@@ -162,4 +166,13 @@ test('a round written before PPAP kept its items points to the record; any other
   const none = { ...written, round: { ...round, supplier_items: 0 } };
   assert.equal(show(summary({ ...none, node: { id: 'n', state: 'done' }, field_conclusion: '符合' })).items, 'hidden');
   assert.equal(show(summary({ ...none, submission: submission('waiting') })).items, 'hidden');
+});
+
+test("a group's 「另见」 are one line at its end, each group pointed to once, as the record writes them", () => {
+  const see = (number, target, target_document) => ({ kind: 'see_also', number, target, target_document });
+  const item = { kind: 'item', number: '1-40', location: 'B5', problem: '缺编号', fix: '写明编号。', basis: '《清单》第 1 条' };
+  const rows = [item, ...['1-18', '1-19', '1-20', '1-21', '1-22', '1-29'].map(number => see(number, 'g5', '潜在过程失效模式及后果分析')), see('1-121', 'g8', '过程特殊特性清单 · SCL.xlsx'), see('1-122', 'g8', '过程特殊特性清单 · SCL.xlsx')];
+  const shown = shownRows({ key: 'g9', kind: 'file', document: '过程特殊特性清单', file: 'SCL-2.xlsx', count: 1, rows });
+  assert.deepEqual(shown, [item, { kind: 'see_also', number: '1-18', line: '另见 1-18～1-22、1-29（潜在过程失效模式及后果分析）、1-121、1-122（过程特殊特性清单 · SCL.xlsx）' }]);
+  assert.deepEqual(shownRows({ key: 'g1', kind: 'file', document: '控制计划', file: 'CP.xlsx', count: 1, rows: [item] }), [item]);
 });

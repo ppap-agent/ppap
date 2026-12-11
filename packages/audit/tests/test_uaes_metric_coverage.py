@@ -500,11 +500,12 @@ def test_partial_related_pgqp1_cannot_close_coverage_or_erase_a_witness(tmp_path
         assert "阀芯长度" in outcome.suggestions and "整份未交" not in outcome.suggestions
 
 
-def test_missing_pgqp1_uses_the_documented_directory_part_for_both_clauses(tmp_path):
+def test_wholly_missing_pgqp1_names_no_part_for_both_clauses(tmp_path):
+    # No PGQP1 in the batch at all: one PGQP1 is missing whichever part is submitted, as every clause needing it says.
     target = source(tmp_path / "study.xlsx", {"目录": [["零件号", "Valve-X"], ["特性名称"], ["阀芯外径"]], "研究": report()})
     for entry in (directory_marked_records, directory_and_record_coverage):
         outcome = entry(target)
-        assert outcome.status == "NG" and next(p.part_number for p in outcome.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == "Valve-X"
+        assert outcome.status == "NG" and next(p.part_number for p in outcome.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) is None
 
 
 @pytest.mark.parametrize(("complete", "reaction", "expected"), [(True, None, "PASS"), (False, None, "UNABLE"), (False, "隔离复验", "PASS")])

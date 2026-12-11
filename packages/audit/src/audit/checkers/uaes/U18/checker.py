@@ -37,7 +37,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
                 condition_failure(
                     point_id="trace-table",
                     requirement="文件包含“供应商零件追溯”表，表内“基本信息”“分供方追溯”“生产过程追溯”“交付追溯”“追溯状态总结”五个区域都有实质内容",
-                    observation="未见标题为“供应商零件追溯”的表",
+                    observation="没有标题为“供应商零件追溯”的表",
                     sources=scope,
                 ),
                 complete=True,

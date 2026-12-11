@@ -60,7 +60,7 @@ def test_characteristic_rows_require_fields_only_for_identified_parts(tmp_path, 
     assert result.status == expected
     if missing_prevention:
         assert "防错方案描述" in result.suggestions
-        assert "行2" in result.suggestions
+        assert "第2行" in result.suggestions
 
 
 def flow_workbook() -> Workbook:
@@ -232,7 +232,7 @@ def test_rework_requires_inspection_in_the_next_row(tmp_path, next_process, expe
 
     assert result.status == expected
     if expected == "NG":
-        assert "下一行不是检验或重检" in result.suggestions
+        assert "下一道不是检验或重检" in result.suggestions
 
 
 @pytest.mark.parametrize(("flow_special", "expected"), [(None, "NG"), ("SC", "PASS")])

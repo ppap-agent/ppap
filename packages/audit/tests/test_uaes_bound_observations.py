@@ -191,7 +191,7 @@ def test_same_part_comparison_does_not_truncate_or_require_vendor_prefix(tmp_pat
     source = write(tmp_path / "source.xlsx", [["零件号", "编号", "特性名称", "规格/公差", "分类"], [listed, "1", "直径", "10±1", "SC"]], "特殊特性清单")
     plan = write(tmp_path / "plan.xlsx", [["Part No/零件号", peer], ["Items/项目", "SC/特殊特性", "规格/公差", "Measuring Equipment\n测量设备"], ["直径", "SC", "10±1", "卡尺"]], "PGQP1")
     result = reciprocal_coverage(source, group([("E12", plan)]))
-    assert f"PGQP1 {count}份" in result.suggestions or (count == 0 and "错配" in result.suggestions), result.suggestions
+    assert f"PGQP1 {count}份" in result.suggestions or (count == 0 and "零件号不一致" in result.suggestions), result.suggestions
 
 
 @pytest.mark.parametrize(("title", "status"), [("送审件号基准", "NG"), ("来料检验报告", "PASS")])

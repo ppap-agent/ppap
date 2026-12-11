@@ -156,12 +156,12 @@ class DvpRExcelAgent(ExcelAgent):
             row.expect_condition(
                 "计划开始",
                 lambda value: self._parse_datetime(value) is not None,
-                context="计划开始日期格式必须可解析",
+                context="计划开始日期须写成能辨认的日期",
             )
             row.expect_condition(
                 "计划结束",
                 lambda value: self._parse_datetime(value) is not None,
-                context="计划结束日期格式必须可解析",
+                context="计划结束日期须写成能辨认的日期",
             )
             start_date = self._parse_datetime(row.value("计划开始"))
 
@@ -189,19 +189,19 @@ class DvpRExcelAgent(ExcelAgent):
             row.expect_condition(
                 "试验实际开始日期",
                 lambda value: self._parse_datetime(value) is not None,
-                context="试验实际开始日期格式必须可解析",
+                context="试验实际开始日期须写成能辨认的日期",
             )
             row.expect_condition(
                 "试验实际结束日期",
                 lambda value: self._parse_datetime(value) is not None,
-                context="试验实际结束日期格式必须可解析",
+                context="试验实际结束日期须写成能辨认的日期",
             )
             start_date = self._parse_datetime(row.value("试验实际开始日期"))
             if start_date is None:
                 row.expect_condition(
                     "试验实际开始日期",
                     lambda _value: False,
-                    context="试验实际开始日期格式必须可解析",
+                    context="试验实际开始日期须写成能辨认的日期",
                 )
 
             def actual_ends_after_start(end_value: Any, actual_start: date | None = start_date) -> bool:

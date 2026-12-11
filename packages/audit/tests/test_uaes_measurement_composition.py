@@ -840,7 +840,15 @@ def test_mixed_list_requires_a_proven_plan_identity_defect_to_link(tmp_path, fie
     assert root.status == "NG"
     (primary,) = root.diagnostic_points
     (blocked,) = dependent.diagnostic_points
-    assert (primary.kind, blocked.kind, blocked.dependency_clause_id, blocked.dependency_point_id) == ("missing_required_field", "blocked_by", "MSA:1", primary.point_id)
+    # No 零件号 column is a column to add; an empty one is a cell to fill.
+    assert (primary.kind, blocked.kind, blocked.dependency_clause_id, blocked.dependency_point_id) == (
+        "condition_failed" if field is None else "missing_required_field",
+        "blocked_by",
+        "MSA:1",
+        primary.point_id,
+    )
+    if field is None:
+        assert (primary.requirement, primary.observation) == ("计划表设“零件号/适用范围”列，每行填写", "计划表没有“零件号/适用范围”列")
     assert blocked.sources == primary.sources
     locators = [json.loads(src.locator) for src in primary.sources]
     assert all(loc["file_version_id"] == "plan" and loc["sheet"] == "计划" for loc in locators)
@@ -872,15 +880,52 @@ def test_plan_identity_diagnostic_needs_complete_pdf_and_does_not_add_checks(tmp
             assert all(json.loads(src.locator)["kind"] == "pdf_region" for src in point.sources)
 
 
-@pytest.mark.parametrize(("gauge", "complete"), [("卡尺", True), ("千分尺", False)])
-def test_plan_identity_action_does_not_suppress_a_separate_missing_gauge(tmp_path, gauge, complete):
+@pytest.mark.parametrize("gauge", ["卡尺", "千分尺", "投影"])
+def test_plan_identity_action_does_not_suppress_a_separate_missing_gauge(tmp_path, gauge):
     plan = source(tmp_path, "msa", [("计划", [["序号", "量具名称", "量具编号", "测量参数", "分析类型"], [1, "卡尺", "G1", "长度", "GR&R"]])])
     controls = source(tmp_path, "control", [("控制计划", [["工序名称/操作描述", "评价/测量技术"], ["成型", gauge]])])
     outcome = clause_1(plan, group(("控制计划", [controls])))
     assert outcome.status == "NG" and outcome.diagnostic_points
-    assert outcome.diagnostic_complete is complete
-    if not complete:
-        assert "千分尺" in outcome.suggestions
+    # The missing plan row of a control-plan gauge is its own point, at the plan heading, beside the plan identity.
+    assert outcome.diagnostic_complete is True
+    gauges = [p for p in outcome.diagnostic_points if p.point_id == "control-plan-gauges"]
+    if gauge != "卡尺":
+        (point,) = gauges
+        # The control plan's words as written (「投影」), never the gauge family's name (投影仪).
+        assert point.observation == f"控制计划测量技术写了“{gauge}”，计划表中没有这些量具的行"
+        assert point.requirement == f"计划表为控制计划测量技术写的“{gauge}”设计划行"
+        # The plan heading, where the row is added, and the control plan's cell that uses the gauge.
+        sites = [json.loads(src.locator) for src in point.sources]
+        assert {site["sheet"] for site in sites} == {"计划", "控制计划"}
+        assert [site["cell"] for site in sites if site["sheet"] == "控制计划"] == ["B2"]
+    else:
+        assert not gauges
+
+
+def test_control_plan_techniques_left_to_a_person_are_asked_beside_the_verdict(tmp_path):
+    # A technique neither known as a gauge nor planned is the SQE's question, whatever the conclusion.
+    plan = source(tmp_path, "msa", [("计划", [["序号", "量具名称", "量具编号", "测量参数", "分析类型"], [1, "卡尺", "G1", "长度", "GR&R"]])])
+    controls = source(tmp_path, "control", [("控制计划", [["工序名称/操作描述", "评价/测量技术"], ["成型", "千分尺"], ["焊接", "拉力试验机"]])])
+    outcome = clause_1(plan, group(("控制计划", [controls])))
+    assert outcome.status == "NG"
+    (question,) = outcome.fact_questions
+    assert question.field == "batch:control-plan-gauges"
+    # Where the control plan writes it is said in the question, which sits in this file.
+    assert question.prompt == "控制计划《control.xlsx》工作表「控制计划」的测量技术写了“拉力试验机”（B3），计划表里没有同名的行：其中哪些是量具，要在测量系统分析计划表里设行？"
+    # At the plan table's read heading (its gauge columns), where such rows are added, not at one heading cell.
+    assert question.locator == {"kind": "xlsx_range", "sheet": "计划", "start": "B1", "end": "D1"}
+
+
+def test_a_plan_without_a_core_column_says_so_at_its_heading(tmp_path):
+    plan = source(tmp_path, "msa", [("计划", [["序号", "零件号", "量具名称", "量具编号", "测量参数"], [1, "AB-4", "卡尺", "G1", "长度"]])])
+    controls = source(tmp_path, "control", [("控制计划", [["工序名称/操作描述", "评价/测量技术"], ["成型", "卡尺"]])])
+    outcome = clause_1(plan, group(("控制计划", [controls])))
+    assert outcome.status == "NG"
+    (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("/columns")]
+    assert (point.requirement, point.observation) == ("计划表设“计划分析类型”列，每行填写", "计划表没有“计划分析类型”列")
+    assert {json.loads(src.locator)["sheet"] for src in point.sources} == {"计划"}
+    # The missing column is the clause's one problem here, and it has its point: the diagnosis is whole.
+    assert outcome.diagnostic_complete is True
 
 
 def test_existing_header_with_unread_value_is_not_a_proven_missing_identity_field(tmp_path):
@@ -904,3 +949,131 @@ def test_a_report_count_shortfall_does_not_point_at_another_characteristics_stud
     outcome = clause_2(source(tmp_path, "measurement", [("计划", plan), ("统计1", study("6.6")), ("统计2", study("9.6"))]))
     assert outcome.status == "NG" and "同类量具报告份数不足" in outcome.suggestions
     assert not any(point.point_id.startswith("卡尺/F1-0042/") for point in outcome.diagnostic_points)
+
+
+def _grr(part, gauge, feature):
+    return [["重复性与再现性"], ["零件号", part], ["量具名称", gauge], ["测量参数(mm)", feature], ["参数规格(mm)", "+0.2/−0.1"], ["结论", "可接受"], ["%GRR", 4.5], ["ndc", 6]]
+
+
+def test_plan_copies_writing_different_gauge_numbers_say_which_file_writes_which_and_where(tmp_path):
+    head = ["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"]
+    first = source(tmp_path, "msa-1", [("计划", [head, [1, "F1-0042", "6.5–6.8 mm", "卡尺", "G-2026", "GR&R"]]), ("统计", _grr("F1-0042", "卡尺", "6.6"))])
+    second = source(tmp_path, "msa-2", [("计划", [head, [1, "F1-0042", "6.5–6.8 mm", "卡尺", "G-2025", "GR&R"]])])
+    batch = group(("测量系统分析评价", [first, second]))
+    outcome = clause_2(first, batch)
+    assert outcome.status == "NG" and "同类量具报告份数不足" in outcome.suggestions
+    (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-copies")]
+    # What each copy writes, in plain words; how the checker counted stays in its reason.
+    assert point.observation == "计划表第2行“卡尺”的量具编号各份写得不一样：《msa-1.xlsx》写G-2026，《msa-2.xlsx》写G-2025"
+    assert point.requirement == "各份计划表第2行“卡尺”的量具编号改成一致；确有另一台的，为它补GR&R报告"
+    sites = {(json.loads(src.locator)["file_version_id"], json.loads(src.locator)["sheet"], json.loads(src.locator).get("cell")) for src in point.sources}
+    assert {("msa-1", "计划", "E2"), ("msa-2", "计划", "E2")} <= sites and any(sheet == "统计" for _file, sheet, _cell in sites)
+    assert outcome.diagnostic_complete is True
+
+
+def test_plan_copies_differing_from_the_study_say_the_number_the_study_writes(tmp_path):
+    head = ["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"]
+    first = source(tmp_path, "msa-1", [("计划", [head, [1, "F1-0042", "6.5–6.8 mm", "卡尺", "G-2026", "GR&R"]]), ("统计", [*_grr("F1-0042", "卡尺", "6.6"), ["量具编号", "G-2026"]])])
+    second = source(tmp_path, "msa-2", [("计划", [head, [1, "F1-0042", "6.5–6.8 mm", "卡尺", "G-2025", "GR&R"]])])
+    outcome = clause_2(first, group(("测量系统分析评价", [first, second])))
+    (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-copies")]
+    # The study's own number says which copy disagrees with it, at the cell it is read from.
+    assert point.observation == "计划表第2行“卡尺”的量具编号各份写得不一样：《msa-1.xlsx》写G-2026，《msa-2.xlsx》写G-2025；《msa-1.xlsx》“统计”的GR&R报告写G-2026"
+    assert ("msa-1", "统计", "B9") in {(json.loads(src.locator)["file_version_id"], json.loads(src.locator)["sheet"], json.loads(src.locator).get("cell")) for src in point.sources}
+
+
+def test_a_plan_gauge_without_its_kappa_study_names_the_batch_study_writing_no_gauge(tmp_path):
+    # The batch's counting study names the gauge with its range and no separate characteristic: said as written. A
+    # Kappa study of the same part writing neither gauge nor characteristic may be this row's: the fix is to write them
+    # in it, or to make another.
+    rows = [["Kappa分析"], ["零件号 Part Number"], ["F1-0042"], [None, None, "A*B", "B*C"], [None, "Kappa", 1, 1], ["结论", "可接受"]]
+    kappa = source(tmp_path, "kappa", [("Kappa分析", rows)])
+    study = [["计数型分析"], ["零件号", "F1-0042"], ["量具名称", "塞规5.6-5.8mm"], ["结论", "可接受"]]
+    plan = source(tmp_path, "plan", [("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "F1-0042", "5.6-5.8mm", "塞规", "S-1", "Kappa"]]), ("计数型", study)])
+    outcome = clause_2(plan, group(("测量系统分析评价", [kappa, plan])))
+    assert outcome.status == "NG"
+    (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-study")]
+    assert point.observation == (
+        "计划表第2行“塞规”写零件号F1-0042；《plan.xlsx》“计数型”是计数型分析，没有Kappa值，零件号写F1-0042，量具名称写“塞规5.6-5.8mm”，没有单独写所判特性；"
+        "《kappa.xlsx》“Kappa分析”是Kappa研究，零件号写F1-0042，没写量具名称和所判特性，对不上这一行"
+    )
+    assert point.requirement == "在《kappa.xlsx》写明量具“塞规”和所判特性（或者为“塞规”另做一份以评价者为对象的Kappa研究，量具名称与计划行一致，写明所判特性），零件号与计划行一致"
+    assert "kappa" in {json.loads(src.locator)["file_version_id"] for src in point.sources}
+
+
+def test_a_plan_gauge_without_its_study_says_what_the_batch_has_for_it(tmp_path):
+    head = ["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"]
+    plan = [head, [1, "F1-0042", "6.5–6.8 mm", "卡尺", "G-1", "GR&R"], [2, "F1-0042", "9.6", "千分尺", "M-1", "GR&R"]]
+    target = source(tmp_path, "msa", [("计划", plan), ("统计", _grr("F1-0042", "卡尺", "6.6"))])
+    outcome = clause_2(target)
+    assert outcome.status == "NG"
+    (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-study")]
+    assert point.observation == "计划表第3行“千分尺”写零件号F1-0042；没有对应的GR&R报告"
+    assert point.requirement == "为“千分尺”做GR&R报告，零件号、量具名称与计划行一致，写明所判特性"
+    assert {json.loads(src.locator)["sheet"] for src in point.sources} == {"计划"}
+
+
+def test_a_plan_row_without_its_study_names_the_part_number_in_every_copy_of_the_plan(tmp_path):
+    head = ["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"]
+    plan = [head, [1, "F1-0042", "6.5–6.8 mm", "卡尺", "G-1", "GR&R"], [2, "F1-0042", "9.6", "千分尺", "M-1", "GR&R"]]
+    first = source(tmp_path, "msa-1", [("计划", plan), ("统计", _grr("F1-0042", "卡尺", "6.6"))])
+    second = source(tmp_path, "msa-2", [("计划", plan)])
+    outcome = clause_2(first, group(("测量系统分析评价", [first, second])))
+    (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-study")]
+    # Each copy's part number is a place to change; every place a point names is evidence the clause publishes.
+    sites = {(json.loads(src.locator)["file_version_id"], json.loads(src.locator).get("cell")) for src in point.sources}
+    assert ("msa-2", "B3") in sites
+    assert outcome.evidence is not None and all(src in outcome.evidence.sources for src in point.sources)
+
+
+def test_report_and_place_sources_are_published_with_the_clause():
+    from types import SimpleNamespace
+
+    from audit.checker_lib.uaes.evidence import Place
+    from audit.checker_lib.uaes.msa import MsaFacts, Report
+    from audit.tools.read import evidence_source
+
+    included = []
+    fake = SimpleNamespace(facts=SimpleNamespace(reads=SimpleNamespace(include=included.extend)))
+    page = evidence_source("peer", {"kind": "pdf_page", "page": 2}, "Kappa 0.9")
+    region = evidence_source("peer", {"kind": "pdf_region", "page": 1, "bbox": [0, 0, 9, 9]}, "零件号 F1-0042")
+    # A peer's native PDF report and a place read off a PDF page: what a point cites, the clause publishes.
+    assert MsaFacts.report_sources(fake, Report(kind="Kappa", item=None, where="", pdf_evidence=[page])) == (page,)
+    assert MsaFacts.place_sources(fake, [Place.at("第1页", region)]) == (region,)
+    assert included == [page, region]
+
+
+def test_a_kappa_report_naming_no_gauge_asks_only_whether_its_own_result_passes(tmp_path):
+    # Which plan row the report is the study of is the supplier's to write (the plan row's finding says so); the SQE is
+    # asked only about the report's own result, with its values by what the original heads them with (two appraisers,
+    # an appraiser against the reference) and its conclusion fields as read.
+    rows = [["Kappa分析"], ["零件号 Part Number"], ["F1-0042"], [None, None, "A*B", "B*C"], [None, "Kappa", 1, 1], [None, None, "A*Ref", "B*Ref"], [None, "Kappa", 1, 0.9], ["结论", "可接受"]]
+    kappa = source(tmp_path, "kappa", [("Kappa分析", rows)])
+    study = [["计数型分析"], ["零件号", "F1-0042"], ["量具名称", "塞规"], ["测量参数", "孔径"], ["结论", "可接受"]]
+    plan = source(tmp_path, "plan", [("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "F1-0042", "孔径", "塞规", "S-1", "Kappa"]]), ("计数型", study)])
+    result = clause_2(kappa, group(("测量系统分析评价", [kappa, plan])))
+    assert result.status == "UNABLE"
+    (question,) = result.fact_questions
+    assert question.prompt == (
+        "《kappa.xlsx》“Kappa分析”：报告没有总体 Kappa，评价者两两之间的 Kappa（C5、D5）都是 1；各评价者与基准的 Kappa（C7、D7）分别是 1、0.9，都不低于 0.75；"
+        "读到结论栏 B8 写“可接受”。这份报告自身的结果是否合格？"
+    )
+
+
+def test_an_sqe_question_is_at_a_publishable_place_or_not_asked():
+    from types import SimpleNamespace
+
+    from audit.checker_lib.uaes.msa import MsaFacts
+    from audit.fact_questions import FIELD_LIMIT, PROMPT_LIMIT
+    from audit.tools.read import evidence_source
+
+    read = SimpleNamespace(doc=SimpleNamespace(file_version_id="v1"), facts=None)
+    region = evidence_source("v1", {"kind": "pdf_region", "page": 2, "bbox": [1, 2, 3, 4], "coordinate_system": "pdf_points_unrotated"}, "计划表")
+    # A PDF region is shown as its page, never an error that would replace the clause's conclusion.
+    assert MsaFacts.question(read, "f", "哪一行？", region).locator == {"kind": "pdf_page", "page": 2}  # type: ignore[arg-type]
+    assert MsaFacts.question(read, "f", "哪一行？").locator == {"kind": "file_version"}  # type: ignore[arg-type]
+    # A question longer than an SQE is asked is left out; the conclusion stands without it.
+    assert MsaFacts.question(read, "f", "问" * (PROMPT_LIMIT + 1), region) is None  # type: ignore[arg-type]
+    # A field carrying a long file name is shortened to one of fixed length, still one per question.
+    long, other = (MsaFacts.question(read, f"report-row:《{'长' * 300}{end}.xls》“Sheet1”", "哪一行？", region) for end in "ab")  # type: ignore[arg-type]
+    assert long and other and len(long.field) == len(other.field) == FIELD_LIMIT and long.field != other.field

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
@@ -27,13 +28,14 @@ from audit.checker_lib.uaes.resources import special_list as resources
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.clauses import Finish, Verdict
-from audit.contracts import GroupContextInput
+from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
+from audit.fact_questions import PROMPT_LIMIT, FactQuestion
 from audit.kinds import PpapDocumentType
-from audit.tools.batch import counterpart_kind_matches, original_name
+from audit.tools.batch import counterpart_kind_matches, original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.label_binding import LabelBinding, bind_label
 from audit.tools.locate import source_title_location
@@ -389,6 +391,12 @@ def number_label(value, *, combined=False):
     return bool(tokens & _NUMBER_LABELS) and tokens <= (_NUMBER_LABELS | _COMBINED_LABELS if combined else _NUMBER_LABELS) and bool(tokens - set(_PART_HEAD_ONLY))
 
 
+def bilingual_number_label(value) -> bool:
+    """A label writing a part number head in Latin and in Chinese without a separator: 「Part Number零件号」."""
+    found = re.fullmatch(r"([a-z.]+)([一-鿿]+)|([一-鿿]+)([a-z.]+)", normalized(value).rstrip(":."))
+    return found is not None and all(part.strip(".") in _NUMBER_LABELS - set(_PART_HEAD_ONLY) for part in found.groups() if part)
+
+
 def row_numbers(row, columns):
     field = columns["零件"]
     label = row.ws.cell(row.section.header_row, field.header_col).value
@@ -427,6 +435,14 @@ def list_rows(ctx: RuleContext) -> list[tuple[str, Any, dict]]:
 
 def labelled_parts(path: str):
     """Yield a written value together with its original location; never span PDF pages/blocks to find a value."""
+    for number, place, _written in written_parts(path):
+        yield number, place
+
+
+def written_parts(path: str, *, below: bool = False):
+    """(part number, original location, the field's value as the original writes it: 「F01RD 0Y77601」 for F01RD0Y77601).
+    With ``below``, a workbook label whose row carries no number also takes the cell under it (a header form's
+    「Part Number零件号」 over its value, a table's 零件号 column over its first row): only to say what a file writes."""
     suffix = Path(path).suffix.lower()
     if suffix == ".pdf":
         import fitz
@@ -442,7 +458,7 @@ def labelled_parts(path: str):
                         if number_label(label):
                             value = inline.strip() or (lines[n + 1].strip() if n + 1 < len(lines) else "")
                             for number in labelled_number(value):
-                                yield number, {"kind": "pdf_region", "page": page.number + 1, "bbox": bounds}
+                                yield number, {"kind": "pdf_region", "page": page.number + 1, "bbox": bounds}, value
         return
     if suffix not in {".xlsx", ".xlsm", ".xls"}:
         return
@@ -456,17 +472,46 @@ def labelled_parts(path: str):
             text = str(cell.value or "").strip()
             # Bilingual labels often print a colon after each language.
             label, _, inline = re.sub(r"[:：]\s*\n", "\n", text).replace("：", ":").partition(":")
-            if not number_label(label):
+            if not (number_label(label) or below and bilingual_number_label(label)):
                 continue
             source = cell
+            merge = ops.get_detailed_merge_info(sheet, r, c)
             if not inline.strip():
-                merge = ops.get_detailed_merge_info(sheet, r, c)
                 edge = merge.max_col if merge else c
-                if edge >= sheet.max_column:
+                source = sheet.cell(r, edge + 1) if edge < sheet.max_column else None
+            written = inline.strip() or (str(source.value or "").strip() if source is not None else "")
+            if below and not labelled_number(written):
+                bottom = merge.max_row if merge else r
+                source = sheet.cell(bottom + 1, c) if bottom < sheet.max_row else None
+                written = str(source.value or "").strip() if source is not None else ""
+                # Under a label a part number has digits; a word there (a customer's name) is none.
+                if not any(char.isdigit() for char in written):
                     continue
-                source = sheet.cell(r, edge + 1)
-            for number in labelled_number(inline.strip() or source.value):
-                yield number, {"kind": "xlsx_cell", "sheet": sheet.title, "cell": source.coordinate}
+            if source is None:
+                continue
+            for number in labelled_number(written):
+                yield number, {"kind": "xlsx_cell", "sheet": sheet.title, "cell": source.coordinate}, written
+
+
+def _typed_parts(item: AuditInput, batch: GroupContextInput) -> list[tuple[str, EvidenceSource]]:
+    """The part numbers a PFMEA or an MSA original writes as its own checker reads them (PFMEA:3 a header written with
+    or without its label, MSA:2 the plan rows' 零件号), with their cells. Only to say what a file writes: nothing when it
+    cannot be read that way."""
+    from documents.original import Original
+
+    from audit.checker_lib.uaes import fmea, msa
+
+    def typed(kind: str) -> bool:
+        return any(other.audit_id == item.audit_id for other in batch.get_files_by_type(kind))
+
+    reader: Any = fmea.TABLES if typed("潜在过程失效模式及后果分析") else msa.read_msa if typed("测量系统分析评价") else None
+    if reader is None:
+        return []
+    try:
+        with reader(Original(version_of(item), Path(item.file_url)), batch) as (read, _finish):
+            return read.part_sites(read.scope) if reader is fmea.TABLES else read.plan_part_sites(read.scope)
+    except Exception:
+        return []
 
 
 def read_plan_marks(facts, ids, wanted, marked, pending):
@@ -581,6 +626,10 @@ class FeatureList:
     identity_places: list[tuple] = field(default_factory=list, init=False)
     row_id_places: list[tuple] = field(default_factory=list, init=False)
     peer_id_places: list[tuple] = field(default_factory=list, init=False)
+    # Where ``stated_parts`` read each other file's part number: part number -> its cells.
+    stated_sources: dict[str, list[EvidenceSource]] = field(default_factory=dict, init=False)
+    # A stated part number as its original writes it: what is quoted; the number itself is what is compared.
+    stated_written: dict[str, str] = field(default_factory=dict, init=False)
 
     def unreadable(self) -> str | None:
         if self.tables.scope.workbook is None:
@@ -879,8 +928,9 @@ class FeatureList:
     def batch_parts(self) -> set[str]:
         return set().union(*self.stated_parts().values())
 
-    def stated_parts(self) -> dict[str, set[str]]:
-        """Original name -> the part numbers it writes, for every other submitted original and same-round drawing."""
+    def stated_parts(self, *, below: bool = False) -> dict[str, set[str]]:
+        """Original name -> the part numbers it writes, for every other submitted original and same-round drawing.
+        ``below`` (``written_parts``) only to say what each file writes, never to settle this part."""
         if self.batch is None:
             return {}
         if self.batch.unavailable_files:
@@ -890,12 +940,21 @@ class FeatureList:
             if item.audit_id == self.doc.file_version_id or (item.file_metadata or {}).get("role") == "reference":
                 continue
             try:
-                for number, place in labelled_parts(str(item.file_url)):
+                for number, place, written in written_parts(str(item.file_url), below=below):
                     version = str((item.file_metadata or {}).get("file_version_id") or item.audit_id)
-                    self.tables.reads.record(place, number, version)
+                    self.stated_sources.setdefault(number, []).append(self.tables.reads.record(place, written, version))
+                    self.stated_written.setdefault(number, written)
                     found.setdefault(original_name(item), set()).add(number)
             except Exception as exc:
                 raise unable("同批提交文件的件号证据读取失败，不能据其余文件选择本件号。") from exc
+            if below:
+                # Saying what each file writes: also the part number that file's own checker takes as its part (a
+                # PFMEA's header, an MSA plan's rows), read as that checker reads it.
+                for number, source in _typed_parts(item, self.batch):
+                    self.tables.reads.include((source,))
+                    self.stated_sources.setdefault(number, []).append(source)
+                    self.stated_written.setdefault(number, number)
+                    found.setdefault(original_name(item), set()).add(number)
         # A same-round drawing, also one submitted for comparison, states its part number in its title block: the
         # 物料编号/零件号 field, or its 图号 without that field (product owner, 2026-12-03). A parts list states none.
         for item, typed in self.drawings():
@@ -905,6 +964,90 @@ class FeatureList:
             elif kind == "open" and typed:
                 raise unable(f"同批图纸“{original_name(item)}”的物料编号未能读出（{basis}），不能据其余文件确定混装清单的本件号。")
         return found
+
+    def written(self, number: str) -> str:
+        """A part number another file states, as that file writes it."""
+        return self.stated_written.get(number, number)
+
+    def part_rows_question(self, ctx: RuleContext, fields: Sequence[tuple[str, tuple[str, ...]]]) -> tuple[FactQuestion, ...]:
+        """What the SQE settles when this list's rows mix part numbers no submitted original settles: whether the rows
+        of the part submitted (a fact of the batch, not asked here) are filled. What the checker read of ``fields``
+        (label, its columns) is said per part number, and a number another file writes that no row does, so the answer
+        is this clause's conclusion without the SQE checking the rows again. At the list's rows, from the part column
+        across those fields' columns; none without one in a workbook, when the rows write fewer than two part numbers,
+        or when the question would be too long."""
+        from audit.checker_lib.uaes.diagnostic_sites import native_range_site
+
+        listed = [(row, columns) for _title, row, columns in list_rows(ctx) if "零件" in columns]
+        numbered = [(row, columns, numbers) for row, columns in listed if (numbers := row_numbers(row, columns))]
+        if not numbered:
+            return ()
+        # Asked only of a list whose rows write several part numbers; otherwise this part is unsettled for another
+        # reason (several in the header, rows left blank), which the clause's own words say.
+        numbers = sorted({number for _row, _columns, written in numbered for number in written})
+        if len(numbers) < 2:
+            return ()
+        ws = numbered[0][0].ws
+        here = [(row, columns) for row, columns in listed if row.ws is ws]
+        first_columns = here[0][1]
+        present = [(label, [first_columns[column] for column in names if column in first_columns]) for label, names in fields]
+        spans = [first_columns["零件"].header_col, *(column.header_col for _label, found in present for column in found)]
+        version = ctx.version_for_worksheet(ws)
+        site = native_range_site(self.tables.originals[version][0], ws.title, min(row.row_index for row, _ in here), min(spans), max(row.row_index for row, _ in here), max(spans))
+        if site is None:
+            return ()
+        self.tables.reads.include((site,))
+        locator = {key: value for key, value in json.loads(site.locator).items() if key != "file_version_id"}
+        # What was read, per part number as each row writes it: its rows and, of the fields the list has, the blank ones.
+        checked = [label for label, found in present if found]
+        absent = [label for label, found in present if not found]
+        by_part: dict[str, list[tuple[int, list[str]]]] = {}
+        for row, columns, written in numbered:
+            if row.ws is not ws:
+                continue
+            blank = [label for label, names in fields if label in checked and not any(filled(row, name, columns) for name in names)]
+            by_part.setdefault("、".join(sorted(written)), []).append((row.row_index, blank))
+        unnumbered = sorted(row.row_index for row, columns in here if not row_numbers(row, columns))
+
+        def span(lines: list[int]) -> str:
+            if len(lines) == 1:
+                return f"第{lines[0]}行"
+            return f"第{lines[0]}～{lines[-1]}行" + ("" if lines[-1] - lines[0] + 1 == len(lines) else "间")
+
+        said_parts = []
+        for number, found in sorted(by_part.items())[:8]:
+            lines = [line for line, _blank in found]
+            gaps = [(line, blank) for line, blank in found if blank]
+            text = f"{number}的{len(lines)}行（{span(lines)}）"
+            if not gaps:
+                text += "都填了"
+            else:
+                text += "中，" + "，".join(f"第{line}行的{'、'.join(blank)}" for line, blank in gaps[:3]) + (f"等{len(gaps)}行" if len(gaps) > 3 else "") + "空着"
+            said_parts.append(text)
+        facts = f"清单{'没有' + '、'.join(f'“{label}”' for label in absent) + '列；' if absent else ''}按零件号分开读到（{'、'.join(checked)}）：" + "；".join(said_parts)
+        facts += f"；另有{len(by_part) - 8}个零件号的行" if len(by_part) > 8 else ""
+        facts += f"；另有{len(unnumbered)}行（{span(unnumbered)}）没写零件号" if unnumbered else ""
+        # Which number is submitted is a fact of the batch, the same for every list: not asked here. What this list's
+        # rows of that number say is: a number another file writes and no row does is said too, its rows none.
+        try:
+            stated = self.stated_parts()
+        except GuardStop:
+            stated = {}
+        files: dict[str, list[str]] = {}
+        for name, written in sorted(stated.items()):
+            for number in sorted(written):
+                if number not in numbers:
+                    files.setdefault(number, []).append(name)
+        # A batch may write scores of part numbers: a few are named, the rest counted (a question is short).
+        unlisted = (
+            f"没有{self.written(number)}的行（{'、'.join(f'《{name}》' for name in names[:2])}{f'等{len(names)}份' if len(names) > 2 else ''}写的零件号）"
+            for number, names in sorted(files.items())[:3]
+        )
+        facts += "；" + "；".join(unlisted) if files else ""
+        prompt = facts + f"。按本次送审的零件号，这份清单该零件号的行是否都填了{'、'.join(checked)}？"
+        if len(prompt) > PROMPT_LIMIT:
+            return ()
+        return (FactQuestion(file_version_id=version, field="part-rows", prompt=prompt, answer_type="text", locator=locator),)
 
     def scoped(self, ctx: RuleContext) -> tuple[str, list[tuple[str, Any, dict]], str]:
         part, how = self.own_part(ctx)

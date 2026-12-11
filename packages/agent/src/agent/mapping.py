@@ -211,8 +211,11 @@ def checker_response(
                 "sources": sources,
                 "verification_scope": "checker_execution",
             }
-            if matched_result and matched_result.status == "UNABLE":
+            # An NG clause may leave a question for the SQE beside its verdict (it is never answered into the verdict:
+            # answers recompute UNABLE clauses only).
+            if matched_result and (matched_result.status == "UNABLE" or matched_result.status == status == "NG" and matched_result.fact_questions):
                 semantic["fact_questions"] = [question.model_dump(mode="json") for question in matched_result.fact_questions if question.file_version_id == target.file_version_id]
+            if matched_result and matched_result.status == "UNABLE":
                 if matched_result.fact_evaluation is not None and matched_result.fact_evaluation.file_version_id == target.file_version_id:
                     semantic["fact_evaluation"] = matched_result.fact_evaluation.model_dump(mode="json")
             # This marker describes the execution contract, not the presence of evidence.

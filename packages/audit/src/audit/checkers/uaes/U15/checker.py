@@ -68,7 +68,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         absent_words = missing(required, observed)
         words = "、".join(f"“{word}”" for word in absent_words or required)
         findings.append(
-            absent(f"section:{label}", label + "中的" + words, target, label + "中未见" + "".join(f"“{word}”" for word in absent_words)) if absent_words else ok(label + "有" + words, None)
+            absent(f"section:{label}", label + "中的" + words, target, label + "中没有" + "".join(f"“{word}”" for word in absent_words)) if absent_words else ok(label + "有" + words, None)
         )
 
     for label, positive, negative in CHOICES:
@@ -87,14 +87,14 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         elif (True, False) in marks:
             findings.append(ok(f"{label}勾选“{positive}”", None))
         else:
-            findings.append(absent(point_id, f"“{label}”的勾选", f"{label}勾选“{positive}”", f"未读到{label}的勾选", sources))
+            findings.append(absent(point_id, f"“{label}”的勾选", f"{label}勾选“{positive}”", f"{label}没有勾选", sources))
 
     present = [role for role in ROLES if role in form.roles]
     slots = "UAES侧工艺、质量、项目工程师三方中至少两方的签字栏用手写签名或电子签章签署；模板设全部三栏的，三栏都签"
     if not present:
-        findings.append(absent("responsible-slots", "UAES工艺、质量、项目工程师签字栏", slots, "未见UAES侧工艺、质量、项目工程师签字栏"))
+        findings.append(absent("responsible-slots", "UAES工艺、质量、项目工程师签字栏", slots, "没有UAES侧工艺、质量、项目工程师签字栏"))
     elif len(present) < 2 and not text.unread:
-        findings.append(absent("responsible-slots", "至少两个UAES责任职能签字栏", slots, f"UAES侧只读到{present[0]}签字栏"))
+        findings.append(absent("responsible-slots", "至少两个UAES责任职能签字栏", slots, f"UAES侧只有{present[0]}签字栏"))
     elif any(finding.status == "NG" for finding in findings):
         # A proved failure ends the clause: no new reads, so the points do not cover the rest.
         return replace(rule_all(*findings), evidence=reads.evidence, scope=reads.scope, diagnostic_complete=False)
@@ -186,7 +186,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             identity = require(
                 same,
                 passed=detail + "；仅归一全半角、空格和连字符后逐字相同",
-                failed=detail + "；比对源错配",
+                failed=detail + "；零件号不一致",
                 unknown=detail + unresolved,
             )
             if same is False and len(own) == len(basis) == 1:

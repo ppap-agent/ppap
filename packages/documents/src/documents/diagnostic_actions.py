@@ -86,6 +86,11 @@ def _project_point(point: dict, evidence: list[dict], target: str, status: str, 
     return row
 
 
+# Point-id prefix by which a checker says a point is about the batch, not its clause (see ``_obligation``); the same
+# prefix on a fact question's field says the question is about the batch, asked once for every file asking it.
+BATCH_POINT = "batch:"
+
+
 def _obligation(point: dict, action: dict, target: str, clause: str) -> list[str]:
     """Identity is shared across channels; a locator or wording alone can't merge two obligations."""
     match action["action_kind"]:
@@ -96,6 +101,10 @@ def _obligation(point: dict, action: dict, target: str, clause: str) -> list[str
             return ["document", target, clause, point["point_id"]]
         case "complete_field":
             return ["missing_required_field", clause, point["field"], target, point["point_id"]]
+        case _ if str(point["point_id"]).startswith(BATCH_POINT):
+            # A checker marks a point that is about the batch, not about its clause (which part number the files are):
+            # every clause comparing the same files states it alike, and it is one thing to fix in this file.
+            return ["diagnostic", target, point["point_id"]]
         case _:
             return ["diagnostic", target, clause, point["point_id"]]
 

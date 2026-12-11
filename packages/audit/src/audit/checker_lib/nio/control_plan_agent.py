@@ -1801,7 +1801,7 @@ class ControlPlanAgent(ExcelAgent):
                 special_cell = ws.cell(is_merged_cell.min_row if is_merged_cell else r, feature_type_col)
                 if special_cell.data_type == "e":
                     ctx.note_cell(ws.title, special_cell.row, special_cell.column)
-                    return "UNABLE", f"行号{r} 特殊特性分类无法确认"
+                    return "UNABLE", f"第{r}行特殊特性分类无法确认"
                 val_special = special_cell.value
                 # A real detail row evaluates the conditional requirement even
                 # when its special-characteristic antecedent is false.
@@ -1831,9 +1831,9 @@ class ControlPlanAgent(ExcelAgent):
                         for cell in (product_cell, process_cell):
                             if cell.data_type == "e":
                                 ctx.note_cell(ws.title, cell.row, cell.column)
-                        return "UNABLE", f"行号{r} 产品、过程证据无法确认"
+                        return "UNABLE", f"第{r}行产品、过程证据无法确认"
                     elif (val_product is None or str(val_product).strip() == "") and (val_process is None or str(val_process).strip() == ""):
-                        return "NG", f"行号{r} 特殊特性分类对应行的产品、过程列均为空"
+                        return "NG", f"第{r}行特殊特性分类对应行的产品、过程列均为空"
 
                 # Every row of a merged 特殊特性分类 block is checked against its own 产品/过程.
                 r += 1
@@ -1923,7 +1923,7 @@ class ControlPlanAgent(ExcelAgent):
                 special_cell = ws.cell(is_merged_cell.min_row if is_merged_cell else r, feature_type_col)
                 if special_cell.data_type == "e":
                     ctx.note_cell(ws.title, special_cell.row, special_cell.column)
-                    return "UNABLE", f"行号{r} 特殊特性分类无法确认"
+                    return "UNABLE", f"第{r}行特殊特性分类无法确认"
                 val_special = special_cell.value
                 # A real detail row evaluates the conditional requirement even
                 # when its special-characteristic antecedent is false.
@@ -1944,9 +1944,9 @@ class ControlPlanAgent(ExcelAgent):
                         ctx.note_cell(ws.title, control_cell.row, control_cell.column)
                         if control_cell.data_type == "e":
                             ctx.note_cell(ws.title, control_cell.row, control_cell.column)
-                            return "UNABLE", f"行号{r} 控制方法无法确认"
+                            return "UNABLE", f"第{r}行控制方法无法确认"
                         if val_ctrl is None or str(val_ctrl).strip() == "":
-                            return "NG", f"行号{r} 特殊特性分类对应行的控制方法列为空"
+                            return "NG", f"第{r}行特殊特性分类对应行的控制方法列为空"
 
                 # Every row of a merged 特殊特性分类 block is checked against its own 控制方法.
                 r += 1
@@ -2036,7 +2036,7 @@ class ControlPlanAgent(ExcelAgent):
 
                 detail_rows += 1
                 if val_freq is None or str(val_freq).strip() == "":
-                    return "NG", f"行号{r} 频率/频次列为空"
+                    return "NG", f"第{r}行频率/频次列为空"
 
                 r = (is_merged_cell.max_row + 1) if is_merged_cell else (r + 1)
 

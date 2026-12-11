@@ -99,3 +99,17 @@ def test_proved_compound_constraint_explains_observation_without_edit_or_hidden_
     assert action["action_kind"] == "verify" and action["sources"] == [a, b]
     assert "至少有一份" in action["instruction"] and "均仍为草稿" in action["instruction"]
     assert project_diagnostic_actions(check(point, [a, b], "UNABLE"), visible_file_ids=["a", "b"], target_file_version_id="a") == []
+
+
+def test_a_batch_point_is_one_obligation_whichever_clause_states_it():
+    a, b = evidence("a", "B2", "X-1"), evidence("b", "G6", "X-2")
+
+    def keyed(point_id, clause):
+        point = {"point_id": point_id, "kind": "condition_failed", "requirement": "写成一致", "observation": "不一致", "sources": [a, b]}
+        row = check(point, [a, b])
+        row["rule_item"]["id"] = clause
+        (action,) = project_diagnostic_actions(row, visible_file_ids=["a", "b"], target_file_version_id="a")
+        return action["obligation_key"]
+
+    assert keyed("batch:part", "CP:7") == keyed("batch:part", "CP:8")
+    assert keyed("part", "CP:7") != keyed("part", "CP:8")

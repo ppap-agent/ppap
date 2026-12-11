@@ -327,7 +327,9 @@ def _source_edits(finding: Mapping[str, Any], patches: Sequence[PointEdit], snap
 def _protected_reason(finding: Mapping[str, Any]) -> str | None:
     if any(p["kind"] not in {"diagnostic_unavailable", "execution_failed"} for p in finding.get("diagnostic_points", ())) or finding.get("diagnostic_rejected"):
         return "independent_points_require_scoped_review"
-    if any(finding.get(key) for key in ("clarifications", "fact_questions", "fact_evaluation")):
+    # A question beside an NG verdict is the SQE's check, never answered into the verdict (answers recompute UNABLE
+    # clauses only): it leaves nothing pending that a checked correction would bypass.
+    if finding.get("clarifications") or finding.get("status") != "NG" and any(finding.get(key) for key in ("fact_questions", "fact_evaluation")):
         return "unresolved_obligations"
     return None
 

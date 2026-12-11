@@ -256,7 +256,7 @@ class SubSupplierListExcelAgent(ExcelAgent):
                 if _compact(ppap_value) != "y":
                     raise GuardStop(
                         Decision.NG,
-                        (f"工作表 {sheet.title} 行号{row_index}（工作表[{sheet.title}]第{row_index}行完成PPAP必须严格等于Y）列[完成PPAP]命中值[{ppap_value}]不等于期望值[Y]"),
+                        (f"工作表“{sheet.title}”第{row_index}行“完成PPAP”写的是“{ppap_value}”，应为“Y”"),
                     )
             if checked_rows == 0:
                 continue

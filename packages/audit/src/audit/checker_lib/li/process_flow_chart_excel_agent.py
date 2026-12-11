@@ -261,7 +261,7 @@ class ProcessFlowChartExcelAgent(ExcelAgent):
             if not row.is_present("过程特殊特性"):
                 return (
                     "NG",
-                    f"工序“{_process_label(row)}”的第二特性类别命中G/Z/X，但“过程特殊特性”为空。",
+                    f"工序“{_process_label(row)}”的第二特性类别为G/Z/X，但“过程特殊特性”为空。",
                 )
             if "工序号" in columns:
                 serial_lines = _split_non_empty_lines(row.value("工序号"))

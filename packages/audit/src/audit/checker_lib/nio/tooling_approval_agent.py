@@ -157,7 +157,7 @@ class ToolingApprovalAgent(ExcelAgent):
                 row.expect_condition(
                     "模具设计尺寸",
                     matches_dimension,
-                    context=f"模具设计尺寸格式不正确，命中值[{dimension_value}]，规则要求[长×宽×高数字格式]",
+                    context="模具设计尺寸须按“长×宽×高”写数字",
                 )
             if not has_data_row:
                 return "NG", f"工作表 '{sheet.title}' 未找到任何有效的工艺类型数据行"
@@ -260,9 +260,9 @@ class ToolingApprovalAgent(ExcelAgent):
                     continue
 
                 if object_confirm_value:
-                    message = f"工作表 {sheet.title} 行号{row_index}列[实物确认]命中值[{object_confirm_value}]不属于允许值['有', '无']"
+                    message = f"工作表“{sheet.title}”第{row_index}行“实物确认”写的是“{object_confirm_value}”，应为“有”或“无”"
                 else:
-                    message = f"工作表 {sheet.title} 行号{row_index} ‘工艺类型’对应行存在空值，空值列: ['实物确认']"
+                    message = f"工作表“{sheet.title}”第{row_index}行“实物确认”空着"
 
                 if ctx.collect_ng_enabled:
                     ctx.record_ng(message)

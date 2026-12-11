@@ -69,7 +69,7 @@ def test_a_proved_selection_failure_stops_further_reads(form, monkeypatch):
     points = {point.point_id: point for point in result.diagnostic_points}
     assert points["selection:试装结论"].kind == "condition_failed"
     # Neither the UAES signatures nor the PSW part number are read after the proved failure.
-    assert not read and "part-number" not in points and "比对源错配" not in result.suggestions and not result.diagnostic_complete
+    assert not read and "part-number" not in points and "零件号不一致" not in result.suggestions and not result.diagnostic_complete
     assert all(json.loads(s.locator).get("file_version_id") != "psw-version" for s in result.evidence.sources)
 
 
@@ -77,7 +77,7 @@ def test_unsigned_and_unknown_signatures_are_reported_without_the_part_number(fo
     signs(monkeypatch, {"工艺": False, "项目": None})
     result = check(form, rows(roles=("工艺", "质量", "项目")), reference="ab1")
     assert result.status == "NG"
-    assert "工艺栏未签" in result.suggestions and "尚未核实项目栏" in result.suggestions and "比对源错配" not in result.suggestions
+    assert "工艺栏未签" in result.suggestions and "尚未核实项目栏" in result.suggestions and "零件号不一致" not in result.suggestions
     # A generic visual stub is not a source for the missing signature of some specific role.
     assert "signature:工艺" not in {point.point_id for point in result.diagnostic_points} and not result.diagnostic_complete
 

@@ -414,7 +414,7 @@ class DpvrExcelAgent(ExcelAgent):
             for value in layered_values:
                 compact_text, _ = self._normalize_text(value)
                 if self._is_label_only_value(compact_text, labels=_REPORT_NUMBER_LABEL_TOKENS):
-                    return "NG", "报告编号字段不能仅命中标题/字段名"
+                    return "NG", "报告编号栏须填写编号，不能只写标题或栏名"
             return "PASS", ""
 
         rows_with_sheet = list(self._iter_main_rows(table, required=("序号", "试验报告编号")))
@@ -426,7 +426,7 @@ class DpvrExcelAgent(ExcelAgent):
             row.expect_condition(
                 "试验报告编号",
                 lambda value: self._is_not_label_only_value(value, labels=_REPORT_NUMBER_LABEL_TOKENS),
-                context="报告编号字段不能仅命中标题/字段名",
+                context="报告编号栏须填写编号，不能只写标题或栏名",
             )
         return "PASS", ""
 
@@ -617,7 +617,7 @@ class DpvrExcelAgent(ExcelAgent):
                 row.expect_condition(
                     sample_column,
                     self._is_valid_sample_quantity,
-                    context="样品/样本数量字段需非空，且不能是标题或说明性文本",
+                    context="样品/样本数量栏须填写数量，不能空着或只写标题、说明文字",
                 )
 
         if matched_sheets == 0:

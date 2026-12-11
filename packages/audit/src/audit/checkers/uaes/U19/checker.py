@@ -93,7 +93,7 @@ def clause_1(report: ApprovalReport) -> Verdict:
                     condition_failure(
                         point_id=f"sign-off:{role}",
                         requirement=f"{role}栏有签名和日期（手写签名、签章或电子审批系统生成的姓名都算签名）",
-                        observation=f"{role}栏" + ("未见签名，也没有读出日期" if not name and day is None else "未见签名" if not name else "没有读出可识别的日期"),
+                        observation=f"{role}栏" + ("没有签名，也没有日期" if not name and day is None else "没有签名" if not name else "没有能辨认的日期"),
                         sources=report.signature_sources.get(role, ()),
                     )
                     for role, (name, day) in signed.items()

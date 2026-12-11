@@ -406,6 +406,34 @@ def test_images_carry_visual_evidence_and_word_documents_carry_text(tmp_path):
     assert check_evidence(cite({"kind": "docx_paragraph", "paragraph": 1}, "王五"), word, frozenset())[1] == "excerpt_not_in_original"
 
 
+NG_ASKING = b"""from audit.contracts import AuditResultItem
+from audit.fact_questions import FactQuestion
+
+def check(context):
+    asked = FactQuestion(file_version_id=context.target.file_version_id, field="batch:gauges", prompt="Which are gauges?", answer_type="text",
+                         locator={"kind": "xlsx_cell", "sheet": "CP", "cell": "A2"})
+    return AuditResultItem(classification="rule", item=context.clause_id, priority="P0", status="NG",
+                           suggestions="Plan lacks rows", clause_id=context.clause_id, fact_questions=[asked])
+"""
+
+
+def test_a_question_beside_an_ng_verdict_does_not_stop_a_checked_correction(tmp_path, monkeypatch):
+    # The SQE's question on an NG clause is never answered into its verdict: nothing is left pending by it.
+    snapshot, sources, spec, suite = build(checker_code=NG_ASKING)
+
+    def write(target, rows, stage):
+        reviews = confirm(target, rows, stage)
+        if target == "file-a":
+            evidence = [{"file_version_id": "file-a", "locator": {"kind": "xlsx_cell", "sheet": "CP", "cell": "B2"}, "excerpt": "★"}]
+            reviews[0] = {"clause_id": "A", "decision": "corrected", "status": "PASS", "reason": "B2 标有特殊特性", "evidence": evidence}
+        return reviews
+
+    controlled_pi(monkeypatch, write)
+    found = by_clause(run(tmp_path, snapshot, sources, spec, suite))
+    assert found[("file-a", "A")].status == "PASS"
+    assert found[("file-a", "A")].locator["semantic"]["deep_review"]["decision"] == "corrected"
+
+
 def test_a_corrected_technical_failure_shows_no_diagnostic_text():
     from agent.deep_review import _corrected_item
 

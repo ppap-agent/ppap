@@ -135,9 +135,9 @@ def test_observations_state_only_what_was_compared(tmp_path):
     submit(target, "控制计划", [PART, (*OP, "产品特性", "规格/描述"), ("出货检验", "量规", "直径 Φ10+0.1/-0.1", "")])
     outgoing = checker.clause_9(target, group)
     assert outgoing.status == "NG"
-    assert [p.observation for p in outgoing.diagnostic_points] == ["出货检验工序中未见特性名单独写作“直径”、且公差与“Φ10±0.1”相同的行"]
+    assert [p.observation for p in outgoing.diagnostic_points] == ["出货检验工序中没有特性名为“直径”、公差与“Φ10±0.1”相同的行"]
     # An unregistered heading of the same kind is not looked for: only the headings searched are named.
     submit(target, "控制计划", [(*OP, "设备名称"), ("自动磨削", "量规", "磨床")])
     resources = checker.clause_1(target)
     assert resources.status == "NG"
-    assert "没有" not in resources.diagnostic_points[0].observation and "恰为“设备工装”" in resources.diagnostic_points[0].observation
+    assert "标为“设备工装”" in resources.diagnostic_points[0].observation

@@ -36,8 +36,12 @@ type Screen = { kind: 'loading' } | { kind: 'error'; text: string } | { kind: 'a
 type Body = { scope: Scope; target?: string; max_points: number | null };
 
 const MAX_POINTS = 100_000_000;
-// The tables share one width; narrower pages scroll them sideways with the action column pinned in view.
-const TABLE_WIDTH = 880;
+// The tables share one width, which the page has at 1200 and 1440 (about 860 and 920 beside Feishu Project's
+// navigation); narrower pages scroll them sideways with the action column pinned in view.
+const TABLE_WIDTH = 820;
+// The two actions of a waiting submission side by side, with the cell's padding: a narrower column pushes them over
+// the 文件 column.
+const WAITING_ACTIONS = 280;
 const number = (value: number) => value.toLocaleString('zh-CN');
 const CAP_RULE = '上限请填 500 的整数倍，或清空表示不设上限。';
 const APPROVAL_UNSURE = '不确定是否已批准，已重新读取，请核对。';
@@ -237,11 +241,14 @@ function ApprovalPlan() {
           {row.covered && <Text type="tertiary" size="small">即将开始审核</Text>}
           {row.covered === false && row.reason && <Text type="warning" size="small">{row.reason}</Text>}
         </div> },
-        { title: '提交人', dataIndex: 'submitted_by', width: 120, render: (value: string | null) => <span className="plan-nowrap">{value || '—'}</span> },
-        { title: '提交时间', dataIndex: 'submitted_at', width: 150, render: (value: string) => <span className="plan-nowrap">{beijingMinute(value)}</span> },
-        { title: '文件', dataIndex: 'points', width: 130, render: (_: unknown, row: Waiting) => <span className="plan-nowrap">{row.target_count} 份 · {number(row.points)} 点</span> },
+        // Who and when in one cell, as in 其他批准: the work item keeps room for its name.
+        { title: '提交人 / 时间', dataIndex: 'submitted_at', width: 150, render: (_: unknown, row: Waiting) => <div className="plan-cell">
+          <Text>{row.submitted_by || '—'}</Text>
+          <Text type="tertiary" size="small" className="plan-nowrap">{beijingMinute(row.submitted_at)}</Text>
+        </div> },
+        { title: '文件', dataIndex: 'points', width: 140, render: (_: unknown, row: Waiting) => <span className="plan-nowrap">{row.target_count} 份 · {number(row.points)} 点</span> },
         // One that an approval in force covers starts on its own: nothing to decide.
-        { title: '', dataIndex: 'submission_id', width: 240, align: 'right', fixed: 'right', render: (_: unknown, row: Waiting) => !row.covered && <div className="ppap-row plan-actions">
+        { title: '', dataIndex: 'submission_id', width: WAITING_ACTIONS, align: 'right', fixed: 'right', render: (_: unknown, row: Waiting) => !row.covered && <div className="ppap-row plan-actions">
           <Button size="small" type="tertiary" disabled={busy} onClick={() => void approveOnce(row)}>只批准这一次</Button>
           {row.work_item.ref && !itemApproved(row.work_item.ref) && <Button size="small" type="tertiary" disabled={busy} onClick={() => void approveItem(plan, row)}>批准这个工作项</Button>}
         </div> },

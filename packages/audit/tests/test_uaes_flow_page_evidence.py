@@ -54,7 +54,7 @@ def test_a_missing_symbol_on_another_step_survives_an_unreadable_counterpart(tmp
     result = compare_symbols(path, batch)
     if defective:
         assert result.status == "NG", result.suggestions
-        assert "工序20" in result.suggestions and "未见过程分类符号" in result.suggestions
+        assert "工序20" in result.suggestions and "没有过程分类符号" in result.suggestions
         assert any(json.loads(s.locator).get("cell") == "D3" and s.excerpt == "成品码放" for s in result.evidence.sources)
     else:
         # An integrated test station drawn with the processing symbol satisfies item 4 without its counterparts: the
