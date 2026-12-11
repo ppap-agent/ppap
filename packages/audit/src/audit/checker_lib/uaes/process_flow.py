@@ -164,7 +164,7 @@ class DrawingRead:
     reviewed_scope: str | None = None
     visual: bool = False
     examined: tuple[EvidenceSource, ...] = ()
-    # Some drawing layer was not read (no flow sheet located, drawings on another sheet, or text not anchored to a cell).
+    # Drawings outside the inspected sheets or text without a cell anchor remain unread.
     partial: bool = False
 
 
@@ -527,8 +527,7 @@ class Chart(TableRead):
 
     def node_annotations(self, ctx: RuleContext):
         """Text written in the drawing layer of each flow chart sheet. A drawing layer that cannot be read leaves the chart
-        not completely read, so a missing node then stays open. Text in a drawing not anchored to cells, drawings on any
-        other sheet, or no flow sheet at all leave the drawing layer partly unread."""
+        not completely read, so a missing node then stays open. Text without a cell anchor or drawings on other sheets leave the drawing layer partly unread."""
         path = Path(str(self.doc.path))
         suffix = path.suffix.lower()
         if suffix not in {".xlsx", ".xlsm", ".xls"}:
@@ -544,7 +543,7 @@ class Chart(TableRead):
                     Path(source).write_bytes(self.printable())
                 flows = Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE) if ctx.workbook is not None else []
                 titles = {sheet.title for sheet in flows}
-                partial = not flows or any(placed_drawings(source, ws.title) for ws in (ctx.workbook.worksheets if ctx.workbook else ()) if ws.title not in titles)
+                partial = any(placed_drawings(source, ws.title) for ws in (ctx.workbook.worksheets if ctx.workbook else ()) if ws.title not in titles)
                 for sheet in flows:
                     for drawing in placed_drawings(source, sheet.title):
                         if not drawing.text.strip():

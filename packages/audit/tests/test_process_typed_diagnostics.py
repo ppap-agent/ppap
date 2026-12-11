@@ -733,8 +733,8 @@ def test_flow_nodes_without_a_flow_sheet_claim_no_drawing_layer(tmp_path):
     workbook.active.add_image(Image(tmp_path / "mark.png"), "C2")
     workbook.save(path)
     result = cover_groups(path)
-    assert len(points(result)) == 2 and gaps(result)
-    assert "绘图层" not in result.suggestions and "已读完各工作表单元格" in result.suggestions
+    assert result.status == "UNABLE"
+    assert [point.point_id for point in gaps(result)] == ["node-annotations"]
 
 
 def test_flow_key_operation_cites_only_operation_rows(tmp_path):
@@ -802,8 +802,7 @@ def test_key_operation_distinguishes_plain_flow_lines_from_unread_marks(tmp_path
 
 
 def test_flow_nodes_unanchored_text_box_keeps_the_drawing_layer_unclaimed(tmp_path, monkeypatch):
-    # A text box anchored to one cell only ("不合格品隔离") is not read as an annotation: NG stands, the drawing layer is
-    # not said read and the diagnosis stays open.
+    # The unlocated text box could itself be the required disposition annotation.
     rows = [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "进货检验"], ["20", "○", "出货检验"], ["30", "○", "成品入库"]]
     plain, path = book(tmp_path / "plain.xlsx", "过程流程图", rows), tmp_path / "box.xlsx"
     box = (
@@ -822,10 +821,8 @@ def test_flow_nodes_unanchored_text_box_keeps_the_drawing_layer_unclaimed(tmp_pa
     monkeypatch.setattr("documents.excel.visual.render_xlsx_pdf", page)
     monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: {"box": None}))
     result = cover_groups(path)
-    assert [p.point_id for p in points(result)] == ["node:异常处理"] and gaps(result)
-    assert "绘图层" not in result.suggestions
-    # The unread text box is not counted as text read: only the cells are said.
-    assert points(result)[0].observation.startswith("流程图单元格里没有异常处理工序或不合格分支")
+    assert result.status == "UNABLE" and not any(isinstance(p, ScopeDefect) for p in result.proof.proof_points())
+    assert [point.point_id for point in gaps(result)] == ["node-annotations"]
 
 
 def test_flow_cells_beyond_the_read_extent_are_not_said_read(tmp_path):
@@ -839,8 +836,10 @@ def test_flow_cells_beyond_the_read_extent_are_not_said_read(tmp_path):
     ws.cell(11000, 1, "30")
     ws.cell(11000, 3, "受控 成品入库")
     workbook.save(path)
-    for result in (require_imprint(path), cover_groups(path)):
-        assert all(isinstance(point, ScopeDefect) and point.scope.is_complete for point in points(result))
+    stamp, nodes = require_imprint(path), cover_groups(path)
+    assert all(isinstance(point, ScopeDefect) and point.scope.is_complete for point in points(stamp))
+    assert nodes.status == "UNABLE" and not any(isinstance(p, ScopeDefect) for p in nodes.proof.proof_points())
+    for result in (stamp, nodes):
         assert gaps(result)
         for source in result.evidence.sources:
             for field in ("cell", "start", "end"):
@@ -880,39 +879,38 @@ def test_flow_nodes_say_what_was_read_for_them(tmp_path):
     # Without an operation table node names in cells count only as declarations: no operation or annotation is said absent.
     rows = [["序", "内容"], ["10", "进货检验"], ["20", "出货检验"], ["30", "返工"], ["40", "成品入库"]]
     result = cover_groups(book(tmp_path / "flat.xlsx", "Flow", rows))
-    assert len(points(result)) == 4 and gaps(result)
-    assert "对应工序" not in result.suggestions and all(p.observation.startswith("流程图里找不到列有工序号的工序表，") for p in points(result))
+    assert result.status == "UNABLE"
+    assert [point.point_id for point in gaps(result)] == ["unlocated-operations"]
     # With a table, incoming control is read from operation rows only: the note under the table is no operation.
     head = ["STP工序号", "加工", "过程描述\nProcess description"]
     rows = [head, ["10", "○", "压接"], ["20", "○", "返工"], ["30", "○", "出货检验"], ["40", "○", "成品入库"], ["备注", "原材料由来料检验确认"]]
     result = cover_groups(book(tmp_path / "table.xlsx", "过程流程图", rows))
     (point,) = points(result)
     assert point.observation == "流程图没有来料控制工序（进货检验、来料接收、原材料入库检验都没有），也没有写明免检、直送上线或供方自检"
-    # The place to add it is the operation rows, step to description.
-    assert [loc["start"] + ":" + loc["end"] for loc in locs(point)] == ["A2:C5"]
-    # A separate submission note may state the node does not apply; it is not read, so the diagnosis is not complete.
-    assert gaps(result)
+    # Written declarations elsewhere on the sheet could satisfy the same node.
+    assert [loc["start"] + ":" + loc["end"] for loc in locs(point)] == ["A1:C6"]
+    assert not gaps(result)
     # "报废处理" is no whole disposition phrase: the row is said not recognised, not absent.
     rows = [head, ["10", "○", "进货检验"], ["20", "○", "报废处理"], ["30", "○", "出货检验"], ["40", "○", "成品入库"]]
     (point,) = points(cover_groups(book(tmp_path / "scrap.xlsx", "过程流程图", rows)))
     assert point.observation.startswith("流程图没有异常处理工序或不合格分支") and "书面说明" not in point.observation
 
 
-def test_flow_nodes_on_a_flow_sheet_without_a_header_fail_as_before(tmp_path):
-    # "过程流程图2" has no step/description header: as before, the header not located fails the clause, whatever the
-    # located sheet holds.
+@pytest.mark.parametrize(("disposition", "expected"), [("返工", "PASS"), ("压接", "UNABLE")])
+def test_a_second_unbound_table_only_matters_for_an_unproved_node(tmp_path, disposition, expected):
     path = tmp_path / "two.xlsx"
     workbook = Workbook()
     ws = workbook.active
     ws.title = "过程流程图"
-    for row in [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "进货检验"], ["20", "○", "返工"], ["30", "○", "出货检验"], ["40", "○", "成品入库"]]:
+    for row in [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "进货检验"], ["20", "○", disposition], ["30", "○", "出货检验"], ["40", "○", "成品入库"]]:
         ws.append(row)
     other = workbook.create_sheet("过程流程图2")
     for row in [["序", "内容"], ["40", "成品入库"]]:
         other.append(row)
     workbook.save(path)
     result = cover_groups(path)
-    assert result.status == "NG" and "流程区" in result.suggestions
+    assert result.status == expected
+    assert not any(isinstance(point, ScopeDefect) for point in result.proof.proof_points())
 
 
 def test_flow_unread_sheet_is_no_witness_of_the_whole_chart(tmp_path):
