@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, sites
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts, header_label, other_project, parts_in
-from audit.checker_lib.uaes.materials import drawing_identity, drawing_pages
+from audit.checker_lib.uaes.materials import DRAWING_TITLE, drawing_identity, drawing_pages
 from audit.checker_lib.uaes.resources import combine, drawing_for_materials, flowchart_counterpart, pfmea_counterpart, pgqp1, pgqp1_counterpart
 from audit.checker_lib.uaes.resources import control_plan as resources
 from audit.checker_lib.uaes.scoped_text import read_facts
@@ -39,7 +39,7 @@ from audit.engine.rule_engine.context import unable
 from audit.models import PdfCell, PdfPage
 from audit.proofs import ClauseProof, ReadScope, RelationCheckpoint, RelationCriterion, ScopeDefect, Undetermined, UnreadGap, ValueComparison, Violated
 from audit.tools.audit_ir import Read
-from audit.tools.batch import candidate_files, original_name, version_of
+from audit.tools.batch import candidate_files, original_name, related_files, version_of
 from audit.tools.compare import compact, same_unique
 
 _PFD, _PFMEA, _PGQP1 = "过程流程图", "潜在过程失效模式及后果分析", "E12"
@@ -1490,9 +1490,11 @@ class PlanFacts(TableRead):
     def _drawing_spreadsheet(self, ctx, item, *, places=None):
         """Each title field's values; "part_label" holds the places of every part-number label, filled or not."""
         data: dict[str, set[str]] = {key: set() for key in (*_DRAWING_FIELDS, "part_label")}
+        registered = any(peer.audit_id == item.audit_id for peer in related_files(self.batch, self.target.audit_id, ("图纸", "drawing"), customer="UAES"))
         with self.reading(item, drawing_for_materials.PDF_SPECS, tuple(sheet.canonical_name for sheet in drawing_for_materials.DOCUMENT[0])):
-            for ws in ctx.workbook.worksheets:
-                sheet = Sheet(ctx, ws)
+            sheets = [Sheet(ctx, ws) for ws in ctx.workbook.worksheets]
+            drawings = [sheet for sheet in sheets if self._has_sheet_heading(sheet, DRAWING_TITLE)]
+            for sheet in drawings or (sheets if registered else []):
                 for key, aliases in _DRAWING_FIELDS.items():
                     for value, place in self._fields(sheet, aliases):
                         if key == "part":
@@ -1638,7 +1640,7 @@ class PlanFacts(TableRead):
                 if same_unique(i_part, ("".join(part.split()),), key=str) is not True:
                     unresolved.append(f"{title}未能定位明确的同物料身份")
                     continue
-                inventory = [s for s in sheets if self._complete_drawing_heading(s)]
+                inventory = [s for s in sheets if self._has_sheet_heading(s, _DRAWING_TABLES)]
                 if len(inventory) != 1:
                     unresolved.append(f"{title}未能定位唯一完整图纸特殊特性明细")
                     continue
@@ -1660,18 +1662,21 @@ class PlanFacts(TableRead):
         self.need("图纸", part=part)
         return False, f"同批次未提交同项目、物料号“{part}”的图纸独立文件。", []
 
-    def _complete_drawing_heading(self, sheet):
+    def _has_sheet_heading(self, sheet, titles):
         # An explicit title may be printed on the sheet rather than used as its tab name.
         # Only a stand-alone top heading qualifies; never treat a detail row or note as a completeness declaration.
-        if _fold(sheet.title) in _DRAWING_TABLES:
+        if _fold(sheet.title) in titles:
             return True
         rows, width = sheet_extent(sheet)
         if (rows, width) != (sheet.ws.max_row, sheet.ws.max_column) or rows * width > 1_000_000:
             return False
-        for row in sheet.ws.iter_rows(values_only=True):
-            values = [value for cell in row if (value := _fold(cell))]
-            if values:
-                return len(values) == 1 and values[0] in _DRAWING_TABLES
+        for row in sheet.ws.iter_rows():
+            filled = [cell for cell in row if _fold(cell.value)]
+            if filled:
+                if len(filled) != 1 or _fold(filled[0].value) not in titles:
+                    return False
+                self.facts.cite(sheet, filled[0].row, filled[0].column)
+                return True
         return False
 
     def _structured_features(self, sheet, mandatory):

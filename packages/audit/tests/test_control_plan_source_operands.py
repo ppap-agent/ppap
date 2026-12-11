@@ -208,7 +208,7 @@ def _header_and_history_plan(tmp_path, *, collide=False):
 @pytest.mark.parametrize(("collide", "expected"), [(False, "PASS"), (True, "UNABLE")])
 def test_independent_header_values_have_disjoint_original_slots(tmp_path, collide, expected):
     p = _header_and_history_plan(tmp_path, collide=collide)
-    d = book(tmp_path / "sheet.xlsx", "图纸", [PART, ("项目", "TH"), ("零件名称", "弹簧"), ("审核日期", "2025-05-18")])
+    d = book(tmp_path / "sheet.xlsx", "数据页", [PART, ("项目", "TH"), ("零件名称", "弹簧"), ("审核日期", "2025-05-18")])
     item = cp.clause_6(p, batch(图纸=d))
     assert item.status == expected, item.suggestions
 
@@ -235,6 +235,23 @@ def test_unavailable_frozen_peer_cannot_prove_the_drawing_was_not_submitted(tmp_
     assert item.status == expected
     proof = verified(item, p, group)
     assert any(isinstance(point, SupplyDefect) for point in proof.proof_points()) == (expected == "NG")
+
+
+@pytest.mark.parametrize(("kind", "has_drawing", "expected"), [("未知", False, "UNABLE"), ("未知", True, "PASS"), ("图纸", True, "PASS")])
+def test_a_drawing_sheet_supplies_its_own_part_and_date(tmp_path, kind, has_drawing, expected):
+    p = _header_and_history_plan(tmp_path)
+    report = [PART, ("项目", "TH"), ("零件名称", "弹簧"), ("审核日期", "2025-05-18")]
+    drawing = [("工程图",), PART, ("项目", "TH"), ("零件名称", "弹簧"), ("审核日期", "2025-05-15")]
+    d = book(tmp_path / "peer.xlsx", "管理评审报告", report, extra=("附页", drawing) if has_drawing else None)
+    group = batch(**{kind: d})
+    item = cp.clause_6(p, group)
+    assert item.status == expected
+    proof = verified(item, p, group)
+    assert not any(isinstance(point, SupplyDefect) for point in proof.proof_points())
+    if has_drawing:
+        peer_cells = [source.locator for source in proof.cited_sources() if source.file_version_id == d.stem]
+        assert {cell.sheet for cell in peer_cells} == {"附页"}
+        assert any(cell.cell == "A1" for cell in peer_cells)
 
 
 def test_unrecognised_history_records_are_not_reported_as_complete(tmp_path):
