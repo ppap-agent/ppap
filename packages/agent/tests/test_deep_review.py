@@ -814,3 +814,263 @@ def test_narrowing_a_comparison_location_requires_a_unique_exact_operand_in_its_
     assert points[0]["sources"][0]["locator"] == {"kind": "xlsx_cell", "sheet": "CP", "cell": "B2"}
     assert points[0]["actual"] == "OP10" and points[1] == original["diagnostic_points"][1]
     assert history["file-a", "A"]["patches"][0]["original_source"]["locator"] == area
+
+
+def _part_and_date_workbook() -> bytes:
+    from openpyxl import Workbook
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "CP"
+    sheet["A1"], sheet["B1"], sheet["E1"] = "零件号", "工序", "编制日期"
+    sheet["A2"], sheet["B2"], sheet["E2"] = "P-WRONG", "OP10", None
+    output = io.BytesIO()
+    book.save(output)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("part_kind", ["conflict_defect", "supply_defect"])
+def test_v2_clause_with_wrong_part_and_missing_date_preserves_missing_date_when_only_part_is_reviewed(tmp_path, monkeypatch, part_kind):
+    from documents.diagnostic_actions import project_diagnostic_actions
+
+    rule = "零件号须与参考文件一致，编制日期必须填写"
+    part_expr = (
+        """ConflictDefect(
+            point_id="part",
+            field="零件号",
+            left_role="参考文件",
+            right_role="控制计划",
+            left_value="签字：张三",
+            right_value="P-WRONG",
+            left_source=EvidenceSource(file_version_id="reference", kind="structure", locator=PdfPage(page=1), excerpt="签字：张三"),
+            right_source=EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelRange(sheet="CP", start="A2", end="B2"), excerpt="P-WRONG\\nOP10"),
+        )"""
+        if part_kind == "conflict_defect"
+        else """SupplyDefect(
+            point_id="part",
+            mode="wrong_part",
+            document="参考图纸",
+            part_number="P-WRONG",
+            found_part_number="张三",
+            checked_versions=(doc.file_version_id, "reference"),
+            sources=(EvidenceSource(file_version_id="reference", kind="structure", locator=PdfPage(page=1), excerpt="张三"),),
+        )"""
+    )
+    code = f"""from audit.clauses import clause
+from audit.models import EvidenceSource, ExcelCell, ExcelRange, PdfPage
+from audit.proofs import ClauseProof, ConflictDefect, NonEmptyExpect, ReadScope, SupplyDefect, TargetDefect, Violated
+
+@clause("A")
+def check_a(doc, batch):
+    if doc.file_version_id != "file-a":
+        return ClauseProof(
+            outcomes=(
+                Violated(
+                    defect=SupplyDefect(
+                        point_id="missing",
+                        mode="missing",
+                        document="控制计划",
+                        checked_versions=(doc.file_version_id,),
+                    )
+                ),
+            )
+        )
+    part_defect = {part_expr}
+    date_defect = TargetDefect(
+        point_id="date",
+        field="编制日期",
+        source=EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="E2"), excerpt=""),
+        actual="",
+        expect=NonEmptyExpect(),
+        rule_quote="编制日期必须填写",
+    )
+    return ClauseProof(
+        outcomes=(Violated(defect=part_defect), Violated(defect=date_defect)),
+        scope=ReadScope(total=2, checked=2, searched_sources=part_defect.sources if hasattr(part_defect, "sources") else (part_defect.left_source, part_defect.right_source)),
+    )
+
+check_b = clause("B")(check_a)
+""".encode()
+
+    snapshot, sources, spec, suite = build(target_bytes=_part_and_date_workbook(), checker_code=code, rule_a=rule)
+
+    # 1. If Deep Review checks only the part number and attempts a whole-clause override, it is blocked and missing date stays.
+    controlled_pi(monkeypatch, correct_first([met(cell_source("B2", "OP10"))], "仅核对了零件号"))
+    rejected_finding = by_clause(run(tmp_path, snapshot, dict(sources), spec, suite))[("file-a", "A")].model_dump()
+    rejected_sem = rejected_finding["locator"]["semantic"]
+    assert rejected_finding["status"] == "NG"
+    assert rejected_sem["deep_review"]["decision"] == "rejected"
+    assert rejected_sem["deep_review"]["rejection"] == "independent_points_require_scoped_review"
+    rejected_actions = project_diagnostic_actions({"finding": rejected_finding, "evidence": rejected_sem["sources"]}, visible_file_ids=set(sources), target_file_version_id="file-a")
+    assert [action["point_id"] for action in rejected_actions] == ["part", "date"]
+    assert rejected_actions[1]["problem"] == "“编制日期”没有填写"
+
+    # 2. If Deep Review uses scoped amend_evidence on part only, part is refined and missing date STILL stays in supplier actions.
+    patches = (
+        [{"point_id": "part", "source_index": 1, "action": "narrow_to_cell", "cell": "A2", "excerpt": "P-WRONG"}]
+        if part_kind == "conflict_defect"
+        else [{"point_id": "part", "source_index": 0, "action": "replace_excerpt", "excerpt": "签字：张三"}]
+    )
+
+    def amend_part_only(target, rows, stage):
+        reviews = confirm(target, rows, stage)
+        if target == "file-a":
+            assert "proof" in rows[0] and "base_receipt" in rows[0]
+            reviews[0].update(decision="amend_evidence", base_receipt=rows[0]["base_receipt"], reason="仅核实件号定位摘录", patches=patches)
+        return reviews
+
+    controlled_pi(monkeypatch, amend_part_only)
+    amended_finding = by_clause(run(tmp_path, snapshot, dict(sources), spec, suite))[("file-a", "A")].model_dump()
+    amended_sem = amended_finding["locator"]["semantic"]
+    assert amended_finding["status"] == "NG"
+    assert amended_sem["deep_review"]["decision"] == "amended"
+    published = freeze_published_finding(amended_finding, references=list(sources), frozen_rules={"file-a": (amended_sem["rule_version_id"], {"A": rule})})
+    pub_sem = published["locator"]["semantic"]
+    actions = project_diagnostic_actions({"finding": published, "evidence": pub_sem["sources"]}, visible_file_ids=set(sources), target_file_version_id="file-a")
+    assert [action["point_id"] for action in actions] == ["part", "date"]
+    assert actions[1]["problem"] == "“编制日期”没有填写"
+    if part_kind == "conflict_defect":
+        assert pub_sem["proof_points"][0]["right_source"]["locator"] == {"kind": "xlsx_cell", "sheet": "CP", "cell": "A2"}
+        assert all(src["locator"] != {"kind": "xlsx_range", "sheet": "CP", "start": "A2", "end": "B2"} for src in pub_sem["sources"])
+    else:
+        assert pub_sem["proof_points"][0]["sources"][0]["excerpt"] == "签字：张三"
+        assert [src["excerpt"] for src in pub_sem["sources"] if src["file_version_id"] == "reference"] == ["签字：张三"]
+
+
+def test_v2_single_defect_false_positive_can_be_overturned_with_verified_proof(tmp_path, monkeypatch):
+    rule = "工序代码必须填写"
+    code = """from audit.clauses import clause, unable
+from audit.models import EvidenceSource, ExcelCell
+from audit.proofs import ClauseProof, NonEmptyExpect, TargetDefect, Violated
+
+@clause("A")
+def check_a(doc, batch):
+    if doc.file_version_id != "file-a":
+        return unable("No evidence", None)
+    defect = TargetDefect(
+        point_id="station",
+        field="工序代码",
+        source=EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="A3"), excerpt=""),
+        actual="",
+        expect=NonEmptyExpect(),
+        rule_quote="工序代码必须填写",
+    )
+    return ClauseProof(outcomes=(Violated(defect=defect),))
+
+check_b = clause("B")(check_a)
+""".encode()
+    snapshot, sources, spec, suite = build(checker_code=code, rule_a=rule)
+    controlled_pi(monkeypatch, correct_first([met(cell_source("A2", "OP10"))], "原件 A2 已填写工序 OP10"))
+    corrected = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
+    assert corrected.status == "PASS"
+    assert corrected.locator["semantic"]["deep_review"]["decision"] == "corrected"
+
+
+@pytest.mark.parametrize(
+    ("case_kind", "expected_decision", "expected_rejection"),
+    [
+        ("defect_and_unread", "rejected", "independent_points_require_scoped_review"),
+        ("rule_gap", "rejected", "unresolved_obligations"),
+        ("blocked_gap", "rejected", "unresolved_obligations"),
+        ("unread_only", "corrected", None),
+    ],
+)
+def test_v2_mixed_and_unresolved_proof_gaps_enforce_protection_boundaries(tmp_path, monkeypatch, case_kind, expected_decision, expected_rejection):
+    from documents.diagnostic_actions import project_diagnostic_actions
+
+    rule = "编制日期必须填写且签字有效"
+    outcomes_expr = {
+        "defect_and_unread": """(
+            Violated(
+                defect=TargetDefect(
+                    point_id="date",
+                    field="编制日期",
+                    source=EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="A3"), excerpt=""),
+                    actual="",
+                    expect=NonEmptyExpect(),
+                    rule_quote="编制日期必须填写",
+                )
+            ),
+            Undetermined(gap=UnreadGap(point_id="page2", scope_label="续表", reason="续表未读", sources=(witness,))),
+        )""",
+        "rule_gap": """(Undetermined(gap=RuleGap(point_id="meaning", rule_quote="签字有效", question="电子签是否视为有效？", sources=(witness,))),)""",
+        "blocked_gap": """(Undetermined(gap=BlockedGap(point_id="blocked", dependency_clause_id="B", dependency_point_id="base", sources=(witness,))),)""",
+        "unread_only": """(Undetermined(gap=UnreadGap(point_id="page2", scope_label="续表", reason="续表未读", sources=(witness,))),)""",
+    }[case_kind]
+    code = f"""from audit.clauses import clause, unable
+from audit.models import EvidenceSource, ExcelCell
+from audit.proofs import BlockedGap, ClauseProof, NonEmptyExpect, RuleGap, TargetDefect, Undetermined, UnreadGap, Violated
+
+@clause("A")
+def check_a(doc, batch):
+    if doc.file_version_id != "file-a":
+        return unable("No evidence", None)
+    witness = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="A2"), excerpt="OP10")
+    return ClauseProof(outcomes={outcomes_expr})
+
+check_b = clause("B")(check_a)
+""".encode()
+
+    snapshot, sources, spec, suite = build(checker_code=code, rule_a=rule)
+    controlled_pi(monkeypatch, correct_first([met(cell_source("A2", "OP10"))], "核对原件"))
+    finding = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")].model_dump()
+    semantic = finding["locator"]["semantic"]
+    assert semantic["deep_review"]["decision"] == expected_decision
+    if expected_rejection is not None:
+        assert semantic["deep_review"]["rejection"] == expected_rejection
+        if case_kind == "defect_and_unread":
+            actions = project_diagnostic_actions({"finding": finding, "evidence": semantic["sources"]}, visible_file_ids=set(sources), target_file_version_id="file-a")
+            assert [action["point_id"] for action in actions] == ["date", "page2"]
+    else:
+        assert finding["status"] == "PASS"
+
+
+def test_v2_invalid_point_edit_is_rejected_without_corrupting_program_ng(tmp_path, monkeypatch):
+    from openpyxl import load_workbook
+
+    book = load_workbook(io.BytesIO(workbook()))
+    book["CP"]["C2"] = "12.00"
+    out = io.BytesIO()
+    book.save(out)
+
+    collision_code = """from audit.clauses import clause, unable
+from audit.models import EvidenceSource, ExcelCell, ExcelRange
+from audit.proofs import ClauseProof, ConflictDefect, Violated
+
+@clause("A")
+def check_a(doc, batch):
+    if doc.file_version_id != "file-a":
+        return unable("No evidence", None)
+    conflict = ConflictDefect(
+        point_id="code",
+        field="尺寸",
+        left_role="区域",
+        right_role="单元格",
+        left_value="12.00",
+        right_value="12",
+        left_source=EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelRange(sheet="CP", start="B2", end="C2"), excerpt=chr(9733) + "\\n12.00"),
+        right_source=EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="C2"), excerpt="12"),
+    )
+    return ClauseProof(outcomes=(Violated(defect=conflict),))
+
+check_b = clause("B")(check_a)
+""".encode()
+    snapshot, sources, spec, suite = build(target_bytes=out.getvalue(), checker_code=collision_code)
+
+    def try_colliding_narrow(target, rows, stage):
+        reviews = confirm(target, rows, stage)
+        if target == "file-a":
+            reviews[0].update(
+                decision="amend_evidence",
+                base_receipt=rows[0]["base_receipt"],
+                patches=[{"point_id": "code", "source_index": 0, "action": "narrow_to_cell", "cell": "C2", "excerpt": "12.00"}],
+            )
+        return reviews
+
+    controlled_pi(monkeypatch, try_colliding_narrow)
+    finding = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")].model_dump()
+    semantic = finding["locator"]["semantic"]
+    assert finding["status"] == "NG"
+    assert semantic["deep_review"]["decision"] == "rejected"
+    assert semantic["deep_review"]["rejection"] == "conflict_requires_distinct_locations"
+    assert semantic["proof_points"][0]["left_source"]["locator"] == {"kind": "xlsx_range", "sheet": "CP", "start": "B2", "end": "C2"}
