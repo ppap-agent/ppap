@@ -22,7 +22,7 @@ def test_public_fingerprint_includes_company_implementations_not_company_leaves(
     assert "checker_lib/visual.py" in relative
     assert "engine/checkers/pdf_field_region.py" in relative
     assert "checkers/__init__.py" in relative
-    assert "checker_lib/li/psw_excel_agent.py" in relative
+    assert "checker_lib/li/proof_shard_d.py" in relative
     assert any(item.startswith("checker_lib/nio/") for item in relative)
     assert any(item.startswith("checker_lib/uaes/") for item in relative)
     assert not any(item.split("/")[1] in _COMPANIES for item in relative if item.startswith("checkers/"))

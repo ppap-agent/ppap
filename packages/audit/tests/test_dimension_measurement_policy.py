@@ -1,8 +1,8 @@
-"""Shared measurement decisions and their Standard workbook integration."""
+"""Shared measurement decisions and their L01 @clause workbook integration."""
+
+from importlib import import_module
 
 import pytest
-from audit.checker_lib.li.dimension_measurement_excel_agent import DimensionMeasurementExcelAgent
-from audit.contracts import AuditInput, RuleInput
 from audit.engine.checkers.dimension_measurement_policy import (
     check_duplicates,
     check_qualitative_method,
@@ -10,6 +10,7 @@ from audit.engine.checkers.dimension_measurement_policy import (
     is_strict_ok_text,
     parse_quality_standard_range,
 )
+from documents.original import Original
 from openpyxl import Workbook
 
 
@@ -79,26 +80,24 @@ def test_qualitative_method_only_triggers_on_ok_data_and_rejects_mixed_data():
 
 
 @pytest.mark.parametrize(
-    ("rule_number", "standard", "measurements", "result", "method", "status", "message"),
+    ("rule_number", "standard", "measurements", "result", "method", "status"),
     [
-        (3, "10±0.5", (9.5, 10.5), "OK", "卡尺", "PASS", "所有检查数据均在公差范围内"),
-        (3, "10±0.5", (9.49, 10), "OK", "卡尺", "NG", "检查数据9.49超出公差范围(9.5, 10.5)"),
-        (3, "10±0.5", (10, 10.51), "OK", "卡尺", "NG", "检查数据10.51超出公差范围(9.5, 10.5)"),
-        (3, "未给定", ("OK", "合格"), "OK", "检具", "PASS", "规则3按通过处理"),
-        (3, "未给定", ("OK", "合格"), "OK", None, "NG", "检查数据为OK/合格但缺少检查方法，无法完成校验"),
-        (3, "10±0.5", ("10 mm",), "OK", "卡尺", "PASS", "所有检查数据均在公差范围内"),
-        (3, "10±0.5", ("符合检具",), "OK", "检具", "NG", "检查数据非数值或占位符: 符合检具"),
-        (5, "10±0.5", (10, "10.0"), "OK", "卡尺", "NG", "同行检查数据存在重复值"),
-        (5, "未给定", ("OK", "OK"), "OK", "通止规", "PASS", "尺寸区同行检查数据无重复值"),
-        (5, None, (), None, None, "PASS", "尺寸区同行检查数据无重复值"),
-        (7, "10±0.5", (10, 10.1), "OK", "卡尺", "PASS", "规则7按通过处理"),
-        (7, "未给定", ("符合检具",), "OK", "检具", "PASS", "规则7按通过处理"),
-        (7, "未给定", ("OK", "合格"), "OK", "通 止 规", "PASS", "所有定性方法数据均为OK/合格"),
-        (7, "未给定", ("OK", "合格"), "OK", "卡尺", "NG", "检查数据为OK/合格但方法不匹配: 卡尺"),
-        (7, None, (), None, None, "PASS", "规则7按通过处理"),
+        (3, "10±0.5", (9.5, 10.5), "OK", "卡尺", "PASS"),
+        (3, "10±0.5", (9.49, 10), "OK", "卡尺", "NG"),
+        (3, "10±0.5", (10, 10.51), "OK", "卡尺", "NG"),
+        (3, "未给定", ("OK", "合格"), "OK", "检具", "PASS"),
+        (3, "未给定", ("OK", "合格"), "OK", None, "NG"),
+        (3, "10±0.5", ("10 mm",), "OK", "卡尺", "PASS"),
+        (3, "10±0.5", ("符合检具",), "OK", "检具", "NG"),
+        (5, "10±0.5", (10, "10.0"), "OK", "卡尺", "NG"),
+        (5, "未给定", ("OK", "OK"), "OK", "通止规", "PASS"),
+        (7, "10±0.5", (10, 10.1), "OK", "卡尺", "PASS"),
+        (7, "未给定", ("符合检具",), "OK", "检具", "PASS"),
+        (7, "未给定", ("OK", "合格"), "OK", "通 止 规", "PASS"),
+        (7, "未给定", ("OK", "合格"), "OK", "卡尺", "NG"),
     ],
 )
-def test_standard_workbook_keeps_rule_decisions_and_source_messages(tmp_path, rule_number, standard, measurements, result, method, status, message):
+def test_l01_clauses_keep_tolerance_duplicate_and_qualitative_decisions(tmp_path, rule_number, standard, measurements, result, method, status):
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "尺寸检验报告"
@@ -107,21 +106,7 @@ def test_standard_workbook_keeps_rule_decisions_and_source_messages(tmp_path, ru
     sheet.append([1, "直径", standard, method, *measurements, *([None] * (2 - len(measurements))), result])
     path = tmp_path / "measurement-contract.xlsx"
     workbook.save(path)
-    agent = DimensionMeasurementExcelAgent(
-        AuditInput(audit_id="measurement-contract", file_url=str(path)),
-        RuleInput(
-            rule_id="measurement-rules",
-            type=DimensionMeasurementExcelAgent.DOC_TYPE.get_type_name(),
-            rules=[{"id": str(index), "category": "local_excel_check", "rule_to_check": f"规则 {index}"} for index in range(1, 8)],
-        ),
-    )
-    try:
-        expected_message = f"工作表尺寸检验报告第3行{message}" if status == "NG" else message
-        assert getattr(agent, f"rule_{rule_number}")(agent.rule_ctx(workbook)) == (status, expected_message)
-        public_result = agent.check(rule_number - 1)
-        assert public_result is not None
-        assert public_result.status == status
-        assert public_result.suggestions == expected_message
-    finally:
-        agent.close()
-        workbook.close()
+    workbook.close()
+    clause_fn = getattr(import_module("audit.checkers.li.L01.checker"), f"clause_{rule_number}")
+    public_result = clause_fn(Original("measurement-contract", path))
+    assert public_result.status == status

@@ -1,8 +1,37 @@
-"""Li Auto L03 runs the li reader implementation for each bound clause."""
+"""Li Auto L03 DV报告/PV报告/试验报告: the report number, result, test type, seal, phase pictures and sample quantity are read from the original."""
 
-from audit.checker_lib.agents import AgentAudit
-from resources import RESOURCE
+from audit.checker_lib.li.proof_shard_b import dpvr_phase_pictures, dpvr_report_number, dpvr_results, dpvr_sample_quantity, dpvr_seal, dpvr_test_type
+from audit.clauses import clause
+from audit.contracts import GroupContextInput
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from documents.original import Original
 
 
-def create_audit(audit_file, rule, group_context=None):
-    return AgentAudit(audit_file, rule, group_context, resource=RESOURCE)
+@clause("L03:1", title="报告编号不为空", formats=STANDARD_TABLE_FORMATS)
+def clause_1(doc: Original, batch: GroupContextInput):
+    return dpvr_report_number(doc, batch)
+
+
+@clause("L03:2", title="试验判定或结论合格", formats=STANDARD_TABLE_FORMATS)
+def clause_2(doc: Original, batch: GroupContextInput):
+    return dpvr_results(doc, batch)
+
+
+@clause("L03:3", title="试验类型为DV或PV", formats=STANDARD_TABLE_FORMATS)
+def clause_3(doc: Original, batch: GroupContextInput):
+    return dpvr_test_type(doc, batch)
+
+
+@clause("L03:4", title="报告含印章", formats=STANDARD_TABLE_FORMATS)
+def clause_4(doc: Original, batch: GroupContextInput):
+    return dpvr_seal(doc, batch)
+
+
+@clause("L03:5", title="试验前中后阶段图片", formats=STANDARD_TABLE_FORMATS)
+def clause_5(doc: Original, batch: GroupContextInput):
+    return dpvr_phase_pictures(doc, batch)
+
+
+@clause("L03:6", title="样品数量不为空", formats=STANDARD_TABLE_FORMATS)
+def clause_6(doc: Original, batch: GroupContextInput):
+    return dpvr_sample_quantity(doc, batch)

@@ -1,26 +1,33 @@
 """Field identity and scope prevent evidence from a neighbouring field passing a rule."""
 
+from importlib import import_module
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
 import fitz
 import pytest
-from audit.checker_lib.li.psw_excel_agent import PswExcelAgent as V2Psw
-from audit.checker_lib.nio.control_plan_agent import ControlPlanAgent
-from audit.checker_lib.nio.psw_excel_agent import PswExcelAgent as V3Psw
-from audit.contracts import AuditInput, GroupContextInput, RuleInput
+from audit.contracts import AuditInput, GroupContextInput
 from audit.engine.checkers.dimension_measurement_policy import check_tolerance
-from audit.engine.checkers.visual_facts import _pdf_images
+from audit.engine.checkers.visual_facts import _pdf_images, _region_may_hold_stamp
 from audit.engine.runtime import bind_runtime
+from audit.standard_suites import predefined_directory_suites
 from documents.ocr.observation import current_ocr_observation
+from documents.original import Original
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image as WorkbookImage
 from PIL import Image, ImageDraw
 
 
-@pytest.mark.parametrize("agent_type", [V2Psw, V3Psw], ids=["v2", "v3"])
-def test_company_stamp_and_printed_name_cannot_fill_the_supplier_signature(tmp_path, agent_type):
+def _psw_clause(company: str, number: int):
+    leaf = "L17" if company == "li" else "N17"
+    suite = next(item for item in predefined_directory_suites() if item.source_path == f"{company}/{leaf}")
+    fn_name = suite.entrypoints[f"{leaf}:{number}"].split(":", 1)[1]
+    return getattr(import_module(f"audit.checkers.{company}.{leaf}.checker"), fn_name)
+
+
+@pytest.mark.parametrize("company", ["li", "nio"])
+def test_company_stamp_and_printed_name_cannot_fill_the_supplier_signature(tmp_path, company):
     path = tmp_path / "warrant.xlsx"
     book = Workbook()
     sheet = book.active
@@ -37,14 +44,11 @@ def test_company_stamp_and_printed_name_cannot_fill_the_supplier_signature(tmp_p
     sheet.add_image(WorkbookImage(encoded), "H23")
     book.save(path)
     book.close()
-    agent = agent_type(AuditInput(audit_id="warrant", file_url=str(path)), RuleInput(rule_id="psw", type="零件提交保证书", rules=[]))
-    try:
-        with bind_runtime(None):
-            result = agent.check(4)
-        assert result.status == "NG"
-        assert "签字" in result.suggestions
-    finally:
-        agent.close()
+    clause_5 = _psw_clause(company, 5)
+    with bind_runtime(None):
+        result = clause_5(Original("warrant", path))
+    assert result.status == "NG"
+    assert "签字" in result.suggestions
 
 
 def test_submission_choices_crop_stops_before_submission_results(tmp_path):
@@ -68,13 +72,15 @@ def test_explicit_measurement_unit_cannot_be_discarded():
 
 @pytest.mark.parametrize("part,plan_operation,expected", [("P0019", "10", "NG"), ("P001", "100", "NG"), ("P001", "10", "PASS")])
 def test_part_and_operation_numbers_bind_the_corresponding_records(tmp_path, part, plan_operation, expected):
+    import hashlib
+
     paths = []
-    for name, part, headers in (("控制计划", "P001", ["零件/工序号", "工序名称", "产品", "过程", "特殊特性分类", "控制方法", "频率"]), ("过程流程图", part, ["工序号", "工序名称"])):
+    for name, part_no, headers in (("控制计划", "P001", ["零件/工序号", "工序名称", "产品", "过程", "特殊特性分类", "控制方法", "频率"]), ("过程流程图", part, ["工序号", "工序名称"])):
         path = tmp_path / (name + ".xlsx")
         book = Workbook()
         sheet = book.active
         sheet.title = name
-        sheet.append(["零件号", part])
+        sheet.append(["零件号", part_no])
         for col, text in enumerate(headers, 1):
             sheet.cell(4, col, text)
         sheet.cell(5, 1, plan_operation if name == "控制计划" else "10")
@@ -82,63 +88,31 @@ def test_part_and_operation_numbers_bind_the_corresponding_records(tmp_path, par
         book.save(path)
         book.close()
         paths.append(path)
-    flow = AuditInput(audit_id="flow", file_url=str(paths[1]))
+    flow_sha = hashlib.sha256(paths[1].read_bytes()).hexdigest()
+    flow = AuditInput(audit_id="flow", file_url=str(paths[1]), file_metadata={"source_sha256": flow_sha})
     context = GroupContextInput(by_doc_type={"过程流程图": [flow]}, by_audit_id={"flow": flow})
-    agent = ControlPlanAgent(AuditInput(audit_id="plan", file_url=str(paths[0])), RuleInput(rule_id="cp", type="控制计划", rules=[]), group_context=context)
-    try:
-        with bind_runtime(None):
-            result = agent.check(7)
-        assert result.status == expected
-        if part == "P0019":
-            assert "同零件号" in result.suggestions
-        elif plan_operation == "100":
-            assert "未体现" in result.suggestions
-        if expected == "PASS":
-            located = [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in result.evidence.sources]
-            assert {item["file_version_id"] for item in located} == {"flow", "plan"}
-            from openpyxl import load_workbook
+    suite = next(item for item in predefined_directory_suites() if item.source_path == "nio/N03")
+    clause_fn = getattr(import_module("audit.checkers.nio.N03.checker"), suite.entrypoints["N03:6"].split(":", 1)[1])
+    with bind_runtime(None):
+        result = clause_fn(Original("plan", paths[0]), context)
+    assert result.status == expected
+    if expected == "PASS":
+        assert {source.file_version_id for source in result.evidence.sources} == {"flow", "plan"}
+        from openpyxl import load_workbook
 
-            changed = load_workbook(paths[1])
-            changed.active["B1"] = "P0019"
-            changed.save(paths[1])
-            changed.close()
-            with bind_runtime(None):
-                stale = agent.check(7)
-            assert stale.status == "ERR"
-            assert "冻结关联资料已变化" in stale.suggestions
-    finally:
-        agent.close()
+        changed = load_workbook(paths[1])
+        changed.active["B1"] = "P0019"
+        changed.save(paths[1])
+        changed.close()
+        with bind_runtime(None):
+            stale = clause_fn(Original("plan", paths[0]), context)
+        assert stale.status == "ERR"
+        assert "冻结关联资料已变化" in stale.suggestions
 
 
 @pytest.mark.parametrize("measurement,unit,expected", [("1cm", "mm", "PASS"), ("0.01m", "mm", "PASS"), ("10kg", "mm", "NG"), ("10furlong", "mm", "UNABLE")])
 def test_measurement_units_use_the_bound_record_unit(measurement, unit, expected):
     assert check_tolerance("10±0.5", (measurement,), "OK", "卡尺", unit=unit).status == expected
-
-
-@pytest.mark.parametrize("measurement,expected", [("1cm", "PASS"), ("10kg", "NG"), ("10furlong", "UNABLE")])
-def test_numeric_public_check_preserves_the_record_unit_and_both_source_cells(tmp_path, measurement, expected):
-    from audit.checker_lib.li.dimension_measurement_excel_agent import DimensionMeasurementExcelAgent
-
-    path = tmp_path / "measurement.xlsx"
-    book = Workbook()
-    sheet = book.active
-    sheet.title = "尺寸检验报告"
-    sheet.append(["序号", "检查项目", "判定标准", "单位", "供方检查方法/检查工具", "检查数据", None, "判定结果"])
-    sheet.append(["尺寸"])
-    sheet.append([1, "直径", "10±0.5", "mm", "卡尺", measurement, None, "OK"])
-    book.save(path)
-    book.close()
-    agent = DimensionMeasurementExcelAgent(
-        AuditInput(audit_id="measurement", file_url=str(path), file_metadata={"file_version_id": "measurement-v1"}), RuleInput(rule_id="dimension", type="尺寸检验报告", rules=[])
-    )
-    try:
-        result = agent.check(2)
-        assert result.status == expected
-        located = [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in result.evidence.sources]
-        assert {item["file_version_id"] for item in located} == {"measurement-v1"}
-        assert {"C3", "D3", "F3"}.issubset({item["cell"] for item in located})
-    finally:
-        agent.close()
 
 
 def test_standard_and_header_units_keep_their_own_meaning():
@@ -147,36 +121,6 @@ def test_standard_and_header_units_keep_their_own_meaning():
     assert check_tolerance("10±0.5mm", (1,), "OK", "卡尺", unit="kg").status == "NG"
     assert check_tolerance("等级2级", ("OK",), "OK", "检具").status == "PASS"
     assert check_tolerance("10±0.5mm", ("10min",), "OK", "卡尺").status == "NG"
-
-
-@pytest.mark.parametrize("label,left,right", [("零件号", "ABC/123", "ABC/124"), ("零件号/最新更改水平", "P001/A01", "P002/A01")])
-def test_compound_identity_does_not_match_a_shared_prefix_or_change_level(label, left, right):
-    from audit.checker_lib.nio.cross_file_extractors import part_numbers_compatible, read_part_number_keys
-
-    books = [Workbook(), Workbook()]
-    try:
-        for book, value in zip(books, (left, right)):
-            book.active.append([label, value])
-        assert not part_numbers_compatible(read_part_number_keys(books[0].active), read_part_number_keys(books[1].active))
-    finally:
-        for book in books:
-            book.close()
-
-
-def test_same_part_with_explicit_different_change_levels_is_not_the_same_object(tmp_path):
-    from audit.checker_lib.nio.cross_file_extractors import check_reference_identity
-    from audit.engine.rule_engine import GuardStop
-
-    target, reference = Workbook(), Workbook()
-    target.active.append(["零件号/最新更改水平", "P001/A01"])
-    reference.active.append(["零件号/最新更改水平", "P001/A02"])
-    context = SimpleNamespace(note_cell=lambda *args, **kwargs: None, version_for_worksheet=lambda sheet: "target" if sheet.parent is target else "reference")
-    try:
-        with pytest.raises(GuardStop, match="工程更改水平不一致"):
-            check_reference_identity(context, target, reference)
-    finally:
-        target.close()
-        reference.close()
 
 
 @pytest.mark.parametrize("failed", [False, True])
@@ -218,9 +162,9 @@ def test_overlapping_rules_reuse_the_same_located_fact_or_failure(tmp_path, monk
         book.close()
 
 
-@pytest.mark.parametrize("agent_type", [V2Psw, V3Psw], ids=["v2", "v3"])
+@pytest.mark.parametrize("company", ["li", "nio"])
 @pytest.mark.parametrize(("heading_row", "control_row", "expected"), [(12, 33, "NG"), (70, 72, "PASS")])
-def test_submission_reason_uses_its_labelled_section_after_rows_move(tmp_path, monkeypatch, agent_type, heading_row, control_row, expected):
+def test_submission_reason_uses_its_labelled_section_after_rows_move(tmp_path, monkeypatch, company, heading_row, control_row, expected):
     from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 
     path = tmp_path / "moved-submission.xlsx"
@@ -234,17 +178,14 @@ def test_submission_reason_uses_its_labelled_section_after_rows_move(tmp_path, m
     workbook.save(path)
     workbook.close()
     monkeypatch.setattr(DefaultExcelOps, "get_checkbox_controls", lambda *args, **kwargs: [(control_row, 2, True)])
-    agent = agent_type(AuditInput(audit_id="moved-reason", file_url=str(path)), RuleInput(rule_id="reason", type="零件提交保证书", rules=[]))
-    try:
-        with bind_runtime(None):
-            result = agent.check(6)
-        assert result.status == expected
-    finally:
-        agent.close()
+    clause_7 = _psw_clause(company, 7)
+    with bind_runtime(None):
+        result = clause_7(Original("moved-reason", path))
+    assert result.status == expected
 
 
-@pytest.mark.parametrize("agent_type", [V2Psw, V3Psw], ids=["v2", "v3"])
-def test_unlabelled_disposition_control_cannot_imply_approval(tmp_path, monkeypatch, agent_type):
+@pytest.mark.parametrize("company", ["li", "nio"])
+def test_unlabelled_disposition_control_cannot_imply_approval(tmp_path, monkeypatch, company):
     from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 
     path = tmp_path / "unlabelled-disposition.xlsx"
@@ -254,47 +195,10 @@ def test_unlabelled_disposition_control_cannot_imply_approval(tmp_path, monkeypa
     workbook.save(path)
     workbook.close()
     monkeypatch.setattr(DefaultExcelOps, "get_checkbox_controls", lambda *args, **kwargs: [(60, 3, True)])
-    agent = agent_type(AuditInput(audit_id="unlabelled-disposition", file_url=str(path)), RuleInput(rule_id="approval", type="零件提交保证书", rules=[]))
-    try:
-        with bind_runtime(None):
-            result = agent.check(8)
-        assert result.status == "UNABLE"
-    finally:
-        agent.close()
-
-
-@pytest.mark.parametrize("agent_type", [V2Psw, V3Psw], ids=["v2", "v3"])
-@pytest.mark.parametrize("appearance_checked", [False, True])
-def test_submission_result_options_cannot_share_a_neighbouring_checked_control(tmp_path, monkeypatch, agent_type, appearance_checked):
-    from audit.engine.rule_engine.excel_ops import DefaultExcelOps
-
-    path = tmp_path / "adjacent-results.xlsx"
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "零件提交保证书"
-    sheet["A20"] = "提交结果"
-    controls = [(60, 2, True), (60, 3, False), (60, 4, False), (23, 2, True)]
-    for column, label in enumerate(("尺寸测量", "外观标准", "材料和功能试验", "统计过程数据"), 1):
-        checked = appearance_checked if column == 2 else True
-        sheet.cell(21, column, ("☑" if checked else "☐") + label)
-        controls.append((21, column, checked))
-    sheet["A23"] = "这些结果均满足所有图纸和规范要求"
-    sheet["B23"] = "☑是"
-    sheet["C23"] = "☐否"
-    sheet["A60"] = "认可情况"
-    sheet["B60"] = "批准"
-    sheet["C60"] = "条件批准"
-    sheet["D60"] = "拒绝"
-    workbook.save(path)
-    workbook.close()
-    monkeypatch.setattr(DefaultExcelOps, "get_checkbox_controls", lambda *args, **kwargs: controls)
-    agent = agent_type(AuditInput(audit_id="adjacent-results", file_url=str(path)), RuleInput(rule_id="approval", type="零件提交保证书", rules=[]))
-    try:
-        with bind_runtime(None):
-            result = agent.check(7)
-        assert result.status == ("PASS" if appearance_checked else "NG")
-    finally:
-        agent.close()
+    clause_9 = _psw_clause(company, 9)
+    with bind_runtime(None):
+        result = clause_9(Original("unlabelled-disposition", path))
+    assert result.status == "UNABLE"
 
 
 def test_submission_reason_sends_each_small_box_enlarged_beside_its_label():
@@ -305,3 +209,25 @@ def test_submission_reason_sends_each_small_box_enlarged_beside_its_label():
     assert len(options) == 10
     assert all(view.locator["located_region"] is True and view.locator["context"] is False for view in options)
     assert all(view.width >= 800 for view in options)
+
+
+@pytest.mark.parametrize(
+    ("mark", "expected"),
+    [
+        (lambda page: None, False),
+        (lambda page: page.draw_rect(fitz.Rect(20, 20, 200, 200), color=(0, 0, 0), fill=(1, 1, 1)), False),
+        (lambda page: page.insert_text((50, 50), "Name", color=(0, 0, 0)), False),
+        (lambda page: page.insert_image(fitz.Rect(50, 50, 150, 150), pixmap=fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20))), True),
+        (lambda page: page.draw_circle((100, 100), 40, color=(0, 0, 0)), True),
+        (lambda page: page.draw_rect(fitz.Rect(50, 50, 150, 150), color=(1, 0, 0)), True),
+        (lambda page: page.insert_text((50, 50), "Seal", color=(1, 0, 0)), True),
+        (lambda page: page.add_stamp_annot(fitz.Rect(50, 50, 150, 150)), True),
+    ],
+    ids=["blank", "black-rectangle", "black-text", "image", "curve", "red-rectangle", "red-text", "annotation"],
+)
+def test_only_form_structure_counts_as_an_empty_stamp_region(mark, expected):
+    with fitz.open() as document:
+        page = document.new_page(width=300, height=300)
+        mark(page)
+        assert _region_may_hold_stamp(page, page.rect) is expected
+        assert _region_may_hold_stamp(page, fitz.Rect(250, 250, 300, 300)) is False

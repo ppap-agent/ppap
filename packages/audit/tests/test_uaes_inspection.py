@@ -2,6 +2,7 @@
 
 import fitz
 import pytest
+from agent.execution.audit_runtime import _proof_text_reader
 from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U01.checker import clause_1, clause_2, clause_3, clause_4
 from audit.contracts import AuditInput, GroupContextInput
@@ -40,7 +41,13 @@ def sound(result, path):
     assert proof is not None and not result.diagnostic_points
     versions = {path.name, *(source.file_version_id for source in proof.cited_sources())}
     versions.update(version for point in proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
-    checked = ProofChecker.verify_clause_proof(proof, target_version=path.name, allowed_versions=versions, rule_text=rule_text(result.clause_id))
+    checked = ProofChecker.verify_clause_proof(
+        proof,
+        target_version=path.name,
+        allowed_versions=versions,
+        rule_text=rule_text(result.clause_id),
+        text_reader=_proof_text_reader({path.name: path}) if versions == {path.name} else None,
+    )
     assert checked.ok, checked.errors
     assert all(point.sources for point in proof.proof_points() if isinstance(point, ScopeDefect))
     return proof
@@ -129,7 +136,7 @@ def test_bubble_drawing_absent_unavailable_and_present_but_unread(tmp_path):
     page = clause_4(path)
     assert page.status == "UNABLE" and "ISIR内工作表“气泡图”" in page.suggestions
     (gap,) = sound(page, path).proof_points()
-    assert isinstance(gap, UnreadGap) and any(source.excerpt == "气泡图" for source in gap.sources)
+    assert isinstance(gap, UnreadGap) and any(getattr(source.locator, "sheet", None) == "气泡图" for source in gap.sources)
 
 
 @pytest.mark.parametrize("clause", [clause_1, clause_2, clause_3, clause_4])

@@ -1,0 +1,658 @@
+"""Li Auto table and form readers for dimensional, supplier, MSA, Cpk and equipment proofs."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from functools import lru_cache
+from io import BytesIO
+from typing import Any, Literal
+
+import fitz
+from documents.contracts import ConversionArtifact
+from documents.original import Original
+from documents.table.address import ref
+from openpyxl import load_workbook
+from openpyxl.utils.cell import range_boundaries
+from openpyxl.worksheet.worksheet import Worksheet
+
+from audit.clauses import PreparedProof, UnreadableOriginal, active_clause_id, clause_rule_text, quote_clause
+from audit.contracts import AuditInput, GroupContextInput
+from audit.customer_leaves import leaf_rules
+from audit.engine.checkers.dimension_measurement_policy import normalize_quality_standard_text
+from audit.engine.rule_engine import resolver
+from audit.engine.rule_engine.excel_ops import DefaultExcelOps
+from audit.evidence import resolve
+from audit.kinds import PpapDocumentType
+from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan, PdfPage
+from audit.proofs import ClauseProof, PointOutcome, ReadScope, ScopeDefect, Violated
+from audit.tools.audit_ir import Read, Unread
+from audit.tools.carrier_proofs import (
+    CarrierWorkbook,
+    DocxTableContract,
+    finish_carrier,
+    met_outcome,
+    open_carrier_workbook,
+    undetermined_unread,
+    unique_point_id,
+    violated_in_bounds,
+    violated_in_set,
+    violated_non_empty,
+    violated_scope,
+)
+from audit.tools.scan_transcription import UNREADABLE
+from audit.tools.visual import VisualReadError, VisualReading, observe
+
+CellFact = Read[Any] | Unread
+
+TEXT_BLANKS = ("", "none", "null")
+FORM_BLANKS = ("", "none", "nan")
+
+DIMENSION_COLUMNS = {
+    "单位": ("单位", "unit", "单位unit"),
+    "序号": ("序号",),
+    "检查项目": ("检查项目",),
+    "测点号": ("测点号", "pointno", "point no", "mp name", "mpname"),
+    "类型": ("类型", "type"),
+    "坐标X": ("坐标x", "x坐标", "coordx", "coordinatex", "x"),
+    "坐标Y": ("坐标y", "y坐标", "coordy", "coordinatey", "y"),
+    "坐标Z": ("坐标z", "z坐标", "coordz", "coordinatez", "z"),
+    "判定标准": ("判定标准", "质量标准"),
+    "基准值": ("基准值", "nom"),
+    "名义值": ("名义值", "nominal", "nom"),
+    "上公差": ("上公差", "uppertol", "upper tol", "sup"),
+    "下公差": ("下公差", "lowertol", "lower tol", "inf"),
+    "主要控制方向": ("主要控制方向", "direct", "direction", "control direction"),
+    "测量偏差值": ("测量偏差值", "measuredata", "measure data", "deviation"),
+    "IQG": ("iqg",),
+    "ICM": ("icm",),
+    "Centering": ("centering", "中性值"),
+    "Range": ("range", "极差值"),
+    "测点图/截面": ("测点图/截面", "measurementpoint", "drawing/section", "section"),
+    "供方检查方法/检查工具": ("供方检查方法/检查工具", "供方检查方法/检验工具"),
+    "检查数据": ("检查数据（可增加列）", "检查数据"),
+    "判定结果": ("判定结果",),
+}
+DIMENSION_FOOTER = ("车型", "零件名称", "零件号", "供应商", "责任人", "日期")
+IMPORTANCE_CHECKS = "√X☒■þÖ✓✔×▣▇▄█●◉⊗▅▉▋▆▊"
+
+MATERIAL_FIELDS = ("材料执行标准", "材料类型", "材料牌号", "材料规格/尺寸", "材料供应商名称", "通过何种质量管理体系认证")
+SUPPLIER_STATUS = ("自制", "外协-国产", "外协-进口", "领用件")
+SUPPLIER_PART_BLANKS = ("", "/", "-", "—", "－", "none", "nan", "na")
+SUPPLIER_MATERIAL_BLANKS = ("", "-", "—", "－", "none", "null")
+SUPPLIER_STOPS = (
+    "注：",
+    "note:",
+    "供应商负责工程师签字",
+    "理想汽车材料工程师签字",
+    "supplier authorized signature",
+    "material engineer signature",
+    "design engineer signature",
+    "ptc engineer signature",
+)
+SUPPLIER_COLUMNS = {
+    "序号": ("序号", "no."),
+    "零件号": ("零件/分部件零件号", "零件/部件零件号", "零件/部件号", "零件号", "part/componentnumber", "partnumber"),
+    "单件重量": ("单件重量",),
+    "材料执行标准": ("材料执行标准", "材料标准", "材料执行标准materialspecification", "材料执行标准materialspec", "材料执行标准materialstandard", "材料标准materialspecification"),
+    "材料类型": ("材料类型", "材料分类"),
+    "材料牌号": ("材料牌号",),
+    "材料规格/尺寸": (
+        "材料规格/尺寸",
+        "材料规格尺寸",
+        "材料规格/尺寸materialclass",
+        "材料规格/尺寸materialspecification/size",
+        "材料规格尺寸materialspecification/size",
+        "材料规格尺寸materialspec/size",
+    ),
+    "材料供应商名称": (
+        "材料供应商名称",
+        "材料供应商名称（包括生产地点）",
+        "材料供应商名称(包括生产地点)",
+        "材料供应商名称包括生产地点",
+        "材料供应商名称suppliername(includingmanufacturinglocation)",
+        "材料供应商名称包括生产地点suppliername",
+        "材料供应商名称(包括生产地点）rawmaterialsuppliername",
+        "材料供应商名称(包括生产地点）rawmaterialsuppliername(productionlocation)",
+        "材料供应商",
+    ),
+    "通过何种质量管理体系认证": ("通过何种质量管理体系认证", "通过何种质量体系认证", "通过何种质量管理体系认证qmspassed", "通过何种质量体系认证qmspassed", "质量管理体系认证qmspassed"),
+    "自制": ("自制",),
+    "外协-国产": ("外协-国产", "国产local", "国产"),
+    "外协-进口": ("外协-进口", "进口import", "进口"),
+    "领用件": ("领用件",),
+    "完成PPAP": ("完成PPAP",),
+}
+
+MSA_PLAN_FIELDS = ("零件名称", "零件号", "被测参数", "基准值", "公差", "量具名称", "量具编号", "测量周期", "测量人数", "产品数量", "测量次数/人", "计划日期", "实际测量日期")
+MSA_PLAN_COLUMNS = {
+    **{name: (name,) for name in MSA_PLAN_FIELDS},
+    "序号": ("序号", "NO", "No", "no", "No."),
+    "测量次数/人": ("测量次数/人", "测量次数每人"),
+    "备注": ("备注", "Remark", "remark"),
+}
+MSA_SUMMARY = ("汇总任务页", "汇总页", "summary", "任务状态汇总")
+MSA_RR = ("量具重复性和再现性R&R分析报告", "量具重复性和再现性数据", "测量系统分析报告（r&r）", "测量系统分析报告(r&r)")
+MSA_ACCEPTABLE = ("%R&R<10%:该量具可接受。", "R&R<10%:该量具可接受。", "%R&R<10%:该量具可接受", "R&R<10%:该量具可接受")
+
+CAPACITY_COLUMNS = {
+    "工序流程编号": ("工序/流程编号", "工序流程编号"),
+    "P阶段Cpk结果": ("P阶段Cpk结果", "P阶段CPK结果", "P阶段\nCpk结果", "P阶段\nCPK结果"),
+    "P阶段结果判定": ("P阶段结果判定", "P阶段\n结果判定"),
+}
+CAPACITY_CHARTS = ("I-MR单值移动控制图", "Xbar-R控制图", "Xbar-S控制图")
+
+EQUIPMENT_PROCESS = "产线/工序"
+EQUIPMENT_DEVELOPMENT = ("设备", "供应商", "设备型号", "利旧设备数量", "新采购设备数量", "设备通用情况", "计划到位时间")
+EQUIPMENT_ACCEPTANCE = ("验收结果", "整改措施", "整改计划")
+EQUIPMENT_BLANKS = (*FORM_BLANKS, "na")
+EQUIPMENT_HEADERS = (EQUIPMENT_PROCESS, "设备开发", "设备验收", *EQUIPMENT_DEVELOPMENT, *EQUIPMENT_ACCEPTANCE)
+
+
+def text(value: object) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def compact(value: object) -> str:
+    return "".join(text(value).split())
+
+
+def present(fact: CellFact, blanks: Sequence[str]) -> bool:
+    return isinstance(fact, Read) and text(fact.raw).lower() not in blanks
+
+
+@lru_cache(maxsize=21)
+def _frozen_text(clause_id: str) -> str:
+    return next(row["rule_to_check"] for row in leaf_rules("理想", clause_id.split(":", 1)[0])["rules"] if row["id"] == clause_id)
+
+
+def rule_text(doc: Original, batch: GroupContextInput, clause_id: str) -> str:
+    return clause_rule_text(doc, batch, default=_frozen_text(clause_id), clause_id=active_clause_id() or clause_id)
+
+
+@contextmanager
+def open_report(doc: Original, *, doc_type: PpapDocumentType, docx_contract: DocxTableContract | None = None) -> Iterator[CarrierWorkbook]:
+    """Retain the converted grid for sibling clauses after temporary files are released."""
+    key = ("li-table-conversion", doc_type)
+    artifact_key = (*key, "artifact")
+    if doc.path.suffix.lower() == ".pdf" and key in doc.read_cache:
+        try:
+            workbook = load_workbook(BytesIO(doc.read_cache[key]), data_only=True)
+            artifact = ConversionArtifact.model_validate_json(doc.read_cache[artifact_key])
+        except Exception as exc:
+            raise UnreadableOriginal("转换后的工作簿无法读取，尚未取得业务结论。", None) from exc
+        try:
+            yield CarrierWorkbook(doc=doc, workbook=workbook, source_format="pdf", conversion_artifact=artifact)
+        finally:
+            workbook.close()
+        return
+    with open_carrier_workbook(doc, doc_type=doc_type, docx_contract=docx_contract) as carrier:
+        if carrier.source_format == "pdf" and carrier.workbook is not None and carrier.conversion_artifact is not None:
+            converted = BytesIO()
+            carrier.workbook.save(converted)
+            artifact = carrier.conversion_artifact.model_copy(update={"xlsx_path": None, "temp_files": []})
+            doc.read_cache[artifact_key] = artifact.model_dump_json().encode()
+            doc.read_cache[key] = converted.getvalue()
+        yield carrier
+
+
+def has_four_decimals(value: object, number_format: str) -> bool:
+    try:
+        number = Decimal(text(value))
+    except InvalidOperation:
+        return False
+    if not number.is_finite():
+        return False
+    if ".0000" in number_format and ".00000" not in number_format and "%" not in number_format:
+        return True
+    return number.as_tuple().exponent == -4
+
+
+@dataclass(frozen=True)
+class TableLayout:
+    titles: tuple[str, ...]
+    excluded: tuple[str, ...]
+    aliases: Mapping[str, tuple[str, ...]]
+    header_roles: tuple[str, ...]
+    header_hits: int
+    header_rows: int
+    header_cols: int
+    header_band: int
+    compact_headers: bool = True
+
+
+DIMENSION = TableLayout(
+    ("主表", "主数据页", "尺寸检验报告", "pointlist", "datum", "gap&flush", "hole&slot", "surface", "trim", "subdatum", "mothersheet"),
+    ("说明", "dashboard", "cover", "cmm", "history", "macro", "更新记录", "封面页"),
+    DIMENSION_COLUMNS,
+    tuple(name for name in DIMENSION_COLUMNS if name not in ("单位", "测点图/截面")),
+    2,
+    320,
+    80,
+    2,
+)
+SUPPLIER = TableLayout(
+    ("主表", "清单", "总成", "电机"),
+    ("更新履历", "修订历史", "版本", "说明", "template", "模板", "备注"),
+    SUPPLIER_COLUMNS,
+    tuple(SUPPLIER_COLUMNS),
+    2,
+    20,
+    80,
+    2,
+)
+MSA_PLAN = TableLayout(("测量系统分析计划", "msa"), (), MSA_PLAN_COLUMNS, ("序号",), 1, 80, 80, 2, False)
+CAPACITY = TableLayout(("产品过程CCSC特性管理清单",), ("模板",), CAPACITY_COLUMNS, tuple(CAPACITY_COLUMNS), 1, 80, 80, 2)
+EQUIPMENT = TableLayout(
+    ("验收清单", "开发计划"),
+    ("变更", "更新", "指南"),
+    {name: (name,) for name in EQUIPMENT_HEADERS},
+    (EQUIPMENT_PROCESS, "设备开发", "设备验收", *EQUIPMENT_ACCEPTANCE),
+    2,
+    120,
+    120,
+    3,
+)
+
+
+@dataclass
+class Grid:
+    carrier: CarrierWorkbook
+    sheet: Worksheet
+    ops: DefaultExcelOps = field(default_factory=DefaultExcelOps)
+
+    def source(self, row: int, col: int, excerpt: str = "") -> EvidenceSource:
+        return EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=ExcelCell(sheet=self.sheet.title, cell=ref(row, col)), excerpt=excerpt[:500])
+
+    def region(self, start: int = 1, end: int | None = None, *, last_col: int | None = None) -> EvidenceSource:
+        return EvidenceSource(
+            file_version_id=self.carrier.file_version_id,
+            kind="structure",
+            locator=ExcelRange(sheet=self.sheet.title, start=ref(start, 1), end=ref(max(start, end or self.sheet.max_row), last_col or self.sheet.max_column)),
+        )
+
+    def cell(self, row: int, col: int) -> CellFact:
+        merge = self.ops.get_detailed_merge_info(self.sheet, row, col)
+        if merge:
+            row, col = merge.min_row, merge.min_col
+        cell = self.sheet.cell(row, col)
+        value = cell.value
+        source = self.source(row, col, text(value))
+        if cell.data_type == "e":
+            return Unread(f"原件单元格 {ref(row, col)} 为 Excel 错误值 {value}。", self.source(row, col))
+        if value is None and self.carrier.uncomputed(self.sheet, row, col):
+            return Unread(f"原件单元格 {ref(row, col)} 的公式没有可读的计算结果。", self.source(row, col))
+        if isinstance(value, str) and UNREADABLE in value:
+            return Unread("原件单元格内容未能读清。", self.source(row, col))
+        return Read("" if value is None else value, source)
+
+    def header(self, layout: TableLayout) -> int | None:
+        return resolver.find_header_row(
+            self.ops,
+            self.sheet,
+            keyword_map={name: layout.aliases[name] for name in layout.header_roles},
+            header_hit=layout.header_hits,
+            max_row=layout.header_rows,
+            max_col=layout.header_cols,
+            compact_match=layout.compact_headers,
+        )
+
+    def table(self, layout: TableLayout) -> Table | None:
+        header = self.header(layout)
+        if header is None:
+            return None
+        columns, _ = resolver.find_columns_near_header(
+            self.ops,
+            self.sheet,
+            header_row=header,
+            keyword_map=layout.aliases,
+            band=layout.header_band,
+            max_col=layout.header_cols,
+            compact_match=layout.compact_headers,
+        )
+        if self.carrier.source_format == "docx":
+            columns = {
+                name: position
+                for name, position in columns.items()
+                if compact(self.ops.get_effective_cell_value(self.sheet, *position)).lower() in {compact(alias).lower() for alias in layout.aliases[name]}
+            }
+        return Table(self, header, columns)
+
+    def label(self, aliases: tuple[str, ...], *, rows: int, cols: int) -> tuple[int, int] | None:
+        return resolver.find_field_label(self.ops, self.sheet, aliases=aliases, max_row=rows, max_col=cols)
+
+    def form_value(
+        self,
+        label: tuple[int, int],
+        *,
+        direction: Literal["right", "right_band", "below_right"],
+        width: int = 1,
+        stop_labels: tuple[str, ...] = (),
+        reject: tuple[str, ...] = (),
+        blanks: tuple[str, ...] = TEXT_BLANKS,
+    ) -> CellFact:
+        row, col = label
+        merged = self.ops.get_detailed_merge_info(self.sheet, row, col)
+        right = (merged.max_col if merged else col) + 1
+        bottom = merged.max_row if merged else row
+        if direction == "below_right":
+            return self.cell(bottom + 1, right)
+        row_end = min(self.sheet.max_row, bottom if merged else row + int(direction == "right_band"))
+        stop_keys = {compact(value).lower() for value in stop_labels}
+        reject_keys = {*blanks, *(compact(value).lower() for value in reject)}
+        for value_row in range(row, row_end + 1):
+            for value_col in range(right, min(self.sheet.max_column, right + width - 1) + 1):
+                fact = self.cell(value_row, value_col)
+                if isinstance(fact, Unread):
+                    return fact
+                key = compact(fact.raw).lower()
+                if key in stop_keys:
+                    break
+                if key not in reject_keys:
+                    return fact
+        return Read("", self.source(row, right) if right <= self.sheet.max_column else self.source(row, col))
+
+
+@dataclass(frozen=True)
+class Table:
+    grid: Grid
+    header: int
+    columns: Mapping[str, tuple[int, int]]
+
+    def cell(self, row: int, role: str) -> CellFact:
+        return self.grid.cell(row, self.columns[role][1])
+
+    def rows(self, anchor: str, *, stops: tuple[str, ...] = (), expand_anchor: bool = False) -> Iterator[int]:
+        header_row, col = self.columns[anchor]
+        start = resolver.data_start_row(self.grid.ops, self.grid.sheet, header_row, col, direction="down")
+        for row in range(start, self.grid.sheet.max_row + 1):
+            if stops and any(marker in value.lower() for value in self.grid.ops.iter_effective_row_values(self.grid.sheet, row) for marker in stops):
+                break
+            merged = self.grid.ops.get_detailed_merge_info(self.grid.sheet, row, col)
+            if expand_anchor or merged is None or merged.min_row == row:
+                yield row
+
+
+def grids(carrier: CarrierWorkbook, *, titles: tuple[str, ...], excluded: tuple[str, ...] = (), layout: TableLayout | None = None) -> tuple[tuple[Grid, ...], ReadScope]:
+    sheets, scope = carrier.select_sheets(include=titles, exclude=excluded)
+    if sheets:
+        return tuple(Grid(carrier, sheet) for sheet in sheets), scope
+    if layout is None:
+        return (), scope
+    fallback, scope = carrier.select_sheets(exclude=excluded, fallback_all=True, max_anchor_rows=layout.header_rows, max_anchor_cols=layout.header_cols)
+    candidates = tuple(Grid(carrier, sheet) for sheet in fallback)
+    return tuple(grid for grid in candidates if grid.header(layout) is not None), scope
+
+
+def table_grids(carrier: CarrierWorkbook, layout: TableLayout) -> tuple[tuple[Grid, ...], ReadScope]:
+    return grids(carrier, titles=layout.titles, excluded=layout.excluded, layout=layout)
+
+
+def _verifiable_scope_source(carrier: CarrierWorkbook, source: EvidenceSource) -> EvidenceSource:
+    if carrier.source_format not in {"xlsx", "xlsm", "xls"} or not isinstance(source.locator, (ExcelCell, ExcelRange)):
+        return source
+    translated = carrier.translate_source(source)
+    locator = translated.locator
+    if isinstance(locator, ExcelRange):
+        left, top, right, bottom = range_boundaries(f"{locator.start}:{locator.end}")
+        if (right - left + 1) * (bottom - top + 1) > 4096:
+            return translated
+        try:
+            if resolve(carrier.doc.snapshot, locator).known:
+                return translated
+        except ValueError:
+            pass
+        return EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=FileSpan())
+    if isinstance(locator, FileSpan):
+        return translated.model_copy(update={"excerpt": ""})
+    return translated
+
+
+@dataclass
+class Findings:
+    carrier: CarrierWorkbook
+    rule: str
+    outcomes: list[PointOutcome] = field(default_factory=list)
+    seen: set[str] = field(default_factory=set)
+    searched: list[EvidenceSource] = field(default_factory=list)
+
+    def point(self, label: str) -> str:
+        return unique_point_id(self.seen, label)
+
+    def add_scope(self, scope: ReadScope) -> None:
+        self.searched.extend(_verifiable_scope_source(self.carrier, src) for src in scope.searched_sources)
+
+    def gap(self, role: str, reason: str, *sources: EvidenceSource) -> None:
+        self.outcomes.append(
+            undetermined_unread(self.carrier, point_id=self.point(role), scope_label=role, reason=reason, sources=tuple(_verifiable_scope_source(self.carrier, src) for src in sources))
+        )
+
+    def read(self, role: str, fact: CellFact) -> Read[Any] | None:
+        if isinstance(fact, Read):
+            return fact
+        self.gap(role, fact.reason, *((fact.source,) if fact.source is not None else ()))
+        return None
+
+    def defect(self, role: str, requirement: str, observation: str, *sources: EvidenceSource) -> None:
+        self.outcomes.append(
+            violated_scope(
+                self.carrier,
+                point_id=self.point(role),
+                requirement=requirement,
+                observation=observation,
+                rule_text=self.rule,
+                preferred_quotes=(role,),
+                sources=tuple(_verifiable_scope_source(self.carrier, src) for src in sources),
+            )
+        )
+
+    def missing(self, role: str, observation: str, sources: Sequence[EvidenceSource], aliases: Sequence[str]) -> None:
+        if self.carrier.source_format == "pdf":
+            page_text = compact("".join(self.carrier.page_texts())).lower()
+            if not page_text or any(compact(alias).lower() in page_text for alias in aliases if alias.strip()):
+                self.gap(role, observation + "，原 PDF 中的结构需复核。", *sources)
+                return
+        self.defect(role, f"原件应包含“{role}”", observation, *sources)
+
+    def nonempty(self, role: str, fact: CellFact, blanks: tuple[str, ...]) -> None:
+        read = self.read(role, fact)
+        if read is not None and not present(read, blanks):
+            if not read.raw and read.source.excerpt:
+                self.defect(role, f"“{role}”必须填写有效内容", f"“{role}”为空白", read.source)
+            else:
+                self.outcomes.append(
+                    violated_non_empty(
+                        self.carrier,
+                        point_id=self.point(role),
+                        field=role,
+                        source=read.source,
+                        blank_tokens=blanks,
+                        rule_text=self.rule,
+                        preferred_quotes=(role,),
+                    )
+                )
+
+    def require_set(self, role: str, fact: CellFact, allowed: tuple[str, ...], *, case_insensitive: bool = False) -> None:
+        read = self.read(role, fact)
+        if read is not None and not any((compact(read.raw).lower() == token.lower() if case_insensitive else compact(read.raw) == token) for token in allowed):
+            self.outcomes.append(
+                violated_in_set(
+                    self.carrier,
+                    point_id=self.point(role),
+                    field=role,
+                    source=read.source,
+                    allowed=allowed,
+                    case_insensitive=case_insensitive,
+                    rule_text=self.rule,
+                    preferred_quotes=(role,),
+                )
+            )
+
+    def cpk(self, role: str, fact: CellFact, *, allow_na: bool = False) -> None:
+        read = self.read(role, fact)
+        if read is None:
+            return
+        value = compact(read.raw).lower()
+        if allow_na and value == "na":
+            return
+        try:
+            number = float(value)
+        except ValueError:
+            number = float("nan")
+        if number > 1.33:
+            return
+        requirement = f"“{role}”应为{'NA 或' if allow_na else ''}大于 1.33 的数字"
+        if number != number or number == float("-inf") or Decimal(value) > Decimal("1.33"):
+            self.defect(role, requirement, f"“{role}”实际为“{value or '空白'}”", read.source)
+            return
+        self.outcomes.append(
+            violated_in_bounds(
+                self.carrier,
+                point_id=self.point(role),
+                field=role,
+                source=read.source,
+                value=Decimal(value),
+                unit="无量纲",
+                lower=Decimal("1.33"),
+                lower_inclusive=False,
+                rule_text=self.rule,
+                preferred_quotes=("1.33", role),
+                requirement=requirement,
+            )
+        )
+
+    def require_table(self, grid: Grid, layout: TableLayout, required: Sequence[str]) -> Table | None:
+        searched = grid.region(1, min(grid.sheet.max_row, layout.header_rows), last_col=min(grid.sheet.max_column, layout.header_cols))
+        table = grid.table(layout)
+        if table is None:
+            aliases = tuple(alias for role in layout.header_roles for alias in layout.aliases[role])
+            self.missing("明细表头", f"未找到“{'、'.join(required)}”对应的表头", (searched,), aliases)
+            return None
+        missing = [role for role in required if role not in table.columns]
+        for role in missing:
+            self.missing(role, f"缺少“{role}”列", (searched,), layout.aliases[role])
+        if missing:
+            return None
+        self.searched.append(grid.region(table.header))
+        return table
+
+    def finish(self, *witnesses: EvidenceSource, notes: Sequence[str] = ()) -> ClauseProof | PreparedProof:
+        if not self.outcomes:
+            self.outcomes.append(met_outcome(self.carrier, *(_verifiable_scope_source(self.carrier, src) for src in dict.fromkeys((*witnesses, *self.searched)))))
+        return finish_carrier(self.carrier, self.outcomes, notes=notes)
+
+
+def required_label(
+    findings: Findings,
+    candidates: Iterable[Grid],
+    role: str,
+    aliases: tuple[str, ...],
+    *,
+    rows: int,
+    cols: int,
+) -> tuple[Grid, tuple[int, int]] | None:
+    searched = []
+    for grid in candidates:
+        region = grid.region(end=min(rows, grid.sheet.max_row), last_col=min(cols, grid.sheet.max_column))
+        searched.append(region)
+        label = grid.label(aliases, rows=rows, cols=cols)
+        if label is not None:
+            findings.searched.append(grid.source(*label, text(grid.sheet.cell(*label).value)))
+            return grid, label
+        for cell_row in grid.sheet.iter_rows(max_row=min(rows, grid.sheet.max_row), max_col=min(cols, grid.sheet.max_column)):
+            if any(cell.data_type == "e" for cell in cell_row):
+                findings.gap(role, f"“{role}”的搜索区域含不可读单元格。", region)
+                return None
+    findings.missing(role, f"缺少“{role}”字段", searched, aliases)
+    return None
+
+
+@dataclass(frozen=True)
+class NativeMeasurements:
+    values: tuple[str, ...]
+    source: EvidenceSource
+    result: str
+
+
+def _dimension_key(serial: object, standard: object) -> tuple[str, str]:
+    return text(serial), compact(normalize_quality_standard_text(standard))
+
+
+def native_measurements(doc: Original) -> dict[tuple[str, str], list[NativeMeasurements]]:
+    if doc.path.suffix.lower() != ".pdf":
+        return {}
+    records: dict[tuple[str, str], list[NativeMeasurements]] = {}
+    try:
+        with fitz.open(doc.path) as document:
+            for page in document:
+                page.set_rotation(0)
+                for table in page.find_tables().tables:
+                    for index, cells in enumerate(table.extract()):
+                        if len(cells) not in (10, 11) or not text(cells[0]).isdigit() or not cells[2] or not cells[-1]:
+                            continue
+                        locator = PdfPage(page=page.number + 1, region=table.rows[index].bbox)
+                        excerpt = page.get_text(clip=fitz.Rect(table.rows[index].bbox))[:500]
+                        source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=locator, excerpt=excerpt)
+                        record = NativeMeasurements(tuple(compact(value) for value in cells[-6:-1]), source, text(cells[-1]))
+                        records.setdefault(_dimension_key(cells[0], cells[2]), []).append(record)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise UnreadableOriginal("原 PDF 表格读取失败，无法核对尺寸数据。", None) from exc
+    return records
+
+
+def match_native(records: Mapping[tuple[str, str], list[NativeMeasurements]], serial: object, standard: object, result: object) -> NativeMeasurements | None:
+    matches = records.get(_dimension_key(serial, standard), ())
+    return matches[0] if len(matches) == 1 and matches[0].result.lower() == text(result).lower() else None
+
+
+def native_measurement_defect(findings: Findings, source: EvidenceSource, observation: str) -> None:
+    scope = ReadScope(total=1, checked=1, searched_sources=(source,))
+    findings.outcomes.append(
+        Violated(
+            defect=ScopeDefect(
+                point_id=findings.point("检查数据"),
+                requirement="尺寸检查数据及判定结果应符合判定标准",
+                observation=observation,
+                rule_quote=quote_clause(findings.rule, "判定标准"),
+                scope=scope,
+                sources=(source,),
+            )
+        )
+    )
+
+
+def importance_visual(doc: Original) -> VisualReading:
+    fields = {
+        "importance_single_option_checked": (
+            "原件“重要度区分”字段对应的选项中，是否恰好勾选了一个选项（√、✓、✔、X、×、☒、■、●等勾选符号合计恰好一个）。"
+            "只读原件；目录、规则说明或空白图例不能代替实际勾选。字段完整可读且恰好一个勾选为true；"
+            "完整可读但没有勾选、勾选多个或找不到该字段为false；不可读、模糊或含义不明为null。"
+        )
+    }
+    try:
+        return observe(AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path)), fields, operation="dimension_importance_facts")
+    except VisualReadError as exc:
+        raise UnreadableOriginal("原件图形读取发生技术错误，未作业务判断。", None) from exc
+
+
+def dimension_groups(table: Table) -> tuple[tuple[int, str], ...]:
+    grid = table.grid
+    return resolver.find_section_group_markers(grid.ops, grid.sheet, scan_columns=(1, table.columns["检查项目"][1]), marker_map={"尺寸": ("尺寸",), "非尺寸": ("非尺寸",)})
+
+
+def measurement_cells(table: Table, row: int) -> tuple[CellFact, ...]:
+    first, last = (table.columns[name][1] for name in ("检查数据", "判定结果"))
+    facts: list[CellFact] = []
+    seen: set[tuple[int, int]] = set()
+    for col in range(first, last):
+        merged = table.grid.ops.get_detailed_merge_info(table.grid.sheet, row, col)
+        anchor = (merged.min_row, merged.min_col) if merged else (row, col)
+        if anchor in seen or anchor[0] == row and anchor[1] < first:
+            continue
+        seen.add(anchor)
+        fact = table.grid.cell(*anchor)
+        if isinstance(fact, Unread) or present(fact, TEXT_BLANKS):
+            facts.append(fact)
+    return tuple(facts)

@@ -1,0 +1,1007 @@
+"""Li Auto shard B (L02 DVP&R, L03 DV/PV report, L09 fixture approval, L10 tooling approval): every clause proves its verdict from the original."""
+
+from __future__ import annotations
+
+import ast
+import importlib
+import itertools
+from datetime import date
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import fitz
+import pytest
+from agent.execution.audit_runtime import _proof_text_reader
+from audit.checker_core import ProofChecker
+from audit.checker_lib.li.proof_shard_b import frozen_rule
+from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, GroupContextInput, RuleInput
+from audit.customer_leaves import leaf_rules
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from documents.contracts import ConversionArtifact
+from documents.original import Original
+from openpyxl import Workbook
+from openpyxl.cell.cell import MergedCell
+from openpyxl.drawing.image import Image as WorkbookImage
+from PIL import Image
+
+LEAVES = {"L02": 7, "L03": 6, "L09": 3, "L10": 6}
+FORBIDDEN_NAMES = {
+    "ExcelAgent",
+    "BaseAgent",
+    "PDFAgent",
+    "PdfExcelDelegatorAgent",
+    "AgentAudit",
+    "create_audit",
+    "GuardStop",
+    "RuleContext",
+    "get_doc_resource_by_doc_type",
+    "Verdict",
+    "DiagnosticPoint",
+}
+
+
+def clause_of(leaf: str, number: int):
+    return getattr(importlib.import_module(f"audit.checkers.li.{leaf}.checker"), f"clause_{number}")
+
+
+def run(clause, path: Path, *, rule_text: str | None = None) -> AuditResultItem:
+    """Run one clause on one file and hold its proof to the host's checks."""
+    text = rule_text or frozen_rule(clause.identifier)
+    batch = GroupContextInput(
+        by_audit_id={"target": AuditInput(audit_id="target", file_url=str(path))},
+        rules_by_id={"target": RuleInput(rule_id="rules", type="li", rules=[{"id": clause.identifier, "rule_to_check": text}])},
+    )
+    item = clause(Original("target", path), batch)
+    if item.proof is not None:
+        checked = ProofChecker.verify_clause_proof(item.proof, target_version="target", allowed_versions={"target"}, rule_text=text, text_reader=_proof_text_reader({"target": path}))
+        assert checked.ok, checked.errors
+    return item
+
+
+def check(tmp_path: Path, workbook: Workbook, leaf: str, number: int, *, name: str = "target.xlsx") -> AuditResultItem:
+    path = tmp_path / name
+    workbook.save(path)
+    workbook.close()
+    return run(clause_of(leaf, number), path)
+
+
+def picture() -> WorkbookImage:
+    encoded = BytesIO()
+    Image.new("RGB", (40, 40), "gray").save(encoded, format="PNG")
+    return WorkbookImage(encoded)
+
+
+# ── Binding and import discipline ─────────────────────────────────────────────────────────────────
+
+
+def test_every_clause_is_declared_with_the_mainline_id_and_standard_formats():
+    for leaf, count in LEAVES.items():
+        module = importlib.import_module(f"audit.checkers.li.{leaf}.checker")
+        clauses = [getattr(module, f"clause_{number}") for number in range(1, count + 1)]
+        expected = [f"{leaf}:{number}" for number in range(1, count + 1)]
+        assert [item.identifier for item in clauses] == expected
+        assert all(item.formats == STANDARD_TABLE_FORMATS for item in clauses)
+        assert [row["id"] for row in leaf_rules("理想", leaf)["rules"]] == expected
+        assert not (Path(module.__file__).parent / "resources.py").exists()
+
+
+def test_shard_sources_stay_off_legacy_agents_and_format_libraries():
+    from audit.checker_lib import li
+
+    shared = Path(li.__file__).parent / "proof_shard_b.py"
+    for leaf in LEAVES:
+        checker = Path(importlib.import_module(f"audit.checkers.li.{leaf}.checker").__file__)
+        tree = ast.parse(checker.read_text(encoding="utf-8"))
+        modules = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names] + [node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
+        assert not [
+            name for name in modules if name.split(".")[0] in {"fitz", "openpyxl", "xlrd", "zipfile"} or name.startswith(("documents.ai", "audit.engine", "audit.standard_library", "audit.checkers"))
+        ], checker
+    for source in (shared, *(Path(importlib.import_module(f"audit.checkers.li.{leaf}.checker").__file__) for leaf in LEAVES)):
+        names = {node.id for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))) if isinstance(node, ast.Name)}
+        names |= {node.attr for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))) if isinstance(node, ast.Attribute)}
+        assert not names & FORBIDDEN_NAMES, source
+
+
+@pytest.mark.parametrize("leaf", sorted(LEAVES))
+def test_an_unsupported_format_is_unable_with_a_proof(tmp_path, leaf):
+    path = tmp_path / "note.txt"
+    path.write_text("plain text", encoding="utf-8")
+
+    item = clause_of(leaf, 1)(Original("note", path))
+
+    assert item.status == "UNABLE" and item.proof is not None
+
+
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# L02
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+DVP_HEADERS = [
+    "序号",
+    "试验项目",
+    "试验要求",
+    "试验标准/方法",
+    "试验类型",
+    "完成节点",
+    "试验地点",
+    "数量",
+    "状态",
+    "外观属性",
+    "计划开始",
+    "计划结束",
+    "试验实际开始日期",
+    "试验实际结束日期",
+    "实际试验结果",
+    "试验报告编号",
+]
+
+
+def dvp_row(serial: object = 1, **changes: object) -> list[object]:
+    row: dict[str, object] = {
+        "序号": serial,
+        "试验项目": "拔脱力",
+        "试验要求": "≥450N",
+        "试验标准/方法": "SAE J2045",
+        "试验类型": "DV",
+        "完成节点": "EP2",
+        "试验地点": "上海",
+        "数量": 3,
+        "状态": "硬模件",
+        "外观属性": "/",
+        "计划开始": date(2025, 1, 1),
+        "计划结束": date(2025, 1, 5),
+        "试验实际开始日期": date(2025, 1, 2),
+        "试验实际结束日期": date(2025, 1, 4),
+        "实际试验结果": "合格",
+        "试验报告编号": "XM-1",
+    }
+    row.update(changes)
+    return [row[name] for name in DVP_HEADERS]
+
+
+def dvp(rows: list[list[object]] | None = None, *, header_values: dict[str, object] | None = None, drop: str | None = None) -> Workbook:
+    """The DVP&R template: header fields on rows 3-5, a two-row table header on rows 7-8 and a section title row."""
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "子计划 - 试验项目"
+    sheet["A3"], sheet["C3"], sheet["D3"] = "版本号", "修订日期", "修订部门/姓名"
+    values = {"版本号": "V02", "修订日期": date(2025, 3, 13), "修订部门/姓名": "chen", "零件/总成名称": "靠背", "适用车型": "W04", "零件/总成编号": "LAD-1", "供应商名称": "继峰"}
+    values.update(header_values or {})
+    sheet["A4"], sheet["C4"], sheet["D4"] = values["版本号"], values["修订日期"], values["修订部门/姓名"]
+    sheet["A5"], sheet["C5"], sheet["E5"], sheet["F5"] = "零件/总成名称", values["零件/总成名称"], "适用车型", values["适用车型"]
+    sheet["G5"], sheet["H5"], sheet["M5"], sheet["N5"] = "零件/总成编号", values["零件/总成编号"], "供应商\n名称", values["供应商名称"]
+    if drop == "供应商名称":
+        sheet["M5"] = None
+    sheet["A6"], sheet["M6"] = "试验计划栏", "试验报告栏"
+    for column, title in enumerate(DVP_HEADERS, 1):
+        if title in {"数量", "状态", "外观属性", "计划开始", "计划结束"}:
+            sheet.cell(8, column, title)
+        else:
+            sheet.cell(7, column, title)
+    sheet["H7"] = "试验样本描述"
+    sheet.merge_cells("H7:L7")
+    for column in (1, 2, 3, 4, 5, 6, 7, 13, 14, 15, 16):
+        sheet.merge_cells(start_row=7, start_column=column, end_row=8, end_column=column)
+    sheet["A9"] = "一、总成性能（功能类、强度类、耐久可靠性）"
+    sheet.merge_cells("A9:P9")
+    for index, row in enumerate(rows if rows is not None else [dvp_row()], 10):
+        for column, value in enumerate(row, 1):
+            sheet.cell(index, column, value)
+    if drop and drop in DVP_HEADERS:
+        column = DVP_HEADERS.index(drop) + 1
+        for row in (7, 8):
+            if not isinstance(sheet.cell(row, column), MergedCell):
+                sheet.cell(row, column).value = None
+    return workbook
+
+
+@pytest.mark.parametrize("number", range(1, 8))
+def test_a_complete_dvp_report_passes_every_clause(tmp_path, number):
+    item = check(tmp_path, dvp(), "L02", number)
+
+    assert item.status == "PASS", item.suggestions
+
+
+@pytest.mark.parametrize(
+    ("values", "drop", "expected"),
+    [
+        ({"版本号": None}, None, "NG"),
+        ({"修订日期": "/"}, None, "NG"),
+        ({"适用车型": "NA"}, None, "NG"),
+        ({}, "供应商名称", "NG"),
+        ({"版本号": "V1"}, None, "PASS"),
+    ],
+)
+def test_dvp_header_fields_must_exist_and_hold_a_value(tmp_path, values, drop, expected):
+    item = check(tmp_path, dvp(header_values=values, drop=drop), "L02", 1)
+
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "expected"),
+    [("试验地点", None, "NG"), ("试验地点", "/", "PASS"), ("试验地点", "NA", "PASS"), ("数量", None, "NG"), ("外观属性", None, "NG")],
+)
+def test_dvp_plan_columns_are_empty_only_when_blank(tmp_path, column, value, expected):
+    item = check(tmp_path, dvp([dvp_row(**{column: value})]), "L02", 2)
+
+    assert item.status == expected, item.suggestions
+
+
+def test_a_vertically_merged_plan_cell_counts_for_every_row_it_covers(tmp_path):
+    workbook = dvp([dvp_row(1), dvp_row(2, 试验地点=None)])
+    workbook.active.merge_cells("G10:G11")
+
+    assert check(tmp_path, workbook, "L02", 2).status == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("test_type", "state", "expected"),
+    [("PV", "手工件", "NG"), ("pv", "硬模件", "PASS"), (" PV ", " 硬 模件 ", "PASS"), ("PV试验", "手工件", "PASS"), ("DV", "手工件", "PASS"), ("PV", None, "NG")],
+)
+def test_dvp_pv_rows_must_be_hard_tooling(tmp_path, test_type, state, expected):
+    item = check(tmp_path, dvp([dvp_row(试验类型=test_type, 状态=state)]), "L02", 3)
+
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "expected"),
+    [
+        (date(2025, 1, 1), date(2025, 1, 5), "PASS"),
+        (date(2025, 1, 5), date(2025, 1, 5), "PASS"),
+        (date(2025, 1, 6), date(2025, 1, 5), "NG"),
+        ("2025年1月1日", "2025.1.5", "PASS"),
+        ("2025/1/1", "2024-12-31", "NG"),
+        (None, date(2025, 1, 5), "NG"),
+        ("/", date(2025, 1, 5), "NG"),
+        ("NA", "NA", "NG"),
+        ("下周", date(2025, 1, 5), "NG"),
+    ],
+)
+def test_dvp_planned_dates_are_real_dates_in_order(tmp_path, start, end, expected):
+    item = check(tmp_path, dvp([dvp_row(计划开始=start, 计划结束=end)]), "L02", 4)
+
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(("start", "end", "expected"), [(date(2025, 1, 2), date(2025, 1, 4), "PASS"), (None, None, "NG"), (date(2025, 1, 5), date(2025, 1, 4), "NG")])
+def test_dvp_actual_dates_are_filled_and_in_order(tmp_path, start, end, expected):
+    item = check(tmp_path, dvp([dvp_row(试验实际开始日期=start, 试验实际结束日期=end)]), "L02", 5)
+
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(("result", "expected"), [("合格", "PASS"), ("视同", "PASS"), ("偏差认可", "PASS"), (" 合 格 ", "PASS"), ("合格（见报告）", "NG"), ("不合格", "NG"), (None, "NG")])
+def test_dvp_actual_result_is_one_of_three_words(tmp_path, result, expected):
+    item = check(tmp_path, dvp([dvp_row(实际试验结果=result)]), "L02", 6)
+
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(("number", "expected"), [("XM-1", "PASS"), (None, "NG"), ("/", "NG"), ("NA", "NG")])
+def test_dvp_report_number_is_filled(tmp_path, number, expected):
+    item = check(tmp_path, dvp([dvp_row(试验报告编号=number)]), "L02", 7)
+
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize("number", range(2, 8))
+def test_a_dvp_table_without_a_numbered_row_is_ng(tmp_path, number):
+    item = check(tmp_path, dvp([]), "L02", number)
+
+    assert item.status == "NG"
+    assert "序号" in item.suggestions
+
+
+def test_a_missing_dvp_column_fails_its_clause(tmp_path):
+    item = check(tmp_path, dvp(drop="试验报告编号"), "L02", 7)
+
+    assert item.status == "NG"
+    assert "试验报告编号" in item.suggestions
+
+
+def test_dvp_defects_are_cited_at_the_cell_that_is_blank(tmp_path):
+    item = check(tmp_path, dvp([dvp_row(试验报告编号=None)]), "L02", 7)
+
+    assert item.status == "NG"
+    assert item.proof is not None
+    assert [point.kind for point in item.proof.proof_points()] == ["target_defect"]
+    assert item.proof.proof_points()[0].source.locator.cell == "P10"
+
+
+def pdf_with_text(path: Path, text: str) -> Path:
+    document = fitz.open()
+    document.new_page().insert_text((40, 60), text, fontname="china-s", fontsize=10)
+    document.save(path)
+    document.close()
+    return path
+
+
+@pytest.fixture
+def converted(monkeypatch, tmp_path):
+    """Make the PDF conversion hand back a workbook, as a recognised table would."""
+    holder: dict[str, Any] = {}
+    counter = itertools.count()
+
+    def convert(file_ref, *, enable_cache=True, doc_type=None):
+        target = holder.get("error")
+        if target is not None:
+            return ConversionArtifact(success=False, diagnostics={"error_code": target})
+        out = tmp_path / f"converted-{next(counter)}.xlsx"
+        holder["workbook"]().save(out)
+        return ConversionArtifact(success=True, xlsx_path=str(out), strategy_used="mock_pdf", temp_files=[str(out)])
+
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
+    return holder
+
+
+def test_a_converted_pdf_is_read_like_a_workbook_and_cited_by_page(tmp_path, converted):
+    converted["workbook"] = lambda: dvp([dvp_row(试验报告编号=None)])
+    path = pdf_with_text(tmp_path / "dvp.pdf", "零部件设计验证计划和报告 DVP&R 序号 试验报告编号")
+
+    item = run(clause_of("L02", 7), path)
+
+    assert item.status == "NG"
+    assert item.evidence is not None and item.evidence.source_format == "pdf" and item.evidence.conversion_strategies == ("mock_pdf",)
+
+
+@pytest.mark.parametrize("leaf", sorted(LEAVES))
+def test_an_unconfirmed_pdf_table_is_unable_not_ng(tmp_path, converted, leaf):
+    converted["error"] = "native_table_unconfirmed"
+    path = pdf_with_text(tmp_path / "scan.pdf", "目录")
+
+    item = run(clause_of(leaf, 2), path)
+
+    assert item.status == "UNABLE"
+
+
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# L03
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+
+def dpvr(result_text: object = "合格", *, number: object = "R-001", test_type: object = "DV") -> Workbook:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "试验报告"
+    sheet.append(["序号", "试验报告编号", "试验类型", "实际试验结果"])
+    sheet.append([1, number, test_type, result_text])
+    return workbook
+
+
+@pytest.mark.parametrize(
+    ("result_text", "expected"),
+    [
+        ("不符合", "NG"),
+        ("基本符合", "NG"),
+        ("检验合格，详见附件", "NG"),
+        ("F", "NG"),
+        (None, "NG"),
+        ("合格", "PASS"),
+        ("符合", "PASS"),
+        ("通过", "PASS"),
+        ("P", "PASS"),
+        ("pass", "PASS"),
+        (" 合 格 ", "PASS"),
+    ],
+)
+def test_dpvr_conclusion_must_be_exactly_an_accepted_word(tmp_path, result_text, expected):
+    item = check(tmp_path, dpvr(result_text), "L03", 2)
+
+    assert item.status == expected, item.suggestions
+
+
+def test_dpvr_empty_labelled_conclusion_is_not_ignored(tmp_path):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "试验报告"
+    sheet["A1"], sheet["B1"] = "判定结果", "合格"
+    sheet["A3"] = "结论"
+
+    assert check(tmp_path, workbook, "L03", 2).status == "NG"
+
+
+def test_dpvr_labelled_conclusion_beside_its_label_passes(tmp_path):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "检测报告"
+    sheet["A1"], sheet["B1"] = "判定结论", "符合"
+
+    assert check(tmp_path, workbook, "L03", 2).status == "PASS"
+
+
+@pytest.mark.parametrize(("number", "expected"), [("R-001", "PASS"), (None, "NG"), ("/", "NG"), ("报告编号", "NG")])
+def test_dpvr_table_report_number_is_a_number(tmp_path, number, expected):
+    item = check(tmp_path, dpvr(number=number), "L03", 1)
+
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(("value", "expected"), [("DV", "PASS"), ("pv", "PASS"), ("PV阶段", "PASS"), ("DV/PV", "NG"), ("DV试验", "NG"), (None, "NG"), ("Others", "NG")])
+def test_dpvr_table_test_type_is_dv_or_pv(tmp_path, value, expected):
+    item = check(tmp_path, dpvr(test_type=value), "L03", 3)
+
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize("with_picture", [False, True])
+def test_dpvr_phase_labels_need_pictures(tmp_path, with_picture):
+    workbook = dpvr()
+    sheet = workbook.active
+    sheet["A5"], sheet["C5"], sheet["E5"] = "试验前", "试验中", "试验后"
+    if with_picture:
+        sheet.add_image(picture(), "A6")
+
+    assert check(tmp_path, workbook, "L03", 5).status == ("PASS" if with_picture else "NG")
+
+
+def test_dpvr_a_missing_phase_label_is_ng(tmp_path):
+    workbook = dpvr()
+    sheet = workbook.active
+    sheet["A5"], sheet["C5"] = "试验前", "试验中"
+    sheet.add_image(picture(), "A6")
+
+    item = check(tmp_path, workbook, "L03", 5)
+
+    assert item.status == "NG"
+    assert "试验后" in item.suggestions
+
+
+@pytest.mark.parametrize("with_picture", [False, True])
+def test_dpvr_phase_picture_columns_need_anchored_pictures(tmp_path, with_picture):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "试验报告"
+    sheet.append(["序号", "试验报告编号", "测试前照片", "测试中照片", "测试后照片"])
+    sheet.append([1, "R-001", "见图", "见图", "见图"])
+    if with_picture:
+        for address in ("C2", "D2", "E2"):
+            sheet.add_image(picture(), address)
+
+    assert check(tmp_path, workbook, "L03", 5).status == ("PASS" if with_picture else "NG")
+
+
+@pytest.mark.parametrize(("quantity", "expected"), [("5", "PASS"), ("样品数量", "NG"), ("详见附件", "NG"), ("3套（详见附件）", "PASS"), (None, "NG"), ("/", "NG")])
+def test_dpvr_sample_quantity_is_a_quantity(tmp_path, quantity, expected):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "试验报告"
+    sheet.append(["序号", "试验报告编号", "样品数量"])
+    sheet.append([1, "R-001", quantity])
+
+    item = check(tmp_path, workbook, "L03", 6)
+
+    assert item.status == expected, item.suggestions
+
+
+def test_dpvr_sample_quantity_beside_its_label_passes(tmp_path):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "试验报告"
+    sheet["A1"], sheet["B1"] = "样品数量", "5"
+
+    assert check(tmp_path, workbook, "L03", 6).status == "PASS"
+
+
+@pytest.mark.parametrize(("seal", "expected"), [(False, "NG"), (True, "PASS")])
+def test_dpvr_workbook_seal_is_a_picture_the_detector_accepts(tmp_path, monkeypatch, seal, expected):
+    monkeypatch.setattr("documents.images.detectors.detect_seal", lambda image: seal)
+    workbook = dpvr()
+    workbook.active.add_image(picture(), "G2")
+
+    assert check(tmp_path, workbook, "L03", 4).status == expected
+
+
+def test_dpvr_workbook_without_pictures_has_no_seal(tmp_path):
+    item = check(tmp_path, dpvr(), "L03", 4)
+
+    assert item.status == "NG"
+
+
+def dpvr_pdf(tmp_path: Path, text: str, converted: dict[str, Any], workbook: Workbook | None = None) -> Path:
+    converted["workbook"] = lambda: workbook if workbook is not None else dpvr()
+    return pdf_with_text(tmp_path / "report.pdf", text)
+
+
+def test_dpvr_pdf_part_or_order_number_is_not_a_report_number(tmp_path, converted):
+    workbook = dpvr(number=None)
+    path = dpvr_pdf(tmp_path, "订单编号 Purchase\n样品编号 NJ23C80003", converted, workbook)
+
+    assert run(clause_of("L03", 1), path).status == "NG"
+
+
+def test_dpvr_pdf_report_number_with_english_label_is_read(tmp_path, converted):
+    path = dpvr_pdf(tmp_path, "报告编号(Report No).: E-NJ24010196A0", converted, dpvr(number=None))
+
+    item = run(clause_of("L03", 1), path)
+
+    assert item.status == "PASS"
+    assert item.proof is not None and any(source.locator.kind == "pdf_page" for source in item.proof.cited_sources())
+
+
+@pytest.mark.parametrize(("value", "expected"), [("DV/PV", "NG"), ("DV试验", "NG"), ("PV 阶段", "PASS"), ("\n PV ", "PASS")])
+def test_dpvr_pdf_test_type_reads_the_whole_value(tmp_path, converted, value, expected):
+    path = dpvr_pdf(tmp_path, f"试验类型Test type：{value}\n客户名称：AB", converted, dpvr(test_type=None))
+
+    assert run(clause_of("L03", 3), path).status == expected
+
+
+@pytest.mark.parametrize("with_picture", [False, True])
+def test_dpvr_pdf_phase_labels_need_pictures_on_the_original_page(tmp_path, converted, with_picture):
+    source = tmp_path / "report.pdf"
+    document = fitz.open()
+    page = document.new_page()
+    page.insert_text((40, 60), "试验前 试验中 试验后", fontname="china-s", fontsize=10)
+    if with_picture:
+        encoded = BytesIO()
+        Image.new("RGB", (40, 40), "gray").save(encoded, format="PNG")
+        page.insert_image(fitz.Rect(40, 80, 120, 160), stream=encoded.getvalue())
+    document.save(source)
+    document.close()
+    workbook = dpvr()
+    workbook.active["A5"], workbook.active["C5"], workbook.active["E5"] = "试验前", "试验中", "试验后"
+    converted["workbook"] = lambda: workbook
+
+    assert run(clause_of("L03", 5), source).status == ("PASS" if with_picture else "NG")
+
+
+@pytest.mark.parametrize(("present", "expected"), [(True, "PASS"), (False, "NG"), (None, "UNABLE")])
+def test_dpvr_pdf_seal_follows_the_page_by_page_reading(tmp_path, converted, monkeypatch, present, expected):
+    def fake(audit, *, field, description, witness, cache, operation):
+        witness({"kind": "pdf_region", "page": 1, "bbox": [10, 10, 60, 60], "coordinate_system": "pdf_points_unrotated", "observed_value": True, "element": "seal"}, "seal", visual=True)
+        return present
+
+    monkeypatch.setattr("audit.engine.checkers.pdf_presence.read_pdf_presence", fake)
+    path = dpvr_pdf(tmp_path, "试验报告", converted)
+
+    item = run(clause_of("L03", 4), path)
+
+    assert item.status == expected
+    if present:
+        assert item.proof is not None and {source.kind for source in item.proof.cited_sources()} == {"visual"}
+
+
+def test_dpvr_pdf_seal_that_cannot_be_read_is_unable(tmp_path, converted, monkeypatch):
+    class VisualFactsUnavailable(RuntimeError):
+        pass
+
+    def fake(*args, **kwargs):
+        raise VisualFactsUnavailable("原页图形不可读")
+
+    monkeypatch.setattr("audit.engine.checkers.pdf_presence.read_pdf_presence", fake)
+    path = dpvr_pdf(tmp_path, "试验报告", converted)
+
+    assert run(clause_of("L03", 4), path).status == "UNABLE"
+
+
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# L09
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+
+def fixture_report(*, conclusion: str | None = "OK", status: str = "合格", title: str = "W04项目检具清单") -> Workbook:
+    """A complete 检具认可报告 and 检具清单: every header field filled, one attached file with a status, a written conclusion."""
+    workbook = Workbook()
+    report = workbook.active
+    report.title = "检具认可报告"
+    labels = ("零件号", "零件名", "G.D&T图号", "产品图纸更改级别", "总成号", "年型", "设计方", "制造方", "检具号", "三坐标检测机构", "日期 Date:")
+    for row, label in enumerate(labels, 1):
+        report.cell(row, 1, label)
+        report.cell(row, 2, f"值{row}")
+    report["A12"], report["B12"] = "检具认可负责人", "张三"
+    report["A20"], report["B20"] = "1. 所附文件 Attachment", "状态"
+    report["A21"], report["B21"] = "三坐标检测报告", status
+    report["A30"] = "2. 结论 Conclusion"
+    report["A31"] = f"（认可状态及后续是否有行动措施）{conclusion or ''}"
+    listing = workbook.create_sheet("检具清单")
+    listing["A1"] = title
+    listing.append([])
+    listing.append(["序号", "零件号", "零件名称", "检具号", "检具名称", "检具数量", "备注"])
+    listing.append([1, "P-1", "零件", "G-1", "检具", 1])
+    return workbook
+
+
+@pytest.mark.parametrize("number", range(1, 4))
+def test_a_complete_fixture_report_passes_every_clause(tmp_path, number):
+    item = check(tmp_path, fixture_report(), "L09", number)
+
+    assert item.status == "PASS", item.suggestions
+
+
+def test_the_conclusion_below_its_label_is_a_business_value(tmp_path):
+    assert check(tmp_path, fixture_report(conclusion="合格可量产"), "L09", 1).status == "PASS"
+
+
+@pytest.mark.parametrize("conclusion", [None, "NA", "N/A"])
+def test_a_conclusion_that_only_repeats_the_prompt_or_says_na_is_empty(tmp_path, conclusion):
+    item = check(tmp_path, fixture_report(conclusion=conclusion), "L09", 1)
+
+    assert item.status == "NG"
+    assert "结论" in item.suggestions
+
+
+@pytest.mark.parametrize(
+    ("responsible", "expected"),
+    [("named-narrative", "PASS"), ("label-only", "NG"), ("empty-dedicated-field", "NG"), ("dedicated-field", "PASS")],
+)
+def test_the_responsible_person_comes_from_the_field_or_the_narrative_when_there_is_no_field(tmp_path, responsible, expected):
+    workbook = fixture_report()
+    report = workbook.active
+    narrative = "采购技术中心检具负责人 张三 于 2026年3月17日完成核查"
+    if responsible == "dedicated-field":
+        pass
+    elif responsible == "empty-dedicated-field":
+        report["B12"] = None
+        report["A13"] = narrative
+    else:
+        report["A12"], report["B12"] = narrative if responsible == "named-narrative" else "采购技术中心检具负责人", None
+
+    item = check(tmp_path, workbook, "L09", 1)
+
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize("label", ["零件号", "三坐标检测机构", "日期 Date:"])
+def test_a_blank_report_field_value_is_ng_and_a_slash_is_written(tmp_path, label):
+    workbook = fixture_report()
+    report = workbook.active
+    row = next(cell.row for cell in report["A"] if cell.value == label)
+    report.cell(row, 2).value = "/"
+    assert check(tmp_path, workbook, "L09", 1).status == "PASS"
+    report.cell(row, 2).value = None
+
+    item = check(tmp_path, workbook, "L09", 1, name="blank.xlsx")
+
+    assert item.status == "NG"
+
+
+def test_a_value_is_never_another_fields_label(tmp_path):
+    workbook = fixture_report()
+    report = workbook.active
+    report["B7"] = None  # 设计方 has no value; the next cell on its row is another label
+    report["C7"] = "制造方"
+    report["D7"] = "上海"
+
+    assert check(tmp_path, workbook, "L09", 1).status == "NG"
+
+
+def test_an_attached_file_without_a_status_is_ng(tmp_path):
+    item = check(tmp_path, fixture_report(status=""), "L09", 1)
+
+    assert item.status == "NG"
+    assert "所附文件" in item.suggestions
+
+
+def test_no_attached_file_is_ng_for_the_report_and_for_the_conclusion_link(tmp_path):
+    workbook = fixture_report()
+    workbook.active["A21"] = workbook.active["B21"] = None
+
+    assert check(tmp_path, workbook, "L09", 1).status == "NG"
+    assert check(tmp_path, workbook, "L09", 3, name="none.xlsx").status == "NG"
+
+
+def test_a_fixture_list_row_with_a_blank_cell_is_ng_and_blank_rows_end_the_list(tmp_path):
+    workbook = fixture_report()
+    listing = workbook["检具清单"]
+    listing.append([2, "P-2", "零件", None, "检具", 1])
+    assert check(tmp_path, workbook, "L09", 1).status == "NG"
+    listing["D5"] = "/"
+    assert check(tmp_path, workbook, "L09", 1, name="slash.xlsx").status == "PASS"
+    for row in range(6, 11):
+        listing.cell(row, 1)
+    listing["A11"], listing["B11"] = 9, None
+    assert check(tmp_path, workbook, "L09", 1, name="ended.xlsx").status == "PASS"
+
+
+def test_a_merged_fixture_serial_checks_every_row_it_covers(tmp_path):
+    workbook = fixture_report()
+    listing = workbook["检具清单"]
+    listing.append([None, "P-2", "零件", None, "检具", 1])
+    listing.merge_cells("A4:A5")
+
+    assert check(tmp_path, workbook, "L09", 1).status == "NG"
+
+
+def test_a_guide_sheet_is_not_the_fixture_list(tmp_path):
+    workbook = fixture_report()
+    workbook["检具清单"].title = "填写指南-检具清单"
+
+    for number in (1, 2):
+        item = check(tmp_path, workbook, "L09", number, name=f"guide{number}.xlsx")
+        assert item.status == "NG" and "检具清单" in item.suggestions
+
+
+def test_two_fixture_list_sheets_are_ng(tmp_path):
+    workbook = fixture_report()
+    workbook.copy_worksheet(workbook["检具清单"]).title = "检具清单 (2)"
+
+    item = check(tmp_path, workbook, "L09", 1)
+
+    assert item.status == "NG" and "2张" in item.suggestions
+
+
+def test_sheets_are_found_by_their_header_when_no_name_fits(tmp_path):
+    workbook = fixture_report()
+    workbook["检具清单"].title = "Sheet2"
+    workbook.active.title = "Sheet1"
+    workbook.active["B2"] = "检具认可报告"
+
+    assert check(tmp_path, workbook, "L09", 2).status == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("title", "expected"),
+    [("W04项目检具清单", "PASS"), ("W 04 项目检具清单", "PASS"), ("表单 AB123项目检具清单", "PASS"), ("项目检具清单", "NG"), ("W04检具清单", "NG"), ("04W项目检具清单", "NG")],
+)
+def test_fixture_list_title_starts_with_a_model_code(tmp_path, title, expected):
+    item = check(tmp_path, fixture_report(title=title), "L09", 2)
+
+    assert item.status == expected, item.suggestions
+
+
+def test_the_title_can_continue_in_the_cell_to_its_right(tmp_path):
+    workbook = fixture_report(title="项目检具清单")
+    workbook["检具清单"]["A1"], workbook["检具清单"]["C1"] = "W04", "项目检具清单"
+
+    assert check(tmp_path, workbook, "L09", 2).status == "NG"
+
+
+@pytest.mark.parametrize(
+    ("status", "negative"),
+    [
+        ("无（√）/合格（ ）/不合格（ ）", False),
+        ("无（ ）/合格（√）/不合格（ ）", False),
+        ("无（ ）/合格（ ）/不合格（√）", True),
+        ("无()/合格()/不合格( √ )", True),
+        ("无（ ）/完成（ ）/未完成（√）", True),
+        ("☑不合格", True),
+        ("■不合格", False),
+    ],
+)
+def test_a_tick_belongs_to_its_own_option(tmp_path, status, negative):
+    item = check(tmp_path, fixture_report(conclusion=None, status=status), "L09", 3)
+
+    assert item.status == ("NG" if negative else "PASS"), item.suggestions
+
+
+@pytest.mark.parametrize(("conclusion", "expected"), [("NA", "PASS"), ("已整改", "PASS"), (None, "NG")])
+def test_a_failed_attachment_needs_a_written_conclusion_and_na_is_written(tmp_path, conclusion, expected):
+    item = check(tmp_path, fixture_report(conclusion=conclusion, status="无（ ）/合格（ ）/不合格（√）"), "L09", 3)
+
+    assert item.status == expected, item.suggestions
+
+
+def test_the_formal_conclusion_not_an_earlier_mention_is_required(tmp_path):
+    workbook = Workbook()
+    report = workbook.active
+    report.title = "检具认可报告"
+    report["B16"] = "核查情况及认可结论见下表："
+    report["B17"] = "1. 所附文件 Attachment"
+    report["B18"], report["C18"] = "(1).三坐标检测报告", "无（ ）/合格（ ）/不合格（√）"
+    report["B27"] = "备注Remark"
+    report["B34"], report["B35"] = "2. 结 论 Conclusion", "（认可状态及后续是否有行动措施）"
+
+    item = check(tmp_path, workbook, "L09", 3)
+
+    assert item.status == "NG" and "结论" in item.suggestions
+
+
+def test_an_unconfirmed_fixture_pdf_is_read_as_located_visual_facts(tmp_path, converted, monkeypatch):
+    path = pdf_with_text(tmp_path / "fixture.pdf", "检具认可报告 所附文件")
+    converted["error"] = "native_table_unconfirmed"
+
+    def result(status: str):
+        def fake(agent, index, *, attachments):
+            from audit.contracts import EvidenceSource
+            from audit.models import PdfPage
+
+            evidence = AuditEvidence(
+                required="structure_or_visual",
+                used="visual",
+                source_format="pdf",
+                prepared_format="pdf",
+                sources=(EvidenceSource(file_version_id="target", kind="visual", locator=PdfPage(page=1, region=(10, 10, 80, 80)), excerpt=""),),
+            )
+            return AuditResultItem(classification="原件图形检查", item="x", priority="P0", status=status, suggestions=f"{status}:{'附件' if attachments else '完整'}", evidence=evidence)
+
+        return fake
+
+    for status in ("PASS", "NG", "UNABLE"):
+        monkeypatch.setattr("audit.engine.checkers.document_visual_checks.fixture_visual_check", result(status))
+        assert run(clause_of("L09", 1), path).status == status
+        assert run(clause_of("L09", 3), path).status == status
+    assert run(clause_of("L09", 2), path).status == "UNABLE"
+
+
+def test_a_visual_technical_failure_is_an_execution_error(tmp_path, converted, monkeypatch):
+    path = pdf_with_text(tmp_path / "fixture.pdf", "检具认可报告")
+    converted["error"] = "native_table_unconfirmed"
+    monkeypatch.setattr(
+        "audit.engine.checkers.document_visual_checks.fixture_visual_check",
+        lambda agent, index, *, attachments: AuditResultItem(classification="x", item="x", priority="P0", status="ERR", suggestions="原件图形读取发生技术错误，未作业务判断。"),
+    )
+
+    assert run(clause_of("L09", 1), path).status == "ERR"
+
+
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+# L10
+# ══════════════════════════════════════════════════════════════════════════════════════════════════
+
+TOOLING_HEADERS = [
+    "工艺类型",
+    "一级分总成零件名称",
+    "分总成组件或分序模具名称",
+    "模具制造供应商",
+    "模具存放地点",
+    "零件质量评估",
+    "模具分供方及实物VS 数据&标准验收",
+    "模具量产性能评估",
+    "模具维保评估",
+    "模具设计尺寸",
+    "实物照片",
+    "实物确认(有/无)",
+]
+
+
+def tooling_row(**changes: object) -> list[object]:
+    row: dict[str, object] = {
+        "工艺类型": "注塑",
+        "一级分总成零件名称": "管",
+        "分总成组件或分序模具名称": "盖",
+        "模具制造供应商": "模具厂",
+        "模具存放地点": "仓库",
+        "零件质量评估": "OK",
+        "模具分供方及实物VS 数据&标准验收": "OK",
+        "模具量产性能评估": "OK",
+        "模具维保评估": "OK",
+        "模具设计尺寸": "100×30×5",
+        "实物照片": None,
+        "实物确认(有/无)": "有",
+    }
+    row.update(changes)
+    return [row[name] for name in TOOLING_HEADERS]
+
+
+def tooling(rows: list[list[object]] | None = None, *, photo: bool = True, supplier: object = "继峰", signed: bool = True) -> Workbook:
+    """A 模具验收报告 sheet: supplier and date on row 1, the table header on row 4, rows from row 5, 编制/审核 below."""
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "模具验收报告"
+    sheet["A1"], sheet["D1"], sheet["H1"], sheet["L1"] = "零件供应商名称\n (Supplier name)", supplier, "提交日期\n (Submit date)", date(2025, 8, 27)
+    sheet.merge_cells("A1:C1")
+    sheet.merge_cells("H1:K1")
+    for column, title in enumerate(TOOLING_HEADERS, 1):
+        sheet.cell(4, column, title)
+    data = rows if rows is not None else [tooling_row()]
+    for index, row in enumerate(data, 5):
+        for column, value in enumerate(row, 1):
+            sheet.cell(index, column, value)
+    last = 5 + len(data) + 1
+    sheet.cell(last, 1, "编制Edit：")
+    sheet.cell(last, 4, "审核Check：")
+    if signed:
+        sheet.cell(last, 2, "张三")
+        sheet.cell(last, 5, "李四")
+    if photo:
+        sheet.add_image(picture(), "K5")
+    return workbook
+
+
+@pytest.mark.parametrize("number", range(1, 7))
+def test_a_complete_tooling_report_passes_every_clause(tmp_path, number):
+    item = check(tmp_path, tooling(), "L10", number)
+
+    assert item.status == "PASS", item.suggestions
+
+
+@pytest.mark.parametrize(("supplier", "expected"), [("继峰", "PASS"), ("/", "PASS"), ("NA", "PASS"), (None, "NG")])
+def test_tooling_header_fields_are_filled(tmp_path, supplier, expected):
+    item = check(tmp_path, tooling(supplier=supplier), "L10", 1)
+
+    assert item.status == expected, item.suggestions
+
+
+def test_a_missing_tooling_header_label_is_ng(tmp_path):
+    workbook = tooling()
+    workbook.active["H1"] = None
+
+    item = check(tmp_path, workbook, "L10", 1)
+
+    assert item.status == "NG" and "提交日期" in item.suggestions
+
+
+@pytest.mark.parametrize(("value", "expected"), [("OK", "PASS"), ("/", "PASS"), ("NA", "PASS"), (None, "NG")])
+def test_tooling_process_rows_need_every_assessment_column(tmp_path, value, expected):
+    item = check(tmp_path, tooling([tooling_row(模具维保评估=value)]), "L10", 2)
+
+    assert item.status == expected, item.suggestions
+
+
+def test_a_template_prompt_row_is_not_checked_and_a_blank_process_ends_the_table(tmp_path):
+    rows = [tooling_row(), tooling_row(工艺类型="请填写", 模具维保评估=None), [None] * 12, tooling_row(模具维保评估=None)]
+
+    assert check(tmp_path, tooling(rows), "L10", 2).status == "PASS"
+
+
+def test_a_tooling_sheet_with_no_process_row_is_ng(tmp_path):
+    item = check(tmp_path, tooling([]), "L10", 2)
+
+    assert item.status == "NG" and "工艺类型" in item.suggestions
+
+
+def test_a_missing_tooling_column_is_ng(tmp_path):
+    workbook = tooling()
+    workbook.active["J4"] = None
+
+    item = check(tmp_path, workbook, "L10", 3)
+
+    assert item.status == "NG" and "模具设计尺寸" in item.suggestions
+
+
+@pytest.mark.parametrize(
+    ("second_size", "expected"),
+    [("1000*300*5", "NG"), ("1000×300×5", "PASS"), ("1000 × 300.5 × 5", "PASS"), ("1000×300×5mm", "NG"), ("1000x300x5", "NG"), (None, "NG")],
+)
+def test_a_merged_tooling_process_checks_every_filled_row(tmp_path, second_size, expected):
+    rows = [tooling_row(), tooling_row(工艺类型=None, 模具设计尺寸=second_size), [None] * 12]
+    workbook = tooling(rows)
+    workbook.active.merge_cells("A5:A7")
+
+    item = check(tmp_path, workbook, "L10", 3)
+
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize(("anchor", "expected"), [("K5", "PASS"), ("K9", "PASS"), ("A5", "NG"), (None, "NG")])
+def test_tooling_photos_must_sit_under_the_photo_column(tmp_path, anchor, expected):
+    workbook = tooling(photo=False)
+    if anchor:
+        workbook.active.add_image(picture(), anchor)
+
+    item = check(tmp_path, workbook, "L10", 4)
+
+    assert item.status == expected, item.suggestions
+
+
+@pytest.mark.parametrize("with_pictures", [False, True])
+def test_tooling_signature_pictures_count(tmp_path, with_pictures):
+    workbook = tooling(signed=False, photo=False)
+    last = 7
+    if with_pictures:
+        workbook.active.add_image(picture(), f"B{last}")
+        workbook.active.add_image(picture(), f"E{last}")
+
+    assert check(tmp_path, workbook, "L10", 5).status == ("PASS" if with_pictures else "NG")
+
+
+def test_a_template_prompt_is_not_a_signature(tmp_path):
+    workbook = tooling(signed=False, photo=False)
+    workbook.active["B7"], workbook.active["E7"] = "合作伙伴模具管理部门-签名", "合作伙伴模具管理部门负责人-签名"
+
+    assert check(tmp_path, workbook, "L10", 5).status == "NG"
+
+
+def test_a_missing_signature_label_is_ng(tmp_path):
+    workbook = tooling()
+    workbook.active["D7"] = None
+
+    item = check(tmp_path, workbook, "L10", 5)
+
+    assert item.status == "NG" and "审核" in item.suggestions
+
+
+@pytest.mark.parametrize(("value", "expected"), [("有", "PASS"), ("无", "PASS"), (" 有 ", "PASS"), ("是", "NG"), ("有（见图）", "NG"), (None, "NG")])
+def test_tooling_object_confirmation_is_yes_or_no(tmp_path, value, expected):
+    item = check(tmp_path, tooling([tooling_row(**{"实物确认(有/无)": value})]), "L10", 6)
+
+    assert item.status == expected, item.suggestions
+
+
+def test_an_unlabelled_row_with_content_is_checked_and_the_signature_row_ends_the_table(tmp_path):
+    rows = [tooling_row(), tooling_row(工艺类型=None, **{"实物确认(有/无)": None})]
+
+    assert check(tmp_path, tooling(rows), "L10", 6).status == "NG"
+    assert check(tmp_path, tooling([tooling_row()]), "L10", 6, name="ok.xlsx").status == "PASS"

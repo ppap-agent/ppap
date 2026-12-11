@@ -37,8 +37,7 @@ def test_pdf_conversion_uses_actual_values_and_releases_temporary_files_before_r
         assert enable_cache is True
         return ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted), str(auxiliary)])
 
-    monkeypatch.setattr("audit.checker_lib.li.pdf_agent.convert_pdf_to_excel_auto", convert)
-    monkeypatch.setattr("audit.checker_lib.nio.pdf_agent.convert_pdf_to_excel_auto", convert)
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     rules = RuleInput(
         rule_id="confirmed-supplier-rules",
         type="材料、产品及分供方清单",
@@ -127,8 +126,7 @@ def test_psw_facts_are_read_directly_through_ocr_configuration(tmp_path, monkeyp
             ]
         return output
 
-    monkeypatch.setattr("audit.checker_lib.li.pdf_agent.convert_pdf_to_excel_auto", convert)
-    monkeypatch.setattr("audit.checker_lib.nio.pdf_agent.convert_pdf_to_excel_auto", convert)
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", read)
     monkeypatch.setattr("documents.ai.run_json", lambda *a, **k: pytest.fail("PSW images must not enter text LLM"))
     rules = RuleInput(

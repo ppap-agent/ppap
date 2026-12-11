@@ -200,7 +200,7 @@ class InspectionReports:
         sources = []
         if self.doc.path.suffix.lower() != ".pdf" and self.tables.scope.workbook is not None:
             for sheet in self.tables.scope.workbook.worksheets:
-                source = evidence_source(self.doc.file_version_id, {"kind": "xlsx_range", "sheet": sheet.title, "start": "A1", "end": "A1", "fact": "worksheet_title"}, sheet.title)
+                source = evidence_source(self.doc.file_version_id, {"kind": "xlsx_range", "sheet": sheet.title, "start": "A1", "end": "A1", "fact": "worksheet_title"}, "")
                 sources.append(source)
             self.tables.reads.include(sources)
         return tuple(sources)
@@ -209,7 +209,8 @@ class InspectionReports:
         """Titles alone witness this inventory only when every worksheet identifies exactly one report kind."""
         sources = self.cite_sheet_names()
         for source in sources:
-            if sum(name in compact(source.excerpt) or english in compact(source.excerpt) for name, english in self.report_titles.items()) != 1:
+            sheet_name = getattr(source.locator, "sheet", "") or source.excerpt
+            if sum(name in compact(sheet_name) or english in compact(sheet_name) for name, english in self.report_titles.items()) != 1:
                 return ()
         return sources
 

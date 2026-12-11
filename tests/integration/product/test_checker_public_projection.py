@@ -5,48 +5,14 @@ import json
 from pathlib import Path
 
 from agent.protocol import ExecuteRequest, FrozenFile
-from audit.checker_lib.nio.excel_agent import ExcelAgent, rule
-from audit.contracts import AuditInput, RuleInput
-from audit.engine.rule_engine import RuleContext
-from audit.engine.runtime import bind_runtime
 from audit.kinds import PpapDocumentType
-from documents.contracts import ConversionArtifact
-from documents.pdf import PdfSpec
 from openpyxl import Workbook
-
-
-class PdfAudit(ExcelAgent):
-    DOC_TYPE = PpapDocumentType.PROCESS_FLOW_CHART
-    CLAUSE_BOUND_CHECKS = True
-    EXPECTED_RULE_CATEGORIES = ("转换结果",)
-    PDF_SPEC = PdfSpec()
-
-    @rule("转换结果", clause_id="P1")
-    def rule_1(self, ctx: RuleContext) -> tuple[str, str]:
-        ctx.record_execution()
-        return "PASS", "表格已读取"
 
 
 def save_workbook(path: Path, builder) -> None:
     workbook = builder()
     workbook.save(path)
     workbook.close()
-
-
-class RecordingRuntime:
-    def __init__(self, artifact: ConversionArtifact) -> None:
-        self.artifact = artifact
-        self.spec = None
-        self.doc_type = None
-
-    def convert_pdf_to_excel(self, file_ref, *, enable_cache: bool = True, spec=None, doc_type=None) -> ConversionArtifact:
-        del file_ref, enable_cache
-        self.spec = spec
-        self.doc_type = doc_type
-        return self.artifact
-
-    def load_workbook_auto(self, file_ref):
-        raise AssertionError(file_ref.location)
 
 
 def _sheet(title: str, header: list[str], row: list[str]) -> Workbook:
@@ -84,42 +50,31 @@ REVISION = "checker-test-revision"
 
 
 def test_pdf_page_keeps_a_related_file_cell(tmp_path: Path) -> None:
-    class PdfWithRelated(PdfAudit):
-        @rule("转换结果", clause_id="P1")
-        def rule_1(self, ctx: RuleContext) -> tuple[str, str]:
-            ctx.record_execution()
-            from openpyxl import load_workbook
+    import fitz
+    from audit.clauses import clause
+    from audit.contracts import EvidenceSource, GroupContextInput
+    from audit.models import ExcelCell, PdfPage
+    from audit.proofs import ClauseProof, Met
+    from documents.original import Original
 
-            opened = load_workbook(related_path)
-            try:
-                ctx.bind_workbook(opened, "related-version")
-                ctx.note_cell("特殊特性清单", 2, 2, file_version_id="related-version", excerpt="伪造摘录")
-            finally:
-                opened.close()
-            return "PASS", "已读取原件和关联清单"
+    pdf_path = tmp_path / "source.pdf"
+    with fitz.open() as document:
+        for index in range(1, 4):
+            document.new_page().insert_text((30, 30), f"Page {index} 焊接")
+        document.save(pdf_path)
 
     related_path = tmp_path / "list.xlsx"
     save_workbook(related_path, lambda: _sheet("特殊特性清单", ["特性描述", "特性值"], ["长度", "10mm"]))
-    workbook_path = tmp_path / "converted.xlsx"
-    save_workbook(workbook_path, lambda: _sheet("过程流程图", ["工序名称"], ["焊接"]))
-    artifact = ConversionArtifact(
-        success=True,
-        xlsx_path=str(workbook_path),
-        diagnostics={"pdf_v2_diagnostics": {"original_pages": [{"page": 3, "success": True, "region": [0, 12, 400, 700], "error": None}]}},
-    )
-    runtime = RecordingRuntime(artifact)
-    agent = PdfWithRelated(
-        AuditInput(audit_id="pdf-file", file_url=str(tmp_path / "source.pdf"), file_metadata={"file_version_id": "pdf-version"}),
-        RuleInput(
-            rule_id="pdf-rule",
-            type=PpapDocumentType.PROCESS_FLOW_CHART.get_type_name(),
-            rules=[{"id": "P1", "category": "转换结果", "rule_to_check": "转换后的表格"}],
-        ),
-    )
-    with bind_runtime(runtime):
-        result = agent.check(0)
 
-    assert result is not None
+    @clause("P1")
+    def check_pdf_with_related(doc: Original, batch: GroupContextInput) -> ClauseProof:
+        del batch
+        primary = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=PdfPage(page=3, region=(0, 12, 400, 700)), excerpt="焊接")
+        related = EvidenceSource(file_version_id="related-version", kind="structure", locator=ExcelCell(sheet="特殊特性清单", cell="B2"), excerpt="10mm")
+        return ClauseProof(outcomes=(Met(witnesses=(primary, related), summary="已读取原件和关联清单"),))
+
+    result = check_pdf_with_related(Original("pdf-version", pdf_path))
+
     assert result.status == "PASS"
     assert result.evidence is not None
     primary, related = result.evidence.sources
