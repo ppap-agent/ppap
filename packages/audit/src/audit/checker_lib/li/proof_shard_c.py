@@ -8,12 +8,13 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
 import fitz
 from documents.original import Original
+from documents.pdf.observations import native_form_text
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.units import pixels_to_EMU, points_to_pixels
 from openpyxl.worksheet.worksheet import Worksheet
@@ -25,8 +26,8 @@ from audit.engine.rule_engine import resolver
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
-from audit.models import EvidenceSource, ExcelCell, ExcelRange, PdfPage
-from audit.proofs import ClauseProof, Met, NonEmptyExpect, PointOutcome, ReadScope, ScopeDefect, TargetCheckpoint, Violated
+from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan, PdfPage
+from audit.proofs import ClauseProof, Met, NonEmptyExpect, PointOutcome, ReadScope, RuleGap, ScopeDefect, TargetCheckpoint, Undetermined, UnreadGap, Violated
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_pfmea_score, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
@@ -38,7 +39,6 @@ from audit.tools.carrier_proofs import (
     open_related_carriers,
     undetermined_unread,
     unique_point_id,
-    violated_conflict,
     violated_non_empty,
     violated_scope,
 )
@@ -240,9 +240,11 @@ class Proof:
     def gap(self, field: str, reason: str, *sources: EvidenceSource) -> None:
         self.outcomes.append(undetermined_unread(self.carrier, point_id=self.point(field), scope_label=field, reason=reason, sources=sources))
 
-    def fail(self, field: str, requirement: str, observation: str, *sources: EvidenceSource) -> None:
+    def fail(self, field: str, requirement: str, observation: str, *sources: EvidenceSource, scope: ReadScope | None = None) -> None:
         self.outcomes.append(
-            violated_scope(self.carrier, point_id=self.point(field), requirement=requirement, observation=observation, rule_text=self.rule_text, preferred_quotes=(field,), sources=sources)
+            violated_scope(
+                self.carrier, point_id=self.point(field), requirement=requirement, observation=observation, rule_text=self.rule_text, preferred_quotes=(field,), sources=sources, scope=scope
+            )
         )
 
     def require(self, field: str, fact: RawFact[Any], blank: Sequence[str] = DEFAULT_BLANK) -> bool:
@@ -331,6 +333,26 @@ class Sheet:
     def header(self, anchors: Mapping[str, tuple[str, ...]], *, hits: int, max_rows: int, max_cols: int, compact_match: bool = True) -> int | None:
         return resolver.find_header_row(self.ops, self.ws, keyword_map=anchors, header_hit=hits, max_row=max_rows, max_col=max_cols, compact_match=compact_match)
 
+    def original_header(self, aliases: Mapping[str, tuple[str, ...]], *, hits: int) -> int | None:
+        """Search only written cells, including header rows beyond the template's normal bounds."""
+        labels = {label_key(alias) for choices in aliases.values() for alias in choices}
+        candidates: dict[int, list[int]] = {}
+        for row, col in self.ops.iter_filled_cell_positions(self.ws, row_min=1, row_max=self.ws.max_row, col_min=1, col_max=self.ws.max_column):
+            value = label_key(self.ws.cell(row, col).value)
+            if any(label in value for label in labels):
+                candidates.setdefault(row, []).append(col)
+        best_row, best_count = None, hits - 1
+        for row, cols in candidates.items():
+            if len(cols) <= best_count:
+                continue
+            found, _ = resolver.find_columns_near_header(self.ops, self.ws, header_row=row, keyword_map=aliases, band=0, max_col=max(cols), compact_match=True)
+            count = len(set(found.values()))
+            if count > best_count:
+                best_row, best_count = row, count
+                if count == len(aliases):
+                    break
+        return best_row
+
 
 def select(carrier: CarrierWorkbook, kind: PpapDocumentType, *, history: bool = False, embedded: bool = False) -> tuple[Sheet, ...]:
     if carrier.workbook is None:
@@ -362,7 +384,8 @@ def select(carrier: CarrierWorkbook, kind: PpapDocumentType, *, history: bool = 
     if history:
         aliases, count, limits = {"修订日期": ("修订日期",)}, 1, (120, 40)
     elif kind == PFMEA:
-        aliases, count, limits = {key: PFMEA_COLUMNS[key] for key in PFMEA_ANCHORS}, 2, (120, 40)
+        aliases = {key: PFMEA_COLUMNS[key] for key in PFMEA_ANCHORS}
+        return tuple(sheet for sheet in eligible if sheet.original_header(aliases, hits=2) is not None)
     elif kind == FLOW:
         aliases, count, limits = {key: FLOW_COLUMNS[key] for key in FLOW_MAIN}, 2, (80, 80)
     else:
@@ -1113,115 +1136,144 @@ def product_special(proof: Proof, table: Detail) -> None:
             proof.met(*fact_sources(*categories))
 
 
-def flow_comparison(proof: Proof, batch: GroupContextInput, pfmea: Sheet, *, special: bool) -> None:
-    kind = FLOW.get_type_name()
-    inline = select(proof.carrier, FLOW, embedded=True)
-    with open_related_carriers(batch, proof.carrier, kind, doc_type=FLOW) as (references, missing):
-        if missing is not None:
-            if inline:
-                proof.gap("PFMEA与过程流程图比对", "工作簿内的两表比对需人工核对", pfmea.region(), inline[0].region())
+_FLOW_REVIEW = "找到过程流程图表时，两表内容的比对目前不能自动完成，判为无法判断，转人工"
+
+
+def _pdf_absence(carrier: CarrierWorkbook, terms: Sequence[str]) -> tuple[list[EvidenceSource], list[EvidenceSource]]:
+    """Only a fully read native page without any of the labels can exclude that label."""
+    checked: list[EvidenceSource] = []
+    pending: list[EvidenceSource] = []
+    with fitz.open(carrier.doc.path) as original:
+        for page in original:
+            source = EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=PdfPage(page=page.number + 1))
+            text = native_form_text(page)
+            if text is None or any(label_key(term) in label_key(text) for term in terms):
+                pending.append(source)
             else:
-                proof.outcomes.append(Violated(defect=missing.model_copy(update={"checked_versions": tuple(dict.fromkeys((proof.carrier.file_version_id, *missing.checked_versions)))})))
-            return
-        required = ("过程步骤", "特殊特性") if special else ("过程步骤",)
-        table = pfmea_detail(proof, pfmea, required, anchor="过程步骤")
-        if table is None or not require_rows(proof, table, "过程步骤"):
-            return
-        records: dict[str, list[tuple[RawFact[Any], RawFact[Any] | None]]] = {}
-        steps_complete = True
-        for row in table.rows:
-            step = table.fact(row, "过程步骤")
-            if not proof.observe("过程步骤", step):
-                steps_complete = False
-                continue
-            records.setdefault(word(raw(step)), []).append((step, proof.carrier.translate_fact(table.fact(row, "特殊特性")) if special else None))
+                checked.append(source)
+    return checked, pending
 
-        for reference in references:
-            flow_sheets = select(reference, FLOW)
-            if not flow_sheets:
-                proof.fail("过程流程图", "提供可识别的过程流程图主表", "关联文件中未找到过程流程图主表", reference.fallback_source())
-                continue
-            flow = flow_sheets[0]
-            flow_table = detail(
-                proof,
-                flow,
-                FLOW_COLUMNS,
-                ("工序号", "工序名称"),
-                header_anchors=("工序号", *FLOW_MAIN),
-                row_anchors=("工序名称",),
-                min_hits=2,
-                max_rows=80,
-                max_cols=80,
-                stops=("说明",),
-                compact_match=False,
-            )
-            if flow_table is None or not require_rows(proof, flow_table, "工序名称"):
-                continue
 
-            category_cols: tuple[int, ...] = ()
-            if special:
-                header_row = flow_table.headers["工序名称"][0]
-                category_cols = tuple(
-                    col
-                    for col in range(1, flow.ws.max_column + 1)
-                    if any("特性类别" in compact(raw(flow.cell(index, col))) for index in range(max(1, header_row - 2), min(flow.ws.max_row, header_row + 2) + 1))
-                )
-                if not category_cols:
-                    proof.fail("特性类别", "在过程流程图中设置特性类别列", "过程流程图缺少特性类别列", reference.translate_source(flow_table.area))
-                    continue
-            seen: set[str] = set()
-            flow_complete = True
-            for row in flow_table.rows:
-                step = flow_table.fact(row, "工序名称")
-                step_sources = tuple(reference.translate_source(source) for source in fact_sources(step))
-                if isinstance(step, Unread):
-                    proof.gap("工序名称", step.reason, *step_sources)
-                    flow_complete = False
-                    continue
-                name = word(raw(step))
-                seen.add(name)
-                categories = tuple(reference.translate_fact(flow.cell(row, col)) for col in category_cols)
-                marks = tuple(fact for fact in categories if compact(raw(fact)).lower() in FLOW_GZ)
-                for category in categories:
-                    if isinstance(category, Unread):
-                        proof.gap("特性类别", category.reason, *fact_sources(category))
-                if special and not marks:
-                    proof.met(*step_sources)
-                    continue
-                matches = records.get(name, [])
-                if not matches:
-                    if steps_complete:
-                        proof.fail("过程步骤", "PFMEA应包含流程图中的对应工序", f"PFMEA缺少流程图中的工序“{name}”", table.area, *step_sources)
-                    continue
-                proof.met(*step_sources, *fact_sources(matches[0][0]))
-                for mark in marks:
-                    expected = compact(raw(mark)).lower().strip("[]【】")
-                    candidates = tuple(candidate for _, candidate in matches if candidate is not None)
-                    matched = tuple(fact for fact in candidates if compact(raw(fact)).lower().strip("[]【】") == expected)
-                    if matched:
-                        proof.met(*fact_sources(*matched), *(reference.translate_source(source) for source in fact_sources(mark)))
-                        continue
-                    if not candidates or not proof.observe("特殊特性", *candidates):
-                        continue
-                    mine = next((fact for fact in candidates if word(raw(fact))), None)
-                    if mine is None:
-                        proof.fail("特殊特性", "PFMEA对应步骤须填写流程图标出的特殊特性", "对应步骤的特殊特性格均为空白", *fact_sources(*candidates, mark), *step_sources)
-                        continue
-                    proof.outcomes.append(
-                        violated_conflict(
-                            point_id=proof.point("特殊特性"),
-                            field="特殊特性",
-                            left_role="PFMEA",
-                            right_role="过程流程图",
-                            left_value=word(raw(mine)),
-                            right_value=word(raw(mark)),
-                            left_source=fact_sources(mine)[0],
-                            right_source=fact_sources(mark)[0],
-                            extra_sources=tuple(dict.fromkeys((*step_sources, *fact_sources(*(candidate for candidate in candidates if candidate is not mine))))),
+def _flow_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Sheet, tuple[EvidenceSource, ...]], ...]:
+    if carrier.source_format in {"xlsx", "xlsm", "xls"}:
+        return tuple((sheet, ()) for sheet in select(carrier, FLOW, embedded=True))
+    # A converted workbook's sheet tabs do not name the original table.
+    if carrier.workbook is None or carrier.source_format == "pdf" and not any("流程图" in label_key(text) or "flow" in label_key(text) for text in carrier.page_texts()):
+        return ()
+    found = []
+    for ws in carrier.workbook.worksheets:
+        sheet = Sheet(carrier, ws)
+        for row, col in sheet.ops.iter_filled_cell_positions(ws, row_min=1, row_max=ws.max_row, col_min=1, col_max=ws.max_column):
+            value = word(ws.cell(row, col).value)
+            if not value:
+                continue
+            # The printed form title can precede the header. References in body rows do not establish the table identity.
+            if re.fullmatch(r"(?:过程|工艺)?流程图(?:[（(].+[）)])?|(?:process\s+)?flow(?:\s*(?:chart|diagram))?", value, re.IGNORECASE):
+                fact = carrier.translate_fact(sheet.cell(row, col))
+                if isinstance(fact, Read):
+                    found.append((sheet, (fact.source,)))
+            break
+    return tuple(found)
+
+
+def _comparison_headers(proof: Proof, sheet: Sheet, aliases: Mapping[str, tuple[str, ...]], required: Sequence[str]) -> tuple[EvidenceSource, ...]:
+    """Bind column labels, independently of the data rows that the frozen clause sends for review."""
+    rows, cols = sheet.ws.max_row, sheet.ws.max_column
+    header = sheet.original_header(aliases, hits=1)
+    found: dict[str, tuple[int, int]] = {}
+    if header is not None:
+        found, _ = resolver.find_columns_near_header(sheet.ops, sheet.ws, header_row=header, keyword_map=aliases, band=2, max_col=cols, compact_match=True)
+    sources: list[EvidenceSource] = []
+    for field in required:
+        if field in found:
+            fact = sheet.carrier.translate_fact(sheet.cell(*found[field]))
+            if proof.observe(field, fact):
+                sources.extend(fact_sources(fact))
+            continue
+        start, end = (max(1, header - 2), min(rows, header + 2)) if header else (1, rows)
+        region = sheet_region(sheet.carrier, sheet.ws, start, end)
+        search = [region]
+        known = False
+        if sheet.carrier.source_format in {"xlsx", "xlsm", "xls"}:
+            try:
+                known = resolve(sheet.carrier.doc.snapshot, region.locator).known
+            except ValueError:
+                pass
+        elif sheet.carrier.source_format == "pdf":
+            checked, pending = _pdf_absence(sheet.carrier, aliases[field])
+            known, search = bool(checked) and not pending, pending or checked
+        if known:
+            proof.fail(field, f"“{sheet.ws.title}”表设置“{field}”列", f"明细表头缺少“{field}”列", *search)
+        else:
+            proof.gap(field, f"“{sheet.ws.title}”表头尚未读全，无法确认是否有“{field}”列", *(sheet.carrier.translate_source(source, unread=True) for source in search))
+    return tuple(sources) if len(sources) == len(required) else ()
+
+
+def flow_comparison(proof: Proof, batch: GroupContextInput, *, special: bool) -> None:
+    required = ("过程步骤", "特殊特性") if special else ("过程步骤",)
+    sheets = select(proof.carrier, PFMEA)
+    target_headers: tuple[EvidenceSource, ...] = ()
+    if len(sheets) == 1:
+        target_headers = _comparison_headers(proof, sheets[0], PFMEA_COLUMNS, required)
+        proof.met(*target_headers)
+    elif proof.carrier.source_format in {"xlsx", "xlsm", "xls"}:
+        proof.fail("PFMEA表", "提供一张可识别的可见PFMEA表", f"找到{len(sheets)}张PFMEA表", *(sheet.region() for sheet in sheets))
+    else:
+        proof.gap("PFMEA表", "原件无法确认唯一的可见PFMEA表", proof.carrier.fallback_source())
+    flow_fields = ("工序号", "工序名称", "特性类别") if special else ("工序号", "工序名称")
+    question = (
+        "请按工序名称找到 PFMEA 中对应的过程步骤，核对流程图特性类别为【G】或【Z】的各行与 PFMEA 的特殊特性标记是否一致。" if special else "请核对过程流程图中的工序名称与 PFMEA 中的过程步骤是否一致。"
+    )
+
+    def review(sheets: Sequence[tuple[Sheet, tuple[EvidenceSource, ...]]]) -> None:
+        for flow, title_sources in sheets:
+            headers = _comparison_headers(proof, flow, {**FLOW_COLUMNS, "特性类别": ("特性类别",)}, flow_fields)
+            if target_headers and headers:
+                proof.outcomes.append(
+                    Undetermined(
+                        gap=RuleGap(
+                            point_id=proof.point("PFMEA与过程流程图比对"),
+                            mode="review",
+                            rule_quote=_FLOW_REVIEW,
+                            question=question,
+                            sources=(*target_headers, *title_sources, *headers),
                         )
                     )
-            if not special and flow_complete:
-                area = reference.translate_source(flow_table.area)
-                for name, matches in records.items():
-                    if name not in seen:
-                        proof.fail("工序名称", "过程流程图应包含PFMEA的对应步骤", f"过程流程图缺少PFMEA中的步骤“{name}”", area, *fact_sources(matches[0][0]))
+                )
+
+    if inline := _flow_sheets(proof.carrier):
+        review(inline)
+        return
+    with ExitStack() as stack:
+        try:
+            references, outcome = stack.enter_context(open_related_carriers(batch, proof.carrier, FLOW, identifies=lambda carrier: bool(_flow_sheets(carrier))))
+        except UnreadableOriginal as exc:
+            if not any(isinstance(point, Violated) for point in proof.outcomes):
+                raise
+            proof.outcomes.append(Undetermined(gap=UnreadGap(point_id=proof.point("过程流程图表"), scope_label="所提交的关联流程图表", reason=str(exc))))
+            return
+        if isinstance(outcome, Undetermined):
+            proof.outcomes.append(outcome)
+        flows = tuple(flow for carrier in references for flow in _flow_sheets(carrier))
+        if flows:
+            review(flows)
+        elif not isinstance(outcome, Undetermined):
+            carriers = (proof.carrier, *references)
+            checked: list[EvidenceSource] = []
+            pending: list[EvidenceSource] = []
+            for carrier in carriers:
+                if carrier.source_format == "pdf":
+                    excluded, remaining = _pdf_absence(carrier, ("流程图", "flow"))
+                    checked.extend(excluded)
+                    pending.extend(remaining)
+                else:
+                    source = EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=FileSpan())
+                    if carrier.source_format in {"xlsx", "xlsm", "xls"} and carrier.issue is None:
+                        checked.append(source)
+                    else:
+                        pending.append(source)
+            if pending:
+                proof.gap("过程流程图表", "原件中仍有区域未能确认表格名称，需人工核实是否有过程流程图表。", *pending)
+            else:
+                scope = ReadScope(total=len(checked), checked=len(checked), searched_sources=tuple(checked))
+                proof.fail("过程流程图表", "提供名称含“流程图”或“flow”的可见过程流程图表", "已核对原件的可见工作表或全部原页，未找到过程流程图表", *checked, scope=scope)

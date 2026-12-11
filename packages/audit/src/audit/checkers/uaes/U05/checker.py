@@ -1394,7 +1394,9 @@ def clause_5(read: MsaFacts) -> ClauseProof:
     if other:
         reported = "、".join(str(value) for value, _ in other)
         question = f"文件自带要求行的阈值为{reported}，与{_CG_MINIMUM.lower}不同，登记冲突交客户裁决。该阈值是否取代{_CG_MINIMUM.lower}作为本条判定标准？"
-        outcomes.append(Undetermined(gap=RuleGap(point_id="requirement-threshold", rule_quote=CG_CONFLICT, question=question, sources=tuple(dict.fromkeys(source for _, source in other)))))
+        outcomes.append(
+            Undetermined(gap=RuleGap(mode="review", point_id="requirement-threshold", rule_quote=CG_CONFLICT, question=question, sources=tuple(dict.fromkeys(source for _, source in other))))
+        )
     for cg, cgk, where, sources in groups:
         pair = {"Cg": cg, "Cgk": cgk}
         absent = [label for label, value in pair.items() if value is None]

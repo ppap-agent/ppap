@@ -197,6 +197,21 @@ def test_a_counterpart_of_another_submitted_part_is_not_associated_and_an_unread
     assert not _status(untyped, "S04")
 
 
+def test_unknown_type_and_classifier_failure_never_assign_a_material_defect():
+    rows = [
+        file("unknown", "附件甲.xlsx", state="unmatched", gaps=["matching_document_type_required"], doc_type=None),
+        file("failed", "附件乙.xlsx", state="failed", gaps=["document_classification_failed"], doc_type=None),
+    ]
+    report = precheck_task({"customer_preference": "UAES", "files": rows})
+    unknown, failed = report["blocks"]
+    assert [(item["file_version_id"], item["code"], item["responsibility"]) for item in (unknown, failed)] == [
+        ("unknown", "B03", "待确认"),
+        ("failed", "B03", "解析侧"),
+    ]
+    assert "核实文件类型" in unknown["action"]
+    assert "重新识别" in failed["action"]
+
+
 def test_the_counterpart_graph_is_the_one_ppap_00_a_registers():
     from pathlib import Path
 

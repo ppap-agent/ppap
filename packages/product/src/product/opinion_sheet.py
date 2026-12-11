@@ -38,7 +38,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from documents.diagnostic_actions import diagnostic_is_complete
+from documents.diagnostic_actions import SQE_ACTIONS, diagnostic_is_complete
 from documents.location import location_label
 
 from product.customers import by_key, find, type_names
@@ -409,7 +409,7 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
             gaps = [
                 action
                 for action in actions
-                if action.get("action_kind") in {"reread", "clarify", "blocked"}
+                if action.get("action_kind") in SQE_ACTIONS
                 and action.get("kind") not in {"diagnostic_unavailable", "execution_failed"}
                 and not (action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and _owner(owners, action) is not None)
             ]

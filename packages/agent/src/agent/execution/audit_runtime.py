@@ -18,14 +18,13 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from types import MappingProxyType, ModuleType
+from types import ModuleType
 from typing import Any
 from uuid import uuid4
 
-from audit.checker_core import ExecutionSnapshot, FrozenTarget, checker_digest, clause_ids, proof_text_reader, validate_results
+from audit.checker_core import ExecutionSnapshot, checker_digest, proof_text_reader, validate_results
 from audit.clauses import Clause
 from audit.contracts import AuditInput, AuditResultItem, EvidenceDiagnostic, EvidenceSource, ExecutionDiagnostic, GroupContextInput, RuleInput, UnavailableSourceError, proof_result_fields
 from audit.engine.runtime import bind_clause_deadline, bind_runtime
@@ -44,21 +43,6 @@ class AuditRunError(RuntimeError):
 
 class ClauseTimeout(BaseException):
     """Escape legacy catch-all Exception fallbacks without retrying a check."""
-
-
-@dataclass
-class CheckerContext:
-    snapshot: ExecutionSnapshot
-    target: FrozenTarget
-    clause_id: str
-    audit_file: AuditInput
-    rule: RuleInput
-    group_context: GroupContextInput
-    sources: Mapping[str, bytes]
-    paths: Mapping[str, Path]
-    runtime: CheckerRuntime
-    cache: dict[Any, Any]
-    on_close: Callable[[Any], None]
 
 
 @contextlib.contextmanager
@@ -215,9 +199,7 @@ def run_audit(
     if set(programs) != expected or any(checker_digest(files) != digest for digest, files in programs.items()):
         raise AuditRunError("checker_program_digest_mismatch")
     runtime = runtime or CheckerRuntime(allow_model_tools=True)
-    cache: dict[Any, Any] = {}
     loaded_programs: dict[str, dict[str, ModuleType]] = {}
-    closeables: list[Any] = []
     page_sizes: dict[str, list[tuple[float, float]]] = {}
     findings: list[dict[str, Any]] = []
     coverage: list[dict[str, Any]] = []
@@ -308,23 +290,11 @@ def run_audit(
                         # Share immutable reads across sibling clauses, but release the document at the target boundary.
                         original = Original(target.file_version_id, paths[target.file_version_id])
                         source_format = paths[target.file_version_id].suffix.lower().lstrip(".")
-                        for clause in clause_ids(target.rules):
+                        for rule_row in target.rules["rules"]:
+                            clause = rule_row["id"]
                             selected_entrypoint = target.binding.entrypoints.get(clause)
                             if selected_entrypoint is None:
                                 continue
-                            context = CheckerContext(
-                                snapshot,
-                                target,
-                                clause,
-                                audits[target.file_version_id],
-                                rules[target.file_version_id],
-                                group,
-                                MappingProxyType(dict(sources)),
-                                MappingProxyType(paths),
-                                runtime,
-                                cache,
-                                closeables.append,
-                            )
                             remaining = target_deadline + runtime.paused_seconds - paused - time.monotonic()
                             if remaining <= 0:
                                 results.append(_evidence_references(_error(clause, "ERR", "checker_target_timeout_external_usage_unknown"), target.file_version_id))
@@ -335,7 +305,6 @@ def run_audit(
                                     check = entrypoints[selected_entrypoint]
                                     if check.identifier != clause:
                                         raise AuditRunError("checker_clause_binding_mismatch")
-                                    rule_row = next(row for row in context.rule.rules if row["id"] == clause)
                                     item = check(original, group, category=rule_row.get("category") or "规则审核", priority=rule_row.get("priority") or "P0")
                                 if item is None:
                                     item = _error(clause, "ERR", "checker_missing_result")
@@ -377,11 +346,6 @@ def run_audit(
             if "request_id" in locals():
                 tracker.cleanup_request(request_id)
                 tracker.set_current_request_id(previous_request)
-            for item in reversed(closeables):
-                close = getattr(item, "close", None)
-                if callable(close):
-                    with contextlib.suppress(Exception):
-                        close()
             runtime.close()
 
 

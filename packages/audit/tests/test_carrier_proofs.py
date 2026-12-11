@@ -13,6 +13,8 @@ from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.clauses import PreparedProof, clause, clause_rule_text, quote_clause, rebind_clause
 from audit.contracts import AuditInput, GroupContextInput, RuleInput
+from audit.kinds import PpapDocumentType
+from audit.proofs import SupplyDefect, Violated
 from audit.tools.audit_ir import Read, check_equals, check_in_bounds, check_in_set
 from audit.tools.carrier_proofs import (
     DOCX_TABLE_FORMATS,
@@ -314,15 +316,15 @@ def test_related_carriers_supply_defect_equals_and_conflict_verify(tmp_path: Pat
     doc = Original("cp", target_path)
     empty_batch = GroupContextInput(by_audit_id={"cp": AuditInput(audit_id="cp", file_url=str(target_path))})
     with open_carrier_workbook(doc) as carrier:
-        with open_related_carriers(empty_batch, carrier, "过程流程图") as (related, missing):
-            assert related == () and missing is not None and missing.mode == "missing"
+        with open_related_carriers(empty_batch, carrier, PpapDocumentType.PROCESS_FLOW_CHART) as (related, missing):
+            assert related == () and isinstance(missing, Violated) and isinstance(missing.defect, SupplyDefect) and missing.defect.mode == "missing"
 
         ref_input = AuditInput(audit_id="pfd", file_url=str(ref_path))
         full_batch = GroupContextInput(
             by_audit_id={"cp": AuditInput(audit_id="cp", file_url=str(target_path)), "pfd": ref_input},
             by_doc_type={"过程流程图": [ref_input]},
         )
-        with open_related_carriers(full_batch, carrier, "过程流程图") as (related, missing):
+        with open_related_carriers(full_batch, carrier, PpapDocumentType.PROCESS_FLOW_CHART) as (related, missing):
             assert missing is None and len(related) == 1
             cp_fields, _ = carrier.bind_fields(carrier.workbook.active, {"零件号": FieldBindSpec(("零件号",))})
             pfd_fields, _ = related[0].bind_fields(related[0].workbook.active, {"零件号": FieldBindSpec(("零件号",))})

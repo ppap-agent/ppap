@@ -25,11 +25,11 @@ from audit.checker_lib.uaes.resources.material_list import PART_NUMBER, SIGNATUR
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import read_visual_fields, transcribe_field
 from audit.clauses import Finish
-from audit.contracts import EvidenceSource, GroupContextInput
+from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
-from audit.tools.batch import original_name, version_of
+from audit.tools.batch import original_name, unidentified_files, version_of
 from audit.tools.compare import compact
 from audit.tools.read import evidence_source
 from audit.tools.scan_transcription import TRANSCRIBED
@@ -471,18 +471,13 @@ def stated_identity(path: str) -> dict[str, list[tuple[str, dict[str, Any]]]]:
     return found
 
 
-def untyped_drawings(batch: Any, own: str, *, read_image, witness, cache: dict) -> tuple[list[Any], list[str]]:
+def untyped_drawings(batch: GroupContextInput | None, own: str, *, read_image, witness, cache: dict) -> tuple[list[tuple[AuditInput, list]], list[str]]:
     """Same-round originals of no recognised type (a comparison file included) that are drawings, as PCE:6 finds them:
     one whose page shows a drawing title block is a drawing, a titled parts list throughout is not; the places of any
     other one stay listed as unresolved, since it cannot be ruled out as a drawing."""
-    if batch is None:
-        return [], []
-    typed = {item.audit_id for items in batch.by_doc_type.values() for item in items}
-    drawings: list[Any] = []
+    drawings = []
     unresolved: list[str] = []
-    for item in batch.by_audit_id.values():
-        if item.audit_id == own or item.audit_id in typed:
-            continue
+    for item in unidentified_files(batch, own):
         try:
             pages = drawing_pages(item, read_image=read_image, witness=witness, cache=cache, until_drawing=True)
         except ReadAbort as stop:
@@ -491,7 +486,7 @@ def untyped_drawings(batch: Any, own: str, *, read_image, witness, cache: dict) 
             pages = [{"kind": "unknown", "where": stop.message}]
         kinds = {page["kind"] for page in pages}
         if "drawing" in kinds:
-            drawings.append(item)
+            drawings.append((item, pages))
         elif kinds != {"parts_list"}:
             unresolved.extend(page["where"] for page in pages if page["kind"] == "unknown")
     return drawings, unresolved

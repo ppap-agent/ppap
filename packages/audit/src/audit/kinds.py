@@ -6,6 +6,12 @@ from dataclasses import dataclass
 from enum import Enum
 from urllib.parse import unquote
 
+from audit.tools.compare import compact
+
+
+def unidentified_type(kind: str | None) -> bool:
+    return compact(kind) in {"", "unknown", "未知", "未知类型"}
+
 
 class PpapDocumentType(Enum):
     """

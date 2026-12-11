@@ -4,7 +4,7 @@ from fractions import Fraction
 import pytest
 from audit.checker_core import ProofChecker, verify_fact_answer_proof
 from audit.clauses import clause
-from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
+from audit.contracts import AuditInput, EvidenceSource, GroupContextInput, proof_result_fields
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion, fingerprint
 from audit.models import ExcelCell
 from audit.proofs import (
@@ -466,6 +466,21 @@ def test_rule_and_blocked_gaps_remain_structured():
     }
     assert check_proof(proof).ok
     assert check_proof(ClauseProof(outcomes=(Undetermined(gap=rule_gap.model_copy(update={"rule_quote": "未冻结条文"})),))).errors == ("rule_quote_not_in_clause",)
+
+
+def test_only_an_undefined_criterion_becomes_a_rule_clarification():
+    source = cell("OP10")
+    quote = "找到过程流程图表时，由人工核对。"
+    review = RuleGap(mode="review", point_id="flow", rule_quote=quote, question="请核对两表中的 OP10。", sources=(source,))
+    proof = ClauseProof(outcomes=(Undetermined(gap=review),))
+    assert ProofChecker.verify_clause_proof(proof, target_version="target", allowed_versions=VERSIONS, rule_text=quote).ok
+    fields = proof_result_fields(proof, source_format="xlsx", clause_id="L07:3")
+    assert fields["status"] == "UNABLE" and fields["clarifications"] == []
+    assert fields["suggestions"] == "本项需人工核对，请核对两表中的 OP10。"
+    historical = RuleGap.model_validate({key: value for key, value in review.model_dump().items() if key != "mode"})
+    assert historical.mode == "clarify"
+    fields = proof_result_fields(ClauseProof(outcomes=(Undetermined(gap=historical),)), source_format="xlsx", clause_id="L07:3")
+    assert fields["clarifications"] == [historical.to_clarification_candidate(clause_id="L07:3")]
 
 
 def test_false_answer_activates_only_frozen_and_verified_defects():

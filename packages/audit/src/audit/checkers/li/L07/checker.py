@@ -60,8 +60,7 @@ def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
 def clause_3(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     with open_process_workbook(doc, doc_type=PFMEA) as carrier:
         proof = Proof(carrier, frozen_text(doc, batch, "L07:3"))
-        if sheet := first_sheet(proof, PFMEA, unique=True):
-            flow_comparison(proof, batch, sheet, special=False)
+        flow_comparison(proof, batch, special=False)
         return proof.finish()
 
 
@@ -87,8 +86,7 @@ def clause_4(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
 def clause_5(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     with open_process_workbook(doc, doc_type=PFMEA) as carrier:
         proof = Proof(carrier, frozen_text(doc, batch, "L07:5"))
-        if sheet := first_sheet(proof, PFMEA, unique=True):
-            flow_comparison(proof, batch, sheet, special=True)
+        flow_comparison(proof, batch, special=True)
         return proof.finish()
 
 

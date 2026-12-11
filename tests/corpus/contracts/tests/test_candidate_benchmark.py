@@ -1,10 +1,14 @@
 """A benchmark is resubmitted from its originals and submission roles alone, and every row keeps a place in the comparison."""
 
 import json
+from collections import Counter
 from pathlib import Path
 
-from corpus_contracts.benchmark_diff import category, main
+import pytest
+from corpus_contracts import candidate_run
+from corpus_contracts.benchmark_diff import BLOCKED, INCOMPLETE, NO_TARGET, READY, batch_recognition, category, compare, main
 from corpus_contracts.candidate_run import benchmark_batches
+from corpus_contracts.uaes_samples import Batch
 
 BENCHMARK = Path(__file__).resolve().parents[4] / "assets/uaes/rulebook/v1.0/candidates/m4/benchmark"
 
@@ -48,11 +52,17 @@ def test_cli_compares_selected_rows_even_when_their_batch_has_no_output(tmp_path
     write_jsonl("expected-rows.jsonl", expected)
     write_jsonl("reference-judgments.jsonl", [{**row, "verdict": "PASS", "reason": "reference"} for row in expected])
     write_jsonl("file-inventory.jsonl", [{"batch": batch, "file": "plan.xlsx", "document_type": "CP", "expected_role": "target"} for batch in ("first", "second")])
-    run = write_jsonl("run.jsonl", [{"kind": "finding", "batch": a[0], "source": a[1], "clause": a[2], "status": "PASS", "reason": "observed"}])
+    run = write_jsonl(
+        "run.jsonl",
+        [
+            {"kind": "recognition", "batch": a[0], "source": a[1], "state": "matched"},
+            {"kind": "finding", "batch": a[0], "source": a[1], "clause": a[2], "status": "PASS", "reason": "observed"},
+        ],
+    )
     selected = write_jsonl("selected.jsonl", [a, b])
 
     for name, options, wanted in [
-        ("selected", ["--rows", str(selected)], {a: "一致", b: "没有输出"}),
+        ("selected", ["--rows", str(selected)], {a: "一致", b: INCOMPLETE}),
         ("default", [], {a: "一致", c: "没有输出"}),
     ]:
         out = tmp_path / name
@@ -62,4 +72,61 @@ def test_cli_compares_selected_rows_even_when_their_batch_has_no_output(tmp_path
         assert {(row["batch"], row["file"], row["clause"]): row["category"] for row in rows} == wanted
         assert sum(row["program"] is not None for row in rows) == 1
         counts = json.loads((out / "summary.json").read_text(encoding="utf-8"))["summary"]
-        assert {label: count for label, count in counts.items() if count} == {"一致": 1, "没有输出": 1}
+        assert {label: count for label, count in counts.items() if count} == Counter(wanted.values())
+
+
+@pytest.mark.parametrize(("state", "wanted"), [("reference", READY), ("unmatched", READY), ("failed", BLOCKED), ("invalid", BLOCKED), (None, INCOMPLETE)])
+def test_recognition_of_every_submitted_or_reference_file_is_needed(state, wanted):
+    assert batch_recognition(["matched", state]) == wanted
+    assert batch_recognition(["unmatched", "reference"]) == NO_TARGET
+
+
+@pytest.mark.parametrize("legacy", [True, False], ids=["archived-findings", "current-candidate"])
+def test_a_failed_comparison_file_does_not_turn_a_trial_into_an_accepted_supply_defect(tmp_path, monkeypatch, capsys, legacy):
+    def write(name, rows):
+        path = tmp_path / name
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return path
+
+    target, reference = "plan.xlsx", "drawing.pdf"
+    selected = {"batch": "submitted", "file": target, "clause": "CP:6"}
+    write("expected-rows.jsonl", [selected])
+    write("reference-judgments.jsonl", [{**selected, "verdict": "NG", "reason": "independent reference"}])
+    write(
+        "file-inventory.jsonl",
+        [
+            {"batch": "submitted", "file": target, "document_type": "CP", "expected_role": "target", "submission_role": "submitted"},
+            {"batch": "submitted", "file": reference, "document_type": None, "expected_role": "reference", "submission_role": "reference"},
+        ],
+    )
+    receipts = [
+        {"kind": "recognition", "state": "matched", "source": target, "document_type": "T11", "notices": []},
+        {"kind": "recognition", "state": "failed", "source": reference, "document_type": None, "notices": ["document_classification_failed"]},
+    ]
+    trial = {"kind": "finding", "source": target, "clause": "CP:6", "status": "NG", "reason": "drawing missing from trial"}
+    if legacy:
+        captured = [{**row, "batch": "submitted"} for row in [*receipts, trial]]
+    else:
+        batch = Batch("opaque", (tmp_path / target,), references=(tmp_path / reference,))
+        monkeypatch.setattr(candidate_run, "REPO_ROOT", tmp_path)
+        monkeypatch.setattr(candidate_run, "benchmark_batches", lambda _: [("submitted", batch)])
+        monkeypatch.setattr(candidate_run, "run_batch", lambda *_args: [*receipts, trial])
+        leaf = BENCHMARK.parents[6] / "packages/audit/src/audit/checkers/uaes/U08"
+        assert candidate_run.main([str(leaf), "--benchmark", str(tmp_path), "--json"]) == 0
+        captured = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert {row["kind"] for row in captured} == {"recognition", "checker_trial"}
+    report = compare(tmp_path, [write("run.jsonl", captured)])
+    assert report["batches"] == {"submitted": BLOCKED}
+    assert report["summary"][BLOCKED] == 1 and report["summary"]["一致"] == 0
+    assert report["checker_summary"]["一致"] == 1
+    (row,) = report["rows"]
+    assert row["program"] is None and row["program_reason"] == ""
+    assert row["checker_trial"] == {"status": "NG", "reason": trial["reason"], "category": "一致"}
+
+    # Combining different candidate leaves is valid only when they ran with the same selected files and roles.
+    same_attempt = write("other-leaf.jsonl", [{**r, "batch": "submitted"} for r in receipts])
+    assert compare(tmp_path, [tmp_path / "run.jsonl", same_attempt])["rows"] == [row]
+    retry = [receipts[0], {**receipts[1], "state": "reference", "notices": []}]
+    rerecognized = write("new-attempt.jsonl", [{**r, "batch": "submitted"} for r in retry])
+    with pytest.raises(ValueError, match="同批识别回执不同"):
+        compare(tmp_path, [tmp_path / "run.jsonl", rerecognized])

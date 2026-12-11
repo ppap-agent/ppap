@@ -268,14 +268,14 @@ def _compare_flow(proof: Proof, batch: GroupContextInput, *, special: bool) -> C
         if not references:
             return proof.finish()
         reference = references[0]
-        if flow_sheet(reference) is None:
+        if (flow_ws := flow_sheet(reference)) is None:
             proof.miss("缺少过程流程图，请补充", file_source(reference))
             return proof.finish()
-        if pfmea_sheet(carrier) is None:
+        if (pfmea_ws := pfmea_sheet(carrier)) is None:
             proof.miss("缺少PFMEA，请补充")
             return proof.finish()
-        flow = cross_rows(reference, PFMEA_FLOW_FIELDS, ("operation_name",))
-        pfmea = cross_rows(carrier, PFMEA_SELF_FIELDS, ("process_step",))
+        flow = cross_rows(reference, PFMEA_FLOW_FIELDS, ("operation_name",), sheets=(flow_ws,))
+        pfmea = cross_rows(carrier, PFMEA_SELF_FIELDS, ("process_step",), sheets=(pfmea_ws,))
         valid_flow = require_cross_rows(proof, flow, "过程流程图", reference)
         valid_pfmea = require_cross_rows(proof, pfmea, "PFMEA", carrier)
         if valid_flow and valid_pfmea:

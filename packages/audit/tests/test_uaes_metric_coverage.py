@@ -242,6 +242,31 @@ def test_unread_submitted_plan_or_drawing_is_not_a_missing_one(tmp_path):
     assert unknown_source.status == "UNABLE" and not found(unknown_source, SupplyDefect)
 
 
+@pytest.mark.parametrize(("role", "expected"), [("Unknown", "UNABLE"), ("未知类型", "UNABLE"), ("控制计划", "NA")])
+def test_readable_unclassified_peer_keeps_the_drawing_requirement_open(tmp_path, role, expected):
+    path = source(tmp_path / "report.xlsx", {"能力认证报告": report()})
+    peer = source(tmp_path / "peer.xlsx", {"附页": [["记录"]]})
+    result = complete_key_agreement(path, audit_batch(**{role: peer}))
+    assert result.status == expected
+    assert not found(result, SupplyDefect)
+
+
+@pytest.mark.parametrize(("lines", "expected"), [(("Parts list", "Index/PO"), "NA"), (("Drawing", "Part number: Valve-X", "Designation: Valve"), "UNABLE")])
+def test_an_unclassified_pdf_is_read_for_its_own_role(tmp_path, lines, expected):
+    path = source(tmp_path / "report.xlsx", {"能力认证报告": report()})
+    peer = tmp_path / "ref.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        for index, line in enumerate(lines):
+            page.insert_text((40, 50 + index * 28), line)
+        pdf.save(peer)
+    result = complete_key_agreement(path, audit_batch(未知=peer))
+    assert result.status == expected
+    assert any(source.file_version_id == peer.stem for source in result.proof.cited_sources())
+    if expected == "UNABLE":
+        assert {point.point_id for point in result.proof.proof_points()} == {"drawing-items"}
+
+
 def test_native_study_cites_measured_index_not_only_the_directory(tmp_path):
     location = source(
         tmp_path / "renamed.xlsx",

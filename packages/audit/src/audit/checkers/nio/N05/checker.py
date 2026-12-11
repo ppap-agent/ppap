@@ -278,9 +278,16 @@ def clause_9(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
         with related(proof, batch, SCL, single=False) as references:
             if not references:
                 return proof.finish()
-            flow = cross_rows(carrier, PFD_CHARACTERISTIC_FIELDS, tuple(PFD_CHARACTERISTIC_FIELDS))
-            if not require_cross_rows(proof, flow, "过程流程图", carrier):
+            sheets = workbook(carrier).worksheets
+            current = [s for s in sheets if not any(mark in s.title.casefold() for mark in ("备份", "归档", "backup", "archive"))]
+            flow = cross_rows(carrier, PFD_CHARACTERISTIC_FIELDS, tuple(PFD_CHARACTERISTIC_FIELDS), sheets=current)
+            if flow.table_header is None and len(current) != len(sheets):
+                flow = cross_rows(carrier, PFD_CHARACTERISTIC_FIELDS, tuple(PFD_CHARACTERISTIC_FIELDS), sheets=sheets)
+            if not require_cross_rows(proof, flow, "过程流程图", carrier) or flow.table_header is None:
                 return proof.finish()
+            flow_sheet, header_end = flow.table_header
+            cover_names = {normalize_key(title) for title in (*FLOW_NAMES, "封面", "Cover", "Cover Sheet")}
+            covers = [s for s in current if s != flow_sheet and s.sheet_state == "visible" and (normalize_key(s.title) in cover_names or "封面" in s.title)]
             pfd_keys: set[str] = set()
             for row in flow.rows:
                 for role, label in (("product", "产品"), ("process", "过程")):
@@ -294,9 +301,9 @@ def clause_9(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
                 if sheet is None:
                     proof.miss("缺少特殊特性清单，请补充", file_source(reference))
                     continue
-                if not part_identity(proof, reference, workbook(carrier).worksheets, workbook(reference).worksheets):
+                if not part_identity(proof, reference, (flow_sheet,), (sheet,), left_header_end=header_end, left_cover=covers[0] if len(covers) == 1 else None):
                     continue
-                table = cross_rows(reference, PFD_SCL_FIELDS, tuple(PFD_SCL_FIELDS))
+                table = cross_rows(reference, PFD_SCL_FIELDS, tuple(PFD_SCL_FIELDS), sheets=(sheet,))
                 tables.append(table)
                 if not require_cross_rows(proof, table, "特殊特性清单", reference):
                     continue

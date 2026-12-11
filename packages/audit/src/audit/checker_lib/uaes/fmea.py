@@ -25,11 +25,11 @@ from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
-from audit.contracts import EvidenceSource, UnavailableSourceError
+from audit.contracts import AuditInput, EvidenceSource, UnavailableSourceError
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel
-from audit.tools.batch import original_name, version_of
+from audit.tools.batch import has_unavailable_counterpart, original_name, unidentified_files, version_of
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, labelled_values
 from audit.tools.row_fields import header_rows
@@ -529,23 +529,11 @@ class Rows(TableRead):
 
     def require_readable(self, kinds: tuple[str, ...]) -> None:
         """A provided but unreadable original of the wanted type, or of an unknown type, may be the counterpart."""
-        from audit.kinds import PpapDocumentType
+        if self.batch and has_unavailable_counterpart(self.batch, kinds, customer="UAES"):
+            raise UnavailableSourceError("当前批次有已提供但无法读取的关联资料，尚不能排除所需对端。")
 
-        for kind in self.batch.unavailable_files.values() if self.batch else ():
-            if (
-                not kind
-                or compact(kind) in {"unknown", "未知", "未知类型"}
-                or kind in kinds
-                or any(PpapDocumentType.from_string(kind) == PpapDocumentType.from_string(want) != PpapDocumentType.UNKNOWN for want in kinds)
-            ):
-                raise UnavailableSourceError("当前批次有已提供但无法读取的关联资料，尚不能排除所需对端。")
-
-    def untyped(self) -> list[Any]:
-        """Same-round originals without a frozen type: they can be neither counted nor excluded as a counterpart."""
-        if self.batch is None:
-            return []
-        typed = {item.audit_id for items in self.batch.by_doc_type.values() for item in items}
-        return [item for item in self.batch.by_audit_id.values() if item.audit_id != self.target.audit_id and item.audit_id not in typed]
+    def untyped(self) -> list[AuditInput]:
+        return unidentified_files(self.batch, self.target.audit_id)
 
     def lesson_citation(self, ctx: RuleContext):
         # The clause looks in the header, appendices, change history and revision notes; a failure item's
@@ -931,7 +919,7 @@ class Rows(TableRead):
                 drawn.extend(pictured)
         return kept, drawn
 
-    def pfd_operations(self, ctx: RuleContext) -> tuple[list[tuple[str, str, str, str]], list[str], list[Exception]]:
+    def pfd_operations(self, ctx: RuleContext, pfds: list[AuditInput]) -> tuple[list[tuple[str, str, str, str]], list[str], list[Exception]]:
         """(step, description, file, product characteristic) of every same-round PFD operation, and the PFDs not read.
 
         A flow chart table has a step column and an operation description column with the activity symbol lanes
@@ -939,7 +927,7 @@ class Rows(TableRead):
         from fitz import FileDataError
 
         operations, unread, errors = [], [], []
-        for item in self.batch_files("过程流程图"):
+        for item in pfds:
             name = original_name(item)
             if str(item.file_url).lower().endswith(".pdf"):
                 try:

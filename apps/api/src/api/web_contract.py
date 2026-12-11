@@ -871,7 +871,7 @@ class AuditDiagnosticAction(TypedDict):
 
     point_id: str
     kind: str
-    action_kind: Literal["complete_field", "verify", "blocked", "supply", "reread", "clarify"]
+    action_kind: Literal["complete_field", "verify", "blocked", "supply", "reread", "clarify", "review"]
     problem: str
     fix: str
     instruction: str

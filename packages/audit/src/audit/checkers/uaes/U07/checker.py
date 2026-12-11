@@ -50,7 +50,7 @@ from audit.engine.rule_engine.context import unable as incomplete
 from audit.models import FileSpan
 from audit.proofs import BoundsCriterion, ClauseProof, Defect, Met, NotApplicable, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
 from audit.tools.audit_ir import Read, check_bounds
-from audit.tools.batch import original_name
+from audit.tools.batch import has_unavailable_counterpart, original_name, related_files
 from audit.tools.compare import any_of, same_unique
 from audit.tools.relations import matching_rows
 
@@ -924,12 +924,16 @@ def cover_by_number_and_name(read: Rows) -> ClauseProof:
 
 def _cover_by_number_and_name(read: Rows) -> ClauseProof:
     ctx = read.scope
-    pfds = read.batch_files("过程流程图")
+    flow_types = ("过程流程图", "PFD")
+    pfds = related_files(read.batch, read.target.audit_id, flow_types, customer="UAES")
+    pending_flow = read.untyped() or has_unavailable_counterpart(read.batch, flow_types, customer="UAES")
     if not pfds:
-        if unknown := read.untyped():
-            raise incomplete(f"同批次没有已识别的过程流程图，另有{len(unknown)}份原件类型未识别，尚不能确认是否提交了PFD，需人工复核。")
+        if pending_flow:
+            raise incomplete("同批次有类型或内容尚未核实的冻结原件，尚不能确认是否提交了过程流程图，需人工复核。")
         return ClauseProof(outcomes=(NotApplicable(basis="同批次未提交过程流程图（PFD），缺件只在包级计一次。"),), scope=ReadScope(total=1, checked=1))
-    operations, pfd_gaps, pfd_errors = read.pfd_operations(ctx)
+    operations, pfd_gaps, pfd_errors = read.pfd_operations(ctx, pfds)
+    if pending_flow:
+        pfd_gaps.append("尚有冻结原件未定类或不能读取，无法核实其中是否有其它过程流程图及主工序。")
     if pfd_errors and not operations:
         raise pfd_errors[0]
     if pfd_gaps and not operations:

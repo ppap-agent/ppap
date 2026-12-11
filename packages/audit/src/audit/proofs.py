@@ -476,6 +476,7 @@ class ScopeDefect(Artifact):
 
 
 class RuleGap(Artifact):
+    mode: Literal["clarify", "review"] = "clarify"
     kind: Literal["rule_gap"] = "rule_gap"
     point_id: _Text
     merge_scope: MergeScope = "clause"
@@ -641,7 +642,7 @@ def _outcome_reason(outcome: PointOutcome) -> str:
         if isinstance(gap, UnreadGap):
             return f"尚未核实{gap.scope_label}，{gap.reason}"
         if isinstance(gap, RuleGap):
-            return f"条文待澄清，{gap.question}"
+            return f"本项需人工核对，{gap.question}" if gap.mode == "review" else f"条文待澄清，{gap.question}"
         return f"待条款 {gap.dependency_clause_id} 的检查点 {gap.dependency_point_id} 完成后再判断"
     defect = outcome.defect
     if isinstance(defect, SupplyDefect):

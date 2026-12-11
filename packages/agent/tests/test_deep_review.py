@@ -518,6 +518,15 @@ def test_a_verified_ng_correction_projects_a_diagnostic_action(tmp_path, monkeyp
     assert (actions[0]["problem"], actions[0]["fix"]) == ("“工序代码”没有填写", "需要：“工序代码”填写实际内容。")
 
 
+def test_deep_review_cannot_assign_a_manual_decision_the_program_never_declared(tmp_path, monkeypatch):
+    snapshot, sources, spec, suite = build(checker_code=legacy_checker("PASS"), rule_a="参考文件须有有效签字")
+    gap = {"kind": "rule_gap", "mode": "review", "point_id": "signature", "rule_quote": "有效签字", "question": "请 SQE 决定是否接受此签字。", "sources": [pdf_source("签字：张三")]}
+    controlled_pi(monkeypatch, correct_first([{"kind": "undetermined", "gap": gap}]))
+    item = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
+    assert item.status == "PASS"
+    assert item.locator["semantic"]["deep_review"]["rejection"] == "unbound_review_obligation"
+
+
 @pytest.mark.parametrize(
     ("program_status", "gap"),
     [
