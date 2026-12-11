@@ -368,3 +368,37 @@ def test_a_dimension_conflict_does_not_discharge_another_unread_tolerance(tmp_pa
     dropped = proof.model_copy(update={"outcomes": tuple(o for o in proof.outcomes if not isinstance(o, Undetermined))})
     assert dropped.status == "NG"
     assert not ProofChecker.verify_clause_proof(dropped, **params).ok
+
+
+@pytest.mark.parametrize(("unclear", "gap_id"), [(None, "specification-unread:2"), ("待定", "specification:2")])
+def test_drawing_number_inventory_keeps_the_conflict_and_unread_tolerance_of_shared_numbers(tmp_path, monkeypatch, unclear, gap_id):
+    report = original(tmp_path)
+    book = load_workbook(report)
+    sheet = book["尺寸报告"]
+    sheet.insert_rows(4, 2)
+    for row, number in [(4, 2), (5, 4)]:
+        for col, value in enumerate([number, "8±0.1", 8, 8.1, 7.9, "OK"], 1):
+            sheet.cell(row, col, value)
+    book.save(report)
+    book.close()
+
+    result, drawing = drawing_comparison(tmp_path, monkeypatch, "10±0.5", report, unclear, "6±0.1")
+    assert result.status == "NG"
+    proof = result.proof
+    points_by_id = {point.point_id: point for point in proof.proof_points()}
+    assert set(points_by_id) == {"missing-drawing-index:4", "missing-report-index:3", "specification:1", gap_id}
+    missing_on_drawing = points_by_id["missing-drawing-index:4"].sources
+    assert (missing_on_drawing[0].locator.cell, missing_on_drawing[0].excerpt, missing_on_drawing[1].file_version_id) == ("A5", "4", "drawing")
+    missing_on_report = points_by_id["missing-report-index:3"].sources
+    assert missing_on_report[0].excerpt == "3：6±0.1"
+    assert [source.locator.cell for source in missing_on_report[1:]] == ["A3", "A4", "A5"]
+    conflict = points_by_id["specification:1"]
+    assert isinstance(conflict, ConflictDefect)
+    assert (conflict.left_value, conflict.left_source.file_version_id, conflict.right_value, conflict.right_source.locator.cell) == ("10±0.5", "drawing", "10±0.2", "B3")
+    unread = points_by_id[gap_id]
+    assert isinstance(unread, UnreadGap) and unread.sources[-1].locator.cell == "B4"
+    paths = {report.name: report, "drawing": drawing}
+    checked = ProofChecker.verify_clause_proof(
+        proof, target_version=report.name, allowed_versions=paths, rule_text=rule_text("IR:4"), text_reader=_proof_text_reader(paths), field_criteria=clause_4.field_criteria
+    )
+    assert checked.ok, checked.errors

@@ -798,6 +798,39 @@ def test_a_schema_2_proof_point_reaches_the_pdf_through_the_same_projection():
         assert "补齐审核项" not in remediation
 
 
+def test_each_conflict_in_a_clause_names_only_its_own_two_original_cells():
+    source = report_source()
+    source["originals"]["list"] = "特性清单.xlsx"
+    check = source["audit"]["checks"][0]
+    points, evidence = [], []
+    for operation, row in (("OP10", 2), ("OP20", 5)):
+        left = {"file_version_id": "version-one", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "工序", "cell": f"B{row}"}, "excerpt": "3"}
+        right = {"file_version_id": "list", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "样本", "cell": f"K{row}"}, "excerpt": "5"}
+        evidence.extend((left, right))
+        points.append(
+            {
+                "kind": "conflict_defect",
+                "point_id": f"数量:{operation}",
+                "field": "样本数量",
+                "left_role": "报告",
+                "right_role": "清单",
+                "left_value": "3",
+                "right_value": "5",
+                "left_source": left,
+                "right_source": right,
+            }
+        )
+    check["evidence"] = evidence
+    check["finding"]["locator"] = {"semantic": {"diagnostic_schema_version": "2", "proof_points": points}}
+    with pymupdf.open(stream=render_audit_pdf(source), filetype="pdf") as document:
+        remediation = _chapter("".join(_pages(document)), "七、整改建议汇总")
+    first, second = [detail.split("建议截止日", 1)[0] for detail in remediation.split("整改要点：")[1:]]
+    for detail, own, other in ((first, 2, 5), (second, 5, 2)):
+        assert f"尺寸检验报告.xlsx·工作表「工序」B{own}" in detail and f"特性清单.xlsx·工作表「样本」K{own}" in detail
+        assert f"工序」B{other}" not in detail and f"样本」K{other}" not in detail
+        assert "相关证据位置" not in detail
+
+
 def test_unknown_structured_type_does_not_create_a_supplier_edit_or_erase_ng():
     source = report_source()
     check = source["audit"]["checks"][0]

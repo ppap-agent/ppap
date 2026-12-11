@@ -44,7 +44,7 @@ from audit.proofs import (
     ValueComparison,
     Violated,
 )
-from audit.tools.audit_ir import Read
+from audit.tools.audit_ir import Read, Unread
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, related_files, version_of
 from audit.tools.compare import any_of, compact, same_unique
 from documents.table.address import ref
@@ -668,9 +668,7 @@ def clause_4(inspection: InspectionReports) -> ClauseProof:
                             )
                         outcomes.append(Violated(defect=defect))
                 return proof(inspection, outcomes, (f"气泡图标题栏写“{drawing.part}／{drawing.name}”，与本报告“{part}／{name}”不一致",))
-            items = {}
-            requirement_sites: dict[str, EvidenceSource] = {}
-            index_sites: dict[str, EvidenceSource] = {}
+            items: dict[str, tuple[EvidenceSource, Read[str]]] = {}
             complete = True
             for report in inspection.reports("尺寸报告"):
                 for row in report.rows:
@@ -678,11 +676,10 @@ def clause_4(inspection: InspectionReports) -> ClauseProof:
                     if not index or index in items:
                         complete = False
                         continue
+                    index_site = inspection.tables.cite(report.sheet, row.row_index, row.columns["尺寸报告序号"].header_col)
+                    spec_site = inspection.tables.cite(report.sheet, row.row_index, row.columns["尺寸报告要求"].header_col)
                     value = row.value("尺寸报告要求")
-                    for field in ("尺寸报告序号", "尺寸报告要求"):
-                        site = inspection.tables.cite(report.sheet, row.row_index, row.columns[field].header_col)
-                        (requirement_sites if field == "尺寸报告要求" else index_sites)[index] = site
-                    items[index] = str(value).strip() if value is not None else ""
+                    items[index] = index_site, Read(str(value).strip() if value is not None else "", spec_site)
                 if any(
                     any(term in str(cell.value()) for term in ("形位", "几何公差", "基准", "datum", "GD&T"))
                     for cell in report.sheet.scan_non_empty(row_min=report.header, row_max=report.header, col_min=1, col_max=report.sheet.ws.max_column)
@@ -690,59 +687,60 @@ def clause_4(inspection: InspectionReports) -> ClauseProof:
                     # Other declared specification fields must not disappear in the combined inscription.
                     complete = False
             if complete and items and not inspection.tables.limitation:
-                absent = set(items) - set(drawing.entries)
-                extra = set(drawing.entries) - set(items)
-                if absent or extra:
-                    outcomes = []
-                    for key in sorted(absent):
-                        outcomes.append(
-                            Violated(
-                                defect=scope_defect(
-                                    inspection,
-                                    point_id=f"missing-drawing-index:{key}",
-                                    requirement=f"气泡图上有与报告{key}号尺寸对应的{key}号气泡",
-                                    observation=f"报告有{key}号尺寸，气泡图上没有{key}号气泡",
-                                    rule_quote=BUBBLE_MISSING_INDEX,
-                                    sources=(index_sites[key], *drawing.pages),
-                                )
-                            )
-                        )
-                    for key in sorted(extra):
-                        outcomes.append(
-                            Violated(
-                                defect=scope_defect(
-                                    inspection,
-                                    point_id=f"missing-report-index:{key}",
-                                    requirement=f"报告中有与{key}号气泡对应的{key}号尺寸项",
-                                    observation=f"气泡图有{key}号气泡，报告中没有{key}号尺寸项",
-                                    rule_quote=REPORT_MISSING_INDEX,
-                                    sources=(drawing.entry_sites.get(key), *index_sites.values()) if key in drawing.entry_sites else drawing.pages,
-                                )
-                            )
-                        )
-                    return proof(
-                        inspection, outcomes, (f"气泡图与 ISIR 未闭环（共{len(absent) + len(extra)}个缺号）：图上缺{'、'.join(sorted(absent)) or '无'}；报告缺{'、'.join(sorted(extra)) or '无'}",)
-                    )
-                relations = []
+                absent = sorted(items.keys() - drawing.entries.keys())
+                extra = sorted(drawing.entries.keys() - items.keys())
                 outcomes = []
+                notes = []
+                for key in absent:
+                    outcomes.append(
+                        Violated(
+                            defect=scope_defect(
+                                inspection,
+                                point_id=f"missing-drawing-index:{key}",
+                                requirement=f"气泡图上有与报告{key}号尺寸对应的{key}号气泡",
+                                observation=f"报告有{key}号尺寸，气泡图上没有{key}号气泡",
+                                rule_quote=BUBBLE_MISSING_INDEX,
+                                sources=(items[key][0], *drawing.pages),
+                            )
+                        )
+                    )
+                for key in extra:
+                    outcomes.append(
+                        Violated(
+                            defect=scope_defect(
+                                inspection,
+                                point_id=f"missing-report-index:{key}",
+                                requirement=f"报告中有与{key}号气泡对应的{key}号尺寸项",
+                                observation=f"气泡图有{key}号气泡，报告中没有{key}号尺寸项",
+                                rule_quote=REPORT_MISSING_INDEX,
+                                sources=(drawing.entries[key].source, *(source for source, _ in items.values())),
+                            )
+                        )
+                    )
+                if absent or extra:
+                    notes.append(f"气泡图与 ISIR 未闭环（共{len(absent) + len(extra)}个缺号）：图上缺{'、'.join(absent) or '无'}；报告缺{'、'.join(extra) or '无'}")
+                relations = []
                 mismatches = []
-                for key, reported in items.items():
+                for key, (_, reported) in items.items():
+                    if key not in drawing.entries:
+                        continue
                     inscription = drawing.entries[key]
-                    pair = sites(drawing.entry_sites.get(key), requirement_sites[key])
                     field = f"{key}号尺寸要求"
-                    if not inscription or not reported or len(pair) != 2 or not stated(inscription, pair[0]) or not stated(reported, pair[1]):
+                    pair = sites(inscription.source, reported.source)
+                    if isinstance(inscription, Unread) or not reported.raw or not stated(inscription.raw, inscription.source) or not stated(reported.raw, reported.source):
                         outcomes.append(gap(f"specification-unread:{key}", field, f"{field}在报告或气泡图上未能定位到两端原值，无法比对", pair))
                         continue
-                    relation = BUBBLE_SPEC_COMPARISON.checkpoint(f"specification:{key}", field, left=Read(inscription, pair[0], inline_label=key), right=Read(reported, pair[1]))
+                    relation = BUBBLE_SPEC_COMPARISON.checkpoint(f"specification:{key}", field, left=inscription, right=reported)
                     relations.append(relation)
                     same = relation.evaluate()
                     if same is None:
                         outcomes.append(gap(relation.point_id, field, f"{field}在报告或气泡图上未能完整读出，无法比对", pair))
                     elif not same:
-                        mismatches.append(f"{key}：报告“{reported}”，图纸“{inscription}”")
+                        mismatches.append(f"{key}：报告“{reported.raw}”，图纸“{inscription.raw}”")
                         outcomes.append(Violated(defect=relation.violation()))
                 if outcomes:
-                    notes = ("同号尺寸的名义值或单边公差不同：" + "；".join(mismatches),) if mismatches else ()
+                    if mismatches:
+                        notes.append("同号尺寸的名义值或单边公差不同：" + "；".join(mismatches))
                     conclusion = proof(inspection, outcomes, notes)
                 else:
                     conclusion = met(

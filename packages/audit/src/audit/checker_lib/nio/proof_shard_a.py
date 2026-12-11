@@ -16,9 +16,8 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text
 from audit.contracts import GroupContextInput
-from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
-from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
+from audit.models import EvidenceSource, ExcelCell, ExcelRange
 from audit.proofs import ClauseProof, InSetExpect, PointOutcome, ReadScope, TargetCheckpoint, is_blank_token
 from audit.tools.audit_ir import RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
@@ -305,28 +304,8 @@ class ClauseEvidence:
     _ids: set[str] = field(default_factory=set)
     target_checks: list[TargetCheckpoint] = field(default_factory=list)
 
-    def _scope_sources(self, sources: Sequence[EvidenceSource]) -> tuple[EvidenceSource, ...]:
-        translated = []
-        for source in sources:
-            original = self.carrier.translate_source(source)
-            locator = original.locator
-            if isinstance(locator, ExcelRange):
-                first_row, first_col = coordinate_to_tuple(locator.start)
-                last_row, last_col = coordinate_to_tuple(locator.end)
-                # The host checks short ranges cell by cell. A range containing
-                # an unrelated unread cell still identifies the file under review.
-                if (last_row - first_row + 1) * (last_col - first_col + 1) <= 4096:
-                    try:
-                        known = resolve(self.carrier.doc.snapshot, locator).known
-                    except ValueError:
-                        known = False
-                    if not known:
-                        original = EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=FileSpan())
-            translated.append(original)
-        return tuple(dict.fromkeys(translated))
-
     def gap(self, field: str, reason: str, sources: Sequence[EvidenceSource] = ()) -> None:
-        self.outcomes.append(undetermined_unread(self.carrier, point_id=unique_point_id(self._ids, field), scope_label=field, reason=reason, sources=self._scope_sources(sources)))
+        self.outcomes.append(undetermined_unread(self.carrier, point_id=unique_point_id(self._ids, field), scope_label=field, reason=reason, sources=sources))
 
     def unread(self, field: str, fact: Fact) -> bool:
         if not isinstance(fact, Unread):
@@ -336,9 +315,7 @@ class ClauseEvidence:
 
     def fail(self, field: str, requirement: str, observation: str, sources: Sequence[EvidenceSource], *, scope: ReadScope | None = None) -> None:
         self.outcomes.append(
-            violated_scope(
-                self.carrier, point_id=unique_point_id(self._ids, field), requirement=requirement, observation=observation, rule_text=self.rule_text, sources=self._scope_sources(sources), scope=scope
-            )
+            violated_scope(self.carrier, point_id=unique_point_id(self._ids, field), requirement=requirement, observation=observation, rule_text=self.rule_text, sources=sources, scope=scope)
         )
 
     def missing(self, field: str, observation: str, sources: Sequence[EvidenceSource], *, labels: Sequence[str] = ()) -> None:

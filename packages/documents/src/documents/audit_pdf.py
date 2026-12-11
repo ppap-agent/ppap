@@ -313,18 +313,19 @@ def _remediation_items(source: dict) -> list[dict]:
             found["level"] = level  # The shared point takes the most urgent level among its problems.
         found["basis"].append(basis)
         found["self_check"].append(self_check)
-        # These positions support the clause, not necessarily the fix. Leave the grouping key and priority alone.
-        found["related"][basis] = tuple(dict.fromkeys(p for p in places if p != found["location"]))
+        related = found["related"].setdefault(basis, [])
+        related.extend(place for place in places if place != found["location"] and place not in related)
 
     for number, check in _failed(source["audit"]):
         rule = check["rule_item"]
         label = f"第 {number} 项 · 审核项 {rule['id']}（{rule['category']}）"
-        places = tuple(_located_evidence(source, check))
+        semantic = ((check.get("finding") or {}).get("locator") or {}).get("semantic") or {}
+        legacy_places = None if semantic.get("diagnostic_schema_version") == "2" else tuple(_located_evidence(source, check))
         for action, identity, location in _ng_actions(source, check):
             self_check = f"已写明{identity[2]}" if identity[0] == "missing_required_field" else label + "已满足"
             if identity[0] == "diagnostic":
                 self_check = "已核对原件和条文要求；结论以复验为准"
-            add(_level(check), location, action, label, self_check, identity, places)
+            add(_level(check), location, action, label, self_check, identity, (location,) if legacy_places is None else legacy_places)
     for warning in _warnings(source):
         basis, self_check = f"预检 {warning['code']} {warning['title']}", f"预检 {warning['code']}「{warning['title']}」不再出现"
         # For precheck, the upstream warning owns the action. Its problem

@@ -90,7 +90,9 @@ def test_pages_repeating_one_header_row_continue_one_table_after_a_different_for
 
 
 def test_unresolved_graphic_control_cell_does_not_hide_plain_row_without_spc(tmp_path):
+    from audit.checker_core import proof_text_reader
     from audit.checkers.uaes.U08.checker import clause_5
+    from audit.models import PdfCell, PdfPage
 
     path = tmp_path / "control-plan.pdf"
     with fitz.open() as document:
@@ -114,6 +116,15 @@ def test_unresolved_graphic_control_cell_does_not_hide_plain_row_without_spc(tmp
     item = clause_5(Original("cp-proof", path))
     assert item.status == "NG"
     proof = verified(item, Original("cp-proof", path))
-    assert any(isinstance(point, ScopeDefect) for point in proof.proof_points())
+    defect, gap = proof.proof_points()
+    assert isinstance(defect, ScopeDefect) and isinstance(gap, UnreadGap)
+    assert {(source.locator.page, source.locator.row, source.locator.column, source.excerpt) for source in defect.sources if isinstance(source.locator, PdfCell)} == {
+        (1, 3, column, value) for column, value in enumerate(rows[1], 1)
+    }
+    (unread,) = gap.sources
+    assert unread.locator == PdfPage(page=1, region=(770, 140, 895, 180)) and not unread.excerpt
+    rule = next(clause.text for clause in preset_rule("UAES", "U08").clauses if clause.id == "CP:5")
+    checked = ProofChecker.verify_clause_proof(proof, target_version="cp-proof", allowed_versions={"cp-proof"}, rule_text=rule, text_reader=proof_text_reader({"cp-proof": path}))
+    assert checked.ok, checked.errors
     assert "其中1行" in item.suggestions and "另有待核实项" in item.suggestions
     assert any(source.excerpt == "卡尺检查" and source.file_version_id == "cp-proof" for source in item.evidence.sources)

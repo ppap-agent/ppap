@@ -479,6 +479,8 @@ def detail(
         for name in missing:
             proof.fail(name, f"在明细表中提供“{name}”列", f"明细表缺少“{name}”列", region)
         return None
+    if not row_anchors:
+        return Detail(sheet, headers, (), sheet.region(header))
     anchor_names = [name for name in row_anchors if name in headers]
     if first:
         anchor_names = anchor_names[:1]
@@ -646,7 +648,7 @@ def control_detail(proof: Proof, sheet: Sheet, required: Sequence[str], *, ancho
     )
 
 
-def pfmea_detail(proof: Proof, sheet: Sheet, required: Sequence[str], *, anchor: str) -> Detail | None:
+def pfmea_detail(proof: Proof, sheet: Sheet, required: Sequence[str], *, anchor: str | None = None) -> Detail | None:
     candidates = tuple(dict.fromkeys((*PFMEA_ANCHORS, *required)))
     return detail(
         proof,
@@ -654,7 +656,7 @@ def pfmea_detail(proof: Proof, sheet: Sheet, required: Sequence[str], *, anchor:
         PFMEA_COLUMNS,
         required,
         header_anchors=candidates,
-        row_anchors=(anchor,),
+        row_anchors=(anchor,) if anchor else (),
         max_rows=120,
         max_cols=40,
         blank_streak=200,
@@ -723,17 +725,20 @@ def pfmea_dates(proof: Proof, fields: Mapping[str, RawFact[Any]], history: Sheet
 def check_scores(proof: Proof, sheet: Sheet, formula: PfmeaScoreFormula) -> None:
     severity = formula.maximum
     field, score = ("失效影响", "严重度") if severity else ("现行探测控制", "探测度")
-    table = pfmea_detail(proof, sheet, (field, score), anchor=field)
-    if table is None or not require_rows(proof, table, field):
+    table = pfmea_detail(proof, sheet, (field, score))
+    if table is None:
         return
     requirement = "为三个维度逐一填写括号内的严重度分值" if severity else "在每个探测措施后填写括号内的探测度分值"
-    for row in table.rows:
-        details, rating = (proof.carrier.translate_fact(table.fact(row, name)) for name in (field, score))
+    found = False
+    for row, details, rating in proof.carrier.score_rows(sheet.ws, table.headers[field], table.headers[score]):
+        if isinstance(details, Read) and not word(details.raw):
+            continue
+        found = True
+        if not proof.observe(field, details):
+            continue
         required = check_scalar(rating, RATING_REQUIRED, field=score, point_id=proof.point(f"{score}-{row}-填写"), rule_quote=quote_clause(proof.rule_text, score))
         proof.outcomes.extend(required.outcomes)
         proof.target_checks.extend(required.target_checks)
-        if not proof.observe(field, details):
-            continue
         values, _ = formula.scores(word(raw(details)))
         if not values:
             proof.fail(field, requirement, f"“{field}”未逐项填写括号内的分值", *fact_sources(details))
@@ -745,6 +750,8 @@ def check_scores(proof: Proof, sheet: Sheet, formula: PfmeaScoreFormula) -> None
             checked = check_pfmea_score(rating, operands, point_id=proof.point(f"{score}-{row}"), field=score, rule_quote=quote_clause(proof.rule_text, score))
             proof.outcomes.extend(checked.outcomes)
             proof.target_checks.extend(checked.target_checks)
+    if not found:
+        proof.fail(field, f"填写至少一行“{field}”", f"没有“{field}”有内容的数据行", table.area)
 
 
 def connector_rows(

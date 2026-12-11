@@ -63,20 +63,6 @@ def is_blank(raw: object, tokens: Sequence[str] = ()) -> bool:
     return is_blank_token(raw, blank_tokens=tokens)
 
 
-def merge_scopes(*scopes: ReadScope | None) -> ReadScope | None:
-    found = [scope for scope in scopes if scope is not None]
-    if not found:
-        return None
-    empty = "；".join(dict.fromkeys(scope.empty_basis for scope in found if scope.empty_basis))
-    return ReadScope(
-        total=sum(scope.total for scope in found),
-        checked=sum(scope.checked for scope in found),
-        unread=tuple(dict.fromkeys(gap for scope in found for gap in scope.unread)),
-        empty_basis=empty or None,
-        searched_sources=tuple(dict.fromkeys(source for scope in found for source in scope.searched_sources)),
-    )
-
-
 RISK_FIELD = "整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险"
 RISK_CHOICE = InSetExpect(allowed=("Yes", "No"), case_insensitive=True)
 
@@ -428,7 +414,7 @@ def capacity_risk(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
                 )
             else:
                 draft.witness(*cells)
-        return draft.finish(merge_scopes(head_scope, table.scope), summary="中/高风险行的总体结论与后续措施一致，或各行没有中/高风险")
+        return draft.finish(ReadScope.combine(head_scope, table.scope), summary="中/高风险行的总体结论与后续措施一致，或各行没有中/高风险")
 
 
 def _number(text: str) -> bool:
@@ -639,7 +625,7 @@ def issue_closure(doc: Original, batch: GroupContextInput, clause_id: str) -> Pr
                 [statuses[role].source for role in opened_roles],
                 scope=table.scope,
             )
-        return draft.finish(merge_scopes(scope, table.scope), summary="关闭状态为“No”时问题描述列下有内容")
+        return draft.finish(ReadScope.combine(scope, table.scope), summary="关闭状态为“No”时问题描述列下有内容")
 
 
 def issue_actions(doc: Original, batch: GroupContextInput, clause_id: str) -> Proof:
@@ -743,7 +729,7 @@ def annual_field(
             elif draft.filled(f"{sheet.title}!{role}", role, fact, ISSUE_BLANK, absent=absent, scope=scope):
                 assert isinstance(fact, Read)
                 check(draft, sheet, fact, scope)
-        return draft.finish(merge_scopes(*scopes), summary=f"{role}符合要求")
+        return draft.finish(ReadScope.combine(*scopes), summary=f"{role}符合要求")
 
 
 def check_supplier_format(draft: Draft, sheet: Worksheet, fact: Read[Any], scope: ReadScope) -> None:
@@ -796,7 +782,7 @@ def annual_columns(
                 continue
             for row in rows:
                 row_check(draft, sheet, row, table.scope)
-        return draft.finish(merge_scopes(*scopes), summary="各行符合要求")
+        return draft.finish(ReadScope.combine(*scopes), summary="各行符合要求")
 
 
 def filled_either(*roles: str) -> Callable[[DetailRow], bool]:

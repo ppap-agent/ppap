@@ -14,12 +14,11 @@ from audit.checker_lib.excel import load_workbook
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.tables import TableFacts, open_tables
 from audit.clauses import CheckResult, Finish, PreparedProof
-from audit.contracts import AuditInput, ConditionFailedPoint, EvidenceSource, GroupContextInput, MissingDocumentPoint, WrongDocumentPoint
+from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.engine.rule_engine.fluent import Row
 from audit.proofs import SupplyDefect, Violated
-from audit.tools.audit_diagnostics import missing_document, wrong_document
 from audit.tools.audit_ir import FieldFact, read_field
 
 
@@ -31,7 +30,6 @@ class TableRead:
         self.scope = facts.scope
         self.target = batch.by_audit_id[doc.file_version_id]
         self._formulas: dict[str, Any] = {}
-        self.document_points: list[MissingDocumentPoint | WrongDocumentPoint | ConditionFailedPoint] = []
         self.supply_defects: list[SupplyDefect] = []
 
     def batch_files(self, *kinds: str) -> list[AuditInput]:
@@ -80,20 +78,21 @@ class TableRead:
         return self.facts.readable_path(item or self.target)
 
     def need(self, document: str, *, part: str | None = None) -> None:
-        point = missing_document(document, part_number=part)
-        if point not in self.document_points:
-            self.document_points.append(point)
-        defect = SupplyDefect(point_id=point.point_id, mode="missing", document=document, part_number=part)
+        defect = SupplyDefect(point_id=f"document:{document}:{part or ''}", merge_scope="batch", mode="missing", document=document, part_number=part)
         if defect not in self.supply_defects:
             self.supply_defects.append(defect)
 
     def wrong_documents(self, document: str, part: str, found: Iterable[tuple[str, EvidenceSource]]) -> None:
         for value, source in found:
             if "".join(value.split()) != "".join(part.split()):
-                point = wrong_document(document, part_number=part, found=value, source=source)
-                if point not in self.document_points:
-                    self.document_points.append(point)
-                defect = SupplyDefect(point_id=point.point_id, mode="wrong_part", document=document, part_number=part, found_part_number=value, sources=point.sources)
+                defect = SupplyDefect(
+                    point_id=f"wrong-document:{document}:{part}:{source.file_version_id}:{source.locator.model_dump_json()}",
+                    mode="wrong_part",
+                    document=document,
+                    part_number=part,
+                    found_part_number=value,
+                    sources=(source,),
+                )
                 if defect not in self.supply_defects:
                     self.supply_defects.append(defect)
 

@@ -298,6 +298,17 @@ def test_specification_conflict_requires_comparable_unequal_inscriptions(left, r
     assert ConflictDefect(**values).comparison == "text"
 
 
+def test_independent_reads_preserve_both_empty_scope_reasons_and_the_unread_location():
+    first, second, pending = cell("无量检具"), cell("无委外工序", address="A2"), cell("", address="B1")
+    gap = UnreadGap(point_id="process", scope_label="工序", reason="公式没有缓存值", sources=(pending,))
+    combined = ReadScope.combine(
+        ReadScope(total=0, checked=0, empty_basis=first.excerpt, searched_sources=(first,)),
+        ReadScope(total=0, checked=0, empty_basis=second.excerpt, searched_sources=(second,)),
+        ReadScope(total=1, checked=0, unread=(gap,), searched_sources=(pending,)),
+    )
+    assert combined == ReadScope(total=1, checked=0, unread=(gap,), empty_basis="无量检具；无委外工序", searched_sources=(first, second, pending))
+
+
 def test_empty_scope_requires_basis_for_pass_and_unread_cannot_prove_absence():
     source = cell("适用范围为空")
     with_basis = ReadScope(total=0, checked=0, empty_basis="本工序没有适用记录", searched_sources=(source,))

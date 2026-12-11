@@ -42,6 +42,22 @@ class ReadScope(Artifact):
     empty_basis: str | None = None
     searched_sources: tuple[EvidenceSource, ...] = ()
 
+    @classmethod
+    def combine(cls, *scopes: ReadScope | None) -> ReadScope | None:
+        """Combine the coverage of independent reads, keeping each gap and empty-scope basis."""
+        reads = [scope for scope in scopes if scope is not None]
+        if not reads:
+            return None
+        if len(reads) == 1:
+            return reads[0]
+        return cls(
+            total=sum(scope.total for scope in reads),
+            checked=sum(scope.checked for scope in reads),
+            unread=tuple(dict.fromkeys(gap for scope in reads for gap in scope.unread)),
+            empty_basis="；".join(dict.fromkeys(scope.empty_basis for scope in reads if scope.empty_basis)) or None,
+            searched_sources=tuple(dict.fromkeys(source for scope in reads for source in scope.searched_sources)),
+        )
+
     @model_validator(mode="after")
     def valid_counts(self) -> Self:
         if self.checked > self.total:
@@ -334,16 +350,23 @@ class RelationCriterion:
     right_role: str
     target_side: Literal["left", "right"]
     comparison: ValueComparison
+    merge_scope: MergeScope = "clause"
 
     def accepts(self, relation: RelationCheckpoint, target_version: str) -> bool:
         target = relation.left_source if self.target_side == "left" else relation.right_source
-        return target.file_version_id == target_version and (relation.left_role, relation.right_role, relation.comparison) == (self.left_role, self.right_role, self.comparison)
+        return target.file_version_id == target_version and (relation.left_role, relation.right_role, relation.comparison, relation.merge_scope) == (
+            self.left_role,
+            self.right_role,
+            self.comparison,
+            self.merge_scope,
+        )
 
     def checkpoint(self, point_id: str, field: str, *, left: Read[str], right: Read[str]) -> RelationCheckpoint:
         check = RelationCheckpoint(
             point_id=point_id,
             field=field,
             comparison=self.comparison,
+            merge_scope=self.merge_scope,
             left_role=self.left_role,
             right_role=self.right_role,
             left_value=left.raw,
@@ -828,18 +851,7 @@ def _joined_scope(proofs: Collection[ClauseProof], outer: ReadScope | None) -> R
         scopes.append(outer)
     # Predicates reading the same located range can share its coverage receipt.
     located = dict.fromkeys(scope for scope in scopes if scope.searched_sources)
-    scopes = [*located, *(scope for scope in scopes if not scope.searched_sources)]
-    if not scopes:
-        return None
-    if len(scopes) == 1:
-        return scopes[0]
-    return ReadScope(
-        total=sum(scope.total for scope in scopes),
-        checked=sum(scope.checked for scope in scopes),
-        unread=tuple(dict.fromkeys(gap for scope in scopes for gap in scope.unread)),
-        empty_basis="；".join(dict.fromkeys(scope.empty_basis for scope in scopes if scope.empty_basis)) or None,
-        searched_sources=tuple(dict.fromkeys(source for scope in scopes for source in scope.searched_sources)),
-    )
+    return ReadScope.combine(*located, *(scope for scope in scopes if not scope.searched_sources))
 
 
 def proof_all(*proofs: ClauseProof, scope: ReadScope | None = None, notes: tuple[str, ...] = ()) -> ClauseProof:

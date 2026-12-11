@@ -7,6 +7,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import pytest
 from audit.contracts import AuditInput, RuleInput
+from audit.customer_leaves import leaf_rules
 from audit.engine.runtime import bind_runtime
 from audit.kinds import PpapDocumentType
 from audit.models import WordCell
@@ -113,14 +114,21 @@ def leaf(request):
 
 
 @pytest.fixture
-def audit(leaf, monkeypatch, run_checks):
+def psw_rules(leaf):
+    customer, entry = leaf.split("/")
+    published = leaf_rules({"li": "理想", "nio": "蔚来"}[customer], entry)
+    return RuleInput(rule_id="confirmed-psw-rules", type=published["type"], rules=published["rules"])
+
+
+@pytest.fixture
+def audit(leaf, monkeypatch, run_checks, psw_rules):
     monkeypatch.setattr("documents.ai.run_json", lambda *args, **kwargs: pytest.fail("DOCX must not call the text model"))
 
     def check(path, runtime):
         with bind_runtime(runtime):
             results = run_checks(
                 AuditInput(audit_id="psw-word", file_url=str(path)),
-                RuleInput(rule_id="confirmed-psw-rules", type=PpapDocumentType.PSW.get_type_name(), rules=[{"id": str(index)} for index in range(1, 11)]),
+                psw_rules,
                 leaf=leaf,
             )
         assert runtime.unexpected_calls == []
@@ -287,7 +295,7 @@ def add_graphic_footnote(document):
 
 
 @pytest.mark.parametrize("leaf", ["li/L17", "nio/N17"])
-def test_unparsed_graphic_footnote_does_not_prove_an_absent_stamp(tmp_path, monkeypatch, run_checks, leaf):
+def test_unparsed_graphic_footnote_does_not_prove_an_absent_stamp(tmp_path, monkeypatch, run_checks, leaf, psw_rules):
     from documents.word import extract_docx_structure
 
     path = tmp_path / "footnote-seal.docx"
@@ -299,7 +307,7 @@ def test_unparsed_graphic_footnote_does_not_prove_an_absent_stamp(tmp_path, monk
         monkeypatch.setenv(name, "")
     results = run_checks(
         AuditInput(audit_id="word-with-opaque-footnote", file_url=str(path)),
-        RuleInput(rule_id="psw-footnote", type=PpapDocumentType.PSW.get_type_name(), rules=[{"id": str(i)} for i in range(1, 11)]),
+        psw_rules,
         leaf=leaf,
     )
     assert results[2].status == "UNABLE"

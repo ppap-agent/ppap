@@ -172,6 +172,79 @@ def test_status_belongs_to_its_task_not_its_header_or_the_next_task(tmp_path, ne
         assert defects[0].source.locator.cell == "B2"
 
 
+@pytest.mark.parametrize(("clause_id", "cell"), [("L04:2", "H2"), ("L04:4", "M2")])
+def test_supplier_unread_value_keeps_its_own_cell(tmp_path, clause_id, cell):
+    book = Workbook()
+    _supplier(book, 0)
+    book.active[cell] = "=Z100"
+    path = tmp_path / "supplier.xlsx"
+    book.save(path)
+    book.close()
+
+    rule = next(r for r in leaf_rules("理想", "L04")["rules"] if r["id"] == clause_id)
+    proof = _proof(Original("original", path), clause_id, rule["rule_to_check"])
+    assert proof.status == "UNABLE"
+    (gap,) = proof.proof_points()
+    assert gap.kind == "unread_gap"
+    (source,) = gap.sources
+    assert source.locator.cell == cell and source.excerpt == ""
+
+
+@pytest.mark.parametrize("layout", ["plain", "part_number_contains_header", "supplier_note", "two_main_sheets"])
+def test_approval_checks_the_full_supplier_list(tmp_path, layout):
+    book = Workbook()
+    _supplier(book, 0)
+    sheet = book.active
+    if layout == "two_main_sheets":
+        other = book.copy_worksheet(sheet)
+        other.title = "右支架"
+        other["A2"] = "A002"
+        other["M2"] = "N"
+        expected = ("右支架", "M2")
+    else:
+        sheet.append([cell.value for cell in sheet[2]])
+        sheet["A3"] = "AB-PARTNO-02" if layout == "part_number_contains_header" else "A002"
+        sheet["M3"] = "N"
+        if layout == "supplier_note":
+            sheet["G3"] = "供应商甲（备注：另有供应地址）"
+        expected = (sheet.title, "M3")
+    path = tmp_path / "supplier.xlsx"
+    book.save(path)
+    book.close()
+
+    rule = next(r for r in leaf_rules("理想", "L04")["rules"] if r["id"] == "L04:4")
+    proof = _proof(Original("original", path), "L04:4", rule["rule_to_check"])
+    assert proof.status == "NG"
+    assert {(check.locator.sheet, check.locator.cell) for check in proof.target_checks} == {("分供清单", "M2"), expected}
+    (defect,) = proof.proof_points()
+    assert (defect.source.locator.sheet, defect.source.locator.cell, defect.actual) == (*expected, "N")
+
+
+@pytest.mark.parametrize("footer", ["注：以下是说明", "供应商负责工程师签字："])
+def test_approval_skips_a_repeated_header_and_stops_at_the_footer(tmp_path, footer):
+    book = Workbook()
+    _supplier(book, 0)
+    sheet = book.active
+    sheet.append([cell.value for cell in sheet[1]])
+    sheet.append([None, footer])
+    sheet.append([cell.value for cell in sheet[2]])
+    sheet["M5"] = "N"
+    history = book.copy_worksheet(sheet)
+    history.title = "更新履历"
+    history["M2"] = "N"
+    weights = book.create_sheet("重量数据")
+    weights.append(["零件号", "单件重量", "材料牌号"])
+    weights.append(["A001", 0.1234, "SPCC"])
+    path = tmp_path / "supplier.xlsx"
+    book.save(path)
+    book.close()
+
+    rule = next(r for r in leaf_rules("理想", "L04")["rules"] if r["id"] == "L04:4")
+    proof = _proof(Original("original", path), "L04:4", rule["rule_to_check"])
+    assert proof.status == "PASS"
+    assert [(check.locator.sheet, check.locator.cell) for check in proof.target_checks] == [("分供清单", "M2")]
+
+
 def test_capacity_proof_keeps_a_known_failure_with_an_unread_formula(tmp_path):
     source = tmp_path / "original.xlsx"
     book = Workbook()

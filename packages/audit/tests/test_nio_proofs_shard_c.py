@@ -415,7 +415,8 @@ def test_registered_score_clause_recomputes_the_same_row_and_frozen_extremum(cha
     assert ("最大值" if identifier == "N02:4" else "最小值") in failed.derive_reason()
 
 
-def test_pfmea_score_reads_the_visible_merged_value_on_its_own_record(chain):
+@pytest.mark.parametrize(("first_measure", "status"), [("来料检验（6）", "PASS"), (None, "NG")])
+def test_pfmea_score_reads_the_visible_merged_value_on_its_own_record(chain, first_measure, status):
     from audit.proofs import TargetDefect
     from openpyxl import load_workbook
 
@@ -423,16 +424,57 @@ def test_pfmea_score_reads_the_visible_merged_value_on_its_own_record(chain):
     old = originals["N02"]
     book = load_workbook(old.path)
     sheet = book.active
+    sheet["F10"] = first_measure
     sheet.merge_cells("G10:G11")
     sheet["G10"] = 6
     book.save(old.path)
     book.close()
     originals["N02"] = Original(old.file_version_id, old.path)
     # The selected record contains the detection measures in F11 and displays the score from G10:G11.
-    proof = _verify("N02:5", chain, "PASS", batch=batch)
+    proof = _verify("N02:5", chain, status, batch=batch)
+    if first_measure is None:
+        assert any({source.locator.cell for source in point.sources} >= {"F10", "G10"} for point in proof.proof_points() if isinstance(point, ScopeDefect))
     checks = [c for c in proof.target_checks if c.locator.cell == "G11"]
     assert len(checks) == 2 and any(c.expect.kind == "in_bounds" for c in checks)
     assert all(point.source.locator.cell != "G11" for point in proof.proof_points() if isinstance(point, TargetDefect))
+
+
+@pytest.mark.parametrize(("identifier", "description", "rating"), [("N02:4", "D", "E"), ("N02:5", "F", "G")])
+def test_pfmea_checks_a_rating_before_the_first_written_description(chain, identifier, description, rating):
+    _change(chain, "N02", {rating + "10": 8})
+    proof = _verify(identifier, chain, "NG")
+    assert any({s.locator.cell for s in p.sources} >= {description + "10", rating + "10"} for p in proof.proof_points() if isinstance(p, ScopeDefect))
+    assert {check.locator.cell for check in proof.target_checks} == {rating + "10", rating + "11"}
+
+
+@pytest.mark.parametrize(("identifier", "description", "rating", "text"), [("N02:4", "D", "E", "内部（4）\n客户（6）\n用户（5）"), ("N02:5", "F", "G", "检具（6）")])
+def test_pfmea_scores_all_applicable_rows_after_a_blank_section(chain, identifier, description, rating, text):
+    _change(chain, "N02", {description + "70": text, rating + "70": 2})
+    proof = _verify(identifier, chain, "NG")
+    assert {check.locator.cell for check in proof.target_checks} == {rating + "11", rating + "70"}
+    (point,) = [p for p in proof.proof_points() if isinstance(p, TargetDefect)]
+    assert (point.source.locator.cell, point.expect.operands.description.locator.cell) == (rating + "70", description + "70")
+
+
+@pytest.mark.parametrize("as_graphic", [False, True])
+def test_pfmea_keeps_an_unread_score_operand_below_the_last_written_record(chain, tmp_path, as_graphic):
+    if as_graphic:
+        from openpyxl import load_workbook
+        from openpyxl.drawing.image import Image
+        from PIL import Image as Bitmap
+
+        original = chain[0]["N02"]
+        image = tmp_path / "opaque.png"
+        Bitmap.new("RGB", (6, 6), "black").save(image)
+        book = load_workbook(original.path)
+        book.active.add_image(Image(image), "D70")
+        book.save(original.path)
+        book.close()
+        chain[0]["N02"] = Original(original.file_version_id, original.path)
+    else:
+        _change(chain, "N02", {"D70": "=1+3"})
+    proof = _verify("N02:4", chain, "UNABLE")
+    assert any(any(source.locator.cell == "D70" for source in point.sources) for point in proof.proof_points() if isinstance(point, UnreadGap))
 
 
 @pytest.mark.parametrize(("side", "truncate_excerpt"), [("left", False), ("left", True), ("right", False), ("right", True), ("both", False)])
