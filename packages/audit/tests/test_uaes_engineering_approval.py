@@ -3,12 +3,35 @@
 from datetime import date
 
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checker_lib.uaes.engineering_approval import ApprovalReport, RemarkFact, promises
 from audit.checker_lib.uaes.resources.engineering_approval import ROLES
 from audit.checkers.uaes.U19.checker import clause_1
 from audit.contracts import AuditInput, GroupContextInput
+from audit.evidence import resolve
+from audit.presets import preset_rule
+from audit.proofs import ClauseProof, ConflictDefect, NotApplicable, ScopeDefect, SupplyDefect, UnreadGap
+from documents.original import Original
 from openpyxl import Workbook
 from openpyxl.styles import PatternFill
+
+
+def verified(result, target, **peers):
+    proof = result.proof
+    assert isinstance(proof, ClauseProof)
+    assert proof.status == result.status
+    assert proof.cited_sources() == result.evidence.sources
+    rule_text = next(clause.text for clause in preset_rule("UAES", "U19").clauses if clause.id == result.clause_id)
+
+    originals = {version: Original(version, path).snapshot for version, path in {target.name: target, **peers}.items()}
+
+    def original_text(version, locator):
+        observed = resolve(originals[version], locator)
+        return "\n".join(observed.values) if observed.known else None
+
+    checked = ProofChecker.verify_clause_proof(proof, target_version=target.name, allowed_versions={target.name, *peers}, rule_text=rule_text, text_reader=original_text)
+    assert checked.ok, checked.errors
+    return proof
 
 
 def cover(book, remark):
@@ -46,8 +69,9 @@ def test_confirmed_rejection_survives_another_missing_category(tmp_path):
     item = clause_1(save(book, tmp_path / "认可.xlsx"))
     assert item.status == "NG" and "材料有否决标记" in item.suggestions
     assert any(getattr(s.locator, "cell", None) == "D5" for s in item.evidence.sources)
-    (veto,) = item.diagnostic_points
-    assert veto.kind == "condition_failed" and [s.locator.cell for s in veto.sources] == ["D5"]
+    (veto,) = verified(item, tmp_path / "认可.xlsx").proof_points()
+    assert isinstance(veto, ScopeDefect)
+    assert [s.locator.cell for s in veto.sources] == ["D5"]
 
 
 @pytest.mark.parametrize(("answer", "expected"), [(True, "NG"), (None, "UNABLE")])
@@ -69,7 +93,7 @@ def test_coloured_reject_cell_requires_located_visual_fact(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("other", [False, None])
-def test_veto_points_never_claim_completeness_because_the_route_is_unread(tmp_path, monkeypatch, other):
+def test_veto_stops_before_reading_the_approval_route(tmp_path, monkeypatch, other):
     book = Workbook()
     sheet = cover(book, "完全认可")
     sheet["D5"].fill = PatternFill("solid", fgColor="FF8080")
@@ -81,7 +105,9 @@ def test_veto_points_never_claim_completeness_because_the_route_is_unread(tmp_pa
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", marks)
     result = clause_1(save(book, tmp_path / "认可.xlsx"))
     assert result.status == "NG" and "材料有否决标记" in result.suggestions
-    assert result.diagnostic_complete is False
+    (point,) = verified(result, tmp_path / "认可.xlsx").proof_points()
+    assert point.point_id == "veto:材料"
+    assert all(getattr(source.locator, "cell", None) != "A9" for source in result.evidence.sources)
 
 
 def test_excel_text_containing_letter_x_is_not_a_reject_mark(tmp_path, monkeypatch):
@@ -114,13 +140,15 @@ def test_deadlines_come_from_the_matching_sheet_of_the_reference(tmp_path, monke
     monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval.promise_reading", lambda remarks, promise: "current_commitment")
     item = clause_1(path, batch)
     assert item.status == expected, item.suggestions
+    proof = verified(item, path, list=counter)
     if expected == "PASS":
         assert any(s.file_version_id == "list" and getattr(s.locator, "sheet", None) == "偏差清单2" and "2099" in s.excerpt for s in item.evidence.sources)
         assert "2001-01-01" not in item.suggestions
     else:
-        assert next(p.document for p in item.diagnostic_points if p.kind == "missing_document") == "偏差认可汇总清单"
-        # The list's fields, its temporary-deviation date and the deadline agreement were not checked.
-        assert not item.diagnostic_complete
+        (point,) = proof.proof_points()
+        assert isinstance(point, SupplyDefect) and point.document == "偏差认可汇总清单"
+        assert set(point.checked_versions) == {path.name, "list"}
+        assert all("2001-01-01" not in source.excerpt for source in item.evidence.sources)
 
 
 def test_two_matching_lists_leave_the_choice_open(tmp_path, monkeypatch):
@@ -161,7 +189,10 @@ def test_unknown_cover_deadline_cannot_hide_missing_required_deviation_list(tmp_
     item = clause_1(save(book, tmp_path / "工程认可.xlsx"))
     assert item.status == "NG", item.suggestions
     assert "未能读为日期" in item.suggestions and "未见可识别的零件号“P1”" in item.suggestions
-    assert next(p.document for p in item.diagnostic_points if p.kind == "missing_document") == "偏差认可汇总清单"
+    points = verified(item, tmp_path / "工程认可.xlsx").proof_points()
+    supply = next(point for point in points if isinstance(point, SupplyDefect))
+    assert supply.document == "偏差认可汇总清单"
+    assert any(isinstance(point, UnreadGap) and point.point_id == "cover-date-format" for point in points)
 
 
 ONE_SENTENCE = "该零件试装合格，尺寸超差以及外观不合格问题供应商将在PPAP日{deadline}前完成整改并提交相应报告，预计整改时间在9/17，由于时间紧急复测赶不上，现进行偏差认可。"
@@ -241,12 +272,15 @@ def test_independent_deadline_and_list_obligations(tmp_path, monkeypatch, has_de
 
     assert result.status == ("PASS" if has_deadline and has_list else "NG")
     # A proved missing deadline ends the clause before the list is looked for.
-    assert any(point.kind == "missing_document" for point in result.diagnostic_points) is (has_deadline and not has_list)
-    fields = [point for point in result.diagnostic_points if point.kind == "missing_required_field"]
+    points = verified(result, tmp_path / "工程认可.xlsx").proof_points()
+    assert any(isinstance(point, SupplyDefect) for point in points) is (has_deadline and not has_list)
+    fields = [point for point in points if point.point_id == "deadline"]
     assert len(fields) == (0 if has_deadline else 1)
     if not has_deadline:
         (point,) = fields
-        assert point.field == "整改承诺的完成期限"
+        assert isinstance(point, ScopeDefect) and point.scope.is_complete
+        assert "整改承诺的完成期限" in point.requirement
+        assert "偏差认可" in point.sources[0].excerpt
         assert point.sources[0] in result.evidence.sources
         assert point.sources[0].locator.cell == "A9"
 
@@ -261,19 +295,21 @@ def test_missing_deadline_stops_before_the_expired_list(tmp_path, monkeypatch):
 
     assert result.status == "NG"
     assert "缺期限" in result.suggestions and "2001-01-01" not in result.suggestions
-    assert not result.diagnostic_complete
-    assert {(p.point_id.split(":")[0], p.sources[0].locator.cell) for p in result.diagnostic_points} == {("deadline", "A9")}
+    (point,) = verified(result, tmp_path / "工程认可.xlsx").proof_points()
+    assert isinstance(point, ScopeDefect)
+    assert (point.point_id, point.sources[0].locator.cell) == ("deadline", "A9")
+    assert all(source.locator.sheet != "偏差清单" for source in result.evidence.sources)
 
 
 @pytest.mark.parametrize(
-    ("leader", "approved", "complete"),
+    ("leader", "approved", "order_gap"),
     [
-        (("张三", None), date(2024, 6, 20), False),  # The order with the leader's date is unchecked.
+        (("张三", None), date(2024, 6, 20), True),
         (("", date(2024, 6, 1)), date(2024, 6, 1), False),  # 审核 after 批准 is read but not listed.
-        (("", date(2024, 6, 1)), date(2024, 6, 20), True),
+        (("", date(2024, 6, 1)), date(2024, 6, 20), False),
     ],
 )
-def test_full_approval_sign_off_points_claim_completeness_only_when_the_order_was_checked(tmp_path, monkeypatch, leader, approved, complete):
+def test_full_approval_sign_off_preserves_an_unread_order(tmp_path, monkeypatch, leader, approved, order_gap):
     book = Workbook()
     cover(book, "完全认可")
 
@@ -285,5 +321,33 @@ def test_full_approval_sign_off_points_claim_completeness_only_when_the_order_wa
     monkeypatch.setattr(ApprovalReport, "signed_dates", signed_dates)
     result = clause_1(save(book, tmp_path / "认可.xlsx"))
     assert result.status == "NG"
-    assert [point.point_id for point in result.diagnostic_points] == ["sign-off:组长"]
-    assert result.diagnostic_complete is complete
+    proof = verified(result, tmp_path / "认可.xlsx")
+    points = {point.point_id: point for point in proof.proof_points()}
+    assert isinstance(points["sign-off:组长"], ScopeDefect)
+    assert isinstance(points.get("sign-off-order"), UnreadGap) is order_gap
+    assert any(isinstance(outcome, NotApplicable) for outcome in proof.outcomes)
+
+
+@pytest.mark.parametrize(
+    ("cover_date", "list_date", "point_type"),
+    [
+        ("2099-12-30", "2099-12-31", ConflictDefect),
+        ("2099年12月30日", "2099-12-31", ScopeDefect),
+        ("2099-12-30", "2099年12月31日", ScopeDefect),
+    ],
+)
+def test_deadline_disagreement_uses_the_written_date_format(tmp_path, monkeypatch, cover_date, list_date, point_type):
+    book = Workbook()
+    cover(book, f"偏差认可，截止{cover_date}")
+    deviation(book, "偏差清单", "P1", list_date)
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval._read", conditional_remark)
+    monkeypatch.setattr("audit.checker_lib.uaes.engineering_approval.promise_reading", lambda remarks, promise: "current_commitment")
+    path = save(book, tmp_path / "工程认可.xlsx")
+
+    result = clause_1(path)
+    assert (result.status, result.priority) == ("NG", "P1")
+    (point,) = verified(result, path).proof_points()
+    assert isinstance(point, point_type)
+    assert point.point_id == "deadline-agreement"
+    sources = (point.left_source, point.right_source) if isinstance(point, ConflictDefect) else point.sources
+    assert cover_date in sources[0].excerpt and list_date in sources[1].excerpt

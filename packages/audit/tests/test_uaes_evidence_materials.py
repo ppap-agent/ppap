@@ -1,8 +1,27 @@
 """U04 findings cite the material list cells their basis names; the verdict and the basis stay as they were."""
 
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U04.checker import clause_1
+from audit.presets import customer_presets
+from audit.proofs import ConflictDefect, Met, NonEmptyExpect, NotApplicable, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
 from openpyxl import Workbook
+
+
+def rule_text(clause_id):
+    return next(item.text for preset in customer_presets() if preset.customer == "UAES" for item in preset.clauses if item.id == clause_id)
+
+
+def sound(result, name):
+    """The proof passes the host verification against the frozen clause text, and every point has a place."""
+    proof = result.proof
+    assert proof is not None and not result.diagnostic_points
+    versions = {name, *(source.file_version_id for source in proof.cited_sources())}
+    versions.update(version for point in proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
+    checked = ProofChecker.verify_clause_proof(proof, target_version=name, allowed_versions=versions, rule_text=rule_text(result.clause_id))
+    assert checked.ok, checked.errors
+    assert all(point.sources for point in proof.proof_points() if isinstance(point, ScopeDefect))
+    return proof
 
 
 def _check(tmp_path, rows):
@@ -26,10 +45,32 @@ def _cited(result):
 
 def test_empty_fields_cite_their_cells(tmp_path):
     result = _check(tmp_path, [[1, "图", "ALSI12", None]])
+    proof = sound(result, "materials.xlsx")
     assert result.status == "NG"
     assert "表头IMDS表单ID号" in result.suggestions and "第4行“供应商”未填" in result.suggestions
     assert {"B2", "D4"} <= set(_cited(result))
-    assert {"B2", "D4"} <= {p.sources[0].locator.cell for p in result.diagnostic_points if p.kind == "missing_required_field"}
+    blanks = [point for point in proof.proof_points() if isinstance(point, TargetDefect)]
+    assert {"B2", "D4"} <= {point.source.locator.cell for point in blanks}
+    assert all(point.actual == "" and point.expect == NonEmptyExpect() for point in blanks)
+    assert {point.field for point in blanks if point.source.locator.cell in {"B2", "D4"}} == {"IMDS表单ID号", "供应商"}
+
+
+def test_a_missing_column_is_counted_apart_from_a_blank_cell(tmp_path):
+    result = _check(tmp_path, [[1, "图", "ALSI12", None]])
+    proof = sound(result, "materials.xlsx")
+    assert "字段缺失" in result.suggestions and "内容为空" in result.suggestions
+    absent = [point for point in proof.proof_points() if isinstance(point, ScopeDefect)]
+    assert absent and all(point.rule_quote == "字段整列不存在按“字段缺失”判" for point in absent)
+    assert all(point.sources[0].locator.kind == "xlsx_range" for point in absent)
+
+
+@pytest.mark.parametrize("filler", ["CPJ-XXXXXX", "Y/N"])
+def test_a_template_placeholder_is_a_blank_token_of_its_own_cell(tmp_path, filler):
+    result = _check(tmp_path, [[1, "图", "ALSI12", filler]])
+    proof = sound(result, "materials.xlsx")
+    (point,) = (point for point in proof.proof_points() if isinstance(point, TargetDefect) and point.source.locator.cell == "D4")
+    assert (point.actual, point.expect) == (filler, NonEmptyExpect(blank_tokens=(filler,)))
+    assert f"仍是模板占位“{filler}”" in result.suggestions
 
 
 def test_material_records_preserve_sheet_and_blank_cell_boundaries(tmp_path):
@@ -76,18 +117,14 @@ def test_drawing_joins_the_unique_part_before_checking_name(tmp_path):
     for number, status in (("b 75-X", "PASS"), ("B75-X", "NG")):
         path = workbook(tmp_path / "ref.xlsx", "原图", [["图纸"], ["项目", "P75"], ["零件号", number], ["名称", "衬套"]])
         result = clause_3(form, reference(path, "图纸"))
+        proof = sound(result, "item.xlsx")
         assert result.status == status, result.suggestions
-        assert (
-            not any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
-            if status == "PASS"
-            else next(p.part_number for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == "b75-X"
-        )
         if status == "NG":
-            (point,) = result.diagnostic_points
-            assert point.kind == "wrong_document" and point.part_number == "b75-X" and point.found_part_number == "B75-X"
+            (point,) = proof.proof_points()
+            assert isinstance(point, SupplyDefect) and (point.mode, point.part_number, point.found_part_number) == ("wrong_part", "b75-X", "B75-X")
             assert [source.file_version_id for source in point.sources] == ["item.xlsx", "counterpart"]
         else:
-            assert not result.diagnostic_points
+            assert not proof.proof_points() and isinstance(proof.outcomes[0], Met)
         sources = {(s.file_version_id, s.excerpt) for s in result.evidence.sources}
         assert ("item.xlsx", "b75-X") in sources and ("counterpart", number) in sources
 
@@ -96,17 +133,19 @@ def test_trace_both_directions_with_an_unseen_material(tmp_path):
     from audit.checkers.uaes.U04.checker import clause_4
 
     target = workbook(tmp_path / "list.xlsx", "整机 材料及分供方清单", [["序号", "零件可视图", "材料名称和材料牌号"], [1, None, "测试合金 C912Q"]])
-    assert clause_4(target).status == "NA"
+    inapplicable = clause_4(target)
+    assert inapplicable.status == "NA" and isinstance(sound(inapplicable, "list.xlsx").outcomes[0], NotApplicable)
     path = workbook(tmp_path / "flow.xlsx", "工艺", [["工序名称"], ["核心原材料入库：C912Q"]])
     result = clause_4(target, reference(path, "过程流程图"))
     assert result.status == "PASS", result.suggestions
+    sound(result, "list.xlsx")
     assert result.suggestions.count("↔") == 2
     assert {s.file_version_id for s in result.evidence.sources} == {"list.xlsx", "counterpart"}
     workbook(path, "工艺", [["工序名称"], ["核心原材料入库：C912Q"], ["核心原材料入库：C912Q1"]])
     unresolved = clause_4(target, reference(path, "过程流程图"))
     assert unresolved.status == "UNABLE" and "C912Q1" in unresolved.suggestions
-    (point,) = unresolved.diagnostic_points
-    assert point.kind == "unread" and "C912Q1" in point.reason
+    (point,) = sound(unresolved, "list.xlsx").proof_points()
+    assert isinstance(point, UnreadGap) and "C912Q1" in point.reason
     assert point.sources[0].file_version_id == "counterpart"
 
 
@@ -122,8 +161,10 @@ def test_confirmed_blank_signature_survives_unlocated_required_role(tmp_path):
     assert item.status == "NG" and "UAES SQD/SQE工程师未签字" in item.suggestions
     assert "UAES NE工程师" in item.suggestions
     assert "A2" in _cited(item)
-    (point,) = item.diagnostic_points
-    assert point.kind == "condition_failed" and "SQD" in point.requirement and not item.diagnostic_complete
+    blank, unread = sound(item, "材料及分供方清单.xlsx").proof_points()
+    assert isinstance(blank, ScopeDefect) and "SQD" in blank.requirement
+    # The unlocated NE role stays open, so the diagnosis is not complete.
+    assert isinstance(unread, UnreadGap) and "UAES NE工程师" in unread.reason
 
 
 def test_unlocated_required_role_stays_unknown_when_other_signatures_present(tmp_path, monkeypatch):
@@ -198,7 +239,7 @@ def test_own_flow_scope_excludes_a_confirmed_different_part(tmp_path):
     assert check(other).status == "NA"
     joined = check(own, other)
     assert joined.status == "PASS", joined.suggestions
-    assert "电镀" not in joined.suggestions and not joined.diagnostic_points
+    assert "电镀" not in joined.suggestions and not sound(joined, "list.xlsx").proof_points()
     assert check(own, unresolved).status == "NG"  # No definitive identity excludes this candidate.
 
 
@@ -221,3 +262,44 @@ def test_pdf_role_sources_use_native_unrotated_coordinates_or_the_real_page(tmp_
     original, rotated = [position for _, position in stated_identity(str(file))["part_number"]]
     assert original["coordinate_system"] == "pdf_points_unrotated"
     assert "bbox" not in rotated and "coordinate_system" not in rotated
+
+
+def _drawing_check(tmp_path, project="P75", name="衬套", status=None):
+    from audit.checkers.uaes.U04.checker import clause_3
+
+    form = workbook(tmp_path / "item.xlsx", "装配件 材料及分供方清单", [["UAES项目编号：\nUAES Project No.:", "P75"], ["零件名称:\nPart Name:", "衬套"], ["零件号:\nPart No:", "B75-X"]])
+    rows = [["图纸"], ["项目", project], ["零件号", "B75-X"], ["名称", name]] + ([["图纸状态", status]] if status else [])
+    return clause_3(form, reference(workbook(tmp_path / "ref.xlsx", "原图", rows), "图纸"))
+
+
+def test_the_drawing_of_another_project_or_name_conflicts_with_the_list_cell_by_cell(tmp_path):
+    for kwargs, field, written in (({"project": "P99"}, "项目", "P99"), ({"name": "轴承"}, "零件名称", "轴承")):
+        result = _drawing_check(tmp_path, **kwargs)
+        (point,) = sound(result, "item.xlsx").proof_points()
+        assert result.status == "NG"
+        assert isinstance(point, ConflictDefect) and (point.field, point.left_role, point.right_value) == (field, "材料清单", written)
+        assert (point.left_source.file_version_id, point.right_source.file_version_id) == ("item.xlsx", "counterpart")
+
+
+def test_a_superseded_drawing_is_a_located_scope_defect_and_no_drawing_is_a_missing_document(tmp_path):
+    from audit.checkers.uaes.U04.checker import clause_3
+
+    result = _drawing_check(tmp_path, status="作废")
+    (point,) = sound(result, "item.xlsx").proof_points()
+    assert result.status == "NG" and isinstance(point, ScopeDefect) and point.point_id.startswith("drawing-current") and point.sources
+    form = workbook(tmp_path / "bare.xlsx", "装配件 材料及分供方清单", [["零件号:\nPart No:", "B75-X"]])
+    absent = clause_3(form)
+    (point,) = sound(absent, "bare.xlsx").proof_points()
+    assert absent.status == "NG" and isinstance(point, SupplyDefect) and (point.mode, point.document) == ("missing", "图纸")
+
+
+def test_trace_gap_is_a_located_scope_defect_naming_both_sides(tmp_path):
+    from audit.checkers.uaes.U04.checker import clause_4
+
+    target = workbook(tmp_path / "list.xlsx", "整机 材料及分供方清单", [["序号", "零件可视图", "材料名称和材料牌号", "外协工序", "来源"], [1, None, "测试合金 C912Q"]])
+    flow = workbook(tmp_path / "flow.xlsx", "工艺", [["工序名称"], ["核心原材料入库：C912Q"], ["外协：电镀"]])
+    result = clause_4(target, reference(flow, "过程流程图"))
+    proof = sound(result, "list.xlsx")
+    (point,) = (point for point in proof.proof_points() if isinstance(point, ScopeDefect))
+    assert result.status == "NG" and point.point_id.startswith("coverage:") and "电镀" in point.observation
+    assert {source.file_version_id for source in point.sources} >= {"counterpart"}

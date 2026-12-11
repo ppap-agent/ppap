@@ -3,10 +3,23 @@
 from operator import itemgetter
 
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U12.checker import reciprocal_coverage, required_fields_and_marks, required_record_fields
 from audit.contracts import AuditInput, GroupContextInput
+from audit.customer_leaves import leaf_rules
+from audit.proofs import ClauseProof, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
 from audit.tools.records import matching_indices
 from openpyxl import Workbook
+
+
+def checked_proof(result, target_version, *peer_versions):
+    proof = result.proof
+    assert isinstance(proof, ClauseProof)
+    text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U12")["rules"] if rule["id"] == result.clause_id)
+    checked = ProofChecker.verify_clause_proof(proof, target_version=target_version, allowed_versions=(target_version, *peer_versions), rule_text=text)
+    assert checked.ok, checked.errors
+    assert proof.status == result.status
+    return proof
 
 
 def submitted(tmp_path, records, labels=("零件号", "编号", "特性名称", "规格/公差", "分类")):
@@ -37,17 +50,25 @@ def test_required_cells_cite_the_written_row(tmp_path, spec, status):
     source = submitted(tmp_path, [["Valve-81", "1", "行程", spec, "CC"]])
     item = required_record_fields(source)
     assert (item.status, item.clause_id, item.priority) == (status, "SCL:2", "P1")
-    assert "Valve-81" in item.suggestions
+    proof = checked_proof(item, source.name)
+    assert "按本件号Valve-81过滤" in item.suggestions and "参与判定1行" in item.suggestions
     assert any(getattr(loc.locator, "sheet", None) == "Ax-特殊特性清单" for loc in item.evidence.sources)
     if status == "NG":
         assert "特性及公差" in item.suggestions
-        assert any(getattr(loc.locator, "cell", None) == "D3" for loc in item.evidence.sources)
+        (defect,) = proof.proof_points()
+        assert isinstance(defect, TargetDefect) and defect.source.locator.cell == "D3"
 
 
 def test_unsubmitted_and_unread_sources_are_not_equivalent(tmp_path):
     source = submitted(tmp_path, [["Valve-81", "1", "行程", "25±0.3", "CC"]])
-    assert required_fields_and_marks(source).status == "NG"
-    assert reciprocal_coverage(source).status == "NA"
+    materials = required_fields_and_marks(source)
+    assert materials.status == "NG"
+    proof = checked_proof(materials, source.name)
+    point = next(p for p in proof.proof_points() if p.point_id == "material:Ax-特殊特性清单:3")
+    assert isinstance(point, ScopeDefect) and point.sources and point.scope.is_complete
+    assert "表头未见物料名称" in materials.suggestions
+    no_peer = reciprocal_coverage(source)
+    assert no_peer.status == "NA" and checked_proof(no_peer, source.name).status == "NA"
     unresolved = AuditInput(audit_id="unclassified", file_url=str(source))
     assert reciprocal_coverage(source, GroupContextInput(by_audit_id={unresolved.audit_id: unresolved})).status == "UNABLE"
 
@@ -59,7 +80,10 @@ def test_mixed_ids_cannot_prove_presence_for_the_whole_batch(tmp_path):
     assert "Valve-81" in result.suggestions and "Valve-82" in result.suggestions
     # What was read is said per part number; asked is this clause's conclusion on the rows of the part submitted (a
     # fact of the batch, not asked of each list), at the rows across the four fields.
-    (question,) = result.fact_questions
+    proof = checked_proof(result, source.name)
+    (gap,) = proof.proof_points()
+    assert isinstance(gap, UnreadGap) and gap.point_id == "part-scope-selection"
+    (question,) = proof.fact_questions
     assert question.prompt == (
         "清单按零件号分开读到（编号、特性名称、特性及公差、特性类型）：Valve-81的2行（第3～5行间）都填了；Valve-82的1行（第4行）中，第4行的编号、特性类型空着。"
         "按本次送审的零件号，这份清单该零件号的行是否都填了编号、特性名称、特性及公差、特性类型？"
@@ -113,10 +137,12 @@ def test_a_mixed_list_with_no_drawing_or_pgqp1_says_which_file_writes_which_numb
     batch = GroupContextInput(by_doc_type={"过程流程图": [peers["flow.xlsx"]], "材料产品及分供清单": [peers["bom.xlsx"]], "控制计划": [peers["cp.xlsx"]]}, by_audit_id=peers)
     result = reciprocal_coverage(source, batch)
     assert result.status == "NG", result.suggestions
-    point, drawing, plan = result.diagnostic_points
+    point, drawing, plan = checked_proof(result, source.name, *peers).proof_points()
+    assert isinstance(point, ScopeDefect) and point.merge_scope == "batch" and point.scope.is_complete
+    assert all(isinstance(item, SupplyDefect) for item in (drawing, plan))
     assert point.point_id == "own-part" and point.requirement == "确定本次送审的零件号，各文件写成同一个；特殊特性清单可以保留其他零件号的行，但须有本次送审零件号的行"
     # The drawing and the PGQP1 to hand in are documents to hand in, not words of this fix.
-    assert [(item.kind, item.document, item.part_number) for item in (drawing, plan)] == [("missing_document", "图纸", None), ("missing_document", "采购件质量计划（PGQP1）", None)]
+    assert [(item.mode, item.document, item.part_number) for item in (drawing, plan)] == [("missing", "图纸", None), ("missing", "采购件质量计划（PGQP1）", None)]
     # Plain words: which file writes which number; never that the audit could not settle it. The list's own rows (it may
     # mix part numbers) are not a place to change: neither said nor cited, so every list of the batch says it alike.
     assert point.observation == "同批各文件写的零件号不一致：《flow.xlsx》写Valve-81，《cp.xlsx》写Valve-82，《bom.xlsx》写Valve-90"
