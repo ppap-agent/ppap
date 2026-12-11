@@ -41,3 +41,118 @@ def test_one_answer_only_recomputes_its_dependent_result():
     assert results[0]["sources"] == [{key: answer[key] for key in ("file_version_id", "field", "locator", "answered_by", "answered_at", "value")}]
     assert _results([{"results": results}]) == results
     assert findings == original
+
+
+def test_false_answer_verifies_frozen_when_false_proof_and_projects_supplier_actions():
+    from audit.models import EvidenceSource, PdfPage
+    from audit.proofs import NonEmptyExpect, TargetDefect
+    from product.opinion_sheet import build_opinion
+    from product.store.task_view import round_file_audits, round_read_view
+
+    source = EvidenceSource(file_version_id="original", kind="visual", locator=PdfPage(page=1), excerpt="签字栏未识别")
+    defect_r1 = TargetDefect(point_id="sig-1", field="供应商签字", source=source, actual="", expect=NonEmptyExpect(), rule_quote="须有供应商签字")
+    defect_r2 = TargetDefect(point_id="sig-2", field="负责人签字", source=source, actual="", expect=NonEmptyExpect(), rule_quote="须有负责人签字")
+    q1 = FactQuestion(file_version_id="original", field="visual.signature", prompt="签字栏是否已签字？", answer_type="boolean", locator={"kind": "pdf_page", "page": 1}, when_false=defect_r1)
+    q2 = FactQuestion(file_version_id="original", field="visual.signature", prompt="签字栏是否已签字？", answer_type="boolean", locator={"kind": "pdf_page", "page": 1}, when_false=defect_r2)
+    eval_r1 = BooleanFactEvaluation(file_version_id="original", facts={"visual.signature": None}, description="供应商签字", when_false={"visual.signature": defect_r1})
+    eval_r2 = BooleanFactEvaluation(file_version_id="original", facts={"visual.signature": None}, description="负责人签字", when_false={"visual.signature": defect_r2})
+
+    findings = [
+        {
+            "item_key": "original:rule:R1",
+            "status": "UNABLE",
+            "suggestions": "待人工确认",
+            "locator": {
+                "file_version_id": "original",
+                "rule_item_id": "R1",
+                "semantic": {
+                    "rule_version_id": "rule-v1",
+                    "clause_id": "R1",
+                    "rule_text": "保证书须有供应商签字",
+                    "sources": [source.model_dump(mode="json")],
+                    "diagnostic_schema_version": "2",
+                    "proof_points": [{"kind": "unread_gap", "point_id": "gap", "scope_label": "签字栏", "reason": "扫描模糊", "sources": [source.model_dump(mode="json")]}],
+                    "fact_questions": [q1.model_dump(mode="json")],
+                    "fact_evaluation": eval_r1.model_dump(mode="json"),
+                },
+            },
+        },
+        {
+            "item_key": "original:rule:R2",
+            "status": "UNABLE",
+            "suggestions": "待人工确认",
+            "locator": {
+                "file_version_id": "original",
+                "rule_item_id": "R2",
+                "semantic": {
+                    "rule_version_id": "rule-v1",
+                    "clause_id": "R2",
+                    "rule_text": "保证书须有负责人签字",
+                    "sources": [source.model_dump(mode="json")],
+                    "diagnostic_schema_version": "2",
+                    "fact_questions": [q2.model_dump(mode="json")],
+                    "fact_evaluation": eval_r2.model_dump(mode="json"),
+                },
+            },
+        },
+    ]
+
+    # Shared question with per-clause when_false must merge cleanly without colliding or leaking when_false.
+    questions = _questions(findings, {"original"})
+    assert len(questions) == 1
+    assert "when_false" not in questions[0]
+    assert questions[0]["clause_ids"] == ["R1", "R2"]
+
+    answer = {
+        "operation_id": "answer-false",
+        "file_version_id": "original",
+        "field": "visual.signature",
+        "value": False,
+        "answered_by": "sqe-1",
+        "answered_at": "2026-12-11T00:00:00+00:00",
+        "locator": questions[0]["locator"],
+    }
+    recomputed = _recompute(findings, questions[0], [answer], allowed_versions={"original"})
+    assert [row["status"] for row in recomputed] == ["NG", "NG"]
+    assert [row["proof_points"][0]["point_id"] for row in recomputed] == ["sig-1", "sig-2"]
+
+    round_data = {
+        "id": "round-1",
+        "execution": "completed",
+        "result_attempt": 1,
+        "inputs": [
+            {
+                "file_version_id": "original",
+                "role": "target",
+                "rule": {
+                    "id": "rule-v1",
+                    "body": {"type": "零件提交保证书", "rules": [{"id": "R1", "rule_to_check": "保证书须有供应商签字"}, {"id": "R2", "rule_to_check": "保证书须有负责人签字"}]},
+                },
+            }
+        ],
+        "findings": findings,
+        "fact_results": {row["item_key"]: row for row in recomputed},
+    }
+    view = round_read_view(round_data, {"original": {"id": "original", "original_filename": "PSW.pdf", "document_type": "零件提交保证书"}})
+    checks = view["files"][0]["audit"]["checks"]
+    assert checks[0]["finding"]["status"] == "UNABLE" and checks[0]["outcome"] == "NG"
+    assert [a["problem"] for a in checks[0]["diagnostic_actions"]] == ["“供应商签字”没有填写"]
+    assert [a["problem"] for a in checks[1]["diagnostic_actions"]] == ["“负责人签字”没有填写"]
+
+    audits = round_file_audits(round_data, {"original"}, for_report=True)
+    opinion = build_opinion(
+        number=1,
+        audits=audits,
+        files=[{"file_version_id": "original", "original_filename": "PSW.pdf", "document_type": "零件提交保证书"}],
+        round_inputs=round_data["inputs"],
+        customer="UAES",
+        required_types=(),
+    )
+    assert opinion.conclusion == "NG"
+    assert "“供应商签字”没有填写" in opinion.markdown and "“负责人签字”没有填写" in opinion.markdown
+
+    # Tampered rule_quote in when_false is rejected by ProofChecker rather than published.
+    tampered = deepcopy(findings[:1])
+    tampered[0]["locator"]["semantic"]["rule_text"] = "与预冻结引文不符的条文"
+    bad = _recompute(tampered, {**questions[0], "item_keys": ["original:rule:R1"]}, [answer], allowed_versions={"original"})
+    assert bad[0]["status"] == "ERR" and "proof_points" not in bad[0]
