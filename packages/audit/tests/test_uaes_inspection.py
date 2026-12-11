@@ -4,10 +4,11 @@ import fitz
 import pytest
 from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
-from audit.checkers.uaes.U01.checker import clause_1, clause_2, clause_3, clause_4
+from audit.checkers.uaes.U01.checker import READ, clause_1, clause_2, clause_3, clause_4
 from audit.contracts import AuditInput, GroupContextInput
 from audit.presets import customer_presets
 from audit.proofs import ConflictDefect, InSetExpect, Met, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap
+from documents.original import Original
 from openpyxl import Workbook, load_workbook
 
 TITLES = ("尺寸报告", "材料报告", "功能报告", "可靠性报告")
@@ -69,6 +70,33 @@ def test_dimension_column_count_uses_only_columns_with_measured_values(tmp_path)
     assert invalid.status == "NG" and "列数为2" in invalid.suggestions
     (point,) = points(sound(invalid, path), "measurement-column-count")
     assert isinstance(point, ScopeDefect) and point.rule_quote == "尺寸报告中“实测值”的列数必须为 3 或 3 的倍数"
+
+
+def test_release_quotes_the_native_text_of_the_bilingual_signature_field(tmp_path):
+    report = original(tmp_path)
+    path = tmp_path / "release.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        for x in (40, 320, 500):
+            page.draw_line((x, 30), (x, 230))
+        for y in (30, 80, 130, 180, 230):
+            page.draw_line((40, y), (500, y))
+        page.insert_text((50, 55), "C Sample Release Report")
+        page.insert_text((50, 105), "Part No.")
+        page.insert_text((330, 105), "A1")
+        page.insert_text((50, 155), "联合汽车电子有限公司", fontname="china-s")
+        # Paint the second line before the signer/date on the first one.
+        page.insert_text((50, 200), "批准：", fontname="china-s")
+        page.insert_text((50, 220), "Approved by:")
+        page.insert_text((95, 200), "Lee 2026-12-01")
+        pdf.save(path)
+    item = AuditInput(audit_id="release", file_url=str(path))
+    with READ(Original(report.name, report), GroupContextInput()) as (inspection, _finish):
+        assert inspection.release(item, "A1") == ("A1", "", "", True)
+        (signature,) = (source for source in inspection.tables.reads.sources if "Approved by" in source.excerpt)
+    text = _proof_text_reader({"release": path})("release", signature.locator)
+    assert signature.excerpt == text
+    assert signature.excerpt.index("Approved by") < signature.excerpt.index("Lee")
 
 
 def test_out_of_tolerance_item_needs_its_own_release_even_when_row_says_ok(tmp_path):
@@ -221,7 +249,8 @@ def test_unrecognized_rejection_mark_points_to_nok_not_ok(tmp_path):
     assert [(source.locator.cell, source.excerpt) for source in gap.sources] == [("G4", "不知道是否签核")]
 
 
-def test_same_number_drawing_inscription_mismatch_preserves_both_originals(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("inscription", "status"), [("10±0.5", "NG"), ("10.00±0.20", "PASS"), ("待定", "UNABLE")])
+def test_same_number_drawing_inscription_compares_the_report_specification(tmp_path, monkeypatch, inscription, status):
     report = original(tmp_path)
     pdf_path = tmp_path / "气泡图.pdf"
     with fitz.open() as pdf:
@@ -236,14 +265,25 @@ def test_same_number_drawing_inscription_mismatch_preserves_both_originals(tmp_p
             "subject_bbox": [650, 750, 950, 950],
             "drawing": True,
             "fully_examined": True,
-            "entries": [{"index": "1", "requirement": "10±0.5", "bbox": [200, 300, 500, 400]}],
+            "entries": [{"index": "1", "requirement": inscription, "bbox": [200, 300, 500, 400]}],
         },
     )
     peer = AuditInput(audit_id="drawing", file_url=str(pdf_path))
     result = clause_4(report, GroupContextInput(by_doc_type={"气泡图": [peer]}, by_audit_id={"drawing": peer}))
-    assert result.status == "NG", result.suggestions
-    (point,) = sound(result, report).proof_points()
+    assert result.status == status, result.suggestions
+    checked = sound(result, report)
+    (relation,) = checked.relation_checks
+    assert (relation.point_id, relation.left_value, relation.right_value, relation.comparison) == ("specification:1", inscription, "10±0.2", "specification")
+    points = checked.proof_points()
+    if status == "PASS":
+        assert not points
+        return
+    (point,) = points
+    if status == "UNABLE":
+        assert isinstance(point, UnreadGap) and point.point_id == "specification-unread:1"
+        return
     assert isinstance(point, ConflictDefect) and point.point_id == "specification:1"
+    assert point.comparison == "specification"
     assert (point.left_role, point.left_value, point.right_role, point.right_value) == ("气泡图", "10±0.5", "检验报告", "10±0.2")
     assert (point.left_source.file_version_id, point.left_source.locator.kind, point.left_source.locator.page) == ("drawing", "pdf_page", 1)
     assert (point.right_source.file_version_id, point.right_source.locator.cell) == (report.name, "B3")

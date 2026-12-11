@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, NoReturn, Protocol
 
+from documents.original import scalar
 from documents.table.address import ref
 from openpyxl.worksheet.worksheet import Worksheet
 
@@ -263,7 +264,7 @@ class RuleContext(ClauseScope):
             stored = ""
         else:
             value = getattr(source, "value", None)
-            stored = "" if value is None else str(value).replace("\n", " ").replace("\r", " ").strip()[:500]
+            stored = "" if value is None else str(scalar(value)).replace("\n", " ").replace("\r", " ").strip()[:500]
         key = (version, title, row, column)
         if key in self._cell_index:
             return

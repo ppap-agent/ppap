@@ -24,7 +24,8 @@ from documents.table.address import ref
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
-from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, EvidenceSource, GroupContextInput
+from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
+from audit.engine.checkers.document_visual_checks import fixture_pdf_proof
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, FileSpan, PdfPage
@@ -1136,45 +1137,10 @@ def fixture_conclusion_link(doc: Original, batch: GroupContextInput) -> ClausePr
 # ── Visual fallback when a PDF has no table evidence ──────────────────────────────────────────────
 
 
-def visual_result_proof(result: AuditResultItem, carrier: CarrierWorkbook, rule_text: str, *, requirement: str, quotes: Sequence[str] = ()) -> PreparedProof:
-    """Map what the located visual reading concluded onto a proof, keeping its evidence as the receipt."""
-    evidence: AuditEvidence | None = result.evidence
-    sources = tuple(evidence.sources) if evidence is not None else ()
-    if result.status == "ERR":
-        raise UnreadableOriginal(result.suggestions or "原件图形读取发生技术错误，未作业务判断。", evidence)
-    cited = sources or (carrier.fallback_source(),)
-    scope = ReadScope(total=1, checked=1, searched_sources=cited)
-    outcome: PointOutcome
-    if result.status == "PASS":
-        outcome = Met(witnesses=cited, summary=result.suggestions)
-    elif result.status == "NG":
-        defect = ScopeDefect(
-            point_id="visual-facts",
-            requirement=requirement,
-            observation=result.suggestions or "原件图形观察不满足条款",
-            rule_quote=quote_clause(rule_text, *quotes),
-            scope=scope,
-            sources=cited,
-        )
-        outcome = Violated(defect=defect)
-    else:
-        outcome = Undetermined(gap=UnreadGap(point_id="visual-facts", scope_label=requirement, reason=result.suggestions or "原件图形事实尚不能确认", sources=sources))
-    return PreparedProof(proof=ClauseProof(outcomes=(outcome,), scope=scope), evidence=evidence)
-
-
 def fixture_visual_proof(doc: Original, batch: GroupContextInput, carrier: CarrierWorkbook, rule_text: str, *, attachments: bool, requirement: str) -> PreparedProof | ClauseProof:
-    """A PDF whose tables cannot be confirmed is read as located visual facts; every other format stays unconfirmed."""
     if carrier.source_format != "pdf":
         return unconfirmed(carrier, rule_text, requirement)
-    from types import SimpleNamespace
-
-    from audit.engine.checkers.document_visual_checks import fixture_visual_check
-
-    known = batch.by_audit_id.get(doc.file_version_id)
-    audit = AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path), file_metadata=dict(getattr(known, "file_metadata", None) or {}))
-    agent = SimpleNamespace(audit_file=audit, _visual_fact_cache={}, get_rule_by_index=lambda _index: {"category": "原件图形检查", "rule_to_check": rule_text, "priority": "P0"})
-    result = fixture_visual_check(agent, 0, attachments=attachments)
-    return visual_result_proof(result, carrier, rule_text, requirement=requirement)
+    return fixture_pdf_proof(doc, batch, rule_text, attachments=attachments, customer="li")
 
 
 # ══════════════════════════════════════════════════════════════════════════════════════════════════

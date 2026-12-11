@@ -29,6 +29,7 @@ from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.fact_questions import FIELD_LIMIT, PROMPT_LIMIT, FactQuestion
 from audit.models import ExcelCell, ExcelRange, FileSpan, Locator
+from audit.proofs import BoundsCriterion
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.quantity_ir import TextAt, parse_spec, parse_split_spec
@@ -99,10 +100,12 @@ _ACCEPT = ("可接受", "合格", "通过", "ok", "acceptable", "gaugeisok", "ga
 _MARGINAL = ("marginal", "临界", "near", "conditional", "有条件接受", "有条件")
 
 
-_REJECT = ("不", "not", "poor", "unaccept", "reject", "improve", "改进", "改善", "fail", "bad", "需整改")
-
-
 _CONCLUSION_LABEL = re.compile(r"^(结论|conclusion|conclude|判定|judgement|judgment)")
+
+
+def _stores_percent(cell) -> bool:
+    # A quoted or escaped percent sign is a literal suffix, not an Excel scale.
+    return "%" in re.sub(r'"[^"]*"|\\.', "", cell.number_format)
 
 
 def _text(value: Any) -> str:
@@ -119,21 +122,6 @@ def _c(value: Any) -> str:
 
 def _fmt(value: Decimal | None) -> str:
     return "无" if value is None else format(round(value, 4).normalize(), "f")
-
-
-def verdict(text: str) -> str:
-    """accept, marginal, reject or unknown for one written conclusion (MSA:1's list of equivalent wordings)."""
-    raw = unicodedata.normalize("NFKC", text).casefold()
-    words = compact(raw).replace("＆", "&")
-    if not words:
-        return "unknown"
-    if any(term in words for term in _MARGINAL):
-        return "marginal"
-    if any(term in words for term in _REJECT) or re.search(r"\bng\b", raw):
-        return "reject"
-    if any(term in words for term in _ACCEPT):
-        return "accept"
-    return "unknown"
 
 
 def gauge_family(name: str) -> str | None:
@@ -234,12 +222,6 @@ class Report:
     text: str = ""
     title: str = ""
     conclusions: list[str] = field(default_factory=list)
-    grr: Decimal | None = None
-    # Every %GRR the report lists (relative to total variation and to tolerance); `grr` is the highest of them.
-    grrs: list[Decimal] = field(default_factory=list)
-    ndc: Decimal | None = None
-    kappas: list[Decimal] = field(default_factory=list)
-    overall: list[Decimal] = field(default_factory=list)
     signature: tuple = ()
     place: Any = None
     # Separately anchored conclusion and metric evidence.
@@ -271,11 +253,28 @@ class Report:
     def named(self, gauge: str) -> bool:
         return any(_same_gauge(gauge, name) for name in self.names)
 
-    def add_grr(self, value: Decimal | None) -> None:
-        """MSA:2: a report listing %GRR against total variation and against tolerance has both compared with 10% and 30%."""
-        if value is not None and value not in self.grrs:
-            self.grrs.append(value)
-            self.grr = max(self.grrs)
+    def values(self, role: Literal["%GRR", "ndc", "Kappa", "overall"]) -> tuple[Decimal, ...]:
+        return tuple(value for value, _source in self.observations.get(role, ()))
+
+    @property
+    def grrs(self) -> tuple[Decimal, ...]:
+        return tuple(dict.fromkeys(self.values("%GRR")))
+
+    @property
+    def grr(self) -> Decimal | None:
+        return max(self.grrs, default=None)
+
+    @property
+    def ndc(self) -> Decimal | None:
+        return min(self.values("ndc"), default=None)
+
+    @property
+    def kappas(self) -> tuple[Decimal, ...]:
+        return self.values("Kappa")
+
+    @property
+    def overall(self) -> tuple[Decimal, ...]:
+        return self.values("overall")
 
 
 @dataclass(frozen=True)
@@ -471,7 +470,7 @@ def literal_support(role: str, value: str) -> str | None:
     return None
 
 
-def read_statements(reports: list[Report], *, approved_grr: Decimal, reject_grr: Decimal, minimum_ndc: Decimal) -> dict[tuple[str, str], str]:
+def read_statements(reports: list[Report], *, approved_grr: BoundsCriterion, reject_grr: BoundsCriterion, minimum_ndc: BoundsCriterion) -> dict[tuple[str, str], str]:
     """One optional read per audited original, irrespective of its number of studies."""
     candidates: dict[tuple[str, str], None] = {}
     for report in reports:
@@ -480,7 +479,11 @@ def read_statements(reports: list[Report], *, approved_grr: Decimal, reject_grr:
         for value in report.conclusions:
             if literal_rating(value) is None:
                 candidates["conclusion", value] = None
-        roles = (["approval", "correction"] if report.grr is not None and approved_grr < report.grr <= reject_grr else []) + (["waiver"] if report.ndc is not None and report.ndc < minimum_ndc else [])
+        roles: list[str] = []
+        if report.grr is not None and not approved_grr.accepts(str(report.grr)) and reject_grr.accepts(str(report.grr)):
+            roles.extend(("approval", "correction"))
+        if report.ndc is not None and not minimum_ndc.accepts(str(report.ndc)):
+            roles.append("waiver")
         for role in roles:
             for value in report.supports.get(role, []):
                 if literal_support(role, value) is None:
@@ -569,15 +572,28 @@ class MsaFacts(TableRead):
     def cite_feature(self, where: str) -> tuple[EvidenceSource, ...]:
         return tuple(self.facts.cite(*cell) for cell in self.__dict__.get("_feature_cells", {}).get(where, ()))
 
-    def cited_observations(self, report: Report, role: str, values: Iterable[Any]) -> tuple[EvidenceSource, ...]:
+    def observation_sources(self, report: Report, role: str, values: Iterable[Any]) -> tuple[tuple[Any, EvidenceSource, bool], ...]:
+        """Each original operand, with the Excel percentage scale used when reading it."""
         selected = set(values)
-        refs = [cell for value, cell in report.observations.get(role, ()) if value in selected]
-        try:
-            return tuple(cell if isinstance(cell, EvidenceSource) else self.facts.cite(*cell) for cell in refs)
-        except ReadAbort as stop:
-            if stop.status != "UNABLE":
-                raise
-            return ()  # An unmapped PDF operand cannot change a prior verdict merely for presentation.
+        result = []
+        for value, place in report.observations.get(role, ()):
+            if value not in selected:
+                continue
+            if isinstance(place, EvidenceSource):
+                result.append((value, place, False))
+            else:
+                sheet, row, column = place
+                try:
+                    source = self.facts.cite(sheet, row, column)
+                except ReadAbort as stop:
+                    if stop.status != "UNABLE":
+                        raise
+                    return ()
+                result.append((value, source, role == "%GRR" and _stores_percent(sheet.cell(row, column))))
+        return tuple(result)
+
+    def cited_observations(self, report: Report, role: str, values: Iterable[Any]) -> tuple[EvidenceSource, ...]:
+        return tuple(source for _value, source, _percent in self.observation_sources(report, role, values))
 
     def located_fields(self, row: PlanRow, *roles: str) -> tuple[EvidenceSource, ...]:
         """A returned location must be a field the reader actually bound, never a default column."""
@@ -682,10 +698,7 @@ class MsaFacts(TableRead):
             if len(cells_here) > 1 and all(cells_here):
                 rows, columns = [int(m.group(2)) for m in cells_here if m], [col_number(m.group(1)) for m in cells_here if m]
                 first = ExcelRange(sheet=first.sheet, start=ref(min(rows), min(columns)), end=ref(max(rows), max(columns)))
-        data = {"file_version_id": version, "field": field, "prompt": prompt, "answer_type": "text", "locator": first.model_dump(mode="json")}
-        if merge_scope != "clause":
-            data["merge_scope"] = merge_scope
-        return FactQuestion.model_validate(data)
+        return FactQuestion(file_version_id=version, field=field, prompt=prompt, answer_type="text", locator=first, merge_scope=merge_scope)
 
     def report_sources(self, report: Report) -> tuple[EvidenceSource, ...]:
         """The cells that say what a report is and what it concluded (``cite_report``), as sources."""
@@ -1001,7 +1014,7 @@ class MsaFacts(TableRead):
     def cgk_blocks(self, ctx: RuleContext):
         """Paired indices, requirements printed on this original, and its declared rating."""
         groups: list[Any]
-        requirement: list[Any]
+        requirement: list[tuple[Decimal, EvidenceSource]]
         groups, requirement, judged = [], [], None
         if str(self.target.file_url).lower().endswith(".pdf"):
             return groups, requirement, judged
@@ -1023,8 +1036,8 @@ class MsaFacts(TableRead):
                     source = self.facts.cite(ws, row, measured[0]) if measured else None
                     (cgks if word.startswith("cgk") else cgs).append((row, column, measured[1] if measured else None, source))
                 elif "要求" in word and "cg" in word:
-                    self.cite(ws, row, column)
-                    requirement.extend(Decimal(n) for n in re.findall(r"(?<![\w.])([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?![\w.])", _text(text)))
+                    printed = self.facts.cite(ws, row, column)
+                    requirement.extend((Decimal(n), printed) for n in re.findall(r"(?<![\w.])([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?![\w.])", _text(text)))
                 elif "是否合适" in word:
                     marks = self.right(grid, row, column, gap=8)
                     for index, (col, value) in enumerate(marks):
@@ -1700,22 +1713,17 @@ class MsaFacts(TableRead):
                 elif word in {"%grr", "%r&r", "ndc"} and (value := grid.get((row, column + 1))):
                     if re.fullmatch(r"-?\d+(?:\.\d+)?%?", _c(value)):
                         number = Decimal(_c(value).rstrip("%"))
-                        if word == "ndc":
-                            report.ndc = number
-                        else:
-                            if "%" in ws.cell(row, column + 1).number_format and not value.endswith("%"):
-                                number *= 100
-                            report.add_grr(number)
+                        if word != "ndc" and _stores_percent(ws.cell(row, column + 1)) and not value.endswith("%"):
+                            number *= 100
                         report.observed("ndc" if word == "ndc" else "%GRR", number, (ws, row, column + 1))
                 elif re.match(r"^%(grr|r&r)=", word):
                     if operand := self.formula_value(grid, row, column, ws=ws):
                         amount, rr, cc = operand
-                        report.add_grr(amount)
                         report.observations.setdefault("%GRR", []).append((amount, (ws, rr, cc)))
-                elif re.match(r"^ndc=", word) and report.ndc is None:
+                elif re.match(r"^ndc=", word):
                     if operand := self.formula_value(grid, row, column):
-                        report.ndc, rr, cc = operand
-                        report.observations.setdefault("ndc", []).append((report.ndc, (ws, rr, cc)))
+                        amount, rr, cc = operand
+                        report.observations.setdefault("ndc", []).append((amount, (ws, rr, cc)))
             elif kind in ("Kappa", "Attr"):
                 if compact(label) in _RESULT:
                     values = [(column, inline)] if inline else self.right(grid, row, column, gap=0)
@@ -1728,7 +1736,6 @@ class MsaFacts(TableRead):
                     for c, value in self.right(grid, row, column):
                         if re.fullmatch(r"-?\d+(?:\.\d+)?", _c(value)):
                             number = Decimal(_c(value))
-                            (report.kappas if word == "kappa" else report.overall).append(number)
                             report.observed("Kappa" if word == "kappa" else "overall", number, (ws, row, c))
             if kind == "GRR":
                 role = _SUPPORT.get(compact(label))
@@ -1748,7 +1755,7 @@ class MsaFacts(TableRead):
                 if _c(grid.get((r, c), "")) == "=" and (value := grid.get((r, c + 1))) is not None and re.fullmatch(r"-?\d+(\.\d+)?%?", _c(value)):
                     number = Decimal(_c(value).rstrip("%"))
                     # A spreadsheet percentage cell stores a fraction (0.0415 = 4.15%).
-                    if ws is not None and not _c(value).endswith("%") and "%" in ws.cell(r, c + 1).number_format:
+                    if ws is not None and not _c(value).endswith("%") and _stores_percent(ws.cell(r, c + 1)):
                         number *= 100
                     return number, r, c + 1
         return None
@@ -1828,10 +1835,12 @@ class MsaFacts(TableRead):
                     elif role in {"特性", "测量参数"} and value:
                         report.characteristic = value
                         report.studied += (value,)
-                    elif role == "ndc" and re.fullmatch(r"\d+(?:\.\d+)?", _c(value)):
-                        report.ndc = Decimal(_c(value))
-                    elif role in {"%grr", "%r&r"} and re.fullmatch(r"\d+(?:\.\d+)?%", _c(value)):
-                        report.add_grr(Decimal(_c(value).rstrip("%")))
+                    elif role == "ndc":
+                        if not re.fullmatch(r"\d+(?:\.\d+)?", _c(value)):
+                            continue
+                    elif role in {"%grr", "%r&r"}:
+                        if not re.fullmatch(r"\d+(?:\.\d+)?%", _c(value)):
+                            continue
                     else:
                         continue
                     if value:
@@ -1842,7 +1851,7 @@ class MsaFacts(TableRead):
                         elif role in {"%grr", "%r&r"}:
                             pair = "%GRR", Decimal(_c(value).rstrip("%"))
                         elif role == "ndc":
-                            pair = "ndc", report.ndc
+                            pair = "ndc", Decimal(_c(value))
                         elif role in {"零件号", "零件代号"}:
                             pair = "part", value
                         elif role in _SUPPORT:
@@ -1887,13 +1896,15 @@ class MsaFacts(TableRead):
                     if word in {"kappa", "overallkappa"}:
                         for where, raw in row_values(box):
                             if re.fullmatch(r"-?\d+(?:\.\d+)?", _c(raw)):
-                                (report.kappas if word == "kappa" else report.overall).append(Decimal(_c(raw)))
+                                amount = Decimal(_c(raw))
                                 cite_value(report, where, line, raw)
+                                report.observations.setdefault("Kappa" if word == "kappa" else "overall", []).append((amount, report.pdf_evidence[-1]))
                     elif match := re.fullmatch(r"conclude(?:[:：]\s*(.+)|(Good|Marginal|Acceptable|Unacceptable|Poor|OK|NG|Pass|Fail))?", line, re.I):
                         # A PDF can concatenate the heading with the first rating. Never consume unlabelled words elsewhere on the page.
                         for where, raw in ([(box, match[1] or match[2])] if match[1] or match[2] else []) + row_values(box):
                             report.conclusions.append(raw)
                             cite_value(report, where, line, raw)
+                            report.observations.setdefault("conclusion", []).append((raw, report.pdf_evidence[-1]))
                 if report.kappas or report.overall:
                     report.kind = "Kappa"
         return found

@@ -69,8 +69,6 @@ _EXISTENCE_FIELDS = frozenset({"seal", "controlled_stamp", "authorization_table_
 
 
 _MAX_SUBMISSION_OPTIONS = 12
-# "At least one reason" holds when any warrant page shows it; a blank template copy cannot contradict it.
-_ANY_PAGE_FIELDS = frozenset({"submission_any_checked", "submission_other_present"})
 
 
 def _submission_option_regions(page, section):
@@ -234,7 +232,7 @@ def _source_identity(audit, cache):
     return digest
 
 
-def _ocr_pdf_facts(audit, fields, witness, *, pages, cache, field_scopes=None, native_by_scope=None):
+def _ocr_pdf_facts(audit, fields, witness, *, pages, cache):
     from documents.ocr.env import ocr_policy_identity
 
     from audit.engine.checkers.ocr_visual_facts import observe_ocr_images
@@ -246,7 +244,7 @@ def _ocr_pdf_facts(audit, fields, witness, *, pages, cache, field_scopes=None, n
     if identity_key in cache and cache[identity_key] != policy:
         raise ValueError("OCR configuration changed during the audit")
     cache[identity_key] = policy
-    key = ("ocr_visual", digest, tuple(pages), tuple(sorted(fields.items())), tuple((field, tuple(scopes)) for field, scopes in sorted((field_scopes or {}).items())))
+    key = ("ocr_visual", digest, tuple(pages), tuple(sorted(fields.items())))
     if key not in cache:
         observations = []
         try:
@@ -256,9 +254,7 @@ def _ocr_pdf_facts(audit, fields, witness, *, pages, cache, field_scopes=None, n
                 fields,
                 lambda *args, **kwargs: observations.append((args, kwargs)),
                 context_by_scope=context,
-                field_scopes=field_scopes,
-                any_fields=_EXISTENCE_FIELDS | _ANY_PAGE_FIELDS,
-                native_by_scope=native_by_scope,
+                any_fields=_EXISTENCE_FIELDS,
                 request_cache=cache,
             )
             _source_identity(audit, cache)
@@ -274,152 +270,6 @@ def _ocr_pdf_facts(audit, fields, witness, *, pages, cache, field_scopes=None, n
     for args, kwargs in observations:
         witness(*args, **kwargs)
     return dict(facts)
-
-
-def read_psw_pdf_visual_facts(audit, fields: dict[str, str], witness, *, cache: dict[Any, Any], batch_fields: dict[str, str] | None = None, rule_no: int | None = None) -> dict[str, object]:
-    """Plan every applicable PSW/authorization page, then request them once.
-
-    Multiple warrant pages remain separate scopes. No page is selected by
-    order, missing identity or a presumed instruction role.
-    """
-    from documents.pdf.observations import valid_pdf_bbox
-
-    from audit.engine.checkers.psw_checkbox_evidence import read_disposition_facts
-
-    all_fields = batch_fields or fields
-    result: dict[str, object] = dict.fromkeys(all_fields)
-    digest = _source_identity(audit, cache)
-    native_by_scope: dict[str, dict[str, object]] = {}
-    with fitz.open(audit.file_url) as document:
-        if document.needs_pass:
-            raise VisualFactsUnavailable("原件访问权限尚不能确认。")
-        warrant = [page.number + 1 for page in document if page.search_for("经授权的供方代表签字") or page.search_for("认可情况")]
-        authorization = [page.number + 1 for page in document if page.search_for("部门章授权声明")]
-        if not warrant and len(document) == 1:
-            warrant = [1]
-        if not warrant:
-            return {field: None for field in fields}
-        # With a located authorization title, inspect those pages. If the
-        # rule needs to establish its absence, every page in a small source is
-        # an explicit scope; a missing native title cannot prove absence.
-        authorization_scopes = authorization
-        if not authorization and any(field.startswith("authorization_") for field in all_fields) and len(document) <= 10:
-            authorization_scopes = list(range(1, len(document) + 1))
-        pages = sorted(set(warrant + authorization_scopes))
-        if len(pages) > 10:
-            raise VisualFactsUnavailable("本次所需原页超出有界视觉读取范围。")
-        scopes = {}
-        selected_fields = {}
-        for field, description in all_fields.items():
-            relevant = authorization_scopes if field.startswith("authorization_") else warrant
-            if relevant:
-                scopes[field] = [f"pdf:{number}" for number in relevant]
-                selected_fields[field] = description
-        for number in warrant:
-            page = document[number - 1]
-            native = read_disposition_facts(
-                [item for item in _native_disposition_texts(page) if valid_pdf_bbox(item["pdf_bbox"], page.rect.width, page.rect.height)],
-                lambda locator, excerpt, **kwargs: witness({**locator, "file_version_id": audit.audit_id}, excerpt, **kwargs),
-                page=number,
-                source_sha256=digest,
-            )
-            for field in _DISPOSITION_FIELDS.intersection(all_fields):
-                native_by_scope.setdefault(field, {})[f"pdf:{number}"] = native[field]
-        for field, observations in native_by_scope.items():
-            values = list(observations.values())
-            if all(value is not None for value in values) and len(set(values)) == 1:
-                result[field] = values[0]
-                selected_fields.pop(field, None)
-                scopes.pop(field, None)
-        if authorization and "authorization_table_present" in all_fields:
-            result["authorization_table_present"] = True
-            for number in authorization:
-                for bounds in document[number - 1].search_for("部门章授权声明"):
-                    witness(
-                        {
-                            "kind": "pdf_region",
-                            "page": number,
-                            "bbox": list(bounds),
-                            "coordinate_system": "pdf_points_unrotated",
-                            "source_sha256": digest,
-                            "file_version_id": audit.audit_id,
-                            "element": "authorization_title",
-                            "fact": "authorization_table_present",
-                        },
-                        "部门章授权声明",
-                        visual=False,
-                    )
-            selected_fields.pop("authorization_table_present", None)
-            scopes.pop("authorization_table_present", None)
-        if authorization and "authorization_company_stamp_present" in all_fields:
-            regions = {}
-            for number in authorization:
-                document[number - 1].set_rotation(0)
-                regions[number] = pdf_field_region(document[number - 1], {"authorization_company_stamp_present"})
-            # A stamp position holding no mark at all needs no visual reading.
-            if not any(_region_may_hold_stamp(document[number - 1], region) for number, region in regions.items()):
-                result["authorization_company_stamp_present"] = False
-                for number, region in regions.items():
-                    witness(
-                        {
-                            "kind": "pdf_region",
-                            "page": number,
-                            "bbox": list(region),
-                            "coordinate_system": "pdf_points_unrotated",
-                            "source_sha256": digest,
-                            "file_version_id": audit.audit_id,
-                            "element": "authorization_stamp_region",
-                            "fact": "authorization_company_stamp_present",
-                        },
-                        "完整区域未包含图形印章对象",
-                        visual=False,
-                    )
-                selected_fields.pop("authorization_company_stamp_present", None)
-                scopes.pop("authorization_company_stamp_present", None)
-    from audit.engine.checkers.psw_visual_evidence import evaluate_psw_observation
-
-    if all(result[field] is not None for field in fields) or (rule_no is not None and evaluate_psw_observation(rule_no, result).status in {"PASS", "NG"}):
-        return {field: result[field] for field in fields}
-
-    def request_stage(stage):
-        stage_scopes = {field: scopes[field] for field in stage}
-        stage_pages = sorted({int(scope.split(":")[1]) for names in stage_scopes.values() for scope in names})
-        return _ocr_pdf_facts(audit, stage, witness, pages=stage_pages, cache=cache, field_scopes=stage_scopes, native_by_scope=native_by_scope)
-
-    result = _psw_stages(result, selected_fields, rule_no, request_stage)
-    return {field: result[field] for field in fields}
-
-
-def _psw_stages(result, selected_fields, rule_no, request_stage):
-    from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, evaluate_psw_observation, normalize_psw_stamp_facts
-
-    required = PSW_RULE_FIELDS.get(rule_no, selected_fields)
-    groups = ({"psw_stamp_present", "psw_stamp_ending_text"}, {"authorized_signature_present"}, _DISPOSITION_FIELDS)
-    for group in groups:
-        if not set(required).intersection(group):
-            continue
-        core_fields = {field: description for field, description in selected_fields.items() if field in group}
-        if core_fields:
-            result.update(request_stage(core_fields))
-        result = normalize_psw_stamp_facts(result)
-        if rule_no is not None and evaluate_psw_observation(rule_no, result).status in {"PASS", "NG"}:
-            return result
-    if rule_no is not None and evaluate_psw_observation(rule_no, result).status in {"PASS", "NG"}:
-        return result
-    needed = set()
-    if rule_no == 3 and (result.get("psw_stamp_ends_with_company") is False or (result.get("authorization_table_present") is True and result.get("psw_stamp_present") is True)):
-        needed = {"authorization_table_present", "authorization_company_stamp_present"}
-    elif rule_no == 7:
-        needed = {"submission_any_checked", "submission_other_present"}
-    elif rule_no == 8 and result.get("approved_checked") is True and result.get("conditional_checked") is False and result.get("rejected_checked") is False:
-        needed = {"dimensional_checked", "appearance_checked", "material_functional_checked", "statistical_checked", "requirements_yes_checked"}
-    elif rule_no in {9, 10} and result.get("conditional_checked") is True and result.get("approved_checked") is False and result.get("rejected_checked") is False:
-        needed = {"approval_date", "comments_present"}
-    # Follow the declared order: the request must not depend on set iteration.
-    branch = {field: description for field, description in selected_fields.items() if field in needed and result.get(field) is None}
-    if branch:
-        result.update(request_stage(branch))
-    return result
 
 
 def _raster_visual_facts(audit, fields, witness, cache):
@@ -486,7 +336,6 @@ def read_original_pdf_visual_facts(
     operation="v4_original_visual_facts",
     cache: dict[Any, Any] | None = None,
     source_pages: Sequence[int] | None = None,
-    batch_fields: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Native facts first, then dedicated OCR observations.
 
@@ -497,15 +346,7 @@ def read_original_pdf_visual_facts(
     if Path(audit.file_url).suffix.casefold() in {".png", ".jpg", ".jpeg", ".webp"}:
         if source_pages is not None and list(source_pages) != [1]:
             raise VisualFactsUnavailable("单张图像没有该原页范围。")
-        all_fields = batch_fields or fields
-        if operation.startswith("psw_rule_"):
-            initial = dict.fromkeys(all_fields)
-            observed = _psw_stages(initial, all_fields, int(operation.rsplit("_", 1)[-1]), lambda stage: _raster_visual_facts(audit, stage, witness, cache))
-        else:
-            observed = _raster_visual_facts(audit, all_fields, witness, cache)
-        return {field: observed.get(field) for field in fields}
-    if operation.startswith("psw_rule_"):
-        return read_psw_pdf_visual_facts(audit, fields, witness, cache=cache, batch_fields=batch_fields, rule_no=int(operation.rsplit("_", 1)[-1]))
+        return _raster_visual_facts(audit, fields, witness, cache)
     digest = _source_identity(audit, cache)
     with fitz.open(audit.file_url) as document:
         if source_pages is not None:

@@ -187,43 +187,47 @@ def test_a_conclusion_read_from_an_unreadable_cell_is_not_reached(transcribed_ta
     assert "第1页是扫描页，内容由机器转写，请对照原件核实。" in reason
 
 
-def test_a_failure_proven_from_legible_cells_is_not_held_back_by_an_unclear_cell_elsewhere(transcribed_tables):
+@pytest.mark.parametrize(
+    ("legible_defect", "unclear_defect", "expected_status"),
+    [(True, False, "NG"), (False, True, "UNABLE"), (True, True, "NG")],
+)
+def test_only_a_defect_depending_on_an_unreadable_scan_becomes_a_gap(transcribed_tables, legible_defect, unclear_defect, expected_status):
+    from audit.checker_core import ProofChecker
+    from audit.proofs import BooleanFactEvaluation, FactQuestion, Undetermined, UnreadGap, proof_all
+
     with transcribed_tables() as facts:
-        facts.cite(*cell(facts, st.UNREADABLE))
         legible = facts.cite(*cell(facts, "G-01"))
-        proven = facts.finish_proof(
-            ClauseProof(
-                outcomes=(
-                    Violated(
-                        defect=ScopeDefect(
-                            point_id="missing-report",
-                            requirement="每台量具附有对应报告",
-                            observation="G-01没有对应报告",
-                            rule_quote="量具清单",
-                            scope=ReadScope(total=1, checked=1),
-                            sources=(legible,),
-                        )
-                    ),
-                )
-            )
-        )
-    with transcribed_tables() as facts:
         unclear = facts.cite(*cell(facts, st.UNREADABLE))
-        relies = facts.finish_proof(
-            ClauseProof(
-                outcomes=(
-                    Violated(
-                        defect=ScopeDefect(
-                            point_id="wrong-shop",
-                            requirement="使用地点为规定的车间",
-                            observation=f"使用地点“{st.UNREADABLE}”不是规定的车间",
-                            rule_quote="使用地点",
-                            scope=ReadScope(total=1, checked=1),
-                            sources=(unclear,),
-                        )
-                    ),
-                )
+        missing = Violated(
+            defect=ScopeDefect(
+                point_id="missing-report", requirement="每台量具附有对应报告", observation="G-01没有对应报告", rule_quote="量具清单", scope=ReadScope(total=1, checked=1), sources=(legible,)
             )
         )
-    assert proven.proof.status == "NG" and "G-01没有对应报告" in proven.proof.derive_reason()
-    assert relies.proof.status == "UNABLE" and "程序读到的情况：" in relies.proof.derive_reason() and "使用地点" in relies.proof.derive_reason()
+        wrong_shop = Violated(
+            defect=ScopeDefect(
+                point_id="wrong-shop",
+                requirement="使用地点为规定的车间",
+                observation=f"使用地点“{st.UNREADABLE}”不是规定的车间",
+                rule_quote="使用地点",
+                scope=ReadScope(total=1, checked=1),
+                sources=(unclear,),
+            )
+        )
+        outcomes = tuple(o for o, included in ((missing, legible_defect), (wrong_shop, unclear_defect)) if included)
+        proof = facts.finish_proof(ClauseProof(outcomes=outcomes)).proof
+        if legible_defect and unclear_defect:
+            signature = ClauseProof(
+                outcomes=(Undetermined(gap=UnreadGap(point_id="signature", scope_label="签字栏", reason="签字待核对", sources=(legible,))),),
+                fact_questions=(FactQuestion(file_version_id="v1", field="signature", prompt="是否已签字？", answer_type="boolean", locator=legible.locator),),
+                fact_evaluation=BooleanFactEvaluation(file_version_id="v1", resolves_point="signature", facts={"signature": None}, description="签字属实"),
+            )
+            pending = facts.finish_proof(proof_all(ClauseProof(outcomes=outcomes), signature)).proof
+            assert ProofChecker.verify_clause_proof(pending, target_version="v1", allowed_versions={"v1"}, rule_text="量具清单和使用地点").ok
+            answered = pending.with_confirmed_facts("v1", {"signature": True})
+            assert answered.proof_points() == proof.proof_points()
+
+    assert proof.status == expected_status
+    assert [o for o in proof.outcomes if isinstance(o, Violated)] == ([missing] if legible_defect else [])
+    gaps = [p for p in proof.proof_points() if p.kind == "unread_gap"]
+    assert [(g.point_id, g.sources) for g in gaps] == ([("wrong-shop", (unclear,))] if unclear_defect else [])
+    assert ProofChecker.verify_clause_proof(proof, target_version="v1", allowed_versions={"v1"}, rule_text="量具清单和使用地点").ok

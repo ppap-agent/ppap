@@ -292,9 +292,9 @@ check_b = clause("B")(check)
 
 
 def test_a_checked_correction_replaces_the_verdict_and_keeps_the_program_one(tmp_path, monkeypatch):
-    snapshot, sources, spec, suite = build()
-    reason = "A2 至 B2 记录了工序及特殊特性，参考文件有签字"
-    witnesses = [source({"kind": "xlsx_range", "sheet": "CP", "start": "A2", "end": "B2"}, "OP10\n★"), pdf_source("签字：张三")]
+    snapshot, sources, spec, suite = signer_round(agree=True)
+    reason = "两份冻结原件的签字人一致"
+    witnesses = [cell_source("E2", "张三"), pdf_source("签字：张三")]
     seen = controlled_pi(monkeypatch, correct_first([met(*witnesses)], reason, scope={"total": 2, "checked": 2}))
     result = run(tmp_path, snapshot, sources, spec, suite)
 
@@ -302,12 +302,13 @@ def test_a_checked_correction_replaces_the_verdict_and_keeps_the_program_one(tmp
     assert sorted(seen) == [("file-a", ["UNABLE", "UNABLE"]), ("file-b", ["UNABLE", "UNABLE"])]
     found = by_clause(result)
     corrected = found[("file-a", "A")]
-    assert corrected.status == "PASS" and corrected.suggestions.startswith(CORRECTED_PREFIX + "（程序原结论 无法判断：尚未核实original，No evidence。）")
+    assert corrected.status == "PASS" and corrected.suggestions.startswith(CORRECTED_PREFIX + "（程序原结论 无法判断：尚未核实签字人，签字比对待复核。）")
     semantic = corrected.locator["semantic"]
     assert semantic["deep_review"] == {"decision": "corrected", "program_status": "UNABLE", "status": "PASS", "reason": reason}
     assert semantic["diagnostic_schema_version"] == "2"
     proof = ClauseProof.model_validate(semantic["clause_proof"])
     assert proof.status == "PASS" and proof.scope is not None and proof.scope.is_complete
+    assert corrected.suggestions.endswith("）：" + proof.derive_reason())
     assert [citation.model_dump(mode="json") for citation in proof.cited_sources()] == witnesses
     assert [(citation["file_version_id"], citation["locator"]) for citation in semantic["sources"]] == [(citation["file_version_id"], citation["locator"]) for citation in witnesses]
     assert found[("file-a", "B")].status == "UNABLE" and found[("file-a", "B")].locator["semantic"]["deep_review"]["decision"] == "confirmed"
@@ -339,6 +340,32 @@ def test_a_correction_whose_proof_does_not_check_out_keeps_the_program_verdict(t
     kept = found[("file-a", "A")]
     assert kept.status == "UNABLE" and kept.suggestions == "尚未核实original，No evidence。"
     assert kept.locator["semantic"]["deep_review"] == {"decision": "rejected", "program_status": "UNABLE", "reason": "核对冻结原件", "proposed_status": status, "rejection": rejection}
+
+
+def signer_round(*, agree=False):
+    from openpyxl import load_workbook
+
+    rule = "控制计划与参考文件的签字人须一致"
+    signer = "张三" if agree else "李四"
+    book = load_workbook(io.BytesIO(workbook()))
+    book["CP"]["E2"] = signer
+    out = io.BytesIO()
+    book.save(out)
+    left = cell_source("E2", signer)
+    right = pdf_source("签字：张三")
+    operands = dict(point_id="signer", field="签字人", left_role="控制计划", right_role="参考文件", left_value=signer, right_value="张三", left_source=left, right_source=right)
+    code = f"""from audit.clauses import clause
+from audit.proofs import ClauseProof, RelationCheckpoint, Undetermined, UnreadGap
+
+def check(doc, batch):
+    pending = Undetermined(gap=UnreadGap(point_id="signer", scope_label="签字人", reason="签字比对待复核"))
+    relations = (RelationCheckpoint.model_validate({operands!r}),) if doc.file_version_id == "file-a" else ()
+    return ClauseProof(outcomes=(pending,), relation_checks=relations)
+
+check_a = clause("A")(check)
+check_b = clause("B")(check)
+""".encode()
+    return build(target_bytes=out.getvalue(), checker_code=code, rule_a=rule)
 
 
 @pytest.mark.parametrize(
@@ -390,9 +417,10 @@ def test_ng_corrections_publish_verified_proof_points(tmp_path, monkeypatch, pro
         }
         code = pending_scalar_checker(*specifications[defect["expect"]["kind"]])
         program_status = "UNABLE"
+        snapshot, sources, spec, suite = build(checker_code=code, rule_a=rule)
     else:
-        code = legacy_checker(program_status)
-    snapshot, sources, spec, suite = build(checker_code=code, rule_a=rule)
+        snapshot, sources, spec, suite = signer_round()
+        program_status = "UNABLE"
     controlled_pi(monkeypatch, correct_first([{"kind": "violated", "defect": defect}]))
     corrected = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
     assert corrected.status == "NG"
@@ -404,6 +432,69 @@ def test_ng_corrections_publish_verified_proof_points(tmp_path, monkeypatch, pro
     assert semantic["proof_points"] == [point.model_dump(mode="json") for point in proof.proof_points()]
     published = freeze_published_finding(corrected.model_dump(), references=list(sources), frozen_rules={"file-a": (semantic["rule_version_id"], {"A": rule})})
     assert published["locator"]["semantic"]["proof_points"] == semantic["proof_points"]
+
+
+@pytest.mark.parametrize("include_reference", [False, True])
+def test_a_relation_can_pass_review_with_both_declared_signers(tmp_path, monkeypatch, include_reference):
+    witnesses = [cell_source("E2", "张三")]
+    if include_reference:
+        witnesses.append(pdf_source("签字：张三"))
+    controlled_pi(monkeypatch, correct_first([met(*witnesses)]))
+    item = by_clause(run(tmp_path, *signer_round(agree=True)))[("file-a", "A")]
+    review = item.locator["semantic"]["deep_review"]
+    if include_reference:
+        assert item.status == "PASS" and review["decision"] == "corrected"
+    else:
+        assert item.status == "UNABLE" and review["rejection"] == "relation_witness_missing"
+
+
+def test_review_must_compare_the_declared_signers(tmp_path, monkeypatch):
+    defect = dict(
+        kind="conflict_defect",
+        point_id="signer",
+        field="签字人",
+        left_role="控制计划",
+        right_role="参考文件",
+        left_value="OP10",
+        right_value="张三",
+        left_source=cell_source("A2", "OP10"),
+        right_source=pdf_source("签字：张三"),
+    )
+    controlled_pi(monkeypatch, correct_first([{"kind": "violated", "defect": defect}]))
+    item = by_clause(run(tmp_path, *signer_round()))[("file-a", "A")]
+    assert item.status == "UNABLE" and item.locator["semantic"]["deep_review"]["rejection"] == "relation_checkpoint_mismatch"
+
+
+@pytest.mark.parametrize("kind", ["supply_defect", "scope_defect", "conflict_defect"])
+@pytest.mark.parametrize("point_id", ["observation", "invented"])
+def test_cpk_cannot_be_failed_as_an_unbound_non_scalar_obligation(tmp_path, monkeypatch, kind, point_id):
+    source = cell_source("A2", "OP10")
+    if kind == "supply_defect":
+        operands = dict(mode="missing", document="附加报告", checked_versions=["file-a"], sources=[source])
+    elif kind == "scope_defect":
+        operands = dict(requirement="提供附加报告", observation="无报告", rule_quote="OP10 的 Cpk 必须 >1.33", scope={"total": 1, "checked": 1}, sources=[source])
+    else:
+        operands = dict(field="Cpk", left_role="OP10", right_role="OP20", left_value="1.5", right_value="1", left_source=cell_source("B2", "1.5"), right_source=cell_source("B3", "1"))
+    controlled_pi(monkeypatch, correct_first([{"kind": "violated", "defect": {"kind": kind, "point_id": point_id, **operands}}]))
+    item = by_clause(run(tmp_path, *cpk_round()))[("file-a", "A")]
+    assert item.status == "PASS" and item.locator["semantic"]["deep_review"]["decision"] == "rejected"
+
+
+@pytest.mark.parametrize("outcome", [met(cell_source("A2", "OP10")), {"kind": "not_applicable", "basis": "只适用于 OP20", "witnesses": [cell_source("A2", "OP10")]}])
+def test_a_witness_cannot_discharge_a_frozen_scope_defect(tmp_path, monkeypatch, outcome):
+    snapshot, sources, spec, suite = build(checker_code=legacy_checker("NG"), rule_a="参考文件须有有效签字")
+    controlled_pi(monkeypatch, correct_first([outcome]))
+    item = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
+    assert item.status == "NG" and item.locator["semantic"]["deep_review"]["rejection"] == "unresolved_non_scalar_obligation"
+
+
+@pytest.mark.parametrize("outcome", [met(cell_source("A2", "OP10")), {"kind": "not_applicable", "basis": "只适用于 OP20", "witnesses": [cell_source("A2", "OP10")]}])
+def test_unrelated_process_code_cannot_settle_an_unbound_signature_gap(tmp_path, monkeypatch, outcome):
+    code = CODE.replace(b'scope_label="original"', b'scope_label="signature"')
+    controlled_pi(monkeypatch, correct_first([outcome]))
+    item = by_clause(run(tmp_path, *build(checker_code=code, rule_a="参考文件须有有效签字")))[("file-a", "A")]
+    assert item.status == "UNABLE"
+    assert item.locator["semantic"]["deep_review"]["rejection"] == "unbound_review_obligation"
 
 
 def test_a_verified_ng_correction_projects_a_diagnostic_action(tmp_path, monkeypatch):
@@ -445,7 +536,8 @@ def test_undetermined_corrections_publish_gaps(tmp_path, monkeypatch, program_st
 
 
 def test_not_applicable_correction_requires_a_basis_and_witness(tmp_path, monkeypatch):
-    snapshot, sources, spec, suite = build(rule_a="仅适用于 OP20 工序")
+    code = pending_scalar_checker("工序", "A2", "check_in_set(original, allowed=('OP20',), exempt_tokens=('OP10',), **arguments)")
+    snapshot, sources, spec, suite = build(checker_code=code, rule_a="仅适用于 OP20 工序，OP10 豁免")
     controlled_pi(monkeypatch, correct_first([{"kind": "not_applicable", "basis": "条款限于 OP20 工序，原件为 OP10", "witnesses": [cell_source("A2", "OP10")]}]))
     corrected = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
     assert corrected.status == "NA"
@@ -454,8 +546,7 @@ def test_not_applicable_correction_requires_a_basis_and_witness(tmp_path, monkey
     assert semantic["clause_proof"]["outcomes"][0]["basis"] == "条款限于 OP20 工序，原件为 OP10"
 
 
-@pytest.mark.parametrize(("address", "lower"), [("B2", "1.67"), ("B3", "1.33")], ids=["other-threshold", "other-operation"])
-def test_deep_cannot_change_a_frozen_cpk_check(tmp_path, monkeypatch, address, lower):
+def cpk_round(*, criterion="limit", result="proof", check_second=False):
     from openpyxl import Workbook
 
     book = Workbook()
@@ -467,25 +558,86 @@ def test_deep_cannot_change_a_frozen_cpk_check(tmp_path, monkeypatch, address, l
     content = io.BytesIO()
     book.save(content)
     rule = "OP10 的 Cpk 必须 >1.33"
-    code = b"""from decimal import Decimal
+    code = f"""from decimal import Decimal
 from audit.clauses import clause, clause_rule_text
 from audit.models import EvidenceSource, ExcelCell
-from audit.proofs import ClauseProof, Undetermined, UnreadGap
-from audit.tools.audit_ir import Read, check_in_bounds
+from audit.proofs import BoundsCriterion, ClauseProof, Undetermined, UnreadGap
+from audit.tools.audit_ir import Read, check_bounds
+
+limit = BoundsCriterion(unit="Cpk", lower=Decimal("1.33"), lower_inclusive=False)
 
 def check(doc, batch):
     if doc.file_version_id != "file-a":
         return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
     source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="B2"), excerpt="1.5")
-    return check_in_bounds(Read("1.5", source), point_id="observation", field="OP10 Cpk", rule_quote=clause_rule_text(doc,batch),
-                           unit="Cpk", lower=Decimal("1.33"), lower_inclusive=False)
+    proof = check_bounds(Read("1.5", source), {criterion}, point_id="observation", field="Cpk", rule_quote=clause_rule_text(doc,batch))
+    if {check_second}:
+        second = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="B3"), excerpt="1")
+        second_proof = check_bounds(Read("1", second), limit, point_id="second", field="Cpk", rule_quote=clause_rule_text(doc,batch))
+    return {result}
 
-check_a = clause("A")(check)
+check_a = clause("A", field_criteria={{"Cpk": limit}})(check)
 check_b = clause("B")(check)
-"""
-    snapshot, sources, spec, suite = build(target_bytes=content.getvalue(), checker_code=code, rule_a=rule)
+""".encode()
+    return build(target_bytes=content.getvalue(), checker_code=code, rule_a=rule)
+
+
+@pytest.mark.parametrize(
+    ("criterion", "result", "check_second", "expected"),
+    [
+        ("limit", "proof", False, "PASS"),
+        ('limit.model_copy(update={"lower": Decimal("1.67")})', "proof", False, "ERR"),
+        ('limit.model_copy(update={"lower": Decimal("1.67")})', 'proof.model_copy(update={"target_checks": ()})', False, "ERR"),
+        ("limit", 'proof.model_copy(update={"target_checks": ()})', False, "ERR"),
+        ("limit", "proof", True, "ERR"),
+        ("limit", "second_proof", True, "ERR"),
+    ],
+    ids=["declared", "altered-checkpoint", "undeclared-defect", "omitted-checkpoint", "omitted-second-row", "other-operation-alone"],
+)
+def test_standard_run_uses_the_criterion_from_the_frozen_checker(criterion, result, check_second, expected):
+    from agent.execution.audit_runtime import run_audit
+
+    snapshot, sources, _, suite = cpk_round(criterion=criterion, result=result, check_second=check_second)
+    bundle = run_audit(snapshot, sources, {snapshot.targets[0].binding.checker_digest: suite.files})
+    finding = next(row for row in bundle["findings"] if row["clause_id"] == "A" and row["file_version_id"] == "file-a")
+    assert finding["status"] == expected
+
+
+@pytest.mark.parametrize("field", ["suggestions", "diagnostics", "clarifications"])
+def test_program_notes_cannot_change_a_verified_cpk_verdict_or_claim_deep_review(tmp_path, field):
+    snapshot, sources, spec, suite = cpk_round()
+
+    class AnnotatedGuest(Guest):
+        def run(self, job, inputs, work, deadline, cancelled, on_progress=None, on_activity=None):
+            super().run(job, inputs, work, deadline, cancelled)
+            path = work / "result" / "bundle.json"
+            bundle = json.loads(path.read_text())
+            finding = next(row for row in bundle["findings"] if row["clause_id"] == "A" and row["file_version_id"] == "file-a")
+            if field == "suggestions":
+                finding["suggestions"] = "深度复核订正：应改用 >1.67。"
+            elif field == "diagnostics":
+                finding["evidence"]["diagnostics"] = [{"code": "budget_notice", "stage": "evaluation", "severity": "warning", "message": "附件图像未读取。"}]
+            else:
+                finding["clarifications"] = [{"id": "limit", "question": "改用 >1.67 吗？", "candidates": ["是", "否"]}]
+            path.write_text(json.dumps(bundle))
+
+    response = run(tmp_path, snapshot, sources, spec.model_copy(update={"analysis_mode": "standard"}), suite, AnnotatedGuest(tmp_path))
+    public = by_clause(response)[("file-a", "A")]
+    assert public.status == "PASS"
+    semantic = public.locator["semantic"]
+    proof = ClauseProof.model_validate(semantic["clause_proof"])
+    assert public.suggestions == proof.derive_reason()
+    assert "deep_review" not in semantic and not response.coverage.clarifications
+    if field == "diagnostics":
+        assert semantic["evidence_incomplete"] and semantic["diagnostics"][0]["code"] == "budget_notice"
+
+
+@pytest.mark.parametrize(("address", "lower"), [("B2", "1.67"), ("B3", "1.33")], ids=["other-threshold", "other-operation"])
+def test_deep_cannot_change_a_frozen_cpk_check(tmp_path, monkeypatch, address, lower):
+    snapshot, sources, spec, suite = cpk_round()
+    rule = snapshot.targets[0].rules["rules"][0]["rule_to_check"]
     actual = "1.5" if address == "B2" else "1"
-    defect = target_defect("OP10 Cpk", cell_source(address, actual), actual, {"kind": "in_bounds", "value": actual, "unit": "Cpk", "lower": lower, "lower_inclusive": False}, rule)
+    defect = target_defect("Cpk", cell_source(address, actual), actual, {"kind": "in_bounds", "value": actual, "unit": "Cpk", "lower": lower, "lower_inclusive": False}, rule)
     controlled_pi(monkeypatch, correct_first([{"kind": "violated", "defect": defect}]))
     finding = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
     assert finding.status == "PASS"
@@ -716,13 +868,10 @@ def test_a_whole_clause_correction_preserves_an_unanswered_independent_question(
 
 
 def test_a_corrected_technical_failure_shows_no_diagnostic_text():
-    from agent.deep_review import _corrected_item
+    from agent.deep_review import _correction_note
 
-    finding = {"clause_id": "A", "file_version_id": "file-a", "status": "ERR", "suggestions": "原件读取失败（SubprocessError），尚未取得业务结论。"}
-    defect = target_defect("工序", cell_source("A2", "OP10"), "OP10", {"kind": "in_set", "allowed": ["OP20"]}, "工序须为 OP20")
-    record = {"program_status": "ERR", "status": "NG", "reason": "原件 A2 为 OP10", "proof": {"outcomes": [{"kind": "violated", "defect": defect}]}}
-    item = _corrected_item(finding, record, "cp.xlsx")
-    assert item["suggestions"] == CORRECTED_PREFIX + "（程序原结论 技术错误）：原件 A2 为 OP10"
+    finding = {"status": "ERR", "suggestions": "原件读取失败（SubprocessError），尚未取得业务结论。"}
+    assert _correction_note(finding, "原件 A2 为 OP10") == CORRECTED_PREFIX + "（程序原结论 技术错误）：原件 A2 为 OP10"
 
 
 def test_the_host_review_time_reaches_the_guest_through_the_job_spec(monkeypatch):
@@ -761,20 +910,20 @@ def typed_program(snapshot, *, range_left: bool = False):
     right = cell_witness("A2", "OP")
     blank_date = cell_witness("D2", "")
     rule_quote = str(snapshot.targets[0].rules["rules"][0]["rule_to_check"])
+    conflict = ConflictDefect(
+        point_id="version",
+        field="version",
+        left_role="reference",
+        left_value="★",
+        left_source=left,
+        right_role="submitted",
+        right_value="OP",
+        right_source=right,
+    )
     proof = ClauseProof(
+        relation_checks=(conflict.checkpoint(),),
         outcomes=(
-            Violated(
-                defect=ConflictDefect(
-                    point_id="version",
-                    field="version",
-                    left_role="reference",
-                    left_value="★",
-                    left_source=left,
-                    right_role="submitted",
-                    right_value="OP",
-                    right_source=right,
-                )
-            ),
+            Violated(defect=conflict),
             Violated(
                 defect=TargetDefect(
                     point_id="date",
@@ -785,7 +934,7 @@ def typed_program(snapshot, *, range_left: bool = False):
                     rule_quote=rule_quote,
                 )
             ),
-        )
+        ),
     )
     item = {
         "clause_id": "A",
@@ -939,6 +1088,7 @@ def test_narrowing_a_comparison_location_requires_a_unique_exact_operand_in_its_
     outcomes = merged["findings"][0]["proof"]["outcomes"]
     assert outcomes[0]["defect"]["left_source"]["locator"] == {"kind": "xlsx_cell", "sheet": "CP", "cell": "B2"}
     assert outcomes[0]["defect"]["right_value"] == "OP" and outcomes[1] == original["proof"]["outcomes"][1]
+    assert merged["findings"][0]["proof"]["relation_checks"][0]["left_source"] == outcomes[0]["defect"]["left_source"]
     assert history["file-a", "A"]["patches"][0]["original_source"]["locator"] == area
 
 
@@ -1098,7 +1248,7 @@ check_b = clause("B")(check_a)
         ("defect_and_unread", "rejected", "independent_points_require_scoped_review"),
         ("rule_gap", "rejected", "unresolved_obligations"),
         ("blocked_gap", "rejected", "unresolved_obligations"),
-        ("unread_only", "corrected", None),
+        ("unread_only", "rejected", "unbound_review_obligation"),
     ],
 )
 def test_v2_mixed_and_unresolved_proof_gaps_enforce_protection_boundaries(tmp_path, monkeypatch, case_kind, expected_decision, expected_rejection):

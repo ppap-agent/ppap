@@ -28,8 +28,8 @@ from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, PdfPage
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, ScopeDefect, Violated
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
+from audit.proofs import ClauseProof, Met, NonEmptyExpect, PointOutcome, ReadScope, ScopeDefect, TargetCheckpoint, Violated
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_pfmea_score, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     finish_carrier,
@@ -44,6 +44,8 @@ from audit.tools.carrier_proofs import (
     violated_non_empty,
     violated_scope,
 )
+from audit.tools.measurement_formula import ScoreOperands
+from audit.tools.pfmea_scores import PfmeaScoreFormula
 from audit.tools.scan_transcription import UNREADABLE
 
 logger = logging.getLogger(__name__)
@@ -53,6 +55,7 @@ CP = PpapDocumentType.CONTROL_PLAN
 FLOW = PpapDocumentType.PROCESS_FLOW_CHART
 SPECIAL = PpapDocumentType.PROCESS_SPECIAL_CHARACTERISTIC_LIST
 NA_BLANK = ("none", "nan", "na")
+RATING_REQUIRED = NonEmptyExpect(blank_tokens=NA_BLANK)
 DEFAULT_BLANK = ("none", "nan")
 
 PFMEA_FIELDS = {
@@ -173,12 +176,6 @@ SPECIAL_RISK = "现有管理方式风险评估"
 SPECIAL_PREVENTION = "高风险管理项预防措施"
 SPECIAL_COLUMNS_REQUIRED = tuple(SPECIAL_COLUMNS)[:18]
 SPECIAL_PARENT = "T1-特性监控方法"
-DIMENSIONS = (
-    ("内部", "工厂内", "厂内", "内"),
-    ("客户工厂", "主机厂", "OEM", "顾客工厂"),
-    ("最终用户", "用户", "终端用户", "消费者"),
-)
-BRACKET_SCORE = re.compile(r"[（(]\s*(\d+)\s*[）)]")
 SPECIAL_ALLOWED = ("关键特殊特性", "重要特殊特性", "NA", "[G]", "[Z]", "G", "Z")
 SPECIAL_CONTROL = frozenset(x.lower() for x in SPECIAL_ALLOWED if x != "NA")
 FLOW_GZ = frozenset(("【g】", "【z】", "[g]", "[z]", "g", "z"))
@@ -227,6 +224,7 @@ class Proof:
         self.carrier = carrier
         self.rule_text = rule_text
         self.outcomes: list[PointOutcome] = []
+        self.target_checks: list[TargetCheckpoint] = []
         self.witnesses: dict[EvidenceSource, None] = {}
         self.ids: set[str] = set()
 
@@ -273,7 +271,7 @@ class Proof:
         if self.witnesses or not self.outcomes:
             summary = "部分核对项符合要求" if self.outcomes else ""
             self.outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary))
-        return finish_carrier(self.carrier, self.outcomes)
+        return finish_carrier(self.carrier, self.outcomes, target_checks=self.target_checks)
 
 
 def sheet_region(carrier: CarrierWorkbook, sheet: Worksheet, start: int = 1, end: int | None = None, width: int | None = None) -> EvidenceSource:
@@ -747,68 +745,31 @@ def pfmea_dates(proof: Proof, fields: Mapping[str, RawFact[Any]], history: Sheet
             proof.met(authority.source)
 
 
-def dimension_scores(value: object) -> list[int] | None:
-    text = compact(value)
-    starts = []
-    for aliases in DIMENSIONS:
-        positions = [text.find(alias) for alias in aliases if alias in text]
-        if not positions:
-            return None
-        starts.append(min(positions))
-    if len(set(starts)) != len(DIMENSIONS):
-        return None
-    bounds = sorted(starts) + [len(text)]
-    scores = []
-    for start, end in zip(bounds, bounds[1:]):
-        found = BRACKET_SCORE.findall(text[start:end])
-        if not found:
-            return None
-        scores.append(max(map(int, found)))
-    return scores
-
-
-def measure_scores(value: object) -> list[int] | None:
-    text = compact(value)
-    scores = BRACKET_SCORE.findall(text)
-    rest = BRACKET_SCORE.split(text)[-1]
-    if not scores or re.sub(r"[，,;；。.、/:：]", "", rest):
-        return None
-    return list(map(int, scores))
-
-
-def check_scores(proof: Proof, sheet: Sheet, *, severity: bool) -> None:
+def check_scores(proof: Proof, sheet: Sheet, formula: PfmeaScoreFormula) -> None:
+    severity = formula.maximum
     field, score = ("失效影响", "严重度") if severity else ("现行探测控制", "探测度")
     table = pfmea_detail(proof, sheet, (field, score), anchor=field)
     if table is None or not require_rows(proof, table, field):
         return
     requirement = "为三个维度逐一填写括号内的严重度分值" if severity else "在每个探测措施后填写括号内的探测度分值"
     for row in table.rows:
-        details, rating = table.fact(row, field), table.fact(row, score)
-        rating_present = proof.require(score, rating, NA_BLANK)
+        details, rating = (proof.carrier.translate_fact(table.fact(row, name)) for name in (field, score))
+        required = check_scalar(rating, RATING_REQUIRED, field=score, point_id=proof.point(f"{score}-{row}-填写"), rule_quote=quote_clause(proof.rule_text, score))
+        proof.outcomes.extend(required.outcomes)
+        proof.target_checks.extend(required.target_checks)
         if not proof.observe(field, details):
             continue
-        values = dimension_scores(raw(details)) if severity else measure_scores(raw(details))
+        values, _ = formula.scores(word(raw(details)))
         if not values:
             proof.fail(field, requirement, f"“{field}”未逐项填写括号内的分值", *fact_sources(details))
-        elif rating_present:
-            expected = str(max(values) if severity else min(values))
-            actual = word(raw(rating))
-            if not re.fullmatch(r"[+-]?\d+", actual) or int(actual) != int(expected):
-                proof.outcomes.append(
-                    violated_equals(
-                        proof.carrier,
-                        point_id=proof.point(score),
-                        field=score,
-                        source=fact_sources(rating)[0],
-                        authority_value=expected,
-                        authority_source=proof.carrier.translate_source(fact_sources(details)[0]),
-                        authority_role=f"“{field}”分值的{'最大' if severity else '最小'}值",
-                        rule_text=proof.rule_text,
-                        preferred_quotes=("最大值" if severity else "最小值",),
-                    )
-                )
-            else:
-                proof.met(*fact_sources(details, rating))
+        elif required.status == "PASS" and isinstance(details, Read) and isinstance(rating, Read):
+            if not re.fullmatch(r"[+-]?\d+", word(rating.raw)):
+                proof.fail(score, f"“{score}”须为整数", f"“{score}”的原值为“{word(rating.raw)}”", rating.source)
+                continue
+            operands = ScoreOperands(formula=formula, description=details.source, scores=values)
+            checked = check_pfmea_score(rating, operands, point_id=proof.point(f"{score}-{row}"), field=score, rule_quote=quote_clause(proof.rule_text, score))
+            proof.outcomes.extend(checked.outcomes)
+            proof.target_checks.extend(checked.target_checks)
 
 
 def connector_rows(

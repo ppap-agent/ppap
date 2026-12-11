@@ -386,13 +386,16 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                 failed.append(round.item(fid, actions=[basis.check()], bases=[basis]))
                 continue
             semantic = _semantic(check)
-            questions = [question for question in semantic.get("fact_questions") or () if isinstance(question, dict)]
             is_v2 = semantic.get("diagnostic_schema_version") == "2"
             confirmation = check.get("confirmation") or {}
-            answered = {(s.get("file_version_id"), s.get("field")) for s in confirmation.get("sources", ()) if isinstance(s, dict)}
             if confirmation and not is_v2 and outcome == "NG":
                 continue
-            questions = [q for q in questions if (q.get("file_version_id"), q.get("field")) not in answered]
+            questions = confirmation.get("fact_questions")
+            if questions is None:
+                # Older confirmations record answered fields without a reevaluated question list.
+                answered = {(s.get("file_version_id"), s.get("field")) for s in confirmation.get("sources", ()) if isinstance(s, dict)}
+                baseline = semantic.get("clause_proof") or semantic
+                questions = [q for q in baseline.get("fact_questions") or () if isinstance(q, dict) and (q.get("file_version_id"), q.get("field")) not in answered]
             prompts = [_clean(question.get("prompt")) for question in questions]
             actions = list(check.get("diagnostic_actions", ()))
             gaps = [

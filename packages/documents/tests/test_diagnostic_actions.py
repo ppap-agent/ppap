@@ -177,6 +177,10 @@ def test_v2_in_set_in_bounds_and_equals_target_defects():
     )
     assert in_set["action_kind"] == "complete_field" and in_set["obligation_key"] == ["diagnostic", "a", "CP:1", "p"]
 
+    enum = {"kind": "in_set", "allowed": ["OP20"], "exempt_tokens": ["OP10"]}
+    (with_exemption,) = project_v2(proof_check(target_point(cell_a, enum, actual="红", field="工序"), sources=[cell_a]))
+    assert "原值为「OP10」时豁免" in with_exemption["fix"]
+
     bounds = {"kind": "in_bounds", "value": "0", "unit": "mm", "lower": "0", "lower_inclusive": False, "upper": None, "upper_inclusive": True}
     (ranged,) = project_v2(proof_check(target_point(cell_a, bounds, actual="0 mm"), sources=[cell_a]))
     assert ranged["action_kind"] == "verify" and ranged["fix"] == "核对后改正。"
@@ -186,10 +190,32 @@ def test_v2_in_set_in_bounds_and_equals_target_defects():
     (kappa,) = project_v2(proof_check(target_point(cell_a, ratio, actual="1.2"), sources=[cell_a]))
     assert kappa["problem"] == "件号为 1.2，条款要求> 1.33" and "1.2 无量纲" in kappa["instruction"]
 
+    invalid = {**ratio, "value": None, "allowed_tokens": ["NA"], "require_number": True}
+    (action,) = project_v2(proof_check(target_point(cell_a, invalid, actual="待定"), sources=[cell_a]))
+    assert "「待定」" in action["problem"] and "> 1.33，或填写NA" in action["problem"]
+
     equals = {"kind": "equals", "authority_value": "A-1", "authority_role": "图纸", "authority_source": rule_cell}
     row = proof_check(target_point(cell_a, equals, actual="A-2"), sources=[cell_a, rule_cell])
     (same,) = project_v2(row)
     assert same["problem"] == "件号为「A-2」，与权威来源图纸「A-1」不一致" and same["fix"] == "参照图纸核对并将件号改为「A-1」。" and same["sources"] == [cell_a, rule_cell]
+
+
+def test_calculation_action_requires_each_original_used_to_recompute_its_bound():
+    target, upper, lower, nominal = [src("a", cell, value) for cell, value in (("J2", "2"), ("F2", "1"), ("G2", "-1"), ("E2", "0"))]
+    bounds = {
+        "kind": "in_bounds",
+        "value": "2",
+        "unit": "原值",
+        "lower": "-1",
+        "upper": "1",
+        "lower_inclusive": True,
+        "upper_inclusive": True,
+        "operands": {"formula": {"kind": "tolerance_interval"}, "upper": upper, "lower": lower, "nominal": nominal, "measurements": []},
+    }
+    point = target_point(target, bounds, field="测量偏差值", actual="2")
+    assert project_v2(proof_check(point, sources=[target, upper, lower])) == []
+    (action,) = project_v2(proof_check(point, sources=[target, upper, lower, nominal]))
+    assert action["sources"] == [target, upper, lower, nominal]
 
 
 def test_v2_equals_never_shows_an_authority_the_viewer_cannot_see():
@@ -358,3 +384,7 @@ def test_schema_v2_completeness_derives_directly_from_proof_points_and_questions
     assert diagnostic_is_complete({"finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect], "fact_questions": [{"field": "q"}]}}}}) is False
     assert diagnostic_is_complete({"confirmation": {"status": "NG", "proof_points": [defect]}}) is True
     assert diagnostic_is_complete({"confirmation": {"status": "NG", "proof_points": [defect, gap]}}) is False
+    partial = {"scope": {"total": 2, "checked": 1}, "fact_questions": []}
+    assert not diagnostic_is_complete({"finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect], "clause_proof": partial}}}})
+    assert not diagnostic_is_complete({"confirmation": {"status": "NG", "proof_points": [defect], **partial}})
+    assert not diagnostic_is_complete({"confirmation": {"status": "NG", "proof_points": [defect], "fact_questions": [{"field": "seal"}]}})

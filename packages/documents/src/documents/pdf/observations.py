@@ -172,7 +172,8 @@ def converted_cell_sources(extraction: Any) -> dict[tuple[int, int, int], tuple[
                     continue
                 first, _last = _remap_cell_columns(cell, boundaries)
                 bbox = [grid.cols[cell.col_start], grid.rows[cell.row_start], grid.cols[cell.col_end + 1], grid.rows[cell.row_end + 1]]
-                sources[(sheet, max(cell.row_start, skip) - skip + offset + 1, first + 1)] = (page.page_index + 1, bbox)
+                if page.frame is not None:
+                    sources[(sheet, max(cell.row_start, skip) - skip + offset + 1, first + 1)] = (page.page_index + 1, page.frame.to_original(bbox))
             offset += len(grid.rows) - 1 - skip
     return sources
 

@@ -4,8 +4,10 @@ import hashlib
 
 import fitz
 import pytest
+from audit.checkers.li.L17.checker import clause_3, clause_5
 from audit.contracts import AuditInput
-from audit.engine.checkers.psw_pdf_evidence import run_psw_pdf_fact_rule
+from audit.engine.checkers.psw_scope import _Objects
+from documents.original import Original
 from PIL import Image, ImageChops
 
 
@@ -62,21 +64,13 @@ def controlled_vision(monkeypatch):
     return calls
 
 
-class _PswFactRunner:
-    def __init__(self, path):
-        self.audit_file = AuditInput(audit_id="frozen-scope", file_url=str(path))
-        self.cache = {}
-
-    def _run_fact_rule(self, _ith: int, rule_no: int):
-        return run_psw_pdf_fact_rule(self.audit_file, rule_no, cache=self.cache)
-
-
 def checker(path):
-    return _PswFactRunner(path)
+    doc = Original("frozen-scope", path)
+    return lambda rule_no: {3: clause_3, 5: clause_5}[rule_no](doc)
 
 
 def signature_result(path):
-    return checker(path)._run_fact_rule(4, 5)
+    return checker(path)(5)
 
 
 @pytest.mark.parametrize("sample", [(False, False), (True, True)])
@@ -111,6 +105,16 @@ def test_signature_and_seal_from_different_business_forms_cannot_be_spliced(tmp_
     assert signature_result(path).status == "NG"
 
 
+@pytest.mark.parametrize("second,expected", [("business", "NG"), ("example", "PASS")])
+def test_each_business_warrant_must_give_a_submission_reason(tmp_path, second, expected):
+    path = write_pdf(tmp_path / "two-warrants.pdf", [("business", True, True), (second, True, True)])
+    objects = _Objects(AuditInput(audit_id="original", file_url=str(path)), "", {})
+    objects.facts[1].update(submission_any_checked=True, submission_other_present=False)
+    objects.facts[2].update(submission_any_checked=False, submission_other_present=False)
+    decision, _ = objects.aggregate(7)
+    assert decision.status == expected
+
+
 def test_blank_business_form_stays_in_scope(tmp_path):
     path = write_pdf(tmp_path / "blank-business.pdf", [("business", True, True), ("business", False, False)])
     assert signature_result(path).status == "NG"
@@ -118,7 +122,9 @@ def test_blank_business_form_stays_in_scope(tmp_path):
 
 def test_only_filled_examples_cannot_create_a_business_pass(tmp_path):
     path = write_pdf(tmp_path / "only-example.pdf", [("example", True, True)])
-    assert signature_result(path).status == "NG"
+    result = signature_result(path)
+    assert result.status == "NG"
+    assert any(source.excerpt == "EXAMPLE" for source in result.proof.cited_sources())
 
 
 def test_reference_plus_an_unlocated_page_does_not_prove_an_empty_business_scope(tmp_path):
@@ -220,11 +226,11 @@ def test_unknown_company_fact_is_not_asked_again_under_another_protocol(tmp_path
 
     monkeypatch.setattr(client, "read_visual_facts", unknown_company)
     agent = checker(write_pdf(tmp_path / "unknown-ending.pdf", [("business", True, True)] * 2))
-    assert agent._run_fact_rule(2, 3).status == "UNABLE"
+    assert agent(3).status == "UNABLE"
     assert all("psw_stamp_ending_text" not in fields for fields in controlled_vision)
     assert sum("psw_stamp_ends_with_company" in fields for fields in controlled_vision) == 4
     count = len(controlled_vision)
-    assert agent._run_fact_rule(2, 3).status == "UNABLE"
+    assert agent(3).status == "UNABLE"
     assert len(controlled_vision) == count
 
 
@@ -241,10 +247,10 @@ def test_disagreed_role_stays_unknown_without_a_third_observation(tmp_path, monk
 
     monkeypatch.setattr(client, "read_visual_facts", disagreed_role)
     agent = checker(write_pdf(tmp_path / "role-disagreement.pdf", [("business", True, True), ("unknown", True, False)]))
-    assert agent._run_fact_rule(4, 5).status == "UNABLE"
+    assert agent(5).status == "UNABLE"
     assert sum("psw_reference_content" in fields for fields in controlled_vision) == 2
     count = len(controlled_vision)
-    assert agent._run_fact_rule(4, 5).status == "UNABLE"
+    assert agent(5).status == "UNABLE"
     assert len(controlled_vision) == count
 
 
@@ -263,15 +269,15 @@ def test_resolving_a_business_role_keeps_the_plan_and_cached_facts(tmp_path, mon
     path = write_pdf(tmp_path / "business-with-guidance.pdf", [("unknown", True, True)])
     source_sha = hashlib.sha256(path.read_bytes()).hexdigest()
     agent = checker(path)
-    assert agent._run_fact_rule(4, 5).status == "PASS"
+    assert agent(5).status == "PASS"
     count = len(controlled_vision)
-    assert agent._run_fact_rule(4, 5).status == "PASS"
+    assert agent(5).status == "PASS"
     assert len(controlled_vision) == count
     assert all("psw_stamp_ends_with_company" not in fields for fields in controlled_vision)
-    result = agent._run_fact_rule(2, 3)
+    result = agent(3)
     assert result.status == "PASS"
     assert controlled_vision[count:] == [("psw_stamp_ends_with_company",)] * 2
-    assert agent._run_fact_rule(2, 3).status == "PASS"
+    assert agent(3).status == "PASS"
     assert len(controlled_vision) == count + 2
     assert result.evidence and result.evidence.sources
     locations = [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in result.evidence.sources]
@@ -321,7 +327,7 @@ def test_authorization_exists_is_composed_per_object_through_psw(tmp_path, monke
                 page.draw_rect(fitz.Rect(450, 625, 500, 665), color=(1, 0, 0), fill=(1, 0, 0))
         document.saveIncr()
     force_department_stamp(monkeypatch)
-    assert checker(path)._run_fact_rule(2, 3).status == ("PASS" if witness else "NG")
+    assert checker(path)(3).status == ("PASS" if witness else "NG")
 
 
 def test_separate_authorizations_on_one_page_are_not_a_composite_witness(tmp_path, monkeypatch):
@@ -335,12 +341,12 @@ def test_separate_authorizations_on_one_page_are_not_a_composite_witness(tmp_pat
         page.draw_rect(fitz.Rect(450, 625, 500, 665), color=(1, 0, 0), fill=(1, 0, 0))
         document.saveIncr()
     force_department_stamp(monkeypatch)
-    assert checker(path)._run_fact_rule(2, 3).status == "UNABLE"
+    assert checker(path)(3).status == "UNABLE"
 
 
 def test_seal_rule_cannot_take_a_company_seal_from_an_example(tmp_path):
     path = write_pdf(tmp_path / "example-company-seal.pdf", [("business", True, False), ("example", True, True)])
-    assert checker(path)._run_fact_rule(2, 3).status == "NG"
+    assert checker(path)(3).status == "NG"
 
 
 def test_one_business_fact_disagreement_is_not_a_quantifier_counterexample(tmp_path, monkeypatch):

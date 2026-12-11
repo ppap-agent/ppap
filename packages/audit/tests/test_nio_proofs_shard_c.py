@@ -143,7 +143,9 @@ def _verify(identifier, chain, expected, *, rule_text=None, batch=None):
         observed = resolve(snapshots[version], locator)
         return "\n".join(observed.values) if observed.known else None
 
-    checked = ProofChecker.verify_clause_proof(proof, target_version=original.file_version_id, allowed_versions=snapshots, rule_text=frozen_text, text_reader=original_text)
+    checked = ProofChecker.verify_clause_proof(
+        proof, target_version=original.file_version_id, allowed_versions=snapshots, rule_text=frozen_text, text_reader=original_text, field_criteria=_checker(identifier).field_criteria
+    )
     assert checked.ok, checked.errors
     return proof
 
@@ -158,6 +160,7 @@ def _change(chain, leaf, edits):
         book.active[address] = value
     book.save(original.path)
     book.close()
+    originals[leaf] = Original(original.file_version_id, original.path)
 
 
 _CASES = [
@@ -247,3 +250,57 @@ def test_matching_cp_steps_does_not_confuse_step_10_with_110():
     assert matching_cp_steps(rows, "10", measures=True) == []
     assert matching_cp_steps(rows, "OP10", measures=True) == []
     assert len(matching_cp_steps(rows, "110", measures=True)) == 1
+
+
+@pytest.mark.parametrize(("identifier", "column", "correct", "wrong"), [("N02:4", "E11", 6, 4), ("N02:5", "G11", 6, 8)])
+def test_registered_score_clause_recomputes_the_same_row_and_frozen_extremum(chain, identifier, column, correct, wrong):
+    from audit.checker_core import proof_text_reader
+    from audit.proofs import BoundsCriterion, ClauseProof, InBoundsExpect, TargetDefect, Violated
+    from audit.tools.pfmea_scores import PfmeaScoreFormula
+
+    baseline = _verify(identifier, chain, "PASS")
+    original = chain[0]["N02"]
+    entry = _checker(identifier)
+    assert entry(original, chain[1]).status == "PASS"
+    point = next(c for c in baseline.target_checks if c.expect.kind == "in_bounds")
+    ops = point.expect.operands
+    assert ops.formula == (PfmeaScoreFormula.MAX_SEVERITY if identifier == "N02:4" else PfmeaScoreFormula.MIN_DETECTION)
+    options = dict(
+        target_version=original.file_version_id,
+        allowed_versions={original.file_version_id},
+        rule_text=point.rule_quote,
+        text_reader=proof_text_reader({original.file_version_id: original.path}),
+        field_criteria=entry.field_criteria,
+    )
+    witness = next(s for s in baseline.cited_sources() if s.locator == point.locator)
+    # The wrong score occurs literally in the same cell. Omitting the other scores would make it look decisive.
+    changed_ops = ops.model_copy(update={"scores": (wrong,)})
+    bounds = BoundsCriterion(unit="原值", lower=wrong, upper=wrong, require_number=True, operands=changed_ops)
+    forged = ClauseProof(
+        target_checks=(point.model_copy(update={"expect": bounds}),),
+        outcomes=(
+            Violated(
+                defect=TargetDefect(
+                    point_id=point.point_id, field=point.field, source=witness, actual=str(correct), expect=InBoundsExpect(value=correct, **bounds.model_dump()), rule_quote=point.rule_quote
+                )
+            ),
+        ),
+    )
+    assert "measurement_formula_bounds_mismatch" in ProofChecker.verify_clause_proof(forged, **options).errors
+    assert not ProofChecker.verify_clause_proof(forged, **options, review_of=baseline).ok
+    if identifier == "N02:4":
+        # The detection rule would select 4 from the very same original scores.
+        switched = ops.model_copy(update={"formula": PfmeaScoreFormula.MIN_DETECTION})
+        reversed_bound = bounds.model_copy(update={"operands": switched})
+        changed_check = point.model_copy(update={"expect": reversed_bound})
+        changed_defect = forged.proof_points()[0].model_copy(update={"expect": InBoundsExpect(value=correct, **reversed_bound.model_dump())})
+        rewritten = ClauseProof(target_checks=(changed_check,), outcomes=(Violated(defect=changed_defect),))
+        assert "field_criterion_mismatch" in ProofChecker.verify_clause_proof(rewritten, **options).errors
+        next_row = ops.description.model_copy(update={"locator": ops.description.locator.model_copy(update={"cell": "D12"})})
+        adjacent = ops.model_copy(update={"description": next_row})
+        misplaced = point.model_copy(update={"expect": point.expect.model_copy(update={"operands": adjacent})})
+        assert "measurement_formula_operand_mismatch" in ProofChecker.verify_clause_proof(baseline.model_copy(update={"target_checks": (misplaced,)}), **options).errors
+    _change(chain, "N02", {column: wrong})
+    failed = _verify(identifier, chain, "NG")
+    assert failed.proof_points()[0].source.locator == point.locator
+    assert ("最大值" if identifier == "N02:4" else "最小值") in failed.derive_reason()

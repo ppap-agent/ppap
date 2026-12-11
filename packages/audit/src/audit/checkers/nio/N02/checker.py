@@ -3,6 +3,7 @@
 import re
 
 from audit.checker_lib.nio.proof_shard_c import (
+    BLANKS,
     FLOW,
     PFMEA,
     PFMEA_CHANGE_SHEETS,
@@ -36,16 +37,19 @@ from audit.checker_lib.nio.proof_shard_c import (
 from audit.clauses import Original, PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.engine.checkers.date_utils import normalize_excel_date
-from audit.proofs import ClauseProof
+from audit.proofs import ClauseProof, ConditionalCriterion, NonEmptyExpect
+from audit.tools.audit_ir import Read, check_pfmea_score, check_scalar
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, unique_point_id, violated_equals
+from audit.tools.measurement_formula import ScoreOperands
+from audit.tools.pfmea_scores import PfmeaScoreFormula
 
+_RATING_REQUIRED = NonEmptyExpect(blank_tokens=BLANKS)
 _DIMENSIONS = {
     "内部": ("内部", "工厂内", "厂内"),
     "客户工厂": ("客户工厂", "主机厂", "OEM", "顾客工厂"),
     "最终用户": ("最终用户", "终端用户", "消费者"),
 }
 _PREFIXES = re.compile(r"[SOCsoc][:：]")
-_SCORE_PREFIXES = re.compile(r"([SOCsoc])\s*[:：]\s*(.*?)(?=(?:[\n\r]+\s*[SOCsoc]\s*[:：])|$)", re.S)
 _PROCESS_CODE = re.compile(r"^\s*([A-Za-z]?\d+(?:[.\-]\d+)*)")
 
 
@@ -156,52 +160,11 @@ def clause_3(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
         return proof.finish(label.source, span(carrier, sheet, left=column, right=column))
 
 
-def _dimension_score(text: str) -> int | None:
-    brackets = re.findall(r"[（(]\s*(\d{1,2})\s*[）)]", text)
-    if brackets:
-        return int(brackets[-1])
-    tail = re.search(r"(\d{1,2})\s*[。；;，,、]?\s*$", text)
-    return int(tail[1]) if tail else None
-
-
-def _severity(text: str) -> tuple[int | None, str]:
-    if re.search(r"[SOCsoc]\s*[:：]", text):
-        segments = {match[1].upper(): match[2].strip() for match in _SCORE_PREFIXES.finditer(text)}
-        missing = {"S", "O", "C"} - segments.keys()
-        if missing:
-            return None, f"失效影响内容缺少维度前缀{'、'.join(sorted(missing))}"
-        scores = [score for part in segments.values() if (score := _dimension_score(part)) is not None]
-        return (max(scores), "") if scores else (None, "失效影响未注明严重度")
-    dimensions = [part for part in re.split(r"[，,;:：/\n\r]+", text) if part.strip()]
-    if len(dimensions) < 3:
-        return None, "失效影响内容不包含三个维度"
-    bracket_scores = [int(value) for value in re.findall(r"[（(]\s*(\d{1,2})\s*[）)]", text)]
-    scores = bracket_scores or [score for part in re.split(r"[，,;；\n\r]+", text) if (score := _dimension_score(part)) is not None]
-    return (max(scores), "") if len(scores) >= 3 else (None, "失效影响未注明各维度的严重度")
-
-
-def _detection(text: str) -> tuple[int | None, str]:
-    text = re.sub(r"\d+[.、]", "", text.replace("\n", "").replace("\r", ""))
-    segments = [part.strip() for part in re.split(r"[;；]+", text) if part.strip()]
-    if not segments:
-        return None, "现行探测措施未填写"
-    scores: list[int] = []
-    for part in segments:
-        brackets = re.findall(r"[（(]\s*(10|[1-9])\s*[）)]", part)
-        if brackets:
-            scores.extend(map(int, brackets))
-            continue
-        tail = re.search(r"(?<!\d)(10|[1-9])\s*[。；;，,、]?\s*$", part)
-        if not tail:
-            return None, "现行探测措施未逐项标注探测度D"
-        scores.append(int(tail[1]))
-    return min(scores), ""
-
-
-def _check_scores(proof: Proof, *, severity: bool) -> ClauseProof | PreparedProof:
+def _check_scores(proof: Proof, formula: PfmeaScoreFormula) -> ClauseProof | PreparedProof:
     carrier = proof.carrier
     if carrier.issue is not None:
         return proof.finish()
+    severity = formula == PfmeaScoreFormula.MAX_SEVERITY
     sheet = pfmea_sheet(carrier)
     content_label, score_label = ("失效影响", "严重度") if severity else ("现行探测控制", "探测度")
     content_aliases = ("失效影响", "失效影响（fe）") if severity else ("现行探测控制", "探测措施")
@@ -219,47 +182,39 @@ def _check_scores(proof: Proof, *, severity: bool) -> ClauseProof | PreparedProo
             continue
         if not measure.present() and not actual.present():
             continue
-        expected, error = (_severity if severity else _detection)(measure.text) if measure.present() else (None, f"“{content_label}”为空")
+        required = check_scalar(
+            Read(actual.raw, actual.source), _RATING_REQUIRED, field=score_label, point_id=unique_point_id(proof.points, f"{score_label}-{number}-填写"), rule_quote=proof.rule_text
+        )
+        proof.outcomes.extend(required.outcomes)
+        proof.target_checks.extend(required.target_checks)
+        scores, error = formula.scores(measure.text) if measure.present() else ((), f"“{content_label}”为空")
         if error:
             proof.miss(error, measure.source, actual.source)
             continue
-        if not actual.present():
-            proof.empty(score_label, actual)
+        if required.status != "PASS":
             continue
-        score_text = actual.text.replace("\n", "").replace("\r", "")
         try:
-            number_value = int(score_text)
+            int(actual.text)
         except ValueError:
-            proof.miss(f"“{score_label}”分值“{score_text}”不是有效整数", actual.source)
+            proof.miss(f"“{score_label}”分值“{actual.text}”不是有效整数", actual.source)
             continue
-        if number_value != expected:
-            extremum = "最大值" if severity else "最小值"
-            proof.outcomes.append(
-                violated_equals(
-                    carrier,
-                    point_id=unique_point_id(proof.points, "score"),
-                    field=score_label,
-                    source=actual.source,
-                    authority_value=str(expected),
-                    authority_source=measure.source,
-                    authority_role=f"{content_label}分值的{extremum}",
-                    rule_text=proof.rule_text,
-                    preferred_quotes=(score_label,),
-                )
-            )
+        operands = ScoreOperands(formula=formula, description=measure.source, scores=scores)
+        checked = check_pfmea_score(Read(actual.raw, actual.source), operands, point_id=unique_point_id(proof.points, f"{score_label}-{number}"), field=score_label, rule_quote=proof.rule_text)
+        proof.outcomes.extend(checked.outcomes)
+        proof.target_checks.extend(checked.target_checks)
     return proof.finish(span(carrier, sheet))
 
 
-@clause("N02:4", formats=STANDARD_TABLE_FORMATS)
+@clause("N02:4", formats=STANDARD_TABLE_FORMATS, field_criteria={"严重度": (ConditionalCriterion(_RATING_REQUIRED), PfmeaScoreFormula.MAX_SEVERITY)})
 def clause_4(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     with read_clause(doc, batch, "N02:4", PFMEA, "填写三个失效影响维度及其分值，严重度取最大值") as proof:
-        return _check_scores(proof, severity=True)
+        return _check_scores(proof, PfmeaScoreFormula.MAX_SEVERITY)
 
 
-@clause("N02:5", formats=STANDARD_TABLE_FORMATS)
+@clause("N02:5", formats=STANDARD_TABLE_FORMATS, field_criteria={"探测度": (ConditionalCriterion(_RATING_REQUIRED), PfmeaScoreFormula.MIN_DETECTION)})
 def clause_5(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     with read_clause(doc, batch, "N02:5", PFMEA, "填写各探测措施的分值，探测度取最小值") as proof:
-        return _check_scores(proof, severity=False)
+        return _check_scores(proof, PfmeaScoreFormula.MIN_DETECTION)
 
 
 def _process_steps(proof: Proof, flow: Rows, pfmea: Rows) -> None:

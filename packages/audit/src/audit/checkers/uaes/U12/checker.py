@@ -372,8 +372,8 @@ def required_fields_and_marks(form: FeatureList) -> ClauseProof:
     form.tables.reads.include(observed.sources)
     if error:
         if error.status == "ERR":
-            raise ClauseReadError(error.reason, form.tables.reads.evidence, priority="P1")
-        outcomes.append(unread(form, "signature-read", "签署", error.reason))
+            raise ClauseReadError(error.message, form.tables.reads.evidence, priority="P1")
+        outcomes.append(unread(form, "signature-read", "签署", error.message))
         return proof(form, outcomes, notes=(scope, material_basis))
     for key, requirement in SIGNATURES.items():
         present = is_present(observed.state(key), unreadable=None)
@@ -407,7 +407,7 @@ def required_record_fields(form: FeatureList) -> ClauseProof:
     # A list mixing part numbers no submitted original settles: the SQE picks the rows of the part submitted.
     if form.own_part(ctx)[0] is None and not form.unreadable() and (questions := form.part_rows_question(ctx, ROW_FIELDS)):
         for receipt in tuple(form.tables.reads.sources):
-            if receipt.file_version_id == form.doc.file_version_id and any(receipt.locator.model_dump(mode="json") == question.locator for question in questions):
+            if receipt.file_version_id == form.doc.file_version_id and any(receipt.locator == question.locator for question in questions):
                 verifiable_range(form, receipt)
         return proof(form, [unread(form, "part-scope-selection", "本件号行范围", form.own_part(ctx)[1])], questions=questions)
     try:

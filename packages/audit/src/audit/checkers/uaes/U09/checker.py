@@ -49,9 +49,9 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Prepa
     except Exception as exc:
         unreadable = read_failure(exc)
         if unreadable.status == "ERR":
-            errors.append(("content-read-error", "标题和内容块", unreadable.reason))
+            errors.append(("content-read-error", "标题和内容块", unreadable.message))
         else:
-            outcomes.append(_gap("content-read", "标题和内容块", unreadable.reason))
+            outcomes.append(_gap("content-read", "标题和内容块", unreadable.message))
     else:
         scope = tuple(reads.record(area, inspected) for area, inspected in form.search_areas) if missing else ()
         labels = "、".join(missing)
@@ -77,7 +77,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Prepa
         marks, failure = read_visual_fields(batch.by_audit_id[doc.file_version_id], sign_fields(roles), native=False)
         reads.include(marks.sources)
         if failure:
-            reason = "签字和印章未能读取：" + failure.reason
+            reason = "签字和印章未能读取：" + failure.message
             if failure.status == "ERR":
                 errors.append(("signature-read-error", "签字和印章", reason))
             else:

@@ -46,7 +46,7 @@ def _gap(point_id: str, scope_label: str, reason: str, sources: Iterable[Evidenc
     return UnreadGap(point_id=point_id, merge_scope="clause", scope_label=scope_label, reason=reason, sources=tuple(dict.fromkeys(s for s in sources if s is not None)))
 
 
-class _Grid:
+class WorksheetFacts:
     """One worksheet, its merged ranges indexed once, and the only place a cell becomes a fact."""
 
     def __init__(self, sheet: Worksheet, file_version_id: str, uncomputed: Callable[[Worksheet, int, int], bool] | None) -> None:
@@ -174,7 +174,6 @@ class FieldBindSpec:
     directions: tuple[Literal["inline", "right", "below"], ...] = ("inline", "right")
     max_offset: int = 4
     stop_labels: tuple[str, ...] = ()
-    allow_multiple: bool = False
 
 
 def _prefix(line: str) -> tuple[str, str] | None:
@@ -189,7 +188,7 @@ def _is_label(text: str, known: frozenset[str]) -> bool:
     return any((split := _prefix(line)) is not None and compact(split[0]) in known for line in text.splitlines())
 
 
-def _bind_value(grid: _Grid, spec: FieldBindSpec, known: frozenset[str], label: tuple[int, int, int, int], label_source: EvidenceSource) -> Read[Any] | Unread:
+def _bind_value(grid: WorksheetFacts, spec: FieldBindSpec, known: frozenset[str], label: tuple[int, int, int, int], label_source: EvidenceSource) -> Read[Any] | Unread:
     """The value cell a label points at, never another field's label.
 
     Scanning goes across blank cells only and stops before any known label; when nothing is written before then, the
@@ -214,14 +213,12 @@ def _bind_value(grid: _Grid, spec: FieldBindSpec, known: frozenset[str], label: 
     return blank_neighbour if blank_neighbour is not None else Read("", label_source, label_source)
 
 
-def _single(spec: FieldBindSpec, found: Sequence[Read[Any] | Unread], file_scope: str) -> tuple[RawFact[Any], tuple[EvidenceSource, ...]]:
+def _single(found: Sequence[Read[Any] | Unread], file_scope: str) -> tuple[RawFact[Any], tuple[EvidenceSource, ...]]:
     """Collapse every place a role was bound into one fact; disagreement is not resolved by picking one."""
     unread = next((fact for fact in found if isinstance(fact, Unread)), None)
     if unread is not None:
         return unread, ()
     reads: list[Read[Any]] = [fact for fact in found if isinstance(fact, Read)]
-    if spec.allow_multiple:
-        return Read(tuple(fact.raw for fact in reads), reads[0].source, reads[0].label_source), ()
     values = {compact(fact.raw) for fact in reads if not _blank(fact.raw)}
     if len(values) > 1:
         sources = tuple(fact.source for fact in reads)
@@ -236,16 +233,16 @@ def bind_fields(
     file_version_id: str,
     max_rows: int = 60,
     max_cols: int = 30,
+    search_area: Literal["sheet", "header"] = "sheet",
     uncomputed: Callable[[Worksheet, int, int], bool] | None = None,
 ) -> tuple[dict[str, RawFact[Any]], ReadScope]:
     """Bind each declared field role to the value written beside its label in the sheet's head area.
 
     A label matches as a whole cell (a trailing colon is ignored) or as the text before the first colon of one of the
     cell's lines, always against a complete alias, so ``公司`` never binds ``公司代码：C01``. A role found at several
-    places with different written values is ``Unread``, not resolved. ``allow_multiple`` roles instead return a ``Read``
-    whose raw is the tuple of every value in reading order, cited at the first.
+    places with different written values is ``Unread``, with both locations in the search receipt.
     """
-    grid = _Grid(sheet, file_version_id, uncomputed)
+    grid = WorksheetFacts(sheet, file_version_id, uncomputed)
     rows, cols = min(grid.max_row, max_rows), min(grid.max_col, max_cols)
     wanted = {role: frozenset(key for alias in spec.aliases if (key := compact(alias))) for role, spec in specs.items()}
     known = frozenset(key for keys in wanted.values() for key in keys) | frozenset(key for spec in specs.values() for label in spec.stop_labels if (key := compact(label)))
@@ -265,7 +262,7 @@ def bind_fields(
             for role, spec in specs.items():
                 directed = any(direction != "inline" for direction in spec.directions)
                 if whole in wanted[role]:
-                    found[role].append(_bind_value(grid, spec, known, bounds, label_source) if directed else Read("", label_source, label_source))
+                    found[role].append(_bind_value(grid, spec, known, bounds, label_source) if directed else Read("", label_source, label_source, text))
                     continue
                 if "inline" not in spec.directions:
                     continue
@@ -275,20 +272,20 @@ def bind_fields(
                         continue
                     remainder = split[1].strip()
                     if not remainder:
-                        found[role].append(_bind_value(grid, spec, known, bounds, label_source) if directed else Read("", label_source, label_source))
+                        found[role].append(_bind_value(grid, spec, known, bounds, label_source) if directed else Read("", label_source, label_source, split[0].strip()))
                     elif UNREADABLE in remainder:
                         found[role].append(Unread(f"单元格{ref(row, col)}机器转写看不清", grid.source(row, col, f"{TRANSCRIBED}{text}")))
                     else:
-                        found[role].append(Read(remainder, label_source, label_source))
+                        found[role].append(Read(remainder, label_source, label_source, split[0].strip()))
                     break
 
-    truncated = grid.max_row > max_rows or grid.max_col > max_cols
+    truncated = search_area == "sheet" and (grid.max_row > max_rows or grid.max_col > max_cols)
     result: dict[str, RawFact[Any]] = {}
     gaps: list[UnreadGap] = []
-    for role, spec in specs.items():
+    for role in specs:
         label = f"字段“{role}”"
         if found[role]:
-            fact, sources = _single(spec, found[role], f"字段“{role}”在工作表“{sheet.title}”出现多处且取值不一致")
+            fact, sources = _single(found[role], f"字段“{role}”在工作表“{sheet.title}”出现多处且取值不一致")
         elif truncated:
             fact, sources = Unread(f"工作表“{sheet.title}”超出头部字段扫描范围，未能确认“{role}”是否存在", searched), ()
         else:
@@ -331,7 +328,7 @@ def _matches(spec: ColumnBindSpec, aliases: frozenset[str], exclude: tuple[str, 
     return key in aliases if spec.exact else any(alias in key for alias in aliases)
 
 
-def _header_match(grid: _Grid, labels: Sequence[tuple[int, int, str]], spec: ColumnBindSpec, aliases: frozenset[str], exclude: tuple[str, ...]) -> tuple[bool, str | None]:
+def _header_match(grid: WorksheetFacts, labels: Sequence[tuple[int, int, str]], spec: ColumnBindSpec, aliases: frozenset[str], exclude: tuple[str, ...]) -> tuple[bool, str | None]:
     """Whether a column's header (its own, bottom label, or its parent and own label together) names this role."""
     own = labels[-1][2]
     variants = [own] if len(labels) == 1 else [own, "".join(label[2] for label in labels)]
@@ -358,6 +355,7 @@ def scan_detail_rows(
     required_columns: Collection[str] = (),
     header_max_row: int = 40,
     header_band: int = 1,
+    header_only: bool = False,
     max_cols: int = 60,
     max_rows: int = 5000,
     inherit_merged: Collection[str] = (),
@@ -377,7 +375,7 @@ def scan_detail_rows(
     cell is its own blank. A horizontally merged row (a section subheader) reads as its one text in every column.
     A detail row with any ``Unread`` field is a gap in the returned scope.
     """
-    grid = _Grid(sheet, file_version_id, uncomputed)
+    grid = WorksheetFacts(sheet, file_version_id, uncomputed)
     title = sheet.title
     last_col = min(grid.max_col, max_cols)
     band = max(1, header_band)
@@ -434,6 +432,8 @@ def scan_detail_rows(
 
     data_start = start + band
     header_scope = ReadScope(total=1, checked=1, unread=(), searched_sources=(searched_header,))
+    if header_only:
+        return (), header_sources, header_scope
     last_row = min(grid.max_row, max_rows)
     stops = tuple(key for token in stop_tokens if (key := compact(token)))
     inherit = frozenset(inherit_merged)

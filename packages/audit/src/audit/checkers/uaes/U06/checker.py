@@ -18,6 +18,7 @@ from audit.checker_lib.uaes.capability import (
     PART_LABELS,
     PLAN_LAYOUTS,
     REPORT_LAYOUTS,
+    Report,
     ReportTableReads,
     _placed,
     column_rows,
@@ -34,30 +35,30 @@ from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts
 from audit.checker_lib.uaes.materials import drawing_identity as drawing_identity_of
 from audit.checker_lib.uaes.materials import layout_id
-from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, PLAN_SECTION, SUMMARY_FIELDS, SUMMARY_SECTION
+from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, MEASURED_FIELDS, PLAN_SECTION, SUMMARY_FIELDS, SUMMARY_SECTION
 from audit.clauses import clause
 from audit.contracts import AuditInput
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.models import EvidenceSource, ExcelCell, FileSpan
 from audit.proofs import (
+    BoundsCriterion,
     ClauseProof,
     ConflictDefect,
-    InBoundsExpect,
     Met,
     NotApplicable,
     PointOutcome,
     ReadScope,
     ScopeDefect,
-    TargetDefect,
     Undetermined,
     UnreadGap,
     Violated,
     proof_all,
 )
 from audit.tools.audit_diagnostics import LocatedComponents, operand_sources
+from audit.tools.audit_ir import Read, Unread, check_bounds
 from audit.tools.batch import original_name
-from audit.tools.compare import all_of, any_of, compact, missing
+from audit.tools.compare import all_of, any_of, compact, inline_field_value, missing
 from audit.tools.quantity_ir import TextAt, format_amount, parse_spec
 from audit.tools.read import decimal_value
 from audit.tools.records import single
@@ -74,7 +75,6 @@ _MARK = {"√", "✓", "x", "*", "是", "yes", "sc", "cc", "kc", "k", "g", "s", 
 # Exact passages of the frozen clause texts (preset_rules.json); a proof may only quote the rule it was made for.
 SAMPLE_LIMIT = "样本数量不少于 125"
 CPK_LIMIT = "即 Cpk ≥ 1.33"
-CPK_VALID = "报告中的 Process Capability（Cpk）值不低于 1.33"
 PPK_LIMIT = "即 Ppk ≥ 1.67"
 PPK_MISSING = "任一报告只给出 Cpk、没有给出 Ppk 值的，本条不通过"
 SUMMARY_REQUIRED = "文件必须包含能力值汇总清单"
@@ -107,29 +107,6 @@ def _defect(read: ReportTableReads, point_id: str, requirement: str, observation
 
 def _gap(point_id: str, label: str, reason: str, sources: Iterable[EvidenceSource | None] = ()) -> Undetermined:
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=tuple(dict.fromkeys(source for source in sources if source is not None))))
-
-
-def _bounded(
-    read: ReportTableReads,
-    *,
-    point_id: str,
-    field: str,
-    source: EvidenceSource | None,
-    value: Decimal,
-    unit: str,
-    quote: str,
-    requirement: str,
-    observation: str,
-    lower: Decimal,
-) -> Violated:
-    """The measured number that breaks a bound is a target defect; a cell that cannot carry that proof is a scope defect on it."""
-    if source is not None and source.kind == "structure" and source.file_version_id == read.doc.file_version_id:
-        try:
-            expect = InBoundsExpect(value=value, unit=unit, lower=lower)
-            return Violated(defect=TargetDefect(point_id=point_id, field=field, source=source, actual=source.excerpt.strip(), expect=expect, rule_quote=quote))
-        except ValueError:
-            pass
-    return _defect(read, point_id, requirement, observation, quote, (source,))
 
 
 def _distinct(outcomes: Iterable[PointOutcome]) -> tuple[PointOutcome, ...]:
@@ -262,43 +239,52 @@ def _conflict_or_scope(
     return _defect(read, point_id, requirement, observation, quote, (left_source, right_source, *extra))
 
 
-@clause("PCE:1", title="所有能力认证报告样本数不少于125且Cpk不低于1.33", formats=FORMATS, read=read_report_tables)
+_COUNT_AND_CPK = {"读数次数": BoundsCriterion(unit="次", lower=Decimal(_MIN_READINGS), require_number=True), "Cpk": BoundsCriterion(unit="无量纲", lower=_CPK, require_number=True)}
+_PPK_CHECK = {"Ppk": BoundsCriterion(unit="无量纲", lower=_PPK, require_number=True)}
+_METRIC_QUOTES = {"读数次数": SAMPLE_LIMIT, "Cpk": CPK_LIMIT, "Ppk": PPK_LIMIT}
+
+
+def _metric_proof(read: ReportTableReads, report: Report, field: str, criterion: BoundsCriterion) -> ClauseProof:
+    quote = _METRIC_QUOTES[field]
+    point_id = f"{report.where}/{field}"
+    value = report.values.get(field)
+    source = read.metric_source(report, field)
+
+    if field == "读数次数" and report.bounded and value is not None:
+        # The number of tokens bounds the number of populated cells. It cannot prove sufficiency.
+        if not criterion.accepts(str(value)):
+            observation = f"{report.where}实测结果区域有读数的单元格最多{value}个，少于{criterion.lower}"
+            return ClauseProof(outcomes=(_defect(read, point_id, f"样本数不少于{criterion.lower}", observation, quote, (source,)),))
+        return ClauseProof(outcomes=(_gap(point_id, field, "有读数单元格的上限不能证明实测样本数"),))
+    if field == "Ppk" and report.only_cpk and value is None:
+        return ClauseProof(outcomes=(_defect(read, point_id + "/missing", "报告给出Ppk实测值", "只列出Cpk，没有给出Ppk值", PPK_MISSING, (report.ppk_scope,)),))
+
+    fact: Read | Unread
+    error = report.errors.get(field)
+    if source is None and isinstance(error, Place) and error.cell and not read.pdf:
+        source = read.facts.cite(*error.cell)
+    label = re.split(r"[:：=]", source.excerpt, maxsplit=1)[0].strip() if source is not None else ""
+    inline = inline_field_value(source.excerpt, label) if source is not None and MEASURED_FIELDS.get(compact(label)) == field else None
+    if source is not None and inline is not None and (error is not None or metric(inline) == value):
+        fact = Read(inline, source, inline_label=label)
+    elif source is not None and error is not None:
+        fact = Read(source.excerpt, source)
+    elif source is not None and value is not None and metric(source.excerpt) == value:
+        fact = Read(source.excerpt, source)
+    else:
+        reason = report.gaps.get(field, f"{field}未能定位到原件中可核验的数值。")
+        fact = Unread(read.named(_placed(f"{report.where}：{reason}", reason, report.where)), source)
+        point_id += "/unread"
+    return check_bounds(fact, criterion, point_id=point_id, field=field, rule_quote=quote)
+
+
+def _report_proof(read: ReportTableReads, parts: list[ClauseProof], notes: Iterable[str] = ()) -> ClauseProof:
+    return proof_all(*parts, scope=ReadScope(total=len(parts), checked=len(parts), searched_sources=_read_sources(read)), notes=tuple(notes))
+
+
+@clause("PCE:1", title="所有能力认证报告样本数不少于125且Cpk不低于1.33", formats=FORMATS, read=read_report_tables, field_criteria=_COUNT_AND_CPK)
 def minimum_count_and_value(read: ReportTableReads) -> ClauseProof:
-    outcomes: list[PointOutcome] = []
-    said: list[str] = []
-    for report in read.read_reports(read.scope):
-        readings, cpk = (report.values.get(field) for field in ("读数次数", "Cpk"))
-        for key, value, minimum, quote, unit in (("读数次数", readings, Decimal(_MIN_READINGS), SAMPLE_LIMIT, "次"), ("Cpk", cpk, _CPK, CPK_LIMIT, "无量纲")):
-            source = read.metric_source(report, key)
-            if key in report.errors:
-                error = report.errors[key]
-                text = _placed(f"{report.where}{error}", error, report.where)
-                said.append(f"工艺能力认证报告{read.named(text)}，原件中不是有效数值，不满足阈值要求")
-                cell = read.facts.cite(*error.cell) if isinstance(error, Place) and error.cell and not read.pdf else None
-                outcomes.append(_defect(read, f"{report.where}/{key}/invalid", _MEASURED[key], _bare(error), quote if key == "读数次数" else CPK_VALID, (cell,)))
-            elif value is None or (key == "读数次数" and report.bounded and value >= _MIN_READINGS):
-                default_gap = "实测结果区域的数值个数只是有读数单元格的上限，不少于125但不能确认" if key == "读数次数" else "未读到Cpk"
-                gap = report.gaps.get(key, default_gap)
-                text = _placed(f"{report.where}：" + gap, gap, report.where)
-                outcomes.append(_gap(f"{report.where}/{key}/unread", f"{report.where}的{'样本数' if key == '读数次数' else key}", read.named(text), (source,)))
-            elif value < minimum:
-                if key == "读数次数" and report.bounded:
-                    # An upper bound can prove shortfall but cannot prove the minimum.
-                    text = _placed(f"工艺能力认证报告{report.where}的实测结果区域有读数的单元格最多{readings}个，少于125", report.where)
-                    outcomes.append(_defect(read, f"{report.where}/{key}", _MEASURED[key], text, quote, (source,)))
-                else:
-                    text = (
-                        f"工艺能力认证报告{report.where}读数次数（Number of readings）为{readings}，少于125"
-                        if key == "读数次数"
-                        else f"工艺能力认证报告{report.where}Process Capability (Cpk)为{cpk}，低于1.33"
-                    )
-                    outcomes.append(
-                        _bounded(read, point_id=f"{report.where}/{key}", field=key, source=source, value=value, unit=unit, quote=quote, requirement=_MEASURED[key], observation=text, lower=minimum)
-                    )
-                said.append(read.named(text))
-    if not outcomes:
-        return _met(read, "全部工艺能力认证报告样本数不少于125，Cpk均不低于1.33（恰为1.33按达标）。")
-    return _proof(read, outcomes, said)
+    return _report_proof(read, [_metric_proof(read, report, field, criterion) for report in read.read_reports(read.scope) for field, criterion in _COUNT_AND_CPK.items()])
 
 
 def count_reminders(read: ReportTableReads, reports) -> list[str]:
@@ -321,46 +307,13 @@ def count_reminders(read: ReportTableReads, reports) -> list[str]:
     return reminders
 
 
-@clause("PCE:2", title="所有能力认证报告Ppk不低于1.67", formats=FORMATS, read=read_report_tables)
+@clause("PCE:2", title="所有能力认证报告Ppk不低于1.67", formats=FORMATS, read=read_report_tables, field_criteria=_PPK_CHECK)
 def explicit_minimum_value(read: ReportTableReads) -> ClauseProof:
     ctx = read.scope
-    outcomes: list[PointOutcome] = []
-    said: list[str] = []
     reminders_here: list[str] = []
     reports = read.indexed_reports(ctx)
+    parts = [_metric_proof(read, report, "Ppk", _PPK_CHECK["Ppk"]) for report in reports]
     for report in reports:
-        ppk = report.values.get("Ppk")
-        source = read.metric_source(report, "Ppk") if ppk is not None else None
-        if "Ppk" in report.errors:
-            error = report.errors["Ppk"]
-            text = _placed(f"{report.where}{error}", error, report.where)
-            said.append(f"工艺能力认证报告{read.named(text)}，原件中不是有效数值，不满足阈值要求")
-            cell = read.facts.cite(*error.cell) if isinstance(error, Place) and error.cell and not read.pdf else None
-            outcomes.append(_defect(read, f"{report.where}/Ppk/invalid", _MEASURED["Ppk"], _bare(error), PPK_LIMIT, (cell,)))
-        elif ppk is None and report.only_cpk:
-            observation = f"工艺能力认证报告{report.where}仅列出Cpk而没有给出Ppk值"
-            said.append(observation)
-            outcomes.append(_defect(read, f"{report.where}/Ppk/missing", _MEASURED["Ppk"], "只列出Cpk，没有Ppk值", PPK_MISSING, (report.ppk_scope,)))
-        elif ppk is None:
-            gap = report.gaps.get("Ppk", "未读到Ppk")
-            outcomes.append(_gap(f"{report.where}/Ppk/unread", f"{report.where}的Ppk", read.named(_placed(f"{report.where}：" + gap, gap, report.where))))
-        elif ppk < _PPK:
-            text = f"工艺能力认证报告{report.where}Performance index (Ppk)为{ppk}，低于1.67"
-            outcomes.append(
-                _bounded(
-                    read,
-                    point_id=f"{report.where}/Ppk",
-                    field="Ppk",
-                    source=source,
-                    value=ppk,
-                    unit="无量纲",
-                    quote=PPK_LIMIT,
-                    requirement=_MEASURED["Ppk"],
-                    observation=text,
-                    lower=_PPK,
-                )
-            )
-            said.append(read.named(text))
         # The sample size is PCE:1's count; this clause sets none of its own and only reminds where the
         # prescribed 125 and the readings actually taken differ.
         readings = report.values.get("读数次数")
@@ -368,21 +321,14 @@ def explicit_minimum_value(read: ReportTableReads) -> ClauseProof:
             count = f"最多{readings}" if report.bounded else str(readings)
             reminders_here.append(f"提醒：{report.where}规定样本数125与实际读数{count}不符")
     reminders = count_reminders(read, reports)
-    tail = "；".join(reminders[:3] + reminders_here[:3])
-    passed = "全部已定位的工艺能力认证报告Ppk均不低于1.67（恰为1.67按达标）。"
-    if not outcomes:
-        unobserved = []
-        if not read.pdf:
-            located = {str(report.where) for report in reports}
-            for ws in ctx.workbook.worksheets:
-                if ws.sheet_state == "visible" and f"“{ws.title}”" not in located and "能力认证报告" in compact(ws.title):
-                    unobserved.append(f"另有“{ws.title}”研究页，尚未核实其Ppk，不按已读子集通过。")
-        if read.unreadable_pdf():
-            unobserved.append(f"{passed}另有未读页面，其Ppk未核实。")
-        if unobserved:
-            return _proof(read, [_gap("ppk-unobserved", "相关页的Ppk", text) for text in unobserved[:3]], (tail,))
-        return _met(read, passed, (tail,))
-    return _proof(read, outcomes, (*said, tail))
+    if not read.pdf:
+        located = {str(report.where) for report in reports}
+        for ws in ctx.workbook.worksheets:
+            if ws.sheet_state == "visible" and f"“{ws.title}”" not in located and "能力认证报告" in compact(ws.title):
+                parts.append(ClauseProof(outcomes=(_gap(f"{ws.title}/Ppk/unread", "相关页的Ppk", f"另有“{ws.title}”研究页，尚未核实其Ppk。"),)))
+    if read.unreadable_pdf():
+        parts.append(ClauseProof(outcomes=(_gap("ppk-unobserved", "相关页的Ppk", "另有未读页面，其Ppk未核实。"),)))
+    return _report_proof(read, parts, reminders[:3] + reminders_here[:3])
 
 
 def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tuple[str, str], Decimal | None], dict[tuple[str, str], list[EvidenceSource]], list[str]]:
@@ -437,12 +383,6 @@ def _bare(error: object) -> str:
     return re.sub(r"（第\d+行）", "", str(error))
 
 
-# What the fix leaves in the original (PCE:1, PCE:2, PCE:3).
-_MEASURED = {
-    "读数次数": "读数次数写出实测数值，不少于125",
-    "Cpk": "Cpk写出实测数值，不低于1.33",
-    "Ppk": "报告给出Ppk实测数值，不低于1.67",
-}
 _ON_TARGET = "CPK、PPK结果都填写且不低于目标值（目标以PGQP1为准，其次报告自带；都未载明的按Cpk≥1.33、Ppk≥1.67），否则在该行反应计划或备注写明内容"
 
 

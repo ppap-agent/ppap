@@ -144,7 +144,7 @@ def verify(tmp_path, identifier, book, *, related=None, unavailable=False, froze
         batch.unavailable_files["reference"] = "过程流程图"
     result = check.check(target, batch)
     proof = result.proof if isinstance(result, PreparedProof) else result
-    validated = ProofChecker.verify_clause_proof(proof, target_version="target", allowed_versions=paths, rule_text=text, text_reader=_proof_text_reader(paths))
+    validated = ProofChecker.verify_clause_proof(proof, target_version="target", allowed_versions=paths, rule_text=text, text_reader=_proof_text_reader(paths), field_criteria=check.field_criteria)
     assert validated.ok, validated.errors
     return proof
 
@@ -289,3 +289,30 @@ def test_control_plan_stage_with_type_label_and_first_option_in_one_cell(tmp_pat
     book.active["A1"] = "控制计划类型 样件 sample □"
     book.active["B1"] = "生产 production ■"
     assert verify(tmp_path, "L08:1", book).status == "PASS"
+
+
+@pytest.mark.parametrize(("identifier", "address", "wrong", "scores"), [("L07:6", "E10", 4, (4, 6, 5)), ("L07:7", "G10", 7, (7, 4))])
+def test_score_extremum_uses_all_scores_in_the_frozen_original(tmp_path, identifier, address, wrong, scores):
+    from audit.tools.pfmea_scores import PfmeaScoreFormula
+
+    book = pfmea_book()
+    book.active[address] = wrong
+    if identifier == "L07:6":
+        # Public excerpts stop at 500 characters. The full original contains all three scores.
+        book.active["D10"] = "内部：" + "说明" * 260 + "（４）主机厂：停线（６）用户：异响（５）"
+    failed = verify(tmp_path, identifier, book)
+    check = next(c for c in failed.target_checks if c.expect.kind == "in_bounds")
+    (defect,) = failed.proof_points()
+    assert failed.status == "NG" and isinstance(defect, TargetDefect)
+    assert check.locator.cell == address and check.expect.operands.scores == scores
+    assert check.expect.operands.formula == (PfmeaScoreFormula.MAX_NAMED_DIMENSIONS if identifier == "L07:6" else PfmeaScoreFormula.MIN_BRACKETED_MEASURES)
+    assert str(wrong) in tuple(map(str, scores))
+
+
+def test_an_empty_severity_cell_has_its_own_frozen_presence_requirement(tmp_path):
+    book = pfmea_book()
+    book.active["E10"] = None
+    proof = verify(tmp_path, "L07:6", book)
+    (defect,) = proof.proof_points()
+    assert proof.status == "NG" and defect.actual == "" and defect.expect == pfmea.RATING_REQUIRED
+    assert defect.source.locator.cell == "E10" and proof.target_checks[0].locator == defect.source.locator

@@ -251,15 +251,30 @@ def _target(point: dict, evidence: list[dict], target: str) -> tuple[dict, list[
                 return None
             names = "、".join(f"「{a}」" for a in allowed)
             problem, fix = f"{field}为{shown}，不在条款允许值（{names}）内", f"按条款将{field}改为{names}之一。"
+            if exempt := expect.get("exempt_tokens"):
+                exemptions = "、".join(f"「{value}」" for value in exempt)
+                problem += f"，也不属于豁免值（{exemptions}）"
+                fix = f"核对原件并填写实际{field}，原值为{exemptions}时豁免。"
             return _words("complete_field", problem, fix, f"{problem}。{fix}", [main, *rest]), []
         case "in_bounds":
-            value, raw_unit = str(expect.get("value", "")).strip(), str(expect.get("unit", "")).strip()
+            if operands := expect.get("operands"):
+                raw_inputs = [operands["upper"], operands["lower"], *([operands["nominal"]] if operands.get("nominal") else []), *operands.get("measurements", ())]
+                if (inputs := _match_all(raw_inputs, evidence)) is None:
+                    return None
+                rest.extend(item for item in inputs if item != main and item not in rest)
+            value, raw_unit = expect.get("value"), str(expect.get("unit", "")).strip()
             unit = "" if raw_unit in DIMENSIONLESS else raw_unit
             shown_limits, raw_limits = _bounds(expect, unit), _bounds(expect, raw_unit)
-            if not value or not shown_limits:
+            if not shown_limits or value is None and not expect.get("require_number"):
                 return None
-            problem = f"{field}为 {' '.join(filter(None, (value, unit)))}，条款要求{' 且 '.join(shown_limits)}"
-            instruction = f"核对{field}：原件记录为 {' '.join(filter(None, (value, raw_unit)))}，条款要求{' 且 '.join(raw_limits)}。"
+            if expect.get("integer_only"):
+                shown_limits.append("为整数")
+                raw_limits.append("为整数")
+            alternatives = "，或填写" + "、".join(token or "空白" for token in expect["allowed_tokens"]) if expect.get("allowed_tokens") else ""
+            observed = f"{value} {unit}".strip() if value is not None else shown
+            recorded = f"{value} {raw_unit}".strip() if value is not None else shown
+            problem = f"{field}为 {observed}，条款要求{' 且 '.join(shown_limits)}{alternatives}"
+            instruction = f"核对{field}：原件记录为 {recorded}，条款要求{' 且 '.join(raw_limits)}{alternatives}。"
             return _words("verify", problem, "核对后改正。", instruction, [main, *rest]), []
         case "equals":
             value, role = str(expect.get("authority_value", "")).strip(), str(expect.get("authority_role", "")).strip()
@@ -364,28 +379,27 @@ def _project_proof(point: dict, evidence: list[dict], target: str, status: str, 
 
 
 def diagnostic_is_complete(check: dict) -> bool:
-    """Whether projected supplier actions cover the clause's full diagnostic scope.
+    """A known defect can coexist with unfinished coverage or an unanswered fact."""
+    result = check.get("confirmation")
+    if not isinstance(result, dict) or result.get("status") != "NG":
+        result = ((check.get("finding") or {}).get("locator") or {}).get("semantic")
+        if not isinstance(result, dict):
+            return False
+        if result.get("diagnostic_schema_version") != "2":
+            return result.get("diagnostic_complete") is True
 
-    Schema 2 derives completeness directly from ``proof_points`` (no open gap points or pending ``fact_questions``);
-    historical Schema 1 retains its read-only ``diagnostic_complete`` flag.
-    """
-    confirmation = check.get("confirmation")
-    if isinstance(confirmation, dict) and confirmation.get("status") == "NG":
-        points = confirmation.get("proof_points")
-        return isinstance(points, list) and bool(points) and not any(isinstance(point, dict) and point.get("kind") in {"unread_gap", "rule_gap", "blocked_gap"} for point in points)
-    semantic = ((check.get("finding") or {}).get("locator") or {}).get("semantic")
-    if not isinstance(semantic, dict):
-        return False
-    if semantic.get("diagnostic_schema_version") == "2":
-        points = semantic.get("proof_points")
-        return (
-            isinstance(points, list)
-            and bool(points)
-            and not semantic.get("fact_questions")
-            and not any(isinstance(point, dict) and point.get("kind") in {"unread_gap", "rule_gap", "blocked_gap"} for point in points)
-        )
-    # Historical Schema v1 read-only compatibility layer (INV-13).
-    return semantic.get("diagnostic_complete") is True
+    proof = result.get("clause_proof") or result
+    scope = proof.get("scope") or {}
+    points = result.get("proof_points")
+    return (
+        isinstance(points, list)
+        and bool(points)
+        and not proof.get("fact_questions")
+        and not proof.get("fact_evaluation")
+        and not scope.get("unread")
+        and scope.get("checked") == scope.get("total")
+        and not any(isinstance(point, dict) and point.get("kind") in {"unread_gap", "rule_gap", "blocked_gap"} for point in points)
+    )
 
 
 def project_diagnostic_actions(check: dict, *, visible_file_ids: Collection[str], target_file_version_id: str) -> list[dict]:
@@ -397,13 +411,16 @@ def project_diagnostic_actions(check: dict, *, visible_file_ids: Collection[str]
     semantic = (finding.get("locator") or {}).get("semantic")
     if not isinstance(semantic, dict) or target_file_version_id not in visible_file_ids or finding.get("status") not in {"NG", "UNABLE", "ERR"}:
         return []
+    clause = str((check.get("rule_item") or {}).get("id") or semantic.get("clause_id") or "")
     version = semantic.get("diagnostic_schema_version")
+    if version == "2" and finding["status"] == "ERR":
+        message = "检查执行失败，尚未取得业务结论。"
+        return [dict(point_id="execution", kind="execution_failed", obligation_key=["diagnostic", target_file_version_id, clause, "execution"], **_words("reread", message, message, message, []))]
     points = semantic.get("proof_points" if version == "2" else "diagnostic_points" if version == "1" else "")
     if not isinstance(points, list):
         return []
     actions = []
     evidence = [e for e in check["evidence"] if e.get("file_version_id") in visible_file_ids and e.get("locator")]
-    clause = str((check.get("rule_item") or {}).get("id") or semantic.get("clause_id") or "")
     seen = set()
     for point in points:
         # An incomplete historical/foreign row cannot authorize an action or hide its original verdict.

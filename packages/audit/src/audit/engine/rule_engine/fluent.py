@@ -617,7 +617,6 @@ class Section:
 
         start_row = max(column.data_start_row for column in scan_columns.values()) if direction == "down" else min(column.data_start_row for column in scan_columns.values())
         finished = False
-        yielded = 0
         try:
             for row_index in resolver.iter_anchor_rows(
                 self.ctx.ops,
@@ -630,11 +629,11 @@ class Section:
             ):
                 if _row_is_repeated_header(row_index):
                     continue
-                yielded += 1
                 yield Row(self.ctx, self.resolved.ws, columns, row_index, self.resolved)
             finished = True
         finally:
-            self.ctx.note_scan(yielded=yielded, finished=finished)
+            if not finished:
+                self.ctx.note_unresolved("扫描未完成，未扫描部分不能当成已检查")
 
     def rows(
         self,

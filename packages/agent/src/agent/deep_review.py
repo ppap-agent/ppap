@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from audit.checker_core import ExecutionSnapshot, FrozenTarget, ProofChecker
-from audit.contracts import proof_result_fields
 from audit.models import Locator, PdfPage, public_locator
 from audit.proofs import (
     BlockedGap,
@@ -28,7 +27,6 @@ from audit.proofs import (
     PointOutcome,
     ReadScope,
     RuleGap,
-    SupplyDefect,
     TargetDefect,
     Undetermined,
     Violated,
@@ -427,6 +425,13 @@ def _patched_proof(raw_proof: Mapping[str, Any], patches: Sequence[Mapping[str, 
                 gap["sources"] = list(points[gap["point_id"]].get("sources") or ())
 
     active: list[dict[str, Any]] = []
+    for relation in proof_data["relation_checks"]:
+        point_id = relation["point_id"]
+        point = points.get(point_id)
+        for idx, side in enumerate(("left_source", "right_source")):
+            if point and point["kind"] == "conflict_defect" and relation[side] == originals[point_id][idx]:
+                relation[side] = point[side]
+            active.append(relation[side])
     for outcome in proof_data["outcomes"]:
         if outcome["kind"] in {"met", "not_applicable"}:
             active.extend(outcome.get("witnesses", ()))
@@ -608,7 +613,7 @@ def check_review(
                     allowed_versions=allowed_versions,
                     rule_text=rules_by_id.get(clause, ""),
                     text_reader=text_reader,
-                    frozen_target_checks=baseline.required_target_checks(),
+                    review_of=baseline,
                 )
                 if checked.ok and checked.proof is not None:
                     records.append({**record, "decision": "corrected", "status": checked.proof.status, "proof": checked.proof.model_dump(mode="json")})
@@ -828,32 +833,11 @@ def _amended_item(finding: Mapping[str, Any], record: dict[str, Any]) -> dict[st
     }
 
 
-def _corrected_item(finding: Mapping[str, Any], record: Mapping[str, Any], filename: str) -> dict[str, Any] | None:
-    """The merged result item: the reviewer's verdict with its checked evidence, the program's verdict kept in the text."""
-    fmt = _evidence_format(filename)
-    if fmt is None:
-        return None
-    proof = ClauseProof.model_validate(record["proof"])
-    # The program's verdict in the site's own words; a technical failure carries no business text worth showing.
-    status = str(record["program_status"])
+def _correction_note(finding: Mapping[str, Any], proof_reason: str) -> str:
+    """Label a verified correction with the program's original business conclusion."""
+    status = str(finding["status"])
     program = "" if status == "ERR" else str(finding.get("suggestions") or "").strip()
-    text = f"{CORRECTED_PREFIX}（程序原结论 {PROGRAM_STATUS_LABEL.get(status, status)}{'：' + program[:300] if program else ''}）：{record['reason']}"
-    fields = proof_result_fields(proof, source_format=fmt)
-    fields["suggestions"] = text
-    versions = {str(finding["file_version_id"]), *(source.file_version_id for source in proof.cited_sources())}
-    for point in proof.proof_points():
-        if isinstance(point, SupplyDefect):
-            versions.update(point.checked_versions)
-    return {
-        "clause_id": finding["clause_id"],
-        "classification": finding.get("classification") or "",
-        "item": finding.get("item") or "",
-        "priority": finding.get("priority") or "",
-        **fields,
-        "checks_performed": 1,
-        "clarifications": finding.get("clarifications") or [],
-        "evidence_file_version_ids": sorted(versions),
-    }
+    return f"{CORRECTED_PREFIX}（程序原结论 {PROGRAM_STATUS_LABEL.get(status, status)}{'：' + program[:300] if program else ''}）：{proof_reason}"
 
 
 def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: object, reader: OriginalReader) -> tuple[dict[str, Any], dict[str, dict[str, str]], dict[tuple[str, str], dict[str, Any]]]:
@@ -900,14 +884,19 @@ def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: obje
             merged = []
             for record in checked:
                 finding = by_clause[record["clause_id"]]
-                corrected = _corrected_item(finding, record, filenames[version]) if record["decision"] == "corrected" else None
-                if record["decision"] == "corrected" and corrected is None:
-                    record = {key: record[key] for key in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": record["status"], "rejection": "evidence_format"}
-                if record["decision"] == "amended":
-                    corrected = _amended_item(finding, record)
-                merged.append(corrected or finding)
+                if record["decision"] == "corrected":
+                    if _evidence_format(filenames[version]) is None:
+                        record = {key: record[key] for key in ("clause_id", "program_status", "reason")} | {"decision": "rejected", "proposed_status": record["status"], "rejection": "evidence_format"}
+                    else:
+                        finding = {key: finding[key] for key in ("clause_id", "classification", "item", "priority")} | {"proof": record["proof"]}
+                elif record["decision"] == "amended":
+                    finding = _amended_item(finding, record)
+                merged.append(finding)
                 records[(version, record["clause_id"])] = {key: value for key, value in record.items() if key != "proof"}
-            findings.extend(validate_results(merged, target=target, inputs=snapshot.inputs)["findings"])
+            for item in validate_results(merged, target=target, inputs=snapshot.inputs)["findings"]:
+                if records[(version, item["clause_id"])]["decision"] == "corrected":
+                    item["suggestions"] = _correction_note(by_clause[item["clause_id"]], item["suggestions"])
+                findings.append(item)
             states[version] = {"state": "completed"}
         except (ValueError, KeyError, TypeError) as exc:
             logger.warning("deep_review_invalid %s: %s", version, str(exc)[:200])

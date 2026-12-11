@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from audit.clauses import Clause
 from audit.contracts import AuditResultItem
 from documents.contracts import ConversionArtifact
 from documents.original import Original
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 VERSION = "target"
 
@@ -154,17 +155,16 @@ def test_n14_converted_table_rows_that_cannot_be_read_stay_unable(tmp_path, clau
     assert run(clause, path).status == "UNABLE"
 
 
-def test_n14_pdf_is_read_through_its_converted_table_and_cites_the_pdf(tmp_path, monkeypatch):
+def test_n14_pdf_is_read_through_its_converted_table_and_cites_the_pdf(tmp_path, monkeypatch, native_table_pdf):
     import fitz
 
     pdf = tmp_path / "original.pdf"
-    with fitz.open() as document:
-        document.new_page().insert_text((72, 72), "产能评估 良率 0.5 合格品数 760 产出数量 800 注塑", fontname="china-s")
-        document.save(pdf)
+    with closing(load_workbook(capacity(tmp_path, title="table_1", **{"良率": 0.5}))) as book:
+        regions = native_table_pdf(pdf, book.active.values)
 
     def convert(file_ref, *, enable_cache=True):
         fresh = capacity(tmp_path, title="table_1", **{"良率": 0.5})
-        return ConversionArtifact(success=True, xlsx_path=str(fresh), strategy_used="mock_pdf", temp_files=[])
+        return ConversionArtifact(success=True, xlsx_path=str(fresh), strategy_used="mock_pdf", cell_regions={0: regions}, temp_files=[])
 
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     item = n14.yield_is_qualified_over_output(Original(VERSION, pdf))
@@ -510,17 +510,14 @@ def test_n17_a_workbook_picture_in_the_stamp_field_without_a_model_stays_unable(
         assert item.status in {"UNABLE", "NG"}
 
 
-def test_n17_pdf_uses_the_converted_table_for_field_clauses_and_pages_for_marks(tmp_path, monkeypatch):
-    import fitz
-
+def test_n17_pdf_uses_the_converted_table_for_field_clauses_and_pages_for_marks(tmp_path, monkeypatch, native_table_pdf):
     pdf = tmp_path / "psw.pdf"
-    with fitz.open() as document:
-        document.new_page().insert_text((72, 72), "零件提交保证书 重量(kg) 0.12", fontname="china-s")
-        document.save(pdf)
     converted = psw(tmp_path)
+    with closing(load_workbook(converted)) as book:
+        regions = native_table_pdf(pdf, book.active.values)
     monkeypatch.setattr(
         "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="mock_pdf", temp_files=[]),
+        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="mock_pdf", cell_regions={0: regions}, temp_files=[]),
     )
 
     item = n17.weight_has_four_decimals(Original(VERSION, pdf))

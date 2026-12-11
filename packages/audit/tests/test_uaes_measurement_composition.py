@@ -23,12 +23,13 @@ def frozen_proofs(monkeypatch):
         text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == self.identifier)
         versions = {doc.file_version_id, *(source.file_version_id for source in item.proof.cited_sources())}
         versions.update(version for point in item.proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
-        checked = ProofChecker.verify_clause_proof(item.proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text)
+        checked = ProofChecker.verify_clause_proof(item.proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text, field_criteria=self.field_criteria)
         assert checked.ok, (self.identifier, checked.errors)
         assert item.status == item.proof.status
         return item
 
     monkeypatch.setattr(Clause, "_proof_result", verified)
+    return produce
 
 
 def test_every_passage_the_checker_quotes_is_in_its_clause():
@@ -108,10 +109,15 @@ def test_plan_and_report_compare_full_explicit_physical_interval(tmp_path, size,
     assert ("统计", "B7", "4.5") in values
 
 
-@pytest.mark.parametrize(("first", "second", "expected"), [(1.33, 1.33, "PASS"), (1.29, 1.5, "NG"), (1.5, None, "NG")])
+@pytest.mark.parametrize(("first", "second", "expected"), [(1.33, 1.33, "PASS"), (1.29, 1.5, "NG"), (1.5, None, "NG"), (1.29, None, "NG")])
 def test_cgk_requires_both_metrics_in_same_assessment(tmp_path, first, second, expected):
     target = source(tmp_path, "study", [("统计", [["Cg", first], ["Cgk", second]])])
-    assert clause_5(target).status == expected
+    result = clause_5(target)
+    assert result.status == expected
+    if second is not None:
+        assert {(check.field, check.locator.cell) for check in result.proof.target_checks} == {("Cg", "B1"), ("Cgk", "B2")}
+    elif first < 1.33:
+        assert {point.kind for point in result.proof.proof_points()} == {"scope_defect", "target_defect"}
 
 
 @pytest.mark.parametrize(("cgk", "expected"), [(1.5, "PASS"), (1.2, "NG")])
@@ -230,6 +236,26 @@ def test_study_thresholds_and_approval_are_distinct_requirements(tmp_path, grr, 
     result = clause_2(target)
     assert result.status == expected, result.suggestions
     assert result.evidence and any(s.excerpt == str(grr) for s in result.evidence.sources)
+
+
+@pytest.mark.parametrize(("waiver", "expected"), [(False, "NG"), (True, "PASS")])
+def test_ndc_uses_all_readings_and_attributes_the_waiver_to_its_own_study(tmp_path, monkeypatch, waiver, expected):
+    from audit.checker_lib.uaes import msa
+
+    rows = [["重复性与再现性"], ["零件号", "AB-4"], ["量具名称", "卡尺"], ["测量参数", "壁厚"], ["结论", "合格"], ["%GRR", 20], ["ndc", 3], ["ndc", 6], ["客户批准", "批准单:CN-7"]]
+    waiver_text = "本次壁厚研究已获公差带豁免 WS-13"
+    if waiver:
+        rows.append(["公差带豁免说明", waiver_text])
+    monkeypatch.setattr(msa, "read_facts", lambda _task, *, sources, **kwargs: {key: {"quote": value, "state": "documented"} for key, value in sources.items()})
+    study = source(tmp_path, "study", [("研究", rows), ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "AB-4", "壁厚", "卡尺", "S1", "GR&R"]])])
+    report = clause_2(study)
+    assert report.status == expected, report.suggestions
+    assert {check.field for check in report.proof.target_checks} == {"%GRR"}
+    if waiver:
+        assert "批准单:CN-7" in report.suggestions and waiver_text in report.suggestions
+        assert {src.locator.cell for src in report.proof.cited_sources() if getattr(src.locator, "sheet", None) == "研究"} >= {"B6", "B7", "B9", "B10"}
+    else:
+        assert any(isinstance(point, ScopeDefect) and "公差带豁免说明" in point.requirement for point in report.proof.proof_points())
 
 
 def notes_pdf(tmp_path):
@@ -953,7 +979,7 @@ def test_control_plan_techniques_left_to_a_person_are_asked_beside_the_verdict(t
     # Where the control plan writes it is said in the question, which sits in this file.
     assert question.prompt == "控制计划《control.xlsx》工作表「控制计划」的测量技术写了“拉力试验机”（B3），计划表里没有同名的行：其中哪些是量具，要在测量系统分析计划表里设行？"
     # At the plan table's read heading (its gauge columns), where such rows are added, not at one heading cell.
-    assert question.locator == {"kind": "xlsx_range", "sheet": "计划", "start": "B1", "end": "D1"}
+    assert question.locator.model_dump(mode="json") == {"kind": "xlsx_range", "sheet": "计划", "start": "B1", "end": "D1"}
 
 
 def test_a_plan_without_a_core_column_says_so_at_its_heading(tmp_path):
@@ -1110,8 +1136,8 @@ def test_an_sqe_question_is_at_a_publishable_place_or_not_asked():
     read = SimpleNamespace(doc=SimpleNamespace(file_version_id="v1"), facts=None)
     region = evidence_source("v1", {"kind": "pdf_region", "page": 2, "bbox": [1, 2, 3, 4], "coordinate_system": "pdf_points_unrotated"}, "计划表")
     # The question keeps the original page and its available region.
-    assert MsaFacts.question(read, "f", "哪一行？", region).locator == {"kind": "pdf_page", "page": 2, "region": [1, 2, 3, 4]}  # type: ignore[arg-type]
-    assert MsaFacts.question(read, "f", "哪一行？").locator == {"kind": "file_version"}  # type: ignore[arg-type]
+    assert MsaFacts.question(read, "f", "哪一行？", region).locator == region.locator  # type: ignore[arg-type]
+    assert MsaFacts.question(read, "f", "哪一行？").locator.kind == "file_version"  # type: ignore[arg-type]
     # A question longer than an SQE is asked is left out; the conclusion stands without it.
     assert MsaFacts.question(read, "f", "问" * (PROMPT_LIMIT + 1), region) is None  # type: ignore[arg-type]
     # A field carrying a long file name is shortened to one of fixed length, still one per question.
@@ -1147,6 +1173,89 @@ def test_a_suite_without_its_documents_is_defective_by_the_missing_document_not_
     assert [(type(point), point.point_id) for point in found(absent)] == [(ScopeDefect, "pgqp1-table")]
 
 
+@pytest.mark.parametrize(("conclusion", "expected_coverage"), [("Acceptable", "PASS"), ("Fail", "NG"), ("不能确定本次研究是否合格", "UNABLE")])
+def test_kappa_values_apply_to_the_study_and_only_its_conclusion_to_counting_gauge_coverage(tmp_path, conclusion, expected_coverage):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    plan = source(tmp_path, "plan", [("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "AB-4", "壁厚", "塞规", "S-1", "Kappa"]])])
+    study = source(tmp_path, "study", [("Kappa", [["Kappa分析"], ["零件号", "AB-4"], ["量具名称", "塞规"], ["测量参数", "壁厚"], ["结论", conclusion], ["Kappa", 0.70, 0.70]])])
+    pg = source(tmp_path, "pg", [("PGQP1", [["Part No/零件号:", "AB-4"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["壁厚", "SC", "塞规"]])])
+    batch = group(("测量系统分析评价", [plan, study]), ("E12", [pg]))
+    assert clause_2(study, batch).status == "NG"
+    cov = clause_6(study, batch)
+    assert cov.status == expected_coverage, cov.suggestions
+    assert not found(cov, TargetDefect)
+
+
+@pytest.mark.parametrize(("overall", "status", "cells"), [(None, "NG", {"B6", "C6"}), (0.75, "PASS", {"B7"}), (0.74, "NG", {"B7"})])
+def test_kappa_points_follow_overall_precedence_and_individual_source_positions(tmp_path, monkeypatch, frozen_proofs, overall, status, cells):
+    from audit.checker_core import proof_text_reader
+    from audit.checkers.uaes.U05 import checker
+
+    rows = [["Kappa分析"], ["零件号", "AB-4"], ["量具名称", "塞规"], ["测量参数", "壁厚"], ["结论", "Acceptable"], ["Kappa", 0.7, 0.7]]
+    if overall is not None:
+        rows.append(["总体 Kappa", overall])
+    study = source(tmp_path, "study", [("Kappa", rows), ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "AB-4", "壁厚", "塞规", "S1", "Kappa"]])])
+    result = clause_2(study)
+    assert result.status == status, result.suggestions
+    assert {c.locator.cell for c in result.proof.target_checks} == cells
+    assert {c.expect.lower for c in result.proof.target_checks} == {0.75}
+    if status == "NG":
+        assert {d.source.locator.cell for d in found(result, TargetDefect)} == cells
+    rule_text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == "MSA:2")
+    verify = dict(target_version="study", allowed_versions={"study"}, rule_text=rule_text, text_reader=proof_text_reader({"study": study.path}), field_criteria=clause_2.field_criteria)
+    assert ProofChecker.verify_clause_proof(result.proof, **verify).ok
+
+    first, *rest = result.proof.target_checks
+    wrong_quote = first.model_copy(update={"rule_quote": checker.GRR_LIMIT})
+    changed = result.proof.model_copy(update={"target_checks": (wrong_quote, *rest)})
+    assert "field_criterion_mismatch" in ProofChecker.verify_clause_proof(changed, **verify).errors
+
+    finish = checker._with_study_checks
+
+    def drop_last(proof, studies):
+        checked = finish(proof, studies)
+        return checked.model_copy(update={"target_checks": checked.target_checks[:-1]})
+
+    monkeypatch.setattr(checker, "_with_study_checks", drop_last)
+    monkeypatch.setattr(Clause, "_proof_result", frozen_proofs)
+    assert clause_2(study).status == "ERR"
+
+
+@pytest.mark.parametrize(("cell_format", "expected", "field", "bound"), [("0%", "NG", "%GRR（百分比单元格原值）", "0.30"), ('0"%"', "PASS", "%GRR", "30")])
+def test_percent_format_distinguishes_scaling_from_literal_percent_and_binds_raw_cell(tmp_path, cell_format, expected, field, bound):
+    from decimal import Decimal
+
+    from audit.checker_core import proof_text_reader
+    from openpyxl import load_workbook
+
+    rows = [["重复性与再现性"], ["零件号", "AB-4"], ["量具名称", "卡尺"], ["测量参数", "壁厚"], ["结论", "合格"], ["%GRR", 0.4], ["ndc", 5]]
+    study = source(tmp_path, "study", [("测量结果", rows), ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "AB-4", "壁厚", "卡尺", "S1", "GR&R"]])])
+    book = load_workbook(study.path)
+    book["测量结果"]["B6"].number_format = cell_format
+    book.save(study.path)
+    book.close()
+    report = clause_2(study)
+    assert report.status == expected, report.suggestions
+    check = next(check for check in report.proof.target_checks if check.field == field)
+    assert (check.locator.cell, check.expect.upper) == ("B6", Decimal(bound))
+    text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == "MSA:2")
+    assert ProofChecker.verify_clause_proof(
+        report.proof, target_version="study", allowed_versions={"study"}, rule_text=text, field_criteria=clause_2.field_criteria, text_reader=proof_text_reader({"study": study.path})
+    ).ok
+
+
+def test_passed_kappa_operand_survives_an_independent_failure(tmp_path):
+    from audit.proofs import Met
+
+    rows = [["Kappa分析"], ["零件号", "AB-4"], ["量具名称", "塞规"], ["测量参数", "壁厚"], ["结论", "Fail"], ["Kappa", 0.8, 0.7]]
+    original = source(tmp_path, "study", [("Kappa", rows), ("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "AB-4", "壁厚", "塞规", "S1", "Kappa"]])])
+    result = clause_2(original)
+    assert result.status == "NG"
+    assert {point.source.locator.cell for point in found(result, TargetDefect)} == {"C6"}
+    assert any(isinstance(outcome, Met) and any(getattr(source.locator, "cell", None) == "B6" and source.excerpt == "0.8" for source in outcome.witnesses) for outcome in result.proof.outcomes)
+
+
 def test_a_special_characteristic_report_that_fails_its_data_is_a_defect_of_the_suite_clause(tmp_path):
     from audit.checkers.uaes.U05.checker import clause_6
 
@@ -1166,4 +1275,6 @@ def test_a_conflicting_cgk_requirement_line_is_a_rule_gap_for_the_customer(tmp_p
     assert result.status == "UNABLE"
     (gap,) = found(result, RuleGap)
     assert gap.point_id == "requirement-threshold" and "交客户裁决" in gap.question
+    assert [(src.locator.cell, src.excerpt) for src in gap.sources] == [("A3", "要求：Cg 和 Cgk ≥ 2")]
+    assert result.proof.target_checks == ()
     assert [item["point_id"] for item in result.clarifications] == ["requirement-threshold"]

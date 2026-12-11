@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
@@ -42,7 +41,6 @@ from audit.checker_lib.uaes.msa import (
     read_statements,
     spec_tokens,
     support,
-    verdict,
 )
 from audit.checker_lib.uaes.resources import control_plan
 from audit.clauses import clause
@@ -50,10 +48,11 @@ from audit.engine.rule_engine import ReadAbort, Sheet
 from audit.models import EvidenceSource, ExcelCell, FileSpan
 from audit.proofs import (
     BlockedGap,
+    BoundsCriterion,
     ClauseProof,
+    ConditionalCriterion,
     ConflictDefect,
     FactQuestion,
-    InBoundsExpect,
     Met,
     NonEmptyExpect,
     NotApplicable,
@@ -65,10 +64,12 @@ from audit.proofs import (
     Undetermined,
     UnreadGap,
     Violated,
+    bound_value,
     proof_all,
 )
+from audit.tools.audit_ir import Read, Unread, check_bounds
 from audit.tools.batch import original_name, version_of
-from audit.tools.compare import all_of, any_of, missing
+from audit.tools.compare import all_of, any_of, inline_field_value, missing
 from audit.tools.read import decimal_value
 from audit.tools.scan_transcription import UNREADABLE
 from documents.files.text_rows import scanned_pages
@@ -131,30 +132,6 @@ def _defect(read: MsaFacts, point_id: str, requirement: str, observation: str, q
 
 def _gap(point_id: str, label: str, reason: str, sources: Iterable[EvidenceSource] = ()) -> Undetermined:
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=tuple(dict.fromkeys(sources))))
-
-
-def _bounded(
-    read: MsaFacts,
-    *,
-    point_id: str,
-    field: str,
-    source: EvidenceSource | None,
-    value: Decimal,
-    unit: str,
-    quote: str,
-    requirement: str,
-    observation: str,
-    lower: Decimal | None = None,
-    upper: Decimal | None = None,
-) -> Violated:
-    """The measured number that breaks a bound is a target defect; a cell that cannot carry that proof is a scope defect on it."""
-    if source is not None and source.kind == "structure" and source.file_version_id == read.doc.file_version_id:
-        try:
-            expect = InBoundsExpect(value=value, unit=unit, lower=lower, upper=upper)
-            return Violated(defect=TargetDefect(point_id=point_id, field=field, source=source, actual=source.excerpt.strip(), expect=expect, rule_quote=quote))
-        except ValueError:
-            pass
-    return _defect(read, point_id, requirement, observation, quote, (source,))
 
 
 def _distinct(outcomes: Iterable[PointOutcome]) -> tuple[PointOutcome, ...]:
@@ -272,15 +249,32 @@ def _conflict_or_scope(
     return _defect(read, point_id, requirement, observation, quote, (left_source, right_source, *extra))
 
 
-@dataclass(frozen=True)
-class Limits:
-    approved_grr: Decimal
-    reject_grr: Decimal
-    minimum_ndc: Decimal
-    minimum_kappa: Decimal
+_GRR_WITHOUT_APPROVAL = BoundsCriterion(unit="%", upper=Decimal(10))
+_GRR_MAX = BoundsCriterion(unit="%", upper=Decimal(30))
+_NDC_MIN = BoundsCriterion(unit="无量纲", lower=Decimal(5))
+_KAPPA_MIN = BoundsCriterion(unit="无量纲", lower=Decimal("0.75"))
 
 
-LIMITS = Limits(Decimal(10), Decimal(30), Decimal(5), Decimal("0.75"))
+def _excel_percent(criterion: BoundsCriterion) -> BoundsCriterion:
+    """The same percentage bound on the raw fraction stored in an Excel percentage cell."""
+    return BoundsCriterion(unit="比例", upper=criterion.upper / 100 if criterion.upper is not None else None)
+
+
+def _study_bounds(quote: str = "") -> dict[str, ConditionalCriterion]:
+    bounds = {}
+    for field, criterion, requirement in (("%GRR", _GRR_MAX, GRR_LIMIT), ("无需批准的%GRR", _GRR_WITHOUT_APPROVAL, GRR_APPROVAL), ("ndc", _NDC_MIN, NDC_LIMIT)):
+        bounds[field] = ConditionalCriterion(criterion, quote or requirement)
+        if criterion.unit == "%":
+            bounds[field + "（百分比单元格原值）"] = ConditionalCriterion(_excel_percent(criterion), quote or requirement)
+    return bounds
+
+
+_REPORT_LIMITS = {
+    **_study_bounds(),
+    "Kappa": ConditionalCriterion(_KAPPA_MIN, KAPPA_LIMIT),
+    "总体 Kappa": ConditionalCriterion(_KAPPA_MIN, KAPPA_LIMIT),
+}
+
 
 # What a plan row's core field should hold (MSA:1); "/", "N/A", "—", "无" declare the first four not applicable.
 _PLAN_VALUE = {
@@ -299,15 +293,15 @@ _ACCEPTED = {
 }
 
 
-def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | None = None, *, quoted: str = "") -> Iterator[ClauseProof]:
+def conditions(report: Report, facts: dict, read: MsaFacts | None = None, *, quoted: str = "", conclusion_only: bool = False) -> Iterator[ClauseProof]:
     """Independent conditions on one original, used by both the per-file and the batch requirement.
 
     Each is a small proof: a passing witness, an open reading, or the defects with the sentence the supplier is shown.
     ``quoted`` is the passage of the calling clause that makes a failing report a defect, when it is not MSA:2's own."""
     anchor = EvidenceSource(file_version_id=version_of(report.item), kind="structure", locator=FileSpan(), excerpt="")
 
-    def held(summary: str) -> ClauseProof:
-        return ClauseProof(outcomes=(Met(witnesses=(anchor,), summary=summary),))
+    def held(summary: str, *sources: EvidenceSource) -> ClauseProof:
+        return ClauseProof(outcomes=(Met(witnesses=sources or (anchor,), summary=summary),))
 
     def unread(point: str, label: str, reason: str) -> ClauseProof:
         return ClauseProof(outcomes=(_gap(f"{report.where}/{point}", label, reason),))
@@ -320,38 +314,52 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
         observation: str,
         rule: str,
         *,
-        bound: tuple[str, Decimal] | None = None,
-        bound_quote: str = "",
         supports: tuple[str, ...] = (),
     ) -> ClauseProof:
         values = tuple(dict.fromkeys(values))
         found: list[Violated] = []
         if read is None:
             found.append(Violated(defect=_scope_defect((anchor,), f"{report.where}/{role}", requirement, observation, rule)))
-        elif bound and bound_quote:
-            side, threshold = bound
-            for value in values:
-                cells = read.cited_observations(report, role, (value,))
-                found.append(
-                    _bounded(
-                        read,
-                        point_id=f"{report.where}/{role}/{value}",
-                        field={"overall": "总体 Kappa"}.get(role, role),
-                        source=cells[0] if cells else None,
-                        value=value,
-                        unit="%" if role == "%GRR" else "无量纲",
-                        quote=bound_quote,
-                        requirement=requirement,
-                        observation=observation,
-                        upper=threshold if side == "upper" else None,
-                        lower=threshold if side == "lower" else None,
-                    )
-                )
         else:
             measurements = read.cited_observations(report, role, values)
             documents = [read.cited_observations(report, name, report.supports.get(name, ())) for name in supports]
             found.append(_defect(read, f"{report.where}/{role}", requirement, observation, rule, (*measurements, *(source for group in documents for source in group))))
         return ClauseProof(outcomes=tuple(found), notes=(note,))
+
+    def observed(role: str, values: Iterable) -> tuple[EvidenceSource, ...]:
+        return read.cited_observations(report, role, values) if read else ()
+
+    def metric(role: str, values: Iterable[Decimal], criterion: BoundsCriterion, quote: str, field: str = "") -> ClauseProof:
+        field = field or ("总体 Kappa" if role == "overall" else role)
+        parts = []
+        if read is None:  # A related study is used only to route its own finding.
+            for value in values:
+                if criterion.accepts(str(value)):
+                    parts.append(held(f"{field}符合要求"))
+                else:
+                    parts.append(broken(f"{field}为{value}", role, (value,), quote, f"{field}为{value}", quote))
+            return proof_all(*parts)
+        sources = read.observation_sources(report, role, values)
+        if not sources:
+            return unread(role, field, f"{report.label}未能定位{field}实测值")
+        for value, source, percent_format in dict.fromkeys(sources):
+            label = re.split(r"[:：=]", source.excerpt, maxsplit=1)[0].strip()
+            labels = {"%grr", "%r&r"} if role == "%GRR" else {_c(role)}
+            inline = inline_field_value(source.excerpt, label) if _c(label) in labels else None
+            raw = inline if inline is not None else source.excerpt
+            amount = bound_value(raw, criterion.unit)
+            fact: Read | Unread
+            bound, name = criterion, field
+            if percent_format and isinstance(source.locator, ExcelCell) and amount is not None and amount * 100 == value:
+                # The reader converted this Excel percentage to percentage points.
+                bound, name = _excel_percent(criterion), field + "（百分比单元格原值）"
+                fact = Read(raw, source)
+            elif amount == value:
+                fact = Read(raw, source, inline_label=label if inline is not None else None)
+            else:
+                fact = Unread(f"原件未定位到可核验的{field}数值", source)
+            parts.append(check_bounds(fact, bound, point_id=f"{report.where}/{field}/{len(parts) + 1}", field=name, rule_quote=quote))
+        return proof_all(*parts)
 
     ratings = [(value, literal_rating(value) or facts.get(("conclusion", value), "unknown")) for value in report.conclusions]
     raw = "；".join(value for value, _ in ratings)
@@ -359,7 +367,7 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
     rejected = [value for value, state in ratings if state not in {"unknown", "accept"}]
     accepted = all_of(None if state == "unknown" else state == "accept" for _, state in ratings)
     if accepted is True:
-        yield held(f"{report.label}结论“{raw}”为可接受")
+        yield held(f"{report.label}结论“{raw}”为可接受", *observed("conclusion", report.conclusions))
     elif accepted is False:
         yield broken(
             f"{report.label}结论为有条件接受/临界类“{raw}”，须整改后复评，按不通过处理" if tentative else f"{report.label}结论“{raw}”不是可接受",
@@ -372,9 +380,20 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
     else:
         yield unread("conclusion", "报告结论", f"{report.label}未读到结论" if not ratings else f"{report.label}结论“{raw}”不能确定是否为可接受的写法")
 
+    if conclusion_only:
+        return
+
     def documented(*roles: str) -> bool | None:
         state = support(report, facts, *roles)
         return None if state == "unknown" else state == "documented"
+
+    def supported(role: str, value: Decimal, rule: str, *records: str) -> ClauseProof:
+        sources = tuple(src for record in records for src in observed(record, report.supports.get(record, ())))
+        if read and not sources:
+            return unread(role, rule, "未能定位本次研究的批准、整改或豁免说明")
+        details = "、".join(source.excerpt for source in sources)
+        reason = f"{report.label}{role}为{value}，依据“{rule}”采用本次说明“{details}”"
+        return held(reason, *observed(role, (value,)), *sources).model_copy(update={"notes": (reason,)})
 
     if report.kind == "GRR":
         grr, ndc = report.grr, report.ndc
@@ -383,29 +402,22 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
             yield unread("%GRR", "%GRR", f"{report.label}未能读出%GRR，底层指标是否达标尚未核实")
         else:
             text = format(grr.normalize(), "f")
-            if grr <= limits.reject_grr:
-                yield held(f"%GRR为{grr}%，不高于{limits.reject_grr}%")
-            else:
-                yield broken(
-                    f"{report.label}%GRR为{text}%，大于{limits.reject_grr}%，即使结论写可接受也按数据失真判不通过",
-                    "%GRR",
-                    (grr,),
-                    f"%GRR不高于{limits.approved_grr}%；{limits.approved_grr}%～{limits.reject_grr}%须附本次研究的客户批准或整改说明",
-                    f"%GRR为{text}%",
-                    quoted or GRR_LIMIT,
-                    bound=("upper", limits.reject_grr),
-                    bound_quote=quoted or GRR_LIMIT,
-                )
-            if limits.approved_grr < grr <= limits.reject_grr:
+            measured = metric("%GRR", report.grrs or (grr,), _GRR_MAX, quoted or GRR_LIMIT)
+            if measured.status == "NG":
+                measured = measured.model_copy(update={"notes": (f"{report.label}%GRR为{text}%，大于{_GRR_MAX.upper}%，即使结论写可接受也按数据失真判不通过",)})
+            yield measured
+            if _GRR_WITHOUT_APPROVAL.accepts(str(grr)):
+                yield metric("%GRR", report.grrs or (grr,), _GRR_WITHOUT_APPROVAL, quoted or GRR_APPROVAL, "无需批准的%GRR")
+            elif _GRR_MAX.accepts(str(grr)):
                 approved = documented("approval", "correction")
                 if approved is True:
-                    yield held("本次有客户批准或整改说明")
+                    yield supported("%GRR", grr, quoted or GRR_APPROVAL, "approval", "correction")
                 elif approved is False:
                     yield broken(
-                        f"{report.label}%GRR为{grr}%（{limits.approved_grr}%～{limits.reject_grr}%），未附客户批准或整改说明",
+                        f"{report.label}%GRR为{grr}%（{_GRR_WITHOUT_APPROVAL.upper}%～{_GRR_MAX.upper}%），未附客户批准或整改说明",
                         "%GRR",
                         (grr,),
-                        f"%GRR不高于{limits.approved_grr}%，或附本次研究的客户批准或整改说明",
+                        f"%GRR不高于{_GRR_WITHOUT_APPROVAL.upper}%，或附本次研究的客户批准或整改说明",
                         f"%GRR为{text}%，没有附客户批准或整改说明",
                         quoted or GRR_APPROVAL,
                         supports=("approval", "correction"),
@@ -415,15 +427,16 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
         if ndc is None:
             yield unread("ndc", "ndc", f"{report.label}未能读出ndc，底层指标是否达标尚未核实")
         else:
-            waived = ndc >= limits.minimum_ndc or documented("waiver")
-            if waived is True:
-                yield held("ndc达标或有公差带豁免说明")
+            if _NDC_MIN.accepts(str(ndc)):
+                yield metric("ndc", report.values("ndc"), _NDC_MIN, quoted or NDC_LIMIT)
+            elif (waived := documented("waiver")) is True:
+                yield supported("ndc", ndc, quoted or NDC_LIMIT, "waiver")
             elif waived is False:
                 yield broken(
-                    f"{report.label}ndc为{ndc}，小于{limits.minimum_ndc}且无公差带豁免说明",
+                    f"{report.label}ndc为{ndc}，小于{_NDC_MIN.lower}且无公差带豁免说明",
                     "ndc",
                     (ndc,),
-                    f"ndc不小于{limits.minimum_ndc}，或附公差带豁免说明",
+                    f"ndc不小于{_NDC_MIN.lower}，或附公差带豁免说明",
                     f"ndc为{ndc}，没有公差带豁免说明",
                     quoted or NDC_LIMIT,
                     supports=("waiver",),
@@ -432,22 +445,10 @@ def conditions(report: Report, facts: dict, limits: Limits, read: MsaFacts | Non
                 yield unread("ndc/waiver", "公差带豁免说明", f"{report.label}ndc为{ndc}，未能核实本次研究的公差带豁免说明")
     if report.kind == "Kappa":
         values = report.overall or report.kappas
-        low = [value for value in values if value < limits.minimum_kappa]
         if not values:
             yield unread("Kappa", "Kappa值", f"{report.label}未能读出Kappa值，底层指标是否达标尚未核实")
-        elif not low:
-            yield held(f"Kappa不低于{limits.minimum_kappa}")
         else:
-            yield broken(
-                f"{report.label}Kappa为{'、'.join(str(v) for v in low)}，低于{limits.minimum_kappa}，即使结论写可接受也按数据失真判不通过",
-                "overall" if report.overall else "Kappa",
-                low,
-                f"Kappa不低于{limits.minimum_kappa}",
-                "Kappa为" + "、".join(str(v) for v in low),
-                quoted or KAPPA_LIMIT,
-                bound=("lower", limits.minimum_kappa),
-                bound_quote=quoted or KAPPA_LIMIT,
-            )
+            yield metric("overall" if report.overall else "Kappa", values, _KAPPA_MIN, quoted or KAPPA_LIMIT)
 
 
 def _written_parts(read: MsaFacts) -> set[str]:
@@ -695,9 +696,45 @@ def clause_1(read: MsaFacts) -> ClauseProof:
     return _met(read, f"测量系统分析计划表全部{len(rows)}个有效行的序号及五类核心字段均已填写，计划分析类型明确，控制计划中的量具均有对应行。", asides)
 
 
-@clause("MSA:2", title="计划量具与GRR/Kappa报告匹配及报告结论与指标", formats=FORMATS, read=read_msa_or_pages)
+def _with_study_checks(proof: ClauseProof, studies: Iterable[ClauseProof]) -> ClauseProof:
+    studies = tuple(studies)
+    checks = tuple(dict.fromkeys(point for study in studies for point in study.target_checks))
+    ids = {check.point_id for check in checks}
+    receipts = (
+        outcome
+        for study in studies
+        if study.target_checks
+        for outcome in study.outcomes
+        if isinstance(outcome, Met) or isinstance(outcome, Undetermined) and outcome.gap.point_id in ids or isinstance(outcome, Violated) and outcome.defect.point_id in ids
+    )
+    return proof.model_copy(
+        update={
+            "outcomes": tuple(dict.fromkeys((*proof.outcomes, *receipts))),
+            "target_checks": checks,
+            "notes": tuple(dict.fromkeys((*proof.notes, *(note for study in studies if study.status == "PASS" for note in study.notes)))),
+        }
+    )
+
+
+@clause("MSA:2", title="计划量具与GRR/Kappa报告匹配及报告结论与指标", formats=FORMATS, read=read_msa_or_pages, field_criteria=_REPORT_LIMITS)
 def clause_2(read: MsaFacts) -> ClauseProof:
     ctx = read.scope
+    plan, main, scanned = read.suite_plan(ctx)
+    underlying = read.reports_of(ctx, read.target)
+    own = [report for report in underlying if report.kind != "Cgk"]
+    study_results = [(report, proof_all(*conditions(report, {}, read))) for report in own]
+    if not any(result.status == "NG" for _, result in study_results):
+        unresolved = [report for report, result in study_results if result.status == "UNABLE"]
+        facts = read_statements(unresolved, approved_grr=_GRR_WITHOUT_APPROVAL, reject_grr=_GRR_MAX, minimum_ndc=_NDC_MIN)
+        if facts:
+            study_results = [(report, proof_all(*conditions(report, facts, read)) if result.status == "UNABLE" else result) for report, result in study_results]
+    proof = _report_plan_match(read, plan, main, scanned, underlying, study_results)
+    return _with_study_checks(proof, (proof for _, proof in study_results))
+
+
+def _report_plan_match(read: MsaFacts, plan: list[PlanRow], main: Any, scanned: list[str], underlying: list[Report], study_results: list[tuple[Report, ClauseProof]]) -> ClauseProof:
+    ctx = read.scope
+    own = [report for report, _result in study_results]
     batch_parts: list[set[str]] = []
 
     def written_parts(part: str) -> bool:
@@ -706,15 +743,6 @@ def clause_2(read: MsaFacts) -> ClauseProof:
             batch_parts.append(_written_parts(read))
         return bool(batch_parts[0] - {part.strip()})
 
-    plan, main, scanned = read.suite_plan(ctx)
-    underlying = read.reports_of(ctx, read.target)
-    own = [report for report in underlying if report.kind != "Cgk"]
-    study_results = [(report, proof_all(*conditions(report, {}, LIMITS, read))) for report in own]
-    if not any(result.status == "NG" for _, result in study_results):
-        unresolved = [report for report, result in study_results if result.status == "UNABLE"]
-        facts = read_statements(unresolved, approved_grr=LIMITS.approved_grr, reject_grr=LIMITS.reject_grr, minimum_ndc=LIMITS.minimum_ndc)
-        if facts:
-            study_results = [(report, proof_all(*conditions(report, facts, LIMITS, read)) if result.status == "UNABLE" else result) for report, result in study_results]
     failures, opens, notes, passed, said_here = [], [], [], [], []
     questions: list[FactQuestion | None] = []
     # Each proven defect and open reading, with the place it points at; the sentences the supplier is shown stay in the notes.
@@ -789,7 +817,7 @@ def clause_2(read: MsaFacts) -> ClauseProof:
             read_of = []
             if report.kind == "Kappa" and not report.overall and len(report.kappas) > 1:
                 # The values by what the original heads them with, against 0.75.
-                low = [value for value in report.kappas if value < LIMITS.minimum_kappa]
+                low = [value for value in report.kappas if not _KAPPA_MIN.accepts(str(value))]
                 read_of.append(f"报告没有总体 Kappa，{_kappa_values(report)}" + ("都不低于 0.75" if not low else f"有{len(low)}个低于 0.75"))
             if said := _conclusions(report):
                 read_of.append(said)
@@ -1321,7 +1349,10 @@ def clause_4(read: MsaFacts) -> ClauseProof:
     return _supplied(read, outcomes)
 
 
-@clause("MSA:5", title="Cg/Cgk评定区两个指数均不低于1.33", formats=FORMATS, read=read_msa)
+_CG_MINIMUM = BoundsCriterion(unit="无量纲", lower=Decimal("1.33"))
+
+
+@clause("MSA:5", title="Cg/Cgk评定区两个指数均不低于1.33", formats=FORMATS, read=read_msa, field_criteria={"Cg": _CG_MINIMUM, "Cgk": _CG_MINIMUM})
 def clause_5(read: MsaFacts) -> ClauseProof:
     ctx = read.scope
     name = original_name(read.target)
@@ -1344,14 +1375,14 @@ def clause_5(read: MsaFacts) -> ClauseProof:
         if any(re.search(r"cgk?(?![a-z])", text) for text in written):
             return _open(read, "cgk-block-unread", "Cg/Cgk评定区", f"《{name}》写有Cg/Cgk，但检查程序未能按“Cg/Cgk 标签＋实测值”读出评定区，需人工复核。")
         return _proof(read, [_defect(read, "cgk-block", "文件内有Cg与Cgk评定区", f"《{name}》属Cg/Cgk测量能力报告，但文件中没有Cg与Cgk评定区。", CG_PAIR)])
-    threshold = Decimal("1.33")
-    other = [value for value in requirement if value != threshold]
+    other = [(value, source) for value, source in requirement if value != _CG_MINIMUM.lower]
     outcomes: list[PointOutcome] = []
+    checks: list[ClauseProof] = []
     notes: list[str] = []
-    passed: list[str] = []
     if other:
-        question = f"文件自带要求行的阈值为{'、'.join(map(str, other))}，与1.33不同，登记冲突交客户裁决。该阈值是否取代1.33作为本条判定标准？"
-        outcomes.append(Undetermined(gap=RuleGap(point_id="requirement-threshold", rule_quote=CG_CONFLICT, question=question, sources=_located(read))))
+        reported = "、".join(str(value) for value, _ in other)
+        question = f"文件自带要求行的阈值为{reported}，与{_CG_MINIMUM.lower}不同，登记冲突交客户裁决。该阈值是否取代{_CG_MINIMUM.lower}作为本条判定标准？"
+        outcomes.append(Undetermined(gap=RuleGap(point_id="requirement-threshold", rule_quote=CG_CONFLICT, question=question, sources=tuple(dict.fromkeys(source for _, source in other)))))
     for cg, cgk, where, sources in groups:
         pair = {"Cg": cg, "Cgk": cgk}
         absent = [label for label, value in pair.items() if value is None]
@@ -1367,34 +1398,20 @@ def clause_5(read: MsaFacts) -> ClauseProof:
                     [source for source in sources if source is not None],
                 )
             )
-        elif not other:
-            low = [f"{label}={_fmt(value)}" for label, value in pair.items() if value is not None and value < threshold]
-            for (label, value), source in zip(pair.items(), sources):
-                if value is not None and value < threshold:
-                    outcomes.append(
-                        _bounded(
-                            read,
-                            point_id=f"{where}/{label}",
-                            field=label,
-                            source=source,
-                            value=value,
-                            unit="无量纲",
-                            quote=CG_LIMIT,
-                            requirement=f"{label}不低于{threshold}",
-                            observation=f"{where}{label}={_fmt(value)}，低于{threshold}",
-                            lower=threshold,
-                        )
-                    )
-            if low:
-                notes.append(f"{where}{'、'.join(low)}，低于{threshold}")
-            else:
-                passed.append(f"{where}Cg={_fmt(cg)}、Cgk={_fmt(cgk)}")
-    acceptable = not outcomes
+        if not other:
+            for (label, value), source in zip(pair.items(), sources, strict=True):
+                if value is None:
+                    continue
+                if source is None:
+                    outcomes.append(_gap(f"{where}/{label}", label, f"{where}未能定位{label}实测值"))
+                else:
+                    checks.append(check_bounds(Read(value, source), _CG_MINIMUM, point_id=f"{where}/{label}", field=label, rule_quote=CG_LIMIT))
+    acceptable = not outcomes and all(check.status == "PASS" for check in checks)
     if not other and judged is not None and judged != acceptable:
         notes.append(f"登记冲突：文件“测量系统是否合适”栏标“{'是' if judged else '否'}”，与实测值{'不' if judged else ''}达标矛盾，以实测值为准")
     if outcomes:
-        return _proof(read, outcomes, notes)
-    return _met(read, "；".join(passed) + f"，均不低于{threshold}。", notes)
+        checks.append(_proof(read, outcomes))
+    return proof_all(*checks, notes=tuple(notes))
 
 
 def _kappa_values(report: Report) -> str:
@@ -1472,7 +1489,7 @@ def _some(names: list[str], shown: int = 6) -> str:
     return "、".join(names[:shown]) + (f"等{len(names)}个" if len(names) > shown else "")
 
 
-@clause("MSA:6", title="特殊特性量具的分析报告覆盖与结论", formats=FORMATS, read=read_msa)
+@clause("MSA:6", title="特殊特性量具的分析报告覆盖与结论", formats=FORMATS, read=read_msa, field_criteria=_study_bounds(SC_REPORT))
 def clause_6(read: MsaFacts) -> ClauseProof:
     ctx = read.scope
     plans = read.batch_files(_PGQP1)
@@ -1667,6 +1684,14 @@ def clause_6(read: MsaFacts) -> ClauseProof:
     # (open finding, the file it belongs to; None when it concerns the whole suite)
     unresolved: list[tuple[str, Any]] = [(f"PGQP1的特殊特性范围尚未核实：{plan_gap.rstrip('。')}", None)] if plan_gap else []
     unresolved += [(text, main) for text in plan_open]
+    study_results: dict[tuple[int, bool], ClauseProof] = {}
+
+    def assessed(report: Report, counting: bool) -> ClauseProof:
+        key = id(report), counting
+        if key not in study_results:
+            study_results[key] = proof_all(*conditions(report, {}, read if read.mine(report.item) else None, quoted=SC_COVERAGE if counting else SC_REPORT, conclusion_only=counting))
+        return study_results[key]
+
     gauges: dict[str, list[str]] = {}
     keys = [(part, gauge_family(gauge) or _c(gauge)) for _where, _name, _requirement, gauge, part in items]
     names = Counter((key, _c(item[1])) for key, item in zip(keys, items))
@@ -1759,14 +1784,13 @@ def clause_6(read: MsaFacts) -> ClauseProof:
                 read.cite_report(r)
                 if plans:
                     read.feature_witness(where, name, requirement, gauge)
-            ratings = [verdict(v) for v in r.conclusions]
             # The conclusion is checked against the report's data: "可以接受" with %GRR 35% is not a qualified report.
-            result = proof_all(*conditions(r, {}, LIMITS, read if read.mine(r.item) else None, quoted=SC_REPORT))
-            if "reject" in ratings or result.status == "NG":
+            result = assessed(r, kind == "counting")
+            if result.status == "NG":
                 shown_by = [outcome for outcome in result.outcomes if isinstance(outcome, Violated)] if read.mine(r.item) else []
-                reasons = "；".join(result.notes) if result.status == "NG" else r.label + "结论不合格"
+                reasons = "；".join(result.notes)
                 defects.append((f"{desc}对应的报告不合格" + (f"：{reasons}" if reasons else ""), r.item, shown_by))
-            elif not ratings or any(v != "accept" for v in ratings) or result.status != "PASS":
+            elif result.status != "PASS":
                 unresolved.append((f"{desc}对应的{r.label}未能确定合格结论", r.item))
     own = [(text, shown) for text, landing, shown in defects if read.mine(landing)]
     elsewhere = sorted({original_name(landing) for _text, landing, _shown in defects if not read.mine(landing)})
@@ -1779,21 +1803,26 @@ def clause_6(read: MsaFacts) -> ClauseProof:
         sentences: list[str] = []
         for text, by in own:
             if by:
-                proven.extend(by)
+                proven.extend(outcome for outcome in by if outcome not in proven)
                 sentences.append(text)
             else:
                 proven.append(_defect(read, "coverage-defect", "特殊特性所用的量具有对应的分析报告且报告结论合格", text, SC_COVERAGE))
-        return _proof(read, [*proven, *gaps], (*sentences, tail.lstrip("；")))
-    if pending:
-        return _proof(read, gaps, (tail.lstrip("；"),))
-    if defects or pending_elsewhere:
+        result = _proof(read, [*proven, *gaps], (*sentences, tail.lstrip("；")))
+    elif pending:
+        result = _proof(read, gaps, (tail.lstrip("；"),))
+    elif defects or pending_elsewhere:
         # 缺陷已按落点记在别的文件时，另一份自身合格、与该缺陷无关的报告型子文件，本条判通过。
         mine = read.reports_of(ctx, read.target)
+        for report in mine:
+            read.cite_report(report)
         where = "》《".join(sorted(set(elsewhere) | set(pending_elsewhere)))
-        if mine and all(proof_all(*conditions(r, {}, LIMITS)).status == "PASS" for r in mine if r.kind != "Cgk"):
-            return _met(read, f"本文件的报告自身合格，与本套件特殊特性量具的缺陷或待复核项无关；这些问题落在《{where}》，不在本文件重复计入。")
-        return _open(read, "own-reports-unconfirmed", "本文件的报告", f"套件缺陷或待复核项落在《{where}》，不在本文件重复计入；尚不能确认本文件的报告自身合格，需人工复核。")
-    return _met(read, f"{source}全部{len({item[0] for item in items})}项特殊特性对应的{len(gauges)}种量具均有零件匹配、写明所判特性且结论合格的分析报告。")
+        if mine and all(proof_all(*conditions(r, {}, conclusion_only=r.kind in {"Kappa", "Attr"})).status == "PASS" for r in mine if r.kind != "Cgk"):
+            result = _met(read, f"本文件的报告自身合格，与本套件特殊特性量具的缺陷或待复核项无关；这些问题落在《{where}》，不在本文件重复计入。")
+        else:
+            result = _open(read, "own-reports-unconfirmed", "本文件的报告", f"套件缺陷或待复核项落在《{where}》，不在本文件重复计入；尚不能确认本文件的报告自身合格，需人工复核。")
+    else:
+        result = _met(read, f"{source}全部{len({item[0] for item in items})}项特殊特性对应的{len(gauges)}种量具均有零件匹配、写明所判特性且结论合格的分析报告。")
+    return _with_study_checks(result, study_results.values())
 
 
 Item = tuple[str, str, str, str, str]

@@ -36,8 +36,8 @@
 | 读取 | `audit.tools.layout_extractors` | `bind_fields(sheet, specs, file_version_id=...)` | 按 `FieldBindSpec` 绑定表头内联、右侧或下方字段值，返回 `Read` / `MissingSlot` / `Unread` 与 `ReadScope`（`""`、`"/"`、`0`、`False` 原样保留为 `Read`）。 |
 | 读取 | `audit.tools.layout_extractors` | `scan_detail_rows(sheet, file_version_id=..., columns=..., required_columns=...)` | 定位单行或多行合并表头，逐行提取 `DetailRow`（含声明单位列的表头单位及完整 `ReadScope`）。 |
 | 读取 | `audit.tools.layout_extractors` | `observe_checkbox(options, file_version_id=..., cell_texts=..., visual_reading=...)` | 先读原生勾选符号，再按映射回退视觉观察；裸文字标签从不默认未勾选，保持 `Unread`。 |
-| 证明 | `audit.tools.audit_ir` | `check_non_empty` / `check_in_set` / `check_in_bounds` / `check_equals` | 在条款层对零赋值 `RawFact` 施加空白策略、允许集合、上下界或权威一致性谓词，产出可由宿主 `ProofChecker` 逐项核验的 `ClauseProof`。 |
-| 证明 | `audit.proofs` | `proof_all(*proofs)` / `proof_any(*alternatives, ...)` | 组合合取与析取条款证明，保留全部已证缺陷（4 类 `Defect`）与证据缺口（3 类 `Gap`）；任一析取分支读取未完备时只出 `UNABLE`，不伪造 `ScopeDefect`。 |
+| 证明 | `audit.tools.audit_ir` | `check_non_empty` / `check_in_set` / `check_bounds` / `check_in_bounds` / `check_equals` | 在条款层对零赋值 `RawFact` 施加空白策略、允许集合、上下界或权威一致性谓词，产出可由宿主 `ProofChecker` 逐项核验的 `ClauseProof`。 |
+| 证明 | `audit.proofs` | `proof_all(*proofs)` / `proof_any(*alternatives, ...)` | 组合合取与析取条款证明，保留全部已证缺陷（4 类 `Defect`）与证据缺口（3 类 `Gap`）；析取有一支已证满足即可通过。事实待确认时保存各支证明和组合条件。确认后按原算子复算，全部备选均已证失败才生成一项整改。 |
 | 读取 | `audit.tools.audit_ir` | `read_field(row, role, cite=..., uncomputed=...)` | `FieldFact` 保留字段值和表头各自的位置、状态及单位声明；`SourceCoverage` 保留被选原件的读取限制。只携带事实。 |
 | 定位 | `audit.tools.label_binding` | `bind_label(...).located(sheet, cell)` | 绑定显式标签，原格内联值或合并标签紧邻格；不跳到另一个字段。 |
 | 读取 | `audit.tools.quantity_ir` | `parse_spec(TextAt("11±0.1 mm"))` | 支持跨客户物理量纲与单边规格（`>=`、`≤`、`Min`、`Max` 等），保留分量与单位出处；用 `.components()`、`.bounds()` 或 `.one_sided()` 选择比较表示。 |

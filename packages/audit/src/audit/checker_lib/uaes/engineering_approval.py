@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from audit.checker_lib.uaes.resources.engineering_approval import CATEGORIES, FORMATS, LABEL_WORDS, PART_NAME, PART_NUMBER, REMARK, ROLES
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, sheet_extent
 from audit.checker_lib.uaes.visual import read_visual_fields
-from audit.clauses import Finish, Verdict
+from audit.clauses import Finish
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
@@ -454,7 +454,7 @@ class ApprovalReport:
             values.append(str(sheet.cell(labels[0].row_index, col).value() or "").strip())
         return values[0], values[1]
 
-    def read_marks(self, sheet: Sheet, section) -> tuple[dict[str, Presence], Verdict | None]:
+    def read_marks(self, sheet: Sheet, section) -> tuple[dict[str, Presence], ReadAbort | None]:
         native = self.rejected(sheet, section)
         if native is not None:
             # Native PDF geometry occasionally establishes a mark in the column, but not its row name.

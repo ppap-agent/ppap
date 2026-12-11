@@ -16,13 +16,15 @@ import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from documents.contracts import ConversionArtifact, FileRef
 from documents.excel import ExcelLoader, load_excel_workbook
 from documents.original import Original
+from documents.pdf.observations import graphic_inside, valid_pdf_bbox
 from documents.table.address import ref
 from documents.word import (
     WordDocument,
@@ -37,17 +39,17 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.checker_core import _contains_excerpt
-from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
+from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, quote_clause
 from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.engine.runtime import get_runtime
-from audit.evidence import resolve
+from audit.evidence import native_pdf_cells, resolve
 from audit.kinds import PpapDocumentType
-from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfPage, WordCell, WordParagraph
+from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
 from audit.proofs import (
+    BoundsCriterion,
     ClauseProof,
     ConflictDefect,
     EqualsExpect,
-    InBoundsExpect,
     InSetExpect,
     MergeScope,
     Met,
@@ -63,13 +65,15 @@ from audit.proofs import (
     Undetermined,
     UnreadGap,
     Violated,
+    proof_all,
 )
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_bounds, check_scalar
 from audit.tools.compare import compact
 from audit.tools.layout_extractors import (
     ColumnBindSpec,
     DetailRow,
     FieldBindSpec,
+    WorksheetFacts,
     bind_fields,
     observe_checkbox,
     scan_detail_rows,
@@ -344,6 +348,47 @@ class CarrierWorkbook:
                     candidates.append(f"{pct}%")
         return candidates
 
+    @cached_property
+    def _native_pdf_cells(self) -> dict[tuple[int, tuple[float, ...]], tuple[PdfCell, str]]:
+        return native_pdf_cells(self.doc.snapshot)
+
+    def _pdf_cell_source(self, loc: ExcelCell, excerpt: str) -> EvidenceSource | None:
+        if self.conversion_artifact is None or self.workbook is None or loc.sheet not in self.workbook.sheetnames:
+            return None
+        sheet = self.workbook.sheetnames.index(loc.sheet)
+        where = self.conversion_artifact.cell_regions.get(sheet, {}).get(loc.cell)
+        if where is None:
+            return None
+        native = self._native_pdf_cells.get(where)
+        raw = excerpt.strip()
+        if native is not None:
+            locator: PdfCell | PdfPage
+            locator, original = native
+        else:
+            import fitz
+
+            page_number, bounds = where
+            with fitz.open(self.doc.path) as pdf:
+                if not 1 <= page_number <= len(pdf):
+                    return None
+                page = pdf[page_number - 1]
+                page.set_rotation(0)
+                if not valid_pdf_bbox(list(bounds), page.rect.width, page.rect.height):
+                    return None
+                original = str(page.get_text(clip=fitz.Rect(bounds))).strip()
+            if not raw and graphic_inside(str(self.doc.path), page_number, list(bounds), 1.0):
+                return None
+            locator = PdfPage(page=page_number, region=bounds)
+        matched = original.strip() == raw or any(_contains_excerpt(candidate, original) and _contains_excerpt(original, candidate) for candidate in self._pdf_excerpt_candidates(raw))
+        if not matched:
+            try:
+                matched = Decimal(original.strip().replace(",", "")) == Decimal(raw)
+            except InvalidOperation:
+                pass
+        if not matched:
+            return None
+        return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=locator, excerpt=original.strip()[:500])
+
     def try_translate_source(self, source: EvidenceSource) -> EvidenceSource | None:
         if source.file_version_id != self.file_version_id or source.kind != "structure":
             return source
@@ -422,33 +467,16 @@ class CarrierWorkbook:
             return None
 
         if self.source_format == "pdf":
-            pages = snap.get("pages") or ()
-            raw_excerpt = source.excerpt.strip()
-            if (isinstance(loc, ExcelRange) and not raw_excerpt) or not raw_excerpt:
-                for idx, page in enumerate(pages, 1):
-                    if str(page.get("text") or "").strip():
-                        return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=PdfPage(page=idx), excerpt="")
-                return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan())
-            candidates = self._pdf_excerpt_candidates(raw_excerpt)
-            for idx, page in enumerate(pages, 1):
-                page_text = str(page.get("text") or "")
-                page_loc = PdfPage(page=idx)
-                for candidate in candidates:
-                    if candidate and _contains_excerpt(candidate, page_text):
-                        return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=page_loc, excerpt=candidate[:500])
-                if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", raw_excerpt):
-                    try:
-                        expected_dec = Decimal(raw_excerpt)
-                    except Exception:
-                        expected_dec = None
-                    if expected_dec is not None:
-                        for token in re.findall(r"[+-]?\d[\d,]*(?:\.\d+)?", page_text):
-                            try:
-                                if Decimal(token.replace(",", "")) == expected_dec and _contains_excerpt(token, page_text):
-                                    return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=page_loc, excerpt=token[:500])
-                            except Exception:
-                                continue
-            return None
+            if isinstance(loc, ExcelCell):
+                return self._pdf_cell_source(loc, source.excerpt)
+            if isinstance(loc, ExcelRange):
+                return self.fallback_source()
+            if isinstance(loc, FileSpan) and source.excerpt.strip():
+                for number, text in enumerate(self.page_texts(), 1):
+                    if _contains_excerpt(source.excerpt, text):
+                        return source.model_copy(update={"locator": PdfPage(page=number)})
+                return None
+            return source
 
         return None
 
@@ -465,14 +493,14 @@ class CarrierWorkbook:
 
     def translate_fact(self, fact: RawFact[_T]) -> RawFact[_T]:
         if isinstance(fact, Read):
-            if self.source_format in {"pdf", "docx"} and fact.raw is not None and str(fact.raw).strip():
+            if self.source_format == "pdf" or self.source_format == "docx" and fact.raw is not None and str(fact.raw).strip():
                 matched = self.try_translate_source(fact.source)
                 if matched is None:
                     return Unread("转换单元格内容未能在原件定位核实，需人工复核", self.fallback_source())
                 label = self.translate_source(fact.label_source) if fact.label_source is not None else None
-                return Read(fact.raw, matched, label)
+                return Read(fact.raw, matched, label, fact.inline_label)
             label = self.translate_source(fact.label_source) if fact.label_source is not None else None
-            return Read(fact.raw, self.translate_source(fact.source), label)
+            return Read(fact.raw, self.translate_source(fact.source), label, fact.inline_label)
         if isinstance(fact, Unread):
             src = self.translate_source(fact.source) if fact.source is not None else None
             return Unread(fact.reason, src)
@@ -510,6 +538,7 @@ class CarrierWorkbook:
         *,
         max_rows: int = 60,
         max_cols: int = 30,
+        search_area: Literal["sheet", "header"] = "sheet",
     ) -> tuple[dict[str, RawFact[Any]], ReadScope]:
         facts, scope = bind_fields(
             sheet,
@@ -517,6 +546,7 @@ class CarrierWorkbook:
             file_version_id=self.file_version_id,
             max_rows=max_rows,
             max_cols=max_cols,
+            search_area=search_area,
             uncomputed=self.uncomputed,
         )
         translated_facts = {role: self.translate_fact(fact) for role, fact in facts.items()}
@@ -534,6 +564,57 @@ class CarrierWorkbook:
         if degraded:
             translated_scope = translated_scope.model_copy(update={"checked": max(0, translated_scope.checked - len(degraded)), "unread": (*translated_scope.unread, *degraded)})
         return translated_facts, translated_scope
+
+    def check_column_rows(
+        self,
+        sheet: Worksheet,
+        *,
+        first_row: int,
+        key_col: int,
+        value_col: int,
+        field: str,
+        criterion: BoundsCriterion | InSetExpect,
+        rule_quote: str,
+        stop_at_empty_key: bool,
+        inherit_key: bool,
+        skip_keys: Collection[str] = (),
+    ) -> ClauseProof | None:
+        """Apply one field predicate at each eligible physical row of this original table."""
+        grid = WorksheetFacts(sheet, self.file_version_id, self.uncomputed)
+        skipped = {compact(token) for token in skip_keys}
+        seen: set[str] = set()
+        parts: list[ClauseProof] = []
+
+        def read_at(row: int, col: int) -> RawFact[Any]:
+            fact = grid.read(row, col)
+            expected = ExcelCell(sheet=sheet.title, cell=ref(*grid.anchor(row, col)))
+            if fact.source is None or fact.source.file_version_id != self.file_version_id or fact.source.locator != expected:
+                raise ClauseReadError("读取到的字段位置与本行的原件位置不一致。", None)
+            return self.translate_fact(fact)
+
+        for row in range(first_row, grid.max_row + 1):
+            if not inherit_key and grid.anchor(row, key_col)[0] != row:
+                continue
+            key = read_at(row, key_col)
+            if isinstance(key, Unread):
+                parts.append(ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id=f"{field}/row-{row}", scope_label="行标识", reason=key.reason, sources=(key.source,) if key.source else ())),)))
+                if stop_at_empty_key:
+                    break
+                continue
+            assert isinstance(key, Read)
+            subject = str(key.raw if key.raw is not None else "").strip()
+            if not subject and stop_at_empty_key:
+                break
+            if not subject or compact(subject) in skipped:
+                continue
+            point_id = unique_point_id(seen, f"{subject} {field}")
+            fact = read_at(row, value_col)
+            if isinstance(criterion, BoundsCriterion):
+                result = check_bounds(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
+            else:
+                result = check_scalar(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
+            parts.append(result)
+        return proof_all(*parts) if parts else None
 
     def scan_detail_rows(
         self,
@@ -1006,72 +1087,6 @@ def violated_in_set(
             rule_quote=rq,
             scope=complete_scope_from(scope, translated),
             sources=(translated,),
-        )
-    )
-
-
-def violated_in_bounds(
-    carrier: CarrierWorkbook,
-    *,
-    point_id: str,
-    field: str,
-    source: EvidenceSource,
-    value: Decimal,
-    unit: str,
-    lower: Decimal | None = None,
-    upper: Decimal | None = None,
-    lower_inclusive: bool = True,
-    upper_inclusive: bool = True,
-    rule_text: str,
-    preferred_quotes: Sequence[str] = (),
-    unit_sources: Sequence[EvidenceSource] = (),
-    merge_scope: MergeScope = "clause",
-    scope: ReadScope | None = None,
-    requirement: str | None = None,
-    observation: str | None = None,
-) -> Violated:
-    translated = carrier.translate_source(source)
-    translated_units = tuple(carrier.translate_source(s) for s in unit_sources)
-    rq = quote_clause(rule_text, *preferred_quotes)
-    actual = translated.excerpt
-    expect = InBoundsExpect(
-        value=value,
-        unit=unit,
-        lower=lower,
-        upper=upper,
-        lower_inclusive=lower_inclusive,
-        upper_inclusive=upper_inclusive,
-    )
-    if translated.file_version_id == carrier.file_version_id and actual.strip() and not isinstance(translated.locator, ExcelRange) and expect.is_violated_by(actual):
-        return Violated(
-            defect=TargetDefect(
-                point_id=point_id,
-                merge_scope=merge_scope,
-                field=field,
-                source=translated,
-                actual=actual,
-                expect=expect,
-                rule_quote=rq,
-                unit_sources=translated_units,
-            )
-        )
-    limits = []
-    if lower is not None:
-        limits.append(f"{'≥' if lower_inclusive else '>'} {lower} {unit}")
-    if upper is not None:
-        limits.append(f"{'≤' if upper_inclusive else '<'} {upper} {unit}")
-    req = requirement or f"“{field}”应满足 {' 且 '.join(limits)}"
-    obs = observation or f"“{field}”实际为 {value} {unit}，超出范围"
-    all_sources = tuple(dict.fromkeys([translated, *translated_units]))
-    return Violated(
-        defect=ScopeDefect(
-            point_id=point_id,
-            merge_scope=merge_scope,
-            requirement=req,
-            observation=obs,
-            rule_quote=rq,
-            scope=complete_scope_from(scope, *all_sources),
-            sources=all_sources,
         )
     )
 

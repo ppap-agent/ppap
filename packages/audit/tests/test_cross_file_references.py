@@ -10,7 +10,7 @@ from audit.contracts import (
 )
 from audit.customer_leaves import leaf_rules
 from audit.kinds import PpapDocumentType
-from audit.models import ExcelCell, PdfPage
+from audit.models import ExcelCell, PdfCell
 from audit.tools.carrier_proofs import open_carrier_workbook
 from documents.contracts import ConversionArtifact
 from documents.original import Original
@@ -78,7 +78,7 @@ def test_two_level_characteristic_headers_preserve_only_data_and_original_row_nu
     [("valid", 10, "PASS"), ("valid", 99, "NG"), ("rejected", 10, "ERR"), ("corrupt", 10, "ERR"), ("raised", 10, "ERR"), ("missing-columns", 10, "NG")],
     ids=["matching-process", "different-process", "conversion-rejected", "corrupt-workbook", "converter-exception", "readable-missing-columns"],
 )
-def test_actual_pdf_reference_rows_are_compared_and_all_conversion_files_cleaned(tmp_path, monkeypatch, run_checks, conversion_state, operation, expected):
+def test_actual_pdf_reference_rows_are_compared_and_all_conversion_files_cleaned(tmp_path, monkeypatch, run_checks, native_table_pdf, conversion_state, operation, expected):
     plan_path = tmp_path / "plan.xlsx"
     workbook = Workbook()
     workbook.active.title = "控制计划"
@@ -89,7 +89,8 @@ def test_actual_pdf_reference_rows_are_compared_and_all_conversion_files_cleaned
     workbook.save(plan_path)
     workbook.close()
     source = tmp_path / "flow.pdf"
-    save_pdf(source, operation)
+    header = ["工序号", "工序名称", *([None] * 23), "零件号", "P001"]
+    regions = native_table_pdf(source, [header, [operation, "切割"]])
     original_bytes = source.read_bytes()
     flow = AuditInput(audit_id="flow", file_url=str(source))
     group = GroupContextInput(task_group_id="submitted-group", by_doc_type={"过程流程图": [flow]}, by_audit_id={"flow": flow})
@@ -117,7 +118,7 @@ def test_actual_pdf_reference_rows_are_compared_and_all_conversion_files_cleaned
         auxiliary = converted.with_suffix(".html")
         auxiliary.write_text("conversion diagnostic", encoding="utf-8")
         converted_paths.extend([converted, auxiliary])
-        return ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted), str(auxiliary)])
+        return ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions}, temp_files=[str(converted), str(auxiliary)])
 
     # Use the real pipeline, parser and checker. Only external
     # conversion is controlled; each request gets its own temporary artifact.
@@ -141,7 +142,7 @@ def test_actual_pdf_reference_rows_are_compared_and_all_conversion_files_cleaned
     if operation == 99:
         assert "PFD 工序在控制计划中未找到对应" in comparison.suggestions
         assert comparison.evidence is not None
-        assert any(item.file_version_id == flow.audit_id and isinstance(item.locator, PdfPage) and item.locator.page == 1 and "99" in item.excerpt for item in comparison.evidence.sources)
+        assert any(item.file_version_id == flow.audit_id and item.locator == PdfCell(page=1, row=2, column=1) and item.excerpt == "99" for item in comparison.evidence.sources)
     elif expected == "ERR":
         assert "本轮冻结关联资料无法读取，不能完成本项核对。" in comparison.suggestions
     elif conversion_state == "missing-columns":

@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ..contracts.geometry import LineLike
+from ..contracts.geometry import LineLike, PdfGridFrame
 from ..extractors.pdf import SpanBox
 from ..table.models import TableGrid
 from .spec import PdfSpec, StitchMode
@@ -34,7 +34,7 @@ class PageExtraction:
     line_elements: list[LineLike]
     intersections_count: int
     cells_count: int
-    page_height: float | None = None
+    frame: PdfGridFrame | None = None
     outer_text_lines: list[OuterTextLine] = field(default_factory=list)
     table_region: TableRegion | None = None
     error_message: str | None = None

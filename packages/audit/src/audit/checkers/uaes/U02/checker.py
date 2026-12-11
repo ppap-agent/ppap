@@ -86,8 +86,8 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
     reading, error = read_visual_fields(batch.by_audit_id[doc.file_version_id], FIELDS, native=labels.inline_labels)
     if error:
         if error.status == "ERR":
-            raise ClauseReadError(error.reason, add_sources(evidence, (*reading.sources, *labels.searched), scope=labels.scope), scope=labels.scope, priority=priority)
-        return finish((_gap("visual-read", "签署区的签字和印章", error.reason, reading.sources),), reading.sources)
+            raise ClauseReadError(error.message, add_sources(evidence, (*reading.sources, *labels.searched), scope=labels.scope), scope=labels.scope, priority=priority)
+        return finish((_gap("visual-read", "签署区的签字和印章", error.message, reading.sources),), reading.sources)
     if not reading.sources:
         return finish((_gap("visual-read", "测量比较报告签署区", "没有可定位的目视依据，需人工复核", ()),))
 

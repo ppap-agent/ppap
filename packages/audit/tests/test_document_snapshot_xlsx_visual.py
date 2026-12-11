@@ -233,6 +233,30 @@ def test_alternate_content_uses_the_anchor_inside_each_alternative(tmp_path):
     assert effective(observed["tables"][0], 7, 5)["state"] == "known"
 
 
+@pytest.mark.parametrize(("fallback_shape", "expected"), [("4", "known"), ("5", "unknown_visual_evidence")])
+def test_worksheet_fallback_for_the_same_control_keeps_its_placed_anchor(tmp_path, fallback_shape, expected):
+    path = workbook(tmp_path)
+    with ZipFile(path) as archive:
+        parts = {name: archive.read(name) for name in archive.namelist()}
+    sheet = ET.fromstring(parts["xl/worksheets/sheet1.xml"])
+    controls = ET.SubElement(sheet, f"{{{SS}}}controls")
+    endpoints = (marker("from", 2, 2) + marker("to", 3, 3)).replace("<from>", f'<from xmlns="{XDR}">').replace("<to>", f'<to xmlns="{XDR}">')
+    controls.append(
+        ET.fromstring(
+            f'<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns="{SS}" xmlns:r="{REL}">'
+            f'<mc:Choice Requires="x14"><control shapeId="4" r:id="visual"><controlPr><anchor>{endpoints}</anchor></controlPr></control></mc:Choice>'
+            f'<mc:Fallback><control shapeId="{fallback_shape}" r:id="visual"/></mc:Fallback></mc:AlternateContent>'
+        )
+    )
+    parts["xl/worksheets/sheet1.xml"] = ET.tostring(sheet)
+    with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
+        for name, content in parts.items():
+            archive.writestr(name, content)
+    table = snapshot(path)["tables"][0]
+    assert effective(table, 2, 2)["state"] == "unknown_visual_evidence"
+    assert effective(table, 7, 5)["state"] == expected
+
+
 @pytest.mark.parametrize("endpoint", ["from", "to"])
 @pytest.mark.parametrize("axis", ["row", "column"])
 @pytest.mark.parametrize("offset", [-27273042329600, -1, 10**12, 27273042316900])

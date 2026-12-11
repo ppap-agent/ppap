@@ -309,7 +309,7 @@ def test_blank_word_deadline_preserves_the_fact_question(tmp_path):
     proof = verified(result, path)
     (question,) = proof.fact_questions
     assert result.fact_questions == [question]
-    assert question.locator == {"kind": "docx_cell", "table": 1, "row": 2, "column": 2}
+    assert question.locator.model_dump(mode="json") == {"kind": "docx_cell", "table": 1, "row": 2, "column": 2}
 
 
 def test_visual_field_without_its_own_witness_does_not_borrow_another_fields_source(tmp_path, monkeypatch):

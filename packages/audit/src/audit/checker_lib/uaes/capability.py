@@ -5,12 +5,13 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import fitz
 
+from audit.checker_lib.uaes.diagnostic_sites import examined_range, native_pdf_locator
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, labelled_number
 from audit.checker_lib.uaes.materials import drawing_pages
@@ -29,7 +30,7 @@ from audit.tools.quantity_ir import TextAt, parse_spec
 from audit.tools.read import evidence_source
 from audit.tools.records import single
 from audit.tools.row_fields import header_roles, split_unit_header
-from audit.tools.scan_transcription import TRANSCRIBED
+from audit.tools.scan_transcription import TRANSCRIBED, UNREADABLE
 
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?")
 
@@ -41,7 +42,7 @@ class Report:
     where: str
     values: dict[str, Decimal] = field(default_factory=dict)
     gaps: dict[str, str] = field(default_factory=dict)
-    # Indices the original itself shows as a formula error (#DIV/0!): the original is illegible there.
+    # A located result field has a written value that cannot be read as a measurement.
     errors: dict[str, str] = field(default_factory=dict)
     # The readings count is an upper bound: every number in the measured-results area.
     bounded: bool = False
@@ -50,20 +51,6 @@ class Report:
     originals: dict[str, EvidenceSource] = field(default_factory=dict)
     # Receipt for the scanned statistics table/page, not an imaginary slot for a missing Ppk.
     ppk_scope: EvidenceSource | None = None
-
-
-def _number(value: Any) -> Decimal | None:
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, (int, float)):
-        result = Decimal(str(value))
-        return result if result.is_finite() else None
-    text = "".join(str(value).split()).lstrip(">＞≥=")
-    try:
-        result = Decimal(text)
-        return result if result.is_finite() else None
-    except InvalidOperation:
-        return None
 
 
 def _placed(text: str, *places: str) -> str:
@@ -411,7 +398,7 @@ class ReportTableReads(TableRead):
                     continue
                 observed = row.observation("统计值")
                 raw = observed.value
-                number = None if observed.state == "unresolved" else _number(raw)
+                number = None if observed.state == "unresolved" else metric(raw)
                 if number is not None:
                     report.values[name] = number
                     report.cells[name] = (sheet, row.row_index, value_column)
@@ -421,7 +408,7 @@ class ReportTableReads(TableRead):
                 elif raw in (None, "") and self.uncomputed(sheet, row.row_index, value_column):
                     report.gaps[name] = Place.of(f"{name}（第{row.row_index}行）是没有计算结果的公式", sheet, row.row_index, value_column)
                 else:
-                    report.gaps[name] = Place.of(f"{name}（第{row.row_index}行）为“{raw if raw is not None else ''}”，不是数值", sheet, row.row_index, value_column)
+                    report.errors[name] = Place.of(f"{name}（第{row.row_index}行）为“{raw if raw is not None else ''}”，不是数值", sheet, row.row_index, value_column)
         for name in labels:
             if name not in report.values and name not in report.errors:
                 report.gaps.setdefault(name, f"未找到{name}的统计行")
@@ -438,54 +425,85 @@ class ReportTableReads(TableRead):
             subgroups = [cell.col_index for cell in sheet.scan_non_empty(row_min=start, row_max=start, col_min=1, col_max=columns) if re.fullmatch(capability.SUBGROUP, str(cell.value()).strip())]
             label_column = next(cell.col_index for cell in sheet.scan_non_empty(row_min=start, row_max=start, col_min=1, col_max=columns) if compact(cell.value()) in team)
             count = 0
+            unknown_cells = 0
+            last_sample_row = start
             for row in range(start + 1, end + 1):
                 merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, label_column)
                 label = "" if merged and merged.min_row != row else str(sheet.cell(row, label_column).value() or "").strip()
                 # The control-limit and analysis rows after the samples are not readings.
                 if label and not compact(label).startswith(capability.SAMPLE_ROW):
                     break
+                last_sample_row = row
                 for column in subgroups:
                     merged = sheet.ctx.ops.get_detailed_merge_info(sheet.ws, row, column)
                     if merged and (merged.min_row, merged.min_col) != (row, column):
                         continue
-                    count += len(_NUMBER.findall(str(sheet.cell(row, column).value() or "")))
+                    raw = sheet.cell(row, column).value()
+                    if raw is None and self.uncomputed(sheet, row, column) or isinstance(raw, str) and UNREADABLE in raw:
+                        unknown_cells += 1
+                    elif raw is not None:
+                        count += len(_NUMBER.findall(str(raw)))
             report = Report(Place.of(f"“{sheet.title}”第{start}行起的实测数据", sheet, start, label_column), bounded=True)
-            if count:
-                report.values["读数次数"] = Decimal(count)
+            if unknown_cells and self.pdf:
+                report.gaps["读数次数"] = "实测区域有未读清的转换单元格，不能确定原件有读数的单元格上限"
+            elif count:
+                # One unresolved native cell can supply at most one further populated sample cell.
+                report.values["读数次数"] = Decimal(count + unknown_cells)
+                if site := examined_range(self, sheet, start, label_column, last_sample_row, max(subgroups)):
+                    report.originals["读数次数"] = site
             else:
                 # No number read is a reading gap, never a count of zero.
                 report.gaps["读数次数"] = Place.of(f"“{sheet.title}”第{start}行起的实测数据区未读出任何数值", sheet, start, label_column)
             reports.append(report)
         return reports
 
-    def pdf_indices(self, reports: list[Report]) -> None:
-        """Cpk and Ppk of PDF report pages, which state them outside the ruled table (the text layer)."""
-        import fitz
-
-        pages = []
-        # Scanned pages the vision model transcribed are read from the readable copy, at their own page numbers.
-        with fitz.open(self.readable_path()) as document:
-            for page in document:
-                text = page.get_text()
-                if capability.PDF_CPK in text and capability.PDF_PPK in text:
-                    pages.append((page.number + 1, text))
-        for report in reports:
-            if not report.bounded:
+    def page_metric(self, report: Report, page: fitz.Page, name: str) -> None:
+        """Bind a printed Ppk/Cpk label to its value on the same physical line."""
+        page.set_rotation(0)
+        words = page.get_text("words", sort=True)
+        prefix = name.casefold() + "="
+        candidates = []
+        for index, word in enumerate(words):
+            if not word[4].casefold().startswith(name.casefold()):
                 continue
-            for name in ("Cpk", "Ppk"):
-                report.gaps[name] = f"PDF文字层的报告页数（{len(pages)}）与读出的实测数据表数（{len(reports)}）不一致，{name}不能对应到报告"
-        if len(pages) != len(reports):
+            token = ""
+            for end in words[index : index + 3]:
+                if end is not word and (end[0] < word[2] or min(end[3], word[3]) <= max(end[1], word[1])):
+                    break
+                token += end[4]
+                field, sep, number = token.casefold().partition("=")
+                if sep and field == name.casefold() and (value := metric(number)) is not None:
+                    candidates.append((word, end, value))
+                    break
+                if not prefix.startswith(token.casefold()):
+                    break
+        if len(candidates) != 1:
+            report.gaps[name] = f"第{page.number + 1}页未能将唯一的{name}标签和值定位到同一行"
             return
-        for report, (number, text) in zip(reports, pages):
-            report.where = f"第{number}页"
-            for name, label in (("Cpk", capability.PDF_CPK), ("Ppk", capability.PDF_PPK)):
-                values = re.findall(re.escape(label) + r"\s*(-?\d+(?:\.\d+)?)", text)
-                if len(values) == 1:
-                    report.values[name] = Decimal(values[0])
-                    report.originals[name] = self.record_page(number, f"{label} {values[0]}")
-                    report.gaps.pop(name, None)
-                else:
-                    report.gaps[name] = f"第{number}页文字层中“{label}”后有{len(values)}个数值"
+        word, end, value = candidates[0]
+        report.values[name] = value
+        if self.facts.transcribed_page(self.doc.file_version_id, page.number + 1):
+            report.originals[name] = self.record_page(page.number + 1, end[4])
+        else:
+            if word is not end:
+                self.facts.reads.record(native_pdf_locator(page, word[:4]), word[4])
+            report.originals[name] = self.facts.reads.record(native_pdf_locator(page, end[:4]), end[4])
+        report.gaps.pop(name, None)
+
+    def pdf_indices(self, reports: list[Report]) -> None:
+        """Read the two indices of the original PDF report pages outside the converted grid."""
+        with fitz.open(self.readable_path()) as document:
+            pages = [page for page in document if capability.PDF_CPK in (text := page.get_text()) and capability.PDF_PPK in text]
+            if len(pages) != len(reports):
+                for report in reports:
+                    if report.bounded:
+                        for name in ("Cpk", "Ppk"):
+                            report.gaps[name] = f"PDF文字层的报告页数（{len(pages)}）与读出的实测数据表数（{len(reports)}）不一致，{name}不能对应到报告"
+                return
+            for report, page in zip(reports, pages):
+                report.where = f"第{page.number + 1}页"
+                for name in ("Cpk", "Ppk"):
+                    self.page_metric(report, page, name)
 
     def read_reports(self, ctx: RuleContext) -> list[Report]:
         reports = self.reports(ctx) if self.pdf else [report for _, report in self.native_studies(ctx)]
@@ -527,10 +545,12 @@ class ReportTableReads(TableRead):
                 report.errors[name] = Place.of(f"{name}为错误值“{cell.value}”", sheet, cell.row, cell.column)
             elif compact(cell.value) in _EMPTY and self.uncomputed(sheet, cell.row, cell.column):
                 report.gaps[name] = f"{name}是没有计算结果的公式"
-            elif compact(cell.value) not in _EMPTY:
-                report.gaps[name] = f"{name}“{cell.value}”不是数值"
+            elif cell.value is not None and str(cell.value).strip():
+                report.errors[name] = Place.of(f"{name}为“{cell.value}”，不是数值", sheet, cell.row, cell.column)
+            elif name != "Ppk":
+                report.errors[name] = Place.of(f"{name}的实测值为空白", sheet, cell.row, cell.column)
         ppk = fields["Ppk"]
-        explicit_blank = len(ppk) == 1 and compact(ppk[0].value) in _EMPTY and "Ppk" not in report.gaps
+        explicit_blank = len(ppk) == 1 and ppk[0].value in (None, "") and "Ppk" not in report.gaps
         report.only_cpk = "Cpk" in report.values and not possible and (not ppk or explicit_blank)
         if report.only_cpk:
             cell = fields["Cpk"][0]
@@ -574,12 +594,17 @@ class ReportTableReads(TableRead):
                         source = cell if len(fields) == 2 else sheet.ws.cell(cell.row, (merged.max_col if merged else cell.column) + 1)
                         values[role].append((source, metric(fields[1] if len(fields) == 2 else source.value)))
                 for role, xs in values.items():
-                    if len(xs) == 1 and xs[0][1] is not None:
-                        src, number = xs[0]
+                    if len(xs) != 1:
+                        report.gaps[role] = "未能唯一定位本研究的实测值"
+                        continue
+                    src, number = xs[0]
+                    if number is not None:
                         report.values[role] = number
                         report.cells[role] = (sheet, src.row, src.column)
+                    elif self.uncomputed(sheet, src.row, src.column):
+                        report.gaps[role] = f"{role}是没有计算结果的公式"
                     else:
-                        report.gaps[role] = "未能唯一定位本研究的实测值"
+                        report.errors[role] = Place.of(f"{role}未给出有效数值", sheet, src.row, src.column)
                 yield sheet, report
 
     def indexed_reports(self, ctx):
@@ -591,24 +616,26 @@ class ReportTableReads(TableRead):
         if not all(r.bounded for r in found):
             return found
         with fitz.open(self.readable_path()) as source:
-            # A transcribed page was a picture: what its transcription leaves out is not known to be absent.
-            pages = [(p.number + 1, p.get_text(), bool(p.get_image_info()) or self.facts.transcribed_page(self.doc.file_version_id, p.number + 1)) for p in source]
-        grid = [(n, t, images) for n, t, images in pages if re.search(r"\bteam\b", t, re.I) and re.search(r"\bno\.\s*1\b", t, re.I) and re.search(r"\bsample\s*1\b", t, re.I)]
-        if len(grid) != len(found):
-            return found
-        for report, (n, t, images) in zip(found, grid):
-            report.where = f"第{n}页"
-            values = re.findall(r"(?im)^\s*ppk\s*=\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))(?=\s|$)", t)
-            report.values.pop("Ppk", None)
-            report.originals.pop("Ppk", None)
-            if len(values) == 1:
-                report.values["Ppk"] = Decimal(values[0])
-                report.originals["Ppk"] = self.record_page(n, f"Ppk={values[0]}")
-            elif not images and re.search(r"(?im)^\s*cpk\s*=\s*[-+]?\d", t) and not re.search(r"\bppk\b|performance\s+index", t, re.I):
-                report.only_cpk = True
-                report.ppk_scope = self.record_page(n, next(line.strip() for line in t.splitlines() if re.match(r"^\s*cpk\s*=", line, re.I)))
-            else:
-                report.gaps["Ppk"] = f"第{n}页Ppk测得值未能唯一读取"
+            grid = []
+            for page in source:
+                text = page.get_text()
+                if re.search(r"\bteam\b", text, re.I) and re.search(r"\bno\.\s*1\b", text, re.I) and re.search(r"\bsample\s*1\b", text, re.I):
+                    grid.append((page, text))
+            if len(grid) != len(found):
+                return found
+            for report, (page, text) in zip(found, grid):
+                number = page.number + 1
+                if report.where == f"第{number}页" and "Ppk" in report.originals:
+                    continue
+                report.where = f"第{number}页"
+                report.values.pop("Ppk", None)
+                report.originals.pop("Ppk", None)
+                self.page_metric(report, page, "Ppk")
+                # A transcription or a page with pictures cannot prove the field is absent.
+                if "Ppk" not in report.values and not page.get_image_info() and not self.facts.transcribed_page(self.doc.file_version_id, number):
+                    if re.search(r"(?im)^\s*cpk\s*=\s*[-+]?\d", text) and not re.search(r"\bppk\b|performance\s+index", text, re.I):
+                        report.only_cpk = True
+                        report.ppk_scope = self.record_page(number, next(line.strip() for line in text.splitlines() if re.match(r"^\s*cpk\s*=", line, re.I)))
         return found
 
     @staticmethod

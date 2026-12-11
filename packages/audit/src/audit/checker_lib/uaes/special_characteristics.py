@@ -24,7 +24,7 @@ from audit.checker_lib.uaes.materials import drawing_identity, drawing_pages
 from audit.checker_lib.uaes.native import NativeFacts, header
 from audit.checker_lib.uaes.resources import combine, control_plan
 from audit.checker_lib.uaes.resources import special_list as resources
-from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
+from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS, TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.clauses import CheckResult, Finish
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
@@ -935,8 +935,30 @@ class FeatureList:
         if self.batch.unavailable_files:
             raise unable("同批存在未能读取的提交资料，不能据其余文件确定混装清单的本件号。")
         found: dict[str, set[str]] = {}
+        warrants = {item.audit_id for item in self.batch.get_files_by_type("零件提交保证书")}
         for item in self.batch.by_audit_id.values():
             if item.audit_id == self.doc.file_version_id or (item.file_metadata or {}).get("role") == "reference":
+                continue
+            if item.audit_id in warrants and Path(item.file_url).suffix.lower() in {".xls", ".pdf"}:
+                from audit.checker_lib.uaes.resources.warrant import IDENTITY
+                from audit.checker_lib.uaes.warrant import WarrantFacts
+                from audit.tools.form_fields import filled as read_filled
+
+                warrant = WarrantFacts(Original(version_of(item), Path(item.file_url)), self.batch, item)
+                field = read_filled(warrant.transcription().get("customer_part_number") or {}, IDENTITY["customer_part_number"], blank=HOLLOW, empty=PLACEHOLDERS)
+                if field.satisfied is None:
+                    raise unable("同批保证书的客户零件号未读清，不能据其余资料选择本件号。")
+                value = field.value
+                if value and (numbers := labelled_number(value)):
+                    warrant.note("customer_part_number", value)
+                    sources = warrant.sources_for("customer_part_number")
+                    if not sources:
+                        raise unable("同批保证书的客户零件号没有原件位置，不能据其余资料选择本件号。")
+                    self.tables.reads.include(sources)
+                    for number in numbers:
+                        self.stated_sources.setdefault(number, []).extend(sources)
+                        self.stated_written.setdefault(number, value)
+                    found.setdefault(original_name(item), set()).update(numbers)
                 continue
             try:
                 for number, place, written in written_parts(str(item.file_url), below=below):
@@ -996,7 +1018,6 @@ class FeatureList:
         if site is None:
             return ()
         self.tables.reads.include((site,))
-        locator = site.locator.model_dump(mode="json")
         # What was read, per part number as each row writes it: its rows and, of the fields the list has, the blank ones.
         checked = [label for label, found in present if found]
         absent = [label for label, found in present if not found]
@@ -1046,7 +1067,7 @@ class FeatureList:
         prompt = facts + f"。按本次送审的零件号，这份清单该零件号的行是否都填了{'、'.join(checked)}？"
         if len(prompt) > PROMPT_LIMIT:
             return ()
-        return (FactQuestion(file_version_id=version, field="part-rows", prompt=prompt, answer_type="text", locator=locator),)
+        return (FactQuestion(file_version_id=version, field="part-rows", prompt=prompt, answer_type="text", locator=site.locator),)
 
     def scoped(self, ctx: RuleContext) -> tuple[str, list[tuple[str, Any, dict]], str]:
         part, how = self.own_part(ctx)

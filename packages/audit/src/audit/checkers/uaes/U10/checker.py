@@ -3,19 +3,17 @@
 from typing import Literal
 
 from audit.checker_lib.uaes.evidence import OriginalReads
-from audit.checker_lib.uaes.material_spec import DRAWING, ISIR, exact, material_records
+from audit.checker_lib.uaes.material_spec import DRAWING, ISIR, MaterialGrades, exact, material_records
 from audit.checker_lib.uaes.materials import own_drawings, untyped_drawings
 from audit.checker_lib.uaes.visual import controlled_stamp, transcribe_field
-from audit.clauses import ClauseReadError, PreparedProof, Verdict, clause
+from audit.clauses import ClauseReadError, PreparedProof, clause, read_failure
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.models import ExcelRange
-from audit.proofs import ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, Met, NotApplicable, PointOutcome, ReadScope, RelationCheckpoint, ScopeDefect, Undetermined, UnreadGap, ValueComparison, Violated
+from audit.tools.audit_ir import Unread
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files, version_of
 from audit.tools.records import single
 from documents.original import Original
 
-_GRADE = "文件所载材料牌号/标准号须与同批次图纸及 ISIR 材料报告中记载的牌号一致，牌号须在同一执行标准下才算同一材料"
-_STANDARD = "牌号文字相同而执行标准号不同的即不一致，执行标准编号相同、只是年代号不同的，也算执行标准号不同"
 _PEER_STANDARDS = "只要几份文件写出的执行标准号没有两个不同的，牌号同样算一致"
 
 
@@ -23,36 +21,28 @@ def _gap(point_id: str, reason: str, sources: tuple[EvidenceSource, ...] = (), *
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
 
 
-def _legacy_outcome(verdict: Verdict, point_id: str, label: str, quote: str, *, sources: tuple[EvidenceSource, ...]) -> PointOutcome:
-    if verdict.status == "PASS" and sources:
-        return Met(witnesses=sources, summary=verdict.reason)
-    if verdict.status == "NA":
-        return NotApplicable(basis=verdict.reason, witnesses=sources)
-    if verdict.status == "NG" and sources:
-        return Violated(
-            defect=ScopeDefect(
-                point_id=point_id,
-                requirement=label,
-                observation=verdict.reason,
-                rule_quote=quote,
-                scope=ReadScope(total=len(sources), checked=len(sources)),
-                sources=sources,
-            )
-        )
-    return _gap(point_id, verdict.reason, sources, label=label)
-
-
 @clause("MSPEC:1", title="材料规范受控章与同批图纸及ISIR材料报告牌号一致", formats=frozenset({".docx", ".pdf", ".xls", ".xlsm", ".xlsx"}))
 def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> PreparedProof:
     reads = OriginalReads(doc)
-    stamp = controlled_stamp(doc, batch.by_audit_id[doc.file_version_id], reads, unreadable_fails=True)
-    stamp_reason = stamp.reason.rstrip("。")
-    # A placed EMF's inscription is evidence from the image, even when its text is decoded directly.
-    stamp_sources = tuple(source.model_copy(update={"kind": "visual"}) if isinstance(source.locator, ExcelRange) else source for source in reads.sources)
-    reads.sources[:] = stamp_sources
-    stamp_quote = "存在疑似印章图形但章内文字或受控标识无法辨认的，按不通过处理并提示人工复核。" if "无法辨识" in stamp_reason else "材料规范文件中必须包含受控章；没有受控章即不通过。"
-    stamp_outcome = _legacy_outcome(stamp, "controlled-imprint", "材料规范盖有可辨认的受控章", stamp_quote, sources=stamp_sources)
-    errors = [stamp] if stamp.status == "ERR" else []
+    errors: list[str] = []
+    try:
+        stamp, observation = controlled_stamp(doc, batch.by_audit_id[doc.file_version_id], reads)
+    except ClauseReadError as exc:
+        errors.append(str(exc))
+        stamp, observation = "unknown", str(exc)
+    stamp_sources = tuple(reads.sources)
+    stamp_outcome: PointOutcome
+    if stamp == "present" and stamp_sources:
+        stamp_outcome = Met(witnesses=stamp_sources, summary=observation)
+    elif stamp in {"absent", "unreadable"} and stamp_sources:
+        quote = "存在疑似印章图形但章内文字或受控标识无法辨认的，按不通过处理并提示人工复核。" if stamp == "unreadable" else "材料规范文件中必须包含受控章；没有受控章即不通过。"
+        stamp_outcome = Violated(
+            defect=ScopeDefect(
+                point_id="controlled-imprint", requirement="材料规范盖有可辨认的受控章", observation=observation, rule_quote=quote, scope=ReadScope(total=1, checked=1), sources=stamp_sources
+            )
+        )
+    else:
+        stamp_outcome = _gap("controlled-imprint", observation, stamp_sources, label="材料规范盖有可辨认的受控章")
     counterparts: dict[Literal["图纸", "ISIR材料报告"], list[AuditInput]] = {
         "图纸": related_files(batch, doc.file_version_id, DRAWING, customer="UAES"),
         "ISIR材料报告": related_files(batch, doc.file_version_id, ISIR, customer="UAES"),
@@ -69,25 +59,30 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Prep
     # An original that cannot be ruled out as a drawing of this part leaves the drawing side open.
     open_drawing = f"同批有未识别类型的原件，尚不能确认是否为本零件的图纸：{'、'.join(unresolved[:4])}" if unresolved and not counterparts["图纸"] else ""
 
+    relations: list[RelationCheckpoint] = []
+
     def finish(*grades: PointOutcome, notes: tuple[str, ...] = ()) -> PreparedProof:
         no_grade_check = isinstance(stamp_outcome, Met) and all(isinstance(grade, NotApplicable) for grade in grades)
         outcomes = grades if no_grade_check else (stamp_outcome, *grades)
         if errors and not any(isinstance(outcome, Violated) for outcome in outcomes):
-            raise ClauseReadError("；".join(error.reason.rstrip("。") for error in errors), reads.evidence, scope=reads.scope, priority="P1")
+            raise ClauseReadError("；".join(error.rstrip("。") for error in errors), reads.evidence, scope=reads.scope, priority="P1")
         sources = tuple(reads.sources)
         proof = ClauseProof(
             outcomes=outcomes,
+            relation_checks=tuple(relations),
             notes=(*notes, *((others,) if others and not no_grade_check else ())),
             scope=ReadScope(total=len(sources), checked=len(sources), searched_sources=sources),
         )
         return PreparedProof(proof, evidence=reads.evidence, priority="P1")
 
-    def from_read(verdict: Verdict, point_id: str, label: str) -> PointOutcome:
-        if verdict.status == "ERR":
-            errors.append(verdict)
-        sources = verdict.evidence.sources if verdict.evidence else ()
-        reads.include(sources)
-        return _legacy_outcome(verdict, point_id, label, _GRADE, sources=sources)
+    def grades(item: AuditInput, source: Literal["材料规范", "图纸", "ISIR材料报告"]) -> MaterialGrades | Unread:
+        try:
+            return material_records(item, reads, source=source)
+        except Exception as exc:
+            issue = read_failure(exc)
+            if issue.status == "ERR":
+                errors.append(issue.message)
+            return Unread(issue.message)
 
     if not any(counterparts.values()):
         if open_drawing:
@@ -95,13 +90,13 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Prep
         if unavailable:
             return finish(_gap("counterparts", "同批资料已提供但无法读取，尚不能确认图纸和ISIR材料报告的牌号"))
         basis = (
-            f"材料规范受控章：{stamp_reason}；牌号：同批未提交{'本零件的' if excluded else ''}图纸，也未提交ISIR材料报告，"
+            f"材料规范受控章：{observation.rstrip('。')}；牌号：同批未提交{'本零件的' if excluded else ''}图纸，也未提交ISIR材料报告，"
             f"“牌号一致”一项不适用（依据：条文“两者均缺时……记‘不适用’”），不记作通过{others}"
         )
         return finish(NotApplicable(basis=basis, witnesses=tuple(reads.sources)))
-    own = material_records(target, reads, source="材料规范")
-    if isinstance(own, Verdict):
-        return finish(from_read(own, "material-specification", "材料规范牌号与执行标准"))
+    own = grades(target, "材料规范")
+    if isinstance(own, Unread):
+        return finish(_gap("material-specification", own.reason, label="材料规范牌号与执行标准"))
     expected = own.unambiguous()
     if expected is None:
         return finish(_gap("material-specification", "材料规范中未定位到唯一明确成组的材料牌号与执行标准字段，不能用全文词片段代替"))
@@ -115,9 +110,9 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Prep
     for typ, items in counterparts.items():
         for item in items:
             source = typ + original_name(item)
-            observed = material_records(item, reads, source=typ)
-            if isinstance(observed, Verdict):
-                outcomes.append(from_read(observed, f"material-read:{version_of(item)}", source))
+            observed = grades(item, typ)
+            if isinstance(observed, Unread):
+                outcomes.append(_gap(f"material-read:{version_of(item)}", observed.reason, label=source))
                 continue  # An unopenable peer cannot hide a provable disagreement in another peer.
             record = observed.unambiguous()
             if not observed.pairs and observed.combined:
@@ -144,48 +139,32 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Prep
             if ref_grade is None:
                 unread.append(source)
                 continue
-            displayed = f"{source}牌号“{ref_grade}”、执行标准“{ref_standard or '未写'}”"
 
-            def disagree(key: str, label: str, left: str, right: str, reason: str, quote: str) -> PointOutcome:
-                left_sources = own.operand(key, left, expected)
-                right_sources = observed.operand(key, right, record)
+            def compare(key: str, label: str, left: str, right: str) -> PointOutcome | None:
+                raw_left, left_sources = own.operand(key, left, expected)
+                raw_right, right_sources = observed.operand(key, right, record)
                 point_id = f"{key}:{version_of(item)}"
-                if left_sources and right_sources:
-                    lhs, rhs = left_sources[0], right_sources[0]
-                    if (lhs.file_version_id, lhs.locator) != (rhs.file_version_id, rhs.locator) and all(
-                        source.kind != "structure" or "".join(value.split()) in "".join(source.excerpt.split()) for value, source in ((left, lhs), (right, rhs))
-                    ):
-                        return Violated(
-                            defect=ConflictDefect(
-                                point_id=point_id,
-                                field=label,
-                                left_role="材料规范",
-                                right_role=typ,
-                                left_value=left,
-                                right_value=right,
-                                left_source=lhs,
-                                right_source=rhs,
-                                extra_sources=(*left_sources[1:], *right_sources[1:]),
-                            )
-                        )
-                    return Violated(
-                        defect=ScopeDefect(
-                            point_id=point_id,
-                            requirement=f"材料规范与{typ}的{label}一致",
-                            observation=reason,
-                            rule_quote=quote,
-                            scope=ReadScope(total=2, checked=2),
-                            sources=(*left_sources, *right_sources),
-                        )
-                    )
-                return _gap(point_id, reason + "，两侧取值尚无完整的原件定位", (*left_sources, *right_sources))
+                if not left_sources or not right_sources:
+                    return _gap(point_id, f"{label}的两端取值尚无完整的原件定位", (*left_sources, *right_sources))
+                relation = RelationCheckpoint(
+                    point_id=point_id,
+                    field=label,
+                    comparison=ValueComparison.TEXT if (left, right) == (raw_left, raw_right) else ValueComparison.COMPATIBILITY_TEXT,
+                    left_role="材料规范",
+                    right_role=typ,
+                    left_value=raw_left,
+                    right_value=raw_right,
+                    left_source=left_sources[0],
+                    right_source=right_sources[0],
+                )
+                relations.append(relation)
+                return None if relation.evaluate() else Violated(defect=relation.violation(extra_sources=(*left_sources[1:], *right_sources[1:])))
 
-            if ref_grade != grade:
-                outcomes.append(disagree("grade", "材料牌号", grade, ref_grade, f"{shown}，与{displayed}的牌号不一致", _GRADE))
+            if mismatch := compare("grade", "材料牌号", grade, ref_grade):
+                outcomes.append(mismatch)
                 reminders.append(f"执行标准：材料规范写“{standard or '未写'}”，{source}写“{ref_standard or '未写'}”")
-            elif standard is not None and ref_standard is not None and ref_standard != standard:
-                # The same number with a different year is a different standard.
-                outcomes.append(disagree("standard", "执行标准", standard, ref_standard, f"{shown}，与{displayed}的执行标准号不同，牌号须在同一执行标准下才算同一材料", _STANDARD))
+            elif standard is not None and ref_standard is not None and (mismatch := compare("standard", "执行标准", standard, ref_standard)):
+                outcomes.append(mismatch)
                 reminders.append("执行标准号不同，牌号须在同一执行标准下才算同一材料")
             else:
                 matched.append(source)
@@ -193,7 +172,8 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Prep
                     reminders.append(f"提醒：执行标准号只有一侧写了（材料规范写了“{standard}”，{source}只写了牌号）")
                 elif standard is None and ref_standard is not None:
                     written.setdefault(ref_standard, []).append(source)
-                    standard_sources.setdefault(ref_standard, []).extend(observed.operand("standard", ref_standard, record))
+                    _, sources = observed.operand("standard", ref_standard, record)
+                    standard_sources.setdefault(ref_standard, []).extend(sources)
                     reminders.append(f"提醒：执行标准号只有一侧写了（材料规范只写了牌号，{source}写了“{ref_standard}”）")
     if len(written) > 1:
         listed = "；".join(f"{'、'.join(sources)}写“{value}”" for value, sources in written.items())

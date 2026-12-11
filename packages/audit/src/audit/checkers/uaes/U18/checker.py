@@ -126,11 +126,11 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
     if absent:
         outcomes.extend(_defect(f"supplier:{field}", _SIGN_TARGETS[field], "代表供应商的签署栏没有" + field, _SIGN_QUOTE, sign_sources.get(field, ()), read) for field in absent)
         if failure:
-            outcomes.append(_gap("signature-read-error", "供应商签署栏", "签署区读取失败：" + failure.reason, read))
+            outcomes.append(_gap("signature-read-error", "供应商签署栏", "签署区读取失败：" + failure.message, read))
         elif unknown:
             outcomes.append(_gap("supplier-unverified", "供应商签署栏", "尚未核实" + "、".join(unknown), read))
     elif failure:
-        reason = "供应商签署栏的签字和印章未能读取：" + failure.reason
+        reason = "供应商签署栏的签字和印章未能读取：" + failure.message
         if failure.status == "ERR" and not any(isinstance(outcome, Violated) for outcome in outcomes):
             raise ClauseReadError(f"{_CONTENT_PASSED}；{reason}" if content_passed else reason, reads.evidence, scope=reads.scope)
         outcomes.append(_gap("signature-read", "供应商签署栏的签字和印章", reason, read))

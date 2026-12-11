@@ -303,7 +303,11 @@ def check(doc, batch):
         assert result.get("proof") is None
         assert "clause_proof" not in semantic
         assert finding.suggestions == "检查程序产出的证明未通过宿主核验。"
-        assert result["diagnostic_points"] == semantic["diagnostic_points"] == [{"kind": "execution_failed", "point_id": "execution", "sources": []}]
+        from documents.diagnostic_actions import project_diagnostic_actions
+
+        assert semantic["diagnostic_schema_version"] == "2" and "diagnostic_points" not in semantic
+        (action,) = project_diagnostic_actions({"finding": finding.model_dump(), "evidence": []}, visible_file_ids={"target"}, target_file_version_id="target")
+        assert (action["kind"], action["action_kind"], action["sources"]) == ("execution_failed", "reread", [])
 
 
 def test_layout_extractors_integrate_with_proof_checker_in_frozen_run(tmp_path):

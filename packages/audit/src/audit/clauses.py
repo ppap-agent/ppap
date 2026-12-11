@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, TypeVar, cast, overload
+from types import MappingProxyType
+from typing import Any, TypeVar, overload
 
 from documents.original import Original
 
 from audit.clause_scope import ClauseScope
 from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, EvidenceSource, ExecutionDiagnostic, GroupContextInput, UnavailableSourceError, proof_result_fields
-from audit.fact_questions import BooleanFactEvaluation, FactQuestion
+from audit.engine.rule_engine.context import ReadAbort, unable
+from audit.engine.rule_engine.contracts import Decision
 from audit.models import FileSpan
-from audit.proofs import ClauseProof, ReadScope, ScopeDefect, SupplyDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import BoundsCriterion, ClauseProof, FieldCriterion, ReadScope, ScopeDefect, SupplyDefect, Undetermined, UnreadGap, Violated
 
 logger = logging.getLogger(__name__)
 _ACTIVE_CLAUSE_ID: ContextVar[str | None] = ContextVar("ppap_active_clause_id", default=None)
@@ -74,72 +76,23 @@ class ClauseReadError(RuntimeError):
         self.priority = priority
 
 
-VerdictStatus = Literal["PASS", "NG", "UNABLE", "NA", "ERR"]
-
-
-@dataclass(frozen=True)
-class Verdict:
-    """Internal three-valued reader observation tuple consumed inside UAES sub-readers."""
-
-    status: VerdictStatus
-    reason: str
-    evidence: AuditEvidence | None
-    scope: ClauseScope | None = None
-    severity: Literal["A", "B", "C"] | None = None
-    severity_reason: str | None = None
-    fact_questions: tuple[FactQuestion, ...] = ()
-    fact_evaluation: BooleanFactEvaluation | None = None
-    priority: str | None = None
-
-
-def ok(reason: str, evidence: AuditEvidence | None, *, scope: ClauseScope | None = None) -> Verdict:
-    return Verdict("PASS", reason, evidence, scope)
-
-
-def ng(
-    reason: str,
-    evidence: AuditEvidence | None,
-    *,
-    scope: ClauseScope | None = None,
-    severity: Literal["A", "B", "C"] | None = None,
-    severity_reason: str | None = None,
-) -> Verdict:
-    return Verdict("NG", reason, evidence, scope, severity, severity_reason)
-
-
-def unable(
-    reason: str,
-    evidence: AuditEvidence | None,
-    *,
-    scope: ClauseScope | None = None,
-    fact_questions: tuple[FactQuestion, ...] = (),
-    fact_evaluation: BooleanFactEvaluation | None = None,
-) -> Verdict:
-    return Verdict("UNABLE", reason, evidence, scope, fact_questions=fact_questions, fact_evaluation=fact_evaluation)
-
-
-def na(reason: str, evidence: AuditEvidence | None, *, scope: ClauseScope | None = None) -> Verdict:
-    return Verdict("NA", reason, evidence, scope)
-
-
-def read_failure(cause: Exception, *, native: bool = False) -> Verdict:
+def read_failure(cause: Exception, *, native: bool = False) -> ReadAbort:
     """Separate an unavailable original fact from a failed model or source read."""
     from documents.ai import AIError
     from documents.model_access import ModelUnavailable
 
-    from audit.engine.rule_engine.context import ReadAbort
     from audit.tools.visual import VisualFactsUnavailable
 
     if isinstance(cause, VisualFactsUnavailable):
-        return unable(str(cause), None)
+        return unable(str(cause))
     if isinstance(cause, ReadAbort):
-        return Verdict(cast(Any, cause.status), cause.message, None)
+        return cause
     if isinstance(cause, ModelUnavailable) and cause.code in ModelUnavailable.UNGRANTED:
-        return unable("当前没有可用的模型，所需原件事实尚未核实。", None)
+        return unable("当前没有可用的模型，所需原件事实尚未核实。")
     if isinstance(cause, ModelUnavailable) or isinstance(cause, AIError) and not native:
-        return Verdict("ERR", "原件模型请求失败或结果尚未确认，尚未取得业务结论。", None)
+        return ReadAbort(Decision.ERR, "原件模型请求失败或结果尚未确认，尚未取得业务结论。")
     reason = "原件读取或检查执行失败，尚未取得业务结论。" if native else "原件读取失败，尚未取得业务结论。"
-    return Verdict("ERR", reason, None)
+    return ReadAbort(Decision.ERR, reason)
 
 
 @dataclass(frozen=True)
@@ -161,6 +114,7 @@ class Clause:
     title: str | None
     formats: frozenset[str] | None
     check: Check
+    field_criteria: Mapping[str, FieldCriterion] | None = None
 
     def _proof_result(
         self,
@@ -201,6 +155,7 @@ class Clause:
 
     def __call__(self, source: Original | Path, batch: GroupContextInput | None = None, *, category: str = "规则审核", priority: str = "P0") -> AuditResultItem:
         """Check one original. A standalone file needs no audit task or platform setup."""
+        from audit.tools.audit_ir import capture_target_checks
         from audit.tools.visual import rendering_original
 
         doc = Original(source.name, source) if isinstance(source, Path) else source
@@ -215,8 +170,14 @@ class Clause:
             return self._proof_result(ClauseProof(outcomes=(Undetermined(gap=gap),)), doc=doc, category=category, priority=priority, checked_versions=checked_versions)
         token = _ACTIVE_CLAUSE_ID.set(self.identifier)
         try:
-            with rendering_original(doc):
+            with rendering_original(doc), capture_target_checks(self.field_criteria is not None) as bound:
                 verdict = self.check(doc, batch)
+                if bound is not None:
+                    proof = verdict.proof if isinstance(verdict, PreparedProof) else verdict
+                    if isinstance(proof, ClauseProof):
+                        fields = self.field_criteria or {}
+                        if any(point.field in fields or isinstance(point.expect, BoundsCriterion) for point in bound.symmetric_difference(proof.target_checks)):
+                            verdict = ClauseProof(outcomes=())
         except UnreadableOriginal as exc:
             return AuditResultItem(
                 clause_id=self.identifier,
@@ -271,21 +232,28 @@ Finish = Callable[[Any], CheckResult]
 
 
 @overload
-def clause(identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None) -> Callable[[Check], Clause]: ...
+def clause(identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, field_criteria: Mapping[str, FieldCriterion] | None = None) -> Callable[[Check], Clause]: ...
 
 
 @overload
 def clause(
-    identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, read: Callable[[Original, GroupContextInput], AbstractContextManager[tuple[_F, Finish] | CheckResult]]
+    identifier: str,
+    *,
+    title: str | None = None,
+    formats: frozenset[str] | None = None,
+    field_criteria: Mapping[str, FieldCriterion] | None = None,
+    read: Callable[[Original, GroupContextInput], AbstractContextManager[tuple[_F, Finish] | CheckResult]],
 ) -> Callable[[Callable[[_F], CheckResult]], Clause]: ...
 
 
-def clause(identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, read=None):
+def clause(identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, field_criteria: Mapping[str, FieldCriterion] | None = None, read=None):
     """Name a decision. A reader owns the facts and evidence, or returns an early source availability result."""
+
+    declared = MappingProxyType(dict(field_criteria)) if field_criteria is not None else None
 
     def declare(check):
         if read is None:
-            return Clause(identifier, title, formats, check)
+            return Clause(identifier, title, formats, check, declared)
 
         def check_original(doc: Original, batch: GroupContextInput) -> CheckResult:
             from documents.ai import AIError
@@ -306,11 +274,11 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
                     failure = read_failure(exc)
                     if failure.status == "ERR":
                         logger.error("Clause %s: %s", identifier, type(exc).__name__)
-                        placeholder = ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="read-error", scope_label="原件读取", reason=failure.reason)),))
+                        placeholder = ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="read-error", scope_label="原件读取", reason=failure.message)),))
                         finished = finish(placeholder)
                         ev = finished.evidence if isinstance(finished, PreparedProof) else None
                         prio = finished.priority if isinstance(finished, PreparedProof) else None
-                        raise ClauseReadError(failure.reason, ev, priority=prio) from None
+                        raise ClauseReadError(failure.message, ev, priority=prio) from None
                     if failure.status == "NG":
                         file_source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
                         decision = ClauseProof(
@@ -320,7 +288,7 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
                                         point_id="missing-structure",
                                         scope=ReadScope(total=1, checked=1),
                                         requirement="原件须包含条款要求的结构与字段",
-                                        observation=failure.reason,
+                                        observation=failure.message,
                                         rule_quote=quote_clause(clause_rule_text(doc, batch)),
                                         sources=(file_source,),
                                     )
@@ -329,9 +297,7 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
                         )
                     else:
                         decision = ClauseProof(
-                            outcomes=(Undetermined(gap=UnreadGap(point_id="read-unavailable", scope_label="原件读取", reason=failure.reason)),),
-                            fact_questions=failure.fact_questions,
-                            fact_evaluation=failure.fact_evaluation,
+                            outcomes=(Undetermined(gap=UnreadGap(point_id="read-unavailable", scope_label="原件读取", reason=failure.message)),),
                         )
                 except Exception as exc:
                     # Keep executor classification and redact exception text, which can include original data.
@@ -339,7 +305,7 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
                     raise
                 return finish(decision)
 
-        return Clause(identifier, title, formats, check_original)
+        return Clause(identifier, title, formats, check_original, declared)
 
     return declare
 

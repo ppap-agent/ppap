@@ -5,7 +5,7 @@ from collections import Counter
 from functools import partial
 from typing import Any
 
-from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, occurrence, sites
+from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, native_text_table, occurrence, sites
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import labelled_number, other_project
 from audit.checker_lib.uaes.materials import (
@@ -14,7 +14,6 @@ from audit.checker_lib.uaes.materials import (
     MaterialList,
     cell_text,
     complete_designations,
-    covers,
     drawing_part,
     flow_text_absent,
     label_contains,
@@ -49,7 +48,7 @@ from audit.checker_lib.uaes.resources.material_list import (
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.clauses import clause
 from audit.engine.rule_engine import Decision, ReadAbort
-from audit.models import EvidenceSource, FileSpan
+from audit.models import EvidenceSource, ExcelCell, FileSpan
 from audit.proofs import ClauseProof, ConflictDefect, Met, NonEmptyExpect, NotApplicable, ReadScope, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap, Violated
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import candidate_files, counterpart_kind_matches, original_name
@@ -187,28 +186,56 @@ def clause_1(form: MaterialList) -> ClauseProof:
     absent_fields: list[str] = []
     outcomes: list[Violated | Undetermined] = []
 
-    def absent(name: str, observation: str, requirement: str, area: tuple[EvidenceSource, ...]) -> None:
-        outcomes.append(Violated(defect=scope_defect(form, point_id=occurrence(name, area), requirement=requirement, observation=observation, rule_quote=FIELD_MISSING, sources=area)))
+    def absent(name: str, section: str, requirement: str, area: EvidenceSource | None) -> None:
+        if area is None:
+            unknown.append(f"{section}“{name}”的检索区域未读全，无法确认缺栏")
+            return
+        absent_fields.append(f"{section}“{name}”")
+        defect = scope_defect(form, point_id=occurrence(name, (area,)), requirement=requirement, observation=f"{section}没有“{name}”栏", rule_quote=FIELD_MISSING, sources=(area,))
+        outcomes.append(Violated(defect=defect))
 
     def required_labels(schema: dict, observed) -> list[str]:
         seen = {name for name, spellings in schema.items() if any(label_contains(text, spellings) for text in observed)}
         return missing(schema, seen)
 
-    empty: list[Any] = []
-    # Blank record cells by sheet and column, so a column left blank over several rows is named once.
-    blank_cells: dict[tuple[str, str, str], list[tuple[Any, int, int]]] = {}
-    unknown: list[Any] = []
+    empty: list[str] = []
+    blank_cells: dict[tuple[str, str, str], list[int]] = {}
+    unknown: list[str] = []
     checked = 0
+    native = form.doc.path.suffix.lower() in {".xls", ".xlsx", ".xlsm"}
     for sheet in form.lists(ctx):
         section = required_section(sheet, "材料清单区")
         header, serial = section.resolved.header_row, section.column("材料序号")
-        anchor = cell_site(form.tables, sheet, header, serial.header_col)
+        table = native_text_table(form.doc, sheet.title)
+
+        def located_field(row: int, column: int, *, picture: bool = False) -> EvidenceSource | None:
+            if native:
+                if table is None:
+                    return None
+                try:
+                    cell = table.cell(row, column)
+                except ValueError:
+                    return None
+                if cell["state"] != "known":
+                    if picture and cell["state"] == "unknown_visual_evidence":
+                        # An embedded image belongs to its anchor. Its bounding box can overlap unrelated fields.
+                        for idx in (cell.get("source") or {}).get("visual_evidence", ()):
+                            image = table.table["visual_evidence"][idx]
+                            start = image.get("from") or {}
+                            if (start.get("row"), start.get("column")) == (row, column) and any("/media/" in ref.get("part", "") for ref in image.get("references", ())):
+                                source = EvidenceSource(file_version_id=form.doc.file_version_id, kind="visual", locator=ExcelCell(sheet=sheet.title, cell=cell["cell"]), excerpt="原件此栏有嵌入图片")
+                                form.tables.reads.include((source,))
+                                return source
+                    return None
+            return cell_site(form.tables, sheet, row, column)
+
         # Header fields: labels above the table, each with its value right of it.
         top = form.header_area(sheet, header)
         # An optional field (e.g. IMDS) must be filled when printed. Unlike the signed
         # mandatory fields, a missing optional field is not a defect.
         mandatory_and_printed = {**PRINTED_HEADERS, **HEADER_REQUIRED}
         all_labels = (*SUPPLIER_COMBINED, *(alias for aliases in mandatory_and_printed.values() for alias in aliases))
+        missing_headers = []
         for name, aliases in mandatory_and_printed.items():
             # Match the complete printed role (or one language of a bilingual header), not a body column.
             seen = False
@@ -220,21 +247,25 @@ def clause_1(form: MaterialList) -> ClauseProof:
                     continue
                 seen = True
                 field, raw = binding.located(sheet, label)
-                place = Place.of(f"表头{name}", sheet, field.row_index, field.col_index)
-                site = cell_site(form.tables, sheet, field.row_index, field.col_index)
-                if bind_label(raw, all_labels):
+                site = located_field(field.row_index, field.col_index)
+                if site is None:
+                    unknown.append(f"表头“{name}”的填写位置未读清")
+                elif bind_label(raw, all_labels):
                     unknown.append(f"表头{name}的相邻格也是字段标签，未定位填写位置")
                 elif raw is None or not str(raw).strip():
-                    empty.append(place)
+                    empty.append(f"表头{name}")
                     outcomes.append(Violated(defect=blank_defect(form, name, site, cell_site(form.tables, sheet, label.row_index, label.col_index))))
                 elif filler := _template_filler(raw):
-                    empty.append(Place.of(f"表头{name}仍是模板占位“{filler}”", sheet, field.row_index, field.col_index))
+                    empty.append(f"表头{name}仍是模板占位“{filler}”")
                     outcomes.append(Violated(defect=filler_defect(form, name, site, filler)))
                 elif joint and len([v for v in re.split(r"[/／;；\n]", str(raw)) if v.strip()]) != 2:
                     unknown.append(f"表头共用栏的名称和代码未能分别定位：{raw}")
             if not seen and name in HEADER_REQUIRED:
-                absent_fields.append(f"表头“{name}”")
-                absent(name, f"表头没有“{name}”栏", f"表头设“{name}”栏并填写", examined(form, sheet, 1, 1, header - 1, sheet_extent(sheet)[1], anchor))
+                missing_headers.append(name)
+        if missing_headers:
+            area = checked_text_range(form.tables, sheet, 1, 1, header - 1, sheet_extent(sheet)[1])
+            for name in missing_headers:
+                absent(name, "表头", f"表头设“{name}”栏并填写", area)
         # Record columns, named by the header rows above the data.
         _rows, width = sheet_extent(sheet)
         leaves: dict[int, tuple[str, str | None]] = {}
@@ -250,23 +281,23 @@ def clause_1(form: MaterialList) -> ClauseProof:
             own = any(compact(field) in compact("".join(texts)) for field in OWN_FIELDS)
             group = None if own else next((name for name in CHOICE_GROUPS if name in compact(texts[0])), None)
             leaves[column] = (form.leaf_label(texts), group)
-        for name in required_labels(RECORD_REQUIRED, heads.values()):
-            absent_fields.append(f"表体“{name}”列")
-            absent(name, f"表体没有“{name}”列", f"表体设“{name}”列，每条记录都填写", examined(form, sheet, header, 1, serial.data_start_row - 1, width, anchor))
+        if missing_columns := required_labels(RECORD_REQUIRED, heads.values()):
+            area = checked_text_range(form.tables, sheet, header, 1, serial.data_start_row - 1, width)
+            for name in missing_columns:
+                absent(name, "表体", f"表体设“{name}”列，每条记录都填写", area)
         pictures = form.pictures(sheet)
         for row in section.rows("材料序号"):
             index = row.row_index
-            filled = {column for column in leaves if sheet.cell(index, column).has_data()}
-            fillers = {column: filler for column in filled if (filler := _template_filler(sheet.cell(index, column).value()))}
-            filled -= set(fillers)
-            for column, (label, _group) in leaves.items():
-                if PICTURE in label and column not in filled and pictures and covers(pictures, (index, index), (column, column)):
-                    filled.add(column)
-            if not filled - {serial.header_col}:
-                continue  # A numbered template row nobody filled in is not a record.
+            raw_filled = {column for column in leaves if sheet.cell(index, column).has_data()}
+            fillers = {column: filler for column in raw_filled if (filler := _template_filler(sheet.cell(index, column).value()))}
+            locations = {col: located_field(index, col, picture=PICTURE in label) for col, (label, _group) in leaves.items()}
+            unread = {col for col, site in locations.items() if site is None}
+            filled = raw_filled - fillers.keys() - unread
+            if native:
+                filled.update(col for col, site in locations.items() if site is not None and site.kind == "visual" and PICTURE in leaves[col][0])
+            if not filled - {serial.header_col} and not unread:
+                continue
             checked += 1
-            for column in filled:
-                cell_site(form.tables, sheet, index, column)
             empty_groups = set()
             for column, (label, group) in leaves.items():
                 if column in filled:
@@ -274,12 +305,14 @@ def clause_1(form: MaterialList) -> ClauseProof:
                 if group is not None:
                     if not any(other in filled for other, (_label, member) in leaves.items() if member == group):
                         empty_groups.add(group)
+                elif column in unread:
+                    unknown.append(f"第{index}行“{label}”的原件内容未读清")
                 elif PICTURE in label and pictures is None:
-                    unknown.append(Place.of(f"第{index}行{label}的图片是否存在未能从原件读取", sheet, index, column))
+                    unknown.append(f"第{index}行{label}的图片是否存在未能从原件读取")
                 else:
                     state = f"仍是模板占位“{fillers[column]}”" if column in fillers else "未填"
-                    blank_cells.setdefault((sheet.title, label, state), []).append((sheet, index, column))
-                    site = cell_site(form.tables, sheet, index, column)
+                    blank_cells.setdefault((sheet.title, label, state), []).append(index)
+                    site = locations[column]
                     if column in fillers:
                         outcomes.append(Violated(defect=filler_defect(form, label, site, fillers[column])))
                     elif PICTURE in label:
@@ -297,10 +330,13 @@ def clause_1(form: MaterialList) -> ClauseProof:
                         )
                     else:
                         outcomes.append(Violated(defect=blank_defect(form, label, site)))
-            first = {group: min(column for column, (_label, member) in leaves.items() if member == group) for group in empty_groups}
             for group in sorted(empty_groups):
-                blank_cells.setdefault((sheet.title, group, "未选择"), []).append((sheet, index, first[group]))
-                group_cells = sites(*(cell_site(form.tables, sheet, index, col) for col, (_label, member) in leaves.items() if member == group))
+                cols = [col for col, (_label, member) in leaves.items() if member == group]
+                if unread.intersection(cols):
+                    unknown.append(f"第{index}行“{group}”的选项未全部读清")
+                    continue
+                blank_cells.setdefault((sheet.title, group, "未选择"), []).append(index)
+                group_cells = sites(*(locations[col] for col in cols))
                 outcomes.append(
                     Violated(
                         defect=scope_defect(
@@ -309,15 +345,13 @@ def clause_1(form: MaterialList) -> ClauseProof:
                             requirement=f"“{group}”在各选项中填写一项",
                             observation=f"“{group}”各选项都没有填写",
                             rule_quote=NOT_EMPTY,
-                            sources=group_cells or (cell_site(form.tables, sheet, index, first[group]),),
+                            sources=group_cells,
                         )
                     )
                 )
-    places = [form.tables.named(place) for place in empty]
-    for (_title, label, state), cells in blank_cells.items():
-        for sheet, row, column in cells:
-            form.tables.cite(sheet, row, column)
-        places.append(f"{_rows_text([row for _sheet, row, _column in cells])}“{label}”{'均' if len(cells) > 1 else ''}{state}")
+    places = list(empty)
+    for (_title, label, state), rows in blank_cells.items():
+        places.append(f"{_rows_text(rows)}“{label}”{'均' if len(rows) > 1 else ''}{state}")
     count = len(empty) + sum(len(cells) for cells in blank_cells.values())
     parts = []
     if absent_fields:

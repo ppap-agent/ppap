@@ -1,18 +1,14 @@
 """初始过程能力研究。"""
 
 from decimal import Decimal
-from typing import Any
 
 from audit.checker_lib.nio.proof_shard_a import (
     CAPACITY_ALIASES,
     CAPACITY_CHARTS,
     CAPACITY_SHEET,
-    WORKBOOK_BLANKS,
     ClauseEvidence,
     Fact,
     check_workbook,
-    decimal_number,
-    label_cells,
     merge_bounds,
     read_cell,
     read_table,
@@ -23,29 +19,20 @@ from audit.checker_lib.nio.proof_shard_a import (
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
-from audit.proofs import ClauseProof, is_blank_token
-from audit.tools.audit_ir import Read, Unread
+from audit.proofs import BoundsCriterion, ClauseProof, InSetExpect, is_blank_token
+from audit.tools.audit_ir import Unread, check_bounds
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
-from audit.tools.compare import compact
 from documents.original import Original
 
-_MIN_CPK = Decimal("1.33")
+_CPK = BoundsCriterion(unit="无量纲", lower=Decimal("1.33"), lower_inclusive=False, require_number=True)
+_STAGE_CPK = _CPK.model_copy(update={"allowed_tokens": ("NA",)})
+_STAGE_DECISION = InSetExpect(allowed=("达标",))
 
 
-def _cpk(evidence: ClauseEvidence, field: str, fact: Fact, *, allow_na: bool) -> None:
-    if not isinstance(fact, Read):
-        evidence.unread(field, fact)
-        return
-    value = text(fact.raw)
-    if allow_na and value.casefold() == "na":
-        evidence.met(fact.source)
-        return
-    number = decimal_number(value)
-    if number is None:
-        requirement = "Cpk应为NA或大于1.33的数值" if allow_na else "Cpk应为大于1.33的数值"
-        evidence.fail(field, requirement, f"“{field}”未填写有效Cpk数值", (fact.source,))
-    else:
-        evidence.bounds(field, fact, number, _MIN_CPK, None, lower_inclusive=False)
+def _cpk(evidence: ClauseEvidence, field: str, fact: Fact, *, point_id: str, criterion: BoundsCriterion) -> None:
+    proof = check_bounds(evidence.carrier.translate_fact(fact), criterion, point_id=point_id, field=field, rule_quote=evidence.rule_text)
+    evidence.outcomes.extend(proof.outcomes)
+    evidence.target_checks.extend(proof.target_checks)
 
 
 def _stage(evidence: ClauseEvidence, field: str) -> None:
@@ -62,103 +49,90 @@ def _stage(evidence: ClauseEvidence, field: str) -> None:
         return
 
     required = ("工序流程编号", field)
-    table = read_table(carrier, sheets[0], CAPACITY_ALIASES, required, max_header_row=80, inherit=("工序流程编号",))
+    table = read_table(carrier, sheets[0], CAPACITY_ALIASES, required, max_header_row=80, exact=required, header_only=True)
     if not evidence.table_ready(table, required, CAPACITY_ALIASES):
         return
-    next_row = table.data_start
-    for row in table.rows:
-        process = row.fields["工序流程编号"]
-        if row.row_index != next_row or isinstance(process, Read) and is_blank_token(process.raw, blank_tokens=WORKBOOK_BLANKS):
-            break
-        if evidence.unread("工序流程编号", process):
-            return
-        next_row += 1
-        if field == "P阶段Cpk结果":
-            _cpk(evidence, field, row.fields[field], allow_na=True)
-        else:
-            evidence.allowed(field, row.fields[field], ("达标",), case_insensitive=False)
-    if next_row == table.data_start:
+    proof = carrier.check_column_rows(
+        table.sheet,
+        first_row=table.data_start,
+        key_col=table.column("工序流程编号"),
+        value_col=table.column(field),
+        field=field,
+        criterion=_STAGE_CPK if field == "P阶段Cpk结果" else _STAGE_DECISION,
+        rule_quote=evidence.rule_text,
+        stop_at_empty_key=True,
+        inherit_key=True,
+    )
+    if proof is not None:
+        evidence.outcomes.extend(proof.outcomes)
+        evidence.target_checks.extend(proof.target_checks)
+    else:
         evidence.missing("工序流程编号数据行", "CCSC数据区没有有效的工序流程编号数据行", table.scope.searched_sources, labels=CAPACITY_ALIASES["工序流程编号"])
 
 
 def _charts(evidence: ClauseEvidence) -> None:
     carrier = evidence.carrier
-    scan_rows, scan_cols = 200, 60
+    scan_rows, scan_cols = 80, 40
     for chart in CAPACITY_CHARTS:
         sheets, scope = carrier.select_sheets(include=(chart,))
         if not sheets:
             evidence.missing(chart, f"缺少“{chart}”工作表", scope.searched_sources, labels=(chart,))
             continue
-        searched = tuple(region(carrier, sheet, 1, 1, min(scan_rows, max(1, sheet.max_row or 1)), min(scan_cols, max(1, sheet.max_column or 1))) for sheet in sheets)
-        truncated = any((sheet.max_row or 0) > scan_rows or (sheet.max_column or 0) > scan_cols for sheet in sheets)
-
-        matched_block: tuple[Any, int, int, Any] | None = None
+        searched = tuple(region(carrier, sheet, 1, 1, min(scan_rows, sheet.max_row or 1), min(scan_cols, sheet.max_column or 1)) for sheet in sheets)
+        marker = None
+        operand = None
         for sheet in sheets:
-            marker_pos = next(label_cells(sheet, lambda raw: "短期过程能力" in compact(raw), max_rows=scan_rows, max_cols=scan_cols), None)
-            if marker_pos is None:
-                continue
-            marker_fact = read_cell(carrier, sheet, *marker_pos)
-            if isinstance(marker_fact, Unread):
-                evidence.unread(f"{chart}的短期过程能力", marker_fact)
-                matched_block = (sheet, marker_pos[0], marker_pos[1], marker_fact)
-                break
-            evidence.met(marker_fact.source)
-            matched_block = (sheet, marker_pos[0], marker_pos[1], marker_fact)
-            break
-        if matched_block is None:
-            if truncated:
-                evidence.gap(f"{chart}的短期过程能力", f"工作表超出扫描范围（{scan_rows}行×{scan_cols}列），尚未确认“短期过程能力”及Cpk", searched)
-            else:
-                evidence.missing(f"{chart}的短期过程能力", "控制图中未找到“短期过程能力”字段", searched, labels=("短期过程能力",))
+            labels = [
+                ((cell.row, cell.column), label)
+                for row in sheet.iter_rows(max_row=min(sheet.max_row, scan_rows), max_col=min(sheet.max_column, scan_cols))
+                for cell in row
+                if (label := text(cell.value).casefold()) in {"短期过程能力", "长期过程能力", "cpk"}
+            ]
+            # A separate chart sheet may supply Cpk. A chart with named sections must supply the short-term Cpk.
+            short_term = all(label == "cpk" for _, label in labels)
+            for cell, label in labels:
+                if label == "cpk":
+                    if short_term and operand is None:
+                        operand = sheet, cell
+                else:
+                    short_term = label == "短期过程能力"
+                    if short_term and marker is None:
+                        marker = read_cell(carrier, sheet, *cell)
+        if marker is None:
+            evidence.missing(f"{chart}的短期过程能力", "前80行、前40列内未找到短期过程能力字段", searched, labels=("短期过程能力",))
             continue
-
-        block_sheet, m_row, m_col, marker_fact = matched_block
-        if isinstance(marker_fact, Unread):
+        if isinstance(marker, Unread):
+            evidence.unread(f"{chart}的短期过程能力", marker)
             continue
-        col_min = max(1, m_col - 4)
-        col_max = min(block_sheet.max_column or 1, scan_cols, m_col + 15)
-        row_max = min(block_sheet.max_row or 1, scan_rows, m_row + 20)
-        cpk_pos: tuple[int, int] | None = None
-        for r in range(m_row, row_max + 1):
-            if r > m_row and any("长期过程能力" in compact(block_sheet.cell(r, c).value) for c in range(col_min, col_max + 1)):
-                break
-            for c in range(col_min, col_max + 1):
-                if compact(block_sheet.cell(r, c).value) == "cpk":
-                    cpk_pos = (r, c)
-                    break
-            if cpk_pos is not None:
-                break
-
-        if cpk_pos is None:
-            if (block_sheet.max_row or 0) > scan_rows and m_row + 20 > scan_rows or (block_sheet.max_column or 0) > scan_cols and m_col + 15 > scan_cols:
-                evidence.gap(f"{chart}的Cpk", "短期过程能力区域靠近扫描边界，尚未完整核实Cpk字段", (marker_fact.source,))
-            else:
-                evidence.missing(f"{chart}的Cpk", "短期过程能力区域未找到Cpk字段", (marker_fact.source,), labels=("Cpk",))
+        evidence.met(marker.source)
+        if operand is None:
+            evidence.missing(f"{chart}的Cpk", "前80行、前40列内未找到短期过程能力的Cpk字段", searched, labels=("Cpk",))
             continue
-
+        block_sheet, cpk_pos = operand
+        cpk_label = read_cell(carrier, block_sheet, *cpk_pos)
+        if isinstance(cpk_label, Unread):
+            evidence.unread(f"{chart}的Cpk", cpk_label)
+            continue
+        evidence.met(cpk_label.source)
         row, _, _, last_col = merge_bounds(block_sheet, *cpk_pos)
         candidates = (read_cell(carrier, block_sheet, row, col, inherit_merge=True) for col in range(last_col + 1, min(last_col + 6, block_sheet.max_column) + 1))
-        fact = next((value for value in candidates if isinstance(value, Unread) or not is_blank_token(value.raw, blank_tokens=WORKBOOK_BLANKS)), None)
+        fact = next((value for value in candidates if isinstance(value, Unread) or not is_blank_token(value.raw)), None)
         if fact is None:
-            label = read_cell(carrier, block_sheet, *cpk_pos)
-            if isinstance(label, Read):
-                evidence.fail(f"{chart} Cpk", "短期过程能力Cpk应为大于1.33的数值", "Cpk字段右侧未填写数值", (label.source,))
-            else:
-                evidence.unread(f"{chart} Cpk", label)
+            evidence.fail(f"{chart} Cpk", "短期过程能力Cpk应为大于1.33的数值", "Cpk字段右侧未填写数值", (cpk_label.source,))
         else:
-            _cpk(evidence, f"{chart} Cpk", fact, allow_na=False)
+            _cpk(evidence, f"{chart} Cpk", fact, point_id=f"{chart}/Cpk", criterion=_CPK)
 
 
-@clause("N10:1", formats=STANDARD_TABLE_FORMATS)
+@clause("N10:1", formats=STANDARD_TABLE_FORMATS, field_criteria={"P阶段Cpk结果": _STAGE_CPK})
 def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return check_workbook(doc, batch, "N10:1", PpapDocumentType.INITIAL_PROCESS_CAPACITY_STUDY, lambda evidence: _stage(evidence, "P阶段Cpk结果"))
 
 
-@clause("N10:2", formats=STANDARD_TABLE_FORMATS)
+@clause("N10:2", formats=STANDARD_TABLE_FORMATS, field_criteria={"P阶段结果判定": _STAGE_DECISION})
 def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return check_workbook(doc, batch, "N10:2", PpapDocumentType.INITIAL_PROCESS_CAPACITY_STUDY, lambda evidence: _stage(evidence, "P阶段结果判定"))
 
 
-@clause("N10:3", formats=STANDARD_TABLE_FORMATS)
+@clause("N10:3", formats=STANDARD_TABLE_FORMATS, field_criteria={f"{chart} Cpk": _CPK for chart in CAPACITY_CHARTS})
 def clause_3(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return check_workbook(doc, batch, "N10:3", PpapDocumentType.INITIAL_PROCESS_CAPACITY_STUDY, _charts)

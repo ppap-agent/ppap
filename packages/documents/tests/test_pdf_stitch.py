@@ -111,3 +111,44 @@ def test_the_workbook_and_its_cell_sources_follow_which_first_rows_were_dropped(
     sheet = load_workbook(target).worksheets[0]
     assert [[sheet.cell(r, c).value for c in range(1, 4)] for r in range(1, sheet.max_row + 1)] == sheet_rows
     assert converted_cell_sources(result.extraction)[(0, 3, 2)] == (2, [150.0, float(row_three_top), 250.0, float(row_three_top + 40)])
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_rotated_converter_cell_is_read_in_original_coordinates(tmp_path, rotation):
+    source = tmp_path / "source.pdf"
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=380, height=610)
+        for x in (100, 160, 220):
+            page.draw_line((x, 140), (x, 240))
+        for y in (140, 190, 240):
+            page.draw_line((100, y), (220, y))
+        for text, at in (("OP10", (107, 165)), ("1.50", (167, 165)), ("OP20", (107, 215)), ("1.20", (167, 215))):
+            page.insert_text(at, text)
+        page.set_rotation(rotation)
+        pdf.save(source)
+
+    converted = tmp_path / "converted.xlsx"
+    result = convert_pdf_to_excel(source, str(converted), spec=DEFAULT_SPEC)
+    sources = converted_cell_sources(result.extraction)
+    book = load_workbook(converted)
+    seen = set()
+    with pymupdf.open(source) as pdf:
+        for index, sheet in enumerate(book):
+            for row in sheet.iter_rows():
+                for cell in row:
+                    if cell.value is None:
+                        continue
+                    page_number, bounds = sources[index, cell.row, cell.column]
+                    original = pdf[page_number - 1]
+                    original.set_rotation(0)
+                    assert original.get_text(clip=pymupdf.Rect(bounds)).strip() == str(cell.value)
+                    seen.add(str(cell.value))
+                    if rotation and cell.value == "OP10":
+                        extraction = result.extraction.groups[0].page_results[0]
+                        top, bottom = extraction.table_grid.rows[cell.row - 1 : cell.row + 1]
+                        band = extraction.frame.original_region([None, top, None, bottom])
+                        native_cells = original.get_text(clip=pymupdf.Rect(band)).split()
+                        assert cell.value in native_cells
+                        assert set(native_cells) < {"OP10", "OP20", "1.50", "1.20"}
+    book.close()
+    assert seen == {"OP10", "OP20", "1.50", "1.20"}

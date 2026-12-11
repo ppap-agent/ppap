@@ -1,7 +1,9 @@
 """Exercise the declared production clauses on renamed, versioned evidence."""
 
+import fitz
 import pytest
-from audit.checker_core import ProofChecker
+from audit.checker_core import ProofChecker, proof_text_reader
+from audit.checker_lib.uaes.capability import Report, read_report_tables
 from audit.checkers.uaes.U06.checker import (
     complete_key_agreement,
     directory_and_record_coverage,
@@ -14,6 +16,7 @@ from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
 from audit.customer_leaves import leaf_rules
 from audit.proofs import ConflictDefect, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
+from documents.original import Original
 from openpyxl import Workbook
 from openpyxl.styles import PatternFill
 
@@ -28,7 +31,7 @@ def frozen_proofs(monkeypatch):
         text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U06")["rules"] if rule["id"] == self.identifier)
         versions = {doc.file_version_id, *(source.file_version_id for source in item.proof.cited_sources())}
         versions.update(version for point in item.proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
-        checked = ProofChecker.verify_clause_proof(item.proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text)
+        checked = ProofChecker.verify_clause_proof(item.proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text, field_criteria=self.field_criteria)
         assert checked.ok, (self.identifier, checked.errors)
         assert item.status == item.proof.status
         return item
@@ -36,12 +39,37 @@ def frozen_proofs(monkeypatch):
     monkeypatch.setattr(Clause, "_proof_result", verified)
 
 
+@pytest.mark.parametrize(("baseline", "other_label", "observed"), [(70, "", "1.50"), (88, "", None), (70, "Cp=", None)])
+def test_pdf_ppk_uses_the_value_beside_its_label(tmp_path, baseline, other_label, observed):
+    path = tmp_path / "capability.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((40, 70), "CPK= 2.00")
+        page.insert_text((160, 70), "PpK=")
+        page.insert_text((220, baseline), "1.50")
+        if other_label:
+            page.insert_text((194, 70), other_label)
+        pdf.save(path)
+    doc = Original("report", path)
+    group = GroupContextInput(by_audit_id={"report": AuditInput(audit_id="report", file_url=str(path))})
+    report = Report("第1页")
+    with read_report_tables(doc, group) as (read, _finish), fitz.open(path) as pdf:
+        read.page_metric(report, pdf[0], "Ppk")
+    if observed is None:
+        assert "Ppk" not in report.originals and "Ppk" in report.gaps
+    else:
+        witness = report.originals["Ppk"]
+        assert str(report.values["Ppk"]) == observed
+        assert witness.excerpt == observed
+        assert proof_text_reader({"report": path})("report", witness.locator).strip() == observed
+
+
 def test_every_passage_the_checker_quotes_is_in_its_clause():
     from audit.checkers.uaes.U06 import checker
 
     text = {rule["id"]: rule["rule_to_check"] for rule in leaf_rules("UAES", "U06")["rules"]}
     quoted = {
-        "PCE:1": ("SAMPLE_LIMIT", "CPK_LIMIT", "CPK_VALID"),
+        "PCE:1": ("SAMPLE_LIMIT", "CPK_LIMIT"),
         "PCE:2": ("PPK_LIMIT", "PPK_MISSING"),
         "PCE:3": ("SUMMARY_REQUIRED", "SUMMARY_ROW", "SUMMARY_CPK_BLANK", "SUMMARY_PPK_BLANK"),
         "PCE:4": ("DIRECTORY_PAGE", "SPECIAL_IN_DIRECTORY"),
@@ -121,6 +149,32 @@ def test_count_and_indices_have_inclusive_bounds_and_independent_evidence(tmp_pa
         assert isinstance(absent, ScopeDefect)  # No measured Ppk: do not report a numerical violation or invent a cell to edit.
         assert absent.sources[0].locator.cell == "A4"  # The statistics region actually inspected.
         assert "没有给出Ppk" in outcomes[1].suggestions
+
+
+def test_statistics_checkpoints_follow_the_published_metric_and_source_cell(tmp_path):
+    path = source(tmp_path / "metrics.xlsx", {"OP10": report(125, 1.33, 1.67), "OP20": report(130, 1.50, "待定")})
+    clauses = {r["id"]: r["rule_to_check"] for r in leaf_rules("UAES", "U06")["rules"]}
+    for entry, expected, fields in ((minimum_count_and_value, "PASS", {"读数次数": "B5", "Cpk": "B6"}), (explicit_minimum_value, "NG", {"Ppk": "B7"})):
+        proof = entry(path).proof
+        assert proof.status == expected
+        assert {(check.locator.sheet, check.field, check.locator.cell) for check in proof.target_checks} == {(sheet, field, cell) for sheet in ("OP10", "OP20") for field, cell in fields.items()}
+        result = ProofChecker.verify_clause_proof(
+            proof, target_version=path.name, allowed_versions=[path.name], rule_text=clauses[entry.identifier], text_reader=proof_text_reader({path.name: path}), field_criteria=entry.field_criteria
+        )
+        assert result.ok, result.errors
+    (invalid,) = proof.proof_points()
+    assert invalid.actual == "待定" and invalid.source.locator.sheet == "OP20"
+
+
+@pytest.mark.parametrize(("tokens", "last", "status"), [(124, None, "NG"), (124, "=1+1", "UNABLE"), (124, 0, "UNABLE"), (125, None, "UNABLE")])
+def test_upper_bound_on_populated_cells_cannot_prove_the_count_met(tmp_path, tokens, last, status):
+    path = source(tmp_path / "grid.xlsx", {"能力认证报告": [["team", "No.1", "No.2"], ["sample1", " ".join(["1"] * tokens), last]]})
+    proof = minimum_count_and_value(path).proof
+    assert proof.status == status
+    assert not any(check.field == "读数次数" for check in proof.target_checks)
+    if status == "NG":
+        (shortfall,) = [point for point in proof.proof_points() if isinstance(point, ScopeDefect)]
+        assert shortfall.sources[0].locator.kind == "xlsx_range"
 
 
 @pytest.mark.parametrize(("actual", "remark", "status"), [(1.67, None, "PASS"), (1.2, "上线前复检", "PASS"), (1.2, None, "NG")])
@@ -733,8 +787,8 @@ def test_an_error_value_in_a_capability_cell_is_a_defect_at_that_cell_not_a_numb
     failed = minimum_count_and_value(path) if cpk == "#DIV/0!" else explicit_minimum_value(path)
     assert failed.status == "NG"
     (point,) = found(failed)
-    assert isinstance(point, ScopeDefect) and point.point_id.endswith("/invalid")
-    assert [src.excerpt for src in point.sources] == ["#DIV/0!"]
+    assert isinstance(point, TargetDefect) and point.expect.require_number
+    assert point.actual == point.source.excerpt == "#DIV/0!"
 
 
 def test_a_list_missing_from_the_report_and_a_study_missing_for_a_drawing_feature_are_scope_defects(tmp_path):

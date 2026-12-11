@@ -209,25 +209,12 @@ def checker_response(
                 "sources": sources,
                 "verification_scope": "checker_execution",
             }
-            # An NG clause may leave a question for the SQE beside its verdict (it is never answered into the verdict:
-            # answers recompute UNABLE clauses only).
-            if matched_result and (matched_result.status == "UNABLE" or matched_result.status == status == "NG" and matched_result.fact_questions):
-                semantic["fact_questions"] = [question.model_dump(mode="json") for question in matched_result.fact_questions if question.file_version_id == target.file_version_id]
-            if matched_result and matched_result.status == "UNABLE":
-                if matched_result.fact_evaluation is not None and matched_result.fact_evaluation.file_version_id == target.file_version_id:
-                    semantic["fact_evaluation"] = matched_result.fact_evaluation.model_dump(mode="json")
             # This marker describes the execution contract, not the presence of evidence.
+            semantic["diagnostic_schema_version"] = "2"
             if matched_result and matched_result.proof is not None and matched_result.proof.status == status:
                 proof = matched_result.proof
-                semantic["diagnostic_schema_version"] = "2"
                 semantic["clause_proof"] = proof.model_dump(mode="json")
                 semantic["proof_points"] = [point.model_dump(mode="json") for point in proof.proof_points()]
-            elif status in {"NG", "UNABLE", "ERR"}:
-                semantic["diagnostic_schema_version"] = "1"
-                notice = "execution_failed" if status == "ERR" else "diagnostic_unavailable"
-                semantic["diagnostic_points"] = [{"kind": notice, "point_id": "execution", "sources": []}]
-            else:
-                semantic["diagnostic_schema_version"] = "2"
             # Level and its override are report facts; the verdict is unchanged.
             if matched_result and matched_result.status == "NG" and status == "NG":
                 if matched_result.severity:
@@ -403,22 +390,6 @@ def checker_response(
     )
 
 
-def _gap_blocks_pass(result) -> bool:
-    evidence = getattr(result, "evidence", None)
-    if evidence is None:
-        return False
-    for item in evidence.diagnostics:
-        if (blocks := getattr(item, "blocks_pass", None)) is not None:
-            if blocks:
-                return True
-            continue
-        code = str(getattr(item, "code", "") or "")
-        severity = str(getattr(item, "severity", "") or "")
-        if severity == "error" or "budget" in code:
-            return True
-    return False
-
-
 def _finished_scan_scope(result) -> dict[str, int] | None:
     """Publish only a completed row scan. Assertion counts are not a scan range."""
     raw = getattr(result, "scope", None) if result is not None else None
@@ -441,22 +412,6 @@ def _checker_finding(
     allowed = {"PASS", "NG", "ERR", "UNABLE", "NA"}
     status = result.status if result.status in allowed else "ERR"
     suggestions = result.suggestions or ("本项没有检查结论，不能判为通过。" if status == "ERR" else "")
-    pending_question = bool(getattr(result, "clarifications", None))
-    if pending_question and status == "PASS":
-        status = "UNABLE"
-        note = "含义未确认，不能判为通过。"
-        if note not in suggestions:
-            suggestions = f"{suggestions}；{note}" if suggestions else note
-    elif pending_question and status == "NA":
-        status = "UNABLE"
-        note = "含义未确认，不能判为不适用。"
-        if note not in suggestions:
-            suggestions = f"{suggestions}；{note}" if suggestions else note
-    if status == "PASS" and _gap_blocks_pass(result):
-        status = "UNABLE"
-        note = "原件定位、读取或预算未完成，不能判为通过。"
-        if note not in suggestions:
-            suggestions = f"{suggestions}；{note}" if suggestions else note
     sources = []
     dropped_source = False
     incomplete = (
@@ -473,7 +428,7 @@ def _checker_finding(
             sources.append(item)
     if dropped_source:
         incomplete = True
-        if status == "PASS":
+        if status == "PASS" and result.proof is None:
             status = "UNABLE"
             note = "原件定位不在本次冻结文件中，不能判为通过。"
             if note not in suggestions:

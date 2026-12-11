@@ -88,7 +88,7 @@ def test_mixed_ids_cannot_prove_presence_for_the_whole_batch(tmp_path):
         "清单按零件号分开读到（编号、特性名称、特性及公差、特性类型）：Valve-81的2行（第3～5行间）都填了；Valve-82的1行（第4行）中，第4行的编号、特性类型空着。"
         "按本次送审的零件号，这份清单该零件号的行是否都填了编号、特性名称、特性及公差、特性类型？"
     )
-    assert (question.answer_type, question.locator["sheet"], question.locator["start"], question.locator["end"]) == ("text", "Ax-特殊特性清单", "A3", "E5")
+    assert (question.answer_type, question.locator.sheet, question.locator.start, question.locator.end) == ("text", "Ax-特殊特性清单", "A3", "E5")
 
 
 def test_a_master_list_of_many_part_numbers_is_asked_briefly_and_stays_unable(tmp_path):

@@ -3573,17 +3573,6 @@ class AuthStore:
                     if task_id and claimed.kind == "report_zip" and outcome == "succeeded":
                         self._queue_task_notification(conn, task_id, "zip_ready", claimed.round_id, package_id=claimed.id)
                     return True
-                updated = conn.execute(
-                    """
-                    UPDATE product.audit_rounds
-                    SET execution = %s, result_attempt = %s, coverage = %s
-                    WHERE id = %s AND (result_attempt IS NULL OR result_attempt < %s)
-                    RETURNING id
-                    """,
-                    (execution, claimed.attempt, Jsonb(coverage), claimed.round_id, claimed.attempt),
-                ).fetchone()
-                if not updated:
-                    return False
                 if findings:
                     inputs = conn.execute(
                         "SELECT file_version_id, rule_version_id, rule_body FROM product.round_inputs WHERE round_id = %s",
@@ -3596,7 +3585,24 @@ class AuthStore:
                         if revision and isinstance(body, dict)
                     }
                     findings = [freeze_published_finding(row, references=versions, frozen_rules=rules) for row in findings]
-                    result = {**result, "findings": findings}
+                    failed = {row["item_key"] for row in findings if row["status"] == "ERR"}
+                    if failed and coverage.get("rule_items"):
+                        coverage = {
+                            **coverage,
+                            "rule_items": [{**item, "status": "ERR", "coverage": "execution_error"} if item.get("item_key") in failed else item for item in coverage["rule_items"]],
+                        }
+                    result = {**result, "findings": findings, "coverage": coverage}
+                updated = conn.execute(
+                    """
+                    UPDATE product.audit_rounds
+                    SET execution = %s, result_attempt = %s, coverage = %s
+                    WHERE id = %s AND (result_attempt IS NULL OR result_attempt < %s)
+                    RETURNING id
+                    """,
+                    (execution, claimed.attempt, Jsonb(coverage), claimed.round_id, claimed.attempt),
+                ).fetchone()
+                if not updated:
+                    return False
                 for row in findings:
                     conn.execute(
                         """

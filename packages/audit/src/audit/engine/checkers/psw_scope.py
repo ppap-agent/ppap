@@ -6,15 +6,16 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import fitz
 
-from audit.contracts import AuditInput, AuditResultItem
+from audit.contracts import AuditInput
+from audit.tools.visual import VisualFactsUnavailable
 
 from .ocr_visual_facts import observe_ocr_scopes
 from .psw_evidence_trace import psw_fact_summary
-from .psw_visual_evidence import PSW_RULE_FIELDS, evaluate_psw_observation, normalize_psw_stamp_facts
+from .psw_visual_evidence import PSW_RULE_FIELDS, PswDecision, evaluate_psw_observation, normalize_psw_stamp_facts
 
 logger = logging.getLogger(__name__)
 REFERENCE = "psw_reference_content"
@@ -37,18 +38,17 @@ def _reference_role(text: str) -> bool | None:
     return None if _GUIDANCE.search(text) else False
 
 
-def _all_results(rule_no: int, results: list[AuditResultItem], scope_known: bool) -> AuditResultItem:
+def _all_results(rule_no: int, results: list[PswDecision], scope_known: bool) -> PswDecision:
     """A known counterexample defeats ALL; an empty domain never proves PASS."""
     for result in results:
         if result.status == "NG":
             return result
-    base = evaluate_psw_observation(rule_no, {})
     if not scope_known:
-        return base.model_copy(update={"suggestions": "无法判断：业务对象范围尚不能确认，请核对样例用途或表单边界。"})
+        return PswDecision("UNABLE", "无法判断：业务对象范围尚不能确认，请核对样例用途或表单边界。")
     if any(result.status == "UNABLE" for result in results):
-        return base
+        return evaluate_psw_observation(rule_no, {})
     if not results:
-        return base.model_copy(update={"status": "NG", "suggestions": "未找到实际提交的业务保证书，样例和说明不能代替提交。", "checks_performed": 1})
+        return PswDecision("NG", "未找到实际提交的业务保证书，样例和说明不能代替提交。")
     return results[0]
 
 
@@ -80,7 +80,6 @@ class _Objects:
         from audit.engine.checkers.pdf_field_region import pdf_field_region
         from audit.engine.checkers.psw_checkbox_evidence import read_disposition_facts
         from audit.engine.checkers.visual_facts import _native_disposition_texts, _region_may_hold_stamp
-        from audit.tools.visual import VisualFactsUnavailable
 
         self.audit, self.digest, self.cache = audit, digest, cache
         self.warrants: list[int] = []
@@ -159,7 +158,7 @@ class _Objects:
                             "source_sha256": digest,
                             "coverage": "native_document_heading",
                         },
-                        f"原生标题及正文结构确认本页为{lines[0]}。",
+                        lines[0],
                         visual=False,
                     )
                 elif not signatures and not dispositions and not authorizations and self.roles[number] is not True and _region_may_hold_stamp(page, page.rect):
@@ -196,7 +195,7 @@ class _Objects:
                             "fact": REFERENCE,
                             "observed_value": True,
                         },
-                        "明确的样例或说明页标题",
+                        lines[0],
                         visual=False,
                     )
             if not self.warrants and len(document) == 1:
@@ -207,7 +206,6 @@ class _Objects:
 
     def read(self, pages: list[int], fields: dict[str, str]) -> None:
         from audit.engine.checkers.visual_facts import _pdf_images
-        from audit.tools.visual import VisualFactsUnavailable
 
         selected: dict[str, list[str]] = {}
         for number in pages:
@@ -286,7 +284,7 @@ class _Objects:
     def independent(self, rule_no, pages):
         return (self.disposition_forms if rule_no in {8, 9, 10} else self.form_pages).issuperset(pages)
 
-    def evaluate(self, rule_no: int, witness) -> AuditResultItem:
+    def evaluate(self, rule_no: int, witness) -> PswDecision:
         required = PSW_RULE_FIELDS[rule_no]
         if _STAMP.intersection(required):
             first = {field: description for field, description in required.items() if field in _STAMP}
@@ -361,14 +359,13 @@ class _Objects:
         return result
 
 
-def evaluate_psw_pdf_rule(audit: AuditInput, rule_no: int, witness, cache: dict, read_single: Callable[[], dict[str, object]]) -> tuple[dict[str, object], AuditResultItem]:
+def evaluate_psw_pdf_rule(audit: AuditInput, rule_no: int, witness, cache: dict) -> PswDecision:
     """Evaluate all PDF objects through one source-located scope boundary."""
     from audit.engine.checkers.visual_facts import _source_identity
 
     path = Path(audit.file_url)
     if path.suffix.lower() != ".pdf" or not path.is_file():
-        facts = read_single()
-        return facts, evaluate_psw_observation(rule_no, facts)
+        raise VisualFactsUnavailable("未取得本轮 PDF 原件。")
     digest = _source_identity(audit, cache)
     key = ("psw_objects", audit.audit_id, digest)
     if key not in cache:
@@ -382,4 +379,4 @@ def evaluate_psw_pdf_rule(audit: AuditInput, rule_no: int, witness, cache: dict,
     if identity in cache and cache[identity] != policy:
         raise ValueError("OCR configuration changed during the audit")
     cache[identity] = policy
-    return {}, objects.evaluate(rule_no, witness)
+    return objects.evaluate(rule_no, witness)

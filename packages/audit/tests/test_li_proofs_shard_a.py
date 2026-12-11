@@ -2,13 +2,12 @@
 
 import importlib
 
-import fitz
 import pytest
-from audit.checker_core import ProofChecker
+from audit.checker_core import ProofChecker, proof_text_reader
 from audit.clauses import PreparedProof
 from audit.contracts import GroupContextInput, RuleInput
-from audit.evidence import resolve
-from audit.models import PdfPage
+from audit.customer_leaves import leaf_rules
+from audit.models import PdfCell
 from audit.proofs import ClauseProof
 from audit.standard_suites import predefined_directory_suites
 from documents.contracts import ConversionArtifact
@@ -111,14 +110,14 @@ def _proof(doc, clause_id, rule_text):
     proof = result.proof if isinstance(result, PreparedProof) else result
     assert isinstance(proof, ClauseProof)
 
-    def text_reader(version, locator):
-        assert version == doc.file_version_id
-        if isinstance(locator, PdfPage):
-            return doc.snapshot["pages"][locator.page - 1]["text"]
-        resolved = resolve(doc.snapshot, locator)
-        return "\n".join(resolved.values) if resolved.known else "\0"
-
-    checked = ProofChecker.verify_clause_proof(proof, target_version=doc.file_version_id, allowed_versions={doc.file_version_id}, rule_text=rule_text, text_reader=text_reader)
+    checked = ProofChecker.verify_clause_proof(
+        proof,
+        target_version=doc.file_version_id,
+        allowed_versions={doc.file_version_id},
+        rule_text=rule_text,
+        text_reader=proof_text_reader({doc.file_version_id: doc.path}),
+        field_criteria=entry.field_criteria,
+    )
     assert checked.ok, checked.errors
     assert proof.cited_sources()
     return proof
@@ -141,6 +140,39 @@ def test_each_clause_returns_a_verified_proof(tmp_path, clause_id, failure):
         assert all(point.rule_quote == "规则 1" for point in proof.proof_points())
 
 
+@pytest.mark.parametrize(("clause_id", "builder", "number", "cells"), [("L04:4", _supplier, 4, {"M2"}), ("L05:1", _msa, 1, {"B2", "B3"})])
+@pytest.mark.parametrize("fails", [False, True])
+def test_allowed_status_keeps_the_frozen_requirement_and_each_original_cell(tmp_path, clause_id, builder, number, cells, fails):
+    book = Workbook()
+    builder(book, number if fails else 0)
+    path = tmp_path / "original.xlsx"
+    book.save(path)
+    book.close()
+    proof = _proof(Original("original", path), clause_id, "审核完成状态")
+    assert proof.status == ("NG" if fails else "PASS")
+    assert {check.locator.cell for check in proof.target_checks} == cells
+    assert all(c.rule_quote == "审核完成状态" and c.expect.case_insensitive == (clause_id == "L04:4") for c in proof.target_checks)
+
+
+@pytest.mark.parametrize(("next_row", "expected_kind"), [(False, "target_defect"), (True, "scope_defect")])
+def test_status_belongs_to_its_task_not_its_header_or_the_next_task(tmp_path, next_row, expected_kind):
+    book = Workbook()
+    _msa(book, 0)
+    sheet = book.active
+    sheet["B2"] = None
+    if next_row:
+        sheet.delete_rows(2)
+    path = tmp_path / "original.xlsx"
+    book.save(path)
+    book.close()
+    proof = _proof(Original("original", path), "L05:1", "两项任务状态为OK")
+    assert proof.status == "NG"
+    defects = proof.proof_points()
+    assert len(defects) == 1 and defects[0].kind == expected_kind
+    if not next_row:
+        assert defects[0].source.locator.cell == "B2"
+
+
 def test_capacity_proof_keeps_a_known_failure_with_an_unread_formula(tmp_path):
     source = tmp_path / "original.xlsx"
     book = Workbook()
@@ -152,6 +184,123 @@ def test_capacity_proof_keeps_a_known_failure_with_an_unread_formula(tmp_path):
     proof = _proof(Original("frozen-original", source), "L06:1", "Cpk 必须大于 1.33")
     assert proof.status == "NG"
     assert {point.kind for point in proof.proof_points()} == {"target_defect", "unread_gap"}
+
+
+@pytest.mark.parametrize(("value", "status"), [(" N a ", "PASS"), ("N/A", "NG"), ("待定", "NG"), ("+Infinity", "NG"), (1.33, "NG"), (1.50, "PASS")])
+def test_l06_checks_every_applicable_process_with_the_published_cpk_predicate(tmp_path, value, status):
+    source = tmp_path / "process.xlsx"
+    book = Workbook()
+    _capacity(book, 0)
+    book.active["B2"] = value
+    book.save(source)
+    book.close()
+
+    rule = leaf_rules("理想", "L06")["rules"][0]
+    proof = _proof(Original("frozen-original", source), rule["id"], rule["rule_to_check"])
+    assert proof.status == status
+    checks = {check.point_id: check for check in proof.target_checks}
+    assert {key: check.locator.cell for key, check in checks.items()} == {"OP10 P阶段Cpk结果": "B2", "OP20 P阶段Cpk结果": "B5"}
+    assert all(check.rule_quote == rule["rule_to_check"] for check in checks.values())
+    assert checks["OP10 P阶段Cpk结果"].accepts(str(value)) == (status == "PASS")
+    if status == "NG":
+        (defect,) = proof.proof_points()
+        assert defect.point_id == "OP10 P阶段Cpk结果"
+        assert defect.source.locator.cell == "B2"
+
+
+def test_l06_blank_result_retains_the_allowed_value_for_the_same_operation(tmp_path):
+    source = tmp_path / "result.xlsx"
+    book = Workbook()
+    _capacity(book, 0)
+    book.active["C2"] = None
+    book.save(source)
+    book.close()
+
+    rule = leaf_rules("理想", "L06")["rules"][1]
+    proof = _proof(Original("frozen-original", source), rule["id"], rule["rule_to_check"])
+    assert proof.status == "NG"
+    checks = {check.point_id: check for check in proof.target_checks}
+    assert {key: check.locator.cell for key, check in checks.items()} == {"OP10 P阶段结果判定": "C2", "OP20 P阶段结果判定": "C5"}
+    op10 = checks["OP10 P阶段结果判定"]
+    assert op10.accepts("达 标")
+    assert not op10.accepts("未达标")
+
+
+@pytest.mark.parametrize("layout", ["other_sheet", "other_block", "missing_value"])
+def test_l06_chart_value_must_come_from_the_same_short_term_block(tmp_path, layout):
+    source = tmp_path / "charts.xlsx"
+    book = Workbook()
+    _capacity(book, 0)
+    chart = book["I-MR单值移动控制图"]
+    if layout == "other_sheet":
+        chart["A1"] = "长期过程能力"
+        book.create_sheet("I-MR单值移动控制图附页")["A1"] = "短期过程能力"
+    elif layout == "other_block":
+        chart.insert_rows(1, 2)
+        chart["A1"] = "长期过程能力"
+        chart["A2"] = "Cpk"
+        chart["B2"] = 1.50
+        chart["B4"] = 0.50
+    else:
+        chart.delete_cols(2)
+    book.save(source)
+    book.close()
+
+    rule = leaf_rules("理想", "L06")["rules"][2]
+    proof = _proof(Original("frozen-original", source), rule["id"], rule["rule_to_check"])
+    assert proof.status == "NG"
+    if layout == "other_block":
+        (defect,) = proof.proof_points()
+        assert defect.source.locator.cell == "B4"
+
+
+def test_l06_one_proved_failure_cannot_hide_another_row(tmp_path):
+    source = tmp_path / "two-failing-rows.xlsx"
+    book = Workbook()
+    _capacity(book, 1)
+    book.active["B2"] = 1.20
+    book.save(source)
+    book.close()
+
+    rule = leaf_rules("理想", "L06")["rules"][0]
+    doc = Original("original", source)
+    proof = _proof(doc, rule["id"], rule["rule_to_check"])
+    assert [p.source.locator.cell for p in proof.proof_points()] == ["B2", "B5"]
+    incomplete = proof.model_copy(update={"outcomes": proof.outcomes[:1]})
+    assert incomplete.status == "NG"
+
+    checked = ProofChecker.verify_clause_proof(
+        incomplete, target_version="original", allowed_versions={"original"}, rule_text=rule["rule_to_check"], text_reader=proof_text_reader({"original": source})
+    )
+    assert "checkpoint_not_satisfied" in checked.errors
+
+
+@pytest.mark.parametrize(("op20_reading", "expected"), [(1.34, "PASS"), (1.50, "UNABLE")])
+def test_l06_pdf_cpk_witness_refers_to_original_cell(tmp_path, monkeypatch, native_table_pdf, op20_reading, expected):
+    source = tmp_path / "process.pdf"
+    regions = native_table_pdf(source, [("Step", "P Cpk", "Decision"), ("OP10", "1.50", "Y"), ("NA", "0", "N"), ("", "", ""), ("OP20", "1.34", "Y")])
+    converted = tmp_path / "converted.xlsx"
+    book = Workbook()
+    _capacity(book, 0)
+    book.active["B2"] = 1.50
+    book.active["B5"] = op20_reading
+    book.save(converted)
+    book.close()
+    monkeypatch.setattr(
+        "documents.conversion.pipeline.convert_pdf_to_excel_auto",
+        lambda *args, **kwargs: ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions}),
+    )
+
+    rule = leaf_rules("理想", "L06")["rules"][0]
+    proof = _proof(Original("frozen-original", source), rule["id"], rule["rule_to_check"])
+    assert proof.status == expected
+    checks = {check.point_id: check.locator for check in proof.target_checks}
+    assert checks["OP10 P阶段Cpk结果"] == PdfCell(page=1, row=2, column=2)
+    if expected == "PASS":
+        assert checks["OP20 P阶段Cpk结果"] == PdfCell(page=1, row=5, column=2)
+        assert {w.excerpt for w in proof.cited_sources()} >= {"1.50", "1.34"}
+    else:
+        assert any(outcome.kind == "undetermined" and outcome.gap.point_id == "OP20 P阶段Cpk结果" for outcome in proof.outcomes)
 
 
 def test_merged_rr_reading_counts_as_one_sample_cell(tmp_path):
@@ -167,15 +316,15 @@ def test_merged_rr_reading_counts_as_one_sample_cell(tmp_path):
     assert "评价人A缺少 1 个独立读数" in proof.derive_reason()
 
 
-def test_pdf_supplier_proof_uses_carrier_and_closes_temporary_files(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("signed_approval", "converted_approval", "expected"), [("y", " y ", "PASS"), ("", "y", "UNABLE"), ("", None, "NG")])
+def test_pdf_supplier_proof_uses_carrier_and_closes_temporary_files(tmp_path, monkeypatch, native_table_pdf, signed_approval, converted_approval, expected):
     source = tmp_path / "supplier.pdf"
-    with fitz.open() as pdf:
-        page = pdf.new_page()
-        page.insert_text((72, 72), "A001 0.123")
-        pdf.save(source)
+    regions = native_table_pdf(source, [("Part", "Mass", "Approval"), ("A001", "0.123", signed_approval)])
+    regions["M2"] = regions.pop("C2")
     converted = tmp_path / "converted.xlsx"
     book = Workbook()
     _supplier(book, 1)
+    book.active["M2"] = converted_approval
     book.save(converted)
     book.close()
     auxiliary = tmp_path / "converter.html"
@@ -188,17 +337,17 @@ def test_pdf_supplier_proof_uses_carrier_and_closes_temporary_files(tmp_path, mo
         assert file_ref.location == str(source)
         assert enable_cache
         assert doc_type.get_type_name() == "材料产品及分供清单"
-        return ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted), str(auxiliary)])
+        return ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted), str(auxiliary)], cell_regions={0: regions})
 
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     doc = Original("frozen-original", source)
     proof = _proof(doc, "L04:1", "规则 1")
     assert proof.status == "NG"
     assert "单件重量必须是四位小数格式" in proof.derive_reason()
-    assert any(isinstance(item.locator, PdfPage) and item.excerpt == "0.123" for item in proof.cited_sources())
+    assert any(item.locator == PdfCell(page=1, row=2, column=2) and item.excerpt == "0.123" for item in proof.cited_sources())
     assert not converted.exists()
     assert not auxiliary.exists()
-    assert _proof(doc, "L04:4", "规则 4").status == "PASS"
+    assert _proof(doc, "L04:4", "规则 4").status == expected
     assert calls == [str(source)]
 
 
@@ -208,3 +357,46 @@ def test_dimension_tolerance_preserves_space_separated_measurements_without_conc
     assert check_tolerance("10±1", ("10 11",), "OK", "卡尺").status == "PASS"
     assert check_tolerance("10±1 mm", ("10 mm 11 mm",), "OK", "卡尺").status == "PASS"
     assert check_tolerance("10±1", ("10 12.5",), "OK", "卡尺").status == "NG"
+
+
+def test_l04_approval_cannot_redefine_the_allowed_status_or_omit_a_checked_row(tmp_path):
+    from dataclasses import replace
+
+    from audit.checkers.li.L04.checker import clause_4
+    from audit.proofs import InSetExpect, Met, TargetDefect, Violated
+
+    rule = "外协件的完成PPAP字段必须为Y。"
+    path = tmp_path / "supplier.xlsx"
+    book = Workbook()
+    _supplier(book, 0)
+    sheet = book.active
+    sheet.append([c.value for c in sheet[2]])
+    sheet["M2"], sheet["A3"], sheet["M3"] = "Y", "A002", "N"
+    book.save(path)
+    book.close()
+    original = Original("target", path)
+    batch = GroupContextInput(rules_by_id={"target": RuleInput(rule_id="test", type="分供清单", rules=[{"id": "L04:4", "rule_to_check": rule}])})
+    baseline = _proof(original, "L04:4", rule)
+    assert baseline.status == "NG"
+    assert {c.locator.cell for c in baseline.target_checks} == {"M2", "M3"}
+    options = dict(target_version="target", allowed_versions={"target"}, rule_text=rule, text_reader=proof_text_reader({"target": path}))
+    wrong = InSetExpect(allowed=("N",), case_insensitive=True)
+    first = next(c for c in baseline.target_checks if c.locator.cell == "M2")
+    source = next(w for o in baseline.outcomes if isinstance(o, Met) for w in o.witnesses if w.locator == first.locator)
+    changed = first.model_copy(update={"expect": wrong})
+    defect = TargetDefect(point_id=first.point_id, field=first.field, source=source, actual="Y", expect=wrong, rule_quote=first.rule_quote)
+    forged = ClauseProof(target_checks=(changed,), outcomes=(Violated(defect=defect),))
+    assert not ProofChecker.verify_clause_proof(forged, **options, field_criteria=clause_4.field_criteria).ok
+    assert not ProofChecker.verify_clause_proof(forged, **options, review_of=baseline).ok
+    missing_witness = baseline.model_copy(update={"outcomes": tuple(o for o in baseline.outcomes if isinstance(o, Violated))})
+    assert not ProofChecker.verify_clause_proof(missing_witness, **options, review_of=baseline).ok
+
+    # The checker read both target cells. Discarding a row during assembly must not publish a result.
+    def dropping_row(doc, group):
+        current = clause_4.check(doc, group)
+        proof = current.proof if isinstance(current, PreparedProof) else current
+        kept = next(c for c in proof.target_checks if c.locator.cell == "M2")
+        good = next(o for o in proof.outcomes if isinstance(o, Met) and any(s.locator == kept.locator for s in o.witnesses))
+        return ClauseProof(target_checks=(kept,), outcomes=(good,))
+
+    assert replace(clause_4, check=dropping_row)(original, batch).status == "ERR"

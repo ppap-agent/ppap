@@ -1,115 +1,132 @@
-"""Fixed document checks consume located observations, never model verdicts."""
+"""Read original PDF fixture reports and prove their required sections and attachment checks."""
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+from typing import Literal
 
 import fitz
+from documents.original import Original
 
-from audit.contracts import AuditEvidence, AuditResultItem, EvidenceDiagnostic, EvidenceSource
+from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
+from audit.contracts import AuditEvidence, AuditInput, EvidenceSource, GroupContextInput
+from audit.models import PdfPage
+from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.tools.visual import VisualReadError, observe
 
-_FIXTURE_FIELDS = {
-    "fixture_list_present": "原件中是否存在检具清单的实际表格，不以目录或附件名称代替。",
-    "fixture_report_present": "原件中是否存在检具认可报告的实际表格，不以目录或附件名称代替。",
-    "fixture_numbered_cells_filled": (
-        "检具清单及认可报告中，全部有序号的行，除备注列外的必填单元格是否都有可见内容。"
-        "斜杠/、NA、N/A是占位空值；零件号、字母数字连字符、姓名和日期是内容。不检查无序号的空白预留行。"
-        "只有所有相关表格完整可读才能返回true，明确空格可返回false，模糊或范围不全返回null。"
+_LIST = "fixture_list_present"
+_REPORT = "fixture_report_present"
+_ATTACHMENTS = "fixture_attachments_present"
+_NUMBERED = "fixture_numbered_cells_filled"
+_READABLE = "fixture_attachment_choices_readable"
+_NEGATIVE = "fixture_negative_attachment_selected"
+_CONCLUSION = "fixture_conclusion_present"
+_FIELDS = {
+    _LIST: "按原表标题或表头（序号和零件号）是否能识别唯一一份实际检具清单。目录、指南不算实际表。",
+    _REPORT: "按原表标题或所附文件栏是否能识别唯一一份检具认可报告。目录、指南不算实际表。",
+    _ATTACHMENTS: "实际报告的所附文件区域是否列有至少一个文件项。",
+    "fixture_report_fields_written": (
+        "报告的零件号、零件名、G.D&T图号、产品图纸更改级别、总成号、年型、设计方、制造方、检具号、三坐标检测机构、检具认可负责人和日期是否逐项有文字。"
+        "负责人栏缺失时读取技术中心检具负责人的姓名。/ 和 NA 均有文字。"
     ),
-    "fixture_attachments_present": "检具认可报告内是否存在实际的所附文件/附件状态勾选区域。",
-    "fixture_attachment_choices_readable": "所附文件区域全部适用附件的状态选项是否清楚且能唯一确定实际选择；未选择、模糊或多选冲突返回null。",
-    "fixture_negative_attachment_selected": "所附文件中是否有实际勾选不合格或未完成；不能用未勾选的选项印刷文字代替。只有全部附件状态完整可读才能确认false。",
-    "fixture_conclusion_present": "对应附件状态的结论区域是否填写了可见内容；完整可见但空白为false，不可读为null。",
+    "fixture_attachment_states_written": "每个所附文件是否写有状态，文字或符号都逐字视作填写，不要求选中。",
+    _NUMBERED: "清单是否有序号列及零件号、零件名称、检具号、检具名称、检具数量五列，每个有序号的行这五列是否都有可见内容；覆盖合并序号单元格所跨的行。/ 和 NA 都有文字；备注和其他列不检查。",
+    "fixture_numbered_row_present": "清单中是否存在至少一行写有序号。",
+    _READABLE: "附件文件项及其对应状态是否看清，能否区分实际勾选和选项说明；图形或范围不完整返回 null。",
+    _CONCLUSION: "结论栏右侧或下一行是否有实际文字，排除模板说明“认可状态及后续是否有行动措施”。填写 NA 或 N/A 也有文字。",
+    "fixture_conclusion_is_na": "结论栏实际填写的全部内容是否只有 NA 或 N/A。",
+}
+_REPORT_FIELDS = (_LIST, _REPORT, _ATTACHMENTS, "fixture_report_fields_written", "fixture_attachment_states_written", _NUMBERED, _CONCLUSION, "fixture_conclusion_is_na")
+_MISSING = {
+    _LIST: "未能在完整原件中识别唯一检具清单",
+    _REPORT: "未能在完整原件中识别唯一检具认可报告",
+    _ATTACHMENTS: "检具认可报告没有列出所附文件项",
+    "fixture_report_fields_written": "检具认可报告有要求填写的栏位没有文字",
+    "fixture_attachment_states_written": "所附文件中有文件未写状态",
+    _NUMBERED: "检具清单缺少要求的列或有编号行的必填栏为空",
+    "fixture_numbered_row_present": "检具清单没有填写序号的行",
+    _CONCLUSION: "结论栏没有填写内容",
+    "fixture_conclusion_is_na": "结论栏只写了 NA 或 N/A",
 }
 
 
-def _observe(agent: Any, fields: dict[str, str], operation: str) -> tuple[dict[str, Any], AuditEvidence]:
-    from audit.engine.checkers.visual_facts import read_original_pdf_visual_facts
-    from audit.tools.read import evidence_source
-
-    sources: list[EvidenceSource] = []
-
-    def witness(locator: dict[str, Any], excerpt: str, *, visual: bool = False) -> None:
-        source = evidence_source(agent.audit_file.audit_id, locator, excerpt, visual=visual)
-        if source not in sources:
-            sources.append(source)
-
-    cache = getattr(agent, "_visual_fact_cache", None)
-    if cache is None:
-        cache = agent._visual_fact_cache = {}
-    with fitz.open(Path(agent.audit_file.file_url)) as document:
-        pages = tuple(range(1, len(document) + 1))
-    facts = read_original_pdf_visual_facts(agent.audit_file, fields, witness, operation=operation, cache=cache, source_pages=pages)
-    kinds = {source.kind for source in sources}
-    evidence = AuditEvidence(
-        required="structure_or_visual",
-        used="both" if len(kinds) == 2 else next(iter(kinds), "none"),
-        source_format="pdf",
-        prepared_format="pdf",
-        sources=tuple(sources),
-    )
-    return facts, evidence
-
-
-def _result(agent: Any, index: int, status: str, message: str, evidence: AuditEvidence | None = None) -> AuditResultItem:
-    rule = agent.get_rule_by_index(index) or {}
-    return AuditResultItem(
-        classification=rule.get("category") or "原件图形检查",
-        item=rule.get("rule_to_check") or f"规则{index + 1}",
-        priority=rule.get("priority") or "P0",
-        status=status,
-        suggestions=message,
-        evidence=evidence,
-    )
-
-
-def _failure(agent: Any, index: int, exc: Exception) -> AuditResultItem:
-    from audit.engine.rule_engine import ReadAbort
-    from audit.tools.visual import VisualFactsUnavailable
-
-    unavailable = isinstance(exc, VisualFactsUnavailable) or (isinstance(exc, ReadAbort) and str(exc.status) == "UNABLE")
-    status = "UNABLE" if unavailable else "ERR"
-    message = "相关原件图形事实尚不能确认，请核对原件。" if unavailable else "原件图形读取发生技术错误，未作业务判断。"
-    evidence = AuditEvidence(
-        required="visual",
-        used="none",
-        source_format="pdf",
-        prepared_format="pdf",
-        diagnostics=(EvidenceDiagnostic(code="visual.fact_unconfirmed" if unavailable else "visual.runtime_error", stage="visual", severity="warning" if unavailable else "error", message=message),),
-    )
-    return _result(agent, index, status, message, evidence)
-
-
-def fixture_visual_check(agent: Any, index: int, *, attachments: bool) -> AuditResultItem:
+def fixture_pdf_proof(doc: Original, batch: GroupContextInput, rule_text: str, *, attachments: bool, customer: Literal["li", "nio"]) -> PreparedProof | ClauseProof:
     try:
-        with fitz.open(agent.audit_file.file_url) as document:
-            native_complete = bool(len(document)) and all(
-                not page.get_image_info() and not page.get_drawings() and not list(page.annots() or ()) and not list(page.widgets() or ()) for page in document
-            )
-            text = "\n".join(page.get_text() for page in document)
-        if native_complete:
-            required = ("检具认可报告", "所附文件") if attachments else ("检具清单", "检具认可报告")
-            missing = [title for title in required if title not in text]
-            if missing:
-                return _result(agent, index, "NG", "缺少必要部分: " + "、".join(missing))
-        facts, evidence = _observe(agent, _FIXTURE_FIELDS, "fixture_original_facts")
+        with fitz.open(doc.path) as original:
+            pages = len(original)
+            text_only = pages and all(not page.get_image_info() and not page.get_drawings() and not list(page.annots() or ()) and not list(page.widgets() or ()) for page in original)
+            text = "".join("".join(page.get_text().split()) for page in original) if text_only else ""
     except Exception as exc:
-        return _failure(agent, index, exc)
-    if not attachments:
-        values = [facts.get(key) for key in ("fixture_list_present", "fixture_report_present", "fixture_numbered_cells_filled")]
-        status = "NG" if False in values else "PASS" if all(value is True for value in values) else "UNABLE"
-        message = {"PASS": "检具清单及认可报告所需内容已填写。", "NG": "原件明确缺少所需表格或编号行的非备注字段未填写。", "UNABLE": "无法完整确认检具表格及编号行的填写情况。"}[status]
+        raise UnreadableOriginal("检具报告原件读取失败。", None) from exc
+    quote = quote_clause(rule_text)
+    requirement = "不合格或未完成的附件须有对应结论" if attachments else "检具清单及检具认可报告填写完整"
+
+    def defect(point: str, observation: str, sources: tuple[EvidenceSource, ...]) -> Violated:
+        scope = ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)
+        return Violated(defect=ScopeDefect(point_id=point, requirement=requirement, observation=observation, rule_quote=quote, scope=scope, sources=sources))
+
+    def gap(point: str, reason: str) -> Undetermined:
+        return Undetermined(gap=UnreadGap(point_id=point, scope_label=requirement, reason=reason))
+
+    def prepared(*outcomes: PointOutcome) -> PreparedProof:
+        proof = ClauseProof(outcomes=outcomes)
+        sources = proof.cited_sources()
+        kinds = {source.kind for source in sources}
+        evidence = AuditEvidence(required="structure_or_visual", used="both" if len(kinds) > 1 else next(iter(kinds), "none"), source_format="pdf", prepared_format="pdf", sources=sources)
+        return PreparedProof(proof=proof, evidence=evidence)
+
+    if not pages:
+        return prepared(gap("fixture-pages", "原件没有可读取的页面"))
+    if text_only:
+        headers = {"检具清单": "检具清单" in text or ("序号" in text and "零件号" in text), "检具认可报告": "检具认可报告" in text or "所附文件" in text, "所附文件": "所附文件" in text}
+        required = ("检具认可报告", "所附文件") if attachments else ("检具清单", "检具认可报告")
+        missing = [title for title in required if not headers[title]]
+        if missing:
+            inspected = tuple(EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=PdfPage(page=page)) for page in range(1, pages + 1))
+            return prepared(defect("fixture-sections", "缺少必要部分：" + "、".join(missing), inspected))
+
+    fields = {field: _FIELDS[field] for field in ((_REPORT, _ATTACHMENTS, _READABLE, _CONCLUSION) if attachments else _REPORT_FIELDS)}
+    if attachments:
+        where = "勾在该选项后的括号内或紧挨该选项" if customer == "li" else "该文件状态栏内同时出现勾选符号和上述状态字样"
+        fields[_NEGATIVE] = "是否有文件勾选“不合格”“非完成”或“未完成”。符号认 √、✔、☑、✅，" + where + "；■、× 不算。"
+    elif customer == "nio":
+        fields["fixture_numbered_row_present"] = _FIELDS["fixture_numbered_row_present"]
     else:
-        report, section = facts.get("fixture_report_present"), facts.get("fixture_attachments_present")
-        readable = facts.get("fixture_attachment_choices_readable")
-        negative, conclusion = facts.get("fixture_negative_attachment_selected"), facts.get("fixture_conclusion_present")
-        if report is False or section is False:
-            status, message = "NG", "原件明确缺少检具认可报告或所附文件区域。"
-        elif negative is True and conclusion is False:
-            status, message = "NG", "附件勾选了不合格或未完成，但对应结论未填写。"
-        elif report is True and section is True and readable is True and (negative is False or (negative is True and conclusion is True)):
-            status, message = "PASS", "附件状态与对应结论满足条款。"
-        else:
-            status, message = "UNABLE", "无法完整确认附件实际勾选及对应结论。"
-    return _result(agent, index, status, message, evidence)
+        fields[_NUMBERED] += "只查连续五个空序号行之前的清单。"
+    item = batch.by_audit_id.get(doc.file_version_id) or AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path))
+    try:
+        read = observe(item, fields, operation="fixture_original_facts", cache=doc.read_cache)
+    except VisualReadError as exc:
+        if getattr(exc.cause, "status", None) == "UNABLE":
+            return prepared(gap("fixture-visual", "检具报告原件图形事实未能读清"))
+        raise UnreadableOriginal("检具报告原件图形读取失败。", None) from exc
+    if read.unavailable_reason:
+        return prepared(gap("fixture-visual", read.unavailable_reason))
+    witnesses = {}
+    values = {}
+    for field in fields:
+        value = read.values.get(field)
+        sources = tuple(src for src in read.witnesses(field, value) if src.file_version_id == doc.file_version_id and isinstance(src.locator, PdfPage) and 1 <= src.locator.page <= pages)
+        if type(value) is bool and sources:
+            values[field], witnesses[field] = value, sources
+
+    def expect(field: str, expected: bool = True) -> PointOutcome:
+        if field not in values:
+            return gap(field, "缺少对应原件见证：" + fields[field])
+        if values[field] != expected:
+            return defect(field, _MISSING[field], witnesses[field])
+        return Met(witnesses=witnesses[field])
+
+    if not attachments:
+        return prepared(*(expect(field, expected=field != "fixture_conclusion_is_na") for field in fields))
+    existence = [expect(field) for field in (_REPORT, _ATTACHMENTS)]
+    if any(isinstance(point, Violated) for point in existence):
+        return prepared(*existence)
+    negative = values.get(_NEGATIVE)
+    if negative is True and _CONCLUSION in values:
+        sources = tuple(dict.fromkeys((*witnesses[_NEGATIVE], *witnesses[_CONCLUSION])))
+        outcome: PointOutcome = Met(witnesses=sources) if values[_CONCLUSION] else defect("fixture-conclusion", "附件勾选了不合格或未完成，但对应结论没有填写内容", sources)
+    elif negative is False and values.get(_READABLE) is True:
+        outcome = Met(witnesses=tuple(dict.fromkeys((*witnesses[_NEGATIVE], *witnesses[_READABLE]))))
+    else:
+        outcome = gap("fixture-attachment-result", "未能同时定位附件的勾选状态和该状态所需的结论。")
+    return prepared(*existence, outcome)

@@ -20,7 +20,7 @@ from audit.checker_lib.uaes.resources.order_spec import (
 )
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clause_scope import ClauseScope
-from audit.clauses import ClauseReadError, UnreadableOriginal, Verdict
+from audit.clauses import ClauseReadError, UnreadableOriginal
 from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import ReadAbort
 from audit.tools.audit_diagnostics import visual_witnesses
@@ -115,7 +115,7 @@ def _unavailable(exc: Exception) -> bool:
     return isinstance(exc, VisualFactsUnavailable) or isinstance(exc, ReadAbort) and exc.status == "UNABLE" or isinstance(exc, ModelUnavailable) and exc.code in ModelUnavailable.UNGRANTED
 
 
-def _office_signatures(item: AuditInput) -> tuple[MarkInventory | Verdict, tuple[EvidenceSource, ...]]:
+def _office_signatures(item: AuditInput) -> tuple[MarkInventory | ReadAbort, tuple[EvidenceSource, ...]]:
     reading, error = read_visual_fields(item, OFFICE_FIELDS, native=False, existential_fields=tuple(OFFICE_FIELDS))
     if error:
         return error, reading.sources
@@ -354,11 +354,11 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
     )
 
 
-def read_signatures(doc: Original, item: AuditInput) -> tuple[MarkInventory | Verdict, AuditEvidence, ClauseScope]:
+def read_signatures(doc: Original, item: AuditInput) -> tuple[MarkInventory | ReadAbort, AuditEvidence, ClauseScope]:
     reads = OriginalReads(doc)
     if doc.path.suffix.lower() == ".pdf":
         try:
-            facts: MarkInventory | Verdict = _page_signatures(doc.path, reads.record)
+            facts: MarkInventory | ReadAbort = _page_signatures(doc.path, reads.record)
         except (OSError, RuntimeError, ValueError) as exc:
             if not reads.sources:
                 raise UnreadableOriginal("无法读取PDF原件，未取得审核结论。", reads.evidence) from exc

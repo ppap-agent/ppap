@@ -182,9 +182,10 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
                     placements = [child for child in node.iter() if child.tag.rsplit("}", 1)[-1] in _XLSX_ANCHORS] if kind == "AlternateContent" else []
                     for placement in placements or [node]:
                         add(items, part, index, placement.tag.rsplit("}", 1)[-1], placement, rels=drawing_rels, extents=extents)
+            fallback_references = _placed_control_references(sheet_xml)
             for index, control in enumerate(sheet_xml.iter(), 1):
                 kind = control.tag.rsplit("}", 1)[-1]
-                if kind not in {"legacyDrawing", "control", "oleObject", "picture"}:
+                if kind not in {"legacyDrawing", "control", "oleObject", "picture"} or control in fallback_references:
                     continue
                 control_identity = control.get(f"{{{_XLSX_REL}}}id")
                 if not control_identity:
@@ -205,6 +206,22 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
                     placement = next((node for node in control.iter() if node.tag.rsplit("}", 1)[-1] == "anchor"), control)
                     add(items, sheet_part, index, kind, control, rels=sheet_rels, location=placement, extents=extents)
     return result
+
+
+def _placed_control_references(sheet: ET.Element) -> set[ET.Element]:
+    """An empty fallback can reference the same control already placed by its alternate."""
+    mc = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
+    control = f"{{{_XLSX_SS}}}control"
+    relationship = f"{{{_XLSX_REL}}}id"
+    duplicates: set[ET.Element] = set()
+    for group in sheet.iter(mc + "AlternateContent"):
+        placed = {
+            (item.get("shapeId"), item.get(relationship))
+            for item in group.findall(f"{mc}Choice/{control}")
+            if item.get("shapeId") and item.get(relationship) and item.find(f".//{{{_XLSX_SS}}}anchor") is not None
+        }
+        duplicates.update(item for item in group.findall(f"{mc}Fallback/{control}") if len(item) == 0 and (item.get("shapeId"), item.get(relationship)) in placed)
+    return duplicates
 
 
 def _xlsx_marker(anchor: ET.Element, name: str) -> dict[str, int] | None:

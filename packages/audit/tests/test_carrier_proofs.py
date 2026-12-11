@@ -13,7 +13,7 @@ from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.clauses import PreparedProof, clause, clause_rule_text, quote_clause, rebind_clause
 from audit.contracts import AuditInput, GroupContextInput, RuleInput
-from audit.tools.audit_ir import Read
+from audit.tools.audit_ir import Read, check_in_bounds
 from audit.tools.carrier_proofs import (
     DOCX_TABLE_FORMATS,
     EQUIPMENT_DOCX_CONTRACT,
@@ -26,7 +26,6 @@ from audit.tools.carrier_proofs import (
     unique_point_id,
     violated_conflict,
     violated_equals,
-    violated_in_bounds,
     violated_in_set,
     violated_non_empty,
     violated_scope,
@@ -91,18 +90,7 @@ def test_xlsx_datetime_float_and_rightmost_blank_verify_under_proof_checker(tmp_
                 preferred_quotes=("编制日期必填",),
                 scope=field_scope,
             ),
-            violated_in_bounds(
-                carrier,
-                point_id=unique_point_id(seen, "cpk"),
-                field="Cpk",
-                source=cpk_fact.source,
-                value=Decimal("1.2"),
-                unit="无量纲",
-                lower=Decimal("1.33"),
-                rule_text=rule_text,
-                preferred_quotes=("Cpk≥1.33",),
-                scope=row_scope,
-            ),
+            check_in_bounds(carrier.translate_fact(cpk_fact), point_id=unique_point_id(seen, "cpk"), field="Cpk", rule_quote="Cpk≥1.33", unit="无量纲", lower=Decimal("1.33")).outcomes[0],
             violated_in_set(
                 carrier,
                 point_id=unique_point_id(seen, "verdict"),
@@ -128,12 +116,9 @@ def test_xlsx_datetime_float_and_rightmost_blank_verify_under_proof_checker(tmp_
     assert [p.kind for p in proof.proof_points()] == ["target_defect", "target_defect", "target_defect"]
 
 
-def test_pdf_blank_and_filled_cells_verify_under_proof_checker_and_cleanup_temps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pdf_blank_and_filled_cells_verify_under_proof_checker_and_cleanup_temps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_table_pdf) -> None:
     pdf_path = tmp_path / "suppliers.pdf"
-    with fitz.open() as pdf_doc:
-        page = pdf_doc.new_page()
-        page.insert_text((72, 72), "零件号 PART-001 单件重量 3.189 备注", fontname="china-s")
-        pdf_doc.save(pdf_path)
+    regions = native_table_pdf(pdf_path, [("零件号", "单件重量", "备注"), ("PART-001", "3.189", None)])
 
     converted_path = tmp_path / "converted.xlsx"
     wb = Workbook()
@@ -151,6 +136,7 @@ def test_pdf_blank_and_filled_cells_verify_under_proof_checker_and_cleanup_temps
             success=True,
             xlsx_path=str(converted_path),
             strategy_used="mock_pdf",
+            cell_regions={0: regions},
             temp_files=[str(converted_path), str(aux_path)],
         ),
     )
@@ -173,7 +159,7 @@ def test_pdf_blank_and_filled_cells_verify_under_proof_checker_and_cleanup_temps
         weight_fact = rows[0].fields["单件重量"]
         remark_fact = rows[0].fields["备注"]
         assert isinstance(weight_fact, Read) and isinstance(remark_fact, Read)
-        assert weight_fact.source.locator.kind == "pdf_page"
+        assert weight_fact.source.locator.kind == "pdf_cell"
 
         outcomes = [
             violated_scope(
@@ -371,14 +357,11 @@ def test_related_carriers_supply_defect_equals_and_conflict_verify(tmp_path: Pat
     assert [p.kind for p in proof.proof_points()] == ["target_defect", "conflict_defect"]
 
 
-def test_unmapped_converted_pdf_cell_degrades_to_unread_without_filespan_excerpt(tmp_path, monkeypatch):
+def test_unmapped_converted_pdf_cell_degrades_to_unread_without_filespan_excerpt(tmp_path, monkeypatch, native_table_pdf):
     from audit.tools.audit_ir import Unread
 
     pdf_path = tmp_path / "partial.pdf"
-    with fitz.open() as doc:
-        page = doc.new_page()
-        page.insert_text((36, 72), "材料产品及分供方清单 零件号 PART-001 单件重量")
-        doc.save(pdf_path)
+    regions = native_table_pdf(pdf_path, [("零件号", "单件重量"), ("PART-001", None), ("PART-002", "HALLUCINATED-9.99")])
 
     converted_path = tmp_path / "converted.xlsx"
     wb = Workbook()
@@ -390,7 +373,7 @@ def test_unmapped_converted_pdf_cell_degrades_to_unread_without_filespan_excerpt
 
     monkeypatch.setattr(
         "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted_path), strategy_used="mock_pdf", temp_files=[]),
+        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted_path), strategy_used="mock_pdf", cell_regions={0: regions}),
     )
 
     with open_carrier_workbook(Original("pdf-target", pdf_path)) as carrier:
@@ -447,3 +430,51 @@ def test_a_converted_pdf_cell_cannot_borrow_words_from_another_record(tmp_path, 
         note_fact = rows[0].fields["备注"]
         assert isinstance(req_fact, Unread)
         assert isinstance(note_fact, Unread)
+
+
+@pytest.mark.parametrize("customer", ["li", "nio"])
+@pytest.mark.parametrize("fault", [None, "drop_outcomes", "repeat_cell"])
+def test_physical_process_rows_determine_the_stage_check(tmp_path, monkeypatch, customer, fault):
+    from dataclasses import replace
+
+    from audit.checkers.li.L06.checker import clause_1 as li_stage
+    from audit.checkers.nio.N10.checker import clause_1 as nio_stage
+    from audit.proofs import Met
+    from audit.tools.layout_extractors import WorksheetFacts
+
+    path = tmp_path / "ccsc.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "产品过程CCSC特性管理清单"
+    sheet.append(["工序/流程编号", "P阶段Cpk结果"])
+    for pair in (("OP10", 1.5), ("OP10", 1.45), ("OP20", 1.33), (None, None), ("OP30", 1.25)):
+        sheet.append(pair)
+    book.save(path)
+    book.close()
+
+    entry = li_stage if customer == "li" else nio_stage
+    if fault == "drop_outcomes":
+        check = entry.check
+
+        def only_first_passing(doc, batch):
+            result = check(doc, batch)
+            proof = result.proof if isinstance(result, PreparedProof) else result
+            passing = next(outcome for outcome in proof.outcomes if isinstance(outcome, Met))
+            return proof.model_copy(update={"outcomes": (passing,), "target_checks": proof.target_checks[:1]})
+
+        entry = replace(entry, check=only_first_passing)
+    elif fault == "repeat_cell":
+        read = WorksheetFacts.read
+
+        def read_previous(self, row, col, **kwargs):
+            return read(self, 2 if (row, col) == (4, 2) else row, col, **kwargs)
+
+        monkeypatch.setattr(WorksheetFacts, "read", read_previous)
+    result = entry(path)
+    if fault:
+        assert result.status == "ERR"
+        return
+    assert result.status == "NG"
+    expected = ["B2", "B3", "B4"] + (["B6"] if customer == "li" else [])
+    assert [check.locator.cell for check in result.proof.target_checks] == expected
+    assert [point.source.locator.cell for point in result.proof.proof_points()] == expected[2:]

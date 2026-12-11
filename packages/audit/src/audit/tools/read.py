@@ -14,7 +14,7 @@ from documents.contracts import FileRef
 from documents.conversion import convert_pdf_to_excel_auto
 from documents.excel import load_excel_workbook
 from documents.files.text_rows import has_word_headers_or_media
-from documents.original import Original
+from documents.original import Original, scalar
 from documents.pdf import PdfSpec
 from documents.table.address import col_number, ref
 from openpyxl.utils.cell import coordinate_to_tuple
@@ -231,7 +231,7 @@ def evidence_source(version: str, locator: Locator | Mapping[str, Any], value: o
         file_version_id=version,
         locator=coerce_locator(locator),
         source_sha256=locator.get("source_sha256") if isinstance(locator, Mapping) else None,
-        excerpt=("" if value is None else str(value))[:500],
+        excerpt=("" if value is None else str(scalar(value)))[:500],
     )
 
 

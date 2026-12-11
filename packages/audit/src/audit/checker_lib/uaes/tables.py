@@ -21,8 +21,9 @@ from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, Evide
 from audit.engine.rule_engine import Cell, Decision, ReadAbort, RuleContext, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
+from audit.evidence import native_pdf_cells
 from audit.models import PdfBlock, PdfCell, PdfPage
-from audit.proofs import ClauseProof, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, PendingAll, PendingAny, PointOutcome, Undetermined, UnreadGap, Violated
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
@@ -102,6 +103,7 @@ class TableFacts:
     # PDF layouts. An address in one prepared sheet is not an address in another.
     _layouts: WeakKeyDictionary = field(default_factory=WeakKeyDictionary)
     _geometry: WeakKeyDictionary = field(default_factory=WeakKeyDictionary)
+    _pdf_cells: dict[str, dict[tuple[int, tuple[float, ...]], tuple[PdfCell, str]]] = field(default_factory=dict)
     related_reads: list[SourceCoverage] = field(default_factory=list)
     # The readable copy of each PDF read here, and the files with machine-transcribed pages this clause read
     # (version -> name in the basis; "" for this file).
@@ -221,7 +223,7 @@ class TableFacts:
             self.reads.include((place.source,))
         return str(place)
 
-    def cite(self, sheet: Any, row: int, column: int) -> EvidenceSource:
+    def cite(self, sheet: Any, row: int, column: int, *, read_original_text: bool = False) -> EvidenceSource:
         ws = getattr(sheet, "ws", sheet)
         version = self.scope.version_for_worksheet(ws)
         doc, _ = self.originals[version]
@@ -236,10 +238,59 @@ class TableFacts:
                 source = evidence_source(version, {"kind": "pdf_page", "page": page}, f"{TRANSCRIBED}{'' if value is None else value}", visual=True)
                 self.reads.include((source,))
                 return source
+            if version not in self._pdf_cells:
+                self._pdf_cells[version] = native_pdf_cells(doc.snapshot)
+            native = self._pdf_cells[version].get((page, tuple(bbox)))
             locator = {"kind": "pdf_region", "page": page, "bbox": bbox, "coordinate_system": "pdf_points_unrotated"}
+            if native and (read_original_text or " ".join(native[1].split()) == " ".join(str(value if value is not None else "").split())):
+                source = evidence_source(version, native[0], native[1])
+                self.reads.include((source,))
+                return source
+            if read_original_text:
+                import fitz
+
+                with fitz.open(doc.path) as document:
+                    original_page = document[page - 1]
+                    original_page.set_rotation(0)
+                    value = original_page.get_text(clip=fitz.Rect(bbox))
         source = evidence_source(version, locator, value)
         self.reads.include((source,))
         return source
+
+    def _transcription_proof(self, proof: ClauseProof, branch: str = "scan") -> ClauseProof:
+        """Keep each conclusion tied to the transcribed cells that actually support it."""
+        pending = proof.fact_evaluation
+        if isinstance(pending, (PendingAll, PendingAny)):
+            branches = tuple(self._transcription_proof(child, f"{branch}-{i}") for i, child in enumerate(pending.branches))
+            if branches == pending.branches:
+                return proof
+            composed = pending.compose(branches)
+            return proof.model_copy(update={"outcomes": composed.outcomes, "scope": composed.scope, "fact_questions": composed.fact_questions, "fact_evaluation": composed.fact_evaluation})
+
+        outcomes: list[PointOutcome] = []
+        for index, outcome in enumerate(proof.outcomes):
+            if isinstance(outcome, Undetermined):
+                outcomes.append(outcome)
+                continue
+            point = ClauseProof(outcomes=(outcome,))
+            reason = point.derive_reason()
+            cited: list[EvidenceSource] = []
+            pages: dict[str, set[int]] = {}
+            for source in point.cited_sources():
+                if not isinstance(source.locator, (PdfPage, PdfBlock, PdfCell)) or source.file_version_id not in self._transcribed:
+                    continue
+                page = self._readable[source.file_version_id][1].page(source.locator.page)
+                if page and page.unreadable and (UNREADABLE in source.excerpt or UNREADABLE in reason):
+                    pages.setdefault(source.file_version_id, set()).add(page.page)
+                    cited.append(source)
+            if not cited:
+                outcomes.append(outcome)
+                continue
+            where = "；".join(f"{self._where(version)}第{page_span(sorted(numbers))}页" for version, numbers in pages.items())
+            point_id = outcome.defect.point_id if isinstance(outcome, Violated) else f"{branch}-unreadable-{index}"
+            gap = UnreadGap(point_id=point_id, scope_label=f"{where}扫描页", reason=f"有看不清的格（机器两次转写不一致），需对照原件。程序读到的情况：{reason}", sources=tuple(cited))
+            outcomes.append(Undetermined(gap=gap))
+        return proof.model_copy(update={"outcomes": tuple(outcomes)})
 
     def finish_proof(self, proof: ClauseProof, *, priority: str | None = None) -> PreparedProof:
         evidence = self.reads.evidence
@@ -257,31 +308,7 @@ class TableFacts:
             gap = UnreadGap(point_id="table-conversion-limitation", scope_label="原件表格转换", reason=self.limitation, sources=proof.cited_sources()[:5])
             proof = proof.model_copy(update={"outcomes": (Undetermined(gap=gap),)})
         if self._transcribed:
-            reason_text = proof.derive_reason()
-            violated_sources = tuple(source for outcome in proof.outcomes if isinstance(outcome, Violated) for source in ClauseProof(outcomes=(outcome,)).cited_sources())
-            ng_uses_unreadable = proof.status == "NG" and (UNREADABLE in reason_text or any(UNREADABLE in s.excerpt for s in violated_sources))
-            if proof.status == "PASS" or ng_uses_unreadable:
-                candidates = (*proof.cited_sources(), *evidence.sources) if proof.status == "PASS" else violated_sources
-                cited: dict[str, set[int]] = {}
-                unreadable_sources: list[EvidenceSource] = []
-                for source in candidates:
-                    if UNREADABLE in source.excerpt and source.file_version_id in self._transcribed and isinstance(source.locator, (PdfPage, PdfBlock, PdfCell)):
-                        cited.setdefault(source.file_version_id, set()).add(source.locator.page)
-                        if source not in unreadable_sources:
-                            unreadable_sources.append(source)
-                if not cited and UNREADABLE in reason_text:
-                    cited = {version: {page.page for page in self._readable[version][1].transcribed if page.unreadable} for version in self._transcribed}
-                    cited = {version: pages for version, pages in cited.items() if pages}
-                if cited or UNREADABLE in reason_text:
-                    where = "；".join(f"{self._where(version)}第{page_span(sorted(pages))}页" for version, pages in cited.items()) or "转写的"
-                    read = reason_text.strip()
-                    gap = UnreadGap(
-                        point_id="scanned-page-unreadable",
-                        scope_label=f"{where}扫描页",
-                        reason="有看不清的格（机器两次转写不一致），需对照原件" + (f"。程序读到的情况：{read}" if read else ""),
-                        sources=tuple(unreadable_sources),
-                    )
-                    proof = proof.model_copy(update={"outcomes": (Undetermined(gap=gap),)})
+            proof = self._transcription_proof(proof)
             notes = [f"{self._where(version)}第{page_span(self._readable[version][1].pages)}页是扫描页，内容由机器转写，请对照原件核实。" for version in self._transcribed]
             proof = proof.model_copy(update={"notes": (*proof.notes, *notes)})
             diagnostics.extend(EvidenceDiagnostic(code="scanned_page_transcribed", stage="visual", severity="info", message=text, blocks_pass=False) for text in notes)

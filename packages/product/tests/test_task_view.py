@@ -808,11 +808,13 @@ def test_public_finding_strips_schema_v2_proof_operands_and_redacts_hidden_cross
                 "sources": [target_src, auth_src],
                 "diagnostic_schema_version": "2",
                 "clause_proof": {"outcomes": []},
+                "fact_evaluation": {"description": "internal"},
+                "fact_questions": [{"when_false": {"field": "internal"}}],
                 "proof_points": [{"point_id": "part", "authority_value": "P-01"}],
             },
         },
     }
     narrow = public_finding(finding, {"target"}, full_round=False)
     narrow_sem = narrow["locator"]["semantic"]
-    assert "clause_proof" not in narrow_sem and "proof_points" not in narrow_sem
+    assert {"clause_proof", "proof_points", "fact_evaluation", "fact_questions"}.isdisjoint(narrow_sem)
     assert "P-01" not in str(narrow)

@@ -5,7 +5,8 @@ from pathlib import Path
 
 import fitz
 import pytest
-from audit.checker_core import ProofChecker
+from audit.checker_core import ProofChecker, proof_text_reader
+from audit.checker_lib.uaes.fmea import TABLES
 from audit.checkers.uaes.U07.checker import compare_row_values, cover_by_identity_and_keys, cover_by_keys, cover_by_number_and_name, require_citation_and_record
 from audit.checkers.uaes.U16.checker import compare_symbols, cover_groups, require_imprint, require_marks_and_legend
 from audit.contracts import AuditInput, GroupContextInput
@@ -161,6 +162,21 @@ def test_a_legend_is_not_an_operation_characteristic(tmp_path, symbol, expected)
     assert result.status == expected, result.suggestions
 
 
+def test_undecoded_operation_mark_is_a_read_gap(tmp_path):
+    rows = [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "=B3", "压接"], ["20", "○", "装配"], ["注释Notes", "K 关键工序"]]
+    result = checked(require_marks_and_legend, write_book(tmp_path / "formula.xlsx", ("过程流程图", rows)))
+    assert result.status == "UNABLE"
+    assert all(point.kind == "unread_gap" for point in result.proof.proof_points())
+    assert any(point.scope_label == "关键工序标记" for point in result.proof.proof_points())
+
+
+def test_unread_revision_field_cannot_prove_the_absence_of_an_input_or_record(tmp_path):
+    rows = [["版本号", "修改日期", "修改内容", "修改人"], ["B", "2026-04-17", "=A1", "郑"]]
+    result = checked(require_citation_and_record, write_book(tmp_path / "unknown.xlsx", ("变更履历", rows)))
+    assert result.status == "UNABLE"
+    assert all(point.kind == "unread_gap" for point in result.proof.proof_points())
+
+
 def test_unread_key_mark_layout_returns_a_proof_gap(tmp_path):
     path = write_book(tmp_path / "layout.xlsx", ("过程流程图", [["STP工序号", "过程描述"], ["10", "压接"]]))
     result = checked(require_marks_and_legend, path)
@@ -305,6 +321,23 @@ def test_native_pdf_selects_every_relevant_table_and_number(tmp_path, extra_tabl
     assert result.status == expected, result.suggestions
     if expected == "NG":
         assert any(s.excerpt == "研磨" and getattr(s.locator, "page", None) == 1 and getattr(s.locator, "region", ())[:2] == (175, 294) for s in result.evidence.sources)
+
+
+def test_native_pfmea_step_cites_each_operand_in_its_own_cell(tmp_path):
+    path = write_flow_pdf(tmp_path / "study.pdf", [["工序号", "项目/功能", "失效模式"], ["57", "压接", "端子脱出"], ["68", "研磨", "尺寸偏差"]])
+    doc = Original("study", path)
+    submission = AuditInput(audit_id="study", file_url=str(path))
+    with TABLES(doc, GroupContextInput(by_audit_id={"study": submission})) as (read, _finish):
+        steps, gaps = read.pdf_step_items()
+        assert not gaps
+        (item,) = steps["57"]
+        read.at(item, "工序号", "功能", "失效模式")
+        sources = read.facts.reads.sources
+        assert {s.excerpt.strip() for s in sources} == {"57", "压接", "端子脱出"}
+        assert len({s.locator for s in sources}) == 3
+        original_text = proof_text_reader({"study": path})
+        for source in sources:
+            assert original_text("study", source.locator).strip() == source.excerpt.strip()
 
 
 def test_native_pdf_cannot_cite_replaced_bytes_as_the_frozen_original(tmp_path):

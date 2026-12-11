@@ -8,7 +8,7 @@ from decimal import Decimal
 from math import prod
 from typing import Any
 
-from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, occurrence, sites
+from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, occurrence, sites
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.fmea import (
     _DATE,
@@ -19,6 +19,7 @@ from audit.checker_lib.uaes.fmea import (
     FORMATS,
     TABLES,
     Item,
+    PdfStepItem,
     Rows,
     _flat,
     _norm,
@@ -48,7 +49,8 @@ from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
 from audit.engine.rule_engine.context import unable as incomplete
 from audit.models import FileSpan
-from audit.proofs import ClauseProof, Defect, InBoundsExpect, Met, NonEmptyExpect, NotApplicable, PointOutcome, ReadScope, ScopeDefect, TargetDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import BoundsCriterion, ClauseProof, Defect, Met, NotApplicable, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.tools.audit_ir import Read, check_bounds
 from audit.tools.batch import original_name
 from audit.tools.compare import any_of, same_unique
 from audit.tools.relations import matching_rows
@@ -204,9 +206,9 @@ def _ranges(read: Rows, items: list[Item], *roles: str) -> tuple[EvidenceSource 
     return tuple(examined_range(read, sheet, lo, col, hi, col) for (_, col), (sheet, lo, hi) in intervals.items())
 
 
-def _record_site(read: Rows, item: Item, field: str) -> EvidenceSource | None:
-    if getattr(item, "locator", None):
-        return None
+def _record_site(read: Rows, item: Item | PdfStepItem, field: str) -> EvidenceSource | None:
+    if isinstance(item, PdfStepItem):
+        return item.sources.get(field)
     col = item.columns.get(field)
     if col is None:
         return None
@@ -253,40 +255,52 @@ def _require_citation_and_record(read: Rows) -> ClauseProof:
         gap = f"{vague}只写了笼统的经验表述，无法确定所指的具体问题、批次或产品，按无法辨识处理，不按“已引用”放行，需人工复核。"
 
     met: list[Met] = []
-    if basis and (lesson_sources := _read_sources(read)):
-        met.append(Met(witnesses=lesson_sources, summary=basis))
+    if basis:
+        if lesson_sources := _read_sources(read):
+            met.append(Met(witnesses=lesson_sources, summary=basis))
+        else:
+            basis, gap = None, "经验教训引用的原件位置未核实。"
 
     complete = False
     partial: list[str] = []
+    record_gap = ""
     for sheet, row, columns, values in read.adjacent_rows(ctx, pfmea.REVISION_FIELDS, content=lambda value: bool(meaningful(value))):
         shown = "；".join(f"{name}“{' '.join(str(value).split())}”" for name, value in values.items() if meaningful(value))
         where = f"“{sheet.title}”第{row}行（{shown}）"
         if all(meaningful(value) and not placeholder(value) for value in values.values()):
             witnesses = tuple(source for column in columns.values() if (source := cell_site(read, sheet, row, column)) is not None)
-            if not complete and witnesses:
+            if len(witnesses) == len(columns):
                 met.append(Met(witnesses=witnesses, summary=f"修改记录有效：{where}"))
-            complete = True
+                complete = True
+                record_gap = ""
+                break
+            record_gap = "修改记录所需字段未全部定位到原件"
         elif len(partial) < 3:
             partial.append(where)
-            for column in columns.values():
-                cell_site(read, sheet, row, column)
     pdf = read.doc.path.suffix.lower() == ".pdf"
-    record_gap = read.unreadable() if pdf and not complete else ""
+    if pdf and not complete:
+        record_gap = read.unreadable() or record_gap
     worksheets = ctx.workbook.worksheets if ctx.workbook else ()
     # A sheet longer or wider than the scanned extent was not read whole.
     truncated = any(sheet_extent(Sheet(ctx, ws)) != (ws.max_row, ws.max_column) for ws in worksheets)
-    searched = "转换出的表格行" if str(read.doc.path).lower().endswith(".pdf") else "" if truncated else "全部工作表的全部行"
-    scope = f"已检索{searched}，" if searched else ""
-    detail = f"（{scope}读到不完整的记录：{'；'.join(partial[:3])}）" if partial else f"（已检索{searched}）" if searched else ""
+    gaps = [reason for reason in (gap, f"{record_gap}，修改记录尚未读取，需人工复核。" if record_gap else "") if reason]
+    if not basis or not complete:
+        if truncated:
+            return _proof(read, gaps=(*gaps, "部分表格超出已读范围，需核对未读行列中的引用和修改记录。"), met=met)
+        if pdf:
+            return _proof(read, gaps=(*gaps, "PDF 表格外的页面文字未按修改记录格式检索，需核对其中的履历。"), met=met)
+        if any(getattr(ws, "_images", None) for ws in worksheets) or embedded_graphics(read.doc.path) is not False:
+            return _proof(read, gaps=(*gaps, "嵌入图片或图形内的文字未核对。"), met=met)
+    defects: list[Defect] = []
     coverage: list[EvidenceSource | None] = []
     # The citation is sought outside the failure table body only; the source names exactly those rows.
     searched_ranges: list[EvidenceSource | None] = []
-    if (not basis and not gap or not complete) and not truncated:
+    if not basis and not gap or not complete:
         failure_sheets = {id(sheet.ws) for sheet in Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE)} if ctx.workbook is not None and not basis and not gap else set()
         for ws in worksheets:
             sheet = Sheet(ctx, ws)
             height, width = sheet_extent(sheet)
-            coverage.append(examined_range(read, sheet, 1, 1, height, width))
+            coverage.append(checked_text_range(read, sheet, 1, 1, height, width))
             if basis or gap:
                 continue
             body = read.failure_body(sheet) if id(ws) in failure_sheets else range(0)
@@ -294,42 +308,36 @@ def _require_citation_and_record(read: Rows) -> ClauseProof:
                 searched_ranges.append(coverage[-1])
                 continue
             if body.start > 1:
-                searched_ranges.append(examined_range(read, sheet, 1, 1, body.start - 1, width))
+                searched_ranges.append(checked_text_range(read, sheet, 1, 1, body.start - 1, width))
             if body.stop <= height:
-                searched_ranges.append(examined_range(read, sheet, body.stop, 1, height, width))
-    # Pictures, text boxes, shapes and embedded objects were not read: no claim that every place was checked.
-    pictured = any(getattr(ws, "_images", None) for ws in worksheets) or embedded_graphics(read.doc.path) is not False
-    defects: list[Defect] = []
-    gaps = [reason for reason in (gap, f"{record_gap}，修改记录尚未读取，需人工复核。" if record_gap else "") if reason]
-    if truncated and (not basis or not complete):
-        gaps.append("部分表格超出已读范围，需核对未读行列中的引用和修改记录。")
-    else:
-        if not basis and not gap:
-            defects.append(
-                _failed_at(
-                    read,
-                    "lesson-citation",
-                    _LESSON,
-                    "在表头、附录、变更履历或修订说明中引用历史问题、客户抱怨、过往失效案例或类似产品问题，写明具体的问题、批次或产品",
-                    "表头、附录、变更履历和修订说明的已读文字中没有写明具体问题、批次或产品的经验教训",
-                    *searched_ranges,
-                )
+                searched_ranges.append(checked_text_range(read, sheet, body.stop, 1, height, width))
+    if not basis and not gap and (not searched_ranges or None in searched_ranges):
+        gaps.append("经验教训的检索区域含未读原件单元格，尚不能确认缺少引用。")
+    elif not basis and not gap:
+        defects.append(
+            _failed_at(
+                read,
+                "lesson-citation",
+                _LESSON,
+                "在表头、附录、变更履历或修订说明中引用历史问题、客户抱怨、过往失效案例或类似产品问题，写明具体的问题、批次或产品",
+                "表头、附录、变更履历和修订说明的已读文字中没有写明具体问题、批次或产品的经验教训",
+                *searched_ranges,
             )
-        if not complete and not record_gap:
-            defects.append(
-                _failed_at(
-                    read,
-                    "revision-record",
-                    _REVISION,
-                    "设修改记录或变更履历（独立工作表、末页表尾或表头履历块均可），至少一条记录同时写明版本号、修改日期、修改内容描述与修改人",
-                    ("转换出的表格中" if pdf else "") + "没有一条同时写明版本号、修改日期、修改内容描述与修改人的修改记录" + detail,
-                    *coverage,
-                )
+        )
+    if not complete and not record_gap and (not coverage or None in coverage):
+        gaps.append("修改记录的检索区域含未读原件单元格，尚不能确认缺少记录。")
+    elif not complete and not record_gap:
+        detail = f"（已检索全部工作表的全部行，读到不完整的记录：{'；'.join(partial)}）" if partial else "（已检索全部工作表的全部行）"
+        defects.append(
+            _failed_at(
+                read,
+                "revision-record",
+                _REVISION,
+                "设修改记录或变更履历（独立工作表、末页表尾或表头履历块均可），至少一条记录同时写明版本号、修改日期、修改内容描述与修改人",
+                "没有一条同时写明版本号、修改日期、修改内容描述与修改人的修改记录" + detail,
+                *coverage,
             )
-    if pdf and (not basis or not complete):
-        gaps.append("PDF 表格外的页面文字未按修改记录格式检索，需核对其中的履历。")
-    elif pictured and (not basis or not complete):
-        gaps.append("嵌入图片或图形内的文字未核对。")
+        )
     return _proof(read, defects=defects, gaps=gaps, met=met)
 
 
@@ -356,7 +364,10 @@ def design_evidence(text: str) -> bool | None:
     return next(iter(outcomes), False)
 
 
-@clause("PFMEA:2", title="S/O/D评分合理性七项", formats=FORMATS, read=TABLES)
+_INITIAL_SCORE = BoundsCriterion(unit="分", lower=Decimal(1), upper=Decimal(10), integer_only=True, require_number=True)
+
+
+@clause("PFMEA:2", title="S/O/D评分合理性七项", formats=FORMATS, read=TABLES, field_criteria={f"初始{letter}": _INITIAL_SCORE for letter in _SCORES.values()})
 def compare_row_values(read: Rows) -> ClauseProof:
     return _check_with_read_gaps(read, _compare_row_values)
 
@@ -371,7 +382,14 @@ def _compare_row_values(read: Rows) -> ClauseProof:
     middle_occurrence: list[str] = []
 
     points: list[Defect] = []
+    score_proofs: list[ClauseProof] = []
     all_scored = True
+
+    def check_score(source: EvidenceSource, label: str, where: str, quote: str) -> bool:
+        check = check_bounds(Read(source.excerpt, source), _INITIAL_SCORE, point_id=f"{where}/score-{label}", field=f"初始{label}", rule_quote=quote)
+        score_proofs.append(check)
+        points.extend(outcome.defect for outcome in check.outcomes if isinstance(outcome, Violated))
+        return check.status == "PASS"
 
     def fail(kind: str, code: str, requirement: str, observation: str, *sources: EvidenceSource | None) -> None:
         points.append(_failed_at(read, code, _SCORE_RULES[kind], requirement, observation, *sources))
@@ -400,7 +418,7 @@ def _compare_row_values(read: Rows) -> ClauseProof:
                 read.at(item, name)
                 source = cell_site(read, sheet, item.row, column)
                 if source is not None and source.file_version_id == read.doc.file_version_id and not source.excerpt.strip():
-                    points.append(TargetDefect(point_id=occurrence(f"score-{letter}", (source,)), field=f"初始{letter}", source=source, expect=NonEmptyExpect(), rule_quote=_CAUSE_SCORES))
+                    check_score(source, letter, where, _CAUSE_SCORES)
                 else:
                     points.append(_failed_at(read, f"score-{letter}:{where}", _CAUSE_SCORES, f"填写初始{letter}", f"{where}初始{letter}为空白", source, _record_site(read, item, "失效起因")))
                 continue
@@ -415,26 +433,21 @@ def _compare_row_values(read: Rows) -> ClauseProof:
                     _record_site(read, item, "失效起因"),
                 )
                 continue
-            number = read.integer(value) if value else None
-            if value and (number is None or not 1 <= number <= 10):
-                if raw is None or not str(raw).strip():
-                    # Carried over from an earlier row, which reports it; this row's own cell is blank.
-                    all_scored = False
-                    continue
+            if not value:
+                continue
+            number = read.integer(value)
+            if raw is not None and str(raw).strip():
                 if str(read.doc.path).lower().endswith(".pdf") and re.fullmatch(r"\d+(\s+\d+)+", value):
                     gaps.append(f"{where}{letter}读出“{' '.join(value.split())}”，一格中有多个数字，未能确定本行评分")
                     continue
-                read.at(item, name)
                 source = _record_site(read, item, name)
-                expect = InBoundsExpect(value=Decimal(number), unit="分", lower=Decimal(1), upper=Decimal(10)) if number is not None else None
-                if source is not None and source.file_version_id == read.doc.file_version_id and expect is not None and expect.is_violated_by(source.excerpt.strip()):
-                    points.append(
-                        TargetDefect(point_id=occurrence(f"score-{letter}", (source,)), field=f"初始{letter}", source=source, actual=source.excerpt.strip(), expect=expect, rule_quote=_SCORED)
-                    )
-                else:
-                    fail("1", f"score-{letter}:{where}", f"初始{letter}填 1～10 的整数", f"{where}初始{letter}写的是“{value}”", source)
-                continue
-            if number is not None:
+                if source is None:
+                    gaps.append(f"{where}未能将初始{letter}评分定位到原件")
+                    continue
+                if not check_score(source, letter, where, _SCORED):
+                    continue
+            # A carried score was checked at the earlier row where it was written.
+            if number is not None and _INITIAL_SCORE.accepts(str(number)):
                 scores[name] = number
         if len(scores) < 3:
             all_scored = False  # The score-dependent checks could not run for this row.
@@ -655,7 +668,9 @@ def _compare_row_values(read: Rows) -> ClauseProof:
         f"已核对{len(deferred_descriptions)}个S/O/D齐全的失效项：均为1～10的整数，{blanks}；未触发严重度与后果、O与预防控制、D与探测控制的倒挂线"
         f"（描述与评分无矛盾）；失效模式、失效起因与控制都相同的行评分一致；{basis}；{closure}。"
     )
-    return _proof(read, defects=points, gaps=gaps, summary=summary, notes=(reminders,))
+    proof = _proof(read, defects=points, gaps=gaps, summary=summary, notes=(reminders,))
+    witnesses = tuple(outcome for item in score_proofs for outcome in item.outcomes if isinstance(outcome, Met))
+    return proof.model_copy(update={"target_checks": tuple(check for item in score_proofs for check in item.target_checks), "outcomes": (*proof.outcomes, *witnesses)})
 
 
 @clause("PFMEA:3", title="按同项目同物料范围核对特殊特性", formats=FORMATS, read=TABLES)
@@ -916,7 +931,7 @@ def _cover_by_number_and_name(read: Rows) -> ClauseProof:
         raise incomplete(f"过程流程图{'、'.join(pfd_gaps)}的工序未能读取，需人工复核。")
     pfmea_gaps: list[str] = []
     items = read.items(ctx)
-    steps: dict[str, list[Item]] = {}
+    steps: dict[str, list[Item | PdfStepItem]] = {}
     unnumbered: list[Item] = []
     step_columns = []
     for sheet in {id(item.sheet.ws): item.sheet for item in items}.values():
@@ -927,17 +942,17 @@ def _cover_by_number_and_name(read: Rows) -> ClauseProof:
         current: tuple[str, ...] = ()
         sheet_items = [entry for entry in items if entry.sheet.ws is sheet.ws]
         step_columns.append((sheet, min(entry.row for entry in sheet_items), column, max(entry.row for entry in sheet_items)))
-        for item in sheet_items:
-            raw = read.raw(sheet, item.row, column)
+        for sheet_item in sheet_items:
+            raw = read.raw(sheet, sheet_item.row, column)
             text = "" if raw is None else str(raw).strip()
             if text:
                 current = step_ids(text)
                 if not current:
-                    pfmea_gaps.append(f"{item.where()}的工序号未读清")
+                    pfmea_gaps.append(f"{sheet_item.where()}的工序号未读清")
             if not current:
-                unnumbered.append(item)
+                unnumbered.append(sheet_item)
             for step_id in current:
-                steps.setdefault(step_id, []).append(item)
+                steps.setdefault(step_id, []).append(sheet_item)
     pages_unread = False
     if str(read.doc.path).lower().endswith(".pdf"):
         native, pages = read.pdf_step_items()
@@ -959,13 +974,6 @@ def _cover_by_number_and_name(read: Rows) -> ClauseProof:
         for number in step_ids(written):
             described.setdefault(number, []).append(description)
 
-    def record(item: Item, witness: str) -> str:
-        if locator := getattr(item, "locator", None):
-            version = str((read.target.file_metadata or {}).get("file_version_id") or read.target.audit_id)
-            read.facts.reads.record(locator, witness, version)
-            return item.where()
-        return read.at(item, "功能", "失效模式", "失效起因", "预防控制", "探测控制")
-
     for written, description, name, characteristic in operations:
         only_moves = movement_only(description)
         # One PFD cell may number several operations ("7 8 9"): each number is an operation of its own.
@@ -986,7 +994,7 @@ def _cover_by_number_and_name(read: Rows) -> ClauseProof:
             proof = next(((item, witness) for item in analyzed if (witness := match_same_operation(read, description, characteristic, item))), None)
             if proof:
                 item, witness = proof
-                where = record(item, witness)
+                where = read.at(item, "工序号", "功能", "失效模式", "失效起因", "预防控制", "探测控制")
                 covered += 1
                 same_numbered += 1
                 if not operation_labels(description) & operation_labels(item.values.get("功能", "")):
@@ -999,7 +1007,7 @@ def _cover_by_number_and_name(read: Rows) -> ClauseProof:
             elsewhere = next(((item, witness) for item in candidates if (witness := same_named_operation(description, item))), None)
             if elsewhere:
                 item, witness = elsewhere
-                where = record(item, witness)
+                where = read.at(item, "工序号", "功能", "失效模式", "失效起因", "预防控制", "探测控制")
                 covered += 1
                 renumbered.append(f"PFD工序{step}“{description}”对应PFMEA工序{step_of[id(item)]}（{where}{witness}）")
                 continue
@@ -1072,7 +1080,7 @@ def temporary_storage(description: str) -> bool:
     return bool(re.search(r"暂存|临时(?:存放|存储|放置)|temporary\s*storage", description, re.I)) and not re.search(r"成品|finished", description, re.I)
 
 
-def same_named_operation(description: str, item: Item) -> str | None:
+def same_named_operation(description: str, item: Item | PdfStepItem) -> str | None:
     """The same process under another number: the same name (or a confirmed alias) and a substantive failure mode."""
     function, mode = item.values.get("功能", ""), item.values.get("失效模式", "")
     if not substantive(mode):
@@ -1082,7 +1090,7 @@ def same_named_operation(description: str, item: Item) -> str | None:
     return None
 
 
-def match_same_operation(read: Rows, description: str, characteristic: str, item: Item) -> str | None:
+def match_same_operation(read: Rows, description: str, characteristic: str, item: Item | PdfStepItem) -> str | None:
     """The same-number row must show both a matching operation and a substantive failure mode."""
     if not substantive(mode := item.values.get("失效模式", "")):
         return None
@@ -1091,10 +1099,11 @@ def match_same_operation(read: Rows, description: str, characteristic: str, item
     function = item.values.get("功能", "")
     if confirmed_same_operation(description, function):
         return f"PFMEA“{' '.join(function.split())}”与PFD“{' '.join(description.split())}”经确认为同一工序，同行失效模式“{mode}”"
-    named, column = read.recorded_operation(item)
-    if column is not None and operation_labels(named) & operation_labels(description):
-        read.cite(item.sheet, item.row, column)
-        return f"PFMEA工序名称“{named}”，同行失效模式“{mode}”"
+    if isinstance(item, Item):
+        named, column = read.recorded_operation(item)
+        if column is not None and operation_labels(named) & operation_labels(description):
+            read.cite(item.sheet, item.row, column)
+            return f"PFMEA工序名称“{named}”，同行失效模式“{mode}”"
     return action_failure_witness(description, function, mode)
 
 

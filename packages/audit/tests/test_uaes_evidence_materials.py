@@ -1,7 +1,7 @@
 """U04 findings cite the material list cells their basis names; the verdict and the basis stay as they were."""
 
 import pytest
-from audit.checker_core import ProofChecker
+from audit.checker_core import ProofChecker, proof_text_reader
 from audit.checkers.uaes.U04.checker import clause_1
 from audit.presets import customer_presets
 from audit.proofs import ConflictDefect, Met, NonEmptyExpect, NotApplicable, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
@@ -41,6 +41,37 @@ def _check(tmp_path, rows):
 
 def _cited(result):
     return [source.locator.cell for source in (result.evidence.sources if result.evidence else ()) if source.locator.kind == "xlsx_cell"]
+
+
+def test_embedded_picture_can_fill_its_own_field_but_does_not_prove_an_adjacent_cell_is_blank(tmp_path):
+    from openpyxl.drawing.image import Image
+    from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, TwoCellAnchor
+    from PIL import Image as Picture
+
+    path = tmp_path / "material.xlsx"
+    picture = tmp_path / "part.png"
+    Picture.new("RGB", (40, 20), "gray").save(picture)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "材料及分供方清单"
+    sheet.append(["UAES项目编号：", "P1", None, None, "=42"])
+    sheet.append(["序号", "零件可视图", "材料名称和材料牌号", "供应商", "材料重量"])
+    sheet.append([1, None, None, "已填写", None])
+    image = Image(picture)
+    image.anchor = TwoCellAnchor(_from=AnchorMarker(col=1, row=2), to=AnchorMarker(col=3, row=3))
+    sheet.add_image(image)
+    book.save(path)
+    book.close()
+
+    result = clause_1(path)
+    checked = ProofChecker.verify_clause_proof(result.proof, target_version=path.name, allowed_versions={path.name}, rule_text=rule_text("MSL:1"), text_reader=proof_text_reader({path.name: path}))
+    assert checked.ok, checked.errors
+    assert result.status == "NG"
+    points = result.proof.proof_points()
+    assert any(isinstance(point, UnreadGap) and "检索区域未读全" in point.reason for point in points)
+    assert any(isinstance(point, UnreadGap) and "材料名称和材料牌号" in point.reason for point in points)
+    assert {point.source.locator.cell for point in points if isinstance(point, TargetDefect)} == {"E3"}
+    assert any(source.kind == "visual" and source.locator.cell == "B3" for source in result.proof.cited_sources())
 
 
 def test_empty_fields_cite_their_cells(tmp_path):

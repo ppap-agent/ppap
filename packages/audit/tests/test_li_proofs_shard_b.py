@@ -15,7 +15,7 @@ import pytest
 from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.checker_lib.li.proof_shard_b import frozen_rule
-from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, GroupContextInput, RuleInput
+from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from documents.contracts import ConversionArtifact
@@ -322,15 +322,16 @@ def converted(monkeypatch, tmp_path):
             return ConversionArtifact(success=False, diagnostics={"error_code": target})
         out = tmp_path / f"converted-{next(counter)}.xlsx"
         holder["workbook"]().save(out)
-        return ConversionArtifact(success=True, xlsx_path=str(out), strategy_used="mock_pdf", temp_files=[str(out)])
+        return ConversionArtifact(success=True, xlsx_path=str(out), strategy_used="mock_pdf", cell_regions=holder.get("cell_regions", {}), temp_files=[str(out)])
 
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     return holder
 
 
-def test_a_converted_pdf_is_read_like_a_workbook_and_cited_by_page(tmp_path, converted):
+def test_a_converted_pdf_is_read_like_a_workbook_and_cited_by_page(tmp_path, converted, native_table_pdf):
     converted["workbook"] = lambda: dvp([dvp_row(试验报告编号=None)])
-    path = pdf_with_text(tmp_path / "dvp.pdf", "零部件设计验证计划和报告 DVP&R 序号 试验报告编号")
+    path = tmp_path / "dvp.pdf"
+    converted["cell_regions"] = {0: native_table_pdf(path, converted["workbook"]().active.values)}
 
     item = run(clause_of("L02", 7), path)
 
@@ -496,9 +497,12 @@ def dpvr_pdf(tmp_path: Path, text: str, converted: dict[str, Any], workbook: Wor
     return pdf_with_text(tmp_path / "report.pdf", text)
 
 
-def test_dpvr_pdf_part_or_order_number_is_not_a_report_number(tmp_path, converted):
+def test_dpvr_pdf_part_or_order_number_is_not_a_report_number(tmp_path, converted, native_table_pdf):
     workbook = dpvr(number=None)
-    path = dpvr_pdf(tmp_path, "订单编号 Purchase\n样品编号 NJ23C80003", converted, workbook)
+    path = tmp_path / "report.pdf"
+    workbook.active.append(["订单编号 Purchase", "样品编号 NJ23C80003"])
+    converted["workbook"] = lambda: workbook
+    converted["cell_regions"] = {0: native_table_pdf(path, workbook.active.values)}
 
     assert run(clause_of("L03", 1), path).status == "NG"
 
@@ -779,41 +783,61 @@ def test_the_formal_conclusion_not_an_earlier_mention_is_required(tmp_path):
     assert item.status == "NG" and "结论" in item.suggestions
 
 
-def test_an_unconfirmed_fixture_pdf_is_read_as_located_visual_facts(tmp_path, converted, monkeypatch):
-    path = pdf_with_text(tmp_path / "fixture.pdf", "检具认可报告 所附文件")
+@pytest.mark.parametrize("company,leaf", [("li", "L09"), ("nio", "N11")])
+@pytest.mark.parametrize("number", [1, 3])
+@pytest.mark.parametrize("ok,located,expected", [(True, True, "PASS"), (False, True, "NG"), (True, False, "UNABLE"), (False, False, "UNABLE")])
+def test_fixture_pdf_requires_the_witness_for_the_decisive_field(tmp_path, converted, monkeypatch, company, leaf, number, ok, located, expected):
+    from audit.presets import preset_rule
+    from documents.diagnostic_actions import project_diagnostic_actions
+
+    path = pdf_with_text(tmp_path / "fixture.pdf", "检具清单 检具认可报告 所附文件")
     converted["error"] = "native_table_unconfirmed"
+    decisive = "fixture_numbered_cells_filled" if number == 1 else "fixture_conclusion_present"
+    supplier_fix = "检具清单" if number == 1 else "结论"
+    locations = {}
 
-    def result(status: str):
-        def fake(agent, index, *, attachments):
-            from audit.contracts import EvidenceSource
-            from audit.models import PdfPage
+    def read(item, fields, witness, **options):
+        facts = {field: field != "fixture_conclusion_is_na" for field in fields}
+        facts[decisive] = ok
+        for i, (field, value) in enumerate(facts.items()):
+            if field == decisive and not located:
+                continue
+            bounds = (10, 10 + 10 * i, 60, 20 + 10 * i)
+            locations[field] = bounds
+            witness({"kind": "pdf_page", "page": 1, "region": bounds, "fact": field, "coverage": "complete", "observed_value": value}, field, visual=True)
+        return facts
 
-            evidence = AuditEvidence(
-                required="structure_or_visual",
-                used="visual",
-                source_format="pdf",
-                prepared_format="pdf",
-                sources=(EvidenceSource(file_version_id="target", kind="visual", locator=PdfPage(page=1, region=(10, 10, 80, 80)), excerpt=""),),
-            )
-            return AuditResultItem(classification="原件图形检查", item="x", priority="P0", status=status, suggestions=f"{status}:{'附件' if attachments else '完整'}", evidence=evidence)
-
-        return fake
-
-    for status in ("PASS", "NG", "UNABLE"):
-        monkeypatch.setattr("audit.engine.checkers.document_visual_checks.fixture_visual_check", result(status))
-        assert run(clause_of("L09", 1), path).status == status
-        assert run(clause_of("L09", 3), path).status == status
-    assert run(clause_of("L09", 2), path).status == "UNABLE"
+    monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", read)
+    clause = getattr(importlib.import_module(f"audit.checkers.{company}.{leaf}.checker"), f"clause_{number}")
+    text = next(row.text for row in preset_rule("理想" if company == "li" else "蔚来", leaf).clauses if row.id == clause.identifier)
+    item = run(clause, path, rule_text=text)
+    assert item.status == expected
+    points = item.proof.proof_points()
+    defects = [p for p in points if p.kind == "scope_defect"]
+    semantic = {"diagnostic_schema_version": "2", "proof_points": [p.model_dump(mode="json") for p in points], "clause_id": clause.identifier}
+    check = {"finding": {"status": item.status, "locator": {"semantic": semantic}}, "evidence": [s.model_dump(mode="json") for s in item.evidence.sources]}
+    actions = project_diagnostic_actions(check, visible_file_ids={"target"}, target_file_version_id="target")
+    if expected == "NG":
+        assert [action["kind"] for action in actions] == ["scope_defect"]
+        (defect,) = defects
+        assert supplier_fix in defect.observation
+        assert locations[decisive] in {s.locator.region for s in defect.sources}
+        assert all(s.kind == "visual" and s.file_version_id == "target" for s in defect.sources)
+    else:
+        assert not defects
+        assert all(action["action_kind"] == "reread" for action in actions)
+        if located:
+            assert locations[decisive] in {s.locator.region for s in item.proof.cited_sources()}
 
 
 def test_a_visual_technical_failure_is_an_execution_error(tmp_path, converted, monkeypatch):
-    path = pdf_with_text(tmp_path / "fixture.pdf", "检具认可报告")
+    path = pdf_with_text(tmp_path / "fixture.pdf", "检具清单 检具认可报告 所附文件")
     converted["error"] = "native_table_unconfirmed"
-    monkeypatch.setattr(
-        "audit.engine.checkers.document_visual_checks.fixture_visual_check",
-        lambda agent, index, *, attachments: AuditResultItem(classification="x", item="x", priority="P0", status="ERR", suggestions="原件图形读取发生技术错误，未作业务判断。"),
-    )
 
+    def fail(*args, **kwargs):
+        raise RuntimeError("service failed")
+
+    monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", fail)
     assert run(clause_of("L09", 1), path).status == "ERR"
 
 

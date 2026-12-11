@@ -21,8 +21,8 @@ from audit.customer_leaves import leaf_rules
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, PointOutcome, ReadScope, TargetCheckpoint, bound_value, is_blank_token
-from audit.tools.audit_ir import RawFact, Read, Unread, check_in_bounds
+from audit.proofs import ClauseProof, PointOutcome, ReadScope, TargetCheckpoint, is_blank_token
+from audit.tools.audit_ir import RawFact, Read, Unread
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     DocxTableContract,
@@ -32,7 +32,6 @@ from audit.tools.carrier_proofs import (
     open_carrier_workbook,
     undetermined_unread,
     unique_point_id,
-    violated_in_bounds,
     violated_in_set,
     violated_non_empty,
     violated_scope,
@@ -43,8 +42,6 @@ from audit.tools.scan_transcription import UNREADABLE
 
 WORKBOOK_BLANKS = ("none", "nan")
 MEASUREMENT_BLANKS = ("none", "null")
-SUPPLIER_PART_BLANKS = ("/", "-", "—", "－", "none", "nan", "na")
-SUPPLIER_MATERIAL_BLANKS = ("-", "—", "－", "none", "null")
 EQUIPMENT_BLANKS = (*WORKBOOK_BLANKS, "na")
 
 MEASUREMENT_SHEETS = ("主表", "主数据页", "尺寸检验报告", "pointlist", "datum", "gap&flush", "hole&slot", "surface", "trim", "subdatum", "mothersheet", "测量报告")
@@ -61,16 +58,6 @@ COVER_FIELDS = {
 
 SUPPLIER_SHEETS = ("主表", "清单", "总成", "电机")
 SUPPLIER_EXCLUDE = ("更新履历", "修订历史", "版本", "说明", "template", "模板", "备注")
-SUPPLIER_STOP = (
-    "注：",
-    "note:",
-    "供应商负责工程师签字",
-    "理想汽车材料工程师签字",
-    "supplier authorized signature",
-    "material engineer signature",
-    "design engineer signature",
-    "ptc engineer signature",
-)
 SUPPLIER_MATERIAL_FIELDS = ("材料执行标准", "材料类型", "材料牌号", "材料规格/尺寸", "材料供应商名称", "通过何种质量管理体系认证")
 SUPPLIER_STATUS_FIELDS = ("自制", "外协-国产", "外协-进口", "领用件")
 
@@ -305,6 +292,7 @@ def read_table(
     exact: Collection[str] = (),
     inherit: Sequence[str] = (),
     stop: Sequence[str] = (),
+    header_only: bool = False,
 ) -> ScannedTable:
     columns = {role: ColumnBindSpec(names, exact=role in exact) for role, names in aliases.items()}
     # Try a two-line heading as well as an ordinary header. Prefer the
@@ -318,6 +306,7 @@ def read_table(
             required_columns=required,
             header_max_row=max_header_row,
             header_band=band,
+            header_only=header_only,
             max_cols=max_col,
             inherit_merged=inherit,
             stop_tokens=stop,
@@ -442,48 +431,6 @@ class ClauseEvidence:
             self.outcomes.append(
                 violated_in_set(self.carrier, point_id=unique_point_id(self._ids, field), field=field, source=fact.source, allowed=allowed, case_insensitive=case_insensitive, rule_text=self.rule_text)
             )
-
-    def bounds(
-        self,
-        field: str,
-        fact: Read[object],
-        value: Decimal,
-        low: Decimal | None,
-        high: Decimal | None,
-        *,
-        lower_inclusive: bool = True,
-        observation: str | None = None,
-        requirement: str | None = None,
-        basis: Sequence[EvidenceSource] = (),
-    ) -> None:
-        source = self.carrier.translate_source(fact.source)
-        if not basis and isinstance(source.locator, ExcelCell) and bound_value(source.excerpt, "原值") == value:
-            proof = check_in_bounds(
-                Read(source.excerpt, source), point_id=unique_point_id(self._ids, field), field=field, rule_quote=self.rule_text, unit="原值", lower=low, upper=high, lower_inclusive=lower_inclusive
-            )
-            self.outcomes.extend(proof.outcomes)
-            self.target_checks.extend(proof.target_checks)
-            return
-        if (low is None or value > low or lower_inclusive and value == low) and (high is None or value <= high):
-            self.met(fact.source, *basis)
-            return
-        self.outcomes.append(
-            violated_in_bounds(
-                self.carrier,
-                point_id=unique_point_id(self._ids, field),
-                field=field,
-                source=fact.source,
-                value=value,
-                unit="原值",
-                lower=low,
-                upper=high,
-                lower_inclusive=lower_inclusive,
-                rule_text=self.rule_text,
-                unit_sources=basis,
-                requirement=requirement,
-                observation=observation,
-            )
-        )
 
 
 def check_workbook(

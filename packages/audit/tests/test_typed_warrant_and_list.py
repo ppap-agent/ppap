@@ -115,6 +115,39 @@ def warrant(tmp_path, *lines):
     return Original("W", path)
 
 
+@pytest.mark.parametrize(("psw_part", "record_status", "coverage_status"), [("CAP-401", "PASS", "NA"), ("CAP-402", "UNABLE", "NG")])
+def test_mixed_list_uses_customer_part_on_warrant_to_resolve_its_scope(tmp_path, psw_part, record_status, coverage_status):
+    target = Original(
+        "list",
+        workbook(
+            tmp_path / "list.xlsx",
+            "产品特殊特性清单",
+            [
+                ("零件号", "编号", "特性名称", "规格/公差", "分类"),
+                ("CAP-401", 1, "直径", "5±0.2", "CC"),
+                ("CAP-402", 2, "宽度", "2±0.1", "SC"),
+            ],
+        ),
+    )
+    plan = AuditInput(audit_id="plan", file_url=str(workbook(tmp_path / "plan.xlsx", "Control Plan", [("零件号", "CAP-401")])))
+    doc = warrant(tmp_path, f"Customer Part Number: {psw_part}", "Drawing Number: CAP-999")
+    psw_file = AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path))
+    group = submit(target, plan, "控制计划")
+    group.by_audit_id[psw_file.audit_id] = psw_file
+    group.by_doc_type["零件提交保证书"] = [psw_file]
+
+    records = scl.required_record_fields(target, group)
+    checked_proof(records, target, plan, psw_file)
+    assert records.status == record_status
+    coverage = scl.reciprocal_coverage(target, group)
+    proof = checked_proof(coverage, target, plan, psw_file)
+    assert coverage.status == coverage_status
+    if coverage_status == "NG":
+        point = next(point for point in proof.proof_points() if point.point_id == "own-part")
+        assert {source.file_version_id for source in point.sources} >= {"plan", "W"}
+        assert any(psw_part in source.excerpt for source in point.sources if source.file_version_id == "W")
+
+
 def test_mismatched_psw_name_is_located_at_both_original_values_without_guessing_which_to_fix(tmp_path):
     doc = warrant(tmp_path, "Customer Part Number: X-17", "Part Name: Valve")
     plan = AuditInput(audit_id="CP", file_url=str(workbook(tmp_path / "plan.xlsx", "购买件计划", [("零件号", "X-17"), ("零件名称", "Housing"), ("工序名称", "产品特性")])))
@@ -307,5 +340,5 @@ def test_native_list_with_embedded_objects_keeps_verifiable_ranges_and_its_quest
     proof = checked_proof(records, doc)
     (question,) = proof.fact_questions
     assert question.field == "part-rows"
-    assert question.locator["kind"] == "xlsx_range"
-    assert all(source.locator.model_dump(mode="json") != question.locator for source in proof.cited_sources())
+    assert question.locator.kind == "xlsx_range"
+    assert all(source.locator != question.locator for source in proof.cited_sources())
