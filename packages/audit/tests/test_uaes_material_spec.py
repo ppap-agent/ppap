@@ -1,11 +1,36 @@
 """Check a material specification with the original records that establish its verdict."""
 
+from pathlib import Path
+
 import fitz
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U10.checker import required_mark_and_agreement
 from audit.contracts import AuditInput, GroupContextInput
+from audit.evidence import resolve
+from audit.presets import preset_rule
+from audit.proofs import ClauseProof, ConflictDefect, NotApplicable, ScopeDefect, UnreadGap
+from documents.original import Original
 from docx import Document
 from openpyxl import Workbook
+
+
+def verified(result, target, **peers):
+    proof = result.proof
+    assert isinstance(proof, ClauseProof)
+    assert proof.status == result.status
+    assert proof.cited_sources() == result.evidence.sources
+    rule_text = next(clause.text for clause in preset_rule("UAES", "U10").clauses if clause.id == result.clause_id)
+
+    originals = {target.name: target, **peers}
+
+    def original_text(version, locator):
+        observed = resolve(Original(version, originals[version]).snapshot, locator)
+        return "\n".join(observed.values) if observed.known else None
+
+    checked = ProofChecker.verify_clause_proof(proof, target_version=target.name, allowed_versions={target.name, *peers}, rule_text=rule_text, text_reader=original_text)
+    assert checked.ok, checked.errors
+    return proof
 
 
 @pytest.fixture
@@ -28,6 +53,7 @@ def specification(tmp_path, monkeypatch):
 def check(specification, drawing):
     reference = AuditInput(audit_id="drawing-version", file_url=str(drawing))
     result = required_mark_and_agreement(specification, GroupContextInput(by_doc_type={"图纸": [reference]}))
+    verified(result, specification, **{"drawing-version": drawing})
     sources = [({**item.locator.model_dump(mode="json"), "file_version_id": item.file_version_id}, item.excerpt) for item in result.evidence.sources]
     assert result.checks_performed == len(sources)
     spec_fields = [(loc["paragraph"], text) for loc, text in sources if loc["file_version_id"] == specification.name and loc["kind"] == "docx_paragraph" and text in {"AA", "STD 1"}]
@@ -35,7 +61,7 @@ def check(specification, drawing):
     return result, [(loc, text) for loc, text in sources if loc["file_version_id"] == "drawing-version"]
 
 
-@pytest.mark.parametrize(("grade", "expected"), [("AA", "PASS"), ("BB", "NG")])
+@pytest.mark.parametrize(("grade", "expected"), [("AA", "PASS"), ("BB", "NG"), ("ＢＢ", "NG")])
 def test_two_word_originals_cite_both_records(specification, tmp_path, grade, expected):
     path = tmp_path / "图纸.docx"
     drawing = Document()
@@ -46,12 +72,12 @@ def test_two_word_originals_cite_both_records(specification, tmp_path, grade, ex
     assert (result.status, result.checks_performed) == (expected, 5)
     assert [(loc["paragraph"], text) for loc, text in sources] == [(1, grade), (2, "STD 1")]
     if expected == "NG":
-        (point,) = result.diagnostic_points
-        assert (point.kind, point.expected, point.actual) == ("mismatch", "AA", "BB")
-        assert [(source.file_version_id, source.locator.paragraph) for source in point.sources] == [(specification.name, 2), ("drawing-version", 1)]
-        assert result.diagnostic_complete
+        (point,) = result.proof.proof_points()
+        assert isinstance(point, ConflictDefect)
+        assert (point.left_value, point.right_value) == ("AA", grade)
+        assert [(source.file_version_id, source.locator.paragraph) for source in (point.left_source, point.right_source)] == [(specification.name, 2), ("drawing-version", 1)]
     else:
-        assert not result.diagnostic_points
+        assert not result.proof.proof_points()
 
 
 def test_combined_field_cites_its_value_cell(specification, tmp_path):
@@ -99,7 +125,10 @@ def test_drawing_title_cites_the_rendered_region(specification, tmp_path, monkey
 
 def test_no_counterpart_leaves_grade_check_inapplicable(specification):
     result = required_mark_and_agreement(specification)
-    assert (result.status, result.checks_performed) == ("NA", 1)
+    assert (result.status, result.checks_performed, result.priority) == ("NA", 1, "P1")
+    (outcome,) = verified(result, specification).outcomes
+    assert isinstance(outcome, NotApplicable)
+    assert outcome.witnesses == result.evidence.sources
 
 
 def test_incomplete_record_cites_the_field_that_was_read(specification, tmp_path):
@@ -133,6 +162,8 @@ def test_a_broken_counterpart_does_not_hide_proven_mismatch(specification, tmp_p
     assert result.status == "NG"
     assert "BB" in result.suggestions and "读取" in result.suggestions
     assert any(s.excerpt == "BB" for s in result.evidence.sources)
+    proof = verified(result, specification, **{item.audit_id: Path(item.file_url) for item in peers})
+    assert {type(point) for point in proof.proof_points()} == {ConflictDefect, UnreadGap}
 
 
 @pytest.mark.parametrize("incomplete_source", ["specification", "peer"])
@@ -178,3 +209,29 @@ def test_matching_combined_text_cannot_override_multiple_explicit_records(specif
     doc.save(path)
     result = required_mark_and_agreement(specification, GroupContextInput(by_doc_type={"图纸": [AuditInput(audit_id="drawing-version", file_url=str(path))]}))
     assert result.status == "UNABLE"
+
+
+def test_conflicting_peer_standards_keep_both_originals(specification, tmp_path):
+    spec = Document()
+    spec.add_paragraph()
+    spec.add_paragraph("牌号：AA")
+    spec.save(specification)
+    peers = {}
+    for identity, standard in (("drawing", "STD 1"), ("isir", "STD 2")):
+        counterpart = Document()
+        counterpart.add_paragraph("牌号：AA")
+        counterpart.add_paragraph(f"执行标准：{standard}")
+        path = tmp_path / f"{identity}.docx"
+        counterpart.save(path)
+        peers[identity] = path
+    batch = GroupContextInput(
+        by_doc_type={
+            "图纸": [AuditInput(audit_id="drawing", file_url=str(peers["drawing"]))],
+            "ISIR材料报告": [AuditInput(audit_id="isir", file_url=str(peers["isir"]))],
+        }
+    )
+    result = required_mark_and_agreement(specification, batch)
+    (point,) = verified(result, specification, **peers).proof_points()
+    assert isinstance(point, ScopeDefect)
+    assert point.point_id == "peer-standards" and point.scope.is_complete
+    assert {(source.file_version_id, source.excerpt) for source in point.sources} == {("drawing", "STD 1"), ("isir", "STD 2")}

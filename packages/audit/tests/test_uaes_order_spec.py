@@ -1,9 +1,25 @@
 """The order specification requires a located imprint and closed responsibility slots."""
 
+import json
+from pathlib import Path
+
+import audit
 import fitz
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U14.checker import clause_1
+from audit.proofs import Met, ScopeDefect, UnreadGap
 from openpyxl import Workbook
+
+RULE_TEXT = next(item["text"] for entry in json.loads((Path(audit.__file__).parent / "preset_rules.json").read_text(encoding="utf-8")) for item in entry["clauses"] if item["id"] == "ORD:1")
+
+
+def verified(result, path):
+    """The host accepts the typed proof against the frozen clause text and this one original."""
+    assert result.proof is not None
+    checked = ProofChecker.verify_clause_proof(result.proof, target_version=path.name, allowed_versions={path.name}, rule_text=RULE_TEXT)
+    assert checked.ok, checked.errors
+    return result.proof
 
 
 @pytest.mark.parametrize(
@@ -14,7 +30,7 @@ from openpyxl import Workbook
         ({"controlled": None}, "UNABLE", "印迹尚未核实"),
         ({"controlled": False}, "NG", "未见受控章"),
         ({"blank": True, "controlled": None}, "NG", "空白未签"),
-        ({"blank": True, "controlled": False}, "NG", "空白未签的供需责任签署栏，签署不闭环；原件未见受控章"),
+        ({"blank": True, "controlled": False}, "NG", "空白未签的供需责任签署栏，签署不闭环"),
         ({"customer": False}, "NG", "未见供需双方均有负责人签字"),
         ({"unreadable_imprint": True}, "NG", "印迹但章内标识不可辨"),
     ],
@@ -36,6 +52,15 @@ def test_office_order_checks_each_responsible_party(tmp_path, monkeypatch, facts
     assert (result.clause_id, result.status, result.checks_performed) == ("ORD:1", status, 1)
     assert reason in result.suggestions
     assert result.evidence.sources[0].file_version_id == path.name
+    proof = verified(result, path)
+    assert proof.status == status
+    ids = {point.point_id for point in proof.proof_points()}
+    if status == "PASS":
+        assert not ids and all(isinstance(outcome, Met) for outcome in proof.outcomes)
+    if facts == {"blank": True, "controlled": False}:
+        assert {"blank-slot", "imprint"} <= ids and "未见受控章" in result.suggestions
+    if facts == {"customer": False}:
+        assert ids == {"signature:customer"}
 
 
 @pytest.mark.parametrize(("clipped", "extra_page", "status"), [(False, False, "PASS"), (True, False, "UNABLE"), (False, True, "UNABLE")])
@@ -77,8 +102,12 @@ def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path,
         expected.add("customer signature：signed")
     assert confirmed == expected
     assert result.checks_performed == len(sources)
+    proof = verified(result, path)
+    assert proof.status == status and set(proof.cited_sources()) == set(sources)
     if extra_page:
         assert "第2页未能看过" in result.suggestions
+    if status == "UNABLE":
+        assert not proof.scope.is_complete and all(isinstance(point, UnreadGap) for point in proof.proof_points())
 
 
 def test_blank_slot_found_before_later_pages_are_read_does_not_claim_a_full_list(tmp_path, monkeypatch):
@@ -114,9 +143,12 @@ def test_blank_slot_found_before_later_pages_are_read_does_not_claim_a_full_list
     monkeypatch.setattr("audit.checker_lib.uaes.order_spec.transcribe", transcribe)
     result = clause_1(path)
     assert result.status == "NG"
-    assert [point.point_id for point in result.diagnostic_points] == ["blank-slot"]
+    points = verified(result, path).proof_points()
+    assert [point.point_id for point in points if isinstance(point, ScopeDefect)] == ["blank-slot"]
     # Page 2 was never inventoried after the first blank slot, so the listed blanks are not the full set.
-    assert not result.diagnostic_complete
+    (gap,) = [point for point in points if isinstance(point, UnreadGap)]
+    assert gap.point_id == "uninventoried-pages" and "第2页未能看过" in gap.reason and gap.sources
+    assert not result.proof.scope.is_complete
 
 
 def _unsigned_order_spec(path, pages):
@@ -164,17 +196,19 @@ def test_unset_responsibility_slots_are_proved_only_by_consistent_absent_answers
     assert result.status == status, result.suggestions
     for phrase in phrases:
         assert phrase in result.suggestions
+    proof = verified(result, path)
+    assert {point.point_id for point in proof.proof_points() if isinstance(point, ScopeDefect)} == ({"signature:customer", "signature:supplier"} if status == "NG" else set())
 
 
 @pytest.mark.parametrize(
     ("imprint", "inventory_complete", "marks_known", "status", "reason"),
     [
-        (False, False, False, "NG", "独立印迹证据"),
-        (False, True, True, "NG", "独立印迹证据；独立责任签署证据。"),
-        (True, False, True, "NG", "独立责任签署证据"),
-        (None, False, True, "ERR", "后续识读失败"),
-        (None, True, True, "NG", "独立责任签署证据"),
-        (True, True, False, "ERR", "后续识读失败"),
+        (False, False, False, "NG", ("独立印迹证据",)),
+        (False, True, True, "NG", ("独立印迹证据", "独立责任签署证据")),
+        (True, False, True, "NG", ("独立责任签署证据",)),
+        (None, False, True, "ERR", ("后续识读失败",)),
+        (None, True, True, "NG", ("独立责任签署证据",)),
+        (True, True, False, "ERR", ("后续识读失败",)),
     ],
 )
 def test_read_error_cannot_hide_an_independently_proved_signing_defect(tmp_path, monkeypatch, imprint, inventory_complete, marks_known, status, reason):
@@ -202,8 +236,16 @@ def test_read_error_cannot_hide_an_independently_proved_signing_defect(tmp_path,
 
     monkeypatch.setattr("audit.checkers.uaes.U14.checker.read_signatures", read)
     result = clause_1(path)
-    assert (result.status, result.suggestions, result.checks_performed) == (status, reason, 1)
+    assert (result.status, result.checks_performed) == (status, 1)
+    assert all(phrase in result.suggestions for phrase in reason)
     assert result.evidence.sources[0].excerpt == "独立签署记录"
+    if status == "ERR":
+        # A read error without a proved defect is a technical failure, not a proof.
+        assert result.suggestions == "后续识读失败" and result.proof is None
+    else:
+        proof = verified(result, path)
+        # The failed later read stays visible as an open gap beside the independently proved defect.
+        assert any(isinstance(point, UnreadGap) and point.point_id == "read-error" for point in proof.proof_points())
 
 
 @pytest.mark.parametrize(("controlled", "contract", "expected"), [(False, False, "NG"), (False, None, "UNABLE"), (False, True, "PASS")])
@@ -223,9 +265,11 @@ def test_imprint_alternatives_make_one_obligation_and_require_both_negative_witn
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
     result = clause_1(path)
     assert result.status == expected
+    proof = verified(result, path)
+    defects = [point for point in proof.proof_points() if isinstance(point, ScopeDefect)]
     if expected == "NG":
-        (imprint,) = result.diagnostic_points
-        assert result.diagnostic_complete and imprint.kind == "condition_failed"
+        (imprint,) = defects
+        assert imprint.point_id == "imprint" and imprint.scope.is_complete
         assert {s.locator.cell for s in imprint.sources} == {"A1", "B1"}
     else:
-        assert not any(p.kind == "condition_failed" for p in result.diagnostic_points)
+        assert not defects

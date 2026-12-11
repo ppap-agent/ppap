@@ -3,10 +3,33 @@
 from datetime import date
 
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U03.checker import clause_1
 from audit.contracts import AuditInput, GroupContextInput
+from audit.evidence import resolve
+from audit.presets import preset_rule
+from audit.proofs import ClauseProof, ScopeDefect, UnreadGap
+from documents.original import Original
 from docx import Document
 from openpyxl import Workbook
+
+
+def verified(result, target, **peers):
+    proof = result.proof
+    assert isinstance(proof, ClauseProof)
+    assert proof.status == result.status
+    assert proof.cited_sources() == result.evidence.sources
+    rule_text = next(clause.text for clause in preset_rule("UAES", "U03").clauses if clause.id == result.clause_id)
+
+    originals = {version: Original(version, path).snapshot for version, path in {target.name: target, **peers}.items()}
+
+    def original_text(version, locator):
+        observed = resolve(originals[version], locator)
+        return "\n".join(observed.values) if observed.known else None
+
+    checked = ProofChecker.verify_clause_proof(proof, target_version=target.name, allowed_versions={target.name, *peers}, rule_text=rule_text, text_reader=original_text)
+    assert checked.ok, checked.errors
+    return proof
 
 
 @pytest.fixture
@@ -40,7 +63,9 @@ def check(tmp_path, monkeypatch):
             book.close()
             item = AuditInput(audit_id="reference", file_url=str(path))
             batch = GroupContextInput(by_doc_type={"试验报告": [item]}, by_audit_id={item.audit_id: item})
-        return clause_1(certificate, batch)
+        result = clause_1(certificate, batch)
+        verified(result, certificate, **({"reference": path} if issuers else {}))
+        return result
 
     return run
 
@@ -63,6 +88,10 @@ def test_accreditation_dates(check, as_of, issued_on, status, reason):
         issued_on=issued_on,
     )
     assert result.status == status and reason in result.suggestions
+    if status == "NG":
+        (defect,) = result.proof.proof_points()
+        assert isinstance(defect, ScopeDefect)
+        assert defect.point_id == "certificate-validity" or defect.point_id.startswith("report-within-validity:")
 
 
 def test_report_with_two_issuers_requires_identity_review(check):
@@ -112,7 +141,12 @@ def test_certificate_seal(tmp_path, monkeypatch, extension, seal, status, reason
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
     result = clause_1(certificate)
-    assert (result.clause_id, result.status) == ("LAB:1", status)
+    proof = verified(result, certificate)
+    assert (result.clause_id, result.status, result.priority) == ("LAB:1", status, "P0")
+    if status != "PASS":
+        (point,) = proof.proof_points()
+        assert isinstance(point, ScopeDefect if status == "NG" else UnreadGap)
+        assert point.point_id == "issuer_seal"
     assert reason in result.suggestions
     assert {source.kind for source in result.evidence.sources} == {"structure", "visual"}
     assert {source.file_version_id for source in result.evidence.sources} == {certificate.name}
@@ -130,6 +164,8 @@ def test_report_issued_after_expiry_when_seal_unknown(tmp_path, monkeypatch):
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", lambda item, fields, witness, **kwargs: dict.fromkeys(fields))
     item = AuditInput(audit_id="report", file_url=str(report), file_metadata={"original_filename": report.name})
     result = clause_1(certificate, GroupContextInput(by_audit_id={"report": item}))
+    proof = verified(result, certificate, report=report)
+    assert any(isinstance(point, ScopeDefect) and point.point_id.startswith("report-within-validity:") for point in proof.proof_points())
     assert result.status == "NG"
     assert "签发日期2100-01-01晚于证书截止日期2099-12-31" in result.suggestions
 
@@ -165,6 +201,7 @@ def test_report_date_binds_to_its_own_version_and_field(tmp_path, monkeypatch, i
     peer = AuditInput(audit_id="reference", file_url=str(report), file_metadata={"file_version_id": "report-v2"})
     batch = GroupContextInput(by_doc_type={"试验报告": [peer]}, by_audit_id={"reference": peer})
     result = clause_1(certificate, batch)
+    verified(result, certificate, **{"report-v2": report})
     assert result.status == status
     if status == "UNABLE":
         assert "签发日期尚未核实" in result.suggestions
@@ -204,7 +241,61 @@ def test_unknown_certificate_deadline_does_not_mask_missing_issuer_seal(tmp_path
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
     result = clause_1(path)
+    verified(result, path)
     assert result.status == status and "截止日期未能可靠识别" in result.suggestions
     if not seal:
         assert "没有发证机关印章" in result.suggestions
         assert any(s.kind == "visual" and s.excerpt == "发证机关盖章处空白" for s in result.evidence.sources)
+
+
+@pytest.mark.parametrize("missing_seal", [True, False])
+def test_unreadable_peer_keeps_only_proven_business_failures(tmp_path, monkeypatch, missing_seal):
+    certificate = tmp_path / "certificate.xlsx"
+    write_certificate(certificate, "2099-12-31")
+    report = tmp_path / "试验报告.xlsx"
+    report.write_text("not a workbook")
+
+    def visual(item, fields, witness, **kwargs):
+        witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}, "证书标识", visual=True)
+        return {field: not missing_seal if field == "issuer_seal" else True for field in fields}
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
+    peer = AuditInput(audit_id="report", file_url=str(report))
+    batch = GroupContextInput(by_doc_type={"试验报告": [peer]}, by_audit_id={peer.audit_id: peer})
+    result = clause_1(certificate, batch)
+    if missing_seal:
+        points = verified(result, certificate).proof_points()
+        assert result.status == "NG"
+        assert any(isinstance(point, ScopeDefect) and point.point_id == "issuer_seal" for point in points)
+        assert any(isinstance(point, UnreadGap) and point.point_id == "certificate-report-read" for point in points)
+    else:
+        assert result.status == "ERR"
+        assert result.proof is None
+    assert "读取失败" in result.suggestions
+
+
+def test_expiry_uses_the_deadline_cell_when_issue_date_is_the_same(tmp_path):
+    path = tmp_path / "certificate.xlsx"
+    book = Workbook()
+    book.active.append(["颁发日期", date(2000, 3, 4)])
+    book.active.append(["截止日期", date(2000, 3, 4)])
+    book.save(path)
+    book.close()
+
+    result = clause_1(path)
+    assert result.status == "NG"
+    (point,) = verified(result, path).proof_points()
+    assert isinstance(point, ScopeDefect) and point.point_id == "certificate-validity"
+    assert [source.locator.cell for source in point.sources] == ["B2"]
+
+
+def test_blank_word_deadline_preserves_the_fact_question(tmp_path):
+    path = tmp_path / "certificate.docx"
+    write_certificate(path, "")
+
+    result = clause_1(path)
+    assert result.status == "UNABLE"
+    proof = verified(result, path)
+    (question,) = proof.fact_questions
+    assert result.fact_questions == [question]
+    assert question.locator == {"kind": "docx_cell", "table": 1, "row": 2, "column": 2}

@@ -1,10 +1,33 @@
 """Exercise all six checks against Word and Excel originals and the actual PSW fields."""
 
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U15.checker import clause_1
 from audit.contracts import AuditInput, GroupContextInput
+from audit.evidence import resolve
+from audit.presets import preset_rule
+from audit.proofs import ClauseProof, EqualsExpect, ScopeDefect, TargetDefect, UnreadGap
+from documents.original import Original
 from docx import Document
 from openpyxl import Workbook
+
+
+def verified(result, target, **peers):
+    proof = result.proof
+    assert isinstance(proof, ClauseProof)
+    assert proof.status == result.status
+    assert proof.cited_sources() == result.evidence.sources
+    rule_text = next(clause.text for clause in preset_rule("UAES", "U15").clauses if clause.id == result.clause_id)
+
+    originals = {version: Original(version, path).snapshot for version, path in {target.name: target, **peers}.items()}
+
+    def original_text(version, locator):
+        observed = resolve(originals[version], locator)
+        return "\n".join(observed.values) if observed.known else None
+
+    checked = ProofChecker.verify_clause_proof(proof, target_version=target.name, allowed_versions={target.name, *peers}, rule_text=rule_text, text_reader=original_text)
+    assert checked.ok, checked.errors
+    return proof
 
 
 @pytest.fixture(params=["docx", "xlsx"])
@@ -27,10 +50,12 @@ def form(request, tmp_path):
     return save
 
 
-def signs(monkeypatch, values, *, located=True):
+def signs(monkeypatch, values, *, located=True, bound_role=None):
     def observe(item, fields, witness, **kwargs):
         if located:
             area = {"kind": "docx_paragraph", "paragraph": 5} if item.file_url.endswith(".docx") else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A5"}
+            if bound_role is not None:
+                area.update(fact=bound_role, coverage="complete", observed_value=values[bound_role])
             witness(area, "UAES 职能签署区", visual=True)
         return {field: values.get(field, True) for field in fields}
 
@@ -44,7 +69,10 @@ def rows(pick="☑通过 □未通过", *, flow="流程結束 / 流 程 完 成"
 def check(form, original, reference="ＡＢ１"):
     psw = form("PSW", [["客户零件号", reference]])
     batch = GroupContextInput(by_doc_type={"零件提交保证书": [AuditInput(audit_id="psw-version", file_url=str(psw))]})
-    return clause_1(form("试装单", original), batch)
+    target = form("试装单", original)
+    result = clause_1(target, batch)
+    verified(result, target, **{"psw-version": psw})
+    return result
 
 
 def test_all_six_requirements_have_original_witnesses(form, monkeypatch):
@@ -64,20 +92,36 @@ def test_a_proved_selection_failure_stops_further_reads(form, monkeypatch):
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", lambda item, fields, witness, **kwargs: read.append(item.file_url) or {})
     result = check(form, rows("□通过 ☑未通过", roles=("工艺", "质量", "项目")), reference="ab1")
     assert result.status == "NG" and "勾选的是“未通过”" in result.suggestions
-    points = {point.point_id: point for point in result.diagnostic_points}
-    assert points["selection:试装结论"].kind == "condition_failed"
+    points = {point.point_id: point for point in result.proof.proof_points()}
+    assert isinstance(points["selection:试装结论"], ScopeDefect)
     # Neither the UAES signatures nor the PSW part number are read after the proved failure.
-    assert not read and "part-number" not in points and "零件号不一致" not in result.suggestions and not result.diagnostic_complete
+    assert not read and "part-number" not in points and "零件号不一致" not in result.suggestions
     assert all(s.file_version_id != "psw-version" for s in result.evidence.sources)
 
 
-def test_unsigned_and_unknown_signatures_are_reported_without_the_part_number(form, monkeypatch):
-    signs(monkeypatch, {"工艺": False, "项目": None})
-    result = check(form, rows(roles=("工艺", "质量", "项目")), reference="ab1")
+@pytest.mark.parametrize("bound", [True, False])
+def test_an_unsigned_role_needs_a_located_visual_fact(form, monkeypatch, bound):
+    signs(monkeypatch, {"工艺": False, "项目": None}, bound_role="工艺" if bound else None)
+    result = check(form, rows(roles=("工艺", "质量", "项目")), reference="ab1" if bound else "ＡＢ１")
+    assert result.status == ("NG" if bound else "UNABLE")
+    points = {point.point_id: point for point in result.proof.proof_points()}
+    assert isinstance(points["signature:工艺"], ScopeDefect if bound else UnreadGap)
+    assert isinstance(points["signature:项目"], UnreadGap)
+    assert "part-number" not in points
+    assert any(s.file_version_id == "psw-version" for s in result.evidence.sources) == (not bound)
+
+
+def test_part_number_mismatch_uses_the_psw_as_authority(form, monkeypatch):
+    signs(monkeypatch, {})
+    result = check(form, rows(), reference="ab1")
     assert result.status == "NG"
-    assert "工艺栏未签" in result.suggestions and "尚未核实项目栏" in result.suggestions and "零件号不一致" not in result.suggestions
-    # A generic visual stub is not a source for the missing signature of some specific role.
-    assert "signature:工艺" not in {point.point_id for point in result.diagnostic_points} and not result.diagnostic_complete
+    (point,) = result.proof.proof_points()
+    assert isinstance(point, TargetDefect)
+    assert point.point_id == "part-number" and point.actual == "AB-1"
+    assert isinstance(point.expect, EqualsExpect)
+    assert point.expect.authority_role == "PSW客户零件号"
+    assert point.expect.authority_source.file_version_id == "psw-version"
+    assert point.expect.authority_value == "ab1"
 
 
 def test_both_boxes_and_missing_mark_have_distinct_outcomes(form, monkeypatch):
@@ -87,13 +131,15 @@ def test_both_boxes_and_missing_mark_have_distinct_outcomes(form, monkeypatch):
 
 
 def test_missing_sections_on_fully_readable_blank_form(form):
-    result = clause_1(form("空表", [["试装单"]]))
+    path = form("空表", [["试装单"]])
+    result = clause_1(path)
+    verified(result, path)
     assert result.status == "NG"
     assert all(term in result.suggestions for term in ("流转记录", "签字栏")) and "基准" not in result.suggestions
     # The routing area was not identified, so its flow states were never read and are not claimed absent.
-    assert "流程结束" not in result.suggestions and "section:流转记录" not in {point.point_id for point in result.diagnostic_points}
+    assert "流程结束" not in result.suggestions and "section:流转记录" not in {point.point_id for point in result.proof.proof_points()}
     # The conclusion areas were not identified either, so their choice marks were never read.
-    assert not {"selection:试装结论", "selection:检验结论"} & {point.point_id for point in result.diagnostic_points}
+    assert not {"selection:试装结论", "selection:检验结论"} & {point.point_id for point in result.proof.proof_points()}
     assert "的勾选" not in result.suggestions
     assert result.evidence.sources
 

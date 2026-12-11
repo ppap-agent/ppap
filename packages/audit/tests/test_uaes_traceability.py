@@ -1,9 +1,25 @@
 """Area defects, sign-off, and the places where a supplier can verify each finding."""
 
+import json
+from pathlib import Path
+
+import audit
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U18.checker import clause_1
+from audit.proofs import ScopeDefect, UnreadGap
 from docx import Document
 from openpyxl import Workbook
+
+RULE_TEXT = next(item["text"] for entry in json.loads((Path(audit.__file__).parent / "preset_rules.json").read_text(encoding="utf-8")) for item in entry["clauses"] if item["id"] == "TRACE:1")
+
+
+def verified(result, path):
+    """The host accepts the typed proof against the frozen clause text and this one original."""
+    assert result.proof is not None
+    checked = ProofChecker.verify_clause_proof(result.proof, target_version=path.name, allowed_versions={path.name}, rule_text=RULE_TEXT)
+    assert checked.ok, checked.errors
+    return result.proof
 
 
 @pytest.fixture(params=["xlsx", "docx"])
@@ -62,8 +78,10 @@ def form(first):
 
 
 def test_five_areas_with_signed_original(original, signed):
-    result = clause_1(original(form([["物料K9"]])))
+    path = original(form([["物料K9"]]))
+    result = clause_1(path)
     assert result.status == "PASS"
+    assert not verified(result, path).proof_points()
     assert result.checks_performed == len(result.evidence.sources)
     assert result.evidence.used == "both"
 
@@ -74,14 +92,17 @@ def test_one_empty_area_is_distinct_from_a_local_blank_or_a_placeholder(original
     rows[position : position + 1] = [["工序10"], [], ["工序30"], ["TBD"], ["工序50"]]
     read: list[str] = []
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", lambda item, fields, witness, **kwargs: read.append(item.file_url) or {})
-    result = clause_1(original(rows))
+    path = original(rows)
+    result = clause_1(path)
     assert result.status == "NG"
     assert all(text in result.suggestions for text in ("区域整块缺失1处（致命）", "局部空洞1处（主要）", "填占位词："))
     assert any(s.excerpt == "TBD" for s in result.evidence.sources)
-    (placeholder,) = [point for point in result.diagnostic_points if point.point_id.startswith("placeholder:")]
-    assert placeholder.kind == "condition_failed" and placeholder.sources[0].excerpt == "TBD"
-    # Proved content failures end the clause: the sign-off is not read, so the points do not cover it.
-    assert not read and "签" not in result.suggestions and not result.diagnostic_complete
+    points = verified(result, path).proof_points()
+    (placeholder,) = [point for point in points if point.point_id.startswith("placeholder:")]
+    assert isinstance(placeholder, ScopeDefect) and placeholder.sources[0].excerpt == "TBD"
+    assert {point.point_id.split(":")[0] for point in points} == {"region", "hole", "placeholder"}
+    # Proved content failures end the clause: the sign-off is not read, so no sign-off point is claimed.
+    assert not read and "签" not in result.suggestions and not any(point.point_id.startswith("supplier:") for point in points)
     assert all(s.file_version_id.startswith("追溯.") for s in result.evidence.sources)
 
 
@@ -91,31 +112,37 @@ def test_trailing_template_rows_are_outside_the_content_interval(original, signe
 
 def test_duplicate_headings_cannot_be_resolved_by_selecting_a_favourable_area(original, signed):
     rows = form([["PN123"], ["基本信息"], ["其他物料"]])
-    result = clause_1(original(rows))
+    path = original(rows)
+    result = clause_1(path)
     assert result.status == "UNABLE" and "边界" in result.suggestions
+    assert {point.point_id for point in verified(result, path).proof_points()} >= {"trace-table"}
 
 
 def test_signature_evidence_alone_cannot_prove_area_content(original, signed):
     path = original([["供应商零件追溯"]])
     result = clause_1(path)
     assert result.status == "NG" and "未见区域标题5处" in result.suggestions and "致命" not in result.suggestions
+    points = verified(result, path).proof_points()
     # An untitled area's content was never inspected; it is asked to be set up under its name, not to be filled.
-    assert not any("只有标题、列头" in p.requirement for p in result.diagnostic_points)
-    # The Word original here has the title paragraph and an empty table, so there is no cell to cite.
-    if path.suffix == ".xlsx":
-        assert "表内有“基本信息”区域，并填写实质内容" in {p.requirement for p in result.diagnostic_points}
+    assert not any("只有标题、列头" in p.requirement for p in points)
+    assert len(points) == 5 and all(isinstance(p, ScopeDefect) and p.sources for p in points)
+    assert "表内有“基本信息”区域，并填写实质内容" in {p.requirement for p in points}
 
 
 def test_an_empty_area_points_at_its_cells_in_both_formats(original, signed):
-    result = clause_1(original(form([["零件号码"]])))
+    path = original(form([["零件号码"]]))
+    result = clause_1(path)
     assert result.status == "NG" and "区域整块缺失1处（致命）" in result.suggestions
-    assert any(point.point_id.startswith("region:基本信息") and point.sources for point in result.diagnostic_points)
+    assert any(point.point_id.startswith("region:基本信息") and point.sources for point in verified(result, path).proof_points())
 
 
 def test_readable_grid_and_unknown_signature_are_separate(original, signed):
     signed(supplier_signature=None)
-    result = clause_1(original(form([["PN123"]])))
+    path = original(form([["PN123"]]))
+    result = clause_1(path)
     assert result.status == "UNABLE" and "尚未核实手写签字" in result.suggestions
+    (gap,) = verified(result, path).proof_points()
+    assert isinstance(gap, UnreadGap) and gap.point_id == "supplier-unverified" and gap.sources
 
 
 def test_an_invalid_model_answer_is_a_technical_error_not_an_unread_original(original, monkeypatch):
@@ -158,6 +185,7 @@ def test_pdf_table_cells_remain_locatable_on_the_original_pages(tmp_path, monkey
     monkeypatch.setattr("audit.engine.checkers.pdf_presence.read_pdf_presence", marked)
     result = clause_1(path)
     assert result.status == "PASS", result.suggestions
+    assert not verified(result, path).proof_points()
     cells = [{**s.locator.model_dump(mode="json"), "file_version_id": s.file_version_id} for s in result.evidence.sources if s.locator.kind == "pdf_cell"]
     assert {loc["page"] for loc in cells} == set(range(1, len(pages) + 1))
     assert all(loc["row"] >= 1 and loc["column"] >= 1 for loc in cells)
@@ -173,7 +201,7 @@ def test_ungrouped_placeholder_quotes_the_printed_value_of_its_own_line(tmp_path
 
     result = clause_1(path)
 
-    observations = [point.observation for point in result.diagnostic_points if point.point_id.startswith("placeholder:")]
+    observations = [point.observation for point in verified(result, path).proof_points() if point.point_id.startswith("placeholder:")]
     assert observations == [f"“基本信息”标题后填的是“{printed}”"]
     assert "tbd" not in result.suggestions
 
@@ -187,7 +215,7 @@ def test_a_repeated_ungrouped_placeholder_is_one_finding_citing_both_lines(tmp_p
 
     result = clause_1(path)
 
-    (point,) = [point for point in result.diagnostic_points if point.point_id.startswith("placeholder:")]
+    (point,) = [point for point in verified(result, path).proof_points() if point.point_id.startswith("placeholder:")]
     assert len({source.locator for source in point.sources}) == 2
     assert "填占位词：“基本信息”填“/”" in result.suggestions
     assert "填占位词1处" not in result.suggestions

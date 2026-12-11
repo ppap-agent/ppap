@@ -1,13 +1,29 @@
 """Verify every independent requirement of the UAES packaging clause against the submitted form."""
 
+import json
+from pathlib import Path
+
+import audit
 import fitz
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U09.checker import required_content_and_marks
+from audit.proofs import ScopeDefect, Undetermined, UnreadGap
 from docx import Document
 from openpyxl import Workbook
 
+RULE_TEXT = next(item["text"] for entry in json.loads((Path(audit.__file__).parent / "preset_rules.json").read_text(encoding="utf-8")) for item in entry["clauses"] if item["id"] == "PKG:1")
+
 BODY = ["包装方案", "零件号：PN1", "供应商名称：某公司", "包装基本要求：避免受潮", "本件专用防护要求：防止挤压", "每箱数量：8", "包装材料名称：纸板"]
 SIGNATURES = ["编制", "审核", "批准"]
+
+
+def verified(result, path):
+    """The host accepts the typed proof against the frozen clause text and this one original."""
+    assert result.proof is not None
+    checked = ProofChecker.verify_clause_proof(result.proof, target_version=path.name, allowed_versions={path.name}, rule_text=RULE_TEXT)
+    assert checked.ok, checked.errors
+    return result.proof
 
 
 @pytest.fixture(params=["docx", "xlsx", "pdf"])
@@ -38,12 +54,15 @@ def form(request, tmp_path):
 
 
 def test_missing_content_and_missing_signoff_are_both_reported(form):
-    result = required_content_and_marks(form(["包装方案"]))
+    path = form(["包装方案"])
+    result = required_content_and_marks(path)
     assert result.status == "NG"
-    assert "“包装材料清单”实质内容" in result.suggestions and "没有供应商编制、审核、批准签署栏" in result.suggestions
+    assert "“包装材料清单”实质内容" in result.suggestions and "没有供应商“编制”签署栏" in result.suggestions and "没有供应商“批准”签署栏" in result.suggestions
     assert result.checks_performed >= 2
-    assert {p.point_id for p in result.diagnostic_points} >= {"slot:编制", "slot:批准"}
-    assert all(source in result.evidence.sources for point in result.diagnostic_points for source in point.sources)
+    points = verified(result, path).proof_points()
+    assert {p.point_id for p in points} >= {"slot:编制", "slot:批准", "content:“包装材料清单”实质内容"}
+    assert all(isinstance(p, ScopeDefect) and p.scope.is_complete for p in points)
+    assert all(source in result.evidence.sources for point in points for source in point.sources)
     assert all(s.file_version_id.startswith("包装方案.") for s in result.evidence.sources)
 
 
@@ -51,8 +70,8 @@ def test_missing_content_and_missing_signoff_are_both_reported(form):
     ("body", "marks", "status", "phrases"),
     [
         (BODY, {}, "PASS", ["六个内容块均有实际内容", "签署区有印章"]),
-        (["包装方案"], {"sign_0": False, "sign_1": None, "seal": False}, "NG", ["“包装材料清单”实质内容", "“编制”栏没有手写签字", "没有受控印章或公章", "尚未从原件核实“审核”栏手写签字"]),
-        (BODY, {"seal": None}, "UNABLE", ["尚未从原件核实签署区"]),
+        (["包装方案"], {"sign_0": False, "sign_1": None, "seal": False}, "NG", ["“包装材料清单”实质内容", "“编制”栏没有手写签字", "没有受控印章或公章", "尚未核实“审核”栏手写签字"]),
+        (BODY, {"seal": None}, "UNABLE", ["尚未核实签署区的受控印章或公章"]),
         (BODY, {"sign_2": False}, "NG", ["“批准”栏没有手写签字"]),
     ],
 )
@@ -74,6 +93,13 @@ def test_independent_findings_and_unverified_marks(form, monkeypatch, body, mark
     assert all(text in result.suggestions for text in phrases)
     assert result.checks_performed == len(result.evidence.sources)
     assert any(item.kind == "visual" for item in result.evidence.sources)
+    proof = verified(result, path)
+    assert proof.status == status
+    ids = {point.point_id for point in proof.proof_points()}
+    fields = {"sign:编制": "sign_0", "sign:审核": "sign_1", "sign:批准": "sign_2", "seal": "seal"}
+    unmet = {point_id for point_id, field in fields.items() if marks.get(field, True) is not True}
+    assert {point_id for point_id in ids if not point_id.startswith("content:")} == unmet
+    assert any(point_id.startswith("content:") for point_id in ids) == (body != BODY)
     if marks.get("seal", True) is None:
         assert "没有受控印章" not in result.suggestions
 
@@ -88,6 +114,8 @@ def test_customer_approval_field_cannot_supply_the_supplier_approval(form, monke
     monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", without_source)
     result = required_content_and_marks(path)
     assert result.status == "NG" and "没有“批准”签署栏" in result.suggestions
+    # The missing slot is proved; the signatures of the two slots found were read without a located witness.
+    assert {point.point_id for point in verified(result, path).proof_points()} == {"slot:批准", "signature-sources"}
 
 
 def test_content_citations_cannot_prove_an_unlocated_signature_read(form, monkeypatch):
@@ -100,6 +128,8 @@ def test_content_citations_cannot_prove_an_unlocated_signature_read(form, monkey
     monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", without_source)
     result = required_content_and_marks(path)
     assert result.status == "UNABLE" and "缺少可定位的原件依据" in result.suggestions
+    (point,) = verified(result, path).proof_points()
+    assert isinstance(point, UnreadGap) and point.point_id == "signature-sources"
 
 
 def test_confirmed_missing_content_survives_a_technical_signature_failure(form, monkeypatch):
@@ -116,9 +146,11 @@ def test_confirmed_missing_content_survives_a_technical_signature_failure(form, 
     assert result.status == "NG"
     assert "“包装材料清单”实质内容" in result.suggestions and "签字和印章未能读取" in result.suggestions
     assert "没有手写签字" not in result.suggestions
-    assert any(p.point_id.startswith("content:") for p in result.diagnostic_points)
-    assert not any(p.point_id.startswith("sign:") for p in result.diagnostic_points)
-    assert not result.diagnostic_complete
+    points = verified(result, path).proof_points()
+    assert any(isinstance(p, ScopeDefect) and p.point_id.startswith("content:") for p in points)
+    assert not any(p.point_id.startswith("sign:") for p in points)
+    # The unread signature check is recorded as an open gap, not as a second defect.
+    assert any(isinstance(p, UnreadGap) and p.point_id == "signature-read-error" for p in points)
 
 
 def test_image_only_pdf_does_not_establish_absence(tmp_path):
@@ -136,6 +168,7 @@ def test_image_only_pdf_does_not_establish_absence(tmp_path):
     result = required_content_and_marks(path)
     assert result.status == "UNABLE"
     assert "尚未核实供应商" in result.suggestions and "原件中没有" not in result.suggestions
+    assert all(isinstance(outcome, Undetermined) for outcome in verified(result, path).outcomes)
     assert any(getattr(source.locator, "page", None) == 1 for source in result.evidence.sources)
 
 
@@ -201,7 +234,8 @@ def test_revision_record_reviser_is_not_the_preparer_sign_off(tmp_path, monkeypa
     _observe_all_signed(monkeypatch)
     result = required_content_and_marks(path)
     assert result.status == "NG", result.suggestions
-    assert "原件中没有“编制”签署栏" in result.suggestions
+    assert "原件中没有供应商“编制”签署栏" in result.suggestions or "原件中没有“编制”签署栏" in result.suggestions
+    assert "slot:编制" in {point.point_id for point in verified(result, path).proof_points()}
 
 
 def test_untitled_form_does_not_claim_unread_blocks_missing(form, monkeypatch):
@@ -214,4 +248,7 @@ def test_untitled_form_does_not_claim_unread_blocks_missing(form, monkeypatch):
     result = required_content_and_marks(path)
     assert result.status == "NG"
     assert "含“包装方案”的文件内容标题" in result.suggestions and "实质内容" not in result.suggestions
-    assert not result.diagnostic_complete
+    points = verified(result, path).proof_points()
+    assert [p.point_id for p in points if isinstance(p, ScopeDefect)] == ["content:含“包装方案”的文件内容标题"]
+    # The unclassified body was not read, so the other blocks are open rather than claimed missing.
+    assert any(isinstance(p, UnreadGap) and p.point_id == "content-unassessed" for p in points)

@@ -1,10 +1,16 @@
 """Located form and cross-file requirements, rather than guesses based on the final Chinese reason."""
 
+from pathlib import Path
+
 import fitz
 import pytest
+from agent.execution.audit_runtime import _proof_text_reader
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U12 import checker as scl
 from audit.checkers.uaes.U17 import checker as psw
 from audit.contracts import AuditInput, GroupContextInput
+from audit.customer_leaves import leaf_rules
+from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, TargetDefect, UnreadGap
 from documents.original import Original
 from openpyxl import Workbook
 
@@ -27,9 +33,28 @@ def submit(target, ref=None, kind="E12"):
     return GroupContextInput(by_audit_id=inputs, by_doc_type={kind: [ref]} if ref else {})
 
 
+def checked_proof(result, target, *peers):
+    proof = result.proof
+    assert isinstance(proof, ClauseProof)
+    leaf = "U12" if result.clause_id.startswith("SCL:") else "U17"
+    text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", leaf)["rules"] if rule["id"] == result.clause_id)
+    paths = {target.file_version_id: target.path, **{peer.audit_id: Path(peer.file_url) for peer in peers}}
+    checked = ProofChecker.verify_clause_proof(proof, target_version=target.file_version_id, allowed_versions=paths, rule_text=text, text_reader=_proof_text_reader(paths))
+    assert checked.ok, checked.errors
+    assert result.evidence and tuple(result.evidence.sources) == proof.cited_sources()
+    assert result.status == proof.status
+    return proof
+
+
 def anchors(result, point):
-    assert result.evidence and all(source in result.evidence.sources for source in point.sources)
-    return [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in point.sources]
+    if isinstance(point, TargetDefect):
+        sources = (point.source,)
+    elif isinstance(point, ConflictDefect):
+        sources = (point.left_source, point.right_source, *point.extra_sources)
+    else:
+        sources = point.sources
+    assert result.evidence and all(source in result.evidence.sources for source in sources)
+    return [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in sources]
 
 
 def test_disjoint_part_sets_show_both_original_roles_not_an_instruction_to_change_the_list(tmp_path):
@@ -46,8 +71,9 @@ def test_disjoint_part_sets_show_both_original_roles_not_an_instruction_to_chang
     peer = AuditInput(audit_id="pg", file_url=str(workbook(tmp_path / "customer.xlsx", "PGQP1", [("Part No/零件号:", "CAP-403")])), file_metadata={"role": "reference"})
     finding = scl.reciprocal_coverage(target, submit(target, peer))
     assert finding.status == "NG"
-    (point,) = finding.diagnostic_points
-    assert point.kind == "condition_failed" and point.point_id == "part-scope"
+    point, gap = checked_proof(finding, target, peer).proof_points()
+    assert isinstance(gap, UnreadGap) and gap.point_id == "coverage-unchecked"
+    assert isinstance(point, ScopeDefect) and point.scope.is_complete and point.point_id == "part-scope"
     assert {(loc["file_version_id"], loc["cell"]) for loc in anchors(finding, point)} == {("list", "A2"), ("list", "A3"), ("pg", "B1")}
     assert {s.excerpt for s in point.sources} == {"CAP-401", "CAP-402", "CAP-403"}
 
@@ -65,16 +91,18 @@ def test_list_repairs_remove_only_the_exact_missing_cell(tmp_path):
                 ],
             ),
         )
-        return scl.required_record_fields(target, submit(target))
+        result = scl.required_record_fields(target, submit(target))
+        return result, checked_proof(result, target)
 
-    before, after = check(None), check("3±0.1")
+    before, before_proof = check(None)
+    after, after_proof = check("3±0.1")
     assert before.status == after.status == "NG"
 
-    def cells(result):
-        return {anchors(result, point)[0]["cell"] for point in result.diagnostic_points if point.kind == "missing_required_field"}
+    def cells(result, proof):
+        return {anchors(result, point)[0]["cell"] for point in proof.proof_points() if isinstance(point, TargetDefect)}
 
-    assert cells(before) == {"B2", "D2"}
-    assert cells(after) == {"B2"}
+    assert cells(before, before_proof) == {"B2", "D2"}
+    assert cells(after, after_proof) == {"B2"}
 
 
 def warrant(tmp_path, *lines):
@@ -91,13 +119,12 @@ def test_mismatched_psw_name_is_located_at_both_original_values_without_guessing
     doc = warrant(tmp_path, "Customer Part Number: X-17", "Part Name: Valve")
     plan = AuditInput(audit_id="CP", file_url=str(workbook(tmp_path / "plan.xlsx", "购买件计划", [("零件号", "X-17"), ("零件名称", "Housing"), ("工序名称", "产品特性")])))
     result = psw.clause_7(doc, submit(doc, plan, "控制计划"))
-    (point,) = result.diagnostic_points
-    assert point.kind == "mismatch" and (point.expected, point.actual) == ("Valve", "Housing")
+    (point,) = checked_proof(result, doc, plan).proof_points()
+    assert isinstance(point, ConflictDefect) and (point.left_value, point.right_value) == ("Valve", "Housing")
     left, right = anchors(result, point)
     assert (left["file_version_id"], left["kind"], left["page"]) == ("W", "pdf_page", 1)
-    assert point.sources[0].excerpt.endswith("Valve")
+    assert point.left_source.excerpt.endswith("Valve")
     assert (right["file_version_id"], right["cell"]) == ("CP", "B2")
-    assert result.diagnostic_complete
 
 
 @pytest.mark.parametrize(
@@ -115,8 +142,8 @@ def test_form_obligation_uses_its_own_checkbox_receipt(tmp_path, monkeypatch, cl
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
     result = clause(doc, submit(doc))
     assert result.status == "NG", result.suggestions
-    point = next(p for p in result.diagnostic_points if p.point_id == key)
-    assert point.kind == "condition_failed"
+    point = next(p for p in checked_proof(result, doc).proof_points() if p.point_id == key)
+    assert isinstance(point, ScopeDefect) and point.scope.is_complete
     assert all(loc["kind"] == "pdf_page" and loc["page"] == 1 and loc["region"] for loc in anchors(result, point))
 
 
@@ -133,10 +160,11 @@ def test_warrant_rejection_needs_both_the_yes_and_the_negative_original_not_the_
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
     result = psw.clause_6(doc, submit(doc))
     assert result.status == "NG"
-    point = next(p for p in result.diagnostic_points if p.point_id == "conclusion:material")
+    points = checked_proof(result, doc).proof_points()
+    point = next(p for p in points if p.point_id == "conclusion:material")
     assert len({tuple(loc["region"]) for loc in anchors(result, point)}) == 2
     assert any("NG" in source.excerpt for source in point.sources)
-    assert not result.diagnostic_complete  # Other results are still unread.
+    assert {p.point_id for p in points if isinstance(p, UnreadGap)} == {"dimensional", "appearance", "statistical"}
 
 
 @pytest.mark.parametrize("meets", [True, None])
@@ -157,9 +185,8 @@ def test_unsettled_result_keeps_the_results_diagnosis_incomplete(tmp_path, monke
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
     result = psw.clause_6(doc, submit(doc))
     assert result.status == "NG", result.suggestions
-    unread = next(p for p in result.diagnostic_points if p.point_id == "appearance")
-    assert unread.kind == "unread" and unread.sources
-    assert not result.diagnostic_complete  # Whether the appearance result is a rejection was not settled.
+    unread = next(p for p in checked_proof(result, doc).proof_points() if p.point_id == "appearance")
+    assert isinstance(unread, UnreadGap) and unread.sources
 
 
 @pytest.mark.parametrize(("clause", "key"), [(psw.clause_3, "supplier_authorized_signature"), (psw.clause_6, "results_area")])
@@ -171,15 +198,19 @@ def test_absent_section_failure_does_not_claim_its_independent_requirements_chec
 
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
     result = clause(doc, submit(doc))
-    assert result.status == "NG" and not result.diagnostic_complete
-    assert [point.point_id for point in result.diagnostic_points] == [key]
+    assert result.status == "NG"
+    failure, gap = checked_proof(result, doc).proof_points()
+    assert isinstance(failure, ScopeDefect) and failure.point_id == key
+    assert isinstance(gap, UnreadGap) and gap.point_id == ("seal-unchecked" if key == "supplier_authorized_signature" else "results-unchecked")
 
 
 def test_missing_list_column_does_not_claim_row_contents_checked(tmp_path):
     target = Original("list", workbook(tmp_path / "mixed-layout.xlsx", "产品特殊特性清单", [("零件号", "编号", "特性名称", "分类"), ("CAP-401", None, "直径", "CC")]))
     result = scl.required_record_fields(target, submit(target))
-    assert result.status == "NG" and not result.diagnostic_complete
-    assert [point.point_id for point in result.diagnostic_points] == ["column:特性及公差"]
+    assert result.status == "NG"
+    failure, gap = checked_proof(result, target).proof_points()
+    assert isinstance(failure, ScopeDefect) and failure.point_id == "column:特性及公差"
+    assert isinstance(gap, UnreadGap) and gap.point_id == "records-unchecked"
 
 
 def test_crossfile_negative_join_cites_only_compared_fields_and_rows_of_this_part(tmp_path):
@@ -207,8 +238,9 @@ def test_crossfile_negative_join_cites_only_compared_fields_and_rows_of_this_par
         file_metadata={"role": "reference"},
     )
     result = scl.reciprocal_coverage(target, submit(target, peer))
-    assert result.status == "NG" and not result.diagnostic_complete
-    located = anchors(result, next(p for p in result.diagnostic_points if p.point_id.startswith("coverage:")))
+    assert result.status == "NG"
+    points = checked_proof(result, target, peer).proof_points()
+    located = anchors(result, next(p for p in points if p.point_id.startswith("coverage:")))
     assert {(loc["start"], loc["end"]) for loc in located if loc["file_version_id"] == "list"} == {("C3", "C3"), ("D3", "D3"), ("C5", "C5"), ("D5", "D5")}
     assert {loc["cell"] for loc in located if loc["file_version_id"] == "pg"} == {"A3", "B3", "D3"}
 
@@ -228,5 +260,52 @@ def test_absent_customer_area_does_not_claim_its_unchecked_fields(tmp_path, monk
 
     monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
     result = psw.clause_2(doc, submit(doc))
-    assert result.status == "NG" and not result.diagnostic_complete
-    assert [point.point_id for point in result.diagnostic_points] == ["customer_area"]
+    assert result.status == "NG"
+    failure, gap = checked_proof(result, doc).proof_points()
+    assert isinstance(failure, ScopeDefect) and failure.point_id == "customer_area"
+    assert isinstance(gap, UnreadGap) and gap.point_id == "customer_area-unchecked"
+
+
+def test_native_xls_checkbox_receipt_keeps_its_location_and_literal_excerpt():
+    samples = Path(__file__).resolve().parents[3] / "assets/uaes/samples/F01RD0YA40_机加工壳体/测试文件/16 零件提交保证书"
+    doc = Original("W", samples / "F-PU-206_零件提交保证书_PartSubmissionWarrant_V03.xls")
+    result = psw.clause_5(doc, submit(doc))
+    assert result.status == "PASS", result.suggestions
+    proof = checked_proof(result, doc)
+    (receipt,) = proof.cited_sources()
+    assert receipt.locator.kind == "xlsx_range"
+
+
+def test_unread_submission_reason_has_one_proof_gap(tmp_path, monkeypatch):
+    doc = warrant(tmp_path)
+
+    def transcribe(image, prompt, schema, subject, **kwargs):
+        return {
+            "reason_for_submission": {
+                "present": True,
+                "bbox": [100, 100, 400, 140],
+                "options": [{"label": label, "checked": None} for label in ("首次", "其它")],
+            }
+        }
+
+    monkeypatch.setattr("audit.checker_lib.uaes.warrant.transcribe_field", transcribe)
+    result = psw.clause_4(doc, submit(doc))
+    assert result.status == "UNABLE"
+    (point,) = checked_proof(result, doc).proof_points()
+    assert isinstance(point, UnreadGap) and point.point_id == "reason_for_submission"
+
+
+def test_native_list_with_embedded_objects_keeps_verifiable_ranges_and_its_question():
+    folder = Path(__file__).resolve().parents[3] / "assets/uaes/samples/F01RD0YA40_机加工壳体/测试文件/11 特殊特性管控清单"
+    doc = Original("list", folder / "特殊特性清单.xlsx")
+    header = scl.required_fields_and_marks(doc, submit(doc))
+    assert header.status == "NG"
+    assert any(isinstance(point, ScopeDefect) for point in checked_proof(header, doc).proof_points())
+
+    records = scl.required_record_fields(doc, submit(doc))
+    assert records.status == "UNABLE"
+    proof = checked_proof(records, doc)
+    (question,) = proof.fact_questions
+    assert question.field == "part-rows"
+    assert question.locator["kind"] == "xlsx_range"
+    assert all(source.locator.model_dump(mode="json") != question.locator for source in proof.cited_sources())

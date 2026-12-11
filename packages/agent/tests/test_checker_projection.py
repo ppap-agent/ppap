@@ -315,7 +315,7 @@ def test_actual_wrong_photo_carrier_reaches_remediation_with_original_header_loc
     Image.new("L", (3, 5)).save(path, format="GIF")
     digest = sha256(path.read_bytes()).hexdigest()
     version = "round-photo"
-    rules = {"rules": [{"id": "PHOTO:1", "category": "样品照片", "rule_to_check": "接受 jpg／jpeg、png、bmp 或 tif／tiff。"}]}
+    rules = {"rules": [{"id": "PHOTO:1", "category": "样品照片", "rule_to_check": "提交的生产件样品照片文件必须为图片格式（jpg／jpeg／png／bmp／tif／tiff）；文件属于图片格式时通过，否则不通过。"}]}
     raw = clause_1(Original(version, path))
     frozen = FrozenInput(version, digest, "target", path.name)
     target = FrozenTarget(version, "rule-1", "photo", "a" * 64, rules, RuleBinding("photo", "b" * 64, {"PHOTO:1": "checker:clause_1"}, "c" * 64))
