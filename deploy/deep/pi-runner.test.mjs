@@ -32,7 +32,7 @@ function respond(response, item, number, status = "completed", reportUsage = tru
 const textItem = { type: "message", id: "msg_1", role: "assistant", status: "completed",
   content: [{ type: "output_text", text: '{"completed":true,"artifact":"checker.py"}', annotations: [] }] };
 const writeItem = { type: "function_call", id: "fc_1", call_id: "call_1", name: "write",
-  arguments: JSON.stringify({ path: "checker.py", content: "def create_audit(audit_file, rule, group_context=None): return None\n" }) };
+  arguments: JSON.stringify({ path: "checker.py", content: '@clause("C1")\ndef check_clause(doc, batch): return None\n' }) };
 
 async function runFixture(t, handler, addressSpaceLimit = false, { workAgents = false, homeAgents = true } = {}) {
   const work = await mkdtemp(join(tmpdir(), "ppap-pi-test-"));
@@ -85,7 +85,7 @@ test("production launcher completes HTTP and file work under the 1536 MiB guest 
   assert.equal(run.calls, 2);
   assert.equal(run.result.is_error, false);
   assert.deepEqual(run.result.usage, { input_tokens: 26, output_tokens: 10 });
-  assert.match(await readFile(join(run.work, "checker.py"), "utf8"), /def create_audit/);
+  assert.match(await readFile(join(run.work, "checker.py"), "utf8"), /def check_clause/);
 });
 
 test("Pi SDK writes the actual file, settles, and counts cached input once", async (t) => {
@@ -97,7 +97,7 @@ test("Pi SDK writes the actual file, settles, and counts cached input once", asy
   assert.deepEqual(run.result.usage, { input_tokens: 26, output_tokens: 10 });
   assert.equal(run.result.tool_calls, 1);
   assert.equal(run.result.completed_tool_calls, 1);
-  assert.match(await readFile(join(run.work, "checker.py"), "utf8"), /def create_audit/);
+  assert.match(await readFile(join(run.work, "checker.py"), "utf8"), /def check_clause/);
   assert.equal(run.bodies[0].model, "test-model");
   assert.ok(run.events.filter((event) => event.type === "message_end").every((event) => !("cost" in event.message.usage)));
 });
@@ -106,7 +106,7 @@ test("A completed stage without provider token usage is still a success", async 
   const run = await runFixture(t, (response, calls) => respond(response, calls === 1 ? writeItem : textItem, calls, "completed", false));
   assert.equal(run.code, 0);
   assert.equal(run.result.is_error, false);
-  assert.match(await readFile(join(run.work, "checker.py"), "utf8"), /def create_audit/);
+  assert.match(await readFile(join(run.work, "checker.py"), "utf8"), /def check_clause/);
 });
 
 test("A transient provider failure is retried a bounded number of times, then fails", async (t) => {
@@ -130,7 +130,7 @@ test("A retried provider failure can still complete the stage", async (t) => {
   });
   assert.equal(run.code, 0);
   assert.equal(run.result.is_error, false);
-  assert.match(await readFile(join(run.work, "checker.py"), "utf8"), /def create_audit/);
+  assert.match(await readFile(join(run.work, "checker.py"), "utf8"), /def check_clause/);
 });
 
 test("Pi cannot report success for truncated output", async (t) => {

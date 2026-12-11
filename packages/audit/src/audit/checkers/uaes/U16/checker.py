@@ -36,7 +36,7 @@ from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import controlled_stamp, read_visual_fields
 from audit.clauses import ClauseReadError, clause
 from audit.contracts import EvidenceSource
-from audit.engine.rule_engine import Decision, GuardStop, Sheet, Table
+from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
 from audit.models import ExcelRange, FileSpan
 from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, RuleGap, ScopeDefect, Undetermined, UnreadGap, Violated
 from audit.tools.audit_diagnostics import visual_witnesses
@@ -212,7 +212,7 @@ def require_marks_and_legend(read: Chart) -> ClauseProof:
     try:
         chart = read.chart(ctx)
         marked = None if chart is None else chart.key_operation()
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
             raise
         return _proof(read, _gap("key-mark-layout", "关键工序标记和特性栏", stop.message))
@@ -358,7 +358,7 @@ def compare_symbols(read: Chart) -> ClauseProof:
             for code, glyph in chart.code_glyphs.items():
                 code_glyphs.setdefault(code, set()).add(glyph)
             charts.append(chart)
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
                 raise
             outcomes.append(_gap("flow-table", "工序表", stop.message))
@@ -380,7 +380,7 @@ def compare_symbols(read: Chart) -> ClauseProof:
             failed, finish = native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplete_legend, controlled_standard, symbol_locations)
             proved |= failed
             finishes.append(finish)
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
                 raise
             outcomes.append(_gap("flow-table", "工序表", stop.message))
@@ -388,7 +388,7 @@ def compare_symbols(read: Chart) -> ClauseProof:
     for finish in finishes:
         try:
             outcomes.extend(finish(proved))
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
                 raise
             outcomes.append(_gap("flow-table", "工序表", stop.message))
@@ -859,7 +859,7 @@ def cover_groups(read: Chart) -> ClauseProof:
             section = sheet.section("流程区")
             column = section.column("过程描述").header_col
             step_column = section.column("工序号").header_col
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision == Decision.UNABLE:
                 unlocated.append(f"“{sheet.title}”")
                 continue

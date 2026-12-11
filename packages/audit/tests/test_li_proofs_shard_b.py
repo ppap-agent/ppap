@@ -27,15 +27,8 @@ from PIL import Image
 
 LEAVES = {"L02": 7, "L03": 6, "L09": 3, "L10": 6}
 FORBIDDEN_NAMES = {
-    "ExcelAgent",
-    "BaseAgent",
-    "PDFAgent",
-    "PdfExcelDelegatorAgent",
-    "AgentAudit",
-    "create_audit",
-    "GuardStop",
+    "ReadAbort",
     "RuleContext",
-    "get_doc_resource_by_doc_type",
     "Verdict",
     "DiagnosticPoint",
 }
@@ -94,9 +87,7 @@ def test_shard_sources_stay_off_legacy_agents_and_format_libraries():
         checker = Path(importlib.import_module(f"audit.checkers.li.{leaf}.checker").__file__)
         tree = ast.parse(checker.read_text(encoding="utf-8"))
         modules = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names] + [node.module or "" for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
-        assert not [
-            name for name in modules if name.split(".")[0] in {"fitz", "openpyxl", "xlrd", "zipfile"} or name.startswith(("documents.ai", "audit.engine", "audit.standard_library", "audit.checkers"))
-        ], checker
+        assert not [name for name in modules if name.split(".")[0] in {"fitz", "openpyxl", "xlrd", "zipfile"} or name.startswith(("documents.ai", "audit.engine", "audit.checkers"))], checker
     for source in (shared, *(Path(importlib.import_module(f"audit.checkers.li.{leaf}.checker").__file__) for leaf in LEAVES)):
         names = {node.id for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))) if isinstance(node, ast.Name)}
         names |= {node.attr for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))) if isinstance(node, ast.Attribute)}

@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.materials import revision_head, sign_key
 from audit.checker_lib.uaes.scoped_text import read_facts
-from audit.engine.rule_engine import GuardStop
+from audit.engine.rule_engine import ReadAbort
 from audit.tools.compare import compact
 from audit.tools.read import FormText
 
@@ -173,7 +173,7 @@ def read_body_blocks(reads: OriginalReads, records, missing):
                 ),
             )
         )
-    except GuardStop as exc:
+    except ReadAbort as exc:
         if exc.status != "UNABLE":
             raise
         return set(), False

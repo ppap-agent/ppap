@@ -28,7 +28,7 @@ from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_sect
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.clauses import CheckResult, Finish
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel, SectionModel, SheetModel
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
@@ -683,7 +683,7 @@ class FeatureList:
             p, tile, k, box, image = job
             try:
                 return self.transcribe(image, _DRAWING_PROMPT, _DRAWING_SCHEMA, f"{docname} p{p}块{tile}读取{k}"), ""
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 return None, stop
 
         errors = 0
@@ -715,7 +715,7 @@ class FeatureList:
                     native = bool(f.name and f.spec and agrees and native_spec in {tolerance_key(f.spec), tolerance_key(f.name + f.spec)} and characteristic_name(f.name) in native_spec)
                 sights.append(Sight(p, b, tile, k, f, frame, native, located))
         if jobs and errors == len(jobs):
-            raise GuardStop(Decision.ERR, "图纸原件转写请求均失败，尚未取得业务结论。")
+            raise ReadAbort(Decision.ERR, "图纸原件转写请求均失败，尚未取得业务结论。")
         groups = []
         for s in sights:
             overlaps = [g for g in groups if g[0].page == s.page and any(same_box(t.bbox, s.bbox) for t in g)]
@@ -878,7 +878,7 @@ class FeatureList:
         for item, typed in self.drawings():
             try:
                 kind, numbers, _basis = self.drawing_identity(item, typed)
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.decision == Decision.ERR:
                     raise
                 unread = True
@@ -914,7 +914,7 @@ class FeatureList:
             metadata = getattr(item, "file_metadata", None) or {}
             digest = metadata.get("source_sha256") or metadata.get("sha256")
             if digest and hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                raise GuardStop(Decision.ERR, "冻结图纸内容已变化，尚未取得业务结论。")
+                raise ReadAbort(Decision.ERR, "冻结图纸内容已变化，尚未取得业务结论。")
             return "open", set(), "未读取该格式的图纸"
         pages = drawing_pages(item, read_image=self.transcribe, witness=self.tables.reads.record, cache=self.drawing_cache, limit=1)
         kind, numbers, where, field = drawing_identity(pages)
@@ -1030,7 +1030,7 @@ class FeatureList:
         # rows of that number say is: a number another file writes and no row does is said too, its rows none.
         try:
             stated = self.stated_parts()
-        except GuardStop:
+        except ReadAbort:
             stated = {}
         files: dict[str, list[str]] = {}
         for name, written in sorted(stated.items()):

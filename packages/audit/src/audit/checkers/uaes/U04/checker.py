@@ -48,7 +48,7 @@ from audit.checker_lib.uaes.resources.material_list import (
 )
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.clauses import clause
-from audit.engine.rule_engine import Decision, GuardStop
+from audit.engine.rule_engine import Decision, ReadAbort
 from audit.models import EvidenceSource, FileSpan
 from audit.proofs import ClauseProof, ConflictDefect, Met, NonEmptyExpect, NotApplicable, ReadScope, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap, Violated
 from audit.tools.audit_diagnostics import visual_witnesses
@@ -502,7 +502,7 @@ def clause_3(form: MaterialList) -> ClauseProof:
     for item in refs.items:
         try:
             records.extend(form.identity_fields(ctx, item))
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.status != Decision.UNABLE:
                 raise
             records.append({"kind": "unknown", "where": original_name(item)})
@@ -567,7 +567,7 @@ def clause_3(form: MaterialList) -> ClauseProof:
     # Project and designation cannot obscure an already established wrong-number source.
     try:
         project = form.field_value(ctx, sheet, "UAES项目编号", PROJECT)
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.status != Decision.UNABLE:
             raise
         project = ""  # an unread project is the round's project
@@ -629,7 +629,7 @@ def clause_4(form: MaterialList) -> ClauseProof:
     sheets = form.lists(ctx)
     try:
         part = form.field_value(ctx, sheets[0], "零件号", PART_NUMBER) if len(sheets) == 1 else ""
-    except GuardStop:
+    except ReadAbort:
         part = ""
     part_numbers = labelled_number(part) if not placeholder(part) else set()
     if len(part_numbers) == 1:

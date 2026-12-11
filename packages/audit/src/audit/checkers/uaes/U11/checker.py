@@ -9,7 +9,7 @@ from audit.checker_lib.uaes.sample_history import HistoryTables, read_history, s
 from audit.checker_lib.uaes.tables import PLACEHOLDERS
 from audit.clauses import ClauseReadError, PreparedProof, Verdict, clause
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import Decision, GuardStop
+from audit.engine.rule_engine import Decision, ReadAbort
 from audit.models import ExcelCell
 from audit.proofs import ClauseProof, Met, NonEmptyExpect, NotApplicable, PointOutcome, ReadScope, RuleGap, ScopeDefect, TargetDefect, Undetermined, UnreadGap, Violated
 from audit.tools.compare import compact
@@ -189,7 +189,7 @@ def required_values_and_dates(doc: Original, batch: GroupContextInput) -> Prepar
                 continue
             try:
                 records = history.records(header, date_field="送样日期", count_field="数量", text_field="交付目的", batch_field="批次", placeholders=PLACEHOLDERS, today=date.today())
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.status != Decision.UNABLE:
                     raise
                 outcomes.append(_gap(f"{prefix}:delivery-read", "送样履历记录", stop.message, sources))

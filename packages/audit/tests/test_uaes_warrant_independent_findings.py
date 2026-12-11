@@ -8,7 +8,7 @@ from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U17.checker import clause_1, clause_3, clause_6, clause_7
 from audit.contracts import AuditInput, GroupContextInput
 from audit.customer_leaves import leaf_rules
-from audit.engine.rule_engine import Decision, GuardStop
+from audit.engine.rule_engine import Decision, ReadAbort
 from audit.proofs import ClauseProof, ConflictDefect, SupplyDefect, UnreadGap
 from documents.original import Original
 from openpyxl import Workbook
@@ -114,7 +114,7 @@ def test_contact_defect_survives_unread_seal_without_hiding_technical_failure(tm
         if subject == "供方签署栏局部":
             return {"label": "Supplier Authorized Signature", "entire_field": True, "mark": "handwriting", "detail": "签署线确有笔迹"}
         if subject == "印章全页分区定位":
-            raise GuardStop(decision, "独立印迹读取没有完成")
+            raise ReadAbort(decision, "独立印迹读取没有完成")
         data = {
             "supplier_authorized_signature": {"present": True, "field_box": [130, 630, 470, 690]},
             "print_name": {"present": True, "value": "Alex"},
@@ -210,7 +210,7 @@ def test_unseen_contact_field_is_stated_as_unseen_not_missing(tmp_path, monkeypa
         if subject == "供方签署栏局部":
             return {"label": "Supplier Authorized Signature", "entire_field": True, "mark": "handwriting", "detail": "签署线确有笔迹"}
         if subject == "印章全页分区定位":
-            raise GuardStop(Decision.UNABLE, "独立印迹读取没有完成")
+            raise ReadAbort(Decision.UNABLE, "独立印迹读取没有完成")
         data = {
             "supplier_authorized_signature": {"present": True, "field_box": [130, 630, 470, 690]},
             "print_name": {"present": True, "value": "Alex"},
@@ -235,7 +235,7 @@ def test_unrecognised_signing_date_is_unclear_not_invalid(tmp_path, monkeypatch)
         if subject == "供方签署栏局部":
             return {"label": "Supplier Authorized Signature", "entire_field": True, "mark": "handwriting", "detail": "签署线确有笔迹"}
         if subject == "印章全页分区定位":
-            raise GuardStop(Decision.UNABLE, "独立印迹读取没有完成")
+            raise ReadAbort(Decision.UNABLE, "独立印迹读取没有完成")
         data = {
             "supplier_authorized_signature": {"present": True, "field_box": [130, 630, 470, 690]},
             "print_name": {"present": True, "value": "Alex"},

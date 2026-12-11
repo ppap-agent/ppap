@@ -46,7 +46,7 @@ from audit.checker_lib.uaes.msa import (
 )
 from audit.checker_lib.uaes.resources import control_plan
 from audit.clauses import clause
-from audit.engine.rule_engine import GuardStop, Sheet
+from audit.engine.rule_engine import ReadAbort, Sheet
 from audit.models import EvidenceSource, ExcelCell, FileSpan
 from audit.proofs import (
     BlockedGap,
@@ -584,7 +584,7 @@ def clause_1(read: MsaFacts) -> ClauseProof:
             source = f"《{original_name(plan)}》"
             try:
                 values = read.column_values(plan, control_plan, "控制计划", "控制计划区", "评价测量技术")
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.status != "UNABLE":
                     raise
                 opens.append(f"{source}量具覆盖尚未核实：{stop.message.rstrip('。')}")
@@ -1218,7 +1218,7 @@ def clause_4(read: MsaFacts) -> ClauseProof:
 
         try:
             row_count, named, rows = read.operation_rows(plan, control_plan, "控制计划", "控制计划区", "工序名称", "评价测量技术")
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.status != "UNABLE":
                 raise
             hold("control-plan-unread", "控制计划", stop.message)
@@ -1245,7 +1245,7 @@ def clause_4(read: MsaFacts) -> ClauseProof:
             continue
         try:
             part = read.plan_part(ctx, plan)
-        except GuardStop:
+        except ReadAbort:
             part = None
         if part is None:
             hold("control-plan-part", "控制计划的零件号", "控制计划未能读出唯一的零件号，尚不能确认同零件号的Kappa文件")
@@ -1437,7 +1437,7 @@ def _feature_list_facts(read: MsaFacts, ctx: Any, lists: list[Any]) -> str:
     unwritten = _PLACEHOLDERS | _DECLARED_NA
     try:
         plan_rows = [row for item in read.suite() for row in read.plans(ctx, item)[0]]
-    except GuardStop:
+    except ReadAbort:
         plan_rows = []
     parts: dict[str, list[PlanRow]] = {}
     for row in plan_rows:
@@ -1456,7 +1456,7 @@ def _feature_list_facts(read: MsaFacts, ctx: Any, lists: list[Any]) -> str:
         try:
             found = read.list_rows(ctx, item)
             found = read.list_rows(ctx, item, equipment=False) if found is None else found
-        except GuardStop:
+        except ReadAbort:
             found = None
         written = sorted({raw.strip() for _where, raw, *_ in found or () if _c(raw) and _c(raw) not in unwritten})
         lines = sorted(int(m.group(1)) for where, *_ in found or () if (m := re.search(r"第(\d+)行$", where)))
@@ -1521,7 +1521,7 @@ def clause_6(read: MsaFacts) -> ClauseProof:
             ask += "按哪一份清单、取哪个零件号的行核对？按它核对时，这些行的特殊特性所用量具是否都有写明所测特性且结论合格的分析报告？"
             try:
                 own_rows, own_tables = read.plans(ctx, read.target)
-            except GuardStop:
+            except ReadAbort:
                 own_rows, own_tables = [], []  # Only where the question sits: an unreadable plan leaves it at the whole file.
             # At the plan's part-number cells the question is about; the heading only without them.
             part_cells = [place.cell for row in own_rows if (place := row.fields.get("零件号")) is not None and place.cell is not None]
@@ -1645,7 +1645,7 @@ def clause_6(read: MsaFacts) -> ClauseProof:
             plan = control_plans[0]
             try:
                 methods, plan_part = read.plan_methods(ctx, plan)
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.status != "UNABLE":
                     raise
                 gap = stop.message.rstrip("。")

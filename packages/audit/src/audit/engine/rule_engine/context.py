@@ -4,6 +4,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, NoReturn, Protocol
 
 from documents.table.address import ref
@@ -12,13 +13,21 @@ from openpyxl.worksheet.worksheet import Worksheet
 from audit.clause_scope import ClauseScope
 
 from . import resolver
-from .contracts import Decision, RuleResource, SheetModel
+from .contracts import Decision, DomainTokensModel, RuleResource, SheetModel
 from .excel_ops import DefaultExcelOps
 
 MAX_CELL_READS = 32
+_EMPTY_RESOURCE = RuleResource(
+    sheets=MappingProxyType({}),
+    sections=MappingProxyType({}),
+    columns=MappingProxyType({}),
+    field_blocks=MappingProxyType({}),
+    fields=MappingProxyType({}),
+    tokens=DomainTokensModel(),
+)
 
 
-class GuardStop(Exception):
+class ReadAbort(Exception):
     """Structured short-circuit used by typed rule context."""
 
     def __init__(self, decision: Decision, message: str) -> None:
@@ -33,7 +42,7 @@ class GuardStop(Exception):
         return "ERR" if self.decision == Decision.ERR else "NG"
 
 
-class MissingStructure(GuardStop):
+class MissingStructure(ReadAbort):
     """A sheet, section, column or field the rule needs was not found where the resource looks for it.
     ``labels`` are the words that would name it on an original."""
 
@@ -46,7 +55,7 @@ def _compact(text: str) -> str:
     return "".join(str(text).split()).casefold()
 
 
-def converted_structure_stop(stop: GuardStop, metadata: object) -> GuardStop:
+def converted_structure_stop(stop: ReadAbort, metadata: object) -> ReadAbort:
     """On a workbook our PDF conversion produced, a structure missing from the conversion is unread, not absent, unless
     the original's own text layer has text and names it nowhere: then the original lacks it."""
     if not (isinstance(stop, MissingStructure) and stop.status == "NG" and isinstance(metadata, dict) and metadata.get("source_pdf_url")):
@@ -55,7 +64,7 @@ def converted_structure_stop(stop: GuardStop, metadata: object) -> GuardStop:
     labels = [_compact(label) for label in stop.labels if _compact(label)]
     if text and labels and not any(label in text for label in labels):
         return stop
-    return GuardStop(Decision.UNABLE, f"{stop.message.rstrip('。')}：原件为PDF，表格由转换得到，转换结果中没有不等于原件缺少，需人工复核。")
+    return ReadAbort(Decision.UNABLE, f"{stop.message.rstrip('。')}：原件为PDF，表格由转换得到，转换结果中没有不等于原件缺少，需人工复核。")
 
 
 def _pdf_text(path: str) -> str:
@@ -69,8 +78,8 @@ def _pdf_text(path: str) -> str:
         return ""
 
 
-def unable(message: str) -> GuardStop:
-    return GuardStop(Decision.UNABLE, message)
+def unable(message: str) -> ReadAbort:
+    return ReadAbort(Decision.UNABLE, message)
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +166,7 @@ class RuleContext(ClauseScope):
         self,
         ops: ExcelOps | None,
         workbook: Any,
-        resource: RuleResource,
+        resource: RuleResource | None = None,
         source_path: str | None = None,
         *,
         file_version_id: str = "",
@@ -165,7 +174,7 @@ class RuleContext(ClauseScope):
         super().__init__()
         self._ops = DefaultExcelOps() if ops is None else ops
         self._workbook = workbook
-        self._resource = resource
+        self._resource = _EMPTY_RESOURCE if resource is None else resource
         self._source_path = source_path
         self._sheet_cache: dict[str, Worksheet] = {}
         self._section_cache: dict[tuple[int, str], ResolvedSection] = {}
@@ -324,20 +333,13 @@ class RuleContext(ClauseScope):
             return
         self.note_unresolved(f"{label}搜索未完成，不能确认不存在")
 
-    def enable_ng_collection(self, topn: int) -> None:
-        super().enable_ng_collection(topn)
-        self._cells.clear()
-        self._cell_index.clear()
-        self._cell_excerpts.clear()
-        self._cells_truncated = False
-
     def _raise_or_ignore(self, decision: Decision, message: str, labels: tuple[str, ...] = ()) -> None:
         if decision == Decision.IGNORE:
             return
         raise MissingStructure(decision, message, labels)
 
     def _fail(self, decision: Decision, message: str) -> NoReturn:
-        raise GuardStop(decision, message)
+        raise ReadAbort(decision, message)
 
     def sheet(
         self,
@@ -605,7 +607,7 @@ class RuleContext(ClauseScope):
                     if getattr(cell, "data_type", None) == "e":
                         self.note_unreadable_cell()
                         self.note_cell(ws.title, cell.row, cell.column, file_version_id=self.version_for_worksheet(ws))
-                        raise GuardStop(Decision.UNABLE, f"字段[{canonical_name}]的搜索区域含不可读单元格，不能确认字段不存在")
+                        raise ReadAbort(Decision.UNABLE, f"字段[{canonical_name}]的搜索区域含不可读单元格，不能确认字段不存在")
 
     def _resolve_field(
         self,

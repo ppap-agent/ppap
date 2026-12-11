@@ -4,7 +4,8 @@ from unittest.mock import Mock
 
 import fitz
 import pytest
-from audit.clauses import clause, ok
+from audit.clauses import clause
+from audit.proofs import ClauseProof, Met
 from audit.tools.visual import observe, original_region_pixels, rendering_original
 from documents.original import Original
 
@@ -40,7 +41,7 @@ def test_sibling_clauses_observe_again_but_render_the_same_pdf_region_once(tmp_p
             reads = OriginalReads(doc)
             marks = observe(batch.by_audit_id[doc.file_version_id], {field: "present"}, operation="test")
             reads.include(marks.sources)
-            return ok(field, reads.evidence)
+            return ClauseProof(outcomes=(Met(witnesses=tuple(reads.evidence.sources), summary=field),))
 
         return accept(original)
 

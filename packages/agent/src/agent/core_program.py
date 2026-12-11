@@ -118,7 +118,7 @@ def write_audit_manifest(
         stage(name, body)
         source_paths[identity] = name
     for index, (digest, files) in enumerate(sorted(programs.items())):
-        if "checker.py" not in files or set(files) - {"checker.py", "resources.py"}:
+        if set(files) != {"checker.py"}:
             raise ValueError("invalid_checker_program_files")
         program_paths[digest] = {}
         for name, body in sorted(files.items()):
@@ -338,7 +338,7 @@ class CoreRuntime:
             suite = self.suite_for_revision(target.suite_revision_id, snapshot.tenant_id)
             if suite.revision.resolved_digest != target.suite_digest:
                 raise DeepError("deep_integrity_mismatch")
-            code = {name: body for name, body in suite.files.items() if name in {"checker.py", "resources.py"}}
+            code = {name: body for name, body in suite.files.items() if name == "checker.py"}
             if checker_digest(code) != target.binding.checker_digest:
                 raise DeepError("deep_integrity_mismatch")
             programs[target.binding.checker_digest] = code

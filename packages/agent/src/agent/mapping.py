@@ -6,10 +6,8 @@ from collections.abc import Mapping
 from typing import Literal, cast
 
 from audit.audits import REFERENCE, TARGET, RoundWork
-from audit.checker_core import freeze_projected_points
-from audit.contracts import DiagnosticPoint, EvidenceSource
+from audit.contracts import EvidenceSource
 from audit.models import public_locator
-from audit.proofs import Undetermined
 
 from agent.client import DeepError
 from agent.protocol import DeepCoverage, DeepFinding, ExecuteRequest, ExecuteResponse, FrozenFile
@@ -219,31 +217,17 @@ def checker_response(
                 if matched_result.fact_evaluation is not None and matched_result.fact_evaluation.file_version_id == target.file_version_id:
                     semantic["fact_evaluation"] = matched_result.fact_evaluation.model_dump(mode="json")
             # This marker describes the execution contract, not the presence of evidence.
-            semantic["diagnostic_schema_version"] = "1"
             if matched_result and matched_result.proof is not None and matched_result.proof.status == status:
                 proof = matched_result.proof
                 semantic["diagnostic_schema_version"] = "2"
                 semantic["clause_proof"] = proof.model_dump(mode="json")
                 semantic["proof_points"] = [point.model_dump(mode="json") for point in proof.proof_points()]
-                semantic["diagnostic_complete"] = not (proof.fact_questions or any(isinstance(outcome, Undetermined) for outcome in proof.outcomes))
             elif status in {"NG", "UNABLE", "ERR"}:
-                proposed = matched_result.diagnostic_points if matched_result else ()
-                points = _checked_diagnostic_points(
-                    proposed,
-                    status=status,
-                    target_version=target.file_version_id,
-                    rule_text=str(semantic["rule_text"]),
-                    cited=sources,
-                    file_facts=file_facts,
-                    frozen_sha256=frozen_sha256,
-                )
-                bound = len(points) == len(proposed)
-                if not points or not bound:
-                    notice = "execution_failed" if status == "ERR" else "diagnostic_unavailable"
-                    if not any(point["kind"] == notice for point in points):
-                        points.append({"kind": notice, "point_id": "execution", "sources": []})
-                semantic["diagnostic_points"] = points
-                semantic["diagnostic_complete"] = bool(proposed and bound and matched_result and matched_result.diagnostic_complete)
+                semantic["diagnostic_schema_version"] = "1"
+                notice = "execution_failed" if status == "ERR" else "diagnostic_unavailable"
+                semantic["diagnostic_points"] = [{"kind": notice, "point_id": "execution", "sources": []}]
+            else:
+                semantic["diagnostic_schema_version"] = "2"
             # Level and its override are report facts; the verdict is unchanged.
             if matched_result and matched_result.status == "NG" and status == "NG":
                 if matched_result.severity:
@@ -449,16 +433,6 @@ def _finished_scan_scope(result) -> dict[str, int] | None:
     return {"total": total, "checked": checked, "unknown": unknown}
 
 
-def unproven_pass(status: object, performed: object, empty_scope_basis: object, suggestions: object, *, assertions: object = None) -> str | None:
-    """Why a checker's PASS proves nothing, or None: a PASS that ran no check and names no empty scope is a technical error.
-
-    Sample and candidate runs apply the same rule, so a clause that would fail this way in an audit fails there too."""
-    count = assertions if assertions is not None else performed
-    if status != "PASS" or str(empty_scope_basis or "").strip() or not (count == 0 or count is None):
-        return None
-    return "零断言不能判为通过。" if str(suggestions or "").strip() else "空结果不能判为通过。"
-
-
 def _checker_finding(
     result, *, file_version_id: str, file_facts: Mapping[str, tuple[str, str]], frozen_sha256: Mapping[str, str] | None = None
 ) -> tuple[Literal["PASS", "NG", "ERR", "UNABLE", "NA"], str, bool, list[dict]]:
@@ -467,7 +441,6 @@ def _checker_finding(
     allowed = {"PASS", "NG", "ERR", "UNABLE", "NA"}
     status = result.status if result.status in allowed else "ERR"
     suggestions = result.suggestions or ("本项没有检查结论，不能判为通过。" if status == "ERR" else "")
-    performed = getattr(result, "checks_performed", None)
     pending_question = bool(getattr(result, "clarifications", None))
     if pending_question and status == "PASS":
         status = "UNABLE"
@@ -479,9 +452,7 @@ def _checker_finding(
         note = "含义未确认，不能判为不适用。"
         if note not in suggestions:
             suggestions = f"{suggestions}；{note}" if suggestions else note
-    if unproven := unproven_pass(status, performed, getattr(result, "empty_scope_basis", ""), result.suggestions, assertions=getattr(result, "assertions_performed", None)):
-        status, suggestions = "ERR", unproven
-    elif status == "PASS" and _gap_blocks_pass(result):
+    if status == "PASS" and _gap_blocks_pass(result):
         status = "UNABLE"
         note = "原件定位、读取或预算未完成，不能判为通过。"
         if note not in suggestions:
@@ -529,31 +500,6 @@ def _public_source(source: EvidenceSource, *, file_facts: Mapping[str, tuple[str
         "locator": source.locator.model_dump(mode="json"),
         "excerpt": source.excerpt,
     }
-
-
-def _checked_diagnostic_points(
-    points: tuple[DiagnosticPoint, ...],
-    *,
-    status: Literal["NG", "UNABLE", "ERR"],
-    target_version: str,
-    cited: list[dict],
-    rule_text: str = "",
-    file_facts: Mapping[str, tuple[str, str]],
-    frozen_sha256: Mapping[str, str],
-) -> list[dict]:
-    """Publish independent, located points; the caller retains the full original finding when partial."""
-    proposed = [
-        {
-            **point.model_dump(mode="json", exclude={"sources"}, exclude_none=True),
-            "sources": [_public_source(witness, file_facts=file_facts, frozen_sha256=frozen_sha256) for witness in point.sources],
-        }
-        for point in points
-    ]
-    row, _ = freeze_projected_points(proposed, cited, references=tuple(file_facts), rule_text=rule_text, target=target_version, status=status)
-    # The caller publishes one notice for any dropped point, including a point
-    # rejected earlier by the runtime. Only carry through notices already present.
-    carried = {point.kind for point in points if point.kind in ("diagnostic_unavailable", "execution_failed")}
-    return [point for point in row["diagnostic_points"] if point["kind"] not in {"diagnostic_unavailable", "execution_failed"} or point["kind"] in carried]
 
 
 def product_result(response: ExecuteResponse, work: RoundWork) -> dict:

@@ -329,11 +329,11 @@ class DefaultExcelOps:
                         break
             except Exception as exc:
                 # A failed detection is not an absent stamp.
-                from .context import GuardStop
+                from .context import ReadAbort
                 from .contracts import Decision
 
                 logger.warning("Worksheet stamp detection failed [%s]: %s", ws.title, exc)
-                raise GuardStop(Decision.UNABLE, f"工作表“{ws.title}”的图片未能完成印章与签名识别，尚不能确认是否有印章，需人工复核。") from exc
+                raise ReadAbort(Decision.UNABLE, f"工作表“{ws.title}”的图片未能完成印章与签名识别，尚不能确认是否有印章，需人工复核。") from exc
 
         result = (has_seal, has_signature_or_stamp)
         self._sheet_stamp_signal_cache[cache_key] = result

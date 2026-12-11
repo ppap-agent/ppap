@@ -20,7 +20,7 @@ from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.contracts import AuditInput, EvidenceSource
-from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.tools.audit_diagnostics import LocatedComponents, operand_sources
 from audit.tools.batch import has_unavailable_counterpart
@@ -272,7 +272,7 @@ class ReportTableReads(TableRead):
         if ref := report.cells.get(name):
             try:
                 return self.facts.cite(*ref)
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.decision != Decision.UNABLE:
                     raise
         return None
@@ -397,7 +397,7 @@ class ReportTableReads(TableRead):
     def _optional_section(sheet: Sheet, name: str):
         try:
             return sheet.section(name)
-        except GuardStop:
+        except ReadAbort:
             return None
 
     def statistics_report(self, sheet: Sheet, section) -> Report:
@@ -544,7 +544,7 @@ class ReportTableReads(TableRead):
         for sheet in self.sheets(ctx):
             try:
                 report = self.statistics_in_sheet(sheet)
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.decision != Decision.UNABLE:
                     raise
                 yield sheet, Report(f"“{sheet.title}”", gaps=dict.fromkeys(("Cpk", "Ppk", "读数次数"), stop.message))
@@ -702,7 +702,7 @@ class ReportTableReads(TableRead):
                 if compact(cell.value) not in _EMPTY | _NAME:
                     refs.append(self.facts.cite(sheet, index, column))
             return tuple(refs) if len(refs) > 1 else ()
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
                 raise
             return ()

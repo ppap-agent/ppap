@@ -53,7 +53,14 @@ class ControlledContainer:
 
 
 def frozen_trial():
-    files = {"checker.py": b"from audit.clauses import clause, unable\n@clause('R1')\ndef check(doc, batch): return unable('Fixture', None)\n"}
+    files = {
+        "checker.py": (
+            b"from audit.clauses import clause\n"
+            b"from audit.proofs import ClauseProof, Undetermined, UnreadGap\n"
+            b"@clause('R1')\n"
+            b"def check(doc, batch): return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id='g', scope_label='original', reason='Fixture')),))\n"
+        )
+    }
     digest = checker_digest(files)
     raw = b"original"
     source = FrozenInput("file", hashlib.sha256(raw).hexdigest(), "target", "file.txt")

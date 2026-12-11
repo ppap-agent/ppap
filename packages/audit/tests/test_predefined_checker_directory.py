@@ -14,8 +14,7 @@ from audit.presets import customer_presets
 from audit.standard_suites import _CHECKERS_ROOT, customer_directory, customer_name, load_predefined_checkers, predefined_directory_suites, predefined_sources
 
 ROOT = Path(__file__).resolve().parents[3]
-CHECKER = "def create_audit(audit_file, rule, group_context=None):\n    return None\n"
-RESOURCES = b'RESOURCE = {"methods": {"C1": "rule_1"}}\n'
+CHECKER = 'from audit.clauses import clause\n\n@clause("C1")\ndef check_c1(doc, batch):\n    return None\n'
 RULES = {"rules": [{"id": "C1", "rule_to_check": "clause"}]}
 
 
@@ -24,29 +23,26 @@ def given(rules: dict):
     return lambda customer, group: rules
 
 
-def write_leaf(root: Path, source_path: str, *, checker: str = CHECKER, resources: bytes | None = RESOURCES, extra: dict[str, bytes] | None = None) -> Path:
+def write_leaf(root: Path, source_path: str, *, checker: str = CHECKER, extra: dict[str, bytes] | None = None) -> Path:
     directory = root.joinpath(*source_path.split("/"))
     directory.mkdir(parents=True)
     (directory / "checker.py").write_text(checker, encoding="utf-8")
-    if resources is not None:
-        (directory / "resources.py").write_bytes(resources)
     for name, content in (extra or {}).items():
         (directory / name).write_bytes(content)
     return directory
 
 
 def test_every_registered_leaf_takes_its_clauses_from_the_mainline_and_binds_each_or_lists_it_unchecked():
-    from audit.engine.checkers.rule_declarations import discover_declared_rules
-
     directory = {suite.suite_key: suite for suite in predefined_directory_suites()}
     assert set(directory) == {f"{preset.customer}:{preset.entry_id}" for preset in customer_presets()}
     assert [(preset.customer, preset.entry_id) for preset in customer_presets()] == [(customer, leaf.entry) for customer, leaves in LEAVES.items() for leaf in leaves]
     for preset in customer_presets():
         suite = directory[f"{preset.customer}:{preset.entry_id}"]
-        assert set(suite.files) == {"rules.json", *suite.program_files}
-        for name in suite.program_files:
-            assert suite.files[name] == (_CHECKERS_ROOT / suite.source_path / name).read_bytes()
+        assert set(suite.files) == {"rules.json", "checker.py"}
+        assert set(suite.program_files) == {"checker.py"}
+        assert suite.files["checker.py"] == (_CHECKERS_ROOT / suite.source_path / "checker.py").read_bytes()
         assert not (_CHECKERS_ROOT / suite.source_path / "rules.json").exists()
+        assert not (_CHECKERS_ROOT / suite.source_path / "resources.py").exists()
         rules = json.loads(suite.files["rules.json"])
         clause_ids = [clause.id for clause in preset.clauses]
         assert {k: v for k, v in rules.items() if k != "checker_binding"} == leaf_rules(preset.customer, preset.entry_id)
@@ -54,35 +50,18 @@ def test_every_registered_leaf_takes_its_clauses_from_the_mainline_and_binds_eac
         assert [row["id"] for row in rules["rules"]] == clause_ids
         assert [row["rule_to_check"] for row in rules["rules"]] == [clause.text for clause in preset.clauses]
         assert rules["checker_binding"] == dict(suite.entrypoints)
-        # Every source clause is bound or registered unchecked; the program binds nothing the source lacks.
         unchecked = registered_leaf(preset.customer, preset.entry_id).unchecked
         assert set(suite.entrypoints) == set(clause_ids) - set(unchecked) and set(unchecked) <= set(clause_ids)
         assert rules["directory_coverage"] == ("partial" if unchecked else "complete")
-        if "resources.py" not in suite.program_files:
-            assert all(entry.startswith("checker:") and entry != "checker:create_audit" for entry in suite.entrypoints.values())
-            continue
-        assert all(entry == "checker:create_audit" for entry in suite.entrypoints.values())
-        namespace: dict = {}
-        exec(suite.files["resources.py"], namespace)
-        resource = namespace["RESOURCE"]
-        assert resource["customer"] == preset.customer and resource["preset_key"] == preset.entry_id
-        assert set(resource["methods"]) == set(clause_ids)
-        for path in set(resource["carriers"].values()):
-            assert path.startswith("audit.checker_lib." + customer_directory(preset.customer) + "."), path
-            module, name = path.split(":", 1)
-            cls = getattr(importlib.import_module(module), name)
-            declared = getattr(cls, "TARGET_EXCEL_AGENT_CLASS", None) or cls
-            assert set(resource["methods"].values()) <= dict(discover_declared_rules(declared)).keys(), path
+        assert all(entry.startswith("checker:") for entry in suite.entrypoints.values())
 
 
-def test_every_customer_registers_every_clause_directly_without_a_factory():
+def test_every_customer_registers_every_clause_directly_in_single_checker_file():
     suites = list(predefined_directory_suites())
     assert len(suites) == 53
     assert sum(len(suite.entrypoints) for suite in suites) == 254
     for suite in suites:
         assert set(suite.program_files) == {"checker.py"}
-        assert all(entry != "checker:create_audit" for entry in suite.entrypoints.values())
-
         # Clause code asks readers for facts, never opens formats or calls the model itself.
         forbidden = {"fitz", "openpyxl", "xlrd", "zipfile", "documents.ai"}
         for node in ast.walk(ast.parse(suite.program_files["checker.py"])):
@@ -129,19 +108,21 @@ def test_scan_finds_leaves_on_the_filesystem_and_asks_the_rule_source_for_their_
     assert asked == [("示例客户", "Z99")]
 
 
-def test_a_leaf_the_register_does_not_know_or_that_keeps_its_own_rules_file_fails(tmp_path):
+def test_a_leaf_the_register_does_not_know_or_that_keeps_forbidden_files_fails(tmp_path):
     write_leaf(tmp_path, "示例客户/Z99")
     with pytest.raises(ValueError, match="predefined_unregistered_leaf"):
         load_predefined_checkers(tmp_path)
     write_leaf(tmp_path / "other", "uaes/U08", extra={"rules.json": json.dumps(RULES).encode()})
     with pytest.raises(ValueError, match="predefined_unknown_asset"):
         load_predefined_checkers(tmp_path / "other", given(RULES))
+    write_leaf(tmp_path / "legacy-res", "li/L08", extra={"resources.py": b"RESOURCE = {}\n"})
+    with pytest.raises(ValueError, match="predefined_unknown_asset"):
+        load_predefined_checkers(tmp_path / "legacy-res", given(RULES))
 
 
 def test_navigation_derives_identity_and_order_from_real_paths(tmp_path):
     paths = ("uaes/U07", "uaes/U08", "li/L07", "nio/N03")
     for path in reversed(paths):
-        directory, group = path.split("/")
         write_leaf(tmp_path, path)
     found = predefined_sources(tmp_path, lambda customer, group: {**RULES, "title": "规则 " + group, "customers": [customer], "preset_key": group})
     assert [row.path for row in found] == sorted(paths, key=lambda path: path.encode())
@@ -162,17 +143,18 @@ def test_metadata_cannot_override_a_directory_identity(tmp_path, claim):
 
 
 def test_internal_file_symlink_is_not_a_source_asset(tmp_path):
-    directory = write_leaf(tmp_path, "uaes/U08")
-    resources = directory / "resources.py"
-    resources.rename(tmp_path / "elsewhere.py")
-    resources.symlink_to(tmp_path / "elsewhere.py")
+    directory = write_leaf(tmp_path, "uaes/U08", extra={"appendix.json": b"[]"})
+    appendix = directory / "appendix.json"
+    appendix.rename(tmp_path / "elsewhere.json")
+    appendix.symlink_to(tmp_path / "elsewhere.json")
     with pytest.raises(ValueError, match="predefined_path_escape"):
         predefined_sources(tmp_path, given(RULES))
 
 
 def test_related_keys_come_from_the_rule_source_and_do_not_fall_back(tmp_path):
     two = [{"id": "C1", "rule_to_check": "clause"}, {"id": "C2", "rule_to_check": "other"}]
-    write_leaf(tmp_path, "示例客户/Z99", resources=b'RESOURCE = {"methods": {"C1": "rule_1", "C2": "rule_2"}}\n')
+    both_checker = CHECKER + '\n@clause("C2")\ndef check_c2(doc, batch):\n    return None\n'
+    write_leaf(tmp_path, "示例客户/Z99", checker=both_checker)
     write_leaf(tmp_path, "uaes/U08")
     sources = {
         "Z99": {"rules": two, "related_suite_keys": ["示例客户:Z01"]},
@@ -189,10 +171,10 @@ def test_bytecode_cache_does_not_drop_an_installed_leaf(tmp_path):
     cache = directory / "__pycache__"
     cache.mkdir()
     (cache / "checker.cpython-312.pyc").write_bytes(b"\x00pyc")
-    (directory / "resources.cpython-312.pyc").write_bytes(b"\x00pyc")
+    (directory / "checker.cpython-312.pyc").write_bytes(b"\x00pyc")
     found = load_predefined_checkers(tmp_path, given(RULES))
     assert [suite.source_path for suite in found] == ["uaes/U08"]
-    assert set(found[0].files) == {"checker.py", "resources.py", "rules.json"}
+    assert set(found[0].files) == {"checker.py", "rules.json"}
 
 
 @pytest.mark.parametrize(
@@ -206,7 +188,7 @@ def test_bytecode_cache_does_not_drop_an_installed_leaf(tmp_path):
         ("binding", "predefined_invalid_binding"),
         ("entrypoint", "predefined_invalid_binding"),
         ("syntax", "predefined_checker_syntax"),
-        ("factory", "predefined_checker_entrypoint_missing"),
+        ("no_clause", "predefined_checker_entrypoint_missing"),
         ("legacy", "predefined_legacy_checker_import"),
         ("name", "predefined_invalid_name"),
         ("coverage", "predefined_invalid_rules"),
@@ -219,12 +201,11 @@ def test_directory_failures_do_not_fall_back(tmp_path, mutate, code):
     if mutate == "missing":
         directory = tmp_path / "uaes" / "U08"
         directory.mkdir(parents=True)
-        (directory / "resources.py").write_bytes(RESOURCES)
+        (directory / "appendix.json").write_bytes(b"[]")
     elif mutate == "name":
         write_leaf(tmp_path, "UAES:BAD/U08")
     else:
         checker = CHECKER
-        resources = RESOURCES
         extra = {}
         if mutate == "unknown":
             extra["notes.txt"] = b"x"
@@ -233,22 +214,22 @@ def test_directory_failures_do_not_fall_back(tmp_path, mutate, code):
         elif mutate == "rules":
             rules = {"rules": [{"id": "C1"}, {"id": "C1"}]}
         elif mutate == "binding":
-            resources = b'RESOURCE = {"methods": {"missing": "rule_1"}}\n'
+            checker = 'from audit.clauses import clause\n\n@clause("missing")\ndef check_missing(doc, batch):\n    return None\n'
         elif mutate == "entrypoint":
-            resources = b'RESOURCE = {"methods": {"C1": rule_1}}\n'
+            checker = "from audit.clauses import clause\n\n@clause(123)\ndef check_bad(doc, batch):\n    return None\n"
         elif mutate == "syntax":
-            checker = "def create_audit(\n"
-        elif mutate == "factory":
-            checker = "# No checker entrypoint.\n"
+            checker = "def broken(\n"
+        elif mutate == "no_clause":
+            checker = "# No declared @clause entrypoint.\n"
         elif mutate == "legacy":
-            checker = "from audit.checker_lib.uaes.control_plan import UaesControlPlanAgent\n\ndef create_audit(audit_file, rule, group_context=None):\n    return UaesControlPlanAgent\n"
+            checker = 'from audit.checker_lib.li import proof_shard_a\nfrom audit.clauses import clause\n\n@clause("C1")\ndef check_c1(doc, batch):\n    return proof_shard_a\n'
         elif mutate == "coverage":
             rules = {**RULES, "directory_coverage": "partial"}
         elif mutate == "related":
             rules = {**RULES, "related_suite_keys": ["uaes/U07"]}
         elif mutate == "partial":
-            resources = b'RESOURCE = {"methods": {}}\n'
-        write_leaf(tmp_path, "uaes/U08", checker=checker, resources=resources, extra=extra)
+            rules = {"rules": [{"id": "C1", "rule_to_check": "clause"}, {"id": "C2", "rule_to_check": "other"}]}
+        write_leaf(tmp_path, "uaes/U08", checker=checker, extra=extra)
         if mutate == "nested":
             (tmp_path / "uaes" / "U08" / "nested").mkdir()
     with pytest.raises(ValueError, match=code):
@@ -283,14 +264,6 @@ def test_scan_does_not_execute_checker_source(tmp_path):
     assert found[0].source_path == "uaes/U08"
 
 
-def test_empty_binding_is_stored_but_authorizes_no_clause(tmp_path):
-    write_leaf(tmp_path, "uaes/U08", resources=b'RESOURCE = {"methods": {}}\n')
-    suite = load_predefined_checkers(tmp_path, given({**RULES, "directory_coverage": "partial"}))[0]
-    assert json.loads(suite.files["rules.json"])["checker_binding"] == {}
-    assert suite.entrypoints == {}
-    assert suite.related_suite_keys == ()
-
-
 def test_scan_order_is_independent_of_locale(tmp_path, monkeypatch):
     write_leaf(tmp_path, "li/L08")
     write_leaf(tmp_path, "uaes/U08")
@@ -304,7 +277,6 @@ def test_scan_order_is_independent_of_locale(tmp_path, monkeypatch):
 def test_wheel_and_container_context_keep_the_same_leaf_bytes(tmp_path):
     app = (ROOT / "deploy/app/Dockerfile").read_text(encoding="utf-8")
     assert "COPY packages /app/packages" in app
-    # Deep is a stage of the same image graph: it runs the app stage's own /app source, checkers included.
     assert "FROM app AS deep" in app
     assert "ln -s /app/packages/audit/src/audit /opt/agent/semantic" in app
     ignored = {line.strip() for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()}
@@ -348,7 +320,7 @@ def first(context):
 raise AssertionError("source discovery executed checker code")
 """
     rules = {"rules": [{"id": "A"}, {"id": "B"}]}
-    write_leaf(tmp_path, "uaes/U08", checker=source, resources=None)
+    write_leaf(tmp_path, "uaes/U08", checker=source)
     (suite,) = load_predefined_checkers(tmp_path, given(rules))
     assert list(suite.entrypoints.items()) == [("A", "checker:first"), ("B", "checker:second")]
     assert json.loads(suite.files["rules.json"]) == {**rules, "checker_binding": dict(suite.entrypoints)}
@@ -357,6 +329,6 @@ raise AssertionError("source discovery executed checker code")
 
 @pytest.mark.parametrize("other", ['@clause("A")\ndef second(ctx): pass', '@clause("B")\ndef first(ctx): pass', "@clause(unknown)\ndef second(ctx): pass", '@clause("outside")\ndef second(ctx): pass'])
 def test_ambiguous_or_unknown_declared_clause_is_rejected(tmp_path, other):
-    write_leaf(tmp_path, "uaes/U08", checker='@clause("A")\ndef first(ctx): pass\n' + other, resources=None)
+    write_leaf(tmp_path, "uaes/U08", checker='@clause("A")\ndef first(ctx): pass\n' + other)
     with pytest.raises(ValueError, match="predefined_invalid_binding"):
         load_predefined_checkers(tmp_path, given({"rules": [{"id": "A"}, {"id": "B"}]}))

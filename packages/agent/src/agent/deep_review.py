@@ -270,8 +270,6 @@ def _point_sources(point: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 def _point_operand(point: Mapping[str, Any], source_index: int) -> str | None:
     kind = point.get("kind")
-    if kind == "mismatch" and source_index in (0, 1):
-        return str(point["expected" if source_index == 0 else "actual"])
     if kind == "conflict_defect" and source_index in (0, 1):
         return str(point["left_value" if source_index == 0 else "right_value"])
     if kind == "target_defect":
@@ -289,7 +287,7 @@ def _editable_points(finding: Mapping[str, Any]) -> list[dict[str, Any]]:
         except ValidationError as exc:
             raise ValueError("point_missing_or_ambiguous") from exc
         return [point.model_dump(mode="json") for point in proof.proof_points()]
-    return list(finding.get("diagnostic_points") or [])
+    return []
 
 
 def _supports_source_edit(point: Mapping[str, Any], edit: PointEdit, old: Mapping[str, str], location: Mapping[str, Any]) -> bool:
@@ -446,8 +444,6 @@ def _patched_proof(raw_proof: Mapping[str, Any], patches: Sequence[Mapping[str, 
 
 
 def _protected_reason(finding: Mapping[str, Any]) -> str | None:
-    if any(p["kind"] not in {"diagnostic_unavailable", "execution_failed"} for p in finding.get("diagnostic_points", ())) or finding.get("diagnostic_rejected"):
-        return "independent_points_require_scoped_review"
     if (raw_proof := finding.get("proof")) is not None:
         try:
             proof = ClauseProof.model_validate(raw_proof)
@@ -606,7 +602,6 @@ def stage_review(
     sources: Mapping[str, bytes],
     target: FrozenTarget,
     program: Mapping[str, Mapping[str, Any]],
-    resources: bytes | None,
     unavailable: frozenset[str],
     feedback: str | None = None,
 ) -> str:
@@ -635,14 +630,11 @@ def stage_review(
     (stage / "rules.json").write_text(json.dumps({"rules": rules["rules"].get("rules", []), "appendix": rules["appendix"]}, ensure_ascii=False, indent=1), encoding="utf-8")
     snapshot_digest = snapshot.input_digest
     (stage / "program-results.json").write_text(json.dumps([_program_view(clause, finding, snapshot_digest) for clause, finding in program.items()], ensure_ascii=False, indent=1), encoding="utf-8")
-    if resources:
-        (stage / "resources-hint.py").write_bytes(resources)
     target_entry = next(item for item in listed if item["file_version_id"] == target.file_version_id)
     lines = [
         "本次任务：深度复核。按 AGENTS.md 逐条复核程序结论，结果写入 execution.json。",
         f"目标文件：{target_entry['filename']}（file_version_id={target.file_version_id}，路径 {target_entry['path']}）。",
-        "输入：files.json（同批全部文件与路径）、rules.json（本次冻结条款与已确认附录）、program-results.json（程序对每条的结论、证据、诊断）"
-        + ("、resources-hint.py（该类型检查程序的表名、表头锚点、列别名、PDF 配置，仅作“在哪找”的线索）。" if resources else "。"),
+        "输入：files.json（同批全部文件与路径）、rules.json（本次冻结条款与已确认附录）、program-results.json（程序对每条的结论、证据、诊断）。",
         f"program-results.json 共 {len(program)} 条，execution.json 的 reviews 必须恰好覆盖这些 clause_id，每条一项。",
     ]
     if feedback:
@@ -653,9 +645,7 @@ def stage_review(
 def _program_view(clause: str, finding: Mapping[str, Any], snapshot_digest: str) -> dict[str, Any]:
     keep = ("status", "suggestions", "evidence", "checks_performed", "assertions_performed", "scope", "empty_scope_basis", "clarifications", "fact_questions", "severity", "proof")
     view = {"clause_id": clause, **{key: finding[key] for key in keep if finding.get(key) not in (None, "", [], {})}}
-    if points := finding.get("diagnostic_points"):
-        view.update(diagnostic_points=points, base_receipt=_receipt(finding, snapshot_digest))
-    elif (raw_proof := finding.get("proof")) is not None:
+    if (raw_proof := finding.get("proof")) is not None:
         with_receipt = False
         try:
             with_receipt = bool(ClauseProof.model_validate(raw_proof).proof_points())
@@ -738,7 +728,7 @@ def _review_target(
             break
         stage = work / f"review-{index}-{attempt}"
         stage.mkdir(parents=True)
-        prompt = stage_review(stage, snapshot, sources, target, program, programs[target.binding.checker_digest].get("resources.py"), unavailable, feedback)
+        prompt = stage_review(stage, snapshot, sources, target, program, unavailable, feedback)
         try:
             review = runner.run(stage, prompt, DeepReview, deadline)
             state = {"state": "completed", "reviews": check_review(review, target=target, program=program, reader=reader, unavailable=unavailable)}
@@ -787,18 +777,19 @@ def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, 
         if any(citation.file_version_id not in known for _, _, citation in _source_edits(finding, edits, snapshot)):
             raise ValueError("file_not_in_round")
         patch_dicts = [edit.model_dump(exclude_none=True) for edit in edits]
-        if finding.get("proof") is not None:
-            patched, _ = _patched_proof(finding["proof"], patch_dicts)
-            sources = patched.cited_sources()
-            if not 1 <= len(sources) <= MAX_EVIDENCE or any(_typed_locator(source.locator.model_dump(mode="json")) is None for source in sources):
-                raise ValueError("record")
-            rule_text = next((str(rule.get("rule_to_check") or "") for rule in target.rules.get("rules", ()) if isinstance(rule, Mapping) and str(rule.get("id")) == raw["clause_id"]), "")
-            checked = ProofChecker.verify_clause_proof(patched, target_version=target.file_version_id, allowed_versions=known, rule_text=rule_text)
-            if not checked.ok or checked.proof is None or checked.proof.status != finding["status"]:
-                raise ValueError("record")
-            digests = {item.file_version_id: item.sha256 for item in snapshot.inputs}
-            if any(source.source_sha256 is not None and source.source_sha256 != digests[source.file_version_id] for source in sources):
-                raise ValueError("record")
+        if finding.get("proof") is None:
+            raise ValueError("record")
+        patched, _ = _patched_proof(finding["proof"], patch_dicts)
+        sources = patched.cited_sources()
+        if not 1 <= len(sources) <= MAX_EVIDENCE or any(_typed_locator(source.locator.model_dump(mode="json")) is None for source in sources):
+            raise ValueError("record")
+        rule_text = next((str(rule.get("rule_to_check") or "") for rule in target.rules.get("rules", ()) if isinstance(rule, Mapping) and str(rule.get("id")) == raw["clause_id"]), "")
+        checked = ProofChecker.verify_clause_proof(patched, target_version=target.file_version_id, allowed_versions=known, rule_text=rule_text)
+        if not checked.ok or checked.proof is None or checked.proof.status != finding["status"]:
+            raise ValueError("record")
+        digests = {item.file_version_id: item.sha256 for item in snapshot.inputs}
+        if any(source.source_sha256 is not None and source.source_sha256 != digests[source.file_version_id] for source in sources):
+            raise ValueError("record")
         return {**base, "decision": "amended", "base_receipt": raw["base_receipt"], "patches": patch_dicts}
     if decision != "corrected" or set(raw) != {"clause_id", "decision", "program_status", "reason", "status", "proof"}:
         raise ValueError("record")
@@ -824,38 +815,14 @@ def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, 
 def _amended_item(finding: Mapping[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     """Apply only checked excerpt edits. Preserve source order (operand roles), other points,
     verdict, scope and obligations. The public receipt retains each original source."""
-    if finding.get("proof") is not None:
-        patched, history = _patched_proof(finding["proof"], record["patches"])
-        record["patches"] = history
-        evidence = finding["evidence"]
-        return {
-            **finding,
-            "proof": patched.model_dump(mode="json"),
-            "evidence": {**evidence, "sources": [source.model_dump(mode="json") for source in patched.cited_sources()]},
-        }
-    points = [{**point, "sources": list(point["sources"])} for point in finding["diagnostic_points"]]
-    by_id = {point["point_id"]: point for point in points}
-    evidence = finding["evidence"]
-    cited = list(evidence["sources"])
-    replaced = []
-    history = []
-    for edit in record["patches"]:
-        sources = by_id[edit["point_id"]]["sources"]
-        old = sources[edit["source_index"]]
-        new = {**old, "excerpt": edit["excerpt"]}
-        if edit["action"] == "narrow_to_cell":
-            new["locator"] = _narrowed(old["locator"], edit["cell"])
-        if edit["action"] != "add_excerpt":
-            sources[edit["source_index"]] = new
-            replaced.append(old)
-        elif new not in sources:
-            sources.append(new)
-        if new not in cited:
-            cited.append(new)
-        history.append({**edit, "original_source": old})
-    used = [source for p in points for source in p["sources"]]
+    patched, history = _patched_proof(finding["proof"], record["patches"])
     record["patches"] = history
-    return {**finding, "diagnostic_points": points, "evidence": {**evidence, "sources": [source for source in cited if source not in replaced or source in used]}}
+    evidence = finding["evidence"]
+    return {
+        **finding,
+        "proof": patched.model_dump(mode="json"),
+        "evidence": {**evidence, "sources": [source.model_dump(mode="json") for source in patched.cited_sources()]},
+    }
 
 
 def _corrected_item(finding: Mapping[str, Any], record: Mapping[str, Any], filename: str) -> dict[str, Any] | None:

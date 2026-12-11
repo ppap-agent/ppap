@@ -14,7 +14,7 @@ from documents.table.address import ref
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.clauses import Verdict, ng, ok, read_failure, unable
 from audit.contracts import AuditInput
-from audit.engine.rule_engine import Decision, GuardStop
+from audit.engine.rule_engine import Decision, ReadAbort
 from audit.engine.rule_engine.context import unable as unread_field
 from audit.tools.visual import VisualReadError, VisualReading, observe
 
@@ -75,4 +75,4 @@ def transcribe_field(image: bytes, prompt: str, schema: dict[str, Any], subject:
         if isinstance(exc, ModelUnavailable) and exc.code in ModelUnavailable.UNGRANTED:
             raise unread_field(f"当前没有可用的模型，{subject}尚未核实，需人工复核。") from None
         issue = read_failure(exc)
-        raise GuardStop(Decision(issue.status), issue.reason) from exc
+        raise ReadAbort(Decision(issue.status), issue.reason) from exc

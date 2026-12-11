@@ -13,7 +13,7 @@ from documents.table.address import ref
 from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import TableFacts
 from audit.contracts import EvidenceSource
-from audit.engine.rule_engine import GuardStop, Sheet
+from audit.engine.rule_engine import ReadAbort, Sheet
 from audit.tools.read import evidence_source
 
 
@@ -24,7 +24,7 @@ def cell_site(read: TableRead | TableFacts, sheet: Sheet, row: int, column: int 
     try:
         facts = read if isinstance(read, TableFacts) else read.facts
         return facts.cite(sheet, row, column)
-    except GuardStop:
+    except ReadAbort:
         return None
 
 

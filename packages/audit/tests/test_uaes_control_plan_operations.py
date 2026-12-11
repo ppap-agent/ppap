@@ -138,7 +138,8 @@ def test_recognised_but_unreadable_by_this_reader_keeps_its_priority(tmp_path):
     Document().save(source)
     for check in (clause_1, clause_13):
         result = check(source)
-        assert (result.status, result.priority, result.checks_performed, result.evidence) == ("UNABLE", "P1", None, None)
+        assert (result.status, result.priority, result.checks_performed) == ("UNABLE", "P1", None)
+        assert result.proof is not None and result.evidence is not None and result.evidence.used == "none" and result.evidence.sources == ()
 
 
 @pytest.mark.parametrize(

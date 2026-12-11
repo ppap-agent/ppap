@@ -38,7 +38,7 @@ from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import ClauseReadError, clause
 from audit.contracts import EvidenceSource
-from audit.engine.rule_engine import Decision, GuardStop, Sheet, Table
+from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
 from audit.evidence import resolve
 from audit.models import ExcelRange
 from audit.proofs import (
@@ -268,7 +268,7 @@ def required_fields_and_marks(form: FeatureList) -> ClauseProof:
     try:
         _, rows, scope = form.scoped(ctx)
         open_scope = ""
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
             raise
         rows, scope, open_scope = [], "本件号未能确定", stop.message
@@ -412,7 +412,7 @@ def required_record_fields(form: FeatureList) -> ClauseProof:
         return proof(form, [unread(form, "part-scope-selection", "本件号行范围", form.own_part(ctx)[1])], questions=questions)
     try:
         part, rows, scope = form.scoped(ctx)
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
             raise
         return proof(form, [unread(form, "part-scope-selection", "本件号行范围", stop.message)])
@@ -638,7 +638,7 @@ def reciprocal_coverage(form: FeatureList) -> ClauseProof:
             return proof(form, [point, *(Violated(defect=SupplyDefect(point_id=f"document:{doc}:", mode="missing", document=doc)) for doc in documents)], notes=(reason,))
         try:
             _, _, scope = form.scoped(ctx)
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
                 raise
             scope = "未按全表统计"
@@ -669,7 +669,7 @@ def reciprocal_coverage(form: FeatureList) -> ClauseProof:
             return part_scope_failure(reason, listed, peers, unread_ids=unread_ids)
     try:
         part, rows, scope = form.scoped(ctx)
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
             raise
         return proof(form, [unread(form, "part-scope-selection", "本件号行范围", stop.message)])
@@ -712,7 +712,7 @@ def reciprocal_coverage(form: FeatureList) -> ClauseProof:
                     located_cells(form, ((sheet, at.row_index, at.col_index) for value, at in operands if labelled_number(value) == {part}))
                     try:
                         data, gaps = form.pgqp_rows(ctx, sheet, plan)
-                    except GuardStop as stop:
+                    except ReadAbort as stop:
                         if stop.decision == Decision.ERR:
                             raise
                         data, gaps = [], [f"{label}特性区未定位：{stop.message}"]
@@ -727,7 +727,7 @@ def reciprocal_coverage(form: FeatureList) -> ClauseProof:
         label = f"“{original_name(source)}”"
         try:
             kind, numbers, basis = form.drawing_identity(source, typed)
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision == Decision.ERR:
                 raise
             kind, numbers, basis = "open", set(), stop.message

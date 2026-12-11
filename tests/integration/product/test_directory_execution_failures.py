@@ -100,7 +100,7 @@ def test_u08_api_worker_keeps_selected_source_under_failures(auth_store_factory,
         selected = revisions["UAES:U08"]
         resolved = suites.resolve_suite(selected, principal.tenant_id)
         assert dict(resolved.files) == selected_source.files
-        program = {name: body for name, body in resolved.files.items() if name in {"checker.py", "resources.py"}}
+        program = {name: body for name, body in resolved.files.items() if name == "checker.py"}
         round_id = audit_round(api, principal, {uploaded.id: rule_id}, customer="UAES")["id"]
         frozen = suites.read_snapshot(round_id, principal.tenant_id)
         target = frozen.targets[0]

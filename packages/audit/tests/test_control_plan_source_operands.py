@@ -357,7 +357,7 @@ def test_product_audit_rows_settled_by_their_own_words_are_not_read(tmp_path, mo
 def test_a_reading_is_sized_to_the_clause_time_left(monkeypatch, left, timeout):
     import documents.ai as ai
     from audit.checker_lib.uaes.scoped_text import read_facts
-    from audit.engine.rule_engine import Decision, GuardStop
+    from audit.engine.rule_engine import Decision, ReadAbort
     from audit.engine.runtime import bind_clause_deadline, bind_runtime
 
     sent = []
@@ -365,7 +365,7 @@ def test_a_reading_is_sized_to_the_clause_time_left(monkeypatch, left, timeout):
     with bind_runtime(SimpleNamespace(allow_model_tools=True)), bind_clause_deadline(left) if left else contextlib.nullcontext():
         if timeout is None:
             # Not started: the clause fails as a technical error before the request, not at its limit with the outcome unknown.
-            with pytest.raises(GuardStop) as stop:
+            with pytest.raises(ReadAbort) as stop:
                 read_facts("t", sources={"a": "b"}, instructions="", schema={})
             assert stop.value.decision == Decision.ERR and not sent
         else:

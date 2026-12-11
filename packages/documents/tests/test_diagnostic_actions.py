@@ -331,3 +331,15 @@ def test_v1_actions_carry_the_words_the_opinion_used_to_assemble():
     point = {"point_id": "q", "kind": "out_of_range", "field": "量值", "value": "0", "lower": "1.33", "lower_inclusive": True, "unit": "无量纲", "sources": [a]}
     (ranged,) = project_diagnostic_actions(check(point, [a]), visible_file_ids={"a"}, target_file_version_id="a")
     assert (ranged["problem"], ranged["fix"]) == ("量值为 0，条款要求≥ 1.33", "核对后改正。")
+
+
+def test_schema_v2_completeness_derives_directly_from_proof_points_and_questions():
+    from documents.diagnostic_actions import diagnostic_is_complete
+
+    defect = {"kind": "target_defect", "point_id": "p1"}
+    gap = {"kind": "unread_gap", "point_id": "g1"}
+    assert diagnostic_is_complete({"finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect]}}}}) is True
+    assert diagnostic_is_complete({"finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect, gap]}}}}) is False
+    assert diagnostic_is_complete({"finding": {"locator": {"semantic": {"diagnostic_schema_version": "2", "proof_points": [defect], "fact_questions": [{"field": "q"}]}}}}) is False
+    assert diagnostic_is_complete({"confirmation": {"status": "NG", "proof_points": [defect]}}) is True
+    assert diagnostic_is_complete({"confirmation": {"status": "NG", "proof_points": [defect, gap]}}) is False

@@ -238,7 +238,7 @@ def _ocr_pdf_facts(audit, fields, witness, *, pages, cache, field_scopes=None, n
     from documents.ocr.env import ocr_policy_identity
 
     from audit.engine.checkers.ocr_visual_facts import observe_ocr_images
-    from audit.engine.rule_engine import GuardStop
+    from audit.engine.rule_engine import ReadAbort
 
     digest = _source_identity(audit, cache)
     policy = ocr_policy_identity()
@@ -263,7 +263,7 @@ def _ocr_pdf_facts(audit, fields, witness, *, pages, cache, field_scopes=None, n
             )
             _source_identity(audit, cache)
             cache[key] = (facts, observations)
-        except GuardStop as exc:
+        except ReadAbort as exc:
             cache[key] = VisualFactsUnavailable(exc.message) if exc.status == "UNABLE" else exc
         except Exception as exc:
             cache[key] = exc

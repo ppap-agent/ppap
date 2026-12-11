@@ -53,6 +53,7 @@ def public_finding(finding: dict, visible_file_ids: set[str], *, full_round: boo
     public = {
         key: value
         for key, value in semantic.items()
+        # Strip internal schema v2 proof fields and historical schema v1 read-only diagnostic fields.
         if key not in {"field_findings", "supply", "supply_needs", "diagnostic_points", "diagnostic_schema_version", "diagnostic_complete", "clause_proof", "proof_points"}
     }
     review = public.get("deep_review")
@@ -318,6 +319,8 @@ def _file_round_audit(round: dict, frozen: dict, visible_file_ids: set[str], *, 
         confirmation = confirmed.get(check.get("review_item_key")) if machine_unable else None
         if confirmation:
             check["confirmation"] = {key: deepcopy(confirmation[key]) for key in ("status", "suggestions", "confirmed_by", "confirmed_at", "sources")}
+            if for_report and "proof_points" in confirmation:
+                check["confirmation"]["proof_points"] = deepcopy(confirmation["proof_points"])
             if confirmation["status"] in {"PASS", "NA"}:
                 check.pop("diagnostic_actions", None)
             elif confirmation["status"] == "NG":
@@ -355,8 +358,6 @@ def _file_round_audit(round: dict, frozen: dict, visible_file_ids: set[str], *, 
                         check["diagnostic_actions"] = actions
                     else:
                         check.pop("diagnostic_actions", None)
-                    if for_report and isinstance(check.get("finding"), dict) and isinstance((check["finding"].get("locator") or {}).get("semantic"), dict):
-                        check["finding"]["locator"]["semantic"]["diagnostic_complete"] = bool(confirmation.get("diagnostic_complete"))
                 else:
                     check.pop("diagnostic_actions", None)
         check["outcome"] = _outcome(check, confirmation)

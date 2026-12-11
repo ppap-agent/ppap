@@ -1,12 +1,11 @@
 """Business scope and quantifiers stay independent of missing required facts."""
 
 import hashlib
-from types import SimpleNamespace
 
 import fitz
 import pytest
-from audit.contracts import AuditInput, AuditResultItem
-from audit.engine.checkers.psw_pdf_evidence import PswPdfEvidenceMixin
+from audit.contracts import AuditInput
+from audit.engine.checkers.psw_pdf_evidence import run_psw_pdf_fact_rule
 from PIL import Image, ImageChops
 
 
@@ -63,19 +62,17 @@ def controlled_vision(monkeypatch):
     return calls
 
 
+class _PswFactRunner:
+    def __init__(self, path):
+        self.audit_file = AuditInput(audit_id="frozen-scope", file_url=str(path))
+        self.cache = {}
+
+    def _run_fact_rule(self, _ith: int, rule_no: int):
+        return run_psw_pdf_fact_rule(self.audit_file, rule_no, cache=self.cache)
+
+
 def checker(path):
-    host = SimpleNamespace(
-        audit_file=AuditInput(audit_id="frozen-scope", file_url=str(path)),
-        get_rule_by_index=lambda index: True,
-        rule=SimpleNamespace(rules=[{}] * 10),
-        create_error_result=lambda message, index: AuditResultItem(classification="test", item="test", priority="P0", status="ERR", suggestions=message),
-    )
-
-    class Agent(PswPdfEvidenceMixin):
-        def _host(self):
-            return host
-
-    return Agent()
+    return _PswFactRunner(path)
 
 
 def signature_result(path):
