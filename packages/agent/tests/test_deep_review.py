@@ -23,10 +23,11 @@ from audit.proofs import ClauseProof
 from audit.protocol import ControllerFault
 from pydantic import ValidationError
 
-CODE = b"""from audit.clauses import clause, unable
+CODE = b"""from audit.clauses import clause
+from audit.proofs import ClauseProof, Undetermined, UnreadGap
 
 def check(doc, batch):
-    return unable("No evidence", None)
+    return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
 
 check_a = clause("A")(check)
 check_b = clause("B")(check)
@@ -199,16 +200,22 @@ def correct_first(outcomes, reason="核对冻结原件", **extra):
 def legacy_checker(status):
     if status == "UNABLE":
         return CODE
-    return f"""from audit.clauses import Verdict, clause, unable
-from audit.contracts import AuditEvidence, EvidenceSource
+    outcome = (
+        'Met(witnesses=(source,), summary="Original result")'
+        if status == "PASS"
+        else 'Violated(defect=ScopeDefect(point_id="p1", scope=ReadScope(total=1, checked=1), requirement="requirement", observation="Original result", rule_quote=quote, sources=(source,)))'
+    )
+    return f"""from audit.clauses import clause, clause_rule_text, quote_clause
+from audit.contracts import EvidenceSource
 from audit.models import ExcelCell
+from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
 
 def check(doc, batch):
     if doc.file_version_id != "file-a":
-        return unable("No evidence", None)
+        return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
+    quote = quote_clause(clause_rule_text(doc, batch))
     source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="A2"), excerpt="OP10")
-    evidence = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(source,))
-    return Verdict("{status}", "Original result", evidence, assertions=1)
+    return ClauseProof(outcomes=({outcome},))
 
 check_a = clause("A")(check)
 check_b = clause("B")(check)
@@ -275,7 +282,7 @@ def test_a_checked_correction_replaces_the_verdict_and_keeps_the_program_one(tmp
     assert sorted(seen) == [("file-a", ["UNABLE", "UNABLE"]), ("file-b", ["UNABLE", "UNABLE"])]
     found = by_clause(result)
     corrected = found[("file-a", "A")]
-    assert corrected.status == "PASS" and corrected.suggestions.startswith(CORRECTED_PREFIX + "（程序原结论 无法判断：No evidence）")
+    assert corrected.status == "PASS" and corrected.suggestions.startswith(CORRECTED_PREFIX + "（程序原结论 无法判断：尚未核实original，No evidence。）")
     semantic = corrected.locator["semantic"]
     assert semantic["deep_review"] == {"decision": "corrected", "program_status": "UNABLE", "status": "PASS", "reason": reason}
     assert semantic["diagnostic_schema_version"] == "2"
@@ -310,7 +317,7 @@ def test_a_correction_whose_proof_does_not_check_out_keeps_the_program_verdict(t
     controlled_pi(monkeypatch, correct_first(outcomes))
     found = by_clause(run(tmp_path, snapshot, sources, spec, suite))
     kept = found[("file-a", "A")]
-    assert kept.status == "UNABLE" and kept.suggestions == "No evidence"
+    assert kept.status == "UNABLE" and kept.suggestions == "尚未核实original，No evidence。"
     assert kept.locator["semantic"]["deep_review"] == {"decision": "rejected", "program_status": "UNABLE", "reason": "核对冻结原件", "proposed_status": status, "rejection": rejection}
 
 
@@ -396,7 +403,9 @@ def test_undetermined_corrections_publish_gaps(tmp_path, monkeypatch, program_st
     assert semantic["deep_review"]["program_status"] == program_status
     assert semantic["diagnostic_schema_version"] == "2"
     assert semantic["proof_points"][0]["kind"] == gap["kind"]
-    assert semantic["diagnostic_complete"] is False
+    from documents.diagnostic_actions import diagnostic_is_complete
+
+    assert not diagnostic_is_complete({"finding": corrected.model_dump()})
 
 
 def test_not_applicable_correction_requires_a_basis_and_witness(tmp_path, monkeypatch):
@@ -450,7 +459,7 @@ def test_host_rejects_tampered_corrections_and_keeps_program_verdicts(tmp_path, 
 
     result = run(tmp_path, snapshot, sources, spec, suite, TamperingGuest(tmp_path))
     kept = by_clause(result)[("file-a", "A")]
-    assert kept.status == "UNABLE" and kept.suggestions == "No evidence"
+    assert kept.status == "UNABLE" and kept.suggestions == "尚未核实original，No evidence。"
     assert "deep_review" not in kept.locator["semantic"]
     assert result.coverage.checker_execution["targets"][0]["deep_review"] == {"state": "degraded", "reason": "deep_review_invalid"}
 
@@ -601,13 +610,19 @@ def test_images_carry_visual_evidence_and_word_documents_carry_text(tmp_path):
     assert check_evidence(cite({"kind": "docx_paragraph", "paragraph": 1}, "王五"), word, frozenset())[1] == "excerpt_not_in_original"
 
 
-NG_ASKING = b"""from audit.clauses import Verdict, clause
+NG_ASKING = b"""from audit.clauses import clause, clause_rule_text, quote_clause
+from audit.contracts import EvidenceSource
 from audit.fact_questions import FactQuestion
+from audit.models import FileSpan
+from audit.proofs import ClauseProof, ReadScope, ScopeDefect, Violated
 
 def check(doc, batch):
     asked = FactQuestion(file_version_id=doc.file_version_id, field="gauges", merge_scope="batch", prompt="Which are gauges?", answer_type="text",
                          locator={"kind": "xlsx_cell", "sheet": "CP", "cell": "A2"})
-    return Verdict("NG", "Plan lacks rows", None, fact_questions=(asked,))
+    quote = quote_clause(clause_rule_text(doc, batch))
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
+    defect = ScopeDefect(point_id="rows", scope=ReadScope(total=1, checked=1), requirement="Plan rows", observation="Plan lacks rows", rule_quote=quote, sources=(source,))
+    return ClauseProof(outcomes=(Violated(defect=defect),), fact_questions=(asked,))
 
 check_a = clause("A")(check)
 check_b = clause("B")(check)
@@ -658,27 +673,51 @@ def test_the_host_review_time_reaches_the_guest_through_the_job_spec(monkeypatch
         importlib.reload(budget)
 
 
-def typed_program(snapshot):
+def typed_program(snapshot, *, range_left: bool = False):
     from audit.checker_core import validate_results
+    from audit.models import EvidenceSource, ExcelCell, ExcelRange
+    from audit.proofs import ConflictDefect, NonEmptyExpect, TargetDefect, Violated
 
-    def source(cell, excerpt):
-        return {"file_version_id": "file-a", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "CP", "cell": cell}, "excerpt": excerpt}
+    def cell_witness(cell, excerpt):
+        return EvidenceSource(file_version_id="file-a", kind="structure", locator=ExcelCell(sheet="CP", cell=cell), excerpt=excerpt)
 
-    old, other = source("B2", "☆"), source("A2", "OP")
+    left = EvidenceSource(file_version_id="file-a", kind="structure", locator=ExcelRange(sheet="CP", start="A2", end="B2"), excerpt="OP10\n★") if range_left else cell_witness("B2", "★")
+    right = cell_witness("A2", "OP")
+    blank_date = cell_witness("D2", "")
+    rule_quote = str(snapshot.targets[0].rules["rules"][0]["rule_to_check"])
+    proof = ClauseProof(
+        outcomes=(
+            Violated(
+                defect=ConflictDefect(
+                    point_id="version",
+                    field="version",
+                    left_role="reference",
+                    left_value="★",
+                    left_source=left,
+                    right_role="submitted",
+                    right_value="OP",
+                    right_source=right,
+                )
+            ),
+            Violated(
+                defect=TargetDefect(
+                    point_id="date",
+                    field="date",
+                    source=blank_date,
+                    actual="",
+                    expect=NonEmptyExpect(),
+                    rule_quote=rule_quote,
+                )
+            ),
+        )
+    )
     item = {
         "clause_id": "A",
         "classification": "rule",
         "item": "A",
         "priority": "P0",
         "status": "NG",
-        "suggestions": "两处独立检查",
-        "checks_performed": 2,
-        "assertions_performed": 2,
-        "evidence": {"schema_version": "1", "required": "structure", "used": "structure", "source_format": "xlsx", "prepared_format": "xlsx", "sources": [old, other]},
-        "diagnostic_points": [
-            {"kind": "mismatch", "point_id": "version", "field": "version", "expected_role": "reference", "actual_role": "submitted", "expected": "★", "actual": "OP10", "sources": [old, other]},
-            {"kind": "missing_required_field", "point_id": "date", "field": "date", "sources": [other]},
-        ],
+        "proof": proof.model_dump(mode="json"),
     }
     return validate_results([item], target=snapshot.targets[0], inputs=snapshot.inputs)
 
@@ -704,19 +743,20 @@ def test_same_verdict_edits_one_frozen_point_only(tmp_path, action):
     snapshot, sources, *_ = build()
     result = typed_program(snapshot)
     baseline = json.dumps(result, sort_keys=True)
-    edit = (
-        {"point_id": "version", "source_index": 0, "action": action, "excerpt": "★"} if action == "replace_excerpt" else {"point_id": "version", "source_index": 1, "action": action, "excerpt": "OP10"}
-    )
+    edit = {"point_id": "version", "source_index": 1, "action": action, "excerpt": "OP10"}
     records = point_review(tmp_path, snapshot, sources, result, [edit])
     raw = {"file-a": {"state": "completed", "reviews": records}, "file-b": {"state": "degraded", "reason": "deep_input_missing"}}
     merged, states, audit = merge_reviews(snapshot, result, raw)
     effective = merged["findings"][0]
     assert states["file-a"]["state"] == "completed" and effective["status"] == "NG"
-    assert effective["diagnostic_points"][1] == result["findings"][0]["diagnostic_points"][1]
-    assert effective["checks_performed"] == effective["assertions_performed"] == 2
-    assert [s["excerpt"] for s in effective["diagnostic_points"][0]["sources"]] == (["★", "OP"] if action == "replace_excerpt" else ["☆", "OP", "OP10"])
-    assert ("☆" in [s["excerpt"] for s in effective["evidence"]["sources"]]) is (action == "add_excerpt")
-    assert audit["file-a", "A"]["patches"][0]["original_source"]["excerpt"] == ("☆" if action == "replace_excerpt" else "OP")
+    assert effective["proof"]["outcomes"][1] == result["findings"][0]["proof"]["outcomes"][1]
+    version_defect = effective["proof"]["outcomes"][0]["defect"]
+    if action == "replace_excerpt":
+        assert version_defect["right_source"]["excerpt"] == "OP10" and not version_defect.get("extra_sources")
+    else:
+        assert version_defect["right_source"]["excerpt"] == "OP" and [s["excerpt"] for s in version_defect["extra_sources"]] == ["OP10"]
+    assert ("OP" in [s["excerpt"] for s in effective["evidence"]["sources"]]) is (action == "add_excerpt")
+    assert audit["file-a", "A"]["patches"][0]["original_source"]["excerpt"] == "OP"
     assert json.dumps(result, sort_keys=True) == baseline
 
     # A replay from another frozen round must never change the effective view.
@@ -751,17 +791,29 @@ def test_point_review_refuses_whole_clause_override_and_stale_baseline(tmp_path)
 
 
 def test_point_edit_staged_by_checker_survives_host_revalidation_and_publication(tmp_path, monkeypatch):
-    code = b"""from audit.clauses import Verdict, clause
-from audit.contracts import AuditEvidence, EvidenceSource, MismatchPoint
-from audit.models import ExcelCell
+    code = b"""from audit.clauses import clause, clause_rule_text, quote_clause
+from audit.contracts import EvidenceSource
+from audit.models import ExcelCell, FileSpan
+from audit.proofs import ClauseProof, ConflictDefect, ReadScope, ScopeDefect, Violated
 
 def check(doc, batch):
+    if doc.file_version_id != "file-a":
+        quote = quote_clause(clause_rule_text(doc, batch))
+        s = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
+        return ClauseProof(outcomes=(Violated(defect=ScopeDefect(point_id="b", scope=ReadScope(total=1, checked=1), requirement="req", observation="obs", rule_quote=quote, sources=(s,))),))
     def operand(cell, excerpt):
         return EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell=cell), excerpt=excerpt)
-    points = (operand("A2", "OP"), operand("B2", "x"))
-    evidence = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=points)
-    point = MismatchPoint(point_id="code", field="code", expected_role="reference", actual_role="target", expected="OP10", actual=chr(9733), sources=points)
-    return Verdict("NG", "different values", evidence, assertions=1, diagnostic_points=(point,))
+    defect = ConflictDefect(
+        point_id="code",
+        field="code",
+        left_role="reference",
+        left_value="OP",
+        left_source=operand("A2", "OP"),
+        right_role="target",
+        right_value=chr(9733),
+        right_source=operand("B2", chr(9733)),
+    )
+    return ClauseProof(outcomes=(Violated(defect=defect),))
 
 check_a = clause("A")(check)
 check_b = clause("B")(check)
@@ -771,16 +823,16 @@ check_b = clause("B")(check)
     def edit(target, rows, stage):
         reviews = confirm(target, rows, stage)
         if target == "file-a":
-            assert rows[0]["diagnostic_points"][0]["sources"][1]["excerpt"] == "x"
-            reviews[0].update(decision="amend_evidence", base_receipt=rows[0]["base_receipt"], patches=[{"point_id": "code", "source_index": 1, "action": "replace_excerpt", "excerpt": "★"}])
+            assert rows[0]["proof"]["outcomes"][0]["defect"]["left_source"]["excerpt"] == "OP"
+            reviews[0].update(decision="amend_evidence", base_receipt=rows[0]["base_receipt"], patches=[{"point_id": "code", "source_index": 0, "action": "replace_excerpt", "excerpt": "OP10"}])
         return reviews
 
     controlled_pi(monkeypatch, edit)
     effective = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
     semantic = effective.locator["semantic"]
     assert effective.status == "NG" and semantic["deep_review"]["decision"] == "amended"
-    assert semantic["deep_review"]["patches"][0]["original_source"]["excerpt"] == "x"
-    assert [s["excerpt"] for s in semantic["diagnostic_points"][0]["sources"]] == ["OP", "★"]
+    assert semantic["deep_review"]["patches"][0]["original_source"]["excerpt"] == "OP"
+    assert [s["excerpt"] for s in semantic["sources"]] == ["OP10", "★"]
 
 
 @pytest.mark.parametrize(
@@ -799,20 +851,18 @@ def test_narrowing_a_comparison_location_requires_a_unique_exact_operand_in_its_
         book.save(out)
         data = out.getvalue()
     snapshot, sources, *_ = build(target_bytes=data)
-    result = typed_program(snapshot)
+    result = typed_program(snapshot, range_left=True)
     original = result["findings"][0]
     area = {"kind": "xlsx_range", "sheet": "CP", "start": "A2", "end": "B2"}
-    for source in (original["diagnostic_points"][0]["sources"][0], original["evidence"]["sources"][0]):
-        source["locator"] = area
     records = point_review(tmp_path, snapshot, sources, result, [{"point_id": "version", "source_index": 0, "action": "narrow_to_cell", "cell": cell, "excerpt": "★"}])
     if rejection:
         assert records[0]["decision"] == "rejected" and records[0]["rejection"] == rejection
         return
     raw = {"file-a": {"state": "completed", "reviews": records}, "file-b": {"state": "degraded", "reason": "deep_input_missing"}}
     merged, _, history = merge_reviews(snapshot, result, raw)
-    points = merged["findings"][0]["diagnostic_points"]
-    assert points[0]["sources"][0]["locator"] == {"kind": "xlsx_cell", "sheet": "CP", "cell": "B2"}
-    assert points[0]["actual"] == "OP10" and points[1] == original["diagnostic_points"][1]
+    outcomes = merged["findings"][0]["proof"]["outcomes"]
+    assert outcomes[0]["defect"]["left_source"]["locator"] == {"kind": "xlsx_cell", "sheet": "CP", "cell": "B2"}
+    assert outcomes[0]["defect"]["right_value"] == "OP" and outcomes[1] == original["proof"]["outcomes"][1]
     assert history["file-a", "A"]["patches"][0]["original_source"]["locator"] == area
 
 
@@ -939,14 +989,14 @@ check_b = clause("B")(check_a)
 
 def test_v2_single_defect_false_positive_can_be_overturned_with_verified_proof(tmp_path, monkeypatch):
     rule = "工序代码必须填写"
-    code = """from audit.clauses import clause, unable
+    code = """from audit.clauses import clause
 from audit.models import EvidenceSource, ExcelCell
-from audit.proofs import ClauseProof, NonEmptyExpect, TargetDefect, Violated
+from audit.proofs import ClauseProof, NonEmptyExpect, TargetDefect, Undetermined, UnreadGap, Violated
 
 @clause("A")
 def check_a(doc, batch):
     if doc.file_version_id != "file-a":
-        return unable("No evidence", None)
+        return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
     defect = TargetDefect(
         point_id="station",
         field="工序代码",
@@ -997,14 +1047,14 @@ def test_v2_mixed_and_unresolved_proof_gaps_enforce_protection_boundaries(tmp_pa
         "blocked_gap": """(Undetermined(gap=BlockedGap(point_id="blocked", dependency_clause_id="B", dependency_point_id="base", sources=(witness,))),)""",
         "unread_only": """(Undetermined(gap=UnreadGap(point_id="page2", scope_label="续表", reason="续表未读", sources=(witness,))),)""",
     }[case_kind]
-    code = f"""from audit.clauses import clause, unable
+    code = f"""from audit.clauses import clause
 from audit.models import EvidenceSource, ExcelCell
 from audit.proofs import BlockedGap, ClauseProof, NonEmptyExpect, RuleGap, TargetDefect, Undetermined, UnreadGap, Violated
 
 @clause("A")
 def check_a(doc, batch):
     if doc.file_version_id != "file-a":
-        return unable("No evidence", None)
+        return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
     witness = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="A2"), excerpt="OP10")
     return ClauseProof(outcomes={outcomes_expr})
 
@@ -1033,14 +1083,14 @@ def test_v2_invalid_point_edit_is_rejected_without_corrupting_program_ng(tmp_pat
     out = io.BytesIO()
     book.save(out)
 
-    collision_code = """from audit.clauses import clause, unable
+    collision_code = """from audit.clauses import clause
 from audit.models import EvidenceSource, ExcelCell, ExcelRange
-from audit.proofs import ClauseProof, ConflictDefect, Violated
+from audit.proofs import ClauseProof, ConflictDefect, Undetermined, UnreadGap, Violated
 
 @clause("A")
 def check_a(doc, batch):
     if doc.file_version_id != "file-a":
-        return unable("No evidence", None)
+        return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
     conflict = ConflictDefect(
         point_id="code",
         field="尺寸",

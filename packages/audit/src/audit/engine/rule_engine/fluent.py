@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal
 
 from . import resolver
 from .context import (
-    GuardStop,
+    ReadAbort,
     ResolvedColumn,
     ResolvedField,
     ResolvedFieldBlock,
@@ -91,7 +91,7 @@ def _remember_cell(ctx: RuleContext, ws: Any, cell: Any, *, allow_unresolved: bo
             excerpt=None if unreadable else _format_evidence_value(value),
         )
     if unreadable and not allow_unresolved:
-        raise GuardStop(Decision.UNABLE, "单元格内容无法读取，不能当成已知值")
+        raise ReadAbort(Decision.UNABLE, "单元格内容无法读取，不能当成已知值")
     return cell
 
 
@@ -112,19 +112,6 @@ def _format_evidence_value(value: Any) -> str:
     if value is None:
         return ""
     return str(value).replace("\n", " ").replace("\r", " ").strip()
-
-
-def _written(name: str, value: Any) -> str:
-    """「“X”写的是“…”」, or 「“X”空着」 for an empty cell: an empty value is never quoted as a pair of empty quotes."""
-    text = _format_evidence_value(value)
-    return f"“{name}”写的是“{text}”" if text else f"“{name}”空着"
-
-
-def _raise_or_collect_ng(ctx: RuleContext, message: str) -> None:
-    if ctx.collect_ng_enabled:
-        ctx.record_ng(message)
-        return
-    raise GuardStop(Decision.NG, message)
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,41 +192,6 @@ class Row(_RecordMixin):
     def sheet_title(self) -> str:
         return str(self.ws.title)
 
-    def expect(self, *column_names: str, context: str = "") -> Row:
-        if missing := self.missing(*column_names):
-            ctx_str = f"（{context}）" if context else ""
-            _raise_or_collect_ng(
-                self.ctx,
-                f"工作表“{self.sheet_title}”第{self.row_index}行{ctx_str}" + "、".join(f"“{name}”" for name in missing) + "空着",
-            )
-        return self
-
-    def expect_equal(
-        self,
-        column_name: str,
-        expected: str,
-        *,
-        case_insensitive: bool = True,
-        compact: bool = False,
-        context: str = "",
-    ) -> Row:
-        if not self.exact(column_name, expected, case_insensitive=case_insensitive, compact=compact):
-            ctx_str = f"（{context}）" if context else ""
-            _raise_or_collect_ng(
-                self.ctx,
-                f"工作表“{self.sheet_title}”第{self.row_index}行{ctx_str}{_written(column_name, self.value(column_name))}，应为“{expected}”",
-            )
-        return self
-
-    def expect_condition(self, column_name: str, predicate: Callable[[Any], bool], *, context: str = "") -> Row:
-        value = self.value(column_name)
-        if not predicate(value):
-            _raise_or_collect_ng(
-                self.ctx,
-                f"工作表“{self.sheet_title}”第{self.row_index}行{_written(column_name, value)}，不符合要求" + (f"：{context}" if context else ""),
-            )
-        return self
-
     def observation(self, column_name: str) -> Observation:
         self.ctx.record_execution()
         column = self._resolved_column(column_name, strict=False)
@@ -317,7 +269,7 @@ class Row(_RecordMixin):
         if start_column is None or stop_column is None:
             return []
         if stop_column.header_col <= start_column.header_col:
-            raise GuardStop(
+            raise ReadAbort(
                 Decision.NG,
                 (f"列带边界无效[{start_column_name}->{stop_before_column_name}] in 数据区[{self.section.section_name}]"),
             )
@@ -485,41 +437,6 @@ class FieldBlock:
                 missing.append(name)
         return missing
 
-    def expect(self, *field_names: str, context: str = "") -> FieldBlock:
-        if missing := self.missing_fields(*field_names):
-            ctx_str = f"‘{context}’" if context else "表头/字段区"
-            _raise_or_collect_ng(
-                self.ctx,
-                f"{ctx_str}存在缺失或空值的关键字段: {missing}",
-            )
-        return self
-
-    def expect_equal(
-        self,
-        field_name: str,
-        expected: str,
-        *,
-        case_insensitive: bool = True,
-        compact: bool = False,
-        context: str = "",
-    ) -> FieldBlock:
-        if not self.exact(field_name, expected, case_insensitive=case_insensitive, compact=compact):
-            ctx_str = f"（{context}）" if context else ""
-            _raise_or_collect_ng(
-                self.ctx,
-                f"表头{ctx_str}{_written(field_name, self.value(field_name))}，应为“{expected}”",
-            )
-        return self
-
-    def expect_condition(self, field_name: str, predicate: Callable[[Any], bool], *, context: str = "") -> FieldBlock:
-        value = self.value(field_name)
-        if not predicate(value):
-            _raise_or_collect_ng(
-                self.ctx,
-                f"表头{_written(field_name, value)}，不符合要求" + (f"：{context}" if context else ""),
-            )
-        return self
-
 
 @dataclass(frozen=True, slots=True)
 class Section:
@@ -594,7 +511,7 @@ class Section:
     ) -> Iterator[Row]:
         """Visit resolved rows, optionally yielding unread anchors for explicit observation."""
         if not columns:
-            raise GuardStop(
+            raise ReadAbort(
                 Decision.NG,
                 f"数据区[{self.resolved.section_name}]遍历行时至少需要一个业务列",
             )
@@ -614,7 +531,7 @@ class Section:
                 if anchor_col is not None:
                     break
         if anchor_col is None:
-            raise GuardStop(
+            raise ReadAbort(
                 Decision.NG,
                 f"“{self.resolved.section_name}”没有" + "、".join(f"“{name}”" for name in section_spec.row_anchors) + "列",
             )

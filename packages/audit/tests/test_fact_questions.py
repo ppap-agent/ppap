@@ -4,17 +4,52 @@ from copy import deepcopy
 
 import fitz
 import pytest
-from audit.checker_lib.source import SourceAudit
 from audit.checker_lib.source_facts import UnknownFact
 from audit.checker_lib.uaes.native import NativeFacts
-from audit.contracts import AuditInput, RuleInput
-from audit.fact_questions import BooleanFactEvaluation
+from audit.clauses import clause
+from audit.contracts import AuditInput, GroupContextInput
+from audit.engine.checkers.visual_facts import read_original_pdf_visual_facts
+from audit.fact_questions import BooleanFactEvaluation, FactQuestion
+from audit.proofs import ClauseProof, Undetermined, UnreadGap
+from documents.original import Original
 from openpyxl import Workbook
 
 
-class SourceQuestions(SourceAudit):
-    def checkbox(self):
-        return self.visual_result({"sop_checked": "SOP勾选框已选中", "signed": "原件已签字"}, "SOP勾选及签字")
+@clause("R1")
+def check_checkbox(doc: Original, batch: GroupContextInput) -> ClauseProof:
+    audit = batch.by_audit_id[doc.file_version_id]
+    pages: list[int] = []
+
+    def witness(locator, excerpt, *, visual=False):
+        del excerpt, visual
+        if isinstance(locator, dict) and isinstance(locator.get("page"), int):
+            pages.append(locator["page"])
+
+    fields = {"sop_checked": "SOP勾选框已选中", "signed": "原件已签字"}
+    raw = read_original_pdf_visual_facts(audit, fields, witness)
+    facts = {f"visual.{k}": (raw.get(k) if isinstance(raw.get(k), bool) else None) for k in fields}
+    locator = {"kind": "pdf_page", "page": pages[0]} if pages else {"kind": "file_version"}
+    questions = tuple(
+        FactQuestion(
+            file_version_id=doc.file_version_id,
+            field=f"visual.{name}",
+            prompt=f"请核对原件：{desc}是否为是？",
+            answer_type="boolean",
+            locator=locator,
+        )
+        for name, desc in fields.items()
+        if facts[f"visual.{name}"] is None
+    )
+    evaluation = BooleanFactEvaluation(
+        file_version_id=doc.file_version_id,
+        description="SOP勾选及签字",
+        facts=facts,
+    )
+    return ClauseProof(
+        outcomes=(Undetermined(gap=UnreadGap(point_id="sop-checkbox", scope_label="SOP勾选及签字", reason="原件勾选状态待人工确认")),),
+        fact_questions=questions,
+        fact_evaluation=evaluation,
+    )
 
 
 def test_located_checkbox_question_preserves_machine_and_recomputes_frozen_facts(tmp_path, monkeypatch):
@@ -31,15 +66,9 @@ def test_located_checkbox_question_preserves_machine_and_recomputes_frozen_facts
         return {"sop_checked": None, "signed": True}
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.observe_ocr_images", observe)
-    checker = SourceQuestions(
-        AuditInput(audit_id="source-version", file_url=str(path)),
-        RuleInput(rule_id="rule", rules=[{"id": "R1", "category": "原件勾选"}]),
-        resource={"supported_suffixes": [".pdf"], "clauses": {"R1": {"method": "checkbox"}}},
-    )
-    try:
-        original = checker.check(0)
-    finally:
-        checker.close()
+    doc = Original("source-version", path)
+    batch = GroupContextInput(by_audit_id={"source-version": AuditInput(audit_id="source-version", file_url=str(path))})
+    original = check_checkbox(doc, batch)
     before = deepcopy(original.model_dump(mode="json"))
     question = original.fact_questions[0]
     assert original.status == "UNABLE"

@@ -26,7 +26,7 @@ from audit.checker_lib.uaes.special_characteristics import number_label
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.contracts import AuditInput, EvidenceSource
-from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.fact_questions import FIELD_LIMIT, PROMPT_LIMIT, FactQuestion
 from audit.models import ExcelCell, ExcelRange, FileSpan, Locator
 from audit.tools.batch import original_name, version_of
@@ -509,7 +509,7 @@ def read_statements(reports: list[Report], *, approved_grr: Decimal, reject_grr:
             "waiver 指明确写明的公差带豁免。documented 表示本次该材料明确载明；absent 表示明确没有；只有申请、条件、历史信息或不确定则 unknown。"
             "每个 quote 须原样返回该字段的完整值，包括条件和限定，不得摘词。",
         )
-    except GuardStop as exc:
+    except ReadAbort as exc:
         if exc.decision != Decision.UNABLE:
             raise
         return {}
@@ -574,7 +574,7 @@ class MsaFacts(TableRead):
         refs = [cell for value, cell in report.observations.get(role, ()) if value in selected]
         try:
             return tuple(cell if isinstance(cell, EvidenceSource) else self.facts.cite(*cell) for cell in refs)
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.status != "UNABLE":
                 raise
             return ()  # An unmapped PDF operand cannot change a prior verdict merely for presentation.
@@ -591,7 +591,7 @@ class MsaFacts(TableRead):
             elif place.cell is not None:
                 try:
                     source = self.facts.cite(*place.cell)
-                except GuardStop as stop:
+                except ReadAbort as stop:
                     if stop.status != "UNABLE":
                         raise
                     continue
@@ -609,7 +609,7 @@ class MsaFacts(TableRead):
             return ()
         try:
             return tuple(self.facts.cite(*cell) for cell in refs[0])
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.status != "UNABLE":
                 raise
             return ()
@@ -633,7 +633,7 @@ class MsaFacts(TableRead):
             reader = PlanFacts(self.doc, self.batch, self.facts)
             try:
                 return reader.part_number(ctx)
-            except GuardStop:
+            except ReadAbort:
                 return None
 
     def column_values(self, item: AuditInput, layout: Any, sheet_name: str, section_name: str, column: str) -> list[tuple[str, Place]]:
@@ -646,7 +646,7 @@ class MsaFacts(TableRead):
                     for row in section.rows(column):
                         if text := _text(row.value(column)):
                             values.append((text, Place.of(f"“{sheet.title}”第{row.row_index}行", sheet, row.row_index, row.columns[column].header_col)))
-                except GuardStop as stop:
+                except ReadAbort as stop:
                     if stop.decision != Decision.UNABLE:
                         raise
                     self.facts.unread_section(item, sheet, section_name)
@@ -668,7 +668,7 @@ class MsaFacts(TableRead):
         for cell in cells:
             try:
                 source = cell if isinstance(cell, EvidenceSource) else self.facts.cite(*cell)
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.status != "UNABLE":
                     raise
                 continue
@@ -693,7 +693,7 @@ class MsaFacts(TableRead):
         for cell in (*report.identity_cells, *report.result_cells):
             try:
                 source = cell if isinstance(cell, EvidenceSource) else self.facts.cite(*cell)
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.status != "UNABLE":
                     raise
                 continue
@@ -710,7 +710,7 @@ class MsaFacts(TableRead):
         for place in places:
             try:
                 source = place.source or (self.facts.cite(*place.cell) if place.cell is not None else None)
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.status != "UNABLE":
                     raise
                 continue
@@ -737,7 +737,7 @@ class MsaFacts(TableRead):
                     section = sheet.section(section_name)
                     columns = section.columns(optional=(owner,))
                     rows = list(section.rows(method))
-                except GuardStop as stop:
+                except ReadAbort as stop:
                     if stop.decision == Decision.ERR:
                         raise
                     self.facts.unread_section(item, sheet, section_name)
@@ -1145,7 +1145,7 @@ class MsaFacts(TableRead):
             reader = PlanFacts(self.doc, self.batch, self.facts)
             try:
                 part: str | None = reader.part_number(ctx)
-            except GuardStop:
+            except ReadAbort:
                 part = None
             for row in reader.plan(ctx):
                 technique = row.cells.get("评价测量技术", "")
@@ -1513,7 +1513,7 @@ class MsaFacts(TableRead):
                 if self.uncomputed(Sheet(self.scope, ws), r, c):
                     return ()
                 sources.append(place.source)
-        except (OSError, ValueError, KeyError, GuardStop, ExcelLoadError, FileDataError):
+        except (OSError, ValueError, KeyError, ReadAbort, ExcelLoadError, FileDataError):
             return ()  # Original/uncached formula unavailable for attributing blame; keep the existing verdict.
         if any(source.kind != "structure" or source not in self.facts.reads.sources for source in sources):
             return ()

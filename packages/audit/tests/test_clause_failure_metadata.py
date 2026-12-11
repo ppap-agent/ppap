@@ -1,10 +1,9 @@
 """Source failures and checker bugs have different contracts at a bound clause entry."""
 
 from contextlib import contextmanager
-from dataclasses import replace
 
 import pytest
-from audit.clauses import UnreadableOriginal, clause
+from audit.clauses import PreparedProof, UnreadableOriginal, clause
 from audit.contracts import AuditEvidence
 from audit.engine.rule_engine.context import unable
 from audit.tools.read import FormInputError
@@ -18,7 +17,7 @@ def proof():
 
 @contextmanager
 def reading(doc, batch):
-    yield doc, lambda verdict: replace(verdict, evidence=proof())
+    yield doc, lambda result: PreparedProof(proof=result.proof if isinstance(result, PreparedProof) else result, evidence=proof())
 
 
 @pytest.mark.parametrize("bug", [KeyError, AttributeError])

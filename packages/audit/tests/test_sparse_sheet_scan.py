@@ -1,8 +1,7 @@
 from io import BytesIO
 from zipfile import ZipFile
 
-from audit.engine.rule_engine import RuleContext, Sheet, get_doc_resource_by_doc_type
-from audit.kinds import PpapDocumentType
+from audit.engine.rule_engine import RuleContext, Sheet
 from openpyxl import Workbook
 
 
@@ -21,7 +20,7 @@ def test_scanning_sparse_content_does_not_materialize_blank_rows():
     ws["A200"] = "IQC"
     ws["T200"].number_format = "0"
     before = sheet_xml(workbook)
-    ctx = RuleContext(None, workbook, get_doc_resource_by_doc_type(PpapDocumentType.PROCESS_FLOW_CHART))
+    ctx = RuleContext(None, workbook)
 
     cells = Sheet(ctx, ws).scan_non_empty(row_min=1, row_max=200, col_min=1, col_max=20)
 
@@ -39,7 +38,7 @@ def test_bounded_sparse_scan_keeps_overlapping_merged_anchors_in_scan_order():
     ws["C4"] = "third"
     ws["A5"] = "outside"
     before = sheet_xml(workbook)
-    ctx = RuleContext(None, workbook, get_doc_resource_by_doc_type(PpapDocumentType.PROCESS_FLOW_CHART))
+    ctx = RuleContext(None, workbook)
 
     cells = Sheet(ctx, ws).scan_non_empty(row_min=2, row_max=4, col_min=2, col_max=4)
 

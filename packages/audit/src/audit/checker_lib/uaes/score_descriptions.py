@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from audit.checker_lib.uaes.fmea import placeholder
 from audit.checker_lib.uaes.scoped_text import read_facts
-from audit.engine.rule_engine import GuardStop
+from audit.engine.rule_engine import ReadAbort
 
 EFFECT, PREVENT, DETECT = "失效后果", "预防控制", "探测控制"
 
@@ -77,7 +77,7 @@ def _read_descriptions(texts):
                 schema=Readings.model_json_schema(),
             )
         )
-    except GuardStop as exc:
+    except ReadAbort as exc:
         if exc.status != "UNABLE":
             raise
         return

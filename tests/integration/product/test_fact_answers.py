@@ -8,16 +8,33 @@ from uuid import uuid4
 
 import fitz
 import pytest
-from audit.checker_lib.source import SourceAudit
-from audit.contracts import AuditInput, RuleInput
+from audit.clauses import clause
+from audit.contracts import AuditInput, GroupContextInput
+from audit.engine.checkers.visual_facts import read_original_pdf_visual_facts
+from audit.fact_questions import BooleanFactEvaluation, FactQuestion
+from audit.proofs import ClauseProof, Undetermined, UnreadGap
+from documents.original import Original
 from product import build_product_store
 from product.settings import Settings
 from psycopg.types.json import Jsonb
 
 
-class SourceCheck(SourceAudit):
-    def checkbox(self):
-        return self.visual_result({"sop": "SOP阶段已勾选"}, "SOP阶段")
+@clause("R1")
+def _check_sop_checkbox(doc: Original, batch: GroupContextInput) -> ClauseProof:
+    audit = batch.by_audit_id[doc.file_version_id]
+    pages: list[int] = []
+
+    def witness(locator, excerpt, *, visual=False):
+        del excerpt, visual
+        if isinstance(locator, dict) and isinstance(locator.get("page"), int):
+            pages.append(locator["page"])
+
+    raw = read_original_pdf_visual_facts(audit, {"sop": "SOP阶段已勾选"}, witness)
+    val = raw.get("sop") if isinstance(raw.get("sop"), bool) else None
+    locator = {"kind": "pdf_page", "page": pages[0]} if pages else {"kind": "file_version"}
+    questions = (FactQuestion(file_version_id=doc.file_version_id, field="visual.sop", prompt="请核对原件：SOP阶段已勾选是否为是？", answer_type="boolean", locator=locator),) if val is None else ()
+    evaluation = BooleanFactEvaluation(file_version_id=doc.file_version_id, description="SOP阶段", facts={"visual.sop": val})
+    return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="sop", scope_label="SOP阶段", reason="原件SOP勾选待确认")),), fact_questions=questions, fact_evaluation=evaluation)
 
 
 def prepare_fact_round(auth_store_factory, tmp_path, monkeypatch):
@@ -40,15 +57,9 @@ def prepare_fact_round(auth_store_factory, tmp_path, monkeypatch):
         return {"sop": None}
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.observe_ocr_images", observe)
-    checker = SourceCheck(
-        AuditInput(audit_id=version["id"], file_url=str(path)),
-        RuleInput(rule_id="frozen-rule", rules=[{"id": "R1", "category": "SOP"}]),
-        resource={"supported_suffixes": [".pdf"], "clauses": {"R1": {"method": "checkbox"}}},
-    )
-    try:
-        machine = checker.check(0)
-    finally:
-        checker.close()
+    doc = Original(version["id"], path)
+    batch = GroupContextInput(by_audit_id={version["id"]: AuditInput(audit_id=version["id"], file_url=str(path))})
+    machine = _check_sop_checkbox(doc, batch)
     rid, rule_id = str(uuid4()), str(uuid4())
     rules = {
         "kind": "engine",

@@ -23,27 +23,9 @@ def text_model(monkeypatch):
     return install
 
 
-def read_leaf_resource(source_path: str, root=None) -> dict:
-    """The ``RESOURCE`` literal of a leaf such as ``nio/N03`` (installed unless ``root`` names an archive), read without importing the leaf."""
-    import ast
-
-    from audit.standard_suites import _CHECKERS_ROOT
-
-    source = ((root or _CHECKERS_ROOT) / source_path / "resources.py").read_text(encoding="utf-8")
-    (resource,) = [
-        ast.literal_eval(node.value) for node in ast.parse(source).body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "RESOURCE" for target in node.targets)
-    ]
-    return resource
-
-
-@pytest.fixture
-def leaf_resource():
-    return read_leaf_resource
-
-
 @pytest.fixture
 def run_checks():
-    """Run a leaf's declared @clause functions (or legacy carrier class while migrating) over the given rules."""
+    """Run a leaf's declared @clause functions over the given rules."""
     import importlib
     import tempfile
     from pathlib import Path
@@ -51,21 +33,11 @@ def run_checks():
 
     from audit.clauses import rebind_clause
     from audit.contracts import AuditResultItem, GroupContextInput
-    from audit.standard_suites import _CHECKERS_ROOT, predefined_directory_suites
+    from audit.standard_suites import predefined_directory_suites
     from documents.files import download_file_sync, get_file_extension_from_url
     from documents.original import Original
 
     def run(audit, rule, group_context=None, *, leaf, count=None):
-        if (_CHECKERS_ROOT / leaf / "resources.py").is_file():
-            module, name = read_leaf_resource(leaf)["carriers"][get_file_extension_from_url(audit.file_url).lower()].split(":", 1)
-            agent = getattr(importlib.import_module(module), name)(audit, rule, group_context=group_context)
-            try:
-                return [agent.check(index) for index in range(len(rule.rules) if count is None else count)]
-            finally:
-                close = getattr(agent, "close", None)
-                if callable(close):
-                    close()
-
         suite = next(item for item in predefined_directory_suites() if item.source_path == leaf)
         checker_module = importlib.import_module("audit.checkers." + leaf.replace("/", ".") + ".checker")
         rows = list(rule.rules[: len(rule.rules) if count is None else count])

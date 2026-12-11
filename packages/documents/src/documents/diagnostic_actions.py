@@ -356,6 +356,31 @@ def _project_proof(point: dict, evidence: list[dict], target: str, status: str, 
     return dict(point_id=point["point_id"], kind=point["kind"], **projected[0], obligation_key=key)
 
 
+def diagnostic_is_complete(check: dict) -> bool:
+    """Whether projected supplier actions cover the clause's full diagnostic scope.
+
+    Schema 2 derives completeness directly from ``proof_points`` (no open gap points or pending ``fact_questions``);
+    historical Schema 1 retains its read-only ``diagnostic_complete`` flag.
+    """
+    confirmation = check.get("confirmation")
+    if isinstance(confirmation, dict) and confirmation.get("status") == "NG":
+        points = confirmation.get("proof_points")
+        return isinstance(points, list) and bool(points) and not any(isinstance(point, dict) and point.get("kind") in {"unread_gap", "rule_gap", "blocked_gap"} for point in points)
+    semantic = ((check.get("finding") or {}).get("locator") or {}).get("semantic")
+    if not isinstance(semantic, dict):
+        return False
+    if semantic.get("diagnostic_schema_version") == "2":
+        points = semantic.get("proof_points")
+        return (
+            isinstance(points, list)
+            and bool(points)
+            and not semantic.get("fact_questions")
+            and not any(isinstance(point, dict) and point.get("kind") in {"unread_gap", "rule_gap", "blocked_gap"} for point in points)
+        )
+    # Historical Schema v1 read-only compatibility layer (INV-13).
+    return semantic.get("diagnostic_complete") is True
+
+
 def project_diagnostic_actions(check: dict, *, visible_file_ids: Collection[str], target_file_version_id: str) -> list[dict]:
     """Present authorized evidence, never a source or value from a partially visible comparison.
 

@@ -54,15 +54,19 @@ TARGET_BYTES = _workbook("target-bytes")
 
 # This source checks only the exact synthetic fixture bytes. It is deliberately
 # not a PPAP business checker or a replacement for provider-semantic acceptance.
-FIXTURE_CHECKER = f"""from audit.clauses import Verdict, clause
-from audit.contracts import AuditEvidence, EvidenceSource
+FIXTURE_CHECKER = f"""from audit.clauses import clause, clause_rule_text, quote_clause
+from audit.contracts import EvidenceSource
 from audit.models import FileSpan
+from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Violated
 
 def check(doc, batch):
     matches = doc.path.read_bytes() == {TARGET_BYTES!r}
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan())
-    evidence = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(source,))
-    return Verdict("PASS" if matches else "NG", "Synthetic byte check", evidence)
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
+    if matches:
+        return ClauseProof(outcomes=(Met(witnesses=(source,), summary="Synthetic byte check"),))
+    quote = quote_clause(clause_rule_text(doc, batch))
+    defect = ScopeDefect(point_id="bytes", scope=ReadScope(total=1, checked=1), requirement="Fixture bytes", observation="Synthetic byte check", rule_quote=quote, sources=(source,))
+    return ClauseProof(outcomes=(Violated(defect=defect),))
 
 check_presence = clause("presence", title="Fixture bytes")(check)
 """

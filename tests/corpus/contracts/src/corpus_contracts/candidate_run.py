@@ -5,8 +5,7 @@ official Suite or lets it near a customer's audit:
 
     assets/<customer>/rulebook/<version>/candidates/m<revision>/<customer>/<leaf>/checker.py
 
-Customers still using the factory entry also provide resources.py. Its clauses are the installed leaf's: the customer's
-rule mainline as compiled into preset_rules.json.
+Its clauses are the installed leaf's: the customer's rule mainline as compiled into preset_rules.json.
 
 It replaces the installed leaf of the same name for this run only; files go through the product path (recognition,
 precheck, the frozen run) exactly as a sample batch does. Give one leaf, or the customer directory to replace every

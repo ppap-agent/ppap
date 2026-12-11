@@ -11,18 +11,18 @@ from agent.execution.checker_runtime import CheckerRuntime
 from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
 
 PROGRAM = b"""import os
-from audit.clauses import clause, ok
-from audit.contracts import AuditEvidence, EvidenceSource
+from audit.clauses import clause
+from audit.contracts import EvidenceSource
 from audit.engine.runtime import get_runtime
 from audit.models import FileSpan
+from audit.proofs import ClauseProof, Met
 
 def checked(doc, batch, clause_id):
     cache = get_runtime()._cache
     audit_file = batch.by_audit_id[doc.file_version_id]
     cache['count'] = cache.get('count', 0) + 1
-    evidence = AuditEvidence(required='structure', used='structure', source_format='txt', prepared_format='txt',
-        sources=(EvidenceSource(file_version_id=doc.file_version_id, kind='structure', locator=FileSpan()),))
-    return ok(str(os.getpid()) + ':' + str(cache['count']), evidence)
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind='structure', locator=FileSpan(), excerpt='')
+    return ClauseProof(outcomes=(Met(witnesses=(source,), summary=str(os.getpid()) + ':' + str(cache['count'])),))
 
 def bind(identifier):
     @clause(identifier)
@@ -51,7 +51,7 @@ def test_one_guest_many_targets_clauses_shared_cache():
     args = request(unbound=True)
     result = run_audit_process(*args)
     assert result["process_id"] != os.getpid()
-    assert [row["suggestions"] for row in result["findings"]] == [f"{result['process_id']}:{index}" for index in range(1, 5)]
+    assert [row["suggestions"].rstrip("。") for row in result["findings"]] == [f"{result['process_id']}:{index}" for index in range(1, 5)]
     assert len([row for row in result["coverage"] if row["coverage"] == "unsupported"]) == 2
     assert {row["file_version_id"] for row in result["findings"]} == {"target-0", "target-1"}
 
@@ -92,30 +92,30 @@ def test_bare_function_is_not_a_checker_entrypoint():
 def test_wrong_clause_and_wrong_source_fail_whole_contract(monkeypatch):
     from audit.clauses import Clause
 
-    original = Clause.result
+    original = Clause._proof_result
     with monkeypatch.context() as patch:
 
         def wrong_clause(self, *args, **kwargs):
             return original(self, *args, **kwargs).model_copy(update={"clause_id": "foreign-clause"})
 
-        patch.setattr(Clause, "result", wrong_clause)
+        patch.setattr(Clause, "_proof_result", wrong_clause)
         with pytest.raises(ValueError, match="result_unknown_clause"):
             run_audit(*request())
     program = PROGRAM.replace(b"file_version_id=doc.file_version_id", b"file_version_id='unauthorized'")
-    with pytest.raises(ValueError, match="result_invalid_file_reference"):
-        run_audit(*request(program))
+    rejected = run_audit(*request(program))["findings"]
+    assert all(row["status"] == "ERR" and row["suggestions"] == "检查程序产出的证明未通过宿主核验。" for row in rejected)
 
 
 def test_direct_entrypoint_cannot_return_another_bound_clause(monkeypatch):
     from audit.clauses import Clause
 
-    original = Clause.result
+    original = Clause._proof_result
 
     def misattributed(self, *args, **kwargs):
         result = original(self, *args, **kwargs)
         return result.model_copy(update={"clause_id": {"a": "b", "b": "a", "c": "c"}[self.identifier]})
 
-    monkeypatch.setattr(Clause, "result", misattributed)
+    monkeypatch.setattr(Clause, "_proof_result", misattributed)
     result = run_audit(*request(clauses=("a", "b", "c"), targets=1))
     assert [(row["clause_id"], row["status"]) for row in result["findings"]] == [("a", "ERR"), ("b", "ERR"), ("c", "PASS")]
     assert [row["suggestions"] for row in result["findings"]][:2] == ["checker_result_clause_mismatch"] * 2
@@ -230,10 +230,11 @@ def test_plain_function_can_use_dataclasses_and_original_multicarrier_sources():
     word = io.BytesIO()
     docx.save(word)
     program = b"""from dataclasses import dataclass
-from audit.clauses import clause, ok
-from audit.contracts import AuditEvidence, EvidenceSource
+from audit.clauses import clause
+from audit.contracts import EvidenceSource
 from audit.engine.runtime import get_runtime
 from audit.models import FileSpan
+from audit.proofs import ClauseProof, Met
 from documents.contracts import FileRef
 @dataclass
 class Marker:
@@ -253,10 +254,8 @@ def check(doc, batch):
     else:
         value = Document(path).paragraphs[0].text
     assert len(batch.by_audit_id) == 3
-    fmt = path.suffix[1:]
-    evidence = AuditEvidence(required='structure', used='structure', source_format=fmt, prepared_format=fmt,
-        sources=(EvidenceSource(file_version_id=doc.file_version_id, kind='structure', locator=FileSpan()),))
-    return ok(Marker(value).value, evidence)
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind='structure', locator=FileSpan(), excerpt='')
+    return ClauseProof(outcomes=(Met(witnesses=(source,), summary=Marker(value).value),))
 """
     files = {"checker.py": program}
     digest = checker_digest(files)
@@ -265,7 +264,7 @@ def check(doc, batch):
     targets = tuple(FrozenTarget(key, "revision", "suite", "a" * 64, {"rules": [{"id": "read"}]}, RuleBinding("suite", digest, {"read": "checker:check"})) for key in sources)
     snapshot = ExecutionSnapshot("tenant", "initiator", inputs, targets, "runtime", "library", {})
     result = run_audit(snapshot, sources, {digest: files})
-    assert [row["suggestions"] for row in result["findings"]] == ["native Excel", "native PDF", "native DOCX"]
+    assert [row["suggestions"].rstrip("。") for row in result["findings"]] == ["native Excel", "native PDF", "native DOCX"]
 
 
 def test_an_operation_without_model_access_never_uses_environment_key(monkeypatch):
@@ -275,7 +274,7 @@ def test_an_operation_without_model_access_never_uses_environment_key(monkeypatc
     monkeypatch.setenv("PPAP_MODEL_TEXT_API_KEY", "host-key")
     with model_access_scope(None):
         result = run_audit(*request(program))
-    assert all(row["status"] == "UNABLE" and row["suggestions"] == "model_unavailable" for row in result["findings"])
+    assert all(row["status"] == "UNABLE" and "model_unavailable" in row["suggestions"] for row in result["findings"])
 
 
 def test_clause_deadline_cannot_be_swallowed_by_the_program():
@@ -296,7 +295,7 @@ def test_clause_reads_its_own_time_limit():
     from audit.engine.runtime import clause_seconds_left
 
     result = run_audit(*request(program, targets=1), clause_timeout=50)
-    assert all(45 < float(row["suggestions"]) <= 50 for row in result["findings"])
+    assert all(45 < float(row["suggestions"].rstrip("。")) <= 50 for row in result["findings"])
     assert clause_seconds_left() is None
 
 
@@ -325,7 +324,7 @@ def test_transcribing_scanned_pages_is_charged_to_neither_the_clause_nor_the_fil
         .replace(b"str(os.getpid()) + ':' + str(cache['count'])", b"str(pages) + ':' + str(clause_seconds_left() > 0.1)")
     )
     result = run_audit(*request(program, targets=1), clause_timeout=0.2, target_seconds=0.25)
-    assert [(row["status"], row["suggestions"]) for row in result["findings"]] == [("PASS", "(1,):True"), ("PASS", "(1,):True")]
+    assert [(row["status"], row["suggestions"].rstrip("。")) for row in result["findings"]] == [("PASS", "(1,):True"), ("PASS", "(1,):True")]
     assert inside == [None]
 
 
@@ -410,7 +409,7 @@ def test_shared_program_module_is_loaded_once_per_audit():
         b"str(cache['count'])", b"str(calls)"
     )
     result = run_audit(*request(program))
-    assert [item["suggestions"] for item in result["findings"]] == [f"{os.getpid()}:{index}" for index in range(1, 5)]
+    assert [item["suggestions"].rstrip("。") for item in result["findings"]] == [f"{os.getpid()}:{index}" for index in range(1, 5)]
 
 
 def test_program_without_resources_cannot_import_another_suite_resource(monkeypatch):
@@ -424,25 +423,16 @@ def test_program_without_resources_cannot_import_another_suite_resource(monkeypa
     assert sys.modules["resources"] is foreign
 
 
-def test_authored_unknown_checks_are_diagnostics_not_authoritative_findings():
-    program = b"""from types import SimpleNamespace
-from audit.contracts import AuditResultItem
-
-def create_audit(audit_file, rule, group_context):
-    def check():
-        return AuditResultItem(classification='x', item='a', priority='P0', status='NG', suggestions='native finding', clause_id='a')
-    def forbidden():
-        raise AssertionError('Unbound code must not run')
-    return SimpleNamespace(checks=[SimpleNamespace(rule_item=SimpleNamespace(id='a'), check=check), SimpleNamespace(rule_item=SimpleNamespace(id='foreign'), check=forbidden)])
-"""
+def test_program_rejects_extra_files_beyond_single_checker_py():
+    snapshot, sources, programs = request(targets=1)
+    digest = next(iter(programs))
+    bad_files = {**programs[digest], "extra.py": b"EXTRA = 1\n"}
+    bad_digest = checker_digest(bad_files)
     from dataclasses import replace
 
-    snapshot, sources, programs = request(program, targets=1)
-    snapshot = replace(snapshot, targets=tuple(replace(target, binding=replace(target.binding, entrypoints={"a": "checker:create_audit", "b": "checker:create_audit"})) for target in snapshot.targets))
-    result = run_audit(snapshot, sources, programs)
-    assert [(row["clause_id"], row["status"]) for row in result["findings"]] == [("a", "NG"), ("b", "ERR")]
-    assert result["diagnostics"] == [{"file_version_id": "target-0", "clause_id": "foreign", "code": "authored_checker_extra_clause"}]
-    assert "Unbound code must not run" not in json.dumps(result)
+    snapshot = replace(snapshot, targets=tuple(replace(target, binding=replace(target.binding, checker_digest=bad_digest)) for target in snapshot.targets))
+    with pytest.raises(AuditRunError, match="invalid_checker_program_files"):
+        run_audit(snapshot, sources, {bad_digest: bad_files})
 
 
 @pytest.mark.parametrize("customer", ["UAES", "理想", "蔚来"])
@@ -606,13 +596,17 @@ def test_measurement_comparison_signatures_and_seal_on_originals(monkeypatch, su
 
     def observe(_file, fields, witness, **_options):
         assert set(fields) == {"sign_0", "sign_1", "sign_2", "sign_3", "supplier_seal"}
-        witness(locator, "签署区", visual=True)
         if seal == "unreadable":
             from audit.engine.checkers.ocr_visual_facts import note_unreadable
 
+            witness(locator, "签署区", visual=True)
             note_unreadable(["supplier_seal"])
             return {name: None if name == "supplier_seal" else True for name in fields}
-        return {name: seal if name == "supplier_seal" else True for name in fields}
+        result = {name: seal if name == "supplier_seal" else True for name in fields}
+        for name, value in result.items():
+            if value is not None:
+                witness({**locator, "fact": name, "coverage": "complete", "observed_value": value}, "签署区", visual=True)
+        return result
 
     monkeypatch.setattr(visual_facts, "read_original_visual_facts", observe)
     monkeypatch.setattr(pdf_visual_facts, "read_original_pdf_visual_facts", observe)

@@ -16,10 +16,11 @@ from agent.protocol import ExecuteRequest, FrozenFile
 from agent.run import Controller, ExecutionContext
 from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
 
-CODE = b"""from audit.clauses import clause, unable
+CODE = b"""from audit.clauses import clause
+from audit.proofs import ClauseProof, Undetermined, UnreadGap
 
 def check(doc, batch):
-    return unable("No evidence", None)
+    return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
 
 check_a = clause("A")(check)
 check_b = clause("B")(check)
@@ -135,15 +136,19 @@ def test_model_job_reads_visual_facts_through_its_grant(tmp_path, monkeypatch):
         return {}
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", ocr)
-    code = b"""from audit.clauses import clause, ok
+    code = b"""from audit.clauses import PreparedProof, clause
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.runtime import get_runtime
 from audit.models import FileSpan
+from audit.proofs import ClauseProof, Met
 
 def proof(doc, reason, *, kind="structure"):
     source = EvidenceSource(file_version_id=doc.file_version_id, kind=kind, locator=FileSpan())
     fmt = doc.path.suffix[1:]
-    return ok(reason, AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)))
+    return PreparedProof(
+        ClauseProof(outcomes=(Met(witnesses=(source,), summary=reason),)),
+        evidence=AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)),
+    )
 
 def check(doc, batch):
     get_runtime().read_ocr_visual_facts(images=[b'original'], prompt='Read', response_schema={})
@@ -202,15 +207,19 @@ def test_missing_reference_blocks_dependent_clause_but_not_independent_clause(tm
     from dataclasses import replace
 
     snapshot, sources, _, spec, _ = setup()
-    code = b"""from audit.clauses import clause, ok
+    code = b"""from audit.clauses import PreparedProof, clause
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.runtime import get_runtime
 from audit.models import FileSpan
+from audit.proofs import ClauseProof, Met
 
 def proof(doc, reason, *, kind="structure"):
     source = EvidenceSource(file_version_id=doc.file_version_id, kind=kind, locator=FileSpan())
     fmt = doc.path.suffix[1:]
-    return ok(reason, AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)))
+    return PreparedProof(
+        ClauseProof(outcomes=(Met(witnesses=(source,), summary=reason),)),
+        evidence=AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)),
+    )
 
 def check(doc, batch):
     assert 'reference' not in batch.by_audit_id
@@ -308,15 +317,19 @@ def test_files_share_the_round_context_and_each_has_its_own_check_time():
 
     snapshot, sources, *_ = setup()
     code = b"""import time
-from audit.clauses import clause, ok
+from audit.clauses import PreparedProof, clause
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.runtime import get_runtime
 from audit.models import FileSpan
+from audit.proofs import ClauseProof, Met
 
 def proof(doc, reason, *, kind="structure"):
     source = EvidenceSource(file_version_id=doc.file_version_id, kind=kind, locator=FileSpan())
     fmt = doc.path.suffix[1:]
-    return ok(reason, AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)))
+    return PreparedProof(
+        ClauseProof(outcomes=(Met(witnesses=(source,), summary=reason),)),
+        evidence=AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)),
+    )
 
 def check(doc, batch, *, wait=False):
     seen = get_runtime()._cache.setdefault('files', [])
@@ -343,4 +356,4 @@ check_b = clause("B")(check)
     assert found[("file-a", "B")]["suggestions"] == "checker_target_timeout_external_usage_unknown"
     # file-b still had all of its own time, and saw what file-a left in the round's context.
     assert [found[("file-b", clause)]["status"] for clause in "AB"] == ["PASS", "PASS"]
-    assert found[("file-b", "A")]["suggestions"] == "file-a,file-b"
+    assert found[("file-b", "A")]["suggestions"].rstrip("。") == "file-a,file-b"

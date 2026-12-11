@@ -24,10 +24,17 @@ def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, 
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
 
 
-def _defect(point_id: str, requirement: str, observation: str, quote: str, sources: tuple[EvidenceSource, ...]) -> Violated | Undetermined:
+def _defect(
+    point_id: str,
+    requirement: str,
+    observation: str,
+    quote: str,
+    sources: tuple[EvidenceSource, ...],
+    fallback: tuple[EvidenceSource, ...] = (),
+) -> Violated | Undetermined:
     """A located absence is a defect; one without a located witness is only an open reading."""
     if not sources:
-        return _gap(point_id, requirement, observation + "，但缺少可定位的原件依据，需人工复核", sources)
+        return _gap(point_id, requirement, observation + "，但缺少可定位的原件依据，需人工复核", fallback)
     return Violated(defect=ScopeDefect(point_id=point_id, requirement=requirement, observation=observation, rule_quote=quote, scope=_read(sources), sources=sources))
 
 
@@ -90,7 +97,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         state = reading.state(key)
         if state == "absent":
             quote = _SEAL_QUOTE if key == "supplier_seal" else _SIGNOFF_QUOTE
-            outcomes.append(_defect(key, f"“{role}”区域有{mark}", f"“{role}”区域没有{mark}", quote, visual_witnesses(reading, key, False) or reading.sources))
+            outcomes.append(_defect(key, f"“{role}”区域有{mark}", f"“{role}”区域没有{mark}", quote, visual_witnesses(reading, key, False), reading.sources))
         elif state != "present":
             outcomes.append(_gap(key, f"“{role}”区域的{mark}", "尚未能从原件核实，需人工复核", reading.sources))
     if not outcomes:

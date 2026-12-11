@@ -5,7 +5,7 @@ from types import MappingProxyType
 import pytest
 from audit.checker_lib.uaes.capability import DRAWING, combine
 from audit.checker_lib.uaes.resources.capability import DRAWING_SECTION
-from audit.engine.rule_engine.context import MAX_CELL_READS, GuardStop, RuleContext
+from audit.engine.rule_engine.context import MAX_CELL_READS, ReadAbort, RuleContext
 from audit.engine.rule_engine.contracts import DomainTokensModel, RuleResource
 from audit.engine.rule_engine.fluent import Table
 from audit.tools.table_layout import strict_section
@@ -88,7 +88,7 @@ def test_allowing_unresolved_row_anchors_is_opt_in() -> None:
     located = strict_section(Table(ctx).sheet("图纸全量特性页"), DRAWING_SECTION, "图纸:name", "图纸:nature")
     assert located is not None
     section, columns = located
-    with pytest.raises(GuardStop) as stopped:
+    with pytest.raises(ReadAbort) as stopped:
         list(section.rows_from(columns))
     assert stopped.value.status == "UNABLE"
     observed = list(section.rows_from(columns, allow_unresolved_anchors=True))

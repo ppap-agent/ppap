@@ -16,7 +16,7 @@ from pydantic import TypeAdapter, ValidationError
 from audit.contracts import AuditResultItem, DiagnosticPoint, EvidenceSource, proof_result_fields
 from audit.fact_questions import BooleanFactEvaluation
 from audit.models import ExcelCell, FileSpan, Locator, public_locator
-from audit.proofs import ClauseProof, ConflictDefect, EqualsExpect, RuleGap, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, Violated
+from audit.proofs import ClauseProof, ConflictDefect, EqualsExpect, RuleGap, ScopeDefect, SupplyDefect, TargetDefect, Violated
 from audit.tools.compare import compact
 
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
@@ -310,12 +310,12 @@ def _parse_points(points: object) -> tuple[list[DiagnosticPoint], bool]:
 
 def _validated_item(data: dict) -> dict:
     """Preserve independent business findings when a producer returns malformed diagnostics."""
-    valid, rejected = _parse_points(data.get("diagnostic_points", ()))
-    return AuditResultItem.model_validate({**data, "diagnostic_points": valid, "diagnostic_rejected": rejected or data.get("diagnostic_rejected") is True}).model_dump(mode="json")
+    valid, _ = _parse_points(data.get("diagnostic_points", ()))
+    return AuditResultItem.model_validate({**data, "diagnostic_points": valid}).model_dump(mode="json")
 
 
-def _freeze_points(row: dict, references: Sequence[str], rule_text: str, target_version: str) -> None:
-    """Accept only points supported by the *final* decision and this run's actual evidence."""
+def _freeze_points(row: dict, references: Sequence[str], rule_text: str, target_version: str, *, rejected: bool = False) -> None:
+    """Historical Schema v1 read-only point freeze for persisted legacy findings."""
     points = row.get("diagnostic_points") or []
     observed = (row.get("evidence") or {}).get("sources") or []
     counts = Counter(point["point_id"] for point in points)
@@ -324,7 +324,6 @@ def _freeze_points(row: dict, references: Sequence[str], rule_text: str, target_
     for point in points:
         kind = point["kind"]
         if kind in {"execution_failed", "diagnostic_unavailable"}:
-            # Re-validation recomputes the host notice from validated business points.
             continue
         if kind in {"missing_document", "wrong_document"}:
             scope = point["checked_versions"]
@@ -352,15 +351,14 @@ def _freeze_points(row: dict, references: Sequence[str], rule_text: str, target_
             structured_defect |= not gap
     producer_points = [p for p in points if p["kind"] not in {"execution_failed", "diagnostic_unavailable"}]
     missing = (row["status"] == "NG" and not structured_defect) or (row["status"] == "UNABLE" and not valid_points)
-    rejected = bool(row.get("diagnostic_rejected") or len(producer_points) != len(valid_points))
+    was_rejected = bool(rejected or len(producer_points) != len(valid_points))
     if row["status"] == "ERR":
         valid_points.append({"kind": "execution_failed", "point_id": "execution", "sources": []})
-    elif missing or rejected:
+    elif missing or was_rejected:
         valid_points.append({"kind": "diagnostic_unavailable", "point_id": "execution", "sources": []})
     row.update(
         diagnostic_points=valid_points,
-        diagnostic_complete=bool(row.get("diagnostic_complete") and not rejected and not missing and row["status"] != "ERR"),
-        diagnostic_rejected=rejected,
+        diagnostic_complete=bool(row.get("diagnostic_complete") and not was_rejected and not missing and row["status"] != "ERR"),
     )
 
 
@@ -375,7 +373,7 @@ def freeze_projected_points(
     complete: bool = False,
     rejected: bool = False,
 ) -> tuple[dict, list[dict]]:
-    """Normalize the public carrier and apply the same point rules used inside the executor."""
+    """Historical Schema v1 read-only point normalization for persisted legacy findings."""
 
     def witness(source: object) -> EvidenceSource | None:
         if not isinstance(source, dict) or source.get("file_version_id") not in references:
@@ -411,11 +409,10 @@ def freeze_projected_points(
     row: dict[str, Any] = {
         "status": status,
         "diagnostic_points": [point.model_dump(mode="json", exclude_none=True) for point in parsed],
-        "diagnostic_rejected": rejected or invalid,
         "diagnostic_complete": complete,
         "evidence": {"sources": [source.model_dump(mode="json") for source in observed]},
     }
-    _freeze_points(row, references, rule_text, target)
+    _freeze_points(row, references, rule_text, target, rejected=rejected or invalid)
     row["diagnostic_points"] = [{**point, "sources": [observed[EvidenceSource.model_validate(anchor)] for anchor in point["sources"]]} for point in row["diagnostic_points"]]
     return row, list(observed.values())
 
@@ -458,7 +455,7 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
         except ValidationError:
             checked_proof = None
         if checked_proof is not None:
-            for key in ("supply", "supply_needs", "field_findings", "diagnostic_points"):
+            for key in ("supply", "supply_needs", "field_findings", "diagnostic_points", "diagnostic_complete"):
                 semantic.pop(key, None)
             semantic.update(
                 rule_version_id=frozen[0] if declared and frozen is not None else "",
@@ -468,7 +465,6 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
                 diagnostic_schema_version="2",
                 clause_proof=checked_proof.model_dump(mode="json"),
                 proof_points=[point.model_dump(mode="json") for point in checked_proof.proof_points()],
-                diagnostic_complete=not (checked_proof.fact_questions or any(isinstance(outcome, Undetermined) for outcome in checked_proof.outcomes)),
             )
             return {**finding, "locator": {**locator, "semantic": semantic}}
 
@@ -672,8 +668,6 @@ def _failed_proof(data: dict) -> None:
         fact_evaluation=None,
         clarifications=[],
         diagnostic_points=[{"kind": "execution_failed", "point_id": "execution", "sources": []}],
-        diagnostic_complete=False,
-        diagnostic_rejected=False,
     )
 
 
@@ -720,8 +714,6 @@ def _validate_proof_result(
     data.update(
         fields,
         diagnostic_points=[],
-        diagnostic_complete=False,
-        diagnostic_rejected=False,
     )
     return sorted(references)
 
@@ -733,7 +725,7 @@ def validate_results(
     inputs: Sequence[FrozenInput],
     text_reader: Callable[[str, Locator], str | None] | None = None,
 ) -> dict:
-    """Results are attributed by explicit clause ID, never output position."""
+    """Results are attributed by explicit clause ID and verified via ProofChecker."""
     originals = {item.file_version_id: item for item in inputs}
     if target.file_version_id not in {item.file_version_id for item in inputs if item.role == "target"}:
         raise ValueError("result_target_missing")
@@ -755,20 +747,24 @@ def validate_results(
             references = _validate_proof_result(data, target=target, originals=originals, rule_text=rule_text, text_reader=text_reader)
         else:
             references = data.get("evidence_file_version_ids", [target.file_version_id])
+            if not isinstance(references, (list, tuple)) or not references or any(value not in originals for value in references) or len(references) != len(set(references)):
+                raise ValueError("result_invalid_file_reference")
+            if data.get("status") != "ERR":
+                _failed_proof(data)
+                references = [target.file_version_id]
         if not isinstance(references, (list, tuple)) or not references or any(value not in originals for value in references) or len(references) != len(set(references)):
             raise ValueError("result_invalid_file_reference")
-        # Validate the existing product evidence format and retain its source refs.
         override = data.pop("severity_override", None)
         if isinstance(override, Mapping) and not data.get("severity_reason"):
-            # Re-validating an already graded result reproduces the same override.
             data["severity_reason"] = override.get("reason")
         checked = _validated_item(data)
         for source in (checked.get("evidence") or {}).get("sources") or []:
             if source["file_version_id"] not in references:
                 raise ValueError("result_invalid_file_reference")
         checked = _graded(checked, rule)
-        if checked.get("proof") is None:
-            _freeze_points(checked, references, rule_text, target.file_version_id)
+        if checked["status"] == "ERR":
+            checked["proof"] = None
+            checked["diagnostic_points"] = [{"kind": "execution_failed", "point_id": "execution", "sources": []}]
         by_clause[clause] = {**checked, "file_version_id": target.file_version_id, "evidence_file_version_ids": list(references)}
     findings, coverage = [], []
     for clause in clause_ids(target.rules):

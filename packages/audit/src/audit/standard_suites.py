@@ -44,7 +44,7 @@ class StandardSuite:
 
     @property
     def program_files(self) -> dict[str, bytes]:
-        return {name: value for name, value in self.files.items() if name in {"checker.py", "resources.py"}}
+        return {name: value for name, value in self.files.items() if name == "checker.py"}
 
 
 @dataclass(frozen=True)
@@ -143,10 +143,9 @@ def _counts_toward_library(package: str, directory: Path, path: Path) -> bool:
     return len(parts) == 2
 
 
-_LEAF_FILES = frozenset({"checker.py", "resources.py", "appendix.json", "templates.json", "tests.json"})
+_LEAF_FILES = frozenset({"checker.py", "appendix.json", "templates.json", "tests.json"})
 _REQUIRED_LEAF_FILES = frozenset({"checker.py"})
 _OPTIONAL_JSON = frozenset({"appendix.json", "templates.json", "tests.json"})
-_PREDEFINED_ENTRYPOINT = "checker:create_audit"
 # (customer, group) → the leaf's Suite rules.json without its checker binding.
 LeafRules = Callable[[str, str], Mapping[str, Any]]
 
@@ -245,23 +244,17 @@ def _load_leaf(root: Path, directory: str, group: Path, rules_of: LeafRules | No
         files[child.name] = body
     if not _REQUIRED_LEAF_FILES <= files.keys():
         raise ValueError("predefined_missing_leaf_file")
-    program, declared = _validate_python(files["checker.py"], "predefined_checker_syntax", company=directory)
-    methods: dict[str, str] = {}
-    if "resources.py" in files:
-        resources, _ = _validate_python(files["resources.py"], "predefined_resources_syntax")
-        methods = _resource_methods(resources)
+    _, declared = _validate_python(files["checker.py"], "predefined_checker_syntax", company=directory)
     customer = customer_name(directory)
     rules = dict((rules_of or _registered_rules)(customer, group.name))
     validate_source_identity(f"{directory}/{group.name}", rules)
     for name in _OPTIONAL_JSON:
         if name in files:
             _json_list(files[name])
-    if not declared and not any(isinstance(node, ast.FunctionDef) and node.name == "create_audit" for node in program.body):
+    if not declared:
         raise ValueError("predefined_checker_entrypoint_missing")
-    if declared and methods:
-        raise ValueError("predefined_invalid_binding")
-    # The program names its clauses: @clause entries, or the factory's resources methods.
-    binding, clause_ids = _binding(rules, declared or dict.fromkeys(methods, _PREDEFINED_ENTRYPOINT))
+    # Every leaf registers its clauses directly via @clause("ID") entrypoints.
+    binding, clause_ids = _binding(rules, declared)
     files["rules.json"] = _json({**rules, "checker_binding": binding})
     suite_key = f"{customer}:{group.name}"
     _require_coverage(rules, binding, clause_ids)
@@ -277,21 +270,6 @@ def _load_leaf(root: Path, directory: str, group: Path, rules_of: LeafRules | No
         MappingProxyType(binding),
         f"{directory}/{group.name}",
     )
-
-
-def _resource_methods(tree: ast.Module) -> dict[str, str]:
-    """The clause → method table of a factory leaf's pure-data ``RESOURCE``."""
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and [getattr(target, "id", None) for target in node.targets] == ["RESOURCE"]:
-            try:
-                resource = ast.literal_eval(node.value)
-            except ValueError:
-                raise ValueError("predefined_invalid_binding") from None
-            methods = resource.get("methods") if isinstance(resource, dict) else None
-            if not isinstance(methods, dict) or not all(isinstance(key, str) and isinstance(value, str) for key, value in methods.items()):
-                raise ValueError("predefined_invalid_binding")
-            return methods
-    raise ValueError("predefined_invalid_binding")
 
 
 def _read_bytes(path: Path) -> bytes:
@@ -373,7 +351,7 @@ def _validate_python(source: bytes, syntax_code: str, *, company: str | None = N
     from audit.checker_lib.imports import import_violations
 
     declared = declared_clause_entrypoints(tree) if company else {}
-    if import_violations(tree, reader_company=company if declared else None):
+    if import_violations(tree, reader_company=company):
         raise ValueError("predefined_legacy_checker_import")
 
     return tree, declared
@@ -391,7 +369,7 @@ def declared_clause_entrypoints(tree: ast.Module) -> dict[str, str]:
             if any(arg.arg not in {"title", "formats", "read"} for arg in decorator.keywords) or len(decorator.args) != 1 or not isinstance(decorator.args[0], ast.Constant):
                 raise ValueError("predefined_invalid_binding")
             identifier = decorator.args[0].value
-            if not isinstance(identifier, str) or identifier in binding or names.count(function.name) != 1 or len(function.decorator_list) != 1 or function.name == "create_audit":
+            if not isinstance(identifier, str) or identifier in binding or names.count(function.name) != 1 or len(function.decorator_list) != 1:
                 raise ValueError("predefined_invalid_binding")
             binding[identifier] = f"checker:{function.name}"
     return binding

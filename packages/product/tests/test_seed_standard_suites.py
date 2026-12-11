@@ -82,8 +82,8 @@ def test_seed_installs_directory_sources():
 
 
 LEGACY_CARRIER = {
-    "checker.py": b"from types import SimpleNamespace\ndef create_audit(audit_file, rule, group_context):\n    return SimpleNamespace(checks=())\n",
-    "rules.json": b'{"rules": [{"id": "U08:1"}], "checker_binding": {"U08:1": "checker:create_audit"}}',
+    "checker.py": b'from audit.clauses import clause\n@clause("U08:1")\ndef check_1(doc, batch):\n    return None\n',
+    "rules.json": b'{"rules": [{"id": "U08:1"}], "checker_binding": {"U08:1": "checker:check_1"}}',
 }
 
 
@@ -121,7 +121,7 @@ def test_identical_directory_copies_stay_distinct_without_a_new_digest():
         "U08",
         (),
         MappingProxyType(LEGACY_CARRIER),
-        MappingProxyType({"U08:1": "checker:create_audit"}),
+        MappingProxyType({"U08:1": "checker:check_1"}),
         "historical/uaes/控制计划（CP）审核规则.docx",
     )
     assert directory.files == copy.files

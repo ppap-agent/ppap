@@ -26,7 +26,7 @@ from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_sect
 from audit.checker_lib.uaes.visual import read_visual_fields, transcribe_field
 from audit.clauses import Finish
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.tools.batch import original_name, version_of
@@ -401,7 +401,7 @@ def drawing_pages(item: Any, *, read_image, witness, cache: dict, limit: int = P
     metadata = getattr(item, "file_metadata", None) or {}
     expected = metadata.get("source_sha256") or metadata.get("sha256")
     if expected and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-        raise GuardStop(Decision.ERR, "冻结的关联资料已变化，尚未取得业务结论。")
+        raise ReadAbort(Decision.ERR, "冻结的关联资料已变化，尚未取得业务结论。")
     found = []
     with fitz.open(str(path)) as document:
         for page in document:
@@ -485,7 +485,7 @@ def untyped_drawings(batch: Any, own: str, *, read_image, witness, cache: dict) 
             continue
         try:
             pages = drawing_pages(item, read_image=read_image, witness=witness, cache=cache, until_drawing=True)
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
                 raise
             pages = [{"kind": "unknown", "where": stop.message}]
@@ -519,7 +519,7 @@ def own_drawings(items: list[Any], original: str, *, read_image, witness, versio
     for item in items:
         try:
             pages = drawing_pages(item, read_image=read_image, witness=witness, cache=cache, until_drawing=True)
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
                 raise
             kept.append(item)
@@ -707,7 +707,7 @@ def _list_entries(agent, ctx, sheet, known):
     known.intersection_update(_list_columns(heads.values()))
     try:
         own = agent.field_value(ctx, sheet, "零件号", PART_NUMBER)
-    except GuardStop:
+    except ReadAbort:
         own = ""  # A missing top-level number never exempts an operation.
     # A blank/mis-merged serial cell cannot hide a material or an outsourced operation.
     # Only enter the body above the explicitly labelled signature block; templates can have lookups below it.
@@ -909,7 +909,7 @@ class MaterialList:
         reading, error = read_visual_fields(self.batch.by_audit_id[self.doc.file_version_id], fields, native=False)
         self.tables.reads.include(reading.sources)
         if error:
-            raise GuardStop(Decision(error.status), error.reason)
+            raise ReadAbort(Decision(error.status), error.reason)
         if not reading.sources:
             raise unable("签署没有可定位的原件依据，需人工复核。")
         return reading

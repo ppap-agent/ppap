@@ -240,9 +240,10 @@ class AuditBindingDatabaseTests(AuditDatabaseCase):
             file = self.store.create_staging(self.alice, name, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", len(content.getvalue()))
             self.store.put_blob(file, content.getvalue())
             files.append(self.store.finalize_version(file))
-        code = """from audit.clauses import Verdict, clause
-from audit.contracts import AuditEvidence, EvidenceSource
+        code = """from audit.clauses import clause, clause_rule_text, quote_clause
+from audit.contracts import EvidenceSource
 from audit.models import ExcelCell
+from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Violated
 from openpyxl import load_workbook
 
 @clause("1", title="标题检查")
@@ -254,9 +255,13 @@ def check(doc, batch):
         sheet = workbook.active.title
     finally:
         workbook.close()
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet=sheet, cell="A1"), excerpt=str(value))
-    evidence = AuditEvidence(required='structure', used='structure', source_format='xlsx', prepared_format='xlsx', sources=(source,))
-    return Verdict('PASS' if value == '控制计划' else 'NG', '已读取本轮冻结原件A1', evidence)
+    raw = '' if value is None else str(value)
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet=sheet, cell="A1"), excerpt=raw)
+    if value == '控制计划':
+        return ClauseProof(outcomes=(Met(witnesses=(source,), summary='已读取本轮冻结原件A1'),))
+    quote = quote_clause(clause_rule_text(doc, batch))
+    defect = ScopeDefect(point_id='title', scope=ReadScope(total=1, checked=1), requirement='标题检查', observation='标题不符', rule_quote=quote, sources=(source,))
+    return ClauseProof(outcomes=(Violated(defect=defect),))
 """
         rule = self.install_release("L08", checker_source=code)["L08"]
         accepted = self.audit_round(self.store, self.alice, {file.id: rule["id"] for file in files})

@@ -1,49 +1,15 @@
-"""A counterexample belongs to its obligation, not every Boolean branch that happened to fail."""
+"""Historical Schema v1 counterexample invariants, visual witnesses, and immutable locators."""
 
 from decimal import Decimal
 
 import pytest
-from audit.clauses import Clause, Verdict, unable
-from audit.contracts import AuditResultItem, EvidenceSource, MismatchPoint, OutOfRangePoint, UnreadPoint
+from audit.contracts import EvidenceSource, MismatchPoint, OutOfRangePoint
 from audit.models import ExcelCell, FileSpan, PdfPage, coerce_locator, public_locator
-from audit.tools.rules import require_field, rule_all, rule_any
 from pydantic import ValidationError
 
 
 def source(cell):
     return EvidenceSource(file_version_id="current", kind="structure", locator=ExcelCell(sheet="签署", cell=cell))
-
-
-def field(name, cell):
-    return require_field(False, field=name, point_id=name, checked_at=source(cell), passed="有", failed=f"无{name}", unknown="未核实")
-
-
-@pytest.mark.parametrize(("alternative", "status"), [(Verdict("PASS", "C符合", None), "PASS"), (Verdict("UNABLE", "C未核实", None), "UNABLE")])
-def test_a_and_b_or_c_does_not_order_a_repair_of_b(alternative, status):
-    a = field("A", "B2")
-    b = field("B", "C2")
-    either = rule_any(b, alternative)
-    assert either.status == status and not either.diagnostic_points
-    both = rule_all(a, either)
-    assert both.status == "NG" and both.diagnostic_points == a.diagnostic_points
-
-
-def test_all_failed_alternatives_remain_one_disjunction_not_two_mandatory_repairs():
-    either = rule_any(field("A", "B2"), field("B", "C2"))
-    assert either.status == "NG" and not either.diagnostic_complete and not either.diagnostic_points
-    assert rule_any().status == "UNABLE"
-    assert rule_any(Verdict("NA", "未适用", None)).status == "NA"
-
-
-def test_independent_gap_survives_another_violation_and_legacy_rows_stay_unmigrated():
-    a = field("A", "B2")
-    gap = UnreadPoint(point_id="C", sources=(source("D2"),), scope="签署日期", reason="遮挡")
-    both = rule_all(a, unable("尚未读出", None, diagnostic_points=(gap,), diagnostic_complete=True))
-    assert both.status == "NG" and both.diagnostic_points == (*a.diagnostic_points, gap) and both.diagnostic_complete
-    final = Clause("T:1", None, None, lambda *_: both).result(both, category="审核", priority="P0")
-    assert AuditResultItem.model_validate_json(final.model_dump_json()).diagnostic_points == both.diagnostic_points
-    historical = AuditResultItem.model_validate(final.model_dump(exclude={"diagnostic_points", "diagnostic_complete"}))
-    assert not historical.diagnostic_complete and not historical.diagnostic_points
 
 
 def test_invalid_counterexamples_cannot_be_interchanged_with_observations():
@@ -60,19 +26,6 @@ def test_invalid_counterexamples_cannot_be_interchanged_with_observations():
         MismatchPoint(**{**values, "actual": "1 mm"}, sources=(a, b))
     same_cell_other_file = a.model_copy(update={"file_version_id": "reference"})
     assert MismatchPoint(**values, sources=(a, same_cell_other_file)).sources == (a, same_cell_other_file)
-
-
-def test_optional_witness_does_not_remove_independent_checks_or_report_full_coverage():
-    from audit.tools.audit_diagnostics import condition_failure, diagnosed
-
-    original = field("A", "A3")
-    missing_source = condition_failure(point_id="other", requirement="须经批准", observation="草稿", sources=())
-    assert missing_source is None
-    result = diagnosed(original, missing_source, complete=True)
-    assert result.status == original.status and result.reason == original.reason
-    assert result.diagnostic_points == original.diagnostic_points and not result.diagnostic_complete
-    assert diagnosed(original).diagnostic_complete
-    assert not diagnosed(original, complete=False).diagnostic_complete
 
 
 def test_visual_witness_needs_the_exact_field_and_typed_observation():

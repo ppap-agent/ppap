@@ -8,9 +8,9 @@ import fitz
 import pytest
 from audit.checker_lib.uaes.resources import PER_PAGE, combine
 from audit.checker_lib.uaes.tables import open_tables
-from audit.clauses import ng, ok
 from audit.engine.rule_engine import Sheet
 from audit.engine.runtime import bind_runtime
+from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Violated
 from audit.tools import scan_transcription as st
 from documents.conversion import convert_pdf_to_excel_auto
 from documents.files.text_rows import scanned_pages
@@ -164,33 +164,66 @@ def cell(facts, text):
 def test_a_transcribed_cell_is_cited_by_its_page_and_the_conclusion_says_so(transcribed_tables):
     with transcribed_tables() as facts:
         source = facts.cite(*cell(facts, "G-01"))
-        verdict = facts.finish(ok("编号已填写。", None))
+        prepared = facts.finish_proof(ClauseProof(outcomes=(Met(witnesses=(source,), summary="编号已填写。"),)))
     assert source.file_version_id == "v1"
     assert source.kind == "visual"
     assert source.locator.model_dump(mode="json") == {"kind": "pdf_page", "page": 1}
     assert source.excerpt == f"{st.TRANSCRIBED}G-01"
-    assert verdict.status == "PASS"
-    assert verdict.reason == "编号已填写。（第1页是扫描页，内容由机器转写，请对照原件核实。）"
-    assert [item.code for item in verdict.evidence.diagnostics] == ["scanned_page_transcribed"]
+    assert prepared.proof.status == "PASS"
+    assert prepared.proof.derive_reason() == "编号已填写。第1页是扫描页，内容由机器转写，请对照原件核实。"
+    assert [item.code for item in prepared.evidence.diagnostics] == ["scanned_page_transcribed"]
     # The conversion's own location of that page is the page, never a region of the drawn copy.
-    assert all(getattr(item.locator, "region", None) is None for item in verdict.evidence.sources)
+    assert all(getattr(item.locator, "region", None) is None for item in prepared.evidence.sources)
 
 
 def test_a_conclusion_read_from_an_unreadable_cell_is_not_reached(transcribed_tables):
     with transcribed_tables() as facts:
-        facts.cite(*cell(facts, st.UNREADABLE))
-        verdict = facts.finish(ok("使用地点已填写。", None))
-    assert verdict.status == "UNABLE"
-    assert verdict.reason == "第1页扫描页有看不清的格（机器两次转写不一致），需对照原件。程序读到的情况：使用地点已填写。（第1页是扫描页，内容由机器转写，请对照原件核实。）"
+        unclear = facts.cite(*cell(facts, st.UNREADABLE))
+        prepared = facts.finish_proof(ClauseProof(outcomes=(Met(witnesses=(unclear,), summary="使用地点已填写。"),)))
+    assert prepared.proof.status == "UNABLE"
+    reason = prepared.proof.derive_reason()
+    assert "第1页扫描页" in reason and "有看不清的格（机器两次转写不一致），需对照原件" in reason
+    assert "程序读到的情况：使用地点已填写。" in reason
+    assert "第1页是扫描页，内容由机器转写，请对照原件核实。" in reason
 
 
 def test_a_failure_proven_from_legible_cells_is_not_held_back_by_an_unclear_cell_elsewhere(transcribed_tables):
     with transcribed_tables() as facts:
         facts.cite(*cell(facts, st.UNREADABLE))
-        facts.cite(*cell(facts, "G-01"))
-        proven = facts.finish(ng("G-01没有对应报告。", None))
+        legible = facts.cite(*cell(facts, "G-01"))
+        proven = facts.finish_proof(
+            ClauseProof(
+                outcomes=(
+                    Violated(
+                        defect=ScopeDefect(
+                            point_id="missing-report",
+                            requirement="每台量具附有对应报告",
+                            observation="G-01没有对应报告",
+                            rule_quote="量具清单",
+                            scope=ReadScope(total=1, checked=1),
+                            sources=(legible,),
+                        )
+                    ),
+                )
+            )
+        )
     with transcribed_tables() as facts:
-        facts.cite(*cell(facts, st.UNREADABLE))
-        relies = facts.finish(ng(f"使用地点“{st.UNREADABLE}”不是规定的车间。", None))
-    assert proven.status == "NG" and proven.reason.startswith("G-01没有对应报告。")
-    assert relies.status == "UNABLE" and "程序读到的情况：使用地点" in relies.reason
+        unclear = facts.cite(*cell(facts, st.UNREADABLE))
+        relies = facts.finish_proof(
+            ClauseProof(
+                outcomes=(
+                    Violated(
+                        defect=ScopeDefect(
+                            point_id="wrong-shop",
+                            requirement="使用地点为规定的车间",
+                            observation=f"使用地点“{st.UNREADABLE}”不是规定的车间",
+                            rule_quote="使用地点",
+                            scope=ReadScope(total=1, checked=1),
+                            sources=(unclear,),
+                        )
+                    ),
+                )
+            )
+        )
+    assert proven.proof.status == "NG" and "G-01没有对应报告" in proven.proof.derive_reason()
+    assert relies.proof.status == "UNABLE" and "程序读到的情况：" in relies.proof.derive_reason() and "使用地点" in relies.proof.derive_reason()

@@ -65,16 +65,20 @@ def test_official_guest_sends_the_granted_ocr_effort_and_rejects_a_changed_grant
 
     # The guest writes each request itself: the grant gives it the configured effort, never the key.
     access = ModelAccess(SecretStr("host-only-key"), model="controlled", base_url="https://controlled.invalid/v1", revision="provider-revision", reasoning_effort="none")
-    code = b"""from audit.clauses import clause, ok
+    code = b"""from audit.clauses import PreparedProof, clause
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.models import FileSpan
+from audit.proofs import ClauseProof, Met
 from documents.ocr.env import ocr_request_options
 
 @clause("a")
 def check(doc, batch):
     assert ocr_request_options() == {'reasoning': {'effort': 'none'}}
     source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan())
-    return ok("Frozen request options", AuditEvidence(required="structure", used="structure", source_format="txt", prepared_format="txt", sources=(source,)))
+    return PreparedProof(
+        ClauseProof(outcomes=(Met(witnesses=(source,), summary="Frozen request options"),)),
+        evidence=AuditEvidence(required="structure", used="structure", source_format="txt", prepared_format="txt", sources=(source,)),
+    )
 """
     files = {"checker.py": code}
     digest = checker_digest(files)

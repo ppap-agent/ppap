@@ -31,10 +31,11 @@ from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
-from audit.clauses import Finish, Verdict
+from audit.clauses import Finish, PreparedProof
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
+from audit.proofs import ClauseProof, Undetermined, UnreadGap
 from audit.tools.audit_diagnostics import condition_failure
 from audit.tools.batch import candidate_files, original_name, version_of
 from audit.tools.compare import compact, same_unique
@@ -509,8 +510,8 @@ def _read_rows(task, rows, instruction, model):
                 raise unable("不能把读取的事实对应到指定原行的完整文字。")
             i, k, _ = keys[f.source]
             output[i].append(f.model_copy(update={"source": k}))
-    except (ValidationError, GuardStop) as exc:
-        if isinstance(exc, GuardStop) and exc.decision != Decision.UNABLE:
+    except (ValidationError, ReadAbort) as exc:
+        if isinstance(exc, ReadAbort) and exc.decision != Decision.UNABLE:
             raise
         return [None] * len(rows)
     return [output[indices[tuple(row.items())]] for row in rows]
@@ -675,10 +676,11 @@ FORMATS = frozenset({".docx", ".pdf", ".xls", ".xlsm", ".xlsx"})
 
 
 @contextmanager
-def read_plan(doc: Original, batch: GroupContextInput) -> Iterator[tuple[PlanFacts, Finish] | Verdict]:
+def read_plan(doc: Original, batch: GroupContextInput) -> Iterator[tuple[PlanFacts, Finish] | PreparedProof]:
     # DOCX is a recognized original, but this reader cannot obtain a table from it.
     if doc.path.suffix.lower() == ".docx":
-        yield Verdict("UNABLE", "检查程序不能按本条款读取DOCX格式的原件，需人工复核。", None, priority="P1")
+        gap = UnreadGap(point_id="docx-unsupported", scope_label="DOCX原件", reason="检查程序不能按本条款读取DOCX格式的原件，需人工复核。")
+        yield PreparedProof(proof=ClauseProof(outcomes=(Undetermined(gap=gap),)), priority="P1")
         return
     with open_tables(doc, PLAN_LAYOUT, resources.PDF_SPECS, ("控制计划",)) as tables:
         read = PlanFacts(doc, batch, tables)
@@ -846,7 +848,7 @@ class PlanFacts(TableRead):
         for place in self.__dict__.get("_part_places", ()):
             try:
                 own.append(self.facts.cite(*place.cell))
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.status != "UNABLE":
                     raise
         point = condition_failure(
@@ -903,7 +905,7 @@ class PlanFacts(TableRead):
                 for section in document.DOCUMENT[1]:
                     try:
                         ends.append(sheet.section(section.canonical_name).resolved.header_row)
-                    except GuardStop as stop:
+                    except ReadAbort as stop:
                         if stop.decision not in (Decision.NG, Decision.UNABLE):
                             raise
                 # Without a readable detail table retain explicit header facts; never scan unlabelled IDs.
@@ -1277,7 +1279,7 @@ class PlanFacts(TableRead):
         missing = [f"同批次没有{'、'.join(absent)}独立文件"] if absent else []
         try:
             mine = self.part_number(ctx)
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision == Decision.UNABLE and missing:
                 return {}, missing, notes, []
             raise
@@ -1286,9 +1288,10 @@ class PlanFacts(TableRead):
             if not self.batch_files(kind):
                 continue
             previous = tuple(self.document_points)
+            previous_supply = tuple(self.supply_defects)
             try:
                 item, why = self.counterpart(ctx, kind, label, layout, mine)
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.decision != Decision.UNABLE:
                     raise
                 unknown.append(stop.message.removesuffix("，需人工复核。").rstrip("。"))
@@ -1297,6 +1300,7 @@ class PlanFacts(TableRead):
                 if kind not in required:
                     # An optional attachment does not create or erase a required supply request.
                     self.document_points[:] = previous
+                    self.supply_defects[:] = previous_supply
             if item is None:
                 if kind in required:
                     missing.append(why)
@@ -1504,7 +1508,7 @@ class PlanFacts(TableRead):
                         self._drawing_identity_sites()[key] = [(value, anchor) for value, place in places.get(role, ()) if "".join(value.split()) in numbers for anchor in self.anchor(place)]
                 else:
                     cache[key] = ("open", set(), f"{original_name(item)}不是可读取标题栏的格式")
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 # A technical read failure stays one; only an unread identity leaves the drawing open.
                 if stop.decision != Decision.UNABLE:
                     raise

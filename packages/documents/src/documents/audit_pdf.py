@@ -5,7 +5,7 @@ from datetime import datetime
 from html import escape
 from zoneinfo import ZoneInfo
 
-from documents.diagnostic_actions import report_checks
+from documents.diagnostic_actions import diagnostic_is_complete, report_checks
 from documents.location import location_label
 from documents.report_layout import Chapter, Table, chapter_title, dash, render_report, text
 
@@ -148,7 +148,7 @@ def _explanation(check: dict) -> str:
     if not finding and not check.get("scope_notice"):
         lines.append("本条要求没有取得自动审核结果，待人工审核。")
     lines.extend(row["instruction"] for row in check.get("diagnostic_actions", ()))
-    if check.get("diagnostic_actions") and _semantic(check).get("diagnostic_complete") is not True:
+    if check.get("diagnostic_actions") and not diagnostic_is_complete(check):
         lines.append("上列步骤只说明已定位的要点，不能代替本条的完整检查说明。")
     lines.append(_grading_note(check))
     if scope := check.get("scope"):

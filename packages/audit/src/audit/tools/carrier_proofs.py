@@ -1,7 +1,7 @@
 """Multi-carrier workbook opening, coordinate translation, and ProofChecker-safe proof builders.
 
 Connects ``Original`` (``.xlsx``, ``.xls``, ``.xlsm``, ``.pdf``, ``.docx``) to the four declarative layout
-extractors in ``audit.tools.layout_extractors`` without ``ExcelAgent``, ``GuardStop``, or global mutable resources.
+extractors in ``audit.tools.layout_extractors`` without mutable agent classes or global resources.
 Every ``EvidenceSource`` returned through ``CarrierWorkbook`` is verified against ``doc.snapshot`` so downstream
 ``ProofChecker.verify_clause_proof`` always sees authentic original coordinates and verbatim excerpts.
 """
@@ -573,7 +573,7 @@ def _convert_pdf_file(path: Path, *, doc_type: PpapDocumentType | None = None) -
                 return runtime.convert_pdf_to_excel(file_ref, enable_cache=True, doc_type=doc_type)
             return runtime.convert_pdf_to_excel(file_ref, enable_cache=True)
         except Exception as exc:
-            if type(exc).__name__ == "GuardStop" and getattr(exc, "status", "") == "UNABLE":
+            if type(exc).__name__ == "ReadAbort" and getattr(exc, "status", "") == "UNABLE":
                 return ConversionArtifact(success=False, diagnostics={"error_code": "ocr_evidence_unconfigured", "error": str(exc)})
             raise
     fn = conversion_pipeline.convert_pdf_to_excel_auto

@@ -11,7 +11,7 @@ from audit.checker_lib.uaes.resources import combine
 from audit.checker_lib.uaes.resources.engineering_approval import COVER, DEVIATIONS, FORMATS, PDF_SPECS, ROLES
 from audit.clauses import ClauseReadError, PreparedProof, clause
 from audit.contracts import EvidenceSource
-from audit.engine.rule_engine import Decision, GuardStop, Sheet
+from audit.engine.rule_engine import Decision, ReadAbort, Sheet
 from audit.models import Locator, PdfPage
 from audit.proofs import ClauseProof, ConflictDefect, Met, NotApplicable, PointOutcome, ReadScope, ScopeDefect, SupplyDefect, Undetermined, UnreadGap, Violated
 from audit.tools.batch import version_of
@@ -52,7 +52,7 @@ def _defect(point_id: str, requirement: str, observation: str, quote: str, sourc
 def clause_1(report: ApprovalReport) -> PreparedProof:
     try:
         outcomes, notes = _approval_outcomes(report)
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.status == "ERR":
             raise ClauseReadError(stop.message, report.tables.reads.evidence, priority="P1") from stop
         sources = tuple(report.tables.reads.sources)
@@ -197,7 +197,7 @@ def _deviation_outcomes(report: ApprovalReport, sheet: Sheet, remarks: str, rema
 
     try:
         part, name = report.identity(ctx, sheet)
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.status != Decision.UNABLE:
             raise
         return [*points, _gap("cover-identity", "封面零件号与零件名称", stop.message)], notes
@@ -234,7 +234,7 @@ def _deviation_outcomes(report: ApprovalReport, sheet: Sheet, remarks: str, rema
     try:
         with ctx.reading(report.load_list(item), version_of(item)) if item is not None else nullcontext(ctx):
             listed, unread_dates = report.list_deadlines(selected)
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.status != Decision.UNABLE:
             raise
         return [*points, _gap("list-validity-read", "偏差清单临时偏差有效期", stop.message)], notes

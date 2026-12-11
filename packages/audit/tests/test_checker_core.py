@@ -2,7 +2,10 @@ import hashlib
 from dataclasses import replace
 
 import pytest
-from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, ValidationRecord, rule_digest, validate_results
+from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, ValidationRecord, freeze_published_finding, rule_digest, validate_results
+from audit.contracts import EvidenceSource, proof_result_fields
+from audit.models import ExcelCell
+from audit.proofs import ClauseProof, Met, NonEmptyExpect, TargetDefect, Undetermined, UnreadGap, Violated
 
 
 def target(file="file", rules=None):
@@ -14,21 +17,60 @@ def inputs():
     return (FrozenInput("file", hashlib.sha256(b"file").hexdigest(), "target", "file.xlsx"), FrozenInput("peer", "c" * 64, "reference", "peer.xlsx"))
 
 
-def result(clause="first", **kwargs):
-    return {"clause_id": clause, "classification": "test", "item": "same text", "priority": "P0", "status": "PASS", "suggestions": "", **kwargs}
+def _source(file_version_id="file", cell="A1", excerpt="value"):
+    return EvidenceSource(file_version_id=file_version_id, kind="structure", locator=ExcelCell(sheet="Sheet", cell=cell), excerpt=excerpt)
+
+
+def result(clause="first", *, file="file", status="PASS", rule_quote="Same text", extra_sources=(), severity=None, severity_reason=None, **kwargs):
+    if status == "PASS":
+        proof = ClauseProof(outcomes=(Met(witnesses=(_source(file), *extra_sources), summary="checked"),), severity=severity, severity_reason=severity_reason)
+        base = proof_result_fields(proof, source_format="xlsx", clause_id=clause)
+    elif status == "NG":
+        defect = TargetDefect(point_id="p1", field="字段", source=_source(file, excerpt=""), actual="", expect=NonEmptyExpect(), rule_quote=rule_quote)
+        proof = ClauseProof(outcomes=(Violated(defect=defect),), severity=severity, severity_reason=severity_reason)
+        base = proof_result_fields(proof, source_format="xlsx", clause_id=clause)
+    elif status == "UNABLE":
+        gap = UnreadGap(point_id="gap1", scope_label="原件范围", reason="未能读取", sources=tuple(extra_sources))
+        proof = ClauseProof(outcomes=(Undetermined(gap=gap),))
+        base = proof_result_fields(proof, source_format="xlsx", clause_id=clause)
+    elif status == "ERR":
+        base = {"status": "ERR", "suggestions": "execution error"}
+    else:
+        base = {"status": status, "suggestions": ""}
+    return {"clause_id": clause, "classification": "test", "item": "same text", "priority": "P0", **base, **kwargs}
 
 
 def test_reordered_results_and_reused_entrypoint_attribute_by_clause_id():
-    output = validate_results([result(), result("second", status="UNABLE", evidence_file_version_ids=["file", "peer"])], target=target(), inputs=inputs())
+    peer_src = _source("peer", cell="B2", excerpt="peer-val")
+    output = validate_results([result(), result("second", status="UNABLE", extra_sources=(peer_src,))], target=target(), inputs=inputs())
     assert [(row["clause_id"], row["status"]) for row in output["findings"]] == [("second", "UNABLE"), ("first", "PASS")]
     assert output["coverage"][-1] == {"file_version_id": "file", "clause_id": "unsupported", "coverage": "unsupported"}
     assert output["findings"][0]["evidence_file_version_ids"] == ["file", "peer"]
 
 
-@pytest.mark.parametrize("rows", [[result("unknown")], [result(), result()], [result(file_version_id="peer")], [result(evidence_file_version_ids=["foreign"])], [result(status="UNKNOWN")]])
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [result("unknown")],
+        [result(), result()],
+        [result(file_version_id="peer")],
+        [{"clause_id": "first", "classification": "test", "item": "x", "priority": "P0", "status": "ERR", "suggestions": "err", "evidence_file_version_ids": ["foreign"]}],
+        [{"clause_id": "first", "classification": "test", "item": "x", "priority": "P0", "status": "UNKNOWN", "suggestions": ""}],
+    ],
+)
 def test_invalid_result_cannot_become_a_pass(rows):
     with pytest.raises(ValueError):
         validate_results(rows, target=target(), inputs=inputs())
+
+
+@pytest.mark.parametrize("unproved_status", ["PASS", "NG", "UNABLE", "NA"])
+def test_any_non_err_result_without_clause_proof_is_rejected_as_execution_failed(unproved_status):
+    raw = {"clause_id": "first", "classification": "test", "item": "same text", "priority": "P0", "status": unproved_status, "suggestions": "legacy prose without proof"}
+    output = validate_results([raw], target=target(), inputs=inputs())
+    first = next(row for row in output["findings"] if row["clause_id"] == "first")
+    assert first["status"] == "ERR"
+    assert first.get("proof") is None
+    assert first["diagnostic_points"] == [{"kind": "execution_failed", "point_id": "execution", "sources": []}]
 
 
 def test_missing_result_is_err_but_unbound_rule_is_unsupported():
@@ -40,7 +82,7 @@ def test_missing_result_is_err_but_unbound_rule_is_unsupported():
 def test_same_clause_on_two_targets_remains_separate():
     ins = (*inputs(), FrozenInput("another", "d" * 64, "target", "another.xlsx"))
     a = validate_results([result()], target=target(), inputs=ins)
-    b = validate_results([result(status="NG")], target=target("another"), inputs=ins)
+    b = validate_results([result(file="another", status="NG")], target=target("another"), inputs=ins)
     assert a["findings"][1]["file_version_id"] == "file"
     assert b["findings"][1]["file_version_id"] == "another"
 
@@ -98,7 +140,6 @@ def test_an_override_needs_a_factual_reason_and_never_changes_the_verdict():
     assert by_clause["first"]["status"] == "NG" and by_clause["first"]["severity"] == "A"
     assert by_clause["first"]["severity_override"] == {"default": "B", "level": "A", "reason": reason}
     assert by_clause["second"]["severity_override"] == {"default": None, "level": "C", "reason": "缺少标题行格式"}
-    # The runtime validates guest output again; the override is reproduced, not lost.
     again = validate_results(output["findings"], target=graded_target(), inputs=inputs())
     assert again["findings"] == output["findings"]
 
@@ -108,84 +149,30 @@ def test_an_override_without_a_factual_reason_is_an_execution_error(reason):
     output = validate_results([result(status="NG", severity="C", severity_reason=reason)], target=graded_target(), inputs=inputs())
     first = next(row for row in output["findings"] if row["clause_id"] == "first")
     assert first["status"] == "ERR" and first.get("severity") is None
+    assert first.get("proof") is None
+    assert first["diagnostic_points"] == [{"kind": "execution_failed", "point_id": "execution", "sources": []}]
 
 
-@pytest.mark.parametrize("scenario", ["valid", "duplicate", "wrong_source", "invalid_payload", "graded_err"])
-def test_frozen_diagnostics_cannot_relabel_or_erase_an_independent_checker_result(scenario):
-    observed = {"file_version_id": "file", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "cover", "cell": "A3"}, "excerpt": ""}
-    point = {"kind": "missing_required_field", "point_id": "deadline", "field": "承诺期限", "sources": [observed]}
-    points = [point, point] if scenario == "duplicate" else [point]
-    if scenario == "wrong_source":
-        points = [{**point, "sources": [{**observed, "file_version_id": "peer", "locator": {"kind": "xlsx_cell", "sheet": "cover", "cell": "B7"}}]}]
-    if scenario == "invalid_payload":
-        points = [{**point, "kind": "invented"}]
-    data = result(
-        status="NG",
-        diagnostic_points=points,
-        diagnostic_complete=True,
-        evidence={"used": "structure", "required": "structure", "sources": [observed], "source_format": "xlsx", "prepared_format": "xlsx"},
-    )
-    if scenario == "graded_err":
-        data.update(severity="C", severity_reason=" ")
-    frozen = validate_results([data], target=graded_target(), inputs=inputs())["findings"]
-    row = next(row for row in frozen if row["clause_id"] == "first")
-    assert row["status"] == ("ERR" if scenario == "graded_err" else "NG")
-    assert row["evidence"]["sources"] == [observed]
-    assert [p["kind"] for p in row["diagnostic_points"]] == ["missing_required_field" if scenario == "valid" else "execution_failed" if scenario == "graded_err" else "diagnostic_unavailable"]
-    assert row["diagnostic_complete"] == (scenario == "valid")
-    assert row["diagnostic_rejected"] == (scenario != "valid")
-
-
-@pytest.mark.parametrize("rule_text, accepted", [("读数须不低于 5 次。", True), ("读数须不低于 3 次。", False)])
-def test_a_bound_belongs_to_the_frozen_clause_not_the_observed_sheet(rule_text, accepted):
-    observed = {"file_version_id": "file", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "data", "cell": "B2"}, "excerpt": "4"}
-    point = {"kind": "out_of_range", "point_id": "count", "field": "读数", "value": "4", "lower": "5", "unit": "次", "rule_quote": "不低于 5 次", "sources": [observed]}
-    evidence = {"used": "structure", "required": "structure", "sources": [observed], "source_format": "xlsx", "prepared_format": "xlsx"}
-    frozen = target(rules={"rules": [{"id": "second", "rule_to_check": "其他"}, {"id": "first", "rule_to_check": rule_text}]})
-    findings = validate_results([result(status="NG", diagnostic_points=[point], diagnostic_complete=True, evidence=evidence)], inputs=inputs(), target=frozen)["findings"]
-    finding = next(row for row in findings if row["clause_id"] == "first")
-    assert finding["status"] == "NG" and finding["diagnostic_complete"] is accepted
-    assert finding["diagnostic_rejected"] is not accepted
-
-
-def test_freeze_keeps_independent_proved_point_when_another_witness_does_not_survive():
-    cited = {"file_version_id": "file", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "cover", "cell": "A3"}, "excerpt": "Draft"}
-    uncited = {**cited, "locator": {"kind": "xlsx_cell", "sheet": "cover", "cell": "B9"}}
-    good = {"kind": "condition_failed", "point_id": "approval", "merge_scope": "clause", "requirement": "须经批准", "observation": "仍为草稿", "sources": [cited]}
-    evicted = {"kind": "missing_required_field", "point_id": "deadline", "field": "承诺期限", "sources": [uncited]}
-    evidence = {"used": "structure", "required": "structure", "sources": [cited], "source_format": "xlsx", "prepared_format": "xlsx"}
-    output = validate_results([result(status="NG", diagnostic_points=[good, evicted], diagnostic_complete=True, evidence=evidence)], target=graded_target(), inputs=inputs())
-    row = next(row for row in output["findings"] if row["clause_id"] == "first")
-    assert row["status"] == "NG"
-    assert row["diagnostic_points"][0] == good
-    assert [point["kind"] for point in row["diagnostic_points"]] == ["condition_failed", "diagnostic_unavailable"]
-    assert row["diagnostic_rejected"] and not row["diagnostic_complete"]
-
-
-def test_document_diagnostic_requires_frozen_submission_and_wrong_original_identity():
-    witness = {"file_version_id": "peer", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "封面", "cell": "B3"}, "excerpt": "P-B"}
-    evidence = {"used": "structure", "required": "structure", "sources": [witness], "source_format": "xlsx", "prepared_format": "xlsx"}
-    missing = {"kind": "missing_document", "point_id": "draw", "document": "图纸", "part_number": "P-A", "checked_versions": ["file", "peer"], "sources": []}
-    wrong = {**missing, "kind": "wrong_document", "point_id": "plan", "document": "控制计划", "found_part_number": "P-B", "sources": [witness]}
-
-    def freeze(*points):
-        data = result(status="NG", evidence=evidence, evidence_file_version_ids=["file", "peer"], diagnostic_points=points, diagnostic_complete=True)
-        return validate_results([data], target=target(), inputs=inputs())["findings"][1]
-
-    assert [p["kind"] for p in freeze(missing, wrong)["diagnostic_points"]] == ["missing_document", "wrong_document"]
-    for rejected in ({**missing, "checked_versions": ["file", "foreign"]}, {**wrong, "found_part_number": "P-C"}, {**wrong, "sources": []}):
-        row = freeze(rejected, {**missing, "point_id": "independent"})
-        assert row["status"] == "NG"
-        assert [p["kind"] for p in row["diagnostic_points"]] == ["missing_document", "diagnostic_unavailable"]
-        assert row["diagnostic_complete"] is False
-
-
-def test_old_prose_or_supply_payload_never_authorizes_a_new_diagnostic_action():
-    row = validate_results(
-        [result(status="NG", suggestions="请补交报告", supply={"kind": "missing", "document": "报告"})],
-        target=target(),
-        inputs=inputs(),
-    )["findings"][1]
-    assert row["status"] == "NG"
-    assert [p["kind"] for p in row["diagnostic_points"]] == ["diagnostic_unavailable"]
-    assert "supply" not in row
+def test_historical_schema_v1_read_only_finding_retains_valid_points_on_publication_freeze():
+    anchor = {"kind": "structure", "file_version_id": "file", "locator": {"kind": "xlsx_cell", "sheet": "cover", "cell": "A3"}, "excerpt": ""}
+    good = {"kind": "missing_required_field", "point_id": "deadline", "field": "承诺期限", "sources": [anchor]}
+    evicted = {"kind": "missing_required_field", "point_id": "other", "field": "签字", "sources": [{**anchor, "locator": {"kind": "xlsx_cell", "sheet": "cover", "cell": "B9"}}]}
+    finding = {
+        "status": "NG",
+        "locator": {
+            "file_version_id": "file",
+            "rule_item_id": "first",
+            "semantic": {
+                "rule_version_id": "rev-1",
+                "clause_id": "first",
+                "rule_text": "Same text",
+                "sources": [anchor],
+                "diagnostic_schema_version": "1",
+                "diagnostic_points": [good, evicted],
+            },
+        },
+    }
+    frozen = freeze_published_finding(finding, references=("file", "peer"), frozen_rules={"file": ("rev-1", {"first": "Same text"})})
+    sem = frozen["locator"]["semantic"]
+    assert sem["diagnostic_schema_version"] == "1"
+    assert [point["kind"] for point in sem["diagnostic_points"]] == ["missing_required_field", "diagnostic_unavailable"]

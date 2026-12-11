@@ -66,9 +66,8 @@ from audit.checker_lib.uaes.tables import cell_text, filled_cells, open_tables, 
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.clauses import CheckResult, Finish, PreparedProof
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import Decision, GuardStop, Sheet
+from audit.engine.rule_engine import Decision, ReadAbort, Sheet
 from audit.engine.rule_engine.context import unable
-from audit.proofs import ClauseProof
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import any_of, compact
 from audit.tools.read import evidence_source
@@ -295,9 +294,9 @@ class _ScanFacts:
             prompt, schema = part_request(PARTS[index])
             try:
                 self.parts[index] = self.agent.transcribe(self.image, prompt, schema, "零件提交保证书")
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 self.parts[index] = stop
-        if isinstance(self.parts[index], GuardStop):
+        if isinstance(self.parts[index], ReadAbort):
             raise self.parts[index]
         return self.parts[index]
 
@@ -479,9 +478,9 @@ class DocumentPage(_ScanFacts):
             )
             try:
                 self.parts[idx] = self.agent.transcribe(self.render(), prompt, schema, f"保证书正文第{self.number}页")
-            except GuardStop as exc:
+            except ReadAbort as exc:
                 self.parts[idx] = exc
-        if isinstance(self.parts[idx], GuardStop):
+        if isinstance(self.parts[idx], ReadAbort):
             raise self.parts[idx]
         field = self.parts[idx].get(name) or {}
         if field.get("present") is True:
@@ -682,16 +681,16 @@ class WarrantFacts:
         if "_transcription" not in self.__dict__:
             try:
                 self._transcription: Any = self._transcribe()
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 self._transcription = stop
-        if isinstance(self._transcription, GuardStop):
+        if isinstance(self._transcription, ReadAbort):
             raise self._transcription
         return self._transcription
 
     def _read_xls(self, path: str) -> dict[str, Any]:
         try:
             sheet = _XlsWarrant(path)
-        except GuardStop:
+        except ReadAbort:
             raise
         except Exception:
             raise unable("零件提交保证书工作簿未能完整读取，需人工复核。") from None
@@ -972,13 +971,13 @@ class WarrantFacts:
         if key not in cache:
             try:
                 raw = transcribe_field(image, prompt, schema, subject, output_correction=output_correction)
-            except GuardStop as exc:
+            except ReadAbort as exc:
                 cache[key] = json.dumps([exc.status, exc.message]).encode()
                 raise
             cache[key] = json.dumps(raw, ensure_ascii=False).encode()
         response = json.loads(cache[key])
         if isinstance(response, list):
-            raise GuardStop(Decision(response[0]), response[1])
+            raise ReadAbort(Decision(response[0]), response[1])
         return response
 
     def read_reference(self, value: str) -> ReferenceIssue | LocatedText:
@@ -1142,13 +1141,6 @@ def read_form(doc: Original, batch: GroupContextInput) -> Iterator[tuple[Warrant
     def finish(result: CheckResult) -> CheckResult:
         if isinstance(result, PreparedProof):
             return replace(result, evidence=result.evidence or source.reads.evidence, priority=result.priority or "P1")
-        if isinstance(result, ClauseProof):
-            return PreparedProof(proof=result, evidence=source.reads.evidence, priority="P1")
-        scope = source.reads.scope
-        # These statuses also describe known empty domains, e.g. no related files or a missing
-        # label. A successful value check still needs independently located source evidence.
-        if result.status in {"PASS", "NG", "NA"} and not scope.execution_count:
-            scope.record_execution()
-        return replace(result, evidence=source.reads.evidence, scope=scope, priority="P1")
+        return PreparedProof(proof=result, evidence=source.reads.evidence, priority="P1")
 
     yield source, finish

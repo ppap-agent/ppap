@@ -18,7 +18,7 @@ from audit.contracts import AuditInput, ConditionFailedPoint, EvidenceSource, Gr
 from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.engine.rule_engine.fluent import Row
-from audit.proofs import ClauseProof, SupplyDefect, Violated
+from audit.proofs import SupplyDefect, Violated
 from audit.tools.audit_diagnostics import missing_document, wrong_document
 from audit.tools.audit_ir import FieldFact, read_field
 
@@ -98,18 +98,15 @@ class TableRead:
                     self.supply_defects.append(defect)
 
     def finish(self, decision: CheckResult) -> CheckResult:
-        if isinstance(decision, (ClauseProof, PreparedProof)):
-            proof = decision.proof if isinstance(decision, PreparedProof) else decision
-            priority = decision.priority if isinstance(decision, PreparedProof) and decision.priority else "P1"
-            if proof.status == "NG" and self.supply_defects:
-                existing_ids = {point.point_id for point in proof.proof_points()}
-                extras = tuple(Violated(defect=defect) for defect in self.supply_defects if defect.point_id not in existing_ids)
-                if extras:
-                    proof = proof.model_copy(update={"outcomes": (*proof.outcomes, *extras)})
-            finished = self.facts.finish_proof(proof, priority=priority)
-            return finished if not isinstance(decision, PreparedProof) or decision.evidence is None else replace(finished, evidence=decision.evidence)
-        points = (*decision.diagnostic_points, *(self.document_points if decision.status == "NG" else ()))
-        return self.facts.finish(replace(decision, diagnostic_points=tuple(point for i, point in enumerate(points) if point not in points[:i]), priority=decision.priority or "P1"))
+        proof = decision.proof if isinstance(decision, PreparedProof) else decision
+        priority = decision.priority if isinstance(decision, PreparedProof) and decision.priority else "P1"
+        if proof.status == "NG" and self.supply_defects:
+            existing_ids = {point.point_id for point in proof.proof_points()}
+            extras = tuple(Violated(defect=defect) for defect in self.supply_defects if defect.point_id not in existing_ids)
+            if extras:
+                proof = proof.model_copy(update={"outcomes": (*proof.outcomes, *extras)})
+        finished = self.facts.finish_proof(proof, priority=priority)
+        return finished if not isinstance(decision, PreparedProof) or decision.evidence is None else replace(finished, evidence=decision.evidence)
 
     def close(self) -> None:
         for book in self._formulas.values():

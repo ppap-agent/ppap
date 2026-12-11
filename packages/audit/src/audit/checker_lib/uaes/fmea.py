@@ -24,7 +24,7 @@ from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
 from audit.contracts import EvidenceSource, UnavailableSourceError
-from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import ColumnModel
 from audit.tools.batch import original_name, version_of
@@ -428,7 +428,7 @@ class Rows(TableRead):
                 for name in columns:
                     try:
                         cells[name] = row.cell(name)
-                    except GuardStop as stop:
+                    except ReadAbort as stop:
                         if stop.decision != Decision.UNABLE or name not in allow_unresolved:
                             raise
                         unresolved.add(name)
@@ -562,7 +562,7 @@ class Rows(TableRead):
         """Rows from the failure table header to its last scored item; the whole sheet when the header is not found."""
         try:
             section = sheet.section("PFMEA失效区")
-        except GuardStop:
+        except ReadAbort:
             return range(0)
         columns = section.columns(optional=tuple(spec.canonical_name for spec in resources.DOCUMENT[2]))
         header = section.resolved.header_row
@@ -914,7 +914,7 @@ class Rows(TableRead):
                 for sheet in sheets:
                     try:
                         section = sheet.section("流程区")
-                    except GuardStop:
+                    except ReadAbort:
                         unread.append(f"{name}（未能定位工序号与过程描述表头）")
                         continue
                     header = section.resolved.header_row

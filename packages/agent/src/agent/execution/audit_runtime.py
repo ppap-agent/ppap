@@ -27,12 +27,12 @@ from uuid import uuid4
 
 from audit.checker_core import ExecutionSnapshot, FrozenTarget, checker_digest, clause_ids, validate_results
 from audit.clauses import Clause
-from audit.contracts import AuditInput, AuditResultItem, EvidenceDiagnostic, EvidenceSource, GroupContextInput, RuleInput, UnavailableSourceError
-from audit.engine.rule_engine.context import GuardStop
+from audit.contracts import AuditInput, AuditResultItem, EvidenceDiagnostic, EvidenceSource, ExecutionDiagnostic, GroupContextInput, RuleInput, UnavailableSourceError, proof_result_fields
+from audit.engine.rule_engine.context import ReadAbort
 from audit.engine.runtime import bind_clause_deadline, bind_runtime
 from audit.evidence import resolve
-from audit.models import ExcelCell, ExcelRange, Locator, PdfBlock, PdfCell, PdfPage
-from audit.standard_library import AuthoredCheckerError
+from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfBlock, PdfCell, PdfPage
+from audit.proofs import ClauseProof, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
 from documents.original import Original
 from documents.table.address import col_number
 
@@ -85,28 +85,21 @@ def _clause_deadline(seconds: float):
 
 
 def _load_program(files: Mapping[str, bytes], directory: Path) -> tuple[dict[str, ModuleType], dict[str, ModuleType | None]]:
-    if set(files) - {"checker.py", "resources.py"} or "checker.py" not in files:
+    if set(files) != {"checker.py"}:
         raise AuditRunError("invalid_checker_program_files")
     directory.mkdir()
-    for name, data in files.items():
-        (directory / name).write_bytes(data)
+    (directory / "checker.py").write_bytes(files["checker.py"])
     modules: dict[str, ModuleType] = {}
     saved: dict[str, ModuleType | None] = {stem: sys.modules.pop(stem, None) for stem in ("resources", "checker")}
     try:
-        for stem in ("resources", "checker"):
-            name = stem + ".py"
-            if name not in files:
-                continue
-            # Preserve only a temporary local import alias; caller restores it
-            # before any other Suite is loaded.
-            spec = importlib.util.spec_from_file_location(f"ppap_suite_{uuid4().hex}", directory / name)
-            assert spec is not None
-            module = importlib.util.module_from_spec(spec)
-            saved[spec.name] = sys.modules.get(spec.name)
-            sys.modules[spec.name] = module
-            sys.modules[stem] = module
-            exec(compile(files[name], str(directory / name), "exec"), module.__dict__)
-            modules[stem] = module
+        spec = importlib.util.spec_from_file_location(f"ppap_suite_{uuid4().hex}", directory / "checker.py")
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        saved[spec.name] = sys.modules.get(spec.name)
+        sys.modules[spec.name] = module
+        sys.modules["checker"] = module
+        exec(compile(files["checker.py"], str(directory / "checker.py"), "exec"), module.__dict__)
+        modules["checker"] = module
         return modules, saved
     except BaseException:
         _restore_modules(saved)
@@ -130,7 +123,38 @@ def _activate_modules(modules: Mapping[str, ModuleType]) -> dict[str, ModuleType
 
 
 def _error(clause_id: str, status: str, code: str) -> AuditResultItem:
-    return AuditResultItem(classification="规则审核", item=clause_id, priority="P0", status=status, suggestions=code, clause_id=clause_id)
+    return AuditResultItem(
+        classification="规则审核",
+        item=clause_id,
+        priority="P0",
+        status=status,
+        suggestions=code,
+        clause_id=clause_id,
+        diagnostic_points=(ExecutionDiagnostic(kind="execution_failed", point_id="execution"),) if status == "ERR" else (),
+    )
+
+
+def _unable_item(clause_id: str, source_format: str, point_id: str, scope_label: str, reason: str) -> AuditResultItem:
+    proof = ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id=point_id, scope_label=scope_label, reason=reason)),))
+    return AuditResultItem.model_validate(
+        {"classification": "规则审核", "item": clause_id, "priority": "P0", "clause_id": clause_id, **proof_result_fields(proof, source_format=source_format, clause_id=clause_id)}
+    )
+
+
+def _ng_file_item(clause_id: str, file_version_id: str, source_format: str, rule_quote: str, message: str) -> AuditResultItem:
+    file_source = EvidenceSource(file_version_id=file_version_id, kind="structure", locator=FileSpan(), excerpt="")
+    defect = ScopeDefect(
+        point_id="missing-structure",
+        scope=ReadScope(total=1, checked=1),
+        requirement="原件须包含条款要求的结构与字段",
+        observation=message,
+        rule_quote=rule_quote,
+        sources=(file_source,),
+    )
+    proof = ClauseProof(outcomes=(Violated(defect=defect),))
+    return AuditResultItem.model_validate(
+        {"classification": "规则审核", "item": clause_id, "priority": "P0", "clause_id": clause_id, **proof_result_fields(proof, source_format=source_format, clause_id=clause_id)}
+    )
 
 
 def _page_locator(source: EvidenceSource, paths: Mapping[str, Path], pages: dict[str, list[tuple[float, float]]]) -> bool:
@@ -273,7 +297,9 @@ def run_audit(
     loaded_programs: dict[str, dict[str, ModuleType]] = {}
     closeables: list[Any] = []
     page_sizes: dict[str, list[tuple[float, float]]] = {}
-    findings, coverage, diagnostics = [], [], []
+    findings: list[dict[str, Any]] = []
+    coverage: list[dict[str, Any]] = []
+    diagnostics: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="ppap-audit-guest-") as work:
         root = Path(work)
         paths: dict[str, Path] = {}
@@ -352,12 +378,13 @@ def run_audit(
                             resolved = getattr(modules.get(name), function, None)
                             if not callable(resolved):
                                 raise AuditRunError("checker_entrypoint_missing")
-                            if entrypoint != "checker:create_audit" and not isinstance(resolved, Clause):
+                            if not isinstance(resolved, Clause):
                                 raise AuditRunError("checker_invalid_entrypoint")
                             entrypoints[entrypoint] = resolved
                         results = []
                         # Share immutable reads across sibling clauses, but release the document at the target boundary.
                         original = Original(target.file_version_id, paths[target.file_version_id])
+                        source_format = paths[target.file_version_id].suffix.lower().lstrip(".")
                         for clause in clause_ids(target.rules):
                             selected_entrypoint = target.binding.entrypoints.get(clause)
                             if selected_entrypoint is None:
@@ -382,28 +409,28 @@ def run_audit(
                             try:
                                 # A model call made here is recorded as serving this file's clause (#360).
                                 with _clause_deadline(min(clause_timeout, remaining)), model_call_scope(target=target.file_version_id, clause=clause):
-                                    if selected_entrypoint == "checker:create_audit":
-                                        from audit.standard_library import check_factory
-
-                                        item = check_factory(context, entrypoints[selected_entrypoint])
-                                    else:
-                                        check = entrypoints[selected_entrypoint]
-                                        if check.identifier != clause:
-                                            raise AuditRunError("checker_clause_binding_mismatch")
-                                        rule_row = next(row for row in context.rule.rules if row["id"] == clause)
-                                        item = check(original, group, category=rule_row.get("category") or "规则审核", priority=rule_row.get("priority") or "P0")
+                                    check = entrypoints[selected_entrypoint]
+                                    if check.identifier != clause:
+                                        raise AuditRunError("checker_clause_binding_mismatch")
+                                    rule_row = next(row for row in context.rule.rules if row["id"] == clause)
+                                    item = check(original, group, category=rule_row.get("category") or "规则审核", priority=rule_row.get("priority") or "P0")
                                 if item is None:
                                     item = _error(clause, "ERR", "checker_missing_result")
                             except ClauseTimeout:
                                 item = _error(clause, "ERR", "checker_clause_timeout_external_usage_unknown")
                             except ModelUnavailable:
-                                item = _error(clause, "UNABLE", "model_unavailable")
+                                item = _unable_item(clause, source_format, "model-unavailable", "模型服务", "model_unavailable")
                             except UnavailableSourceError:
-                                item = _error(clause, "UNABLE", "checker_reference_unavailable")
-                            except GuardStop as exc:
-                                item = _error(clause, str(exc.status), exc.message)
-                            except AuthoredCheckerError as exc:
-                                item = _error(clause, "ERR", str(exc))
+                                item = _unable_item(clause, source_format, "reference-unavailable", "关联原件", "checker_reference_unavailable")
+                            except ReadAbort as exc:
+                                if exc.status == "UNABLE":
+                                    item = _unable_item(clause, source_format, "read-abort", "原件读取", exc.message)
+                                elif exc.status == "NG":
+                                    rule_row = next(row for row in context.rule.rules if row["id"] == clause)
+                                    quote = str(rule_row.get("rule_to_check") or "").strip() or "条款要求"
+                                    item = _ng_file_item(clause, target.file_version_id, source_format, quote, exc.message)
+                                else:
+                                    item = _error(clause, "ERR", exc.message)
                             except Exception as exc:
                                 # Exception messages may contain originals or credentials.
                                 item = _error(clause, "ERR", f"checker_failure:{type(exc).__name__}")
@@ -415,7 +442,6 @@ def run_audit(
                                 data = _evidence_references(_error(clause, "ERR", "checker_result_clause_mismatch"), target.file_version_id)
                             # Unknown clauses/references still reject the whole contract.
                             results.append(data)
-                        diagnostics.extend(cache.pop(("authored-diagnostics", target.file_version_id), ()))
                         validated = validate_results(results, target=target, inputs=snapshot.inputs, text_reader=text_reader)
                         findings.extend(validated["findings"])
                         coverage.extend(validated["coverage"])
@@ -454,7 +480,12 @@ def _validate_output(snapshot: ExecutionSnapshot, result: dict[str, Any], *, una
         raise AuditRunError("audit_output_target_mismatch")
     findings, coverage = [], []
     for target in snapshot.targets:
-        checked = validate_results([item for item in result["findings"] if item["file_version_id"] == target.file_version_id], target=target, inputs=snapshot.inputs)
+        target_items = [item for item in result["findings"] if item["file_version_id"] == target.file_version_id]
+        if target.file_version_id not in unavailable_sources and any(
+            isinstance(item.get("evidence_file_version_ids"), (list, tuple)) and set(item["evidence_file_version_ids"]) & unavailable_sources for item in target_items
+        ):
+            raise AuditRunError("audit_output_unavailable_source")
+        checked = validate_results(target_items, target=target, inputs=snapshot.inputs)
         if target.file_version_id in unavailable_sources and any(row["status"] != "ERR" or row["suggestions"] != "checker_input_unavailable" or row.get("evidence") for row in checked["findings"]):
             raise AuditRunError("audit_output_unavailable_source")
         if target.file_version_id not in unavailable_sources and any(set(row["evidence_file_version_ids"]) & unavailable_sources for row in checked["findings"]):

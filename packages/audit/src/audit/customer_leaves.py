@@ -2,9 +2,8 @@
 
 Clause text, category, priority, rule type and severity are not here: they are the customer's rule mainline
 (``assets/<customer>/rulebook/...``), compiled by ``scripts/compile_preset_rules.py`` into ``preset_rules.json``, which
-ships with the package. Which clause a program checks comes only from its leaf: ``@clause`` in ``checker.py``, or the
-``methods`` of ``resources.py`` for leaves that still use the factory entry. A leaf's Suite ``rules.json`` is put
-together from these three when the leaf is loaded.
+ships with the package. Which clause a program checks comes only from its leaf: ``@clause`` in ``checker.py``. A leaf's
+Suite ``rules.json`` is put together from these three when the leaf is loaded.
 """
 
 from __future__ import annotations

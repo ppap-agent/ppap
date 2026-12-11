@@ -1,4 +1,4 @@
-from .context import GuardStop, MissingStructure, RuleContext
+from .context import MissingStructure, ReadAbort, RuleContext
 from .contracts import Decision
 from .fluent import (
     Cell,
@@ -9,10 +9,9 @@ from .fluent import (
     Sheet,
     Table,
 )
-from .registry import get_doc_resource_by_doc_type
 
 __all__ = [
-    "GuardStop",
+    "ReadAbort",
     "MissingStructure",
     "RuleContext",
     "Decision",
@@ -23,5 +22,4 @@ __all__ = [
     "FieldBlock",
     "Field",
     "Cell",
-    "get_doc_resource_by_doc_type",
 ]

@@ -16,13 +16,13 @@ from documents.table.address import ref
 
 from audit.checker_lib.uaes.evidence import OriginalReads, Place
 from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
-from audit.clauses import CheckResult, PreparedProof, UnreadableOriginal, Verdict
+from audit.clauses import CheckResult, PreparedProof, UnreadableOriginal
 from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource
-from audit.engine.rule_engine import Cell, Decision, GuardStop, RuleContext, Sheet
+from audit.engine.rule_engine import Cell, Decision, ReadAbort, RuleContext, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.models import PdfBlock, PdfCell, PdfPage
-from audit.proofs import ClauseProof, Undetermined, UnreadGap
+from audit.proofs import ClauseProof, Undetermined, UnreadGap, Violated
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
@@ -258,10 +258,13 @@ class TableFacts:
             proof = proof.model_copy(update={"outcomes": (Undetermined(gap=gap),)})
         if self._transcribed:
             reason_text = proof.derive_reason()
-            if proof.status == "PASS" or proof.status == "NG" and UNREADABLE in reason_text:
+            violated_sources = tuple(source for outcome in proof.outcomes if isinstance(outcome, Violated) for source in ClauseProof(outcomes=(outcome,)).cited_sources())
+            ng_uses_unreadable = proof.status == "NG" and (UNREADABLE in reason_text or any(UNREADABLE in s.excerpt for s in violated_sources))
+            if proof.status == "PASS" or ng_uses_unreadable:
+                candidates = (*proof.cited_sources(), *evidence.sources) if proof.status == "PASS" else violated_sources
                 cited: dict[str, set[int]] = {}
                 unreadable_sources: list[EvidenceSource] = []
-                for source in proof.cited_sources():
+                for source in candidates:
                     if UNREADABLE in source.excerpt and source.file_version_id in self._transcribed and isinstance(source.locator, (PdfPage, PdfBlock, PdfCell)):
                         cited.setdefault(source.file_version_id, set()).add(source.locator.page)
                         if source not in unreadable_sources:
@@ -291,78 +294,15 @@ class TableFacts:
         )
         return PreparedProof(proof=proof, evidence=prepared, priority=priority)
 
-    def finish(self, decision: CheckResult) -> Any:
+    def finish(self, decision: CheckResult) -> PreparedProof:
         if isinstance(decision, PreparedProof):
             finished = self.finish_proof(decision.proof, priority=decision.priority)
             return finished if decision.evidence is None else replace(finished, evidence=decision.evidence)
-        if isinstance(decision, ClauseProof):
-            return self.finish_proof(decision)
-        for _ in self.reads.sources:
-            self.scope.record_execution()
-        # Supplement the specifically cited facts with recorded native cell reads.
-        # A converted workbook address must never be presented as a cell of a PDF.
-        for version, sheet, row, column in self.scope.cell_reads():
-            original, _layout = self.originals[version]
-            if original.path.suffix.lower() != ".pdf" and len(self.reads.sources) < 100:
-                location = {"kind": "xlsx_cell", "sheet": sheet, "cell": ref(row, column)}
-                self.reads.record(location, self.scope.cell_excerpt(version, sheet, row, column), version)
-        evidence = self.reads.evidence
-        if self.conversion:
-            primary_sources = (*evidence.sources, *self.conversion.sources)
-            kinds = {source.kind for source in primary_sources}
-            evidence = self.conversion.model_copy(update={"sources": primary_sources, "used": "both" if len(kinds) == 2 else next(iter(kinds), "none")})
-        # Preserve each selected conversion receipt, including failed pages.
-        # These are related documents: never replace the primary file format.
-        sources = list(evidence.sources)
-        diagnostics = list(evidence.diagnostics)
-        strategies = list(evidence.conversion_strategies)
-        for coverage in self.related_reads:
-            if receipt := coverage.conversion:
-                for source in receipt.sources:
-                    if source not in sources:
-                        sources.append(source)
-                for item in receipt.diagnostics:
-                    note = item.model_copy(update={"message": f"《{coverage.name}》：{item.message}", "blocks_pass": False})
-                    if note not in diagnostics:
-                        diagnostics.append(note)
-                strategies.extend(backend for backend in receipt.conversion_strategies if backend not in strategies)
-        kinds = {source.kind for source in sources}
-        evidence = evidence.model_copy(
-            update={"sources": tuple(sources), "diagnostics": tuple(diagnostics), "conversion_strategies": tuple(strategies), "used": "both" if len(kinds) == 2 else next(iter(kinds), "none")}
-        )
-        if decision.status == "PASS" and self.limitation:
-            decision = replace(decision, status="UNABLE", reason=self.limitation)
-        decision, evidence = self._transcription_basis(decision, evidence)
-        return replace(decision, scope=self.scope, evidence=evidence)
+        return self.finish_proof(decision)
 
     def _where(self, version: str) -> str:
         name = self._transcribed.get(version, "")
         return f"《{name}》" if name else ""
-
-    def _transcription_basis(self, decision: Verdict, evidence: AuditEvidence) -> tuple[Verdict, AuditEvidence]:
-        """A conclusion read from a cell the two transcriptions disagree on is not reached; every transcribed read is flagged.
-
-        A pass needs every cited cell legible. A proven failure is not held back by an unclear cell elsewhere in its
-        evidence, only by one its own reason relies on (product owner's general reading, 2026-12-04).
-        """
-        if not self._transcribed:
-            return decision, evidence
-        if decision.status == "PASS" or decision.status == "NG" and UNREADABLE in decision.reason:
-            cited: dict[str, set[int]] = {}
-            for source in evidence.sources:
-                if UNREADABLE in source.excerpt and source.file_version_id in self._transcribed and isinstance(source.locator, (PdfPage, PdfBlock, PdfCell)):
-                    cited.setdefault(source.file_version_id, set()).add(source.locator.page)
-            if not cited and UNREADABLE in decision.reason:
-                cited = {version: {page.page for page in self._readable[version][1].transcribed if page.unreadable} for version in self._transcribed}
-                cited = {version: pages for version, pages in cited.items() if pages}
-            if cited or UNREADABLE in decision.reason:
-                where = "；".join(f"{self._where(version)}第{page_span(sorted(pages))}页" for version, pages in cited.items()) or "转写的"
-                read = decision.reason.strip()
-                decision = replace(decision, status="UNABLE", reason=f"{where}扫描页有看不清的格（机器两次转写不一致），需对照原件。" + (f"程序读到的情况：{read}" if read else ""))
-        notes = [f"{self._where(version)}第{page_span(self._readable[version][1].pages)}页是扫描页，内容由机器转写，请对照原件核实。" for version in self._transcribed]
-        note = "（" + "".join(notes) + "）"
-        diagnostics = tuple(evidence.diagnostics) + tuple(EvidenceDiagnostic(code="scanned_page_transcribed", stage="visual", severity="info", message=text, blocks_pass=False) for text in notes)
-        return replace(decision, reason=decision.reason.rstrip() + note), evidence.model_copy(update={"diagnostics": diagnostics})
 
 
 @contextmanager
@@ -393,7 +333,7 @@ def open_tables(doc: Original, resource: RuleResource, layouts: tuple[PdfSpec, .
 def required_section(sheet: Sheet, name: str) -> Any:
     try:
         return sheet.section(name)
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.NG:
             raise
         raise unable(f"工作表“{sheet.title}”中未能定位{name}的表头，检查程序未能读取，需人工复核。") from None
