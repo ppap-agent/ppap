@@ -1010,6 +1010,23 @@ def test_a_conclusion_set_by_a_person_without_items_draws_no_table(browser, dist
         page.close()
 
 
+def test_handed_in_round_without_supplier_findings_needs_only_the_summary(browser, dist):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        case.handed_in(round=completed_round(supplier_items=0, check_items=1), field_conclusion="待审核", review={"pending": 0, "decision": "approved", "state": "done"})
+        case.handlers.append(lambda method, path, body: (503, {}) if path == ITEM + "/items" else None)
+        case.open()
+        card = control(page)
+        expect(card.get_by_role("status")).to_have_text("已递交。SQE 的评审结果：完全认可。评审节点已完成。")
+        expect(card.locator(".ppap-items-area")).to_have_count(0)
+        expect(card.get_by_role("button")).to_have_count(0)
+        assert case.count("GET", ITEM + "/items") == 0
+        case.checked()
+    finally:
+        page.close()
+
+
 def test_a_round_written_before_its_items_were_kept_points_to_the_record(browser, dist):
     page = host_page(browser, 1280)
     try:
@@ -1360,7 +1377,7 @@ def test_what_sqe_sent_back_is_listed_by_field_with_the_words_written_to_the_sup
             {"field_name": "7. 控制计划", "file": None, "words": "反应计划补上责任人"},
             {"field_name": None, "file": None, "words": "递交后文件有改动，请重新提交"},
         ]
-        case.summary.update(round=completed_round(supplier_items=0, check_items=1), items_round=None, field_conclusion=None, field_conclusion_color=None)
+        case.summary.update(round=completed_round(supplier_items=0, check_items=1), field_conclusion=None, field_conclusion_color=None)
         case.summary.update(voided={"cause": "returned"}, returned={"items": sent_back}, review={"pending": 1, "decision": "rejected", "state": "returned"})
         case.open()
         card = control(page)
@@ -1369,6 +1386,7 @@ def test_what_sqe_sent_back_is_listed_by_field_with_the_words_written_to_the_sup
         box = card.get_by_role("group", name="退回的 3 项")
         rows = box.locator(".semi-list-item")
         expect(rows).to_have_text(["17.5 供应商零件追溯说明\u00a0· TRACE-review.pdf请在交付追溯一栏补上文字说明后重新提交", "7. 控制计划反应计划补上责任人", "递交后文件有改动，请重新提交"])
+        assert case.count("GET", ITEM + "/items") == 0
         # The supplier submits again from here; nothing lets the round through.
         expect(actions(card)).to_have_text(["提交"])
         expect(submit_button(card)).to_be_enabled()

@@ -180,8 +180,12 @@ const line = (text: string, extra: Partial<View> = {}): View =>
 /** Items of the latest round are drawn when PPAP kept them; a round written before that has them in the record only,
  * and points there only when it has items to fix. */
 function items(summary: Summary, wanted: 'collapsed' | 'expanded'): Items {
-  if (summary.items_round) return wanted;
   const { round, writeback } = summary;
+  if (summary.items_round) {
+    // Without a saved opinion the summary counts raw audit results and has no check_items count.
+    const counted = round?.id === summary.items_round && round.settled && round.outcome === 'complete' && round.check_items != null;
+    return counted && round.supplier_items === 0 ? 'hidden' : wanted;
+  }
   const listed = (round?.supplier_items ?? 0) > 0;
   return listed && round?.state === 'completed' && round.outcome === 'complete' && writeback === 'done' ? 'record' : 'hidden';
 }

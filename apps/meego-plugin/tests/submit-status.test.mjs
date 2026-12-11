@@ -249,6 +249,15 @@ test('each state draws the round\'s items or not; only a round to fix opens them
   assert.equal(show(summary({ ...kept, round, field_conclusion: '不符合' }), { unconfirmed: true }).items, 'expanded');
 });
 
+test('a handed-in round skips the list only when its own saved opinion counts zero supplier items', () => {
+  const done = { node: { id: 'n', state: 'done' }, items_round: 'r', writeback: 'done' };
+  const empty = { ...round, supplier_items: 0, check_items: 1 };
+  assert.equal(show(summary({ ...done, round: empty })).items, 'hidden');
+  for (const changes of [{ check_items: null }, { check_items: undefined }, { supplier_items: null }, { id: 'other' }, { settled: undefined }, { outcome: null }]) {
+    assert.equal(show(summary({ ...done, round: { ...empty, ...changes } })).items, 'collapsed');
+  }
+});
+
 test('a round written before PPAP kept its items points to the record; any other round says nothing of items', () => {
   const written = { round, writeback: 'done', items_round: null };
   assert.equal(show(summary({ ...written, field_conclusion: '不符合' })).items, 'record');
