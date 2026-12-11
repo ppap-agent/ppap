@@ -3,7 +3,8 @@
     uv run --no-sync python -m corpus_contracts.benchmark_diff <benchmark directory> <run JSONL> ... [--rows <selection.jsonl>] [--out <directory>]
 
 The run is ``candidate_run --benchmark --json`` output. Rows align on (batch, file, clause) over the benchmark's fixed
-expected rows; a row the run left without a conclusion stays in the table as "没有输出". The reference judgments are a
+expected rows. Only batches with complete recognition receipts and a target enter the clause comparison. Partial-file trials
+from blocked batches retain their results as diagnostics, including those in older runs marked simply as findings. The reference judgments are a
 model's, not human truth: this lays the differences out for analysis and computes no accuracy.
 
 By default, compare the expected rows of batches present in the run. With --rows, each JSONL line selects a
@@ -15,7 +16,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +34,21 @@ CATEGORIES = (
     "技术错误",
     "没有输出",
 )
+
+
+READY = "识别齐备"
+BLOCKED = "批次文件识别受阻"
+INCOMPLETE = "批次识别记录不全"
+NO_TARGET = "批次没有待审目标"
+
+
+def batch_recognition(states: Collection[str | None]) -> str:
+    """Intake may freeze matched targets only after every selected file finished; the benchmark never records a manual removal."""
+    if any(state is not None and state not in {"matched", "reference", "unmatched"} for state in states):
+        return BLOCKED
+    if not states or None in states:
+        return INCOMPLETE
+    return READY if "matched" in states else NO_TARGET
 
 
 def category(program: str | None, reference: str) -> str:
@@ -57,6 +74,22 @@ def _jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def _run_rows(paths: list[Path]) -> list[dict[str, Any]]:
+    rows = []
+    batches: dict[str, dict[str, tuple[str, str | None]]] = {}
+    for path in paths:
+        run = _jsonl(path)
+        receipts: dict[str, dict[str, tuple[str, str | None]]] = {row["batch"]: {} for row in run}
+        for row in run:
+            if row["kind"] == "recognition":
+                receipts[row["batch"]][row["source"]] = (row["state"], row.get("document_type"))
+        for batch, inputs in receipts.items():
+            if batches.setdefault(batch, inputs) != inputs:
+                raise ValueError(f"{path}：{batch} 同批识别回执不同，请分别比较这两次运行")
+        rows.extend(run)
+    return rows
+
+
 def _selected_keys(path: Path, expected_keys: set[tuple[str, str, str]]) -> set[tuple[str, str, str]]:
     selected = set()
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -79,29 +112,40 @@ def compare(benchmark: Path, runs: list[Path], *, rows_file: Path | None = None)
     expected = _jsonl(benchmark / "expected-rows.jsonl")
     reference = {(row["batch"], row["file"], row["clause"]): row for row in _jsonl(benchmark / "reference-judgments.jsonl")}
     inventory = _jsonl(benchmark / "file-inventory.jsonl")
-    rows = [row for path in runs for row in _jsonl(path)]
-    findings = {(row["batch"], row["source"], row["clause"]): row for row in rows if row["kind"] == "finding"}
+    rows = _run_rows(runs)
+    findings = {(row["batch"], row["source"], row["clause"]): row for row in rows if row["kind"] in {"finding", "checker_trial"}}
     recognition = {(row["batch"], row["source"]): row for row in rows if row["kind"] == "recognition"}
     ran = {row["batch"] for row in rows}
     expected_keys = {(row["batch"], row["file"], row["clause"]) for row in expected}
     scope = _selected_keys(rows_file, expected_keys) if rows_file is not None else {key for key in expected_keys if key[0] in ran}
 
+    receipt_states = defaultdict(list)
+    for item in inventory:
+        receipt = recognition.get((item["batch"], item["file"]), {})
+        receipt_states[item["batch"]].append(receipt.get("state"))
+    batches = {batch: batch_recognition(receipt_states[batch]) for batch in sorted({key[0] for key in scope})}
+
     aligned = []
+    trials: Counter[str] = Counter()
     for row in expected:
         key = (row["batch"], row["file"], row["clause"])
         if key not in scope:
             continue
         found, judged = findings.get(key), reference[key]
-        program = found["status"] if found else None
+        observed = found["status"] if found else None
+        comparison = category(observed, judged["verdict"])
+        trials[comparison] += 1
+        intake = batches[row["batch"]]
         aligned.append(
             {
                 "batch": row["batch"],
                 "file": row["file"],
                 "clause": row["clause"],
-                "category": category(program, judged["verdict"]),
-                "program": program,
+                "category": comparison if intake == READY else intake,
+                "program": observed if intake == READY else None,
                 "reference": judged["verdict"],
-                "program_reason": found["reason"] if found else "",
+                "program_reason": found["reason"] if found and intake == READY else "",
+                **({"checker_trial": {"status": observed, "reason": found["reason"], "category": comparison}} if found and intake != READY else {}),
                 "reference_reason": judged["reason"],
                 "recognition": {k: recognition.get((row["batch"], row["file"]), {}).get(k) for k in ("state", "document_type", "notices")},
             }
@@ -132,7 +176,9 @@ def compare(benchmark: Path, runs: list[Path], *, rows_file: Path | None = None)
         "outside_expected": outside,
         "files": files,
         "over_budget": slow,
-        "summary": {name: sum(1 for row in aligned if row["category"] == name) for name in CATEGORIES},
+        "batches": batches,
+        "summary": {name: sum(1 for row in aligned if row["category"] == name) for name in (*CATEGORIES, BLOCKED, INCOMPLETE, NO_TARGET)},
+        "checker_summary": {name: trials[name] for name in CATEGORIES},
         "by_clause": {clause: dict(counts) for clause, counts in sorted(by_clause.items())},
     }
 
@@ -152,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"对齐 {len(rows)} 行（{len({row['batch'] for row in rows})} 批）")
     for name, count in result["summary"].items():
         print(f"  {name}\t{count}")
+    print("批次识别", dict(Counter(result["batches"].values())))
+    print("逐文件检查程序试跑", result["checker_summary"])
     wrong = [row for row in result["files"] if not row["agrees"]]
     print(f"文件识别与基准预期不同 {len(wrong)} 份；基准范围外的结论 {len(result['outside_expected'])} 条；超过单文件检查时限 {CHECKER_BUDGET_SECONDS} 秒 {len(result['over_budget'])} 份")
     if args.out:

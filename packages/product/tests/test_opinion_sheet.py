@@ -975,6 +975,16 @@ def test_a_proved_defect_reaches_the_opinion_in_the_projections_words_and_a_gap_
     assert sheet.counts == {"supplier": 1, "customer": 2, "technical": 0, "files": 1}
 
 
+def test_explicit_manual_review_reaches_the_sqe_with_the_original_location_and_question():
+    source = proof_source("plan", "C3", "OP10")
+    point = {"kind": "rule_gap", "mode": "review", "point_id": "flow", "rule_quote": "由人工核对", "question": "请核对两表中的 OP10。", "sources": [source]}
+    round = proved(frozen([target("plan", "控制计划", [("CP:1", "由人工核对")])], [result("plan", "CP:1", "UNABLE", sources=[source], points=[point])]))
+    sheet = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划")])
+    assert items(sheet) == []
+    assert [(row.location, row.check) for row in sheet.sheet.checks] == [("工作表「CP」C3", "请核对两表中的 OP10。")]
+    assert sheet.counts == {"supplier": 0, "customer": 1, "technical": 0, "files": 0}
+
+
 def test_one_proved_missing_document_across_files_is_one_item_with_the_part_number_read_from_its_files():
     def missing(fid):
         return {

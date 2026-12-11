@@ -121,6 +121,7 @@ def _inspection_gap(read: Chart, reason: str) -> Undetermined:
     return Undetermined(
         gap=RuleGap(
             point_id="inspection-activity",
+            mode="review",
             rule_quote="全图检索不到任何检验类活动的，属“是否应设检验工序”的工程有效性判断，移交客户裁定，不判不通过。",
             question=reason,
             sources=sources,
@@ -339,7 +340,7 @@ def require_marks_and_legend(read: Chart) -> ClauseProof:
             cache: dict = {}
             witness = read.facts.reads.record
             untyped, unresolved = untyped_drawings(read.batch, read.target.audit_id, read_image=read.transcribe, witness=witness, cache=cache)
-            peers = [*read.batch_files("图纸", "产品图纸"), *untyped]
+            peers = [*read.batch_files("图纸", "产品图纸"), *(item for item, _ in untyped)]
             drawings, excluded = own_drawings(peers, str(read.doc.path), read_image=read.transcribe, witness=witness, version=read.doc.file_version_id, cache=cache)
             others = f"同批{'；'.join(excluded)}，不据以核对特殊特性列是否漏标。" if excluded else ""
             counterparts = [kind for kind, found in (("控制计划", read.batch_files("控制计划")), ("图纸", drawings)) if found]

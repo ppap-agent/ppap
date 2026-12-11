@@ -56,7 +56,7 @@ def test_change_fields_use_written_headers_below_the_title(tmp_path, last, statu
         assert isinstance(point, RuleGap if last == "备注" else ScopeDefect)
         assert [source.locator.cell for source in point.sources] == ["A3", "B3", "C3", "D3", "E3"]
         if isinstance(point, RuleGap):
-            assert "备注" in point.question and len(result.clarifications) == 1
+            assert point.mode == "review" and "备注" in point.question and not result.clarifications
 
 
 @pytest.mark.parametrize(("purpose", "status"), [("验证", "PASS"), ("TBD", "NG"), (None, "NG")])

@@ -42,8 +42,8 @@ CONTENT_ACTIONS = {
     "W05": "修复无法显示的单元格或提供可读的原始文件。",
 }
 IDENTITY_GAPS = {
-    "matching_document_type_required": ("未能确定文件类型", "核对文件是否为 PPAP 文件；必要时按客户模板重新整理后上传。", "材料侧"),
-    "document_classification_failed": ("未能确定文件类型", "核对文件是否为 PPAP 文件；必要时按客户模板重新整理后上传。", "材料侧"),
+    "matching_document_type_required": ("未能确定文件类型", "请对照原件核实文件类型和本轮送审范围。", "待确认"),
+    "document_classification_failed": ("文件类型识别未完成", "请重新识别这份原件。", "解析侧"),
 }
 COVERAGE_GAPS = {
     "matching_document_type_rules_missing": "没有此类文件的生效规则",

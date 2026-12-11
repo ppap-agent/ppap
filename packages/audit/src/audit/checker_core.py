@@ -693,8 +693,8 @@ def _review_gap_errors(
     for gap in gaps:
         if gap in frozen_points:
             continue
-        if isinstance(gap, BlockedGap):
-            # A source location is not a frozen dependency on another clause's point.
+        if isinstance(gap, BlockedGap) or isinstance(gap, RuleGap) and gap.mode == "review":
+            # The frozen program assigns dependencies and explicit manual decisions.
             errors.append("unbound_review_obligation")
             continue
         key = gap.point_id

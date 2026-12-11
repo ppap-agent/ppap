@@ -9,6 +9,7 @@ never put their own words on a point.
 import re
 from collections.abc import Collection, Iterable
 
+SQE_ACTIONS = frozenset({"blocked", "reread", "clarify", "review"})
 MERGE_SCOPES = frozenset({"clause", "file", "batch"})
 # Units a checker names for a ratio (Kappa, Cpk): a number reads as itself.
 DIMENSIONLESS = frozenset({"无量纲", "无单位"})
@@ -329,6 +330,8 @@ def _gap(point: dict, evidence: list[dict]) -> dict | None:
             quote, question = point["rule_quote"].strip(), point["question"].strip()
             if not quote or not question:
                 return None
+            if point.get("mode") == "review":
+                return _words("review", f"条款「{quote}」要求人工核对本项", question, question, sources)
             return _words("clarify", f"条款「{quote}」口径待澄清", f"请规则负责人澄清：{question}", f"请规则负责人澄清「{quote}」：{question}", sources)
         case "blocked_gap":
             dep_clause, dep_point = point["dependency_clause_id"].strip(), point["dependency_point_id"].strip()
@@ -372,7 +375,7 @@ def _project_proof(point: dict, evidence: list[dict], target: str, status: str, 
             projected = (row, []) if (row := _gap(point, evidence)) else None
         case _:
             return None
-    if not projected or status != "NG" and projected[0]["action_kind"] not in {"blocked", "reread", "clarify"}:
+    if not projected or status != "NG" and projected[0]["action_kind"] not in SQE_ACTIONS:
         return None
     if key is None:
         key = ["diagnostic", target, point["point_id"]] if point.get("merge_scope", "clause") in {"file", "batch"} else ["diagnostic", target, clause, point["point_id"]]

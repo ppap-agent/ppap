@@ -66,11 +66,12 @@ def test_risk_calculation_and_same_row_action_obligations(tmp_path, rating, effe
     assert finding in result.suggestions
 
 
+@pytest.mark.parametrize("role", ["过程流程图", "T09", "PFD"])
 @pytest.mark.parametrize(
     ("counterpart_step", "operation", "expected"),
     [("57.1", "压接", "PASS"), ("57", "清洗", "UNABLE"), ("570", "压接", "PASS")],
 )
-def test_operation_number_alone_is_not_the_process_witness(tmp_path, counterpart_step, operation, expected):
+def test_operation_number_alone_is_not_the_process_witness(tmp_path, counterpart_step, operation, expected, role):
     from audit.checkers.uaes.U07.checker import cover_by_number_and_name
     from audit.contracts import AuditInput, GroupContextInput
     from openpyxl import Workbook
@@ -94,7 +95,7 @@ def test_operation_number_alone_is_not_the_process_witness(tmp_path, counterpart
         (counterpart_step, operation, "接头脱出", "定位失误", 8, 3, 4),
     )
     item = AuditInput(audit_id="flow", file_url=str(flow))
-    batch = GroupContextInput(by_audit_id={item.audit_id: item}, by_doc_type={"过程流程图": [item]})
+    batch = GroupContextInput(by_audit_id={item.audit_id: item}, by_doc_type={role: [item]})
     result = cover_by_number_and_name(pfmea, batch)
     assert result.status == expected, result.suggestions
 
@@ -118,13 +119,35 @@ def test_cannot_hide_an_absent_feature_list_with_an_unreadable_classification_pi
     book.save(path)
     book.close()
 
-    undisclosed = AuditInput(audit_id="unknown-source", file_url="unknown.pdf")
-    control = cover_by_identity_and_keys(path, GroupContextInput(by_audit_id={undisclosed.audit_id: undisclosed}))
-    assert control.status == "UNABLE", control.suggestions
+    peer = tmp_path / "other.xlsx"
+    book = Workbook()
+    book.save(peer)
+    book.close()
+    undisclosed = AuditInput(audit_id="unknown-source", file_url=str(peer))
+    for roles in ({}, {" ": [undisclosed]}, {"Unknown": [undisclosed]}, {"未知类型": [undisclosed]}):
+        group = GroupContextInput(by_audit_id={undisclosed.audit_id: undisclosed}, by_doc_type=roles)
+        control = cover_by_identity_and_keys(path, group)
+        assert control.status == "UNABLE", control.suggestions
+        assert all(point.kind != "supply_defect" for point in control.proof.proof_points())
     result = cover_by_identity_and_keys(path)
     assert result.status == "NG", result.suggestions
     assert "未提交独立特殊特性清单" in result.suggestions
     assert any(p.kind == "supply_defect" and p.mode == "missing" for p in result.proof.proof_points())
+
+
+@pytest.mark.parametrize(("role", "expected"), [("Unknown", "UNABLE"), ("T09", "UNABLE"), ("图纸", "NA")])
+def test_unreadable_peer_only_excludes_absence_if_it_could_be_a_process_flow(tmp_path, role, expected):
+    from audit.checkers.uaes.U07.checker import cover_by_number_and_name
+    from audit.contracts import GroupContextInput
+    from openpyxl import Workbook
+
+    path = tmp_path / "pfmea.xlsx"
+    book = Workbook()
+    book.active.title = "PFMEA"
+    book.save(path)
+    book.close()
+    item = cover_by_number_and_name(path, GroupContextInput(unavailable_files={"peer": role}))
+    assert item.status == expected
 
 
 def test_without_a_cause_column_item_six_is_reported_unchecked(tmp_path):

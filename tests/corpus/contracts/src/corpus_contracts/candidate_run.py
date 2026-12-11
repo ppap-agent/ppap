@@ -17,7 +17,8 @@ leaf in it at once.
 
 A benchmark (``batches.jsonl`` and ``file-inventory.jsonl``) is resubmitted batch by batch from its originals and their
 submission roles alone; every submitted file reports. Its expected types and roles and its reference judgments only
-check the output afterwards (``corpus_contracts.benchmark_diff``).
+check the output afterwards (``corpus_contracts.benchmark_diff``). If intake is blocked, only the matched files can be
+exercised in isolation. Their results are marked ``checker_trial`` and excluded from the batch comparison.
 
 Models are the platform's, from the environment (PPAP_MODEL_TEXT_*, PPAP_MODEL_VISION_*); without them a reading that
 needs a model comes back UNABLE. Results are shown, never recorded as validation or proof. Each submitted file recognition
@@ -36,6 +37,7 @@ from typing import Any
 from audit.standard_suites import _load_leaf, predefined_directory_suites
 from documents.model_access import model_access_scope, platform_model_access
 
+from corpus_contracts.benchmark_diff import READY, batch_recognition
 from corpus_contracts.oracle import REPO_ROOT
 from corpus_contracts.uaes_samples import Batch, batches, run_batch
 
@@ -133,15 +135,21 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"未进入审核：{row['source']}\t{row['state']}\t类型 {row['document_type'] or '未知'}\t{'、'.join(row['notices']) or '无提示'}", file=sys.stderr)
         if args.benchmark:
             # A benchmark run keeps how each file was taken and how long it was checked, to read against the expected rows.
+            receipts = {row["source"]: row["state"] for row in found if row["kind"] == "recognition"}
+            readiness = batch_recognition([receipts.get(str(path.relative_to(REPO_ROOT))) for path in (*batch.files, *batch.others, *batch.references)])
+            if readiness != READY:
+                print(f"{name}：{readiness}；已匹配文件的检查仅计入逐文件试跑。", file=sys.stderr)
+                rows = [{**row, "kind": "checker_trial"} for row in rows]
             rows += [row for row in found if row["kind"] in {"recognition", "timing"}]
         if args.json:
             sys.stdout.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
             sys.stdout.flush()
         else:
             for row in rows:
-                if row["kind"] == "finding":
-                    print(f"{row['source']}\t{row['clause']}\t{row['status']}\t{row['reason'][:200]}")
-        if not any(row["kind"] == "finding" for row in rows):
+                if row["kind"] in {"finding", "checker_trial"}:
+                    label = "逐文件试跑 " if row["kind"] == "checker_trial" else ""
+                    print(f"{label}{row['source']}\t{row['clause']}\t{row['status']}\t{row['reason'][:200]}")
+        if not any(row["kind"] in {"finding", "checker_trial"} for row in rows):
             print(f"{name}：候选检查程序没有对这批文件给出结论，没有文件识别为它们的文件类型。", file=sys.stderr)
     return 0
 

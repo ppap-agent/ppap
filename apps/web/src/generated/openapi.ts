@@ -2342,7 +2342,7 @@ export interface components {
              * Action Kind
              * @enum {string}
              */
-            action_kind: "complete_field" | "verify" | "blocked" | "supply" | "reread" | "clarify";
+            action_kind: "complete_field" | "verify" | "blocked" | "supply" | "reread" | "clarify" | "review";
             /** Dependency Clause Id */
             dependency_clause_id?: string;
             /** Dependency File Version Id */

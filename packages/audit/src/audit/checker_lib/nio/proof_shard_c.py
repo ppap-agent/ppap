@@ -25,7 +25,7 @@ from audit.engine.checkers.control_plan_section_headers import detail_section_he
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, RelationCheckpoint, TargetCheckpoint, Violated
+from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, RelationCheckpoint, TargetCheckpoint
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     finish_carrier,
@@ -38,6 +38,7 @@ from audit.tools.carrier_proofs import (
     violated_non_empty,
     violated_scope,
 )
+from audit.tools.compare import normalized_text_key
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow
 from audit.tools.read import ref
 from audit.tools.scan_transcription import UNREADABLE
@@ -124,19 +125,16 @@ def read_clause(doc: Original, batch: GroupContextInput, identifier: str, doc_ty
 
 @contextmanager
 def related(proof: Proof, batch: GroupContextInput, doc_type: PpapDocumentType, *, single: bool = True) -> Iterator[tuple[CarrierWorkbook, ...]]:
-    name = doc_type.get_type_name()
-    # Resolve ambiguity before opening multiple candidate originals.
-    if single and not batch.unavailable_files and len(batch.get_files_by_type(name)) > 1:
-        proof.gap(f"存在多份{name}，无法确定主文档", file_source(proof.carrier))
-        yield ()
-        return
-    with open_related_carriers(batch, proof.carrier, name, doc_type=doc_type) as (carriers, missing):
-        if missing is not None:
-            versions = tuple(dict.fromkeys((proof.carrier.file_version_id, *missing.checked_versions)))
-            proof.outcomes.append(Violated(defect=missing.model_copy(update={"checked_versions": versions, "sources": (file_source(proof.carrier),)})))
-        elif single and len(carriers) > 1:
-            proof.gap(f"存在多份{name}，无法确定主文档", *(file_source(item) for item in carriers))
-            carriers = ()
+    def identifies(carrier: CarrierWorkbook) -> bool:
+        if doc_type == FLOW:
+            return flow_sheet(carrier) is not None
+        if doc_type == PFMEA:
+            return pfmea_sheet(carrier, fallback=False) is not None
+        return scl_sheet(carrier) is not None
+
+    with open_related_carriers(batch, proof.carrier, doc_type, identifies=identifies, single=single) as (carriers, outcome):
+        if outcome is not None:
+            proof.outcomes.append(outcome)
         yield carriers
 
 
@@ -318,6 +316,7 @@ class Rows:
     rows: tuple[LocatedRow, ...]
     scope: ReadScope
     headers: dict[str, EvidenceSource]
+    table_header: tuple[Worksheet, int] | None
 
     @property
     def sources(self) -> tuple[EvidenceSource, ...]:
@@ -357,7 +356,7 @@ def cross_rows(carrier: CarrierWorkbook, aliases: dict[str, list[str]], required
                 best_sheet, best = sheet, fields
                 first = max(value[2] for value in fields.values()) + 1
     if best_sheet is None or not set(required) <= best.keys():
-        return Rows((), _original_scope(*(span(carrier, sheet, end=min(sheet.max_row, 41), right=min(sheet.max_column, 80)) for sheet in candidates)), {})
+        return Rows((), _original_scope(*(span(carrier, sheet, end=min(sheet.max_row, 41), right=min(sheet.max_column, 80)) for sheet in candidates)), {}, None)
     sheet = best_sheet
     headers = {role: cell(carrier, sheet, label_row, col).source for role, (col, _, label_row) in best.items()}
     vertical: dict[tuple[int, int], int] = {}
@@ -367,22 +366,16 @@ def cross_rows(carrier: CarrierWorkbook, aliases: dict[str, list[str]], required
             for row in range(max(first, area.min_row + 1), area.max_row + 1):
                 vertical[row, area.min_col] = area.min_row
     rows: list[LocatedRow] = []
-    empty = 0
     end = sheet.max_row
     for number in range(first, end + 1):
         values = {role: cell(carrier, sheet, vertical.get((number, col), number), col) for role, (col, _, _) in best.items()}
         if not any(item.text or item.unread for item in values.values()):
-            empty += 1
-            if empty >= 40:
-                end = number
-                break
             continue
         row_keys = {key for item in values.values() if (key := normalize_key(item.text))}
         if row_keys and row_keys <= header_keys and not any(item.unread for item in values.values()):
             continue
         rows.append(LocatedRow(number, values))
-        empty = 0
-    return Rows(tuple(rows), _original_scope(span(carrier, sheet, end=end)), headers)
+    return Rows(tuple(rows), _original_scope(span(carrier, sheet, end=end)), headers, (sheet, first - 1))
 
 
 def table_rows(
@@ -420,10 +413,12 @@ def table_rows(
     return rows, headers, scope.model_copy(update={"searched_sources": locations})
 
 
-def part_identity(proof: Proof, ref_carrier: CarrierWorkbook, left_sheets: Sequence[Worksheet], right_sheets: Sequence[Worksheet]) -> bool:
+def part_identity(
+    proof: Proof, ref_carrier: CarrierWorkbook, left_sheets: Sequence[Worksheet], right_sheets: Sequence[Worksheet], *, left_header_end: int | None = None, left_cover: Worksheet | None = None
+) -> bool:
     """Known mismatches stop the comparison; absent identities keep an otherwise good result open."""
 
-    def read(carrier: CarrierWorkbook, sheets: Sequence[Worksheet]) -> tuple[list[str], dict[str, set[str]], list[EvidenceSource]]:
+    def read(carrier: CarrierWorkbook, sheets: Sequence[Worksheet], header_end: int | None = None) -> tuple[list[str], dict[str, set[str]], list[EvidenceSource]]:
         keys: list[str] = []
         levels: dict[str, set[str]] = {}
         sources: list[EvidenceSource] = []
@@ -436,10 +431,12 @@ def part_identity(proof: Proof, ref_carrier: CarrierWorkbook, left_sheets: Seque
 
         for sheet in sheets:
             if sheet.sheet_state == "visible":
-                keys.extend(read_part_number_keys(sheet, note, level))
+                keys.extend(read_part_number_keys(sheet, note, level, header_end=header_end))
         return keys, levels, sources
 
-    left, left_levels, left_sources = read(proof.carrier, left_sheets)
+    left, left_levels, left_sources = read(proof.carrier, left_sheets, left_header_end)
+    if not left and left_cover is not None:
+        left, left_levels, left_sources = read(proof.carrier, (left_cover,))
     right, right_levels, right_sources = read(ref_carrier, right_sheets)
     if left and right and not part_numbers_compatible(left, right):
         proof.miss("源错配：请上传同零件号的待审文件进行审核", *left_sources, *right_sources, requirement="提交同一零件号的关联资料")
@@ -1232,7 +1229,7 @@ def cp_detail(carrier: CarrierWorkbook, sheet: Worksheet, kind: str) -> Rows | N
             rows.append(LocatedRow(number, values))
         area = merge_at(sheet, number, anchor_col) if kind == "frequency" else None
         number = area.max_row + 1 if area is not None else number + 1
-    return Rows(tuple(rows), _original_scope(span(carrier, sheet, start=header, end=max(header, end), left=left, right=right)), headers)
+    return Rows(tuple(rows), _original_scope(span(carrier, sheet, start=header, end=max(header, end), left=left, right=right)), headers, (sheet, header))
 
 
 def stage_cells(sheet: Worksheet, rows: Sequence[int], *, max_columns: int) -> tuple[tuple[int, int, str], ...]:
@@ -1379,8 +1376,8 @@ def cp_header_value(carrier: CarrierWorkbook, sheet: Worksheet, role: str, row: 
     return Cell(text.replace("：", "").replace(":", ""), value.source, value.unread)
 
 
-def operation_key(row: LocatedRow) -> tuple[str, str]:
-    return operation_number_key(row.value("operation_no")), normalize_key(operation_label(row))
+def operation_key(row: LocatedRow) -> tuple[str, str, str]:
+    return operation_number_key(row.value("operation_no")), normalized_text_key(row.value("operation_name")), normalized_text_key(operation_label(row))
 
 
 def is_cp_operation_header(row: LocatedRow) -> bool:

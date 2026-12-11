@@ -34,7 +34,7 @@ from audit.checker_lib.uaes.capability import (
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts
 from audit.checker_lib.uaes.materials import drawing_identity as drawing_identity_of
-from audit.checker_lib.uaes.materials import layout_id
+from audit.checker_lib.uaes.materials import layout_id, untyped_drawings
 from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, MEASURED_FIELDS, PLAN_SECTION, SUMMARY_FIELDS, SUMMARY_SECTION
 from audit.clauses import clause
 from audit.contracts import AuditInput
@@ -57,7 +57,7 @@ from audit.proofs import (
 )
 from audit.tools.audit_diagnostics import LocatedComponents, operand_sources
 from audit.tools.audit_ir import Read, Unread, check_bounds
-from audit.tools.batch import original_name
+from audit.tools.batch import original_name, related_files
 from audit.tools.compare import all_of, any_of, compact, inline_field_value, missing
 from audit.tools.quantity_ir import TextAt, format_amount, parse_spec
 from audit.tools.read import decimal_value
@@ -884,27 +884,12 @@ def complete_key_agreement(read: ReportTableReads) -> ClauseProof:
     if group is not None:
         if read.unavailable(*_DRAWING):
             unresolved.append("同批次有无法读取的原件，尚不能排除其中有图纸")
-        typed = {item.audit_id for items in group.by_doc_type.values() for item in items}
-        for kind, items in group.by_doc_type.items():
-            if any(t in compact(kind) for t in _DRAWING):
-                drawings.extend(item for item in items if item.audit_id != read.target.audit_id)
-        # An original of no recognised type is a drawing only when its own page shows a title block with its
-        # drawing number; a titled parts list is not one; anything else stays open.
-        for item in group.by_audit_id.values():
-            if item.audit_id == read.target.audit_id or item.audit_id in typed:
-                continue
-            try:
-                pages = read.drawing_page_types(item)
-            except ReadAbort as stop:
-                if stop.decision == Decision.ERR:
-                    raise
-                pages = [{"kind": "unknown", "where": stop.message}]
-            kinds = {page["kind"] for page in pages}
-            if "drawing" in kinds:
-                read_pages[item.audit_id] = pages
-                drawings.append(item)
-            elif kinds != {"parts_list"}:
-                unresolved.extend(page["where"] for page in pages if page["kind"] == "unknown")
+        drawings.extend(related_files(group, read.target.audit_id, _DRAWING, customer="UAES"))
+        classified, pending = untyped_drawings(group, read.target.audit_id, read_image=read.transcribe, witness=read.facts.reads.record, cache={})
+        for item, pages in classified:
+            drawings.append(item)
+            read_pages[item.audit_id] = pages
+        unresolved.extend(pending)
         if unresolved and not drawings:
             return _open(read, "drawing-types", "同批次原件的类型", "同批次有未识别类型的原件，尚不能从原件确认是否为图纸：" + "、".join(unresolved[:4]) + "；不能排除其中有图纸。")
     if not drawings:

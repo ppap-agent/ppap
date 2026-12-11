@@ -39,7 +39,7 @@
      - `ConflictDefect`：双端均无权威改写权的对称冲突 `left != right`，强制至少两处不同原件坐标；
      - `ScopeDefect`：无单一单元格修改目标的区域级违反（如缺特定工序节点、多选一备选全部落空），**强制持有 `unread` 为空的完备 `ReadScope`**。
      - `UnreadGap`：原件取证受限（未读清/未覆盖），可选绑定 `FactQuestion(when_false=Defect)`；
-     - `RuleGap`：原件事实已读清（附已读 `EvidenceSource`），但条文存在歧义、未定义或明文移交客户工程裁定，携带 `rule_quote` 与待裁定问题——线上进入 SQE 核对项，线下可直通 `audit-context`（`clause-check` / `alias`）生成澄清候选；
+     - `RuleGap` 携带已读原件 `sources`、冻结条文 `rule_quote` 和待答问题。条文明定客户须核对本件时用 `mode="review"`，原件位置和问题进入 SQE 核对项。条文缺少判准时用 `mode="clarify"`，可据此离线生成规则澄清候选。
      - `BlockedGap`：受同轮直接前提检查点阻塞。
 
 4. **统一的宿主证明核验器（`ProofChecker`）覆盖全部结论来源。**

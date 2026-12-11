@@ -1324,4 +1324,4 @@ def test_a_conflicting_cgk_requirement_line_is_a_rule_gap_for_the_customer(tmp_p
     assert gap.point_id == "requirement-threshold" and "交客户裁决" in gap.question
     assert [(src.locator.cell, src.excerpt) for src in gap.sources] == [("A3", "要求：Cg 和 Cgk ≥ 2")]
     assert result.proof.target_checks == ()
-    assert [item["point_id"] for item in result.clarifications] == ["requirement-threshold"]
+    assert gap.mode == "review" and not result.clarifications

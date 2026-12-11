@@ -217,6 +217,62 @@ def test_missing_related_file_has_a_supply_defect(chain):
     assert missing.checked_versions == (originals["N03"].file_version_id,)
 
 
+@pytest.mark.parametrize(
+    ("role", "titled", "expected"),
+    [(None, False, "UNABLE"), ("Unknown", False, "UNABLE"), ("未知", True, "PASS"), ("Process flow chart", True, "PASS"), ("T09", True, "PASS"), ("流程图评审记录", True, "NG")],
+)
+def test_flow_reference_uses_its_frozen_role(chain, role, titled, expected):
+    from openpyxl import load_workbook
+
+    originals, batch = chain
+    if not titled:
+        path = originals["N05"].path
+        book = load_workbook(path)
+        book.active.title = "附页"
+        book.save(path)
+        book.close()
+    types = dict(batch.by_doc_type)
+    (peer,) = types.pop(_LEAVES["N05"])
+    if role:
+        types[role] = [peer]
+    proof = _verify("N03:6", chain, expected, batch=batch.model_copy(update={"by_doc_type": types}))
+    if expected == "UNABLE":
+        (gap,) = proof.proof_points()
+        assert isinstance(gap, UnreadGap) and [source.file_version_id for source in gap.sources] == [peer.audit_id]
+
+
+def test_second_frozen_workbook_identified_as_a_flowchart_keeps_the_choice_open(chain):
+    originals, batch = chain
+    roles = dict(batch.by_doc_type)
+    (second,) = roles.pop(_LEAVES["N02"])
+    extras = _flow()
+    extras.save(originals["N02"].path)
+    extras.close()
+
+    proof = _verify("N03:6", chain, "UNABLE", batch=batch.model_copy(update={"by_doc_type": roles}))
+    (gap,) = proof.proof_points()
+    assert isinstance(gap, UnreadGap)
+    assert {source.file_version_id for source in gap.sources} == {second.audit_id, originals["N05"].file_version_id}
+
+
+def test_flow_rows_and_identity_are_read_from_the_same_original_sheet(chain):
+    from openpyxl import load_workbook
+
+    originals, _ = chain
+    path = originals["N05"].path
+    book = load_workbook(path)
+    copied = book.copy_worksheet(book.active)
+    copied.title = "管理评审"
+    book.move_sheet(copied, offset=-1)
+    book["过程流程图"]["B5"] = "原件新增工序"
+    book.save(path)
+    book.close()
+
+    proof = _verify("N03:6", chain, "NG")
+    assert "原件新增工序" in proof.derive_reason()
+    assert all(getattr(source.locator, "sheet", "") != copied.title for source in proof.cited_sources())
+
+
 def test_unread_field_does_not_erase_independent_blank(chain):
     _change(chain, "N05", {"D2": None, "F2": "#N/A"})
     proof = _verify("N05:1", chain, "NG")
@@ -525,3 +581,112 @@ def test_n03_carries_every_performed_comparison_into_its_proof(chain):
     assert registered(originals["N03"], batch).status == "PASS"
     incomplete = replace(registered, check=drop_one_pair)(originals["N03"], batch)
     assert incomplete.status == "ERR"
+
+
+@pytest.mark.parametrize(
+    ("flow_number", "flow_name", "plan_number", "plan_name", "expected"),
+    [
+        (10, "注塑", 10, None, "NG"),
+        (10, "注塑", 10, "喷涂", "NG"),
+        (10, "注塑", 100, "注塑", "NG"),
+        (None, "注塑", 10, "精密注塑", "PASS"),
+        (10, "注塑", None, "注塑", "PASS"),
+        (10, None, 10, "注塑", "PASS"),
+        (10, None, 10, None, "PASS"),
+        (10, None, None, "10号模具", "NG"),
+        (None, "10号模具", "10号模具", None, "NG"),
+        ("ＯＰ１０", "注塑（成型）", "op10", "注塑 成型", "PASS"),
+        (10, "进料、检验", 10, "进料检验", "PASS"),
+        ("1.1", "注塑", 11, "注塑", "NG"),
+    ],
+)
+def test_plan_operations_match_the_number_and_name_in_their_own_columns(chain, flow_number, flow_name, plan_number, plan_name, expected):
+    _change(chain, "N05", {"A6": flow_number, "B6": flow_name})
+    _change(chain, "N03", {"A11": plan_number, "B11": plan_name})
+    _verify("N03:6", chain, expected)
+
+
+@pytest.mark.parametrize("leaf", ["N02", "N03"])
+def test_flow_comparison_reads_required_and_supporting_operations_after_long_blank_sections(chain, leaf):
+    _change(chain, "N05", {"A70": 777, "B70": "表面补漆"})
+    proof = _verify(leaf + ":6", chain, "NG")
+    assert any(getattr(source.locator, "cell", "") == "B70" for point in proof.proof_points() for source in point.sources)
+    _change(chain, leaf, {"A80": "777 表面补漆"} if leaf == "N02" else {"A80": 777, "B80": "表面补漆"})
+    _verify(leaf + ":6", chain, "PASS")
+
+
+@pytest.mark.parametrize("leaf", ["N02", "N03"])
+def test_backup_sheet_cannot_supply_a_missing_operation_in_the_required_target_sheet(chain, leaf):
+    from openpyxl import load_workbook
+
+    originals, _ = chain
+    path = originals[leaf].path
+    book = load_workbook(path)
+    sheet = book.active
+    backup = book.copy_worksheet(sheet)
+    backup.title = "归档备份"
+    book.move_sheet(backup, offset=-book.index(backup))
+    sheet["A11" if leaf == "N02" else "B11"] = "喷涂"
+    book.save(path)
+    book.close()
+    originals[leaf] = Original(originals[leaf].file_version_id, path)
+    _verify(leaf + ":6", chain, "NG")
+
+
+@pytest.mark.parametrize(
+    ("table_part", "other_title", "other_part", "expected", "identity_sheet"),
+    [
+        (None, "过程流程图", "P0001", "PASS", "过程流程图"),
+        (None, "封面", "P0001", "PASS", "封面"),
+        ("P0002", "归档备份", "P0001", "NG", "工艺明细"),
+        (None, "归档备份", "P0001", "UNABLE", None),
+        ("P0001", "封面", "P0002", "PASS", "工艺明细"),
+    ],
+)
+def test_flow_characteristics_bind_the_four_column_table_to_its_part_or_cover(chain, table_part, other_title, other_part, expected, identity_sheet):
+    from openpyxl import load_workbook
+
+    originals, _ = chain
+    original = originals["N05"]
+    book = load_workbook(original.path)
+    table = book.active
+    table.title = "工艺明细"
+    table["B1"] = table_part
+    other = book.create_sheet(other_title, 0)
+    other.append(["零件号", other_part])
+    book.save(original.path)
+    book.close()
+    originals["N05"] = Original(original.file_version_id, original.path)
+
+    proof = _verify("N05:9", chain, expected)
+    ids = [s.locator.sheet for s in proof.cited_sources() if s.file_version_id == original.file_version_id and getattr(s.locator, "cell", None) == "B1"]
+    assert ids == ([identity_sheet] if identity_sheet else [])
+    assert any(s.file_version_id == original.file_version_id and getattr(s.locator, "sheet", None) == "工艺明细" for s in proof.cited_sources())
+
+
+def test_archived_four_column_sheet_cannot_replace_the_current_characteristics(chain):
+    from openpyxl import load_workbook
+
+    originals, _ = chain
+    original = originals["N05"]
+    book = load_workbook(original.path)
+    table = book.active
+    table.title = "工艺明细"
+    archive = book.copy_worksheet(table)
+    archive.title = "工艺备份"
+    book.move_sheet(archive, offset=-book.index(archive))
+    table["D6"] = "高度：10 mm"
+    book.save(original.path)
+    book.close()
+    originals["N05"] = Original(original.file_version_id, original.path)
+
+    proof = _verify("N05:9", chain, "NG")
+    assert all(getattr(source.locator, "sheet", None) != archive.title for source in proof.cited_sources())
+
+
+@pytest.mark.parametrize(("header_part", "expected"), [("P0002", "NG"), (None, "UNABLE")])
+def test_flow_characteristic_values_cannot_be_the_document_part_number(chain, header_part, expected):
+    _change(chain, "N05", {"B1": header_part, "D8": "零件号", "E8": "P0001"})
+    proof = _verify("N05:9", chain, expected)
+    facts = [s for outcome in proof.outcomes for s in getattr(outcome, "witnesses", ())]
+    assert all(not (s.file_version_id == "frozen-N05" and getattr(s.locator, "cell", None) == "E8") for s in facts)

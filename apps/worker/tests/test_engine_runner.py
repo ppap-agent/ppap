@@ -88,7 +88,7 @@ class CoreRoundTests(unittest.TestCase):
         self.frozen_inputs = []
         self.targets = []
         self.suites = {}
-        self.contexts = []
+        self.clause_inputs = []
         self.events = []
         self.completed = []
         self.guest = _ControlledGuest(Path(self.temp.name))
@@ -163,14 +163,13 @@ class CoreRoundTests(unittest.TestCase):
         def transport(spec, *, cancelled, on_progress, on_activity=None):
             return controller.handle(spec, ExecutionContext(cancelled=cancelled, on_progress=on_progress, on_activity=on_activity or (lambda _step: None)))
 
-        original_context = audit_runtime.CheckerContext
+        run_clause = audit_runtime.Clause.__call__
 
-        def observe(*args, **kwargs):
-            context = original_context(*args, **kwargs)
-            self.contexts.append(context)
-            return context
+        def observe(clause, doc, batch, **kwargs):
+            self.clause_inputs.append((doc.file_version_id, batch))
+            return run_clause(clause, doc, batch, **kwargs)
 
-        with patch("agent.client.DeepClient") as client, patch.object(audit_runtime, "CheckerContext", side_effect=observe):
+        with patch("agent.client.DeepClient") as client, patch.object(audit_runtime.Clause, "__call__", observe):
             client.return_value.execute.side_effect = transport
             result = process_claimed(store, claimed, "test-worker")
         self.assertEqual(len(self.completed), 1)
@@ -197,7 +196,7 @@ def check(doc, batch, identifier):
         # Reuse the same frozen target with an explicitly frozen, unavailable peer.
         self.completed.clear()
         reference = self.add_input("过程流程图.xlsx", role="reference", document_type="过程流程图", missing=True)
-        for frozen_type in ("过程流程图", None):
+        for frozen_type in ("过程流程图", None, "Unknown", "未知类型"):
             with self.subTest(frozen_type=frozen_type):
                 self.completed.clear()
                 self.frozen_inputs[-1] = replace(self.frozen_inputs[-1], document_type=frozen_type)
@@ -251,14 +250,12 @@ def check(doc, batch, identifier):
         missing = self.add_input("broken.xlsx", missing=True)
         healthy = [self.add_input(name) for name in ("healthy.xlsx", "last.xlsx")]
         result = self.execute()
-        self.assertEqual([context.audit_file.audit_id for context in self.contexts], healthy)
-        for context in self.contexts:
-            self.assertNotIn(missing, context.sources)
-            self.assertNotIn(missing, context.paths)
-            self.assertNotIn(missing, context.group_context.by_audit_id)
-            self.assertEqual(context.group_context.get_files_by_type("过程流程图"), [])
+        self.assertEqual([version for version, _batch in self.clause_inputs], healthy)
+        for _version, context in self.clause_inputs:
+            self.assertNotIn(missing, context.by_audit_id)
+            self.assertEqual(context.get_files_by_type("过程流程图"), [])
             with self.assertRaises(OSError):
-                context.group_context.get_files_by_type("控制计划")
+                context.get_files_by_type("控制计划")
         self.assertEqual({row["locator"]["file_version_id"]: row["status"] for row in result["findings"]}, {missing: "ERR", **dict.fromkeys(healthy, "PASS")})
         self.assertEqual(result["coverage"]["checked"], ["healthy.xlsx", "last.xlsx"])
         self.assertEqual(self.guest.manifests[0]["spec"]["unavailable_sources"], [missing])
@@ -285,10 +282,10 @@ def check(doc, batch, identifier):
         reference = self.add_input("context.pdf", role="reference", document_type=None)
         missing = self.add_input("gone.pdf", role="reference", document_type=None, missing=True)
         result = self.execute()
-        self.assertEqual([context.audit_file.audit_id for context in self.contexts], [first, second])
-        self.assertEqual([context.rule.rule_id for context in self.contexts], [f"rule-{first}", f"rule-{second}"])
-        self.assertEqual([context.rule.type for context in self.contexts], ["控制计划", "过程失效模式及后果分析"])
-        context = self.contexts[0].group_context
+        self.assertEqual([version for version, _batch in self.clause_inputs], [first, second])
+        self.assertEqual([batch.rules_by_id[version].rule_id for version, batch in self.clause_inputs], [f"rule-{first}", f"rule-{second}"])
+        self.assertEqual([batch.rules_by_id[version].type for version, batch in self.clause_inputs], ["控制计划", "过程失效模式及后果分析"])
+        context = self.clause_inputs[0][1]
         self.assertEqual(context.task_group_id, "round")
         self.assertEqual(set(context.by_audit_id), {first, second, reference})
         self.assertEqual(context.unavailable_files, {missing: None})
@@ -331,7 +328,7 @@ def check(doc, batch, identifier):
         unknown = self.add_input("notes.pdf", role="reference", document_type=None)
         result = self.execute()
         self.assertEqual([row["status"] for row in result["findings"]], ["PASS", "PASS"])
-        context = self.contexts[0].group_context
+        context = self.clause_inputs[0][1]
         self.assertEqual([item.audit_id for item in context.by_doc_type["过程流程图"]], [frozen])
         self.assertEqual([item.audit_id for item in context.by_doc_type["过程失效模式及后果分析"]], [fallback])
         self.assertNotIn("控制计划", context.by_doc_type)

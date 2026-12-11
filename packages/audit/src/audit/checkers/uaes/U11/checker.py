@@ -131,7 +131,9 @@ def required_columns(doc: Original, batch: GroupContextInput) -> PreparedProof:
             if unsure:
                 point_id = f"{prefix}:ambiguous-column"
                 question = f"{where}未能对应{'、'.join(missing)}；表头中的“{'”“'.join(unsure)}”能否算作该字段，需人工裁定"
-                outcomes.append(Undetermined(gap=RuleGap(point_id=point_id, rule_quote=_AMBIGUOUS_COLUMN, question=question, sources=sources)) if sources else _gap(point_id, CHANGE, question))
+                outcomes.append(
+                    Undetermined(gap=RuleGap(mode="review", point_id=point_id, rule_quote=_AMBIGUOUS_COLUMN, question=question, sources=sources)) if sources else _gap(point_id, CHANGE, question)
+                )
                 continue
             header_scope = sources or history.inspected(header.sheet, header.row, header.end_row)
             outcomes.extend(_defect(f"{prefix}:column:{name}", _CHANGE_COLUMNS[name], f"表头没有“{name}”列", _CHANGE_RULE, header_scope) for name in missing)

@@ -45,10 +45,13 @@ def read_part_number_keys(
     ws: Worksheet,
     note_cell: Callable[[str, int, int], None] | None = None,
     note_change_level: Callable[[str, str], None] | None = None,
+    *,
+    header_end: int | None = None,
 ) -> list[str]:
     """Read the value belonging to a part-number label, without diagonal scans."""
     values = []
-    for row in ws.iter_rows(max_row=min(ws.max_row, 15), max_col=min(ws.max_column, 40)):
+    last = ws.max_row if header_end is None else min(ws.max_row, header_end)
+    for row in ws.iter_rows(max_row=min(last, 15) if header_end is None else last, max_col=min(ws.max_column, 40)):
         for cell in row:
             if cell.value is None:
                 continue
@@ -66,7 +69,7 @@ def read_part_number_keys(
                 below = merged.max_row + 1 if merged else cell.row + 1
                 directions = (
                     ((cell.row, col) for col in range(right, min(ws.max_column, right + 9) + 1)),
-                    ((number, cell.column) for number in range(below, min(ws.max_row, below + 2) + 1)),
+                    ((number, cell.column) for number in range(below, min(last, below + 2) + 1)),
                 )
                 for positions in directions:
                     for number, column in positions:

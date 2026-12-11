@@ -15,7 +15,7 @@ from audit.contracts import AuditInput, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.engine.runtime import bind_runtime
 from audit.models import ExcelCell
-from audit.proofs import ConflictDefect, SupplyDefect, TargetDefect, UnreadGap
+from audit.proofs import RuleGap, ScopeDefect, TargetDefect, UnreadGap
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from documents.contracts import ConversionArtifact
 from documents.original import Original
@@ -126,7 +126,7 @@ def save(book: Workbook, path: Path) -> Path:
     return path
 
 
-def verify(tmp_path, identifier, book, *, related=None, unavailable=False, frozen_text=None):
+def verify(tmp_path, identifier, book, *, related=None, role="过程流程图", unavailable=False, frozen_text=None, host_error=None):
     leaf, _, number = identifier.partition(":")
     check = getattr(MODULES[leaf], f"clause_{number}")
     assert check.identifier == identifier
@@ -136,20 +136,20 @@ def verify(tmp_path, identifier, book, *, related=None, unavailable=False, froze
     batch = GroupContextInput(rules_by_id={"target": RuleInput(rule_id="frozen", rules=[{"id": identifier, "rule_to_check": text}])})
     paths = {"target": target.path}
     if related is not None:
-        paths["reference"] = save(related, tmp_path / "reference.xlsx")
+        paths["reference"] = related if isinstance(related, Path) else save(related, tmp_path / "reference.xlsx")
         peer = AuditInput(audit_id="reference", file_url=str(paths["reference"]))
-        batch.by_doc_type["过程流程图"] = [peer]
+        batch.by_doc_type[role] = [peer]
         batch.by_audit_id["reference"] = peer
     if unavailable:
         batch.unavailable_files["reference"] = "过程流程图"
     result = check(target, batch)
-    if unavailable:
-        assert result.status == "ERR" and result.proof is None
+    if result.status == "ERR":
+        assert unavailable and result.proof is None
         return result
     proof = result.proof
     assert proof is not None
     validated = ProofChecker.verify_clause_proof(proof, target_version="target", allowed_versions=paths, rule_text=text, text_reader=_proof_text_reader(paths), field_criteria=check.field_criteria)
-    assert validated.ok, validated.errors
+    assert validated.errors == ((host_error,) if host_error else ())
     return proof
 
 
@@ -158,9 +158,7 @@ def verify(tmp_path, identifier, book, *, related=None, unavailable=False, froze
     [
         ("L07:1", "B5", "NA"),
         ("L07:2", "B6", "2024.1.2"),
-        ("L07:3", "A10", "检验"),
         ("L07:4", "C10", "主机厂安装"),
-        ("L07:5", "B10", "Z"),
         ("L07:6", "E10", 100),
         ("L07:7", "F10", "目视（4） 2、抽样"),
         ("L08:1", "B1", "☑试生产 □生产"),
@@ -182,19 +180,14 @@ def verify(tmp_path, identifier, book, *, related=None, unavailable=False, froze
 )
 def test_proofs_for_all_clauses(tmp_path, identifier, cell, bad_value):
     book = BOOKS[identifier.partition(":")[0]]()
-    related = identifier in ("L07:3", "L07:5")
-    good = verify(tmp_path, identifier, book, related=flow_book() if related else None)
+    good = verify(tmp_path, identifier, book)
     assert good.status == "PASS", good.derive_reason()
 
     book = BOOKS[identifier.partition(":")[0]]()
     book.active[cell] = bad_value
-    proof = verify(tmp_path, identifier, book, related=flow_book() if related else None)
+    proof = verify(tmp_path, identifier, book)
     assert proof.status == "NG", proof.derive_reason()
     assert proof.proof_points()
-    if related:
-        assert {source.file_version_id for source in proof.cited_sources()} == {"target", "reference"}
-    if identifier == "L07:5":
-        assert any(isinstance(point, ConflictDefect) for point in proof.proof_points())
 
 
 @pytest.mark.parametrize(("identifier", "description", "rating", "correct"), [("L07:6", "D", "E", 6), ("L07:7", "F", "G", 4)])
@@ -232,17 +225,143 @@ def test_lowercase_na_fails_at_the_classification_cell(tmp_path):
 
 
 @pytest.mark.parametrize("identifier", ["L07:3", "L07:5"])
-def test_flow_file_availability(tmp_path, identifier):
-    proof = verify(tmp_path, identifier, pfmea_book())
-    assert isinstance(proof.proof_points()[0], SupplyDefect)
-    result = verify(tmp_path, identifier, pfmea_book(), unavailable=True)
-    assert result.diagnostic_points[0].kind == "execution_failed"
+@pytest.mark.parametrize("related", [False, True])
+@pytest.mark.parametrize("changed", [False, True])
+def test_pfmea_flow_comparison_requires_manual_review_in_either_workbook(tmp_path, identifier, related, changed):
+    book, flow = pfmea_book(), flow_book()
+    if changed:
+        book.active["A10" if identifier == "L07:3" else "B10"] = "其他"
+    if not related:
+        sheet = book.create_sheet(flow.active.title)
+        for row in flow.active.values:
+            sheet.append(row)
+    proof = verify(tmp_path, identifier, book, related=flow if related else None)
+    (gap,) = proof.proof_points()
+    assert proof.status == "UNABLE" and isinstance(gap, RuleGap) and gap.mode == "review"
+    assert gap.rule_quote == "找到过程流程图表时，两表内容的比对目前不能自动完成，判为无法判断，转人工"
+    assert all(field in gap.question for field in (("工序名称", "过程步骤") if identifier == "L07:3" else ("特性类别", "工序名称", "过程步骤", "特殊特性")))
+    versions = {"target", "reference"} if related else {"target"}
+    assert {source.file_version_id for source in gap.sources} == versions
+    assert {source.excerpt for source in gap.sources} == ({"过程步骤", "工序号", "工序名称"} if identifier == "L07:3" else {"过程步骤", "特殊特性", "工序号", "工序名称", "特性类别"})
 
+
+@pytest.mark.parametrize("identifier", ["L07:3", "L07:5"])
+def test_flow_sheet_availability_and_visibility(tmp_path, identifier):
+    missing = verify(tmp_path, identifier, pfmea_book()).proof_points()
+    assert len(missing) == 1 and isinstance(missing[0], ScopeDefect) and "可见" in missing[0].requirement
+    unavailable = verify(tmp_path, identifier, pfmea_book(), unavailable=True)
+    assert unavailable.diagnostic_points[0].kind == "execution_failed"
+
+    flow = flow_book()
+    flow.create_sheet("概况")
+    flow.active.sheet_state = "hidden"
+    missing = verify(tmp_path, identifier, pfmea_book(), related=flow).proof_points()
+    assert len(missing) == 1 and isinstance(missing[0], ScopeDefect)
+    assert {s.file_version_id for s in missing[0].sources} == {"target", "reference"}
+
+    flow = flow_book()
+    flow.active.title = "Operation flow V2"
+    proof = verify(tmp_path, identifier, pfmea_book(), related=flow, role="未知")
+    assert proof.status == "UNABLE" and isinstance(proof.proof_points()[0], RuleGap)
+
+
+@pytest.mark.parametrize("file", ["target", "reference"])
+def test_flow_structural_defect_remains_with_its_own_original(tmp_path, file):
+    book, flow = pfmea_book(), flow_book()
+    if file == "target":
+        book.active["B9"] = "备注"
+    else:
+        flow.active["E9"] = flow.active["G9"] = "备注"
+    proof = verify(tmp_path, "L07:5", book, related=flow)
+    (defect,) = proof.proof_points()
+    assert proof.status == "NG" and isinstance(defect, ScopeDefect)
+    assert {s.file_version_id for s in defect.sources} == {file}
+    assert ("特殊特性" if file == "target" else "特性类别") in defect.observation
+
+
+@pytest.mark.parametrize("identifier", ["L07:3", "L07:5"])
+def test_manual_comparison_requires_the_frozen_referral_text(tmp_path, identifier):
+    verify(tmp_path, identifier, pfmea_book(), related=flow_book(), frozen_text="应核对 PFMEA 的步骤与过程流程图的工序。", host_error="rule_quote_not_in_clause")
+
+
+def test_missing_pfmea_and_flow_sheet_have_independent_findings(tmp_path):
+    proof = verify(tmp_path, "L07:3", Workbook())
+    assert proof.status == "NG"
+    assert {point.point_id for point in proof.proof_points()} == {"PFMEA表", "过程流程图表"}
+
+
+@pytest.mark.parametrize("identifier", ["L07:3", "L07:5"])
+def test_unnamed_pfmea_is_identified_from_distinct_written_headers_anywhere_in_the_sheet(tmp_path, identifier):
     book = pfmea_book()
-    book.create_sheet("过程流程图").append(["工序号", "工序名称", "特性类别"])
-    proof = verify(tmp_path, identifier, book)
+    sheet = book.active
+    sheet.title = "分析明细"
+    sheet.insert_rows(1, 130)
+    sheet.insert_cols(1, 50)
+    proof = verify(tmp_path, identifier, book, related=flow_book())
+    (gap,) = proof.proof_points()
+    assert isinstance(gap, RuleGap)
+    assert any(source.locator == ExcelCell(sheet="分析明细", cell="AY139") and source.excerpt == "过程步骤" for source in gap.sources)
+
+
+def test_unreadable_flow_cannot_hide_the_missing_pfmea_header(tmp_path):
+    book = pfmea_book()
+    book.active["B9"] = "备注"
+    proof = verify(tmp_path, "L07:5", book, unavailable=True)
+    assert proof.status == "NG"
+    assert {type(point) for point in proof.proof_points()} == {ScopeDefect, UnreadGap}
+
+
+def test_unreadable_caption_cannot_prove_the_flow_column_is_missing(tmp_path):
+    flow = flow_book()
+    flow.active["E9"] = '="特性类别"'
+    flow.active["G9"] = "附注"
+    proof = verify(tmp_path, "L07:5", pfmea_book(), related=flow)
+    (gap,) = proof.proof_points()
+    assert proof.status == "UNABLE" and isinstance(gap, UnreadGap)
+    assert {source.file_version_id for source in gap.sources} == {"reference"}
+
+
+@pytest.mark.parametrize(("title", "expected"), [("Process Flow Diagram", "UNABLE"), ("Record", "NG")])
+def test_pdf_flow_table_is_identified_from_its_printed_title(tmp_path, monkeypatch, native_table_pdf, title, expected):
+    path = tmp_path / "reference.pdf"
+    rows = [(title, "", ""), ("工序号", "工序名称", "特性类别"), ("OP10", "装配", "G")]
+    regions = native_table_pdf(path, rows)
+    book = Workbook()
+    book.active.title = "转换结果"
+    for row in rows:
+        book.active.append(row)
+    converted = save(book, tmp_path / "converted.xlsx")
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda *args, **kwargs: ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions}))
+    proof = verify(tmp_path, "L07:5", pfmea_book(), related=path)
+    (point,) = proof.proof_points()
+    assert proof.status == expected
+    if isinstance(point, RuleGap):
+        assert {source.excerpt for source in point.sources if source.file_version_id == "reference"} == {title, "工序号", "工序名称", "特性类别"}
+    else:
+        assert isinstance(point, ScopeDefect)
+        assert any(source.file_version_id == "reference" and source.locator.kind == "pdf_page" for source in point.sources)
+
+
+@pytest.mark.parametrize("printed", [False, True])
+def test_word_flow_title_must_come_from_the_original_table(tmp_path, printed):
+    from docx import Document
+
+    path = tmp_path / "reference.docx"
+    doc = Document()
+    table = doc.add_table(rows=3, cols=3)
+    rows = [("过程流程图" if printed else "编号", "", ""), ("工序号", "工序名称", "特性类别"), ("OP10", "装配", "G")]
+    for row, values in zip(table.rows, rows, strict=True):
+        for cell, text in zip(row.cells, values, strict=True):
+            cell.text = text
+    doc.save(path)
+    proof = verify(tmp_path, "L07:5", pfmea_book(), related=path)
+    (gap,) = proof.proof_points()
     assert proof.status == "UNABLE"
-    assert isinstance(proof.proof_points()[0], UnreadGap)
+    if printed:
+        assert isinstance(gap, RuleGap)
+        assert any(source.locator.kind == "docx_cell" and source.excerpt == "过程流程图" for source in gap.sources)
+    else:
+        assert isinstance(gap, UnreadGap)
 
 
 def test_control_plan_reads_each_merged_operation_row_and_preserves_frozen_quote(tmp_path):
@@ -260,7 +379,7 @@ def test_control_plan_reads_each_merged_operation_row_and_preserves_frozen_quote
     assert point.rule_quote == "供应商应在每道工序填写允许的检查频率。"
 
 
-@pytest.mark.parametrize(("identifier", "sheet", "cell"), [("L07:5", "PFMEA", "B10"), ("L07:2", "PFMEA", "B6"), ("L07:2", "变更履历", "A2")])
+@pytest.mark.parametrize(("identifier", "sheet", "cell"), [("L07:2", "PFMEA", "B6"), ("L07:2", "变更履历", "A2")])
 def test_pfmea_comparison_keeps_an_unread_operand_at_its_original_cell(tmp_path, identifier, sheet, cell):
     from openpyxl.drawing.image import Image
     from PIL import Image as Bitmap
@@ -270,20 +389,9 @@ def test_pfmea_comparison_keeps_an_unread_operand_at_its_original_cell(tmp_path,
     image = tmp_path / "unread.png"
     Bitmap.new("RGB", (8, 8), "black").save(image)
     book[sheet].add_image(Image(image), cell)
-    proof = verify(tmp_path, identifier, book, related=flow_book() if identifier == "L07:5" else None)
+    proof = verify(tmp_path, identifier, book)
     assert proof.status == "UNABLE"
     assert all(isinstance(point, UnreadGap) and any(src.locator == ExcelCell(sheet=sheet, cell=cell) for src in point.sources) for point in proof.proof_points())
-
-
-def test_pfmea_missing_required_mark_is_a_located_blank(tmp_path):
-    book = pfmea_book()
-    book.active["B10"] = None
-    proof = verify(tmp_path, "L07:5", book, related=flow_book())
-    assert proof.status == "NG"
-    for defect in proof.proof_points():
-        assert defect.kind == "scope_defect"
-        assert any(source.file_version_id == "target" and source.locator == ExcelCell(sheet="PFMEA", cell="B10") and source.excerpt == "" for source in defect.sources)
-        assert any(source.file_version_id == "reference" and "G" in source.excerpt for source in defect.sources)
 
 
 def test_flow_reports_a_missing_connector_only_when_drawing_is_readable(tmp_path):

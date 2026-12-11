@@ -10,7 +10,7 @@ from typing import Annotated, Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from audit.fact_questions import FactQuestion
-from audit.kinds import PpapDocumentType
+from audit.kinds import PpapDocumentType, unidentified_type
 from audit.models import EvidenceSource as EvidenceSource
 from audit.models import _Text
 from audit.proofs import ClauseProof, FactEvaluation, RuleGap
@@ -82,7 +82,7 @@ class GroupContextInput(BaseModel):
 
     def get_files_by_type(self, doc_type: PpapDocumentType | str) -> List[AuditInput]:
         key = self._doc_type_key(doc_type)
-        if any(kind is None or kind == key for kind in self.unavailable_files.values()):
+        if any(unidentified_type(kind) or kind == key for kind in self.unavailable_files.values()):
             raise UnavailableSourceError("本轮冻结关联资料无法读取，不能完成本项核对。")
         return self.by_doc_type.get(key, [])
 
@@ -307,7 +307,7 @@ def proof_result_fields(proof: ClauseProof, *, source_format: str, clause_id: st
     kinds = {source.kind for source in sources}
     scope = proof.scope
     checks_performed = len(sources) if sources else (0 if proof.status in {"PASS", "NG", "NA"} else None)
-    clarifications = [point.to_clarification_candidate(clause_id=clause_id) for point in proof.proof_points() if isinstance(point, RuleGap)] if clause_id else []
+    clarifications = [point.to_clarification_candidate(clause_id=clause_id) for point in proof.proof_points() if clause_id and isinstance(point, RuleGap) and point.mode == "clarify"]
     evidence = (
         {
             "required": "structure_or_visual",

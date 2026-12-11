@@ -227,8 +227,8 @@ def clause_6(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
                 return proof.finish()
             if not part_identity(proof, reference, (plan_ws,), (flow_ws,)):
                 return proof.finish()
-            flow = cross_rows(reference, FLOW_FIELDS, _OPERATION_FIELDS)
-            plan = cross_rows(carrier, CP_FIELDS, _OPERATION_FIELDS)
+            flow = cross_rows(reference, FLOW_FIELDS, _OPERATION_FIELDS, sheets=(flow_ws,))
+            plan = cross_rows(carrier, CP_FIELDS, _OPERATION_FIELDS, sheets=(plan_ws,))
             valid_flow = require_cross_rows(proof, flow, "过程流程图", reference)
             valid_plan = require_cross_rows(proof, plan, "控制计划", carrier)
             if valid_flow and valid_plan:
@@ -237,14 +237,22 @@ def clause_6(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
 
 
 def _compare_operations(proof: Proof, flow: Rows, plan: Rows) -> None:
-    operations = {operation_key(row): row for row in plan.rows if operation_label(row) and not is_cp_operation_header(row)}
+    operations = {operation_key(row) for row in plan.rows if operation_label(row) and not is_cp_operation_header(row)}
     flow_operations = {operation_key(row): row for row in flow.rows if operation_label(row) and not is_flow_header(row)}
     if not operations or not flow_operations:
         if not plan.unread and not flow.unread:
             proof.miss("过程流程图或控制计划未提取到有效工序数据", *cross_witnesses(flow, plan))
         return
-    for (number, name), row in flow_operations.items():
-        if name and any((not number or not cp_number or number == cp_number) and (name in cp_name or cp_name in name) for cp_number, cp_name in operations if cp_name):
+    for (number, name, label), row in flow_operations.items():
+        if not name:
+            found = any(number and number == cp_number for cp_number, _, _ in operations)
+        else:
+            found = any(
+                (not number or not cp_number or number == cp_number) and (label in cp_label or cp_label in label) and (name in cp_name or cp_name in name)
+                for cp_number, cp_name, cp_label in operations
+                if cp_name
+            )
+        if found:
             continue
         if not plan.unread and not any(item.unread for item in row.fields.values()):
             proof.miss(f"PFD 工序在控制计划中未找到对应：{operation_label(row)}", *row.sources(*_OPERATION_FIELDS), *plan.sources)
@@ -265,8 +273,8 @@ def _pfmea_comparison(proof: Proof, batch: GroupContextInput, *, measures: bool)
             proof.miss("缺少PFMEA，请补充" if pfmea_ws is None else "缺少控制计划，请补充", file_source(reference))
             return proof.finish()
         aliases = PFMEA_MEASURE_FIELDS if measures else {**CP_PFMEA_FIELDS, "special_char": ["特殊特性", "Special Characteristic"]}
-        pfmea = cross_rows(reference, aliases, ("process_step",), sheets=(pfmea_ws,) if measures and pfmea_ws is not None else None)
-        plan = cross_rows(carrier, CP_FIELDS, _OPERATION_FIELDS, sheets=(plan_ws,) if measures and plan_ws is not None else None)
+        pfmea = cross_rows(reference, aliases, ("process_step",), sheets=(pfmea_ws,) if pfmea_ws is not None else None)
+        plan = cross_rows(carrier, CP_FIELDS, _OPERATION_FIELDS, sheets=(plan_ws,) if plan_ws is not None else None)
         valid_pfmea = require_cross_rows(proof, pfmea, "PFMEA", reference)
         valid_plan = require_cross_rows(proof, plan, "控制计划", carrier)
         if not valid_pfmea or not valid_plan:

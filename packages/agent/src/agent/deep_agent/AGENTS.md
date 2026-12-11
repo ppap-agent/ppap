@@ -44,7 +44,7 @@
 
 - `{"kind":"undetermined","gap":{…}}` 给出无法判断的原因。每个 `gap` 带唯一的 `point_id`，以及以下一种 `kind`。
   - `unread_gap` 给出未能读取的 `scope_label`、`reason` 和可定位的 `sources`。
-  - `rule_gap` 给出 `rule_quote`、待澄清的 `question` 和已读到的 `sources`。
+  - `rule_gap` 引用冻结条文 `rule_quote` 和原件 `sources`。程序按条文将本件交人工核对时，保留其 `mode="review"`、核对问题和原件位置。条文本身缺少判准时用 `mode="clarify"`，写明需规则负责人回答的 `question`。
   - `blocked_gap` 沿用程序证明中已声明的同轮前提，包括 `dependency_clause_id`、`dependency_point_id` 和关联 `sources`。
 
 有缺陷得 NG。没有缺陷但有缺口得 UNABLE。全部要点不适用得 NA。其余已证明满足的情况得 PASS。若附 `scope`，计数须与冻结范围及本次已经证明的检查点相符。消除某个未读项须提交该项在原件上的见证。原程序只查了两道工序中的一道时，重复提交这一道的读数仍为待审核。
