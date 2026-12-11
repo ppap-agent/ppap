@@ -2351,14 +2351,22 @@ export interface components {
             dependency_point_id?: string;
             /** Dependency Resolved */
             dependency_resolved?: boolean;
+            /** Fix */
+            fix: string;
             /** Instruction */
             instruction: string;
             /** Kind */
             kind: string;
+            /** Missing Document */
+            missing_document?: string;
             /** Obligation Key */
             obligation_key?: string[];
+            /** Part Number */
+            part_number?: string;
             /** Point Id */
             point_id: string;
+            /** Problem */
+            problem: string;
             /** Sources */
             sources: components["schemas"]["AuditEvidenceReference"][];
         };
