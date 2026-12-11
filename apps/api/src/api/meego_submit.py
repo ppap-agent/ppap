@@ -78,6 +78,8 @@ def materials_unchanged(client: MeegoClient, user_key: str, materials: Sequence[
             raise ValueError("meego_material_unavailable") from None
         if listed["ended"]:
             raise ValueError("work_item_ended")
+        if not listed["audit_fields_available"]:
+            raise ValueError("audit_fields_unavailable")
         held = {f"{target}/{file['uid']}" for file in listed["files"]} | {f"{target}/{file['uid']}" for file in materials or () if file["reference"]}
         if not source_refs <= held or changed_since(materials, listed["files"], listed["bound_field_keys"]):
             raise ValueError("meego_material_changed")
@@ -192,8 +194,12 @@ class SubmissionPreparer:
         if files is None:
             # What the bound fields hold when preparing starts is what this submission audits.
             bound = self._bound(row)
-            listed = client.work_item_files(user_key, item, bound) if bound else None
-            if listed is None or not listed["bound_field_keys"]:
+            if not bound:
+                self._end(sid, "no_bound_fields")
+            listed = client.work_item_files(user_key, item, bound)
+            if not listed["audit_fields_available"]:
+                self._end(sid, "audit_fields_unavailable")
+            if not listed["bound_field_keys"]:
                 self._end(sid, "no_bound_fields")
             files = [{key: file[key] for key in (*submissions.MATERIAL_KEYS, "content_type")} for file in listed["files"]]
             if all(file["reference"] for file in files):

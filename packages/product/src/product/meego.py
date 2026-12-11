@@ -405,7 +405,9 @@ class MeegoClient:
         ``bound`` is the space's choice per field key: ``{"type_code", "reference"}``. The field decides what a file is,
         so every file carries its field's key and name, the type and whether it is only compared against. Fields come in
         ``bound``'s order, files in the field's. ``bound_field_keys`` are the bound fields this work item type still has
-        as attachment fields. ``others`` counts, without reading any, the files in attachment fields that are neither
+        as attachment fields. An empty field may be absent from the item's values even when the catalogue lists it.
+        ``audit_fields_available`` checks the definitions of fields bound for audit; references are optional.
+        ``others`` counts, without reading any, the files in attachment fields that are neither
         bound nor PPAP's own, so a reviewer is told which fields nobody audited.
         """
         payload = self._post(
@@ -445,7 +447,15 @@ class MeegoClient:
             for value in held.get(key, [])
         ]
         others = [{"field_key": key, "name": str(f.get("field_name") or ""), "count": len(held[key])} for key, f in definitions.items() if key not in bound and not own(f) and held.get(key)]
-        return {"name": str(row.get("name") or ""), "files": files, "bound_field_keys": present, "others": others, "ended": _ended(row.get("work_item_status"))}
+        audit_fields_available = all(key in definitions for key, binding in bound.items() if not binding.get("reference"))
+        return {
+            "name": str(row.get("name") or ""),
+            "files": files,
+            "bound_field_keys": present,
+            "audit_fields_available": audit_fields_available,
+            "others": others,
+            "ended": _ended(row.get("work_item_status")),
+        }
 
     def workflow(self, user_key: str, item: WorkItemRef) -> dict | None:
         """Where the nodes of a node-flow work item stand for this person, and how they connect.

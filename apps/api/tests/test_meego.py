@@ -1298,6 +1298,54 @@ def test_a_submission_the_points_do_not_cover_is_blocked_and_charges_nothing(aut
         assert approved.json()["approvals"] == [] and client.get(APPROVALS, headers=admin).json()["approvals"] == []
 
 
+@pytest.mark.parametrize("when_missing", ["before_submit", "before_prepare", "before_accept"])
+def test_an_unavailable_audited_field_stops_partial_audits_without_charging(auth_store_factory, monkeypatch, when_missing):
+    with NativeSpace(auth_store_factory, monkeypatch) as space:
+        host, client = space.host, space.client
+        empty_field = {"field_key": "field_extra", "field_alias": "", "field_type_key": "multi_file", "field_name": "第二个被审栏"}
+        host.definitions.append(empty_field)
+        space.configure(
+            [
+                {"field_key": "field_files", "type_code": CONTROL_PLAN, "reference": False},
+                {"field_key": "field_extra", "type_code": MATERIAL, "reference": False},
+            ]
+        )
+        admin = space.enter(space.admin_key)
+        supplier = space.enter(space.supplier_key)
+        request_id = str(uuid.uuid4())
+        summary = client.get(ITEM + "/summary", headers=supplier).json()
+        assert summary["can_submit"] and summary["materials"]["count"] == 1
+        if when_missing != "before_submit":
+            assert space.submit(supplier, request_id).status_code == 202
+        if when_missing == "before_accept":
+            space.prepare()
+            assert space.submission(request_id)[0] == "waiting"
+
+        empty_field["is_obsoleted"] = True
+        shown = client.get(ITEM + "/summary", headers=supplier).json()
+        assert not shown["can_submit"] and not shown["can_complete"]
+        assert shown["block"]["code"] == "audit_fields_unavailable" and "空间管理员" in shown["block"]["message"]
+        assert "第二个被审栏" not in shown["block"]["message"]
+        if when_missing == "before_submit":
+            refused = space.submit(supplier, request_id)
+            assert (refused.status_code, refused.json()["error"]) == (409, "audit_fields_unavailable")
+            assert space.submission(request_id) is None
+        else:
+            if when_missing == "before_prepare":
+                space.prepare()
+            else:
+                space.acting(space.admin_key)
+                approved = client.post(APPROVALS, json={"scope": "space"}, headers=admin)
+                assert approved.json()["settled"] == {"accepted": 0, "waiting": 0, "not_accepted": 1}
+            assert space.submission(request_id)[:2] == ("blocked", "audit_fields_unavailable")
+            if when_missing == "before_prepare":
+                assert space.submission(request_id)[2] is None
+        assert space.charged() == (0, [])
+        empty_field["is_obsoleted"] = False
+        space.acting(space.supplier_key)
+        assert client.get(ITEM + "/summary", headers=supplier).json()["can_submit"]
+
+
 def test_a_submission_whose_materials_changed_before_acceptance_is_not_accepted_and_charges_nothing(auth_store_factory, monkeypatch):
     """The round's conclusion speaks for exactly the attachments preparing read: one added (or removed) while the
     submission waits would leave it with no conclusion, so it is not accepted, and the widget says so meanwhile."""

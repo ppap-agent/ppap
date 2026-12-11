@@ -218,6 +218,7 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
     package = adapter.work_item_files(OWNER, ITEM, bound)
     assert package["name"] == "DEMO-0001 示例阀体 PPAP" and package["ended"] is False
     assert package["bound_field_keys"] == ["field_pfd", "field_cp", "field_design"]
+    assert not package["audit_fields_available"]
     assert package["files"] == [
         {
             "uid": "u1",
@@ -246,6 +247,8 @@ def test_only_the_bound_fields_are_read_each_file_as_its_field_s_type_and_the_ot
     assert package["others"] == [{"field_key": "field_tests", "name": "10.2  材料、性能试验结果", "count": 1}, {"field_key": "field_legacy", "name": "PPAP 资料", "count": 2}]
     # Nothing was downloaded: one read of the work item, one of the type's fields.
     assert sorted(request.url.path for request in sent) == ["/open_api/space/field/all", "/open_api/space/work_item/aqp/query"]
+    only_reference_missing = {"field_cp": bound["field_cp"], "field_gone": {"type_code": "图纸", "reference": True}}
+    assert adapter.work_item_files(OWNER, ITEM, only_reference_missing)["audit_fields_available"]
     # Nothing bound: nothing read, every attachment field with files counted.
     unbound = adapter.work_item_files(OWNER, ITEM, {})
     assert (unbound["files"], unbound["bound_field_keys"]) == ([], []) and [other["field_key"] for other in unbound["others"]] == ["field_cp", "field_design", "field_tests", "field_legacy"]

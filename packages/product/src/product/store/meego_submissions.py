@@ -60,6 +60,7 @@ PASSING = frozenset({"符合", "待审核", "人工放行"})
 REASONS = {
     "meego_space_not_configured": "空间管理员还没有为这类工作项设置 PPAP 预审，请联系空间管理员。",
     "no_bound_fields": "空间管理员还没有选定从哪些栏读文件，请联系空间管理员。",
+    "audit_fields_unavailable": "有用于预审的附件栏当前不可用，请联系空间管理员核对「客户与对照表」后再提交。",
     "materials_empty": "要审的栏里还没有文件，请先上传文件。",
     "work_item_audit_in_progress": "这个工作项正在审核，请等结果出来后再提交。",
     "submission_preparing": "上一次提交正在准备，请稍等片刻。",

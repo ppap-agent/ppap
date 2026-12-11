@@ -634,6 +634,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             # Not before the node has started: files put in it then are not kept.
             (state == "unreached", "node_not_started"),
             (seen.settings is None, "meego_space_not_configured"),
+            (not listed["audit_fields_available"], "audit_fields_unavailable"),
             (not listed["bound_field_keys"], "no_bound_fields"),
             (not audited, "materials_empty"),
             (running, "work_item_audit_in_progress"),
@@ -648,13 +649,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         conclusion = (opinion or {}).get("conclusion")
         # The round passed (or was released) and still speaks for these files, yet its node is not handed in:
         # submitting again only completes the node.
-        can_complete = here and handed is not None and handed["handin"] != "done" and submissions.conclusion_stands(handed, round, listed["files"], label, covered)
+        can_complete = here and listed["audit_fields_available"] and handed is not None and handed["handin"] != "done" and submissions.conclusion_stands(handed, round, listed["files"], label, covered)
         # Whoever owns a node that directly follows the node the control sits in may let a round handed in from it
         # through though it did not pass. Read from the workflow now: unreadable, nobody may.
         after = successors(flow, me["key"]) if me is not None else None
         releaser = bool(after) and any(user_key in (flow_node(flow, follower) or {}).get("owners", ()) for follower in after or ())
         releasable = bool(
             here
+            and listed["audit_fields_available"]
             and handed is not None
             and round is not None
             and conclusion == "NG"
