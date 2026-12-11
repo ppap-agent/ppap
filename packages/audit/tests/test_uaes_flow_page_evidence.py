@@ -83,10 +83,10 @@ def test_every_symbol_defect_of_a_chart_is_its_own_point_and_a_fix_clears_only_i
         ["注释Notes", "○加工", "□检验"],
     ]
     result = chart(rows)
-    assert result.status == "NG" and not result.diagnostic_complete, result.suggestions
-    found = {point.sources[0].excerpt: point.point_id.split(":")[0] for point in result.diagnostic_points}
+    assert result.status == "NG" and result.proof.scope.unread, result.suggestions
+    found = {point.sources[0].excerpt: point.point_id.split(":")[0] for point in result.proof.proof_points() if point.kind == "scope_defect"}
     assert found == {"最终检验": "inspection-symbol", "装配": "operation-symbol", "进货检验": "inspection-symbol"}
     rows[2][1] = "○"
     result = chart(rows)
-    assert result.status == "NG" and not result.diagnostic_complete, result.suggestions
-    assert {point.sources[0].excerpt for point in result.diagnostic_points} == {"最终检验", "进货检验"}
+    assert result.status == "NG" and result.proof.scope.unread, result.suggestions
+    assert {point.sources[0].excerpt for point in result.proof.proof_points() if point.kind == "scope_defect"} == {"最终检验", "进货检验"}

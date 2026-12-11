@@ -1,9 +1,13 @@
 """Fresh original files, not archived verdict strings: trace an independent process requirement to its operands."""
 
 import fitz
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U07.checker import compare_row_values, cover_by_identity_and_keys, cover_by_keys, cover_by_number_and_name, require_citation_and_record
 from audit.checkers.uaes.U16.checker import compare_symbols, cover_groups, require_imprint, require_marks_and_legend
 from audit.contracts import AuditInput, GroupContextInput
+from audit.models import FileSpan
+from audit.presets import preset_rule
+from audit.proofs import ClauseProof, ScopeDefect, TargetDefect, UnreadGap, Violated
 from openpyxl import Workbook, load_workbook
 
 
@@ -23,15 +27,30 @@ def batch(path, kind):
     return GroupContextInput(by_audit_id={item.audit_id: item}, by_doc_type={kind: [item]})
 
 
+def _proof(result):
+    proof = result if isinstance(result, ClauseProof) else result.proof
+    assert isinstance(proof, ClauseProof)
+    if not isinstance(result, ClauseProof):
+        assert result.status == proof.status
+        assert tuple(result.evidence.sources) == proof.cited_sources()
+    return proof
+
+
 def points(result):
-    assert result.status == "NG", result.suggestions
-    assert result.diagnostic_points
-    assert all(source in result.evidence.sources for point in result.diagnostic_points for source in point.sources)
-    return result.diagnostic_points
+    proof = _proof(result)
+    assert proof.status == "NG", proof.derive_reason()
+    defects = tuple(outcome.defect for outcome in proof.outcomes if isinstance(outcome, Violated))
+    assert defects
+    return defects
+
+
+def gaps(result):
+    return [point for point in _proof(result).proof_points() if isinstance(point, UnreadGap)]
 
 
 def locs(point):
-    return [{**s.locator.model_dump(mode="json"), "file_version_id": s.file_version_id} for s in point.sources]
+    sources = (point.source,) if isinstance(point, TargetDefect) else point.sources
+    return [{**s.locator.model_dump(mode="json"), "file_version_id": s.file_version_id} for s in sources]
 
 
 def test_citation_and_revision_have_independent_owners(tmp_path):
@@ -61,8 +80,10 @@ def test_pdf_revision_search_of_converted_cells_is_not_a_located_absence(tmp_pat
         doc.save(path)
     result = require_citation_and_record(path)
     # Text outside the converted tables was never searched: the missing citation stays NG but is not located on the page.
-    assert result.status == "NG" and not result.diagnostic_points
-    assert not result.diagnostic_complete
+    revision = next(point for point in points(result) if point.point_id.startswith("revision-record"))
+    assert isinstance(revision, ScopeDefect) and revision.point_id.startswith("revision-record")
+    assert all(site["kind"] != "xlsx_range" and (site["kind"] != "pdf_page" or "region" in site) for site in locs(revision))
+    assert any("表格外" in gap.reason for gap in gaps(result))
 
 
 def test_pdf_examined_range_has_no_site(tmp_path, monkeypatch):
@@ -84,9 +105,13 @@ def test_score_verified_cells_and_distinct_arithmetic_operands(tmp_path):
     path = tmp_path / "s.xlsx"
     head = ["潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "探测\nDetect", "RPN", "建议措施", "责任人/目标完成日期"]
     rows = [head, ["变形", "安全", "偏移", 11, 4, 10, "无探测措施", 1, "改造夹具", "郑 2026-04-30"], ["扭曲", "安全", "错位", 9, 4, 10, "无探测措施", 359, "增加销钉", "郑 2026-04-30"]]
-    first = points(compare_row_values(book(path, "PFMEA A", rows)))
-    limit = next(p for p in first if p.kind == "out_of_range")
-    assert limit.value == 11 and limit.upper == 10 and locs(limit)[0]["cell"] == "D2"
+    result = compare_row_values(book(path, "PFMEA A", rows))
+    rule = next(row for row in preset_rule("UAES", "U07").clauses if row.id == "PFMEA:2")
+    verified = ProofChecker.verify_clause_proof(_proof(result), target_version=path.name, allowed_versions={path.name}, rule_text=rule.text)
+    assert verified.ok, verified.errors
+    first = points(result)
+    limit = next(p for p in first if isinstance(p, TargetDefect))
+    assert limit.expect.value == 11 and limit.expect.upper == 10 and locs(limit)[0]["cell"] == "D2"
     arithmetic = next(p for p in first if p.point_id.startswith("risk-product"))
     assert {site["cell"] for site in locs(arithmetic)} == {"H3", "D3", "E3", "F3"}
     rows[2][7] = 360
@@ -120,12 +145,12 @@ def test_feature_class_is_not_a_defect_owned_by_the_reference_document(tmp_path)
     counterpart = book(tmp_path / "list.xlsx", "特殊特性清单", [part, ["特殊特性名称", "特性值", "特性类别"], ["椭圆度", "3±1", "SC"]])
     (mismatch,) = points(cover_by_identity_and_keys(pf, batch(counterpart, "T12")))
     # Said like the empty or several-row case: which characteristic, what each side marks, and the PFMEA row to mark.
-    assert mismatch.kind == "condition_failed"
+    assert mismatch.kind == "scope_defect"
     assert (mismatch.requirement, mismatch.observation) == ("PFMEA第3行的类别栏标“SC”，与特殊特性清单一致", "特性“椭圆度 3±1”在特殊特性清单标“SC”，PFMEA第3行“椭圆度”的类别栏写的是“CC”")
     assert [(site["sheet"], site["cell"]) for site in locs(mismatch)] == [("特殊特性清单", "C3"), ("PFMEA", "H3"), ("PFMEA", "A3")]
     pg = book(tmp_path / "pg.xlsx", "PGQP1", [part, ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备", "公差"], ["孔深", "SC", "光学仪", "13±1"]])
     (absent,) = points(cover_by_keys(pf, batch(pg, "E12")))
-    assert absent.kind == "condition_failed"
+    assert absent.kind == "scope_defect"
     assert {(site["sheet"], site.get("cell")) for site in locs(absent)[:2]} == {("PGQP1", "A3"), ("PGQP1", "D3")}
     assert all(site["kind"] == "xlsx_range" and site["sheet"] == "PFMEA" for site in locs(absent)[2:])
 
@@ -170,7 +195,7 @@ def test_two_lists_marking_one_characteristic_differently_ask_the_lists_made_one
     second = book(tmp_path / "b.xlsx", "特殊特性清单", [part, ["特殊特性名称", "特性值", "特性类别"], ["1#垂直度", "Φ0.05", "CC"]])
     items = [AuditInput(audit_id=name, file_url=str(path)) for name, path in (("a", first), ("b", second))]
     found = points(cover_by_identity_and_keys(pf, GroupContextInput(by_audit_id={item.audit_id: item for item in items}, by_doc_type={"T12": items})))
-    (point,) = [point for point in found if point.kind == "condition_failed" and "类别" in point.requirement]
+    (point,) = [point for point in found if point.kind == "scope_defect" and "类别" in point.requirement]
     assert point.observation == (
         "名称（不计编号）和规格相同的3行，两份特殊特性清单标的类别不同：《a.xlsx》第3行“1#垂直度 Φ0.05”标“SC”；《a.xlsx》第4行“9#垂直度 Φ0.05”标“CC”；《b.xlsx》第3行“1#垂直度 Φ0.05”标“CC”；"
         "PFMEA第3行“1#垂直度”的类别栏写的是“CC”"
@@ -189,7 +214,7 @@ def test_classes_written_apart_by_a_space_are_two_classes(tmp_path):
     second = book(tmp_path / "b.xlsx", "特殊特性清单", [part, ["特殊特性名称", "特性值", "特性类别"], ["60#同轴度3", "Φ0.08 C-D", "3"]])
     items = [AuditInput(audit_id=name, file_url=str(path)) for name, path in (("a", first), ("b", second))]
     found = points(cover_by_identity_and_keys(pf, GroupContextInput(by_audit_id={item.audit_id: item for item in items}, by_doc_type={"T12": items})))
-    (point,) = [point for point in found if point.kind == "condition_failed" and "类别" in point.requirement]
+    (point,) = [point for point in found if point.kind == "scope_defect" and "类别" in point.requirement]
     assert point.observation == (
         "名称（不计编号）和规格相同的两行，两份特殊特性清单标的类别不同：《a.xlsx》第3行“58#同轴度 Φ0.08 C-D”标“3 5”；《b.xlsx》第3行“60#同轴度3 Φ0.08 C-D”标“3”；"
         "PFMEA第3行“58#同轴度”的类别栏写的是“3 5”"
@@ -213,7 +238,7 @@ def test_rows_of_one_list_asking_the_same_pfmea_rows_for_the_same_class_are_one_
     items = [AuditInput(audit_id=name, file_url=str(path)) for name, path in (("a", first), ("b", second))]
     result = cover_by_identity_and_keys(pf, GroupContextInput(by_audit_id={item.audit_id: item for item in items}, by_doc_type={"T12": items}))
     alike, alone = points(result)
-    assert result.diagnostic_complete is True
+    assert not gaps(result)
     assert alike.observation == (
         "名称（不计编号）和规格相同的4行，两份特殊特性清单标的类别不同：《a.xlsx》第3行“3#粗糙度 Rz25”标“SC”；《a.xlsx》第4行“1#粗糙度 Rz25”标“SC”；"
         "《b.xlsx》第3行“2#粗糙度 Rz25”标“CC”；《b.xlsx》第4行“3#粗糙度 Rz25”标“CC”；PFMEA第3行“2#粗糙度”、第4行“3#粗糙度”的类别栏写的是“CC”"
@@ -231,7 +256,7 @@ def test_two_list_rows_asking_one_pfmea_row_for_one_class_are_one_complete_point
     result = cover_by_identity_and_keys(pf, batch(counterpart, "T12"))
     (point,) = points(result)
     # Both failures are told by the one point: the clause's diagnosis is complete.
-    assert result.diagnostic_complete is True
+    assert not gaps(result)
     assert point.observation == "特性“93#粗糙度 Ra1.6”、“91#粗糙度 Ra1.6”在特殊特性清单标“SC”，PFMEA第3行“粗糙度”的类别栏写的是“CC”"
     assert point.requirement == "PFMEA第3行的类别栏标“SC”，与特殊特性清单一致"
 
@@ -301,21 +326,24 @@ def test_flow_feature_quote_starts_at_the_label(tmp_path):
     assert feature.observation == "特性栏写有“…关键特性：外径”，没有 CC、SC、YC、YS、★、◆ 符号"
 
 
-def test_flow_stamp_unread_by_the_image_reader_presumes_no_stamp(tmp_path, monkeypatch):
+def test_flow_stamp_unread_by_the_image_reader_has_an_illegibility_defect(tmp_path, monkeypatch):
     from audit.clauses import ng
 
     monkeypatch.setattr("audit.checker_lib.uaes.flowchart.carries_pictures", lambda _path: True)
     monkeypatch.setattr("audit.checkers.uaes.U16.checker.controlled_stamp", lambda *_a, **_k: ng("原件上的受控章无法辨识，判不通过，请人工复核。", None))
     result = require_imprint(book(tmp_path / "logo.xlsx", "过程流程图", [["STP工序号", "过程描述"], ["10", "压接"]]))
-    assert result.status == "NG" and not result.diagnostic_points
-    assert result.suggestions == "图像识读未能看清原件上是否有受控章及章内文字，按无法辨识判不通过，请人工复核。"
+    (imprint,) = points(result)
+    assert isinstance(imprint, ScopeDefect) and imprint.point_id.startswith("unreadable-imprint")
+    assert isinstance(imprint.sources[0].locator, FileSpan)
+    assert "图像识读未能看清原件上是否有受控章及章内文字，按无法辨识判不通过，请人工复核。" in result.suggestions
+    assert gaps(result)
 
 
 def test_flow_without_pictures_or_controlled_words_keeps_the_stamp_diagnosis_open(tmp_path):
     # Shapes and text boxes of the drawing layer are not all read: NG stands, but nothing is said of them.
     result = require_imprint(book(tmp_path / "plain.xlsx", "过程流程图", [["STP工序号", "过程描述"], ["10", "压接"]]))
     (point,) = points(result)
-    assert point.observation == "单元格里没有“受控”字样，文件里也没有图片" and result.diagnostic_complete is False
+    assert point.observation == "单元格里没有“受控”字样，文件里也没有图片" and gaps(result)
     assert "绘图层" not in result.suggestions
 
 
@@ -329,12 +357,11 @@ def test_flow_marks_failure_asks_for_no_further_reading(tmp_path, monkeypatch):
     rows = [["STP工序号", "加工", "过程描述\nProcess description", "产品特性"], ["10", "○", "压接", "关键特性：耐压值"], ["注释Notes", "SC 特殊特性"]]
     result = require_marks_and_legend(book(tmp_path / "native.xlsx", "过程流程图", rows))
     assert {p.point_id.split(":")[0] for p in points(result)} == {"key-operation", "feature-classification"}
-    assert result.diagnostic_complete is False
-    assert result.suggestions == (
-        "过程流程图“过程流程图”工序行的工序号至过程描述各栏未见 K、★、◆ 标记，"
-        "工序号和过程描述栏的单元格样式（整格字体、填充、边框）中未见只用在部分工序上的加粗、底色或虚框，第1项不满足；"
-        "“过程流程图”第2行特性栏写有“关键特性：耐压值”，未见 CC、SC、YC、YS、★、◆ 类别符号；图例不能代替本行标注。"
-    )
+    assert gaps(result)
+    key, feature = points(result)
+    assert "工序行的工序号至过程描述各栏没有 K、★、◆ 标记" in key.observation
+    assert feature.observation == "特性栏写有“关键特性：耐压值”，没有 CC、SC、YC、YS、★、◆ 符号"
+    assert [gap.scope_label for gap in gaps(result)] == ["图例或注释"]
 
 
 def test_flow_marks_failure_reads_no_batch_drawings(tmp_path, monkeypatch):
@@ -349,7 +376,7 @@ def test_flow_marks_failure_reads_no_batch_drawings(tmp_path, monkeypatch):
     plan = book(tmp_path / "plan.xlsx", "控制计划", [["零件号", "P-943"]])
     result = require_marks_and_legend(book(tmp_path / "native.xlsx", "过程流程图", rows), batch(plan, "控制计划"))
     assert [p.point_id.split(":")[0] for p in points(result)] == ["key-operation"]
-    assert result.diagnostic_complete is False
+    assert gaps(result)
 
 
 def test_flow_feature_row_under_a_picture_keeps_the_diagnosis_open(tmp_path):
@@ -370,7 +397,7 @@ def test_flow_feature_row_under_a_picture_keeps_the_diagnosis_open(tmp_path):
     workbook.save(path)
     result = require_marks_and_legend(path)
     assert [p.point_id.split(":")[0] for p in points(result)] == ["feature-classification"]
-    assert result.diagnostic_complete is False
+    assert gaps(result)
 
 
 def test_flow_symbols_proved_on_one_sheet_read_no_other_files_for_the_next(tmp_path, monkeypatch):
@@ -390,7 +417,7 @@ def test_flow_symbols_proved_on_one_sheet_read_no_other_files_for_the_next(tmp_p
     workbook.save(path)
     result = compare_symbols(path)
     assert [p.point_id.split(":")[0] for p in points(result)] == ["operation-symbol"]
-    assert result.diagnostic_complete is False
+    assert gaps(result)
 
 
 def test_flow_symbols_proved_on_a_later_sheet_read_no_other_files_for_an_earlier_one(tmp_path, monkeypatch):
@@ -410,7 +437,7 @@ def test_flow_symbols_proved_on_a_later_sheet_read_no_other_files_for_an_earlier
     workbook.save(path)
     result = compare_symbols(path)
     assert [p.point_id.split(":")[0] for p in points(result)] == ["operation-symbol"]
-    assert result.diagnostic_complete is False
+    assert gaps(result)
 
 
 def test_flow_symbol_conflict_reads_no_other_files_for_a_test_station(tmp_path, monkeypatch):
@@ -424,7 +451,7 @@ def test_flow_symbol_conflict_reads_no_other_files_for_a_test_station(tmp_path, 
     result = compare_symbols(book(tmp_path / "conflict.xlsx", "过程流程图", rows))
     assert result.status == "NG"
     assert [p.point_id.split(":")[0] for p in points(result)] == ["activity-symbol"]
-    assert result.diagnostic_complete is False
+    assert gaps(result)
 
 
 def test_flow_bold_on_every_operation_is_not_said_absent(tmp_path):
@@ -448,7 +475,7 @@ def test_flow_key_operation_claims_only_the_columns_read(tmp_path):
     rows = [head, ["10", "○", "压接", "K", None, None, None], ["20", "○", "装配", None, None, None, None], ["注释Notes", "K 关键工序"]]
     result = require_marks_and_legend(book(tmp_path / "key.xlsx", "过程流程图", rows))
     (point,) = points(result)
-    assert point.point_id.startswith("key-operation") and result.diagnostic_complete is False
+    assert point.point_id.startswith("key-operation") and gaps(result)
     assert [(s["start"], s["end"]) for s in locs(point)] == [("A2", "C3"), ("G2", "G3")]
     assert "全部" not in result.suggestions and "工序号至过程描述各栏及标识栏" in point.observation
 
@@ -466,12 +493,12 @@ def test_flow_symbols_claim_only_the_lanes_read(tmp_path):
     result = compare_symbols(book(tmp_path / "right.xlsx", "过程流程图", rows))
     found = [p for p in points(result) if p.point_id.startswith("operation-symbol")]
     assert found and all(p.observation == "本工序的“分类”栏没有过程分类符号" for p in found)
-    assert result.diagnostic_complete is False
+    assert gaps(result)
     rows = [["STP工序号", "符号", "过程描述\nProcess description", "检验"], ["10", "○", "压接", None], ["20", "○", "最终检验", "□"], ["注释Notes", "○加工", "□检验"]]
     result = compare_symbols(book(tmp_path / "inspect.xlsx", "过程流程图", rows))
     (inspection,) = [p for p in points(result) if p.point_id.startswith("inspection-symbol")]
     # The observation names the lane read, not the "检验" lane right of the description.
-    assert inspection.observation.startswith("本工序“符号”栏标的是") and result.diagnostic_complete is False
+    assert inspection.observation.startswith("本工序“符号”栏标的是") and gaps(result)
 
 
 def test_flow_comparison_anchors_the_operation_and_legend(tmp_path):
@@ -491,7 +518,7 @@ def test_flow_code_list_fails_item_one_only(tmp_path):
     result = compare_symbols(book(tmp_path / "codes.xlsx", "过程流程图", rows))
     assert [p.point_id.split(":")[0] for p in points(result)] == ["classification-graphics"]
     # Items 2 to 4 were not checked on a text list: the one finding is not the whole diagnosis.
-    assert not result.diagnostic_complete
+    assert gaps(result)
 
 
 def test_flow_column_graphics_are_not_read_as_classification(tmp_path):
@@ -534,12 +561,15 @@ def test_flow_pass_names_the_lanes_read(tmp_path):
     assert "工序号与过程描述之间" not in result.suggestions and "“过程分类代码”栏的符号均有图例定义" in result.suggestions
 
 
-def test_flow_undefined_symbol_is_not_located(tmp_path):
+def test_flow_undefined_symbol_cites_the_operation_and_read_legend(tmp_path):
     # The legend reader holds two written forms only, so "not defined in the legend" stays NG but is not located.
     rows = [["STP工序号", "加工", "检验", "过程描述\nProcess description"], ["10", "◇", None, "最终检验"], ["20", "○", None, "压接"], ["注释Notes", "○加工", "□检验"]]
     result = compare_symbols(book(tmp_path / "undefined.xlsx", "过程流程图", rows))
     assert result.status == "NG" and "◇" in result.suggestions
-    assert not result.diagnostic_points and result.diagnostic_complete is False
+    (undefined,) = points(result)
+    assert isinstance(undefined, ScopeDefect) and undefined.point_id.startswith("undefined-symbol:◇")
+    assert locs(undefined)[0]["cell"] == "B2"
+    assert any("两个文字形式" in gap.reason for gap in gaps(result))
 
 
 def test_closed_scope_exposes_each_missing_node_not_the_last_good_row(tmp_path):
@@ -547,7 +577,7 @@ def test_closed_scope_exposes_each_missing_node_not_the_last_good_row(tmp_path):
     rows = [["来料免检"], ["发运免检"], ["拟设置异常处理工序"]]
     result = cover_groups(book(path, "提交说明", rows))
     assert {p.point_id for p in points(result)} == {"node:异常处理", "node:成品仓储与交付"}
-    assert all(locs(p) == [{"kind": "xlsx_range", "sheet": "提交说明", "start": "A1", "end": "A3", "file_version_id": path.name}] for p in result.diagnostic_points)
+    assert all(locs(p) == [{"kind": "xlsx_range", "sheet": "提交说明", "start": "A1", "end": "A3", "file_version_id": path.name}] for p in points(result))
     rows.append(["无独立成品仓储段"])
     assert [p.point_id for p in points(cover_groups(book(path, "提交说明", rows)))] == ["node:异常处理"]
 
@@ -566,7 +596,7 @@ def test_unseen_imprint_is_not_a_closed_page_search(tmp_path, monkeypatch):
         return require_imprint(path)
 
     open_result = run()
-    assert open_result.status == "UNABLE" and not any(p.kind == "condition_failed" for p in open_result.diagnostic_points)
+    assert open_result.status == "UNABLE" and not any(p.kind == "scope_defect" for p in _proof(open_result).proof_points())
     receipts[1] = True
     (imprint,) = points(run())
     assert {s["page"] for s in locs(imprint)} == {1, 2}
@@ -599,7 +629,7 @@ def test_early_numeric_failure_does_not_claim_the_deferred_description_was_check
     rows = [["潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "RPN"], ["变形", "乘员受伤", "偏移", 5, 4, 4, 79]]
     result = compare_row_values(book(tmp_path / "risk.xlsx", "PFMEA", rows))
     (arithmetic,) = points(result)
-    assert arithmetic.point_id.startswith("risk-product") and not result.diagnostic_complete
+    assert arithmetic.point_id.startswith("risk-product") and gaps(result)
 
 
 def test_missing_classification_requires_fully_identified_header_not_a_table_lookup_miss(tmp_path):
@@ -607,13 +637,16 @@ def test_missing_classification_requires_fully_identified_header_not_a_table_loo
     rows = [["潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度"], ["变形", "偏移", 5, 4, 6]]
     result = cover_by_identity_and_keys(book(path, "PFMEA", rows))
     (missing,) = points(result)
-    assert missing.kind == "condition_failed" and missing.point_id.startswith("classification-column")
+    assert missing.kind == "scope_defect" and missing.point_id.startswith("classification-column")
     assert [(s["sheet"], s["start"], s["end"]) for s in locs(missing)] == [("PFMEA", "A1", "E1")]
-    assert not result.diagnostic_complete  # The cross-file comparisons have not run.
+    assert gaps(result)  # The cross-file comparisons have not run.
     rows[0].append("本厂缩写未确认")
     rows[1].append("△")
     result = cover_by_identity_and_keys(book(path, "PFMEA", rows))
-    assert result.status == "NG" and not result.diagnostic_points and not result.diagnostic_complete
+    (missing,) = points(result)
+    assert isinstance(missing, ScopeDefect) and missing.point_id.startswith("classification-column")
+    assert [site["cell"] for site in locs(missing)] == ["A1", "B1", "C1", "D1", "E1"]
+    assert any("表头字段用途未确认" in gap.reason for gap in gaps(result))
 
 
 def test_first_unmarked_numbered_name_proves_the_omission(tmp_path):
@@ -651,7 +684,7 @@ def test_flow_nodes_read_only_numbered_steps_as_operations(tmp_path):
     rows = [["STP工序号", "加工", "检验", "过程描述\nProcess description"], ["OP10", "○", None, "进货检验"], ["OP20", "○", None, "压接"]]
     rows += [["30A", "○", None, "返工"], ["OP40", "○", None, "出货检验"], ["OP50", "○", None, "成品入库"], ["注释Notes", "○加工", "□检验"]]
     result = cover_groups(book(tmp_path / "op.xlsx", "过程流程图", rows))
-    assert len(points(result)) == 4 and all(p.observation.startswith("流程图没有") for p in result.diagnostic_points)
+    assert len(points(result)) == 4 and all(p.observation.startswith("流程图没有") for p in points(result))
     rows = [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "返工"], ["见附页", "○", "进货检验"], ["30", "○", "出货检验"], ["40", "○", "成品入库"]]
     (point,) = points(cover_groups(book(tmp_path / "unread.xlsx", "过程流程图", rows)))
     assert point.point_id == "node:来料控制"
@@ -676,7 +709,7 @@ def test_a_pictured_history_sheet_keeps_the_citation_and_record_diagnosis_incomp
     result = require_citation_and_record(path)
     assert {p.point_id.split(":")[0] for p in points(result)} == {"lesson-citation", "revision-record"}
     # The history pasted as a picture was not read, so neither absence is claimed as checked everywhere.
-    assert not result.diagnostic_complete
+    assert gaps(result)
 
 
 def test_lesson_citation_names_only_the_rows_outside_the_failure_table(tmp_path):
@@ -698,7 +731,7 @@ def test_flow_nodes_without_a_flow_sheet_claim_no_drawing_layer(tmp_path):
     workbook.active.add_image(Image(tmp_path / "mark.png"), "C2")
     workbook.save(path)
     result = cover_groups(path)
-    assert len(points(result)) == 2 and result.diagnostic_complete is False
+    assert len(points(result)) == 2 and gaps(result)
     assert "绘图层" not in result.suggestions and "已读完各工作表单元格" in result.suggestions
 
 
@@ -715,7 +748,7 @@ def test_flow_table_symbol_conflict_names_the_lane_not_the_activity(tmp_path):
     (conflict,) = [p for p in points(result) if p.point_id.startswith("activity-symbol")]
     assert conflict.observation == "“加工”栏中的工序用了不同符号：□、○" and "活动类别" not in result.suggestions
     # The lane right of the description was not read: the diagnosis is not complete.
-    assert result.diagnostic_complete is False
+    assert gaps(result)
 
 
 def test_flow_nodes_unanchored_text_box_keeps_the_drawing_layer_unclaimed(tmp_path, monkeypatch):
@@ -753,24 +786,31 @@ def test_flow_nodes_unanchored_text_box_keeps_the_drawing_layer_unclaimed(tmp_pa
     monkeypatch.setattr("documents.excel.visual.render_xlsx_pdf", page)
     monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: {"box": None}))
     result = cover_groups(path)
-    assert [p.point_id for p in points(result)] == ["node:异常处理"] and result.diagnostic_complete is False
+    assert [p.point_id for p in points(result)] == ["node:异常处理"] and gaps(result)
     assert "绘图层" not in result.suggestions
     # The unread text box is not counted as text read: only the cells are said.
-    assert result.diagnostic_points[0].observation.startswith("流程图单元格里没有异常处理工序或不合格分支")
+    assert points(result)[0].observation.startswith("流程图单元格里没有异常处理工序或不合格分支")
 
 
 def test_flow_cells_beyond_the_read_extent_are_not_said_read(tmp_path):
-    # "受控" stands past row 10000: the cells read are named by their extent, and no point is located.
+    # The stamp text and numbered storage operation are both outside the read extent.
     path = tmp_path / "long.xlsx"
     workbook = Workbook()
     ws = workbook.active
     ws.title = "过程流程图"
     for row in [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "进货检验"], ["20", "○", "出货检验"]]:
         ws.append(row)
-    ws.cell(11000, 1, "受控")
+    ws.cell(11000, 1, "30")
+    ws.cell(11000, 3, "受控 成品入库")
     workbook.save(path)
     for result in (require_imprint(path), cover_groups(path)):
-        assert result.status == "NG" and not result.diagnostic_points and result.diagnostic_complete is False
+        assert all(isinstance(point, ScopeDefect) and point.scope.is_complete for point in points(result))
+        assert gaps(result)
+        for source in result.evidence.sources:
+            for field in ("cell", "start", "end"):
+                address = getattr(source.locator, field, None)
+                if address:
+                    assert int(address.lstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZ")) <= 10000
         assert "各工作表前10000行、前10000列的单元格" in result.suggestions and "已读完" not in result.suggestions
 
 
@@ -804,8 +844,8 @@ def test_flow_nodes_say_what_was_read_for_them(tmp_path):
     # Without an operation table node names in cells count only as declarations: no operation or annotation is said absent.
     rows = [["序", "内容"], ["10", "进货检验"], ["20", "出货检验"], ["30", "返工"], ["40", "成品入库"]]
     result = cover_groups(book(tmp_path / "flat.xlsx", "Flow", rows))
-    assert len(points(result)) == 4 and result.diagnostic_complete is False
-    assert "对应工序" not in result.suggestions and all(p.observation.startswith("流程图里找不到列有工序号的工序表，") for p in result.diagnostic_points)
+    assert len(points(result)) == 4 and gaps(result)
+    assert "对应工序" not in result.suggestions and all(p.observation.startswith("流程图里找不到列有工序号的工序表，") for p in points(result))
     # With a table, incoming control is read from operation rows only: the note under the table is no operation.
     head = ["STP工序号", "加工", "过程描述\nProcess description"]
     rows = [head, ["10", "○", "压接"], ["20", "○", "返工"], ["30", "○", "出货检验"], ["40", "○", "成品入库"], ["备注", "原材料由来料检验确认"]]
@@ -815,7 +855,7 @@ def test_flow_nodes_say_what_was_read_for_them(tmp_path):
     # The place to add it is the operation rows, step to description.
     assert [loc["start"] + ":" + loc["end"] for loc in locs(point)] == ["A2:C5"]
     # A separate submission note may state the node does not apply; it is not read, so the diagnosis is not complete.
-    assert result.diagnostic_complete is False
+    assert gaps(result)
     # "报废处理" is no whole disposition phrase: the row is said not recognised, not absent.
     rows = [head, ["10", "○", "进货检验"], ["20", "○", "报废处理"], ["30", "○", "出货检验"], ["40", "○", "成品入库"]]
     (point,) = points(cover_groups(book(tmp_path / "scrap.xlsx", "过程流程图", rows)))
@@ -872,7 +912,11 @@ class _PageRead:
         from types import SimpleNamespace
 
         self._pages, self._native = pages, native or {}
-        self.facts = SimpleNamespace(reads=SimpleNamespace(include=lambda _sources: None))
+        self.doc = SimpleNamespace(file_version_id="v1")
+        self.facts = SimpleNamespace(reads=SimpleNamespace(sources=[], include=self._include))
+
+    def _include(self, sources):
+        self.facts.reads.sources.extend(sources)
 
     def native_symbols(self):
         return self._native
@@ -895,11 +939,14 @@ def test_flow_page_symbols_stop_reading_after_a_proved_unmarked_operation():
         raise AssertionError("a proved failure needs no further page transcribed")
 
     result = compare_page_observations(_PageRead(pages))
-    assert result.status == "NG" and result.diagnostic_complete is False
+    assert result.status == "NG" and gaps(result)
     # A later page may name a controlled standard: after the stop "本图自定" is not said.
-    assert "本图自定" not in result.reason
-    # Two unmarked operations on one page locator stay two points.
-    assert len({p.point_id for p in result.diagnostic_points}) == 2
+    assert "本图自定" not in result.derive_reason()
+    # The two operation observations share a page locator and still keep distinct identities.
+    assert len({p.point_id for p in points(result)}) == 2
+    rule = next(row for row in preset_rule("UAES", "U16").clauses if row.id == "PFD:2")
+    verified = ProofChecker.verify_clause_proof(result, target_version="v1", allowed_versions={"v1"}, rule_text=rule.text)
+    assert verified.ok, verified.errors
 
 
 def test_flow_page_tick_without_symbol_is_said_as_read():
@@ -913,9 +960,11 @@ def test_flow_page_tick_without_symbol_is_said_as_read():
         yield page, "第1页"
 
     result = compare_page_observations(_PageRead(pages))
-    # A tick is an accepted form: its unread symbol locates nothing for the supplier to fix.
-    assert result.status == "NG" and not result.diagnostic_points and result.diagnostic_complete is False
-    assert "本工序有勾选或连线，但看不出所勾或所连的分类符号" in result.reason
+    (tick,) = points(result)
+    assert isinstance(tick, ScopeDefect) and tick.point_id.startswith("operation-symbol:10")
+    assert locs(tick) == [{"kind": "pdf_page", "page": 1, "file_version_id": "v1"}]
+    assert tick.sources[0].excerpt == "10 装配"
+    assert gaps(result) and "本工序有勾选或连线，但看不出所勾或所连的分类符号" in result.derive_reason()
 
 
 def test_flow_page_tick_without_symbol_keeps_reading_for_a_located_failure():
@@ -932,7 +981,7 @@ def test_flow_page_tick_without_symbol_keeps_reading_for_a_located_failure():
     # An unread tick proves nothing to fix: the next page is read and its unmarked operation is located.
     result = compare_page_observations(_PageRead(pages))
     assert result.status == "NG"
-    assert [p.point_id.rsplit(":", 1)[0] for p in result.diagnostic_points] == ["operation-symbol:50"]
+    assert [p.point_id.rsplit(":", 1)[0] for p in points(result)] == ["operation-symbol:50"]
 
 
 def test_flow_page_repeated_mark_is_one_point():
@@ -945,7 +994,7 @@ def test_flow_page_repeated_mark_is_one_point():
         yield page, "第1页"
 
     result = compare_page_observations(_PageRead(pages))
-    assert result.status == "NG" and result.reason.count("标注的“Z”") == 1
+    assert result.status == "NG" and result.derive_reason().count("标注的“Z”") == 1
 
 
 def test_flow_page_legend_completed_from_the_text_layer_has_no_page_scope():
@@ -956,9 +1005,11 @@ def test_flow_page_legend_completed_from_the_text_layer_has_no_page_scope():
 
     # The model did not read the legend; the text layer did. "P" is undefined, but no page witnesses the legend read.
     result = compare_page_observations(_PageRead(pages, {1: ({}, {"○": "加工", "□": "检验"})}))
-    assert result.status == "NG" and not any(p.point_id.startswith("undefined-symbol") for p in result.diagnostic_points)
-    # Nor does the reason call the legend whole.
-    assert "完整图例" not in result.reason and "在已读图例中未见定义" in result.reason
+    (undefined,) = points(result)
+    assert isinstance(undefined, ScopeDefect) and undefined.point_id.startswith("undefined-symbol:P:30")
+    assert all(isinstance(source.locator, FileSpan) for source in undefined.sources)
+    assert any("没有与原页区域绑定" in gap.reason for gap in gaps(result))
+    assert "完整图例" not in result.derive_reason() and "在已读图例中未见定义" in result.derive_reason()
 
 
 def test_flow_page_undefined_symbol_leaves_the_diagnosis_open():
@@ -977,8 +1028,8 @@ def test_flow_page_undefined_symbol_leaves_the_diagnosis_open():
 
     # The undefined "☆" is not compared for item 3: once defined it may still differ from another processing symbol.
     result = compare_page_observations(_PageRead(pages))
-    assert result.status == "NG" and [p.point_id.rsplit(":", 1)[0] for p in result.diagnostic_points] == ["undefined-symbol:☆:10"]
-    assert result.diagnostic_complete is False
+    assert result.status == "NG" and [p.point_id.rsplit(":", 1)[0] for p in points(result)] == ["undefined-symbol:☆:10"]
+    assert gaps(result)
 
 
 def test_flow_symbols_say_only_the_lanes_compared(tmp_path, monkeypatch):

@@ -3,10 +3,59 @@
 from pathlib import Path
 
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U05.checker import clause_1, clause_2, clause_4, clause_5
+from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
+from audit.customer_leaves import leaf_rules
+from audit.proofs import BlockedGap, RuleGap, ScopeDefect, SupplyDefect, TargetDefect
 from documents.original import Original
 from openpyxl import Workbook
+
+
+@pytest.fixture(autouse=True)
+def frozen_proofs(monkeypatch):
+    """Every proof a clause here returns passes the host's checks against the frozen rule text, whatever the test asserts."""
+    produce = Clause._proof_result
+
+    def verified(self, proof, *, doc, **kwargs):
+        item = produce(self, proof, doc=doc, **kwargs)
+        text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == self.identifier)
+        versions = {doc.file_version_id, *(source.file_version_id for source in item.proof.cited_sources())}
+        versions.update(version for point in item.proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
+        checked = ProofChecker.verify_clause_proof(item.proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text)
+        assert checked.ok, (self.identifier, checked.errors)
+        assert item.status == item.proof.status
+        return item
+
+    monkeypatch.setattr(Clause, "_proof_result", verified)
+
+
+def test_every_passage_the_checker_quotes_is_in_its_clause():
+    from audit.checkers.uaes.U05 import checker
+
+    text = {rule["id"]: rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"]}
+    quoted = {
+        "MSA:1": ("PLAN_FIELDS", "PLAN_SERIAL", "PLAN_ANALYSIS", "PLAN_COVERAGE", "PLAN_ROWS"),
+        "MSA:2": (
+            *("SUITE_PLAN", "SUITE_REPORT", "MATCH_KEY", "FEATURE_STATED", "REPORT_COUNT", "EVERY_GAUGE"),
+            *("GRR_CONCLUSION", "KAPPA_CONCLUSION", "GRR_LIMIT", "GRR_APPROVAL", "NDC_LIMIT", "KAPPA_LIMIT"),
+        ),
+        "MSA:3": ("PGQP1_PLAN", "KAPPA_FILE"),
+        "MSA:4": ("OUTGOING_KAPPA",),
+        "MSA:5": ("CG_PAIR", "CG_LIMIT", "CG_VALUES", "CG_CONFLICT"),
+        "MSA:6": ("SC_SOURCE", "SC_REPORT", "SC_COVERAGE"),
+    }
+    assert all(getattr(checker, name) in text[clause_id] for clause_id, names in quoted.items() for name in names)
+
+
+def found(result, *kinds):
+    """The points of a result's proof, of the given kinds."""
+    return [point for point in result.proof.proof_points() if not kinds or isinstance(point, kinds)]
+
+
+def supplies(result):
+    return [(need.document, need.part_number) for need in found(result, SupplyDefect)]
 
 
 def source(tmp_path: Path, version, sheets):
@@ -81,7 +130,7 @@ def test_each_plan_has_to_pass_once_when_another_has_no_outgoing_inspection(tmp_
     result = clause_4(target, group(("测量系统分析评价", [target]), ("控制计划", [inactive, active])))
     assert result.status == "NG"
     assert "plan-two.xlsx" in result.suggestions and "plan-one.xlsx" not in result.suggestions
-    assert any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points) and next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "Kappa报告"
+    assert [document for document, _part in supplies(result)] == ["Kappa报告"]
 
 
 @pytest.mark.parametrize("note", [None, "valid", "changed", "corrupt"])
@@ -225,10 +274,7 @@ def test_unread_control_plan_does_not_mask_independent_outgoing_inspection(tmp_p
     assert "计划附件.pdf" in result.suggestions and "reference.pdf" not in result.suggestions
     if expected == "NG":
         assert "出货检验" in result.suggestions
-        assert (
-            any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
-            and next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "Kappa报告"
-        )
+        assert [document for document, _part in supplies(result)] == ["Kappa报告"]
         assert result.evidence and any(e.excerpt == "出货检验" for e in result.evidence.sources)
 
 
@@ -289,21 +335,17 @@ def test_repeated_kappa_gaps_keep_every_location_beyond_the_evidence_budget(tmp_
         ],
     )
     result = clause_4(target, group(("测量系统分析评价", [target]), ("控制计划", [plan])))
-    assert (
-        result.status == "NG"
-        and any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
-        and next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "Kappa报告"
-    )
-    assert next(p.part_number for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == "F123456789"
+    assert result.status == "NG"
+    assert supplies(result) == [("Kappa报告", "F123456789")]
     assert result.suggestions.count("Kappa独立文件") == 1
     assert "“控制计划A”第3–92行（出货检验／人工）" in result.suggestions
     assert "“控制计划B”第3、5行（出货检验／人工）" in result.suggestions
     assert "“控制计划B”第6行（GP12／目视）" in result.suggestions
     assert "“控制计划B”第7行（GP12／目测）" in result.suggestions and "尚不能确定" in result.suggestions
-    # The reason still names earlier rows that the evidence cap has dropped.
-    assert result.evidence and len(result.evidence.sources) == 100
+    # Every row the defect names is cited: the proof keeps all its witnesses, not the first hundred read.
+    assert result.evidence and len(result.evidence.sources) >= 95
     places = {(getattr(src.locator, "sheet", None), getattr(src.locator, "cell", None)) for src in result.evidence.sources}
-    assert ("控制计划A", "B3") not in places and ("控制计划A", "B92") in places
+    assert ("控制计划A", "B3") in places and ("控制计划A", "B92") in places
 
 
 @pytest.mark.parametrize(
@@ -457,7 +499,7 @@ def test_msa_3_and_6_cover_every_pgqp1_entry_not_just_the_read_page(tmp_path, mo
     for entry in (clause_3, clause_6):
         result = entry(target, group(("测量系统分析评价", [target]), ("E12", [plan])))
         assert result.status == ("PASS" if complete else "UNABLE"), result.suggestions
-        assert not any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
+        assert not found(result, SupplyDefect)
         if not complete:
             assert any("第2页未能定位表格" in d.message for d in result.evidence.diagnostics)
 
@@ -832,22 +874,20 @@ def test_mixed_list_requires_a_proven_plan_identity_defect_to_link(tmp_path, fie
     dependent = clause_6(study, batch)
     assert dependent.status == "UNABLE", dependent.suggestions
     if root_cell is None:
-        assert not root.diagnostic_points and not dependent.diagnostic_points
+        assert not [p for p in found(root) if p.point_id == "plan-identity"] and not found(dependent, BlockedGap)
         if field == "项目名":
             assert root.status == "UNABLE"  # Scope is a valid MSA:1 value; no control plan for coverage.
         return
     assert root.status == "NG"
-    (primary,) = root.diagnostic_points
-    (blocked,) = dependent.diagnostic_points
+    (primary,) = [p for p in found(root) if p.point_id == "plan-identity"]
+    (blocked,) = found(dependent, BlockedGap)
     # No 零件号 column is a column to add; an empty one is a cell to fill.
-    assert (primary.kind, blocked.kind, blocked.dependency_clause_id, blocked.dependency_point_id) == (
-        "condition_failed" if field is None else "missing_required_field",
-        "blocked_by",
-        "MSA:1",
-        primary.point_id,
-    )
+    assert isinstance(primary, ScopeDefect)
+    assert (blocked.dependency_clause_id, blocked.dependency_point_id, blocked.point_id) == ("MSA:1", primary.point_id, "select-listed-part")
     if field is None:
         assert (primary.requirement, primary.observation) == ("计划表设“零件号/适用范围”列，每行填写", "计划表没有“零件号/适用范围”列")
+    else:
+        assert (primary.requirement, primary.observation) == ("计划表每行填写“零件号/适用范围”", "计划表有行没有填写“零件号/适用范围”")
     assert blocked.sources == primary.sources
     locators = [{**src.locator.model_dump(mode="json"), "file_version_id": src.file_version_id} for src in primary.sources]
     assert all(loc["file_version_id"] == "plan" and loc["sheet"] == "计划" for loc in locators)
@@ -857,7 +897,7 @@ def test_mixed_list_requires_a_proven_plan_identity_defect_to_link(tmp_path, fie
     other = source(tmp_path, "other", [("计划", [header, row])])
     batch = group(("测量系统分析评价", [plan, study, other]), ("过程特殊特性清单", [listing]))
     unresolved = clause_6(study, batch)
-    assert unresolved.status == "UNABLE" and not unresolved.diagnostic_points
+    assert unresolved.status == "UNABLE" and not found(unresolved, BlockedGap)
 
 
 @pytest.mark.parametrize("complete", [True, False])
@@ -873,9 +913,11 @@ def test_plan_identity_diagnostic_needs_complete_pdf_and_does_not_add_checks(tmp
     monkeypatch.setattr(MsaFacts, "absent_plan_identity", lambda *_: ())
     controls = [clause_1(plan, batch), clause_6(plan, batch)]
     for case, control in zip(cases, controls, strict=True):
-        assert (case.status, case.checks_performed, case.evidence) == (control.status, control.checks_performed, control.evidence)
-        assert bool(case.diagnostic_points) is complete
-        for point in case.diagnostic_points:
+        # Locating the identity adds a defect, not a check: the same places are cited and counted.
+        assert (case.status, case.checks_performed, set(case.evidence.sources)) == (control.status, control.checks_performed, set(control.evidence.sources))
+        located = [p for p in found(case) if p.point_id == "plan-identity" or isinstance(p, BlockedGap)]
+        assert bool(located) is complete
+        for point in located:
             assert all(src.locator.kind == "pdf_page" for src in point.sources)
 
 
@@ -884,10 +926,9 @@ def test_plan_identity_action_does_not_suppress_a_separate_missing_gauge(tmp_pat
     plan = source(tmp_path, "msa", [("计划", [["序号", "量具名称", "量具编号", "测量参数", "分析类型"], [1, "卡尺", "G1", "长度", "GR&R"]])])
     controls = source(tmp_path, "control", [("控制计划", [["工序名称/操作描述", "评价/测量技术"], ["成型", gauge]])])
     outcome = clause_1(plan, group(("控制计划", [controls])))
-    assert outcome.status == "NG" and outcome.diagnostic_points
+    assert outcome.status == "NG" and found(outcome)
     # The missing plan row of a control-plan gauge is its own point, at the plan heading, beside the plan identity.
-    assert outcome.diagnostic_complete is True
-    gauges = [p for p in outcome.diagnostic_points if p.point_id == "control-plan-gauges"]
+    gauges = [p for p in found(outcome) if p.point_id == "control-plan-gauges"]
     if gauge != "卡尺":
         (point,) = gauges
         # The control plan's words as written (「投影」), never the gauge family's name (投影仪).
@@ -920,11 +961,11 @@ def test_a_plan_without_a_core_column_says_so_at_its_heading(tmp_path):
     controls = source(tmp_path, "control", [("控制计划", [["工序名称/操作描述", "评价/测量技术"], ["成型", "卡尺"]])])
     outcome = clause_1(plan, group(("控制计划", [controls])))
     assert outcome.status == "NG"
-    (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("/columns")]
+    (point,) = [p for p in found(outcome) if p.point_id.endswith("/columns")]
     assert (point.requirement, point.observation) == ("计划表设“计划分析类型”列，每行填写", "计划表没有“计划分析类型”列")
     assert {src.locator.sheet for src in point.sources} == {"计划"}
-    # The missing column is the clause's one problem here, and it has its point: the diagnosis is whole.
-    assert outcome.diagnostic_complete is True
+    # The missing column is the clause's one problem here, and it has its point: nothing else is proven wrong.
+    assert [p.point_id for p in found(outcome)] == [point.point_id]
 
 
 def test_existing_header_with_unread_value_is_not_a_proven_missing_identity_field(tmp_path):
@@ -935,7 +976,7 @@ def test_existing_header_with_unread_value_is_not_a_proven_missing_identity_fiel
     batch = group(("测量系统分析评价", [plan]), ("过程特殊特性清单", [listing]))
     root, dependent = clause_1(plan, batch), clause_6(plan, batch)
     assert (root.status, dependent.status) == ("NG", "UNABLE")
-    assert not root.diagnostic_points and not dependent.diagnostic_points
+    assert not [p for p in found(root) if p.point_id == "plan-identity"] and not found(dependent, BlockedGap)
 
 
 def test_a_report_count_shortfall_does_not_point_at_another_characteristics_study(tmp_path):
@@ -947,7 +988,7 @@ def test_a_report_count_shortfall_does_not_point_at_another_characteristics_stud
 
     outcome = clause_2(source(tmp_path, "measurement", [("计划", plan), ("统计1", study("6.6")), ("统计2", study("9.6"))]))
     assert outcome.status == "NG" and "同类量具报告份数不足" in outcome.suggestions
-    assert not any(point.point_id.startswith("卡尺/F1-0042/") for point in outcome.diagnostic_points)
+    assert not any(point.point_id.startswith("卡尺/F1-0042/") for point in found(outcome))
 
 
 def _grr(part, gauge, feature):
@@ -961,13 +1002,13 @@ def test_plan_copies_writing_different_gauge_numbers_say_which_file_writes_which
     batch = group(("测量系统分析评价", [first, second]))
     outcome = clause_2(first, batch)
     assert outcome.status == "NG" and "同类量具报告份数不足" in outcome.suggestions
-    (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-copies")]
+    (point,) = [p for p in found(outcome) if p.point_id.endswith("-copies")]
     # What each copy writes, in plain words; how the checker counted stays in its reason.
     assert point.observation == "计划表第2行“卡尺”的量具编号各份写得不一样：《msa-1.xlsx》写G-2026，《msa-2.xlsx》写G-2025"
     assert point.requirement == "各份计划表第2行“卡尺”的量具编号改成一致；确有另一台的，为它补GR&R报告"
     sites = {(src.file_version_id, src.locator.sheet, getattr(src.locator, "cell", None)) for src in point.sources}
     assert {("msa-1", "计划", "E2"), ("msa-2", "计划", "E2")} <= sites and any(sheet == "统计" for _file, sheet, _cell in sites)
-    assert outcome.diagnostic_complete is True
+    assert [p.point_id for p in found(outcome)] == [point.point_id]
 
 
 def test_plan_copies_differing_from_the_study_say_the_number_the_study_writes(tmp_path):
@@ -975,7 +1016,7 @@ def test_plan_copies_differing_from_the_study_say_the_number_the_study_writes(tm
     first = source(tmp_path, "msa-1", [("计划", [head, [1, "F1-0042", "6.5–6.8 mm", "卡尺", "G-2026", "GR&R"]]), ("统计", [*_grr("F1-0042", "卡尺", "6.6"), ["量具编号", "G-2026"]])])
     second = source(tmp_path, "msa-2", [("计划", [head, [1, "F1-0042", "6.5–6.8 mm", "卡尺", "G-2025", "GR&R"]])])
     outcome = clause_2(first, group(("测量系统分析评价", [first, second])))
-    (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-copies")]
+    (point,) = [p for p in found(outcome) if p.point_id.endswith("-copies")]
     # The study's own number says which copy disagrees with it, at the cell it is read from.
     assert point.observation == "计划表第2行“卡尺”的量具编号各份写得不一样：《msa-1.xlsx》写G-2026，《msa-2.xlsx》写G-2025；《msa-1.xlsx》“统计”的GR&R报告写G-2026"
     assert ("msa-1", "统计", "B9") in {(src.file_version_id, src.locator.sheet, getattr(src.locator, "cell", None)) for src in point.sources}
@@ -991,7 +1032,7 @@ def test_a_plan_gauge_without_its_kappa_study_names_the_batch_study_writing_no_g
     plan = source(tmp_path, "plan", [("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "F1-0042", "5.6-5.8mm", "塞规", "S-1", "Kappa"]]), ("计数型", study)])
     outcome = clause_2(plan, group(("测量系统分析评价", [kappa, plan])))
     assert outcome.status == "NG"
-    (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-study")]
+    (point,) = [p for p in found(outcome) if p.point_id.endswith("-study")]
     assert point.observation == (
         "计划表第2行“塞规”写零件号F1-0042；《plan.xlsx》“计数型”是计数型分析，没有Kappa值，零件号写F1-0042，量具名称写“塞规5.6-5.8mm”，没有单独写所判特性；"
         "《kappa.xlsx》“Kappa分析”是Kappa研究，零件号写F1-0042，没写量具名称和所判特性，对不上这一行"
@@ -1006,7 +1047,7 @@ def test_a_plan_gauge_without_its_study_says_what_the_batch_has_for_it(tmp_path)
     target = source(tmp_path, "msa", [("计划", plan), ("统计", _grr("F1-0042", "卡尺", "6.6"))])
     outcome = clause_2(target)
     assert outcome.status == "NG"
-    (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-study")]
+    (point,) = [p for p in found(outcome) if p.point_id.endswith("-study")]
     assert point.observation == "计划表第3行“千分尺”写零件号F1-0042；没有对应的GR&R报告"
     assert point.requirement == "为“千分尺”做GR&R报告，零件号、量具名称与计划行一致，写明所判特性"
     assert {src.locator.sheet for src in point.sources} == {"计划"}
@@ -1018,7 +1059,7 @@ def test_a_plan_row_without_its_study_names_the_part_number_in_every_copy_of_the
     first = source(tmp_path, "msa-1", [("计划", plan), ("统计", _grr("F1-0042", "卡尺", "6.6"))])
     second = source(tmp_path, "msa-2", [("计划", plan)])
     outcome = clause_2(first, group(("测量系统分析评价", [first, second])))
-    (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-study")]
+    (point,) = [p for p in found(outcome) if p.point_id.endswith("-study")]
     # Each copy's part number is a place to change; every place a point names is evidence the clause publishes.
     sites = {(src.file_version_id, getattr(src.locator, "cell", None)) for src in point.sources}
     assert ("msa-2", "B3") in sites
@@ -1076,3 +1117,53 @@ def test_an_sqe_question_is_at_a_publishable_place_or_not_asked():
     # A field carrying a long file name is shortened to one of fixed length, still one per question.
     long, other = (MsaFacts.question(read, f"report-row:《{'长' * 300}{end}.xls》“Sheet1”", "哪一行？", region) for end in "ab")  # type: ignore[arg-type]
     assert long and other and len(long.field) == len(other.field) == FIELD_LIMIT and long.field != other.field
+
+
+@pytest.mark.parametrize(
+    ("analysis", "kind", "actual"),
+    [(None, TargetDefect, ""), ("TBD", TargetDefect, "TBD"), ("abc", ScopeDefect, None)],
+)
+def test_a_plan_field_that_is_blank_or_a_placeholder_is_a_target_defect_on_its_cell(tmp_path, analysis, kind, actual):
+    plan = [["序号", "零件号", "量具名称", "量具编号", "测量项目", "计划分析类型"], [1, "F123456789", "卡尺", "G-1", "长度", analysis]]
+    result = clause_1(source(tmp_path, "plan", [("量具清单", plan)]))
+    assert result.status == "NG"
+    (point,) = found(result, kind)
+    assert point.point_id == "“量具清单”第2行/计划分析类型"
+    if kind is TargetDefect:
+        assert (point.field, point.actual, point.source.locator.cell) == ("计划分析类型", actual, "F2")
+        assert point.expect.kind == "non_empty"
+
+
+def test_a_suite_without_its_documents_is_defective_by_the_missing_document_not_by_a_read_cell(tmp_path):
+    from audit.checkers.uaes.U05.checker import clause_3
+
+    study = source(tmp_path, "study", [("Kappa", [["Kappa"], ["零件号", "K-551"], ["量具名称", "塞规"], ["测量参数", "内圆"], ["结论", "可接受"]])])
+    assert supplies(clause_3(study)) == [("采购件质量计划（PGQP1）", None)]
+    assert supplies(clause_4(study)) == [("控制计划", None)]
+    other = source(tmp_path, "other", [("无关", [["说明"]])])
+    # A submitted purchasing plan without a PGQP1 table is no missing document: its table is what is absent.
+    absent = clause_3(study, group(("测量系统分析评价", [study]), ("E12", [other])))
+    assert absent.status == "NG" and not found(absent, SupplyDefect)
+    assert [(type(point), point.point_id) for point in found(absent)] == [(ScopeDefect, "pgqp1-table")]
+
+
+def test_a_special_characteristic_report_that_fails_its_data_is_a_defect_of_the_suite_clause(tmp_path):
+    from audit.checkers.uaes.U05.checker import clause_6
+
+    study = source(tmp_path, "study", [("GRR", [["重复性与再现性"], ["零件号", "AB-4"], ["量具名称", "卡尺"], ["测量参数", "壁厚"], ["结论", "可接受"], ["%GRR", 40], ["ndc", 3]])])
+    pgqp1 = source(tmp_path, "pg", [("PGQP1", [["Part No/零件号:", "AB-4"], ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备"], ["壁厚", "SC", "卡尺"]])])
+    result = clause_6(study, group(("测量系统分析评价", [study]), ("E12", [pgqp1])))
+    assert result.status == "NG"
+    grr, ndc = found(result, TargetDefect, ScopeDefect)
+    assert isinstance(grr, TargetDefect) and (grr.field, grr.actual, grr.expect.upper) == ("%GRR", "40", 30)
+    assert isinstance(ndc, ScopeDefect) and ndc.rule_quote == "GR&R 报告的结论合格性按数据核实"
+    assert "对应的报告不合格" in result.suggestions
+    assert (grr.source.file_version_id, grr.source.locator.sheet, grr.source.locator.cell) == ("study", "GRR", "B6")
+
+
+def test_a_conflicting_cgk_requirement_line_is_a_rule_gap_for_the_customer(tmp_path):
+    result = clause_5(source(tmp_path, "record", [("研究", [["Cg", 1.6], ["Cgk", 1.7], ["要求：Cg 和 Cgk ≥ 2"]])]))
+    assert result.status == "UNABLE"
+    (gap,) = found(result, RuleGap)
+    assert gap.point_id == "requirement-threshold" and "交客户裁决" in gap.question
+    assert [item["point_id"] for item in result.clarifications] == ["requirement-threshold"]

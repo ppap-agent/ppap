@@ -1,11 +1,63 @@
 """Native public-clause counterexamples; visual-substitution tests exercise receipt handling, not model accuracy."""
 
+from functools import cache
+from pathlib import Path
+
 import fitz
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U07.checker import compare_row_values, cover_by_identity_and_keys, cover_by_keys, cover_by_number_and_name, require_citation_and_record
 from audit.checkers.uaes.U16.checker import compare_symbols, cover_groups, require_imprint, require_marks_and_legend
 from audit.contracts import AuditInput, GroupContextInput
+from audit.evidence import resolve
+from audit.models import PdfPage
+from audit.presets import preset_rule
+from audit.proofs import ClauseProof
+from documents.original import Original
 from openpyxl import Workbook
+
+
+def checked(clause, path, context=None):
+    result = clause(path, context)
+    if result.status == "ERR":
+        assert result.proof is None
+        return result
+
+    proof = result.proof
+    assert isinstance(proof, ClauseProof)
+    assert proof.status == result.status
+    assert proof.cited_sources() == result.evidence.sources
+    leaf = {"PFMEA": "U07", "PFD": "U16"}[clause.identifier.split(":")[0]]
+    rule = next(row for row in preset_rule("UAES", leaf).clauses if row.id == clause.identifier)
+    paths = {path.name: path}
+    for item in context.by_audit_id.values() if context else ():
+        paths[item.audit_id] = Path(item.file_url)
+        if version := (item.file_metadata or {}).get("file_version_id"):
+            paths[version] = Path(item.file_url)
+
+    @cache
+    def snapshot(version):
+        return Original(version, paths[version]).snapshot
+
+    def original_text(version, locator):
+        if isinstance(locator, PdfPage):
+            if locator.region is None:
+                pages = snapshot(version)["pages"]
+                return pages[locator.page - 1]["text"] if locator.page <= len(pages) else None
+            with fitz.open(paths[version]) as document:
+                if locator.page > len(document):
+                    return None
+                page = document[locator.page - 1]
+                page.set_rotation(0)
+                left, top, right, bottom = locator.region
+                bounds = fitz.Rect(left or 0, top or 0, page.rect.width if right is None else right, page.rect.height if bottom is None else bottom)
+                return page.get_text(clip=bounds) if not bounds.is_empty and page.rect.contains(bounds) else None
+        observed = resolve(snapshot(version), locator)
+        return "\n".join(observed.values) if observed.known else None
+
+    verified = ProofChecker.verify_clause_proof(proof, target_version=path.name, allowed_versions=paths, rule_text=rule.text, text_reader=original_text)
+    assert verified.ok, verified.errors
+    return result
 
 
 def write_book(path, *sheets):
@@ -28,7 +80,7 @@ def batch(kind, path):
 def test_complete_revision_after_thirty_partial_records(tmp_path):
     header = ["版本号", "修改日期", "修改内容", "修改人"]
     rows = [["经验教训：参考 TS-95 工单中的压接开裂投诉"], header, *([["A", "", "更改工艺", "李工"]] * 31), ["B", "2025-12-01", "修订压接", "赵工"]]
-    result = require_citation_and_record(write_book(tmp_path / "history.xlsx", ("履历", rows)))
+    result = checked(require_citation_and_record, write_book(tmp_path / "history.xlsx", ("履历", rows)))
     assert result.status == "PASS", result.suggestions
     assert any(s.excerpt == "修订压接" for s in result.evidence.sources)
 
@@ -37,7 +89,7 @@ def test_complete_revision_after_thirty_partial_records(tmp_path):
 def test_actual_change_and_single_action_priority(tmp_path, taken, priority, expected):
     headers = ["潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "探测\nDetect", "行动优先级", "建议措施", "责任人/目标完成日期", "采取的措施", "S", "O", "D"]
     values = ["变形", "安全", "装夹偏移", 9, 4, 10, "无探测措施", priority, "增加定位肩", "王工 2026-05-01", taken, 6, 4, 10]
-    result = compare_row_values(write_book(tmp_path / "risk.xlsx", ("PFMEA A", [headers, [], [], values])))
+    result = checked(compare_row_values, write_book(tmp_path / "risk.xlsx", ("PFMEA A", [headers, [], [], values])))
     assert result.status == expected, result.suggestions
 
 
@@ -50,7 +102,7 @@ ANALYSIS = ["项目/功能", "要求", "潜在失效模式", "潜在失效原因
 def test_symbol_meaning_is_from_this_list_only(tmp_path, definition, sign, expected):
     pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [PART, DEFINITION, ANALYSIS, ["椭圆度", "3±1", "口部椭圆", "偏移", 5, 4, 6, sign]]))
     scl = write_book(tmp_path / "list.xlsx", ("特殊特性清单", [PART, DEFINITION, ["图例：" + definition], ["特殊特性名称", "特性值", "特性类别"], ["椭圆度", "3±1", "ZQ"]]))
-    result = cover_by_identity_and_keys(pf, batch("T12", scl))
+    result = checked(cover_by_identity_and_keys, pf, batch("T12", scl))
     assert result.status == expected, result.suggestions
     if expected == "PASS":
         assert any(s.excerpt and definition in s.excerpt and s.file_version_id == "counterpart-native" for s in result.evidence.sources)
@@ -60,15 +112,41 @@ def test_symbol_meaning_is_from_this_list_only(tmp_path, definition, sign, expec
 def test_quality_plan_joins_name_and_spec_and_reads_its_class(tmp_path, target_spec, expected):
     pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [PART, ANALYSIS, ["椭圆度", target_spec, "椭圆度", "夹持偏移", 5, 4, 6, "SC"]]))
     pg = write_book(tmp_path / "plan.xlsx", ("PGQP1", [PART, ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备", "公差"], ["椭圆度", "SC", "光学仪", "3±1"]]))
-    result = cover_by_keys(pf, batch("E12", pg))
+    result = checked(cover_by_keys, pf, batch("E12", pg))
     assert result.status == expected, result.suggestions
+
+
+@pytest.mark.parametrize("submitted", [False, True])
+def test_quality_plan_supply_defects_are_verified(tmp_path, submitted):
+    study = write_book(tmp_path / "study.xlsx", ("PFMEA", [PART, ANALYSIS, ["椭圆度", "3±1", "椭圆度", "夹持偏移", 5, 4, 6, "SC"]]))
+    context = None
+    if submitted:
+        headers = ["Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备", "公差"]
+        plan = write_book(tmp_path / "plan.xlsx", ("PGQP1", [["零件号：P-111"], headers, ["椭圆度", "SC", "光学仪", "3±1"]]))
+        context = batch("E12", plan)
+
+    result = checked(cover_by_keys, study, context)
+    (defect,) = result.proof.proof_points()
+    assert result.status == "NG" and defect.kind == "supply_defect"
+    assert defect.mode == ("wrong_part" if submitted else "missing")
+    if submitted:
+        assert defect.part_number == "P-786"
+        assert defect.found_part_number == "P-111"
+        assert defect.sources[0].excerpt == "零件号：P-111"
+
+
+def test_an_absent_process_flow_is_not_applicable(tmp_path):
+    study = write_book(tmp_path / "study.xlsx", ("PFMEA", [["工序号", *ANALYSIS], ["10", "压接", "", "连接松脱", "夹持偏移", 5, 4, 6, "SC"]]))
+    result = checked(cover_by_number_and_name, study)
+    assert result.status == "NA"
+    assert result.proof.outcomes[0].kind == "not_applicable"
 
 
 @pytest.mark.parametrize(("desc", "expected"), [("转运", "PASS"), ("转运中同步热处理：固溶淬火", "NG")])
 def test_only_a_pure_move_is_exempt(tmp_path, desc, expected):
     pf = write_book(tmp_path / "study.xlsx", ("PFMEA", [["工序号", *ANALYSIS], ["10", "压接", "", "连接松脱", "夹持偏移", 5, 4, 6, "SC"]]))
     flow = write_book(tmp_path / "flow.xlsx", ("过程流程图", [["STP工序号", "运输", "过程描述\nProcess description"], ["10", None, "压接"], ["20", "○", desc]]))
-    result = cover_by_number_and_name(pf, batch("过程流程图", flow))
+    result = checked(cover_by_number_and_name, pf, batch("过程流程图", flow))
     assert result.status == expected, result.suggestions
 
 
@@ -79,8 +157,16 @@ def test_a_legend_is_not_an_operation_characteristic(tmp_path, symbol, expected)
         ["10", "○", "压接", "关键特性：耐压值" + symbol, "K1"],
         ["注释Notes", "SC 特殊特性", "K1 关键工序"],
     ]
-    result = require_marks_and_legend(write_book(tmp_path / "native.xlsx", ("过程流程图", rows)))
+    result = checked(require_marks_and_legend, write_book(tmp_path / "native.xlsx", ("过程流程图", rows)))
     assert result.status == expected, result.suggestions
+
+
+def test_unread_key_mark_layout_returns_a_proof_gap(tmp_path):
+    path = write_book(tmp_path / "layout.xlsx", ("过程流程图", [["STP工序号", "过程描述"], ["10", "压接"]]))
+    result = checked(require_marks_and_legend, path)
+    assert result.status == "UNABLE"
+    (gap,) = result.proof.proof_points()
+    assert gap.kind == "unread_gap" and gap in result.proof.scope.unread
 
 
 @pytest.mark.parametrize(("code", "expected"), [("PQ", "PASS"), ("DX", "NG"), ("XY", "NG")])
@@ -88,7 +174,7 @@ def test_controlled_code_and_legend_across_native_sheets(tmp_path, code, expecte
     header = ["STP工序号", "过程分类代码", "过程描述\nProcess description"]
     rows = [header, ["10", code, "成品检验"], ["注释Notes", "受控制图标准 DOC-77", "PQ＝□检验；DX＝○加工"]]
     second = [header, ["20", "DX", "压接"]]
-    result = compare_symbols(write_book(tmp_path / "flow.xlsx", ("过程流程图A", rows), ("过程流程图B", second)))
+    result = checked(compare_symbols, write_book(tmp_path / "flow.xlsx", ("过程流程图A", rows), ("过程流程图B", second)))
     assert result.status == expected, result.suggestions
 
 
@@ -100,14 +186,14 @@ def test_stamp_absence_has_to_cover_the_full_native_page(tmp_path, monkeypatch, 
         doc.save(path)
     receipt = dict(fully_examined=complete, seal_present=False, controlled_stamp=False, bbox=[])
     monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: receipt))
-    result = require_imprint(path)
+    result = checked(require_imprint, path)
     assert result.status == expected, result.suggestions
 
 
 @pytest.mark.parametrize(("note", "expected"), [("不设独立异常处理工序", "PASS"), ("拟不设独立异常处理工序，尚未获准，现行流程正常执行", "NG")])
 def test_effective_and_proposed_exemptions(tmp_path, note, expected):
     rows = [["来料免检"], ["发运免检"], ["单件试制无成品仓储"], [note]]
-    result = cover_groups(write_book(tmp_path / "declarations.xlsx", ("提交说明", rows)))
+    result = checked(cover_groups, write_book(tmp_path / "declarations.xlsx", ("提交说明", rows)))
     assert result.status == expected, result.suggestions
     if expected == "PASS":
         assert {getattr(s.locator, "cell", None) for s in result.evidence.sources} >= {"A1", "A2", "A3", "A4"}
@@ -129,7 +215,7 @@ def test_pdf_symbols_are_compared_in_code_against_located_legend(tmp_path, monke
         "legend": [{"mark": mark, "glyph": mark, "activity": name, "quote": f"{mark} {name}", "bbox": [50, y, 300, y + 20]} for mark, name, y in [("□", "检验", 225), ("○", "加工", 250)]],
     }
     monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: receipt))
-    result = compare_symbols(path)
+    result = checked(compare_symbols, path)
     assert result.status == expected, result.suggestions
     assert any(s.excerpt == f"70 最终检验 {used}" and getattr(s.locator, "page", None) == 1 for s in result.evidence.sources)
 
@@ -172,7 +258,7 @@ def test_same_broad_legend_is_not_an_independent_activity_type(tmp_path, monkeyp
             "legend": [{"mark": mark, "glyph": mark, "activity": name, "quote": f"{mark} {name}", "bbox": [30, 400 + i * 10, 300, 408 + i * 10]} for i, (_, _, mark, name) in enumerate(entries)],
         }
         monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: receipt))
-    result = compare_symbols(path)
+    result = checked(compare_symbols, path)
     assert result.status == expected, result.suggestions
     # A table names the lane a symbol stands in; a page reading names the operation's own activity.
     conflict = "“加工”栏中的工序用了不同符号" if source == "native" else "实际工序的活动类别同为"
@@ -215,7 +301,7 @@ def test_native_pdf_selects_every_relevant_table_and_number(tmp_path, extra_tabl
         tmp_path / "analysis.xlsx",
         ("PFMEA A", [["工序号", *ANALYSIS], *[[step, "压接" if step == 57 else "研磨", "", "压接脱出" if step == 57 else "尺寸偏差", "定位失误", 8, 3, 4, ""] for step in study_steps]]),
     )
-    result = cover_by_number_and_name(study, batch("过程流程图", pdf))
+    result = checked(cover_by_number_and_name, study, batch("过程流程图", pdf))
     assert result.status == expected, result.suggestions
     if expected == "NG":
         assert any(s.excerpt == "研磨" and getattr(s.locator, "page", None) == 1 and getattr(s.locator, "region", ())[:2] == (175, 294) for s in result.evidence.sources)
@@ -228,11 +314,11 @@ def test_native_pdf_cannot_cite_replaced_bytes_as_the_frozen_original(tmp_path):
     study = write_book(tmp_path / "analysis.xlsx", ("PFMEA A", [["工序号", *ANALYSIS], [57, "压接", "", "压接脱出", "定位失误", 8, 3, 4, ""]]))
     item = AuditInput(audit_id="counterpart", file_url=str(path), file_metadata={"source_sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "file_version_id": "frozen-flow"})
     context = GroupContextInput(by_audit_id={item.audit_id: item}, by_doc_type={"过程流程图": [item]})
-    before = cover_by_number_and_name(study, context)
+    before = checked(cover_by_number_and_name, study, context)
     assert before.status == "NG", before.suggestions
     path.unlink()
     write_flow_pdf(path, [["工序号", "过程描述"], ["57", "压接"]])
-    after = cover_by_number_and_name(study, context)
+    after = checked(cover_by_number_and_name, study, context)
     assert after.status == "ERR", after.suggestions
     assert not any(s.file_version_id == "frozen-flow" for s in after.evidence.sources)
 
@@ -246,6 +332,6 @@ def test_unreadable_pdf_does_not_erase_a_known_missing_step_in_another_original(
     broken = AuditInput(audit_id="damaged", file_url=str(corrupted))
     for files in ([correct, broken], [broken, correct]):
         context = GroupContextInput(by_audit_id={item.audit_id: item for item in files}, by_doc_type={"过程流程图": files})
-        result = cover_by_number_and_name(study, context)
+        result = checked(cover_by_number_and_name, study, context)
         assert result.status == "NG", result.suggestions
         assert any(s.excerpt == "68" and getattr(s.locator, "page", None) == 1 for s in result.evidence.sources)
