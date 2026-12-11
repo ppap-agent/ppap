@@ -1,11 +1,10 @@
 """A source digest is checked against its frozen file before public projection."""
 
-import json
-
 import pytest
 from agent.mapping import checker_response
 from agent.protocol import ExecuteRequest, FrozenFile
 from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
+from pydantic import ValidationError
 
 
 def observation(version, digest, **extra):
@@ -15,7 +14,9 @@ def observation(version, digest, **extra):
         source_format="xlsx",
         prepared_format="xlsx",
         sources=(
-            EvidenceSource(kind="structure", locator=json.dumps({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1", "file_version_id": version, "source_sha256": digest, **extra}), excerpt="5"),
+            EvidenceSource.model_validate(
+                {"kind": "structure", "file_version_id": version, "source_sha256": digest, "locator": {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1", **extra}, "excerpt": "5"}
+            ),
         ),
     )
     return AuditResultItem(classification="rule", item="Required", clause_id="R1", priority="P0", status="PASS", suggestions="Read original", checks_performed=1, evidence=evidence)
@@ -43,22 +44,23 @@ def test_matching_frozen_target_or_peer_digest_preserves_pass(version, digest):
         ("target", "b" * 64),
         ("peer", "a" * 64),
         ("outside", "a" * 64),
-        ("target", None),
-        ("target", 0),
-        ("target", []),
-        ("target", ""),
     ],
 )
-def test_wrong_or_untyped_digest_and_unfrozen_files_do_not_pass(version, digest):
+def test_wrong_digest_and_unfrozen_files_do_not_pass(version, digest):
     finding = project(version, digest)
     assert finding.status == "UNABLE"
     assert finding.locator["semantic"]["sources"] == []
 
 
 def test_a_matching_digest_does_not_authorize_unknown_locator_fields():
-    finding = project("target", "a" * 64, unexpected="not a public locator field")
-    assert finding.status == "UNABLE"
-    assert finding.locator["semantic"]["sources"] == []
+    with pytest.raises(ValidationError):
+        observation("target", "a" * 64, unexpected="not a public locator field")
+
+
+@pytest.mark.parametrize("digest", [0, [], ""])
+def test_invalid_digest_is_rejected_when_the_source_is_created(digest):
+    with pytest.raises(ValidationError):
+        observation("target", digest)
 
 
 @pytest.mark.parametrize("frozen_sha256", [None, {}, {"peer": "b" * 64}], ids=["no-context", "empty-context", "other-version-only"])

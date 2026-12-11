@@ -13,8 +13,7 @@ from typing import Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
-from audit.contracts import AuditResultItem, DiagnosticPoint
-from audit.models import public_locator
+from audit.contracts import AuditResultItem, DiagnosticPoint, EvidenceSource
 
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
 _ENTRYPOINT = re.compile(r"^[a-zA-Z_]\w*:[a-zA-Z_]\w*$")
@@ -333,19 +332,16 @@ def _freeze_points(row: dict, references: Sequence[str], rule_text: str, target_
         if point["kind"] in {"out_of_range", "rule_underspecified"} and point["rule_quote"] not in rule_text:
             continue
         for source in point["sources"]:
-            try:
-                loc = json.loads(source["locator"])
-            except (ValueError, TypeError):
+            version = source["file_version_id"]
+            if source not in observed or version not in references:
                 break
-            if source not in observed or not isinstance(loc, dict) or loc.get("file_version_id") not in references:
+            if kind == "missing_required_field" and version != target_version:
                 break
-            if kind == "missing_required_field" and loc["file_version_id"] != target_version:
-                break
-            if kind in {"missing_document", "wrong_document"} and loc["file_version_id"] not in point["checked_versions"]:
+            if kind in {"missing_document", "wrong_document"} and version not in point["checked_versions"]:
                 break
         else:
             if kind == "wrong_document" and not any(
-                json.loads(source["locator"])["file_version_id"] != target_version and "".join(source["excerpt"].split()) == "".join(point["found_part_number"].split()) for source in point["sources"]
+                source["file_version_id"] != target_version and "".join(source["excerpt"].split()) == "".join(point["found_part_number"].split()) for source in point["sources"]
             ):
                 continue
             valid_points.append(point)
@@ -377,25 +373,19 @@ def freeze_projected_points(
 ) -> tuple[dict, list[dict]]:
     """Normalize the public carrier and apply the same point rules used inside the executor."""
 
-    # The public carrier has a locator object and a separate version ID. Normalize
-    # both the clause's evidence and point witnesses to the executor's source shape.
-    def witness(source: object) -> dict | None:
-        if not isinstance(source, dict):
+    def witness(source: object) -> EvidenceSource | None:
+        if not isinstance(source, dict) or source.get("file_version_id") not in references:
             return None
-        version, location = source.get("file_version_id"), public_locator(source.get("locator"))
-        kind, excerpt = source.get("kind"), source.get("excerpt", "")
-        if version not in references or location is None or kind not in ("structure", "visual") or not isinstance(excerpt, str):
+        try:
+            return EvidenceSource.model_validate({key: source[key] for key in EvidenceSource.model_fields if key in source})
+        except ValidationError:
             return None
-        return {"kind": kind, "locator": json.dumps({**location, "file_version_id": version}, sort_keys=True, ensure_ascii=False), "excerpt": excerpt}
 
-    def identity(anchor: dict) -> tuple[str, str, str]:
-        return anchor["locator"], anchor["kind"], anchor["excerpt"]
-
-    observed: dict[tuple[str, str, str], dict] = {}
+    observed: dict[EvidenceSource, dict] = {}
     if isinstance(sources, list):
         for source in sources:
             if (anchor := witness(source)) is not None:
-                observed[identity(anchor)] = source
+                observed[anchor] = source
 
     normalized = []
     if isinstance(proposed, (list, tuple)):
@@ -407,7 +397,7 @@ def freeze_projected_points(
                 rejected |= point.get("kind") == "diagnostic_unavailable"
                 continue
             anchors = [witness(source) for source in point["sources"]]
-            if any(anchor is None or identity(anchor) not in observed for anchor in anchors):
+            if any(anchor is None or anchor not in observed for anchor in anchors):
                 rejected = True
                 continue
             normalized.append({**point, "sources": anchors})
@@ -419,10 +409,10 @@ def freeze_projected_points(
         "diagnostic_points": [point.model_dump(mode="json", exclude_none=True) for point in parsed],
         "diagnostic_rejected": rejected or invalid,
         "diagnostic_complete": complete,
-        "evidence": {"sources": [witness(source) for source in observed.values()]},
+        "evidence": {"sources": [source.model_dump(mode="json") for source in observed]},
     }
     _freeze_points(row, references, rule_text, target)
-    row["diagnostic_points"] = [{**point, "sources": [observed[identity(anchor)] for anchor in point["sources"]]} for point in row["diagnostic_points"]]
+    row["diagnostic_points"] = [{**point, "sources": [observed[EvidenceSource.model_validate(anchor)] for anchor in point["sources"]]} for point in row["diagnostic_points"]]
     return row, list(observed.values())
 
 
@@ -496,15 +486,8 @@ def validate_results(results: Sequence[AuditResultItem | dict], *, target: Froze
             data["severity_reason"] = override.get("reason")
         checked = _validated_item(data)
         for source in (checked.get("evidence") or {}).get("sources") or []:
-            locator = source["locator"]
-            try:
-                location = json.loads(locator)
-            except (ValueError, TypeError):
-                continue  # Existing non-JSON cell locators refer to the target.
-            if isinstance(location, dict):
-                referenced = location.get("file_version_id") or location.get("document_id")
-                if referenced is not None and referenced not in references:
-                    raise ValueError("result_invalid_file_reference")
+            if source["file_version_id"] not in references:
+                raise ValueError("result_invalid_file_reference")
         rule = next(row for row in target.rules["rules"] if row.get("id") == clause)
         checked = _graded(checked, rule)
         _freeze_points(checked, references, rule.get("rule_to_check") or "", target.file_version_id)

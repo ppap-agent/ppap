@@ -1008,8 +1008,6 @@ class OneWitnessAudit(ExcelAgent):
 
 
 def test_related_workbook_reads_keep_their_own_file_version(tmp_path: Path) -> None:
-    import json
-
     from audit.engine.rule_engine.fluent import Cell
 
     class ReadAudit(ExcelAgent):
@@ -1053,19 +1051,17 @@ def test_related_workbook_reads_keep_their_own_file_version(tmp_path: Path) -> N
 
     assert result is not None
     assert result.evidence is not None
-    located = [json.loads(source.locator) for source in result.evidence.sources]
+    located = [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in result.evidence.sources]
     by_cell = {item["cell"]: item for item in located}
     assert by_cell["A2"]["file_version_id"] == "target-version"
     assert by_cell["A2"]["sheet"] == "过程流程图"
     assert by_cell["B2"]["file_version_id"] == "related-version"
     assert by_cell["B2"]["sheet"] == "特殊特性清单"
-    excerpts = {json.loads(source.locator)["cell"]: source.excerpt for source in result.evidence.sources}
+    excerpts = {source.locator.cell: source.excerpt for source in result.evidence.sources}
     assert excerpts == {"A2": "焊接", "B2": "长度"}
 
 
 def test_known_zero_and_false_stay_in_the_cell_excerpt(tmp_path: Path) -> None:
-    import json
-
     from audit.engine.rule_engine.fluent import Cell
 
     class ValueAudit(ExcelAgent):
@@ -1097,13 +1093,11 @@ def test_known_zero_and_false_stay_in_the_cell_excerpt(tmp_path: Path) -> None:
     assert result is not None and result.evidence is not None
     assert result.checks_performed == 3
     assert result.scope is None
-    excerpts = {json.loads(source.locator)["cell"]: source.excerpt for source in result.evidence.sources}
+    excerpts = {source.locator.cell: source.excerpt for source in result.evidence.sources}
     assert excerpts == {"A1": "0", "B1": "False"}
 
 
 def test_an_unbound_workbook_cell_is_not_recorded_as_the_target(tmp_path: Path) -> None:
-    import json
-
     from audit.engine.rule_engine.fluent import Cell
 
     class ReadAudit(ExcelAgent):
@@ -1146,7 +1140,7 @@ def test_an_unbound_workbook_cell_is_not_recorded_as_the_target(tmp_path: Path) 
 
     assert result is not None
     assert result.evidence is not None
-    located = [json.loads(source.locator) for source in result.evidence.sources]
+    located = [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in result.evidence.sources]
     assert located == [{"kind": "xlsx_cell", "sheet": "过程流程图", "cell": "A2", "file_version_id": "target-version"}]
 
 

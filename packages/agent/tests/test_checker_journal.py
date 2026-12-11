@@ -53,7 +53,7 @@ class ControlledContainer:
 
 
 def frozen_trial():
-    files = {"checker.py": b"def check(context): return None\n"}
+    files = {"checker.py": b"from audit.clauses import clause, unable\n@clause('R1')\ndef check(doc, batch): return unable('Fixture', None)\n"}
     digest = checker_digest(files)
     raw = b"original"
     source = FrozenInput("file", hashlib.sha256(raw).hexdigest(), "target", "file.txt")

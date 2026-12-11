@@ -1,6 +1,5 @@
 """The measurement clauses compose signed conditions over located workbook values."""
 
-import json
 from pathlib import Path
 
 import pytest
@@ -55,7 +54,7 @@ def test_plan_and_report_compare_full_explicit_physical_interval(tmp_path, size,
     result = clause_2(target)
     assert result.status == status
     assert result.evidence is not None
-    values = {(json.loads(src.locator).get("sheet"), json.loads(src.locator).get("cell"), src.excerpt) for src in result.evidence.sources}
+    values = {(getattr(src.locator, "sheet", None), getattr(src.locator, "cell", None), src.excerpt) for src in result.evidence.sources}
     assert ("统计", "B4", "6.6") in values
     assert ("统计", "B7", "4.5") in values
 
@@ -72,7 +71,7 @@ def test_cgk_value_follows_a_written_equals_sign_and_a_blank_row(tmp_path, cgk, 
     rows = [["Cg =", None, None, "=", 1.6], [], ["Cgk=", None, None, "=", cgk]]
     result = clause_5(source(tmp_path, "study", [("统计", rows)]))
     assert result.status == expected
-    assert any(json.loads(src.locator).get("cell") == "E1" for src in result.evidence.sources)
+    assert any(getattr(src.locator, "cell", None) == "E1" for src in result.evidence.sources)
 
 
 def test_each_plan_has_to_pass_once_when_another_has_no_outgoing_inspection(tmp_path):
@@ -136,8 +135,8 @@ def test_native_pdf_evidence_can_only_replace_unused_table_conversion(tmp_path, 
     assert result.status == expected
     if expected == "PASS":
         assert result.evidence is not None
-        values = {(json.loads(src.locator).get("file_version_id"), json.loads(src.locator).get("kind")) for src in result.evidence.sources}
-        assert {("report", "pdf_region"), ("plan", "xlsx_cell")} <= values
+        values = {(src.file_version_id, getattr(src.locator, "kind", None)) for src in result.evidence.sources}
+        assert {("report", "pdf_page"), ("plan", "xlsx_cell")} <= values
 
 
 def test_plan_fields_are_read_by_role_on_moved_header_and_cited(tmp_path):
@@ -159,7 +158,7 @@ def test_plan_fields_are_read_by_role_on_moved_header_and_cited(tmp_path):
     result = clause_1(target)
     assert result.status == "UNABLE"  # complete plan, no control plan in the batch
     assert result.evidence is not None
-    cells = {(json.loads(src.locator).get("cell"), src.excerpt) for src in result.evidence.sources}
+    cells = {(getattr(src.locator, "cell", None), src.excerpt) for src in result.evidence.sources}
     assert {("A16", "R-4"), ("B16", "EQ72"), ("C16", "游标卡尺"), ("D16", "高度"), ("E16", "GR&R"), ("F16", "1")} <= cells
 
 
@@ -303,7 +302,7 @@ def test_repeated_kappa_gaps_keep_every_location_beyond_the_evidence_budget(tmp_
     assert "“控制计划B”第7行（GP12／目测）" in result.suggestions and "尚不能确定" in result.suggestions
     # The reason still names earlier rows that the evidence cap has dropped.
     assert result.evidence and len(result.evidence.sources) == 100
-    places = {(json.loads(src.locator).get("sheet"), json.loads(src.locator).get("cell")) for src in result.evidence.sources}
+    places = {(getattr(src.locator, "sheet", None), getattr(src.locator, "cell", None)) for src in result.evidence.sources}
     assert ("控制计划A", "B3") not in places and ("控制计划A", "B92") in places
 
 
@@ -322,7 +321,7 @@ def test_units_bind_to_only_their_own_report_fields(tmp_path, tolerance_heading,
     )
     outcome = clause_2(target)
     assert outcome.status == status, outcome.suggestions
-    cited = {(json.loads(s.locator).get("sheet"), s.excerpt) for s in outcome.evidence.sources}
+    cited = {(getattr(s.locator, "sheet", None), s.excerpt) for s in outcome.evidence.sources}
     assert ("记录", "测量参数(mm)") in cited
     if "μm" in tolerance_heading:
         assert ("记录", tolerance_heading) in cited
@@ -530,7 +529,7 @@ def test_plan_product_name_column_supplies_the_part_only_as_a_single_id(tmp_path
 
 
 def located(result):
-    return {(json.loads(src.locator).get("sheet"), json.loads(src.locator).get("cell"), src.excerpt) for src in result.evidence.sources}
+    return {(getattr(src.locator, "sheet", None), getattr(src.locator, "cell", None), src.excerpt) for src in result.evidence.sources}
 
 
 @pytest.mark.parametrize(
@@ -620,8 +619,8 @@ def test_a_pdf_plan_reads_the_part_number_written_above_its_table(tmp_path, monk
     if header:
         assert result.status == "UNABLE", result.suggestions  # complete plan, no control plan in the batch
         assert "零件号/适用范围取表头所写F1-0042、F1-0043" in result.suggestions
-        pages = [json.loads(src.locator) for src in result.evidence.sources if src.excerpt == "F1-0042 F1-0043"]
-        assert pages and pages[0]["kind"] == "pdf_region" and pages[0]["page"] == 1
+        pages = [{**src.locator.model_dump(mode="json"), "file_version_id": src.file_version_id} for src in result.evidence.sources if src.excerpt == "F1-0042 F1-0043"]
+        assert pages and pages[0]["kind"] == "pdf_page" and pages[0]["page"] == 1
     else:
         assert result.status == "NG" and "没有零件号/适用范围列" in result.suggestions
 
@@ -850,7 +849,7 @@ def test_mixed_list_requires_a_proven_plan_identity_defect_to_link(tmp_path, fie
     if field is None:
         assert (primary.requirement, primary.observation) == ("计划表设“零件号/适用范围”列，每行填写", "计划表没有“零件号/适用范围”列")
     assert blocked.sources == primary.sources
-    locators = [json.loads(src.locator) for src in primary.sources]
+    locators = [{**src.locator.model_dump(mode="json"), "file_version_id": src.file_version_id} for src in primary.sources]
     assert all(loc["file_version_id"] == "plan" and loc["sheet"] == "计划" for loc in locators)
     assert root_cell in [loc["cell"] for loc in locators]
     assert all(src in root.evidence.sources and src in dependent.evidence.sources for src in primary.sources)
@@ -877,7 +876,7 @@ def test_plan_identity_diagnostic_needs_complete_pdf_and_does_not_add_checks(tmp
         assert (case.status, case.checks_performed, case.evidence) == (control.status, control.checks_performed, control.evidence)
         assert bool(case.diagnostic_points) is complete
         for point in case.diagnostic_points:
-            assert all(json.loads(src.locator)["kind"] == "pdf_region" for src in point.sources)
+            assert all(src.locator.kind == "pdf_page" for src in point.sources)
 
 
 @pytest.mark.parametrize("gauge", ["卡尺", "千分尺", "投影"])
@@ -895,7 +894,7 @@ def test_plan_identity_action_does_not_suppress_a_separate_missing_gauge(tmp_pat
         assert point.observation == f"控制计划测量技术写了“{gauge}”，计划表中没有这些量具的行"
         assert point.requirement == f"计划表为控制计划测量技术写的“{gauge}”设计划行"
         # The plan heading, where the row is added, and the control plan's cell that uses the gauge.
-        sites = [json.loads(src.locator) for src in point.sources]
+        sites = [{**src.locator.model_dump(mode="json"), "file_version_id": src.file_version_id} for src in point.sources]
         assert {site["sheet"] for site in sites} == {"计划", "控制计划"}
         assert [site["cell"] for site in sites if site["sheet"] == "控制计划"] == ["B2"]
     else:
@@ -909,7 +908,7 @@ def test_control_plan_techniques_left_to_a_person_are_asked_beside_the_verdict(t
     outcome = clause_1(plan, group(("控制计划", [controls])))
     assert outcome.status == "NG"
     (question,) = outcome.fact_questions
-    assert question.field == "batch:control-plan-gauges"
+    assert question.field == "control-plan-gauges" and question.merge_scope == "batch"
     # Where the control plan writes it is said in the question, which sits in this file.
     assert question.prompt == "控制计划《control.xlsx》工作表「控制计划」的测量技术写了“拉力试验机”（B3），计划表里没有同名的行：其中哪些是量具，要在测量系统分析计划表里设行？"
     # At the plan table's read heading (its gauge columns), where such rows are added, not at one heading cell.
@@ -923,7 +922,7 @@ def test_a_plan_without_a_core_column_says_so_at_its_heading(tmp_path):
     assert outcome.status == "NG"
     (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("/columns")]
     assert (point.requirement, point.observation) == ("计划表设“计划分析类型”列，每行填写", "计划表没有“计划分析类型”列")
-    assert {json.loads(src.locator)["sheet"] for src in point.sources} == {"计划"}
+    assert {src.locator.sheet for src in point.sources} == {"计划"}
     # The missing column is the clause's one problem here, and it has its point: the diagnosis is whole.
     assert outcome.diagnostic_complete is True
 
@@ -966,7 +965,7 @@ def test_plan_copies_writing_different_gauge_numbers_say_which_file_writes_which
     # What each copy writes, in plain words; how the checker counted stays in its reason.
     assert point.observation == "计划表第2行“卡尺”的量具编号各份写得不一样：《msa-1.xlsx》写G-2026，《msa-2.xlsx》写G-2025"
     assert point.requirement == "各份计划表第2行“卡尺”的量具编号改成一致；确有另一台的，为它补GR&R报告"
-    sites = {(json.loads(src.locator)["file_version_id"], json.loads(src.locator)["sheet"], json.loads(src.locator).get("cell")) for src in point.sources}
+    sites = {(src.file_version_id, src.locator.sheet, getattr(src.locator, "cell", None)) for src in point.sources}
     assert {("msa-1", "计划", "E2"), ("msa-2", "计划", "E2")} <= sites and any(sheet == "统计" for _file, sheet, _cell in sites)
     assert outcome.diagnostic_complete is True
 
@@ -979,7 +978,7 @@ def test_plan_copies_differing_from_the_study_say_the_number_the_study_writes(tm
     (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-copies")]
     # The study's own number says which copy disagrees with it, at the cell it is read from.
     assert point.observation == "计划表第2行“卡尺”的量具编号各份写得不一样：《msa-1.xlsx》写G-2026，《msa-2.xlsx》写G-2025；《msa-1.xlsx》“统计”的GR&R报告写G-2026"
-    assert ("msa-1", "统计", "B9") in {(json.loads(src.locator)["file_version_id"], json.loads(src.locator)["sheet"], json.loads(src.locator).get("cell")) for src in point.sources}
+    assert ("msa-1", "统计", "B9") in {(src.file_version_id, src.locator.sheet, getattr(src.locator, "cell", None)) for src in point.sources}
 
 
 def test_a_plan_gauge_without_its_kappa_study_names_the_batch_study_writing_no_gauge(tmp_path):
@@ -998,7 +997,7 @@ def test_a_plan_gauge_without_its_kappa_study_names_the_batch_study_writing_no_g
         "《kappa.xlsx》“Kappa分析”是Kappa研究，零件号写F1-0042，没写量具名称和所判特性，对不上这一行"
     )
     assert point.requirement == "在《kappa.xlsx》写明量具“塞规”和所判特性（或者为“塞规”另做一份以评价者为对象的Kappa研究，量具名称与计划行一致，写明所判特性），零件号与计划行一致"
-    assert "kappa" in {json.loads(src.locator)["file_version_id"] for src in point.sources}
+    assert "kappa" in {src.file_version_id for src in point.sources}
 
 
 def test_a_plan_gauge_without_its_study_says_what_the_batch_has_for_it(tmp_path):
@@ -1010,7 +1009,7 @@ def test_a_plan_gauge_without_its_study_says_what_the_batch_has_for_it(tmp_path)
     (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-study")]
     assert point.observation == "计划表第3行“千分尺”写零件号F1-0042；没有对应的GR&R报告"
     assert point.requirement == "为“千分尺”做GR&R报告，零件号、量具名称与计划行一致，写明所判特性"
-    assert {json.loads(src.locator)["sheet"] for src in point.sources} == {"计划"}
+    assert {src.locator.sheet for src in point.sources} == {"计划"}
 
 
 def test_a_plan_row_without_its_study_names_the_part_number_in_every_copy_of_the_plan(tmp_path):
@@ -1021,7 +1020,7 @@ def test_a_plan_row_without_its_study_names_the_part_number_in_every_copy_of_the
     outcome = clause_2(first, group(("测量系统分析评价", [first, second])))
     (point,) = [p for p in outcome.diagnostic_points if p.point_id.endswith("-study")]
     # Each copy's part number is a place to change; every place a point names is evidence the clause publishes.
-    sites = {(json.loads(src.locator)["file_version_id"], json.loads(src.locator).get("cell")) for src in point.sources}
+    sites = {(src.file_version_id, getattr(src.locator, "cell", None)) for src in point.sources}
     assert ("msa-2", "B3") in sites
     assert outcome.evidence is not None and all(src in outcome.evidence.sources for src in point.sources)
 
@@ -1069,8 +1068,8 @@ def test_an_sqe_question_is_at_a_publishable_place_or_not_asked():
 
     read = SimpleNamespace(doc=SimpleNamespace(file_version_id="v1"), facts=None)
     region = evidence_source("v1", {"kind": "pdf_region", "page": 2, "bbox": [1, 2, 3, 4], "coordinate_system": "pdf_points_unrotated"}, "计划表")
-    # A PDF region is shown as its page, never an error that would replace the clause's conclusion.
-    assert MsaFacts.question(read, "f", "哪一行？", region).locator == {"kind": "pdf_page", "page": 2}  # type: ignore[arg-type]
+    # The question keeps the original page and its available region.
+    assert MsaFacts.question(read, "f", "哪一行？", region).locator == {"kind": "pdf_page", "page": 2, "region": [1, 2, 3, 4]}  # type: ignore[arg-type]
     assert MsaFacts.question(read, "f", "哪一行？").locator == {"kind": "file_version"}  # type: ignore[arg-type]
     # A question longer than an SQE is asked is left out; the conclusion stands without it.
     assert MsaFacts.question(read, "f", "问" * (PROMPT_LIMIT + 1), region) is None  # type: ignore[arg-type]

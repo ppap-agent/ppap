@@ -240,23 +240,23 @@ class AuditBindingDatabaseTests(AuditDatabaseCase):
             file = self.store.create_staging(self.alice, name, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", len(content.getvalue()))
             self.store.put_blob(file, content.getvalue())
             files.append(self.store.finalize_version(file))
-        code = """import json
-from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
+        code = """from audit.clauses import Verdict, clause
+from audit.contracts import AuditEvidence, EvidenceSource
+from audit.models import ExcelCell
 from openpyxl import load_workbook
 
-def check(context):
-    assert context.audit_file.file_metadata['original_filename'] != 'missing.xlsx'
-    workbook = load_workbook(context.audit_file.file_url)
+@clause("1", title="标题检查")
+def check(doc, batch):
+    assert batch.by_audit_id[doc.file_version_id].file_metadata['original_filename'] != 'missing.xlsx'
+    workbook = load_workbook(doc.path)
     try:
         value = workbook.active['A1'].value
         sheet = workbook.active.title
     finally:
         workbook.close()
-    location = json.dumps({'kind': 'xlsx_cell', 'sheet': sheet, 'cell': 'A1', 'file_version_id': context.audit_file.audit_id})
-    evidence = AuditEvidence(required='structure', used='structure', source_format='xlsx', prepared_format='xlsx',
-                             sources=(EvidenceSource(kind='structure', locator=location, excerpt=str(value)),))
-    return AuditResultItem(classification='基本信息', item='标题检查', priority='P0', status='PASS' if value == '控制计划' else 'NG',
-                           suggestions='已读取本轮冻结原件A1', clause_id=context.clause_id, checks_performed=1, evidence=evidence)
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet=sheet, cell="A1"), excerpt=str(value))
+    evidence = AuditEvidence(required='structure', used='structure', source_format='xlsx', prepared_format='xlsx', sources=(source,))
+    return Verdict('PASS' if value == '控制计划' else 'NG', '已读取本轮冻结原件A1', evidence)
 """
         rule = self.install_release("L08", checker_source=code)["L08"]
         accepted = self.audit_round(self.store, self.alice, {file.id: rule["id"] for file in files})
@@ -1226,7 +1226,6 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         self.assertEqual(self.display_client.get(f"/audit-tasks/{first['id']}").json()["files"][0]["display_info"], receipt["info"])
 
     def prepared_query_task(self, *, documents=(("控制计划.xlsx", "P-1"),)):
-        import json
         from io import BytesIO
 
         from agent.mapping import checker_response, product_result, spec_from_work
@@ -1252,7 +1251,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
         spec = spec_from_work(work, job.payload["executor"], job.payload["executor_revision"], DEEP_PROTOCOL_REVISION).model_copy(update={"job_id": job.id, "attempt": job.attempt})
         executed = []
         for target, (_filename, value) in zip((item for item in spec.files if item.role == "target"), documents, strict=True):
-            locator = json.dumps({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A2", "file_version_id": target.file_version_id}, ensure_ascii=False)
+            locator = {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A2"}
             executed.append(
                 (
                     target,
@@ -1271,7 +1270,7 @@ class AuditDisplayDatabaseTests(AuditDatabaseCase):
                                 used="structure",
                                 source_format="xlsx",
                                 prepared_format="xlsx",
-                                sources=(EvidenceSource(kind="structure", locator=locator, excerpt=value),),
+                                sources=(EvidenceSource.model_validate({"kind": "structure", "file_version_id": target.file_version_id, "locator": locator, "excerpt": value}),),
                             ),
                         )
                     ],

@@ -48,7 +48,7 @@ def test_shared_transcription_never_shares_clause_evidence(monkeypatch, can_read
     if can_read:
         # Published by page and region: each clause cites its own checkbox group, never the other's.
         def located(key):
-            return {tuple(json.loads(s["locator"])["region"]) for s in rows[key]["evidence"]["sources"]}
+            return {tuple(s["locator"]["region"]) for s in rows[key]["evidence"]["sources"]}
 
         own, other = located("PSW:4") - located("PSW:5"), located("PSW:5") - located("PSW:4")
         assert len(own) == 1 and len(other) == 1

@@ -1,7 +1,5 @@
 """The original addresses, role-bound operands and per-source coverage must survive the real checker boundary."""
 
-import json
-
 import fitz
 import pytest
 from audit.checker_lib.uaes.capability import DRAWING, combine
@@ -46,8 +44,8 @@ def test_declared_header_unit_belongs_to_its_own_operand(tmp_path):
         assert (nominal.state, nominal.value, nominal.unit) == ("known", 0, "µm")
         assert (lower.state, lower.value, lower.unit) == ("known", -5, None)
         assert (absent.state, absent.header, absent.source) == ("missing", None, None)
-        assert [(json.loads(location.locator)["cell"], location.excerpt) for location in (nominal.header, nominal.source)] == [("A3", "名义值（µm）"), ("A4", "0")]
-        assert all(json.loads(location.locator)["file_version_id"] == "new-layout" for location in (nominal.header, nominal.source, lower.header, lower.source))
+        assert [(location.locator.cell, location.excerpt) for location in (nominal.header, nominal.source)] == [("A3", "名义值（µm）"), ("A4", "0")]
+        assert all(location.file_version_id == "new-layout" for location in (nominal.header, nominal.source, lower.header, lower.source))
 
 
 @pytest.mark.parametrize(("raw", "state"), [(None, "blank"), ("#REF!", "unresolved"), ("=2+3", "unresolved"), (False, "known")])
@@ -58,7 +56,7 @@ def test_cited_unread_or_empty_is_not_missing(tmp_path, raw, state):
         row = next(iter(section.rows_from(columns)))
         observed = reader.field(row, "图纸:nom")
         assert observed.state == state
-        assert json.loads(observed.source.locator)["cell"] == "B2"
+        assert observed.source.locator.cell == "B2"
         if isinstance(raw, bool):
             assert observed.source.excerpt == "False"
 
@@ -68,7 +66,7 @@ def test_changed_unit_on_repeated_header_is_not_silently_inherited(tmp_path):
     with read_tables(TableRead, combine(DRAWING), (PER_PAGE,))(doc, submitted(图纸=[doc])) as (reader, _finish):
         section, columns = strict_section(Table(reader.scope).sheet(DRAWING_TABLE), DRAWING_SECTION, "图纸:name", "图纸:nom", unit_roles=("图纸:nom",))
         facts = [reader.field(row, "图纸:nom") for row in section.rows_from(columns)]
-        assert [(fact.value, fact.unit, json.loads(fact.header.locator)["cell"]) for fact in facts] == [(1, "mm", "B1"), (2, "µm", "B3")]
+        assert [(fact.value, fact.unit, fact.header.locator.cell) for fact in facts] == [(1, "mm", "B1"), (2, "µm", "B3")]
 
 
 @pytest.mark.parametrize("swapped", [False, True])
@@ -94,7 +92,7 @@ def test_partial_related_pdf_cannot_prove_no_inspections_nor_erase_a_witness(tmp
     result = clause_4(target, submitted(测量系统分析评价=[target], 控制计划=order))
     assert result.status == expected, result.suggestions
     assert result.evidence.source_format == "xlsx"
-    assert {"file:plan-pdf;page:1", "file:plan-pdf;page:2"} <= {source.locator for source in result.evidence.sources}
+    assert {("plan-pdf", 1), ("plan-pdf", 2)} <= {(source.file_version_id, source.locator.page) for source in result.evidence.sources if source.locator.kind == "pdf_page"}
     assert any("二页.pdf" in item.message and "2页" in item.message for item in result.evidence.diagnostics)
     if expected == "NG":
         assert next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "Kappa报告"
@@ -131,7 +129,7 @@ def test_complete_workbook_does_not_mean_every_selected_section_was_read(tmp_pat
     # Even the manual inspection needs a unique document identity before requesting its Kappa.
     assert item.status == "UNABLE", item.suggestions
     assert "控制计划B" in item.suggestions
-    addresses = [json.loads(x.locator) for x in item.evidence.sources]
+    addresses = [{**x.locator.model_dump(mode="json"), "file_version_id": x.file_version_id} for x in item.evidence.sources]
     assert any(x.get("kind") == "xlsx_range" and x.get("sheet") == "控制计划B" and x.get("file_version_id") == "plan" for x in addresses)
 
 
@@ -164,5 +162,5 @@ def test_prepared_layouts_of_one_pdf_keep_separate_cell_locations(tmp_path, monk
             second = ctx.workbook.active
             for ws, page in ((second, 2), (first, 1), (second, 2)):
                 location = reader.facts.cite(ws, 1, 1)
-                assert json.loads(location.locator)["page"] == page
+                assert location.locator.page == page
                 assert location.excerpt == ("Page one" if page == 1 else "Page two")

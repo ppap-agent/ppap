@@ -1,6 +1,5 @@
 """A new part and layout, not a sample-specific verdict. Exercise the production clause entry."""
 
-import json
 from operator import itemgetter
 
 import pytest
@@ -39,10 +38,10 @@ def test_required_cells_cite_the_written_row(tmp_path, spec, status):
     item = required_record_fields(source)
     assert (item.status, item.clause_id, item.priority) == (status, "SCL:2", "P1")
     assert "Valve-81" in item.suggestions
-    assert any(json.loads(loc.locator).get("sheet") == "Ax-特殊特性清单" for loc in item.evidence.sources)
+    assert any(getattr(loc.locator, "sheet", None) == "Ax-特殊特性清单" for loc in item.evidence.sources)
     if status == "NG":
         assert "特性及公差" in item.suggestions
-        assert any(json.loads(loc.locator).get("cell") == "D3" for loc in item.evidence.sources)
+        assert any(getattr(loc.locator, "cell", None) == "D3" for loc in item.evidence.sources)
 
 
 def test_unsubmitted_and_unread_sources_are_not_equivalent(tmp_path):
@@ -122,7 +121,7 @@ def test_a_mixed_list_with_no_drawing_or_pgqp1_says_which_file_writes_which_numb
     # mix part numbers) are not a place to change: neither said nor cited, so every list of the batch says it alike.
     assert point.observation == "同批各文件写的零件号不一致：《flow.xlsx》写Valve-81，《cp.xlsx》写Valve-82，《bom.xlsx》写Valve-90"
     # The other files' cells the supplier makes one.
-    sites = [json.loads(src.locator) for src in point.sources]
+    sites = [{**src.locator.model_dump(mode="json"), "file_version_id": src.file_version_id} for src in point.sources]
     assert [(site.get("file_version_id"), site["sheet"], site.get("cell")) for site in sites] == [("flow.xlsx", "表", "B1"), ("cp.xlsx", "表", "A2"), ("bom.xlsx", "表", "B1")]
     # SCL:2 asks one question of this list: what it read per part number, then which part is submitted.
     (question,) = required_record_fields(source, batch).fact_questions

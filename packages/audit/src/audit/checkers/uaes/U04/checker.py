@@ -315,7 +315,7 @@ def clause_2(form: MaterialList) -> Verdict:
             else:
                 requirement = "供应商签署区（编制、审核、批准栏或共用盖章处）至少有一处带供应商公司名称的印章，只有“受控文件”章不算"
                 observation = "供应商签署区没有带供应商公司名称的印章"
-            points.append(condition_failure(point_id=key, requirement=requirement, observation=observation, sources=visual_witnesses(observed.sources, key, False)))
+            points.append(condition_failure(point_id=key, requirement=requirement, observation=observation, sources=visual_witnesses(observed, key, False)))
         return diagnosed(ng("材料产品及分供清单" + "；".join(problems) + "。" + pending, None), *points, complete=not unlocated and all(v is not None for v in values.values()))
     if unlocated:
         return unable(pending, None)

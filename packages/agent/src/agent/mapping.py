@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from typing import Literal, cast
 
 from audit.audits import REFERENCE, TARGET, RoundWork
 from audit.checker_core import freeze_projected_points
-from audit.contracts import DiagnosticPoint
+from audit.contracts import DiagnosticPoint, EvidenceSource
 from audit.models import public_locator
 
 from agent.client import DeepError
@@ -413,36 +412,6 @@ def checker_response(
     )
 
 
-def _pdf_page_locator(locator: str) -> dict | None:
-    """Read file:{version};page:N. The version is not replaced by the target file."""
-    marker = ";page:"
-    if not locator.startswith("file:") or marker not in locator:
-        return None
-    version, _, rest = locator[len("file:") :].partition(marker)
-    if not version or any(character in version for character in " \t;"):
-        return None
-    page_text, separator, region_text = rest.partition(";region:")
-    if not page_text.isascii() or not page_text.isdigit():
-        return None
-    try:
-        page = int(page_text)
-    except ValueError:
-        return None
-    if page < 1:
-        return None
-    parsed: dict = {"kind": "pdf_page", "page": page}
-    if separator:
-        try:
-            region = json.loads(region_text)
-        except json.JSONDecodeError:
-            return None
-        parsed["region"] = region
-    if public_locator(parsed) is None:
-        return None
-    parsed["file_version_id"] = version
-    return parsed
-
-
 def _gap_blocks_pass(result) -> bool:
     evidence = getattr(result, "evidence", None)
     if evidence is None:
@@ -519,7 +488,7 @@ def _checker_finding(
     )
     if result.evidence is not None:
         for source in result.evidence.sources:
-            item = _public_source(source, fallback_version=file_version_id, file_facts=file_facts, frozen_sha256=frozen_sha256)
+            item = _public_source(source, file_facts=file_facts, frozen_sha256=frozen_sha256)
             if item is None:
                 dropped_source = True
                 continue
@@ -534,71 +503,24 @@ def _checker_finding(
     return cast(Literal["PASS", "NG", "ERR", "UNABLE", "NA"], status), suggestions, incomplete, sources
 
 
-_OBSERVATION_KEYS = frozenset({"engine", "fact", "image_index", "coverage", "observed_value", "reported_value", "read_region", "observations"})
-
-
-def _checker_locator(value: dict) -> dict | None:
-    """Project only coordinates, never provider metadata, to any customer surface."""
-    location = {key: val for key, val in value.items() if key not in _OBSERVATION_KEYS}
-    if location.get("kind") == "pdf_region":
-        if set(location) != {"kind", "page", "bbox", "coordinate_system"} or location["coordinate_system"] != "pdf_points_unrotated":
-            return None
-        region = location["bbox"]
-        if not isinstance(region, list) or len(region) != 4 or any(type(n) not in {int, float} for n in region) or not (region[0] < region[2] and region[1] < region[3]):
-            return None
-        return public_locator({"kind": "pdf_page", "page": location["page"], "region": region})
-    return public_locator(location)
-
-
-def _public_source(source, *, fallback_version: str, file_facts: Mapping[str, tuple[str, str]], frozen_sha256: Mapping[str, str] | None = None) -> dict | None:
-    """Publish only a typed locator for a file that belongs to this round.
-
-    A JSON locator may name its frozen file (``file_version_id``) and that file's
-    digest (``source_sha256``); the rest must be one ``public_locator``.
-    """
-    locator = source.locator
-    if not isinstance(locator, str):
-        return None
-    source_digest = None
-    if locator.startswith("{"):
-        try:
-            value = json.loads(locator)
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(value, dict):
-            return None
-        if "source_sha256" in value:
-            source_digest = value.pop("source_sha256")
-            if not isinstance(source_digest, str) or not source_digest:
-                return None
-        version = value.pop("file_version_id", "")
-        if not isinstance(version, str):
-            return None
-        parsed = _checker_locator(value)
-    else:
-        parsed = _pdf_page_locator(locator)
-        version = parsed.pop("file_version_id") if parsed is not None else ""
-    if parsed is None:
-        return None
-    version = version.strip() or fallback_version
+def _public_source(source: EvidenceSource, *, file_facts: Mapping[str, tuple[str, str]], frozen_sha256: Mapping[str, str] | None = None) -> dict | None:
+    """Publish a verified file reference and its original coordinates."""
+    version = source.file_version_id
     facts = file_facts.get(version)
     if facts is None:
         return None
     filename, role = facts
-    if source_digest is not None and source_digest != (frozen_sha256 or {}).get(version):
+    if source.source_sha256 is not None and source.source_sha256 != (frozen_sha256 or {}).get(version):
         return None
     if role not in {"target", "reference"} or not str(filename or "").strip():
         return None
-    excerpt = getattr(source, "excerpt", "")
-    if not isinstance(excerpt, str):
-        excerpt = ""
     return {
         "file_version_id": version,
         "filename": filename,
         "role": role,
         "kind": source.kind,
-        "locator": parsed,
-        "excerpt": excerpt[:500],
+        "locator": source.locator.model_dump(mode="json"),
+        "excerpt": source.excerpt,
     }
 
 
@@ -616,7 +538,7 @@ def _checked_diagnostic_points(
     proposed = [
         {
             **point.model_dump(mode="json", exclude={"sources"}, exclude_none=True),
-            "sources": [_public_source(witness, fallback_version=target_version, file_facts=file_facts, frozen_sha256=frozen_sha256) for witness in point.sources],
+            "sources": [_public_source(witness, file_facts=file_facts, frozen_sha256=frozen_sha256) for witness in point.sources],
         }
         for point in points
     ]

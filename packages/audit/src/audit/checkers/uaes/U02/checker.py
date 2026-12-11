@@ -86,7 +86,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
         decision = unable(decision.reason + "；" + labels.conversion_gap, None)
     if decision.status == "NG":
         points = [
-            condition_failure(point_id=key, requirement=f"“{role}”区域有{mark}", observation=f"“{role}”区域没有{mark}", sources=visual_witnesses(reading.sources, key, False))
+            condition_failure(point_id=key, requirement=f"“{role}”区域有{mark}", observation=f"“{role}”区域没有{mark}", sources=visual_witnesses(reading, key, False))
             for key, role, mark in [*((f"sign_{index}", name, "签字") for index, name in enumerate(SIGNERS)), ("supplier_seal", "供应商", "供应商有效印章")]
             if reading.state(key) == "absent"
         ]

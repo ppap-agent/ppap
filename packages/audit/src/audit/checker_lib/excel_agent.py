@@ -26,7 +26,6 @@ from audit.clause_scope import finalize_clause
 from audit.contracts import (
     AuditEvidence,
     AuditInput,
-    EvidenceSource,
     GroupContextInput,
     RuleInput,
     RuleItem,
@@ -745,17 +744,6 @@ class ExcelAgent(BaseAgent):
             raise TypeError(f"Expected openpyxl Workbook, got {type(workbook).__name__}")
         return artifact, workbook
 
-    def _check_sources(self, evidence: AuditEvidence | None) -> tuple[EvidenceSource, ...]:
-        """Keep fluent cell reads. Conversion pages do not replace them."""
-        if evidence is None:
-            return ()
-        kept: list[EvidenceSource] = []
-        for source in evidence.sources:
-            locator = source.locator
-            if isinstance(locator, str) and locator.startswith("{"):
-                kept.append(source)
-        return tuple(kept)
-
     def _with_source_evidence(self, result: AuditResult) -> AuditResult:
         artifacts = [item for item in [self._conversion_artifact, *self._related_conversion_artifacts.values()] if item is not None]
         if not artifacts:
@@ -766,7 +754,7 @@ class ExcelAgent(BaseAgent):
         primary = self._conversion_artifact
         if primary is not None:
             evidence = evidence_from_conversion(primary, file_version_id=self._file_version_label())
-            reads = self._check_sources(result.evidence)
+            reads = tuple(source for source in result.evidence.sources if source not in evidence.sources) if result.evidence is not None else ()
             diagnostics = evidence.diagnostics
             if result.evidence is not None and any(item.code == "read_locations_truncated" for item in result.evidence.diagnostics):
                 diagnostics = diagnostics + tuple(item for item in result.evidence.diagnostics if item.code == "read_locations_truncated")

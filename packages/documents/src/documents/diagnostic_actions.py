@@ -56,6 +56,8 @@ def _project_point(point: dict, evidence: list[dict], target: str, status: str, 
     sources = []
     if not isinstance(point["point_id"], str) or not point["point_id"] or not isinstance(point["sources"], list):
         return None
+    if point.get("merge_scope", "clause") not in MERGE_SCOPES:
+        return None
     for source in point["sources"]:
         # Take presentation fields only from the access-checked view, never from an unverified point.
         match = next((e for e in evidence if e["file_version_id"] == source["file_version_id"] and e["locator"] == source["locator"] and e.get("excerpt", "") == source.get("excerpt", "")), None)
@@ -86,9 +88,7 @@ def _project_point(point: dict, evidence: list[dict], target: str, status: str, 
     return row
 
 
-# Point-id prefix by which a checker says a point is about the batch, not its clause (see ``_obligation``); the same
-# prefix on a fact question's field says the question is about the batch, asked once for every file asking it.
-BATCH_POINT = "batch:"
+MERGE_SCOPES = frozenset({"clause", "file", "batch"})
 
 
 def _obligation(point: dict, action: dict, target: str, clause: str) -> list[str]:
@@ -101,9 +101,9 @@ def _obligation(point: dict, action: dict, target: str, clause: str) -> list[str
             return ["document", target, clause, point["point_id"]]
         case "complete_field":
             return ["missing_required_field", clause, point["field"], target, point["point_id"]]
-        case _ if str(point["point_id"]).startswith(BATCH_POINT):
-            # A checker marks a point that is about the batch, not about its clause (which part number the files are):
-            # every clause comparing the same files states it alike, and it is one thing to fix in this file.
+        case _ if point.get("merge_scope", "clause") in {"file", "batch"}:
+            # A checker marks a point that is about the file or the batch, not about its clause (which part number the
+            # files are): every clause comparing the same files states it alike, and it is one thing to fix in this file.
             return ["diagnostic", target, point["point_id"]]
         case _:
             return ["diagnostic", target, clause, point["point_id"]]

@@ -389,7 +389,7 @@ def clause_1(read: MsaFacts) -> Verdict:
             listed = "、".join(f"“{item}”{cells(item)}" for item in dict.fromkeys(undecided[:8]))
             ask = f"控制计划{where}的测量技术写了{listed}，计划表里没有同名的行：其中哪些是量具，要在测量系统分析计划表里设行？"
             # At the plan table's heading row, where such rows are added (the control plan's cells are another file's).
-            if asked := read.question("batch:control-plan-gauges", ask, *tables[0]["heading"], span=True):
+            if asked := read.question("control-plan-gauges", ask, *tables[0]["heading"], span=True, merge_scope="batch"):
                 questions.append(asked)
         if missing_gauges:
             problems.append(f"控制计划“测量技术/评价方法”列使用的{'、'.join(missing_gauges)}在测量系统分析计划表中没有对应行")
@@ -1196,7 +1196,7 @@ def clause_6(read: MsaFacts) -> Verdict:
             # At the plan's part-number cells the question is about; the heading only without them.
             part_cells = [place.cell for row in own_rows if (place := row.fields.get("零件号")) is not None and place.cell is not None]
             at: list[Any] = list(part_cells or next((table["heading"] for table in own_tables if table["heading"]), []))
-            asked = read.question("batch:feature-list", ask, *at, span=True)
+            asked = read.question("feature-list", ask, *at, span=True, merge_scope="batch")
             return unable(f"同批次未提交PGQP1，回退的特殊特性清单有{len(lists)}份，尚不能确定按哪一份核对，需人工复核。", None, fact_questions=(asked,) if asked else ())
         found = read.list_rows(ctx, lists[0])
         name = original_name(lists[0])

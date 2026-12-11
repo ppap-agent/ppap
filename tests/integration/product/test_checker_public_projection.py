@@ -122,10 +122,10 @@ def test_pdf_page_keeps_a_related_file_cell(tmp_path: Path) -> None:
     assert result is not None
     assert result.status == "PASS"
     assert result.evidence is not None
-    locators = [source.locator for source in result.evidence.sources]
-    assert locators[0] == "file:pdf-version;page:3;region:[0, 12, 400, 700]"
-    related = json.loads(locators[1])
-    assert related == {"kind": "xlsx_cell", "sheet": "特殊特性清单", "cell": "B2", "file_version_id": "related-version"}
+    primary, related = result.evidence.sources
+    assert primary.file_version_id == "pdf-version" and primary.locator.region == (0, 12, 400, 700)
+    assert related.file_version_id == "related-version"
+    assert related.locator.model_dump(mode="json") == {"kind": "xlsx_cell", "sheet": "特殊特性清单", "cell": "B2"}
 
     from agent.mapping import checker_response, product_result
     from agent.protocol import ExecuteRequest, FrozenFile
@@ -220,11 +220,12 @@ def test_pdf_page_keeps_a_related_file_cell(tmp_path: Path) -> None:
 
 
 def test_an_unfrozen_source_does_not_invalidate_the_clause_or_become_pass() -> None:
+    import pytest
     from agent.mapping import checker_response
     from agent.protocol import FrozenFile
     from api.web_contract import Finding
     from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
-    from pydantic import TypeAdapter
+    from pydantic import TypeAdapter, ValidationError
 
     body = {"rules": [{"id": "R9", "category": "跨文件", "rule_to_check": "特性在两份文件中一致"}]}
     target = FrozenFile(
@@ -237,7 +238,9 @@ def test_an_unfrozen_source_does_not_invalidate_the_clause_or_become_pass() -> N
         rule_body=body,
     )
 
-    def response_for(status: str, locator: str):
+    def response_for(status: str, locator: str, *, version: str = "version-1"):
+        location = json.loads(locator)
+        source = EvidenceSource.model_validate({"file_version_id": version, "kind": "structure", "locator": location})
         result = AuditResultItem(
             classification="过程流程图",
             item="跨文件",
@@ -251,12 +254,12 @@ def test_an_unfrozen_source_does_not_invalidate_the_clause_or_become_pass() -> N
                 used="structure",
                 source_format="xlsx",
                 prepared_format="xlsx",
-                sources=(EvidenceSource(kind="structure", locator=locator),),
+                sources=(source,),
             ),
         )
         return checker_response(request().model_copy(update={"files": [target]}), [(target, [result])])
 
-    outside = response_for("NG", '{"kind":"xlsx_cell","sheet":"特殊特性清单","cell":"B2","file_version_id":"outside"}')
+    outside = response_for("NG", '{"kind":"xlsx_cell","sheet":"特殊特性清单","cell":"B2"}', version="outside")
     finding = outside.findings[0]
     assert finding.status == "NG"
     assert finding.suggestions == "已比较"
@@ -277,8 +280,8 @@ def test_an_unfrozen_source_does_not_invalidate_the_clause_or_become_pass() -> N
             source_format="xlsx",
             prepared_format="xlsx",
             sources=(
-                EvidenceSource(kind="structure", locator='{"kind":"xlsx_cell","sheet":"过程流程图","cell":"A2","file_version_id":"version-1"}'),
-                EvidenceSource(kind="structure", locator='{"kind":"xlsx_cell","sheet":"特殊特性清单","cell":"B2","file_version_id":"outside"}'),
+                EvidenceSource.model_validate({"kind": "structure", "file_version_id": "version-1", "locator": {"kind": "xlsx_cell", "sheet": "过程流程图", "cell": "A2"}}),
+                EvidenceSource.model_validate({"kind": "structure", "file_version_id": "outside", "locator": {"kind": "xlsx_cell", "sheet": "特殊特性清单", "cell": "B2"}}),
             ),
         ),
     )
@@ -298,12 +301,8 @@ def test_an_unfrozen_source_does_not_invalidate_the_clause_or_become_pass() -> N
     assert mixed_finding.locator["semantic"]["evidence_incomplete"] is True
     TypeAdapter(Finding).validate_python({**finding.model_dump(), "review": None})
 
-    unread = response_for("PASS", "not-a-locator")
-    blocked = unread.findings[0]
-    assert blocked.status == "UNABLE"
-    assert "原件定位不在本次冻结文件中" in blocked.suggestions
-    assert blocked.locator["semantic"]["sources"] == []
-    TypeAdapter(Finding).validate_python({**blocked.model_dump(), "review": None})
+    with pytest.raises(ValueError):
+        response_for("PASS", "not-a-locator")
 
     for raw in (
         '{"kind":"xlsx_cell","sheet":"过程流程图","cell":"A0"}',
@@ -312,10 +311,8 @@ def test_an_unfrozen_source_does_not_invalidate_the_clause_or_become_pass() -> N
         '{"kind":"pdf_block","page":1,"block":0}',
         '{"kind":"docx_cell","table":0,"row":1,"column":1}',
     ):
-        dropped = response_for("PASS", raw).findings[0]
-        assert dropped.status == "UNABLE"
-        assert dropped.locator["semantic"]["sources"] == []
-        assert "原件定位不在本次冻结文件中" in dropped.suggestions
+        with pytest.raises(ValidationError):
+            response_for("PASS", raw)
 
     kept = {
         '{"kind":"docx_cell","table":1,"row":2,"column":3}': {"kind": "docx_cell", "table": 1, "row": 2, "column": 3},
@@ -332,8 +329,6 @@ def test_an_unfrozen_source_does_not_invalidate_the_clause_or_become_pass() -> N
 
 
 def test_checker_results_keep_clause_status_in_the_task_view_and_public_contract() -> None:
-    import json
-
     from agent.mapping import checker_response, product_result
     from api.web_contract import AuditClauseEvaluation, AuditFileReview, Coverage, Finding, Round
     from audit.audits import RoundInput, RoundWork
@@ -372,7 +367,7 @@ def test_checker_results_keep_clause_status_in_the_task_view_and_public_contract
             used="structure",
             source_format="xlsx",
             prepared_format="xlsx",
-            sources=(EvidenceSource(kind="structure", locator=json.dumps({"kind": "xlsx_cell", "sheet": "过程流程图", "cell": "A1", "file_version_id": "version-1"}, ensure_ascii=False)),),
+            sources=(EvidenceSource.model_validate({"kind": "structure", "file_version_id": "version-1", "locator": {"kind": "xlsx_cell", "sheet": "过程流程图", "cell": "A1"}}),),
             diagnostics=(EvidenceDiagnostic(code="read_gap", stage="evaluation", severity="warning", message="表头有两种读法"),),
         ),
     )

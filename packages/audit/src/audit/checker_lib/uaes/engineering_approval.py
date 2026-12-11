@@ -468,7 +468,7 @@ class ApprovalReport:
             if not read.sources:
                 raise unable("封面否决列的图像读取缺少原件位置，需人工复核。")
             for name in CATEGORIES:
-                self.mark_sources[name] = list(visual_witnesses(read.sources, name, read.values.get(name)))
+                self.mark_sources[name] = list(visual_witnesses(read, name, read.values.get(name)))
             return {name: read.state(name) for name in CATEGORIES}, None
         marks = transcribe([self.page_image()], REJECT_PROMPT, REJECT_SCHEMA)
         source = self.tables.reads.record({"kind": "pdf_page", "page": 1, "engine": "ocr_llm", "fact": "reject"}, "、".join(f"{name}:{marks.get(name)}" for name in CATEGORIES), visual=True)

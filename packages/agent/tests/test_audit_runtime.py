@@ -11,23 +11,38 @@ from agent.execution.checker_runtime import CheckerRuntime
 from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
 
 PROGRAM = b"""import os
-from audit.contracts import AuditResultItem
+from audit.clauses import clause, ok
+from audit.contracts import AuditEvidence, EvidenceSource
+from audit.engine.runtime import get_runtime
+from audit.models import FileSpan
 
-def check(context):
-    context.cache['count'] = context.cache.get('count', 0) + 1
-    return AuditResultItem(classification='test', item=context.clause_id, priority='P0',
-        status='PASS', suggestions=str(os.getpid()) + ':' + str(context.cache['count']), clause_id=context.clause_id)
+def checked(doc, batch, clause_id):
+    cache = get_runtime()._cache
+    audit_file = batch.by_audit_id[doc.file_version_id]
+    cache['count'] = cache.get('count', 0) + 1
+    evidence = AuditEvidence(required='structure', used='structure', source_format='txt', prepared_format='txt',
+        sources=(EvidenceSource(file_version_id=doc.file_version_id, kind='structure', locator=FileSpan()),))
+    return ok(str(os.getpid()) + ':' + str(cache['count']), evidence)
+
+def bind(identifier):
+    @clause(identifier)
+    def check(doc, batch):
+        return checked(doc, batch, identifier)
+    return check
 """
 
 
 def request(program=PROGRAM, clauses=("a", "b"), *, targets=2, unbound=False):
+    bindings = {clause: "checker:check_" + clause for clause in clauses}
+    if b"def bind(" in program:
+        program += "".join(f"check_{key} = bind({key!r})\n" for key in clauses).encode()
     files = {"checker.py": program}
     digest = checker_digest(files)
     sources = {f"target-{index}": f"original-{index}".encode() for index in range(targets)}
     sources["reference"] = b"reference original"
     inputs = tuple(FrozenInput(key, hashlib.sha256(data).hexdigest(), "reference" if key == "reference" else "target", key + ".txt") for key, data in sources.items())
     rules = {"rules": [{"id": clause, "rule_to_check": clause} for clause in clauses] + ([{"id": "unbound"}] if unbound else [])}
-    bound = tuple(FrozenTarget(key, "revision", "suite", "a" * 64, rules, RuleBinding("suite", digest, {clause: "checker:check" for clause in clauses})) for key in sources if key != "reference")
+    bound = tuple(FrozenTarget(key, "revision", "suite", "a" * 64, rules, RuleBinding("suite", digest, bindings)) for key in sources if key != "reference")
     snapshot = ExecutionSnapshot("tenant", "initiator", inputs, bound, "runtime", "library", {}, round_id="round")
     return snapshot, sources, {digest: files}
 
@@ -42,14 +57,14 @@ def test_one_guest_many_targets_clauses_shared_cache():
 
 
 def test_failure_isolated_without_unknown_becoming_pass():
-    program = PROGRAM.replace(b"context.cache['count'] =", b"if context.clause_id == 'a': raise RuntimeError('a secret must not escape')\n    context.cache['count'] =")
+    program = PROGRAM.replace(b"cache['count'] =", b"if clause_id == 'a': raise RuntimeError('a secret must not escape')\n    cache['count'] =")
     result = run_audit(*request(program, targets=1))
     assert [row["status"] for row in result["findings"]] == ["ERR", "PASS"]
     assert "secret" not in json.dumps(result)
 
 
 def test_clause_timeout_isolated_and_signal_restored():
-    program = PROGRAM.replace(b"context.cache['count'] =", b"if context.clause_id == 'a':\n        import time; time.sleep(1)\n    context.cache['count'] =")
+    program = PROGRAM.replace(b"cache['count'] =", b"if clause_id == 'a':\n        import time; time.sleep(1)\n    cache['count'] =")
     old = signal.getsignal(signal.SIGALRM)
     result = run_audit(*request(program, targets=1), clause_timeout=0.02)
     assert [row["status"] for row in result["findings"]] == ["ERR", "PASS"]
@@ -69,51 +84,46 @@ def test_input_integrity_fails_before_execution(mutation):
         run_audit(snapshot, sources, programs)
 
 
-def test_wrong_clause_and_wrong_source_fail_whole_contract():
-    program = PROGRAM.replace(b"clause_id=context.clause_id", b"clause_id='foreign-clause'")
-    with pytest.raises(ValueError, match="result_unknown_clause"):
-        run_audit(*request(program))
-    program = b"""def check(context):
-        return dict(classification='x',item='x',priority='P0',status='PASS',suggestions='',clause_id=context.clause_id,evidence_file_version_ids=['unauthorized'])
-"""
+def test_bare_function_is_not_a_checker_entrypoint():
+    with pytest.raises(AuditRunError, match="^checker_invalid_entrypoint$"):
+        run_audit(*request(b"def check_a(context): return None\n", clauses=("a",), targets=1))
+
+
+def test_wrong_clause_and_wrong_source_fail_whole_contract(monkeypatch):
+    from audit.clauses import Clause
+
+    original = Clause.result
+    with monkeypatch.context() as patch:
+
+        def wrong_clause(self, *args, **kwargs):
+            return original(self, *args, **kwargs).model_copy(update={"clause_id": "foreign-clause"})
+
+        patch.setattr(Clause, "result", wrong_clause)
+        with pytest.raises(ValueError, match="result_unknown_clause"):
+            run_audit(*request())
+    program = PROGRAM.replace(b"file_version_id=doc.file_version_id", b"file_version_id='unauthorized'")
     with pytest.raises(ValueError, match="result_invalid_file_reference"):
         run_audit(*request(program))
 
 
-@pytest.mark.parametrize("shared_entrypoint", [False, True])
-@pytest.mark.parametrize("result_type", ["model", "dict"])
-def test_direct_entrypoint_cannot_return_another_bound_clause(shared_entrypoint, result_type):
-    from dataclasses import replace
+def test_direct_entrypoint_cannot_return_another_bound_clause(monkeypatch):
+    from audit.clauses import Clause
 
-    program = b"""from audit.contracts import AuditResultItem
+    original = Clause.result
 
-def check(context):
-    context.cache.setdefault('calls', []).append(context.clause_id)
-    item = AuditResultItem(classification='rule', item=context.clause_id, priority='P0',
-        clause_id={'a': 'b', 'b': 'a', 'c': 'c'}[context.clause_id],
-        status='NG' if context.clause_id == 'a' else 'PASS',
-        suggestions=','.join(context.cache['calls']), checks_performed=1)
-    return item
+    def misattributed(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        return result.model_copy(update={"clause_id": {"a": "b", "b": "a", "c": "c"}[self.identifier]})
 
-def check_a(context): return check(context)
-def check_b(context): return check(context)
-def check_c(context): return check(context)
-"""
-    if result_type == "dict":
-        program = program.replace(b"return item", b"return item.model_dump()")
-    snapshot, sources, programs = request(program, clauses=("a", "b", "c"), targets=1)
-    if not shared_entrypoint:
-        target = snapshot.targets[0]
-        target = replace(target, binding=replace(target.binding, entrypoints={clause: "checker:check_" + clause for clause in ("a", "b", "c")}))
-        snapshot = replace(snapshot, targets=(target,))
-    result = run_audit(snapshot, sources, programs)
+    monkeypatch.setattr(Clause, "result", misattributed)
+    result = run_audit(*request(clauses=("a", "b", "c"), targets=1))
     assert [(row["clause_id"], row["status"]) for row in result["findings"]] == [("a", "ERR"), ("b", "ERR"), ("c", "PASS")]
-    assert [row["suggestions"] for row in result["findings"]] == ["checker_result_clause_mismatch", "checker_result_clause_mismatch", "a,b,c"]
+    assert [row["suggestions"] for row in result["findings"]][:2] == ["checker_result_clause_mismatch"] * 2
     assert all(row["coverage"] == "mapped" for row in result["coverage"])
 
 
 def test_modified_original_rejected_after_execution():
-    program = PROGRAM.replace(b"context.cache['count'] =", b"path = context.paths[context.audit_file.audit_id]\n    path.chmod(0o600); path.write_bytes(b'tampered')\n    context.cache['count'] =")
+    program = PROGRAM.replace(b"cache['count'] =", b"path = doc.path\n    path.chmod(0o600); path.write_bytes(b'tampered')\n    cache['count'] =")
     with pytest.raises(ValueError, match="snapshot_source_digest_mismatch"):
         run_audit(*request(program, targets=1))
 
@@ -124,7 +134,7 @@ def test_program_hash_checked_and_entrypoint_is_callable_only():
     with pytest.raises(AuditRunError, match="checker_program_digest_mismatch"):
         run_audit(snapshot, sources, programs)
     with pytest.raises(AuditRunError, match="checker_entrypoint_missing"):
-        run_audit(*request(b"check = None\n"))
+        run_audit(*request(b"check_a = check_b = None\n"))
 
 
 @pytest.mark.parametrize("runner", [run_audit, run_audit_process])
@@ -141,16 +151,16 @@ def test_empty_binding_never_imports_placeholder_code(runner):
 
 def test_crash_timeout_cancel_never_return_partial_success():
     with pytest.raises(AuditRunError, match="guest_failed"):
-        run_audit_process(*request(b"import os\ndef check(context): os._exit(7)\n"))
+        run_audit_process(*request(b"import os\nfrom audit.clauses import clause\n@clause('a')\ndef check_a(doc, batch): os._exit(7)\n", clauses=("a",)))
     with pytest.raises(AuditRunError, match="timeout"):
-        run_audit_process(*request(b"import time\ndef check(context): time.sleep(60)\n"), timeout=0.2)
+        run_audit_process(*request(b"import time\nfrom audit.clauses import clause\n@clause('a')\ndef check_a(doc, batch): time.sleep(60)\n", clauses=("a",)), timeout=0.2)
     with pytest.raises(AuditRunError, match="cancelled"):
         run_audit_process(*request(), cancelled=lambda: True)
 
 
 def test_provider_credentials_not_inherited(monkeypatch):
     monkeypatch.setenv("PPAP_MODEL_TEXT_API_KEY", "host-provider-secret")
-    program = PROGRAM.replace(b"context.cache['count'] =", b"assert 'PPAP_MODEL_TEXT_API_KEY' not in os.environ\n    context.cache['count'] =")
+    program = PROGRAM.replace(b"cache['count'] =", b"assert 'PPAP_MODEL_TEXT_API_KEY' not in os.environ\n    cache['count'] =")
     assert all(row["status"] == "PASS" for row in run_audit_process(*request(program))["findings"])
 
 
@@ -220,26 +230,33 @@ def test_plain_function_can_use_dataclasses_and_original_multicarrier_sources():
     word = io.BytesIO()
     docx.save(word)
     program = b"""from dataclasses import dataclass
-from audit.contracts import AuditResultItem
+from audit.clauses import clause, ok
+from audit.contracts import AuditEvidence, EvidenceSource
+from audit.engine.runtime import get_runtime
+from audit.models import FileSpan
 from documents.contracts import FileRef
 @dataclass
 class Marker:
     value: str
 
-def check(context):
+@clause("read")
+def check(doc, batch):
     import fitz
     from docx import Document
-    path = context.paths[context.audit_file.audit_id]
+    path = doc.path
     if path.suffix == '.xlsx':
-        book = context.runtime.load_workbook_auto(FileRef(location=str(path)))
+        book = get_runtime().load_workbook_auto(FileRef(location=str(path)))
         value = book.active['A1'].value
     elif path.suffix == '.pdf':
         with fitz.open(path) as pdf:
             value = pdf[0].get_text().strip()
     else:
         value = Document(path).paragraphs[0].text
-    assert len(context.sources) == 3
-    return AuditResultItem(classification='native', item='fact', priority='P0', status='PASS', suggestions=Marker(value).value, clause_id=context.clause_id)
+    assert len(batch.by_audit_id) == 3
+    fmt = path.suffix[1:]
+    evidence = AuditEvidence(required='structure', used='structure', source_format=fmt, prepared_format=fmt,
+        sources=(EvidenceSource(file_version_id=doc.file_version_id, kind='structure', locator=FileSpan()),))
+    return ok(Marker(value).value, evidence)
 """
     files = {"checker.py": program}
     digest = checker_digest(files)
@@ -254,7 +271,7 @@ def check(context):
 def test_an_operation_without_model_access_never_uses_environment_key(monkeypatch):
     from documents.model_access import model_access_scope
 
-    program = PROGRAM.replace(b"context.cache['count'] =", b"from documents.model_access import current_model_access\n    current_model_access()\n    context.cache['count'] =")
+    program = PROGRAM.replace(b"cache['count'] =", b"from documents.model_access import current_model_access\n    current_model_access()\n    cache['count'] =")
     monkeypatch.setenv("PPAP_MODEL_TEXT_API_KEY", "host-key")
     with model_access_scope(None):
         result = run_audit(*request(program))
@@ -263,8 +280,8 @@ def test_an_operation_without_model_access_never_uses_environment_key(monkeypatc
 
 def test_clause_deadline_cannot_be_swallowed_by_the_program():
     program = PROGRAM.replace(
-        b"context.cache['count'] =",
-        b"if context.clause_id == 'a':\n        try:\n            import time; time.sleep(1)\n        except Exception:\n            pass\n    context.cache['count'] =",
+        b"cache['count'] =",
+        b"if clause_id == 'a':\n        try:\n            import time; time.sleep(1)\n        except Exception:\n            pass\n    cache['count'] =",
     )
     result = run_audit(*request(program, targets=1), clause_timeout=0.01)
     assert [row["status"] for row in result["findings"]] == ["ERR", "PASS"]
@@ -274,7 +291,7 @@ def test_clause_deadline_cannot_be_swallowed_by_the_program():
 def test_clause_reads_its_own_time_limit():
     # A model read inside the clause sizes itself to this; outside a clause there is no limit to read.
     program = PROGRAM.replace(b"import os\n", b"import os\nfrom audit.engine.runtime import clause_seconds_left\n").replace(
-        b"str(os.getpid()) + ':' + str(context.cache['count'])", b"str(clause_seconds_left())"
+        b"str(os.getpid()) + ':' + str(cache['count'])", b"str(clause_seconds_left())"
     )
     from audit.engine.runtime import clause_seconds_left
 
@@ -302,10 +319,10 @@ def test_transcribing_scanned_pages_is_charged_to_neither_the_clause_nor_the_fil
     program = (
         PROGRAM.replace(b"import os\n", b"import os, tempfile\nfrom audit.engine.runtime import clause_seconds_left\nfrom audit.tools.scan_transcription import readable_pdf\n")
         .replace(
-            b"context.cache['count'] =",
-            b"path = os.path.join(tempfile.mkdtemp(), 'scan.pdf'); open(path, 'wb').write(b'%PDF scan')\n    pages = readable_pdf(path)[1].pages\n    context.cache['count'] =",
+            b"cache['count'] =",
+            b"path = os.path.join(tempfile.mkdtemp(), 'scan.pdf'); open(path, 'wb').write(b'%PDF scan')\n    pages = readable_pdf(path)[1].pages\n    cache['count'] =",
         )
-        .replace(b"str(os.getpid()) + ':' + str(context.cache['count'])", b"str(pages) + ':' + str(clause_seconds_left() > 0.1)")
+        .replace(b"str(os.getpid()) + ':' + str(cache['count'])", b"str(pages) + ':' + str(clause_seconds_left() > 0.1)")
     )
     result = run_audit(*request(program, targets=1), clause_timeout=0.2, target_seconds=0.25)
     assert [(row["status"], row["suggestions"]) for row in result["findings"]] == [("PASS", "(1,):True"), ("PASS", "(1,):True")]
@@ -323,9 +340,7 @@ def test_usage_receipts_are_returned_and_parent_scope_restored():
 
     tracker = get_token_tracker()
     parent = tracker.start_request_tracking()
-    program = PROGRAM.replace(
-        b"context.cache['count'] =", b"from audit.usage import get_token_tracker\n    get_token_tracker().record_token_usage(3, 2, model_name='controlled')\n    context.cache['count'] ="
-    )
+    program = PROGRAM.replace(b"cache['count'] =", b"from audit.usage import get_token_tracker\n    get_token_tracker().record_token_usage(3, 2, model_name='controlled')\n    cache['count'] =")
     try:
         result = run_audit(*request(program, targets=1))
         assert result["usage"]["total_tokens"] == 10
@@ -339,14 +354,14 @@ def test_usage_receipts_are_returned_and_parent_scope_restored():
 
 
 def test_unknown_usage_never_becomes_zero():
-    program = PROGRAM.replace(b"context.cache['count'] =", b"from audit.usage import get_token_tracker\n    get_token_tracker().record_unreported_usage()\n    context.cache['count'] =")
+    program = PROGRAM.replace(b"cache['count'] =", b"from audit.usage import get_token_tracker\n    get_token_tracker().record_unreported_usage()\n    cache['count'] =")
     usage = run_audit(*request(program, targets=1))["usage"]
     assert usage["total_tokens"] is None
     assert not usage["usage_complete"]
 
 
 def test_original_filename_survives_safe_local_materialization():
-    program = PROGRAM.replace(b"context.cache['count'] =", b"assert context.audit_file.file_metadata['original_filename'] == context.audit_file.audit_id + '.txt'\n    context.cache['count'] =")
+    program = PROGRAM.replace(b"cache['count'] =", b"assert audit_file.file_metadata['original_filename'] == audit_file.audit_id + '.txt'\n    cache['count'] =")
     assert all(row["status"] == "PASS" for row in run_audit(*request(program))["findings"])
 
 
@@ -354,10 +369,8 @@ def test_reference_type_is_visible_without_a_reference_rule():
     from dataclasses import replace
 
     program = PROGRAM.replace(
-        b"context.cache['count'] =",
-        b"assert [item.audit_id for item in context.group_context.by_doc_type['control-plan']] == ['reference']\n"
-        b"    assert 'reference' not in context.group_context.rules_by_id\n"
-        b"    context.cache['count'] =",
+        b"cache['count'] =",
+        b"assert [item.audit_id for item in batch.by_doc_type['control-plan']] == ['reference']\n    assert 'reference' not in batch.rules_by_id\n    cache['count'] =",
     )
     snapshot, sources, programs = request(program, targets=1)
     snapshot = replace(snapshot, inputs=tuple(replace(item, document_type="control-plan") if item.role == "reference" else item for item in snapshot.inputs))
@@ -368,13 +381,13 @@ def test_reference_rule_and_appendix_are_frozen_and_survive_guest_serialization(
     from dataclasses import replace
 
     program = PROGRAM.replace(
-        b"context.cache['count'] =",
-        b"related = context.group_context.rules_by_id['reference']\n"
+        b"cache['count'] =",
+        b"related = batch.rules_by_id['reference']\n"
         b"    assert related.rule_id == 'related-revision'\n"
         b"    assert related.rules[0]['rule_to_check'] == 'confirmed reference rule'\n"
         b"    assert related.appendix == [{'instruction': 'confirmed attachment'}]\n"
-        b"    assert context.group_context.rules_by_id[context.audit_file.audit_id].rule_id == 'revision'\n"
-        b"    context.cache['count'] =",
+        b"    assert batch.rules_by_id[audit_file.audit_id].rule_id == 'revision'\n"
+        b"    cache['count'] =",
     )
     snapshot, sources, programs = request(program, targets=1)
     body = {"type": "control-plan", "rules": [{"id": "r", "rule_to_check": "confirmed reference rule"}]}
@@ -393,7 +406,9 @@ def test_reference_rule_and_appendix_are_frozen_and_survive_guest_serialization(
 
 
 def test_shared_program_module_is_loaded_once_per_audit():
-    program = PROGRAM.replace(b"def check(context):", b"calls = 0\n\ndef check(context):\n    global calls\n    calls += 1").replace(b"str(context.cache['count'])", b"str(calls)")
+    program = PROGRAM.replace(b"def checked(doc, batch, clause_id):", b"calls = 0\n\ndef checked(doc, batch, clause_id):\n    global calls\n    calls += 1").replace(
+        b"str(cache['count'])", b"str(calls)"
+    )
     result = run_audit(*request(program))
     assert [item["suggestions"] for item in result["findings"]] == [f"{os.getpid()}:{index}" for index in range(1, 5)]
 
@@ -404,7 +419,7 @@ def test_program_without_resources_cannot_import_another_suite_resource(monkeypa
 
     foreign = ModuleType("resources")
     monkeypatch.setitem(sys.modules, "resources", foreign)
-    program = PROGRAM.replace(b"context.cache['count'] =", b"import sys\n    assert 'resources' not in sys.modules\n    context.cache['count'] =")
+    program = PROGRAM.replace(b"cache['count'] =", b"import sys\n    assert 'resources' not in sys.modules\n    cache['count'] =")
     assert all(item["status"] == "PASS" for item in run_audit(*request(program))["findings"])
     assert sys.modules["resources"] is foreign
 
@@ -476,8 +491,8 @@ def test_all_standard_suites_execute_explicit_clauses_without_claiming_correctne
 
 def test_unavailable_target_survives_real_guest_without_losing_other_targets():
     program = PROGRAM.replace(
-        b"context.cache['count'] =",
-        b"assert context.audit_file.audit_id != 'target-0'\n    assert 'target-0' not in context.paths\n    assert 'target-0' in context.group_context.unavailable_files\n    context.cache['count'] =",
+        b"cache['count'] =",
+        b"assert audit_file.audit_id != 'target-0'\n    assert 'target-0' not in batch.by_audit_id\n    assert 'target-0' in batch.unavailable_files\n    cache['count'] =",
     )
     snapshot, sources, programs = request(program)
     del sources["target-0"]
@@ -533,7 +548,8 @@ def test_sample_photo_pass_cites_frozen_header_for_each_listed_format(suffix, fo
     evidence = finding["evidence"]
     (observation,) = evidence["sources"]
     assert evidence["source_format"] == suffix[1:]
-    assert json.loads(observation["locator"]) == {"kind": "file_version", "bytes": "0-15", "file_version_id": "original"}
+    assert observation["file_version_id"] == "original"
+    assert observation["locator"] == {"kind": "file_version", "bytes": "0-15"}
     assert observation["excerpt"] == f"文件头：{data[:8].hex(' ')}（{format_name}）"
     assert finding["suggestions"] == f"文件sample{suffix}的文件头为{format_name}格式，属条文所列图片格式（jpg／jpeg／png／bmp／tif／tiff）。"
 
@@ -543,10 +559,11 @@ def test_sample_photo_rejections_cite_the_observed_original(suffix, data):
     finding = run_uaes_clause("U13", suffix, data)
     assert (finding["status"], finding["checks_performed"]) == ("NG", 1)
     (source,) = finding["evidence"]["sources"]
-    expected = {"kind": "file_version", "file_version_id": "original"}
+    assert source["file_version_id"] == "original"
+    expected = {"kind": "file_version"}
     if data:
         expected["bytes"] = f"0-{len(data) - 1}"
-    assert json.loads(source["locator"]) == expected
+    assert source["locator"] == expected
     assert (data.hex(" ") if data else "0 字节") in source["excerpt"]
     if len(data) < 4:
         assert "文件头不足4字节" in finding["suggestions"]
@@ -602,14 +619,15 @@ def test_measurement_comparison_signatures_and_seal_on_originals(monkeypatch, su
     item = run_uaes_clause("U02", suffix, stream.getvalue())
     assert (item["clause_id"], item["status"]) == ("MCMP:1", expected)
     (visual,) = [s for s in item["evidence"]["sources"] if s["kind"] == "visual"]
-    assert json.loads(visual["locator"]) == {**locator, "file_version_id": "original"}
+    assert visual["file_version_id"] == "original"
+    assert visual["locator"] == locator
     assert visual["excerpt"] == "签署区"
     if seal is False:
         assert item["suggestions"] == "测量比较报告供应商签署区没有加盖供应商有效印章。"
     if expected == "UNABLE":
         assert "尚未能从原件全部核实" in item["suggestions"]
     if suffix == ".pdf":
-        assert any(json.loads(s["locator"]) == {"kind": "pdf_page", "page": 1, "file_version_id": "original"} for s in item["evidence"]["sources"] if s["locator"].startswith("{"))
+        assert any(s["locator"] == {"kind": "pdf_page", "page": 1} and s["file_version_id"] == "original" for s in item["evidence"]["sources"])
     assert item["checks_performed"] == (6 if suffix == ".xlsx" else 2 if suffix == ".pdf" else 0 if expected == "UNABLE" else 1)
 
 
@@ -654,9 +672,11 @@ def test_measurement_report_lists_only_missing_signer_fields(suffix):
 
 
 def _region_result(locator: dict):
-    from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
+    from audit.contracts import AuditEvidence, AuditResultItem
+    from audit.tools.read import evidence_source
 
-    evidence = AuditEvidence(required="structure", used="structure", source_format="pdf", prepared_format="xlsx", sources=(EvidenceSource(kind="structure", locator=json.dumps(locator), excerpt="5"),))
+    source = evidence_source(locator.get("file_version_id", "target"), locator, "5")
+    evidence = AuditEvidence(required="structure", used="structure", source_format="pdf", prepared_format="xlsx", sources=(source,))
     return AuditResultItem(classification="rule", item="R1", clause_id="R1", priority="P0", status="PASS", suggestions="ok", checks_performed=1, evidence=evidence)
 
 
@@ -677,17 +697,20 @@ def test_a_pdf_region_on_an_existing_page_is_published_by_its_page(tmp_path):
     paths = {"target": _one_page_pdf(tmp_path)}
     located = {"kind": "pdf_region", "page": 1, "bbox": [1, 2, 30, 40], "coordinate_system": "pdf_points_unrotated", "fact": "x", "file_version_id": "target"}
     unrotated = {"kind": "pdf_region", "page": 1, "bbox": [1, 2, 30, 40], "engine": "ocr_llm"}
-    first = json.loads(_evidence_references(_region_result(located), "target", paths, {})["evidence"]["sources"][0]["locator"])
-    second = json.loads(_evidence_references(_region_result(unrotated), "target", paths, {})["evidence"]["sources"][0]["locator"])
-    assert first == {"kind": "pdf_page", "file_version_id": "target", "page": 1, "region": [1, 2, 30, 40]}
-    assert second == {"kind": "pdf_page", "file_version_id": "target", "page": 1}
+    first = _evidence_references(_region_result(located), "target", paths, {})["evidence"]["sources"][0]["locator"]
+    second = _evidence_references(_region_result(unrotated), "target", paths, {})["evidence"]["sources"][0]["locator"]
+    assert first == {"kind": "pdf_page", "page": 1, "region": [1, 2, 30, 40]}
+    assert second == {"kind": "pdf_page", "page": 1}
     assert public_locator({k: v for k, v in first.items() if k != "file_version_id"}) is not None
 
 
-@pytest.mark.parametrize("change", [{"page": 2}, {"page": "1"}, {"file_version_id": "outside"}])
+@pytest.mark.parametrize("change", [{"page": 2}, {"bbox": [1, 2, 300, 40]}, {"file_version_id": "outside"}])
 def test_a_pdf_region_the_frozen_original_cannot_place_stays_unpublishable(tmp_path, change):
     from agent.execution.audit_runtime import _evidence_references
 
     paths = {"target": _one_page_pdf(tmp_path)}
-    locator = {"kind": "pdf_region", "page": 1, "bbox": [1, 2, 30, 40], "file_version_id": "target", **change}
-    assert json.loads(_evidence_references(_region_result(locator), "target", paths, {})["evidence"]["sources"][0]["locator"])["kind"] == "pdf_region"
+    locator = {"kind": "pdf_region", "page": 1, "bbox": [1, 2, 30, 40], "coordinate_system": "pdf_points_unrotated", "file_version_id": "target", **change}
+    result = _evidence_references(_region_result(locator), "target", paths, {})
+    assert result["status"] == "UNABLE"
+    assert result["evidence"]["sources"] == []
+    assert result["evidence"]["diagnostics"][-1]["blocks_pass"] is True

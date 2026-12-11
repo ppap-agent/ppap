@@ -1,7 +1,5 @@
 """U04 findings cite the material list cells their basis names; the verdict and the basis stay as they were."""
 
-import json
-
 import pytest
 from audit.checkers.uaes.U04.checker import clause_1
 from openpyxl import Workbook
@@ -23,7 +21,7 @@ def _check(tmp_path, rows):
 
 
 def _cited(result):
-    return [area["cell"] for source in (result.evidence.sources if result.evidence else ()) if (area := json.loads(source.locator)).get("kind") == "xlsx_cell"]
+    return [source.locator.cell for source in (result.evidence.sources if result.evidence else ()) if source.locator.kind == "xlsx_cell"]
 
 
 def test_empty_fields_cite_their_cells(tmp_path):
@@ -31,7 +29,7 @@ def test_empty_fields_cite_their_cells(tmp_path):
     assert result.status == "NG"
     assert "表头IMDS表单ID号" in result.suggestions and "第4行“供应商”未填" in result.suggestions
     assert {"B2", "D4"} <= set(_cited(result))
-    assert {"B2", "D4"} <= {json.loads(p.sources[0].locator)["cell"] for p in result.diagnostic_points if p.kind == "missing_required_field"}
+    assert {"B2", "D4"} <= {p.sources[0].locator.cell for p in result.diagnostic_points if p.kind == "missing_required_field"}
 
 
 def test_material_records_preserve_sheet_and_blank_cell_boundaries(tmp_path):
@@ -51,7 +49,7 @@ def test_material_records_preserve_sheet_and_blank_cell_boundaries(tmp_path):
 
     lines = list(material_field_lines(str(path)))
     assert [text for text, _ in lines] == ["<SHEET>", "工装", "A", "材料", "Acetal", "<ROW>", "材料：AlSi12", "<SHEET>"]
-    assert lines[-2][1] == {"kind": "cell", "sheet": "输入", "cell": "B4"}
+    assert lines[-2][1] == {"kind": "xlsx_cell", "sheet": "输入", "cell": "B4"}
 
 
 def workbook(path, title, rows):
@@ -87,10 +85,10 @@ def test_drawing_joins_the_unique_part_before_checking_name(tmp_path):
         if status == "NG":
             (point,) = result.diagnostic_points
             assert point.kind == "wrong_document" and point.part_number == "b75-X" and point.found_part_number == "B75-X"
-            assert [json.loads(source.locator)["file_version_id"] for source in point.sources] == ["item.xlsx", "counterpart"]
+            assert [source.file_version_id for source in point.sources] == ["item.xlsx", "counterpart"]
         else:
             assert not result.diagnostic_points
-        sources = {(json.loads(s.locator)["file_version_id"], s.excerpt) for s in result.evidence.sources}
+        sources = {(s.file_version_id, s.excerpt) for s in result.evidence.sources}
         assert ("item.xlsx", "b75-X") in sources and ("counterpart", number) in sources
 
 
@@ -103,13 +101,13 @@ def test_trace_both_directions_with_an_unseen_material(tmp_path):
     result = clause_4(target, reference(path, "过程流程图"))
     assert result.status == "PASS", result.suggestions
     assert result.suggestions.count("↔") == 2
-    assert {json.loads(s.locator)["file_version_id"] for s in result.evidence.sources} == {"list.xlsx", "counterpart"}
+    assert {s.file_version_id for s in result.evidence.sources} == {"list.xlsx", "counterpart"}
     workbook(path, "工艺", [["工序名称"], ["核心原材料入库：C912Q"], ["核心原材料入库：C912Q1"]])
     unresolved = clause_4(target, reference(path, "过程流程图"))
     assert unresolved.status == "UNABLE" and "C912Q1" in unresolved.suggestions
     (point,) = unresolved.diagnostic_points
     assert point.kind == "unread" and "C912Q1" in point.reason
-    assert json.loads(point.sources[0].locator)["file_version_id"] == "counterpart"
+    assert point.sources[0].file_version_id == "counterpart"
 
 
 def test_confirmed_blank_signature_survives_unlocated_required_role(tmp_path):

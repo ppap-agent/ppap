@@ -1,7 +1,5 @@
 """Control-plan counterexamples remain scoped to the same original, operation and comparison operand."""
 
-import json
-
 from audit.checkers.uaes.U08 import checker
 from audit.contracts import AuditInput, GroupContextInput
 from openpyxl import Workbook
@@ -31,7 +29,7 @@ def purchase(path, *requirements):
 def spans(point, version):
     out = []
     for source in point.sources:
-        loc = json.loads(source.locator)
+        loc = {**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id}
         if loc["file_version_id"] == version:
             out.append((loc.get("cell", loc.get("start")), loc.get("cell", loc.get("end"))))
     return out

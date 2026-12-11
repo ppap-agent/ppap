@@ -58,10 +58,10 @@ def test_public_fallback_uses_original_text_locations_and_one_clause(tmp_path, m
     checked = agent.check(0)
     assert checked.status == "PASS"
     assert checked.evidence.sources[0].kind == "structure"
-    source = json.loads(checked.evidence.sources[0].locator)
-    assert source["file_version_id"] == audit.audit_id
-    assert source["source_sha256"] == hashlib.sha256(open(audit.file_url, "rb").read()).hexdigest()
-    assert source["kind"] == ("docx_paragraph" if suffix == ".docx" else "text_line")
+    source = checked.evidence.sources[0]
+    assert source.file_version_id == audit.audit_id
+    assert source.source_sha256 == hashlib.sha256(open(audit.file_url, "rb").read()).hexdigest()
+    assert source.locator.kind == ("docx_paragraph" if suffix == ".docx" else "file_version")
     calls, _ = model
     assert len(calls) == 1
     request = calls[0]

@@ -28,6 +28,8 @@ class FactQuestion(BaseModel):
     prompt: str = Field(min_length=1, max_length=PROMPT_LIMIT)
     answer_type: Literal["boolean", "text"]
     locator: dict[str, Any]
+    # How far one answer reaches: this clause only, every clause of this file, or the same question across the batch's files.
+    merge_scope: Literal["clause", "file", "batch"] = "clause"
 
     @field_validator("locator")
     @classmethod

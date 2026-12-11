@@ -1,7 +1,5 @@
 """Exercise the declared production clauses on renamed, versioned evidence."""
 
-import json
-
 import pytest
 from audit.checkers.uaes.U06.checker import (
     complete_key_agreement,
@@ -60,11 +58,11 @@ def test_count_and_indices_have_inclusive_bounds_and_independent_evidence(tmp_pa
     assert [pt.field for pt in points] == (["读数次数"] if count < 125 else []) + (["Cpk"] if cpk < 1.33 else [])
     for pt in points:
         assert pt.kind == "out_of_range" and pt.value < pt.lower and pt.lower_inclusive and pt.upper is None
-        assert json.loads(pt.sources[0].locator)["cell"] == ("B5" if pt.field == "读数次数" else "B6")
+        assert pt.sources[0].locator.cell == ("B5" if pt.field == "读数次数" else "B6")
     if ppk is None:
         (absent,) = outcomes[1].diagnostic_points
         assert absent.kind == "condition_failed"  # No measured Ppk: do not report a numerical violation or invent a cell to edit.
-        assert json.loads(absent.sources[0].locator)["cell"] == "A4"  # The statistics region actually inspected.
+        assert absent.sources[0].locator.cell == "A4"  # The statistics region actually inspected.
         assert "没有给出Ppk" in outcomes[1].suggestions
 
 
@@ -74,7 +72,7 @@ def test_row_targets_do_not_require_plan_for_passing_row(tmp_path, actual, remar
     path = source(tmp_path / "renamed.xlsx", {"索引": rows})
     result = row_targets_or_plan(path)
     assert result.status == status
-    assert any(json.loads(s.locator).get("cell") == "C3" for s in result.evidence.sources)
+    assert any(getattr(s.locator, "cell", None) == "C3" for s in result.evidence.sources)
 
 
 @pytest.mark.parametrize("study", [True, False])
@@ -91,7 +89,7 @@ def test_pooled_directory_and_local_study_are_independent(tmp_path, study):
     of_study = directory_and_record_coverage(path, data)
     assert of_mark.status == "PASS"
     assert of_study.status == ("PASS" if study else "NG")
-    assert any(json.loads(s.locator).get("file_version_id") == plan.stem for s in of_mark.evidence.sources)
+    assert any(s.file_version_id == plan.stem for s in of_mark.evidence.sources)
 
 
 def test_exact_spec_uses_fields_not_derived_endpoints(tmp_path):
@@ -107,11 +105,11 @@ def test_exact_spec_uses_fields_not_derived_endpoints(tmp_path):
     assert {pt.field for pt in result.diagnostic_points} == {"阀芯外径：名义值", "阀芯外径：上公差", "阀芯外径：下公差"}
     for pt in result.diagnostic_points:
         assert pt.kind == "mismatch" and pt.expected_role == "图纸" and pt.actual_role == "研究页"
-        expected, measured, *_ = (json.loads(link.locator) for link in pt.sources)
+        expected, measured, *_ = ({**link.locator.model_dump(mode="json"), "file_version_id": link.file_version_id} for link in pt.sources)
         assert expected["file_version_id"] == drawing.stem and measured["file_version_id"] == path.name
         assert expected["cell"] in {"C3", "D3", "E3"} and measured["cell"] in {"B1", "B2"}
 
-    assert any(json.loads(s.locator).get("file_version_id") == drawing.stem for s in result.evidence.sources)
+    assert any(s.file_version_id == drawing.stem for s in result.evidence.sources)
 
 
 def test_unread_submitted_plan_or_drawing_is_not_a_missing_one(tmp_path):
@@ -133,7 +131,7 @@ def test_native_study_cites_measured_index_not_only_the_directory(tmp_path):
     plan = source(tmp_path / "plan.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯外径", "√", "√", "定量"]]})
     result = directory_and_record_coverage(location, audit_batch(E12=plan))
     assert result.status == "PASS"
-    assert any(json.loads(s.locator).get("sheet") == "独立页" and s.excerpt == "1.67" for s in result.evidence.sources)
+    assert any(getattr(s.locator, "sheet", None) == "独立页" and s.excerpt == "1.67" for s in result.evidence.sources)
 
 
 def test_drawing_full_roles_can_be_printed_on_a_renamed_sheet(tmp_path):
@@ -144,7 +142,7 @@ def test_drawing_full_roles_can_be_printed_on_a_renamed_sheet(tmp_path):
     )
     result = complete_key_agreement(path, audit_batch(图纸=drawing))
     assert result.status == "PASS"
-    cited = [(json.loads(s.locator), s.excerpt) for s in result.evidence.sources]
+    cited = [({**s.locator.model_dump(mode="json"), "file_version_id": s.file_version_id}, s.excerpt) for s in result.evidence.sources]
     assert any(loc.get("sheet") == "改名页" and loc.get("cell") == "C4" and extract == "11+0.1/-0.1" for loc, extract in cited)
     assert any(loc.get("sheet") == "不同页签名" and loc.get("cell") == "B2" and extract == "⌀11±0.1" for loc, extract in cited)
 
@@ -189,7 +187,7 @@ def test_independent_spec_mismatch_survives_unread_lower_tolerance(tmp_path, inc
     assert "下公差" in result.suggestions
     if status == "NG":
         assert "名义值不一致" in result.suggestions
-        cited = {(json.loads(item.locator).get("file_version_id"), json.loads(item.locator).get("cell"), item.excerpt) for item in result.evidence.sources}
+        cited = {(item.file_version_id, getattr(item.locator, "cell", None), item.excerpt) for item in result.evidence.sources}
         assert (path.name, "B1", "11") in cited
         assert (drawing.stem, "C3", "12") in cited
 
@@ -263,7 +261,7 @@ def test_unread_combined_spec_does_not_erase_or_confirm_separate_fields(tmp_path
     result = complete_key_agreement(path, audit_batch(图纸=drawing))
     assert result.status == status
     assert "规格尚未核实" in result.suggestions
-    cited = {(json.loads(item.locator).get("file_version_id"), json.loads(item.locator).get("cell")) for item in result.evidence.sources}
+    cited = {(item.file_version_id, getattr(item.locator, "cell", None)) for item in result.evidence.sources}
     assert ((drawing.stem, "F3") if side == "图纸" else (path.name, "B2")) in cited
     if status == "NG":
         assert "名义值不一致" in result.suggestions
@@ -305,7 +303,7 @@ def test_unread_drawing_row_only_blocks_spec_comparison_if_it_can_share_the_same
         row = 3 if reverse else 4
         address = f"A{row}" if peer_name == "#VALUE!" else f"B{row}"
         assert address in result.suggestions
-        cited = {(json.loads(item.locator).get("file_version_id"), json.loads(item.locator).get("cell"), item.excerpt) for item in result.evidence.sources}
+        cited = {(item.file_version_id, getattr(item.locator, "cell", None), item.excerpt) for item in result.evidence.sources}
         assert (drawing.stem, address, "#VALUE!") in cited
 
 
@@ -384,7 +382,7 @@ def test_study_with_unread_identity_retains_a_known_possible_name(tmp_path, othe
     assert result.status == status
     if status == "UNABLE":
         assert "“研究二”B8的特性名称未读出" in result.suggestions
-        assert any(json.loads(item.locator).get("sheet") == "研究二" and item.excerpt == "#VALUE!" for item in result.evidence.sources)
+        assert any(getattr(item.locator, "sheet", None) == "研究二" and item.excerpt == "#VALUE!" for item in result.evidence.sources)
     else:
         assert "名义值不一致" in result.suggestions
 
@@ -413,7 +411,7 @@ def test_report_and_drawing_have_independent_physical_units(tmp_path, scope_unit
     assert outcome.status == status, outcome.suggestions
     if (study_unit, status) == ("°", "NG"):
         assert "名义值、上公差、下公差不一致" in outcome.suggestions and "11 mm" in outcome.suggestions and "11 °" in outcome.suggestions
-    sources = {(json.loads(src.locator).get("sheet"), src.excerpt) for src in outcome.evidence.sources}
+    sources = {(getattr(src.locator, "sheet", None), src.excerpt) for src in outcome.evidence.sources}
     assert ("图纸全部特殊特性", "mm") in sources
     if study_unit:
         assert ("新的页签", study_unit) in sources
@@ -451,7 +449,7 @@ def test_fill_can_mark_an_empty_cell_and_wrong_part_cannot_supply_a_study(tmp_pa
     assert outcome.status == "NG" and not outcome.diagnostic_complete
     (point,) = outcome.diagnostic_points
     assert point.kind == "mismatch" and (point.expected, point.actual) == ("Valve-X", "Valve-OTHER")
-    assert {(json.loads(ref.locator)["sheet"], ref.excerpt) for ref in point.sources} == {("目录", "Valve-X"), ("研究", "Valve-OTHER")}
+    assert {(ref.locator.sheet, ref.excerpt) for ref in point.sources} == {("目录", "Valve-X"), ("研究", "Valve-OTHER")}
 
 
 def test_known_spec_disagreement_survives_potential_additional_drawing(tmp_path):
@@ -552,7 +550,7 @@ def test_authored_uncomputed_capability_target_is_not_blank(tmp_path, plan, targ
         outcome = row_targets_or_plan(report_path)
     assert outcome.status == expected, outcome.suggestions
     if target is not None:
-        assert any(json.loads(item.locator).get("sheet") == ("PGQP1" if plan else "汇总") and json.loads(item.locator).get("cell") == "B3" for item in outcome.evidence.sources)
+        assert any(getattr(item.locator, "sheet", None) == ("PGQP1" if plan else "汇总") and getattr(item.locator, "cell", None) == "B3" for item in outcome.evidence.sources)
 
 
 def banded(path, rows, merges=()):
@@ -659,4 +657,4 @@ def test_directory_rows_of_one_name_pair_one_to_one_with_its_pages(tmp_path, pag
     outcome = directory_and_record_coverage(path, audit_batch(E12=pg))
     assert outcome.status == status, outcome.suggestions
     if status == "PASS":
-        assert sum(json.loads(s.locator).get("sheet", "").startswith("研究") for s in outcome.evidence.sources) >= pages
+        assert sum(getattr(s.locator, "sheet", "").startswith("研究") for s in outcome.evidence.sources) >= pages

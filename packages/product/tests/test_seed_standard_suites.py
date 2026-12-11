@@ -82,8 +82,8 @@ def test_seed_installs_directory_sources():
 
 
 LEGACY_CARRIER = {
-    "checker.py": b"from audit.standard_library import check_clause\nRESOURCES = {'carriers': {}, 'methods': {}}\ndef check(context):\n    return check_clause(context, RESOURCES)\n",
-    "rules.json": b'{"rules": [{"id": "U08:1"}], "checker_binding": {"U08:1": "checker:check"}}',
+    "checker.py": b"from types import SimpleNamespace\ndef create_audit(audit_file, rule, group_context):\n    return SimpleNamespace(checks=())\n",
+    "rules.json": b'{"rules": [{"id": "U08:1"}], "checker_binding": {"U08:1": "checker:create_audit"}}',
 }
 
 
@@ -114,7 +114,16 @@ def test_identical_directory_copies_stay_distinct_without_a_new_digest():
 
     directory = next(suite for suite in predefined_directory_suites() if suite.source_path == "uaes/U08")
     copy = replace(directory, source_path="UAES-v6/U08")
-    legacy = StandardSuite("UAES:U08", "控制计划", "UAES", "U08", (), MappingProxyType(LEGACY_CARRIER), MappingProxyType({"U08:1": "checker:check"}), "historical/uaes/控制计划（CP）审核规则.docx")
+    legacy = StandardSuite(
+        "UAES:U08",
+        "控制计划",
+        "UAES",
+        "U08",
+        (),
+        MappingProxyType(LEGACY_CARRIER),
+        MappingProxyType({"U08:1": "checker:create_audit"}),
+        "historical/uaes/控制计划（CP）审核规则.docx",
+    )
     assert directory.files == copy.files
     assert directory.revision_digest == copy.revision_digest
     assert directory.revision_digest != legacy.revision_digest

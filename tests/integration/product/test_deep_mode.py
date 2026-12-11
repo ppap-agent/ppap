@@ -54,13 +54,17 @@ TARGET_BYTES = _workbook("target-bytes")
 
 # This source checks only the exact synthetic fixture bytes. It is deliberately
 # not a PPAP business checker or a replacement for provider-semantic acceptance.
-FIXTURE_CHECKER = f"""from audit.contracts import AuditResultItem
+FIXTURE_CHECKER = f"""from audit.clauses import Verdict, clause
+from audit.contracts import AuditEvidence, EvidenceSource
+from audit.models import FileSpan
 
-def check(context):
-    matches = context.sources[context.audit_file.audit_id] == {TARGET_BYTES!r}
-    return AuditResultItem(classification="fixture", item="Fixture bytes", priority="P0",
-                           status="PASS" if matches else "NG", suggestions="Synthetic byte check",
-                           clause_id=context.clause_id, checks_performed=1)
+def check(doc, batch):
+    matches = doc.path.read_bytes() == {TARGET_BYTES!r}
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan())
+    evidence = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(source,))
+    return Verdict("PASS" if matches else "NG", "Synthetic byte check", evidence)
+
+check_presence = clause("presence", title="Fixture bytes")(check)
 """
 
 
@@ -101,7 +105,7 @@ def test_controlled_guests_bind_full_frozen_model_identity(tmp_path, core_system
         "tenant",
         "initiator",
         (FrozenInput("target", hashlib.sha256(sources["target"]).hexdigest(), "target", "target.txt"),),
-        (FrozenTarget("target", "suite-revision", "fixture", "b" * 64, rules, RuleBinding("fixture", digest, {"presence": "checker:check"})),),
+        (FrozenTarget("target", "suite-revision", "fixture", "b" * 64, rules, RuleBinding("fixture", digest, {"presence": "checker:check_presence"})),),
         "runtime",
         "library",
         identity,

@@ -50,7 +50,7 @@ def bound_title(data: dict, titles: Collection[str]) -> tuple[dict, str] | None:
         return None
     if "table" in location:
         if "row" not in location:
-            return {"kind": "file_version", "sheet": location["table"]}, str(location["table"])
+            return {"kind": "xlsx_cell", "sheet": location["table"], "cell": "A1"}, str(location["table"])
         location = cell_locator(data["source"]["format"], location["table"], location["row"], location["column"]).model_dump(mode="json")
     return next(((loc, text) for text, loc in located_text(data) if loc == location), None)
 

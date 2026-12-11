@@ -89,7 +89,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
                                     point_id=f"sign:{role}",
                                     requirement=f"供应商“{role}”栏手写签字（纯打印体姓名不算，电子手写签名也算）",
                                     observation="没有手写签字",
-                                    sources=visual_witnesses(marks.sources, f"sign_{i}", False),
+                                    sources=visual_witnesses(marks, f"sign_{i}", False),
                                 )
                                 for i, role in enumerate(roles)
                                 if signed[role] is False
@@ -105,7 +105,7 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Verdi
                                 point_id="seal",
                                 requirement="签署区盖受控印章或公章（电子签章也算），一处即可；章面没有“受控”字样的普通部门专用章（如“质量部专用章”）不算",
                                 observation="没有受控印章或公章",
-                                sources=visual_witnesses(marks.sources, "seal", False),
+                                sources=visual_witnesses(marks, "seal", False),
                             ),
                             complete=True,
                         )

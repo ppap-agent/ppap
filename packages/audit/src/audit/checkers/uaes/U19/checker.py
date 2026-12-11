@@ -12,6 +12,7 @@ from audit.checker_lib.uaes.resources.engineering_approval import COVER, DEVIATI
 from audit.clauses import Verdict, clause, ng, ok, unable
 from audit.contracts import DiagnosticPoint, EvidenceSource, MismatchPoint, UnreadPoint
 from audit.engine.rule_engine import Decision, GuardStop
+from audit.models import Locator
 from audit.tools.audit_diagnostics import condition_failure, diagnosed, missing_document
 from audit.tools.batch import version_of
 from audit.tools.compare import all_of, any_of
@@ -241,12 +242,12 @@ def clause_1(report: ApprovalReport) -> Verdict:
         covered_open += 1
     valid = [day for day, _item, _source in listed]
     expired: dict[date, list[str]] = {}
-    by_cell: dict[str, tuple[EvidenceSource, set[date]]] = {}
+    by_cell: dict[tuple[str, Locator], tuple[EvidenceSource, set[date]]] = {}
     for day, entry, source in listed:
         if day <= today:
             if entry not in expired.setdefault(day, []):
                 expired[day].append(entry)
-            by_cell.setdefault(source.locator, (source, set()))[1].add(day)
+            by_cell.setdefault((source.file_version_id, source.locator), (source, set()))[1].add(day)
     for day, entries in sorted(expired.items()):
         failures.append(f"清单{'、'.join(entries)}临时偏差至{day}，有效期不晚于当前日期{today}")
     for source, dates in by_cell.values():
@@ -275,7 +276,7 @@ def clause_1(report: ApprovalReport) -> Verdict:
                     actual=str(max(valid)),
                     sources=(remark_source, *latest_sources),
                 )
-                if latest_sources and latest_sources[0].locator != remark_source.locator
+                if latest_sources and (latest_sources[0].file_version_id, latest_sources[0].locator) != (remark_source.file_version_id, remark_source.locator)
                 else None
             )
     if failures or open_points:

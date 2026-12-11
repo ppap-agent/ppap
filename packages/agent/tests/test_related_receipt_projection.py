@@ -8,6 +8,7 @@ from audit.checker_lib.uaes.tables import TableFacts
 from audit.clauses import Verdict, clause, ok
 from audit.contracts import AuditEvidence, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import RuleContext
+from audit.models import PdfPage
 from audit.tools.audit_ir import SourceCoverage
 from documents.original import Original
 from openpyxl import Workbook
@@ -31,7 +32,7 @@ def test_related_page_gap_does_not_undo_a_verified_existential_witness(tmp_path)
                 used="none",
                 source_format="pdf",
                 prepared_format="pdf",
-                sources=(EvidenceSource(kind="structure", locator="file:other;page:2"),),
+                sources=(EvidenceSource(kind="structure", file_version_id="other", locator=PdfPage(page=2)),),
                 diagnostics=(EvidenceDiagnostic(code="page_location_failed", stage="structure", severity="error", message="第2页未读到。"),),
             )
             facts.related_reads.append(SourceCoverage("other", "附件.pdf", "原件定位或转换未完成", receipt))

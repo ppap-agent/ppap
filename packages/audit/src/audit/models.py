@@ -3,71 +3,120 @@
 from __future__ import annotations
 
 import math
-import re
-from typing import Annotated, Literal, TypeAlias, cast
+from collections.abc import Mapping
+from typing import Annotated, Any, Literal, TypeAlias, cast
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_serializer, model_validator
 
 
 class Artifact(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
 
 class ExcelCell(Artifact):
-    kind: Literal["xlsx_cell"]
+    kind: Literal["xlsx_cell"] = "xlsx_cell"
     sheet: str = Field(min_length=1)
     cell: str = Field(pattern=r"^[A-Z]{1,3}[1-9][0-9]{0,6}$")
 
 
 class ExcelRange(Artifact):
-    kind: Literal["xlsx_range"]
+    kind: Literal["xlsx_range"] = "xlsx_range"
     sheet: str = Field(min_length=1)
     start: str = Field(pattern=r"^[A-Z]{1,3}[1-9][0-9]{0,6}$")
     end: str = Field(pattern=r"^[A-Z]{1,3}[1-9][0-9]{0,6}$")
 
 
 class WordParagraph(Artifact):
-    kind: Literal["docx_paragraph"]
+    kind: Literal["docx_paragraph"] = "docx_paragraph"
     paragraph: int = Field(ge=1, strict=True)
 
 
 class WordCell(Artifact):
-    kind: Literal["docx_cell"]
+    kind: Literal["docx_cell"] = "docx_cell"
     table: int = Field(ge=1, strict=True)
     row: int = Field(ge=1, strict=True)
     column: int = Field(ge=1, strict=True)
 
 
 class PdfBlock(Artifact):
-    kind: Literal["pdf_block"]
+    kind: Literal["pdf_block"] = "pdf_block"
     page: int = Field(ge=1, strict=True)
     block: int = Field(ge=1, strict=True)
 
 
 class PdfCell(Artifact):
-    kind: Literal["pdf_cell"]
+    kind: Literal["pdf_cell"] = "pdf_cell"
     page: int = Field(ge=1, strict=True)
     row: int = Field(ge=1, strict=True)
     column: int = Field(ge=1, strict=True)
 
 
-class PublishedClause(Artifact):
-    """An effective published rule clause, never a coordinate in the original file."""
+class PdfPage(Artifact):
+    kind: Literal["pdf_page"] = "pdf_page"
+    page: int = Field(ge=1, strict=True)
+    region: tuple[int | float | None, int | float | None, int | float | None, int | float | None] | None = None
 
-    kind: Literal["published_clause"]
-    clause_id: str = Field(min_length=1, max_length=256)
+    @field_validator("region", mode="before")
+    @classmethod
+    def finite_region(cls, value):
+        if value is not None and (not isinstance(value, (list, tuple)) or len(value) != 4 or any(not _finite_coordinate(item) for item in value)):
+            raise ValueError("PDF region requires four finite coordinates or nulls")
+        return value
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.region is None:
+            data.pop("region", None)
+        return data
 
 
-Locator = Annotated[ExcelCell | ExcelRange | WordParagraph | WordCell | PdfBlock | PdfCell | PublishedClause, Field(discriminator="kind")]
+class FileSpan(Artifact):
+    kind: Literal["file_version"] = "file_version"
+    bytes: str | None = Field(default=None, pattern=r"^0-(0|[1-9][0-9]{0,6})$")
+    part: Literal["word/document.xml"] | None = None
 
-_PUBLIC_LOCATORS: dict[str, type[Artifact]] = {
-    "xlsx_cell": ExcelCell,
-    "xlsx_range": ExcelRange,
-    "docx_paragraph": WordParagraph,
-    "docx_cell": WordCell,
-    "pdf_block": PdfBlock,
-    "pdf_cell": PdfCell,
-}
+    @model_validator(mode="after")
+    def single_span(self):
+        if self.bytes is not None and self.part is not None:
+            raise ValueError("A file span has either a byte interval or a package part")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        return {key: value for key, value in handler(self).items() if value is not None}
+
+
+Locator = Annotated[ExcelCell | ExcelRange | WordParagraph | WordCell | PdfPage | PdfBlock | PdfCell | FileSpan, Field(discriminator="kind")]
+
+_LOCATOR = TypeAdapter(Locator)
+_READER_METADATA = frozenset(
+    {
+        "file_version_id",
+        "source_sha256",
+        "engine",
+        "fact",
+        "image_index",
+        "coverage",
+        "observed_value",
+        "reported_value",
+        "read_region",
+        "observations",
+        "observation",
+        "scope",
+        "context",
+        "located_region",
+        "element",
+        "prepared_page",
+        "prepared_bbox",
+        "prepared_sha256",
+        "prepared_sheet",
+        "prepared_cell",
+        "serial",
+        "options",
+        "filled",
+    }
+)
 
 
 def _finite_coordinate(value: object) -> bool:
@@ -78,44 +127,45 @@ def _finite_coordinate(value: object) -> bool:
     return type(value) is int or math.isfinite(cast(float, value))
 
 
-def _pdf_page(value: dict) -> dict | None:
-    page = value.get("page")
-    if type(page) is not int or page < 1:
-        return None
-    allowed = {"kind", "page"}
-    parsed: dict = {"kind": "pdf_page", "page": page}
-    if "region" in value:
-        region = value.get("region")
-        if not isinstance(region, list) or len(region) != 4 or any(not _finite_coordinate(item) for item in region):
-            return None
-        parsed["region"] = list(region)
-        allowed.add("region")
-    if set(value) != allowed:
-        return None
-    return parsed
-
-
 def public_locator(value: object) -> dict | None:
     """Return one publishable original location, or nothing when it cannot be resolved."""
-    if not isinstance(value, dict):
-        return None
-    if value.get("kind") == "file_version":
-        if set(value) == {"kind"} or set(value) == {"kind", "part"} and value["part"] == "word/document.xml":
-            return dict(value)
-        interval = value.get("bytes")
-        if set(value) == {"kind", "bytes"} and isinstance(interval, str) and re.fullmatch(r"0-(0|[1-9][0-9]{0,6})", interval):
-            return dict(value)
-        return None
-    if value.get("kind") == "pdf_page":
-        return _pdf_page(value)
-    kind = value.get("kind")
-    model = _PUBLIC_LOCATORS.get(kind) if isinstance(kind, str) else None
-    if model is None:
-        return None
     try:
-        return model.model_validate(value).model_dump()
+        return _LOCATOR.validate_python(value).model_dump(mode="json")
     except ValidationError:
         return None
+
+
+def coerce_locator(raw: Locator | Mapping[str, Any]) -> Locator:
+    """Resolve reader locations to original coordinates, discarding observation metadata."""
+    if not isinstance(raw, Mapping):
+        return _LOCATOR.validate_python(raw)
+    kind = raw.get("kind")
+    if kind in ("xls_cell", "xls_drawing"):
+        return ExcelCell(sheet=raw["sheet"], cell=raw["cell"])
+    if kind == "xlsx_field":
+        if not (address := raw.get("cell_range")):
+            return FileSpan()
+        if ":" in address:
+            start, end = address.split(":", 1)
+            return ExcelRange(sheet=raw["sheet"], start=start, end=end)
+        return ExcelCell(sheet=raw["sheet"], cell=address)
+    if kind == "workbook_render_region":
+        return ExcelCell(sheet=raw["sheet"], cell="A1") if raw.get("sheet") else FileSpan()
+    if kind in ("pdf_region", "pdf_table_row"):
+        bbox = raw.get("bbox")
+        if (
+            raw.get("coordinate_system") == "pdf_points_unrotated"
+            and isinstance(bbox, (list, tuple))
+            and len(bbox) == 4
+            and all(item is not None and _finite_coordinate(item) for item in bbox)
+            and bbox[0] < bbox[2]
+            and bbox[1] < bbox[3]
+        ):
+            return PdfPage(page=raw["page"], region=(bbox[0], bbox[1], bbox[2], bbox[3]))
+        return PdfPage(page=raw["page"])
+    if kind in ("image_region", "docx_image"):
+        return FileSpan()
+    return _LOCATOR.validate_python({key: value for key, value in raw.items() if key not in _READER_METADATA})
 
 
 Scalar: TypeAlias = str | int | float | bool | None

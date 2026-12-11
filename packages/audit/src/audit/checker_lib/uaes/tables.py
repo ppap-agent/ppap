@@ -1,7 +1,6 @@
 """Read cells in UAES forms within the declared worksheet search bounds."""
 
 import hashlib
-import json
 import unicodedata
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -22,6 +21,7 @@ from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, Evide
 from audit.engine.rule_engine import Cell, Decision, GuardStop, RuleContext, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
+from audit.models import PdfBlock, PdfCell, PdfPage
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
@@ -294,10 +294,8 @@ class TableFacts:
         if decision.status == "PASS" or decision.status == "NG" and UNREADABLE in decision.reason:
             cited: dict[str, set[int]] = {}
             for source in evidence.sources:
-                if UNREADABLE in source.excerpt:
-                    located = json.loads(source.locator) if source.locator.startswith("{") else {}
-                    if located.get("file_version_id") in self._transcribed and type(located.get("page")) is int:
-                        cited.setdefault(located["file_version_id"], set()).add(located["page"])
+                if UNREADABLE in source.excerpt and source.file_version_id in self._transcribed and isinstance(source.locator, (PdfPage, PdfBlock, PdfCell)):
+                    cited.setdefault(source.file_version_id, set()).add(source.locator.page)
             if not cited and UNREADABLE in decision.reason:
                 cited = {version: {page.page for page in self._readable[version][1].transcribed if page.unreadable} for version in self._transcribed}
                 cited = {version: pages for version, pages in cited.items() if pages}

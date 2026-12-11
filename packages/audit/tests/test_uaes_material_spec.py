@@ -1,7 +1,5 @@
 """Check a material specification with the original records that establish its verdict."""
 
-import json
-
 import fitz
 import pytest
 from audit.checkers.uaes.U10.checker import required_mark_and_agreement
@@ -30,9 +28,10 @@ def specification(tmp_path, monkeypatch):
 def check(specification, drawing):
     reference = AuditInput(audit_id="drawing-version", file_url=str(drawing))
     result = required_mark_and_agreement(specification, GroupContextInput(by_doc_type={"图纸": [reference]}))
-    sources = [(json.loads(item.locator), item.excerpt) for item in result.evidence.sources]
+    sources = [({**item.locator.model_dump(mode="json"), "file_version_id": item.file_version_id}, item.excerpt) for item in result.evidence.sources]
     assert result.checks_performed == len(sources)
-    assert [(loc["paragraph"], text) for loc, text in sources if loc["file_version_id"] == specification.name and "fact" in loc] == [(2, "AA"), (3, "STD 1")]
+    spec_fields = [(loc["paragraph"], text) for loc, text in sources if loc["file_version_id"] == specification.name and loc["kind"] == "docx_paragraph" and text in {"AA", "STD 1"}]
+    assert spec_fields == [(2, "AA"), (3, "STD 1")]
     return result, [(loc, text) for loc, text in sources if loc["file_version_id"] == "drawing-version"]
 
 
@@ -49,7 +48,7 @@ def test_two_word_originals_cite_both_records(specification, tmp_path, grade, ex
     if expected == "NG":
         (point,) = result.diagnostic_points
         assert (point.kind, point.expected, point.actual) == ("mismatch", "AA", "BB")
-        assert [(json.loads(source.locator)["file_version_id"], json.loads(source.locator)["paragraph"]) for source in point.sources] == [(specification.name, 2), ("drawing-version", 1)]
+        assert [(source.file_version_id, source.locator.paragraph) for source in point.sources] == [(specification.name, 2), ("drawing-version", 1)]
         assert result.diagnostic_complete
     else:
         assert not result.diagnostic_points
@@ -95,7 +94,7 @@ def test_drawing_title_cites_the_rendered_region(specification, tmp_path, monkey
     monkeypatch.setattr("audit.checker_lib.uaes.material_spec.transcribe", transcribe)
     result, [(loc, text)] = check(specification, path)
     assert (result.status, result.checks_performed) == (expected, 4)
-    assert (loc["kind"], loc["page"], loc["bbox"], text) == ("pdf_region", 1, pytest.approx([110, 210, 200, 300]), field or "")
+    assert (loc["kind"], loc["page"], loc["region"], text) == ("pdf_page", 1, pytest.approx([110, 210, 200, 300]), field or "")
 
 
 def test_no_counterpart_leaves_grade_check_inapplicable(specification):

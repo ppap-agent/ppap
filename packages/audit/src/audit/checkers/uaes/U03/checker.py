@@ -142,11 +142,11 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
             continue
         if key == "accreditation":
             # Listed marks are alternatives; never ask for each missing logo individually.
-            by_mark = [visual_witnesses(reading.sources, mark, False) for mark in MARKS]
+            by_mark = [visual_witnesses(reading, mark, False) for mark in MARKS]
             sources = tuple(source for witnesses in by_mark for source in witnesses) if all(by_mark) else ()
             requirement = "证书具备下列任一认可标识或其等效写法：CNAS（中国合格评定国家认可委员会）、DAkkS、A2LA、UKAS、ILAC-MRA 互认标志，或其他 ILAC 互认成员机构的认可标识"
         else:
-            sources = visual_witnesses(reading.sources, key, False) if marks.get(key) == "absent" else ()
+            sources = visual_witnesses(reading, key, False) if marks.get(key) == "absent" else ()
             requirement = {"iso17025": "证书为 ISO/IEC 17025 实验室认可证书", "issuer_seal": "证书载有发证机关印章", "lab_name": "证书上被认可机构名称可读"}[key]
         # Sources exist only for an observed absence, so each observation states that absence.
         observation = {

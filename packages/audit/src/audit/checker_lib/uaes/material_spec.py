@@ -53,7 +53,7 @@ def material_field_lines(path: str) -> Iterator[tuple[str, dict | None]]:
         for page, regions in pdf_line_regions(path):
             yield "<PAGE>", None
             for text, bbox in regions:
-                yield text, {"kind": "pdf_region", "page": page, "bbox": bbox}
+                yield text, {"kind": "pdf_region", "page": page, "bbox": bbox, "coordinate_system": "pdf_points_unrotated"}
     elif suffix in {".xlsx", ".xlsm", ".xls"}:
         for sheet, rows in worksheet_rows(path):
             yield "<SHEET>", None
@@ -67,7 +67,7 @@ def material_field_lines(path: str) -> Iterator[tuple[str, dict | None]]:
                         column += 1
                         text = f"{text.rstrip(':：')}：{values[column]}"
                     if text:
-                        yield text, {"kind": "cell", "sheet": sheet, "cell": ref(row, column + 1)}
+                        yield text, {"kind": "xlsx_cell", "sheet": sheet, "cell": ref(row, column + 1)}
                     column += 1
     elif suffix == ".docx":
         yield from word_body_paragraphs(path)
@@ -163,8 +163,10 @@ def drawing_title_material(item: AuditInput, reads: OriginalReads) -> tuple[list
             return [], ()  # Scanned drawing pages are not an OCR source.
         page = document[0]
         image, bbox = drawing_title_image(page)
+        if page.rotation:
+            bbox = list(fitz.Rect(bbox) * page.derotation_matrix)
     material = transcribe([image], MATERIAL_PROMPT, MATERIAL_SCHEMA).get("material")
-    anchor = reads.record({"kind": "pdf_region", "page": 1, "bbox": bbox, "fact": "material"}, material, version_of(item), visual=True)
+    anchor = reads.record({"kind": "pdf_region", "page": 1, "bbox": bbox, "coordinate_system": "pdf_points_unrotated"}, material, version_of(item), visual=True)
     return ([material], (anchor,)) if material else ([], ())
 
 

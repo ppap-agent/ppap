@@ -1,6 +1,5 @@
 """The signed warrant requirements keep independently verified defects and their original locations."""
 
-import json
 from pathlib import Path
 
 import fitz
@@ -55,7 +54,7 @@ def test_exact_mismatch_and_its_coordinate_survive_an_unclear_peer(tmp_path, mis
     assert not result.diagnostic_complete
     assert "B2零件号“P-999”" in result.suggestions and "B1零件号" not in result.suggestions
     assert result.evidence
-    located = [(json.loads(source.locator), source.excerpt) for source in result.evidence.sources]
+    located = [({**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id}, source.excerpt) for source in result.evidence.sources]
     mismatch_cites = [(locator["cell"], value) for locator, value in located if locator["file_version_id"] == mismatch.audit_id]
     assert ("B2", "P-999") in mismatch_cites and ("B1", "/") not in mismatch_cites
 

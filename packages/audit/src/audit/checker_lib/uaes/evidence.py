@@ -10,6 +10,7 @@ from documents.original import Original
 from audit.clause_scope import ClauseScope
 from audit.contracts import AuditEvidence, EvidenceDiagnostic, EvidenceSource
 from audit.tools.read import evidence_source, retain_source
+from audit.tools.visual import VisualObservation, VisualReading
 
 
 def original_evidence(source_format: str, sources: Sequence[EvidenceSource], *, prepared_format: str | None = None) -> AuditEvidence:
@@ -44,6 +45,7 @@ class OriginalReads:
     def __init__(self, doc: Original):
         self.doc = doc
         self.sources: list[EvidenceSource] = []
+        self.visual_observations: list[VisualObservation] = []
 
     def record(self, locator: dict, value: object, version: str | None = None, *, visual: bool = False) -> EvidenceSource:
         source = evidence_source(version or self.doc.file_version_id, locator, value, visual=visual)
@@ -53,6 +55,13 @@ class OriginalReads:
     def include(self, sources: Sequence[EvidenceSource]) -> None:
         for source in sources:
             retain_source(self.sources, source)
+
+    def include_visual(self, reading: VisualReading) -> None:
+        self.include(reading.sources)
+        self.visual_observations.extend(reading.observations)
+
+    def witnesses(self, field: str, value: object) -> tuple[EvidenceSource, ...]:
+        return tuple(dict.fromkeys(item.source for item in self.visual_observations if item.source in self.sources and item.matches(field, value)))
 
     @property
     def evidence(self) -> AuditEvidence:

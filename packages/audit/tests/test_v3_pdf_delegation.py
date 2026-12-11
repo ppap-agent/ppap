@@ -163,19 +163,19 @@ def test_process_flow_pdf_keeps_the_original_page_on_the_delegated_result(tmp_pa
 
     assert result is not None
     assert result.evidence is not None
-    assert result.evidence.sources[0].locator == "file:pdf-version;page:4;region:[1, 2, 3, 4]"
+    assert result.evidence.sources[0].locator.model_dump(mode="json") == {"kind": "pdf_page", "page": 4, "region": [1, 2, 3, 4]}
     assert result.status in {"NG", "UNABLE", "PASS"}
     assert agent.checks
     bound = agent.checks[0].check()
     assert bound.clause_id == "1"
     assert bound.evidence is not None
-    assert bound.evidence.sources[0].locator == "file:pdf-version;page:4;region:[1, 2, 3, 4]"
+    assert bound.evidence.sources[0].locator.model_dump(mode="json") == {"kind": "pdf_page", "page": 4, "region": [1, 2, 3, 4]}
     ran = asyncio.run(agent.run())
     assert [item.clause_id for item in ran] == [item.rule_item.id for item in agent.checks]
     assert ran[0].evidence is not None
-    assert ran[0].evidence.sources[0].locator == "file:pdf-version;page:4;region:[1, 2, 3, 4]"
+    assert ran[0].evidence.sources[0].locator.model_dump(mode="json") == {"kind": "pdf_page", "page": 4, "region": [1, 2, 3, 4]}
     last = agent.check(len(agent.checks) - 1)
     assert last is not None
     assert last.clause_id == agent.checks[-1].rule_item.id
     assert last.evidence is not None
-    assert last.evidence.sources[0].locator == "file:pdf-version;page:4;region:[1, 2, 3, 4]"
+    assert last.evidence.sources[0].locator.model_dump(mode="json") == {"kind": "pdf_page", "page": 4, "region": [1, 2, 3, 4]}

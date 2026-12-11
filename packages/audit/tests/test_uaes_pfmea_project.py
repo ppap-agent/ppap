@@ -1,7 +1,5 @@
 """Whether a PFMEA cell cites lessons learned: the word alone is not a citation, a named source is."""
 
-import json
-
 import pytest
 from audit.checker_lib.uaes.fmea import Rows
 
@@ -34,7 +32,7 @@ def test_a_revision_record_does_not_replace_the_concrete_citation(tmp_path, cita
     book.close()
     result = require_citation_and_record(path)
     assert result.status == status, result.suggestions
-    assert any(json.loads(s.locator).get("cell") == "D13" and s.excerpt == "更新工序" for s in result.evidence.sources)
+    assert any(getattr(s.locator, "cell", None) == "D13" and s.excerpt == "更新工序" for s in result.evidence.sources)
 
 
 @pytest.mark.parametrize(
