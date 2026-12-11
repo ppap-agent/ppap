@@ -1130,6 +1130,10 @@ def test_the_phone_page_lists_the_items_by_file_and_submits_at_the_bottom(browse
         # A place can list hundreds of cells.
         many = "、".join(f"工作表「控制计划」C{row}" for row in range(12, 40))
         case.items["groups"][1]["rows"][0]["location"] = many
+        # Enough items that the list is longer than the screen whatever the fonts.
+        more = {"kind": "item", "problem": "重复性和再现性的结论没有填写", "fix": "补上结论。", "basis": "《测量系统分析》第 2 条"}
+        rows = [more | {"number": f"2-{n}", "location": f"工作表「GRR」B{n}"} for n in range(4, 9)]
+        case.items["groups"].insert(2, {"key": "g2b", "kind": "file", "document": "测量系统分析", "file": "MSA-A100.xlsx", "count": len(rows), "rows": rows})
         case.open()
         card = control(page)
         expect(card.get_by_role("status")).to_have_text(NOT_MET)
