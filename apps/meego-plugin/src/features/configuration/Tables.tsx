@@ -4,7 +4,7 @@
 import { Banner, Button, Select, Table, Tag, Typography } from '@douyinfe/semi-ui';
 import { useId, useState, type ReactNode } from 'react';
 import {
-  audited, halves, problems, RESULTS, review, REVIEW_KEYS, same, settingsOf, uses,
+  audited, halves, problems, RESULTS, review, REVIEW_KEYS, same, settingsOf, tabled, uses,
   type CatalogField, type Customer, type Draft, type Named, type ReviewKey, type Saved, type Seed, type Settings, type Suggested, type Use,
 } from './settings';
 
@@ -22,19 +22,21 @@ type Row = { key: string; name: ReactNode; cell: ReactNode };
 function withCustomer(sources: Sources, state: State, code: string): State {
   const kinds = sources.reference_kinds ?? [];
   const types = audited(sources.customers.find(row => row.code === code), kinds);
-  const saved = sources.settings?.customer === code ? sources.settings : null;
+  const saved = tabled(sources.settings) && sources.settings.customer === code ? sources.settings : null;
   const rows = halves(saved ? saved.type_fields : sources.suggested?.type_fields?.[code], types, kinds);
   return { draft: { ...state.draft, customer: code, ...rows }, seed: { ...state.seed, ...(saved ? { bound: {}, refs: {} } : rows) } };
 }
 
 function opening(sources: Sources): State {
-  const saved = sources.settings;
+  // Settings from before the tables name the customer and nothing else: the customer is kept, the rest is guessed.
+  const saved = tabled(sources.settings) ? sources.settings : null;
   const guess = sources.suggested?.review_fields ?? {};
   const blank: State = {
     draft: { customer: '', bound: {}, refs: {}, review: review(saved ? saved.review_fields : guess) },
     seed: { bound: {}, refs: {}, review: saved ? {} : guess },
   };
-  return saved && sources.customers.some(row => row.code === saved.customer) ? withCustomer(sources, blank, saved.customer) : blank;
+  const customer = sources.settings?.customer;
+  return customer && sources.customers.some(row => row.code === customer) ? withCustomer(sources, blank, customer) : blank;
 }
 
 const alike = (a: string[] = [], b: string[] = []) => a.length === b.length && a.every(value => b.includes(value));
@@ -82,7 +84,8 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
   const guessed = Object.keys(seed.bound).length + Object.keys(seed.refs).length + REVIEW_KEYS.filter(key => seed.review[key]).length > 0;
 
   const fields = (...kind: CatalogField['type'][]) => catalog.filter(field => kind.includes(field.type));
-  const attachments = fields('attachment');
+  // In the order of their numbers, as the form lists them: 「2. …」 before 「10. …」.
+  const attachments = fields('attachment').sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
   /** Attachment fields for one row; a field another row already has says whose it is. */
   const free = (row: string): Option[] => attachments.map(field => {
     const others = (used.get(field.field_key) ?? []).filter((use: Use) => use.row !== row);
@@ -127,9 +130,12 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
   });
   const reviewRows: Row[] = [
     reviewRow('approval_field_key', '认可状态', '认可状态栏', named(fields('select')), '选单选栏；留空则不写', false, value => {
-      // The three options belong to the field: another field starts without them, the guessed one with its guess.
+      // The three options belong to the field: the guessed field keeps its guess; another takes the options named
+      // like the results, as PPAP's guess does, and nothing where none is.
       const back: Seed['review'] = value && value === seed.review.approval_field_key ? seed.review : {};
-      change({ review: { ...draft.review, approval_field_key: value, ...Object.fromEntries(RESULTS.map(result => [result.key, back[result.key] || null])) } });
+      const options = catalog.find(field => field.field_key === value)?.options ?? [];
+      const named = (name: string) => options.find(option => option.label.trim() === name)?.value ?? null;
+      change({ review: { ...draft.review, approval_field_key: value, ...Object.fromEntries(RESULTS.map(result => [result.key, back[result.key] || named(result.name)])) } });
     }),
     ...RESULTS.map(result => reviewRow(result.key,
       <span className="configuration-sub">{result.name}<Text type="tertiary" size="small">对应的选项</Text></span>, `${result.name}的选项`,

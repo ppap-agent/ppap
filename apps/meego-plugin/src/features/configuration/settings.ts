@@ -25,6 +25,10 @@ export type Draft = { customer: string; bound: Record<string, string>; refs: Rec
 /** The guess a draft started from, kept to mark the rows that still are the guess. */
 export type Seed = { bound: Record<string, string>; refs: Record<string, string[]>; review: Partial<ReviewFields> };
 
+/** Saved settings that already say where files go. A version before the tables kept only the customer: what such
+ * settings hold is no answer yet, so the page treats them as not set up and offers its guess. */
+export const tabled = (saved: Saved | null | undefined): saved is Saved => Boolean(saved && saved.type_fields.length > 0);
+
 export const review = (given?: Partial<ReviewFields> | null): ReviewFields =>
   Object.fromEntries(REVIEW_KEYS.map(key => [key, given?.[key] || null])) as ReviewFields;
 

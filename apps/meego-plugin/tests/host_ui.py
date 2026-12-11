@@ -2712,7 +2712,7 @@ def test_configuration_supplements_fields_and_saves_the_customer_and_the_two_tab
         for name, value in (("条件认可分类栏", "条件认可分类"), ("条件认可截止日期栏", "条件认可截止日期"), ("条件认可清单栏", "条件认可清单")):
             expect(chosen(page, name)).to_contain_text(value)
         # A field in no row is not read, and is listed as such.
-        expect(tables).to_contain_text("其余 2 个附件栏不读：7. 控制计划、2.1 工程更改附件")
+        expect(tables).to_contain_text("其余 2 个附件栏不读：2.1 工程更改附件、7. 控制计划")
         # Which files are due, and which node hands in or reviews, are not PPAP's to set.
         for old in OLD_WORDS:
             expect(body).not_to_contain_text(old)
@@ -2815,6 +2815,31 @@ def test_configuration_opens_the_type_already_set_up_and_lists_what_is_left_to_d
         expect(page.locator(".semi-table")).to_have_count(0)
         expect(page.get_by_role("button", name="重新检查")).to_have_count(0)
         assert not any(r.get("apply") or "settings" in r for r in endpoint.requests)
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_configuration_takes_a_type_saved_before_the_tables_as_not_set_up_and_prefills_the_guess(browser, dist):
+    """A version before the tables kept only the customer. That says nothing yet about where files go: the type is
+    not set up, its tables are open with the customer kept, and PPAP's guess fills them, marked."""
+    page = host_page(browser, 1280)
+    try:
+        case = Host(page, dist)
+        ready = [field | {"state": "ready"} for field in FIELDS]
+        endpoint = Configuration([{"key": "story", "name": "需求"}], fields=ready)
+        endpoint.settings["story"] = {"customer": "UAES", "type_fields": [], "review_fields": NO_REVIEW_FIELDS, "updated_by": "空间管理员王五", "updated_at": "2026-12-09T10:00:00Z"}
+        case.handlers.append(endpoint)
+        case.open("configuration")
+        tables = item(page, "客户与对照表")
+        expect(tables.locator(".semi-tag").first).to_have_text("待处理")
+        expect(page.locator(".semi-table")).to_have_count(2)
+        expect(chosen(page, "客户")).to_contain_text("联合汽车电子")
+        expect(page.locator(".semi-banner-info")).to_have_text(PREFILLED)
+        expect(chosen(page, "零件提交保证书的栏")).to_contain_text("18. 零件提交保证书")
+        expect(chosen(page, "图纸（只用来比对）的栏")).to_contain_text("1. 设计记录")
+        expect(tags(page, "预填")).not_to_have_count(0)
+        expect(tables.get_by_role("button", name="取消")).to_have_count(0)
         case.checked()
     finally:
         page.close()

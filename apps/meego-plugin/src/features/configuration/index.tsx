@@ -7,7 +7,7 @@ import { pluginId, PPAP_API_URL } from '../../shared/config';
 import { toast, useReturn } from '../../shared/feedback';
 import { mountEntry } from '../../shared/mount-entry';
 import { PpapError, refused, replyError, say } from '../../shared/ppap';
-import { audited, REVIEW_KEYS, same, type Settings } from './settings';
+import { audited, REVIEW_KEYS, same, tabled, type Settings } from './settings';
 import { Tables, type Sources } from './Tables';
 import './style.css';
 
@@ -206,7 +206,8 @@ function Configuration() {
     return <main className="ppap-page ppap-configuration">{head()}<Empty className="configuration-empty" description="这个空间没有可用的工作项类型。" /></main>;
   }
 
-  const saved = plan.settings;
+  // Settings from before the tables (a customer, no fields) are not set up yet.
+  const saved = tabled(plan.settings) ? plan.settings : null;
   const fields = fieldsItem(plan.fields);
   // Nothing saved yet: the tables are the thing to do, so they are open. Saved ones open on request.
   const open = editing || !saved;
