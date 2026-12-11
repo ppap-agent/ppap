@@ -28,10 +28,9 @@ from uuid import uuid4
 from audit.checker_core import ExecutionSnapshot, FrozenTarget, checker_digest, clause_ids, proof_text_reader, validate_results
 from audit.clauses import Clause
 from audit.contracts import AuditInput, AuditResultItem, EvidenceDiagnostic, EvidenceSource, ExecutionDiagnostic, GroupContextInput, RuleInput, UnavailableSourceError, proof_result_fields
-from audit.engine.rule_engine.context import ReadAbort
 from audit.engine.runtime import bind_clause_deadline, bind_runtime
-from audit.models import FileSpan, PdfBlock, PdfCell, PdfPage
-from audit.proofs import ClauseProof, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.models import PdfBlock, PdfCell, PdfPage
+from audit.proofs import ClauseProof, Undetermined, UnreadGap
 from documents.original import Original
 
 from agent.execution.checker_runtime import CheckerRuntime
@@ -134,22 +133,6 @@ def _error(clause_id: str, status: str, code: str) -> AuditResultItem:
 
 def _unable_item(clause_id: str, source_format: str, point_id: str, scope_label: str, reason: str) -> AuditResultItem:
     proof = ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id=point_id, scope_label=scope_label, reason=reason)),))
-    return AuditResultItem.model_validate(
-        {"classification": "规则审核", "item": clause_id, "priority": "P0", "clause_id": clause_id, **proof_result_fields(proof, source_format=source_format, clause_id=clause_id)}
-    )
-
-
-def _ng_file_item(clause_id: str, file_version_id: str, source_format: str, rule_quote: str, message: str) -> AuditResultItem:
-    file_source = EvidenceSource(file_version_id=file_version_id, kind="structure", locator=FileSpan(), excerpt="")
-    defect = ScopeDefect(
-        point_id="missing-structure",
-        scope=ReadScope(total=1, checked=1),
-        requirement="原件须包含条款要求的结构与字段",
-        observation=message,
-        rule_quote=rule_quote,
-        sources=(file_source,),
-    )
-    proof = ClauseProof(outcomes=(Violated(defect=defect),))
     return AuditResultItem.model_validate(
         {"classification": "规则审核", "item": clause_id, "priority": "P0", "clause_id": clause_id, **proof_result_fields(proof, source_format=source_format, clause_id=clause_id)}
     )
@@ -362,15 +345,6 @@ def run_audit(
                                 item = _unable_item(clause, source_format, "model-unavailable", "模型服务", "model_unavailable")
                             except UnavailableSourceError:
                                 item = _unable_item(clause, source_format, "reference-unavailable", "关联原件", "checker_reference_unavailable")
-                            except ReadAbort as exc:
-                                if exc.status == "UNABLE":
-                                    item = _unable_item(clause, source_format, "read-abort", "原件读取", exc.message)
-                                elif exc.status == "NG":
-                                    rule_row = next(row for row in context.rule.rules if row["id"] == clause)
-                                    quote = str(rule_row.get("rule_to_check") or "").strip() or "条款要求"
-                                    item = _ng_file_item(clause, target.file_version_id, source_format, quote, exc.message)
-                                else:
-                                    item = _error(clause, "ERR", exc.message)
                             except Exception as exc:
                                 # Exception messages may contain originals or credentials.
                                 item = _error(clause, "ERR", f"checker_failure:{type(exc).__name__}")
