@@ -28,19 +28,26 @@ from audit.checker_lib.uaes.resources import combine, drawing_for_materials, flo
 from audit.checker_lib.uaes.resources import control_plan as resources
 from audit.checker_lib.uaes.scoped_text import read_facts
 from audit.checker_lib.uaes.table_read import TableRead
-from audit.checker_lib.uaes.tables import open_tables, required_section, sheet_extent
+from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
 from audit.checker_lib.uaes.workbook_drawings import drawing_regions
 from audit.clauses import Finish, PreparedProof
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
-from audit.proofs import ClauseProof, Undetermined, UnreadGap
-from audit.tools.audit_diagnostics import condition_failure
+from audit.proofs import ClauseProof, ReadScope, RelationCheckpoint, RelationCriterion, ScopeDefect, Undetermined, UnreadGap, ValueComparison, Violated
+from audit.tools.audit_ir import Read
 from audit.tools.batch import candidate_files, original_name, version_of
 from audit.tools.compare import compact, same_unique
 
 _PFD, _PFMEA, _PGQP1 = "过程流程图", "潜在过程失效模式及后果分析", "E12"
+
+COUNTERPARTS = {
+    _PFD: ("过程流程图", flowchart_counterpart),
+    _PFMEA: ("PFMEA", pfmea_counterpart),
+    _PGQP1: ("采购件质量计划（PGQP1）", pgqp1),
+}
+PART_IDENTITY = {label: RelationCriterion(left_role="控制计划", right_role=label, target_side="left", comparison=ValueComparison.TEXT, merge_scope="batch") for label, _ in COUNTERPARTS.values()}
 
 
 _PLACEHOLDERS = {"", "/", "-", "--", "—", "n/a", "na", "无", "none", "tbd", "待定"}
@@ -693,6 +700,11 @@ def read_plan(doc: Original, batch: GroupContextInput) -> Iterator[tuple[PlanFac
 class PlanFacts(TableRead):
     """The original's rows, labels, graphics and source-addressed counterparts."""
 
+    def __init__(self, doc: Original, batch: GroupContextInput, facts: TableFacts) -> None:
+        super().__init__(doc, batch, facts)
+        self.part_places: list[Place] = []
+        self.peer_checks: list[RelationCheckpoint | Violated | Undetermined] = []
+
     section = staticmethod(required_section)
     transcribe = staticmethod(transcribe_field)
 
@@ -728,7 +740,7 @@ class PlanFacts(TableRead):
         return tuple(src for area in areas for src in area) if all(areas) else ()
 
     def anchor(self, where: str) -> tuple[EvidenceSource, ...]:
-        """Optional diagnostics never change a decision if a converted position cannot be reverse-mapped."""
+        """Return the original position, or leave the operand unlocated."""
         if not isinstance(where, Place):
             return ()
         if where.source:
@@ -828,54 +840,46 @@ class PlanFacts(TableRead):
         """The single value of the document's explicit part-number header, not a drawing/name field."""
         aliases = dict(resources.INDEPENDENT_HEADER_FIELDS)["零件号"]
         sheets = [(sheet, self.section(sheet, "控制计划区").resolved.header_row - 1) for sheet in self.plan_sheets(ctx)]
-        parts = _parts(value for sheet, stop in sheets for value, _ in self._fields(sheet, aliases, stop=stop))
-        if not parts:
-            # Without a part-number field, a named name field may write the part beside the name; cite where it was read.
-            named = [(value, place) for sheet, stop in sheets for value, place in self._fields(sheet, resources.NAME_FIELDS_WITH_PART, stop=stop)]
-            parts = {atom for value, _ in named for atom in parts_in(value)}
+        fields = [(value, place) for sheet, stop in sheets for value, place in self._fields(sheet, aliases, stop=stop)]
+        parts = _parts(value for value, _ in fields)
+        if parts:
+            self.part_places = [place for value, place in fields if _parts([value])]
+        else:
+            named = [(parts_in(value), place) for sheet, stop in sheets for value, place in self._fields(sheet, resources.NAME_FIELDS_WITH_PART, stop=stop)]
+            parts = {part for numbers, _ in named for part in numbers}
+            self.part_places = [place for numbers, place in named if numbers]
             if len(parts) == 1:
-                for _value, place in named:
+                for place in self.part_places:
                     self.facts.named(place)
         if len(parts) != 1:
             written = "、".join(sorted(parts)) or "无"
             raise unable(f"控制计划表头未能读出唯一的零件号（读到：{written}），尚不能按同零件号配对同批次文件，需人工复核。")
-        mine = next(iter(parts))
-        # Where this plan writes its part number: one side of a part number another file writes otherwise.
-        self.__dict__["_part_places"] = [place for sheet, stop in sheets for value, place in self._fields(sheet, aliases, stop=stop) if mine in _parts([value])]
-        return mine
+        return next(iter(parts))
 
-    def part_mismatch(self, label: str, mine: str, found: list[tuple[str, EvidenceSource]]) -> None:
-        """A same-type file writing another part number than this plan: which is the part submitted is not for the
-        checker to say, so both are named and the supplier makes them one (never "hand in the other part's file")."""
-        others = sorted({value for value, _source in found if "".join(value.split()) != "".join(mine.split())})
-        if not others:
-            return
-        own: list[EvidenceSource] = []
-        for place in self.__dict__.get("_part_places", ()):
-            try:
-                own.append(self.facts.cite(*place.cell))
-            except ReadAbort as stop:
-                if stop.status != "UNABLE":
-                    raise
-        point = condition_failure(
-            # Every clause comparing this plan with that file states it alike: one thing to fix (``batch:``).
-            point_id=f"part-mismatch:{label}",
-            merge_scope="batch",
-            requirement=f"确定本次送审的零件号，控制计划和《{label}》写成一致",
-            observation=f"控制计划写的零件号是 {mine}，《{label}》写的是 {'、'.join(others)}",
-            sources=(*own, *(source for value, source in found if value in others)),
-        )
-        if point is not None and point not in self.document_points:
-            self.document_points.append(point)
+    def part_mismatch(self, label: str, mine: str, item: AuditInput, parts: set[str], anchors: list[tuple[str, EvidenceSource]]) -> None:
+        """Keep both operands. An unmapped part field leaves a reading gap at that file."""
+        own = tuple(source for place in self.part_places for source in self.anchor(place))
+        left = next((s for s in own if mine in s.excerpt), None)
+        for value in sorted(parts):
+            point_id = f"part-mismatch:{label}:{version_of(item)}:{value}"
+            right = next((s for part, s in anchors if part == value and value in s.excerpt), None)
+            if left is None or right is None:
+                sources = tuple(dict.fromkeys((*own, *(s for _, s in anchors))))
+                self.peer_checks.append(
+                    Undetermined(gap=UnreadGap(point_id=point_id, merge_scope="batch", scope_label="零件号", reason=f"控制计划与《{label}》的零件号未能在两份原件中分别定位。", sources=sources))
+                )
+            else:
+                self.peer_checks.append(PART_IDENTITY[label].checkpoint(point_id, "零件号", left=Read(mine, left), right=Read(value, right)))
 
-    def counterpart(self, ctx: RuleContext, kind: str, label: str, document: Any, mine: str) -> tuple[Any | None, str]:
-        """The same-part original of `kind`: (item, "") or (None, why it is missing); unknown identity is UNABLE."""
+    def counterpart(self, ctx: RuleContext, kind: str, label: str, document: Any, mine: str, *, required: bool = True) -> tuple[Any | None, str]:
+        """Select the original for this part. Record supply or identity findings only for required files."""
         files = self.batch_files(kind)
         if not files:
-            self.need(label)
+            if required:
+                self.need(label)
             return None, f"同批次没有{label}"
         same, other, unknown = [], [], []
-        found: list[tuple[str, EvidenceSource]] = []
+        mismatches = []
         for item in files:
             parts, anchors = self.parts_of(ctx, item, document)
             name = original_name(item)
@@ -885,7 +889,7 @@ class PlanFacts(TableRead):
                 unknown.append(f"{name}（件号不唯一：{'、'.join(sorted(parts))}）")
             elif parts:
                 other.append(f"{name}（零件号{'、'.join(sorted(parts))}）")
-                found.extend((part, anchor) for part, anchor in anchors if part in parts)
+                mismatches.append((item, parts, anchors))
             else:
                 unknown.append(name)
         if len(same) > 1:
@@ -894,7 +898,9 @@ class PlanFacts(TableRead):
             return same[0], ""
         if unknown:
             raise unable(f"同批次{label}{'、'.join(unknown)}未能读出零件号，尚不能确认是否与本控制计划（{mine}）同零件号，需人工复核。")
-        self.part_mismatch(label, mine, found)
+        if required:
+            for item, parts, anchors in mismatches:
+                self.part_mismatch(label, mine, item, parts, anchors)
         return None, f"源错配：同批次{label}{'、'.join(other)}与本控制计划零件号{mine}不同，没有同零件号的{label}"
 
     def parts_of(self, ctx: RuleContext, item: Any, document: Any) -> tuple[set[str], list[tuple[str, EvidenceSource]]]:
@@ -919,8 +925,7 @@ class PlanFacts(TableRead):
                 for value, where in self._fields(sheet, aliases, stop=end):
                     parsed = _parts((value,))
                     parts.update(parsed)
-                    if parsed == {value.strip()}:
-                        anchors.extend((value.strip(), anchor) for anchor in self.anchor(where))
+                    anchors.extend((part, anchor) for anchor in self.anchor(where) for part in parsed)
             return parts, anchors
 
     @staticmethod
@@ -1060,7 +1065,32 @@ class PlanFacts(TableRead):
                         items.append((name, spec, place, op, grade, keys))
         return items
 
-    def plan_only(self, ctx: RuleContext) -> tuple[Any | None, str]:
+    def missing_plan_table(self, item: AuditInput, quote: str) -> None:
+        """A complete search inside a submitted plan establishes a missing table."""
+        key = f"missing-table:{version_of(item)}:PGQP1"
+        sheets = [Sheet(self.scope, ws) for ws in self.scope.workbook.worksheets]
+        regions = [checked_text_range(self, sheet, 1, 1, *sheet_extent(sheet)) for sheet in sheets if sheet_extent(sheet) == (sheet.ws.max_row, sheet.ws.max_column)]
+        searched = tuple(s for s in regions if s is not None)
+        if not searched or len(searched) != len(sheets):
+            self.peer_checks.append(
+                Undetermined(gap=UnreadGap(point_id=key, merge_scope="batch", scope_label="采购件质量计划中的 PGQP1 表", reason="原件的表格范围未能完整定位，无法确认缺表。", sources=searched))
+            )
+            return
+        self.peer_checks.append(
+            Violated(
+                defect=ScopeDefect(
+                    point_id=key,
+                    merge_scope="batch",
+                    requirement="在已提交的采购件质量计划中提供 PGQP1 表",
+                    observation="已提交的采购件质量计划中没有 PGQP1 表",
+                    rule_quote=quote,
+                    scope=ReadScope(total=len(sheets), checked=len(searched), searched_sources=searched),
+                    sources=searched,
+                )
+            )
+        )
+
+    def plan_only(self, ctx: RuleContext, *, table_quote: str) -> tuple[Any | None, str]:
         files = self.batch_files(_PGQP1)
         if not files:
             self.need("采购件质量计划（PGQP1）")
@@ -1073,7 +1103,7 @@ class PlanFacts(TableRead):
             if not Table(ctx).find_sheets("PGQP1", on_missing=Decision.IGNORE):
                 if gap := self.facts.coverage_gap(item):
                     raise unable(gap)
-                self.need("采购件质量计划（PGQP1）", part=mine)
+                self.missing_plan_table(item, table_quote)
                 return None, "同批次采购件质量计划中没有PGQP1表"
         return item, ""
 
@@ -1275,10 +1305,10 @@ class PlanFacts(TableRead):
                 return value
         return ""
 
-    def sources_by_identity(self, kinds, *, required, tables, table_required=False):
+    def sources_by_identity(self, kinds, *, required, tables, table_quote=None):
         """Select same-part files. Which kinds are required and which table limits the comparison are caller data.
 
-        With `table_required`, a required file without its table is missing like the file itself."""
+        A required table in a submitted plan has its own searched scope."""
         ctx = self.scope
         absent, notes = [], []
         for kind, (label, _) in kinds.items():
@@ -1300,20 +1330,13 @@ class PlanFacts(TableRead):
         for kind, (label, layout) in kinds.items():
             if not self.batch_files(kind):
                 continue
-            previous = tuple(self.document_points)
-            previous_supply = tuple(self.supply_defects)
             try:
-                item, why = self.counterpart(ctx, kind, label, layout, mine)
+                item, why = self.counterpart(ctx, kind, label, layout, mine, required=kind in required)
             except ReadAbort as stop:
                 if stop.decision != Decision.UNABLE:
                     raise
                 unknown.append(stop.message.removesuffix("，需人工复核。").rstrip("。"))
                 continue
-            finally:
-                if kind not in required:
-                    # An optional attachment does not create or erase a required supply request.
-                    self.document_points[:] = previous
-                    self.supply_defects[:] = previous_supply
             if item is None:
                 if kind in required:
                     missing.append(why)
@@ -1325,7 +1348,8 @@ class PlanFacts(TableRead):
                     if not Table(ctx).find_sheets(heading, on_missing=Decision.IGNORE):
                         if gap := self.facts.coverage_gap(item):
                             unknown.append(gap)
-                        elif table_required and kind in required:
+                        elif table_quote and kind in required:
+                            self.missing_plan_table(item, table_quote)
                             missing.append(f"同批次{label}中没有{heading}表")
                         else:
                             notes.append(f"同批次{label}中没有{heading}表，{heading}部分不在本条比对范围")

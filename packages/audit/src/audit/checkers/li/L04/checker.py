@@ -5,23 +5,23 @@ from audit.checker_lib.li.proof_shard_a import (
     SUPPLIER,
     SUPPLIER_MATERIAL_BLANKS,
     SUPPLIER_PART_BLANKS,
+    SUPPLIER_SIGNATURE_LABELS,
     SUPPLIER_STATUS,
-    SUPPLIER_STOPS,
     TEXT_BLANKS,
     Findings,
+    Grid,
     Table,
     compact,
     has_four_decimals,
     open_report,
     present,
     rule_text,
-    table_grids,
 )
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
-from audit.proofs import ClauseProof, ConditionalCriterion, InSetExpect
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, issue_proof
+from audit.proofs import ClauseProof, ConditionalCriterion, InSetExpect, ReadScope
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, issue_proof
 from documents.original import Original
 
 _DOC_TYPE = PpapDocumentType.SUB_SUPPLIER_LIST
@@ -30,6 +30,21 @@ _WEIGHT = "单件重量"
 _PPAP = "完成PPAP"
 _APPROVED = InSetExpect(allowed=("Y",), case_insensitive=True)
 _UNSELECTED = {"", "n", "no", "否", "/", "-", "—", "na", "n/a"}
+
+
+def _main_grids(carrier: CarrierWorkbook) -> tuple[list[Grid], ReadScope]:
+    sheets, scope = carrier.select_sheets(exclude=SUPPLIER.excluded, fallback_all=True, max_anchor_rows=SUPPLIER.header_rows, max_anchor_cols=SUPPLIER.header_cols)
+    named = {sheet.title for sheet in sheets if any(term in compact(sheet.title).lower() for term in SUPPLIER.titles)}
+    grids = []
+    for sheet in sheets:
+        grid = Grid(carrier, sheet)
+        if sheet.title in named:
+            grids.append(grid)
+        elif (table := grid.table(SUPPLIER)) is not None:
+            # An additional main sheet can use a part name as its tab title. Identify it by the supplier-list fields.
+            if not named or _PART in table.columns and (_PPAP in table.columns or {"外协-国产", "外协-进口"} <= table.columns.keys()):
+                grids.append(grid)
+    return grids, scope
 
 
 def _check_list(doc: Original, batch: GroupContextInput, number: int) -> ClauseProof | PreparedProof:
@@ -44,7 +59,7 @@ def _check_list(doc: Original, batch: GroupContextInput, number: int) -> ClauseP
         if carrier.issue:
             return issue_proof(carrier, rule_text=rule, requirement="材料产品及分供清单应有可读的主表")
         findings = Findings(carrier, rule)
-        candidates, scope = table_grids(carrier, SUPPLIER)
+        candidates, scope = _main_grids(carrier)
         findings.add_scope(scope)
         if not candidates:
             findings.missing("主表", "未找到材料产品及分供清单主表", scope.searched_sources, SUPPLIER.titles)
@@ -59,14 +74,19 @@ def _check_rows(findings: Findings, table: Table, number: int) -> None:
     active_part = False
     part_unread = False
     has_table_data = False
-    for row in table.rows(_PART, stops=SUPPLIER_STOPS, expand_anchor=number == 4):
+    header = table.grid.ops.get_effective_cell_value(table.grid.sheet, *table.columns[_PART])
+    part_headers = {compact(label).lower() for label in (header, *SUPPLIER.aliases[_PART], "Part No.", "Component Number")}
+    for row in table.rows(_PART, expand_anchor=number == 4):
+        first = next((value.strip().lower() for value in table.grid.ops.iter_effective_row_values(table.grid.sheet, row) if value.strip()), "")
+        if first.startswith(("注：", "note:")) or any(label in first for label in SUPPLIER_SIGNATURE_LABELS):
+            break
         part = table.cell(row, _PART)
         part_read = findings.read(_PART, part)
         if part_read is None:
             part_unread = True
             continue
         part_key = compact(part_read.raw).lower()
-        if any(label in part_key for label in ("零件号", "partno", "componentnumber")) or part_key in {compact(alias).lower() for alias in SUPPLIER.aliases[_PART]}:
+        if part_key in part_headers:
             continue
         has_part = present(part_read, SUPPLIER_PART_BLANKS)
         active_part = active_part or has_part

@@ -167,23 +167,12 @@ class Ledger:
         self.outcomes.extend(proof.outcomes)
         self.target_checks.extend(proof.target_checks)
 
-    def merged_scope(self) -> ReadScope | None:
-        if not self.scopes:
-            return None
-        return ReadScope(
-            total=sum(scope.total for scope in self.scopes),
-            checked=sum(scope.checked for scope in self.scopes),
-            unread=tuple(dict.fromkeys(gap for scope in self.scopes for gap in scope.unread)),
-            empty_basis="；".join(dict.fromkeys(scope.empty_basis for scope in self.scopes if scope.empty_basis)) or None,
-            searched_sources=tuple(dict.fromkeys(source for scope in self.scopes for source in scope.searched_sources)),
-        )
-
     def finish(self, summary: str, *, empty_basis: str | None = None) -> Proof:
         outcomes: list[PointOutcome] = list(self.outcomes)
         notes = list(self.notes)
         if self._dropped:
             notes.append(f"另有{self._dropped}处同类不符合项未逐项列出")
-        scope = self.merged_scope()
+        scope = ReadScope.combine(*self.scopes)
         if scope is not None and scope.total == 0 and not scope.empty_basis and empty_basis:
             scope = scope.model_copy(update={"empty_basis": empty_basis})
         if not outcomes:

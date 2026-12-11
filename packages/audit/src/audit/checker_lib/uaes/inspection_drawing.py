@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 
@@ -15,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from audit.checker_lib.uaes.identity import drawing_parts
 from audit.contracts import EvidenceSource
+from audit.tools.audit_ir import Read, Unread
 from audit.tools.read import evidence_source
 from audit.tools.visual import VisualFactsUnavailable, transcribe
 
@@ -43,10 +43,9 @@ class _Page(_Strict):
 class Drawing:
     part: str
     name: str
-    entries: dict[str, str | None]
-    subjects: tuple[EvidenceSource, ...] = ()
-    entry_sites: dict[str, EvidenceSource] = field(default_factory=dict)
-    pages: tuple[EvidenceSource, ...] = ()
+    entries: dict[str, Read[str] | Unread]
+    subjects: tuple[EvidenceSource, ...]
+    pages: tuple[EvidenceSource, ...]
 
 
 _PROMPT = (
@@ -80,8 +79,10 @@ def numbered_drawing(path: Path, sheet: str | None, version: str, record, *, exp
     with fitz.open(stream=content, filetype="pdf") as pages:
         if not 1 <= len(pages) <= 4:
             return None
-        parts, names, rows = set(), set(), []
-        subjects, pages_read, entry_sites = [], [], {}
+        parts, names = set(), set()
+        subjects, pages_read = [], []
+        entries: dict[str, Read[str] | Unread] = {}
+        entry_count = 0
         for page in pages:
             dpi = min(180, max(36, int(2400 * 72 / max(page.rect.width, page.rect.height))))
             image = page.get_pixmap(dpi=dpi).tobytes("png")
@@ -118,14 +119,15 @@ def numbered_drawing(path: Path, sheet: str | None, version: str, record, *, exp
             subjects.append(subject)
             parts.add(own.pop())
             names.add(facts.name.strip())
+            entry_count += len(facts.entries)
             for entry in facts.entries:
-                if not _box(entry.bbox) or not entry.index.strip() or not (entry_source := witness(entry.bbox, f"{entry.index}：{entry.requirement or '不清'}")):
+                index = entry.index.strip()
+                if not _box(entry.bbox) or not index or not (source := witness(entry.bbox, f"{entry.index}：{entry.requirement or '不清'}")):
                     return None
-                rows.append((entry.index.strip(), entry.requirement))
-                entry_sites[entry.index.strip()] = entry_source
+                entries[index] = Read(entry.requirement, source, inline_label=index) if entry.requirement else Unread("气泡标注的尺寸要求未能完整读出", source)
             if not (page_read := witness([0, 0, 1000, 1000], f"已读完整图页；有{len(facts.entries)}个编号")):
                 return None
             pages_read.append(page_read)
-        if len(parts) != 1 or len(names) != 1 or not rows or any(n != 1 for n in Counter(k for k, v in rows).values()):
+        if len(parts) != 1 or len(names) != 1 or not entries or len(entries) != entry_count:
             return None
-        return Drawing(parts.pop(), names.pop(), dict(rows), tuple(subjects), entry_sites, tuple(pages_read))
+        return Drawing(parts.pop(), names.pop(), entries, tuple(subjects), tuple(pages_read))

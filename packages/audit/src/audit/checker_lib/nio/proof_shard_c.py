@@ -190,17 +190,6 @@ def merged_cell(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int) 
     return cell(carrier, sheet, area.min_row, area.min_col) if area else cell(carrier, sheet, row, col)
 
 
-def effective_row_cell(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int, observed: Cell) -> Cell:
-    if observed.raw is not None or carrier.source_format not in {"xls", "xlsx", "xlsm"}:
-        return observed
-    # The frozen Excel reader resolves every address inside a merge to its one visible value.
-    # Cite the address on this record so the host can re-read both operands on the same row.
-    merged = merged_cell(carrier, sheet, row, col)
-    if merged.source.locator == observed.source.locator:
-        return observed
-    return Cell(merged.raw, observed.source.model_copy(update={"excerpt": merged.source.excerpt}), merged.unread, merged.number_format)
-
-
 def find_label(sheet: Worksheet, aliases: Sequence[str], *, rows: int = 120, cols: int = 120, exact: bool = False) -> tuple[int, int] | None:
     keys = tuple(normalize_key(alias) for alias in aliases)
     for row in sheet.iter_rows(max_row=min(rows, sheet.max_row), max_col=min(cols, sheet.max_column)):

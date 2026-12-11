@@ -197,6 +197,27 @@ def test_proofs_for_all_clauses(tmp_path, identifier, cell, bad_value):
         assert any(isinstance(point, ConflictDefect) for point in proof.proof_points())
 
 
+@pytest.mark.parametrize(("identifier", "description", "rating", "correct"), [("L07:6", "D", "E", 6), ("L07:7", "F", "G", 4)])
+@pytest.mark.parametrize("row", [11, 240])
+def test_pfmea_scores_each_written_operation_at_its_own_original_row(tmp_path, identifier, description, rating, correct, row):
+    book = pfmea_book()
+    sheet = book.active
+    sheet["A" + str(row)] = "下一工序"
+    if row == 11:
+        sheet.merge_cells(f"{description}10:{description}11")
+    else:
+        sheet[description + str(row)] = sheet[description + "10"].value
+    sheet[rating + str(row)] = 2
+    proof = verify(tmp_path, identifier, book)
+    assert proof.status == "NG"
+    (point,) = [p for p in proof.proof_points() if isinstance(p, TargetDefect)]
+    assert point.source.locator.cell == rating + str(row)
+    assert point.expect.operands.description.locator.cell == description + str(row)
+    assert {check.locator.cell for check in proof.target_checks} == {rating + "10", rating + str(row)}
+    sheet[rating + str(row)] = correct
+    assert verify(tmp_path, identifier, book).status == "PASS"
+
+
 def test_lowercase_na_fails_at_the_classification_cell(tmp_path):
     book = control_book()
     book.active["B9"] = "na"

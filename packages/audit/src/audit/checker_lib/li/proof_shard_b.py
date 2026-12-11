@@ -111,19 +111,6 @@ def _serial_date(serial: float) -> date | None:
 # ── Scopes ────────────────────────────────────────────────────────────────────────────────────────
 
 
-def join_scopes(*scopes: ReadScope | None) -> ReadScope:
-    parts = [scope for scope in scopes if scope is not None]
-    if not parts:
-        return ReadScope(total=1, checked=1)
-    return ReadScope(
-        total=sum(scope.total for scope in parts),
-        checked=sum(scope.checked for scope in parts),
-        unread=tuple(gap for scope in parts for gap in scope.unread),
-        empty_basis=next((scope.empty_basis for scope in parts if scope.empty_basis), None),
-        searched_sources=tuple(dict.fromkeys(source for scope in parts for source in scope.searched_sources)),
-    )
-
-
 def header_failure(scope: ReadScope) -> UnreadGap | None:
     """The gap ``scan_detail_rows`` leaves when the table's header cannot be bound; every row-level gap is something else."""
     return next((gap for gap in scope.unread if gap.point_id.endswith("!表头")), None)
@@ -146,9 +133,6 @@ class Builder:
 
     def pid(self, base: str) -> str:
         return unique_point_id(self.seen, base)
-
-    def sources(self, sources: Iterable[EvidenceSource | None]) -> tuple[EvidenceSource, ...]:
-        return tuple(dict.fromkeys(self.carrier.translate_source(source) for source in sources if source is not None))
 
     def add_scope(self, scope: ReadScope | None) -> None:
         if scope is not None:
@@ -174,7 +158,7 @@ class Builder:
                 observation=observation,
                 rule_text=self.rule_text,
                 preferred_quotes=quotes,
-                sources=self.sources(sources),
+                sources=sources,
                 scope=self.carrier.translate_scope(scope) if scope is not None else None,
             )
         )
@@ -215,7 +199,7 @@ class Builder:
         if not outcomes or self.witnesses and self.target_checks:
             witnesses = tuple(dict.fromkeys(self.witnesses))[:_WITNESS_LIMIT]
             outcomes.append(met_outcome(self.carrier, *witnesses, summary="" if self.outcomes else summary))
-        joined = join_scopes(*self.scopes, scope) if (self.scopes or scope is not None) else None
+        joined = ReadScope.combine(*self.scopes, scope)
         if joined is not None and joined.total == 0 and not joined.empty_basis:
             joined = ReadScope(total=1, checked=1, searched_sources=joined.searched_sources)
         return finish_carrier(self.carrier, outcomes, scope=joined, target_checks=self.target_checks)
@@ -2161,7 +2145,7 @@ def dpvr_rows(report: Dpvr, roles: Sequence[str]) -> tuple[list[tuple[Worksheet,
             continue
         scopes.append(table.scope)
         rows.extend((sheet, row) for row in table.rows)
-    return rows, join_scopes(*scopes) if scopes else ReadScope(total=0, checked=0)
+    return rows, ReadScope.combine(*scopes) or ReadScope(total=0, checked=0)
 
 
 def _dpvr_report(doc: Original, batch: GroupContextInput, clause_id: str, quotes: Sequence[str], requirement: str, build: Callable[[Builder, Dpvr], None]) -> ClauseProof | PreparedProof:

@@ -16,7 +16,6 @@ from audit.checker_lib.nio.proof_shard_c import (
     cell,
     cross_rows,
     cross_witnesses,
-    effective_row_cell,
     file_source,
     find_label,
     flow_sheet,
@@ -166,34 +165,27 @@ def _check_scores(proof: Proof, formula: PfmeaScoreFormula) -> ClauseProof | Pre
         omitted = "PFMEA工作表" if sheet is None else content_label if content is None else score_label
         proof.miss(f"缺少“{omitted}”", *((span(carrier, sheet),) if sheet is not None else ()))
         return proof.finish()
-    for number in pfmea_detail_numbers(sheet, content):
-        measure = cell(carrier, sheet, number, content[1])
-        actual = cell(carrier, sheet, number, score[1])
-        if not any(value.unread or value.present() for value in (measure, actual)):
+    for number, measure, actual in carrier.score_rows(sheet, content, score):
+        if isinstance(measure, Unread) or isinstance(actual, Unread):
+            proof.gap(f"“{content_label}”或“{score_label}”无法确认", *(fact.source for fact in (measure, actual) if isinstance(fact, Unread) and fact.source is not None))
             continue
-        measure = effective_row_cell(carrier, sheet, number, content[1], measure)
-        actual = effective_row_cell(carrier, sheet, number, score[1], actual)
-        if measure.unread or actual.unread:
-            proof.gap(f"“{content_label}”或“{score_label}”无法确认", measure.source, actual.source)
-            continue
-        required = check_scalar(
-            Read(actual.raw, actual.source), _RATING_REQUIRED, field=score_label, point_id=unique_point_id(proof.points, f"{score_label}-{number}-填写"), rule_quote=proof.rule_text
-        )
+        required = check_scalar(actual, _RATING_REQUIRED, field=score_label, point_id=unique_point_id(proof.points, f"{score_label}-{number}-填写"), rule_quote=proof.rule_text)
         proof.outcomes.extend(required.outcomes)
         proof.target_checks.extend(required.target_checks)
-        scores, error = formula.scores(measure.text) if measure.present() else ((), f"“{content_label}”为空")
+        text = str(measure.raw).strip() if measure.raw is not None else ""
+        scores, error = formula.scores(text) if text else ((), f"“{content_label}”为空")
         if error:
             proof.miss(error, measure.source, actual.source)
             continue
         if required.status != "PASS":
             continue
         try:
-            int(actual.text)
+            int(str(actual.raw))
         except ValueError:
-            proof.miss(f"“{score_label}”分值“{actual.text}”不是有效整数", actual.source)
+            proof.miss(f"“{score_label}”分值“{actual.raw}”不是有效整数", actual.source)
             continue
         operands = ScoreOperands(formula=formula, description=measure.source, scores=scores)
-        checked = check_pfmea_score(Read(actual.raw, actual.source), operands, point_id=unique_point_id(proof.points, f"{score_label}-{number}"), field=score_label, rule_quote=proof.rule_text)
+        checked = check_pfmea_score(actual, operands, point_id=unique_point_id(proof.points, f"{score_label}-{number}"), field=score_label, rule_quote=proof.rule_text)
         proof.outcomes.extend(checked.outcomes)
         proof.target_checks.extend(checked.target_checks)
     return proof.finish(span(carrier, sheet))

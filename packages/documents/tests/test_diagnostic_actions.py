@@ -255,10 +255,12 @@ def test_v2_supply_defect_missing_and_wrong_part():
     (action,) = project_v2(proof_check(missing))
     assert (action["problem"], action["fix"], action["instruction"]) == ("缺少零件号 P1 的《PFMEA》", "补交。", "补交零件号 P1 的《PFMEA》。")
     assert action["missing_document"] == "PFMEA" and action["part_number"] == "P1" and action["obligation_key"] == ["document", "missing_document", "PFMEA", "P1"]
-    # Without a part number the obligation is this clause's own point, and no part number is carried.
+    # A package need shared by these clauses has one action even when no part number could be read.
     bare = {**missing, "part_number": None}
     (anonymous,) = project_v2(proof_check(bare))
-    assert "part_number" not in anonymous and anonymous["problem"] == "缺少《PFMEA》" and anonymous["obligation_key"] == ["document", "a", "CP:1", "d"]
+    assert "part_number" not in anonymous and anonymous["problem"] == "缺少《PFMEA》" and anonymous["obligation_key"] == ["document", "a", "d"]
+    assert project_v2(proof_check(bare, clause="CP:8"))[0]["obligation_key"] == anonymous["obligation_key"]
+    assert project_v2(proof_check({**bare, "merge_scope": "clause"}))[0]["obligation_key"] == ["document", "a", "CP:1", "d"]
     # The range checked must be one the viewer may see, and include this file.
     assert project_v2(proof_check({**missing, "checked_versions": ["a", "z"]})) == []
     assert project_v2(proof_check({**missing, "checked_versions": ["z"]})) == []

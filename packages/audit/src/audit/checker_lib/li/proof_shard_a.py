@@ -14,7 +14,6 @@ from documents.contracts import ConversionArtifact
 from documents.original import Original
 from documents.table.address import ref
 from openpyxl import load_workbook
-from openpyxl.utils.cell import range_boundaries
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
@@ -22,9 +21,8 @@ from audit.contracts import AuditInput, GroupContextInput
 from audit.engine.checkers.dimension_measurement_policy import normalize_quality_standard_text
 from audit.engine.rule_engine import resolver
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
-from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
-from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan, PdfPage
+from audit.models import EvidenceSource, ExcelCell, ExcelRange, PdfPage
 from audit.proofs import ClauseProof, InSetExpect, PointOutcome, ReadScope, ScopeDefect, TargetCheckpoint, Violated
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
@@ -78,9 +76,7 @@ MATERIAL_FIELDS = ("材料执行标准", "材料类型", "材料牌号", "材料
 SUPPLIER_STATUS = ("自制", "外协-国产", "外协-进口", "领用件")
 SUPPLIER_PART_BLANKS = ("", "/", "-", "—", "－", "none", "nan", "na")
 SUPPLIER_MATERIAL_BLANKS = ("", "-", "—", "－", "none", "null")
-SUPPLIER_STOPS = (
-    "注：",
-    "note:",
+SUPPLIER_SIGNATURE_LABELS = (
     "供应商负责工程师签字",
     "理想汽车材料工程师签字",
     "supplier authorized signature",
@@ -370,26 +366,6 @@ def table_grids(carrier: CarrierWorkbook, layout: TableLayout) -> tuple[tuple[Gr
     return grids(carrier, titles=layout.titles, excluded=layout.excluded, layout=layout)
 
 
-def _verifiable_scope_source(carrier: CarrierWorkbook, source: EvidenceSource) -> EvidenceSource:
-    if carrier.source_format not in {"xlsx", "xlsm", "xls"} or not isinstance(source.locator, (ExcelCell, ExcelRange)):
-        return source
-    translated = carrier.translate_source(source)
-    locator = translated.locator
-    if isinstance(locator, ExcelRange):
-        left, top, right, bottom = range_boundaries(f"{locator.start}:{locator.end}")
-        if (right - left + 1) * (bottom - top + 1) > 4096:
-            return translated
-        try:
-            if resolve(carrier.doc.snapshot, locator).known:
-                return translated
-        except ValueError:
-            pass
-        return EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=FileSpan())
-    if isinstance(locator, FileSpan):
-        return translated.model_copy(update={"excerpt": ""})
-    return translated
-
-
 @dataclass
 class Findings:
     carrier: CarrierWorkbook
@@ -407,12 +383,10 @@ class Findings:
         self.target_checks.extend(proof.target_checks)
 
     def add_scope(self, scope: ReadScope) -> None:
-        self.searched.extend(_verifiable_scope_source(self.carrier, src) for src in scope.searched_sources)
+        self.searched.extend(scope.searched_sources)
 
     def gap(self, role: str, reason: str, *sources: EvidenceSource) -> None:
-        self.outcomes.append(
-            undetermined_unread(self.carrier, point_id=self.point(role), scope_label=role, reason=reason, sources=tuple(_verifiable_scope_source(self.carrier, src) for src in sources))
-        )
+        self.outcomes.append(undetermined_unread(self.carrier, point_id=self.point(role), scope_label=role, reason=reason, sources=sources))
 
     def read(self, role: str, fact: CellFact) -> Read[Any] | None:
         if isinstance(fact, Read):
@@ -429,7 +403,7 @@ class Findings:
                 observation=observation,
                 rule_text=self.rule,
                 preferred_quotes=(role,),
-                sources=tuple(_verifiable_scope_source(self.carrier, src) for src in sources),
+                sources=sources,
             )
         )
 
@@ -482,7 +456,7 @@ class Findings:
 
     def finish(self, *witnesses: EvidenceSource, notes: Sequence[str] = ()) -> ClauseProof | PreparedProof:
         if not self.outcomes:
-            self.outcomes.append(met_outcome(self.carrier, *(_verifiable_scope_source(self.carrier, src) for src in dict.fromkeys((*witnesses, *self.searched)))))
+            self.outcomes.append(met_outcome(self.carrier, *witnesses, *self.searched))
         return finish_carrier(self.carrier, self.outcomes, notes=notes, target_checks=self.target_checks)
 
 

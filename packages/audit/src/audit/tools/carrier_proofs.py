@@ -15,7 +15,7 @@ import os
 import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from functools import cached_property
 from pathlib import Path
@@ -26,7 +26,7 @@ from documents.excel import ExcelLoader, load_excel_workbook
 from documents.original import Original
 from documents.pdf.observations import graphic_inside, valid_pdf_bbox
 from documents.table.address import ref
-from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableReader
+from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableReader, visual_region
 from documents.word import (
     WordDocument,
     WordImageEvidence,
@@ -56,11 +56,9 @@ from audit.proofs import (
     MergeScope,
     Met,
     NonEmptyExpect,
-    NotApplicable,
     PointOutcome,
     ReadScope,
     RelationCheckpoint,
-    RuleGap,
     ScopeDefect,
     SupplyDefect,
     TargetCheckpoint,
@@ -244,11 +242,6 @@ class _DocxLocatorMap:
             if pos is not None:
                 controls.append((*pos, item.checked))
         return sorted(controls, key=lambda entry: (entry[0], entry[1], not entry[2]))
-
-    def sheet_images(self, ws: Worksheet | None = None) -> tuple[WordImageEvidence, ...]:
-        if ws is None:
-            return self.images
-        return tuple(img for img in self.images if self._cell_position(ws, img.evidence.source.path) is not None)
 
 
 def _coord_to_row_col(address: str) -> tuple[int, int]:
@@ -585,6 +578,44 @@ class CarrierWorkbook:
         if degraded:
             translated_scope = translated_scope.model_copy(update={"checked": max(0, translated_scope.checked - len(degraded)), "unread": (*translated_scope.unread, *degraded)})
         return translated_facts, translated_scope
+
+    def score_rows(self, sheet: Worksheet, description: tuple[int, int], rating: tuple[int, int]) -> Iterator[tuple[int, Read[Any] | Unread, Read[Any] | Unread]]:
+        """Read both PFMEA fields at each original record, including merged, formula and graphical cells."""
+        grid = WorksheetFacts(sheet, self.file_version_id, self.uncomputed)
+        first = 1 + max(grid.bounds(*head)[2] for head in (description, rating))
+        columns = description[1], rating[1]
+        native = self.source_format in {"xls", "xlsx", "xlsm"}
+        rows: Sequence[int] = range(first, grid.max_row + 1)
+        if native:
+            table = next(t for t in self.doc.snapshot["tables"] if t["id"] == sheet.title)
+            occupied = {_coord_to_row_col(address)[0] for address in table["cells"]}
+            for visual in table.get("visual_evidence", ()):
+                region = visual_region(visual)
+                if region is None:
+                    rows = range(first, table["rows"] + 1)
+                    break
+                if any(region[1] <= column <= region[3] for column in columns):
+                    occupied.update(range(max(first, region[0]), region[2] + 1))
+            else:
+                rows = sorted(row for row in occupied if row >= first)
+
+        def at(row: int, col: int) -> Read[Any] | Unread:
+            fact = grid.read(row, col)
+            if native and grid.anchor(row, col) != (row, col) and fact.source is not None:
+                # The native reader can independently reread the merged content at this record's address.
+                site = fact.source.model_copy(update={"locator": ExcelCell(sheet=sheet.title, cell=ref(row, col))})
+                fact = replace(fact, source=site)
+            translated = self.translate_fact(fact)
+            assert not isinstance(translated, MissingSlot)
+            return translated
+
+        labels = tuple(compact(grid.peek(*head)[0]) for head in (description, rating))
+        for row in rows:
+            measure, score = at(row, columns[0]), at(row, columns[1])
+            if isinstance(measure, Read) and isinstance(score, Read):
+                if (compact(measure.raw), compact(score.raw)) == labels or not any(value is not None and str(value).strip() for value in (measure.raw, score.raw)):
+                    continue
+            yield row, measure, score
 
     def check_column_rows(
         self,
@@ -1230,36 +1261,9 @@ def undetermined_unread(
     )
 
 
-def undetermined_rule(
-    carrier: CarrierWorkbook,
-    *,
-    point_id: str,
-    rule_text: str,
-    preferred_quotes: Sequence[str] = (),
-    question: str,
-    sources: Sequence[EvidenceSource] = (),
-    merge_scope: MergeScope = "clause",
-) -> Undetermined:
-    translated = tuple(dict.fromkeys(carrier.translate_source(s) for s in sources)) or (carrier.fallback_source(),)
-    return Undetermined(
-        gap=RuleGap(
-            point_id=point_id,
-            merge_scope=merge_scope,
-            rule_quote=quote_clause(rule_text, *preferred_quotes),
-            question=question,
-            sources=translated,
-        )
-    )
-
-
 def met_outcome(carrier: CarrierWorkbook, *witnesses: EvidenceSource, summary: str = "") -> Met:
     translated = tuple(dict.fromkeys(carrier.translate_source(s) for s in witnesses)) or (carrier.fallback_source(),)
     return Met(witnesses=translated, summary=summary)
-
-
-def na_outcome(carrier: CarrierWorkbook, basis: str, *witnesses: EvidenceSource) -> NotApplicable:
-    translated = tuple(dict.fromkeys(carrier.translate_source(s) for s in witnesses)) or (carrier.fallback_source(),)
-    return NotApplicable(basis=basis, witnesses=translated)
 
 
 def finish_carrier(

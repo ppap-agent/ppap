@@ -10,7 +10,7 @@ from audit.engine.rule_engine import RuleContext, Table
 from audit.engine.rule_engine.contracts import RuleResourceModel, SheetModel, index_rule_resource
 from audit.evidence import resolve
 from audit.presets import preset_rule
-from audit.proofs import ClauseProof, ScopeDefect, SupplyDefect, UnreadGap
+from audit.proofs import ClauseProof, SupplyDefect, UnreadGap
 from documents.original import Original
 from openpyxl import Workbook
 from openpyxl.styles import Border, Side
@@ -342,23 +342,8 @@ def test_cross_document_gaps_survive_unreadable_independent_peer(tmp_path, fault
             assert any(source.file_version_id == "flow" and source.excerpt == expected_value for source in item.evidence.sources)
 
 
-def test_a_name_starting_with_a_negating_character_is_never_said_to_be_unread(tmp_path):
-    from audit.checkers.uaes.U08.checker import clause_7
-
-    part = ("零件号", "TX-42")
-    plan = _submit_workbook(tmp_path / "plan.xlsx", [("生产控制计划", [part, ("工序名称/操作描述", "评价/测量技术", "产品特性"), ("不合格品处理", "目视", "外观")])])
-    pfd = _submit_workbook(tmp_path / "flow.xlsx", [("流程图", [part, ("过程描述", "产品特性", "特殊特性"), ("不合格品处理", "外观", "/")])])
-    fmea = _submit_workbook(tmp_path / "risk.xlsx", [("PFMEA", [part, ("说明", "未取得表格")])])
-    pgqp1 = _submit_workbook(tmp_path / "purchase.xlsx", [("PGQP1", [part, ("Process/工艺", "Description/描述"), ("不合格品处理", "记录")])])
-    item = clause_7(plan, _same_round(**{"过程流程图": pfd, "潜在过程失效模式及后果分析": fmea, "E12": pgqp1}))
-    assert item.status == "NG", item.suggestions  # the verdict is unchanged; only its wording is
-    assert "未读到以下工序" not in item.suggestions
-    assert "未按单个工序比对：过程流程图“不合格品处理”" in item.suggestions
-    assert "并列或否定" not in item.suggestions  # the name is described by how it is written, not called a negation
-
-
-@pytest.mark.parametrize("name", ["仅目视检查", "Notching"])
-def test_a_name_the_plan_comparison_cannot_match_whole_is_never_said_to_be_unread(tmp_path, name):
+@pytest.mark.parametrize("name", ["不合格品处理", "仅目视检查", "Notching"])
+def test_identical_operation_names_match_and_unread_pfmea_stays_open(tmp_path, name):
     from audit.checkers.uaes.U08.checker import clause_7
 
     part = ("零件号", "TX-42")
@@ -367,10 +352,7 @@ def test_a_name_the_plan_comparison_cannot_match_whole_is_never_said_to_be_unrea
     fmea = _submit_workbook(tmp_path / "risk.xlsx", [("PFMEA", [part, ("说明", "未取得表格")])])
     pgqp1 = _submit_workbook(tmp_path / "purchase.xlsx", [("PGQP1", [part, ("Process/工艺", "Description/描述"), (name, "记录")])])
     item = clause_7(plan, _same_round(**{"过程流程图": pfd, "潜在过程失效模式及后果分析": fmea, "E12": pgqp1}))
-    assert item.status == "NG", item.suggestions  # the verdict is unchanged; only its wording is
-    assert "未读到以下工序" not in item.suggestions and f"未按单个工序比对：过程流程图“{name}”" in item.suggestions
-    assert "（英文 not、without）" in item.suggestions
-    assert not [point for point in item.proof.proof_points() if point.point_id.startswith("operation:")]
-    # The peer's own cell is cited under the form it is written in; the plan is never called to lack it.
-    (form,) = [point for point in defects(item.proof) if point.point_id.startswith("unpaired-operation-form:")]
-    assert isinstance(form, ScopeDefect) and name in form.observation and f"没有“{name}”" not in form.observation
+    assert item.status == "UNABLE", item.suggestions
+    assert "PFMEA" in item.suggestions
+    assert not defects(item.proof)
+    assert "未能按单个工序比对" not in item.suggestions

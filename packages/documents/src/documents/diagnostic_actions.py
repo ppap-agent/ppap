@@ -357,7 +357,7 @@ def _project_proof(point: dict, evidence: list[dict], target: str, status: str, 
             if projected and projected[1]:
                 key = projected[1]
             elif projected:
-                key = ["document", target, clause, point["point_id"]]
+                key = ["document", target, point["point_id"]] if point.get("merge_scope") in {"file", "batch"} else ["document", target, clause, point["point_id"]]
         case "target_defect":
             projected = _target(point, evidence, target)
             if projected and projected[1]:
