@@ -323,6 +323,19 @@ class MeegoApprovals:
                 raise KeyError("missing")
             return self._public(conn, row)
 
+    def space_allowance(self, principal: Principal, space: Space) -> str:
+        """Can the current whole-space approval cover at least one file? A particular submission is priced at acceptance."""
+        self._admits(principal, space)
+        with self.product._conn() as conn:
+            row = conn.execute(
+                f"""SELECT a.max_points IS NULL OR {_USED} + %s <= a.max_points
+                    FROM product.meego_approvals a WHERE {self._SPACE} AND a.scope = 'space' AND a.withdrawn_at IS NULL""",
+                (AUDIT_COST_PER_FILE, *space.key),
+            ).fetchone()
+        if row is None:
+            return "none"
+        return "available" if row[0] else "exhausted"
+
     def listing(self, principal: Principal, space: Space) -> dict:
         """What the space's administrators decide on: the approvals in force and the submissions that wait."""
         self._admits(principal, space)

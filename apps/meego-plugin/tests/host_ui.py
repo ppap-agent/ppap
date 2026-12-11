@@ -2815,6 +2815,7 @@ class Configuration:
     def __init__(self, types, *, lose_apply=False, fields=None):
         self.types, self.lose_apply = types, lose_apply
         self.requests, self.fields, self.settings = [], copy.deepcopy(fields or FIELDS), {}
+        self.allowance = None
         # One save refused with this reply; one save whose receipt is lost, having arrived ("after") or not ("before").
         self.refuse, self.lose = None, None
 
@@ -2842,7 +2843,7 @@ class Configuration:
             if lost:
                 return 0, "abort"
         reply = {
-            "space": {"name": "质量空间"},
+            "space": {"name": "质量空间", **({"allowance": self.allowance} if self.allowance else {})},
             "work_item_types": self.types,
             "work_item_type_key": chosen,
             "configured_types": list(self.settings),
@@ -3100,9 +3101,11 @@ def test_configuration_recovers_a_failed_refresh_without_losing_the_draft(browse
         page.clock.install()
         case = Host(page, dist)
         endpoint = Configuration([{"key": "parts", "name": "零件送审"}])
+        endpoint.allowance = "available"
         endpoint.settings["parts"] = copy.deepcopy(UAES_TABLES)
         case.handlers.append(endpoint)
         case.open("configuration")
+        expect(page.get_by_text("整空间已批准用点。", exact=False)).to_be_visible()
         tables = item(page, "客户与对照表")
         tables.get_by_role("button", name="修改").click()
         pick(page, "条件认可截止日期栏", "不选（不写这一项）")
@@ -3111,10 +3114,19 @@ def test_configuration_recovers_a_failed_refresh_without_losing_the_draft(browse
         page.evaluate("window.dispatchEvent(new Event('focus'))")
         expect(page.get_by_role("button", name="重试")).to_be_visible()
         expect(tables).to_be_hidden()
+        expect(page.get_by_text("整空间已批准用点。", exact=False)).to_be_hidden()
+        expect(page.get_by_text("尚未批准整空间用点。", exact=False)).to_have_count(0)
+        endpoint.allowance = "exhausted"
         case.handlers.pop(0)
         page.get_by_role("button", name="重试").click()
+        expect(page.get_by_text("整空间批准的点数已用完。", exact=False)).to_be_visible()
         expect(tables.get_by_role("button", name="保存")).to_be_enabled()
         expect(chosen(page, "条件认可截止日期栏")).to_contain_text("选日期栏；留空则不写")
+        endpoint.allowance = "none"
+        page.clock.fast_forward(5100)
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        expect(page.get_by_text("尚未批准整空间用点。", exact=False)).to_be_visible()
+        expect(page.get_by_text("五项飞书流程与权限设置", exact=False)).to_be_visible()
         assert not endpoint.saves()
         case.checked()
     finally:

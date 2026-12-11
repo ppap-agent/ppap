@@ -1259,6 +1259,34 @@ def test_a_supplier_submits_the_server_prepares_and_an_administrator_approves_fr
         assert rounds == 2 and [row[1:] for row in usage] == [(500, True, "none")] * 2 and space.feishu_calls == []
 
 
+def test_configuration_reports_only_the_whole_space_allowance_without_changing_it(auth_store_factory, monkeypatch):
+    with NativeSpace(auth_store_factory, monkeypatch, feishu_trial_quota_overrides={FieldDefinitionHost().enterprise: 2000}) as space:
+        client = space.client
+        supplier = space.enter(space.supplier_key)
+        space.configure()
+        admin = space.enter(space.admin_key)
+        query = {"code": "good-code", "plugin_id": CUSTOMER_PLUGIN, "project_key": "A", "work_item_type_key": "story"}
+
+        def allowance():
+            space.acting(space.admin_key)
+            response = client.post("/integrations/meego/configuration", json=query)
+            assert response.status_code == 200, response.text
+            return response.json()["space"]["allowance"]
+
+        assert allowance() == "none"
+        grant = client.post(APPROVALS, json={"scope": "space", "max_points": 500}, headers=admin)
+        assert grant.status_code == 201 and allowance() == "available"
+        assert space.charged() == (0, [])
+        assert space.submit(supplier).status_code == 202
+        space.prepare()
+        assert allowance() == "exhausted"
+        assert client.post(APPROVALS, json={"scope": "space"}, headers=admin).status_code == 201
+        assert allowance() == "available"
+        assert client.delete(APPROVALS + "/" + grant.json()["approval"]["id"], headers=admin).status_code == 204
+        assert client.post(APPROVALS, json={"scope": "work_item", "target": OBJECT_REF}, headers=admin).status_code == 201
+        assert allowance() == "none" and space.charged()[0] == 1
+
+
 def test_a_submission_the_points_do_not_cover_is_blocked_and_charges_nothing(auth_store_factory, monkeypatch):
     with NativeSpace(auth_store_factory, monkeypatch, feishu_trial_quota_overrides={FieldDefinitionHost().enterprise: 400}) as space:
         client = space.client

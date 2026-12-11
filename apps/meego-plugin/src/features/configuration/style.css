@@ -1,6 +1,7 @@
 /* Layout only. */
 .configuration-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
 .configuration-head h5 { margin: 0; }
+.configuration-context { display: grid; gap: 4px; margin-top: 12px; }
 .ppap-configuration .semi-banner { margin-top: 12px; }
 .ppap-configuration .semi-list { margin-top: 12px; }
 .ppap-configuration .semi-list-item { padding-left: 0; padding-right: 0; align-items: flex-start; }

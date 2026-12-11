@@ -14,8 +14,9 @@ import './style.css';
 const { Title, Text } = Typography;
 
 type FieldRow = { key?: string; name: string; state: string; detail?: string | null };
+type Allowance = 'none' | 'available' | 'exhausted';
 type Plan = Sources & {
-  space: { name: string };
+  space: { name: string; allowance?: Allowance };
   work_item_types: { key: string; name: string }[];
   work_item_type_key: string | null;
   /** Types whose settings are already saved, when PPAP says so. */
@@ -27,6 +28,11 @@ type Status = 'done' | 'todo' | 'manual';
 
 const READY = new Set(['ready', 'created']);
 const FIXABLE = new Set(['missing', 'options_missing']);
+const allowanceText: Record<Allowance, string> = {
+  none: '尚未批准整空间用点。可在「PPAP 批准计划」按工作项或单次提交批准。',
+  available: '整空间已批准用点。提交时，PPAP 按文件数核对可用点数。授权范围和上限见「PPAP 批准计划」。',
+  exhausted: '整空间批准的点数已用完。可在「PPAP 批准计划」查看单项批准或调整上限。',
+};
 const statusTag: Record<Status, ReactNode> = {
   done: <Tag color="green" type="light">已完成</Tag>,
   todo: <Tag color="orange" type="light">待处理</Tag>,
@@ -230,6 +236,7 @@ function Configuration() {
   const issue = saved ? mappingProblem(plan, saved) : '';
   // Nothing saved yet: the tables are the thing to do, so they are open. Saved ones open on request.
   const open = editing || !saved;
+  const allowance = plan.space.allowance && allowanceText[plan.space.allowance];
   const items: { title: string; status: Status; text: ReactNode; action?: ReactNode; body?: ReactNode }[] = [
     {
       title: '字段',
@@ -262,6 +269,10 @@ function Configuration() {
       <Button disabled={busy !== null} onClick={() => void run(failure.type)}>重试</Button>
     </Empty>}
     <div hidden={Boolean(failure)}>
+      <div className="configuration-context">
+        <Text>{allowance ?? '整空间用点授权待核对，请查看「PPAP 批准计划」。'}</Text>
+        <Text type="secondary">PPAP 已检查本类型的字段和对照表。五项飞书流程与权限设置需由空间管理员核对是否生效。</Text>
+      </div>
       <List aria-label="预审设置清单" dataSource={items} renderItem={item => <List.Item
         header={statusTag[item.status]}
         main={<div className="configuration-item">

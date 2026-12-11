@@ -284,7 +284,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         customers = submissions.offered_customers()
         return JSONResponse(
             {
-                "space": {"name": result["project_name"]},
+                "space": {"name": result["project_name"], **({"allowance": approvals.space_allowance(admin, space)} if kind else {})},
                 "work_item_types": result["types"],
                 "work_item_type_key": result["work_item_type_key"],
                 "fields": result["fields"],
