@@ -38,6 +38,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from documents.diagnostic_actions import diagnostic_is_complete
 from documents.location import location_label
 
 from product.customers import by_key, find, type_names
@@ -341,7 +342,7 @@ def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _I
                         row.add("part_files", [str(source.get("file_version_id")) for source in sources if isinstance(source, dict) and source.get("file_version_id")])
                 owners[(fid, clause, str(action.get("point_id")))] = row
                 rows.append(row)
-            if actions and semantic.get("diagnostic_complete") is not True:
+            if actions and not diagnostic_is_complete(check):
                 # A document to hand in is handed in whole and never says it.
                 for row in rows:
                     if not row.missing:

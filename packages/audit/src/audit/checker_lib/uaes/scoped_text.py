@@ -3,7 +3,7 @@
 import json
 from typing import Any
 
-from audit.engine.rule_engine import Decision, GuardStop
+from audit.engine.rule_engine import Decision, ReadAbort
 from audit.engine.runtime import clause_seconds_left, get_runtime
 
 # One read waits at most this long. Inside a time-limited clause it also leaves the clause time to finish, and a read
@@ -21,13 +21,13 @@ def read_facts(task: str, *, sources: dict[str, str], instructions: str, schema:
 
     prompt = json.dumps(sources, ensure_ascii=False, separators=(",", ":"))
     if not sources or len(prompt) > 6000:
-        raise GuardStop(Decision.UNABLE, "原文范围为空或超出本次完整读取范围。")
+        raise ReadAbort(Decision.UNABLE, "原文范围为空或超出本次完整读取范围。")
     if not getattr(get_runtime(), "allow_model_tools", False):
-        raise GuardStop(Decision.UNABLE, "本次运行没有可用的文本模型，未核实原文。")
+        raise ReadAbort(Decision.UNABLE, "本次运行没有可用的文本模型，未核实原文。")
     left = clause_seconds_left()
     timeout = READ_SECONDS if left is None else min(READ_SECONDS, left - AFTER_READ_SECONDS)
     if timeout < MIN_READ_SECONDS:
-        raise GuardStop(Decision.ERR, "本条剩余时间不足以完成一次原文读取，未发起读取。")
+        raise ReadAbort(Decision.ERR, "本条剩余时间不足以完成一次原文读取，未发起读取。")
     try:
         return run_json(
             task,
@@ -39,9 +39,9 @@ def read_facts(task: str, *, sources: dict[str, str], instructions: str, schema:
         ).output
     except ModelUnavailable as exc:
         if exc.code in ModelUnavailable.UNGRANTED:
-            raise GuardStop(Decision.UNABLE, "本次运行没有可用的文本模型，未核实原文。") from None
-        raise GuardStop(Decision.ERR, "原文读取服务不可用。") from None
+            raise ReadAbort(Decision.UNABLE, "本次运行没有可用的文本模型，未核实原文。") from None
+        raise ReadAbort(Decision.ERR, "原文读取服务不可用。") from None
     except AIError as exc:
         if exc.code == "invalid_output":
-            raise GuardStop(Decision.UNABLE, "原文读取结果未满足约定，未核实证据。") from None
-        raise GuardStop(Decision.ERR, "原文读取请求失败。") from None
+            raise ReadAbort(Decision.UNABLE, "原文读取结果未满足约定，未核实证据。") from None
+        raise ReadAbort(Decision.ERR, "原文读取请求失败。") from None

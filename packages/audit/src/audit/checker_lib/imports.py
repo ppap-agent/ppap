@@ -1,7 +1,4 @@
-"""Import lint for independent leaves, new factory candidates and the company implementations.
-
-Stored historical programs are not reclassified by it.
-"""
+"""Import lint for declared checker leaves and company reader implementations."""
 
 from __future__ import annotations
 
@@ -10,11 +7,11 @@ import ast
 from audit.standard_suites import CUSTOMER_DIRECTORIES
 
 _DYNAMIC = frozenset({"import_module", "__import__"})
-_LEGACY_FACADES = frozenset({"audit.engine", "audit.standard_library"})
+_LEGACY_FACADES = frozenset({"audit.engine"})
 _LIBRARY = "audit.checker_lib"
 
 
-# A factory leaf selects its readers through resources. A declared clause may import its own company's readers.
+# A declared clause leaf may import its own company's readers, never another company's or audit.engine.
 _IMPLEMENTATIONS = tuple(f"{_LIBRARY}.{company}" for company in CUSTOMER_DIRECTORIES)
 
 

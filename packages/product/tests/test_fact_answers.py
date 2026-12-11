@@ -136,10 +136,14 @@ def test_false_answer_verifies_frozen_when_false_proof_and_projects_supplier_act
     view = round_read_view(round_data, {"original": {"id": "original", "original_filename": "PSW.pdf", "document_type": "零件提交保证书"}})
     checks = view["files"][0]["audit"]["checks"]
     assert checks[0]["finding"]["status"] == "UNABLE" and checks[0]["outcome"] == "NG"
+    assert "proof_points" not in checks[0]["confirmation"]
     assert [a["problem"] for a in checks[0]["diagnostic_actions"]] == ["“供应商签字”没有填写"]
     assert [a["problem"] for a in checks[1]["diagnostic_actions"]] == ["“负责人签字”没有填写"]
 
+    from documents.diagnostic_actions import diagnostic_is_complete
+
     audits = round_file_audits(round_data, {"original"}, for_report=True)
+    assert diagnostic_is_complete(audits["original"]["checks"][0]) is True
     opinion = build_opinion(
         number=1,
         audits=audits,
@@ -150,6 +154,23 @@ def test_false_answer_verifies_frozen_when_false_proof_and_projects_supplier_act
     )
     assert opinion.conclusion == "NG"
     assert "“供应商签字”没有填写" in opinion.markdown and "“负责人签字”没有填写" in opinion.markdown
+    assert "其余要求" not in opinion.markdown
+
+    # When a sibling unknown fact on the same clause remains unanswered, completeness stays False.
+    partial_eval = BooleanFactEvaluation(
+        file_version_id="original",
+        facts={"visual.signature": None, "visual.seal": None},
+        description="供应商签字与盖章",
+        when_false={"visual.signature": defect_r1},
+    )
+    partial_finding = deepcopy(findings[:1])
+    partial_finding[0]["locator"]["semantic"]["fact_evaluation"] = partial_eval.model_dump(mode="json")
+    partial_recomputed = _recompute(partial_finding, {**questions[0], "item_keys": ["original:rule:R1"]}, [answer], allowed_versions={"original"})
+    assert partial_recomputed[0]["status"] == "NG"
+    assert [p["kind"] for p in partial_recomputed[0]["proof_points"]] == ["target_defect", "unread_gap"]
+    partial_round = {**round_data, "findings": partial_finding, "fact_results": {row["item_key"]: row for row in partial_recomputed}}
+    partial_audits = round_file_audits(partial_round, {"original"}, for_report=True)
+    assert diagnostic_is_complete(partial_audits["original"]["checks"][0]) is False
 
     # Tampered rule_quote in when_false is rejected by ProofChecker rather than published.
     tampered = deepcopy(findings[:1])

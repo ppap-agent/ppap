@@ -22,7 +22,7 @@ from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clause_scope import ClauseScope
 from audit.clauses import ClauseReadError, UnreadableOriginal, Verdict
 from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
-from audit.engine.rule_engine.context import GuardStop
+from audit.engine.rule_engine.context import ReadAbort
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.compare import all_of, any_of
 from audit.tools.visual import VisualFactsUnavailable, is_present, transcribe
@@ -112,7 +112,7 @@ class MarkInventory:
 
 
 def _unavailable(exc: Exception) -> bool:
-    return isinstance(exc, VisualFactsUnavailable) or isinstance(exc, GuardStop) and exc.status == "UNABLE" or isinstance(exc, ModelUnavailable) and exc.code in ModelUnavailable.UNGRANTED
+    return isinstance(exc, VisualFactsUnavailable) or isinstance(exc, ReadAbort) and exc.status == "UNABLE" or isinstance(exc, ModelUnavailable) and exc.code in ModelUnavailable.UNGRANTED
 
 
 def _office_signatures(item: AuditInput) -> tuple[MarkInventory | Verdict, tuple[EvidenceSource, ...]]:
@@ -154,7 +154,7 @@ def confirm_box(page, box, kind, state):
             f"只查本局部是否能直接看到：{desc[kind]}，{states[state]}。不清楚填null。",
             {"type": "object", "properties": {"visible": {"type": ["boolean", "null"]}}, "required": ["visible"], "additionalProperties": False},
         )
-    except (GuardStop, ModelUnavailable, VisualFactsUnavailable) as exc:
+    except (ReadAbort, ModelUnavailable, VisualFactsUnavailable) as exc:
         if not _unavailable(exc):
             raise
         return False

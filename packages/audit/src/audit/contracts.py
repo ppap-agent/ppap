@@ -273,9 +273,6 @@ class AuditResultItem(BaseModel):
     suggestions: str
     evidence: Optional[AuditEvidence] = None
     diagnostic_points: tuple[DiagnosticPoint, ...] = ()
-    diagnostic_complete: bool = False
-    # Set by the validating host if the optional typed projection could not be frozen.
-    diagnostic_rejected: bool = False
     clause_id: Optional[str] = None
     checks_performed: Optional[int] = None
     assertions_performed: int | None = Field(default=None, ge=0)

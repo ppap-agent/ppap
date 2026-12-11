@@ -404,5 +404,5 @@ def test_freeze_published_finding_handles_schema_v2():
     frozen = freeze_published_finding(finding, references=("target", "reference"), frozen_rules={"target": ("rev-1", {"L02:1": RULE})})
     frozen_sem = frozen["locator"]["semantic"]
     assert frozen_sem["diagnostic_schema_version"] == "2"
-    assert frozen_sem["diagnostic_complete"] is True
+    assert "diagnostic_points" not in frozen_sem
     assert frozen_sem["proof_points"] == [defect.model_dump(mode="json")]

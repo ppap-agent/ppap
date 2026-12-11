@@ -199,7 +199,7 @@ def read_original_visual_facts(
     objects have no reliable field location, so that carrier is UNABLE.
     """
     from audit.engine.checkers.ocr_visual_facts import observe_ocr_images
-    from audit.engine.rule_engine import GuardStop
+    from audit.engine.rule_engine import ReadAbort
 
     if not fields or any(not isinstance(field, str) or not field.strip() or not isinstance(description, str) or not description.strip() for field, description in fields.items()):
         raise VisualFactsUnavailable("没有明确的视觉事实需求，不能按空范围通过。")
@@ -244,7 +244,7 @@ def read_original_visual_facts(
             _source_identity(audit, cache)
             _policy_identity(audit, cache)
             cache[key] = facts, sources
-        except GuardStop as error:
+        except ReadAbort as error:
             cache[key] = VisualFactsUnavailable(error.message) if error.status == "UNABLE" else error
         except Exception as error:
             cache[key] = error

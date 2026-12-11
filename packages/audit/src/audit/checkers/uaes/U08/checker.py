@@ -57,7 +57,7 @@ from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import controlled_stamp
 from audit.clauses import ClauseReadError, UnreadableOriginal, Verdict, clause, read_failure
 from audit.contracts import EvidenceSource
-from audit.engine.rule_engine import Decision, GuardStop, Sheet, Table
+from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
 from audit.models import FileSpan
 from audit.proofs import ClauseProof, Met, NotApplicable, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
 from audit.tools.audit_diagnostics import visual_witnesses
@@ -345,7 +345,7 @@ def _guarded(check: Callable[[PlanFacts], ClauseProof], read: PlanFacts) -> Clau
     """A fact the original does not give is an open point of this clause, not a failure of the checker."""
     try:
         return check(read)
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
             raise
         return _undecided(read, stop.message)
@@ -951,7 +951,7 @@ def _check_5(read: PlanFacts) -> ClauseProof:
                 opened.append(f"控制计划{where}{label}格内有图形或无法对应原页位置，检查程序未能读取，需人工复核。")
                 continue
             where = read.at(row, *control_roles, *CHARACTERISTIC_FIELDS)
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
                 raise
             opened.append(stop.message)
@@ -1048,7 +1048,7 @@ def _check_6(read: PlanFacts) -> ClauseProof:
                 else:
                     maybe.append(original_name(item))
                     continue
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.decision != Decision.UNABLE:
                     raise
                 maybe.append(original_name(item))
@@ -1190,7 +1190,7 @@ def _check_6(read: PlanFacts) -> ClauseProof:
         try:
             state, drawing_reason, baseline = drawing_date(raw_part, values.get("零件名称"), project)
             identity = ("PASS" if state is True else "NG" if state is False else "UNABLE", drawing_reason)
-        except (GuardStop, UnreadableOriginal, OSError, RuntimeError) as exc:
+        except (ReadAbort, UnreadableOriginal, OSError, RuntimeError) as exc:
             failure = read_failure(exc)
             drawing_reason = "图纸身份或日期核查未完成：" + failure.reason
             identity = (failure.status, drawing_reason)
@@ -1271,7 +1271,7 @@ def observe_independently(opened: list[str]):
     """An unavailable fact in one input is not an outcome for the other inputs."""
     try:
         yield
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
             raise
         opened.append(stop.message.removesuffix("，需人工复核。").rstrip("。"))

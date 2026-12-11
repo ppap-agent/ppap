@@ -26,17 +26,26 @@ from audit.standard_suites import library_revision
 from product.storage import ObjectMissing
 from worker import process_claimed
 
-CHECKER = b"""from audit.clauses import Verdict, clause
-from audit.contracts import AuditEvidence, EvidenceSource
-from audit.models import ExcelCell
+CHECKER = b"""from audit.clauses import clause, clause_rule_text, quote_clause
+from audit.contracts import EvidenceSource
+from audit.models import FileSpan
+from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
 
-def result(doc, status="PASS", suggestions=""):
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="Sheet", cell="A1"))
-    evidence = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(source,))
-    return Verdict(status, suggestions, evidence)
+def result(doc, batch, status="PASS", suggestions=""):
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
+    if status == "PASS":
+        return ClauseProof(outcomes=(Met(witnesses=(source,), summary=suggestions or "checked"),))
+    if status == "UNABLE":
+        return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason=suggestions or "unable")),))
+    defect = ScopeDefect(
+        point_id="defect", scope=ReadScope(total=1, checked=1),
+        requirement="requirement", observation=suggestions or "failed",
+        rule_quote=quote_clause(clause_rule_text(doc, batch)), sources=(source,),
+    )
+    return ClauseProof(outcomes=(Violated(defect=defect),))
 
 def check(doc, batch, identifier):
-    return result(doc)
+    return result(doc, batch)
 
 def bind(identifier, title):
     @clause(identifier, title=title)
@@ -175,9 +184,9 @@ class CoreRoundTests(unittest.TestCase):
             + rb"""
 def check(doc, batch, identifier):
     if identifier == "local":
-        return result(doc, "NG", "Local column is absent")
+        return result(doc, batch, "NG", "Local column is absent")
     peers = batch.get_files_by_type("\u8fc7\u7a0b\u6d41\u7a0b\u56fe")
-    return result(doc, "PASS" if peers else "NG", "" if peers else "Missing associated document")
+    return result(doc, batch, "PASS" if peers else "NG", "" if peers else "Missing associated document")
 """
         )
         rules = {"type": "控制计划", "rules": [{"id": "cross", "rule_to_check": "关联工序"}, {"id": "local", "rule_to_check": "本文件列"}]}
@@ -375,15 +384,15 @@ def check(doc, batch, identifier):
     def test_wrong_result_clause_cannot_publish_prior_healthy_results(self):
         from audit.clauses import Clause
 
-        original = Clause.result
+        original = Clause._proof_result
         self.add_input("first.xlsx")
-        self.add_input("wrong-clause.xlsx", code=CHECKER + b'\ndef check(doc, batch, identifier):\n    return result(doc, suggestions="wrong-clause fixture")\n')
+        self.add_input("wrong-clause.xlsx", code=CHECKER + b'\ndef check(doc, batch, identifier):\n    return result(doc, batch, suggestions="wrong-clause fixture")\n')
 
-        def wrong_clause(clause, verdict, **kwargs):
-            result = original(clause, verdict, **kwargs)
-            return result.model_copy(update={"clause_id": "foreign"}) if verdict.reason == "wrong-clause fixture" else result
+        def wrong_clause(clause, proof, **kwargs):
+            item = original(clause, proof, **kwargs)
+            return item.model_copy(update={"clause_id": "foreign"}) if "wrong-clause fixture" in proof.derive_reason() else item
 
-        with patch.object(Clause, "result", wrong_clause):
+        with patch.object(Clause, "_proof_result", wrong_clause):
             result = self.execute()
         self.assertEqual(result["findings"], [])
         self.assertEqual(result["coverage"]["checked"], [])

@@ -25,7 +25,7 @@ from audit.checker_lib.uaes.tables import TableFacts, open_tables, sheet_extent
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import Finish, Verdict
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
-from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
+from audit.engine.rule_engine import Decision, ReadAbort, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.engine.runtime import get_runtime
@@ -146,11 +146,11 @@ def promise_reading(remarks: str, promise: Promise) -> str:
     except ModelUnavailable as exc:
         if exc.code in ModelUnavailable.UNGRANTED:
             return "unread"
-        raise GuardStop(Decision.ERR, "封面备注承诺期限的模型请求失败，未取得业务结论。") from None
+        raise ReadAbort(Decision.ERR, "封面备注承诺期限的模型请求失败，未取得业务结论。") from None
     except AIError as exc:
         if exc.code == "invalid_output":
             return "unclear"
-        raise GuardStop(Decision.ERR, "封面备注承诺期限的模型请求失败，未取得业务结论。") from None
+        raise ReadAbort(Decision.ERR, "封面备注承诺期限的模型请求失败，未取得业务结论。") from None
     reading = answer.output.get("reading") if isinstance(answer.output, dict) else None
     return reading if reading in {"current_commitment", "other", "unclear"} else "unclear"
 
@@ -252,11 +252,11 @@ def _read(remarks: str) -> list[RemarkFact]:
     except ModelUnavailable as exc:
         if exc.code in ModelUnavailable.UNGRANTED:
             raise unable("没有可用的文本模型，封面备注尚未读清。") from None
-        raise GuardStop(Decision.ERR, "封面备注的模型请求失败，未取得业务结论。") from None
+        raise ReadAbort(Decision.ERR, "封面备注的模型请求失败，未取得业务结论。") from None
     except AIError as exc:
         if exc.code == "invalid_output":
             raise unable("封面备注未取得可核对的逐句读取结果。") from None
-        raise GuardStop(Decision.ERR, "封面备注的模型请求失败，未取得业务结论。") from None
+        raise ReadAbort(Decision.ERR, "封面备注的模型请求失败，未取得业务结论。") from None
     except ValidationError:
         raise unable("封面备注未取得可核对的事实。") from None
 
@@ -296,7 +296,7 @@ def current_assertions(remarks: str) -> tuple[set[str], set[str], set[str]]:
 def _section(sheet: Sheet, name: str):
     try:
         return sheet.section(name)
-    except GuardStop:
+    except ReadAbort:
         return None
 
 
@@ -501,7 +501,7 @@ class ApprovalReport:
                 origin = f"《{original_name(item)}》" if item is not None else "本文件"
                 try:
                     number, title = self.identity(ctx, sheet)
-                except GuardStop:
+                except ReadAbort:
                     unread.append(f"{origin}“{sheet.title}”")
                     continue
                 if not number or not title:

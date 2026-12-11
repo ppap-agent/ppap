@@ -297,13 +297,13 @@ def test_cgk_missing_measurement_survives_independent_threshold_conflict(tmp_pat
 @pytest.mark.parametrize(("grr", "expected", "requests"), [(45, "NG", 0), (4.5, "ERR", 1)])
 def test_no_statement_model_call_when_original_metric_already_proves_failure(tmp_path, monkeypatch, grr, expected, requests):
     from audit.checker_lib.uaes import msa
-    from audit.engine.rule_engine import Decision, GuardStop
+    from audit.engine.rule_engine import Decision, ReadAbort
 
     requested = []
 
     def fail_read(task, **_kwargs):
         requested.append(task)
-        raise GuardStop(Decision.ERR, "原文读取请求失败。")
+        raise ReadAbort(Decision.ERR, "原文读取请求失败。")
 
     monkeypatch.setattr(msa, "read_facts", fail_read)
     target = source(

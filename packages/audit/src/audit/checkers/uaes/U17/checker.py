@@ -41,7 +41,7 @@ from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS
 from audit.checker_lib.uaes.warrant import ReferenceIssue, WarrantFacts, read_form
 from audit.clauses import ClauseReadError, clause
 from audit.contracts import EvidenceSource
-from audit.engine.rule_engine import Decision, GuardStop
+from audit.engine.rule_engine import Decision, ReadAbort
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange
@@ -453,7 +453,7 @@ def clause_3(source: WarrantFacts) -> ClauseProof:
     if fields.require(name, label, presence):
         try:
             signature = source.signature()
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision == Decision.ERR:
                 errors.append(stop.message)
             elif stop.decision != Decision.UNABLE:
@@ -471,7 +471,7 @@ def clause_3(source: WarrantFacts) -> ClauseProof:
     if complete:
         try:
             seen = source.seal()
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision == Decision.ERR:
                 errors.append(stop.message)
             elif stop.decision != Decision.UNABLE:
@@ -707,7 +707,7 @@ def clause_7(source: WarrantFacts) -> ClauseProof:
         for value, where in located.values():
             try:
                 receipt = cite(where)
-            except GuardStop as exc:
+            except ReadAbort as exc:
                 if exc.decision != Decision.UNABLE:
                     raise
                 unsure.append(f"{document}的{label}未能定位原件：{exc.message.rstrip('。')}")
@@ -804,7 +804,7 @@ def clause_7(source: WarrantFacts) -> ClauseProof:
                         receipts = (*first, actual) if actual is not None else receipts_for(source, "part_name")
                         outcomes.append(scope_defect("part-name", "同批控制计划与保证书零件名称一致", message, _CONTROL_PLAN_NAME, receipts))
                     failures.append(message)
-        except GuardStop as exc:
+        except ReadAbort as exc:
             if exc.decision == Decision.UNABLE:
                 unsure.append(f"{document}：{exc.message.rstrip('。')}")
             elif exc.decision == Decision.ERR:

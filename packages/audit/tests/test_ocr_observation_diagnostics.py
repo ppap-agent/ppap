@@ -145,24 +145,13 @@ def test_unknown_observations_are_both_reported_without_inventing_a_known_fact(m
 
 
 def test_seal_decision_reports_native_authorization_facts_without_changing_unknown(monkeypatch, caplog):
-    from types import SimpleNamespace
-
     from audit.contracts import AuditInput
-    from audit.engine.checkers.psw_pdf_evidence import PswPdfEvidenceMixin
+    from audit.engine.checkers.psw_pdf_evidence import run_psw_pdf_fact_rule
 
     facts = {"psw_stamp_present": True, "psw_stamp_ending_text": None, "authorization_table_present": True, "authorization_company_stamp_present": False}
     monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", lambda *args, **kwargs: facts)
-    host = SimpleNamespace(
-        audit_file=AuditInput(audit_id="frozen", file_url="private-file.pdf", file_metadata={"sha256": "a" * 64}),
-        get_rule_by_index=lambda index: True,
-        rule=SimpleNamespace(rules=[{}, {}, {}]),
-    )
-
-    class Agent(PswPdfEvidenceMixin):
-        def _host(self):
-            return host
-
-    result = Agent()._run_fact_rule(2, 3)
+    audit_file = AuditInput(audit_id="frozen", file_url="private-file.pdf", file_metadata={"sha256": "a" * 64})
+    result = run_psw_pdf_fact_rule(audit_file, 3, slot_count=3)
     assert result.status == "UNABLE" and result.evidence.diagnostics[0].code == "psw.visual.fact_unconfirmed"
     detail = diagnostic(caplog, "PSW seal decision")
     assert detail["facts"]["authorization_table_present"] is True and detail["facts"]["authorization_company_stamp_present"] is False

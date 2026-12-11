@@ -2,7 +2,7 @@
 
 import pytest
 from audit.checker_lib.uaes.visual import transcribe_field
-from audit.engine.rule_engine.context import GuardStop
+from audit.engine.rule_engine.context import ReadAbort
 from audit.engine.rule_engine.contracts import Decision
 from audit.engine.runtime import bind_runtime
 from documents.ai import AIError
@@ -18,14 +18,14 @@ class _Runtime:
 
 @pytest.mark.parametrize("code", ["timeout", "invalid_output", "provider_status"])
 def test_failed_model_answer_is_a_failed_model_request(code):
-    with bind_runtime(_Runtime(AIError(code))), pytest.raises(GuardStop) as stop:  # type: ignore[arg-type]
+    with bind_runtime(_Runtime(AIError(code))), pytest.raises(ReadAbort) as stop:  # type: ignore[arg-type]
         transcribe_field(b"png", "prompt", {"type": "object"}, "尺寸图片")
     assert stop.value.decision == Decision.ERR
     assert "模型请求失败" in stop.value.message
 
 
 def test_other_read_failure_stays_an_unreadable_original():
-    with bind_runtime(_Runtime(ValueError("broken image"))), pytest.raises(GuardStop) as stop:  # type: ignore[arg-type]
+    with bind_runtime(_Runtime(ValueError("broken image"))), pytest.raises(ReadAbort) as stop:  # type: ignore[arg-type]
         transcribe_field(b"png", "prompt", {"type": "object"}, "尺寸图片")
     assert stop.value.decision == Decision.ERR
     assert "原件读取失败" in stop.value.message

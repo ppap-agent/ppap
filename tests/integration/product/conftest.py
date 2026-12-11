@@ -299,18 +299,22 @@ def core_system(monkeypatch, tmp_path):
             code = (
                 checker_source
                 or """from openpyxl import load_workbook
-from audit.clauses import Verdict, clause
-from audit.contracts import AuditEvidence, EvidenceSource
+from audit.clauses import clause
+from audit.contracts import EvidenceSource
 from audit.models import ExcelCell
+from audit.proofs import ClauseProof, Met, NonEmptyExpect, TargetDefect, Violated
 
 def check(doc, batch):
     book = load_workbook(doc.path, read_only=True)
     try:
         sheet = book.active
-        present = bool(sheet["A1"].value)
-        source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet=sheet.title, cell="A1"))
-        evidence = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(source,))
-        return Verdict("PASS" if present else "NG", "已核对冻结原件A1。", evidence)
+        raw = "" if sheet["A1"].value is None else str(sheet["A1"].value).strip()
+        source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet=sheet.title, cell="A1"), excerpt=raw)
+        if raw:
+            return ClauseProof(outcomes=(Met(witnesses=(source,), summary="已核对冻结原件A1"),))
+        rule_input = batch.rules_by_id.get(doc.file_version_id)
+        quote = str(rule_input.rules[0].get("rule_to_check") or "") if rule_input and rule_input.rules else "资料"
+        return ClauseProof(outcomes=(Violated(defect=TargetDefect(point_id="a1", field="A1", source=source, actual="", expect=NonEmptyExpect(), rule_quote=quote)),))
     finally:
         book.close()
 """

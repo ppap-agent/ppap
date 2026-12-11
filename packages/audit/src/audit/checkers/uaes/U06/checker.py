@@ -37,7 +37,7 @@ from audit.checker_lib.uaes.materials import layout_id
 from audit.checker_lib.uaes.resources.capability import _NAME, _PROC, DRAWING_SECTION, DRAWING_TABLE, PLAN_SECTION, SUMMARY_FIELDS, SUMMARY_SECTION
 from audit.clauses import clause
 from audit.contracts import AuditInput
-from audit.engine.rule_engine import Decision, GuardStop, Sheet
+from audit.engine.rule_engine import Decision, ReadAbort, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.models import EvidenceSource, ExcelCell, FileSpan
 from audit.proofs import (
@@ -407,7 +407,7 @@ def target_overrides(read: ReportTableReads, part: str | None) -> tuple[dict[tup
                         rec = (name, key)
                         locations.setdefault(rec, []).append(read.facts.cite(sheet, cell.row, cell.column))
                         targets[rec] = None if rec in targets and targets[rec] != wanted else wanted
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
                 raise
             gaps.append(name_of_source + stop.message.rstrip("。"))
@@ -455,7 +455,7 @@ def row_targets_or_plan(read: ReportTableReads) -> ClauseProof:
     notes: list[str] = []
     try:
         passed = check_summary_rows(read, outcomes, notes)
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.UNABLE or not any(isinstance(outcome, Violated) for outcome in outcomes):
             raise
         outcomes.append(_gap("summary-unread", "能力值汇总清单", stop.message))
@@ -623,7 +623,7 @@ def directory_and_record_coverage(read: ReportTableReads) -> ClauseProof:
     directory = compare_coverage(read, scoped, set(missing(scoped.expected, scoped.observed)), PROCESS_IN_DIRECTORY)
     try:
         studies = check_local_studies(read, scoped)
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.UNABLE or directory.status != "NG":
             raise
         studies = _part(read, _gap("study-unread", "本册的研究页", stop.message))
@@ -798,7 +798,7 @@ def directory_sources(read: ReportTableReads, *, process_only: bool) -> Director
         # directory is still read first, as before: what it reads and how it fails are this clause's.
         try:
             read.directory(ctx)
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
                 raise
         read.need("采购件质量计划（PGQP1）")
@@ -857,7 +857,7 @@ def directory_sources(read: ReportTableReads, *, process_only: bool) -> Director
                     for position, _category in expected.values():
                         cell = ws[position]
                         read.cite(sheet, cell.row, cell.column)
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision != Decision.UNABLE:
                 raise
             scope_gaps.append(source + stop.message.rstrip("。"))
@@ -915,7 +915,7 @@ def report_part(read: ReportTableReads) -> str | None:
     """The part number this report's directory states, written as it is apart from layout spaces."""
     try:
         own = read.directory(read.scope) if read.scope.workbook is not None else None
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
             raise
         return None
@@ -927,7 +927,7 @@ def drawing_identity(read: ReportTableReads, item: AuditInput, pages: list | Non
     if pages is None:
         try:
             pages = read.drawing_page_types(item)
-        except GuardStop as stop:
+        except ReadAbort as stop:
             if stop.decision == Decision.ERR:
                 raise
             return "open", set(), stop.message, ""
@@ -955,7 +955,7 @@ def complete_key_agreement(read: ReportTableReads) -> ClauseProof:
                 continue
             try:
                 pages = read.drawing_page_types(item)
-            except GuardStop as stop:
+            except ReadAbort as stop:
                 if stop.decision == Decision.ERR:
                     raise
                 pages = [{"kind": "unknown", "where": stop.message}]

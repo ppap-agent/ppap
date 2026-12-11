@@ -45,7 +45,7 @@ from audit.checker_lib.uaes.special_characteristics import embedded_graphics
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.clauses import clause
 from audit.contracts import EvidenceSource
-from audit.engine.rule_engine import Decision, GuardStop, Sheet, Table
+from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
 from audit.engine.rule_engine.context import unable as incomplete
 from audit.models import FileSpan
 from audit.proofs import ClauseProof, Defect, InBoundsExpect, Met, NonEmptyExpect, NotApplicable, PointOutcome, ReadScope, ScopeDefect, TargetDefect, Undetermined, UnreadGap, Violated
@@ -118,7 +118,7 @@ def _proof(
 def _check_with_read_gaps(read: Rows, check: Callable[[Rows], ClauseProof]) -> ClauseProof:
     try:
         return check(read)
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
             raise
         return _proof(read, gaps=(stop.message,))
@@ -245,7 +245,7 @@ def _require_citation_and_record(read: Rows) -> ClauseProof:
     gap = ""
     try:
         basis = read.lesson_citation(ctx)
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
             raise
         basis, gap = None, stop.message
@@ -674,7 +674,7 @@ def _cover_by_identity_and_keys(read: Rows) -> ClauseProof:
         lists = read.batch_files(*_LISTS)
     except OSError as exc:
         counterpart_error, lists = exc, []
-    local_gap: GuardStop | None = None
+    local_gap: ReadAbort | None = None
     try:
         items = read.items(ctx)
         # The shared list reader strips glyph-only classes from item.values. Restore the exact
@@ -713,7 +713,7 @@ def _cover_by_identity_and_keys(read: Rows) -> ClauseProof:
             return _proof(read, defects=(defect,), gaps=(comparison_gap,))
         if missing := missing_value_at_marked_row(read, items):
             return missing
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.decision != Decision.UNABLE:
             raise
         local_gap = stop

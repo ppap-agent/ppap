@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 
 from audit.checker_lib.uaes.scoped_text import read_facts
 from audit.engine.checkers.text_evidence import _fragments, _source
-from audit.engine.rule_engine import GuardStop
+from audit.engine.rule_engine import ReadAbort
 from audit.tools.batch import version_of
 
 
@@ -70,7 +70,7 @@ def read_releases(witness, items, *, item_role="尺寸项号"):
     try:
         data = read_facts("uaes_ir_release", sources=sources, instructions=instructions, schema=_Decisions.model_json_schema())
         result = _Decisions.model_validate(data)
-    except GuardStop as e:
+    except ReadAbort as e:
         if e.status != "UNABLE":
             raise
         return {}

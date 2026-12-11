@@ -8,7 +8,7 @@ from uuid import UUID
 
 from audit.checker_core import ProofChecker, verify_fact_answer_proof
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion, fingerprint
-from audit.proofs import ClauseProof, Violated
+from audit.proofs import ClauseProof, PointOutcome, Undetermined, UnreadGap, Violated
 from documents.location import location_label
 from psycopg.types.json import Jsonb
 from pydantic import ValidationError
@@ -151,8 +151,8 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
         )
         status, message = "UNABLE", "原件回答已保存；本条款尚无完整的确定性复算依据，机器结果仍为 UNABLE。"
         used = [answer for answer in selected if answer["field"] == question["field"]]
-        outcomes: tuple[Violated, ...] = ()
-        complete = False
+        outcomes: tuple[PointOutcome, ...] = ()
+        has_unanswered_facts = False
         if raw is not None:
             try:
                 evaluation = BooleanFactEvaluation.model_validate(raw)
@@ -163,15 +163,21 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
                 eligible = {field for field, value in evaluation.facts.items() if value is None}
                 used = [answer for answer in selected if answer["field"] in eligible]
                 answer_map = {answer["field"]: answer["value"] for answer in used}
-                status, message, outcomes = verify_fact_answer_proof(
+                status, message, verified_outcomes = verify_fact_answer_proof(
                     evaluation,
                     answer_map,
                     target_version=question["file_version_id"],
                     allowed_versions=known_versions,
                     rule_text=rule_text,
                 )
-                complete = status == "NG" and bool(outcomes) and all(answer_map.get(field) is not None for field in eligible)
+                outcomes = verified_outcomes
+                has_unanswered_facts = any(answer_map.get(field) is None for field in eligible)
         if not outcomes and status in {"UNABLE", "NG"} and any(answer["field"] == question["field"] and answer["value"] is False for answer in used):
+            answered_fields = {answer["field"] for answer in selected if answer.get("value") is not None}
+            has_unanswered_facts = has_unanswered_facts or any(
+                isinstance(raw_q, dict) and raw_q.get("file_version_id") == question["file_version_id"] and isinstance(raw_q.get("field"), str) and raw_q["field"] not in answered_fields
+                for raw_q in semantic.get("fact_questions", ())
+            )
             for raw_q in semantic.get("fact_questions", ()):
                 try:
                     parsed_q = FactQuestion.model_validate(raw_q)
@@ -189,10 +195,11 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
                         if status == "UNABLE":
                             status = "NG"
                             message = "人工确认原件存在不满足项：" + checked.proof.derive_reason().rstrip("。")
-                            complete = True
                     elif raw is None:
                         status, message = "ERR", "人工确认后的证明未通过宿主核验。"
                     break
+        if status == "NG" and outcomes and has_unanswered_facts:
+            outcomes = (*outcomes, Undetermined(gap=UnreadGap(point_id="unanswered-fact", scope_label="待确认原件事实", reason="本条仍有尚未回答的原件事实问题。")))
         entry: dict = {
             "item_key": finding["item_key"],
             "status": status,
@@ -206,7 +213,6 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
             proof = ClauseProof(outcomes=outcomes)
             entry["proof_points"] = [point.model_dump(mode="json") for point in proof.proof_points()]
             entry["proof_sources"] = [source.model_dump(mode="json") for source in proof.cited_sources()]
-            entry["diagnostic_complete"] = complete
         results.append(entry)
     return results
 

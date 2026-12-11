@@ -134,147 +134,31 @@ def test_a_finished_scan_with_no_rows_does_not_pass_without_an_explicit_empty_sc
 def test_clause_projects_every_distinct_related_document_obligation(tmp_path: Path) -> None:
     from agent.mapping import checker_response
     from agent.protocol import ExecuteRequest, FrozenFile
-    from audit.clauses import Verdict, clause, ng
+    from audit.clauses import clause
     from audit.contracts import GroupContextInput
-    from audit.tools.audit_diagnostics import missing_document
+    from audit.proofs import ClauseProof, SupplyDefect, Violated
     from documents.original import Original
 
-    first = missing_document("测量报告", part_number="A")
-    second = missing_document("测量报告", part_number="B")
+    first = SupplyDefect(point_id="document:测量报告:A", mode="missing", document="测量报告", part_number="A")
+    second = SupplyDefect(point_id="document:测量报告:B", mode="missing", document="测量报告", part_number="B")
 
     @clause("A")
-    def missing_reports(doc: Original, batch: GroupContextInput) -> Verdict:
-        return ng("两个零件各缺一个报告。", None, diagnostic_points=(first, second), diagnostic_complete=True)
+    def missing_reports(doc: Original, batch: GroupContextInput) -> ClauseProof:
+        del doc, batch
+        return ClauseProof(outcomes=(Violated(defect=first), Violated(defect=second)))
 
     result = missing_reports(Original("version-1", tmp_path / "target.xlsx"))
     assert result.status == "NG"
-    assert [point.part_number for point in result.diagnostic_points if point.kind == "missing_document"] == ["A", "B"]
+    assert result.proof is not None
+    assert [point.part_number for point in result.proof.proof_points() if point.kind == "supply_defect"] == ["A", "B"]
     body = {"rules": [{"id": "A", "category": "独立补件", "rule_to_check": "每个零件均须有报告"}]}
     frozen = FrozenFile(file_version_id="version-1", file_id="file-1", role="target", filename="target.xlsx", sha256="a" * 64, rule_version_id="rule-1", rule_body=body)
     request = ExecuteRequest(protocol_revision="test", round_id="round-1", files=[frozen], executor="ppap-checker-core", executor_revision="rev", job_id="job-1")
     response = checker_response(request, [(frozen, [result])])
     finding = response.findings[0]
     assert finding.status == "NG"
-    points = finding.locator["semantic"]["diagnostic_points"]
+    points = finding.locator["semantic"]["proof_points"]
     assert [(point["part_number"], point["checked_versions"]) for point in points] == [("A", ["version-1"]), ("B", ["version-1"])]
-
-
-def test_citations_do_not_repair_a_known_zero_assertion_pass() -> None:
-    from agent.mapping import unproven_pass
-
-    assert unproven_pass("PASS", 100, None, "只读了原件", assertions=0) == "零断言不能判为通过。"
-    assert unproven_pass("PASS", 100, None, "旧入口未提供独立断言计数") is None
-    assert unproven_pass("PASS", 0, "规则明确了空范围", "原件确实没有项目", assertions=0) is None
-
-
-def test_typed_field_finding_requires_a_cited_target_location():
-    from agent.mapping import checker_response
-    from agent.protocol import ExecuteRequest, FrozenFile
-    from audit.contracts import AuditEvidence, AuditResultItem, MissingFieldPoint
-    from audit.tools.read import evidence_source
-
-    body = {"rule_profile": "v3", "type": PpapDocumentType.PROCESS_FLOW_CHART.get_type_name(), "rules": [{"id": "A", "category": "范围", "rule_to_check": "填写期限"}]}
-    target = FrozenFile(file_version_id="target", file_id="file-1", role="target", filename="target.xlsx", sha256="a" * 64, rule_version_id="rule-1", rule_body=body)
-    reference = FrozenFile(file_version_id="reference", file_id="file-2", role="reference", filename="reference.xlsx", sha256="b" * 64)
-    request = ExecuteRequest(protocol_revision="test", round_id="round-1", files=[target, reference], executor="ppap-checker-core", executor_revision="rev", job_id="job-1")
-    location = {"kind": "xlsx_cell", "sheet": "封面", "cell": "A9"}
-    cited = evidence_source("target", location, "偏差认可")
-    wrong_target = evidence_source("reference", location, "偏差认可")
-    not_cited = evidence_source("target", {**location, "cell": "A10"}, "偏差认可")
-    result = AuditResultItem(
-        classification="范围",
-        item="填写期限",
-        priority="P1",
-        status="NG",
-        suggestions="未填写期限。",
-        clause_id="A",
-        evidence=AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(cited, wrong_target)),
-    )
-
-    for anchor in (cited, wrong_target, not_cited):
-        checked = result.model_copy(update={"diagnostic_points": (MissingFieldPoint(point_id="deadline", field="期限", sources=(anchor,)),)})
-        finding = checker_response(request, [(target, [checked])]).findings[0]
-        assert finding.status == "NG" and finding.locator is not None
-        semantic = finding.locator["semantic"]
-        if anchor == cited:
-            assert semantic["diagnostic_points"][0]["sources"][0]["locator"] == location
-        else:
-            assert not any(point["kind"] == "missing_required_field" for point in semantic.get("diagnostic_points", ()))
-
-
-def test_point_projection_refuses_unbound_evidence_duplicate_ids_and_unproven_field_actions():
-    from agent.mapping import _checked_diagnostic_points
-    from audit.contracts import BlockedByPoint, MissingFieldPoint, RuleUnderspecifiedPoint
-    from audit.tools.read import evidence_source
-
-    location = {"kind": "xlsx_cell", "sheet": "计划", "cell": "A9"}
-    bound = evidence_source("file-1", location, "原值")
-    outside = evidence_source("other", location, "原值")
-    facts = {"file-1": ("file.xlsx", "target"), "other": ("other.xlsx", "reference")}
-    public = {"file_version_id": "file-1", "filename": "file.xlsx", "role": "target", "kind": "structure", "locator": location, "excerpt": "原值"}
-
-    field = MissingFieldPoint(point_id="part", field="零件号", sources=(bound,))
-    blocked = BlockedByPoint(point_id="select", dependency_clause_id="MSA:1", dependency_point_id="part", sources=(bound,))
-    kwargs = {"target_version": "file-1", "cited": [public], "file_facts": facts, "frozen_sha256": {}}
-    assert _checked_diagnostic_points((field,), status="NG", **kwargs)[0]["sources"] == [public]
-    assert _checked_diagnostic_points((blocked,), status="UNABLE", **kwargs)[0]["dependency_clause_id"] == "MSA:1"
-    assert not _checked_diagnostic_points((field,), status="UNABLE", **kwargs)
-    assert not _checked_diagnostic_points((field, field), status="NG", **kwargs)
-    unclear = RuleUnderspecifiedPoint(point_id="scope", rule_quote="范围内", question="是否包括复测？", sources=(bound,))
-    assert not _checked_diagnostic_points((unclear,), status="UNABLE", rule_text="核对全部", **kwargs)
-    assert _checked_diagnostic_points((unclear,), status="UNABLE", rule_text="核对范围内全部", **kwargs)
-    assert not _checked_diagnostic_points((field.model_copy(update={"sources": (outside,)}),), status="NG", **kwargs)
-
-
-def test_run_projector_keeps_located_sibling_and_sanitizes_reader_metadata():
-    from agent.mapping import checker_response
-    from agent.protocol import ExecuteRequest, FrozenFile
-    from audit.contracts import AuditEvidence, AuditResultItem, ConditionFailedPoint, EvidenceSource
-    from audit.models import PdfPage
-
-    receipt = EvidenceSource(
-        file_version_id="version-1",
-        kind="visual",
-        locator=PdfPage(page=2, region=(1, 2, 30, 40)),
-        excerpt="已读印迹不符合",
-    )
-    unsupported = EvidenceSource(file_version_id="outside", kind="structure", locator=PdfPage(page=3))
-    points = tuple(
-        ConditionFailedPoint(point_id=point_id, requirement="要求实质标记", observation="实质条件未满足", sources=(source,))
-        for point_id, source in [("standalone", receipt), ("unpublishable", unsupported)]
-    )
-    result = AuditResultItem(
-        clause_id="A",
-        classification="范围",
-        item="范围",
-        priority="P0",
-        status="NG",
-        suggestions="两项分别核实",
-        evidence=AuditEvidence(required="visual", used="visual", source_format="pdf", prepared_format="pdf", sources=(receipt, unsupported)),
-        diagnostic_points=points,
-        diagnostic_complete=True,
-    )
-    frozen = FrozenFile(
-        file_version_id="version-1",
-        file_id="file-1",
-        role="target",
-        filename="target.pdf",
-        sha256="a" * 64,
-        rule_version_id="rule-1",
-        rule_body={"rules": [{"id": "A", "category": "范围", "rule_to_check": "要求实质标记"}]},
-    )
-    response = checker_response(
-        ExecuteRequest(protocol_revision="test", round_id="round-1", files=[frozen], executor="ppap-checker-core", executor_revision="rev", job_id="job-1"),
-        [(frozen, [result])],
-    )
-    finding = response.findings[0]
-    assert finding.status == "NG" and finding.suggestions == "两项分别核实"
-    semantic = finding.locator["semantic"]
-    assert not semantic["diagnostic_complete"]
-    point, gap = semantic["diagnostic_points"]
-    assert gap["kind"] == "diagnostic_unavailable"
-    assert point["point_id"] == "standalone"
-    assert point["sources"][0]["locator"] == {"kind": "pdf_page", "page": 2, "region": [1, 2, 30, 40]}
 
 
 def test_actual_wrong_photo_carrier_reaches_remediation_with_original_header_location(tmp_path):

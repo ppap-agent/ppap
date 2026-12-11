@@ -401,9 +401,10 @@ class AuditFlowTests(unittest.TestCase):
             {"id": "keep", "category": mapped_text, "priority": "P1", "rule_to_check": mapped_text},
             {"id": "extra", "category": "customer-only", "priority": None, "rule_to_check": "arbitrary customer requirement"},
         ]
-        checker_source = """from audit.clauses import clause, ok
+        checker_source = """from audit.clauses import PreparedProof, clause
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.models import ExcelCell
+from audit.proofs import ClauseProof, Met
 from openpyxl import load_workbook
 
 def check(doc, batch):
@@ -412,9 +413,9 @@ def check(doc, batch):
         assert book.active["A1"].value == "target-bytes"
     finally:
         book.close()
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="Sheet", cell="A1"))
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="Sheet", cell="A1"), excerpt="target-bytes")
     evidence = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(source,))
-    return ok("已核对受控原件", evidence)
+    return PreparedProof(ClauseProof(outcomes=(Met(witnesses=(source,), summary="已核对受控原件"),)), evidence=evidence)
 """
         from audit.presets import PresetClause
 

@@ -445,7 +445,7 @@ def _observe_ocr_scope(
     if runtime is not None and not callable(hook):
         return result
     request = hook if callable(hook) else request_ocr_visual_facts
-    from audit.engine.rule_engine import GuardStop
+    from audit.engine.rule_engine import ReadAbort
 
     located = all(image.locator.get("located_region") is True for image in images)
     response_schema = _schema(fields, selected_scopes, len(images))
@@ -504,7 +504,7 @@ def _observe_ocr_scope(
             # One output correction; a second answer outside the schema is a failed read.
             request_info["corrected"] = True
             answer = ask(prompt + _correction(fields))
-    except GuardStop as stop:
+    except ReadAbort as stop:
         if stop.status == "UNABLE":
             return result
         raise

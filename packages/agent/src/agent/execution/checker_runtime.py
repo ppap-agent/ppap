@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
-from audit.engine.rule_engine.context import GuardStop
+from audit.engine.rule_engine.context import ReadAbort
 from audit.engine.rule_engine.contracts import Decision
 from documents.contracts import ConversionArtifact, FileRef
 from documents.conversion import convert_pdf_to_excel_auto
@@ -53,7 +53,7 @@ class CheckerRuntime:
 
     def load_workbook_auto(self, file_ref: FileRef) -> Any:
         if Path(file_ref.location).suffix.lower() == ".pdf":
-            raise GuardStop(Decision.UNABLE, "PDF 必须提供本次文件的 PdfSpec")
+            raise ReadAbort(Decision.UNABLE, "PDF 必须提供本次文件的 PdfSpec")
         key = ("workbook", str(Path(file_ref.location).resolve()))
         if key not in self._cache:
             workbook = self._once(key, lambda: load_excel_workbook(file_ref.location))
@@ -62,7 +62,7 @@ class CheckerRuntime:
 
     def convert_pdf_to_excel(self, file_ref: FileRef, *, enable_cache: bool = True, spec: Any = None, doc_type: object | None = None) -> ConversionArtifact:
         if spec is None and not self.allow_model_tools:
-            raise GuardStop(Decision.UNABLE, "PDF 必须提供本次文件的 PdfSpec")
+            raise ReadAbort(Decision.UNABLE, "PDF 必须提供本次文件的 PdfSpec")
         spec_key = spec.model_dump_json() if hasattr(spec, "model_dump_json") else repr(spec)
         key = ("pdf_conversion", str(Path(file_ref.location).resolve()), enable_cache, spec_key, str(doc_type))
         is_new = key not in self._cache
@@ -79,7 +79,7 @@ class CheckerRuntime:
 
     def read_ocr_visual_facts(self, *, images: list[bytes], prompt: str, response_schema: dict[str, Any]) -> dict[str, Any]:
         if not self.allow_model_tools:
-            raise GuardStop(Decision.UNABLE, "固定 checker 没有可重放的 OCR 视觉观察，需补充证据")
+            raise ReadAbort(Decision.UNABLE, "固定 checker 没有可重放的 OCR 视觉观察，需补充证据")
         from audit.engine.checkers.ocr_visual_facts import request_ocr_visual_facts
         from documents.ocr.observation import current_ocr_observation
 
