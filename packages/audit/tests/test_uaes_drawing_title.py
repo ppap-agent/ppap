@@ -1,7 +1,5 @@
 """An image transcription writes only its own title-block fields and original page region."""
 
-import json
-
 import fitz
 import pytest
 from audit.checker_lib.uaes.control_plan import PlanFacts, read_plan
@@ -32,6 +30,6 @@ def test_the_material_number_is_transcribed_only_from_its_own_field(tmp_path, mo
         assert facts["part"] == ({part} if part else set())
         assert facts["name"] == {"机加工壳体"}
         (evidence,) = read.facts.reads.sources
-        where = json.loads(evidence.locator)
-        assert where["file_version_id"] == "drawing" and where["page"] == 1 and where["kind"] == "pdf_region"
+        assert evidence.file_version_id == "drawing" and evidence.locator.page == 1
+        assert evidence.locator.kind == "pdf_page" and evidence.locator.region is not None
     assert len(seen) == 1

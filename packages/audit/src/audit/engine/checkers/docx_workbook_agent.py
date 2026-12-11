@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,10 +21,11 @@ from documents.word import (
 from openpyxl import Workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.contracts import AuditEvidence
+from audit.contracts import AuditEvidence, EvidenceDiagnostic
 from audit.engine.rule_engine import GuardStop, RuleContext
 from audit.engine.rule_engine.contracts import Decision, RuleResource
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
+from audit.models import coerce_locator
 
 _MAX_DOCX_BYTES = 100 * 1024 * 1024
 
@@ -283,6 +283,7 @@ class StructuredDocxWorkbookMixin:
             return None
         own_version = str((audit.file_metadata or {}).get("file_version_id") or audit.audit_id)
         sources = []
+        unmapped = False
         for (version, sheet, row, column), source in zip(ctx.cell_reads(), evidence.sources, strict=True):
             # Referenced workbooks keep their own native cell coordinates. A
             # same-named worksheet is not a table in this Word original.
@@ -291,14 +292,13 @@ class StructuredDocxWorkbookMixin:
                 continue
             locator = ops.cell_locator(ctx.workbook[sheet], row, column) if sheet in ctx.workbook.sheetnames else None
             if locator is None:
-                # Keep an unresolved locator explicit so Core cannot publish a
-                # PASS using an invented Word cell or an Excel coordinate.
-                source = source.model_copy(update={"locator": "docx://unmapped-read"})
-            else:
-                locator["file_version_id"] = version
-                source = source.model_copy(update={"locator": json.dumps(locator, ensure_ascii=False)})
-            sources.append(source)
-        return evidence.model_copy(update={"sources": tuple(sources)})
+                unmapped = True
+                continue
+            sources.append(source.model_copy(update={"locator": coerce_locator(locator)}))
+        diagnostics = evidence.diagnostics
+        if unmapped:
+            diagnostics += (EvidenceDiagnostic(code="unmapped_docx_read", stage="structure", severity="error", message="Word 读取未能定位到原件位置。", blocks_pass=True),)
+        return evidence.model_copy(update={"sources": tuple(sources), "diagnostics": diagnostics})
 
     def _load_workbook(self) -> Workbook:
         if self._workbook_cache is not None:

@@ -17,6 +17,8 @@ from openpyxl import load_workbook
 from audit.contracts import AuditInput, EvidenceDiagnostic, EvidenceSource
 from audit.contracts import AuditResultItem as AuditResult
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
+from audit.models import PdfPage
+from audit.tools.read import evidence_source
 
 from .psw_evidence_trace import (
     DIAGNOSTIC_EVALUATION_RULE_UNAVAILABLE,
@@ -153,10 +155,15 @@ class _PswEvidenceHost(Protocol):
     def get_rule_by_index(self, ith: int) -> Optional[dict[str, Any]]: ...
 
 
-def _original_pdf_sources(audit: AuditInput, sources: Sequence[EvidenceSource]) -> tuple[EvidenceSource, ...]:
-    """Expose actual original page geometry, never a prepared grid location."""
-    if Path(audit.file_url).suffix.casefold() != ".pdf" or not sources:
-        return tuple(sources)
+def _original_pdf_sources(
+    audit: AuditInput,
+    observations: Sequence[tuple[dict[str, Any], str, bool]],
+) -> tuple[tuple[EvidenceSource, ...], tuple[EvidenceDiagnostic, ...]]:
+    """Bind observations to original pages before creating evidence sources."""
+    if not observations:
+        return (), ()
+    if Path(audit.file_url).suffix.casefold() != ".pdf":
+        return tuple(evidence_source(audit.audit_id, raw, excerpt, visual=visual) for raw, excerpt, visual in observations), ()
     from documents.pdf.observations import valid_pdf_bbox
 
     original = Path(audit.file_url).read_bytes()
@@ -166,36 +173,27 @@ def _original_pdf_sources(audit: AuditInput, sources: Sequence[EvidenceSource]) 
         raise ValueError("Frozen PDF identity changed")
     located = []
     with fitz.open(stream=original, filetype="pdf") as document:
-        for source in sources:
-            try:
-                raw = json.loads(source.locator)
-            except (ValueError, TypeError):
-                raw = None
-            page = raw.get("page") if isinstance(raw, dict) else None
+        for raw, excerpt, visual in observations:
+            page = raw.get("page")
             if (
-                isinstance(raw, dict)
-                and raw.get("kind") == "pdf_region"
-                and raw.get("file_version_id") == audit.audit_id
-                and raw.get("source_sha256") == digest
-                and raw.get("coordinate_system") == "pdf_points_unrotated"
-                and type(page) is int
-                and 1 <= page <= len(document)
+                raw.get("kind") != "pdf_region"
+                or raw.get("file_version_id") != audit.audit_id
+                or raw.get("source_sha256") != digest
+                or raw.get("coordinate_system") != "pdf_points_unrotated"
+                or type(page) is not int
+                or not 1 <= page <= len(document)
             ):
-                original_page = document[page - 1]
-                original_page.set_rotation(0)
-                region = raw.get("bbox")
-                if isinstance(region, list) and valid_pdf_bbox(region, original_page.rect.width, original_page.rect.height):
-                    locator = {"kind": "pdf_page", "file_version_id": audit.audit_id, "page": page, "region": list(region)}
-                    located.append(source.model_copy(update={"locator": json.dumps(locator, ensure_ascii=False, separators=(",", ":"))}))
-                    continue
-            # Keep the observation readable to diagnostic consumers, but do
-            # not let the public mapper mistake unchecked geometry for a cite.
-            observation = dict(raw) if isinstance(raw, dict) else {}
-            observation.pop("bbox", None)
-            observation.pop("coordinate_system", None)
-            observation["kind"] = "unlocated_pdf_observation"
-            located.append(source.model_copy(update={"locator": json.dumps(observation, ensure_ascii=False, separators=(",", ":"))}))
-    return tuple(located)
+                continue
+            original_page = document[page - 1]
+            original_page.set_rotation(0)
+            region = raw.get("bbox")
+            if isinstance(region, list) and valid_pdf_bbox(region, original_page.rect.width, original_page.rect.height):
+                location = PdfPage(page=page, region=(region[0], region[1], region[2], region[3]))
+                located.append(EvidenceSource(file_version_id=audit.audit_id, kind="visual" if visual else "structure", locator=location, excerpt=excerpt[:500], source_sha256=digest))
+    diagnostics: tuple[EvidenceDiagnostic, ...] = ()
+    if len(located) != len(observations):
+        diagnostics = (EvidenceDiagnostic(code="unlocated_pdf_observation", stage="structure", severity="error", message="PDF 读取未能定位到原件位置。", blocks_pass=True),)
+    return tuple(located), diagnostics
 
 
 class PswPdfEvidenceMixin:
@@ -433,12 +431,12 @@ class PswPdfEvidenceMixin:
                 used="none",
                 diagnostic=EvidenceDiagnostic(code=DIAGNOSTIC_EVALUATION_RULE_UNAVAILABLE, stage="evaluation", severity="error", message=f"PSW PDF 规则 {rule_no} 缺少可执行配置。"),
             )
-        sources: list[EvidenceSource] = []
+        observations: list[tuple[dict[str, Any], str, bool]] = []
 
         def witness(locator: dict[str, object], excerpt: str, *, visual: bool = False) -> None:
             if locator.get("fact") and locator["fact"] not in {*PSW_RULE_FIELDS[rule_no], "psw_reference_content"}:
                 return
-            sources.append(EvidenceSource(kind="visual" if visual else "structure", locator=json.dumps(locator, ensure_ascii=False, separators=(",", ":")), excerpt=excerpt[:500]))
+            observations.append((locator, excerpt, visual))
 
         if not hasattr(self, "_original_page_cache"):
             self._original_page_cache: dict = {}
@@ -466,8 +464,9 @@ class PswPdfEvidenceMixin:
         except Exception as exc:
             result = host.create_error_result(f"视觉证据读取失败（{type(exc).__name__}）。", ith)
             diagnostic = EvidenceDiagnostic(code=DIAGNOSTIC_VISUAL_RUNTIME_ERROR, stage="visual", severity="error", message="视觉证据读取发生技术错误，未形成业务判断。")
-        source_kinds = {source.kind for source in sources}
-        evidence_used: EvidenceUse = "both" if source_kinds == {"structure", "visual"} else "visual" if "visual" in source_kinds else "structure" if sources else "none"
+        sources, location_diagnostics = _original_pdf_sources(host.audit_file, observations)
+        source_kinds = {"visual" if visual else "structure" for _, _, visual in observations}
+        evidence_used: EvidenceUse = "both" if source_kinds == {"structure", "visual"} else "visual" if "visual" in source_kinds else "structure" if source_kinds else "none"
         if rule_no == 3:
             metadata = host.audit_file.file_metadata or {}
             digest = metadata.get("source_sha256") or metadata.get("sha256")
@@ -481,12 +480,19 @@ class PswPdfEvidenceMixin:
             logger.warning("PSW seal decision: %s", json.dumps(summary, sort_keys=True, separators=(",", ":")))
         # The original-page predicate owns its evidence. A preceding table
         # attempt does not establish a located structural fact for this result.
-        traced = self._trace_result(result, rule_no=rule_no, used=evidence_used, diagnostic=diagnostic, sources=_original_pdf_sources(host.audit_file, sources))
+        traced = self._trace_result(result, rule_no=rule_no, used=evidence_used, diagnostic=diagnostic, sources=sources)
         # Report the actual native/OCR backend used by these sources.
         if traced.evidence is not None:
             carrier = "native_pdf" if Path(host.audit_file.file_url).suffix.casefold() == ".pdf" else "original_image"
             strategies = (carrier, "ocr_llm") if "visual" in source_kinds else (carrier,)
-            traced = traced.model_copy(update={"evidence": traced.evidence.model_copy(update={"conversion_strategies": strategies, "prepared_format": "pdf" if carrier == "native_pdf" else "png"})})
+            evidence = traced.evidence.model_copy(
+                update={
+                    "conversion_strategies": strategies,
+                    "prepared_format": "pdf" if carrier == "native_pdf" else "png",
+                    "diagnostics": (*traced.evidence.diagnostics, *location_diagnostics),
+                }
+            )
+            traced = traced.model_copy(update={"evidence": evidence})
         return traced
 
 

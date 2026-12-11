@@ -1,7 +1,5 @@
 """Written explanations on separate flow-chart pages are native evidence even when no table can be converted."""
 
-import json
-
 import fitz
 import pytest
 from audit.checkers.uaes.U16.checker import cover_groups
@@ -16,7 +14,7 @@ def test_four_written_explanations_have_four_distinct_native_page_locations(tmp_
         doc.save(path)
     result = cover_groups(path)
     assert result.status == "PASS", result.suggestions
-    assert {(json.loads(s.locator)["page"], s.excerpt) for s in result.evidence.sources if json.loads(s.locator).get("bbox")} == set(enumerate(lines, 1))
+    assert {(s.locator.page, s.excerpt) for s in result.evidence.sources if getattr(s.locator, "region", None)} == set(enumerate(lines, 1))
 
 
 def test_unobserved_drawings_do_not_prove_absence(tmp_path, monkeypatch):
@@ -55,7 +53,7 @@ def test_a_missing_symbol_on_another_step_survives_an_unreadable_counterpart(tmp
     if defective:
         assert result.status == "NG", result.suggestions
         assert "工序20" in result.suggestions and "没有过程分类符号" in result.suggestions
-        assert any(json.loads(s.locator).get("cell") == "D3" and s.excerpt == "成品码放" for s in result.evidence.sources)
+        assert any(getattr(s.locator, "cell", None) == "D3" and s.excerpt == "成品码放" for s in result.evidence.sources)
     else:
         # An integrated test station drawn with the processing symbol satisfies item 4 without its counterparts: the
         # three-file correspondence is a further way to pass, not a condition (product owner, 2026-12-05).

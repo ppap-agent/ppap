@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import re
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -27,6 +26,7 @@ from audit.engine.checkers.pdf_evidence import conversion_limitation, evidence_f
 from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.runtime import get_runtime
 from audit.evidence import cell_locator
+from audit.models import Locator, PdfPage, coerce_locator
 from audit.tools.compare import compact
 from audit.tools.scan_transcription import readable_pdf
 
@@ -75,9 +75,9 @@ def _page_only(evidence: AuditEvidence, pages: set[int], version: str) -> AuditE
         return evidence
     sources: list[EvidenceSource] = []
     for source in evidence.sources:
-        located = re.fullmatch(rf"file:{re.escape(version)};page:(\d+)(?:;.*)?", source.locator)
-        if located and int(located[1]) in pages:
-            source = EvidenceSource(kind="visual", locator=f"file:{version};page:{located[1]}")
+        located = source.locator
+        if source.file_version_id == version and isinstance(located, PdfPage) and located.page in pages:
+            source = source.model_copy(update={"kind": "visual", "locator": PdfPage(page=located.page)})
         if source not in sources:
             sources.append(source)
     kinds = {source.kind for source in sources}
@@ -224,11 +224,13 @@ def read_form_text(doc: Original) -> FormText:
         raise UnreadableOriginal(f"无法读取{doc.path.suffix[1:].upper()}原件，未取得审核结论。", None) from exc
 
 
-def evidence_source(version: str, locator: dict, value: object, *, visual: bool = False) -> EvidenceSource:
+def evidence_source(version: str, locator: Locator | Mapping[str, Any], value: object, *, visual: bool = False) -> EvidenceSource:
     """Attach the frozen file identity and the observed excerpt to a native locator."""
     return EvidenceSource(
         kind="visual" if visual else "structure",
-        locator=json.dumps({**locator, "file_version_id": version}, ensure_ascii=False, separators=(",", ":")),
+        file_version_id=version,
+        locator=coerce_locator(locator),
+        source_sha256=locator.get("source_sha256") if isinstance(locator, Mapping) else None,
         excerpt=("" if value is None else str(value))[:500],
     )
 
@@ -259,7 +261,7 @@ def retain_source(sources: list[EvidenceSource], source: EvidenceSource) -> None
     if source not in sources:
         sources.append(source)
         if len(sources) > 100:
-            versions = [json.loads(item.locator)["file_version_id"] for item in sources]
+            versions = [item.file_version_id for item in sources]
             redundant = next((index for index, identity in enumerate(versions[:-1]) if versions.count(identity) > 1), None)
             if redundant is None:
                 raise UnknownFact("关联原件数量超出证据预算，不能丢失一份原件位置后判为通过。")

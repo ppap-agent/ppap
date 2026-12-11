@@ -1,7 +1,5 @@
 """A failed model request while reading a controlled stamp stays a technical error, never an unreadable stamp."""
 
-import json
-
 import fitz
 from audit.checkers.uaes.U16.checker import require_imprint
 
@@ -36,4 +34,4 @@ def test_a_located_and_legible_imprint_on_a_form_without_tables_is_positive(tmp_
     assert result.status == "PASS", result.suggestions
     original = result.evidence.sources[0]
     assert original.excerpt == "controlled"
-    assert json.loads(original.locator)["page"] == 1
+    assert original.locator.page == 1

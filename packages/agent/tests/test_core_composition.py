@@ -16,11 +16,13 @@ from agent.protocol import ExecuteRequest, FrozenFile
 from agent.run import Controller, ExecutionContext
 from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
 
-CODE = b"""from audit.contracts import AuditResultItem
+CODE = b"""from audit.clauses import clause, unable
 
-def check(context):
-    return AuditResultItem(classification="rule", item=context.clause_id, priority="P0", status="UNABLE",
-                           suggestions="No evidence", clause_id=context.clause_id)
+def check(doc, batch):
+    return unable("No evidence", None)
+
+check_a = clause("A")(check)
+check_b = clause("B")(check)
 """
 
 
@@ -31,7 +33,7 @@ def setup(unbound=False):
     inputs = tuple(FrozenInput(key, hashlib.sha256(raw).hexdigest(), "reference" if key == "reference" else "target", key + ".txt") for key, raw in sources.items())
     rules = {"type": "控制计划", "rules": [{"id": "A", "rule_to_check": "A"}, {"id": "B", "rule_to_check": "B"}]}
     targets = tuple(
-        FrozenTarget(row.file_version_id, "revision", "UAES:U08", "a" * 64, rules, RuleBinding("UAES:U08", digest, {"A": "checker:check", **({} if unbound else {"B": "checker:check"})}))
+        FrozenTarget(row.file_version_id, "revision", "UAES:U08", "a" * 64, rules, RuleBinding("UAES:U08", digest, {"A": "checker:check_a", **({} if unbound else {"B": "checker:check_b"})}))
         for row in inputs
         if row.role == "target"
     )
@@ -133,12 +135,22 @@ def test_model_job_reads_visual_facts_through_its_grant(tmp_path, monkeypatch):
         return {}
 
     monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", ocr)
-    code = b"""from audit.contracts import AuditResultItem
+    code = b"""from audit.clauses import clause, ok
+from audit.contracts import AuditEvidence, EvidenceSource
+from audit.engine.runtime import get_runtime
+from audit.models import FileSpan
 
-def check(context):
-    context.runtime.read_ocr_visual_facts(images=[b'original'], prompt='Read', response_schema={})
-    return AuditResultItem(classification='rule', item=context.clause_id, priority='P0', status='PASS',
-                           suggestions='Controlled visual observation', clause_id=context.clause_id, checks_performed=1)
+def proof(doc, reason, *, kind="structure"):
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind=kind, locator=FileSpan())
+    fmt = doc.path.suffix[1:]
+    return ok(reason, AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)))
+
+def check(doc, batch):
+    get_runtime().read_ocr_visual_facts(images=[b'original'], prompt='Read', response_schema={})
+    return proof(doc, 'Controlled visual observation', kind='visual')
+
+check_a = clause("A")(check)
+check_b = clause("B")(check)
 """
     snapshot, sources, *_ = setup()
     digest = checker_digest({"checker.py": code})
@@ -190,15 +202,28 @@ def test_missing_reference_blocks_dependent_clause_but_not_independent_clause(tm
     from dataclasses import replace
 
     snapshot, sources, _, spec, _ = setup()
-    code = b"""from audit.contracts import AuditResultItem
+    code = b"""from audit.clauses import clause, ok
+from audit.contracts import AuditEvidence, EvidenceSource
+from audit.engine.runtime import get_runtime
+from audit.models import FileSpan
 
-def check(context):
-    assert 'reference' not in context.group_context.by_audit_id
-    assert 'reference' in context.group_context.unavailable_files
-    if context.clause_id == 'A':
-        context.group_context.get_files_by_type('reference-kind')
-    assert context.sources[context.audit_file.audit_id] in {b'a', b'b'}
-    return AuditResultItem(classification='test', item=context.clause_id, priority='P0', status='PASS', suggestions='Independent native check', clause_id=context.clause_id, checks_performed=1)
+def proof(doc, reason, *, kind="structure"):
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind=kind, locator=FileSpan())
+    fmt = doc.path.suffix[1:]
+    return ok(reason, AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)))
+
+def check(doc, batch):
+    assert 'reference' not in batch.by_audit_id
+    assert 'reference' in batch.unavailable_files
+    assert doc.path.read_bytes() in {b'a', b'b'}
+    return proof(doc, 'Independent native check')
+
+@clause("A")
+def check_a(doc, batch):
+    batch.get_files_by_type('reference-kind')
+    return check(doc, batch)
+
+check_b = clause("B")(check)
 """
     digest = checker_digest({"checker.py": code})
     snapshot = replace(
@@ -283,16 +308,29 @@ def test_files_share_the_round_context_and_each_has_its_own_check_time():
 
     snapshot, sources, *_ = setup()
     code = b"""import time
-from audit.contracts import AuditResultItem
+from audit.clauses import clause, ok
+from audit.contracts import AuditEvidence, EvidenceSource
+from audit.engine.runtime import get_runtime
+from audit.models import FileSpan
 
-def check(context):
-    seen = context.cache.setdefault('files', [])
-    if context.audit_file.audit_id not in seen:
-        seen.append(context.audit_file.audit_id)
-    if context.audit_file.audit_id == 'file-a' and context.clause_id == 'A':
+def proof(doc, reason, *, kind="structure"):
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind=kind, locator=FileSpan())
+    fmt = doc.path.suffix[1:]
+    return ok(reason, AuditEvidence(required=kind, used=kind, source_format=fmt, prepared_format=fmt, sources=(source,)))
+
+def check(doc, batch, *, wait=False):
+    seen = get_runtime()._cache.setdefault('files', [])
+    if doc.file_version_id not in seen:
+        seen.append(doc.file_version_id)
+    if doc.file_version_id == 'file-a' and wait:
         time.sleep(2)
-    return AuditResultItem(classification='rule', item=context.clause_id, priority='P0', status='PASS',
-                           suggestions=','.join(seen), clause_id=context.clause_id, checks_performed=1)
+    return proof(doc, ','.join(seen))
+
+@clause("A")
+def check_a(doc, batch):
+    return check(doc, batch, wait=True)
+
+check_b = clause("B")(check)
 """
     digest = checker_digest({"checker.py": code})
     snapshot = replace(snapshot, targets=tuple(replace(target, binding=replace(target.binding, checker_digest=digest)) for target in snapshot.targets))

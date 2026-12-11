@@ -401,19 +401,20 @@ class AuditFlowTests(unittest.TestCase):
             {"id": "keep", "category": mapped_text, "priority": "P1", "rule_to_check": mapped_text},
             {"id": "extra", "category": "customer-only", "priority": None, "rule_to_check": "arbitrary customer requirement"},
         ]
-        checker_source = """from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
+        checker_source = """from audit.clauses import clause, ok
+from audit.contracts import AuditEvidence, EvidenceSource
+from audit.models import ExcelCell
+from openpyxl import load_workbook
 
-def check(context):
-    clause = next(row for row in context.rule.rules if row["id"] == context.clause_id)
-    from openpyxl import load_workbook
-    from io import BytesIO
-    book = load_workbook(BytesIO(context.sources[context.audit_file.audit_id]))
-    assert book.active["A1"].value == "target-bytes"
-    book.close()
-    return AuditResultItem(status="PASS", classification="规则", item=clause["rule_to_check"], priority="P0",
-        suggestions="已核对受控原件", clause_id=context.clause_id, checks_performed=1,
-        evidence=AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx",
-            sources=(EvidenceSource(kind="structure", locator='{"kind":"xlsx_cell","sheet":"Sheet","cell":"A1"}'),)))
+def check(doc, batch):
+    book = load_workbook(doc.path)
+    try:
+        assert book.active["A1"].value == "target-bytes"
+    finally:
+        book.close()
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="Sheet", cell="A1"))
+    evidence = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(source,))
+    return ok("已核对受控原件", evidence)
 """
         from audit.presets import PresetClause
 
@@ -429,7 +430,7 @@ def check(context):
         accepted_rules = accepted["inputs"][0]["rule"]["body"]["rules"]
         self.assertEqual([row["id"] for row in accepted_rules], ["keep", "extra"])
         self.assertEqual(frozen["verification"], "unverified")
-        self.assertEqual(frozen["binding"]["entrypoints"], {"keep": "checker:check", "extra": "checker:check"})
+        self.assertEqual(frozen["binding"]["entrypoints"], {"keep": "checker:check_0", "extra": "checker:check_1"})
 
         self._finish_worker()
         loaded = self.client.get("/rounds/" + accepted["id"]).json()

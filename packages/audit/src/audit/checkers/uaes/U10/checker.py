@@ -23,7 +23,7 @@ def required_mark_and_agreement(doc: Original, batch: GroupContextInput) -> Verd
     if stamp.status == "NG":
         # The unrecognisable-imprint case has a different predicate than proved absence: the pages read as having no
         # stamp do not locate an illegible one, so only proved absence is diagnosed.
-        sources = visual_witnesses(reads.sources, "controlled_stamp", False)
+        sources = visual_witnesses(reads, "controlled_stamp", False)
         if sources and "无法辨识" not in stamp.reason:
             stamp = diagnosed(
                 stamp,

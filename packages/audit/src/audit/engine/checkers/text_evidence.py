@@ -13,6 +13,8 @@ from xml.etree import ElementTree as ET
 from documents.original import snapshot
 
 from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, EvidenceDiagnostic, EvidenceSource, RuleItem
+from audit.models import FileSpan
+from audit.tools.read import evidence_source
 
 _MAX_TEXT = 12_000
 _MAX_FRAGMENTS = 64
@@ -215,7 +217,13 @@ def evaluate_located_text(audit: AuditInput, rule: RuleItem, fragments: list[dic
             quote = citation["quote"]
             if source is None or not isinstance(quote, str) or not quote.strip() or quote not in source["text"]:
                 raise ValueError("Semantic citation is not present in its source")
-            sources.append(EvidenceSource(kind=source["kind"], locator=json.dumps(source["locator"], ensure_ascii=False, sort_keys=True), excerpt=quote[:500]))
+            raw = source["locator"]
+            if raw["kind"] == "text_line":
+                sources.append(EvidenceSource(file_version_id=audit.audit_id, kind="structure", locator=FileSpan(), excerpt=quote[:500], source_sha256=digest))
+            else:
+                if raw["kind"] == "pdf_block":
+                    raw = {key: value for key, value in raw.items() if key != "bbox"}
+                sources.append(evidence_source(audit.audit_id, raw, quote, visual=source["kind"] == "visual"))
         if not sources or value["relation"] == "unknown" or value["scope"] in {"unknown", "cross_file"} or (not complete and (value["relation"] == "supports" or value["scope"] in {"all", "absence"})):
             return _result(audit, rule, sources, "UNABLE", "证据或检查范围尚不充分，需核对原文。", "text.fact_unconfirmed")
         return _result(audit, rule, sources, "PASS" if value["relation"] == "supports" else "NG", value["explanation"][:500], "text.semantic_observation")

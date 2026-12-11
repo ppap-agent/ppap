@@ -176,6 +176,7 @@ class _Objects:
                             "bbox": list(page.rect),
                             "source_sha256": digest,
                             "file_version_id": audit.audit_id,
+                            "coordinate_system": "pdf_points_unrotated",
                             "fact": REFERENCE,
                             "observed_value": None,
                             "coverage": "unreadable",

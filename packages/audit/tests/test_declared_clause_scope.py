@@ -6,10 +6,11 @@ import pytest
 from audit.clause_scope import ClauseScope
 from audit.clauses import clause, na, ok
 from audit.contracts import AuditEvidence, EvidenceSource
+from audit.models import ExcelCell
 
 
 def result(scope, decision=ok, *, evidence=True):
-    source = EvidenceSource(kind="structure", locator='{"kind":"xlsx_cell","sheet":"Sheet","cell":"A2","file_version_id":"target"}', excerpt="样本")
+    source = EvidenceSource(kind="structure", file_version_id="target", locator=ExcelCell(sheet="Sheet", cell="A2"), excerpt="样本")
     proof = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(source,)) if evidence else None
 
     @clause("test", title="条款")

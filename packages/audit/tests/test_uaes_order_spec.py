@@ -1,7 +1,5 @@
 """The order specification requires a located imprint and closed responsibility slots."""
 
-import json
-
 import fitz
 import pytest
 from audit.checkers.uaes.U14.checker import clause_1
@@ -37,7 +35,7 @@ def test_office_order_checks_each_responsible_party(tmp_path, monkeypatch, facts
     result = clause_1(path)
     assert (result.clause_id, result.status, result.checks_performed) == ("ORD:1", status, 1)
     assert reason in result.suggestions
-    assert json.loads(result.evidence.sources[0].locator)["file_version_id"] == path.name
+    assert result.evidence.sources[0].file_version_id == path.name
 
 
 @pytest.mark.parametrize(("clipped", "extra_page", "status"), [(False, False, "PASS"), (True, False, "UNABLE"), (False, True, "UNABLE")])
@@ -72,10 +70,13 @@ def test_page_signatures_require_confirmed_crops_and_complete_coverage(tmp_path,
     monkeypatch.setattr("audit.checker_lib.uaes.order_spec.transcribe", transcribe)
     result = clause_1(path)
     assert result.status == status
-    locators = [json.loads(source.locator) for source in result.evidence.sources]
-    confirmed = {source["fact"] for source in locators if source["kind"] == "pdf_region"}
-    assert confirmed == ({"supplier_slot", "controlled_stamp"} if clipped else {"customer_slot", "supplier_slot", "controlled_stamp"})
-    assert result.checks_performed == len(locators)
+    sources = result.evidence.sources
+    confirmed = {source.excerpt for source in sources if getattr(source.locator, "region", None)}
+    expected = {"supplier signature：signed", "受控：visible"}
+    if not clipped:
+        expected.add("customer signature：signed")
+    assert confirmed == expected
+    assert result.checks_performed == len(sources)
     if extra_page:
         assert "第2页未能看过" in result.suggestions
 
@@ -225,6 +226,6 @@ def test_imprint_alternatives_make_one_obligation_and_require_both_negative_witn
     if expected == "NG":
         (imprint,) = result.diagnostic_points
         assert result.diagnostic_complete and imprint.kind == "condition_failed"
-        assert {json.loads(s.locator)["cell"] for s in imprint.sources} == {"A1", "B1"}
+        assert {s.locator.cell for s in imprint.sources} == {"A1", "B1"}
     else:
         assert not any(p.kind == "condition_failed" for p in result.diagnostic_points)

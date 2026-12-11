@@ -120,7 +120,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> Verdict:
                                 point_id=f"signature:{role}",
                                 requirement=f"UAES侧{role}栏有手写签名或电子签章；打印体姓名、空白、只写“/”或“N/A”都不算签字",
                                 observation=f"UAES侧{role}栏没有签字",
-                                sources=visual_witnesses(reading.sources, role, False),
+                                sources=visual_witnesses(reading, role, False),
                             )
                             for role in present
                             if states[role] is False

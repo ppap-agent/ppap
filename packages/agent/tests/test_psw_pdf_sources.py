@@ -6,7 +6,6 @@ PDF bytes, shared PSW policy, source validation and product projection are real.
 
 import hashlib
 import importlib
-import json
 
 import fitz
 import pytest
@@ -92,14 +91,22 @@ def test_submission_visual_fallback_keeps_only_verified_original_locations(tmp_p
     assert result.status == "PASS" and result.checks_performed == 1
     assert result.evidence.used == "visual"
     assert result.evidence.conversion_strategies == ("native_pdf", "ocr_llm")
-    assert len(result.evidence.sources) == 1  # No invented converted-table-grid witness.
-    status, _, incomplete, sources = _checker_finding(result, file_version_id="frozen-pdf", file_facts={"frozen-pdf": (pdf.name, "target")})
+    assert len(result.evidence.sources) == (expected == "PASS")
+    status, _, incomplete, sources = _checker_finding(
+        result,
+        file_version_id="frozen-pdf",
+        file_facts={"frozen-pdf": (pdf.name, "target")},
+        frozen_sha256={"frozen-pdf": digest},
+    )
     assert status == expected
     if expected == "PASS":
         assert incomplete is False
-        assert json.loads(result.evidence.sources[0].locator) == {"kind": "pdf_page", "file_version_id": "frozen-pdf", "page": 1, "region": [25.0, 55.0, 35.0, 65.0]}
+        observed = result.evidence.sources[0]
+        assert observed.file_version_id == "frozen-pdf"
+        assert observed.locator.model_dump(mode="json") == {"kind": "pdf_page", "page": 1, "region": [25.0, 55.0, 35.0, 65.0]}
         assert sources[0]["file_version_id"] == "frozen-pdf"
         assert sources[0]["locator"] == {"kind": "pdf_page", "page": 1, "region": [25.0, 55.0, 35.0, 65.0]}
     else:
         assert incomplete is True and sources == []
+        assert any(note.blocks_pass is True for note in result.evidence.diagnostics)
     assert pdf.read_bytes() == original

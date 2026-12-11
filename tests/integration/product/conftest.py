@@ -294,29 +294,28 @@ def core_system(monkeypatch, tmp_path):
             clause = presets.PresetClause("1", "1", "资料", "原件资料已经就绪", "原件:A1")
             entries = tuple(replace(preset, clauses=preset_clauses or (clause,)) if preset.entry_id == leaf.source_entry else preset for preset in current)
             monkeypatch.setattr(presets, "customer_presets", lambda: entries)
-            bindings = {item.id: "checker:check" for item in (preset_clauses or (clause,))}
+            bindings = {item.id: f"checker:check_{index}" for index, item in enumerate(preset_clauses or (clause,))}
             rules = {**json.loads(leaf.files["rules.json"]), **presets.preset_rule_body(leaf.customer, leaf.source_entry), "checker_binding": bindings}
             code = (
                 checker_source
-                or """import json
-from io import BytesIO
-from openpyxl import load_workbook
-from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
+                or """from openpyxl import load_workbook
+from audit.clauses import Verdict, clause
+from audit.contracts import AuditEvidence, EvidenceSource
+from audit.models import ExcelCell
 
-def check(context):
-    book = load_workbook(BytesIO(context.sources[context.audit_file.audit_id]), read_only=True)
+def check(doc, batch):
+    book = load_workbook(doc.path, read_only=True)
     try:
         sheet = book.active
         present = bool(sheet["A1"].value)
-        locator = json.dumps({"kind": "xlsx_cell", "sheet": sheet.title, "cell": "A1"})
-        return AuditResultItem(classification="资料", item="原件资料已经就绪", priority="P0",
-            status="PASS" if present else "NG", suggestions="已核对冻结原件A1。", clause_id=context.clause_id, checks_performed=1,
-            evidence=AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx",
-                sources=(EvidenceSource(kind="structure", locator=locator),)))
+        source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet=sheet.title, cell="A1"))
+        evidence = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(source,))
+        return Verdict("PASS" if present else "NG", "已核对冻结原件A1。", evidence)
     finally:
         book.close()
 """
             )
+            code += "".join(f"\ncheck_{index} = clause({item.id!r}, title={item.text!r})(check)\n" for index, item in enumerate(preset_clauses or (clause,)))
             files = {"checker.py": code.encode(), "rules.json": json.dumps(rules, ensure_ascii=False).encode()}
             shipped = replace(leaf, files=files, entrypoints=rules["checker_binding"])
             monkeypatch.setattr("product.store.suites.repository_leaves", lambda: {**leaves, leaf.suite_key: shipped})

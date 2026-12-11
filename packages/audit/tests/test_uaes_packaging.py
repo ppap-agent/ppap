@@ -1,7 +1,5 @@
 """Verify every independent requirement of the UAES packaging clause against the submitted form."""
 
-import json
-
 import fitz
 import pytest
 from audit.checkers.uaes.U09.checker import required_content_and_marks
@@ -46,7 +44,7 @@ def test_missing_content_and_missing_signoff_are_both_reported(form):
     assert result.checks_performed >= 2
     assert {p.point_id for p in result.diagnostic_points} >= {"slot:编制", "slot:批准"}
     assert all(source in result.evidence.sources for point in result.diagnostic_points for source in point.sources)
-    assert all(json.loads(s.locator)["file_version_id"].startswith("包装方案.") for s in result.evidence.sources)
+    assert all(s.file_version_id.startswith("包装方案.") for s in result.evidence.sources)
 
 
 @pytest.mark.parametrize(
@@ -138,12 +136,12 @@ def test_image_only_pdf_does_not_establish_absence(tmp_path):
     result = required_content_and_marks(path)
     assert result.status == "UNABLE"
     assert "尚未核实供应商" in result.suggestions and "原件中没有" not in result.suggestions
-    assert any(json.loads(source.locator).get("page") == 1 for source in result.evidence.sources)
+    assert any(getattr(source.locator, "page", None) == 1 for source in result.evidence.sources)
 
 
 def _observe_all_signed(monkeypatch):
     def observe(item, fields, witness, **kwargs):
-        witness({"kind": "pdf_page", "page": 1} if str(item.file_url).endswith(".pdf") else {"kind": "file_version", "part": "签署区"}, "检查供应商签署区", visual=True)
+        witness({"kind": "pdf_page", "page": 1} if str(item.file_url).endswith(".pdf") else {"kind": "file_version"}, "检查供应商签署区", visual=True)
         return dict.fromkeys(fields, True)
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)

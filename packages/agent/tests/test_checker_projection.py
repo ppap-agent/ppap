@@ -251,13 +251,15 @@ def test_run_projector_keeps_located_sibling_and_sanitizes_reader_metadata():
     from agent.mapping import checker_response
     from agent.protocol import ExecuteRequest, FrozenFile
     from audit.contracts import AuditEvidence, AuditResultItem, ConditionFailedPoint, EvidenceSource
+    from audit.models import PdfPage
 
     receipt = EvidenceSource(
+        file_version_id="version-1",
         kind="visual",
-        locator='{"kind":"pdf_region","file_version_id":"version-1","page":2,"bbox":[1,2,30,40],"coordinate_system":"pdf_points_unrotated","fact":"stamp"}',
+        locator=PdfPage(page=2, region=(1, 2, 30, 40)),
         excerpt="已读印迹不符合",
     )
-    unsupported = EvidenceSource(kind="structure", locator='{"kind":"provider_crop","file_version_id":"version-1","page":3}')
+    unsupported = EvidenceSource(file_version_id="outside", kind="structure", locator=PdfPage(page=3))
     points = tuple(
         ConditionFailedPoint(point_id=point_id, requirement="要求实质标记", observation="实质条件未满足", sources=(source,))
         for point_id, source in [("standalone", receipt), ("unpublishable", unsupported)]

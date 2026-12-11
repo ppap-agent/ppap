@@ -1,7 +1,5 @@
 """Control plan rows belong to the operation the drawn name column puts them under."""
 
-import json
-
 import pytest
 from audit.checker_lib.uaes.control_plan import operation_owners
 from audit.engine.rule_engine import RuleContext, Table
@@ -122,7 +120,7 @@ def test_sampling_compares_minimum_quantity_and_maximum_interval_between_origina
     peer = AuditInput(audit_id="other", file_url=str(pg))
     item = clause_13(cp, GroupContextInput(by_doc_type={"E12": [peer]}, by_audit_id={"other": peer}))
     assert item.status == status, item.suggestions
-    locations = {(doc["file_version_id"], doc["cell"]) for ref in item.evidence.sources if (doc := json.loads(ref.locator)).get("kind") == "xlsx_cell"}
+    locations = {(ref.file_version_id, ref.locator.cell) for ref in item.evidence.sources if ref.locator.kind == "xlsx_cell"}
     assert {("other", "D3"), (cp.name, "E3")} <= locations
 
 
@@ -230,7 +228,7 @@ def test_unreadable_continuation_does_not_erase_two_failed_resource_alternatives
     assert "续页控制计划" in item.suggestions
     if expected == "NG":
         assert "机加工" in item.suggestions and "表头未见列名恰为该类登记写法的生产资源列" in item.suggestions
-        assert any(json.loads(source.locator).get("cell") == "B2" and source.excerpt == "" for source in item.evidence.sources)
+        assert any(getattr(source.locator, "cell", None) == "B2" and source.excerpt == "" for source in item.evidence.sources)
 
 
 def test_proved_independent_defects_leave_a_broken_drawing_unopened(tmp_path):
@@ -288,7 +286,7 @@ def test_cross_document_gaps_survive_unreadable_independent_peer(tmp_path, fault
             assert not item.diagnostic_complete
             assert expected_value in item.suggestions
             assert "工序名称/操作描述中未读到以下工序" in item.suggestions or "配对不上" in item.suggestions
-            assert any(json.loads(source.locator).get("file_version_id") == "flow" and source.excerpt == expected_value for source in item.evidence.sources)
+            assert any(source.file_version_id == "flow" and source.excerpt == expected_value for source in item.evidence.sources)
 
 
 def test_a_name_starting_with_a_negating_character_is_never_said_to_be_unread(tmp_path):

@@ -1,7 +1,5 @@
 """The change table and the delivery records have separate UAES requirements."""
 
-import json
-
 import pytest
 from audit.checkers.uaes.U11.checker import required_columns, required_values_and_dates
 from docx import Document
@@ -24,7 +22,7 @@ def test_change_fields_use_written_headers_below_the_title(tmp_path, last, statu
     path = history(tmp_path, "记录", [["项目", "零件号", "修订记录", "更改原因", "时间"], ["工程更改一览表"], ["项目", "零件号", "变更说明", "变更原因", last]])
     result = required_columns(path)
     assert (result.clause_id, result.status, result.checks_performed) == ("SSH:1", status, 5)
-    assert [json.loads(s.locator)["cell"] for s in result.evidence.sources] == ["A3", "B3", "C3", "D3", "E3"]
+    assert [s.locator.cell for s in result.evidence.sources] == ["A3", "B3", "C3", "D3", "E3"]
 
 
 @pytest.mark.parametrize(("purpose", "status"), [("验证", "PASS"), ("TBD", "NG"), (None, "NG")])
@@ -40,9 +38,9 @@ def test_deliveries_accept_past_dates_in_either_order_and_check_each_row(tmp_pat
         assert "2个有效行" in result.suggestions
     else:
         assert ("占位词" if purpose is not None else "单元格空白") in result.suggestions
-        assert "D3" in [json.loads(s.locator)["cell"] for s in result.evidence.sources]
+        assert "D3" in [s.locator.cell for s in result.evidence.sources]
         (point,) = result.diagnostic_points
-        assert json.loads(point.sources[0].locator)["cell"] == "D3"
+        assert point.sources[0].locator.cell == "D3"
         assert point.kind == ("condition_failed" if purpose else "missing_required_field")
         assert result.diagnostic_complete
 
@@ -64,6 +62,6 @@ def test_invalid_date_does_not_hide_a_missing_quantity(tmp_path, unknown_first):
     result = required_values_and_dates(path)
     assert result.status == "NG"
     assert "数量" in result.suggestions and "时间待核" in result.suggestions
-    sources = {json.loads(s.locator).get("cell") for s in result.evidence.sources}
+    sources = {getattr(s.locator, "cell", None) for s in result.evidence.sources}
     assert {"C2", "B3"} <= sources if unknown_first else {"C3", "B2"} <= sources
     assert {point.kind for point in result.diagnostic_points} == {"missing_required_field", "unread"}

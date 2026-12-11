@@ -276,7 +276,6 @@ def test_unparsed_graphic_footnote_does_not_prove_an_absent_stamp(tmp_path, monk
 @pytest.mark.parametrize("version", ["v2", "v3"])
 def test_word_native_source_reads_bind_real_version_and_original_cell(tmp_path, version):
     import importlib
-    import json
 
     path = tmp_path / "psw.docx"
     psw_document().save(path)
@@ -289,7 +288,7 @@ def test_word_native_source_reads_bind_real_version_and_original_cell(tmp_path, 
             assert result.checks_performed > 0
             assert result.evidence.sources
             for source in result.evidence.sources:
-                locator = json.loads(source.locator)
+                locator = {**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id}
                 assert locator["file_version_id"] == "frozen-word"
                 assert locator["kind"] == "docx_cell"
                 assert locator["table"] in {1, 2}
@@ -302,7 +301,8 @@ def test_word_native_source_reads_bind_real_version_and_original_cell(tmp_path, 
         context.bind_workbook(referenced, "reference-version")
         context.note_cell(referenced.active.title, 1, 1, file_version_id="reference-version")
         reference = checker._evidence_from_reads(context).sources[0]
-        assert json.loads(reference.locator) == {"kind": "xlsx_cell", "sheet": referenced.active.title, "cell": "A1", "file_version_id": "reference-version"}
+        assert reference.file_version_id == "reference-version"
+        assert reference.locator.model_dump(mode="json") == {"kind": "xlsx_cell", "sheet": referenced.active.title, "cell": "A1"}
         assert reference.excerpt == "reference value"
         referenced.close()
         ops = checker._word_ops_cache

@@ -21,11 +21,13 @@ from agent.run import Controller
 from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, checker_digest
 from audit.protocol import ControllerFault
 
-CODE = b"""from audit.contracts import AuditResultItem
+CODE = b"""from audit.clauses import clause, unable
 
-def check(context):
-    return AuditResultItem(classification="rule", item=context.clause_id, priority="P0", status="UNABLE",
-                           suggestions="No evidence", clause_id=context.clause_id)
+def check(doc, batch):
+    return unable("No evidence", None)
+
+check_a = clause("A")(check)
+check_b = clause("B")(check)
 """
 
 
@@ -61,7 +63,7 @@ def build(target_bytes: bytes | None = None, target_name: str = "cp.xlsx", check
     inputs = tuple(FrozenInput(key, hashlib.sha256(raw).hexdigest(), "reference" if key == "reference" else "target", names[key]) for key, raw in sources.items())
     rules = {"type": "控制计划", "rules": [{"id": "A", "rule_to_check": "A"}, {"id": "B", "rule_to_check": "B"}]}
     targets = tuple(
-        FrozenTarget(row.file_version_id, "revision", "UAES:U08", "a" * 64, rules, RuleBinding("UAES:U08", digest, {"A": "checker:check", "B": "checker:check"}))
+        FrozenTarget(row.file_version_id, "revision", "UAES:U08", "a" * 64, rules, RuleBinding("UAES:U08", digest, {"A": "checker:check_a", "B": "checker:check_b"}))
         for row in inputs
         if row.role == "target"
     )
@@ -188,7 +190,7 @@ def test_unbound_targets_are_not_execution_errors_or_deep_review_failures(tmp_pa
 def test_unbound_clause_does_not_prevent_review_of_a_bound_clause(tmp_path, monkeypatch):
     snapshot, sources, spec, suite = build()
     first, second = snapshot.targets
-    snapshot = replace(snapshot, targets=(replace(first, binding=replace(first.binding, entrypoints={})), replace(second, binding=replace(second.binding, entrypoints={"A": "checker:check"}))))
+    snapshot = replace(snapshot, targets=(replace(first, binding=replace(first.binding, entrypoints={})), replace(second, binding=replace(second.binding, entrypoints={"A": "checker:check_a"}))))
     spec = spec.model_copy(update={"checker_snapshot_digest": snapshot.input_digest})
 
     seen = controlled_pi(monkeypatch, confirm)
@@ -406,14 +408,16 @@ def test_images_carry_visual_evidence_and_word_documents_carry_text(tmp_path):
     assert check_evidence(cite({"kind": "docx_paragraph", "paragraph": 1}, "王五"), word, frozenset())[1] == "excerpt_not_in_original"
 
 
-NG_ASKING = b"""from audit.contracts import AuditResultItem
+NG_ASKING = b"""from audit.clauses import Verdict, clause
 from audit.fact_questions import FactQuestion
 
-def check(context):
-    asked = FactQuestion(file_version_id=context.target.file_version_id, field="batch:gauges", prompt="Which are gauges?", answer_type="text",
+def check(doc, batch):
+    asked = FactQuestion(file_version_id=doc.file_version_id, field="gauges", merge_scope="batch", prompt="Which are gauges?", answer_type="text",
                          locator={"kind": "xlsx_cell", "sheet": "CP", "cell": "A2"})
-    return AuditResultItem(classification="rule", item=context.clause_id, priority="P0", status="NG",
-                           suggestions="Plan lacks rows", clause_id=context.clause_id, fact_questions=[asked])
+    return Verdict("NG", "Plan lacks rows", None, fact_questions=(asked,))
+
+check_a = clause("A")(check)
+check_b = clause("B")(check)
 """
 
 
@@ -438,7 +442,7 @@ def test_a_corrected_technical_failure_shows_no_diagnostic_text():
     from agent.deep_review import _corrected_item
 
     finding = {"clause_id": "A", "file_version_id": "file-a", "status": "ERR", "suggestions": "原件读取失败（SubprocessError），尚未取得业务结论。"}
-    evidence = [{"kind": "structure", "locator": json.dumps({"file_version_id": "file-a", "kind": "xlsx_cell", "sheet": "CP", "cell": "A2"}), "excerpt": "生产"}]
+    evidence = [{"file_version_id": "file-a", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "CP", "cell": "A2"}, "excerpt": "生产"}]
     record = {"program_status": "ERR", "status": "NG", "reason": "A2 勾选量产，原件无受控章", "evidence": evidence}
     item = _corrected_item(finding, record, "cp.xlsx")
     assert item["suggestions"] == CORRECTED_PREFIX + "（程序原结论 技术错误）：A2 勾选量产，原件无受控章"
@@ -472,7 +476,7 @@ def typed_program(snapshot):
     from audit.checker_core import validate_results
 
     def source(cell, excerpt):
-        return {"kind": "structure", "locator": json.dumps({"kind": "xlsx_cell", "sheet": "CP", "cell": cell, "file_version_id": "file-a"}), "excerpt": excerpt}
+        return {"file_version_id": "file-a", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "CP", "cell": cell}, "excerpt": excerpt}
 
     old, other = source("B2", "☆"), source("A2", "OP")
     item = {
@@ -561,18 +565,20 @@ def test_point_review_refuses_whole_clause_override_and_stale_baseline(tmp_path)
 
 
 def test_point_edit_staged_by_checker_survives_host_revalidation_and_publication(tmp_path, monkeypatch):
-    code = b"""from audit.contracts import AuditResultItem, AuditEvidence, EvidenceSource, MismatchPoint
-import json
+    code = b"""from audit.clauses import Verdict, clause
+from audit.contracts import AuditEvidence, EvidenceSource, MismatchPoint
+from audit.models import ExcelCell
 
-def check(context):
+def check(doc, batch):
     def operand(cell, excerpt):
-        return EvidenceSource(kind="structure", locator=json.dumps({"kind":"xlsx_cell","sheet":"CP","cell":cell,"file_version_id":context.target.file_version_id}), excerpt=excerpt)
+        return EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell=cell), excerpt=excerpt)
     points = (operand("A2", "OP"), operand("B2", "x"))
-    return AuditResultItem(classification="rule", item=context.clause_id, priority="P0", status="NG", suggestions="different values",
-        checks_performed=1, assertions_performed=1, clause_id=context.clause_id,
-        evidence=AuditEvidence(schema_version="1", required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=points),
-        diagnostic_points=(MismatchPoint(point_id="code", field="code", expected_role="reference", actual_role="target",
-                              expected="OP10", actual=chr(9733), sources=points),))
+    evidence = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=points)
+    point = MismatchPoint(point_id="code", field="code", expected_role="reference", actual_role="target", expected="OP10", actual=chr(9733), sources=points)
+    return Verdict("NG", "different values", evidence, assertions=1, diagnostic_points=(point,))
+
+check_a = clause("A")(check)
+check_b = clause("B")(check)
 """
     snapshot, sources, spec, suite = build(checker_code=code)
 
@@ -609,7 +615,7 @@ def test_narrowing_a_comparison_location_requires_a_unique_exact_operand_in_its_
     snapshot, sources, *_ = build(target_bytes=data)
     result = typed_program(snapshot)
     original = result["findings"][0]
-    area = json.dumps({"kind": "xlsx_range", "file_version_id": "file-a", "sheet": "CP", "start": "A2", "end": "B2"})
+    area = {"kind": "xlsx_range", "sheet": "CP", "start": "A2", "end": "B2"}
     for source in (original["diagnostic_points"][0]["sources"][0], original["evidence"]["sources"][0]):
         source["locator"] = area
     records = point_review(tmp_path, snapshot, sources, result, [{"point_id": "version", "source_index": 0, "action": "narrow_to_cell", "cell": cell, "excerpt": "★"}])
@@ -619,6 +625,6 @@ def test_narrowing_a_comparison_location_requires_a_unique_exact_operand_in_its_
     raw = {"file-a": {"state": "completed", "reviews": records}, "file-b": {"state": "degraded", "reason": "deep_input_missing"}}
     merged, _, history = merge_reviews(snapshot, result, raw)
     points = merged["findings"][0]["diagnostic_points"]
-    assert json.loads(points[0]["sources"][0]["locator"]) == {"kind": "xlsx_cell", "file_version_id": "file-a", "sheet": "CP", "cell": "B2"}
+    assert points[0]["sources"][0]["locator"] == {"kind": "xlsx_cell", "sheet": "CP", "cell": "B2"}
     assert points[0]["actual"] == "OP10" and points[1] == original["diagnostic_points"][1]
     assert history["file-a", "A"]["patches"][0]["original_source"]["locator"] == area

@@ -1,6 +1,5 @@
 """Measurement obligations retain the original operands, not a predicted spreadsheet coordinate."""
 
-import json
 from decimal import Decimal
 
 import pytest
@@ -30,7 +29,7 @@ def batch(**kinds):
 
 
 def locations(point):
-    return {(v["file_version_id"], v["sheet"], v["cell"]) for v in (json.loads(item.locator) for item in point.sources)}
+    return {(v["file_version_id"], v["sheet"], v["cell"]) for v in ({**item.locator.model_dump(mode="json"), "file_version_id": item.file_version_id} for item in point.sources)}
 
 
 @pytest.mark.parametrize("first,fields", [(1.31, {"Cg", "Cgk"}), (1.39, {"Cgk"})])
@@ -73,7 +72,7 @@ def test_row_or_has_one_non_editable_witness_per_unsatisfied_row(tmp_path, first
     outcome = row_targets_or_plan(original)
     assert outcome.status == "NG"
     assert len(outcome.diagnostic_points) == len(remaining)
-    assert {ref.excerpt for pt in outcome.diagnostic_points for ref in pt.sources if json.loads(ref.locator)["cell"] in {"C4", "C5"}} == remaining
+    assert {ref.excerpt for pt in outcome.diagnostic_points for ref in pt.sources if ref.locator.cell in {"C4", "C5"}} == remaining
     assert all(pt.kind == "condition_failed" for pt in outcome.diagnostic_points)
 
 

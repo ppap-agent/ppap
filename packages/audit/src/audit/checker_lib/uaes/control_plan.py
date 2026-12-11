@@ -851,7 +851,8 @@ class PlanFacts(TableRead):
                     raise
         point = condition_failure(
             # Every clause comparing this plan with that file states it alike: one thing to fix (``batch:``).
-            point_id=f"batch:part-mismatch:{label}",
+            point_id=f"part-mismatch:{label}",
+            merge_scope="batch",
             requirement=f"确定本次送审的零件号，控制计划和《{label}》写成一致",
             observation=f"控制计划写的零件号是 {mine}，《{label}》写的是 {'、'.join(others)}",
             sources=(*own, *(source for value, source in found if value in others)),
@@ -1448,24 +1449,25 @@ class PlanFacts(TableRead):
         if data["part"] and data["name"] and data["project"] and (data["review"] or data["issue"] or data["drawn"]):
             with fitz.open(path) as drawing:
                 page = drawing[0]
-                rect = page.rect
+                rect = page.rect * page.derotation_matrix
                 self._drawing_witness(item, rect, data, visual=False)
             return data
         with fitz.open(path) as drawing:
             page = drawing[0]
             area = fitz.Rect(page.rect.x1 * 0.50, page.rect.y1 * 0.47, page.rect.x1, page.rect.y1)
             image = page.get_pixmap(dpi=min(230, int(2400 * 72 / area.width)), clip=area).tobytes("png")
+            original_area = area * page.derotation_matrix
         facts = self.transcribe(image, _TITLE_PROMPT, _TITLE_SCHEMA, "图纸当前版标题栏")
         for key in data:
             if value := facts.get(key):
                 data[key].add(value.strip())
-        self._drawing_witness(item, area, data, visual=True)
+        self._drawing_witness(item, original_area, data, visual=True)
         return data
 
     def _drawing_witness(self, item, area, data, *, visual):
         version = str((getattr(item, "file_metadata", None) or {}).get("file_version_id") or item.audit_id)
         self.facts.reads.record(
-            {"kind": "pdf_region", "page": 1, "bbox": [area.x0, area.y0, area.x1, area.y1], "engine": "ocr_llm" if visual else "pdf_text", "fact": "drawing_title_block"},
+            {"kind": "pdf_region", "page": 1, "bbox": list(area), "coordinate_system": "pdf_points_unrotated"},
             "；".join(f"{aliases[0]}：{'、'.join(sorted(data[key]))}" for key, aliases in _DRAWING_FIELDS.items() if data[key]),
             version,
             visual=visual,

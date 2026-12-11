@@ -39,7 +39,6 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from documents.diagnostic_actions import BATCH_POINT as BATCH
 from documents.location import location_label
 
 from product.customers import by_key, find, type_names
@@ -263,7 +262,7 @@ class _Item:
     part_files: list[str] = field(default_factory=list)
     # Files of a check merged from several files that have no place of their own in it: named bare in its location.
     named: list[str] = field(default_factory=list)
-    # An SQE question the checker marks as about the batch (its field starts with BATCH): one answer for every file.
+    # An SQE question the checker marks as about the batch (its merge_scope is "batch"): one answer for every file.
     batch: bool = False
 
     def add(self, attribute: str, values: Iterable) -> _Item:
@@ -560,7 +559,7 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
             # A question about the batch is a check of its own (asked once with every file asking it); the clause's
             # other questions are one check of this file.
             asking = [(question, prompt) for question, prompt in zip(questions, prompts, strict=True) if prompt]
-            batch = [(question, prompt) for question, prompt in asking if str(question.get("field", "")).startswith(BATCH)]
+            batch = [(question, prompt) for question, prompt in asking if question.get("merge_scope") == "batch"]
             own = [pair for pair in asking if pair not in batch]
             for part in [part for part in (batch, own) if part] or [[]]:
                 row = round.item(fid, actions=[prompt for _question, prompt in part] or [basis.check()], bases=[basis])
@@ -599,7 +598,7 @@ def _same_across_files(round: _Round, items: list[_Item]) -> list[_Item]:
     cells). The same words on each file's own places are as many things as places, each counted; a check whose only
     words are the clause's fallback (``_Basis.check``) says nothing of its own and is never merged. Items of one file
     are never merged here: two places in one file are two things unless the checker says otherwise (its obligation
-    key). An SQE question the checker marks as about the batch (``BATCH``) is one question across the files asking it,
+    key). An SQE question the checker marks as about the batch (``merge_scope == "batch"``) is one question across the files asking it,
     wherever each puts it. A file of a merged item with no place of its own in it is named in its location (INV-04)."""
     kinds: dict[tuple, list[_Item]] = {}
     for item in items:

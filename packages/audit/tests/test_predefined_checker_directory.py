@@ -273,7 +273,7 @@ def test_directory_failures_do_not_fall_back(tmp_path, mutate, code):
         elif mutate == "syntax":
             checker = "def create_audit(\n"
         elif mutate == "factory":
-            checker = "def check(context):\n    return None\n"
+            checker = "# No checker entrypoint.\n"
         elif mutate == "legacy":
             checker = "from audit.checker_lib.uaes.control_plan import UaesControlPlanAgent\n\ndef create_audit(audit_file, rule, group_context=None):\n    return UaesControlPlanAgent\n"
         elif mutate == "coverage":

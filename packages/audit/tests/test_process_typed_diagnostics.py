@@ -1,7 +1,5 @@
 """Fresh original files, not archived verdict strings: trace an independent process requirement to its operands."""
 
-import json
-
 import fitz
 from audit.checkers.uaes.U07.checker import compare_row_values, cover_by_identity_and_keys, cover_by_keys, cover_by_number_and_name, require_citation_and_record
 from audit.checkers.uaes.U16.checker import compare_symbols, cover_groups, require_imprint, require_marks_and_legend
@@ -33,7 +31,7 @@ def points(result):
 
 
 def locs(point):
-    return [json.loads(s.locator) for s in point.sources]
+    return [{**s.locator.model_dump(mode="json"), "file_version_id": s.file_version_id} for s in point.sources]
 
 
 def test_citation_and_revision_have_independent_owners(tmp_path):

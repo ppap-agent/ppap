@@ -104,12 +104,17 @@ def test_proved_compound_constraint_explains_observation_without_edit_or_hidden_
 def test_a_batch_point_is_one_obligation_whichever_clause_states_it():
     a, b = evidence("a", "B2", "X-1"), evidence("b", "G6", "X-2")
 
-    def keyed(point_id, clause):
-        point = {"point_id": point_id, "kind": "condition_failed", "requirement": "写成一致", "observation": "不一致", "sources": [a, b]}
+    def keyed(point_id, clause, **scope):
+        point = {"point_id": point_id, "kind": "condition_failed", "requirement": "写成一致", "observation": "不一致", "sources": [a, b], **scope}
         row = check(point, [a, b])
         row["rule_item"]["id"] = clause
-        (action,) = project_diagnostic_actions(row, visible_file_ids=["a", "b"], target_file_version_id="a")
-        return action["obligation_key"]
+        actions = project_diagnostic_actions(row, visible_file_ids=["a", "b"], target_file_version_id="a")
+        return [action["obligation_key"] for action in actions]
 
-    assert keyed("batch:part", "CP:7") == keyed("batch:part", "CP:8")
+    for scope in ("batch", "file"):
+        assert keyed("part", "CP:7", merge_scope=scope) == keyed("part", "CP:8", merge_scope=scope) != []
+    assert keyed("part", "CP:7", merge_scope="clause") != keyed("part", "CP:8", merge_scope="clause")
     assert keyed("part", "CP:7") != keyed("part", "CP:8")
+    # No string prefix on the id means anything.
+    assert keyed("batch:part", "CP:7") != keyed("batch:part", "CP:8")
+    assert keyed("part", "CP:7", merge_scope="everywhere") == []

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import json
-import math
-
 from documents.contracts import ConversionArtifact
+from pydantic import ValidationError
 
 from audit.contracts import AuditEvidence, EvidenceDiagnostic, EvidenceSource
+from audit.models import FileSpan, PdfPage
 
 
 class PdfSourceError(RuntimeError):
@@ -48,23 +47,6 @@ def conversion_blocks_pass(artifact: ConversionArtifact) -> bool:
     return any(page.get("success") is not True for page in pages)
 
 
-def _region_token(region: object) -> str | None:
-    """Serialize one original box. x may be absent. This is not a scan limit."""
-    if not isinstance(region, (list, tuple)) or len(region) != 4:
-        return None
-    values: list[int | float | None] = []
-    for value in region:
-        if value is None:
-            values.append(None)
-            continue
-        if type(value) is bool or type(value) not in {int, float}:
-            return None
-        if type(value) is float and not math.isfinite(value):
-            return None
-        values.append(value)
-    return json.dumps(values)
-
-
 def evidence_from_conversion(artifact: ConversionArtifact, *, file_version_id: str) -> AuditEvidence:
     pages = _original_pages(artifact)
     sources: list[EvidenceSource] = []
@@ -81,22 +63,12 @@ def evidence_from_conversion(artifact: ConversionArtifact, *, file_version_id: s
                 )
             )
             continue
-        locator = f"file:{file_version_id};page:{number}"
-        region = page.get("region")
-        if region is not None:
-            region_token = _region_token(region)
-            if region_token is None:
-                diagnostics.append(
-                    EvidenceDiagnostic(
-                        code="region_unresolved",
-                        stage="structure",
-                        severity="error",
-                        message=f"第{number}页区域无法解析，保留页码",
-                    )
-                )
-            else:
-                locator += f";region:{region_token}"
-        sources.append(EvidenceSource(kind="structure", locator=locator))
+        try:
+            locator = PdfPage.model_validate({"page": number, "region": page.get("region")})
+        except ValidationError:
+            diagnostics.append(EvidenceDiagnostic(code="region_unresolved", stage="structure", severity="error", message=f"第{number}页区域无法解析，保留页码"))
+            locator = PdfPage(page=number)
+        sources.append(EvidenceSource(file_version_id=file_version_id, kind="structure", locator=locator))
         if page.get("success") is not True:
             diagnostics.append(
                 EvidenceDiagnostic(
@@ -107,7 +79,7 @@ def evidence_from_conversion(artifact: ConversionArtifact, *, file_version_id: s
                 )
             )
     if not sources:
-        sources.append(EvidenceSource(kind="structure", locator=f"file:{file_version_id}"))
+        sources.append(EvidenceSource(file_version_id=file_version_id, kind="structure", locator=FileSpan()))
     observed = artifact.diagnostics or {}
     if not artifact.success:
         diagnostics.insert(
@@ -146,8 +118,6 @@ def evidence_from_conversion(artifact: ConversionArtifact, *, file_version_id: s
 
 
 def conversion_limitation(artifact: object, file_version_id: str) -> tuple[bool, str]:
-    from documents.contracts import ConversionArtifact
-
     if not isinstance(artifact, ConversionArtifact):
         return False, ""
     if conversion_blocks_pass(artifact):

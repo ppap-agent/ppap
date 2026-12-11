@@ -824,8 +824,8 @@ def test_a_batch_question_is_one_check_whatever_the_files_and_an_ng_check_keeps_
     # A question the checker marks as about the whole batch is one check, its places joined; on an NG check the
     # question still reaches the SQE beside the supplier's item.
     clause = [("MSA:6", "须覆盖全部特殊特性")]
-    ask = [{"file_version_id": fid, "field": "batch:feature-list", "prompt": "按哪一份清单核对？", "answer_type": "text"} for fid in ("msa1", "msa2")]
-    gauges = {"file_version_id": "msa1", "field": "batch:control-plan-gauges", "prompt": "其中哪些是量具？", "answer_type": "text"}
+    ask = [{"file_version_id": fid, "field": "feature-list", "merge_scope": "batch", "prompt": "按哪一份清单核对？", "answer_type": "text"} for fid in ("msa1", "msa2")]
+    gauges = {"file_version_id": "msa1", "field": "control-plan-gauges", "merge_scope": "batch", "prompt": "其中哪些是量具？", "answer_type": "text"}
     missing = {"point_id": "row", "kind": "condition_failed", "requirement": "计划表设行", "observation": "没有行", "sources": [cell("msa1", "B2", sheet="计划")]}
     round = frozen(
         [target(fid, "测量系统分析评价", [*clause, ("MSA:1", "须有计划")]) for fid in ("msa1", "msa2")],
@@ -847,7 +847,7 @@ def test_a_batch_question_beside_a_files_own_question_is_asked_once_and_the_own_
     def asks(fid, cell_ref):
         at = {"kind": "xlsx_cell", "sheet": "清单", "cell": cell_ref}
         return [
-            {"file_version_id": fid, "field": "batch:part-number", "prompt": "本次送审的是哪个零件号？", "answer_type": "text", "locator": at},
+            {"file_version_id": fid, "field": "part-number", "merge_scope": "batch", "prompt": "本次送审的是哪个零件号？", "answer_type": "text", "locator": at},
             {"file_version_id": fid, "field": "part-rows", "prompt": f"{fid}筛出的行都填了吗？", "answer_type": "text", "locator": at},
         ]
 
@@ -859,10 +859,19 @@ def test_a_batch_question_beside_a_files_own_question_is_asked_once_and_the_own_
     assert sorted(check.check for check in sheet.sheet.checks) == ["l1筛出的行都填了吗？", "l2筛出的行都填了吗？", "本次送审的是哪个零件号？"]
 
 
+def test_a_question_with_the_default_merge_scope_is_not_merged_across_files_with_different_places():
+    clause = [("MSA:6", "须覆盖全部特殊特性")]
+    at = {"msa1": {"kind": "xlsx_cell", "sheet": "目录", "cell": "B4"}, "msa2": {"kind": "xlsx_cell", "sheet": "目录", "cell": "C9"}}
+    ask = {fid: [{"file_version_id": fid, "field": "feature-list", "prompt": "按哪一份清单核对？", "answer_type": "text", "locator": locator}] for fid, locator in at.items()}
+    round = frozen([target(fid, "测量系统分析评价", clause) for fid in at], [result(fid, "MSA:6", "UNABLE", questions=ask[fid]) for fid in at])
+    sheet = opinion(round, [file_row("msa1", "MSA-1.xls", "测量系统分析评价"), file_row("msa2", "MSA-2.xls", "测量系统分析评价")])
+    assert sorted(check.file for check in sheet.sheet.checks) == ["MSA-1.xls", "MSA-2.xls"]
+
+
 def test_a_batch_question_is_led_by_a_file_it_has_a_place_in_and_names_a_whole_file_one():
     clause = [("MSA:6", "须覆盖全部特殊特性")]
     at = {"kappa": {"kind": "file_version"}, "msa1": {"kind": "xlsx_cell", "sheet": "目录", "cell": "B4"}}
-    ask = {fid: [{"file_version_id": fid, "field": "batch:feature-list", "prompt": "按哪一份清单核对？", "answer_type": "text", "locator": locator}] for fid, locator in at.items()}
+    ask = {fid: [{"file_version_id": fid, "field": "feature-list", "merge_scope": "batch", "prompt": "按哪一份清单核对？", "answer_type": "text", "locator": locator}] for fid, locator in at.items()}
     round = frozen([target(fid, "测量系统分析评价", clause) for fid in at], [result(fid, "MSA:6", "UNABLE", questions=ask[fid]) for fid in at])
     sheet = opinion(round, [file_row("kappa", "Kappa.xls", "测量系统分析评价"), file_row("msa1", "MSA-1.xls", "测量系统分析评价")])
     (check,) = sheet.sheet.checks

@@ -1,7 +1,5 @@
 """Area defects, sign-off, and the places where a supplier can verify each finding."""
 
-import json
-
 import pytest
 from audit.checkers.uaes.U18.checker import clause_1
 from docx import Document
@@ -84,7 +82,7 @@ def test_one_empty_area_is_distinct_from_a_local_blank_or_a_placeholder(original
     assert placeholder.kind == "condition_failed" and placeholder.sources[0].excerpt == "TBD"
     # Proved content failures end the clause: the sign-off is not read, so the points do not cover it.
     assert not read and "签" not in result.suggestions and not result.diagnostic_complete
-    assert all(json.loads(s.locator)["file_version_id"].startswith("追溯.") for s in result.evidence.sources)
+    assert all(s.file_version_id.startswith("追溯.") for s in result.evidence.sources)
 
 
 def test_trailing_template_rows_are_outside_the_content_interval(original, signed):
@@ -160,9 +158,9 @@ def test_pdf_table_cells_remain_locatable_on_the_original_pages(tmp_path, monkey
     monkeypatch.setattr("audit.engine.checkers.pdf_presence.read_pdf_presence", marked)
     result = clause_1(path)
     assert result.status == "PASS", result.suggestions
-    cells = [json.loads(s.locator) for s in result.evidence.sources if json.loads(s.locator)["kind"] == "pdf_cell"]
+    cells = [{**s.locator.model_dump(mode="json"), "file_version_id": s.file_version_id} for s in result.evidence.sources if s.locator.kind == "pdf_cell"]
     assert {loc["page"] for loc in cells} == set(range(1, len(pages) + 1))
-    assert all(len(loc["bbox"]) == 4 for loc in cells)
+    assert all(loc["row"] >= 1 and loc["column"] >= 1 for loc in cells)
 
 
 @pytest.mark.parametrize("printed", ["TBD", "ＴＢＤ"])

@@ -90,11 +90,26 @@ class VisualReadError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class VisualObservation:
+    field: str
+    coverage: str
+    observed_value: Any
+    source: EvidenceSource
+
+    def matches(self, field: str, value: object) -> bool:
+        return self.source.kind == "visual" and self.field == field and self.coverage == "complete" and type(self.observed_value) is type(value) and self.observed_value == value
+
+
+@dataclass(frozen=True)
 class VisualReading:
     values: dict[str, Any]
     unreadable: frozenset[str]
     sources: tuple[EvidenceSource, ...]
     unavailable_reason: str | None = None
+    observations: tuple[VisualObservation, ...] = ()
+
+    def witnesses(self, field: str, value: object) -> tuple[EvidenceSource, ...]:
+        return tuple(dict.fromkeys(item.source for item in self.observations if item.matches(field, value)))
 
     def state(self, field: str) -> Presence:
         """Report what the original establishes about one requested fact."""
@@ -122,14 +137,20 @@ def observe(
     from audit.engine.checkers.visual_facts import read_original_pdf_visual_facts
 
     sources: list[EvidenceSource] = []
+    observations: list[VisualObservation] = []
     if cache is None:
         cache = {}
 
     def observe_at(locator, value, version=None, *, visual=False):
+        field, coverage = locator.get("fact"), locator.get("coverage")
+        has_observation = "observed_value" in locator
+        observed_value = locator.get("observed_value")
         if witness is not None:
             witness(locator, value, version, visual=visual)
         source = evidence_source(version or original.audit_id, locator, value, visual=visual)
         retain_source(sources, source)
+        if visual and isinstance(field, str) and isinstance(coverage, str) and has_observation:
+            observations.append(VisualObservation(field, coverage, observed_value, source))
 
     with unreadable_facts() as unreadable:
         try:
@@ -141,7 +162,7 @@ def observe(
             else:
                 values = read_original_visual_facts(original, fields, observe_at, operation=operation, cache=cache, existential_fields=frozenset(existential_fields))
         except VisualFactsUnavailable as exc:
-            return VisualReading(dict.fromkeys(fields), frozenset(unreadable), tuple(sources), str(exc))
+            return VisualReading(dict.fromkeys(fields), frozenset(unreadable), tuple(sources), str(exc), tuple(item for item in observations if item.source in sources))
         except Exception as exc:
             raise VisualReadError(exc, tuple(sources)) from exc
-    return VisualReading(values, frozenset(name for name in unreadable if values.get(name) is None), tuple(sources))
+    return VisualReading(values, frozenset(name for name in unreadable if values.get(name) is None), tuple(sources), observations=tuple(item for item in observations if item.source in sources))

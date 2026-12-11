@@ -43,7 +43,7 @@ def test_uaes_reads_all_native_pdf_continuation_pages(tmp_path, last_resource, e
     assert path.read_bytes() == original
     assert result.evidence.source_format == "pdf"
     assert result.evidence.prepared_format == "xlsx"
-    assert {source.locator for source in result.evidence.sources} >= {"file:frozen-pdf-version;page:1", "file:frozen-pdf-version;page:2"}
+    assert {(source.file_version_id, source.locator.page) for source in result.evidence.sources if source.locator.kind == "pdf_page"} >= {("frozen-pdf-version", 1), ("frozen-pdf-version", 2)}
 
 
 def test_pages_repeating_one_header_row_continue_one_table_after_a_different_form(tmp_path):
@@ -93,4 +93,4 @@ def test_unresolved_graphic_control_cell_does_not_hide_plain_row_without_spc(tmp
     item = clause_5(Original("cp-proof", path))
     assert item.status == "NG"
     assert "其中1行" in item.suggestions and "另有待核实项" in item.suggestions
-    assert any(source.excerpt == "卡尺检查" and '"file_version_id":"cp-proof"' in source.locator for source in item.evidence.sources)
+    assert any(source.excerpt == "卡尺检查" and source.file_version_id == "cp-proof" for source in item.evidence.sources)

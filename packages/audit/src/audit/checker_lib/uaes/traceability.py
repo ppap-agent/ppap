@@ -47,7 +47,7 @@ def observe_marks(
     if failure:
         return [], [], failure, {}
     absent = [name for name, key, _ in fields if whole.sources and whole.state(key) == "absent"]
-    sources = {name: visual_witnesses(whole.sources, key, False) for name, key, _ in fields if name in absent}
+    sources = {name: visual_witnesses(whole, key, False) for name, key, _ in fields if name in absent}
     unknown: list[str] = []
     if len(absent) < len(fields):
         block, failure = read_visual_fields(item, local, existential_fields=tuple(local), native=False)
@@ -62,7 +62,7 @@ def observe_marks(
             elif name not in absent:
                 if observed == "absent":
                     absent.append(name)
-                    sources[name] = visual_witnesses(block.sources, key, False)
+                    sources[name] = visual_witnesses(block, key, False)
                 elif observed != "present":
                     unknown.append(name)
     return absent, unknown, failure, sources
@@ -139,12 +139,8 @@ class TraceTable:
             source = self.data["cells"].get(ref(row, col), {}).get("source", {})
             if not all(source.get(k) for k in ("page", "row", "column", "bbox")):
                 return None
-            return {"kind": "pdf_cell", **{k: source[k] for k in ("page", "row", "column", "bbox")}}
-        loc = cell_locator(self.format, self.name, row, col).model_dump(mode="json")
-        bbox = self.data["cells"].get(ref(row, col), {}).get("source", {}).get("bbox")
-        if bbox:
-            loc["bbox"] = bbox
-        return loc
+            return {"kind": "pdf_cell", **{k: source[k] for k in ("page", "row", "column")}}
+        return cell_locator(self.format, self.name, row, col).model_dump(mode="json")
 
     def cell(self, reads: OriginalReads, point: tuple[int, int]) -> tuple[EvidenceSource, ...]:
         if location := self.location(*point):

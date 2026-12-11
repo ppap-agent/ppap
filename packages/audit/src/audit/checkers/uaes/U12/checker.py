@@ -207,7 +207,7 @@ def required_fields_and_marks(form: FeatureList) -> Verdict:
     )
     for key, present in signed.items():
         if present is False:
-            points.append(condition_failure(point_id=key, requirement=fields[key], observation=UNSIGNED[key], sources=visual_witnesses(observed.sources, key, False)))
+            points.append(condition_failure(point_id=key, requirement=fields[key], observation=UNSIGNED[key], sources=visual_witnesses(observed, key, False)))
     reason = f"{scope}；{material_basis}；签署：{signature.reason}"
     return diagnosed(replace(signature, reason=reason), *points, complete=header_checked and all(v is not None for v in signed.values()))
 

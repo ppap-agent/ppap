@@ -10,7 +10,7 @@ from documents.pdf.observations import valid_pdf_bbox
 from documents.table.address import col_number, ref
 from documents.table.reader import EvidenceBudget, TableReader, effective
 
-from .models import ExcelCell, ExcelRange, Locator, PdfBlock, PdfCell, PublishedClause, WordCell, WordParagraph
+from .models import ExcelCell, ExcelRange, Locator, PdfBlock, PdfCell, WordCell, WordParagraph
 
 
 @dataclass(frozen=True)
@@ -74,14 +74,6 @@ def resolve(snapshot: dict[str, Any], locator: Locator, budget: EvidenceBudget |
     """All page/block/paragraph/table positions are one-based, including PDF."""
     budget = budget or EvidenceBudget()
     file_format = snapshot["source"]["format"]
-    if isinstance(locator, PublishedClause):
-        if file_format != ".json" or snapshot.get("kind") != "published_rule":
-            raise ValueError("Published clause locator requires a published rule snapshot")
-        matches = [row for row in snapshot.get("clauses", []) if row.get("id") == locator.clause_id]
-        if len(matches) != 1:
-            raise ValueError("Published clause missing or duplicated")
-        budget.consume(1)
-        return Observation(f"published_clause:{locator.clause_id}", (matches[0]["rule_to_check"],))
     if isinstance(locator, (ExcelCell, ExcelRange)):
         if file_format not in {".xlsx", ".xlsm", ".xls"}:
             raise ValueError("Evidence locator does not match document format")

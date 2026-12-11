@@ -3,7 +3,6 @@
 import asyncio
 import gc
 import hashlib
-import json
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -254,10 +253,9 @@ def test_actual_converted_controls_do_not_replace_original_pdf_checkbox_facts(or
     assert "业务对象范围尚不能确认" in results[7].suggestions
     assert results[7].evidence.used == "structure"
     for source in results[7].evidence.sources:
-        locator = json.loads(source.locator)
-        assert source.kind == "structure" and locator["page"] == 1
-        assert locator["source_sha256"] == hashlib.sha256(original).hexdigest()
-        assert locator["coverage"] == "unreadable" and locator["observed_value"] is None
+        assert source.kind == "structure" and source.locator.page == 1
+        assert source.source_sha256 == hashlib.sha256(original).hexdigest()
+        assert source.locator.region is not None
     assert original_pdf.read_bytes() == original
 
 
@@ -304,7 +302,18 @@ def test_signature_rule_uses_established_facts_and_preserves_unknown(original_pd
     use_external_conversion(monkeypatch, original_pdf, ConversionArtifact(success=True, xlsx_path=str(converted_table)))
 
     def read(audit, fields, witness, **kwargs):
-        witness({"kind": "pdf_region", "page": 1, "engine": "ocr_llm", "bbox": [0, 0, 20, 20]}, "已确认的原件区域", visual=True)
+        witness(
+            {
+                "kind": "pdf_region",
+                "page": 1,
+                "bbox": [0, 0, 20, 20],
+                "file_version_id": audit.audit_id,
+                "source_sha256": hashlib.sha256(original_pdf.read_bytes()).hexdigest(),
+                "coordinate_system": "pdf_points_unrotated",
+            },
+            "已确认的原件区域",
+            visual=True,
+        )
         return {"psw_stamp_ends_with_company": None, "authorized_signature_present": signature, "psw_stamp_present": stamp}
 
     use_established_psw_facts(monkeypatch, read)

@@ -142,4 +142,4 @@ RUN /usr/local/bin/ppap-pi --version \
  && /usr/bin/setpriv --help >/dev/null \
  && /usr/bin/prlimit --help >/dev/null \
  && /usr/bin/setpriv --reuid=10001 --regid=10001 --clear-groups -- \
-      python /opt/agent/semantic/document_tools.py --help >/dev/null
+      python -c "import audit, documents, fitz, docx, openpyxl" >/dev/null

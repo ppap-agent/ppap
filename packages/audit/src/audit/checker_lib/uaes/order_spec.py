@@ -131,9 +131,7 @@ def _office_signatures(item: AuditInput) -> tuple[MarkInventory | Verdict, tuple
         "受控章或供方签署栏合同章已核实，供需双方均签字且无空白责任栏。" if covered and signed and seal else "供需双方责任签署栏尚未全部核实。",
         blank_slot="存在已设但空白未签的供需责任签署栏，签署不闭环。" if reading.state("blank") == "present" else "",
         unreadable_imprint="原件存在疑似印迹但章内标识不可辨，请人工复核。" if reading.state("unreadable_imprint") == "present" else "",
-        witnesses={
-            key: visual_witnesses(reading.sources, key, val) for key, val in {**{name: False for name in (*IMPRINT_ROLES, *SIGNATURE_ROLES)}, "blank": True, "unreadable_imprint": True}.items()
-        },
+        witnesses={key: visual_witnesses(reading, key, val) for key, val in {**{name: False for name in (*IMPRINT_ROLES, *SIGNATURE_ROLES)}, "blank": True, "unreadable_imprint": True}.items()},
     ), reading.sources
 
 
@@ -192,7 +190,7 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
             internal[n], revisions = revision_rows(page, spans)
             native_roles[n] = [(v, fitz.Rect(b)) for v, b in spans if any(t in label_text(v) for group in SIGNER_LABELS.values() for t in group)]
             for bbox, text in revisions:
-                witness({"kind": "pdf_region", "page": n, "bbox": list(bbox), "fact": "内部修订记录"}, text)
+                witness({"kind": "pdf_region", "page": n, "bbox": list(bbox), "coordinate_system": "pdf_points_unrotated"}, text)
                 notes.append(f"第{n}页内部修订记录（{text}）")
 
         def local_read(page, box, kind, state):
@@ -262,7 +260,7 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                     elif not local_read(page, box, kind, state):
                         doubt[1] = True
                         continue
-                    source = witness({"kind": "pdf_region", "page": n, "bbox": list(box), "fact": kind}, f"{raw}：{state}", visual=True)
+                    source = witness({"kind": "pdf_region", "page": n, "bbox": list(box), "coordinate_system": "pdf_points_unrotated"}, f"{raw}：{state}", visual=True)
                     verified.append((kind, state, box, source))
                 # Conflicting observations at the same located slot cannot prove it is signed OR blank.
                 for kind, state, box, source in verified:

@@ -1,7 +1,5 @@
 """Business counterexamples stay tied to their operands across alternate layouts and independent repairs."""
 
-import json
-
 import fitz
 import pytest
 from audit.checkers.uaes.U01 import checker as inspection
@@ -42,7 +40,7 @@ def test_measurement_and_disposition_have_separate_source_bound_lifetimes(tmp_pa
         assert {p.point_id.split(":")[0] for p in result.diagnostic_points} == expected
         for point in points_with(result, "measurement-outside"):
             assert point.kind == "condition_failed"
-            assert [(json.loads(s.locator)["cell"], s.excerpt) for s in point.sources] == [("B3", "25±1"), ("D3", "28")]
+            assert [(s.locator.cell, s.excerpt) for s in point.sources] == [("B3", "25±1"), ("D3", "28")]
         assert (result.status == "PASS") == (not expected)
 
 
@@ -70,8 +68,8 @@ def test_same_number_drawing_inscription_mismatch_preserves_both_originals(tmp_p
     assert result.status == "NG", result.suggestions
     (point,) = result.diagnostic_points
     assert (point.kind, point.expected, point.actual) == ("mismatch", "25±2", "25±1")
-    expected, actual = [json.loads(s.locator) for s in point.sources]
-    assert (expected["file_version_id"], expected["kind"], expected["page"]) == ("drawing", "pdf_region", 1)
+    expected, actual = [{**s.locator.model_dump(mode="json"), "file_version_id": s.file_version_id} for s in point.sources]
+    assert (expected["file_version_id"], expected["kind"], expected["page"]) == ("drawing", "pdf_page", 1)
     assert (actual["file_version_id"], actual["cell"]) == (report.name, "B3")
 
 
@@ -85,7 +83,7 @@ def test_deadline_witness_is_bound_to_role_not_first_equal_date(tmp_path):
     result = certificate(path)
     assert result.status == "NG"
     (point,) = result.diagnostic_points
-    assert [json.loads(s.locator)["cell"] for s in point.sources] == ["B2"]
+    assert [s.locator.cell for s in point.sources] == ["B2"]
     assert point.kind == "condition_failed" and "2000-03-04" in point.observation
 
 
@@ -109,7 +107,7 @@ def test_signature_and_seal_observations_need_their_own_typed_witness(tmp_path, 
     assert result.status == "NG" and not result.diagnostic_complete
     assert {point.point_id for point in result.diagnostic_points} == {"sign_0", "supplier_seal"}
     for point in result.diagnostic_points:
-        assert {json.loads(source.locator)["fact"] for source in point.sources} == {point.point_id}
+        assert {source.locator.cell for source in point.sources} == {{"sign_0": "A3", "supplier_seal": "A4"}[point.point_id]}
 
 
 @pytest.mark.parametrize(("row", "first_column"), [(10001, 1), (2, 10001)])
@@ -131,7 +129,7 @@ def test_native_comparison_finds_signer_labels_outside_pdf_search_window(tmp_pat
     result = comparison(path)
     assert result.status == "PASS", result.suggestions
     assert not result.diagnostic_points
-    assert set(signer_cells) <= {json.loads(source.locator).get("cell") for source in result.evidence.sources}
+    assert set(signer_cells) <= {getattr(source.locator, "cell", None) for source in result.evidence.sources}
 
 
 def test_unrecognized_rejection_mark_points_to_nok_not_ok(tmp_path):
@@ -151,7 +149,7 @@ def test_unrecognized_rejection_mark_points_to_nok_not_ok(tmp_path):
     assert result.status == "UNABLE", result.suggestions
     (point,) = result.diagnostic_points
     assert point.kind == "unread"
-    assert [(json.loads(source.locator)["cell"], source.excerpt) for source in point.sources] == [("G4", "不知道是否签核")]
+    assert [(source.locator.cell, source.excerpt) for source in point.sources] == [("G4", "不知道是否签核")]
 
 
 def test_located_deviation_does_not_establish_complete_approval_diagnostics(tmp_path):
@@ -164,5 +162,5 @@ def test_located_deviation_does_not_establish_complete_approval_diagnostics(tmp_
     result = inspection.clause_1(path)
     assert result.status == "NG" and any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
     (point,) = points_with(result, "measurement-outside")
-    assert [json.loads(source.locator)["cell"] for source in point.sources] == ["B3", "D3"]
+    assert [source.locator.cell for source in point.sources] == ["B3", "D3"]
     assert not result.diagnostic_complete

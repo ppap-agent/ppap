@@ -1,7 +1,5 @@
 """Native public-clause counterexamples; visual-substitution tests exercise receipt handling, not model accuracy."""
 
-import json
-
 import fitz
 import pytest
 from audit.checkers.uaes.U07.checker import compare_row_values, cover_by_identity_and_keys, cover_by_keys, cover_by_number_and_name, require_citation_and_record
@@ -55,7 +53,7 @@ def test_symbol_meaning_is_from_this_list_only(tmp_path, definition, sign, expec
     result = cover_by_identity_and_keys(pf, batch("T12", scl))
     assert result.status == expected, result.suggestions
     if expected == "PASS":
-        assert any(s.excerpt and definition in s.excerpt and json.loads(s.locator).get("file_version_id") == "counterpart-native" for s in result.evidence.sources)
+        assert any(s.excerpt and definition in s.excerpt and s.file_version_id == "counterpart-native" for s in result.evidence.sources)
 
 
 @pytest.mark.parametrize(("target_spec", "expected"), [("3±1", "PASS"), ("3±2", "NG")])
@@ -112,7 +110,7 @@ def test_effective_and_proposed_exemptions(tmp_path, note, expected):
     result = cover_groups(write_book(tmp_path / "declarations.xlsx", ("提交说明", rows)))
     assert result.status == expected, result.suggestions
     if expected == "PASS":
-        assert {json.loads(s.locator).get("cell") for s in result.evidence.sources} >= {"A1", "A2", "A3", "A4"}
+        assert {getattr(s.locator, "cell", None) for s in result.evidence.sources} >= {"A1", "A2", "A3", "A4"}
 
 
 @pytest.mark.parametrize(("used", "coverage", "expected"), [("□", True, "PASS"), ("○", True, "NG"), ("?", False, "UNABLE")])
@@ -133,7 +131,7 @@ def test_pdf_symbols_are_compared_in_code_against_located_legend(tmp_path, monke
     monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: receipt))
     result = compare_symbols(path)
     assert result.status == expected, result.suggestions
-    assert any(s.excerpt == f"70 最终检验 {used}" and json.loads(s.locator).get("page") == 1 for s in result.evidence.sources)
+    assert any(s.excerpt == f"70 最终检验 {used}" and getattr(s.locator, "page", None) == 1 for s in result.evidence.sources)
 
 
 @pytest.mark.parametrize(("lane", "expected"), [("活动", "UNABLE"), ("加工", "NG")])
@@ -220,7 +218,7 @@ def test_native_pdf_selects_every_relevant_table_and_number(tmp_path, extra_tabl
     result = cover_by_number_and_name(study, batch("过程流程图", pdf))
     assert result.status == expected, result.suggestions
     if expected == "NG":
-        assert any(s.excerpt == "研磨" and json.loads(s.locator).get("page") == 1 and json.loads(s.locator).get("bbox", [])[:2] == [175, 294] for s in result.evidence.sources)
+        assert any(s.excerpt == "研磨" and getattr(s.locator, "page", None) == 1 and getattr(s.locator, "region", ())[:2] == (175, 294) for s in result.evidence.sources)
 
 
 def test_native_pdf_cannot_cite_replaced_bytes_as_the_frozen_original(tmp_path):
@@ -236,7 +234,7 @@ def test_native_pdf_cannot_cite_replaced_bytes_as_the_frozen_original(tmp_path):
     write_flow_pdf(path, [["工序号", "过程描述"], ["57", "压接"]])
     after = cover_by_number_and_name(study, context)
     assert after.status == "ERR", after.suggestions
-    assert not any(json.loads(s.locator).get("file_version_id") == "frozen-flow" for s in after.evidence.sources)
+    assert not any(s.file_version_id == "frozen-flow" for s in after.evidence.sources)
 
 
 def test_unreadable_pdf_does_not_erase_a_known_missing_step_in_another_original(tmp_path):
@@ -250,4 +248,4 @@ def test_unreadable_pdf_does_not_erase_a_known_missing_step_in_another_original(
         context = GroupContextInput(by_audit_id={item.audit_id: item for item in files}, by_doc_type={"过程流程图": files})
         result = cover_by_number_and_name(study, context)
         assert result.status == "NG", result.suggestions
-        assert any(s.excerpt == "68" and json.loads(s.locator).get("page") == 1 for s in result.evidence.sources)
+        assert any(s.excerpt == "68" and getattr(s.locator, "page", None) == 1 for s in result.evidence.sources)

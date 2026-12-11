@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 from io import BytesIO
 from pathlib import Path
 from typing import Optional, Protocol, Sequence, cast
@@ -19,6 +18,8 @@ from PIL import Image
 from audit.contracts import AuditInput, EvidenceDiagnostic, EvidenceSource
 from audit.contracts import AuditResultItem as AuditResult
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Table
+from audit.models import FileSpan
+from audit.tools.read import evidence_source
 
 from .docx_workbook_agent import (
     PSW_DOCX_PRIMARY_TABLE,
@@ -93,21 +94,6 @@ class PswDocxEvidenceMixin:
         diagnostic: EvidenceDiagnostic | None = None,
         sources: tuple[EvidenceSource, ...] | None = None,
     ) -> AuditResult:
-        ops = getattr(self, "_word_ops_cache", None)
-        if sources is not None and ops is not None:
-            located = []
-            for source in sources:
-                try:
-                    raw = json.loads(source.locator)
-                except (ValueError, TypeError):
-                    located.append(source)
-                    continue
-                locator = ops.source_locator(str(raw.get("part", "")), str(raw.get("path", "")))
-                if locator is not None:
-                    locator["file_version_id"] = self._host().audit_file.audit_id
-                    source = source.model_copy(update={"locator": json.dumps(locator, ensure_ascii=False)})
-                located.append(source)
-            sources = tuple(located)
         return with_psw_evidence(
             result,
             audit=self._host().audit_file,
@@ -144,9 +130,8 @@ class PswDocxEvidenceMixin:
             result = evaluate_psw_observation(
                 rule_no, {"psw_stamp_ends_with_company": False, "authorization_table_present": False, "authorization_company_stamp_present": False, "psw_stamp_present": False}
             )
-            return self._trace_result(
-                result, rule_no=rule_no, used="structure", sources=(EvidenceSource(kind="structure", locator="docx://word/package", excerpt="完整原件未包含图形、绘图或内嵌图片。"),)
-            )
+            source = evidence_source(self._host().audit_file.audit_id, FileSpan(), "完整原件未包含图形、绘图或内嵌图片。")
+            return self._trace_result(result, rule_no=rule_no, used="structure", sources=(source,))
         return self._trace_result(
             AuditResult(
                 classification="DOCX视觉证据",
@@ -255,19 +240,17 @@ class PswDocxEvidenceMixin:
                 if isinstance(cached, Exception):
                     raise cached
                 facts, observed_sources = cached
-                sources = tuple(
-                    EvidenceSource(
-                        kind="visual" if kwargs.get("visual") else "structure",
-                        locator=json.dumps(
-                            {key: value for key, value in args[0].items() if key != "fact"} if args[0].get("kind") in {"docx_cell", "docx_paragraph"} else args[0],
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        ),
-                        excerpt=args[1],
-                    )
-                    for args, kwargs in observed_sources
-                    if args[0].get("fact") in PSW_RULE_FIELDS[rule_no]
-                )
+                located: list[EvidenceSource] = []
+                for args, kwargs in observed_sources:
+                    raw, excerpt = args
+                    if raw.get("fact") not in PSW_RULE_FIELDS[rule_no]:
+                        continue
+                    locator = ops.source_locator(raw["part"], raw["path"]) if raw.get("kind") == "docx_image" else raw
+                    source = evidence_source(raw.get("file_version_id") or audit.audit_id, locator or FileSpan(), excerpt, visual=bool(kwargs.get("visual")))
+                    if raw.get("source_sha256"):
+                        source = source.model_copy(update={"source_sha256": raw["source_sha256"]})
+                    located.append(source)
+                sources = tuple(located)
                 result = evaluate_psw_observation(rule_no, facts)
                 kinds = {source.kind for source in sources}
                 result = self._trace_result(

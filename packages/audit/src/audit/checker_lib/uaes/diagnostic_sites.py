@@ -69,5 +69,5 @@ def sites(*sources: EvidenceSource | None) -> tuple[EvidenceSource, ...]:
 
 def occurrence(name: str, sources: Iterable[EvidenceSource]) -> str:
     """Keep repeated obligations distinct and the same place stable if a written value is corrected."""
-    key = "\0".join(source.locator for source in sources)
+    key = "\0".join(f"{source.file_version_id}:{source.locator.model_dump_json()}" for source in sources)
     return f"{name}:{sha256(key.encode()).hexdigest()[:16]}" if key else name

@@ -1,7 +1,6 @@
 """Excel stage facts use the text-located XLSX region, with source and attempt reuse."""
 
 import hashlib
-import json
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -71,10 +70,9 @@ def test_excel_region_preserves_identity_and_reuses_success_unknown_and_errors(t
         if type(value) is bool:
             evidence = results[0].evidence
             assert evidence.source_format == suffix and evidence.prepared_format == "png"
-            locator = json.loads(evidence.sources[0].locator)
-            assert locator["source_sha256"] == hashlib.sha256(original).hexdigest()
-            assert locator["sheet"] == "控制计划" and locator["cell_range"] == "A1:F1"
-            assert locator["observed_value"] is value
+            source = evidence.sources[0]
+            assert source.source_sha256 == hashlib.sha256(original).hexdigest()
+            assert source.locator.model_dump(mode="json") == {"kind": "xlsx_range", "sheet": "控制计划", "start": "A1", "end": "F1"}
         path.write_bytes(b"PK-different-source")
         with bind_runtime(SimpleNamespace(read_ocr_visual_facts=request)):
             assert agent.check(0).status == "ERR"
