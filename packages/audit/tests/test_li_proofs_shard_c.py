@@ -197,6 +197,19 @@ def test_proofs_for_all_clauses(tmp_path, identifier, cell, bad_value):
         assert any(isinstance(point, ConflictDefect) for point in proof.proof_points())
 
 
+def test_lowercase_na_fails_at_the_classification_cell(tmp_path):
+    book = control_book()
+    book.active["B9"] = "na"
+
+    proof = verify(tmp_path, "L08:2", book)
+
+    assert proof.status == "NG"
+    (point,) = proof.proof_points()
+    assert point.kind == "target_defect" and point.source.locator.cell == "B9"
+    assert point.expect == cp.clause_2.field_criteria["特殊特性分类"]
+    assert point.expect.is_violated_by("na") and not point.expect.is_violated_by("NA")
+
+
 @pytest.mark.parametrize("identifier", ["L07:3", "L07:5"])
 def test_flow_file_availability(tmp_path, identifier):
     proof = verify(tmp_path, identifier, pfmea_book())

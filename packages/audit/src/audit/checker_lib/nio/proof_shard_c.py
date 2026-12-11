@@ -6,7 +6,6 @@ import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
 from typing import Any, List, Optional, Tuple
 
 from documents.original import Original
@@ -20,9 +19,8 @@ from audit.checker_lib.nio.cross_file_extractors import (
     part_numbers_compatible,
     read_part_number_keys,
 )
-from audit.clauses import PreparedProof, active_clause_id, clause_rule_text
+from audit.clauses import PreparedProof, clause_rule_text
 from audit.contracts import GroupContextInput
-from audit.customer_leaves import leaf_rules
 from audit.engine.checkers.control_plan_section_headers import detail_section_header_merge, detail_table_bounds, has_business_text
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
@@ -52,11 +50,6 @@ SCL = PpapDocumentType.PROCESS_SPECIAL_CHARACTERISTIC_LIST
 FLOW_NAMES = ("过程流程图", "pfc", "pfd", "process flow")
 SCL_NAMES = ("特殊特性清单", "特性清单")
 PFD_LEGENDS = ("制造", "运输", "存储", "检验", "返工", "报废")
-
-
-@lru_cache(maxsize=4)
-def rule_texts(leaf: str) -> dict[str, str]:
-    return {row["id"]: row["rule_to_check"] for row in leaf_rules("蔚来", leaf)["rules"]}
 
 
 @dataclass
@@ -123,9 +116,8 @@ class Proof:
 
 @contextmanager
 def read_clause(doc: Original, batch: GroupContextInput, identifier: str, doc_type: PpapDocumentType, requirement: str) -> Iterator[Proof]:
-    frozen = rule_texts(identifier.split(":")[0])[identifier]
     with open_carrier_workbook(doc, doc_type=doc_type) as carrier:
-        rule_text = clause_rule_text(doc, batch, default=frozen, clause_id=active_clause_id() or identifier)
+        rule_text = clause_rule_text(doc, batch, customer="蔚来", clause_id=identifier)
         yield Proof(carrier, rule_text, requirement)
 
 

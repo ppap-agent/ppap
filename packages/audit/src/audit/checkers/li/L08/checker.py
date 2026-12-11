@@ -17,15 +17,16 @@ from audit.checker_lib.li.proof_shard_c import (
     open_process_workbook,
     raw,
     require_rows,
-    word,
 )
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
-from audit.proofs import ClauseProof
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, violated_in_set
+from audit.proofs import ClauseProof, InSetExpect
+from audit.tools.audit_ir import check_scalar
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from documents.original import Original
 
 _CLASS = "特殊特性分类"
+_CLASSIFICATION = InSetExpect(allowed=SPECIAL_ALLOWED, compact_match=False)
 
 
 @clause("L08:1", formats=STANDARD_TABLE_FORMATS)
@@ -41,7 +42,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
         return proof.finish()
 
 
-@clause("L08:2", formats=STANDARD_TABLE_FORMATS)
+@clause("L08:2", formats=STANDARD_TABLE_FORMATS, field_criteria={_CLASS: _CLASSIFICATION})
 def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     with open_process_workbook(doc, doc_type=CP) as carrier:
         proof = Proof(carrier, frozen_text(doc, batch, "L08:2"))
@@ -51,25 +52,10 @@ def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
             and require_rows(proof, table, "工序名称" if "工序名称" in table.headers else _CLASS)
         ):
             for row in table.rows:
-                field = table.fact(row, _CLASS)
-                if not proof.observe(_CLASS, field):
-                    continue
-                source = fact_sources(field)[0]
-                if word(raw(field)) in SPECIAL_ALLOWED:
-                    proof.met(source)
-                else:
-                    proof.outcomes.append(
-                        violated_in_set(
-                            carrier,
-                            point_id=proof.point(_CLASS),
-                            field=_CLASS,
-                            source=source,
-                            allowed=SPECIAL_ALLOWED,
-                            compact_match=False,
-                            rule_text=proof.rule_text,
-                            preferred_quotes=("关键特殊特性",),
-                        )
-                    )
+                fact = carrier.translate_fact(table.fact(row, _CLASS))
+                result = check_scalar(fact, _CLASSIFICATION, point_id=proof.point(f"{sheet.ws.title}!R{row}:{_CLASS}"), field=_CLASS, rule_quote=proof.rule_text)
+                proof.target_checks.extend(result.target_checks)
+                proof.outcomes.extend(result.outcomes)
         return proof.finish()
 
 

@@ -21,23 +21,25 @@ from documents.table.address import ref
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.clauses import PreparedProof, UnreadableOriginal
+from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.checkers.document_visual_checks import fixture_pdf_proof
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, FileSpan
 from audit.proofs import (
     ClauseProof,
+    InSetExpect,
     Met,
     PointOutcome,
     ReadScope,
     ScopeDefect,
+    TargetCheckpoint,
     Undetermined,
     UnreadGap,
     Violated,
     is_blank_token,
 )
-from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     finish_carrier,
@@ -46,7 +48,6 @@ from audit.tools.carrier_proofs import (
     open_carrier_workbook,
     undetermined_unread,
     unique_point_id,
-    violated_in_set,
     violated_non_empty,
     violated_scope,
 )
@@ -54,166 +55,6 @@ from audit.tools.compare import compact
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec
 from audit.tools.layout_extractors import scan_detail_rows as raw_scan_detail_rows
 from audit.tools.scan_transcription import UNREADABLE
-
-# ── Frozen clause text (the default when no frozen rule is supplied) ─────────────────────────────────
-
-CLAUSE_TEXT: dict[str, str] = {
-    "N06:1": (
-        "识别“零部件设计验证计划和报告（DVP&R）”表中是否包含“版本号”、“修订日期”、“修订部门/姓名”、“零件/总成名称”、“适用车型”、“零件/总成编号”、“供应商名称”字段，包"
-        "含则继续识别，任一字段不存在则不通过。当“版本号”、“修订日期”、“修订部门/姓名”、“零件/总成名称”、“适用车型”、“零件/总成编号”、“供应商名称”内容都不为空则通过，否则不"
-        "通过。注意：“零部件设计验证计划和报告（DVP&R）”表指名称含“DVP&R”、“试验项目”、“子计划”、“工作表”或“Table”的工作表，没有此类工作表则不通过；没有名称符合的"
-        "工作表时，改用表头同一行含“序号”、“试验项目”、“试验要求”、“试验类型”中至少两项的工作表，仍没有则不通过；有多张此类工作表时，各字段取第一个找到该字段的工作表；字段在表头区查"
-        "找，“版本号”、“修订日期”、“修订部门/姓名”的内容取字段名下方的单元格，其余字段的内容取字段名右侧填写的内容；内容为“/”或“NA”视为空。"
-    ),
-    "N06:2": (
-        "识别“零部件设计验证计划和报告（DVP&R）”表中是否包含“序号”、“试验项目”、“试验要求”、“试验标准/方法”、“试验类型”、“完成节点”、“试验地点”、“数量”、“状态”、“"
-        "外观属性”、“计划开始”、“计划结束”列，包含则继续识别，任一列不存在则不通过；当“序号”、“试验项目”、“试验要求”、“试验标准/方法”、“试验类型”、“完成节点”、“试验地点”"
-        "、“数量”、“状态”、“外观属性”、“计划开始”、“计划结束”列下内容均不为空则通过，否则不通过。注意：整行合并的行不检查：只检查“序号”为数字（如1、2、1.1）的行，“序号”为"
-        "空、为“一、”等分组标题或其他文字的行不检查，“序号”纵向合并时，合并区域内每一行都按该序号作为可检查的行；表格到“职责说明”行结束；没有任何可检查的行则不通过。“零部件设计验证计"
-        "划和报告（DVP&R）”表指名称含“DVP&R”、“试验项目”、“子计划”、“工作表”或“Table”的工作表，没有此类工作表则不通过；没有名称符合的工作表时，改用表头同一行含“序"
-        "号”、“试验项目”、“试验要求”、“试验类型”中至少两项的工作表，仍没有则不通过；所有此类工作表都检查，任一张中找不到上述表头则不通过；“试验标准/方法”列也接受列名“试验标准方法"
-        "”；内容为“/”或“NA”算已填写，只有空白单元格算空。"
-    ),
-    "N06:3": (
-        "识别是否有“试验类型”、“状态”列，如果没有则不通过，如果有则继续识别；“状态”列按列名定位，不要求其位于“试验样本描述”列之下。只检查“试验类型”列下内容为“PV”的行，其余行不"
-        "检查；这些行的“状态”列内容为“硬模件”则通过，否则不通过。注意：“PV”不关注英文的大小写，忽略空格，须整格为“PV”（如“PV试验”不算PV）；“硬模件”须整格一致（忽略空格）"
-        "；整行合并的行不检查：只检查“序号”为数字（如1、2、1.1）的行，“序号”为空、为“一、”等分组标题或其他文字的行不检查，“序号”纵向合并时，合并区域内每一行都按该序号作为可检查"
-        "的行；表格到“职责说明”行结束；没有任何可检查的行则不通过（有可检查的行但其中没有PV行则通过）。“零部件设计验证计划和报告（DVP&R）”表指名称含“DVP&R”、“试验项目”、"
-        "“子计划”、“工作表”或“Table”的工作表，没有此类工作表则不通过；没有名称符合的工作表时，改用表头同一行含“序号”、“试验项目”、“试验要求”、“试验类型”中至少两项的工作表"
-        "，仍没有则不通过；所有此类工作表都检查，任一张中找不到上述表头则不通过。"
-    ),
-    "N06:4": (
-        "识别是否有“计划开始”、“计划结束”两列（按列名定位，不要求其位于“试验样本描述”列之下），如果没有则不通过，如果有则继续识别；当“计划开始”列的内容早于同行的“计划结束”列的内容"
-        "则通过，否则不通过。注意：同一天不算早于；任一日期为空、为“/”或“NA”、或不是可识别的日期（可识别的写法：Excel日期、2024-01-05、2024/1/5、2024.1."
-        "5、2024年1月5日）均不通过；整行合并的行不检查：只检查“序号”为数字（如1、2、1.1）的行，“序号”为空、为“一、”等分组标题或其他文字的行不检查，“序号”纵向合并时，合并"
-        "区域内每一行都按该序号作为可检查的行；表格到“职责说明”行结束；没有任何可检查的行则不通过。“零部件设计验证计划和报告（DVP&R）”表指名称含“DVP&R”、“试验项目”、“子计"
-        "划”、“工作表”或“Table”的工作表，没有此类工作表则不通过；没有名称符合的工作表时，改用表头同一行含“序号”、“试验项目”、“试验要求”、“试验类型”中至少两项的工作表，仍没"
-        "有则不通过；所有此类工作表都检查，任一张中找不到上述表头则不通过。"
-    ),
-    "N06:5": (
-        "识别是否有“试验实际开始日期”、“试验实际结束日期”两列（按列名定位，不要求其位于“试验报告栏”列之下），如果没有则不通过，如果有则继续识别；当“试验实际开始日期”列的内容早于同行"
-        "的“试验实际结束日期”列的内容则通过，否则不通过。注意：同一天不算早于；任一日期为空、为“/”或“NA”、或不是可识别的日期（可识别的写法：Excel日期、2024-01-05、2"
-        "024/1/5、2024.1.5、2024年1月5日）均不通过，尚未开始或尚未结束的试验（实际日期为空）同样不通过；整行合并的行不检查：只检查“序号”为数字（如1、2、1.1）的行"
-        "，“序号”为空、为“一、”等分组标题或其他文字的行不检查，“序号”纵向合并时，合并区域内每一行都按该序号作为可检查的行；表格到“职责说明”行结束；没有任何可检查的行则不通过。“零部"
-        "件设计验证计划和报告（DVP&R）”表指名称含“DVP&R”、“试验项目”、“子计划”、“工作表”或“Table”的工作表，没有此类工作表则不通过；没有名称符合的工作表时，改用表头"
-        "同一行含“序号”、“试验项目”、“试验要求”、“试验类型”中至少两项的工作表，仍没有则不通过；所有此类工作表都检查，任一张中找不到上述表头则不通过。"
-    ),
-    "N06:6": (
-        "识别是否有“实际试验结果”列（按列名定位，不要求其位于“试验报告栏”列之下；列名为“试验结果”也算），如果没有则不通过，如果有则继续识别；当“实际试验结果”列的内容为“合格”或“视"
-        "同”或“偏差认可”则通过，否则不通过。注意：须整格为这三个值之一（忽略空格），如“不合格”、“合格（见报告）”均不通过，内容为空也不通过；整行合并的行不检查：只检查“序号”为数字（"
-        "如1、2、1.1）的行，“序号”为空、为“一、”等分组标题或其他文字的行不检查，“序号”纵向合并时，合并区域内每一行都按该序号作为可检查的行；表格到“职责说明”行结束；没有任何可检"
-        "查的行则不通过。“零部件设计验证计划和报告（DVP&R）”表指名称含“DVP&R”、“试验项目”、“子计划”、“工作表”或“Table”的工作表，没有此类工作表则不通过；没有名称符"
-        "合的工作表时，改用表头同一行含“序号”、“试验项目”、“试验要求”、“试验类型”中至少两项的工作表，仍没有则不通过；所有此类工作表都检查，任一张中找不到上述表头则不通过。"
-    ),
-    "N06:7": (
-        "识别是否有“试验报告编号”列（按列名定位，不要求其位于“试验报告栏”列之下；列名为“报告编号”或“文件编号”也算），如果没有则不通过，如果有则继续识别；当“试验报告编号”列的内容不"
-        "为空则通过，否则不通过。注意：内容为“/”或“NA”视为空；整行合并的行不检查：只检查“序号”为数字（如1、2、1.1）的行，“序号”为空、为“一、”等分组标题或其他文字的行不检查"
-        "，“序号”纵向合并时，合并区域内每一行都按该序号作为可检查的行；表格到“职责说明”行结束；没有任何可检查的行则不通过。“零部件设计验证计划和报告（DVP&R）”表指名称含“DVP&"
-        "R”、“试验项目”、“子计划”、“工作表”或“Table”的工作表，没有此类工作表则不通过；没有名称符合的工作表时，改用表头同一行含“序号”、“试验项目”、“试验要求”、“试验类型"
-        "”中至少两项的工作表，仍没有则不通过；所有此类工作表都检查，任一张中找不到上述表头则不通过。"
-    ),
-    "N07:1": (
-        "不限模板，是供应商自己做的报告还是三方机构做的报告，识别文件中是否有“文件编号”或“报告编号”或“编号”字段，且内容不为空则通过，否则不通过。注意：“试验报告编号”、“检测报告编号"
-        "”、“Report No”也算编号字段；内容为“/”或“NA”、或只有字段名本身，视为空。试验报告表格上方（表头行之上；找不到表格表头时为前20行）有单独的编号字段时，以该字段为准"
-        "：字段名所在单元格冒号后的文字，或其右侧8格内第一个有内容的单元格，不为空则通过、为空则不通过，此时不要求有试验项表格；没有这样的字段时，检查试验项表格中的编号列：每个“序号”为数"
-        "字的试验项（“序号”纵向合并时合并区域内每一行）都须填写，没有试验项则不通过。试验报告指名称含“试验报告”、“检测报告”、“DVP”、“DPVR”或“Test Report”的工作"
-        "表，没有此类工作表则不通过；没有名称符合的工作表时，改用表头同一行含“序号”、“编号”（或“报告编号”等编号列名）、“试验类型”、“结论”（或“试验结果”等判定列名）中至少两项的工"
-        "作表，仍没有则不通过；所有此类工作表都检查，表格上方没有编号字段时，任一张中找不到上述表头则不通过。"
-    ),
-    "N07:2": (
-        "当实验的判定或结论为“符合”或“通过”或“合格”或“P”或“pass”时则通过，否则不通过。若为F，则不通过。注意文字需要严格一致，不经过语言翻译之后的结果，不接受意思相近的其他文"
-        "字描述；须整格为上述值之一，只忽略空格和英文大小写，如“不符合”、“基本符合”、“合格，详见附件”均不通过，判定或结论为空也不通过。报告中每个试验项的判定或结论都须满足，试验项指报"
-        "告表格中“序号”为数字的行，“序号”为空、为“一、”等分组标题或其他文字的行不检查，“序号”纵向合并时，合并区域内每一行都按该序号作为试验项；表格到“职责说明”、“备注”或“本页结"
-        "束”行结束；判定或结论指列名为“实际试验结果”、“试验结果”、“结果判定”、“判定结果”、“判定结论”、“检测结论”、“结论”、“判定”或“Conclusion”的列，找不到该列或"
-        "没有试验项则不通过。试验报告指名称含“试验报告”、“检测报告”、“DVP”、“DPVR”或“Test Report”的工作表，没有此类工作表则不通过；没有名称符合的工作表时，改用表"
-        "头同一行含“序号”、“编号”（或“报告编号”等编号列名）、“试验类型”、“结论”（或“试验结果”等判定列名）中至少两项的工作表，仍没有则不通过；所有此类工作表都检查，任一张中找不到"
-        "上述表头则不通过。"
-    ),
-    "N07:3": (
-        "识别是否有“试验类型”字段（“试验阶段”、“测试阶段”、“项目阶段”也算），没有则不通过；有则该字段对应的值为“DV”或“PV”则通过，否则不通过。注意：“DV”或“PV”无需考虑"
-        "英文的大小写，忽略空格；“DV测试”、“DV阶段”、“PV测试”、“PV阶段”也算，其他写法（如“DV试验”）及空值不通过；报告中每个试验项都须满足，试验项指报告表格中“序号”为数"
-        "字的行，“序号”为空、为“一、”等分组标题或其他文字的行不检查，“序号”纵向合并时，合并区域内每一行都按该序号作为试验项；表格到“职责说明”、“备注”或“本页结束”行结束，没有试验"
-        "项则不通过。试验报告指名称含“试验报告”、“检测报告”、“DVP”、“DPVR”或“Test Report”的工作表，没有此类工作表则不通过；没有名称符合的工作表时，改用表头同一行"
-        "含“序号”、“编号”（或“报告编号”等编号列名）、“试验类型”、“结论”（或“试验结果”等判定列名）中至少两项的工作表，仍没有则不通过；所有此类工作表都检查，任一张中找不到上述表头"
-        "则不通过。"
-    ),
-    "N07:4": (
-        "当文件中包含印章则通过，否则不通过。注意：任一试验报告工作表中检测到印章即通过；试验报告指名称含“试验报告”、“检测报告”、“DVP”、“DPVR”或“Test Report”的工"
-        "作表，没有此类工作表则不通过；没有名称符合的工作表时，改用表头同一行含“序号”、“编号”（或“报告编号”等编号列名）、“试验类型”、“结论”（或“试验结果”等判定列名）中至少两项的"
-        "工作表，仍没有则不通过。"
-    ),
-    "N07:5": (
-        "当文件中包含“试验前”、“试验中”、“试验后”的图片则通过，否则不通过。注意：条款中的“实验中”即“试验中”；三个阶段的图片都须有，每个试验报告工作表各自须满足；图片按所在列的标题"
-        "（“试验前图片”、“试验中图片”、“试验后图片”、“测试前照片”、“测试中照片”、“测试后照片”等）归属阶段；图片须位于该列、从第一个试验项行起的区域内，没有某阶段的图片列即视为没"
-        "有该阶段图片；只有阶段文字或列标题而没有图片不算有图片；工作表缺少某阶段图片、且表中有无法定位到单元格的图片时，判无法判断，转人工复核（其他工作表已不通过时仍判不通过）；工作表中没"
-        "有试验项（“序号”为数字的行）则不通过。试验报告指名称含“试验报告”、“检测报告”、“DVP”、“DPVR”或“Test Report”的工作表，没有此类工作表则不通过；没有名称符"
-        "合的工作表时，改用表头同一行含“序号”、“编号”（或“报告编号”等编号列名）、“试验类型”、“结论”（或“试验结果”等判定列名）中至少两项的工作表，仍没有则不通过；所有此类工作表都"
-        "检查，任一张中找不到上述表头则不通过。"
-    ),
-    "N07:6": (
-        "识别报告中是否包含“样品数量”或“样本数量”字段，如果不包含则不通过，如果包含则继续识别；当“样品数量”或“样本数量”对应内容不为空则通过，否则不通过。注意：列名为“样品数”、“样"
-        "本数”或“试验样本描述”也算；没有这些列时使用“数量”列；每个试验报告工作表中的每个试验项都须填写，试验项指报告表格中“序号”为数字的行，“序号”为空、为“一、”等分组标题或其他文"
-        "字的行不检查，“序号”纵向合并时，合并区域内每一行都按该序号作为试验项；表格到“职责说明”、“备注”或“本页结束”行结束，工作表中没有试验项则不通过；内容为“/”或“NA”、只有字"
-        "段名本身、或含“详见”、“参见”、“说明”、“备注”、“附件”、“附页”、“同上”且不含数字的说明文字（如“详见附件”），视为空。试验报告指名称含“试验报告”、“检测报告”、“DV"
-        "P”、“DPVR”或“Test Report”的工作表，没有此类工作表则不通过；没有名称符合的工作表时，改用表头同一行含“序号”、“编号”（或“报告编号”等编号列名）、“试验类型”"
-        "、“结论”（或“试验结果”等判定列名）中至少两项的工作表，仍没有则不通过；所有此类工作表都检查，任一张中找不到上述表头则不通过。"
-    ),
-    "N11:1": (
-        "识别是否有“检具清单”和“检具认可报告”（按工作表名称含这两个词识别，名称含“指南”的不算；名称都不含时按表头识别：前80行、前12列内有“所附文件”栏的工作表视为检具认可报告，表"
-        "头含“序号”“零件号”列的工作表视为检具清单），缺任一份，则该项判定为NG；同名工作表有多张时也判定为NG；如果有则继续识别；“检具认可报告”中除“备注”区域之外的其他内容是否为空"
-        "，检查的内容为：“零件号”、“零件名”、“G.D&T图号”、“产品图纸更改级别”、“总成号”、“年型”、“设计方”、“制造方”、“检具号”、“三坐标检测机构”、“检具认可负责人”（"
-        "表中没有此栏时，“技术中心检具负责人”说明文字中须写出负责人姓名）、“日期”各字段（字段内容取标签右侧8格内第一个有内容的单元格，“/”“NA”算有内容），“所附文件”区域中每个文"
-        "件的状态，以及“结论”内容（只写“NA”“N/A”或只有模板提示“认可状态及后续是否有行动措施”的算空）；任一字段找不到或为空，或“所附文件”区域没有任何文件，则该项判定为NG，如"
-        "果不为空，则继续识别；“检具清单”须有“序号”、“零件号”、“零件名称”、“检具号”、“检具名称”、“检具数量”列，缺少则不通过；只检查“序号”有内容的行，没有“序号”的行不检查，"
-        "没有任何“序号”有内容的行时不通过；这些行的“零件号”、“零件名称”、“检具号”、“检具名称”、“检具数量”列内容均不为空则通过，否则不通过；“备注”及以上列之外的其他列不检查；"
-    ),
-    "N11:2": (
-        "识别“检具清单”（名称含“检具清单”的工作表，识别方式同条款1）的标题的前缀是否为车型代号，例如“W04项目检具清单”：在表格左上部（前12行、前12列）找含“项目检具清单”的标题"
-        "，标题中紧挨“项目检具清单”之前须是车型代号（1至5个英文字母加1至4位数字，如“W04”），代号之前可以有其他文字，如包含则通过，否则不通过；找不到含“项目检具清单”的标题（如只"
-        "写“W04检具清单”）也不通过"
-    ),
-    "N11:3": (
-        "若“检具认可报告”的“所附文件”区域，有对应文件勾选“不合格”或“非完成”（该文件的状态栏中同时有勾选符号“√”“✔”“☑”“✅”之一和“不合格”“非完成”或“未完成”字样），则“"
-        "结论”区域内容必须不能为空（结论栏右侧或下方的文字，去掉模板提示“认可状态及后续是否有行动措施”后仍有内容才算不为空，此处“NA”也算有内容），否则不通过；没有这样的文件时通过；“"
-        "所附文件”区域找不到或没有任何文件时不通过"
-    ),
-    "N12:1": (
-        "识别模具验收报告（名称为“模具验收报告”或“模具验收文件”的工作表，名称含“变更”的和隐藏的工作表不算；没有时按含“工艺类型”等表头的工作表识别）中是否有“零件供应商名称”、“提交"
-        "日期”字段，如果不包含则不通过，如果包含则继续识别；当“零件供应商名称”、“提交日期”字段内容（字段右侧第一个有内容的单元格，“零件供应商名称”在右侧4格内、“提交日期”在右侧3格"
-        "内）不为空则通过，否则不通过；“/”等占位符算有内容。"
-    ),
-    "N12:2": (
-        "识别模具验收报告中是否包含“工艺类型”、“一级分总成零件名称”、“分总成组件或分序模具名称”、“模具制造供应商”、“模具存放地点”、“零件质量评估”、“模具分供方及实物VS 数据&"
-        "标准验收”、“模具量产性能评估”、“模具维保评估”列，以及这四个评估栏下的子项列“零件外观符合要求”、“零件尺寸符合要求”、“零件性能符合要求”、“模具分供方是否符合IR报告要求”"
-        "、“模具实物符合设计数据”、“模具是否存在重大加工缺陷如违规烧焊等”、“实物钢材选型符合模具标准”、“实物标准件(包含注塑模具热流道，冲压模具氮气弹簧等)符合模具标准”、“模具生产"
-        "节拍符合IR要求”、“模具生产良率符合IR要求”、“模具性能符合要求生产平顺无异常”、“模具总体产能符合IR要求”、“模具维保手册齐全”、“模具数据保存完整”、“模具备件准备充分”"
-        "，如果不包含则不通过，否则继续识别；只检查“工艺类型”下存在内容的行（内容含“请填写”的模板提示行不检查），从表头下开始，遇到“工艺类型”为空的行或“编制”行即停止，之后的行不检查"
-        "；这些行的“一级分总成零件名称”、“分总成组件或分序模具名称”、“模具制造供应商”、“模具存放地点”列以及上述各评估子项列内容均不为空则通过，否则不通过（四个评估栏按其子项列判断）"
-        "；“/”等占位符算有内容，纵向合并的单元格按合并内容计，“工艺类型”纵向合并时合并区域内每一行都检查；每张模具验收报告工作表都检查，任一张没有需检查的行时不通过"
-    ),
-    "N12:3": (
-        "识别模具验收报告中是否包含“模具设计尺寸”列（及“工艺类型”列），如果不包含则不通过，否则继续识别；只检查“工艺类型”下存在内容的行（范围同关键列完整性条款：含“请填写”的模板提示"
-        "行不检查，遇到“工艺类型”为空的行或“编制”行即停止），“工艺类型”纵向合并时合并区域内每一行都检查；没有需检查的行时不通过；这些行“模具设计尺寸”列下的内容是否是按照长×宽×高的"
-        "格式进行填写的，如果是则通过，否则不通过，为空也不通过；注意：长×宽×高的格式可视为数字×数字×数字的格式，数字可带小数，乘号只认“×”（字母x、“*”不算），不能带单位，空格忽略"
-    ),
-    "N12:4": (
-        "识别模具验收报告中是否包含“实物照片”列，如果不包含则不通过，如果包含则继续识别“实物照片”列下内容是否有图片存在，只认放在“实物照片”列中的图片，文件其他位置的图片（如logo、"
-        "签名）不算，“实物照片”列表头以下（到工作表末尾）至少有一张图片即通过，任一张模具验收报告工作表满足即可，否则不通过；该列下没有图片、但文件中有无法确定所在位置的图片时判无法判断，"
-        "转人工复核"
-    ),
-    "N12:5": (
-        "识别模具验收报告中是否包含“编制”、“审核”字段，如果不包含则不通过，如果包含则继续识别，当“编制”、“审核”内容均不为空则通过，否则不通过；内容指字段右侧8格内的文字，字段右侧没"
-        "有文字（即使有签名图片）算空；文字只是模板提示（含“签名”且含“管理部门”“负责人”或“合作伙伴”，如“管理部门负责人签名”）时，须在该栏（字段所在行及上下各一行、从字段起向右8列"
-        "内）有签名图片，否则算空；无法确定该栏是否有签名图片时判无法判断，转人工复核"
-    ),
-    "N12:6": (
-        "识别模具验收报告中是否包含“实物确认”列（及“工艺类型”列），如果不包含则不通过，如果包含则继续识别；检查表头下的数据行，遇到“编制”行（“工艺类型”至“实物确认”各列中出现“编制"
-        "”字样）或连续6行在这些列中全空即停止，中间的空行跳过：“工艺类型”有内容的行，以及“工艺类型”为空但从“工艺类型”到“实物确认”之间各列至少有两格有内容的行都要检查，“工艺类型”"
-        "含“请填写”的模板提示行不检查；这些行“实物确认”列下的内容（去掉空格后）为“有”或“无”则通过，为空或其他内容则不通过；纵向合并的单元格按合并区域的内容读取（如合并的“实物确认”"
-        "对区域内每一行都算填写）；没有需检查的行时不通过"
-    ),
-}
-
 
 # ── Preferred quotes: verbatim passages of the frozen clause text ───────────────────────────────────
 
@@ -639,6 +480,7 @@ class Findings:
         self.quotes = quotes
         self.outcomes: list[PointOutcome] = []
         self.witnesses: list[EvidenceSource] = []
+        self.target_checks: list[TargetCheckpoint] = []
         self.checked = 0
         self._seen: set[str] = set()
 
@@ -668,20 +510,10 @@ class Findings:
             )
         )
 
-    def not_in(self, base: str, field_name: str, source: EvidenceSource, allowed: Sequence[str], *, case_insensitive: bool = True, observation: str | None = None) -> None:
-        self.outcomes.append(
-            violated_in_set(
-                self.carrier,
-                point_id=self.point(base),
-                field=field_name,
-                source=source,
-                allowed=allowed,
-                case_insensitive=case_insensitive,
-                rule_text=self.rule_text,
-                preferred_quotes=self.quotes.rule,
-                observation=observation,
-            )
-        )
+    def in_set(self, base: str, field: str, fact: RawFact[Any], criterion: InSetExpect) -> None:
+        proof = check_scalar(fact, criterion, point_id=self.point(base), field=field, rule_quote=quote_clause(self.rule_text, *self.quotes.rule))
+        self.target_checks.extend(proof.target_checks)
+        self.outcomes.extend(proof.outcomes)
 
     def defect(self, base: str, requirement: str, observation: str, *sources: EvidenceSource, kind: str = "rule") -> None:
         quotes = {"rule": self.quotes.rule, "column": self.quotes.column, "rows": self.quotes.rows, "sheet": self.quotes.sheet}[kind]
@@ -705,7 +537,7 @@ class Findings:
         if not self.open:
             outcomes.append(met_outcome(self.carrier, *self.witnesses, summary=summary))
         total = max(1, self.checked)
-        return finish_carrier(self.carrier, outcomes, scope=ReadScope(total=total, checked=total))
+        return finish_carrier(self.carrier, outcomes, scope=ReadScope(total=total, checked=total), target_checks=self.target_checks)
 
     def fact(self, table: TableRead, row: DetailRow, role: str) -> Read[Any] | None:
         """The row's read value of one role, or None after recording why it could not be observed."""
@@ -949,7 +781,8 @@ DVPR_COLUMNS: dict[str, ColumnBindSpec] = {
     "试验报告编号": ColumnBindSpec(("试验报告编号", "报告编号", "文件编号")),
 }
 DVPR_PLAN_ROLES = ("试验项目", "试验要求", "试验标准/方法", "试验类型", "完成节点", "试验地点", "数量", "状态", "外观属性", "计划开始", "计划结束")
-DVPR_VALID_RESULTS = ("合格", "视同", "偏差认可")
+DVPR_HARD_TOOLING = InSetExpect(allowed=("硬模件",))
+DVPR_VALID_RESULTS = InSetExpect(allowed=("合格", "视同", "偏差认可"))
 
 
 def select_dvpr_sheets(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadScope]:
@@ -1013,15 +846,8 @@ def _pv_requires_hard_tooling(found: Findings, table: TableRead, row: DetailRow)
     kind = found.fact(table, row, "试验类型")
     if kind is None or "".join(text_of(kind.raw).split()).casefold() != "pv":
         return
-    state = found.fact(table, row, "状态")
-    if state is None:
-        return
-    found.witness(kind.source, state.source)
-    base, label = f"{table.sheet.title}!R{row.row_index}!状态", f"{row_tag(row)}“状态”"
-    if is_blank_token(state.raw):
-        found.blank(base, label, state.source)
-    elif "".join(text_of(state.raw).split()) != "硬模件":
-        found.not_in(base, label, state.source, ("硬模件",), case_insensitive=False)
+    found.witness(kind.source)
+    found.in_set(f"{table.sheet.title}!R{row.row_index}!状态", "状态", row.fields["状态"], DVPR_HARD_TOOLING)
 
 
 def n06_3(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
@@ -1076,21 +902,9 @@ def n06_5(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
     )
 
 
-def one_of_check(role: str, allowed: Sequence[str], *, case_insensitive: bool, tokens: Sequence[str] = ()) -> Callable[[Findings, TableRead, DetailRow], None]:
-    """The whole cell (spaces ignored) is one of ``allowed``; an empty cell is its own defect."""
-    keys = {"".join(item.split()).casefold() if case_insensitive else "".join(item.split()) for item in allowed}
-
+def one_of_check(role: str, criterion: InSetExpect) -> Callable[[Findings, TableRead, DetailRow], None]:
     def check(found: Findings, table: TableRead, row: DetailRow) -> None:
-        fact = found.fact(table, row, role)
-        if fact is None:
-            return
-        base, label = f"{table.sheet.title}!R{row.row_index}!{role}", f"{row_tag(row)}“{role}”"
-        if is_blank_token(fact.raw, blank_tokens=tokens):
-            found.blank(base, label, fact.source, tokens=tokens)
-            return
-        value = "".join(text_of(fact.raw).split())
-        if (value.casefold() if case_insensitive else value) not in keys:
-            found.not_in(base, label, fact.source, allowed, case_insensitive=case_insensitive)
+        found.in_set(f"{table.sheet.title}!R{row.row_index}!{role}", role, row.fields[role], criterion)
 
     return check
 
@@ -1102,7 +916,7 @@ def n06_6(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
         DVPR_SPEC,
         QUOTES["N06:6"],
         ("序号", "实际试验结果"),
-        one_of_check("实际试验结果", DVPR_VALID_RESULTS, case_insensitive=False),
+        one_of_check("实际试验结果", DVPR_VALID_RESULTS),
         summary="各试验项的实际试验结果均为“合格”“视同”或“偏差认可”。",
     )
 
@@ -1123,8 +937,8 @@ DPVR_HEADER_GROUPS = (
 DPVR_NUMBER_LABELS = ("试验报告编号", "检测报告编号", "报告编号", "文件编号", "编号", "Report No", "Report No.", "Report Number")
 DPVR_SAMPLE_LABELS = ("样品数量", "样本数量", "样品数", "样本数", "试验样本描述", "数量")
 DPVR_PROSE_HINTS = ("详见", "参见", "说明", "备注", "附件", "附页", "同上")
-DPVR_PASS_CONCLUSIONS = ("符合", "通过", "合格", "P", "pass")
-DPVR_TEST_TYPES = ("DV", "PV", "DV测试", "DV阶段", "PV测试", "PV阶段")
+DPVR_PASS_CONCLUSIONS = InSetExpect(allowed=("符合", "通过", "合格", "P", "pass"), case_insensitive=True)
+DPVR_TEST_TYPES = InSetExpect(allowed=("DV", "PV", "DV测试", "DV阶段", "PV测试", "PV阶段"), case_insensitive=True)
 DPVR_PHASES = (("前", "试验前图片"), ("中", "试验中图片"), ("后", "试验后图片"))
 DPVR_COLUMNS: dict[str, ColumnBindSpec] = {
     "序号": _SERIAL_COLUMN,
@@ -1203,7 +1017,7 @@ def n07_2(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
         DPVR_SPEC,
         QUOTES["N07:2"],
         ("序号", "实际试验结果"),
-        one_of_check("实际试验结果", DPVR_PASS_CONCLUSIONS, case_insensitive=True),
+        one_of_check("实际试验结果", DPVR_PASS_CONCLUSIONS),
         summary="各试验项的判定或结论均为“符合”“通过”“合格”“P”或“pass”。",
     )
 
@@ -1215,7 +1029,7 @@ def n07_3(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
         DPVR_SPEC,
         QUOTES["N07:3"],
         ("序号", "试验类型"),
-        one_of_check("试验类型", DPVR_TEST_TYPES, case_insensitive=True),
+        one_of_check("试验类型", DPVR_TEST_TYPES),
         summary="各试验项的试验类型均为DV或PV。",
     )
 
@@ -1789,7 +1603,7 @@ TOOLING_FILLED = (
 )
 TOOLING_REQUIRED = ("工艺类型", *TOOLING_FILLED[:4], *TOOLING_GROUPS, *TOOLING_FILLED[4:])
 TOOLING_DIMENSION = re.compile(r"\d+(\.\d+)?×\d+(\.\d+)?×\d+(\.\d+)?")
-TOOLING_CONFIRM = ("有", "无")
+TOOLING_CONFIRM = InSetExpect(allowed=("有", "无"))
 TOOLING_BLANK_STREAK = 6
 
 
@@ -2106,16 +1920,8 @@ def _confirm_rows(found: Findings, layout: ToolingLayout, process_col: int, conf
             continue
         checked += 1
         cell = view.cell(row, confirm_col)
-        found.witness(cell.source)
-        base = f"{view.ws.title}!R{row}!实物确认"
-        label = f"第{row}行“实物确认”"
-        value = "".join(cell.text.split())
-        if cell.unread:
-            found.gap(base, label, cell.unread, (cell.source,))
-        elif not value:
-            found.blank(base, label, cell.source, observation=f"{label}空着")
-        elif value not in TOOLING_CONFIRM:
-            found.not_in(base, label, cell.source, TOOLING_CONFIRM, case_insensitive=False, observation=f"{label}写的是“{value}”，应为“有”或“无”")
+        fact = Unread(cell.unread, cell.source) if cell.unread else Read(cell.value, cell.source)
+        found.in_set(f"{view.ws.title}!R{row}!实物确认", "实物确认", fact, TOOLING_CONFIRM)
     return checked
 
 

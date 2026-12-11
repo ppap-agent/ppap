@@ -1,6 +1,7 @@
 """Li Auto L10 模具验收报告: the header fields, the process-type rows and the pictures are read from the original and each clause proves its verdict."""
 
 from audit.checker_lib.li.proof_shard_b import (
+    TOOLING_OBJECT_CONFIRM,
     tooling_dimensions,
     tooling_header_fields,
     tooling_object_confirm,
@@ -39,6 +40,6 @@ def clause_5(doc: Original, batch: GroupContextInput):
     return tooling_signatures(doc, batch)
 
 
-@clause("L10:6", title="实物确认", formats=STANDARD_TABLE_FORMATS)
+@clause("L10:6", title="实物确认", formats=STANDARD_TABLE_FORMATS, field_criteria={"实物确认": TOOLING_OBJECT_CONFIRM})
 def clause_6(doc: Original, batch: GroupContextInput):
     return tooling_object_confirm(doc, batch)

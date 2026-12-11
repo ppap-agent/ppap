@@ -4,10 +4,11 @@ from audit.checker_lib.nio.proof_shard_d import (
     ANNUAL_FREQUENCY,
     ANNUAL_REQUIREMENTS,
     ANNUAL_SAMPLES,
+    FREQUENCY_CRITERIA,
+    QUALITY_LEVEL,
     annual_columns,
     annual_field,
     check_frequency,
-    check_quality_level,
     check_requirement_columns,
     check_sample_count,
     check_supplier_format,
@@ -23,12 +24,12 @@ from documents.original import Original
 Result = ClauseProof | PreparedProof
 
 
-@clause("N16:1", formats=STANDARD_TABLE_FORMATS)
+@clause("N16:1", formats=STANDARD_TABLE_FORMATS, field_criteria={"质量等级": QUALITY_LEVEL})
 def quality_level_is_a_listed_level(doc: Original, batch: GroupContextInput) -> Result:
-    return annual_field(doc, batch, "N16:1", "质量等级", ("质量等级",), check_quality_level, "年度试验要求表格须含“质量等级”字段", "是否为“关键件”、“重要件”、“一般件”之一")
+    return annual_field(doc, batch, "N16:1", "质量等级", ("质量等级",), QUALITY_LEVEL, "年度试验要求表格须含“质量等级”字段", "是否为“关键件”、“重要件”、“一般件”之一")
 
 
-@clause("N16:2", formats=STANDARD_TABLE_FORMATS)
+@clause("N16:2", formats=STANDARD_TABLE_FORMATS, field_criteria={"测试频率": FREQUENCY_CRITERIA})
 def test_frequency_matches_item(doc: Original, batch: GroupContextInput) -> Result:
     keep = filled_either("试验项目", "测试频率")
     return annual_columns(doc, batch, "N16:2", ANNUAL_FREQUENCY, check_frequency, empty="“试验项目”或“测试频率”有内容的行", quotes=("缺少“试验项目”或“测试频率”列时不通过",), keep=keep)

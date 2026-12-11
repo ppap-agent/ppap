@@ -28,7 +28,7 @@
 - **冲突指出两端，权威指出方向。** 条文指定权威来源（如图纸或批准件）时用 `TargetDefect(..., expect=EqualsExpect(...))`；条文没有指定哪一端为准时用 `ConflictDefect` 并列两端，请核实，不建议把一端改成另一端，更不改实测值。复用强类型 [`EvidenceSource` 与 `Locator`](src/audit/models.py)。
 - **读不全与确实缺失分开。** 只把原件已证实的问题交供应商整改。未读用 `UnreadGap`、条文缺定义用 `RuleGap`、等待前置条款用 `BlockedGap`；缺件与错件用 `SupplyDefect(mode="missing" | "wrong_part")`，区域缺项用 `ScopeDefect`，附上覆盖该区域的完整 `ReadScope` 和原件位置。例如理想 L16 的频率格有未计算公式时，报告标出原格待核实。另一行明写的错误频率仍有独立的整改项。关联表读不全时，缺口指向该关联表。独立缺陷照报，不因同表、同位置或理由相似就认作同一原因。
 - **规则产生类型化证明。** 读取层只返回零赋值的 `Read` / `MissingSlot` / `Unread` 与 `ReadScope`（`""`、`"/"`、`0`、`False` 均按原样保留，不在提取层判空）；空白策略、允许集合、上下界或相等关系在条款层经 `check_non_empty` / `check_in_set` / `check_in_bounds` / `check_equals` 及 `proof_all` / `proof_any` 组合为 `ClauseProof`。析取由任一满足的分支证明通过。若分支有字段或关系判准，宿主按保存的分支重新求值。已有反例的分支即使另有未读项，也可以排除。全部备选都已排除才生成一项整改。仍有可能满足的备选、或备选查找范围不完整时，保留缺口。
-- **字段判准由条款声明。** 在叶子用 `@clause(field_criteria=...)` 声明字段判准。数值字段用同一份 `BoundsCriterion` 调用 `check_bounds`。理想 L04:4 用同一份 `InSetExpect` 判断每个外协件的“完成PPAP”原格是否为 Y。宿主核对检查程序绑定的字段、原件位置和判准。按报告类型生效的阈值用 `ConditionalCriterion`，保留适用条文。蔚来 N01 的公差、中性值和极差来自本行的原件操作数，宿主按冻结公式重算。理想 L07:6/7 和蔚来 N02:4/5 的 PFMEA 评分也由宿主重算。两家条款各自选定分值写法。分值是否填写与能否计算极值是同一字段的两项义务。说明可读时，严重度取同一行各维度的最大值，探测度取各措施的最小值。
+- **字段判准由条款声明。** 在叶子用 `@clause(field_criteria=...)` 声明字段判准。数值字段用同一份 `BoundsCriterion` 调用 `check_bounds`。理想 L02:6 用同一份 `InSetExpect` 检查每个编号行的“实际试验结果”。本条只允许忽略空格，所以“合 格”通过，“合格：”在该行产生整改。宿主核对检查程序绑定的字段、原件位置和判准。按报告类型生效的阈值用 `ConditionalCriterion`，保留适用条文。蔚来 N01 的公差、中性值和极差来自本行的原件操作数，宿主按冻结公式重算。理想 L07:6/7 和蔚来 N02:4/5 的 PFMEA 评分也由宿主重算。两家条款各自选定分值写法。分值是否填写与能否计算极值是同一字段的两项义务。说明可读时，严重度取同一行各维度的最大值，探测度取各措施的最小值。
 - **维护一条真实规则。** 理想 L06:1 的 [P 阶段条文](../../assets/li/rulebook/v0.0/m1/条文/L06.json) 接受原值 NA，数值须严格大于 1.33。[检查程序](src/audit/checkers/li/L06/checker.py) 为每个适用工序绑定结果格。[边界样本](tests/test_li_proofs_shard_a.py) 验证 1.50 通过、1.33 不符合、“待定”产生带原值的整改点、未读清保留缺口。客户更改要求时，按[规则 SOP](../../docs/rules.md) 发布新修订及其配套程序。
 - **同一字段在不同客户条款下可以有不同含义。** 保证书签字栏里只键入姓名时，理想 L17:5 接受该栏的签字内容，蔚来 N17:5 要求手写签名或签名图片。两条规则都单独核对章的位置。修改这条要求时，在客户程序里改保证书的条款配置，用同一份仅含键入姓名和公司章的原件分别验证两家结果。
 - **跨来源的相等由条款定义。** 文本标识保留原文差别。理想 L07:2 和蔚来 N02:2 用 `EqualsExpect(comparison="calendar_day")` 比较日历日，权威值取自变更履历，证明保留两端原件的日期写法。尺寸规格比较复用 `quantity_ir` 的单位与公差语义，相同量值的不同写法应当通过。UAES U01 的 IR:4 比较图纸与报告中的同一项规格，U10 的 MSPEC:1 比较材料牌号和标准。两条规则都用 `RelationCheckpoint` 声明两端的角色、原值和位置，深度复核沿用同一对操作数与比较方式。
@@ -39,7 +39,7 @@
 
 ## 全客户统一的 `@clause`、多载体读取与证明组合
 
-在 `checkers/<公司>/<叶子>/checker.py` 按条款号找 `@clause`。叶子只负责声明 `@clause` 条款与组合判定，不直接导入 `fitz`、`openpyxl`、`xlrd`、`zipfile` 或 `documents.ai`；格式打开、坐标回映与共享读取放在 `audit.tools`（如 `carrier_proofs.open_carrier_workbook`、`layout_extractors`）和本公司 `src/audit/checker_lib/<公司>/` 下（公司实现互不跨引）。
+在 `checkers/<公司>/<叶子>/checker.py` 按条款号找 `@clause`。叶子只负责声明 `@clause` 条款与组合判定，不直接导入 `fitz`、`openpyxl`、`xlrd`、`zipfile` 或 `documents.ai`；格式打开、坐标回映与共享读取放在 `audit.tools`（如 `carrier_proofs.open_carrier_workbook`、`layout_extractors`）和本公司 `src/audit/checker_lib/<公司>/` 下（公司实现互不跨引）。理想与蔚来用 `clause_rule_text` 读取本轮检查点的冻结条文。单文件运行时读取随包发布的客户预设。
 
 维护单条规则时，可以直接传入本地原件，不用构建审核任务：
 

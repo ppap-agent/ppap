@@ -13,7 +13,7 @@ from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.clauses import PreparedProof, clause, clause_rule_text, quote_clause, rebind_clause
 from audit.contracts import AuditInput, GroupContextInput, RuleInput
-from audit.tools.audit_ir import Read, check_equals, check_in_bounds
+from audit.tools.audit_ir import Read, check_equals, check_in_bounds, check_in_set
 from audit.tools.carrier_proofs import (
     DOCX_TABLE_FORMATS,
     EQUIPMENT_DOCX_CONTRACT,
@@ -25,7 +25,6 @@ from audit.tools.carrier_proofs import (
     open_related_carriers,
     unique_point_id,
     violated_conflict,
-    violated_in_set,
     violated_non_empty,
     violated_scope,
 )
@@ -90,16 +89,7 @@ def test_xlsx_datetime_float_and_rightmost_blank_verify_under_proof_checker(tmp_
                 scope=field_scope,
             ),
             check_in_bounds(carrier.translate_fact(cpk_fact), point_id=unique_point_id(seen, "cpk"), field="Cpk", rule_quote="Cpk≥1.33", unit="无量纲", lower=Decimal("1.33")).outcomes[0],
-            violated_in_set(
-                carrier,
-                point_id=unique_point_id(seen, "verdict"),
-                field="结论",
-                source=verdict_fact.source,
-                allowed=("OK",),
-                rule_text=rule_text,
-                preferred_quotes=("结论须为OK",),
-                scope=row_scope,
-            ),
+            check_in_set(verdict_fact, point_id=unique_point_id(seen, "verdict"), field="结论", allowed=("OK",), rule_quote="结论须为OK").outcomes[0],
         ]
         result = finish_carrier(carrier, outcomes, scope=row_scope)
         proof = result.proof if isinstance(result, PreparedProof) else result
@@ -290,6 +280,13 @@ def test_rebind_clause_resolves_custom_rule_text_and_unsupported_format_carries_
         text_reader=_proof_text_reader({"flow-v": xlsx_path}),
     )
     assert checked.ok, checked.errors
+    batch.rules_by_id["flow-v"].rules = [{"id": "N05:6", "rule_to_check": "其它检查点的条文"}]
+    missing = aliased(Original("flow-v", xlsx_path), batch)
+    assert missing.status == "ERR" and missing.proof is None
+    assert "custom-start" in missing.suggestions
+    batch.rules_by_id = {"other-file": RuleInput(rule_id="r2", rules=[{"id": "custom-start", "rule_to_check": custom_rule}])}
+    wrong_file = aliased(Original("flow-v", xlsx_path), batch)
+    assert wrong_file.status == "ERR" and wrong_file.proof is None
     assert quote_clause(custom_rule, "不存在") == custom_rule
     assert DOCX_TABLE_FORMATS > STANDARD_TABLE_FORMATS
 

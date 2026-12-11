@@ -6,7 +6,6 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from functools import lru_cache
 from io import BytesIO
 from typing import Any
 
@@ -18,9 +17,8 @@ from openpyxl import load_workbook
 from openpyxl.utils.cell import range_boundaries
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.clauses import PreparedProof, UnreadableOriginal, active_clause_id, clause_rule_text, quote_clause
+from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
 from audit.contracts import AuditInput, GroupContextInput
-from audit.customer_leaves import leaf_rules
 from audit.engine.checkers.dimension_measurement_policy import normalize_quality_standard_text
 from audit.engine.rule_engine import resolver
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
@@ -161,13 +159,8 @@ def present(fact: CellFact, blanks: Sequence[str]) -> bool:
     return isinstance(fact, Read) and text(fact.raw).lower() not in blanks
 
 
-@lru_cache(maxsize=21)
-def _frozen_text(clause_id: str) -> str:
-    return next(row["rule_to_check"] for row in leaf_rules("理想", clause_id.split(":", 1)[0])["rules"] if row["id"] == clause_id)
-
-
 def rule_text(doc: Original, batch: GroupContextInput, clause_id: str) -> str:
-    return clause_rule_text(doc, batch, default=_frozen_text(clause_id), clause_id=active_clause_id() or clause_id)
+    return clause_rule_text(doc, batch, customer="理想", clause_id=clause_id)
 
 
 @contextmanager

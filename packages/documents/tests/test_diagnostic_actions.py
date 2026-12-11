@@ -172,7 +172,7 @@ def test_v2_in_set_in_bounds_and_equals_target_defects():
     (in_set,) = project_v2(proof_check(target_point(cell_a, {"kind": "in_set", "allowed": ["蓝", "绿"]}, actual="红"), sources=[cell_a]))
     assert (
         in_set["problem"] == "件号为「红」，不在条款允许值（「蓝」、「绿」）内"
-        and in_set["fix"] == "按条款将件号改为「蓝」、「绿」之一。"
+        and in_set["fix"] == "依据原始记录核实件号。填写有误时更正该栏，实际结果不符合条款时先整改并复核。"
         and in_set["instruction"] == f"{in_set['problem']}。{in_set['fix']}"
     )
     assert in_set["action_kind"] == "complete_field" and in_set["obligation_key"] == ["diagnostic", "a", "CP:1", "p"]

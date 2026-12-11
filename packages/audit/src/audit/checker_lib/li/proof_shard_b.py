@@ -10,26 +10,27 @@ from __future__ import annotations
 import base64
 import re
 import struct
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from functools import cache
 from pathlib import Path
 from typing import Any
 
 import fitz
 from documents.original import Original
 from documents.table.address import ref
+from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.checkers.document_visual_checks import fixture_pdf_proof
+from audit.evidence import native_pdf_cells
 from audit.kinds import PpapDocumentType
-from audit.models import ExcelCell, ExcelRange, FileSpan, PdfPage
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
-from audit.tools.audit_ir import MissingSlot, Read, Unread
+from audit.models import ExcelCell, ExcelRange, FileSpan, PdfCell, PdfPage
+from audit.proofs import ClauseProof, InSetExpect, Met, PointOutcome, ReadScope, ScopeDefect, TargetCheckpoint, Undetermined, UnreadGap, Violated
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     finish_carrier,
@@ -38,7 +39,6 @@ from audit.tools.carrier_proofs import (
     open_carrier_workbook,
     undetermined_unread,
     unique_point_id,
-    violated_in_set,
     violated_non_empty,
     violated_scope,
 )
@@ -46,7 +46,6 @@ from audit.tools.compare import compact
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec
 from audit.tools.scan_transcription import UNREADABLE
 
-LEAF_CUSTOMER = "理想"
 SLASH_NA = ("/", "NA", "none", "nan")
 _WITNESS_LIMIT = 8
 
@@ -54,21 +53,8 @@ _WITNESS_LIMIT = 8
 # ── Frozen clause text ────────────────────────────────────────────────────────────────────────────
 
 
-@cache
-def frozen_rule(clause_id: str) -> str:
-    """The frozen ``rule_to_check`` of one Li Auto clause (``L02:3``); empty when the register does not know it."""
-    from audit.customer_leaves import leaf_rules
-
-    leaf = clause_id.split(":", 1)[0]
-    try:
-        rows = leaf_rules(LEAF_CUSTOMER, leaf)["rules"]
-    except Exception:
-        return ""
-    return next((str(row.get("rule_to_check") or "") for row in rows if row.get("id") == clause_id), "")
-
-
 def rule_text_of(doc: Original, batch: GroupContextInput, clause_id: str) -> str:
-    return clause_rule_text(doc, batch, default=frozen_rule(clause_id))
+    return clause_rule_text(doc, batch, customer="理想", clause_id=clause_id)
 
 
 # ── Text and date helpers ─────────────────────────────────────────────────────────────────────────
@@ -153,6 +139,7 @@ class Builder:
     carrier: CarrierWorkbook
     rule_text: str
     outcomes: list[PointOutcome] = field(default_factory=list)
+    target_checks: list[TargetCheckpoint] = field(default_factory=list)
     witnesses: list[EvidenceSource] = field(default_factory=list)
     seen: set[str] = field(default_factory=set)
     scopes: list[ReadScope] = field(default_factory=list)
@@ -218,34 +205,20 @@ class Builder:
         self.witness(fact.source)
         return True
 
-    def in_set(self, base: str, label: str, fact: Read[Any], allowed: Sequence[str], *, case_insensitive: bool = False, quotes: Sequence[str] = (), scope: ReadScope | None = None) -> bool:
-        if compact(fact.raw) in {compact(item) for item in allowed}:
-            self.witness(fact.source)
-            return True
-        self.outcomes.append(
-            violated_in_set(
-                self.carrier,
-                point_id=self.pid(base),
-                field=label,
-                source=fact.source,
-                allowed=allowed,
-                case_insensitive=case_insensitive,
-                rule_text=self.rule_text,
-                preferred_quotes=quotes,
-                scope=self.carrier.translate_scope(scope) if scope is not None else None,
-            )
-        )
-        return False
+    def in_set(self, base: str, field: str, fact: RawFact[Any], criterion: InSetExpect, quotes: Sequence[str]) -> None:
+        proof = check_scalar(fact, criterion, point_id=self.pid(base), field=field, rule_quote=quote_clause(self.rule_text, *quotes))
+        self.target_checks.extend(proof.target_checks)
+        self.outcomes.extend(proof.outcomes)
 
     def finish(self, summary: str, *, scope: ReadScope | None = None) -> ClauseProof | PreparedProof:
         outcomes = list(self.outcomes)
-        if not outcomes:
+        if not outcomes or self.witnesses and self.target_checks:
             witnesses = tuple(dict.fromkeys(self.witnesses))[:_WITNESS_LIMIT]
-            outcomes.append(met_outcome(self.carrier, *witnesses, summary=summary))
+            outcomes.append(met_outcome(self.carrier, *witnesses, summary="" if self.outcomes else summary))
         joined = join_scopes(*self.scopes, scope) if (self.scopes or scope is not None) else None
         if joined is not None and joined.total == 0 and not joined.empty_basis:
             joined = ReadScope(total=1, checked=1, searched_sources=joined.searched_sources)
-        return finish_carrier(self.carrier, outcomes, scope=joined)
+        return finish_carrier(self.carrier, outcomes, scope=joined, target_checks=self.target_checks)
 
 
 @contextmanager
@@ -353,7 +326,9 @@ DVP_COLUMNS: dict[str, ColumnBindSpec] = {
 }
 
 DVP_PLAN_COLUMNS = ("序号", "试验项目", "试验要求", "试验标准/方法", "试验类型", "完成节点", "试验地点", "数量", "状态", "外观属性", "计划开始", "计划结束")
-DVP_RESULTS = ("合格", "视同", "偏差认可")
+DVP_PV = InSetExpect(allowed=("PV",), case_insensitive=True)
+DVP_HARD_TOOLING = InSetExpect(allowed=("硬模件",))
+DVP_RESULTS = InSetExpect(allowed=("合格", "视同", "偏差认可"))
 
 
 def _dvp_row_filter(fields: Mapping[str, Any]) -> bool:
@@ -467,17 +442,10 @@ def dvp_pv_hard_tooling(doc: Original, batch: GroupContextInput) -> ClauseProof 
         if isinstance(kind, Unread):
             builder.gap(f"r{row.row_index}:试验类型", _label(row, "试验类型"), kind.reason, (kind.source,))
             return
-        if not isinstance(kind, Read) or compact(kind.raw) != "pv":
-            return
-        builder.witness(kind.source)
-        if isinstance(state, Unread):
-            builder.gap(f"r{row.row_index}:状态", _label(row, "状态"), state.reason, (state.source,))
-            return
-        assert isinstance(state, Read)
-        if is_blank(state.raw):
-            builder.filled(f"r{row.row_index}:状态", _label(row, "状态"), state, quotes=("“状态”列去除空格后须与“硬模件”完全一致",), scope=scope)
-            return
-        builder.in_set(f"r{row.row_index}:状态", _label(row, "状态"), state, ("硬模件",), quotes=("“状态”列去除空格后须与“硬模件”完全一致",), scope=scope)
+        if isinstance(kind, Read):
+            builder.witness(kind.source)
+            if not DVP_PV.is_violated_by(written(kind.raw)):
+                builder.in_set(f"r{row.row_index}:状态", "状态", state, DVP_HARD_TOOLING, ("“状态”列去除空格后须与“硬模件”完全一致",))
 
     return _dvp_rows_clause(doc, batch, "L02:3", ("序号", "试验类型", "状态"), ("缺少“试验类型”或“状态”列即不通过", "没有任何序号为数字的行时不通过"), check, "试验类型为PV的行状态均为硬模件")
 
@@ -540,12 +508,7 @@ def dvp_actual_result(doc: Original, batch: GroupContextInput) -> ClauseProof | 
     quotes = ("内容去除空格后须与“合格”“视同”“偏差认可”之一完全一致",)
 
     def check(builder: Builder, row: DetailRow, scope: ReadScope) -> None:
-        fact = row.fields["实际试验结果"]
-        label = _label(row, "实际试验结果")
-        if isinstance(fact, Read) and not is_blank(fact.raw):
-            builder.in_set(f"r{row.row_index}:实际试验结果", label, fact, DVP_RESULTS, quotes=quotes, scope=scope)
-        else:
-            builder.filled(f"r{row.row_index}:实际试验结果", label, fact, quotes=quotes, scope=scope)
+        builder.in_set(f"r{row.row_index}:实际试验结果", "实际试验结果", row.fields["实际试验结果"], DVP_RESULTS, quotes)
 
     return _dvp_rows_clause(doc, batch, "L02:6", ("序号", "实际试验结果"), ("缺列即不通过", "没有任何序号为数字的行时不通过"), check, "每个编号行实际试验结果均为合格、视同或偏差认可")
 
@@ -774,10 +737,15 @@ def _region_scope(grid: Cells, rows: int, cols: int) -> ReadScope:
 
 
 def _read_fact(grid: Cells, row: int, col: int) -> Read[str] | Unread:
+    top, left = grid.anchor(row, col)
+    value = grid.text(top, left)
+    source = EvidenceSource(file_version_id=grid.carrier.file_version_id, kind="structure", locator=ExcelCell(sheet=grid.sheet.title, cell=ref(top, left)), excerpt=value[:500])
     reason = grid.unread_reason(row, col)
     if reason is not None:
-        return Unread(reason, grid.source(row, col))
-    return Read(grid.text(row, col), grid.source(row, col))
+        return Unread(reason, grid.carrier.translate_source(source, unread=True))
+    fact = grid.carrier.translate_fact(Read(value, source))
+    assert not isinstance(fact, MissingSlot)
+    return fact
 
 
 def _value_right_of(grid: Cells, label: tuple[int, int], width: int, known: frozenset[str]) -> Read[str] | Unread:
@@ -1133,7 +1101,7 @@ TOOLING_HEADER_HIT = 3
 TOOLING_HEADER_MAX_ROW = 120
 TOOLING_HEADER_MAX_COL = 80
 TOOLING_BLANK_STREAK = 6
-TOOLING_OBJECT_CONFIRM = ("有", "无")
+TOOLING_OBJECT_CONFIRM = InSetExpect(allowed=("有", "无"))
 _DIMENSION = re.compile(r"^\d+(\.\d+)?×\d+(\.\d+)?×\d+(\.\d+)?$")
 _BOUNDARY = set(" \t\r\n/\\-_—－:：,，;；()（）[]【】")
 
@@ -1439,14 +1407,8 @@ def tooling_object_confirm(doc: Original, batch: GroupContextInput) -> ClausePro
         if not checked:
             _no_process_rows(builder, sheet, grid, header, quotes)
             return
-        scope = ReadScope(total=1, checked=1, searched_sources=(grid.region(header.row, low, checked[-1], high),))
         for row in checked:
-            fact = _read_fact(grid, row, confirm_col)
-            label = f"实物确认（第{row}行）"
-            if isinstance(fact, Read) and written(fact.raw) and compact(fact.raw) not in TOOLING_OBJECT_CONFIRM:
-                builder.in_set(f"{sheet.title}:r{row}:实物确认", label, fact, TOOLING_OBJECT_CONFIRM, quotes=quotes, scope=scope)
-            else:
-                builder.filled(f"{sheet.title}:r{row}:实物确认", label, fact, quotes=quotes, scope=scope)
+            builder.in_set(f"{sheet.title}:r{row}:实物确认", "实物确认", _read_fact(grid, row, confirm_col), TOOLING_OBJECT_CONFIRM, quotes)
 
     return _tooling_report(doc, batch, "L10:6", quotes, "实物确认列", check, "各检查行的实物确认均为有或无")
 
@@ -1698,7 +1660,7 @@ DPVR_HEADER_ANCHORS: tuple[tuple[str, ...], ...] = (
     ("试验类型", "试验阶段", "测试阶段", "项目阶段"),
     ("实际试验结果", "结果判定", "判定结果", "判定结论", "检测结论", "结论", "试验结果", "判定"),
 )
-DPVR_PASS_RESULTS = frozenset({"符合", "通过", "合格", "p", "pass"})
+DPVR_PASS_RESULTS = InSetExpect(allowed=("符合", "通过", "合格", "P", "pass"), case_insensitive=True)
 DPVR_REPORT_NUMBER_LABELS = frozenset({"试验报告编号", "检测报告编号", "报告编号", "文件编号", "编号", "reportno", "reportnumber"})
 DPVR_REPORT_NUMBER_FIELDS = ("试验报告编号", "检测报告编号", "报告编号", "文件编号", "编号", "Report No", "No.")
 DPVR_TEST_TYPE_FIELDS = ("试验类型", "试验阶段", "测试阶段", "项目阶段", "Test type")
@@ -1804,15 +1766,7 @@ class Seen:
 
 
 def dedupe(items: Iterable[Seen]) -> list[Seen]:
-    kept: list[Seen] = []
-    keys: set[str] = set()
-    for item in items:
-        text = item.text.replace("\n", " ").replace("\r", " ").strip()
-        key = label_key(text)
-        if text and key and key not in keys:
-            keys.add(key)
-            kept.append(Seen(text, item.source))
-    return kept
+    return list(dict.fromkeys(item for item in items if item.text.strip()))
 
 
 @dataclass(frozen=True)
@@ -1829,8 +1783,8 @@ class Dpvr:
         try:
             with fitz.open(self.pdf) as document:
                 return "\n".join(page.get_text("text") for page in document)
-        except Exception:
-            return ""
+        except Exception as exc:
+            raise UnreadableOriginal("PDF 文字层读取失败，未能核实报告内容。", None) from exc
 
     def pdf_source(self, text: str) -> EvidenceSource:
         """Where a text read from the PDF stands: the page that holds it, or the whole file when no page text holds it."""
@@ -1857,55 +1811,166 @@ def open_dpvr(carrier: CarrierWorkbook) -> Dpvr:
     return Dpvr(carrier, dpvr_sheets(carrier), carrier.doc.path if carrier.source_format == "pdf" else None)
 
 
-def _find_right(grid: Cells, row: int, col: int, max_offset: int = 8) -> tuple[int, int] | None:
-    start = grid.bounds(row, col)[3] + 1
-    for offset in range(max_offset + 1):
-        target = start + offset
-        if target > grid.max_col:
+def field_values_at(grid: Cells, row: int, col: int, labels: Sequence[str]) -> Iterator[Read[str] | Unread]:
+    """Read the first field to the right and the contiguous values below this field label."""
+    right = grid.bounds(row, col)[3] + 1
+    for target in range(right, min(grid.max_col, right + 8) + 1):
+        if grid.filled(row, target) or grid.unread_reason(row, target):
+            fact = _read_fact(grid, row, target)
+            if isinstance(fact, Unread) or is_layered_value(fact.raw, labels):
+                yield fact
             break
-        if grid.filled(row, target):
-            return grid.anchor(row, target)
-    return None
+    blanks = 0
+    for below in range(grid.bounds(row, col)[2] + 1, min(grid.max_row, row + 20) + 1):
+        if not grid.filled(below, col) and not grid.unread_reason(below, col):
+            blanks += 1
+            if blanks >= 2:
+                break
+            continue
+        blanks = 0
+        fact = _read_fact(grid, below, col)
+        if isinstance(fact, Read) and not is_layered_value(fact.raw, labels):
+            break
+        yield fact
 
 
-def layered_values(report: Dpvr, labels: Sequence[str], *, keep_empty: bool = False) -> tuple[list[Seen], bool]:
-    """Values written beside (right of, or below) a label anywhere on the report sheets, else the ones the original PDF writes inline."""
-    seen: list[Seen] = []
-    empty_label = False
+def workbook_field_facts(report: Dpvr, labels: Sequence[str], *, keep_empty: bool = False, column_headers: Collection[PdfCell] = ()) -> list[Read[str] | Unread]:
+    facts: list[Read[str] | Unread] = []
     for sheet in report.sheets:
         grid = Cells(report.carrier, sheet)
         for row in range(1, min(grid.max_row, DPVR_CELL_ROWS) + 1):
             for col in range(1, min(grid.max_col, DPVR_CELL_COLS) + 1):
-                if grid.anchor(row, col) != (row, col) or not grid.filled(row, col):
+                if grid.anchor(row, col) != (row, col):
                     continue
                 text = grid.text(row, col)
-                if len(text.splitlines()) > 4 or len(text) > 160 or not matches_any_label(text, labels):
+                if not text or len(text.splitlines()) > 4 or len(text) > 160 or not matches_any_label(text, labels):
                     continue
-                before = len(seen)
-                right = _find_right(grid, row, col)
-                if right is not None and is_layered_value(grid.text(*right), labels):
-                    seen.append(Seen(grid.text(*right), grid.source(*right)))
-                blank = 0
-                for below in range(row + 1, min(grid.max_row, row + 20) + 1):
-                    value = grid.text(below, col)
-                    if not value:
-                        blank += 1
-                        if blank >= 2:
-                            break
-                        continue
-                    blank = 0
-                    if not is_layered_value(value, labels):
-                        break
-                    seen.append(Seen(value, grid.source(below, col)))
-                if keep_empty and len(seen) == before and is_label_only_cell(text, labels):
-                    empty_label = True
-    found = dedupe(seen)
-    if found or empty_label:
-        return found, empty_label
-    return pdf_field_values(report, labels), False
+                if column_headers and grid.source(row, col).locator in column_headers:
+                    continue
+                values = list(field_values_at(grid, row, col, labels))
+                if keep_empty and not values and is_label_only_cell(text, labels):
+                    # The adjacent blank is an original value only when its own cell can be read.
+                    right = grid.bounds(row, col)[3] + 1
+                    if grid.filled(row, right):
+                        below = grid.bounds(row, col)[2] + 1
+                        if not grid.filled(below, col):
+                            values.append(_read_fact(grid, below, col))
+                        else:
+                            values.append(Unread("判定字段右侧及下方均是其他字段，填写位置未核实。", grid.source(row, col)))
+                    else:
+                        values.append(_read_fact(grid, row, right))
+                facts.extend(values)
+    return list(dict.fromkeys(facts))
 
 
-def pdf_field_values(report: Dpvr, labels: Sequence[str]) -> list[Seen]:
+def layered_values(report: Dpvr, labels: Sequence[str]) -> list[Seen]:
+    values = [Seen(fact.raw, fact.source) for fact in workbook_field_facts(report, labels) if isinstance(fact, Read)]
+    return values or pdf_field_values(report, labels)
+
+
+def _pdf_header(value: object, aliases: Collection[str]) -> bool:
+    return any(label_key(line) in aliases for line in written(value).splitlines())
+
+
+def _pdf_column_cell(cells: Sequence[tuple[PdfCell, dict[str, Any]]], bounds: fitz.Rect, tolerance: float) -> tuple[PdfCell, dict[str, Any]] | None:
+    matches = []
+    for loc, cell in cells:
+        left, _, right, _ = cell["source"]["bbox"]
+        if abs(left - bounds.x0) <= tolerance and abs(right - bounds.x1) <= tolerance:
+            matches.append((loc, cell))
+    return matches[0] if len(matches) == 1 else None
+
+
+def pdf_summary_conclusions(report: Dpvr) -> tuple[list[Read[str] | Unread], dict[PdfCell, fitz.Rect]]:
+    """Bind numbered summary rows to the original serial and conclusion columns, including continued pages."""
+    facts: list[Read[str] | Unread] = []
+    headers: dict[PdfCell, fitz.Rect] = {}
+    if report.pdf is None:
+        return facts, headers
+    # Across pages the grid column index may change when an unrelated table ends.
+    # Continue only the same two physical columns with the next serial at the top of the next page.
+    serial_labels = {label_key(name) for name in DPVR_COLUMNS["序号"].aliases}
+    result_labels = {label_key(name) for name in DPVR_RESULT_FIELDS}
+    columns: tuple[fitz.Rect, fitz.Rect] | None = None
+    last_page = 0
+    last_serial = ""
+    for table in report.carrier.doc.snapshot.get("tables", ()):
+        page = table["page"]
+        if page != last_page + 1:
+            columns = None
+        tolerance = table["vector_boundary_tolerance"]
+        rows: dict[int, list[tuple[PdfCell, dict[str, Any]]]] = {}
+        for address, cell in table["cells"].items():
+            row, col = coordinate_to_tuple(address)
+            loc = PdfCell(page=page, row=row, column=col)
+            rows.setdefault(row, []).append((loc, cell))
+        for row, cells in sorted(rows.items()):
+            serial_heads = [c for _, c in cells if c["state"] == "known" and _pdf_header(c["value"], serial_labels)]
+            if serial_heads:
+                result_heads = [(loc, c) for loc, c in cells if c["state"] == "known" and _pdf_header(c["value"], result_labels)]
+                columns = None
+                last_serial = ""
+                if len(serial_heads) == 1 and len(result_heads) == 1:
+                    head, result = result_heads[0]
+                    headers[head] = fitz.Rect(result["source"]["bbox"])
+                    columns = fitz.Rect(serial_heads[0]["source"]["bbox"]), headers[head]
+                continue
+            if columns is None:
+                continue
+
+            serial_cell = _pdf_column_cell(cells, columns[0], tolerance)
+            serial = written(serial_cell[1]["value"]) if serial_cell and serial_cell[1]["state"] == "known" else ""
+            if row == 1 and (not serial.isdecimal() or not last_serial.isdecimal() or int(serial) != int(last_serial) + 1):
+                columns = None
+                continue
+            result_cell = _pdf_column_cell(cells, columns[1], tolerance)
+            if not serial_is_data(serial):
+                # A ruled section title or an empty numbered field is still inside the same table.
+                # A break in its column structure or another header ends the binding.
+                section = any(
+                    c["state"] == "known" and c["source"]["bbox"][0] <= min(col.x0 for col in columns) + tolerance and c["source"]["bbox"][2] >= max(col.x1 for col in columns) - tolerance
+                    for _, c in cells
+                )
+                empty_result = result_cell is not None and result_cell[1]["state"] == "known" and not written(result_cell[1]["value"])
+                if row == table["rows"] or not (section or serial_cell and empty_result):
+                    columns = None
+                continue
+            last_serial = serial
+            if result_cell is None:
+                facts.append(Unread(f"第{page}页第{row}行已识别序号，结论栏的原件位置未能核实"))
+                continue
+            loc, cell = result_cell
+            raw = written(cell["value"])
+            source = EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=loc, excerpt=raw[:500] if cell["state"] == "known" else "")
+            facts.append(Read(raw, source) if cell["state"] == "known" else Unread("汇总表的结果判定格未读清", source))
+        last_page = page
+    return facts, headers
+
+
+def conclusion_facts(report: Dpvr) -> list[Read[str] | Unread]:
+    facts, headers = pdf_summary_conclusions(report)
+    facts = list(dict.fromkeys((*facts, *workbook_field_facts(report, DPVR_RESULT_FIELDS, keep_empty=True, column_headers=headers))))
+    native = pdf_field_values(report, DPVR_RESULT_FIELDS, column_headers=headers)
+    if not native:
+        return facts
+    # A PDF table cell and a native text rectangle can describe the very same answer.
+    cell_bounds = {loc: bounds for (_, bounds), (loc, _) in native_pdf_cells(report.carrier.doc.snapshot).items()} if facts else {}
+    covered = []
+    for fact in facts:
+        if not isinstance(fact, Read) or not isinstance(loc := fact.source.locator, (PdfCell, PdfPage)):
+            continue
+        bounds = cell_bounds.get(loc) if isinstance(loc, PdfCell) else loc.region
+        if bounds:
+            covered.append((loc.page, fitz.Rect(bounds), fact.raw))
+    for item in native:
+        loc = item.source.locator
+        if isinstance(loc, PdfPage) and loc.region and any(page == loc.page and value == item.text and box.contains(fitz.Rect(loc.region)) for page, box, value in covered):
+            continue
+        facts.append(Read(item.text, item.source))
+    return facts
+
+
+def pdf_field_values(report: Dpvr, labels: Sequence[str], *, column_headers: Mapping[PdfCell, fitz.Rect] | None = None) -> list[Seen]:
     """Bind a label to the value on the original PDF: an inline ``label：value`` line, or the text block to the right on the same row."""
     if report.pdf is None:
         return []
@@ -1917,13 +1982,21 @@ def pdf_field_values(report: Dpvr, labels: Sequence[str]) -> list[Seen]:
                 text = page.get_text(sort=True)
                 if not matches_any_label(text, labels):
                     continue
-                for line in text.splitlines():
-                    match = inline.fullmatch(line)
-                    if match:
-                        values.append(Seen(match[1], report.pdf_source(match[1])))
+                inline_boxes = [box for loc, box in (column_headers or {}).items() if loc.page == page.number + 1]
+                for block in page.get_text("dict", flags=fitz.TEXTFLAGS_TEXT)["blocks"]:
+                    for line in block.get("lines", ()):
+                        match = inline.fullmatch("".join(span["text"] for span in line["spans"]))
+                        if match:
+                            box = fitz.Rect(line["bbox"])
+                            locator = PdfPage(page=page.number + 1, region=(box.x0, box.y0, box.x1, box.y1))
+                            source = EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=locator, excerpt=match[1][:500])
+                            values.append(Seen(match[1], source))
+                            inline_boxes.append(box)
                 words = page.get_text("words")
                 for label in labels:
                     for anchor in page.search_for(label):
+                        if any(box.contains(anchor) for box in inline_boxes):
+                            continue
                         groups: dict[tuple[int, int], list[Any]] = {}
                         for word in words:
                             if word[0] < anchor.x1 + 2 or min(word[3], anchor.y1) <= max(word[1], anchor.y0):
@@ -1933,9 +2006,14 @@ def pdf_field_values(report: Dpvr, labels: Sequence[str]) -> list[Seen]:
                         if candidates:
                             value = " ".join(word[4] for word in sorted(candidates[0], key=lambda word: word[0]))
                             if is_layered_value(value, labels):
-                                values.append(Seen(value, report.pdf_source(value)))
-    except Exception:
-        return []
+                                words_at_value = candidates[0]
+                                box = fitz.Rect(words_at_value[0][:4])
+                                for word in words_at_value[1:]:
+                                    box |= fitz.Rect(word[:4])
+                                locator = PdfPage(page=page.number + 1, region=(box.x0, box.y0, box.x1, box.y1))
+                                values.append(Seen(value, EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=locator, excerpt=value[:500])))
+    except Exception as exc:
+        raise UnreadableOriginal("PDF 字段读取失败，未能核实全部原件位置。", None) from exc
     return dedupe(values)
 
 
@@ -2033,24 +2111,14 @@ def dpvr_report_number(doc: Original, batch: GroupContextInput) -> ClauseProof |
     return _dpvr_report(doc, batch, "L03:1", quotes, "报告编号已填写", build)
 
 
-def _is_pass_result(value: object) -> bool:
-    return "".join(str(value or "").split()).lower() in DPVR_PASS_RESULTS
-
-
 def dpvr_results(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     quotes = ("内容去除空格后须与“符合”“通过”“合格”“P”“pass”之一完全一致", "字段名所在单元格右侧和下方都没有内容的判定或结论视为空，不通过", "判定、结论和试验项目行都找不到时不通过")
 
     def build(builder: Builder, report: Dpvr) -> None:
-        values, empty_label = layered_values(report, DPVR_RESULT_FIELDS, keep_empty=True)
-        if values or empty_label:
-            for index, item in enumerate(values, 1):
-                if _is_pass_result(item.text):
-                    builder.witness(item.source)
-                else:
-                    builder.violation(f"result:{index}", "判定或结论须为符合、通过、合格、P、pass之一", f"读到的判定或结论为“{item.text}”", (item.source,), quotes=quotes)
-            if empty_label:
-                where = report.carrier.fallback_source()
-                builder.violation("result:empty", "判定或结论字段须有内容", "结果判定字段右侧和下方都没有内容", (where,), quotes=quotes, scope=ReadScope(total=1, checked=1, searched_sources=(where,)))
+        facts = conclusion_facts(report)
+        if facts:
+            for index, fact in enumerate(facts, 1):
+                builder.in_set(f"result:{index}", "判定或结论", fact, DPVR_PASS_RESULTS, quotes)
             return
         rows, scope = dpvr_rows(report, ("序号", "实际试验结果"))
         if not rows:
@@ -2058,12 +2126,7 @@ def dpvr_results(doc: Original, batch: GroupContextInput) -> ClauseProof | Prepa
             return
         builder.add_scope(scope)
         for sheet, row in rows:
-            fact = row.fields["实际试验结果"]
-            label = f"实际试验结果（第{row.row_index}行）"
-            if isinstance(fact, Read) and not is_blank(fact.raw):
-                builder.in_set(f"result:{sheet.title}:r{row.row_index}", label, fact, tuple(sorted(DPVR_PASS_RESULTS)), case_insensitive=True, quotes=quotes)
-            else:
-                builder.filled(f"result:{sheet.title}:r{row.row_index}", label, fact, quotes=quotes)
+            builder.in_set(f"result:{sheet.title}:r{row.row_index}", "判定或结论", row.fields["实际试验结果"], DPVR_PASS_RESULTS, quotes)
 
     return _dpvr_report(doc, batch, "L03:2", quotes, "判定或结论均为符合、通过、合格、P或pass", build)
 
@@ -2072,7 +2135,7 @@ def dpvr_test_type(doc: Original, batch: GroupContextInput) -> ClauseProof | Pre
     quotes = ("去除空格后须为“DV”“PV”“DV测试”“DV阶段”“PV测试”“PV阶段”之一", "找不到该字段或没有试验项目行时不通过")
 
     def build(builder: Builder, report: Dpvr) -> None:
-        values = pdf_test_types(report) or layered_values(report, DPVR_TEST_TYPE_FIELDS)[0]
+        values = pdf_test_types(report) or layered_values(report, DPVR_TEST_TYPE_FIELDS)
         if values:
             for index, item in enumerate(values, 1):
                 if DPVR_TEST_TYPES.get("".join(item.text.split()).upper()):
@@ -2108,40 +2171,32 @@ def dpvr_sample_quantity(doc: Original, batch: GroupContextInput) -> ClauseProof
     quotes = ("只写字段名，或只有“详见/参见/说明/备注/附件/附页/同上”等说明文字而不含数字，均视为空", "找不到这些字段即不通过")
 
     def build(builder: Builder, report: Dpvr) -> None:
-        values, _ = layered_values(report, DPVR_SAMPLE_FIELDS)
-        if values:
-            for index, item in enumerate(values, 1):
-                if _valid_sample_quantity(item.text):
-                    builder.witness(item.source)
-                else:
-                    builder.violation(f"sample:{index}", "须写明样品数量", f"读到的样品数量为“{item.text}”，只有字段名或说明文字", (item.source,), quotes=quotes)
-            return
-        if not report.sheets:
-            _no_report_rows(builder, report, "样品数量", quotes)
-            return
-        for sheet in report.sheets:
-            rows, scope = dpvr_rows(Dpvr(report.carrier, (sheet,), report.pdf), ("序号", "试验样本描述", "数量"))
-            if not rows:
-                where = report.carrier.fallback_source()
-                builder.violation(
-                    f"sample:{sheet.title}",
-                    "报告须有样品数量字段或带样品数量列的试验项目行",
-                    f"工作表“{sheet.title}”没有样品数量字段，也没有带样品数量列的试验项目行",
-                    (where,),
-                    quotes=quotes,
-                    scope=ReadScope(total=1, checked=1, searched_sources=(where,)),
-                )
-                continue
+        rows, scope = dpvr_rows(report, ("序号", "试验样本描述", "数量"))
+        numbered_sources: set[EvidenceSource] = set()
+        for sheet, row in rows:
+            for role in ("试验样本描述", "数量"):
+                fact = row.fields[role]
+                if isinstance(fact, MissingSlot):
+                    continue
+                if fact.source is not None:
+                    numbered_sources.add(fact.source)
+                label = f"{role}（第{row.row_index}行）"
+                base = f"sample:{sheet.title}:r{row.row_index}"
+                if builder.filled(base, label, fact, tokens=SLASH_NA, quotes=quotes) and isinstance(fact, Read) and not _valid_sample_quantity(fact.raw):
+                    builder.violation(base, "须写明样品数量", f"{label}为“{written(fact.raw)}”，只有字段名或说明文字", (fact.source,), quotes=quotes)
+                break
+        if rows:
             builder.add_scope(scope)
-            for _, row in rows:
-                for role in ("试验样本描述", "数量"):
-                    fact = row.fields[role]
-                    if isinstance(fact, MissingSlot):
-                        continue
-                    label = f"{role}（第{row.row_index}行）"
-                    if builder.filled(f"sample:{sheet.title}:r{row.row_index}", label, fact, tokens=SLASH_NA, quotes=quotes) and isinstance(fact, Read) and not _valid_sample_quantity(fact.raw):
-                        builder.violation(f"sample:{sheet.title}:r{row.row_index}:value", "须写明样品数量", f"{label}为“{written(fact.raw)}”，只有字段名或说明文字", (fact.source,), quotes=quotes)
-                    break
+        values = layered_values(report, DPVR_SAMPLE_FIELDS)
+        for index, item in enumerate(values, 1):
+            if item.source in numbered_sources:
+                continue
+            if _valid_sample_quantity(item.text):
+                builder.witness(item.source)
+            else:
+                builder.violation(f"sample:{index}", "须写明样品数量", f"读到的样品数量为“{item.text}”，只有字段名或说明文字", (item.source,), quotes=quotes)
+        if not (values or numbered_sources or builder.outcomes):
+            _no_report_rows(builder, report, "样品数量", quotes)
 
     return _dpvr_report(doc, batch, "L03:6", quotes, "样品数量已填写", build)
 

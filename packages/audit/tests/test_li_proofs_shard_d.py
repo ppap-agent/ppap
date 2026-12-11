@@ -38,7 +38,9 @@ def run_file(leaf: str, number: int, path: Path) -> AuditResultItem:
     )
     item = clause(Original("target", path), batch)
     if item.proof is not None:
-        checked = ProofChecker.verify_clause_proof(item.proof, target_version="target", allowed_versions={"target"}, rule_text=row["rule_to_check"], text_reader=_proof_text_reader({"target": path}))
+        checked = ProofChecker.verify_clause_proof(
+            item.proof, target_version="target", allowed_versions={"target"}, rule_text=row["rule_to_check"], text_reader=_proof_text_reader({"target": path}), field_criteria=clause.field_criteria
+        )
         assert checked.ok, (item.status, item.suggestions, checked.errors)
     return item
 
@@ -241,6 +243,14 @@ def test_issue_deadline_dates_follow_the_stated_formats():
     assert counts == {"2099/12/31": 1, "2099-1-5": 1, "2099.01.05": 1, "2099年1月5日": 1, "2099/13/40": 0, "XXXX/XX/XX": 0}
 
 
+@pytest.mark.parametrize(("value", "expected"), [("Yes:", "NG"), ("Ｙｅｓ", "NG"), (" y E S ", "PASS")])
+def test_issue_risk_evaluates_the_frozen_choice_over_the_whole_cell(tmp_path, value, expected):
+    result = run("L15", 4, issues(rows=(("装配异响", "更换", "2099/12/31", "张三", value),)), tmp_path)
+    assert result.status == expected
+    assert len(result.proof.target_checks) == 1
+    assert result.proof.target_checks[0].accepts(value) == (expected == "PASS")
+
+
 # ── L16 零部件年度试验要求 ─────────────────────────────────────────────────────────────────────
 
 
@@ -261,6 +271,26 @@ def annual(rows: dict[int, list[object]] | None = None, **fields: object) -> Wor
             sheet.cell(row, column, value)
     sheet["A21"] = "签署栏"
     return workbook
+
+
+@pytest.mark.parametrize(
+    ("item", "frequency", "expected"),
+    [("盐雾", "每年：", "NG"), ("禁限用：", "每年", "PASS"), ("ｅｌｖ试验", "每年", "PASS"), ("ELV 试验", "每 两 年", "PASS")],
+)
+def test_annual_frequency_selects_the_frozen_requirement_for_the_exact_item(tmp_path, item, frequency, expected):
+    result = run("L16", 2, annual({11: [1, item, "48h", "GB", 3, frequency]}), tmp_path)
+    assert result.status == expected
+    (check,) = result.proof.target_checks
+    assert check.locator.cell == "F11"
+    assert check.accepts(frequency) == (expected == "PASS")
+
+
+def test_annual_quality_level_uses_the_full_cell_as_evidence(tmp_path):
+    result = run("L16", 1, annual(level="关键件："), tmp_path)
+    assert result.status == "NG"
+    (check,) = result.proof.target_checks
+    assert check.locator.cell == "E8"
+    assert check.accepts("关 键 件") and not check.accepts("关键件：")
 
 
 @pytest.mark.parametrize("number", range(1, 7))
@@ -303,6 +333,7 @@ def test_annual_unread_frequency_is_not_a_missing_row(tmp_path, second_frequency
 
     assert item.status == status
     assert item.proof is not None
+    assert any(check.locator.cell == "F11" and check.accepts("每年") for check in item.proof.target_checks)
     points = item.proof.proof_points()
     assert any(p.kind == "unread_gap" and any(getattr(s.locator, "cell", None) == "F11" for s in p.sources) for p in points)
     assert not any(p.kind == "scope_defect" for p in points)

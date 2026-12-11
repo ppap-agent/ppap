@@ -14,9 +14,10 @@ import fitz
 import pytest
 from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
-from audit.checker_lib.li.proof_shard_b import frozen_rule
+from audit.clauses import rebind_clause
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
+from audit.presets import preset_clause_text
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from documents.contracts import ConversionArtifact
 from documents.original import Original
@@ -40,14 +41,16 @@ def clause_of(leaf: str, number: int):
 
 def run(clause, path: Path, *, rule_text: str | None = None) -> AuditResultItem:
     """Run one clause on one file and hold its proof to the host's checks."""
-    text = rule_text or frozen_rule(clause.identifier)
+    text = rule_text or preset_clause_text("理想", clause.identifier)
     batch = GroupContextInput(
         by_audit_id={"target": AuditInput(audit_id="target", file_url=str(path))},
         rules_by_id={"target": RuleInput(rule_id="rules", type="li", rules=[{"id": clause.identifier, "rule_to_check": text}])},
     )
     item = clause(Original("target", path), batch)
     if item.proof is not None:
-        checked = ProofChecker.verify_clause_proof(item.proof, target_version="target", allowed_versions={"target"}, rule_text=text, text_reader=_proof_text_reader({"target": path}))
+        checked = ProofChecker.verify_clause_proof(
+            item.proof, target_version="target", allowed_versions={"target"}, rule_text=text, text_reader=_proof_text_reader({"target": path}), field_criteria=clause.field_criteria
+        )
         assert checked.ok, checked.errors
     return item
 
@@ -229,7 +232,16 @@ def test_a_vertically_merged_plan_cell_counts_for_every_row_it_covers(tmp_path):
 
 @pytest.mark.parametrize(
     ("test_type", "state", "expected"),
-    [("PV", "手工件", "NG"), ("pv", "硬模件", "PASS"), (" PV ", " 硬 模件 ", "PASS"), ("PV试验", "手工件", "PASS"), ("DV", "手工件", "PASS"), ("PV", None, "NG")],
+    [
+        ("PV", "手工件", "NG"),
+        ("pv", "硬模件", "PASS"),
+        (" PV ", " 硬 模件 ", "PASS"),
+        ("PV试验", "手工件", "PASS"),
+        ("DV", "手工件", "PASS"),
+        ("PV", None, "NG"),
+        ("PV", "硬模件：", "NG"),
+        ("PV：", "手工件", "PASS"),
+    ],
 )
 def test_dvp_pv_rows_must_be_hard_tooling(tmp_path, test_type, state, expected):
     item = check(tmp_path, dvp([dvp_row(试验类型=test_type, 状态=state)]), "L02", 3)
@@ -264,7 +276,9 @@ def test_dvp_actual_dates_are_filled_and_in_order(tmp_path, start, end, expected
     assert item.status == expected, item.suggestions
 
 
-@pytest.mark.parametrize(("result", "expected"), [("合格", "PASS"), ("视同", "PASS"), ("偏差认可", "PASS"), (" 合 格 ", "PASS"), ("合格（见报告）", "NG"), ("不合格", "NG"), (None, "NG")])
+@pytest.mark.parametrize(
+    ("result", "expected"), [("合格", "PASS"), ("视同", "PASS"), ("偏差认可", "PASS"), (" 合 格 ", "PASS"), ("合格（见报告）", "NG"), ("合格：", "NG"), ("不合格", "NG"), (None, "NG")]
+)
 def test_dvp_actual_result_is_one_of_three_words(tmp_path, result, expected):
     item = check(tmp_path, dvp([dvp_row(实际试验结果=result)]), "L02", 6)
 
@@ -368,6 +382,7 @@ def dpvr(result_text: object = "合格", *, number: object = "R-001", test_type:
     [
         ("不符合", "NG"),
         ("基本符合", "NG"),
+        ("pass:", "NG"),
         ("检验合格，详见附件", "NG"),
         ("F", "NG"),
         (None, "NG"),
@@ -393,6 +408,44 @@ def test_dpvr_empty_labelled_conclusion_is_not_ignored(tmp_path):
     sheet["A3"] = "结论"
 
     assert check(tmp_path, workbook, "L03", 2).status == "NG"
+
+
+def test_every_labelled_conclusion_keeps_its_own_value_and_cell(tmp_path):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "检测报告"
+    sheet["A1"], sheet["B1"] = "判定结论", "pass"
+    sheet["A3"], sheet["B3"] = "判定结论", "pass:"
+
+    item = check(tmp_path, workbook, "L03", 2)
+
+    assert item.status == "NG"
+    assert item.proof is not None
+    assert {check.locator.cell for check in item.proof.target_checks} == {"B1", "B3"}
+    assert [point.source.locator.cell for point in item.proof.proof_points()] == ["B3"]
+
+
+@pytest.mark.parametrize("alias", [None, "round:inspection"])
+@pytest.mark.parametrize("unread", ["=1", "#VALUE!"])
+def test_conclusion_keeps_each_unread_cell_alongside_an_independent_defect(tmp_path, alias, unread):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "检测报告"
+    sheet["A1"], sheet["B1"] = "判定结论", unread
+    sheet["A4"], sheet["B4"] = "判定结论", "F"
+    path = tmp_path / "conclusions.xlsx"
+    book.save(path)
+    declared = clause_of("L03", 2)
+    active = rebind_clause(declared, alias) if alias else declared
+    text = "本轮只接受条文列明的结论。"
+    item = run(active, path, rule_text=text)
+
+    assert item.status == "NG"
+    gap, defect = item.proof.proof_points()
+    assert gap.kind == "unread_gap" and [s.locator.cell for s in gap.sources] == ["B1"]
+    assert defect.kind == "target_defect" and defect.source.locator.cell == "B4" and defect.actual == "F"
+    assert defect.rule_quote == text
+    assert [point.locator.cell for point in item.proof.target_checks] == ["B1", "B4"]
 
 
 def test_dpvr_labelled_conclusion_beside_its_label_passes(tmp_path):
@@ -455,7 +508,7 @@ def test_dpvr_phase_picture_columns_need_anchored_pictures(tmp_path, with_pictur
     assert check(tmp_path, workbook, "L03", 5).status == ("PASS" if with_picture else "NG")
 
 
-@pytest.mark.parametrize(("quantity", "expected"), [("5", "PASS"), ("样品数量", "NG"), ("详见附件", "NG"), ("3套（详见附件）", "PASS"), (None, "NG"), ("/", "NG")])
+@pytest.mark.parametrize(("quantity", "expected"), [("5", "PASS"), ("样品数量", "NG"), ("详见附件", "NG"), ("3套（详见附件）", "PASS"), (None, "NG"), ("/", "NG"), ("NA", "NG")])
 def test_dpvr_sample_quantity_is_a_quantity(tmp_path, quantity, expected):
     workbook = Workbook()
     sheet = workbook.active
@@ -466,6 +519,20 @@ def test_dpvr_sample_quantity_is_a_quantity(tmp_path, quantity, expected):
     item = check(tmp_path, workbook, "L03", 6)
 
     assert item.status == expected, item.suggestions
+
+
+def test_dpvr_checks_a_blank_numbered_row_even_with_a_written_quantity(tmp_path):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "试验报告"
+    sheet.append(["序号", "试验报告编号", "样品数量"])
+    sheet.append([1, "R-001", "5"])
+    sheet.append([2, "R-002", None])
+
+    item = check(tmp_path, workbook, "L03", 6)
+
+    assert item.status == "NG"
+    assert item.proof.proof_points()[0].source.locator.cell == "C3"
 
 
 def test_dpvr_sample_quantity_beside_its_label_passes(tmp_path):
@@ -495,6 +562,127 @@ def test_dpvr_workbook_without_pictures_has_no_seal(tmp_path):
 def dpvr_pdf(tmp_path: Path, text: str, converted: dict[str, Any], workbook: Workbook | None = None) -> Path:
     converted["workbook"] = lambda: workbook if workbook is not None else dpvr()
     return pdf_with_text(tmp_path / "report.pdf", text)
+
+
+def test_pdf_conclusions_keep_their_page_and_their_original_value(tmp_path, converted):
+    converted["workbook"] = Workbook
+    path = tmp_path / "conclusions.pdf"
+    with fitz.open() as document:
+        for value in ("pass", "pass:", "pass"):
+            page = document.new_page()
+            page.insert_text((40, 60), f"Conclusion: {value}")
+        document.save(path)
+
+    item = run(clause_of("L03", 2), path)
+
+    assert item.status == "NG"
+    assert [point.source.locator.page for point in item.proof.proof_points()] == [2]
+    assert [point.locator.page for point in item.proof.target_checks] == [1, 2, 3]
+    assert all(point.locator.region for point in item.proof.target_checks)
+
+
+@pytest.mark.parametrize("alias", [None, "round:inspection"])
+def test_conclusions_include_native_pages_and_count_the_original_table_cell_once(tmp_path, converted, native_table_pdf, alias):
+    def table():
+        book = Workbook()
+        book.active.title = "检测报告"
+        book.active.append(["Conclusion", "pass"])
+        return book
+
+    first_page = tmp_path / "table.pdf"
+    converted["workbook"] = table
+    converted["cell_regions"] = {0: native_table_pdf(first_page, table().active.values)}
+    path = tmp_path / "conclusions.pdf"
+    with fitz.open(first_page) as pdf:
+        for value in ("F", "pass"):
+            pdf.new_page().insert_text((40, 60), f"Conclusion: {value}")
+        pdf.save(path)
+
+    declared = clause_of("L03", 2)
+    active = rebind_clause(declared, alias) if alias else declared
+    text = "本轮逐一审核每处试验结论。"
+    item = run(active, path, rule_text=text)
+
+    assert item.status == "NG"
+    (defect,) = item.proof.proof_points()
+    assert defect.source.locator.page == 2 and defect.actual == "F" and defect.rule_quote == text
+    assert [point.locator.page for point in item.proof.target_checks] == [1, 2, 3]
+    first = item.proof.target_checks[0].locator
+    assert (first.kind, first.row, first.column) == ("pdf_cell", 1, 2)
+
+
+@pytest.mark.parametrize("alias", [None, "round:inspection"])
+def test_pdf_conclusion_column_follows_numbered_rows_and_excludes_its_neighbor(tmp_path, converted, native_table_pdf, alias):
+    rows = [["序号", "结果判定", "相邻字段"], [1, "pass", "F"], [2, "F", "pass"]]
+
+    def table():
+        book = Workbook()
+        book.active.title = "检测报告"
+        for row in rows:
+            book.active.append(row)
+        return book
+
+    path = tmp_path / "report.pdf"
+    converted["workbook"] = table
+    with fitz.open() as report:
+        for index, data in enumerate((rows, [[3, "pass", "F"]], [[1, "F", "F"]])):
+            part = tmp_path / f"part-{index}.pdf"
+            regions = native_table_pdf(part, data)
+            if index == 0:
+                converted["cell_regions"] = {0: regions}
+            with fitz.open(part) as section:
+                report.insert_pdf(section)
+        report.save(path)
+
+    declared = clause_of("L03", 2)
+    active = rebind_clause(declared, alias) if alias else declared
+    item = run(active, path, rule_text="本轮汇总表的每个结论须符合客户要求。")
+
+    assert item.status == "NG"
+    (defect,) = item.proof.proof_points()
+    assert (defect.source.locator.page, defect.source.locator.row, defect.source.locator.column) == (1, 3, 2)
+    assert [tuple(getattr(point.locator, key) for key in ("page", "row", "column")) for point in item.proof.target_checks] == [(1, 2, 2), (1, 3, 2), (2, 1, 2)]
+
+
+def test_pdf_conclusion_column_survives_a_merged_section_title_and_ends_at_new_headers(tmp_path, converted):
+    converted["workbook"] = Workbook
+    path = tmp_path / "sections.pdf"
+    rows = [("No", "Conclusion"), ("1", "pass"), ("Section B",), ("2", "F"), ("No", "Reference"), ("1", "F")]
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        for index in range(len(rows) + 1):
+            y = 40 + 30 * index
+            page.draw_line((40, y), (240, y))
+        for x in (40, 240):
+            page.draw_line((x, 40), (x, 220))
+        page.draw_line((140, 40), (140, 100))
+        page.draw_line((140, 130), (140, 220))
+        for r, values in enumerate(rows):
+            for c, value in enumerate(values):
+                page.insert_text((45 + 100 * c, 60 + 30 * r), value)
+        pdf.save(path)
+
+    item = run(clause_of("L03", 2), path)
+
+    assert item.status == "NG"
+    assert [(point.locator.row, point.locator.column) for point in item.proof.target_checks] == [(2, 2), (4, 2)]
+    (defect,) = item.proof.proof_points()
+    assert defect.source.locator.row == 4 and defect.actual == "F"
+
+
+def test_pdf_field_read_failure_cannot_become_a_supplier_defect(tmp_path, converted, monkeypatch):
+    converted["workbook"] = Workbook
+    path = tmp_path / "unread.pdf"
+    with fitz.open() as document:
+        document.new_page().insert_text((40, 60), "Conclusion: pass")
+        document.save(path)
+
+    def failed_search(*args, **kwargs):
+        raise RuntimeError("PDF field search failed")
+
+    monkeypatch.setattr(fitz.Page, "search_for", failed_search)
+    item = run(clause_of("L03", 2), path)
+    assert item.status == "ERR" and item.proof is None
 
 
 def test_dpvr_pdf_part_or_order_number_is_not_a_report_number(tmp_path, converted, native_table_pdf):
@@ -1008,7 +1196,7 @@ def test_a_missing_signature_label_is_ng(tmp_path):
     assert item.status == "NG" and "审核" in item.suggestions
 
 
-@pytest.mark.parametrize(("value", "expected"), [("有", "PASS"), ("无", "PASS"), (" 有 ", "PASS"), ("是", "NG"), ("有（见图）", "NG"), (None, "NG")])
+@pytest.mark.parametrize(("value", "expected"), [("有", "PASS"), ("无", "PASS"), (" 有 ", "PASS"), ("有：", "NG"), ("是", "NG"), ("有（见图）", "NG"), (None, "NG")])
 def test_tooling_object_confirmation_is_yes_or_no(tmp_path, value, expected):
     item = check(tmp_path, tooling([tooling_row(**{"实物确认(有/无)": value})]), "L10", 6)
 

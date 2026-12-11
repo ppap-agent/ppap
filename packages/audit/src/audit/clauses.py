@@ -16,28 +16,25 @@ from documents.original import Original
 from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, ExecutionDiagnostic, GroupContextInput, UnavailableSourceError, proof_result_fields
 from audit.engine.rule_engine.context import ReadAbort, unable
 from audit.engine.rule_engine.contracts import Decision
+from audit.presets import preset_clause_text
 from audit.proofs import BoundsCriterion, ClauseProof, FieldCriterion, SupplyDefect, Undetermined, UnreadGap, Violated
 
 logger = logging.getLogger(__name__)
 _ACTIVE_CLAUSE_ID: ContextVar[str | None] = ContextVar("ppap_active_clause_id", default=None)
 
 
-def active_clause_id() -> str | None:
-    return _ACTIVE_CLAUSE_ID.get()
-
-
-def clause_rule_text(doc: Original, batch: GroupContextInput, default: str = "", *, clause_id: str | None = None) -> str:
-    """Frozen rule_to_check for the active clause invocation, falling back to ``default`` in standalone calls."""
-    active = _ACTIVE_CLAUSE_ID.get()
-    candidates = tuple(dict.fromkeys(c for c in (active, clause_id) if c))
-    rule_input = batch.rules_by_id.get(doc.file_version_id)
-    if candidates and rule_input is not None:
-        for target_clause in candidates:
-            for row in rule_input.rules:
-                if str(row.get("id") or "") == target_clause:
-                    text = str(row.get("rule_to_check") or "").strip()
-                    if text:
-                        return text
+def clause_rule_text(doc: Original, batch: GroupContextInput, default: str = "", *, clause_id: str | None = None, customer: str | None = None) -> str:
+    """Read the active clause in this round. A standalone checker can use its packaged preset."""
+    active = _ACTIVE_CLAUSE_ID.get() or clause_id
+    if active and batch.rules_by_id:
+        rule_input = batch.rules_by_id.get(doc.file_version_id)
+        rows = rule_input.rules if rule_input is not None else ()
+        for row in rows:
+            if row.get("id") == active and (text := str(row.get("rule_to_check") or "").strip()):
+                return text
+        raise ClauseReadError(f"本轮冻结条文缺少 {active} 的审核内容", None)
+    if customer and (preset_id := clause_id or active):
+        return preset_clause_text(customer, preset_id)
     return default
 
 
