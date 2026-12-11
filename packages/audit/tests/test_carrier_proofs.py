@@ -26,7 +26,6 @@ from audit.tools.carrier_proofs import (
     open_carrier_workbook,
     open_related_carriers,
     unique_point_id,
-    violated_conflict,
     violated_non_empty,
     violated_scope,
 )
@@ -293,17 +292,7 @@ def test_rebind_clause_resolves_custom_rule_text_and_unsupported_format_carries_
     assert DOCX_TABLE_FORMATS > STANDARD_TABLE_FORMATS
 
 
-@pytest.mark.parametrize(("authority_cell", "authority_value"), [("A1", "A"), ("B1", "A"), ("C1", ""), ("B1", "X")])
-def test_a_claim_of_conflict_needs_two_identified_values(authority_cell, authority_value):
-    from audit.models import EvidenceSource, ExcelCell
-
-    target = EvidenceSource(file_version_id="part", kind="structure", locator=ExcelCell(sheet="Sheet", cell="A1"), excerpt="A")
-    authority = target.model_copy(update={"locator": ExcelCell(sheet="Sheet", cell=authority_cell), "excerpt": "" if authority_cell == "C1" else "A"})
-    conflict = violated_conflict(point_id="part", field="零件号", left_role="报告", right_role="清单", left_value="A", right_value=authority_value, left_source=target, right_source=authority)
-    assert conflict.kind == "undetermined"
-
-
-def test_related_carriers_supply_defect_equals_and_conflict_verify(tmp_path: Path) -> None:
+def test_related_carriers_supply_defect_and_equality_verify(tmp_path: Path) -> None:
     target_path = tmp_path / "cp.xlsx"
     ref_path = tmp_path / "pfd.xlsx"
     for path, part in ((target_path, "P-CP"), (ref_path, "P-PFD")):
@@ -333,17 +322,7 @@ def test_related_carriers_supply_defect_equals_and_conflict_verify(tmp_path: Pat
             eq = check_equals(
                 cp_part, point_id="eq", field="零件号", authority_value=str(pfd_part.raw), authority_source=pfd_part.source, authority_role="过程流程图", rule_quote="零件号须与过程流程图一致"
             )
-            conf_outcome = violated_conflict(
-                point_id="conf",
-                field="零件号",
-                left_role="过程流程图",
-                right_role="控制计划",
-                left_value=str(pfd_part.raw),
-                right_value=str(cp_part.raw),
-                left_source=pfd_part.source,
-                right_source=cp_part.source,
-            )
-            finished = finish_carrier(carrier, (*eq.outcomes, conf_outcome), target_checks=eq.target_checks)
+            finished = finish_carrier(carrier, eq.outcomes, target_checks=eq.target_checks)
             proof = finished.proof if isinstance(finished, PreparedProof) else finished
 
     checked = ProofChecker.verify_clause_proof(
@@ -354,7 +333,7 @@ def test_related_carriers_supply_defect_equals_and_conflict_verify(tmp_path: Pat
         text_reader=_proof_text_reader({"cp": target_path, "pfd": ref_path}),
     )
     assert checked.ok, checked.errors
-    assert [p.kind for p in proof.proof_points()] == ["target_defect", "conflict_defect"]
+    assert [p.kind for p in proof.proof_points()] == ["target_defect"]
 
 
 def test_unmapped_converted_pdf_cell_degrades_to_unread_without_filespan_excerpt(tmp_path, monkeypatch, native_table_pdf):

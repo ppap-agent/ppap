@@ -16,6 +16,7 @@ from audit.checker_lib.nio.proof_shard_c import (
     cross_witnesses,
     file_source,
     find_label,
+    flow_legend_cell,
     flow_process_names,
     header_problem,
     named_sheets,
@@ -146,14 +147,14 @@ def _operation_rows(proof: Proof, *, legends: bool) -> ClauseProof | PreparedPro
         elif not process.present() or row.row_index in parents:
             proof.met(process.source)
         elif legends:
-            symbols = tuple(value for label in PFD_LEGENDS if (value := result_cell(row.fields[label])) is not None)
+            symbols = tuple(value for label in PFD_LEGENDS if (value := flow_legend_cell(proof.carrier, row.fields[label], row.row_index)) is not None)
             witness = next((value for value in symbols if value.present()), None)
             if witness is not None:
                 proof.met(process.source, witness.source)
             elif any(value.unread for value in symbols):
                 proof.gap("工序图例无法确认", process.source, *(value.source for value in symbols if value.unread))
             else:
-                proof.miss("工序名称存在，但制造、运输、存储、检验、返工、报废均为空", process.source, *(value.source for value in symbols))
+                proof.miss("制造、运输、存储、检验、返工、报废六栏均未标出本行工序图例", process.source, *(value.source for value in symbols))
         else:
             description = result_cell(row.fields["操作描述"])
             assert description is not None
