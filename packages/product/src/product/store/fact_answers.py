@@ -45,11 +45,18 @@ def _machine(conn, round_id):
 _QUESTION_PUBLIC_KEYS = ("file_version_id", "field", "prompt", "answer_type", "locator", "merge_scope")
 
 
+def _can_confirm(finding):
+    if finding["status"] == "UNABLE":
+        return True
+    semantic = finding["locator"].get("semantic") or {}
+    return finding["status"] == "NG" and semantic.get("diagnostic_schema_version") == "2" and bool(semantic.get("clause_proof"))
+
+
 def _questions(findings, versions):
     questions = {}
     ambiguous = set()
     for finding in findings:
-        if finding["status"] != "UNABLE":
+        if not _can_confirm(finding):
             continue
         location = finding["locator"]
         version, clause = location.get("file_version_id"), location.get("rule_item_id")
@@ -173,7 +180,7 @@ def _pass_witnesses(used: list[dict], semantic: dict, target_version: str) -> li
 def _recompute(findings, question, answers, *, allowed_versions: set[str] | None = None):
     results = []
     for finding in findings:
-        if finding["item_key"] not in question["item_keys"] or finding["status"] != "UNABLE":
+        if finding["item_key"] not in question["item_keys"] or not _can_confirm(finding):
             continue
         selected = [answer for answer in answers if answer["file_version_id"] == question["file_version_id"]]
         semantic = finding["locator"].get("semantic") or {}
@@ -185,6 +192,9 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
         )
         status, message = "UNABLE", "原件回答已保存；本条款尚无完整的确定性复算依据，机器结果仍为 UNABLE。"
         used = [answer for answer in selected if answer["field"] == question["field"]]
+        if is_v2 and raw is None:
+            fields = {q.get("field") for q in semantic.get("fact_questions", ()) if isinstance(q, dict) and q.get("file_version_id") == question["file_version_id"]}
+            used = [answer for answer in selected if answer["field"] in fields]
         outcomes: tuple[PointOutcome, ...] = ()
         has_unanswered_facts = False
         eval_false_missing_defect = False
@@ -245,6 +255,17 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
                     status, message, outcomes = "ERR", "人工确认后的证明未通过宿主核验。", ()
             elif is_v2 and status == "NG" and not outcomes or eval_false_missing_defect and not outcomes:
                 status, message = "UNABLE", "原件回答已保存；本条款缺少绑定的结构化缺陷证明，机器结果仍为 UNABLE。"
+        if finding["status"] == "NG":
+            baseline = ClauseProof.model_validate(semantic["clause_proof"])
+            if baseline.status != "NG":
+                continue
+            known_ids = {point.point_id for point in baseline.proof_points()}
+            additions = tuple(item for item in outcomes if isinstance(item, Violated) and item.defect.point_id not in known_ids)
+            outcomes = (*baseline.outcomes, *additions)
+            status = "NG"
+            message = ClauseProof(outcomes=outcomes).derive_reason()
+            answered = {answer["field"] for answer in used if answer["value"] is not None}
+            has_unanswered_facts = any(isinstance(q, dict) and q.get("field") not in answered for q in semantic.get("fact_questions", ()))
         if status == "NG" and outcomes and has_unanswered_facts:
             outcomes = (*outcomes, Undetermined(gap=UnreadGap(point_id="unanswered-fact", scope_label="待确认原件事实", reason="本条仍有尚未回答的原件事实问题。")))
         entry: dict = {

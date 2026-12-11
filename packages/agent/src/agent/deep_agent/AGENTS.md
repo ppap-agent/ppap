@@ -55,6 +55,8 @@
 - Word：`{"kind":"docx_paragraph","paragraph":12}` 或 `{"kind":"docx_cell","table":1,"row":3,"column":2}`，均从 1 开始。
 - 图片文件：`kind` 为 `visual`，`locator` 为 `{"kind":"pdf_page","page":1}`，摘录写你看到的内容。有文字层的 PDF 页上的签章等视觉事实：`kind` 为 `visual`，`locator` 为该页。
 
+提出 `target_defect` 时，先在程序证明的 `target_checks` 中找到该项，沿用其 `point_id`、字段、文件、坐标、单位和判准。宿主会独立读取该位置。缺少对应检查点时，保留程序原判。推翻已有的 `target_defect` 时，要核实该缺陷指向的字段和业务对象。
+
 `rule_quote` 必须逐字取自 `rules.json` 中本条的 `rule_to_check`。`structure` 的 `excerpt` 必须逐字取自冻结原件该位置。隔离执行环境读取原件校验摘录和位置。宿主用同一 `ProofChecker` 再核对证明、条文、文件版本及比较谓词。任一项校验失败时保留程序结论。
 
 ## 输出

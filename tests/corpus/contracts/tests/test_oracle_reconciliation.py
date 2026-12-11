@@ -1,6 +1,7 @@
 """Malformed human tables must fail before any product execution."""
 
 import csv
+import json
 from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
@@ -134,6 +135,22 @@ def test_human_provenance_is_retained_with_the_expectation(tmp_path):
     (case,) = load_oracle(**write_oracle(tmp_path, expected=expected))
     answer = case.files[0].expected["L08:1"]
     assert (answer.confirmed_by, answer.confirmed_on) == ("Reviewer", "2026-11-07")
+
+
+@pytest.mark.parametrize("swapped", ["entrypoints", "checker_binding", "both"])
+def test_swapping_two_clause_entries_invalidates_reviewed_contract(tmp_path, monkeypatch, swapped):
+    paths = write_oracle(tmp_path)
+    suite = leaf("li/L08")
+    entries = dict(suite.entrypoints)
+    first, second = list(entries)[:2]
+    entries[first], entries[second] = entries[second], entries[first]
+    rules = json.loads(suite.files["rules.json"])
+    if swapped in {"checker_binding", "both"}:
+        rules["checker_binding"] = entries
+    edited = replace(suite, files={**suite.files, "rules.json": json.dumps(rules).encode()}, entrypoints=entries if swapped in {"entrypoints", "both"} else suite.entrypoints)
+    monkeypatch.setattr(oracle, "suite_sources", lambda: {suite.source_path: edited})
+    with pytest.raises(ValueError, match="independent human review required"):
+        load_oracle(**paths)
 
 
 def test_a_case_cannot_silently_run_on_another_checker_group(tmp_path):

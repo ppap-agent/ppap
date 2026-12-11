@@ -236,6 +236,16 @@ def test_v2_fact_answers_require_verified_proof_for_pass_and_ng_and_keep_sibling
     assert [p["point_id"] for p in both_false["proof_points"]] == ["sig", "seal"]
     assert _has_open_facts(both_false) is False
 
+    # Each question can also carry an independently required defect without a clause-wide formula.
+    independent = deepcopy(finding)
+    independent["locator"]["semantic"].pop("fact_evaluation")
+    seal_present = {**ans_seal_false, "value": True}
+    forward = _recompute([independent], qs[1], [ans_sig_false, seal_present], allowed_versions={"original"})[0]
+    reverse = _recompute([independent], qs[0], [seal_present, ans_sig_false], allowed_versions={"original"})[0]
+    assert forward["status"] == reverse["status"] == "NG"
+    assert forward["clause_proof"] == reverse["clause_proof"]
+    assert [p["point_id"] for p in forward["proof_points"]] == ["sig"]
+
     # 2. Answering True to all facts builds a verified Met ClauseProof.
     ans_sig_true = {**ans_sig_false, "operation_id": "op-3", "value": True}
     ans_seal_true = {**ans_seal_false, "operation_id": "op-4", "value": True}

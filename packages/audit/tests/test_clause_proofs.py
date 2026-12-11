@@ -210,11 +210,22 @@ def test_host_checks_nested_sources_duplicate_points_and_blank_original():
     assert check_proof(blank, lambda version, locator: " ").ok
     assert check_proof(blank, lambda version, locator: "真实值").errors == ("excerpt_mismatch",)
     numeric = ClauseProof(outcomes=(Met(witnesses=(cell("1.0"),)),))
-    assert check_proof(numeric, lambda version, locator: "1").ok
+    assert check_proof(numeric, lambda version, locator: "1").errors == ("excerpt_mismatch",)
     assert check_proof(numeric, lambda version, locator: "10").errors == ("excerpt_mismatch",)
     invalid_outcome = Violated(defect=defect).model_copy(update={"defect": defect.model_copy(update={"actual": "A"})})
     internally_tampered = proof.model_copy(update={"outcomes": (invalid_outcome,)})
     assert not check_proof(internally_tampered).ok
+
+
+@pytest.mark.parametrize(("excerpt", "original"), [("1", "-1"), ("5", "0.5"), ("+123", "123"), ("123.0", "123")])
+def test_structural_excerpt_preserves_the_original_scalar_spelling(excerpt, original):
+    proof = ClauseProof(outcomes=(Met(witnesses=(cell(excerpt),)),))
+    assert check_proof(proof, lambda version, locator: original).errors == ("excerpt_mismatch",)
+
+
+def test_percentage_bound_cannot_reinterpret_the_original_percentage_points():
+    point = target_defect(InBoundsExpect(value=Decimal("0.2"), unit="%", lower=Decimal("10")), "0.2", source=cell("20%"))
+    assert check_proof(violated(point), lambda version, locator: "20%").errors == ("actual_excerpt_mismatch",)
 
 
 def test_supply_and_conflict_require_frozen_evidence_and_source_identity(tmp_path):

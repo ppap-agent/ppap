@@ -21,13 +21,10 @@ from typing import Any, Literal
 
 from audit.checker_core import ExecutionSnapshot, FrozenTarget, ProofChecker
 from audit.contracts import proof_result_fields
-from audit.models import ExcelCell, ExcelRange, Locator, PdfPage, public_locator
+from audit.models import Locator, PdfPage, public_locator
 from audit.proofs import (
     BlockedGap,
     ClauseProof,
-    InBoundsExpect,
-    Met,
-    NonEmptyExpect,
     PointOutcome,
     ReadScope,
     RuleGap,
@@ -35,10 +32,7 @@ from audit.proofs import (
     TargetDefect,
     Undetermined,
     Violated,
-    bound_value,
-    violates_bounds,
 )
-from audit.tools.compare import compact
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 logger = logging.getLogger(__name__)
@@ -476,9 +470,7 @@ def _protected_reason(finding: Mapping[str, Any]) -> str | None:
             return "independent_points_require_scoped_review"
         if any(isinstance(gap, (RuleGap, BlockedGap)) for gap in gaps):
             return "unresolved_obligations"
-    # A question beside an NG verdict is the SQE's check, never answered into the verdict (answers recompute UNABLE
-    # clauses only): it leaves nothing pending that a checked correction would bypass.
-    if finding.get("clarifications") or finding.get("status") != "NG" and any(finding.get(key) for key in ("fact_questions", "fact_evaluation")):
+    if any(finding.get(key) for key in ("clarifications", "fact_questions", "fact_evaluation")):
         return "unresolved_obligations"
     return None
 
@@ -520,64 +512,6 @@ def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_ver
         if source not in blank_sources and not source.excerpt.strip() and locator["kind"] != "xlsx_range":
             return "evidence_missing"
     return None
-
-
-def _field_matches_excerpt(field: str, excerpt: str) -> bool:
-    key = compact(field)
-    haystack = compact(excerpt)
-    if not key or not haystack:
-        return False
-    if key in haystack:
-        return True
-    return len(key) >= 2 and any(key[idx : idx + 2] in haystack for idx in range(len(key) - 1))
-
-
-def _refutes_program_target_defect(finding: Mapping[str, Any], candidate: ClauseProof, target_version: str) -> bool:
-    if finding.get("status") != "NG" or candidate.status != "PASS" or (raw_proof := finding.get("proof")) is None:
-        return True
-    try:
-        program_proof = ClauseProof.model_validate(raw_proof)
-    except ValidationError:
-        return False
-    target_defects = [point for point in program_proof.proof_points() if isinstance(point, TargetDefect)]
-    if not target_defects:
-        return True
-    defect = target_defects[0]
-    expect = defect.expect
-    witnesses = [witness for outcome in candidate.outcomes if isinstance(outcome, Met) for witness in outcome.witnesses if witness.file_version_id == target_version]
-    if not witnesses:
-        return False
-    from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
-
-    for witness in witnesses:
-        candidates = [witness.excerpt.strip()]
-        for line in witness.excerpt.splitlines():
-            if (split := re.search(r"[:：]", line)) is not None:
-                candidates.append(line[split.end() :].strip())
-        if isinstance(expect, InBoundsExpect):
-            satisfies = any(
-                (amount := bound_value(val, expect.unit)) is not None and not violates_bounds(amount, expect.lower, expect.upper, expect.lower_inclusive, expect.upper_inclusive)
-                for val in candidates
-                if val
-            )
-        else:
-            satisfies = any(not expect.is_violated_by(val) for val in candidates if val)
-        if not satisfies:
-            continue
-        if not isinstance(expect, NonEmptyExpect):
-            return True
-        if isinstance(defect.source.locator, ExcelCell) and isinstance(witness.locator, (ExcelCell, ExcelRange)) and witness.locator.sheet == defect.source.locator.sheet:
-            d_row, d_col = coordinate_to_tuple(defect.source.locator.cell)
-            if isinstance(witness.locator, ExcelCell):
-                w_row, w_col = coordinate_to_tuple(witness.locator.cell)
-                w_c1, w_r1, w_c2, w_r2 = w_col, w_row, w_col, w_row
-            else:
-                w_c1, w_r1, w_c2, w_r2 = range_boundaries(f"{witness.locator.start}:{witness.locator.end}")
-            if w_c1 <= d_col <= w_c2 or w_r1 <= d_row <= w_r2 or _field_matches_excerpt(defect.field, witness.excerpt):
-                return True
-        elif _field_matches_excerpt(defect.field, witness.excerpt):
-            return True
-    return False
 
 
 class _ReviewTextReader:
@@ -667,15 +601,18 @@ def check_review(
         else:
             problem = _check_proof_sources(proof, reader, allowed_versions)
             if problem is None:
+                baseline = ClauseProof.model_validate(finding["proof"]) if finding.get("proof") is not None else ClauseProof(outcomes=())
                 checked = ProofChecker.verify_clause_proof(
-                    proof, target_version=target.file_version_id, allowed_versions=allowed_versions, rule_text=rules_by_id.get(clause, ""), text_reader=text_reader
+                    proof,
+                    target_version=target.file_version_id,
+                    allowed_versions=allowed_versions,
+                    rule_text=rules_by_id.get(clause, ""),
+                    text_reader=text_reader,
+                    frozen_target_checks=baseline.required_target_checks(),
                 )
                 if checked.ok and checked.proof is not None:
-                    if not _refutes_program_target_defect(finding, checked.proof, target.file_version_id):
-                        problem = "target_defect_unanswered"
-                    else:
-                        records.append({**record, "decision": "corrected", "status": checked.proof.status, "proof": checked.proof.model_dump(mode="json")})
-                        continue
+                    records.append({**record, "decision": "corrected", "status": checked.proof.status, "proof": checked.proof.model_dump(mode="json")})
+                    continue
                 else:
                     problem = checked.errors[0]
         records.append({**record, "decision": "rejected", "proposed_status": proposed_status, "rejection": problem})
@@ -851,7 +788,7 @@ def _evidence_format(filename: str) -> str | None:
     return kind if kind in {"xlsx", "xls", "xlsm", "pdf", "docx", "doc", "png", "jpg", "jpeg", "webp", "txt", "md"} else None
 
 
-def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, snapshot: ExecutionSnapshot, known: set[str], snapshot_digest: str) -> dict[str, Any]:
+def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, reader: OriginalReader, unavailable: frozenset[str]) -> dict[str, Any]:
     """Re-check the guest record and its proof against the frozen rules and inputs."""
     if not isinstance(raw, dict) or raw.get("program_status") != finding["status"] or not isinstance(raw.get("reason"), str) or not raw["reason"].strip():
         raise ValueError("record")
@@ -862,45 +799,20 @@ def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, 
     if decision == "rejected" and set(raw) == {"clause_id", "decision", "program_status", "reason", "proposed_status", "rejection"}:
         return {**base, "decision": "rejected", "proposed_status": raw["proposed_status"], "rejection": str(raw["rejection"])[:100]}
     if decision == "amended" and set(raw) == {"clause_id", "decision", "program_status", "reason", "base_receipt", "patches"}:
-        if raw["base_receipt"] != _receipt(finding, snapshot_digest) or not isinstance(raw["patches"], list):
-            raise ValueError("stale_baseline")
-        edits = [PointEdit.model_validate(patch) for patch in raw["patches"]]
-        if any(citation.file_version_id not in known for _, _, citation in _source_edits(finding, edits, snapshot)):
-            raise ValueError("file_not_in_round")
-        patch_dicts = [edit.model_dump(exclude_none=True) for edit in edits]
-        if finding.get("proof") is None:
-            raise ValueError("record")
-        patched, _ = _patched_proof(finding["proof"], patch_dicts)
-        sources = patched.cited_sources()
-        if not 1 <= len(sources) <= MAX_EVIDENCE or any(_typed_locator(source.locator.model_dump(mode="json")) is None for source in sources):
-            raise ValueError("record")
-        rule_text = next((str(rule.get("rule_to_check") or "") for rule in target.rules.get("rules", ()) if isinstance(rule, Mapping) and str(rule.get("id")) == raw["clause_id"]), "")
-        checked = ProofChecker.verify_clause_proof(patched, target_version=target.file_version_id, allowed_versions=known, rule_text=rule_text)
-        if not checked.ok or checked.proof is None or checked.proof.status != finding["status"]:
-            raise ValueError("record")
-        digests = {item.file_version_id: item.sha256 for item in snapshot.inputs}
-        if any(source.source_sha256 is not None and source.source_sha256 != digests[source.file_version_id] for source in sources):
-            raise ValueError("record")
-        return {**base, "decision": "amended", "base_receipt": raw["base_receipt"], "patches": patch_dicts}
-    if decision != "corrected" or set(raw) != {"clause_id", "decision", "program_status", "reason", "status", "proof"}:
-        raise ValueError("record")
-    if _protected_reason(finding) or raw["status"] not in {"PASS", "NG", "NA", "UNABLE"} or raw["status"] == finding["status"]:
-        raise ValueError("record")
-    try:
+        proposal = ClauseReview(clause_id=base["clause_id"], reason=base["reason"], decision="amend_evidence", base_receipt=raw["base_receipt"], patches=raw["patches"])
+    elif decision == "corrected" and set(raw) == {"clause_id", "decision", "program_status", "reason", "status", "proof"}:
         proof = ClauseProof.model_validate(raw["proof"])
-    except ValidationError as exc:
-        raise ValueError("record") from exc
-    sources = proof.cited_sources()
-    if not 1 <= len(sources) <= MAX_EVIDENCE or any(_typed_locator(source.locator.model_dump(mode="json")) is None for source in sources):
+        if proof.status != raw["status"]:
+            raise ValueError("record")
+        proposal = ClauseReview(clause_id=base["clause_id"], reason=base["reason"], decision="corrected", outcomes=list(proof.outcomes), scope=proof.scope)
+    else:
         raise ValueError("record")
-    rule_text = next((str(rule.get("rule_to_check") or "") for rule in target.rules.get("rules", ()) if isinstance(rule, Mapping) and str(rule.get("id")) == raw["clause_id"]), "")
-    checked = ProofChecker.verify_clause_proof(proof, target_version=target.file_version_id, allowed_versions=known, rule_text=rule_text)
-    if not checked.ok or checked.proof is None or checked.proof.status != raw["status"]:
-        raise ValueError("record")
-    digests = {item.file_version_id: item.sha256 for item in snapshot.inputs}
-    if any(source.source_sha256 is not None and source.source_sha256 != digests[source.file_version_id] for source in sources):
-        raise ValueError("record")
-    return {**base, "decision": "corrected", "status": checked.proof.status, "proof": checked.proof.model_dump(mode="json")}
+
+    review = DeepReview(file_version_id=target.file_version_id, reviews=[proposal])
+    (verified,) = check_review(review, target=target, program={proposal.clause_id: finding}, reader=reader, unavailable=unavailable)
+    if verified["decision"] != decision:
+        raise ValueError(verified.get("rejection", "record"))
+    return verified
 
 
 def _amended_item(finding: Mapping[str, Any], record: dict[str, Any]) -> dict[str, Any]:
@@ -944,7 +856,7 @@ def _corrected_item(finding: Mapping[str, Any], record: Mapping[str, Any], filen
     }
 
 
-def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: object) -> tuple[dict[str, Any], dict[str, dict[str, str]], dict[tuple[str, str], dict[str, Any]]]:
+def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: object, reader: OriginalReader) -> tuple[dict[str, Any], dict[str, dict[str, str]], dict[tuple[str, str], dict[str, Any]]]:
     """Apply checked corrections to the validated program result.
 
     Returns the merged result, applicable deep states and per-clause review records.
@@ -957,11 +869,8 @@ def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: obje
     targets = {target.file_version_id: target for target in snapshot.targets}
     if not isinstance(raw, dict) or set(raw) != set(targets):
         raise ValueError("deep_output_invalid")
-    known = {item.file_version_id for item in snapshot.inputs}
-    snapshot_digest = snapshot.input_digest
     filenames = {item.file_version_id: item.filename for item in snapshot.inputs}
-    unavailable = set(result.get("unavailable_sources", ()))
-    known -= unavailable
+    unavailable = frozenset(result.get("unavailable_sources", ()))
     states: dict[str, dict[str, str]] = {}
     records: dict[tuple[str, str], dict[str, Any]] = {}
     findings: list[dict[str, Any]] = []
@@ -985,7 +894,7 @@ def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: obje
             if not isinstance(state, dict) or state.get("state") != "completed" or not isinstance(state.get("reviews"), list):
                 raise ValueError("state")
             by_clause = {str(item["clause_id"]): item for item in program}
-            checked = [_host_record(item, by_clause.get(str(item.get("clause_id")) if isinstance(item, dict) else "") or {}, target, snapshot, known, snapshot_digest) for item in state["reviews"]]
+            checked = [_host_record(item, by_clause.get(str(item.get("clause_id")) if isinstance(item, dict) else "") or {}, target, reader, unavailable) for item in state["reviews"]]
             if sorted(item["clause_id"] for item in checked) != sorted(by_clause):
                 raise ValueError("clauses")
             merged = []
