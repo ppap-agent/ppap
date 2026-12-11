@@ -1741,9 +1741,9 @@ class HandoverSpace(WrittenSpace):
     def confirm(self, request_id: str | None = None, **body):
         """The SQE confirms from the review node's control."""
         self.acting(self.sqe_key)
-        return self.client.post(
-            ITEM + "/review", json={"request_id": request_id or str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": (self.handed() or {}).get("round_id"), **body}, headers=self.sqe
-        )
+        payload = {"request_id": request_id or str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": (self.handed() or {}).get("round_id")}
+        payload["expected_node_began_at"] = self.host.node("sqe_review")["actual_begin_time"]
+        return self.client.post(ITEM + "/review", json={**payload, **body}, headers=self.sqe)
 
     def release(self, headers: dict, who: str, **body):
         self.acting(who)
@@ -2316,7 +2316,7 @@ def test_rejecting_rolls_the_handin_node_back_clears_the_conclusion_and_returns_
         shown = space.review()
         assert shown.status_code == 200 and shown.headers["Cache-Control"] == "private, no-store"
         view = shown.json()
-        assert set(view) == {"round", "overview", "unaudited_fields", "items", "previous_rejected", "form", "review", "stale"}
+        assert set(view) == {"round", "node_began_at", "overview", "unaudited_fields", "items", "previous_rejected", "form", "review", "stale"}
         assert view["round"] == {"id": round_id, "number": 1, "conclusion": "待审核", "released": False} and view["overview"] == {"audited": 1, "pending": 2}
         assert (view["unaudited_fields"], view["previous_rejected"], view["review"], view["stale"]) == ([], [], None, False)
         first, second = view["items"]
@@ -2506,6 +2506,18 @@ def test_a_round_with_nothing_left_to_the_sqe_is_confirmed_without_a_single_item
             refused = space.confirm(expected_round_id=expected, items=[])
             assert (refused.status_code, refused.json()["error"]) == (409, reason)
             assert space.stored_review(round_id) is None and host.node("sqe_review")["status"] == 2
+        old_visit = view["node_began_at"]
+        host.node("sqe_review")["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
+        saved_counts = len(host.item_writes), len(host.node_calls), space.charged()
+        legacy_form = {"request_id": str(uuid.uuid4()), "expected_round_id": round_id, "node_id": "node_review", "items": []}
+        refused = space.client.post(ITEM + "/review", json=legacy_form, headers=space.sqe)
+        assert refused.status_code == 409 and "更新 PPAP 插件" in refused.json()["message"]
+        for prior in (old_visit, None):
+            refused = space.confirm(items=[], expected_node_began_at=prior)
+            assert (refused.status_code, refused.json()["error"]) == (409, "review_visit_changed")
+            assert space.stored_review(round_id) is None and host.node("sqe_review")["status"] == 2
+        assert (len(host.item_writes), len(host.node_calls), space.charged()) == saved_counts
+        assert space.review().json()["node_began_at"] == host.node("sqe_review")["actual_begin_time"]
         # No item, so nothing to disagree with: approved.
         done = space.confirm()
         assert (done.status_code, done.json()) == (200, {"review": {"decision": "approved", "state": "done", "reason": None}})
@@ -2584,6 +2596,12 @@ def test_reading_a_native_completion_settles_only_the_saved_review_on_its_origin
         node["sub_status"] = [{"owner": space.sqe_key, "status": 1, "checked_time": int(datetime.now(timezone.utc).timestamp() * 1000)}]
         assert space.summary("node_handin")["review"]["state"] == "node_pending"
         finished = datetime.now(timezone.utc).isoformat()
+        node["actual_begin_time"] = finished
+        shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
+        assert (shown["mode"], shown["review"]["state"]) == ("readonly", "review_reopened")
+        assert space.review().json()["review"]["state"] == "review_reopened"
+        assert space.confirm().status_code == 409
+        assert space.stored_review(round_id)["steps"] == saved["steps"]
         node.update(status=3, actual_finish_time=finished, actual_begin_time=finished)
         assert space.summary("node_handin")["review"]["state"] == "completion_unverified"
         assert space.review().json()["review"]["state"] == "completion_unverified"
@@ -2608,6 +2626,17 @@ def test_reading_a_native_completion_settles_only_the_saved_review_on_its_origin
         assert (settled["id"], settled["reviewer_key"], settled["items"]) == (saved["id"], space.sqe_key, saved["items"])
         assert settled["steps"]["node"] == saved["steps"]["node"]
         assert settled["steps"]["observed_completion"] == {"state": "observed", "began_at": visit, "at": finished}
+        assert (len(host.item_writes), len(host.node_calls), space.charged()) == (writes, calls, charged)
+
+        # A historical approval stays done in its own receipt. A later visit has its own progress.
+        later = datetime.now(timezone.utc).isoformat()
+        node.update(status=2, actual_begin_time=later, actual_finish_time="")
+        assert space.summary("node_handin")["review"]["state"] == "review_reopened"
+        assert space.review().json()["review"]["state"] == "review_reopened"
+        assert space.confirm(saved["id"], items=[]).json()["review"]["state"] == "review_reopened"
+        node.update(status=3, actual_finish_time=datetime.now(timezone.utc).isoformat())
+        assert space.summary("node_handin")["review"]["state"] == "completion_unverified"
+        assert space.stored_review(round_id) == settled
         assert (len(host.item_writes), len(host.node_calls), space.charged()) == (writes, calls, charged)
 
 

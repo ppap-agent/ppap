@@ -18,7 +18,8 @@ from datetime import datetime
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from product.meego import sources_visible
+from product.meego import node as flow_node
+from product.meego import node_time, same_node_visit, sources_visible
 from product.meego_review import returned_items
 from product.meego_writeback import DONE
 from product.store.meego_writebacks import kept_materials
@@ -125,6 +126,35 @@ def close(conn, round_id: str, state: str, reason: str | None = None) -> None:
     )
 
 
+def visit_status(handed: dict | None, flow: dict | None) -> str | None:
+    """What the saved approval means for the current native node, without changing the historical decision."""
+    if not handed or handed["review_state"] not in {"writing", "node_pending", "done"} or handed["review_decision"] == "rejected":
+        return None
+    node = flow_node(flow, handed["review_node_key"])
+    if not node:
+        return "visit_unverified"
+    began = node_time(handed["review_began_at"])
+    finished = node_time(handed["review_finished_at"])
+    if node["state"] == "done":
+        # Older completed receipts kept the native finish only. It must still identify this exact completion.
+        if (
+            handed["review_state"] == "done"
+            and finished
+            and finished >= handed["review_created_at"]
+            and node["finished_at"] == finished
+            and (node["began_at"] is None or node["began_at"] <= finished)
+            and (handed["review_began_at"] is None or same_node_visit(node, handed["review_began_at"]))
+        ):
+            return None
+        return "completion_unverified"
+    prior = finished or began
+    if node["state"] == "ongoing" and prior and node["began_at"] and node["began_at"] > prior:
+        return "review_reopened"
+    if node["state"] != "ongoing" or handed["review_state"] == "done" or not began or node["began_at"] != began:
+        return "visit_unverified"
+    return None
+
+
 def observe_completion(conn, row: dict, node: dict | None) -> bool:
     """Settle the saved decision under the item lock if its original node visit has since finished.
 
@@ -136,7 +166,7 @@ def observe_completion(conn, row: dict, node: dict | None) -> bool:
     steps = row["steps"] or {}
     attempt = steps.get("node") or {}
     began, finished = node["began_at"], node["finished_at"]
-    if not began or not finished or finished < began or finished < row["created_at"] or attempt.get("began_at") != began.isoformat():
+    if not began or not finished or finished < max(began, row["created_at"]) or not same_node_visit(node, attempt.get("began_at")):
         return False
     if attempt.get("state") not in {"attempting", "refused", "unknown"}:
         return False

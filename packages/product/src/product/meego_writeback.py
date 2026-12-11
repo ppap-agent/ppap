@@ -34,7 +34,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 
 from product.logs import emit
-from product.meego import MeegoError, WorkItemRef
+from product.meego import MeegoError, WorkItemRef, same_node_visit
 from product.meego import node as flow_node
 from product.meego_fields import CONCLUSION, LEGACY_UNKNOWN_OPTION, OPINION, StandardField, active_options
 from product.opinion_sheet import CONCLUSION_LABELS, incomplete_title, inert
@@ -328,7 +328,17 @@ class Steps:
         current = sorted(current_pairs(listed["files"], kept))
         return {"state": "checked", "changed": changed_since(kept, listed["files"], listed["bound_field_keys"]), "files": [list(pair) for pair in current]}
 
-    def node(self, user_key: str, node_key: str, action: str, *, reason: str | None = None, fields: Sequence[Mapping] | None = None, attempt: str = "") -> dict:
+    def node(
+        self,
+        user_key: str,
+        node_key: str,
+        action: str,
+        *,
+        reason: str | None = None,
+        fields: Sequence[Mapping] | None = None,
+        attempt: str = "",
+        review_visit: tuple[str | None, datetime] | None = None,
+    ) -> dict:
         """Complete ("confirm") or roll back ("rollback") the node ``node_key`` (its state key) as this one person.
 
         The workflow is read first: a node already where the action leaves it (done, or under way again) is not asked
@@ -348,41 +358,55 @@ class Steps:
         ``fields`` are written in the same call (``MeegoClient.operate_node``). ``attempt`` names a new try a person
         asks for after a refusal (their request's id), so it is not taken for the refused request again; the same
         attempt always sends the same key.
+
+        For an approval, ``review_visit`` binds completion to the node start and decision time kept by PPAP.
+        If the visit cannot be verified before sending, no command is sent. Its completion is checked again afterward.
         """
         _verb, target, moment = _NODE_ACTIONS[action]
 
         def read() -> dict | None:
             return flow_node(self.client.workflow(user_key, self.item), node_key)
 
-        def there(row: dict | None) -> dict | None:
+        def observed(row: dict | None, state: str, *, sent: bool) -> dict | None:
+            if review_visit:
+                began = (row or {}).get("began_at")
+                finished = (row or {}).get("finished_at")
+                native_state = (row or {}).get("state")
+                if (
+                    not same_node_visit(row, review_visit[0])
+                    or native_state not in {"ongoing", "done"}
+                    or (native_state == "done" and (not finished or not began or finished < max(began, review_visit[1])))
+                ):
+                    return {"state": "unverified", "command_sent": sent, "observed_state": native_state, "observed_begin": began.isoformat() if began else None}
             if row is None or row["state"] != target:
                 return None
             at = row.get(moment)
-            return {"at": at.isoformat() if isinstance(at, datetime) else None}
+            return {"state": state, "at": at.isoformat() if isinstance(at, datetime) else None}
 
-        if (found := there(read())) is not None:
-            return {"state": "unchanged", **found}
+        if found := observed(read(), "unchanged", sent=False):
+            return found
         key = self._key(user_key, action, f"{node_key}:{attempt}")
+        state = "written"
+        refusal = None
         try:
-            state = _settle(
-                lambda: self.client.operate_node(user_key, self.item, node_key, action, reason=reason, fields=fields, idempotency=key),
-                lambda: there(read()) is not None,
-            )
+            self.client.operate_node(user_key, self.item, node_key, action, reason=reason, fields=fields, idempotency=key)
         except MeegoError as exc:
-            if exc.unknown or exc.refusal not in NODE_REFUSALS:
-                raise
-            if exc.refusal in {"other", "node_state"} and (found := there(read())) is not None:
-                return {"state": "unchanged", **found}
-            return {"state": "refused", "reason": exc.refusal, "platform": exc.platform, "fields": [dict(field) for field in exc.fields]}
-        if state != "written":
-            return {"state": "unknown"}
-        # Feishu Project answered that it did it. Only the workflow says the node is there: an answer the workflow
-        # does not bear out (or that cannot be read back now) is not known to have happened.
+            if not exc.unknown:
+                if exc.refusal not in NODE_REFUSALS:
+                    raise
+                refusal = {"state": "refused", "reason": exc.refusal, "platform": exc.platform, "fields": [dict(field) for field in exc.fields]}
+                if exc.refusal not in {"other", "node_state"}:
+                    return refusal
+            # Only the node was observed. A missing acknowledgement cannot identify who completed it.
+            if review_visit or refusal:
+                state = "unchanged"
         try:
-            found = there(read())
+            found = observed(read(), state, sent=True)
         except MeegoError:
+            if refusal:
+                raise
             found = None
-        return {"state": "written", **found} if found is not None else {"state": "unknown"}
+        return found or refusal or {"state": "unknown"}
 
     def fields(self, user_key: str, wanted: Sequence[Mapping], step: str = "fields") -> dict:
         """Write several of the work item's fields in one call (``MeegoClient.set_fields``'s values), each only when it

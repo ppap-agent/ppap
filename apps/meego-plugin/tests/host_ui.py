@@ -421,6 +421,8 @@ def test_a_node_handed_in_or_an_ended_work_item_is_read_only(browser, dist, stat
         ("node_pending", "已递交。SQE 的评审结果：完全认可。评审节点尚未完成。"),
         ("done", "已递交。SQE 的评审结果：完全认可。评审节点已完成。"),
         ("completion_unverified", "飞书中的评审节点已完成。本轮 SQE 决定已保存，尚无法确认这次节点完成对应本轮决定。"),
+        ("visit_unverified", "本轮 SQE 决定已保存，无法核对当前节点是否对应这次决定。请在飞书查看节点进度。"),
+        ("review_reopened", "飞书已重新开始评审节点。本轮 SQE 原决定已保存，请按当前节点办理评审。"),
     ],
 )
 def test_supplier_reads_the_saved_decision_and_native_completion_without_signing(browser, dist, state, message):
@@ -1761,6 +1763,7 @@ STALE = "递交之后文件改过，这一轮的结论已作废。只能不认�
 def review_of(**extra):
     """GET …/review as the review node's owner reads it: two items wait for them, in two files."""
     return {
+        "node_began_at": "2026-12-11T09:00:00Z",
         "round": {"id": "round-2", "number": 2, "conclusion": "待审核", "released": False},
         "overview": {"audited": 3, "pending": 2},
         "unaudited_fields": [{"name": "10.2 材料、性能试验结果", "count": 1}, {"name": "5. 采购件追溯性评审清单", "count": 2}],
@@ -1866,7 +1869,13 @@ def test_the_review_nodes_owner_takes_a_stance_on_every_item_and_a_rejection_nee
         eventually(page, lambda: len(case.confirmations) == 1)
         sent = case.confirmations[0]
         assert UUID.match(sent.pop("request_id"))
-        assert sent == {"node_id": "node_review", "expected_round_id": "round-2", "items": [{"key": "2-S1", "stance": "approved"}, {"key": "2-S2", "stance": "rejected", "words": WORDS}], "added": []}
+        assert sent == {
+            "node_id": "node_review",
+            "expected_round_id": "round-2",
+            "expected_node_began_at": "2026-12-11T09:00:00Z",
+            "items": [{"key": "2-S1", "stance": "approved"}, {"key": "2-S2", "stance": "rejected", "words": WORDS}],
+            "added": [],
+        }
         eventually(page, lambda: case.toasts() == [("success", "已退回给供应商")])
         # Sent back: the node now only says where the round stands.
         expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已退回，等供应商重新提交。")
@@ -1931,6 +1940,7 @@ def test_a_conditional_approval_asks_for_category_and_deadline_takes_an_added_it
         assert sent == {
             "node_id": "node_review",
             "expected_round_id": "round-2",
+            "expected_node_began_at": "2026-12-11T09:00:00Z",
             "items": [{"key": "2-S1", "stance": "conditional", "words": "下次变更时补"}, {"key": "2-S2", "stance": "approved"}],
             "added": [{"text": "控制计划的反应计划待下次变更时补充", "stance": "conditional", "field_key": "field_cp"}],
             "category": "opt_supplier",
@@ -2006,7 +2016,7 @@ def test_a_round_with_nothing_to_judge_is_still_confirmed_by_a_person_as_a_full_
         confirm_button(card).click()
         eventually(page, lambda: len(case.confirmations) == 1)
         sent = dict(case.confirmations[0])
-        assert UUID.match(sent.pop("request_id")) and sent == {"node_id": "node_review", "expected_round_id": "round-2", "items": [], "added": []}
+        assert UUID.match(sent.pop("request_id")) and sent == {"node_id": "node_review", "expected_round_id": "round-2", "expected_node_began_at": "2026-12-11T09:00:00Z", "items": [], "added": []}
         expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已确认，完全认可。")
         eventually(page, lambda: case.toasts() == [("success", "已确认：完全认可")])
         case.checked()
@@ -2037,7 +2047,12 @@ def test_files_changed_after_the_hand_in_leave_only_a_rejection_with_one_sentenc
         confirm_button(card).click()
         eventually(page, lambda: len(case.confirmations) == 1)
         sent = dict(case.confirmations[0])
-        assert UUID.match(sent.pop("request_id")) and sent == {"node_id": "node_review", "expected_round_id": "round-2", "note": "递交后文件有改动，请重新提交"}
+        assert UUID.match(sent.pop("request_id")) and sent == {
+            "node_id": "node_review",
+            "expected_round_id": "round-2",
+            "expected_node_began_at": "2026-12-11T09:00:00Z",
+            "note": "递交后文件有改动，请重新提交",
+        }
         expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已退回，等供应商重新提交。")
         case.fits()
         case.checked()
@@ -2090,6 +2105,51 @@ def test_items_that_changed_under_the_form_are_read_again_and_judged_anew(browse
         eventually(page, lambda: case.count("GET", ITEM + "/review") == 2)
         expect(card.locator("input[type=radio]:checked")).to_have_count(0)
         expect(confirm_button(card)).to_be_disabled()
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("reply_lost", [False, True])
+def test_reentered_review_node_clears_stances_even_if_the_round_is_the_same(browser, dist, reply_lost):
+    page = host_page(browser, 900)
+    try:
+        case = at_review(page, dist)
+
+        def changed(body):
+            assert body["expected_node_began_at"] == case.review["node_began_at"]
+            case.review["node_began_at"] = "2026-12-11T10:00:00Z"
+            return (0, "abort") if reply_lost else (409, {"error": "review_visit_changed"})
+
+        case.confirm = changed
+        case.open()
+        card = control(page)
+        for key in ("2-S1", "2-S2"):
+            stance(card, key, "认可")
+        confirm_button(card).click()
+        expect(card.get_by_role("alert")).to_have_text("评审节点已变化，请核对当前资料后重新决定。")
+        expect(card.locator("input[type=radio]:checked")).to_have_count(0)
+        expect(confirm_button(card)).to_be_disabled()
+        assert len(case.confirmations) == 1
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_review_form_can_refresh_after_a_missing_node_start(browser, dist):
+    page = host_page(browser, 900)
+    try:
+        case = at_review(page, dist)
+        visit = case.review["node_began_at"]
+        case.review["node_began_at"] = None
+        case.open()
+        card = control(page)
+        expect(card.get_by_role("status")).to_contain_text("暂时无法核对这次评审节点的开始时间")
+        expect(confirm_button(card)).to_have_count(0)
+        case.review["node_began_at"] = visit
+        card.get_by_role("button", name="刷新").click()
+        expect(confirm_button(card)).to_be_disabled()
+        assert not case.confirmations
         case.checked()
     finally:
         page.close()

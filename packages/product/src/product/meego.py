@@ -161,7 +161,7 @@ def _ended(status: object) -> bool:
     return isinstance(status, dict) and (status.get("state_key") == ABORTED_STATE or status.get("is_archived_state") is True)
 
 
-def _moment(value: object) -> datetime | None:
+def node_time(value: object) -> datetime | None:
     """A node's begin or finish time (ISO 8601, "" when it has none) as an aware time, or None."""
     if not isinstance(value, str) or not value:
         return None
@@ -189,8 +189,8 @@ def _flow(data: object) -> dict | None:
                 "name": str(row.get("name") or ""),
                 "state": _NODE_STATES[row["status"]],
                 "owners": [owner for owner in owners if isinstance(owner, str) and owner] if isinstance(owners, list) else [],
-                "began_at": _moment(row.get("actual_begin_time")),
-                "finished_at": _moment(row.get("actual_finish_time")),
+                "began_at": node_time(row.get("actual_begin_time")),
+                "finished_at": node_time(row.get("actual_finish_time")),
             }
         )
     links = data.get("connections") if isinstance(data, dict) else None
@@ -204,6 +204,12 @@ def node(flow: Mapping | None, node_id: str | None) -> dict | None:
     """The one node of a flow an id or a state key names, as the host's context may give either; None when none or several do."""
     found = [row for row in flow["nodes"] if node_id in (row["id"], row["key"])] if flow and node_id else []
     return found[0] if len(found) == 1 else None
+
+
+def same_node_visit(row: Mapping | None, expected_begin: object) -> bool:
+    """A node key can be reused after rollback. Both reads must identify the same actual start."""
+    expected = node_time(expected_begin)
+    return expected is not None and row is not None and row.get("began_at") == expected
 
 
 def successors(flow: Mapping | None, key: str) -> list[str] | None:

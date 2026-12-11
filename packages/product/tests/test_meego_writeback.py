@@ -620,6 +620,31 @@ def test_a_node_already_where_it_should_be_is_not_asked_again_and_a_completed_on
     assert review.node("sqe", "handin", "rollback", reason="追溯说明缺批次号")["state"] == "unchanged" and len(host.writes) == 2
 
 
+def test_review_completion_needs_the_original_visit_before_and_after_the_operation(monkeypatch):
+    host = WorkItem()
+    original = datetime(2026, 12, 11, 9, tzinfo=timezone.utc)
+    later = original.replace(hour=10)
+    visit = (original.isoformat(), original.replace(minute=10))
+    host.nodes = {"review": {"state": "ongoing", "began_at": later}}
+    steps = Steps(host, ITEM, ROUND, "review")
+    receipt = steps.node("sqe", "review", "confirm", review_visit=visit)
+    assert receipt == {"state": "unverified", "command_sent": False, "observed_begin": later.isoformat(), "observed_state": "ongoing"}
+    assert not host.writes
+
+    original_read = host.workflow
+    host.nodes["review"]["began_at"] = original
+
+    def latest(*args):
+        if host.writes:
+            host.nodes["review"].update(began_at=later, finished_at=later)
+        return original_read(*args)
+
+    monkeypatch.setattr(host, "workflow", latest)
+    receipt = steps.node("sqe", "review", "confirm", review_visit=visit)
+    assert receipt == {"state": "unverified", "command_sent": True, "observed_begin": later.isoformat(), "observed_state": "done"}
+    assert host.writes == [("sqe", "confirm:review")]
+
+
 def test_a_refused_node_is_told_with_its_reason_and_never_sent_again_or_as_someone_else():
     host = WorkItem()
     host.nodes = {"handin": {"state": "ongoing"}}

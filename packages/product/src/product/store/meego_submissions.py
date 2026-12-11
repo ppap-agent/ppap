@@ -669,7 +669,9 @@ def handoff(conn, tenant_id: str, object_ref: str) -> dict | None:
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """SELECT s.node_key, s.handin, s.handin_reason, s.handin_by, s.handed_at, s.void_cause, s.voided_at, s.materials, s.user_key, s.submitted_by::text AS submitted_by,
-                      v.state AS review_state, v.decision AS review_decision
+                      v.state AS review_state, v.decision AS review_decision, v.node_key AS review_node_key, v.created_at AS review_created_at,
+                      v.steps->'node'->>'began_at' AS review_began_at,
+                      coalesce(v.steps->'observed_completion'->>'at', v.steps->'node'->>'at') AS review_finished_at
                FROM product.meego_submissions s LEFT JOIN product.meego_reviews v ON v.round_id = s.round_id AND v.tenant_id = s.tenant_id
                WHERE s.round_id = %s AND s.tenant_id = %s AND s.state = 'accepted' LIMIT 1""",
             (latest["id"], tenant_id),
@@ -690,6 +692,10 @@ def handoff(conn, tenant_id: str, object_ref: str) -> dict | None:
         "voided_at": row.get("voided_at"),
         "review_state": row.get("review_state"),
         "review_decision": row.get("review_decision"),
+        "review_node_key": row.get("review_node_key"),
+        "review_created_at": row.get("review_created_at"),
+        "review_began_at": row.get("review_began_at"),
+        "review_finished_at": row.get("review_finished_at"),
         "submitter_key": row.get("user_key"),
         "submitted_by": row.get("submitted_by"),
         "materials": row.get("materials"),

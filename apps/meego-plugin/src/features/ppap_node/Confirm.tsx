@@ -12,7 +12,7 @@ import {
   ADDED_LIMIT, byFile, DECISION_LABELS, emptyDraft, forecast, missing, payload, result, STANCE_LABELS, STANCES, WORDS_LIMIT,
   type Added, type Choice, type Draft, type Outcome, type ReviewItem, type ReviewRead, type Stance,
 } from './review';
-import { tagOf, UNVERIFIED_REVIEW, type View } from './status';
+import { tagOf, REVIEW_VISIT_NOTICE, type View } from './status';
 
 const { Text, Paragraph } = Typography;
 
@@ -73,12 +73,12 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
   const path = `${itemPath(item)}/review`;
   const query = node ? `?node_id=${encodeURIComponent(node)}` : '';
 
-  const read = useCallback(async (fresh: boolean, expectedRound?: string) => {
+  const read = useCallback(async (fresh: boolean, expected?: ReviewRead) => {
     try {
       const got = await call<ReviewRead>(path + query);
-      if (expectedRound && got.round.id !== expectedRound) {
+      if (expected && (got.round.id !== expected.round.id || got.node_began_at !== expected.node_began_at)) {
         request.current = '';
-        setNotice('轮次已变，请查看当前资料后再决定。');
+        setNotice(got.round.id !== expected.round.id ? '轮次已变，请查看当前资料后再决定。' : '评审节点已变化，请核对当前资料后重新决定。');
         setDraft(emptyDraft());
         setAnswered(null);
         setScreen({ kind: 'read', read: got });
@@ -122,7 +122,8 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
   async function send(again: boolean) {
     if (busy) return;
     const id = request.current || (request.current = newId());
-    const body = { request_id: id, expected_round_id: got.round.id, ...(node ? { node_id: node } : {}), ...(again ? {} : payload(keys, draft, form, stale)) };
+    const body = { request_id: id, expected_round_id: got.round.id, ...(node ? { node_id: node } : {}),
+      ...(again ? {} : { expected_node_began_at: got.node_began_at, ...payload(keys, draft, form, stale) }) };
     setBusy(true);
     setNotice('');
     try {
@@ -131,12 +132,12 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
       setAnswered(review);
       if (review.state === 'done') toast('success', `已确认：${review.decision ? DECISION_LABELS[review.decision] : '已完成'}`);
       else if (review.state === 'returned') toast('success', '已退回给供应商');
-      if (review.state === 'done' || review.state === 'returned') void reload();
+      if (review.state === 'done' || review.state === 'returned' || review.state === 'visit_unverified') void reload();
     } catch (error) {
       if (!refused(error)) {
         // PPAP may have it: what it has is read back, and the next click asks under the same id.
-        const now = await read(false, got.round.id);
-        if (now && now.round.id !== got.round.id) return;
+        const now = await read(false, got);
+        if (now && (now.round.id !== got.round.id || now.node_began_at !== got.node_began_at)) return;
         if (!now?.review) {
           // PPAP answered in its own words and holds no answer of this review: nothing was done, and its sentence
           // (Feishu Project could not be read just now, say) is what the person needs.
@@ -152,7 +153,12 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
       if (lostAccess(error)) return leave.current.onRefused(say(error), evidenceUnavailable(error));
       toast('error', say(error));
       // What the form was filled in against is no longer so: read it again and start over.
-      if (code === 'decision_round_changed' || code === 'review_items_changed' || code === 'review_materials_changed' || code === 'review_not_open') {
+      if (code === 'decision_round_changed' || code === 'review_visit_changed' || code === 'review_items_changed' || code === 'review_materials_changed' || code === 'review_not_open') {
+        if (code === 'review_visit_changed') {
+          setNotice('评审节点已变化，请核对当前资料后重新决定。');
+          setDraft(emptyDraft());
+          setScreen({ kind: 'reading' });
+        }
         await read(true);
         void reload();
       }
@@ -168,7 +174,8 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
   const retry = <Button theme="solid" type="primary" block={at === 'full'} disabled={busy} loading={busy} onClick={() => void send(true)}>再试一次</Button>;
 
   // After the click: where the confirmation stands. The summary read next changes what this node shows.
-  if (settled?.state === 'completion_unverified') return said({ tag, text: UNVERIFIED_REVIEW, tone: 'warning', spinning: false });
+  const visit = REVIEW_VISIT_NOTICE[settled?.state ?? ''];
+  if (visit) return said({ tag, text: visit, tone: 'warning', spinning: false });
   if (settled?.state === 'done') {
     return said({ tag, text: `已确认：${settled.decision ? DECISION_LABELS[settled.decision] : '已完成'}，本节点已完成。`, tone: 'muted', spinning: false });
   }
@@ -181,6 +188,8 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
   if (settled?.state === 'writing' || settled?.state === 'unknown') {
     return said({ tag, text: '上一次确认还没做完。点「再试一次」接着做完，已经写好的不会重写。', tone: 'warning', spinning: false }, retry);
   }
+  if (!got.node_began_at) return said({ tag, text: '暂时无法核对这次评审节点的开始时间，请刷新后再确认。', tone: 'warning', spinning: false },
+    <Button type="tertiary" onClick={() => void read(true)}>刷新</Button>);
 
   const failed = settled?.state === 'failed'
     ? `上一次确认没有做成：${explain(settled.reason?.code, settled.reason?.message) || '飞书项目拒绝了这次操作'}`
