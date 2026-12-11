@@ -484,7 +484,9 @@ class RuleGap(Artifact):
     question: _Text
     sources: tuple[EvidenceSource, ...] = Field(min_length=1)
 
-    def to_clarification_candidate(self, *, clause_id: str) -> dict[str, Any]:
+    def to_clarification_candidate(self, *, clause_id: str) -> dict[str, Any] | None:
+        if self.mode == "review":
+            return None
         return {
             "clause_id": clause_id,
             "point_id": self.point_id,

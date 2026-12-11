@@ -1146,7 +1146,7 @@ def _pdf_absence(carrier: CarrierWorkbook, terms: Sequence[str]) -> tuple[list[E
     with fitz.open(carrier.doc.path) as original:
         for page in original:
             source = EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=PdfPage(page=page.number + 1))
-            text = native_form_text(page)
+            text = native_form_text(page, printed_labels=True)
             if text is None or any(label_key(term) in label_key(text) for term in terms):
                 pending.append(source)
             else:

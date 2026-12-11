@@ -475,6 +475,7 @@ def test_only_an_undefined_criterion_becomes_a_rule_clarification():
     proof = ClauseProof(outcomes=(Undetermined(gap=review),))
     assert ProofChecker.verify_clause_proof(proof, target_version="target", allowed_versions=VERSIONS, rule_text=quote).ok
     fields = proof_result_fields(proof, source_format="xlsx", clause_id="L07:3")
+    assert review.to_clarification_candidate(clause_id="L07:3") is None
     assert fields["status"] == "UNABLE" and fields["clarifications"] == []
     assert fields["suggestions"] == "本项需人工核对，请核对两表中的 OP10。"
     historical = RuleGap.model_validate({key: value for key, value in review.model_dump().items() if key != "mode"})

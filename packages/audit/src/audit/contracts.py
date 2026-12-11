@@ -307,7 +307,11 @@ def proof_result_fields(proof: ClauseProof, *, source_format: str, clause_id: st
     kinds = {source.kind for source in sources}
     scope = proof.scope
     checks_performed = len(sources) if sources else (0 if proof.status in {"PASS", "NG", "NA"} else None)
-    clarifications = [point.to_clarification_candidate(clause_id=clause_id) for point in proof.proof_points() if clause_id and isinstance(point, RuleGap) and point.mode == "clarify"]
+    clarifications = []
+    if clause_id:
+        for point in proof.proof_points():
+            if isinstance(point, RuleGap) and (candidate := point.to_clarification_candidate(clause_id=clause_id)):
+                clarifications.append(candidate)
     evidence = (
         {
             "required": "structure_or_visual",

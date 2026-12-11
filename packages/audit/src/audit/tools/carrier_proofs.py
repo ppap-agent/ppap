@@ -45,9 +45,8 @@ from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, Evide
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.engine.runtime import get_runtime
 from audit.evidence import native_pdf_cells, resolve
-from audit.kinds import PpapDocumentType, unidentified_type
+from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
-from audit.presets import customer_presets, preset_document_type
 from audit.proofs import (
     BoundsCriterion,
     ClauseProof,
@@ -69,7 +68,7 @@ from audit.proofs import (
     proof_all,
 )
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_bounds, check_scalar
-from audit.tools.batch import unidentified_files, version_of
+from audit.tools.batch import registered_counterparts, unidentified_files, version_of
 from audit.tools.compare import compact, inline_field_value
 from audit.tools.layout_extractors import (
     ColumnBindSpec,
@@ -1021,13 +1020,11 @@ def open_related_carriers(
 ) -> Iterator[tuple[tuple[CarrierWorkbook, ...], Violated | Undetermined | None]]:
     """Resolve a required peer by its frozen role. A native sheet title may identify an otherwise unclassified peer."""
     name = doc_type.get_type_name()
-    titles = {compact(alias) for alias in doc_type.iter_aliases()}
-    roles = titles | {compact(p.source_type) for p in customer_presets() if preset_document_type(p) == name}
-    if any(unidentified_type(role) or compact(role) in roles for role in batch.unavailable_files.values()):
+    own = target_carrier.file_version_id
+    peers, unavailable = registered_counterparts(batch, own, doc_type)
+    if unavailable:
         raise UnreadableOriginal("本轮冻结关联资料无法读取，不能完成本项核对。", None)
 
-    own = target_carrier.file_version_id
-    peers = {item.audit_id: item for role, items in batch.by_doc_type.items() if compact(role) in roles for item in items if item.audit_id != own}
     unknown = {item.audit_id: item for item in unidentified_files(batch, own)}
 
     def pending(items: Sequence[AuditInput], reason: str) -> Undetermined:
@@ -1035,7 +1032,7 @@ def open_related_carriers(
         return Undetermined(gap=UnreadGap(point_id=f"reference-{name}", scope_label=name, reason=reason, sources=sources))
 
     if single and len(peers) > 1:
-        yield (), pending(tuple(peers.values()), f"存在多份{name}，无法确定主文档")
+        yield (), pending(peers, f"存在多份{name}，无法确定主文档")
         return
     if not peers and not unknown:
         defect = SupplyDefect(
@@ -1052,7 +1049,7 @@ def open_related_carriers(
     with ExitStack() as stack:
         opened: list[CarrierWorkbook] = []
         unresolved = []
-        for item in (*peers.values(), *unknown.values()):
+        for item in (*peers, *unknown.values()):
             unidentified = item.audit_id in unknown
             version = version_of(item)
             metadata = item.file_metadata
@@ -1077,7 +1074,7 @@ def open_related_carriers(
                 continue
             opened.append(rel_carrier)
         if single and len(opened) > 1:
-            yield (), pending(tuple(item for item in (*peers.values(), *unknown.values()) if item not in unresolved), f"存在多份{name}，无法确定主文档")
+            yield (), pending(tuple(item for item in (*peers, *unknown.values()) if item not in unresolved), f"存在多份{name}，无法确定主文档")
             return
         gap = pending(unresolved, f"已提供的关联原件类型尚未确定，需核实是否为{name}") if unresolved else None
         yield (() if gap and single else tuple(opened)), gap

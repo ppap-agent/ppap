@@ -5,7 +5,7 @@ from pathlib import Path
 
 from audit.contracts import AuditInput, GroupContextInput
 from audit.kinds import PpapDocumentType, unidentified_type
-from audit.presets import customer_presets
+from audit.presets import customer_presets, preset_document_type
 from audit.tools.compare import compact
 
 
@@ -46,6 +46,15 @@ def related_files(batch: GroupContextInput | None, own: str, terms: tuple[str, .
     if batch is None:
         return []
     return [item for kind, items in batch.by_doc_type.items() if kind_matches(kind, terms, customer=customer) for item in items if item.audit_id != own]
+
+
+def registered_counterparts(batch: GroupContextInput, own: str, doc_type: PpapDocumentType, *aliases: str) -> tuple[list[AuditInput], bool]:
+    """Readable files with this exact frozen role, and whether an unavailable file could have that role."""
+    roles = {compact(alias) for alias in (doc_type.name, *doc_type.iter_aliases(), *aliases)}
+    roles.update(compact(p.source_type) for p in customer_presets() if preset_document_type(p) == doc_type.get_type_name())
+    found = {item.audit_id: item for role, items in batch.by_doc_type.items() if compact(role) in roles for item in items if item.audit_id != own}
+    unavailable = any(unidentified_type(role) or compact(role) in roles for role in batch.unavailable_files.values())
+    return list(found.values()), unavailable
 
 
 def unidentified_files(group: GroupContextInput | None, own: str) -> list[AuditInput]:

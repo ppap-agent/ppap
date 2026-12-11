@@ -321,11 +321,21 @@ def test_unreadable_caption_cannot_prove_the_flow_column_is_missing(tmp_path):
     assert {source.file_version_id for source in gap.sources} == {"reference"}
 
 
-@pytest.mark.parametrize(("title", "note", "kind"), [("Process Flow Diagram", "装配", RuleGap), ("Record", "装配", ScopeDefect), ("Document No", "See process flow", UnreadGap)])
-def test_pdf_flow_table_is_identified_from_its_printed_title(tmp_path, monkeypatch, native_table_pdf, title, note, kind):
+@pytest.mark.parametrize(
+    ("title", "note", "graphic", "kind"),
+    [("Process Flow Diagram", "装配", None, RuleGap), ("Record", "装配", "cell_fill", ScopeDefect), ("Record", "装配", "mark", UnreadGap), ("Document No", "See process flow", None, UnreadGap)],
+)
+def test_pdf_flow_table_is_identified_from_its_printed_title(tmp_path, monkeypatch, native_table_pdf, title, note, graphic, kind):
     path = tmp_path / "reference.pdf"
     rows = [(title, "", ""), ("工序号", "工序名称", "特性类别"), ("OP10", note, "G")]
     regions = native_table_pdf(path, rows)
+    if graphic:
+        with fitz.open(path) as original:
+            box = fitz.Rect(regions["B1"][1])
+            if graphic == "mark":
+                box = box + (15, 8, -15, -8)
+            original[0].draw_rect(box, color=None, fill=(0.7, 0.7, 0.7))
+            original.saveIncr()
     book = Workbook()
     book.active.title = "转换结果"
     for row in rows:

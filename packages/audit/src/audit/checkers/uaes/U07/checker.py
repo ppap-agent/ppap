@@ -47,10 +47,11 @@ from audit.clauses import clause
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
 from audit.engine.rule_engine.context import unable as incomplete
+from audit.kinds import PpapDocumentType
 from audit.models import FileSpan
 from audit.proofs import BoundsCriterion, ClauseProof, Defect, Met, NotApplicable, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
 from audit.tools.audit_ir import Read, check_bounds
-from audit.tools.batch import has_unavailable_counterpart, original_name, related_files
+from audit.tools.batch import original_name, registered_counterparts
 from audit.tools.compare import any_of, same_unique
 from audit.tools.relations import matching_rows
 
@@ -924,9 +925,8 @@ def cover_by_number_and_name(read: Rows) -> ClauseProof:
 
 def _cover_by_number_and_name(read: Rows) -> ClauseProof:
     ctx = read.scope
-    flow_types = ("过程流程图", "PFD")
-    pfds = related_files(read.batch, read.target.audit_id, flow_types, customer="UAES")
-    pending_flow = read.untyped() or has_unavailable_counterpart(read.batch, flow_types, customer="UAES")
+    pfds, unavailable = registered_counterparts(read.batch, read.target.audit_id, PpapDocumentType.PROCESS_FLOW_CHART, "PFD", "过程流程图（PFD）")
+    pending_flow = unavailable or read.untyped()
     if not pfds:
         if pending_flow:
             raise incomplete("同批次有类型或内容尚未核实的冻结原件，尚不能确认是否提交了过程流程图，需人工复核。")
