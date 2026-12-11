@@ -58,6 +58,11 @@ export function refused(error: unknown): boolean {
   return error instanceof PpapError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
 }
 
+/** The account can no longer read this work item. A missing receipt or a refusal of one action is separate. */
+export function lostAccess(error: unknown): boolean {
+  return error instanceof PpapError && (error.status === 401 || error.code === 'meego_work_item_not_found' || error.code === 'meego_access_denied' || error.code === 'meego_space_not_registered');
+}
+
 export function newId(): string {
   return crypto.randomUUID();
 }

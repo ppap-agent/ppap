@@ -5,7 +5,7 @@ import { Button, Spin, Typography } from '@douyinfe/semi-ui';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useReturn } from '../../shared/feedback';
 import { itemPath, workItem, type Item } from '../../shared/host';
-import { call, refused, say, startSession } from '../../shared/ppap';
+import { call, lostAccess, PpapError, refused, say, startSession } from '../../shared/ppap';
 import Confirm from './Confirm';
 import { Frame, type Layout } from './Frame';
 import Readonly from './Readonly';
@@ -43,6 +43,11 @@ export default function Control({ context, watch, layout: at = 'web' }: Props) {
   const denied = useRef(false);
   const turn = useRef(0);
 
+  const refuse = useCallback((text: string) => {
+    denied.current = true;
+    setScreen({ kind: 'error', text, retry: false });
+  }, []);
+
   const load = useCallback(async () => {
     const current = ++turn.current;
     try {
@@ -64,12 +69,16 @@ export default function Control({ context, watch, layout: at = 'web' }: Props) {
       setBehind(false);
       setScreen({ kind: 'ready', item: target, summary });
     } catch (error) {
-      if (current !== turn.current) return;
-      // A line already shown stays; only say that it may be out of date.
+      if (denied.current || current !== turn.current) return;
+      if (lostAccess(error) || (error instanceof PpapError && error.status === 403)) {
+        refuse(say(error));
+        return;
+      }
+      // Keep the last readable state during a transient refresh failure.
       if (shown.current) setBehind(true);
       else setScreen({ kind: 'error', text: say(error), retry: !refused(error) });
     }
-  }, [context]);
+  }, [context, refuse]);
 
   const queued = useRef<ReturnType<typeof setTimeout>>();
   const soon = useCallback(() => {
@@ -132,10 +141,6 @@ export default function Control({ context, watch, layout: at = 'web' }: Props) {
     };
   }, [where, watch, soon]);
 
-  const refuse = useCallback((text: string) => {
-    denied.current = true;
-    setScreen({ kind: 'error', text, retry: false });
-  }, []);
   const patch = useCallback((change: (summary: Summary) => Summary) => {
     setScreen(previous => (previous.kind === 'ready' ? { ...previous, summary: change(previous.summary) } : previous));
   }, []);

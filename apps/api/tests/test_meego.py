@@ -1688,11 +1688,15 @@ class HandoverSpace(WrittenSpace):
     def confirm(self, request_id: str | None = None, **body):
         """The SQE confirms from the review node's control."""
         self.acting(self.sqe_key)
-        return self.client.post(ITEM + "/review", json={"request_id": request_id or str(uuid.uuid4()), "node_id": "node_review", **body}, headers=self.sqe)
+        return self.client.post(
+            ITEM + "/review", json={"request_id": request_id or str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": (self.handed() or {}).get("round_id"), **body}, headers=self.sqe
+        )
 
     def release(self, headers: dict, who: str, **body):
         self.acting(who)
-        return self.client.post(ITEM + "/release", json={"request_id": str(uuid.uuid4()), "node_id": "node_handin", **body}, headers=headers)
+        return self.client.post(
+            ITEM + "/release", json={"request_id": str(uuid.uuid4()), "node_id": "node_handin", "expected_round_id": (self.handed() or {}).get("round_id"), **body}, headers=headers
+        )
 
     def stored_review(self, round_id: str) -> dict | None:
         from product.store import meego_reviews
@@ -1937,7 +1941,7 @@ def test_a_node_operation_answered_for_that_did_not_move_the_node_is_not_taken_f
         assert (shown["mode"], shown["review"]["state"]) == ("confirm", "writing")
         host.inert_nodes.clear()
         space.acting(space.sqe_key)
-        done = client.post(ITEM + "/review", json={"request_id": str(uuid.uuid4()), "node_id": "node_review"}, headers=space.sqe)
+        done = client.post(ITEM + "/review", json={"request_id": str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": round_id}, headers=space.sqe)
         assert done.json() == {"review": {"decision": "approved", "state": "done", "reason": None}} and host.node("sqe_review")["status"] == 3
 
 
@@ -2129,7 +2133,7 @@ def test_manual_release_is_the_next_nodes_owner_click_which_sets_the_conclusion_
         assert client.post(ITEM + "/release", json={"request_id": str(uuid.uuid4())}, headers=space.sqe).json() == {"error": "invalid_release_request"}
 
         # A round that passed needs no release, though its node is still under way.
-        space.handed_round(unable=1)
+        earlier = space.handed_round(unable=1)
         assert host.values["field_ppap"] == "703" and not can_release(space.sqe_key, space.sqe)
         refused = space.release(space.sqe, space.sqe_key)
         assert (refused.status_code, refused.json()["error"], refused.json()["message"]) == (409, "release_not_open", "这一轮现在不能人工放行，请刷新后看最新状态。")
@@ -2141,6 +2145,9 @@ def test_manual_release_is_the_next_nodes_owner_click_which_sets_the_conclusion_
         assert host.values["field_ppap"] == "702" and len(host.node_calls) == calls and space.handed()["handin"] is None
         shown = space.summary("node_handin")
         assert (shown["can_release"], shown["can_complete"], shown["handin"], shown["review"]) == (False, False, None, {"pending": 2, "decision": None, "state": None})
+        refused = space.release(space.sqe, space.sqe_key, expected_round_id=earlier)
+        assert (refused.status_code, refused.json()["error"]) == (409, "decision_round_changed")
+        assert host.values["field_ppap"] == "702" and len(host.node_calls) == calls
         # Only an owner of a node that directly follows may release, and only from the hand-in node's control.
         assert can_release(space.sqe_key, space.sqe) and not can_release(space.admin_key, space.admin) and not can_release(space.sqe_key, space.sqe, "node_review")
         for headers, who in ((space.supplier, space.supplier_key), (space.admin, space.admin_key)):
@@ -2179,7 +2186,7 @@ def test_manual_release_is_the_next_nodes_owner_click_which_sets_the_conclusion_
 
         # What the round found to fix is now the SQE's to take a stance on, before what it left undecided.
         view = space.review().json()
-        assert view["round"] == {"number": 2, "conclusion": "不符合", "released": True} and view["overview"] == {"audited": 1, "pending": 3}
+        assert view["round"] == {"id": round_id, "number": 2, "conclusion": "不符合", "released": True} and view["overview"] == {"audited": 1, "pending": 3}
         assert [item["number"] for item in view["items"]] == ["2-1", "2-S1", "2-S2"] and view["items"][0]["text"].startswith("没有写检验频次（《控制计划》")
         assert space.summary("node_handin")["review"] == {"pending": 3, "decision": None, "state": None}
 
@@ -2200,7 +2207,7 @@ def test_rejecting_rolls_the_handin_node_back_clears_the_conclusion_and_returns_
         assert shown.status_code == 200 and shown.headers["Cache-Control"] == "private, no-store"
         view = shown.json()
         assert set(view) == {"round", "overview", "unaudited_fields", "items", "previous_rejected", "form", "review", "stale"}
-        assert view["round"] == {"number": 1, "conclusion": "待审核", "released": False} and view["overview"] == {"audited": 1, "pending": 2}
+        assert view["round"] == {"id": round_id, "number": 1, "conclusion": "待审核", "released": False} and view["overview"] == {"audited": 1, "pending": 2}
         assert (view["unaudited_fields"], view["previous_rejected"], view["review"], view["stale"]) == ([], [], None, False)
         first, second = view["items"]
         assert set(first) == {"key", "number", "document", "file", "field_name", "location", "text"}
@@ -2382,9 +2389,13 @@ def test_a_round_with_nothing_left_to_the_sqe_is_confirmed_without_a_single_item
         round_id = space.handed_round(passed=True)
         assert host.values["field_ppap"] == "701" and host.comments[-1].endswith(" 第 1 轮资料已递交，没有待 SQE 判断的项，请在评审节点的「PPAP 预审」控件里确认")
         view = space.review().json()
-        assert view["round"] == {"number": 1, "conclusion": "符合", "released": False} and (view["items"], view["overview"]) == ([], {"audited": 1, "pending": 0})
+        assert view["round"] == {"id": round_id, "number": 1, "conclusion": "符合", "released": False} and (view["items"], view["overview"]) == ([], {"audited": 1, "pending": 0})
         assert view["form"] == {"category": {"type": None, "options": []}, "deadline": False, "list": False, "fields": [{"field_key": "field_files", "name": "控制计划"}]}
         assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["review"] == {"pending": 0, "decision": None, "state": None}
+        for expected, reason in ((None, "decision_round_required"), (str(uuid.uuid4()), "decision_round_changed")):
+            refused = space.confirm(expected_round_id=expected, items=[])
+            assert (refused.status_code, refused.json()["error"]) == (409, reason)
+            assert space.stored_review(round_id) is None and host.node("sqe_review")["status"] == 2
         # No item, so nothing to disagree with: approved.
         done = space.confirm()
         assert (done.status_code, done.json()) == (200, {"review": {"decision": "approved", "state": "done", "reason": None}})
@@ -2422,7 +2433,7 @@ def test_a_review_whose_node_cannot_complete_keeps_what_it_wrote_and_only_comple
         # Filled: 「再试一次」 sends only the request and the node, and the node completes.
         del host.node_refusals[("sqe_review", "confirm")]
         space.acting(space.sqe_key)
-        done = client.post(ITEM + "/review", json={"request_id": str(uuid.uuid4()), "node_id": "node_review"}, headers=space.sqe)
+        done = client.post(ITEM + "/review", json={"request_id": str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": round_id}, headers=space.sqe)
         assert (done.status_code, done.json()) == (200, {"review": {"decision": "approved", "state": "done", "reason": None}})
         assert len(host.item_writes) == writes and len(host.node_calls) == calls + 2 and host.node("sqe_review")["status"] == 3
         kept = space.stored_review(round_id)
@@ -2563,7 +2574,7 @@ def test_a_rollback_nobody_answered_for_is_carried_on_by_the_next_click_under_th
         # 「再试一次」: the workflow is read first, then the same request goes out under the same key, and the rest follows.
         del host.node_refusals[("handin", "rollback")]
         space.acting(space.sqe_key)
-        again = client.post(ITEM + "/review", json={"request_id": str(uuid.uuid4()), "node_id": "node_review"}, headers=space.sqe)
+        again = client.post(ITEM + "/review", json={"request_id": str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": round_id}, headers=space.sqe)
         assert again.json() == {"review": {"decision": "rejected", "state": "returned", "reason": None}}
         keys = [key for who, what, key in host.idempotency if what == "node:handin:rollback"]
         assert len(keys) == 2 and len(set(keys)) == 1
@@ -2601,7 +2612,7 @@ def test_a_handin_node_reopened_by_other_means_voids_the_conclusion_with_or_with
 
         def reopen() -> None:
             # As Feishu Project leaves the nodes after a rollback done there: the hand-in node under way, the next not started.
-            host.node("handin").update(status=2, actual_begin_time=(datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat(), actual_finish_time="")
+            host.node("handin").update(status=2, actual_begin_time=datetime.now(timezone.utc).isoformat(), actual_finish_time="")
             host.node("sqe_review").update(status=1, actual_begin_time="", actual_finish_time="")
 
         # A rollback told of before anything is handed in says nothing about a round.

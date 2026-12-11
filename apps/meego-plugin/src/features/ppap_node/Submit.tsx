@@ -7,7 +7,7 @@ import { Button, List, Spin, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { confirm, toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
-import { call, explain, newId, PpapError, refused, say } from '../../shared/ppap';
+import { call, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, Head, type Face } from './Frame';
 import { ItemList, ItemTable } from './Items';
 import { view, type Handin, type Returned, type RoundItems, type Submission, type Summary } from './status';
@@ -101,7 +101,7 @@ export default function Submit({ at, item, node, summary, behind, reload, patch,
       setRead({ round: wanted, state: 'read', items: same ? items : null });
     }).catch(error => {
       if (!live) return;
-      if (error instanceof PpapError && (error.status === 401 || error.status === 403)) onRefused(say(error));
+      if (lostAccess(error) || (error instanceof PpapError && error.status === 403)) onRefused(say(error));
       else setRead({ round: wanted, state: 'failed', items: null });
     });
     return () => {
@@ -154,7 +154,8 @@ export default function Submit({ at, item, node, summary, behind, reload, patch,
         patch(previous => ({ ...previous, submission: known }));
       }
     } catch (error) {
-      if (open()) setDoubt(true);
+      if (lostAccess(error)) onRefused(say(error));
+      else if (open()) setDoubt(true);
       else if (refused(error)) {
         setDoubt(false);
         toast('error', say(error));
@@ -178,12 +179,13 @@ export default function Submit({ at, item, node, summary, behind, reload, patch,
       });
       if (!agreed) return;
       try {
-        const body = { request_id: newId(), ...(node ? { node_id: node } : {}) };
+        const body = { request_id: newId(), expected_round_id: summary.round?.id, ...(node ? { node_id: node } : {}) };
         const { handin } = await call<{ handin?: Handin }>(`${where}/release`, { method: 'POST', body });
         completed(handin, '已放行，资料已递交');
       } catch (error) {
         // PPAP's own sentence first, also when what became of it is not known.
-        if (refused(error)) toast('error', say(error));
+        if (lostAccess(error)) onRefused(say(error));
+        else if (refused(error)) toast('error', say(error));
         else toast('warning', (error instanceof PpapError && explain(error.code, error.text)) || '没有确认放行有没有完成，请看最新状态。');
       } finally {
         void reload();

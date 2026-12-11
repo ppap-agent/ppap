@@ -1039,6 +1039,26 @@ def test_items_of_another_round_than_the_summary_names_are_not_drawn(browser, di
         page.close()
 
 
+@pytest.mark.parametrize(("status", "code"), [(403, "meego_access_denied"), (404, "meego_work_item_not_found")])
+def test_refresh_after_access_ends_removes_previous_round_and_actions(browser, dist, status, code):
+    page = host_page(browser, 1280)
+    try:
+        page.clock.install()
+        case = Host(page, dist)
+        case.open()
+        expect(items_box(control(page))).to_be_visible()
+        case.handlers.append(lambda method, path, body: (status, {"error": code}) if path == ITEM + "/summary" else None)
+        page.clock.run_for(6000)
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        page.clock.run_for(1000)
+        expect(page.get_by_role("alert")).to_be_visible()
+        expect(page.get_by_role("button")).to_have_count(0)
+        expect(items_box(control(page))).to_have_count(0)
+        case.checked()
+    finally:
+        page.close()
+
+
 def test_items_refused_end_the_control_like_a_refused_summary(browser, dist):
     page = host_page(browser, 1280)
     try:
@@ -1308,7 +1328,7 @@ def test_the_review_nodes_owner_lets_a_round_through_only_after_confirming(brows
         page.evaluate("window.confirmAnswer = true")
         card.get_by_role("button", name="放行").click()
         eventually(page, lambda: len(case.releases) == 1)
-        assert set(case.releases[0]) == {"request_id", "node_id"} and UUID.match(case.releases[0]["request_id"]) and case.releases[0]["node_id"] == "node_supply"
+        assert case.releases[0]["expected_round_id"] == "round-2" and UUID.match(case.releases[0]["request_id"]) and case.releases[0]["node_id"] == "node_supply"
         expect(card.locator(".semi-tag")).to_have_text("人工放行")
         if completed:
             expect(card.get_by_role("status")).to_have_text("已递交，有 3 项待 SQE 判断。")
@@ -1590,6 +1610,11 @@ def test_a_refusal_is_said_in_ppaps_sentence_and_in_the_controls_own_words_only_
         card = control(page)
         button = card.get_by_role("button", name=action, exact=True)
         button.click()
+        if code == "meego_work_item_not_found":
+            expect(page.get_by_role("alert")).to_have_text(own)
+            expect(page.get_by_role("button")).to_have_count(0)
+            case.checked()
+            return
         eventually(page, lambda: case.toasts() == [("error", own)])
         expect(button).to_be_enabled()
         button.click()
@@ -1615,7 +1640,7 @@ STALE = "递交之后文件改过，这一轮的结论已作废。只能不认�
 def review_of(**extra):
     """GET …/review as the review node's owner reads it: two items wait for them, in two files."""
     return {
-        "round": {"number": 2, "conclusion": "待审核", "released": False},
+        "round": {"id": "round-2", "number": 2, "conclusion": "待审核", "released": False},
         "overview": {"audited": 3, "pending": 2},
         "unaudited_fields": [{"name": "10.2 材料、性能试验结果", "count": 1}, {"name": "5. 采购件追溯性评审清单", "count": 2}],
         "items": [
@@ -1720,7 +1745,7 @@ def test_the_review_nodes_owner_takes_a_stance_on_every_item_and_a_rejection_nee
         eventually(page, lambda: len(case.confirmations) == 1)
         sent = case.confirmations[0]
         assert UUID.match(sent.pop("request_id"))
-        assert sent == {"node_id": "node_review", "items": [{"key": "2-S1", "stance": "approved"}, {"key": "2-S2", "stance": "rejected", "words": WORDS}], "added": []}
+        assert sent == {"node_id": "node_review", "expected_round_id": "round-2", "items": [{"key": "2-S1", "stance": "approved"}, {"key": "2-S2", "stance": "rejected", "words": WORDS}], "added": []}
         eventually(page, lambda: case.toasts() == [("success", "已退回给供应商")])
         # Sent back: the node now only says where the round stands.
         expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已退回，等供应商重新提交。")
@@ -1784,6 +1809,7 @@ def test_a_conditional_approval_asks_for_category_and_deadline_takes_an_added_it
         first_id = sent.pop("request_id")
         assert sent == {
             "node_id": "node_review",
+            "expected_round_id": "round-2",
             "items": [{"key": "2-S1", "stance": "conditional", "words": "下次变更时补"}, {"key": "2-S2", "stance": "approved"}],
             "added": [{"text": "控制计划的反应计划待下次变更时补充", "stance": "conditional", "field_key": "field_cp"}],
             "category": "opt_supplier",
@@ -1795,7 +1821,7 @@ def test_a_conditional_approval_asks_for_category_and_deadline_takes_an_added_it
         expect(card.get_by_role("radio")).to_have_count(0)
         card.get_by_role("button", name="再试一次").click()
         eventually(page, lambda: len(case.confirmations) == 2)
-        assert set(case.confirmations[1]) == {"request_id", "node_id"} and case.confirmations[1]["request_id"] != first_id
+        assert case.confirmations[1]["expected_round_id"] == "round-2" and case.confirmations[1]["request_id"] != first_id
         expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已确认，条件认可。")
         expect(actions(card)).to_have_count(0)
         eventually(page, lambda: case.toasts() == [("success", "已确认：条件认可")])
@@ -1814,7 +1840,7 @@ def test_a_review_left_with_its_node_not_completed_is_found_again_on_opening(bro
         expect(actions(card)).to_have_text(["再试一次"])
         card.get_by_role("button", name="再试一次").click()
         eventually(page, lambda: len(case.confirmations) == 1)
-        assert set(case.confirmations[0]) == {"request_id", "node_id"}
+        assert set(case.confirmations[0]) == {"request_id", "node_id", "expected_round_id"}
         expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已确认，完全认可。")
         case.checked()
     finally:
@@ -1859,7 +1885,7 @@ def test_a_round_with_nothing_to_judge_is_still_confirmed_by_a_person_as_a_full_
         confirm_button(card).click()
         eventually(page, lambda: len(case.confirmations) == 1)
         sent = dict(case.confirmations[0])
-        assert UUID.match(sent.pop("request_id")) and sent == {"node_id": "node_review", "items": [], "added": []}
+        assert UUID.match(sent.pop("request_id")) and sent == {"node_id": "node_review", "expected_round_id": "round-2", "items": [], "added": []}
         expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已确认，完全认可。")
         eventually(page, lambda: case.toasts() == [("success", "已确认：完全认可")])
         case.checked()
@@ -1890,7 +1916,7 @@ def test_files_changed_after_the_hand_in_leave_only_a_rejection_with_one_sentenc
         confirm_button(card).click()
         eventually(page, lambda: len(case.confirmations) == 1)
         sent = dict(case.confirmations[0])
-        assert UUID.match(sent.pop("request_id")) and sent == {"node_id": "node_review", "note": "递交后文件有改动，请重新提交"}
+        assert UUID.match(sent.pop("request_id")) and sent == {"node_id": "node_review", "expected_round_id": "round-2", "note": "递交后文件有改动，请重新提交"}
         expect(card.get_by_role("status")).to_have_text("第 2 轮：SQE 已退回，等供应商重新提交。")
         case.fits()
         case.checked()

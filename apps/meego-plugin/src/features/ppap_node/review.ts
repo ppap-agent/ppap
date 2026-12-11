@@ -28,7 +28,7 @@ export type Form = {
 export type ReviewState = 'writing' | 'node_pending' | 'done' | 'returned' | 'failed' | 'unknown';
 export type Outcome = { decision: Stance | null; state: ReviewState; reason: { code: string; message: string | null } | null };
 export type ReviewRead = {
-  round: { number: number; conclusion: string | null; released: boolean };
+  round: { id: string; number: number; conclusion: string | null; released: boolean };
   overview: { audited: number; pending: number };
   /** Fields with files PPAP has no rules for: theirs to look at. */
   unaudited_fields: { name: string; count: number }[];

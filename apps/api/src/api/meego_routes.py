@@ -112,6 +112,8 @@ REVIEW_TRIES = 24
 # What follows a rejection's rollback, each on its own.
 REJECTION_REST = ("release", "fields", "checks", "comment")
 SAID = {
+    "decision_round_required": "当前控件没有提供资料轮次。这次操作没有执行，请更新插件并重新打开节点。",
+    "decision_round_changed": "无法确认你查看的是当前轮次。这次操作没有执行，请重新打开节点查看当前资料后再决定。",
     "invalid_review_request": "这次确认的内容不完整，请刷新后重新填写。",
     "review_not_owner": "只有本节点的负责人可以确认。",
     "review_not_open": "这一轮现在不能确认，请刷新后看最新状态。",
@@ -498,9 +500,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         session, binding, denied = host(request)
         if denied:
             return denied
-        principal = session.principal
         try:
             item = work_item(project_key, work_item_type_key, work_item_id)
+        except ValueError:
+            return JSONResponse({"error": "invalid_work_item"}, status_code=400)
+        return read_as(session.principal, binding, item)
+
+    def read_as(principal, binding, item: WorkItemRef) -> Seen | JSONResponse:
+        try:
             client = client_of(binding["plugin_id"])
             space = Space(principal.tenant_id, binding["plugin_id"], binding["meego_tenant_key"], item.project_key)
             chosen = submissions.space_settings(store, space, item.work_item_type_key)
@@ -763,6 +770,24 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 if locked:
                     guard.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock_key,))
 
+    @contextmanager
+    def decision_item(request, project_key, work_item_type_key, work_item_id):
+        session, binding, denied = host(request)
+        if denied:
+            yield denied
+            return
+        try:
+            item = work_item(project_key, work_item_type_key, work_item_id)
+        except ValueError:
+            yield JSONResponse({"error": "invalid_work_item"}, status_code=400)
+            return
+        # The viewer's files and settings can change while a preceding write holds the lock.
+        with item_lock(item, CLICK_WAIT_SECONDS) as locked:
+            if locked:
+                yield read_as(session.principal, binding, item)
+            else:
+                yield refuse("work_item_busy", 409, SAID["work_item_busy"])
+
     def record_handin(tenant_id: str, object_ref: str, round_id: str, receipt: dict, by: str) -> dict | None:
         """Keep what became of completing the round's hand-in node (``Steps.node``'s receipt, tried as ``by``); the
         work item's latest round as it then stands is returned (``handoff``)."""
@@ -855,6 +880,13 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return JSONResponse({"error": "submission_not_found"}, status_code=404)
         return JSONResponse({"submission": known}, headers={"Cache-Control": "no-store"})
 
+    def decision_round(body: dict, round_id: str) -> JSONResponse | None:
+        if not body.get("expected_round_id"):
+            return refuse("decision_round_required", 409, SAID["decision_round_required"])
+        if body["expected_round_id"] != round_id:
+            return refuse("decision_round_changed", 409, SAID["decision_round_changed"])
+        return None
+
     @app.post(item_base + "/release", include_in_schema=False)
     def meego_release(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
         """Let a round that did not pass through (人工放行), from the hand-in node's control (``node_id``): an owner of a
@@ -864,15 +896,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         Project does not complete it, the conclusion stays 人工放行 and the answer says why; submitting then only
         completes the node. Whether this person may is read from the workflow now: unreadable, it is refused."""
         node_id = as_node(body.get("node_id"))
-        request_id = _as_uuid(str(body.get("request_id") or "")) if set(body) <= {"request_id", "node_id"} else None
+        request_id = _as_uuid(str(body.get("request_id") or "")) if set(body) <= {"request_id", "node_id", "expected_round_id"} else None
         if not request_id or not node_id:
             return JSONResponse({"error": "invalid_release_request"}, status_code=400)
-        seen = read_item(request, project_key, work_item_type_key, work_item_id)
-        if isinstance(seen, JSONResponse):
-            return seen
-        with item_lock(seen.item, CLICK_WAIT_SECONDS) as locked:
-            if not locked:
-                return refuse("work_item_busy", 409, SAID["work_item_busy"])
+        with decision_item(request, project_key, work_item_type_key, work_item_id) as seen:
+            if isinstance(seen, JSONResponse):
+                return seen
             found = situation(seen, node_id)
             if not found["releaser"]:
                 return refuse("release_not_allowed", 403, SAID["release_not_allowed"])
@@ -880,6 +909,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             option = active_options(field).get(RELEASE_LABEL) if field else None
             if not found["releasable"] or not option:
                 return refuse("release_not_open", 409, SAID["release_not_open"])
+            if denied := decision_round(body, handed["round_id"]):
+                return denied
             steps = Steps(seen.client, seen.item, handed["round_id"], RELEASE)
             try:
                 written = steps.fields(seen.user_key, [{"field_key": str(field["field_key"]), "field_value": {"label": RELEASE_LABEL, "value": option}}], "conclusion")
@@ -998,7 +1029,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         audited = sum(entry["role"] == "target" for entry in (store.get_round(view["handed"]["round_id"]) or {}).get("inputs") or ())
         return JSONResponse(
             {
-                "round": {"number": view["number"], "conclusion": CONCLUSION_LABELS.get(view["found"]["conclusion"]), "released": view["released"]},
+                "round": {"id": view["handed"]["round_id"], "number": view["number"], "conclusion": CONCLUSION_LABELS.get(view["found"]["conclusion"]), "released": view["released"]},
                 "overview": {"audited": audited, "pending": len(view["items"])},
                 # Attachment fields holding files that no rule was bound to; the list PPAP itself uploads is not one.
                 "unaudited_fields": [{"name": other["name"], "count": other["count"]} for other in seen.listed["others"] if other["field_key"] != own_list],
@@ -1021,15 +1052,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         A review still being carried out is only carried on, whatever the body says; one that failed is given anew;
         the request that gave a review that ended is answered with what became of it."""
         node_id = as_node(body.get("node_id"))
-        request_id = _as_uuid(str(body.get("request_id") or "")) if set(body) <= {"request_id", "node_id", "items", "added", "category", "deadline", "note"} else None
+        request_id = _as_uuid(str(body.get("request_id") or "")) if set(body) <= {"request_id", "node_id", "expected_round_id", "items", "added", "category", "deadline", "note"} else None
         if not request_id or not node_id:
             return refuse("invalid_review_request", 400, SAID["invalid_review_request"])
-        seen = read_item(request, project_key, work_item_type_key, work_item_id)
-        if isinstance(seen, JSONResponse):
-            return seen
-        with item_lock(seen.item, CLICK_WAIT_SECONDS) as locked:
-            if not locked:
-                return refuse("work_item_busy", 409, SAID["work_item_busy"])
+        with decision_item(request, project_key, work_item_type_key, work_item_id) as seen:
+            if isinstance(seen, JSONResponse):
+                return seen
             try:
                 return confirm_review(seen, node_id, request_id, body)
             except MeegoError as exc:
@@ -1041,6 +1069,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return view
         principal, handed, row = seen.principal, view["handed"], view["row"]
         round_id, me = handed["round_id"], view["found"]["me"]
+
+        if denied := decision_round(body, round_id):
+            return denied
 
         def answer(row: dict, state: str | None = None) -> JSONResponse:
             return JSONResponse({"review": review_shown(row, state)}, headers={"Cache-Control": "no-store"})

@@ -6,7 +6,7 @@ import { Button, Collapse, Input, List, Radio, RadioGroup, Select, Spin, Table, 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
-import { call, explain, newId, PpapError, refused, say } from '../../shared/ppap';
+import { call, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, Head, type Face } from './Frame';
 import {
   ADDED_LIMIT, byFile, DECISION_LABELS, emptyDraft, forecast, missing, payload, result, STANCE_LABELS, STANCES, WORDS_LIMIT,
@@ -73,9 +73,18 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
   const path = `${itemPath(item)}/review`;
   const query = node ? `?node_id=${encodeURIComponent(node)}` : '';
 
-  const read = useCallback(async (fresh: boolean) => {
+  const read = useCallback(async (fresh: boolean, expectedRound?: string) => {
     try {
       const got = await call<ReviewRead>(path + query);
+      if (expectedRound && got.round.id !== expectedRound) {
+        request.current = '';
+        setNotice('轮次已变，请查看当前资料后再决定。');
+        setDraft(emptyDraft());
+        setAnswered(null);
+        setScreen({ kind: 'read', read: got });
+        void leave.current.reload();
+        return got;
+      }
       if (fresh) {
         setDraft(emptyDraft());
         setAnswered(null);
@@ -88,7 +97,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
       if (error instanceof PpapError && (error.code === 'review_not_owner' || error.code === 'review_not_open')) {
         leave.current.onNotOwner();
         if (error.code === 'review_not_open') void leave.current.reload();
-      } else if (error instanceof PpapError && (error.status === 401 || error.status === 403)) leave.current.onRefused(say(error));
+      } else if (lostAccess(error) || (error instanceof PpapError && error.status === 403)) leave.current.onRefused(say(error));
       else setScreen(previous => (previous.kind === 'read' ? previous : { kind: 'failed', text: say(error) }));
       return null;
     }
@@ -113,7 +122,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
   async function send(again: boolean) {
     if (busy) return;
     const id = request.current || (request.current = newId());
-    const body = { request_id: id, ...(node ? { node_id: node } : {}), ...(again ? {} : payload(keys, draft, form, stale)) };
+    const body = { request_id: id, expected_round_id: got.round.id, ...(node ? { node_id: node } : {}), ...(again ? {} : payload(keys, draft, form, stale)) };
     setBusy(true);
     setNotice('');
     try {
@@ -126,7 +135,8 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
     } catch (error) {
       if (!refused(error)) {
         // PPAP may have it: what it has is read back, and the next click asks under the same id.
-        const now = await read(false);
+        const now = await read(false, got.round.id);
+        if (now && now.round.id !== got.round.id) return;
         if (!now?.review) {
           // PPAP answered in its own words and holds no answer of this review: nothing was done, and its sentence
           // (Feishu Project could not be read just now, say) is what the person needs.
@@ -139,9 +149,10 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
       request.current = '';
       const code = error instanceof PpapError ? error.code : '';
       if (code === 'review_not_owner') return leave.current.onNotOwner();
+      if (lostAccess(error)) return leave.current.onRefused(say(error));
       toast('error', say(error));
       // What the form was filled in against is no longer so: read it again and start over.
-      if (code === 'review_items_changed' || code === 'review_materials_changed' || code === 'review_not_open') {
+      if (code === 'decision_round_changed' || code === 'review_items_changed' || code === 'review_materials_changed' || code === 'review_not_open') {
         await read(true);
         void reload();
       }
