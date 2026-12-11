@@ -61,6 +61,7 @@ REASONS = {
     "meego_space_not_configured": "空间管理员还没有为这类工作项设置 PPAP 预审，请联系空间管理员。",
     "no_bound_fields": "空间管理员还没有选定从哪些栏读文件，请联系空间管理员。",
     "audit_fields_unavailable": "有用于预审的附件栏当前不可用，请联系空间管理员核对「客户与对照表」后再提交。",
+    "submission_changed": "递交状态或资料已有变化。这次操作没有执行，请核对最新状态后再决定。",
     "materials_empty": "要审的栏里还没有文件，请先上传文件。",
     "work_item_audit_in_progress": "这个工作项正在审核，请等结果出来后再提交。",
     "submission_preparing": "上一次提交正在准备，请稍等片刻。",
@@ -315,7 +316,24 @@ def _row(conn, submission_id: str, *, lock: bool = False) -> dict | None:
         return cur.fetchone()
 
 
-def submit(product, submitter: Principal, space: Space, user_key: str, object_ref: str, request_id: str, settings: dict, work_item_name: str, node_key: str | None) -> tuple[dict, bool]:
+def material_selection(files: Sequence[Mapping]) -> list[tuple[str, str, str, bool]]:
+    """File identities, their bound fields and their role in this submission, independent of listing order."""
+    return sorted((file["field_key"], file["uid"], file["type_code"], file["reference"]) for file in files)
+
+
+def submit(
+    product,
+    submitter: Principal,
+    space: Space,
+    user_key: str,
+    object_ref: str,
+    request_id: str,
+    settings: dict,
+    work_item_name: str,
+    node_key: str | None,
+    files: Sequence[Mapping],
+    expected_round_id: str | None,
+) -> tuple[dict, bool]:
     """Take one submission of a work item, or return the one this request already made. ``settings`` are the space's;
     ``node_key`` is the state key of the node the control it was asked from sits in, None when that cannot be told:
     once the round passes, that node is the one handed in."""
@@ -330,6 +348,11 @@ def submit(product, submitter: Principal, space: Space, user_key: str, object_re
             raise ValueError("idempotency_conflict")
         if in_flight(conn, submitter.tenant_id, object_ref):
             raise ValueError("work_item_audit_in_progress")
+        # Acceptance also holds the space lock. A waiting submission may have become another round
+        # since the route read the work item. The click cannot replace that round.
+        current = latest_round(conn, submitter.tenant_id, object_ref)
+        if (str(current["id"]) if current else None) != expected_round_id:
+            raise ValueError("submission_changed")
         # The one preparing or waiting is replaced: never accepted, never charged. So is any task prepared for it.
         conn.execute(
             "UPDATE product.meego_submissions SET state = 'replaced', closed_at = now() WHERE tenant_id = %s AND object_ref = %s AND state IN ('preparing', 'waiting')",
@@ -338,9 +361,21 @@ def submit(product, submitter: Principal, space: Space, user_key: str, object_re
         close_other_drafts(conn, submitter.tenant_id, object_ref, None)
         conn.execute(
             """INSERT INTO product.meego_submissions
-               (id, tenant_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref, state, work_item_name, customer, node_key)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, 'preparing', %s, %s, %s)""",
-            (request_id, submitter.tenant_id, submitter.user_id, space.plugin_id, space.meego_tenant_key, user_key, object_ref, work_item_name[:500], settings["customer"], node_key),
+               (id, tenant_id, submitted_by, plugin_id, meego_tenant_key, user_key, object_ref, state, work_item_name, customer, node_key, materials)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 'preparing', %s, %s, %s, %s)""",
+            (
+                request_id,
+                submitter.tenant_id,
+                submitter.user_id,
+                space.plugin_id,
+                space.meego_tenant_key,
+                user_key,
+                object_ref,
+                work_item_name[:500],
+                settings["customer"],
+                node_key,
+                Jsonb([{key: file[key] for key in MATERIAL_KEYS} for file in files]),
+            ),
         )
         conn.execute(
             """INSERT INTO engine.jobs (id, tenant_id, kind, payload, status, result)

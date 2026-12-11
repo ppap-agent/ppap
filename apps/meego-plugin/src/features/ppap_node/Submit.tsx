@@ -22,6 +22,7 @@ type Props = Face & {
 };
 /** What 「提交」 answers: a submission taken, or — when the round had already passed — the node's completion. */
 type Receipt = { submission?: Submission; handin?: Handin };
+type SubmitCommand = { request_id: string; intent: 'audit' | 'complete_node'; expected_basis?: string; node_id?: string };
 /** The items of one round as read: being read, not readable now, or read (null when PPAP had none for that round). */
 type Read = { round: string; state: 'reading' | 'failed' | 'read'; items: RoundItems | null };
 
@@ -59,15 +60,15 @@ export default function Submit({ at, item, node, summary, behind, reload, patch,
   // A click whose receipt never arrived, and what the summary showed when it was sent. While its fate is unknown the
   // next click reads it back under the same request id first; a summary showing it, a newer one, or a node no longer
   // waiting to be completed settles it.
-  const unconfirmed = useRef<{ id: string; before: string | null; completing: boolean } | null>(null);
+  const unconfirmed = useRef<{ command: SubmitCommand; before: string | null } | null>(null);
   useEffect(() => {
     const pending = unconfirmed.current;
     if (!pending) return;
     const latest = summary.submission?.request_id ?? null;
     // Completing the node: it is completed, or Feishu Project refused and the line says why. Either way the click is
     // answered, and the next one is a new request.
-    const completion = pending.completing && (!summary.can_complete || summary.handin?.state === 'refused');
-    if ((latest && latest !== pending.before) || completion) {
+    const completion = pending.command.intent === 'complete_node' && (summary.handin?.state === 'done' || summary.handin?.state === 'refused');
+    if ((latest && latest !== pending.before) || completion || pending.command.expected_basis !== summary.submission_basis) {
       // PPAP has it, or a newer submission replaced it: the next click submits the files as they are then.
       unconfirmed.current = null;
       setDoubt(false);
@@ -113,17 +114,23 @@ export default function Submit({ at, item, node, summary, behind, reload, patch,
     if (busy) return;
     const path = `${where}/submissions`;
     const again = unconfirmed.current;
-    const pending = again ?? { id: newId(), before: summary.submission?.request_id ?? null, completing: Boolean(summary.can_complete) };
-    const { id } = pending;
+    const command: SubmitCommand = again?.command ?? {
+      request_id: newId(),
+      intent: shown.completesNode ? 'complete_node' : 'audit',
+      expected_basis: summary.submission_basis,
+      ...(node ? { node_id: node } : {}),
+    };
+    const id = command.request_id;
+    const pending = again ?? { command, before: summary.submission?.request_id ?? null };
     unconfirmed.current = pending;
     // Still this request's to settle: a summary read meanwhile did not already show what became of it.
-    const open = () => unconfirmed.current?.id === id;
+    const open = () => unconfirmed.current?.command.request_id === id;
     setBusy('submit');
     try {
       let receipt = again ? await readBack(`${path}/${encodeURIComponent(id)}`) : null;
       if (!receipt) {
         try {
-          receipt = await call<Receipt>(path, { method: 'POST', body: { request_id: id, ...(node ? { node_id: node } : {}) } });
+          receipt = await call<Receipt>(path, { method: 'POST', body: command });
         } catch (error) {
           if (refused(error)) {
             unconfirmed.current = null;

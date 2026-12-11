@@ -48,6 +48,8 @@ export type Summary = {
   field_conclusion_color?: string | null;
   /** The value in 「PPAP 审核结论」 belongs to earlier files. */
   field_stale?: boolean;
+  submission_basis?: string;
+  audit_points?: number;
   can_submit: boolean;
   block: { code: string; message: string | null } | null;
   /** The node this control sits in, when PPAP could read it. */
@@ -130,6 +132,7 @@ export type View = {
   text: string;
   tone: Tone;
   action: Action | null;
+  completesNode?: true;
   spinning: boolean;
   items: Items;
   /** What SQE sent back is listed under the line. */
@@ -282,7 +285,7 @@ function standing(summary: Summary, reason: Reason): View {
     if (summary.can_complete) {
       const passed = conclusion === '人工放行' ? '已放行' : '预审已通过';
       return line(`${passed}，没有确认本节点是否已完成。可以再点一次「提交」，只完成本节点，不会重新审核。`,
-        { tag, tone: 'warning', action: { label: SUBMIT, primary: true, disabled: false } });
+        { tag, tone: 'warning', completesNode: true, action: { label: SUBMIT, primary: true, disabled: false } });
     }
     return line('预审已通过，正在完成本节点。', { tag, tone: 'muted', spinning: true });
   }
@@ -304,7 +307,7 @@ function standing(summary: Summary, reason: Reason): View {
   if (conclusion && SETTLED.has(conclusion)) {
     const released = conclusion === '人工放行' && (round?.supplier_items ?? 0) > 0;
     const drawn = released ? earlier() : 'hidden';
-    if (summary.can_complete) return line(held(summary, reason), { tag, action: { label: SUBMIT, primary: true, disabled: false }, items: drawn });
+    if (summary.can_complete) return line(held(summary, reason), { tag, completesNode: true, action: { label: SUBMIT, primary: true, disabled: false }, items: drawn });
     const pending = waiting(summary);
     return line(`${conclusion === '人工放行' ? '已放行' : '预审已通过'}，可以完成本节点。${pending > 0 ? `有 ${pending} 项待 SQE 判断。` : ''}`, { tag, items: drawn });
   }
@@ -318,7 +321,12 @@ function standing(summary: Summary, reason: Reason): View {
 /** The control's line. A submission whose receipt never arrived is said so, keeping the action to click again. */
 export function view(summary: Summary, { unconfirmed = false, reason }: { unconfirmed?: boolean; reason: Reason }): View {
   const shown = standing(summary, reason);
-  if (!unconfirmed) return shown;
+  if (!unconfirmed) {
+    if (shown.action && !shown.action.disabled && !shown.action.reload && !shown.completesNode && summary.audit_points) {
+      return { ...shown, text: `${shown.text}受理时计 ${summary.audit_points} 点。` };
+    }
+    return shown;
+  }
   const action = shown.action && !shown.action.reload ? shown.action : { label: SUBMIT, primary: true, disabled: false };
   return { ...shown, text: UNCONFIRMED, tone: 'warning', spinning: false, action };
 }

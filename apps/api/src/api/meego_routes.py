@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import threading
 import time
@@ -112,6 +113,7 @@ REVIEW_TRIES = 24
 # What follows a rejection's rollback, each on its own.
 REJECTION_REST = ("release", "fields", "checks", "comment")
 SAID = {
+    "submission_intent_required": "当前控件没有提供本次提交的用途和资料范围。请更新插件并重新打开节点。",
     "decision_round_required": "当前控件没有提供资料轮次。这次操作没有执行，请更新插件并重新打开节点。",
     "decision_round_changed": "无法确认你查看的是当前轮次。这次操作没有执行，请重新打开节点查看当前资料后再决定。",
     "invalid_review_request": "这次确认的内容不完整，请刷新后重新填写。",
@@ -686,6 +688,21 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             "releasable": releasable,
         }
 
+    def submission_basis(seen: Seen, found: dict, node_id: str | None) -> str:
+        # The same number of files may be a different selection. Use host identities and the audited type,
+        # independent of display order. This comparison supplements the live permission and workflow checks.
+        basis = [
+            seen.item.object_ref(),
+            seen.user_key,
+            node_id,
+            (found["me"] or {}).get("key"),
+            (seen.settings or {}).get("customer"),
+            (found["round"] or {}).get("id"),
+            (found["submission"] or {}).get("request_id"),
+            submissions.material_selection(seen.listed["files"]),
+        ]
+        return hashlib.sha256(json.dumps(basis, separators=(",", ":")).encode()).hexdigest()
+
     @app.get(item_base + "/summary", include_in_schema=False)
     def meego_summary(project_key: str, work_item_type_key: str, work_item_id: str, request: Request, node_id: str | None = None) -> JSONResponse:
         """What the work item's PPAP control shows in the node it sits in: which face it is for this person (``mode``),
@@ -721,6 +738,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             "node": {"id": node, "state": me["state"]} if me is not None else None,
             "work_item": {"ended": listed["ended"]},
             # Only the hand-in node's control submits; elsewhere it confirms or reads.
+            "submission_basis": submission_basis(seen, found, node),
+            "audit_points": len(found["audited"]) * AUDIT_COST_PER_FILE,
             "can_submit": found["block"] is None and found["mode"] == "submit",
             "block": found["block"],
             "can_complete": found["can_complete"],
@@ -818,17 +837,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     def hand_in(seen: Seen, found: dict, request_id: str) -> JSONResponse:
         """Complete the latest round's hand-in node as the person who clicked, and answer what became of it."""
         handed = found["handed"]
-        with item_lock(seen.item, CLICK_WAIT_SECONDS) as locked:
-            if not locked:
-                return refuse("work_item_busy", 409, SAID["work_item_busy"])
-            try:
-                # Each click is its own attempt: one refused before is not taken for this one.
-                receipt = Steps(seen.client, seen.item, handed["round_id"], HANDIN).node(seen.user_key, handed["node_key"], "confirm", attempt=request_id)
-            except MeegoError as exc:
-                return meego_failure(exc)
-            now = record_handin(seen.principal.tenant_id, seen.item.object_ref(), handed["round_id"], receipt, seen.user_key)
-            if receipt["state"] in {"written", "unchanged"}:
-                tell_reviewers(seen, found)
+        try:
+            # Each click is its own attempt: one refused before is not taken for this one.
+            receipt = Steps(seen.client, seen.item, handed["round_id"], HANDIN).node(seen.user_key, handed["node_key"], "confirm", attempt=request_id)
+        except MeegoError as exc:
+            return meego_failure(exc)
+        now = record_handin(seen.principal.tenant_id, seen.item.object_ref(), handed["round_id"], receipt, seen.user_key)
+        if receipt["state"] in {"written", "unchanged"}:
+            tell_reviewers(seen, found)
         return JSONResponse({"handin": submissions.handin_shown(now, found["flow"])}, headers={"Cache-Control": "no-store"})
 
     @app.post(item_base + "/submissions", include_in_schema=False)
@@ -840,33 +856,41 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         While the latest round's conclusion still lets its node be handed in and the node is not, submitting only
         completes the node as this person: no submission is made and nothing is charged."""
         node_id = as_node(body.get("node_id"))
-        request_id = _as_uuid(str(body.get("request_id") or "")) if set(body) <= {"request_id", "node_id"} else None
-        if not request_id:
+        request_id = _as_uuid(str(body.get("request_id") or ""))
+        if not request_id or set(body) - {"request_id", "node_id", "intent", "expected_basis"} or ("node_id" in body and node_id is None):
             return JSONResponse({"error": "invalid_submission_request"}, status_code=400)
-        seen = read_item(request, project_key, work_item_type_key, work_item_id)
-        if isinstance(seen, JSONResponse):
-            return seen
+        with decision_item(request, project_key, work_item_type_key, work_item_id) as seen:
+            if isinstance(seen, JSONResponse):
+                return seen
+            return submit_seen(seen, request_id, node_id, body)
+
+    def submit_seen(seen: Seen, request_id: str, node_id: str | None, body: dict) -> JSONResponse:
         principal, item = seen.principal, seen.item
         # The same request again is answered with what became of it, whatever the work item shows now.
         if known := submissions.read(store, principal.tenant_id, item.object_ref(), request_id):
+            if body.get("intent") == "complete_node":
+                return refuse("submission_changed", 409, submissions.reason_for("submission_changed"))
             return JSONResponse({"submission": known}, headers={"Cache-Control": "no-store"})
+        intent = body.get("intent")
+        if intent not in ("audit", "complete_node") or not isinstance(body.get("expected_basis"), str) or not body["expected_basis"]:
+            return refuse("submission_intent_required", 409, SAID["submission_intent_required"])
         found = situation(seen, node_id)
-        if found["can_complete"]:
-            return hand_in(seen, found, request_id)
         block = found["block"]
-        # A submission preparing or waiting is replaced by this one; anything else holds it. What Feishu Project did
-        # not answer for is asked again later (502): never a new round in place of completing the node, and never a
-        # round whose hand-in node is not known.
         if (block and block["code"] != "submission_preparing") or seen.settings is None:
             code = block["code"] if block else "meego_space_not_configured"
             return refuse(code, 502 if code in ASK_AGAIN else 409, submissions.reason_for(code))
         if found["mode"] != "submit":
-            # The latest round names another node as the one handed in: this one confirms or reads.
             return refuse("not_hand_in_node", 409, SAID["not_hand_in_node"])
+        if body["expected_basis"] != submission_basis(seen, found, node_id) or (intent == "complete_node") != found["can_complete"]:
+            return refuse("submission_changed", 409, submissions.reason_for("submission_changed"))
+        if intent == "complete_node":
+            return hand_in(seen, found, request_id)
         # The node it is asked from, by its state key: what node operations take. Not told, the round names none.
         node_key = found["me"]["key"] if found["me"] else None
         try:
-            submission, created = submissions.submit(store, principal, seen.space, seen.user_key, item.object_ref(), request_id, seen.settings, seen.listed["name"], node_key)
+            submission, created = submissions.submit(
+                store, principal, seen.space, seen.user_key, item.object_ref(), request_id, seen.settings, seen.listed["name"], node_key, seen.listed["files"], (found["round"] or {}).get("id")
+            )
         except ValueError as exc:
             code = str(exc)
             return refuse(code, 409, submissions.REASONS.get(code))

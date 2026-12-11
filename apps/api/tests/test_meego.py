@@ -1030,8 +1030,13 @@ class NativeSpace:
 
     def submit(self, headers: dict, request_id: str | None = None, node_id: str | None = None):
         self.acting(self.supplier_key)
-        body = {"request_id": request_id or str(uuid.uuid4()), **({"node_id": node_id} if node_id else {})}
+        body = self.submit_command(headers, request_id, node_id)
         return self.client.post(ITEM + "/submissions", json=body, headers=headers)
+
+    def submit_command(self, headers: dict, request_id: str | None = None, node_id: str | None = None) -> dict:
+        node = {"node_id": node_id} if node_id else {}
+        shown = self.client.get(ITEM + "/summary", params=node, headers=headers).json()
+        return {"request_id": request_id or str(uuid.uuid4()), **node, "intent": "complete_node" if shown.get("can_complete") else "audit", "expected_basis": shown.get("submission_basis")}
 
     def prepare(self) -> None:
         """Take the preparation up until it ends, doing the Worker's file checks and recognition as they come."""
@@ -1912,6 +1917,58 @@ def test_a_completion_nobody_answered_for_is_read_back_before_it_is_asked_again(
         assert len(host.comments) == 2 and space.summary("node_handin")["handin"]["state"] == "done"
 
 
+def test_stale_submission_keeps_its_intent_round_and_attachment_selection(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        space.acting(space.supplier_key)
+
+        def post(body):
+            return space.client.post(ITEM + "/submissions", json=body, headers=space.supplier)
+
+        audit = space.submit_command(space.supplier, node_id="node_handin")
+        assert audit["intent"] == "audit"
+        space.host.node_refusals[("handin", "confirm")] = (400, 20038, "Param missing", "测试必填(field_7zllh1) required")
+        space.handed_round(passed=True)
+        space.acting(space.supplier_key)
+        completion = space.submit_command(space.supplier, node_id="node_handin")
+        assert completion["intent"] == "complete_node"
+        assert audit["expected_basis"] != completion["expected_basis"]
+        charged, calls = space.charged(), list(space.host.node_calls)
+        for stale in (audit, {**completion, "intent": "audit"}, {**completion, "expected_basis": audit["expected_basis"]}):
+            response = post(stale)
+            assert (response.status_code, response.json()["error"]) == (409, "submission_changed")
+        response = post({"request_id": str(uuid.uuid4()), "node_id": "node_handin"})
+        assert (response.status_code, response.json()["error"]) == (409, "submission_intent_required")
+        # Replacing a file with another of the same name and count invalidates the original free completion.
+        space.host.files[0]["uid"] = "replacement"
+        response = post(completion)
+        assert (response.status_code, response.json()["error"]) == (409, "submission_changed")
+        assert space.charged() == charged and space.host.node_calls == calls
+        assert space.submission(audit["request_id"]) is None and space.submission(completion["request_id"]) is None
+
+
+def test_material_selection_is_kept_from_display_through_preparation(auth_store_factory, monkeypatch):
+    with NativeSpace(auth_store_factory, monkeypatch) as space:
+        supplier = space.enter(space.supplier_key)
+        space.configure()
+        space.acting(space.supplier_key)
+        audit = space.submit_command(supplier)
+        space.host.files[0]["uid"] = "second-file"
+        response = space.client.post(ITEM + "/submissions", json=audit, headers=supplier)
+        assert (response.status_code, response.json()["error"]) == (409, "submission_changed")
+        assert space.submission(audit["request_id"]) is None
+        current = space.submit_command(supplier)
+        assert current["expected_basis"] != audit["expected_basis"]
+        assert space.client.post(ITEM + "/submissions", json=current, headers=supplier).status_code == 202
+        known = space.client.post(ITEM + "/submissions", json={"request_id": current["request_id"]}, headers=supplier)
+        assert known.status_code == 200 and known.json()["submission"]["request_id"] == current["request_id"]
+        different = space.client.post(ITEM + "/submissions", json={**current, "intent": "complete_node"}, headers=supplier)
+        assert (different.status_code, different.json()["error"]) == (409, "submission_changed")
+        space.host.files[0]["uid"] = "third-file"
+        space.prepare()
+        assert space.submission(current["request_id"])[:2] == ("blocked", "meego_material_changed")
+        assert space.charged() == (0, [])
+
+
 def test_a_click_that_may_only_complete_the_node_never_becomes_a_new_round_because_feishu_project_did_not_answer(auth_store_factory, monkeypatch):
     """The round passed and its node is not handed in: 提交 only completes the node. While what decides that cannot be
     read (the conclusion field, the workflow), the click is asked again later; it is never taken for a new submission."""
@@ -2136,7 +2193,7 @@ def test_the_control_is_in_submit_confirm_or_read_only_mode_by_node_and_owner(au
         # Nothing is submitted from a node that confirms or reads: the round's hand-in node is never taken for another.
         charged = space.charged()
         space.acting(space.sqe_key)
-        refused = client.post(ITEM + "/submissions", json={"request_id": str(uuid.uuid4()), "node_id": "node_review"}, headers=space.sqe)
+        refused = client.post(ITEM + "/submissions", json=space.submit_command(space.sqe, str(uuid.uuid4()), "node_review"), headers=space.sqe)
         assert (refused.status_code, refused.json()["error"], refused.json()["message"]) == (409, "not_hand_in_node", "这个节点不提交资料，请到递交资料的节点里提交。")
         assert space.charged() == charged
 
@@ -3087,7 +3144,7 @@ def test_the_control_reads_its_node_and_the_work_item_and_takes_no_submission_on
         host.nodes[0]["status"] = 3
         shown = client.get(ITEM + "/summary", params={"node_id": "node_ppap"}, headers=space.supplier).json()
         assert (shown["node"]["state"], shown["can_submit"], shown["block"]) == ("done", False, {"code": "node_done", "message": "本节点已完成，资料已递交。"})
-        refused = client.post(ITEM + "/submissions", json={"request_id": str(uuid.uuid4()), "node_id": "node_ppap"}, headers=space.supplier)
+        refused = client.post(ITEM + "/submissions", json=space.submit_command(space.supplier, str(uuid.uuid4()), "node_ppap"), headers=space.supplier)
         assert (refused.status_code, refused.json()["error"]) == (409, "node_done")
         host.nodes[0]["status"] = 2
 
@@ -3096,10 +3153,10 @@ def test_the_control_reads_its_node_and_the_work_item_and_takes_no_submission_on
             host.status = status
             shown = client.get(ITEM + "/summary", headers=space.supplier).json()
             assert (shown["work_item"], shown["block"]["code"], shown["block"]["message"]) == ({"ended": True}, "work_item_ended", "工作项已结束，不能再提交。")
-            refused = client.post(ITEM + "/submissions", json={"request_id": str(uuid.uuid4())}, headers=space.supplier)
+            refused = client.post(ITEM + "/submissions", json=space.submit_command(space.supplier, str(uuid.uuid4())), headers=space.supplier)
             assert (refused.status_code, refused.json()["error"]) == (409, "work_item_ended")
         host.status = {"state_key": "started"}
-        assert client.post(ITEM + "/submissions", json={"request_id": str(uuid.uuid4()), "node_id": "node_ppap"}, headers=space.supplier).status_code == 202
+        assert client.post(ITEM + "/submissions", json=space.submit_command(space.supplier, str(uuid.uuid4()), "node_ppap"), headers=space.supplier).status_code == 202
 
 
 def test_no_submission_before_the_node_has_started_nor_from_a_node_the_workflow_does_not_tell(auth_store_factory, monkeypatch):
@@ -3113,7 +3170,7 @@ def test_no_submission_before_the_node_has_started_nor_from_a_node_the_workflow_
         shown = client.get(ITEM + "/summary", params={"node_id": "node_ppap"}, headers=space.supplier).json()
         assert (shown["node"], shown["can_submit"], shown["block"]) == ({"id": "node_ppap", "state": "unreached"}, False, {"code": "node_not_started", "message": sentence})
         request_id = str(uuid.uuid4())
-        refused = client.post(ITEM + "/submissions", json={"request_id": request_id, "node_id": "ppap_review"}, headers=space.supplier)
+        refused = client.post(ITEM + "/submissions", json=space.submit_command(space.supplier, request_id, "ppap_review"), headers=space.supplier)
         assert (refused.status_code, refused.json()["error"], refused.json()["message"]) == (409, "node_not_started", sentence)
         # Refused before anything is imported, frozen or charged.
         assert space.submission(request_id) is None and space.charged() == before
@@ -3126,7 +3183,7 @@ def test_no_submission_before_the_node_has_started_nor_from_a_node_the_workflow_
         shown = client.get(ITEM + "/summary", params={"node_id": "node_ppap"}, headers=space.supplier).json()
         assert (shown["node"], shown["can_submit"], shown["block"]) == (None, False, unread)
         request_id = str(uuid.uuid4())
-        later = client.post(ITEM + "/submissions", json={"request_id": request_id, "node_id": "node_ppap"}, headers=space.supplier)
+        later = client.post(ITEM + "/submissions", json=space.submit_command(space.supplier, request_id, "node_ppap"), headers=space.supplier)
         assert (later.status_code, later.json()) == (502, {"error": unread["code"], "message": unread["message"]})
         assert space.submission(request_id) is None and space.charged() == before
         # Read, and it holds no such node: the same.
@@ -3135,14 +3192,14 @@ def test_no_submission_before_the_node_has_started_nor_from_a_node_the_workflow_
         shown = client.get(ITEM + "/summary", params={"node_id": "node_gone"}, headers=space.supplier).json()
         assert (shown["node"], shown["can_submit"], shown["block"]) == (None, False, unknown)
         request_id = str(uuid.uuid4())
-        later = client.post(ITEM + "/submissions", json={"request_id": request_id, "node_id": "node_gone"}, headers=space.supplier)
+        later = client.post(ITEM + "/submissions", json=space.submit_command(space.supplier, request_id, "node_gone"), headers=space.supplier)
         assert (later.status_code, later.json()) == (502, {"error": unknown["code"], "message": unknown["message"]})
         assert space.submission(request_id) is None and space.charged() == before
         # A control that names no node (outside any node's form) submits as it always did, whatever the workflow says.
         space.unreachable.add("/workflow/query")
         shown = client.get(ITEM + "/summary", headers=space.supplier).json()
         assert (shown["node"], shown["can_submit"], shown["block"]) == (None, True, None)
-        assert client.post(ITEM + "/submissions", json={"request_id": str(uuid.uuid4())}, headers=space.supplier).status_code == 202
+        assert client.post(ITEM + "/submissions", json=space.submit_command(space.supplier, str(uuid.uuid4())), headers=space.supplier).status_code == 202
 
 
 def test_a_round_that_did_not_run_to_its_end_writes_no_conclusion_and_asks_for_a_new_submission(auth_store_factory, monkeypatch):

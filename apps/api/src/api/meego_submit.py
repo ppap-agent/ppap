@@ -192,7 +192,7 @@ class SubmissionPreparer:
             self._end(sid, "meego_space_not_configured")
         files = claimed.get("files")
         if files is None:
-            # What the bound fields hold when preparing starts is what this submission audits.
+            # Older queued submissions have no saved selection until their first preparation.
             bound = self._bound(row)
             if not bound:
                 self._end(sid, "no_bound_fields")
@@ -202,6 +202,8 @@ class SubmissionPreparer:
             if not listed["bound_field_keys"]:
                 self._end(sid, "no_bound_fields")
             files = [{key: file[key] for key in (*submissions.MATERIAL_KEYS, "content_type")} for file in listed["files"]]
+            if row["materials"] is not None and submissions.material_selection(row["materials"]) != submissions.material_selection(files):
+                self._end(sid, "meego_material_changed")
             if all(file["reference"] for file in files):
                 self._end(sid, "materials_empty")
             # Every file read, audited or only compared against: the round's conclusion speaks for exactly these (#388).

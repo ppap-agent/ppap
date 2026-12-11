@@ -115,6 +115,7 @@ class Host:
             "field_conclusion": "不符合",
             "field_conclusion_color": "red-1",
             "field_stale": False,
+            "submission_basis": "shown-selection",
             "can_submit": True,
             "block": None,
             "node": {"id": "node_supply", "state": "in_progress"},
@@ -488,14 +489,44 @@ def test_submitting_sends_one_request_id_with_the_node_and_shows_the_wait_for_ap
         card = control(page)
         submit_button(card).click()
         expect(card.get_by_role("status")).to_have_text(WAITING)
-        assert len(case.posts) == 1 and set(case.posts[0]) == {"request_id", "node_id"} and UUID.match(case.posts[0]["request_id"])
-        assert case.posts[0]["node_id"] == "node_supply"
+        [command] = case.posts
+        assert UUID.match(command["request_id"]) and command == {"request_id": command["request_id"], "node_id": "node_supply", "intent": "audit", "expected_basis": "shown-selection"}
         assert case.toasts() == [("success", "已提交")]
         # The control reads the work item again after the command; waiting for approval needs nothing from the supplier.
         eventually(page, lambda: case.count("GET", ITEM + "/summary") == 2)
         expect(actions(card)).to_have_count(0)
         expect(card.locator(".semi-tag")).to_have_count(0)
         assert not any(path.startswith(ITEM + "/submissions/") for _method, path in case.calls)
+        case.checked()
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("was_completion", [False, True])
+def test_stale_submit_keeps_the_intent_drawn_on_the_button(browser, dist, was_completion):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        case.summary.update(field_conclusion="符合" if was_completion else None, can_complete=was_completion, audit_points=500)
+        reason = "递交状态或资料已有变化。这次操作没有执行，请核对最新状态后再决定。"
+
+        def stale(method, path, body):
+            if method != "POST" or path != ITEM + "/submissions":
+                return None
+            case.posts.append(body)
+            case.summary.update(submission_basis="current-selection", can_complete=not was_completion, field_conclusion=None if was_completion else "符合")
+            return 409, {"error": "submission_changed", "message": reason}
+
+        case.handlers.append(stale)
+        case.open()
+        card = control(page)
+        before, after = ("不会重新审核", "受理时计 500 点") if was_completion else ("受理时计 500 点", "不会重新审核")
+        expect(card.get_by_role("status")).to_contain_text(before)
+        submit_button(card).click()
+        expect(card.get_by_role("status")).to_contain_text(after)
+        assert case.toasts() == [("error", reason)]
+        assert len(case.posts) == 1 and case.posts[0]["expected_basis"] == "shown-selection"
+        assert case.posts[0]["intent"] == ("complete_node" if was_completion else "audit")
         case.checked()
     finally:
         page.close()
@@ -535,7 +566,8 @@ def test_an_unknown_receipt_is_read_back_never_blindly_sent_again(browser, dist,
             # The next click checks that same request first, then sends it under the same id.
             submit_button(card).click()
             expect(card.get_by_role("status")).to_have_text(WORKING)
-            assert [post["request_id"] for post in case.posts] == [request_id, request_id]
+            assert len(case.posts) == 2 and case.posts[0] == case.posts[1]
+            assert case.posts[0]["request_id"] == request_id
             assert case.count("GET", f"{ITEM}/submissions/{request_id}") == 2
         assert case.toasts() == [("success", "已提交")]
         case.checked()
@@ -1236,7 +1268,7 @@ def test_a_round_that_passed_with_the_node_not_completed_says_why_and_submit_onl
         expect(card.get_by_role("status")).to_have_text(HANDED_IN)
         expect(actions(card)).to_have_count(0)
         assert case.toasts()[-1] == ("success", "本节点已完成，资料已递交")
-        assert len(case.posts) == 2 and all(set(post) == {"request_id", "node_id"} and post["node_id"] == "node_supply" for post in case.posts)
+        assert len(case.posts) == 2 and all(post == {"request_id": post["request_id"], "node_id": "node_supply", "intent": "complete_node", "expected_basis": "shown-selection"} for post in case.posts)
         assert case.posts[0]["request_id"] != case.posts[1]["request_id"]
         assert not any(path.startswith(ITEM + "/submissions/") for _method, path in case.calls)
         assert case.summary["submission"] is None
@@ -1402,7 +1434,7 @@ def test_a_completion_of_unknown_fate_keeps_submit_for_whoever_may_complete_the_
         expect(submit_button(card)).to_be_enabled()
         submit_button(card).click()
         expect(card.get_by_role("status")).to_have_text(HANDED_IN)
-        assert len(case.posts) == 1 and set(case.posts[0]) == {"request_id", "node_id"}
+        assert len(case.posts) == 1 and case.posts[0]["intent"] == "complete_node" and case.posts[0]["expected_basis"] == "shown-selection"
         assert not any(path.startswith(ITEM + "/submissions/") for _method, path in case.calls)
         case.checked()
     finally:
