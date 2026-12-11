@@ -3,12 +3,12 @@
 from copy import deepcopy
 
 from product.opinion_sheet import (
+    GENERIC_FIX,
     LEAD,
     Group,
     Row,
     SeeAlso,
     Sheet,
-    _Basis,
     _cell,
     _cells,
     _record,
@@ -100,37 +100,6 @@ def located(fid, locator):
     return {"file_version_id": fid, "locator": locator, "excerpt": ""}
 
 
-def test_the_fix_from_a_clause_is_its_rule_sentence_never_its_scope_shared_reading_rulings_or_steps():
-    def need(text):
-        return _Basis("清单", "第 1 条", text).need()
-
-    scope = (
-        "适用子件：含计划表的文件。报告不含计划表，本条对它们记“不适用”。\n\n“不适用”须写明依据，不计入通过率。\n\n"
-        "计划表须写明量具编号：\n\n1. 零件号；\n\n2. 量具名称。\n\n判定细则\n\n- 编号栏为空按缺项判。"
-    )
-    assert need(scope) == "需要：计划表须写明量具编号： 1. 零件号；2. 量具名称。"
-    shared = "本类目通用口径（规则 1、规则 2 均适用）\n\n本类清单常为混装母版：判定前必须先按本件号过滤。\n\n清单须有编制人；缺任一项即不通过。"
-    assert need(shared) == "需要：清单须有编制人。"
-    assert need("清单须写明版次（同日视为满足，不判不通过）；任一条件不满足即不通过。\n\n判定细则\n\n- 须看页脚。") == "需要：清单须写明版次。"
-    assert need("清单须同时满足：\n\n1. 勾选“通过”，未勾选均不通过；\n\n2. 有签字。") == "需要：清单须同时满足： 1. 勾选“通过”；2. 有签字。"
-    # A clause written as the steps of a check says how PPAP checks, not what to make.
-    assert need("识别是否有“单件重量”列，如果没有，则该项判定为NG，如果有，则继续识别。") == "按依据条款修改后重新提交。"
-    assert need("判定细则\n\n- 只有细则。") == "按依据条款修改后重新提交。"
-    assert _Basis("清单", "第 1 条", shared).check() == "核对《清单》第 1 条（清单须有编制人）"
-    # Only the part that speaks of how PPAP checks goes; the clause's other requirements stay. 「依据」 alone is a word.
-    # A numbered list never loses an item: one that cannot stand without its verdict leaves the list unquoted.
-    assert need("评分须同时满足：\n\n1. 均为整数；\n\n2. 提醒“无预防控制时 O 应为高值”；\n\n3. RPN 须等于 S×O×D。") == "按依据条款修改后重新提交。"
-    numbered = "须同时满足：\n\n1. 四项均有取值；\n\n2. 须勾选“是”或“否”，未勾选的判不通过；\n\n3. 勾选“是”而结果中仍标有“NG”的，判不通过；\n\n4. 须有偏差许可。"
-    assert need(numbered) == "按依据条款修改后重新提交。"
-    # A clause that starts as the steps of a check quotes none of its later definitions.
-    steps = "识别是否包含“编制”字段，如果不包含则不通过，当内容不为空则通过；内容指字段右侧8格内的文字；须在该栏有签名图片，否则算空"
-    assert need(steps) == "按依据条款修改后重新提交。"
-    assert need("须填写频次；表格多于一张时，每张都按此检查（表格识别同条款1）") == "需要：须填写频次。"
-    # A bracketed aside is part of its part: 「；」 inside it splits nothing.
-    assert need("自表头逐行检查有内容的行（“NA”视为空；空行跳过），这些行须填写；频次须为“每年”") == "需要：频次须为“每年”。"
-    assert need("符号须统一；不依据任何制图标准的自定符号须有图例。") == "需要：符号须统一；不依据任何制图标准的自定符号须有图例。"
-
-
 def test_ng_without_actions_keeps_the_checkers_words_and_ng_with_actions_uses_them():
     clause_cell, frequency = cell("plan", "C12"), cell("plan", "D5", "每天")
     round = frozen(
@@ -145,9 +114,9 @@ def test_ng_without_actions_keeps_the_checkers_words_and_ng_with_actions_uses_th
 
     assert sheet.conclusion == "NG"
     first, second = items(sheet)
-    # D5 comes before C12 by its place in the sheet; without a verified action an item keeps the checker's words and,
-    # as its fix, what the clause asks for in its first sentence. No level is shown.
-    need = "需要：控制计划须写明每道工序的检验频次，频次须与过程流程图一致，并按特殊特性符号标注客户指定的特殊特性，缺一不可。"
+    # D5 comes before C12 by its place in the sheet; without a verified action an item keeps the checker's words and
+    # the static fix, never a sentence cut from the clause. No level is shown.
+    need = GENERIC_FIX
     assert first == Row("1-1", "工作表「CP」D5", "检验频次写成每天，条款要求每班", need, "《控制计划》第 2 条")
     # A verified action: the problem from its operands, the fix in its own words, nothing read back from prose.
     assert second == Row("1-2", "工作表「CP」C12", "“件号”没有填写", "需要：“件号”填写实际内容。", "《控制计划》第 1 条")
@@ -246,9 +215,9 @@ def test_what_the_audit_cannot_decide_is_the_sqe_s_in_its_own_record_and_the_sup
     assert sheet.checks_markdown == (
         "**第 1 轮有 4 项待 SQE 判断，在评审节点的「PPAP 预审」控件里逐项表态。**\n\n"
         "1-S1）零件提交保证书（PSW.pdf）第 1 页：第 1 页签字栏是否有供应商负责人签字？\n\n"
-        "1-S2）零件提交保证书（PSW.pdf）第 3 页：核对《零件提交保证书》第 2 条（外观颜色须相近）\n\n"
-        "1-S3）零件提交保证书（PSW.pdf）第 3 页：核对《零件提交保证书》第 3 条（须注明图纸版本）\n\n"
-        "1-S4）零件提交保证书（PSW.pdf）：核对《零件提交保证书》第 4 条（须写明重量）\n"
+        "1-S2）零件提交保证书（PSW.pdf）第 3 页：请规则负责人澄清「颜色相近」：按哪一级色差判断？\n\n"
+        "1-S3）零件提交保证书（PSW.pdf）第 3 页：核对《零件提交保证书》第 3 条\n\n"
+        "1-S4）零件提交保证书（PSW.pdf）：核对《零件提交保证书》第 4 条\n"
     )
     assert sheet.counts == {"supplier": 0, "customer": 4, "technical": 0, "files": 0}
 
@@ -259,10 +228,8 @@ def test_a_check_ppap_could_not_finish_is_for_the_sqe_and_a_round_that_did_not_r
     sheet = opinion(partial, [file_row("plan", "控制计划.xlsx", "控制计划")])
     # One check that did not finish in a round that ran to its end: never a pass, never the supplier's.
     assert (sheet.conclusion, items(sheet)) == ("UNKNOWN", [])
-    assert [(check.number, check.document, check.file, check.location, check.check) for check in sheet.sheet.checks] == [
-        ("1-S1", "控制计划", "控制计划.xlsx", "", "核对《控制计划》第 2 条（须有批准签字）")
-    ]
-    assert sheet.checks_markdown.endswith("\n\n1-S1）控制计划（控制计划.xlsx）：核对《控制计划》第 2 条（须有批准签字）\n")
+    assert [(check.number, check.document, check.file, check.location, check.check) for check in sheet.sheet.checks] == [("1-S1", "控制计划", "控制计划.xlsx", "", "核对《控制计划》第 2 条")]
+    assert sheet.checks_markdown.endswith("\n\n1-S1）控制计划（控制计划.xlsx）：核对《控制计划》第 2 条\n")
     assert sheet.counts["technical"] == 1
 
     with_ng = frozen([target("plan", "控制计划", clauses)], [result("plan", "CP:1", "NG", suggestions="件号为空"), result("plan", "CP:2", "ERR")])
@@ -403,7 +370,7 @@ def test_a_place_names_each_file_and_sheet_once_and_a_check_reads_its_places_the
     # A check reads its places as an item does: the file it is listed under first, pages as a span.
     (check,) = sheet.sheet.checks
     assert (check.file, check.location) == ("PFD.pdf", "第 1～3、5 页；CP.xlsx 工作表「CP」C9")
-    assert check.check == "核对《过程流程图》第 1 条（须有签字）"
+    assert check.check == "核对《过程流程图》第 1 条"
     # A check the checker asks as a question is where the question is, not every cell read on the way.
     round["findings"][1]["locator"]["semantic"]["fact_questions"] = [question]
     (asked,) = opinion(round, files).sheet.checks
@@ -427,13 +394,6 @@ def test_files_of_one_type_sit_together_in_the_order_the_types_first_come_up():
     files = [file_row("cp1", "CP-1.xlsx", "控制计划"), file_row("pfd", "PFD.xlsx", "过程流程图"), file_row("cp2", "CP-2.xlsx", "控制计划")]
     # Types as they first come up, a type's files together in upload order.
     assert [group.file for group in opinion(round, files).sheet.groups] == ["CP-1.xlsx", "CP-2.xlsx", "PFD.xlsx"]
-
-
-def test_a_check_without_a_question_quotes_the_first_sentence_of_its_clause_whole():
-    long = "测量系统分析计划表须列出每一种量具，并写明分析方法、样本数量和接受准则，但只负责转运、不改变产品特性的工装除外。其余要求见附录。"
-    round = frozen([target("msa", "测量系统分析评价", [("MSA:1", long)])], [result("msa", "MSA:1", "UNABLE")])
-    (check,) = opinion(round, [file_row("msa", "MSA.xlsx", "测量系统分析评价")]).sheet.checks
-    assert check.check == "核对《测量系统分析评价》第 1 条（" + long.split("。", 1)[0] + "）"
 
 
 def test_a_see_also_names_the_file_when_the_round_has_two_of_its_type():
@@ -469,7 +429,7 @@ def test_text_from_originals_and_checkers_cannot_become_a_link_mention_html_or_a
         LEAD,
         "**控制计划（控制计划｜v2 ＜b＞＠张三＜/b＞.xlsx）· 1 处**",
         "1-1）工作表「CP」C3：A｜B ｀code｀ ＜img src=x onerror=alert(1)＞ ＠所有人 ［点我］(https：//evil.example/x) www．evil.example 1. 新行 ＜!-- mention:{} --＞"
-        " → 需要：须写明件号 ＜u＞［见附录］＜/u＞。（《控制计划》第 1 条）",
+        " → 按依据条款修改后重新提交。（《控制计划》第 1 条）",
     ]
     # The sheet keeps the text as written, on one line: the control shows it as plain text.
     (group,) = sheet.sheet.groups
@@ -533,7 +493,7 @@ def test_the_sheet_kept_as_json_renders_the_same_records():
                 "rows": [{"kind": "see_also", "number": "3-1", "target": "g1", "target_document": "控制计划"}],
             },
         ],
-        "checks": [{"number": "3-S1", "document": "零件提交保证书", "file": "PSW.pdf", "location": "第 1 页", "check": "核对《零件提交保证书》第 1 条（须有签字）"}],
+        "checks": [{"number": "3-S1", "document": "零件提交保证书", "file": "PSW.pdf", "location": "第 1 页", "check": "核对《零件提交保证书》第 1 条"}],
     }
 
 
@@ -606,10 +566,10 @@ def test_a_record_cut_short_leaves_out_no_more_items_than_it_must():
 
 
 def test_the_sqe_s_record_too_long_drops_its_last_checks():
-    clauses = [(f"PSW:{index}", f"第 {index} 项须核对" + "很长的要求" * 10) for index in range(1, 31)]
+    clauses = [(f"PSW:{index}", f"第 {index} 项须核对") for index in range(1, 31)]
     round = frozen([target("psw", "零件提交保证书", clauses)], [result("psw", cid, "UNABLE") for cid, _text in clauses])
-    sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")], limit=1500)
-    assert len(sheet.checks_markdown) <= 1500 and len(sheet.sheet.checks) == 30
+    sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")], limit=800)
+    assert len(sheet.checks_markdown) <= 800 and len(sheet.sheet.checks) == 30
     assert sheet.checks_markdown.startswith("**第 1 轮有 30 项待 SQE 判断，在评审节点的「PPAP 预审」控件里逐项表态。**\n")
     listed = [line for line in sheet.checks_markdown.splitlines() if line.startswith("1-S")]
     assert listed[-1].startswith(f"1-S{len(listed)}）") and sheet.checks_markdown.endswith(f"另有 {30 - len(listed)} 项未在这里列出。\n")
@@ -732,7 +692,7 @@ def test_the_same_finding_on_the_same_places_from_each_file_of_a_type_is_one_ite
 
     first, second, third = sheet.sheet.groups
     # A file with no place of its own in it is named all the same, so its 「另见」 points to an item that names it.
-    assert first.rows == (Row("1-1", "工作表「目录」A6；MSA-2.xls 工作表「目录」A6；MSA-3.xls", plan_text, "需要：须有测量系统分析计划表。", "《测量系统分析评价》第 1 条"),)
+    assert first.rows == (Row("1-1", "工作表「目录」A6；MSA-2.xls 工作表「目录」A6；MSA-3.xls", plan_text, GENERIC_FIX, "《测量系统分析评价》第 1 条"),)
     assert (second.count, second.rows) == (0, (SeeAlso("1-1", "g1", "测量系统分析评价 · MSA-1.xls"),))
     assert (third.count, third.rows) == (0, (SeeAlso("1-1", "g1", "测量系统分析评价 · MSA-1.xls"),))
     assert sheet.summary == "PPAP 第 1 轮意见 · 需修改 1 处" and sheet.counts == {"supplier": 1, "customer": 0, "technical": 0, "files": 3}
@@ -888,8 +848,8 @@ def test_joined_words_end_a_sentence_once_and_never_ask_for_nothing():
     )
     stamp, sign = items(opinion(round, [file_row("flow", "流程图.pdf", "过程流程图")]))
     assert (stamp.problem, stamp.fix) == ("未见受控章。另有两页未盖章", "需要：原件上有受控章。")
-    # A requirement with no words in it: what the clause asks for instead.
-    assert (sign.problem, sign.fix) == ("签字栏为空", "需要：须有签字。")
+    # A requirement with no words in it: the static fix.
+    assert (sign.problem, sign.fix) == ("签字栏为空", GENERIC_FIX)
 
 
 def test_a_missing_documents_part_number_is_said_of_the_file_it_was_read_from_never_of_the_file_needing_it():
@@ -919,3 +879,99 @@ def test_a_clause_with_more_to_check_says_so_once_after_its_last_item_in_the_fil
     round = frozen([control_plan()], [result("plan", "CP:2", "NG", sources=rows, points=points, complete=False)])
     (plan,) = opinion(round, [file_row("plan", "CP.xlsx", "控制计划")]).sheet.groups
     assert [row.fix for row in plan.rows] == ["需要：第0行写明频次。", "需要：第1行写明频次。本条还有其他要求，改好后会一并重新判定。"]
+
+
+# --- Schema 2 proofs reach the opinion through the same projection (#393) ----------------------------------------
+
+
+def proved(round):
+    """The round as a schema 2 ClauseProof records it: the points are ``proof_points``."""
+    for finding in round["findings"]:
+        semantic = finding["locator"]["semantic"]
+        if "diagnostic_points" in semantic:
+            semantic["proof_points"] = semantic.pop("diagnostic_points")
+            semantic["diagnostic_schema_version"] = "2"
+    return round
+
+
+def proof_source(fid, ref, excerpt=""):
+    return {**cell(fid, ref, excerpt), "kind": "structure"}
+
+
+def test_a_proved_defect_reaches_the_opinion_in_the_projections_words_and_a_gap_in_its_instruction():
+    blank, unclear = proof_source("plan", "B2"), proof_source("plan", "C3", "颜色")
+    defect = {
+        "kind": "target_defect",
+        "point_id": "part",
+        "merge_scope": "clause",
+        "field": "件号",
+        "source": blank,
+        "actual": "",
+        "expect": {"kind": "non_empty"},
+        "rule_quote": "须写明件号",
+        "unit_sources": [],
+    }
+    gap = {"kind": "rule_gap", "point_id": "color", "merge_scope": "clause", "rule_quote": "颜色相近", "question": "按哪一级色差判断？", "sources": [unclear]}
+    round = proved(
+        frozen(
+            [target("plan", "控制计划", [("CP:1", "须写明件号"), ("CP:2", "颜色须相近"), ("CP:3", "须有签字")])],
+            [
+                result("plan", "CP:1", "NG", sources=[blank], points=[defect]),
+                result("plan", "CP:2", "UNABLE", sources=[unclear], points=[gap]),
+                result("plan", "CP:3", "UNABLE"),
+            ],
+        )
+    )
+    sheet = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划")])
+    assert items(sheet) == [Row("1-1", "工作表「CP」B2", "“件号”没有填写", "需要：“件号”填写实际内容。", "《控制计划》第 1 条")]
+    # What the checker could not decide says what to look at; without it, the clause alone. Neither is a supplier item.
+    assert [(check.location, check.check) for check in sheet.sheet.checks] == [("工作表「CP」C3", "请规则负责人澄清「颜色相近」：按哪一级色差判断？"), ("", "核对《控制计划》第 3 条")]
+    assert sheet.counts == {"supplier": 1, "customer": 2, "technical": 0, "files": 1}
+
+
+def test_one_proved_missing_document_across_files_is_one_item_with_the_part_number_read_from_its_files():
+    def missing(fid):
+        return {
+            "kind": "supply_defect",
+            "point_id": "doc",
+            "merge_scope": "batch",
+            "mode": "missing",
+            "document": "PFMEA",
+            "part_number": "P1",
+            "checked_versions": [fid],
+            "sources": [proof_source(fid, "B2", "P1")],
+        }
+
+    round = proved(
+        frozen(
+            [target(fid, "控制计划", [("CP:1", "须有 PFMEA")]) for fid in ("one", "two")],
+            [result(fid, "CP:1", "NG", sources=[proof_source(fid, "B2", "P1")], points=[missing(fid)]) for fid in ("one", "two")],
+        )
+    )
+    sheet = opinion(round, [file_row("one", "CP-1.xlsx", "控制计划"), file_row("two", "CP-2.xlsx", "控制计划")])
+    (group,) = [group for group in sheet.sheet.groups if group.kind == "missing"]
+    (row,) = group.rows
+    assert (row.problem, row.fix) == ("缺少零件号 P1 的《PFMEA》（《控制计划》要用到；CP-1.xlsx、CP-2.xlsx 写的零件号是 P1）", "补交。")
+
+
+def test_a_resolved_dependent_waits_on_its_prerequisite_and_an_unresolved_one_stays_for_the_sqe():
+    a = proof_source("plan", "A2")
+    owner = {"kind": "target_defect", "point_id": "part", "merge_scope": "clause", "field": "件号", "source": a, "actual": "", "expect": {"kind": "non_empty"}, "rule_quote": "q", "unit_sources": []}
+
+    def blocked(point):
+        return {"kind": "blocked_gap", "point_id": "select", "merge_scope": "clause", "dependency_clause_id": "CP:1", "dependency_point_id": point, "sources": [a]}
+
+    def run(point):
+        round = proved(
+            frozen(
+                [target("plan", "控制计划", [("CP:1", "须写明件号"), ("CP:2", "按件号选样")])],
+                [result("plan", "CP:1", "NG", sources=[a], points=[owner]), result("plan", "CP:2", "UNABLE", sources=[a], points=[blocked(point)])],
+            )
+        )
+        return opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划")])
+
+    resolved = run("part")
+    (row,) = items(resolved)
+    assert row.fix == "需要：“件号”填写实际内容。改好后将一并重新核对《控制计划》第 2 条。" and resolved.sheet.checks == ()
+    loose = run("other")
+    assert [check.check for check in loose.sheet.checks] == ["前提尚未确认，本项暂不能完成核对；前提明确后重新检查本项。"]
