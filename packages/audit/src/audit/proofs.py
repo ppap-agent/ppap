@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import unicodedata
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -15,7 +14,7 @@ from pydantic import Field, field_validator, model_serializer, model_validator
 
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.models import Artifact, EvidenceSource, Locator, _Text
-from audit.tools.compare import FieldLabel, compact, contains_match
+from audit.tools.compare import FieldLabel, compact, contains_match, fold_ascii_width
 from audit.tools.measurement_formula import MeasurementFormula, MeasurementOperands, ScoreOperands
 from audit.tools.pfmea_scores import PfmeaScoreFormula
 from audit.tools.quantity_ir import same_spec_text
@@ -309,7 +308,7 @@ class TargetCheckpoint(Artifact):
 
 class ValueComparison(StrEnum):
     TEXT = "text"
-    COMPATIBILITY_TEXT = "compatibility_text"
+    COMPATIBILITY_TEXT = "compatibility_text"  # ASCII width variants only.
     SPECIFICATION = "specification"
     NORMALIZED_CONTAINMENT = "normalized_containment"
 
@@ -323,7 +322,7 @@ class ValueComparison(StrEnum):
         if self == ValueComparison.SPECIFICATION:
             return same_spec_text(left, right)
         if self == ValueComparison.COMPATIBILITY_TEXT:
-            return unicodedata.normalize("NFKC", left) == unicodedata.normalize("NFKC", right)
+            return fold_ascii_width(left) == fold_ascii_width(right)
         return False
 
 
