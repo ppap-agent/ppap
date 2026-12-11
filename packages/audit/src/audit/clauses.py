@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast, overload
@@ -14,9 +15,42 @@ from documents.original import Original
 from audit.clause_scope import ClauseScope, finalize_clause
 from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, DiagnosticPoint, GroupContextInput, MissingDocumentPoint, UnavailableSourceError, WrongDocumentPoint, proof_result_fields
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
-from audit.proofs import ClauseProof, SupplyDefect, Violated
+from audit.proofs import ClauseProof, SupplyDefect, Undetermined, UnreadGap, Violated
 
 logger = logging.getLogger(__name__)
+_ACTIVE_CLAUSE_ID: ContextVar[str | None] = ContextVar("ppap_active_clause_id", default=None)
+
+
+def active_clause_id() -> str | None:
+    return _ACTIVE_CLAUSE_ID.get()
+
+
+def clause_rule_text(doc: Original, batch: GroupContextInput, default: str = "", *, clause_id: str | None = None) -> str:
+    """Frozen rule_to_check for the active clause invocation, falling back to ``default`` in standalone calls."""
+    target_clause = clause_id or _ACTIVE_CLAUSE_ID.get()
+    rule_input = batch.rules_by_id.get(doc.file_version_id)
+    if target_clause and rule_input is not None:
+        for row in rule_input.rules:
+            if str(row.get("id") or "") == target_clause:
+                text = str(row.get("rule_to_check") or "").strip()
+                if text:
+                    return text
+    return default
+
+
+def quote_clause(rule_text: str, *preferred: str) -> str:
+    """Return a verbatim non-empty substring of ``rule_text`` whenever ``rule_text`` is non-empty."""
+    for candidate in preferred:
+        token = candidate.strip()
+        if token and token in rule_text:
+            return token
+    stripped = rule_text.strip()
+    if stripped:
+        return stripped
+    for candidate in preferred:
+        if token := candidate.strip():
+            return token
+    return "条款要求"
 
 
 class UnreadableOriginal(RuntimeError):
@@ -226,13 +260,16 @@ class Clause:
         from audit.tools.visual import rendering_original
 
         doc = Original(source.name, source) if isinstance(source, Path) else source
-        if self.formats is not None and doc.path.suffix.lower() not in self.formats:
-            return self.result(unable("该检查程序尚不支持此条款或原件格式。", None), category=category, priority=priority)
         if batch is None:
             batch = GroupContextInput()
         if doc.file_version_id not in batch.by_audit_id:
             item = AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path))
             batch = batch.model_copy(update={"by_audit_id": {**batch.by_audit_id, item.audit_id: item}})
+        checked_versions = tuple(sorted(batch.by_audit_id))
+        if self.formats is not None and doc.path.suffix.lower() not in self.formats:
+            gap = UnreadGap(point_id="unsupported-format", scope_label="原件格式", reason="该检查程序尚不支持此条款或原件格式")
+            return self._proof_result(ClauseProof(outcomes=(Undetermined(gap=gap),)), doc=doc, category=category, priority=priority, checked_versions=checked_versions)
+        token = _ACTIVE_CLAUSE_ID.set(self.identifier)
         try:
             with rendering_original(doc):
                 verdict = self.check(doc, batch)
@@ -249,7 +286,8 @@ class Clause:
             )
         except ClauseReadError as exc:
             verdict = Verdict("ERR", str(exc), exc.evidence, scope=exc.scope, priority=exc.priority)
-        checked_versions = tuple(sorted(batch.by_audit_id))
+        finally:
+            _ACTIVE_CLAUSE_ID.reset(token)
         if isinstance(verdict, PreparedProof):
             return self._proof_result(
                 verdict.proof,
@@ -319,3 +357,8 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
         return Clause(identifier, title, formats, check_original)
 
     return declare
+
+
+def rebind_clause(clause_obj: Clause, identifier: str) -> Clause:
+    """Bind an existing declared Clause under an explicit alias ID in controlled fixture suites."""
+    return replace(clause_obj, identifier=identifier)

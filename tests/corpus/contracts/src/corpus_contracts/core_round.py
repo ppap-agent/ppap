@@ -34,10 +34,24 @@ def leaf_suite(company: str, document_type: str) -> StandardSuite:
 
 def bind_suite(suite: StandardSuite, rules: dict, aliases: dict[str, str]) -> StandardSuite:
     """Author an explicit fixture variant; aliases name source clauses (``N05:6`` or ``6``), not indices."""
-    resource = ast.literal_eval(suite.files["resources.py"].decode().split("RESOURCE = ", 1)[1])
     sources = {alias: source if source in suite.entrypoints else f"{suite.source_entry}:{source}" for alias, source in aliases.items()}
     if set(sources.values()) - set(suite.entrypoints):
         raise ValueError("fixture_unknown_source_clause")
+    if "resources.py" not in suite.files:
+        lines = ["\nfrom audit.clauses import rebind_clause as _rebind_clause\n"]
+        binding: dict[str, str] = {}
+        for index, (alias, source) in enumerate(sources.items()):
+            target_fn = suite.entrypoints[source].split(":", 1)[1]
+            if alias == source:
+                binding[alias] = suite.entrypoints[source]
+            else:
+                wrapper = f"_bound_alias_{index}"
+                lines.append(f"{wrapper} = _rebind_clause({target_fn}, {alias!r})\n")
+                binding[alias] = f"checker:{wrapper}"
+        checker_bytes = suite.files["checker.py"] + ("".join(lines).encode() if len(lines) > 1 else b"")
+        files = {**suite.files, "checker.py": checker_bytes, "rules.json": json.dumps({**rules, "checker_binding": binding}, ensure_ascii=False).encode()}
+        return replace(suite, files=files, entrypoints=binding)
+    resource = ast.literal_eval(suite.files["resources.py"].decode().split("RESOURCE = ", 1)[1])
     resource = {**resource, "methods": {alias: resource["methods"][source] for alias, source in sources.items()}}
     binding = dict.fromkeys(aliases, "checker:create_audit")
     files = {**suite.files, "resources.py": f"RESOURCE = {resource!r}\n".encode(), "rules.json": json.dumps({**rules, "checker_binding": binding}, ensure_ascii=False).encode()}

@@ -300,6 +300,9 @@ class AuditResultItem(BaseModel):
         return data
 
 
+_EVIDENCE_FORMATS = frozenset({"xlsx", "xls", "xlsm", "pdf", "docx", "doc", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "txt", "md"})
+
+
 def proof_result_fields(proof: ClauseProof, *, source_format: str, clause_id: str | None = None) -> dict[str, Any]:
     """Derive the existing result fields from the same typed proof."""
     sources = proof.cited_sources()
@@ -307,6 +310,17 @@ def proof_result_fields(proof: ClauseProof, *, source_format: str, clause_id: st
     scope = proof.scope
     checks_performed = len(sources) if sources else (0 if proof.status in {"PASS", "NG", "NA"} else None)
     clarifications = [point.to_clarification_candidate(clause_id=clause_id) for point in proof.proof_points() if isinstance(point, RuleGap)] if clause_id else []
+    evidence = (
+        {
+            "required": "structure_or_visual",
+            "used": "both" if len(kinds) == 2 else next(iter(kinds), "none"),
+            "source_format": source_format,
+            "prepared_format": "docx" if source_format == "doc" else source_format,
+            "sources": sources,
+        }
+        if source_format in _EVIDENCE_FORMATS or sources
+        else None
+    )
     return {
         "status": proof.status,
         "suggestions": proof.derive_reason(),
@@ -320,11 +334,5 @@ def proof_result_fields(proof: ClauseProof, *, source_format: str, clause_id: st
         "fact_evaluation": proof.fact_evaluation,
         "severity": proof.severity,
         "severity_reason": proof.severity_reason,
-        "evidence": {
-            "required": "structure_or_visual",
-            "used": "both" if len(kinds) == 2 else next(iter(kinds), "none"),
-            "source_format": source_format,
-            "prepared_format": "docx" if source_format == "doc" else source_format,
-            "sources": sources,
-        },
+        "evidence": evidence,
     }

@@ -1,0 +1,371 @@
+"""Multi-carrier workbook opening and ProofChecker verification tests."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+
+import docx
+import fitz
+import pytest
+from agent.execution.audit_runtime import _proof_text_reader
+from audit.checker_core import ProofChecker
+from audit.clauses import PreparedProof, clause, clause_rule_text, quote_clause, rebind_clause
+from audit.contracts import AuditInput, GroupContextInput, RuleInput
+from audit.tools.audit_ir import Read
+from audit.tools.carrier_proofs import (
+    DOCX_TABLE_FORMATS,
+    EQUIPMENT_DOCX_CONTRACT,
+    STANDARD_TABLE_FORMATS,
+    finish_carrier,
+    issue_proof,
+    met_outcome,
+    open_carrier_workbook,
+    open_related_carriers,
+    unique_point_id,
+    violated_conflict,
+    violated_equals,
+    violated_in_bounds,
+    violated_in_set,
+    violated_non_empty,
+    violated_scope,
+)
+from audit.tools.layout_extractors import ColumnBindSpec, FieldBindSpec
+from documents.contracts import ConversionArtifact
+from documents.original import Original
+from openpyxl import Workbook
+
+
+def test_xlsx_datetime_float_and_rightmost_blank_verify_under_proof_checker(tmp_path: Path) -> None:
+    xlsx_path = tmp_path / "sample.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "计划"
+    ws["A1"], ws["B1"], ws["C1"] = "零件号", "P-100", "编制日期"
+    ws["A3"], ws["B3"], ws["C3"] = "项目", "Cpk", "结论"
+    ws["A4"], ws["B4"], ws["C4"] = "孔径", 1.20, "NOK"
+    ws["A5"], ws["B5"], ws["C5"] = "日期项", datetime(2026, 3, 1, 0, 0), "OK"
+    wb.save(xlsx_path)
+    wb.close()
+
+    doc = Original("target", xlsx_path)
+    rule_text = "编制日期必填，Cpk≥1.33，结论须为OK"
+    text_reader = _proof_text_reader({"target": xlsx_path})
+
+    with open_carrier_workbook(doc) as carrier:
+        sheets, sheet_scope = carrier.select_sheets(include=("计划",))
+        assert len(sheets) == 1
+        fields, field_scope = carrier.bind_fields(
+            sheets[0],
+            {
+                "零件号": FieldBindSpec(("零件号",)),
+                "编制日期": FieldBindSpec(("编制日期",)),
+            },
+            max_rows=2,
+        )
+        rows, _headers, row_scope = carrier.scan_detail_rows(
+            sheets[0],
+            columns={
+                "项目": ColumnBindSpec(("项目",)),
+                "Cpk": ColumnBindSpec(("Cpk",)),
+                "结论": ColumnBindSpec(("结论",)),
+            },
+            required_columns=("项目", "Cpk", "结论"),
+        )
+        assert len(rows) == 2
+        seen: set[str] = set()
+        date_fact = fields["编制日期"]
+        assert isinstance(date_fact, Read)
+        cpk_fact = rows[0].fields["Cpk"]
+        verdict_fact = rows[0].fields["结论"]
+        assert isinstance(cpk_fact, Read) and isinstance(verdict_fact, Read)
+
+        outcomes = [
+            violated_non_empty(
+                carrier,
+                point_id=unique_point_id(seen, "date"),
+                field="编制日期",
+                source=date_fact.source,
+                rule_text=rule_text,
+                preferred_quotes=("编制日期必填",),
+                scope=field_scope,
+            ),
+            violated_in_bounds(
+                carrier,
+                point_id=unique_point_id(seen, "cpk"),
+                field="Cpk",
+                source=cpk_fact.source,
+                value=Decimal("1.2"),
+                unit="无量纲",
+                lower=Decimal("1.33"),
+                rule_text=rule_text,
+                preferred_quotes=("Cpk≥1.33",),
+                scope=row_scope,
+            ),
+            violated_in_set(
+                carrier,
+                point_id=unique_point_id(seen, "verdict"),
+                field="结论",
+                source=verdict_fact.source,
+                allowed=("OK",),
+                rule_text=rule_text,
+                preferred_quotes=("结论须为OK",),
+                scope=row_scope,
+            ),
+        ]
+        result = finish_carrier(carrier, outcomes, scope=row_scope)
+        proof = result.proof if isinstance(result, PreparedProof) else result
+
+    checked = ProofChecker.verify_clause_proof(
+        proof,
+        target_version="target",
+        allowed_versions={"target"},
+        rule_text=rule_text,
+        text_reader=text_reader,
+    )
+    assert checked.ok, checked.errors
+    assert [p.kind for p in proof.proof_points()] == ["target_defect", "target_defect", "target_defect"]
+
+
+def test_pdf_blank_and_filled_cells_verify_under_proof_checker_and_cleanup_temps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pdf_path = tmp_path / "suppliers.pdf"
+    with fitz.open() as pdf_doc:
+        page = pdf_doc.new_page()
+        page.insert_text((72, 72), "零件号 PART-001 单件重量 3.189 备注", fontname="china-s")
+        pdf_doc.save(pdf_path)
+
+    converted_path = tmp_path / "converted.xlsx"
+    wb = Workbook()
+    wb.active.title = "材料产品及分供方清单"
+    wb.active.append(["零件号", "单件重量", "备注"])
+    wb.active.append(["PART-001", "3.189", None])
+    wb.save(converted_path)
+    wb.close()
+    aux_path = tmp_path / "converted.html"
+    aux_path.write_text("diag", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "documents.conversion.pipeline.convert_pdf_to_excel_auto",
+        lambda file_ref, *, enable_cache=True: ConversionArtifact(
+            success=True,
+            xlsx_path=str(converted_path),
+            strategy_used="mock_pdf",
+            temp_files=[str(converted_path), str(aux_path)],
+        ),
+    )
+
+    doc = Original("pdf-target", pdf_path)
+    rule_text = "单件重量必须是四位小数，备注必填"
+    text_reader = _proof_text_reader({"pdf-target": pdf_path})
+
+    with open_carrier_workbook(doc) as carrier:
+        assert not converted_path.exists() and not aux_path.exists()
+        assert carrier.workbook is not None
+        rows, _headers, scope = carrier.scan_detail_rows(
+            carrier.workbook.active,
+            columns={
+                "单件重量": ColumnBindSpec(("单件重量",)),
+                "备注": ColumnBindSpec(("备注",)),
+            },
+            required_columns=("单件重量", "备注"),
+        )
+        weight_fact = rows[0].fields["单件重量"]
+        remark_fact = rows[0].fields["备注"]
+        assert isinstance(weight_fact, Read) and isinstance(remark_fact, Read)
+        assert weight_fact.source.locator.kind == "pdf_page"
+
+        outcomes = [
+            violated_scope(
+                carrier,
+                point_id="weight",
+                requirement="单件重量为四位小数",
+                observation="单件重量为 3.189，仅三位小数",
+                rule_text=rule_text,
+                preferred_quotes=("单件重量必须是四位小数",),
+                sources=(weight_fact.source,),
+                scope=scope,
+            ),
+            violated_non_empty(
+                carrier,
+                point_id="remark",
+                field="备注",
+                source=remark_fact.source,
+                rule_text=rule_text,
+                preferred_quotes=("备注必填",),
+                scope=scope,
+            ),
+        ]
+        finished = finish_carrier(carrier, outcomes, scope=scope)
+        assert isinstance(finished, PreparedProof)
+        assert finished.evidence is not None and finished.evidence.conversion_strategies == ("mock_pdf",)
+
+    checked = ProofChecker.verify_clause_proof(
+        finished.proof,
+        target_version="pdf-target",
+        allowed_versions={"pdf-target"},
+        rule_text=rule_text,
+        text_reader=text_reader,
+    )
+    assert checked.ok, checked.errors
+
+
+def test_docx_primary_table_maps_word_cells_and_verifies_under_proof_checker(tmp_path: Path) -> None:
+    docx_path = tmp_path / "equipment.docx"
+    document = docx.Document()
+    document.add_paragraph("设备清单")
+    table = document.add_table(rows=2, cols=4)
+    for col_idx, title in enumerate(("产线/工序", "设备开发", "设备验收", "验收结果")):
+        table.cell(0, col_idx).text = title
+    for col_idx, val in enumerate(("OP10", "供应商A", "已验收", "OK")):
+        table.cell(1, col_idx).text = val
+    document.save(docx_path)
+
+    doc = Original("docx-target", docx_path)
+    text_reader = _proof_text_reader({"docx-target": docx_path})
+
+    with open_carrier_workbook(doc, docx_contract=EQUIPMENT_DOCX_CONTRACT) as carrier:
+        assert carrier.issue is None and carrier.workbook is not None
+        sheets, _ = carrier.select_sheets(include=("设备验收清单",))
+        rows, _headers, scope = carrier.scan_detail_rows(
+            sheets[0],
+            columns={"验收结果": ColumnBindSpec(("验收结果",))},
+            required_columns=("验收结果",),
+        )
+        res_fact = rows[0].fields["验收结果"]
+        assert isinstance(res_fact, Read)
+        assert res_fact.source.locator.kind == "docx_cell"
+        finished = finish_carrier(carrier, (met_outcome(carrier, res_fact.source),), scope=scope)
+        proof = finished.proof if isinstance(finished, PreparedProof) else finished
+
+    checked = ProofChecker.verify_clause_proof(
+        proof,
+        target_version="docx-target",
+        allowed_versions={"docx-target"},
+        rule_text="验收结果必须填写",
+        text_reader=text_reader,
+    )
+    assert checked.ok, checked.errors
+    assert proof.status == "PASS"
+
+
+def test_rebind_clause_resolves_custom_rule_text_and_unsupported_format_carries_proof(tmp_path: Path) -> None:
+    @clause("N05:6", formats=STANDARD_TABLE_FORMATS)
+    def check_n05_6(doc: Original, batch: GroupContextInput):
+        text = clause_rule_text(doc, batch, default="默认条文")
+        with open_carrier_workbook(doc) as carrier:
+            if carrier.issue is not None:
+                return issue_proof(carrier, rule_text=text, requirement="表格读取")
+            src = carrier.fallback_source()
+            return finish_carrier(
+                carrier,
+                (
+                    violated_scope(
+                        carrier,
+                        point_id="p1",
+                        requirement="入料工序",
+                        observation="未找到入料工序",
+                        rule_text=text,
+                        preferred_quotes=("不存在的候选短语",),
+                        sources=(src,),
+                    ),
+                ),
+            )
+
+    txt_path = tmp_path / "note.txt"
+    txt_path.write_text("plain text", encoding="utf-8")
+    unsupported = check_n05_6(Original("txt-v", txt_path))
+    assert unsupported.status == "UNABLE" and unsupported.proof is not None
+
+    xlsx_path = tmp_path / "flow.xlsx"
+    wb = Workbook()
+    wb.active.title = "流程图"
+    wb.active["A1"] = "工序名称"
+    wb.save(xlsx_path)
+    wb.close()
+
+    custom_rule = "客户自定义条文：必须包含进料检验"
+    aliased = rebind_clause(check_n05_6, "custom-start")
+    batch = GroupContextInput(
+        rules_by_id={
+            "flow-v": RuleInput(
+                rule_id="r1",
+                type="过程流程图",
+                rules=[{"id": "custom-start", "rule_to_check": custom_rule}],
+            )
+        }
+    )
+    item = aliased(Original("flow-v", xlsx_path), batch)
+    assert item.clause_id == "custom-start" and item.status == "NG" and item.proof is not None
+    checked = ProofChecker.verify_clause_proof(
+        item.proof,
+        target_version="flow-v",
+        allowed_versions={"flow-v"},
+        rule_text=custom_rule,
+        text_reader=_proof_text_reader({"flow-v": xlsx_path}),
+    )
+    assert checked.ok, checked.errors
+    assert quote_clause(custom_rule, "不存在") == custom_rule
+    assert DOCX_TABLE_FORMATS > STANDARD_TABLE_FORMATS
+
+
+def test_related_carriers_supply_defect_equals_and_conflict_verify(tmp_path: Path) -> None:
+    target_path = tmp_path / "cp.xlsx"
+    ref_path = tmp_path / "pfd.xlsx"
+    for path, part in ((target_path, "P-CP"), (ref_path, "P-PFD")):
+        wb = Workbook()
+        wb.active.title = "主表"
+        wb.active["A1"], wb.active["B1"] = "零件号", part
+        wb.save(path)
+        wb.close()
+
+    doc = Original("cp", target_path)
+    empty_batch = GroupContextInput(by_audit_id={"cp": AuditInput(audit_id="cp", file_url=str(target_path))})
+    with open_carrier_workbook(doc) as carrier:
+        with open_related_carriers(empty_batch, carrier, "过程流程图") as (related, missing):
+            assert related == () and missing is not None and missing.mode == "missing"
+
+        ref_input = AuditInput(audit_id="pfd", file_url=str(ref_path))
+        full_batch = GroupContextInput(
+            by_audit_id={"cp": AuditInput(audit_id="cp", file_url=str(target_path)), "pfd": ref_input},
+            by_doc_type={"过程流程图": [ref_input]},
+        )
+        with open_related_carriers(full_batch, carrier, "过程流程图") as (related, missing):
+            assert missing is None and len(related) == 1
+            cp_fields, _ = carrier.bind_fields(carrier.workbook.active, {"零件号": FieldBindSpec(("零件号",))})
+            pfd_fields, _ = related[0].bind_fields(related[0].workbook.active, {"零件号": FieldBindSpec(("零件号",))})
+            cp_part, pfd_part = cp_fields["零件号"], pfd_fields["零件号"]
+            assert isinstance(cp_part, Read) and isinstance(pfd_part, Read)
+            eq_outcome = violated_equals(
+                carrier,
+                point_id="eq",
+                field="零件号",
+                source=cp_part.source,
+                authority_value=str(pfd_part.raw),
+                authority_source=pfd_part.source,
+                authority_role="过程流程图",
+                rule_text="零件号须与过程流程图一致",
+            )
+            conf_outcome = violated_conflict(
+                point_id="conf",
+                field="零件号",
+                left_role="过程流程图",
+                right_role="控制计划",
+                left_value=str(pfd_part.raw),
+                right_value=str(cp_part.raw),
+                left_source=pfd_part.source,
+                right_source=cp_part.source,
+                rule_text="零件号须与过程流程图一致",
+            )
+            finished = finish_carrier(carrier, (eq_outcome, conf_outcome))
+            proof = finished.proof if isinstance(finished, PreparedProof) else finished
+
+    checked = ProofChecker.verify_clause_proof(
+        proof,
+        target_version="cp",
+        allowed_versions={"cp", "pfd"},
+        rule_text="零件号须与过程流程图一致",
+        text_reader=_proof_text_reader({"cp": target_path, "pfd": ref_path}),
+    )
+    assert checked.ok, checked.errors
+    assert [p.kind for p in proof.proof_points()] == ["target_defect", "conflict_defect"]

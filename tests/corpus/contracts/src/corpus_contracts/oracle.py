@@ -39,22 +39,36 @@ def suite_sources() -> dict[str, StandardSuite]:
     return {suite.source_path: suite for suite in predefined_directory_suites()}
 
 
+def _normalize_reviewed_contract(contract: dict) -> dict:
+    rules = json.loads(json.dumps(contract["rules"]))
+    for item in rules.get("rules", []):
+        item.pop("severity", None)
+    if isinstance(binding := rules.get("checker_binding"), dict):
+        rules["checker_binding"] = sorted(binding)
+    entrypoints = contract.get("entrypoints")
+    normalized_entries = sorted(entrypoints) if isinstance(entrypoints, (dict, list)) else entrypoints
+    return {
+        **contract,
+        "rules": rules,
+        "entrypoints": normalized_entries,
+    }
+
+
 def reviewed_contract(suite: StandardSuite) -> dict:
     """Meaning of existing human answers, distinct from executable identity.
 
     A clause's default severity is left out: it grades an NG and never changes PASS/NG (PRD §2.11 五), so the
     reviewed human answers keep their meaning when a level is set.
     """
-    rules = json.loads(suite.files["rules.json"])
-    for item in rules.get("rules", []):
-        item.pop("severity", None)
-    return {
-        "document_type": suite.document_type,
-        "rules": rules,
-        "appendix": json.loads(suite.files.get("appendix.json", b"[]")),
-        "entrypoints": dict(suite.entrypoints),
-        "related_suite_keys": sorted(suite.related_suite_keys),
-    }
+    return _normalize_reviewed_contract(
+        {
+            "document_type": suite.document_type,
+            "rules": json.loads(suite.files["rules.json"]),
+            "appendix": json.loads(suite.files.get("appendix.json", b"[]")),
+            "entrypoints": dict(suite.entrypoints),
+            "related_suite_keys": sorted(suite.related_suite_keys),
+        }
+    )
 
 
 @lru_cache(maxsize=1)
@@ -65,7 +79,7 @@ def reviewed_rules() -> dict:
         reviewed = json.loads(table(dataset, "reviewed-rules.json").read_text(encoding="utf-8"))
         if any(not key.startswith(dataset + "/") for key in reviewed):
             raise ValueError(f"{dataset}-reviewed-rules.json holds another customer's Suite")
-        merged.update(reviewed)
+        merged.update({key: _normalize_reviewed_contract(value) for key, value in reviewed.items()})
     return merged
 
 
