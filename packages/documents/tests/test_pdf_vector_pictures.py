@@ -7,6 +7,7 @@ from dataclasses import replace
 import pymupdf
 import pytest
 from documents.pdf import DEFAULT_SPEC, OutputSpec, PdfSpec, convert_pdf_to_excel, validate_pdf_spec
+from documents.pdf.observations import native_form_text
 from openpyxl import load_workbook
 
 # A 3 x 3 ruled table: columns at x = 50/150/250/350, rows at y = 50/90/130/170.
@@ -53,6 +54,40 @@ def test_a_drawn_circle_becomes_one_picture_anchored_at_its_cell(tmp_path):
 
 def test_table_rulings_and_shading_produce_no_picture(tmp_path):
     assert _convert(tmp_path, _ruled_table_pdf(circle=False), rasterize_vector_graphics=True) == []
+
+
+@pytest.mark.parametrize("graphic", ["background", "outlined-letter", "white-letter", "detached-block", "image"])
+def test_printed_labels_accept_only_backgrounds_bounded_by_independent_grid_lines(graphic):
+    with pymupdf.open(stream=_ruled_table_pdf(circle=False), filetype="pdf") as document:
+        page = document[0]
+        if graphic == "outlined-letter":
+            page.draw_polyline([(165, 118), (165, 100), (180, 100), (180, 104), (169, 104), (169, 118)], color=None, fill=(0, 0, 0))
+        elif graphic == "white-letter":
+            page.draw_rect((150, 90, 250, 130), color=None, fill=(0, 0, 0))
+            for stroke in [(160, 95, 163, 120), (160, 95, 177, 98), (160, 106, 173, 109)]:
+                page.draw_rect(stroke, color=None, fill=(1, 1, 1))
+        elif graphic == "detached-block":
+            page.draw_rect((160, 100, 200, 118), color=None, fill=(0, 0, 0))
+        elif graphic == "image":
+            pix = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 16, 8), 0)
+            pix.clear_with(0)
+            page.insert_image((10, 10, 26, 18), pixmap=pix)
+        text = native_form_text(page, printed_labels=True)
+        assert ("R0C0" in (text or "")) == (graphic == "background")
+        assert native_form_text(page) is None
+
+
+def test_printed_label_search_can_exclude_a_title_on_a_blank_ruled_page():
+    with pymupdf.open() as document:
+        page = document.new_page()
+        for x in _XS:
+            page.draw_line((x, _YS[0]), (x, _YS[-1]))
+        for y in _YS:
+            page.draw_line((_XS[0], y), (_XS[-1], y))
+        assert native_form_text(page, printed_labels=True) == ""
+        assert native_form_text(page) is None
+        page.draw_line((155, 98), (170, 98))
+        assert native_form_text(page, printed_labels=True) is None
 
 
 def test_vector_marks_stay_off_by_default(tmp_path):

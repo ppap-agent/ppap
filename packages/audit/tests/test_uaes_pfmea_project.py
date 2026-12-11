@@ -66,7 +66,7 @@ def test_risk_calculation_and_same_row_action_obligations(tmp_path, rating, effe
     assert finding in result.suggestions
 
 
-@pytest.mark.parametrize("role", ["过程流程图", "T09", "PFD"])
+@pytest.mark.parametrize("role", ["过程流程图", "流程图", "PROCESS_FLOW_CHART", "T09", "PFD", "过程流程图（PFD）"])
 @pytest.mark.parametrize(
     ("counterpart_step", "operation", "expected"),
     [("57.1", "压接", "PASS"), ("57", "清洗", "UNABLE"), ("570", "压接", "PASS")],
@@ -98,6 +98,32 @@ def test_operation_number_alone_is_not_the_process_witness(tmp_path, counterpart
     batch = GroupContextInput(by_audit_id={item.audit_id: item}, by_doc_type={role: [item]})
     result = cover_by_number_and_name(pfmea, batch)
     assert result.status == expected, result.suggestions
+
+
+@pytest.mark.parametrize(("step", "operation"), [("57", "压接"), ("99", "焊接")])
+def test_a_flow_review_record_cannot_supply_the_operations_for_pfmea(tmp_path, step, operation):
+    from audit.checkers.uaes.U07.checker import cover_by_number_and_name
+    from audit.contracts import AuditInput, GroupContextInput
+    from openpyxl import Workbook
+
+    pfmea = tmp_path / "analysis.xlsx"
+    book = Workbook()
+    book.active.title = "PFMEA"
+    book.active.append(["工序号", "项目/功能", "潜在失效模式", "潜在失效原因", "严重度", "频度", "探测度"])
+    book.active.append(["57", "压接", "接头脱出", "定位失误", 8, 3, 4])
+    book.save(pfmea)
+    book.close()
+
+    record = tmp_path / "review.xlsx"
+    book = Workbook()
+    book.active.title = "流程图评审记录"
+    book.active.append(["STP工序号", "过程描述\nProcess description", "评审意见"])
+    book.active.append([step, operation, "旧版工序，不再适用"])
+    book.save(record)
+    book.close()
+    peer = AuditInput(audit_id="review", file_url=str(record))
+    result = cover_by_number_and_name(pfmea, GroupContextInput(by_audit_id={peer.audit_id: peer}, by_doc_type={"流程图评审记录": [peer]}))
+    assert result.status == "NA", result.suggestions
 
 
 def test_cannot_hide_an_absent_feature_list_with_an_unreadable_classification_picture(tmp_path):
@@ -135,7 +161,7 @@ def test_cannot_hide_an_absent_feature_list_with_an_unreadable_classification_pi
     assert any(p.kind == "supply_defect" and p.mode == "missing" for p in result.proof.proof_points())
 
 
-@pytest.mark.parametrize(("role", "expected"), [("Unknown", "UNABLE"), ("T09", "UNABLE"), ("图纸", "NA")])
+@pytest.mark.parametrize(("role", "expected"), [("Unknown", "UNABLE"), ("T09", "UNABLE"), ("PFD", "UNABLE"), ("流程图评审记录", "NA"), ("图纸", "NA")])
 def test_unreadable_peer_only_excludes_absence_if_it_could_be_a_process_flow(tmp_path, role, expected):
     from audit.checkers.uaes.U07.checker import cover_by_number_and_name
     from audit.contracts import GroupContextInput

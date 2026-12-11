@@ -43,37 +43,71 @@ def _axis_aligned(start: Any, end: Any) -> bool:
     return short <= max(_RULING_AXIS_TOLERANCE, _RULING_AXIS_SLOPE * long)
 
 
-def native_form_text(page: Any) -> str | None:
-    """Read an unrotated native text form only when its graphics are explained by its grid and writing lines."""
+def native_form_text(page: Any, *, printed_labels: bool = False) -> str | None:
+    """Read a native form. A printed-label search can also account for grid-aligned backgrounds and empty ruled pages."""
     import fitz
     from pymupdf.table import DEFAULT_SNAP_TOLERANCE
 
     text = page.get_text()
-    if not text.strip() or any(unicodedata.category(c) in {"Co", "Cn"} or c == "�" for c in text):
+    empty = not text.strip()
+    if (empty and not printed_labels) or any(unicodedata.category(c) in {"Co", "Cn"} or c == "�" for c in text):
         return None
     if page.rotation or page.cropbox_position != fitz.Point(0, 0) or page.get_image_info() or page.first_annot or page.first_widget:
         return None
-    if any(kind == "fill-shade" for kind, _ in page.get_bboxlog()):
+    if any(kind == "fill-shade" or (empty and kind in {"fill-text", "stroke-text"}) for kind, _ in page.get_bboxlog()):
         return None
     paths = page.get_drawings()
     if not paths:
         return text
 
-    cells = [cell for table in page.find_tables(paths=paths).tables for cell in table.cells if cell]
+    def filled_block(path: dict[str, Any]) -> bool:
+        return path.get("type") == "f" and len(path["items"]) == 1 and path["items"][0][0] == "re" and min(path["rect"].width, path["rect"].height) > DEFAULT_SNAP_TOLERANCE
+
+    # A coloured rectangle cannot provide the grid that certifies its own four edges.
+    # TableFinder.cells also retains ruled cells on pages with no printed words.
+    if printed_labels:
+        rulings = [path for path in paths if not filled_block(path)]
+        cells = page.find_tables(paths=rulings).cells if rulings else []
+    else:
+        cells = [cell for table in page.find_tables(paths=paths).tables for cell in table.cells if cell]
+    backgrounds: list[fitz.Rect] = []
     for path in paths:
         if not path["items"] or not is_table_ruling(path):
             return None
-        if len(path["items"]) == 1 and path["items"][0][0] == "re" and all(color is None or min(color) == 1 for color in (path["color"], path["fill"])):
-            continue
-        # Coloured blocks and marks inside cells can carry information even when drawn with straight edges.
         box = path["rect"]
+        white_rectangle = len(path["items"]) == 1 and path["items"][0][0] == "re" and all(color is None or min(color) == 1 for color in (path["color"], path["fill"]))
+        # White marks on a previously painted cell background can be lettering.
+        if white_rectangle and not any(_intersects(box, background) for background in backgrounds):
+            continue
+        if printed_labels and not empty and filled_block(path) and any(all(abs(a - b) <= DEFAULT_SNAP_TOLERANCE for a, b in zip(box, cell, strict=True)) for cell in cells):
+            if not white_rectangle:
+                backgrounds.append(box)
+            continue
         if not cells or max(min(box.width, box.height), path.get("width") or 0) > DEFAULT_SNAP_TOLERANCE:
             return None
         if box.width <= DEFAULT_SNAP_TOLERANCE and box.height <= DEFAULT_SNAP_TOLERANCE:
             return None
-        if box.height > box.width and not any(any(abs(x - (box.x0 + box.x1) / 2) <= DEFAULT_SNAP_TOLERANCE for x in (cell[0], cell[2])) and cell[1] <= box.y1 and cell[3] >= box.y0 for cell in cells):
-            return None
+        if printed_labels:
+            if not _covered_by_grid_edges(box, cells, DEFAULT_SNAP_TOLERANCE):
+                return None
+        elif box.height > box.width:
+            if not any(min(abs(x - (box.x0 + box.x1) / 2) for x in (cell[0], cell[2])) <= DEFAULT_SNAP_TOLERANCE and cell[1] <= box.y1 and cell[3] >= box.y0 for cell in cells):
+                return None
     return text
+
+
+def _covered_by_grid_edges(box: Any, cells: list[Any], tolerance: float) -> bool:
+    """A grid ruling follows one or more cell edges over its entire length."""
+    axis = 0 if box.height > box.width else 1
+    along = 1 - axis
+    center = (box[axis] + box[axis + 2]) / 2
+    edges = sorted((cell[along], cell[along + 2]) for cell in cells if min(abs(center - cell[axis]), abs(center - cell[axis + 2])) <= tolerance)
+    end = box[along]
+    for start, stop in edges:
+        if start > end + tolerance:
+            break
+        end = max(end, stop)
+    return end >= box[along + 2] - tolerance
 
 
 def _finite(value: Any) -> bool:
