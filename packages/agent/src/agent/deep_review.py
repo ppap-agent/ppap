@@ -1,9 +1,8 @@
 """Deep review: after the Suite programs ran, Pi checks each clause result against the originals.
 
-The program is never changed. Pi confirms a result or proposes a correction with
-locatable evidence. Guest code (not Pi) checks every cited excerpt against the
-frozen original bytes; a correction whose evidence does not check out is
-discarded and the program result stays. The host merges only checked corrections.
+Pi confirms a result, amends evidence, or proposes typed outcomes. The guest
+checks the proof against the frozen originals. The host checks it again
+against the frozen inputs and rules before merging a correction.
 """
 
 from __future__ import annotations
@@ -20,14 +19,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
-from audit.checker_core import ExecutionSnapshot, FrozenTarget
-from audit.models import public_locator
+from audit.checker_core import ExecutionSnapshot, FrozenTarget, ProofChecker
+from audit.contracts import proof_result_fields
+from audit.models import Locator, public_locator
+from audit.proofs import ClauseProof, PointOutcome, ReadScope, SupplyDefect, TargetDefect
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 logger = logging.getLogger(__name__)
 
 Decision = Literal["confirmed", "corrected", "amend_evidence"]
-Verdict = Literal["PASS", "NG", "NA", "UNABLE"]
 # Why one target was not deep-reviewed; it keeps its program result.
 DEGRADE_REASONS = frozenset({"deep_timeout", "deep_review_failed", "deep_review_invalid", "deep_input_missing"})
 REVIEW_ATTEMPTS = 2
@@ -68,9 +68,9 @@ class ClauseReview(BaseModel):
     decision: Decision
     base_receipt: str | None = None
     patches: list[PointEdit] = Field(default_factory=list)
-    status: Verdict | None = None
     reason: str = Field(min_length=1, max_length=2000)
-    evidence: list[CitedEvidence] = Field(default_factory=list, max_length=MAX_EVIDENCE)
+    outcomes: list[PointOutcome] = Field(default_factory=list, max_length=MAX_EVIDENCE)
+    scope: ReadScope | None = None
 
 
 class DeepReview(BaseModel):
@@ -331,6 +331,45 @@ def _protected_reason(finding: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_versions: frozenset[str]) -> str | None:
+    cited = proof.cited_sources()
+    if not cited:
+        return "evidence_missing"
+    if len(cited) > MAX_EVIDENCE:
+        return "too_many_sources"
+    blank_sources = {point.source for point in proof.proof_points() if isinstance(point, TargetDefect) and not point.source.excerpt.strip()}
+    for source in cited:
+        version = source.file_version_id
+        if version not in allowed_versions:
+            return "file_not_in_round"
+        if source.source_sha256 is not None and source.source_sha256 != reader.inputs[version].sha256:
+            return "source_digest_mismatch"
+        locator = _typed_locator(source.locator.model_dump(mode="json"))
+        if locator is None:
+            return "locator_invalid"
+        if source.kind == "visual":
+            if not source.excerpt.strip():
+                return "evidence_missing"
+            file_kind = _suffix(reader.inputs[version].filename)
+            if file_kind in _IMAGES:
+                if locator != {"kind": "pdf_page", "page": 1}:
+                    return "locator_invalid"
+            elif file_kind != "pdf" or locator["kind"] != "pdf_page" or not reader.text_at(version, locator):
+                return "visual_needs_image_or_text_page"
+            continue
+        try:
+            original = reader.text_at(version, locator, verbatim=True)
+        except Exception:
+            return "original_unreadable"
+        if original is None:
+            return "locator_not_in_original"
+        if locator["kind"] == "pdf_page" and not _normalize(original):
+            return "scanned_page"
+        if source not in blank_sources and not source.excerpt.strip() and locator["kind"] != "xlsx_range":
+            return "evidence_missing"
+    return None
+
+
 def check_review(
     review: DeepReview,
     *,
@@ -346,12 +385,21 @@ def check_review(
         raise ValueError(f"条款集合与程序结论不一致：缺少 {missing[:20]}，多出 {extra[:20]}，或文件 ID / 条款重复")
     records = []
     snapshot_digest = reader.snapshot.input_digest
+    rules_by_id = {str(rule["id"]): str(rule.get("rule_to_check") or "") for rule in target.rules.get("rules", ()) if isinstance(rule, Mapping) and "id" in rule}
+    allowed_versions = frozenset(reader.inputs) - unavailable
+
+    def text_reader(version: str, locator: Locator) -> str | None:
+        original = reader.text_at(version, locator.model_dump(mode="json"), verbatim=True)
+        if original is not None and locator.kind == "xlsx_range":
+            return original.replace("\0", "\n")
+        return original
+
     for clause, finding in program.items():
         item = by_clause[clause]
         record: dict[str, Any] = {"clause_id": clause, "program_status": finding["status"], "reason": item.reason.strip()}
         if item.decision == "amend_evidence":
             try:
-                if item.status is not None or item.evidence:
+                if item.outcomes or item.scope is not None:
                     raise ValueError("point_edit_cannot_change_verdict")
                 if item.base_receipt != _receipt(finding, snapshot_digest):
                     raise ValueError("stale_baseline")
@@ -362,38 +410,41 @@ def check_review(
                     if edit.action == "narrow_to_cell" and not reader.unique_operand_cell(citation.file_version_id, old["locator"], citation.locator["cell"], edit.excerpt):
                         raise ValueError("operand_cell_not_unique")
             except ValueError as exc:
-                records.append({**record, "decision": "rejected", "proposed_status": item.status, "rejection": str(exc)})
+                records.append({**record, "decision": "rejected", "proposed_status": None, "rejection": str(exc)})
                 continue
             records.append({**record, "decision": "amended", "base_receipt": item.base_receipt, "patches": [p.model_dump(exclude_none=True) for p in item.patches]})
             continue
-        problem = ""
-        sources: list[dict[str, Any]] = []
-        if item.patches or item.base_receipt is not None:
-            problem = "unexpected_point_edit"
-        elif item.decision == "confirmed":
-            if item.evidence or item.status not in (None, finding["status"]):
-                problem = "confirmation_cannot_amend"
+        if item.decision == "confirmed":
+            if item.patches or item.base_receipt is not None:
+                records.append({**record, "decision": "rejected", "proposed_status": None, "rejection": "unexpected_point_edit"})
+            elif item.outcomes or item.scope is not None:
+                records.append({**record, "decision": "rejected", "proposed_status": None, "rejection": "confirmation_cannot_amend"})
             else:
                 records.append({**record, "decision": "confirmed"})
-                continue
-        elif item.status == finding["status"]:
+            continue
+
+        proof = ClauseProof(outcomes=tuple(item.outcomes), scope=item.scope)
+        proposed_status = None if proof.status == "ERR" else proof.status
+        problem: str | None
+        if item.patches or item.base_receipt is not None:
+            problem = "unexpected_point_edit"
+        elif not item.outcomes or proof.status == "ERR":
+            problem = "outcomes_missing"
+        elif proof.status == finding["status"]:
             problem = "point_edit_required"
-        elif item.status is None:
-            problem = "status_missing"
         elif reason := _protected_reason(finding):
             problem = reason
-        elif not item.evidence:
-            problem = "evidence_missing"
-        for cited in item.evidence:
-            if problem:
-                break
-            checked, problem = check_evidence(cited, reader, unavailable)
-            if checked is not None:
-                sources.append(checked)
-        if problem:
-            records.append({**record, "decision": "rejected", "proposed_status": item.status, "rejection": problem})
-            continue
-        records.append({**record, "decision": "corrected", "status": item.status, "evidence": sources})
+        else:
+            problem = _check_proof_sources(proof, reader, allowed_versions)
+            if problem is None:
+                checked = ProofChecker.verify_clause_proof(
+                    proof, target_version=target.file_version_id, allowed_versions=allowed_versions, rule_text=rules_by_id.get(clause, ""), text_reader=text_reader
+                )
+                if checked.ok and checked.proof is not None:
+                    records.append({**record, "decision": "corrected", "status": checked.proof.status, "proof": checked.proof.model_dump(mode="json")})
+                    continue
+                problem = checked.errors[0]
+        records.append({**record, "decision": "rejected", "proposed_status": proposed_status, "rejection": problem})
     return records
 
 
@@ -564,8 +615,8 @@ def _evidence_format(filename: str) -> str | None:
     return kind if kind in {"xlsx", "xls", "xlsm", "pdf", "docx", "doc", "png", "jpg", "jpeg", "webp", "txt", "md"} else None
 
 
-def _host_record(raw: object, finding: Mapping[str, Any], snapshot: ExecutionSnapshot, known: set[str], snapshot_digest: str) -> dict[str, Any]:
-    """Re-check one guest record's shape and identities. The guest checked the excerpts."""
+def _host_record(raw: object, finding: Mapping[str, Any], target: FrozenTarget, snapshot: ExecutionSnapshot, known: set[str], snapshot_digest: str) -> dict[str, Any]:
+    """Re-check the guest record and its proof against the frozen rules and inputs."""
     if not isinstance(raw, dict) or raw.get("program_status") != finding["status"] or not isinstance(raw.get("reason"), str) or not raw["reason"].strip():
         raise ValueError("record")
     decision = raw.get("decision")
@@ -581,22 +632,25 @@ def _host_record(raw: object, finding: Mapping[str, Any], snapshot: ExecutionSna
         if any(citation.file_version_id not in known for _, _, citation in _source_edits(finding, edits, snapshot)):
             raise ValueError("file_not_in_round")
         return {**base, "decision": "amended", "base_receipt": raw["base_receipt"], "patches": [edit.model_dump(exclude_none=True) for edit in edits]}
-    if decision != "corrected" or set(raw) != {"clause_id", "decision", "program_status", "reason", "status", "evidence"}:
+    if decision != "corrected" or set(raw) != {"clause_id", "decision", "program_status", "reason", "status", "proof"}:
         raise ValueError("record")
     if _protected_reason(finding) or raw["status"] not in {"PASS", "NG", "NA", "UNABLE"} or raw["status"] == finding["status"]:
         raise ValueError("record")
-    evidence = raw["evidence"]
-    if not isinstance(evidence, list) or not 1 <= len(evidence) <= MAX_EVIDENCE:
+    try:
+        proof = ClauseProof.model_validate(raw["proof"])
+    except ValidationError as exc:
+        raise ValueError("record") from exc
+    sources = proof.cited_sources()
+    if not 1 <= len(sources) <= MAX_EVIDENCE or any(_typed_locator(source.locator.model_dump(mode="json")) is None for source in sources):
         raise ValueError("record")
-    for source in evidence:
-        if not isinstance(source, dict) or set(source) != {"file_version_id", "kind", "locator", "excerpt"} or source["kind"] not in {"structure", "visual"}:
-            raise ValueError("record")
-        locator = source["locator"]
-        if not isinstance(locator, dict) or source["file_version_id"] not in known or _typed_locator(locator) is None:
-            raise ValueError("record")
-        if not isinstance(source["excerpt"], str) or not source["excerpt"].strip():
-            raise ValueError("record")
-    return {**base, "decision": "corrected", "status": raw["status"], "evidence": evidence}
+    rule_text = next((str(rule.get("rule_to_check") or "") for rule in target.rules.get("rules", ()) if isinstance(rule, Mapping) and str(rule.get("id")) == raw["clause_id"]), "")
+    checked = ProofChecker.verify_clause_proof(proof, target_version=target.file_version_id, allowed_versions=known, rule_text=rule_text)
+    if not checked.ok or checked.proof is None or checked.proof.status != raw["status"]:
+        raise ValueError("record")
+    digests = {item.file_version_id: item.sha256 for item in snapshot.inputs}
+    if any(source.source_sha256 is not None and source.source_sha256 != digests[source.file_version_id] for source in sources):
+        raise ValueError("record")
+    return {**base, "decision": "corrected", "status": checked.proof.status, "proof": checked.proof.model_dump(mode="json")}
 
 
 def _amended_item(finding: Mapping[str, Any], record: dict[str, Any]) -> dict[str, Any]:
@@ -632,37 +686,27 @@ def _corrected_item(finding: Mapping[str, Any], record: Mapping[str, Any], filen
     fmt = _evidence_format(filename)
     if fmt is None:
         return None
-    versions = {str(finding["file_version_id"])}
-    for source in record["evidence"]:
-        versions.add(source["file_version_id"])
-    kinds = {source["kind"] for source in record["evidence"]}
+    proof = ClauseProof.model_validate(record["proof"])
     # The program's verdict in the site's own words; a technical failure carries no business text worth showing.
     status = str(record["program_status"])
     program = "" if status == "ERR" else str(finding.get("suggestions") or "").strip()
     text = f"{CORRECTED_PREFIX}（程序原结论 {PROGRAM_STATUS_LABEL.get(status, status)}{'：' + program[:300] if program else ''}）：{record['reason']}"
-    item = {
+    fields = proof_result_fields(proof, source_format=fmt)
+    fields["suggestions"] = text
+    versions = {str(finding["file_version_id"]), *(source.file_version_id for source in proof.cited_sources())}
+    for point in proof.proof_points():
+        if isinstance(point, SupplyDefect):
+            versions.update(point.checked_versions)
+    return {
         "clause_id": finding["clause_id"],
         "classification": finding.get("classification") or "",
         "item": finding.get("item") or "",
         "priority": finding.get("priority") or "",
-        "status": record["status"],
-        "suggestions": text,
-        "evidence": {
-            "schema_version": "1",
-            "required": "structure_or_visual",
-            "used": "both" if len(kinds) == 2 else kinds.pop(),
-            "source_format": fmt,
-            "prepared_format": "xlsx" if fmt == "doc" else fmt,
-            "sources": record["evidence"],
-            "diagnostics": [],
-        },
-        # One completed clause review, not one independent check per citation.
+        **fields,
         "checks_performed": 1,
-        # A meaning the user has not confirmed still cannot pass.
         "clarifications": finding.get("clarifications") or [],
         "evidence_file_version_ids": sorted(versions),
     }
-    return item
 
 
 def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: object) -> tuple[dict[str, Any], dict[str, dict[str, str]], dict[tuple[str, str], dict[str, Any]]]:
@@ -706,7 +750,7 @@ def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: obje
             if not isinstance(state, dict) or state.get("state") != "completed" or not isinstance(state.get("reviews"), list):
                 raise ValueError("state")
             by_clause = {str(item["clause_id"]): item for item in program}
-            checked = [_host_record(item, by_clause.get(str(item.get("clause_id")) if isinstance(item, dict) else "") or {}, snapshot, known, snapshot_digest) for item in state["reviews"]]
+            checked = [_host_record(item, by_clause.get(str(item.get("clause_id")) if isinstance(item, dict) else "") or {}, target, snapshot, known, snapshot_digest) for item in state["reviews"]]
             if sorted(item["clause_id"] for item in checked) != sorted(by_clause):
                 raise ValueError("clauses")
             merged = []
@@ -718,7 +762,7 @@ def merge_reviews(snapshot: ExecutionSnapshot, result: dict[str, Any], raw: obje
                 if record["decision"] == "amended":
                     corrected = _amended_item(finding, record)
                 merged.append(corrected or finding)
-                records[(version, record["clause_id"])] = record
+                records[(version, record["clause_id"])] = {key: value for key, value in record.items() if key != "proof"}
             findings.extend(validate_results(merged, target=target, inputs=snapshot.inputs)["findings"])
             states[version] = {"state": "completed"}
         except (ValueError, KeyError, TypeError) as exc:
