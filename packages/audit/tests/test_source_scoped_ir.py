@@ -2,17 +2,39 @@
 
 import fitz
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checker_lib.uaes.capability import DRAWING, combine
 from audit.checker_lib.uaes.resources import PER_PAGE
 from audit.checker_lib.uaes.resources.capability import DRAWING_SECTION, DRAWING_TABLE
 from audit.checker_lib.uaes.table_read import TableRead, read_tables
 from audit.checkers.uaes.U05.checker import clause_4
+from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
+from audit.customer_leaves import leaf_rules
 from audit.engine.rule_engine import Table
+from audit.proofs import SupplyDefect, UnreadGap
 from audit.tools.table_layout import strict_section
 from documents.contracts import ConversionArtifact
 from documents.original import Original
 from openpyxl import Workbook
+
+
+@pytest.fixture(autouse=True)
+def frozen_proofs(monkeypatch):
+    """Every proof a clause here returns passes the host's checks against the frozen rule text, whatever the test asserts."""
+    produce = Clause._proof_result
+
+    def verified(self, proof, *, doc, **kwargs):
+        item = produce(self, proof, doc=doc, **kwargs)
+        text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == self.identifier)
+        versions = {doc.file_version_id, *(source.file_version_id for source in item.proof.cited_sources())}
+        versions.update(version for point in item.proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
+        checked = ProofChecker.verify_clause_proof(item.proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text)
+        assert checked.ok, (self.identifier, checked.errors)
+        assert item.status == item.proof.status
+        return item
+
+    monkeypatch.setattr(Clause, "_proof_result", verified)
 
 
 def original(tmp_path, version, title, rows):
@@ -95,7 +117,11 @@ def test_partial_related_pdf_cannot_prove_no_inspections_nor_erase_a_witness(tmp
     assert {("plan-pdf", 1), ("plan-pdf", 2)} <= {(source.file_version_id, source.locator.page) for source in result.evidence.sources if source.locator.kind == "pdf_page"}
     assert any("二页.pdf" in item.message and "2页" in item.message for item in result.evidence.diagnostics)
     if expected == "NG":
-        assert next(p.document for p in result.diagnostic_points if p.kind == "missing_document") == "Kappa报告"
+        assert [p.document for p in result.proof.proof_points() if isinstance(p, SupplyDefect)] == ["Kappa报告"]
+    else:
+        # What the partial conversion could not show stays an open reading, never a missing file.
+        assert not [p for p in result.proof.proof_points() if isinstance(p, SupplyDefect)]
+        assert any(isinstance(p, UnreadGap) for p in result.proof.proof_points())
 
 
 def test_all_independent_supply_obligations_reach_the_clause_result(tmp_path):
@@ -107,7 +133,7 @@ def test_all_independent_supply_obligations_reach_the_clause_result(tmp_path):
     a, b, duplicate = plan("planA", "F123456780"), plan("planB", "F123456781"), plan("repeatA", "F123456780")
     result = clause_4(target, submitted(测量系统分析评价=[target], 控制计划=[a, b, duplicate]))
     assert result.status == "NG", result.suggestions
-    assert [(need.document, need.part_number) for need in [p for p in result.diagnostic_points if p.kind in {"missing_document", "wrong_document"}]] == [
+    assert [(need.document, need.part_number) for need in result.proof.proof_points() if isinstance(need, SupplyDefect)] == [
         ("Kappa报告", "F123456780"),
         ("Kappa报告", "F123456781"),
     ]

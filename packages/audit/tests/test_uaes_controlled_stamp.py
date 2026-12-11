@@ -17,7 +17,7 @@ def test_a_failed_model_request_is_not_an_unreadable_stamp(tmp_path, monkeypatch
 
     monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(fail))
     result = require_imprint(path)
-    assert result.status == "ERR"
+    assert result.status == "ERR" and result.proof is None
 
 
 def test_a_located_and_legible_imprint_on_a_form_without_tables_is_positive(tmp_path, monkeypatch):
@@ -31,7 +31,8 @@ def test_a_located_and_legible_imprint_on_a_form_without_tables_is_positive(tmp_
     readings = iter(({"seal_present": True, "controlled_stamp": True, "bbox": [80, 70, 370, 220]}, {"seal_present": True, "legible": True, "text": "controlled"}))
     monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: next(readings)))
     result = require_imprint(path)
-    assert result.status == "PASS", result.suggestions
+    assert result.status == result.proof.status == "PASS", result.suggestions
     original = result.evidence.sources[0]
+    assert original in result.proof.outcomes[0].witnesses
     assert original.excerpt == "controlled"
     assert original.locator.page == 1

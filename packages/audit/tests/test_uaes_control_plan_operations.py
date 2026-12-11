@@ -1,11 +1,63 @@
 """Control plan rows belong to the operation the drawn name column puts them under."""
 
+from pathlib import Path
+
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checker_lib.uaes.control_plan import operation_owners
+from audit.clauses import Clause
 from audit.engine.rule_engine import RuleContext, Table
 from audit.engine.rule_engine.contracts import RuleResourceModel, SheetModel, index_rule_resource
+from audit.evidence import resolve
+from audit.presets import preset_rule
+from audit.proofs import ClauseProof, ScopeDefect, SupplyDefect, UnreadGap
+from documents.original import Original
 from openpyxl import Workbook
 from openpyxl.styles import Border, Side
+
+
+def verified(item, target, batch=None):
+    """The proof passes the host verification against the frozen clause text and the originals it cites."""
+    proof = item.proof
+    assert isinstance(proof, ClauseProof) and proof.status == item.status and not item.diagnostic_points
+    # Peers are the files the batch submits, each under its own id; without a batch, the workbooks beside the plan.
+    originals = {target.name: target, **{peer.stem: peer for peer in target.parent.glob("*.xlsx") if peer != target}}
+    originals.update({audit_id: Path(str(entry.file_url)) for audit_id, entry in (batch.by_audit_id if batch else {}).items() if Path(str(entry.file_url)) != target})
+
+    def original_text(version, locator):
+        observed = resolve(Original(version, originals[version]).snapshot, locator)
+        return "\n".join(observed.values) if observed.known else None
+
+    versions = {*originals, *(source.file_version_id for source in proof.cited_sources())}
+    versions.update(version for point in proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
+    rule_text = next(clause.text for clause in preset_rule("UAES", "U08").clauses if clause.id == item.clause_id)
+    checked = ProofChecker.verify_clause_proof(proof, target_version=target.name, allowed_versions=versions, rule_text=rule_text, text_reader=original_text)
+    assert checked.ok, checked.errors
+    return proof
+
+
+@pytest.fixture(autouse=True)
+def every_proof_is_sound(monkeypatch):
+    """Whatever a clause here concludes, its proof passes the host verification."""
+    call = Clause.__call__
+
+    def checked(self, source, batch=None, **kwargs):
+        item = call(self, source, batch, **kwargs)
+        if item.proof is not None and source.suffix.lower() in {".xlsx", ".xlsm"}:
+            verified(item, source, batch)
+        return item
+
+    monkeypatch.setattr(Clause, "__call__", checked)
+
+
+def defects(proof):
+    """The supplier's points: what the proof states as violated."""
+    return [point for point in proof.proof_points() if not isinstance(point, UnreadGap)]
+
+
+def complete(proof):
+    """No point is left open: every listed repair is the whole of it."""
+    return not [point for point in proof.proof_points() if isinstance(point, UnreadGap)]
 
 
 def _sheet(names, *, lines=(), merged=()):
@@ -149,7 +201,7 @@ def test_production_heading_sharing_the_first_column_is_not_reported_as_absent(t
         item = clause_1(_submit_workbook(tmp_path / "plan.xlsx", [("控制计划", rows)]))
         assert item.status == "NG"
         assert "未另设该类生产资源列" in item.suggestions and "表头未见列名恰为该类登记写法的生产资源列" not in item.suggestions
-        (point,) = item.diagnostic_points
+        (point,) = defects(item.proof)
         assert "是同一列" in point.observation and "未见" not in point.observation
         # The first way's column is named by its kind, not by a heading the original may not use.
         assert "“机器/装置/夹具/工装”" not in point.observation
@@ -193,9 +245,9 @@ def test_independent_header_and_history_failures_are_retained_together(tmp_path)
     assert item.status == "NG"
     assert "独立表头字段未见以登记标签命名的字段格或视为未填" in item.suggestions
     assert "未读到变更履历；表头日期不能替代最后一条变更日期" in item.suggestions
-    assert {"change-history", "header:编制人"} <= {point.point_id for point in item.diagnostic_points}
+    assert {"change-history", "header:编制人"} <= {point.point_id for point in defects(item.proof)}
     # The proved failures end the reading: the drawing (items 3 and 4) is not looked for, so the diagnosis stays open.
-    assert "图纸" not in item.suggestions and not item.diagnostic_complete
+    assert "图纸身份或日期核查未完成" not in item.suggestions and not complete(item.proof)
 
 
 def _submit_workbook(path, sheets):
@@ -241,10 +293,10 @@ def test_proved_independent_defects_leave_a_broken_drawing_unopened(tmp_path):
     drawing = tmp_path / "drawing.xlsx"
     drawing.write_bytes(b"partial upload")
     item = clause_6(plan, _same_round(图纸=drawing))
-    assert item.status == "NG" and not item.diagnostic_complete  # proved before the drawing would be opened
+    assert item.status == "NG" and not complete(item.proof)  # proved before the drawing would be opened
     assert "图纸身份或日期核查未完成" not in item.suggestions
     assert "独立表头字段未见以登记标签命名的字段格或视为未填" in item.suggestions and "未读到变更履历；表头日期不能替代" in item.suggestions
-    assert not any(p.kind in {"missing_document", "wrong_document"} for p in item.diagnostic_points) and "未提交图纸" not in item.suggestions
+    assert not any(isinstance(point, SupplyDefect) for point in item.proof.proof_points()) and "未提交图纸" not in item.suggestions
 
 
 @pytest.mark.parametrize("fault", ["unreadable-section", "unreadable-identity"])
@@ -283,7 +335,7 @@ def test_cross_document_gaps_survive_unreadable_independent_peer(tmp_path, fault
         # A gap proved in the flow chart ends the reading: a PFMEA whose table is unreadable is then never opened.
         assert ("PFMEA" in item.suggestions and "需人工复核" in item.suggestions) == (covered or fault == "unreadable-identity")
         if not covered:
-            assert not item.diagnostic_complete
+            assert not complete(item.proof)
             assert expected_value in item.suggestions
             assert "工序名称/操作描述中未读到以下工序" in item.suggestions or "配对不上" in item.suggestions
             assert any(source.file_version_id == "flow" and source.excerpt == expected_value for source in item.evidence.sources)
@@ -317,4 +369,7 @@ def test_a_name_the_plan_comparison_cannot_match_whole_is_never_said_to_be_unrea
     assert item.status == "NG", item.suggestions  # the verdict is unchanged; only its wording is
     assert "未读到以下工序" not in item.suggestions and f"未按单个工序比对：过程流程图“{name}”" in item.suggestions
     assert "（英文 not、without）" in item.suggestions
-    assert not [point for point in item.diagnostic_points if point.point_id.startswith("operation:")]
+    assert not [point for point in item.proof.proof_points() if point.point_id.startswith("operation:")]
+    # The peer's own cell is cited under the form it is written in; the plan is never called to lack it.
+    (form,) = [point for point in defects(item.proof) if point.point_id.startswith("unpaired-operation-form:")]
+    assert isinstance(form, ScopeDefect) and name in form.observation and f"没有“{name}”" not in form.observation

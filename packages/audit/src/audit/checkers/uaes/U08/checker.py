@@ -1,10 +1,11 @@
-"""UAES control-plan clauses. The leaf selects original fields and composes the comparisons."""
+"""UAES control-plan clauses. The leaf selects original fields and composes the comparisons into proofs."""
 
 from __future__ import annotations
 
 import re
+from collections import Counter
+from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
@@ -54,15 +55,17 @@ from audit.checker_lib.uaes.identity import other_project
 from audit.checker_lib.uaes.resources import control_plan, flowchart_counterpart, pfmea_counterpart, pgqp1
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import controlled_stamp
-from audit.clauses import UnreadableOriginal, Verdict, VerdictStatus, clause, ng, ok, read_failure, unable
-from audit.contracts import DiagnosticPoint, EvidenceSource, UnreadPoint
+from audit.clauses import ClauseReadError, UnreadableOriginal, Verdict, clause, read_failure
+from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, GuardStop, Sheet, Table
-from audit.tools.audit_diagnostics import condition_failure, diagnosed, visual_witnesses
+from audit.models import FileSpan
+from audit.proofs import ClauseProof, Met, NotApplicable, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import candidate_files, original_name
 from audit.tools.compare import all_of, any_of, compact, same_unique
 from audit.tools.quantity_ir import same_spec_text
 from audit.tools.relations import matching_rows
-from audit.tools.rules import require, rule_all
+from documents.table.address import ref
 
 COUNTERPARTS = {
     _PFD: ("过程流程图", flowchart_counterpart),
@@ -88,12 +91,109 @@ PLAN_ROWS_READ = "“产品”“过程”“特殊特性”“产品/过程规�
 ABSENT_OPERATIONS = f"控制计划{PLAN_ROWS_READ}的工序名称/操作描述中未读到以下工序"
 MARK_HEADINGS = {"特性类型", "特殊特性", "特殊特性分类", "特殊特性特性类型", "特性类型特殊特性"}
 
+# The frozen clause words each proof cites: every quote is a verbatim part of its own clause in preset_rules.json.
+CP1_QUOTE = "两种方式均不满足则不通过。"
+CP2_TRACE_QUOTE = "进料、出入库、出货三类环节的对应行均须写明追溯标识方式（批次号／炉号／序列号／流转卡等）"
+CP2_FIFO_QUOTE = "出入库、仓储、领用、发运类环节的行，须写明先进先出（FIFO）或等效的批次先后取用要求。"
+CP3_TYPE_QUOTE = "控制计划文件的类型必须为“量产”或“SOP”"
+CP3_STAMP_QUOTE = "文件中必须存在受控章"
+CP4_QUOTE = "没有相应列，或列下无特性标记，均不通过。"
+CP5_QUOTE = "其“评价测量技术”“频率”“控制方法”三列中至少一列含 SPC／控制图／X-R／Cpk／Ppk 等过程能力管控要求即通过"
+CP6_HEADER_QUOTE = "表头有“控制计划编号”“供应商名称”“供应商代码”“编制人”“版本号”“受控日期/创建日期/修订日期”“零件名称”“零件号”字段"
+CP6_EMPTY_QUOTE = "前述控制计划编号、供应商名称、供应商代码、编制人、版本号、零件名称、零件号七项内容均不得为空"
+CP6_NUMBER_QUOTE = "填“/”“N/A”“—”、与零件号相同、或只在页眉文件名中出现而表头无该字段格的，均视为未填，按字段缺失计。"
+CP6_HISTORY_QUOTE = "控制计划没有变更履历的，第 4 项不满足。"
+CP6_DATE_QUOTE = "控制计划变更履历最后一条的日期不得早于图纸文件中的日期"
+CP6_DRAWING_QUOTE = "同批次必须有同项目、同物料编号、同零件名称的图纸独立文件"
+CP7_QUOTES = {
+    "过程流程图": "过程流程图中的全部工序必须在控制计划“工序名称/操作描述”中出现并分析",
+    "PFMEA": "PFMEA 的“工序/功能/要求”或“过程项/过程步骤”中的全部工序必须在控制计划的相应列出现并分析",
+    "PGQP1工艺": "其中全部工艺也必须在控制计划中出现并分析",
+}
+CP7_MISSING_QUOTE = "缺少必需文件或任一应覆盖工序即不通过。"
+CP7_PEER_QUOTE = "同批次必须提交与当前零件号一致的过程流程图、PFMEA、采购件质量计划三类独立文件"
+CP8_MISSING_QUOTE = "缺少必需文件或任何应覆盖特性即不通过。"
+CP8_UNPAIRED_QUOTE = "配对不上的按缺项判不通过"
+CP8_MARK_QUOTE = "配对成功而标识不一致判不通过"
+CP8_PEER_QUOTE = "同批次必须提交同零件号的过程流程图、PFMEA、采购件质量计划三类独立文件"
+CP9_QUOTE = "PGQP1 表中所有尺寸类特性，均须在控制计划“出货检验”工序行的“产品”“过程”或“产品/过程规格/公差”列中出现并分析"
+CP9_MISSING_QUOTE = "缺少文件、PGQP1 表或任何尺寸类特性即不通过。"
+CP9_PEER_QUOTE = "同批次必须提交同零件号的《采购件质量计划》独立文件"
+CP10_QUOTE = "则其中所有型式试验都须在控制计划“产品”“过程”或“产品/过程规格/公差”列中出现并分析"
+CP10_MISSING_QUOTE = "缺少必需文件、PGQP1 表或任何已定义的型式试验即不通过。"
+CP11_QUOTE = "图纸中被标为特殊特性且有 CPK 检验要求的每一项尺寸，均须在控制计划中有对应行"
+CP11_FREQUENCY_QUOTE = "且对应行的“频率/频次”内容须体现 SPC 管控（X-R 图／SPC／控制图）"
+CP11_MISSING_QUOTE = "缺少图纸、尺寸对应行或 SPC 管控即不通过。"
+CP12_QUOTE = "图纸中所有被标记为特殊特性的尺寸与要求，均须在控制计划的“产品”“过程”或“产品/过程规格/公差”列中出现并分析"
+CP12_MISSING_QUOTE = "缺少图纸或任何应覆盖的尺寸、要求即不通过。"
+CP13_QUOTE = "控制计划中针对 PGQP1 特性的样本容量与抽样频率，须等于或严于 PGQP1 的规定。"
+CP13_UNPAIRED_QUOTE = "配对不上的按缺项判不通过"
+QUOTES = {
+    "CP:1": (CP1_QUOTE,),
+    "CP:2": (CP2_TRACE_QUOTE, CP2_FIFO_QUOTE),
+    "CP:3": (CP3_TYPE_QUOTE, CP3_STAMP_QUOTE),
+    "CP:4": (CP4_QUOTE,),
+    "CP:5": (CP5_QUOTE,),
+    "CP:6": (CP6_HEADER_QUOTE, CP6_EMPTY_QUOTE, CP6_NUMBER_QUOTE, CP6_HISTORY_QUOTE, CP6_DATE_QUOTE, CP6_DRAWING_QUOTE),
+    "CP:7": (*CP7_QUOTES.values(), CP7_MISSING_QUOTE, CP7_PEER_QUOTE),
+    "CP:8": (CP8_MISSING_QUOTE, CP8_UNPAIRED_QUOTE, CP8_MARK_QUOTE, CP8_PEER_QUOTE),
+    "CP:9": (CP9_QUOTE, CP9_MISSING_QUOTE, CP9_PEER_QUOTE),
+    "CP:10": (CP10_QUOTE, CP10_MISSING_QUOTE, CP9_PEER_QUOTE),
+    "CP:11": (CP11_QUOTE, CP11_FREQUENCY_QUOTE, CP11_MISSING_QUOTE),
+    "CP:12": (CP12_QUOTE, CP12_MISSING_QUOTE),
+    "CP:13": (CP13_QUOTE, CP13_UNPAIRED_QUOTE),
+}
+INCOMPLETE = "已列出的整改项不是全部：另有项未能读取、未能定位原件位置或未能比较，需人工复核"
 
-def _observed(key: str, requirement: str, observation: str, *operands: tuple[EvidenceSource, ...]):
+
+def _file_site(read: PlanFacts) -> EvidenceSource:
+    return EvidenceSource(file_version_id=read.doc.file_version_id, kind="structure", locator=FileSpan(), excerpt="")
+
+
+def _located(read: PlanFacts, *groups: tuple[EvidenceSource, ...] | None) -> tuple[EvidenceSource, ...]:
+    """A defect always points somewhere: the operands named, else what this read cited, else the whole file."""
+    found = tuple(dict.fromkeys(source for group in groups for source in group or ()))
+    return found or tuple(read.facts.reads.sources[:5]) or (_file_site(read),)
+
+
+def _scope_defect(
+    read: PlanFacts, *, point_id: str, requirement: str, observation: str, quote: str, sources: tuple[EvidenceSource, ...] = (), merge_scope: Literal["clause", "file", "batch"] = "clause"
+) -> ScopeDefect:
+    found = _located(read, sources)
+    return ScopeDefect(
+        point_id=point_id,
+        merge_scope=merge_scope,
+        requirement=requirement.strip() or "按条款要求处理",
+        observation=observation.strip() or "原件核查未通过",
+        rule_quote=quote,
+        scope=ReadScope(total=len(found), checked=len(found)),
+        sources=found,
+    )
+
+
+def _observed(read: PlanFacts, quote: str, key: str, requirement: str, observation: str, *operands: tuple[EvidenceSource, ...]) -> Violated | None:
     """An absent operand leaves this comparison unlocated; a neighbour cannot fill its evidence slot."""
     if not operands or not all(operands):
         return None
-    return condition_failure(point_id=key, requirement=requirement, observation=observation, sources=tuple(s for group in operands for s in group))
+    return Violated(defect=_scope_defect(read, point_id=key, requirement=requirement, observation=observation, quote=quote, sources=tuple(s for group in operands for s in group)))
+
+
+def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, ...] = ()) -> Undetermined:
+    return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason.strip() or "原件事实尚未核实", sources=tuple(dict.fromkeys(sources))))
+
+
+def _unread(key: str, scope: str, reason: str, sources: tuple[EvidenceSource, ...]) -> Undetermined:
+    return _gap(key, scope, reason, sources)
+
+
+def _anchors(read, places):
+    groups = [read.anchor(place) for place in places]
+    return tuple(src for group in groups for src in group) if all(groups) else ()
+
+
+def _cells(read, sheet, places):
+    groups = [read.window(sheet, r, c, r, c) for r, c in places]
+    return tuple(src for group in groups for src in group) if all(groups) else ()
 
 
 def _said(text: Any, limit: int | None = 40) -> str:
@@ -114,18 +214,145 @@ def _unseen(where: str, name: str, spec: str) -> str:
     return f"{where}没有特性名为“{_said(name)}”、公差与“{_said(spec)}”相同的行"
 
 
-def _anchors(read, places):
-    groups = [read.anchor(place) for place in places]
-    return tuple(src for group in groups for src in group) if all(groups) else ()
+def _distinct(outcomes) -> tuple[PointOutcome, ...]:
+    """One proof point per id; repeated obligations on the same place keep their own entries."""
+    seen: Counter[str] = Counter()
+    result = []
+    for outcome in outcomes:
+        if isinstance(outcome, (Violated, Undetermined)):
+            point = outcome.defect if isinstance(outcome, Violated) else outcome.gap
+            seen[point.point_id] += 1
+            if seen[point.point_id] > 1:
+                renamed = {"point_id": f"{point.point_id}#{seen[point.point_id]}"}
+                outcome = outcome.model_copy(update={"defect": outcome.defect.model_copy(update=renamed)} if isinstance(outcome, Violated) else {"gap": outcome.gap.model_copy(update=renamed)})
+        result.append(outcome)
+    return tuple(result)
 
 
-def _cells(read, sheet, places):
-    groups = [read.window(sheet, r, c, r, c) for r, c in places]
-    return tuple(src for group in groups for src in group) if all(groups) else ()
+def _record_cell_reads(read: PlanFacts) -> None:
+    """The native cells this clause compared are evidence even where it cited none by hand."""
+    facts = read.facts
+    for version, sheet, row, column in facts.scope.cell_reads():
+        original, _layout = facts.originals[version]
+        if original.path.suffix.lower() != ".pdf" and len(facts.reads.sources) < 100:
+            facts.reads.record({"kind": "xlsx_cell", "sheet": sheet, "cell": ref(row, column)}, facts.scope.cell_excerpt(version, sheet, row, column), version)
 
 
-def _unread(key: str, scope: str, reason: str, sources: tuple[EvidenceSource, ...]):
-    return UnreadPoint(point_id=key, scope=scope, reason=reason, sources=sources) if sources else None
+def _proof(read: PlanFacts, outcomes, notes=()) -> ClauseProof:
+    """Everything this read cited is searched evidence of the proof, whatever outcome it supports."""
+    _record_cell_reads(read)
+    # The pages a converted original was read from are searched too, whichever of them the outcome cites.
+    conversion = read.facts.conversion.sources if read.facts.conversion else ()
+    sources = tuple(dict.fromkeys((*read.facts.reads.sources, *conversion)))
+    count = max(1, len(sources))
+    return ClauseProof(
+        outcomes=_distinct(outcomes),
+        notes=tuple(dict.fromkeys(note.strip() for note in notes if note and note.strip())),
+        scope=ReadScope(total=count, checked=count, searched_sources=sources),
+    )
+
+
+def _met(read: PlanFacts, summary: str, notes=()) -> ClauseProof:
+    _record_cell_reads(read)
+    sources = tuple(read.facts.reads.sources)
+    if not sources:
+        return _proof(read, [_gap("evidence-missing", "原件事实", "未取得可追溯的原件事实，不能判为通过。")], notes)
+    return _proof(read, [Met(witnesses=sources, summary=summary)], notes)
+
+
+def _na(read: PlanFacts, basis: str, notes=()) -> ClauseProof:
+    return _proof(read, [NotApplicable(basis=basis, witnesses=tuple(read.facts.reads.sources))], notes)
+
+
+def _undecided(read: PlanFacts, reason: str, *, key: str = "unresolved", label: str = "控制计划原件事实", sources: tuple[EvidenceSource, ...] = (), outcomes=(), notes=()) -> ClauseProof:
+    return _proof(read, [*outcomes, _gap(key, label, reason, sources)], notes)
+
+
+def _has_part(source: EvidenceSource, part: str | None) -> bool:
+    return bool(part) and "".join(str(part).split()) in "".join(source.excerpt.split())
+
+
+def _peers(read: PlanFacts, quote: str) -> list[Violated]:
+    """The peer files this clause found missing or written for another part, as the defects of the supplier's batch."""
+    found: list[Violated] = []
+    for defect in read.supply_defects:
+        if defect.mode == "wrong_part" and not any(_has_part(source, defect.found_part_number) for source in defect.sources):
+            # No peer cell quotes the other part number: the batch's identity defect stands on the cells it did cite.
+            found.append(
+                Violated(
+                    defect=_scope_defect(
+                        read,
+                        point_id=defect.point_id,
+                        requirement=f"同批次的{defect.document}与控制计划写成同一零件号“{defect.part_number}”",
+                        observation=f"{defect.document}的零件号为“{defect.found_part_number}”，控制计划的零件号为“{defect.part_number}”",
+                        quote=quote,
+                        sources=defect.sources,
+                    )
+                )
+            )
+        else:
+            found.append(Violated(defect=defect))
+    for point in read.document_points:
+        # A part number written differently by the peer and by this plan: both cells cite, the supplier makes them one.
+        if getattr(point, "kind", None) == "condition_failed" and point.point_id.startswith("part-mismatch:"):
+            found.append(
+                Violated(
+                    defect=_scope_defect(
+                        read,
+                        point_id=point.point_id,
+                        merge_scope=point.merge_scope,
+                        requirement=getattr(point, "requirement", ""),
+                        observation=getattr(point, "observation", ""),
+                        quote=quote,
+                        sources=tuple(point.sources),
+                    )
+                )
+            )
+    return found
+
+
+def _failed(
+    read: PlanFacts,
+    quote: str,
+    reason: str,
+    points,
+    *,
+    complete: bool | None = None,
+    key: str,
+    requirement: str,
+    sources: tuple[EvidenceSource, ...] = (),
+    peer_quote: str | None = None,
+    extra=(),
+    notes=(),
+) -> ClauseProof:
+    """A proved failure: every located point is a defect, and a point that could not be located leaves the diagnosis open.
+
+    The reason is the clause's own account; where no point carries it, it is the observation of the one defect stated."""
+    located = [point for point in points if point is not None]
+    peers = _peers(read, peer_quote or quote)
+    outcomes: list[PointOutcome] = [*located, *peers]
+    stated = bool(outcomes)
+    if not stated:
+        outcomes.append(Violated(defect=_scope_defect(read, point_id=key, requirement=requirement, observation=reason, quote=quote, sources=sources)))
+    open_ = bool(complete is not True or len(located) != len(points) or (not stated and not peers))
+    outcomes.extend(extra)
+    if open_ and not any(isinstance(outcome, Undetermined) for outcome in outcomes):
+        outcomes.append(_gap("diagnosis-incomplete", "整改项清单", INCOMPLETE))
+    return _proof(read, outcomes, (reason, *notes) if stated else notes)
+
+
+def _guarded(check: Callable[[PlanFacts], ClauseProof], read: PlanFacts) -> ClauseProof:
+    """A fact the original does not give is an open point of this clause, not a failure of the checker."""
+    try:
+        return check(read)
+    except GuardStop as stop:
+        if stop.decision != Decision.UNABLE:
+            raise
+        return _undecided(read, stop.message)
+
+
+def _technical(read: PlanFacts, reason: str) -> ClauseReadError:
+    return ClauseReadError(reason, read.facts.reads.evidence, scope=read.facts.reads.scope, priority="P1")
 
 
 def _headings(read, sheets):
@@ -190,7 +417,11 @@ def drawing_rows(rows: list[PlanRow], feature: DrawingFeature, *, unique: bool) 
 
 
 @clause("CP:1", title="逐工序核对独立的生产资源列", formats=FORMATS, read=read_plan)
-def clause_1(read: PlanFacts) -> Verdict:
+def clause_1(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_1, read)
+
+
+def _check_1(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     sheets = read.plan_sheets(scope)
     rows = read.plan(scope)
@@ -284,20 +515,19 @@ def clause_1(read: PlanFacts) -> Verdict:
     if accepted is not None:
         for evidence in witnessed[accepted][:10]:
             read.cite(*evidence)
-        return Verdict("PASS", f"已在同一类独立生产资源列逐一核对{count}个工序主行，均已填写生产资源或合规的手工作业标记。", None)
+        return _met(read, f"已在同一类独立生产资源列逐一核对{count}个工序主行，均已填写生产资源或合规的手工作业标记。")
     satisfied = any_of(all_of(False if status == "NG" else None for status, _ in problems) for problems in alternatives.values())
     if satisfied is None and unread_sheets:
         # Without a full counterexample for each allowed form of the plan, an unread sheet still prevents NG.
-        return unable("；".join(unread_sheets) + "。", None)
+        return _undecided(read, "；".join(unread_sheets) + "。", key="resource-sheet", label="控制计划工序主行")
     reasons = []
     for way, problems in alternatives.items():
         confirmed = [reason for status, reason in problems if status == "NG"]
         why = "、".join(confirmed[:5]) if confirmed else problems[0][1] + "（工序是否可豁免、位置或图形需人工核实）"
         reasons.append(f"方式{way + 1}：{why}")
     detail = "；".join(reasons + unread_sheets) + "。"
-    result = require(satisfied, passed=detail, failed=detail, unknown=detail)
-    if result.status != "NG":
-        return result
+    if satisfied is not False:
+        return _undecided(read, detail, key="resource-alternatives", label="生产资源列与工序")
     # Many cells can refute one alternative; preserve them together, never as independent mandatory repairs.
     witnesses = [group for choices in rejected.values() for group in choices]
     shown = []
@@ -318,42 +548,34 @@ def clause_1(read: PlanFacts) -> Verdict:
         shown.append("、".join(f"“{title}”" for title in sharing) + "表头的生产资源列与机器/装置/夹具/工装列是同一列")
     # Rows on an unconverted page of the plan were never read.
     complete = not partial and not read.facts.limitation and all(state == "NG" for problems in alternatives.values() for state, _ in problems)
-    return diagnosed(
-        result,
-        _observed(
-            "resource-alternatives",
-            "在“机器/装置/夹具/工装”列逐工序填写，或设专门的生产资源列（生产资源／生产设备／工装设备等）逐工序填写：有设备的写设备；"
-            "纯人工目视、手工去毛刺、自然冷却、手工包装等不依赖设备的工序填“手工”“工作台”“目视工位”或“/”“N/A”，不要空着",
-            "；".join(shown),
-            *witnesses,
-        ),
-        complete=complete,
+    requirement = (
+        "在“机器/装置/夹具/工装”列逐工序填写，或设专门的生产资源列（生产资源／生产设备／工装设备等）逐工序填写：有设备的写设备；"
+        "纯人工目视、手工去毛刺、自然冷却、手工包装等不依赖设备的工序填“手工”“工作台”“目视工位”或“/”“N/A”，不要空着"
     )
+    point = _observed(read, CP1_QUOTE, "resource-alternatives", requirement, "；".join(shown), *witnesses)
+    return _failed(read, CP1_QUOTE, detail, [point], complete=complete, key="resource-alternatives", requirement=requirement)
 
 
 @clause("CP:2", title="同环节逐行核对追溯与实际取用顺序", formats=FORMATS, read=read_plan)
-def clause_2(read: PlanFacts) -> Verdict:
+def clause_2(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_2, read)
+
+
+def _check_2(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     rows = read.plan(scope)
     if not read.plan_column(scope, "CP规格公差"):
         if any("规格" in text or "规范" in text or "公差" in text for text in read.header_texts(scope)):
-            result = unable("控制计划表头有规格/公差字样，但检查程序未能定位“产品/过程规格/公差”列，需人工复核。", None)
-            return diagnosed(result, _unread("spec-column", "规格/公差列", result.reason, _headings(read, read.plan_sheets(scope))), complete=True)
-        result = ng("控制计划表头未见含“规格”“规范”“公差”字样的列，追溯标识无处写明。", None)
-        return diagnosed(
-            result,
-            _observed(
-                "spec-column",
-                f"设“产品/过程规格/公差”列，并在进料、出入库、出货环节的行写明{TRACE_FORMS}",
-                "表头没有“规格”“规范”“公差”列",
-                _headings(read, read.plan_sheets(scope)),
-            ),
-        )
+            reason = "控制计划表头有规格/公差字样，但检查程序未能定位“产品/过程规格/公差”列，需人工复核。"
+            return _undecided(read, reason, key="spec-column", label="规格/公差列", sources=_headings(read, read.plan_sheets(scope)))
+        requirement = f"设“产品/过程规格/公差”列，并在进料、出入库、出货环节的行写明{TRACE_FORMS}"
+        point = _observed(read, CP2_TRACE_QUOTE, "spec-column", requirement, "表头没有“规格”“规范”“公差”列", _headings(read, read.plan_sheets(scope)))
+        return _failed(read, CP2_TRACE_QUOTE, "控制计划表头未见含“规格”“规范”“公差”字样的列，追溯标识无处写明。", [point], key="spec-column", requirement=requirement)
     problems: list[str] = []
     unknown: list[str] = []
     notes: list[str] = []
     pending = []
-    points: list[DiagnosticPoint | None] = []
+    points: list[Violated | None] = []
 
     absent_stage = False
     for stage, _ in _STAGES:
@@ -372,16 +594,19 @@ def clause_2(read: PlanFacts) -> Verdict:
                 said = None
                 if not any(word in _fold(name) for row in rows for name in row.owners() for word in words):
                     said = f"{PLAN_ROWS_READ}中，工序名称都不含" + "、".join(f"“{word}”" for word in words)
+                wanted = f"列出{stage}环节，并在该环节行的“产品/过程规格/公差”列写明{TRACE_FORMS}" + (
+                    "" if stage == "进料" else "，并写明先进先出（FIFO）或等效的批次先后取用要求；“库龄不超过 N 天”等时限或效率类要求不算"
+                )
+                # A name holding one of the words went to another stage: only what the rows read show is said, never that the word is unwritten.
                 points.append(
                     _observed(
-                        f"stage:{stage}",
-                        f"列出{stage}环节，并在该环节行的“产品/过程规格/公差”列写明{TRACE_FORMS}"
-                        + ("" if stage == "进料" else "，并写明先进先出（FIFO）或等效的批次先后取用要求；“库龄不超过 N 天”等时限或效率类要求不算"),
-                        said,
+                        read,
+                        CP2_TRACE_QUOTE,
+                        f"stage:{stage}" if said else f"stage-unsettled:{stage}",
+                        wanted,
+                        said or f"{PLAN_ROWS_READ}中，未读到单独归入{stage}环节的行",
                         read.windows(rows, "工序名称", "CP工序号"),
                     )
-                    if said
-                    else None
                 )
             continue
         specifications = [(row, _fold(read.spanned(row, SPECIFICATION))) for row in mine]
@@ -403,6 +628,8 @@ def clause_2(read: PlanFacts) -> Verdict:
                     shown = f"{stage}环节工序“{operation}”的这一行，" + (f"规格/公差栏写“{_said(written)}”" if written.strip() else "规格/公差栏空着") + "，没写追溯标识方式"
                     points.append(
                         _observed(
+                            read,
+                            CP2_TRACE_QUOTE,
                             f"carrier:{stage}:{row.where}",
                             f"该行“产品/过程规格/公差”列写明{TRACE_FORMS}；只写“可追溯”“按批次管理”不算",
                             shown,
@@ -425,7 +652,15 @@ def clause_2(read: PlanFacts) -> Verdict:
                 else:
                     pending.append((stage, row, fields))
     if problems:
-        return diagnosed(ng("；".join(problems + unknown + notes) + "。", None), *points, complete=not unknown and not pending and not absent_stage and not read.facts.limitation)
+        return _failed(
+            read,
+            CP2_TRACE_QUOTE,
+            "；".join(problems + unknown + notes) + "。",
+            points,
+            complete=not unknown and not pending and not absent_stage and not read.facts.limitation,
+            key="trace-chain",
+            requirement=f"进料、出入库、出货环节的行写明{TRACE_FORMS}，并写明先进先出（FIFO）或等效的批次先后取用要求",
+        )
     readings = _read_rows("cp_fifo_order", [_text(f) for _, _, f in pending], _ORDER_PROMPT, OrderReading)
     for (stage, row, fields), facts in zip(pending, readings, strict=True):
         if facts is None:
@@ -455,6 +690,8 @@ def clause_2(read: PlanFacts) -> Verdict:
                 )
                 points.append(
                     _observed(
+                        read,
+                        CP2_FIFO_QUOTE,
                         f"order:{stage}:{row.where}",
                         "该行写明先进先出（FIFO）或等效的批次先后取用要求；“库龄不超过 N 天”“库存天数”“保质期”“周转率”等时限或效率类要求不算",
                         shown,
@@ -465,60 +702,81 @@ def clause_2(read: PlanFacts) -> Verdict:
                 )
     condition = all_of((not problems, None if unknown else True))
     detail = "；".join(problems + unknown + notes) + "。"
-    return diagnosed(require(condition, passed=detail, failed=detail, unknown=detail), *points, complete=bool(points) and not unknown and not read.facts.limitation)
+    if condition is True:
+        return _met(read, detail)
+    if condition is None:
+        return _undecided(read, detail, key="trace-order", label="追溯标识与取用顺序")
+    return _failed(
+        read,
+        CP2_FIFO_QUOTE,
+        detail,
+        points,
+        complete=bool(points) and not unknown and not read.facts.limitation,
+        key="trace-order",
+        requirement=f"进料、出入库、出货环节的行写明{TRACE_FORMS}，并写明先进先出（FIFO）或等效的批次先后取用要求",
+    )
 
 
 @clause("CP:3", title="量产SOP类型及真实受控章", formats=FORMATS, read=read_plan)
-def clause_3(read: PlanFacts) -> Verdict:
+def clause_3(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_3, read)
+
+
+def _check_3(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     checked, unseen, where, type_sources = read.plan_type(scope)
     # A PDF is read through converted tables, whose sheet and cell names are not the user's.
     at = "" if str(read.doc.path).lower().endswith(".pdf") else f"（{where}）"
     if not where:
-        return unable("控制计划未能读出类型选项（样件/试生产/量产）的勾选，尚不能确认是否为量产/SOP控制计划，需人工复核。", None)
+        return _undecided(read, "控制计划未能读出类型选项（样件/试生产/量产）的勾选，尚不能确认是否为量产/SOP控制计划，需人工复核。", key="type-selection", label="原件所选控制计划类型")
     if len(checked) != 1:
         written = "、".join(" ".join(text.split()) for text in checked) or "无"
-        result = unable(f"控制计划类型选项{at}没有唯一的勾选（勾选：{written}），尚不能确认类型，需人工复核。", None)
-        return diagnosed(result, _unread("type-selection", "原件所选控制计划类型", result.reason, type_sources), complete=True)
+        reason = f"控制计划类型选项{at}没有唯一的勾选（勾选：{written}），尚不能确认类型，需人工复核。"
+        return _undecided(read, reason, key="type-selection", label="原件所选控制计划类型", sources=type_sources)
     written = " ".join(checked[0].split())
-    production = require(
-        _plan_stage(checked[0]) == "production",
-        passed=f"控制计划类型为“{written.split('(')[0]}”{at}",
-        failed=f"控制计划类型为“{written}”{at}，不是量产/SOP。",
-        unknown=f"未能确认控制计划类型{at}，需人工复核。",
-    )
-    if production.status != "PASS":
+    production = _plan_stage(checked[0]) == "production"
+    if not production:
         if unseen:
-            result = unable(f"类型字段{at}写有“{written}”，但另有类型值或选项无法确定，不能认定唯一类型。", None)
-            return diagnosed(result, _unread("type-selection", "控制计划类型", result.reason, type_sources))
-        if production.status != "NG":
-            return production
+            reason = f"类型字段{at}写有“{written}”，但另有类型值或选项无法确定，不能认定唯一类型。"
+            return _undecided(read, reason, key="type-selection", label="控制计划类型", sources=type_sources)
         # This proves the type defect, but does not read the independent stamp obligation.
-        return diagnosed(production, _observed("production-type", "控制计划类型选“量产”或“SOP”", f"控制计划类型为“{written}”", type_sources))
+        requirement = "控制计划类型选“量产”或“SOP”"
+        point = _observed(read, CP3_TYPE_QUOTE, "production-type", requirement, f"控制计划类型为“{written}”", type_sources)
+        return _failed(read, CP3_TYPE_QUOTE, f"控制计划类型为“{written}”{at}，不是量产/SOP。", [point], complete=False, key="production-type", requirement=requirement, sources=type_sources)
+    produced = f"控制计划类型为“{written.split('(')[0]}”{at}"
     before_stamp = tuple(read.facts.reads.sources)
     before_visual = len(read.facts.reads.visual_observations)
     absent = read.pdf_without_stamp()
-    mark = ng(absent, None) if absent else controlled_stamp(read.doc, read.target, read.facts.reads, unreadable_fails=False)
-    if mark.status in {"UNABLE", "ERR"}:
-        return mark
+    mark = Verdict("NG", absent, None) if absent else controlled_stamp(read.doc, read.target, read.facts.reads, unreadable_fails=False)
+    if mark.status == "ERR":
+        raise _technical(read, mark.reason)
+    if mark.status == "UNABLE":
+        return _undecided(read, mark.reason, key="controlled-stamp", label="控制计划的受控章")
     # A known absent stamp is a defect even if another selection could not be observed.
     unique_selection = None if unseen else True
     condition = all_of((unique_selection, mark.status == "PASS"))
-    reason = f"{production.reason}；{mark.reason}"
-    pending = f"控制计划类型为“{checked[0]}”，但选项“{unseen[0]}”的勾选框在原件中不可读{at}，尚不能确认唯一为量产；{mark.reason}" if unseen else ""
-    result = require(condition, passed=reason, failed=reason, unknown=pending)
+    reason = f"{produced}；{mark.reason}"
     if mark.status == "NG":
         witnesses = (
             tuple(source for source in read.facts.reads.sources if source not in before_stamp)
             if absent
             else visual_witnesses(read.facts.reads.visual_observations[before_visual:], "controlled_stamp", False)
         )
-        return diagnosed(result, _observed("controlled-stamp", "控制计划上盖受控章", "没有受控章", witnesses), complete=not unseen)
-    return result
+        requirement = "控制计划上盖受控章"
+        point = _observed(read, CP3_STAMP_QUOTE, "controlled-stamp", requirement, "没有受控章", witnesses)
+        return _failed(read, CP3_STAMP_QUOTE, reason, [point], complete=not unseen, key="controlled-stamp", requirement=requirement)
+    if condition is True:
+        return _met(read, reason)
+    pending = f"控制计划类型为“{checked[0]}”，但选项“{unseen[0]}”的勾选框在原件中不可读{at}，尚不能确认唯一为量产；{mark.reason}"
+    return _undecided(read, pending, key="type-selection", label="控制计划类型", sources=type_sources)
 
 
 @clause("CP:4", title="特性类型列实际特性标记", formats=FORMATS, read=read_plan)
-def clause_4(read: PlanFacts) -> Verdict:
+def clause_4(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_4, read)
+
+
+def _check_4(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     role = "CP特殊特性"
     sheets = read.plan_sheets(scope)
@@ -531,30 +789,18 @@ def clause_4(read: PlanFacts) -> Verdict:
             continue
         # Only the Chinese wording names the column: the English gloss, slashes and line breaks do not.
         if _cjk(heading) not in MARK_HEADINGS:
-            result = unable(f"控制计划的特性标记列名为“{' '.join(heading.split())}”，与条文的“特性类型”“特殊特性”相近但未登记，按条文交人工确认，不直接当作该列已具备。", None)
-            return diagnosed(result, _unread("mark-role", "该列是否表示条款定义的特性标记", result.reason, _headings(read, sheets)), complete=True)
+            reason = f"控制计划的特性标记列名为“{' '.join(heading.split())}”，与条文的“特性类型”“特殊特性”相近但未登记，按条文交人工确认，不直接当作该列已具备。"
+            return _undecided(read, reason, key="mark-role", label="该列是否表示条款定义的特性标记", sources=_headings(read, sheets))
     rows = read.plan(scope)
     if not any(role in section.columns(optional=(role,)) for section in columns):
         heads = read.header_texts(scope)
         close = any(word in text.replace("/", "") for text in heads for word in ("特殊特性", "特性类型", "特性分类", "特性类别"))
-        result = require(
-            None if close else False,
-            passed="",
-            failed="控制计划表头未见含“特殊特性”“特性类型”“特性分类”“特性类别”字样的列。",
-            unknown="控制计划表头有特殊特性/特性类型字样，但检查程序未能定位该列，需人工复核。",
-        )
         window = _headings(read, sheets)
-        point = (
-            _unread("mark-column", "特性标记列", result.reason, window)
-            if close
-            else _observed(
-                "mark-column",
-                "设“特性类型”“特殊特性”或“特殊特性分类”列，并在该列下填写特性标记，“/”不算特性标记",
-                "表头没有“特殊特性”“特性类型”“特性分类”“特性类别”列",
-                window,
-            )
-        )
-        return diagnosed(result, point, complete=True)
+        if close:
+            return _undecided(read, "控制计划表头有特殊特性/特性类型字样，但检查程序未能定位该列，需人工复核。", key="mark-column", label="特性标记列", sources=window)
+        requirement = "设“特性类型”“特殊特性”或“特殊特性分类”列，并在该列下填写特性标记，“/”不算特性标记"
+        point = _observed(read, CP4_QUOTE, "mark-column", requirement, "表头没有“特殊特性”“特性类型”“特性分类”“特性类别”列", window)
+        return _failed(read, CP4_QUOTE, "控制计划表头未见含“特殊特性”“特性类型”“特性分类”“特性类别”字样的列。", [point], complete=True, key="mark-column", requirement=requirement)
     # “/” only says nothing is filled in: it is no mark (CP:4 修订 6).
     marked = [row for row in rows if compact(row.cells.get(role)) not in _PLACEHOLDERS]
     slashed = [row for row in rows if compact(row.cells.get(role)) == "/"]
@@ -562,15 +808,10 @@ def clause_4(read: PlanFacts) -> Verdict:
     graphic = read.graphic_in_blank([row for row in rows if not compact(row.cells.get(role))], role) if not marked else None
     examples = "、".join(f"{read.at(row, role)}“{row.cells[role]}”" for row in marked[:3])
     only_slash = f"（其中{len(slashed)}行只填“/”，“/”不算特性标记）" if slashed else ""
-    result = require(
-        True if marked else None if graphic else False,
-        passed=f"控制计划“特性类型/特殊特性”列有{len(marked)}行写有特性标记，如{examples}。",
-        failed=f"控制计划“特性类型/特殊特性”列在读到的{len(rows)}个特性行中均未读到文字形式的特性标记{only_slash}，请在该列为特殊特性行填写特性标记。",
-        unknown=f"控制计划{graphic}特性类型格内有图形或无法对应原页位置，检查程序未能读取标记，需人工复核。",
-    )
-
     if marked:
-        return result
+        return _met(read, f"控制计划“特性类型/特殊特性”列有{len(marked)}行写有特性标记，如{examples}。")
+    if graphic:
+        return _undecided(read, f"控制计划{graphic}特性类型格内有图形或无法对应原页位置，检查程序未能读取标记，需人工复核。", key="mark", label="特性标记", sources=read.windows(rows, role))
     window = read.windows(rows, role)
     # One heading names the column only where every plan sheet calls it so.
     column = f"“{next(iter(named))}”列" if len(named) == 1 and "" not in named else "特性类型/特殊特性列"
@@ -584,14 +825,19 @@ def clause_4(read: PlanFacts) -> Verdict:
         if all(compact(row.cells.get(role)) for row in rows)
         else f"{column}的特性行空着或只填{written}"
     )
-    point = _unread("mark", "特性标记", result.reason, window) if graphic else _observed("mark", MARK_REQUIREMENT, shown, window)
+    point = _observed(read, CP4_QUOTE, "mark", MARK_REQUIREMENT, shown, window)
     # Pictures and shapes are looked for in PDF originals only; a workbook's drawn marks stay unread.
     # An unconverted page of the PDF holds characteristic rows that were not read.
-    return diagnosed(result, point, complete=read.doc.path.suffix.lower() == ".pdf" and not read.facts.limitation)
+    failed = f"控制计划“特性类型/特殊特性”列在读到的{len(rows)}个特性行中均未读到文字形式的特性标记{only_slash}，请在该列为特殊特性行填写特性标记。"
+    return _failed(read, CP4_QUOTE, failed, [point], complete=read.doc.path.suffix.lower() == ".pdf" and not read.facts.limitation, key="mark", requirement=MARK_REQUIREMENT)
 
 
 @clause("CP:5", title="跑道尺寸过程能力控制", formats=FORMATS, read=read_plan)
-def clause_5(read: PlanFacts) -> Verdict:
+def clause_5(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_5, read)
+
+
+def _check_5(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     rows = read.plan(scope)
 
@@ -629,8 +875,8 @@ def clause_5(read: PlanFacts) -> Verdict:
         else ""
     )
 
-    def with_reminder(verdict: Verdict) -> Verdict:
-        return replace(verdict, reason=verdict.reason + reminder) if reminder else verdict
+    def with_reminder(proof: ClauseProof) -> ClauseProof:
+        return proof.model_copy(update={"notes": (*proof.notes, reminder.rstrip("。"))}) if reminder else proof
 
     def identified(row: PlanRow) -> bool | None:
         return all_of(
@@ -656,10 +902,10 @@ def clause_5(read: PlanFacts) -> Verdict:
     if not racetracks:
         undecided = [row for row, state in states if state is None]
         if undecided:
-            result = unable(f"{read.at(undecided[0], '工序名称')}等{len(undecided)}个标有特殊特性的尺寸行未能确定所属工序，检查程序不能判断是否为跑道尺寸行。", None)
-            return diagnosed(result, _unread("operation-scope", "尺寸行所属工序", result.reason, read.windows(undecided, "工序名称")), complete=True)
+            reason = f"{read.at(undecided[0], '工序名称')}等{len(undecided)}个标有特殊特性的尺寸行未能确定所属工序，检查程序不能判断是否为跑道尺寸行。"
+            return _undecided(read, reason, key="operation-scope", label="尺寸行所属工序", sources=read.windows(undecided, "工序名称"))
         if not rows or read.graphic_in_blank(rows, "CP规格公差") or read.graphic_in_blank(rows, "CP产品特性") or read.graphic_in_blank(rows, "CP过程特性"):
-            return Verdict("UNABLE", "控制计划的特性或规格栏未能完整读取，不能据此认定该零件没有定量尺寸特性。", None)
+            return _undecided(read, "控制计划的特性或规格栏未能完整读取，不能据此认定该零件没有定量尺寸特性。", key="characteristic-columns", label="控制计划的特性与规格栏")
         # 修订 6 (literal identification): a row whose characteristic name is blank is no race-track row. It stays a reminder.
         incomplete = [
             row
@@ -677,19 +923,21 @@ def clause_5(read: PlanFacts) -> Verdict:
                 f"提示：{len(incomplete)}个加工/制造行标有特殊特性、规格有数值，但“产品/过程特性”栏未读到文字（如{examples}），"
                 "这些行不算跑道尺寸行；请供应商在控制计划补写特性名称，或在提交说明中书面确认该零件没有定量尺寸特性。"
             )
-        return with_reminder(Verdict("NA", f"不适用：逐行核查读到的控制计划行，未发现加工/制造工序中“产品/过程特性”“特殊特性”“规格/公差”三列均有内容的定量尺寸行，本条不适用。{hint}", None))
+        return with_reminder(_na(read, "逐行核查读到的控制计划行，未发现加工/制造工序中“产品/过程特性”“特殊特性”“规格/公差”三列均有内容的定量尺寸行，本条不适用", (hint,)))
     # The terms are conjunctive with applicability, but any accepted method suffices on a row.
     methods = [(row, capability(row)) for row in racetracks]
     lacking = [row for row, state in methods if state is False]
     ambiguous = [row for row, state in methods if state is None]
     if not lacking and ambiguous:
-        return with_reminder(unable(f"{read.at(ambiguous[0], '评价测量技术', 'CP频率', 'CP控制方法')}提到能力控制，但未能确认是当前执行的管控要求。", None))
+        reason = f"{read.at(ambiguous[0], '评价测量技术', 'CP频率', 'CP控制方法')}提到能力控制，但未能确认是当前执行的管控要求。"
+        return with_reminder(_undecided(read, reason, key="capability-mention", label="跑道尺寸行的过程能力管控"))
     if not lacking:
-        return with_reminder(Verdict("PASS", f"控制计划加工/制造工序的{len(racetracks)}个跑道尺寸行，评价测量技术/频率/控制方法均写明SPC、控制图或Cpk/Ppk管控。", None))
+        return with_reminder(_met(read, f"控制计划加工/制造工序的{len(racetracks)}个跑道尺寸行，评价测量技术/频率/控制方法均写明SPC、控制图或Cpk/Ppk管控。"))
     # An unreadable cell or an unresolved operation changes the judgment of its own row only.
     certain = [row for row in lacking if all(_manufacturing(name) for name in row.owners())]
     if not certain:
-        return with_reminder(unable(f"缺少过程能力管控的尺寸行（{read.at(lacking[0], 'CP控制方法')}等）位于加工/制造工序与检验等工序之间且原件没有分隔线，检查程序不能确定其归属，需人工复核。", None))
+        reason = f"缺少过程能力管控的尺寸行（{read.at(lacking[0], 'CP控制方法')}等）位于加工/制造工序与检验等工序之间且原件没有分隔线，检查程序不能确定其归属，需人工复核。"
+        return with_reminder(_undecided(read, reason, key="operation-owner", label="尺寸行所属工序"))
     control_roles = ("评价测量技术", "CP频率", "CP控制方法")
     verified: list[str] = []
     points = []
@@ -711,6 +959,8 @@ def clause_5(read: PlanFacts) -> Verdict:
         verified.append(f"{where}“{read.spanned(row, *NAMES).strip()}”")
         points.append(
             _observed(
+                read,
+                CP5_QUOTE,
                 f"capability:{row.where}",
                 "该跑道尺寸行的“评价测量技术”“频率”“控制方法”中至少一列写明 SPC／控制图／X-R／Cpk／Ppk 等过程能力管控要求",
                 f"“{_said(read.spanned(row, *NAMES))}”的评价测量技术、频率、控制方法中没有写 SPC、控制图、X-R、Cpk、Ppk 等",
@@ -720,17 +970,16 @@ def clause_5(read: PlanFacts) -> Verdict:
             )
         )
     if not verified:
-        return with_reminder(unable("；".join(dict.fromkeys(opened)), None))
+        return with_reminder(_undecided(read, "；".join(dict.fromkeys(opened)), key="capability-cells", label="跑道尺寸行的过程能力管控"))
     listed = "、".join(verified[:8]) + ("等" if len(verified) > 8 else "")
     tail = "；另有待核实项：" + "；".join(dict.fromkeys(opened)) if opened else "。"
     return with_reminder(
-        diagnosed(
-            ng(
-                f"控制计划读到的加工/制造工序行中共{len(racetracks)}个跑道尺寸行，其中{len(verified)}行的评价测量技术/频率/控制方法未见现行的SPC、控制图或Cpk/Ppk管控要求：{listed}{tail}"
-                "请在这些行的评价测量技术、频率或控制方法栏写明SPC、控制图或Cpk/Ppk管控要求。",
-                None,
-            ),
-            *points,
+        _failed(
+            read,
+            CP5_QUOTE,
+            f"控制计划读到的加工/制造工序行中共{len(racetracks)}个跑道尺寸行，其中{len(verified)}行的评价测量技术/频率/控制方法未见现行的SPC、控制图或Cpk/Ppk管控要求：{listed}{tail}"
+            "请在这些行的评价测量技术、频率或控制方法栏写明SPC、控制图或Cpk/Ppk管控要求。",
+            points,
             # A row not known to be a race-track row, and not known to state a capability control, was not checked;
             # nor was one whose mark or specification cell has no text, for a symbol or specification may be drawn there.
             complete=not opened
@@ -739,12 +988,18 @@ def clause_5(read: PlanFacts) -> Verdict:
             and len(verified) == len(lacking)
             and not any(state is None and capability(row) is not True for row, state in states)
             and not any(state is False and capability(row) is not True and unread_identity(row) for row, state in states),
+            key="capability",
+            requirement="跑道尺寸行的“评价测量技术”“频率”“控制方法”中至少一列写明 SPC／控制图／X-R／Cpk／Ppk 等过程能力管控要求",
         )
     )
 
 
 @clause("CP:6", title="独立表头字段、图纸身份与最后变更履历日期", formats=FORMATS, read=read_plan)
-def clause_6(read: PlanFacts) -> Verdict:
+def clause_6(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_6, read)
+
+
+def _check_6(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     sheets = read.plan_sheets(scope)
     headers = [(sheet, read.section(sheet, "控制计划区").resolved.header_row - 1) for sheet in sheets]
@@ -836,7 +1091,7 @@ def clause_6(read: PlanFacts) -> Verdict:
         for _, place in readings:
             roles_by_place.setdefault(str(place), set()).add(field)
     shared = {place for place, fields in roles_by_place.items() if len(fields) > 1}
-    header_points: list[DiagnosticPoint | None] = []
+    header_points: list[Violated | None] = []
     unstated = False
     differing = False
     raw_part = unique([pair for pair in observed["零件号"] if str(pair[1]) not in shared])
@@ -867,7 +1122,7 @@ def clause_6(read: PlanFacts) -> Verdict:
             empty.append(field)
             fill = next((text for text, _ in readings if _fold(text)), "")
             shown = f"“{field}”填“{_said(fill, 12)}”" if fill else f"“{field}”格空着"
-            header_points.append(_observed(f"header:{field}", f"表头“{field}”格填写内容", shown, tuple(src for _, place in readings for src in read.anchor(place))))
+            header_points.append(_observed(read, CP6_EMPTY_QUOTE, f"header:{field}", f"表头“{field}”格填写内容", shown, tuple(src for _, place in readings for src in read.anchor(place))))
             read.facts.named(readings[0][1])
         else:
             missing.append(f"{field}（所填内容视为未填）" if number_unfilled else field)
@@ -899,7 +1154,7 @@ def clause_6(read: PlanFacts) -> Verdict:
                 if field == "受控日期/创建日期/修订日期"
                 else f"表头设“{field}”栏并填写"
             )
-            header_points.append(_observed(f"header:{field}", wanted, shown, area, *compared))
+            header_points.append(_observed(read, CP6_NUMBER_QUOTE if number_unfilled else CP6_HEADER_QUOTE, f"header:{field}", wanted, shown, area, *compared))
             if readings:
                 read.facts.named(readings[0][1])
     # The severity follows the missing field cells only; any empty content alone is “重要”.
@@ -913,87 +1168,102 @@ def clause_6(read: PlanFacts) -> Verdict:
     # Only a missing cell or unfilled content has a repair here; differing contents already have a filled field cell.
     fixable = empty or any(not item.endswith("（多处写有不同内容）") for item in missing)
     repair = ("，请在控制计划表头补齐缺失或未填的字段并填写内容" if differing else "，请在控制计划表头补齐这些字段并填写内容") if fixable else ""
-    headers_present = require(
-        not header_problems,
-        passed="表头独立字段齐全",
-        failed="；".join(header_problems) + f"（严重程度：{severity}）{repair}",
-        unknown="",
-    )
-    headers_present = diagnosed(headers_present, *header_points, complete=bool(header_points) and not open_fields and not unstated)
+    header_complete = bool(header_points) and all(point is not None for point in header_points) and not open_fields and not unstated
     history = read._history(scope)
-    readable_history = require(
-        None if history.state == "unread" else history.state not in {"absent", "empty"},
-        passed="已核对变更履历",
-        failed=(
-            "控制计划未读出带日期的变更履历记录"
-            if history.state == "empty"
-            else "控制计划工作表名和单元格中均未见" + "、".join(f"“{token}”" for token in _HISTORY if _cjk(token)) + "字样，未读到变更履历"
-        )
-        + "；表头日期不能替代最后一条变更日期，第4项不满足",
-        unknown="未能完整读取控制计划变更履历最后一条记录的日期",
-    )
-    if readable_history.status == "NG":
+    history_state: bool | None = None if history.state == "unread" else history.state not in {"absent", "empty"}
+    history_reason = (
+        "控制计划未读出带日期的变更履历记录" if history.state == "empty" else "控制计划工作表名和单元格中均未见" + "、".join(f"“{token}”" for token in _HISTORY if _cjk(token)) + "字样，未读到变更履历"
+    ) + "；表头日期不能替代最后一条变更日期，第4项不满足"
+    history_point: Violated | None = None
+    if history_state is False:
         areas = tuple(src for ws in scope.workbook.worksheets for src in read.window(Sheet(scope, ws), 1, 1, ws.max_row, ws.max_column))
         # “empty”: a revision-log title or header was found, but no dated record was recognised under it.
         titles = "、".join(f"“{token}”" for token in _HISTORY if _cjk(token))
         shown = "变更履历中没有写日期的记录" if history.state == "empty" else f"没有{titles}"
-        readable_history = diagnosed(
-            readable_history,
-            _observed("change-history", "附变更履历，最后一条记录写明日期，且不早于图纸文件中的日期", shown, areas),
-            complete=history.state == "absent",
-        )
+        history_point = _observed(read, CP6_HISTORY_QUOTE, "change-history", "附变更履历，最后一条记录写明日期，且不早于图纸文件中的日期", shown, areas)
     project = unique([pair for sheet, end in headers for pair in read._fields(sheet, control_plan.PROJECT_LABELS, stop=end)])
     baseline = None
-    identity: Verdict | None = None
+    identity: tuple[str, str] | None = None
     drawing_reason = ""
     # A proved header or history failure ends the reading: the batch drawings (items 3 and 4) are not opened.
-    if headers_present.status != "NG" and readable_history.status != "NG":
+    if header_problems == [] and history_state is not False:
         try:
             state, drawing_reason, baseline = drawing_date(raw_part, values.get("零件名称"), project)
-            identity = require(state, passed=drawing_reason, failed=drawing_reason, unknown=drawing_reason)
+            identity = ("PASS" if state is True else "NG" if state is False else "UNABLE", drawing_reason)
         except (GuardStop, UnreadableOriginal, OSError, RuntimeError) as exc:
-            identity = read_failure(exc)
-            drawing_reason = "图纸身份或日期核查未完成：" + identity.reason
-            identity = replace(identity, reason=drawing_reason)
-    checks = [headers_present, readable_history, *([identity] if identity is not None else [])]
+            failure = read_failure(exc)
+            drawing_reason = "图纸身份或日期核查未完成：" + failure.reason
+            identity = (failure.status, drawing_reason)
+    # Each requirement, in the order the clause states them: (status, reason).
+    checks: list[tuple[str, str]] = [("UNABLE", reason) for reason in open_fields]
+    checks.append(("NG" if header_problems else "PASS", "；".join(header_problems) + f"（严重程度：{severity}）{repair}" if header_problems else "表头独立字段齐全"))
+    checks.append(("UNABLE" if history_state is None else "PASS" if history_state else "NG", history_reason if history_state is not True else "已核对变更履历"))
+    if identity is not None:
+        checks.append(identity)
     change_place = ""
+    revision_point: Violated | None = None
+    revision_failed = False
     if history.latest is not None and baseline is not None:
         change_place = read.facts.named(history.place)
-        checks.append(
-            require(
-                history.latest >= baseline,
-                passed=f"控制计划{change_place}最后一条变更日期{history.latest}不早于图纸",
-                failed=f"控制计划{change_place}最后一条变更日期{history.latest}早于{drawing_reason}，第4项不满足",
-                unknown="未能对齐变更日期与图纸基线",
+        if history.latest >= baseline:
+            checks.append(("PASS", f"控制计划{change_place}最后一条变更日期{history.latest}不早于图纸"))
+        else:
+            revision_failed = True
+            checks.append(("NG", f"控制计划{change_place}最后一条变更日期{history.latest}早于{drawing_reason}，第4项不满足"))
+            revision_point = _observed(
+                read,
+                CP6_DATE_QUOTE,
+                "revision-date",
+                "变更履历最后一条的日期不早于图纸文件中的日期（同日可以）；图纸只列制图和审核日期时，不早于审核日期；同时写有制图、审核和批准日期时，不早于批准日期",
+                f"变更履历最后一条日期为{history.latest}，早于图纸日期{baseline}",
+                _anchors(read, baseline_places),
+                read.anchor(history.place),
             )
+    failures = [reason for status, reason in checks if status == "NG"]
+    opened = [reason for status, reason in checks if status in {"UNABLE", "ERR"}]
+    technical = next((reason for status, reason in checks if status == "ERR"), None)
+    if technical is not None:
+        raise _technical(read, technical)
+    if not failures:
+        if opened:
+            return _undecided(read, "；".join(opened) + "，需人工复核。", key="header-history-drawing", label="控制计划表头、变更履历与图纸")
+        return _met(read, f"表头独立字段齐全；{drawing_reason}；控制计划{change_place}最后一条变更日期{history.latest}不早于图纸。")
+    # Supplying the correctly identified drawing does not fix independent header or history defects.
+    outcomes: list[PointOutcome] = []
+    complete = identity is not None
+    if header_problems:
+        located = [point for point in header_points if point is not None]
+        outcomes.extend(
+            located or [Violated(defect=_scope_defect(read, point_id="header-fields", requirement="表头设齐八个必填字段并填写内容", observation="；".join(header_problems), quote=CP6_HEADER_QUOTE))]
         )
-        if checks[-1].status == "NG":
-            checks[-1] = diagnosed(
-                checks[-1],
-                _observed(
-                    "revision-date",
-                    "变更履历最后一条的日期不早于图纸文件中的日期（同日可以）；图纸只列制图和审核日期时，不早于审核日期；同时写有制图、审核和批准日期时，不早于批准日期",
-                    f"变更履历最后一条日期为{history.latest}，早于图纸日期{baseline}",
-                    _anchors(read, baseline_places),
-                    read.anchor(history.place),
-                ),
-                complete=True,
-            )
-    # Record the missing and unknown requirements independently; an unknown result never erases a defect.
-    checks = [*(unable(reason, None) for reason in open_fields), *checks]
-    decision = rule_all(*checks, passed=f"表头独立字段齐全；{drawing_reason}；控制计划{change_place}最后一条变更日期{history.latest}不早于图纸。")
-    failures = [check.reason for check in checks if check.status == "NG"]
-    opened = [check.reason for check in checks if check.status == "UNABLE"]
-    if identity is not None and identity.status == "ERR":
-        # A technical issue still prevents sign-off; carry the proved requirements into its explanation.
-        tail = "；已核实不符合：" + "；".join(failures) + "。" if failures else ""
-        return replace(identity, reason=identity.reason.rstrip("。") + tail if tail else identity.reason)
-    if decision.status == "NG":
-        # Supplying the correctly identified drawing does not fix independent header or history defects.
-        return replace(decision, reason="；".join(failures + opened) + "。", diagnostic_complete=decision.diagnostic_complete and identity is not None)
-    if decision.status == "UNABLE":
-        return replace(decision, reason="；".join(opened) + "，需人工复核。")
-    return decision
+        complete = complete and header_complete
+    if history_state is False:
+        outcomes.append(
+            history_point or Violated(defect=_scope_defect(read, point_id="change-history", requirement="附变更履历，最后一条记录写明日期", observation=history_reason, quote=CP6_HISTORY_QUOTE))
+        )
+        complete = complete and history_point is not None and history.state == "absent"
+    if identity is not None and identity[0] == "NG":
+        peers = _peers(read, CP6_DRAWING_QUOTE)
+        outcomes.extend(
+            peers
+            or [
+                Violated(
+                    defect=_scope_defect(read, point_id="drawing-identity", requirement="同批次提交同项目、同物料编号、同零件名称的图纸独立文件", observation=identity[1], quote=CP6_DRAWING_QUOTE)
+                )
+            ]
+        )
+        complete = complete and bool(peers)
+    if revision_point is not None:
+        outcomes.append(revision_point)
+    elif revision_failed:
+        outcomes.append(Violated(defect=_scope_defect(read, point_id="revision-date", requirement="变更履历最后一条的日期不早于图纸文件中的日期", observation=failures[-1], quote=CP6_DATE_QUOTE)))
+        complete = False
+    if opened:
+        outcomes.append(_gap("open-checks", "控制计划表头、变更履历与图纸", "；".join(opened) + "，需人工复核。"))
+        complete = False
+    if not complete and not any(isinstance(outcome, Undetermined) for outcome in outcomes):
+        outcomes.append(_gap("diagnosis-incomplete", "整改项清单", INCOMPLETE))
+    return _proof(read, outcomes, ("；".join(failures + opened) + "。",))
 
 
 @contextmanager
@@ -1008,20 +1278,34 @@ def observe_independently(opened: list[str]):
 
 
 @clause("CP:7", title="PFD PFMEA PGQP1全部工序覆盖", formats=FORMATS, read=read_plan)
-def clause_7(read: PlanFacts) -> Verdict:
+def clause_7(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_7, read)
+
+
+def _check_7(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     found, missing, notes, opened = read.sources_by_identity(COUNTERPARTS, required=(_PFD, _PFMEA, _PGQP1), tables={_PGQP1: "PGQP1"})
+    batch_requirement = "同批次提交与当前零件号一致的过程流程图、PFMEA、采购件质量计划三类独立文件"
     if missing and not found:
         extra = "；另" + "；".join(opened) + "，需人工复核" if opened else ""
-        return ng("；".join(missing) + "，请补充缺项文件后复审" + extra + "。", None)
+        return _failed(
+            read,
+            CP7_MISSING_QUOTE,
+            "；".join(missing) + "，请补充缺项文件后复审" + extra + "。",
+            [],
+            complete=not opened,
+            key="peer-files",
+            requirement=batch_requirement,
+            peer_quote=CP7_PEER_QUOTE,
+        )
     if opened and not found:
-        return unable("；".join(opened) + "，需人工复核。", None)
+        return _undecided(read, "；".join(opened) + "，需人工复核。", key="counterparts", label="过程流程图、PFMEA与PGQP1")
     plan_rows = read.plan(scope)
     operations = list(dict.fromkeys(row.operation for row in plan_rows if row.operation))
     gaps = []
     # Gaps whose name holds a list separator or starts with a negating character: never compared as one operation, so never said to be unread.
     uncompared: list[str] = []
-    gap_points: list[DiagnosticPoint | None] = []
+    gap_points: list[Violated | None] = []
     operation_area = None
 
     def check(label, step, place):
@@ -1055,17 +1339,22 @@ def clause_7(read: PlanFacts) -> Verdict:
             written = " ".join(step.split())
             document = "PGQP1" if label == "PGQP1工艺" else label
             noun = "工艺" if label == "PGQP1工艺" else "工序"
-            gap_points.append(
-                _observed(
-                    f"operation:{label}:{place}",
-                    f"在控制计划“工序名称/操作描述”中列出并分析{document}的{noun}“{written}”（可用简称，不能用另一道工序代替）",
-                    f"控制计划{PLAN_ROWS_READ}中，“工序名称/操作描述”没有“{written}”",
-                    read.anchor(place),
-                    operation_area,
+            wanted = f"在控制计划“工序名称/操作描述”中列出并分析{document}的{noun}“{written}”（可用简称，不能用另一道工序代替）"
+            quote = CP7_QUOTES[label]
+            if comparable:
+                gap_points.append(_observed(read, quote, f"operation:{label}:{place}", wanted, f"控制计划{PLAN_ROWS_READ}中，“工序名称/操作描述”没有“{written}”", read.anchor(place), operation_area))
+            else:
+                # How the peer writes the name is all that is said: whether the plan lists the operation is not compared.
+                gap_points.append(
+                    _observed(
+                        read,
+                        quote,
+                        occurrence("unpaired-operation-form", read.anchor(place)),
+                        wanted,
+                        f"{document}写的{noun}“{written}”的写法不能按单个工序与控制计划比对",
+                        read.anchor(place) or _located(read),
+                    )
                 )
-                if comparable
-                else None
-            )
 
     def steps(sheet, section, column):
         """Rows of `column` that are operations: those numbered left of it, when the original numbers its operations.
@@ -1126,56 +1415,90 @@ def clause_7(read: PlanFacts) -> Verdict:
     if missing:
         extra = "".join(f"；另{part}" for part in absent())
         extra += f"；另{'；'.join(opened)}，需人工复核" if opened else ""
-        return diagnosed(ng("；".join(missing) + "，请补充缺项文件后复审" + extra + note + "。", None), *gap_points)
+        return _failed(
+            read,
+            CP7_MISSING_QUOTE,
+            "；".join(missing) + "，请补充缺项文件后复审" + extra + note + "。",
+            gap_points,
+            key="peer-files",
+            requirement=batch_requirement,
+            peer_quote=CP7_PEER_QUOTE,
+        )
     if gaps:
         tail = "；另" + "；".join(opened) + "，需人工复核" if opened else ""
         # Only the rows read.plan returns were searched (PLAN_ROWS_READ): the diagnosis is never complete.
-        return diagnosed(ng("；另".join(absent()) + f"{tail}{note}。", None), *gap_points)
+        return _failed(read, CP7_MISSING_QUOTE, "；另".join(absent()) + f"{tail}{note}。", gap_points, key="operations", requirement="控制计划列出并分析过程流程图、PFMEA、PGQP1的全部工序")
     if opened:
-        return unable("；".join(opened) + "，需人工复核。", None)
+        return _undecided(read, "；".join(opened) + "，需人工复核。", key="counterparts", label="过程流程图、PFMEA与PGQP1")
     sources = "过程流程图、PFMEA" + ("、PGQP1" if _PGQP1 in found else "")
-    return Verdict("PASS", f"{sources}的全部工序都在控制计划工序名称/操作描述列出现{note}。", None)
+    return _met(read, f"{sources}的全部工序都在控制计划工序名称/操作描述列出现{note}。")
 
 
 @clause("CP:8", title="PFD PFMEA PGQP1全部特殊特性覆盖", formats=FORMATS, read=read_plan)
-def clause_8(read: PlanFacts) -> Verdict:
+def clause_8(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_8, read)
+
+
+def _check_8(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     # 修订 6: without a purchased-part quality plan, or with one that has no PGQP1 table, this clause fails as well;
     # that missing document is counted once for the package, not again here.
     found, missing, notes, opened = read.sources_by_identity(COUNTERPARTS, required=(_PFD, _PFMEA, _PGQP1), tables={_PGQP1: "PGQP1"}, table_required=True)
     read.document_points[:] = [need for need in read.document_points if not str(getattr(need, "document", None) or need.point_id.removeprefix("part-mismatch:")).startswith("采购件质量计划")]
+    read.supply_defects[:] = [defect for defect in read.supply_defects if not defect.document.startswith("采购件质量计划")]
     if missing:
         extra = "；另" + "；".join(opened) + "，需人工复核" if opened else ""
         table = "（采购件质量计划须含PGQP1表）" if any("采购件质量计划" in text for text in missing) else ""
-        return ng("；".join(missing) + f"，请补充缺项文件{table}后复审" + extra + "。", None)
+        return _failed(
+            read,
+            CP8_MISSING_QUOTE,
+            "；".join(missing) + f"，请补充缺项文件{table}后复审" + extra + "。",
+            [],
+            complete=not opened,
+            key="peer-files",
+            requirement="同批次提交同零件号的过程流程图、PFMEA、采购件质量计划三类独立文件",
+            peer_quote=CP8_PEER_QUOTE,
+        )
     if opened and not found:
-        return unable("；".join(opened) + "，需人工复核。", None)
+        return _undecided(read, "；".join(opened) + "，需人工复核。", key="counterparts", label="过程流程图、PFMEA与PGQP1")
     rows = read.plan(scope)
     gaps, differ = [], []
-    gap_points: list[DiagnosticPoint | None] = []
-    mismatch_points: list[DiagnosticPoint | None] = []
+    gap_points: list[Violated | None] = []
+    mismatch_points: list[Violated | None] = []
+    # Gaps whose rows were never compared: their points leave the diagnosis open.
+    unsettled: list[str] = []
     target_area = None
 
     def unpaired(name, note, witnesses, *, source, spec, observation, basis="特性名和公差值都相同"):
         nonlocal target_area
         gaps.append(note)
-        if observation is None or not _independent_name(name, spec):
-            # A name that gives no key (a single letter) was never compared row by row: the gap stands, nothing is said of the rows.
-            return
-        if _spec_like(spec) and any(feature_match(row, name, spec) is True for row in rows):
-            # Name and tolerance already stand together in one permitted column: the requirement below is met there, no repair is stated.
-            return
         written = _feature(name, spec)
+        # A name that gives no key (a single letter) was never compared row by row; a name and tolerance already standing together in one
+        # permitted column are not compared as a pair. The gap stands, nothing is said of the rows: the proof names only the source's own
+        # characteristic cells it compared, never an operation cell, and leaves the diagnosis open.
+        if observation is None or not _independent_name(name, spec) or (_spec_like(spec) and any(feature_match(row, name, spec) is True for row in rows)):
+            unsettled.append(note)
+            gap_points.append(
+                _observed(
+                    read,
+                    CP8_UNPAIRED_QUOTE,
+                    occurrence("unpaired-characteristic", witnesses),
+                    f"在控制计划“产品”“过程”或“产品/过程规格/公差”列写明{source}的特性“{written}”并分析",
+                    f"控制计划的行与{source}的特性“{_said(written)}”未按“特性名＋公差值”配对成功，特性名和公差写在同一格的写法未比对",
+                    witnesses,
+                )
+            )
+            return
         if target_area is None:
             target_area = read.windows(rows, *CHARACTERISTIC_FIELDS, "工序名称")
         kind = "重要特性" if source == "PGQP1" else "标识的特性"
         requirement = f"在控制计划“产品”“过程”或“产品/过程规格/公差”列写明{source}{kind}“{written}”并分析" + (f"（{basis}）" if basis else "")
-        gap_points.append(_observed(occurrence(f"pair:{name}", witnesses), requirement, observation, witnesses, target_area))
+        gap_points.append(_observed(read, CP8_UNPAIRED_QUOTE, occurrence(f"pair:{name}", witnesses), requirement, observation, witnesses, target_area))
 
     def different(name, note, witnesses, matched, *, source, mark, observation):
         differ.append(note)
         requirement = f"控制计划对应行的特殊特性标识写成与{source}相同的“{mark}”（按写法逐字一致）"
-        mismatch_points.append(_observed(occurrence(f"mark:{name}", witnesses), requirement, observation, witnesses, read.windows(matched, "CP特殊特性")))
+        mismatch_points.append(_observed(read, CP8_MARK_QUOTE, occurrence(f"mark:{name}", witnesses), requirement, observation, witnesses, read.windows(matched, "CP特殊特性")))
 
     def same_row(name, spec):
         # These sources bind the printed acceptance specification to the specification role.
@@ -1444,6 +1767,7 @@ def clause_8(read: PlanFacts) -> Verdict:
         opened.append(read.facts.limitation)
         gaps.clear()
         gap_points.clear()
+        unsettled.clear()
     note = f"（{'；'.join(notes)}）" if notes else ""
     if gaps or differ:
         parts = []
@@ -1453,22 +1777,44 @@ def clause_8(read: PlanFacts) -> Verdict:
             parts.append(f"以下特性配对成功但特殊特性标识不一致：{'、'.join(differ[:10])}{'等' if len(differ) > 10 else ''}")
         if opened:
             parts.append("另" + "；".join(dict.fromkeys(opened)) + "，需人工复核")
-        complete = not opened and not unopened and not skipped and len(gap_points) == len(gaps) and len(mismatch_points) == len(differ)
-        return diagnosed(ng("；".join(parts) + note + "。", None), *gap_points, *mismatch_points, complete=complete)
+        complete = not opened and not unopened and not skipped and not unsettled and len(gap_points) == len(gaps) and len(mismatch_points) == len(differ)
+        return _failed(
+            read,
+            CP8_UNPAIRED_QUOTE if gaps else CP8_MARK_QUOTE,
+            "；".join(parts) + note + "。",
+            [*gap_points, *mismatch_points],
+            complete=complete,
+            key="pairing",
+            requirement="控制计划按“特性名＋公差值”写明并分析过程流程图、PFMEA、PGQP1的被标识特性，且特殊特性标识与之一致",
+            peer_quote=CP8_PEER_QUOTE,
+        )
     if opened:
-        return unable("；".join(dict.fromkeys(opened)) + f"{note}，需人工复核。", None)
-    return Verdict("PASS", f"过程流程图、PFMEA{'、PGQP1' if _PGQP1 in found else ''}的被标识特性都按“特性名＋公差值”在控制计划中配对成功且标识一致{note}。", None)
+        return _undecided(read, "；".join(dict.fromkeys(opened)) + f"{note}，需人工复核。", key="pairing-open", label="被标识特性与控制计划的配对")
+    return _met(read, f"过程流程图、PFMEA{'、PGQP1' if _PGQP1 in found else ''}的被标识特性都按“特性名＋公差值”在控制计划中配对成功且标识一致{note}。")
 
 
 @clause("CP:9", title="PGQP1尺寸类特性出货检验覆盖", formats=FORMATS, read=read_plan)
-def clause_9(read: PlanFacts) -> Verdict:
+def clause_9(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_9, read)
+
+
+def _check_9(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     plan, why = read.plan_only(scope)
     if plan is None:
-        return Verdict("NG", why + "，请补充后复审。", None)
+        return _failed(
+            read,
+            CP9_MISSING_QUOTE,
+            why + "，请补充后复审。",
+            [],
+            complete=True,
+            key="peer-files",
+            requirement="同批次提交同零件号的《采购件质量计划》独立文件且其中包含 PGQP1 表",
+            peer_quote=CP9_PEER_QUOTE,
+        )
     dimensions = [(name, spec, where, keys) for name, spec, where, _, _, keys in read.important(scope, plan) if _dimension(f"{name} {spec}")]
     if not dimensions:
-        return unable("PGQP1重要特性清单中没有读出尺寸类特性，不能按空范围通过，需人工复核。", None)
+        return _undecided(read, "PGQP1重要特性清单中没有读出尺寸类特性，不能按空范围通过，需人工复核。", key="dimensions", label="PGQP1尺寸类特性")
     rows = read.plan(scope)
 
     def outgoing_(name):
@@ -1476,8 +1822,8 @@ def clause_9(read: PlanFacts) -> Verdict:
 
     outgoing = [row for row in rows if outgoing_(row.operation)]
     if not outgoing:
-        result = unable("控制计划中未找到出货检验工序，尚不能核对PGQP1尺寸是否在出货检验中，需人工复核。", None)
-        return diagnosed(result, _unread("outgoing-scope", "控制计划出货检验工序范围", result.reason, read.windows(rows, "工序名称")), complete=True)
+        reason = "控制计划中未找到出货检验工序，尚不能核对PGQP1尺寸是否在出货检验中，需人工复核。"
+        return _undecided(read, reason, key="outgoing-scope", label="控制计划出货检验工序范围", sources=read.windows(rows, "工序名称"))
     between = [row for row in rows if any(outgoing_(name) for name in row.candidates)]
     absent: list[str] = []
     differ: list[str] = []
@@ -1502,6 +1848,8 @@ def clause_9(read: PlanFacts) -> Verdict:
                 expected = _anchors(read, (where, *keys))
                 points.append(
                     _observed(
+                        read,
+                        CP9_QUOTE,
                         occurrence("outgoing", expected),
                         f"在控制计划“出货检验”工序的同一行，于“产品”“过程”或“产品/过程规格/公差”列写明PGQP1尺寸特性“{_feature(name, spec)}”并分析",
                         _unseen("出货检验工序中", name, spec),
@@ -1515,14 +1863,14 @@ def clause_9(read: PlanFacts) -> Verdict:
         # Only the rows read are compared: an unread page of either original is named, never counted in.
         unread = list(dict.fromkeys(gap for gap in (read.facts.limitation, read.facts.coverage_gap(plan)) if gap))
         extra += f"；另{'；'.join(unread)}，需人工复核" if unread else ""
-        return diagnosed(
-            ng(
-                f"PGQP1读到的{len(dimensions)}项尺寸类特性中，{len(absent)}项在读到的控制计划出货检验工序（{read.at(outgoing[0], '工序名称')}起）行中"
-                f"未见同一行写有该特性名和相同公差：{listed}{extra}。",
-                None,
-            ),
-            *points,
+        return _failed(
+            read,
+            CP9_QUOTE,
+            f"PGQP1读到的{len(dimensions)}项尺寸类特性中，{len(absent)}项在读到的控制计划出货检验工序（{read.at(outgoing[0], '工序名称')}起）行中未见同一行写有该特性名和相同公差：{listed}{extra}。",
+            points,
             complete=not differ and not open_ and not read.facts.limitation and not read.facts.coverage_gap(plan),
+            key="outgoing",
+            requirement="PGQP1表中所有尺寸类特性在控制计划“出货检验”工序行的“产品”“过程”或“产品/过程规格/公差”列中出现并分析",
         )
     if differ or open_:
         text = []
@@ -1530,10 +1878,10 @@ def clause_9(read: PlanFacts) -> Verdict:
             text.append(f"{len(differ)}项未能确定是否在出货检验工序同一行出现（名称或规格不能完整比对）：{'、'.join(differ[:8])}")
         if open_:
             text.append(f"{'、'.join(open_[:8])}与出货检验相邻、原件没有分隔线的行未能排除对应")
-        return unable("；".join(text) + "，需人工复核。", None)
+        return _undecided(read, "；".join(text) + "，需人工复核。", key="outgoing-rows", label="PGQP1尺寸类特性与出货检验行")
     if gap := read.facts.coverage_gap(plan):
-        return unable(gap, None)
-    return Verdict("PASS", f"PGQP1全部{len(dimensions)}项尺寸类特性都在控制计划出货检验工序的同一行出现。", None)
+        return _undecided(read, gap, key="coverage", label="PGQP1原件页面")
+    return _met(read, f"PGQP1全部{len(dimensions)}项尺寸类特性都在控制计划出货检验工序的同一行出现。")
 
 
 # CP:10 reads a period, a material object and per-batch control from the original's own words.
@@ -1599,11 +1947,24 @@ class AuditTest(NamedTuple):
 
 
 @clause("CP:10", title="按PGQP1产品审核项目逐行核对实际定义的型式试验", formats=FORMATS, read=read_plan)
-def clause_10(read: PlanFacts) -> Verdict:
+def clause_10(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_10, read)
+
+
+def _check_10(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     plan, why = read.plan_only(scope)
     if plan is None:
-        return Verdict("NG", why + "，请补充后复审。", None)
+        return _failed(
+            read,
+            CP10_MISSING_QUOTE,
+            why + "，请补充后复审。",
+            [],
+            complete=True,
+            key="peer-files",
+            requirement="同批次提交同零件号的《采购件质量计划》独立文件且含 PGQP1 表",
+            peer_quote=CP9_PEER_QUOTE,
+        )
     tests: list[AuditTest] = []
     notes: list[str] = []
     unknown: list[str] = []
@@ -1731,23 +2092,39 @@ def clause_10(read: PlanFacts) -> Verdict:
                 area = read.windows(rows, *CHARACTERISTIC_FIELDS, *ANALYSIS)
             wanted = f"在控制计划同一行的“产品”“过程”或“产品/过程规格/公差”列写明PGQP1产品审核要求“{_said(test.name, None)}”，并在评价测量技术、频率或控制方法写明分析"
             seen = shown.get(i, f"控制计划“产品”“过程”“产品/过程规格/公差”列中没有“{_said(test.name)}”")
-            points.append(_observed(f"product-test:{i}", wanted, seen, _anchors(read, test.operands), area))
+            points.append(_observed(read, CP10_QUOTE, f"product-test:{i}", wanted, seen, _anchors(read, test.operands), area))
     if gap := read.facts.coverage_gap(plan):
         unknown.append(gap)
     # 修订 6: a PGQP1 that only requires an annual dimension re-check, explicitly not a type test, passes; it is not NA.
-    status: VerdictStatus = "NG" if absent else "UNABLE" if unknown else "PASS" if tests or dimension_only else "NA"
-    prefix = "产品审核表未定义本条范围内的型式试验或年度材质检测：" if status == "NA" else ""
-    if status == "PASS" and not tests:
-        prefix = "PGQP1只规定年度尺寸复核，且明确不是型式试验或年度材质检测，本条判通过："
-    return diagnosed(Verdict(status, prefix + "；".join(absent + unknown + notes) + "。", None), *points, complete=bool(absent) and not unknown and not unstated)
+    status: Literal["NG", "UNABLE", "PASS", "NA"] = "NG" if absent else "UNABLE" if unknown else "PASS" if tests or dimension_only else "NA"
+    detail = "；".join(absent + unknown + notes) + "。"
+    if status == "NA":
+        return _na(read, "产品审核表未定义本条范围内的型式试验或年度材质检测", (detail,) if notes else ())
+    if status == "PASS":
+        return _met(read, ("PGQP1只规定年度尺寸复核，且明确不是型式试验或年度材质检测，本条判通过：" if not tests else "") + detail)
+    if status == "UNABLE":
+        return _undecided(read, detail, key="product-tests", label="PGQP1产品审核项目")
+    return _failed(
+        read,
+        CP10_QUOTE,
+        detail,
+        points,
+        complete=bool(absent) and not unknown and not unstated,
+        key="product-tests",
+        requirement="PGQP1产品审核要求中定义的型式试验在控制计划同一行的“产品”“过程”或“产品/过程规格/公差”列中出现并分析",
+    )
 
 
 @clause("CP:11", title="图纸CPK特殊尺寸在控制计划频次中受SPC管控", formats=FORMATS, read=read_plan)
-def clause_11(read: PlanFacts) -> Verdict:
+def clause_11(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_11, read)
+
+
+def _check_11(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     state, reference, listed = read.drawing_inventory(scope, columns=("name", "specification", "cpk"))
     if state is False:
-        return ng(reference, None)
+        return _failed(read, CP11_MISSING_QUOTE, reference, [], complete=True, key="drawing-files", requirement="同批次提交同项目、同物料编号的图纸独立文件")
     rows = read.plan(scope)
     failures, unopened, examined = [], [], 0
     points = []
@@ -1778,6 +2155,8 @@ def clause_11(read: PlanFacts) -> Verdict:
                 written = _feature(feature.name, feature.specification)
                 points.append(
                     _observed(
+                        read,
+                        CP11_QUOTE,
                         f"drawing-item:{index}",
                         f"控制计划设图纸特性“{written}”的对应行，并在其“频率/频次”写明 SPC 管控（X-R 图／SPC／控制图）",
                         _unseen("控制计划中", feature.name, feature.specification),
@@ -1798,6 +2177,8 @@ def clause_11(read: PlanFacts) -> Verdict:
             frequency = read.spanned(pairs[0], "CP频率")
             points.append(
                 _observed(
+                    read,
+                    CP11_FREQUENCY_QUOTE,
                     f"frequency:{index}",
                     "对应行的“频率/频次”写明 SPC 管控（X-R 图／SPC／控制图）",
                     f"“{_said(feature.name)}”对应行的频率/频次" + (f"写“{_said(frequency)}”" if frequency.strip() else "空着"),
@@ -1808,18 +2189,30 @@ def clause_11(read: PlanFacts) -> Verdict:
         elif asserted is None:
             unopened.append(f"{label}对应控制计划{read.at(pairs[0], 'CP频率')}提及SPC，但未能确定当前是否使用")
     if failures:
-        return diagnosed(ng(f"图纸“{reference}”：" + "；".join(failures[:6]) + "。", None), *points, complete=not unopened and not read.facts.limitation)
+        return _failed(
+            read,
+            CP11_MISSING_QUOTE,
+            f"图纸“{reference}”：" + "；".join(failures[:6]) + "。",
+            points,
+            complete=not unopened and not read.facts.limitation,
+            key="drawing-items",
+            requirement="图纸中被标为特殊特性且有 CPK 检验要求的每一项尺寸在控制计划中有对应行，且对应行的“频率/频次”写明 SPC 管控",
+        )
     if unopened:
-        return unable("；".join(unopened[:6]) + "，须人工复核。", None)
-    return ok(f"图纸“{reference}”完整明细中{examined}项有CPK要求的特殊尺寸均有控制计划对应行，其频率/频次写明SPC管控。", None)
+        return _undecided(read, "；".join(unopened[:6]) + "，须人工复核。", key="drawing-items", label="图纸CPK特殊尺寸与控制计划对应行")
+    return _met(read, f"图纸“{reference}”完整明细中{examined}项有CPK要求的特殊尺寸均有控制计划对应行，其频率/频次写明SPC管控。")
 
 
 @clause("CP:12", title="独立图纸的特殊特性在控制计划按行覆盖", formats=FORMATS, read=read_plan)
-def clause_12(read: PlanFacts) -> Verdict:
+def clause_12(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_12, read)
+
+
+def _check_12(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     state, reference, listed = read.drawing_inventory(scope, columns=("name", "specification"))
     if state is False:
-        return ng(reference, None)
+        return _failed(read, CP12_MISSING_QUOTE, reference, [], complete=True, key="drawing-files", requirement="同批次提交同项目、同物料编号的图纸独立文件")
     rows = read.plan(scope)
     failures, unopened, examined = [], [], 0
     points = []
@@ -1842,6 +2235,8 @@ def clause_12(read: PlanFacts) -> Verdict:
                 written = _feature(feature.name, feature.specification)
                 points.append(
                     _observed(
+                        read,
+                        CP12_QUOTE,
                         f"drawing-item:{index}",
                         f"在控制计划“产品”“过程”或“产品/过程规格/公差”列写明图纸特殊特性“{written}”并分析",
                         _unseen("控制计划中", feature.name, feature.specification),
@@ -1853,41 +2248,55 @@ def clause_12(read: PlanFacts) -> Verdict:
         for row in pairs:
             read.at(row, "CP产品特性", "CP过程特性", "CP规格公差")
     if failures:
-        return diagnosed(ng(f"图纸“{reference}”：" + "；".join(failures[:6]) + "。", None), *points, complete=not unopened)
+        return _failed(
+            read,
+            CP12_MISSING_QUOTE,
+            f"图纸“{reference}”：" + "；".join(failures[:6]) + "。",
+            points,
+            complete=not unopened,
+            key="drawing-items",
+            requirement="图纸中所有被标记为特殊特性的尺寸与要求在控制计划的“产品”“过程”或“产品/过程规格/公差”列中出现并分析",
+        )
     if unopened:
-        return unable("；".join(unopened[:6]) + "，须人工复核。", None)
-    return ok(f"图纸“{reference}”完整明细中{examined}项特殊特性均在控制计划同一对应行写明。", None)
+        return _undecided(read, "；".join(unopened[:6]) + "，须人工复核。", key="drawing-items", label="图纸特殊特性与控制计划对应行")
+    return _met(read, f"图纸“{reference}”完整明细中{examined}项特殊特性均在控制计划同一对应行写明。")
 
 
 @clause("CP:13", title="PGQP1特性样本容量与抽样频率", formats=FORMATS, read=read_plan)
-def clause_13(read: PlanFacts) -> Verdict:
+def clause_13(read: PlanFacts) -> ClauseProof:
+    return _guarded(_check_13, read)
+
+
+def _check_13(read: PlanFacts) -> ClauseProof:
     scope = read.scope
     if not read.batch_files(_PGQP1):
-        return Verdict("NA", "不适用：同批次未提交采购件质量计划（PGQP1），本条无比对对象。", None)
+        return _na(read, "同批次未提交采购件质量计划（PGQP1），本条无比对对象")
     item, why = read.counterpart(scope, _PGQP1, "采购件质量计划（PGQP1）", pgqp1, read.part_number(scope))
+    # A missing or other-part PGQP1 is no failure of this clause: the supply request and the part mismatch are the package's, not repeated here.
     read.document_points.clear()
+    read.supply_defects.clear()
     if item is None:
-        return Verdict("NA", f"不适用：{why}，同批次没有本零件的PGQP1，本条无比对对象。", None)
+        return _na(read, f"{why}，同批次没有本零件的PGQP1，本条无比对对象")
     with read.reading(item, pgqp1.PDF_SPECS, tuple(sheet.canonical_name for sheet in pgqp1.DOCUMENT[0])):
         if not Table(scope).find_sheets("PGQP1", on_missing=Decision.IGNORE):
             if gap := read.facts.coverage_gap(item):
-                return unable(gap, None)
-            return Verdict("NA", "不适用：同批次采购件质量计划中没有PGQP1表，本条无比对对象。", None)
+                return _undecided(read, gap, key="coverage", label="PGQP1原件页面")
+            return _na(read, "同批次采购件质量计划中没有PGQP1表，本条无比对对象")
     requirements = read.pgqp1_sampling(scope, item)
     specified = [record for record in requirements if compact(record[-1]) not in _PLACEHOLDERS | {"未规定", "不要求", "无需", "notrequired"}]
     pg_gap = read.facts.coverage_gap(item)
     if pg_gap and not specified:
-        return unable(pg_gap, None)
+        return _undecided(read, pg_gap, key="coverage", label="PGQP1原件页面")
     if not specified:
-        return Verdict("NA", "不适用：PGQP1重要特性清单没有对任何特性规定样本容量或频率，本条无判定对象。", None)
+        return _na(read, "PGQP1重要特性清单没有对任何特性规定样本容量或频率，本条无判定对象")
     rows = read.plan(scope)
     columns = {id(row.sheet): read.sample_column(row.sheet) for row in rows if row.sheet is not None}
     unpaired: list[str] = []
     failed: list[str] = []
     open_: list[str] = []
-    points: list[DiagnosticPoint | None] = []
-    unpaired_points: list[DiagnosticPoint | None] = []
-    unresolved_points: list[DiagnosticPoint | None] = []
+    points: list[Violated | None] = []
+    unpaired_points: list[Violated | None] = []
+    unresolved_points: list[Undetermined] = []
     partial = False
     area = None
     for name, spec, where, spec_place, operands, text in specified:
@@ -1906,6 +2315,8 @@ def clause_13(read: PlanFacts) -> Verdict:
                 basis = "特性名和公差值都相同" if numeric else "特性名和文字验收要求都相同"
                 unpaired_points.append(
                     _observed(
+                        read,
+                        CP13_UNPAIRED_QUOTE,
                         occurrence("sample-pair", identity_sites),
                         f"控制计划设“{written}”的对应行（{basis}），样本容量和频率等于或严于PGQP1重要特性清单该行的过程控制要求（{_said(text, None)}）",
                         _unseen("控制计划中", name, spec) if numeric else f"控制计划中没有特性名和文字验收要求都与“{written}”相同的行",
@@ -2016,10 +2427,12 @@ def clause_13(read: PlanFacts) -> Verdict:
             }
             if len(matched) == 1:
                 for role, _reason, actual, observation in rejected:
-                    points.append(_observed(occurrence(f"sampling:{role}", (*ident, *expected)), wanted[role], observation, ident, expected, actual))
+                    points.append(_observed(read, CP13_QUOTE, occurrence(f"sampling:{role}", (*ident, *expected)), wanted[role], observation, ident, expected, actual))
             else:
                 points.append(
                     _observed(
+                        read,
+                        CP13_QUOTE,
                         occurrence("sampling", (*ident, *expected)),
                         f"“{written}”的对应行样本容量和频率等于或严于{required}",
                         f"控制计划{len(matched)}行“{written}”的抽样都不及PGQP1：" + "；".join(dict.fromkeys(observation for *_, observation in rejected)),
@@ -2045,14 +2458,17 @@ def clause_13(read: PlanFacts) -> Verdict:
             parts.append(f"{len(failed)}项控制计划的样本容量或频率不及PGQP1：{'、'.join(failed[:8])}{'等' if len(failed) > 8 else ''}")
         if open_:
             parts.append(f"另{len(open_)}项检查程序不能比较，需人工复核：{'、'.join(open_[:3])}")
-        return diagnosed(
-            ng(f"PGQP1规定样本容量或频率的特性共{len(specified)}项，" + "；".join(parts) + "。", None),
-            *points,
-            *unpaired_points,
-            *unresolved_points,
+        return _failed(
+            read,
+            CP13_QUOTE if failed else CP13_UNPAIRED_QUOTE,
+            f"PGQP1规定样本容量或频率的特性共{len(specified)}项，" + "；".join(parts) + "。",
+            [*points, *unpaired_points],
             complete=not open_ and not partial and not read.facts.limitation,
+            key="sampling",
+            requirement="控制计划针对 PGQP1 特性的样本容量与抽样频率等于或严于 PGQP1 的规定",
+            extra=unresolved_points,
         )
     if open_:
-        result = unable(f"PGQP1规定样本容量或频率的特性共{len(specified)}项，其中{len(open_)}项检查程序不能比较：{'、'.join(open_[:5])}，需人工复核。", None)
-        return diagnosed(result, *unresolved_points)
-    return Verdict("PASS", f"PGQP1规定样本容量或频率的{len(specified)}项特性，控制计划对应行的样本容量与频率都等于或严于PGQP1。", None)
+        reason = f"PGQP1规定样本容量或频率的特性共{len(specified)}项，其中{len(open_)}项检查程序不能比较：{'、'.join(open_[:5])}，需人工复核。"
+        return _proof(read, [*unresolved_points, _gap("sampling-open", "控制计划抽样口径", reason)])
+    return _met(read, f"PGQP1规定样本容量或频率的{len(specified)}项特性，控制计划对应行的样本容量与频率都等于或严于PGQP1。")

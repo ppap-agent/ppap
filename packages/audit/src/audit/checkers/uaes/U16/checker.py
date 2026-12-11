@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
-from dataclasses import replace
+from collections.abc import Callable, Iterable
 from functools import partial
 from itertools import groupby
 
@@ -35,30 +34,93 @@ from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
 from audit.checker_lib.uaes.resources import flowchart as flow_resources
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.checker_lib.uaes.visual import controlled_stamp, read_visual_fields
-from audit.clauses import Verdict, clause, ng, ok, unable
-from audit.contracts import EvidenceSource, UnreadPoint
+from audit.clauses import ClauseReadError, clause
+from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, GuardStop, Sheet, Table
-from audit.engine.rule_engine.context import unable as incomplete
-from audit.tools.audit_diagnostics import condition_failure, diagnosed, visual_witnesses
-from audit.tools.compare import all_of, any_of, compact, same_unique
+from audit.models import ExcelRange, FileSpan
+from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, RuleGap, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.tools.audit_diagnostics import visual_witnesses
+from audit.tools.compare import all_of, compact, same_unique
 from audit.tools.read import evidence_source
-from audit.tools.rules import require, rule_all
 from audit.tools.visual import is_present
 
+_KEY_RULE = "文件中有关键工序标记（K、K1…、★、◆，以及加粗、底色、虚框等任一形式）"
+_FEATURE_RULE = "产品特性/过程特性列中的关键、重要、特殊特性有符号标注"
+_MARK_LEGEND_RULE = "文件内有图例或注释，说明关键标识的含义"
+_OPERATION_RULE = "每一个有效工序行都须标注其过程分类符号，图形勾选、连线与代码列三种形式均可"
+_SYMBOL_LEGEND_RULE = "图内有图例，且图例覆盖所有已使用的符号"
+_CONSISTENCY_RULE = "同一活动类型在全图使用同一符号"
+_INSPECTION_RULE = "进货、过程、最终、巡检、自检等检验类活动以检验符号表达"
+_GRAPHICS_RULE = "工序活动以标准化图形符号表达，不能仅用纯文字框或文字列表"
+_STAMP_RULE = "过程流程图中必须包含受控章；没有受控章即不通过。"
+_UNREADABLE_STAMP_RULE = "存在疑似印章图形但章内文字或受控标识无法辨认的，按不通过处理并提示人工复核。"
+_NODE_RULE = "四类节点各须至少有一处对应工序或标注，缺任一类即不通过。"
 
-def _violation(code: str, requirement: str, reason: str, *required: EvidenceSource | None, observation: str, complete: bool = False) -> Verdict:
-    """An NG with its one point. ``reason`` says how the check went (for reports); ``observation`` only what the original
-    shows and ``requirement`` what it must show instead, the clause's own accepted forms named (for the supplier)."""
-    bound = sites(*required)
-    return diagnosed(ng(reason, None), condition_failure(point_id=occurrence(code, bound), requirement=requirement, observation=observation, sources=bound), complete=complete)
+
+def _sources(read: Chart) -> tuple[EvidenceSource, ...]:
+    return tuple(read.facts.reads.sources)
 
 
-def _all_failures(failures: list[Verdict], *, settled: bool) -> Verdict:
-    """Every item of a clause proved not met, said at once. Complete only when every failure is located and the
-    clause's other items were settled from what was read."""
-    reason = "；".join(failure.reason.rstrip("。") for failure in failures) + "。"
-    complete = settled and all(failure.diagnostic_complete for failure in failures)
-    return diagnosed(ng(reason, None), *(point for failure in failures for point in failure.diagnostic_points), complete=complete)
+def _gap(code: str, label: str, reason: str) -> Undetermined:
+    return Undetermined(gap=UnreadGap(point_id=code, scope_label=label, reason=reason))
+
+
+def _met(sources: tuple[EvidenceSource, ...], summary: str) -> Met | Undetermined:
+    if sources:
+        return Met(witnesses=sources, summary=summary)
+    return _gap("flow-unlocated", "流程图", "未取得可追溯的原件事实，需人工复核。")
+
+
+def _proof(read: Chart, *outcomes: PointOutcome, notes: Iterable[str] = ()) -> ClauseProof:
+    sources = _sources(read)
+    unique: list[PointOutcome] = []
+    used: set[str] = set()
+    for outcome in dict.fromkeys(outcomes):
+        if isinstance(outcome, (Violated, Undetermined)):
+            point = outcome.defect if isinstance(outcome, Violated) else outcome.gap
+            point_id = point.point_id
+            index = 2
+            while point_id in used:
+                point_id = f"{point.point_id}#{index}"
+                index += 1
+            if point_id != point.point_id:
+                suffix = point.model_copy(update={"point_id": point_id})
+                outcome = outcome.model_copy(update={"defect" if isinstance(outcome, Violated) else "gap": suffix})
+            used.add(point_id)
+        unique.append(outcome)
+    unread = tuple(outcome.gap for outcome in unique if isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap))
+    count = max(1, len(sources))
+    return ClauseProof(outcomes=tuple(unique), notes=tuple(text for text in notes if text), scope=ReadScope(total=count, checked=count, unread=unread, searched_sources=sources))
+
+
+def _violation(read: Chart, code: str, quote: str, requirement: str, observation: str, *required: EvidenceSource | None, fixed_id: bool = False) -> Violated:
+    sources = tuple(dict.fromkeys(source for source in required if source is not None)) or _sources(read)
+    if not sources:
+        sources = (EvidenceSource(file_version_id=read.doc.file_version_id, kind="structure", locator=FileSpan()),)
+    return Violated(
+        defect=ScopeDefect(
+            point_id=code if fixed_id else occurrence(code, sources),
+            requirement=requirement,
+            observation=observation,
+            rule_quote=quote,
+            scope=ReadScope(total=len(sources), checked=len(sources), searched_sources=sources),
+            sources=sources,
+        )
+    )
+
+
+def _inspection_gap(read: Chart, reason: str) -> Undetermined:
+    sources = _sources(read)
+    if not sources:
+        return _gap("inspection-activity", "检验活动", reason)
+    return Undetermined(
+        gap=RuleGap(
+            point_id="inspection-activity",
+            rule_quote="全图检索不到任何检验类活动的，属“是否应设检验工序”的工程有效性判断，移交客户裁定，不判不通过。",
+            question=reason,
+            sources=sources,
+        )
+    )
 
 
 # PFD:1, item by item, in the clause's own words.
@@ -137,20 +199,25 @@ def _lined(chart, rows, columns) -> bool:
     return any(chart.drawings_in((min(rows), column, max(rows), column), lines=True) for column in columns)
 
 
-def _unread_pages(read: Chart, numbers: list[int], scope: str, reason: str) -> Verdict:
-    sources = tuple(evidence_source(read.doc.file_version_id, {"kind": "pdf_page", "page": n}, "") for n in numbers)
-    read.facts.reads.include(sources)
-    return diagnosed(unable(reason, None), UnreadPoint(point_id="unread-pages", scope=scope, reason=reason, sources=sources), complete=True)
+def _unread_pages(read: Chart, numbers: list[int], scope: str, reason: str) -> ClauseProof:
+    pages = "、".join(map(str, numbers))
+    return _proof(read, _gap("unread-pages", scope, f"{reason}未读页：{pages}。"))
 
 
 @clause("PFD:1", title="关键工序标记、特性符号与图例", formats=FORMATS, read=TABLES)
-def require_marks_and_legend(read: Chart) -> Verdict:
+def require_marks_and_legend(read: Chart) -> ClauseProof:
     ctx = read.scope
     if pages := read.pictured_pages():
         return _unread_pages(read, pages, "关键工序标记、特性符号和图例", "流程图含扫描页，关键工序标记、特性符号和图例要看原页图形，全图关键标识未能核实，未对扫描页作图像识读。")
-    chart = read.chart(ctx)
-    marked = None if chart is None else chart.key_operation()
-    failures: list[Verdict] = []
+    try:
+        chart = read.chart(ctx)
+        marked = None if chart is None else chart.key_operation()
+    except GuardStop as stop:
+        if stop.decision != Decision.UNABLE:
+            raise
+        return _proof(read, _gap("key-mark-layout", "关键工序标记和特性栏", stop.message))
+    failures: list[Violated] = []
+    unread_features: list[Undetermined] = []
     if marked is False:
         inspected_cols = sorted({chart.step, *chart.lanes, chart.operation, *chart.identification})
         # Only the rows and columns read are cited, each contiguous run on its own, so an unread row or column between
@@ -169,21 +236,8 @@ def require_marks_and_legend(read: Chart) -> Verdict:
         read_cols = span + ("及" + "、".join(extras) if extras else "") + ("的文字中" if chart.pdf else "")
         # The graphic forms were read where key_operation looked: a PDF's one header page, a spreadsheet's whole-cell
         # styles (in-cell rich text, conditional formats and drawn lines were not).
-        styled = (
-            "表头所在页工序区的工序号和过程描述栏未见只用在部分工序上的加粗、底色或虚框"
-            if chart.pdf
-            else "工序号和过程描述栏的单元格样式（整格字体、填充、边框）中未见只用在部分工序上的加粗、底色或虚框"
-        )
         plain_style = ("表头所在页工序区的" if chart.pdf else "") + "工序号和过程描述栏也没有只用在部分工序上的加粗、底色或虚框"
-        failures.append(
-            _violation(
-                "key-operation",
-                KEY_OPERATION,
-                f"过程流程图“{chart.sheet.title}”工序行的{read_cols}未见 K、★、◆ 标记，{styled}，第1项不满足。",
-                *where,
-                observation=f"工序行的{read_cols}没有 K、★、◆ 标记，{plain_style}",
-            )
-        )
+        failures.append(_violation(read, "key-operation", _KEY_RULE, KEY_OPERATION, f"工序行的{read_cols}没有 K、★、◆ 标记，{plain_style}", *where))
     cells = [] if chart is None else read.cells(ctx)
     symbols: set[str] = set()
     legend_scope = []
@@ -216,15 +270,17 @@ def require_marks_and_legend(read: Chart) -> Verdict:
                     lane = () if at in feature_cols else (cell_site(read, chart.sheet, row, at),)
                     failures.append(
                         _violation(
+                            read,
                             "feature-classification",
+                            _FEATURE_RULE,
                             FEATURE_MARK,
-                            f"“{chart.sheet.title}”第{row}行{named}写有“{quoted}”，未见 CC、SC、YC、YS、★、◆ 类别符号；图例不能代替本行标注。",
+                            f"{named}写有“{quoted}”，没有 CC、SC、YC、YS、★、◆ 符号",
                             *(cell_site(read, chart.sheet, row, col) for col in feature_cols),
                             *lane,
-                            observation=f"{named}写有“{quoted}”，没有 CC、SC、YC、YS、★、◆ 符号",
                         )
                     )
                     continue
+                unread_features.append(_gap(f"feature-image:{row}", "特性符号", f"第{row}行特性栏的图形未核实。"))
             for column, symbol in marked_cells:
                 # After a proved failure a cite only adds evidence: an unmapped PDF cell must not turn the NG into UNABLE.
                 if failures:
@@ -245,9 +301,11 @@ def require_marks_and_legend(read: Chart) -> Verdict:
             others = f"同批{'；'.join(excluded)}，不据以核对特殊特性列是否漏标。" if excluded else ""
             counterparts = [kind for kind, found in (("控制计划", read.batch_files("控制计划")), ("图纸", drawings)) if found]
             if not counterparts and unresolved:
-                raise incomplete(f"过程流程图各工序行的特性栏均为空白；同批有未识别类型的原件，尚不能排除其中有本零件的图纸：{'、'.join(unresolved[:4])}，需人工复核。")
+                return _proof(
+                    read, _gap("related-drawings", "特性标记", f"过程流程图各工序行的特性栏均为空白；同批有未识别类型的原件，尚不能排除其中有本零件的图纸：{'、'.join(unresolved[:4])}，需人工复核。")
+                )
             if counterparts:
-                raise incomplete(f"过程流程图各工序行的特性栏均为空白；同批次有{'、'.join(counterparts)}，检查程序尚未读取其中是否确有特殊特性（若有即按漏标判不通过），需人工复核。")
+                return _proof(read, _gap("related-features", "特性标记", f"过程流程图各工序行的特性栏均为空白；同批次有{'、'.join(counterparts)}，尚未读取其中是否确有特殊特性，需人工复核。"))
     legend_cells = [
         (sheet, row, column, text)
         for sheet, row, column, text in legend_scope
@@ -261,20 +319,21 @@ def require_marks_and_legend(read: Chart) -> Verdict:
     if failures:
         # Only what the read itself proved is said; no further reading is asked for, so an item left open keeps the
         # diagnosis incomplete instead of growing the findings.
-        unmarked = any(failure.diagnostic_points and failure.diagnostic_points[0].point_id.startswith("feature-classification") for failure in failures)
+        unmarked = any(failure.defect.point_id.startswith("feature-classification") for failure in failures)
         proved = {"key_operation": marked is False, "characteristic_marks": unmarked}
-        return _all_failures(failures, settled=all(facts[name] is True or proved.get(name, False) for name in read.KEY_MARKS))
+        labels = {"key_operation": "关键工序标记", "characteristic_marks": "特性符号", "legend": "图例或注释"}
+        return _proof(read, *failures, *unread_features, *(_gap(name, labels[name], "发现缺陷后未继续核对。") for name in read.KEY_MARKS if facts[name] is not True and not proved.get(name, False)))
     if all_of(facts.values()) is not True:
         fields = {name: text for name, text in read.KEY_MARKS.items() if facts[name] is not True}
-        found = visual_requirements(read, fields, "关键工序、特性标记和标记定义", unreadable=None)
-        return replace(found, reason=found.reason + others) if others and found.status == "PASS" else found
+        found = visual_requirements(read, fields, "关键工序、特性标记和标记定义")
+        return found.model_copy(update={"notes": (*found.notes, others)}) if others and found.status == "PASS" else found
     sheet, row, column, text = legend_cells[0]
     read.cite(sheet, row, column)
-    return ok(f"工序有关键工序标记；特性列有符号{'、'.join(sorted(symbols))}；图例/注释“{text[:60]}”说明了标识含义。{others}", None)
+    return _proof(read, _met(_sources(read), f"工序有关键工序标记；特性列有符号{'、'.join(sorted(symbols))}；图例/注释“{text[:60]}”说明了标识含义。"), notes=(others,))
 
 
 @clause("PFD:2", title="图形符号规范性", formats=FORMATS, read=TABLES)
-def compare_symbols(read: Chart) -> Verdict:
+def compare_symbols(read: Chart) -> ClauseProof:
     ctx = read.scope
     if pages := read.pictured_pages():
         return _unread_pages(read, pages, "工序图形符号及检验活动", "流程图有扫描页，图形符号要看原页图形，不能从其余页面认定全图符号及检验活动，未对扫描页作图像识读。")
@@ -282,8 +341,8 @@ def compare_symbols(read: Chart) -> Verdict:
 
     sheets = Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE) if ctx.workbook is not None else []
     if not sheets:
-        return compare_page_observations(read) if read.doc.path.suffix.lower() == ".pdf" else unable("未定位含工序号与描述的表格，无法查全符号。", None)
-    outcomes: list[Verdict] = []
+        return compare_page_observations(read) if read.doc.path.suffix.lower() == ".pdf" else _proof(read, _gap("flow-table", "工序表", "未定位含工序号与描述的表格，无法查全符号。"))
+    outcomes: list[PointOutcome] = []
     charts = []
     symbol_locations: dict[str, list[EvidenceSource | None]] = {}
     names: dict[str, set[str]] = {}
@@ -302,10 +361,10 @@ def compare_symbols(read: Chart) -> Verdict:
         except GuardStop as stop:
             if stop.decision != Decision.UNABLE:
                 raise
-            outcomes.append(unable(stop.message, None))
+            outcomes.append(_gap("flow-table", "工序表", stop.message))
     conflicts = {key for key, labels in (*names.items(), *code_glyphs.items()) if len(labels) > 1}
     if conflicts:
-        outcomes.append(unable(f"同一原件图例对{'、'.join(sorted(conflicts))}有不同定义，不能任意选一种。", None))
+        outcomes.append(_gap("legend-conflict", "图例", f"同一原件图例对{'、'.join(sorted(conflicts))}有不同定义，不能任意选一种。"))
     legend = {key: next(iter(labels)) for key, labels in names.items() if key not in conflicts}
     any_inspections = False
     uses: list[tuple[str, str, str, Callable[[], tuple[EvidenceSource | None, ...]]]] = []
@@ -314,7 +373,7 @@ def compare_symbols(read: Chart) -> Verdict:
 
     # Every sheet is compared first; the other files are read for integrated test stations only when no sheet proved a
     # failure, so a failure on a later sheet is not found after those reads.
-    finishes: list[Callable[[bool], Verdict]] = []
+    finishes: list[Callable[[bool], list[PointOutcome]]] = []
     proved = False
     for chart in charts:
         try:
@@ -324,27 +383,27 @@ def compare_symbols(read: Chart) -> Verdict:
         except GuardStop as stop:
             if stop.decision != Decision.UNABLE:
                 raise
-            outcomes.append(unable(stop.message, None))
+            outcomes.append(_gap("flow-table", "工序表", stop.message))
         any_inspections |= any(_INTEGRATED.search(op.description) or re.search(flow_resources.INSPECTION_ACTIVITY, op.description, re.I) for op in chart.operations)
     for finish in finishes:
         try:
-            outcomes.append(finish(proved))
+            outcomes.extend(finish(proved))
         except GuardStop as stop:
             if stop.decision != Decision.UNABLE:
                 raise
-            outcomes.append(unable(stop.message, None))
-    outcomes.extend(symbol_consistency(uses, table=True))
+            outcomes.append(_gap("flow-table", "工序表", stop.message))
+    outcomes.extend(symbol_consistency(read, uses, table=True))
     # Only the operation descriptions were matched for inspection words, and only when every flow sheet was read.
     if not any_inspections and len(charts) == len(sheets):
-        outcomes.append(unable("各工序过程描述中未认出检验类活动（检验、巡检、自检等字样），是否应设检验工序须请客户确认。", None))
-    result = rule_all(*outcomes)
+        outcomes.append(_inspection_gap(read, "各工序过程描述中未认出检验类活动（检验、巡检、自检等字样），是否应设检验工序须请客户确认。"))
+    result = _proof(read, *outcomes)
     if result.status == "UNABLE" and read.doc.path.suffix.lower() == ".pdf":
         # The native table lost drawings or did not locate the source. Compare page-level facts instead.
         return compare_page_observations(read)
     return result
 
 
-def symbol_consistency(uses: list[tuple[str, str, str, Callable[[], tuple[EvidenceSource | None, ...]]]], *, table: bool = False) -> list[Verdict]:
+def symbol_consistency(read: Chart, uses: list[tuple[str, str, str, Callable[[], tuple[EvidenceSource | None, ...]]]], *, table: bool = False) -> list[PointOutcome]:
     """Compare actual activity operands, not merely similar words in the legend. In a table the category is the heading of
     the lane a symbol stands in, not a reading of the operation itself; the lanes right of the description are not read,
     so the finding is not the whole diagnosis."""
@@ -358,30 +417,22 @@ def symbol_consistency(uses: list[tuple[str, str, str, Callable[[], tuple[Eviden
         if category:
             categories.setdefault(category, set()).add(glyph)
         definitions.setdefault(definition, set()).add((category, glyph))
-    outcomes = []
+    outcomes: list[PointOutcome] = []
     for name, marks in categories.items():
         if len(marks) <= 1:
             continue
-        # One original-backed use per distinct conflicting glyph suffices; an absent origin stays unlocated.
         sources = tuple(src for glyph in sorted(marks) for src in next(entry[3] for entry in uses if entry[0] == name and entry[2] == glyph)())
-        said = f"“{name}”栏中的工序用了不同符号：{'、'.join(sorted(marks))}" if table else f"“{name}”类活动用了不同符号：{'、'.join(sorted(marks))}"
-        outcomes.append(
-            _violation(
-                f"activity-symbol:{name}",
-                SAME_SYMBOL,
-                f"{said}。" if table else f"实际工序的活动类别同为“{name}”，但使用不同符号：{'、'.join(sorted(marks))}。",
-                *sources,
-                observation=said,
-                complete=not table,
-            )
-        )
+        said = f"“{name}”栏中的工序用了不同符号：{'、'.join(sorted(marks))}" if table else f"实际工序的活动类别同为“{name}”，但使用不同符号：{'、'.join(sorted(marks))}"
+        outcomes.append(_violation(read, f"activity-symbol:{name}", _CONSISTENCY_RULE, SAME_SYMBOL, said, *sources))
+        if table or not sites(*sources):
+            outcomes.append(_gap(f"activity-scope:{name}", "符号使用范围", "仅核对已读的活动分类和符号位置。"))
     for definition, pairs in definitions.items():
         if len({glyph for _, glyph in pairs}) > 1 and any(not category for category, _ in pairs):
-            outcomes.append(unable(f"不同符号的图例都写“{definition}”，但未能从工序本身确认活动类别相同，不能据此判符号混用。", None))
+            outcomes.append(_gap(f"activity-type:{definition}", "工序活动类别", f"不同符号的图例都写“{definition}”，但未能从工序本身确认活动类别相同，不能据此判符号混用。"))
     return outcomes
 
 
-def compare_page_observations(read: Chart) -> Verdict:
+def compare_page_observations(read: Chart) -> ClauseProof:
     """Use the independently located legend, then compare individual observed operations in code."""
     native = read.native_symbols()
     pages = []
@@ -412,10 +463,10 @@ def compare_page_observations(read: Chart) -> Verdict:
     legend: dict[str, set[tuple[str, str]]] = {}
     legend_sites: dict[str, list[EvidenceSource | None]] = {}
     controlled = any(controlled_reference(w.quote) for p, _ in pages if p is not None for w in p.standard_references)
-    outcomes = []
+    outcomes: list[PointOutcome] = []
     for page, where in pages:
         if page is None or not page.operations_fully_examined or not page.legend_fully_examined:
-            outcomes.append(unable(f"{where}的工序或图例未核全。", None))
+            outcomes.append(_gap("page-coverage", "工序或图例", f"{where}的工序或图例未核全。"))
         if page is not None:
             for entry in page.legend:
                 legend.setdefault(entry.mark, set()).add((entry.activity.strip(), entry.glyph))
@@ -428,18 +479,19 @@ def compare_page_observations(read: Chart) -> Verdict:
         for op in page.operations if page else ():
             loc = f"{where}工序{op.step}“{op.description}”"
             if not op.step or not op.description or not op.marks_fully_examined:
-                outcomes.append(unable(f"{loc}的工序身份或分类符号未读全。", None))
+                outcomes.append(_gap("operation-identity", "工序身份或分类符号", f"{loc}的工序身份或分类符号未读全。"))
                 continue
             if op.form == "unknown":
-                outcomes.append(unable(f"{loc}分类标记的载体未读清。", None))
+                outcomes.append(_gap("operation-form", "分类标记", f"{loc}分类标记的载体未读清。"))
                 continue
             if op.form == "plain_text" or not op.marks:
                 # A tick or a line read with no symbol behind it is said as read, not as no mark at all.
                 ticked = op.form in ("checked_lane", "linked_lane")
                 said = "本工序有勾选或连线，但看不出所勾或所连的分类符号" if ticked else "本工序没有过程分类符号"
-                unmarked = f"{loc}{said}。" if ticked else f"{loc}经图像识读，分类区域未见过程分类符号。"
-                # A tick or line is an accepted form: with its symbol unread, nothing is located for the supplier to fix.
-                outcomes.append(_violation(f"operation-symbol:{op.step}", OPERATION_SYMBOL, unmarked, None if ticked else op._site, observation=said, complete=not ticked))
+                if ticked:
+                    outcomes.append(_gap(f"tick-symbol:{op.step}", "勾选或连线所指的分类符号", f"{loc}{said}。"))
+                if not ticked or op._site is not None:
+                    outcomes.append(_violation(read, f"operation-symbol:{op.step}", _OPERATION_RULE, OPERATION_SYMBOL, f"{loc}{said}（图像识读）。", op._site))
                 continue
             names = set()
             for symbol in dict.fromkeys(op.marks):
@@ -448,24 +500,30 @@ def compare_page_observations(read: Chart) -> Verdict:
                     if not meanings and legend_complete:
                         regions = sites(*(p._legend_scope if p else None for p, _ in pages))
                         read.facts.reads.include(regions)
-                        bound = sites(op._site, *regions) if regions else ()
                         outcomes.append(
                             _violation(
+                                read,
                                 f"undefined-symbol:{symbol}:{op.step}",
+                                _SYMBOL_LEGEND_RULE,
                                 LEGEND_COVERS,
                                 f"{loc}标注的“{symbol}”在已读图例中未见定义。",
-                                *bound,
-                                observation=f"图例中没有“{symbol}”的定义",
+                                op._site,
+                                *regions,
+                                *(source for listed in legend_sites.values() for source in listed),
                             )
                         )
+                        reason = f"{loc}的符号含义未确定，未与活动类型作比较。"
+                        if not regions:
+                            reason += "图例读取没有与原页区域绑定。"
+                        outcomes.append(_gap(f"undefined-use:{symbol}:{op.step}", "符号含义及活动类别", reason))
                     else:
-                        outcomes.append(unable(f"{loc}的“{symbol}”没有唯一可读的图例定义。", None))
+                        outcomes.append(_gap(f"symbol-meaning:{symbol}:{op.step}", "符号含义", f"{loc}的“{symbol}”没有唯一可读的图例定义。"))
                     continue
                 name, shape = next(iter(meanings))
                 effective = shape or symbol
                 # A self-defined graphic, used uniformly with a complete legend, is standardized too; a bare code is not a graphic.
                 if not graphical_mark(effective) and not controlled:
-                    outcomes.append(unable(f"{loc}未取得自定义编码“{symbol}”对应的图形或供应商受控标准声明。", None))
+                    outcomes.append(_gap(f"code-graphic:{symbol}:{op.step}", "编码对应的图形或标准", f"{loc}未取得自定义编码“{symbol}”对应的图形或供应商受控标准声明。"))
                 names.add(name)
                 category = op.activity_label.strip()
                 uses.append((category if category in op.quote and len(op.marks) == 1 else "", name, effective, partial(tuple, (op._site, *legend_sites.get(symbol, (None,))))))
@@ -477,30 +535,30 @@ def compare_page_observations(read: Chart) -> Verdict:
                         # An integrated test station drawn with the processing symbol is not "未用检验符号" (item 4).
                         stations.append(f"{loc}为集成式测试工位，以加工符号表达，不视为未用检验符号；该工位归加工还是检验，建议客户书面确认。")
                     elif is_integrated or not legend_complete or len(names) != len(set(op.marks)):
-                        outcomes.append(unable(f"{loc}未核实检验归类或三份文件的工位对应关系。", None))
+                        outcomes.append(_gap(f"inspection-type:{op.step}", "检验归类", f"{loc}未核实检验归类或三份文件的工位对应关系。"))
                     else:
                         outcomes.append(
                             _violation(
+                                read,
                                 f"inspection-symbol:{op.step}",
+                                _INSPECTION_RULE,
                                 INSPECTION_SYMBOL,
-                                f"{loc}经图像识读，未见使用图例中的检验符号。",
+                                f"{loc}用的是图例中含义为{'、'.join(f'“{name}”' for name in sorted(names))}的符号（图像识读）",
                                 op._site,
                                 *(source for mark in op.marks for source in legend_sites.get(mark, (None,))),
-                                observation=f"检验活动用的是图例中含义为{'、'.join(f'“{name}”' for name in sorted(names))}的符号",
-                                complete=True,
                             )
                         )
-    outcomes.extend(symbol_consistency(uses))
-    if not inspected and not stopped:
-        outcomes.append(unable("未定位到已知的检验活动，是否应设检验工序须客户确认。", None))
-    # The reminder speaks of the pages read only; after a stop it is not given at all.
-    reminder = "".join(stations) + ("" if controlled or stopped else STANDARD_REMINDER)
-    if not outcomes:
-        return ok(f"已按原页逐工序比较全部分类符号及其图例，检验活动使用检验符号。{reminder}（目视取证，请人工复核。）", None)
-    result = rule_all(*outcomes)
+    outcomes.extend(symbol_consistency(read, uses))
     if stopped:
-        result = replace(result, diagnostic_complete=False)
-    return replace(result, reason=result.reason + reminder) if reminder and result.status != "UNABLE" else result
+        outcomes.append(_gap("later-pages", "后续工序和图例", "发现漏标后未继续作图像识读。"))
+    elif not inspected:
+        coverage = all(page is not None and page.operations_fully_examined for page, _ in pages)
+        if coverage:
+            outcomes.append(_inspection_gap(read, "未定位到已知的检验活动，是否应设检验工序须客户确认。"))
+    if not outcomes:
+        outcomes.append(_met(_sources(read), "已按原页逐工序比较全部分类符号及其图例，检验活动使用检验符号。（目视取证，请人工复核。）"))
+    reminder = "" if controlled or stopped or any(isinstance(outcome, Undetermined) for outcome in outcomes) else STANDARD_REMINDER
+    return _proof(read, *outcomes, notes=(*stations, reminder))
 
 
 # Only the parts read were searched for a controlled standard: the reminder says so and does not call the symbols self-defined.
@@ -510,7 +568,7 @@ STANDARD_REMINDER = "提醒：已读部分未见所依据的受控制图标准�
 _PROCESSING = r"加工|制造|操作|process|manufactur|operation"
 
 
-def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplete_legend, controlled_standard, symbol_locations) -> tuple[bool, Callable[[bool], Verdict]]:
+def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplete_legend, controlled_standard, symbol_locations) -> tuple[bool, Callable[[bool], list[PointOutcome]]]:
     """Every operation and symbol of the chart, compared with the legend already read: each failure is its own point,
     so the supplier fixes all in one round; the diagnosis is complete only when nothing was left open. Returns whether
     this sheet proved a failure, and the step that settles its integrated test stations once every sheet is compared
@@ -518,7 +576,7 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
     ctx = read.scope
     links: list[str] = []
     gaps: list[str] = []
-    failures: list[Verdict] = []
+    failures: list[Violated] = []
     labelled = []
 
     def cite(sheet, row, column):
@@ -539,15 +597,16 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
             said = f"{lanes}单元格中没有过程分类符号" if lined_here else f"{lanes}没有过程分类符号"
             failures.append(
                 _violation(
+                    read,
                     "operation-symbol",
+                    _OPERATION_RULE,
                     OPERATION_SYMBOL,
-                    f"{where}的{said}{'，栏内连线未作分类识读' if lined_here else ''}（单元格及图形解析，请人工复核）。",
+                    f"本工序的{said}",
                     cell_site(read, chart.sheet, op.rows[0], chart.operation),
                     *(examined_range(read, chart.sheet, min(op.rows), col, max(op.rows), col) for col in chart.lanes),
-                    # Only this operation's rows of the lanes were read: the observation says so.
-                    observation=f"本工序的{said}",
                 )
             )
+            gaps.append(f"{where}发现漏标，其他载体和该工序的符号含义未核对。")
             continue
         gaps.append(f"{where}的符号区域未读全")
 
@@ -575,17 +634,8 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
         # What the code columns hold is quoted as read: a glyph written there is no "code".
         values = "、".join(f"“{symbol}”" for symbol in dict.fromkeys(symbol for op, _ in labelled for symbol in op.symbols))
         said = f"{written}只写了{values}{graphic}"
-        failures.append(
-            _violation(
-                "classification-graphics",
-                GRAPHIC_SYMBOLS,
-                f"{said}{'，栏内连线未作分类识读' if lined else ''}，第1项不满足。",
-                *lanes_read,
-                observation=said,
-            )
-        )
-        # As a text list the chart has failed item 1 as a whole; its codes are not compared with a legend the legend
-        # reader cannot hold (it reads graphic definitions only), nor are inspection codes told apart.
+        failures.append(_violation(read, "classification-graphics", _GRAPHICS_RULE, GRAPHIC_SYMBOLS, said, *lanes_read))
+        gaps.append("仅核对已读分类栏的图形，未继续核对这些代码的图例和检验含义。")
         labelled = []
     activity = flow_resources
     inspections = {symbol for symbol, name in legend.items() if re.search(activity.INSPECTION_NAME, name, re.I)}
@@ -604,22 +654,18 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
             causes = ["单元格中未定位图例" if not incomplete_legend else "未取得可用的符号图例"]
             causes += ["图片或图形仍未辨识"] if pictures else []
             causes += ["有流程图工作表或图例未读全，图例是否存在未核实"] if incomplete_legend else []
-            missing_legend = unable("，".join(causes) + "，需人工复核。", None)
-            settled = rule_all(*failures, missing_legend) if failures else missing_legend
-            return bool(failures), lambda _proved: settled
-        # The legend reader holds two written forms only: a legend written otherwise is not read, so the sheet cannot
-        # witness "no legend" and the point is not located.
-        # Cells beyond the read extent were not scanned for a legend: only the extent read is named.
+            missing_legend = _gap("legend-coverage", "符号图例", "，".join(causes) + "，需人工复核。")
+            return bool(failures), lambda _proved: [*failures, missing_legend, *(_gap("symbol-scope", "分类符号", reason) for reason in gaps)]
+        # Scope the finding to the cells and the legend forms that the reader checked.
         rows, columns = chart.extent()
         extent = "" if (rows, columns) == (chart.sheet.ws.max_row, chart.sheet.ws.max_column) else f"前{WHOLE_SHEET_ROWS}行、前{WHOLE_SHEET_COLS}列内"
         # A PDF has no sheet or cells: its converted table holds no text printed outside the table grid, which was not read.
         if chart.pdf:
             read_cells = f"原件转换出的表格{extent}工序行以外未读到符号图例（表格外印刷的文字未读）"
-            method = "转换表格文字解析"
         else:
             read_cells = f"流程图工作表“{chart.sheet.title}”{extent}工序行以外的单元格中未读到符号图例"
-            method = "单元格及图形解析"
-        failures.append(_violation("symbol-legend", LEGEND_COVERS, f"{read_cells}（{method}，请人工复核）。", None, observation="工序行以外没有符号图例"))
+        failures.append(_violation(read, "symbol-legend", _SYMBOL_LEGEND_RULE, LEGEND_COVERS, read_cells))
+        gaps.append("图例读取仅支持两个文字形式，其他形式和未读范围需人工复核。")
         labelled = []
     for op, where in labelled:
         undefined = set(op.symbols) - legend.keys()
@@ -627,18 +673,20 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
             gaps.append(f"{where}的符号在已读图例内未定义，但图例未读全")
             continue
         if undefined:
-            failures.append(
-                _violation(
-                    "undefined-symbol",
-                    LEGEND_COVERS,
-                    f"{where}用了符号{'、'.join(sorted(undefined))}，已读到的图例中未见其定义（单元格及图形解析，请人工复核）。",
-                    *(examined_range(read, chart.sheet, min(op.rows), col, max(op.rows), col) for col, mark in op.marks if mark in undefined),
-                    # A definition the legend reader cannot hold is not "undefined": the point is not located.
-                    None,
-                    # Items 3 and 4 of this operation are left unchecked: the finding is not the whole diagnosis.
-                    observation=f"用了符号{'、'.join(f'“{mark}”' for mark in sorted(undefined))}，图例中没有它们的定义",
+            for symbol in sorted(undefined):
+                sources = tuple(cell_site(read, chart.sheet, op.rows[0], col) for col, mark in op.marks if mark == symbol)
+                failures.append(
+                    _violation(
+                        read,
+                        f"undefined-symbol:{symbol}",
+                        _SYMBOL_LEGEND_RULE,
+                        LEGEND_COVERS,
+                        f"{where}用了符号“{symbol}”，已读到的图例中未见其定义",
+                        *sources,
+                        *(source for listed in symbol_locations.values() for source in listed),
+                    )
                 )
-            )
+            gaps.append(f"{where}的图例读取仅支持两个文字形式，该符号的活动含义仍待核实。")
             continue
         for column, symbol in op.marks:
             cite(chart.sheet, op.rows[0], column)
@@ -677,25 +725,22 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
             lanes = _lanes_named(chart, [col for col, _ in op.marks])
             failures.append(
                 _violation(
+                    read,
                     "inspection-symbol",
+                    _INSPECTION_RULE,
                     INSPECTION_SYMBOL,
-                    f"{where}的{lanes}未用图例中的检验符号（实际{'、'.join(op.symbols)}；单元格及图形解析，请人工复核）。",
+                    f"本工序{lanes}标的是图例中含义为{'、'.join(f'“{legend[symbol].strip()}”' for symbol in dict.fromkeys(op.symbols))}的符号",
                     cell_site(read, chart.sheet, op.rows[0], chart.operation),
                     *(examined_range(read, chart.sheet, min(op.rows), col, max(op.rows), col) for col, _ in op.marks),
                     *(source for glyph in op.symbols for source in symbol_locations.get(glyph, (None,))),
-                    observation=f"本工序{lanes}标的是图例中含义为{'、'.join(f'“{legend[symbol].strip()}”' for symbol in dict.fromkeys(op.symbols))}的符号",
                 )
             )
 
-    def finish(proved: bool) -> Verdict:
-        # An integrated station drawn otherwise passes only when the three files correspond. Read them after inspecting
-        # every station of every sheet, so their availability cannot erase a proved defect elsewhere. With a defect
-        # already proved, the other files are not read: the stations stay unsettled and the diagnosis says it is
-        # incomplete. A symbol conflict among the uses of all sheets is proved too: the other files are not read for it.
-        conflict = bool(integrated) and any(outcome.status == "NG" for outcome in symbol_consistency(uses, table=True))
+    def finish(proved: bool) -> list[PointOutcome]:
+        # A proved defect in any sheet takes precedence over reading peers for an unresolved station.
+        conflict = bool(integrated) and any(isinstance(outcome, Violated) for outcome in symbol_consistency(read, uses, table=True))
         pending = bool((failures or proved or conflict) and integrated)
-        if pending and not failures:
-            # Proved on another sheet only: this sheet's stations stay open rather than pass.
+        if pending:
             gaps.extend(f"{where}的集成式测试工位未与PFMEA、控制计划核对" for _op, where in integrated)
         for op, where in [] if pending else integrated:
             cite(chart.sheet, op.rows[0], chart.operation)
@@ -710,24 +755,25 @@ def native_symbol_requirements(read, chart, legend, code_glyphs, uses, incomplet
                 (("潜在过程失效模式及后果分析", "PFMEA", False), ("控制计划", "控制计划", False)),
             )
             (links if complete else gaps).append(f"{where}：{notes}")
-        rest = require(
-            None if gaps else True,
-            passed=f"{_lanes_named(chart, chart.lanes)}的符号均有图例定义，检验活动已核对。"
-            + "".join(f"{link}。" for link in links)
-            + ("" if controlled_standard else STANDARD_REMINDER)
-            + "（单元格及图形解析，请人工复核。）",
-            failed="已核实活动符号不符合原件图例。",
-            unknown="；".join(gaps[:5]) + "；未据此判不通过，请人工复核。",
-        )
-        if pending:
-            return replace(rule_all(*failures, rest), diagnostic_complete=False)
-        return rule_all(*failures, rest) if failures else rest
+        if failures and not gaps:
+            gaps.append("分类栏以外的位置未按符号或图例核对。")
+        if gaps:
+            return [*failures, *(_gap("symbol-scope", "分类符号", reason) for reason in gaps)]
+        return [
+            _met(
+                _sources(read),
+                f"{_lanes_named(chart, chart.lanes)}的符号均有图例定义，检验活动已核对。"
+                + "".join(f"{link}。" for link in links)
+                + ("" if controlled_standard else STANDARD_REMINDER)
+                + "（单元格及图形解析，请人工复核。）",
+            )
+        ]
 
     return bool(failures), finish
 
 
 @clause("PFD:3", title="受控章", formats=FORMATS, read=NATIVE_PAGES)
-def require_imprint(read: Chart) -> Verdict:
+def require_imprint(read: Chart) -> ClauseProof:
     ctx = read.scope
     from audit.checker_lib.uaes.flowchart import carries_pictures
 
@@ -746,34 +792,33 @@ def require_imprint(read: Chart) -> Verdict:
     # A stamp is a picture or the words "受控"; a spreadsheet with neither has none.
     if not pictures and not read.mentions_controlled(ctx):
         ranges: list[EvidenceSource | None] = []
-        searched = "单元格"
+        truncated = False
         for ws in ctx.workbook.worksheets if ctx.workbook else ():
             sheet = Sheet(ctx, ws)
             rows, cols = sheet_extent(sheet)
-            if (rows, cols) != (ws.max_row, ws.max_column):
-                # Cells beyond the read extent were not searched: neither cited nor said searched.
-                ranges, searched = [], READ_EXTENT
-                break
+            truncated |= (rows, cols) != (ws.max_row, ws.max_column)
             ranges.append(examined_range(read, sheet, 1, 1, rows, cols))
-        return _violation(
-            "controlled-stamp",
-            CONTROLLED_STAMP,
-            f"原件未见嵌入图片（查了媒体、图片库和页眉页脚），{searched}中未见“受控”字样。",
-            *ranges,
-            # Only cells and embedded pictures were looked at, not the drawing layer: said of those, never "no stamp".
-            observation=f"{'单元格' if searched == '单元格' else searched}里没有“受控”字样，文件里也没有图片",
-        )
-    # U16:3: "如果无法辨识则不通过，但判定依据需提醒用户进行人工复核".
+        searched = READ_EXTENT if truncated else "单元格"
+        defect = _violation(read, "controlled-stamp", _STAMP_RULE, CONTROLLED_STAMP, f"{searched}里没有“受控”字样，文件里也没有图片", *ranges)
+        reason = "表格超出已读行列，其他位置的受控标识尚未核对。" if truncated else "单元格及嵌入图片以外的位置未核对。"
+        return _proof(read, defect, _gap("stamp-extent", "受控章其他位置", reason))
+
     result = controlled_stamp(read.doc, read.target, read.facts.reads, unreadable_fails=True)
+    if result.status == "ERR":
+        raise ClauseReadError(result.reason, result.evidence, priority="P1")
+    if result.status == "PASS":
+        # The placed EMF text comes from the embedded image, even though its anchor is a cell range.
+        sources = tuple(source.model_copy(update={"kind": "visual"}) if isinstance(source.locator, ExcelRange) else source for source in _sources(read))
+        read.facts.reads.sources[:] = sources
+        return _proof(read, _met(sources, result.reason))
     if result.status != "NG":
-        return result
-    # "Unreadable by the reader" is neither a located imprint nor an established absence: no point is located.
+        return _proof(read, _gap("stamp-unconfirmed", "受控章", result.reason))
     if "无法辨识" in result.reason:
-        return replace(result, reason="图像识读未能看清原件上是否有受控章及章内文字，按无法辨识判不通过，请人工复核。")
+        reason = "图像识读未能看清原件上是否有受控章及章内文字，按无法辨识判不通过，请人工复核。"
+        defect = _violation(read, "unreadable-imprint", _UNREADABLE_STAMP_RULE, CONTROLLED_STAMP, reason, *_sources(read), fixed_id=True)
+        return _proof(read, defect, _gap("imprint-text", "章内文字或受控标识", "图像识读未辨认章内文字。"))
     negative = visual_witnesses(read.facts.reads, "controlled_stamp", False)
-    point = condition_failure(point_id="controlled-stamp", requirement=CONTROLLED_STAMP, observation=NO_STAMP, sources=negative)
-    # The rendering covers the print areas only: the reason says what the image reading saw, not the whole original.
-    return diagnosed(replace(result, reason=f"{NO_STAMP}（原件图像目视识读，请对照原件核实）。"), point, complete=True)
+    return _proof(read, _violation(read, "controlled-stamp", _STAMP_RULE, CONTROLLED_STAMP, f"{NO_STAMP}（原件图像目视识读，请对照原件核实）", *negative))
 
 
 # PFD:4: wording that names a node without stating it (a question, an example, a plan, a rate), and wording that denies it.
@@ -794,7 +839,7 @@ def _naming(read: Chart, node: str, phrase: str, operation: bool) -> str | None:
 
 
 @clause("PFD:4", title="四类核心控制节点", formats=FORMATS, read=TABLES)
-def cover_groups(read: Chart) -> Verdict:
+def cover_groups(read: Chart) -> ClauseProof:
     ctx = read.scope
     pdf = str(read.doc.path).lower().endswith(".pdf")
     if pdf and (pages := read.unread_pages()):
@@ -807,18 +852,39 @@ def cover_groups(read: Chart) -> Verdict:
     operation_areas: list[tuple[Sheet, int, int, int, int]] = []
     # Flow sheets whose operation table was left open (UNABLE): their rows were read as cells only, which the wording says.
     unlocated: list[str] = []
+    invalid_tables: list[Violated] = []
     for sheet in Table(ctx).find_sheets("过程流程图", on_missing=Decision.IGNORE) if ctx.workbook is not None else []:
+        height, width = sheet_extent(sheet)
         try:
             section = sheet.section("流程区")
             column = section.column("过程描述").header_col
+            step_column = section.column("工序号").header_col
         except GuardStop as stop:
-            if stop.decision != Decision.UNABLE:
+            if stop.decision == Decision.UNABLE:
+                unlocated.append(f"“{sheet.title}”")
+                continue
+            if stop.decision != Decision.NG:
                 raise
+            invalid_tables.append(
+                _violation(
+                    read,
+                    "flow-section",
+                    _NODE_RULE,
+                    "在流程图列明控制节点及对应工序或标注",
+                    stop.message,
+                    examined_range(read, sheet, 1, 1, height, width) if not pdf else None,
+                )
+            )
+            unlocated.append(f"“{sheet.title}”")
+            continue
+        if section.resolved.header_row > height or max(column, step_column) > width:
             unlocated.append(f"“{sheet.title}”")
             continue
         located = True
         operation_rows = []
         for row in section.rows("工序号", "过程描述"):
+            if row.row_index > height:
+                break
             step, desc = _text(row.value("工序号")), _text(row.value("过程描述"))
             # Only rows numbered with digits are read as operations; other rows count as cells, which the wording says.
             if not desc or not re.fullmatch(r"[\d.\s/、,，-]+", step):
@@ -828,7 +894,6 @@ def cover_groups(read: Chart) -> Verdict:
             places.append((loc, desc, True))
             operation_rows.append(row.row_index)
         if operation_rows:
-            step_column = section.column("工序号").header_col
             operation_areas.append((sheet, min(operation_rows), min(step_column, column), max(operation_rows), max(step_column, column)))
     for sheet, row, col, text in read.cells(ctx):  # type: ignore[assignment]
         loc = f"“{sheet.title}”第{row}行第{col}列"
@@ -850,7 +915,7 @@ def cover_groups(read: Chart) -> Verdict:
         cells_at[loc] = source
         places.append((loc, annotation, explicit_node))
     if not places:
-        raise incomplete("过程流程图未能读出任何工序或文字，需人工复核。")
+        return _proof(read, *invalid_tables, _gap("flow-text", "控制节点", "过程流程图未能读出任何工序或文字，需人工复核。"))
     witnessed: dict[str, str] = {}
     for node in NODES:
         for loc, raw, operation in places:
@@ -872,101 +937,77 @@ def cover_groups(read: Chart) -> Verdict:
     if missing == ["异常处理"] and drawings.witness:
         witnessed["异常处理"] = "异常处理" + drawings.witness
         missing.clear()
-    # Each category requires a witness somewhere. Only full coverage can turn
-    # a missing witness into confirmed absence; otherwise the category is open.
-    coverage = all_of(True if node in witnessed else False if drawings.reviewed_scope else None for node in NODES)
     leads = [f"{loc}“{raw[:65]}”" for loc, raw, _ in sorted(places, key=lambda entry: not entry[0].startswith("第")) if re.search(r"分选|sorting", raw, re.I)]
     clue = f"；原件有{leads[0]}，未从该表述确认异常去向" if "异常处理" in missing and leads else ""
-    looked = "（原图目视识读，请对照原件核实）" if drawings.visual else ""
     seen = "；".join(witnessed.values())
-    absent = "、".join(missing)
-    # A flow sheet whose operation table was not located was read as cells only: its rows are not said read as operations.
-    unread_sheets = f"工作表{'、'.join(unlocated)}未定位到工序表，其行未按工序核对" if unlocated else ""
-    # Operation rows are matched by node names (异常处理 by whole disposition phrases only), other text only for the
-    # written declarations and disposition branches below: what was not found is said of that reading, not of the original.
-    in_rows = f"以数字编号的工序行中未认出{absent}的对应工序，" if located else "未定位到流程图的工序表，"
-    # Text of a drawing layer partly unread is not counted: only the cells read are said.
-    in_text = f"{'其余' if located else '已读'}{'已计入的' if skipped else ''}{'单元格' if drawings.partial else ''}文字中"
-    written = "，也未认出".join(_WRITTEN[node] for node in missing)
-    verdict = require(
-        coverage,
-        passed="四类节点分别有下列工序、标注或书面说明：" + seen + "。",
-        failed=f"{drawings.reviewed_scope}；{in_rows}{in_text}未认出{written}{looked}{'；' + unread_sheets if unread_sheets else ''}。",
-        unknown="；".join([*([seen] if seen else []), *([unread_sheets] if unread_sheets else []), f"尚未取得{'、'.join(missing)}的对应工序、标注或书面说明{clue}"])
-        + "。不以关键词未命中认定节点缺失，请工程复核。",
-    )
-    if verdict.status != "NG":
-        return verdict
-    # A category may be met anywhere in the original: a point is located only when every cell was read. A missing node
-    # is added among the operations, so the operation rows are its place; without an operation table the searched
-    # extent is, not the first or last unrelated node.
+    gaps: list[Undetermined] = []
+    if unlocated:
+        gaps.append(_gap("unlocated-operations", "工序行", f"工作表{'、'.join(unlocated)}未定位到工序表，其行未按工序核对。"))
+    if not missing:
+        return _proof(read, *invalid_tables, *gaps, _met(_sources(read), "四类节点分别有下列工序、标注或书面说明：" + seen + "。"))
+    if not drawings.reviewed_scope:
+        reason = f"尚未取得{'、'.join(missing)}的对应工序、标注或书面说明{clue}。请工程复核。"
+        return _proof(read, *invalid_tables, *gaps, _gap("node-coverage", "控制节点", f"{seen}；{reason}" if seen else reason))
+
+    # Cite the operation extent for a located table, or the cells searched when no operation table was located.
     regions: list[EvidenceSource | None] = []
+    truncated = False
     if not pdf:
         for ws in ctx.workbook.worksheets if ctx.workbook else ():
             sheet = Sheet(ctx, ws)
             rows, cols = sheet_extent(sheet)
-            if (rows, cols) != (ws.max_row, ws.max_column):
-                regions = []
-                break
+            truncated |= (rows, cols) != (ws.max_row, ws.max_column)
             regions.append(examined_range(read, sheet, 1, 1, rows, cols))
-        if regions and operation_areas:
+        if regions and operation_areas and not truncated:
             regions = [examined_range(read, *area) for area in operation_areas]
-    if drawings.visual:
-        if not drawings.examined or not pdf and not regions:
-            return verdict
-        # A rendered workbook page is no place in the original (its image coordinates cannot be published): only the
-        # pages of a PDF are cited.
-        if pdf:
-            regions.extend(drawings.examined)
-    bound = sites(*regions)
-    # A flow sheet whose operation table was not located: said as a limit of what the observation covers.
+    elif drawings.visual:
+        regions.extend(drawings.examined)
+
+    if truncated:
+        gaps.append(_gap("node-extent", "控制节点未读行列", f"仅核对{READ_EXTENT}，表格其余范围未读。"))
+    if skipped:
+        gaps.append(_gap("node-lines", "其他页面文字行", "含符号或作业指导引用的文字行未作节点核对。"))
+    if drawings.partial:
+        gaps.append(_gap("node-annotations", "图形标注", "部分标注尚未核对。"))
+    gaps.append(_gap("node-submission", "节点的补充说明", "独立提交说明未核对。"))
+
     aside = f"；工作表{'、'.join(unlocated)}里找不到列有工序号的工序表" if unlocated else ""
-    return diagnosed(
-        verdict,
-        *(
-            condition_failure(
-                point_id=f"node:{node}",
-                requirement=NODE_REQUIREMENTS[node],
-                # What the original shows; how it was read stays in the reason. Without an operation table nothing is
-                # said of operations; a drawing layer partly unread leaves only the cells said.
-                observation=(f"流程图{'单元格里' if drawings.partial else ''}没有{NODE_ABSENT[node]}" if located else f"流程图里找不到列有工序号的工序表，文字中也没有{_WRITTEN[node]}") + aside,
-                sources=bound,
-            )
-            for node in missing
-        ),
-        # The clause also accepts a statement in a separate submission note, which this check does not read.
-        complete=False,
-    )
+    defects = []
+    for node in missing:
+        if truncated:
+            observation = f"{READ_EXTENT}中未认出{node}的工序，文字中也未认出{_WRITTEN[node]}"
+        elif located:
+            observation = f"流程图{'单元格里' if drawings.partial else ''}没有{NODE_ABSENT[node]}"
+        else:
+            observation = f"流程图里找不到列有工序号的工序表，文字中也没有{_WRITTEN[node]}"
+        defects.append(_violation(read, f"node:{node}", _NODE_RULE, NODE_REQUIREMENTS[node], observation + aside, *regions, fixed_id=True))
+    notes = (drawings.reviewed_scope,) if not truncated else ()
+    return _proof(read, *invalid_tables, *defects, *gaps, notes=notes)
 
 
-def visual_requirements(read: Chart, fields: dict[str, str], description: str, *, unreadable) -> Verdict:
+def visual_requirements(read: Chart, fields: dict[str, str], description: str) -> ClauseProof:
     """Use only located observations. Evidence unavailability is not a negative answer."""
     reading, error = read_visual_fields(read.target, fields, native=False)
     read.facts.reads.include(reading.sources)
-    if error:
-        return error
-    states = {key: is_present(reading.state(key), unreadable=unreadable) for key in fields}
-    result = require(
-        all_of(states.values()),
-        passed="已从完整原件核实：" + description,
-        # The model's reading of the page image is not the original itself: said as what the reading did not see.
-        failed="；".join(MARK_POINTS[key][1] for key, yes in states.items() if yes is False) + "。",
-        unknown=description + "尚未全部核实，需人工确认原件。",
-    )
-    if result.status != "NG":
-        return result
-    return diagnosed(
-        result,
-        *(
-            condition_failure(point_id=field, requirement=MARK_POINTS[field][0], observation=MARK_POINTS[field][1], sources=visual_witnesses(reading, field, False))
-            for field, yes in states.items()
-            if yes is False
-        ),
-        complete=all(yes is not None for yes in states.values()),
-    )
+    if error is not None:
+        if error.status == "ERR":
+            raise ClauseReadError(error.reason, error.evidence or read.facts.reads.evidence, priority="P1")
+        return _proof(read, _gap("visual-mark-reading", description, error.reason))
+    quotes = {"key_operation": _KEY_RULE, "characteristic_marks": _FEATURE_RULE, "legend": _MARK_LEGEND_RULE}
+    outcomes: list[PointOutcome] = []
+    for key in fields:
+        state = is_present(reading.state(key), unreadable=None)
+        requirement, observation = MARK_POINTS[key]
+        if state is False:
+            outcomes.append(_violation(read, key, quotes[key], requirement, observation, *visual_witnesses(reading, key, False)))
+        elif state is None:
+            outcomes.append(_gap(f"visual-mark:{key}", requirement, "需人工确认原件。"))
+    if not outcomes:
+        outcomes.append(_met(_sources(read), "已从原件图像核实：" + description))
+    return _proof(read, *outcomes)
 
 
-def check_located_text(read: Chart, pages, *, accepted) -> Verdict:
+def check_located_text(read: Chart, pages, *, accepted) -> ClauseProof:
     """An observed imprint is existential; its absence requires an exhaustive page inventory."""
     unknown, unclear, negatives = [], [], []
     positive: str | None = None
@@ -1008,24 +1049,17 @@ def check_located_text(read: Chart, pages, *, accepted) -> Verdict:
                 negatives.append(n)
                 continue
         unknown.append(f"第{n}页整页与局部读数未能共同确认印迹性质")
-    seen = any_of([True] if positive else [None] * len(unknown) + [False] * (len(negatives) + len(unclear)))
-    detail = "；".join(unknown[:6])
-    prior = f"另有第{'、'.join(map(str, unclear))}页疑似印迹不可辨；" if unclear else ""
-    result = require(
-        seen,
-        passed=positive or "",
-        failed=(
-            f"第{'、'.join(map(str, unclear))}页图像识读定位到疑似印章并核对局部，未能辨认章内文字或受控标识，请人工复核。"
-            if unclear
-            else f"已逐页查看原件全部{len(negatives)}页，未见受控章（原件图像目视识读，请对照原件核实）。"
-        ),
-        unknown=f"{prior}{detail}；不能据此认定整份没有受控章，需人工复核。" if unknown else "没有取得可核实的页面观察，需人工复核。",
-    )
-    if result.status != "NG":
-        return result
-    # A suspected imprint is witnessed only by the pages it was seen on, not by pages without any imprint.
-    stamp, cited = (ILLEGIBLE_STAMP, doubtful) if unclear else (NO_STAMP, checked)
-    return diagnosed(result, condition_failure(point_id="controlled-stamp", requirement=CONTROLLED_STAMP, observation=stamp, sources=tuple(cited)), complete=True)
+    if positive:
+        return _proof(read, Met(witnesses=(checked[-1],), summary=positive))
+    gaps = [_gap("stamp-pages", "页面印迹", "；".join(unknown[:6]) + "；需人工复核。")] if unknown else []
+    if unclear:
+        detail = f"第{'、'.join(map(str, unclear))}页图像识读定位到疑似印章并核对局部，未能辨认章内文字或受控标识，请人工复核。"
+        return _proof(read, _violation(read, "unreadable-imprint", _UNREADABLE_STAMP_RULE, CONTROLLED_STAMP, ILLEGIBLE_STAMP, *doubtful, fixed_id=True), *gaps, notes=(detail,))
+    if gaps:
+        return _proof(read, *gaps)
+    if not negatives:
+        return _proof(read, _gap("stamp-no-observation", "页面印迹", "没有取得可核实的页面观察，需人工复核。"))
+    return _proof(read, _violation(read, "controlled-stamp", _STAMP_RULE, CONTROLLED_STAMP, NO_STAMP, *checked), notes=(f"已逐页查看原件全部{len(negatives)}页（原件图像目视识读，请对照原件核实）。",))
 
 
 def match_related_rows(read: Chart, ctx, op, flow_steps, flow_part, flow_object: str, requirements) -> tuple[bool, str]:

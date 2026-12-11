@@ -5,9 +5,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checker_lib.uaes.control_plan import Application, AuditItem
 from audit.checkers.uaes.U08 import checker as cp
+from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
+from audit.evidence import resolve
+from audit.presets import preset_rule
+from audit.proofs import ClauseProof, ScopeDefect, SupplyDefect, UnreadGap
+from documents.original import Original
 from openpyxl import Workbook
 
 PART = ("零件号", "Zb-27")
@@ -47,6 +53,58 @@ def purchase(tmp, *rows):
 PG_HEADER = ("Items/项目", "SC/特殊特性", "Measuring Equipment\n测量设备", "其他")
 
 
+def rule_text(clause_id):
+    return next(clause.text for clause in preset_rule("UAES", "U08").clauses if clause.id == clause_id)
+
+
+def verified(item, target, batch=None):
+    """The proof passes the host verification against the frozen clause text and the originals it cites."""
+    proof = item.proof
+    assert isinstance(proof, ClauseProof) and proof.status == item.status and not item.diagnostic_points
+    # Peers are the files the batch submits, each under its own id; without a batch, the workbooks beside the plan.
+    originals = {target.name: target, **{peer.stem: peer for peer in target.parent.glob("*.xlsx") if peer != target}}
+    originals.update({audit_id: Path(str(entry.file_url)) for audit_id, entry in (batch.by_audit_id if batch else {}).items() if Path(str(entry.file_url)) != target})
+
+    def original_text(version, locator):
+        observed = resolve(Original(version, originals[version]).snapshot, locator)
+        return "\n".join(observed.values) if observed.known else None
+
+    versions = {*originals, *(source.file_version_id for source in proof.cited_sources())}
+    versions.update(version for point in proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
+    checked = ProofChecker.verify_clause_proof(proof, target_version=target.name, allowed_versions=versions, rule_text=rule_text(item.clause_id), text_reader=original_text)
+    assert checked.ok, checked.errors
+    return proof
+
+
+@pytest.fixture(autouse=True)
+def every_proof_is_sound(monkeypatch):
+    """Whatever a clause here concludes, its proof passes the host verification."""
+    call = Clause.__call__
+
+    def checked(self, source, batch=None, **kwargs):
+        item = call(self, source, batch, **kwargs)
+        if item.proof is not None:
+            verified(item, source, batch)
+        return item
+
+    monkeypatch.setattr(Clause, "__call__", checked)
+
+
+def test_every_quote_is_a_verbatim_part_of_its_frozen_clause():
+    for clause_id, quotes in cp.QUOTES.items():
+        assert all(quote in rule_text(clause_id) for quote in quotes), clause_id
+
+
+def defects(proof):
+    """The supplier's points: what the proof states as violated."""
+    return [point for point in proof.proof_points() if not isinstance(point, UnreadGap)]
+
+
+def complete(proof):
+    """No point is left open: every listed repair is the whole of it."""
+    return not [point for point in proof.proof_points() if isinstance(point, UnreadGap)]
+
+
 @pytest.mark.parametrize(("name", "expected"), [("人工目视检查", "PASS"), ("自动清洗与目视检查", "NG")])
 def test_equipment_exception_covers_whole_operation(tmp_path, name, expected):
     p = plan(tmp_path, (OP, MEASURE, "设备/工装"), (name, "目检", "/"))
@@ -64,15 +122,16 @@ def test_explicit_stage_without_checkbox(tmp_path):
     p = plan(tmp_path, ("控制计划类型", "样件"), (OP, MEASURE), ("拉伸", "量规"))
     item = cp.clause_3(p)
     assert item.status == "NG" and "样件" in item.suggestions
-    assert [point.point_id for point in item.diagnostic_points] == ["production-type"]
-    assert not item.diagnostic_complete  # the independent stamp was not read
+    proof = verified(item, p)
+    assert [point.point_id for point in defects(proof)] == ["production-type"]
+    assert not complete(proof)  # the independent stamp was not read
 
 
 def test_undetermined_plan_type_asks_for_no_repair(tmp_path):
     p = plan(tmp_path, ("控制计划类型", "小批量"), (OP, MEASURE), ("拉伸", "量规"))
     item = cp.clause_3(p)
     assert item.status == "UNABLE"
-    assert not [point for point in item.diagnostic_points if point.point_id == "production-type"]
+    assert not [point for point in verified(item, p).proof_points() if point.point_id == "production-type"]
 
 
 @pytest.mark.parametrize(("mark", "expected"), [("X", "PASS"), ("", "NG")])
@@ -88,14 +147,14 @@ def test_capability_requires_asserted_not_merely_mentioned(tmp_path, control, ex
     assert item.status == expected, item.suggestions
 
 
-@pytest.mark.parametrize(("mark", "complete"), [("SC", True), ("", False)])
-def test_capability_diagnosis_is_incomplete_when_a_mark_cell_has_no_text(tmp_path, mark, complete):
+@pytest.mark.parametrize(("mark", "whole"), [("SC", True), ("", False)])
+def test_capability_diagnosis_is_incomplete_when_a_mark_cell_has_no_text(tmp_path, mark, whole):
     # A workbook's drawn symbol is not read: a dimension row without a written mark was not checked.
     head = (OP, MEASURE, "产品特性", "规格/描述", "特殊特性", "控制方法")
     p = plan(tmp_path, head, ("机加工", "量规", "外径", "Φ10±0.1", "SC", "首件"), ("机加工", "量规", "长度", "20±0.2", mark, "首件"))
     item = cp.clause_5(p)
     assert item.status == "NG", item.suggestions
-    assert item.diagnostic_complete is complete
+    assert complete(verified(item, p)) is whole
 
 
 @pytest.mark.parametrize(("collide", "expected"), [(False, "PASS"), (True, "UNABLE")])
@@ -140,9 +199,11 @@ def test_unrecognised_history_records_are_not_reported_as_complete(tmp_path):
     d = book(tmp_path / "sheet.xlsx", "图纸", [PART, ("项目", "TH"), ("零件名称", "弹簧"), ("审核日期", "2025-05-18")])
     item = cp.clause_6(p, batch(图纸=d))
     assert item.status == "NG", item.suggestions
-    (point,) = [p for p in item.diagnostic_points if p.point_id == "change-history"]
+    proof = verified(item, p)
+    (point,) = [point for point in defects(proof) if point.point_id == "change-history"]
     assert point.observation == "变更履历中没有写日期的记录"
-    assert not item.diagnostic_complete
+    assert point.rule_quote == "控制计划没有变更履历的，第 4 项不满足。"
+    assert not complete(proof)
 
 
 def related(tmp, operation, items):
@@ -359,9 +420,13 @@ def test_an_unpaired_qualitative_row_names_only_what_its_sources_show(tmp_path):
     purchase(tmp_path, PART, (*PG_HEADER, "规格/公差", "对应工序"), ("外观", "B", "目视", "", "无毛刺", "去毛刺"))
     verdict = cp.clause_8(p, group)
     assert verdict.status == "NG", verdict.suggestions
+    proof = verified(verdict, p)
     # Only rows under the same operation name were compared; PGQP1's 对应工序 cell is no source of a point, so none is given.
-    assert not [point for point in verdict.diagnostic_points if point.point_id.startswith("pair:")]
-    assert "外观 无毛刺" in verdict.suggestions and not verdict.diagnostic_complete
+    assert not [point for point in proof.proof_points() if point.point_id.startswith("pair:")]
+    (point,) = [point for point in defects(proof) if point.point_id.startswith("unpaired-characteristic:")]
+    assert isinstance(point, ScopeDefect) and "外观 无毛刺" in point.requirement and "未按“特性名＋公差值”配对成功" in point.observation
+    assert not any("对应工序" in source.excerpt or source.excerpt == "去毛刺" for source in point.sources)
+    assert "外观 无毛刺" in verdict.suggestions and not complete(proof)
 
 
 def test_a_pgqp1_characteristic_absent_by_name_asks_only_for_what_its_cells_show(tmp_path):
@@ -370,13 +435,13 @@ def test_a_pgqp1_characteristic_absent_by_name_asks_only_for_what_its_cells_show
     purchase(tmp_path, PART, (*PG_HEADER, "规格/公差", "对应工序"), ("外观", "B", "目视", "", "无毛刺", "去毛刺"))
     verdict = cp.clause_8(p, group)
     assert verdict.status == "NG", verdict.suggestions
-    (point,) = [point for point in verdict.diagnostic_points if point.point_id.startswith("pair:外观")]
+    (point,) = [point for point in defects(verified(verdict, p)) if point.point_id.startswith("pair:外观")]
     # The point cites no operation cell of PGQP1, so its requirement states no partial pairing basis.
     assert "工序" not in point.requirement and "都相同" not in point.requirement and "外观 无毛刺" in point.requirement
 
 
-@pytest.mark.parametrize(("blank_marked_row", "complete"), [(False, True), (True, False)])
-def test_a_marked_flow_row_without_a_characteristic_leaves_the_diagnosis_incomplete(tmp_path, blank_marked_row, complete):
+@pytest.mark.parametrize(("blank_marked_row", "whole"), [(False, True), (True, False)])
+def test_a_marked_flow_row_without_a_characteristic_leaves_the_diagnosis_incomplete(tmp_path, blank_marked_row, whole):
     p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "孔径", "10±0.2", ""))
     rows = [PART, ("过程描述", "产品特性", "特殊特性"), ("粗磨", "孔径", "")] + ([("粗磨", None, "SC")] if blank_marked_row else [])
     flow = book(tmp_path / "flow.xlsx", "流程图", rows)
@@ -384,7 +449,7 @@ def test_a_marked_flow_row_without_a_characteristic_leaves_the_diagnosis_incompl
     pg = purchase(tmp_path, PART, ("Process/工艺", "Description/描述"), ("粗磨", "记录"), ("3.Special requirements",), PG_HEADER, ("外径", "Φ10±0.1", "量规"))
     item = cp.clause_8(p, batch(**{"过程流程图": flow, "潜在过程失效模式及后果分析": fmea, "E12": pg}))
     # The verdict stands either way; a marked row whose characteristic cells are empty was never compared.
-    assert item.status == "NG" and item.diagnostic_complete is complete, item.suggestions
+    assert item.status == "NG" and complete(verified(item, p)) is whole, item.suggestions
 
 
 def test_an_unpaired_sampling_point_cites_the_requirement_it_quotes(tmp_path):
@@ -392,7 +457,7 @@ def test_an_unpaired_sampling_point_cites_the_requirement_it_quotes(tmp_path):
     pg = purchase(tmp_path, PART, PG_HEADER, ("外径", "Φ10±0.1", "量规", "5件/2h"))
     verdict = cp.clause_13(p, batch(E12=pg))
     assert verdict.status == "NG", verdict.suggestions
-    (point,) = [point for point in verdict.diagnostic_points if point.point_id.startswith("sample-pair")]
+    (point,) = [point for point in defects(verified(verdict, p)) if point.point_id.startswith("sample-pair")]
     assert "5件/2h" in point.requirement and any(source.excerpt == "5件/2h" for source in point.sources)
 
 
@@ -424,10 +489,12 @@ def test_missing_pgqp1_table_requires_complete_cover_and_preserves_own_identity(
     group = batch(E12=peer)
     outcomes = [check(p, group) for check in (cp.clause_9, cp.clause_13)]
     assert tuple(result.status for result in outcomes) == statuses, [x.suggestions for x in outcomes]
+    proofs = [verified(result, p) for result in outcomes]
     if not gap:
-        assert next(p.part_number for p in outcomes[0].diagnostic_points if p.kind in {"missing_document", "wrong_document"}) == PART[1]
+        (absent,) = [point for point in proofs[0].proof_points() if isinstance(point, SupplyDefect)]
+        assert (absent.mode, absent.part_number) == ("missing", PART[1])
     else:
-        assert all(not [p for p in x.diagnostic_points if p.kind in {"missing_document", "wrong_document"}] for x in outcomes)
+        assert all(not [point for point in proof.proof_points() if isinstance(point, SupplyDefect)] for proof in proofs)
 
 
 def test_fifo_is_per_required_row_even_when_another_row_is_positive(tmp_path, monkeypatch):
@@ -441,6 +508,7 @@ def test_fifo_is_per_required_row_even_when_another_row_is_positive(tmp_path, mo
 
     monkeypatch.setattr(cp, "_read_rows", read_no_order)
     outcome = cp.clause_2(p)
+    verified(outcome, p)
     assert outcome.status == "NG" and "第4行" in outcome.suggestions
 
 
@@ -470,18 +538,26 @@ def test_same_row_competing_specifications_are_not_an_existence_search(tmp_path,
 def test_observations_name_only_the_words_looked_for(tmp_path):
     rows = ((OP, MEASURE, "规格/描述", "控制方法"), ("来料检验", "", "批次号", "先进先出"), ("入库", "", "批次号", "先进先出"))
     # “交货” is not a registered shipping word: the observation names the words searched, not a missing stage.
-    item = cp.clause_2(plan(tmp_path, *rows, ("成品交货", "", "批次号", "先进先出")))
+    path = plan(tmp_path, *rows, ("成品交货", "", "批次号", "先进先出"))
+    item = cp.clause_2(path)
     assert item.status == "NG"
-    (point,) = [p for p in item.diagnostic_points if p.point_id == "stage:出货"]
+    proof = verified(item, path)
+    (point,) = [point for point in defects(proof) if point.point_id == "stage:出货"]
     assert point.observation.startswith(cp.PLAN_ROWS_READ + "中，工序名称都不含“出货”")
-    assert not item.diagnostic_complete
+    assert not complete(proof)
     # A row with only the operation's name is not among the rows read: it is not called absent, the diagnosis stays open.
-    item = cp.clause_2(plan(tmp_path, *rows, ("车削", "量规", "", ""), ("发运",)))
-    assert item.status == "NG" and not item.diagnostic_complete
+    path = plan(tmp_path, *rows, ("车削", "量规", "", ""), ("发运",))
+    item = cp.clause_2(path)
+    proof = verified(item, path)
+    assert item.status == "NG" and not complete(proof)
     # “发运” is written but the row went to 出入库 by “仓”: nothing is said of the rows.
-    item = cp.clause_2(plan(tmp_path, *rows, ("成品仓储及发运", "", "批次号", "先进先出")))
-    assert item.status == "NG" and not item.diagnostic_complete
-    assert not [p for p in item.diagnostic_points if p.point_id == "stage:出货"]
+    path = plan(tmp_path, *rows, ("成品仓储及发运", "", "批次号", "先进先出"))
+    item = cp.clause_2(path)
+    proof = verified(item, path)
+    assert item.status == "NG" and not complete(proof)
+    assert not [point for point in proof.proof_points() if point.point_id == "stage:出货"]
+    (unsettled,) = [point for point in defects(proof) if point.point_id == "stage-unsettled:出货"]
+    assert "工序名称都不含" not in unsettled.observation and unsettled.observation.startswith(cp.PLAN_ROWS_READ + "中，未读到单独归入出货环节的行")
 
 
 def test_header_and_history_observations_name_the_labels_searched(tmp_path):
@@ -503,23 +579,33 @@ def test_header_and_history_observations_name_the_labels_searched(tmp_path):
     d = book(tmp_path / "sheet.xlsx", "图纸", [PART, ("项目", "TH"), ("零件名称", "壳"), ("审核日期", "2025-05-18")])
     item = cp.clause_6(p, batch(图纸=d))
     assert item.status == "NG"
-    seen = {p.point_id: p.observation for p in item.diagnostic_points}
+    seen = {point.point_id: point.observation for point in defects(verified(item, p)) if isinstance(point, ScopeDefect)}
     assert seen["header:供应商名称"] == "表头没有“供应商名称”栏"
     assert seen["change-history"].startswith("没有“") and "没有变更履历" not in seen["change-history"]
 
 
 def test_operation_list_name_is_not_called_unseen(tmp_path):
     # The same list name on both sides is never equal to one split item: the gap stands, nothing is said of the plan.
-    item = cp.clause_7(plan(tmp_path, PART, (OP, MEASURE), ("去毛刺、清洗", "量规")), related(tmp_path, "去毛刺、清洗", []))
-    assert item.status == "NG" and not item.diagnostic_complete
-    assert not any("去毛刺、清洗" in p.observation for p in item.diagnostic_points if p.kind == "condition_failed")
+    p = plan(tmp_path, PART, (OP, MEASURE), ("去毛刺、清洗", "量规"))
+    item = cp.clause_7(p, related(tmp_path, "去毛刺、清洗", []))
+    proof = verified(item, p)
+    assert item.status == "NG" and not complete(proof)
+    assert not [point for point in proof.proof_points() if point.point_id.startswith("operation:")]
+    # Each peer's own cell is cited, and what is said is how it is written, never that the plan lacks it.
+    forms = [point for point in defects(proof) if point.point_id.startswith("unpaired-operation-form:")]
+    # The flow chart's name is proved first; the PFMEA is not opened after it.
+    (form,) = forms
+    assert isinstance(form, ScopeDefect) and "去毛刺、清洗" in form.observation and "没有“去毛刺、清洗”" not in form.observation
+    assert {source.locator.sheet for source in form.sources} == {"流程图"}
 
 
 def test_name_and_tolerance_in_one_characteristic_cell_states_no_repair(tmp_path):
     p = plan(tmp_path, PART, (OP, MEASURE, "产品特性", "规格/描述", "特殊特性"), ("粗磨", "量规", "孔径 10±0.2", "", "SC"))
     item = cp.clause_8(p, related(tmp_path, "粗磨", [("孔径", "10±0.2", "量规")]))
-    assert item.status == "NG" and not item.diagnostic_complete
-    assert not [p for p in item.diagnostic_points if p.point_id.startswith("pair:孔径")]
+    proof = verified(item, p)
+    assert item.status == "NG" and not complete(proof)
+    assert not [point for point in proof.proof_points() if point.point_id.startswith("pair:孔径")]
+    assert [point.point_id.split(":")[0] for point in defects(proof)] == ["unpaired-characteristic"]
 
 
 def test_a_proved_header_failure_opens_no_drawing(tmp_path, monkeypatch):
@@ -530,7 +616,7 @@ def test_a_proved_header_failure_opens_no_drawing(tmp_path, monkeypatch):
     p = plan(tmp_path, ("控制计划编号", "CP-1"), ("供方名称", "甲公司"), ("零件名称", "壳"), PART, (OP, MEASURE), ("车削", "量规"))
     d = book(tmp_path / "sheet.xlsx", "图纸", [PART, ("零件名称", "壳"), ("审核日期", "2025-05-18")])
     item = cp.clause_6(p, batch(图纸=d))
-    assert item.status == "NG" and not item.diagnostic_complete, item.suggestions
+    assert item.status == "NG" and not complete(verified(item, p)), item.suggestions
 
 
 def _opened_after_selection(monkeypatch):
@@ -551,10 +637,12 @@ def _opened_after_selection(monkeypatch):
 
 def test_an_operation_proved_missing_opens_no_later_counterpart(tmp_path, monkeypatch):
     seen = _opened_after_selection(monkeypatch)
-    item = cp.clause_7(plan(tmp_path, PART, (OP, MEASURE), ("车削", "量规"), ("粗磨",)), related(tmp_path, "粗磨", []))
-    assert item.status == "NG" and not item.diagnostic_complete, item.suggestions
+    p = plan(tmp_path, PART, (OP, MEASURE), ("车削", "量规"), ("粗磨",))
+    item = cp.clause_7(p, related(tmp_path, "粗磨", []))
+    proof = verified(item, p)
+    assert item.status == "NG" and not complete(proof), item.suggestions
     assert seen == ["flow"]
-    (point,) = [p for p in item.diagnostic_points if p.point_id.startswith("operation:")]
+    (point,) = [point for point in defects(proof) if point.point_id.startswith("operation:")]
     assert point.observation.startswith("控制计划" + cp.PLAN_ROWS_READ + "中")
 
 
@@ -564,7 +652,7 @@ def test_a_characteristic_proved_unpaired_opens_no_later_counterpart(tmp_path, m
     group = related(tmp_path, "粗磨", [("孔径", "10±0.2", "量规")])
     book(tmp_path / "flow.xlsx", "流程图", [PART, ("过程描述", "产品特性", "特殊特性"), ("粗磨", "孔径 10±0.2", "SC")])
     item = cp.clause_8(p, group)
-    assert item.status == "NG" and not item.diagnostic_complete, item.suggestions
+    assert item.status == "NG" and not complete(verified(item, p)), item.suggestions
     assert seen == ["flow"]
 
 
@@ -578,8 +666,9 @@ def test_a_test_item_proved_absent_sends_no_frequency_to_the_reader(tmp_path, mo
     pg = purchase(tmp_path, *PG_AUDIT, ("盐雾", "型式试验 96h"), ("材料", "材料三方检验/年"))
     p = plan(tmp_path, PART, PLAN_TEST, ("年度试验", "第三方实验室", "材料", "材料三方检验", "每季度", "试验报告"))
     item = cp.clause_10(p, batch(E12=pg))
-    assert item.status == "NG" and not item.diagnostic_complete, item.suggestions
-    assert [point.point_id for point in item.diagnostic_points] == ["product-test:0"]
+    proof = verified(item, p)
+    assert item.status == "NG" and not complete(proof), item.suggestions
+    assert [point.point_id for point in defects(proof)] == ["product-test:0"]
 
 
 def test_a_counterpart_of_another_part_names_both_numbers_and_asks_to_make_them_one(tmp_path):
@@ -587,9 +676,11 @@ def test_a_counterpart_of_another_part_names_both_numbers_and_asks_to_make_them_
     pg = purchase(tmp_path, ("零件号", "Zb-28"), PG_HEADER, ("孔径", "12±0.2", "量规"))
     verdict = cp.clause_9(p, batch(E12=pg))
     assert verdict.status == "NG", verdict.suggestions
+    proof = verified(verdict, p)
     # Which number is the part submitted is not the checker's to say: no "hand in the other part's file".
-    assert not [point for point in verdict.diagnostic_points if point.kind == "wrong_document"]
-    (point,) = [point for point in verdict.diagnostic_points if point.point_id.startswith("part-mismatch:") and point.merge_scope == "batch"]
+    assert not [point for point in proof.proof_points() if isinstance(point, SupplyDefect)]
+    (point,) = [point for point in proof.proof_points() if point.point_id.startswith("part-mismatch:") and point.merge_scope == "batch"]
+    assert isinstance(point, ScopeDefect) and point.rule_quote == cp.CP9_PEER_QUOTE
     assert point.observation == "控制计划写的零件号是 Zb-27，《采购件质量计划（PGQP1）》写的是 Zb-28"
     assert point.requirement == "确定本次送审的零件号，控制计划和《采购件质量计划（PGQP1）》写成一致"
     assert [(source.locator.sheet, source.locator.cell) for source in point.sources] == [("供应商控制计划", "B1"), ("PGQP1", "B1")]
@@ -599,7 +690,7 @@ def test_a_row_without_a_carrier_says_its_stage_and_operation(tmp_path):
     p = plan(tmp_path, (OP, MEASURE, "规格/描述"), ("进料检验", "目检", "外观合格"), ("入库", "目检", "批号 FIFO"), ("发运", "目检", "批号 FIFO"))
     outcome = cp.clause_2(p)
     assert outcome.status == "NG", outcome.suggestions
-    (point,) = [point for point in outcome.diagnostic_points if point.point_id.startswith("carrier:")]
+    (point,) = [point for point in defects(verified(outcome, p)) if point.point_id.startswith("carrier:")]
     # Why this row needs a carrier: it is a receiving row, named by its stage and operation.
     assert point.observation.startswith("进料环节工序“") and point.observation.endswith("进料检验”的这一行，规格/公差栏写“外观合格”，没写追溯标识方式")
 
@@ -608,5 +699,5 @@ def test_an_empty_machine_column_is_said_without_the_other_headings_looked_for(t
     p = plan(tmp_path, (OP, MEASURE, "设备/工装"), ("自动清洗", "目检", ""))
     outcome = cp.clause_1(p)
     assert outcome.status == "NG", outcome.suggestions
-    (point,) = outcome.diagnostic_points
+    (point,) = defects(verified(outcome, p))
     assert "表头没有标为" not in point.observation and "空着" in point.observation

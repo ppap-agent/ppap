@@ -1,7 +1,16 @@
 """Control-plan counterexamples remain scoped to the same original, operation and comparison operand."""
 
+from pathlib import Path
+
+import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U08 import checker
+from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
+from audit.evidence import resolve
+from audit.presets import preset_rule
+from audit.proofs import ClauseProof, ScopeDefect, SupplyDefect, UnreadGap
+from documents.original import Original
 from openpyxl import Workbook
 
 PART = ("零件号", "EX-52")
@@ -26,6 +35,49 @@ def purchase(path, *requirements):
     return GroupContextInput(by_doc_type={"E12": [peer]}, by_audit_id={peer.audit_id: peer})
 
 
+def verified(item, target, batch=None):
+    """The proof passes the host verification against the frozen clause text and the originals it cites."""
+    proof = item.proof
+    assert isinstance(proof, ClauseProof) and proof.status == item.status and not item.diagnostic_points
+    originals = {target.name: target}
+    originals.update({audit_id: Path(str(entry.file_url)) for audit_id, entry in (batch.by_audit_id if batch else {}).items() if Path(str(entry.file_url)) != target})
+
+    def original_text(version, locator):
+        observed = resolve(Original(version, originals[version]).snapshot, locator)
+        return "\n".join(observed.values) if observed.known else None
+
+    versions = {*originals, *(source.file_version_id for source in proof.cited_sources())}
+    versions.update(version for point in proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
+    rule_text = next(clause.text for clause in preset_rule("UAES", "U08").clauses if clause.id == item.clause_id)
+    checked = ProofChecker.verify_clause_proof(proof, target_version=target.name, allowed_versions=versions, rule_text=rule_text, text_reader=original_text)
+    assert checked.ok, checked.errors
+    return proof
+
+
+@pytest.fixture(autouse=True)
+def every_proof_is_sound(monkeypatch):
+    """Whatever a clause here concludes, its proof passes the host verification."""
+    call = Clause.__call__
+
+    def checked(self, source, batch=None, **kwargs):
+        item = call(self, source, batch, **kwargs)
+        if item.proof is not None:
+            verified(item, source, batch)
+        return item
+
+    monkeypatch.setattr(Clause, "__call__", checked)
+
+
+def defects(item):
+    """The supplier's points: what the proof states as violated."""
+    return [point for point in item.proof.proof_points() if not isinstance(point, UnreadGap)]
+
+
+def complete(item):
+    """No point is left open: every listed repair is the whole of it."""
+    return not [point for point in item.proof.proof_points() if isinstance(point, UnreadGap)]
+
+
 def spans(point, version):
     out = []
     for source in point.sources:
@@ -45,16 +97,16 @@ def test_only_outgoing_scope_proves_the_gap_and_each_repair_removes_just_that_it
         return checker.clause_9(target, group)
 
     first = run(("距离", "8±0.1"))
-    assert first.status == "NG" and first.diagnostic_complete
-    assert len(first.diagnostic_points) == 2
-    for index, point in enumerate(first.diagnostic_points, 3):
+    assert first.status == "NG" and complete(first)
+    assert len(defects(first)) == 2 and all(isinstance(point, ScopeDefect) for point in defects(first))
+    for index, point in enumerate(defects(first), 3):
         assert spans(point, "purchased-plan") == [(f"A{index}", f"A{index}"), (f"B{index}", f"B{index}")]
         assert spans(point, target.name) == [("A5", "D5")]
         assert all(source in first.evidence.sources for source in point.sources)
     second = run(("厚度", "12±0.2"))
-    assert [p.point_id for p in second.diagnostic_points] == [first.diagnostic_points[1].point_id]
+    assert [p.point_id for p in defects(second)] == [defects(first)[1].point_id]
     final = run(("厚度", "12±0.2"), ("孔径", "20±0.1"))
-    assert final.status == "PASS" and not final.diagnostic_points
+    assert final.status == "PASS" and not final.proof.proof_points()
 
 
 def test_sample_capacity_and_frequency_keep_distinct_actual_cells_and_survive_independent_repairs(tmp_path):
@@ -66,26 +118,26 @@ def test_sample_capacity_and_frequency_keep_distinct_actual_cells_and_survive_in
         return checker.clause_13(target, group)
 
     first = run("2件", "每4小时")
-    assert first.status == "NG" and first.diagnostic_complete
-    volume, period = first.diagnostic_points
+    assert first.status == "NG" and complete(first)
+    volume, period = defects(first)
     for point in (volume, period):
         # The requirement names the PGQP1 characteristic and tolerance, so their cells are sources too.
         assert spans(point, "purchased-plan") == [("A3", "A3"), ("B3", "B3"), ("D3", "D3")]
     assert spans(volume, target.name) == [("E3", "E3")]
     assert spans(period, target.name) == [("F3", "F3")]
     mixed = run("2件/腔", "每4小时")
-    assert mixed.status == "NG" and {p.kind for p in mixed.diagnostic_points} == {"condition_failed", "unread"}
-    assert spans(next(p for p in mixed.diagnostic_points if p.kind == "unread"), target.name) == [("E3", "E3")]
+    assert mixed.status == "NG" and {type(p) for p in mixed.proof.proof_points()} == {ScopeDefect, UnreadGap}
+    assert spans(next(p for p in mixed.proof.proof_points() if isinstance(p, UnreadGap)), target.name) == [("E3", "E3")]
     # The interval failed but the volume was not compared: the listed repair is not the whole of it.
-    assert not mixed.diagnostic_complete
+    assert not complete(mixed)
     unchecked_interval = run("2件", "每班")
-    assert unchecked_interval.status == "NG" and not unchecked_interval.diagnostic_complete
+    assert unchecked_interval.status == "NG" and not complete(unchecked_interval)
     corrected_volume = run("3件", "每4小时")
-    assert [p.point_id for p in corrected_volume.diagnostic_points] == [period.point_id]
+    assert [p.point_id for p in defects(corrected_volume)] == [period.point_id]
     incomparables = run("3件", "每班")
-    assert incomparables.status == "UNABLE" and not any(p.kind == "condition_failed" for p in incomparables.diagnostic_points)
+    assert incomparables.status == "UNABLE" and not any(isinstance(p, ScopeDefect) for p in incomparables.proof.proof_points())
     final = run("3件", "每小时")
-    assert final.status == "PASS" and not final.diagnostic_points
+    assert final.status == "PASS" and not final.proof.proof_points()
 
 
 def test_sampling_points_quote_the_frequency_and_stay_apart_under_a_merged_requirement(tmp_path):
@@ -105,25 +157,25 @@ def test_sampling_points_quote_the_frequency_and_stay_apart_under_a_merged_requi
     # Both characteristics fail the same requirement written once in the merged cell: still two points.
     both = run(("1件", "每2小时"), ("1件", "每2小时"))
     assert both.status == "NG"
-    assert [p.requirement[:3] for p in both.diagnostic_points] == ["“壁厚", "“外径"]
-    assert len({p.point_id for p in both.diagnostic_points}) == 2
+    assert [p.requirement[:3] for p in defects(both)] == ["“壁厚", "“外径"]
+    assert len({p.point_id for p in defects(both)}) == 2
     # The interval is compared by conversion, but the observation repeats what the original says.
     converted = run(("3件", "3次/8h"), ("3件", "每2小时"))
     assert converted.status == "NG"
-    assert [p.observation for p in converted.diagnostic_points] == ["频率写“3次/8h”"]
+    assert [p.observation for p in defects(converted)] == ["频率写“3次/8h”"]
 
 
 def test_resource_alternatives_are_not_independent_edit_instructions(tmp_path):
     target = tmp_path / "resources.xlsx"
     submit(target, "控制计划", [(*OP, "设备/工装"), ("自动磨削", "量规", "/")])
     failed = checker.clause_1(target)
-    assert failed.status == "NG" and len(failed.diagnostic_points) == 1
-    point = failed.diagnostic_points[0]
-    assert point.kind == "condition_failed"
+    assert failed.status == "NG" and len(defects(failed)) == 1
+    point = defects(failed)[0]
+    assert isinstance(point, ScopeDefect)
     assert ("C2", "C2") in spans(point, target.name)
     submit(target, "控制计划", [(*OP, "设备/工装"), ("自动磨削", "量规", "数控磨床")])
     passed = checker.clause_1(target)
-    assert passed.status == "PASS" and passed.diagnostic_points == ()
+    assert passed.status == "PASS" and passed.proof.proof_points() == ()
 
 
 def test_observations_state_only_what_was_compared(tmp_path):
@@ -133,9 +185,9 @@ def test_observations_state_only_what_was_compared(tmp_path):
     submit(target, "控制计划", [PART, (*OP, "产品特性", "规格/描述"), ("出货检验", "量规", "直径 Φ10+0.1/-0.1", "")])
     outgoing = checker.clause_9(target, group)
     assert outgoing.status == "NG"
-    assert [p.observation for p in outgoing.diagnostic_points] == ["出货检验工序中没有特性名为“直径”、公差与“Φ10±0.1”相同的行"]
+    assert [p.observation for p in defects(outgoing)] == ["出货检验工序中没有特性名为“直径”、公差与“Φ10±0.1”相同的行"]
     # An unregistered heading of the same kind is not looked for: only the headings searched are named.
     submit(target, "控制计划", [(*OP, "设备名称"), ("自动磨削", "量规", "磨床")])
     resources = checker.clause_1(target)
     assert resources.status == "NG"
-    assert "标为“设备工装”" in resources.diagnostic_points[0].observation
+    assert "标为“设备工装”" in defects(resources)[0].observation
