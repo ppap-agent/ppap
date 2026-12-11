@@ -35,6 +35,7 @@ from audit.proofs import (
 from audit.proofs import (
     is_blank_token as is_blank_token,
 )
+from audit.tools.compare import FieldLabel
 from audit.tools.measurement_formula import ScoreOperands
 
 
@@ -84,7 +85,7 @@ class Read(Generic[_T]):
     raw: _T
     source: EvidenceSource
     label_source: EvidenceSource | None = None
-    inline_label: str | None = None
+    inline_label: FieldLabel | None = None
 
 
 @dataclass(frozen=True, slots=True)

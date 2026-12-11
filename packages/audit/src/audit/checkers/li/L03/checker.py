@@ -1,6 +1,6 @@
 """Li Auto L03 DV报告/PV报告/试验报告: the report number, result, test type, seal, phase pictures and sample quantity are read from the original."""
 
-from audit.checker_lib.li.proof_shard_b import DPVR_PASS_RESULTS, dpvr_phase_pictures, dpvr_report_number, dpvr_results, dpvr_sample_quantity, dpvr_seal, dpvr_test_type
+from audit.checker_lib.li.proof_shard_b import DPVR_PASS_RESULTS, DPVR_TEST_TYPES, dpvr_phase_pictures, dpvr_report_number, dpvr_results, dpvr_sample_quantity, dpvr_seal, dpvr_test_type
 from audit.clauses import clause
 from audit.contracts import GroupContextInput
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
@@ -17,7 +17,7 @@ def clause_2(doc: Original, batch: GroupContextInput):
     return dpvr_results(doc, batch)
 
 
-@clause("L03:3", title="试验类型为DV或PV", formats=STANDARD_TABLE_FORMATS)
+@clause("L03:3", title="试验类型为DV或PV", formats=STANDARD_TABLE_FORMATS, field_criteria={"试验类型": DPVR_TEST_TYPES})
 def clause_3(doc: Original, batch: GroupContextInput):
     return dpvr_test_type(doc, batch)
 

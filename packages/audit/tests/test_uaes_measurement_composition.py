@@ -1266,6 +1266,32 @@ def test_percent_format_distinguishes_scaling_from_literal_percent_and_binds_raw
     ).ok
 
 
+@pytest.mark.parametrize(("raw", "status"), [("20%", "PASS"), ("20%%", "UNABLE")])
+def test_grr_percentage_points_require_one_percent_sign(tmp_path, raw, status):
+    from audit.checker_core import proof_text_reader
+    from audit.models import EvidenceSource, ExcelCell
+    from audit.proofs import ClauseProof, Met
+    from audit.tools.audit_ir import Read, check_bounds
+
+    plan = [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "R-9", "步距", "卡尺", "Y1", "GR&R"]]
+    report = [["重复性与再现性"], ["零件号", "R-9"], ["量具名称", "卡尺"], ["测量参数", "步距"], ["结论", "合格"], ["%GRR", raw], ["ndc", 5], ["客户批准", "批准单:CN-7"]]
+    original = source(tmp_path, "study", [("计划", plan), ("测量结果", report)])
+    assert clause_2(original).status == status
+
+    observed = EvidenceSource(file_version_id="study", kind="structure", locator=ExcelCell(sheet="测量结果", cell="B6"), excerpt=raw)
+    limit = clause_2.field_criteria["%GRR"]
+    baseline = check_bounds(Read(raw, observed), limit.criterion, point_id="GRR", field="%GRR", rule_quote=limit.rule_quote)
+    claimed = ClauseProof(outcomes=(Met(witnesses=(observed,)),), target_checks=baseline.target_checks)
+    text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U05")["rules"] if rule["id"] == clause_2.identifier)
+    checked = ProofChecker.verify_clause_proof(
+        claimed, target_version="study", allowed_versions={"study"}, rule_text=text, text_reader=proof_text_reader({"study": original.path}), field_criteria=clause_2.field_criteria, review_of=baseline
+    )
+    if status == "PASS":
+        assert checked.ok, checked.errors
+    else:
+        assert "checkpoint_not_satisfied" in checked.errors
+
+
 def test_passed_kappa_operand_survives_an_independent_failure(tmp_path):
     from audit.proofs import Met
 

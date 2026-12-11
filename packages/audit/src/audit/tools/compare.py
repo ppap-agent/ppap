@@ -6,19 +6,40 @@ from collections.abc import Callable, Collection, Hashable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import TypeVar
 
+from audit.models import Artifact, _Text
+
 
 def compact(value: object) -> str:
     """Comparable text: width-folded, spaces removed, case-folded, trailing colon dropped."""
     return "".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split()).casefold().rstrip(":：")
 
 
-def inline_field_value(text: str, label: str) -> str | None:
-    """Read this label's value in a multi-field cell or paragraph."""
+class FollowingLine(Artifact):
+    """The field value occupies the next line after this label in the same original location."""
+
+    after_label: _Text
+
+
+FieldLabel = _Text | FollowingLine
+
+
+def inline_field_value(text: str, label: FieldLabel) -> str | None:
+    """Read the selected value from its own label in a cell or paragraph."""
+    next_line = isinstance(label, FollowingLine)
+    name = label.after_label if isinstance(label, FollowingLine) else label
+    lines = text.splitlines()
     values = set()
-    for line in text.splitlines():
+    for index, line in enumerate(lines):
         pair = re.split(r"[:：=]", line, maxsplit=1)
-        if pair[0].strip().casefold() == label.strip().casefold():
-            values.add(pair[1].strip() if len(pair) == 2 else "")
+        if pair[0].strip().casefold() != name.strip().casefold():
+            continue
+        suffix = pair[1].strip() if len(pair) == 2 else ""
+        if next_line:
+            if suffix:
+                return None
+            values.add(lines[index + 1].strip() if index + 1 < len(lines) else "")
+        else:
+            values.add(suffix)
     return values.pop() if len(values) == 1 else None
 
 

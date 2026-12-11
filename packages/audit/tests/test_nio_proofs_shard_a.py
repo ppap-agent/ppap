@@ -501,7 +501,7 @@ def test_n10_binds_only_the_requested_phase(tmp_path, stage, expected):
 
 
 @pytest.mark.parametrize("number", [1, 3])
-@pytest.mark.parametrize(("cpk", "expected"), [(1.33, "NG"), (1.34, "PASS"), (1.50, "PASS"), ("待定", "NG"), ("na", "PASS")])
+@pytest.mark.parametrize(("cpk", "expected"), [(1.33, "NG"), (1.34, "PASS"), (1.50, "PASS"), ("待定", "NG"), ("na", "PASS"), ("1_5", "NG"), ("1.50无量纲", "NG"), ("1.50E+0", "PASS")])
 def test_n10_published_cpk_requirement_and_checker_agree(tmp_path, number, cpk, expected):
     from decimal import Decimal
 

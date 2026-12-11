@@ -13,7 +13,7 @@ from pydantic import Field, field_validator, model_serializer, model_validator
 
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.models import Artifact, EvidenceSource, Locator, _Text
-from audit.tools.compare import compact
+from audit.tools.compare import FieldLabel, compact
 from audit.tools.measurement_formula import MeasurementFormula, MeasurementOperands, ScoreOperands
 from audit.tools.pfmea_scores import PfmeaScoreFormula
 from audit.tools.quantity_ir import same_spec_text
@@ -92,8 +92,9 @@ def bound_value(actual: str, unit: str) -> Decimal | None:
     from audit.tools.read import decimal_value
 
     value = actual.strip()
-    if unit and value.endswith(unit):
-        return decimal_value(value.removesuffix(unit))
+    # These labels describe how the checker compares bare values; an original cannot append them as units.
+    if unit not in {"原值", "无量纲", "比例"}:
+        value = value.removesuffix(unit).rstrip()
     if value.endswith("%"):
         return None
     return decimal_value(value)
@@ -235,7 +236,7 @@ class TargetDefect(Artifact):
     field: _Text
     source: EvidenceSource
     actual: str = ""
-    inline_label: _Text | None = None
+    inline_label: FieldLabel | None = None
     expect: TargetExpect
     rule_quote: _Text
     unit_sources: tuple[EvidenceSource, ...] = ()
@@ -258,7 +259,7 @@ class TargetCheckpoint(Artifact):
     field: _Text
     file_version_id: _Text
     locator: Locator
-    inline_label: _Text | None = None
+    inline_label: FieldLabel | None = None
     source_kind: Literal["structure", "visual"]
     rule_quote: _Text
     expect: Annotated[NonEmptyExpect | InSetExpect | BoundsCriterion | EqualsExpect, Field(discriminator="kind")]
@@ -806,7 +807,9 @@ def proof_all(*proofs: ClauseProof, scope: ReadScope | None = None, notes: tuple
 
 def proof_any(*alternatives: ClauseProof, point_id: str, requirement: str, rule_quote: str, scope: ReadScope | None = None) -> ClauseProof:
     result = _select_alternative(alternatives, point_id, requirement, rule_quote, scope)
-    if len(alternatives) > 1 and result.fact_evaluation is None and any(branch.target_checks or branch.relation_checks or branch.branch_proof() for branch in alternatives):
+    # A second passing alternative remains a witness if a review reopens the first.
+    keep_branches = sum(branch.status == "PASS" for branch in alternatives) > 1 or any(branch.target_checks or branch.relation_checks or branch.branch_proof() for branch in alternatives)
+    if len(alternatives) > 1 and result.fact_evaluation is None and keep_branches:
         choice = AnyOf(branches=alternatives, point_id=point_id, requirement=requirement, rule_quote=rule_quote, scope=scope)
         return result.model_copy(update={"composition": choice})
     return result

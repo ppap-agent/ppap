@@ -543,6 +543,75 @@ def test_rule_gap_can_reopen_a_pass_but_an_unrelated_gap_cannot_remove_a_defect(
     assert not diagnostic_is_complete({"finding": corrected.model_dump()})
 
 
+@pytest.mark.parametrize(
+    ("gap_kind", "sites", "second_witness", "rejection"),
+    [
+        ("unread_gap", ("Z70",), False, "unbound_review_obligation"),
+        ("unread_gap", ("A22", "Z70"), False, "unbound_review_obligation"),
+        ("unread_gap", ("A22",), False, "review_witness_still_valid"),
+        ("unread_gap", ("A22",), True, "review_witness_still_valid"),
+        ("blocked_gap", ("A22",), False, "unbound_review_obligation"),
+        ("rule_gap", ("A22",), False, None),
+    ],
+)
+def test_nio_submission_reason_review_uses_its_own_original_witnesses(tmp_path, gap_kind, sites, second_witness, rejection):
+    from agent.deep_review import check_review
+    from audit.checkers.nio.N17.checker import submission_reason_selected
+    from audit.presets import preset_clause_text
+    from documents.original import Original
+    from openpyxl import Workbook
+
+    path = tmp_path / "psw.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "零件提交保证书"
+    sheet["A1"], sheet["A21"], sheet["A25"] = "零件提交保证书 PSW", "提交原因", "认可情况"
+    sheet["A22"] = "☒ 为选中示例" if gap_kind == "rule_gap" else "☒ 首次提交"
+    if second_witness:
+        sheet["A23"] = "其他-请在下方说明：设计更改"
+    sheet["Z70"] = "=1+1"
+    book.save(path)
+    book.close()
+
+    clause_id = "N17:7"
+    rule = preset_clause_text("蔚来", clause_id)
+    baseline = submission_reason_selected(Original("file-a", path))
+    assert baseline.status == "PASS"
+    if second_witness:
+        branches = baseline.proof.branch_proof().branches
+        assert [b.cited_sources()[0].locator.cell for b in branches if b.status == "PASS"] == ["A22", "A23"]
+    snapshot, sources, *_ = build(path.read_bytes(), path.name)
+    target = replace(
+        snapshot.targets[0], binding=replace(snapshot.targets[0].binding, entrypoints={clause_id: "checker:submission_reason_selected"}), rules={"rules": [{"id": clause_id, "rule_to_check": rule}]}
+    )
+    if gap_kind == "unread_gap":
+        gap = {"kind": gap_kind, "point_id": "selection", "scope_label": "提交原因", "reason": "无法读出勾选状态", "sources": [cell_source(cell, "", sheet.title) for cell in sites]}
+    elif gap_kind == "blocked_gap":
+        gap = {
+            "kind": gap_kind,
+            "point_id": "selection",
+            "dependency_clause_id": "不存在的条款",
+            "dependency_point_id": "不存在的检查点",
+            "sources": [cell_source("A22", sheet["A22"].value, sheet.title)],
+        }
+    else:
+        gap = {"kind": gap_kind, "point_id": "selection", "rule_quote": "区域内文字带", "question": "选项旁的印刷示例能否作为勾选？", "sources": [cell_source("A22", sheet["A22"].value, sheet.title)]}
+    proposal = DeepReview.model_validate(
+        {"file_version_id": "file-a", "reviews": [{"clause_id": clause_id, "decision": "corrected", "reason": "核对提交原因原件", "outcomes": [{"kind": "undetermined", "gap": gap}]}]}
+    )
+    (record,) = check_review(
+        proposal,
+        target=target,
+        program={clause_id: {"status": baseline.status, "proof": baseline.proof.model_dump(mode="json")}},
+        reader=OriginalReader(snapshot, sources, tmp_path),
+        unavailable=frozenset(),
+    )
+    if rejection:
+        assert (record["decision"], record["rejection"]) == ("rejected", rejection)
+    else:
+        assert (record["decision"], record["status"]) == ("corrected", "UNABLE")
+
+
 def test_not_applicable_correction_requires_a_basis_and_witness(tmp_path, monkeypatch):
     code = pending_scalar_checker("工序", "A2", "check_in_set(original, allowed=('OP20',), exempt_tokens=('OP10',), **arguments)")
     snapshot, sources, spec, suite = build(checker_code=code, rule_a="仅适用于 OP20 工序，OP10 豁免")
