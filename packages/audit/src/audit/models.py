@@ -99,6 +99,11 @@ class EvidenceSource(Artifact):
     excerpt: str = Field(default="", max_length=500)
     source_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
+    @property
+    def location_key(self) -> tuple[str, str, Locator]:
+        """Identify the observation site independently of the text read there."""
+        return self.file_version_id, self.kind, self.locator
+
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)

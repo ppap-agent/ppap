@@ -60,7 +60,6 @@ def _stage(evidence: ClauseEvidence, field: str) -> None:
         criterion=_STAGE_CPK if field == "P阶段Cpk结果" else _STAGE_DECISION,
         rule_quote=evidence.rule_text,
         stop_at_empty_key=True,
-        inherit_key=True,
     )
     if proof is not None:
         evidence.outcomes.extend(proof.outcomes)

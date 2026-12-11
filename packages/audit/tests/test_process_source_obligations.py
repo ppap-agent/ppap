@@ -63,6 +63,83 @@ def test_complete_revision_after_thirty_partial_records(tmp_path):
     assert any(s.excerpt == "修订压接" for s in result.evidence.sources)
 
 
+@pytest.mark.parametrize(
+    ("anchor", "has_revision", "expected"),
+    [("D5", True, "NG"), ("B2", True, "UNABLE"), ("C9", True, "UNABLE"), ("D5", False, "NG")],
+)
+def test_pfmea_citation_and_revision_search_their_own_graphic_regions(tmp_path, anchor, has_revision, expected):
+    from openpyxl.drawing.image import Image
+    from PIL import Image as Raster
+
+    path = tmp_path / "study.xlsx"
+    image = tmp_path / "annotation.png"
+    Raster.new("RGB", (4, 4), "black").save(image)
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "PFMEA"
+    sheet.append(["版本号", "修改日期", "修改内容", "修改人"])
+    sheet.append(["A", "2026-12-01", "变更尺寸", "测试" if has_revision else None])
+    sheet.append([])
+    sheet.append(ANALYSIS)
+    sheet.append(["工序10", "尺寸", "偏移", "夹具定位", 5, 3, 4])
+    sheet.append(["工序20", "角度", "超差", "旋转", 5, 3, 4])
+    sheet.append(["附件"])
+    sheet.add_image(Image(image), anchor)
+    book.save(path)
+    book.close()
+
+    item = checked(require_citation_and_record, path)
+    assert item.status == expected, item.suggestions
+    defects = [outcome.defect for outcome in item.proof.outcomes if outcome.kind == "violated"]
+    if anchor == "D5":
+        (defect,) = defects
+        assert defect.point_id.startswith("lesson-citation:")
+        assert {s.locator.start for s in defect.sources} == {"A1", "A7"}
+        assert ("修改记录检索未完成" in item.suggestions) == (not has_revision)
+    else:
+        assert not defects
+        assert anchor in item.suggestions
+    assert any(outcome.kind == "met" and "修改记录有效" in outcome.summary for outcome in item.proof.outcomes) == has_revision
+
+
+@pytest.mark.parametrize("layout", ["adjacent", "parallel", "footer"])
+def test_pfmea_revision_rows_belong_to_the_change_history(tmp_path, layout):
+    citation = ["经验教训：参考 TS-95 工单中的压接开裂投诉"]
+    labels = ["版本号", "修改日期", "修改内容", "修改人"]
+    revision = ["A", "2026-12-01", "变更尺寸", "李工"]
+    operation = ["工序10", "尺寸", "偏移", "夹具定位", 5, 3, 4, "SC"]
+    if layout == "adjacent":
+        rows = [citation, labels, [*revision[:3], None], ["质量资料"], ANALYSIS, operation]
+    elif layout == "parallel":
+        rows = [citation, [*ANALYSIS, *labels], [*operation, *revision]]
+    else:
+        rows = [citation, ANALYSIS, operation, revision, labels]
+
+    result = checked(require_citation_and_record, write_book(tmp_path / "pfmea.xlsx", ("PFMEA", rows)))
+    if layout == "adjacent":
+        assert result.status == "NG", result.suggestions
+        assert [p.point_id.split(":")[0] for p in result.proof.proof_points()] == ["revision-record"]
+    else:
+        assert result.status == "PASS", result.suggestions
+        revision_sources = next(o.witnesses for o in result.proof.outcomes if o.kind == "met" and "修改记录有效" in o.summary)
+        assert {s.excerpt for s in revision_sources} == set(revision)
+
+
+@pytest.mark.parametrize(("header", "expected"), [(True, "UNABLE"), (False, "NG")])
+def test_pfmea_ambiguous_lesson_is_relevant_only_in_the_citation_scope(tmp_path, header, expected):
+    vague = "参考以往经验"
+    rows = [
+        ["版本号", "修改日期", "修改内容", "修改人"],
+        ["A", "2026-12-01", "变更尺寸", "李工"],
+        [vague if header else "质量资料"],
+        ANALYSIS,
+        ["工序10", "尺寸", "偏移", "夹具定位" if header else vague, 5, 3, 4, "SC"],
+    ]
+    result = checked(require_citation_and_record, write_book(tmp_path / "pfmea.xlsx", ("PFMEA", rows)))
+    assert result.status == expected, result.suggestions
+    assert ("笼统的经验表述" in result.suggestions) == header
+
+
 @pytest.mark.parametrize(("taken", "priority", "expected"), [("已完成设计变更", "H", "PASS"), ("调整夹具，无设计变更", "H", "NG"), ("已完成设计变更", "H/L", "NG"), ("拟修改设计", "H", "UNABLE")])
 def test_actual_change_and_single_action_priority(tmp_path, taken, priority, expected):
     headers = ["潜在失效模式", "潜在失效后果", "潜在失效原因", "严重度", "频度", "探测度", "探测\nDetect", "行动优先级", "建议措施", "责任人/目标完成日期", "采取的措施", "S", "O", "D"]

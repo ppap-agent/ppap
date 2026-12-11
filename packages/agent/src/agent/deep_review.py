@@ -530,9 +530,14 @@ def check_review(
         elif reason := _protected_reason(finding):
             problem = reason
         else:
-            problem = _check_proof_sources(proof, reader, allowed_versions)
+            baseline = ClauseProof.model_validate(finding["proof"]) if finding.get("proof") is not None else ClauseProof(outcomes=())
+            submitted = proof
+            if proof.scope is not None and baseline.scope is not None:
+                # A saved correction includes the program's original search receipt. Only new citations are review evidence.
+                fresh = tuple(s for s in proof.scope.searched_sources if s not in baseline.scope.searched_sources)
+                submitted = proof.model_copy(update={"scope": proof.scope.model_copy(update={"searched_sources": fresh})})
+            problem = _check_proof_sources(submitted, reader, allowed_versions)
             if problem is None:
-                baseline = ClauseProof.model_validate(finding["proof"]) if finding.get("proof") is not None else ClauseProof(outcomes=())
                 checked = ProofChecker.verify_clause_proof(
                     proof,
                     target_version=target.file_version_id,

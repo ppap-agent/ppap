@@ -53,6 +53,8 @@ def load_workbook_auto(file_url: str) -> Workbook:
 def original_fact(carrier: CarrierWorkbook, fact: RawFact[object]) -> RawFact[object]:
     if carrier.source_format in {"docx", "pdf"}:
         return carrier.translate_fact(fact)
+    if isinstance(fact, Unread) and fact.source is not None:
+        return Unread(fact.reason, fact.source.model_copy(update={"excerpt": ""}))
     if isinstance(fact, Read) and carrier.try_translate_source(fact.source) is None:
         # A worksheet value alone cannot establish what was written in a cell covered by artwork.
         return Unread("原件单元格的内容未能核实", fact.source.model_copy(update={"excerpt": ""}))

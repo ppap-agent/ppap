@@ -166,6 +166,101 @@ def test_a_and_b_or_c_and_scope_coverage():
     assert proof_all(a, ClauseProof(outcomes=())).status == "ERR"
 
 
+@pytest.mark.parametrize(("a", "b", "expected"), [("1.50", "1.20", "PASS"), ("1.20", "1.50", "PASS"), ("1.20", "1.25", "NG")])
+def test_declared_disjunction_accounts_for_the_two_alternatives_and_keeps_the_decisive_predicate(tmp_path, a, b, expected):
+    from audit.proofs import BoundsCriterion
+    from audit.tools.audit_ir import check_bounds
+    from documents.original import Original
+
+    limit = BoundsCriterion(unit="无量纲", lower=Decimal("1.33"), lower_inclusive=False)
+    args = dict(point_id="alternatives", requirement=RULE, rule_quote=RULE)
+    original = Original("target", tmp_path / "target.xlsx")
+
+    @clause("choice", field_criteria={"Cpk": limit})
+    def choice(doc, batch):
+        left = check_bounds(Read(a, cell(a)), limit, point_id="OP10", field="Cpk", rule_quote=RULE)
+        right = check_bounds(Read(b, cell(b, address="B1")), limit, point_id="OP20", field="Cpk", rule_quote=RULE)
+        return proof_all(proof_any(left, right, **args), ClauseProof(outcomes=(Met(witnesses=(cell("记录", address="C1"),)),)))
+
+    result = choice(original)
+    assert result.status == expected
+    proof = ClauseProof.model_validate_json(result.proof.model_dump_json())
+    assert proof.fact_evaluation is None and proof.composition is not None
+    assert {c.point_id for c in proof.evaluated_target_checks()} == {"OP10", "OP20"}
+    actual = {"A1": a, "B1": b, "C1": "记录"}
+    assert check_proof(proof, lambda _, loc: actual[loc.cell]).ok
+    if expected == "PASS":
+        winner = "OP10" if a == "1.50" else "OP20"
+        assert [c.point_id for c in proof.target_checks] == [winner]
+        loser_address = "B1" if winner == "OP10" else "A1"
+        replacement = check_bounds(
+            Read(actual[loser_address], cell(actual[loser_address], address=loser_address)), limit, point_id="OP20" if winner == "OP10" else "OP10", field="Cpk", rule_quote=RULE
+        )
+        revised = ProofChecker.verify_clause_proof(replacement, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, text_reader=lambda _, loc: actual[loc.cell], review_of=proof)
+        assert not revised.ok
+    else:
+        assert [p.point_id for p in proof.proof_points()] == ["alternatives"]
+    # An intact original cannot be made to support an altered result by hiding it inside an OR.
+    actual["A1"] = "2.00"
+    assert not check_proof(proof, lambda _, loc: actual[loc.cell]).ok
+
+
+def test_discarded_disjunction_cannot_excuse_a_missing_required_process(tmp_path):
+    from audit.proofs import BoundsCriterion
+    from audit.tools.audit_ir import check_bounds
+    from documents.original import Original
+
+    limit = BoundsCriterion(unit="无量纲", lower=Decimal("1.33"), lower_inclusive=False)
+
+    @clause("both", field_criteria={"Cpk": limit})
+    def audit(doc, batch):
+        op10 = check_bounds(Read("1.50", cell("1.50")), limit, point_id="OP10", field="Cpk", rule_quote=RULE)
+        op20 = check_bounds(Read("1.20", cell("1.20", address="B1")), limit, point_id="OP20", field="Cpk", rule_quote=RULE)
+        proof_any(op10, op20, point_id="either", requirement=RULE, rule_quote=RULE)
+        return op10
+
+    assert audit(Original("target", tmp_path / "target.xlsx")).status == "ERR"
+
+
+def test_exempt_alternatives_keep_both_frozen_predicates():
+    def waive(field, address):
+        return check_in_set(Read("免检", cell("免检", address=address)), point_id=field, field=field, allowed=("批准",), exempt_tokens=("免检",), rule_quote=RULE)
+
+    proof = proof_any(waive("签字", "A1"), waive("盖章", "B2"), point_id="approval", requirement=RULE, rule_quote=RULE)
+    assert proof.status == "NA" and proof.fact_evaluation is None
+    assert [check.point_id for check in proof.target_checks] == ["签字", "盖章"]
+    assert check_proof(proof, lambda *_: "免检").ok
+    assert not check_proof(proof, lambda _, loc: "免检" if loc.cell == "A1" else "待定").ok
+
+
+def test_confirmation_keeps_the_numeric_check_of_the_satisfied_branch():
+    scalar = check_in_bounds(Read("1.50", cell("1.50")), point_id="OP10", field="Cpk", rule_quote=RULE, unit="无量纲", lower=Decimal("1.33"))
+    question = FactQuestion(file_version_id="target", field="批准", prompt="是否有客户批准？", answer_type="boolean", locator=cell("", address="B2").locator)
+    waiting = ClauseProof(
+        outcomes=(Undetermined(gap=UnreadGap(point_id="批准", scope_label="批准", reason="待核")),),
+        fact_questions=(question,),
+        fact_evaluation=BooleanFactEvaluation(file_version_id="target", facts={"批准": None}, description="客户批准"),
+    )
+    bad = check_non_empty(Read("", cell("", address="C1")), point_id="另一证据", field="另一证据", rule_quote=RULE)
+    baseline = proof_any(proof_all(scalar, waiting), bad, point_id="any", requirement=RULE, rule_quote=RULE)
+    assert baseline.status == "UNABLE" and baseline.fact_evaluation is not None
+    verified = verify_fact_answer_proof(baseline, {"批准": True}, target_version="target", allowed_versions=VERSIONS, rule_text=RULE)
+    assert verified.ok, verified.errors
+    proof = verified.proof
+    assert proof.status == "PASS" and not proof.fact_questions and proof.fact_evaluation is None
+    assert proof.target_checks == scalar.target_checks
+    assert {c.point_id for c in proof.evaluated_target_checks()} == {"OP10", "另一证据"}
+
+
+def test_positive_or_cannot_drop_witness_value_check():
+    real = cell("1.20")
+    claimed = check_in_bounds(Read("1.50", real), point_id="OP10", field="Cpk", rule_quote=RULE, unit="无量纲", lower=Decimal("1.33"))
+    still_unread = ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="approval", scope_label="批准", reason="未读")),))
+    chosen = proof_any(claimed, still_unread, point_id="either", requirement=RULE, rule_quote=RULE)
+    assert chosen.status == "PASS"
+    assert "checkpoint_not_satisfied" in check_proof(chosen, lambda *_: "1.20").errors
+
+
 def test_composition_preserves_the_only_branch_and_incomplete_child_reads():
     source = cell("OP10")
     passed = check_non_empty(Read("OP10", source), point_id="process", field="工序", rule_quote=RULE)
@@ -671,3 +766,30 @@ def test_review_can_keep_a_located_quantity_that_the_frozen_predicate_cannot_eva
     assert cp.status == "UNABLE"
     checked = ProofChecker.verify_clause_proof(cp, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, text_reader=lambda version, locator: "见图", review_of=cp)
     assert checked.ok, checked.errors
+
+
+@pytest.mark.parametrize("extra_witness", [False, True])
+def test_a_witness_cannot_remove_a_frozen_scope_gap_at_another_location(extra_witness):
+    known = cell("OP10", address="A2")
+    other = cell("", address="A3")
+    check = check_non_empty(Read("OP10", known), field="工序", point_id="process", rule_quote=RULE)
+    gap = UnreadGap(point_id="process", scope_label="第二行工序", reason="未读到第二行编号", sources=(other,))
+    frozen = check.model_copy(update={"scope": ReadScope(total=2, checked=1, unread=(gap,), searched_sources=(known,))})
+    assert frozen.status == "UNABLE"
+    candidate = proof_all(check, ClauseProof(outcomes=(Met(witnesses=(other,)),))) if extra_witness else check
+    review = ProofChecker.verify_clause_proof(
+        candidate, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, review_of=frozen, text_reader=lambda version, locator: {"A2": "OP10", "A3": ""}[locator.cell]
+    )
+    assert not review.ok
+
+
+def test_two_predicates_at_one_cell_cannot_close_two_unread_sites():
+    shared = cell("", address="A2")
+    other = cell("", address="A3")
+    first = check_non_empty(Unread("待核", shared), field="结果", point_id="present", rule_quote=RULE)
+    second = check_in_set(Unread("待核", shared), allowed=("OK",), field="结果", point_id="allowed", rule_quote=RULE)
+    gaps = (first.outcomes[0].gap, second.outcomes[0].gap)
+    frozen = proof_all(first, second, scope=ReadScope(total=2, checked=0, unread=gaps, searched_sources=(shared, other)))
+    proposed = ClauseProof(outcomes=(Met(witnesses=(cell("OK", address="A2"),)),))
+    checked = ProofChecker.verify_clause_proof(proposed, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, text_reader=lambda version, locator: "OK", review_of=frozen)
+    assert "review_scope_mismatch" in checked.errors

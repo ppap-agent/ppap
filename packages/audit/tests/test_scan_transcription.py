@@ -176,6 +176,26 @@ def test_a_transcribed_cell_is_cited_by_its_page_and_the_conclusion_says_so(tran
     assert all(getattr(item.locator, "region", None) is None for item in prepared.evidence.sources)
 
 
+def test_other_branch_can_prove_an_alternative_after_the_selected_scan_read_fails(transcribed_tables):
+    from audit.checker_core import ProofChecker
+    from audit.proofs import proof_any
+    from audit.tools.audit_ir import Read, check_non_empty
+
+    rule = "填写量具编号或使用地点"
+    with transcribed_tables() as facts:
+        unclear = facts.cite(*cell(facts, st.UNREADABLE))
+        known = facts.cite(*cell(facts, "G-01"))
+        shop = check_non_empty(Read(st.UNREADABLE, unclear), point_id="shop", field="使用地点", rule_quote=rule)
+        gauge = check_non_empty(Read("G-01", known), point_id="gauge", field="量具编号", rule_quote=rule)
+        observations = proof_any(shop, gauge, point_id="identity", requirement=rule, rule_quote=rule)
+        assert observations.target_checks == shop.target_checks
+        proof = facts.finish_proof(observations).proof
+    assert proof.status == "PASS" and proof.target_checks == gauge.target_checks
+    assert proof.fact_evaluation is None and proof.fact_questions == ()
+    assert [branch.status for branch in proof.composition.branches] == ["UNABLE", "PASS"]
+    assert ProofChecker.verify_clause_proof(proof, target_version="v1", allowed_versions={"v1"}, rule_text=rule).ok
+
+
 def test_a_conclusion_read_from_an_unreadable_cell_is_not_reached(transcribed_tables):
     with transcribed_tables() as facts:
         unclear = facts.cite(*cell(facts, st.UNREADABLE))

@@ -255,6 +255,10 @@ class TargetCheckpoint(Artifact):
     merge_scope: MergeScope = "clause"
     unit_sources: tuple[EvidenceSource, ...] = ()
 
+    @property
+    def location_key(self) -> tuple[str, str, Locator]:
+        return self.file_version_id, self.source_kind, self.locator
+
     def supporting_sources(self) -> tuple[EvidenceSource, ...]:
         if isinstance(self.expect, EqualsExpect):
             return (*self.unit_sources, self.expect.authority_source)
@@ -328,7 +332,7 @@ class RelationCheckpoint(Artifact):
 
     def binds(self, defect: ConflictDefect) -> bool:
         def operand(role: str, value: str, source: EvidenceSource) -> tuple:
-            return role, value, source.file_version_id, source.kind, source.locator
+            return role, value, source.location_key
 
         return (
             (self.point_id, self.field, self.comparison, self.merge_scope) == (defect.point_id, defect.field, defect.comparison, defect.merge_scope)
@@ -457,7 +461,7 @@ class BooleanFactEvaluation(Artifact):
         return {field: observed if observed is not None else answer if isinstance(answer := answers.get(field), bool) else None for field, observed in self.facts.items()}
 
 
-class PendingAll(Artifact):
+class AllOf(Artifact):
     kind: Literal["all"] = "all"
     branches: tuple[ClauseProof, ...] = Field(min_length=1)
     scope: ReadScope | None = None
@@ -467,7 +471,7 @@ class PendingAll(Artifact):
         return proof_all(*branches, scope=self.scope, notes=self.notes)
 
 
-class PendingAny(Artifact):
+class AnyOf(Artifact):
     kind: Literal["any"] = "any"
     branches: tuple[ClauseProof, ...] = Field(min_length=2)
     scope: ReadScope | None = None
@@ -479,7 +483,7 @@ class PendingAny(Artifact):
         return proof_any(*branches, scope=self.scope, point_id=self.point_id, requirement=self.requirement, rule_quote=self.rule_quote)
 
 
-FactEvaluation = BooleanFactEvaluation | PendingAll | PendingAny
+FactEvaluation = BooleanFactEvaluation | AllOf | AnyOf
 
 
 class Met(Artifact):
@@ -513,7 +517,7 @@ def _scope_sources(scope: ReadScope | None) -> tuple[EvidenceSource, ...]:
     return (*scope.searched_sources, *(source for gap in scope.unread for source in gap.sources))
 
 
-def _outcome_sources(outcome: PointOutcome) -> tuple[EvidenceSource, ...]:
+def outcome_sources(outcome: PointOutcome) -> tuple[EvidenceSource, ...]:
     if isinstance(outcome, (Met, NotApplicable)):
         return outcome.witnesses
     if isinstance(outcome, Undetermined):
@@ -587,6 +591,7 @@ class ClauseProof(Artifact):
     scope: ReadScope | None = None
     fact_questions: tuple[FactQuestion, ...] = ()
     fact_evaluation: FactEvaluation | None = None
+    composition: AllOf | AnyOf | None = Field(default=None, exclude_if=lambda value: value is None)
     severity: Literal["A", "B", "C"] | None = None
     severity_reason: str | None = Field(default=None, max_length=500)
 
@@ -606,27 +611,16 @@ class ClauseProof(Artifact):
             return "ERR"
         return "PASS"
 
-    def with_confirmed_facts(self, version: str, answers: Mapping[str, object], *, check_branch: Callable[[ClauseProof], None] | None = None) -> Self:
+    def with_confirmed_facts(self, version: str, answers: Mapping[str, object], *, check_branch: Callable[[ClauseProof], None] | None = None) -> ClauseProof:
         """Evaluate the clause's frozen questions at their original locations."""
         formula = self.fact_evaluation
-        if isinstance(formula, (PendingAll, PendingAny)):
+        if isinstance(formula, (AllOf, AnyOf)):
             branches = tuple(branch.with_confirmed_facts(version, answers, check_branch=check_branch) for branch in formula.branches)
             if check_branch is not None:
                 for branch in branches:
                     if branch.status != "ERR":
                         check_branch(branch)
-            combined = formula.compose(branches)
-            retained = tuple(o for o in self.outcomes if o in combined.outcomes)
-            added_outcomes = tuple(o for o in combined.outcomes if o not in retained)
-            return self.model_copy(
-                update={
-                    "outcomes": (*retained, *added_outcomes),
-                    "scope": combined.scope,
-                    "notes": combined.notes,
-                    "fact_questions": combined.fact_questions,
-                    "fact_evaluation": combined.fact_evaluation,
-                }
-            )
+            return self.recompose(formula, branches)
         answered: set[str] = set()
         resolved: set[str] = set()
         added: list[PointOutcome] = []
@@ -641,7 +635,7 @@ class ClauseProof(Artifact):
             if frozen_defect and q.when_false and frozen_defect != q.when_false:
                 raise ValueError("conflicting_fact_predicates")
             defect = q.when_false or frozen_defect
-            if defect and not any(s.file_version_id == version and s.locator == q.locator for s in _outcome_sources(Violated(defect=defect))):
+            if defect and not any(s.file_version_id == version and s.locator == q.locator for s in outcome_sources(Violated(defect=defect))):
                 raise ValueError("fact_defect_at_other_location")
             if value and in_formula:
                 source = EvidenceSource(file_version_id=version, kind="visual", locator=q.locator, excerpt=f"{q.field}=True")
@@ -676,6 +670,33 @@ class ClauseProof(Artifact):
             }
         )
 
+    def branch_proof(self) -> AllOf | AnyOf | None:
+        """The operator used to derive this result, whether or not it needs an answer."""
+        return self.fact_evaluation if isinstance(self.fact_evaluation, (AllOf, AnyOf)) else self.composition
+
+    def recompose(self, operator: AllOf | AnyOf, branches: tuple[ClauseProof, ...]) -> ClauseProof:
+        """Apply the same operator to new facts, preserving the clause's independent checks and annotations."""
+        before = operator.compose(operator.branches)
+        result = operator.compose(branches)
+        order = {outcome: index for index, outcome in enumerate(self.outcomes)}
+        return result.model_copy(
+            update={
+                "outcomes": tuple(sorted(result.outcomes, key=lambda item: order.get(item, len(self.outcomes)))),
+                "target_checks": tuple(dict.fromkeys((*result.target_checks, *(c for c in self.target_checks if c not in before.target_checks)))),
+                "relation_checks": tuple(dict.fromkeys((*result.relation_checks, *(c for c in self.relation_checks if c not in before.relation_checks)))),
+                "notes": tuple(dict.fromkeys((*result.notes, *(n for n in self.notes if n not in before.notes)))),
+                "severity": self.severity if self.severity != before.severity else result.severity,
+                "severity_reason": self.severity_reason if self.severity_reason != before.severity_reason else result.severity_reason,
+            }
+        )
+
+    def evaluated_target_checks(self) -> set[TargetCheckpoint]:
+        found = set(self.target_checks)
+        if operator := self.branch_proof():
+            for branch in operator.branches:
+                found.update(branch.evaluated_target_checks())
+        return found
+
     def required_target_checks(self) -> tuple[TargetCheckpoint, ...]:
         checks = {check.point_id: check for check in self.target_checks}
         for outcome in self.outcomes:
@@ -689,7 +710,7 @@ class ClauseProof(Artifact):
         return (*operands, *fields)
 
     def cited_sources(self) -> tuple[EvidenceSource, ...]:
-        sources = (source for outcome in self.outcomes for source in _outcome_sources(outcome))
+        sources = (source for outcome in self.outcomes for source in outcome_sources(outcome))
         return tuple(dict.fromkeys((*sources, *self._comparison_sources(), *_scope_sources(self.scope))))
 
     def unread_locations(self) -> set[EvidenceSource]:
@@ -698,7 +719,7 @@ class ClauseProof(Artifact):
         if unresolved:
             for outcome in self.outcomes:
                 if not (isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap)):
-                    unresolved.difference_update(_outcome_sources(outcome))
+                    unresolved.difference_update(outcome_sources(outcome))
             unresolved.difference_update(self._comparison_sources())
             if self.scope is not None:
                 unresolved.difference_update(self.scope.searched_sources)
@@ -757,8 +778,12 @@ def proof_all(*proofs: ClauseProof, scope: ReadScope | None = None, notes: tuple
     if len(proofs) == 1 and not (scope or notes):
         evaluation = proofs[0].fact_evaluation
     elif questions or any(proof.fact_evaluation is not None for proof in proofs):
-        evaluation = PendingAll(branches=proofs, scope=scope, notes=notes)
+        evaluation = AllOf(branches=proofs, scope=scope, notes=notes)
+    composition = None
+    if evaluation is None and any(proof.composition for proof in proofs):
+        composition = proofs[0].composition if len(proofs) == 1 and not (scope or notes) else AllOf(branches=proofs, scope=scope, notes=notes)
     return ClauseProof(
+        composition=composition,
         outcomes=outcomes,
         target_checks=tuple(check for proof in proofs for check in proof.target_checks),
         relation_checks=tuple(check for proof in proofs for check in proof.relation_checks),
@@ -770,6 +795,14 @@ def proof_all(*proofs: ClauseProof, scope: ReadScope | None = None, notes: tuple
 
 
 def proof_any(*alternatives: ClauseProof, point_id: str, requirement: str, rule_quote: str, scope: ReadScope | None = None) -> ClauseProof:
+    result = _select_alternative(alternatives, point_id, requirement, rule_quote, scope)
+    if len(alternatives) > 1 and result.fact_evaluation is None and any(branch.target_checks or branch.relation_checks or branch.branch_proof() for branch in alternatives):
+        choice = AnyOf(branches=alternatives, point_id=point_id, requirement=requirement, rule_quote=rule_quote, scope=scope)
+        return result.model_copy(update={"composition": choice})
+    return result
+
+
+def _select_alternative(alternatives: tuple[ClauseProof, ...], point_id: str, requirement: str, rule_quote: str, scope: ReadScope | None) -> ClauseProof:
     search_open = scope is not None and not scope.is_complete
     if len(alternatives) == 1:
         proof = alternatives[0]
@@ -778,12 +811,10 @@ def proof_any(*alternatives: ClauseProof, point_id: str, requirement: str, rule_
         if not search_open or proof.status != "NG":
             return proof_all(proof, scope=scope)
     if all(proof.status == "NA" for proof in alternatives):
-        return proof_all(*alternatives, scope=scope).model_copy(update={"target_checks": (), "relation_checks": ()})
+        return proof_all(*alternatives, scope=scope)
     for proof in alternatives:
         if proof.status == "PASS":
-            # A winning alternative proves the disjunction, but its scalar
-            # predicates are not mandatory for the other alternatives.
-            return proof.model_copy(update={"scope": proof.scope if search_open else _joined_scope((proof,), scope), "target_checks": (), "relation_checks": ()})
+            return proof.model_copy(update={"scope": proof.scope if search_open else _joined_scope((proof,), scope)})
     unresolved = [proof for proof in alternatives if proof.status in {"UNABLE", "ERR"}]
     if unresolved:
         # Keep the evidence for pending alternatives, including incomplete
@@ -794,7 +825,7 @@ def proof_any(*alternatives: ClauseProof, point_id: str, requirement: str, rule_
             scope=_joined_scope(pending, scope),
             fact_questions=tuple(question for proof in pending for question in proof.fact_questions),
             fact_evaluation=(
-                PendingAny(branches=alternatives, scope=scope, point_id=point_id, requirement=requirement, rule_quote=rule_quote)
+                AnyOf(branches=alternatives, scope=scope, point_id=point_id, requirement=requirement, rule_quote=rule_quote)
                 if any(proof.fact_questions or proof.fact_evaluation is not None for proof in pending)
                 else None
             ),

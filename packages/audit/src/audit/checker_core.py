@@ -18,6 +18,8 @@ from pydantic import ValidationError
 from audit.contracts import AuditResultItem, EvidenceSource, proof_result_fields
 from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfBlock, PdfCell, PdfPage, WordCell, WordParagraph, public_locator
 from audit.proofs import (
+    AllOf,
+    AnyOf,
     BlockedGap,
     BooleanFactEvaluation,
     BoundsCriterion,
@@ -31,8 +33,7 @@ from audit.proofs import (
     Met,
     NonEmptyExpect,
     NotApplicable,
-    PendingAll,
-    PendingAny,
+    ReadScope,
     RelationCheckpoint,
     RuleGap,
     ScopeDefect,
@@ -41,6 +42,7 @@ from audit.proofs import (
     TargetDefect,
     UnreadGap,
     Violated,
+    outcome_sources,
 )
 from audit.tools.compare import compact, inline_field_value
 
@@ -338,7 +340,7 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
                 if isinstance(source, dict) and source.get("file_version_id") in references:
                     try:
                         anchor = EvidenceSource.model_validate({key: source[key] for key in EvidenceSource.model_fields if key in source})
-                        observed_v2[(anchor.file_version_id, anchor.kind, anchor.locator, anchor.excerpt)] = (anchor, source)
+                        observed_v2[(*anchor.location_key, anchor.excerpt)] = (anchor, source)
                     except ValidationError:
                         continue
         checked_proof: ClauseProof | None = None
@@ -353,7 +355,7 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
             )
             if result.proof is not None and result.proof.status == finding.get("status"):
                 for anchor in result.proof.cited_sources():
-                    match = observed_v2.get((anchor.file_version_id, anchor.kind, anchor.locator, anchor.excerpt))
+                    match = observed_v2.get((*anchor.location_key, anchor.excerpt))
                     if match is None or match[0].source_sha256 not in (None, anchor.source_sha256):
                         break
                     cited.append(match[1])
@@ -625,31 +627,30 @@ def _review_gap_errors(
     if not gaps or not (targets or relations):
         return []
 
-    def slot(source: EvidenceSource) -> tuple[str, str, Locator]:
-        return source.file_version_id, source.kind, source.locator
-
     # Freeze each supporting value along with its role in this checkpoint.
-    inputs = {c.point_id: {slot(s): s.excerpt for s in c.supporting_sources()} for c in targets.values()}
+    inputs = {c.point_id: {s.location_key: s.excerpt for s in c.supporting_sources()} for c in targets.values()}
     for pair in relations.values():
-        inputs[pair.point_id] = {slot(pair.left_source): pair.left_value, slot(pair.right_source): pair.right_value}
-    target_slots = {key: (c.file_version_id, c.source_kind, c.locator) for key, c in targets.items()}
-    other_slots = {slot(s) for s in baseline.cited_sources()} - set(target_slots.values())
+        inputs[pair.point_id] = {pair.left_source.location_key: pair.left_value, pair.right_source.location_key: pair.right_value}
+    target_slots = {key: c.location_key for key, c in targets.items()}
+    other_slots = {s.location_key for s in baseline.cited_sources()} - set(target_slots.values())
     for supporting in inputs.values():
         other_slots.difference_update(supporting)
 
     errors = []
+    frozen_points = baseline.proof_points()
     for gap in gaps:
+        if gap in frozen_points:
+            continue
         key = gap.point_id
         if key not in inputs:
             # A mixed clause may include a separate visual or scope obligation.
-            if other_slots.isdisjoint(slot(s) for s in gap.sources):
+            if other_slots.isdisjoint(s.location_key for s in gap.sources):
                 errors.append("unbound_review_obligation")
             continue
         if not isinstance(gap, UnreadGap):
-            if gap not in baseline.proof_points():
-                errors.append("unbound_review_obligation")
+            errors.append("unbound_review_obligation")
             continue
-        cited = [s for s in gap.sources if slot(s) == target_slots.get(key) or slot(s) in inputs[key]]
+        cited = [s for s in gap.sources if s.location_key == target_slots.get(key) or s.location_key in inputs[key]]
         if not cited:
             errors.append("gap_checkpoint_mismatch")
             continue
@@ -657,7 +658,7 @@ def _review_gap_errors(
             original = originals.get(source)
             if original is None:
                 break
-            if slot(source) == target_slots.get(key):
+            if source.location_key == target_slots.get(key):
                 check = targets[key]
                 if not isinstance(check.locator, (ExcelCell, PdfCell, WordCell)):
                     break
@@ -665,12 +666,54 @@ def _review_gap_errors(
                 if value is None or isinstance(check.expect, BoundsCriterion) and check.expect.evaluate(value) is None:
                     break
             else:
-                expected = inputs[key][slot(source)]
+                expected = inputs[key][source.location_key]
                 if not expected.strip() or not _contains_excerpt(expected, original):
                     break
         else:
             errors.append("checkpoint_readable")
     return errors
+
+
+def _gap_has_checkpoint(gap: UnreadGap, targets: Mapping[str, TargetCheckpoint], relations: Mapping[str, RelationCheckpoint]) -> bool:
+    if check := targets.get(gap.point_id):
+        locations = {check.location_key, *(s.location_key for s in check.supporting_sources())}
+    elif pair := relations.get(gap.point_id):
+        locations = {pair.left_source.location_key, pair.right_source.location_key}
+    else:
+        return False
+    return all(s.location_key in locations for s in gap.sources)
+
+
+def _review_coverage(
+    baseline: ClauseProof,
+    proposed: ClauseProof,
+    targets: Mapping[str, TargetCheckpoint],
+    relations: Mapping[str, RelationCheckpoint],
+) -> tuple[ReadScope | None, bool]:
+    """Carry every unexamined unit forward until a verified outcome accounts for its frozen operands."""
+    obligations = {key: frozenset((c.location_key,)) for key, c in targets.items()}
+    for key, pair in relations.items():
+        obligations[key] = frozenset(s.location_key for s in (pair.left_source, pair.right_source))
+    witnesses = {s.location_key for outcome in proposed.outcomes if isinstance(outcome, (Met, NotApplicable, Violated)) for s in outcome_sources(outcome)}
+    points = proposed.proof_points()
+    pending_ids = {p.point_id for p in points if isinstance(p, (UnreadGap, RuleGap, BlockedGap))}
+    closed = {key: sites for key, sites in obligations.items() if key not in pending_ids and sites <= witnesses}
+
+    gaps = tuple(p for p in baseline.proof_points() if isinstance(p, UnreadGap))
+    bound = {g for g in gaps if _gap_has_checkpoint(g, targets, relations)}
+    resolved = {g for g in bound if g.point_id in closed}
+    covered = all(g in points or g in resolved or (g in bound and g.point_id in pending_ids) for g in gaps)
+
+    frozen = baseline.scope
+    if frozen is None:
+        if proposed.scope is None:
+            return None, covered
+        # Without a search receipt the only enumerable sites are the program's frozen operands.
+        sites = {site for group in obligations.values() for site in group}
+        return ReadScope(total=len(sites), checked=len(sites & witnesses)), covered
+    remaining = tuple(g for g in frozen.unread if g not in resolved)
+    completed = {closed[g.point_id] for g in frozen.unread if g in resolved}
+    return frozen.model_copy(update={"checked": min(frozen.total, frozen.checked + len(completed)), "unread": remaining}), covered
 
 
 class ProofChecker:
@@ -695,11 +738,13 @@ class ProofChecker:
         errors: list[str] = []
         if proof.status == "ERR":
             errors.append("invalid_proof_outcomes")
-        pending = proof.fact_evaluation
-        if isinstance(pending, (PendingAll, PendingAny)):
+        pending = proof.branch_proof() or proof.fact_evaluation
+        if isinstance(pending, (AllOf, AnyOf)):
             projected = pending.compose(pending.branches)
             if (
                 projected.status != proof.status
+                or (projected.fact_evaluation is None) != (proof.fact_evaluation is None)
+                or (projected.composition is None) != (proof.composition is None)
                 or Counter(projected.outcomes) != Counter(proof.outcomes)
                 or projected.scope != proof.scope
                 or projected.fact_questions != proof.fact_questions
@@ -707,7 +752,7 @@ class ProofChecker:
                 or not set(projected.relation_checks).issubset(proof.relation_checks)
             ):
                 errors.append("fact_branches_mismatch")
-            if isinstance(pending, PendingAny) and pending.rule_quote not in rule_text:
+            if isinstance(pending, AnyOf) and pending.rule_quote not in rule_text:
                 errors.append("rule_quote_not_in_clause")
             for branch in pending.branches:
                 if branch.status == "ERR":
@@ -722,7 +767,7 @@ class ProofChecker:
             errors.append("duplicate_point_id")
 
         conditional_sources: tuple[EvidenceSource, ...] = ()
-        if not isinstance(pending, (PendingAll, PendingAny)) and proof.fact_questions:
+        if not isinstance(pending, (AllOf, AnyOf)) and proof.fact_questions:
             # A later answer can activate these defects without reopening the original.
             defects = tuple(q.when_false for q in proof.fact_questions if q.when_false is not None)
             if isinstance(pending, BooleanFactEvaluation):
@@ -775,7 +820,7 @@ class ProofChecker:
         baseline_points = review_of.proof_points() if review_of is not None else ()
         if review_of is not None:
             relations = tuple(dict.fromkeys((*relations, *(p.checkpoint() for p in baseline_points if isinstance(p, ConflictDefect)))))
-            if proof.status != "NG" and any(isinstance(p, (ScopeDefect, SupplyDefect)) for p in baseline_points):
+            if any(isinstance(p, (ScopeDefect, SupplyDefect, RuleGap, BlockedGap)) and p not in points for p in baseline_points):
                 errors.append("unresolved_non_scalar_obligation")
         relation_by_id = {relation.point_id: relation for relation in relations}
         if len(relation_by_id) != len(relations):
@@ -831,8 +876,7 @@ class ProofChecker:
             errors.append("checkpoint_mismatch")
         positive = proof.status in {"PASS", "NA"}
         if review_of is not None and positive:
-            bound_ids = by_id.keys() | relation_by_id.keys()
-            if not bound_ids or any(isinstance(p, UnreadGap) and p.point_id not in bound_ids for p in baseline_points):
+            if not (by_id or relation_by_id) or any(isinstance(p, UnreadGap) and not _gap_has_checkpoint(p, by_id, relation_by_id) for p in baseline_points):
                 errors.append("unbound_review_obligation")
         if review_of is not None:
             errors.extend(_review_gap_errors(proof, review_of, by_id, relation_by_id, originals_by_source))
@@ -847,15 +891,15 @@ class ProofChecker:
             for outcome in proof.outcomes:
                 if isinstance(outcome, (Met, NotApplicable)):
                     for source in outcome.witnesses:
-                        witnesses_by_slot.setdefault((source.file_version_id, source.kind, source.locator), []).append((source, isinstance(outcome, NotApplicable)))
+                        witnesses_by_slot.setdefault(source.location_key, []).append((source, isinstance(outcome, NotApplicable)))
             for relation in relations if proof.status == "PASS" else ():
                 for operand, source in ((relation.left_value, relation.left_source), (relation.right_value, relation.right_source)):
-                    witnesses = witnesses_by_slot.get((source.file_version_id, source.kind, source.locator), ())
+                    witnesses = witnesses_by_slot.get(source.location_key, ())
                     if not any(not exempt and _contains_excerpt(operand, witness.excerpt) for witness, exempt in witnesses):
                         errors.append("relation_witness_missing")
             any_met = False
             for check in positive_checks:
-                witnesses = witnesses_by_slot.get((check.file_version_id, check.source_kind, check.locator), ())
+                witnesses = witnesses_by_slot.get(check.location_key, ())
                 scalar = check.source_kind == "structure" and isinstance(check.locator, (ExcelCell, PdfCell, WordCell))
                 if proof.status == "NA" and not (isinstance(check.expect, InSetExpect) and check.expect.exempt_tokens):
                     errors.append("mandatory_checkpoint_not_applicable")
@@ -911,8 +955,15 @@ class ProofChecker:
                     if source.kind == "structure" and not _contains_excerpt(value, source.excerpt):
                         errors.append("conflict_excerpt_mismatch")
 
-        if frozen_target_checks is not None:
-            proof = proof.model_copy(update={"target_checks": tuple(frozen_target_checks), "relation_checks": tuple(relations)})
+        if review_of is not None:
+            scope, covered = _review_coverage(review_of, proof, by_id, relation_by_id)
+            if not covered:
+                errors.append("unresolved_review_obligation")
+            checked_proof = proof.model_copy(update={"scope": scope, "target_checks": tuple(checks), "relation_checks": tuple(relations)})
+            claimed = proof.scope
+            if checked_proof.status != proof.status or claimed is not None and scope is not None and (claimed.total, claimed.checked) != (scope.total, scope.checked):
+                errors.append("review_scope_mismatch")
+            proof = checked_proof
         return ProofCheckResult(not errors, tuple(dict.fromkeys(errors)), proof if not errors else None)
 
 

@@ -59,7 +59,6 @@ def _phase(doc: Original, batch: GroupContextInput, *, cpk: bool) -> ClauseProof
                     criterion=_PHASE_CPK if cpk else _PHASE_DECISION,
                     rule_quote=rule,
                     stop_at_empty_key=False,
-                    inherit_key=False,
                     skip_keys=("NA", *CAPACITY.aliases[_PROCESS]),
                 )
                 if proof is not None:

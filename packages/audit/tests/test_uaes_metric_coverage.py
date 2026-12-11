@@ -3,7 +3,7 @@
 import fitz
 import pytest
 from audit.checker_core import ProofChecker, proof_text_reader
-from audit.checker_lib.uaes.capability import Report, read_report_tables
+from audit.checker_lib.uaes.capability import Report, ReportTableReads, read_report_tables
 from audit.checkers.uaes.U06.checker import (
     complete_key_agreement,
     directory_and_record_coverage,
@@ -15,7 +15,8 @@ from audit.checkers.uaes.U06.checker import (
 from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
 from audit.customer_leaves import leaf_rules
-from audit.proofs import ConflictDefect, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
+from audit.proofs import ClauseProof, ConflictDefect, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap
+from audit.tools.audit_ir import Read, check_bounds
 from documents.original import Original
 from openpyxl import Workbook
 from openpyxl.styles import PatternFill
@@ -551,6 +552,13 @@ def test_reaction_evidence_must_exist_not_be_an_error_and_can_settle_the_branch(
     assert row_targets_or_plan(path).status == status
 
 
+def _review_ppk(path, baseline, *outcomes):
+    rule = next(row["rule_to_check"] for row in leaf_rules("UAES", "U06")["rules"] if row["id"] == "PCE:2")
+    return ProofChecker.verify_clause_proof(
+        ClauseProof(outcomes=outcomes), target_version=path.name, allowed_versions={path.name}, rule_text=rule, text_reader=proof_text_reader({path.name: path}), review_of=baseline
+    )
+
+
 def test_low_ppk_does_not_claim_complete_coverage_with_an_unread_study(tmp_path):
     path = source(tmp_path / "split.xlsx", {"能力认证报告A": report(ppk=1.34), "能力认证报告B": [["标题未定位"]]})
     result = explicit_minimum_value(path)
@@ -558,6 +566,39 @@ def test_low_ppk_does_not_claim_complete_coverage_with_an_unread_study(tmp_path)
     assert [(type(p), p.field) for p in found(result, TargetDefect)] == [(TargetDefect, "Ppk")]
     # The unread study is an open reading, not a claim of complete coverage.
     assert [p.point_id for p in found(result, UnreadGap)] == ["“能力认证报告B”/Ppk/unread"]
+    defect, _ = result.proof.outcomes
+    assert not _review_ppk(path, result.proof, defect).ok
+
+
+def test_review_can_prove_a_low_ppk_and_keep_the_other_study_unread(tmp_path, monkeypatch):
+    path = source(tmp_path / "split.xlsx", {"能力认证报告A": report(ppk=1.34), "能力认证报告B": [["标题未定位"]]})
+    read_reports = ReportTableReads.read_reports
+
+    def lose_first_ppk(read, ctx):
+        # Simulate a first read that kept the operand location but lost its measured value.
+        reports = read_reports(read, ctx)
+        for study in reports:
+            if str(study.where) == "“能力认证报告A”":
+                study.values.pop("Ppk")
+        return reports
+
+    monkeypatch.setattr(ReportTableReads, "read_reports", lose_first_ppk)
+    baseline = explicit_minimum_value(path).proof
+    assert baseline.status == "UNABLE"
+    first, second = baseline.proof_points()
+    assert isinstance(first, UnreadGap) and isinstance(second, UnreadGap)
+    (checkpoint,) = baseline.target_checks
+    assert checkpoint.point_id == first.point_id and checkpoint.locator.cell == "B7"
+    (witness,) = first.sources
+    assert witness.excerpt == "1.34"
+    measured = check_bounds(Read(witness.excerpt, witness), checkpoint.expect, point_id=checkpoint.point_id, field=checkpoint.field, rule_quote=checkpoint.rule_quote)
+    assert measured.status == "NG"
+    (violation,) = measured.outcomes
+    assert not _review_ppk(path, baseline, violation).ok
+    complete = _review_ppk(path, baseline, violation, Undetermined(gap=second))
+    assert complete.ok, complete.errors
+    assert complete.proof.status == "NG"
+    assert set(complete.proof.proof_points()) == {violation.defect, second}
 
 
 def test_fill_can_mark_an_empty_cell_and_wrong_part_cannot_supply_a_study(tmp_path):
