@@ -39,9 +39,9 @@ def test_a_revision_record_does_not_replace_the_concrete_citation(tmp_path, cita
     ("rating", "effect", "risk", "owner_and_date", "expected", "finding"),
     [
         (9, "安全", 360, "王工 2026-05-01", "PASS", "RPN均等于"),
-        (9, "安全", 360, "2026-05-01", "NG", "责任人未读出实质内容"),
-        (9, "安全", 359, "王工 2026-05-01", "NG", "RPN=359"),
-        (12, "#VALUE!", 480, "王工 2026-05-01", "NG", "S为“12”"),
+        (9, "安全", 360, "2026-05-01", "NG", "没有写责任人"),
+        (9, "安全", 359, "王工 2026-05-01", "NG", "RPN 写的是 359"),
+        (12, "#VALUE!", 480, "王工 2026-05-01", "NG", "初始S实际为「12」"),
         (9, "#VALUE!", 360, "王工 2026-05-01", "UNABLE", "失效后果"),
     ],
 )
@@ -123,7 +123,7 @@ def test_cannot_hide_an_absent_feature_list_with_an_unreadable_classification_pi
     result = cover_by_identity_and_keys(path)
     assert result.status == "NG", result.suggestions
     assert "未提交独立特殊特性清单" in result.suggestions
-    assert any(p.kind == "missing_document" for p in result.diagnostic_points)
+    assert any(p.kind == "supply_defect" and p.mode == "missing" for p in result.proof.proof_points())
 
 
 def test_without_a_cause_column_item_six_is_reported_unchecked(tmp_path):

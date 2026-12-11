@@ -91,7 +91,7 @@ def test_flow_chart_checks_the_actual_imprint(tmp_path, monkeypatch, caption, fr
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
     result = require_imprint(path)
-    assert result.status == status, result.suggestions
+    assert result.status == result.proof.status == status, result.suggestions
     assert len(observed_fields) == calls
     if unreadable:
         assert "人工复核" in result.suggestions

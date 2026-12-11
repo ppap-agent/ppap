@@ -1,6 +1,7 @@
 """Exercise the declared production clauses on renamed, versioned evidence."""
 
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U06.checker import (
     complete_key_agreement,
     directory_and_record_coverage,
@@ -9,9 +10,65 @@ from audit.checkers.uaes.U06.checker import (
     minimum_count_and_value,
     row_targets_or_plan,
 )
+from audit.clauses import Clause
 from audit.contracts import AuditInput, GroupContextInput
+from audit.customer_leaves import leaf_rules
+from audit.proofs import ConflictDefect, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
 from openpyxl import Workbook
 from openpyxl.styles import PatternFill
+
+
+@pytest.fixture(autouse=True)
+def frozen_proofs(monkeypatch):
+    """Every proof a clause here returns passes the host's checks against the frozen rule text, whatever the test asserts."""
+    produce = Clause._proof_result
+
+    def verified(self, proof, *, doc, **kwargs):
+        item = produce(self, proof, doc=doc, **kwargs)
+        text = next(rule["rule_to_check"] for rule in leaf_rules("UAES", "U06")["rules"] if rule["id"] == self.identifier)
+        versions = {doc.file_version_id, *(source.file_version_id for source in item.proof.cited_sources())}
+        versions.update(version for point in item.proof.proof_points() if isinstance(point, SupplyDefect) for version in point.checked_versions)
+        checked = ProofChecker.verify_clause_proof(item.proof, target_version=doc.file_version_id, allowed_versions=versions, rule_text=text)
+        assert checked.ok, (self.identifier, checked.errors)
+        assert item.status == item.proof.status
+        return item
+
+    monkeypatch.setattr(Clause, "_proof_result", verified)
+
+
+def test_every_passage_the_checker_quotes_is_in_its_clause():
+    from audit.checkers.uaes.U06 import checker
+
+    text = {rule["id"]: rule["rule_to_check"] for rule in leaf_rules("UAES", "U06")["rules"]}
+    quoted = {
+        "PCE:1": ("SAMPLE_LIMIT", "CPK_LIMIT", "CPK_VALID"),
+        "PCE:2": ("PPK_LIMIT", "PPK_MISSING"),
+        "PCE:3": ("SUMMARY_REQUIRED", "SUMMARY_ROW", "SUMMARY_CPK_BLANK", "SUMMARY_PPK_BLANK"),
+        "PCE:4": ("DIRECTORY_PAGE", "SPECIAL_IN_DIRECTORY"),
+        "PCE:5": ("DIRECTORY_PAGE", "PROCESS_IN_DIRECTORY", "STUDY_COMPLETE"),
+        "PCE:6": ("DRAWING_COVERAGE", "DRAWING_SPEC"),
+    }
+    for clause_id, names in quoted.items():
+        for name in names:
+            assert getattr(checker, name) in text[clause_id], (clause_id, name)
+
+
+def found(result, *kinds):
+    """The points of a result's proof, of the given kinds."""
+    return [point for point in result.proof.proof_points() if not kinds or isinstance(point, kinds)]
+
+
+def where(point):
+    """The (file, sheet, cell) places a point cites, each as the original shows it."""
+    return {(src.file_version_id, getattr(src.locator, "sheet", None), getattr(src.locator, "cell", None)) for src in sources_of(point)}
+
+
+def sources_of(point):
+    if isinstance(point, ConflictDefect):
+        return (point.left_source, point.right_source, *point.extra_sources)
+    if isinstance(point, TargetDefect):
+        return (point.source, *point.unit_sources)
+    return point.sources
 
 
 def source(path, sections):
@@ -54,14 +111,14 @@ def test_count_and_indices_have_inclusive_bounds_and_independent_evidence(tmp_pa
     outcomes = (minimum_count_and_value(path), explicit_minimum_value(path))
     assert tuple(o.status for o in outcomes) == statuses
     assert all(o.evidence.sources for o in outcomes)
-    points = outcomes[0].diagnostic_points
+    points = found(outcomes[0])
     assert [pt.field for pt in points] == (["读数次数"] if count < 125 else []) + (["Cpk"] if cpk < 1.33 else [])
     for pt in points:
-        assert pt.kind == "out_of_range" and pt.value < pt.lower and pt.lower_inclusive and pt.upper is None
-        assert pt.sources[0].locator.cell == ("B5" if pt.field == "读数次数" else "B6")
+        assert isinstance(pt, TargetDefect) and pt.expect.value < pt.expect.lower and pt.expect.lower_inclusive and pt.expect.upper is None
+        assert pt.source.locator.cell == ("B5" if pt.field == "读数次数" else "B6")
     if ppk is None:
-        (absent,) = outcomes[1].diagnostic_points
-        assert absent.kind == "condition_failed"  # No measured Ppk: do not report a numerical violation or invent a cell to edit.
+        (absent,) = found(outcomes[1])
+        assert isinstance(absent, ScopeDefect)  # No measured Ppk: do not report a numerical violation or invent a cell to edit.
         assert absent.sources[0].locator.cell == "A4"  # The statistics region actually inspected.
         assert "没有给出Ppk" in outcomes[1].suggestions
 
@@ -102,12 +159,19 @@ def test_exact_spec_uses_fields_not_derived_endpoints(tmp_path):
     result = complete_key_agreement(path, audit_batch(图纸=drawing))
     assert result.status == "NG"
     assert "相同上下限" in result.suggestions
-    assert {pt.field for pt in result.diagnostic_points} == {"阀芯外径：名义值", "阀芯外径：上公差", "阀芯外径：下公差"}
-    for pt in result.diagnostic_points:
-        assert pt.kind == "mismatch" and pt.expected_role == "图纸" and pt.actual_role == "研究页"
-        expected, measured, *_ = ({**link.locator.model_dump(mode="json"), "file_version_id": link.file_version_id} for link in pt.sources)
-        assert expected["file_version_id"] == drawing.stem and measured["file_version_id"] == path.name
-        assert expected["cell"] in {"C3", "D3", "E3"} and measured["cell"] in {"B1", "B2"}
+    points = found(result)
+    assert {pt.point_id for pt in points} == {"阀芯外径/名义值", "阀芯外径/上公差", "阀芯外径/下公差"}
+    for pt in points:
+        # A value the study writes only inside its combined spec ("⌀11±0.1" for -0.1) is not shown by its cell: that is a scope defect.
+        assert isinstance(pt, (ConflictDefect, ScopeDefect))
+        if isinstance(pt, ScopeDefect):
+            assert "图纸" in pt.observation and "研究页" in pt.observation
+        else:
+            assert (pt.left_role, pt.right_role) == ("图纸", "研究页")
+            assert pt.left_source.file_version_id == drawing.stem and pt.right_source.file_version_id == path.name
+            assert pt.left_source.locator.cell in {"C3", "D3", "E3"} and pt.right_source.locator.cell in {"B1", "B2"}
+    assert {pt.field for pt in points if isinstance(pt, ConflictDefect)} <= {"阀芯外径：名义值", "阀芯外径：上公差", "阀芯外径：下公差"}
+    assert {pt.point_id for pt in points if isinstance(pt, ScopeDefect)} == {"阀芯外径/下公差"}
 
     assert any(s.file_version_id == drawing.stem for s in result.evidence.sources)
 
@@ -116,11 +180,11 @@ def test_unread_submitted_plan_or_drawing_is_not_a_missing_one(tmp_path):
     path = source(tmp_path / "renamed.xlsx", {"能力认证报告": report()})
     absent = directory_marked_records(path)
     assert absent.status == "NG"
-    assert any(p.kind == "missing_document" for p in absent.diagnostic_points)
+    assert found(absent, SupplyDefect)
     known_plan = directory_marked_records(path, GroupContextInput(unavailable_files={"submitted-but-unread": "E12"}))
-    assert known_plan.status == "ERR" and not any(p.kind in {"missing_document", "wrong_document"} for p in known_plan.diagnostic_points)
+    assert known_plan.status == "ERR" and known_plan.proof is None
     unknown_source = complete_key_agreement(path, GroupContextInput(unavailable_files={"submitted-but-unread": "unknown"}))
-    assert unknown_source.status == "UNABLE" and not any(p.kind in {"missing_document", "wrong_document"} for p in unknown_source.diagnostic_points)
+    assert unknown_source.status == "UNABLE" and not found(unknown_source, SupplyDefect)
 
 
 def test_native_study_cites_measured_index_not_only_the_directory(tmp_path):
@@ -280,9 +344,10 @@ def test_reported_mismatch_and_pending_field_belong_to_different_features(tmp_pa
     drawing = source(tmp_path / "drawing.xlsx", {"图纸全部特殊特性": [["零件号", "AB-9"], ["特性名称", "类型", "名义值(mm)", "上公差(mm)", "下公差(mm)"], *features]})
     result = complete_key_agreement(path, audit_batch(图纸=drawing))
     assert result.status == "NG"
-    failures, pending = result.suggestions.split("待复核：")
-    assert "阀芯外径" in failures and "名义值不一致" in failures and "阀芯长度" not in failures
-    assert "阀芯长度" in pending and "下公差尚未核实" in pending and "阀芯外径" not in pending
+    (defect,) = found(result, ConflictDefect, ScopeDefect)
+    assert "阀芯外径" in defect.point_id and "阀芯长度" not in defect.point_id and "名义值不一致" in result.suggestions
+    (pending,) = found(result, UnreadGap)
+    assert "阀芯长度" in pending.reason and "下公差尚未核实" in pending.reason and "阀芯外径" not in pending.reason
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -297,9 +362,9 @@ def test_unread_drawing_row_only_blocks_spec_comparison_if_it_can_share_the_same
     assert result.status == status
     assert ("名义值不一致" in result.suggestions) == (status == "NG")
     if peer_nature == "定性":
-        assert "待复核：" not in result.suggestions
+        assert not found(result, UnreadGap)
     else:
-        assert "待复核：" in result.suggestions
+        assert found(result, UnreadGap)
         row = 3 if reverse else 4
         address = f"A{row}" if peer_name == "#VALUE!" else f"B{row}"
         assert address in result.suggestions
@@ -435,8 +500,10 @@ def test_reaction_evidence_must_exist_not_be_an_error_and_can_settle_the_branch(
 def test_low_ppk_does_not_claim_complete_coverage_with_an_unread_study(tmp_path):
     path = source(tmp_path / "split.xlsx", {"能力认证报告A": report(ppk=1.34), "能力认证报告B": [["标题未定位"]]})
     result = explicit_minimum_value(path)
-    assert result.status == "NG" and not result.diagnostic_complete
-    assert [(p.kind, p.field) for p in result.diagnostic_points] == [("out_of_range", "Ppk")]
+    assert result.status == "NG"
+    assert [(type(p), p.field) for p in found(result, TargetDefect)] == [(TargetDefect, "Ppk")]
+    # The unread study is an open reading, not a claim of complete coverage.
+    assert [p.point_id for p in found(result, UnreadGap)] == ["“能力认证报告B”/Ppk/unread"]
 
 
 def test_fill_can_mark_an_empty_cell_and_wrong_part_cannot_supply_a_study(tmp_path):
@@ -446,10 +513,10 @@ def test_fill_can_mark_an_empty_cell_and_wrong_part_cannot_supply_a_study(tmp_pa
     assert directory_marked_records(path, audit_batch(E12=pg)).status == "NG"
     pg = source(tmp_path / "only.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯外径", "√", "√", "定量"]]})
     outcome = directory_and_record_coverage(path, audit_batch(E12=pg))
-    assert outcome.status == "NG" and not outcome.diagnostic_complete
-    (point,) = outcome.diagnostic_points
-    assert point.kind == "mismatch" and (point.expected, point.actual) == ("Valve-X", "Valve-OTHER")
-    assert {(ref.locator.sheet, ref.excerpt) for ref in point.sources} == {("目录", "Valve-X"), ("研究", "Valve-OTHER")}
+    assert outcome.status == "NG"
+    (point,) = found(outcome)
+    assert isinstance(point, ConflictDefect) and (point.left_value, point.right_value) == ("Valve-X", "Valve-OTHER")
+    assert {(ref.locator.sheet, ref.excerpt) for ref in (point.left_source, point.right_source)} == {("目录", "Valve-X"), ("研究", "Valve-OTHER")}
 
 
 def test_known_spec_disagreement_survives_potential_additional_drawing(tmp_path):
@@ -491,7 +558,7 @@ def test_partial_related_pgqp1_cannot_close_coverage_or_erase_a_witness(tmp_path
     monkeypatch.setattr("audit.checker_lib.uaes.tables.workbook_cell_sources", lambda *_a: ({(0, r, c): (1, [10, 10, 30, 30]) for r in range(1, 6) for c in range(1, 6)}, 1.0))
     outcome = clause_entry(target, audit_batch(E12=original))
     assert outcome.status == expected, outcome.suggestions
-    assert not any(p.kind in {"missing_document", "wrong_document"} for p in outcome.diagnostic_points)
+    assert not found(outcome, SupplyDefect)
     if not complete:
         assert any("第2页未能定位表格" in item.message for item in outcome.evidence.diagnostics)
     if expected == "NG":
@@ -503,7 +570,7 @@ def test_wholly_missing_pgqp1_names_no_part_for_both_clauses(tmp_path):
     target = source(tmp_path / "study.xlsx", {"目录": [["零件号", "Valve-X"], ["特性名称"], ["阀芯外径"]], "研究": report()})
     for entry in (directory_marked_records, directory_and_record_coverage):
         outcome = entry(target)
-        assert outcome.status == "NG" and next(p.part_number for p in outcome.diagnostic_points if p.kind in {"missing_document", "wrong_document"}) is None
+        assert outcome.status == "NG" and [need.part_number for need in found(outcome, SupplyDefect)] == [None]
 
 
 @pytest.mark.parametrize(("complete", "reaction", "expected"), [(True, None, "PASS"), (False, None, "UNABLE"), (False, "隔离复验", "PASS")])
@@ -658,3 +725,36 @@ def test_directory_rows_of_one_name_pair_one_to_one_with_its_pages(tmp_path, pag
     assert outcome.status == status, outcome.suggestions
     if status == "PASS":
         assert sum(getattr(s.locator, "sheet", "").startswith("研究") for s in outcome.evidence.sources) >= pages
+
+
+@pytest.mark.parametrize(("cpk", "ppk"), [("#DIV/0!", 1.7), (1.4, "#DIV/0!")])
+def test_an_error_value_in_a_capability_cell_is_a_defect_at_that_cell_not_a_number(tmp_path, cpk, ppk):
+    path = source(tmp_path / "errors.xlsx", {"能力": report(125, cpk, ppk)})
+    failed = minimum_count_and_value(path) if cpk == "#DIV/0!" else explicit_minimum_value(path)
+    assert failed.status == "NG"
+    (point,) = found(failed)
+    assert isinstance(point, ScopeDefect) and point.point_id.endswith("/invalid")
+    assert [src.excerpt for src in point.sources] == ["#DIV/0!"]
+
+
+def test_a_list_missing_from_the_report_and_a_study_missing_for_a_drawing_feature_are_scope_defects(tmp_path):
+    listless = row_targets_or_plan(source(tmp_path / "none.xlsx", {"说明": [["无"]]}))
+    (absent,) = found(listless)
+    assert listless.status == "NG" and (absent.point_id, absent.rule_quote) == ("summary-missing", "文件必须包含能力值汇总清单")
+    study = source(tmp_path / "study.xlsx", {"目录": [["零件号", "AB-9"], ["特性名称"], ["阀芯外径"], ["孔深"]], "研究": report()})
+    drawing = source(
+        tmp_path / "drawing.xlsx",
+        {"图纸全部特殊特性": [["零件号", "AB-9"], ["特性名称", "特性类型", "名义值(mm)", "上公差(mm)", "下公差(mm)"], ["阀芯外径", "定量", 11, 0.1, -0.1], ["孔深", "定量", 5, 0.1, -0.1]]},
+    )
+    result = complete_key_agreement(study, audit_batch(图纸=drawing))
+    (missing,) = found(result)
+    assert result.status == "NG" and missing.point_id == "孔深/study" and "没有对应研究页：A4“孔深”" in result.suggestions
+    assert where(missing) == {("drawing", "图纸全部特殊特性", "A4")}
+
+
+def test_a_report_without_a_directory_page_is_a_scope_defect_of_the_directory_clauses(tmp_path):
+    plan = source(tmp_path / "plan.xlsx", {"PGQP1": [["零件号", "Valve-X"], ["特性名称", "过程特性", "特殊特性", "特性类型"], ["阀芯外径", "√", "√", "定量"]]})
+    for entry in (directory_marked_records, directory_and_record_coverage):
+        result = entry(source(tmp_path / "report.xlsx", {"研究": report()}), audit_batch(E12=plan))
+        (point,) = found(result)
+        assert result.status == "NG" and (point.point_id, point.rule_quote) == ("directory-page", "过程能力分析报告必须包含目录页")

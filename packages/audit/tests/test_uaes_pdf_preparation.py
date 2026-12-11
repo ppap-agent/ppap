@@ -2,8 +2,21 @@
 
 import fitz
 import pytest
+from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U08.checker import clause_1
+from audit.presets import preset_rule
+from audit.proofs import ClauseProof, ScopeDefect, Undetermined, UnreadGap, Violated
 from documents.original import Original
+
+
+def verified(item, original):
+    """The proof passes the host verification against the frozen clause text; its pages are frozen input of this version."""
+    proof = item.proof
+    assert isinstance(proof, ClauseProof) and proof.status == item.status and not item.diagnostic_points
+    rule_text = next(clause.text for clause in preset_rule("UAES", "U08").clauses if clause.id == item.clause_id)
+    checked = ProofChecker.verify_clause_proof(proof, target_version=original.file_version_id, allowed_versions={original.file_version_id}, rule_text=rule_text)
+    assert checked.ok, checked.errors
+    return proof
 
 
 # None: the resource cell holds only a drawn circle, which converts to an empty cell.
@@ -37,9 +50,17 @@ def test_uaes_reads_all_native_pdf_continuation_pages(tmp_path, last_resource, e
     original = path.read_bytes()
     result = clause_1(Original("frozen-pdf-version", path))
     assert result.status == expected, result.suggestions
+    proof = verified(result, Original("frozen-pdf-version", path))
     if expected == "NG":
         # The blank operation is on the continuation page, not the first.
         assert "工序2" in result.suggestions and "工序1" not in result.suggestions
+        # A converted page has no native cell range to cite: the defect stands on the cells read, and the diagnosis is left open.
+        (defect,) = [outcome.defect for outcome in proof.outcomes if isinstance(outcome, Violated)]
+        assert isinstance(defect, ScopeDefect) and defect.sources and defect.scope.is_complete
+        assert any(isinstance(outcome, Undetermined) for outcome in proof.outcomes)
+    if expected == "UNABLE":
+        # The drawn circle in the resource cell is not read as a blank: the point stays open, no repair is stated.
+        assert [type(point) for point in proof.proof_points()] == [UnreadGap]
     assert path.read_bytes() == original
     assert result.evidence.source_format == "pdf"
     assert result.evidence.prepared_format == "xlsx"
@@ -92,5 +113,7 @@ def test_unresolved_graphic_control_cell_does_not_hide_plain_row_without_spc(tmp
 
     item = clause_5(Original("cp-proof", path))
     assert item.status == "NG"
+    proof = verified(item, Original("cp-proof", path))
+    assert any(isinstance(point, ScopeDefect) for point in proof.proof_points())
     assert "其中1行" in item.suggestions and "另有待核实项" in item.suggestions
     assert any(source.excerpt == "卡尺检查" and source.file_version_id == "cp-proof" for source in item.evidence.sources)

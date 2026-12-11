@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from decimal import Decimal
 from math import prod
 from typing import Any
@@ -43,20 +43,110 @@ from audit.checker_lib.uaes.resources import pfmea, pgqp1
 from audit.checker_lib.uaes.score_descriptions import DETECT, EFFECT, PREVENT, read_categories, written_absent
 from audit.checker_lib.uaes.special_characteristics import embedded_graphics
 from audit.checker_lib.uaes.tables import sheet_extent
-from audit.clauses import Verdict, clause, na, ng
-from audit.contracts import ConditionFailedPoint, DiagnosticPoint, EvidenceSource, MissingFieldPoint, OutOfRangePoint
+from audit.clauses import clause
+from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, GuardStop, Sheet, Table
 from audit.engine.rule_engine.context import unable as incomplete
-from audit.tools.audit_diagnostics import condition_failure, diagnosed
+from audit.models import FileSpan
+from audit.proofs import ClauseProof, Defect, InBoundsExpect, Met, NonEmptyExpect, NotApplicable, PointOutcome, ReadScope, ScopeDefect, TargetDefect, Undetermined, UnreadGap, Violated
 from audit.tools.batch import original_name
-from audit.tools.compare import all_of, any_of, same_unique
+from audit.tools.compare import any_of, same_unique
 from audit.tools.relations import matching_rows
-from audit.tools.rules import require, rule_all
+
+_LESSON = "PFMEA 必须体现“经验教训”作为输入"
+_REVISION = "其中至少一条记录须同时写明版本号、修改日期、修改内容描述与修改人"
+_SCORED = "均为 1～10 的整数且不得为空"
+_CAUSE_SCORES = "每一失效原因行的初始 S、O、D 三列均须有取值，空白或占位词均不通过"
+_CLASSIFICATION = "“特殊特性”列或“分类”列对关键、重要或特殊特性有符号标识"
+_LIST_PART = "同批次须提交同项目、同物料编号的独立特殊特性清单"
+_LIST_KEYS = "第 3、4 项所称“特性标识一致”含特性名称、公差/规格与符号三项，任一项不一致即按标识不一致判"
+_PLAN_KEYS = "已覆盖的特性，其名称、公差/规格与特殊特性符号也须与 PGQP1 一致"
+_PLAN_PART = "同批次须存在同零件号的独立《采购件质量计划》文件，且含 PGQP1 表"
+_PROCESS = "过程流程图（PFD）中的全部主工序，均须在 PFMEA 中被覆盖并开展失效分析"
+_SCORE_RULES = {
+    "1": _SCORED,
+    "2": "安全或法规后果为 9～10，仅轻微外观后果为 2～4",
+    "3": "O 与失效起因及预防控制一致",
+    "4": "D 与探测控制的方法、时机一致",
+    "5": "相同失效模式及相同控制条件下 S/O/D 评分应一致",
+    "6": _CAUSE_SCORES,
+    "7": "RPN 须等于 S×O×D；以 AP 替代 RPN 的表，AP 须等于该 S/O/D 对应的行动优先级查表值",
+    "高风险": "第 6 步的建议措施、责任人与目标完成日期均须有实质内容",
+    "措施后": "改进后 S′/O′/D′ 须完整取 1～10 整数，且改进后风险不得高于初始风险",
+}
 
 
-def _failed_at(code: str, requirement: str, observed: str, *required: EvidenceSource | None):
-    bound = sites(*required)
-    return condition_failure(point_id=occurrence(code, bound), requirement=requirement, observation=observed, sources=bound)
+def _read_sources(read: Rows) -> tuple[EvidenceSource, ...]:
+    return tuple(read.facts.reads.sources)
+
+
+def _proof(
+    read: Rows,
+    *,
+    defects: Iterable[Defect] = (),
+    gaps: Iterable[str] = (),
+    summary: str = "",
+    notes: Iterable[str] = (),
+    met: Iterable[Met] = (),
+) -> ClauseProof:
+    sources = _read_sources(read)
+    outcomes: list[PointOutcome] = []
+    used: set[str] = set()
+    for defect in dict.fromkeys(defects):
+        point_id = defect.point_id
+        suffix = 2
+        while point_id in used:
+            point_id = f"{defect.point_id}#{suffix}"
+            suffix += 1
+        if defect.point_id != point_id:
+            defect = defect.model_copy(update={"point_id": point_id})
+        used.add(point_id)
+        outcomes.append(Violated(defect=defect))
+    unread = tuple(UnreadGap(point_id=f"pfmea-unread:{index}", scope_label="PFMEA 条款范围", reason=reason) for index, reason in enumerate(dict.fromkeys(gaps), start=1))
+    outcomes.extend(Undetermined(gap=gap) for gap in unread)
+    outcomes.extend(met)
+    if not outcomes:
+        if sources and summary:
+            outcomes.append(Met(witnesses=sources, summary=summary))
+        else:
+            unread = (UnreadGap(point_id="pfmea-unlocated", scope_label="PFMEA 条款范围", reason="未取得可追溯的原件事实，需人工复核。"),)
+            outcomes.append(Undetermined(gap=unread[0]))
+    count = max(1, len(sources))
+    return ClauseProof(outcomes=tuple(outcomes), notes=tuple(text for text in notes if text), scope=ReadScope(total=count, checked=count, unread=unread, searched_sources=sources))
+
+
+def _check_with_read_gaps(read: Rows, check: Callable[[Rows], ClauseProof]) -> ClauseProof:
+    try:
+        return check(read)
+    except GuardStop as stop:
+        if stop.decision != Decision.UNABLE:
+            raise
+        return _proof(read, gaps=(stop.message,))
+
+
+def _failed_at(read: Rows, code: str, quote: str, requirement: str, observed: str, *required: EvidenceSource | None) -> ScopeDefect:
+    sources = tuple(dict.fromkeys(source for source in required if source is not None)) or _read_sources(read)
+    if not sources:
+        sources = (EvidenceSource(file_version_id=read.doc.file_version_id, kind="structure", locator=FileSpan()),)
+    return ScopeDefect(
+        point_id=occurrence(code, sources),
+        requirement=requirement,
+        observation=observed,
+        rule_quote=quote,
+        scope=ReadScope(total=len(sources), checked=len(sources), searched_sources=sources),
+        sources=sources,
+    )
+
+
+def _supply_failure(read: Rows, reason: str, quote: str, *, gaps: Iterable[str] = ()) -> ClauseProof:
+    defects: list[Defect] = []
+    for defect in read.supply_defects:
+        found = "".join((defect.found_part_number or "").split())
+        if defect.mode == "missing" or any(source.file_version_id != read.doc.file_version_id and found in "".join(source.excerpt.split()) for source in defect.sources):
+            defects.append(defect)
+        else:
+            defects.append(_failed_at(read, defect.point_id, quote, defect.document, reason, *defect.sources).model_copy(update={"point_id": defect.point_id}))
+    return _proof(read, defects=defects or (_failed_at(read, "batch-counterpart", quote, "提交符合条文要求的同批文件", reason),), gaps=gaps, notes=(reason,) if defects else ())
 
 
 def _absent_action(name: str, label: str | None, raw: object) -> str:
@@ -146,7 +236,11 @@ def excluded_values(s, o, d):
 
 
 @clause("PFMEA:1", title="经验教训引用与修改记录", formats=FORMATS, read=TABLES)
-def require_citation_and_record(read: Rows) -> Verdict:
+def require_citation_and_record(read: Rows) -> ClauseProof:
+    return _check_with_read_gaps(read, _require_citation_and_record)
+
+
+def _require_citation_and_record(read: Rows) -> ClauseProof:
     ctx = read.scope
     gap = ""
     try:
@@ -158,25 +252,32 @@ def require_citation_and_record(read: Rows) -> Verdict:
     if not basis and not gap and (vague := read.vague_place(ctx)):
         gap = f"{vague}只写了笼统的经验表述，无法确定所指的具体问题、批次或产品，按无法辨识处理，不按“已引用”放行，需人工复核。"
 
-    complete, partial = [], []
+    met: list[Met] = []
+    if basis and (lesson_sources := _read_sources(read)):
+        met.append(Met(witnesses=lesson_sources, summary=basis))
+
+    complete = False
+    partial: list[str] = []
     for sheet, row, columns, values in read.adjacent_rows(ctx, pfmea.REVISION_FIELDS, content=lambda value: bool(meaningful(value))):
         shown = "；".join(f"{name}“{' '.join(str(value).split())}”" for name, value in values.items() if meaningful(value))
         where = f"“{sheet.title}”第{row}行（{shown}）"
-        if all_of(bool(meaningful(value)) and not placeholder(value) for value in values.values()) is True:
-            for column in columns.values():
-                read.cite(sheet, row, column)
-            complete.append(where)
-        else:
+        if all(meaningful(value) and not placeholder(value) for value in values.values()):
+            witnesses = tuple(source for column in columns.values() if (source := cell_site(read, sheet, row, column)) is not None)
+            if not complete and witnesses:
+                met.append(Met(witnesses=witnesses, summary=f"修改记录有效：{where}"))
+            complete = True
+        elif len(partial) < 3:
             partial.append(where)
-    if not complete and str(read.doc.path).lower().endswith(".pdf") and (reason := read.unreadable()):
-        raise incomplete(f"{reason}，修改记录尚未读取，需人工复核。")
+            for column in columns.values():
+                cell_site(read, sheet, row, column)
+    pdf = read.doc.path.suffix.lower() == ".pdf"
+    record_gap = read.unreadable() if pdf and not complete else ""
     worksheets = ctx.workbook.worksheets if ctx.workbook else ()
     # A sheet longer or wider than the scanned extent was not read whole.
     truncated = any(sheet_extent(Sheet(ctx, ws)) != (ws.max_row, ws.max_column) for ws in worksheets)
     searched = "转换出的表格行" if str(read.doc.path).lower().endswith(".pdf") else "" if truncated else "全部工作表的全部行"
     scope = f"已检索{searched}，" if searched else ""
     detail = f"（{scope}读到不完整的记录：{'；'.join(partial[:3])}）" if partial else f"（已检索{searched}）" if searched else ""
-    record = f"修改记录有效：{complete[0]}" if complete else ""
     coverage: list[EvidenceSource | None] = []
     # The citation is sought outside the failure table body only; the source names exactly those rows.
     searched_ranges: list[EvidenceSource | None] = []
@@ -198,43 +299,38 @@ def require_citation_and_record(read: Rows) -> Verdict:
                 searched_ranges.append(examined_range(read, sheet, body.stop, 1, height, width))
     # Pictures, text boxes, shapes and embedded objects were not read: no claim that every place was checked.
     pictured = any(getattr(ws, "_images", None) for ws in worksheets) or embedded_graphics(read.doc.path) is not False
-    citation = require(
-        None if gap else bool(basis),
-        passed=basis or "",
-        failed="表头、附录、变更履历及修订说明的文字中未读到经验教训的具体引用（历史问题、客户抱怨、过往失效案例或类似产品问题）",
-        unknown=f"{record}；但{gap}" if record else gap,
-    )
-    revision = require(
-        bool(complete),
-        passed=record,
-        failed="未读到一条同时写明版本号、修改日期、修改内容描述与修改人的修改记录" + detail,
-        unknown="",
-    )
-    if citation.status == "NG":
-        citation = diagnosed(
-            citation,
-            _failed_at(
-                "lesson-citation",
-                "在表头、附录、变更履历或修订说明中引用历史问题、客户抱怨、过往失效案例或类似产品问题，写明具体的问题、批次或产品",
-                "表头、附录、变更履历和修订说明中没有写明具体问题、批次或产品的经验教训",
-                *searched_ranges,
-            ),
-            complete=not pictured,
-        )
-    if revision.status == "NG":
-        # Records are sought only in converted cells; text outside a PDF's ruled tables (an unruled closing history) was not read.
-        revision_sites = () if str(read.doc.path).lower().endswith(".pdf") else coverage
-        revision = diagnosed(
-            revision,
-            _failed_at(
-                "revision-record",
-                "设修改记录或变更履历（独立工作表、末页表尾或表头履历块均可），至少一条记录同时写明版本号、修改日期、修改内容描述与修改人",
-                "没有一条同时写明版本号、修改日期、修改内容描述与修改人的修改记录",
-                *revision_sites,
-            ),
-            complete=not pictured,
-        )
-    return rule_all(citation, revision)
+    defects: list[Defect] = []
+    gaps = [reason for reason in (gap, f"{record_gap}，修改记录尚未读取，需人工复核。" if record_gap else "") if reason]
+    if truncated and (not basis or not complete):
+        gaps.append("部分表格超出已读范围，需核对未读行列中的引用和修改记录。")
+    else:
+        if not basis and not gap:
+            defects.append(
+                _failed_at(
+                    read,
+                    "lesson-citation",
+                    _LESSON,
+                    "在表头、附录、变更履历或修订说明中引用历史问题、客户抱怨、过往失效案例或类似产品问题，写明具体的问题、批次或产品",
+                    "表头、附录、变更履历和修订说明的已读文字中没有写明具体问题、批次或产品的经验教训",
+                    *searched_ranges,
+                )
+            )
+        if not complete and not record_gap:
+            defects.append(
+                _failed_at(
+                    read,
+                    "revision-record",
+                    _REVISION,
+                    "设修改记录或变更履历（独立工作表、末页表尾或表头履历块均可），至少一条记录同时写明版本号、修改日期、修改内容描述与修改人",
+                    ("转换出的表格中" if pdf else "") + "没有一条同时写明版本号、修改日期、修改内容描述与修改人的修改记录" + detail,
+                    *coverage,
+                )
+            )
+    if pdf and (not basis or not complete):
+        gaps.append("PDF 表格外的页面文字未按修改记录格式检索，需核对其中的履历。")
+    elif pictured and (not basis or not complete):
+        gaps.append("嵌入图片或图形内的文字未核对。")
+    return _proof(read, defects=defects, gaps=gaps, met=met)
 
 
 def design_evidence(text: str) -> bool | None:
@@ -261,22 +357,24 @@ def design_evidence(text: str) -> bool | None:
 
 
 @clause("PFMEA:2", title="S/O/D评分合理性七项", formats=FORMATS, read=TABLES)
-def compare_row_values(read: Rows) -> Verdict:
+def compare_row_values(read: Rows) -> ClauseProof:
+    return _check_with_read_gaps(read, _compare_row_values)
+
+
+def _compare_row_values(read: Rows) -> ClauseProof:
     ctx = read.scope
     # A row may prove a numeric defect without successfully reading what its scoring describes.
     items = read.items(ctx, allow_unresolved=(EFFECT, PREVENT, DETECT))
     deferred_descriptions = []
-    found: dict[str, list[str]] = {}
     gaps: list[str] = []
     low_detection: list[str] = []
     middle_occurrence: list[str] = []
 
-    points: list[DiagnosticPoint | None] = []
+    points: list[Defect] = []
     all_scored = True
 
-    def fail(kind: str, text: str, code: str, requirement: str, observation: str, *sources: EvidenceSource | None) -> None:
-        found.setdefault(kind, []).append(text)
-        points.append(_failed_at(code, requirement, observation, *sources))
+    def fail(kind: str, code: str, requirement: str, observation: str, *sources: EvidenceSource | None) -> None:
+        points.append(_failed_at(read, code, _SCORE_RULES[kind], requirement, observation, *sources))
 
     columns_by_sheet: dict[str, dict[str, int]] = {}
     by_condition: dict[tuple[str, ...], tuple[Item, tuple[int, int, int]]] = {}
@@ -300,16 +398,16 @@ def compare_row_values(read: Rows) -> Verdict:
                     gaps.append(f"{where}{letter}是没有计算结果的公式")
                     continue
                 read.at(item, name)
-                text = f"{where}初始{letter}为空白"
-                found.setdefault("6", []).append(text)
-                required = sites(cell_site(read, sheet, item.row, column), _record_site(read, item, "失效起因"))
-                points.append(MissingFieldPoint(point_id=occurrence(f"score-{letter}", required), field=f"初始{letter}", sources=required) if required else None)
+                source = cell_site(read, sheet, item.row, column)
+                if source is not None and source.file_version_id == read.doc.file_version_id and not source.excerpt.strip():
+                    points.append(TargetDefect(point_id=occurrence(f"score-{letter}", (source,)), field=f"初始{letter}", source=source, expect=NonEmptyExpect(), rule_quote=_CAUSE_SCORES))
+                else:
+                    points.append(_failed_at(read, f"score-{letter}:{where}", _CAUSE_SCORES, f"填写初始{letter}", f"{where}初始{letter}为空白", source, _record_site(read, item, "失效起因")))
                 continue
             if cause_row and placeholder(raw):
                 read.at(item, name)
                 fail(
                     "6",
-                    f"{where}初始{letter}填占位词“{str(raw).strip()}”",
                     f"score-{letter}",
                     f"每个失效起因行的初始{letter}填 1～10 的整数，不填占位词",
                     f"初始{letter}填的是占位词“{str(raw).strip()}”",
@@ -327,24 +425,14 @@ def compare_row_values(read: Rows) -> Verdict:
                     gaps.append(f"{where}{letter}读出“{' '.join(value.split())}”，一格中有多个数字，未能确定本行评分")
                     continue
                 read.at(item, name)
-                text = f"{where}{letter}为“{value}”，不是1～10的整数"
                 source = _record_site(read, item, name)
-                if number is not None and source is not None:
-                    found.setdefault("1", []).append(text)
+                expect = InBoundsExpect(value=Decimal(number), unit="分", lower=Decimal(1), upper=Decimal(10)) if number is not None else None
+                if source is not None and source.file_version_id == read.doc.file_version_id and expect is not None and expect.is_violated_by(source.excerpt.strip()):
                     points.append(
-                        OutOfRangePoint(
-                            point_id=occurrence(f"score-{letter}", (source,)),
-                            field=f"初始{letter}",
-                            value=Decimal(number),
-                            unit="分",
-                            lower=Decimal(1),
-                            upper=Decimal(10),
-                            rule_quote="均为 1～10 的整数且不得为空",
-                            sources=(source,),
-                        )
+                        TargetDefect(point_id=occurrence(f"score-{letter}", (source,)), field=f"初始{letter}", source=source, actual=source.excerpt.strip(), expect=expect, rule_quote=_SCORED)
                     )
                 else:
-                    fail("1", text, f"score-{letter}", f"初始{letter}填 1～10 的整数", f"初始{letter}写的是“{value}”", source)
+                    fail("1", f"score-{letter}:{where}", f"初始{letter}填 1～10 的整数", f"{where}初始{letter}写的是“{value}”", source)
                 continue
             if number is not None:
                 scores[name] = number
@@ -370,7 +458,6 @@ def compare_row_values(read: Rows) -> Verdict:
                 written = [site for entry in (first, item) for role in same_fields if (site := _record_site(read, entry, role))]
                 fail(
                     "5",
-                    f"{first.where()}与{where}失效模式、起因及控制相同，S/O/D却为{'/'.join(map(str, earlier))}与{s}/{o}/{d}",
                     "equal-condition-scores",
                     "同一失效的评分改成一致",
                     f"第{first.row}、{item.row}行失效模式、起因、控制相同，S/O/D 写成{'/'.join(map(str, earlier))}和{s}/{o}/{d}",
@@ -390,10 +477,8 @@ def compare_row_values(read: Rows) -> Verdict:
                 gaps.append(f"{where}RPN是没有计算结果的公式")
             elif (rpn is None and cause_row) or (rpn is not None and rpn != risk_value):
                 read.cite(sheet, item.row, extra["RPN"])
-                supplied = "空着" if rpn is None and not str(raw or "").strip() else f"为“{str(raw).strip()}”" if rpn is None else f"={rpn}"
                 fail(
                     "7",
-                    f"{where}RPN{supplied}，不等于S×O×D={s}×{o}×{d}={risk_value}",
                     "risk-product",
                     f"RPN 等于本行 S×O×D，即 {s}×{o}×{d}＝{risk_value}",
                     f"RPN 写的是“{str(raw).strip()}”" if rpn is None and raw is not None and str(raw).strip() else f"RPN 写的是 {rpn}" if rpn is not None else "RPN 空着",
@@ -408,7 +493,6 @@ def compare_row_values(read: Rows) -> Verdict:
                 read.cite(sheet, item.row, extra["AP"])
                 fail(
                     "7",
-                    f"{where}{f'AP为“{shown}”' if raw else '未读出AP取值'}，按S/O/D={s}/{o}/{d}查表应为{ap}",
                     "risk-priority",
                     f"AP 等于按本行 S/O/D＝{s}/{o}/{d} 查行动优先级表的等级 {ap}",
                     f"AP 写的是“{shown}”" if raw else "AP 空着",
@@ -440,7 +524,6 @@ def compare_row_values(read: Rows) -> Verdict:
                 shown, needs = _risk_actions(labels, combined, present, {"建议措施": action, "责任人": owner, "目标完成日期": owner if combined else date})
                 fail(
                     "高风险",
-                    f"{where}{why}属高风险，{'、'.join(name for name, seen in present.items() if not seen)}未读出实质内容",
                     "risk-action",
                     needs,
                     f"{why}，属高风险项，{shown}",
@@ -462,7 +545,6 @@ def compare_row_values(read: Rows) -> Verdict:
                     )
                     fail(
                         "措施后",
-                        f"{where}{observed}" + ("，不是1～10的整数" if name in extra and shown else ""),
                         f"revised-score-{name}:{where}",
                         "已填采取的措施的行，改进后 S′、O′、D′ 都填 1～10 的整数",
                         observed,
@@ -478,7 +560,6 @@ def compare_row_values(read: Rows) -> Verdict:
                     if risk_order[revised_ap] > risk_order[ap]:
                         fail(
                             "措施后",
-                            f"{where}按改进后S′/O′/D′={'/'.join(map(str, followup))}查表AP={revised_ap}，高于按S/O/D={s}/{o}/{d}查表的{ap}",
                             "revised-priority",
                             "改进后的 AP 不高于初始 AP",
                             f"按改进后 S′/O′/D′＝{'/'.join(map(str, followup))} 查表得 AP＝{revised_ap}，高于按 S/O/D＝{s}/{o}/{d} 查表的 {ap}",
@@ -486,20 +567,15 @@ def compare_row_values(read: Rows) -> Verdict:
                             *(cell_site(read, sheet, item.row, extra[name]) for name in revised),
                         )
                 elif prod(followup) > risk_value:
-                    # Without an RPN column the clause states no RPN comparison: the product is reported, no point claims one.
-                    unrated = "" if use_rpn else "本表未定位RPN或AP列，"
-                    found.setdefault("措施后", []).append(f"{where}{unrated}改进后S′×O′×D′={'×'.join(map(str, followup))}={prod(followup)}，大于S×O×D={s}×{o}×{d}={risk_value}")
-                    points.append(
-                        _failed_at(
-                            "revised-rpn",
-                            "改进后的 RPN 不高于初始 RPN",
-                            f"S′×O′×D′＝{'×'.join(map(str, followup))}＝{prod(followup)}，大于 S×O×D＝{s}×{o}×{d}＝{risk_value}",
-                            *(_record_site(read, item, role) for role in _SCORES),
-                            *(cell_site(read, sheet, item.row, extra[name]) for name in revised),
-                        )
-                        if use_rpn
-                        else None
+                    operands = (
+                        *(_record_site(read, item, role) for role in _SCORES),
+                        *(cell_site(read, sheet, item.row, extra[name]) for name in revised),
                     )
+                    comparison = f"S′×O′×D′＝{'×'.join(map(str, followup))}＝{prod(followup)}，大于 S×O×D＝{s}×{o}×{d}＝{risk_value}"
+                    if use_rpn:
+                        points.append(_failed_at(read, "revised-rpn", _SCORE_RULES["措施后"], "改进后的 RPN 不高于初始 RPN", comparison, *operands))
+                    else:
+                        gaps.append(f"{where}未定位RPN或AP列，{comparison}，需核对风险分级口径")
                 if followup[0] < s:
                     read.cite(sheet, item.row, extra["采取的措施"])
                     change = design_evidence(str(taken))
@@ -508,7 +584,6 @@ def compare_row_values(read: Rows) -> Verdict:
                         action_text = action_text if len(action_text) <= 60 else action_text[:60] + "…"
                         fail(
                             "措施后",
-                            f"{where}改进后S′={followup[0]}低于S={s}，采取的措施“{action_text}”中未读到已实施的设计变更",
                             "severity-change",
                             "S′ 低于 S 时，采取的措施写明已实施的设计变更；没有设计变更的，S′ 不低于 S",
                             f"改进后 S′＝{followup[0]}，低于 S＝{s}；采取的措施写的是“{action_text}”，没有写已实施的设计变更",
@@ -518,7 +593,7 @@ def compare_row_values(read: Rows) -> Verdict:
                         )
                     elif change is None:
                         gaps.append(f"{where}采取的措施“{taken}”未能确认设计变更已经实施")
-    early_ng = bool(found)
+    early_ng = bool(points)
     skipped_checks = early_ng and (
         any(any(field not in item.unresolved for field, *_ in excluded_values(s, o, d)) for item, s, o, d in deferred_descriptions)
         or any(not {"AP", "RPN"}.intersection(columns) for columns in columns_by_sheet.values())
@@ -541,15 +616,12 @@ def compare_row_values(read: Rows) -> Verdict:
                             read.at(item, score)
                         fail(
                             {EFFECT: "2", PREVENT: "3", DETECT: "4"}[field],
-                            f"{item.where()}{field}“{quote}”：{explanation}" if quote else f"{item.where()}{field}空着：{explanation}",
                             f"description-{field}-{'-'.join(sorted(forbidden))}",
                             target,
                             f"{field}写的是“{quote}”，{explanation}" if quote else f"{field}空着，{explanation}",
                             _record_site(read, item, field),
                             *(_record_site(read, item, score) for score in scores),
                         )
-    labels = {"1": "第1项", "2": "第2项", "3": "第3项", "4": "第4项", "5": "第5项", "6": "第6项", "7": "第7项", "高风险": "高风险项闭环", "措施后": "措施后评分"}
-    parts = [f"{labels[kind]}：{'；'.join(texts[:3])}{f'等{len(texts)}处' if len(texts) > 3 else ''}" for kind, texts in sorted(found.items(), key=lambda pair: list(labels).index(pair[0]))]
     # Each sheet is checked by the column it has: RPN where present, otherwise AP.
     basis = "、".join(
         name
@@ -570,21 +642,28 @@ def compare_row_values(read: Rows) -> Verdict:
         reminders += f"提醒：{'、'.join(middle_occurrence[:3])}{f'等{len(middle_occurrence)}处' if len(middle_occurrence) > 3 else ''}的预防控制格空着或写“无”，无预防控制时O应为高值。"
     if low_detection:
         reminders += f"提醒：{'、'.join(low_detection[:3])}{f'等{len(low_detection)}处' if len(low_detection) > 3 else ''}的D低于3，请复核探测度评分。"
-    result = require(
-        False if parts else None if gaps else True,
-        passed=(
-            f"已核对{len(deferred_descriptions)}个S/O/D齐全的失效项：均为1～10的整数，{blanks}；未触发严重度与后果、O与预防控制、D与探测控制的倒挂线"
-            f"（描述与评分无矛盾）；失效模式、失效起因与控制都相同的行评分一致；{basis}；{closure}。{reminders}"
-        ),
-        failed="已核对的失效项中，不满足：" + "。".join(parts) + f"。{reminders}",
-        unknown="、".join(gaps[:3]) + f"{f'等{len(gaps)}处' if len(gaps) > 3 else ''}，需人工复核。{reminders}",
+    if points:
+        if not all_scored:
+            gaps.append("S/O/D 未齐或无效的行未核对评分关联项。")
+        if skipped_checks:
+            gaps.append("发现评分缺陷后，未继续核对描述与分值或缺少栏位的风险值。")
+        if untaken:
+            gaps.append(f"工作表“{'”“'.join(untaken)}”未定位采取的措施列，措施后评分未核对。")
+        if uncaused:
+            gaps.append(f"工作表“{'”“'.join(uncaused)}”未定位失效起因列，第6项未核对。")
+    summary = (
+        f"已核对{len(deferred_descriptions)}个S/O/D齐全的失效项：均为1～10的整数，{blanks}；未触发严重度与后果、O与预防控制、D与探测控制的倒挂线"
+        f"（描述与评分无矛盾）；失效模式、失效起因与控制都相同的行评分一致；{basis}；{closure}。"
     )
-
-    return diagnosed(result, *points, complete=all_scored and not gaps and not skipped_checks and not untaken and not uncaused) if points else result
+    return _proof(read, defects=points, gaps=gaps, summary=summary, notes=(reminders,))
 
 
 @clause("PFMEA:3", title="按同项目同物料范围核对特殊特性", formats=FORMATS, read=TABLES)
-def cover_by_identity_and_keys(read: Rows) -> Verdict:
+def cover_by_identity_and_keys(read: Rows) -> ClauseProof:
+    return _check_with_read_gaps(read, _cover_by_identity_and_keys)
+
+
+def _cover_by_identity_and_keys(read: Rows) -> ClauseProof:
     ctx = read.scope
     # A confirmed missing batch document cannot be cured by a readable symbol on the PFMEA.
     # Conversely, an unclassified or unreadable source might be that document; do not call it missing.
@@ -605,22 +684,33 @@ def cover_by_identity_and_keys(read: Rows) -> Verdict:
                 raw = read.raw(item.sheet, item.row, item.columns["类别"])
                 mark = str(raw or "").strip()
                 item.values["类别"] = mark
+        comparison_gap = "尚未与同批特殊特性清单核对。"
         if not any("类别" in item.columns for item in items):
-            result = ng("PFMEA表头未见“特殊特性”列或“分类”列（第1项）。", None)
-            return diagnosed(result, _failed_at("classification-column", "表头设“特殊特性”列或“分类”列", "表头没有“特殊特性”列或“分类”列", *read.known_header_sites(items)))
-        if any_of(bool(mark_tokens(item.values.get("类别", ""))) for item in items) is not True:
+            header = read.known_header_sites(items)
+            gaps = [comparison_gap]
+            if not header:
+                gaps.append("有表头字段用途未确认，需核对是否为分类栏。")
+                first = {id(item.sheet.ws): item for item in reversed(items)}
+                header = tuple(
+                    source
+                    for item in first.values()
+                    for col in sorted(set(item.columns.values()))
+                    if (source := cell_site(read, item.sheet, read.section(item.sheet, "PFMEA失效区").resolved.header_row, col)) is not None
+                )
+            defect = _failed_at(read, "classification-column", _CLASSIFICATION, "表头设“特殊特性”列或“分类”列", "已识别的表头没有“特殊特性”列或“分类”列", *header)
+            return _proof(read, defects=(defect,), gaps=gaps)
+        if not any(mark_tokens(item.values.get("类别", "")) for item in items):
             if read.unreadable() or any(read.graphic_at(item, item.columns["类别"]) for item in items if "类别" in item.columns):
                 raise incomplete("PFMEA特殊特性/分类列中的原件图形或页面未能读取，不能确认该列是否空白。")
-            result = ng("可读原件的PFMEA特殊特性/分类列在已读的失效项行中未见符号标识（第1项）。", None)
-            return diagnosed(
-                result,
-                _failed_at(
-                    "classification-symbols",
-                    "“特殊特性”列或“分类”列给关键、重要或特殊特性标上符号：CC／SC／YC／YS／★ 等，或同批特殊特性清单图例定义的符号",
-                    "失效项行的“特殊特性”列或“分类”列都没有类别符号",
-                    *_ranges(read, items, "类别"),
-                ),
+            defect = _failed_at(
+                read,
+                "classification-symbols",
+                _CLASSIFICATION,
+                "“特殊特性”列或“分类”列给关键、重要或特殊特性标上符号：CC／SC／YC／YS／★ 等，或同批特殊特性清单图例定义的符号",
+                "已读失效项行的“特殊特性”列或“分类”列都没有类别符号",
+                *_ranges(read, items, "类别"),
             )
+            return _proof(read, defects=(defect,), gaps=(comparison_gap,))
         if missing := missing_value_at_marked_row(read, items):
             return missing
     except GuardStop as stop:
@@ -629,7 +719,7 @@ def cover_by_identity_and_keys(read: Rows) -> Verdict:
         local_gap = stop
     if counterpart_error is None and not lists and not other:
         read.need("特殊特性清单")
-        return ng("同批未提交独立特殊特性清单（第2项）。", None)
+        return _supply_failure(read, "同批未提交独立特殊特性清单（第2项）。", _LIST_PART, gaps=(local_gap.message,) if local_gap else ())
     if local_gap:
         raise local_gap
     if counterpart_error:
@@ -646,11 +736,14 @@ def cover_by_identity_and_keys(read: Rows) -> Verdict:
         if unresolved:
             raise incomplete("；".join(unresolved) + "，须人工核实第2项。")
         read.need("特殊特性清单", part=part)
-        return ng(f"同批独立特殊特性清单的已读特性行中未读到同项目、本物料号{part}的行（第2项）。", None)
+        return _supply_failure(read, f"同批独立特殊特性清单的已读特性行中未读到同项目、本物料号{part}的行（第2项）。", _LIST_PART)
     # No unknown symbol is passed or assigned a grade just because two spellings look the same.
     # For symbols with a legend the meaning still requires separate reading. Known signed codes,
     # including 3 and 5, continue to compare as distinct values.
-    rows, visual_input, qualitative, text_failures, text_pending = [], [], 0, [], []
+    rows, visual_input, qualitative = [], [], 0
+    points: list[ScopeDefect] = []
+    pending: list[str] = []
+    notes: list[str] = []
     for label, number, name, spec, mark, cell, operation, row_operation in data:
         local = legends.get(id(cell[0].ws), {})
         if resolved_class(mark, local) is None:
@@ -664,54 +757,53 @@ def cover_by_identity_and_keys(read: Rows) -> Verdict:
                 qualitative += 1
             elif comparison is False:
                 read.cite(*cell)
-                text_failures.append(f"{where}在PFMEA已读出工序且写有失效模式的行中，未找到同工序、同名、同文字规格且同类别的过程特性")
+                points.append(
+                    _failed_at(
+                        read,
+                        f"text-characteristic:{label}:{number}",
+                        _LIST_KEYS,
+                        "PFMEA 分析同工序、同名、同文字规格且同类别的过程特性",
+                        f"{where}在PFMEA已读出工序且写有失效模式的行中，未找到同工序、同名、同文字规格且同类别的过程特性",
+                        _place_site(read, name),
+                        _place_site(read, spec),
+                        _place_site(read, mark),
+                        *_ranges(read, items, "功能", "要求", "类别", "失效模式"),
+                    )
+                )
             else:
-                text_pending.append(f"{where}缺少足以唯一核对的过程特性依据")
+                pending.append(f"{where}缺少足以唯一核对的过程特性依据")
         elif not name and not spec:
             visual_input.append((label, number, name, spec, mark, {"mark": cell, "name": cell}))
         else:
             rows.append((f"{label}第{number}行", name, spec, mark, cell, row_operation))
-    points: list[DiagnosticPoint | None] = []
-    failures, notes, pending = compare_columns(read, rows, items, strict_keys=True, legends=legends, points=points, named=len(lists) > 1)
-    failures += text_failures
-    pending += text_pending
-    # After a proved failure the pictured rows are not read: they are neither compared nor counted.
+    compare_columns(read, rows, items, points, notes, pending, strict_keys=True, legends=legends, named=len(lists) > 1)
     drawings: list[Any] = []
-    unread_pictures = bool(visual_input and failures)
-    if visual_input and not failures:
+    if visual_input and not points:
         not_placed, drawings = read.with_drawn_rows(visual_input)
         placed = [(f"{label}第{number}行", name, spec, mark, cells["mark"], "") for label, number, name, spec, mark, cells in not_placed]
         rows.extend(placed)
-        more_failures, more_notes, more_pending = compare_columns(read, placed, items, strict_keys=True, legends=legends, points=points, named=len(lists) > 1)
-        failures += more_failures
-        notes += more_notes
-        pending += more_pending
-    if drawings and not failures:
+        compare_columns(read, placed, items, points, notes, pending, strict_keys=True, legends=legends, named=len(lists) > 1)
+    elif visual_input:
+        pending.append("已证实特性缺陷，清单中的图片行未继续读取。")
+    if drawings and not points:
         image_facts = read.item_dimensions(items) if any(name and spec for _, name, spec, _, _ in drawings) else {}
-        broken, matched, uncertain = compare_pictured_values(read, drawings, items, image_facts)
-        failures.extend(broken)
-        notes.extend(matched)
-        pending.extend(uncertain)
+        compare_pictured_values(read, drawings, items, image_facts, points, notes, pending)
     elif drawings:
-        unread_pictures, drawings = True, []
-    pending += unresolved
+        pending.append("已证实特性缺陷，未继续定位 PFMEA 中对应的图片。")
+    pending.extend(unresolved)
     skipped = sum(history_row(row[1], row[3]) for row in rows)
     count = len(rows) - skipped + len(drawings) + qualitative
-    result = require(
-        False if failures else None if pending else True,
-        passed=f"本物料号{part}的独立特殊特性清单中{count}项特性均在PFMEA中按名称、规格及符号核对一致"
-        + (f"；另有{skipped}行按修改记录行未比对" if skipped else "")
-        + "。"
-        + ("；" + "；".join(notes[:3]) if notes else ""),
-        failed=f"按本物料{part}的特性核对：" + "；".join(failures[:5]) + (f"等{len(failures)}处" if len(failures) > 5 else "") + "。",
-        unknown="；".join(pending[:5]) + (f"等{len(pending)}处" if len(pending) > 5 else "") + "，须人工核实。",
-    )
-
-    return diagnosed(result, *points, complete=len(points) == len(failures) and not pending and not unread_pictures and not skipped) if points else result
+    if skipped:
+        pending.append(f"另有{skipped}行按修改记录行未比对。")
+    return _proof(read, defects=points, gaps=pending, notes=notes, summary=f"本物料号{part}的独立特殊特性清单中{count}项特性均在PFMEA中按名称、规格及符号核对一致。")
 
 
 @clause("PFMEA:4", title="PGQP1重要特性覆盖与一致", formats=FORMATS, read=TABLES)
-def cover_by_keys(read: Rows) -> Verdict:
+def cover_by_keys(read: Rows) -> ClauseProof:
+    return _check_with_read_gaps(read, _cover_by_keys)
+
+
+def _cover_by_keys(read: Rows) -> ClauseProof:
     ctx = read.scope
     read.require_readable((_PGQP1,))
     plans = read.batch_files(_PGQP1)
@@ -719,7 +811,7 @@ def cover_by_keys(read: Rows) -> Verdict:
         if unknown := read.untyped():
             raise incomplete(f"同批次没有已识别的采购件质量计划，另有{len(unknown)}份原件类型未识别，尚不能确认是否缺少PGQP1，需人工复核。")
         read.need("采购件质量计划（PGQP1）")
-        return ng("同批次没有提交采购件质量计划（PGQP1），整份未交，不以特殊特性清单或图纸替代比对，判不通过。", None)
+        return _supply_failure(read, "同批次没有提交采购件质量计划（PGQP1），整份未交。", _PLAN_PART)
     part, unread = read.part_number(ctx)
     others, rows, has_table, same_part, unresolved_parts = [], [], False, False, []
     wrong_part_sites: list[tuple[str, EvidenceSource]] = []
@@ -764,39 +856,27 @@ def cover_by_keys(read: Rows) -> Verdict:
     if not has_table and unresolved_parts:
         raise incomplete("；".join(unresolved_parts) + "；尚不能确认是否含 PGQP1 表。")
     if not has_table:
-        read.need("采购件质量计划（PGQP1）")
-        return ng("同批次采购件质量计划中未定位到PGQP1表，判不通过。", None)
+        defect = _failed_at(read, "pgqp1-table", _PLAN_PART, "提交的采购件质量计划含 PGQP1 表", "同批次采购件质量计划中未定位到PGQP1表。")
+        return _proof(read, defects=(defect,))
     if unresolved_parts and not rows:
         raise incomplete(f"PGQP1“{'、'.join(unresolved_parts)}”没有可唯一识读的零件号，不能断定没有同零件号文件。")
     if not rows:
         if others and not same_part:
             read.wrong_documents("采购件质量计划（PGQP1）", part, wrong_part_sites)
-            return ng(f"同批次PGQP1的零件号为{'、'.join(sorted(set(others)))}，与PFMEA零件号{part}不同，未读到同零件号的PGQP1表，判不通过。", None)
-        return ng(f"同批次零件号{part}的PGQP1表重要特性区中未读到写有特性项目的行，判不通过。", None)
+            return _supply_failure(read, f"同批次PGQP1的零件号为{'、'.join(sorted(set(others)))}，与PFMEA零件号{part}不同。", _PLAN_PART)
+        defect = _failed_at(read, "pgqp1-rows", _PLAN_PART, "同零件号的 PGQP1 表列出重要特性", f"零件号{part}的PGQP1表重要特性区中未读到写有特性项目的行。")
+        return _proof(read, defects=(defect,))
     items = read.items(ctx)
-    points: list[DiagnosticPoint | None] = []
-    failures, notes, pending = compare_columns(read, rows, items, strict_keys=False, points=points)
+    points: list[ScopeDefect] = []
+    notes: list[str] = []
+    pending = [f"PGQP1“{name}”未能确定零件号及覆盖范围。" for name in unresolved_parts]
+    compare_columns(read, rows, items, points, notes, pending, strict_keys=False)
     unmarked = sum(1 for row in rows if row[3] is None)
-    skipped = sum(history_row(row[1], row[3]) for row in rows)
-    note = f"其中{unmarked}项PGQP1未写特殊特性符号，只核对名称与公差；" if unmarked else ""
-    note += f"另有{skipped}行按修改记录行未比对；" if skipped else ""
-    compared = f"已比对的{len(rows) - skipped}项" if skipped else f"全部{len(rows)}项"
-    result = require(
-        all_of((not failures, None if unresolved_parts or pending else True)),
-        passed=f"PGQP1零件号{part}{compared}重要特性均按“公差值＋特性名”在PFMEA中出现；{note}{'；'.join(notes[:2])}",
-        failed=f"PGQP1零件号{part}的重要特性中："
-        + "；".join(failures[:5])
-        + (f"等{len(failures)}处" if len(failures) > 5 else "")
-        + (f"；另有{skipped}行按修改记录行未比对" if skipped else "")
-        + "。",
-        unknown=(
-            f"PGQP1“{'、'.join(unresolved_parts)}”未能确定零件号及覆盖范围，不能确认全部覆盖。"
-            if unresolved_parts
-            else "；".join(pending[:3]) + (f"等{len(pending)}处" if len(pending) > 3 else "") + "，需人工复核。"
-        ),
-    )
-
-    return diagnosed(result, *points, complete=len(points) == len(failures) and not (unresolved_parts or pending or skipped)) if points else result
+    if unmarked:
+        notes.append(f"其中{unmarked}项PGQP1未写特殊特性符号，只核对名称与公差。")
+    if skipped := sum(history_row(row[1], row[3]) for row in rows):
+        pending.append(f"另有{skipped}行按修改记录行未比对。")
+    return _proof(read, defects=points, gaps=pending, notes=notes, summary=f"PGQP1零件号{part}的{len(rows) - skipped}项特性均按“公差值＋特性名”在PFMEA中出现。")
 
 
 def movement_only(description: str) -> bool | None:
@@ -818,13 +898,17 @@ def movement_only(description: str) -> bool | None:
 
 
 @clause("PFMEA:5", title="PFD主工序在PFMEA中覆盖", formats=FORMATS, read=TABLES)
-def cover_by_number_and_name(read: Rows) -> Verdict:
+def cover_by_number_and_name(read: Rows) -> ClauseProof:
+    return _check_with_read_gaps(read, _cover_by_number_and_name)
+
+
+def _cover_by_number_and_name(read: Rows) -> ClauseProof:
     ctx = read.scope
     pfds = read.batch_files("过程流程图")
     if not pfds:
         if unknown := read.untyped():
             raise incomplete(f"同批次没有已识别的过程流程图，另有{len(unknown)}份原件类型未识别，尚不能确认是否提交了PFD，需人工复核。")
-        return na("同批次未提交过程流程图（PFD），本条不适用（依据：条款“同批次未提交过程流程图时，本条记不适用”）；不记作通过，缺件只在包级计一次。", None)
+        return ClauseProof(outcomes=(NotApplicable(basis="同批次未提交过程流程图（PFD），缺件只在包级计一次。"),), scope=ReadScope(total=1, checked=1))
     operations, pfd_gaps, pfd_errors = read.pfd_operations(ctx)
     if pfd_errors and not operations:
         raise pfd_errors[0]
@@ -866,10 +950,9 @@ def cover_by_number_and_name(read: Rows) -> Verdict:
         raise pfd_errors[0]
     if not steps or not operations:
         raise incomplete("未能把原件工序号、工序内容与失效模式定位到对应行，无法确认PFD主工序覆盖范围。")
-    missing: list[Any]
     unsure: list[Any]
-    missing, unsure, covered, moves, merged, held, renumbered, same_numbered = [], [], 0, [], [], [], [], 0
-    points: list[DiagnosticPoint | None] = []
+    unsure, covered, moves, merged, held, renumbered, same_numbered = [], 0, [], [], [], [], 0
+    points: list[ScopeDefect] = []
     step_of = {id(item): step for step, group in steps.items() for item in group}
     described: dict[str, list[str]] = {}
     for written, description, _name, _characteristic in operations:
@@ -926,35 +1009,32 @@ def cover_by_number_and_name(read: Rows) -> Verdict:
                 item, (pfd_term, pfmea_term) = conflict
                 where = read.at(item, "功能")
                 function = " ".join(item.values.get("功能", "").split())
-                missing.append(
-                    f"PFD“{name}”工序{step}写的是“{description}”，PFMEA对应的{where}写的是“{function}”，{pfd_term}与{pfmea_term}是两种不同的工艺，"
-                    f"这道工序没有被覆盖；请按实际工艺统一：实际是{pfd_term}的，PFMEA这道工序要按{pfd_term}做失效分析，实际是{pfmea_term}的，改正过程流程图"
-                )
                 expected_source = getattr(description, "source", None)
                 actual_source = _record_site(read, item, "功能")
-                operands = sites(expected_source, actual_source)
-                # What each side writes, by its own place, and what to make of it: the clause names the two processes
-                # as different, so the fix is to settle the actual one.
                 points.append(
-                    condition_failure(
-                        point_id=occurrence(f"operation-identity:{step}", operands),
-                        requirement=f"两边写成同一道工艺：实际是{pfd_term}的，PFMEA第{item.row}行按{pfd_term}做失效分析；实际是{pfmea_term}的，改正过程流程图",
-                        observation=f"过程流程图工序{step}写的是“{' '.join(str(description).split())}”，PFMEA第{item.row}行写的是“{function}”",
-                        sources=operands,
+                    _failed_at(
+                        read,
+                        f"operation-identity:{step}",
+                        "“喷砂”与“喷丸”是两种不同的工艺，不认作同一道工序",
+                        f"两边写成同一道工艺：实际是{pfd_term}的，PFMEA第{item.row}行按{pfd_term}做失效分析；实际是{pfmea_term}的，改正过程流程图",
+                        f"过程流程图工序{step}写的是“{' '.join(str(description).split())}”，PFMEA第{item.row}行写的是“{function}”",
+                        expected_source,
+                        actual_source,
                     )
-                    if len(operands) == 2 and operands[0].locator != operands[1].locator and function != description
-                    else None
                 )
+                if not sites(expected_source, actual_source):
+                    pfmea_gaps.append(f"工序{step}的工艺描述未能在两份原件中同时定位。")
                 continue
             if not peers:
                 missed = f"PFD“{name}”工序{step}“{description}”未定位到对应PFMEA行"
                 if pfmea_gaps or only_moves is None:
                     unsure.append(missed)
                 else:
-                    missing.append(missed)
                     points.append(
                         _failed_at(
+                            read,
                             f"process-coverage:{step}",
+                            _PROCESS,
                             f"PFMEA 覆盖过程流程图工序{step}“{description}”，并做失效分析",
                             f"PFMEA 中没有过程流程图工序{step}“{description}”写有失效模式的对应行",
                             _place_site(read, written),
@@ -966,7 +1046,7 @@ def cover_by_number_and_name(read: Rows) -> Verdict:
                 continue
             first = analyzed[0]
             unsure.append(f"工序{step}（PFD“{description}”/产品特性“{characteristic}”，{first.where()}“{first.values.get('功能', '')}”/失效模式“{first.values.get('失效模式', '')}”）")
-    if pfd_errors and not missing:
+    if pfd_errors and not points:
         raise pfd_errors[0]
     reminder = f"提醒：PFD中只负责转运的工序{('、'.join(moves[:5]))}不要求失效分析，请留意其在PFMEA中是否体现。" if moves else ""
     if held:
@@ -977,16 +1057,14 @@ def cover_by_number_and_name(read: Rows) -> Verdict:
     pending = [*pfd_gaps, *pfmea_gaps]
     if unsure:
         pending.append(f"原文尚不能确认同一核心工艺及对应失效分析：{'；'.join(unsure[:5])}{f'等{len(unsure)}处' if len(unsure) > 5 else ''}")
-    witnesses = "；".join(merged) + "。" if merged else ""
+    if pfd_errors:
+        pending.append("部分同批过程流程图读取失败，未核实其中的工序。")
+    if unnumbered:
+        pending.append("未编号的 PFMEA 行未按工序号核对。")
     synonyms = f"其中按核心工艺语义归并：{'；'.join(merged)}。" if merged else ""
-    result = require(
-        all_of((not missing, None if pending else True)),
-        passed=f"PFD全部{covered}道主工序均在PFMEA中有核心工艺相同的失效分析。{synonyms}{reminder}",
-        failed=f"PFD主工序在PFMEA已编号的工序行中未找到对应的失效分析：{'；'.join(missing[:6])}{f'等{len(missing)}道' if len(missing) > 6 else ''}。{reminder}",
-        unknown="；".join(pending) + f"。已确认{covered}道主工序。{witnesses}{reminder}",
-    )
-
-    return diagnosed(result, *points, complete=len(points) == len(missing) and not (pending or pfd_errors or unnumbered)) if points else result
+    if pending and covered:
+        pending.append(f"已确认{covered}道主工序。{synonyms}")
+    return _proof(read, defects=points, gaps=pending, notes=(reminder,), summary=f"PFD全部{covered}道主工序均在PFMEA中有核心工艺相同的失效分析。{synonyms}")
 
 
 def temporary_storage(description: str) -> bool:
@@ -1054,18 +1132,17 @@ def compare_columns(
     read: Rows,
     rows: list[tuple[Any, ...]],
     items: list[Item],
+    points: list[ScopeDefect],
+    notes: list[str],
+    pending: list[str],
     *,
     strict_keys: bool,
     legends=None,
-    points: list[DiagnosticPoint | None] | None = None,
     named: bool = False,
-) -> tuple[list[str], list[str], list[str]]:
-    """(failures, notes, pending) of comparing marked counterpart characteristics with the PFMEA rows. With ``named``
-    (the batch has several counterpart documents of the kind) a row is called by its file: 「《清单.xlsx》第28行」."""
+) -> None:
+    """Compare marked characteristics by both keys, naming the source file when there are several lists."""
     table = read.pfmea_characteristics(items)
-    notes: list[str] = []
-    failures: list[str] = []
-    pending: list[str] = []
+    rule_quote = _LIST_KEYS if strict_keys else _PLAN_KEYS
     descriptors: dict[str, tuple[int | None, int | None]] = {}
     # The counterpart's rows by name and specification: two rows alike but marked differently leave open which PFMEA
     # row is whose counterpart.
@@ -1082,7 +1159,22 @@ def compare_columns(
             pending.append(f"{where}特性{f'（{mark}）' if mark else ''}的名称与规格未能从原件文字读取")
             continue
         if not key_name or not key_tolerance or key_name == key_tolerance:
-            (failures if strict_keys else pending).append(f"{where}“{name} {value}”未取得独立的特性名与公差/文字规格，无法按两键配对")
+            observation = f"{where}“{name} {value}”未取得独立的特性名与公差/文字规格，无法按两键配对"
+            if strict_keys:
+                points.append(
+                    _failed_at(
+                        read,
+                        f"characteristic-keys:{where}:{name}:{value}",
+                        rule_quote,
+                        "按独立特性名和公差或规格配对",
+                        observation,
+                        _place_site(read, name),
+                        _place_site(read, value),
+                        _place_site(read, mark),
+                    )
+                )
+            else:
+                pending.append(observation)
             continue
         required = [(key_tolerance, lambda entry: entry[2])] if key_tolerance else []
         paired = [entry[0] for entry in matching_rows(table, (key_name, lambda entry: entry[1]), *required)]
@@ -1091,30 +1183,22 @@ def compare_columns(
         if not paired:
             if cells:
                 read.cite(*cells)
-            failures.append(f"{where}特性“{name} {value}”{f'（{mark}）' if mark else ''}按“公差值＋特性名”在PFMEA中配对不上，缺项")
-            if points is not None and cells:
-                # A row/key claim needs the comparison row AND the PFMEA fields searched. A solitary printed
-                # marking (or a converted image) does not identify the name and tolerance operands.
-                # A PGQP1 row with an empty special-characteristic cell is not an important characteristic under the
-                # clause, so no requirement is stated for it.
-                points.append(
-                    None
-                    if len(rest) > 1 and rest[1]
-                    else _failed_at(
-                        f"characteristic-coverage:{where}",
-                        (
-                            f"{_named_line(where) if named else '特殊特性清单'}的特性“{name} {value}”：属产品特性的，在功能/要求/产品特性中写出并分析，或在失效模式中写出相关失效模式；"
-                            f"属过程特性的，在功能/要求/过程特性中写出并分析，或在失效模式/失效原因中写出相关失效模式；特性名称、公差/规格与符号三项与清单一致"
-                            if strict_keys
-                            else f"在功能/要求/过程特性中写出 PGQP1 的特性“{name} {value}”，或写出与它相关的失效模式；"
-                            + ("名称与公差/规格两项都写出并与 PGQP1 相同" if mark is None else "名称、公差/规格与特殊特性符号三项都写出并与 PGQP1 相同")
-                        ),
-                        f"PFMEA 的功能、要求、失效模式、失效起因中没有特性“{name} {value}”",
-                        _place_site(read, name),
-                        _place_site(read, value),
-                        *_ranges(read, items, "功能", "要求", "失效模式", "失效起因"),
-                    )
-                )
+            observation = f"PFMEA 的功能、要求、失效模式、失效起因中没有特性“{name} {value}”"
+            if len(rest) > 1 and rest[1]:
+                pending.append(f"{where}未见特殊特性符号，{observation}，需核实是否应纳入比对。")
+                continue
+            requirement = (
+                f"{_named_line(where) if named else '特殊特性清单'}的特性“{name} {value}”：属产品特性的，在功能/要求/产品特性中写出并分析，或在失效模式中写出相关失效模式；"
+                f"属过程特性的，在功能/要求/过程特性中写出并分析，或在失效模式/失效原因中写出相关失效模式；特性名称、公差/规格与符号三项与清单一致"
+                if strict_keys
+                else f"在功能/要求/过程特性中写出 PGQP1 的特性“{name} {value}”，或写出与它相关的失效模式；"
+                + ("名称与公差/规格两项都写出并与 PGQP1 相同" if mark is None else "名称、公差/规格与特殊特性符号三项都写出并与 PGQP1 相同")
+            )
+            left, right = _place_site(read, name), _place_site(read, value)
+            scope = _ranges(read, items, "功能", "要求", "失效模式", "失效起因")
+            points.append(_failed_at(read, f"characteristic-coverage:{where}", rule_quote, requirement, observation, left, right, *scope))
+            if not left or not right or not any(scope):
+                pending.append(f"{where}的比对项或 PFMEA 查找范围未能同时定位。")
             continue
         if strict_keys and not re.search(r"\d", key_tolerance):
             pending.append(f"{where}“{name} {value}”为定性特性，原件工序与对端尚未核实，不能只凭相同文本认定配对")
@@ -1130,22 +1214,19 @@ def compare_columns(
         # against each), this one included.
         kin = keyed.get((key_name, key_tolerance), ())
         local = (legends or {}).get(id(cells[0].ws), {}) if cells else {}
-        compare_values(read, where, f"{name} {value}", mark, paired, failures, notes, pending, local, points=points, kin=kin, named=named)
-    return failures, notes, pending
+        compare_values(read, where, f"{name} {value}", mark, paired, points, notes, pending, rule_quote, local, kin=kin, named=named)
 
 
-def compare_pictured_values(read: Rows, rows, items, pictured):
+def compare_pictured_values(read: Rows, rows, items, pictured, points: list[ScopeDefect], notes: list[str], pending: list[str]) -> None:
     """Pair on two independent keys of the same feature; a dimension or a frame cannot also be its name."""
-    notes: list[str] = []
-    failures: list[str] = []
-    pending: list[str] = []
-    for where, name, dimension, mark, _cells in rows:
+    for index, (where, name, dimension, mark, _cells) in enumerate(rows, start=1):
+        code = f"{where}:{index}"
         if not dimension or name is None:
             pending.append(f"{where}的尺寸或独立特性名称未能完整读取")
             continue
         name_key, spec = characteristic_name(name), _flat(dimension)
         if not name_key or _flat(name) == spec or not re.search(r"[一-鿿]|[a-z]{2,}", name_key) or name_key in _KNOWN:
-            failures.append(f"{where}“{dimension}”未读到独立特性名，不能以尺寸或框号代替第二键，配对不上")
+            points.append(_failed_at(read, f"pictured-keys:{code}", _LIST_KEYS, "按独立特性名和公差配对", f"{where}“{dimension}”未读到独立特性名，不能以尺寸或框号代替第二键，配对不上"))
             continue
         paired, unread = [], False
         for item in items:
@@ -1161,10 +1242,9 @@ def compare_pictured_values(read: Rows, rows, items, pictured):
             if pictured is None or unread:
                 pending.append(f"{where}“{name} {dimension}”：PFMEA相关图片未能定位或读全，尚不能核对两键")
             else:
-                failures.append(f"{where}“{name} {dimension}”（{mark}）按特性名及公差在PFMEA中配对不上，缺项")
+                points.append(_failed_at(read, f"pictured-coverage:{code}", _LIST_KEYS, "PFMEA 覆盖同名且同公差的特性", f"{where}“{name} {dimension}”（{mark}）按特性名及公差在PFMEA中配对不上，缺项"))
             continue
-        compare_values(read, where, dimension, mark, paired, failures, notes, pending)
-    return failures, notes, pending
+        compare_values(read, code, dimension, mark, paired, points, notes, pending, _LIST_KEYS)
 
 
 def compare_values(
@@ -1173,12 +1253,12 @@ def compare_values(
     feature: str,
     mark: str,
     paired: list[Item],
-    failures: list[str],
+    points: list[ScopeDefect],
     notes: list[str],
     pending: list[str],
+    rule_quote: str,
     local=None,
     *,
-    points: list[DiagnosticPoint | None] | None = None,
     kin: Sequence[tuple[str, str, Any]] = (),
     named: bool = False,
 ) -> None:
@@ -1204,13 +1284,12 @@ def compare_values(
     for item in paired[:3]:
         read.at(item, column)
     shown = "、".join(f"第{item.row}行“{value}”" if value else f"第{item.row}行未见类别符号" for item, value in zip(paired[:3], values)) + (f"等{len(paired)}行" if len(paired) > 3 else "")
-    failures.append(f"{where}特性“{feature}”{f'标识为“{mark}”' if mark else '清单未写类别符号'}，PFMEA配对行{shown}，标识不一致")
-    # Do not pick a preferred row from multiple matches: a conflict is diagnosed only when every paired row writes the
-    # same thing (one row, or several alike), so the point holds whichever of them is the counterpart.
-    if points is None or len({_norm(value) for value in values}) != 1 or unknown_marks(mark) or values[0] and unknown_marks(values[0]):
-        return
-    operands = sites(_place_site(read, mark), *(_record_site(read, item, column) for item in paired))
-    if len(operands) != 1 + len(paired) or str(mark) == values[0]:
+    marked = _place_site(read, mark)
+    operands = sites(marked, *(_record_site(read, item, column) for item in paired))
+    if len(operands) != 1 + len(paired) or len({_norm(value) for value in values}) != 1 or unknown_marks(mark) or values[0] and unknown_marks(values[0]):
+        observation = f"{where}特性“{feature}”标识为“{mark}”，PFMEA配对行{shown}，标识不一致"
+        points.append(_failed_at(read, f"classification:{where}:{feature}", rule_quote, "配对特性的类别符号一致", observation, marked, *(_record_site(read, item, column) for item in paired)))
+        pending.append(f"{where}未能定位唯一可修改的类别对应关系。")
         return
     # What each side shows: the PFMEA rows by their own words (their numbering may differ from the counterpart's), and
     # the PFMEA rows to mark as the counterpart document does (the clause measures the PFMEA against it).
@@ -1231,9 +1310,9 @@ def compare_values(
         # Two counterpart rows paired with the same PFMEA row ask the same cell for the same mark: one change, one
         # point naming every characteristic behind it.
         for kept in points:
-            if isinstance(kept, ConditionFailedPoint) and kept.requirement == requirement and kept.observation.endswith(tail):
+            if kept.requirement == requirement and kept.observation.endswith(tail):
                 sources = (*kept.sources, *(source for source in operands if source not in kept.sources))
-                _merge_point(points, kept, kept.model_copy(update={"observation": f"{kept.observation[: -len(tail)]}、{subject}{tail}", "sources": sources}))
+                _merge_point(points, kept, sources, observation=f"{kept.observation[: -len(tail)]}、{subject}{tail}")
                 return
         observation = f"{subject}{tail}" if named else f"特性{subject}{tail}"
     else:
@@ -1258,21 +1337,20 @@ def compare_values(
                 else f"确定这几个特性各自的类别，{count}份{document}对同一特性标成一样，PFMEA{rows}的类别栏照它标"
             )
             for kept in points:
-                if isinstance(kept, ConditionFailedPoint) and kept.requirement == requirement and kept.observation == observation:
-                    _merge_point(points, kept, kept.model_copy(update={"sources": (*kept.sources, *(source for source in operands if source not in kept.sources))}))
+                if kept.requirement == requirement and kept.observation == observation:
+                    _merge_point(points, kept, tuple(dict.fromkeys((*kept.sources, *operands))))
                     return
         else:
             others = "；".join(f"{_named_line(other) if named else _line(document, other)}“{words}”标“{other_mark}”" for other, words, other_mark in alike)
             observation = f"特性“{feature}”在{line}标“{mark}”" + (f"（同名同规格的{others}）" if others else "") + f"；PFMEA{shown}的类别栏{written}"
             requirement = f"PFMEA{rows}中与{line}对应的那一行，类别栏标“{mark}”" if len(paired) > 1 else f"PFMEA{rows}与{line}对应的，类别栏标“{mark}”；与同名同规格的另一行对应的，按那一行标"
-    points.append(condition_failure(point_id=occurrence(f"classification:{where}", operands), requirement=requirement, observation=observation, sources=operands))
+    points.append(_failed_at(read, f"classification:{where}", rule_quote, requirement, observation, *operands))
 
 
-def _merge_point(points: list[DiagnosticPoint | None], kept: DiagnosticPoint, merged: DiagnosticPoint) -> None:
-    """A failure told by an earlier point: that point becomes ``merged`` and stands for this failure too, so each failure
-    still has its point (``diagnosed`` keeps one of equal points)."""
-    points[:] = [merged if point is kept else point for point in points]
-    points.append(merged)
+def _merge_point(points: list[ScopeDefect], kept: ScopeDefect, sources: tuple[EvidenceSource, ...], *, observation: str | None = None) -> None:
+    """Update the single correction shared by several counterpart rows."""
+    scope = ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)
+    points[points.index(kept)] = kept.model_copy(update={"observation": observation or kept.observation, "sources": sources, "scope": scope})
 
 
 def _file_of(where: str) -> str:
@@ -1359,8 +1437,6 @@ def missing_value_at_marked_row(read: Rows, items):
         if suffix and code and not unknown_marks(code) and mark_class(suffix) == mark_class(code):
             conventions.add((id(item.sheet.ws), mark_class(suffix)))
 
-    found: list[str] = []
-    points: list[DiagnosticPoint | None] = []
     for item in items:
         name, name_col = item.values.get("功能", ""), item.columns.get("功能")
         suffix = own_class(name)
@@ -1373,18 +1449,14 @@ def missing_value_at_marked_row(read: Rows, items):
             continue
         if read.graphic_at(item, category):
             raise incomplete(f"{read.at(item, '功能', '类别')}的类别栏可能含图形，不能认定漏标，需人工复核。")
-        place = read.at(item, "功能", "类别")
-        found.append(f"{place}“{name}”按本表标注为{suffix}类，但该行独立类别栏为空")
-        points.append(
-            _failed_at(
-                "marked-row-classification",
-                f"在本行“特殊特性”列或“分类”列标出类别{suffix}",
-                f"特性名称“{name}”带类别号{suffix}，本行类别栏空着",
-                cell_site(read, item.sheet, item.row, name_col),
-                cell_site(read, item.sheet, item.row, category),
-            )
+        defect = _failed_at(
+            read,
+            "marked-row-classification",
+            _CLASSIFICATION,
+            f"在本行“特殊特性”列或“分类”列标出类别{suffix}",
+            f"特性名称“{name}”带类别号{suffix}，本行类别栏空着",
+            cell_site(read, item.sheet, item.row, name_col),
+            cell_site(read, item.sheet, item.row, category),
         )
-        break  # One row proves the omission; later rows are not read.
-    if not found:
-        return None
-    return diagnosed(ng("；".join(found) + "，已知特殊特性漏标（第1项）。", None), *points)
+        return _proof(read, defects=(defect,), gaps=("证实本行漏标后，未继续核对其余行及同批清单。",))
+    return None
