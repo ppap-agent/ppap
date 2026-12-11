@@ -1,6 +1,59 @@
-"""Customer actions from one frozen result. No judging, guessing a fix target, or reading documents."""
+"""Customer actions from one frozen result. No judging, guessing a fix target, or reading documents.
 
+``project_diagnostic_actions`` is the one place that words ``problem`` (what the original shows), ``fix`` (what to make
+true), ``instruction`` and ``obligation_key`` of an action, for the ``proof_points`` of a schema 2 ``ClauseProof`` and for
+the historical, read-only ``diagnostic_points`` of schema 1. Web, Feishu, MCP, PDF and the opinion read them and
+never put their own words on a point.
+"""
+
+import re
 from collections.abc import Collection, Iterable
+
+MERGE_SCOPES = frozenset({"clause", "file", "batch"})
+# Units a checker names for a ratio (Kappa, Cpk): a number reads as itself.
+DIMENSIONLESS = frozenset({"无量纲", "无单位"})
+GENERIC_FIX = "按依据条款修改后重新提交。"
+# 问题 of a schema 1 point that has no operands to word it from.
+_V1_PROBLEMS = {
+    "execution_failed": "检查执行失败，尚未取得业务结论",
+    "diagnostic_unavailable": "尚未取得可核验的诊断依据",
+    "blocked_by": "前置检查项尚未确认",
+    "unread": "尚未读全原件",
+    "rule_underspecified": "条款口径待澄清",
+}
+_END = "。；;. "
+
+
+def _text(value: object) -> str:
+    """One line: every whitespace run one space."""
+    return re.sub(r"\s+", " ", str(value if value is not None else "")).strip()
+
+
+def _operand(point: dict, key: str) -> str:
+    return _text(point.get(key)).rstrip(_END)
+
+
+def _bounds(point: dict, unit: str) -> list[str]:
+    """「≥ 1.33」「≤ 2 mm」 from the bounds of an out-of-range point."""
+    parts = []
+    for bound, inclusive, closed, opened in (("lower", "lower_inclusive", "≥", ">"), ("upper", "upper_inclusive", "≤", "<")):
+        if point.get(bound) is not None:
+            parts.append(f"{closed if point.get(inclusive, True) else opened} {_text(point[bound])}" + (f" {unit}" if unit else ""))
+    return parts
+
+
+def _match_source(src: dict, evidence: list[dict]) -> dict | None:
+    """The access-checked evidence row a point's source names; presentation fields come only from it."""
+    if not isinstance(src, dict):
+        return None
+    return next((e for e in evidence if e.get("file_version_id") == src.get("file_version_id") and e.get("locator") == src.get("locator") and e.get("excerpt", "") == src.get("excerpt", "")), None)
+
+
+def _match_all(raw: object, evidence: list[dict], *, required: bool = False) -> list[dict] | None:
+    if not isinstance(raw, (list, tuple)):
+        return None
+    found = [row for source in raw if (row := _match_source(source, evidence)) is not None]
+    return found if len(found) == len(raw) and (found or not required) else None
 
 
 def _instruction(point: dict) -> tuple[str, str] | None:
@@ -52,7 +105,37 @@ def _instruction(point: dict) -> tuple[str, str] | None:
     return None
 
 
-def _project_point(point: dict, evidence: list[dict], target: str, status: str, visible: Collection[str]) -> dict | None:
+def _v1_words(point: dict, instruction: str, suggestions: object) -> tuple[str, str]:
+    """(问题, 怎么改) of a schema 1 point, from its structured operands only; never from prose."""
+    kind = point["kind"]
+    value = {
+        key: _operand(point, key)
+        for key in ("document", "part_number", "found_part_number", "field", "expected", "actual", "expected_role", "actual_role", "value", "unit", "requirement", "observation")
+    }
+    part = f"零件号 {value['part_number']} 的" if value["part_number"] else ""
+    match kind:
+        case "missing_document":
+            return f"缺少{part}《{value['document']}》", "补交。"
+        case "wrong_document":
+            problem = f"提交的《{value['document']}》零件号为 {value['found_part_number']}" + (f"，不是 {value['part_number']}" if value["part_number"] else "")
+            return problem, f"换成零件号 {value['part_number']} 的《{value['document']}》。" if value["part_number"] else f"换成正确的《{value['document']}》。"
+        case "missing_required_field":
+            # The point sits on the place to fill: the field is there and left empty, not missing from the form.
+            field = value["field"].strip("“”")
+            return f"“{field}”没有填写", f"需要：“{field}”填写实际内容。"
+        case "mismatch":
+            problem = f"{value['field']}不一致：{value['expected_role']}为「{value['expected']}」，{value['actual_role']}为「{value['actual']}」"
+            return problem, f"核对{value['expected_role']}和{value['actual_role']}，改成一致。"
+        case "out_of_range":
+            unit = "" if value["unit"] in DIMENSIONLESS else value["unit"]
+            limits = " 且 ".join(_bounds(point, unit))
+            return f"{value['field']}为 {' '.join(filter(None, (value['value'], unit)))}" + (f"，条款要求{limits}" if limits else "，不在条款要求的范围内"), "核对后改正。"
+        case "condition_failed":
+            return value["observation"] or "不满足条款要求", f"需要：{value['requirement']}。" if re.search(r"\w", value["requirement"]) else GENERIC_FIX
+    return _text(suggestions) or _V1_PROBLEMS.get(kind, "不符合条款要求"), instruction
+
+
+def _project_point(point: dict, evidence: list[dict], target: str, status: str, visible: Collection[str], suggestions: object = None) -> dict | None:
     sources = []
     if not isinstance(point["point_id"], str) or not point["point_id"] or not isinstance(point["sources"], list):
         return None
@@ -82,13 +165,15 @@ def _project_point(point: dict, evidence: list[dict], target: str, status: str, 
     kind, instruction = action
     if status != "NG" and kind not in {"blocked", "reread", "clarify"}:
         return None
-    row = dict(point_id=point["point_id"], kind=point["kind"], action_kind=kind, instruction=instruction, sources=sources)
+    problem, fix = _v1_words(point, instruction, suggestions)
+    row = dict(point_id=point["point_id"], kind=point["kind"], action_kind=kind, problem=problem, fix=fix, instruction=instruction, sources=sources)
+    if point["kind"] == "missing_document":
+        row["missing_document"] = _operand(point, "document")
+        if part := _operand(point, "part_number"):
+            row["part_number"] = part
     if kind == "blocked":
         row.update(dependency_clause_id=point["dependency_clause_id"], dependency_point_id=point["dependency_point_id"])
     return row
-
-
-MERGE_SCOPES = frozenset({"clause", "file", "batch"})
 
 
 def _obligation(point: dict, action: dict, target: str, clause: str) -> list[str]:
@@ -109,6 +194,168 @@ def _obligation(point: dict, action: dict, target: str, clause: str) -> list[str
             return ["diagnostic", target, clause, point["point_id"]]
 
 
+def _words(action_kind: str, problem: str, fix: str, instruction: str, sources: list[dict], **extra: object) -> dict:
+    return dict(action_kind=action_kind, problem=problem, fix=fix, instruction=instruction, sources=sources, **extra)
+
+
+def _supply(point: dict, evidence: list[dict], target: str, visible: Collection[str]) -> tuple[dict, list[str]] | None:
+    checked = point.get("checked_versions")
+    if not isinstance(checked, list) or target not in checked or not all(version in visible for version in checked):
+        return None
+    if (sources := _match_all(point.get("sources", ()), evidence)) is None:
+        return None
+    doc = point["document"].strip()
+    if not doc:
+        return None
+    part = (point.get("part_number") or "").strip()
+    found = (point.get("found_part_number") or "").strip()
+    subject = f"零件号 {part} 的" if part else ""
+    if point["mode"] == "missing":
+        extra = {"missing_document": doc, **({"part_number": part} if part else {})}
+        return _words("supply", f"缺少{subject}《{doc}》", "补交。", f"补交{subject}《{doc}》。", sources, **extra), ["document", "missing_document", doc, part] if part else []
+    if point["mode"] == "wrong_part" and part and found and sources and any(s["file_version_id"] != target for s in sources):
+        other = sorted({s["file_version_id"] for s in sources if s["file_version_id"] != target})
+        row = _words("supply", f"提交的《{doc}》零件号为 {found}，不是 {part}", f"换成零件号 {part} 的《{doc}》。", f"换交{subject}《{doc}》；当前提交的零件号为 {found}。", sources)
+        return row, ["document", "wrong_document", doc, part, *other]
+    return None
+
+
+def _target(point: dict, evidence: list[dict], target: str) -> tuple[dict, list[str]] | None:
+    field = point["field"].strip()
+    if not field:
+        return None
+    raw = point.get("source")
+    if not isinstance(raw, dict) or raw.get("file_version_id") != target or (main := _match_source(raw, evidence)) is None:
+        return None
+    if (units := _match_all(point.get("unit_sources", ()), evidence)) is None:
+        return None
+    actual = str(point.get("actual", "")).strip()
+    expect = point["expect"]
+    shown = f"「{actual}」" if actual else "空白"
+    rest = [u for u in units if u != main]
+    match expect["kind"]:
+        case "non_empty":
+            bare = field.strip("“”")
+            problem = f"“{bare}”没有填写" if not actual else f"“{bare}”写为「{actual}」，视为未填有效值"
+            return _words("complete_field", problem, f"需要：“{bare}”填写实际内容。", f"在所示原件位置写明{field}。", [main, *rest]), ["missing_required_field", field]
+        case "in_set":
+            allowed = [str(x).strip() for x in expect.get("allowed", ()) if str(x).strip()]
+            if not allowed:
+                return None
+            names = "、".join(f"「{a}」" for a in allowed)
+            problem, fix = f"{field}为{shown}，不在条款允许值（{names}）内", f"按条款将{field}改为{names}之一。"
+            return _words("complete_field", problem, fix, f"{problem}。{fix}", [main, *rest]), []
+        case "in_bounds":
+            value, raw_unit = str(expect.get("value", "")).strip(), str(expect.get("unit", "")).strip()
+            unit = "" if raw_unit in DIMENSIONLESS else raw_unit
+            shown_limits, raw_limits = _bounds(expect, unit), _bounds(expect, raw_unit)
+            if not value or not shown_limits:
+                return None
+            problem = f"{field}为 {' '.join(filter(None, (value, unit)))}，条款要求{' 且 '.join(shown_limits)}"
+            instruction = f"核对{field}：原件记录为 {' '.join(filter(None, (value, raw_unit)))}，条款要求{' 且 '.join(raw_limits)}。"
+            return _words("verify", problem, "核对后改正。", instruction, [main, *rest]), []
+        case "equals":
+            value, role = str(expect.get("authority_value", "")).strip(), str(expect.get("authority_role", "")).strip()
+            if not value or not role:
+                return None
+            # The authority is shown only when the viewer may see it: never a value read from a hidden file.
+            if (authority := _match_source(expect.get("authority_source"), evidence)) is None:
+                return None
+            problem, fix = f"{field}为{shown}，与权威来源{role}「{value}」不一致", f"参照{role}核对并将{field}改为「{value}」。"
+            return _words("complete_field", problem, fix, f"{problem}。{fix}", [main, authority, *(u for u in units if u not in (main, authority))]), []
+    return None
+
+
+def _conflict(point: dict, evidence: list[dict]) -> dict | None:
+    left, right = _match_source(point["left_source"], evidence), _match_source(point["right_source"], evidence)
+    extra = _match_all(point.get("extra_sources", ()), evidence)
+    if left is None or right is None or extra is None:
+        return None
+    field, l_role, r_role, l_val, r_val = (point[key].strip() for key in ("field", "left_role", "right_role", "left_value", "right_value"))
+    if not all((field, l_role, r_role, l_val, r_val)):
+        return None
+    problem = f"{field}不一致：{l_role}为「{l_val}」，{r_role}为「{r_val}」"
+    instruction = f"核对{field}：{l_role}为「{l_val}」，{r_role}为「{r_val}」。两处不一致，尚不能确定应改哪一处。"
+    return _words("verify", problem, f"核对{l_role}和{r_role}，改成一致。", instruction, [left, right, *(s for s in extra if s not in (left, right))])
+
+
+def _scope(point: dict, evidence: list[dict]) -> dict | None:
+    scope = point.get("scope")
+    if not isinstance(scope, dict) or scope.get("checked") != scope.get("total") or scope.get("unread"):
+        return None
+    if (sources := _match_all(point["sources"], evidence, required=True)) is None:
+        return None
+    requirement, observation = (point[key].strip().rstrip(_END) for key in ("requirement", "observation"))
+    if not requirement or not observation:
+        return None
+    return _words("verify", observation, f"需要：{requirement}。", f"要求：{requirement}。原件：{observation}。请核对所列依据。", sources)
+
+
+def _gap(point: dict, evidence: list[dict]) -> dict | None:
+    """The three evidence gaps; none of them asks the supplier for anything."""
+    sources = _match_all(point.get("sources", ()), evidence, required=point["kind"] != "unread_gap")
+    if sources is None:
+        return None
+    match point["kind"]:
+        case "unread_gap":
+            label, reason = (point[key].strip().rstrip(_END) for key in ("scope_label", "reason"))
+            if not label or not reason:
+                return None
+            return _words("reread", f"尚未读全{label}：{reason}", f"对照原件核实{label}。", f"重新取证：{label}。未读到的原因：{reason}。", sources)
+        case "rule_gap":
+            quote, question = point["rule_quote"].strip(), point["question"].strip()
+            if not quote or not question:
+                return None
+            return _words("clarify", f"条款「{quote}」口径待澄清", f"请规则负责人澄清：{question}", f"请规则负责人澄清「{quote}」：{question}", sources)
+        case "blocked_gap":
+            dep_clause, dep_point = point["dependency_clause_id"].strip(), point["dependency_point_id"].strip()
+            if not dep_clause or not dep_point:
+                return None
+            return _words(
+                "blocked",
+                "前置检查项尚未确认",
+                "前提明确后重新核对本项。",
+                "前提尚未确认，本项暂不能完成核对；前提明确后重新检查本项。",
+                sources,
+                dependency_clause_id=dep_clause,
+                dependency_point_id=dep_point,
+            )
+    return None
+
+
+def _project_proof(point: dict, evidence: list[dict], target: str, status: str, visible: Collection[str], clause: str) -> dict | None:
+    """One point of a schema 2 ``ClauseProof``: its words, authorized sources and obligation, or nothing."""
+    if not isinstance(point["point_id"], str) or not point["point_id"] or point.get("merge_scope", "clause") not in MERGE_SCOPES:
+        return None
+    key: list[str] | None = None
+    match point["kind"]:
+        case "supply_defect":
+            projected = _supply(point, evidence, target, visible)
+            if projected and projected[1]:
+                key = projected[1]
+            elif projected:
+                key = ["document", target, clause, point["point_id"]]
+        case "target_defect":
+            projected = _target(point, evidence, target)
+            if projected and projected[1]:
+                key = [projected[1][0], projected[1][1], target, point["point_id"]]
+                if point.get("merge_scope", "clause") not in {"file", "batch"}:
+                    key.insert(1, clause)
+        case "conflict_defect":
+            projected = (row, []) if (row := _conflict(point, evidence)) else None
+        case "scope_defect":
+            projected = (row, []) if (row := _scope(point, evidence)) else None
+        case "unread_gap" | "rule_gap" | "blocked_gap":
+            projected = (row, []) if (row := _gap(point, evidence)) else None
+        case _:
+            return None
+    if not projected or status != "NG" and projected[0]["action_kind"] not in {"blocked", "reread", "clarify"}:
+        return None
+    if key is None:
+        key = ["diagnostic", target, point["point_id"]] if point.get("merge_scope", "clause") in {"file", "batch"} else ["diagnostic", target, clause, point["point_id"]]
+    return dict(point_id=point["point_id"], kind=point["kind"], **projected[0], obligation_key=key)
+
+
 def project_diagnostic_actions(check: dict, *, visible_file_ids: Collection[str], target_file_version_id: str) -> list[dict]:
     """Present authorized evidence, never a source or value from a partially visible comparison.
 
@@ -116,21 +363,28 @@ def project_diagnostic_actions(check: dict, *, visible_file_ids: Collection[str]
     """
     finding = check.get("finding") or {}
     semantic = (finding.get("locator") or {}).get("semantic")
-    if not isinstance(semantic, dict) or semantic.get("diagnostic_schema_version") != "1" or target_file_version_id not in visible_file_ids or finding.get("status") not in {"NG", "UNABLE", "ERR"}:
+    if not isinstance(semantic, dict) or target_file_version_id not in visible_file_ids or finding.get("status") not in {"NG", "UNABLE", "ERR"}:
+        return []
+    version = semantic.get("diagnostic_schema_version")
+    points = semantic.get("proof_points" if version == "2" else "diagnostic_points" if version == "1" else "")
+    if not isinstance(points, list):
         return []
     actions = []
     evidence = [e for e in check["evidence"] if e.get("file_version_id") in visible_file_ids and e.get("locator")]
+    clause = str((check.get("rule_item") or {}).get("id") or semantic.get("clause_id") or "")
     seen = set()
-    points = semantic.get("diagnostic_points")
-    for point in points if isinstance(points, list) else []:
+    for point in points:
         # An incomplete historical/foreign row cannot authorize an action or hide its original verdict.
         try:
-            row = _project_point(point, evidence, target_file_version_id, finding["status"], visible_file_ids)
-        except (KeyError, TypeError):
+            if version == "2":
+                row = _project_proof(point, evidence, target_file_version_id, finding["status"], visible_file_ids, clause)
+            else:
+                row = _project_point(point, evidence, target_file_version_id, finding["status"], visible_file_ids, finding.get("suggestions"))
+                if row:
+                    row["obligation_key"] = _obligation(point, row, target_file_version_id, clause)
+        except (KeyError, TypeError, AttributeError):
             continue
         if row and row["point_id"] not in seen:
-            clause = str((check.get("rule_item") or {}).get("id") or semantic.get("clause_id") or "")
-            row["obligation_key"] = _obligation(point, row, target_file_version_id, clause)
             actions.append(row)
             seen.add(row["point_id"])
     return actions
@@ -140,7 +394,7 @@ def _linked(row: dict, owner_file: str | None) -> None:
     row["dependency_resolved"] = True
     if owner_file:
         row["dependency_file_version_id"] = owner_file
-    row["instruction"] = f"先处理「{row['dependency_clause_id']}」标出的前提，再复验本项；这不是第二项整改，也不代表复验通过。"
+    row["instruction"] = row["fix"] = f"先处理「{row['dependency_clause_id']}」标出的前提，再复验本项；这不是第二项整改，也不代表复验通过。"
 
 
 def resolve_diagnostic_dependencies(checks: Iterable[dict]) -> None:

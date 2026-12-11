@@ -118,3 +118,216 @@ def test_a_batch_point_is_one_obligation_whichever_clause_states_it():
     # No string prefix on the id means anything.
     assert keyed("batch:part", "CP:7") != keyed("batch:part", "CP:8")
     assert keyed("part", "CP:7", merge_scope="everywhere") == []
+
+
+# --- Schema 2: the proof points of a ClauseProof are projected by the same function ---------------------------------
+
+
+def src(version, cell, excerpt=""):
+    return {"file_version_id": version, "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "尺寸", "cell": cell}, "excerpt": excerpt}
+
+
+def proof_check(*points, status="NG", clause="CP:1", sources=()):
+    semantic = {"diagnostic_schema_version": "2", "clause_id": clause, "proof_points": list(points)}
+    return {"rule_item": {"id": clause}, "finding": {"status": status, "locator": {"semantic": semantic}}, "evidence": list(sources)}
+
+
+def project_v2(row, visible=("a",), target="a"):
+    return project_diagnostic_actions(row, visible_file_ids=list(visible), target_file_version_id=target)
+
+
+def target_point(source, expect, actual="", **extra):
+    return {"kind": "target_defect", "point_id": "p", "merge_scope": "clause", "field": "件号", "source": source, "actual": actual, "expect": expect, "rule_quote": "q", "unit_sources": [], **extra}
+
+
+def test_v2_non_empty_target_defect_words_problem_fix_and_instruction_once():
+    cell_a = src("a", "B2")
+    row = proof_check(target_point(cell_a, {"kind": "non_empty"}), sources=[cell_a])
+    (blank,) = project_v2(row)
+    assert (blank["action_kind"], blank["problem"], blank["fix"], blank["instruction"]) == ("complete_field", "“件号”没有填写", "需要：“件号”填写实际内容。", "在所示原件位置写明件号。")
+    assert blank["sources"] == [cell_a] and blank["obligation_key"] == ["missing_required_field", "CP:1", "件号", "a", "p"]
+    row = proof_check(target_point(cell_a, {"kind": "non_empty"}, actual="NA"), sources=[cell_a])
+    assert project_v2(row)[0]["problem"] == "“件号”写为「NA」，视为未填有效值"
+    # A point of another file's cell is not this file's field to fill.
+    assert project_v2(proof_check(target_point(src("b", "B2"), {"kind": "non_empty"}), sources=[src("b", "B2")]), visible=("a", "b")) == []
+
+
+def test_v2_in_set_in_bounds_and_equals_target_defects():
+    cell_a, rule_cell = src("a", "B2", "红"), src("a", "C3", "蓝")
+    (in_set,) = project_v2(proof_check(target_point(cell_a, {"kind": "in_set", "allowed": ["蓝", "绿"]}, actual="红"), sources=[cell_a]))
+    assert (
+        in_set["problem"] == "件号为「红」，不在条款允许值（「蓝」、「绿」）内"
+        and in_set["fix"] == "按条款将件号改为「蓝」、「绿」之一。"
+        and in_set["instruction"] == f"{in_set['problem']}。{in_set['fix']}"
+    )
+    assert in_set["action_kind"] == "complete_field" and in_set["obligation_key"] == ["diagnostic", "a", "CP:1", "p"]
+
+    bounds = {"kind": "in_bounds", "value": "0", "unit": "mm", "lower": "0", "lower_inclusive": False, "upper": None, "upper_inclusive": True}
+    (ranged,) = project_v2(proof_check(target_point(cell_a, bounds, actual="0 mm"), sources=[cell_a]))
+    assert ranged["action_kind"] == "verify" and ranged["fix"] == "核对后改正。"
+    assert ranged["problem"] == "件号为 0 mm，条款要求> 0 mm" and "原件记录为 0 mm，条款要求> 0 mm" in ranged["instruction"]
+    # A ratio's unit is never read aloud in the problem, but the instruction keeps the checker's own words.
+    ratio = {**bounds, "unit": "无量纲", "value": "1.2", "lower": "1.33"}
+    (kappa,) = project_v2(proof_check(target_point(cell_a, ratio, actual="1.2"), sources=[cell_a]))
+    assert kappa["problem"] == "件号为 1.2，条款要求> 1.33" and "1.2 无量纲" in kappa["instruction"]
+
+    equals = {"kind": "equals", "authority_value": "A-1", "authority_role": "图纸", "authority_source": rule_cell}
+    row = proof_check(target_point(cell_a, equals, actual="A-2"), sources=[cell_a, rule_cell])
+    (same,) = project_v2(row)
+    assert same["problem"] == "件号为「A-2」，与权威来源图纸「A-1」不一致" and same["fix"] == "参照图纸核对并将件号改为「A-1」。" and same["sources"] == [cell_a, rule_cell]
+
+
+def test_v2_equals_never_shows_an_authority_the_viewer_cannot_see():
+    cell_a, hidden = src("a", "B2", "A-2"), src("b", "C3", "A-1")
+    equals = {"kind": "equals", "authority_value": "A-1", "authority_role": "图纸", "authority_source": hidden}
+    row = proof_check(target_point(cell_a, equals, actual="A-2"), sources=[cell_a, hidden])
+    assert project_v2(row) == []
+    assert len(project_v2(row, visible=("a", "b"))) == 1
+
+
+def test_v2_conflict_defect_needs_both_sides_and_every_extra_source_visible():
+    left, right, extra = src("a", "B2", "24"), src("b", "G7", "25"), src("c", "A1", "26")
+    point = {
+        "kind": "conflict_defect",
+        "point_id": "size",
+        "merge_scope": "clause",
+        "field": "尺寸",
+        "left_role": "图纸",
+        "right_role": "报告",
+        "left_value": "24",
+        "right_value": "25",
+        "left_source": left,
+        "right_source": right,
+        "extra_sources": [extra],
+    }
+    row = proof_check(point, sources=[left, right, extra])
+    assert project_v2(row, visible=("a", "b"), target="b") == []
+    (action,) = project_v2(row, visible=("a", "b", "c"), target="b")
+    assert action["action_kind"] == "verify" and action["sources"] == [left, right, extra]
+    assert action["problem"] == "尺寸不一致：图纸为「24」，报告为「25」" and action["fix"] == "核对图纸和报告，改成一致。"
+    assert action["instruction"].endswith("两处不一致，尚不能确定应改哪一处。")
+    assert project_v2(proof_check(point, sources=[left, right]), visible=("a", "b", "c"), target="b") == []
+
+
+def test_v2_supply_defect_missing_and_wrong_part():
+    missing = {"kind": "supply_defect", "point_id": "d", "merge_scope": "batch", "mode": "missing", "document": "PFMEA", "part_number": "P1", "checked_versions": ["a"], "sources": []}
+    (action,) = project_v2(proof_check(missing))
+    assert (action["problem"], action["fix"], action["instruction"]) == ("缺少零件号 P1 的《PFMEA》", "补交。", "补交零件号 P1 的《PFMEA》。")
+    assert action["missing_document"] == "PFMEA" and action["part_number"] == "P1" and action["obligation_key"] == ["document", "missing_document", "PFMEA", "P1"]
+    # Without a part number the obligation is this clause's own point, and no part number is carried.
+    bare = {**missing, "part_number": None}
+    (anonymous,) = project_v2(proof_check(bare))
+    assert "part_number" not in anonymous and anonymous["problem"] == "缺少《PFMEA》" and anonymous["obligation_key"] == ["document", "a", "CP:1", "d"]
+    # The range checked must be one the viewer may see, and include this file.
+    assert project_v2(proof_check({**missing, "checked_versions": ["a", "z"]})) == []
+    assert project_v2(proof_check({**missing, "checked_versions": ["z"]})) == []
+
+    found = src("b", "B2", "P2")
+    wrong = {**missing, "mode": "wrong_part", "found_part_number": "P2", "sources": [found], "checked_versions": ["a", "b"]}
+    (swapped,) = project_v2(proof_check(wrong, sources=[found]), visible=("a", "b"))
+    assert swapped["problem"] == "提交的《PFMEA》零件号为 P2，不是 P1" and swapped["fix"] == "换成零件号 P1 的《PFMEA》。"
+    assert swapped["instruction"] == "换交零件号 P1 的《PFMEA》；当前提交的零件号为 P2。" and swapped["obligation_key"] == ["document", "wrong_document", "PFMEA", "P1", "b"]
+    assert "missing_document" not in swapped
+    # A wrong part number read only from this very file is no evidence of a wrong file.
+    own = src("a", "B2", "P2")
+    assert project_v2(proof_check({**wrong, "sources": [own]}, sources=[own])) == []
+
+
+def test_v2_scope_defect_is_proved_only_by_a_complete_read():
+    cell_a = src("a", "B2")
+    scope = {
+        "kind": "scope_defect",
+        "point_id": "s",
+        "merge_scope": "clause",
+        "requirement": "每页须有章。",
+        "observation": "第 2 页无章；",
+        "rule_quote": "q",
+        "scope": {"total": 3, "checked": 3, "unread": []},
+        "sources": [cell_a],
+    }
+    (action,) = project_v2(proof_check(scope, sources=[cell_a]))
+    assert (action["problem"], action["fix"], action["action_kind"]) == ("第 2 页无章", "需要：每页须有章。", "verify")
+    assert action["instruction"] == "要求：每页须有章。原件：第 2 页无章。请核对所列依据。"
+    assert project_v2(proof_check({**scope, "scope": {"total": 3, "checked": 2, "unread": []}}, sources=[cell_a])) == []
+    assert project_v2(proof_check({**scope, "scope": {"total": 3, "checked": 3, "unread": [{"point_id": "u"}]}}, sources=[cell_a])) == []
+
+
+def test_v2_gaps_ask_a_reader_or_rule_owner_and_a_defect_never_survives_unable():
+    cell_a = src("a", "C7", "备注")
+    unread = {"kind": "unread_gap", "point_id": "u", "merge_scope": "clause", "scope_label": "图中手写补充", "reason": "未取得原图。", "sources": []}
+    clarify = {"kind": "rule_gap", "point_id": "r", "merge_scope": "clause", "rule_quote": "相近", "question": "按哪一项公差判断？", "sources": [cell_a]}
+    blocked = {"kind": "blocked_gap", "point_id": "b", "merge_scope": "clause", "dependency_clause_id": "CP:0", "dependency_point_id": "part", "sources": [cell_a]}
+    defect = target_point(cell_a, {"kind": "non_empty"})
+    first, second, third = project_v2(proof_check(unread, clarify, blocked, defect, status="UNABLE", sources=[cell_a]))
+    assert (first["action_kind"], first["problem"], first["fix"], first["sources"]) == ("reread", "尚未读全图中手写补充：未取得原图", "对照原件核实图中手写补充。", [])
+    assert (second["action_kind"], second["problem"], second["fix"]) == ("clarify", "条款「相近」口径待澄清", "请规则负责人澄清：按哪一项公差判断？")
+    assert (third["action_kind"], third["dependency_clause_id"], third["dependency_point_id"]) == ("blocked", "CP:0", "part")
+    # An empty source list is allowed only for an unread gap.
+    assert project_v2(proof_check({**clarify, "sources": []}, status="UNABLE")) == []
+
+
+def test_v2_ignores_v1_points_and_unknown_or_malformed_proofs():
+    cell_a = src("a", "B2")
+    semantic = {"diagnostic_schema_version": "2", "diagnostic_points": [{"point_id": "x", "kind": "missing_required_field", "field": "件号", "sources": [cell_a]}]}
+    row = {"rule_item": {"id": "CP:1"}, "finding": {"status": "NG", "locator": {"semantic": semantic}}, "evidence": [cell_a]}
+    assert project_v2(row) == []
+    good = target_point(cell_a, {"kind": "non_empty"})
+    for bad in ({"kind": "future"}, None, {**good, "merge_scope": "everywhere"}, {**good, "point_id": ""}, {**good, "expect": {"kind": "unknown"}}, {**good, "source": {"file_version_id": "a"}}):
+        assert project_v2(proof_check(bad, sources=[cell_a])) == []
+    # A repeated point id is one action.
+    assert len(project_v2(proof_check(good, good, sources=[cell_a]))) == 1
+
+
+def test_v2_merge_scope_decides_whether_the_clause_is_part_of_the_identity():
+    cell_a = src("a", "B2")
+
+    def keys(clause, scope, expect):
+        row = proof_check(target_point(cell_a, expect, merge_scope=scope), clause=clause, sources=[cell_a])
+        return [action["obligation_key"] for action in project_v2(row)]
+
+    for scope in ("batch", "file"):
+        assert keys("CP:1", scope, {"kind": "non_empty"}) == keys("CP:2", scope, {"kind": "non_empty"}) == [["missing_required_field", "件号", "a", "p"]]
+        assert keys("CP:1", scope, {"kind": "in_set", "allowed": ["x"]}) == keys("CP:2", scope, {"kind": "in_set", "allowed": ["x"]}) == [["diagnostic", "a", "p"]]
+    assert keys("CP:1", "clause", {"kind": "non_empty"}) != keys("CP:2", "clause", {"kind": "non_empty"})
+
+
+def test_v2_blocked_gap_is_resolved_only_by_the_one_matching_prerequisite_and_says_so_in_its_fix_too():
+    a, b = src("a", "A2"), src("b", "A2")
+    owner = proof_check(target_point(a, {"kind": "non_empty"}, point_id="part"), clause="MSA:1", sources=[a])
+    child = proof_check(
+        {"kind": "blocked_gap", "point_id": "select", "merge_scope": "clause", "dependency_clause_id": "MSA:1", "dependency_point_id": "part", "sources": [a]},
+        status="UNABLE",
+        clause="MSA:6",
+        sources=[a],
+    )
+    for check_row in (owner, child):
+        check_row["diagnostic_actions"] = project_v2(check_row)
+    resolve_diagnostic_dependencies([owner, child])
+    (edge,) = child["diagnostic_actions"]
+    assert edge["dependency_resolved"] is True and edge["fix"] == edge["instruction"] and edge["instruction"].startswith("先处理「MSA:1」标出的前提")
+    # Another original at the same cell does not satisfy the origin match.
+    stranger = proof_check(
+        {"kind": "blocked_gap", "point_id": "select", "merge_scope": "clause", "dependency_clause_id": "MSA:1", "dependency_point_id": "part", "sources": [b]},
+        status="UNABLE",
+        clause="MSA:6",
+        sources=[b],
+    )
+    stranger["diagnostic_actions"] = project_v2(stranger, visible=("a", "b"), target="b")
+    resolve_diagnostic_dependencies([owner, stranger])
+    (loose,) = stranger["diagnostic_actions"]
+    assert loose["dependency_resolved"] is False and "dependency_clause_id" not in loose and loose["fix"] == "前提明确后重新核对本项。"
+
+
+def test_v1_actions_carry_the_words_the_opinion_used_to_assemble():
+    a = evidence("a", "B2", "")
+    (blank,) = project_diagnostic_actions(check({"point_id": "f", "kind": "missing_required_field", "field": "“件号”", "sources": [a]}, [a]), visible_file_ids={"a"}, target_file_version_id="a")
+    assert (blank["problem"], blank["fix"]) == ("“件号”没有填写", "需要：“件号”填写实际内容。")
+    point = {"point_id": "m", "kind": "missing_document", "document": "PFMEA", "part_number": "P1", "checked_versions": ["a"], "sources": []}
+    (missing,) = project_diagnostic_actions(check(point, []), visible_file_ids={"a"}, target_file_version_id="a")
+    assert (missing["problem"], missing["fix"], missing["missing_document"], missing["part_number"]) == ("缺少零件号 P1 的《PFMEA》", "补交。", "PFMEA", "P1")
+    point = {"point_id": "c", "kind": "condition_failed", "requirement": "；", "observation": "签字栏为空", "sources": [a]}
+    (cond,) = project_diagnostic_actions(check(point, [a]), visible_file_ids={"a"}, target_file_version_id="a")
+    assert (cond["problem"], cond["fix"]) == ("签字栏为空", "按依据条款修改后重新提交。")
+    point = {"point_id": "q", "kind": "out_of_range", "field": "量值", "value": "0", "lower": "1.33", "lower_inclusive": True, "unit": "无量纲", "sources": [a]}
+    (ranged,) = project_diagnostic_actions(check(point, [a]), visible_file_ids={"a"}, target_file_version_id="a")
+    assert (ranged["problem"], ranged["fix"]) == ("量值为 0，条款要求≥ 1.33", "核对后改正。")
