@@ -6,7 +6,7 @@ import { Button, Collapse, Input, List, Radio, RadioGroup, Select, Spin, Table, 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
-import { call, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
+import { call, evidenceUnavailable, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, Head, type Face } from './Frame';
 import {
   ADDED_LIMIT, byFile, DECISION_LABELS, emptyDraft, forecast, missing, payload, result, STANCE_LABELS, STANCES, WORDS_LIMIT,
@@ -19,7 +19,7 @@ const { Text, Paragraph } = Typography;
 type Props = Face & {
   /** PPAP says this person does not own the node: they read, as everyone else does. */
   onNotOwner: () => void;
-  onRefused: (text: string) => void;
+  onRefused: (text: string, retry?: boolean) => void;
 };
 type Screen = { kind: 'reading' } | { kind: 'failed'; text: string } | { kind: 'read'; read: ReviewRead };
 type Group = ReturnType<typeof byFile>[number];
@@ -97,7 +97,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
       if (error instanceof PpapError && (error.code === 'review_not_owner' || error.code === 'review_not_open')) {
         leave.current.onNotOwner();
         if (error.code === 'review_not_open') void leave.current.reload();
-      } else if (lostAccess(error) || (error instanceof PpapError && error.status === 403)) leave.current.onRefused(say(error));
+      } else if (lostAccess(error) || (error instanceof PpapError && error.status === 403)) leave.current.onRefused(say(error), evidenceUnavailable(error));
       else setScreen(previous => (previous.kind === 'read' ? previous : { kind: 'failed', text: say(error) }));
       return null;
     }
@@ -149,7 +149,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
       request.current = '';
       const code = error instanceof PpapError ? error.code : '';
       if (code === 'review_not_owner') return leave.current.onNotOwner();
-      if (lostAccess(error)) return leave.current.onRefused(say(error));
+      if (lostAccess(error)) return leave.current.onRefused(say(error), evidenceUnavailable(error));
       toast('error', say(error));
       // What the form was filled in against is no longer so: read it again and start over.
       if (code === 'decision_round_changed' || code === 'review_items_changed' || code === 'review_materials_changed' || code === 'review_not_open') {

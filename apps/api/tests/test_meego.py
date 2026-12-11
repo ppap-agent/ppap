@@ -2060,9 +2060,10 @@ def test_a_reader_who_sees_fewer_files_voids_nothing_and_a_round_reviewed_to_its
         # The reviewer's rights do not show them the control plan's field: their reading comes without its file.
         host.hidden[space.sqe_key] = {"field_files"}
         shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-        assert (shown["materials"]["changed"], shown["voided"]) == (True, None)
-        # As they read it the files changed, and they are shown so; nothing is void on their reading.
-        assert space.review().json()["stale"] is True
+        assert shown["evidence_limited"] and shown["materials"]["changed"] is None and shown["round"] is None and shown["voided"] is None
+        # Their restricted view cannot establish that the files changed, or disclose the old items.
+        refused = space.review()
+        assert (refused.status_code, refused.json()["error"]) == (403, "meego_evidence_unavailable")
         status, payload, _ = space.job(round_id, meego_writebacks.MATERIALS)
         assert status == "queued" and payload["asked"]
         # The server reads the work item as the round's writers: the files are the round's, and nothing is written.
@@ -2245,6 +2246,10 @@ def test_manual_release_is_the_next_nodes_owner_click_which_sets_the_conclusion_
 
         # The supplier replaces the file and submits again; this round finds something to fix: 不符合, and nothing moves.
         host.files[0] = {**host.files[0], "uid": "second-file"}
+        checking = space.summary("node_handin")
+        assert checking["checking_materials"] and not checking["can_submit"]
+        space.write_all()
+        assert space.summary("node_handin")["can_submit"]
         calls = len(host.node_calls)
         round_id = space.handed_round(ng=1, unable=2)
         assert host.values["field_ppap"] == "702" and len(host.node_calls) == calls and space.handed()["handin"] is None
@@ -2960,7 +2965,8 @@ def test_files_found_changed_by_a_read_are_checked_by_the_server_which_voids_the
         shown = space.summary()
         # Read as changed, and checked for: what the field still holds is not taken for these files, and nothing is
         # completed on the strength of it. The round is void once the server has read the work item itself.
-        assert (shown["voided"], shown["materials"]["changed"], shown["field_conclusion"], shown["field_stale"], shown["can_complete"]) == (None, True, "符合", True, False)
+        assert shown["evidence_limited"] and shown["checking_materials"] and shown["round"] is None
+        assert (shown["voided"], shown["materials"]["changed"], shown["field_conclusion"], shown["can_complete"]) == (None, None, None, False)
         status, payload, _ = space.job(round_id, meego_writebacks.MATERIALS)
         assert status == "queued" and payload["asked"]
         # Read again before the check ran: the same check, not another.
@@ -2969,11 +2975,67 @@ def test_files_found_changed_by_a_read_are_checked_by_the_server_which_voids_the
         space.write_all()
         assert host.values["field_ppap"] is None and len(host.comments) == 2 and host.comments[1].endswith(" 文件在第 1 轮之后改过，需要重新提交")
         shown = space.summary()
-        assert (shown["voided"], shown["field_conclusion"], shown["field_stale"], shown["can_submit"]) == ({"cause": "materials"}, None, False, True)
+        assert shown["evidence_limited"] and not shown["checking_materials"] and shown["can_submit"] and shown["field_conclusion"] is None
+        assert space.job(round_id, meego_writebacks.MATERIALS)[0] == "succeeded"
         # Read again and again, nothing more is queued or said.
         space.summary()
         space.write_all()
         assert len(host.comments) == 2
+
+
+def test_a_hidden_reference_withholds_the_round_even_when_its_audited_files_are_visible(auth_store_factory, monkeypatch):
+    with FormSpace(auth_store_factory, monkeypatch) as space:
+        round_id = space.handed_round(unable=1)
+        shown = space.items()
+        assert shown["state"] == "shown" and space.review().json()["overview"]["pending"] > 0
+        before = space.charged(), len(space.host.node_calls)
+        for user, headers, node in ((space.supplier_key, space.supplier, "node_handin"), (space.sqe_key, space.sqe, "node_review")):
+            space.host.hidden[user] = {"field_drawing"}
+            summary = space.summary(node, who=user, headers=headers)
+            assert summary["evidence_limited"] and summary["materials"]["count"] > 0
+            assert all(summary[k] is None for k in ("round", "returned", "items_round", "handin", "review", "field_conclusion"))
+            assert not any(summary[k] for k in ("can_complete", "can_release", "can_submit"))
+            details = space.client.get(ITEM + "/items", headers=headers)
+            assert details.json() == {"state": "unavailable", "round": None, "groups": []}
+        assert space.review().status_code == 403 and space.confirm(items=[]).status_code == 403
+        assert (space.charged(), len(space.host.node_calls)) == before and space.handed()["round_id"] == round_id
+        del space.host.hidden[space.supplier_key]
+        assert space.items() == shown and space.review().status_code == 403
+        del space.host.hidden[space.sqe_key]
+        assert space.review().json()["overview"]["pending"] > 0
+
+
+def test_only_previous_round_loses_its_opinions_when_its_reference_is_no_longer_visible(auth_store_factory, monkeypatch):
+    with FormSpace(auth_store_factory, monkeypatch) as space:
+        space.handed_round(unable=1)
+        stances = [{"key": item["key"], "stance": "rejected", "words": "请补检验方法"} for item in space.review().json()["items"]]
+        assert stances and space.confirm(items=stances).json()["review"]["state"] == "returned"
+        # The new submission uses only the two audited fields. Its reviewer can still review it.
+        drawings = space.host.attachments.pop("field_drawing")
+        space.handed_round(unable=1)
+        current = space.review().json()
+        assert current["items"] and current["previous_rejected"] == []
+        assert not space.summary("node_review", who=space.sqe_key, headers=space.sqe)["has_previous_rejections"]
+        space.host.attachments["field_drawing"] = drawings
+        restored = space.review().json()
+        assert restored["items"] == current["items"] and restored["previous_rejected"][0]["words"] == "请补检验方法"
+
+
+def test_the_sqe_can_return_verified_changed_files_without_reading_the_missing_source(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        round_id = space.handed_round(unable=1)
+        before = space.charged()
+        space.host.files[0]["uid"] = "changed-source"
+        assert space.summary("node_review", who=space.sqe_key, headers=space.sqe)["evidence_limited"]
+        space.write_all()
+        assert space.handed()["voided"] == "materials"
+        read = space.review().json()
+        assert read["stale"] and read["round"] == {"id": round_id} and read["items"] == [] and "overview" not in read
+        refused = space.confirm(items=[])
+        assert (refused.status_code, refused.json()["error"]) == (409, "review_materials_changed")
+        returned = space.confirm(note="请重新递交当前资料。")
+        assert returned.json()["review"]["state"] == "returned" and space.charged() == before
+        assert space.summary("node_handin")["can_submit"]
 
 
 def test_a_round_submitted_before_its_attachments_were_kept_is_never_taken_for_changed(auth_store_factory, monkeypatch):
@@ -2995,7 +3057,9 @@ def test_a_round_submitted_before_its_attachments_were_kept_is_never_taken_for_c
         host.files.append({"uid": "never-audited", "name": "说明.txt", "size": "1KB", "type": "text/plain"})
         host.values["field_ppap"] = "704"
         shown = space.summary()
-        assert (shown["materials"]["changed"], shown["field_stale"], shown["field_conclusion"], shown["voided"]) == (False, False, "人工放行", None)
+        assert shown["evidence_limited"] and shown["items_round"] is None
+        assert shown["materials"]["changed"] is None and shown["field_conclusion"] is None and shown["voided"] is None
+        assert host.values["field_ppap"] == "704"
         assert client.post(EVENTS, json=materials_event("old-round")).status_code == 200
         space.write_all()
         assert space.job(round_id, meego_writebacks.MATERIALS)[2]["reason"] == "materials_unchanged" and host.values["field_ppap"] == "704"
@@ -3026,9 +3090,10 @@ def test_a_round_whose_materials_changed_meanwhile_writes_no_conclusion_and_says
         assert comment.endswith(" 第 1 轮：文件在审核期间改过，请重新提交")
         assert space.job(round_id, meego_writebacks.RESULT)[1]["steps"]["conclusion"]["state"] == "withheld"
         shown = space.summary()
-        assert (shown["round"]["settled"], shown["materials"]["changed"], shown["field_stale"], shown["field_conclusion"]) == (True, True, False, None)
-        # Its conclusion never stood for these files, and the round's own comment said so: an event adds none.
-        assert shown["voided"] == {"cause": "materials"}
+        assert shown["evidence_limited"] and shown["round"] is None and shown["can_submit"]
+        # Read back the stored invalidation independently of this viewer's redacted summary.
+        with space.seed._conn() as conn:
+            assert conn.execute("SELECT void_cause FROM product.meego_submissions WHERE round_id=%s", (round_id,)).fetchone() == ("materials",)
         assert client.post(EVENTS, json=materials_event("late")).status_code == 200
         space.write_all()
         assert len(host.comments) == 1 and host.values["field_ppap"] is None
@@ -3489,11 +3554,14 @@ def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fi
         from product.store import meego_writebacks
 
         host.attachments["field_other"].append({"uid": "other-3", "name": "补充纪要.xlsx", "size": "1KB", "type": "application/vnd.ms-excel"})
+        original_drawing = host.attachments["field_drawing"]
         host.attachments["field_drawing"] = [{"uid": "drawing-2", "name": "A-101.xlsx", "size": "1KB", "type": "application/vnd.ms-excel"}]
         assert space.client.post(EVENTS, json=materials_event("drawing-changed", field="field_drawing")).status_code == 200
         shown = space.summary("node_handin")
-        assert (shown["voided"], shown["materials"]) == (None, {"count": 2, "references": 1, "changed": False, "submission_changed": False})
-        assert space.review().json()["stale"] is False and space.job(round_id, meego_writebacks.MATERIALS) is None
+        assert shown["evidence_limited"] and shown["materials"] == {"count": 2, "references": 1, "changed": None, "submission_changed": False}
+        assert space.review().status_code == 403 and space.handed()["voided"] is None and space.job(round_id, meego_writebacks.MATERIALS) is None
+        host.attachments["field_drawing"] = original_drawing
+        assert space.review().json()["stale"] is False
         # A picture added where the sample photos go is a change: the server reads it so and voids the round.
         host.attachments["field_photo"].append({"uid": "photo-2", "name": "IMG_0002.png", "size": "1KB", "type": "image/png"})
         assert space.client.post(EVENTS, json=materials_event("photo-changed", field="field_photo")).status_code == 200
@@ -3519,6 +3587,12 @@ def test_a_file_to_audit_that_cannot_be_read_or_sits_in_two_fields_ends_the_subm
             # Nothing is under way, the files can be put right and submitted again, and the summary says the same.
             assert (shown["state"], summary["round"], summary["can_submit"], summary["submission"]["reason"]) == ("blocked", None, True, shown["reason"])
             assert shown["reason_code"] == code
+            host.hidden[space.supplier_key] = {"field_files"}
+            hidden = client.get(ITEM + f"/submissions/{request_id}", headers=space.supplier).json()["submission"]
+            assert hidden["reason_code"] == "meego_evidence_unavailable" and shown["reason"] != hidden["reason"]
+            assert space.summary("node_handin")["submission"] == hidden and "xlsx" not in hidden["reason"]
+            del host.hidden[space.supplier_key]
+            assert client.get(ITEM + f"/submissions/{request_id}", headers=space.supplier).json()["submission"] == shown
             return shown["reason"]
 
         # The control plan cannot be opened; the photo and the drawing are fine. Nothing is audited without it.

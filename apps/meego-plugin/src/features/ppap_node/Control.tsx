@@ -43,9 +43,10 @@ export default function Control({ context, watch, layout: at = 'web' }: Props) {
   const denied = useRef(false);
   const turn = useRef(0);
 
-  const refuse = useCallback((text: string) => {
+  const refuse = useCallback((text: string, retry = false) => {
     denied.current = true;
-    setScreen({ kind: 'error', text, retry: false });
+    shown.current = false;
+    setScreen({ kind: 'error', text, retry });
   }, []);
 
   const load = useCallback(async () => {
@@ -155,7 +156,7 @@ export default function Control({ context, watch, layout: at = 'web' }: Props) {
   }
   if (screen.kind === 'error') {
     const line = <Text className="ppap-submit-text" role="alert">{screen.text}</Text>;
-    const retry = screen.retry && <Button type="tertiary" block={at === 'full'} onClick={() => { setScreen({ kind: 'loading' }); void load(); }}>重试</Button>;
+    const retry = screen.retry && <Button type="tertiary" block={at === 'full'} onClick={() => { denied.current = false; setScreen({ kind: 'loading' }); void load(); }}>重试</Button>;
     return at === 'full' ? <Frame at={at} action={retry}><div className="ppap-submit">{line}</div></Frame> : <section className="ppap-submit" aria-label="PPAP 预审">{line}{retry}</section>;
   }
 
@@ -163,8 +164,8 @@ export default function Control({ context, watch, layout: at = 'web' }: Props) {
   const face = { at, item: screen.item, node: node.current, summary, behind, reload: load };
   const mode = summary.mode ?? 'submit';
   // The form is one round's, and only while its files are those handed in: a change starts it over.
-  const round = `${summary.round?.id ?? ''}:${summary.voided?.cause ?? ''}:${summary.materials?.changed ? 'changed' : ''}`;
+  const round = `${summary.round?.id ?? ''}:${summary.voided?.cause ?? ''}:${summary.materials?.changed ? 'changed' : ''}:${Boolean(summary.evidence_limited)}:${Boolean(summary.has_previous_rejections)}`;
   if (mode === 'confirm' && reader !== round) return <Confirm key={round} {...face} onNotOwner={() => setReader(round)} onRefused={refuse} />;
-  if (mode === 'submit') return <Submit {...face} patch={patch} onRefused={refuse} />;
+  if (mode === 'submit') return <Submit key={summary.evidence_limited ? 'limited' : 'visible'} {...face} patch={patch} onRefused={refuse} />;
   return <Readonly {...face} />;
 }

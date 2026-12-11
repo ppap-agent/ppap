@@ -1071,6 +1071,54 @@ def test_items_of_another_round_than_the_summary_names_are_not_drawn(browser, di
         page.close()
 
 
+@pytest.mark.parametrize("mode", ["submit", "confirm"])
+def test_a_refreshed_node_drops_historical_evidence_and_reads_it_again_after_access_returns(browser, dist, mode):
+    page = host_page(browser, 1280)
+    try:
+        page.clock.install()
+        case = at_review(page, dist) if mode == "confirm" else Host(page, dist)
+        original = dict(case.summary)
+        case.open()
+        card = control(page)
+        if mode == "confirm":
+            stance(card, "2-S1", "认可")
+            expect(card.locator("input[type=radio]:checked")).to_have_count(1)
+        else:
+            expect(items_box(card)).to_be_visible()
+        case.summary.update(
+            mode="readonly" if mode == "confirm" else "submit",
+            evidence_limited=True,
+            round=None,
+            items_round=None,
+            field_conclusion=None,
+            returned=None,
+            handin=None,
+            review=None,
+            can_submit=False,
+            can_release=False,
+            can_complete=False,
+        )
+        page.clock.run_for(6000)
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        page.clock.run_for(1000)
+        expect(card.get_by_role("status")).to_have_text("当前账号无法核对历史意见所依据的全部资料。")
+        expect(card.get_by_role("group")).to_have_count(0)
+        expect(card.get_by_role("radio")).to_have_count(0)
+        expect(card.get_by_role("button")).to_have_count(1)
+        case.summary = original
+        card.get_by_role("button", name="刷新").click()
+        if mode == "confirm":
+            expect(card.get_by_role("radiogroup")).to_have_count(2)
+            expect(card.locator("input[type=radio]:checked")).to_have_count(0)
+        else:
+            expect(items_box(card)).to_be_visible()
+        path = ITEM + ("/review" if mode == "confirm" else "/items")
+        assert case.count("GET", path) == 2 and case.count("POST", ITEM + "/review") == 0
+        case.checked()
+    finally:
+        page.close()
+
+
 @pytest.mark.parametrize(("status", "code"), [(403, "meego_access_denied"), (404, "meego_work_item_not_found")])
 def test_refresh_after_access_ends_removes_previous_round_and_actions(browser, dist, status, code):
     page = host_page(browser, 1280)

@@ -593,16 +593,27 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         covered = listed["bound_field_keys"]
         with store._conn() as conn, conn.transaction():
             handed = submissions.handoff(conn, tenant_id, object_ref)
-            submission = submissions.latest(conn, store, tenant_id, object_ref)
+            submission = submissions.latest(conn, store, tenant_id, object_ref, listed["visible_sources"])
             round = submissions.round_summary(store, conn, tenant_id, object_ref)
             running = in_flight(conn, tenant_id, object_ref)
             # The bound fields against what the latest round read; completes the round with whether it is settled.
-            facts = submissions.materials_standing(conn, round, listed["files"], covered)
+            facts = submissions.materials_standing(conn, round, listed["files"], covered, listed["visible_sources"])
+            rounds_match = (handed or {}).get("round_id") == (round or {}).get("id")
+            if not rounds_match:
+                # A new acceptance landed between reads. No facts from two different rounds are shown together.
+                facts["sources_visible"] = False
             opinion = meego_writebacks.stored_opinion(conn, round["id"]) if round else None
             reviewing = meego_reviews.read(conn, tenant_id, handed["round_id"]) if handed is not None and handed["review_state"] in meego_reviews.IN_HAND else None
-            if handed is not None:
+            checking_materials = False
+            if handed is not None and rounds_match:
                 hand_in = flow_node(flow, handed["node_key"]) if handed["node_key"] else None
-                if handed["handin"] != "done" and hand_in is not None and hand_in["state"] == "done" and submissions.conclusion_stands(handed, round, listed["files"], label, covered):
+                if (
+                    facts["sources_visible"]
+                    and handed["handin"] != "done"
+                    and hand_in is not None
+                    and hand_in["state"] == "done"
+                    and submissions.conclusion_stands(handed, round, listed["files"], label, covered)
+                ):
                     # Completed in Feishu Project itself (by the node's owner, say) while the conclusion let it be: handed in.
                     if submissions.mark_handin(conn, handed["round_id"], "done", at=hand_in["finished_at"]):
                         handed.update(handin="done", handin_reason=None, handed_at=hand_in["finished_at"] or datetime.now(timezone.utc))
@@ -614,12 +625,25 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     # No event told of it (or none came yet): the check it would have queued is queued here, once for
                     # what this person read. The check reads the work item as the round's writers and decides.
                     meego_writebacks.queue_void(conn, tenant_id, handed["round_id"], meego_writebacks.MATERIALS, asked=seen_key(facts["current"]))
+                    if not facts["sources_visible"]:
+                        checking_materials = (
+                            conn.execute(
+                                "SELECT 1 FROM engine.jobs WHERE id = %s AND status IN ('queued', 'leased')",
+                                (meego_writebacks.job_id(handed["round_id"], meego_writebacks.MATERIALS),),
+                            ).fetchone()
+                            is not None
+                        )
         mode = meego_review.mode(flow, node_id, user_key, handed)
         if reviewing is not None and mode != "submit":
             # A partial review belongs to the person who decided, in the node where they decided. The original
             # reviewer can recover a rejection even after its first step marked the round returned.
             resume = me is not None and me["key"] == reviewing["node_key"] and user_key == reviewing["reviewer_key"] and user_key in me["owners"]
             mode = "confirm" if resume else "readonly"
+        limited = not facts["sources_visible"]
+        # A change the server already verified can still be returned by its assigned SQE without disclosing the old evidence.
+        return_only = bool(limited and mode == "confirm" and handed and rounds_match and handed["voided"] == meego_writebacks.MATERIALS and reviewing is None)
+        if limited and mode == "confirm" and not return_only:
+            mode = "readonly"
         state = (me or {}).get("state")
         audited = [file for file in listed["files"] if not file["reference"]]
         key = (handed or {}).get("node_key")
@@ -637,6 +661,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             (state == "unreached", "node_not_started"),
             (seen.settings is None, "meego_space_not_configured"),
             (not listed["audit_fields_available"], "audit_fields_unavailable"),
+            (limited and not (rounds_match and handed and (handed["materials"] is None or handed["voided"])), "meego_evidence_unavailable"),
             (not listed["bound_field_keys"], "no_bound_fields"),
             (not audited, "materials_empty"),
             (running, "work_item_audit_in_progress"),
@@ -651,13 +676,21 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         conclusion = (opinion or {}).get("conclusion")
         # The round passed (or was released) and still speaks for these files, yet its node is not handed in:
         # submitting again only completes the node.
-        can_complete = here and listed["audit_fields_available"] and handed is not None and handed["handin"] != "done" and submissions.conclusion_stands(handed, round, listed["files"], label, covered)
+        can_complete = (
+            not limited
+            and here
+            and listed["audit_fields_available"]
+            and handed is not None
+            and handed["handin"] != "done"
+            and submissions.conclusion_stands(handed, round, listed["files"], label, covered)
+        )
         # Whoever owns a node that directly follows the node the control sits in may let a round handed in from it
         # through though it did not pass. Read from the workflow now: unreadable, nobody may.
         after = successors(flow, me["key"]) if me is not None else None
         releaser = bool(after) and any(user_key in (flow_node(flow, follower) or {}).get("owners", ()) for follower in after or ())
         releasable = bool(
             here
+            and not limited
             and listed["audit_fields_available"]
             and handed is not None
             and round is not None
@@ -686,6 +719,8 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             "can_complete": bool(can_complete),
             "releaser": releaser,
             "releasable": releasable,
+            "return_only": return_only,
+            "checking_materials": checking_materials,
         }
 
     def submission_basis(seen: Seen, found: dict, node_id: str | None) -> str:
@@ -717,60 +752,84 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         node = as_node(node_id)
         found = situation(seen, node)
         round, submission, handed, facts, me = found["round"], found["submission"], found["handed"], found["facts"], found["me"]
+        headers = {"Cache-Control": "private, no-store"}
         with store._conn() as conn:
-            # A submission preparing or waiting whose files changed since it read them will not be accepted as it is.
             submission_changed = submissions.in_hand_changed(conn, principal.tenant_id, item.object_ref(), listed["files"], listed["bound_field_keys"])
+            # Current host state and the action on the caller's own visible files. All historical evidence is
+            # added below, only after checking the source attachments of that exact round.
+            standing = {
+                "configured": seen.settings is not None,
+                "mode": found["mode"],
+                "node": {"id": node, "state": me["state"]} if me else None,
+                "work_item": {"ended": listed["ended"]},
+                "materials": {
+                    "count": len(found["audited"]),
+                    "references": len(listed["files"]) - len(found["audited"]),
+                    "changed": facts["changed"] if facts["sources_visible"] else None,
+                    "submission_changed": submission_changed,
+                },
+                "submission": submission,
+                "submission_basis": submission_basis(seen, found, node),
+                "audit_points": len(found["audited"]) * AUDIT_COST_PER_FILE,
+                "can_submit": found["block"] is None and found["mode"] == "submit",
+                "block": found["block"],
+                "can_complete": found["can_complete"],
+                "can_release": found["releaser"] and found["releasable"],
+            }
+            if not facts["sources_visible"]:
+                return JSONResponse(
+                    {
+                        **standing,
+                        "evidence_limited": True,
+                        "checking_materials": found["checking_materials"],
+                        "round": None,
+                        "items_round": None,
+                        "returned": None,
+                        "review": None,
+                        "handin": None,
+                        "voided": None,
+                        "field_conclusion": None,
+                        "field_conclusion_color": None,
+                        "field_stale": False,
+                    },
+                    headers=headers,
+                )
             writeback = submissions.writeback_state(conn, round)
             items_round = submissions.items_round(conn, round)
-            # How long an audit takes here, only while one is on its way.
             on_its_way = (round or {}).get("state") == "running" or (submission or {}).get("state") == "preparing"
             measured = audit_duration_estimate(conn, principal.tenant_id) if on_its_way else None
-            returned = meego_reviews.returned(conn, principal.tenant_id, item.object_ref())
+            returned = meego_reviews.returned(conn, principal.tenant_id, item.object_ref(), round["id"]) if round else None
+            if found["mode"] == "confirm" and handed:
+                standing["has_previous_rejections"] = bool(
+                    meego_reviews.previous_rejected(conn, principal.tenant_id, item.object_ref(), seen.user_key, listed["visible_sources"], before_round=handed["round_id"])
+                )
         shown = found["label"]
         released = found["conclusion"] == "NG" and handed is not None and (handed["handin"] == "done" or shown == RELEASE_LABEL)
         ended = round is not None and round["outcome"] == "complete" and found["opinion"] is not None
-        standing = {
-            "configured": seen.settings is not None,
-            "mode": found["mode"],
-            "materials": {"count": len(found["audited"]), "references": len(listed["files"]) - len(found["audited"]), "changed": facts["changed"], "submission_changed": submission_changed},
-            "submission": submission,
-            "round": round,
-            "node": {"id": node, "state": me["state"]} if me is not None else None,
-            "work_item": {"ended": listed["ended"]},
-            # Only the hand-in node's control submits; elsewhere it confirms or reads.
-            "submission_basis": submission_basis(seen, found, node),
-            "audit_points": len(found["audited"]) * AUDIT_COST_PER_FILE,
-            "can_submit": found["block"] is None and found["mode"] == "submit",
-            "block": found["block"],
-            "can_complete": found["can_complete"],
-            "can_release": found["releaser"] and found["releasable"],
-            "handin": submissions.handin_shown(handed, found["flow"]),
-            # Why the latest round's conclusion no longer stands. A round its reviewer returned reads as returned
-            # whatever voided it first (files changed after it was handed in leave the reviewer nothing but to return it).
-            "voided": {"cause": "returned" if returned is not None else handed["voided"]} if handed is not None and handed["voided"] else None,
-            # Only what the latest round's own reviewer returned: a node reopened by other means carries no items.
-            "returned": {"items": returned} if returned is not None else None,
-            "review": {"pending": to_sqe(found["opinion"]["counts"], released), "decision": handed["review_decision"], "state": handed["review_state"]} if ended and handed is not None else None,
-            "writeback": writeback,
-            "items_round": items_round,
-            "estimate": measured if measured and measured["per_file_seconds"] else None,
-            "field_conclusion": shown,
-            "field_conclusion_color": found["color"],
-            # What the field holds is not the latest round's for these files: the round never cleared it as it began
-            # (nor wrote its own), or the files changed since and nothing cleared it for them.
-            "field_stale": bool(shown is not None and round is not None and (not facts["established"] or (facts["changed"] and not facts["cleared_for_current"]))),
-        }
-        return JSONResponse(standing, headers={"Cache-Control": "private, no-store"})
+        standing.update(
+            round=round,
+            handin=submissions.handin_shown(handed, found["flow"]),
+            voided={"cause": "returned" if returned is not None else handed["voided"]} if handed is not None and handed["voided"] else None,
+            returned={"items": returned} if returned is not None else None,
+            review={"pending": to_sqe(found["opinion"]["counts"], released), "decision": handed["review_decision"], "state": handed["review_state"]} if ended and handed is not None else None,
+            writeback=writeback,
+            items_round=items_round,
+            estimate=measured if measured and measured["per_file_seconds"] else None,
+            field_conclusion=shown,
+            field_conclusion_color=found["color"],
+            field_stale=bool(shown is not None and round is not None and (not facts["established"] or (facts["changed"] and not facts["cleared_for_current"]))),
+        )
+        return JSONResponse(standing, headers=headers)
 
     @app.get(item_base + "/items", include_in_schema=False)
     def meego_items(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
         """The latest round's supplier items as its records were written from them: grouped by file and numbered.
-        Whoever may read the work item reads them, as for ``/summary``; nothing is computed again."""
+        Only shown while the viewer can still see the source attachments, including references; nothing is computed again."""
         seen = read_item(request, project_key, work_item_type_key, work_item_id)
         if isinstance(seen, JSONResponse):
             return seen
         with store._conn() as conn:
-            listed = submissions.round_items(conn, seen.principal.tenant_id, seen.item.object_ref())
+            listed = submissions.round_items(conn, seen.principal.tenant_id, seen.item.object_ref(), seen.listed["visible_sources"])
         return JSONResponse(listed, headers={"Cache-Control": "private, no-store"})
 
     @contextmanager
@@ -867,7 +926,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     def submit_seen(seen: Seen, request_id: str, node_id: str | None, body: dict) -> JSONResponse:
         principal, item = seen.principal, seen.item
         # The same request again is answered with what became of it, whatever the work item shows now.
-        if known := submissions.read(store, principal.tenant_id, item.object_ref(), request_id):
+        if known := submissions.read(store, principal.tenant_id, item.object_ref(), request_id, seen.listed["visible_sources"]):
             if body.get("intent") == "complete_node":
                 return refuse("submission_changed", 409, submissions.reason_for("submission_changed"))
             return JSONResponse({"submission": known}, headers={"Cache-Control": "no-store"})
@@ -876,12 +935,15 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return refuse("submission_intent_required", 409, SAID["submission_intent_required"])
         found = situation(seen, node_id)
         block = found["block"]
+        basis_changed = body["expected_basis"] != submission_basis(seen, found, node_id)
+        if block and block["code"] == "meego_evidence_unavailable" and basis_changed:
+            return refuse("submission_changed", 409, submissions.reason_for("submission_changed"))
         if (block and block["code"] != "submission_preparing") or seen.settings is None:
             code = block["code"] if block else "meego_space_not_configured"
             return refuse(code, 502 if code in ASK_AGAIN else 409, submissions.reason_for(code))
         if found["mode"] != "submit":
             return refuse("not_hand_in_node", 409, SAID["not_hand_in_node"])
-        if body["expected_basis"] != submission_basis(seen, found, node_id) or (intent == "complete_node") != found["can_complete"]:
+        if basis_changed or (intent == "complete_node") != found["can_complete"]:
             return refuse("submission_changed", 409, submissions.reason_for("submission_changed"))
         if intent == "complete_node":
             return hand_in(seen, found, request_id)
@@ -889,7 +951,18 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         node_key = found["me"]["key"] if found["me"] else None
         try:
             submission, created = submissions.submit(
-                store, principal, seen.space, seen.user_key, item.object_ref(), request_id, seen.settings, seen.listed["name"], node_key, seen.listed["files"], (found["round"] or {}).get("id")
+                store,
+                principal,
+                seen.space,
+                seen.user_key,
+                item.object_ref(),
+                request_id,
+                seen.settings,
+                seen.listed["name"],
+                node_key,
+                seen.listed["files"],
+                (found["round"] or {}).get("id"),
+                seen.listed["visible_sources"],
             )
         except ValueError as exc:
             code = str(exc)
@@ -902,7 +975,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         seen = read_item(request, project_key, work_item_type_key, work_item_id)
         if isinstance(seen, JSONResponse):
             return seen
-        known = submissions.read(store, seen.principal.tenant_id, seen.item.object_ref(), _as_uuid(request_id) or "") if _as_uuid(request_id) else None
+        known = submissions.read(store, seen.principal.tenant_id, seen.item.object_ref(), _as_uuid(request_id) or "", seen.listed["visible_sources"]) if _as_uuid(request_id) else None
         if known is None:
             return JSONResponse({"error": "submission_not_found"}, status_code=404)
         return JSONResponse({"submission": known}, headers={"Cache-Control": "no-store"})
@@ -1004,8 +1077,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 row = meego_reviews.read(conn, principal.tenant_id, handed["round_id"])
                 # The round's items as kept once computed: its node may be handed in before its last comment is written.
                 kept = meego_writebacks.kept_items(conn, handed["round_id"], written=False)
-                earlier = meego_reviews.previous_rejected(conn, principal.tenant_id, item.object_ref(), user_key, before_round=handed["round_id"])
+                earlier = (
+                    meego_reviews.previous_rejected(conn, principal.tenant_id, item.object_ref(), user_key, listed["visible_sources"], before_round=handed["round_id"])
+                    if found["facts"]["sources_visible"]
+                    else []
+                )
         mine = row is not None and row["node_key"] == me["key"] and row["reviewer_key"] == user_key
+        if not found["facts"]["sources_visible"] and not (found["return_only"] and row is None):
+            return refuse("meego_evidence_unavailable", 403, submissions.reason_for("meego_evidence_unavailable"))
         if row is not None and row["state"] in meego_reviews.IN_HAND and not mine:
             return refuse("review_not_open", 409, SAID["review_not_open"])
         if handed is None or round is None or kept is None or not (found["mode"] == "confirm" or mine):
@@ -1028,7 +1107,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             "row": row,
             "number": number if number is not None else round["number"],
             "released": released,
-            "items": meego_review.pending_items(sheet, materials, released),
+            "items": [] if found["return_only"] else meego_review.pending_items(sheet, materials, released),
             "form": form,
             "fields": fields,
             "chosen": chosen,
@@ -1053,6 +1132,19 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return meego_failure(exc)
         if isinstance(view, JSONResponse):
             return view
+        if view["found"]["return_only"]:
+            return JSONResponse(
+                {
+                    "round": {"id": view["handed"]["round_id"]},
+                    "items": [],
+                    "previous_rejected": [],
+                    "unaudited_fields": [],
+                    "form": {"category": {"type": None, "options": []}, "deadline": False, "list": False, "fields": []},
+                    "review": None,
+                    "stale": True,
+                },
+                headers={"Cache-Control": "private, no-store"},
+            )
         own_list = view["chosen"].get("list_field_key")
         # The files the round audited: one left out of it (the same content twice in a field) is not counted.
         audited = sum(entry["role"] == "target" for entry in (store.get_round(view["handed"]["round_id"]) or {}).get("inputs") or ())

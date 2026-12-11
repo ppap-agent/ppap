@@ -40,7 +40,7 @@ export type Summary = {
   /** `count`: the files to audit, in the fields bound to a document type. `references`: the files only compared
    * against. `changed`: the files are no longer those the latest round read. `submission_changed`: they are no longer
    * those the submission preparing or waiting read, which will then not start. */
-  materials: { count: number; references?: number; changed?: boolean; submission_changed?: boolean } | null;
+  materials: { count: number; references?: number; changed?: boolean | null; submission_changed?: boolean } | null;
   submission: Submission | null;
   round: Round | null;
   field_conclusion: string | null;
@@ -48,6 +48,9 @@ export type Summary = {
   field_conclusion_color?: string | null;
   /** The value in 「PPAP 审核结论」 belongs to earlier files. */
   field_stale?: boolean;
+  evidence_limited?: boolean;
+  checking_materials?: boolean;
+  has_previous_rejections?: boolean;
   submission_basis?: string;
   audit_points?: number;
   can_submit: boolean;
@@ -115,7 +118,7 @@ export function shownRows(group: ItemGroup): ShownRow[] {
   return seen.length ? [...items, { kind: 'see_also', number: seen[0].number, line: seeAlsoLine(seen) }] : items;
 }
 /** GET …/items: the round's items as written into 「PPAP 审核意见」. */
-export type RoundItems = { state: 'shown' | 'none'; round: { id: string; number: number } | null; groups: ItemGroup[] };
+export type RoundItems = { state: 'shown' | 'none' | 'unavailable'; round: { id: string; number: number } | null; groups: ItemGroup[] };
 
 export type Tone = 'normal' | 'muted' | 'warning' | 'danger';
 /** `reload`: the button reads the standing again instead of submitting. */
@@ -231,6 +234,16 @@ function standing(summary: Summary, reason: Reason): View {
   const submit = (primary: boolean): Action => ({ label: SUBMIT, primary, disabled: !summary.can_submit });
   const upload = line('表单里还没有要审核的文件，上传后再点「提交」。', { tone: 'muted', action: { label: SUBMIT, primary: true, disabled: true } });
 
+  if (summary.checking_materials) return line('正在核对当前资料。', { spinning: true });
+  if (summary.evidence_limited) {
+    const notice = '当前账号无法核对历史意见所依据的全部资料。';
+    const available = summary.can_submit && submission?.state !== 'preparing' && !(submission?.state === 'waiting' && !materials?.submission_changed);
+    if (available) return line(`${notice}可以提交当前的 ${count} 份文件重新审核。`, { action: submit(true) });
+    if (submission?.state === 'waiting') return line(`${notice}已提交的资料正在等待批准。`);
+    if (submission?.state === 'preparing') return line(`${notice}已提交的资料正在准备审核。`);
+    return line(notice, { action: again });
+  }
+
   const earlier = () => items(summary, 'collapsed');
   // Without the node's state, a hand-in that still stands says as much.
   if (summary.node?.state === 'done' || code === 'node_done' || (!summary.node && handin?.state === 'done' && !voided)) {
@@ -337,6 +350,8 @@ export function glance(summary: Summary, reason: Reason): View {
   const { submission, round, block, field_conclusion: conclusion, handin, voided, review } = summary;
   const code = block?.code ?? null;
   const quiet = (text: string, extra: Partial<View> = {}) => line(text, { tone: 'muted', ...extra });
+  if (summary.checking_materials) return quiet('正在核对当前资料。', { spinning: true });
+  if (summary.evidence_limited) return quiet('当前账号无法核对历史意见所依据的全部资料。', { action: again });
   if (summary.work_item?.ended || code === 'work_item_ended') return quiet('工作项已结束。', { tag: tagOf(summary) });
   if (code && UNREADABLE.has(code)) return line(reason(code, block?.message) || NOT_READ, { tone: 'warning', action: again });
   // PPAP's sentence for a node not started speaks to whoever uploads and submits there. Here nobody does: the node is
@@ -371,7 +386,8 @@ export function glance(summary: Summary, reason: Reason): View {
 }
 
 /** Something will change without the person doing anything: the control keeps reading. */
-export function moving({ submission, round, writeback, handin }: Summary): boolean {
+export function moving({ submission, round, writeback, handin, evidence_limited, checking_materials }: Summary): boolean {
+  if (evidence_limited) return Boolean(checking_materials) || submission?.state === 'preparing' || submission?.state === 'waiting';
   return submission?.state === 'preparing' || submission?.state === 'waiting' || round?.state === 'running'
     || round?.settled === false || (submission?.state === 'accepted' && !round) || writeback === 'pending'
     || handin?.state === 'unknown';

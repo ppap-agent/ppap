@@ -7,7 +7,7 @@ import { Button, List, Spin, Typography } from '@douyinfe/semi-ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { confirm, toast } from '../../shared/feedback';
 import { itemPath } from '../../shared/host';
-import { call, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
+import { call, evidenceUnavailable, explain, lostAccess, newId, PpapError, refused, say } from '../../shared/ppap';
 import { Frame, Head, type Face } from './Frame';
 import { ItemList, ItemTable } from './Items';
 import { view, type Handin, type Returned, type RoundItems, type Submission, type Summary } from './status';
@@ -18,7 +18,7 @@ type Props = Face & {
   /** Show what a command answered before the summary is read again. */
   patch: (change: (summary: Summary) => Summary) => void;
   /** PPAP refused this person the work item's items: the whole control says so. */
-  onRefused: (text: string) => void;
+  onRefused: (text: string, retry?: boolean) => void;
 };
 /** What 「提交」 answers: a submission taken, or — when the round had already passed — the node's completion. */
 type Receipt = { submission?: Submission; handin?: Handin };
@@ -96,13 +96,18 @@ export default function Submit({ at, item, node, summary, behind, reload, patch,
     setRead({ round: wanted, state: 'reading', items: null });
     call<RoundItems>(`${where}/items`).then(items => {
       if (!live) return;
+      if (items.state === 'unavailable') {
+        kept.current.clear();
+        onRefused('当前账号无法核对历史意见所依据的全部资料。', true);
+        return;
+      }
       // Another round was written in between: nothing is drawn until the summary names it.
       const same = items.state === 'shown' && items.round?.id === wanted;
       if (same) kept.current.set(wanted, items);
       setRead({ round: wanted, state: 'read', items: same ? items : null });
     }).catch(error => {
       if (!live) return;
-      if (lostAccess(error) || (error instanceof PpapError && error.status === 403)) onRefused(say(error));
+      if (lostAccess(error) || (error instanceof PpapError && error.status === 403)) onRefused(say(error), evidenceUnavailable(error));
       else setRead({ round: wanted, state: 'failed', items: null });
     });
     return () => {
@@ -161,7 +166,7 @@ export default function Submit({ at, item, node, summary, behind, reload, patch,
         patch(previous => ({ ...previous, submission: known }));
       }
     } catch (error) {
-      if (lostAccess(error)) onRefused(say(error));
+      if (lostAccess(error)) onRefused(say(error), evidenceUnavailable(error));
       else if (open()) setDoubt(true);
       else if (refused(error)) {
         setDoubt(false);
@@ -191,7 +196,7 @@ export default function Submit({ at, item, node, summary, behind, reload, patch,
         completed(handin, '已放行，资料已递交');
       } catch (error) {
         // PPAP's own sentence first, also when what became of it is not known.
-        if (lostAccess(error)) onRefused(say(error));
+        if (lostAccess(error)) onRefused(say(error), evidenceUnavailable(error));
         else if (refused(error)) toast('error', say(error));
         else toast('warning', (error instanceof PpapError && explain(error.code, error.text)) || '没有确认放行有没有完成，请看最新状态。');
       } finally {

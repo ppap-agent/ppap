@@ -28,8 +28,6 @@ export type Form = {
 export type ReviewState = 'writing' | 'node_pending' | 'done' | 'returned' | 'failed' | 'unknown';
 export type Outcome = { decision: Stance | null; state: ReviewState; reason: { code: string; message: string | null } | null };
 export type ReviewRead = {
-  round: { id: string; number: number; conclusion: string | null; released: boolean };
-  overview: { audited: number; pending: number };
   /** Fields with files PPAP has no rules for: theirs to look at. */
   unaudited_fields: { name: string; count: number }[];
   items: ReviewItem[];
@@ -37,9 +35,10 @@ export type ReviewRead = {
   previous_rejected: { text: string; words: string }[];
   form: Form;
   review: Outcome | null;
-  /** The files changed after the hand-in: the round can only be sent back. */
-  stale: boolean;
-};
+} & (
+  | { stale: false; round: { id: string; number: number; conclusion: string | null; released: boolean }; overview: { audited: number; pending: number } }
+  | { stale: true; round: { id: string }; overview?: { audited: number; pending: number } }
+);
 
 export type Choice = { stance: Stance | null; words: string };
 export type Added = Choice & { id: string; text: string; field_key: string | null };

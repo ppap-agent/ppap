@@ -341,3 +341,19 @@ test('Feishu Project not readable just now is said as PPAP says it, with reading
   // A click whose receipt is unknown is still asked again as a submission, not as a refresh.
   assert.deepEqual(show(unreadable({}), { unconfirmed: true }).action, { label: '提交', primary: true, disabled: false });
 });
+
+test('only an outstanding source check keeps a restricted completed round polling', () => {
+  const limited = summary({ evidence_limited: true, can_submit: false, submission: submission('accepted') });
+  assert.equal(moving(limited), false);
+  assert.equal(show(limited).action.reload, true);
+  const checking = { ...limited, checking_materials: true };
+  assert.equal(moving(checking), true);
+  for (const shown of [show(checking), glance(checking, reason)]) {
+    assert.equal(shown.text, '正在核对当前资料。');
+    assert.equal(shown.spinning, true);
+    assert.equal(shown.action, null);
+  }
+  const ready = { ...limited, can_submit: true, audit_points: 1500 };
+  assert.equal(show(ready).action.label, '提交');
+  assert.equal(show(ready).action.disabled, false);
+});

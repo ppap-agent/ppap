@@ -25,6 +25,7 @@ from psycopg.types.json import Jsonb
 from product.customers import CUSTOMERS, find, type_names
 from product.identity import PROVIDER_MEEGO, Principal
 from product.meego import node as flow_node
+from product.meego import sources_visible
 from product.meego_configuration import REFERENCE_KINDS, REVIEW_FIELDS
 from product.meego_writeback import changed_since, current_pairs, node_refusal_text
 from product.store.meego_approvals import Space, close_other_drafts, in_flight, lock_space
@@ -62,6 +63,7 @@ REASONS = {
     "no_bound_fields": "空间管理员还没有选定从哪些栏读文件，请联系空间管理员。",
     "audit_fields_unavailable": "有用于预审的附件栏当前不可用，请联系空间管理员核对「客户与对照表」后再提交。",
     "submission_changed": "递交状态或资料已有变化。这次操作没有执行，请核对最新状态后再决定。",
+    "meego_evidence_unavailable": "当前账号无法核对这份意见所依据的全部资料。",
     "materials_empty": "要审的栏里还没有文件，请先上传文件。",
     "work_item_audit_in_progress": "这个工作项正在审核，请等结果出来后再提交。",
     "submission_preparing": "上一次提交正在准备，请稍等片刻。",
@@ -298,13 +300,16 @@ def _job_id(submission_id: str) -> str:
     return str(uuid.uuid5(uuid.UUID(submission_id), KIND))
 
 
-def public(conn, product, row: dict) -> dict:
+def public(conn, product, row: dict, visible: set[tuple[str, str]]) -> dict:
+    reason = row["reason_code"]
+    if reason and not sources_visible(row["materials"], visible):
+        reason = "meego_evidence_unavailable"
     return {
         "request_id": str(row["id"]),
         "state": row["state"],
-        "reason_code": row["reason_code"],
+        "reason_code": reason,
         # Only a precheck keeps its own words (which files, what); any other reason reads as it is worded now.
-        "reason": (row["reason"] if row["reason_code"] in NAMED_REASONS else None) or (reason_for(row["reason_code"]) if row["reason_code"] else None),
+        "reason": (row["reason"] if reason in NAMED_REASONS else None) or (reason_for(reason) if reason else None),
         "submitted_at": row["created_at"].isoformat(),
         "submitted_by": product._display_name(conn, str(row["tenant_id"]), str(row["submitted_by"])) or None,
     }
@@ -333,6 +338,7 @@ def submit(
     node_key: str | None,
     files: Sequence[Mapping],
     expected_round_id: str | None,
+    visible: set[tuple[str, str]],
 ) -> tuple[dict, bool]:
     """Take one submission of a work item, or return the one this request already made. ``settings`` are the space's;
     ``node_key`` is the state key of the node the control it was asked from sits in, None when that cannot be told:
@@ -343,7 +349,7 @@ def submit(
         if known is not None:
             if (str(known["tenant_id"]), known["object_ref"], str(known["submitted_by"])) != (submitter.tenant_id, object_ref, submitter.user_id):
                 raise ValueError("idempotency_conflict")
-            return public(conn, product, known), False
+            return public(conn, product, known, visible), False
         if conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s OR id = %s", (request_id, _job_id(request_id))).fetchone():
             raise ValueError("idempotency_conflict")
         if in_flight(conn, submitter.tenant_id, object_ref):
@@ -382,19 +388,19 @@ def submit(
                VALUES (%s, %s, %s, %s, 'queued', '{"state":"queued","reason":null}'::jsonb)""",
             (_job_id(request_id), submitter.tenant_id, KIND, Jsonb({"submission_id": request_id})),
         )
-        return public(conn, product, _row(conn, request_id) or {}), True
+        return public(conn, product, _row(conn, request_id) or {}, visible), True
 
 
-def read(product, tenant_id: str, object_ref: str, request_id: str) -> dict | None:
+def read(product, tenant_id: str, object_ref: str, request_id: str, visible: set[tuple[str, str]]) -> dict | None:
     """One submission of this work item, as it stands."""
     with product._conn() as conn:
         row = _row(conn, request_id)
         if row is None or str(row["tenant_id"]) != tenant_id or row["object_ref"] != object_ref:
             return None
-        return public(conn, product, row)
+        return public(conn, product, row, visible)
 
 
-def latest(conn, product, tenant_id: str, object_ref: str) -> dict | None:
+def latest(conn, product, tenant_id: str, object_ref: str, visible: set[tuple[str, str]]) -> dict | None:
     """The work item's latest submission, whatever became of it."""
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
@@ -402,7 +408,7 @@ def latest(conn, product, tenant_id: str, object_ref: str) -> dict | None:
             (tenant_id, object_ref),
         )
         row = cur.fetchone()
-    return public(conn, product, row) if row else None
+    return public(conn, product, row, visible) if row else None
 
 
 def load(product, submission_id: str) -> dict | None:
@@ -583,7 +589,7 @@ def items_round(conn, round: dict | None) -> str | None:
     return round["id"] if round is not None and round["state"] != "running" and items_kept(conn, round["id"]) else None
 
 
-def round_items(conn, tenant_id: str, object_ref: str) -> dict:
+def round_items(conn, tenant_id: str, object_ref: str, visible: set[tuple[str, str]]) -> dict:
     """The supplier's items of the work item's latest round as the node control lists them, by the same test as
     ``items_round``. Nothing is computed again: they are the copy the round's records were written from. What the SQE
     takes a stance on is not listed: only the owner of the node that follows reads it (``meego_review.pending_items``)."""
@@ -591,6 +597,8 @@ def round_items(conn, tenant_id: str, object_ref: str) -> dict:
     kept = kept_items(conn, str(row["id"])) if row is not None and row["execution"] in {"completed", "failed"} else None
     if row is None or kept is None:
         return {"state": "none", "round": None, "groups": []}
+    if not sources_visible(kept_materials(conn, str(row["id"])), visible):
+        return {"state": "unavailable", "round": None, "groups": []}
     sheet, number = kept
     return {"state": "shown", "round": {"id": str(row["id"]), "number": number if number is not None else row["number"]}, "groups": sheet["groups"]}
 
@@ -610,7 +618,7 @@ def writeback_state(conn, round: dict | None) -> str | None:
     return "pending"
 
 
-def materials_standing(conn, round: dict | None, files: Sequence[Mapping], fields: Sequence[str] | None = None) -> dict:
+def materials_standing(conn, round: dict | None, files: Sequence[Mapping], fields: Sequence[str], visible: set[tuple[str, str]]) -> dict:
     """The files in the work item's bound fields (``files``, as ``MeegoClient.work_item_files`` lists them; ``fields``
     its ``bound_field_keys``) against its latest accepted round (``round_summary``), which this completes.
 
@@ -621,12 +629,12 @@ def materials_standing(conn, round: dict | None, files: Sequence[Mapping], field
     (``meego_writebacks.conclusion_standing``).
     """
     if round is None:
-        return {"changed": False, "current": [], "established": True, "cleared_for_current": False}
+        return {"sources_visible": True, "changed": False, "current": [], "established": True, "cleared_for_current": False}
     kept = kept_materials(conn, round["id"])
     current = current_pairs(files, kept)
     standing = conclusion_standing(conn, round["id"], round["state"] != "running", current)
     round["settled"] = standing.pop("settled")
-    return {"changed": changed_since(kept, files, fields), "current": [list(pair) for pair in sorted(current)], **standing}
+    return {"sources_visible": sources_visible(kept, visible), "changed": changed_since(kept, files, fields), "current": [list(pair) for pair in sorted(current)], **standing}
 
 
 def in_hand_changed(conn, tenant_id: str, object_ref: str, files: Sequence[Mapping], fields: Sequence[str] | None = None) -> bool:

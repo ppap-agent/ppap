@@ -16,7 +16,9 @@ from __future__ import annotations
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from product.meego import sources_visible
 from product.meego_review import returned_items
+from product.store.meego_writebacks import kept_materials
 
 # A review in one of these states is being carried out: a new request only goes on with it.
 IN_HAND = frozenset({"writing", "node_pending"})
@@ -126,30 +128,32 @@ def latest(conn, tenant_id: str, object_ref: str) -> dict | None:
     )
 
 
-def returned(conn, tenant_id: str, object_ref: str) -> list[dict] | None:
+def returned(conn, tenant_id: str, object_ref: str, round_id: str) -> list[dict] | None:
     """What the supplier is shown when the work item's latest round was returned by its reviewer: the field, the file
     and the reviewer's words of each rejected item (``meego_review.returned_items``). None when the latest round was
     not returned through a review: an earlier round's rejection says nothing about the files handed in since."""
     row = conn.execute(
-        f"SELECT items FROM product.meego_reviews WHERE tenant_id = %s AND state = 'returned' AND round_id = ({_LATEST_ROUND})",
-        (tenant_id, tenant_id, object_ref),
+        "SELECT items FROM product.meego_reviews WHERE tenant_id = %s AND object_ref = %s AND state = 'returned' AND round_id = %s",
+        (tenant_id, object_ref, round_id),
     ).fetchone()
     return returned_items(row[0]) if row else None
 
 
-def previous_rejected(conn, tenant_id: str, object_ref: str, reviewer_key: str, *, before_round: str | None = None) -> list[dict]:
+def previous_rejected(conn, tenant_id: str, object_ref: str, reviewer_key: str, visible: set[tuple[str, str]], *, before_round: str) -> list[dict]:
     """What this reviewer rejected the last time the work item was returned: ``[{"text", "words"}]``, as they were.
 
-    The last review that returned the work item, other than the one of ``before_round`` (the round now under
+    The last review that returned the work item before ``before_round`` (the round now under
     review), when this reviewer gave it; another reviewer's is not shown as theirs. Nothing is inferred about
     whether an item was fixed since, and no stance is carried into the round now under review (ADR 0003, ruling 9).
     """
     row = conn.execute(
-        """SELECT reviewer_key, items FROM product.meego_reviews
-           WHERE tenant_id = %s AND object_ref = %s AND state = 'returned' AND round_id IS DISTINCT FROM %s
-           ORDER BY created_at DESC, id DESC LIMIT 1""",
+        """SELECT v.reviewer_key, v.items, v.round_id::text FROM product.meego_reviews v
+           JOIN product.audit_rounds r ON r.id = v.round_id
+           WHERE v.tenant_id = %s AND v.object_ref = %s AND v.state = 'returned'
+             AND (r.created_at, r.id) < (SELECT created_at, id FROM product.audit_rounds WHERE id = %s)
+           ORDER BY r.created_at DESC, r.id DESC LIMIT 1""",
         (tenant_id, object_ref, before_round),
     ).fetchone()
-    if row is None or row[0] != reviewer_key:
+    if row is None or row[0] != reviewer_key or not sources_visible(kept_materials(conn, row[2]), visible):
         return []
     return [{"text": item.get("text") or "", "words": item.get("words") or ""} for item in row[1] if item.get("stance") == "rejected"]

@@ -147,6 +147,14 @@ _NODE_STATES = {1: "unreached", 2: "ongoing", 3: "done"}
 ABORTED_STATE = "closed"
 
 
+def sources_visible(materials: Sequence[Mapping] | None, visible: set[tuple[str, str]]) -> bool:
+    """Opinion text can draw on any input, including reference files. Check every original field and file
+    against the current viewer's work-item response. Unknown historical provenance grants no access."""
+    if not materials:
+        return False
+    return all(isinstance(file, Mapping) and (file.get("field_key"), file.get("uid")) in visible for file in materials)
+
+
 def _ended(status: object) -> bool:
     """The work item was terminated or reached its end state (获取工作项详情 work_item_status, /b/helpcenter/1p8d7djs/r9jxqxnd):
     ``state_key`` "closed" or ``is_archived_state`` true. Anything else, or nothing read, is not taken for ended."""
@@ -452,6 +460,7 @@ class MeegoClient:
             "name": str(row.get("name") or ""),
             "files": files,
             "bound_field_keys": present,
+            "visible_sources": {(key, str(file["uid"])) for key, values in held.items() for file in values},
             "audit_fields_available": audit_fields_available,
             "others": others,
             "ended": _ended(row.get("work_item_status")),
