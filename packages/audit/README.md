@@ -23,11 +23,11 @@
 
 ### 检查器应交出什么诊断
 
-按[审核诊断与整改反馈](../../docs/audit.md#审核诊断与整改反馈)验收：检查器提供能复核的事实，报告据此解释；不要让报告从报错文案反推原因。
+按[审核诊断与整改反馈](../../docs/audit.md#审核诊断与整改反馈)验收：检查器提供能复核的事实，报告据此解释；不要让报告从报错文案反推原因。新写的 `@clause` 直接从零赋值读取事实（[`RawFact` / 版式提取算子](src/audit/tools/README.md)）返回 [`ClauseProof`](src/audit/proofs.py)（四类供应商缺陷 `SupplyDefect`、`TargetDefect`、`ConflictDefect`、`ScopeDefect` 与三类证据缺口 `UnreadGap`、`RuleGap`、`BlockedGap`），由宿主 `ProofChecker` 逐项核对原件摘录、条文引文与比较谓词，再由 `documents.diagnostic_actions` 一次投影到四端；现有未迁移条款的 v1 `DiagnosticPoint` 在迁移完成前继续受同等宿主冻结保护。
 
-- **冲突指出两端。** 指明受审对象、实际字段的值与原件位置，以及与之比较的要求、来源和位置。复用 [`EvidenceSource` 等现有结果字段](src/audit/contracts.py)。条文没有指定哪一端为准时，并列两端，请核实，不建议把一端改成另一端，更不改实测值。
-- **读不全与确实缺失分开。** 只把原件已证实的问题交供应商整改。用 `DiagnosticPoint` 表达未读、缺件和错件；缺件须绑定已查的提交范围，错件须引用原件的实际件号和位置。独立缺陷照报，不因同表、同位置或理由相似就认作同一原因。
-- **规则产生类型化诊断。** 检查点保留局部稳定的编号和已引用原件；缺项、双端冲突、量值越界和等待前提分开。缺项要求已证明字段缺失，量值保留单位和条文限值。组合器不把未选中的备选分支变成整改。只有所有已证实的缺陷都有结构化记录（含供件义务），才声明诊断完备；否则结果仍保留未迁移部分。见 [#380](https://github.com/ppap-agent/ppap/issues/380)。
+- **冲突指出两端，权威指出方向。** 条文指定权威来源（如图纸或批准件）时用 `TargetDefect(..., expect=EqualsExpect(...))`；条文没有指定哪一端为准时用 `ConflictDefect` 并列两端，请核实，不建议把一端改成另一端，更不改实测值。复用强类型 [`EvidenceSource` 与 `Locator`](src/audit/models.py)。
+- **读不全与确实缺失分开。** 只把原件已证实的问题交供应商整改。未读用 `UnreadGap`、条文缺定义用 `RuleGap`、等待前置条款用 `BlockedGap`；缺件与错件用 `SupplyDefect(mode="missing" | "wrong_part")`，区域缺项用绑定了完整 `ReadScope` 的 `ScopeDefect`。独立缺陷照报，不因同表、同位置或理由相似就认作同一原因。
+- **规则产生类型化证明。** 读取层只返回零赋值的 `Read` / `MissingSlot` / `Unread` 与 `ReadScope`（`""`、`"/"`、`0`、`False` 均按原样保留，不在提取层判空）；空白策略、允许集合、上下界或相等关系在条款层经 `check_non_empty` / `check_in_set` / `check_in_bounds` / `check_equals` 及 `proof_all` / `proof_any` 组合为 `ClauseProof`。析取分支任一未读完时只出 `UNABLE`，不伪造 `ScopeDefect`。
 - **诊断写给改的人看。** `condition_failure` 的 `observation` 只用一句短话写原件上是什么（“没有受控章”“所有工序都没有关键工序标记”），不写 PPAP 怎么查的（已逐页查看、已读完、目视识读）、不写保留语（请对照原件核实、请人工复核），不写位置（位置来自 `sources`），不写转换后的表名、单元格坐标、内部编号。`requirement` 写改好后原件应是什么样，条文列举了可接受的写法就照条文列出（“盖受控章，章内文字清晰可辨”“写成不合格品处理、返工返修、隔离、报废、偏差处理中任一种”），不写成名词或 PPAP 的做法。过程、范围和把握放在判定理由里，供报告和 SQE 看；改写诊断时不改判定和理由。
 - **批次级的同一件事写明 `merge_scope`。** 取值 `"clause"`（默认）、`"file"`、`"batch"`，不靠 `point_id` 或 `field` 的字符串前缀。诊断点的 `merge_scope` 为 `"file"` 或 `"batch"` 时，整改义务不带条款号（见 `documents.diagnostic_actions`），同一文件里几个条款报的同一个点合成一处；事实问句（`FactQuestion`）的 `merge_scope` 为 `"batch"` 时，几份文件就同一条款问的一字不差的同一句只问一次，不论各自放在哪个位置（见 `product.opinion_sheet`）。只在各条款或各文件说的是同一批文件、一字不差的同一件事时用（例如本批各文件写的是哪个零件号）；只属于本条款或本文件的点和问句保持默认 `"clause"`，改成别的会被跨条款或跨文件合并。非法取值的诊断点会被丢弃。
 - **测试整改，不只测状态。** 用同一条款构造三步：原件能定位缺陷；相似外观但证据不足时不指错修改处；只修已定位的问题再跑，相关提示消失或转为可复核，另一个独立缺陷仍在。断言来源、值和受影响的检查，不锁死整段中文文案。
