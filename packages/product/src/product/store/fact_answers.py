@@ -6,7 +6,9 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from uuid import UUID
 
+from audit.checker_core import ProofChecker, verify_fact_answer_proof
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion, fingerprint
+from audit.proofs import ClauseProof, Violated
 from documents.location import location_label
 from psycopg.types.json import Jsonb
 from pydantic import ValidationError
@@ -39,6 +41,9 @@ def _machine(conn, round_id):
     return [{"item_key": row[0], "status": row[1], "suggestions": row[2], "locator": row[3] or {}} for row in rows]
 
 
+_QUESTION_PUBLIC_KEYS = ("file_version_id", "field", "prompt", "answer_type", "locator", "merge_scope")
+
+
 def _questions(findings, versions):
     questions = {}
     ambiguous = set()
@@ -51,13 +56,14 @@ def _questions(findings, versions):
             continue
         for raw in (location.get("semantic") or {}).get("fact_questions", []):
             try:
-                question = FactQuestion.model_validate(raw).model_dump(mode="json")
+                dumped = FactQuestion.model_validate(raw).model_dump(mode="json")
             except ValidationError:
                 continue
+            question = {name: dumped[name] for name in _QUESTION_PUBLIC_KEYS if name in dumped}
             if question["file_version_id"] != version:
                 continue
             key = version, question["field"]
-            if key in questions and any(questions[key][name] != question[name] for name in question):
+            if key in questions and any(questions[key].get(name) != question.get(name) for name in _QUESTION_PUBLIC_KEYS):
                 ambiguous.add(key)
                 continue
             entry = questions.setdefault(key, {**question, "clause_ids": [], "item_keys": []})
@@ -131,15 +137,22 @@ def read_operation(store, principal, round_id, operation_id):
         return row[0] if row else None
 
 
-def _recompute(findings, question, answers):
+def _recompute(findings, question, answers, *, allowed_versions: set[str] | None = None):
     results = []
     for finding in findings:
         if finding["item_key"] not in question["item_keys"] or finding["status"] != "UNABLE":
             continue
         selected = [answer for answer in answers if answer["file_version_id"] == question["file_version_id"]]
-        raw = (finding["locator"].get("semantic") or {}).get("fact_evaluation")
+        semantic = finding["locator"].get("semantic") or {}
+        raw = semantic.get("fact_evaluation")
+        rule_text = str(semantic.get("rule_text") or "")
+        known_versions = allowed_versions or (
+            {question["file_version_id"]} | {str(src.get("file_version_id")) for src in semantic.get("sources", ()) if isinstance(src, dict) and src.get("file_version_id")}
+        )
         status, message = "UNABLE", "原件回答已保存；本条款尚无完整的确定性复算依据，机器结果仍为 UNABLE。"
         used = [answer for answer in selected if answer["field"] == question["field"]]
+        outcomes: tuple[Violated, ...] = ()
+        complete = False
         if raw is not None:
             try:
                 evaluation = BooleanFactEvaluation.model_validate(raw)
@@ -149,18 +162,52 @@ def _recompute(findings, question, answers):
                 # A human answer can resolve only an explicitly unknown fact.
                 eligible = {field for field, value in evaluation.facts.items() if value is None}
                 used = [answer for answer in selected if answer["field"] in eligible]
-                status, message = evaluation.evaluate({answer["field"]: answer["value"] for answer in used})
-        results.append(
-            {
-                "item_key": finding["item_key"],
-                "status": status,
-                "suggestions": message,
-                "answer_ids": [answer["operation_id"] for answer in used],
-                "confirmed_by": list(dict.fromkeys(answer["answered_by"] for answer in used)),
-                "confirmed_at": max(answer["answered_at"] for answer in used),
-                "sources": [{key: answer[key] for key in ("file_version_id", "field", "locator", "answered_by", "answered_at", "value")} for answer in used],
-            }
-        )
+                answer_map = {answer["field"]: answer["value"] for answer in used}
+                status, message, outcomes = verify_fact_answer_proof(
+                    evaluation,
+                    answer_map,
+                    target_version=question["file_version_id"],
+                    allowed_versions=known_versions,
+                    rule_text=rule_text,
+                )
+                complete = status == "NG" and bool(outcomes) and all(answer_map.get(field) is not None for field in eligible)
+        if not outcomes and status in {"UNABLE", "NG"} and any(answer["field"] == question["field"] and answer["value"] is False for answer in used):
+            for raw_q in semantic.get("fact_questions", ()):
+                try:
+                    parsed_q = FactQuestion.model_validate(raw_q)
+                except ValidationError:
+                    continue
+                if parsed_q.file_version_id == question["file_version_id"] and parsed_q.field == question["field"] and parsed_q.when_false is not None:
+                    checked = ProofChecker.verify_clause_proof(
+                        ClauseProof(outcomes=(Violated(defect=parsed_q.when_false),)),
+                        target_version=question["file_version_id"],
+                        allowed_versions=known_versions,
+                        rule_text=rule_text,
+                    )
+                    if checked.ok and checked.proof is not None:
+                        outcomes = tuple(outcome for outcome in checked.proof.outcomes if isinstance(outcome, Violated))
+                        if status == "UNABLE":
+                            status = "NG"
+                            message = "人工确认原件存在不满足项：" + checked.proof.derive_reason().rstrip("。")
+                            complete = True
+                    elif raw is None:
+                        status, message = "ERR", "人工确认后的证明未通过宿主核验。"
+                    break
+        entry: dict = {
+            "item_key": finding["item_key"],
+            "status": status,
+            "suggestions": message,
+            "answer_ids": [answer["operation_id"] for answer in used],
+            "confirmed_by": list(dict.fromkeys(answer["answered_by"] for answer in used)),
+            "confirmed_at": max(answer["answered_at"] for answer in used),
+            "sources": [{key: answer[key] for key in ("file_version_id", "field", "locator", "answered_by", "answered_at", "value")} for answer in used],
+        }
+        if status == "NG" and outcomes:
+            proof = ClauseProof(outcomes=outcomes)
+            entry["proof_points"] = [point.model_dump(mode="json") for point in proof.proof_points()]
+            entry["proof_sources"] = [source.model_dump(mode="json") for source in proof.cited_sources()]
+            entry["diagnostic_complete"] = complete
+        results.append(entry)
     return results
 
 
@@ -206,7 +253,8 @@ def apply_answer(store, principal, round_id, payload):
             raise ValueError("invalid_fact_answer_request")
         answer = {key: question[key] for key in ("file_version_id", "field", "prompt", "answer_type", "locator")}
         answer.update(operation_id=request["operation_id"], round_id=round_id, result_attempt=row[1], value=value, answered_by=principal.user_id, answered_at=datetime.now(timezone.utc).isoformat())
-        results = _recompute(_machine(conn, round_id), question, [*view["answers"], answer])
+        versions = {str(item[0]) for item in conn.execute("SELECT file_version_id FROM product.round_inputs WHERE round_id=%s", (round_id,)).fetchall()}
+        results = _recompute(_machine(conn, round_id), question, [*view["answers"], answer], allowed_versions=versions)
         receipt = {"operation_id": request["operation_id"], "round_id": round_id, "revision": view["revision"] + 1, "answer": answer, "results": results, "model_calls": 0}
         conn.execute(
             """INSERT INTO product.original_fact_answers(operation_id,tenant_id,round_id,file_version_id,field,revision,request,answer,receipt,answered_by)
