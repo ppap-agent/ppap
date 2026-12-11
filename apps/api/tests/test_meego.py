@@ -2581,7 +2581,7 @@ def test_reading_a_native_completion_settles_only_the_saved_review_on_its_origin
         charged = space.charged()
 
         # A saved personal confirmation cannot establish that the whole node finished.
-        node["sub_status"] = [{"owner": space.sqe_key, "status": 1, "checked_time": visit}]
+        node["sub_status"] = [{"owner": space.sqe_key, "status": 1, "checked_time": int(datetime.now(timezone.utc).timestamp() * 1000)}]
         assert space.summary("node_handin")["review"]["state"] == "node_pending"
         finished = datetime.now(timezone.utc).isoformat()
         node.update(status=3, actual_finish_time=finished, actual_begin_time=finished)
