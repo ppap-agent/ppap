@@ -1888,10 +1888,10 @@ def pdf_summary_conclusions(report: Dpvr) -> tuple[list[Read[str] | Unread], dic
     if report.pdf is None:
         return facts, headers
     # Across pages the grid column index may change when an unrelated table ends.
-    # Continue only the same two physical columns with the next serial at the top of the next page.
+    # Continue only the same physical columns with the next serial at the top of the next page.
     serial_labels = {label_key(name) for name in DPVR_COLUMNS["序号"].aliases}
     result_labels = {label_key(name) for name in DPVR_RESULT_FIELDS}
-    columns: tuple[fitz.Rect, fitz.Rect] | None = None
+    columns: tuple[fitz.Rect, ...] | None = None
     last_page = 0
     last_serial = ""
     for table in report.carrier.doc.snapshot.get("tables", ()):
@@ -1907,13 +1907,12 @@ def pdf_summary_conclusions(report: Dpvr) -> tuple[list[Read[str] | Unread], dic
         for row, cells in sorted(rows.items()):
             serial_heads = [c for _, c in cells if c["state"] == "known" and _pdf_header(c["value"], serial_labels)]
             if serial_heads:
-                result_heads = [(loc, c) for loc, c in cells if c["state"] == "known" and _pdf_header(c["value"], result_labels)]
+                result_heads = {loc: fitz.Rect(c["source"]["bbox"]) for loc, c in cells if c["state"] == "known" and _pdf_header(c["value"], result_labels)}
                 columns = None
                 last_serial = ""
-                if len(serial_heads) == 1 and len(result_heads) == 1:
-                    head, result = result_heads[0]
-                    headers[head] = fitz.Rect(result["source"]["bbox"])
-                    columns = fitz.Rect(serial_heads[0]["source"]["bbox"]), headers[head]
+                if len(serial_heads) == 1 and result_heads:
+                    headers.update(result_heads)
+                    columns = (fitz.Rect(serial_heads[0]["source"]["bbox"]), *sorted(result_heads.values(), key=lambda box: box.x0))
                 continue
             if columns is None:
                 continue
@@ -1923,7 +1922,7 @@ def pdf_summary_conclusions(report: Dpvr) -> tuple[list[Read[str] | Unread], dic
             if row == 1 and (not serial.isdecimal() or not last_serial.isdecimal() or int(serial) != int(last_serial) + 1):
                 columns = None
                 continue
-            result_cell = _pdf_column_cell(cells, columns[1], tolerance)
+            results = [_pdf_column_cell(cells, bounds, tolerance) for bounds in columns[1:]]
             if not serial_is_data(serial):
                 # A ruled section title or an empty numbered field is still inside the same table.
                 # A break in its column structure or another header ends the binding.
@@ -1931,18 +1930,19 @@ def pdf_summary_conclusions(report: Dpvr) -> tuple[list[Read[str] | Unread], dic
                     c["state"] == "known" and c["source"]["bbox"][0] <= min(col.x0 for col in columns) + tolerance and c["source"]["bbox"][2] >= max(col.x1 for col in columns) - tolerance
                     for _, c in cells
                 )
-                empty_result = result_cell is not None and result_cell[1]["state"] == "known" and not written(result_cell[1]["value"])
-                if row == table["rows"] or not (section or serial_cell and empty_result):
+                empty_results = all(result is not None and result[1]["state"] == "known" and not written(result[1]["value"]) for result in results)
+                if row == table["rows"] or not (section or serial_cell and empty_results):
                     columns = None
                 continue
             last_serial = serial
-            if result_cell is None:
-                facts.append(Unread(f"第{page}页第{row}行已识别序号，结论栏的原件位置未能核实"))
-                continue
-            loc, cell = result_cell
-            raw = written(cell["value"])
-            source = EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=loc, excerpt=raw[:500] if cell["state"] == "known" else "")
-            facts.append(Read(raw, source) if cell["state"] == "known" else Unread("汇总表的结果判定格未读清", source))
+            for index, result in enumerate(results, 1):
+                if result is None:
+                    facts.append(Unread(f"第{page}页第{row}行已识别序号，第{index}个结论栏的原件位置未能核实"))
+                    continue
+                loc, cell = result
+                raw = written(cell["value"])
+                source = EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=loc, excerpt=raw[:500] if cell["state"] == "known" else "")
+                facts.append(Read(raw, source) if cell["state"] == "known" else Unread("汇总表的结果判定格未读清", source))
         last_page = page
     return facts, headers
 

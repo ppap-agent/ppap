@@ -644,6 +644,35 @@ def test_pdf_conclusion_column_follows_numbered_rows_and_excludes_its_neighbor(t
     assert [tuple(getattr(point.locator, key) for key in ("page", "row", "column")) for point in item.proof.target_checks] == [(1, 2, 2), (1, 3, 2), (2, 1, 2)]
 
 
+@pytest.mark.parametrize("alias", [None, "round:inspection"])
+def test_pdf_numbered_row_checks_each_declared_conclusion_column(tmp_path, converted, native_table_pdf, alias):
+    converted["workbook"] = Workbook
+    path = tmp_path / "two-conclusions.pdf"
+    with fitz.open() as report:
+        for index, rows in enumerate(
+            (
+                [["No", "Conclusion", "Remark", "Result judgment"], [1, "pass", "F", "F"]],
+                [[2, "F", "F", "pass"]],
+            )
+        ):
+            part = tmp_path / f"section-{index}.pdf"
+            native_table_pdf(part, rows)
+            with fitz.open(part) as section:
+                report.insert_pdf(section)
+        report.new_page().insert_text((40, 60), "Conclusion: pass")
+        report.save(path)
+
+    declared = clause_of("L03", 2)
+    active = rebind_clause(declared, alias) if alias else declared
+    item = run(active, path, rule_text="本轮逐格核实报告的判定与结论。")
+
+    assert item.status == "NG"
+    locations = [point.locator for point in item.proof.target_checks]
+    assert [(loc.page, loc.row, loc.column) for loc in locations if loc.kind == "pdf_cell"] == [(1, 2, 2), (1, 2, 4), (2, 1, 2), (2, 1, 4)]
+    assert [(point.source.locator.page, point.source.locator.column) for point in item.proof.proof_points()] == [(1, 4), (2, 2)]
+    assert locations[-1].kind == "pdf_page" and locations[-1].page == 3
+
+
 def test_pdf_conclusion_column_survives_a_merged_section_title_and_ends_at_new_headers(tmp_path, converted):
     converted["workbook"] = Workbook
     path = tmp_path / "sections.pdf"
