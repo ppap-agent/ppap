@@ -12,7 +12,7 @@ from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource as EvidenceSource
 from audit.models import _Text
-from audit.proofs import ClauseProof
+from audit.proofs import ClauseProof, RuleGap
 
 
 class RuleInput(BaseModel):
@@ -300,18 +300,22 @@ class AuditResultItem(BaseModel):
         return data
 
 
-def proof_result_fields(proof: ClauseProof, *, source_format: str) -> dict[str, Any]:
+def proof_result_fields(proof: ClauseProof, *, source_format: str, clause_id: str | None = None) -> dict[str, Any]:
     """Derive the existing result fields from the same typed proof."""
     sources = proof.cited_sources()
     kinds = {source.kind for source in sources}
     scope = proof.scope
+    checks_performed = len(sources) if sources else (0 if proof.status in {"PASS", "NG", "NA"} else None)
+    clarifications = [point.to_clarification_candidate(clause_id=clause_id) for point in proof.proof_points() if isinstance(point, RuleGap)] if clause_id else []
     return {
         "status": proof.status,
         "suggestions": proof.derive_reason(),
         "proof": proof,
+        "checks_performed": checks_performed,
         "assertions_performed": len(proof.outcomes),
         "empty_scope_basis": scope.empty_basis if scope else None,
         "scope": {"total": scope.total, "checked": scope.checked, "unknown": len(scope.unread)} if scope else None,
+        "clarifications": clarifications,
         "fact_questions": proof.fact_questions,
         "fact_evaluation": proof.fact_evaluation,
         "severity": proof.severity,

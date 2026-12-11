@@ -16,12 +16,13 @@ from documents.table.address import ref
 
 from audit.checker_lib.uaes.evidence import OriginalReads, Place
 from audit.checker_lib.uaes.resources import WHOLE_SHEET_COLS, WHOLE_SHEET_ROWS
-from audit.clauses import UnreadableOriginal, Verdict
+from audit.clauses import CheckResult, PreparedProof, UnreadableOriginal, Verdict
 from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource
 from audit.engine.rule_engine import Cell, Decision, GuardStop, RuleContext, Sheet
 from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.models import PdfBlock, PdfCell, PdfPage
+from audit.proofs import ClauseProof, Undetermined, UnreadGap
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
@@ -240,7 +241,62 @@ class TableFacts:
         self.reads.include((source,))
         return source
 
-    def finish(self, decision: Verdict) -> Verdict:
+    def finish_proof(self, proof: ClauseProof, *, priority: str | None = None) -> PreparedProof:
+        evidence = self.reads.evidence
+        diagnostics = list(self.conversion.diagnostics if self.conversion else ())
+        strategies = list(self.conversion.conversion_strategies if self.conversion else ())
+        prepared_format = self.conversion.prepared_format if self.conversion else evidence.prepared_format
+        for coverage in self.related_reads:
+            if receipt := coverage.conversion:
+                for item in receipt.diagnostics:
+                    note = item.model_copy(update={"message": f"《{coverage.name}》：{item.message}", "blocks_pass": False})
+                    if note not in diagnostics:
+                        diagnostics.append(note)
+                strategies.extend(backend for backend in receipt.conversion_strategies if backend not in strategies)
+        if proof.status == "PASS" and self.limitation:
+            gap = UnreadGap(point_id="table-conversion-limitation", scope_label="原件表格转换", reason=self.limitation, sources=proof.cited_sources()[:5])
+            proof = proof.model_copy(update={"outcomes": (Undetermined(gap=gap),)})
+        if self._transcribed:
+            reason_text = proof.derive_reason()
+            if proof.status == "PASS" or proof.status == "NG" and UNREADABLE in reason_text:
+                cited: dict[str, set[int]] = {}
+                unreadable_sources: list[EvidenceSource] = []
+                for source in proof.cited_sources():
+                    if UNREADABLE in source.excerpt and source.file_version_id in self._transcribed and isinstance(source.locator, (PdfPage, PdfBlock, PdfCell)):
+                        cited.setdefault(source.file_version_id, set()).add(source.locator.page)
+                        if source not in unreadable_sources:
+                            unreadable_sources.append(source)
+                if not cited and UNREADABLE in reason_text:
+                    cited = {version: {page.page for page in self._readable[version][1].transcribed if page.unreadable} for version in self._transcribed}
+                    cited = {version: pages for version, pages in cited.items() if pages}
+                if cited or UNREADABLE in reason_text:
+                    where = "；".join(f"{self._where(version)}第{page_span(sorted(pages))}页" for version, pages in cited.items()) or "转写的"
+                    read = reason_text.strip()
+                    gap = UnreadGap(
+                        point_id="scanned-page-unreadable",
+                        scope_label=f"{where}扫描页",
+                        reason="有看不清的格（机器两次转写不一致），需对照原件" + (f"。程序读到的情况：{read}" if read else ""),
+                        sources=tuple(unreadable_sources),
+                    )
+                    proof = proof.model_copy(update={"outcomes": (Undetermined(gap=gap),)})
+            notes = [f"{self._where(version)}第{page_span(self._readable[version][1].pages)}页是扫描页，内容由机器转写，请对照原件核实。" for version in self._transcribed]
+            proof = proof.model_copy(update={"notes": (*proof.notes, *notes)})
+            diagnostics.extend(EvidenceDiagnostic(code="scanned_page_transcribed", stage="visual", severity="info", message=text, blocks_pass=False) for text in notes)
+        prepared = evidence.model_copy(
+            update={
+                "prepared_format": prepared_format,
+                "diagnostics": tuple(diagnostics),
+                "conversion_strategies": tuple(strategies),
+            }
+        )
+        return PreparedProof(proof=proof, evidence=prepared, priority=priority)
+
+    def finish(self, decision: CheckResult) -> Any:
+        if isinstance(decision, PreparedProof):
+            finished = self.finish_proof(decision.proof, priority=decision.priority)
+            return finished if decision.evidence is None else replace(finished, evidence=decision.evidence)
+        if isinstance(decision, ClauseProof):
+            return self.finish_proof(decision)
         for _ in self.reads.sources:
             self.scope.record_execution()
         # Supplement the specifically cited facts with recorded native cell reads.

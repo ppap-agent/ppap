@@ -26,7 +26,7 @@ from audit.checker_lib.uaes.resources import combine, control_plan
 from audit.checker_lib.uaes.resources import special_list as resources
 from audit.checker_lib.uaes.tables import TableFacts, open_tables, required_section, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
-from audit.clauses import Finish, Verdict
+from audit.clauses import CheckResult, Finish
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.engine.rule_engine.context import unable
@@ -593,7 +593,7 @@ FORMATS = frozenset({".xlsx", ".xls", ".xlsm", ".pdf"})
 def read_feature_list(doc: Original, batch: GroupContextInput) -> Iterator[tuple[FeatureList, Finish]]:
     with open_tables(doc, LAYOUT, resources.PDF_SPECS, ("特殊特性清单",)) as tables:
 
-        def finish(decision: Verdict) -> Verdict:
+        def finish(decision: CheckResult) -> CheckResult:
             return replace(tables.finish(decision), priority="P1")
 
         yield FeatureList(doc, batch, tables), finish
