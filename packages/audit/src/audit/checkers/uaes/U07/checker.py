@@ -40,9 +40,8 @@ from audit.checker_lib.uaes.fmea import (
     tolerance,
     unknown_marks,
 )
-from audit.checker_lib.uaes.resources import pfmea, pgqp1
+from audit.checker_lib.uaes.resources import pgqp1
 from audit.checker_lib.uaes.score_descriptions import DETECT, EFFECT, PREVENT, read_categories, written_absent
-from audit.checker_lib.uaes.special_characteristics import embedded_graphics
 from audit.checker_lib.uaes.tables import sheet_extent
 from audit.clauses import clause
 from audit.contracts import EvidenceSource
@@ -251,8 +250,6 @@ def _require_citation_and_record(read: Rows) -> ClauseProof:
         if stop.decision != Decision.UNABLE:
             raise
         basis, gap = None, stop.message
-    if not basis and not gap and (vague := read.vague_place(ctx)):
-        gap = f"{vague}只写了笼统的经验表述，无法确定所指的具体问题、批次或产品，按无法辨识处理，不按“已引用”放行，需人工复核。"
 
     met: list[Met] = []
     if basis:
@@ -264,7 +261,7 @@ def _require_citation_and_record(read: Rows) -> ClauseProof:
     complete = False
     partial: list[str] = []
     record_gap = ""
-    for sheet, row, columns, values in read.adjacent_rows(ctx, pfmea.REVISION_FIELDS, content=lambda value: bool(meaningful(value))):
+    for sheet, row, columns, values in read.revision_rows(ctx):
         shown = "；".join(f"{name}“{' '.join(str(value).split())}”" for name, value in values.items() if meaningful(value))
         where = f"“{sheet.title}”第{row}行（{shown}）"
         if all(meaningful(value) and not placeholder(value) for value in values.values()):
@@ -286,11 +283,8 @@ def _require_citation_and_record(read: Rows) -> ClauseProof:
     gaps = [reason for reason in (gap, f"{record_gap}，修改记录尚未读取，需人工复核。" if record_gap else "") if reason]
     if pdf and not complete and not record_gap:
         gaps.append("PDF 表格外的页面文字未按修改记录格式检索，需核对其中的履历。")
-    if not pdf and (not basis or not complete):
-        if truncated:
-            return _proof(read, gaps=(*gaps, "部分表格超出已读范围，需核对未读行列中的引用和修改记录。"), met=met)
-        if any(getattr(ws, "_images", None) for ws in worksheets) or embedded_graphics(read.doc.path) is not False:
-            return _proof(read, gaps=(*gaps, "嵌入图片或图形内的文字未核对。"), met=met)
+    if not pdf and (not basis or not complete) and truncated:
+        return _proof(read, gaps=(*gaps, "部分表格超出已读范围，需核对未读行列中的引用和修改记录。"), met=met)
     defects: list[Defect] = []
     coverage: list[EvidenceSource | None] = []
     # The citation is sought outside the failure table body only; the source names exactly those rows.
@@ -298,16 +292,25 @@ def _require_citation_and_record(read: Rows) -> ClauseProof:
     if pdf and not basis and not gap:
         searched_ranges.extend(read.pdf_citation_search())
     elif not pdf and (not basis and not gap or not complete):
-        failure_sheets = {id(sheet.ws) for sheet in Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE)} if ctx.workbook is not None and not basis and not gap else set()
         for ws in worksheets:
             sheet = Sheet(ctx, ws)
             height, width = sheet_extent(sheet)
-            coverage.append(checked_text_range(read, sheet, 1, 1, height, width))
+            if not complete and not record_gap:
+                if place := read.unread_graphic(sheet):
+                    record_gap = place
+                    gaps.append(f"修改记录检索未完成，{place}。")
+                else:
+                    coverage.append(checked_text_range(read, sheet, 1, 1, height, width))
             if basis or gap:
                 continue
-            body = read.failure_body(sheet) if id(ws) in failure_sheets else range(0)
+            failure_area = read.failure_area(sheet)
+            if place := read.unread_graphic(sheet, failure_area):
+                gap = place
+                gaps.append(f"经验教训引用检索未完成，{place}。")
+                continue
+            body, _ = failure_area
             if not body:
-                searched_ranges.append(coverage[-1])
+                searched_ranges.append(checked_text_range(read, sheet, 1, 1, height, width))
                 continue
             if body.start > 1:
                 searched_ranges.append(checked_text_range(read, sheet, 1, 1, body.start - 1, width))

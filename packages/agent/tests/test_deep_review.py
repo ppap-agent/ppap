@@ -271,12 +271,12 @@ def test_unbound_clause_does_not_prevent_review_of_a_bound_clause(tmp_path, monk
     assert {row["file_version_id"]: row.get("deep_review") for row in result.coverage.checker_execution["targets"]} == {"file-a": None, "file-b": {"state": "completed"}}
 
 
-def pending_scalar_checker(field, address, predicate):
+def pending_scalar_checker(field, address, predicate, *, single_row_scope=False):
     """Frozen program fixture. The checker knows the predicate and cell, but could not read the observation."""
     return f"""from audit.clauses import clause, clause_rule_text
 from audit.models import EvidenceSource, ExcelCell
 from audit.tools.audit_ir import Unread, check_non_empty, check_in_bounds, check_equals, check_in_set
-from audit.proofs import ClauseProof, Undetermined, UnreadGap
+from audit.proofs import ClauseProof, ReadScope, Undetermined, UnreadGap
 
 def check(doc, batch):
     if doc.file_version_id != "file-a":
@@ -284,7 +284,11 @@ def check(doc, batch):
     source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell={address!r}))
     original = Unread("No evidence", source)
     arguments = dict(point_id="observation", field={field!r}, rule_quote=clause_rule_text(doc, batch))
-    return {predicate}
+    result = {predicate}
+    if {single_row_scope}:
+        scope = ReadScope(total=1, checked=0, unread=(result.outcomes[0].gap,), searched_sources=(source,))
+        return result.model_copy(update={{"scope": scope}})
+    return result
 
 check_a = clause("A")(check)
 check_b = clause("B")(check)
@@ -565,7 +569,7 @@ def cpk_round(*, criterion="limit", result="proof", check_second=False, reading=
     code = f"""from decimal import Decimal
 from audit.clauses import clause, clause_rule_text
 from audit.models import EvidenceSource, ExcelCell
-from audit.proofs import BoundsCriterion, ClauseProof, Undetermined, UnreadGap
+from audit.proofs import BoundsCriterion, ClauseProof, ReadScope, Undetermined, UnreadGap
 from audit.tools.audit_ir import Read, check_bounds
 
 limit = BoundsCriterion(unit="Cpk", lower=Decimal("1.33"), lower_inclusive=False)
@@ -666,6 +670,35 @@ def test_correctly_read_cpk_cannot_be_reopened_with_an_extra_unbound_obligation(
     finding = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
     assert finding.status == "PASS"
     assert finding.locator["semantic"]["deep_review"]["rejection"] == "unbound_review_obligation"
+
+
+@pytest.mark.parametrize("scope", [None, {"total": 1, "checked": 1}, {"total": 2, "checked": 2}])
+def test_one_cpk_witness_cannot_complete_an_unexamined_second_row(tmp_path, monkeypatch, scope):
+    # The program located the first value but could not enumerate both operations.
+    frozen = 'proof.model_copy(update={"scope": ReadScope(total=2, checked=1, searched_sources=(source,))})'
+    snapshot, sources, spec, suite = cpk_round(result=frozen)
+    controlled_pi(monkeypatch, correct_first([met(cell_source("B2", "1.5"))], scope=scope))
+    item = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
+    assert item.status == "UNABLE"
+    assert item.locator["semantic"]["deep_review"]["decision"] == "rejected"
+
+
+@pytest.mark.parametrize("claimed", [None, {"total": 1, "checked": 1}])
+def test_review_closes_the_named_unread_row_at_its_own_source(tmp_path, monkeypatch, claimed):
+    checker = pending_scalar_checker("工序代码", "A2", "check_non_empty(original, **arguments)", single_row_scope=True)
+    snapshot, sources, spec, suite = build(checker_code=checker, rule_a="工序代码必须填写")
+    controlled_pi(monkeypatch, correct_first([met(cell_source("A2", "OP10"))], scope=claimed))
+    item = by_clause(run(tmp_path, snapshot, sources, spec, suite))[("file-a", "A")]
+    assert item.status == "PASS"
+    assert item.locator["semantic"]["scope"] == {"total": 1, "checked": 1, "unknown": 0}
+
+
+def test_two_matching_signers_cannot_report_two_hundred_checked_items(tmp_path, monkeypatch):
+    witnesses = [cell_source("E2", "张三"), pdf_source("签字：张三")]
+    controlled_pi(monkeypatch, correct_first([met(*witnesses)], scope={"total": 200, "checked": 200}))
+    item = by_clause(run(tmp_path, *signer_round(agree=True)))[("file-a", "A")]
+    assert item.status == "UNABLE"
+    assert item.locator["semantic"]["deep_review"]["rejection"] == "review_scope_mismatch"
 
 
 def test_a_predicate_that_is_satisfied_cannot_change_the_program_verdict(tmp_path, monkeypatch):

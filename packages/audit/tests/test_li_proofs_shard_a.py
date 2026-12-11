@@ -106,8 +106,7 @@ def _proof(doc, clause_id, rule_text):
     assert entry.identifier == clause_id
     rules = RuleInput(rule_id="test", type=suite.document_type, rules=[{"id": clause_id, "rule_to_check": rule_text}])
     batch = GroupContextInput(rules_by_id={doc.file_version_id: rules})
-    result = entry.check(doc, batch)
-    proof = result.proof if isinstance(result, PreparedProof) else result
+    proof = entry(doc, batch).proof
     assert isinstance(proof, ClauseProof)
 
     checked = ProofChecker.verify_clause_proof(
@@ -206,6 +205,78 @@ def test_l06_checks_every_applicable_process_with_the_published_cpk_predicate(tm
         (defect,) = proof.proof_points()
         assert defect.point_id == "OP10 P阶段Cpk结果"
         assert defect.source.locator.cell == "B2"
+
+
+def _characteristics():
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "产品过程CCSC特性管理清单"
+    sheet.append(["工序流程编号", "特性名称", "P阶段Cpk结果", "P阶段结果判定"])
+    sheet.append(["OP10", "孔径", 1.50, "达标"])
+    sheet.append(["OP10", "宽度", 1.20, "未达标"])
+    sheet.append(["OP20", "长度", 1.50, "达标"])
+    return book
+
+
+@pytest.mark.parametrize("key_layout", ["repeated", "merged", "empty", "NA"])
+@pytest.mark.parametrize(("clause_index", "column"), [(0, "C"), (1, "D")])
+def test_l06_checks_each_characteristic_row_with_its_written_process(tmp_path, key_layout, clause_index, column):
+    book = _characteristics()
+    if key_layout == "merged":
+        book.active.merge_cells("A2:A3")
+    elif key_layout != "repeated":
+        book.active["A3"] = None if key_layout == "empty" else "NA"
+    path = tmp_path / "two-characteristics.xlsx"
+    book.save(path)
+    book.close()
+
+    rule = leaf_rules("理想", "L06")["rules"][clause_index]
+    proof = _proof(Original("original", path), rule["id"], rule["rule_to_check"])
+    applies = key_layout in {"repeated", "merged"}
+    assert proof.status == ("NG" if applies else "PASS")
+    rows = [2, 3, 4] if applies else [2, 4]
+    assert [check.locator.cell for check in proof.target_checks] == [f"{column}{row}" for row in rows]
+    if applies:
+        (defect,) = proof.proof_points()
+        assert defect.point_id == proof.target_checks[1].point_id != proof.target_checks[0].point_id
+        assert defect.source.locator.cell == f"{column}3"
+
+
+@pytest.mark.parametrize(("cpk", "status"), [(1.50, "PASS"), (1.33, "NG")])
+def test_l06_shared_result_has_one_check_for_each_process(tmp_path, cpk, status):
+    book = _characteristics()
+    book.active.delete_rows(4)
+    book.active["A3"] = "OP20"
+    book.active["C2"] = cpk
+    book.active.merge_cells("C2:C3")
+    path = tmp_path / "shared-cpk.xlsx"
+    book.save(path)
+    book.close()
+
+    rule = leaf_rules("理想", "L06")["rules"][0]
+    proof = _proof(Original("original", path), rule["id"], rule["rule_to_check"])
+    assert proof.status == status
+    assert [(c.point_id, c.locator.cell) for c in proof.target_checks] == [("OP10 P阶段Cpk结果", "C2"), ("OP20 P阶段Cpk结果", "C2")]
+    if status == "NG":
+        assert [(p.point_id, p.source.locator.cell) for p in proof.proof_points()] == [(c.point_id, c.locator.cell) for c in proof.target_checks]
+
+
+@pytest.mark.parametrize("address", ["A3", "C3"])
+@pytest.mark.parametrize("unreadable", ["=Z99", "#DIV/0!"])
+def test_l06_unread_process_or_result_retains_its_own_location(tmp_path, address, unreadable):
+    book = _characteristics()
+    book.active[address] = unreadable
+    path = tmp_path / "unread.xlsx"
+    book.save(path)
+    book.close()
+
+    rule = leaf_rules("理想", "L06")["rules"][0]
+    proof = _proof(Original("original", path), rule["id"], rule["rule_to_check"])
+    assert proof.status == "UNABLE"
+    (gap,) = proof.proof_points()
+    assert gap.kind == "unread_gap"
+    assert [s.locator.cell for s in gap.sources] == [address]
+    assert gap.sources[0].excerpt == ""
 
 
 def test_l06_blank_result_retains_the_allowed_value_for_the_same_operation(tmp_path):

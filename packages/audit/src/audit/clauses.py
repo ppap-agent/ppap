@@ -179,7 +179,7 @@ class Clause:
                     proof = verdict.proof if isinstance(verdict, PreparedProof) else verdict
                     if isinstance(proof, ClauseProof):
                         fields = self.field_criteria or {}
-                        if any(point.field in fields or isinstance(point.expect, BoundsCriterion) for point in bound.symmetric_difference(proof.target_checks)):
+                        if any(point.field in fields or isinstance(point.expect, BoundsCriterion) for point in bound.symmetric_difference(proof.evaluated_target_checks())):
                             verdict = ClauseProof(outcomes=())
         except UnreadableOriginal as exc:
             return AuditResultItem(

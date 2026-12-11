@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -13,7 +13,10 @@ from typing import Any
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
-from audit.checker_lib.uaes.diagnostic_sites import examined_range, native_pdf_locator, sites
+from documents.table.address import ref
+from documents.table.reader import visual_region
+
+from audit.checker_lib.uaes.diagnostic_sites import examined_range, native_pdf_locator, native_text_table, sites
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import other_project, pair_identity, parts_in
 from audit.checker_lib.uaes.resources import combine, flowchart, pgqp1, special_list
@@ -547,14 +550,19 @@ class Rows(TableRead):
     def lesson_citation(self, ctx: RuleContext):
         # The clause looks in the header, appendices, change history and revision notes; a failure item's
         # effect ("客户抱怨…") is analysis, not an input citation.
-        failure_sheets = {id(sheet.ws) for sheet in (Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE) if ctx.workbook is not None else [])}
+        vague: tuple[Sheet, int, int] | None = None
         for sheet in (Sheet(ctx, ws) for ws in (ctx.workbook.worksheets if ctx.workbook else ())):
             rows, columns = sheet_extent(sheet)
-            body = self.failure_body(sheet) if id(sheet.ws) in failure_sheets else range(0)
+            body, _ = self.failure_area(sheet)
             for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
-                if cell.row_index not in body and (cited := self.lesson(str(cell.value()))):
+                if cell.row_index in body:
+                    continue
+                text = str(cell.value())
+                if cited := self.lesson(text):
                     self.cite(sheet, cell.row_index, cell.col_index)
                     return f"PFMEA“{sheet.title}”第{cell.row_index}行引用经验教训：{cited}"
+                if vague is None and self.vague(text):
+                    vague = sheet, cell.row_index, cell.col_index
         if str(self.doc.path).lower().endswith(".pdf"):
             import fitz
 
@@ -566,8 +574,10 @@ class Rows(TableRead):
                             return f"PFMEA第{page.number + 1}页引用经验教训：{cited}"
         if reason := self.unreadable():
             raise unable(f"{reason}，可读文字中没有经验教训引用，其余内容尚未读取，需人工复核。")
-        if pictured := self.header_pictures(ctx):
-            raise unable(f"可读文字中没有经验教训引用，但表头区域{pictured}有图片，图片内容尚未核对，需人工复核。")
+        if vague:
+            sheet, row, col = vague
+            self.cite(sheet, row, col)
+            raise unable(f"“{sheet.title}”{ref(row, col)}只写了笼统的经验表述，无法确定所指的具体问题、批次或产品，需人工复核。")
         return None
 
     def pdf_citation_search(self) -> tuple[EvidenceSource, ...]:
@@ -594,16 +604,18 @@ class Rows(TableRead):
         return tuple(regions)
 
     @staticmethod
-    def failure_body(sheet: Sheet) -> range:
-        """Rows from the failure table header to its last scored item; the whole sheet when the header is not found."""
+    def failure_area(sheet: Sheet) -> tuple[range, frozenset[int]]:
+        """The failure table's header through its last scored row, and its identified columns."""
+        if not any(candidate.ws is sheet.ws for candidate in Table(sheet.ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE)):
+            return range(0), frozenset()
         try:
             section = sheet.section("PFMEA失效区")
         except ReadAbort:
-            return range(0)
+            return range(0), frozenset()
         columns = section.columns(optional=tuple(spec.canonical_name for spec in resources.DOCUMENT[2]))
         header = section.resolved.header_row
         scored = [row.row_index for row in section.rows_from(columns) if any(meaningful(row.value(name)) for name in _SCORES if name in columns)]
-        return range(header, max(scored, default=header) + 1)
+        return range(header, max(scored, default=header) + 1), frozenset(column.header_col for column in columns.values())
 
     @staticmethod
     def outside_failure_table(blocks: list) -> list:
@@ -615,20 +627,22 @@ class Rows(TableRead):
         footer = min((block[1] for block in blocks if block[1] > header and any(word in " ".join(block[4].split()).casefold() for word in words)), default=float("inf"))
         return [block for block in blocks if block[3] <= header or block[1] >= footer]
 
-    def header_pictures(self, ctx: RuleContext) -> str:
-        """Pictures placed above a failure table header: the header band could carry text only as an image."""
-        if str(self.doc.path).lower().endswith(".pdf"):
-            return ""
-        places = []
-        for sheet in Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE) if ctx.workbook is not None else []:
-            header = self.section(sheet, "PFMEA失效区").resolved.header_row
-            for image in getattr(sheet.ws, "_images", []):
-                anchor = getattr(getattr(image, "anchor", None), "_from", None)
-                if anchor is None or anchor.row + 1 < header:
-                    if anchor is not None:
-                        self.cite(sheet, anchor.row + 1, anchor.col + 1)
-                    places.append(f"“{sheet.title}”第{anchor.row + 1 if anchor else '?'}行")
-        return "、".join(places)
+    def unread_graphic(self, sheet: Sheet, failure_area: tuple[range, frozenset[int]] | None = None) -> str:
+        """Find a drawing that could contain a citation or revision, including image-only appendices."""
+        if self.doc.path.suffix.lower() not in {".xlsx", ".xlsm"} or (reader := native_text_table(self.doc, sheet.title)) is None:
+            return f"“{sheet.title}”的图层范围未读清"
+        visuals = reader.table.get("visual_evidence", ())
+        body, body_columns = failure_area or (range(0), frozenset())
+        # Prefer a placed image when identifying an unread region for a reviewer.
+        for visual in sorted(visuals, key=lambda item: not item.get("references")):
+            region = visual_region(visual)
+            if region is None:
+                return f"“{sheet.title}”有未定位图形"
+            top, left, bottom, right = region
+            if body.start < top <= bottom < body.stop and all(col in body_columns for col in range(left, right + 1)):
+                continue
+            return f"有嵌入图片或图形未核对，如“{sheet.title}”{ref(top, left)}:{ref(bottom, right)}"
+        return ""
 
     @staticmethod
     def score(item: Item, name: str) -> Decimal | None:
@@ -735,33 +749,28 @@ class Rows(TableRead):
             return False
         return Rows.lesson(text) is None and any(_norm(word) in folded for word in ("参考以往经验", "以往经验", "参考经验", "历史经验", "类似产品"))
 
-    def adjacent_rows(self, ctx: RuleContext, labels: Mapping[str, tuple[str, ...]], *, content: Callable[[object], bool]) -> Iterator[tuple[Sheet, int, Mapping[str, int], Mapping[str, Any]]]:
-        """Locate labelled blocks on any sheet, and read their contiguous rows on either side of the labels."""
-        keys = {name: tuple(map(_norm, words)) for name, words in labels.items()}
+    def revision_rows(self, ctx: RuleContext) -> Iterator[tuple[Sheet, int, Mapping[str, int], Mapping[str, Any]]]:
+        """Read a revision block on either side of its labels. An adjacent failure table ends that block."""
+        keys = {name: tuple(map(_norm, words)) for name, words in resources.REVISION_FIELDS.items()}
         for sheet in (Sheet(ctx, ws) for ws in (ctx.workbook.worksheets if ctx.workbook else ())):
             rows, columns = sheet_extent(sheet)
             cells = {(row, column): text for row in range(1, rows + 1) for column in range(1, columns + 1) if (text := _norm(sheet.ws.cell(row, column).value)) and len(text) <= 40}
             headers = dict(header_rows(cells, keys, require=keys.keys(), normalize=_norm))
+            if not headers:
+                continue
+            failure_rows, failure_columns = self.failure_area(sheet)
             for row, found in headers.items():
+                overlaps = not failure_columns.isdisjoint(found.values())
                 below = range(row + 1, rows + 1)
                 above = range(row - 1, 0, -1)
                 for direction in (below, above):
                     for line in direction:
-                        if line in headers:
+                        if line in headers or (overlaps and line in failure_rows):
                             break
                         values = {name: self.raw(sheet, line, column) for name, column in found.items()}
-                        if not any(content(value) for value in values.values()):
+                        if not any(meaningful(value) for value in values.values()):
                             break
                         yield sheet, line, found, values
-
-    def vague_place(self, ctx: RuleContext) -> str:
-        for sheet in (Sheet(ctx, ws) for ws in (ctx.workbook.worksheets if ctx.workbook else ())):
-            rows, columns = sheet_extent(sheet)
-            for cell in sheet.scan_non_empty(row_min=1, row_max=rows, col_min=1, col_max=columns):
-                if self.vague(str(cell.value())):
-                    self.cite(sheet, cell.row_index, cell.col_index)
-                    return f"“{sheet.title}”第{cell.row_index}行"
-        return ""
 
     @staticmethod
     def integer(value: Any) -> int | None:

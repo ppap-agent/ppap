@@ -39,6 +39,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.checker_core import _contains_excerpt
+from audit.checker_lib.excel import original_fact
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, quote_clause
 from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.engine.runtime import get_runtime
@@ -577,7 +578,6 @@ class CarrierWorkbook:
         criterion: BoundsCriterion | InSetExpect,
         rule_quote: str,
         stop_at_empty_key: bool,
-        inherit_key: bool,
         skip_keys: Collection[str] = (),
     ) -> ClauseProof | None:
         """Apply one field predicate at each eligible physical row of this original table."""
@@ -591,11 +591,9 @@ class CarrierWorkbook:
             expected = ExcelCell(sheet=sheet.title, cell=ref(*grid.anchor(row, col)))
             if fact.source is None or fact.source.file_version_id != self.file_version_id or fact.source.locator != expected:
                 raise ClauseReadError("读取到的字段位置与本行的原件位置不一致。", None)
-            return self.translate_fact(fact)
+            return original_fact(self, fact)
 
         for row in range(first_row, grid.max_row + 1):
-            if not inherit_key and grid.anchor(row, key_col)[0] != row:
-                continue
             key = read_at(row, key_col)
             if isinstance(key, Unread):
                 parts.append(ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id=f"{field}/row-{row}", scope_label="行标识", reason=key.reason, sources=(key.source,) if key.source else ())),)))

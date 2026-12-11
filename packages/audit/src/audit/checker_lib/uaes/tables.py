@@ -23,7 +23,7 @@ from audit.engine.rule_engine.context import unable
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.evidence import native_pdf_cells
 from audit.models import PdfBlock, PdfCell, PdfPage
-from audit.proofs import ClauseProof, PendingAll, PendingAny, PointOutcome, Undetermined, UnreadGap, Violated
+from audit.proofs import ClauseProof, PointOutcome, Undetermined, UnreadGap, Violated
 from audit.tools.audit_ir import SourceCoverage
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
@@ -259,13 +259,11 @@ class TableFacts:
 
     def _transcription_proof(self, proof: ClauseProof, branch: str = "scan") -> ClauseProof:
         """Keep each conclusion tied to the transcribed cells that actually support it."""
-        pending = proof.fact_evaluation
-        if isinstance(pending, (PendingAll, PendingAny)):
+        if pending := proof.branch_proof():
             branches = tuple(self._transcription_proof(child, f"{branch}-{i}") for i, child in enumerate(pending.branches))
             if branches == pending.branches:
                 return proof
-            composed = pending.compose(branches)
-            return proof.model_copy(update={"outcomes": composed.outcomes, "scope": composed.scope, "fact_questions": composed.fact_questions, "fact_evaluation": composed.fact_evaluation})
+            return proof.recompose(pending, branches)
 
         outcomes: list[PointOutcome] = []
         for index, outcome in enumerate(proof.outcomes):
@@ -287,7 +285,12 @@ class TableFacts:
                 outcomes.append(outcome)
                 continue
             where = "；".join(f"{self._where(version)}第{page_span(sorted(numbers))}页" for version, numbers in pages.items())
-            point_id = outcome.defect.point_id if isinstance(outcome, Violated) else f"{branch}-unreadable-{index}"
+            if isinstance(outcome, Violated):
+                point_id = outcome.defect.point_id
+            else:
+                locations = {source.location_key for source in cited}
+                affected = [check.point_id for check in proof.target_checks if check.location_key in locations]
+                point_id = affected[0] if len(affected) == 1 else f"{branch}-unreadable-{index}"
             gap = UnreadGap(point_id=point_id, scope_label=f"{where}扫描页", reason=f"有看不清的格（机器两次转写不一致），需对照原件。程序读到的情况：{reason}", sources=tuple(cited))
             outcomes.append(Undetermined(gap=gap))
         return proof.model_copy(update={"outcomes": tuple(outcomes)})
