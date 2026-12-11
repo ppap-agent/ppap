@@ -5,7 +5,9 @@ from unittest.mock import Mock
 
 import pytest
 from audit.engine.checkers.psw_checkbox_evidence import read_disposition_facts
-from audit.engine.checkers.psw_visual_evidence import evaluate_psw_observation
+from audit.engine.checkers.psw_visual_evidence import prove_psw_observation
+from audit.models import EvidenceSource, PdfPage
+from audit.tools.audit_ir import Read
 
 _SHA = "a" * 64
 
@@ -25,11 +27,21 @@ def read(texts, *, witness=None):
     return read_disposition_facts(texts, witness or Mock(), page=4, source_sha256=_SHA)
 
 
+def prove(facts, witness):
+    located = {}
+    for call in witness.call_args_list:
+        receipt, text = call.args
+        field = receipt["fact"]
+        source = EvidenceSource(file_version_id="warrant", kind="structure", locator=PdfPage(page=receipt["page"], region=tuple(receipt["bbox"])), excerpt=text)
+        located[field] = Read(facts[field], source)
+    return prove_psw_observation(8, located, rule_text="认可情况须恰好勾选一项。")
+
+
 def test_explicit_empty_boxes_are_false_and_rule_eight_is_ng():
     witness = Mock()
     facts = read(row(), witness=witness)
     assert facts == {"disposition_visible": True, "approved_checked": False, "conditional_checked": False, "rejected_checked": False}
-    assert evaluate_psw_observation(8, facts).status == "NG"
+    assert prove(facts, witness).status == "NG"
     assert witness.call_count == 4
     for call in witness.call_args_list:
         locator = call.args[0]
@@ -43,10 +55,11 @@ def test_explicit_empty_boxes_are_false_and_rule_eight_is_ng():
 def test_attached_checked_glyph_is_known_without_inferring_other_fields(mark):
     texts = row()
     texts[1]["text"] = mark + "批准"
-    facts = read(texts)
+    witness = Mock()
+    facts = read(texts, witness=witness)
     assert facts["approved_checked"] is True
     # Approval alone does not prove the independent submission-result boxes.
-    assert evaluate_psw_observation(8, facts).status == "UNABLE"
+    assert prove(facts, witness).status == "UNABLE"
 
 
 def test_option_text_alone_and_an_unattached_mark_are_unknown():

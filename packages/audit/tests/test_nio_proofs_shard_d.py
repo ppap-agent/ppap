@@ -573,3 +573,116 @@ def test_n17_word_clauses_verify_against_original_cells_and_keep_visuals_open(tm
     assert [item.status for item in items] == ["PASS", "PASS", "NG", "PASS", "NG", "PASS", "PASS", "PASS", "PASS", "PASS"]
     assert items[0].evidence is not None and items[0].evidence.source_format == "docx"
     assert all(source.locator.kind == "docx_cell" for item in items[:2] for source in item.evidence.sources)
+
+
+def test_n17_approval_uses_each_option_and_only_its_own_conditional_fields(tmp_path):
+    conditional = ("☐批准", "☑条件批准", "☐拒绝")
+    path = psw(tmp_path)
+    with closing(load_workbook(path)) as workbook:
+        workbook.active["A30"], workbook.active["A33"] = "☐ 尺寸测量", None
+        workbook.save(path)
+    item = run(PSW_CLAUSES[7], path)
+    assert item.status == "NG"
+    assert {point.kind for point in item.proof.outcomes} >= {"violated", "undetermined"}
+
+    path = psw(tmp_path, disposition=conditional, approval_date="2026-02-30")
+    with closing(load_workbook(path)) as workbook:
+        workbook.active["P30"], workbook.active["Q30"] = "计划评审日期", date.today()
+        workbook.active["H38"] = "供方联系人"
+        workbook.save(path)
+    assert run(PSW_CLAUSES[8], path).status == "NG"
+    with closing(load_workbook(path)) as workbook:
+        workbook.active["Q26"] = "待定"
+        workbook.save(path)
+    assert run(PSW_CLAUSES[8], path).status == "NG"
+    assert run(PSW_CLAUSES[9], path).status == "NG"
+    with closing(load_workbook(path)) as workbook:
+        workbook.active["A39"] = "/"
+        workbook.save(path)
+    assert run(PSW_CLAUSES[9], path).status == "PASS"
+
+
+@pytest.mark.parametrize(("signature_read", "expected"), [(False, "NG"), (True, "UNABLE")])
+def test_n17_word_typed_name_cannot_replace_absent_signature_image(tmp_path, monkeypatch, signature_read, expected):
+    from io import BytesIO
+
+    import docx
+    from PIL import Image
+
+    path = tmp_path / "stamp-only.docx"
+    word_psw(path)
+    document = docx.Document(path)
+    warrant = document.tables[1]
+    warrant.cell(19, 1).text = "王某"
+    warrant.cell(21, 0).text = "公司名称（公司章）"
+    stamp = BytesIO()
+    Image.new("RGB", (60, 60), "red").save(stamp, format="PNG")
+    stamp.seek(0)
+    warrant.cell(21, 1).paragraphs[0].add_run().add_picture(stamp)
+    document.save(path)
+
+    def read(images, fields, witness, **kwargs):
+        assert len(images) == 1
+        facts = {"authorized_signature_present": False, "psw_stamp_present": True}
+        for field, value in facts.items():
+            witness({**images[0].locator, "fact": field, "observed_value": value}, str(value), visual=True)
+        return {**facts, "authorized_signature_present": signature_read}
+
+    monkeypatch.setattr("audit.engine.checkers.psw_docx_evidence.observe_ocr_images", read)
+    item = run(n17.signature_and_seal_present, path)
+    assert item.status == expected
+    if expected == "NG":
+        assert "缺少经授权的供方代表签字" in item.suggestions
+
+    from audit.checkers.li.L17.checker import clause_5 as li_signature
+
+    assert li_signature(Original(VERSION, path)).status == "PASS"
+
+
+@pytest.mark.parametrize(("drawn", "ruled"), [(False, False), (True, False), (False, True)])
+def test_n17_pdf_requires_a_signature_image_in_the_authorized_field(tmp_path, monkeypatch, drawn, ruled):
+    import fitz
+    from audit.checkers.li.L17.checker import clause_5 as li_signature
+    from audit.engine.checkers.psw_visual_evidence import SIGNATURE_IMAGE_DESCRIPTION
+
+    path = tmp_path / "warrant.pdf"
+    with fitz.open() as document:
+        page = document.new_page(width=600, height=850)
+        if ruled:
+            # The printed underline belongs to the ruled field. A graphic elsewhere on the page does not.
+            columns, rows = (35, 145, 349, 407), (610, 627, 647, 663)
+            for x1, x2 in zip(columns, columns[1:]):
+                for y1, y2 in zip(rows, rows[1:]):
+                    page.draw_rect(fitz.Rect(x1, y1, x2, y2), color=None, fill=(1, 1, 1))
+            page.draw_rect(fitz.Rect(145, 646.3, 349, 647), color=None, fill=(0, 0, 0))
+            page.draw_rect(fitz.Rect(40, 70, 55, 85), color=None, fill=(0, 0, 1))
+        for x, y, label in [(30, 50, "零件提交保证书"), (400, 600, "公司名称（公司章）"), (40, 640, "经授权的供方代表签字"), (350, 640, "日期"), (40, 740, "认可情况")]:
+            page.insert_text((x, y), label, fontname="china-s", fontsize=8)
+        page.draw_rect(fitz.Rect(450, 625, 500, 665), color=(1, 0, 0), fill=(1, 0, 0))
+        page.insert_text((200, 640), "Ming Wang")
+        if drawn:
+            page.draw_polyline([(185, 644), (195, 631), (185, 643), (217, 637)])
+        document.save(path)
+    descriptions = []
+
+    def observe(images, fields, witness, **kwargs):
+        raw = images[0].locator
+        facts = {}
+        for field, description in fields.items():
+            if field == "authorized_signature_present":
+                descriptions.append(description)
+            value = True  # Either the visible name or the signature image, as requested.
+            witness({**raw, "fact": field, "observed_value": value}, str(value), visual=True)
+            facts[field] = value
+        return {"pdf:1": facts}
+
+    monkeypatch.setattr("audit.engine.checkers.psw_scope.observe_ocr_scopes", observe)
+    doc = Original(VERSION, path)
+    assert li_signature(doc).status == "PASS"
+    result = n17.signature_and_seal_present(doc)
+    assert result.status == ("PASS" if drawn else "NG")
+    assert (SIGNATURE_IMAGE_DESCRIPTION in descriptions) == drawn
+    if not drawn:
+        (defect,) = [point.defect for point in result.proof.outcomes if point.kind == "violated"]
+        assert defect.sources[0].locator.page == 1
+        assert defect.sources[0].locator.region[2] <= 350

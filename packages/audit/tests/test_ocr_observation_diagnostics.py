@@ -147,8 +147,6 @@ def test_unknown_observations_are_both_reported_without_inventing_a_known_fact(m
 @pytest.mark.parametrize("second_known", [False, True], ids=["shanghai-yada-observation-2-unknown", "same-pages-agreed-absence"])
 def test_shanghai_yada_page5_unknown_cannot_be_replaced_by_page3_absence(monkeypatch, caplog, second_known):
     """CI #42510446162: page 3 agrees on absence; page 5's second read is unknown."""
-    from audit.engine.checkers.psw_visual_evidence import evaluate_psw_observation
-
     frames = [OcrImage(str(page).encode(), {"scope": f"pdf:{page}", "page": page, "source_sha256": "a" * 64, "context": True, "located_region": True}, 100, 100) for page in (3, 5)]
     fields = {"psw_stamp_present": "actual seal", "psw_stamp_ending_text": "seal ending"}
     calls = []
@@ -168,8 +166,6 @@ def test_shanghai_yada_page5_unknown_cannot_be_replaced_by_page3_absence(monkeyp
     facts = observe_ocr_images(frames, fields, witness, request_cache=cache)
     assert observe_ocr_images(frames, fields, Mock(), request_cache=cache) == facts
     assert calls == [(3, False), (3, True), (5, False), (5, True)]
-    result = evaluate_psw_observation(3, {**facts, "authorization_table_present": True, "authorization_company_stamp_present": False})
-    assert result.status == ("NG" if second_known else "UNABLE")
     assert facts["psw_stamp_present"] is (False if second_known else None)
     if not second_known:
         assert {call.args[0]["page"] for call in witness.call_args_list} == {3}

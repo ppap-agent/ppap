@@ -7,7 +7,7 @@ from typing import Literal
 
 def psw_fact_summary(facts: dict[str, object]) -> dict[str, object]:
     """Allowlisted seal fact categories, never the seal wording or model text."""
-    from .psw_visual_evidence import normalize_psw_stamp_facts
+    from .psw_visual_evidence import psw_stamp_text_ends_with_company
 
     summary: dict[str, object] = {}
     for field in ("psw_stamp_present", "psw_stamp_ends_with_company", "authorization_table_present", "authorization_company_stamp_present"):
@@ -19,8 +19,7 @@ def psw_fact_summary(facts: dict[str, object]) -> dict[str, object]:
         if value is None:
             category = "null"
         elif isinstance(value, str):
-            normalized = normalize_psw_stamp_facts({"psw_stamp_ending_text": value})
-            category = "empty" if not value else "company" if normalized.get("psw_stamp_ends_with_company") is True else "other_text"
+            category = "empty" if not value else "company" if psw_stamp_text_ends_with_company(value) else "other_text"
         else:
             category = "invalid_type"
         summary["psw_stamp_ending_text"] = category

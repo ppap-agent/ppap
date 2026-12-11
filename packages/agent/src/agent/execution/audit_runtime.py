@@ -19,6 +19,7 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from types import MappingProxyType, ModuleType
 from typing import Any
@@ -225,6 +226,7 @@ def run_audit(
     """
     if not math.isfinite(clause_timeout) or clause_timeout <= 0:
         raise ValueError("invalid_clause_timeout")
+    audit_date = date.today()
     snapshot.validate_sources(sources, unavailable=unavailable_sources)
     expected = {target.binding.checker_digest for target in snapshot.targets}
     if set(programs) != expected or any(checker_digest(files) != digest for digest, files in programs.items()):
@@ -268,6 +270,7 @@ def run_audit(
             if source.document_type and source.file_version_id in audits:
                 by_type.setdefault(source.document_type, []).append(audits[source.file_version_id])
         group = GroupContextInput(
+            audit_date=audit_date,
             task_group_id=snapshot.round_id,
             by_audit_id=audits,
             by_doc_type=by_type,

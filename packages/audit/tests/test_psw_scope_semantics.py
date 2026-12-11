@@ -1,12 +1,10 @@
 """Business scope and quantifiers stay independent of missing required facts."""
 
-import hashlib
-
 import fitz
 import pytest
 from audit.checkers.li.L17.checker import clause_3, clause_5
 from audit.contracts import AuditInput
-from audit.engine.checkers.psw_scope import _Objects
+from audit.engine.checkers import psw_scope
 from documents.original import Original
 from PIL import Image, ImageChops
 
@@ -106,13 +104,23 @@ def test_signature_and_seal_from_different_business_forms_cannot_be_spliced(tmp_
 
 
 @pytest.mark.parametrize("second,expected", [("business", "NG"), ("example", "PASS")])
-def test_each_business_warrant_must_give_a_submission_reason(tmp_path, second, expected):
+def test_each_business_warrant_must_give_a_submission_reason(tmp_path, monkeypatch, second, expected):
     path = write_pdf(tmp_path / "two-warrants.pdf", [("business", True, True), (second, True, True)])
-    objects = _Objects(AuditInput(audit_id="original", file_url=str(path)), "", {})
-    objects.facts[1].update(submission_any_checked=True, submission_other_present=False)
-    objects.facts[2].update(submission_any_checked=False, submission_other_present=False)
-    decision, _ = objects.aggregate(7)
-    assert decision.status == expected
+
+    def observe(images, fields, witness, *, field_scopes, **kwargs):
+        output = {}
+        for field, scopes in field_scopes.items():
+            for scope in scopes:
+                page = int(scope.split(":")[-1])
+                value = field == "submission_any_checked" and page == 1
+                loc = next(img.locator for img in images if img.locator.get("page") == page)
+                witness({**loc, "fact": field, "observed_value": value, "coverage": "complete"}, f"{field}={value}", visual=True)
+                output.setdefault(scope, {})[field] = value
+        return output
+
+    monkeypatch.setattr(psw_scope, "observe_ocr_scopes", observe)
+    proof = psw_scope.prove_psw_pdf_rule(AuditInput(audit_id="original", file_url=str(path)), 7, rule_text="每份保证书须填写提交原因", cache={})
+    assert proof.status == expected
 
 
 def test_blank_business_form_stays_in_scope(tmp_path):
@@ -180,37 +188,33 @@ def test_known_business_counterexample_is_not_rescued_by_an_unresolved_role(tmp_
     assert signature_result(path).status == "NG"
 
 
-def test_authorization_body_and_company_seal_must_belong_to_one_object():
-    from audit.engine.checkers.psw_scope import _exists_authorization
-
-    assert _exists_authorization(
-        [
-            {"authorization_table_present": True, "authorization_company_stamp_present": False},
-            {"authorization_table_present": False, "authorization_company_stamp_present": True},
-        ],
-        True,
-    ) == (True, False)
-
-
-@pytest.mark.parametrize("scope_known", [False, True])
-def test_exists_accepts_a_known_witness_without_requiring_all_objects(scope_known):
-    from audit.engine.checkers.psw_scope import _exists_authorization
-
-    assert _exists_authorization(
-        [
-            {"authorization_table_present": True, "authorization_company_stamp_present": True},
-            {"authorization_table_present": None, "authorization_company_stamp_present": None},
-        ],
-        scope_known,
-    ) == (True, True)
-
-
-def test_authorization_example_or_unknown_role_cannot_be_a_positive_witness():
-    from audit.engine.checkers.psw_scope import REFERENCE, _exists_authorization
-
-    valid = {"authorization_table_present": True, "authorization_company_stamp_present": True}
-    assert _exists_authorization([{**valid, REFERENCE: True}], True) == (False, False)
-    assert _exists_authorization([{**valid, REFERENCE: None}], True) == (None, None)
+@pytest.mark.parametrize(
+    ("first_role", "second_role", "has_valid", "expected"),
+    [
+        ("business", "business", False, "NG"),
+        ("business", "business", True, "PASS"),
+        ("business", "unknown", True, "PASS"),
+        ("example", "business", False, "NG"),
+        ("unknown", "business", False, "UNABLE"),
+    ],
+)
+def test_authorization_body_and_company_stamp_belong_to_one_confirmed_object(tmp_path, monkeypatch, first_role, second_role, has_valid, expected):
+    force_department_stamp(monkeypatch)
+    path = write_pdf(tmp_path / "authorization-role.pdf", [("business", True, True)])
+    with fitz.open(path) as pdf:
+        for role, body, stamp in ((first_role, True, first_role != "business" or has_valid), (second_role, False, True)):
+            page = pdf.new_page(width=600, height=850)
+            page.insert_text((30, 40), "部门章授权声明", fontname="china-s", fontsize=12)
+            page.insert_text((30, 80), "AUTH:BODY" if body else "AUTH:LIST")
+            if role == "example":
+                page.insert_text((30, 110), "EXAMPLE")
+            if role == "unknown":
+                page.insert_text((30, 110), "供应商名称填写为：", fontname="china-s")
+                page.insert_text((30, 140), "ROLE:UNKNOWN")
+            if stamp:
+                page.draw_rect(fitz.Rect(450, 625, 500, 665), color=(1, 0, 0), fill=(1, 0, 0))
+        pdf.saveIncr()
+    assert checker(path)(3).status == expected
 
 
 def test_unknown_company_fact_is_not_asked_again_under_another_protocol(tmp_path, monkeypatch, controlled_vision):
@@ -267,7 +271,7 @@ def test_resolving_a_business_role_keeps_the_plan_and_cached_facts(tmp_path, mon
 
     monkeypatch.setattr(client, "read_visual_facts", business_role)
     path = write_pdf(tmp_path / "business-with-guidance.pdf", [("unknown", True, True)])
-    source_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    original_bytes = path.read_bytes()
     agent = checker(path)
     assert agent(5).status == "PASS"
     count = len(controlled_vision)
@@ -282,7 +286,7 @@ def test_resolving_a_business_role_keeps_the_plan_and_cached_facts(tmp_path, mon
     assert result.evidence and result.evidence.sources
     locations = [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in result.evidence.sources]
     assert all(location["file_version_id"] == "frozen-scope" and location["page"] == 1 for location in locations)
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == source_sha
+    assert path.read_bytes() == original_bytes
 
 
 @pytest.mark.parametrize("repeated_header", [False, True])
@@ -327,7 +331,8 @@ def test_authorization_exists_is_composed_per_object_through_psw(tmp_path, monke
                 page.draw_rect(fitz.Rect(450, 625, 500, 665), color=(1, 0, 0), fill=(1, 0, 0))
         document.saveIncr()
     force_department_stamp(monkeypatch)
-    assert checker(path)(3).status == ("PASS" if witness else "NG")
+    # Adding the sealed statement leaves two actual authorization forms. Both frozen customer rules require review.
+    assert checker(path)(3).status == ("UNABLE" if witness else "NG")
 
 
 def test_separate_authorizations_on_one_page_are_not_a_composite_witness(tmp_path, monkeypatch):
@@ -367,9 +372,41 @@ def test_one_business_fact_disagreement_is_not_a_quantifier_counterexample(tmp_p
 
 def test_scope_diagnostics_do_not_log_page_text_or_file_name(tmp_path, caplog):
     path = write_pdf(tmp_path / "sensitive-customer.pdf", [("business", True, True), ("unknown", True, False)])
-    assert signature_result(path).status == "UNABLE"
-    assert '"unresolved_pages":[2]' in caplog.text
+    result = signature_result(path)
+    assert result.status == "UNABLE"
+    assert any(point.kind == "unread_gap" and "范围" in point.reason for point in result.proof.proof_points())
+    assert '"pages":[2]' in caplog.text
     assert "psw_reference_content" in caplog.text
     assert path.name not in caplog.text
     assert "ROLE:UNKNOWN" not in caplog.text
     assert "供应商名称填写为" not in caplog.text
+
+
+@pytest.mark.parametrize("signature_witness", [None, {}, {"observed_value": False}])
+def test_seal_witness_cannot_stand_in_for_signature_and_known_failure_keeps_the_other_pages_gap(tmp_path, monkeypatch, signature_witness):
+    path = write_pdf(tmp_path / "field-sources.pdf", [("business", True, True), ("business", True, True)])
+
+    def located_field_evidence(images, fields, witness, *, field_scopes, **kwargs):
+        result = {}
+        for field, scopes in field_scopes.items():
+            for scope in scopes:
+                page = int(scope.split(":")[-1])
+                value = True if page == 1 else (None if field == "authorized_signature_present" else False)
+                image = next(i for i in images if i.locator.get("page") == page)
+                if field == "psw_stamp_present":
+                    witness({**image.locator, "fact": field, "coverage": "complete", "observed_value": value, "bbox": [450, 625, 500, 665]}, str(value), visual=True)
+                elif field == "authorized_signature_present" and signature_witness is not None:
+                    witness({**image.locator, "fact": field, **signature_witness}, "", visual=True)
+                result.setdefault(scope, {})[field] = value
+        return result
+
+    monkeypatch.setattr(psw_scope, "observe_ocr_scopes", located_field_evidence)
+    result = signature_result(path)
+    assert result.status == "NG"
+    defects = [o.defect for o in result.proof.outcomes if o.kind == "violated"]
+    gaps = [o.gap for o in result.proof.outcomes if o.kind == "undetermined"]
+    assert defects and any(src.locator.page == 2 for src in defects[0].sources)
+    assert gaps
+    first = write_pdf(tmp_path / "only-a-seal-position.pdf", [("business", True, True)])
+    one = signature_result(first)
+    assert one.status == "UNABLE"

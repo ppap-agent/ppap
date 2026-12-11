@@ -390,8 +390,8 @@ def test_psw_stamp_and_signature_stay_open_without_an_image_model(tmp_path, numb
         (7, lambda: psw(reason="☐ 首次提交"), "没有选中项"),
         (8, lambda: psw(disposition=("☑批准", "☑条件批准", "☐拒绝")), "且仅需勾选一个"),
         (8, lambda: psw(disposition=("☐批准", "☐条件批准", "☐拒绝")), "且仅需勾选一个"),
-        (9, lambda: psw(disposition=("☐批准", "☑条件批准", "☐拒绝"), date_text="2020-01-01"), "超出3个月"),
-        (9, lambda: psw(disposition=("☐批准", "☑条件批准", "☐拒绝"), date_text="2026-02-30"), "日期无效"),
+        (9, lambda: psw(disposition=("☐批准", "☑条件批准", "☐拒绝"), date_text="2020-01-01"), "不超过92天"),
+        (9, lambda: psw(disposition=("☐批准", "☑条件批准", "☐拒绝"), date_text="2026-02-30"), "不是有效的日历日期"),
         (10, lambda: psw(disposition=("☐批准", "☑条件批准", "☐拒绝")), "补充评论"),
     ],
 )
@@ -488,3 +488,24 @@ def test_l17_conditional_approval_date_ignores_supplier_date_above_disposition_r
 
     item = run("L17", 9, wb, tmp_path, name="supplier_date_above.xlsx")
     assert item.status == "UNABLE"
+
+
+def test_psw_checked_results_keep_known_counterexample_and_missing_option(tmp_path):
+    workbook = psw()
+    workbook["PSW"]["C49"], workbook["PSW"]["F49"] = "☐尺寸测量", None
+    item = run("L17", 8, workbook, tmp_path)
+    assert item.status == "NG"
+    assert {point.kind for point in item.proof.outcomes} >= {"violated", "undetermined"}
+    assert any(source.locator.kind == "xlsx_cell" and source.locator.cell == "C49" for source in item.proof.cited_sources())
+
+
+def test_psw_disposition_dates_and_comments_do_not_borrow_other_fields(tmp_path):
+    conditional = ("☐批准", "☑条件批准", "☐拒绝")
+    workbook = psw(disposition=conditional, date_text="2026-02-30")
+    workbook["PSW"]["N80"], workbook["PSW"]["O80"] = "计划评审日期", date.today()
+    assert run("L17", 9, workbook, tmp_path).status == "NG"
+    workbook = psw(disposition=conditional, date_text="待定")
+    assert run("L17", 9, workbook, tmp_path).status == "UNABLE"
+    workbook = psw(disposition=conditional)
+    workbook["PSW"]["H79"], workbook["PSW"]["C80"] = "供方联系人", "下一行的文字"
+    assert run("L17", 10, workbook, tmp_path).status == "NG"

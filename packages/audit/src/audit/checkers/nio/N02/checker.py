@@ -18,6 +18,7 @@ from audit.checker_lib.nio.proof_shard_c import (
     contains_match,
     cross_rows,
     cross_witnesses,
+    effective_row_cell,
     file_source,
     find_label,
     flow_sheet,
@@ -177,10 +178,12 @@ def _check_scores(proof: Proof, formula: PfmeaScoreFormula) -> ClauseProof | Pre
     for number in pfmea_detail_numbers(sheet, content):
         measure = cell(carrier, sheet, number, content[1])
         actual = cell(carrier, sheet, number, score[1])
+        if not any(value.unread or value.present() for value in (measure, actual)):
+            continue
+        measure = effective_row_cell(carrier, sheet, number, content[1], measure)
+        actual = effective_row_cell(carrier, sheet, number, score[1], actual)
         if measure.unread or actual.unread:
             proof.gap(f"“{content_label}”或“{score_label}”无法确认", measure.source, actual.source)
-            continue
-        if not measure.present() and not actual.present():
             continue
         required = check_scalar(
             Read(actual.raw, actual.source), _RATING_REQUIRED, field=score_label, point_id=unique_point_id(proof.points, f"{score_label}-{number}-填写"), rule_quote=proof.rule_text

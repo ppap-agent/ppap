@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import date
 from decimal import Decimal
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
@@ -66,6 +67,7 @@ class GroupContextInput(BaseModel):
     """Engine-side group context."""
 
     task_group_id: Optional[str] = None
+    audit_date: date | None = None
     by_doc_type: Dict[str, List[AuditInput]] = Field(default_factory=dict)
     by_audit_id: Dict[str, AuditInput] = Field(default_factory=dict)
     rules_by_id: Dict[str, RuleInput] = Field(default_factory=dict)

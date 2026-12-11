@@ -2,22 +2,23 @@
 
 from __future__ import annotations
 
-import json
-import logging
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import fitz
 
 from audit.contracts import AuditInput
+from audit.models import EvidenceSource
+from audit.proofs import ClauseProof, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated, proof_all
+from audit.tools.audit_ir import Read, Unread
 from audit.tools.visual import VisualFactsUnavailable
 
 from .ocr_visual_facts import observe_ocr_scopes
-from .psw_evidence_trace import psw_fact_summary
-from .psw_visual_evidence import PSW_RULE_FIELDS, PswDecision, evaluate_psw_observation, normalize_psw_stamp_facts
+from .psw_pdf_evidence import located_pdf_observations
+from .psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE_IMAGE_DESCRIPTION, PswDatePolicy, prove_psw_authorization, prove_psw_company_stamp, prove_psw_observation, psw_disposition
 
-logger = logging.getLogger(__name__)
 REFERENCE = "psw_reference_content"
 _REFERENCE_DESCRIPTION = (
     "页面用途：true表示仅用作样例、模板展示或填写指导，false表示本次实际提交的业务表，不是问是否存在业务字段。"
@@ -38,37 +39,16 @@ def _reference_role(text: str) -> bool | None:
     return None if _GUIDANCE.search(text) else False
 
 
-def _all_results(rule_no: int, results: list[PswDecision], scope_known: bool) -> PswDecision:
-    """A known counterexample defeats ALL; an empty domain never proves PASS."""
-    for result in results:
-        if result.status == "NG":
-            return result
-    if not scope_known:
-        return PswDecision("UNABLE", "无法判断：业务对象范围尚不能确认，请核对样例用途或表单边界。")
-    if any(result.status == "UNABLE" for result in results):
-        return evaluate_psw_observation(rule_no, {})
-    if not results:
-        return PswDecision("NG", "未找到实际提交的业务保证书，样例和说明不能代替提交。")
-    return results[0]
+def _scope_gap(point_id: str, label: str, sources: tuple[EvidenceSource, ...] = ()) -> ClauseProof:
+    return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=label, sources=sources)),))
 
 
-def _exists_authorization(facts: list[dict[str, object]], scope_known: bool) -> tuple[bool | None, bool | None]:
-    """Existence and its seal must refer to the same authorization object."""
-
-    def condition(item, fields):
-        role = item.get(REFERENCE, False)
-        values = [None if role is None else role is False, *(item.get(field) for field in fields)]
-        return False if any(value is False for value in values) else True if all(value is True for value in values) else None
-
-    tables = [condition(item, ("authorization_table_present",)) for item in facts]
-    valid = [condition(item, ("authorization_table_present", "authorization_company_stamp_present")) for item in facts]
-
-    def exists(values):
-        if any(value is True for value in values):
-            return True
-        return False if scope_known and all(value is False for value in values) else None
-
-    return exists(tables), exists(valid)
+def _missing_form(point_id: str, label: str, rule_text: str, sources: tuple[EvidenceSource, ...]) -> ClauseProof:
+    if not sources:
+        return _scope_gap(point_id, "缺少覆盖所查页面的原件依据。")
+    scope = ReadScope(total=len(sources), checked=len(sources), searched_sources=sources)
+    defect = ScopeDefect(point_id=point_id, requirement=label, observation="所查页面中没有实际提交的对应表单。", rule_quote=rule_text, scope=scope, sources=sources)
+    return ClauseProof(outcomes=(Violated(defect=defect),), scope=scope)
 
 
 class _Objects:
@@ -85,12 +65,14 @@ class _Objects:
         self.warrants: list[int] = []
         self.form_pages: set[int] = set()
         self.disposition_forms: set[int] = set()
-        self.authorization: list[int] = []
+        self.authorization_pages: list[int] = []
         self.authorization_ambiguous: set[int] = set()
         self.roles: dict[int, bool | None] = {}
         self.facts: dict[int, dict[str, object]] = {}
         self.failed_reads: dict[tuple[int, str], Exception] = {}
         self.sources: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        self.anchors: dict[tuple[int, str], list[tuple[dict, EvidenceSource]]] = {}
+        self.bound_count = 0
         self.ambiguous: set[int] = set()
         self.unresolved_pages: set[int] = set()
         with fitz.open(audit.file_url) as document:
@@ -122,7 +104,7 @@ class _Objects:
                     self.facts[number].update({field: value for field, value in native.items() if value is not None})
                 authorizations = page.search_for("部门章授权声明")
                 if authorizations:
-                    self.authorization.append(number)
+                    self.authorization_pages.append(number)
                     if len(authorizations) > 1:
                         self.authorization_ambiguous.add(number)
                     elif len(page.search_for("公司名称")) == 1:
@@ -136,7 +118,6 @@ class _Objects:
                                     "page": number,
                                     "bbox": list(region),
                                     "coordinate_system": "pdf_points_unrotated",
-                                    "source_sha256": digest,
                                     "element": "authorization_stamp_region",
                                     "fact": "authorization_company_stamp_present",
                                     "observed_value": False,
@@ -155,7 +136,6 @@ class _Objects:
                             "page": number,
                             "bbox": list(page.search_for(lines[0])[0]),
                             "coordinate_system": "pdf_points_unrotated",
-                            "source_sha256": digest,
                             "coverage": "native_document_heading",
                         },
                         lines[0],
@@ -173,7 +153,6 @@ class _Objects:
                             "kind": "pdf_region",
                             "page": number,
                             "bbox": list(page.rect),
-                            "source_sha256": digest,
                             "file_version_id": audit.audit_id,
                             "coordinate_system": "pdf_points_unrotated",
                             "fact": REFERENCE,
@@ -189,7 +168,6 @@ class _Objects:
                             "kind": "pdf_region",
                             "page": number,
                             "bbox": list(page.rect),
-                            "source_sha256": digest,
                             "file_version_id": audit.audit_id,
                             "coordinate_system": "pdf_points_unrotated",
                             "fact": REFERENCE,
@@ -202,7 +180,7 @@ class _Objects:
                 self.warrants = [1]
 
     def _note(self, locator, excerpt, **kwargs):
-        self.sources.append((({**locator, "file_version_id": self.audit.audit_id}, excerpt), kwargs))
+        self.sources.append((({"file_version_id": self.audit.audit_id, "source_sha256": self.digest, **locator}, excerpt), kwargs))
 
     def read(self, pages: list[int], fields: dict[str, str]) -> None:
         from audit.engine.checkers.visual_facts import _pdf_images
@@ -237,54 +215,86 @@ class _Objects:
         for scope, values in observed.items():
             number = int(scope.split(":")[1])
             self.facts[number].update(values)
-            if REFERENCE in values:
-                role = values[REFERENCE]
-                self.roles[number] = role if isinstance(role, bool) else None
         self.sources.extend(source for source in sources if source not in self.sources)
+        self.bind_sources()
+        for scope, values in observed.items():
+            if REFERENCE in values:
+                page = int(scope.split(":")[1])
+                role = self.field(page, REFERENCE)
+                self.roles[page] = role.raw if isinstance(role, Read) and isinstance(role.raw, bool) else None
 
-    def outcomes(self, rule_no: int, authorization=None):
-        outcomes = []
-        for number in self.warrants:
-            if self.roles[number] is True or number in self.ambiguous:
-                continue
-            facts = dict(self.facts[number])
-            if authorization is not None:
-                facts.update(authorization_table_present=authorization[0], authorization_company_stamp_present=authorization[1])
-            outcomes.append((number, evaluate_psw_observation(rule_no, facts)))
-        return outcomes
+    def bind_sources(self) -> None:
+        new = self.sources[self.bound_count :]
+        if not new:
+            return
+        observations = [(args[0], args[1], kw.get("visual", False)) for args, kw in new]
+        for raw, source in located_pdf_observations(self.audit, self.digest, observations):
+            key = raw["page"], raw.get("fact", "")
+            self.anchors.setdefault(key, []).append((raw, source))
+        self.bound_count = len(self.sources)
 
-    def aggregate(self, rule_no: int, authorization=None):
-        outcomes = self.outcomes(rule_no, authorization)
-        actual = [page for page in self.warrants if self.roles[page] is not True]
-        if len(actual) > 1 and not self.independent(rule_no, actual):
-            combined = self.combined(actual)
-            if authorization is not None:
-                combined.update(authorization_table_present=authorization[0], authorization_company_stamp_present=authorization[1])
-            result = evaluate_psw_observation(rule_no, combined)
-            known = not self.unresolved_pages and all(self.roles[page] is False for page in actual)
-            return _all_results(rule_no, [result] if known else [], known), outcomes
-        business = [value for page, value in outcomes if self.roles[page] is False]
-        # ALL is unaffected by an uncertain member whose predicate is true.
-        # Such a member cannot establish that any business object exists.
-        known = not self.unresolved_pages and not any(self.roles[page] is not True and page in self.ambiguous for page in self.warrants)
-        known &= all(value.status == "PASS" for page, value in outcomes if self.roles[page] is None)
-        if not business and not all(role is True for role in self.roles.values()):
-            known = False
-        return _all_results(rule_no, business, known), outcomes
+    def field(self, page: int, field: str) -> Read[Any] | Unread:
+        value = self.facts[page].get(field)
+        anchors = self.anchors.get((page, field), ())
+        for raw, source in anchors:
+            if value is not None and raw.get("observed_value") == value:
+                return Read(value, source)
+        return Unread(f"第{page}页的该项原件事实未能确认。", anchors[0][1] if anchors else None)
 
-    def combined(self, pages):
-        """Repeated sections without distinct form identity need common facts."""
-        fields = set().union(*(self.facts[page] for page in pages))
-        result = {}
-        for field in fields:
-            values = [self.facts[page].get(field) for page in pages]
-            result[field] = values[0] if all(value == values[0] for value in values) else None
+    def scope_sources(self, pages: list[int]) -> tuple[EvidenceSource, ...]:
+        return tuple(dict.fromkeys(source for (page, field), entries in self.anchors.items() if page in pages and field in {"", REFERENCE} for _, source in entries))
+
+    def fields(self, pages: list[int]) -> dict[str, Read[Any] | Unread]:
+        """Repeated pages can describe one form. They must agree before an observed field can be used."""
+        result: dict[str, Read[Any] | Unread] = {}
+        for name in {key for page in pages for key in self.facts[page]}:
+            items = [self.field(page, name) for page in pages]
+            first = items[0]
+            if len(items) == 1 or isinstance(first, Read) and all(isinstance(item, Read) and item.raw == first.raw for item in items):
+                result[name] = first
+            else:
+                result[name] = Unread("同一表单各页对该字段的读取不一致。", next((item.source for item in items if item.source), None))
         return result
 
-    def independent(self, rule_no, pages):
-        return (self.disposition_forms if rule_no in {8, 9, 10} else self.form_pages).issuperset(pages)
+    def authorization(self, pages: list[int], rule_text: str) -> ClauseProof:
+        candidates = [page for page in pages if self.roles[page] is not True]
+        tables = {page: self.field(page, "authorization_table_present") for page in candidates}
+        possible = [page for page, fact in tables.items() if isinstance(fact, Unread) or fact.raw is True]
+        present = [fact.source for page, fact in tables.items() if self.roles[page] is False and isinstance(fact, Read) and fact.raw is True]
+        if len(present) > 1 or self.authorization_ambiguous.intersection(possible):
+            return _scope_gap("authorization-scope", "有多个候选授权声明，需人工确认。", tuple(present))
+        if self.unresolved_pages or len(possible) > 1 or any(self.roles[page] is None for page in possible):
+            return _scope_gap("authorization-scope", "授权声明的范围尚未查清。", self.scope_sources(pages))
+        if possible:
+            page = possible[0]
+            return prove_psw_authorization(self.fields([page]), rule_text=rule_text, point_id=f"authorization-{page}")
+        absent = tuple(fact.source for fact in tables.values() if isinstance(fact, Read) and fact.raw is False)
+        return _missing_form("authorization", "应有实际提交的盖章授权声明。", rule_text, tuple(dict.fromkeys((*absent, *self.scope_sources(pages)))))
 
-    def evaluate(self, rule_no: int, witness) -> PswDecision:
+    def forms(self, rule_no: int) -> list[list[int]]:
+        pages = [page for page in self.warrants if self.roles[page] is not True]
+        independent = self.disposition_forms if rule_no in {8, 9, 10} else self.form_pages
+        return [pages] if len(pages) > 1 and not independent.issuperset(pages) else [[page] for page in pages]
+
+    def aggregate(self, rule_no: int, rule_text: str, date_policy: PswDatePolicy, authorization: ClauseProof | None = None, *, today: date | None = None) -> ClauseProof:
+        business = []
+        unknown = bool(self.unresolved_pages)
+        for pages in self.forms(rule_no):
+            if any(page in self.ambiguous for page in pages):
+                unknown = True
+                continue
+            proof = prove_psw_observation(rule_no, self.fields(pages), rule_text=rule_text, point_id=f"psw-{rule_no}-p{pages[0]}", date_policy=date_policy, authorization=authorization, today=today)
+            if all(self.roles[page] is False for page in pages):
+                business.append(proof)
+            else:
+                unknown |= proof.status != "PASS" or len(pages) > 1
+        if unknown or not business and not all(role is True for role in self.roles.values()):
+            business.append(_scope_gap("warrant-scope", "业务保证书的范围尚未查清，需核对表单用途与边界。", self.scope_sources(self.pages)))
+        if not business:
+            return _missing_form("warrant", "应有本次实际提交的保证书。", rule_text, self.scope_sources(self.pages))
+        return proof_all(*business)
+
+    def evaluate(self, rule_no: int, rule_text: str, date_policy: PswDatePolicy, *, signature_image_only: bool = False, today: date | None = None) -> ClauseProof:
         required = PSW_RULE_FIELDS[rule_no]
         if _STAMP.intersection(required):
             first = {field: description for field, description in required.items() if field in _STAMP}
@@ -293,73 +303,58 @@ class _Objects:
         else:
             first = {field: text for field, text in required.items() if not field.startswith("authorization_")}
         self.read(self.warrants, first)
-        result, outcomes = self.aggregate(rule_no)
-        if result.status == "UNABLE":
-            remaining = {field: text for field, text in required.items() if not field.startswith("authorization_") and field not in first}
-            pages = self.warrants
-            if rule_no in {8, 9, 10}:
-                branch = "approved_checked" if rule_no == 8 else "conditional_checked"
-                pages = [
-                    page
-                    for page in pages
-                    if self.facts[page].get("disposition_visible") is True
-                    and self.facts[page].get(branch) is True
-                    and all(self.facts[page].get(field) is False for field in ("approved_checked", "conditional_checked", "rejected_checked") if field != branch)
-                ]
-                actual = [page for page in self.warrants if self.roles[page] is not True]
-                if len(actual) > 1 and not self.independent(rule_no, actual):
-                    combined = self.combined(actual)
-                    pages = (
-                        actual
-                        if combined.get("disposition_visible") is True
-                        and combined.get(branch) is True
-                        and all(combined.get(field) is False for field in ("approved_checked", "conditional_checked", "rejected_checked") if field != branch)
-                        else []
-                    )
-                if rule_no in {9, 10}:
-                    remaining = {field: PSW_RULE_FIELDS[number][field] for number, field in ((9, "approval_date"), (10, "comments_present"))}
-            self.read(pages, remaining)
-            result, outcomes = self.aggregate(rule_no)
-        if (
-            rule_no == 3
-            and result.status == "UNABLE"
-            and any(normalize_psw_stamp_facts(self.facts[page]).get("psw_stamp_ends_with_company") is False for page, value in outcomes if value.status == "UNABLE")
-        ):
-            pages = self.authorization or self.pages
-            fields = {field: text for field, text in required.items() if field.startswith("authorization_")}
-            auth = _exists_authorization(
-                [{**self.facts[page], REFERENCE: self.roles[page]} for page in pages],
-                not self.unresolved_pages and not any(page in self.ambiguous | self.authorization_ambiguous and self.roles[page] is not True for page in pages),
-            )
-            result, outcomes = self.aggregate(rule_no, auth)
-            if result.status == "UNABLE":
-                self.read(pages, fields)
-                auth = _exists_authorization(
-                    [{**self.facts[page], REFERENCE: self.roles[page]} for page in pages],
-                    not self.unresolved_pages and not any(page in self.ambiguous | self.authorization_ambiguous and self.roles[page] is not True for page in pages),
-                )
-                result, outcomes = self.aggregate(rule_no, auth)
-        nondecisive = {page for page, value in outcomes if self.roles[page] is None and value.status == "PASS"}
-        for args, kwargs in self.sources:
-            locator = args[0]
-            if locator.get("fact") == REFERENCE or self.roles.get(locator.get("page")) is False or (result.status == "PASS" and locator.get("page") in nondecisive):
-                witness(*args, **kwargs)
-        diagnostic = {
-            "source_sha256": self.digest,
-            "rule": rule_no,
-            "status": result.status,
-            "business_pages": [page for page in self.warrants if self.roles[page] is False and page not in self.ambiguous],
-            "reference_pages": [page for page in self.pages if self.roles[page] is True],
-            "unresolved_pages": sorted(self.unresolved_pages | {page for page in self.warrants if self.roles[page] is None or (self.roles[page] is False and page in self.ambiguous)}),
-            "unresolved_authorization_pages": [page for page in self.authorization if self.roles[page] is not True and (self.roles[page] is None or page in self.authorization_ambiguous)],
-            "nondecisive_pages": sorted(nondecisive),
-            "objects": [{"page": page, "business": None if self.roles[page] is None else True, "status": value.status, "facts": psw_fact_summary(self.facts[page])} for page, value in outcomes],
-        }
-        logger.warning("PSW scope decision: %s", json.dumps(diagnostic, sort_keys=True, separators=(",", ":")))
-        return result
+        self.bind_sources()
+        forms = [pages for pages in self.forms(rule_no) if not self.ambiguous.intersection(pages)]
+        authorization = None
+        if rule_no == 3 and any(prove_psw_company_stamp(self.fields(pages), rule_text=rule_text, point_id="stamp").status == "NG" for pages in forms):
+            pages = self.authorization_pages or self.pages
+            authorization = self.authorization(pages, rule_text)
+            if authorization.status == "UNABLE":
+                self.read(pages, {field: text for field, text in required.items() if field.startswith("authorization_")})
+                self.bind_sources()
+                authorization = self.authorization(pages, rule_text)
+        elif rule_no == 5:
+            # A missing stamp already proves this form fails. An unexamined signature remains an explicit gap.
+            pages_to_read = [page for pages in forms if prove_psw_observation(rule_no, self.fields(pages), rule_text=rule_text, point_id="signature").status != "NG" for page in pages]
+            if signature_image_only:
+                from .pdf_field_region import empty_signature_image_region
+
+                with fitz.open(self.audit.file_url) as document:
+                    for number in pages_to_read:
+                        page = document[number - 1]
+                        page.set_rotation(0)
+                        region = empty_signature_image_region(page)
+                        if region is not None:
+                            self.facts[number]["authorized_signature_present"] = False
+                            self._note(
+                                {
+                                    "kind": "pdf_region",
+                                    "page": number,
+                                    "bbox": list(region),
+                                    "coordinate_system": "pdf_points_unrotated",
+                                    "fact": "authorized_signature_present",
+                                    "observed_value": False,
+                                },
+                                "签字栏内没有签名图片或手写图形。",
+                                visual=False,
+                            )
+            description = SIGNATURE_IMAGE_DESCRIPTION if signature_image_only else required["authorized_signature_present"]
+            self.read(pages_to_read, {"authorized_signature_present": description})
+        elif rule_no in {8, 9, 10}:
+            branch = "approved_checked" if rule_no == 8 else "conditional_checked"
+            selected_pages = [page for pages in forms if psw_disposition(self.fields(pages), rule_text=rule_text, point_id="disposition")[1] == branch for page in pages]
+            remaining = {field: text for field, text in required.items() if field not in first}
+            if rule_no in {9, 10}:
+                # Date and comments share the conditional-approval read. Each clause uses only its own field.
+                remaining = {field: PSW_RULE_FIELDS[number][field] for number, field in ((9, "approval_date"), (10, "comments_present"))}
+            self.read(selected_pages, remaining)
+        self.bind_sources()
+        return self.aggregate(rule_no, rule_text, date_policy, authorization, today=today)
 
 
-def evaluate_psw_pdf_rule(audit: AuditInput, rule_no: int, witness, cache: dict) -> PswDecision:
+def prove_psw_pdf_rule(
+    audit: AuditInput, rule_no: int, *, rule_text: str, cache: dict, date_policy: PswDatePolicy = "required_date", signature_image_only: bool = False, today: date | None = None
+) -> ClauseProof:
     """Evaluate all PDF objects through one source-located scope boundary."""
     from audit.engine.checkers.visual_facts import _source_identity
 
@@ -367,7 +362,7 @@ def evaluate_psw_pdf_rule(audit: AuditInput, rule_no: int, witness, cache: dict)
     if path.suffix.lower() != ".pdf" or not path.is_file():
         raise VisualFactsUnavailable("未取得本轮 PDF 原件。")
     digest = _source_identity(audit, cache)
-    key = ("psw_objects", audit.audit_id, digest)
+    key = ("psw_objects", audit.audit_id, digest, signature_image_only)
     if key not in cache:
         cache[key] = _Objects(audit, digest, cache)
     objects = cache[key]
@@ -379,4 +374,4 @@ def evaluate_psw_pdf_rule(audit: AuditInput, rule_no: int, witness, cache: dict)
     if identity in cache and cache[identity] != policy:
         raise ValueError("OCR configuration changed during the audit")
     cache[identity] = policy
-    return objects.evaluate(rule_no, witness)
+    return objects.evaluate(rule_no, rule_text, date_policy, signature_image_only=signature_image_only, today=today)

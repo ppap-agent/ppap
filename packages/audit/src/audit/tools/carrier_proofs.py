@@ -230,10 +230,11 @@ class _DocxLocatorMap:
                 return self.source_locator(cell.source.part, cell.source.path)
         return None
 
-    def checkbox_controls(self, ws: Worksheet) -> list[tuple[int, int, bool]]:
+    def checkbox_controls(self, ws: Worksheet, *, include_characters: bool = True) -> list[tuple[int, int, bool]]:
         controls: list[tuple[int, int, bool]] = []
+        kinds = {"checkbox_character", "content_control"} if include_characters else {"content_control"}
         for item in self.document.visual_evidence:
-            if item.kind not in {"checkbox_character", "content_control"} or item.checked is None:
+            if item.kind not in kinds or item.checked is None:
                 continue
             pos = self._cell_position(ws, item.source.path)
             if pos is not None:

@@ -23,6 +23,7 @@ from .psw_evidence_trace import psw_fact_summary
 
 logger = logging.getLogger(__name__)
 _COMPANY_FACT = "psw_stamp_ends_with_company"
+_DATE_OBSERVATION = "approval_date照录认可情况日期栏中的原文，保留所写数字和文字，不订正日期。明确空白返回空字符串，未定位或读不清返回null。"
 _UNREADABLE: ContextVar[set[str] | None] = ContextVar("ocr_unreadable_facts", default=None)
 
 
@@ -183,7 +184,7 @@ def _schema(fields: dict[str, str], field_scopes: dict[str, list[str]], image_co
         if image_count is not None:
             observation["properties"]["covered_image_indices"]["items"]["enum"] = list(range(image_count))
         if field == "approval_date":
-            observation["properties"]["value"]["pattern"] = r"^(?:|[0-9]{4}-[0-9]{2}-[0-9]{2})$"
+            observation["properties"]["value"]["maxLength"] = 160
         if field == "psw_stamp_ending_text":
             observation["properties"]["value"]["maxLength"] = 6
             observation["properties"]["value"]["pattern"] = r"^(?:|[\s\S]{2,6})$"
@@ -424,7 +425,8 @@ def _observe_ocr_scope(
         "所有已知事实（包括false和空字符串）必须至少有一条sources，不能留空。否定事实引用实际已查看的目标区域，不能凭未识别到就判断不存在。"
         "sources的bbox使用对应图像0到1归一化坐标[x0,y0,x1,y1]，必须x0<x1且y0<y1，image_index从0开始。否定事实也必须引用已查看的非零面积空白或未勾选区域，不能使用[0,0,0,0]。"
         "covered_image_indices列出该观察已完整查看的图像；sources不能引用未查看或其他scope的图。"
-        "日期approval_date为YYYY-MM-DD，明确空白用空字符串，未知用null。"
+        # Non-date requests retain the prompt used by their frozen recordings.
+        + (_DATE_OBSERVATION if "approval_date" in fields else "日期approval_date为YYYY-MM-DD，明确空白用空字符串，未知用null。")
         # The PSW company-ending instruction only where that fact is asked: a model told of a field returns it.
         + (
             "psw_stamp_ends_with_company验证完整实际印章的最后阅读文字是否以『公司』结束，必须查看外圈、内部和底部用途文字，不能只看外圈公司名；阅读顺序或对象不明为null。"
@@ -457,6 +459,8 @@ def _observe_ocr_scope(
         for field in fields:
             textual = field in {"approval_date", "psw_stamp_ending_text"}
             properties[field] = {"type": ["string" if textual else "boolean", "null"]}
+            if field == "approval_date":
+                properties[field]["maxLength"] = 160
             if field == "psw_stamp_ending_text":
                 properties[field].update(maxLength=6, pattern=r"^(?:|[\s\S]{2,6})$")
             if field == _COMPANY_FACT:
@@ -472,6 +476,7 @@ def _observe_ocr_scope(
             + ("除公司结尾字段外，" if company else "")
             + "每个字段直接返回布尔值（文字字段返回字符串）；看不清或不能确认返回null。"
             + absence
+            + (_DATE_OBSERVATION if "approval_date" in fields else "")
             + "空心方框是false，框内有勾、叉或实心填充才是true；选项文字存在不等于实际选中。多个局部图分别显示同一行的各个选项，按相邻选项文字对应字段。"
             "预印标签、代表印刷姓名、日期、客户签字不能代替经授权供方代表签字行。"
             + (
@@ -585,8 +590,8 @@ def _observe_ocr_scope(
             textual = field in {"approval_date", "psw_stamp_ending_text"}
             if (textual and not isinstance(value, str)) or (not textual and type(value) is not bool):
                 raise _invalid("OCR visual fact value has an invalid type")
-            if field == "approval_date" and value and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
-                raise _invalid("OCR approval date format is invalid")
+            if field == "approval_date" and len(value) > 160:
+                raise _invalid("OCR approval date field exceeds the observation length")
             if field == "psw_stamp_ending_text" and (len(value) > 6 or len(value) == 1):
                 raise _invalid("OCR seal ending must contain two to six original characters")
             covered = observation["covered_image_indices"]

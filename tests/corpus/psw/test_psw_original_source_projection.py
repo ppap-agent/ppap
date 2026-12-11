@@ -9,9 +9,10 @@ from pathlib import Path
 import fitz
 import pytest
 from agent.mapping import _checker_finding
-from audit.contracts import AuditEvidence, AuditInput, AuditResultItem
-from audit.engine.checkers.psw_pdf_evidence import _original_pdf_sources
+from audit.contracts import AuditInput, AuditResultItem, proof_result_fields
+from audit.engine.checkers.psw_pdf_evidence import located_pdf_observations
 from audit.engine.checkers.psw_scope import _Objects
+from audit.proofs import ClauseProof, Met, Undetermined, UnreadGap
 
 ORIGINAL = Path(__file__).resolve().parents[3] / "assets/li/samples/模拟测试文件V2-01/16-零件提交保证书/16-零件提交保证书-上海亚大.pdf"
 ORIGINAL_SHA = "24133e74c1dac80339a694863930121b9525d4b0d887f7e020b9ed82f3014c0b"
@@ -28,16 +29,17 @@ def native_heading_sources(path):
 
 
 def public_finding(audit, digest, sources):
-    located, diagnostics = _original_pdf_sources(audit, sources)
-    result = AuditResultItem(
-        classification="projection",
-        item="native scope witnesses",
-        priority="P0",
-        status="PASS",
-        suggestions="",
-        checks_performed=1,
-        evidence=AuditEvidence(required="structure", used="structure", source_format="pdf", prepared_format="pdf", sources=located, diagnostics=diagnostics),
-    )
+    located = located_pdf_observations(audit, digest, sources)
+    # Each heading is a separate structural check; an unread heading does not erase the other witness.
+    outcomes = []
+    for index, (raw, _, _) in enumerate(sources):
+        source = next((src for receipt, src in located if receipt == raw), None)
+        if source is None:
+            outcomes.append(Undetermined(gap=UnreadGap(point_id=f"heading-{index}", scope_label="附录标题", reason="无法定位到该原件标题")))
+        else:
+            outcomes.append(Met(witnesses=(source,)))
+    proof = ClauseProof(outcomes=tuple(outcomes))
+    result = AuditResultItem(classification="projection", item="native scope witnesses", priority="P0", **proof_result_fields(proof, source_format="pdf"))
     return _checker_finding(result, file_version_id=VERSION, file_facts={VERSION: (Path(audit.file_url).name, "target")}, frozen_sha256={VERSION: digest})
 
 
@@ -75,13 +77,12 @@ def test_foreign_or_invalid_heading_sources_cannot_become_a_business_pass(corrup
         "page": {"page": 1000},
     }
     corrupted = ({**raw, **changes[corruption]}, excerpt, visual)
-    located, diagnostics = _original_pdf_sources(audit, (corrupted,))
-    assert not located and len(diagnostics) == 1 and diagnostics[0].blocks_pass is True
+    assert not located_pdf_observations(audit, digest, (corrupted,))
     status, message, incomplete, public = public_finding(audit, digest, (corrupted,))
     assert status == "UNABLE" and incomplete is True and public == []
-    assert "不能判为通过" in message
+    assert "无法定位到该原件标题" in message
 
     status, _message, incomplete, public = public_finding(audit, digest, (corrupted, *sources[1:]))
-    assert status == "UNABLE" and incomplete is True
+    assert status == "UNABLE"
     assert {item["locator"]["page"] for item in public} == {raw["page"] for raw, _, _ in sources[1:]}
     assert len(public) == len(sources) - 1

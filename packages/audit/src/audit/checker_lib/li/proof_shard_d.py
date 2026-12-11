@@ -13,26 +13,18 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
-from typing import Any, cast
+from typing import Any
 
 from documents.original import Original
-from openpyxl.utils.cell import get_column_letter, range_boundaries
 from openpyxl.worksheet.worksheet import Worksheet
 
-from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
-from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
-from audit.engine.checkers import psw_scope
-from audit.engine.checkers.date_utils import normalize_excel_date
-from audit.engine.checkers.excel_field_evidence import _SIGNATURE_LABELS, _SIGNATURE_STOPS, _STAMP_LABELS, _STAMP_STOPS, _field_region, observe_excel_region
-from audit.engine.checkers.psw_docx_evidence import _no_opaque_docx_graphics, read_psw_word_images
-from audit.engine.checkers.psw_evidence_trace import required_psw_evidence
-from audit.engine.checkers.psw_pdf_evidence import _original_pdf_sources
-from audit.engine.checkers.psw_visual_evidence import DATE_MISSING_NG, PSW_RULE_FIELDS, PswDecision, evaluate_psw_observation
-from audit.engine.rule_engine.excel_ops import DefaultExcelOps
+from audit.checker_lib.psw import Form, prove_carrier, prove_pdf, unlocated_warrant
+from audit.clauses import PreparedProof, UnreadableOriginal
+from audit.contracts import AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
-from audit.models import ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
+from audit.models import ExcelCell, ExcelRange
+from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, Undetermined, Violated
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread
 from audit.tools.carrier_proofs import (
     PSW_DOCX_CONTRACT,
@@ -49,8 +41,6 @@ from audit.tools.carrier_proofs import (
 )
 from audit.tools.compare import compact
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec
-from audit.tools.read import evidence_source
-from audit.tools.visual import VisualFactsUnavailable
 
 Proof = ClauseProof | PreparedProof
 
@@ -1183,7 +1173,6 @@ PSW_TYPE = PpapDocumentType.PSW
 _PSW_MAIN: dict[str, Any] = {"include": ("PSW", "零件提交保证书", "Part Submission Warrant"), "exclude": ("指南", "清单"), "fallback_all": True}
 _PSW_LIST: dict[str, Any] = {"include": ("生产件批准交付物文件清单",), "content_anchors": ("生产件批准交付物文件清单",)}
 _PSW_EMPTY = frozenset({"", "none", "nan"})
-_GLYPH_CHECKED = "☑☒✓✔√"
 _PSW_FIELDS: dict[str, tuple[str, ...]] = {
     "零件名称": ("零件名称", "product"),
     "理想汽车零件号": ("理想汽车零件号", "li part number"),
@@ -1203,95 +1192,24 @@ _PSW_FIELDS: dict[str, tuple[str, ...]] = {
     "PTC": ("ptc", "tpm"),
 }
 _PSW_BELOW = frozenset({"顾客名称", "设计开发", "采购工程", "PTC"})
-_SIGNATURE_STOP_LABELS = ("日期", "date", "代表印刷体姓名", "print name", "电话", "phone", "传真", "fax", "职务", "title", "顾客签字", "customer signature", "公司名称", "认可情况")
-_RULE_LABELS = {1: "附件列", 2: "重量", 3: "印章", 4: "供应商名称/供应商代码", 5: "签字和盖章", 6: "必填字段", 7: "提交原因", 8: "认可情况", 9: "条件批准日期", 10: "条件批准补充评论"}
 
 
 @dataclass
 class PswView:
-    """The main warrant worksheet of one carrier, with merged ranges indexed once."""
+    """The main warrant worksheet selected for this carrier."""
 
     carrier: CarrierWorkbook
     sheet: Worksheet | None
-    merges: dict[tuple[int, int], tuple[int, int, int, int]]
 
     @classmethod
     def of(cls, carrier: CarrierWorkbook) -> PswView:
-        sheet: Worksheet | None = None
-        if carrier.workbook is not None:
-            sheets, _scope = carrier.select_sheets(**_PSW_MAIN)
-            sheet = sheets[0] if sheets else None
-        merges: dict[tuple[int, int], tuple[int, int, int, int]] = {}
-        if sheet is not None:
-            for area in sheet.merged_cells.ranges:
-                span = (area.min_row, area.min_col, area.max_row, area.max_col)
-                for row in range(area.min_row, area.max_row + 1):
-                    for col in range(area.min_col, area.max_col + 1):
-                        merges[(row, col)] = span
-        return cls(carrier, sheet, merges)
+        sheets, _ = carrier.select_sheets(**_PSW_MAIN)
+        return cls(carrier, sheets[0] if sheets else None)
 
     @property
     def ws(self) -> Worksheet:
         assert self.sheet is not None
         return self.sheet
-
-    def span(self, row: int, col: int) -> tuple[int, int, int, int]:
-        return self.merges.get((row, col), (row, col, row, col))
-
-    def raw(self, row: int, col: int) -> Any:
-        top, left, _bottom, _right = self.span(row, col)
-        if top > self.ws.max_row or left > self.ws.max_column:
-            return None
-        return self.ws.cell(top, left).value
-
-    def text(self, row: int, col: int) -> str:
-        value = self.raw(row, col)
-        return "" if value is None else str(value)
-
-    def filled(self, row: int, col: int) -> bool:
-        return bool(self.text(row, col).strip())
-
-    def source(self, row: int, col: int) -> EvidenceSource:
-        top, left, _bottom, _right = self.span(row, col)
-        locator = ExcelCell(sheet=self.ws.title, cell=_ref(top, left))
-        raw = EvidenceSource(file_version_id=self.carrier.file_version_id, kind="structure", locator=locator, excerpt=self.text(top, left)[:500])
-        return self.carrier.translate_source(raw)
-
-    def controls(self, doc: Original) -> list[tuple[int, int, bool]]:
-        if self.carrier.source_format == "docx" and self.carrier.docx_map is not None:
-            return self.carrier.docx_map.checkbox_controls(self.ws)
-        if self.carrier.source_format in {"xlsx", "xlsm"}:
-            return DefaultExcelOps().get_checkbox_controls(self.ws, source_path=str(doc.path))
-        return []
-
-    def find(self, groups: Sequence[Sequence[str]], *, row_max: int, col_max: int) -> tuple[int, int] | None:
-        wanted = [tuple(_label_key(token) for token in group if _label_key(token)) for group in groups]
-        for row in range(1, min(self.ws.max_row, row_max) + 1):
-            for col in range(1, min(self.ws.max_column, col_max) + 1):
-                key = _label_key(self.raw(row, col))
-                if key and any(group and all(token in key for token in group) for group in wanted):
-                    return row, col
-        return None
-
-    def right(self, row: int, col: int, *, reach: int) -> tuple[int, int] | None:
-        _top, _left, _bottom, right = self.span(row, col)
-        for offset in range(reach + 1):
-            column = right + 1 + offset
-            if column > self.ws.max_column:
-                return None
-            if self.filled(row, column):
-                return row, column
-        return None
-
-
-def _ref(row: int, col: int) -> str:
-    from openpyxl.utils.cell import get_column_letter
-
-    return f"{get_column_letter(col)}{row}"
-
-
-def _label_key(value: object) -> str:
-    return re.sub(r"[\s:：]", "", str(value or "")).lower()
 
 
 def psw_flat(value: object) -> str:
@@ -1302,7 +1220,7 @@ def psw_flat(value: object) -> str:
 def open_psw(doc: Original) -> Iterator[tuple[CarrierWorkbook, PswView]]:
     contract = PSW_DOCX_CONTRACT if doc.path.suffix.lower() == ".docx" else None
     with open_for(doc, PSW_TYPE, contract) as carrier:
-        yield carrier, (PswView.of(carrier) if carrier.workbook is not None and carrier.issue is None else PswView(carrier, None, {}))
+        yield carrier, (PswView.of(carrier) if carrier.workbook is not None and carrier.issue is None else PswView(carrier, None))
 
 
 def _no_form(ledger: Ledger, requirement: str, quotes: Sequence[str] = ()) -> None:
@@ -1479,746 +1397,55 @@ def psw_rule_6(doc: Original, rule_text: str) -> Proof:
     return _psw_structural(doc, rule_text, body, "必填字段内容均不为空")
 
 
-# ── L17:7 提交原因 ──
+def _visual_or_form(doc: Original, batch: GroupContextInput | None, rule_no: int, rule_text: str, *, today: date | None = None) -> Proof:
+    today = today or (batch.audit_date if batch is not None else None)
+    audit = (batch.by_audit_id.get(doc.file_version_id) if batch is not None else None) or AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path))
 
-_OTHER_LABEL = re.compile(r"其他\s*[-—:：]?\s*请在下方说明|other\s*[-:]?\s*specify\s*below", re.I)
-_SUBMISSION_STOPS = ("提交结果", "submission results", "供方声明", "declaration", "认可情况", "warrant disposition", *_SIGNATURE_LABELS)
+    def from_form() -> Proof:
+        with open_psw(doc) as (carrier, view):
+            if carrier.issue is not None or view.sheet is None:
+                if carrier.issue is None or carrier.source_format == "docx" and (rule_no in {3, 5} or carrier.issue.kind == "ambiguous_table"):
+                    return unlocated_warrant(carrier, rule_no)
+                return issue_proof(carrier, rule_text=rule_text, requirement="零件提交保证书读取")
+            return prove_carrier(
+                Form(doc, audit, carrier, view.sheet), rule_no, rule_text=rule_text, typed_signature=True, date_policy="written_ymd", comment_below=False, filled_disposition=False, today=today
+            )
 
-
-def _region_source(view: PswView, region: str) -> EvidenceSource:
-    left, top, right, bottom = range_boundaries(region)
-    locator = ExcelRange(sheet=view.ws.title, start=_ref(top, left), end=_ref(bottom, right))
-    return view.carrier.translate_source(EvidenceSource(file_version_id=view.carrier.file_version_id, kind="structure", locator=locator))
-
-
-def _submission_native(view: PswView, doc: Original) -> tuple[dict[str, object], list[tuple[int, int]], str | None]:
-    region = _field_region(view.ws, ("提交原因", "reason for submission"), _SUBMISSION_STOPS, block=True)
-    if region is None:
-        return {}, [], None
-    left, top, right, bottom = range_boundaries(region)
-    facts: dict[str, object] = {"submission_any_checked": False, "submission_other_present": False}
-    cells: list[tuple[int, int]] = []
-    for row, column, checked in view.controls(doc):
-        if left <= column <= right and top <= row <= bottom and checked:
-            facts["submission_any_checked"] = True
-            cells.append((row, column))
-    ws = view.ws
-    for line in ws[region]:
-        for cell in line:
-            if cell.data_type == "e":
-                facts["submission_other_present"] = None
-                continue
-            text = str(cell.value or "")
-            if any(mark in text for mark in _GLYPH_CHECKED):
-                facts["submission_any_checked"] = True
-                cells.append((cell.row, cell.column))
-            label = _OTHER_LABEL.search(text)
-            if label is None:
-                continue
-            top_row, left_col, bottom_row, right_col = view.span(cell.row, cell.column)
-            positions = [(cell.row, right_col + 1), (bottom_row + 1, cell.column)]
-            notes = [text[label.end() :]]
-            for number, column in positions:
-                if left <= column <= right and top <= number <= bottom:
-                    candidate = ws.cell(number, column)
-                    if candidate.data_type == "e":
-                        facts["submission_other_present"] = None
-                    else:
-                        notes.append(str(candidate.value or ""))
-            if any(_OTHER_LABEL.sub("", value).strip(" \r\n:-：—_/□☐") for value in notes):
-                facts["submission_other_present"] = True
-                cells.append((cell.row, cell.column))
-    return facts, cells, region
-
-
-def _settle(
-    ledger: Ledger,
-    base: str,
-    requirement: str,
-    status: str,
-    reason: str,
-    sources: Sequence[EvidenceSource | None],
-    *,
-    quotes: Sequence[str],
-    label: str,
-) -> None:
-    """Fold one decided predicate into the ledger: a defect, an open reading, or a witnessed pass."""
-    cleaned = ledger.clean(sources)
-    if status == "PASS":
-        if cleaned:
-            ledger.witness(*cleaned)
-        else:
-            ledger.gap(base, label, "未能定位作出判定所需的原件事实")
-    elif status == "NG":
-        ledger.violate(base, requirement, reason, *cleaned, quotes=quotes, scope=ReadScope(total=1, checked=1, searched_sources=cleaned))
-    else:
-        ledger.gap(base, label, reason, *cleaned)
-
-
-def _excel_region_ocr(doc: Original, view: PswView, region: str, audit: AuditInput) -> tuple[dict[str, object], list[EvidenceSource]]:
-    """Whole-field OCR of an Excel region that holds drawn graphics (a printed tick the cells do not state)."""
-    from documents.excel.visual import has_region_graphics, renderable_xlsx
-
-    suffix = doc.path.suffix.lower()
-    if suffix not in {".xlsx", ".xlsm", ".xls"}:
-        return {}, []
-    normalized = renderable_xlsx(doc.content)
-    if not normalized.startswith(b"PK") or not has_region_graphics(normalized, sheet_name=view.ws.title, cell_range=region):
-        return {}, []
-    sources: list[EvidenceSource] = []
-
-    def witness(locator: Any, excerpt: str, *, visual: bool = False) -> None:
-        sources.append(evidence_source(locator.get("file_version_id") or audit.audit_id, locator, excerpt, visual=visual))
-
-    cache = cast(dict[Any, Any], doc.read_cache)
-    facts = observe_excel_region(audit, view.ws, region, PSW_RULE_FIELDS[7], ("提交原因", "reason for submission"), cache=cache, witness=witness, whole_field=True)
-    return facts, sources
-
-
-def psw_audit_input(doc: Original, batch: GroupContextInput | None) -> AuditInput:
-    known = batch.by_audit_id.get(doc.file_version_id) if batch is not None else None
-    metadata = dict(known.file_metadata or {}) if known is not None else {}
-    return AuditInput(audit_id=doc.file_version_id, file_url=str(doc.path), file_metadata=metadata)
-
-
-def _psw_structural_7(doc: Original, batch: GroupContextInput | None, rule_text: str) -> Proof:
-    quotes = ("“提交原因”区域的选项至少有一个选项被选中", "“其他-请在下方说明”下的内容不为空")
-
-    def body(ledger: Ledger, view: PswView) -> None:
-        facts, cells, region = _submission_native(view, doc)
-        if region is None:
-            ledger.gap("region", "“提交原因”区域", "无法确定“提交原因”的完整区域", view.carrier.fallback_source())
-            return
-        extra: list[EvidenceSource] = []
-        if True not in facts.values():
-            more, extra = _excel_region_ocr(doc, view, region, psw_audit_input(doc, batch))
-            facts.update(more)
-        decided = evaluate_psw_observation(7, facts)
-        cited = [view.source(row, col) for row, col in dict.fromkeys(cells)] or [_region_source(view, region)]
-        _settle(ledger, "reason", "“提交原因”区域至少一个选项被选中，或“其他-请在下方说明”下有内容", decided.status, decided.reason, [*cited, *extra], quotes=quotes, label="“提交原因”的勾选")
-
-    return _psw_structural(doc, rule_text, body, "“提交原因”区域至少有一个选项被选中，或“其他”说明不为空")
-
-
-# ── L17:8 / 9 / 10 认可情况 ──
-
-
-def _glyph_option(text: str) -> str:
-    flat = re.sub(r"\s+", "", text).lower()
-    ordinary = re.sub(r"条件批准|conditional(?:approved)?", "", flat)
-    options = [
-        name
-        for name, found in (
-            ("conditional", "条件批准" in flat or "conditional" in flat),
-            ("rejected", "拒绝" in flat or "rejected" in flat),
-            ("approved", "批准" in ordinary or "approved" in ordinary),
-        )
-        if found
-    ]
-    return options[0] if len(options) == 1 else "unknown"
-
-
-def _classify_control(view: PswView, checked_row: int, checked_col: int, disposition_row: int) -> tuple[str, list[tuple[int, int]]]:
-    """Bind a control to the nearest option label; column numbers carry no meaning."""
-    ws = view.ws
-    choices: list[tuple[int, str, tuple[int, int]]] = []
-    for row in ws.iter_rows(min_row=max(1, disposition_row - 1), max_row=disposition_row + 2, max_col=min(ws.max_column, 30)):
-        for cell in row:
-            text = _label_key(cell.value)
-            ordinary = re.sub(r"条件批准|conditional(?:approved)?", "", text)
-            options = [
-                name
-                for name, found in (
-                    ("conditional", "条件批准" in text or "conditional" in text),
-                    ("rejected", "拒绝" in text or "rejected" in text),
-                    ("approved", "批准" in ordinary or "approved" in ordinary),
-                )
-                if found
-            ]
-            if len(options) != 1:
-                continue
-            top, left, bottom, right = view.span(cell.row, cell.column)
-            row_distance = max(top - checked_row, checked_row - bottom, 0)
-            col_distance = max(left - checked_col, checked_col - right, 0)
-            if row_distance <= 1 and col_distance <= 3:
-                choices.append((row_distance * 10 + col_distance, options[0], (cell.row, cell.column)))
-    if not choices:
-        return "unknown", []
-    nearest = min(item[0] for item in choices)
-    matched = [item for item in choices if item[0] == nearest]
-    if len({item[1] for item in matched}) != 1:
-        return "unknown", []
-    return matched[0][1], [item[2] for item in matched]
-
-
-def _disposition(view: PswView, doc: Original) -> tuple[str, list[tuple[int, int]], int | None]:
-    found = view.find((("认可", "情况"), ("warrant", "disposition")), row_max=120, col_max=25)
-    if found is None:
-        return "missing_field", [], None
-    disposition_row = found[0]
-    ws = view.ws
-    row_min, row_max = max(1, disposition_row - 2), min(ws.max_row, disposition_row + 3)
-    checks = [(row, col) for row, col, checked in view.controls(doc) if checked and row_min <= row <= row_max]
-    glyphs: list[tuple[int, int, str]] = []
-    for line in ws.iter_rows(min_row=row_min, max_row=row_max, max_col=min(ws.max_column, 30)):
-        for cell in line:
-            if cell.data_type == "e":
-                continue
-            segments = re.findall(r"([☑☒✓✔√□☐])([^☑☒✓✔√□☐]*)", str(cell.value or ""))
-            glyphs.extend((cell.row, cell.column, text) for mark, text in segments if mark not in "□☐" and (cell.row, cell.column) not in checks)
-    if len(checks) + len(glyphs) != 1:
-        return "invalid_selection", [*checks, *[glyph[:2] for glyph in glyphs]], disposition_row
-    if glyphs:
-        row, col, text = glyphs[0]
-        option = _glyph_option(text)
-        if option != "unknown":
-            return option, [(row, col)], disposition_row
-        checks = [(row, col)]
-    option, labels = _classify_control(view, checks[0][0], checks[0][1], disposition_row)
-    return option, [*checks, *labels], disposition_row
-
-
-def _submission_results(view: PswView, controls: Sequence[tuple[int, int, bool]]) -> tuple[bool | None, list[tuple[int, int]]]:
-    """Each required result owns its mark; an adjacent option cannot lend one."""
-    ws = view.ws
-    aliases = {
-        "dimension": ("尺寸测量", "dimensionalmeasurement"),
-        "appearance": ("外观标准", "appearancecriteria"),
-        "material": ("材料和功能试验", "材料及功能试验", "materialandfunctionaltests", "materialfunctionaltests"),
-        "statistics": ("统计过程数据", "statisticalprocesspackage", "statisticalprocessdata"),
-    }
-    labels: dict[str, Any] = {}
-    required = (*aliases, "yes")
-    overall = []
-    for row in ws.iter_rows(max_row=min(ws.max_row, 200), max_col=min(ws.max_column, 60)):
-        for cell in row:
-            text = _label_key(cell.value)
-            if "这些结果均满足" in text or "theseresult" in text and "meetall" in text:
-                overall.append(cell)
-            for name, options in aliases.items():
-                if any(option in text for option in options):
-                    if name in labels:
-                        return None, []
-                    labels[name] = cell
-    if len(overall) != 1 or any(name not in labels for name in aliases):
-        return None, []
-    anchor = overall[0]
-    touched = [(anchor.row, anchor.column)]
-    for row in ws.iter_rows(min_row=anchor.row, max_row=anchor.row + 1, min_col=anchor.column, max_col=min(ws.max_column, anchor.column + 15)):
-        for cell in row:
-            text = re.sub(r"^[☑☒✓✔√□☐\s]+", "", str(cell.value or "")).strip().casefold()
-            option = "yes" if text in {"是", "yes", "是yes"} else "no" if text in {"否", "no", "否no"} else None
-            if option is not None:
-                if option in labels:
-                    return None, touched
-                labels[option] = cell
-    if "yes" not in labels or max(cell.row for cell in labels.values()) - min(cell.row for cell in labels.values()) > 20:
-        return None, touched
-    observations: dict[str, list[bool]] = {name: [] for name in labels}
-    for name, cell in labels.items():
-        touched.append((cell.row, cell.column))
-        marks = re.findall(r"[☑☒✓✔√□☐]", str(cell.value or ""))
-        if len(marks) == 1:
-            observations[name].append(marks[0] not in "□☐")
-    for number, column, checked in controls:
-        candidates = []
-        for name, cell in labels.items():
-            top, left, bottom, right = view.span(cell.row, cell.column)
-            row_distance = max(top - number, number - bottom, 0)
-            col_distance = max(left - column, column - right, 0)
-            if row_distance <= 1 and col_distance <= 3:
-                candidates.append((row_distance * 10 + col_distance, name))
-        if not candidates:
-            continue
-        best = min(distance for distance, _ in candidates)
-        owners = [name for distance, name in candidates if distance == best]
-        if len(owners) == 1:
-            touched.append((number, column))
-            observations[owners[0]].append(checked)
-    values = [set(observations[name]) for name in required]
-    if any(value == {False} for value in values):
-        return False, touched
-    return (True if all(value == {True} for value in values) else None), touched
-
-
-def _approval_date(view: PswView, disposition_row: int) -> tuple[date | str | None, tuple[int, int] | None]:
-    ws = view.ws
-    candidates: list[tuple[str, tuple[int, int]]] = []
-    seen: set[tuple[int, int]] = set()
-    row_min, row_max = max(1, disposition_row), min(ws.max_row, disposition_row + 8)
-    col_min = max(10, ws.max_column - 10)
-
-    def push(pos: tuple[int, int]) -> None:
-        if pos not in seen:
-            seen.add(pos)
-            candidates.append((view.text(*pos), pos))
-
-    label = view.find((("日期",), ("date",)), row_max=row_max, col_max=ws.max_column)
-    if label is not None and label[0] >= row_min and label[1] >= col_min:
-        right = view.right(label[0], label[1], reach=8)
-        if right is not None:
-            push(right)
-        for row in range(label[0], min(ws.max_row, label[0] + 2) + 1):
-            for col in range(max(1, label[1] - 1), min(ws.max_column, label[1] + 8) + 1):
-                if (row == label[0] and col <= label[1]) or not view.filled(row, col):
-                    continue
-                push((row, col))
-    for row in range(row_min, row_max + 1):
-        for col in range(col_min, ws.max_column + 1):
-            if view.filled(row, col) and view.span(row, col)[:2] == (row, col):
-                push((row, col))
-    invalid = False
-    for value, position in candidates:
-        parsed = _parse_psw_date(value)
-        if isinstance(parsed, date):
-            return parsed, position
-        invalid = invalid or parsed == "invalid"
-    return ("invalid" if invalid else None), None
-
-
-def _parse_psw_date(value: object) -> date | str | None:
-    parsed = normalize_excel_date(value)
-    if parsed is not None:
-        return parsed
-    text = str(value or "").replace("\n", "").replace("\r", "").strip()
-    if not text:
-        return None
-    invalid = False
-    for pattern in (r"(20\d{2})\D{0,3}(1[0-2]|0?[1-9])\D{0,3}(3[01]|[12]\d|0?[1-9])", r"(20\d{2})[./-](1[0-2]|0?[1-9])[./-](3[01]|[12]\d|0?[1-9])"):
-        match = re.search(pattern, text)
-        if not match:
-            continue
-        year, month, day = (int(group) for group in match.groups())
+    if doc.path.suffix.lower() != ".pdf":
+        return from_form()
+    if rule_no == 7:
         try:
-            return datetime(year, month, day).date()
-        except ValueError:
-            invalid = True
-    return "invalid" if invalid else None
-
-
-def _disposition_guard(ledger: Ledger, view: PswView, doc: Original, quotes: Sequence[str]) -> tuple[str, list[EvidenceSource], int | None] | None:
-    """The shared first steps of rules 8-10; ``None`` when the disposition itself already decided the clause."""
-    kind, checks, row = _disposition(view, doc)
-    cited = [view.source(r, c) for r, c in dict.fromkeys(checks)]
-    if kind == "missing_field":
-        ledger.violate("disposition", "须有“认可情况”字段", "未找到“认可情况”字段", view.carrier.fallback_source(), quotes=quotes)
-        return None
-    if kind == "invalid_selection":
-        ledger.violate("selection", "“认可情况”须有且仅有一个选项被勾选", "“认可情况”需且仅需勾选一个选项", *(cited or [view.carrier.fallback_source()]), quotes=quotes)
-        return None
-    if kind == "unknown":
-        ledger.gap("option", "“认可情况”的勾选项", "无法确定控件对应的“认可情况”选项", *cited)
-        return None
-    return kind, cited, row
-
-
-def _psw_native_8(doc: Original, rule_text: str) -> Proof:
-    quotes = ("“认可情况”字段是否有且仅有一个选项被勾选", "“批准”选项被勾选时", "“认可情况”")
-
-    def body(ledger: Ledger, view: PswView) -> None:
-        guard = _disposition_guard(ledger, view, doc, quotes)
-        if guard is None:
-            return
-        kind, cited, _row = guard
-        if kind != "approved":
-            ledger.witness(*cited)
-            return
-        decided, touched = _submission_results(view, view.controls(doc))
-        extra = [view.source(r, c) for r, c in dict.fromkeys(touched)]
-        if decided is True:
-            ledger.witness(*cited, *extra)
-        elif decided is None:
-            ledger.gap("results", "“提交结果”的勾选", "无法将提交结果的全部选项与各自的勾选状态绑定", *cited, *extra)
+            structured = from_form()
+        except UnreadableOriginal:
+            pass
         else:
-            ledger.violate("results", "“批准”时“提交结果”各项及“是”均须勾选", "“批准”状态下提交结果勾选不完整", *cited, *extra, quotes=quotes)
-
-    return _psw_structural(doc, rule_text, body, "“认可情况”勾选符合要求")
-
-
-def _psw_native_9(doc: Original, rule_text: str, *, today: date | None = None) -> Proof:
-    quotes = ("继续识别文件右下角日期和当前日期是否在3个月之内", "“条件批准”")
-
-    def body(ledger: Ledger, view: PswView) -> None:
-        guard = _disposition_guard(ledger, view, doc, quotes)
-        if guard is None:
-            return
-        kind, cited, row = guard
-        if kind != "conditional" or row is None:
-            ledger.witness(*cited)
-            return
-        found, position = _approval_date(view, row)
-        located = [view.source(*position)] if position is not None else []
-        if found is None:
-            ledger.gap("date", "条件批准日期", "无法识别条件批准日期", *cited)
-        elif not isinstance(found, date):
-            ledger.violate("date", "条件批准日期须为有效日期", "无法识别条件批准日期：日期无效", *cited, *located, quotes=quotes)
-        else:
-            delta = ((today or datetime.now().date()) - found).days
-            if 0 <= delta <= 92:
-                ledger.witness(*cited, *located)
-            else:
-                ledger.violate("date", "条件批准日期须在3个月之内", f"条件批准日期{found.isoformat()}超出3个月", *cited, *located, quotes=quotes)
-
-    return _psw_structural(doc, rule_text, body, "条件批准日期在3个月之内")
-
-
-def _psw_native_10(doc: Original, rule_text: str) -> Proof:
-    quotes = ("补充评论内容须不为空", "“条件批准”")
-
-    def body(ledger: Ledger, view: PswView) -> None:
-        guard = _disposition_guard(ledger, view, doc, quotes)
-        if guard is None:
-            return
-        kind, cited, _row = guard
-        if kind != "conditional":
-            ledger.witness(*cited)
-            return
-        facts, scope = view.carrier.bind_fields(view.ws, {"补充评论": FieldBindSpec(("补充评论", "comments"), directions=("right",), max_offset=20)}, max_rows=120, max_cols=45)
-        fact = facts["补充评论"]
-        ledger.scope(scope)
-        if isinstance(fact, Unread):
-            ledger.unread("comments", "补充评论", fact)
-        elif isinstance(fact, MissingSlot):
-            ledger.violate("comments", "条件批准须填写补充评论", "条件批准需填写补充评论", *cited, *fact.searched.searched_sources, quotes=quotes, scope=fact.searched)
-        elif psw_flat(fact.raw) in _PSW_EMPTY:
-            ledger.violate("comments", "条件批准须填写补充评论", "条件批准需填写补充评论", *cited, fact.source, quotes=quotes, scope=scope)
-        else:
-            ledger.witness(*cited, fact.source)
-
-    return _psw_structural(doc, rule_text, body, "条件批准时补充评论不为空")
-
-
-# ── L17:3 / 5 印章与签字（原件图像事实）──────────────────────────────────────────────────────────
-
-
-def _native_signature(view: PswView, region: str | None = None) -> tuple[bool | None, list[tuple[int, int]]]:
-    """Whether the signature field holds written content in its own cells (a printed name or ``/`` is not a signature)."""
-    ws = view.ws
-    region = region or _field_region(ws, _SIGNATURE_LABELS, _SIGNATURE_STOPS)
-    if region is None:
-        return None, []
-    values = []
-    unknown = False
-    cells: list[tuple[int, int]] = []
-    for row in ws[region]:
-        for cell in row:
-            cells.append((cell.row, cell.column))
-            if cell.data_type == "e":
-                unknown = True
-                continue
-            text = _compact_psw(cell.value)
-            for label in _SIGNATURE_LABELS:
-                if text.startswith(_compact_psw(label)):
-                    text = text.removeprefix(_compact_psw(label))
-            if text and text not in {"/", "na", "n/a", "none", "nan"} and re.fullmatch(r"[_\-—.]+", text) is None:
-                values.append(text)
-    return (None if unknown else bool(values)), cells
-
-
-def _compact_psw(value: object) -> str:
-    return re.sub(r"[\s:：()（）]", "", str(value or "")).casefold()
-
-
-def _kinds(sources: Iterable[EvidenceSource]) -> str:
-    kinds = {source.kind for source in sources}
-    return "both" if len(kinds) == 2 else next(iter(kinds), "none")
-
-
-def _with_evidence(proof: Proof, doc: Original, rule_no: int, *, prepared: str, strategies: Sequence[str] = (), diagnostics: Sequence[EvidenceDiagnostic] = ()) -> PreparedProof:
-    """Attach this clause's evidence provenance to a proof; the cited sources stay the proof's own."""
-    body = proof.proof if isinstance(proof, PreparedProof) else proof
-    previous = proof.evidence if isinstance(proof, PreparedProof) and proof.evidence is not None else None
-    sources = body.cited_sources()
-    suffix = doc.path.suffix.lower().lstrip(".")
-    fmt: Any = suffix if suffix in {"xlsx", "xls", "xlsm", "pdf", "docx"} else "xlsx"
-    evidence = AuditEvidence(
-        required=required_psw_evidence(rule_no),
-        used=cast(Any, _kinds(sources)),
-        source_format=fmt,
-        prepared_format=cast(Any, prepared),
-        conversion_strategies=tuple(strategies) or (previous.conversion_strategies if previous is not None else ()),
-        sources=sources,
-        diagnostics=(*(previous.diagnostics if previous is not None else ()), *diagnostics),
-    )
-    return PreparedProof(proof=body, evidence=evidence)
-
-
-def _excel_visual(doc: Original, view: PswView, rule_no: int, audit: AuditInput) -> tuple[PswDecision, list[EvidenceSource]]:
-    """Stamp and signature facts of an Excel original: native cells where they decide, the rendered region otherwise."""
-    from documents.excel.visual import has_region_graphics, renderable_xlsx
-
-    original = doc.content
-    normalized = renderable_xlsx(original)
-    facts: dict[str, Any] = dict.fromkeys(PSW_RULE_FIELDS[rule_no])
-    sources: list[EvidenceSource] = []
-    cache = cast(dict[Any, Any], doc.read_cache)
-
-    def witness(locator: Any, excerpt: str, *, visual: bool = False) -> None:
-        source = evidence_source(locator.get("file_version_id") or audit.audit_id, locator, excerpt, visual=visual)
-        if source.kind == "structure" and isinstance(source.locator, ExcelRange):
-            source = source.model_copy(update={"excerpt": ""})  # a region note is the reader's wording, not the cells' text
-        if source not in sources:
-            sources.append(source)
-
-    def read(target: Worksheet, labels: tuple[str, ...], stops: tuple[str, ...], fields: dict[str, str], *, signature: bool = False) -> dict[str, object]:
-        region = _field_region(target, labels, stops, block=not signature)
-        if not normalized.startswith(b"PK"):
-            return dict.fromkeys(fields)
-        if region is None:
-            if has_region_graphics(normalized, sheet_name=target.title, cell_range=None):
-                return observe_excel_region(audit, target, None, fields, (*labels, *_SIGNATURE_LABELS), cache=cache, witness=witness, whole_field=True)
-            region = f"A1:{get_column_letter(target.max_column)}{target.max_row}"
-            if signature:
-                return dict.fromkeys(fields)
-        if has_region_graphics(normalized, sheet_name=target.title, cell_range=region):
-            return observe_excel_region(audit, target, region, fields, labels, cache=cache, witness=witness, whole_field=True)
-        locator = {
-            "kind": "xlsx_field",
-            "sheet": target.title,
-            "cell_range": region,
-            "file_version_id": str((audit.file_metadata or {}).get("file_version_id") or audit.audit_id),
-        }
-        if signature:
-            value, cells = _native_signature(PswView(view.carrier, target, view.merges), region)
-            excerpt = "；".join(str(target.cell(row, col).value) for row, col in cells if target.cell(row, col).value not in (None, ""))
-        else:
-            value, excerpt = False, "完整区域未包含图形印章对象"
-        witness(locator, excerpt)
-        return dict.fromkeys(fields, value)
-
-    sheet = view.ws
-    if rule_no == 5:
-        fields = {"authorized_signature_present": PSW_RULE_FIELDS[5]["authorized_signature_present"]}
-        facts.update(read(sheet, _SIGNATURE_LABELS, _SIGNATURE_STOPS, fields, signature=True))
-        if facts["authorized_signature_present"] is False:
-            return evaluate_psw_observation(rule_no, facts), sources
-    stamp_fields = {field: text for field, text in PSW_RULE_FIELDS[rule_no].items() if field in {"psw_stamp_present", "psw_stamp_ends_with_company"}}
-    facts.update(read(sheet, _STAMP_LABELS, _STAMP_STOPS, stamp_fields))
-    decision = evaluate_psw_observation(rule_no, facts)
-    if rule_no == 3 and decision.status == "UNABLE":
-        declarations, _scope = view.carrier.select_sheets(include=("部门章授权声明",))
-        visible = [item for item in declarations if item.sheet_state == "visible"]
-        facts["authorization_table_present"] = bool(visible)
-        if len(visible) == 1:
-            facts.update(read(visible[0], _STAMP_LABELS, (), {"authorization_company_stamp_present": PSW_RULE_FIELDS[3]["authorization_company_stamp_present"]}))
-        decision = evaluate_psw_observation(rule_no, facts)
-    return decision, sources
-
-
-def _excel_visual_rule(doc: Original, batch: GroupContextInput | None, rule_no: int, rule_text: str, quotes: Sequence[str], requirement: str) -> Proof:
-    def body(ledger: Ledger, view: PswView) -> None:
-        decision, sources = _excel_visual(doc, view, rule_no, psw_audit_input(doc, batch))
-        _settle(ledger, f"rule-{rule_no}", requirement, decision.status, decision.reason, sources, quotes=quotes, label=_RULE_LABELS[rule_no])
-
-    proof = _psw_structural(doc, rule_text, body, requirement)
-    return _with_evidence(
-        proof,
-        doc,
-        rule_no,
-        prepared="png" if any(source.kind == "visual" for source in cast(Any, proof.proof if isinstance(proof, PreparedProof) else proof).cited_sources()) else doc.path.suffix.lower().lstrip("."),
-    )
-
-
-_NO_GRAPHICS = {"psw_stamp_ends_with_company": False, "authorization_table_present": False, "authorization_company_stamp_present": False, "psw_stamp_present": False}
-
-
-def _docx_visual_facts(view: PswView, version: str) -> tuple[dict[str, object], list[tuple[str, EvidenceSource]], list[tuple[int, int]]]:
-    docx_map = view.carrier.docx_map
-    assert docx_map is not None
-    facts, observed = read_psw_word_images(docx_map, version)
-    signature, cells = _native_signature(view)
-    native_cells: list[tuple[int, int]] = []
-    if signature is True:
-        facts["authorized_signature_present"] = True
-        native_cells = cells
-    return facts, observed, native_cells
-
-
-def _docx_visual_rule(doc: Original, batch: GroupContextInput | None, rule_no: int, rule_text: str, quotes: Sequence[str], requirement: str) -> Proof:
-    with open_psw(doc) as (carrier, view):
-        ledger = Ledger(carrier, rule_text)
-        if carrier.issue is not None or view.sheet is None or carrier.docx_map is None:
-            reason = carrier.issue.reason if carrier.issue is not None else "DOCX 未找到零件提交保证书主表"
-            ledger.gap(f"rule-{rule_no}", _RULE_LABELS[rule_no], reason + "，无法定位视觉证据", carrier.fallback_source())
-            ledger.diagnostics.append(EvidenceDiagnostic(code="psw.structure.insufficient", stage="structure", severity="warning", message="DOCX 结构不足，无法定位 PSW 视觉证据。"))
-            return ledger.finish("")
-        docx_map = carrier.docx_map
-        audit = psw_audit_input(doc, batch)
-        if not docx_map.images:
-            word = docx_map.document
-            if not any(item.kind in {"embedded_image", "drawing"} for item in word.visual_evidence) and _no_opaque_docx_graphics(str(doc.path)):
-                decision = evaluate_psw_observation(rule_no, _NO_GRAPHICS)
-                _settle(
-                    ledger,
-                    f"rule-{rule_no}",
-                    requirement,
-                    decision.status,
-                    decision.reason,
-                    [evidence_source(doc.file_version_id, FileSpan(), "完整原件未包含图形、绘图或内嵌图片。")],
-                    quotes=quotes,
-                    label=_RULE_LABELS[rule_no],
-                )
-            else:
-                ledger.gap(f"rule-{rule_no}", _RULE_LABELS[rule_no], "未找到可验证的印章或签字事实，请核对原件")
-                ledger.diagnostics.append(EvidenceDiagnostic(code="psw.visual.missing", stage="visual", severity="warning", message="DOCX 未找到可验证的内嵌视觉证据；缺少证据不证明缺少印章或签字。"))
-            return ledger.finish("")
-        cache = cast(dict[Any, Any], doc.read_cache)
-        key = ("psw-docx-visual",)
-        if key not in cache:
-            try:
-                cache[key] = _docx_visual_facts(view, audit.audit_id)
-            except Exception as exc:
-                cache[key] = exc
-        cached = cache[key]
-        if isinstance(cached, Exception):
-            return _visual_failure(ledger, cached, rule_no)
-        facts, observed, native_cells = cached
-        located = [source for field, source in observed if field in PSW_RULE_FIELDS[rule_no]]
-        if rule_no == 5:
-            located.extend(view.source(row, col) for row, col in native_cells)
-        decision = evaluate_psw_observation(rule_no, facts)
-        _settle(ledger, f"rule-{rule_no}", requirement, decision.status, decision.reason, located, quotes=quotes, label=_RULE_LABELS[rule_no])
-        if decision.status == "UNABLE":
-            ledger.diagnostics.append(EvidenceDiagnostic(code="psw.visual.unconfirmed", stage="visual", severity="warning", message="原件视觉事实尚不能确认，请核对原件。"))
-        return ledger.finish(requirement)
-
-
-def _classify_visual_error(error: Exception) -> tuple[str, str]:
-    from documents.model_access import ModelUnavailable
-
-    if isinstance(error, VisualFactsUnavailable):
-        return "UNABLE", str(error)
-    if getattr(error, "status", None) == "UNABLE":
-        return "UNABLE", str(getattr(error, "message", error))
-    if isinstance(error, ModelUnavailable) and error.code in ModelUnavailable.UNGRANTED:
-        return "UNABLE", "当前没有可用的模型，所需原件事实尚未核实。"
-    if isinstance(error, ModelUnavailable):
-        return "ERR", "原件模型请求失败或结果尚未确认，尚未取得业务结论。"
-    return "ERR", "原件读取或检查执行失败，尚未取得业务结论。"
-
-
-def _visual_failure(ledger: Ledger, error: Exception, rule_no: int) -> Proof:
-    """An unavailable model or unreadable image leaves the fact open; any other failure is an execution error."""
-    err_status, err_reason = _classify_visual_error(error)
-    if err_status == "UNABLE":
-        ledger.gap(f"rule-{rule_no}", _RULE_LABELS[rule_no], err_reason)
-        ledger.diagnostics.append(EvidenceDiagnostic(code="psw.visual.unconfirmed", stage="visual", severity="warning", message="原件视觉事实尚不能确认，请核对原件。"))
-        return ledger.finish("")
-    raise UnreadableOriginal(err_reason, None) from error
-
-
-# ── 原页事实（PDF）─────────────────────────────────────────────────────────────────────────────────
-
-_DATE_MISSING_UNABLE = "条件批准日期为空或无法识别，无法判断；请核对原件。"
-
-
-def _pdf_fact_rule(doc: Original, batch: GroupContextInput | None, rule_no: int, rule_text: str, quotes: Sequence[str], requirement: str) -> Proof:
-    audit = psw_audit_input(doc, batch)
-    observations: list[tuple[dict[str, Any], str, bool]] = []
-
-    def witness(locator: dict[str, object], excerpt: str, *, visual: bool = False) -> None:
-        if locator.get("fact") and locator["fact"] not in {*PSW_RULE_FIELDS[rule_no], "psw_reference_content"}:
-            return
-        observations.append((locator, excerpt, visual))
-
-    cache = cast(dict[Any, Any], doc.read_cache)
-    diagnostics: list[EvidenceDiagnostic] = []
-    failure: Exception | None = None
-    status: str
-    try:
-        status, reason = psw_scope.evaluate_psw_pdf_rule(audit, rule_no, witness, cache)
-    except VisualFactsUnavailable:
-        status, reason = evaluate_psw_observation(rule_no, {})
-    except Exception as exc:
-        failure, status, reason = exc, "ERR", ""
-    cited, located = _original_pdf_sources(audit, observations)
-    diagnostics.extend(located)
-    if failure is not None:
-        err_status, err_reason = _classify_visual_error(failure)
-        if err_status != "UNABLE":
-            raise UnreadableOriginal(err_reason, None) from failure
-        status, reason = "UNABLE", err_reason
-    if rule_no == 9 and status == "NG" and reason == DATE_MISSING_NG:
-        status, reason = "UNABLE", _DATE_MISSING_UNABLE
-    if status in {"PASS", "NG"} and (not cited or any(item.blocks_pass for item in diagnostics)):
-        status, reason = "UNABLE", "未能定位作出判定所需的原件事实"
-    if status == "UNABLE":
-        diagnostics.append(EvidenceDiagnostic(code="psw.visual.fact_unconfirmed", stage="visual", severity="warning", message="原生或OCR模型证据未能确认所需事实，请核对原件。"))
-    if status == "PASS":
-        proof = ClauseProof(outcomes=(Met(witnesses=cited, summary=requirement),), scope=ReadScope(total=1, checked=1, searched_sources=cited))
-    elif status == "NG":
-        scope = ReadScope(total=1, checked=1, searched_sources=cited)
-        defect = ScopeDefect(point_id=f"rule-{rule_no}", requirement=requirement, observation=reason, rule_quote=quote_clause(rule_text, *quotes), scope=scope, sources=cited)
-        proof = ClauseProof(outcomes=(Violated(defect=defect),), scope=scope)
-    else:
-        proof = _open_pdf_proof(rule_no, reason, cited)
-    visual = any(item[2] for item in observations)
-    strategies = ("native_pdf", "ocr_llm") if visual else ("native_pdf",)
-    return _with_evidence(proof, doc, rule_no, prepared="pdf", strategies=strategies, diagnostics=diagnostics)
-
-
-def _open_pdf_proof(rule_no: int, reason: str, sources: Sequence[EvidenceSource]) -> ClauseProof:
-    gap = UnreadGap(point_id=f"rule-{rule_no}", scope_label=_RULE_LABELS[rule_no], reason=reason, sources=tuple(sources))
-    return ClauseProof(outcomes=(Undetermined(gap=gap),))
-
-
-# ── L17 分派 ───────────────────────────────────────────────────────────────────────────────────────
-
-
-def _is(doc: Original, suffix: str) -> bool:
-    return doc.path.suffix.lower() == suffix
+            if (structured.proof if isinstance(structured, PreparedProof) else structured).status == "PASS":
+                return structured
+    return prove_pdf(doc, audit, rule_no, rule_text=rule_text, date_policy="written_ymd", signature_image_only=False, today=today)
 
 
 def psw_rule_3(doc: Original, batch: GroupContextInput | None, rule_text: str) -> Proof:
-    quotes = ("如果印章中文字的最后两个字为“公司”，则直接通过", "“部门章授权声明”表格中有公司章则通过", "印章")
-    requirement = "保证书印章文字最后两字为“公司”，或有盖有公司章的“部门章授权声明”"
-    if _is(doc, ".pdf"):
-        return _pdf_fact_rule(doc, batch, 3, rule_text, quotes, requirement)
-    if _is(doc, ".docx"):
-        return _docx_visual_rule(doc, batch, 3, rule_text, quotes, requirement)
-    return _excel_visual_rule(doc, batch, 3, rule_text, quotes, requirement)
+    return _visual_or_form(doc, batch, 3, rule_text)
 
 
 def psw_rule_5(doc: Original, batch: GroupContextInput | None, rule_text: str) -> Proof:
-    quotes = ("“经授权的供方代表签字”和“盖章”缺一不可", "盖章")
-    requirement = "“经授权的供方代表签字”和“盖章”均须提供"
-    if _is(doc, ".pdf"):
-        return _pdf_fact_rule(doc, batch, 5, rule_text, quotes, requirement)
-    if _is(doc, ".docx"):
-        return _docx_visual_rule(doc, batch, 5, rule_text, quotes, requirement)
-    return _excel_visual_rule(doc, batch, 5, rule_text, quotes, requirement)
+    return _visual_or_form(doc, batch, 5, rule_text)
 
 
 def psw_rule_7(doc: Original, batch: GroupContextInput | None, rule_text: str) -> Proof:
-    if not _is(doc, ".pdf"):
-        return _psw_structural_7(doc, batch, rule_text)
-    try:
-        structured: Proof | None = _psw_structural_7(doc, batch, rule_text)
-    except UnreadableOriginal:
-        structured = None
-    if structured is not None and (structured.proof if isinstance(structured, PreparedProof) else structured).status == "PASS":
-        return structured
-    quotes = ("“提交原因”区域的选项至少有一个选项被选中", "“其他-请在下方说明”下的内容不为空")
-    return _pdf_fact_rule(doc, batch, 7, rule_text, quotes, "“提交原因”区域至少一个选项被选中，或“其他”说明不为空")
-
-
-def _fact_or_native(doc: Original, batch: GroupContextInput | None, rule_no: int, rule_text: str, native: Callable[[], Proof], quotes: Sequence[str], requirement: str) -> Proof:
-    return _pdf_fact_rule(doc, batch, rule_no, rule_text, quotes, requirement) if _is(doc, ".pdf") else native()
+    return _visual_or_form(doc, batch, 7, rule_text)
 
 
 def psw_rule_8(doc: Original, batch: GroupContextInput | None, rule_text: str) -> Proof:
-    quotes = ("“认可情况”字段是否有且仅有一个选项被勾选", "“认可情况”")
-    return _fact_or_native(doc, batch, 8, rule_text, lambda: _psw_native_8(doc, rule_text), quotes, "“认可情况”须有且仅有一个选项被勾选，“批准”时提交结果须全部勾选")
+    return _visual_or_form(doc, batch, 8, rule_text)
 
 
 def psw_rule_9(doc: Original, batch: GroupContextInput | None, rule_text: str, *, today: date | None = None) -> Proof:
-    quotes = ("继续识别文件右下角日期和当前日期是否在3个月之内", "“条件批准”")
-    return _fact_or_native(doc, batch, 9, rule_text, lambda: _psw_native_9(doc, rule_text, today=today), quotes, "条件批准时，文件右下角日期须在3个月之内")
+    return _visual_or_form(doc, batch, 9, rule_text, today=today)
 
 
 def psw_rule_10(doc: Original, batch: GroupContextInput | None, rule_text: str) -> Proof:
-    quotes = ("补充评论内容须不为空", "“条件批准”")
-    return _fact_or_native(doc, batch, 10, rule_text, lambda: _psw_native_10(doc, rule_text), quotes, "条件批准时，补充评论内容须不为空")
+    return _visual_or_form(doc, batch, 10, rule_text)
 
 
 def psw_key_fields(doc: Original) -> dict[str, str]:

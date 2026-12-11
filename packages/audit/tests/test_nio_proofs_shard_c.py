@@ -304,3 +304,23 @@ def test_registered_score_clause_recomputes_the_same_row_and_frozen_extremum(cha
     failed = _verify(identifier, chain, "NG")
     assert failed.proof_points()[0].source.locator == point.locator
     assert ("最大值" if identifier == "N02:4" else "最小值") in failed.derive_reason()
+
+
+def test_pfmea_score_reads_the_visible_merged_value_on_its_own_record(chain):
+    from audit.proofs import TargetDefect
+    from openpyxl import load_workbook
+
+    originals, batch = chain
+    old = originals["N02"]
+    book = load_workbook(old.path)
+    sheet = book.active
+    sheet.merge_cells("G10:G11")
+    sheet["G10"] = 6
+    book.save(old.path)
+    book.close()
+    originals["N02"] = Original(old.file_version_id, old.path)
+    # The selected record contains the detection measures in F11 and displays the score from G10:G11.
+    proof = _verify("N02:5", chain, "PASS", batch=batch)
+    checks = [c for c in proof.target_checks if c.locator.cell == "G11"]
+    assert len(checks) == 2 and any(c.expect.kind == "in_bounds" for c in checks)
+    assert all(point.source.locator.cell != "G11" for point in proof.proof_points() if isinstance(point, TargetDefect))
