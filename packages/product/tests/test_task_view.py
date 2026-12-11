@@ -786,3 +786,33 @@ def test_a_finished_audit_whose_reports_are_still_being_made_is_summarizing():
     # Once the reports are made the task is over; a failed round never shows the summary.
     assert "run" not in task_round_view(task_input(), checked_round(), {"version-a": {"state": "ready"}})
     assert "run" not in task_round_view(task_input(), frozen_round("failed"), reports)
+
+
+def test_public_finding_strips_schema_v2_proof_operands_and_redacts_hidden_cross_file_values():
+    from product.store.task_view import public_finding
+
+    target_src = {"file_version_id": "target", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "B2"}, "excerpt": "P-02", "filename": "target.xlsx", "role": "target"}
+    auth_src = {"file_version_id": "reference", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "B2"}, "excerpt": "P-01", "filename": "ref.xlsx", "role": "reference"}
+    finding = {
+        "item_key": "target:rule:L02:1",
+        "status": "NG",
+        "suggestions": "零件号实际为「P-02」，应与图纸的值「P-01」一致。",
+        "locator": {
+            "kind": "file_version",
+            "file_version_id": "target",
+            "rule_item_id": "L02:1",
+            "semantic": {
+                "rule_version_id": "rev-1",
+                "clause_id": "L02:1",
+                "rule_text": "结果必须填写有效值。",
+                "sources": [target_src, auth_src],
+                "diagnostic_schema_version": "2",
+                "clause_proof": {"outcomes": []},
+                "proof_points": [{"point_id": "part", "authority_value": "P-01"}],
+            },
+        },
+    }
+    narrow = public_finding(finding, {"target"}, full_round=False)
+    narrow_sem = narrow["locator"]["semantic"]
+    assert "clause_proof" not in narrow_sem and "proof_points" not in narrow_sem
+    assert "P-01" not in str(narrow)
