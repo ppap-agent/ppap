@@ -1,6 +1,7 @@
 """Control-plan stage, required fields and cross-file comparisons."""
 
 import re
+from collections.abc import Iterable
 
 from audit.checker_lib.nio.proof_shard_c import (
     CP_FIELDS,
@@ -20,7 +21,6 @@ from audit.checker_lib.nio.proof_shard_c import (
     Proof,
     Rows,
     cell,
-    contains_match,
     cp_detail,
     cp_header_locations,
     cp_header_value,
@@ -51,9 +51,10 @@ from audit.checker_lib.nio.proof_shard_c import (
 from audit.clauses import Original, PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.models import EvidenceSource, ExcelCell, PdfCell, PdfPage, WordCell
-from audit.proofs import ClauseProof
+from audit.proofs import ClauseProof, RelationCriterion, ValueComparison, Violated
 from audit.tools.audit_ir import Read, Unread
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, unique_point_id, violated_conflict
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, unique_point_id
+from audit.tools.compare import contains_match, normalized_text_key
 
 _CONDITIONAL_SPECIAL = {"关键特殊特性", "重要特殊特性", "[G]", "[Z]", "[SC]", "[CC]", "SC", "CC"}
 _SPECIAL_MARK = re.compile(r"\b(CC|SC|KPC|KCC)\b|[★☆◇◆●]", re.IGNORECASE)
@@ -64,6 +65,7 @@ _MEASURES = {
     "legacy_prevention_control": "预防控制",
     "legacy_detection_control": "探测措施",
 }
+_SCL_COMPARISON = RelationCriterion(left_role="控制计划", right_role="特殊特性清单", target_side="left", comparison=ValueComparison.NORMALIZED_CONTAINMENT)
 _SCL_MEASURES = (
     ("measurement_technique", "control_method", "评价测量技术与控制方法"),
     ("sample_size", "sample_size", "数量与样本数"),
@@ -263,8 +265,8 @@ def _pfmea_comparison(proof: Proof, batch: GroupContextInput, *, measures: bool)
             proof.miss("缺少PFMEA，请补充" if pfmea_ws is None else "缺少控制计划，请补充", file_source(reference))
             return proof.finish()
         aliases = PFMEA_MEASURE_FIELDS if measures else {**CP_PFMEA_FIELDS, "special_char": ["特殊特性", "Special Characteristic"]}
-        pfmea = cross_rows(reference, aliases, ("process_step",))
-        plan = cross_rows(carrier, CP_FIELDS, _OPERATION_FIELDS)
+        pfmea = cross_rows(reference, aliases, ("process_step",), sheets=(pfmea_ws,) if measures and pfmea_ws is not None else None)
+        plan = cross_rows(carrier, CP_FIELDS, _OPERATION_FIELDS, sheets=(plan_ws,) if measures and plan_ws is not None else None)
         valid_pfmea = require_cross_rows(proof, pfmea, "PFMEA", reference)
         valid_plan = require_cross_rows(proof, plan, "控制计划", carrier)
         if not valid_pfmea or not valid_plan:
@@ -324,9 +326,10 @@ def _lists(proof: Proof, batch: GroupContextInput, *, measures: bool) -> ClauseP
         if sheet is None:
             proof.miss("缺少控制计划，请补充")
             return proof.finish()
-        plan = cross_rows(carrier, CP_FIELDS, _OPERATION_FIELDS)
-        if not require_cross_rows(proof, plan, "控制计划", carrier):
-            return proof.finish()
+        plan = cross_rows(carrier, CP_FIELDS, _OPERATION_FIELDS, sheets=(sheet,))
+        if not plan.rows or not measures:
+            if not require_cross_rows(proof, plan, "控制计划", carrier):
+                return proof.finish()
         lists: list[Rows] = []
         for reference in references:
             reference_sheet = scl_sheet(reference)
@@ -349,7 +352,7 @@ def _lists(proof: Proof, batch: GroupContextInput, *, measures: bool) -> ClauseP
                 _compare_scl_measures(proof, plan, lists, entries, {item.file_version_id: item for item in (carrier, *references)})
             else:
                 _compare_scl_characteristics(proof, plan, entries)
-            proof.met(*cross_witnesses(plan, *lists))
+                proof.met(*cross_witnesses(plan, *lists))
         return proof.finish()
 
 
@@ -422,50 +425,68 @@ def _scl_operand(row: LocatedRow, field: str, carriers: dict[str, CarrierWorkboo
     return fact
 
 
+def _unread_feature_keys(rows: Iterable[LocatedRow], classification: str, names: tuple[str, ...], *, eligible: tuple[str, ...] = ()) -> tuple[EvidenceSource, ...]:
+    gaps: list[EvidenceSource] = []
+    for row in rows:
+        category = row.fields.get(classification)
+        if category is None or (not category.unread and (not category.text or eligible and category.text not in eligible)):
+            continue
+        fields = [row.fields[name] for name in names if name in row.fields]
+        if any(field.text or field.unread for field in fields):
+            gaps.extend(field.source for field in (category, *fields) if field.unread)
+    return tuple(dict.fromkeys(gaps))
+
+
 def _compare_scl_measures(proof: Proof, plan: Rows, lists: list[Rows], entries: tuple[tuple[str, LocatedRow], ...], carriers: dict[str, CarrierWorkbook]) -> None:
-    scl_index = {(normalize_key(row.value("char_class")), normalize_key(row.value("char_description"))): row for _, row in entries if row.value("char_description")}
+    plan_key_gaps = _unread_feature_keys(plan.rows, "special_characteristic", ("product", "process"))
+    list_key_gaps = _unread_feature_keys((row for table in lists for row in table.rows), "char_class", ("char_description",), eligible=("产品", "过程"))
+    if plan_key_gaps or list_key_gaps:
+        proof.gap("特性行的分类或名称未能核实", *plan_key_gaps, *list_key_gaps)
+    scl_index: dict[tuple[str, str], list[LocatedRow]] = {}
+    for _, row in entries:
+        name = normalized_text_key(row.value("char_description"))
+        if name:
+            scl_index.setdefault((normalized_text_key(row.value("char_class")), name), []).append(row)
     cp_features = tuple(_plan_features(plan.rows))
-    plan_keys = {(label, normalize_key(name)) for _, label, name, _, _ in cp_features}
-    for key, row in scl_index.items():
-        if key not in plan_keys and not plan.unread:
-            proof.miss(f"特殊特性清单中有特性未在控制计划中体现：{row.value('char_description')}", *row.sources("char_class", "char_description"), *plan.sources)
+    plan_keys = {(label, normalized_text_key(name)) for _, label, name, _, _ in cp_features}
+    for key, rows in scl_index.items():
+        if key not in plan_keys and not plan_key_gaps:
+            for row in rows:
+                proof.miss(f"特殊特性清单中有特性未在控制计划中体现：{row.value('char_description')}", *row.sources("char_class", "char_description"), *plan.sources)
     for role, label, name, _, row in cp_features:
         operands = {field: _scl_operand(row, field, carriers) for field in ("measurement_technique", "sample_size", "frequency", "spec_tolerance")}
         unread = [fact.source for fact in operands.values() if isinstance(fact, Unread) and fact.source is not None]
         populated = any(isinstance(fact, Read) and fact.raw for fact in operands.values())
         if not populated and not unread:
             continue
-        match = scl_index.get((label, normalize_key(name)))
-        if match is None:
+        matches = scl_index.get((label, normalized_text_key(name)))
+        if not matches:
             if not populated:
                 proof.gap("控制计划行是否需要比对尚未确认", *unread)
-            elif not any(table.unread for table in lists):
-                proof.miss(f"控制计划的{label}特性“{name}”在特殊特性清单中未找到对应项", *row.sources(role, "special_characteristic"), *cross_witnesses(*lists))
+            elif not list_key_gaps:
+                proof.miss(f"控制计划的{label}特性“{name}”在特殊特性清单中未找到对应项", *row.sources(role, "special_characteristic"), *(source for table in lists for source in table.sources))
             continue
-        for cp_field, scl_field, field_name in _SCL_MEASURES:
-            left, right = operands[cp_field], _scl_operand(match, scl_field, carriers)
-            if left is None or right is None or (isinstance(left, Read) and not left.raw) or (isinstance(right, Read) and not right.raw):
-                continue
-            if isinstance(left, Unread) or isinstance(right, Unread):
-                proof.gap(f"“{field_name}”的比较值未能核实", *(fact.source for fact in (left, right) if isinstance(fact, Unread) and fact.source is not None))
-            elif contains_match(left.raw, right.raw):
-                proof.met(left.source, right.source)
-            else:
-                proof.outcomes.append(
-                    violated_conflict(
-                        point_id=unique_point_id(proof.points, "conflict"),
-                        field=field_name,
-                        left_role="控制计划",
-                        right_role="特殊特性清单",
-                        left_value=left.raw,
-                        right_value=right.raw,
-                        left_source=left.source,
-                        right_source=right.source,
-                    )
-                )
+        for match in matches:
+            proof.met(*row.sources(role, "special_characteristic"), *match.sources("char_class", "char_description"))
+            for cp_field, scl_field, field_name in _SCL_MEASURES:
+                left, right = operands[cp_field], _scl_operand(match, scl_field, carriers)
+                if left is None or right is None:
+                    continue
+                if blanks := tuple(fact.source for fact in (left, right) if isinstance(fact, Read) and not normalized_text_key(fact.raw)):
+                    proof.met(*blanks, summary="任一方为空的项不比对")
+                    continue
+                if isinstance(left, Unread) or isinstance(right, Unread):
+                    proof.gap(f"“{field_name}”的比较值未能核实", *(fact.source for fact in (left, right) if isinstance(fact, Unread) and fact.source is not None))
+                    continue
+                relation = _SCL_COMPARISON.checkpoint(unique_point_id(proof.points, cp_field), field_name, left=left, right=right)
+                proof.relation_checks.append(relation)
+                if relation.evaluate():
+                    proof.met(left.source, right.source)
+                else:
+                    proof.outcomes.append(Violated(defect=relation.violation()))
 
 
-@clause("N03:10", formats=STANDARD_TABLE_FORMATS)
+@clause("N03:10", formats=STANDARD_TABLE_FORMATS, field_criteria={_SCL_COMPARISON.left_role: _SCL_COMPARISON})
 def clause_10(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     with read_clause(doc, batch, "N03:10", PLAN, "对应特性的评价测量技术、数量和频率须与清单中的控制方法、样本数和频次一致") as proof:
         return _lists(proof, batch, measures=True)

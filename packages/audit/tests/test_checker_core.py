@@ -151,3 +151,42 @@ def test_an_override_without_a_factual_reason_is_an_execution_error(reason):
     assert first["status"] == "ERR" and first.get("severity") is None
     assert first.get("proof") is None
     assert first["diagnostic_points"] == [{"kind": "execution_failed", "point_id": "execution", "sources": []}]
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [("both_registered", "PASS"), ("same_workbook", "PASS"), ("other_comparison", "ERR"), ("reversed_roles", "ERR"), ("reversed_files", "ERR")],
+)
+def test_result_validation_uses_each_frozen_relation_and_its_target_side(case, expected):
+    from audit.checkers.nio.N03.checker import clause_10
+    from audit.checkers.uaes.U01.checker import clause_4
+    from audit.proofs import ValueComparison
+    from audit.tools.audit_ir import Read
+
+    (drawing,) = clause_4.field_criteria.values()
+    (plan,) = clause_10.field_criteria.values()
+    # An embedded drawing and the report may occupy different locations in the same original.
+    figure = _source("file" if case == "same_workbook" else "peer", cell="D7", excerpt="10.0 mm")
+    report = _source("file", cell="B3", excerpt="10 mm")
+    specification = drawing.checkpoint("specification:1", "1号尺寸要求", left=Read(figure.excerpt, figure), right=Read(report.excerpt, report))
+    method = _source("file", cell="H11", excerpt="检具；目视")
+    reference = _source("peer", cell="H3", excerpt="检具")
+    comparison = plan.checkpoint("technique", "控制方法", left=Read(method.excerpt, method), right=Read(reference.excerpt, reference))
+    if case == "other_comparison":
+        # Both numbers occur in the originals. TEXT would accept those shortened values.
+        specification = specification.model_copy(update={"comparison": ValueComparison.TEXT, "left_value": "mm", "right_value": "mm"})
+    elif case == "reversed_roles":
+        comparison = comparison.model_copy(update={"left_role": comparison.right_role, "right_role": comparison.left_role})
+    elif case == "reversed_files":
+        specification = specification.model_copy(update={"left_source": report, "right_source": figure, "left_value": report.excerpt, "right_value": figure.excerpt})
+    proof = ClauseProof(outcomes=(Met(witnesses=(figure, report, method, reference)),), relation_checks=(specification, comparison))
+    row = result(**proof_result_fields(proof, source_format="xlsx", clause_id="first"))
+    originals = {(s.file_version_id, s.locator): s.excerpt for s in (figure, report, method, reference)}
+    checked = validate_results(
+        [row],
+        target=target(),
+        inputs=inputs(),
+        text_reader=lambda version, loc: originals.get((version, loc)),
+        clause_field_criteria={"first": {**clause_4.field_criteria, **clause_10.field_criteria}},
+    )
+    assert next(f["status"] for f in checked["findings"] if f["clause_id"] == "first") == expected

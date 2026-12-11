@@ -634,6 +634,26 @@ def test_sqe_checks_show_only_questions_still_needed_by_the_confirmed_proof():
     assert "负责人是否签字" not in text and "是否有盖章" in text and "批准日期是否完整" in text
 
 
+def test_a_pending_signature_is_one_sqe_decision_at_its_own_original_position():
+    site = cell("trial", "A6")
+    question = {**site, "field": "signature:质量", "prompt": "质量栏是否已签署？", "answer_type": "boolean"}
+    rule = [("TA:1", "工艺、质量签署")]
+    report = bundle(frozen([target("trial", "试装单", rule)], [result("trial", "TA:1", "UNABLE")]), [file_row("trial", "trial.xlsx", "试装单")])
+    check = report["audits"]["trial"]["checks"][0]
+    check["finding"]["locator"]["semantic"]["diagnostic_schema_version"] = "2"
+    check["confirmation"] = {"status": "UNABLE", "fact_questions": [question]}
+    gap = {"point_id": "signature:质量", "action_kind": "reread", "kind": "unread_gap", "instruction": "重读签署栏", "sources": [site]}
+    check["diagnostic_actions"] = [gap]
+    opinion = build_opinion(number=1, customer="UAES", **report)
+    assert [(c.check, c.location) for c in opinion.sheet.checks] == [(question["prompt"], "工作表「CP」A6")]
+
+    # Neither a different point at A6 nor an additional original location is answered by this question.
+    for different in ({"point_id": "date"}, {"sources": [site, cell("trial", "A7")]}, {"sources": [cell("other", "A6")]}):
+        check["diagnostic_actions"] = [{**gap, **different}]
+        opinion = build_opinion(number=1, customer="UAES", **report)
+        assert {c.check for c in opinion.sheet.checks} == {gap["instruction"], question["prompt"]}
+
+
 def test_a_failed_condition_or_two_values_that_disagree_say_each_thing_once():
     stamp, left, right = block("flow", 1), cell("flow", "B2", "A01", sheet="封面"), cell("flow", "B9", "A02", sheet="封面")
     clauses = [("PFD:3", "原件上有可辨识的受控章"), ("PFD:5", "封面与页脚版本一致")]

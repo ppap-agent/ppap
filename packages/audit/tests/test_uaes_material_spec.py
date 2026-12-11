@@ -256,3 +256,34 @@ def test_review_cannot_reopen_a_matching_grade_by_citing_one_readable_operand(sp
     rule = next(rule for rule in preset_rule("UAES", "U10").clauses if rule.id == "MSPEC:1")
     reviewed = ProofChecker.verify_clause_proof(proposed, target_version=specification.name, allowed_versions=set(files), rule_text=rule.text, text_reader=proof_text_reader(files), review_of=baseline)
     assert not reviewed.ok
+
+
+def test_different_grade_and_standard_each_have_their_own_conflict(specification, tmp_path):
+    drawing = tmp_path / "图纸.docx"
+    doc = Document()
+    doc.add_paragraph("牌号：BB")
+    doc.add_paragraph("执行标准：STD 2")
+    doc.save(drawing)
+    result, _ = check(specification, drawing)
+    assert {(p.field, p.left_value, p.right_value) for p in result.proof.proof_points()} == {("材料牌号", "AA", "BB"), ("执行标准", "STD 1", "STD 2")}
+
+
+def test_one_proven_material_conflict_cannot_hide_a_second_counterpart(specification, tmp_path):
+    peers = {}
+    for version, grade in (("drawing", "BB"), ("isir", "CC")):
+        doc = Document()
+        doc.add_paragraph(f"牌号：{grade}")
+        doc.add_paragraph("执行标准：STD 1")
+        peers[version] = tmp_path / f"{version}.docx"
+        doc.save(peers[version])
+    inputs = {kind: [AuditInput(audit_id=key, file_url=str(peers[key]))] for key, kind in (("drawing", "图纸"), ("isir", "ISIR材料报告"))}
+    baseline = verified(required_mark_and_agreement(specification, GroupContextInput(by_doc_type=inputs)), specification, **peers)
+    conflicts = [p for p in baseline.proof_points() if isinstance(p, ConflictDefect)]
+    assert {p.right_value for p in conflicts} == {"BB", "CC"}
+    reduced = baseline.model_copy(update={"outcomes": tuple(o for o in baseline.outcomes if getattr(o, "defect", None) != conflicts[1])})
+    assert reduced.status == "NG"
+    files = {specification.name: specification, **peers}
+    text = next(r.text for r in preset_rule("UAES", "U10").clauses if r.id == "MSPEC:1")
+    for prior in (None, baseline):
+        checked = ProofChecker.verify_clause_proof(reduced, target_version=specification.name, allowed_versions=set(files), rule_text=text, text_reader=proof_text_reader(files), review_of=prior)
+        assert not checked.ok, checked.errors

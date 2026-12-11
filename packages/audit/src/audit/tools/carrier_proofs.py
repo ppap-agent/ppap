@@ -59,6 +59,7 @@ from audit.proofs import (
     NotApplicable,
     PointOutcome,
     ReadScope,
+    RelationCheckpoint,
     RuleGap,
     ScopeDefect,
     SupplyDefect,
@@ -1268,10 +1269,11 @@ def finish_carrier(
     scope: ReadScope | None = None,
     notes: Sequence[str] = (),
     target_checks: Sequence[TargetCheckpoint] = (),
+    relation_checks: Sequence[RelationCheckpoint] = (),
     extra_diagnostics: Sequence[EvidenceDiagnostic] = (),
 ) -> ClauseProof | PreparedProof:
     clean_notes = tuple(n.strip() for n in notes if n and n.strip())
     translated_scope = carrier.translate_scope(scope) if scope is not None else None
-    proof = ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(target_checks), notes=clean_notes, scope=translated_scope)
+    proof = ClauseProof(outcomes=tuple(outcomes), target_checks=tuple(target_checks), relation_checks=tuple(relation_checks), notes=clean_notes, scope=translated_scope)
     prepared = carrier.prepared_evidence(proof, extra_diagnostics=extra_diagnostics)
     return PreparedProof(proof=proof, evidence=prepared) if prepared is not None else proof

@@ -35,6 +35,7 @@ from audit.proofs import (
     NotApplicable,
     ReadScope,
     RelationCheckpoint,
+    RelationCriterion,
     RuleGap,
     ScopeDefect,
     SupplyDefect,
@@ -42,6 +43,7 @@ from audit.proofs import (
     TargetDefect,
     Undetermined,
     UnreadGap,
+    ValueComparison,
     Violated,
     outcome_sources,
 )
@@ -587,6 +589,15 @@ def _field_value(original: str, inline_label: FieldLabel | None) -> str | None:
     return inline_field_value(original, inline_label) if inline_label is not None else original
 
 
+def _relation_operand_matches(comparison: ValueComparison, value: str, source: EvidenceSource, label: FieldLabel | None, originals: Mapping[EvidenceSource, str]) -> bool:
+    # A specification and a containment test both take complete field readings as operands.
+    if label is not None or comparison in (ValueComparison.SPECIFICATION, ValueComparison.NORMALIZED_CONTAINMENT):
+        text = originals.get(source, source.excerpt) if _scalar_location(source.locator) or isinstance(source.locator, WordParagraph) else source.excerpt
+        reading = _field_value(text, label)
+        return reading is not None and reading.strip() == value.strip()
+    return source.kind != "structure" or _contains_excerpt(value, source.excerpt)
+
+
 def _actual_matches_source(point: TargetDefect, original: str | None) -> bool:
     if point.inline_label is not None:
         return _field_value(original if original is not None else point.source.excerpt, point.inline_label) == point.actual.strip()
@@ -876,12 +887,17 @@ class ProofChecker:
         relation_by_id = {relation.point_id: relation for relation in relations}
         if len(relation_by_id) != len(relations):
             errors.append("duplicate_relation_checkpoint")
-        baseline_conflicts = {p.point_id for p in baseline_points if isinstance(p, ConflictDefect)}
+        reported_conflicts = {o.defect.point_id for o in proof.outcomes if isinstance(o, Violated) and isinstance(o.defect, ConflictDefect)}
+        pending_relations = {o.gap.point_id for o in proof.outcomes if isinstance(o, Undetermined)}
+        # An initial read can leave a comparison pending. A confirmed conflict needs its own finding.
+        pending_relations.difference_update(p.point_id for p in baseline_points if isinstance(p, ConflictDefect))
+        accounted_relations = reported_conflicts | pending_relations
         for relation in relations:
-            if (proof.status == "PASS" or proof.status == "UNABLE" and relation.point_id in baseline_conflicts) and relation.evaluate() is not True:
+            matched = relation.evaluate()
+            if matched is not True and (proof.status == "PASS" or relation.point_id not in accounted_relations):
                 errors.append("relation_not_satisfied")
-            for operand, source in ((relation.left_value, relation.left_source), (relation.right_value, relation.right_source)):
-                if source.file_version_id not in allowed_versions or source.kind == "structure" and not _contains_excerpt(operand, source.excerpt):
+            for operand, source, label in relation.operands():
+                if source.file_version_id not in allowed_versions or not _relation_operand_matches(relation.comparison, operand, source, label, originals_by_source):
                     errors.append("relation_operand_mismatch")
         if relations and proof.status == "NA":
             errors.append("mandatory_checkpoint_not_applicable")
@@ -909,6 +925,10 @@ class ProofChecker:
                     errors.append("measurement_formula_bounds_mismatch")
         if field_criteria is not None:
             declarations = {field: value if isinstance(value, tuple) else (value,) for field, value in field_criteria.items()}
+            if any(isinstance(item, RelationCriterion) for values in declarations.values() for item in values):
+                for relation in proof.relation_checks:
+                    if not any(isinstance(item, RelationCriterion) and item.accepts(relation, target_version) for item in declarations.get(relation.left_role, ())):
+                        errors.append("relation_comparison_mismatch")
             declared_checks = [check for check in checks if check.field in declarations or isinstance(check.expect, BoundsCriterion)]
             for check in declared_checks:
                 available = (
@@ -1002,8 +1022,8 @@ class ProofChecker:
                 declared_relation = relation_by_id.get(point.point_id)
                 if (review_of is not None or declared_relation is not None) and (declared_relation is None or not declared_relation.binds(point)):
                     errors.append("relation_checkpoint_mismatch")
-                for value, source in ((point.left_value, point.left_source), (point.right_value, point.right_source)):
-                    if source.kind == "structure" and not _contains_excerpt(value, source.excerpt):
+                for value, source, label in point.operands():
+                    if not _relation_operand_matches(point.comparison, value, source, label, originals_by_source):
                         errors.append("conflict_excerpt_mismatch")
 
         if review_of is not None:

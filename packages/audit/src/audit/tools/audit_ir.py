@@ -1,8 +1,6 @@
 """Source-bound operands for composing audit checks. These types do not make business decisions."""
 
-from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Generic, Literal, TypeAlias, TypeVar
@@ -25,6 +23,7 @@ from audit.proofs import (
     Undetermined,
     Violated,
     bound_value,
+    record_checkpoint,
 )
 from audit.proofs import (
     ReadScope as ReadScope,
@@ -145,23 +144,20 @@ def _bound_check(
 ) -> tuple[TargetCheckpoint, ...]:
     if fact.source is None:
         return ()
-    checks = (
-        TargetCheckpoint(
-            point_id=point_id,
-            field=field,
-            file_version_id=fact.source.file_version_id,
-            locator=fact.source.locator,
-            source_kind=fact.source.kind,
-            inline_label=fact.inline_label if isinstance(fact, Read) else None,
-            rule_quote=rule_quote,
-            expect=expect,
-            merge_scope=merge_scope,
-            unit_sources=(fact.label_source,) if isinstance(expect, BoundsCriterion) and isinstance(fact, Read) and fact.label_source else (),
-        ),
+    check = TargetCheckpoint(
+        point_id=point_id,
+        field=field,
+        file_version_id=fact.source.file_version_id,
+        locator=fact.source.locator,
+        source_kind=fact.source.kind,
+        inline_label=fact.inline_label if isinstance(fact, Read) else None,
+        rule_quote=rule_quote,
+        expect=expect,
+        merge_scope=merge_scope,
+        unit_sources=(fact.label_source,) if isinstance(expect, BoundsCriterion) and isinstance(fact, Read) and fact.label_source else (),
     )
-    if (bound := _BOUND_CHECKS.get()) is not None:
-        bound.update(checks)
-    return checks
+    record_checkpoint(check)
+    return (check,)
 
 
 def _check_read(
@@ -274,20 +270,6 @@ def check_in_bounds(
         require_number=require_number,
     )
     return check_bounds(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
-
-
-_BOUND_CHECKS: ContextVar[set[TargetCheckpoint] | None] = ContextVar("bound_checks", default=None)
-
-
-@contextmanager
-def capture_target_checks(enabled: bool) -> Iterator[set[TargetCheckpoint] | None]:
-    """Read back the locations bound by the frozen clause before its proof is assembled."""
-    bound: set[TargetCheckpoint] | None = set() if enabled else None
-    token = _BOUND_CHECKS.set(bound)
-    try:
-        yield bound
-    finally:
-        _BOUND_CHECKS.reset(token)
 
 
 def check_bounds(fact: RawFact[Any], criterion: BoundsCriterion, *, point_id: str, field: str, rule_quote: str) -> ClauseProof:
