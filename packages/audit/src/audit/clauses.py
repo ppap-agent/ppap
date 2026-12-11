@@ -126,7 +126,16 @@ def read_failure(cause: Exception, *, native: bool = False) -> Verdict:
     return Verdict("ERR", reason, None)
 
 
-CheckResult = Verdict | ClauseProof
+@dataclass(frozen=True)
+class PreparedProof:
+    """A ClauseProof paired with format/conversion receipt metadata from the original reader."""
+
+    proof: ClauseProof
+    evidence: AuditEvidence | None = None
+    priority: str | None = None
+
+
+CheckResult = Verdict | ClauseProof | PreparedProof
 Check = Callable[[Original, GroupContextInput], CheckResult]
 
 
@@ -175,7 +184,16 @@ class Clause:
             fact_evaluation=verdict.fact_evaluation,
         )
 
-    def _proof_result(self, proof: ClauseProof, *, doc: Original, category: str, priority: str, checked_versions: tuple[str, ...]) -> AuditResultItem:
+    def _proof_result(
+        self,
+        proof: ClauseProof,
+        *,
+        doc: Original,
+        category: str,
+        priority: str,
+        checked_versions: tuple[str, ...],
+        prepared_evidence: AuditEvidence | None = None,
+    ) -> AuditResultItem:
         outcomes = tuple(
             Violated(defect=outcome.defect.model_copy(update={"checked_versions": checked_versions}))
             if isinstance(outcome, Violated) and isinstance(outcome.defect, SupplyDefect) and not outcome.defect.checked_versions
@@ -183,13 +201,23 @@ class Clause:
             for outcome in proof.outcomes
         )
         proof = proof.model_copy(update={"outcomes": outcomes})
+        fields = proof_result_fields(proof, source_format=doc.path.suffix.lower().lstrip("."), clause_id=self.identifier)
+        if prepared_evidence is not None:
+            fields["evidence"] = {
+                **fields["evidence"],
+                "required": prepared_evidence.required,
+                "source_format": prepared_evidence.source_format,
+                "prepared_format": prepared_evidence.prepared_format,
+                "conversion_strategies": prepared_evidence.conversion_strategies,
+                "diagnostics": prepared_evidence.diagnostics,
+            }
         return AuditResultItem.model_validate(
             {
                 "clause_id": self.identifier,
                 "classification": category,
                 "item": self.title or category,
                 "priority": priority,
-                **proof_result_fields(proof, source_format=doc.path.suffix.lower().lstrip(".")),
+                **fields,
             }
         )
 
@@ -222,6 +250,15 @@ class Clause:
         except ClauseReadError as exc:
             verdict = Verdict("ERR", str(exc), exc.evidence, scope=exc.scope, priority=exc.priority)
         checked_versions = tuple(sorted(batch.by_audit_id))
+        if isinstance(verdict, PreparedProof):
+            return self._proof_result(
+                verdict.proof,
+                doc=doc,
+                category=category,
+                priority=verdict.priority or priority,
+                checked_versions=checked_versions,
+                prepared_evidence=verdict.evidence,
+            )
         if isinstance(verdict, ClauseProof):
             return self._proof_result(verdict, doc=doc, category=category, priority=priority, checked_versions=checked_versions)
         verdict = replace(
@@ -234,7 +271,7 @@ class Clause:
 
 
 _F = TypeVar("_F")
-Finish = Callable[[Verdict], Verdict]
+Finish = Callable[[Any], CheckResult]
 
 
 @overload
@@ -243,7 +280,7 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
 
 @overload
 def clause(
-    identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, read: Callable[[Original, GroupContextInput], AbstractContextManager[tuple[_F, Finish] | Verdict]]
+    identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, read: Callable[[Original, GroupContextInput], AbstractContextManager[tuple[_F, Finish] | CheckResult]]
 ) -> Callable[[Callable[[_F], CheckResult]], Clause]: ...
 
 
@@ -264,7 +301,7 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
             from audit.tools.visual import VisualFactsUnavailable
 
             with read(doc, batch) as reading:
-                if isinstance(reading, Verdict):
+                if isinstance(reading, (Verdict, ClauseProof, PreparedProof)):
                     return reading
                 facts, finish = reading
                 try:
@@ -277,7 +314,7 @@ def clause(identifier: str, *, title: str | None = None, formats: frozenset[str]
                     # Keep executor classification and redact exception text, which can include original data.
                     logger.error("Clause %s: %s", identifier, type(exc).__name__)
                     raise
-                return decision if isinstance(decision, ClauseProof) else finish(decision)
+                return finish(decision)
 
         return Clause(identifier, title, formats, check_original)
 

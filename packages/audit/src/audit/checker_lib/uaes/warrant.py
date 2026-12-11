@@ -64,10 +64,11 @@ from audit.checker_lib.uaes.resources.warrant import (
 )
 from audit.checker_lib.uaes.tables import cell_text, filled_cells, open_tables, sheet_extent
 from audit.checker_lib.uaes.visual import transcribe_field
-from audit.clauses import Finish, Verdict
+from audit.clauses import CheckResult, Finish, PreparedProof
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, GuardStop, Sheet
 from audit.engine.rule_engine.context import unable
+from audit.proofs import ClauseProof
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import any_of, compact
 from audit.tools.read import evidence_source
@@ -1138,7 +1139,11 @@ class WarrantFacts:
 def read_form(doc: Original, batch: GroupContextInput) -> Iterator[tuple[WarrantFacts, Finish]]:
     source = WarrantFacts(doc, batch)
 
-    def finish(result: Verdict) -> Verdict:
+    def finish(result: CheckResult) -> CheckResult:
+        if isinstance(result, PreparedProof):
+            return replace(result, evidence=result.evidence or source.reads.evidence, priority=result.priority or "P1")
+        if isinstance(result, ClauseProof):
+            return PreparedProof(proof=result, evidence=source.reads.evidence, priority="P1")
         scope = source.reads.scope
         # These statuses also describe known empty domains, e.g. no related files or a missing
         # label. A successful value check still needs independently located source evidence.
