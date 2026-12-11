@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import fitz
 import pytest
+from audit.checker_lib.li.proof_shard_d import LI_PSW
 from audit.contracts import AuditInput
 from audit.engine.checkers.ocr_visual_facts import OcrImage, observe_ocr_images
 from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, prove_psw_observation
@@ -172,7 +173,7 @@ def test_single_pdf_uses_the_shared_object_reader_not_legacy_text_bridge(tmp_pat
 
     monkeypatch.setattr(psw_scope, "observe_ocr_scopes", observe)
     audit = AuditInput(audit_id="frozen-version", file_url=str(path))
-    result = psw_scope.prove_psw_pdf_rule(audit, 3, rule_text="保证书应盖公司章", cache={})
+    result = psw_scope.prove_psw_pdf_rule(audit, 3, rule_text="保证书应盖公司章", cache={}, policy=LI_PSW)
     assert result.status == "PASS"
     assert calls == [{"psw_stamp_present", COMPANY}]
 
@@ -273,13 +274,13 @@ def test_unclassified_visual_pages_keep_all_and_exists_domains_incomplete(tmp_pa
 
     monkeypatch.setattr(psw_scope, "observe_ocr_scopes", observe)
     audit = AuditInput(audit_id="frozen-domain", file_url=str(path))
-    result = psw_scope.prove_psw_pdf_rule(audit, rule, rule_text="业务保证书应有签署及印章", cache={})
+    result = psw_scope.prove_psw_pdf_rule(audit, rule, rule_text="业务保证书应有签署及印章", cache={}, policy=LI_PSW)
     assert result.status == expected
     assert path.read_bytes() == before
     assert calls and all(max(pages) <= (2 if scenario in {"unread-authorization", "english-authorization-vector"} else 1) for pages in calls)
     if scenario == "native-checklist":
         # The native heading excludes this appendix before the visual facts are requested.
-        objects = psw_scope._Objects(audit, _source_identity(audit, {}), {})
+        objects = psw_scope._Objects(audit, _source_identity(audit, {}), {}, LI_PSW)
         heading = next(args[0] for args, _ in objects.sources if args[0].get("coverage") == "native_document_heading")
         assert heading["page"] == 2
         with fitz.open(path) as pdf:

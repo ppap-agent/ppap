@@ -1,7 +1,6 @@
 """Company PDF agents decide from real converter and original-image artifacts."""
 
 import gc
-import hashlib
 
 import fitz
 import pytest
@@ -64,30 +63,17 @@ def test_pdf_conversion_uses_actual_values_and_releases_temporary_files_before_r
 @pytest.mark.parametrize("leaf", ["li/L17", "nio/N17"])
 @pytest.mark.parametrize("stamp_detected", [True, False])
 def test_psw_facts_are_read_directly_through_ocr_configuration(tmp_path, monkeypatch, run_checks, leaf, stamp_detected):
-    from audit.engine.checkers import psw_scope
-
     source = tmp_path / "original.pdf"
     with fitz.open() as document:
-        document.new_page(width=240, height=320).draw_rect(fitz.Rect(10, 10, 60, 60))
+        page = document.new_page(width=300, height=320)
+        page.insert_text((15, 40), "零件提交保证书", fontname="china-s")
+        page.insert_text((15, 120), "经授权的供方代表签字", fontname="china-s")
+        page.insert_text((240, 120), "日期", fontname="china-s")
+        # The signature row contains ink whose meaning the controlled reader leaves unresolved.
+        page.draw_polyline([(160, 118), (177, 108), (172, 116), (192, 110)])
+        page.draw_rect(fitz.Rect(25, 215, 75, 265))
         document.save(source)
     original_bytes = source.read_bytes()
-    original_init = psw_scope._Objects.__init__
-
-    def single_business_object(objects, audit, digest, cache):
-        # This runtime/transport test supplies object identity. Classification
-        # of this deliberately text-free rectangle belongs to scope tests.
-        assert audit.audit_id == "original-psw" and audit.file_url == str(source)
-        assert digest == hashlib.sha256(original_bytes).hexdigest()
-        original_init(objects, audit, digest, cache)
-        assert objects.pages == [1]
-        objects.warrants = [1]
-        objects.roles[1] = False
-        objects.ambiguous.discard(1)
-        objects.unresolved_pages.discard(1)
-        objects.facts[1].pop(psw_scope.REFERENCE, None)
-        objects.sources = [item for item in objects.sources if item[0][0].get("fact") != psw_scope.REFERENCE]
-
-    monkeypatch.setattr(psw_scope._Objects, "__init__", single_business_object)
     calls = []
     monkeypatch.setenv("PPAP_MODEL_VISION_API_KEY", "test-key")
     monkeypatch.setenv("PPAP_MODEL_VISION_BASE_URL", "https://ocr.invalid/v1")
@@ -138,6 +124,8 @@ def test_psw_facts_are_read_directly_through_ocr_configuration(tmp_path, monkeyp
     assert len(results) == 10
     assert results[2].status == results[4].status == results[7].status == "UNABLE"
     assert results[4].evidence.used == ("visual" if stamp_detected else "none")
+    if stamp_detected:
+        assert {(s.file_version_id, s.locator.kind, s.locator.page) for s in results[4].evidence.sources} == {("original-psw", "pdf_page", 1)}
     assert calls
     fact_sets = [set(call["response_schema"]["schema"]["properties"]) for call in calls]
     assert fact_sets[0] == {"psw_stamp_present", "psw_stamp_ends_with_company"}

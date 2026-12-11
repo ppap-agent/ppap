@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 
 import fitz
+from audit.checker_lib.li.proof_shard_d import LI_PSW
 from audit.contracts import AuditInput
 from audit.engine.checkers.pdf_field_region import pdf_field_region
 from audit.engine.checkers.psw_scope import _Objects
@@ -25,7 +26,7 @@ def test_shanghai_yada_instruction_labels_do_not_crop_away_the_warrant():
 
 
 def test_shanghai_yada_guidance_is_a_role_question_not_proof_from_blank_fields():
-    objects = _Objects(AuditInput(audit_id="frozen-yada-scope", file_url=str(source())), SHA256, {})
+    objects = _Objects(AuditInput(audit_id="frozen-yada-scope", file_url=str(source())), SHA256, {}, LI_PSW)
     assert objects.warrants == [3, 5]
     assert objects.form_pages == {3, 5}
     assert objects.roles[3] is False

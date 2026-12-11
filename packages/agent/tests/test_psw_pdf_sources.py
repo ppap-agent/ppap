@@ -141,8 +141,10 @@ def test_one_execution_uses_one_audit_day_for_identical_registered_warrants(tmp_
     else:
         with fitz.open() as document:
             page = document.new_page(width=400, height=500)
-            for y, text in ((25, "零件提交保证书"), (65, "经授权的供方代表签字"), (110, "认可情况"), (140, "条件批准"), (180, approved.isoformat())):
+            for y, text in ((25, "零件提交保证书"), (65, "经授权的供方代表签字"), (110, "认可情况"), (180, approved.isoformat())):
                 page.insert_text((30, y), text, fontname="china-s")
+            for x, label in ((120, "□批准"), (200, "√条件批准"), (300, "□拒绝")):
+                page.insert_text((x, 110), label, fontname="china-s")
             document.save(path)
 
         def observe(images, fields, witness, *, field_scopes, **kwargs):

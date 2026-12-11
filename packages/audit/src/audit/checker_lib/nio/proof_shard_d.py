@@ -25,6 +25,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from audit.checker_lib.psw import Form, prove_carrier, prove_pdf, unlocated_warrant
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
+from audit.engine.checkers.psw_visual_evidence import PswPolicy
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange
 from audit.proofs import ClauseProof, PointOutcome, ReadScope, is_blank_token
@@ -46,6 +47,8 @@ from audit.tools.carrier_proofs import (
 from audit.tools.compare import compact
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec
 from audit.tools.layout_extractors import bind_fields as bind_raw
+
+NIO_PSW = PswPolicy(typed_signature=False, date="required_date", comment_below=True, filled_disposition=True)
 
 Proof = ClauseProof | PreparedProof
 
@@ -1327,9 +1330,7 @@ def psw_structure(doc: Original, batch: GroupContextInput, clause_id: str, rule_
         structure = {1: psw_delivery, 2: psw_weight, 4: psw_supplier, 6: psw_required}
         if rule_no in structure:
             return structure[rule_no](Psw(carrier, sheet, draft, rule_no))
-        return prove_carrier(
-            Form(doc, audit, carrier, sheet), rule_no, rule_text=rule_text, typed_signature=False, date_policy="required_date", comment_below=True, filled_disposition=True, today=batch.audit_date
-        )
+        return prove_carrier(Form(doc, audit, carrier, sheet), rule_no, rule_text=rule_text, policy=NIO_PSW, today=batch.audit_date)
 
 
 def psw_clause(doc: Original, batch: GroupContextInput, clause_id: str, rule_no: int) -> Proof:
@@ -1338,7 +1339,7 @@ def psw_clause(doc: Original, batch: GroupContextInput, clause_id: str, rule_no:
     if doc.path.suffix.lower() != ".pdf":
         return psw_structure(doc, batch, clause_id, rule_no, rule_text)
     if rule_no in {3, 5, 8, 9, 10}:
-        return prove_pdf(doc, audit_of(doc, batch), rule_no, rule_text=rule_text, date_policy="required_date", signature_image_only=True, today=batch.audit_date)
+        return prove_pdf(doc, audit_of(doc, batch), rule_no, rule_text=rule_text, policy=NIO_PSW, today=batch.audit_date)
     if rule_no == 7:
         # A converted table is trusted only when it settles the clause; a failed or unclear conversion falls back to the pages.
         try:
@@ -1348,5 +1349,5 @@ def psw_clause(doc: Original, batch: GroupContextInput, clause_id: str, rule_no:
         core = structured.proof if isinstance(structured, PreparedProof) else structured
         if structured is not None and core is not None and core.status == "PASS":
             return structured
-        return prove_pdf(doc, audit_of(doc, batch), rule_no, rule_text=rule_text, date_policy="required_date", signature_image_only=True, today=batch.audit_date)
+        return prove_pdf(doc, audit_of(doc, batch), rule_no, rule_text=rule_text, policy=NIO_PSW, today=batch.audit_date)
     return psw_structure(doc, batch, clause_id, rule_no, rule_text)

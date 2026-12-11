@@ -570,6 +570,29 @@ class Rows(TableRead):
             raise unable(f"可读文字中没有经验教训引用，但表头区域{pictured}有图片，图片内容尚未核对，需人工复核。")
         return None
 
+    def pdf_citation_search(self) -> tuple[EvidenceSource, ...]:
+        """Locate a complete negative search. Native text alone cannot account for pictured or outlined text."""
+        import fitz
+        from documents.pdf.observations import native_form_text
+
+        regions: list[EvidenceSource] = []
+        with fitz.open(self.doc.path) as document:
+            for page in document:
+                text = native_form_text(page)
+                if text is None:
+                    return ()
+                # Check the whole page, including text outside converted tables and citations split across blocks.
+                # An unresolved citation anywhere precludes a complete negative search.
+                joined = _norm(text)
+                if any(_norm(word) in joined for word in _LESSONS) or self.vague(text):
+                    return ()
+                # A cited corrective-action report may identify the case without a "lessons learned" heading.
+                if any(re.search(r"(?<![a-z0-9])8D(?![a-z0-9])", block[4], re.I) for block in self.outside_failure_table(page.get_text("blocks"))):
+                    return ()
+                regions.append(evidence_source(self.doc.file_version_id, native_pdf_locator(page, page.rect), ""))
+        self.facts.reads.include(regions)
+        return tuple(regions)
+
     @staticmethod
     def failure_body(sheet: Sheet) -> range:
         """Rows from the failure table header to its last scored item; the whole sheet when the header is not found."""
@@ -698,8 +721,8 @@ class Rows(TableRead):
         else:
             return None
         folded = _norm(text)
-        for term in ("经验教训", "lessonslearned", "历史问题", "客户抱怨", "过往失效案例", "类似产品问题"):
-            folded = folded.replace(term, "")
+        for term in _LESSONS:
+            folded = folded.replace(_norm(term), "")
         for word in Rows._GENERIC:
             folded = folded.replace(_norm(word), "")
         return " ".join(text.split())[:200] if len(re.sub(r"[\W_]", "", folded)) >= 4 else None

@@ -16,7 +16,9 @@ from audit.engine.checkers.pdf_field_region import pdf_field_region
 from audit.tools.visual import VisualFactsUnavailable, original_region_pixels
 
 _SEAL_FIELDS = frozenset({"seal", "psw_stamp_present", "controlled_stamp"})
-_NATIVE_DISPOSITION_TOKEN = re.compile(r"认可情况[：:]?|[□☐☑☒](?:条件批准|批准|拒绝)")
+_NATIVE_DISPOSITION_TOKEN = re.compile(
+    r"认可情况[：:]?|提交结果|供方声明|经授权的供方代表签字|这些结果均满足所有图纸和规范要求|[□☐☑☒✓✔√■](?:条件批准|批准|拒绝|尺寸测量|外观标准|材料和功能试验|统计过程数据|是)"
+)
 
 
 def _native_disposition_texts(page):
@@ -31,7 +33,8 @@ def _native_disposition_texts(page):
         overlays.append(rect + (-padding, -padding, padding, padding))
     overlays.extend(fitz.Rect(image["bbox"]) for image in page.get_image_info())
     overlays.extend(annotation.rect for annotation in (page.annots() or ()))
-    overlays.extend(widget.rect for widget in (page.widgets() or ()))
+    widgets = [widget.rect for widget in (page.widgets() or ())]
+    overlays.extend(widgets)
     for block in raw["blocks"]:
         for line in block.get("lines", []):
             direction = line.get("dir", (1, 0))
@@ -44,8 +47,13 @@ def _native_disposition_texts(page):
             for match in _NATIVE_DISPOSITION_TOKEN.finditer(text):
                 selected = chars[match.start() : match.end()]
                 boxes = [char["bbox"] for char in selected]
-                if match[0][0] in "□☐☑☒":
+                if match[0][0] in "□☐☑☒✓✔√■":
                     mark = fitz.Rect(boxes[0])
+                    if match[0][0] == "■":
+                        # A printed square alone cannot decide a separate interactive control beside this option.
+                        option = (mark | fitz.Rect(boxes[-1])) + (-mark.height, 0, mark.height, 0)
+                        if any(option.intersects(widget) for widget in widgets):
+                            continue
                     other_ink = (fitz.Rect(char["bbox"]) for char in all_chars if char is not selected[0] and char not in selected[1:] and char["c"].strip())
                     if any(not (mark & overlay).is_empty for overlay in overlays) or any(not (mark & box).is_empty for box in other_ink):
                         # A text-layer empty glyph can have a separate tick on

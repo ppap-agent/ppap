@@ -1,6 +1,7 @@
 """Fresh original files, not archived verdict strings: trace an independent process requirement to its operands."""
 
 import fitz
+import pytest
 from audit.checker_core import ProofChecker
 from audit.checkers.uaes.U07.checker import compare_row_values, cover_by_identity_and_keys, cover_by_keys, cover_by_number_and_name, require_citation_and_record
 from audit.checkers.uaes.U16.checker import compare_symbols, cover_groups, require_imprint, require_marks_and_legend
@@ -64,7 +65,8 @@ def test_citation_and_revision_have_independent_owners(tmp_path):
     assert locs(remain)[0]["sheet"] == "记录"
 
 
-def test_pdf_revision_search_of_converted_cells_is_not_a_located_absence(tmp_path):
+@pytest.mark.parametrize("appendix", ["native", "scanned", "vector", "filled", "unclear", "reference"])
+def test_pdf_native_citation_search_and_unread_revision_are_independent(tmp_path, appendix):
     path = tmp_path / "history.pdf"
     with fitz.open() as doc:
         page = doc.new_page(width=842, height=595)
@@ -77,11 +79,30 @@ def test_pdf_revision_search_of_converted_cells_is_not_a_located_absence(tmp_pat
             page.insert_text((x + 5, 80), text)
         for x, text in zip(xs, ["B", "2026-04-17", "change"], strict=False):
             page.insert_text((x + 5, 110), text)
+        page = doc.new_page(width=842, height=595)
+        page.insert_text((45, 75), "Appendix")
+        if appendix == "scanned":
+            pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 60, 20), False)
+            pix.clear_with(128)
+            page.insert_image(fitz.Rect(40, 100, 100, 120), pixmap=pix)
+        elif appendix == "vector":
+            page.draw_circle((50, 160), 7)
+        elif appendix == "filled":
+            page.draw_rect(fitz.Rect(50, 160, 68, 180), fill=(0, 0, 0))
+        elif appendix == "unclear":
+            page.insert_text((45, 120), "Lessons learned")
+        elif appendix == "reference":
+            page.insert_text((45, 120), "8D report TS-95: crimp fracture in lot A-15")
         doc.save(path)
     result = require_citation_and_record(path)
-    assert result.status == "UNABLE"
-    assert result.proof.proof_points() == tuple(gaps(result))
+    assert result.status == ("NG" if appendix == "native" else "UNABLE")
     assert any("表格外" in gap.reason for gap in gaps(result))
+    if appendix == "native":
+        (citation,) = points(result)
+        assert citation.point_id.startswith("lesson-citation")
+        assert [(source.locator.page, tuple(source.locator.region)) for source in citation.sources] == [(1, (0, 0, 842, 595)), (2, (0, 0, 842, 595))]
+    else:
+        assert result.proof.proof_points() == tuple(gaps(result))
 
 
 def test_score_verified_cells_and_distinct_arithmetic_operands(tmp_path):
@@ -732,20 +753,10 @@ def test_flow_table_symbol_conflict_names_the_lane_not_the_activity(tmp_path):
     assert gaps(result)
 
 
-def test_flow_nodes_unanchored_text_box_keeps_the_drawing_layer_unclaimed(tmp_path, monkeypatch):
+def _book_with_shape(plain, path, anchor):
     import zipfile
 
-    # A text box anchored to one cell only ("不合格品隔离") is not read as an annotation: NG stands, the drawing layer is
-    # not said read and the diagnosis stays open.
-    rows = [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "进货检验"], ["20", "○", "出货检验"], ["30", "○", "成品入库"]]
-    plain, path = book(tmp_path / "plain.xlsx", "过程流程图", rows), tmp_path / "box.xlsx"
     names = 'xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
-    box = (
-        '<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="T"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr><a:prstGeom prst="rect"/></xdr:spPr>'
-        "<xdr:txBody><a:bodyPr/><a:p><a:r><a:t>不合格品隔离</a:t></a:r></a:p></xdr:txBody></xdr:sp>"
-    )
-    start = "<xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"
-    anchor = f'<xdr:oneCellAnchor>{start}<xdr:ext cx="900000" cy="300000"/>{box}<xdr:clientData/></xdr:oneCellAnchor>'
     relationships = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     with zipfile.ZipFile(plain) as source, zipfile.ZipFile(path, "w") as target:
         for item in source.infolist():
@@ -758,6 +769,50 @@ def test_flow_nodes_unanchored_text_box_keeps_the_drawing_layer_unclaimed(tmp_pa
         link = f'<Relationship Id="rIdD" Type="{relationships}/drawing" Target="../drawings/drawing1.xml"/>'
         target.writestr("xl/worksheets/_rels/sheet1.xml.rels", f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{link}</Relationships>')
         target.writestr("xl/drawings/drawing1.xml", f"<xdr:wsDr {names}>{anchor}</xdr:wsDr>")
+
+
+@pytest.mark.parametrize(("dash", "label", "geometry", "expected"), [("solid", "", "line", "NG"), ("dash", "", "line", "UNABLE"), ("solid", "K1", "line", "UNABLE"), ("solid", "", "", "UNABLE")])
+def test_key_operation_distinguishes_plain_flow_lines_from_unread_marks(tmp_path, dash, label, geometry, expected):
+    from audit.checker_core import ProofChecker, proof_text_reader
+    from audit.presets import preset_rule
+
+    rows = [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "", "压接"], ["20", "", "装配"], ["注释Notes", "K1 关键工序"]]
+    plain, path = book(tmp_path / "plain.xlsx", "过程流程图", rows), tmp_path / "mark.xlsx"
+
+    def marker(kind, row):
+        return f"<xdr:{kind}><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:{kind}>"
+
+    body = f"<xdr:txBody><a:bodyPr/><a:p><a:r><a:t>{label}</a:t></a:r></a:p></xdr:txBody>" if label else ""
+    geom = f'<a:prstGeom prst="{geometry}"/>' if geometry else ""
+    shape = f'<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="1" name="mark"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr>{geom}<a:ln><a:prstDash val="{dash}"/></a:ln></xdr:spPr>{body}</xdr:sp>'
+    _book_with_shape(plain, path, f"<xdr:twoCellAnchor>{marker('from', 1)}{marker('to', 2)}{shape}<xdr:clientData/></xdr:twoCellAnchor>")
+    result = require_marks_and_legend(path)
+    assert result.status == expected
+    rule = next(rule for rule in preset_rule("UAES", "U16").clauses if rule.id == "PFD:1")
+    verified = ProofChecker.verify_clause_proof(result.proof, target_version=path.name, allowed_versions=(path.name,), rule_text=rule.text, text_reader=proof_text_reader({path.name: path}))
+    assert verified.ok, verified.errors
+    if expected == "NG":
+        (failure,) = points(result)
+        assert failure.point_id.startswith("key-operation") and len(failure.sources) == 1
+        source = failure.sources[0]
+        assert (source.kind, source.locator.sheet, source.locator.start, source.locator.end) == ("visual", "过程流程图", "A2", "C3")
+        assert gaps(result)
+    else:
+        assert all(point.kind == "unread_gap" for point in result.proof.proof_points())
+
+
+def test_flow_nodes_unanchored_text_box_keeps_the_drawing_layer_unclaimed(tmp_path, monkeypatch):
+    # A text box anchored to one cell only ("不合格品隔离") is not read as an annotation: NG stands, the drawing layer is
+    # not said read and the diagnosis stays open.
+    rows = [["STP工序号", "加工", "过程描述\nProcess description"], ["10", "○", "进货检验"], ["20", "○", "出货检验"], ["30", "○", "成品入库"]]
+    plain, path = book(tmp_path / "plain.xlsx", "过程流程图", rows), tmp_path / "box.xlsx"
+    box = (
+        '<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="T"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr><xdr:spPr><a:prstGeom prst="rect"/></xdr:spPr>'
+        "<xdr:txBody><a:bodyPr/><a:p><a:r><a:t>不合格品隔离</a:t></a:r></a:p></xdr:txBody></xdr:sp>"
+    )
+    start = "<xdr:from><xdr:col>4</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"
+    anchor = f'<xdr:oneCellAnchor>{start}<xdr:ext cx="900000" cy="300000"/>{box}<xdr:clientData/></xdr:oneCellAnchor>'
+    _book_with_shape(plain, path, anchor)
 
     def page(*_args, **_kwargs):
         with fitz.open() as document:

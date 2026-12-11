@@ -15,7 +15,15 @@ from typing import Any
 
 _FIELDS = ("approved_checked", "conditional_checked", "rejected_checked")
 _OPTION_FIELDS = {"批准": "approved_checked", "条件批准": "conditional_checked", "拒绝": "rejected_checked"}
-_ATTACHED_OPTION = re.compile(r"([□☐☑☒])(批准|条件批准|拒绝)(?:[（(]需提供整改计划[）)])?")
+MARKS = "□☐☑☒✓✔√■"
+_SUBMISSION_OPTIONS = {"尺寸测量": "dimensional_checked", "外观标准": "appearance_checked", "材料和功能试验": "material_functional_checked", "统计过程数据": "statistical_checked"}
+# These fields are used only when a positive raster observation must distinguish
+# an actual check from a printed solid square beside the option.
+OPTION_MARK_FIELDS = {f"{field}_mark" for field in (*_FIELDS, *_SUBMISSION_OPTIONS.values(), "requirements_yes_checked")}
+OPTION_MARKS = ("checked", "square", "empty")
+
+
+_ATTACHED_OPTION = re.compile(rf"([{MARKS}])(批准|条件批准|拒绝)(?:[（(]需提供整改计划[）)])?")
 
 
 def _bounds(value: object) -> tuple[float, float, float, float] | None:
@@ -31,6 +39,8 @@ def read_disposition_facts(
     *,
     page: int,
     source_sha256: str,
+    filled_disposition: bool = False,
+    submission: bool = False,
 ) -> dict[str, bool | None]:
     """Return known states only for exact symbols of the native text layer in one disposition row.
 
@@ -88,7 +98,24 @@ def read_disposition_facts(
         if overlap < 0.5 * min(box[3] - box[1], anchor_box[3] - anchor_box[1]):
             continue
         field = _OPTION_FIELDS[match[2]]
-        options[field].append((match[1] in {"☑", "☒"}, item, box))
+        state = match[1] not in "□☐" and (match[1] != "■" or filled_disposition)
+        options[field].append((state, item, box))
+    if submission:
+        starts = [box for _, text, box in entries if text == "提交结果"]
+        if len(starts) == 1:
+            start = starts[0][3]
+            ends = [box[1] for _, text, box in entries if text in {"供方声明", "认可情况", "经授权的供方代表签字"} and box[1] > start]
+            if ends:
+                section = [(item, text, box) for item, text, box in entries if start <= box[1] < min(ends)]
+                overall = [box for _, text, box in section if text == "这些结果均满足所有图纸和规范要求"]
+                for item, text, box in section:
+                    if len(text) < 2 or text[0] not in MARKS:
+                        continue
+                    key = _SUBMISSION_OPTIONS.get(text[1:])
+                    if text[1:] == "是" and len(overall) == 1 and box[0] >= overall[0][2] and min(box[3], overall[0][3]) > max(box[1], overall[0][1]):
+                        key = "requirements_yes_checked"
+                    if key:
+                        options.setdefault(key, []).append((text[0] not in "□☐■", item, box))
     for field, candidates in options.items():
         if len(candidates) != 1:
             continue

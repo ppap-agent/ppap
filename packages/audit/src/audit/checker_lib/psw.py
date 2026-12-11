@@ -20,7 +20,7 @@ from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, Evide
 from audit.engine.checkers.excel_field_evidence import _SIGNATURE_LABELS, _SIGNATURE_STOPS, _STAMP_LABELS, _STAMP_STOPS, _field_region, observe_excel_region
 from audit.engine.checkers.psw_docx_evidence import _no_opaque_docx_graphics, read_psw_word_images
 from audit.engine.checkers.psw_evidence_trace import required_psw_evidence
-from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE_IMAGE_DESCRIPTION, PswDatePolicy, prove_psw_company_stamp, prove_psw_observation
+from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE_IMAGE_DESCRIPTION, PswPolicy, prove_psw_company_stamp, prove_psw_observation
 from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.models import ExcelCell, ExcelRange, FileSpan
 from audit.proofs import ClauseProof, Undetermined, UnreadGap
@@ -236,6 +236,7 @@ def _option_cells(form: Form, rows: range, aliases: Mapping[str, tuple[str, ...]
     controls_at = {(row, col) for row, col, _ in controls}
     inline_groups: set[tuple[int, int]] = set()
     bare_labels: set[str] = set()
+    solid_squares: set[str] = set()
 
     def field_keys(text: str) -> list[str]:
         keys = [key for key, options in aliases.items() if any(token in text for token in options)]
@@ -263,7 +264,9 @@ def _option_cells(form: Form, rows: range, aliases: Mapping[str, tuple[str, ...]
                         labels[key].append((row, col))
                     if not native or sorted(values) == sorted(native):
                         for key, is_checked, (mark, _) in zip(seen, values, attached, strict=True):
-                            if mark != "■" or filled_square or native:
+                            if mark == "■" and not filled_square and not native:
+                                solid_squares.add(key)
+                            else:
                                 states[key].append(_as(form.value(row, col), is_checked))
                     inline_groups.add((row, col))
                     continue
@@ -276,8 +279,11 @@ def _option_cells(form: Form, rows: range, aliases: Mapping[str, tuple[str, ...]
                 labels[key].append((row, col))
                 if text in aliases.get(key, ()):
                     bare_labels.add(key)
-                if len(marks) == 1 and (row, col) not in controls_at and (marks[0][0] != "■" or filled_square):
-                    states[key].append(_as(form.value(row, col), marks[0][0] not in "□☐"))
+                if len(marks) == 1 and (row, col) not in controls_at:
+                    if marks[0][0] == "■" and not filled_square:
+                        solid_squares.add(key)
+                    else:
+                        states[key].append(_as(form.value(row, col), marks[0][0] not in "□☐"))
             elif not keys and (row, col) not in controls_at and (text != "■" or filled_square) and re.fullmatch("[☑☒✓✔√■□☐]", text):
                 floating.append((row, col, text not in "□☐"))
     for row, col, checked in (*controls, *floating):
@@ -306,15 +312,27 @@ def _option_cells(form: Form, rows: range, aliases: Mapping[str, tuple[str, ...]
                     states[key].append(_as(value, checked))
     # Text alone establishes an unchecked option only when the Word document
     # has no drawings or form controls that could carry its selection.
-    plain_word = bool(bare_labels) and form.carrier.docx_map is not None and not floating and not any(r in rows for r, _, _ in controls) and _no_opaque_docx_graphics(str(form.doc.path))
+    plain_word = (
+        bool(bare_labels or solid_squares) and form.carrier.docx_map is not None and not floating and not any(r in rows for r, _, _ in controls) and _no_opaque_docx_graphics(str(form.doc.path))
+    )
     facts: Facts = {}
     for key, positions in labels.items():
         observed = states[key]
         if len(positions) == 1 and observed and all(isinstance(value, Read) and value.raw == getattr(observed[0], "raw", None) for value in observed):
             facts[key] = observed[0]
-        elif plain_word and len(positions) == 1 and key in bare_labels and not observed:
+        elif plain_word and len(positions) == 1 and (key in bare_labels or key in solid_squares) and not observed:
             cell = form.value(*positions[0])
             facts[key] = Read(False, cell.source, EvidenceSource(file_version_id=form.doc.file_version_id, kind="structure", locator=FileSpan())) if isinstance(cell, Read) else cell
+        elif len(positions) == 1 and key in solid_squares and not observed and form.carrier.source_format in {"xlsx", "xls", "xlsm"}:
+            row, col = positions[0]
+            cell = form.value(row, col)
+            top, left, bottom, right = _span(sheet, row, col)
+            region = f"{get_column_letter(left)}{top}:{get_column_letter(right)}{bottom}"
+            content = renderable_xlsx(form.doc.content)
+            if content.startswith(b"PK") and not has_region_graphics(content, sheet_name=sheet.title, cell_range=region):
+                facts[key] = _as(cell, False)
+            else:
+                facts[key] = Unread("实心方块处的图形或控件未能辨认", cell.source)
         else:
             facts[key] = Unread("选项与原件勾选状态尚不能唯一对应", form.value(*positions[0]).source)
     return facts
@@ -383,16 +401,14 @@ def unlocated_warrant(carrier: CarrierWorkbook, rule_no: int) -> PreparedProof:
     return PreparedProof(proof=proof, evidence=carrier.prepared_evidence(proof))
 
 
-def prove_carrier(
-    form: Form, rule_no: int, *, rule_text: str, typed_signature: bool, date_policy: PswDatePolicy, comment_below: bool, filled_disposition: bool, today: date | None = None
-) -> PreparedProof:
+def prove_carrier(form: Form, rule_no: int, *, rule_text: str, policy: PswPolicy, today: date | None = None) -> PreparedProof:
     try:
         facts = (
-            _stamp_and_signature(form, rule_no, typed_signature, rule_text)
+            _stamp_and_signature(form, rule_no, policy.typed_signature, rule_text)
             if rule_no in {3, 5}
             else _submission_reason(form)
             if rule_no == 7
-            else _approval_details(form, rule_no, comment_below=comment_below, filled_disposition=filled_disposition)
+            else _approval_details(form, rule_no, comment_below=policy.comment_below, filled_disposition=policy.filled_disposition)
         )
     except VisualFactsUnavailable:
         facts = {}
@@ -400,7 +416,7 @@ def prove_carrier(
         if exc.code not in ModelUnavailable.UNGRANTED:
             raise UnreadableOriginal("原件模型请求失败或结果尚未确认，尚未取得业务结论。", None) from exc
         facts = {}
-    proof = prove_psw_observation(rule_no, facts, rule_text=rule_text, date_policy=date_policy, today=today)
+    proof = prove_psw_observation(rule_no, facts, rule_text=rule_text, date_policy=policy.date, today=today)
     evidence = form.carrier.prepared_evidence(proof)
     if evidence is not None:
         return PreparedProof(proof=proof, evidence=evidence.model_copy(update={"required": required_psw_evidence(rule_no)}))
@@ -410,18 +426,18 @@ def prove_carrier(
     )
 
 
-def prove_pdf(doc: Original, audit: AuditInput, rule_no: int, *, rule_text: str, date_policy: PswDatePolicy, signature_image_only: bool, today: date | None = None) -> PreparedProof:
+def prove_pdf(doc: Original, audit: AuditInput, rule_no: int, *, rule_text: str, policy: PswPolicy, today: date | None = None) -> PreparedProof:
     from audit.engine.checkers import psw_scope
 
     cache = cast(dict[Any, Any], doc.read_cache)
     try:
-        proof = psw_scope.prove_psw_pdf_rule(audit, rule_no, rule_text=rule_text, cache=cache, date_policy=date_policy, signature_image_only=signature_image_only, today=today)
+        proof = psw_scope.prove_psw_pdf_rule(audit, rule_no, rule_text=rule_text, cache=cache, policy=policy, today=today)
     except VisualFactsUnavailable:
-        proof = prove_psw_observation(rule_no, {}, rule_text=rule_text, date_policy=date_policy, today=today)
+        proof = prove_psw_observation(rule_no, {}, rule_text=rule_text, date_policy=policy.date, today=today)
     except ModelUnavailable as exc:
         if exc.code not in ModelUnavailable.UNGRANTED:
             raise UnreadableOriginal("原件模型请求失败或结果尚未确认，尚未取得业务结论。", None) from exc
-        proof = prove_psw_observation(rule_no, {}, rule_text=rule_text, date_policy=date_policy, today=today)
+        proof = prove_psw_observation(rule_no, {}, rule_text=rule_text, date_policy=policy.date, today=today)
     visual = any(s.kind == "visual" for s in proof.cited_sources())
     diagnostics = (
         (EvidenceDiagnostic(code="psw.visual.fact_unconfirmed", stage="visual", severity="warning", message="原件视觉事实尚未定位或无法核实。", blocks_pass=True),) if proof.status == "UNABLE" else ()

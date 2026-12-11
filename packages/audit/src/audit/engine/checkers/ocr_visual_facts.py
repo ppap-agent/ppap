@@ -17,11 +17,13 @@ from typing import Any, Callable, Iterator
 
 from documents.ocr.observation import current_ocr_observation, ocr_observation_scope
 
+from audit.engine.checkers.psw_checkbox_evidence import OPTION_MARK_FIELDS, OPTION_MARKS
 from audit.engine.runtime import get_runtime
 
 from .psw_evidence_trace import psw_fact_summary
 
 logger = logging.getLogger(__name__)
+_TEXT_FIELDS = {"approval_date", "psw_stamp_ending_text", *OPTION_MARK_FIELDS}
 _COMPANY_FACT = "psw_stamp_ends_with_company"
 _DATE_OBSERVATION = "approval_date照录认可情况日期栏中的原文，保留所写数字和文字，不订正日期。明确空白返回空字符串，未定位或读不清返回null。"
 _UNREADABLE: ContextVar[set[str] | None] = ContextVar("ocr_unreadable_facts", default=None)
@@ -173,7 +175,7 @@ def _schema(fields: dict[str, str], field_scopes: dict[str, list[str]], image_co
             "required": ["scope", "value", "sources", "covered_image_indices", "coverage", detail],
             "properties": {
                 "scope": {"type": "string", "enum": field_scopes[field]},
-                "value": {"type": ["string" if field in {"approval_date", "psw_stamp_ending_text"} else "boolean", "null"]},
+                "value": {"type": ["string" if field in _TEXT_FIELDS else "boolean", "null"]},
                 "sources": {"type": "array", "items": source, "maxItems": 4},
                 "covered_image_indices": {"type": "array", "items": {"type": "integer"}},
                 "coverage": {"type": "string", "enum": ["complete", "partial", "unreadable"]},
@@ -183,13 +185,15 @@ def _schema(fields: dict[str, str], field_scopes: dict[str, list[str]], image_co
 
         if image_count is not None:
             observation["properties"]["covered_image_indices"]["items"]["enum"] = list(range(image_count))
+        if field in OPTION_MARK_FIELDS:
+            observation["properties"]["value"]["enum"] = [*OPTION_MARKS, None]
         if field == "approval_date":
             observation["properties"]["value"]["maxLength"] = 160
         if field == "psw_stamp_ending_text":
             observation["properties"]["value"]["maxLength"] = 6
             observation["properties"]["value"]["pattern"] = r"^(?:|[\s\S]{2,6})$"
         known = copy.deepcopy(observation)
-        known["properties"]["value"]["type"] = "string" if field in {"approval_date", "psw_stamp_ending_text"} else "boolean"
+        known["properties"]["value"]["type"] = "string" if field in _TEXT_FIELDS else "boolean"
         known["properties"]["coverage"] = {"type": "string", "enum": ["complete"]}
         known["properties"]["sources"]["minItems"] = 1
         unknown = copy.deepcopy(observation)
@@ -457,8 +461,10 @@ def _observe_ocr_scope(
             absence = "以下仅适用于签字、印章和勾选等存在性字段：" + absence
         properties: dict[str, dict[str, Any]] = {}
         for field in fields:
-            textual = field in {"approval_date", "psw_stamp_ending_text"}
+            textual = field in _TEXT_FIELDS
             properties[field] = {"type": ["string" if textual else "boolean", "null"]}
+            if field in OPTION_MARK_FIELDS:
+                properties[field]["enum"] = [*OPTION_MARKS, None]
             if field == "approval_date":
                 properties[field]["maxLength"] = 160
             if field == "psw_stamp_ending_text":
@@ -587,9 +593,11 @@ def _observe_ocr_scope(
                 if field == _COMPANY_FACT:
                     unconfirmed_company(scope, reason, value, observation["coverage"])
                 continue
-            textual = field in {"approval_date", "psw_stamp_ending_text"}
+            textual = field in _TEXT_FIELDS
             if (textual and not isinstance(value, str)) or (not textual and type(value) is not bool):
                 raise _invalid("OCR visual fact value has an invalid type")
+            if field in OPTION_MARK_FIELDS and value not in OPTION_MARKS:
+                raise _invalid("OCR checkbox mark must identify its visible shape")
             if field == "approval_date" and len(value) > 160:
                 raise _invalid("OCR approval date field exceeds the observation length")
             if field == "psw_stamp_ending_text" and (len(value) > 6 or len(value) == 1):

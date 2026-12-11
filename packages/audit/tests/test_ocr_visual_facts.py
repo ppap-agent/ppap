@@ -544,3 +544,20 @@ def test_approval_date_preserves_whatever_is_written_in_the_located_field(monkey
     assert result["approval_date"] == original
     assert witness.call_args.args[0]["page"] == 2
     assert "照录认可情况日期栏中的原文" in calls[0][1]
+
+
+@pytest.mark.parametrize("located", [True, False])
+@pytest.mark.parametrize("mark", ["square", "checked", "empty", True])
+def test_checkbox_shape_retains_the_observed_mark_or_rejects_an_unspecified_boolean(monkeypatch, located, mark):
+    field = "approved_checked_mark"
+    frames = images()
+    if located:
+        frames[0].locator["located_region"] = True
+    install(monkeypatch, {field: mark if located else response(mark)})
+    if mark is True:
+        with invalid_output():
+            observe_ocr_images(frames, {field: "批准标记的原件形状"}, Mock())
+    else:
+        witness = Mock()
+        assert observe_ocr_images(frames, {field: "批准标记的原件形状"}, witness) == {field: mark}
+        assert witness.call_args.args[0]["observed_value"] == mark

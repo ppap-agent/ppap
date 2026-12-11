@@ -1,6 +1,7 @@
 """Original PSW appendix scope without live model observations."""
 
 import fitz
+from audit.checker_lib.li.proof_shard_d import LI_PSW
 from audit.contracts import AuditInput
 
 
@@ -14,7 +15,7 @@ def test_original_native_appendices_do_not_create_unread_visual_scope_or_resolve
     original = path.read_bytes()
     digest = hashlib.sha256(original).hexdigest()
     assert digest == "24133e74c1dac80339a694863930121b9525d4b0d887f7e020b9ed82f3014c0b"
-    scope = _Objects(AuditInput(audit_id="frozen-native-appendices", file_url=str(path)), digest, {})
+    scope = _Objects(AuditInput(audit_id="frozen-native-appendices", file_url=str(path)), digest, {}, LI_PSW)
     assert scope.authorization_pages == [7]
     assert scope.unresolved_pages == set()
     identities = [args[0] for args, _kwargs in scope.sources if args[0].get("coverage") == "native_document_heading"]

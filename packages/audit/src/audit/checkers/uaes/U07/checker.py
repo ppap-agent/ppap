@@ -284,18 +284,20 @@ def _require_citation_and_record(read: Rows) -> ClauseProof:
     # A sheet longer or wider than the scanned extent was not read whole.
     truncated = any(sheet_extent(Sheet(ctx, ws)) != (ws.max_row, ws.max_column) for ws in worksheets)
     gaps = [reason for reason in (gap, f"{record_gap}，修改记录尚未读取，需人工复核。" if record_gap else "") if reason]
-    if not basis or not complete:
+    if pdf and not complete and not record_gap:
+        gaps.append("PDF 表格外的页面文字未按修改记录格式检索，需核对其中的履历。")
+    if not pdf and (not basis or not complete):
         if truncated:
             return _proof(read, gaps=(*gaps, "部分表格超出已读范围，需核对未读行列中的引用和修改记录。"), met=met)
-        if pdf:
-            return _proof(read, gaps=(*gaps, "PDF 表格外的页面文字未按修改记录格式检索，需核对其中的履历。"), met=met)
         if any(getattr(ws, "_images", None) for ws in worksheets) or embedded_graphics(read.doc.path) is not False:
             return _proof(read, gaps=(*gaps, "嵌入图片或图形内的文字未核对。"), met=met)
     defects: list[Defect] = []
     coverage: list[EvidenceSource | None] = []
     # The citation is sought outside the failure table body only; the source names exactly those rows.
     searched_ranges: list[EvidenceSource | None] = []
-    if not basis and not gap or not complete:
+    if pdf and not basis and not gap:
+        searched_ranges.extend(read.pdf_citation_search())
+    elif not pdf and (not basis and not gap or not complete):
         failure_sheets = {id(sheet.ws) for sheet in Table(ctx).find_sheets("PFMEA", on_missing=Decision.IGNORE)} if ctx.workbook is not None and not basis and not gap else set()
         for ws in worksheets:
             sheet = Sheet(ctx, ws)
@@ -312,7 +314,7 @@ def _require_citation_and_record(read: Rows) -> ClauseProof:
             if body.stop <= height:
                 searched_ranges.append(checked_text_range(read, sheet, body.stop, 1, height, width))
     if not basis and not gap and (not searched_ranges or None in searched_ranges):
-        gaps.append("经验教训的检索区域含未读原件单元格，尚不能确认缺少引用。")
+        gaps.append("经验教训的检索区域含未读内容，尚不能确认缺少引用。")
     elif not basis and not gap:
         defects.append(
             _failed_at(
@@ -324,9 +326,9 @@ def _require_citation_and_record(read: Rows) -> ClauseProof:
                 *searched_ranges,
             )
         )
-    if not complete and not record_gap and (not coverage or None in coverage):
+    if not pdf and not complete and not record_gap and (not coverage or None in coverage):
         gaps.append("修改记录的检索区域含未读原件单元格，尚不能确认缺少记录。")
-    elif not complete and not record_gap:
+    elif not pdf and not complete and not record_gap:
         detail = f"（已检索全部工作表的全部行，读到不完整的记录：{'；'.join(partial)}）" if partial else "（已检索全部工作表的全部行）"
         defects.append(
             _failed_at(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Literal
 
@@ -71,6 +72,16 @@ PSW_RULE_FIELDS: dict[int, dict[str, str]] = {
 
 
 PswDatePolicy = Literal["written_ymd", "required_date"]
+
+
+@dataclass(frozen=True)
+class PswPolicy:
+    typed_signature: bool
+    date: PswDatePolicy
+    comment_below: bool
+    filled_disposition: bool
+
+
 PswFacts = Mapping[str, Read[Any] | Unread]
 _DISPOSITION = ("approved_checked", "conditional_checked", "rejected_checked")
 _LABELS = {
