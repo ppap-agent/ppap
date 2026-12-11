@@ -708,7 +708,13 @@ def _validate_proof_result(
             references.update(point.checked_versions)
     file_format = originals[target.file_version_id].filename.rsplit(".", 1)[-1].lower()
     existing_suggestions = data.get("suggestions")
-    fields = proof_result_fields(proof, source_format=file_format)
+    existing_evidence = data.get("evidence")
+    clause_id = data.get("clause_id") if isinstance(data.get("clause_id"), str) else None
+    fields = proof_result_fields(proof, source_format=file_format, clause_id=clause_id)
+    if isinstance(existing_evidence, Mapping):
+        for key in ("required", "source_format", "prepared_format", "conversion_strategies", "diagnostics"):
+            if key in existing_evidence:
+                fields["evidence"][key] = existing_evidence[key]
     if isinstance(existing_suggestions, str) and existing_suggestions.startswith("深度复核订正"):
         fields["suggestions"] = existing_suggestions
     data.update(
@@ -716,7 +722,6 @@ def _validate_proof_result(
         diagnostic_points=[],
         diagnostic_complete=False,
         diagnostic_rejected=False,
-        clarifications=[],
     )
     return sorted(references)
 

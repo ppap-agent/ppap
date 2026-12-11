@@ -13,11 +13,12 @@ from documents.pdf.observations import graphic_inside
 from audit.checker_lib.excel import load_workbook
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.tables import TableFacts, open_tables
-from audit.clauses import Finish, Verdict
+from audit.clauses import CheckResult, Finish, PreparedProof
 from audit.contracts import AuditInput, ConditionFailedPoint, EvidenceSource, GroupContextInput, MissingDocumentPoint, WrongDocumentPoint
 from audit.engine.rule_engine import RuleContext, Sheet
 from audit.engine.rule_engine.contracts import RuleResource
 from audit.engine.rule_engine.fluent import Row
+from audit.proofs import ClauseProof, SupplyDefect, Violated
 from audit.tools.audit_diagnostics import missing_document, wrong_document
 from audit.tools.audit_ir import FieldFact, read_field
 
@@ -31,6 +32,7 @@ class TableRead:
         self.target = batch.by_audit_id[doc.file_version_id]
         self._formulas: dict[str, Any] = {}
         self.document_points: list[MissingDocumentPoint | WrongDocumentPoint | ConditionFailedPoint] = []
+        self.supply_defects: list[SupplyDefect] = []
 
     def batch_files(self, *kinds: str) -> list[AuditInput]:
         return list({item.audit_id: item for kind in kinds for item in self.batch.get_files_by_type(kind) if item.audit_id != self.target.audit_id}.values())
@@ -81,6 +83,9 @@ class TableRead:
         point = missing_document(document, part_number=part)
         if point not in self.document_points:
             self.document_points.append(point)
+        defect = SupplyDefect(point_id=point.point_id, mode="missing", document=document, part_number=part)
+        if defect not in self.supply_defects:
+            self.supply_defects.append(defect)
 
     def wrong_documents(self, document: str, part: str, found: Iterable[tuple[str, EvidenceSource]]) -> None:
         for value, source in found:
@@ -88,8 +93,21 @@ class TableRead:
                 point = wrong_document(document, part_number=part, found=value, source=source)
                 if point not in self.document_points:
                     self.document_points.append(point)
+                defect = SupplyDefect(point_id=point.point_id, mode="wrong_part", document=document, part_number=part, found_part_number=value, sources=point.sources)
+                if defect not in self.supply_defects:
+                    self.supply_defects.append(defect)
 
-    def finish(self, decision: Verdict) -> Verdict:
+    def finish(self, decision: CheckResult) -> CheckResult:
+        if isinstance(decision, (ClauseProof, PreparedProof)):
+            proof = decision.proof if isinstance(decision, PreparedProof) else decision
+            priority = decision.priority if isinstance(decision, PreparedProof) and decision.priority else "P1"
+            if proof.status == "NG" and self.supply_defects:
+                existing_ids = {point.point_id for point in proof.proof_points()}
+                extras = tuple(Violated(defect=defect) for defect in self.supply_defects if defect.point_id not in existing_ids)
+                if extras:
+                    proof = proof.model_copy(update={"outcomes": (*proof.outcomes, *extras)})
+            finished = self.facts.finish_proof(proof, priority=priority)
+            return finished if not isinstance(decision, PreparedProof) or decision.evidence is None else replace(finished, evidence=decision.evidence)
         points = (*decision.diagnostic_points, *(self.document_points if decision.status == "NG" else ()))
         return self.facts.finish(replace(decision, diagnostic_points=tuple(point for i, point in enumerate(points) if point not in points[:i]), priority=decision.priority or "P1"))
 
