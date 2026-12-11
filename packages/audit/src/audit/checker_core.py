@@ -6,14 +6,18 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
-from audit.contracts import AuditResultItem, DiagnosticPoint, EvidenceSource
+from audit.contracts import AuditResultItem, DiagnosticPoint, EvidenceSource, proof_result_fields
+from audit.fact_questions import BooleanFactEvaluation
+from audit.models import ExcelCell, FileSpan, Locator, public_locator
+from audit.proofs import ClauseProof, ConflictDefect, EqualsExpect, RuleGap, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, Violated
+from audit.tools.compare import compact
 
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
 _ENTRYPOINT = re.compile(r"^[a-zA-Z_]\w*:[a-zA-Z_]\w*$")
@@ -429,6 +433,48 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
     same_rule = declared and frozen is not None and semantic.get("clause_id") == clause and semantic.get("rule_version_id") == frozen[0] and not semantic.get("binding")
     rule_text = frozen[1][str(clause)] if declared and frozen is not None else ""
 
+    if same_rule and semantic.get("diagnostic_schema_version") == "2" and "clause_proof" in semantic:
+        observed_v2: dict[EvidenceSource, dict] = {}
+        raw_sources = semantic.get("sources")
+        if isinstance(raw_sources, list):
+            for source in raw_sources:
+                if isinstance(source, dict) and source.get("file_version_id") in references:
+                    try:
+                        anchor = EvidenceSource.model_validate({key: source[key] for key in EvidenceSource.model_fields if key in source})
+                        observed_v2[anchor] = source
+                    except ValidationError:
+                        continue
+        checked_proof: ClauseProof | None = None
+        try:
+            candidate = ClauseProof.model_validate(semantic["clause_proof"])
+            result = ProofChecker.verify_clause_proof(
+                candidate,
+                target_version=target if isinstance(target, str) else "",
+                allowed_versions=set(references),
+                rule_text=rule_text,
+            )
+            if result.proof is not None and result.proof.status == (finding.get("status") or "") and all(anchor in observed_v2 for anchor in result.proof.cited_sources()):
+                checked_proof = result.proof
+        except ValidationError:
+            checked_proof = None
+        if checked_proof is not None:
+            for key in ("supply", "supply_needs", "field_findings", "diagnostic_points"):
+                semantic.pop(key, None)
+            semantic.update(
+                rule_version_id=frozen[0] if declared and frozen is not None else "",
+                clause_id=clause if isinstance(clause, str) else "",
+                rule_text=rule_text,
+                sources=list(observed_v2.values()),
+                diagnostic_schema_version="2",
+                clause_proof=checked_proof.model_dump(mode="json"),
+                proof_points=[point.model_dump(mode="json") for point in checked_proof.proof_points()],
+                diagnostic_complete=not (checked_proof.fact_questions or any(isinstance(outcome, Undetermined) for outcome in checked_proof.outcomes)),
+            )
+            return {**finding, "locator": {**locator, "semantic": semantic}}
+
+    had_invalid_v2 = "clause_proof" in semantic or semantic.get("diagnostic_schema_version") == "2"
+    semantic.pop("clause_proof", None)
+    semantic.pop("proof_points", None)
     proposed = semantic.get("diagnostic_points", ())
     bound = same_rule and semantic.get("diagnostic_schema_version") == "1"
     row, sources = freeze_projected_points(
@@ -439,7 +485,7 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
         target=target if isinstance(target, str) else "",
         status=finding.get("status") or "",
         complete=bool(bound and semantic.get("diagnostic_complete") is True),
-        rejected=bool(proposed and not bound),
+        rejected=bool((proposed and not bound) or had_invalid_v2),
     )
     if not same_rule:
         semantic = {"evidence_incomplete": True, **({"binding": semantic["binding"]} if isinstance(semantic.get("binding"), str) else {})}
@@ -459,9 +505,231 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
     return {**finding, "locator": {**locator, "semantic": semantic}}
 
 
-def validate_results(results: Sequence[AuditResultItem | dict], *, target: FrozenTarget, inputs: Sequence[FrozenInput]) -> dict:
+class ProofVerificationError(ValueError):
+    """A proof could not be verified against the frozen execution inputs."""
+
+
+@dataclass(frozen=True)
+class ProofCheckResult:
+    ok: bool
+    errors: tuple[str, ...]
+    proof: ClauseProof | None = None
+
+
+def _contains_excerpt(excerpt: str, original: str, locator: Locator) -> bool:
+    if original == "\0":
+        return False
+    if isinstance(locator, ExcelCell):
+        from audit.tools.read import decimal_value
+
+        expected, found = decimal_value(excerpt), decimal_value(original)
+        if expected is not None and found is not None:
+            return expected == found
+    return "".join(excerpt.split()) in "".join(original.split())
+
+
+def _actual_matches_source(point: TargetDefect, original: str | None) -> bool:
+    actual = point.actual.strip()
+    excerpt = point.source.excerpt.strip()
+    if actual == excerpt:
+        return True
+    if actual and isinstance(point.source.locator, ExcelCell):
+        from audit.tools.read import decimal_value
+
+        expected, found = decimal_value(actual), decimal_value(excerpt)
+        if expected is not None and found is not None and expected == found:
+            return True
+    witness_text = original if original is not None and original != "\0" else point.source.excerpt
+    lines = witness_text.splitlines()
+    if actual:
+        if actual not in point.source.excerpt:
+            return False
+        return any((split := re.search(r"[:：]", line)) is not None and bool(line[: split.start()].strip()) and line[split.end() :].strip() == actual for line in lines)
+    if not excerpt:
+        return False
+    if isinstance(point.source.locator, ExcelCell) and len(lines) <= 1:
+        return False
+    field_key = compact(point.field)
+    for line in lines:
+        split = re.search(r"[:：]", line)
+        if split is None or line[split.end() :].strip():
+            continue
+        label_key = compact(line[: split.start()])
+        if label_key and (not field_key or field_key in label_key or label_key in field_key):
+            return True
+    return False
+
+
+class ProofChecker:
+    @staticmethod
+    def verify_clause_proof(
+        proof: ClauseProof,
+        *,
+        target_version: str,
+        allowed_versions: Collection[str],
+        rule_text: str,
+        text_reader: Callable[[str, Locator], str | None] | None = None,
+    ) -> ProofCheckResult:
+        # model_copy can bypass Pydantic validators. Revalidate all nested
+        # values before checking their links to inputs and rules.
+        try:
+            proof = ClauseProof.model_validate(proof.model_dump(round_trip=True))
+        except ValidationError as error:
+            return ProofCheckResult(False, tuple(dict.fromkeys(item["msg"] for item in error.errors(include_input=False))))
+        errors: list[str] = []
+        if proof.status == "ERR":
+            errors.append("invalid_proof_outcomes")
+        points = proof.proof_points()
+        if len({point.point_id for point in points}) != len(points):
+            errors.append("duplicate_point_id")
+
+        blank_sources = {point.source for point in points if isinstance(point, TargetDefect) and not point.source.excerpt.strip()}
+        originals_by_source: dict[EvidenceSource, str] = {}
+        for source in proof.cited_sources():
+            version, locator = source.file_version_id, source.locator
+            if version not in allowed_versions:
+                errors.append("source_version_not_frozen")
+                continue
+            if public_locator(locator) is None:
+                errors.append("invalid_public_locator")
+                continue
+            if text_reader is None or source.kind != "structure" or isinstance(locator, FileSpan):
+                continue
+            try:
+                original = text_reader(version, locator)
+            except (OSError, ValueError):
+                original = None
+            if original is None:
+                errors.append("locator_not_in_original")
+            else:
+                originals_by_source[source] = original
+                if source in blank_sources:
+                    if original.strip():
+                        errors.append("excerpt_mismatch")
+                elif source.excerpt.strip() and not _contains_excerpt(source.excerpt, original, locator):
+                    errors.append("excerpt_mismatch")
+
+        for point in points:
+            if isinstance(point, (TargetDefect, ScopeDefect, RuleGap)) and point.rule_quote not in rule_text:
+                errors.append("rule_quote_not_in_clause")
+            if isinstance(point, TargetDefect):
+                if point.source.file_version_id != target_version:
+                    errors.append("target_defect_wrong_version")
+                if point.source.kind == "structure" and not _actual_matches_source(point, originals_by_source.get(point.source)):
+                    errors.append("actual_excerpt_mismatch")
+                if isinstance(point.expect, EqualsExpect) and "".join(point.expect.authority_value.split()) not in "".join(point.expect.authority_source.excerpt.split()):
+                    errors.append("authority_excerpt_mismatch")
+            elif isinstance(point, SupplyDefect):
+                versions = set(point.checked_versions)
+                if target_version not in versions or not versions <= set(allowed_versions):
+                    errors.append("invalid_supply_checked_versions")
+                if point.mode == "wrong_part":
+                    assert point.found_part_number is not None
+                    if not any(
+                        source.file_version_id != target_version and source.file_version_id in versions and "".join(point.found_part_number.split()) in "".join(source.excerpt.split())
+                        for source in point.sources
+                    ):
+                        errors.append("wrong_part_source_mismatch")
+            elif isinstance(point, ConflictDefect):
+                for value, source in ((point.left_value, point.left_source), (point.right_value, point.right_source)):
+                    if source.kind == "structure" and not _contains_excerpt(value, source.excerpt, source.locator):
+                        errors.append("conflict_excerpt_mismatch")
+
+        return ProofCheckResult(not errors, tuple(dict.fromkeys(errors)), proof if not errors else None)
+
+
+def verify_fact_answer_proof(
+    evaluation: BooleanFactEvaluation,
+    answers: Mapping[str, bool | str | None],
+    *,
+    target_version: str,
+    allowed_versions: Collection[str],
+    rule_text: str,
+    text_reader: Callable[[str, Locator], str | None] | None = None,
+) -> tuple[str, str, tuple[Violated, ...]]:
+    status, reason, defects = evaluation.evaluate_proof(answers)
+    if evaluation.file_version_id != target_version:
+        return "ERR", "人工确认的事实不属于当前审核文件。", ()
+    if not defects:
+        return status, reason, ()
+    outcomes = tuple(Violated(defect=defect) for defect in defects)
+    result = ProofChecker.verify_clause_proof(ClauseProof(outcomes=outcomes), target_version=target_version, allowed_versions=allowed_versions, rule_text=rule_text, text_reader=text_reader)
+    if not result.ok:
+        return "ERR", "人工确认后的证明未通过宿主核验。", ()
+    return status, reason, outcomes
+
+
+def _failed_proof(data: dict) -> None:
+    data.update(
+        status="ERR",
+        suggestions="检查程序产出的证明未通过宿主核验。",
+        proof=None,
+        evidence=None,
+        scope=None,
+        empty_scope_basis=None,
+        assertions_performed=None,
+        fact_questions=[],
+        fact_evaluation=None,
+        clarifications=[],
+        diagnostic_points=[{"kind": "execution_failed", "point_id": "execution", "sources": []}],
+        diagnostic_complete=False,
+        diagnostic_rejected=False,
+    )
+
+
+def _validate_proof_result(
+    data: dict,
+    *,
+    target: FrozenTarget,
+    originals: Mapping[str, FrozenInput],
+    rule_text: str,
+    text_reader: Callable[[str, Locator], str | None] | None,
+) -> list[str]:
+    references = {target.file_version_id}
+    try:
+        proof = ClauseProof.model_validate(data["proof"])
+    except ValidationError:
+        _failed_proof(data)
+        return sorted(references)
+
+    checked = ProofChecker.verify_clause_proof(proof, target_version=target.file_version_id, allowed_versions=originals.keys(), rule_text=rule_text, text_reader=text_reader)
+    if checked.proof is None:
+        _failed_proof(data)
+        return sorted(references)
+    proof = checked.proof
+    sources = proof.cited_sources()
+    if any(source.source_sha256 is not None and source.source_sha256 != originals[source.file_version_id].sha256 for source in sources):
+        _failed_proof(data)
+        return sorted(references)
+
+    references.update(source.file_version_id for source in sources)
+    for point in proof.proof_points():
+        if isinstance(point, SupplyDefect):
+            references.update(point.checked_versions)
+    file_format = originals[target.file_version_id].filename.rsplit(".", 1)[-1].lower()
+    existing_suggestions = data.get("suggestions")
+    fields = proof_result_fields(proof, source_format=file_format)
+    if isinstance(existing_suggestions, str) and existing_suggestions.startswith("深度复核订正"):
+        fields["suggestions"] = existing_suggestions
+    data.update(
+        fields,
+        diagnostic_points=[],
+        diagnostic_complete=False,
+        diagnostic_rejected=False,
+        clarifications=[],
+    )
+    return sorted(references)
+
+
+def validate_results(
+    results: Sequence[AuditResultItem | dict],
+    *,
+    target: FrozenTarget,
+    inputs: Sequence[FrozenInput],
+    text_reader: Callable[[str, Locator], str | None] | None = None,
+) -> dict:
     """Results are attributed by explicit clause ID, never output position."""
-    input_ids = {item.file_version_id for item in inputs}
+    originals = {item.file_version_id: item for item in inputs}
     if target.file_version_id not in {item.file_version_id for item in inputs if item.role == "target"}:
         raise ValueError("result_target_missing")
     by_clause: dict[str, dict] = {}
@@ -472,12 +740,17 @@ def validate_results(results: Sequence[AuditResultItem | dict], *, target: Froze
             raise ValueError("result_unknown_clause")
         if clause in by_clause:
             raise ValueError("duplicate_clause_result")
-        if data.get("status") not in {"PASS", "NG", "UNABLE", "ERR", "NA"}:
+        if data.get("proof") is None and data.get("status") not in {"PASS", "NG", "UNABLE", "ERR", "NA"}:
             raise ValueError("invalid_result_status")
         if data.get("file_version_id", target.file_version_id) != target.file_version_id:
             raise ValueError("result_wrong_target")
-        references = data.get("evidence_file_version_ids", [target.file_version_id])
-        if not isinstance(references, (list, tuple)) or not references or any(value not in input_ids for value in references) or len(references) != len(set(references)):
+        rule = next(row for row in target.rules["rules"] if row.get("id") == clause)
+        rule_text = rule.get("rule_to_check") or ""
+        if data.get("proof") is not None:
+            references = _validate_proof_result(data, target=target, originals=originals, rule_text=rule_text, text_reader=text_reader)
+        else:
+            references = data.get("evidence_file_version_ids", [target.file_version_id])
+        if not isinstance(references, (list, tuple)) or not references or any(value not in originals for value in references) or len(references) != len(set(references)):
             raise ValueError("result_invalid_file_reference")
         # Validate the existing product evidence format and retain its source refs.
         override = data.pop("severity_override", None)
@@ -488,9 +761,9 @@ def validate_results(results: Sequence[AuditResultItem | dict], *, target: Froze
         for source in (checked.get("evidence") or {}).get("sources") or []:
             if source["file_version_id"] not in references:
                 raise ValueError("result_invalid_file_reference")
-        rule = next(row for row in target.rules["rules"] if row.get("id") == clause)
         checked = _graded(checked, rule)
-        _freeze_points(checked, references, rule.get("rule_to_check") or "", target.file_version_id)
+        if checked.get("proof") is None:
+            _freeze_points(checked, references, rule_text, target.file_version_id)
         by_clause[clause] = {**checked, "file_version_id": target.file_version_id, "evidence_file_version_ids": list(references)}
     findings, coverage = [], []
     for clause in clause_ids(target.rules):

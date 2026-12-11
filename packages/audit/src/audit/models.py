@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from typing import Annotated, Any, Literal, TypeAlias, cast
+from typing import Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter, ValidationError, field_validator, model_serializer, model_validator
 
 
 class Artifact(BaseModel):
@@ -89,6 +89,27 @@ class FileSpan(Artifact):
 
 Locator = Annotated[ExcelCell | ExcelRange | WordParagraph | WordCell | PdfPage | PdfBlock | PdfCell | FileSpan, Field(discriminator="kind")]
 
+
+class EvidenceSource(Artifact):
+    """Sanitized location of evidence used for one audit decision."""
+
+    file_version_id: str = Field(min_length=1)
+    kind: Literal["structure", "visual"]
+    locator: Locator
+    excerpt: str = Field(default="", max_length=500)
+    source_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.source_sha256 is None:
+            data.pop("source_sha256", None)
+        return data
+
+
+_Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
 _LOCATOR = TypeAdapter(Locator)
 _READER_METADATA = frozenset(
     {
@@ -166,18 +187,3 @@ def coerce_locator(raw: Locator | Mapping[str, Any]) -> Locator:
     if kind in ("image_region", "docx_image"):
         return FileSpan()
     return _LOCATOR.validate_python({key: value for key, value in raw.items() if key not in _READER_METADATA})
-
-
-Scalar: TypeAlias = str | int | float | bool | None
-
-
-class Predicate(Artifact):
-    field: str
-    op: Literal["not_empty", "empty", "eq", "ne", "in", "gt", "ge", "lt", "le"]
-    value: Scalar = None
-    values: list[Scalar] = Field(default_factory=list, max_length=256)
-
-
-class Citation(Artifact):
-    document_id: str
-    locator: Locator | None = None

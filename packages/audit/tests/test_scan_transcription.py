@@ -165,14 +165,15 @@ def test_a_transcribed_cell_is_cited_by_its_page_and_the_conclusion_says_so(tran
     with transcribed_tables() as facts:
         source = facts.cite(*cell(facts, "G-01"))
         verdict = facts.finish(ok("编号已填写。", None))
+    assert source.file_version_id == "v1"
     assert source.kind == "visual"
-    assert source.locator == '{"kind":"pdf_page","page":1,"file_version_id":"v1"}'
+    assert source.locator.model_dump(mode="json") == {"kind": "pdf_page", "page": 1}
     assert source.excerpt == f"{st.TRANSCRIBED}G-01"
     assert verdict.status == "PASS"
     assert verdict.reason == "编号已填写。（第1页是扫描页，内容由机器转写，请对照原件核实。）"
     assert [item.code for item in verdict.evidence.diagnostics] == ["scanned_page_transcribed"]
     # The conversion's own location of that page is the page, never a region of the drawn copy.
-    assert all("region" not in item.locator for item in verdict.evidence.sources)
+    assert all(getattr(item.locator, "region", None) is None for item in verdict.evidence.sources)
 
 
 def test_a_conclusion_read_from_an_unreadable_cell_is_not_reached(transcribed_tables):
