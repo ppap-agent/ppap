@@ -8,7 +8,7 @@ from audit.checker_core import ProofChecker, proof_text_reader
 from audit.checkers.uaes.U10.checker import required_mark_and_agreement
 from audit.contracts import AuditInput, GroupContextInput
 from audit.presets import preset_rule
-from audit.proofs import ClauseProof, ConflictDefect, NotApplicable, ScopeDefect, UnreadGap
+from audit.proofs import ClauseProof, ConflictDefect, NotApplicable, ScopeDefect, UnreadGap, ValueComparison
 from docx import Document
 from openpyxl import Workbook
 
@@ -54,7 +54,7 @@ def check(specification, drawing):
     return result, [(loc, text) for loc, text in sources if loc["file_version_id"] == "drawing-version"]
 
 
-@pytest.mark.parametrize(("grade", "expected"), [("AA", "PASS"), ("BB", "NG"), ("ＢＢ", "NG")])
+@pytest.mark.parametrize(("grade", "expected"), [("AA", "PASS"), ("ＡＡ", "NG"), ("BB", "NG"), ("ＢＢ", "NG")])
 def test_two_word_originals_cite_both_records(specification, tmp_path, grade, expected):
     path = tmp_path / "图纸.docx"
     drawing = Document()
@@ -89,6 +89,36 @@ def test_combined_field_cites_its_value_cell(specification, tmp_path):
     assert (grade.left_value, grade.right_value, grade.evaluate()) == ("AA", "ＡＡ", True)
     assert (standard.left_value, standard.right_value, standard.evaluate()) == ("STD 1", "STD 1", True)
     assert grade.right_source.excerpt == standard.right_source.excerpt == "ＡＡ STD 1"
+
+
+@pytest.mark.parametrize(("spec_grade", "written_grade"), [("A1", "A①"), ("AIV", "AⅣ")])
+@pytest.mark.parametrize("combined", [True, False])
+def test_compatibility_symbols_cannot_stand_for_a_digit_or_letters(specification, tmp_path, spec_grade, written_grade, combined):
+    spec = Document()
+    spec.add_paragraph()
+    spec.add_paragraph(f"牌号：{spec_grade}")
+    spec.add_paragraph("执行标准：STD 1")
+    spec.save(specification)
+    path = tmp_path / "图纸.xlsx"
+    book = Workbook()
+    if combined:
+        book.active.append(["材料", f"{written_grade} STD 1"])
+    else:
+        book.active.append(["牌号", written_grade])
+        book.active.append(["执行标准", "STD 1"])
+    book.save(path)
+    book.close()
+    peer = AuditInput(audit_id="drawing", file_url=str(path))
+    result = required_mark_and_agreement(specification, GroupContextInput(by_doc_type={"图纸": [peer]}))
+    proof = verified(result, specification, drawing=path)
+    assert not ValueComparison("compatibility_text").matches(spec_grade, written_grade)
+    if combined:
+        assert proof.status == "UNABLE" and all(isinstance(p, UnreadGap) for p in proof.proof_points())
+        assert any(s.file_version_id == "drawing" and s.locator.cell == "B1" and s.excerpt == f"{written_grade} STD 1" for s in result.evidence.sources)
+    else:
+        (point,) = proof.proof_points()
+        assert proof.status == "NG" and isinstance(point, ConflictDefect)
+        assert (point.left_value, point.right_value, point.right_source.locator.cell) == (spec_grade, written_grade, "B1")
 
 
 def test_word_table_text_points_into_its_cell_not_a_body_paragraph(specification, tmp_path):

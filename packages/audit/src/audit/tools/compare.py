@@ -8,6 +8,13 @@ from typing import TypeVar
 
 from audit.models import Artifact, _Text
 
+_ASCII_WIDTH = str.maketrans({c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)})
+
+
+def fold_ascii_width(value: str) -> str:
+    """Read full-width ASCII glyphs as their half-width counterparts, preserving case and other symbols."""
+    return value.translate(_ASCII_WIDTH)
+
 
 def compact(value: object) -> str:
     """Comparable text: width-folded, spaces removed, case-folded, trailing colon dropped."""

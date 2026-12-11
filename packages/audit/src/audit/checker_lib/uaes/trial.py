@@ -13,7 +13,7 @@ from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.checker_lib.uaes.tables import HOLLOW, PLACEHOLDERS
 from audit.contracts import EvidenceSource
 from audit.evidence import cell_locator, read_cell
-from audit.tools.compare import compact
+from audit.tools.compare import compact, fold_ascii_width
 from audit.tools.read import FormText, located_text
 
 SELECTED = "☑✓√✔■"
@@ -47,13 +47,8 @@ def folded(text: str) -> str:
     return re.sub(r"[\W_]+", "", compact(str(text).translate(TRADITIONAL)))
 
 
-# TA:1 allows width, spaces and hyphens only. Do not change case, underscore,
-# slashes, or strip other punctuation (and do not NFKC-fold unrelated symbols).
-_WIDTH = str.maketrans({c: c - 0xFEE0 for c in range(0xFF01, 0xFF5F)})
-
-
 def part_key(value: str) -> str:
-    return re.sub(r"[\s\-‐‑]+", "", value.translate(_WIDTH))
+    return re.sub(r"[\s\-‐‑]+", "", fold_ascii_width(value))
 
 
 def labelled_identifiers(doc: Original, aliases: tuple[str, ...], reads: OriginalReads) -> dict[str, list[EvidenceSource]]:

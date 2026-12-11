@@ -17,7 +17,7 @@ from documents.table.address import ref
 from audit.checker_lib.uaes.evidence import OriginalReads
 from audit.contracts import AuditInput, EvidenceSource
 from audit.tools.batch import version_of
-from audit.tools.compare import compact
+from audit.tools.compare import compact, fold_ascii_width
 from audit.tools.records import single
 from audit.tools.visual import transcribe
 
@@ -77,11 +77,12 @@ def labelled_material(lines: list[tuple[str, dict | None]], witness) -> list[str
     labels = "|".join(re.escape(label) for label in sorted(MATERIAL_LABELS, key=len, reverse=True))
     found = []
     for index, (line, _) in enumerate(lines):
-        match = re.match(rf"\s*(?:{labels})\s*(?:/\s*[A-Za-z ]+)?\s*[:：]\s*(.+)", unicodedata.normalize("NFKC", line))
-        if match and match.group(1).strip():
-            value = match.group(1).strip()
-            witness("material", re.split("[:：]", line, maxsplit=1)[-1].strip(), index)
-            found.append(value)
+        parts = re.split("[:：]", line, maxsplit=1)
+        if len(parts) == 2 and re.fullmatch(rf"\s*(?:{labels})\s*(?:/\s*[A-Za-z ]+)?\s*", unicodedata.normalize("NFKC", parts[0])):
+            value = parts[1].strip()
+            if value:
+                witness("material", value, index)
+                found.append(fold_ascii_width(value))
     return list(dict.fromkeys(found))
 
 
@@ -189,7 +190,7 @@ class MaterialGrades:
         words = sources[0].excerpt.split()
         grade_words = len(record[0].split())
         raw = " ".join(words[:grade_words] if role == "grade" else words[grade_words:])
-        return (raw, tuple(sources)) if exact(unicodedata.normalize("NFKC", raw)) == value else (value, ())
+        return (raw, tuple(sources)) if exact(fold_ascii_width(raw)) == value else (value, ())
 
     def unambiguous(self) -> _Partial | None:
         """Incomplete records may corroborate a pair, never contradict it or supply an unrelated half."""
@@ -223,7 +224,7 @@ def material_records(item: AuditInput, reads: OriginalReads, *, source: Literal[
             elif key in {"grade", "standard"}:
                 value = exact(value)
             anchor = reads.record({**location, "fact": key}, value, version)
-            index = unicodedata.normalize("NFKC", value) if key == "material" else value
+            index = fold_ascii_width(value) if key == "material" else value
             witnesses.setdefault((key, exact(index)), []).append(anchor)
     if source == "图纸" and not (pairs or combined) and path.suffix.lower() == ".pdf":
         combined, observed = drawing_title_material(item, reads)
