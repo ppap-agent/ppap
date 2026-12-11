@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Sequence
-from hashlib import sha256
 from typing import Any
 
 import fitz
 from documents.original import Original
 from documents.table.address import ref
+from documents.table.reader import EvidenceBudget, TableReader
 
 from audit.checker_lib.uaes.table_read import TableRead
 from audit.checker_lib.uaes.tables import TableFacts
@@ -42,6 +43,34 @@ def examined_range(read: TableRead | TableFacts, sheet: Sheet, top: int, left: i
     return site
 
 
+def native_text_table(doc: Original, sheet_name: str) -> TableReader | None:
+    """Read cells and their overlapping drawings from the original worksheet."""
+    if doc.path.suffix.lower() not in {".xls", ".xlsx", ".xlsm"}:
+        return None
+    try:
+        table = next((t for t in doc.snapshot.get("tables", ()) if t["id"] == sheet_name), None)
+        return TableReader(table, EvidenceBudget()) if table is not None else None
+    except (ValueError, OSError):
+        return None
+
+
+def checked_text_range(read: TableRead | TableFacts, sheet: Sheet, top: int, left: int, bottom: int, right: int) -> EvidenceSource | None:
+    """A native range can support a negative text search only after every original cell was readable."""
+    facts = read if isinstance(read, TableFacts) else read.facts
+    version = facts.scope.version_for_worksheet(sheet.ws)
+    doc, _ = facts.originals[version]
+    site = native_range_site(doc, sheet.title, top, left, bottom, right)
+    if site is None or (reader := native_text_table(doc, sheet.title)) is None:
+        return None
+    try:
+        if any(reader.cell(row, col)["state"] != "known" for row in range(top, bottom + 1) for col in range(left, right + 1)):
+            return None
+    except ValueError:
+        return None
+    facts.reads.include((site,))
+    return site
+
+
 def native_range_site(doc: Original, sheet: str, top: int, left: int, bottom: int, right: int) -> EvidenceSource | None:
     """Locate a rectangle already searched by a reader, never a conversion worksheet."""
     if doc.path.suffix.lower() not in {".xls", ".xlsx", ".xlsm"} or not (0 < top <= bottom and 0 < left <= right):
@@ -69,5 +98,5 @@ def sites(*sources: EvidenceSource | None) -> tuple[EvidenceSource, ...]:
 
 def occurrence(name: str, sources: Iterable[EvidenceSource]) -> str:
     """Keep repeated obligations distinct and the same place stable if a written value is corrected."""
-    key = "\0".join(f"{source.file_version_id}:{source.locator.model_dump_json()}" for source in sources)
-    return f"{name}:{sha256(key.encode()).hexdigest()[:16]}" if key else name
+    places = [(source.file_version_id, *source.locator.model_dump().values()) for source in sources]
+    return f"{name}:{json.dumps(places, ensure_ascii=False, separators=(',', ':'))}" if places else name

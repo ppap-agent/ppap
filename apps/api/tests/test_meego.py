@@ -15,6 +15,8 @@ from threading import Barrier, Lock
 import httpx
 import pytest
 from api import create_app
+from audit.models import EvidenceSource, FileSpan
+from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
 from fastapi.testclient import TestClient
 from product.feishu import UserTokens
 from product.identity import SESSION_COOKIE
@@ -1731,16 +1733,38 @@ class WrittenSpace(NativeSpace):
                     status = "NG" if index < ng else "UNABLE" if index < ng + unable else "PASS"
                     cid, key = clause["id"], f"{fid}:rule:{clause['id']}"
                     coverage.append({"file_version_id": fid, "id": cid, "coverage": "executed", "item_key": key})
-                    semantic = {"rule_version_id": rule["id"], "clause_id": cid, "rule_text": clause.get("rule_to_check", ""), "sources": [], "diagnostic_schema_version": "1"}
-                    if status != "PASS":
-                        semantic.update(diagnostic_points=[{"kind": "diagnostic_unavailable", "point_id": "execution", "sources": []}], diagnostic_complete=True)
-                    said = {"NG": "没有写检验频次", "UNABLE": "需要核对签字是否齐全", "PASS": ""}[status]
+                    rule_text = clause["rule_to_check"]
+                    source = EvidenceSource(file_version_id=fid, kind="structure", locator=FileSpan(), excerpt="")
+                    if status == "NG":
+                        outcome = Violated(
+                            defect=ScopeDefect(
+                                point_id=cid,
+                                requirement=rule_text,
+                                observation="没有写检验频次",
+                                rule_quote=rule_text,
+                                scope=ReadScope(total=1, checked=1),
+                                sources=(source,),
+                            )
+                        )
+                    elif status == "UNABLE":
+                        outcome = Undetermined(gap=UnreadGap(point_id=cid, scope_label="签字", reason="需要核对签字是否齐全"))
+                    else:
+                        outcome = Met(witnesses=(source,), summary="本项符合要求")
+                    proof = ClauseProof(outcomes=(outcome,))
+                    semantic = {
+                        "rule_version_id": rule["id"],
+                        "clause_id": cid,
+                        "rule_text": rule_text,
+                        "sources": [anchor.model_dump(mode="json") for anchor in proof.cited_sources()],
+                        "diagnostic_schema_version": "2",
+                        "clause_proof": proof.model_dump(mode="json"),
+                    }
                     findings.append(
                         {
                             "item_key": key,
                             "item": clause.get("rule_to_check", ""),
                             "status": status,
-                            "suggestions": said,
+                            "suggestions": proof.derive_reason(),
                             "review": None,
                             "locator": {"file_version_id": fid, "rule_item_id": cid, "semantic": semantic},
                         }
@@ -2462,7 +2486,8 @@ def test_rejecting_rolls_the_handin_node_back_clears_the_conclusion_and_returns_
         assert (view["unaudited_fields"], view["previous_rejected"], view["review"], view["stale"]) == ([], [], None, False)
         first, second = view["items"]
         assert set(first) == {"key", "number", "document", "file", "field_name", "location", "text"}
-        assert (first["number"], first["document"], first["file"], first["field_name"]) == ("1-S1", "控制计划", "控制计划.xlsx", "控制计划") and first["text"].startswith("核对《控制计划》")
+        assert (first["number"], first["document"], first["file"], first["field_name"]) == ("1-S1", "控制计划", "控制计划.xlsx", "控制计划")
+        assert first["text"] == "重新取证：签字。未读到的原因：需要核对签字是否齐全。"
         # What the space configured for a conditional approval, and the fields an item the SQE adds may belong to.
         assert view["form"] == {"category": {"type": "text", "options": []}, "deadline": True, "list": True, "fields": [{"field_key": "field_files", "name": "控制计划"}]}
 
@@ -3794,7 +3819,8 @@ def test_the_control_lists_the_items_of_the_latest_round_as_its_records_were_wri
         [group] = listed["groups"]
         assert (group["kind"], group["document"], group["file"], group["count"]) == ("file", "控制计划", "控制计划.xlsx", 1)
         assert {key: group["rows"][0][key] for key in ("kind", "number", "problem")} == {"kind": "item", "number": "1-1", "problem": "没有写检验频次"}
-        assert "1-1）没有写检验频次" in host.values["field_opinion"] and "本次没有提交" not in json.dumps(listed, ensure_ascii=False)
+        assert "1-1）" in host.values["field_opinion"] and "没有写检验频次 →" in host.values["field_opinion"]
+        assert "本次没有提交" not in json.dumps(listed, ensure_ascii=False)
         counts = payload["opinion"]["counts"]
         shown = space.summary()
         assert (shown["items_round"], shown["round"]["check_items"]) == (round_id, counts["customer"] + counts["technical"])

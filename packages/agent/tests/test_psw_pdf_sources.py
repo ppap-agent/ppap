@@ -20,11 +20,14 @@ from openpyxl import Workbook
 
 
 @pytest.mark.parametrize("company", ["li", "nio"])
+@pytest.mark.parametrize("checked", [True, False])
 @pytest.mark.parametrize(
     ("alteration", "expected"),
     [(None, "PASS"), ("file_version_id", "UNABLE"), ("source_sha256", "UNABLE"), ("page", "UNABLE"), ("bbox", "UNABLE"), ("coordinate_system", "UNABLE")],
 )
-def test_submission_visual_fallback_keeps_only_verified_original_locations(tmp_path, monkeypatch, company, alteration, expected):
+def test_submission_visual_fallback_keeps_only_verified_original_locations(tmp_path, monkeypatch, company, checked, alteration, expected):
+    if not alteration and not checked:
+        expected = "NG"
     pdf = tmp_path / "original.pdf"
     with fitz.open() as document:
         page = document.new_page(width=240, height=320)
@@ -68,15 +71,15 @@ def test_submission_visual_fallback_keeps_only_verified_original_locations(tmp_p
         }
         if alteration:
             locator[alteration] = {"file_version_id": "foreign-version", "source_sha256": "0" * 64, "page": 2, "bbox": [-1, 55, 35, 65], "coordinate_system": "image_pixels"}[alteration]
-        witness(locator, "The located submission option is checked.", visual=True)
-        return {"submission_any_checked": True, "submission_other_present": False}
+        witness(locator, f"Submission option checked: {checked}.", visual=True)
+        return {"submission_any_checked": checked, "submission_other_present": False}
 
-    def observe(audit, rule_no, witness, _cache, _read_single):
+    def observe(audit, rule_no, witness, _cache):
         # This unit controls established facts at the current object-reader
         # boundary. The real policy and downstream provenance checks still run.
         assert rule_no == 7
         facts = read(audit, PSW_RULE_FIELDS[rule_no], witness, operation=f"psw_rule_{rule_no}")
-        return facts, evaluate_psw_observation(rule_no, facts)
+        return evaluate_psw_observation(rule_no, facts)
 
     monkeypatch.setattr("audit.engine.checkers.psw_scope.evaluate_psw_pdf_rule", observe)
     leaf = "L17" if company == "li" else "N17"
@@ -89,10 +92,10 @@ def test_submission_visual_fallback_keeps_only_verified_original_locations(tmp_p
         result = clause_7(Original("frozen-pdf", pdf), batch)
     assert calls == ["psw_rule_7"]  # The incomplete converted table used the original.
     assert result.status == expected
-    assert result.checks_performed == (1 if expected == "PASS" else None)
-    assert result.evidence.used == ("visual" if expected == "PASS" else "none")
+    assert result.checks_performed == (1 if expected in {"PASS", "NG"} else None)
+    assert result.evidence.used == ("visual" if expected in {"PASS", "NG"} else "none")
     assert result.evidence.conversion_strategies == ("native_pdf", "ocr_llm")
-    assert len(result.evidence.sources) == (expected == "PASS")
+    assert len(result.evidence.sources) == (expected in {"PASS", "NG"})
     status, _, incomplete, sources = _checker_finding(
         result,
         file_version_id="frozen-pdf",
@@ -100,7 +103,7 @@ def test_submission_visual_fallback_keeps_only_verified_original_locations(tmp_p
         frozen_sha256={"frozen-pdf": digest},
     )
     assert status == expected
-    if expected == "PASS":
+    if expected in {"PASS", "NG"}:
         assert incomplete is False
         observed = result.evidence.sources[0]
         assert observed.file_version_id == "frozen-pdf"

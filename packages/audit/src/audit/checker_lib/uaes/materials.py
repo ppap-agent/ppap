@@ -909,7 +909,7 @@ class MaterialList:
         reading, error = read_visual_fields(self.batch.by_audit_id[self.doc.file_version_id], fields, native=False)
         self.tables.reads.include(reading.sources)
         if error:
-            raise ReadAbort(Decision(error.status), error.reason)
+            raise error
         if not reading.sources:
             raise unable("签署没有可定位的原件依据，需人工复核。")
         return reading

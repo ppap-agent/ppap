@@ -1,7 +1,7 @@
 """全功能检验报告。"""
 
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from decimal import Decimal
 
 from audit.checker_lib.nio.proof_shard_a import (
@@ -15,6 +15,7 @@ from audit.checker_lib.nio.proof_shard_a import (
     ClauseEvidence,
     ScannedTable,
     check_workbook,
+    decimal_number,
     fact_sources,
     label_cells,
     measurement_number,
@@ -28,11 +29,12 @@ from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource
-from audit.proofs import ClauseProof, is_blank_token
-from audit.tools.audit_ir import Read, Unread
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from audit.proofs import BoundsCriterion, ClauseProof, bound_value, is_blank_token
+from audit.tools.audit_ir import RawFact, Read, Unread, check_bounds
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, unique_point_id
 from audit.tools.compare import compact
 from audit.tools.layout_extractors import DetailRow
+from audit.tools.measurement_formula import MeasurementFormula, MeasurementOperands
 from documents.original import Original
 
 _NA = ("NA", "N/A")
@@ -42,8 +44,12 @@ _METRIC_DIRECTIONS = frozenset({"x", "y", "z", "nd"})
 _DEVIATION_FIELDS = ("测量偏差值", "Centering")
 _TOLERANCES = ("上公差", "下公差")
 _MARKER = re.compile(r"[A-Za-z]{1,4}\d{1,4}")
-_PRECISION = Decimal("0.02")
+_TOLERANCE_INTERVAL = MeasurementFormula(kind="tolerance_interval")
+_CENTERING = MeasurementFormula(kind="centering", tolerance=Decimal("0.02"))
+_RANGE = MeasurementFormula(kind="normalized_range", tolerance=Decimal("0.02"))
 _EPSILON = Decimal("0.000000001")
+_METRIC_LIMIT = Decimal("0.66")
+_METRIC_BOUND = BoundsCriterion(unit="无量纲", lower=-_METRIC_LIMIT, upper=_METRIC_LIMIT, allowed_tokens=("", *_NA))
 
 
 def _label_tokens(value: object) -> tuple[str, ...]:
@@ -183,7 +189,7 @@ def _na_tolerances(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow
         evidence.unread("主要控制方向", direction)
 
 
-def _deviations(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow) -> tuple[list[tuple[Read[object], Decimal]], list[Unread]] | None:
+def _deviations(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow) -> tuple[list[Read[object]], list[Unread]] | None:
     start = table.column("测量偏差值")
     stop_role = "IQG" if "IQG" in table.headers else "Centering"
     stop = table.column(stop_role)
@@ -191,7 +197,7 @@ def _deviations(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow) -
         evidence.fail("测量偏差值", f"实测列应位于测量偏差值至{stop_role}之前", "实测列的位置范围无效", (table.headers["测量偏差值"], table.headers[stop_role]))
         return None
 
-    known: list[tuple[Read[object], Decimal]] = []
+    known: list[Read[object]] = []
     unknown: list[Unread] = []
     for col in range(start, stop):
         fact = read_cell(evidence.carrier, table.sheet, row.row_index, col, inherit_merge=True)
@@ -200,8 +206,8 @@ def _deviations(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow) -
             # value or an unread transcription could still be a measurement.
             if fact.source is None or not fact.source.excerpt.startswith("#"):
                 unknown.append(fact)
-        elif (number := measurement_number(fact.raw)) is not None and all(prior.source != fact.source for prior, _ in known):
-            known.append((fact, number))
+        elif decimal_number(fact.raw) is not None and all(prior.source != fact.source for prior in known):
+            known.append(fact)
     return known, unknown
 
 
@@ -228,7 +234,7 @@ def _has_deviation(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow
         return
     measurements, unknown = result
     if measurements:
-        evidence.met(measurements[0][0].source)
+        evidence.met(measurements[0].source)
     elif unknown:
         evidence.gap("测量偏差值", "实测值尚未读清", fact_sources(*unknown))
     else:
@@ -290,40 +296,60 @@ def _range_comparison(evidence: ClauseEvidence, table: ScannedTable, row: Detail
         return
 
     tolerances = tuple(row.fields[field] for field in _TOLERANCES)
-    if any(isinstance(fact, Read) and text(fact.raw).upper() in _NA for fact in tolerances):
-        evidence.met(*fact_sources(*tolerances, measurements[0][0]))
-        return
     for field, fact in zip(_TOLERANCES, tolerances, strict=True):
-        if isinstance(fact, Read) and is_blank_token(fact.raw, blank_tokens=_NUMERIC_BLANKS):
-            evidence.require(field, fact, _NUMERIC_BLANKS)
+        if isinstance(fact, Read) and is_blank_token(fact.raw):
+            evidence.require(field, fact)
+    if any(isinstance(fact, Read) and text(fact.raw).upper() in _NA for fact in tolerances):
+        for field, fact in zip(_TOLERANCES, tolerances, strict=True):
+            evidence.unread(field, fact)
+        evidence.met(*fact_sources(*tolerances, measurements[0]))
+        return
     nominal = row.fields["名义值"]
     basis = (*tolerances, nominal)
     upper, lower, center = (_numeric_or_default(fact, default=Decimal(0) if index == 2 else None) for index, fact in enumerate(basis))
     if upper is None or lower is None or center is None:
         for field, fact, value in zip((*_TOLERANCES, "名义值"), basis, (upper, lower, center), strict=True):
-            if value is None and (not isinstance(fact, Read) or not is_blank_token(fact.raw, blank_tokens=_NUMERIC_BLANKS)):
+            if value is None and (not isinstance(fact, Read) or not is_blank_token(fact.raw)):
                 evidence.gap(field, f"“{field}”无法读成数值，不能确定公差范围", fact_sources(fact))
         return
-    lo, hi = sorted((center + lower, center + upper))
-    for fact, value in measurements:
-        evidence.bounds(
-            "测量偏差值",
-            fact,
-            value,
-            lo - _EPSILON,
-            hi + _EPSILON,
-            observation=f"偏差值{value}超出公差范围[{lo}, {hi}]",
-            requirement=f"偏差值应在[{lo}, {hi}]内",
-            basis=fact_sources(*basis),
-        )
+    for fact in measurements:
+        _compare_formula(evidence, "测量偏差值", fact, _TOLERANCE_INTERVAL, tolerances[0], tolerances[1], nominal)
+
+
+def _compare_formula(
+    evidence: ClauseEvidence,
+    field: str,
+    actual: RawFact[object],
+    formula: MeasurementFormula,
+    upper: RawFact[object],
+    lower: RawFact[object],
+    nominal: RawFact[object] | None = None,
+    measurements: Sequence[Read[object]] = (),
+) -> None:
+    inputs = (upper, lower, *((nominal,) if nominal is not None else ()), *measurements)
+    translated = tuple(evidence.carrier.translate_fact(fact) for fact in (actual, *inputs))
+    if any(not isinstance(fact, Read) for fact in translated):
+        evidence.gap(field, "计算所需的原件数值尚未读全", fact_sources(*translated))
+        return
+    actual, top, bottom, *other = (fact for fact in translated if isinstance(fact, Read))
+    center = other.pop(0).source if nominal is not None else None
+    operands = MeasurementOperands(formula=formula, upper=top.source, lower=bottom.source, nominal=center, measurements=tuple(fact.source for fact in other))
+    bounds = operands.bounds()
+    if bounds is None or actual.source.kind != "structure" or not operands.belongs_to(actual.source.file_version_id, actual.source.locator):
+        evidence.gap(field, "缺少可逐格重算的同一测点原件数值和位置", fact_sources(*translated))
+        return
+    criterion = BoundsCriterion(unit="原值", lower=bounds[0], upper=bounds[1], operands=operands, require_number=True)
+    proof = check_bounds(actual, criterion, point_id=unique_point_id(evidence._ids, field), field=field, rule_quote=evidence.rule_text)
+    evidence.outcomes.extend(proof.outcomes)
+    evidence.target_checks.extend(proof.target_checks)
 
 
 def _numeric_or_default(fact: object, *, default: Decimal | None = None) -> Decimal | None:
     if not isinstance(fact, Read):
         return None
-    if is_blank_token(fact.raw, blank_tokens=_NUMERIC_BLANKS):
+    if is_blank_token(fact.raw):
         return default
-    return measurement_number(fact.raw)
+    return decimal_number(fact.raw)
 
 
 def _calculation(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow, *, metric: str) -> None:
@@ -338,7 +364,7 @@ def _calculation(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow, 
 
     upper_fact, lower_fact = (row.fields[field] for field in _TOLERANCES)
     upper, lower = (_numeric_or_default(fact) for fact in (upper_fact, lower_fact))
-    if upper is None or lower is None or abs(upper - lower) < _EPSILON:
+    if upper is None or lower is None or upper == lower:
         unknown_limits = [fact for fact in (upper_fact, lower_fact) if isinstance(fact, Unread)]
         if unknown_limits:
             evidence.gap("上下公差", "公差尚未读清，无法确认计算条件", fact_sources(*unknown_limits))
@@ -356,60 +382,26 @@ def _calculation(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow, 
     if not measurements:
         evidence.met(*fact_sources(point, row.fields["测量偏差值"]))
         return
-    values = [value for _, value in measurements]
-    basis = (*fact_sources(upper_fact, lower_fact), *(fact.source for fact, _ in measurements))
-
-    if metric == "Centering":
-        nominal = row.fields["名义值"]
-        center = _numeric_or_default(nominal, default=Decimal(0))
-        if center is None:
-            evidence.gap("名义值", "名义值无法读成数值，无法核对中性值", fact_sources(nominal))
-            return
-        expected = (sum(values, Decimal(0)) / len(values) - center) / (upper - lower)
-        basis += fact_sources(nominal)
-    else:
-        expected = (max(values) - min(values)) / (upper - lower)
-
-    actual = row.fields[metric]
-    if not isinstance(actual, Read):
-        evidence.unread(metric, actual)
+    nominal = row.fields["名义值"] if metric == "Centering" else None
+    if nominal is not None and _numeric_or_default(nominal, default=Decimal(0)) is None:
+        evidence.gap("名义值", "名义值无法读成数值，无法核对中性值", fact_sources(nominal))
         return
-    value = _numeric_or_default(actual)
-    if value is not None:
-        evidence.bounds(
-            metric,
-            actual,
-            value,
-            expected - _PRECISION,
-            expected + _PRECISION,
-            observation=f"{metric}记录值为{value}，重算值为{expected:.4f}",
-            requirement=f"{metric}与重算值相差不得超过0.02",
-            basis=basis,
-        )
-    elif is_blank_token(actual.raw, blank_tokens=(*_NUMERIC_BLANKS, *_NA)):
-        evidence.require(metric, actual, (*_NUMERIC_BLANKS, *_NA))
-    else:
+    actual = row.fields[metric]
+    if isinstance(actual, Read) and _numeric_or_default(actual) is None and not is_blank_token(actual.raw):
         evidence.gap(metric, f"{metric}无法读成数值", (actual.source,))
+        return
+    _compare_formula(evidence, metric, actual, _CENTERING if metric == "Centering" else _RANGE, upper_fact, lower_fact, nominal, measurements)
 
 
 def _threshold(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow, *, metric: str) -> None:
-    fact = row.fields[metric]
-    if not isinstance(fact, Read):
-        evidence.unread(metric, fact)
-        return
-    value = _numeric_or_default(fact)
-    if value is None:
-        if is_blank_token(fact.raw, blank_tokens=(*_NUMERIC_BLANKS, *_NA)):
-            evidence.met(*fact_sources(row.fields["测点号"], fact))
-        else:
-            evidence.gap(metric, f"{metric}不是数值，无法判断阈值", (fact.source,))
-        return
-    limit = Decimal("0.66")
-    if Decimal("0.33") < abs(value) <= limit:
+    fact = evidence.carrier.translate_fact(row.fields[metric])
+    proof = check_bounds(fact, _METRIC_BOUND, point_id=f"{table.sheet.title}/{row.row_index}/{metric}", field=metric, rule_quote=evidence.rule_text)
+    evidence.outcomes.extend(proof.outcomes)
+    evidence.target_checks.extend(proof.target_checks)
+    if isinstance(fact, Read) and (value := bound_value(str(fact.raw), _METRIC_BOUND.unit)) is not None and Decimal("0.33") < abs(value) <= _METRIC_LIMIT:
         point = row.fields["测点号"]
         if isinstance(point, Read):
             evidence.notes.append(f"测点{point.raw}（{table.sheet.title}第{row.row_index}行）{metric}绝对值大于0.33，且不超过0.66。")
-    evidence.bounds(metric, fact, value, -limit, limit, observation=f"{metric}绝对值大于0.66", requirement=f"{metric}绝对值不得大于0.66")
 
 
 def _check(doc: Original, batch: GroupContextInput, identifier: str, check: Callable[[ClauseEvidence], None]) -> ClauseProof | PreparedProof:
@@ -446,12 +438,12 @@ def clause_6(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     return _check(doc, batch, "N01:6", _markers)
 
 
-@clause("N01:7", formats=STANDARD_TABLE_FORMATS)
+@clause("N01:7", formats=STANDARD_TABLE_FORMATS, field_criteria={"测量偏差值": _TOLERANCE_INTERVAL})
 def clause_7(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return _check(doc, batch, "N01:7", lambda evidence: _measured_rows(evidence, ("名义值", *_TOLERANCES, *_DEVIATION_FIELDS), _range_comparison, target_only=True))
 
 
-@clause("N01:8", formats=STANDARD_TABLE_FORMATS)
+@clause("N01:8", formats=STANDARD_TABLE_FORMATS, field_criteria={"Centering": _CENTERING})
 def clause_8(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return _check(
         doc,
@@ -461,12 +453,12 @@ def clause_8(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     )
 
 
-@clause("N01:9", formats=STANDARD_TABLE_FORMATS)
+@clause("N01:9", formats=STANDARD_TABLE_FORMATS, field_criteria={"Centering": _METRIC_BOUND})
 def clause_9(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return _check(doc, batch, "N01:9", lambda evidence: _measured_rows(evidence, ("Centering",), lambda proof, table, row: _threshold(proof, table, row, metric="Centering")))
 
 
-@clause("N01:10", formats=STANDARD_TABLE_FORMATS)
+@clause("N01:10", formats=STANDARD_TABLE_FORMATS, field_criteria={"Range": _RANGE})
 def clause_10(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return _check(
         doc,
@@ -476,6 +468,6 @@ def clause_10(doc: Original, batch: GroupContextInput) -> ClauseProof | Prepared
     )
 
 
-@clause("N01:11", formats=STANDARD_TABLE_FORMATS)
+@clause("N01:11", formats=STANDARD_TABLE_FORMATS, field_criteria={"Range": _METRIC_BOUND})
 def clause_11(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return _check(doc, batch, "N01:11", lambda evidence: _measured_rows(evidence, ("Range",), lambda proof, table, row: _threshold(proof, table, row, metric="Range")))

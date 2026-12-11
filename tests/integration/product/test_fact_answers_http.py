@@ -5,6 +5,8 @@ from uuid import uuid4
 import fitz
 import pytest
 from api import create_app
+from api.fact_answers import FactAnswerReceipt
+from audit.proofs import ClauseProof
 from fastapi.testclient import TestClient
 from product import build_product_store
 from product.identity import SESSION_COOKIE
@@ -53,7 +55,9 @@ def test_http_fact_answer_and_report_keep_the_original(auth_store_factory, tmp_p
         assert alice.user_id not in text and version["id"] not in text and round_id not in text
     reopened = build_product_store(store.settings, objects=store.objects, role="api")
     assert reopened.get_round(round_id) == original
-    assert reopened.read_fact_answer_operation(alice, round_id, request["operation_id"]) == receipt
+    stored = reopened.read_fact_answer_operation(alice, round_id, request["operation_id"])
+    assert ClauseProof.model_validate(stored["results"][0]["clause_proof"]).status == receipt["results"][0]["status"]
+    assert FactAnswerReceipt.model_validate(stored).model_dump(exclude_unset=True) == receipt
     assert observed == ["model observation"]
 
 

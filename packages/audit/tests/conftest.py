@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 
+import fitz
 import pytest
+from documents.table.address import ref
 
 
 @pytest.fixture
@@ -96,3 +98,31 @@ def run_checks():
             return results
 
     return run
+
+
+@pytest.fixture
+def native_table_pdf():
+    """Write a ruled original PDF and return the converted cells' page bounds."""
+
+    def write(path, rows):
+        with fitz.open() as pdf:
+            rows = list(rows)
+            bottom = 50 + 30 * len(rows)
+            right = 50 + 90 * max(len(row) for row in rows)
+            page = pdf.new_page(width=max(right + 50, 595), height=max(bottom + 50, 842))
+            for x in range(50, right + 1, 90):
+                page.draw_line((x, 50), (x, bottom))
+            for y in range(50, bottom + 1, 30):
+                page.draw_line((50, y), (right, y))
+            regions = {}
+            for r, row in enumerate(rows):
+                for c, value in enumerate(row):
+                    x, y = 50 + 90 * c, 50 + 30 * r
+                    if value is not None and str(value):
+                        text = str(value)
+                        page.insert_text((x + 5, y + 15), text, fontname="helv" if text.isascii() else "china-s", fontsize=min(10, 75 / len(text)))
+                    regions[ref(r + 1, c + 1)] = (1, (x, y, x + 90, y + 30))
+            pdf.save(path)
+        return regions
+
+    return write

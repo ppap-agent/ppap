@@ -146,7 +146,7 @@ def test_single_pdf_uses_the_shared_object_reader_not_legacy_text_bridge(tmp_pat
 
     monkeypatch.setattr(psw_scope, "observe_ocr_scopes", observe)
     audit = AuditInput(audit_id="frozen-version", file_url=str(path))
-    _facts, result = psw_scope.evaluate_psw_pdf_rule(audit, 3, Mock(), {}, lambda: pytest.fail("The retired single-PDF text bridge must not run"))
+    result = psw_scope.evaluate_psw_pdf_rule(audit, 3, Mock(), {})
     assert result.status == "PASS"
     assert calls == [{"psw_stamp_present", COMPANY}]
 
@@ -247,7 +247,7 @@ def test_unclassified_visual_pages_keep_all_and_exists_domains_incomplete(tmp_pa
     monkeypatch.setattr(psw_scope, "observe_ocr_scopes", observe)
     audit = AuditInput(audit_id="frozen-domain", file_url=str(path))
     witness = Mock()
-    _facts, result = psw_scope.evaluate_psw_pdf_rule(audit, rule, witness, {}, lambda: pytest.fail("Retired bridge must not run"))
+    result = psw_scope.evaluate_psw_pdf_rule(audit, rule, witness, {})
     assert result.status == expected
     assert path.read_bytes() == before
     assert calls and all(max(pages) <= (2 if scenario in {"unread-authorization", "english-authorization-vector"} else 1) for pages in calls)

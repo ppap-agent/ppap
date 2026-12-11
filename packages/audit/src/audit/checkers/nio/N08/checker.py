@@ -3,19 +3,16 @@
 from collections.abc import Callable
 
 from audit.checker_lib.nio.proof_shard_a import (
-    MEASUREMENT_BLANKS,
     SUPPLIER_ALIASES,
     SUPPLIER_EXCLUDE,
-    SUPPLIER_MATERIAL_BLANKS,
     SUPPLIER_MATERIAL_FIELDS,
-    SUPPLIER_PART_BLANKS,
     SUPPLIER_SHEETS,
     SUPPLIER_STATUS_FIELDS,
-    SUPPLIER_STOP,
     ClauseEvidence,
     ScannedTable,
     check_workbook,
     fact_sources,
+    merge_bounds,
     read_table,
     same_row_header,
     text,
@@ -30,7 +27,16 @@ from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from audit.tools.layout_extractors import DetailRow
 from documents.original import Original
 
-_UNSELECTED = frozenset({"", "n", "no", "否", "/", "-", "—", "na", "n/a", "none", "null"})
+_UNSELECTED = frozenset({"", "n", "否", "/", "-", "na"})
+
+
+def _footer_value(table: ScannedTable, row: int, value: object) -> bool:
+    """A signature label or note merged across the part column is outside the records."""
+    raw = text(value).casefold()
+    if not (raw.startswith(("注：", "注:", "note:")) or "签字" in raw or "signature" in raw):
+        return False
+    _, left, _, right = merge_bounds(table.sheet, row, table.column("零件号"))
+    return left < right
 
 
 def _supplier_rows(
@@ -47,7 +53,7 @@ def _supplier_rows(
         evidence.missing("材料、产品及分供方清单", "未找到有清单表头的工作表", scope.searched_sources, labels=(*SUPPLIER_SHEETS, "零件号"))
     required = ("零件号", *fields)
     for sheet in sheets:
-        table = read_table(carrier, sheet, SUPPLIER_ALIASES, required, max_header_row=20, inherit=("零件号",), stop=SUPPLIER_STOP)
+        table = read_table(carrier, sheet, SUPPLIER_ALIASES, required, max_header_row=20, inherit=("零件号",))
         if not evidence.table_ready(table, required, SUPPLIER_ALIASES):
             continue
         seen_part = False
@@ -57,7 +63,7 @@ def _supplier_rows(
             if isinstance(part, Unread):
                 evidence.unread("零件号", part)
                 unknown_part = True
-            elif isinstance(part, Read) and not is_blank_token(part.raw, blank_tokens=SUPPLIER_PART_BLANKS):
+            elif isinstance(part, Read) and not is_blank_token(part.raw, blank_tokens=("/", "-", "—", "NA")) and not _footer_value(table, row.row_index, part.raw):
                 seen_part = True
                 check(evidence, table, row)
         truncated = any(gap.scope_label == "明细表行数" for gap in table.scope.unread)
@@ -83,7 +89,7 @@ def _weight(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow) -> No
 
 def _materials(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow) -> None:
     for field in SUPPLIER_MATERIAL_FIELDS:
-        evidence.require(field, row.fields[field], SUPPLIER_MATERIAL_BLANKS)
+        evidence.require(field, row.fields[field], ("-", "—"))
 
 
 def _component_status(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow) -> None:
@@ -101,7 +107,7 @@ def _component_status(evidence: ClauseEvidence, table: ScannedTable, row: Detail
 
 def _outsourced(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow) -> None:
     marks = (row.fields["外协-国产"], row.fields["外协-进口"])
-    if any(isinstance(mark, Read) and not is_blank_token(mark.raw, blank_tokens=MEASUREMENT_BLANKS) for mark in marks):
+    if any(isinstance(mark, Read) and not is_blank_token(mark.raw) for mark in marks):
         evidence.allowed("完成PPAP", row.fields["完成PPAP"], ("Y",))
     elif any(isinstance(mark, Unread) for mark in marks):
         for mark in marks:

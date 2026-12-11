@@ -20,8 +20,8 @@ from audit.checker_lib.uaes.resources.traceability import (
 )
 from audit.checker_lib.uaes.tables import PLACEHOLDERS
 from audit.checker_lib.uaes.visual import read_visual_fields
-from audit.clauses import Verdict
 from audit.contracts import AuditInput, EvidenceSource
+from audit.engine.rule_engine.context import ReadAbort
 from audit.evidence import cell_locator
 from audit.pdf_tables import prepare_pdf_workbook
 from audit.tools.audit_diagnostics import visual_witnesses
@@ -40,7 +40,7 @@ def placeholder(text: str) -> bool:
 
 def observe_marks(
     item: AuditInput, reads: OriginalReads, *, anywhere: dict[str, str], local: dict[str, str], fields: tuple[tuple[str, str, str], ...]
-) -> tuple[list[str], list[str], Verdict | None, dict[str, tuple[EvidenceSource, ...]]]:
+) -> tuple[list[str], list[str], ReadAbort | None, dict[str, tuple[EvidenceSource, ...]]]:
     """First establish a mark anywhere, then check whether it belongs to the supplier."""
     whole, failure = read_visual_fields(item, anywhere, existential_fields=tuple(anywhere), native=False)
     reads.include(whole.sources)

@@ -27,7 +27,7 @@ from audit.engine.checkers.control_plan_section_headers import detail_section_he
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, Violated
+from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, TargetCheckpoint, Violated
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     finish_carrier,
@@ -67,6 +67,7 @@ class Proof:
     requirement: str
     outcomes: list[PointOutcome] = field(default_factory=list)
     points: set[str] = field(default_factory=set)
+    target_checks: list[TargetCheckpoint] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
     def met(self, *sources: EvidenceSource, summary: str = "") -> None:
@@ -118,7 +119,7 @@ class Proof:
         outcomes = self.outcomes
         if any(not isinstance(item, Met) for item in outcomes):
             outcomes = [item if not isinstance(item, Met) or item.summary else item.model_copy(update={"summary": "已核实部分比较项"}) for item in outcomes]
-        return finish_carrier(self.carrier, outcomes, notes=self.notes)
+        return finish_carrier(self.carrier, outcomes, notes=self.notes, target_checks=self.target_checks)
 
 
 @contextmanager

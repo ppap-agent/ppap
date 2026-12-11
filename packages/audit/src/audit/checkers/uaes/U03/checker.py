@@ -105,7 +105,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
             notes=tuple(notes),
             scope=ReadScope(total=len(sources), checked=len(sources), searched_sources=sources),
             fact_questions=certificate.questions if deadline is None else (),
-            fact_evaluation=certificate.evaluation if deadline is None else None,
+            fact_evaluation=certificate.evaluation.model_copy(update={"resolves_point": "certificate-validity"}) if deadline is None and certificate.evaluation else None,
         )
         return PreparedProof(proof=proof, evidence=evidence) if evidence is not None else proof
 
@@ -132,9 +132,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     reads.include(reading.sources)
     marks = {key: reading.state(key) if reading.sources else "unknown" for key in FIELDS}
     if visual_error and visual_error.status == "ERR":
-        failures.append("印章与机构名称未能读取：" + visual_error.reason)
-        if visual_error.evidence:
-            reads.include(visual_error.evidence.sources)
+        failures.append("印章与机构名称未能读取：" + visual_error.message)
     if peers:
         try:
             certificate_form = read_form_text(doc)
@@ -188,7 +186,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     for key, state, met, absent, illegible in visual_checks:
         quote = _VISUAL_RULES[key]
         if state is None:
-            reason = visual_error.reason if visual_error else "尚未能从原件核实，需人工复核"
+            reason = visual_error.message if visual_error else "尚未能从原件核实，需人工复核"
             outcomes.append(_gap(key, quote, reason, reading.sources))
         elif state is True:
             field = recognized_mark if key == "accreditation" else key

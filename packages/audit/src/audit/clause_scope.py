@@ -8,7 +8,6 @@ class ClauseScope:
 
     def __init__(self) -> None:
         self._execution_count = 0
-        self._scan_counts: list[tuple[int, bool]] = []
         self._unreadable_cell_read = False
         self._unresolved: list[str] = []
         self._unresolved_seen: set[str] = set()
@@ -25,19 +24,6 @@ class ClauseScope:
         """Record a selected unreadable value, separate from an incomplete search."""
         self._unreadable_cell_read = True
         self.note_unresolved("单元格内容无法读取，不能当成已知值")
-
-    def note_scan(self, *, yielded: int, finished: bool) -> None:
-        """Record one row scan. A finished scan of no rows is an empty range."""
-        self._scan_counts.append((yielded, finished))
-        if not finished:
-            self.note_unresolved("扫描未完成，未扫描部分不能当成已检查")
-
-    def finished_scan_scope(self) -> dict[str, int] | None:
-        """Rows from one finished scan. Another scan may overlap, so the counts cannot be added."""
-        if len(self._scan_counts) != 1 or not self._scan_counts[0][1]:
-            return None
-        total = self._scan_counts[0][0]
-        return {"total": total, "checked": total, "unknown": 0}
 
     def note_unresolved(self, message: str) -> None:
         text = str(message or "").strip()

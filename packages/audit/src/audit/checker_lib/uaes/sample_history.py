@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, Iterator
 
@@ -22,9 +21,10 @@ from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.resources import PER_PAGE, STITCHED
 from audit.checker_lib.uaes.resources.sample_history import RESOURCE
 from audit.checker_lib.uaes.tables import HOLLOW, cell_text, cited_cell, filled_cells
-from audit.clauses import UnreadableOriginal, Verdict, unable
+from audit.clauses import PreparedProof, UnreadableOriginal
 from audit.contracts import AuditEvidence, EvidenceSource
 from audit.engine.rule_engine import RuleContext, Sheet
+from audit.proofs import ClauseProof, Undetermined, UnreadGap
 from audit.tools.compare import compact
 from audit.tools.read import FormInputError, evidence_source, table_view, worksheets
 
@@ -120,16 +120,6 @@ class HistoryTables:
         if place.cell is not None:
             self.cite(*place.cell)
         return str(place)
-
-    def conclude(self, assess: Callable[[str, AuditEvidence | None], Verdict], reason: str) -> Verdict:
-        evidence = self.conversion
-        if self.citations:
-            suffix: Any = self.doc.path.suffix.lower()[1:]
-            evidence = AuditEvidence(required="structure_or_visual", used="structure", source_format=suffix, prepared_format=suffix, sources=tuple(self.citations))
-        verdict = assess(reason, evidence)
-        if verdict.status == "PASS" and self.limitation:
-            verdict = unable(f"{verdict.reason}；{self.limitation}", evidence)
-        return replace(verdict, scope=self.scope, priority="P1")
 
     def titled(self, carrier: str) -> bool:
         words = self.scope.resource.sheets[carrier].include_keywords
@@ -271,10 +261,14 @@ _SIGNER = re.compile(r"(?P<role>编制|校对|审核|批准|作成|prepared|chec
 
 
 @contextmanager
-def read_history(doc: Original) -> Iterator[HistoryTables | Verdict]:
+def read_history(doc: Original, label: str) -> Iterator[HistoryTables | PreparedProof]:
+    def unavailable(point_id: str, reason: str, evidence: AuditEvidence | None = None) -> PreparedProof:
+        gap = UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=evidence.sources if evidence else ())
+        return PreparedProof(ClauseProof(outcomes=(Undetermined(gap=gap),)), evidence=evidence, priority="P1")
+
     suffix = doc.path.suffix.lower()
     if suffix == ".docx":
-        yield Verdict("UNABLE", "检查程序不能按本条款读取DOCX格式的原件，需人工复核。", None, priority="P1")
+        yield unavailable("docx-unsupported", "检查程序不能按本条款读取DOCX格式的原件，需人工复核。")
         return
     with ExitStack() as opened:
         try:
@@ -290,6 +284,6 @@ def read_history(doc: Original) -> Iterator[HistoryTables | Verdict]:
             scope.bind_workbook(book, doc.file_version_id)
         history = HistoryTables(doc, scope, worksheets(scope) if book is not None else [], evidence, limitation)
         if unread:
-            yield history.conclude(unable, f"原件第{'、'.join(map(str, unread))}页为扫描页（没有文字层），检查程序不读取扫描件，需人工复核。")
+            yield unavailable("history-read", f"原件第{'、'.join(map(str, unread))}页为扫描页（没有文字层），检查程序不读取扫描件，需人工复核。", evidence)
         else:
             yield history

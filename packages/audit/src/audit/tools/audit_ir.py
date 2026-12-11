@@ -1,6 +1,8 @@
 """Source-bound operands for composing audit checks. These types do not make business decisions."""
 
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Generic, Literal, TypeAlias, TypeVar
@@ -33,6 +35,7 @@ from audit.proofs import (
 from audit.proofs import (
     is_blank_token as is_blank_token,
 )
+from audit.tools.measurement_formula import ScoreOperands
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +84,7 @@ class Read(Generic[_T]):
     raw: _T
     source: EvidenceSource
     label_source: EvidenceSource | None = None
+    inline_label: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,19 +144,23 @@ def _bound_check(
 ) -> tuple[TargetCheckpoint, ...]:
     if fact.source is None:
         return ()
-    return (
+    checks = (
         TargetCheckpoint(
             point_id=point_id,
             field=field,
             file_version_id=fact.source.file_version_id,
             locator=fact.source.locator,
             source_kind=fact.source.kind,
+            inline_label=fact.inline_label if isinstance(fact, Read) else None,
             rule_quote=rule_quote,
             expect=expect,
             merge_scope=merge_scope,
             unit_sources=(fact.label_source,) if isinstance(expect, BoundsCriterion) and isinstance(fact, Read) and fact.label_source else (),
         ),
     )
+    if (bound := _BOUND_CHECKS.get()) is not None:
+        bound.update(checks)
+    return checks
 
 
 def _check_read(
@@ -181,6 +189,7 @@ def _check_read(
                     field=field,
                     source=fact.source,
                     actual=actual,
+                    inline_label=fact.inline_label,
                     expect=expect,
                     rule_quote=rule_quote,
                     merge_scope=merge_scope,
@@ -200,13 +209,7 @@ def check_non_empty(
     blank_tokens: Collection[str] = (),
     merge_scope: Literal["clause", "file", "batch"] = "clause",
 ) -> ClauseProof:
-    expect = NonEmptyExpect(blank_tokens=tuple(blank_tokens))
-    if isinstance(fact, Read):
-        return _check_read(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote, merge_scope=merge_scope)
-    proof = _non_read(fact, point_id=point_id, field=field, rule_quote=rule_quote, merge_scope=merge_scope)
-    if isinstance(fact, Unread):
-        return proof.model_copy(update={"target_checks": _bound_check(fact, expect, point_id, field, rule_quote, merge_scope)})
-    return proof
+    return check_scalar(fact, NonEmptyExpect(blank_tokens=tuple(blank_tokens)), point_id=point_id, field=field, rule_quote=rule_quote, merge_scope=merge_scope)
 
 
 def check_in_set(
@@ -221,25 +224,29 @@ def check_in_set(
     case_insensitive: bool = False,
     compact_match: bool = True,
 ) -> ClauseProof:
+    expect = InSetExpect(allowed=tuple(allowed), blank_tokens=tuple(blank_tokens), exempt_tokens=tuple(exempt_tokens), case_insensitive=case_insensitive, compact_match=compact_match)
+    return check_scalar(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote)
+
+
+def check_scalar(
+    fact: RawFact[Any],
+    expect: NonEmptyExpect | InSetExpect | EqualsExpect,
+    *,
+    point_id: str,
+    field: str,
+    rule_quote: str,
+    merge_scope: Literal["clause", "file", "batch"] = "clause",
+) -> ClauseProof:
     if not isinstance(fact, Read):
-        proof = _non_read(fact, point_id=point_id, field=field, rule_quote=rule_quote)
-        if isinstance(fact, Unread) and not exempt_tokens:
-            allowed_values = InSetExpect(allowed=tuple(allowed), case_insensitive=case_insensitive, compact_match=compact_match)
-            return proof.model_copy(update={"target_checks": _bound_check(fact, allowed_values, point_id, field, rule_quote)})
+        proof = _non_read(fact, point_id=point_id, field=field, rule_quote=rule_quote, merge_scope=merge_scope)
+        if isinstance(fact, Unread):
+            return proof.model_copy(update={"target_checks": _bound_check(fact, expect, point_id, field, rule_quote, merge_scope)})
         return proof
-    if exempt_tokens:
-        exemptions = InSetExpect(allowed=tuple(exempt_tokens), case_insensitive=case_insensitive, compact_match=compact_match)
-        actual = _text_value(fact)
-        if not exemptions.is_violated_by(actual):
-            return ClauseProof(outcomes=(NotApplicable(basis=f"{field}的原件值「{actual}」属于本条豁免范围", witnesses=(fact.source,)),))
-    expect: TargetExpect
-    if is_blank_token(fact.raw, blank_tokens=blank_tokens):
-        expect = NonEmptyExpect(blank_tokens=tuple(blank_tokens))
-    else:
-        expect = InSetExpect(allowed=tuple(allowed), case_insensitive=case_insensitive, compact_match=compact_match)
-    checked = _check_read(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote)
-    # A single failed comparison cannot refute a clause that also allows an exemption.
-    return checked.model_copy(update={"target_checks": ()}) if exempt_tokens else checked
+    actual = _text_value(fact)
+    if isinstance(expect, InSetExpect) and expect.exempts(actual):
+        outcome = NotApplicable(basis=f"{field}的原件值「{actual}」属于本条豁免范围", witnesses=(fact.source,))
+        return ClauseProof(outcomes=(outcome,), target_checks=_bound_check(fact, expect, point_id, field, rule_quote, merge_scope))
+    return _check_read(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote, merge_scope=merge_scope)
 
 
 def check_in_bounds(
@@ -253,22 +260,61 @@ def check_in_bounds(
     upper: Decimal | None = None,
     lower_inclusive: bool = True,
     upper_inclusive: bool = True,
+    allowed_tokens: Sequence[str] = (),
+    require_number: bool = False,
 ) -> ClauseProof:
-    criterion = BoundsCriterion(unit=unit.strip(), lower=lower, upper=upper, lower_inclusive=lower_inclusive, upper_inclusive=upper_inclusive)
+    criterion = BoundsCriterion(
+        unit=unit.strip(),
+        lower=lower,
+        upper=upper,
+        lower_inclusive=lower_inclusive,
+        upper_inclusive=upper_inclusive,
+        allowed_tokens=tuple(allowed_tokens),
+        require_number=require_number,
+    )
+    return check_bounds(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
+
+
+_BOUND_CHECKS: ContextVar[set[TargetCheckpoint] | None] = ContextVar("bound_checks", default=None)
+
+
+@contextmanager
+def capture_target_checks(enabled: bool) -> Iterator[set[TargetCheckpoint] | None]:
+    """Read back the locations bound by the frozen clause before its proof is assembled."""
+    bound: set[TargetCheckpoint] | None = set() if enabled else None
+    token = _BOUND_CHECKS.set(bound)
+    try:
+        yield bound
+    finally:
+        _BOUND_CHECKS.reset(token)
+
+
+def check_bounds(fact: RawFact[Any], criterion: BoundsCriterion, *, point_id: str, field: str, rule_quote: str) -> ClauseProof:
     if isinstance(fact, MissingSlot):
         return _non_read(fact, point_id=point_id, field=field, rule_quote=rule_quote)
-    unit_sources = (fact.label_source,) if isinstance(fact, Read) and fact.label_source else ()
     checks = _bound_check(fact, criterion, point_id, field, rule_quote)
-    if isinstance(fact, Unread):
-        proof = _non_read(fact, point_id=point_id, field=field, rule_quote=rule_quote)
-    elif (value := bound_value(_text_value(fact), criterion.unit)) is None:
-        proof = _non_read(Unread(reason="无法从原件读取可比较的数值", source=fact.source), point_id=point_id, field=field, rule_quote=rule_quote)
-    elif criterion.accepts(_text_value(fact)):
-        proof = ClauseProof(outcomes=(Met(witnesses=(fact.source, *unit_sources), summary=f"{field}符合条款要求"),))
-    else:
-        expect = InBoundsExpect(value=value, **criterion.model_dump())
-        proof = _check_read(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote)
+    if isinstance(fact, Read):
+        actual = _text_value(fact)
+        if criterion.accepts(actual):
+            witnesses = (fact.source, fact.label_source) if fact.label_source else (fact.source,)
+            outcome = Met(witnesses=witnesses, summary=f"{field}符合条款要求")
+            return ClauseProof(target_checks=checks, outcomes=(outcome,))
+        value = bound_value(actual, criterion.unit)
+        if value is not None or criterion.require_number:
+            expect = InBoundsExpect(value=value, **criterion.model_dump())
+            return _check_read(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote)
+        fact = Unread(reason="无法从原件读取可比较的数值", source=fact.source)
+    proof = _non_read(fact, point_id=point_id, field=field, rule_quote=rule_quote)
     return proof.model_copy(update={"target_checks": checks})
+
+
+def check_pfmea_score(fact: Read[Any], operands: ScoreOperands, *, point_id: str, field: str, rule_quote: str) -> ClauseProof:
+    if not operands.belongs_to(fact.source.file_version_id, fact.source.locator):
+        gap = UnreadGap(point_id=point_id, scope_label=field, reason="无法定位同一行的评分说明及对应分值", sources=(operands.description, fact.source))
+        return ClauseProof(outcomes=(Undetermined(gap=gap),))
+    expected = Decimal(operands.formula.expected(operands.scores))
+    criterion = BoundsCriterion(unit="原值", lower=expected, upper=expected, require_number=True, operands=operands)
+    return check_bounds(fact, criterion, point_id=point_id, field=field, rule_quote=rule_quote)
 
 
 def check_equals(
@@ -284,9 +330,4 @@ def check_equals(
     compact_match: bool = True,
 ) -> ClauseProof:
     expect = EqualsExpect(authority_value=authority_value, authority_source=authority_source, authority_role=authority_role, case_insensitive=case_insensitive, compact_match=compact_match)
-    if not isinstance(fact, Read):
-        proof = _non_read(fact, point_id=point_id, field=field, rule_quote=rule_quote)
-        if isinstance(fact, Unread):
-            return proof.model_copy(update={"target_checks": _bound_check(fact, expect, point_id, field, rule_quote)})
-        return proof
-    return _check_read(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote)
+    return check_scalar(fact, expect, point_id=point_id, field=field, rule_quote=rule_quote)

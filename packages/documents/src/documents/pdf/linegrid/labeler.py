@@ -3,6 +3,8 @@
 import logging
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from documents.contracts.geometry import PdfGridFrame
+
 logger = logging.getLogger(__name__)
 
 
@@ -85,10 +87,7 @@ class PDFLabeler:
                 page = pdf_doc[page_num]
 
                 # 获取页面旋转信息
-                page_rotation = page.rotation if handle_rotation else 0
-                page_rect = page.rect
-                media_box = page.mediabox
-                crop_box = page.cropbox
+                frame = PdfGridFrame.from_page(page)
 
                 drawings = page.get_drawings()
 
@@ -124,7 +123,7 @@ class PDFLabeler:
                                 end_point = item[2]
 
                                 # 应用坐标变换
-                                if handle_rotation and page_rotation != 0:
+                                if handle_rotation and frame.rotation != 0:
                                     start_bbox = [
                                         start_point.x,
                                         start_point.y,
@@ -138,20 +137,8 @@ class PDFLabeler:
                                         end_point.y,
                                     ]
 
-                                    start_transformed = self._transform_coordinates_for_rotation(
-                                        start_bbox,
-                                        page_rotation,
-                                        page_rect,
-                                        media_box,
-                                        crop_box,
-                                    )
-                                    end_transformed = self._transform_coordinates_for_rotation(
-                                        end_bbox,
-                                        page_rotation,
-                                        page_rect,
-                                        media_box,
-                                        crop_box,
-                                    )
+                                    start_transformed = frame.to_grid(start_bbox)
+                                    end_transformed = frame.to_grid(end_bbox)
 
                                     elements.append(
                                         LineElement(
@@ -194,7 +181,7 @@ class PDFLabeler:
                                 ]
 
                                 # 应用坐标变换
-                                if handle_rotation and page_rotation != 0:
+                                if handle_rotation and frame.rotation != 0:
                                     transformed_corners = []
                                     for corner in corners:
                                         corner_bbox = [
@@ -203,13 +190,7 @@ class PDFLabeler:
                                             corner[0],
                                             corner[1],
                                         ]
-                                        transformed = self._transform_coordinates_for_rotation(
-                                            corner_bbox,
-                                            page_rotation,
-                                            page_rect,
-                                            media_box,
-                                            crop_box,
-                                        )
+                                        transformed = frame.to_grid(corner_bbox)
                                         transformed_corners.append([transformed[0], transformed[1]])
 
                                     # 创建变换后的矩形边
@@ -395,70 +376,3 @@ class PDFLabeler:
             bool: 是否匹配
         """
         return all(abs(c1 - c2) <= tolerance for c1, c2 in zip(color1, color2))
-
-    def _transform_coordinates_for_rotation(
-        self,
-        bbox: List[float],
-        rotation: int,
-        page_rect: Any,
-        media_box: Any,
-        crop_box: Any,
-    ) -> List[float]:
-        """根据页面旋转角度变换坐标系统
-
-        Args:
-            bbox: 原始边界框 [x0, y0, x1, y1]
-            rotation: 页面旋转角度 (0, 90, 180, 270)
-            page_rect: 页面矩形
-            media_box: 媒体框
-            crop_box: 裁剪框
-
-        Returns:
-            List[float]: 变换后的边界框 [x0, y0, x1, y1]
-        """
-        try:
-            x0, y0, x1, y1 = bbox
-
-            # 如果没有旋转，直接返回原坐标
-            if rotation == 0:
-                return [x0, y0, x1, y1]
-
-            # 获取页面尺寸
-            page_width = page_rect.width
-            page_height = page_rect.height
-
-            # 根据旋转角度应用坐标变换
-            if rotation == 90:
-                # 顺时针旋转90度: (x, y) -> (page_height - y, x)
-                new_x0 = page_height - y1
-                new_y0 = x0
-                new_x1 = page_height - y0
-                new_y1 = x1
-            elif rotation == 180:
-                # 旋转180度: (x, y) -> (page_width - x, page_height - y)
-                new_x0 = page_width - x1
-                new_y0 = page_height - y1
-                new_x1 = page_width - x0
-                new_y1 = page_height - y0
-            elif rotation == 270:
-                # 逆时针旋转90度(顺时针270度): (x, y) -> (y, page_width - x)
-                new_x0 = y0
-                new_y0 = page_width - x1
-                new_x1 = y1
-                new_y1 = page_width - x0
-            else:
-                # 未知旋转角度，记录警告并返回原坐标
-                logger.warning(f"未知的页面旋转角度: {rotation}°")
-                return [x0, y0, x1, y1]
-
-            # 确保坐标顺序正确 (x0 <= x1, y0 <= y1)
-            final_x0 = min(new_x0, new_x1)
-            final_x1 = max(new_x0, new_x1)
-            final_y0 = min(new_y0, new_y1)
-            final_y1 = max(new_y0, new_y1)
-
-            return [final_x0, final_y0, final_x1, final_y1]
-
-        except Exception as e:
-            logger.error(f"坐标变换失败: {e}")
-            return bbox  # 变换失败时返回原坐标

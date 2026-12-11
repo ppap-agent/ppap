@@ -12,7 +12,8 @@ from audit.clauses import clause
 from audit.contracts import AuditInput, GroupContextInput
 from audit.engine.checkers.visual_facts import read_original_pdf_visual_facts
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
-from audit.proofs import ClauseProof, Undetermined, UnreadGap
+from audit.models import EvidenceSource
+from audit.proofs import ClauseProof, ReadScope, ScopeDefect, Undetermined, UnreadGap
 from documents.original import Original
 from product import build_product_store
 from product.settings import Settings
@@ -32,9 +33,13 @@ def _check_sop_checkbox(doc: Original, batch: GroupContextInput) -> ClauseProof:
     raw = read_original_pdf_visual_facts(audit, {"sop": "SOP阶段已勾选"}, witness)
     val = raw.get("sop") if isinstance(raw.get("sop"), bool) else None
     locator = {"kind": "pdf_page", "page": pages[0]} if pages else {"kind": "file_version"}
-    questions = (FactQuestion(file_version_id=doc.file_version_id, field="visual.sop", prompt="请核对原件：SOP阶段已勾选是否为是？", answer_type="boolean", locator=locator),) if val is None else ()
-    evaluation = BooleanFactEvaluation(file_version_id=doc.file_version_id, description="SOP阶段", facts={"visual.sop": val})
-    return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="sop", scope_label="SOP阶段", reason="原件SOP勾选待确认")),), fact_questions=questions, fact_evaluation=evaluation)
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="visual", locator=locator, excerpt="SOP [ ]")
+    field = "visual.sop"
+    when_false = ScopeDefect(point_id=field, requirement="SOP阶段已勾选", observation="人工确认原件未勾选", rule_quote="SOP阶段已勾选", scope=ReadScope(total=1, checked=1), sources=(source,))
+    question = FactQuestion(file_version_id=doc.file_version_id, field=field, prompt="原件上是否已勾选 SOP？", answer_type="boolean", locator=locator, when_false=when_false)
+    evaluation = BooleanFactEvaluation(file_version_id=doc.file_version_id, description="SOP阶段", facts={field: val})
+    gap = UnreadGap(point_id=field, scope_label="SOP阶段", reason="原件SOP勾选待确认", sources=(source,))
+    return ClauseProof(outcomes=(Undetermined(gap=gap),), fact_questions=(question,), fact_evaluation=evaluation)
 
 
 def prepare_fact_round(auth_store_factory, tmp_path, monkeypatch):
@@ -77,7 +82,7 @@ def prepare_fact_round(auth_store_factory, tmp_path, monkeypatch):
         "file_version_id": version["id"],
         "filename": "original.pdf",
         "rule_item_id": "R1",
-        "semantic": {"fact_questions": [question.model_dump() for question in machine.fact_questions], "fact_evaluation": machine.fact_evaluation.model_dump()},
+        "semantic": {"diagnostic_schema_version": "2", "rule_text": "SOP阶段已勾选", "clause_proof": machine.proof.model_dump(mode="json")},
     }
     with store._conn() as conn:
         conn.execute("INSERT INTO product.resources(id,tenant_id,kind) VALUES(%s,%s,'audit_round')", (rid, alice.tenant_id))

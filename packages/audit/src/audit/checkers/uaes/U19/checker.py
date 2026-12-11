@@ -78,16 +78,12 @@ def _approval_outcomes(report: ApprovalReport) -> tuple[list[PointOutcome], tupl
         report.tables.reads.sources[:] = [geometry.get(source, source) for source in report.tables.reads.sources]
         report.mark_sources.update({name: [geometry.get(source, source) for source in sources] for name, sources in report.mark_sources.items()})
     if failure:
-        sources = failure.evidence.sources if failure.evidence else tuple(report.tables.reads.sources)
+        sources = tuple(report.tables.reads.sources)
         if failure.status == "ERR":
-            raise ClauseReadError(failure.reason, failure.evidence or report.tables.reads.evidence, priority=failure.priority or "P1")
-        if failure.status == "NA":
-            return [NotApplicable(basis=failure.reason, witnesses=sources)], ()
+            raise ClauseReadError(failure.message, report.tables.reads.evidence, priority="P1")
         if failure.status == "NG":
-            return [_defect("veto-read", _VETO, failure.reason, _VETO_VISUAL, sources)], ()
-        if failure.status == "PASS" and sources:
-            return [Met(witnesses=sources, summary=failure.reason)], ()
-        return [_gap("veto-read", "封面否决栏", failure.reason, sources)], ()
+            return [_defect("veto-read", _VETO, failure.message, _VETO_VISUAL, sources)], ()
+        return [_gap("veto-read", "封面否决栏", failure.message, sources)], ()
     marked = [name for name, mark in marks.items() if mark == "present"]
     unreadable = [name for name, mark in marks.items() if mark == "unreadable"]
     if marked or unreadable:

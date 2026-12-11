@@ -4,6 +4,8 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Set, Union
 
+from documents.contracts.geometry import PdfGridFrame
+
 from .base import BaseExtractor, ExtractionError
 
 logger = logging.getLogger(__name__)
@@ -214,10 +216,7 @@ class PDFExtractor(BaseExtractor):
 
             for page_num in page_numbers:
                 page = pdf_document[page_num]
-                page_rotation = page.rotation
-                page_rect = page.rect
-                media_box = page.mediabox
-                crop_box = page.cropbox
+                frame = PdfGridFrame.from_page(page)
 
                 words = _page_words(page)
                 for word_info in words:
@@ -233,13 +232,7 @@ class PDFExtractor(BaseExtractor):
                         float(word_info[2]),
                         float(word_info[3]),
                     ]
-                    transformed_bbox = self._transform_coordinates_for_rotation(
-                        bbox,
-                        page_rotation,
-                        page_rect,
-                        media_box,
-                        crop_box,
-                    )
+                    transformed_bbox = frame.to_grid(bbox)
                     word_boxes.append(
                         WordBox(
                             text=word_text,
@@ -286,12 +279,7 @@ class PDFExtractor(BaseExtractor):
                 page = pdf_document[page_num]
 
                 # 获取页面旋转角度和尺寸信息
-                page_rotation = page.rotation  # 页面旋转角度 (0, 90, 180, 270)
-                page_rect = page.rect  # 页面边界矩形
-                media_box = page.mediabox  # 媒体框
-                crop_box = page.cropbox  # 裁剪框
-
-                logger.debug(f"页面 {page_num}: 旋转角度={page_rotation}°, 页面尺寸={page_rect}")
+                frame = PdfGridFrame.from_page(page)
 
                 text_dict = _page_text_dict(page, "dict")
 
@@ -304,13 +292,7 @@ class PDFExtractor(BaseExtractor):
                                     bbox = span.get("bbox", [0, 0, 0, 0])
 
                                     # 应用坐标变换以处理页面旋转
-                                    transformed_bbox = self._transform_coordinates_for_rotation(
-                                        bbox,
-                                        page_rotation,
-                                        page_rect,
-                                        media_box,
-                                        crop_box,
-                                    )
+                                    transformed_bbox = frame.to_grid(bbox)
 
                                     span_boxes.append(
                                         SpanBox(
@@ -362,10 +344,7 @@ class PDFExtractor(BaseExtractor):
                 page = pdf_document[page_num]
 
                 # 获取页面旋转和尺寸信息
-                page_rotation = page.rotation
-                page_rect = page.rect
-                media_box = page.mediabox
-                crop_box = page.cropbox
+                frame = PdfGridFrame.from_page(page)
 
                 # 使用rawdict获得更精确的字符信息
                 raw_dict = _page_text_dict(page, "rawdict")
@@ -384,13 +363,7 @@ class PDFExtractor(BaseExtractor):
 
                                     if char and char.strip():  # 跳过空白字符
                                         # 应用坐标变换以处理页面旋转
-                                        transformed_bbox = self._transform_coordinates_for_rotation(
-                                            bbox,
-                                            page_rotation,
-                                            page_rect,
-                                            media_box,
-                                            crop_box,
-                                        )
+                                        transformed_bbox = frame.to_grid(bbox)
 
                                         character_boxes.append(
                                             CharacterBox(
@@ -434,10 +407,7 @@ class PDFExtractor(BaseExtractor):
                 page = pdf_document[page_num]
 
                 # 获取页面旋转和尺寸信息
-                page_rotation = page.rotation
-                page_rect = page.rect
-                media_box = page.mediabox
-                crop_box = page.cropbox
+                frame = PdfGridFrame.from_page(page)
 
                 # 获取页面上的文本块
                 text_dict = _page_text_dict(page, "dict")
@@ -456,7 +426,7 @@ class PDFExtractor(BaseExtractor):
                             bbox = block.get("bbox", [0, 0, 0, 0])
 
                             # 应用坐标变换以处理页面旋转
-                            transformed_bbox = self._transform_coordinates_for_rotation(bbox, page_rotation, page_rect, media_box, crop_box)
+                            transformed_bbox = frame.to_grid(bbox)
 
                             text_boxes.append(
                                 TextBox(
@@ -776,74 +746,3 @@ class PDFExtractor(BaseExtractor):
         except Exception as e:
             logger.error(f"PDF元数据提取失败: {str(e)}")
             return {"format": "PDF", "file_size": len(file_content), "error": str(e)}
-
-    def _transform_coordinates_for_rotation(
-        self,
-        bbox: List[float],
-        rotation: int,
-        page_rect: Any,
-        media_box: Any,
-        crop_box: Any,
-    ) -> List[float]:
-        """根据页面旋转角度变换坐标系统
-
-        Args:
-            bbox: 原始边界框 [x0, y0, x1, y1]
-            rotation: 页面旋转角度 (0, 90, 180, 270)
-            page_rect: 页面矩形
-            media_box: 媒体框
-            crop_box: 裁剪框
-
-        Returns:
-            List[float]: 变换后的边界框 [x0, y0, x1, y1]
-        """
-        try:
-            pass
-
-            x0, y0, x1, y1 = bbox
-
-            # 如果没有旋转，直接返回原坐标
-            if rotation == 0:
-                return [x0, y0, x1, y1]
-
-            # 获取页面尺寸
-            page_width = page_rect.width
-            page_height = page_rect.height
-
-            # 根据旋转角度应用坐标变换
-            if rotation == 90:
-                # 顺时针旋转90度: (x, y) -> (page_height - y, x)
-                new_x0 = page_height - y1
-                new_y0 = x0
-                new_x1 = page_height - y0
-                new_y1 = x1
-            elif rotation == 180:
-                # 旋转180度: (x, y) -> (page_width - x, page_height - y)
-                new_x0 = page_width - x1
-                new_y0 = page_height - y1
-                new_x1 = page_width - x0
-                new_y1 = page_height - y0
-            elif rotation == 270:
-                # 逆时针旋转90度(顺时针270度): (x, y) -> (y, page_width - x)
-                new_x0 = y0
-                new_y0 = page_width - x1
-                new_x1 = y1
-                new_y1 = page_width - x0
-            else:
-                # 未知旋转角度，记录警告并返回原坐标
-                logger.warning(f"未知的页面旋转角度: {rotation}°")
-                return [x0, y0, x1, y1]
-
-            # 确保坐标顺序正确 (x0 <= x1, y0 <= y1)
-            final_x0 = min(new_x0, new_x1)
-            final_x1 = max(new_x0, new_x1)
-            final_y0 = min(new_y0, new_y1)
-            final_y1 = max(new_y0, new_y1)
-
-            logger.debug(f"坐标变换: {rotation}° - 原始({x0:.1f},{y0:.1f},{x1:.1f},{y1:.1f}) -> 变换后({final_x0:.1f},{final_y0:.1f},{final_x1:.1f},{final_y1:.1f})")
-
-            return [final_x0, final_y0, final_x1, final_y1]
-
-        except Exception as e:
-            logger.error(f"坐标变换失败: {e}")
-            return bbox  # 变换失败时返回原坐标

@@ -426,10 +426,13 @@ class InspectionReports:
                             box = table.rows[index].cells[col]
                             if box and remark:
                                 self.tables.reads.record(native_pdf_locator(page, box), remark, version_of(item))
-                        if re.search(r"批准\s*[:：]\s*[^\s:：]+\s+\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", label or ""):
-                            approved = True
-                            if box := table.rows[index].cells[col]:
-                                self.tables.reads.record(native_pdf_locator(page, box), label, version_of(item))
+                        signature = re.search(r"批准\s*[:：]\s*([^\s:：]+\s+\d{4}[-/.]\d{1,2}[-/.]\d{1,2})", label or "")
+                        if signature and (box := table.rows[index].cells[col]):
+                            # A bilingual cell's extracted row order can differ from its native PDF text.
+                            original = page.get_text(clip=fitz.Rect(box))
+                            if "批准" in original and compact(signature[1]) in compact(original):
+                                approved = True
+                                self.tables.reads.record(native_pdf_locator(page, box), original, version_of(item))
                         if compact(label).rstrip(".") not in {"零件号", "partno", "partnumber", "零件号partno", "零件号partnumber"}:
                             continue
                         part = (row[col + 1] or "").strip()

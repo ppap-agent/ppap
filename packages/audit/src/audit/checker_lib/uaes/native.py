@@ -304,7 +304,7 @@ class NativeFacts:
         if len(candidates) == 1 and (unknown is not None or not values):
             import hashlib
 
-            from audit.models import public_locator
+            from audit.models import coerce_locator, public_locator
 
             locator = candidates[0]
             # Strip internal extraction provenance; retain the original location.
@@ -316,7 +316,7 @@ class NativeFacts:
                     field="field." + hashlib.sha256(identity.encode()).hexdigest()[:24],
                     prompt="原件此处“" + aliases[0] + "”填写的内容是什么？",
                     answer_type="text",
-                    locator=locator,
+                    locator=coerce_locator(locator),
                 )
         if unknown is not None:
             raise UnknownFact(str(unknown), questions=[question] if question else [])

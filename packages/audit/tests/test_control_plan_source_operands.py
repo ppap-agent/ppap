@@ -1,6 +1,7 @@
 """Production CP clause entries on paired, renamed native originals. No model/online accuracy claim."""
 
 import contextlib
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -147,6 +148,18 @@ def test_capability_requires_asserted_not_merely_mentioned(tmp_path, control, ex
     assert item.status == expected, item.suggestions
 
 
+def test_each_capability_pass_names_the_control_in_its_own_original_row(tmp_path):
+    target = plan(
+        tmp_path,
+        (OP, MEASURE, "产品特性", "规格/描述", "特殊特性", "控制方法"),
+        ("车削", "量规", "外径", "20±0.2", "CC", "实施SPC"),
+        ("磨削", "控制图", "内径", "15±0.1", "SC", "首件"),
+    )
+    item = cp.clause_5(target)
+    assert item.status == "PASS"
+    assert [[source.locator.cell for source in outcome.witnesses] for outcome in verified(item, target).outcomes] == [["F2"], ["B3"]]
+
+
 @pytest.mark.parametrize(("mark", "whole"), [("SC", True), ("", False)])
 def test_capability_diagnosis_is_incomplete_when_a_mark_cell_has_no_text(tmp_path, mark, whole):
     # A workbook's drawn symbol is not read: a dimension row without a written mark was not checked.
@@ -166,7 +179,7 @@ def test_independent_header_values_have_disjoint_original_slots(tmp_path, collid
         ("供应商代码", "V100"),
         ("编制人", "李"),
         ("版本号", "A"),
-        ("创建日期", "2025-05-26"),
+        ("创建日期", datetime(2025, 5, 26)),
         ("零件名称", "弹簧"),
         PART,
         ("项目", "TH"),
@@ -590,6 +603,19 @@ def test_header_and_history_observations_name_the_labels_searched(tmp_path):
     seen = {point.point_id: point.observation for point in defects(verified(item, p)) if isinstance(point, ScopeDefect)}
     assert seen["header:供应商名称"] == "表头没有“供应商名称”栏"
     assert seen["change-history"].startswith("没有“") and "没有变更履历" not in seen["change-history"]
+
+
+def test_unreadable_header_cannot_prove_a_missing_supplier_field(tmp_path):
+    from openpyxl import load_workbook
+
+    target = plan(tmp_path, PART, ("项目", "TH"), (OP, MEASURE), ("车削", "量规"))
+    with contextlib.closing(load_workbook(target)) as workbook:
+        workbook.active["C1"] = '="供应商名称"'
+        workbook.save(target)
+    result = cp.clause_6(target)
+    proof = verified(result, target)
+    assert not any(point.point_id == "header:供应商名称" for point in proof.proof_points())
+    assert any(isinstance(point, UnreadGap) and "供应商名称" in point.reason for point in proof.proof_points())
 
 
 def test_operation_list_name_is_not_called_unseen(tmp_path):

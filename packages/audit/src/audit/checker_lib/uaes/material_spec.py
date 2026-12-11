@@ -15,7 +15,6 @@ from documents.pdf.observations import drawing_title_image
 from documents.table.address import ref
 
 from audit.checker_lib.uaes.evidence import OriginalReads
-from audit.clauses import Verdict, read_failure
 from audit.contracts import AuditInput, EvidenceSource
 from audit.tools.batch import version_of
 from audit.tools.compare import compact
@@ -178,13 +177,19 @@ class MaterialGrades:
 
     witnesses: dict[tuple[str, str], list[EvidenceSource]] = field(default_factory=dict)
 
-    def operand(self, role: str, value: str, record: _Partial) -> tuple[EvidenceSource, ...]:
-        direct = self.witnesses.get((role, value), ())
-        if direct:
-            return tuple(direct)
-        # A combined field is evidence only when it actually supplies this already-resolved record.
+    def operand(self, role: str, value: str, record: _Partial) -> tuple[str, tuple[EvidenceSource, ...]]:
+        if direct := self.witnesses.get((role, value)):
+            return value, tuple(direct)
         combined = " ".join(item for item in record if item)
-        return tuple(self.witnesses.get(("material", combined), ()))
+        sources = self.witnesses.get(("material", combined))
+        if not sources or not record[0]:
+            return value, ()
+        # The combined field has already been resolved into grade followed by standard.
+        # Preserve the original operand, including full-width characters.
+        words = sources[0].excerpt.split()
+        grade_words = len(record[0].split())
+        raw = " ".join(words[:grade_words] if role == "grade" else words[grade_words:])
+        return (raw, tuple(sources)) if exact(unicodedata.normalize("NFKC", raw)) == value else (value, ())
 
     def unambiguous(self) -> _Partial | None:
         """Incomplete records may corroborate a pair, never contradict it or supply an unrelated half."""
@@ -194,7 +199,7 @@ class MaterialGrades:
         return candidate
 
 
-def material_records(item: AuditInput, reads: OriginalReads, *, source: Literal["材料规范", "图纸", "ISIR材料报告"]) -> MaterialGrades | Verdict:
+def material_records(item: AuditInput, reads: OriginalReads, *, source: Literal["材料规范", "图纸", "ISIR材料报告"]) -> MaterialGrades:
     version = version_of(item)
     path = Path(item.file_url)
 
@@ -205,25 +210,23 @@ def material_records(item: AuditInput, reads: OriginalReads, *, source: Literal[
         cited[at] = (key, raw)
 
     witnesses: dict[tuple[str, str], list[EvidenceSource]] = {}
-    try:
-        lines = list(material_field_lines(str(path)))
-        pairs, partial = grade_records(lines, witness)
-        combined = []
-        if source != "材料规范" and not pairs:
-            combined = labelled_material(lines, witness)
-        for at, (key, value) in cited.items():
-            _, location = lines[at]
-            if location is not None:
-                if path.suffix.lower() == ".docx":
-                    value = unescape(value)
-                elif key in {"grade", "standard"}:
-                    value = exact(value)
-                anchor = reads.record({**location, "fact": key}, value, version)
-                witnesses.setdefault((key, exact(value)), []).append(anchor)
-        if source == "图纸" and not (pairs or combined) and path.suffix.lower() == ".pdf":
-            combined, observed = drawing_title_material(item, reads)
-            if combined:
-                witnesses["material", exact(combined[0])] = list(observed)
-    except Exception as exc:
-        return read_failure(exc)
+    lines = list(material_field_lines(str(path)))
+    pairs, partial = grade_records(lines, witness)
+    combined = []
+    if source != "材料规范" and not pairs:
+        combined = labelled_material(lines, witness)
+    for at, (key, value) in cited.items():
+        _, location = lines[at]
+        if location is not None:
+            if path.suffix.lower() == ".docx":
+                value = unescape(value)
+            elif key in {"grade", "standard"}:
+                value = exact(value)
+            anchor = reads.record({**location, "fact": key}, value, version)
+            index = unicodedata.normalize("NFKC", value) if key == "material" else value
+            witnesses.setdefault((key, exact(index)), []).append(anchor)
+    if source == "图纸" and not (pairs or combined) and path.suffix.lower() == ".pdf":
+        combined, observed = drawing_title_material(item, reads)
+        if combined:
+            witnesses["material", exact(combined[0])] = list(observed)
     return MaterialGrades(pairs, combined, partial, witnesses)

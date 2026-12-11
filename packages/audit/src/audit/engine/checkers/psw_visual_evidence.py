@@ -5,13 +5,10 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import date, datetime
+from typing import Literal, NamedTuple
 
-from audit.contracts import AuditResultItem as AuditResult
 from audit.tools.compare import all_of
-from audit.tools.rules import require
 
-PSW_ALWAYS_VISUAL_RULES = frozenset({3, 5})
-PSW_CHECKBOX_DEPENDENT_RULES = frozenset({7, 8, 9, 10})
 _DISPOSITION_VISUAL_RULES = frozenset({8, 9, 10})
 _SUBMISSION_CHECKBOX_FIELDS = (
     "dimensional_checked",
@@ -30,14 +27,6 @@ _DATE_WINDOW_NG = "条件批准日期超出3个月。"
 _COMMENTS_NG = "条件批准需填写补充评论。"
 _SUBMISSION_NG = "“批准”状态下提交结果勾选不完整。"
 
-PSW_RULE_LABELS = {
-    3: "印章信息检查",
-    5: "经授权签字和盖章检查",
-    7: "提交原因检查",
-    8: "认可情况检查",
-    9: "条件批准日期检查",
-    10: "条件批准补充评论检查",
-}
 PSW_RULE_FIELDS: dict[int, dict[str, str]] = {
     3: {
         "psw_stamp_present": "保证书实际盖章",
@@ -114,12 +103,17 @@ def _parse_approval_date(value: object) -> date | str | None:
         return "invalid"
 
 
+class PswDecision(NamedTuple):
+    status: Literal["PASS", "NG", "UNABLE"]
+    reason: str
+
+
 def decide_disposition_visual_rule(
     rule_no: int,
     observation: Mapping[str, object],
     *,
     today: date,
-) -> tuple[str, str]:
+) -> tuple[Literal["PASS", "NG", "UNABLE"], str]:
     """Apply the structured PSW rule 8/9/10 order to reported checkbox facts.
 
     The source does not choose PASS or NG. Missing or unreadable facts are UNABLE.
@@ -208,14 +202,15 @@ def normalize_psw_stamp_facts(observation: Mapping[str, object]) -> dict[str, ob
     return facts
 
 
-def evaluate_psw_observation(rule_no: int, observation: Mapping[str, object], *, today: date | None = None) -> AuditResult:
+def evaluate_psw_observation(rule_no: int, observation: Mapping[str, object], *, today: date | None = None) -> PswDecision:
     """Apply frozen PSW requirements only to established facts.
 
     Nearby table text alone does not prove checkbox selection, handwriting,
     the terminal seal wording, or a negative seal detection.
     """
     observation = normalize_psw_stamp_facts(observation)
-    status, suggestions = "UNABLE", _UNDECIDABLE
+    status: Literal["PASS", "NG", "UNABLE"] = "UNABLE"
+    suggestions = _UNDECIDABLE
     if rule_no in _DISPOSITION_VISUAL_RULES:
         status, suggestions = decide_disposition_visual_rule(rule_no, observation, today=today or date.today())
     elif rule_no == 3:
@@ -233,13 +228,11 @@ def evaluate_psw_observation(rule_no: int, observation: Mapping[str, object], *,
             "经授权的供方代表签字": _as_bool(observation.get("authorized_signature_present")),
             "盖章": _as_bool(observation.get("psw_stamp_present")),
         }
-        decision = require(
-            all_of(required.values()),
-            passed="经授权的供方代表签字和盖章均已提供。",
-            failed="缺少" + "、".join(label for label, value in required.items() if value is False) + "。",
-            unknown=_UNDECIDABLE,
-        )
-        status, suggestions = decision.status, decision.reason
+        satisfied = all_of(required.values())
+        if satisfied is True:
+            status, suggestions = "PASS", "经授权的供方代表签字和盖章均已提供。"
+        elif satisfied is False:
+            status, suggestions = "NG", "缺少" + "、".join(label for label, value in required.items() if value is False) + "。"
     elif rule_no == 7:
         selected = _as_bool(observation.get("submission_any_checked"))
         other = _as_bool(observation.get("submission_other_present"))
@@ -251,16 +244,4 @@ def evaluate_psw_observation(rule_no: int, observation: Mapping[str, object], *,
         raise ValueError(f"unsupported PSW rule {rule_no}")
     if not suggestions:
         suggestions = f"规则{rule_no}检查通过" if status == "PASS" else f"规则{rule_no}检查不通过"
-    # This function evaluated one named, deterministic rule over established
-    # source facts. Unknown observations do not claim a completed assertion.
-    return AuditResult(classification=PSW_RULE_LABELS[rule_no], item=PSW_RULE_LABELS[rule_no], priority="P0", status=status, suggestions=suggestions, checks_performed=int(status in {"PASS", "NG"}))
-
-
-__all__ = [
-    "PSW_ALWAYS_VISUAL_RULES",
-    "PSW_CHECKBOX_DEPENDENT_RULES",
-    "PSW_RULE_FIELDS",
-    "PSW_RULE_LABELS",
-    "decide_disposition_visual_rule",
-    "evaluate_psw_observation",
-]
+    return PswDecision(status, suggestions)

@@ -50,13 +50,14 @@ def form(request, tmp_path):
     return save
 
 
-def signs(monkeypatch, values, *, located=True, bound_role=None):
+def signs(monkeypatch, values, *, located=True, bound_role="all"):
     def observe(item, fields, witness, **kwargs):
         if located:
-            area = {"kind": "docx_paragraph", "paragraph": 5} if item.file_url.endswith(".docx") else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A5"}
-            if bound_role is not None:
-                area.update(fact=bound_role, coverage="complete", observed_value=values[bound_role])
-            witness(area, "UAES 职能签署区", visual=True)
+            for row, role in enumerate(fields, 5):
+                area = {"kind": "docx_paragraph", "paragraph": row} if item.file_url.endswith(".docx") else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": f"A{row}"}
+                if bound_role == "all" or role == bound_role:
+                    area.update(fact=role, coverage="complete", observed_value=values.get(role, True))
+                witness(area, f"UAES {role}签署区", visual=True)
         return {field: values.get(field, True) for field in fields}
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", observe)
@@ -79,7 +80,7 @@ def test_all_six_requirements_have_original_witnesses(form, monkeypatch):
     signs(monkeypatch, {})
     item = check(form, rows())
     assert item.status == "PASS"
-    assert "检验结论勾选“合格”" in item.suggestions and "UAES侧工艺、质量栏均已签署" in item.suggestions
+    assert "检验结论勾选“合格”" in item.suggestions and all(f"UAES侧{role}栏已签署" in item.suggestions for role in ("工艺", "质量"))
     assert item.checks_performed == len(item.evidence.sources)
     assert any(s.kind == "visual" for s in item.evidence.sources)
     sources = {(s.file_version_id, s.excerpt) for s in item.evidence.sources}
@@ -109,6 +110,22 @@ def test_an_unsigned_role_needs_a_located_visual_fact(form, monkeypatch, bound):
     assert isinstance(points["signature:项目"], UnreadGap)
     assert "part-number" not in points
     assert any(s.file_version_id == "psw-version" for s in result.evidence.sources) == (not bound)
+
+
+def test_only_the_located_unread_signature_can_be_confirmed(form, monkeypatch):
+    signs(monkeypatch, {"质量": None})
+    item = check(form, rows())
+    assert item.status == "UNABLE"
+    (q,) = item.proof.fact_questions
+    assert q.field == "signature:质量" and q.answer_type == "boolean"
+    assert q.when_false.sources[0].locator == q.locator
+    assert getattr(q.locator, "cell", None) == "A6" or getattr(q.locator, "paragraph", None) == 6
+    assert item.proof.fact_evaluation.facts == {q.field: None}
+
+    signs(monkeypatch, {}, bound_role="工艺")
+    ambiguous = check(form, rows())
+    assert ambiguous.status == "UNABLE" and not ambiguous.proof.fact_questions
+    assert [p.point_id for p in ambiguous.proof.proof_points()] == ["signature:质量"]
 
 
 def test_part_number_mismatch_uses_the_psw_as_authority(form, monkeypatch):

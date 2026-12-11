@@ -20,7 +20,7 @@ from documents.files.text_rows import scanned_pages
 from documents.original import Original
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, sites
+from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, sites
 from audit.checker_lib.uaes.evidence import Place
 from audit.checker_lib.uaes.identity import DRAWING_NUMBER_LABELS, drawing_parts, header_label, other_project, parts_in
 from audit.checker_lib.uaes.materials import drawing_identity, drawing_pages
@@ -702,23 +702,29 @@ class PlanFacts(TableRead):
             return sites(cell_site(self, sheet, first, left))
         return sites(examined_range(self, sheet, first, left, last, right))
 
-    def windows(self, rows: list[PlanRow], *roles: str) -> tuple[EvidenceSource, ...]:
+    def windows(self, rows: list[PlanRow], *roles: str, require_readable: bool = False) -> tuple[EvidenceSource, ...]:
         """Bound only consecutive searched records. Exclude intervening rows belonging to another operation."""
         groups: dict[tuple, list[int]] = {}
         for row in rows:
             cols = [row.columns[role] for role in roles if role in row.columns]
             if cols and row.sheet is not None:
                 groups.setdefault((row.sheet, min(cols), max(cols)), []).append(row.row)
+
+        def window(sheet, start, left, end, right):
+            if require_readable:
+                return sites(checked_text_range(self, sheet, start, left, end, right))
+            return self.window(sheet, start, left, end, right)
+
         areas = []
         for (sheet, left, right), indexes in groups.items():
             ordered = sorted(set(indexes))
             start = previous = ordered[0]
             for index in ordered[1:]:
                 if index != previous + 1:
-                    areas.append(self.window(sheet, start, left, previous, right))
+                    areas.append(window(sheet, start, left, previous, right))
                     start = index
                 previous = index
-            areas.append(self.window(sheet, start, left, previous, right))
+            areas.append(window(sheet, start, left, previous, right))
         return tuple(src for area in areas for src in area) if all(areas) else ()
 
     def anchor(self, where: str) -> tuple[EvidenceSource, ...]:
@@ -959,13 +965,20 @@ class PlanFacts(TableRead):
                 options = re.findall(rf"([{_MARKS}])\s*([^{_MARKS}]+)", raw)
                 if len(options) < 2 or not any(_plan_stage(text) for _, text in options):
                     continue
+                source = self.facts.cite(sheet, cell.row_index, cell.col_index, read_original_text=True)
+                if source.kind == "structure" and path.lower().endswith(".pdf"):
+                    raw = unicodedata.normalize("NFKC", source.excerpt)
+                    options = re.findall(rf"([{_MARKS}])\s*([^{_MARKS}]+)", raw)
+                    if len(options) < 2:
+                        unseen.append("原页的类型选项")
+                        continue
                 lead = raw[: raw.find(options[0][0])]
                 if _plan_stage(lead):
                     unseen.append(lead.strip())
                 for mark, text in options:
                     if mark not in _UNCHECKED:
                         checked[_plan_stage(text) or text] = text.strip()
-                sources.append(self.facts.cite(sheet, cell.row_index, cell.col_index))
+                sources.append(source)
                 places.append(f"“{sheet.title}”{cell.ws.cell(cell.row_index, cell.col_index).coordinate}")
         return list(checked.values()), unseen, "、".join(places), () if unlocated else tuple(sources)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from audit.models import public_locator
+from audit.proofs import ClauseProof
 from documents.diagnostic_actions import project_diagnostic_actions, resolve_diagnostic_dependencies
 from documents.location import location_label
 
@@ -54,7 +55,19 @@ def public_finding(finding: dict, visible_file_ids: set[str], *, full_round: boo
         key: value
         for key, value in semantic.items()
         # Strip internal schema v2 proof fields and historical schema v1 read-only diagnostic fields.
-        if key not in {"field_findings", "supply", "supply_needs", "diagnostic_points", "diagnostic_schema_version", "diagnostic_complete", "clause_proof", "proof_points"}
+        if key
+        not in {
+            "field_findings",
+            "supply",
+            "supply_needs",
+            "diagnostic_points",
+            "diagnostic_schema_version",
+            "diagnostic_complete",
+            "clause_proof",
+            "proof_points",
+            "fact_evaluation",
+            "fact_questions",
+        }
     }
     review = public.get("deep_review")
     if isinstance(review, dict) and review.get("decision") == "amended":
@@ -72,6 +85,19 @@ def public_finding(finding: dict, visible_file_ids: set[str], *, full_round: boo
     if semantic.get("diagnostic_schema_version") == "2" and has_hidden_source:
         result["suggestions"] = "本条判定引用了当前视图未包含的关联原件，仅保留判定结论。"
     return result
+
+
+def _evidence_row(source: dict) -> dict:
+    locator = public_locator(source.get("locator"))
+    return {
+        "file_version_id": source["file_version_id"],
+        "locator": locator,
+        "label": location_label(locator) if locator else None,
+        "excerpt": source.get("excerpt") if isinstance(source.get("excerpt"), str) else "",
+        "location_gap": None if locator else "原审核结果缺少有效的原件定位。",
+        "rendition": "original",
+        "derived_file_version_id": None,
+    }
 
 
 def _evidence(round: dict, finding: dict | None, version_id: str, rule_id: str, clause_id: str) -> tuple[list[dict], dict | None, str | None]:
@@ -97,18 +123,7 @@ def _evidence(round: dict, finding: dict | None, version_id: str, rule_id: str, 
         if not isinstance(source, dict) or source.get("file_version_id") not in versions:
             notice = "有来源不在本轮冻结文件中，未作为本条证据。"
             continue
-        locator = public_locator(source.get("locator"))
-        evidence.append(
-            {
-                "file_version_id": source["file_version_id"],
-                "locator": locator,
-                "label": location_label(locator) if locator else None,
-                "excerpt": source.get("excerpt") if isinstance(source.get("excerpt"), str) else "",
-                "location_gap": None if locator else "原审核结果缺少有效的原件定位。",
-                "rendition": "original",
-                "derived_file_version_id": None,
-            }
-        )
+        evidence.append(_evidence_row(source))
     return evidence, deepcopy(scope), notice
 
 
@@ -198,7 +213,7 @@ def _outcome(check: dict, confirmation: dict | None) -> str:
     if check["coverage"] != "executed":
         return "uncovered"
     status = (confirmation or {}).get("status") or finding.get("status")
-    return status if status in {"PASS", "NG", "NA"} else "UNABLE"
+    return status if status in {"PASS", "NG", "NA", "ERR"} else "UNABLE"
 
 
 # Clauses the audit gave no verdict for (无法判断 / 未覆盖): 待审核. They stay 待审核 and are never counted as PASS.
@@ -264,6 +279,50 @@ def round_file_audits(round: dict, visible_file_ids: set[str], *, for_report: bo
     return audits
 
 
+def _project_clause(check: dict, confirmation: dict | None, version_id: str, rule_id: str, visible: set[str], *, for_report: bool, full_round: bool) -> None:
+    finding = check["finding"] or {}
+    machine_status = finding.get("status")
+    if check["coverage"] != "executed" or machine_status != "UNABLE" and not (machine_status == "NG" and confirmation and confirmation.get("status") == "NG"):
+        confirmation = None
+    check["outcome"] = _outcome(check, confirmation)
+    check["evidence"] = [source for source in check["evidence"] if source["file_version_id"] in visible]
+    locator = finding.get("locator") or {}
+    semantic = locator.get("semantic")
+    projected = finding
+    if confirmation:
+        check["confirmation"] = {key: deepcopy(confirmation[key]) for key in ("status", "suggestions", "confirmed_by", "confirmed_at", "sources")}
+        points = confirmation.get("proof_points")
+        if saved := confirmation.get("clause_proof"):
+            proof = ClauseProof.model_validate(saved)
+            points = [point.model_dump(mode="json") for point in proof.proof_points()]
+            for source in proof.cited_sources():
+                if source.file_version_id in visible:
+                    row = _evidence_row(source.model_dump(mode="json"))
+                    if row not in check["evidence"]:
+                        check["evidence"].append(row)
+            if for_report:
+                check["confirmation"].update(scope=saved.get("scope"), fact_questions=saved.get("fact_questions", []), fact_evaluation=saved.get("fact_evaluation"))
+        if for_report and points is not None:
+            check["confirmation"]["proof_points"] = points
+        if points is not None or confirmation["status"] != "UNABLE":
+            projected = {
+                "status": confirmation["status"],
+                "locator": {"semantic": {"diagnostic_schema_version": "2", "clause_id": str(check["rule_item"]["id"]), "proof_points": points}},
+            }
+    if (
+        version_id in visible
+        and locator.get("file_version_id") == version_id
+        and isinstance(semantic, dict)
+        and semantic.get("rule_version_id") == rule_id
+        and str(semantic.get("clause_id")) == str(check["rule_item"]["id"])
+    ):
+        actions = project_diagnostic_actions({**check, "finding": projected}, visible_file_ids=visible, target_file_version_id=version_id)
+        if actions:
+            check["diagnostic_actions"] = actions
+    if finding and not for_report:
+        check["finding"] = public_finding(finding, visible, full_round=full_round)
+
+
 def _file_round_audit(round: dict, frozen: dict, visible_file_ids: set[str], *, for_report: bool = False) -> dict:
     version_id, rule = frozen["file_version_id"], frozen["rule"]
     finished = round["execution"] in {"completed", "failed"}
@@ -280,22 +339,6 @@ def _file_round_audit(round: dict, frozen: dict, visible_file_ids: set[str], *, 
     checks = [_check(round, version_id, rule["id"], item, file_failed) for item in rule["body"].get("rules", [])]
     frozen_files = {item["file_version_id"] for item in round["inputs"]}
     visible = frozen_files & visible_file_ids
-    for check in checks:
-        check["evidence"] = [source for source in check["evidence"] if source["file_version_id"] in visible]
-        locator = (check["finding"] or {}).get("locator") or {}
-        semantic = locator.get("semantic")
-        if (
-            version_id in visible
-            and locator.get("file_version_id") == version_id
-            and isinstance(semantic, dict)
-            and semantic.get("rule_version_id") == rule["id"]
-            and str(semantic.get("clause_id")) == str(check["rule_item"]["id"])
-        ):
-            actions = project_diagnostic_actions(check, visible_file_ids=visible, target_file_version_id=version_id)
-            if actions:
-                check["diagnostic_actions"] = actions
-        if check["finding"] and not for_report:
-            check["finding"] = public_finding(check["finding"], visible, full_round=visible == frozen_files)
     mapped = {check["review_item_key"] for check in checks if check["finding"]}
     unmapped = []
     for finding in round.get("findings", []):
@@ -311,58 +354,10 @@ def _file_round_audit(round: dict, frozen: dict, visible_file_ids: set[str], *, 
     # The file label aggregates the reviewed clauses; 待审核 clauses are counted beside it, never as PASS.
     decidable = finished and not file_has_error and not unmapped
     conclusion = ("NG" if counts["ng_count"] else "PASS" if decidable and counts["pass_count"] else "UNKNOWN") if finished else None
-    # Each clause's standing is decided here, once, for every reader. A confirmed original fact can only
-    # settle a clause the machine could not decide; it is kept beside the machine result, never over it.
+    # Answered facts can settle an unknown clause or refine the evidence for a known defect.
     confirmed = round.get("fact_results") or {}
     for check in checks:
-        machine_unable = check["coverage"] == "executed" and (check["finding"] or {}).get("status") == "UNABLE"
-        confirmation = confirmed.get(check.get("review_item_key"))
-        if not machine_unable and not (check["coverage"] == "executed" and (check["finding"] or {}).get("status") == "NG" and confirmation and confirmation.get("status") == "NG"):
-            confirmation = None
-        if confirmation:
-            check["confirmation"] = {key: deepcopy(confirmation[key]) for key in ("status", "suggestions", "confirmed_by", "confirmed_at", "sources")}
-            if for_report and "proof_points" in confirmation:
-                check["confirmation"]["proof_points"] = deepcopy(confirmation["proof_points"])
-            if confirmation["status"] in {"PASS", "NA"}:
-                check.pop("diagnostic_actions", None)
-            elif confirmation["status"] == "NG":
-                points = confirmation.get("proof_points")
-                if isinstance(points, list) and points and version_id in visible:
-                    for source in confirmation.get("proof_sources", ()):
-                        if not isinstance(source, dict) or source.get("file_version_id") not in visible:
-                            continue
-                        loc = public_locator(source.get("locator"))
-                        excerpt = source.get("excerpt") if isinstance(source.get("excerpt"), str) else ""
-                        if loc and not any(e["file_version_id"] == source["file_version_id"] and e["locator"] == loc and e.get("excerpt", "") == excerpt for e in check["evidence"]):
-                            check["evidence"].append(
-                                {
-                                    "file_version_id": source["file_version_id"],
-                                    "locator": loc,
-                                    "label": location_label(loc),
-                                    "excerpt": excerpt,
-                                    "location_gap": None,
-                                    "rendition": "original",
-                                    "derived_file_version_id": None,
-                                }
-                            )
-                    confirmed_check = {
-                        **check,
-                        "finding": {
-                            "status": "NG",
-                            "locator": {
-                                "file_version_id": version_id,
-                                "semantic": {"diagnostic_schema_version": "2", "clause_id": str(check["rule_item"]["id"]), "proof_points": points},
-                            },
-                        },
-                    }
-                    actions = project_diagnostic_actions(confirmed_check, visible_file_ids=visible, target_file_version_id=version_id)
-                    if actions:
-                        check["diagnostic_actions"] = actions
-                    else:
-                        check.pop("diagnostic_actions", None)
-                else:
-                    check.pop("diagnostic_actions", None)
-        check["outcome"] = _outcome(check, confirmation)
+        _project_clause(check, confirmed.get(check.get("review_item_key")), version_id, rule["id"], visible, for_report=for_report, full_round=visible == frozen_files)
         check["objected"] = (check.get("review") or {}).get("judgment") in OBJECTIONS
         check["attention"] = check["outcome"] not in {"PASS", "NA", "running"} or check["objected"]
     confirmed_conclusion = _conclusion([check["outcome"] for check in checks], decidable) if finished else None

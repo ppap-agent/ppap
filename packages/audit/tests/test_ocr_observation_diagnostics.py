@@ -144,21 +144,6 @@ def test_unknown_observations_are_both_reported_without_inventing_a_known_fact(m
     assert detail["phase"] == "completed" and detail["equal"] == {"psw_stamp_ending_text": True}
 
 
-def test_seal_decision_reports_native_authorization_facts_without_changing_unknown(monkeypatch, caplog):
-    from audit.contracts import AuditInput
-    from audit.engine.checkers.psw_pdf_evidence import run_psw_pdf_fact_rule
-
-    facts = {"psw_stamp_present": True, "psw_stamp_ending_text": None, "authorization_table_present": True, "authorization_company_stamp_present": False}
-    monkeypatch.setattr("audit.engine.checkers.visual_facts.read_original_pdf_visual_facts", lambda *args, **kwargs: facts)
-    audit_file = AuditInput(audit_id="frozen", file_url="private-file.pdf", file_metadata={"sha256": "a" * 64})
-    result = run_psw_pdf_fact_rule(audit_file, 3, slot_count=3)
-    assert result.status == "UNABLE" and result.evidence.diagnostics[0].code == "psw.visual.fact_unconfirmed"
-    detail = diagnostic(caplog, "PSW seal decision")
-    assert detail["facts"]["authorization_table_present"] is True and detail["facts"]["authorization_company_stamp_present"] is False
-    assert detail["source_sha256"] == "a" * 64 and detail["evidence_used"] == "none"
-    assert "private-file" not in caplog.text
-
-
 @pytest.mark.parametrize("second_known", [False, True], ids=["shanghai-yada-observation-2-unknown", "same-pages-agreed-absence"])
 def test_shanghai_yada_page5_unknown_cannot_be_replaced_by_page3_absence(monkeypatch, caplog, second_known):
     """CI #42510446162: page 3 agrees on absence; page 5's second read is unknown."""
@@ -184,7 +169,7 @@ def test_shanghai_yada_page5_unknown_cannot_be_replaced_by_page3_absence(monkeyp
     assert observe_ocr_images(frames, fields, Mock(), request_cache=cache) == facts
     assert calls == [(3, False), (3, True), (5, False), (5, True)]
     result = evaluate_psw_observation(3, {**facts, "authorization_table_present": True, "authorization_company_stamp_present": False})
-    assert (result.status, result.checks_performed) == (("NG", 1) if second_known else ("UNABLE", 0))
+    assert result.status == ("NG" if second_known else "UNABLE")
     assert facts["psw_stamp_present"] is (False if second_known else None)
     if not second_known:
         assert {call.args[0]["page"] for call in witness.call_args_list} == {3}

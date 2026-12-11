@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from ..table.models import CellRegion, TableGrid
@@ -287,7 +287,7 @@ def _resolve_large_y_gap_split(
     if not stitch.split_on_large_y_gap:
         return None
 
-    previous_height = previous_page.page_height
+    previous_height = previous_page.frame.height if previous_page.frame is not None else None
     if previous_height is None or previous_height <= 0:
         return None
 
@@ -363,19 +363,7 @@ def _split_multirow_cells_by_marker_rows(
         return page_result
 
     stitched_grid = TableGrid(rows=list(grid.rows), cols=list(grid.cols), cells=next_cells)
-    return PageExtraction(
-        page_index=page_result.page_index,
-        success=page_result.success,
-        table_grid=stitched_grid,
-        span_boxes=page_result.span_boxes,
-        line_elements=page_result.line_elements,
-        intersections_count=page_result.intersections_count,
-        cells_count=len(next_cells),
-        page_height=page_result.page_height,
-        outer_text_lines=page_result.outer_text_lines,
-        table_region=page_result.table_region,
-        error_message=page_result.error_message,
-    )
+    return replace(page_result, table_grid=stitched_grid, cells_count=len(next_cells))
 
 
 def _normalize_marker_text(value: str) -> str:
@@ -432,19 +420,7 @@ def _split_multirow_value_cells_by_neighbor_labels(
         return page_result
 
     stitched_grid = TableGrid(rows=list(grid.rows), cols=list(grid.cols), cells=next_cells)
-    return PageExtraction(
-        page_index=page_result.page_index,
-        success=page_result.success,
-        table_grid=stitched_grid,
-        span_boxes=page_result.span_boxes,
-        line_elements=page_result.line_elements,
-        intersections_count=page_result.intersections_count,
-        cells_count=len(next_cells),
-        page_height=page_result.page_height,
-        outer_text_lines=page_result.outer_text_lines,
-        table_region=page_result.table_region,
-        error_message=page_result.error_message,
-    )
+    return replace(page_result, table_grid=stitched_grid, cells_count=len(next_cells))
 
 
 def _resolve_neighbor_label_split_rows(*, grid: TableGrid, target: CellRegion) -> list[int]:

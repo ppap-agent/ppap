@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+import unicodedata
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 from decimal import Decimal
+from enum import StrEnum
 from typing import Annotated, Any, Literal, Self
 
 from pydantic import Field, field_validator, model_serializer, model_validator
 
-from audit.models import Artifact, EvidenceSource, Locator, _Text, public_locator
+from audit.models import Artifact, EvidenceSource, Locator, _Text
 from audit.tools.compare import compact
+from audit.tools.measurement_formula import MeasurementFormula, MeasurementOperands, ScoreOperands
+from audit.tools.pfmea_scores import PfmeaScoreFormula
+from audit.tools.quantity_ir import same_spec_text
 
 MergeScope = Literal["clause", "file", "batch"]
 
@@ -63,12 +69,22 @@ class NonEmptyExpect(Artifact):
 class InSetExpect(Artifact):
     kind: Literal["in_set"] = "in_set"
     allowed: tuple[_Text, ...] = Field(min_length=1)
+    exempt_tokens: tuple[_Text, ...] = ()
+    blank_tokens: tuple[str, ...] = ()
     case_insensitive: bool = False
     compact_match: bool = True
 
-    def is_violated_by(self, actual: str) -> bool:
+    def _matches(self, actual: str, choices: tuple[str, ...]) -> bool:
+        if is_blank_token(actual, blank_tokens=self.blank_tokens):
+            return False
         normalized = _match_text(actual, compact_match=self.compact_match, case_insensitive=self.case_insensitive)
-        return all(normalized != _match_text(item, compact_match=self.compact_match, case_insensitive=self.case_insensitive) for item in self.allowed)
+        return any(normalized == _match_text(item, compact_match=self.compact_match, case_insensitive=self.case_insensitive) for item in choices)
+
+    def exempts(self, actual: str) -> bool:
+        return self._matches(actual, self.exempt_tokens)
+
+    def is_violated_by(self, actual: str) -> bool:
+        return not self._matches(actual, self.allowed) and not self.exempts(actual)
 
 
 def bound_value(actual: str, unit: str) -> Decimal | None:
@@ -85,32 +101,62 @@ def bound_value(actual: str, unit: str) -> Decimal | None:
 class BoundsCriterion(Artifact):
     kind: Literal["in_bounds"] = "in_bounds"
     unit: _Text
+    allowed_tokens: tuple[str, ...] = ()
+    require_number: bool = False
+    integer_only: bool = False
     lower: Decimal | None = Field(default=None, allow_inf_nan=False)
     upper: Decimal | None = Field(default=None, allow_inf_nan=False)
     lower_inclusive: bool = True
     upper_inclusive: bool = True
 
+    operands: MeasurementOperands | ScoreOperands | None = None
+
+    @property
+    def declaration(self) -> BoundsCriterion | MeasurementFormula | PfmeaScoreFormula:
+        return self.operands.formula if self.operands is not None else self
+
     @model_validator(mode="after")
     def valid_interval(self) -> Self:
         validate_bounds(self.lower, self.upper, self.lower_inclusive, self.upper_inclusive)
+        if self.operands is not None:
+            if self.operands.bounds() != (self.lower, self.upper):
+                raise ValueError("measurement_formula_bounds_mismatch")
+            if (self.unit, self.lower_inclusive, self.upper_inclusive, self.integer_only, self.allowed_tokens, self.require_number) != ("原值", True, True, False, (), True):
+                raise ValueError("measurement_formula_comparison_mismatch")
         return self
 
     def accepts(self, actual: str) -> bool:
+        if self.allowed_tokens and "".join(actual.split()).casefold() in {"".join(token.split()).casefold() for token in self.allowed_tokens}:
+            return True
         amount = bound_value(actual, self.unit)
-        return amount is not None and not violates_bounds(amount, self.lower, self.upper, self.lower_inclusive, self.upper_inclusive)
+        if amount is None or self.integer_only and amount != amount.to_integral_value():
+            return False
+        return not violates_bounds(amount, self.lower, self.upper, self.lower_inclusive, self.upper_inclusive)
+
+
+@dataclass(frozen=True)
+class ConditionalCriterion:
+    """The frozen clause selects which rows are subject to this criterion."""
+
+    criterion: NonEmptyExpect | InSetExpect | BoundsCriterion
+    rule_quote: str | None = None
+
+
+ScalarCriterion = NonEmptyExpect | InSetExpect | BoundsCriterion | ConditionalCriterion | MeasurementFormula | PfmeaScoreFormula
+FieldCriterion = ScalarCriterion | tuple[ScalarCriterion, ...]
 
 
 class InBoundsExpect(BoundsCriterion):
-    value: Decimal = Field(allow_inf_nan=False)
+    value: Decimal | None = Field(allow_inf_nan=False)
 
     @model_validator(mode="after")
     def valid_violation(self) -> Self:
-        if not violates_bounds(self.value, self.lower, self.upper, self.lower_inclusive, self.upper_inclusive):
+        if self.value is None and not self.require_number or self.value is not None and self.accepts(str(self.value)):
             raise ValueError("target_expect_not_violated")
         return self
 
     def is_violated_by(self, actual: str) -> bool:
-        return bound_value(actual, self.unit) == self.value and violates_bounds(self.value, self.lower, self.upper, self.lower_inclusive, self.upper_inclusive)
+        return bound_value(actual, self.unit) == self.value and not self.accepts(actual)
 
 
 def validate_bounds(lower: Decimal | None, upper: Decimal | None, lower_inclusive: bool, upper_inclusive: bool) -> None:
@@ -173,6 +219,7 @@ class TargetDefect(Artifact):
     field: _Text
     source: EvidenceSource
     actual: str = ""
+    inline_label: _Text | None = None
     expect: TargetExpect
     rule_quote: _Text
     unit_sources: tuple[EvidenceSource, ...] = ()
@@ -195,6 +242,7 @@ class TargetCheckpoint(Artifact):
     field: _Text
     file_version_id: _Text
     locator: Locator
+    inline_label: _Text | None = None
     source_kind: Literal["structure", "visual"]
     rule_quote: _Text
     expect: Annotated[NonEmptyExpect | InSetExpect | BoundsCriterion | EqualsExpect, Field(discriminator="kind")]
@@ -202,6 +250,8 @@ class TargetCheckpoint(Artifact):
     unit_sources: tuple[EvidenceSource, ...] = ()
 
     def accepts(self, actual: str) -> bool:
+        if isinstance(self.expect, InSetExpect) and self.expect.exempts(actual):
+            return False
         if isinstance(self.expect, BoundsCriterion):
             return self.expect.accepts(actual)
         return not self.expect.is_violated_by(actual)
@@ -215,6 +265,7 @@ class TargetCheckpoint(Artifact):
             field=defect.field,
             file_version_id=defect.source.file_version_id,
             locator=defect.source.locator,
+            inline_label=defect.inline_label,
             source_kind=defect.source.kind,
             rule_quote=defect.rule_quote,
             expect=criterion,
@@ -223,25 +274,73 @@ class TargetCheckpoint(Artifact):
         )
 
 
-class ConflictDefect(Artifact):
-    kind: Literal["conflict_defect"] = "conflict_defect"
+class ValueComparison(StrEnum):
+    TEXT = "text"
+    COMPATIBILITY_TEXT = "compatibility_text"
+    SPECIFICATION = "specification"
+
+    def matches(self, left: str | None, right: str | None) -> bool | None:
+        if not left or not right:
+            return None
+        if left == right:
+            return True
+        if self == ValueComparison.SPECIFICATION:
+            return same_spec_text(left, right)
+        if self == ValueComparison.COMPATIBILITY_TEXT:
+            return unicodedata.normalize("NFKC", left) == unicodedata.normalize("NFKC", right)
+        return False
+
+
+class RelationCheckpoint(Artifact):
+    """A clause-bound comparison of two identified operands in the frozen originals."""
+
     point_id: _Text
     merge_scope: MergeScope = "clause"
     field: _Text
+    comparison: ValueComparison = ValueComparison.TEXT
     left_role: _Text
     right_role: _Text
     left_value: _Text
     right_value: _Text
     left_source: EvidenceSource
     right_source: EvidenceSource
-    extra_sources: tuple[EvidenceSource, ...] = ()
 
     @model_validator(mode="after")
-    def valid_conflict(self) -> Self:
-        if self.left_role == self.right_role or self.left_value == self.right_value:
+    def distinct_operands(self) -> Self:
+        if self.left_role == self.right_role:
             raise ValueError("conflict_requires_distinct_roles_and_values")
         if (self.left_source.file_version_id, self.left_source.locator) == (self.right_source.file_version_id, self.right_source.locator):
             raise ValueError("conflict_requires_distinct_locations")
+        return self
+
+    def binds(self, defect: ConflictDefect) -> bool:
+        def operand(role: str, value: str, source: EvidenceSource) -> tuple:
+            return role, value, source.file_version_id, source.kind, source.locator
+
+        return (
+            (self.point_id, self.field, self.comparison, self.merge_scope) == (defect.point_id, defect.field, defect.comparison, defect.merge_scope)
+            and operand(self.left_role, self.left_value, self.left_source) == operand(defect.left_role, defect.left_value, defect.left_source)
+            and operand(self.right_role, self.right_value, self.right_source) == operand(defect.right_role, defect.right_value, defect.right_source)
+        )
+
+    def evaluate(self) -> bool | None:
+        return self.comparison.matches(self.left_value, self.right_value)
+
+    def violation(self, *, extra_sources: tuple[EvidenceSource, ...] = ()) -> ConflictDefect:
+        return ConflictDefect(**self.model_dump(), extra_sources=extra_sources)
+
+
+class ConflictDefect(RelationCheckpoint):
+    kind: Literal["conflict_defect"] = "conflict_defect"
+    extra_sources: tuple[EvidenceSource, ...] = ()
+
+    def checkpoint(self) -> RelationCheckpoint:
+        return RelationCheckpoint.model_validate(self.model_dump(include=set(RelationCheckpoint.model_fields)))
+
+    @model_validator(mode="after")
+    def valid_conflict(self) -> Self:
+        if self.evaluate() is not False:
+            raise ValueError("conflict_requires_distinct_roles_and_values")
         return self
 
 
@@ -304,17 +403,9 @@ class FactQuestion(Artifact):
     field: str = Field(min_length=1, max_length=FIELD_LIMIT)
     prompt: str = Field(min_length=1, max_length=PROMPT_LIMIT)
     answer_type: Literal["boolean", "text"]
-    locator: dict[str, Any]
+    locator: Locator
     merge_scope: MergeScope = "clause"
     when_false: Defect | None = None
-
-    @field_validator("locator")
-    @classmethod
-    def located(cls, value):
-        location = public_locator(value)
-        if location is None:
-            raise ValueError("fact_question_location_required")
-        return location
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
@@ -328,6 +419,7 @@ class BooleanFactEvaluation(Artifact):
     """An all-required visual check, frozen before any human answer exists."""
 
     kind: Literal["all_true"] = "all_true"
+    resolves_point: _Text | None = None
     file_version_id: str = Field(min_length=1)
     facts: dict[str, bool | None] = Field(min_length=1, max_length=64)
     description: str = Field(min_length=1, max_length=1000)
@@ -347,18 +439,34 @@ class BooleanFactEvaluation(Artifact):
             data.pop("when_false", None)
         return data
 
-    def evaluate(self, answers: Mapping[str, bool | str | None]) -> tuple[str, str]:
-        status, reason, _ = self.evaluate_proof(answers)
-        return status, reason
+    def resolve(self, answers: Mapping[str, bool | str | None]) -> dict[str, bool | None]:
+        """Only a Boolean answer may fill a previously unknown Boolean observation."""
+        return {field: observed if observed is not None else answer if isinstance(answer := answers.get(field), bool) else None for field, observed in self.facts.items()}
 
-    def evaluate_proof(self, answers: Mapping[str, bool | str | None]) -> tuple[str, str, tuple[Defect, ...]]:
-        facts = {field: answers.get(field) if observed is None else observed for field, observed in self.facts.items()}
-        if any(value is False for value in facts.values()):
-            defects = tuple(self.when_false[field] for field, observed in self.facts.items() if observed is None and answers.get(field) is False and field in self.when_false)
-            return "NG", "人工确认原件存在不满足项：" + self.description, defects
-        if all(value is True for value in facts.values()):
-            return "PASS", "人工确认原件事实并确定性复算：" + self.description, ()
-        return "UNABLE", "原件仍有未确认事实，尚不能判断：" + self.description, ()
+
+class PendingAll(Artifact):
+    kind: Literal["all"] = "all"
+    branches: tuple[ClauseProof, ...] = Field(min_length=1)
+    scope: ReadScope | None = None
+    notes: tuple[_Text, ...] = ()
+
+    def compose(self, branches: tuple[ClauseProof, ...]) -> ClauseProof:
+        return proof_all(*branches, scope=self.scope, notes=self.notes)
+
+
+class PendingAny(Artifact):
+    kind: Literal["any"] = "any"
+    branches: tuple[ClauseProof, ...] = Field(min_length=2)
+    scope: ReadScope | None = None
+    point_id: _Text
+    requirement: _Text
+    rule_quote: _Text
+
+    def compose(self, branches: tuple[ClauseProof, ...]) -> ClauseProof:
+        return proof_any(*branches, scope=self.scope, point_id=self.point_id, requirement=self.requirement, rule_quote=self.rule_quote)
+
+
+FactEvaluation = BooleanFactEvaluation | PendingAll | PendingAny
 
 
 class Met(Artifact):
@@ -400,7 +508,8 @@ def _outcome_sources(outcome: PointOutcome) -> tuple[EvidenceSource, ...]:
     defect = outcome.defect
     if isinstance(defect, TargetDefect):
         authority = (defect.expect.authority_source,) if isinstance(defect.expect, EqualsExpect) else ()
-        return (defect.source, *authority, *defect.unit_sources)
+        operands = defect.expect.operands.sources() if isinstance(defect.expect, InBoundsExpect) and defect.expect.operands else ()
+        return (defect.source, *authority, *defect.unit_sources, *operands)
     if isinstance(defect, ConflictDefect):
         return (defect.left_source, defect.right_source, *defect.extra_sources)
     if isinstance(defect, ScopeDefect):
@@ -435,25 +544,36 @@ def _outcome_reason(outcome: PointOutcome) -> str:
         required = "必须填写有效值"
     elif isinstance(expect, InSetExpect):
         required = "允许值为" + "、".join(expect.allowed)
+        if expect.exempt_tokens:
+            required += "，原值为" + "、".join(expect.exempt_tokens) + "时豁免"
     elif isinstance(expect, EqualsExpect):
         required = f"应与{expect.authority_role}的值「{expect.authority_value}」一致"
+    elif isinstance(expect.operands, ScoreOperands):
+        operand = expect.operands
+        which = "最大值" if operand.formula.maximum else "最小值"
+        required = f"应为同一行分值（{'、'.join(map(str, operand.scores))}）的{which} {expect.lower}"
     else:
         limits = []
         if expect.lower is not None:
             limits.append(f"{'不小于' if expect.lower_inclusive else '大于'} {expect.lower} {expect.unit}")
         if expect.upper is not None:
             limits.append(f"{'不大于' if expect.upper_inclusive else '小于'} {expect.upper} {expect.unit}")
+        if expect.integer_only:
+            limits.append("为整数")
         required = "应" + "且".join(limits)
+        if expect.allowed_tokens:
+            required += "，或填写" + "、".join(token or "空白" for token in expect.allowed_tokens)
     return f"{defect.field}实际为{actual}，{required}"
 
 
 class ClauseProof(Artifact):
+    relation_checks: tuple[RelationCheckpoint, ...] = ()
     target_checks: tuple[TargetCheckpoint, ...] = ()
     outcomes: tuple[PointOutcome, ...]
     notes: tuple[_Text, ...] = ()
     scope: ReadScope | None = None
     fact_questions: tuple[FactQuestion, ...] = ()
-    fact_evaluation: BooleanFactEvaluation | None = None
+    fact_evaluation: FactEvaluation | None = None
     severity: Literal["A", "B", "C"] | None = None
     severity_reason: str | None = Field(default=None, max_length=500)
 
@@ -463,7 +583,7 @@ class ClauseProof(Artifact):
             return "ERR"
         if any(isinstance(outcome, Violated) for outcome in self.outcomes):
             return "NG"
-        if self.fact_questions or any(isinstance(outcome, Undetermined) for outcome in self.outcomes):
+        if self.fact_questions or self.fact_evaluation is not None or any(isinstance(outcome, Undetermined) for outcome in self.outcomes):
             return "UNABLE"
         if self.scope is not None and not self.scope.is_complete:
             return "UNABLE"
@@ -472,6 +592,76 @@ class ClauseProof(Artifact):
         if self.scope is not None and self.scope.total == 0 and not self.scope.empty_basis:
             return "ERR"
         return "PASS"
+
+    def with_confirmed_facts(self, version: str, answers: Mapping[str, object], *, check_branch: Callable[[ClauseProof], None] | None = None) -> Self:
+        """Evaluate the clause's frozen questions at their original locations."""
+        formula = self.fact_evaluation
+        if isinstance(formula, (PendingAll, PendingAny)):
+            branches = tuple(branch.with_confirmed_facts(version, answers, check_branch=check_branch) for branch in formula.branches)
+            if check_branch is not None:
+                for branch in branches:
+                    if branch.status != "ERR":
+                        check_branch(branch)
+            combined = formula.compose(branches)
+            retained = tuple(o for o in self.outcomes if o in combined.outcomes)
+            added_outcomes = tuple(o for o in combined.outcomes if o not in retained)
+            return self.model_copy(
+                update={
+                    "outcomes": (*retained, *added_outcomes),
+                    "scope": combined.scope,
+                    "notes": combined.notes,
+                    "fact_questions": combined.fact_questions,
+                    "fact_evaluation": combined.fact_evaluation,
+                }
+            )
+        answered: set[str] = set()
+        resolved: set[str] = set()
+        added: list[PointOutcome] = []
+        for q in self.fact_questions:
+            value = answers.get(q.field)
+            if q.file_version_id != version or q.answer_type != "boolean" or not isinstance(value, bool):
+                continue
+            in_formula = formula is not None and formula.file_version_id == version and q.field in formula.facts
+            if in_formula and formula is not None and formula.facts[q.field] is not None:
+                continue
+            frozen_defect = formula.when_false.get(q.field) if in_formula and formula else None
+            if frozen_defect and q.when_false and frozen_defect != q.when_false:
+                raise ValueError("conflicting_fact_predicates")
+            defect = q.when_false or frozen_defect
+            if defect and not any(s.file_version_id == version and s.locator == q.locator for s in _outcome_sources(Violated(defect=defect))):
+                raise ValueError("fact_defect_at_other_location")
+            if value and in_formula:
+                source = EvidenceSource(file_version_id=version, kind="visual", locator=q.locator, excerpt=f"{q.field}=True")
+                added.append(Met(witnesses=(source,), summary=f"人工确认「{q.prompt}」的回答为是"))
+            elif not value and defect is not None:
+                added.append(Violated(defect=defect))
+            else:
+                continue
+            answered.add(q.field)
+            resolved.add(q.field)
+            if defect:
+                resolved.add(defect.point_id)
+        pending = formula
+        if formula is not None and formula.file_version_id == version:
+            remaining = {field: value for field, value in formula.facts.items() if field not in answered}
+            if all(value is True for value in remaining.values()):
+                if formula.resolves_point:
+                    resolved.add(formula.resolves_point)
+                pending = None
+            elif answered:
+                pending = formula.model_copy(update={"facts": remaining})
+        kept = tuple(o for o in self.outcomes if not (isinstance(o, Undetermined) and isinstance(o.gap, UnreadGap) and o.gap.point_id in resolved))
+        scope = self.scope
+        if scope and scope.unread:
+            scope = scope.model_copy(update={"unread": tuple(gap for gap in scope.unread if gap.point_id not in resolved)})
+        return self.model_copy(
+            update={
+                "outcomes": tuple(dict.fromkeys((*kept, *added))),
+                "scope": scope,
+                "fact_questions": tuple(q for q in self.fact_questions if q.file_version_id != version or q.field not in answered),
+                "fact_evaluation": pending,
+            }
+        )
 
     def required_target_checks(self) -> tuple[TargetCheckpoint, ...]:
         checks = {check.point_id: check for check in self.target_checks}
@@ -482,7 +672,10 @@ class ClauseProof(Artifact):
 
     def cited_sources(self) -> tuple[EvidenceSource, ...]:
         sources = (source for outcome in self.outcomes for source in _outcome_sources(outcome))
-        return tuple(dict.fromkeys((*sources, *_scope_sources(self.scope))))
+        operands = (source for pair in self.relation_checks for source in (pair.left_source, pair.right_source))
+        formula_inputs = (src for c in self.target_checks if isinstance(c.expect, BoundsCriterion) and c.expect.operands for src in c.expect.operands.sources())
+        authorities = (c.expect.authority_source for c in self.target_checks if isinstance(c.expect, EqualsExpect))
+        return tuple(dict.fromkeys((*sources, *operands, *formula_inputs, *authorities, *_scope_sources(self.scope))))
 
     def proof_points(self) -> tuple[ProofPoint, ...]:
         points: list[ProofPoint] = [outcome.defect if isinstance(outcome, Violated) else outcome.gap for outcome in self.outcomes if isinstance(outcome, (Violated, Undetermined))]
@@ -507,10 +700,17 @@ class ClauseProof(Artifact):
         return "。".join(dict.fromkeys(statement.rstrip("。") for statement in statements)) + "。"
 
 
-def _joined_scope(proofs: Collection[ClauseProof]) -> ReadScope | None:
+def _joined_scope(proofs: Collection[ClauseProof], outer: ReadScope | None) -> ReadScope | None:
     scopes = [proof.scope for proof in proofs if proof.scope is not None]
+    if outer is not None:
+        scopes.append(outer)
+    # Predicates reading the same located range can share its coverage receipt.
+    located = dict.fromkeys(scope for scope in scopes if scope.searched_sources)
+    scopes = [*located, *(scope for scope in scopes if not scope.searched_sources)]
     if not scopes:
         return None
+    if len(scopes) == 1:
+        return scopes[0]
     return ReadScope(
         total=sum(scope.total for scope in scopes),
         checked=sum(scope.checked for scope in scopes),
@@ -526,11 +726,16 @@ def proof_all(*proofs: ClauseProof, scope: ReadScope | None = None, notes: tuple
     unresolved = [proof for proof in proofs if proof.status in {"UNABLE", "ERR"}]
     if any(proof.status == "ERR" for proof in unresolved) and not any(isinstance(outcome, (Violated, Undetermined)) for outcome in outcomes):
         outcomes = ()
-    evaluation = unresolved[0].fact_evaluation if len(unresolved) == 1 and unresolved[0].status == "UNABLE" else None
+    evaluation: FactEvaluation | None = None
+    if len(proofs) == 1 and not (scope or notes):
+        evaluation = proofs[0].fact_evaluation
+    elif questions or any(proof.fact_evaluation is not None for proof in proofs):
+        evaluation = PendingAll(branches=proofs, scope=scope, notes=notes)
     return ClauseProof(
         outcomes=outcomes,
         target_checks=tuple(check for proof in proofs for check in proof.target_checks),
-        scope=scope if scope is not None else _joined_scope(proofs),
+        relation_checks=tuple(check for proof in proofs for check in proof.relation_checks),
+        scope=_joined_scope(proofs, scope),
         notes=(*[note for proof in proofs for note in proof.notes], *notes),
         fact_questions=questions,
         fact_evaluation=evaluation,
@@ -538,41 +743,41 @@ def proof_all(*proofs: ClauseProof, scope: ReadScope | None = None, notes: tuple
 
 
 def proof_any(*alternatives: ClauseProof, point_id: str, requirement: str, rule_quote: str, scope: ReadScope | None = None) -> ClauseProof:
+    if len(alternatives) == 1:
+        proof = alternatives[0]
+        return proof_all(proof, scope=scope) if scope is not None else proof
     if all(proof.status == "NA" for proof in alternatives):
-        return ClauseProof(outcomes=tuple(outcome for proof in alternatives for outcome in proof.outcomes if isinstance(outcome, NotApplicable)), scope=scope)
+        return proof_all(*alternatives, scope=scope).model_copy(update={"target_checks": (), "relation_checks": ()})
     for proof in alternatives:
         if proof.status == "PASS":
-            return ClauseProof(outcomes=tuple(outcome for outcome in proof.outcomes if isinstance(outcome, Met)), notes=proof.notes, scope=scope or proof.scope)
+            # A winning alternative proves the disjunction, but its scalar
+            # predicates are not mandatory for the other alternatives.
+            return proof.model_copy(update={"scope": _joined_scope((proof,), scope), "target_checks": (), "relation_checks": ()})
     unresolved = [proof for proof in alternatives if proof.status in {"UNABLE", "ERR"}]
     if unresolved:
-        gaps = tuple(outcome for proof in unresolved for outcome in proof.outcomes if isinstance(outcome, Undetermined))
-        questions = tuple(question for proof in unresolved for question in proof.fact_questions)
-        if not gaps and questions:
-            gaps = (Undetermined(gap=UnreadGap(point_id=point_id, scope_label=requirement, reason="仍有备选项的原件事实待确认")),)
-        return ClauseProof(outcomes=gaps, scope=scope, fact_questions=questions)
+        # Keep the evidence for pending alternatives, including incomplete
+        # reads that have no separate Undetermined outcome.
+        pending = [proof for proof in unresolved if proof.status == "UNABLE"]
+        return ClauseProof(
+            outcomes=tuple(outcome for proof in pending for outcome in proof.outcomes),
+            scope=_joined_scope(pending, scope),
+            fact_questions=tuple(question for proof in pending for question in proof.fact_questions),
+            fact_evaluation=(
+                PendingAny(branches=alternatives, scope=scope, point_id=point_id, requirement=requirement, rule_quote=rule_quote)
+                if any(proof.fact_questions or proof.fact_evaluation is not None for proof in pending)
+                else None
+            ),
+        )
 
     rejected = [proof for proof in alternatives if proof.status == "NG"]
-    sources = tuple(dict.fromkeys(source for proof in rejected for source in proof.cited_sources()))
-    scopes = [proof.scope or ReadScope(total=1, checked=1) for proof in rejected]
-    if scope is not None:
-        sources = tuple(dict.fromkeys((*sources, *_scope_sources(scope))))
-    unread = tuple(
-        dict.fromkeys(
-            [gap for read_scope in scopes for gap in read_scope.unread]
-            + [point for proof in rejected for point in proof.proof_points() if isinstance(point, UnreadGap)]
-            + list(scope.unread if scope else ())
-        )
-    )
-    merged = ReadScope(
-        total=scope.total if scope else sum(read_scope.total for read_scope in scopes),
-        checked=scope.checked if scope else sum(read_scope.checked for read_scope in scopes),
-        empty_basis=scope.empty_basis if scope else None,
-        unread=unread,
-        searched_sources=sources,
-    )
-    if not merged.is_complete or not all(read_scope.is_complete for read_scope in scopes) or not sources:
-        unread_gaps = unread or (UnreadGap(point_id=point_id, scope_label=requirement, reason="缺少备选项的完整原件读取依据", sources=sources),)
-        return ClauseProof(outcomes=tuple(Undetermined(gap=gap) for gap in unread_gaps), scope=merged)
+    failed = proof_all(*rejected, scope=scope)
+    sources = failed.cited_sources()
+    merged = failed.scope or ReadScope(total=len(rejected), checked=len(rejected))
+    unread = tuple(point for point in failed.proof_points() if isinstance(point, UnreadGap))
+    merged = merged.model_copy(update={"searched_sources": sources, "unread": unread})
+    if not merged.is_complete or not sources:
+        gaps = unread or (UnreadGap(point_id=point_id, scope_label=requirement, reason="缺少备选项的完整原件读取依据", sources=sources),)
+        return ClauseProof(outcomes=tuple(Undetermined(gap=gap) for gap in gaps), scope=merged)
 
     defect = ScopeDefect(
         point_id=point_id,

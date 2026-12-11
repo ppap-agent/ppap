@@ -7,8 +7,6 @@ carriers. Nothing here opens a document format itself except the PSW-only reader
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import math
 import re
 from collections.abc import Callable, Iterator, Sequence
@@ -17,22 +15,20 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from functools import cache
-from io import BytesIO
 from typing import Any, Literal, cast
 
 from documents.model_access import ModelUnavailable
 from documents.original import Original
 from documents.table.address import ref
-from documents.word import WordBlock, WordDocument, WordParagraphBlock, WordTableBlock
 from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter, range_boundaries
 from openpyxl.worksheet.worksheet import Worksheet
-from PIL import Image
 
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
 from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.engine.checkers import psw_scope
 from audit.engine.checkers.excel_field_evidence import observe_excel_region
 from audit.engine.checkers.psw_docx_evidence import _no_opaque_docx_graphics as no_opaque_docx_graphics
+from audit.engine.checkers.psw_docx_evidence import read_psw_word_images
 from audit.engine.checkers.psw_evidence_trace import required_psw_evidence
 from audit.engine.checkers.psw_pdf_evidence import _original_pdf_sources as original_pdf_sources
 from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, evaluate_psw_observation
@@ -1436,7 +1432,7 @@ def psw_reason(p: Psw) -> Proof:
     facts, witnesses = reason_facts(p, region)
     if True not in facts.values():
         facts.update(graphic_reason_facts(p, region, witnesses))
-    status, reason = psw_decision(7, facts)
+    status, reason = evaluate_psw_observation(7, facts)
     area = region_sources(p, p.sheet, region)
     return psw_outcome(p, status, reason, witnesses or [area], [area])
 
@@ -1495,11 +1491,6 @@ def graphic_reason_facts(p: Psw, region: str, witnesses: list[EvidenceSource]) -
     facts = observe_excel_region(p.audit, p.sheet, region, PSW_RULE_FIELDS[7], ("提交原因", "reason for submission"), cache=shared_cache(p.doc, "excel-fields"), witness=witness, whole_field=True)
     witnesses.extend(source if source.kind == "visual" else source.model_copy(update={"excerpt": ""}) for source in sources)
     return facts
-
-
-def psw_decision(rule_no: int, facts: dict[str, object]) -> tuple[str, str]:
-    result = evaluate_psw_observation(rule_no, facts)
-    return result.status, result.suggestions
 
 
 def psw_outcome(p: Psw, status: str, reason: str, witnesses: Sequence[EvidenceSource], searched: Sequence[EvidenceSource] = ()) -> Proof:
@@ -1768,10 +1759,6 @@ def psw_disposition(p: Psw) -> Proof:
 # ── N17 visual carriers ───────────────────────────────────────────────────────────────────────────
 
 
-class Unconfirmed(RuntimeError):
-    """A visual fact cannot be confirmed from the original: the clause stays open rather than failing."""
-
-
 def prepared(
     proof: Proof,
     rule_no: int,
@@ -1810,11 +1797,6 @@ def excel_visual(p: Psw, *, typed_text_signs: bool) -> Proof:
     original = p.doc.content
     normalized = renderable_xlsx(original)
     cache = shared_cache(p.doc, "excel-fields")
-    digest = hashlib.sha256(original).hexdigest()
-    expected = (audit.file_metadata or {}).get("source_sha256") or (audit.file_metadata or {}).get("sha256")
-    if (expected and expected != digest) or cache.get("source_sha256", digest) != digest:
-        raise UnreadableOriginal("冻结的 Excel 原件在审核中发生变化。", None)
-    cache["source_sha256"] = digest
     facts: dict[str, Any] = dict.fromkeys(PSW_RULE_FIELDS[rule_no])
     sources: list[EvidenceSource] = []
     version = str((audit.file_metadata or {}).get("file_version_id") or audit.audit_id)
@@ -1839,7 +1821,7 @@ def excel_visual(p: Psw, *, typed_text_signs: bool) -> Proof:
                 return dict.fromkeys(fields)
         if has_region_graphics(normalized, sheet_name=target.title, cell_range=region):
             return observe_excel_region(audit, target, region, fields, tuple(labels), cache=cache, witness=witness, whole_field=True)
-        locator = {"kind": "xlsx_field", "sheet": target.title, "cell_range": region, "source_sha256": digest, "file_version_id": version}
+        locator = {"kind": "xlsx_field", "sheet": target.title, "cell_range": region, "file_version_id": version}
         value: bool | None = False
         if signature:
             value, _ = native_signature(target, region)
@@ -1861,71 +1843,17 @@ def excel_visual(p: Psw, *, typed_text_signs: bool) -> Proof:
             if len(declarations) == 1:
                 authorization = {"authorization_company_stamp_present": PSW_RULE_FIELDS[3]["authorization_company_stamp_present"]}
                 facts.update(read(declarations[0], _STAMP_LABELS, (), authorization))
-    status, reason = psw_decision(rule_no, facts)
+    status, reason = evaluate_psw_observation(rule_no, facts)
     kinds = {source.kind for source in sources}
     proof = psw_outcome(p, status, reason, sources, sources)
     suffix = p.carrier.source_format
     return prepared(proof, rule_no, source_format=suffix, prepared_format="png" if "visual" in kinds else suffix, diagnostics=(unconfirmed_visual(),) if status == "UNABLE" else ())
 
 
-def docx_text(document: WordDocument) -> str:
-    lines: list[str] = []
-
-    def visit(blocks: Sequence[WordBlock]) -> None:
-        for block in blocks:
-            if isinstance(block, WordParagraphBlock):
-                if block.text.strip():
-                    lines.append(f"{block.source.part}:{block.source.path}: {block.text}")
-            elif isinstance(block, WordTableBlock):
-                for cell in block.cells:
-                    if cell.origin:
-                        visit(cell.blocks)
-
-    visit((*document.blocks, *document.headers, *document.footers))
-    return "\n".join(lines)
-
-
 def docx_observations(p: Psw) -> tuple[dict[str, object], list[tuple[str, EvidenceSource]]]:
-    """Facts read once from every embedded image of a Word original, shared by rules 3 and 5."""
-    from audit.engine.checkers.ocr_visual_facts import OcrImage, observe_ocr_images
-
     dmap = p.carrier.docx_map
     assert dmap is not None
-    audit = p.audit
-    digest = hashlib.sha256(p.doc.content).hexdigest()
-    images: list[OcrImage] = []
-    for item in dmap.images:
-        payload = base64.b64decode(item.data_url.split(",", 1)[-1], validate=True)
-        with Image.open(BytesIO(payload)) as original:
-            width, height = original.size
-            if width * height > 12_000_000:
-                raise Unconfirmed("原件图像超出本次有界读取范围，尚不能确认视觉事实。")
-            original.load()
-            output = BytesIO()
-            original.convert("RGB").save(output, format="PNG")
-        locator = {
-            "kind": "docx_image",
-            "part": item.evidence.source.part,
-            "path": item.evidence.source.path,
-            "file_version_id": audit.audit_id,
-            "source_sha256": digest,
-            "coordinate_system": "image_pixels",
-            "bbox": [0, 0, width, height],
-            "scope": "docx:psw",
-            "context": True,
-        }
-        images.append(OcrImage(output.getvalue(), locator, width, height))
-    fields = {field: description for number in (3, 5) for field, description in PSW_RULE_FIELDS[number].items()}
-    seen: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-    facts = observe_ocr_images(images, fields, lambda *args, **kwargs: seen.append((args, kwargs)), context=docx_text(dmap.document))
-    located: list[tuple[str, EvidenceSource]] = []
-    for args, kwargs in seen:
-        raw, excerpt = args
-        locator_value = dmap.source_locator(raw["part"], raw["path"]) if raw.get("kind") == "docx_image" else raw
-        source = evidence_source(raw.get("file_version_id") or audit.audit_id, locator_value or FileSpan(), excerpt, visual=bool(kwargs.get("visual")))
-        if raw.get("source_sha256"):
-            source = source.model_copy(update={"source_sha256": raw["source_sha256"]})
-        located.append((str(raw.get("fact") or ""), p.carrier.translate_source(source) if source.kind == "structure" else source))
+    facts, located = read_psw_word_images(dmap, p.audit.audit_id)
     # A typed value in the signature field is a source-located native fact; another printed name is not.
     region = field_region(p.sheet, _SIGNATURE_LABELS, _SIGNATURE_STOPS)
     if region is not None:
@@ -1933,8 +1861,6 @@ def docx_observations(p: Psw) -> tuple[dict[str, object], list[tuple[str, Eviden
         if native is True:
             facts["authorized_signature_present"] = True
             located.extend(("authorized_signature_present", p.source(row, col)) for row, col in cells)
-    if hashlib.sha256(p.doc.path.read_bytes()).hexdigest() != digest:
-        raise UnreadableOriginal("冻结的 Word 原件在审核中发生变化。", None)
     return facts, located
 
 
@@ -1947,7 +1873,7 @@ def docx_visual(p: Psw) -> Proof:
     if not dmap.images:
         if not any(item.kind in {"embedded_image", "drawing"} for item in document.visual_evidence) and no_opaque_docx_graphics(str(p.doc.path)):
             facts: dict[str, object] = {"psw_stamp_ends_with_company": False, "authorization_table_present": False, "authorization_company_stamp_present": False, "psw_stamp_present": False}
-            status, reason = psw_decision(rule_no, facts)
+            status, reason = evaluate_psw_observation(rule_no, facts)
             source = EvidenceSource(file_version_id=p.carrier.file_version_id, kind="structure", locator=FileSpan(), excerpt="完整原件未包含图形、绘图或内嵌图片。")
             return prepared(psw_outcome(p, status, reason, [source], [source]), rule_no, source_format="docx", prepared_format="docx", strategies=("docx_ooxml",))
         proof = psw_outcome(p, "UNABLE", "未找到可验证的印章或签字事实，请核对原件", [])
@@ -1964,13 +1890,13 @@ def docx_visual(p: Psw) -> Proof:
         raise cached
     if isinstance(cached, ModelUnavailable):
         return unavailable_model(p, cached)
-    if isinstance(cached, Unconfirmed):
+    if isinstance(cached, VisualFactsUnavailable):
         return prepared(psw_outcome(p, "UNABLE", str(cached), []), rule_no, source_format="docx", prepared_format="docx", strategies=("docx_ooxml",), diagnostics=(unconfirmed_visual(),))
     if isinstance(cached, Exception):
         raise UnreadableOriginal(f"DOCX证据处理失败（{type(cached).__name__}）。", None) from cached
     facts, located = cached
     sources = tuple(dict.fromkeys(source for fact, source in located if fact in PSW_RULE_FIELDS[rule_no]))
-    status, reason = psw_decision(rule_no, facts)
+    status, reason = evaluate_psw_observation(rule_no, facts)
     proof = psw_outcome(p, status, reason, sources, sources)
     return prepared(proof, rule_no, source_format="docx", prepared_format="docx", strategies=("docx_ooxml",), diagnostics=(unconfirmed_visual(),) if status == "UNABLE" else ())
 
@@ -1991,16 +1917,11 @@ def pdf_facts(doc: Original, batch: GroupContextInput, rule_no: int, rule_text: 
             return
         observations.append((cast("dict[str, Any]", locator), excerpt, visual))
 
-    def unreadable_single() -> dict[str, object]:
-        raise VisualFactsUnavailable("当前原件不能提供可确认的视觉事实。")
-
     diagnostics: list[EvidenceDiagnostic] = []
     try:
-        _, result = psw_scope.evaluate_psw_pdf_rule(audit, rule_no, witness, shared_cache(doc, "pdf-pages"), unreadable_single)
-        status, reason = result.status, result.suggestions
+        status, reason = psw_scope.evaluate_psw_pdf_rule(audit, rule_no, witness, shared_cache(doc, "pdf-pages"))
     except VisualFactsUnavailable:
-        status, reason = psw_decision(rule_no, {})
-        status = "UNABLE"
+        status, reason = evaluate_psw_observation(rule_no, {})
     except ModelUnavailable as exc:
         if exc.code not in ModelUnavailable.UNGRANTED:
             raise UnreadableOriginal("原件模型请求失败或结果尚未确认，尚未取得业务结论。", None) from exc
@@ -2013,23 +1934,20 @@ def pdf_facts(doc: Original, batch: GroupContextInput, rule_no: int, rule_text: 
         diagnostics.append(EvidenceDiagnostic(code="psw.visual.fact_unconfirmed", stage="visual", severity="warning", message="原生或OCR模型证据未能确认所需事实，请核对原件。"))
     sources, located = original_pdf_sources(audit, observations)
     diagnostics.extend(located)
-    if status == "PASS" and (not sources or any(item.blocks_pass for item in diagnostics)):
-        status, reason = "UNABLE", "未取得已验证的原件位置，不能判为通过。"
+    if status in {"PASS", "NG"} and (not sources or any(item.blocks_pass for item in diagnostics)):
+        status, reason = "UNABLE", "未能定位作出判定所需的原件事实。"
     visual = any(item[2] for item in observations)
-    proof = fact_proof(doc, rule_text, rule_no, status, reason, sources)
+    proof = fact_proof(rule_text, rule_no, status, reason, sources)
     return prepared(proof, rule_no, source_format="pdf", prepared_format="pdf", strategies=("native_pdf", "ocr_llm") if visual else ("native_pdf",), diagnostics=diagnostics)
 
 
-def fact_proof(doc: Original, rule_text: str, rule_no: int, status: str, reason: str, sources: Sequence[EvidenceSource]) -> ClauseProof:
+def fact_proof(rule_text: str, rule_no: int, status: str, reason: str, sources: Sequence[EvidenceSource]) -> ClauseProof:
     """A decision over source-located visual facts, without any worksheet behind it."""
     cited = tuple(dict.fromkeys(sources))
-    fallback = (EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=FileSpan()),)
     point = f"psw-{rule_no}"
     outcome: PointOutcome
-    if status == "PASS" and cited:
+    if status == "PASS":
         outcome = Met(witnesses=cited, summary=reason)
-    elif status == "PASS":
-        outcome = Undetermined(gap=UnreadGap(point_id=point, scope_label=PSW_REQUIREMENT[rule_no], reason="未取得已验证的原件位置，不能判为通过。"))
     elif status == "NG":
         scope = ReadScope(total=1, checked=1, searched_sources=cited)
         outcome = Violated(
@@ -2039,7 +1957,7 @@ def fact_proof(doc: Original, rule_text: str, rule_no: int, status: str, reason:
                 observation=reason.strip() or PSW_REQUIREMENT[rule_no],
                 rule_quote=quote_clause(rule_text, *PSW_QUOTES[rule_no]),
                 scope=scope,
-                sources=cited or fallback,
+                sources=cited,
             )
         )
     else:

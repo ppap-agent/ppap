@@ -9,11 +9,11 @@ import pytest
 from audit.checker_core import ProofChecker
 from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.checker_lib.nio.proof_shard_a import weight_decimal_places
-from audit.clauses import PreparedProof, UnreadableOriginal
+from audit.clauses import UnreadableOriginal
 from audit.contracts import GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.kinds import PpapDocumentType
-from audit.models import ExcelCell, PdfPage
+from audit.models import ExcelCell, PdfCell, PdfPage
 from audit.proofs import ClauseProof, UnreadGap
 from audit.standard_suites import predefined_directory_suites
 from documents.contracts import ConversionArtifact
@@ -150,17 +150,14 @@ def _read_proof(original, entry, number, *, rule_text=None):
     else:
         bound = RuleInput(rule_id="rule", type=frozen["type"], rules=[{"id": identifier, "rule_to_check": rule_text}])
         batch = GroupContextInput(rules_by_id={original.file_version_id: bound})
-    if rule_text is None:
-        result = clause.check(original, batch)
-        proof = result.proof if isinstance(result, PreparedProof) else result
-    else:
-        proof = clause(original, batch).proof
+    proof = clause(original, batch).proof
     assert isinstance(proof, ClauseProof)
     checked = ProofChecker.verify_clause_proof(
         proof,
         target_version=original.file_version_id,
         allowed_versions=(original.file_version_id,),
         rule_text=rule_text or expected_text,
+        field_criteria=clause.field_criteria,
         text_reader=_proof_text_reader({original.file_version_id: original.path}),
     )
     assert checked.ok, (proof.derive_reason(), checked.errors)
@@ -198,6 +195,13 @@ def test_n01_threshold_warning_and_independent_unread(tmp_path):
     assert "P2" in proof.notes[0]
     assert len(proof.notes) == 1
 
+    assert {check.locator.cell for check in proof.target_checks} == {"M2", "M3"}
+    book.active["M2"] = None
+    book.active["M3"] = "NA"
+    book.save(path)
+    skipped = _read_proof(Original("target", path), "N01", 9)
+    assert skipped.status == "PASS" and len(skipped.target_checks) == 2
+
     book.active["M2"] = "#DIV/0!"
     book.active["M3"] = -0.67
     book.save(path)
@@ -208,6 +212,88 @@ def test_n01_threshold_warning_and_independent_unread(tmp_path):
     assert any(source.locator == ExcelCell(sheet="Hole&Slot", cell="M3") for source in proof.cited_sources())
 
 
+@pytest.mark.parametrize(
+    ("leaf", "changes", "expected"),
+    [
+        (7, {"J2": "1.0000000005"}, "NG"),
+        (7, {"J2": "1.00000"}, "PASS"),
+        (7, {"J2": "测量位置2", "K2": "P10"}, "NG"),
+        (7, {"E2": "名义值2"}, "UNABLE"),
+        (7, {"F2": "NA", "G2": None}, "NG"),
+        (8, {"F2": "0.0000000005", "G2": 0, "M2": 0}, "NG"),
+        (8, {"M2": "0.12"}, "PASS"),
+        (8, {"M2": "0.1200000001"}, "NG"),
+        (10, {"N2": "0.08"}, "PASS"),
+        (10, {"N2": "0.0799999999"}, "NG"),
+        (10, {"N2": "NA"}, "UNABLE"),
+        (10, {"N2": None}, "NG"),
+        (10, {"F2": 1, "G2": 1, "N2": None}, "PASS"),
+    ],
+)
+def test_measurement_formula_boundary_and_applicability(tmp_path, leaf, changes, expected):
+    book = Workbook()
+    _dimension(book, None)
+    for cell, value in changes.items():
+        book.active[cell] = value
+    path = tmp_path / "measurement.xlsx"
+    book.save(path)
+    book.close()
+    proof = _read_proof(Original("target", path), "N01", leaf)
+    assert proof.status == expected, proof.derive_reason()
+
+
+def test_measurement_formula_is_bound_to_the_row_and_the_complete_original_inputs(tmp_path):
+    book = Workbook()
+    _dimension(book, None)
+    sheet = book.active
+    sheet["F3"] = 1
+    path = tmp_path / "dimension.xlsx"
+    book.save(path)
+    original = Original("target", path)
+    proof = _read_proof(original, "N01", 8)
+    (check,) = proof.target_checks
+    operands = check.expect.operands
+    assert {source.locator.cell for source in operands.sources()} == {"F2", "G2", "E2", "J2", "K2"}
+    assert set(operands.sources()) <= set(proof.cited_sources())
+
+    def verify(candidate, **kwargs):
+        return ProofChecker.verify_clause_proof(candidate, target_version="target", allowed_versions={"target"}, rule_text=check.rule_quote, text_reader=_proof_text_reader({"target": path}), **kwargs)
+
+    other_row = operands.upper.model_copy(update={"locator": ExcelCell(sheet=sheet.title, cell="F3")})
+    wrong_basis = operands.model_copy(update={"upper": other_row})
+    wrong_check = check.model_copy(update={"expect": check.expect.model_copy(update={"operands": wrong_basis})})
+    candidate = proof.model_copy(update={"target_checks": (wrong_check,)})
+    assert "measurement_formula_operand_mismatch" in verify(candidate).errors
+    assert "checkpoint_mismatch" in verify(candidate, review_of=proof).errors
+
+    sheet["F2"] = 10
+    book.save(path)
+    book.close()
+    # The single character in the excerpt still exists in '10'.
+    assert "measurement_formula_bounds_mismatch" in verify(proof).errors
+
+
+def test_measurement_formula_needs_original_cell_locations_in_a_pdf(tmp_path, monkeypatch):
+    original = tmp_path / "measurement.pdf"
+    with fitz.open() as document:
+        document.new_page().insert_text((50, 50), "P1 X 1 -1 0.1 0.3")
+        document.save(original)
+    converted = tmp_path / "measurement.xlsx"
+    book = Workbook()
+    _dimension(book, None)
+    book.active.delete_rows(3)
+    book.save(converted)
+    book.close()
+    monkeypatch.setattr(
+        "documents.conversion.pipeline.convert_pdf_to_excel_auto",
+        lambda *_args, **_kwargs: ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted)]),
+    )
+    proof = _read_proof(Original("target", original), "N01", 8)
+    assert proof.status == "UNABLE"
+    assert proof.proof_points() and all(isinstance(point, UnreadGap) for point in proof.proof_points())
+    assert any(isinstance(source.locator, PdfPage) for source in proof.cited_sources())
+
+
 def test_n01_proof_uses_bound_rule_text(tmp_path):
     original = _save(tmp_path, "N01", 1)
     proof = _read_proof(original, "N01", 1, rule_text="封面的项目字段必须填写。")
@@ -216,11 +302,9 @@ def test_n01_proof_uses_bound_rule_text(tmp_path):
 
 
 @pytest.mark.parametrize(("weight", "expected"), [(3.1897, "PASS"), (3.189, "NG")])
-def test_n08_pdf_uses_carrier_conversion_and_original_location(tmp_path, monkeypatch, weight, expected):
+def test_n08_pdf_uses_carrier_conversion_and_original_location(tmp_path, monkeypatch, native_table_pdf, weight, expected):
     source = tmp_path / "original.pdf"
-    with fitz.open() as document:
-        document.new_page().insert_text((50, 50), f"PART-001 {weight}")
-        document.save(source)
+    regions = native_table_pdf(source, [("Part", "Mass"), ("PART-001", str(weight))])
     converted = tmp_path / "table.xlsx"
     auxiliary = tmp_path / "table.html"
     book = Workbook()
@@ -235,16 +319,54 @@ def test_n08_pdf_uses_carrier_conversion_and_original_location(tmp_path, monkeyp
         assert file_ref.location == str(source)
         assert enable_cache
         assert doc_type is PpapDocumentType.SUB_SUPPLIER_LIST
-        return ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted), str(auxiliary)])
+        return ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted), str(auxiliary)], cell_regions={0: regions})
 
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     proof = _read_proof(Original("target", source), "N08", 1)
     assert proof.status == expected
     if expected == "NG":
         assert "单件重量必须是四位小数格式" in proof.derive_reason()
-    assert any(isinstance(witness.locator, PdfPage) and witness.excerpt == str(weight) for witness in proof.cited_sources())
+    assert any(witness.locator == PdfCell(page=1, row=2, column=2) and witness.excerpt == str(weight) for witness in proof.cited_sources())
     assert not converted.exists()
     assert not auxiliary.exists()
+
+
+def test_n08_note_between_parts_does_not_hide_the_next_weight(tmp_path):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "分供清单"
+    for row in [("序号", "零件号", "单件重量"), (1, "A-1", 0.5555), ("注：下面是另一规格", None, None), (2, "B-2", 0.125)]:
+        sheet.append(row)
+    sheet.merge_cells("A3:C3")
+    sheet.append(("供应商签字", None, None))
+    sheet.merge_cells("A5:C5")
+    path = tmp_path / "sectioned.xlsx"
+    book.save(path)
+    book.close()
+
+    proof = _read_proof(Original("target", path), "N08", 1)
+    assert proof.status == "NG"
+    assert {source.locator for point in proof.outcomes if point.kind == "violated" for source in point.defect.sources} == {ExcelCell(sheet="分供清单", cell="C4")}
+
+
+@pytest.mark.parametrize(
+    ("number", "fields", "expected"),
+    [
+        (1, {"A4": "None", "B4": 0.125}, "NG"),
+        (2, {"E3": "null"}, "PASS"),
+        (3, {"I3": "N/A"}, "NG"),
+        (4, {"J3": "null", "M3": "No"}, "NG"),
+    ],
+)
+def test_n08_uses_the_placeholders_of_each_frozen_field(tmp_path, number, fields, expected):
+    book = Workbook()
+    _supplier(book, None)
+    for cell, value in fields.items():
+        book.active[cell] = value
+    path = tmp_path / "field-placeholders.xlsx"
+    book.save(path)
+    book.close()
+    assert _read_proof(Original("target", path), "N08", number).status == expected
 
 
 def test_n13_corrupt_original_is_a_read_error(tmp_path):
@@ -263,8 +385,26 @@ def test_n08_weight_precision(value, number_format, places):
     assert weight_decimal_places(value, number_format) == places
 
 
+@pytest.mark.parametrize(("stage", "expected"), [("P阶段", "PASS"), ("EP阶段", "NG")])
+def test_n10_binds_only_the_requested_phase(tmp_path, stage, expected):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "产品过程CCSC特性管理清单"
+    sheet.append(("工序/流程编号", "PP阶段 Cpk结果", f"{stage} Cpk结果", "SOP阶段 Cpk结果", "PP阶段 结果判定", f"{stage} 结果判定", "SOP阶段 结果判定"))
+    sheet.append(("OP10", 0.60, 1.50, 1.90, "不达标", "达标", "达标"))
+    path = tmp_path / "stages.xlsx"
+    book.save(path)
+    book.close()
+
+    for number, cell in [(1, "C2"), (2, "F2")]:
+        proof = _read_proof(Original("target", path), "N10", number)
+        assert proof.status == expected
+        if expected == "PASS":
+            assert {check.locator for check in proof.target_checks} == {ExcelCell(sheet=sheet.title, cell=cell)}
+
+
 @pytest.mark.parametrize("number", [1, 3])
-@pytest.mark.parametrize(("cpk", "expected"), [(1.33, "NG"), (1.34, "PASS"), (1.50, "PASS")])
+@pytest.mark.parametrize(("cpk", "expected"), [(1.33, "NG"), (1.34, "PASS"), (1.50, "PASS"), ("待定", "NG"), ("na", "PASS")])
 def test_n10_published_cpk_requirement_and_checker_agree(tmp_path, number, cpk, expected):
     from decimal import Decimal
 
@@ -282,16 +422,16 @@ def test_n10_published_cpk_requirement_and_checker_agree(tmp_path, number, cpk, 
     book.close()
 
     proof = _read_proof(Original("target", path), "N10", number)
-    assert proof.status == expected
+    assert proof.status == ("NG" if number == 3 and cpk == "na" else expected)
     locations = {(c.locator.sheet, c.locator.cell) for c in proof.target_checks}
-    assert locations == ({("产品过程CCSC特性管理清单", "B3")} if number == 1 else {(chart, "D1") for chart in CAPACITY_CHARTS})
+    assert locations == ({("产品过程CCSC特性管理清单", "B2"), ("产品过程CCSC特性管理清单", "B3")} if number == 1 else {(chart, "D1") for chart in CAPACITY_CHARTS})
     for check in proof.target_checks:
         assert check.rule_quote == wording
         assert check.expect.lower == Decimal("1.33") and not check.expect.lower_inclusive
         assert check.expect.upper is None
 
 
-def test_n10_binds_cpk_within_short_term_capability_block_and_reports_gap_when_truncated(tmp_path):
+def test_n10_binds_cpk_within_short_term_capability_block_and_only_the_frozen_window(tmp_path):
     from audit.checker_lib.nio.proof_shard_a import CAPACITY_CHARTS
 
     # 1. A long-term capability Cpk (1.80) above "短期过程能力" must not mask a failing short-term Cpk (1.00).
@@ -306,14 +446,49 @@ def test_n10_binds_cpk_within_short_term_capability_block_and_reports_gap_when_t
     wb.close()
     assert _read_proof(Original("target", masked_path), "N10", 3).status == "NG"
 
-    # 2. When a chart sheet exceeds the scan window and "短期过程能力" lies beyond row 200, report UNABLE rather than NG.
+    # 2. The frozen section ends at row 80. A short-term header below it cannot qualify.
     wb2 = Workbook()
     wb2.remove(wb2.active)
     for chart in CAPACITY_CHARTS:
         ws = wb2.create_sheet(chart)
         ws["A1"] = chart
-        ws["B220"], ws["B221"], ws["C221"] = "短期过程能力", "Cpk", 1.67
+        ws["B81"], ws["B82"], ws["C82"] = "短期过程能力", "Cpk", 1.67
     trunc_path = tmp_path / "n10_trunc.xlsx"
     wb2.save(trunc_path)
     wb2.close()
-    assert _read_proof(Original("target", trunc_path), "N10", 3).status == "UNABLE"
+    assert _read_proof(Original("target", trunc_path), "N10", 3).status == "NG"
+
+
+@pytest.mark.parametrize("sibling", [False, True])
+def test_n10_chart_checks_every_cell_in_the_frozen_window_and_allows_separate_chart_sheets(tmp_path, sibling):
+    from audit.checker_lib.nio.proof_shard_a import CAPACITY_CHARTS
+
+    book = Workbook()
+    book.remove(book.active)
+    for chart in CAPACITY_CHARTS:
+        sheet = book.create_sheet(chart)
+        sheet["A1"] = "短期过程能力"
+        values = book.create_sheet(chart + "(2)") if sibling else sheet
+        values["AN80"], values["AT80"] = "Cpk", 1.50
+    path = tmp_path / "within-window.xlsx"
+    book.save(path)
+    book.close()
+    proof = _read_proof(Original("target", path), "N10", 3)
+    assert proof.status == "PASS"
+    assert {check.locator for check in proof.target_checks} == {ExcelCell(sheet=chart + ("(2)" if sibling else ""), cell="AT80") for chart in CAPACITY_CHARTS}
+
+
+def test_n10_chart_uses_the_first_written_value_even_if_it_is_not_numeric(tmp_path):
+    from audit.checker_lib.nio.proof_shard_a import CAPACITY_CHARTS
+
+    book = Workbook()
+    _capacity(book, None)
+    for chart in CAPACITY_CHARTS:
+        book[chart]["C1"] = "none"
+    path = tmp_path / "first-value.xlsx"
+    book.save(path)
+    book.close()
+
+    proof = _read_proof(Original("target", path), "N10", 3)
+    assert proof.status == "NG"
+    assert {check.locator for check in proof.target_checks} == {ExcelCell(sheet=chart, cell="C1") for chart in CAPACITY_CHARTS}

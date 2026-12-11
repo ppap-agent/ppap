@@ -73,10 +73,10 @@ def test_located_checkbox_question_preserves_machine_and_recomputes_frozen_facts
     question = original.fact_questions[0]
     assert original.status == "UNABLE"
     assert question.field == "visual.sop_checked"
-    assert question.locator == {"kind": "pdf_page", "page": 1}
+    assert question.locator.model_dump(mode="json") == {"kind": "pdf_page", "page": 1}
     assert question.file_version_id == "source-version"
     recovered = BooleanFactEvaluation.model_validate(original.fact_evaluation.model_dump())
-    assert recovered.evaluate({question.field: True})[0] == "PASS"
+    assert all(value is True for value in recovered.resolve({question.field: True}).values())
     assert original.model_dump(mode="json") == before
     assert calls == ["observe"]
 
@@ -95,7 +95,7 @@ def test_native_field_question_points_to_original_value_cell(tmp_path):
         original.field(("零件号",))
     (question,) = stopped.value.questions
     assert question.answer_type == "text" and question.file_version_id == "source-version"
-    assert question.locator == {"kind": "xlsx_cell", "sheet": "原件", "cell": "B1"}
+    assert question.locator.model_dump(mode="json") == {"kind": "xlsx_cell", "sheet": "原件", "cell": "B1"}
     assert "零件号" in question.prompt
-    assert any(location == question.locator and version == question.file_version_id for location, _value, version in observed)
+    assert any(location == question.locator.model_dump(mode="json") and version == question.file_version_id for location, _value, version in observed)
     assert stopped.value.evaluation is None

@@ -1,5 +1,6 @@
 """Compare text and combine predicates whose truth may still be unknown."""
 
+import re
 import unicodedata
 from collections.abc import Callable, Collection, Hashable, Iterable, Iterator
 from dataclasses import dataclass
@@ -9,6 +10,16 @@ from typing import TypeVar
 def compact(value: object) -> str:
     """Comparable text: width-folded, spaces removed, case-folded, trailing colon dropped."""
     return "".join(unicodedata.normalize("NFKC", "" if value is None else str(value)).split()).casefold().rstrip(":：")
+
+
+def inline_field_value(text: str, label: str) -> str | None:
+    """Read this label's value in a multi-field cell or paragraph."""
+    values = set()
+    for line in text.splitlines():
+        pair = re.split(r"[:：=]", line, maxsplit=1)
+        if pair[0].strip().casefold() == label.strip().casefold():
+            values.add(pair[1].strip() if len(pair) == 2 else "")
+    return values.pop() if len(values) == 1 else None
 
 
 def label_key(value: object) -> str:

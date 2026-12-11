@@ -15,6 +15,7 @@ from documents.contracts import (
     ConversionArtifact,
     FileRef,
 )
+from documents.contracts.physical import PdfCellRegions
 from documents.excel import load_excel_workbook
 from documents.files import download_file_to_dir_sync, parse_file_size
 from documents.ocr.env import MAX_FILE_SIZE
@@ -48,6 +49,8 @@ from documents.pdf import (
     TitleSectionRule,
 )
 from documents.pdf import convert_pdf_to_excel as docops_convert_pdf_to_excel
+from documents.pdf.observations import converted_cell_sources
+from documents.table.address import ref as cell_address
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +155,7 @@ def _attempt_manual_linegrid(
     output_path: str,
     *,
     spec: PdfSpec,
+    cell_regions: PdfCellRegions,
 ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
     try:
         result = docops_convert_pdf_to_excel(
@@ -164,11 +168,14 @@ def _attempt_manual_linegrid(
         # converter. This metadata never changes extracted cells or XLSX data.
         extraction = getattr(result, "extraction", None)
         if extraction is not None:
+            for (sheet, row, column), (page, bounds) in converted_cell_sources(extraction).items():
+                left, top, right, bottom = bounds
+                cell_regions.setdefault(sheet, {})[cell_address(row, column)] = (page, (left, top, right, bottom))
             observed["original_pages"] = [
                 {
                     "page": page.page_index + 1,
                     "success": page.success,
-                    "region": None if page.table_region is None else [None if value is None else round(float(value), 2) for value in page.table_region],
+                    "region": None if page.table_region is None or page.frame is None else [None if value is None else round(value, 2) for value in page.frame.original_region(page.table_region)],
                     "error": page.error_message,
                 }
                 for group in extraction.groups
@@ -393,7 +400,8 @@ def convert_pdf_to_excel_auto(
     os.close(fd)
     temp_files.append(temp_xlsx)
     began = time.perf_counter()
-    error, native = _attempt_manual_linegrid(pdf_path, temp_xlsx, spec=manual_linegrid_spec)
+    cell_regions: PdfCellRegions = {}
+    error, native = _attempt_manual_linegrid(pdf_path, temp_xlsx, spec=manual_linegrid_spec, cell_regions=cell_regions)
     if native:
         diagnostics["pdf_v2_diagnostics"] = native
     elapsed = _elapsed_ms(began)
@@ -403,7 +411,7 @@ def convert_pdf_to_excel_auto(
     diagnostics["total_elapsed_ms"] = _elapsed_ms(conversion_started_at)
     if error is None:
         diagnostics["conversion_attempts"] = [_build_attempt(BACKEND_MANUAL_LINEGRID, success=True, elapsed_ms=elapsed)]
-        return ConversionArtifact(success=True, xlsx_path=temp_xlsx, strategy_used=BACKEND_MANUAL_LINEGRID, diagnostics=diagnostics, temp_files=temp_files)
+        return ConversionArtifact(success=True, xlsx_path=temp_xlsx, strategy_used=BACKEND_MANUAL_LINEGRID, cell_regions=cell_regions, diagnostics=diagnostics, temp_files=temp_files)
     code = str(error.get("error_code", ERROR_MANUAL_LINEGRID_FAILED))
     if error.get("pdf_v2_error_code") in {"no_groups", "no_successful_groups", "strict_mode_failed"}:
         code = "native_table_unconfirmed"

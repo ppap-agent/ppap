@@ -24,7 +24,7 @@ from audit.checker_lib.uaes.trial import FormMarks, labelled_identifiers, part_k
 from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, clause
 from audit.contracts import EvidenceSource, GroupContextInput
-from audit.proofs import ClauseProof, ConflictDefect, EqualsExpect, Met, NotApplicable, PointOutcome, ReadScope, ScopeDefect, TargetDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import BooleanFactEvaluation, ClauseProof, ConflictDefect, EqualsExpect, FactQuestion, Met, PointOutcome, ReadScope, ScopeDefect, TargetDefect, Undetermined, UnreadGap, Violated
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.batch import has_unavailable_counterpart, original_name, related_files, version_of
 from audit.tools.compare import compact, missing, same_unique
@@ -113,6 +113,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         other_party_headings=SUPPLIER_HEADINGS,
     )
     findings: list[PointOutcome] = []
+    questions: list[FactQuestion] = []
     notes: list[str] = []
 
     def finish(*, remaining: int = 0) -> PreparedProof:
@@ -121,6 +122,8 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
             ClauseProof(
                 outcomes=tuple(findings),
                 notes=tuple(notes),
+                fact_questions=tuple(questions),
+                fact_evaluation=BooleanFactEvaluation(file_version_id=doc.file_version_id, facts={q.field: None for q in questions}, description="UAES各适用职能栏均已签署") if questions else None,
                 scope=ReadScope(total=len(sources) + remaining, checked=len(sources), searched_sources=sources),
             ),
             evidence=reads.evidence,
@@ -174,15 +177,11 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         reading, error = read_visual_fields(batch.by_audit_id[doc.file_version_id], fields, native=False)
         reads.include(reading.sources)
         if error and error.status == "ERR":
-            raise ClauseReadError(error.reason, error.evidence or reads.evidence, scope=reads.scope, priority=error.priority)
-        if error and error.status == "NA":
-            findings.append(NotApplicable(basis=error.reason, witnesses=reading.sources))
-        elif error and error.status == "NG":
-            findings.append(_defect("signatures", _SLOTS, error.reason, _SIGNATURE, reading.sources))
-        elif error and error.status == "PASS":
-            findings.append(met("签署", error.reason, reading.sources))
+            raise ClauseReadError(error.message, reads.evidence, scope=reads.scope)
+        if error and error.status == "NG":
+            findings.append(_defect("signatures", _SLOTS, error.message, _SIGNATURE, reading.sources))
         elif error or not reading.sources:
-            findings.append(_gap("signatures", "UAES签署", error.reason if error else "尚无可定位的UAES签署依据", reading.sources))
+            findings.append(_gap("signatures", "UAES签署", error.message if error else "尚无可定位的UAES签署依据", reading.sources))
         else:
             states = {role: is_present(reading.state(role), unreadable=None) for role in present}
             for role, state in states.items():
@@ -198,11 +197,29 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
                         )
                     )
                 elif state is None:
-                    findings.append(_gap(point_id, f"{role}栏的签署", "需从原件复核", reading.sources))
+                    sites = visual_witnesses(reading, role, None)
+                    findings.append(_gap(point_id, f"{role}栏的签署", "需从原件复核", sites or reading.sources))
+                    if len(sites) == 1:
+                        requirement = f"UAES侧{role}栏有手写签名或电子签章"
+                        absent_mark = ScopeDefect(
+                            point_id=point_id,
+                            requirement=requirement,
+                            observation=f"UAES侧{role}栏未签",
+                            rule_quote=_SIGNATURE,
+                            scope=ReadScope(total=1, checked=1),
+                            sources=sites,
+                        )
+                        questions.append(
+                            FactQuestion(
+                                file_version_id=doc.file_version_id, field=point_id, prompt=f"原件此处的{requirement}吗？", answer_type="boolean", locator=sites[0].locator, when_false=absent_mark
+                            )
+                        )
+                elif witnesses := visual_witnesses(reading, role, True):
+                    findings.append(Met(witnesses=witnesses, summary=f"UAES侧{role}栏已签署"))
+                else:
+                    findings.append(_gap(point_id, f"{role}栏的签署", "缺少该职能签字栏的定位", reading.sources))
             if len(present) < 2 or len(present) != len(ROLES) and text.unread:
                 findings.append(_gap("signature-slots", "UAES侧全部适用的签字栏及其签署", "原件仍有未读内容", reading.sources))
-            elif all(state is True for state in states.values()):
-                findings.append(Met(witnesses=reading.sources, summary="UAES侧" + "、".join(present) + "栏均已签署"))
 
     if any(isinstance(finding, Violated) for finding in findings):
         return finish(remaining=1)

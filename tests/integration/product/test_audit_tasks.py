@@ -24,7 +24,7 @@ from product.settings import Settings
 from product.store.store import AuthStore
 from psycopg.types.json import Jsonb
 from pydantic import TypeAdapter
-from worker import process_claimed
+from worker import process_claimed, run_core_round
 
 # Uploaded rules in this module stand for rules with a generated program.
 
@@ -423,7 +423,7 @@ def executable_task(matched_task):
 
 
 def test_archive_summary_matches_frozen_detail_and_is_shared_by_the_enterprise(matched_task, auth_store_factory):
-    client, worker, path, body, rule = matched_task
+    client, worker, path, body, _rule = matched_task
     migrator = auth_store_factory(worker.settings, objects=worker.objects, reset=False)
     version = body["files"][0]["file_version_id"]
     migrator.save_file_source(version, "file", "archive-summary-source")
@@ -439,21 +439,7 @@ def test_archive_summary_matches_frozen_detail_and_is_shared_by_the_enterprise(m
         if index < 2:
             job = worker.claim_job("archive-audit")
             if index == 0:
-                result = {
-                    "findings": [
-                        {
-                            "item_key": f"{version}:rule:1",
-                            "classification": "身份",
-                            "item": "必须填写零件号",
-                            "priority": "P0",
-                            "status": "NG",
-                            "suggestions": "缺少零件号",
-                            "locator": {"file_version_id": version, "rule_item_id": "1"},
-                        }
-                    ],
-                    "coverage": {"rule_items": [{"file_version_id": version, "id": "1", "rule_version_id": rule["id"], "item_key": f"{version}:rule:1", "coverage": "executed"}]},
-                }
-                assert worker.complete_job(job, "archive-audit", result, "succeeded")
+                process_claimed(worker, job, "archive-audit")
                 report_job = worker.claim_job("archive-pdf")
                 assert report_job is not None and report_job.kind == "report_pdf"
                 process_claimed(worker, report_job, "archive-pdf")
@@ -943,6 +929,10 @@ def test_task_list_and_detail_keep_execution_faults_separate_from_round_completi
         "findings": [finding] if status else [],
         "coverage": {"rule_items": [{"file_version_id": version, "id": "1", "rule_version_id": rule["id"], "item_key": "legacy-coverage-key" if locator_only else item_key, "coverage": coverage}]},
     }
+    if status == "NG":
+        executed, outcome = run_core_round(worker, job, worker.round_work(job.round_id), "summary-fault")
+        assert outcome == "succeeded" and executed["findings"][0]["status"] == "NG"
+        result["findings"] = executed["findings"]
     # Persist a known Worker result at the real Store boundary; not checker-quality evidence.
     assert worker.complete_job(job, "summary-fault", result, "succeeded")
     report = worker.claim_job("summary-report")
@@ -1110,19 +1100,7 @@ def test_charged_report_and_zip_recovery_check_quota_without_new_audit_fees(matc
         process_claimed(worker, worker.claim_job("recognition"), "recognition", rule_ai=MetadataAI())
     accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 1)).json()
     audit_job = worker.claim_job("audit")
-    findings = [
-        {
-            "item_key": source["file"]["id"] + ":rule:1",
-            "classification": "身份",
-            "item": "必须填写零件号",
-            "priority": "P0",
-            "status": "NG",
-            "suggestions": "缺少零件号",
-            "locator": {"file_version_id": source["file"]["id"], "rule_item_id": "1"},
-        }
-        for source in accepted["files"]
-    ]
-    assert worker.complete_job(audit_job, "audit", {"findings": findings, "coverage": {}}, "succeeded")
+    process_claimed(worker, audit_job, "audit")
     failed_report = worker.claim_job("failed-pdf")
     assert failed_report.kind == "report_pdf"
     assert worker.complete_job(failed_report, "failed-pdf", {"error": "test-pdf-failure"}, "failed")
@@ -2391,7 +2369,7 @@ def test_a_committed_deep_result_adds_no_charge(matched_task, deep_offered, stat
         http.close()
 
 
-@pytest.mark.parametrize("case", ["legacy", "typed", "wrong_rule"])
+@pytest.mark.parametrize("case", ["legacy", "v1", "wrong_rule", "malformed_proof"])
 def test_leased_audit_result_cannot_publish_unverified_remediation(matched_task, case):
     client, worker, path, _body, rule = matched_task
     accepted = client.post(path + "/confirm", json=confirmation_command(client, path, 0))
@@ -2408,14 +2386,17 @@ def test_leased_audit_result_cannot_publish_unverified_remediation(matched_task,
         "sources": [anchor],
         "supply": {"kind": "missing", "document": "不应出现的旧补件动作"},
     }
-    if case != "legacy":
+    if case == "v1":
         semantic.update(
             diagnostic_schema_version="1",
             diagnostic_complete=True,
             diagnostic_points=[point, {**point, "point_id": "foreign", "sources": [{**anchor, "file_version_id": str(uuid.uuid4())}]}, {"kind": "invented", "sources": []}],
         )
+    if case == "malformed_proof":
+        semantic.update(diagnostic_schema_version="2", clause_proof={"outcomes": []})
     if case == "wrong_rule":
-        semantic["rule_version_id"] = str(uuid.uuid4())
+        defect = {"kind": "target_defect", "point_id": "part", "field": "零件号", "source": anchor, "actual": "", "expect": {"kind": "non_empty"}, "rule_quote": "必须填写零件号"}
+        semantic.update(rule_version_id=str(uuid.uuid4()), diagnostic_schema_version="2", clause_proof={"outcomes": [{"kind": "violated", "defect": defect}]})
     finding = {
         "item_key": f"{version}:rule:1",
         "classification": "身份",
@@ -2425,18 +2406,16 @@ def test_leased_audit_result_cannot_publish_unverified_remediation(matched_task,
         "suggestions": "原判保留；不能从这句文字生成整改。",
         "locator": {"file_version_id": version, "rule_item_id": "1", "semantic": semantic},
     }
-    assert worker.complete_job(job, "diagnostic-commit", {"findings": [finding], "coverage": {}}, "succeeded")
+    coverage = {"rule_items": [{"item_key": finding["item_key"], "file_version_id": version, "id": "1", "status": "NG", "coverage": "executed"}]}
+    assert worker.complete_job(job, "diagnostic-commit", {"findings": [finding], "coverage": coverage}, "succeeded")
     with worker._conn() as conn:
         stored = conn.execute("SELECT status, suggestions, locator FROM product.findings WHERE round_id = %s", (job.round_id,)).fetchone()
-    assert stored[0:2] == ("NG", finding["suggestions"])
+        saved_item = conn.execute("SELECT coverage FROM product.audit_rounds WHERE id = %s", (job.round_id,)).fetchone()[0]["rule_items"][0]
+    assert saved_item["coverage"] == "execution_error" and saved_item["status"] == stored[0] == "ERR"
+    assert stored[1] == "检查程序产出的证明未通过宿主核验。"
     saved = stored[2]["semantic"]
-    assert saved["diagnostic_schema_version"] == "1" and not saved["diagnostic_complete"]
-    assert "supply" not in saved
-    assert [p["kind"] for p in saved["diagnostic_points"]] == (["missing_required_field", "diagnostic_unavailable"] if case == "typed" else ["diagnostic_unavailable"])
+    assert saved["diagnostic_schema_version"] == "2" and saved["sources"] == []
+    assert "supply" not in saved and "diagnostic_points" not in saved
     check = client.get(path).json()["files"][0]["audit"]["checks"][0]
-    actions = [row for row in check["diagnostic_actions"] if row["action_kind"] != "reread"]
-    assert [row["point_id"] for row in actions] == (["part"] if case == "typed" else [])
-    if case == "wrong_rule":
-        assert saved["sources"] == [] and check["evidence"] == []
-    if case == "typed":
-        assert actions[0]["sources"][0]["locator"] == anchor["locator"]
+    assert check["execution"] == "failed" and check["evidence"] == []
+    assert [row["action_kind"] for row in check["diagnostic_actions"]] == ["reread"]

@@ -979,14 +979,16 @@ def pdf_with_text(path: Path, lines: list[str]) -> Path:
 
 
 @pytest.mark.parametrize(("report_number", "expected"), [("R-001", "PASS"), (None, "NG")])
-def test_n06_pdf_converted_table_cites_pdf_pages_the_host_can_verify(tmp_path, monkeypatch, report_number, expected):
+def test_n06_pdf_converted_table_cites_pdf_pages_the_host_can_verify(tmp_path, monkeypatch, report_number, expected, native_table_pdf):
     converted = tmp_path / "converted.xlsx"
-    dvpr_workbook(dvpr_row(1, 试验报告编号=report_number)).save(converted)
+    workbook = dvpr_workbook(dvpr_row(1, 试验报告编号=report_number))
+    workbook.save(converted)
+    path = tmp_path / "dvpr.pdf"
+    regions = native_table_pdf(path, workbook.active.values)
     monkeypatch.setattr(
         "documents.conversion.pipeline.convert_pdf_to_excel_auto",
-        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="mock_pdf", temp_files=[str(converted)]),
+        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="mock_pdf", cell_regions={0: regions}, temp_files=[str(converted)]),
     )
-    path = pdf_with_text(tmp_path / "dvpr.pdf", ["序号 试验项目 试验报告编号", "1 盐雾 " + (report_number or "")])
 
     item = run(n06.clause_7, path, tmp_path)
 

@@ -7,7 +7,7 @@ from datetime import date
 from audit.checker_lib.uaes.resources.sample_history import CHANGE, DELIVERY, DIMENSIONS, FIELDS
 from audit.checker_lib.uaes.sample_history import HistoryTables, read_history, sample_date
 from audit.checker_lib.uaes.tables import PLACEHOLDERS
-from audit.clauses import ClauseReadError, PreparedProof, Verdict, clause
+from audit.clauses import PreparedProof, clause
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.engine.rule_engine import Decision, ReadAbort
 from audit.models import ExcelCell
@@ -58,22 +58,6 @@ def _gap(point_id: str, label: str, reason: str, sources: tuple[EvidenceSource, 
     return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=label, reason=reason, sources=sources))
 
 
-def _read_outcome(outcome: Verdict, label: str) -> PreparedProof:
-    if outcome.status == "ERR":
-        raise ClauseReadError(outcome.reason, outcome.evidence, priority=outcome.priority)
-    sources = outcome.evidence.sources if outcome.evidence else ()
-    point: PointOutcome
-    if outcome.status == "PASS" and sources:
-        point = Met(witnesses=sources, summary=outcome.reason)
-    elif outcome.status == "NA":
-        point = NotApplicable(basis=outcome.reason, witnesses=sources)
-    elif outcome.status == "NG":
-        point = _defect("history-read", label, outcome.reason, _CHANGE_RULE if label == CHANGE else _DIMENSION_RULE, sources)
-    else:
-        point = _gap("docx-unsupported" if "DOCX" in outcome.reason else "history-read", label, outcome.reason, sources)
-    return PreparedProof(ClauseProof(outcomes=(point,)), evidence=outcome.evidence, priority=outcome.priority or "P1")
-
-
 def _defect(point_id: str, requirement: str, observation: str, quote: str, sources: tuple[EvidenceSource, ...]) -> PointOutcome:
     if not sources:
         return _gap(point_id, requirement, observation + "，缺少可定位的原件证据")
@@ -120,9 +104,9 @@ def _finish(history: HistoryTables, outcomes: list[PointOutcome], *, notes: tupl
 
 @clause("SSH:1", title="工程更改一览表及五个字段", formats=_FORMATS)
 def required_columns(doc: Original, batch: GroupContextInput) -> PreparedProof:
-    with read_history(doc) as history:
-        if isinstance(history, Verdict):
-            return _read_outcome(history, CHANGE)
+    with read_history(doc, CHANGE) as history:
+        if isinstance(history, PreparedProof):
+            return history
         if not history.titled(CHANGE):
             if not history.sheets or history.limitation:
                 return _finish(history, [_gap("change-list", CHANGE, history.limitation or "PDF原件未能转换出表格，需人工复核")])
@@ -158,9 +142,9 @@ def required_columns(doc: Original, batch: GroupContextInput) -> PreparedProof:
 
 @clause("SSH:2", title="送样五维度齐全有效与时间轴", formats=_FORMATS)
 def required_values_and_dates(doc: Original, batch: GroupContextInput) -> PreparedProof:
-    with read_history(doc) as history:
-        if isinstance(history, Verdict):
-            return _read_outcome(history, DELIVERY)
+    with read_history(doc, DELIVERY) as history:
+        if isinstance(history, PreparedProof):
+            return history
         # A separate history table takes precedence over a change list carrying delivery records.
         headers, carrier = history.headers(DELIVERY, DELIVERY), DELIVERY
         if not headers:

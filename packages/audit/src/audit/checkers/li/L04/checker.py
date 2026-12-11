@@ -20,7 +20,7 @@ from audit.checker_lib.li.proof_shard_a import (
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
-from audit.proofs import ClauseProof
+from audit.proofs import ClauseProof, ConditionalCriterion, InSetExpect
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, issue_proof
 from documents.original import Original
 
@@ -28,6 +28,7 @@ _DOC_TYPE = PpapDocumentType.SUB_SUPPLIER_LIST
 _PART = "零件号"
 _WEIGHT = "单件重量"
 _PPAP = "完成PPAP"
+_APPROVED = InSetExpect(allowed=("Y",), case_insensitive=True)
 _UNSELECTED = {"", "n", "no", "否", "/", "-", "—", "na", "n/a"}
 
 
@@ -104,7 +105,7 @@ def _check_part(findings: Findings, table: Table, row: int, number: int) -> None
 def _check_approval(findings: Findings, table: Table, row: int) -> None:
     statuses = tuple(table.cell(row, role) for role in ("外协-国产", "外协-进口"))
     if any(present(fact, TEXT_BLANKS) for fact in statuses):
-        findings.require_set(_PPAP, table.cell(row, _PPAP), ("Y",), case_insensitive=True)
+        findings.require_set(_PPAP, table.cell(row, _PPAP), _APPROVED)
     else:
         for role, fact in zip(("外协-国产", "外协-进口"), statuses, strict=True):
             findings.read(role, fact)
@@ -125,6 +126,6 @@ def clause_3(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     return _check_list(doc, batch, 3)
 
 
-@clause("L04:4", formats=STANDARD_TABLE_FORMATS)
+@clause("L04:4", formats=STANDARD_TABLE_FORMATS, field_criteria={_PPAP: ConditionalCriterion(_APPROVED)})
 def clause_4(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return _check_list(doc, batch, 4)

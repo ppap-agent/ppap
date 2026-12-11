@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from io import BytesIO
-from typing import Any, Literal
+from typing import Any, Literal, overload
 
 import fitz
 from documents.contracts import ConversionArtifact
@@ -27,8 +27,8 @@ from audit.engine.rule_engine.excel_ops import DefaultExcelOps
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan, PdfPage
-from audit.proofs import ClauseProof, PointOutcome, ReadScope, ScopeDefect, Violated
-from audit.tools.audit_ir import Read, Unread
+from audit.proofs import ClauseProof, InSetExpect, PointOutcome, ReadScope, ScopeDefect, TargetCheckpoint, Violated
+from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     DocxTableContract,
@@ -37,8 +37,6 @@ from audit.tools.carrier_proofs import (
     open_carrier_workbook,
     undetermined_unread,
     unique_point_id,
-    violated_in_bounds,
-    violated_in_set,
     violated_non_empty,
     violated_scope,
 )
@@ -323,6 +321,21 @@ class Grid:
     def label(self, aliases: tuple[str, ...], *, rows: int, cols: int) -> tuple[int, int] | None:
         return resolver.find_field_label(self.ops, self.sheet, aliases=aliases, max_row=rows, max_col=cols)
 
+    @overload
+    def form_value(self, label: tuple[int, int], *, direction: Literal["right"], width: int = ..., stop_labels: tuple[str, ...] = ..., blanks: tuple[str, ...] = ...) -> CellFact: ...
+
+    @overload
+    def form_value(
+        self,
+        label: tuple[int, int],
+        *,
+        direction: Literal["right_band", "below_right"],
+        width: int = ...,
+        stop_labels: tuple[str, ...] = ...,
+        reject: tuple[str, ...] = ...,
+        blanks: tuple[str, ...] = ...,
+    ) -> RawFact[Any]: ...
+
     def form_value(
         self,
         label: tuple[int, int],
@@ -332,7 +345,7 @@ class Grid:
         stop_labels: tuple[str, ...] = (),
         reject: tuple[str, ...] = (),
         blanks: tuple[str, ...] = TEXT_BLANKS,
-    ) -> CellFact:
+    ) -> RawFact[Any]:
         row, col = label
         merged = self.ops.get_detailed_merge_info(self.sheet, row, col)
         right = (merged.max_col if merged else col) + 1
@@ -342,7 +355,10 @@ class Grid:
         row_end = min(self.sheet.max_row, bottom if merged else row + int(direction == "right_band"))
         stop_keys = {compact(value).lower() for value in stop_labels}
         reject_keys = {*blanks, *(compact(value).lower() for value in reject)}
+        empty = None
         for value_row in range(row, row_end + 1):
+            if value_row > row and compact(self.sheet.cell(value_row, col).value).lower() in stop_keys:
+                break
             for value_col in range(right, min(self.sheet.max_column, right + width - 1) + 1):
                 fact = self.cell(value_row, value_col)
                 if isinstance(fact, Unread):
@@ -352,6 +368,13 @@ class Grid:
                     break
                 if key not in reject_keys:
                     return fact
+                if key in blanks and empty is None:
+                    empty = fact
+        if direction == "right_band":
+            if empty is not None:
+                return empty
+            scope = ReadScope(total=1, checked=1, searched_sources=(self.region(row, row_end),))
+            return MissingSlot(scope)
         return Read("", self.source(row, right) if right <= self.sheet.max_column else self.source(row, col))
 
 
@@ -364,9 +387,13 @@ class Table:
     def cell(self, row: int, role: str) -> CellFact:
         return self.grid.cell(row, self.columns[role][1])
 
-    def rows(self, anchor: str, *, stops: tuple[str, ...] = (), expand_anchor: bool = False) -> Iterator[int]:
+    def data_start(self, anchor: str) -> int:
         header_row, col = self.columns[anchor]
-        start = resolver.data_start_row(self.grid.ops, self.grid.sheet, header_row, col, direction="down")
+        return resolver.data_start_row(self.grid.ops, self.grid.sheet, header_row, col, direction="down")
+
+    def rows(self, anchor: str, *, stops: tuple[str, ...] = (), expand_anchor: bool = False) -> Iterator[int]:
+        col = self.columns[anchor][1]
+        start = self.data_start(anchor)
         for row in range(start, self.grid.sheet.max_row + 1):
             if stops and any(marker in value.lower() for value in self.grid.ops.iter_effective_row_values(self.grid.sheet, row) for marker in stops):
                 break
@@ -415,11 +442,16 @@ class Findings:
     carrier: CarrierWorkbook
     rule: str
     outcomes: list[PointOutcome] = field(default_factory=list)
+    target_checks: list[TargetCheckpoint] = field(default_factory=list)
     seen: set[str] = field(default_factory=set)
     searched: list[EvidenceSource] = field(default_factory=list)
 
     def point(self, label: str) -> str:
         return unique_point_id(self.seen, label)
+
+    def add_proof(self, proof: ClauseProof) -> None:
+        self.outcomes.extend(proof.outcomes)
+        self.target_checks.extend(proof.target_checks)
 
     def add_scope(self, scope: ReadScope) -> None:
         self.searched.extend(_verifiable_scope_source(self.carrier, src) for src in scope.searched_sources)
@@ -474,54 +506,11 @@ class Findings:
                     )
                 )
 
-    def require_set(self, role: str, fact: CellFact, allowed: tuple[str, ...], *, case_insensitive: bool = False) -> None:
-        read = self.read(role, fact)
-        if read is not None and not any((compact(read.raw).lower() == token.lower() if case_insensitive else compact(read.raw) == token) for token in allowed):
-            self.outcomes.append(
-                violated_in_set(
-                    self.carrier,
-                    point_id=self.point(role),
-                    field=role,
-                    source=read.source,
-                    allowed=allowed,
-                    case_insensitive=case_insensitive,
-                    rule_text=self.rule,
-                    preferred_quotes=(role,),
-                )
-            )
-
-    def cpk(self, role: str, fact: CellFact, *, allow_na: bool = False) -> None:
-        read = self.read(role, fact)
-        if read is None:
+    def require_set(self, role: str, fact: RawFact[Any], criterion: InSetExpect) -> None:
+        if isinstance(fact, Unread):
+            self.gap(role, fact.reason, *((fact.source,) if fact.source else ()))
             return
-        value = compact(read.raw).lower()
-        if allow_na and value == "na":
-            return
-        try:
-            number = float(value)
-        except ValueError:
-            number = float("nan")
-        if number > 1.33:
-            return
-        requirement = f"“{role}”应为{'NA 或' if allow_na else ''}大于 1.33 的数字"
-        if number != number or number == float("-inf") or Decimal(value) > Decimal("1.33"):
-            self.defect(role, requirement, f"“{role}”实际为“{value or '空白'}”", read.source)
-            return
-        self.outcomes.append(
-            violated_in_bounds(
-                self.carrier,
-                point_id=self.point(role),
-                field=role,
-                source=read.source,
-                value=Decimal(value),
-                unit="无量纲",
-                lower=Decimal("1.33"),
-                lower_inclusive=False,
-                rule_text=self.rule,
-                preferred_quotes=("1.33", role),
-                requirement=requirement,
-            )
-        )
+        self.add_proof(check_scalar(self.carrier.translate_fact(fact), criterion, point_id=self.point(role), field=role, rule_quote=quote_clause(self.rule, role)))
 
     def require_table(self, grid: Grid, layout: TableLayout, required: Sequence[str]) -> Table | None:
         searched = grid.region(1, min(grid.sheet.max_row, layout.header_rows), last_col=min(grid.sheet.max_column, layout.header_cols))
@@ -541,7 +530,7 @@ class Findings:
     def finish(self, *witnesses: EvidenceSource, notes: Sequence[str] = ()) -> ClauseProof | PreparedProof:
         if not self.outcomes:
             self.outcomes.append(met_outcome(self.carrier, *(_verifiable_scope_source(self.carrier, src) for src in dict.fromkeys((*witnesses, *self.searched)))))
-        return finish_carrier(self.carrier, self.outcomes, notes=notes)
+        return finish_carrier(self.carrier, self.outcomes, notes=notes, target_checks=self.target_checks)
 
 
 def required_label(
@@ -566,6 +555,38 @@ def required_label(
                 findings.gap(role, f"“{role}”的搜索区域含不可读单元格。", region)
                 return None
     findings.missing(role, f"缺少“{role}”字段", searched, aliases)
+    return None
+
+
+def short_term_cpk(findings: Findings, candidates: Sequence[Grid], chart: str) -> RawFact[Any] | None:
+    """Read the first Cpk field inside a short-term block on a matching chart."""
+    searched = []
+    for grid in candidates:
+        region = grid.region()
+        searched.append(region)
+        in_short_term = False
+        uncertain = False
+        for row in grid.sheet.iter_rows():
+            for cell in row:
+                value = compact(cell.value).casefold().rstrip(":：")
+                if value == "短期过程能力":
+                    in_short_term = True
+                elif value == "长期过程能力":
+                    in_short_term = False
+                elif value == "cpk" and in_short_term:
+                    label = (cell.row, cell.column)
+                    fact = grid.form_value(label, direction="right", width=6, stop_labels=("短期过程能力", "长期过程能力", "Cpk"), blanks=("",))
+                    if isinstance(fact, Read) and fact.raw == "":
+                        if grid.carrier.source_format == "pdf":
+                            return Unread("PDF 转换表中未找到 Cpk 数值，需核对原页。", grid.source(*label, str(cell.value)))
+                        return MissingSlot(ReadScope(total=1, checked=1, searched_sources=(grid.region(cell.row, cell.row),)))
+                    return fact
+                elif cell.data_type == "e" or UNREADABLE in value:
+                    uncertain = True
+        if uncertain:
+            findings.gap(chart, "控制图含未读清的单元格，无法确认短期过程能力区内的第一个 Cpk。", region)
+            return None
+    findings.missing(f"{chart}的短期过程能力 Cpk", "在匹配的控制图短期过程能力区内未找到 Cpk 字段", searched, ("短期过程能力", "Cpk"))
     return None
 
 

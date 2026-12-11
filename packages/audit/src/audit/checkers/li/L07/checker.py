@@ -1,9 +1,9 @@
 """PFMEA header, risk analysis and links to the process flow diagram."""
 
 from audit.checker_lib.li.proof_shard_c import (
-    DIMENSIONS,
     PFMEA,
     PFMEA_FIELDS,
+    RATING_REQUIRED,
     Proof,
     check_scores,
     compact,
@@ -23,6 +23,7 @@ from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.proofs import ClauseProof
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from audit.tools.pfmea_scores import DIMENSIONS, PfmeaScoreFormula
 from documents.original import Original
 
 _HEADER = tuple(name for name in PFMEA_FIELDS if name != "代码")
@@ -91,19 +92,19 @@ def clause_5(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
         return proof.finish()
 
 
-@clause("L07:6", formats=STANDARD_TABLE_FORMATS)
+@clause("L07:6", formats=STANDARD_TABLE_FORMATS, field_criteria={"严重度": (RATING_REQUIRED, PfmeaScoreFormula.MAX_NAMED_DIMENSIONS)})
 def clause_6(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     with open_process_workbook(doc, doc_type=PFMEA) as carrier:
         proof = Proof(carrier, frozen_text(doc, batch, "L07:6"))
         if sheet := first_sheet(proof, PFMEA, unique=True):
-            check_scores(proof, sheet, severity=True)
+            check_scores(proof, sheet, PfmeaScoreFormula.MAX_NAMED_DIMENSIONS)
         return proof.finish()
 
 
-@clause("L07:7", formats=STANDARD_TABLE_FORMATS)
+@clause("L07:7", formats=STANDARD_TABLE_FORMATS, field_criteria={"探测度": (RATING_REQUIRED, PfmeaScoreFormula.MIN_BRACKETED_MEASURES)})
 def clause_7(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     with open_process_workbook(doc, doc_type=PFMEA) as carrier:
         proof = Proof(carrier, frozen_text(doc, batch, "L07:7"))
         if sheet := first_sheet(proof, PFMEA, unique=True):
-            check_scores(proof, sheet, severity=False)
+            check_scores(proof, sheet, PfmeaScoreFormula.MIN_BRACKETED_MEASURES)
         return proof.finish()

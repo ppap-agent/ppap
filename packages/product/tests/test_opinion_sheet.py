@@ -608,6 +608,32 @@ def test_a_clause_settled_ng_by_answered_facts_does_not_ask_its_questions_again(
     assert sheet.conclusion == "NG" and sheet.sheet.checks == ()
 
 
+def test_sqe_checks_show_only_questions_still_needed_by_the_confirmed_proof():
+    questions = [
+        {**cell("psw", ref), "field": field, "prompt": prompt, "answer_type": "boolean"}
+        for ref, field, prompt in [("A2", "signature", "负责人是否签字？"), ("B2", "stamp", "是否有盖章？"), ("C2", "date", "批准日期是否完整？")]
+    ]
+    round = frozen([target("psw", "零件提交保证书", [("PSW:1", "须签字或盖章，并填写批准日期")])], [result("psw", "PSW:1", "UNABLE", questions=questions)])
+    report = bundle(round, [file_row("psw", "PSW.xlsx", "零件提交保证书")])
+    check = report["audits"]["psw"]["checks"][0]
+    semantic = check["finding"]["locator"]["semantic"]
+    semantic.update(diagnostic_schema_version="2", clause_proof={"fact_questions": semantic.pop("fact_questions")})
+    initial = build_opinion(number=1, customer="UAES", **report).checks_markdown
+    assert all(question["prompt"].rstrip("？") in initial for question in questions)
+    check["confirmation"] = {"status": "UNABLE", "sources": [{"file_version_id": "psw", "field": "signature"}], "fact_questions": [questions[2]]}
+    text = build_opinion(number=1, customer="UAES", **report).checks_markdown
+    assert "批准日期是否完整" in text and "C2" in text
+    assert "负责人是否签字" not in text and "是否有盖章" not in text and "B2" not in text
+
+    check["confirmation"]["fact_questions"] = []
+    text = build_opinion(number=1, customer="UAES", **report).checks_markdown
+    assert all(question["prompt"].rstrip("？") not in text for question in questions)
+
+    del check["confirmation"]["fact_questions"]  # A historical receipt records only the answered field.
+    text = build_opinion(number=1, customer="UAES", **report).checks_markdown
+    assert "负责人是否签字" not in text and "是否有盖章" in text and "批准日期是否完整" in text
+
+
 def test_a_failed_condition_or_two_values_that_disagree_say_each_thing_once():
     stamp, left, right = block("flow", 1), cell("flow", "B2", "A01", sheet="封面"), cell("flow", "B9", "A02", sheet="封面")
     clauses = [("PFD:3", "原件上有可辨识的受控章"), ("PFD:5", "封面与页脚版本一致")]

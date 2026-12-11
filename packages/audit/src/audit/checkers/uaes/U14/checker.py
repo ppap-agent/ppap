@@ -5,8 +5,9 @@ from audit.checker_lib.uaes.resources.order_spec import (
     IMPRINT_ROLES,
     SIGNATURE_ROLES,
 )
-from audit.clauses import ClauseReadError, PreparedProof, Verdict, clause
+from audit.clauses import ClauseReadError, PreparedProof, clause
 from audit.contracts import EvidenceSource, GroupContextInput
+from audit.engine.rule_engine.context import ReadAbort
 from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
 from audit.tools.compare import all_of, any_of
 from documents.original import Original
@@ -41,10 +42,10 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         extent = ReadScope(total=max(1, len(read)), checked=max(1, len(read)), unread=unread, searched_sources=read)
         return PreparedProof(ClauseProof(outcomes=outcomes, scope=extent), evidence=evidence, priority="P1")
 
-    if isinstance(signed, Verdict):
+    if isinstance(signed, ReadAbort):
         if signed.status == "ERR":
-            raise ClauseReadError(signed.reason, evidence, scope=scope, priority="P1")
-        return finish((_gap("order-read", "签署与印章", signed.reason, read),))
+            raise ClauseReadError(signed.message, evidence, scope=scope, priority="P1")
+        return finish((_gap("order-read", "签署与印章", signed.message, read),))
 
     imprint = any_of(signed.marks[key] for key in IMPRINT_ROLES)
     responsible = all_of(signed.marks[key] for key in SIGNATURE_ROLES)

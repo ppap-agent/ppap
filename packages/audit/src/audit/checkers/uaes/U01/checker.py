@@ -28,10 +28,24 @@ from audit.checker_lib.uaes.resources.inspection import (
 from audit.clauses import clause
 from audit.engine.rule_engine import Row
 from audit.models import EvidenceSource, FileSpan
-from audit.proofs import ClauseProof, ConflictDefect, InSetExpect, Met, NotApplicable, ReadScope, ScopeDefect, SupplyDefect, TargetDefect, Undetermined, UnreadGap, Violated
+from audit.proofs import (
+    ClauseProof,
+    ConflictDefect,
+    InSetExpect,
+    Met,
+    NotApplicable,
+    ReadScope,
+    RelationCheckpoint,
+    ScopeDefect,
+    SupplyDefect,
+    TargetDefect,
+    Undetermined,
+    UnreadGap,
+    ValueComparison,
+    Violated,
+)
 from audit.tools.batch import has_unavailable_counterpart, named_files, original_name, related_files, version_of
 from audit.tools.compare import any_of, compact, same_unique
-from audit.tools.quantity_ir import same_spec_text
 from documents.table.address import ref
 
 READ = partial(read_inspection, resource=combine(INSPECTION), layouts=PDF_SPECS, reports=REPORTS)
@@ -50,7 +64,6 @@ SEAL = "上述签署区还须加盖供应商有效印章"
 BUBBLE_IDENTITY = "必须存在与当前物料编号、物料名称均一致的气泡图"
 BUBBLE_MISSING_INDEX = "ISIR 中每一个有编号的尺寸项，气泡图上须有同号气泡"
 REPORT_MISSING_INDEX = "气泡图上每一个气泡号，ISIR 中须有对应尺寸项"
-BUBBLE_SPECIFICATION = "每个气泡号对应项的名义尺寸、上公差、下公差、几何公差（形位公差）与基准，须与图纸对应气泡处完全一致"
 APPROVAL = "顾客工程批准或偏差许可"
 
 
@@ -708,51 +721,42 @@ def clause_4(inspection: InspectionReports) -> ClauseProof:
                     return proof(
                         inspection, outcomes, (f"气泡图与 ISIR 未闭环（共{len(absent) + len(extra)}个缺号）：图上缺{'、'.join(sorted(absent)) or '无'}；报告缺{'、'.join(sorted(extra)) or '无'}",)
                     )
-                compared: dict[str, bool | None] = {}
-                for key, report_text in items.items():
-                    drawing_text = drawing.entries[key]
-                    if not report_text or not drawing_text:
-                        compared[key] = None
-                    elif report_text == drawing_text:
-                        compared[key] = True
-                    else:
-                        compared[key] = same_spec_text(report_text, drawing_text)
-                mismatches = [key for key, value in compared.items() if value is False]
-                if mismatches:
-                    outcomes = []
-                    for key in mismatches:
-                        inscription = drawing.entries[key]
-                        assert inscription is not None
-                        pair = sites(drawing.entry_sites.get(key), requirement_sites[key])
-                        if len(pair) == 2 and stated(inscription, pair[0]) and stated(items[key], pair[1]):
-                            defect = ConflictDefect(
-                                point_id=f"specification:{key}",
-                                field=f"{key}号尺寸要求",
-                                left_role="气泡图",
-                                right_role="检验报告",
-                                left_value=inscription,
-                                right_value=items[key],
-                                left_source=pair[0],
-                                right_source=pair[1],
-                            )
-                        else:
-                            defect = scope_defect(
-                                inspection,
-                                point_id=f"specification:{key}",
-                                requirement=f"{key}号尺寸要求与图纸对应气泡处一致",
-                                observation=f"{key}号尺寸要求：报告“{items[key]}”，图纸“{inscription}”",
-                                rule_quote=BUBBLE_SPECIFICATION,
-                                sources=(drawing.entry_sites.get(key), requirement_sites[key]),
-                            )
-                        outcomes.append(Violated(defect=defect))
-                    gaps = [
-                        gap(f"specification-unread:{key}", f"{key}号尺寸要求", f"{key}号尺寸要求在报告或气泡图上未能完整读出，无法比对", sites(drawing.entry_sites.get(key), requirement_sites[key]))
-                        for key, value in compared.items()
-                        if value is None
-                    ]
-                    return proof(inspection, [*outcomes, *gaps], ("同号尺寸的名义值或单边公差不同：" + "；".join(f"{k}：报告“{items[k]}”，图纸“{drawing.entries[k]}”" for k in mismatches),))
-                if all(value is True for value in compared.values()):
-                    return met(inspection, f"图纸标题栏“{part}／{name}”一致；双向核对{len(items)}个气泡号，逐号完整标注一致（原文一致或将直径前缀、对称／非对称公差写法还原为同一名义值与单边偏差）。")
+                relations = []
+                outcomes = []
+                mismatches = []
+                for key, reported in items.items():
+                    inscription = drawing.entries[key]
+                    pair = sites(drawing.entry_sites.get(key), requirement_sites[key])
+                    field = f"{key}号尺寸要求"
+                    if not inscription or not reported or len(pair) != 2 or not stated(inscription, pair[0]) or not stated(reported, pair[1]):
+                        outcomes.append(gap(f"specification-unread:{key}", field, f"{field}在报告或气泡图上未能定位到两端原值，无法比对", pair))
+                        continue
+                    relation = RelationCheckpoint(
+                        point_id=f"specification:{key}",
+                        field=field,
+                        comparison=ValueComparison.SPECIFICATION,
+                        left_role="气泡图",
+                        right_role="检验报告",
+                        left_value=inscription,
+                        right_value=reported,
+                        left_source=pair[0],
+                        right_source=pair[1],
+                    )
+                    relations.append(relation)
+                    same = relation.evaluate()
+                    if same is None:
+                        outcomes.append(gap(f"specification-unread:{key}", field, f"{field}在报告或气泡图上未能完整读出，无法比对", pair))
+                    elif not same:
+                        mismatches.append(f"{key}：报告“{reported}”，图纸“{inscription}”")
+                        outcomes.append(Violated(defect=relation.violation()))
+                if outcomes:
+                    notes = ("同号尺寸的名义值或单边公差不同：" + "；".join(mismatches),) if mismatches else ()
+                    conclusion = proof(inspection, outcomes, notes)
+                else:
+                    conclusion = met(
+                        inspection, f"图纸标题栏“{part}／{name}”一致；双向核对{len(items)}个气泡号，逐号完整标注一致（原文一致或将直径前缀、对称／非对称公差写法还原为同一名义值与单边偏差）。"
+                    )
+                return conclusion.model_copy(update={"relation_checks": tuple(relations)})
     places = [f"ISIR内工作表“{title}”" for title in embedded] + [f"同批次《{original_name(item)}》" for item in found]
     return undecided(
         inspection,

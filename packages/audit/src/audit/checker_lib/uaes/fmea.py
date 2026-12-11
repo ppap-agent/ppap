@@ -9,7 +9,6 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
@@ -80,6 +79,17 @@ class Item:
 
     def scored(self) -> bool:
         return any(self.values.get(name) for name in _SCORES)
+
+
+@dataclass
+class PdfStepItem:
+    page: int
+    row: int
+    values: dict[str, str]
+    sources: dict[str, EvidenceSource]
+
+    def where(self) -> str:
+        return f"PFMEA第{self.page}页工序{self.values['工序号']}"
 
 
 def _norm(value: Any) -> str:
@@ -392,8 +402,11 @@ class Rows(TableRead):
 
     DOCUMENT_MODULE = resources
 
-    def at(self, item: Item, *names: str) -> str:
+    def at(self, item: Item | PdfStepItem, *names: str) -> str:
         """The item's place for a basis; its cells in `names` become this clause's evidence."""
+        if isinstance(item, PdfStepItem):
+            self.facts.reads.include([item.sources[name] for name in names if name in item.sources])
+            return item.where()
         for name in names:
             if name in item.columns:
                 self.cite(item.sheet, item.row, item.columns[name])
@@ -1012,6 +1025,7 @@ class Rows(TableRead):
         unread = []
         with fitz.open(str(self.doc.path)) as document:
             for page in document:
+                page.set_rotation(0)
                 found = False
                 for table in page.find_tables().tables if page.get_text().strip() else ():
                     cells = table.extract()
@@ -1025,20 +1039,19 @@ class Rows(TableRead):
                             keys[field] = cols[0]
                     if len(keys) != 3:
                         continue
-                    for row, boxes in zip(cells[1:], table.rows[1:]):
-                        step = str(row[keys["工序号"]] or "").strip()
-                        identifiers = step_ids(step)
-                        if not identifiers:
+                    for row_number, boxes in enumerate(table.rows[1:], 2):
+                        fields = {field: boxes.cells[col] for field, col in keys.items()}
+                        if not all(fields.values()):
                             continue
-                        values = {k: str(row[i] or "").strip() for k, i in keys.items()}
-                        if not values["功能"] or not substantive(values["失效模式"]):
+                        values = {field: page.get_text(clip=fitz.Rect(box)).strip() for field, box in fields.items()}
+                        identifiers = step_ids(values["工序号"])
+                        if not identifiers or not values["功能"] or not substantive(values["失效模式"]):
                             continue
+                        sources = {field: evidence_source(self.doc.file_version_id, native_pdf_locator(page, box), values[field]) for field, box in fields.items()}
+                        item = PdfStepItem(page.number + 1, row_number, values, sources)
                         found = True
-                        label = f"PFMEA第{page.number + 1}页工序{step}"
-                        rect = fitz.Rect(boxes.cells[keys["工序号"]]) | fitz.Rect(boxes.cells[keys["失效模式"]])
-                        witness = {**native_pdf_locator(page, rect), "engine": "native", "fact": "step_and_failure"}
                         for step_id in identifiers:
-                            rows.setdefault(step_id, []).append(SimpleNamespace(values=values, where=lambda label=label: label, locator=witness))
+                            rows.setdefault(step_id, []).append(item)
                 if not found:
                     unread.append(page.number + 1)
         return rows, unread

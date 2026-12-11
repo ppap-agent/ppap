@@ -17,11 +17,15 @@ class FileRef(BaseModel):
         return self.location.startswith(("http://", "https://"))
 
 
+PdfCellRegions = dict[int, dict[str, tuple[int, tuple[float, float, float, float]]]]
+
+
 class ConversionArtifact(BaseModel):
     """PDF to Excel conversion artifact."""
 
     success: bool
     xlsx_path: Optional[str] = None
     strategy_used: str = "unknown"
+    cell_regions: PdfCellRegions = Field(default_factory=dict)
     diagnostics: Dict[str, Any] = Field(default_factory=dict)
     temp_files: List[str] = Field(default_factory=list)

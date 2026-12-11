@@ -64,6 +64,9 @@ def test_two_word_originals_cite_both_records(specification, tmp_path, grade, ex
     result, sources = check(specification, path)
     assert (result.status, result.checks_performed) == (expected, 5)
     assert [(loc["paragraph"], text) for loc, text in sources] == [(1, grade), (2, "STD 1")]
+    grade_check = next(check for check in result.proof.relation_checks if check.field == "材料牌号")
+    assert (grade_check.left_value, grade_check.right_value) == ("AA", grade)
+    assert (grade_check.left_source.locator.paragraph, grade_check.right_source.locator.paragraph) == (2, 1)
     if expected == "NG":
         (point,) = result.proof.proof_points()
         assert isinstance(point, ConflictDefect)
@@ -82,6 +85,10 @@ def test_combined_field_cites_its_value_cell(specification, tmp_path):
     result, [(loc, text)] = check(specification, path)
     assert (result.status, result.checks_performed) == ("PASS", 4)
     assert (loc["sheet"], loc["cell"], text) == ("Sheet", "B1", "ＡＡ STD 1")
+    grade, standard = result.proof.relation_checks
+    assert (grade.left_value, grade.right_value, grade.evaluate()) == ("AA", "ＡＡ", True)
+    assert (standard.left_value, standard.right_value, standard.evaluate()) == ("STD 1", "STD 1", True)
+    assert grade.right_source.excerpt == standard.right_source.excerpt == "ＡＡ STD 1"
 
 
 def test_word_table_text_points_into_its_cell_not_a_body_paragraph(specification, tmp_path):

@@ -184,9 +184,6 @@ def _page_locator(source: EvidenceSource, paths: Mapping[str, Path], pages: dict
     return 0 <= (0 if left is None else left) < (width if right is None else right) <= width and 0 <= (0 if top is None else top) < (height if bottom is None else bottom) <= height
 
 
-_proof_text_reader = proof_text_reader
-
-
 def _evidence_references(result: AuditResultItem, target_id: str, paths: Mapping[str, Path] | None = None, pages: dict[str, list[tuple[float, float]]] | None = None) -> dict[str, Any]:
     if result.proof is not None:
         # The proof verifier derives all evidence references from the proof.
@@ -265,7 +262,7 @@ def run_audit(
                 part=source.part,
                 file_metadata={"file_version_id": source.file_version_id, "sha256": source.sha256, "role": source.role, "original_filename": source.filename},
             )
-        text_reader = _proof_text_reader(paths)
+        text_reader = proof_text_reader(paths)
         by_type: dict[str, list[AuditInput]] = {}
         for source in snapshot.inputs:
             if source.document_type and source.file_version_id in audits:
@@ -382,7 +379,8 @@ def run_audit(
                                 data = _evidence_references(_error(clause, "ERR", "checker_result_clause_mismatch"), target.file_version_id)
                             # Unknown clauses/references still reject the whole contract.
                             results.append(data)
-                        validated = validate_results(results, target=target, inputs=snapshot.inputs, text_reader=text_reader)
+                        field_criteria = {check.identifier: check.field_criteria for check in entrypoints.values() if check.field_criteria is not None}
+                        validated = validate_results(results, target=target, inputs=snapshot.inputs, text_reader=text_reader, clause_field_criteria=field_criteria)
                         findings.extend(validated["findings"])
                         coverage.extend(validated["coverage"])
                     finally:

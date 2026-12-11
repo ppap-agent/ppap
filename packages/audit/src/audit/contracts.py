@@ -8,11 +8,11 @@ from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
-from audit.fact_questions import BooleanFactEvaluation, FactQuestion
+from audit.fact_questions import FactQuestion
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource as EvidenceSource
 from audit.models import _Text
-from audit.proofs import ClauseProof, RuleGap
+from audit.proofs import ClauseProof, FactEvaluation, RuleGap
 
 
 class RuleInput(BaseModel):
@@ -92,8 +92,7 @@ class EvidenceDiagnostic(BaseModel):
     stage: Literal["conversion", "structure", "visual", "evaluation"]
     severity: Literal["info", "warning", "error"]
     message: str
-    # None retains the established error/budget behavior. Related coverage is
-    # nonblocking unless the actual requirement depends on its completeness.
+    # Readers use this flag to report an unread requirement. The projected verdict comes from the clause proof.
     blocks_pass: bool | None = None
 
 
@@ -280,7 +279,7 @@ class AuditResultItem(BaseModel):
     scope: Optional[dict[str, int]] = None
     clarifications: list[dict[str, Any]] = Field(default_factory=list)
     fact_questions: list[FactQuestion] = Field(default_factory=list, max_length=64)
-    fact_evaluation: BooleanFactEvaluation | None = None
+    fact_evaluation: FactEvaluation | None = None
     # A level the checker assigns to an NG. It overrides the rule's default and
     # needs a factual reason; validate_results keeps level and verdict apart.
     severity: Optional[Literal["A", "B", "C"]] = None

@@ -653,10 +653,10 @@ class LocatedText:
 class WarrantFacts:
     """One evaluation's evidence; physical model responses alone may be reused across this original's clauses."""
 
-    def __init__(self, original: Original, batch: GroupContextInput):
+    def __init__(self, original: Original, batch: GroupContextInput, audit_file: AuditInput | None = None):
         self.original = original
         self.result_lines: list[str] = []
-        self.audit_file = batch.by_audit_id[original.file_version_id]
+        self.audit_file = audit_file or batch.by_audit_id[original.file_version_id]
         self.batch = batch
         self.reads = OriginalReads(original)
         self.witness = self.reads.record

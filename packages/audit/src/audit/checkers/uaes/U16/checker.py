@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterable
 from functools import partial
 from itertools import groupby
 
-from audit.checker_lib.uaes.diagnostic_sites import cell_site, examined_range, occurrence, sites
+from audit.checker_lib.uaes.diagnostic_sites import cell_site, checked_text_range, examined_range, occurrence, sites
 from audit.checker_lib.uaes.flowchart import controlled_reference, graphical_mark
 from audit.checker_lib.uaes.materials import own_drawings, untyped_drawings
 from audit.checker_lib.uaes.process_flow import (
@@ -37,7 +37,7 @@ from audit.checker_lib.uaes.visual import controlled_stamp, read_visual_fields
 from audit.clauses import ClauseReadError, clause
 from audit.contracts import EvidenceSource
 from audit.engine.rule_engine import Decision, ReadAbort, Sheet, Table
-from audit.models import ExcelRange, FileSpan
+from audit.models import FileSpan
 from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, RuleGap, ScopeDefect, Undetermined, UnreadGap, Violated
 from audit.tools.audit_diagnostics import visual_witnesses
 from audit.tools.compare import all_of, compact, same_unique
@@ -218,6 +218,7 @@ def require_marks_and_legend(read: Chart) -> ClauseProof:
         return _proof(read, _gap("key-mark-layout", "关键工序标记和特性栏", stop.message))
     failures: list[Violated] = []
     unread_features: list[Undetermined] = []
+    key_range_unread = False
     if marked is False:
         inspected_cols = sorted({chart.step, *chart.lanes, chart.operation, *chart.identification})
         # Only the rows and columns read are cited, each contiguous run on its own, so an unread row or column between
@@ -225,7 +226,7 @@ def require_marks_and_legend(read: Chart) -> ClauseProof:
         row_runs, runs = _runs(chart.operation_rows()), _runs(inspected_cols)
         # A PDF's graphic forms are read only in the step and description cells of one operation band: a vector mark
         # elsewhere on the page was never looked at, so the page cannot witness that no operation is marked.
-        where = (None,) if chart.pdf else tuple(examined_range(read, chart.sheet, rows[0], run[0], rows[-1], run[-1]) for rows in row_runs for run in runs)
+        where = (None,) if chart.pdf else tuple(checked_text_range(read, chart.sheet, rows[0], run[0], rows[-1], run[-1]) for rows in row_runs for run in runs)
         # The columns between the step and the description are named by position, not as classification lanes: their
         # headings may say anything. A code column outside them, left of the step or right of the description, is read too
         # and named by its heading.
@@ -237,7 +238,12 @@ def require_marks_and_legend(read: Chart) -> ClauseProof:
         # The graphic forms were read where key_operation looked: a PDF's one header page, a spreadsheet's whole-cell
         # styles (in-cell rich text, conditional formats and drawn lines were not).
         plain_style = ("表头所在页工序区的" if chart.pdf else "") + "工序号和过程描述栏也没有只用在部分工序上的加粗、底色或虚框"
-        failures.append(_violation(read, "key-operation", _KEY_RULE, KEY_OPERATION, f"工序行的{read_cols}没有 K、★、◆ 标记，{plain_style}", *where))
+        if not chart.pdf and (not where or None in where):
+            marked = None
+            key_range_unread = True
+            unread_features.append(_gap("key-operation-reading", "关键工序标记", "原件工序号或过程描述区域含未读内容，无法确认均未标记。"))
+        else:
+            failures.append(_violation(read, "key-operation", _KEY_RULE, KEY_OPERATION, f"工序行的{read_cols}没有 K、★、◆ 标记，{plain_style}", *where))
     cells = [] if chart is None else read.cells(ctx)
     symbols: set[str] = set()
     legend_scope = []
@@ -316,13 +322,13 @@ def require_marks_and_legend(read: Chart) -> ClauseProof:
     # characteristic and legend together so that a graphic cannot validate an unrelated legend.
     have_characteristic_and_legend = all_of((bool(symbols), all(any(symbol in entry[3] for entry in legend_cells) for symbol in symbols), bool(key_legend))) is True
     facts = {"key_operation": marked, "characteristic_marks": have_characteristic_and_legend, "legend": have_characteristic_and_legend}
-    if failures:
+    if failures or key_range_unread:
         # Only what the read itself proved is said; no further reading is asked for, so an item left open keeps the
         # diagnosis incomplete instead of growing the findings.
         unmarked = any(failure.defect.point_id.startswith("feature-classification") for failure in failures)
-        proved = {"key_operation": marked is False, "characteristic_marks": unmarked}
+        proved = {"key_operation": marked is False or key_range_unread, "characteristic_marks": unmarked}
         labels = {"key_operation": "关键工序标记", "characteristic_marks": "特性符号", "legend": "图例或注释"}
-        return _proof(read, *failures, *unread_features, *(_gap(name, labels[name], "发现缺陷后未继续核对。") for name in read.KEY_MARKS if facts[name] is not True and not proved.get(name, False)))
+        return _proof(read, *failures, *unread_features, *(_gap(name, labels[name], "该项仍缺少原件依据。") for name in read.KEY_MARKS if facts[name] is not True and not proved.get(name, False)))
     if all_of(facts.values()) is not True:
         fields = {name: text for name, text in read.KEY_MARKS.items() if facts[name] is not True}
         found = visual_requirements(read, fields, "关键工序、特性标记和标记定义")
@@ -803,17 +809,12 @@ def require_imprint(read: Chart) -> ClauseProof:
         reason = "表格超出已读行列，其他位置的受控标识尚未核对。" if truncated else "单元格及嵌入图片以外的位置未核对。"
         return _proof(read, defect, _gap("stamp-extent", "受控章其他位置", reason))
 
-    result = controlled_stamp(read.doc, read.target, read.facts.reads, unreadable_fails=True)
-    if result.status == "ERR":
-        raise ClauseReadError(result.reason, result.evidence, priority="P1")
-    if result.status == "PASS":
-        # The placed EMF text comes from the embedded image, even though its anchor is a cell range.
-        sources = tuple(source.model_copy(update={"kind": "visual"}) if isinstance(source.locator, ExcelRange) else source for source in _sources(read))
-        read.facts.reads.sources[:] = sources
-        return _proof(read, _met(sources, result.reason))
-    if result.status != "NG":
-        return _proof(read, _gap("stamp-unconfirmed", "受控章", result.reason))
-    if "无法辨识" in result.reason:
+    stamp, observation = controlled_stamp(read.doc, read.target, read.facts.reads)
+    if stamp == "present":
+        return _proof(read, _met(_sources(read), observation))
+    if stamp == "unknown":
+        return _proof(read, _gap("stamp-unconfirmed", "受控章", observation))
+    if stamp == "unreadable":
         reason = "图像识读未能看清原件上是否有受控章及章内文字，按无法辨识判不通过，请人工复核。"
         defect = _violation(read, "unreadable-imprint", _UNREADABLE_STAMP_RULE, CONTROLLED_STAMP, reason, *_sources(read), fixed_id=True)
         return _proof(read, defect, _gap("imprint-text", "章内文字或受控标识", "图像识读未辨认章内文字。"))
@@ -991,8 +992,8 @@ def visual_requirements(read: Chart, fields: dict[str, str], description: str) -
     read.facts.reads.include(reading.sources)
     if error is not None:
         if error.status == "ERR":
-            raise ClauseReadError(error.reason, error.evidence or read.facts.reads.evidence, priority="P1")
-        return _proof(read, _gap("visual-mark-reading", description, error.reason))
+            raise ClauseReadError(error.message, read.facts.reads.evidence, priority="P1")
+        return _proof(read, _gap("visual-mark-reading", description, error.message))
     quotes = {"key_operation": _KEY_RULE, "characteristic_marks": _FEATURE_RULE, "legend": _MARK_LEGEND_RULE}
     outcomes: list[PointOutcome] = []
     for key in fields:

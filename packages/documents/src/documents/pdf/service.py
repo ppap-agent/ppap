@@ -6,6 +6,7 @@ import logging
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from ..contracts.geometry import PdfGridFrame
 from ..table.models import TableGrid
 from ._assembly import assemble_group_pages
 from ._grouping import group_pages
@@ -164,7 +165,7 @@ def _run_group(
     engine: LinegridEngine,
 ) -> list[GroupExtraction]:
     page_results: list[PageExtraction] = []
-    page_heights = _resolve_page_heights(file_content, pages)
+    page_frames = _resolve_page_frames(file_content, pages)
 
     for page in pages:
         table_region = None
@@ -191,7 +192,7 @@ def _run_group(
                     line_elements=extraction.line_elements,
                     intersections_count=extraction.intersections_count,
                     cells_count=extraction.cells_count,
-                    page_height=page_heights.get(page),
+                    frame=page_frames.get(page),
                     outer_text_lines=extraction.outer_text_lines,
                     table_region=table_region,
                     error_message=extraction.error_message,
@@ -208,7 +209,7 @@ def _run_group(
                     line_elements=[],
                     intersections_count=0,
                     cells_count=0,
-                    page_height=page_heights.get(page),
+                    frame=page_frames.get(page),
                     outer_text_lines=[],
                     table_region=table_region,
                     error_message=str(exc),
@@ -351,21 +352,21 @@ def _read_source_bytes(source: PdfSource) -> bytes:
         return f.read()
 
 
-def _resolve_page_heights(file_content: bytes, pages: tuple[int, ...]) -> dict[int, float]:
+def _resolve_page_frames(file_content: bytes, pages: tuple[int, ...]) -> dict[int, PdfGridFrame]:
     if not pages:
         return {}
 
-    page_heights: dict[int, float] = {}
+    frames: dict[int, PdfGridFrame] = {}
     try:
         import fitz
 
         with fitz.open(stream=file_content, filetype="pdf") as doc:
             for page_index in pages:
                 if 0 <= page_index < len(doc):
-                    page_heights[page_index] = float(doc[page_index].rect.height)
+                    frames[page_index] = PdfGridFrame.from_page(doc[page_index])
     except Exception as exc:
-        logger.warning("unable to resolve page heights for stitch y-gap split: %s", exc)
-    return page_heights
+        logger.warning("unable to read original page geometry: %s", exc)
+    return frames
 
 
 def _count_pdf_pages(file_content: bytes) -> int:

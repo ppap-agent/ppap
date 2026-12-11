@@ -79,26 +79,9 @@ def test_pdf_revision_search_of_converted_cells_is_not_a_located_absence(tmp_pat
             page.insert_text((x + 5, 110), text)
         doc.save(path)
     result = require_citation_and_record(path)
-    # Text outside the converted tables was never searched: the missing citation stays NG but is not located on the page.
-    revision = next(point for point in points(result) if point.point_id.startswith("revision-record"))
-    assert isinstance(revision, ScopeDefect) and revision.point_id.startswith("revision-record")
-    assert all(site["kind"] != "xlsx_range" and (site["kind"] != "pdf_page" or "region" in site) for site in locs(revision))
+    assert result.status == "UNABLE"
+    assert result.proof.proof_points() == tuple(gaps(result))
     assert any("表格外" in gap.reason for gap in gaps(result))
-
-
-def test_pdf_examined_range_has_no_site(tmp_path, monkeypatch):
-    # Text printed outside a PDF's table grid never reaches the converted cells: a searched range is no page witness.
-    from audit.checker_lib.uaes import diagnostic_sites
-
-    seen = []
-
-    def record(*args):
-        seen.append(diagnostic_sites.examined_range(*args))
-        return seen[-1]
-
-    monkeypatch.setattr("audit.checkers.uaes.U07.checker.examined_range", record)
-    test_pdf_revision_search_of_converted_cells_is_not_a_located_absence(tmp_path)
-    assert seen and seen == [None] * len(seen)
 
 
 def test_score_verified_cells_and_distinct_arithmetic_operands(tmp_path):
@@ -327,10 +310,8 @@ def test_flow_feature_quote_starts_at_the_label(tmp_path):
 
 
 def test_flow_stamp_unread_by_the_image_reader_has_an_illegibility_defect(tmp_path, monkeypatch):
-    from audit.clauses import ng
-
     monkeypatch.setattr("audit.checker_lib.uaes.flowchart.carries_pictures", lambda _path: True)
-    monkeypatch.setattr("audit.checkers.uaes.U16.checker.controlled_stamp", lambda *_a, **_k: ng("原件上的受控章无法辨识，判不通过，请人工复核。", None))
+    monkeypatch.setattr("audit.checkers.uaes.U16.checker.controlled_stamp", lambda *_a, **_k: ("unreadable", "印记模糊"))
     result = require_imprint(book(tmp_path / "logo.xlsx", "过程流程图", [["STP工序号", "过程描述"], ["10", "压接"]]))
     (imprint,) = points(result)
     assert isinstance(imprint, ScopeDefect) and imprint.point_id.startswith("unreadable-imprint")
@@ -707,9 +688,9 @@ def test_a_pictured_history_sheet_keeps_the_citation_and_record_diagnosis_incomp
     workbook.save(path)
     workbook.close()
     result = require_citation_and_record(path)
-    assert {p.point_id.split(":")[0] for p in points(result)} == {"lesson-citation", "revision-record"}
-    # The history pasted as a picture was not read, so neither absence is claimed as checked everywhere.
-    assert gaps(result)
+    assert result.status == "UNABLE"
+    assert result.proof.proof_points() == tuple(gaps(result))
+    assert any("嵌入图片" in gap.reason for gap in gaps(result))
 
 
 def test_lesson_citation_names_only_the_rows_outside_the_failure_table(tmp_path):

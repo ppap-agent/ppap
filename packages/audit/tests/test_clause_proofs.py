@@ -130,6 +130,43 @@ def test_a_and_b_or_c_and_scope_coverage():
     assert proof_all(a, ClauseProof(outcomes=())).status == "ERR"
 
 
+def test_composition_preserves_the_only_branch_and_incomplete_child_reads():
+    source = cell("OP10")
+    passed = check_non_empty(Read("OP10", source), point_id="process", field="工序", rule_quote=RULE)
+    receipt = ReadScope(total=2, checked=1, searched_sources=(source,))
+    pending = passed.model_copy(update={"scope": receipt})
+    args = dict(point_id="approval", requirement="提交任一批准件", rule_quote=RULE)
+    assert proof_any(passed, **args) == passed
+    assert proof_any(pending, **args) == pending
+
+    failed = violated(target_defect(NonEmptyExpect(), ""))
+    alternative = proof_any(failed, pending, **args)
+    assert alternative.status == "UNABLE"
+    assert alternative.scope == receipt and source in alternative.cited_sources()
+    outer = ReadScope(total=1, checked=1, searched_sources=(cell("审批", address="B1"),))
+    assert proof_all(pending, scope=outer).status == "UNABLE"
+    # Counting the same located receipt twice cannot establish further coverage.
+    assert proof_all(pending, pending.model_copy(deep=True)).scope == receipt
+
+
+@pytest.mark.parametrize("left,right", [("0.1 mm", "0.10 mm"), ("100 μm", "0.1 mm"), ("待定", "0.1 mm")])
+def test_specification_conflict_requires_comparable_unequal_inscriptions(left, right):
+    values = dict(
+        point_id="dimension",
+        field="尺寸",
+        left_role="图纸",
+        right_role="报告",
+        left_source=cell(left),
+        right_source=cell(right, address="B1"),
+        left_value=left,
+        right_value=right,
+    )
+    with pytest.raises(ValidationError, match="conflict_requires_distinct_roles_and_values"):
+        ConflictDefect(comparison="specification", **values)
+    # String identifiers keep their original representation.
+    assert ConflictDefect(**values).comparison == "text"
+
+
 def test_empty_scope_requires_basis_for_pass_and_unread_cannot_prove_absence():
     source = cell("适用范围为空")
     with_basis = ReadScope(total=0, checked=0, empty_basis="本工序没有适用记录", searched_sources=(source,))
@@ -294,23 +331,144 @@ def test_false_answer_activates_only_frozen_and_verified_defects():
     assert round_trip.fact_questions[0].when_false == defect
     assert round_trip.fact_evaluation == evaluation
     arguments = {"target_version": "target", "allowed_versions": VERSIONS, "rule_text": RULE}
-    assert verify_fact_answer_proof(evaluation, {}, **arguments)[0] == "UNABLE"
-    assert verify_fact_answer_proof(evaluation, {"signature": "false"}, **arguments)[0] == "UNABLE"
-    assert verify_fact_answer_proof(evaluation, {"signature": True, "fixed": False}, **arguments)[0] == "PASS"
-    status, reason, outcomes = verify_fact_answer_proof(evaluation, {"signature": False}, **arguments)
-    assert (status, reason) == evaluation.evaluate({"signature": False})
-    assert status == "NG" and outcomes == (Violated(defect=defect),) and check_proof(ClauseProof(outcomes=outcomes)).ok
-    assert verify_fact_answer_proof(evaluation, {"signature": False}, **{**arguments, "rule_text": "不同的条文"})[0] == "ERR"
-    fixed = evaluation.model_copy(update={"facts": {"signature": False}})
-    assert fixed.evaluate_proof({})[2] == ()
+    assert verify_fact_answer_proof(proof, {}, **arguments).proof.status == "UNABLE"
+    assert verify_fact_answer_proof(proof, {"signature": "false"}, **arguments).proof.status == "UNABLE"
+    assert verify_fact_answer_proof(proof, {"signature": True, "fixed": False}, **arguments).proof.status == "PASS"
+    failed = verify_fact_answer_proof(proof, {"signature": False}, **arguments).proof
+    assert failed.status == "NG" and failed.outcomes == (Violated(defect=defect),)
+    assert not verify_fact_answer_proof(proof, {"signature": False}, **{**arguments, "rule_text": "不同的条文"}).ok
+    fixed = proof.model_copy(update={"fact_evaluation": evaluation.model_copy(update={"facts": {"signature": False}})})
+    assert verify_fact_answer_proof(fixed, {"signature": True}, **arguments).proof.status == "UNABLE"
     structural = defect.model_copy(update={"source": cell("")})
-    unread = evaluation.model_copy(update={"when_false": {"signature": structural}})
-    assert verify_fact_answer_proof(unread, {"signature": False}, **arguments, text_reader=lambda version, locator: "已签字")[0] == "ERR"
+    contradictory = proof.model_copy(update={"fact_questions": (question.model_copy(update={"when_false": structural}),)})
+    assert "conflicting_fact_predicates" in verify_fact_answer_proof(contradictory, {"signature": False}, **arguments).errors
+    unread = contradictory.model_copy(update={"fact_evaluation": evaluation.model_copy(update={"when_false": {}})})
+    assert not verify_fact_answer_proof(unread, {"signature": False}, **arguments, text_reader=lambda version, locator: "已签字").ok
+    other = question.model_copy(update={"locator": cell("", address="F2").locator})
+    assert not verify_fact_answer_proof(proof.model_copy(update={"fact_questions": (other,)}), {"signature": False}, **arguments).ok
     assert "when_false" not in evaluation.model_copy(update={"when_false": {}}).model_dump()
     before = question.model_copy(update={"when_false": None}).model_dump()
     assert "when_false" not in before
     shown = {"clause_ids": ["L02:1"], "item_keys": ["item"]}
     assert fingerprint({**before, **shown}) == fingerprint({**question.model_dump(mode="json"), **shown})
+
+
+def test_confirmed_facts_keep_their_own_branches_in_conjunctions_and_alternatives():
+    def pending(field, address):
+        source = cell("", address=address)
+        missing = target_defect(NonEmptyExpect(), "", source=source).model_copy(update={"point_id": field})
+        question = FactQuestion(file_version_id="target", field=field, prompt=f"{field}已签字？", answer_type="boolean", locator=source.locator, when_false=missing)
+        gap = UnreadGap(point_id=f"read-{field}", scope_label=field, reason="签字待确认", sources=(source,))
+        check = BooleanFactEvaluation(file_version_id="target", facts={field: None}, description=field, resolves_point=gap.point_id)
+        return ClauseProof(outcomes=(Undetermined(gap=gap),), fact_questions=(question,), fact_evaluation=check)
+
+    baseline = proof_all(pending("编制", "A2"), pending("审批", "B2"))
+    baseline = ClauseProof.model_validate_json(baseline.model_dump_json())
+    arguments = {"target_version": "target", "allowed_versions": VERSIONS, "rule_text": RULE}
+    first = verify_fact_answer_proof(baseline, {"审批": True}, **arguments).proof
+    assert first.status == "UNABLE" and [point.point_id for point in first.proof_points()] == ["read-编制"]
+    assert [q.field for q in first.fact_questions] == ["编制"]
+    assert ClauseProof.model_validate_json(first.model_dump_json()) == first
+    assert verify_fact_answer_proof(first, {"编制": True}, **arguments).proof.status == "PASS"
+    both = verify_fact_answer_proof(baseline, {"编制": True, "审批": False}, **arguments).proof
+    assert both.status == "NG" and [point.point_id for point in both.proof_points()] == ["审批"]
+    assert not both.fact_questions and both.fact_evaluation is None
+
+    ambiguous = proof_all(pending("签字", "A2"), pending("签字", "B2"))
+    assert "ambiguous_fact_question" in verify_fact_answer_proof(ambiguous, {"签字": True}, **arguments).errors
+
+    either = proof_any(pending("编制", "A2"), pending("审批", "B2"), point_id="approval", requirement="编制或审批签字", rule_quote=RULE)
+    either = ClauseProof.model_validate_json(either.model_dump_json())
+    assert verify_fact_answer_proof(either, {"审批": True}, **arguments).proof.status == "PASS"
+    incomplete = verify_fact_answer_proof(either, {"编制": False}, **arguments).proof
+    assert incomplete.status == "UNABLE" and [q.field for q in incomplete.fact_questions] == ["审批"]
+    assert all(isinstance(point, UnreadGap) for point in incomplete.proof_points())
+    assert verify_fact_answer_proof(incomplete, {"审批": True}, **arguments).proof.status == "PASS"
+    rejected = verify_fact_answer_proof(incomplete, {"审批": False}, **arguments).proof
+    assert rejected.status == "NG" and len(rejected.proof_points()) == 1
+    assert rejected.proof_points()[0].point_id == "approval"
+    assert {source.locator.cell for source in rejected.cited_sources()} == {"A2", "B2"}
+
+    from documents.diagnostic_actions import project_diagnostic_actions
+
+    def actions(proof):
+        semantic = {"diagnostic_schema_version": "2", "clause_id": "approval", "proof_points": [p.model_dump(mode="json") for p in proof.proof_points()]}
+        check = {"finding": {"status": proof.status, "locator": {"semantic": semantic}}, "evidence": [s.model_dump(mode="json") for s in proof.cited_sources()]}
+        return project_diagnostic_actions(check, visible_file_ids=VERSIONS, target_file_version_id="target")
+
+    assert [a["action_kind"] for a in actions(incomplete)] == ["reread"]
+    assert [a["kind"] for a in actions(rejected)] == ["scope_defect"]
+
+    altered = pending("审批", "B2")
+    q = altered.fact_questions[0]
+    altered = altered.model_copy(update={"fact_questions": (q.model_copy(update={"when_false": q.when_false.model_copy(update={"rule_quote": "属于另一条规则"})}),)})
+    forged = proof_any(pending("编制", "A2"), altered, point_id="approval", requirement="编制或审批签字", rule_quote=RULE)
+    assert "rule_quote_not_in_clause" in verify_fact_answer_proof(forged, {"编制": False, "审批": False}, **arguments).errors
+
+
+@pytest.mark.parametrize(("excerpt", "limit", "error"), [("1.20", "1.33", "excerpt_mismatch"), ("1.50", "1.67", "field_criterion_mismatch"), ("1.20", "1.33", None)])
+def test_first_host_verifies_hidden_branches_against_original_and_frozen_criterion(tmp_path, excerpt, limit, error):
+    from audit.checker_core import proof_text_reader
+    from audit.proofs import BoundsCriterion
+    from openpyxl import Workbook
+
+    path = tmp_path / "original.xlsx"
+    book = Workbook()
+    book.active["A1"], book.active["B2"] = ("1.50" if error else "1.20"), "待确认"
+    book.save(path)
+    book.close()
+    rule = "Cpk > 1.33 或以客户批准的记录为准"
+    frozen = BoundsCriterion(unit="无量纲", lower=Decimal("1.33"), lower_inclusive=False)
+    rejected = check_in_bounds(Read(excerpt, cell(excerpt)), point_id="OP10", field="Cpk", rule_quote=rule, unit=frozen.unit, lower=Decimal(limit), lower_inclusive=False)
+    question = FactQuestion(file_version_id="target", field="批准", prompt="此处是否有客户授权？", answer_type="boolean", locator=cell("", address="B2").locator)
+    pending = ClauseProof(
+        outcomes=(Undetermined(gap=UnreadGap(point_id="批准", scope_label="批准", reason="待核")),),
+        fact_questions=(question,),
+        fact_evaluation=BooleanFactEvaluation(file_version_id="target", facts={"批准": None}, description="客户批准"),
+    )
+    either = proof_any(rejected, pending, point_id="cpk-or-approval", requirement=rule, rule_quote=rule)
+    baseline = proof_all(either, ClauseProof(outcomes=(Met(witnesses=(cell("待确认", address="B2"),)),)))
+    assert baseline.status == "UNABLE"
+    arguments = dict(target_version="target", allowed_versions={"target"}, rule_text=rule, text_reader=proof_text_reader({"target": path}), field_criteria={"Cpk": frozen})
+    before = ProofChecker.verify_clause_proof(baseline, **arguments)
+    if error is not None:
+        assert error in ProofChecker.verify_clause_proof(rejected, **arguments).errors
+        assert error in before.errors
+    else:
+        assert before.ok, before.errors
+        assert verify_fact_answer_proof(before.proof, {"批准": True}, target_version="target", allowed_versions={"target"}, rule_text=rule).proof.status == "PASS"
+
+
+def test_future_false_cannot_publish_a_structure_value_the_first_host_did_not_verify():
+    bad = target_defect(InSetExpect(allowed=("批准",)), "拒绝", source=cell("拒绝"))
+    question = FactQuestion(file_version_id="target", field="签字", prompt="是否有签字？", answer_type="boolean", locator=bad.source.locator, when_false=bad)
+    waiting = ClauseProof(
+        outcomes=(Undetermined(gap=UnreadGap(point_id="签字", scope_label="签字", reason="待核")),),
+        fact_questions=(question,),
+        fact_evaluation=BooleanFactEvaluation(file_version_id="target", facts={"签字": None}, description="客户签字"),
+    )
+    baseline = proof_all(waiting, ClauseProof(outcomes=(Met(witnesses=(cell("批准"),)),)))
+    assert "excerpt_mismatch" in check_proof(baseline, lambda version, locator: "批准").errors
+
+
+def test_pending_conjunction_cannot_swap_the_displayed_checkpoint_for_another_row():
+    def reading(operation, address, value):
+        return check_in_bounds(Read(value, cell(value, address=address)), point_id=operation, field="Cpk", rule_quote=RULE, unit="无量纲", lower=Decimal("1.33"))
+
+    waiting = ClauseProof(
+        outcomes=(Undetermined(gap=UnreadGap(point_id="签字", scope_label="签字", reason="待核")),),
+        fact_questions=(FactQuestion(file_version_id="target", field="签字", prompt="已签字？", answer_type="boolean", locator=cell("", address="B2").locator),),
+        fact_evaluation=BooleanFactEvaluation(file_version_id="target", facts={"签字": None}, description="签字"),
+    )
+    op10, op20 = reading("OP10", "A1", "1.50"), reading("OP20", "A2", "1.20")
+
+    def original(_version, loc):
+        return {"A1": "1.50", "A2": "1.20", "B2": "待核"}[loc.cell]
+
+    baseline = proof_all(op10, waiting)
+    assert check_proof(baseline, original).ok and check_proof(op20, original).ok
+    swapped = baseline.model_copy(update={"fact_evaluation": baseline.fact_evaluation.model_copy(update={"branches": (op20, waiting)})})
+    assert "fact_branches_mismatch" in check_proof(swapped, original).errors
 
 
 @pytest.mark.parametrize(
@@ -405,7 +563,9 @@ def test_freeze_published_finding_handles_schema_v2():
                 "rule_version_id": "rev-1",
                 "clause_id": "L02:1",
                 "rule_text": RULE,
-                "sources": [target_src, auth_src],
+                "sources": [target_src, auth_src, cell("无关字段", address="C3").model_dump(mode="json")],
+                "fact_questions": [{"field": "无关字段"}],
+                "fact_evaluation": {"when_false": {}},
                 "diagnostic_schema_version": "2",
                 "clause_proof": proof.model_dump(mode="json"),
                 "proof_points": [defect.model_dump(mode="json")],
@@ -415,5 +575,55 @@ def test_freeze_published_finding_handles_schema_v2():
     frozen = freeze_published_finding(finding, references=("target", "reference"), frozen_rules={"target": ("rev-1", {"L02:1": RULE})})
     frozen_sem = frozen["locator"]["semantic"]
     assert frozen_sem["diagnostic_schema_version"] == "2"
+    assert frozen_sem["sources"] == [target_src, auth_src]
+    assert "fact_questions" not in frozen_sem and "fact_evaluation" not in frozen_sem
     assert "diagnostic_points" not in frozen_sem
     assert frozen_sem["proof_points"] == [defect.model_dump(mode="json")]
+
+
+@pytest.mark.parametrize("forged", ["different value", "same cell", "partial value"])
+def test_passing_equals_requires_a_distinct_authority_cell_with_the_actual_value(forged):
+    target = cell("A")
+    authority = {"different value": cell("B", version="reference"), "same cell": target, "partial value": cell("AAA", version="reference")}[forged]
+    valid = check_equals(Read("A", target), point_id="equal", field="类别", authority_value="A", authority_source=cell("A", version="reference"), authority_role="图纸", rule_quote=RULE)
+    assert check_proof(valid, lambda version, locator: "A").ok
+    comparison = check_equals(Read("A", target), point_id="equal", field="类别", authority_value="A", authority_source=authority, authority_role="图纸", rule_quote=RULE)
+
+    def reader(version, locator):
+        return target.excerpt if version == "target" else authority.excerpt
+
+    assert not check_proof(comparison, reader).ok
+
+
+def test_required_string_criteria_cannot_be_replaced_or_omitted():
+    source = cell("/")
+    kwargs = dict(target_version="target", allowed_versions={"target"}, rule_text=RULE, text_reader=lambda version, locator: "/")
+    for required in (NonEmptyExpect(blank_tokens=("/",)), InSetExpect(allowed=("有效",))):
+        options = dict(**kwargs, field_criteria={"结果": required})
+        as_present = check_non_empty(Read("/", source), field="结果", point_id="result", rule_quote=RULE)
+        assert "field_criterion_mismatch" in ProofChecker.verify_clause_proof(as_present, **options).errors
+        assert "missing_field_checkpoint" in ProofChecker.verify_clause_proof(ClauseProof(outcomes=as_present.outcomes), **options).errors
+
+
+def test_reported_equals_defect_cannot_use_a_substring_of_an_equal_authority_cell():
+    authority = cell("AAA", version="reference")
+    expect = EqualsExpect(authority_value="A", authority_role="图纸", authority_source=authority)
+    comparison = violated(target_defect(expect, "AAA"))
+    assert not check_proof(comparison, lambda version, locator: "AAA").ok
+
+
+def test_independent_criteria_on_the_same_field_compose_with_a_pending_fact():
+    source = cell("Y")
+    observed = Read("Y", source)
+    required = check_non_empty(observed, point_id="filled", field="状态", rule_quote=RULE)
+    allowed = check_in_set(observed, allowed=("Y",), point_id="allowed", field="状态", rule_quote=RULE)
+    question = FactQuestion(file_version_id="target", field="批准", prompt="此处是否有客户授权？", answer_type="boolean", locator=cell("", address="B2").locator)
+    pending = ClauseProof(
+        outcomes=(Undetermined(gap=UnreadGap(point_id="批准", scope_label="批准", reason="待核")),),
+        fact_questions=(question,),
+        fact_evaluation=BooleanFactEvaluation(file_version_id="target", facts={"批准": None}, description="批准"),
+    )
+    options = dict(target_version="target", allowed_versions={"target"}, rule_text=RULE, field_criteria={"状态": (NonEmptyExpect(), InSetExpect(allowed=("Y",)))})
+    checked = ProofChecker.verify_clause_proof(proof_all(required, allowed, pending), **options)
+    assert checked.ok, checked.errors
+    assert "missing_field_checkpoint" in ProofChecker.verify_clause_proof(required, **options).errors

@@ -3,6 +3,7 @@
 from copy import deepcopy
 
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
+from audit.proofs import ClauseProof
 from product.store.fact_answers import _questions, _recompute, _results
 
 
@@ -20,8 +21,29 @@ def machine():
     ]
 
 
+def freeze_questions(finding):
+    from audit.proofs import ClauseProof, Undetermined, UnreadGap
+
+    semantic = finding["locator"]["semantic"]
+    questions = tuple(FactQuestion.model_validate(raw) for raw in semantic["fact_questions"])
+    formula = BooleanFactEvaluation.model_validate(semantic["fact_evaluation"]) if semantic.get("fact_evaluation") else None
+    gaps = tuple(Undetermined(gap=UnreadGap(point_id=q.field, scope_label=q.prompt, reason="待核实原件")) for q in questions)
+    semantic["clause_proof"] = ClauseProof(outcomes=gaps, fact_questions=questions, fact_evaluation=formula).model_dump(mode="json")
+
+
+def test_historical_receipts_are_readable_without_reopening_a_clause_for_recomputation():
+    archived = machine()
+    assert not _questions(archived, {"original"})
+    old_result = {"item_key": archived[0]["item_key"], "status": "PASS"}
+    assert _results([{"results": [old_result]}]) == [old_result]
+    assert _recompute(archived, {"file_version_id": "original", "item_keys": [old_result["item_key"]]}, []) == []
+
+
 def test_one_answer_only_recomputes_its_dependent_result():
     findings = machine()
+    semantic = findings[0]["locator"]["semantic"]
+    semantic["diagnostic_schema_version"] = "2"
+    freeze_questions(findings[0])
     original = deepcopy(findings)
     question = _questions(findings, {"original"})[0]
     answer = {
@@ -97,6 +119,9 @@ def test_false_answer_verifies_frozen_when_false_proof_and_projects_supplier_act
         },
     ]
 
+    for finding in findings:
+        freeze_questions(finding)
+
     # Shared question with per-clause when_false must merge cleanly without colliding or leaking when_false.
     questions = _questions(findings, {"original"})
     assert len(questions) == 1
@@ -114,7 +139,7 @@ def test_false_answer_verifies_frozen_when_false_proof_and_projects_supplier_act
     }
     recomputed = _recompute(findings, questions[0], [answer], allowed_versions={"original"})
     assert [row["status"] for row in recomputed] == ["NG", "NG"]
-    assert [row["proof_points"][0]["point_id"] for row in recomputed] == ["sig-1", "sig-2"]
+    assert [ClauseProof.model_validate(row["clause_proof"]).proof_points()[0].point_id for row in recomputed] == ["sig-1", "sig-2"]
 
     round_data = {
         "id": "round-1",
@@ -164,9 +189,12 @@ def test_false_answer_verifies_frozen_when_false_proof_and_projects_supplier_act
     )
     partial_finding = deepcopy(findings[:1])
     partial_finding[0]["locator"]["semantic"]["fact_evaluation"] = partial_eval.model_dump(mode="json")
+    seal = q1.model_copy(update={"field": "visual.seal", "when_false": None})
+    partial_finding[0]["locator"]["semantic"]["fact_questions"].append(seal.model_dump(mode="json"))
+    freeze_questions(partial_finding[0])
     partial_recomputed = _recompute(partial_finding, {**questions[0], "item_keys": ["original:rule:R1"]}, [answer], allowed_versions={"original"})
     assert partial_recomputed[0]["status"] == "NG"
-    assert [p["kind"] for p in partial_recomputed[0]["proof_points"]] == ["target_defect", "unread_gap"]
+    assert {p.kind for p in ClauseProof.model_validate(partial_recomputed[0]["clause_proof"]).proof_points()} == {"target_defect", "unread_gap"}
     partial_round = {**round_data, "findings": partial_finding, "fact_results": {row["item_key"]: row for row in partial_recomputed}}
     partial_audits = round_file_audits(partial_round, {"original"}, for_report=True)
     assert diagnostic_is_complete(partial_audits["original"]["checks"][0]) is False
@@ -176,12 +204,15 @@ def test_false_answer_verifies_frozen_when_false_proof_and_projects_supplier_act
     tampered[0]["locator"]["semantic"]["rule_text"] = "与预冻结引文不符的条文"
     bad = _recompute(tampered, {**questions[0], "item_keys": ["original:rule:R1"]}, [answer], allowed_versions={"original"})
     assert bad[0]["status"] == "ERR" and "proof_points" not in bad[0]
+    rejected_round = {**round_data, "findings": tampered, "fact_results": {bad[0]["item_key"]: bad[0]}}
+    failed = round_file_audits(rejected_round, {"original"})["original"]["checks"][0]
+    assert failed["outcome"] == "ERR"
+    assert [a["kind"] for a in failed["diagnostic_actions"]] == ["execution_failed"]
 
 
 def test_v2_fact_answers_require_verified_proof_for_pass_and_ng_and_keep_sibling_questions_open():
     from audit.models import EvidenceSource, PdfPage
     from audit.proofs import ClauseProof, NonEmptyExpect, TargetDefect
-    from product.store.fact_answers import _has_open_facts
 
     source = EvidenceSource(file_version_id="original", kind="visual", locator=PdfPage(page=1), excerpt="签字区")
     defect_sig = TargetDefect(point_id="sig", field="供应商签字", source=source, actual="", expect=NonEmptyExpect(), rule_quote="须有供应商签字")
@@ -212,6 +243,7 @@ def test_v2_fact_answers_require_verified_proof_for_pass_and_ng_and_keep_sibling
             },
         },
     }
+    freeze_questions(finding)
     qs = _questions([finding], {"original"})
     assert [q["field"] for q in qs] == ["visual.sig", "visual.seal"]
 
@@ -227,24 +259,26 @@ def test_v2_fact_answers_require_verified_proof_for_pass_and_ng_and_keep_sibling
     }
     first = _recompute([finding], qs[0], [ans_sig_false], allowed_versions={"original"})[0]
     assert first["status"] == "NG"
-    assert _has_open_facts(first) is True
+    assert [q["field"] for q in _questions([finding], {"original"}, results={finding["item_key"]: first})] == ["visual.seal"]
 
     # Answering the second question settles the remaining unread_gap.
     ans_seal_false = {**ans_sig_false, "operation_id": "op-2", "field": "visual.seal", "locator": qs[1]["locator"]}
     both_false = _recompute([finding], qs[1], [ans_sig_false, ans_seal_false], allowed_versions={"original"})[0]
     assert both_false["status"] == "NG"
-    assert [p["point_id"] for p in both_false["proof_points"]] == ["sig", "seal"]
-    assert _has_open_facts(both_false) is False
+    assert [p.point_id for p in ClauseProof.model_validate(both_false["clause_proof"]).proof_points()] == ["sig", "seal"]
+    assert _questions([finding], {"original"}, results={finding["item_key"]: both_false}) == []
 
     # Each question can also carry an independently required defect without a clause-wide formula.
     independent = deepcopy(finding)
     independent["locator"]["semantic"].pop("fact_evaluation")
+    freeze_questions(independent)
     seal_present = {**ans_seal_false, "value": True}
     forward = _recompute([independent], qs[1], [ans_sig_false, seal_present], allowed_versions={"original"})[0]
     reverse = _recompute([independent], qs[0], [seal_present, ans_sig_false], allowed_versions={"original"})[0]
     assert forward["status"] == reverse["status"] == "NG"
     assert forward["clause_proof"] == reverse["clause_proof"]
-    assert [p["point_id"] for p in forward["proof_points"]] == ["sig"]
+    # A one-way failure condition cannot establish that the rest of the clause passed.
+    assert {p.point_id for p in ClauseProof.model_validate(forward["clause_proof"]).proof_points()} == {"sig", "visual.seal"}
 
     # 2. Answering True to all facts builds a verified Met ClauseProof.
     ans_sig_true = {**ans_sig_false, "operation_id": "op-3", "value": True}
@@ -259,6 +293,88 @@ def test_v2_fact_answers_require_verified_proof_for_pass_and_ng_and_keep_sibling
     unbound_finding = deepcopy(finding)
     unbound_finding["locator"]["semantic"]["fact_questions"] = [unbound_q.model_dump(mode="json")]
     unbound_finding["locator"]["semantic"]["fact_evaluation"] = unbound_eval.model_dump(mode="json")
+    freeze_questions(unbound_finding)
     unbound_qs = _questions([unbound_finding], {"original"})
     still_unable = _recompute([unbound_finding], unbound_qs[0], [ans_sig_false], allowed_versions={"original"})[0]
     assert still_unable["status"] == "UNABLE"
+
+
+def test_answer_resolves_only_the_named_point_of_the_frozen_clause():
+    from audit.models import EvidenceSource, PdfPage
+    from audit.proofs import ClauseProof, RuleGap, Undetermined, UnreadGap
+
+    findings = machine()
+    finding = findings[0]
+    semantic = finding["locator"]["semantic"]
+    q = FactQuestion.model_validate(semantic["fact_questions"][0])
+    source = EvidenceSource(file_version_id="original", kind="visual", locator=PdfPage(page=1), excerpt="SOP")
+    evaluation = BooleanFactEvaluation.model_validate(semantic["fact_evaluation"]).model_copy(update={"resolves_point": "stage"})
+    independent = RuleGap(point_id="policy", rule_quote="由客户裁定", question="这批是否适用豁免？", sources=(source,))
+    from audit.proofs import proof_all
+
+    proof = proof_all(
+        ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="stage", scope_label="SOP", reason="待核实")),), fact_questions=(q,), fact_evaluation=evaluation),
+        ClauseProof(outcomes=(Undetermined(gap=independent),)),
+    )
+    # The canonical clause remains usable even when a display payload omits its formula.
+    semantic.pop("fact_evaluation")
+    semantic.update(diagnostic_schema_version="2", rule_text="阶段须为 SOP，豁免由客户裁定", clause_proof=proof.model_dump())
+    (question,) = _questions(findings, {"original"})
+    answer = {
+        "operation_id": "ans",
+        "file_version_id": "original",
+        "field": q.field,
+        "value": True,
+        "answered_by": "sqe",
+        "answered_at": "2026-12-11T00:00:00Z",
+        "locator": q.locator.model_dump(mode="json"),
+    }
+    (result,) = _recompute(findings, question, [answer])
+    updated = ClauseProof.model_validate(result["clause_proof"])
+    assert result["status"] == updated.status == "UNABLE"
+    assert updated.proof_points() == (independent,)
+    assert not updated.fact_questions and updated.fact_evaluation is None
+    assert [o.kind for o in updated.outcomes] == ["undetermined", "met"]
+
+    from product.store.task_view import round_file_audits
+
+    semantic.update(rule_version_id="rule-v1", clause_id="R1", sources=[source.model_dump(mode="json")], proof_points=[p.model_dump(mode="json") for p in proof.proof_points()])
+    round_data = {
+        "id": "round-1",
+        "execution": "completed",
+        "result_attempt": 1,
+        "inputs": [{"file_version_id": "original", "role": "target", "rule": {"id": "rule-v1", "body": {"rules": [{"id": "R1"}]}}}],
+        "findings": [finding],
+        "fact_results": {finding["item_key"]: result},
+    }
+    for for_report in (False, True):
+        (check,) = round_file_audits(round_data, {"original"}, for_report=for_report)["original"]["checks"]
+        assert check["outcome"] == "UNABLE"
+        assert [a["point_id"] for a in check["diagnostic_actions"]] == ["policy"]
+
+
+def test_fact_queue_keeps_receipts_and_only_the_remaining_branch_questions():
+    from audit.proofs import Undetermined, UnreadGap, proof_all, proof_any
+
+    rule = "签字或盖章，并填写日期"
+
+    def pending(field, page):
+        q = FactQuestion(file_version_id="original", field=field, prompt=field, answer_type="boolean", locator={"kind": "pdf_page", "page": page})
+        return ClauseProof(
+            outcomes=(Undetermined(gap=UnreadGap(point_id=field, scope_label=field, reason="待确认")),),
+            fact_questions=(q,),
+            fact_evaluation=BooleanFactEvaluation(file_version_id="original", facts={field: None}, description=field, resolves_point=field),
+        )
+
+    proof = proof_all(proof_any(pending("签字", 1), pending("盖章", 2), point_id="approval", requirement="签字或盖章", rule_quote=rule), pending("日期", 3))
+    findings = machine()[:1]
+    finding = findings[0]
+    finding["locator"]["semantic"] = {"diagnostic_schema_version": "2", "rule_text": rule, "clause_proof": proof.model_dump(mode="json")}
+    questions = _questions(findings, {"original"})
+    assert [q["field"] for q in questions] == ["签字", "盖章", "日期"]
+    q = questions[0]
+    answer = {**q, "operation_id": "1", "answered_at": "2026-12-11T00:00:00Z", "answered_by": "sqe", "value": True}
+    (result,) = _recompute(findings, q, [answer])
+    assert result["status"] == "UNABLE"
+    remaining = _questions(findings, {"original"}, results={finding["item_key"]: result}, answered={("original", "签字")})
+    assert [q["field"] for q in remaining] == ["签字", "日期"]

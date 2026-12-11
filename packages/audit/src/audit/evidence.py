@@ -27,6 +27,23 @@ def _address(address: str) -> tuple[int, int]:
     return int(match[2]), col_number(match[1])
 
 
+def native_pdf_cells(snapshot: dict[str, Any]) -> dict[tuple[int, tuple[float, ...]], tuple[PdfCell, str]]:
+    """Known original grid cells with a unique page and bounding box."""
+    cells: dict[tuple[int, tuple[float, ...]], tuple[PdfCell, str]] = {}
+    seen: set[tuple[int, tuple[float, ...]]] = set()
+    for table in snapshot.get("tables", ()):
+        for address, cell in table["cells"].items():
+            key = (table["page"], tuple(cell["source"]["bbox"]))
+            if key in seen:
+                cells.pop(key, None)
+            elif cell["state"] == "known":
+                row, column = _address(address)
+                locator = PdfCell(page=key[0], row=row, column=column)
+                cells[key] = (locator, "" if cell["value"] is None else str(cell["value"]))
+            seen.add(key)
+    return cells
+
+
 def _table(snapshot: dict[str, Any], name: str) -> dict[str, Any]:
     matches = [table for table in snapshot.get("tables", []) if table["id"] == name]
     if len(matches) != 1:

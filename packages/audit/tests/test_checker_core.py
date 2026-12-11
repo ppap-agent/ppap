@@ -2,7 +2,7 @@ import hashlib
 from dataclasses import replace
 
 import pytest
-from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, ValidationRecord, freeze_published_finding, rule_digest, validate_results
+from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding, ValidationRecord, rule_digest, validate_results
 from audit.contracts import EvidenceSource, proof_result_fields
 from audit.models import ExcelCell
 from audit.proofs import ClauseProof, Met, NonEmptyExpect, TargetDefect, Undetermined, UnreadGap, Violated
@@ -151,28 +151,3 @@ def test_an_override_without_a_factual_reason_is_an_execution_error(reason):
     assert first["status"] == "ERR" and first.get("severity") is None
     assert first.get("proof") is None
     assert first["diagnostic_points"] == [{"kind": "execution_failed", "point_id": "execution", "sources": []}]
-
-
-def test_historical_schema_v1_read_only_finding_retains_valid_points_on_publication_freeze():
-    anchor = {"kind": "structure", "file_version_id": "file", "locator": {"kind": "xlsx_cell", "sheet": "cover", "cell": "A3"}, "excerpt": ""}
-    good = {"kind": "missing_required_field", "point_id": "deadline", "field": "承诺期限", "sources": [anchor]}
-    evicted = {"kind": "missing_required_field", "point_id": "other", "field": "签字", "sources": [{**anchor, "locator": {"kind": "xlsx_cell", "sheet": "cover", "cell": "B9"}}]}
-    finding = {
-        "status": "NG",
-        "locator": {
-            "file_version_id": "file",
-            "rule_item_id": "first",
-            "semantic": {
-                "rule_version_id": "rev-1",
-                "clause_id": "first",
-                "rule_text": "Same text",
-                "sources": [anchor],
-                "diagnostic_schema_version": "1",
-                "diagnostic_points": [good, evicted],
-            },
-        },
-    }
-    frozen = freeze_published_finding(finding, references=("file", "peer"), frozen_rules={"file": ("rev-1", {"first": "Same text"})})
-    sem = frozen["locator"]["semantic"]
-    assert sem["diagnostic_schema_version"] == "1"
-    assert [point["kind"] for point in sem["diagnostic_points"]] == ["missing_required_field", "diagnostic_unavailable"]

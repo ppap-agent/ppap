@@ -22,9 +22,10 @@ from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
 from audit.clauses import PreparedProof, UnreadableOriginal
-from audit.contracts import AuditEvidence, AuditInput, EvidenceSource, GroupContextInput
+from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
+from audit.engine.checkers.document_visual_checks import fixture_pdf_proof
 from audit.kinds import PpapDocumentType
-from audit.models import ExcelCell, ExcelRange, FileSpan, PdfPage
+from audit.models import ExcelCell, ExcelRange, FileSpan
 from audit.proofs import (
     ClauseProof,
     Met,
@@ -912,13 +913,6 @@ def filled_check(roles: Sequence[str], *, tokens: Sequence[str] = _BLANK_PLACEHO
     return check
 
 
-def head_fields(carrier: CarrierWorkbook, sheet: Worksheet, specs: Mapping[str, FieldBindSpec], *, max_rows: int, max_cols: int) -> dict[str, RawFact[Any]]:
-    """Bind head-area fields. A label that is not within the declared head area is simply absent, not unread."""
-    facts, _ = carrier.bind_fields(sheet, specs, max_rows=max_rows, max_cols=max_cols)
-    absent = MissingSlot(ReadScope(total=1, checked=1))
-    return {role: absent if isinstance(fact, Unread) and "超出头部字段扫描范围" in fact.reason else fact for role, fact in facts.items()}
-
-
 # ── N06 零部件设计验证计划和报告（DVP&R） ───────────────────────────────────────────────────────────
 
 _SERIAL_COLUMN = ColumnBindSpec(("序号", "序列号", "no", "no.", "序号no", "序号no."), exact=True)
@@ -976,20 +970,23 @@ def n06_1(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
             found.defect("sheet", "须有DVP&R工作表", "未找到DVP&R工作表（名称或表头均不符）", *scope.searched_sources, kind="sheet")
             return found.finish("")
         bound: dict[str, RawFact[Any]] = {}
+        searched_headers: list[EvidenceSource] = []
         locate = {role: DVPR_COLUMNS[role] for role in ("序号", "试验项目", "试验要求", "试验类型")}
         for sheet in sheets:
             header_row = read_table(carrier, sheet, locate, (), stop_tokens=DVPR_SPEC.stop_tokens).header_row
             head_rows = min(80, header_row - 1) if header_row else 80
             if head_rows < 1:
                 continue
-            for role, candidate in head_fields(carrier, sheet, DVPR_FIELD_SPECS, max_rows=head_rows, max_cols=40).items():
+            fields, searched = carrier.bind_fields(sheet, DVPR_FIELD_SPECS, max_rows=head_rows, max_cols=40, search_area="header")
+            searched_headers.extend(searched.searched_sources)
+            for role, candidate in fields.items():
                 if role not in bound and not isinstance(candidate, MissingSlot):
                     bound[role] = candidate
         names = "、".join(f"“{sheet.title}”" for sheet in sheets)
         for role in DVPR_FIELD_ROLES:
             fact = bound.get(role)
             if fact is None:
-                found.defect(f"field!{role}", f"表头区须有“{role}”字段", f"DVP&R工作表{names}的表头区均未找到“{role}”字段", *scope.searched_sources, kind="column")
+                found.defect(f"field!{role}", f"表头区须有“{role}”字段", f"DVP&R工作表{names}的表头区均未找到“{role}”字段", *(searched_headers or scope.searched_sources), kind="column")
             elif isinstance(fact, Unread):
                 found.gap(f"field!{role}", f"字段“{role}”", fact.reason, (fact.source,) if fact.source is not None else ())
             elif isinstance(fact, Read):
@@ -1176,7 +1173,8 @@ def n07_1(doc: Original, rule_text: str) -> ClauseProof | PreparedProof:
             last_row = table.header_row - 1 if table.header_row else 20
             if last_row < 1:
                 continue
-            fact = head_fields(carrier, table.sheet, spec, max_rows=last_row, max_cols=40)["报告编号"]
+            header, _ = carrier.bind_fields(table.sheet, spec, max_rows=last_row, max_cols=40, search_area="header")
+            fact = header["报告编号"]
             if not isinstance(fact, MissingSlot):
                 fields.append((table.sheet, fact))
         if fields:
@@ -1442,19 +1440,6 @@ FIXTURE_RESPONSIBLE_NAME = re.compile(r"检具(?:认可)?负责人\s*[:：]?\s*(
 FIXTURE_NAME_PLACEHOLDERS = frozenset({"负责人", "姓名", "签名", "name", "none", "nan"})
 FIXTURE_CONCLUSION_BOILERPLATE = re.compile(r"[（）()]+|认可状态及后续是否有行动措施")
 FIXTURE_MODEL_CODE = re.compile(r"[A-Za-z]{1,5}\d{1,4}项目检具清单")
-FIXTURE_FACTS = {
-    "fixture_list_present": "原件中是否存在检具清单的实际表格，不以目录或附件名称代替。",
-    "fixture_report_present": "原件中是否存在检具认可报告的实际表格，不以目录或附件名称代替。",
-    "fixture_numbered_cells_filled": (
-        "检具清单及认可报告中，全部有序号的行，除备注列外的必填单元格是否都有可见内容。"
-        "斜杠/、NA、N/A是占位空值；零件号、字母数字连字符、姓名和日期是内容。不检查无序号的空白预留行。"
-        "只有所有相关表格完整可读才能返回true，明确空格可返回false，模糊或范围不全返回null。"
-    ),
-    "fixture_attachments_present": "检具认可报告内是否存在实际的所附文件/附件状态勾选区域。",
-    "fixture_attachment_choices_readable": "所附文件区域全部适用附件的状态选项是否清楚且能唯一确定实际选择；未选择、模糊或多选冲突返回null。",
-    "fixture_negative_attachment_selected": "所附文件中是否有实际勾选不合格或未完成；不能用未勾选的选项印刷文字代替。只有全部附件状态完整可读才能确认false。",
-    "fixture_conclusion_present": "对应附件状态的结论区域是否填写了可见内容；完整可见但空白为false，不可读为null。",
-}
 
 
 def _select_none(carrier: CarrierWorkbook) -> tuple[tuple[Worksheet, ...], ReadScope]:
@@ -1646,7 +1631,7 @@ def n11_1(doc: Original, batch: GroupContextInput, rule_text: str) -> ClauseProo
     with ExitStack() as stack:
         carrier = _open_fixture(stack, doc)
         if carrier is None or carrier.issue is not None:
-            return fixture_visual(doc, batch, rule_text, attachments=False)
+            return fixture_pdf_proof(doc, batch, rule_text, attachments=False, customer="nio")
         found = Findings(carrier, rule_text, quotes)
         sel = fixture_sheets(carrier)
         list_sheet = _unique_sheet(found, sel.lists, sel.scope, "检具清单")
@@ -1699,7 +1684,7 @@ def n11_3(doc: Original, batch: GroupContextInput, rule_text: str) -> ClauseProo
     with ExitStack() as stack:
         carrier = _open_fixture(stack, doc)
         if carrier is None or carrier.issue is not None:
-            return fixture_visual(doc, batch, rule_text, attachments=True)
+            return fixture_pdf_proof(doc, batch, rule_text, attachments=True, customer="nio")
         found = Findings(carrier, rule_text, quotes)
         sel = fixture_sheets(carrier)
         report_sheet = _unique_sheet(found, sel.reports, sel.scope, "检具认可报告")
@@ -1745,80 +1730,6 @@ def _open_fixture(stack: ExitStack, doc: Original) -> CarrierWorkbook | None:
         if doc.path.suffix.lower() == ".pdf":
             return None
         raise
-
-
-def fixture_visual(doc: Original, batch: GroupContextInput, rule_text: str, *, attachments: bool) -> ClauseProof | PreparedProof:
-    """PDF fallback: fixed predicates over located visual observations of every original page, never a model verdict."""
-    import fitz
-
-    from audit.clauses import quote_clause
-    from audit.tools.visual import VisualReadError, observe
-
-    quotes = QUOTES["N11:3" if attachments else "N11:1"]
-    version = doc.file_version_id
-    try:
-        with fitz.open(doc.path) as document:
-            pages = len(document)
-            native_complete = bool(pages) and all(not page.get_image_info() and not page.get_drawings() and not list(page.annots() or ()) and not list(page.widgets() or ()) for page in document)
-            text = "\n".join(page.get_text() for page in document)
-    except Exception as exc:
-        raise UnreadableOriginal("原件读取失败，尚未取得业务结论。", None) from exc
-    if not pages:
-        gap = UnreadGap(point_id="fixture-pages", scope_label="原件页面", reason="原件没有可读取的页面")
-        return ClauseProof(outcomes=(Undetermined(gap=gap),))
-    page_sources = tuple(EvidenceSource(file_version_id=version, kind="structure", locator=PdfPage(page=number), excerpt="") for number in range(1, min(pages, 10) + 1))
-    whole = ReadScope(total=pages, checked=pages)
-    quote = quote_clause(rule_text, *quotes.rule)
-
-    def prepared(outcome: PointOutcome, sources: Sequence[EvidenceSource]) -> ClauseProof | PreparedProof:
-        proof = ClauseProof(outcomes=(outcome,), scope=whole)
-        kinds = {source.kind for source in proof.cited_sources()}
-        used: Any = "both" if len(kinds) == 2 else next(iter(kinds), "none")
-        evidence = AuditEvidence(required="structure_or_visual", used=used, source_format="pdf", prepared_format="pdf", sources=proof.cited_sources())
-        return PreparedProof(proof=proof, evidence=evidence)
-
-    def defect(point: str, requirement: str, observation: str, sources: Sequence[EvidenceSource]) -> ClauseProof | PreparedProof:
-        scope_defect = ScopeDefect(point_id=point, requirement=requirement, observation=observation, rule_quote=quote, scope=whole, sources=tuple(sources[:20]) or page_sources)
-        return prepared(Violated(defect=scope_defect), sources)
-
-    def unknown(reason: str, sources: Sequence[EvidenceSource]) -> ClauseProof | PreparedProof:
-        gap = UnreadGap(point_id="fixture-visual", scope_label="检具验收报告的图形事实", reason=reason, sources=tuple(sources[:20]))
-        return prepared(Undetermined(gap=gap), sources)
-
-    if native_complete:
-        required = ("检具认可报告", "所附文件") if attachments else ("检具清单", "检具认可报告")
-        missing = [title for title in required if title not in text]
-        if missing:
-            return defect("fixture-sections", "检具验收报告须包含" + "、".join(required), "缺少必要部分: " + "、".join(missing), page_sources)
-    item = batch.by_audit_id.get(version) or AuditInput(audit_id=version, file_url=str(doc.path))
-    try:
-        reading = observe(item, FIXTURE_FACTS, operation="fixture_original_facts")
-    except VisualReadError as exc:
-        status = getattr(exc.cause, "status", None)
-        if str(status) == "UNABLE" or type(exc.cause).__name__ == "VisualFactsUnavailable":
-            return unknown("相关原件图形事实尚不能确认，请核对原件。", exc.sources)
-        raise UnreadableOriginal("原件图形读取发生技术错误，未作业务判断。", None) from exc
-    facts = reading.values
-    sources = reading.sources
-    if reading.unavailable_reason is not None:
-        return unknown(reading.unavailable_reason, sources)
-    if not attachments:
-        values = [facts.get(key) for key in ("fixture_list_present", "fixture_report_present", "fixture_numbered_cells_filled")]
-        if False in values:
-            return defect("fixture-complete", "检具清单及认可报告须有所需表格，且编号行的非备注字段均已填写", "原件明确缺少所需表格或编号行的非备注字段未填写", sources)
-        if all(value is True for value in values) and sources:
-            return prepared(Met(witnesses=tuple(sources[:20]), summary="检具清单及认可报告所需内容已填写"), sources)
-        return unknown("无法完整确认检具表格及编号行的填写情况。", sources)
-    report, section = facts.get("fixture_report_present"), facts.get("fixture_attachments_present")
-    readable = facts.get("fixture_attachment_choices_readable")
-    negative, conclusion = facts.get("fixture_negative_attachment_selected"), facts.get("fixture_conclusion_present")
-    if report is False or section is False:
-        return defect("fixture-attachments", "检具认可报告须有“所附文件”区域", "原件明确缺少检具认可报告或所附文件区域", sources)
-    if negative is True and conclusion is False:
-        return defect("fixture-conclusion", "所附文件勾选“不合格”或“未完成”时，“结论”须有内容", "附件勾选了不合格或未完成，但对应结论未填写", sources)
-    if report is True and section is True and readable is True and (negative is False or (negative is True and conclusion is True)) and sources:
-        return prepared(Met(witnesses=tuple(sources[:20]), summary="附件状态与对应结论满足条款"), sources)
-    return unknown("无法完整确认附件实际勾选及对应结论。", sources)
 
 
 # ── N12 模具验收报告 ───────────────────────────────────────────────────────────────────────────────

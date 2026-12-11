@@ -276,15 +276,6 @@ def test_bind_duplicate_prefers_the_written_value_over_a_blank_one() -> None:
     assert read(bind_fields(ws, {"part": PART}, file_version_id=FV)[0]["part"]).raw == "P-1"
 
 
-def test_bind_allow_multiple_returns_every_value() -> None:
-    ws = fields_sheet()
-    ws["A1"] = "零件号：P-1"
-    ws["A5"] = "零件号：P-2"
-    spec = FieldBindSpec(aliases=("零件号",), allow_multiple=True)
-    part = read(bind_fields(ws, {"part": spec}, file_version_id=FV)[0]["part"])
-    assert part.raw == ("P-1", "P-2") and part.source.locator == cell(ws, "A1")
-
-
 def test_bind_absent_label_in_a_fully_searched_sheet_is_missing() -> None:
     ws = fields_sheet()
     ws["A1"] = "供应商：S"
@@ -304,6 +295,10 @@ def test_bind_absent_label_beyond_the_scan_window_is_unread_not_missing() -> Non
     assert "超出头部字段扫描范围" in part.reason and isinstance(part.source, EvidenceSource) and part.source.locator == ExcelRange(sheet="封面", start="A1", end="A60")
     assert read(facts["supplier"]).raw == "S"
     assert len(scope.unread) == 1 and scope.checked == 1 and scope.unread[0].point_id == "封面!part"
+    fields, header = bind_fields(ws, {"part": PART}, file_version_id=FV, max_rows=60, search_area="header")
+    missing = fields["part"]
+    assert isinstance(missing, MissingSlot) and header.is_complete and missing.searched.searched_sources == header.searched_sources
+    assert header.searched_sources == (part.source,)
     wide = fields_sheet()
     wide["AF1"] = "x"
     assert isinstance(bind_fields(wide, {"part": PART}, file_version_id=FV, max_cols=30)[0]["part"], Unread)
