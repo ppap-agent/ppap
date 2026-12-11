@@ -9,18 +9,21 @@ https://project.feishu.cn/b/helpcenter/1p8d7djs/x7bjo7aw
 
 from __future__ import annotations
 
+import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 
 import httpx
 
-from product.meego_fields import MATERIAL, RESERVED, StandardField
+from product.meego_fields import StandardField, own
 from product.settings import Settings
 
 TIMEOUT = httpx.Timeout(20.0)
 DOWNLOAD_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
+UPLOAD_TIMEOUT = httpx.Timeout(60.0, connect=20.0)
 MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
 
 
@@ -35,21 +38,80 @@ TOKEN_INVALID = 10211
 _NO_RIGHT = ("no right", "permission", "无权限", "没有权限")
 # Reads are strict per person (x-auth-mode 1): a work item that answers with nothing is one this person cannot see.
 _UNSEEN = "permission"
+# 节点完成/回滚 (/b/helpcenter/1p8d7djs/48ft4i1k) refusing because of where the node stands: 20016 not started yet, 20017
+# completed already, 20037 not completed so it cannot be rolled back.
+_NODE_STATE = frozenset({20016, 20017, 20037})
+# 50006 on a node also answers a multi-person node this person confirmed already ("Task has been finished", same page).
+_CONFIRMED = "has been finished"
+# How Feishu Project names a field in a refusal, seen on the demo space (2026-12-11): ``测试必填(field_7zllh1) required``
+# for an empty required field (20038), ``Unable to edit "测试结论" (field_mlfsgk)`` for a locked one (10001). The key in
+# ASCII brackets ends it; a name may hold brackets of its own (「8. 测量系统分析(确认结果）」).
+_NAMED = re.compile(r"\(([A-Za-z][A-Za-z0-9_]*)\)")
+_QUOTED = re.compile(r'"([^"]*)"\s*$')
+
+
+def named_fields(message: str) -> tuple[dict[str, str], ...]:
+    """The fields a refusal names, each as its key and the name Feishu Project wrote before it (empty when it wrote none).
+
+    Only one field per message was seen; with several, the key of each is exact and its name is what stands between the
+    previous one and it, less the joining words.
+    """
+    matches = list(_NAMED.finditer(message))
+    # A custom field's key reads ``field_…``; where one is named, other bracketed words belong to the names.
+    matches = [match for match in matches if match.group(1).startswith("field_")] or matches
+    found, start = [], 0
+    for match in matches:
+        before = message[start : match.start()]
+        quoted = _QUOTED.search(before)
+        name = quoted.group(1) if quoted else re.sub(r"^\s*(?:required\b)?[\s,;，；、]*", "", before).strip()
+        found.append({"field_key": match.group(1), "name": name.strip()})
+        start = match.end()
+    return tuple(found)
+
+
+def _node_refusal(code: int, message: str) -> str:
+    """Why Feishu Project did not complete or roll back a node, as one of the kinds people are told apart by.
+
+    Seen on the demo space (2026-12-11): transition conditions not met answers HTTP 500 with 50006 and "Cannot complete
+    the node as transition conditions are not met."; an empty required field 400 with 20038, naming it; a locked field
+    in ``fields`` 403 with 10001. 50006 also stands for "no right to edit" (更新工作项) and for a confirmation already
+    given, so its words decide; when they say neither, it is the conditions.
+    """
+    if code == 20038:
+        return "required"
+    if code in _NODE_STATE:
+        return "node_state"
+    if code == 20090:
+        return "intercepted"
+    if code in NO_PERMISSION:
+        return "permission"
+    if code == 50006:
+        words = message.lower()
+        if any(word in words for word in _NO_RIGHT):
+            return "permission"
+        return "node_state" if _CONFIRMED in words else "conditions"
+    return "other"
 
 
 class MeegoError(Exception):
     """A Meego call failed. ``code`` is safe to return to the plugin."""
 
-    def __init__(self, code: str, *, unknown: bool = False, refusal: str | None = None, platform: int | None = None):
+    def __init__(self, code: str, *, unknown: bool = False, refusal: str | None = None, platform: int | None = None, fields: Sequence[Mapping[str, str]] = ()):
         super().__init__(code)
         self.code = code
         # True when the request may have reached Meego and its effect is not known.
         self.unknown = unknown
         # How Feishu Project turned the request down, when it answered at all: "permission" (this person may not) or
-        # "request" (the request itself was refused: parameters, format, a missing field or work item, a limit).
+        # "request" (the request itself was refused: parameters, format, a missing field or work item, a limit). A node
+        # operation is told apart further (``MeegoClient.operate_node``): "conditions", "required", "node_state",
+        # "intercepted" or "other" besides "permission", never "request".
         self.refusal = refusal or ("permission" if code in {"meego_access_denied", "meego_user_inactive"} else None)
         # Feishu Project's own error code, for telling people why in plain words; never shown as such.
         self.platform = platform
+        # The fields Feishu Project named in its refusal (``named_fields``), so people can be told which one: the
+        # required field left empty, the field this person may not edit. Field names are the space's own words: they go
+        # into what people read on the work item, never into logs.
+        self.fields: tuple[dict[str, str], ...] = tuple({"field_key": str(field["field_key"]), "name": str(field.get("name") or "")} for field in fields)
 
 
 @dataclass(frozen=True)
@@ -80,7 +142,7 @@ class WorkItemRef:
 
 
 # NodeStatus (/b/helpcenter/1p8d7djs/pue9fm91): 1 unreach, 2 reached, 3 passed.
-_NODE_STATES = {1: "unreached", 2: "in_progress", 3: "done"}
+_NODE_STATES = {1: "unreached", 2: "ongoing", 3: "done"}
 # 终止 is the work item state "closed" (/b/helpcenter/1p8d7djs/z2ox1bjb: it excludes every other state when queried).
 ABORTED_STATE = "closed"
 
@@ -89,6 +151,58 @@ def _ended(status: object) -> bool:
     """The work item was terminated or reached its end state (获取工作项详情 work_item_status, /b/helpcenter/1p8d7djs/r9jxqxnd):
     ``state_key`` "closed" or ``is_archived_state`` true. Anything else, or nothing read, is not taken for ended."""
     return isinstance(status, dict) and (status.get("state_key") == ABORTED_STATE or status.get("is_archived_state") is True)
+
+
+def _moment(value: object) -> datetime | None:
+    """A node's begin or finish time (ISO 8601, "" when it has none) as an aware time, or None."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else None
+
+
+def _flow(data: object) -> dict | None:
+    """A node flow as 获取工作流详情 answers it (``MeegoClient.workflow``), or None when it does not read as documented."""
+    raw = data.get("workflow_nodes") if isinstance(data, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return None
+    nodes = []
+    for row in raw:
+        if not isinstance(row, dict) or not isinstance(row.get("state_key"), str) or not row["state_key"] or type(row.get("status")) is not int or row["status"] not in _NODE_STATES:
+            return None
+        owners = row.get("owners")
+        nodes.append(
+            {
+                "id": str(row.get("id") or row["state_key"]),
+                "key": row["state_key"],
+                "name": str(row.get("name") or ""),
+                "state": _NODE_STATES[row["status"]],
+                "owners": [owner for owner in owners if isinstance(owner, str) and owner] if isinstance(owners, list) else [],
+                "began_at": _moment(row.get("actual_begin_time")),
+                "finished_at": _moment(row.get("actual_finish_time")),
+            }
+        )
+    links = data.get("connections") if isinstance(data, dict) else None
+    connections = None
+    if isinstance(links, list) and all(isinstance(link, dict) and isinstance(link.get("source_state_key"), str) and isinstance(link.get("target_state_key"), str) for link in links):
+        connections = [(link["source_state_key"], link["target_state_key"]) for link in links]
+    return {"nodes": nodes, "connections": connections}
+
+
+def node(flow: Mapping | None, node_id: str | None) -> dict | None:
+    """The one node of a flow an id or a state key names, as the host's context may give either; None when none or several do."""
+    found = [row for row in flow["nodes"] if node_id in (row["id"], row["key"])] if flow and node_id else []
+    return found[0] if len(found) == 1 else None
+
+
+def successors(flow: Mapping | None, key: str) -> list[str] | None:
+    """The state keys of the nodes a node leads to directly, in the flow's order; None when the flow's connections could not be read."""
+    if not flow or flow.get("connections") is None:
+        return None
+    return list(dict.fromkeys(target for source, target in flow["connections"] if source == key))
 
 
 def _safe_segment(value: str) -> bool:
@@ -120,6 +234,19 @@ def _message(payload: dict) -> str:
     return " ".join(str(text) for text in (payload.get("err_msg"), payload.get("msg"), error.get("msg")) if text)
 
 
+def _detail(payload: dict) -> str:
+    """The inner words of an error (``err.msg``), where Feishu Project names the field; the outer ones when it gives no inner."""
+    error = next((value for value in (payload.get("error"), payload.get("err")) if isinstance(value, dict)), {})
+    return str(error.get("msg") or payload.get("err_msg") or payload.get("msg") or "")
+
+
+def _pairs(values: Sequence[Mapping]) -> list[dict]:
+    """Field writes as Feishu Project takes them (FieldValuePair): the field's key and its new value, nothing else."""
+    if any(not isinstance(value, Mapping) or not isinstance(value.get("field_key"), str) or not value["field_key"] or "field_value" not in value for value in values):
+        raise ValueError("invalid_field_values")
+    return [{"field_key": value["field_key"], "field_value": value["field_value"]} for value in values]
+
+
 class MeegoClient:
     _lock = threading.Lock()
     _tokens: dict[tuple[str, str], tuple[str, float]] = {}
@@ -139,19 +266,22 @@ class MeegoClient:
     def plugin_secret(self) -> str:
         return self.settings.meego_plugin_secret_for(self._plugin_id)
 
-    def _json(self, response: httpx.Response, stage: str) -> dict:
+    def _json(self, response: httpx.Response, stage: str, *, on_node: bool = False) -> dict:
+        """The answer's body, or the failure it tells. ``on_node`` reads it as 节点完成/回滚 answers (``operate_node``)."""
         try:
             payload = response.json()
         except ValueError:
             raise MeegoError(f"meego_{stage}_failed", unknown=response.status_code >= 500) from None
         if not isinstance(payload, dict):
-            raise MeegoError(f"meego_{stage}_failed")
-        if response.status_code >= 500:
+            raise MeegoError(f"meego_{stage}_failed", unknown=on_node and response.status_code >= 500)
+        code = _error_code(payload)
+        # A node operation Feishu Project refuses may answer 5xx with its own code (transition conditions not met: HTTP
+        # 500, 50006): that is a refusal, the node did not move. Only a 5xx without a code leaves the outcome unknown.
+        if response.status_code >= 500 and not (on_node and code not in (None, 0)):
             raise MeegoError(f"meego_{stage}_failed", unknown=True)
         if response.status_code == 429:
             # Too many requests: nothing was done, and Feishu Project will take it later.
             raise MeegoError("meego_unavailable")
-        code = _error_code(payload)
         if code == TOKEN_INVALID:
             with self._lock:
                 self._tokens.pop((self.base, self.plugin_id), None)
@@ -160,11 +290,16 @@ class MeegoClient:
             # Refused without Feishu Project's own code (a gateway, say): nothing says the request itself is wrong.
             raise MeegoError(f"meego_{stage}_failed")
         if response.status_code >= 400 or (code not in (None, 0)):
-            refusal = "permission" if code in NO_PERMISSION or (code == 50006 and any(word in _message(payload).lower() for word in _NO_RIGHT)) else "request"
+            message = _message(payload)
+            named = named_fields(_detail(payload))
+            if on_node:
+                assert code is not None
+                raise MeegoError(f"meego_{stage}_failed", refusal=_node_refusal(code, message), platform=code, fields=named)
+            refusal = "permission" if code in NO_PERMISSION or (code == 50006 and any(word in message.lower() for word in _NO_RIGHT)) else "request"
             # Another space, a wrong space key or no rights all read as no access, never as a service fault.
             if code in (10001, 30005, 1000052062, 1000052063, 1000050255):
-                raise MeegoError("meego_access_denied", refusal=refusal, platform=code)
-            raise MeegoError(f"meego_{stage}_failed", refusal=refusal, platform=code)
+                raise MeegoError("meego_access_denied", refusal=refusal, platform=code, fields=named)
+            raise MeegoError(f"meego_{stage}_failed", refusal=refusal, platform=code, fields=named)
         return payload
 
     def plugin_token(self) -> str:
@@ -199,7 +334,7 @@ class MeegoClient:
         """Plugin token used as this person, with reads strictly limited to what they may see."""
         return {"X-Plugin-Token": self.plugin_token(), "X-User-Key": user_key, "x-auth-mode": "1"}
 
-    def _post(self, path: str, body: dict, user_key: str, stage: str, *, timeout=TIMEOUT, idempotency: str | None = None) -> dict:
+    def _post(self, path: str, body: dict, user_key: str, stage: str, *, timeout=TIMEOUT, idempotency: str | None = None, on_node: bool = False) -> dict:
         headers = self.person_headers(user_key) if user_key else {"X-Plugin-Token": self.plugin_token()}
         headers["Content-Type"] = "application/json"
         if idempotency:
@@ -213,7 +348,7 @@ class MeegoClient:
             raise MeegoError("meego_unavailable") from None
         except httpx.HTTPError:
             raise MeegoError(f"meego_{stage}_failed", unknown=True) from None
-        return self._json(response, stage)
+        return self._json(response, stage, on_node=on_node)
 
     def exchange_code(self, code: str, *, allowed_statuses: tuple[str, ...] | None = None) -> MeegoUser:
         """Exchange a host auth code issued to this client's plugin for the person it names."""
@@ -264,7 +399,15 @@ class MeegoClient:
             raise MeegoError("meego_field_failed")
         return data
 
-    def work_item_files(self, user_key: str, item: WorkItemRef) -> dict:
+    def work_item_files(self, user_key: str, item: WorkItemRef, bound: Mapping[str, Mapping]) -> dict:
+        """The files this work item holds in the attachment fields the space bound, and a count of those in the others.
+
+        ``bound`` is the space's choice per field key: ``{"type_code", "reference"}``. The field decides what a file is,
+        so every file carries its field's key and name, the type and whether it is only compared against. Fields come in
+        ``bound``'s order, files in the field's. ``bound_field_keys`` are the bound fields this work item type still has
+        as attachment fields. ``others`` counts, without reading any, the files in attachment fields that are neither
+        bound nor PPAP's own, so a reviewer is told which fields nobody audited.
+        """
         payload = self._post(
             f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/query",
             {"work_item_ids": [int(item.work_item_id)]},
@@ -279,44 +422,73 @@ class MeegoClient:
             raise MeegoError("meego_work_item_not_found", refusal=_UNSEEN)
         if not isinstance(row.get("fields"), list):
             raise MeegoError("meego_work_item_failed")
-        # The package read and the upload target are the same field. Work-item values need not
-        # repeat its alias/name; never include unrelated business attachments or past reports.
-        source = self.material_field(user_key, item)
-        files = []
+        # Work-item values need not repeat a field's name; the type's definitions give it, and say which fields are
+        # attachments and which are PPAP's own.
+        definitions = {f["field_key"]: f for f in self.field_catalog(user_key, item.project_key, item.work_item_type_key) if f.get("field_type_key") == "multi_file" and not f.get("is_obsoleted")}
+        held: dict[str, list[dict]] = {}
         for field in row["fields"]:
-            if not source or not isinstance(field, dict) or field.get("field_key") != source or field.get("field_type_key") != "multi_file":
-                continue
-            for value in field.get("field_value") or []:
-                if isinstance(value, dict) and value.get("uid") and value.get("name"):
-                    files.append(
-                        {
-                            "uid": str(value["uid"]),
-                            "name": str(value["name"]),
-                            "size": str(value.get("size") or ""),
-                            "content_type": str(value.get("type") or ""),
-                            "field_key": str(field.get("field_key") or ""),
-                        }
-                    )
-        return {"name": str(row.get("name") or ""), "files": files, "attachment_field_keys": [source] if source else [], "ended": _ended(row.get("work_item_status"))}
+            if isinstance(field, dict) and field.get("field_key") in definitions and isinstance(field.get("field_value"), list):
+                held[field["field_key"]] = [value for value in field["field_value"] if isinstance(value, dict) and value.get("uid") and value.get("name")]
+        present = [key for key in bound if key in definitions]
+        files = [
+            {
+                "uid": str(value["uid"]),
+                "name": str(value["name"]),
+                "size": str(value.get("size") or ""),
+                "content_type": str(value.get("type") or ""),
+                "field_key": key,
+                "field_name": str(definitions[key].get("field_name") or ""),
+                "type_code": str(bound[key]["type_code"]),
+                "reference": bool(bound[key].get("reference")),
+            }
+            for key in present
+            for value in held.get(key, [])
+        ]
+        others = [{"field_key": key, "name": str(f.get("field_name") or ""), "count": len(held[key])} for key, f in definitions.items() if key not in bound and not own(f) and held.get(key)]
+        return {"name": str(row.get("name") or ""), "files": files, "bound_field_keys": present, "others": others, "ended": _ended(row.get("work_item_status"))}
 
-    def node_state(self, user_key: str, item: WorkItemRef, node_id: str) -> str | None:
-        """Where one node of a node-flow work item stands for this person: "unreached", "in_progress" or "done".
+    def workflow(self, user_key: str, item: WorkItemRef) -> dict | None:
+        """Where the nodes of a node-flow work item stand for this person, and how they connect.
 
         Read with 获取工作流详情 (/b/helpcenter/1p8d7djs/5hcmcl04, flow_type 0 for node flows) as the person, strictly
-        (``person_headers``); ``workflow_nodes[].status`` is 1 not started, 2 in progress, 3 done (NodeStatus,
-        /b/helpcenter/1p8d7djs/pue9fm91). The node is matched by its id or its state key, as the host's context may give
-        either. None whenever it cannot be told: no such node, no rights, the interface not answering or answering
-        otherwise. Nothing is held up by that.
+        (``person_headers``). ``nodes`` holds each node's ``id``, ``key`` (its state key, what node operations take),
+        ``name``, ``state`` ("unreached", "ongoing" or "done": ``status`` 1, 2, 3 of NodeStatus,
+        /b/helpcenter/1p8d7djs/pue9fm91), ``owners`` (user keys; a node not started yet carries them too) and
+        ``began_at`` / ``finished_at`` (aware times, None when it has none). ``connections`` are (source key, target
+        key) pairs, or None when the answer carries none that read. None altogether whenever the flow cannot be told: no
+        rights, the interface not answering or answering otherwise. Nothing is held up by that.
         """
         try:
             payload = self._post(f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}/workflow/query", {"flow_type": 0}, user_key, "workflow")
         except MeegoError:
             return None
-        data = payload.get("data")
-        nodes = data.get("workflow_nodes") if isinstance(data, dict) else None
-        found = [node for node in nodes if isinstance(node, dict) and node_id in (node.get("id"), node.get("state_key"))] if isinstance(nodes, list) else []
-        status = found[0].get("status") if len(found) == 1 else None
-        return _NODE_STATES.get(status) if isinstance(status, int) else None
+        return _flow(payload.get("data"))
+
+    def operate_node(self, user_key: str, item: WorkItemRef, node_key: str, action: str, *, reason: str | None = None, fields: Sequence[Mapping] | None = None, idempotency: str) -> dict:
+        """Complete ("confirm") or roll back ("rollback") one node as this person: /b/helpcenter/1p8d7djs/48ft4i1k.
+
+        ``node_key`` is the node's state key. A rollback needs ``reason`` (20005 without it), which only the work item's
+        activity log shows. ``fields`` are written in the same call, each ``{"field_key", "field_value"}`` as
+        ``set_fields`` takes them; Feishu Project writes them before it judges the node, so a refused completion may
+        have written them, and one field this person may not edit refuses the whole call, the node not moving.
+
+        Returns the answer's ``data``. Raises ``MeegoError``: with ``refusal`` when Feishu Project answered that it did
+        not do it ("conditions": the node's transition conditions are not met; "required": a required field is empty;
+        "permission"; "node_state": the node is not where the action needs it; "intercepted": another plugin stopped it;
+        "other"), ``platform`` its code and ``fields`` the fields it named; with ``unknown`` only when nothing tells
+        whether it happened (no answer in time, or a 5xx without Feishu Project's own code), which is read back with
+        ``workflow`` and never sent again blindly.
+        """
+        if action not in ("confirm", "rollback") or (action == "rollback" and not (reason or "").strip()) or not _safe_segment(node_key):
+            raise ValueError("invalid_node_operation")
+        body: dict = {"action": action}
+        if action == "rollback":
+            body["rollback_reason"] = reason
+        if fields:
+            body["fields"] = _pairs(fields)
+        path = f"/open_api/{item.project_key}/workflow/{item.work_item_type_key}/{item.work_item_id}/node/{node_key}/operate"
+        data = self._post(path, body, user_key, "node", idempotency=idempotency, on_node=True).get("data")
+        return data if isinstance(data, dict) else {}
 
     def download(self, user_key: str, item: WorkItemRef, uid: str) -> bytes:
         headers = {**self.person_headers(user_key), "Content-Type": "application/json"}
@@ -355,8 +527,9 @@ class MeegoClient:
     def update_field_options(self, user_key: str, project_key: str, type_key: str, field_key: str, changes: list[dict], idempotency: str) -> None:
         """Add or rename options of a select field: /b/helpcenter/1p8d7djs/tcu33puw (action 0 adds, 1 renames keeping the ID).
 
-        Never sends ``authorized_roles``: the field's permission is the space administrator's, set in 字段管理, and an
-        update without it kept that permission (demo space, 2026-12-11).
+        Never sends ``authorized_roles``: the field's permission is the space administrator's, set in 字段管理. On the demo
+        space (2026-12-11) roles set through the OpenAPI stayed after adding an option without it; a permission set in
+        字段管理 and a rename (action 1) were not tested separately.
         """
         self._put(f"/open_api/{project_key}/field/{type_key}", {"field_key": field_key, "field_value": changes}, user_key, "field_options", idempotency=idempotency)
 
@@ -379,17 +552,50 @@ class MeegoClient:
             value = value.get("value")
         return str(value) if value not in (None, "") else None
 
-    def set_field(self, user_key: str, item: WorkItemRef, field_key: str, option: tuple[str, str] | None, idempotency: str) -> None:
-        """Set a single-select field to an option (label, id), or clear it with None."""
-        # Verified on a real space: a bare option id is rejected (20006 "field is illegal"); the option object is accepted.
-        value = {"label": option[0], "value": option[1]} if option else None
+    def field_values(self, user_key: str, item: WorkItemRef, field_keys: Sequence[str]) -> dict[str, object]:
+        """What the named fields of this work item hold now, as Feishu Project returns each; None for one that holds nothing."""
+        payload = self._post(f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/query", {"work_item_ids": [int(item.work_item_id)], "fields": list(field_keys)}, user_key, "work_item")
+        rows = payload.get("data") or []
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+            raise MeegoError("meego_work_item_not_found", refusal=_UNSEEN)
+        read = {field.get("field_key"): field.get("field_value") for field in rows[0].get("fields") or [] if isinstance(field, dict)}
+        return {key: read.get(key) for key in field_keys}
+
+    def set_fields(self, user_key: str, item: WorkItemRef, values: Sequence[Mapping], idempotency: str) -> None:
+        """Write several fields of this work item in one call: /b/helpcenter/1p8d7djs/3e73r2k5 (``update_fields``).
+
+        Each value is ``{"field_key", "field_value"}`` in the field's own format (/b/helpcenter/1p8d7djs/1tj6ggll): a
+        single select or radio takes ``{"label", "value"}`` (a bare option id is refused, 20006 "field is illegal"), a
+        date a millisecond timestamp, text a string; None empties a field, an attachment field too (``[]`` is refused
+        with 20006). One field this person may not edit refuses the whole call. A value wrapped one level too deep is
+        answered 200 and not written (demo space, 2026-12-11): what was written is read back, never assumed.
+        """
         self._put(
             f"/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}",
-            {"update_fields": [{"field_key": field_key, "field_value": value}]},
+            {"update_fields": _pairs(values)},
             user_key,
             "field_update",
             idempotency=idempotency,
         )
+
+    def set_field(self, user_key: str, item: WorkItemRef, field_key: str, option: tuple[str, str] | None, idempotency: str) -> None:
+        """Set a single-select field to an option (label, id), or clear it with None."""
+        self.set_fields(user_key, item, [{"field_key": field_key, "field_value": {"label": option[0], "value": option[1]} if option else None}], idempotency)
+
+    def upload_file(self, user_key: str, item: WorkItemRef, field_key: str, name: str, data: bytes, content_type: str) -> None:
+        """Append one file to an attachment field of this work item (multipart ``file`` + ``field_key``).
+
+        Feishu Project takes no idempotency key here: an unknown outcome is settled by reading the field for a file of
+        this name, and a file is never sent again while that is not known.
+        """
+        url = f"{self.base}/open_api/{item.project_key}/work_item/{item.work_item_type_key}/{item.work_item_id}/file/upload"
+        try:
+            response = self.http.post(url, headers=self.person_headers(user_key), data={"field_key": field_key}, files={"file": (name, data, content_type)}, timeout=UPLOAD_TIMEOUT)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise MeegoError("meego_unavailable") from None
+        except httpx.HTTPError:
+            raise MeegoError("meego_upload_failed", unknown=True) from None
+        self._json(response, "upload")
 
     def field_markdown(self, user_key: str, item: WorkItemRef, field_key: str) -> str:
         """A rich-text field as Markdown, or its plain text when Feishu Project gives no Markdown; empty when it holds nothing."""
@@ -416,19 +622,6 @@ class MeegoClient:
             "field_update",
             idempotency=idempotency,
         )
-
-    def material_field(self, user_key: str, item: WorkItemRef) -> str | None:
-        """The attachment field that holds the PPAP package: the one with the material alias or name,
-        else the only attachment field no PPAP role claims. None when the space has no clear one."""
-        fields = self.field_catalog(user_key, item.project_key, item.work_item_type_key)
-        chosen, conflict = MATERIAL.resolve(fields)
-        if chosen:
-            return str(chosen["field_key"])
-        if conflict:
-            return None
-        # Older spaces may use a single generic attachment in the absence of a dedicated material field.
-        generic = [f for f in fields if f.get("field_type_key") == "multi_file" and not f.get("is_obsoleted") and not any(s.matches(f) for s in RESERVED)]
-        return str(generic[0]["field_key"]) if len(generic) == 1 else None
 
     def _comment_object(self, item: WorkItemRef) -> dict:
         return {"type": "WORKITEM", "work_item_type_key": item.work_item_type_key, "work_item_id": item.work_item_id}

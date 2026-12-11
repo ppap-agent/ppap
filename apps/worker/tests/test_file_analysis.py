@@ -493,3 +493,94 @@ def test_an_unavailable_model_is_a_safe_recognition_failure(code, notice) -> Non
 
     result = analyze_file("控制计划.xlsx", workbook_bytes(("客户", "甲客户")), [rule("customer-rule", ["甲客户"])], ai=NoModel({}), customer_preference="甲客户")
     assert (result["matched_rule_id"], result["matching_status"], result["notices"]) == (None, "failed", [notice])
+
+
+class CoverFactsOnly(MetadataAI):
+    """Answers the cover facts and records every model read asked of it."""
+
+    def __init__(self, metadata: dict) -> None:
+        super().__init__(metadata, classification="过程流程图")
+        self.operations: list[str] = []
+
+    def __call__(self, operation: str, **kwargs) -> AIResult:
+        self.operations.append(operation)
+        return super().__call__(operation, **kwargs)
+
+
+def test_a_declared_type_is_audited_as_declared_whatever_the_file_looks_like() -> None:
+    # The name and the content both say control plan; the caller's column says warrant, and the model would say flow chart.
+    ai = CoverFactsOnly({"customer": "甲客户", "part_number": "P-204", "part": "外壳"})
+    result = analyze_file(
+        "控制计划.xlsx",
+        workbook_bytes(("文件类型", "控制计划"), ("零件号", "P-204")),
+        [rule("uaes-psw", ["UAES"], "零件提交保证书", rule_profile="v4")],
+        ai=ai,
+        customer_preference="UAES",
+        declared_type="T17",
+    )
+
+    assert ai.operations == ["document_metadata_extraction"]
+    assert (result["matching_status"], result["matched_rule_id"], result["document_type"], result["notices"]) == ("matched", "uaes-psw", "零件提交保证书", [])
+    assert result["metadata"] == {"customer": "甲客户", "model": None, "project": None, "part": "外壳", "part_number": "P-204"}
+
+
+@pytest.mark.parametrize("kind", ["图纸", "E12", "E11A"])
+def test_a_declared_comparison_file_keeps_its_declared_kind(kind) -> None:
+    ai = CoverFactsOnly({"part_number": "P-204"})
+    result = analyze_file("A40-rev3.xlsx", workbook_bytes(("零件号", "P-204")), [], ai=ai, customer_preference="UAES", reference_only=True, declared_type=kind)
+
+    assert ai.operations == ["document_metadata_extraction"]
+    assert (result["matching_status"], result["matched_rule_id"], result["document_type"], result["notices"]) == ("reference", None, kind, [])
+    assert result["metadata"]["part_number"] == "P-204"
+
+
+@pytest.mark.parametrize(
+    "content,ai,notice",
+    [
+        (b"damaged workbook", MetadataAI({}), "document_text_unavailable"),
+        (workbook_bytes(), MetadataAI({}), "empty_document_text"),
+        (workbook_bytes(("零件号", "P-204")), UnavailableAI("document_metadata_extraction"), "metadata_extraction_failed"),
+    ],
+    ids=["damaged", "empty", "model"],
+)
+def test_a_declared_comparison_file_that_cannot_be_read_stays_a_comparison_file(content, ai, notice) -> None:
+    result = analyze_file("图纸.xlsx", content, [], ai=ai, customer_preference="UAES", reference_only=True, declared_type="图纸")
+
+    assert (result["matching_status"], result["document_type"], result["notices"]) == ("reference", "图纸", [notice])
+
+
+def test_a_declared_drawing_handed_in_as_a_picture_is_a_comparison_file_without_a_model_call() -> None:
+    from PIL import Image
+
+    content = BytesIO()
+    Image.new("RGB", (40, 30), "white").save(content, format="JPEG")
+    ai = CoverFactsOnly({})
+
+    result = analyze_file("图纸.jpg", content.getvalue(), [], ai=ai, customer_preference="UAES", reference_only=True, declared_type="图纸")
+
+    assert (result["matching_status"], result["document_type"], result["notices"]) == ("reference", "图纸", ["empty_document_text"])
+    assert ai.operations == []
+
+
+@pytest.mark.parametrize(
+    "content,ai,notice",
+    [
+        (b"damaged workbook", MetadataAI({}), "document_text_unavailable"),
+        (workbook_bytes(), MetadataAI({}), "empty_document_text"),
+    ],
+    ids=["damaged", "scan"],
+)
+def test_a_declared_file_to_audit_whose_text_cannot_be_read_is_still_audited_as_declared(content, ai, notice) -> None:
+    # A scan has no text here; the audit transcribes it. The notice says which facts recognition did not get.
+    result = analyze_file("保证书.xlsx", content, [rule("uaes-psw", ["UAES"], "零件提交保证书", rule_profile="v4")], ai=ai, customer_preference="UAES", declared_type="T17")
+
+    assert (result["matching_status"], result["matched_rule_id"], result["document_type"], result["notices"]) == ("matched", "uaes-psw", "零件提交保证书", [notice])
+    assert set(result["metadata"].values()) == {None}
+
+
+def test_a_declared_file_to_audit_whose_cover_facts_the_model_did_not_give_fails_to_be_tried_again() -> None:
+    # The file has text; the model not answering is no scan, and the file does not go on without its cover facts.
+    ai = UnavailableAI("document_metadata_extraction")
+    result = analyze_file("保证书.xlsx", workbook_bytes(("零件号", "P-204")), [rule("uaes-psw", ["UAES"], "零件提交保证书", rule_profile="v4")], ai=ai, customer_preference="UAES", declared_type="T17")
+
+    assert (result["matching_status"], result["matched_rule_id"], result["document_type"], result["notices"]) == ("failed", None, "零件提交保证书", ["metadata_extraction_failed"])

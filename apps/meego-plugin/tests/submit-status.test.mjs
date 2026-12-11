@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { duration, moving, shownRows, tagColor, UNCONFIRMED, view } from '../src/features/ppap_node/status.ts';
+import { duration, glance, moving, shownRows, tagColor, UNCONFIRMED, view } from '../src/features/ppap_node/status.ts';
 
 const round = { id: 'r', number: 2, state: 'completed', outcome: 'complete', supplier_items: 3, check_items: 0, settled: true };
 const submission = (state, extra = {}) => ({ request_id: 'q', state, reason_code: null, reason: null, submitted_at: '2026-12-10T00:00:00Z', submitted_by: '张三', ...extra });
@@ -8,20 +8,33 @@ const summary = extra => ({
   configured: true, materials: { count: 3 }, submission: null, round: null, field_conclusion: null, field_conclusion_color: null,
   can_submit: true, block: null, node: null, work_item: null, writeback: null, estimate: null, ...extra,
 });
-const words = { node_done: '本节点已完成，资料已交给 SQE 审批。', meego_space_not_configured: '空间管理员还没有为这类工作项设置 PPAP 预审，请联系空间管理员。' };
+const words = { node_done: '本节点已完成。', meego_space_not_configured: '空间管理员还没有为这类工作项设置 PPAP 预审，请联系空间管理员。' };
 const reason = (code, message) => message || words[code] || '';
 const show = (value, options = {}) => view(value, { reason, ...options });
 const blocked = code => ({ can_submit: false, block: { code, message: null } });
-const NOT_STARTED = '本节点还没开始，现在上传的文件不会保存。等节点开始后再上传资料、提交预审。';
-const NOT_MET = '第 2 轮需修改 3 处，改好后更新「PPAP 资料」，再提交预审。';
-const SET_BY_A_PERSON = '结论为不符合，原因见评论和「PPAP 审核意见」，改好后更新「PPAP 资料」，再提交预审。';
+// PPAP's own sentence for a node not yet started, shown as it comes.
+const NOT_STARTED = '本节点还没开始，现在上传的文件不会保存。等节点开始后再上传文件、提交。';
+const NOT_MET = '第 2 轮需修改 3 处，改好后在对应的栏里换上新文件，再点「提交」。';
+const SET_BY_A_PERSON = '结论为不符合，原因见评论和「PPAP 审核意见」，改好后再点「提交」。';
+const CHANGED = '文件改过，请重新提交，通过后才能递交。';
+const REOPENED = '本节点被退回，上一轮的结论已作废，请重新提交。';
+const EMPTY = '表单里还没有要审核的文件，上传后再点「提交」。';
+const handin = (state, reason = null) => ({ state, reason, node: { key: 'state_supply', name: 'PPAP资料递交' } });
+const returned = { items: [{ field_name: '17.5 供应商零件追溯说明', file: 'TRACE.pdf', words: '请补上文字说明' }] };
 
 test('each state is one sentence with at most one action, first match wins', () => {
-  const primary = (label, disabled = false) => ({ label, primary: true, disabled });
-  const secondary = (label, disabled = false) => ({ label, primary: false, disabled });
+  const primary = (disabled = false) => ({ label: '提交', primary: true, disabled });
+  const secondary = (disabled = false) => ({ label: '提交', primary: false, disabled });
   const cases = [
-    ['node done', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '符合', round }), '本节点已完成。', null, '符合'],
-    ['node done by block', summary({ ...blocked('node_done'), field_conclusion: '符合', round }), '本节点已完成。', null, '符合'],
+    ['node done without a round', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '符合' }), '本节点已完成。', null, '符合'],
+    ['handed in', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '符合', round, handin: handin('done') }), '已递交。', null, '符合'],
+    ['handed in, node done by block', summary({ ...blocked('node_done'), field_conclusion: '符合', round }), '已递交。', null, '符合'],
+    ['handed in, the node not readable', summary({ field_conclusion: '符合', round, handin: handin('done') }), '已递交。', null, '符合'],
+    // The supplier is told how many items wait for SQE, never what they say.
+    ['handed in, items waiting for SQE', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '待审核', round, review: { pending: 2, decision: null, state: null } }), '已递交，有 2 项待 SQE 判断。', null, '待审核'],
+    ['handed in, the count from the round', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '待审核', round: { ...round, check_items: 1 } }), '已递交，有 1 项待 SQE 判断。', null, '待审核'],
+    ['handed in, SQE confirmed', summary({ node: { id: 'n', state: 'done' }, field_conclusion: '待审核', round, review: { pending: 2, decision: 'conditional', state: 'done' } }), '已递交。SQE 的评审结果：条件认可。', null, '待审核'],
+    ['handed in, files changed since', summary({ node: { id: 'n', state: 'done' }, round, voided: { cause: 'materials' }, review: { pending: 2, decision: null, state: null } }), '已递交。递交之后文件改过，结论已作废，SQE 确认时只能退回。', null, null],
     ['work item ended', summary({ work_item: { ended: true }, field_conclusion: '不符合', round }), '工作项已结束。', null, '不符合'],
     ['blocked', summary(blocked('meego_space_not_configured')), words.meego_space_not_configured, null, null],
     // The node has not started: PPAP's sentence, no button, whatever an earlier round left.
@@ -36,43 +49,111 @@ test('each state is one sentence with at most one action, first match wins', () 
     ['running, files unknown', summary({ round: { ...round, state: 'running' }, materials: null }), '正在审核，结果出来后列在这里。', null, null],
     ['putting the result together', summary({ round: { ...round, settled: false }, field_conclusion: '不符合' }), '正在审核 3 份文件，结果出来后列在这里。', null, null],
     ['waiting', summary({ round, submission: submission('waiting'), materials: { count: 3, changed: true } }), '已提交，等待空间管理员批准后开始审核。', null, null],
-    ['refused', summary({ submission: submission('blocked', { reason: '企业的 PPAP 点数不足，请联系空间管理员。' }) }), '企业的 PPAP 点数不足，请联系空间管理员。', secondary('重新提交预审'), null],
+    ['refused', summary({ submission: submission('blocked', { reason: '企业的 PPAP 点数不足，请联系空间管理员。' }) }), '企业的 PPAP 点数不足，请联系空间管理员。', secondary(), null],
+    ['refused without a reason', summary({ submission: submission('blocked') }), '这次提交没有开始审核，请重新提交。', secondary(), null],
     ['still being written', summary({ round, writeback: 'pending', field_conclusion: '不符合' }), '正在审核 3 份文件，结果出来后列在这里。', null, null],
     ['not written', summary({ round, writeback: 'failed', field_conclusion: '不符合' }), '结果还没写进工作项，请联系空间管理员。', null, null],
-    ['not written, files changed since', summary({ round, writeback: 'failed', materials: { count: 4, changed: true } }), '资料改过，重新提交预审后才能完成本节点。', primary('重新提交预审'), null],
-    ['incomplete', summary({ round: { ...round, outcome: 'incomplete' } }), '第 2 轮没有审完，请重新提交预审。', primary('重新提交预审'), null],
-    ['failed', summary({ round: { ...round, state: 'failed' } }), '第 2 轮没有审完，请重新提交预审。', primary('重新提交预审'), null],
-    ['changed after the round', summary({ round, materials: { count: 4, changed: true }, field_conclusion: '符合' }), '资料改过，重新提交预审后才能完成本节点。', primary('重新提交预审'), null],
-    ['changed after the submission', summary({ round, submission: submission('waiting'), materials: { count: 4, submission_changed: true } }), '资料改过，重新提交预审后才能完成本节点。', primary('重新提交预审'), null],
-    ['field of earlier files', summary({ round, field_conclusion: '人工放行', field_stale: true }), '资料改过，重新提交预审后才能完成本节点。', primary('重新提交预审'), null],
-    ['not met', summary({ round, field_conclusion: '不符合' }), NOT_MET, secondary('重新提交预审'), '不符合'],
-    ['met', summary({ round, field_conclusion: '符合' }), '可以完成本节点。', null, '符合'],
-    ['for SQE', summary({ round, field_conclusion: '待审核' }), '可以完成本节点。', null, '待审核'],
-    ['for SQE, with items SQE checks', summary({ round: { ...round, check_items: 2 }, field_conclusion: '待审核' }), '可以完成本节点。另有 2 项由 SQE 在审批时核对。', null, '待审核'],
-    ['met, items SQE checks are not said', summary({ round: { ...round, check_items: 2 }, field_conclusion: '符合' }), '可以完成本节点。', null, '符合'],
-    ['released', summary({ round, field_conclusion: '人工放行' }), '可以完成本节点。', null, '人工放行'],
-    ['not met, set by a person without items', summary({ round: { ...round, supplier_items: 0 }, field_conclusion: '不符合' }), SET_BY_A_PERSON, secondary('重新提交预审'), '不符合'],
-    ['not met, no round counted', summary({ round: { ...round, supplier_items: null }, field_conclusion: '不符合' }), SET_BY_A_PERSON, secondary('重新提交预审'), '不符合'],
-    ['not met, no round at all', summary({ field_conclusion: '不符合' }), SET_BY_A_PERSON, secondary('重新提交预审'), '不符合'],
-    ['not met, files taken out to replace them', summary({ round, field_conclusion: '不符合', materials: { count: 0 }, ...blocked('materials_empty') }), NOT_MET, secondary('重新提交预审', true), '不符合'],
-    ['no files', summary({ materials: { count: 0 }, ...blocked('materials_empty') }), '把应交文件上传到「PPAP 资料」，再提交预审。', primary('提交预审', true), null],
-    ['changed to no files', summary({ round, materials: { count: 0, changed: true }, ...blocked('materials_empty') }), '把应交文件上传到「PPAP 资料」，再提交预审。', primary('提交预审', true), null],
-    ['written, its conclusion empty (option missing, or cleared)', summary({ round, writeback: 'done' }), '将审核「PPAP 资料」里的 3 份文件。', primary('重新提交预审'), null],
-    ['first time', summary({}), '将审核「PPAP 资料」里的 3 份文件。', primary('提交预审'), null],
+    ['not written, files changed since', summary({ round, writeback: 'failed', materials: { count: 4, changed: true } }), CHANGED, primary(), null],
+    ['incomplete', summary({ round: { ...round, outcome: 'incomplete' } }), '第 2 轮没有审完，请重新提交。', primary(), null],
+    ['failed', summary({ round: { ...round, state: 'failed' } }), '第 2 轮没有审完，请重新提交。', primary(), null],
+    ['changed after the round', summary({ round, materials: { count: 4, changed: true }, field_conclusion: '符合' }), CHANGED, primary(), null],
+    ['changed after the submission', summary({ round, submission: submission('waiting'), materials: { count: 4, submission_changed: true } }), CHANGED, primary(), null],
+    ['field of earlier files', summary({ round, field_conclusion: '人工放行', field_stale: true }), CHANGED, primary(), null],
+    ['voided by changed files', summary({ round, voided: { cause: 'materials' } }), CHANGED, primary(), null],
+    // Sent back from the review node's control: the count; the items are listed below the line.
+    ['sent back by SQE', summary({ round, voided: { cause: 'returned' }, returned, handin: handin('done') }), 'SQE 退回了 1 项，改好后再点「提交」。', primary(), null],
+    ['sent back, files being replaced', summary({ round, voided: { cause: 'returned' }, returned, materials: { count: 0, changed: true }, ...blocked('materials_empty') }), 'SQE 退回了 1 项，改好后再点「提交」。', primary(true), null],
+    // Reopened by the customer's own switch or by hand: no items, only that it must be submitted again.
+    ['reopened by other means', summary({ round, voided: { cause: 'reopened' }, returned: null, handin: handin('done') }), REOPENED, primary(), null],
+    ['not met', summary({ round, field_conclusion: '不符合' }), NOT_MET, secondary(), '不符合'],
+    ['passed, the node still to complete', summary({ round, field_conclusion: '符合', can_complete: true }), '预审已通过，本节点还没完成。点「提交」完成本节点，不会重新审核。', primary(), '符合'],
+    ['passed, a required field empty', summary({ round, field_conclusion: '待审核', can_complete: true, handin: handin('refused', { code: 'required', message: '必填的「2.1 工程更改附件」还没填' }) }),
+      '预审已通过，但本节点还没完成：必填的「2.1 工程更改附件」还没填。补好后再点「提交」，只完成本节点，不会重新审核。', primary(), '待审核'],
+    ['passed, no permission to complete', summary({ round, field_conclusion: '符合', can_complete: true, handin: handin('refused', { code: 'permission', message: null }) }),
+      '预审已通过，但本节点还没完成：你没有完成本节点的权限。请本节点的负责人点「提交」，不会重新审核。', primary(), '符合'],
+    // 「提交」 then only completes the node, whatever else holds a new submission up.
+    ['passed, completing is not submitting', summary({ round, field_conclusion: '符合', can_complete: true, can_submit: false }), '预审已通过，本节点还没完成。点「提交」完成本节点，不会重新审核。', primary(), '符合'],
+    ['released, the node still to complete', summary({ round, field_conclusion: '人工放行', can_complete: true, handin: handin('refused', { code: 'required', message: '「2. 工程更改」还没填。' }) }),
+      '已放行，但本节点还没完成：「2. 工程更改」还没填。补好后再点「提交」，只完成本节点，不会重新审核。', primary(), '人工放行'],
+    ['passed, completing the node', summary({ round, field_conclusion: '符合', handin: handin('unknown') }), '预审已通过，正在完成本节点。', null, '符合'],
+    ['passed, nothing known of the node', summary({ round, field_conclusion: '符合' }), '预审已通过，可以完成本节点。', null, '符合'],
+    ['for SQE, nothing known of the node', summary({ round: { ...round, check_items: 2 }, field_conclusion: '待审核' }), '预审已通过，可以完成本节点。有 2 项待 SQE 判断。', null, '待审核'],
+    ['released by hand', summary({ round, field_conclusion: '人工放行' }), '已放行，可以完成本节点。', null, '人工放行'],
+    ['not met, set by a person without items', summary({ round: { ...round, supplier_items: 0 }, field_conclusion: '不符合' }), SET_BY_A_PERSON, secondary(), '不符合'],
+    ['not met, no round counted', summary({ round: { ...round, supplier_items: null }, field_conclusion: '不符合' }), SET_BY_A_PERSON, secondary(), '不符合'],
+    ['not met, no round at all', summary({ field_conclusion: '不符合' }), SET_BY_A_PERSON, secondary(), '不符合'],
+    ['not met, files taken out to replace them', summary({ round, field_conclusion: '不符合', materials: { count: 0 }, ...blocked('materials_empty') }), NOT_MET, secondary(true), '不符合'],
+    ['no files', summary({ materials: { count: 0 }, ...blocked('materials_empty') }), EMPTY, primary(true), null],
+    ['changed to no files', summary({ round, materials: { count: 0, changed: true }, ...blocked('materials_empty') }), EMPTY, primary(true), null],
+    ['written, its conclusion empty (option missing, or cleared)', summary({ round, writeback: 'done' }), '将审核 3 份文件。', primary(), null],
+    ['first time', summary({}), '将审核 3 份文件。', primary(), null],
+    ['first time, with files only compared against', summary({ materials: { count: 20, references: 2 } }), '将审核 20 份文件，另有 2 份只用来比对。', primary(), null],
   ];
   for (const [name, value, text, action, tag] of cases) {
     const shown = show(value);
     assert.equal(shown.text, text, name);
     assert.deepEqual(shown.action, action, name);
     assert.equal(shown.tag?.text ?? null, tag, name);
+    for (const old of ['PPAP 资料', '提交预审', '应交']) assert.ok(!shown.text.includes(old) && !(shown.action?.label ?? '').includes(old), `${name}: ${old}`);
   }
 });
 
-test('only states 2, 10 and 11 show the field, never a round conclusion; colours follow the urgency', () => {
+test('what SQE sent back is listed only when the control sent it back; 「放行」 only for the review node\'s owner', () => {
+  assert.equal(show(summary({ round, voided: { cause: 'returned' }, returned })).returned, true);
+  assert.equal(show(summary({ round, voided: { cause: 'reopened' }, returned: null })).returned, false);
+  assert.equal(show(summary({ round, voided: { cause: 'materials' } })).returned, false);
+  assert.equal(show(summary({ round, field_conclusion: '不符合' })).returned, false);
+  // The supplier's summary says nothing of letting the round through.
+  assert.equal(show(summary({ round, field_conclusion: '不符合' })).release, false);
+  assert.equal(show(summary({ round, field_conclusion: '不符合', can_release: false })).release, false);
+  assert.equal(show(summary({ round, field_conclusion: '不符合', can_release: true })).release, true);
+  // Not while a newer submission is on its way, whatever the summary still allows for the round before it.
+  assert.equal(show(summary({ round, field_conclusion: '不符合', can_release: true, submission: submission('preparing') })).release, false);
+  assert.equal(show(summary({ round, field_conclusion: '符合', can_release: true })).release, false);
+});
+
+test('whoever only reads sees the conclusion, the counts and where the round stands, never an action', () => {
+  const done = { handin: handin('done') };
+  const cases = [
+    ['nothing yet', summary({ mode: 'readonly' }), '还没有提交过。', null],
+    // The sentence about uploading and submitting is for the node the files are submitted from, not for a reader.
+    ['node not started', summary({ can_submit: false, block: { code: 'node_not_started', message: NOT_STARTED } }), '本节点还没开始。', null],
+    ['node not started, a round to fix', summary({ can_submit: false, block: { code: 'node_not_started', message: NOT_STARTED }, round, field_conclusion: '不符合', review: { pending: 2, decision: null, state: null } }),
+      '本节点还没开始。第 2 轮需修改 3 处，有 2 项待 SQE 判断。预审没过，资料还在供应商手里。', '不符合'],
+    ['node not started, auditing', summary({ can_submit: false, block: { code: 'node_not_started', message: NOT_STARTED }, submission: submission('accepted'), round: { ...round, state: 'running' } }), '本节点还没开始。第 2 轮正在审核。', null],
+    ['not set up', summary(blocked('meego_space_not_configured')), words.meego_space_not_configured, null],
+    ['auditing', summary({ submission: submission('accepted'), round: { ...round, state: 'running' } }), '第 2 轮正在审核。', null],
+    ['waiting for approval', summary({ submission: submission('waiting') }), '已提交，等待空间管理员批准后开始审核。', null],
+    ['not finished', summary({ round: { ...round, outcome: 'incomplete' } }), '第 2 轮没有审完，等供应商重新提交。', null],
+    ['not met', summary({ round: { ...round, check_items: 2 }, field_conclusion: '不符合' }), '第 2 轮需修改 3 处，有 2 项待 SQE 判断。预审没过，资料还在供应商手里。', '不符合'],
+    ['handed in', summary({ round: { ...round, supplier_items: 0 }, field_conclusion: '待审核', review: { pending: 1, decision: null, state: null }, ...done }), '第 2 轮有 1 项待 SQE 判断。已递交，等评审节点的负责人确认。', '待审核'],
+    ['handed in, nothing to judge', summary({ round: { ...round, supplier_items: 0 }, field_conclusion: '符合', ...done }), '第 2 轮：已递交，等评审节点的负责人确认。', '符合'],
+    ['released', summary({ round, field_conclusion: '人工放行', review: { pending: 5, decision: null, state: null }, ...done }), '第 2 轮有 5 项待 SQE 判断。已递交，等评审节点的负责人确认。', '人工放行'],
+    ['passed, not handed in', summary({ round: { ...round, supplier_items: 0 }, field_conclusion: '符合', handin: handin('refused') }), '第 2 轮：预审已通过，递交节点还没完成。', '符合'],
+    ['confirmed', summary({ round, field_conclusion: '待审核', review: { pending: 1, decision: 'approved', state: 'done' }, ...done }), '第 2 轮：SQE 已确认，完全认可。', '待审核'],
+    ['confirmed, the review node not completed', summary({ round, field_conclusion: '待审核', review: { pending: 1, decision: 'conditional', state: 'node_pending' }, ...done }), '第 2 轮：SQE 已表态（条件认可），评审节点还没完成。', '待审核'],
+    ['sent back', summary({ round, voided: { cause: 'returned' }, review: { pending: 1, decision: 'rejected', state: 'returned' }, ...done }), '第 2 轮：SQE 已退回，等供应商重新提交。', null],
+    ['reopened', summary({ round, voided: { cause: 'reopened' }, ...done }), '第 2 轮：递交节点被退回，等供应商重新提交。', null],
+    ['changed after the hand-in', summary({ round, voided: { cause: 'materials' }, ...done }), '第 2 轮：递交之后文件改过，结论已作废，等评审节点的负责人退回。', null],
+    ['ended', summary({ round, field_conclusion: '符合', work_item: { ended: true } }), '工作项已结束。', '符合'],
+  ];
+  for (const [name, value, text, tag] of cases) {
+    const shown = glance(value, reason);
+    assert.equal(shown.text, text, name);
+    assert.equal(shown.action, null, name);
+    assert.equal(shown.tag?.text ?? null, tag, name);
+    assert.equal(shown.returned || shown.release, false, name);
+  }
+});
+
+test('a conclusion that no longer stands or is not written yet is not shown; colours follow the urgency', () => {
   assert.equal(show(summary({ round, field_conclusion: '不符合', materials: { count: 3, changed: true } })).tag, null);
   assert.equal(show(summary({ round: { ...round, settled: false }, field_conclusion: '符合' })).tag, null);
   assert.equal(show(summary({ round, submission: submission('waiting'), field_conclusion: '不符合' })).tag, null);
   assert.equal(show(summary({ round: { ...round, outcome: 'incomplete' } })).tone, 'warning');
+  assert.equal(show(summary({ round, voided: { cause: 'returned' }, returned })).tone, 'warning');
+  assert.equal(show(summary({ round, voided: { cause: 'reopened' } })).tone, 'warning');
+  assert.equal(show(summary({ round, field_conclusion: '符合', handin: handin('unknown') })).spinning, true);
   assert.equal(show(summary({ submission: submission('blocked', { reason: 'x' }) })).tone, 'danger');
   assert.equal(show(summary({ submission: submission('preparing') })).spinning, true);
   // A refused submission offers to submit again only when that is possible now.
@@ -84,9 +165,11 @@ test('an unknown receipt asks to click again and keeps the action', () => {
   const shown = show(summary({ round, field_conclusion: '不符合' }), { unconfirmed: true });
   assert.equal(shown.text, UNCONFIRMED);
   assert.equal(shown.tone, 'warning');
-  assert.deepEqual(shown.action, { label: '重新提交预审', primary: false, disabled: false });
+  assert.deepEqual(shown.action, { label: '提交', primary: false, disabled: false });
   assert.equal(shown.tag.text, '不符合');
-  assert.deepEqual(show(summary({}), { unconfirmed: true }).action, { label: '提交预审', primary: true, disabled: false });
+  assert.deepEqual(show(summary({}), { unconfirmed: true }).action, { label: '提交', primary: true, disabled: false });
+  // A lost receipt of a click that only completes the node keeps that click.
+  assert.deepEqual(show(summary({ round, field_conclusion: '符合', can_complete: true }), { unconfirmed: true }).action, { label: '提交', primary: true, disabled: false });
 });
 
 test('the tag takes the option colour Feishu Project keeps', () => {
@@ -122,14 +205,22 @@ test('the control keeps reading while something will change without the person',
     [summary({ round, submission: submission('blocked') }), false],
     [summary({ round, writeback: 'pending' }), true],
     [summary({ round, writeback: 'failed' }), false],
+    // Completing the node was asked for and nothing is known of it yet.
+    [summary({ round, handin: { state: 'unknown', reason: null, node: null } }), true],
+    [summary({ round, handin: { state: 'refused', reason: null, node: null } }), false],
+    [summary({ round, handin: { state: 'done', reason: null, node: null } }), false],
   ];
-  for (const [value, expected] of cases) assert.equal(moving(value), expected, JSON.stringify([value.submission, value.round, value.writeback]));
+  for (const [value, expected] of cases) assert.equal(moving(value), expected, JSON.stringify([value.submission, value.round, value.writeback, value.handin]));
 });
 
 test('each state draws the round\'s items or not; only a round to fix opens them', () => {
   const kept = { items_round: 'r', writeback: 'done' };
   const cases = [
-    ['node done', summary({ ...kept, round, node: { id: 'n', state: 'done' }, field_conclusion: '符合' }), 'collapsed'],
+    ['handed in', summary({ ...kept, round, node: { id: 'n', state: 'done' }, field_conclusion: '符合' }), 'collapsed'],
+    ['sent back', summary({ ...kept, round, voided: { cause: 'returned' }, returned }), 'collapsed'],
+    ['reopened', summary({ ...kept, round, voided: { cause: 'reopened' } }), 'collapsed'],
+    ['passed, the node still to complete', summary({ ...kept, round, field_conclusion: '符合', can_complete: true }), 'hidden'],
+    ['released, the node still to complete', summary({ ...kept, round, field_conclusion: '人工放行', can_complete: true }), 'collapsed'],
     ['work item ended', summary({ ...kept, round, work_item: { ended: true }, field_conclusion: '不符合' }), 'collapsed'],
     ['blocked', summary({ ...kept, round, ...blocked('meego_space_not_configured') }), 'hidden'],
     ['preparing', summary({ ...kept, round, submission: submission('preparing') }), 'hidden'],
@@ -179,4 +270,74 @@ test("a group's 「另见」 are one line at its end, each group pointed to once
   const shown = shownRows({ key: 'g9', kind: 'file', document: '过程特殊特性清单', file: 'SCL-2.xlsx', count: 1, rows });
   assert.deepEqual(shown, [item, { kind: 'see_also', number: '1-18', line: '另见 1-18～1-22、1-29（潜在过程失效模式及后果分析）、1-121、1-122（过程特殊特性清单 · SCL.xlsx）' }]);
   assert.deepEqual(shownRows({ key: 'g1', kind: 'file', document: '控制计划', file: 'CP.xlsx', count: 1, rows: [item] }), [item]);
+});
+
+test('a round to fix says both of its numbers: what to change, and how much waits for SQE', () => {
+  const failed = extra => summary({ field_conclusion: '不符合', round, ...extra });
+  assert.equal(show(failed({ review: { pending: 2, decision: null, state: null } })).text,
+    '第 2 轮需修改 3 处，另有 2 项待 SQE 判断。改好后在对应的栏里换上新文件，再点「提交」。');
+  // Nothing waits: nothing is said of it.
+  assert.equal(show(failed({ review: { pending: 0, decision: null, state: null } })).text, NOT_MET);
+  assert.equal(show(failed({})).text, NOT_MET);
+  // A conclusion with no items to list still says how much waits.
+  assert.equal(show(failed({ round: { ...round, supplier_items: 0 }, review: { pending: 1, decision: null, state: null } })).text,
+    '结论为不符合，原因见评论和「PPAP 审核意见」，另有 1 项待 SQE 判断。改好后再点「提交」。');
+  // It is a number for everyone, the review node's owner included: 「放行」 comes with it, not instead of it.
+  const owner = show(failed({ can_release: true, review: { pending: 2, decision: null, state: null } }));
+  assert.ok(owner.text.includes('需修改 3 处') && owner.text.includes('另有 2 项待 SQE 判断') && owner.release);
+});
+
+test('a completion whose fate is unknown keeps 「提交」 when the person may complete the node, and never spins on', () => {
+  const unknown = extra => summary({ field_conclusion: '符合', round, handin: handin('unknown'), ...extra });
+  const offered = show(unknown({ can_complete: true, can_submit: false }));
+  assert.equal(offered.text, '预审已通过，没有确认本节点是否已完成。可以再点一次「提交」，只完成本节点，不会重新审核。');
+  assert.deepEqual(offered.action, { label: '提交', primary: true, disabled: false });
+  assert.equal(offered.spinning, false);
+  assert.equal(show(unknown({ can_complete: true, field_conclusion: '人工放行' })).text.startsWith('已放行，没有确认本节点是否已完成。'), true);
+  // PPAP is still at it: nothing to click, read again shortly.
+  const waiting = show(unknown({ can_complete: false }));
+  assert.equal(waiting.text, '预审已通过，正在完成本节点。');
+  assert.equal(waiting.action, null);
+  assert.equal(waiting.spinning, true);
+  assert.equal(moving(unknown({ can_complete: true })), true);
+});
+
+test('a submission that did not start still lists what SQE sent back', () => {
+  const stopped = extra => summary({ round, voided: { cause: 'returned' }, submission: submission('blocked', { reason_code: 'attachment_unreadable', reason: '附件《TRACE.pdf》读不到，这次没有开始审核，请检查附件后重新提交。' }), ...extra });
+  const shown = show(stopped({ returned }));
+  // PPAP's own sentence names the file.
+  assert.equal(shown.text, '附件《TRACE.pdf》读不到，这次没有开始审核，请检查附件后重新提交。');
+  assert.equal(shown.returned, true);
+  assert.deepEqual(shown.action, { label: '提交', primary: false, disabled: false });
+  assert.equal(show(stopped({ returned: null })).returned, false);
+  assert.equal(show(stopped({ returned: { items: [] } })).returned, false);
+});
+
+test('Feishu Project not readable just now is said as PPAP says it, with reading again as the only action', () => {
+  const sentence = '暂时读不到飞书项目，请稍后再点。';
+  const unreadable = extra => summary({ can_submit: false, block: { code: 'meego_unavailable', message: sentence }, ...extra });
+  const again = { label: '刷新', primary: false, disabled: false, reload: true };
+  // Whatever an earlier read left behind, nothing is offered as if the node and the conclusion were known.
+  for (const extra of [{}, { field_conclusion: '符合', round, can_complete: true }, { field_conclusion: '不符合', round, can_release: true }, { round, returned }]) {
+    const shown = show(unreadable(extra));
+    assert.equal(shown.text, sentence);
+    assert.deepEqual(shown.action, again);
+    assert.equal(shown.release, false);
+    assert.equal(shown.returned, false);
+    assert.ok(!shown.text.includes('将审核'));
+  }
+  // Without PPAP's sentence the control has its own.
+  assert.equal(show(unreadable({ block: { code: 'meego_unavailable', message: null } })).text, '暂时读不到飞书项目，请稍后再点「刷新」。');
+  // PPAP's own codes for it: the conclusion or the workflow not read, the control's node not recognised.
+  for (const [code, words] of [['meego_unreadable', sentence], ['node_not_recognized', '认不出这个控件所在的节点，这次没有提交，请刷新页面后再点。']]) {
+    const shown = show(unreadable({ block: { code, message: words }, field_conclusion: '符合', round, can_complete: false }));
+    assert.equal(shown.text, words);
+    assert.deepEqual(shown.action, again);
+  }
+  // The same for whoever only reads here.
+  const read = glance(unreadable({ mode: 'readonly', field_conclusion: '待审核', round }), reason);
+  assert.equal(read.text, sentence);
+  assert.deepEqual(read.action, again);
+  // A click whose receipt is unknown is still asked again as a submission, not as a refresh.
+  assert.deepEqual(show(unreadable({}), { unconfirmed: true }).action, { label: '提交', primary: true, disabled: false });
 });

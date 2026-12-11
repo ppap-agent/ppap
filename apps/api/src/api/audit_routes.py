@@ -389,8 +389,13 @@ def register_audit_routes(app: FastAPI, store: AuthStore, principal_of, quota_fo
         principal, denied = require_principal(request)
         if denied:
             return denied
+        scope = body.get("scope")
         try:
-            result = store.accept_file_validation(principal, body.get("request_id"), body.get("source_file_id"), body.get("source_file_version_id"), scope=body.get("scope"))
+            if isinstance(scope, dict) and "declared_type" in scope:
+                # A check under a declared type is the Feishu Project submission's alone (it asks the store itself):
+                # here a file is checked as it always was, or as a sample photo.
+                raise ValueError("invalid_validation_scope")
+            result = store.accept_file_validation(principal, body.get("request_id"), body.get("source_file_id"), body.get("source_file_version_id"), scope=scope)
         except (KeyError, ValueError) as exc:
             return fail(exc)
         return JSONResponse(result, status_code=202)

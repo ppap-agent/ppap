@@ -7,10 +7,17 @@
 .configuration-status { margin-top: 24px; }
 .configuration-empty { margin-top: 40px; }
 .configuration-item, .configuration-lines { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.configuration-form { margin-top: 8px; }
-.configuration-all { margin-top: 4px; }
+.configuration-form { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; min-width: 0; }
+.configuration-form .semi-banner { margin-top: 0; }
+.configuration-form .semi-typography { margin: 0; }
+/* A choice and what is wrong about it, one under the other. */
+.configuration-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+/* The three options belong to the field in the row above them. */
+.configuration-sub { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; padding-left: 16px; }
 /* Phones: an item's action goes below its text. */
 @media (max-width: 520px) {
   .ppap-configuration .semi-list-item { flex-wrap: wrap; gap: 8px; }
   .ppap-configuration .semi-list-item-extra { flex: 1 1 100%; margin-left: 0; }
+  /* The tables need the whole width: an item's tag goes above its text. */
+  .ppap-configuration .semi-list-item-body { flex-direction: column; gap: 4px; flex: 1 1 100%; min-width: 0; }
 }

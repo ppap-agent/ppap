@@ -5,13 +5,16 @@ decides the round's one conclusion for 「PPAP 审核结论」:
 
 - a round that did not run to its end (its execution failed) is INCOMPLETE: no conclusion is written for it, and the
   supplier submits again;
-- anything the supplier must fix (an NG clause, a required document type nobody submitted) is 不符合 (NG);
+- anything the supplier must fix (an NG clause) is 不符合 (NG). PPAP keeps no list of documents that must be handed in
+  (ADR 0003): a document type nobody handed in is no item, and only a checker whose clause needs another document says
+  that one is missing;
 - otherwise anything an SQE checks at approval (无法判断, 未覆盖, a single check PPAP could not finish) is 待审核 (UNKNOWN);
 - otherwise 符合 (PASS).
 
-The projection is one ``Sheet``: what the supplier fixes, in one group per file (files of one document type together,
-the space's 应交 types first, then frozen file order; missing documents last), each item numbered ``k-n`` once across
-groups with where, what, how and on which clause; and, apart, what the SQE checks at approval, numbered ``k-Sn``. Within a file items follow their place in the original (sheet, row, column;
+The projection is one ``Sheet``: what the supplier fixes, in one group per file that has something to fix (files of one
+document type together, types as they first come up, then frozen file order; the documents a checker found missing
+last), each item numbered ``k-n`` once across groups with where, what, how and on which clause; and, apart, what the
+SQE checks at approval, numbered ``k-Sn``. Within a file items follow their place in the original (sheet, row, column;
 page; paragraph before table), not their level. An item is numbered in the file that raised it (the first, when several
 did) with that file's places first; every other audited file it raised or has a place in says 「另见」. Supplier items
 are only the verified diagnostic actions (``documents.diagnostic_actions``), merged by their obligation key with the
@@ -48,10 +51,10 @@ LEVELS = ("A", "B", "C", None)
 GENERIC_FIX = "按依据条款修改后重新提交。"
 INCOMPLETE_NOTE = "本条还有其他要求，改好后会一并重新判定。"
 # What the supplier does with the list, and where to say an item looks wrong (#389 roles: 认为判错就在评论里 @SQE).
-LEAD = "以下各项都改好、补齐后，更新「PPAP 资料」，再提交预审。认为哪一项判得不对，在评论里写编号并 @SQE 说明。"
+LEAD = "以下各项都改好、补齐后，在对应的栏里换上新文件，再点「提交」。认为哪一项判得不对，在评论里写编号并 @SQE 说明。"
 MISSING_GROUP = "缺少的文件"
-# A record cut short says where every item stays listed: the control in the node the supplier hands the materials in.
-CUT_SUPPLIER = "另有 {count} 处未在这里列出，逐条见交资料节点里的「PPAP 预审」。"
+# A record cut short says where every item stays listed: the control in the hand-in node.
+CUT_SUPPLIER = "另有 {count} 处未在这里列出，逐条见递交节点里的「PPAP 预审」控件。"
 CUT_CHECKS = "另有 {count} 项未在这里列出。"
 # Where an item sits in its file, as a key that sorts: the whole file first, a place nobody can find last.
 WHOLE = (0, 0, 0, 0, 0)
@@ -254,7 +257,7 @@ class _Item:
     rechecks: list[str] = field(default_factory=list)
     # A document that is not there: listed under 缺少的文件, not under a file.
     missing: bool = False
-    # Which document is not there: its name and part number, exactly as the checker or the 应交 list named them.
+    # Which document is not there: its name and part number, exactly as the checker named them.
     document: tuple[str, str] | None = None
     # The files the checker read that part number from (the point's sources): only these are said to write it.
     part_files: list[str] = field(default_factory=list)
@@ -413,12 +416,9 @@ def _fix(check: dict, action: dict) -> str:
 class _Round:
     """One round's frozen result as the opinion reads it: files in frozen order, their types and their checks."""
 
-    def __init__(self, audits: Mapping[str, dict], files: Sequence[dict], round_inputs: Sequence[dict], customer: str, required_types: Iterable[str]):
+    def __init__(self, audits: Mapping[str, dict], files: Sequence[dict], round_inputs: Sequence[dict], customer: str):
         registered = by_key(customer) or find(customer)
         self.customer = registered.key if registered else customer
-        scope = list(registered.type_set.types) if registered and registered.type_set else []
-        required = list(dict.fromkeys(str(code) for code in required_types))
-        self.required = [code for code in scope if code in required] + [code for code in required if code not in scope]
         self.rows = [row for row in files if isinstance(row, dict) and isinstance(row.get("file"), dict)]
         self.inputs = {item["file_version_id"]: item for item in round_inputs}
         self.targets = [item["file_version_id"] for item in round_inputs if item.get("role") == "target"]
@@ -432,14 +432,6 @@ class _Round:
             if not self.codes.get(fid):
                 body = (((self.inputs.get(fid) or {}).get("rule") or {}).get("body")) or {}
                 self.codes[fid] = type_code(body.get("type"), self.customer)
-        handed_in = [row["file"]["id"] for row in self.rows if self.handed_in(row)]
-        self.submitted = {code for fid in [*handed_in, *self.index] if (code := self.codes.get(fid))}
-        self.missing = [code for code in self.required if code not in self.submitted]
-
-    @staticmethod
-    def handed_in(row: dict) -> bool:
-        """Part of this submission: selected, and not a file carried over from an earlier round for comparison."""
-        return row.get("selection") == "selected" and not row.get("reference_only")
 
     def name(self, fid: str) -> str:
         return self.names.get(fid) or "本轮文件"
@@ -474,13 +466,10 @@ class _Round:
 
 
 def _supplier(round: _Round) -> tuple[list[_Item], dict[tuple[str, str, str], _Item]]:
-    """NG clauses (and the required types nobody submitted) as items; the verified actions merged by obligation."""
+    """NG clauses as items; the verified actions merged by obligation."""
     items: list[_Item] = []
     merged: dict[str, _Item] = {}
     owners: dict[tuple[str, str, str], _Item] = {}
-    for position, code in enumerate(round.missing):
-        name = type_names().get(code, code)
-        items.append(round.item(files=[name], texts=[f"{name}：本次没有提交"], actions=["补交。"], order=(-1, position), missing=True, document=(name, "")))
     for fid, audit in round.audits:
         for index, check in enumerate(audit["checks"]):
             if check.get("outcome") != "NG":
@@ -588,12 +577,6 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
         if audit["checks"] and len(failed) == len(audit["checks"]) or not errors and audit.get("execution") == "review_failed":
             errors = [round.item(fid, actions=[SQE_CHECKS])]
         technical.extend(errors)
-    for file_row in round.rows:
-        fid, code = file_row["file"]["id"], round.codes.get(file_row["file"]["id"])
-        if code in round.required and round.handed_in(file_row) and fid not in round.index:
-            # A required document handed in but given no result is not 符合: the SQE checks it.
-            name = type_names().get(str(code), str(code))
-            customer.append(round.item(fid, locations=["整份文件"], sites=[(fid, {"kind": "file_version"})], actions=[f"核对《{name}》是否符合要求"]))
     if not round.audits:
         customer.append(round.item(actions=["核对提交的资料"]))
     return customer, technical
@@ -645,7 +628,7 @@ def _same_across_files(round: _Round, items: list[_Item]) -> list[_Item]:
 
 def _same_document(items: list[_Item]) -> list[_Item]:
     """Documents to hand in, each once: the same document name and the same part number, exactly (INV-05, INV-07). The
-    first keeps its words (an 应交 type nobody submitted says so); the others add the clauses that need it."""
+    first keeps its words; the others add the clauses that need it."""
     kept: dict[tuple[str, str], _Item] = {}
     merged = []
     for item in sorted(items, key=lambda item: item.order):
@@ -833,22 +816,20 @@ def _users(item: _Item) -> str:
     return named + (f"等 {len(documents)} 类文件" if len(documents) > 3 else "")
 
 
-def _file_order(round: _Round) -> dict[str, tuple[int, int, int]]:
-    """Files by document type, so a type's files sit together: the space's 应交 types in their order first, then the
-    other types as they first come up; within a type, in frozen order."""
-    end = len(round.index)
+def _file_order(round: _Round) -> dict[str, tuple[int, int]]:
+    """Files by document type, so a type's files sit together: types as they first come up; within a type, in frozen
+    order."""
     first: dict[str, int] = {}
     for fid, _audit in round.audits:
         first.setdefault(round.codes.get(fid) or fid, round.index[fid])
-    required = {code: rank for rank, code in enumerate(round.required)}
-    return {fid: (required.get(code, len(required)), first.get(code, end), round.index[fid]) for fid, _audit in round.audits for code in [round.codes.get(fid) or fid]}
+    return {fid: (first[round.codes.get(fid) or fid], round.index[fid]) for fid, _audit in round.audits}
 
 
 def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item]) -> Sheet:
     """Group, order and number the items once, for every record and view of the round."""
     end = len(round.index)
     rank = _file_order(round)
-    last = (len(round.required) + 1, end, end)
+    last = (end, end)
     placed: dict[str, list[_Item]] = {}
     also: dict[str, list[_Item]] = {}
     missing: list[_Item] = []
@@ -892,7 +873,7 @@ def _sheet(round: _Round, number: int, supplier: list[_Item], checks: list[_Item
 
     def check_key(item: _Item) -> tuple:
         fid = item.fids[0] if item.fids else None
-        return (0, rank.get(fid, last)) if fid else (1, (0, 0, 0))
+        return (0, rank.get(fid, last)) if fid else (1, (0, 0))
 
     by_file: dict[str | None, list[_Item]] = {}
     for item in checks:
@@ -1032,7 +1013,7 @@ def _record(title: str, sheet: Sheet, groups: list[tuple[Group, list[Row | SeeAl
     if unlisted:
         lines += ["", CUT_SUPPLIER.format(count=unlisted)]
     if sheet.checks:
-        lines += ["", f"另有 {len(sheet.checks)} 项由 SQE 在审批时核对。"]
+        lines += ["", f"另有 {len(sheet.checks)} 项由 SQE 在评审节点逐项确认。"]
     return "\n".join(lines) + "\n"
 
 
@@ -1058,7 +1039,9 @@ def render(sheet: Sheet, title: str, limit: int = MARKDOWN_LIMIT) -> str:
 
 
 def checks_title(number: int, count: int) -> str:
-    return f"第 {number} 轮有 {count} 项要在审批时核对，逐项结论写在完成意见里。" if count else f"第 {number} 轮没有要 SQE 核对的项。"
+    # The SQE gives a stance on each in the control of the node after the hand-in node (ADR 0003); ``meego_review``
+    # then writes this record again with the stances, under the same opening words.
+    return f"第 {number} 轮有 {count} 项待 SQE 判断，在评审节点的「PPAP 预审」控件里逐项表态。" if count else f"第 {number} 轮没有要 SQE 核对的项。"
 
 
 def _checks_record(number: int, sheet: Sheet, checks: Sequence[Check], unlisted: int) -> str:
@@ -1081,7 +1064,7 @@ def render_checks(number: int, sheet: Sheet, limit: int = MARKDOWN_LIMIT) -> str
 
 
 def incomplete_title(number: int) -> str:
-    return f"PPAP 第 {number} 轮没有审完，请重新提交预审"
+    return f"PPAP 第 {number} 轮没有审完，请重新提交"
 
 
 def incomplete_markdown(number: int, files: Sequence[str] = ()) -> str:
@@ -1097,7 +1080,6 @@ def build_opinion(
     files: Sequence[dict],
     round_inputs: Sequence[dict],
     customer: str,
-    required_types: Iterable[str],
     execution: str = "completed",
     limit: int = MARKDOWN_LIMIT,
 ) -> Opinion:
@@ -1105,9 +1087,9 @@ def build_opinion(
 
     ``audits`` is ``round_file_audits(round, <all input file ids>, for_report=True)``; ``files`` the task's file rows in
     their frozen order (removed and reference files included); ``round_inputs`` the round's ``inputs``; ``customer`` the
-    chosen rule set (registered key or id); ``required_types`` the space's 应交 type codes; ``execution`` the round's.
+    chosen rule set (registered key or id); ``execution`` the round's.
     """
-    round = _Round(audits, files, round_inputs, customer, required_types)
+    round = _Round(audits, files, round_inputs, customer)
     supplier, owners = _supplier(round)
     customer_items, technical = _customer_and_technical(round, owners)
     # Merged once every item is whole (a prerequisite's item has its rechecks): what is certainly one thing, once.

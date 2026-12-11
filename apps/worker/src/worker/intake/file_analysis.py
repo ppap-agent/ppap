@@ -123,10 +123,14 @@ def analyze_file(
     ai=None,
     reference_only: bool = False,
     validation_scope: dict | None = None,
+    declared_type: str | None = None,
 ) -> dict:
     """Recognize a file of an accepted task among the candidates the task froze for it, within the rule set the task chose.
 
     The customer a file writes is extracted as a fact only; it never picks or checks the rule set.
+
+    ``declared_type``: the task's caller already said what this file is, and froze the one rule of that type as its
+    only candidate (or none, for a ``reference_only`` file). Its cover facts are still read; its type is not inferred.
     """
     ai = ai or documents.ai.run_json
     from audit.engine.checkers.prompts import PromptManager
@@ -146,7 +150,7 @@ def analyze_file(
         # The user explicitly chose U13; a picture has no required text layer.
         candidates = [rule for rule in rules if rule.get("kind") == "engine" and rule.get("rule_profile") == "v4" and rule.get("type") == "E07" and rule.get("customers") == ["UAES"]]
         if reference_only:
-            return {**result, "document_type": "E07", "matching_status": "reference", "notices": ["photo_content_requires_manual_confirmation"]}
+            return {**result, "document_type": declared_type or "E07", "matching_status": "reference", "notices": ["photo_content_requires_manual_confirmation"]}
         if len(candidates) != 1:
             return {**result, "document_type": "E07", "matching_status": "unmatched", "notices": ["matching_document_type_rules_missing"]}
         return {**result, "document_type": "E07", "matched_rule_id": candidates[0]["id"], "matching_status": "matched", "notices": ["photo_content_requires_manual_confirmation"]}
@@ -197,6 +201,20 @@ def analyze_file(
         except Exception as exc:
             _log_failure("document_metadata_extraction", exc, started, _METADATA_TIMEOUT)
             notices.append("metadata_extraction_failed")
+
+    if declared_type is not None:
+        if reference_only:
+            # A comparison file that could not be read keeps its declared kind and its notices; the audit says what
+            # it could not compare against.
+            return {"metadata": metadata, "document_type": declared_type, "matched_rule_id": None, "matching_status": "reference", "notices": notices}
+        (rule,) = rules
+        if "metadata_extraction_failed" in notices:
+            # The file has text and the model did not answer just now: that is no scan. It fails as any file's
+            # recognition does, and is tried again, rather than going on without its cover facts.
+            return {"metadata": metadata, "document_type": rule.get("type"), "matched_rule_id": None, "matching_status": "failed", "notices": notices}
+        # The type needs no reading. A scan gives no cover facts here; the audit transcribes it and judges, and the
+        # notices say which facts are missing.
+        return {"metadata": metadata, "document_type": rule.get("type"), "matched_rule_id": rule["id"], "matching_status": "matched", "notices": notices}
 
     candidates = [rule for rule in rules if rule.get("kind") == "engine"]
     customer_presets = [rule for rule in candidates if rule.get("rule_profile") == "v4" and customer_preference in (rule.get("customers") or [])]

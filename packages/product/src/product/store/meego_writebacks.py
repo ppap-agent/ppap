@@ -1,11 +1,13 @@
-"""The server's writebacks to Feishu Project work items, as durable jobs (#389/#388).
+"""The server's writebacks to Feishu Project work items, as durable jobs (#389/#388, ADR 0003).
 
 Nobody has to open the work item. Accepting a round queues its "open" writeback in the same transaction; the Worker
-that finishes the round queues its "result" writeback in the transaction that finishes it; Feishu Project telling
-PPAP that a work item's 「PPAP 资料」 changed queues a "materials" writeback of its latest round, which reads the
-attachments and, when they are no longer those the round audited, clears the conclusion. The API process, which holds
-the plugin's credentials, carries them out (``product.meego_writeback``) and records each step's receipt on the job,
-so a step that landed is never sent again.
+that finishes the round queues its "result" writeback in the transaction that finishes it. A round's conclusion stops
+standing when the files in the bound fields are no longer those it read, or when the node it was handed in from is
+under way again: Feishu Project telling PPAP that a bound field changed, or that a node was rolled back, queues a check
+of the work item's latest round for that cause ("materials", "reopened": ``queue_void``), which reads the work item
+and, when it is so, clears the conclusion and says why. The API process, which holds the plugin's credentials, carries
+them out (``product.meego_writeback``) and records each step's receipt on the job, so a step that landed is never sent
+again.
 
 Feishu Project accepts a write only in a person's name: first the approver of the approval the round was accepted
 under, then the other administrators of the space PPAP has seen (``product.meego_space_admins``), most recently seen
@@ -32,11 +34,21 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from product.identity import Principal
+from product.meego_writeback import audited_pairs
 
 KIND = "meego_writeback"
 OPEN = "open"
 RESULT = "result"
+# The checks that may find a round's conclusion no longer standing, each named by the cause it looks for
+# (``product.meego_submissions.void``'s; a reviewer's rejection, "returned", is written by the review itself).
 MATERIALS = "materials"
+REOPENED = "reopened"
+VOIDS = (MATERIALS, REOPENED)
+# What is left of a review its reviewer gave (``queue_review``): written as that reviewer, by the server.
+REVIEW = "review"
+# A round its reviewer confirmed to the end is not voided for its files or the space's bindings changing afterwards
+# (ADR 0003). Its hand-in node begun again still voids it: whoever sends the work item back asks for a new round.
+_REVIEWED = "EXISTS (SELECT 1 FROM product.meego_reviews v WHERE v.round_id = {round} AND v.state = 'done')"
 # Every writer refused: tried again a few times (their rights may change) before the writeback waits for a space
 # administrator to open the approval plan.
 RETRIES = 4
@@ -75,15 +87,33 @@ def queue_open(conn, tenant_id: str, round_id: str, object_ref: str) -> None:
     _insert(conn, tenant_id, round_id, object_ref, OPEN)
 
 
-def queue_materials(conn, tenant_id: str, round_id: str, object_ref: str) -> None:
-    """Feishu Project says the work item's 「PPAP 资料」 changed: read them, and clear what no longer speaks for them.
+def queue_void(conn, tenant_id: str, round_id: str, cause: str, asked: str | None = None) -> None:
+    """Something says the round's conclusion may no longer stand, for ``cause``: the files in the audited fields changed
+    ("materials"), or the node it was handed in from is under way again ("reopened"). Read the work item, and clear
+    what no longer speaks for it. Nothing is queued for a round that came from no work item, nor for one its reviewer
+    confirmed to the end.
 
-    One such writeback per round. A later change sets it off again from the start. One being carried out now may have
-    read the attachments before this change: it is marked, and set off again from the start once it ends (``finish``).
-    Which attachments it last cleared the conclusion for is kept: for those it is not cleared again, so what a person
-    set since stands.
+    ``asked`` names what made a reader ask (``meego_writeback.seen_key`` of the files they read): asked for the same
+    again, nothing is queued, so someone who reads other files than the round's writers do (their rights differ) sets
+    one check off, not one per read.
+
+    One such writeback per round and cause. Asked again, it is set off again from the start. One being carried out now
+    may have read the work item before this: it is marked, and set off again from the start once it ends
+    (``finish``). What it last cleared the conclusion for is kept (``payload.cleared``: the files, or the cause): for
+    that it is not cleared again, so what a person set since stands.
     """
-    materials = job_id(round_id, MATERIALS)
+    if cause not in VOIDS:
+        raise ValueError("invalid_void_cause")
+    target = conn.execute(
+        "SELECT w.object_ref FROM product.round_writeback_targets w JOIN product.audit_rounds r ON r.id = w.round_id WHERE w.round_id = %s AND r.tenant_id = %s AND " + _TARGET,
+        (round_id, tenant_id),
+    ).fetchone()
+    if target is None or (cause == MATERIALS and conn.execute("SELECT " + _REVIEWED.format(round="%s"), (round_id,)).fetchone()[0]):
+        return
+    object_ref = target[0]
+    job = job_id(round_id, cause)
+    if asked is not None and conn.execute("SELECT 1 FROM engine.jobs WHERE id = %s AND kind = %s AND payload->>'asked' = %s", (job, KIND, asked)).fetchone():
+        return
     taken = conn.execute(
         """INSERT INTO engine.jobs (id, tenant_id, kind, payload, status, result)
            VALUES (%s, %s, %s, %s, 'queued', '{"state":"queued","reason":null}'::jsonb)
@@ -91,20 +121,40 @@ def queue_materials(conn, tenant_id: str, round_id: str, object_ref: str) -> Non
                   payload = EXCLUDED.payload || jsonb_strip_nulls(jsonb_build_object('cleared', engine.jobs.payload->'cleared'))
            WHERE engine.jobs.status <> 'leased' OR engine.jobs.lease_until < now()
            RETURNING 1""",
-        (materials, tenant_id, KIND, Jsonb({"round_id": round_id, "object_ref": object_ref, "phase": MATERIALS})),
+        (job, tenant_id, KIND, Jsonb({"round_id": round_id, "object_ref": object_ref, "phase": cause, **({"asked": asked} if asked else {})})),
     ).fetchone()
     if taken is None:
         # Being carried out now. ON CONFLICT locked its row until this transaction ends, so it cannot end unmarked.
-        conn.execute(f"""UPDATE engine.jobs SET payload = payload || '{{"again": true}}'::jsonb WHERE id = %s AND kind = '{KIND}'""", (materials,))
+        conn.execute(f"""UPDATE engine.jobs SET payload = payload || %s WHERE id = %s AND kind = '{KIND}'""", (Jsonb({"again": True, **({"asked": asked} if asked else {})}), job))
 
 
-def materials_changed(store, plugin_id: str, event_key: str, space, work_item_ids: list[str]) -> int:
-    """A Feishu Project event says these work items' attachments changed: check each one's latest round (``queue_materials``).
+def queue_review(conn, tenant_id: str, round_id: str) -> None:
+    """A review's reviewer gave it and something of it is left to do (a step whose outcome is not known, or that
+    Feishu Project did not answer for): the server carries it on as that reviewer until every step is done or refused.
+    One such writeback per round; asked again, it is set off again, and one being carried out now is marked to be."""
+    target = conn.execute(
+        "SELECT w.object_ref FROM product.round_writeback_targets w JOIN product.audit_rounds r ON r.id = w.round_id WHERE w.round_id = %s AND r.tenant_id = %s AND " + _TARGET,
+        (round_id, tenant_id),
+    ).fetchone()
+    if target is None:
+        return
+    job = job_id(round_id, REVIEW)
+    taken = conn.execute(
+        """INSERT INTO engine.jobs (id, tenant_id, kind, payload, status, result)
+           VALUES (%s, %s, %s, %s, 'queued', '{"state":"queued","reason":null}'::jsonb)
+           ON CONFLICT (id) DO UPDATE SET status = 'queued', result = EXCLUDED.result, attempt = 0, lease_owner = NULL, lease_until = NULL, updated_at = now()
+           WHERE engine.jobs.status <> 'leased' OR engine.jobs.lease_until < now()
+           RETURNING 1""",
+        (job, tenant_id, KIND, Jsonb({"round_id": round_id, "object_ref": target[0], "phase": REVIEW})),
+    ).fetchone()
+    if taken is None:
+        conn.execute(f"""UPDATE engine.jobs SET payload = payload || '{{"again": true}}'::jsonb WHERE id = %s AND kind = '{KIND}'""", (job,))
 
-    ``space`` is the registered space they are in (``MeegoConfigurationInstallation``): its Feishu Project tenant and
-    the enterprise it belongs to. An event already taken (by the plugin that received it and its own key) is not taken
-    again. How many checks were queued is returned.
-    """
+
+def _event_rounds(store, plugin_id: str, event_key: str, space, work_item_ids: list[str], cause: str, only: str, params: tuple = ()) -> int:
+    """Queue a check for ``cause`` of the latest round of each work item an event names, when that round is ``only``
+    (SQL over its accepted submission ``s``). An event already taken (by the plugin that received it and its own key)
+    is not taken again. How many checks were queued is returned."""
     from product.identity import PROVIDER_FEISHU
 
     queued = 0
@@ -114,18 +164,49 @@ def materials_changed(store, plugin_id: str, event_key: str, space, work_item_id
             return 0
         for number in work_item_ids:
             row = conn.execute(
-                """SELECT r.id, r.tenant_id, s.object_ref FROM product.meego_submissions s
+                f"""SELECT r.id, r.tenant_id, ({only}) FROM product.meego_submissions s
                    JOIN product.audit_rounds r ON r.id = s.round_id
                    JOIN product.tenants t ON t.id = s.tenant_id AND t.provider = %s AND t.external_key = %s
                    WHERE s.state = 'accepted' AND s.plugin_id = %s AND s.meego_tenant_key = %s
                      AND split_part(s.object_ref, '/', 1) = %s AND split_part(s.object_ref, '/', 3) = %s
                    ORDER BY r.created_at DESC, r.id DESC LIMIT 1""",
-                (PROVIDER_FEISHU, space.ppap_tenant_key, plugin_id, space.meego_tenant_key, space.project_key, number),
+                (*params, PROVIDER_FEISHU, space.ppap_tenant_key, plugin_id, space.meego_tenant_key, space.project_key, number),
             ).fetchone()
-            if row is not None:
-                queue_materials(conn, str(row[1]), str(row[0]), row[2])
+            # A round its reviewer confirmed to the end is not checked for its files again.
+            if row is not None and row[2] and not (cause == MATERIALS and conn.execute("SELECT " + _REVIEWED.format(round="%s"), (row[0],)).fetchone()[0]):
+                queue_void(conn, str(row[1]), str(row[0]), cause)
                 queued += 1
     return queued
+
+
+def materials_changed(store, plugin_id: str, event_key: str, space, work_item_ids: list[str], field_keys: list[str] | None) -> int:
+    """A Feishu Project event says these work items' fields ``field_keys`` changed: where one of them is a field the
+    latest round audited (as its submission kept it, whatever the space binds now), or one the space binds to a
+    document type now that the round read nothing from, check the round (``queue_void``). A field only compared
+    against is not one of them: the conclusion speaks for the audited files alone. ``field_keys`` None is an event
+    that does not say which fields: the round is checked whichever they were.
+
+    ``space`` is the registered space they are in (``MeegoConfigurationInstallation``): its Feishu Project tenant and
+    the enterprise it belongs to. A work item is named by its space and its number, so its type is read from the round
+    PPAP accepted from it. How many checks were queued is returned.
+    """
+    if field_keys is None:
+        return _event_rounds(store, plugin_id, event_key, space, work_item_ids, MATERIALS, "TRUE")
+    kept = "jsonb_array_elements(CASE WHEN jsonb_typeof(s.materials) = 'array' THEN s.materials ELSE '[]'::jsonb END) m"
+    audited = f"""(EXISTS (SELECT 1 FROM {kept} WHERE m->>'field_key' = ANY(%s) AND m->>'reference' = 'false')
+                  OR EXISTS (SELECT 1 FROM product.meego_type_fields f
+                             WHERE f.tenant_id = s.tenant_id AND f.plugin_id = s.plugin_id AND f.meego_tenant_key = s.meego_tenant_key
+                               AND f.project_key = split_part(s.object_ref, '/', 1) AND f.work_item_type_key = split_part(s.object_ref, '/', 2)
+                               AND f.field_key = ANY(%s) AND NOT f.reference
+                               AND NOT EXISTS (SELECT 1 FROM {kept} WHERE m->>'field_key' = f.field_key)))"""
+    return _event_rounds(store, plugin_id, event_key, space, work_item_ids, MATERIALS, audited, (list(field_keys), list(field_keys)))
+
+
+def node_rolled_back(store, plugin_id: str, event_key: str, space, work_item_ids: list[str]) -> int:
+    """A Feishu Project event says a node of these work items was rolled back. The event only says where to look:
+    each one's latest round, when it is handed in and still stands, is checked by reading the workflow
+    (``queue_void``). How many checks were queued is returned."""
+    return _event_rounds(store, plugin_id, event_key, space, work_item_ids, REOPENED, "s.handin = 'done' AND s.voided_at IS NULL")
 
 
 def queue(conn, round_id: str) -> None:
@@ -199,8 +280,8 @@ def finish(store, claimed: dict, result: dict) -> None:
             (status, Jsonb(result), Jsonb(payload), uncounted, *([lease] if lease and lease != _FOREVER else []), claimed["id"], claimed["worker"]),
         ).fetchone()
         if ended is not None:
-            # Feishu Project told of a change while this one ran, maybe after it read the attachments: it is set off
-            # again from the start, as a change told of now would be (``queue_materials``).
+            # Feishu Project told of a change while this one ran, maybe after it read the work item: it is set off
+            # again from the start, as a change told of now would be (``queue_void``).
             conn.execute(
                 f"""UPDATE engine.jobs SET status = 'queued', result = '{{"state":"queued","reason":null}}'::jsonb, attempt = 0, lease_until = NULL, updated_at = now(),
                    payload = payload - 'again' - 'steps' - 'preferred' WHERE id = %s AND kind = '{KIND}' AND payload ? 'again'""",
@@ -211,7 +292,7 @@ def finish(store, claimed: dict, result: dict) -> None:
 def _superseded(job: str, round: str) -> str:
     """SQL: what writeback ``job`` of round ``round`` (both SQL aliases) did not write no longer stands for anything on
     its work item: a later round was opened or written there since, or this round's own result was written after it.
-    A writeback that only read the materials and wrote nothing does not count."""
+    A writeback that only checked whether the conclusion still stands and wrote nothing does not count."""
     phase = f"COALESCE(k.payload->>'phase', '{RESULT}')"
     return f"""EXISTS (SELECT 1 FROM engine.jobs k JOIN product.audit_rounds kr ON kr.id = (k.payload->>'round_id')::uuid
                        WHERE k.kind = '{KIND}' AND k.tenant_id = {job}.tenant_id AND k.status = 'succeeded' AND k.payload->>'object_ref' = {job}.payload->>'object_ref'
@@ -268,27 +349,48 @@ def items_kept(conn, round_id: str) -> bool:
     return row is not None
 
 
-def kept_items(conn, round_id: str) -> tuple[dict, int | None] | None:
-    """The round's kept items (``opinion_sheet.sheet_json``) and its number, once its result is written (``items_kept``)."""
+def kept_items(conn, round_id: str, *, written: bool = True) -> tuple[dict, int | None] | None:
+    """The round's kept items (``opinion_sheet.sheet_json``) and its number, once its result is written (``items_kept``).
+
+    ``written`` False reads them as soon as they are kept: the round's reviewer takes a stance on them once its node
+    is handed in, which the result writeback does before its last comment."""
     row = conn.execute(
-        "SELECT payload->'sheet', payload->'opinion'->'number' FROM engine.jobs WHERE id = %s AND kind = %s AND status = 'succeeded' AND payload ? 'sheet'",
-        (job_id(round_id, RESULT), KIND),
+        "SELECT payload->'sheet', payload->'opinion'->'number' FROM engine.jobs WHERE id = %s AND kind = %s AND (status = 'succeeded' OR NOT %s) AND payload ? 'sheet'",
+        (job_id(round_id, RESULT), KIND, written),
     ).fetchone()
     return (row[0], row[1] if isinstance(row[1], int) else None) if row and isinstance(row[0], dict) else None
 
 
-def audited_uids(conn, round_id: str) -> frozenset[str] | None:
-    """The attachments of 「PPAP 资料」, by uid, that the round was submitted with, as preparing read them. None when
-    that is not known (rounds submitted before it was kept): the files such a round audited are often only part of what
-    the field held then, so they say nothing about whether it changed since."""
-    row = conn.execute("SELECT material_uids FROM product.meego_submissions WHERE round_id = %s AND state = 'accepted' LIMIT 1", (round_id,)).fetchone()
-    return frozenset(row[0]) if row and row[0] is not None else None
+def kept_materials(conn, round_id: str) -> list[dict] | None:
+    """What the round's submission kept of the files it read in the bound fields (``meego_submissions.materials``):
+    audited or only compared against, read or left out. None when that is not known (rounds submitted before it was
+    kept), which says nothing about whether the files changed since."""
+    row = conn.execute("SELECT materials FROM product.meego_submissions WHERE round_id = %s AND state = 'accepted' LIMIT 1", (round_id,)).fetchone()
+    return list(row[0]) if row and isinstance(row[0], list) else None
+
+
+def type_fields(conn, tenant_id: str, plugin_id: str, meego_tenant_key: str, project_key: str, type_key: str) -> list[dict]:
+    """What a space bound for one work item type: ``[{"field_key", "type_code", "reference"}]``, the fields audited
+    before those only compared against. Empty when it bound none."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """SELECT field_key, type_code, reference FROM product.meego_type_fields
+               WHERE tenant_id = %s AND plugin_id = %s AND meego_tenant_key = %s AND project_key = %s AND work_item_type_key = %s
+               ORDER BY reference, type_code, field_key""",
+            (tenant_id, plugin_id, meego_tenant_key, project_key, type_key),
+        )
+        return cur.fetchall()
+
+
+def bound_of(rows: list[dict]) -> dict[str, dict]:
+    """Bound fields as ``MeegoClient.work_item_files`` takes them: ``{field_key: {"type_code", "reference"}}``, in the rows' order."""
+    return {row["field_key"]: {"type_code": row["type_code"], "reference": bool(row["reference"])} for row in rows}
 
 
 def jobs_of(conn, round_id: str) -> dict[str, dict | None]:
     """The round's writebacks as they stand, by phase: status, payload (without the kept items) and result, or None when
     there is none."""
-    ids = {job_id(round_id, phase): phase for phase in (OPEN, RESULT, MATERIALS)}
+    ids = {job_id(round_id, phase): phase for phase in (OPEN, RESULT, *VOIDS, REVIEW)}
     rows = conn.execute("SELECT id::text, status, payload - 'sheet', result FROM engine.jobs WHERE id = ANY(%s::uuid[]) AND kind = %s", (list(ids), KIND)).fetchall()
     found: dict[str, dict | None] = dict.fromkeys(ids.values())
     for row in rows:
@@ -300,11 +402,11 @@ def _step(job: dict | None, step: str) -> str | None:
     return (((job or {}).get("payload") or {}).get("steps") or {}).get(step, {}).get("state")
 
 
-def conclusion_standing(conn, round_id: str, finished: bool, current_uids: frozenset[str]) -> dict:
+def conclusion_standing(conn, round_id: str, finished: bool, current: frozenset[tuple[str, str]]) -> dict:
     """Whether what 「PPAP 审核结论」 holds can be taken for the round's: ``established`` once the round cleared it as it
-    began, or wrote (or knowingly left) its own; ``cleared_for_current`` once it was cleared for the attachments as
-    they are now, so anything set since is a person's. ``settled``: the round's conclusion and counts are kept, or its
-    result writeback ended."""
+    began, or wrote (or knowingly left) its own; ``cleared_for_current`` once it was cleared for the files as they are
+    now (``current``: ``meego_writeback.current_pairs`` of what the audited fields hold), so anything set since is a person's.
+    ``settled``: the round's conclusion and counts are kept, or its result writeback ended."""
     jobs = jobs_of(conn, round_id)
     opened, result, materials = jobs[OPEN], jobs[RESULT], jobs[MATERIALS]
     established = (
@@ -314,9 +416,14 @@ def conclusion_standing(conn, round_id: str, finished: bool, current_uids: froze
         or (opened is None and finished and (result is None or result["status"] == "succeeded"))
     )
     read = (((result or {}).get("payload") or {}).get("steps") or {}).get("materials") or {}
-    cleared = (materials is not None and isinstance(materials["payload"].get("cleared"), list) and frozenset(materials["payload"]["cleared"]) == current_uids) or (
+
+    def these(kept: object) -> bool:
+        # As ``Steps.materials`` gives them: [field key, uid] pairs. What earlier versions kept (uids alone) is never these.
+        return isinstance(kept, list) and all(isinstance(pair, list) and len(pair) == 2 for pair in kept) and frozenset((str(pair[0]), str(pair[1])) for pair in kept) == current
+
+    cleared = (materials is not None and these(materials["payload"].get("cleared"))) or (
         # The result itself found these files changed and wrote no conclusion for them.
-        _step(result, "conclusion") == "withheld" and frozenset(read.get("uids") or ()) == current_uids
+        _step(result, "conclusion") == "withheld" and these(read.get("files"))
     )
     settled = finished and (stored_opinion(conn, round_id) is not None or result is None or result["status"] in {"succeeded", "cancelled", "failed"})
     return {"established": established, "cleared_for_current": cleared, "settled": settled}
@@ -414,7 +521,7 @@ def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> 
         order = [preferred, head["approver_key"], *(row["user_key"] for row in cur.fetchall())]
         writers = list(dict.fromkeys(key for key in order if key))[:MAX_WRITERS]
         reader = submitter_of(conn, head)
-        audited = audited_uids(conn, round_id)
+        bound = bound_of(type_fields(conn, tenant_id, head["plugin_id"], head["meego_tenant_key"], head["project_key"], head["work_item_type_key"]))
         return {
             "task_id": str(head["draft_id"]),
             "plugin_id": head["plugin_id"],
@@ -424,13 +531,22 @@ def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> 
             "submitter_key": head["user_key"],
             # Mentioned in the round's comment.
             "submitter": store._display_name(conn, tenant_id, str(head["submitted_by"])),
-            # The space settings the round was submitted under; None for submissions made before they were kept.
+            # The customer the round was submitted under; None for submissions made before that was kept.
             "customer": head["customer"],
-            "required_types": list(head["required_types"] or []),
             "reader": reader,
             "writers": writers,
-            # What the round audited, by attachment: its conclusion speaks for these files only.
-            "audited": audited,
+            # The node the round was submitted from (its state key; None on rounds kept before that was), and what
+            # became of handing it in and of its conclusion.
+            "node_key": head["node_key"],
+            "handin": head["handin"],
+            "handed_at": head["handed_at"],
+            "voided": head["void_cause"],
+            # What the round read, as kept ([{"field_key", "field_name", "uid", "name", "type_code", "reference"}]) and
+            # the files of it its conclusion speaks for (``audited_pairs``). None when not known.
+            "materials": head["materials"],
+            "audited": audited_pairs(head["materials"]) if head["materials"] is not None else None,
+            # The fields the space binds now: what ``Steps.materials`` reads to compare.
+            "bound": bound,
         }
 
 
@@ -455,15 +571,11 @@ def _bundle(store, reader: Principal, round_id: str, answers: int | None) -> tup
 def round_opinion(store, tenant_id: str, round_id: str, head: dict, number: int, kept: dict | None = None):
     """The round's opinion (``product.opinion_sheet``) and the facts kept about it.
 
-    The document types the supplier had to hand in are those of the space settings the round was submitted under; a
-    submission made before those were kept uses the space's settings as they are now, and the facts say which. Once
-    kept, the same facts are used again, so the same round always gives the same opinion: the fact answers it counted
-    are those it had when first computed, and an answer confirmed later (on the web) does not change it. Its conclusion
-    is INCOMPLETE for a round that did not run to its end.
+    ``head`` is the round's ``plan``. Once kept, the same facts are used again, so the same round always gives the same
+    opinion: the fact answers it counted are those it had when first computed, and an answer confirmed later (on the
+    web) does not change it. Its conclusion is INCOMPLETE for a round that did not run to its end.
     """
     from product.opinion_sheet import build_opinion
-    from product.store.meego_approvals import Space
-    from product.store.meego_submissions import space_settings
 
     counted = (kept or {}).get("answers") or {}
     current = _bundle(store, head["reader"], round_id, counted.get("round"))
@@ -471,22 +583,6 @@ def round_opinion(store, tenant_id: str, round_id: str, head: dict, number: int,
         raise ValueError("round_without_task")
     round, bundle, answers = current
     customer = head["customer"] or store.round_customer(round_id)
-    if kept:
-        required, source = list(kept["required_types"]), kept["required_from"]
-    elif head["customer"] is not None:
-        required, source = head["required_types"], "submission"
-    else:
-        space = Space(tenant_id, head["plugin_id"], head["meego_tenant_key"], head["project_key"])
-        settings = space_settings(store, space, head["work_item_type_key"])
-        required, source = (list(settings["required_types"]), "space_settings") if settings else ([], "none")
-    opinion = build_opinion(number=number, customer=customer, required_types=required, execution=round["execution"], **bundle)
-    facts = {
-        "number": number,
-        "conclusion": opinion.conclusion,
-        "counts": opinion.counts,
-        "summary": opinion.summary,
-        "required_types": required,
-        "required_from": source,
-        "answers": {"round": answers},
-    }
+    opinion = build_opinion(number=number, customer=customer, execution=round["execution"], **bundle)
+    facts = {"number": number, "conclusion": opinion.conclusion, "counts": opinion.counts, "summary": opinion.summary, "answers": {"round": answers}}
     return opinion, facts

@@ -17,6 +17,14 @@ _MAX_VISITS = 1_000_000
 _MAX_TEXT_BYTES = 16 * 1024 * 1024
 
 
+# Comparison kinds a picture may be handed in as. Tried on 2026-12-11 with the installed UAES checkers: every clause
+# that looks at a drawing picture answers 待审核 and says what it could not read; none fails, none calls the drawing
+# missing. A quality plan (E12) handed in as a picture makes the clauses that read it fail outright, and a deviation
+# list (E11A) picture is passed over as if no list were there, so those stay documents.
+_PICTURE_KINDS = frozenset({"图纸"})
+_PICTURES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
+
 class _CheckLimitError(Exception):
     """Checking stopped at a safety budget; file validity is still unknown."""
 
@@ -95,9 +103,19 @@ def validate_file(filename: str, content: bytes, *, scope: dict | None = None) -
         from documents.photo_inputs import validate_photo_input
 
         return validate_photo_input(filename, content)
-    if scope is not None:
+    # The task's caller declares what this file is (the store accepts no other use of this scope), so nothing has to
+    # be read from it to find its type.
+    declared = scope.get("declared_type") if isinstance(scope, dict) and set(scope) == {"declared_type"} else None
+    if scope is not None and not (isinstance(declared, str) and declared):
         return {"state": "error", "reasons": ["无法确认本次文件检查范围，请重新选择客户和文件用途"]}
     suffix = Path(filename).suffix.lower()
+    if suffix in _PICTURES and declared in _PICTURE_KINDS:
+        from documents.photo_inputs import validate_photo_input
+
+        # The same bounded decoding as a sample photo; only whether the picture opens is taken from it.
+        state = validate_photo_input(filename, content)["state"]
+        reasons = {"valid": [], "invalid": ["文件加密或异常，无法识别"]}.get(state, ["图片超出安全读取限制或暂时无法读取，尚未完成检查"])
+        return {"state": state, "reasons": reasons}
     if suffix not in {".xlsx", ".xls", ".xlsm", ".docx", ".doc", ".pdf"}:
         return {"state": "invalid", "reasons": ["非审核支持格式"]}
     try:
@@ -125,7 +143,10 @@ def validate_file(filename: str, content: bytes, *, scope: dict | None = None) -
                 if document.is_repaired:
                     return {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
             if not has_content:
-                return {"state": "invalid", "reasons": ["PDF 中没有可读取的文字，请上传含文字的文件"]}
+                if declared is None:
+                    return {"state": "invalid", "reasons": ["PDF 中没有可读取的文字，请上传含文字的文件"]}
+                # A scan: the audit transcribes its pages when a checker reads them.
+                has_content = True
         else:
             has_content = _excel_has_content(content, suffix)
     except LegacyDocConversionError as exc:

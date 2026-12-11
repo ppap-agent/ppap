@@ -252,3 +252,86 @@ def test_zip_password_flag_is_invalid_not_a_service_failure() -> None:
     pack_into("<H", data, data.index(b"PK\x01\x02") + 8, 1)
 
     assert validate_file("加密包.docx", bytes(data)) == {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
+
+
+def scanned_pdf(pages: int = 1) -> bytes:
+    """Pages that hold one picture each and no text layer."""
+    from PIL import Image
+
+    picture = BytesIO()
+    Image.new("RGB", (40, 30), "white").save(picture, format="PNG")
+    with fitz.open() as document:
+        for _ in range(pages):
+            page = document.new_page()
+            page.insert_image(page.rect, stream=picture.getvalue())
+        return document.tobytes()
+
+
+@pytest.mark.parametrize("declared", ["T17", "图纸"])
+def test_a_scan_passes_only_when_the_caller_declares_what_the_file_is(declared) -> None:
+    content = scanned_pdf(2)
+
+    assert validate_file("保证书.pdf", content) == {"state": "invalid", "reasons": ["PDF 中没有可读取的文字，请上传含文字的文件"]}
+    assert validate_file("保证书.pdf", content, scope={"declared_type": declared}) == {"state": "valid", "reasons": []}
+
+
+def test_a_declared_type_lets_nothing_else_through() -> None:
+    scope = {"declared_type": "T17"}
+    with fitz.open() as document:
+        document.new_page().insert_text((40, 40), "Secret text")
+        encrypted = document.tobytes(encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="owner", user_pw="password")
+        plain = document.tobytes()
+    damaged = scanned_pdf().rsplit(b"startxref\n", 1)[0] + b"startxref\n0\n%%EOF\n"
+    with fitz.open() as document:
+        for _ in range(1001):
+            document.new_page()
+        endless = document.tobytes()
+    empty = Workbook()
+    blank = BytesIO()
+    empty.save(blank)
+    empty.close()
+
+    unreadable = {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
+    assert validate_file("加密.pdf", encrypted, scope=scope) == unreadable
+    assert validate_file("局部损坏.pdf", damaged, scope=scope) == unreadable
+    assert validate_file("损坏.pdf", b"private broken content", scope=scope) == unreadable
+    assert validate_file("过多页面.pdf", endless, scope=scope) == {"state": "error", "reasons": ["文件检查超出安全限制，暂时无法完成检查"]}
+    assert validate_file("空表.xlsx", blank.getvalue(), scope=scope) == {"state": "invalid", "reasons": ["文件中没有可读取的内容"]}
+    assert validate_file("图纸.dwg", plain, scope=scope) == {"state": "invalid", "reasons": ["非审核支持格式"]}
+    assert validate_file("保证书.pdf", plain, scope=scope) == {"state": "valid", "reasons": []}
+
+
+@pytest.mark.parametrize("scope", [{"declared_type": ""}, {"declared_type": 17}, {"declared_type": "T17", "preset_key": "U13"}, {"customer_preference": "UAES"}, {}])
+def test_a_scope_the_check_does_not_know_is_never_a_pass(scope) -> None:
+    assert validate_file("保证书.pdf", scanned_pdf(), scope=scope) == {"state": "error", "reasons": ["无法确认本次文件检查范围，请重新选择客户和文件用途"]}
+
+
+def picture(kind: str = "JPEG") -> bytes:
+    from PIL import Image
+
+    content = BytesIO()
+    Image.new("RGB", (40, 30), "white").save(content, format=kind)
+    return content.getvalue()
+
+
+@pytest.mark.parametrize("filename,kind", [("图纸.jpg", "JPEG"), ("图纸.JPEG", "JPEG"), ("图纸.png", "PNG"), ("图纸.webp", "WEBP")])
+def test_a_picture_passes_only_as_a_declared_drawing(filename, kind) -> None:
+    content = picture(kind)
+    unsupported = {"state": "invalid", "reasons": ["非审核支持格式"]}
+
+    assert validate_file(filename, content, scope={"declared_type": "图纸"}) == {"state": "valid", "reasons": []}
+    assert validate_file(filename, content) == unsupported
+    # A file to audit, and the comparison kinds no picture was tried for, stay documents.
+    for declared in ("T17", "E12", "E11A"):
+        assert validate_file(filename, content, scope={"declared_type": declared}) == unsupported
+
+
+def test_a_declared_drawing_picture_must_open_as_what_its_name_says() -> None:
+    scope = {"declared_type": "图纸"}
+    unreadable = {"state": "invalid", "reasons": ["文件加密或异常，无法识别"]}
+
+    assert validate_file("图纸.jpg", b"private broken content", scope=scope) == unreadable
+    assert validate_file("图纸.png", picture("JPEG"), scope=scope) == unreadable
+    assert validate_file("图纸.jpg", picture()[:200], scope=scope) == unreadable
+    for filename in ("图纸.dwg", "图纸.dxf", "图纸.zip", "图纸.tif", "图纸.bmp"):
+        assert validate_file(filename, picture(), scope=scope) == {"state": "invalid", "reasons": ["非审核支持格式"]}

@@ -78,8 +78,8 @@ def bundle(round, files):
     return {"audits": audits, "files": files, "round_inputs": round["inputs"]}
 
 
-def opinion(round, files, required=(), *, number=1, customer="UAES", **extra):
-    return build_opinion(number=number, customer=customer, required_types=list(required), execution=round["execution"], **bundle(round, files), **extra)
+def opinion(round, files, *, number=1, customer="UAES", **extra):
+    return build_opinion(number=number, customer=customer, execution=round["execution"], **bundle(round, files), **extra)
 
 
 def missing_field(fid, point_id, field, source):
@@ -141,7 +141,7 @@ def test_ng_without_actions_keeps_the_checkers_words_and_ng_with_actions_uses_th
             result("plan", "CP:3", "PASS"),
         ],
     )
-    sheet = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划")], ["T11"])
+    sheet = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划")])
 
     assert sheet.conclusion == "NG"
     first, second = items(sheet)
@@ -173,32 +173,32 @@ def test_one_missing_document_across_files_is_one_item_under_the_missing_documen
         ],
     )
     files = [file_row("plan", "控制计划.xlsx", "控制计划"), file_row("chart", "过程流程图.pdf", "过程流程图")]
-    sheet = opinion(round, files, ["T09", "T11"])
+    sheet = opinion(round, files)
 
-    chart, plan, missing = sheet.sheet.groups
-    # Groups follow the 应交 types' order, not the files'; the same field in two files is two obligations (INV-05). A
-    # PDF is located to its page.
-    assert [(group.key, group.kind, group.document, group.file, group.count) for group in (chart, plan, missing)] == [
-        ("g1", "file", "过程流程图", "过程流程图.pdf", 1),
-        ("g2", "file", "控制计划", "控制计划.xlsx", 1),
+    plan, chart, missing = sheet.sheet.groups
+    # Groups follow the files' order; the same field in two files is two obligations (INV-05). A PDF is located to its
+    # page.
+    assert [(group.key, group.kind, group.document, group.file, group.count) for group in (plan, chart, missing)] == [
+        ("g1", "file", "控制计划", "控制计划.xlsx", 1),
+        ("g2", "file", "过程流程图", "过程流程图.pdf", 1),
         ("missing", "missing", "缺少的文件", None, 1),
     ]
-    assert chart.rows == (Row("1-1", "第 2 页", "“件号”没有填写", "需要：“件号”填写实际内容。", "《过程流程图》第 1 条"),)
-    assert plan.rows == (Row("1-2", "工作表「CP」B2", "“件号”没有填写", "需要：“件号”填写实际内容。", "《控制计划》第 1 条"),)
+    assert plan.rows == (Row("1-1", "工作表「CP」B2", "“件号”没有填写", "需要：“件号”填写实际内容。", "《控制计划》第 1 条"),)
+    assert chart.rows == (Row("1-2", "第 2 页", "“件号”没有填写", "需要：“件号”填写实际内容。", "《过程流程图》第 1 条"),)
     # The same document for the same part is one obligation (INV-07), only under the missing documents: no place, no
     # basis and no 「另见」 in the files that reported it.
     # It says which documents need it, by type, no clause cited, and the file the part number was read from (the point's
     # source): both checks read it from the control plan, so the flow chart is not said to write it.
     assert missing.rows == (Row("1-3", "", "缺少零件号 L120-01 的《潜在过程失效模式及后果分析》（《控制计划》《过程流程图》要用到；控制计划.xlsx 写的零件号是 L120-01）", "补交。", ""),)
     # It keeps the most urgent level of the clauses behind it (INV-08), though no level is shown.
-    supplier, _owners = _supplier(_Round(bundle(round, files)["audits"], files, round["inputs"], "UAES", ["T09", "T11"]))
+    supplier, _owners = _supplier(_Round(bundle(round, files)["audits"], files, round["inputs"], "UAES"))
     assert [item.level for item in supplier if item.missing] == ["A"]
-    assert sheet.markdown.split(LEAD)[0] == "**PPAP 第 1 轮意见 · 需修改 3 处（改 2 处、补交 1 份文件）**\n\n过程流程图 1 处 · 控制计划 1 处 · 缺少的文件 1 份\n\n"
+    assert sheet.markdown.split(LEAD)[0] == "**PPAP 第 1 轮意见 · 需修改 3 处（改 2 处、补交 1 份文件）**\n\n控制计划 1 处 · 过程流程图 1 处 · 缺少的文件 1 份\n\n"
     assert "**缺少的文件 · 1 份**\n\n1-3）缺少零件号 L120-01 的《潜在过程失效模式及后果分析》（《控制计划》《过程流程图》要用到；控制计划.xlsx 写的零件号是 L120-01） → 补交。\n" in sheet.markdown
     assert sheet.counts["files"] == 2 and sheet.conclusion == "NG"
 
 
-def test_a_required_type_nobody_submitted_is_listed_under_the_missing_documents_without_a_basis():
+def test_a_document_type_nobody_handed_in_is_no_item_and_only_a_checker_says_a_document_is_missing():
     round = frozen([target("plan", "控制计划", [("CP:1", "须写明件号")])], [result("plan", "CP:1", "PASS")])
     files = [
         file_row("plan", "控制计划.xlsx", "控制计划"),
@@ -206,13 +206,21 @@ def test_a_required_type_nobody_submitted_is_listed_under_the_missing_documents_
         file_row("pgqp", "PGQP1.xlsx", "E12", match={"state": "reference", "document_type": "E12"}),
         file_row("ir", "全功能检验报告.pdf", "全功能检验报告", match={"state": "unmatched", "document_type": "全功能检验报告"}),
     ]
-    sheet = opinion(round, files, ["T11", "T10"])
+    sheet = opinion(round, files)
 
-    assert sheet.conclusion == "NG"
-    (missing,) = sheet.sheet.groups
-    assert missing.rows == (Row("1-1", "", "潜在过程失效模式及后果分析：本次没有提交", "补交。", ""),)
-    # Only files handed in count as files to fix; no file list is repeated in the opinion. One group: no tally line.
-    assert sheet.markdown == "**PPAP 第 1 轮意见 · 需修改 1 处（补交 1 份文件）**\n\n" + LEAD + "\n\n**缺少的文件 · 1 份**\n\n1-1）潜在过程失效模式及后果分析：本次没有提交 → 补交。\n"
+    # PPAP keeps no list of documents that must be handed in (ADR 0003): whatever the round holds, the types it does
+    # not hold are no item, and neither is a file that was removed, only compared against, or matched no type.
+    assert (sheet.conclusion, sheet.sheet.groups, sheet.sheet.checks) == ("PASS", (), ())
+    assert sheet.markdown == "**PPAP 第 1 轮意见 · 无需修改**\n" and sheet.counts == {"supplier": 0, "customer": 0, "technical": 0, "files": 0}
+
+    # A checker whose clause needs another document says that one is missing: the one group without a file.
+    needed = {"point_id": "pfmea", "kind": "missing_document", "document": "潜在过程失效模式及后果分析", "part_number": "", "checked_versions": ["plan"], "sources": []}
+    asked = opinion(frozen([target("plan", "控制计划", [("CP:1", "须与 PFMEA 一致")])], [result("plan", "CP:1", "NG", points=[needed])]), files)
+    (missing,) = asked.sheet.groups
+    assert (asked.conclusion, missing.kind) == ("NG", "missing")
+    assert missing.rows == (Row("1-1", "", "缺少《潜在过程失效模式及后果分析》（《控制计划》要用到）", "补交。", ""),)
+    # One group: no tally line.
+    assert asked.markdown == "**PPAP 第 1 轮意见 · 需修改 1 处（补交 1 份文件）**\n\n" + LEAD + "\n\n**缺少的文件 · 1 份**\n\n1-1）缺少《潜在过程失效模式及后果分析》（《控制计划》要用到） → 补交。\n"
 
 
 def test_what_the_audit_cannot_decide_is_the_sqe_s_in_its_own_record_and_the_supplier_s_says_only_how_many():
@@ -230,13 +238,13 @@ def test_what_the_audit_cannot_decide_is_the_sqe_s_in_its_own_record_and_the_sup
             result("psw", "PSW:1", "UNABLE", sources=[signature], points=[unread], questions=[question]),
         ],
     )
-    sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")], ["T17"])
+    sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")])
 
     assert sheet.conclusion == "UNKNOWN" and items(sheet) == []
-    assert sheet.markdown == "**PPAP 第 1 轮意见 · 无需修改**\n\n另有 4 项由 SQE 在审批时核对。\n"
+    assert sheet.markdown == "**PPAP 第 1 轮意见 · 无需修改**\n\n另有 4 项由 SQE 在评审节点逐项确认。\n"
     # In the SQE's words, by place in the file (the same place in frozen order); what has no place comes last.
     assert sheet.checks_markdown == (
-        "**第 1 轮有 4 项要在审批时核对，逐项结论写在完成意见里。**\n\n"
+        "**第 1 轮有 4 项待 SQE 判断，在评审节点的「PPAP 预审」控件里逐项表态。**\n\n"
         "1-S1）零件提交保证书（PSW.pdf）第 1 页：第 1 页签字栏是否有供应商负责人签字？\n\n"
         "1-S2）零件提交保证书（PSW.pdf）第 3 页：核对《零件提交保证书》第 2 条（外观颜色须相近）\n\n"
         "1-S3）零件提交保证书（PSW.pdf）第 3 页：核对《零件提交保证书》第 3 条（须注明图纸版本）\n\n"
@@ -248,7 +256,7 @@ def test_what_the_audit_cannot_decide_is_the_sqe_s_in_its_own_record_and_the_sup
 def test_a_check_ppap_could_not_finish_is_for_the_sqe_and_a_round_that_did_not_run_to_its_end_is_incomplete():
     clauses = [("CP:1", "须写明件号"), ("CP:2", "须有批准签字")]
     partial = frozen([target("plan", "控制计划", clauses)], [result("plan", "CP:1", "PASS"), result("plan", "CP:2", "ERR")])
-    sheet = opinion(partial, [file_row("plan", "控制计划.xlsx", "控制计划")], ["T11"])
+    sheet = opinion(partial, [file_row("plan", "控制计划.xlsx", "控制计划")])
     # One check that did not finish in a round that ran to its end: never a pass, never the supplier's.
     assert (sheet.conclusion, items(sheet)) == ("UNKNOWN", [])
     assert [(check.number, check.document, check.file, check.location, check.check) for check in sheet.sheet.checks] == [
@@ -258,14 +266,14 @@ def test_a_check_ppap_could_not_finish_is_for_the_sqe_and_a_round_that_did_not_r
     assert sheet.counts["technical"] == 1
 
     with_ng = frozen([target("plan", "控制计划", clauses)], [result("plan", "CP:1", "NG", suggestions="件号为空"), result("plan", "CP:2", "ERR")])
-    assert opinion(with_ng, [file_row("plan", "控制计划.xlsx", "控制计划")], ["T11"]).conclusion == "NG"
+    assert opinion(with_ng, [file_row("plan", "控制计划.xlsx", "控制计划")]).conclusion == "NG"
 
     # A round that did not run to its end has no conclusion and no items, whatever it found: the supplier submits again.
     for findings in ([], [result("plan", "CP:1", "NG", suggestions="件号为空")]):
-        whole = opinion(frozen([target("plan", "控制计划", clauses)], findings, execution="failed"), [file_row("plan", "控制计划.xlsx", "控制计划")], ["T11"])
-        assert whole.conclusion == "INCOMPLETE" and whole.summary == "PPAP 第 1 轮没有审完，请重新提交预审" and whole.sheet is None
-        assert whole.markdown == "**PPAP 第 1 轮没有审完，请重新提交预审**\n\n没有审完的文件：控制计划.xlsx。\n"
-        assert whole.checks_markdown == "**PPAP 第 1 轮没有审完，请重新提交预审**\n"
+        whole = opinion(frozen([target("plan", "控制计划", clauses)], findings, execution="failed"), [file_row("plan", "控制计划.xlsx", "控制计划")])
+        assert whole.conclusion == "INCOMPLETE" and whole.summary == "PPAP 第 1 轮没有审完，请重新提交" and whole.sheet is None
+        assert whole.markdown == "**PPAP 第 1 轮没有审完，请重新提交**\n\n没有审完的文件：控制计划.xlsx。\n"
+        assert whole.checks_markdown == "**PPAP 第 1 轮没有审完，请重新提交**\n"
 
 
 def test_everything_settled_and_submitted_is_a_pass():
@@ -273,7 +281,7 @@ def test_everything_settled_and_submitted_is_a_pass():
         [target("plan", "控制计划", [("CP:1", "须写明件号")]), target("chart", "过程流程图", [("PFD:1", "须有工序号"), ("PFD:2", "仅适用于外协")])],
         [result("plan", "CP:1", "PASS"), result("chart", "PFD:1", "PASS"), result("chart", "PFD:2", "NA")],
     )
-    sheet = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划"), file_row("chart", "过程流程图.pdf", "过程流程图")], ["T09", "T11"])
+    sheet = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划"), file_row("chart", "过程流程图.pdf", "过程流程图")])
     assert (sheet.conclusion, sheet.sheet.groups, sheet.sheet.checks) == ("PASS", (), ())
     assert sheet.markdown == "**PPAP 第 1 轮意见 · 无需修改**\n" and sheet.checks_markdown == "**第 1 轮没有要 SQE 核对的项。**\n"
 
@@ -413,14 +421,12 @@ def test_cells_side_by_side_with_the_same_rows_are_one_block():
     assert _cells(["A1", "A2", "A3", "B1", "B2"]) == ["A1:A3", "B1", "B2"]
 
 
-def test_files_of_one_type_sit_together_with_the_required_types_first():
+def test_files_of_one_type_sit_together_in_the_order_the_types_first_come_up():
     inputs = [target("cp1", "控制计划", [("CP:1", "须写明件号")]), target("pfd", "过程流程图", [("PFD:1", "须有工序号")]), target("cp2", "控制计划", [("CP:1", "须写明件号")])]
     round = frozen(inputs, [result(fid, cid, "NG", suggestions="缺") for fid, cid in (("cp1", "CP:1"), ("pfd", "PFD:1"), ("cp2", "CP:1"))])
     files = [file_row("cp1", "CP-1.xlsx", "控制计划"), file_row("pfd", "PFD.xlsx", "过程流程图"), file_row("cp2", "CP-2.xlsx", "控制计划")]
-    # Without 应交 types: types as they first come up, a type's files together in upload order.
+    # Types as they first come up, a type's files together in upload order.
     assert [group.file for group in opinion(round, files).sheet.groups] == ["CP-1.xlsx", "CP-2.xlsx", "PFD.xlsx"]
-    # The space's 应交 types first, in their order.
-    assert [group.file for group in opinion(round, files, ["T09", "T11"]).sheet.groups] == ["PFD.xlsx", "CP-1.xlsx", "CP-2.xlsx"]
 
 
 def test_a_check_without_a_question_quotes_the_first_sentence_of_its_clause_whole():
@@ -448,15 +454,15 @@ def test_the_tally_names_the_file_when_two_groups_share_a_type():
         [target("one", "控制计划", [("CP:1", "须写明件号")]), target("two", "控制计划", [("CP:1", "须写明件号")])],
         [result("one", "CP:1", "NG", suggestions="件号为空"), result("two", "CP:1", "NG", suggestions="件号为空")],
     )
-    sheet = opinion(round, [file_row("one", "CP-1.xlsx", "控制计划"), file_row("two", "CP-2.xlsx", "控制计划")], ["T11", "T10"])
-    assert "\n\n控制计划（CP-1.xlsx）1 处 · 控制计划（CP-2.xlsx）1 处 · 缺少的文件 1 份\n\n" in sheet.markdown
+    sheet = opinion(round, [file_row("one", "CP-1.xlsx", "控制计划"), file_row("two", "CP-2.xlsx", "控制计划")])
+    assert "\n\n控制计划（CP-1.xlsx）1 处 · 控制计划（CP-2.xlsx）1 处\n\n" in sheet.markdown
 
 
 def test_text_from_originals_and_checkers_cannot_become_a_link_mention_html_or_another_line():
     hostile = "A|B `code` <img src=x onerror=alert(1)> @所有人 [点我](https://evil.example/x) www.evil.example\n1. 新行 <!-- mention:{} -->"
     name = "控制计划|v2 <b>@张三</b>.xlsx"
     round = frozen([target("plan", "控制计划", [("CP:1", "须写明件号 <u>[见附录]</u>")])], [result("plan", "CP:1", "NG", suggestions=hostile, sources=[cell("plan", "C3")])])
-    sheet = opinion(round, [file_row("plan", name, "控制计划")], ["T11"])
+    sheet = opinion(round, [file_row("plan", name, "控制计划")])
 
     title, *body = sheet.markdown.splitlines()
     assert title == "**PPAP 第 1 轮意见 · 需修改 1 处**" and [line for line in body if line] == [
@@ -487,7 +493,7 @@ def test_the_sheet_kept_as_json_renders_the_same_records():
         [result("plan", "CP:1", "NG", sources=[psw], points=[dict(wrong)]), result("fmea", "FM:1", "NG", sources=[psw], points=[dict(wrong)]), result("psw", "PSW:1", "UNABLE", sources=[psw])],
     )
     files = [file_row("plan", "CP-1.xlsx", "控制计划"), file_row("fmea", "PFMEA.xlsx", "潜在过程失效模式及后果分析"), file_row("psw", "PSW.pdf", "零件提交保证书")]
-    sheet = opinion(round, files, ["T11", "T04"], number=3)
+    sheet = opinion(round, files, number=3)
     kept = sheet_from_json(sheet_json(sheet.sheet))
     assert kept == sheet.sheet
     assert render(kept, sheet.summary) == sheet.markdown and render_checks(3, kept) == sheet.checks_markdown
@@ -526,14 +532,6 @@ def test_the_sheet_kept_as_json_renders_the_same_records():
                 "count": 0,
                 "rows": [{"kind": "see_also", "number": "3-1", "target": "g1", "target_document": "控制计划"}],
             },
-            {
-                "key": "missing",
-                "kind": "missing",
-                "document": "缺少的文件",
-                "file": None,
-                "count": 1,
-                "rows": [{"kind": "item", "number": "3-2", "location": "", "problem": "材料产品及分供清单：本次没有提交", "fix": "补交。", "basis": ""}],
-            },
         ],
         "checks": [{"number": "3-S1", "document": "零件提交保证书", "file": "PSW.pdf", "location": "第 1 页", "check": "核对《零件提交保证书》第 1 条（须有签字）"}],
     }
@@ -546,10 +544,10 @@ def test_the_same_input_gives_the_same_text_and_a_record_too_long_drops_the_last
     findings += [result("psw", "PSW:1", "NG", suggestions="签字栏为空"), result("psw", "PSW:2", "UNABLE", suggestions="重量看不清")]
     round = frozen([plan, psw], findings)
     files = [file_row("plan", "控制计划.xlsx", "控制计划"), file_row("psw", "PSW.pdf", "零件提交保证书")]
-    whole = opinion(round, files, ["T11", "T17"])
-    assert opinion(deepcopy(round), deepcopy(files), ["T17", "T11"]) == whole
+    whole = opinion(round, files)
+    assert opinion(deepcopy(round), deepcopy(files)) == whole
 
-    short = opinion(round, files, ["T11", "T17"], limit=3000)
+    short = opinion(round, files, limit=3000)
     assert len(short.markdown) <= 3000 < len(whole.markdown)
     # Only the record is cut: the sheet and its counts stay whole, and so do the titles and the tally.
     assert short.sheet == whole.sheet and short.counts == whole.counts
@@ -557,10 +555,10 @@ def test_the_same_input_gives_the_same_text_and_a_record_too_long_drops_the_last
     assert "**控制计划（控制计划.xlsx）· 60 处**" in short.markdown
     listed = [line.split("）", 1)[0] for line in short.markdown.splitlines() if line.startswith("1-")]
     unlisted = int(short.markdown.split("另有 ", 1)[1].split(" 处未在这里列出", 1)[0])
-    assert len(listed) + unlisted == 61 and "处未在这里列出，逐条见交资料节点里的「PPAP 预审」。" in short.markdown
+    assert len(listed) + unlisted == 61 and "处未在这里列出，逐条见递交节点里的「PPAP 预审」控件。" in short.markdown
     # The longest group lost its last items, numbers unchanged; the shorter one stands, and the SQE's count.
     assert listed == [f"1-{index}" for index in range(1, len(listed))] + ["1-61"]
-    assert short.markdown.endswith("另有 1 项由 SQE 在审批时核对。\n")
+    assert short.markdown.endswith("另有 1 项由 SQE 在评审节点逐项确认。\n")
 
 
 def test_an_item_cut_takes_its_see_also_and_an_emptied_group_its_title():
@@ -610,9 +608,9 @@ def test_a_record_cut_short_leaves_out_no_more_items_than_it_must():
 def test_the_sqe_s_record_too_long_drops_its_last_checks():
     clauses = [(f"PSW:{index}", f"第 {index} 项须核对" + "很长的要求" * 10) for index in range(1, 31)]
     round = frozen([target("psw", "零件提交保证书", clauses)], [result("psw", cid, "UNABLE") for cid, _text in clauses])
-    sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")], ["T17"], limit=1500)
+    sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")], limit=1500)
     assert len(sheet.checks_markdown) <= 1500 and len(sheet.sheet.checks) == 30
-    assert sheet.checks_markdown.startswith("**第 1 轮有 30 项要在审批时核对，逐项结论写在完成意见里。**\n")
+    assert sheet.checks_markdown.startswith("**第 1 轮有 30 项待 SQE 判断，在评审节点的「PPAP 预审」控件里逐项表态。**\n")
     listed = [line for line in sheet.checks_markdown.splitlines() if line.startswith("1-S")]
     assert listed[-1].startswith(f"1-S{len(listed)}）") and sheet.checks_markdown.endswith(f"另有 {30 - len(listed)} 项未在这里列出。\n")
 
@@ -625,7 +623,7 @@ def test_a_finding_that_only_waits_on_another_files_fix_is_named_on_that_item_no
         [target("plan", "控制计划", [("CP:1", "须写明件号")]), target("msa", "测量系统分析评价", [("MSA:2", "按件号与控制计划比对")])],
         [result("plan", "CP:1", "NG", sources=[span], points=[owner], severity="B"), result("msa", "MSA:2", "UNABLE", sources=[span], points=[waits])],
     )
-    sheet = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划"), file_row("msa", "MSA.xlsx", "测量系统分析评价")], ["T07", "T11"])
+    sheet = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划"), file_row("msa", "MSA.xlsx", "测量系统分析评价")])
 
     (row,) = items(sheet)
     assert row.fix == "需要：“件号”填写实际内容。改好后将一并重新核对《测量系统分析评价》第 2 条。"
@@ -636,7 +634,7 @@ def test_a_clause_settled_by_a_confirmed_original_fact_reads_as_that_confirmatio
     round = frozen([target("psw", "零件提交保证书", [("PSW:1", "须有供应商负责人签字")])], [result("psw", "PSW:1", "UNABLE", suggestions="签字栏为扫描件，未能读出", sources=[block("psw", 1)])])
     confirmed = {"status": "NG", "suggestions": "人工确认原件存在不满足项：签字栏为空", "confirmed_by": "SQE", "confirmed_at": "2026-12-10T00:00:00Z", "sources": []}
     round["fact_results"] = {"psw:rule:PSW:1": confirmed}
-    sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")], ["T17"])
+    sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")])
     assert sheet.conclusion == "NG" and sheet.sheet.checks == ()
     assert [(row.problem, row.location) for row in items(sheet)] == [("人工确认原件存在不满足项：签字栏为空", "第 1 页")]
 
@@ -646,7 +644,7 @@ def test_a_clause_settled_ng_by_answered_facts_does_not_ask_its_questions_again(
     round = frozen([target("psw", "零件提交保证书", [("PSW:1", "须有供应商负责人签字")])], [result("psw", "PSW:1", "UNABLE", sources=[block("psw", 1)], questions=ask)])
     confirmed = {"status": "NG", "suggestions": "人工确认原件存在不满足项：签字栏为空", "confirmed_by": "SQE", "confirmed_at": "2026-12-10T00:00:00Z", "sources": []}
     round["fact_results"] = {"psw:rule:PSW:1": confirmed}
-    sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")], ["T17"])
+    sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")])
     assert sheet.conclusion == "NG" and sheet.sheet.checks == ()
 
 
@@ -702,17 +700,16 @@ def test_a_document_asked_for_by_many_checks_is_handed_in_once_and_says_which_do
             result("pce", "PCE:4", "NG", sources=[written], points=[dict(needs("pgqp", "采购件质量计划（PGQP1）", seen, part="F01RD0Y776"), sources=[written])]),
         ],
     )
-    sheet = opinion(round, files, ["T07", "T10"])
+    sheet = opinion(round, files)
 
     (missing,) = sheet.sheet.groups
-    # One row per document and part, exactly as named: a look-alike name is another document. An 应交 type nobody
-    # submitted keeps its words and takes the checks that need it too.
+    # One row per document and part, exactly as named: a look-alike name is another document.
     assert [(row.number, row.problem, row.fix) for row in missing.rows] == [
-        ("1-1", "潜在过程失效模式及后果分析：本次没有提交（《控制计划》要用到）", "补交。"),
         # A document is handed in whole: no 「本条还有其他要求」, though the clause asking for it has more.
-        ("1-2", "缺少《图纸》（《控制计划》要用到）", "补交。"),
-        ("1-3", "缺少《采购件质量计划（PGQP1）》（《控制计划》《测量系统分析评价》要用到）", "补交。"),
-        ("1-4", "缺少《采购件质量计划》（《控制计划》要用到）", "补交。"),
+        ("1-1", "缺少《图纸》（《控制计划》要用到）", "补交。"),
+        ("1-2", "缺少《采购件质量计划（PGQP1）》（《控制计划》《测量系统分析评价》要用到）", "补交。"),
+        ("1-3", "缺少《采购件质量计划》（《控制计划》要用到）", "补交。"),
+        ("1-4", "缺少《潜在过程失效模式及后果分析》（《控制计划》要用到）", "补交。"),
         ("1-5", "缺少零件号 F01RD0Y776 的《采购件质量计划（PGQP1）》（《过程能力研究》要用到；CPK.xlsx 写的零件号是 F01RD0Y776）", "补交。"),
     ]
     assert all(row.location == row.basis == "" for row in missing.rows)
@@ -731,7 +728,7 @@ def test_the_same_finding_on_the_same_places_from_each_file_of_a_type_is_one_ite
         [result(fid, "MSA:1", "NG", suggestions=plan_text, sources=shared) for fid in ("msa1", "msa2", "msa3")],
     )
     files = [file_row(fid, f"MSA-{index}.xls", "测量系统分析评价") for index, fid in enumerate(("msa1", "msa2", "msa3"), 1)]
-    sheet = opinion(round, files, ["T07"])
+    sheet = opinion(round, files)
 
     first, second, third = sheet.sheet.groups
     # A file with no place of its own in it is named all the same, so its 「另见」 points to an item that names it.

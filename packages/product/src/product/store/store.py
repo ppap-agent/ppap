@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -34,7 +34,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from product.checker_verification import frozen_checker_verification
-from product.customers import by_key
+from product.customers import by_key, type_code
 from product.db import connect
 from product.feishu import UserTokens
 from product.feishu_notifications import task_notification_card
@@ -124,6 +124,12 @@ def _now() -> datetime:
 
 def _file_job_view(job_id: str, payload: dict, status: str, result, expired: bool) -> dict:
     return {"id": job_id, **payload, "status": "unknown" if status == "leased" and expired else status, "result": result}
+
+
+def _declared_scope(scope: object) -> str | None:
+    """The type a file was checked as when the task's caller declares what the file is; None for any other scope."""
+    value = scope.get("declared_type") if isinstance(scope, dict) and set(scope) == {"declared_type"} else None
+    return value if isinstance(value, str) and value and value == value.strip() and len(value) <= 100 else None
 
 
 def _as_uuid(value: str) -> str | None:
@@ -1075,7 +1081,8 @@ class AuthStore:
             raise ValueError("invalid_rule_request") from None
         payload = {"source_file_id": file_id, "source_file_version_id": version_id, "initiating_user_id": principal.user_id}
         if scope is not None:
-            if scope != {"customer_preference": "UAES", "preset_key": "U13"}:
+            # A check under a declared type is only ever used by a task that declares that type for the file.
+            if scope != {"customer_preference": "UAES", "preset_key": "U13"} and _declared_scope(scope) is None:
                 raise ValueError("invalid_validation_scope")
             payload["scope"] = dict(scope)
         with self._conn() as conn:
@@ -1265,7 +1272,10 @@ class AuthStore:
                 result["source"] = {"kind": "meego_work_item"}
             return result
 
-    def create_audit_task(self, principal: Principal, body: dict, *, usage_policy=None, meego_first_target: str | None = None) -> dict:
+    def create_audit_task(self, principal: Principal, body: dict, *, usage_policy=None, meego_first_target: str | None = None, declared_types: Mapping[str, str] | None = None) -> dict:
+        """``declared_types``: what the caller already knows each file to be, by ``file_version_id`` — the type code of
+        a file to audit, or the kind of a ``reference_only`` file. Such a file's type is never inferred; only an
+        authenticated intake that owns this knowledge (a Feishu Project column bound to one type) passes it."""
         request_id = _as_uuid(str(body.get("request_id") or ""))
         revising = "task_id" in body or "expected_revision" in body
         promoting = "source_draft_id" in body or "expected_draft_revision" in body
@@ -1322,6 +1332,15 @@ class AuthStore:
                 normalized[-1]["reference_only"] = True
         if not any(row["selection"] == "selected" for row in normalized):
             raise ValueError("selected_file_required")
+        if declared_types:
+            rows = {row["file_version_id"]: row for row in normalized}
+            for key, value in declared_types.items():
+                row = rows.get(_as_uuid(str(key or "")) or "")
+                # A prepared upload carries no declaration, and a rule chosen by hand already names the type.
+                if promoting or row is None or row.get("preferred_rule_version_id") or not isinstance(value, str) or not value.strip() or len(value) > 100:
+                    raise ValueError("invalid_task_request")
+                # On the row, so the request's identity includes it only when something is declared.
+                row["declared_type"] = value.strip()
         # The writeback target is fixed with the task's first inputs; revising or promoting keeps the one already saved.
         target = normalize_external_ref(body["writeback_target"]) if body.get("writeback_target") is not None else None
         if meego_first_target is not None:
@@ -1472,9 +1491,14 @@ class AuthStore:
                 raise ValueError("file_validation_required")
             if row["selection"] != "removed" and (validation["status"] != "succeeded" or (validation.get("result") or {}).get("state") != "valid"):
                 raise ValueError("file_validation_required")
-            validation_scopes[row["file_version_id"]] = validation.get("scope")
-            if row["selection"] != "removed" and validation.get("scope") and (customer != "UAES" or validation["scope"] != {"customer_preference": "UAES", "preset_key": "U13"}):
-                raise ValueError("validation_scope_mismatch")
+            scope = validation.get("scope")
+            checked_as = _declared_scope(scope)
+            # Recognition is told of the photo scope only; a declared type reaches it as the declaration itself.
+            validation_scopes[row["file_version_id"]] = None if checked_as else scope
+            if row["selection"] != "removed" and scope:
+                # What was let through for a declared type stands for that declaration alone, never for a file whose type is inferred.
+                if checked_as != row.get("declared_type") if checked_as else customer != "UAES" or scope != {"customer_preference": "UAES", "preset_key": "U13"}:
+                    raise ValueError("validation_scope_mismatch")
         # Two files with the same content would be audited and charged twice for one result.
         selected_ids = [row["file_version_id"] for row in files if row["selection"] == "selected"]
         query = "SELECT sha256 FROM product.file_versions WHERE tenant_id=%s AND id=ANY(%s::uuid[]) AND sha256 IS NOT NULL"
@@ -1516,6 +1540,13 @@ class AuthStore:
             chosen = next((rule for rule in candidates if rule["id"] == preferred), None) if preferred else None
             if row["selection"] == "selected" and preferred and chosen is None:
                 raise ValueError("rule_candidate_expired")
+            declared = row.get("declared_type")
+            if row["selection"] == "selected" and declared and not reference_only:
+                # The declared code names exactly one of the customer's rules; recognition gets no other candidate.
+                typed = [rule for rule in candidates if type_code(rule.get("type"), customer) == declared]
+                if len(typed) != 1:
+                    raise ValueError("declared_type_unavailable")
+                chosen = typed[0]
             analysis_id = (receipt_id or str(uuid.uuid4())) if row["selection"] == "selected" else None
             if analysis_id:
                 payload = {
@@ -1531,6 +1562,8 @@ class AuthStore:
                     "reference_only": reference_only,
                     "validation_scope": validation_scopes.get(row["file_version_id"]),
                 }
+                if declared:
+                    payload["declared_type"] = declared
                 if replacement:
                     payload["replacement_of_file_version_id"] = replacement
                 if retained_replacements:
@@ -1542,7 +1575,7 @@ class AuthStore:
                     payload["confirmed_match"] = {
                         "matching_status": "reference" if reference_only else "matched",
                         "matched_rule_id": preferred,
-                        "document_type": (inherited["rule"] or {}).get("body", {}).get("type") or inherited["recognition"].get("document_type"),
+                        "document_type": declared or (inherited["rule"] or {}).get("body", {}).get("type") or inherited["recognition"].get("document_type"),
                         "metadata": inherited["recognition"].get("metadata") or {"customer": None, "model": None, "project": None, "part": None, "part_number": None},
                         "notices": [],
                     }
@@ -2377,6 +2410,7 @@ class AuthStore:
             checked = validation.get("result")
             if not isinstance(checked, dict) or checked.get("state") not in {"valid", "invalid", "error"}:
                 checked = {"state": "checking", "reasons": []}
+            checked_as = _declared_scope(validation.get("scope"))
             match: dict[str, Any] | None = None
             if row["selection"] == "selected":
                 payload = row["analysis_payload"] or {}
@@ -2413,6 +2447,9 @@ class AuthStore:
                             match.update(state="failed", gaps=["matching_snapshot_invalid"])
                 elif row["analysis_expired"]:
                     match["gaps"] = ["matching_result_unknown"]
+                if checked_as and checked_as != payload.get("declared_type") and match["state"] in {"matched", "reference", "unmatched"}:
+                    # Checked again at every read, so nothing is confirmed on a check made for another declaration.
+                    match.update(state="failed", rule=None, gaps=[*match["gaps"], "validation_scope_mismatch"])
                 if row["analysis_updated_at"]:
                     updated = max(updated, row["analysis_updated_at"])
             files.append(
@@ -2423,7 +2460,7 @@ class AuthStore:
                     "removal_reason": row["removal_reason"],
                     **({"validation_id": str(row["validation_job_id"])} if row["validation_job_id"] else {}),
                     "validation": checked,
-                    **({"validation_scope": validation["scope"]} if validation.get("scope") else {}),
+                    **({"validation_scope": validation["scope"]} if validation.get("scope") and not checked_as else {}),
                     "match": match,
                     **({"preferred_rule_version_id": str(row["rule_version_id"])} if row["rule_version_id"] else {}),
                     **({"replacement_of_file_version_id": replacement} if replacement else {}),

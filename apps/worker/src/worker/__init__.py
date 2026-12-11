@@ -79,6 +79,7 @@ def process_file_job(store, claimed, ident, ai=None) -> dict:
                         customer_preference=payload["customer_preference"],
                         reference_only=bool(payload.get("reference_only")),
                         validation_scope=payload.get("validation_scope"),
+                        declared_type=payload.get("declared_type"),
                     )
                 )
                 result["source_file_version_id"] = version.id

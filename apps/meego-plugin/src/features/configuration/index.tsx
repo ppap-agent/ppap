@@ -1,30 +1,28 @@
 // The plugin's configuration page: what a space admin has to have in place before suppliers can submit, as a list.
-// PPAP checks and fixes what it can (the customer's rules and required files, the fields); the rest is done in Feishu
-// Project and only described. Every request carries a fresh auth code; no session.
-import { Banner, Button, Checkbox, Empty, Form, List, Select, Spin, Tag, Typography } from '@douyinfe/semi-ui';
+// PPAP checks and fixes what it can (its own fields; the customer and the two tables of fields, see Tables.tsx); the
+// rest is done in Feishu Project and only described. Every request carries a fresh auth code; no session.
+import { Banner, Button, Empty, List, Select, Spin, Tag, Typography } from '@douyinfe/semi-ui';
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { pluginId, PPAP_API_URL } from '../../shared/config';
 import { toast, useReturn } from '../../shared/feedback';
 import { mountEntry } from '../../shared/mount-entry';
 import { PpapError, refused, replyError, say } from '../../shared/ppap';
+import { audited, REVIEW_KEYS, same, type Settings } from './settings';
+import { Tables, type Sources } from './Tables';
 import './style.css';
 
 const { Title, Text } = Typography;
 
 type FieldRow = { key?: string; name: string; state: string; detail?: string | null };
-type Customer = { key: string; name: string; types: { code: string; name: string }[] };
-type Settings = { customer: string; required_types: string[]; updated_by?: string | null; updated_at?: string | null };
-type Plan = {
+type Plan = Sources & {
   space: { name: string };
   work_item_types: { key: string; name: string }[];
   work_item_type_key: string | null;
-  /** Types whose customer and required files are already saved, when PPAP says so. */
+  /** Types whose settings are already saved, when PPAP says so. */
   configured_types?: string[];
   fields: FieldRow[];
-  customers: Customer[];
-  settings: Settings | null;
 };
-type Change = { apply?: true; settings?: { customer: string; required_types: string[] } };
+type Change = { apply?: true; settings?: Settings };
 type Status = 'done' | 'todo' | 'manual';
 
 const READY = new Set(['ready', 'created']);
@@ -34,24 +32,20 @@ const statusTag: Record<Status, ReactNode> = {
   todo: <Tag color="orange" type="light">待处理</Tag>,
   manual: <Tag color="grey" type="light">需手动</Tag>,
 };
-// What only Feishu Project can do; PPAP cannot check it, only describe it. Each step on a line of its own.
+// What only Feishu Project can do; PPAP cannot check it, only describe it. Each step on a line of its own. The control
+// finds out by itself which node hands the files in and which reviews them, so no node is named to PPAP.
 const MANUAL: { title: string; steps: string[] }[] = [
-  { title: '交资料节点表单', steps: [
-    '在供应商交资料的节点表单里，依次放「PPAP 资料」字段和「PPAP 预审」控件。不放「PPAP 审核意见」和「PPAP 审核结论」。',
-    '给这个节点加一个到达事件，把「PPAP 资料」的编辑权限放开给供应商角色和空间管理员。',
+  { title: '节点表单里的控件', steps: [
+    '把「PPAP 预审」控件放进供应商递交资料的节点表单，和 SQE 评审资料的节点表单。',
+    '「PPAP 审核结论」「PPAP 审核意见」「PPAP 核对项」不放进递交节点的表单：递交后表单会锁住，放在里面退回时就写不进去。',
   ] },
-  { title: '流转条件', steps: [
-    '给这个节点设完成条件，只加一条：「PPAP 审核结论」同时选中 符合、待审核、人工放行 三项（几条条件要同时成立，拆成三条就永远完成不了）。',
-    '失败提示写：「PPAP 审核结论」为符合、待审核或人工放行时才能完成。请在「PPAP 预审」里提交预审，按列出的各项改好后再提交。',
+  { title: '递交节点的完成条件', steps: [
+    '给递交节点设完成条件，只加一条：「PPAP 审核结论」同时选中 符合、待审核、人工放行 三项（几条条件要同时成立，拆成三条就永远完成不了）。',
+    '失败提示写：预审通过后才能递交。',
   ] },
-  { title: '结论字段权限', steps: ['「PPAP 审核结论」只给 SQE 和空间管理员编辑，供应商只读。'] },
-  { title: 'SQE 审批节点', steps: [
-    '节点表单依次放「PPAP 审核结论」「PPAP 核对项」「PPAP 资料」。',
-    '「节点流转 → 节点必填字段」里选「整体完成结论」。',
-    'SQE 在整体完成意见里写逐项核对结论。这是 SQE 的做法，飞书项目不强制：节点设置里的「需填写整体完成意见」拦不住不写意见就完成。',
-    '加一个到达事件，把「PPAP 资料」限制为只有空间管理员能改。',
-  ] },
-  { title: '详情页', steps: ['工作项详情的 PPAP 分组改为单栏，依次放「PPAP 审核结论」「PPAP 审核意见」，不放「PPAP 资料」。'] },
+  { title: '递交后锁住表单', steps: ['给递交节点加一个完成事件：节点表单所有字段不可编辑。节点被退回后会自动解锁，要换文件先退回节点。'] },
+  { title: '后面各级评审的表单', steps: ['把「PPAP 审核结论」「PPAP 核对项」放进后面各级评审节点的表单，评审的人在自己的表单里就能看到。'] },
+  { title: '字段权限', steps: ['在权限管理里，把「PPAP 审核结论」的编辑权限、「PPAP 核对项」的查看权限只给主机厂一方。'] },
 ];
 
 async function request(space: string, type: string | null, change: Change = {}): Promise<Plan> {
@@ -76,12 +70,37 @@ function closed(error: unknown): string {
   return '';
 }
 
+// Why PPAP did not save the tables, for the codes that may come without a sentence of their own.
+const NOT_SAVED: Record<string, string> = {
+  invalid_space_settings: '这份设置不完整，没有保存。请刷新页面后重新填写。',
+  customer_not_offered: '这个客户现在不能选，请重新选客户。',
+  type_not_in_customer: '有的文件类型不属于所选客户，请重新选客户后再核对一遍。',
+  field_bound_twice: '有一个栏被选了两次，一个栏只能选一次。',
+  field_not_attachment: '「文件放在哪个栏」里只能选附件栏，请重新选。',
+  field_type_mismatch: '「评审结果写到哪」里有栏的类型不对：认可状态要单选栏，分类要单选栏或文本栏，截止日期要日期栏，清单要附件栏。',
+  approval_options_invalid: '认可状态的三个选项要各不相同，并且都是这个栏里的选项。',
+};
+
 function failureText(error: unknown): string {
   if (!(error instanceof PpapError)) return '没有读到飞书项目里的设置，请稍后重试。';
   if (error.code === 'space_unknown') return '没有取得当前空间，请从空间的插件管理里重新打开设置。';
   if (error.code === 'space_switched') return '当前空间已切换，请重新打开设置。';
   if (error.code === 'configuration_mismatch') return '读到的设置不是所选的工作项类型，请重试。';
-  return closed(error) || say(error);
+  return closed(error) || error.text || NOT_SAVED[error.code] || say(error);
+}
+
+/** The saved tables in a few words: enough to see which kinds of file still have no field without opening them. */
+function savedLines(plan: Plan, saved: Settings): string[] {
+  const customer = plan.customers.find(row => row.code === saved.customer);
+  const types = audited(customer, plan.reference_kinds ?? []);
+  const without = types.filter(type => !saved.type_fields.some(row => !row.reference && row.type_code === type.code));
+  const references = saved.type_fields.filter(row => row.reference).length;
+  const written = REVIEW_KEYS.filter(key => key.endsWith('_field_key') && saved.review_fields?.[key]).length;
+  return [
+    `${customer?.name ?? '客户已不能选，请重新选'} · ${types.length} 种文件里 ${types.length - without.length} 种已有栏${references ? ` · ${references} 个栏只用来比对` : ''}`,
+    ...(without.length ? [`还没有栏：${without.map(type => type.name).join('、')}`] : []),
+    written ? `评审结果写到 ${written} 个栏` : '评审结果不写进栏，确认时只完成或退回节点',
+  ];
 }
 
 /** The fields item: ready, what is missing (PPAP adds it), or one sentence per field PPAP cannot fix. */
@@ -102,43 +121,13 @@ function fieldsItem(fields: FieldRow[]): { status: Status; text: ReactNode; fixa
   };
 }
 
-function RulesForm({ customers, saved, busy, onSave, onCancel }: {
-  customers: Customer[]; saved: Settings | null; busy: boolean;
-  onSave: (settings: { customer: string; required_types: string[] }) => void; onCancel: () => void;
-}) {
-  return <Form className="configuration-form" labelPosition="top" initValues={{ customer: saved?.customer, types: saved?.required_types ?? [] }}
-    onSubmit={values => onSave({ customer: values.customer, required_types: values.types })}>
-    {({ values, formApi }) => {
-      const chosen = customers.find(row => row.key === values.customer) ?? null;
-      const all = chosen?.types.map(type => type.code) ?? [];
-      const picked: string[] = (values.types ?? []).filter((code: string) => all.includes(code));
-      return <>
-        <Form.Select field="customer" label="客户" aria-label="客户" placeholder="选择客户" disabled={busy} style={{ width: 240, maxWidth: '100%' }}
-          optionList={customers.map(row => ({ value: row.key, label: row.name }))}
-          // Every type of the customer's list is expected until the admin narrows it down.
-          onChange={key => formApi.setValue('types', customers.find(row => row.key === key)?.types.map(type => type.code) ?? [])} />
-        {chosen && <>
-          <Checkbox className="configuration-all" checked={picked.length === all.length} indeterminate={picked.length > 0 && picked.length < all.length}
-            disabled={busy} onChange={event => formApi.setValue('types', event.target.checked ? all : [])}>全选（{picked.length} / {all.length}）</Checkbox>
-          <Form.CheckboxGroup field="types" label="应交文件" noLabel direction="horizontal" disabled={busy}
-            options={chosen.types.map(type => ({ value: type.code, label: type.name }))} />
-        </>}
-        <div className="ppap-row">
-          <Button htmlType="submit" theme="solid" type="primary" loading={busy} disabled={busy || !chosen || picked.length === 0}>保存</Button>
-          <Button disabled={busy} onClick={onCancel}>取消</Button>
-          {chosen && picked.length === 0 && <Text type="warning" size="small">至少选一种应交文件。</Text>}
-        </div>
-      </>;
-    }}
-  </Form>;
-}
-
 function Configuration() {
   const [plan, setPlan] = useState<Plan | null>(null);
   const [busy, setBusy] = useState<'read' | 'apply' | 'save' | null>('read');
   const [failure, setFailure] = useState<{ text: string; final: boolean } | null>(null);
   const [notice, setNotice] = useState('');
   const [editing, setEditing] = useState(false);
+  const [refusal, setRefusal] = useState('');
   const latest = useRef(0);
   const writing = useRef(false);
   const space = useRef('');
@@ -150,7 +139,9 @@ function Configuration() {
     writing.current = writes;
     setBusy(change.apply ? 'apply' : change.settings ? 'save' : 'read');
     // A note asking to check an unsure write stays through reads, until the next write.
-    if (writes) setNotice('');
+    if (writes) { setNotice(''); setRefusal(''); }
+    // The tables stay open until the save is known to be in, whatever a read in between brings.
+    if (change.settings) setEditing(true);
     try {
       const { spaceId } = await window.JSSDK.configuration.getContext();
       if (!spaceId) throw new PpapError('space_unknown', 0);
@@ -163,9 +154,10 @@ function Configuration() {
       } catch (error) {
         if (!writes || refused(error)) throw error;
         // The write may have gone through. Read what is there now; never send it again.
-        confirmed = false;
-        if (latest.current === id) setNotice(change.apply ? '不确定字段是否已补齐，已重新读取，请核对。' : '不确定是否已保存，已重新读取，请核对后再保存。');
         result = await request(spaceId, type);
+        // What is there now settles a save: the same tables mean it went in.
+        confirmed = Boolean(change.settings) && same(result.settings, change.settings);
+        if (latest.current === id && !confirmed) setNotice(change.apply ? '不确定字段是否已补齐，已重新读取，请核对。' : '没有确认保存成功：重新读取到的还不是刚才的内容，请再保存一次。');
       }
       if (latest.current !== id) return;
       // Without a choice yet: the type already set up, else the first.
@@ -183,7 +175,8 @@ function Configuration() {
       }
     } catch (error) {
       if (latest.current !== id) return;
-      if (writes && refused(error) && !closed(error)) toast('error', failureText(error));
+      if (change.settings && refused(error) && !closed(error)) setRefusal(failureText(error));
+      else if (writes && refused(error) && !closed(error)) toast('error', failureText(error));
       else setFailure({ text: failureText(error), final: Boolean(closed(error)) });
     } finally {
       if (latest.current === id) { writing.current = false; setBusy(null); }
@@ -198,7 +191,7 @@ function Configuration() {
     {types && types.length > 1 && <span id="configuration-type" className="ppap-hidden">工作项类型</span>}
     {types && types.length > 1 && <Select aria-labelledby="configuration-type" value={selected ?? undefined} disabled={busy !== null}
       optionList={types.map(type => ({ value: type.key, label: type.name }))}
-      onChange={value => { setEditing(false); setNotice(''); void run(String(value)); }} style={{ minWidth: 180, maxWidth: '100%' }} />}
+      onChange={value => { setEditing(false); setNotice(''); setRefusal(''); void run(String(value)); }} style={{ minWidth: 180, maxWidth: '100%' }} />}
   </div>;
 
   if (!plan) {
@@ -214,25 +207,27 @@ function Configuration() {
   }
 
   const saved = plan.settings;
-  const customer = saved ? plan.customers.find(row => row.key === saved.customer) : undefined;
   const fields = fieldsItem(plan.fields);
+  // Nothing saved yet: the tables are the thing to do, so they are open. Saved ones open on request.
+  const open = editing || !saved;
   const items: { title: string; status: Status; text: ReactNode; action?: ReactNode; body?: ReactNode }[] = [
-    {
-      title: '规则与应交文件',
-      status: saved ? 'done' : 'todo',
-      text: saved ? `${customer?.name ?? saved.customer} · 应交 ${saved.required_types.length} 类文件` : '选客户和供应商要交的文件。',
-      action: !editing && (saved
-        ? <Button disabled={busy !== null} onClick={() => setEditing(true)}>修改</Button>
-        : <Button theme="solid" type="primary" disabled={busy !== null} onClick={() => setEditing(true)}>设置</Button>),
-      body: editing && <RulesForm customers={plan.customers} saved={saved} busy={busy === 'save'} onCancel={() => setEditing(false)}
-        onSave={settings => void run(plan.work_item_type_key, { settings })} />,
-    },
     {
       title: '字段',
       status: fields.status,
       text: fields.text,
       action: fields.fixable && <Button theme="solid" type="primary" loading={busy === 'apply'} disabled={busy !== null}
         onClick={() => void run(plan.work_item_type_key, { apply: true })}>补齐字段</Button>,
+    },
+    {
+      title: '客户与对照表',
+      status: saved ? 'done' : 'todo',
+      text: saved
+        ? <span className="configuration-lines">{savedLines(plan, saved).map(line => <Text key={line} type="tertiary">{line}</Text>)}</span>
+        : '选客户，核对每类文件放在哪个栏、评审结果写到哪，然后保存。',
+      action: !open && <Button disabled={busy !== null} onClick={() => setEditing(true)}>修改</Button>,
+      body: open && <Tables key={plan.work_item_type_key} sources={plan} busy={busy === 'save'} refusal={refusal} onEdit={() => setRefusal('')}
+        onSave={settings => void run(plan.work_item_type_key, { settings })}
+        onCancel={saved ? () => { setEditing(false); setRefusal(''); } : undefined} />,
     },
     ...MANUAL.map(({ title, steps }) => ({
       title, status: 'manual' as Status,

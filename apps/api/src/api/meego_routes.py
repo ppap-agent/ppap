@@ -1,15 +1,23 @@
-"""Feishu Project (Meego) plugin host routes.
+"""Feishu Project (Meego) plugin host routes (#388/#389, ADR 0003).
 
 Only spaces registered in `PPAP_MEEGO_CONFIGURATION_INSTALLATIONS` use PPAP from Feishu Project. Everyone there acts
 with their own Feishu Project identity: the plugin exchanges a Meego auth code for a short Bearer host session in the
 enterprise the space is registered to, and Feishu Project checks each read and write against that person's rights.
-A supplier asks for a pre-audit with one command; the server prepares and confirms it, and a space administrator's
-approval, optionally up to a number of PPAP points, decides whether it is accepted. Nothing is submitted while the
-node the control sits in has not started (files put in it then are not kept), once it is done or once the work item has
-ended; when the node's state cannot be read, nothing is held up for it. Each round's opinion, conclusion (none for a
-round that did not run to its end), what the SQE checks at approval and one comment are written back to the work item,
-and the node control lists the round's items as they were written. Feishu Project's own events tell the server
-when a work item's 「PPAP 资料」 changed, so a conclusion that no longer speaks for them is cleared.
+
+A space says which attachment field holds which document type. A supplier submits from the node the control sits in;
+the server prepares and confirms the submission, and a space administrator's approval, optionally up to a number of
+PPAP points, decides whether it is accepted. Nothing is submitted while that node has not started, once it is done or
+once the work item has ended. Each round's opinion, conclusion (none for a round that did not run to its end), what
+the SQE takes a stance on and one comment are written back to the work item; a round that passed has its node
+completed in its submitter's name, and one that did not can be released by an owner of a node that follows. The owner
+of that node then confirms the round once, item by item, in the same control: approved or conditionally approved
+completes their node, rejected rolls the hand-in node back. Every node is moved and every review field written as the
+person who clicked, never as someone else.
+
+A round's conclusion stops standing when the files in the bound fields are no longer those it read, when its hand-in
+node is under way again by other means, or when its reviewer returned it. Feishu Project's own events (a field
+changed, a node rolled back) set off a check that needs nobody to open anything; every read that has the workflow at
+hand settles the same on the spot.
 """
 
 from __future__ import annotations
@@ -19,23 +27,52 @@ import hmac
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 
 import psycopg
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response
-from product.customers import type_names
+from product import meego_review
 from product.feishu_usage import AUDIT_COST_PER_FILE
-from product.identity import Session
+from product.identity import Principal, Session
 from product.logs import emit
-from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, work_item
-from product.meego_configuration import MeegoConfiguration
-from product.meego_fields import CHECKS, CONCLUSION, LEGACY_UNKNOWN_OPTION, MATERIAL, RESERVED, active_options, option_color
-from product.meego_writeback import Steps, checks_marks, comment_marks, comment_text, materials_text, mention, open_mark, open_text, opinion_marks, run
-from product.opinion_sheet import incomplete_markdown, inert, render, render_checks, sheet_from_json, sheet_json
+from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, successors, work_item
+from product.meego import node as flow_node
+from product.meego_configuration import REFERENCE_KINDS, REVIEW_FIELDS, MeegoConfiguration, catalog, suggest
+from product.meego_fields import CHECKS, CONCLUSION, LEGACY_UNKNOWN_OPTION, active_options, option_color
+from product.meego_writeback import (
+    DONE,
+    RELEASE_LABEL,
+    Steps,
+    changed_since,
+    checks_marks,
+    comment_marks,
+    comment_text,
+    handed_marks,
+    handed_text,
+    held_marks,
+    held_text,
+    mention,
+    node_refusal_text,
+    open_mark,
+    open_text,
+    opinion_marks,
+    refusal_of,
+    refused_reason,
+    returned_marks,
+    returned_text,
+    run,
+    seen_key,
+    void_comment,
+    void_marks,
+    void_text,
+)
+from product.opinion_sheet import CONCLUSION_LABELS, incomplete_markdown, inert, render, render_checks, sheet_from_json, sheet_json
+from product.store import meego_reviews, meego_writebacks
 from product.store import meego_submissions as submissions
-from product.store import meego_writebacks
 from product.store.durations import audit_duration_estimate
 from product.store.meego import MeegoStore
 from product.store.meego_approvals import SUGGESTED_MAX_POINTS, MeegoApprovals, Space, in_flight
@@ -52,12 +89,54 @@ TAB_STATUSES = ("activated", "initialized")
 # An event's signature covers its plugin, its time and the callback token, not its body: one older than this is refused.
 # Feishu Project tries a failed delivery again after 1, 2 and 7 minutes (/b/helpcenter/1p8d7djs/lvojfwht).
 EVENT_WINDOW_SECONDS = 20 * 60
-# 修改字段 (/b/helpcenter/1p8d7djs/lvojfwht); attachment fields are "multi-file" in events (/b/helpcenter/1p8d7djs/1tj6ggll).
+# 修改字段 and 回滚节点 (/b/helpcenter/1p8d7djs/lvojfwht).
 FIELD_CHANGED = 1009
-ATTACHMENT_EVENT_TYPES = ("multi-file", "multi_file")
-# Attachment fields that are never 「PPAP 资料」, those of earlier versions included (``StandardField.resolve``,
-# ``MeegoClient.material_field``).
-NOT_MATERIALS = frozenset(standard.alias for standard in RESERVED if standard != MATERIAL)
+NODE_ROLLED_BACK = 2004
+# A person's click waits this long for the work item's other writer (a writeback under way) before it is turned away.
+CLICK_WAIT_SECONDS = 8.0
+# Dates go to Feishu Project as the millisecond the day begins, in the time its spaces here keep.
+SPACE_TIME = timezone(timedelta(hours=8))
+# Whose name the steps of a person's own click carry, beside the writebacks' phases (``Steps``'s idempotency keys).
+HANDIN, RELEASE, REVIEW = "handin", "release", "review"
+MAX_MENTIONS = 8
+# What a person reads when their click cannot be taken.
+# Why nothing is submitted for now though nothing is wrong with the work item: Feishu Project did not answer for what
+# decides it. Answered 502, to be asked again.
+ASK_AGAIN = frozenset({"meego_unreadable", "node_not_recognized"})
+# How many more times a rollback Feishu Project told of is looked for in the workflow before the check ends: the
+# event may come before the workflow shows it.
+REOPEN_LOOKS = 4
+# How often the server carries on what is left of a rejection before it gives up: a rollback never answered for is
+# then given back to its reviewer, with the round standing again.
+REVIEW_TRIES = 24
+# What follows a rejection's rollback, each on its own.
+REJECTION_REST = ("release", "fields", "checks", "comment")
+SAID = {
+    "invalid_review_request": "这次确认的内容不完整，请刷新后重新填写。",
+    "review_not_owner": "只有本节点的负责人可以确认。",
+    "review_not_open": "这一轮现在不能确认，请刷新后看最新状态。",
+    "review_items_changed": "要表态的项有变化，请刷新后重新表态。",
+    "review_words_required": "不认可的项要写一句给供应商的话。",
+    "review_materials_changed": "递交之后文件改过，这一轮只能不认可，请写一句话退回给供应商。",
+    "release_not_allowed": "只有递交节点下一个节点的负责人可以人工放行。",
+    "release_not_open": "这一轮现在不能人工放行，请刷新后看最新状态。",
+    "not_hand_in_node": "这个节点不提交资料，请到递交资料的节点里提交。",
+    "work_item_busy": "这个工作项正在写入，请稍后再试。",
+}
+
+
+@dataclass(frozen=True)
+class Seen:
+    """One work item as the caller may read it now: who they are, the space's settings for its type and the files its
+    bound fields hold (``MeegoClient.work_item_files``)."""
+
+    principal: Principal
+    client: MeegoClient
+    user_key: str
+    item: WorkItemRef
+    space: Space
+    settings: dict | None
+    listed: dict
 
 
 def refuse(code: str, status: int, message: str | None = None) -> JSONResponse:
@@ -160,8 +239,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     def configure_fields(body: dict) -> JSONResponse:
         """A space administrator's configuration page, authenticated by Feishu Project itself with a fresh auth code.
 
-        It prepares the PPAP fields of a work item type and saves what the space chose for it: the customer and the
-        document types a supplier must hand in. It never accepts a task.
+        It prepares the PPAP fields of a work item type and saves what the space chose for it: the customer, which
+        attachment field holds which document type or is only compared against, and where a review's result goes in
+        the customer's own fields. What it pre-fills is a suggestion only. It never accepts a task.
         """
         if (off := disabled()) is not None:
             return off
@@ -185,22 +265,30 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             space = Space(admin.tenant_id, plugin, user.tenant_key, project)
             saved: dict | None = None
             if kind and chosen is not None:
-                saved = submissions.save_space_settings(store, admin, space, kind, chosen)
+                # Checked against the type's fields as just read: a field gone or of another kind is not saved.
+                saved = submissions.save_space_settings(store, admin, space, kind, chosen, result["catalog"])
             elif kind:
                 saved = submissions.space_settings(store, space, kind)
+        except submissions.SettingsRefused as exc:
+            return refuse(exc.code, exc.status, exc.message)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         except MeegoError as exc:
             if exc.code == "meego_access_denied":
                 return refuse("meego_space_admin_required", 403)
             return meego_failure(exc)
+        customers = submissions.offered_customers()
         return JSONResponse(
             {
                 "space": {"name": result["project_name"]},
                 "work_item_types": result["types"],
                 "work_item_type_key": result["work_item_type_key"],
                 "fields": result["fields"],
-                "customers": submissions.offered_customers(),
+                "customers": customers,
+                "reference_kinds": [{"code": code, "name": name} for code, name in REFERENCE_KINDS.items()],
+                # The type's own fields the two tables choose from, and what their names suggest for them.
+                "catalog": result["catalog"],
+                "suggested": suggest(result["catalog"], customers),
                 "settings": saved,
                 # The types settings were chosen for, so the page opens on one of them.
                 "configured_types": submissions.configured_types(store, space),
@@ -256,13 +344,18 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     @app.post("/integrations/meego/events", include_in_schema=False)
     def meego_events(body: dict) -> JSONResponse:
-        """Feishu Project's events for our plugins (插件功能 → 监听事件): a work item's 「PPAP 资料」 changed (#388).
+        """Feishu Project's events for our plugins (插件功能 → 监听事件): a work item's field changed (1009), or one of
+        its nodes was rolled back (2004).
 
         The signature covers the plugin, the time and the callback token, not the body, so the body only says where to
-        look: the latest round of each work item named is checked by reading its attachments as a space administrator
-        (``write_materials``). Only 修改字段 events of attachment fields in registered spaces are taken, never those of
-        PPAP's own attachment fields; an event is taken once (``idempotent_key``) and never once its time is past the
-        window. Nothing calls out here.
+        look: the latest round of each work item named is checked by reading the work item (``write_void``), which
+        needs nobody to open it. A changed field counts when the space bound it for the work item's type; a rollback
+        counts for a round that is handed in and still stands. An event is taken once (``idempotent_key``) and never
+        once its time is past the window. Nothing calls out here.
+
+        Who caused an event is not read from it. What PPAP itself does is told apart by what PPAP recorded before doing
+        it: a reviewer's rejection marks its round returned before the node is rolled back, so the rollback's own event
+        finds nothing left to check, and the fields PPAP writes are never bound ones.
         """
         if (off := disabled()) is not None:
             return off
@@ -282,19 +375,24 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         def listed(value) -> list[dict]:
             return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
 
-        fields = listed(data.get("field_info"))
-        # Which attachment field it was is settled by reading the work item; any other kind of field is not ours to look
-        # at, nor the attachment fields of earlier PPAP versions, which always carry their alias.
-        attachments = any(field.get("alias") == MATERIAL.alias or (field.get("field_type") in ATTACHMENT_EVENT_TYPES and field.get("alias") not in NOT_MATERIALS) for field in fields)
-        project = str(data.get("project_key") or "")
+        kind, project = str(data.get("event_type")), str(data.get("project_key") or "")
         spaces = [space for space in registered_spaces(plugin_id) if space.project_key == project]
-        if str(data.get("event_type")) != str(FIELD_CHANGED) or not attachments or not spaces:
+        if kind not in (str(FIELD_CHANGED), str(NODE_ROLLED_BACK)) or not spaces:
             return JSONResponse({})
         # A work item is named by its space and its number: events may give its type by another key than the plugin's.
-        numbers = sorted({str(entry.get("work_item_id") or "") for entry in listed(data.get("work_item_info"))[:50]} - {""})
+        # Documented as a list; a single object, or the work item's number beside it, is taken as well.
+        named_items = [obj(data.get("work_item_info"))] if isinstance(data.get("work_item_info"), dict) else listed(data.get("work_item_info"))
+        numbers = sorted({str(entry.get("work_item_id") or "") for entry in [*named_items[:50], data]} - {""})
         numbers = [number for number in numbers if number.isdigit() and len(number) <= 32]
-        queued = meego_writebacks.materials_changed(store, plugin_id, key, spaces[0], numbers) if numbers else 0
-        emit("meego_materials_event", project_key=project, work_items=len(numbers), queued=queued)
+        queued = 0
+        if numbers and kind == str(FIELD_CHANGED):
+            # Which fields changed; an event that names none is checked whichever they were.
+            fields = [str(field["field_key"]) for field in listed(data.get("field_info"))[:200] if isinstance(field.get("field_key"), str) and field["field_key"]]
+            queued = meego_writebacks.materials_changed(store, plugin_id, key, spaces[0], numbers, fields or None)
+        elif numbers:
+            # Which node it was is not taken from the event: reading the workflow says whether the hand-in node is under way again.
+            queued = meego_writebacks.node_rolled_back(store, plugin_id, key, spaces[0], numbers)
+        emit("meego_event", event_type=kind, project_key=project, work_items=len(numbers), queued=queued)
         return JSONResponse({})
 
     # Approvals (#388) -----------------------------------------------------------
@@ -396,149 +494,344 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
 
     item_base = "/integrations/meego/work-items/{project_key}/{work_item_type_key}/{work_item_id}"
 
-    def read_item(request, project_key, work_item_type_key, work_item_id):
+    def read_item(request, project_key, work_item_type_key, work_item_id) -> Seen | JSONResponse:
         session, binding, denied = host(request)
         if denied:
             return denied
+        principal = session.principal
         try:
             item = work_item(project_key, work_item_type_key, work_item_id)
             client = client_of(binding["plugin_id"])
-            # Recheck THIS person's access to THIS host object before exposing any PPAP facts.
-            material = client.work_item_files(binding["user_key"], item)
+            space = Space(principal.tenant_id, binding["plugin_id"], binding["meego_tenant_key"], item.project_key)
+            chosen = submissions.space_settings(store, space, item.work_item_type_key)
+            # Recheck THIS person's access to THIS host object before exposing any PPAP facts. Only the fields the
+            # space bound are read; the others are counted.
+            listed = client.work_item_files(binding["user_key"], item, submissions.bound_fields(chosen))
         except ValueError:
             return JSONResponse({"error": "invalid_work_item"}, status_code=400)
         except MeegoError as exc:
             return meego_failure(exc)
-        return session.principal, client, binding["user_key"], item, material
+        return Seen(principal, client, binding["user_key"], item, space, chosen, listed)
 
-    def field_conclusion(client: MeegoClient, user_key: str, item: WorkItemRef) -> tuple[str | None, str | None]:
-        """What 「PPAP 审核结论」 holds now, read as the viewer, and that option's colour as the field defines it; None
-        when it cannot be read or is empty."""
+    def conclusion_of(client: MeegoClient, user_key: str, item: WorkItemRef) -> tuple[dict | None, str | None, str | None, bool]:
+        """「PPAP 审核结论」 as the viewer reads it now: the field, the label it holds, that option's colour as the
+        field defines it, and whether it could be read at all. No label when it is empty; no field when the type has
+        none. Not read (Feishu Project did not answer for it just now) is not empty: nothing that depends on what the
+        field holds is decided then."""
         try:
             field = client.standard_field(user_key, item, CONCLUSION)
             if field is None:
-                return None, None
+                return None, None, None, True
             value = client.field_option(user_key, item, str(field["field_key"]))
         except MeegoError:
-            return None, None
+            return None, None, None, False
         label = next((label for label, option in active_options(field).items() if option == value), None) if value else None
         # A space not yet given the renamed option still shows its older name for 待审核.
-        return ("待审核" if label == LEGACY_UNKNOWN_OPTION else label), option_color(field, value) if label else None
-
-    def node_of(client: MeegoClient, user_key: str, item: WorkItemRef, node_id: str | None) -> dict | None:
-        """The node the PPAP control sits in, as this person may see it; None without one or when it cannot be read."""
-        state = client.node_state(user_key, item, node_id) if node_id else None
-        return {"id": node_id, "state": state} if state else None
-
-    def item_standing(principal, binding: dict, item: WorkItemRef, material: dict, node: dict | None) -> dict:
-        """The work item's PPAP standing, and whether a pre-audit can be asked for now and if not, why."""
-        space = Space(principal.tenant_id, binding["plugin_id"], binding["meego_tenant_key"], item.project_key)
-        object_ref = item.object_ref()
-        with store._conn() as conn:
-            configured = submissions.space_settings(store, space, item.work_item_type_key)
-            submission = submissions.latest(conn, store, principal.tenant_id, object_ref)
-            round = submissions.round_summary(store, conn, principal.tenant_id, object_ref)
-            running = in_flight(conn, principal.tenant_id, object_ref)
-        reasons = [
-            # The node handed the materials on, or the work item is over: nothing is submitted from it any more.
-            ((node or {}).get("state") == "done", "node_done"),
-            (material["ended"], "work_item_ended"),
-            # Not before the node has started: files put in it then are not kept. Unknown, nothing is held up.
-            ((node or {}).get("state") == "unreached", "node_not_started"),
-            (configured is None, "meego_space_not_configured"),
-            (not material["attachment_field_keys"], "material_field_missing"),
-            (not material["files"], "materials_empty"),
-            (running, "work_item_audit_in_progress"),
-            ((submission or {}).get("state") == "preparing", "submission_preparing"),
-        ]
-        code = next((code for found, code in reasons if found), None)
-        return {
-            "configured": configured is not None,
-            "settings": configured,
-            "materials": {"count": len(material["files"])},
-            "submission": submission,
-            "round": round,
-            "node": node,
-            "work_item": {"ended": material["ended"]},
-            "can_submit": code is None,
-            "block": {"code": code, "message": submissions.reason_for(code)} if code else None,
-        }
+        return field, ("待审核" if label == LEGACY_UNKNOWN_OPTION else label), option_color(field, value) if label else None, True
 
     def as_node(value: object) -> str | None:
         """The node as the host's context names it (its id or state key); only ever compared, never put in a path. Anything
         else counts as no node: the control then works without one."""
         return value if isinstance(value, str) and 0 < len(value) <= 256 else None
 
+    def named(client: MeegoClient, user_key: str, name: str | None, fallback: str) -> str:
+        """A mention of one person; named without one when Feishu Project does not say who they are."""
+        try:
+            person = client.user(user_key)
+        except MeegoError:
+            return inert(name or "") or fallback
+        return mention(user_key, person["name"] or name or fallback, person["email"], fallback)
+
+    def reviewers_of(client: MeegoClient, readers: tuple[str, ...], item: WorkItemRef, node_key: str) -> str:
+        """Mentions of the owners of the nodes that directly follow ``node_key``, read as the first of ``readers`` the
+        workflow answers to; empty when nobody can tell who they are."""
+        for reader in dict.fromkeys(readers):
+            flow = client.workflow(reader, item)
+            after = successors(flow, node_key)
+            if after is not None:
+                owners = dict.fromkeys(owner for key in after for owner in (flow_node(flow, key) or {}).get("owners", ()))
+                return " ".join(named(client, owner, None, "评审人") for owner in list(owners)[:MAX_MENTIONS])
+        return ""
+
+    def to_sqe(counts: Mapping | None, released: bool) -> int:
+        """How many items a round leaves to its reviewer: what it could not decide, and for one released by hand what
+        it found to fix as well."""
+        counts = counts or {}
+        return int(counts.get("customer", 0)) + int(counts.get("technical", 0)) + (int(counts.get("supplier", 0)) if released else 0)
+
+    def situation(seen: Seen, node_id: str | None) -> dict:
+        """Where the work item's PPAP stands for this person in the node the control sits in, read once.
+
+        Every read settles what the workflow shows on the way, so nothing waits for an event: a round whose hand-in
+        node someone completed while its conclusion stood is handed in; one whose hand-in node is under way again is
+        void ("reopened"), and the writeback that clears the conclusion is queued. Files this person reads changed
+        decide nothing (who reads may not see every field the round's writers do): one check of the work item is
+        queued, and the server's own reading says whether the round is void.
+
+        What Feishu Project did not answer for is never read as its absence: while the round could be handed in as it
+        stands and 「PPAP 审核结论」 cannot be read, or the node the control names cannot be told, nothing is submitted
+        (``block``), so a click that should only complete the node never becomes a new round.
+        """
+        principal, client, user_key, item, listed = seen.principal, seen.client, seen.user_key, seen.item, seen.listed
+        tenant_id, object_ref = principal.tenant_id, item.object_ref()
+        flow = client.workflow(user_key, item)
+        me = flow_node(flow, node_id) if node_id else None
+        field, label, color, concluded = conclusion_of(client, user_key, item)
+        covered = listed["bound_field_keys"]
+        with store._conn() as conn, conn.transaction():
+            handed = submissions.handoff(conn, tenant_id, object_ref)
+            submission = submissions.latest(conn, store, tenant_id, object_ref)
+            round = submissions.round_summary(store, conn, tenant_id, object_ref)
+            running = in_flight(conn, tenant_id, object_ref)
+            # The bound fields against what the latest round read; completes the round with whether it is settled.
+            facts = submissions.materials_standing(conn, round, listed["files"], covered)
+            opinion = meego_writebacks.stored_opinion(conn, round["id"]) if round else None
+            reviewing = meego_reviews.read(conn, tenant_id, handed["round_id"]) if handed is not None and handed["review_state"] in meego_reviews.IN_HAND else None
+            if handed is not None:
+                hand_in = flow_node(flow, handed["node_key"]) if handed["node_key"] else None
+                if handed["handin"] != "done" and hand_in is not None and hand_in["state"] == "done" and submissions.conclusion_stands(handed, round, listed["files"], label, covered):
+                    # Completed in Feishu Project itself (by the node's owner, say) while the conclusion let it be: handed in.
+                    if submissions.mark_handin(conn, handed["round_id"], "done", at=hand_in["finished_at"]):
+                        handed.update(handin="done", handin_reason=None, handed_at=hand_in["finished_at"] or datetime.now(timezone.utc))
+                submissions.void_if_reopened(conn, tenant_id, handed, flow)
+                if facts["changed"] and handed["voided"] is None and handed["review_state"] != "done":
+                    # No event told of it (or none came yet): the check it would have queued is queued here, once for
+                    # what this person read. The check reads the work item as the round's writers and decides.
+                    meego_writebacks.queue_void(conn, tenant_id, handed["round_id"], meego_writebacks.MATERIALS, asked=seen_key(facts["current"]))
+        mode = meego_review.mode(flow, node_id, user_key, handed)
+        if mode == "readonly" and reviewing is not None and me is not None and me["key"] == reviewing["node_key"] and user_key in me["owners"]:
+            # A review not yet carried to its end stays its node's owner's to carry on, whatever its first steps did
+            # to the round (a rejection marks it returned before the node is rolled back).
+            mode = "confirm"
+        state = (me or {}).get("state")
+        audited = [file for file in listed["files"] if not file["reference"]]
+        key = (handed or {}).get("node_key")
+        here = bool(key and me is not None and me["key"] == key and state == "ongoing")
+        # The latest round, audited to its end, stands unhanded for these very files: 「提交」 here may only complete the node.
+        waiting = bool(
+            here and handed is not None and round is not None and round["id"] == handed["round_id"] and round["outcome"] == "complete" and round["settled"]
+            and handed["voided"] is None and handed["handin"] != "done" and handed["materials"] is not None and not facts["changed"]
+        )  # fmt: skip
+        reasons = [
+            # The node handed the files on, or the work item is over: nothing is submitted from it any more.
+            (state == "done", "node_done"),
+            (listed["ended"], "work_item_ended"),
+            # Not before the node has started: files put in it then are not kept.
+            (state == "unreached", "node_not_started"),
+            (seen.settings is None, "meego_space_not_configured"),
+            (not listed["bound_field_keys"], "no_bound_fields"),
+            (not audited, "materials_empty"),
+            (running, "work_item_audit_in_progress"),
+            # Feishu Project did not answer just now, and the answer decides between completing the node and a new
+            # round: neither is done. Nor from a node the control names that the workflow does not tell.
+            (waiting and not concluded, "meego_unreadable"),
+            (node_id is not None and flow is None, "meego_unreadable"),
+            (node_id is not None and me is None, "node_not_recognized"),
+            ((submission or {}).get("state") == "preparing", "submission_preparing"),
+        ]
+        code = next((code for found, code in reasons if found), None)
+        conclusion = (opinion or {}).get("conclusion")
+        # The round passed (or was released) and still speaks for these files, yet its node is not handed in:
+        # submitting again only completes the node.
+        can_complete = here and handed is not None and handed["handin"] != "done" and submissions.conclusion_stands(handed, round, listed["files"], label, covered)
+        # Whoever owns a node that directly follows the node the control sits in may let a round handed in from it
+        # through though it did not pass. Read from the workflow now: unreadable, nobody may.
+        after = successors(flow, me["key"]) if me is not None else None
+        releaser = bool(after) and any(user_key in (flow_node(flow, follower) or {}).get("owners", ()) for follower in after or ())
+        releasable = bool(
+            here
+            and handed is not None
+            and round is not None
+            and conclusion == "NG"
+            and round["outcome"] == "complete"
+            and round["settled"]
+            and handed["voided"] is None
+            and handed["handin"] != "done"
+            and not facts["changed"]
+        )
+        return {
+            "flow": flow,
+            "me": me,
+            "field": field,
+            "label": label,
+            "color": color,
+            "handed": handed,
+            "submission": submission,
+            "round": round,
+            "facts": facts,
+            "opinion": opinion,
+            "conclusion": conclusion,
+            "mode": mode,
+            "audited": audited,
+            "block": {"code": code, "message": submissions.reason_for(code)} if code else None,
+            "can_complete": bool(can_complete),
+            "releaser": releaser,
+            "releasable": releasable,
+        }
+
     @app.get(item_base + "/summary", include_in_schema=False)
     def meego_summary(project_key: str, work_item_type_key: str, work_item_id: str, request: Request, node_id: str | None = None) -> JSONResponse:
-        """What the work item's PPAP control shows: the latest submission and round, the node it sits in, the conclusion
-        field and whether to submit; the document types to hand in, and which round's items it can list (``/items``)."""
-        context = read_item(request, project_key, work_item_type_key, work_item_id)
-        if isinstance(context, JSONResponse):
-            return context
-        principal, client, user_key, item, material = context
-        standing = item_standing(principal, request.state.meego_binding, item, material, node_of(client, user_key, item, as_node(node_id)))
-        settings = standing.pop("settings")
-        # Their names only, in the order the customer's type set lists them (as they were saved).
-        names = type_names()
-        standing["required_documents"] = [names.get(code, code) for code in (settings or {}).get("required_types", ())]
-        uids = [file["uid"] for file in material["files"]]
-        round, submission = standing["round"], standing["submission"]
+        """What the work item's PPAP control shows in the node it sits in: which face it is for this person (``mode``),
+        the latest submission and round, the conclusion field, whether to submit, what became of handing the node in,
+        whether the conclusion still stands and what a reviewer returned. What waits for the SQE is only counted here."""
+        seen = read_item(request, project_key, work_item_type_key, work_item_id)
+        if isinstance(seen, JSONResponse):
+            return seen
+        principal, item, listed = seen.principal, seen.item, seen.listed
+        # One line per read, to count them by: the work item and the kind of read, never what was read or by whom.
+        emit("meego_item_read", read="summary", work_item=item.object_ref())
+        node = as_node(node_id)
+        found = situation(seen, node)
+        round, submission, handed, facts, me = found["round"], found["submission"], found["handed"], found["facts"], found["me"]
         with store._conn() as conn:
-            # 「PPAP 资料」 against what the latest round audited; completes the round with whether it is settled.
-            facts = submissions.materials_standing(conn, round, uids)
             # A submission preparing or waiting whose files changed since it read them will not be accepted as it is.
-            standing["materials"]["submission_changed"] = submissions.in_hand_changed(conn, principal.tenant_id, item.object_ref(), uids)
-            standing["writeback"] = submissions.writeback_state(conn, round)
-            standing["items_round"] = submissions.items_round(conn, round)
+            submission_changed = submissions.in_hand_changed(conn, principal.tenant_id, item.object_ref(), listed["files"], listed["bound_field_keys"])
+            writeback = submissions.writeback_state(conn, round)
+            items_round = submissions.items_round(conn, round)
             # How long an audit takes here, only while one is on its way.
             on_its_way = (round or {}).get("state") == "running" or (submission or {}).get("state") == "preparing"
             measured = audit_duration_estimate(conn, principal.tenant_id) if on_its_way else None
-        standing["estimate"] = measured if measured and measured["per_file_seconds"] else None
-        standing["materials"]["changed"] = facts["changed"]
-        shown, standing["field_conclusion_color"] = field_conclusion(client, user_key, item)
-        standing["field_conclusion"] = shown
-        # What the field holds is not the latest round's for these materials: the round never cleared it as it began
-        # (nor wrote its own), or the materials changed since and nothing cleared it for them.
-        standing["field_stale"] = bool(shown is not None and standing["round"] is not None and (not facts["established"] or (facts["changed"] and not facts["cleared_for_current"])))
+            returned = meego_reviews.returned(conn, principal.tenant_id, item.object_ref())
+        shown = found["label"]
+        released = found["conclusion"] == "NG" and handed is not None and (handed["handin"] == "done" or shown == RELEASE_LABEL)
+        ended = round is not None and round["outcome"] == "complete" and found["opinion"] is not None
+        standing = {
+            "configured": seen.settings is not None,
+            "mode": found["mode"],
+            "materials": {"count": len(found["audited"]), "references": len(listed["files"]) - len(found["audited"]), "changed": facts["changed"], "submission_changed": submission_changed},
+            "submission": submission,
+            "round": round,
+            "node": {"id": node, "state": me["state"]} if me is not None else None,
+            "work_item": {"ended": listed["ended"]},
+            # Only the hand-in node's control submits; elsewhere it confirms or reads.
+            "can_submit": found["block"] is None and found["mode"] == "submit",
+            "block": found["block"],
+            "can_complete": found["can_complete"],
+            "can_release": found["releaser"] and found["releasable"],
+            "handin": submissions.handin_shown(handed, found["flow"]),
+            # Why the latest round's conclusion no longer stands. A round its reviewer returned reads as returned
+            # whatever voided it first (files changed after it was handed in leave the reviewer nothing but to return it).
+            "voided": {"cause": "returned" if returned is not None else handed["voided"]} if handed is not None and handed["voided"] else None,
+            # Only what the latest round's own reviewer returned: a node reopened by other means carries no items.
+            "returned": {"items": returned} if returned is not None else None,
+            "review": {"pending": to_sqe(found["opinion"]["counts"], released), "decision": handed["review_decision"], "state": handed["review_state"]} if ended and handed is not None else None,
+            "writeback": writeback,
+            "items_round": items_round,
+            "estimate": measured if measured and measured["per_file_seconds"] else None,
+            "field_conclusion": shown,
+            "field_conclusion_color": found["color"],
+            # What the field holds is not the latest round's for these files: the round never cleared it as it began
+            # (nor wrote its own), or the files changed since and nothing cleared it for them.
+            "field_stale": bool(shown is not None and round is not None and (not facts["established"] or (facts["changed"] and not facts["cleared_for_current"]))),
+        }
         return JSONResponse(standing, headers={"Cache-Control": "private, no-store"})
 
     @app.get(item_base + "/items", include_in_schema=False)
     def meego_items(project_key: str, work_item_type_key: str, work_item_id: str, request: Request) -> JSONResponse:
         """The latest round's supplier items as its records were written from them: grouped by file and numbered.
         Whoever may read the work item reads them, as for ``/summary``; nothing is computed again."""
-        context = read_item(request, project_key, work_item_type_key, work_item_id)
-        if isinstance(context, JSONResponse):
-            return context
-        principal, _, _, item, _ = context
+        seen = read_item(request, project_key, work_item_type_key, work_item_id)
+        if isinstance(seen, JSONResponse):
+            return seen
         with store._conn() as conn:
-            listed = submissions.round_items(conn, principal.tenant_id, item.object_ref())
+            listed = submissions.round_items(conn, seen.principal.tenant_id, seen.item.object_ref())
         return JSONResponse(listed, headers={"Cache-Control": "private, no-store"})
+
+    @contextmanager
+    def item_lock(item: WorkItemRef, wait: float = 0.0):
+        """One writer per work item: a round's writebacks, handing its node in and its review all change what the work
+        item shows. A person's click waits ``wait`` seconds for the lock; a writeback does not wait at all."""
+        lock_key = "meego-writeback:" + item.object_ref()
+        until = time.monotonic() + wait
+        with store._conn() as guard:
+            while True:
+                row = guard.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", (lock_key,)).fetchone()
+                locked = bool(row and row[0])
+                if locked or time.monotonic() >= until:
+                    break
+                time.sleep(0.2)
+            try:
+                yield locked
+            finally:
+                if locked:
+                    guard.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock_key,))
+
+    def record_handin(tenant_id: str, object_ref: str, round_id: str, receipt: dict, by: str) -> dict | None:
+        """Keep what became of completing the round's hand-in node (``Steps.node``'s receipt, tried as ``by``); the
+        work item's latest round as it then stands is returned (``handoff``)."""
+        with store._conn() as conn, conn.transaction():
+            if receipt["state"] in {"written", "unchanged"}:
+                submissions.mark_handin(conn, round_id, "done", by=by, at=datetime.fromisoformat(receipt["at"]) if receipt.get("at") else None)
+            elif receipt["state"] == "refused":
+                # Told as it is; nothing is sent again for it until a person asks.
+                submissions.mark_handin(conn, round_id, "refused", reason=refusal_of(receipt), by=by)
+            else:
+                submissions.mark_handin(conn, round_id, "unknown", by=by)
+            return submissions.handoff(conn, tenant_id, object_ref)
+
+    def tell_reviewers(seen: Seen, found: dict) -> None:
+        """A person's click handed the round in: the owners of the node that follows are told once, as the round's
+        result writeback tells them when it hands in itself. Never the reason the click fails."""
+        handed, round = found["handed"], found["round"]
+        try:
+            who = reviewers_of(seen.client, (seen.user_key,), seen.item, handed["node_key"])
+            pending = to_sqe((found["opinion"] or {}).get("counts"), found["conclusion"] == "NG")
+            Steps(seen.client, seen.item, handed["round_id"], HANDIN).comment(seen.user_key, handed_text(round["number"], who, pending), handed_marks(round["number"]), "handed")
+        except MeegoError as exc:
+            emit("meego_handin_comment_failed", level=logging.WARNING, code=exc.code)
+
+    def hand_in(seen: Seen, found: dict, request_id: str) -> JSONResponse:
+        """Complete the latest round's hand-in node as the person who clicked, and answer what became of it."""
+        handed = found["handed"]
+        with item_lock(seen.item, CLICK_WAIT_SECONDS) as locked:
+            if not locked:
+                return refuse("work_item_busy", 409, SAID["work_item_busy"])
+            try:
+                # Each click is its own attempt: one refused before is not taken for this one.
+                receipt = Steps(seen.client, seen.item, handed["round_id"], HANDIN).node(seen.user_key, handed["node_key"], "confirm", attempt=request_id)
+            except MeegoError as exc:
+                return meego_failure(exc)
+            now = record_handin(seen.principal.tenant_id, seen.item.object_ref(), handed["round_id"], receipt, seen.user_key)
+            if receipt["state"] in {"written", "unchanged"}:
+                tell_reviewers(seen, found)
+        return JSONResponse({"handin": submissions.handin_shown(now, found["flow"])}, headers={"Cache-Control": "no-store"})
 
     @app.post(item_base + "/submissions", include_in_schema=False)
     def meego_submit(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
-        """Ask for a pre-audit of the work item's PPAP 资料, from the node the control sits in (``node_id``, when the host
-        gives one). The server prepares and confirms it; the same request is taken once."""
+        """Submit the files in the work item's bound fields for a pre-audit, from the node the control sits in
+        (``node_id``, when the host gives one): once the round passes, that node is the one handed in. The server
+        prepares and confirms it; the same request is taken once.
+
+        While the latest round's conclusion still lets its node be handed in and the node is not, submitting only
+        completes the node as this person: no submission is made and nothing is charged."""
         node_id = as_node(body.get("node_id"))
         request_id = _as_uuid(str(body.get("request_id") or "")) if set(body) <= {"request_id", "node_id"} else None
         if not request_id:
             return JSONResponse({"error": "invalid_submission_request"}, status_code=400)
-        context = read_item(request, project_key, work_item_type_key, work_item_id)
-        if isinstance(context, JSONResponse):
-            return context
-        principal, client, user_key, item, material = context
-        binding = request.state.meego_binding
+        seen = read_item(request, project_key, work_item_type_key, work_item_id)
+        if isinstance(seen, JSONResponse):
+            return seen
+        principal, item = seen.principal, seen.item
         # The same request again is answered with what became of it, whatever the work item shows now.
         if known := submissions.read(store, principal.tenant_id, item.object_ref(), request_id):
             return JSONResponse({"submission": known}, headers={"Cache-Control": "no-store"})
-        standing = item_standing(principal, binding, item, material, node_of(client, user_key, item, node_id))
-        block = standing["block"]
-        # A submission preparing or waiting is replaced by this one; anything else holds it.
-        if block and block["code"] != "submission_preparing":
-            return refuse(block["code"], 409, block["message"])
-        space = Space(principal.tenant_id, binding["plugin_id"], binding["meego_tenant_key"], item.project_key)
+        found = situation(seen, node_id)
+        if found["can_complete"]:
+            return hand_in(seen, found, request_id)
+        block = found["block"]
+        # A submission preparing or waiting is replaced by this one; anything else holds it. What Feishu Project did
+        # not answer for is asked again later (502): never a new round in place of completing the node, and never a
+        # round whose hand-in node is not known.
+        if (block and block["code"] != "submission_preparing") or seen.settings is None:
+            code = block["code"] if block else "meego_space_not_configured"
+            return refuse(code, 502 if code in ASK_AGAIN else 409, submissions.reason_for(code))
+        if found["mode"] != "submit":
+            # The latest round names another node as the one handed in: this one confirms or reads.
+            return refuse("not_hand_in_node", 409, SAID["not_hand_in_node"])
+        # The node it is asked from, by its state key: what node operations take. Not told, the round names none.
+        node_key = found["me"]["key"] if found["me"] else None
         try:
-            submission, created = submissions.submit(store, principal, space, user_key, item.object_ref(), request_id, standing["settings"], material["name"])
+            submission, created = submissions.submit(store, principal, seen.space, seen.user_key, item.object_ref(), request_id, seen.settings, seen.listed["name"], node_key)
         except ValueError as exc:
             code = str(exc)
             return refuse(code, 409, submissions.REASONS.get(code))
@@ -547,36 +840,387 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     @app.get(item_base + "/submissions/{request_id}", include_in_schema=False)
     def meego_submission(project_key: str, work_item_type_key: str, work_item_id: str, request_id: str, request: Request) -> JSONResponse:
         """One submission of the work item, read back by its request: a lost reply is settled here, never by sending again."""
-        context = read_item(request, project_key, work_item_type_key, work_item_id)
-        if isinstance(context, JSONResponse):
-            return context
-        principal, _, _, item, _ = context
-        known = submissions.read(store, principal.tenant_id, item.object_ref(), _as_uuid(request_id) or "") if _as_uuid(request_id) else None
+        seen = read_item(request, project_key, work_item_type_key, work_item_id)
+        if isinstance(seen, JSONResponse):
+            return seen
+        known = submissions.read(store, seen.principal.tenant_id, seen.item.object_ref(), _as_uuid(request_id) or "") if _as_uuid(request_id) else None
         if known is None:
             return JSONResponse({"error": "submission_not_found"}, status_code=404)
         return JSONResponse({"submission": known}, headers={"Cache-Control": "no-store"})
 
-    @contextmanager
-    def item_lock(item: WorkItemRef):
-        """One writer per work item: a round's open and result writebacks both change what the work item shows."""
-        lock_key = "meego-writeback:" + item.object_ref()
-        with store._conn() as guard:
-            row = guard.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))", (lock_key,)).fetchone()
-            locked = bool(row and row[0])
+    @app.post(item_base + "/release", include_in_schema=False)
+    def meego_release(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
+        """Let a round that did not pass through (人工放行), from the hand-in node's control (``node_id``): an owner of a
+        node that directly follows it takes on what the round found, and takes a stance on each item when confirming.
+
+        As the person who clicked, 「PPAP 审核结论」 is set to 人工放行 and the hand-in node is completed. When Feishu
+        Project does not complete it, the conclusion stays 人工放行 and the answer says why; submitting then only
+        completes the node. Whether this person may is read from the workflow now: unreadable, it is refused."""
+        node_id = as_node(body.get("node_id"))
+        request_id = _as_uuid(str(body.get("request_id") or "")) if set(body) <= {"request_id", "node_id"} else None
+        if not request_id or not node_id:
+            return JSONResponse({"error": "invalid_release_request"}, status_code=400)
+        seen = read_item(request, project_key, work_item_type_key, work_item_id)
+        if isinstance(seen, JSONResponse):
+            return seen
+        with item_lock(seen.item, CLICK_WAIT_SECONDS) as locked:
+            if not locked:
+                return refuse("work_item_busy", 409, SAID["work_item_busy"])
+            found = situation(seen, node_id)
+            if not found["releaser"]:
+                return refuse("release_not_allowed", 403, SAID["release_not_allowed"])
+            field, handed = found["field"], found["handed"]
+            option = active_options(field).get(RELEASE_LABEL) if field else None
+            if not found["releasable"] or not option:
+                return refuse("release_not_open", 409, SAID["release_not_open"])
+            steps = Steps(seen.client, seen.item, handed["round_id"], RELEASE)
             try:
-                yield locked
-            finally:
-                if locked:
-                    guard.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (lock_key,))
+                written = steps.fields(seen.user_key, [{"field_key": str(field["field_key"]), "field_value": {"label": RELEASE_LABEL, "value": option}}], "conclusion")
+                if written["state"] == "unknown":
+                    return refuse("meego_field_update_failed", 502)
+                receipt = steps.node(seen.user_key, handed["node_key"], "confirm", attempt=request_id)
+            except MeegoError as exc:
+                if exc.refusal == "permission":
+                    return refuse("release_not_allowed", 403, "你不能修改「PPAP 审核结论」，这一轮没有放行。")
+                return meego_failure(exc)
+            now = record_handin(seen.principal.tenant_id, seen.item.object_ref(), handed["round_id"], receipt, seen.user_key)
+        return JSONResponse({"handin": submissions.handin_shown(now, found["flow"])}, headers={"Cache-Control": "no-store"})
+
+    # The review: the owner of the node that follows confirms a round once (ADR 0003) --------------------
+
+    def review_reason(row: dict) -> dict | None:
+        """Why a review is not done, as its reviewer reads it; None for one that is, or that is still being written."""
+        if row["state"] not in {"failed", "node_pending"} or not row["reason_code"]:
+            return None
+        return {"code": row["reason_code"], "message": str(((row["steps"] or {}).get("stopped") or {}).get("message") or "")}
+
+    def review_shown(row: dict | None, state: str | None = None) -> dict | None:
+        return {"decision": row["decision"], "state": state or row["state"], "reason": review_reason(row)} if row else None
+
+    def review_setup(client: MeegoClient, user_key: str, item: WorkItemRef, chosen_for: Mapping | None) -> dict:
+        """Where a review's result goes in the customer's own fields, as the space chose (``chosen_for``: its
+        settings) and as the type's fields are now, read as ``user_key``: the fields by key, the space's choice, and
+        what a conditional approval is asked for (``category``, ``deadline``, ``list``)."""
+        fields = {field["field_key"]: field for field in catalog(client.field_catalog(user_key, item.project_key, item.work_item_type_key))}
+        chosen = (chosen_for or {}).get("review_fields") or dict.fromkeys(REVIEW_FIELDS)
+
+        def kind(name: str) -> str | None:
+            return (fields.get(chosen.get(name) or "") or {}).get("type")
+
+        category = fields.get(chosen.get("category_field_key") or "")
+        asked = category["type"] if category and category["type"] in {"select", "text"} else None
+        return {
+            "fields": fields,
+            "chosen": chosen,
+            "category": {"type": asked, "options": category["options"] if category and asked == "select" else []},
+            "deadline": kind("deadline_field_key") == "date",
+            "list": kind("list_field_key") == "attachment",
+        }
+
+    def review_left(row: Mapping | None) -> bool:
+        """Something of a rejection is left for the server to carry on as its reviewer: its rollback's outcome is not
+        known, or the rollback happened and a step after it is neither done nor refused."""
+        if row is None or row["decision"] != "rejected":
+            return False
+        steps = row["steps"] or {}
+        return row["state"] == "writing" or (row["state"] == "returned" and any((steps.get(name) or {}).get("state") not in DONE | {"refused"} for name in REJECTION_REST))
+
+    def review_of(seen: Seen, node_id: str | None) -> dict | JSONResponse:
+        """The latest round as the owner of the node ``node_id`` reviews it, or the refusal to answer: only an owner
+        of that node reads what waits for the SQE, and only for a round handed in to them."""
+        principal, client, user_key, item, listed = seen.principal, seen.client, seen.user_key, seen.item, seen.listed
+        found = situation(seen, node_id)
+        me, handed, round = found["me"], found["handed"], found["round"]
+        if me is None or user_key not in me["owners"]:
+            return refuse("review_not_owner", 403, SAID["review_not_owner"])
+        row = kept = None
+        if handed is not None:
+            with store._conn() as conn:
+                row = meego_reviews.read(conn, principal.tenant_id, handed["round_id"])
+                # The round's items as kept once computed: its node may be handed in before its last comment is written.
+                kept = meego_writebacks.kept_items(conn, handed["round_id"], written=False)
+                earlier = meego_reviews.previous_rejected(conn, principal.tenant_id, item.object_ref(), user_key, before_round=handed["round_id"])
+        mine = row is not None and row["node_key"] == me["key"]
+        if handed is None or round is None or kept is None or not (found["mode"] == "confirm" or mine):
+            return refuse("review_not_open", 409, SAID["review_not_open"])
+        sheet, number = kept
+        released = found["conclusion"] == "NG"
+        setup = review_setup(client, user_key, item, seen.settings)
+        fields, chosen = setup["fields"], setup["chosen"]
+        form = {
+            "category": setup["category"],
+            "deadline": setup["deadline"],
+            "list": setup["list"],
+            # Where an item the SQE adds may belong: the fields the space bound that this work item has.
+            "fields": [{"field_key": key, "name": fields[key]["name"]} for key in listed["bound_field_keys"] if key in fields],
+        }
+        materials = handed["materials"]
+        return {
+            "found": found,
+            "handed": handed,
+            "row": row,
+            "number": number if number is not None else round["number"],
+            "released": released,
+            "items": meego_review.pending_items(sheet, materials, released),
+            "form": form,
+            "fields": fields,
+            "chosen": chosen,
+            # The audited files changed after the round was handed in, as this reviewer reads them now: its conclusion
+            # no longer speaks for them.
+            "stale": handed["voided"] == meego_writebacks.MATERIALS or changed_since(materials, listed["files"], listed["bound_field_keys"]),
+            "earlier": earlier,
+        }
+
+    @app.get(item_base + "/review", include_in_schema=False)
+    def meego_review_read(project_key: str, work_item_type_key: str, work_item_id: str, request: Request, node_id: str | None = None) -> JSONResponse:
+        """What the owner of the node the control sits in confirms: the items of the latest round that wait for their
+        stance (for a round released by hand, everything it found to fix as well), the fields nobody audited, what
+        they rejected the last time, and what the space configured for a conditional approval."""
+        seen = read_item(request, project_key, work_item_type_key, work_item_id)
+        if isinstance(seen, JSONResponse):
+            return seen
+        emit("meego_item_read", read="review", work_item=seen.item.object_ref())
+        try:
+            view = review_of(seen, as_node(node_id))
+        except MeegoError as exc:
+            return meego_failure(exc)
+        if isinstance(view, JSONResponse):
+            return view
+        own_list = view["chosen"].get("list_field_key")
+        # The files the round audited: one left out of it (the same content twice in a field) is not counted.
+        audited = sum(entry["role"] == "target" for entry in (store.get_round(view["handed"]["round_id"]) or {}).get("inputs") or ())
+        return JSONResponse(
+            {
+                "round": {"number": view["number"], "conclusion": CONCLUSION_LABELS.get(view["found"]["conclusion"]), "released": view["released"]},
+                "overview": {"audited": audited, "pending": len(view["items"])},
+                # Attachment fields holding files that no rule was bound to; the list PPAP itself uploads is not one.
+                "unaudited_fields": [{"name": other["name"], "count": other["count"]} for other in seen.listed["others"] if other["field_key"] != own_list],
+                "items": view["items"],
+                "previous_rejected": view["earlier"],
+                "form": view["form"],
+                "review": review_shown(view["row"]),
+                "stale": view["stale"],
+            },
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+    @app.post(item_base + "/review", include_in_schema=False)
+    def meego_review_confirm(project_key: str, work_item_type_key: str, work_item_id: str, body: dict, request: Request) -> JSONResponse:
+        """The owner of the node the control sits in confirms the latest round: a stance on every item, the strictest
+        of which is the decision. Approved or conditionally approved writes the review's result and completes their
+        node; rejected rolls the hand-in node back with their words. Every step is this person's own act in Feishu
+        Project and is recorded once done.
+
+        A review still being carried out is only carried on, whatever the body says; one that failed is given anew;
+        the request that gave a review that ended is answered with what became of it."""
+        node_id = as_node(body.get("node_id"))
+        request_id = _as_uuid(str(body.get("request_id") or "")) if set(body) <= {"request_id", "node_id", "items", "added", "category", "deadline", "note"} else None
+        if not request_id or not node_id:
+            return refuse("invalid_review_request", 400, SAID["invalid_review_request"])
+        seen = read_item(request, project_key, work_item_type_key, work_item_id)
+        if isinstance(seen, JSONResponse):
+            return seen
+        with item_lock(seen.item, CLICK_WAIT_SECONDS) as locked:
+            if not locked:
+                return refuse("work_item_busy", 409, SAID["work_item_busy"])
+            try:
+                return confirm_review(seen, node_id, request_id, body)
+            except MeegoError as exc:
+                return meego_failure(exc)
+
+    def confirm_review(seen: Seen, node_id: str, request_id: str, body: dict) -> JSONResponse:
+        view = review_of(seen, node_id)
+        if isinstance(view, JSONResponse):
+            return view
+        principal, handed, row = seen.principal, view["handed"], view["row"]
+        round_id, me = handed["round_id"], view["found"]["me"]
+
+        def answer(row: dict, state: str | None = None) -> JSONResponse:
+            return JSONResponse({"review": review_shown(row, state)}, headers={"Cache-Control": "no-store"})
+
+        if row is not None and row["state"] in {"done", "returned"}:
+            # The request that gave it, sent again after a lost reply, reads what became of it; any other is too late.
+            return answer(row) if row["id"] == request_id else refuse("review_not_open", 409, SAID["review_not_open"])
+        if row is None or row["state"] not in meego_reviews.IN_HAND:
+            if view["found"]["mode"] != "confirm":
+                return refuse("review_not_open", 409, SAID["review_not_open"])
+            if not view["stale"] and "items" not in body and "note" in body:
+                # Written for a round whose files had changed; they are as handed in after all, so every item needs a stance.
+                return refuse("review_items_changed", 409, SAID["review_items_changed"])
+            try:
+                content = meego_review.validate(body, view["items"], view["form"], view["stale"])
+            except meego_review.Refused as exc:
+                return refuse(exc.code, 400 if exc.code == meego_review.INVALID else 409, SAID.get(exc.code))
+            try:
+                with store._conn() as conn, conn.transaction():
+                    row, _ = meego_reviews.open(
+                        conn,
+                        review_id=request_id,
+                        tenant_id=principal.tenant_id,
+                        round_id=round_id,
+                        object_ref=seen.item.object_ref(),
+                        node_key=me["key"],
+                        reviewer_user_id=principal.user_id,
+                        reviewer_key=seen.user_key,
+                        content=content,
+                    )
+                    if row["decision"] == "rejected":
+                        # Before the node moves: the rollback's own event then finds a round already returned.
+                        submissions.void(conn, round_id, "returned")
+            except ValueError:
+                return refuse("invalid_review_request", 400, SAID["invalid_review_request"])
+            except KeyError:
+                return refuse("review_not_open", 409, SAID["review_not_open"])
+        row, unknown = carry_review(principal.tenant_id, seen.client, seen.user_key, seen.item, view, row, request_id)
+        if review_left(row):
+            # The reviewer may not come back for it: the server carries what is left on as them until it is done.
+            with store._conn() as conn, conn.transaction():
+                meego_writebacks.queue_review(conn, principal.tenant_id, round_id)
+        return answer(row, unknown)
+
+    def carry_review(tenant_id: str, client: MeegoClient, user_key: str, item: WorkItemRef, view: dict, row: dict, request_id: str) -> tuple[dict, str | None]:
+        """Do what is left of a review, each step as its reviewer (``user_key``); the review as it then stands is
+        returned, with "unknown" when a step's outcome is not known yet (it stays to be carried on). ``view`` holds
+        the round (``handed``, ``number``), where the result goes (``fields``, ``chosen``, ``form``) and
+        「PPAP 审核结论」 (``found.field``)."""
+        handed, number, fields, chosen = view["handed"], view["number"], view["fields"], view["chosen"]
+        round_id, decision, items = handed["round_id"], row["decision"], row["items"]
+        steps = Steps(client, item, round_id, REVIEW)
+        receipts = dict(row["steps"] or {})
+
+        def keep(name: str, receipt: dict) -> None:
+            receipts[name] = receipt
+            with store._conn() as conn, conn.transaction():
+                meego_reviews.note(conn, round_id, name, receipt)
+
+        def close(state: str, reason: str | None = None, *, unvoid: bool = False) -> dict:
+            with store._conn() as conn, conn.transaction():
+                meego_reviews.close(conn, round_id, state, reason)
+                if unvoid:
+                    submissions.unvoid(conn, round_id, "returned")
+                return meego_reviews.read(conn, tenant_id, round_id) or row
+
+        def stop(name: str, state: str, code: str, message: str, **more) -> dict:
+            keep("stopped", {"state": "refused", "step": name, "message": message})
+            return close(state, code, **more)
+
+        def option(field_key: str | None, value: str | None) -> dict | None:
+            """A single select's option as Feishu Project takes it, by its value; None when the space chose none or it is gone."""
+            found = next((entry for entry in (fields.get(field_key or "") or {}).get("options", []) if entry["value"] == value), None) if value else None
+            return {"field_key": field_key, "field_value": {"label": found["label"], "value": found["value"]}} if found else None
+
+        def result_fields() -> list[dict]:
+            """Where the review's result goes in the customer's own fields: only those the space chose."""
+            wanted = [option(chosen.get("approval_field_key"), chosen.get({"approved": "approved_option", "conditional": "conditional_option", "rejected": "rejected_option"}[decision]))]
+            if decision == "conditional":
+                category = fields.get(chosen.get("category_field_key") or "")
+                if category and row["category"]:
+                    wanted.append(option(category["field_key"], row["category"]) if category["type"] == "select" else {"field_key": category["field_key"], "field_value": row["category"]})
+                if view["form"]["deadline"] and row["deadline"]:
+                    day = date.fromisoformat(row["deadline"])
+                    wanted.append({"field_key": chosen["deadline_field_key"], "field_value": int(datetime(day.year, day.month, day.day, tzinfo=SPACE_TIME).timestamp() * 1000)})
+            return [value for value in wanted if value]
+
+        def write_result_fields() -> dict:
+            wanted = result_fields()
+            return steps.fields(user_key, wanted) if wanted else {"state": "not_configured"}
+
+        def upload_list() -> dict:
+            if not view["form"]["list"]:
+                return {"state": "not_configured"}
+            return steps.upload(user_key, chosen["list_field_key"], meego_review.list_name(number), meego_review.list_workbook(number, items))
+
+        def write_stances() -> dict:
+            return steps.text(user_key, meego_review.checks_markdown(number, items), meego_review.review_marks(number), CHECKS, "checks")
+
+        def refused_text(name: str, exc: MeegoError) -> str:
+            if exc.refusal == "permission":
+                held = "".join(f"「{inert(field['name'])}」" for field in exc.fields if field["name"])
+                return f"你不能修改{held}，评审结果没有写完。" if held else "你没有修改评审结果这些栏的权限，评审结果没有写完。"
+            return refused_reason(name, exc.platform)
+
+        if decision == "rejected":
+            if receipts.get("rollback", {}).get("state") not in DONE:
+                conclusion = view["found"]["field"]
+                # Only 「PPAP 审核结论」 goes with the rollback: one field this person may not edit would refuse it whole.
+                cleared = [{"field_key": str(conclusion["field_key"]), "field_value": None}] if conclusion else None
+                # A review carried on asks under the key it first asked with.
+                try:
+                    receipt = steps.node(user_key, handed["node_key"], "rollback", reason=meego_review.rollback_reason(items), fields=cleared, attempt=row["id"])
+                except MeegoError as exc:
+                    if exc.unknown:
+                        return row, "unknown"
+                    # Never sent (Feishu Project could not be reached): nothing came back, and the round is as it was.
+                    emit("meego_review_step_failed", level=logging.WARNING, step="rollback", code=exc.code, platform=exc.platform)
+                    return stop("rollback", "failed", "unavailable", "暂时连不上飞书项目，资料没有退回，请稍后再确认。", unvoid=True), None
+                keep("rollback", {**receipt, "by": user_key})
+                if receipt["state"] == "refused":
+                    # The hand-in node stands: the round is as it was, and the reviewer may confirm again.
+                    names = [field.get("name") or "" for field in receipt.get("fields") or ()]
+                    return stop("rollback", "failed", receipt["reason"], f"资料没有退回：{node_refusal_text(receipt['reason'], names, 'rollback')}。", unvoid=True), None
+                if receipt["state"] == "unknown":
+                    return row, "unknown"
+            # Returned from here on, whatever becomes of the rest: the supplier reads what came back at once. A step
+            # of the rest that Feishu Project did not answer for stays to be carried on (``review_left``); one it
+            # turned down is not asked again.
+            row = close("returned")
+            count = len(meego_review.returned_items(items))
+            rest = [
+                ("release", lambda: steps.release(user_key, "returned")),
+                # After the rollback, on its own: the node's form may lock it, and that must not undo the return.
+                ("fields", write_result_fields),
+                ("checks", write_stances),
+                ("comment", lambda: steps.comment(user_key, returned_text(number, named(client, handed["submitter_key"], None, "提交人"), count), returned_marks(number), "returned")),
+            ]
+            for name, step in rest:
+                if receipts.get(name, {}).get("state") in DONE:
+                    continue
+                try:
+                    keep(name, {**step(), "by": user_key})
+                except MeegoError as exc:
+                    emit("meego_review_step_failed", level=logging.WARNING, step=name, code=exc.code, platform=exc.platform)
+                    turned_down = not exc.unknown and exc.refusal in {"permission", "request"}
+                    keep(name, {"state": "refused" if turned_down else "unknown", "reason": exc.code, "by": user_key})
+            with store._conn() as conn:
+                return meego_reviews.read(conn, tenant_id, round_id) or row, None
+
+        plan = [("fields", write_result_fields), *([("upload", upload_list)] if decision == "conditional" else []), ("checks", write_stances)]
+        for name, step in plan:
+            if receipts.get(name, {}).get("state") in DONE:
+                continue
+            try:
+                receipt = step()
+            except MeegoError as exc:
+                if exc.unknown or exc.refusal not in {"permission", "request"}:
+                    emit("meego_review_step_failed", level=logging.WARNING, step=name, code=exc.code, platform=exc.platform)
+                    return row, "unknown"
+                # Feishu Project turned this person's write down: nothing after it is done, and they confirm again.
+                keep(name, {"state": "refused", "reason": exc.refusal, "platform": exc.platform, "by": user_key})
+                return stop(name, "failed", "write_refused", refused_text(name, exc)), None
+            keep(name, {**receipt, "by": user_key})
+            if receipt["state"] == "unknown":
+                return row, "unknown"
+        # Asked for anew by each click: a completion refused before is not taken for this one.
+        receipt = steps.node(user_key, row["node_key"], "confirm", attempt=request_id)
+        keep("node", {**receipt, "by": user_key})
+        if receipt["state"] == "refused":
+            names = [field.get("name") or "" for field in receipt.get("fields") or ()]
+            return stop("node", "node_pending", receipt["reason"], f"{node_refusal_text(receipt['reason'], names)}。"), None
+        if receipt["state"] == "unknown":
+            return row, "unknown"
+        return close("done"), None
+
+    # Writebacks: what the server writes to a work item with nobody there (#389) --------------------------
 
     def write_round_back(job: dict) -> dict:
-        """The server writes a round to its work item: as it is accepted ("open"), as it ends ("result") and when its
-        「PPAP 资料」 changed afterwards ("materials") (#389).
+        """The server writes a round to its work item: as it is accepted ("open"), as it ends ("result"), and when
+        something says its conclusion may no longer stand ("materials": a bound field changed; "reopened": a node was
+        rolled back).
 
         Feishu Project takes a write only in a person's name and judges that person's rights itself, so each step is
         tried as the round's writers in turn (``product.meego_writeback``). Only the work item's latest round speaks for
-        its fields; an earlier one ending later only adds its comment. The PPAP node is never completed here: whoever
-        may move the work item on does so by the conclusion.
+        its fields; an earlier one ending later only adds its comment. A round that passed has its hand-in node
+        completed here, in its submitter's name alone.
         """
         round_id, tenant_id, phase = job["round_id"], job["tenant_id"], job["phase"]
         try:
@@ -602,8 +1246,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 if state["finished"]:
                     return {"state": "not_writable", "reason": "round_finished"}
                 return write_open(job, client, item, plan, state)
-            if phase == meego_writebacks.MATERIALS:
-                return write_materials(job, client, item, plan, state)
+            if phase in meego_writebacks.VOIDS:
+                return write_void(job, client, item, plan, state)
+            if phase == meego_writebacks.REVIEW:
+                return write_review(job, client, item, plan, state)
             if not state["finished"]:
                 return {"state": "not_writable", "reason": "round_unfinished"}
             return write_result(job, client, item, plan, state)
@@ -631,56 +1277,145 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             lambda done: meego_writebacks.note(store, job, {"steps": done}),
         )
 
-    def write_materials(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, state: dict) -> dict:
-        """Feishu Project said 「PPAP 资料」 changed. Read them as a space administrator: when they are no longer the files
-        the round audited, 「PPAP 审核结论」 is cleared, 人工放行 too (it was given for those files), and 「PPAP 审核意见」
-        and 「PPAP 核对项」 open by saying the materials changed after the round. Nothing else is written."""
-        steps = Steps(client, item, job["round_id"], meego_writebacks.MATERIALS)
+    def write_review(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, state: dict) -> dict:
+        """What is left of a rejection its reviewer gave (``review_left``), carried on as that reviewer and nobody
+        else: a rollback nobody answered for is read back and, not there, asked again under the same key; once the
+        node is back, the customer's status field, the stances in 「PPAP 核对项」 and the comment to the submitter are
+        each written until done or turned down. Tried again later for as long as something is left; nothing of it is
+        written once a later round stands on the work item."""
+        round_id, tenant_id = job["round_id"], job["tenant_id"]
+        with store._conn() as conn:
+            row = meego_reviews.read(conn, tenant_id, round_id)
+            handed = submissions.handoff(conn, tenant_id, job["object_ref"])
+        if row is None or handed is None or handed["round_id"] != round_id or not review_left(row):
+            return {"state": "written", "reason": "nothing_left"}
+
+        def later(outcome: dict) -> dict:
+            """Something is still left: tried again later, up to a count. Past it the server stops; a rollback that
+            never happened leaves the review failed and the round standing, for its reviewer to confirm again."""
+            tried = int(job.get("tried") or 0) + 1
+            if tried < REVIEW_TRIES:
+                meego_writebacks.note(store, job, {"tried": tried})
+                return outcome
+            with store._conn() as conn, conn.transaction():
+                now = meego_reviews.read(conn, tenant_id, round_id)
+                if now is not None and now["state"] == "writing":
+                    meego_reviews.close(conn, round_id, "failed", "rollback_unknown")
+                    submissions.unvoid(conn, round_id, "returned")
+            return {"state": "written", "reason": "review_given_up"}
+
+        reviewer = row["reviewer_key"]
+        space = Space(tenant_id, plan["plugin_id"], plan["meego_tenant_key"], item.project_key)
+        try:
+            setup = review_setup(client, reviewer, item, submissions.space_settings(store, space, item.work_item_type_key))
+            field, _label, _color, concluded = conclusion_of(client, reviewer, item)
+            if not concluded:
+                return later({"state": "unavailable", "reason": "meego_field_failed", "step": "review"})
+            view = {"handed": handed, "number": state["number"], "fields": setup["fields"], "chosen": setup["chosen"], "form": setup, "found": {"field": field}}
+            row, _unknown = carry_review(tenant_id, client, reviewer, item, view, row, row["id"])
+        except MeegoError as exc:
+            return later({"state": "unknown" if exc.unknown else "unavailable", "reason": exc.code, "step": "review"})
+        return later({"state": "unknown", "reason": "review_steps_left", "step": "review"}) if review_left(row) else {"state": "written", "reason": None}
+
+    def write_void(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, state: dict) -> dict:
+        """Something said the round's conclusion may no longer stand, for the cause the job is named by. Read the work
+        item as the round's writers: when the bound fields no longer hold the files the round read ("materials"), or
+        its hand-in node is under way again though the round was handed in ("reopened"), the round is void:
+        「PPAP 审核结论」 is cleared, 人工放行 too (it was given for those files and that hand-in), 「PPAP 审核意见」 and
+        「PPAP 核对项」 open by saying why, and one comment tells the round's submitter. Nothing else is written, and
+        nothing at all for a round already void for another cause (its reviewer's return, say, expects new files).
+        A round reviewed to its end is not voided for its files any more; its node begun again still voids it.
+
+        The files are judged by what the round's writers read here, never by what whoever asked read: only the
+        audited files count, in the fields the round read them from. A rollback Feishu Project told of may not show
+        in the workflow yet: it is looked for a few more times before the check ends."""
+        round_id, tenant_id, cause, number = job["round_id"], job["tenant_id"], job["phase"], state["number"]
+        steps = Steps(client, item, round_id, cause)
         receipts = dict(job.get("steps") or {})
 
         def save(done: dict) -> None:
             meego_writebacks.note(store, job, {"steps": done})
 
-        checked = run([("materials", lambda user_key: steps.materials(user_key, plan["audited"]))], plan["writers"], receipts, save)
-        if checked["state"] != "written" or not receipts["materials"]["changed"]:
-            return checked if checked["state"] != "written" else {"state": "written", "reason": "materials_unchanged"}
-        current = receipts["materials"]["uids"]
-        if job.get("cleared") == current:
-            # Cleared for exactly these files already: whatever the field holds now a person set since.
-            return {"state": "written", "reason": "materials_cleared"}
-        number, seen = state["number"], hashlib.sha256("\n".join(current).encode()).hexdigest()[:32]
+        with store._conn() as conn:
+            handed = submissions.handoff(conn, tenant_id, job["object_ref"])
+        if cause == meego_writebacks.MATERIALS and handed is not None and handed["round_id"] == round_id and handed["review_state"] == "done":
+            return {"state": "written", "reason": "review_done"}
+        if cause == meego_writebacks.MATERIALS:
+            checked = run([("materials", lambda user_key: steps.materials(user_key, plan["materials"], plan["bound"]))], plan["writers"], receipts, save)
+            if checked["state"] != "written":
+                return checked
+            # A read that found them changed already made the round void and queued this to say so on the work item.
+            if not receipts["materials"]["changed"] and plan["voided"] != cause:
+                return {"state": "written", "reason": "materials_unchanged"}
+            cleared: object = receipts["materials"]["files"]
+            seen = seen_key(receipts["materials"]["files"])
+        else:
+            # Whoever may read the workflow says where the hand-in node stands: the writers, then the submitter.
+            flow = next((flow for flow in (client.workflow(reader, item) for reader in dict.fromkeys([*plan["writers"], plan["submitter_key"]])) if flow is not None), None)
+            if flow is None:
+                return {"state": "unavailable", "reason": "meego_workflow_failed", "step": "workflow"}
+            if plan["voided"] != cause and not (handed is not None and handed["round_id"] == round_id and submissions.reopened(handed, flow)):
+                looked = int(job.get("looked") or 0)
+                standing = handed is not None and handed["round_id"] == round_id and handed["handin"] == "done" and handed["voided"] is None
+                if standing and looked < REOPEN_LOOKS:
+                    # The event may come before the workflow shows the rollback: looked for again shortly.
+                    meego_writebacks.note(store, job, {"looked": looked + 1})
+                    return {"state": "retry", "reason": "not_reopened_yet"}
+                return {"state": "written", "reason": "not_reopened"}
+            cleared = seen = cause
+        with store._conn() as conn, conn.transaction():
+            fresh = submissions.void(conn, round_id, cause)
+        if not fresh and plan["voided"] != cause:
+            return {"state": "written", "reason": "already_void"}
+        if job.get("cleared") == cleared:
+            # Cleared for exactly this already: whatever the field holds now a person set since.
+            return {"state": "written", "reason": "conclusion_cleared"}
+
+        def comment(user_key: str) -> dict:
+            who = named(client, plan["submitter_key"], plan["submitter"], "提交人")
+            # A result that found the files changed already told the submitter so: that comment is the one.
+            return steps.comment(user_key, void_comment(number, who, cause), (*void_marks(number), f"第 {number} 轮：文件在审核期间改过", f"第 {number} 轮：资料在审核期间改过"), "void")
+
         done = run(
             [
                 ("release", lambda user_key: steps.release(user_key, seen)),
-                ("notice", lambda user_key: steps.notice(user_key, number, seen)),
-                ("checks_notice", lambda user_key: steps.notice(user_key, number, seen, CHECKS, "checks_notice")),
+                ("notice", lambda user_key: steps.notice(user_key, number, seen, cause=cause)),
+                ("checks_notice", lambda user_key: steps.notice(user_key, number, seen, CHECKS, "checks_notice", cause)),
+                # A round still being audited says so in the comment its result ends with.
+                *([("comment", comment)] if state["finished"] else []),
             ],
             plan["writers"],
             receipts,
             save,
         )
         if done["state"] == "written":
-            meego_writebacks.note(store, job, {"cleared": current})
+            meego_writebacks.note(store, job, {"cleared": cleared})
         return done
 
     def write_result(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, state: dict) -> dict:
-        """The round ended: its record and what the SQE checks, its conclusion (none for a round that did not run to its
-        end), then one comment telling the submitter.
+        """The round ended: its record and what the SQE takes a stance on, its conclusion (none for a round that did
+        not run to its end), its hand-in node completed when it passed, then one comment telling the submitter.
 
         The round's items are computed once and kept with its facts (``payload.sheet``); every later attempt renders the
-        records from them, so what is written, and what the node control lists, never changes with a release."""
-        round_id, number = job["round_id"], state["number"]
+        records from them, so what is written, and what the node control lists, never changes with a release.
+
+        Handing in: the latest round, its files unchanged, concluding 符合 or 待审核 and submitted from a node, has that
+        node completed as its submitter and nobody else. Done, the owners of the node that follows are told how many
+        items wait for them. Refused, it is not tried again: the submitter is told which required field is empty or
+        that they may not complete the node, and submits again once that is put right. Not known, the writeback is
+        taken up again later and reads the workflow first."""
+        round_id, tenant_id, number = job["round_id"], job["tenant_id"], state["number"]
         opened = meego_writebacks.close_open(store, round_id)
         kept = job.get("opinion")
-        conclusion, markdown, checks, fixes = "INCOMPLETE", incomplete_markdown(number), incomplete_markdown(number), 0
+        conclusion, markdown, checks, counts = "INCOMPLETE", incomplete_markdown(number), incomplete_markdown(number), {}
         if kept and isinstance(job.get("sheet"), dict) and not kept.get("unavailable"):
             sheet = sheet_from_json(job["sheet"])
-            conclusion, markdown, checks, fixes = kept["conclusion"], render(sheet, kept["summary"]), render_checks(number, sheet), kept["counts"]["supplier"]
+            conclusion, markdown, checks, counts = kept["conclusion"], render(sheet, kept["summary"]), render_checks(number, sheet), kept["counts"]
         elif not (kept or {}).get("unavailable"):
             # First computed here, or kept before its items were (then computed again from the kept facts).
             try:
-                opinion, facts = meego_writebacks.round_opinion(store, job["tenant_id"], round_id, plan, number, kept)
-                conclusion, markdown, checks, fixes = opinion.conclusion, opinion.markdown, opinion.checks_markdown, opinion.counts["supplier"]
+                opinion, facts = meego_writebacks.round_opinion(store, tenant_id, round_id, plan, number, kept)
+                conclusion, markdown, checks, counts = opinion.conclusion, opinion.markdown, opinion.checks_markdown, opinion.counts
             except psycopg.Error:
                 raise
             except Exception:
@@ -697,13 +1432,17 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 # (left as they are), and this attempt renders as every later one will.
                 meego_writebacks.note(store, job, {"sheet": sheet_json(opinion.sheet)})
                 sheet = sheet_from_json(job["sheet"])
-                conclusion, markdown, checks, fixes = kept["conclusion"], render(sheet, kept["summary"]), render_checks(number, sheet), kept["counts"]["supplier"]
+                conclusion, markdown, checks, counts = kept["conclusion"], render(sheet, kept["summary"]), render_checks(number, sheet), kept["counts"]
+        fixes = int(counts.get("supplier", 0))
         steps = Steps(client, item, round_id, meego_writebacks.RESULT)
         receipts = dict(job.get("steps") or {})
         latest = state["latest"]
 
+        def save(done: dict) -> None:
+            meego_writebacks.note(store, job, {"steps": done})
+
         def changed() -> bool:
-            # Read again on every attempt, as the first step: the materials as they are when this round is written.
+            # Read again on every attempt, as the first step: the files as they are when this round is written.
             return bool((receipts.get("materials") or {}).get("changed"))
 
         def baseline(current: str | None) -> str | None:
@@ -717,44 +1456,78 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 meego_writebacks.note(store, job, {"baseline": current})
             return job["baseline"]
 
+        def submitter() -> str:
+            return named(client, plan["submitter_key"], plan["submitter"], "提交人")
+
         def comment(user_key: str) -> dict:
             case = "later" if not latest else "changed" if changed() else "incomplete" if conclusion == "INCOMPLETE" else "result"
-            who = ""
-            if case != "later":
-                try:
-                    person = client.user(plan["submitter_key"])
-                    who = mention(plan["submitter_key"], person["name"] or plan["submitter"] or "提交人", person["email"])
-                except MeegoError:
-                    # Named without a mention: the comment still records the round.
-                    who = inert(plan["submitter"]) or "提交人"
-            return steps.comment(user_key, comment_text(number, who, case, fixes), comment_marks(number))
+            return steps.comment(user_key, comment_text(number, submitter() if case != "later" else "", case, fixes), comment_marks(number))
 
         def opinion_text(user_key: str) -> dict:
-            text = (f"**{materials_text(number)}**\n\n" if changed() else "") + markdown
+            text = (f"**{void_text(number, meego_writebacks.MATERIALS)}**\n\n" if changed() else "") + markdown
             return steps.text(user_key, text, opinion_marks(number))
 
         def checks_text(user_key: str) -> dict:
             # A work item without 「PPAP 核对项」 (「补齐字段」 adds it) gets nothing here: the step counts as done and
             # 「PPAP 审核意见」 stays the supplier's record.
-            text = (f"**{materials_text(number)}**\n\n" if changed() else "") + checks
+            text = (f"**{void_text(number, meego_writebacks.MATERIALS)}**\n\n" if changed() else "") + checks
             return steps.text(user_key, text, checks_marks(number), CHECKS, "checks")
 
         def conclude(user_key: str) -> dict:
-            # A conclusion speaks for the files the round audited, and only once it ran to its end.
+            # A conclusion speaks for the files the round read, and only once it ran to its end.
             return steps.withhold(user_key, baseline) if changed() or conclusion == "INCOMPLETE" else steps.conclusion(user_key, conclusion, baseline)
 
-        # A round that ends after a later one was accepted adds its comment as the record, and touches nothing else.
-        plan_steps = (
+        if not latest:
+            # A round that ends after a later one was accepted adds its comment as the record, and touches nothing else.
+            return run([("comment", comment)], plan["writers"], receipts, save)
+        written = run(
             [
-                ("materials", lambda user_key: steps.materials(user_key, plan["audited"])),
+                ("materials", lambda user_key: steps.materials(user_key, plan["materials"], plan["bound"])),
                 ("opinion", opinion_text),
                 ("checks", checks_text),
                 ("conclusion", conclude),
-                ("comment", comment),
-            ]
-            if latest
-            else [("comment", comment)]
+            ],
+            plan["writers"],
+            receipts,
+            save,
         )
-        return run(plan_steps, plan["writers"], receipts, lambda done: meego_writebacks.note(store, job, {"steps": done}))
+        if written["state"] != "written":
+            return written
+        if changed():
+            # Its conclusion never stood for these files: the control says so until the supplier submits again.
+            with store._conn() as conn, conn.transaction():
+                submissions.void(conn, round_id, meego_writebacks.MATERIALS)
+        tail = [("comment", comment)]
+        passed = conclusion in {"PASS", "UNKNOWN"} and not changed() and (receipts.get("conclusion") or {}).get("state") in {"written", "unchanged"}
+        if passed and plan["node_key"]:
+            with store._conn() as conn:
+                handed = submissions.handoff(conn, tenant_id, job["object_ref"])
+            if handed is not None and handed["round_id"] == round_id and handed["voided"] is None:
+                # What became of the node is kept with the round, not with this writeback: one refused before (here or
+                # at a person's click) is not asked again, whatever this attempt remembers.
+                if handed["handin"] not in {"done", "refused"}:
+                    try:
+                        # As the submitter and nobody else: Feishu Project refusing them is an answer, not a reason to ask as another.
+                        receipt = steps.node(plan["submitter_key"], plan["node_key"], "confirm")
+                    except MeegoError as exc:
+                        return {"state": "unknown" if exc.unknown else "unavailable", "reason": exc.code, "step": "handin"}
+                    receipts["handin"] = {**receipt, "by": plan["submitter_key"]}
+                    save(receipts)
+                    handed = record_handin(tenant_id, job["object_ref"], round_id, receipt, plan["submitter_key"]) or handed
+                    if receipt["state"] == "unknown":
+                        return {"state": "unknown", "reason": "meego_writeback_unknown", "step": "handin"}
+                # These two comments have their own keys: Feishu Project takes one comment per key.
+                told = Steps(client, item, round_id, HANDIN)
+                if handed["handin"] == "done":
+
+                    def handed_over(user_key: str) -> dict:
+                        who = reviewers_of(client, (plan["submitter_key"], user_key), item, plan["node_key"])
+                        return told.comment(user_key, handed_text(number, who, to_sqe(counts, False)), handed_marks(number), "handed")
+
+                    tail.append(("handed", handed_over))
+                elif handed["handin"] == "refused":
+                    why = handed["handin_reason"] or {"code": "other", "fields": []}
+                    tail.append(("held", lambda user_key: told.comment(user_key, held_text(number, submitter(), why["code"], why["fields"]), held_marks(number), "held")))
+        return run(tail, plan["writers"], receipts, save)
 
     return validate_host_session, write_round_back, preparer

@@ -1,7 +1,8 @@
 // The work item's PPAP standing as the server states it (GET …/summary?node_id=), worded as one line: the value of
-// 「PPAP 审核结论」, one sentence and at most one action, and whether the round's items are drawn below it. The control
-// never decides whether a submission may be made; the conclusion is only ever the field's. Kept free of runtime imports
-// so node tests can load it.
+// 「PPAP 审核结论」, one sentence and at most one action, and whether the round's items are drawn below it. The server
+// says which of three things the control is in this node for this person (`mode`): submitting, confirming as the
+// review node's owner, or only reading. The control never decides whether a submission may be made; the conclusion is
+// only ever the field's. Kept free of runtime imports so node tests can load it.
 
 export type Submission = {
   request_id: string;
@@ -19,17 +20,27 @@ export type Round = {
   /** `incomplete`: the round did not finish; the conclusion field is left empty. */
   outcome?: string | null;
   supplier_items: number | null;
-  /** What SQE checks at approval in this round; null when the round's opinion was not kept. */
+  /** What SQE is to judge in this round; null when the round's opinion was not kept. */
   check_items?: number | null;
   /** The round's result is kept, or its writeback to the work item is over; false while either is under way. */
   settled?: boolean;
 };
 
+/** Why Feishu Project did not do something, as PPAP words it. */
+export type Why = { code: string; message: string | null };
+/** The latest round's hand-in: completing the node the files were submitted from, in the submitter's name. */
+export type Handin = { state: 'done' | 'refused' | 'unknown'; reason: Why | null; node: { key: string; name: string } | null };
+/** One thing SQE sent back: the field it is in and what SQE wrote to the supplier, never what PPAP wrote to SQE.
+ * Without a field when it is about the files as a whole. */
+export type Returned = { field_name: string | null; file: string | null; words: string };
+export type Decision = 'approved' | 'conditional' | 'rejected';
+
 export type Summary = {
   configured: boolean;
-  /** `changed`: the attachments are no longer those the latest round read. `submission_changed`: they are no longer
+  /** `count`: the files to audit, in the fields bound to a document type. `references`: the files only compared
+   * against. `changed`: the files are no longer those the latest round read. `submission_changed`: they are no longer
    * those the submission preparing or waiting read, which will then not start. */
-  materials: { count: number; changed?: boolean; submission_changed?: boolean } | null;
+  materials: { count: number; references?: number; changed?: boolean; submission_changed?: boolean } | null;
   submission: Submission | null;
   round: Round | null;
   field_conclusion: string | null;
@@ -40,16 +51,28 @@ export type Summary = {
   can_submit: boolean;
   block: { code: string; message: string | null } | null;
   /** The node this control sits in, when PPAP could read it. */
-  node?: { id: string; state: 'unreached' | 'in_progress' | 'done' } | null;
+  node?: { id: string; state: 'unreached' | 'ongoing' | 'in_progress' | 'done' } | null;
   work_item?: { ended: boolean } | null;
   /** Where writing the latest round's result into the work item stands. */
   writeback?: 'done' | 'pending' | 'failed' | null;
   /** One file's audit time in this enterprise (median and 90th percentile seconds), when enough were measured. */
   estimate?: { per_file_seconds: { low: number; high: number } | null } | null;
-  /** The document types the space expects for this work item type, in the customer's order. */
-  required_documents?: string[];
   /** The round whose items PPAP kept and wrote into the work item (GET …/items has them), else null. */
   items_round?: string | null;
+  /** What the control is here for this person; a server that does not say means submitting. */
+  mode?: 'submit' | 'confirm' | 'readonly';
+  handin?: Handin | null;
+  /** The pre-audit passed, its conclusion still stands and the node is not completed: 「提交」 only completes the node. */
+  can_complete?: boolean;
+  /** This person owns the review node and may let a round that did not pass through. */
+  can_release?: boolean;
+  /** The latest round's conclusion no longer stands: the files changed, the node was reopened by other means, or SQE
+   * sent it back from the review node's control. */
+  voided?: { cause: 'materials' | 'reopened' | 'returned' } | null;
+  /** What SQE sent back, only when the latest round was sent back from the control. */
+  returned?: { items: Returned[] } | null;
+  /** `pending`: how many items wait for SQE; the number is all anyone but the review node's owner sees of them. */
+  review?: { pending: number; decision: Decision | null; state: string | null } | null;
 };
 
 /** One row of a file's group: an item numbered k-n, or a pointer to an item numbered in another file's group. */
@@ -93,7 +116,12 @@ export function shownRows(group: ItemGroup): ShownRow[] {
 export type RoundItems = { state: 'shown' | 'none'; round: { id: string; number: number } | null; groups: ItemGroup[] };
 
 export type Tone = 'normal' | 'muted' | 'warning' | 'danger';
-export type Action = { label: string; primary: boolean; disabled: boolean };
+/** `reload`: the button reads the standing again instead of submitting. */
+export type Action = { label: string; primary: boolean; disabled: boolean; reload?: boolean };
+export const SUBMIT = '提交';
+export const REFRESH = '刷新';
+/** The whole round's result as the customer's 「认可状态」 names it. */
+export const DECISIONS: Record<Decision, string> = { approved: '完全认可', conditional: '条件认可', rejected: '不认可' };
 /** hidden: no items, nothing said of them. record: the round's items were not kept, 「PPAP 审核意见」 has them.
  * collapsed / expanded: GET …/items is drawn, its groups closed or open at first. */
 export type Items = 'hidden' | 'record' | 'collapsed' | 'expanded';
@@ -104,14 +132,23 @@ export type View = {
   action: Action | null;
   spinning: boolean;
   items: Items;
+  /** What SQE sent back is listed under the line. */
+  returned: boolean;
+  /** The review node's owner is offered 「放行」 here. */
+  release: boolean;
 };
 /** Words for a reason code, preferring the sentence PPAP sent. */
 export type Reason = (code: string | null | undefined, message?: string | null) => string;
 
 export const UNCONFIRMED = '没有确认 PPAP 收到这次提交，请再点一次。';
+const NOT_READ = '暂时读不到飞书项目，请稍后再点「刷新」。';
 const SETTLED = new Set(['符合', '待审核', '人工放行']);
 // Blocks a later state words better than its reason: work under way, an ended node or work item, no files.
 const WORDED_LATER = new Set(['work_item_audit_in_progress', 'submission_preparing', 'materials_empty', 'node_done', 'work_item_ended']);
+// Feishu Project could not be read just now: nothing is known of the node or the conclusion, so nothing is offered but
+// reading again.
+const UNREADABLE = new Set(['meego_unavailable', 'meego_unreadable', 'node_not_recognized']);
+const again: Action = { label: REFRESH, primary: false, disabled: false, reload: true };
 // Feishu Project option colours Semi's Tag also has.
 const COLORS = new Set(['amber', 'blue', 'cyan', 'green', 'grey', 'indigo', 'light-blue', 'lime', 'orange', 'pink', 'purple', 'red', 'violet', 'yellow']);
 
@@ -130,7 +167,8 @@ export function duration(estimate: Summary['estimate'], count: number): string {
   return `约 ${Math.max(1, Math.ceil(seconds / 60))} 分钟`;
 }
 
-const line = (text: string, extra: Partial<View> = {}): View => ({ tag: null, text, tone: 'normal', action: null, spinning: false, items: 'hidden', ...extra });
+const line = (text: string, extra: Partial<View> = {}): View =>
+  ({ tag: null, text, tone: 'normal', action: null, spinning: false, items: 'hidden', returned: false, release: false, ...extra });
 
 /** Items of the latest round are drawn when PPAP kept them; a round written before that has them in the record only,
  * and points there only when it has items to fix. */
@@ -141,20 +179,65 @@ function items(summary: Summary, wanted: 'collapsed' | 'expanded'): Items {
   return listed && round?.state === 'completed' && round.outcome === 'complete' && writeback === 'done' ? 'record' : 'hidden';
 }
 
-/** Where things stand, by priority: the first state that holds is the one shown. */
+/** The value of 「PPAP 审核结论」 in its own option colour; none while the field is empty. */
+export const tagOf = (summary: Summary): View['tag'] =>
+  (summary.field_conclusion ? { text: summary.field_conclusion, ...tagColor(summary.field_conclusion_color) } : null);
+/** How many items wait for SQE in the latest round. */
+const waiting = (summary: Summary) => summary.review?.pending ?? summary.round?.check_items ?? 0;
+/** What SQE decided, once it is written; a review still being written or that failed has decided nothing yet. */
+const decided = ({ review }: Summary) =>
+  (review?.decision && (review.state === 'done' || review.state === 'node_pending') ? DECISIONS[review.decision] ?? null : null);
+/** The files are no longer those the latest round's conclusion is about. */
+const filesChanged = ({ voided, materials, field_stale }: Summary) => voided?.cause === 'materials' || Boolean(materials?.changed) || Boolean(field_stale);
+const sentence = (text: string) => (/[。！？.!?]$/.test(text) ? text : `${text}。`);
+
+// Why Feishu Project did not complete the node, when PPAP sends a code without its own sentence.
+const NOT_COMPLETED: Record<string, string> = {
+  required: '表单里还有必填的栏没填',
+  permission: '你没有完成本节点的权限',
+  conditions: '本节点的流转条件还没满足',
+};
+
+/** 「预审已通过，但本节点还没完成：…」: the pre-audit need not run again, the next 「提交」 only completes the node. */
+function held(summary: Summary, reason: Reason): string {
+  const passed = summary.field_conclusion === '人工放行' ? '已放行' : '预审已通过';
+  const why = summary.handin?.state === 'refused' ? summary.handin.reason : null;
+  if (!why) return `${passed}，本节点还没完成。点「提交」完成本节点，不会重新审核。`;
+  const said = sentence(reason(why.code, why.message) || NOT_COMPLETED[why.code] || '飞书项目没有让本节点完成');
+  // Someone without the permission cannot help it by clicking again.
+  const next = why.code === 'permission' ? '请本节点的负责人点「提交」，不会重新审核。' : '补好后再点「提交」，只完成本节点，不会重新审核。';
+  return `${passed}，但本节点还没完成：${said}${next}`;
+}
+
+/** The node the files were handed in from, completed: where the round stands with SQE. */
+function handed(summary: Summary): string {
+  if (filesChanged(summary)) return '已递交。递交之后文件改过，结论已作废，SQE 确认时只能退回。';
+  const result = decided(summary);
+  if (result) return `已递交。SQE 的评审结果：${result}。`;
+  const pending = waiting(summary);
+  return pending > 0 ? `已递交，有 ${pending} 项待 SQE 判断。` : '已递交。';
+}
+
+/** Where things stand in the node the files are submitted from, by priority: the first state that holds is shown. */
 function standing(summary: Summary, reason: Reason): View {
-  const { submission, round, materials, block, field_conclusion: conclusion } = summary;
+  const { submission, round, materials, block, field_conclusion: conclusion, handin, voided } = summary;
   const code = block?.code ?? null;
   const count = materials?.count ?? 0;
-  const tag = conclusion ? { text: conclusion, ...tagColor(summary.field_conclusion_color) } : null;
+  const tag = tagOf(summary);
   const empty = count === 0 || code === 'materials_empty';
-  const upload = line('把应交文件上传到「PPAP 资料」，再提交预审。', { tone: 'muted', action: { label: '提交预审', primary: true, disabled: true } });
-  const again = (primary: boolean): Action => ({ label: '重新提交预审', primary, disabled: !summary.can_submit });
+  const submit = (primary: boolean): Action => ({ label: SUBMIT, primary, disabled: !summary.can_submit });
+  const upload = line('表单里还没有要审核的文件，上传后再点「提交」。', { tone: 'muted', action: { label: SUBMIT, primary: true, disabled: true } });
 
   const earlier = () => items(summary, 'collapsed');
-  if (summary.node?.state === 'done' || code === 'node_done') return line('本节点已完成。', { tag, tone: 'muted', items: earlier() });
+  // Without the node's state, a hand-in that still stands says as much.
+  if (summary.node?.state === 'done' || code === 'node_done' || (!summary.node && handin?.state === 'done' && !voided)) {
+    // A node completed without any round handed nothing in through PPAP.
+    if (!round) return line('本节点已完成。', { tag, tone: 'muted' });
+    return line(handed(summary), { tag: filesChanged(summary) ? null : tag, tone: 'muted', items: earlier() });
+  }
   if (summary.work_item?.ended || code === 'work_item_ended') return line('工作项已结束。', { tag, tone: 'muted', items: earlier() });
-  if (code && !WORDED_LATER.has(code)) return line(reason(code, block?.message) || '现在不能提交预审，请联系空间管理员。');
+  if (code && UNREADABLE.has(code)) return line(reason(code, block?.message) || NOT_READ, { tone: 'warning', action: again });
+  if (code && !WORDED_LATER.has(code)) return line(reason(code, block?.message) || '现在不能提交，请联系空间管理员。');
   const auditing = () => {
     const about = duration(summary.estimate, count);
     const files = count > 0 ? ` ${count} 份文件` : '';
@@ -169,17 +252,39 @@ function standing(summary: Summary, reason: Reason): View {
     || (submission?.state === 'accepted' && !round) || code === 'work_item_audit_in_progress') return auditing();
   if (submission?.state === 'waiting' && !materials?.submission_changed) return line('已提交，等待空间管理员批准后开始审核。', { tone: 'muted', items: earlier() });
   if (submission?.state === 'blocked') {
-    return line(reason(submission.reason_code, submission.reason) || '这次提交没有开始审核，请重新提交预审。', {
-      tone: 'danger', action: summary.can_submit ? again(false) : null, items: earlier(),
+    return line(reason(submission.reason_code, submission.reason) || '这次提交没有开始审核，请重新提交。', {
+      tone: 'danger', action: summary.can_submit ? submit(false) : null, items: earlier(),
+      // What SQE sent back is still what there is to fix.
+      returned: (summary.returned?.items.length ?? 0) > 0,
     });
   }
   // The result still being written into the work item is the audit finishing, not a failure.
   if (summary.writeback === 'pending') return auditing();
   if (round?.state === 'failed' || round?.outcome === 'incomplete') {
-    return empty ? upload : line(`第 ${round.number} 轮没有审完，请重新提交预审。`, { tone: 'warning', action: again(true) });
+    return empty ? upload : line(`第 ${round.number} 轮没有审完，请重新提交。`, { tone: 'warning', action: submit(true) });
   }
-  if (materials?.changed || (submission?.state === 'waiting' && materials?.submission_changed) || summary.field_stale) {
-    return empty ? upload : line('资料改过，重新提交预审后才能完成本节点。', { tone: 'warning', action: again(true), items: earlier() });
+  // Sent back from the review node's control: what SQE wrote, by field, stays in view while the files are replaced.
+  if (summary.returned) {
+    const n = summary.returned.items.length;
+    return line(n > 0 ? `SQE 退回了 ${n} 项，改好后再点「提交」。` : 'SQE 把资料退回了，改好后再点「提交」。',
+      { tone: 'warning', action: submit(true), items: earlier(), returned: n > 0 });
+  }
+  // Reopened by other means (the customer's own switch, someone taking the node back): nothing says which items.
+  if (voided?.cause === 'reopened' || voided?.cause === 'returned') {
+    return line('本节点被退回，上一轮的结论已作废，请重新提交。', { tone: 'warning', action: submit(true), items: earlier() });
+  }
+  if (filesChanged(summary) || (submission?.state === 'waiting' && materials?.submission_changed)) {
+    return empty ? upload : line('文件改过，请重新提交，通过后才能递交。', { tone: 'warning', action: submit(true), items: earlier() });
+  }
+  // The node's completion was asked for and Feishu Project has not said what became of it: read again shortly.
+  if (handin?.state === 'unknown') {
+    // PPAP will not ask again by itself here: the person may, and the click only completes the node.
+    if (summary.can_complete) {
+      const passed = conclusion === '人工放行' ? '已放行' : '预审已通过';
+      return line(`${passed}，没有确认本节点是否已完成。可以再点一次「提交」，只完成本节点，不会重新审核。`,
+        { tag, tone: 'warning', action: { label: SUBMIT, primary: true, disabled: false } });
+    }
+    return line('预审已通过，正在完成本节点。', { tag, tone: 'muted', spinning: true });
   }
   // A result that could not be written is the admin's to retry; files changed since make it moot (above).
   if (summary.writeback === 'failed') return line('结果还没写进工作项，请联系空间管理员。', { tone: 'muted' });
@@ -187,34 +292,79 @@ function standing(summary: Summary, reason: Reason): View {
     const n = round?.supplier_items;
     const some = typeof n === 'number' && n > 0;
     const drawn = some ? items(summary, 'expanded') : 'hidden';
+    const pending = waiting(summary);
+    // Both numbers of the round: what the supplier is to fix, and what waits for SQE whoever reads this.
+    const then = pending > 0 ? `，另有 ${pending} 项待 SQE 判断。` : '，';
     // A conclusion a person set matches no round's items: no round is named.
     const text = some && round
-      ? `第 ${round.number} 轮需修改 ${n} 处，改好后更新「PPAP 资料」，再提交预审。`
-      : '结论为不符合，原因见评论和「PPAP 审核意见」，改好后更新「PPAP 资料」，再提交预审。';
-    return line(text, { tag, action: again(false), items: drawn });
+      ? `第 ${round.number} 轮需修改 ${n} 处${then}改好后在对应的栏里换上新文件，再点「提交」。`
+      : `结论为不符合，原因见评论和「PPAP 审核意见」${then}改好后再点「提交」。`;
+    return line(text, { tag, action: submit(false), items: drawn, release: Boolean(summary.can_release) });
   }
   if (conclusion && SETTLED.has(conclusion)) {
-    const checks = round?.check_items;
-    const more = conclusion === '待审核' && typeof checks === 'number' && checks > 0 ? `另有 ${checks} 项由 SQE 在审批时核对。` : '';
     const released = conclusion === '人工放行' && (round?.supplier_items ?? 0) > 0;
-    return line(`可以完成本节点。${more}`, { tag, items: released ? earlier() : 'hidden' });
+    const drawn = released ? earlier() : 'hidden';
+    if (summary.can_complete) return line(held(summary, reason), { tag, action: { label: SUBMIT, primary: true, disabled: false }, items: drawn });
+    const pending = waiting(summary);
+    return line(`${conclusion === '人工放行' ? '已放行' : '预审已通过'}，可以完成本节点。${pending > 0 ? `有 ${pending} 项待 SQE 判断。` : ''}`, { tag, items: drawn });
   }
   if (empty) return upload;
-  const files = `将审核「PPAP 资料」里的 ${count} 份文件。`;
+  const references = materials?.references ?? 0;
+  const files = `将审核 ${count} 份文件${references > 0 ? `，另有 ${references} 份只用来比对` : ''}。`;
   // A round written with no conclusion (the field lacks its option, or a person cleared it): its items stay in view.
-  if (round) return line(files, { action: again(true), items: earlier() });
-  return line(files, { action: { label: '提交预审', primary: true, disabled: !summary.can_submit } });
+  return line(files, { action: submit(true), items: round ? earlier() : 'hidden' });
 }
 
 /** The control's line. A submission whose receipt never arrived is said so, keeping the action to click again. */
 export function view(summary: Summary, { unconfirmed = false, reason }: { unconfirmed?: boolean; reason: Reason }): View {
   const shown = standing(summary, reason);
   if (!unconfirmed) return shown;
-  return { ...shown, text: UNCONFIRMED, tone: 'warning', spinning: false, action: shown.action ?? { label: '提交预审', primary: true, disabled: false } };
+  const action = shown.action && !shown.action.reload ? shown.action : { label: SUBMIT, primary: true, disabled: false };
+  return { ...shown, text: UNCONFIRMED, tone: 'warning', spinning: false, action };
+}
+
+/** The line for everyone who neither submits nor confirms here: the conclusion and the counts, where the round stands,
+ * nothing to click. What PPAP wrote to SQE is never part of it. */
+export function glance(summary: Summary, reason: Reason): View {
+  const { submission, round, block, field_conclusion: conclusion, handin, voided, review } = summary;
+  const code = block?.code ?? null;
+  const quiet = (text: string, extra: Partial<View> = {}) => line(text, { tone: 'muted', ...extra });
+  if (summary.work_item?.ended || code === 'work_item_ended') return quiet('工作项已结束。', { tag: tagOf(summary) });
+  if (code && UNREADABLE.has(code)) return line(reason(code, block?.message) || NOT_READ, { tone: 'warning', action: again });
+  // PPAP's sentence for a node not started speaks to whoever uploads and submits there. Here nobody does: the node is
+  // said not to have started, then where the round stands, as in any other node.
+  if (code === 'node_not_started') {
+    const stands = glance({ ...summary, block: null }, reason);
+    return { ...stands, text: `本节点还没开始。${round || submission ? stands.text : ''}` };
+  }
+  if (code && !WORDED_LATER.has(code)) return quiet(reason(code, block?.message) || '现在看不到预审的情况，请联系空间管理员。');
+  const busy = submission?.state === 'preparing' || submission?.state === 'accepted' && !round || round?.state === 'running'
+    || round?.settled === false || summary.writeback === 'pending';
+  if (busy) return quiet(round && round.state === 'running' ? `第 ${round.number} 轮正在审核。` : '正在审核。', { spinning: true });
+  if (!round) return quiet(submission?.state === 'waiting' ? '已提交，等待空间管理员批准后开始审核。' : '还没有提交过。');
+  const k = `第 ${round.number} 轮`;
+  if (round.state === 'failed' || round.outcome === 'incomplete') return quiet(`${k}没有审完，等供应商重新提交。`);
+  if (voided?.cause === 'returned' || review?.state === 'returned') return quiet(`${k}：SQE 已退回，等供应商重新提交。`);
+  if (voided?.cause === 'reopened') return quiet(`${k}：递交节点被退回，等供应商重新提交。`);
+  const done = handin?.state === 'done';
+  if (filesChanged(summary)) return quiet(done ? `${k}：递交之后文件改过，结论已作废，等评审节点的负责人退回。` : `${k}：文件改过，等供应商重新提交。`);
+  const tag = tagOf(summary);
+  const result = decided(summary);
+  if (result) return quiet(review?.state === 'done' ? `${k}：SQE 已确认，${result}。` : `${k}：SQE 已表态（${result}），评审节点还没完成。`, { tag });
+  const n = round.supplier_items ?? 0;
+  const m = waiting(summary);
+  const counts = conclusion === '人工放行'
+    ? (m > 0 ? `有 ${m} 项待 SQE 判断` : '')
+    : [n > 0 ? `需修改 ${n} 处` : '', m > 0 ? `有 ${m} 项待 SQE 判断` : ''].filter(Boolean).join('，');
+  const stage = done ? '已递交，等评审节点的负责人确认。'
+    : conclusion === '不符合' ? '预审没过，资料还在供应商手里。'
+      : conclusion && SETTLED.has(conclusion) ? '预审已通过，递交节点还没完成。' : '';
+  return quiet(`${k}${counts ? `${counts}。` : stage ? '：' : '已审完。'}${stage}`, { tag });
 }
 
 /** Something will change without the person doing anything: the control keeps reading. */
-export function moving({ submission, round, writeback }: Summary): boolean {
+export function moving({ submission, round, writeback, handin }: Summary): boolean {
   return submission?.state === 'preparing' || submission?.state === 'waiting' || round?.state === 'running'
-    || round?.settled === false || (submission?.state === 'accepted' && !round) || writeback === 'pending';
+    || round?.settled === false || (submission?.state === 'accepted' && !round) || writeback === 'pending'
+    || handin?.state === 'unknown';
 }

@@ -54,6 +54,42 @@ COUNTERPARTS = {"E12": "采购件质量计划（PGQP1）", "E11A": "偏差认可
 # What a counterpart holds, for recognition to tell it from the documents it is compared with.
 COUNTERPART_CONTENTS = {"E11A": "顾客工程批准偏差认可的比对清单：逐行列零件号、偏差项、UAES 评估确认、是否需要偏差"}
 
+# What a customer's own forms call a document type or a counterpart, by code, where its name there is not the type's
+# name: 联电's 飞书项目 form reads 「6. 过程FMEA (版本确认）」 「12.2 合格的实验室文件」 「17.2 分供方清单」 「1. 设计记录」. Only for
+# proposing which of a space's attachment fields holds which type (``type_aliases``); a person confirms every proposal,
+# and nothing is audited or recognised by these words.
+_TYPE_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
+    "uaes": {
+        "T04": ("分供方清单",),
+        "T07": ("测量系统分析",),
+        "T08": ("过程能力",),
+        "T09": ("过程流程图",),
+        "T10": ("过程FMEA",),
+        "T11": ("控制计划",),
+        "T12": ("特殊特性清单",),
+        "T17": ("零件提交保证书",),
+        "E01": ("初始样品检验报告",),
+        "E02": ("测量对比", "测量比较"),
+        "E03": ("包装认可", "包装方案"),
+        "E04": ("实验室",),
+        "E05": ("材料规范",),
+        "E06": ("样品阶段变更履历", "样品阶段履历"),
+        "E07": ("生产件样品",),
+        "E08": ("订货规范",),
+        "E09": ("试装单",),
+        "E10": ("追溯说明",),
+        "E11": ("顾客工程批准",),
+        "图纸": ("设计记录", "图纸", "气泡图"),
+        "E12": ("PGQP",),
+    },
+}
+
+
+def type_aliases(customer: object) -> dict[str, tuple[str, ...]]:
+    """What the customer's own forms call each document type or counterpart, by code; the customer by its id or its key."""
+    registered = next((known for known in CUSTOMERS if customer in (known.id, known.key)), None)
+    return _TYPE_ALIASES.get(registered.id, {}) if registered else {}
+
 
 def find(customer_id: str) -> RegisteredCustomer | None:
     return next((customer for customer in CUSTOMERS if customer.id == customer_id), None)

@@ -77,6 +77,29 @@ const errorText: Record<string, string> = {
   submission_not_waiting: '这条提交已经不在等待批准，请看最新列表。',
   approval_not_found: '这条批准已经撤回或用完了，请看最新列表。',
   invalid_approval: '上限请填 500 的整数倍，或清空表示不设上限。',
+  no_bound_fields: '这类工作项还没有设置哪种文件传到哪个栏，请联系空间管理员。',
+  // 「放行」 and the review node's 「确认」.
+  release_not_allowed: '只有评审节点的负责人可以放行，并且要能修改「PPAP 审核结论」。',
+  release_not_open: '现在不能放行：这一轮已经不是「不符合」，或者本节点不在进行中。请看最新状态。',
+  review_not_owner: '只有本节点的负责人可以确认。',
+  review_not_open: '这一轮现在不能确认，可能已经确认过或者资料已被退回。请看最新状态。',
+  review_items_changed: '要判断的项有变化，已重新读取，请重新表态。',
+  review_words_required: '不认可的项要写一句给供应商的话。',
+  review_materials_changed: '递交之后文件改过，这一轮只能不认可，并写一句话说明。',
+  invalid_review_request: '这次确认填写得不完整，没有提交。请检查每一项的表态后再点「确认」。',
+  // PPAP sends its own sentence with these; the wording here is only for a reply that comes without one.
+  meego_unavailable: '暂时读不到飞书项目，请稍后再点。',
+  meego_unreadable: '暂时读不到飞书项目，请稍后再点。',
+  node_not_recognized: '认不出这个控件所在的节点，这次没有提交，请刷新页面后再点。',
+  file_not_auditable: '要审的栏里有一份文件不能审核，这次没有开始审核，也没有计点，请换一份能打开的文件后重新提交。',
+  file_in_two_fields: '同一份文件放进了两个栏，这次没有开始审核，也没有计点，请只在对的那个栏里留一份后重新提交。',
+  meego_work_item_not_found: '找不到这个工作项，可能已被删除，或者你看不到它。',
+  not_hand_in_node: '这一轮资料是从另一个节点提交的，请到那个节点里提交。',
+  work_item_busy: '这个工作项正在处理另一次操作，请稍等几秒再点。',
+  rollback_unknown: '一直没有确认递交节点有没有退回，这次不认可没有做成，请重新确认。',
+  write_refused: '飞书项目没有让 PPAP 写入评审结果，请确认你能编辑这些栏后再试。',
+  invalid_submission_request: '这次提交没有发出去，请刷新页面后再点「提交」。',
+  invalid_release_request: '这次放行没有发出去，请刷新页面后再点「放行」。',
 };
 
 /** What a person reads for a failure: PPAP's own sentence, else our wording for known codes. */

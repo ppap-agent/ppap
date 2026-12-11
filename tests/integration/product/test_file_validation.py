@@ -148,3 +148,14 @@ def test_file_validation_requires_ready_source_and_enterprise_file_access(valida
     client.cookies.clear()
     assert client.post("/file-validations", json=body).status_code == 401
     assert client.get(f"/file-validations/{body['request_id']}").status_code == 401
+
+
+def test_the_file_check_takes_no_declared_type_from_its_caller(validation_system):
+    # What a file is checked as by declaration is decided by a Feishu Project submission's field alone, inside the server.
+    client, worker = validation_system
+    version, _path = upload(client, "report.xlsx", b"not a workbook")
+    body = {**validation_request(version), "scope": {"declared_type": "T11"}}
+    refused = client.post("/file-validations", json=body)
+    assert (refused.status_code, refused.json()["error"]) == (400, "invalid_validation_scope")
+    assert client.get(f"/file-validations/{body['request_id']}").status_code != 200
+    assert worker.claim_job("validation-worker") is None
