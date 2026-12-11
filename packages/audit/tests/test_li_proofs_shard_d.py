@@ -7,8 +7,8 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
-from agent.execution.audit_runtime import _proof_text_reader
 from audit.checker_core import ProofChecker
+from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.clauses import Clause
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
@@ -450,3 +450,41 @@ def test_every_shard_d_clause_is_declared_with_its_leaf_formats():
         assert all(clause.formats is not None and {".xlsx", ".pdf"} <= clause.formats for clause in clauses)
         assert (".docx" in clauses[0].formats) == (leaf == "L17")
         assert not (Path(module.__file__).parent / "resources.py").exists()
+
+
+def test_l14_merged_process_category_continuation_row_and_comma_display_tolerance(tmp_path):
+    from audit.checker_lib.li.proof_shard_d import display_tolerance
+
+    # 1. Thousand-separated PDF numbers do not crash display_tolerance.
+    assert display_tolerance("1,200") == display_tolerance("1200")
+
+    # 2. A second row under a vertically merged "线体/工序类别" cell is still scanned for yield arithmetic.
+    wb = capacity()
+    ws = wb.active
+    header_row = next(r for r in range(1, ws.max_row + 1) if any(ws.cell(r, c).value == "线体/工序类别" for c in range(1, ws.max_column + 1)))
+    row1 = header_row + 1
+    row2 = ws.max_row + 1
+    for col in range(1, ws.max_column + 1):
+        ws.cell(row2, col, ws.cell(row1, col).value)
+    headers = {str(ws.cell(header_row, col).value): col for col in range(1, ws.max_column + 1)}
+    ws.cell(row2, headers["线体/工序类别"], None)
+    ws.merge_cells(start_row=row1, start_column=headers["线体/工序类别"], end_row=row2, end_column=headers["线体/工序类别"])
+    ws.cell(row2, headers["产出数量"], 100)
+    ws.cell(row2, headers["合格品数"], 50)
+    ws.cell(row2, headers["良率"], "100%")
+
+    item = run("L14", 4, wb, tmp_path, name="merged_continuation.xlsx")
+    assert item.status == "NG"
+
+
+def test_l17_conditional_approval_date_ignores_supplier_date_above_disposition_row(tmp_path):
+    old_supplier_date = (date.today() - timedelta(days=200)).isoformat()
+    conditional = ("☐批准", "☑条件批准", "☐拒绝")
+    wb = psw(disposition=conditional, date_text=None, comments="整改中")
+    ws = wb["PSW"]
+    # Put an old supplier date 2 rows ABOVE the disposition row in a right-hand column, with no customer approval date.
+    disp_row = next(r for r in range(1, ws.max_row + 1) for c in range(1, ws.max_column + 1) if "条件批准" in str(ws.cell(r, c).value or ""))
+    ws.cell(max(1, disp_row - 2), max(12, ws.max_column), old_supplier_date)
+
+    item = run("L17", 9, wb, tmp_path, name="supplier_date_above.xlsx")
+    assert item.status == "UNABLE"

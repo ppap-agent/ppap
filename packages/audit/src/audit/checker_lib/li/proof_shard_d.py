@@ -241,7 +241,7 @@ def decimal_of(raw: object, *, percent: bool = False) -> Decimal | None:
 
 def display_tolerance(reported: str) -> Decimal:
     """Half a unit of the last displayed decimal: a PDF stores the shown value, not the computed one."""
-    text = reported.strip().rstrip("%").strip()
+    text = reported.strip().rstrip("%").replace(",", "").replace("，", "").strip()
     exponent = Decimal(text).as_tuple().exponent
     tolerance = Decimal("0.5").scaleb(int(exponent))
     return tolerance / 100 if reported.strip().endswith("%") else tolerance
@@ -278,6 +278,7 @@ def scan_table(
     required: Sequence[str],
     *,
     anchors: Sequence[str] = (),
+    inherit: Sequence[str] = (),
     stop_tokens: Sequence[str] = (),
     bands: Sequence[int] = (1, 2),
     empty_basis: str | None = None,
@@ -293,6 +294,7 @@ def scan_table(
             required_columns=required,
             header_band=band,
             header_max_row=header_max_row,
+            inherit_merged=inherit,
             anchor_columns=anchors,
             stop_tokens=stop_tokens,
             empty_basis=empty_basis,
@@ -439,7 +441,8 @@ def capacity_rule_1(doc: Original, rule_text: str) -> Proof:
 
 def _capacity_rows(ledger: Ledger, carrier: CarrierWorkbook, sheet: Worksheet, roles: Sequence[str], required: Sequence[str], quotes: Sequence[str]) -> Table | None:
     columns = capacity_columns("线体/工序类别", *roles)
-    table = scan_table(carrier, sheet, columns, required, anchors=("线体/工序类别",), empty_basis="没有“线体/工序类别”有内容的行")
+    anchors = ("线体/工序类别", *roles) if carrier.source_format == "pdf" else ("线体/工序类别",)
+    table = scan_table(carrier, sheet, columns, required, anchors=anchors, inherit=("线体/工序类别",), empty_basis="没有“线体/工序类别”有内容的行")
     ledger.scope(table.scope)
     if not table.found:
         header_defect(ledger, table, "table:header", "表中须有" + "、".join(f"“{role}”" for role in required) + "列", quotes=quotes)
@@ -566,7 +569,8 @@ def _arithmetic(
             _no_sheet(ledger, sheet_scope, "须有零件产能评估表", quotes)
             return ledger.finish("")
         columns = capacity_columns("线体/工序类别", *roles, *optional)
-        table = scan_table(carrier, sheet, columns, roles, anchors=("线体/工序类别",), empty_basis="没有“线体/工序类别”有内容的行")
+        anchors = ("线体/工序类别", *roles) if carrier.source_format == "pdf" else ("线体/工序类别",)
+        table = scan_table(carrier, sheet, columns, roles, anchors=anchors, inherit=("线体/工序类别",), empty_basis="没有参与计算的明细数据行")
         ledger.scope(table.scope)
         if not table.found:
             header_defect(ledger, table, "table:header", missing_requirement, quotes=quotes)
@@ -1745,22 +1749,29 @@ def _submission_results(view: PswView, controls: Sequence[tuple[int, int, bool]]
 def _approval_date(view: PswView, disposition_row: int) -> tuple[date | str | None, tuple[int, int] | None]:
     ws = view.ws
     candidates: list[tuple[str, tuple[int, int]]] = []
-    row_min, row_max = max(1, disposition_row - 2), min(ws.max_row, disposition_row + 8)
+    seen: set[tuple[int, int]] = set()
+    row_min, row_max = max(1, disposition_row), min(ws.max_row, disposition_row + 8)
     col_min = max(10, ws.max_column - 10)
-    for row in range(row_min, row_max + 1):
-        for col in range(col_min, ws.max_column + 1):
-            if view.filled(row, col) and view.span(row, col)[:2] == (row, col):
-                candidates.append((view.text(row, col), (row, col)))
+
+    def push(pos: tuple[int, int]) -> None:
+        if pos not in seen:
+            seen.add(pos)
+            candidates.append((view.text(*pos), pos))
+
     label = view.find((("日期",), ("date",)), row_max=row_max, col_max=ws.max_column)
     if label is not None and label[0] >= row_min and label[1] >= col_min:
         right = view.right(label[0], label[1], reach=8)
         if right is not None:
-            candidates.append((view.text(*right), right))
+            push(right)
         for row in range(label[0], min(ws.max_row, label[0] + 2) + 1):
             for col in range(max(1, label[1] - 1), min(ws.max_column, label[1] + 8) + 1):
                 if (row == label[0] and col <= label[1]) or not view.filled(row, col):
                     continue
-                candidates.append((view.text(row, col), (row, col)))
+                push((row, col))
+    for row in range(row_min, row_max + 1):
+        for col in range(col_min, ws.max_column + 1):
+            if view.filled(row, col) and view.span(row, col)[:2] == (row, col):
+                push((row, col))
     invalid = False
     for value, position in candidates:
         parsed = _parse_psw_date(value)

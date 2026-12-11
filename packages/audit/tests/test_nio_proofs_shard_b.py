@@ -9,8 +9,8 @@ from typing import Any
 
 import fitz
 import pytest
-from agent.execution.audit_runtime import _proof_text_reader
 from audit.checker_core import ProofChecker
+from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.checker_lib.nio import proof_shard_b as shard
 from audit.checkers.nio.N06 import checker as n06
 from audit.checkers.nio.N07 import checker as n07

@@ -211,7 +211,9 @@ def read_cell(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int, *,
         return Unread("单元格没有可核对的计算结果", source)
     if isinstance(value, str) and UNREADABLE in value:
         return Unread("单元格文字看不清", source)
-    return Read("" if value is None else value, source)
+    translated = carrier.translate_fact(Read("" if value is None else value, source))
+    assert isinstance(translated, (Read, Unread))
+    return translated
 
 
 def merge_bounds(sheet: Worksheet, row: int, col: int) -> tuple[int, int, int, int]:

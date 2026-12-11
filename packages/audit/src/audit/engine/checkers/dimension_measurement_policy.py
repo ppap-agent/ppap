@@ -240,11 +240,21 @@ def _quantity_unit(value: str, *, threshold: bool = False) -> tuple[str, str]:
     return value[: match.start()].strip(), match.group(1).lower().replace("µ", "μ")
 
 
+_SPACE_BEFORE_UNIT = re.compile(r"(?<=\d)\s+(?=[a-zA-ZμµΩ℃°%\u4e00-\u9fff])")
+_SPACE_BETWEEN_TOKENS = re.compile(r"(?<=[0-9a-zA-ZμµΩ℃°%\u4e00-\u9fff])\s+(?=[+-]?(?:\d|\.\d)|(?i:ok\b|ng\b)|合格|不合格)")
+
+
+def _normalize_measurement_line(line: str) -> str:
+    joined_units = _SPACE_BEFORE_UNIT.sub("", line.strip())
+    separated = _SPACE_BETWEEN_TOKENS.sub(";", joined_units)
+    return "".join(separated.split())
+
+
 def check_tolerance(standard: Any, measurements: tuple[Any, ...], result: Any, method: Any, *, unit: str = "") -> MeasurementCheck:
     """Apply existing rule 3 to one known dimension record."""
-    # Converted cells can contain several measurements separated by line breaks.
-    # Keep those boundaries while accepting spaces between a number and its unit.
-    measurements = tuple("" if value is None else ";".join("".join(line.split()) for line in str(value).splitlines()) for value in measurements)
+    # Converted cells can contain several measurements separated by spaces or line breaks.
+    # Keep token boundaries between numbers while accepting spaces between a number and its unit.
+    measurements = tuple("" if value is None else ";".join(_normalize_measurement_line(line) for line in str(value).splitlines()) for value in measurements)
     result_text = "" if result is None else str(result)
     method_text = "" if method is None else str(method)
     measurement_kind, parsed_groups = inspect_measurements(measurements)

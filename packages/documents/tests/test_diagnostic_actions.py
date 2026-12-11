@@ -115,9 +115,24 @@ def test_a_batch_point_is_one_obligation_whichever_clause_states_it():
         assert keyed("part", "CP:7", merge_scope=scope) == keyed("part", "CP:8", merge_scope=scope) != []
     assert keyed("part", "CP:7", merge_scope="clause") != keyed("part", "CP:8", merge_scope="clause")
     assert keyed("part", "CP:7") != keyed("part", "CP:8")
-    # No string prefix on the id means anything.
-    assert keyed("batch:part", "CP:7") != keyed("batch:part", "CP:8")
+    # Historical Schema v1 persisted findings without merge_scope keep their batch: obligation key (INV-13),
+    # while explicit merge_scope="clause" overrides any legacy id prefix.
+    assert keyed("batch:part", "CP:7") == keyed("batch:part", "CP:8") != []
+    assert keyed("batch:part", "CP:7", merge_scope="clause") != keyed("batch:part", "CP:8", merge_scope="clause")
     assert keyed("part", "CP:7", merge_scope="everywhere") == []
+
+    # In Schema v2 proof_points, string prefixes on point_id mean nothing; only explicit merge_scope merges obligations.
+    v2_src = src("a", "B2", "X-1")
+    v2_point = {
+        "kind": "scope_defect",
+        "point_id": "batch:part",
+        "requirement": "写成一致",
+        "observation": "不一致",
+        "rule_quote": "q",
+        "scope": {"total": 1, "checked": 1, "unread": []},
+        "sources": [v2_src],
+    }
+    assert project_v2(proof_check(v2_point, clause="CP:7", sources=(v2_src,)))[0]["obligation_key"] != project_v2(proof_check(v2_point, clause="CP:8", sources=(v2_src,)))[0]["obligation_key"]
 
 
 # --- Schema 2: the proof points of a ClauseProof are projected by the same function ---------------------------------

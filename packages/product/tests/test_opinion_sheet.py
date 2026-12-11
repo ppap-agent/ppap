@@ -975,3 +975,24 @@ def test_a_resolved_dependent_waits_on_its_prerequisite_and_an_unresolved_one_st
     assert row.fix == "需要：“件号”填写实际内容。改好后将一并重新核对《控制计划》第 2 条。" and resolved.sheet.checks == ()
     loose = run("other")
     assert [check.check for check in loose.sheet.checks] == ["前提尚未确认，本项暂不能完成核对；前提明确后重新检查本项。"]
+
+
+def test_ng_clause_with_both_supplier_defect_and_sqe_gap_emits_both_lists():
+    a = {"file_version_id": "plan", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "CP", "cell": "B2"}, "excerpt": ""}
+    defect = {
+        "kind": "target_defect",
+        "point_id": "part",
+        "merge_scope": "clause",
+        "field": "件号",
+        "source": a,
+        "actual": "",
+        "expect": {"kind": "non_empty"},
+        "rule_quote": "须写明件号",
+        "unit_sources": [],
+    }
+    unread = {"kind": "unread_gap", "point_id": "signoff", "merge_scope": "clause", "scope_label": "签署栏签字", "reason": "扫描页模糊未核实", "sources": [a]}
+    round = proved(frozen([target("plan", "控制计划", [("CP:1", "须写明件号并由负责人签字")])], [result("plan", "CP:1", "NG", sources=[a], points=[defect, unread])]))
+    built = opinion(round, [file_row("plan", "控制计划.xlsx", "控制计划")])
+    assert built.conclusion == "NG"
+    assert [row.problem for row in items(built)] == ["“件号”没有填写"]
+    assert [check.check for check in built.sheet.checks] == ["重新取证：签署栏签字。未读到的原因：扫描页模糊未核实。"]

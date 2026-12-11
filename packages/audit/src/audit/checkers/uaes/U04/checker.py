@@ -456,10 +456,11 @@ def clause_2(form: MaterialList) -> ClauseProof:
                 requirement = "供应商签署区（编制、审核、批准栏或共用盖章处）至少有一处带供应商公司名称的印章，只有“受控文件”章不算"
                 observation = "供应商侧签署区没有带供应商公司名称的有效印章（只有“受控文件”章不算），签署不闭环"
                 quote = SEAL
-            labelled = visual_witnesses(observed, key, False) or tuple(
-                source for source in (field_sites.get(key) or next((s for k, s in field_sites.items() if k.startswith("extra_") and s), None),) if source
-            )
-            outcomes.append(Violated(defect=scope_defect(form, point_id=key, requirement=requirement, observation=observation, rule_quote=quote, sources=labelled)))
+            labelled = visual_witnesses(observed, key, False) or tuple(source for source in (field_sites.get(key),) if source is not None)
+            if labelled:
+                outcomes.append(Violated(defect=scope_defect(form, point_id=key, requirement=requirement, observation=observation, rule_quote=quote, sources=labelled)))
+            else:
+                gaps.append(gap(f"{key}-unlocated", requirement, observation + "，但缺少可定位的原件依据，需人工复核。"))
         gaps += [gap(f"{key}-unread", "签字或印章", f"{key}对应的签字或印章尚未能从原件核实，需人工复核。") for key, value in values.items() if value is None]
         return proof(form, [*outcomes, *gaps], reminder)
     if unlocated:

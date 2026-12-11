@@ -8,6 +8,7 @@ from uuid import UUID
 
 from audit.checker_core import ProofChecker, verify_fact_answer_proof
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion, fingerprint
+from audit.models import EvidenceSource, coerce_locator
 from audit.proofs import ClauseProof, PointOutcome, Undetermined, UnreadGap, Violated
 from documents.location import location_label
 from psycopg.types.json import Jsonb
@@ -55,6 +56,9 @@ def _questions(findings, versions):
         if version not in versions or not clause:
             continue
         for raw in (location.get("semantic") or {}).get("fact_questions", []):
+            is_v2 = (location.get("semantic") or {}).get("diagnostic_schema_version") == "2"
+            if isinstance(raw, dict) and not is_v2 and "merge_scope" not in raw and str(raw.get("field", "")).startswith("batch:"):
+                raw = {**raw, "merge_scope": "batch"}
             try:
                 dumped = FactQuestion.model_validate(raw).model_dump(mode="json")
             except ValidationError:
@@ -97,6 +101,12 @@ def answer_count(conn, round_id) -> int:
     return int(row[0]) if row else 0
 
 
+def _has_open_facts(result: dict | None) -> bool:
+    if not result or result.get("status", "UNABLE") == "UNABLE":
+        return True
+    return any(isinstance(point, dict) and point.get("kind") == "unread_gap" for point in result.get("proof_points") or ())
+
+
 def _view(conn, round_id):
     versions = {str(row[0]) for row in conn.execute("SELECT file_version_id FROM product.round_inputs WHERE round_id=%s", (round_id,)).fetchall()}
     records = _records(conn, round_id)
@@ -109,8 +119,8 @@ def _view(conn, round_id):
     for question in _questions(findings, versions):
         is_answered = (question["file_version_id"], question["field"]) in answered
         if not is_answered:
-            # An already settled dependent clause cannot justify another question.
-            question["item_keys"] = [key for key in question["item_keys"] if current_results.get(key, {}).get("status", "UNABLE") == "UNABLE"]
+            # An already settled dependent clause with no remaining unread gaps cannot justify another question.
+            question["item_keys"] = [key for key in question["item_keys"] if _has_open_facts(current_results.get(key))]
             if not question["item_keys"]:
                 continue
             question["clause_ids"] = list(dict.fromkeys(clause_by_item[key] for key in question["item_keys"]))
@@ -137,6 +147,29 @@ def read_operation(store, principal, round_id, operation_id):
         return row[0] if row else None
 
 
+def _pass_witnesses(used: list[dict], semantic: dict, target_version: str) -> list[EvidenceSource]:
+    witnesses: list[EvidenceSource] = []
+    for answer in used:
+        try:
+            witnesses.append(
+                EvidenceSource(
+                    file_version_id=answer["file_version_id"],
+                    kind="visual",
+                    locator=coerce_locator(answer["locator"]),
+                    excerpt=f"{answer['field']}={answer['value']}"[:500],
+                )
+            )
+        except ValidationError:
+            continue
+    for raw_source in semantic.get("sources") or ():
+        if isinstance(raw_source, dict) and raw_source.get("file_version_id") == target_version:
+            try:
+                witnesses.append(EvidenceSource.model_validate({key: raw_source[key] for key in EvidenceSource.model_fields if key in raw_source}))
+            except ValidationError:
+                continue
+    return witnesses
+
+
 def _recompute(findings, question, answers, *, allowed_versions: set[str] | None = None):
     results = []
     for finding in findings:
@@ -144,6 +177,7 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
             continue
         selected = [answer for answer in answers if answer["file_version_id"] == question["file_version_id"]]
         semantic = finding["locator"].get("semantic") or {}
+        is_v2 = semantic.get("diagnostic_schema_version") == "2"
         raw = semantic.get("fact_evaluation")
         rule_text = str(semantic.get("rule_text") or "")
         known_versions = allowed_versions or (
@@ -153,6 +187,7 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
         used = [answer for answer in selected if answer["field"] == question["field"]]
         outcomes: tuple[PointOutcome, ...] = ()
         has_unanswered_facts = False
+        eval_false_missing_defect = False
         if raw is not None:
             try:
                 evaluation = BooleanFactEvaluation.model_validate(raw)
@@ -163,41 +198,53 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
                 eligible = {field for field, value in evaluation.facts.items() if value is None}
                 used = [answer for answer in selected if answer["field"] in eligible]
                 answer_map = {answer["field"]: answer["value"] for answer in used}
+                raw_status, _, raw_defects = evaluation.evaluate_proof(answer_map)
+                eval_false_missing_defect = is_v2 and raw_status == "NG" and not raw_defects
                 status, message, verified_outcomes = verify_fact_answer_proof(
                     evaluation,
                     answer_map,
                     target_version=question["file_version_id"],
                     allowed_versions=known_versions,
                     rule_text=rule_text,
+                    pass_witnesses=_pass_witnesses(used, semantic, question["file_version_id"]) if is_v2 else (),
+                    require_proof=is_v2,
                 )
                 outcomes = verified_outcomes
                 has_unanswered_facts = any(answer_map.get(field) is None for field in eligible)
-        if not outcomes and status in {"UNABLE", "NG"} and any(answer["field"] == question["field"] and answer["value"] is False for answer in used):
+        false_fields = {answer["field"] for answer in used if answer.get("value") is False}
+        if false_fields and (not outcomes or status in {"UNABLE", "NG"}):
             answered_fields = {answer["field"] for answer in selected if answer.get("value") is not None}
             has_unanswered_facts = has_unanswered_facts or any(
                 isinstance(raw_q, dict) and raw_q.get("file_version_id") == question["file_version_id"] and isinstance(raw_q.get("field"), str) and raw_q["field"] not in answered_fields
                 for raw_q in semantic.get("fact_questions", ())
             )
+            existing_ids = {outcome.defect.point_id for outcome in outcomes if isinstance(outcome, Violated)}
+            extra_defects = []
             for raw_q in semantic.get("fact_questions", ()):
                 try:
                     parsed_q = FactQuestion.model_validate(raw_q)
                 except ValidationError:
                     continue
-                if parsed_q.file_version_id == question["file_version_id"] and parsed_q.field == question["field"] and parsed_q.when_false is not None:
-                    checked = ProofChecker.verify_clause_proof(
-                        ClauseProof(outcomes=(Violated(defect=parsed_q.when_false),)),
-                        target_version=question["file_version_id"],
-                        allowed_versions=known_versions,
-                        rule_text=rule_text,
-                    )
-                    if checked.ok and checked.proof is not None:
-                        outcomes = tuple(outcome for outcome in checked.proof.outcomes if isinstance(outcome, Violated))
-                        if status == "UNABLE":
-                            status = "NG"
-                            message = "人工确认原件存在不满足项：" + checked.proof.derive_reason().rstrip("。")
-                    elif raw is None:
-                        status, message = "ERR", "人工确认后的证明未通过宿主核验。"
-                    break
+                if parsed_q.file_version_id == question["file_version_id"] and parsed_q.field in false_fields and parsed_q.when_false is not None and parsed_q.when_false.point_id not in existing_ids:
+                    extra_defects.append(parsed_q.when_false)
+                    existing_ids.add(parsed_q.when_false.point_id)
+            if extra_defects:
+                candidate_outcomes = (*tuple(outcome for outcome in outcomes if isinstance(outcome, Violated)), *(Violated(defect=defect) for defect in extra_defects))
+                checked = ProofChecker.verify_clause_proof(
+                    ClauseProof(outcomes=candidate_outcomes),
+                    target_version=question["file_version_id"],
+                    allowed_versions=known_versions,
+                    rule_text=rule_text,
+                )
+                if checked.ok and checked.proof is not None:
+                    outcomes = tuple(outcome for outcome in checked.proof.outcomes if isinstance(outcome, Violated))
+                    if status == "UNABLE":
+                        status = "NG"
+                        message = "人工确认原件存在不满足项：" + checked.proof.derive_reason().rstrip("。")
+                elif is_v2 or raw is None:
+                    status, message, outcomes = "ERR", "人工确认后的证明未通过宿主核验。", ()
+            elif is_v2 and status == "NG" and not outcomes or eval_false_missing_defect and not outcomes:
+                status, message = "UNABLE", "原件回答已保存；本条款缺少绑定的结构化缺陷证明，机器结果仍为 UNABLE。"
         if status == "NG" and outcomes and has_unanswered_facts:
             outcomes = (*outcomes, Undetermined(gap=UnreadGap(point_id="unanswered-fact", scope_label="待确认原件事实", reason="本条仍有尚未回答的原件事实问题。")))
         entry: dict = {
@@ -209,8 +256,9 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
             "confirmed_at": max(answer["answered_at"] for answer in used),
             "sources": [{key: answer[key] for key in ("file_version_id", "field", "locator", "answered_by", "answered_at", "value")} for answer in used],
         }
-        if status == "NG" and outcomes:
+        if outcomes and status in {"PASS", "NG"}:
             proof = ClauseProof(outcomes=outcomes)
+            entry["clause_proof"] = proof.model_dump(mode="json")
             entry["proof_points"] = [point.model_dump(mode="json") for point in proof.proof_points()]
             entry["proof_sources"] = [source.model_dump(mode="json") for source in proof.cited_sources()]
         results.append(entry)

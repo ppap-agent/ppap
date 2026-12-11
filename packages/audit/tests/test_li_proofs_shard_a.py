@@ -200,3 +200,11 @@ def test_pdf_supplier_proof_uses_carrier_and_closes_temporary_files(tmp_path, mo
     assert not auxiliary.exists()
     assert _proof(doc, "L04:4", "规则 4").status == "PASS"
     assert calls == [str(source)]
+
+
+def test_dimension_tolerance_preserves_space_separated_measurements_without_concatenating_digits():
+    from audit.engine.checkers.dimension_measurement_policy import check_tolerance
+
+    assert check_tolerance("10±1", ("10 11",), "OK", "卡尺").status == "PASS"
+    assert check_tolerance("10±1 mm", ("10 mm 11 mm",), "OK", "卡尺").status == "PASS"
+    assert check_tolerance("10±1", ("10 12.5",), "OK", "卡尺").status == "NG"

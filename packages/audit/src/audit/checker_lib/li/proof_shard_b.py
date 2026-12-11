@@ -659,6 +659,15 @@ class Cells:
             return f"单元格{where}是尚无计算结果的公式"
         if isinstance(cell.value, str) and UNREADABLE in cell.value:
             return f"单元格{where}机器转写看不清"
+        if cell.value is not None and written(cell.value) and self.carrier.source_format in {"pdf", "docx"}:
+            probe = EvidenceSource(
+                file_version_id=self.carrier.file_version_id,
+                kind="structure",
+                locator=ExcelCell(sheet=self.sheet.title, cell=where),
+                excerpt=written(cell.value)[:500],
+            )
+            if self.carrier.try_translate_source(probe) is None:
+                return f"单元格{where}转换文字未能在原件定位核实"
         return None
 
     def source(self, row: int, col: int) -> EvidenceSource:

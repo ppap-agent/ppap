@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from agent.execution.audit_runtime import _proof_text_reader
 from audit.checker_core import ProofChecker
+from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.checker_lib.nio.proof_shard_d import frozen_text
 from audit.checkers.nio.N14 import checker as n14
 from audit.checkers.nio.N15 import checker as n15
@@ -157,20 +157,27 @@ def test_n14_converted_table_rows_that_cannot_be_read_stay_unable(tmp_path, clau
 def test_n14_pdf_is_read_through_its_converted_table_and_cites_the_pdf(tmp_path, monkeypatch):
     import fitz
 
-    converted = capacity(tmp_path, title="table_1", **{"良率": 0.5})
     pdf = tmp_path / "original.pdf"
     with fitz.open() as document:
-        document.new_page().insert_text((72, 72), "产能评估 良率 注塑", fontname="china-s")
+        document.new_page().insert_text((72, 72), "产能评估 良率 0.5 合格品数 760 产出数量 800 注塑", fontname="china-s")
         document.save(pdf)
 
     def convert(file_ref, *, enable_cache=True):
-        return ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="mock_pdf", temp_files=[])
+        fresh = capacity(tmp_path, title="table_1", **{"良率": 0.5})
+        return ConversionArtifact(success=True, xlsx_path=str(fresh), strategy_used="mock_pdf", temp_files=[])
 
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     item = n14.yield_is_qualified_over_output(Original(VERSION, pdf))
 
     assert item.status == "NG"
     assert item.evidence is not None and item.evidence.source_format == "pdf" and item.evidence.conversion_strategies == ("mock_pdf",)
+
+    unmapped_pdf = tmp_path / "unmapped.pdf"
+    with fitz.open() as document:
+        document.new_page().insert_text((72, 72), "产能评估 良率 注塑", fontname="china-s")
+        document.save(unmapped_pdf)
+    unmapped_item = n14.yield_is_qualified_over_output(Original("unmapped", unmapped_pdf))
+    assert unmapped_item.status == "UNABLE"
 
 
 # ── N15 项目问题清单 ───────────────────────────────────────────────────────────────────────────────
@@ -508,7 +515,7 @@ def test_n17_pdf_uses_the_converted_table_for_field_clauses_and_pages_for_marks(
 
     pdf = tmp_path / "psw.pdf"
     with fitz.open() as document:
-        document.new_page().insert_text((72, 72), "零件提交保证书", fontname="china-s")
+        document.new_page().insert_text((72, 72), "零件提交保证书 重量(kg) 0.12", fontname="china-s")
         document.save(pdf)
     converted = psw(tmp_path)
     monkeypatch.setattr(
@@ -527,7 +534,7 @@ def test_n17_unreadable_pdf_conversion_is_an_execution_error_for_field_clauses(t
 
     pdf = tmp_path / "psw.pdf"
     with fitz.open() as document:
-        document.new_page().insert_text((72, 72), "零件提交保证书", fontname="china-s")
+        document.new_page().insert_text((72, 72), "零件提交保证书 重量(kg) 0.12", fontname="china-s")
         document.save(pdf)
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda file_ref, *, enable_cache=True: ConversionArtifact(success=False))
 

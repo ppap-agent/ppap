@@ -232,3 +232,18 @@ def test_parent_operation_without_operation_description_or_legend_is_excluded(ch
     _change(chain, "N05", {"B6": "父工序", "C6": None, "H6": None, "A7": "10.1", "B7": "子工序"})
     _verify("N05:4", chain, "PASS")
     _verify("N05:5", chain, "PASS")
+
+
+def test_matching_cp_steps_does_not_confuse_step_10_with_110():
+    from types import SimpleNamespace
+
+    from audit.checker_lib.nio.proof_shard_c import matching_cp_steps
+
+    def fake_row(op_no: str, op_name: str):
+        data = {"operation_no": op_no, "operation_name": op_name}
+        return SimpleNamespace(value=lambda k: data[k])
+
+    rows = [fake_row("110", "OP110 终检"), fake_row("20", "OP20 装配")]
+    assert matching_cp_steps(rows, "10", measures=True) == []
+    assert matching_cp_steps(rows, "OP10", measures=True) == []
+    assert len(matching_cp_steps(rows, "110", measures=True)) == 1

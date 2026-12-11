@@ -390,6 +390,14 @@ def test_frequency_describes_a_current_control(tmp_path, frequency, expected):
     assert item.status == expected, item.suggestions
 
 
+@pytest.mark.parametrize("phrase", ["无CPK要求", "不需要CPK", "免CPK", "不作CPK要求", "No CPK"])
+def test_cp11_negated_cpk_phrases_do_not_trigger_spc_requirement(tmp_path, phrase):
+    p = plan(tmp_path, PART, ("项目", "ZA"), [OP, MEASURE, "产品特性", "频率", "规格/描述"], ["车削", "量规", "外径", "每班抽检", "12±0.2"])
+    d = book(tmp_path / "drawing.xlsx", "图纸全部特殊特性", [PART, ("项目", "ZA"), ("特性名称", "图纸规格", "CPK要求"), ("外径", "12±0.2", phrase)])
+    item = cp.clause_11(p, batch(图纸=d))
+    assert item.status in {"PASS", "NA"}, item.suggestions
+
+
 @pytest.mark.parametrize(("dim", "expected"), [("12±0.2", "PASS"), ("112±0.2", "NG")])
 def test_allowed_role_can_hold_a_specification_without_a_dedicated_column(tmp_path, dim, expected):
     item = cp.clause_12(*with_inventory(tmp_path, "", with_spec=False, dimension=dim))

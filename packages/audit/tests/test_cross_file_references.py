@@ -32,7 +32,7 @@ def save_pdf(path, operation=10):
     with fitz.open() as document:
         page = document.new_page()
         page.insert_text((72, 54), "Part Number: P001")
-        page.insert_text((72, 72), f"Operation {operation}: Cutting")
+        page.insert_text((72, 72), f"Operation {operation}: 切割", fontname="china-s")
         document.save(path)
 
 

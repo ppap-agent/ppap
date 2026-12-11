@@ -8,6 +8,8 @@ import re
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cache
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
@@ -15,8 +17,8 @@ from pydantic import TypeAdapter, ValidationError
 
 from audit.contracts import AuditResultItem, DiagnosticPoint, EvidenceSource, proof_result_fields
 from audit.fact_questions import BooleanFactEvaluation
-from audit.models import ExcelCell, FileSpan, Locator, public_locator
-from audit.proofs import ClauseProof, ConflictDefect, EqualsExpect, RuleGap, ScopeDefect, SupplyDefect, TargetDefect, Violated
+from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfBlock, PdfCell, PdfPage, WordCell, WordParagraph, public_locator
+from audit.proofs import ClauseProof, ConflictDefect, EqualsExpect, Met, PointOutcome, RuleGap, ScopeDefect, SupplyDefect, TargetDefect, Violated
 from audit.tools.compare import compact
 
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
@@ -431,14 +433,14 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
     rule_text = frozen[1][str(clause)] if declared and frozen is not None else ""
 
     if same_rule and semantic.get("diagnostic_schema_version") == "2" and "clause_proof" in semantic:
-        observed_v2: dict[EvidenceSource, dict] = {}
+        observed_v2: dict[tuple[str, str, Locator, str], tuple[EvidenceSource, dict]] = {}
         raw_sources = semantic.get("sources")
         if isinstance(raw_sources, list):
             for source in raw_sources:
                 if isinstance(source, dict) and source.get("file_version_id") in references:
                     try:
                         anchor = EvidenceSource.model_validate({key: source[key] for key in EvidenceSource.model_fields if key in source})
-                        observed_v2[anchor] = source
+                        observed_v2[(anchor.file_version_id, anchor.kind, anchor.locator, anchor.excerpt)] = (anchor, source)
                     except ValidationError:
                         continue
         checked_proof: ClauseProof | None = None
@@ -450,18 +452,25 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
                 allowed_versions=set(references),
                 rule_text=rule_text,
             )
-            if result.proof is not None and result.proof.status == (finding.get("status") or "") and all(anchor in observed_v2 for anchor in result.proof.cited_sources()):
+            if (
+                result.proof is not None
+                and result.proof.status == (finding.get("status") or "")
+                and all(
+                    (key := (anchor.file_version_id, anchor.kind, anchor.locator, anchor.excerpt)) in observed_v2 and observed_v2[key][0].source_sha256 in (None, anchor.source_sha256)
+                    for anchor in result.proof.cited_sources()
+                )
+            ):
                 checked_proof = result.proof
         except ValidationError:
             checked_proof = None
         if checked_proof is not None:
-            for key in ("supply", "supply_needs", "field_findings", "diagnostic_points", "diagnostic_complete"):
-                semantic.pop(key, None)
+            for key_name in ("supply", "supply_needs", "field_findings", "diagnostic_points", "diagnostic_complete"):
+                semantic.pop(key_name, None)
             semantic.update(
                 rule_version_id=frozen[0] if declared and frozen is not None else "",
                 clause_id=clause if isinstance(clause, str) else "",
                 rule_text=rule_text,
-                sources=list(observed_v2.values()),
+                sources=[entry[1] for entry in observed_v2.values()],
                 diagnostic_schema_version="2",
                 clause_proof=checked_proof.model_dump(mode="json"),
                 proof_points=[point.model_dump(mode="json") for point in checked_proof.proof_points()],
@@ -485,8 +494,8 @@ def freeze_published_finding(finding: dict, *, references: Sequence[str], frozen
     )
     if not same_rule:
         semantic = {"evidence_incomplete": True, **({"binding": semantic["binding"]} if isinstance(semantic.get("binding"), str) else {})}
-    for key in ("supply", "supply_needs", "field_findings"):
-        semantic.pop(key, None)
+    for legacy_key in ("supply", "supply_needs", "field_findings"):
+        semantic.pop(legacy_key, None)
     semantic.update(
         rule_version_id=frozen[0] if declared and frozen is not None else "",
         clause_id=clause if isinstance(clause, str) else "",
@@ -512,16 +521,181 @@ class ProofCheckResult:
     proof: ClauseProof | None = None
 
 
-def _contains_excerpt(excerpt: str, original: str, locator: Locator) -> bool:
-    if original == "\0":
-        return False
-    if isinstance(locator, ExcelCell):
-        from audit.tools.read import decimal_value
+_OVERSIZED_RANGE_SENTINEL = "\x1f"
+_LEADING_ZERO_CODE = re.compile(r"^[+-]?0\d")
+_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 
-        expected, found = decimal_value(excerpt), decimal_value(original)
-        if expected is not None and found is not None:
-            return expected == found
-    return "".join(excerpt.split()) in "".join(original.split())
+
+def _same_numeric_scalar(left: str, right: str) -> bool:
+    left_s, right_s = left.strip(), right.strip()
+    if not left_s or not right_s or _LEADING_ZERO_CODE.match(left_s) or _LEADING_ZERO_CODE.match(right_s):
+        return False
+    from audit.tools.read import decimal_value
+
+    expected, found = decimal_value(left_s), decimal_value(right_s)
+    return expected is not None and found is not None and expected == found
+
+
+def _compact_preserving_digit_spaces(text: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        start, end = match.start(), match.end()
+        left_digit = start > 0 and text[start - 1].isascii() and text[start - 1].isdigit()
+        right_digit = end < len(text) and ((text[end].isascii() and text[end].isdigit()) or (text[end] == "." and end + 1 < len(text) and text[end + 1].isascii() and text[end + 1].isdigit()))
+        return " " if left_digit and right_digit else ""
+
+    return re.sub(r"\s+", _replace, text)
+
+
+def _contains_excerpt(excerpt: str, original: str, locator: Locator) -> bool:
+    if original in ("\0", _OVERSIZED_RANGE_SENTINEL) or "\0" in excerpt:
+        return False
+    if isinstance(locator, ExcelCell) and _same_numeric_scalar(excerpt, original):
+        return True
+    parts = excerpt.split()
+    if not parts:
+        return True
+    compact_original = _compact_preserving_digit_spaces(original)
+    body = r"[\s\0]*".join(re.escape(part) for part in parts)
+    prefix = r"(?<![0-9])" if parts[0][0].isascii() and parts[0][0].isdigit() else ""
+    suffix = r"(?!\.?[0-9])" if parts[-1][-1].isascii() and parts[-1][-1].isdigit() else ""
+    return re.search(prefix + body + suffix, compact_original) is not None
+
+
+class _ProofTextReader:
+    """Bounded reader verifying both structural excerpts and visual/structural coordinate existence."""
+
+    def __init__(self, paths: Mapping[str, Path]) -> None:
+        self._paths = paths
+
+        @cache
+        def structure(version: str) -> dict[str, Any] | None:
+            path = paths.get(version)
+            if path is not None and path.suffix.lower() not in _IMAGE_SUFFIXES:
+                try:
+                    from documents.original import Original
+
+                    return Original(version, path).snapshot
+                except Exception:
+                    return None
+            return None
+
+        self._structure = structure
+
+    @staticmethod
+    def _coord(address: str) -> tuple[int, int]:
+        from documents.table.address import col_number
+
+        letters = "".join(ch for ch in address if ch.isalpha())
+        digits = address[len(letters) :]
+        return int(digits), col_number(letters)
+
+    def _pdf_region_text(self, version: str, locator: PdfPage) -> str | None:
+        import fitz
+
+        path = self._paths.get(version)
+        if path is None or locator.region is None:
+            return None
+        with fitz.open(path) as document:
+            if not 1 <= locator.page <= len(document):
+                return None
+            page = document[locator.page - 1]
+            page.set_rotation(0)
+            left, top, right, bottom = locator.region
+            rect = fitz.Rect(0 if left is None else left, 0 if top is None else top, page.rect.width if right is None else right, page.rect.height if bottom is None else bottom)
+            if rect.is_empty or not page.rect.contains(rect):
+                return None
+            return str(page.get_text(clip=rect))
+
+    def locator_exists(self, version: str, locator: Locator) -> bool:
+        path = self._paths.get(version)
+        if path is None:
+            return False
+        if isinstance(locator, FileSpan):
+            return True
+        if path.suffix.lower() in _IMAGE_SUFFIXES:
+            return isinstance(locator, PdfPage) and locator.page == 1 and locator.region is None
+        original = self._structure(version)
+        if original is None:
+            return False
+        fmt = original["source"]["format"]
+        if isinstance(locator, PdfPage):
+            pages = original.get("pages", ())
+            if fmt != ".pdf" or not 1 <= locator.page <= len(pages):
+                return False
+            return True if locator.region is None else self._pdf_region_text(version, locator) is not None
+        if isinstance(locator, PdfBlock):
+            pages = original.get("pages", ())
+            return fmt == ".pdf" and 1 <= locator.page <= len(pages) and 1 <= locator.block <= len(pages[locator.page - 1].get("blocks", ()))
+        if isinstance(locator, PdfCell):
+            from audit.evidence import resolve
+
+            try:
+                resolve(original, locator)
+                return True
+            except ValueError:
+                return False
+        if isinstance(locator, (ExcelCell, ExcelRange)):
+            if fmt not in {".xlsx", ".xlsm", ".xls"}:
+                return False
+            tables = [table for table in original.get("tables", ()) if table["id"] == locator.sheet]
+            if len(tables) != 1:
+                return False
+            table = tables[0]
+            max_rows, max_cols = max(1, int(table["rows"])), max(1, int(table["cols"]))
+            if isinstance(locator, ExcelCell):
+                row, col = self._coord(locator.cell)
+                return 1 <= row <= max_rows + 1 and 1 <= col <= max_cols + 1
+            r1, c1 = self._coord(locator.start)
+            r2, c2 = self._coord(locator.end)
+            return 1 <= r1 <= r2 <= max_rows + 1 and 1 <= c1 <= c2 <= max_cols + 1
+        if isinstance(locator, WordParagraph):
+            return fmt == ".docx" and 1 <= locator.paragraph <= len(original.get("paragraphs", ()))
+        if isinstance(locator, WordCell):
+            if fmt != ".docx":
+                return False
+            tables = [table for table in original.get("tables", ()) if table["id"] == f"table:{locator.table}"]
+            return len(tables) == 1 and 1 <= locator.row <= int(tables[0]["rows"]) and 1 <= locator.column <= int(tables[0]["cols"])
+        return False
+
+    def __call__(self, version: str, locator: Locator) -> str | None:
+        from audit.evidence import resolve
+
+        original = self._structure(version)
+        if original is None:
+            return None
+        if isinstance(locator, PdfPage):
+            pages = original.get("pages", [])
+            if original["source"]["format"] != ".pdf" or locator.page > len(pages):
+                return None
+            if locator.region is None:
+                return str(pages[locator.page - 1]["text"])
+            return self._pdf_region_text(version, locator)
+        if isinstance(locator, (ExcelCell, ExcelRange)) and original["source"]["format"] in {".xlsx", ".xlsm", ".xls"}:
+            tables = [table for table in original.get("tables", []) if table["id"] == locator.sheet]
+            if len(tables) != 1:
+                return None
+            table = tables[0]
+            max_rows, max_cols = max(1, int(table["rows"])), max(1, int(table["cols"]))
+            if isinstance(locator, ExcelCell):
+                row, col = self._coord(locator.cell)
+                if (row > table["rows"] or col > table["cols"]) and row <= max_rows + 1 and col <= max_cols + 1:
+                    if any(visual.get("placement") == "sheet" for visual in table.get("visual_evidence", ())):
+                        return None
+                    return ""
+            else:
+                r1, c1 = self._coord(locator.start)
+                r2, c2 = self._coord(locator.end)
+                if r1 <= r2 <= max_rows and c1 <= c2 <= max_cols and (r2 - r1 + 1) * (c2 - c1 + 1) > 4096:
+                    return _OVERSIZED_RANGE_SENTINEL
+        observed = resolve(original, locator)
+        if not observed.known:
+            return None
+        separator = "\0" if isinstance(locator, ExcelRange) else "\n"
+        return separator.join(observed.values)
+
+
+def proof_text_reader(paths: Mapping[str, Path]) -> _ProofTextReader:
+    return _ProofTextReader(paths)
 
 
 def _actual_matches_source(point: TargetDefect, original: str | None) -> bool:
@@ -529,13 +703,9 @@ def _actual_matches_source(point: TargetDefect, original: str | None) -> bool:
     excerpt = point.source.excerpt.strip()
     if actual == excerpt:
         return True
-    if actual and isinstance(point.source.locator, ExcelCell):
-        from audit.tools.read import decimal_value
-
-        expected, found = decimal_value(actual), decimal_value(excerpt)
-        if expected is not None and found is not None and expected == found:
-            return True
-    witness_text = original if original is not None and original != "\0" else point.source.excerpt
+    if actual and isinstance(point.source.locator, ExcelCell) and _same_numeric_scalar(actual, excerpt):
+        return True
+    witness_text = original if original is not None and original not in ("\0", _OVERSIZED_RANGE_SENTINEL) else point.source.excerpt
     lines = witness_text.splitlines()
     if actual:
         if actual not in point.source.excerpt:
@@ -589,7 +759,16 @@ class ProofChecker:
             if public_locator(locator) is None:
                 errors.append("invalid_public_locator")
                 continue
-            if text_reader is None or source.kind != "structure" or isinstance(locator, FileSpan):
+            if text_reader is None or isinstance(locator, FileSpan):
+                continue
+            if source.kind != "structure":
+                exists_fn = getattr(text_reader, "locator_exists", None)
+                try:
+                    exists = exists_fn(version, locator) if callable(exists_fn) else text_reader(version, locator) is not None
+                except (OSError, ValueError):
+                    exists = False
+                if not exists:
+                    errors.append("locator_not_in_original")
                 continue
             try:
                 original = text_reader(version, locator)
@@ -613,7 +792,7 @@ class ProofChecker:
                     errors.append("target_defect_wrong_version")
                 if point.source.kind == "structure" and not _actual_matches_source(point, originals_by_source.get(point.source)):
                     errors.append("actual_excerpt_mismatch")
-                if isinstance(point.expect, EqualsExpect) and "".join(point.expect.authority_value.split()) not in "".join(point.expect.authority_source.excerpt.split()):
+                if isinstance(point.expect, EqualsExpect) and not _contains_excerpt(point.expect.authority_value, point.expect.authority_source.excerpt, point.expect.authority_source.locator):
                     errors.append("authority_excerpt_mismatch")
             elif isinstance(point, SupplyDefect):
                 versions = set(point.checked_versions)
@@ -641,18 +820,31 @@ def verify_fact_answer_proof(
     target_version: str,
     allowed_versions: Collection[str],
     rule_text: str,
+    pass_witnesses: Sequence[EvidenceSource] = (),
+    require_proof: bool = False,
     text_reader: Callable[[str, Locator], str | None] | None = None,
-) -> tuple[str, str, tuple[Violated, ...]]:
+) -> tuple[str, str, tuple[PointOutcome, ...]]:
     status, reason, defects = evaluation.evaluate_proof(answers)
     if evaluation.file_version_id != target_version:
         return "ERR", "人工确认的事实不属于当前审核文件。", ()
-    if not defects:
+    if status == "UNABLE":
         return status, reason, ()
-    outcomes = tuple(Violated(defect=defect) for defect in defects)
+    if status == "PASS":
+        if not pass_witnesses:
+            if require_proof:
+                return "UNABLE", "原件回答已保存；缺少可核验的原件定位证据，机器结果仍为 UNABLE。", ()
+            return status, reason, ()
+        outcomes: tuple[PointOutcome, ...] = (Met(witnesses=tuple(dict.fromkeys(pass_witnesses)), summary=reason),)
+    else:
+        if not defects:
+            if require_proof:
+                return "UNABLE", "原件回答已保存；本条款缺少绑定的结构化缺陷证明，机器结果仍为 UNABLE。", ()
+            return status, reason, ()
+        outcomes = tuple(Violated(defect=defect) for defect in defects)
     result = ProofChecker.verify_clause_proof(ClauseProof(outcomes=outcomes), target_version=target_version, allowed_versions=allowed_versions, rule_text=rule_text, text_reader=text_reader)
-    if not result.ok:
+    if not result.ok or result.proof is None:
         return "ERR", "人工确认后的证明未通过宿主核验。", ()
-    return status, reason, outcomes
+    return status, reason, result.proof.outcomes
 
 
 def _failed_proof(data: dict) -> None:

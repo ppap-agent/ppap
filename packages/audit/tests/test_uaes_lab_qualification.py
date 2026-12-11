@@ -45,9 +45,12 @@ def check(tmp_path, monkeypatch):
         def visual(item, fields, witness, **kwargs):
             from audit.engine.checkers.ocr_visual_facts import note_unreadable
 
-            witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}, "证书标识", visual=True)
+            result_map = {name: {"present": True, "absent": False}.get(marks.get(name)) for name in fields}
+            for name, observed in result_map.items():
+                if marks.get(name) in {"present", "absent", "unreadable"}:
+                    witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1", "fact": name, "coverage": "complete", "observed_value": observed}, "证书标识", visual=True)
             note_unreadable([name for name, state in marks.items() if state == "unreadable"])
-            return {name: {"present": True, "absent": False}.get(marks.get(name)) for name in fields}
+            return result_map
 
         monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
         certificate = tmp_path / "资格证书.xlsx"
@@ -131,13 +134,16 @@ def test_certificate_seal(tmp_path, monkeypatch, extension, seal, status, reason
     write_certificate(certificate, "2099-12-31")
 
     def visual(item, fields, witness, **kwargs):
-        locator = {"kind": "docx_paragraph", "paragraph": 1} if extension == ".docx" else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}
-        witness(locator, "证书印章", visual=True)
+        base = {"kind": "docx_cell", "table": 1, "row": 1, "column": 1} if extension == ".docx" else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}
+        result_map = {field: (None if seal == "unreadable" else seal) if field == "issuer_seal" else True for field in fields}
+        for field, observed in result_map.items():
+            if field != "issuer_seal" or seal is not None:
+                witness({**base, "fact": field, "coverage": "complete", "observed_value": observed}, "证书印章", visual=True)
         if seal == "unreadable":
             from audit.engine.checkers.ocr_visual_facts import note_unreadable
 
             note_unreadable(["issuer_seal"])
-        return {field: (None if seal == "unreadable" else seal) if field == "issuer_seal" else True for field in fields}
+        return result_map
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
     result = clause_1(certificate)
@@ -194,7 +200,8 @@ def test_report_date_binds_to_its_own_version_and_field(tmp_path, monkeypatch, i
     book.close()
 
     def visual(item, fields, witness, **kwargs):
-        witness({"kind": "docx_cell", "table": 1, "row": 1, "column": 1}, "证书", visual=True)
+        for field in fields:
+            witness({"kind": "docx_cell", "table": 1, "row": 1, "column": 1, "fact": field, "coverage": "complete", "observed_value": True}, "证书", visual=True)
         return dict.fromkeys(fields, True)
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
@@ -235,9 +242,11 @@ def test_unknown_certificate_deadline_does_not_mask_missing_issuer_seal(tmp_path
     write_certificate(path, "见原档，待确认")
 
     def visual(item, fields, witness, **kwargs):
-        locator = {"kind": "docx_cell", "table": 1, "row": 1, "column": 1} if extension == ".docx" else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}
-        witness(locator, "发证机关印章" if seal else "发证机关盖章处空白", visual=True)
-        return {field: seal if field == "issuer_seal" else True for field in fields}
+        base = {"kind": "docx_cell", "table": 1, "row": 1, "column": 1} if extension == ".docx" else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}
+        result_map = {field: seal if field == "issuer_seal" else True for field in fields}
+        for field, observed in result_map.items():
+            witness({**base, "fact": field, "coverage": "complete", "observed_value": observed}, "发证机关印章" if seal else "发证机关盖章处空白", visual=True)
+        return result_map
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
     result = clause_1(path)
@@ -256,8 +265,10 @@ def test_unreadable_peer_keeps_only_proven_business_failures(tmp_path, monkeypat
     report.write_text("not a workbook")
 
     def visual(item, fields, witness, **kwargs):
-        witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1"}, "证书标识", visual=True)
-        return {field: not missing_seal if field == "issuer_seal" else True for field in fields}
+        result_map = {field: not missing_seal if field == "issuer_seal" else True for field in fields}
+        for field, observed in result_map.items():
+            witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1", "fact": field, "coverage": "complete", "observed_value": observed}, "证书标识", visual=True)
+        return result_map
 
     monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
     peer = AuditInput(audit_id="report", file_url=str(report))
@@ -299,3 +310,19 @@ def test_blank_word_deadline_preserves_the_fact_question(tmp_path):
     (question,) = proof.fact_questions
     assert result.fact_questions == [question]
     assert question.locator == {"kind": "docx_cell", "table": 1, "row": 2, "column": 2}
+
+
+def test_visual_field_without_its_own_witness_does_not_borrow_another_fields_source(tmp_path, monkeypatch):
+    certificate = tmp_path / "certificate.xlsx"
+    write_certificate(certificate, "2099-12-31")
+
+    def visual(item, fields, witness, **kwargs):
+        # Only iso17025 has a field-bound complete witness; issuer_seal has no located witness of its own.
+        witness({"kind": "xlsx_cell", "sheet": "Sheet", "cell": "A1", "fact": "iso17025", "coverage": "complete", "observed_value": True}, "ISO 17025", visual=True)
+        return {field: (False if field == "issuer_seal" else True) for field in fields}
+
+    monkeypatch.setattr("audit.checker_lib.visual_facts.read_original_visual_facts", visual)
+    result = clause_1(certificate)
+    proof = verified(result, certificate)
+    assert result.status == "UNABLE"
+    assert any(isinstance(point, UnreadGap) and point.point_id == "issuer_seal" for point in proof.proof_points())

@@ -6,7 +6,7 @@ from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import ClauseReadError, PreparedProof, clause, read_failure
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
-from audit.tools.audit_diagnostics import visual_witnesses
+from audit.tools.audit_diagnostics import visual_field_defect, visual_witnesses
 from audit.tools.compare import all_of
 from audit.tools.read import read_form_text
 from audit.tools.visual import is_present
@@ -87,33 +87,41 @@ def required_content_and_marks(doc: Original, batch: GroupContextInput) -> Prepa
         else:
             signed = {role: is_present(marks.state(f"sign_{i}"), unreadable=None) for i, role in enumerate(roles)}
             seal = is_present(marks.state("seal"), unreadable=None)
+            shared_area = marks.sources if not marks.observations and len(marks.sources) == 1 else ()
             if all_of((*signed.values(), seal)) is not True:
                 for i, role in enumerate(roles):
                     if signed[role] is False:
                         outcomes.append(
-                            _defect(
-                                f"sign:{role}",
-                                f"供应商“{role}”栏手写签字（纯打印体姓名不算，电子手写签名也算）",
-                                f"“{role}”栏没有手写签字",
-                                _MARKS_QUOTE,
-                                # The field-level witness is preferred; without one the read signing area still locates the observation.
-                                visual_witnesses(marks, f"sign_{i}", False) or marks.sources,
+                            visual_field_defect(
+                                point_id=f"sign:{role}",
+                                requirement=f"供应商“{role}”栏手写签字（纯打印体姓名不算，电子手写签名也算）",
+                                observation=f"“{role}”栏没有手写签字",
+                                rule_quote=_MARKS_QUOTE,
+                                witnesses=visual_witnesses(marks, f"sign_{i}", False) or shared_area,
+                                fallback=marks.sources,
                             )
                         )
                     elif signed[role] is None:
                         outcomes.append(_gap(f"sign:{role}", f"“{role}”栏手写签字", "尚未从原件核实，需人工复核", marks.sources))
                 if seal is False:
                     outcomes.append(
-                        _defect(
-                            "seal",
-                            "签署区盖受控印章或公章（电子签章也算），一处即可；章面没有“受控”字样的普通部门专用章（如“质量部专用章”）不算",
-                            "编制、审核、批准签署区没有受控印章或公章（只盖“质量部专用章”这类普通部门专用章的不算），请在签署区加盖受控章或公章",
-                            _MARKS_QUOTE,
-                            visual_witnesses(marks, "seal", False) or marks.sources,
+                        visual_field_defect(
+                            point_id="seal",
+                            requirement="签署区盖受控印章或公章（电子签章也算），一处即可；章面没有“受控”字样的普通部门专用章（如“质量部专用章”）不算",
+                            observation="编制、审核、批准签署区没有受控印章或公章（只盖“质量部专用章”这类普通部门专用章的不算），请在签署区加盖受控章或公章",
+                            rule_quote=_MARKS_QUOTE,
+                            witnesses=visual_witnesses(marks, "seal", False) or shared_area,
+                            fallback=marks.sources,
                         )
                     )
                 elif seal is None:
                     outcomes.append(_gap("seal", "签署区的受控印章或公章", "尚未从原件核实，需人工复核", marks.sources))
+            elif marks.observations:
+                for i, role in enumerate(roles):
+                    if not visual_witnesses(marks, f"sign_{i}", True):
+                        outcomes.append(_gap(f"sign:{role}", f"“{role}”栏手写签字", "缺少该栏专属的可定位目视依据，需人工复核", marks.sources))
+                if not visual_witnesses(marks, "seal", True):
+                    outcomes.append(_gap("seal", "签署区的受控印章或公章", "缺少印章专属的可定位目视依据，需人工复核", marks.sources))
 
     sources = tuple(reads.sources)
     if errors and not any(isinstance(outcome, Violated) for outcome in outcomes):

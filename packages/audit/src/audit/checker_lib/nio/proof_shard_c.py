@@ -182,6 +182,9 @@ def cell(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int) -> Cell
     unread = raw.data_type == "e" or UNREADABLE in text or (raw.value is None and carrier.uncomputed(sheet, row, col))
     excerpt = text[:500]
     source = EvidenceSource(file_version_id=carrier.file_version_id, kind="structure", locator=ExcelCell(sheet=sheet.title, cell=ref(row, col)), excerpt=excerpt)
+    if carrier.source_format in {"pdf", "docx"} and text.strip():
+        mapped = carrier.try_translate_source(source)
+        return Cell(raw.value, mapped if mapped is not None else carrier.fallback_source(), unread or mapped is None, raw.number_format or "")
     return Cell(raw.value, carrier.translate_source(source), unread, raw.number_format or "")
 
 
@@ -1414,15 +1417,25 @@ def is_cp_operation_header(row: LocatedRow) -> bool:
     }
 
 
+def _step_text_matches(needle: str, haystack: str) -> bool:
+    n = normalize_key(needle)
+    h = normalize_key(haystack)
+    if not n or not h:
+        return False
+    prefix = r"(?<![0-9])" if n[0].isdigit() else ""
+    suffix = r"(?![0-9])" if n[-1].isdigit() else ""
+    return re.search(prefix + re.escape(n) + suffix, h) is not None
+
+
 def matching_cp_steps(rows: Sequence[LocatedRow], step: str, *, measures: bool) -> list[LocatedRow]:
-    matched = [row for row in rows if contains_match(step.replace("|", ""), row.value("operation_name") if measures else operation_label(row))]
+    matched = [row for row in rows if _step_text_matches(step.replace("|", ""), row.value("operation_name") if measures else operation_label(row))]
     if matched:
         return matched
     number = re.match(r"(\d+(?:[.\-]\d+)?)" if measures else r"(\d+(?:\.\d+)?)", step)
     if number is None:
         return []
     if measures:
-        return [row for row in rows if contains_match(number[1], row.value("operation_no"))]
+        return [row for row in rows if _step_text_matches(number[1], row.value("operation_no"))]
     return [row for row in rows if normalize_key(number[1]) == normalize_key(row.value("operation_no"))]
 
 
