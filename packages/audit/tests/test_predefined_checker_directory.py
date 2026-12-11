@@ -75,45 +75,11 @@ def test_every_registered_leaf_takes_its_clauses_from_the_mainline_and_binds_eac
             assert set(resource["methods"].values()) <= dict(discover_declared_rules(declared)).keys(), path
 
 
-def _carriers(leaf_resource, suite) -> list[tuple[str, type]]:
-    found = []
-    for suffix, path in leaf_resource(suite.source_path)["carriers"].items():
-        module, name = path.split(":", 1)
-        found.append((suffix, getattr(importlib.import_module(module), name)))
-    return found
-
-
-def test_li_and_nio_carriers_read_their_suffix_and_the_leaf_document_type(leaf_resource):
-    from audit.checker_lib.excel_agent import ExcelAgent
-    from audit.checker_lib.li.excel_agent import ExcelAgent as LiExcelAgent
-    from audit.engine.checkers.docx_workbook_agent import StructuredDocxWorkbookMixin
-    from audit.kinds import PpapDocumentType
-
-    checked = 0
-    for suite in predefined_directory_suites():
-        if suite.source_path.split("/")[0] not in {"li", "nio"}:
-            continue
-        expected = PpapDocumentType.from_string(json.loads(suite.files["rules.json"])["type"])
-        for suffix, cls in _carriers(leaf_resource, suite):
-            table = getattr(cls, "TARGET_EXCEL_AGENT_CLASS", None) or cls
-            assert issubclass(table, (ExcelAgent, LiExcelAgent)), (suite.source_path, suffix)
-            if issubclass(cls, StructuredDocxWorkbookMixin):
-                assert suffix == ".docx", (suite.source_path, suffix)
-            elif table is not cls:
-                assert suffix == ".pdf", (suite.source_path, suffix)
-            else:
-                assert suffix in {".xlsx", ".xls", ".xlsm"}, (suite.source_path, suffix)
-            # DVP&R and DPVR (and every other type) never borrow another type's reader.
-            assert table.DOC_TYPE is expected, (suite.source_path, suffix)
-            checked += 1
-    assert checked
-
-
-def test_uaes_registers_every_clause_directly_without_a_factory():
-    uaes = [suite for suite in predefined_directory_suites() if suite.source_path.startswith("uaes/")]
-    assert len(uaes) == 19
-    assert sum(len(suite.entrypoints) for suite in uaes) == 63
-    for suite in uaes:
+def test_every_customer_registers_every_clause_directly_without_a_factory():
+    suites = list(predefined_directory_suites())
+    assert len(suites) == 53
+    assert sum(len(suite.entrypoints) for suite in suites) == 254
+    for suite in suites:
         assert set(suite.program_files) == {"checker.py"}
         assert all(entry != "checker:create_audit" for entry in suite.entrypoints.values())
 

@@ -1,0 +1,452 @@
+"""Li Auto shard D (L14-L17): every clause proves its verdict and the proof is verified against the original."""
+
+from __future__ import annotations
+
+import importlib
+from datetime import date, timedelta
+from pathlib import Path
+
+import pytest
+from agent.execution.audit_runtime import _proof_text_reader
+from audit.checker_core import ProofChecker
+from audit.clauses import Clause
+from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput
+from audit.customer_leaves import leaf_rules
+from documents.original import Original
+from openpyxl import Workbook
+
+# ── Harness ──────────────────────────────────────────────────────────────────────────────────────
+
+
+def run(leaf: str, number: int, workbook: Workbook, tmp_path: Path, *, name: str = "target.xlsx") -> AuditResultItem:
+    """Run one declared clause over a saved workbook with the frozen clause text, and verify its proof."""
+    path = tmp_path / name
+    workbook.save(path)
+    workbook.close()
+    return run_file(leaf, number, path)
+
+
+def run_file(leaf: str, number: int, path: Path) -> AuditResultItem:
+    rules = leaf_rules("理想", leaf)
+    module = importlib.import_module(f"audit.checkers.li.{leaf}.checker")
+    clause = getattr(module, f"clause_{number}")
+    assert isinstance(clause, Clause) and clause.identifier == f"{leaf}:{number}"
+    row = next(item for item in rules["rules"] if item["id"] == f"{leaf}:{number}")
+    batch = GroupContextInput(
+        by_audit_id={"target": AuditInput(audit_id="target", file_url=str(path))},
+        rules_by_id={"target": RuleInput(rule_id="frozen", type=rules["type"], rules=rules["rules"])},
+    )
+    item = clause(Original("target", path), batch)
+    if item.proof is not None:
+        checked = ProofChecker.verify_clause_proof(item.proof, target_version="target", allowed_versions={"target"}, rule_text=row["rule_to_check"], text_reader=_proof_text_reader({"target": path}))
+        assert checked.ok, (item.status, item.suggestions, checked.errors)
+    return item
+
+
+# ── L14 生产系统产能评估报告 ─────────────────────────────────────────────────────────────────────
+
+CAPACITY_HEADERS = (
+    "线体/工序类别",
+    "参与测试线体数量",
+    "测试总时间（h）",
+    "净利用时间（h）",
+    "产出数量",
+    "合格品数",
+    "良率",
+    "单线体/工序总产出JPH",
+    "现有线体数",
+    "班次/天",
+    "小时/班（h）",
+    "每班净利用时间（h）",
+    "每月标准工作天数",
+    "累积良率",
+    "线体/工序预估月度产能",
+    "SOP+1量纲",
+    "SOP+1达成风险",
+    "SOP+2预估产能",
+    "SOP+2量纲",
+    "SOP+2达成风险",
+    "SOP+3预估产能",
+    "SOP+3量纲",
+    "SOP+3达成风险",
+)
+
+
+def capacity(**overrides: object) -> Workbook:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "产能测试及评估"
+    sheet.append(["零件名称：", "管路", "零件号：", "P001", "供应商名称：", "示例", "供应商编码：", "S01"])
+    sheet.append(["产能评估总体结论：", "通过"])
+    sheet.append(["后续措施：", "NA"])
+    sheet.append(list(CAPACITY_HEADERS))
+    values = dict(
+        zip(CAPACITY_HEADERS, ["SMT", 1, 4, 3.8, 450, 405, 0.9, 118.4210526315789, 1, 1, 10.5, 9.5, 26, 0.9, 26325, 26000, "低风险", 30000, 30000, "低风险", 30000, 30000, "低风险"], strict=True)
+    )
+    values.update(overrides)
+    sheet.append([values[name] for name in CAPACITY_HEADERS])
+    return workbook
+
+
+@pytest.mark.parametrize("number", range(1, 7))
+def test_capacity_template_passes_every_clause_with_a_verified_proof(tmp_path, number):
+    item = run("L14", number, capacity(), tmp_path)
+
+    assert item.status == "PASS", item.suggestions
+    assert item.proof is not None and item.evidence is not None and item.evidence.sources
+
+
+@pytest.mark.parametrize(
+    ("number", "edit", "fragment"),
+    [
+        (1, lambda book: book.active.__setitem__("B1", None), "零件名称"),
+        (1, lambda book: book.active.__setitem__("H1", None), "供应商编码"),
+        (2, lambda book: book.active.__setitem__("I5", None), "现有线体数"),
+        (2, lambda book: book.active.delete_rows(5), "没有任何“线体/工序类别”有内容的行"),
+        (3, lambda book: [book.active.__setitem__("Q5", "高风险"), book.active.__setitem__("B2", "通过")], "条件通过"),
+        (3, lambda book: [book.active.__setitem__("Q5", "中风险"), book.active.__setitem__("B2", "条件通过"), book.active.__setitem__("B3", None)], "后续措施"),
+        (4, lambda book: book.active.__setitem__("G5", 0.5), "良率"),
+        (4, lambda book: book.active.__setitem__("E5", 0), "产出数量为0"),
+        (5, lambda book: book.active.__setitem__("H5", 100), "JPH"),
+        (6, lambda book: book.active.__setitem__("O5", 12345), "预估月度产能"),
+    ],
+    ids=["no-part-name", "no-supplier-code", "blank-cell-in-row", "no-line-row", "conclusion-mismatch", "no-follow-up", "yield", "zero-output", "jph", "monthly-capacity"],
+)
+def test_capacity_defects_are_proved_and_quote_the_clause(tmp_path, number, edit, fragment):
+    workbook = capacity()
+    edit(workbook)
+
+    item = run("L14", number, workbook, tmp_path)
+
+    assert item.status == "NG"
+    assert fragment in item.suggestions, item.suggestions
+
+
+def test_capacity_risk_only_needs_a_conclusion_when_medium_or_high(tmp_path):
+    no_follow_up = capacity()
+    no_follow_up.active["B3"] = None
+    no_conclusion = capacity()
+    no_conclusion.active["B2"] = None
+
+    assert run("L14", 3, no_follow_up, tmp_path).status == "PASS"
+    assert run("L14", 3, no_conclusion, tmp_path, name="no-conclusion.xlsx").status == "NG"
+
+
+@pytest.mark.parametrize("number", [4, 5, 6])
+def test_unreadable_capacity_cell_stays_open(tmp_path, number):
+    column = {4: "良率", 5: "单线体/工序总产出JPH", 6: "单线体/工序总产出JPH"}[number]
+    workbook = capacity()
+    cell = workbook.active.cell(5, CAPACITY_HEADERS.index(column) + 1)
+    cell.value = "#N/A"
+    assert cell.data_type == "e"
+
+    assert run("L14", number, workbook, tmp_path).status == "UNABLE"
+
+
+def test_a_percentage_is_a_valid_yield_but_not_a_quantity(tmp_path):
+    assert run("L14", 4, capacity(良率="90%"), tmp_path).status == "PASS"
+    assert run("L14", 4, capacity(合格品数="90%"), tmp_path, name="bad.xlsx").status == "NG"
+
+
+def test_capacity_without_the_sheet_or_in_an_unsupported_format_is_not_a_pass(tmp_path):
+    workbook = Workbook()
+    workbook.active.title = "封面"
+    assert run("L14", 1, workbook, tmp_path).status == "NG"
+    text = tmp_path / "note.txt"
+    text.write_text("x", encoding="utf-8")
+    assert run_file("L14", 1, text).status == "UNABLE"
+
+
+# ── L15 项目问题清单 ─────────────────────────────────────────────────────────────────────────────
+
+
+def issues(statuses=("YES", "YES", "YES", "YES"), rows=(("装配异响", "更换卡扣", "2099/12/31", "张三", "Yes"),), risk_header="整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险") -> Workbook:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "项目问题清单汇总"
+    sheet["B3"], sheet["C3"], sheet["F3"], sheet["G3"] = "车型", "W02", "供应商名称", "示例公司"
+    sheet["B4"], sheet["C4"], sheet["F4"], sheet["G4"] = "零件编号", "L-100", "零件名称", "管路"
+    sheet["C5"], sheet["E5"], sheet["G5"], sheet["I5"] = "过程审核问题是否完全关闭？", "检验体系审核问题是否完全关闭？", "供应商追溯体系评审问题是否完全关闭？", "其他专项问题"
+    sheet["C6"], sheet["E6"], sheet["G6"], sheet["I6"] = statuses
+    sheet["B7"], sheet["C7"], sheet["E7"], sheet["G7"], sheet["H7"], sheet["I7"] = "序号", "问题描述", "对应措施", "时间节点", "负责人", risk_header
+    for index, values in enumerate(rows, start=8):
+        sheet.cell(index, 2, index - 7)
+        for column, value in zip((3, 5, 7, 8, 9), values, strict=True):
+            sheet.cell(index, column, value)
+    sheet.cell(8 + len(rows), 2, "理想PTC工程师")
+    return workbook
+
+
+@pytest.mark.parametrize("number", range(1, 5))
+def test_issue_list_passes_every_clause_with_a_verified_proof(tmp_path, number):
+    item = run("L15", number, issues(), tmp_path)
+
+    assert item.status == "PASS", item.suggestions
+
+
+def test_issue_header_field_missing_blank_or_na_is_ng(tmp_path):
+    blank = issues()
+    blank.active["C4"] = None
+    na = issues()
+    na.active["C3"] = "NA"
+    slash = issues()
+    slash.active["C3"] = "/"
+    missing = issues()
+    missing.active["B3"] = None
+
+    assert [run("L15", 1, book, tmp_path, name=f"{i}.xlsx").status for i, book in enumerate((blank, na, slash, missing))] == ["NG", "NG", "PASS", "NG"]
+
+
+def test_issue_closure_status_decides_whether_a_description_is_needed(tmp_path):
+    assert run("L15", 2, issues(statuses=(None, None, None, None)), tmp_path).status == "NG"
+    assert run("L15", 2, issues(statuses=("NO", "YES", "YES", "YES"), rows=()), tmp_path, name="a.xlsx").status == "NG"
+    assert run("L15", 2, issues(statuses=("NO", "YES", "YES", "YES")), tmp_path, name="b.xlsx").status == "PASS"
+    assert run("L15", 2, issues(statuses=("否", "YES", "YES", "YES"), rows=()), tmp_path, name="c.xlsx").status == "PASS"
+
+
+@pytest.mark.parametrize(
+    ("row", "fragment"),
+    [
+        (("装配异响", None, "2099/12/31", "张三", "Yes"), "对应措施"),
+        (("装配异响", "更换", "2099/12/31", None, "Yes"), "负责人"),
+        (("装配异响", "更换", "待定", "张三", "Yes"), "无法识别为日期"),
+        (("装配异响", "更换", "2099/12/31\n2001/1/1", "张三", "Yes"), "不晚于"),
+        (("装配异响", "更换", "2099/13/40", "张三", "Yes"), "无法识别为日期"),
+    ],
+)
+def test_issue_measure_owner_and_deadline_are_required_for_every_described_row(tmp_path, row, fragment):
+    item = run("L15", 3, issues(rows=(row,)), tmp_path)
+
+    assert item.status == "NG" and fragment in item.suggestions, item.suggestions
+
+
+def test_issue_without_a_described_row_passes_clause_three_and_four_on_an_empty_scope(tmp_path):
+    for number in (3, 4):
+        item = run("L15", number, issues(rows=((None, "更换", "待定", None, "待定"),)), tmp_path, name=f"{number}.xlsx")
+        assert item.status == "PASS", item.suggestions
+
+
+@pytest.mark.parametrize("header", ["整车/总成功/性能性、SOP+3产能风险、安全性、法律法规风险", "整车/总成/性能性、SOP+3产能风险、安全性、法律法规风险", "SOP+3产能风险"])
+@pytest.mark.parametrize(("answer", "expected"), [("yes", "PASS"), (" No ", "PASS"), ("待定", "NG"), ("Y", "NG"), (None, "NG")])
+def test_issue_risk_answer_is_exactly_yes_or_no(tmp_path, header, answer, expected):
+    item = run("L15", 4, issues(rows=(("装配异响", "更换", "2099/12/31", "张三", answer),), risk_header=header), tmp_path)
+
+    assert item.status == expected, item.suggestions
+
+
+def test_issue_deadline_dates_follow_the_stated_formats():
+    from audit.checker_lib.li.proof_shard_d import parse_deadline_dates
+
+    counts = {text: len(parse_deadline_dates(text)) for text in ("2099/12/31", "2099-1-5", "2099.01.05", "2099年1月5日", "2099/13/40", "XXXX/XX/XX")}
+    assert counts == {"2099/12/31": 1, "2099-1-5": 1, "2099.01.05": 1, "2099年1月5日": 1, "2099/13/40": 0, "XXXX/XX/XX": 0}
+
+
+# ── L16 零部件年度试验要求 ─────────────────────────────────────────────────────────────────────
+
+
+GOOD_TEST_ROW = [1, "盐雾试验", "48h", "GB/T 10125", "3", "每年"]
+
+
+def annual(rows: dict[int, list[object]] | None = None, **fields: object) -> Workbook:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "表格"
+    sheet["A7"], sheet["C7"], sheet["D7"], sheet["E7"], sheet["G7"] = "供应商代码-全称", "零件/总成名称", "零件/总成编号", "质量等级", "车型"
+    sheet["A8"], sheet["E8"], sheet["G8"] = fields.get("supplier", "3DA-示例公司"), fields.get("level", "关键件"), fields.get("model", "W01")
+    sheet["A9"] = "试验要求栏"
+    for column, label in enumerate(("序号", "试验项目", "试验要求", "试验标准/方法", "样本数量", "测试频率", "备注"), 1):
+        sheet.cell(10, column, label)
+    for row, values in (rows if rows is not None else {11: GOOD_TEST_ROW}).items():
+        for column, value in enumerate(values, 1):
+            sheet.cell(row, column, value)
+    sheet["A21"] = "签署栏"
+    return workbook
+
+
+@pytest.mark.parametrize("number", range(1, 7))
+def test_annual_requirements_pass_every_clause_with_a_verified_proof(tmp_path, number):
+    item = run("L16", number, annual(), tmp_path)
+
+    assert item.status == "PASS", item.suggestions
+
+
+@pytest.mark.parametrize(
+    ("number", "book", "fragment"),
+    [
+        (1, lambda: annual(level="关键件（重点）"), "质量等级"),
+        (1, lambda: annual(level="NA"), "质量等级"),
+        (3, lambda: annual(supplier="示例公司"), "供应商"),
+        (3, lambda: annual(supplier="3DA－示例公司"), "供应商"),
+        (6, lambda: annual(model="NA"), "车型"),
+        (2, lambda: annual({11: [1, "ELV试验", "x", "y", "3", "每年"]}), "每两年"),
+        (2, lambda: annual({11: [1, "禁限用物质", "x", "y", "3", "每两年"]}), "每年"),
+        (2, lambda: annual({11: [1, "盐雾试验", "x", "y", "3", "每2年"]}), "每年"),
+        (2, lambda: annual({}), "没有任何试验频率数据行"),
+        (4, lambda: annual({11: [1, "盐雾试验", "48h", "GB", "若干", "每年"]}), "阿拉伯数字"),
+        (4, lambda: annual({11: [1, "盐雾试验", "48h", "GB", "NA", "每年"]}), "没有任何填写内容"),
+        (5, lambda: annual({11: [1, "盐雾试验", None, "GB", "3", "每年"]}), "试验要求"),
+        (5, lambda: annual({}), "没有任何试验要求数据行"),
+    ],
+)
+def test_annual_requirement_defects_are_proved(tmp_path, number, book, fragment):
+    item = run("L16", number, book(), tmp_path)
+
+    assert item.status == "NG" and fragment in item.suggestions, item.suggestions
+
+
+def test_annual_rows_after_a_gap_and_slash_content_are_judged_by_their_own_values(tmp_path):
+    gap = annual({11: GOOD_TEST_ROW, 20: [2, "盐雾试验", "48h", "GB/T 10125", "3", "每两年"]})
+    slash = annual({11: [1, "盐雾试验", "48h", "/", "3", "每年"]})
+
+    assert run("L16", 2, gap, tmp_path).status == "NG"
+    assert run("L16", 5, slash, tmp_path, name="slash.xlsx").status == "PASS"
+
+
+# ── L17 零件提交保证书 ───────────────────────────────────────────────────────────────────────────
+
+
+def psw(
+    *,
+    weight: object = 0.1234,
+    supplier: str | None = "示例总公司/S001",
+    attachment: str | None = "报告.xlsx",
+    reason: str | None = "☑ 首次提交",
+    disposition: tuple[str, str, str] = ("☑批准", "☐条件批准", "☐拒绝"),
+    date_text: str | None = None,
+    comments: str | None = None,
+    skip: tuple[str, ...] = (),
+) -> Workbook:
+    workbook = Workbook()
+    delivery = workbook.active
+    delivery.title = "生产件批准交付物文件清单"
+    delivery["A1"] = "生产件批准交付物文件清单"
+    delivery["A2"], delivery["B2"] = "项目", "附件"
+    delivery["A3"], delivery["B3"] = "尺寸报告", attachment
+    delivery["A4"], delivery["B4"] = "零件认证相关", None
+    delivery["A5"] = "备注"
+    sheet = workbook.create_sheet("PSW")
+    labels = (
+        ("零件名称：", "扰流板", 5),
+        ("理想汽车零件号：", "L123", 6),
+        ("供方料号：", "S123", 7),
+        ("图纸号：", "D123", 8),
+        ("模具穴号：", "1", 9),
+        ("工程更改版本", "A", 10),
+        ("版本日期：", "2026-08-01", 11),
+        ("重量(kg):", weight, 12),
+        ("街道地址", "示例路1号", 20),
+        ("城市", "上海", 21),
+        ("省", "上海", 22),
+        ("国家", "中国", 23),
+    )
+    for label, value, row in labels:
+        if label.rstrip("：:") in skip:
+            continue
+        sheet.cell(row, 3, label)
+        sheet.cell(row, 5, value)
+    sheet["C16"], sheet["C17"], sheet["C18"] = "供应商名称/供应商代码", "Organization Name & Vendor Code", supplier
+    sheet["K16"], sheet["K17"], sheet["K18"] = "顾客名称", "Customer Name", "理想汽车"
+    sheet["K19"], sheet["N19"], sheet["Q19"] = "设计开发", "采购工程", "PTC"
+    sheet["K20"], sheet["L20"], sheet["N20"], sheet["O20"], sheet["Q20"], sheet["R20"] = "DRE", "张三", "PUR", "李四", "TPM", "王五"
+    sheet["C32"], sheet["D34"] = "提交原因", reason
+    sheet["C46"] = "提交结果"
+    for column, label in enumerate(("尺寸测量", "外观标准", "材料和功能试验", "统计过程数据"), 3):
+        sheet.cell(49, column, "☑" + label)
+    sheet["C52"], sheet["D52"], sheet["E52"] = "这些结果均满足所有图纸和规范要求", "☑是", "☐否"
+    sheet["C67"] = "经授权的供方代表签字"
+    sheet["C75"] = "认可情况"
+    sheet["D76"], sheet["E76"], sheet["F76"] = disposition
+    if date_text is not None:
+        sheet["N77"], sheet["O77"] = "日期", date_text
+    sheet["C79"], sheet["D79"] = "补充评论", comments
+    return workbook
+
+
+@pytest.mark.parametrize("number", [1, 2, 4, 6, 7, 8, 9, 10])
+def test_psw_native_clauses_pass_with_a_verified_proof(tmp_path, number):
+    item = run("L17", number, psw(), tmp_path)
+
+    assert item.status == "PASS", item.suggestions
+    assert item.evidence is not None and item.evidence.source_format == "xlsx"
+
+
+@pytest.mark.parametrize("number", [3, 5])
+def test_psw_stamp_and_signature_stay_open_without_an_image_model(tmp_path, number):
+    item = run("L17", number, psw(), tmp_path)
+
+    assert item.status in {"UNABLE", "NG"}
+
+
+@pytest.mark.parametrize(
+    ("number", "book", "fragment"),
+    [
+        (1, lambda: psw(attachment=None), "附件"),
+        (2, lambda: psw(weight=0.12345), "小数位数应为4位"),
+        (2, lambda: psw(weight="待定"), "非数值"),
+        (4, lambda: psw(supplier="示例总公司"), "格式错误"),
+        (4, lambda: psw(supplier="示例总公司/S001/X"), "格式错误"),
+        (4, lambda: psw(supplier=None), "为空"),
+        (6, lambda: psw(skip=("城市",)), "城市"),
+        (7, lambda: psw(reason="☐ 首次提交"), "没有选中项"),
+        (8, lambda: psw(disposition=("☑批准", "☑条件批准", "☐拒绝")), "且仅需勾选一个"),
+        (8, lambda: psw(disposition=("☐批准", "☐条件批准", "☐拒绝")), "且仅需勾选一个"),
+        (9, lambda: psw(disposition=("☐批准", "☑条件批准", "☐拒绝"), date_text="2020-01-01"), "超出3个月"),
+        (9, lambda: psw(disposition=("☐批准", "☑条件批准", "☐拒绝"), date_text="2026-02-30"), "日期无效"),
+        (10, lambda: psw(disposition=("☐批准", "☑条件批准", "☐拒绝")), "补充评论"),
+    ],
+)
+def test_psw_native_defects_are_proved(tmp_path, number, book, fragment):
+    item = run("L17", number, book(), tmp_path)
+
+    assert item.status == "NG" and fragment in item.suggestions, item.suggestions
+
+
+def test_psw_weight_follows_the_displayed_number_format(tmp_path):
+    shown = psw(weight=0.12)
+    shown["PSW"]["E12"].number_format = "0.0000"
+    plain = psw(weight=0.12)
+
+    assert run("L17", 2, shown, tmp_path).status == "PASS"
+    assert run("L17", 2, plain, tmp_path, name="plain.xlsx").status == "NG"
+
+
+def test_psw_conditional_approval_needs_a_recent_date_and_a_comment(tmp_path):
+    recent = (date.today() - timedelta(days=10)).isoformat()
+    conditional = ("☐批准", "☑条件批准", "☐拒绝")
+
+    ok = psw(disposition=conditional, date_text=recent, comments="整改中")
+
+    assert [run("L17", number, ok, tmp_path, name=f"{number}.xlsx").status for number in (8, 9, 10)] == ["PASS", "PASS", "PASS"]
+    assert run("L17", 9, psw(disposition=conditional), tmp_path, name="nodate.xlsx").status == "UNABLE"
+
+
+def test_psw_blank_purchasing_does_not_borrow_the_design_value(tmp_path):
+    workbook = psw()
+    sheet = workbook["PSW"]
+    sheet["O20"] = None
+
+    item = run("L17", 6, workbook, tmp_path)
+
+    assert item.status == "NG" and "采购工程" in item.suggestions and "设计开发" not in item.suggestions, item.suggestions
+
+
+def test_psw_without_a_deliverable_sheet_or_rows_is_ng(tmp_path):
+    workbook = psw()
+    workbook.remove(workbook["生产件批准交付物文件清单"])
+    empty = Workbook()
+    empty.active.title = "生产件批准交付物文件清单"
+    empty.active.append(["项目", "附件"])
+
+    assert run("L17", 1, workbook, tmp_path).status == "NG"
+    assert run("L17", 1, empty, tmp_path, name="empty.xlsx").status == "NG"
+
+
+def test_every_shard_d_clause_is_declared_with_its_leaf_formats():
+    expected = {"L14": 6, "L15": 4, "L16": 6, "L17": 10}
+    for leaf, count in expected.items():
+        module = importlib.import_module(f"audit.checkers.li.{leaf}.checker")
+        clauses = [getattr(module, f"clause_{number}") for number in range(1, count + 1)]
+        assert [clause.identifier for clause in clauses] == [f"{leaf}:{number}" for number in range(1, count + 1)]
+        assert all(clause.formats is not None and {".xlsx", ".pdf"} <= clause.formats for clause in clauses)
+        assert (".docx" in clauses[0].formats) == (leaf == "L17")
+        assert not (Path(module.__file__).parent / "resources.py").exists()

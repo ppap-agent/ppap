@@ -2,15 +2,18 @@
 
 import fitz
 import pytest
-from audit.checker_lib.excel import load_workbook_auto
-from audit.checker_lib.nio.cross_file_extractors import extract_rows_from_workbook
+from audit.checker_lib.nio.proof_shard_c import cross_rows
 from audit.contracts import (
     AuditInput,
     GroupContextInput,
     RuleInput,
 )
+from audit.customer_leaves import leaf_rules
 from audit.kinds import PpapDocumentType
+from audit.models import ExcelCell, PdfPage
+from audit.tools.carrier_proofs import open_carrier_workbook
 from documents.contracts import ConversionArtifact
+from documents.original import Original
 from openpyxl import Workbook
 
 
@@ -55,16 +58,19 @@ def test_two_level_characteristic_headers_preserve_only_data_and_original_row_nu
     fields = {"char_class": ["特性分类"], "char_description": ["特性描述"], "char_value": ["特性值"], "special_type": ["特殊特性种类", "特殊特性类别"]}
 
     original = source.read_bytes()
-    opened = load_workbook_auto(str(source))
-    locations: set[tuple[str, int, int]] = set()
-    try:
-        rows = extract_rows_from_workbook(opened, fields, required_fields=tuple(fields), note_cell=lambda sheet, row, col: locations.add((sheet, row, col)))
-    finally:
-        opened.close()
+    with open_carrier_workbook(Original("scl-version", source)) as carrier:
+        table = cross_rows(carrier, fields, tuple(fields))
     assert source.read_bytes() == original
-    assert locations == {("特殊特性清单", 4, col) for col in (4, 5, 6, 11)}
-
-    assert rows == [{"char_class": "产品", "char_description": "External Projection", "char_value": "预防性防错", "special_type": "法律法规", "__sheet_name": "特殊特性清单", "__row_number": "4"}]
+    (row,) = table.rows
+    assert row.index == 4
+    assert all(item.file_version_id == "scl-version" for item in row.sources())
+    assert set(item.locator for item in row.sources()) == {ExcelCell(sheet="特殊特性清单", cell=address) for address in ("D4", "E4", "F4", "K4")}
+    assert {key: row.value(key) for key in fields} == {
+        "char_class": "产品",
+        "char_description": "External Projection",
+        "char_value": "预防性防错",
+        "special_type": "法律法规",
+    }
 
 
 @pytest.mark.parametrize(
@@ -119,21 +125,23 @@ def test_actual_pdf_reference_rows_are_compared_and_all_conversion_files_cleaned
     rules = RuleInput(
         rule_id="confirmed-plan-rules",
         type="控制计划",
-        rules=[{"id": str(index), "category": "local_excel_check", "rule_to_check": f"规则 {index}"} for index in range(1, 12)],
+        rules=leaf_rules("蔚来", "N03")["rules"],
     )
 
     results = run_checks(AuditInput(audit_id="plan", file_url=str(plan_path)), rules, group, leaf="nio/N03")
 
-    assert len(results) == 11
-    comparison = results[1]
+    assert len(results) == 10
+    by_clause = {row.clause_id: row for row in results}
+    comparison = by_clause["N03:6"]
     assert comparison.status == expected
     # This readable fixture lacks the separate characteristic column. Its
     # independent business NG must survive an unrelated reference failure.
-    assert results[3].status == "NG"
-    assert "未找到" in results[3].suggestions
+    assert by_clause["N03:2"].status == "NG"
+    assert "未找到" in by_clause["N03:2"].suggestions
     if operation == 99:
         assert "PFD 工序在控制计划中未找到对应" in comparison.suggestions
-        assert "第2行" in comparison.suggestions
+        assert comparison.evidence is not None
+        assert any(item.file_version_id == flow.audit_id and isinstance(item.locator, PdfPage) and item.locator.page == 1 and "99" in item.excerpt for item in comparison.evidence.sources)
     elif expected == "ERR":
         assert "本轮冻结关联资料无法读取，不能完成本项核对。" in comparison.suggestions
     elif conversion_state == "missing-columns":
@@ -164,16 +172,17 @@ def test_unavailable_context_is_preserved_without_reclassifying_business_absence
     rules = RuleInput(
         rule_id="confirmed-plan-rules",
         type="控制计划",
-        rules=[{"id": str(index), "category": "local_excel_check", "rule_to_check": f"规则 {index}"} for index in range(1, 12)],
+        rules=leaf_rules("蔚来", "N03")["rules"],
     )
 
     results = run_checks(AuditInput(audit_id="plan", file_url=str(plan_path)), rules, group, leaf="nio/N03")
 
-    assert len(results) == 11
-    assert results[1].status == expected
-    assert ("本轮冻结关联资料无法读取" if unavailable else "缺少关联文档") in results[1].suggestions
-    assert results[3].status == "NG"
-    assert "未找到" in results[3].suggestions
+    assert len(results) == 10
+    by_clause = {row.clause_id: row for row in results}
+    assert by_clause["N03:6"].status == expected
+    assert ("本轮冻结关联资料无法读取" if unavailable else "本轮资料缺少过程流程图") in by_clause["N03:6"].suggestions
+    assert by_clause["N03:2"].status == "NG"
+    assert "未找到" in by_clause["N03:2"].suggestions
     assert group.unavailable_files == unavailable
     assert plan_path.read_bytes() == original
 
@@ -181,11 +190,11 @@ def test_unavailable_context_is_preserved_without_reclassifying_business_absence
 @pytest.mark.parametrize(
     ("document_type", "reference_type", "affected_rules", "rule_count", "independent_rule", "independent_status"),
     [
-        ("控制计划", PpapDocumentType.PROCESS_FLOW_CHART, (8,), 11, 4, "NG"),
-        ("控制计划", PpapDocumentType.PFMEA, (10,), 11, 4, "NG"),
-        ("控制计划", PpapDocumentType.PROCESS_SPECIAL_CHARACTERISTIC_LIST, (9,), 11, 4, "NG"),
-        ("潜在过程失效模式及后果分析", PpapDocumentType.PROCESS_FLOW_CHART, (6, 7), 7, 1, "NG"),
-        ("过程流程图", PpapDocumentType.PROCESS_SPECIAL_CHARACTERISTIC_LIST, (9,), 9, 4, "PASS"),
+        ("控制计划", PpapDocumentType.PROCESS_FLOW_CHART, ("N03:6",), 10, "N03:2", "NG"),
+        ("控制计划", PpapDocumentType.PFMEA, ("N03:7", "N03:9"), 10, "N03:2", "NG"),
+        ("控制计划", PpapDocumentType.PROCESS_SPECIAL_CHARACTERISTIC_LIST, ("N03:8", "N03:10"), 10, "N03:2", "NG"),
+        ("潜在过程失效模式及后果分析", PpapDocumentType.PROCESS_FLOW_CHART, ("N02:6", "N02:7"), 7, "N02:1", "NG"),
+        ("过程流程图", PpapDocumentType.PROCESS_SPECIAL_CHARACTERISTIC_LIST, ("N05:9",), 9, "N05:4", "PASS"),
     ],
     ids=["plan-flow", "plan-pfmea", "plan-characteristics", "pfmea-flow", "flow-characteristics"],
 )
@@ -244,22 +253,23 @@ def test_reference_read_failures_are_preserved_across_direct_loader_consumers(
         return ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted), str(auxiliary)])
 
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
+    leaf = {"控制计划": "nio/N03", "潜在过程失效模式及后果分析": "nio/N02", "过程流程图": "nio/N05"}[document_type]
     rules = RuleInput(
         rule_id="confirmed-rules",
         type=document_type,
-        rules=[{"id": str(index), "category": "local_excel_check", "rule_to_check": f"规则 {index}"} for index in range(1, rule_count + 1)],
+        rules=leaf_rules("蔚来", leaf.split("/")[1])["rules"],
     )
 
-    leaf = {"控制计划": "nio/N03", "潜在过程失效模式及后果分析": "nio/N02", "过程流程图": "nio/N05"}[document_type]
     results = run_checks(AuditInput(audit_id="target", file_url=str(target)), rules, group, leaf=leaf)
 
     assert len(results) == rule_count
     expected = "NG" if conversion_state in {"missing-columns", "not-provided"} else "ERR"
-    for rule_number in affected_rules:
-        assert results[rule_number - 1].status == expected
+    by_clause = {row.clause_id: row for row in results}
+    for clause_id in affected_rules:
+        assert by_clause[clause_id].status == expected
         if expected == "ERR":
-            assert "本轮冻结关联资料无法读取，不能完成本项核对。" in results[rule_number - 1].suggestions
-    assert results[independent_rule - 1].status == independent_status
+            assert "本轮冻结关联资料无法读取，不能完成本项核对。" in by_clause[clause_id].suggestions
+    assert by_clause[independent_rule].status == independent_status
     assert all(str(source) not in row.suggestions and "private-converter-token" not in row.suggestions for row in results)
     assert set(seen_sources) == (set() if conversion_state == "not-provided" else {str(source)})
     assert all(not path.exists() for path in converted_paths)

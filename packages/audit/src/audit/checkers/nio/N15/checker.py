@@ -1,8 +1,30 @@
-"""NIO N15 runs the nio reader implementation for each bound clause."""
+"""NIO N15 项目问题清单: each clause reads the 项目问题清单汇总 sheet and returns a proof over located cells."""
 
-from audit.checker_lib.agents import AgentAudit
-from resources import RESOURCE
+from audit.checker_lib.nio.proof_shard_d import issue_actions, issue_closure, issue_header, issue_risk
+from audit.clauses import PreparedProof, clause
+from audit.contracts import GroupContextInput
+from audit.proofs import ClauseProof
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from documents.original import Original
+
+Result = ClauseProof | PreparedProof
 
 
-def create_audit(audit_file, rule, group_context=None):
-    return AgentAudit(audit_file, rule, group_context, resource=RESOURCE)
+@clause("N15:1", formats=STANDARD_TABLE_FORMATS)
+def header_fields_filled(doc: Original, batch: GroupContextInput) -> Result:
+    return issue_header(doc, batch, "N15:1")
+
+
+@clause("N15:2", formats=STANDARD_TABLE_FORMATS)
+def open_status_has_issue_description(doc: Original, batch: GroupContextInput) -> Result:
+    return issue_closure(doc, batch, "N15:2")
+
+
+@clause("N15:3", formats=STANDARD_TABLE_FORMATS)
+def corrective_actions_complete_and_current(doc: Original, batch: GroupContextInput) -> Result:
+    return issue_actions(doc, batch, "N15:3")
+
+
+@clause("N15:4", formats=STANDARD_TABLE_FORMATS)
+def risk_classification_is_yes_or_no(doc: Original, batch: GroupContextInput) -> Result:
+    return issue_risk(doc, batch, "N15:4")

@@ -124,7 +124,7 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
             if source not in sources:
                 sources.append(source)
         unread = missing_fields and has_unread_content(data, unread_visual=has_word_headers_or_media(doc.path))
-        body_scope = (evidence_source(doc.file_version_id, {"kind": "file_version", "part": "word/document.xml"}, "已检查正文及表格中的标签"),) if missing_fields and not unread else ()
+        body_scope = (evidence_source(doc.file_version_id, {"kind": "file_version", "part": "word/document.xml"}, ""),) if missing_fields and not unread else ()
         return FormLabels(tuple(sources), tuple(missing_fields), "unknown" if unread else None, True, None, searched=body_scope)
 
     scope = ClauseScope()
@@ -144,7 +144,7 @@ def form_labels(doc: Original, title: str, labels: tuple[str, ...], *, layout: P
             else:
                 # Native Excel uses a sparse cell iterator; a large empty gap does not require walking the rectangle.
                 region = {"kind": "xlsx_range", "sheet": sheet.title, "start": "A1", "end": ref(last_row, last_column)}
-                searched.append(evidence_source(doc.file_version_id, region, "已检查报告标题和签署区栏目"))
+                searched.append(evidence_source(doc.file_version_id, region, ""))
             block: dict[str, EvidenceSource] = {}
             sheet_title = None
             active_row = None
