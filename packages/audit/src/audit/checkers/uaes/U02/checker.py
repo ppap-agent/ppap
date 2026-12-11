@@ -7,7 +7,7 @@ from audit.checker_lib.uaes.visual import read_visual_fields
 from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, clause
 from audit.contracts import EvidenceSource, GroupContextInput
 from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
-from audit.tools.audit_diagnostics import visual_witnesses
+from audit.tools.audit_diagnostics import visual_field_defect, visual_witnesses
 from audit.tools.locate import form_labels
 from audit.tools.read import FormInputError
 from documents.original import Original
@@ -93,11 +93,21 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
 
     checks = [*((f"sign_{index}", name, "签字") for index, name in enumerate(SIGNERS)), ("supplier_seal", "供应商", "供应商有效印章")]
     outcomes: list[Violated | Undetermined | Met] = []
+    shared_area = reading.sources if not reading.observations and len(reading.sources) == 1 else ()
     for key, role, mark in checks:
         state = reading.state(key)
         if state == "absent":
             quote = _SEAL_QUOTE if key == "supplier_seal" else _SIGNOFF_QUOTE
-            outcomes.append(_defect(key, f"“{role}”区域有{mark}", f"“{role}”区域没有{mark}", quote, visual_witnesses(reading, key, False), reading.sources))
+            outcomes.append(
+                visual_field_defect(
+                    point_id=key,
+                    requirement=f"“{role}”区域有{mark}",
+                    observation=f"“{role}”区域没有{mark}",
+                    rule_quote=quote,
+                    witnesses=visual_witnesses(reading, key, False) or shared_area,
+                    fallback=reading.sources,
+                )
+            )
         elif state != "present":
             outcomes.append(_gap(key, f"“{role}”区域的{mark}", "尚未能从原件核实，需人工复核", reading.sources))
     if not outcomes:

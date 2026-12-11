@@ -4,13 +4,11 @@ from pathlib import Path
 
 import fitz
 import pytest
-from audit.checker_core import ProofChecker
+from audit.checker_core import ProofChecker, proof_text_reader
 from audit.checkers.uaes.U10.checker import required_mark_and_agreement
 from audit.contracts import AuditInput, GroupContextInput
-from audit.evidence import resolve
 from audit.presets import preset_rule
 from audit.proofs import ClauseProof, ConflictDefect, NotApplicable, ScopeDefect, UnreadGap
-from documents.original import Original
 from docx import Document
 from openpyxl import Workbook
 
@@ -23,12 +21,7 @@ def verified(result, target, **peers):
     rule_text = next(clause.text for clause in preset_rule("UAES", "U10").clauses if clause.id == result.clause_id)
 
     originals = {target.name: target, **peers}
-
-    def original_text(version, locator):
-        observed = resolve(Original(version, originals[version]).snapshot, locator)
-        return "\n".join(observed.values) if observed.known else None
-
-    checked = ProofChecker.verify_clause_proof(proof, target_version=target.name, allowed_versions={target.name, *peers}, rule_text=rule_text, text_reader=original_text)
+    checked = ProofChecker.verify_clause_proof(proof, target_version=target.name, allowed_versions={target.name, *peers}, rule_text=rule_text, text_reader=proof_text_reader(originals))
     assert checked.ok, checked.errors
     return proof
 

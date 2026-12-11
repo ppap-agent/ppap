@@ -12,8 +12,8 @@ from typing import Any
 
 import fitz
 import pytest
-from agent.execution.audit_runtime import _proof_text_reader
 from audit.checker_core import ProofChecker
+from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.checker_lib.li.proof_shard_b import frozen_rule
 from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules

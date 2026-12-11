@@ -110,7 +110,8 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         content_passed = not defective and not regions.unread
 
     if content_failed:
-        # A proved content failure ends the clause; the sign-off is not read, so the points do not cover it.
+        # A proved content failure ends the clause; record the remaining unchecked requirement as a gap so completeness stays False.
+        outcomes.append(_gap("remaining-requirements", "本条其余要求", "追溯表内容存在缺项，其余要求待内容补齐后复验", tuple(reads.sources)))
         return finish()
 
     # First locate marks in the whole original, then establish that each belongs to the required role.

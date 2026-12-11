@@ -1,6 +1,7 @@
 """初始过程能力研究。"""
 
 from decimal import Decimal
+from typing import Any
 
 from audit.checker_lib.nio.proof_shard_a import (
     CAPACITY_ALIASES,
@@ -26,7 +27,6 @@ from audit.proofs import ClauseProof, is_blank_token
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from audit.tools.compare import compact
-from audit.tools.layout_extractors import FieldBindSpec
 from documents.original import Original
 
 _MIN_CPK = Decimal("1.33")
@@ -83,38 +83,70 @@ def _stage(evidence: ClauseEvidence, field: str) -> None:
 
 def _charts(evidence: ClauseEvidence) -> None:
     carrier = evidence.carrier
+    scan_rows, scan_cols = 200, 60
     for chart in CAPACITY_CHARTS:
         sheets, scope = carrier.select_sheets(include=(chart,))
         if not sheets:
             evidence.missing(chart, f"缺少“{chart}”工作表", scope.searched_sources, labels=(chart,))
             continue
-        searched = tuple(region(carrier, sheet, 1, 1, min(80, sheet.max_row), min(40, sheet.max_column)) for sheet in sheets)
-        for sheet in sheets:
-            short_term = "短期过程能力"
-            facts, _ = carrier.bind_fields(sheet, {short_term: FieldBindSpec((short_term,), directions=())}, max_rows=80, max_cols=40)
-            marker = facts[short_term]
-            if isinstance(marker, Read):
-                evidence.met(marker.source)
-                break
-        else:
-            evidence.missing(f"{chart}的短期过程能力", "控制图中未找到“短期过程能力”字段", searched, labels=("短期过程能力",))
+        searched = tuple(region(carrier, sheet, 1, 1, min(scan_rows, max(1, sheet.max_row or 1)), min(scan_cols, max(1, sheet.max_column or 1))) for sheet in sheets)
+        truncated = any((sheet.max_row or 0) > scan_rows or (sheet.max_column or 0) > scan_cols for sheet in sheets)
 
+        matched_block: tuple[Any, int, int, Any] | None = None
         for sheet in sheets:
-            position = next(label_cells(sheet, lambda raw: compact(raw) == "cpk", max_rows=80, max_cols=40), None)
-            if position is None:
+            marker_pos = next(label_cells(sheet, lambda raw: "短期过程能力" in compact(raw), max_rows=scan_rows, max_cols=scan_cols), None)
+            if marker_pos is None:
                 continue
-            row, _, _, last_col = merge_bounds(sheet, *position)
-            candidates = (read_cell(carrier, sheet, row, col, inherit_merge=True) for col in range(last_col + 1, min(last_col + 6, sheet.max_column) + 1))
-            fact = next((value for value in candidates if isinstance(value, Unread) or not is_blank_token(value.raw, blank_tokens=WORKBOOK_BLANKS)), None)
-            if fact is None:
-                label = read_cell(carrier, sheet, *position)
-                if isinstance(label, Read):
-                    evidence.fail(f"{chart} Cpk", "短期过程能力Cpk应为大于1.33的数值", "Cpk字段右侧未填写数值", (label.source,))
-            else:
-                _cpk(evidence, f"{chart} Cpk", fact, allow_na=False)
+            marker_fact = read_cell(carrier, sheet, *marker_pos)
+            if isinstance(marker_fact, Unread):
+                evidence.unread(f"{chart}的短期过程能力", marker_fact)
+                matched_block = (sheet, marker_pos[0], marker_pos[1], marker_fact)
+                break
+            evidence.met(marker_fact.source)
+            matched_block = (sheet, marker_pos[0], marker_pos[1], marker_fact)
             break
+        if matched_block is None:
+            if truncated:
+                evidence.gap(f"{chart}的短期过程能力", f"工作表超出扫描范围（{scan_rows}行×{scan_cols}列），尚未确认“短期过程能力”及Cpk", searched)
+            else:
+                evidence.missing(f"{chart}的短期过程能力", "控制图中未找到“短期过程能力”字段", searched, labels=("短期过程能力",))
+            continue
+
+        block_sheet, m_row, m_col, marker_fact = matched_block
+        if isinstance(marker_fact, Unread):
+            continue
+        col_min = max(1, m_col - 4)
+        col_max = min(block_sheet.max_column or 1, scan_cols, m_col + 15)
+        row_max = min(block_sheet.max_row or 1, scan_rows, m_row + 20)
+        cpk_pos: tuple[int, int] | None = None
+        for r in range(m_row, row_max + 1):
+            if r > m_row and any("长期过程能力" in compact(block_sheet.cell(r, c).value) for c in range(col_min, col_max + 1)):
+                break
+            for c in range(col_min, col_max + 1):
+                if compact(block_sheet.cell(r, c).value) == "cpk":
+                    cpk_pos = (r, c)
+                    break
+            if cpk_pos is not None:
+                break
+
+        if cpk_pos is None:
+            if (block_sheet.max_row or 0) > scan_rows and m_row + 20 > scan_rows or (block_sheet.max_column or 0) > scan_cols and m_col + 15 > scan_cols:
+                evidence.gap(f"{chart}的Cpk", "短期过程能力区域靠近扫描边界，尚未完整核实Cpk字段", (marker_fact.source,))
+            else:
+                evidence.missing(f"{chart}的Cpk", "短期过程能力区域未找到Cpk字段", (marker_fact.source,), labels=("Cpk",))
+            continue
+
+        row, _, _, last_col = merge_bounds(block_sheet, *cpk_pos)
+        candidates = (read_cell(carrier, block_sheet, row, col, inherit_merge=True) for col in range(last_col + 1, min(last_col + 6, block_sheet.max_column) + 1))
+        fact = next((value for value in candidates if isinstance(value, Unread) or not is_blank_token(value.raw, blank_tokens=WORKBOOK_BLANKS)), None)
+        if fact is None:
+            label = read_cell(carrier, block_sheet, *cpk_pos)
+            if isinstance(label, Read):
+                evidence.fail(f"{chart} Cpk", "短期过程能力Cpk应为大于1.33的数值", "Cpk字段右侧未填写数值", (label.source,))
+            else:
+                evidence.unread(f"{chart} Cpk", label)
         else:
-            evidence.missing(f"{chart}的Cpk", "控制图中未找到Cpk字段", searched, labels=("Cpk",))
+            _cpk(evidence, f"{chart} Cpk", fact, allow_na=False)
 
 
 @clause("N10:1", formats=STANDARD_TABLE_FORMATS)

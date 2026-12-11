@@ -98,9 +98,11 @@ def test_one_empty_area_is_distinct_from_a_local_blank_or_a_placeholder(original
     assert all(text in result.suggestions for text in ("区域整块缺失1处（致命）", "局部空洞1处（主要）", "填占位词："))
     assert any(s.excerpt == "TBD" for s in result.evidence.sources)
     points = verified(result, path).proof_points()
-    (placeholder,) = [point for point in points if point.point_id.startswith("placeholder:")]
+    defects = [point for point in points if isinstance(point, ScopeDefect)]
+    (placeholder,) = [point for point in defects if point.point_id.startswith("placeholder:")]
     assert isinstance(placeholder, ScopeDefect) and placeholder.sources[0].excerpt == "TBD"
-    assert {point.point_id.split(":")[0] for point in points} == {"region", "hole", "placeholder"}
+    assert {point.point_id.split(":")[0] for point in defects} == {"region", "hole", "placeholder"}
+    assert [point.point_id for point in points if isinstance(point, UnreadGap)] == ["remaining-requirements"]
     # Proved content failures end the clause: the sign-off is not read, so no sign-off point is claimed.
     assert not read and "签" not in result.suggestions and not any(point.point_id.startswith("supplier:") for point in points)
     assert all(s.file_version_id.startswith("追溯.") for s in result.evidence.sources)
@@ -123,10 +125,12 @@ def test_signature_evidence_alone_cannot_prove_area_content(original, signed):
     result = clause_1(path)
     assert result.status == "NG" and "未见区域标题5处" in result.suggestions and "致命" not in result.suggestions
     points = verified(result, path).proof_points()
+    defects = [p for p in points if isinstance(p, ScopeDefect)]
     # An untitled area's content was never inspected; it is asked to be set up under its name, not to be filled.
-    assert not any("只有标题、列头" in p.requirement for p in points)
-    assert len(points) == 5 and all(isinstance(p, ScopeDefect) and p.sources for p in points)
-    assert "表内有“基本信息”区域，并填写实质内容" in {p.requirement for p in points}
+    assert not any("只有标题、列头" in p.requirement for p in defects)
+    assert len(defects) == 5 and all(p.sources for p in defects)
+    assert "表内有“基本信息”区域，并填写实质内容" in {p.requirement for p in defects}
+    assert [p.point_id for p in points if isinstance(p, UnreadGap)] == ["remaining-requirements"]
 
 
 def test_an_empty_area_points_at_its_cells_in_both_formats(original, signed):

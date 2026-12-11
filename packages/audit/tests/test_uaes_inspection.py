@@ -2,8 +2,8 @@
 
 import fitz
 import pytest
-from agent.execution.audit_runtime import _proof_text_reader
 from audit.checker_core import ProofChecker
+from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.checkers.uaes.U01.checker import clause_1, clause_2, clause_3, clause_4
 from audit.contracts import AuditInput, GroupContextInput
 from audit.presets import customer_presets

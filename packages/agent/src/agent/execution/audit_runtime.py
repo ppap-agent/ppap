@@ -19,22 +19,19 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 from types import MappingProxyType, ModuleType
 from typing import Any
 from uuid import uuid4
 
-from audit.checker_core import ExecutionSnapshot, FrozenTarget, checker_digest, clause_ids, validate_results
+from audit.checker_core import ExecutionSnapshot, FrozenTarget, checker_digest, clause_ids, proof_text_reader, validate_results
 from audit.clauses import Clause
 from audit.contracts import AuditInput, AuditResultItem, EvidenceDiagnostic, EvidenceSource, ExecutionDiagnostic, GroupContextInput, RuleInput, UnavailableSourceError, proof_result_fields
 from audit.engine.rule_engine.context import ReadAbort
 from audit.engine.runtime import bind_clause_deadline, bind_runtime
-from audit.evidence import resolve
-from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfBlock, PdfCell, PdfPage
+from audit.models import FileSpan, PdfBlock, PdfCell, PdfPage
 from audit.proofs import ClauseProof, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated
 from documents.original import Original
-from documents.table.address import col_number
 
 from agent.execution.checker_runtime import CheckerRuntime
 
@@ -187,64 +184,7 @@ def _page_locator(source: EvidenceSource, paths: Mapping[str, Path], pages: dict
     return 0 <= (0 if left is None else left) < (width if right is None else right) <= width and 0 <= (0 if top is None else top) < (height if bottom is None else bottom) <= height
 
 
-def _proof_text_reader(paths: Mapping[str, Path]) -> Callable[[str, Locator], str | None]:
-    import fitz
-
-    @cache
-    def structure(version: str) -> dict[str, Any] | None:
-        path = paths.get(version)
-        if path is not None:
-            try:
-                return Original(version, path).snapshot
-            except Exception:
-                # An unavailable original cannot verify a structural citation.
-                return None
-        return None
-
-    def _coord(address: str) -> tuple[int, int]:
-        letters = "".join(ch for ch in address if ch.isalpha())
-        digits = address[len(letters) :]
-        return int(digits), col_number(letters)
-
-    def read(version: str, locator: Locator) -> str | None:
-        original = structure(version)
-        if original is None:
-            return None
-        if isinstance(locator, PdfPage):
-            pages = original.get("pages", [])
-            if locator.page > len(pages):
-                return None
-            if locator.region is None:
-                return pages[locator.page - 1]["text"]
-            with fitz.open(paths[version]) as document:
-                page = document[locator.page - 1]
-                page.set_rotation(0)
-                left, top, right, bottom = locator.region
-                rect = fitz.Rect(0 if left is None else left, 0 if top is None else top, page.rect.width if right is None else right, page.rect.height if bottom is None else bottom)
-                if rect.is_empty or not page.rect.contains(rect):
-                    return None
-                return page.get_text(clip=rect)
-        if isinstance(locator, (ExcelCell, ExcelRange)) and original["source"]["format"] in {".xlsx", ".xlsm", ".xls"}:
-            tables = [table for table in original.get("tables", []) if table["id"] == locator.sheet]
-            if len(tables) != 1:
-                return None
-            table = tables[0]
-            max_rows, max_cols = max(1, int(table["rows"])), max(1, int(table["cols"]))
-            if isinstance(locator, ExcelCell):
-                row, col = _coord(locator.cell)
-                if (row > table["rows"] or col > table["cols"]) and row <= max_rows + 1 and col <= max_cols + 1:
-                    if any(visual.get("placement") == "sheet" for visual in table.get("visual_evidence", ())):
-                        return None
-                    return ""
-            else:
-                r1, c1 = _coord(locator.start)
-                r2, c2 = _coord(locator.end)
-                if r1 <= r2 <= max_rows and c1 <= c2 <= max_cols and (r2 - r1 + 1) * (c2 - c1 + 1) > 4096:
-                    return "\0"
-        observed = resolve(original, locator)
-        return "\n".join(observed.values) if observed.known else None
-
-    return read
+_proof_text_reader = proof_text_reader
 
 
 def _evidence_references(result: AuditResultItem, target_id: str, paths: Mapping[str, Path] | None = None, pages: dict[str, list[tuple[float, float]]] | None = None) -> dict[str, Any]:

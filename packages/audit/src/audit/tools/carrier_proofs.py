@@ -36,6 +36,7 @@ from documents.word import (
 from openpyxl import Workbook, load_workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.checker_core import _contains_excerpt
 from audit.clauses import PreparedProof, UnreadableOriginal, quote_clause
 from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.engine.runtime import get_runtime
@@ -303,9 +304,12 @@ class CarrierWorkbook:
             if tables:
                 sheet_name = str(tables[0]["id"])
                 loc = ExcelCell(sheet=sheet_name, cell="A1")
-                obs = resolve(snap, loc)
-                text = ("\n".join(obs.values) if obs.known else "")[:500]
-                return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=loc, excerpt=text)
+                try:
+                    obs = resolve(snap, loc)
+                except ValueError:
+                    obs = None
+                if obs is not None and obs.known:
+                    return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=loc, excerpt="\n".join(obs.values)[:500])
         elif self.source_format == "pdf":
             pages = snap.get("pages") or ()
             if pages:
@@ -317,7 +321,55 @@ class CarrierWorkbook:
             return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan(part="word/document.xml"))
         return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan())
 
-    def translate_source(self, source: EvidenceSource) -> EvidenceSource:
+    @staticmethod
+    def _match_interleaved_pdf_prose(raw_excerpt: str, page_text: str, page_loc: PdfPage) -> str | None:
+        if "\n" not in raw_excerpt or len(raw_excerpt) < 24 or not re.search(r"[\u4e00-\u9fff]", raw_excerpt):
+            return None
+        spans = [(m.start(), m.end(), m.group(0)) for m in re.finditer(r"\S+", raw_excerpt)]
+        if len(spans) < 2 or len(spans) > 80:
+            return None
+        total_chars = sum(len(token) for _, _, token in spans)
+        matched_chars = sum(len(token) for _, _, token in spans if _contains_excerpt(token, page_text, page_loc))
+        if total_chars == 0 or matched_chars / total_chars < 0.85:
+            return None
+        best = ""
+        best_compact_len = 0
+        count = len(spans)
+        for start_idx in range(count):
+            for end_idx in range(count - 1, start_idx - 1, -1):
+                candidate = raw_excerpt[spans[start_idx][0] : spans[end_idx][1]]
+                compact_len = len(re.sub(r"\s+", "", candidate))
+                if compact_len <= best_compact_len or compact_len < 8:
+                    break
+                if re.search(r"[\u4e00-\u9fff]", candidate) and _contains_excerpt(candidate, page_text, page_loc):
+                    best = candidate
+                    best_compact_len = compact_len
+                    break
+        return best or None
+
+    @staticmethod
+    def _pdf_excerpt_candidates(raw_excerpt: str) -> list[str]:
+        candidates = [raw_excerpt]
+        if hit := re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})(?:\s+00:00:00)?", raw_excerpt):
+            y, mm, dd = hit.groups()
+            m_int, d_int = int(mm), int(dd)
+            for alt in (f"{y}-{mm}-{dd}", f"{y}/{mm}/{dd}", f"{y}.{mm}.{dd}", f"{y}-{m_int}-{d_int}", f"{y}/{m_int}/{d_int}", f"{y}.{m_int}.{d_int}", f"{y}年{m_int}月{d_int}日", f"{y}年{mm}月{dd}日"):
+                if alt not in candidates:
+                    candidates.append(alt)
+        elif re.fullmatch(r"[+-]?\d+(?:\.\d+)?", raw_excerpt):
+            try:
+                dec = Decimal(raw_excerpt)
+            except Exception:
+                dec = None
+            if dec is not None and dec.is_finite():
+                if dec == dec.to_integral_value() and abs(dec) >= 1000:
+                    candidates.append(f"{int(dec):,}")
+                if Decimal(0) < abs(dec) <= Decimal(1):
+                    pct = format((dec * 100).normalize(), "f")
+                    candidates.append(f"{pct}%")
+        return candidates
+
+    def try_translate_source(self, source: EvidenceSource) -> EvidenceSource | None:
         if source.file_version_id != self.file_version_id or source.kind != "structure":
             return source
         loc = source.locator
@@ -328,7 +380,7 @@ class CarrierWorkbook:
             table = tables.get(loc.sheet) if isinstance(loc, (ExcelCell, ExcelRange)) else None
             if isinstance(loc, ExcelRange):
                 if table is None:
-                    return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan())
+                    return None
                 max_r, max_c = max(1, int(table["rows"])), max(1, int(table["cols"]))
                 r1, c1 = _coord_to_row_col(loc.start)
                 r2, c2 = _coord_to_row_col(loc.end)
@@ -352,7 +404,7 @@ class CarrierWorkbook:
                 return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=clamped, excerpt="")
             if isinstance(loc, ExcelCell):
                 if table is None:
-                    return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan(), excerpt=source.excerpt[:500])
+                    return None
                 try:
                     obs = resolve(snap, loc)
                 except ValueError:
@@ -364,7 +416,9 @@ class CarrierWorkbook:
                 has_sheet_visual = any(v.get("placement") == "sheet" for v in table.get("visual_evidence", ()))
                 if obs is None and (r > table["rows"] or c > table["cols"]) and r <= max_r + 1 and c <= max_c + 1 and not has_sheet_visual and not source.excerpt.strip():
                     return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=loc, excerpt="")
-                return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan(), excerpt=source.excerpt[:500])
+                return None
+            if isinstance(loc, FileSpan):
+                return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=loc, excerpt="")
             return source
 
         if self.source_format == "docx":
@@ -388,24 +442,48 @@ class CarrierWorkbook:
                     obs = None
                 if obs is not None and obs.known:
                     return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=loc, excerpt="\n".join(obs.values)[:500])
-            return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan(part="word/document.xml"))
+            if isinstance(loc, (ExcelRange, FileSpan)) and not source.excerpt.strip():
+                return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan(part="word/document.xml"))
+            return None
 
         if self.source_format == "pdf":
             pages = snap.get("pages") or ()
             raw_excerpt = source.excerpt.strip()
-            if isinstance(loc, ExcelRange) or not raw_excerpt:
+            if (isinstance(loc, ExcelRange) and not raw_excerpt) or not raw_excerpt:
                 for idx, page in enumerate(pages, 1):
                     if str(page.get("text") or "").strip():
                         return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=PdfPage(page=idx), excerpt="")
                 return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan())
-            needle = "".join(raw_excerpt.split())
+            candidates = self._pdf_excerpt_candidates(raw_excerpt)
             for idx, page in enumerate(pages, 1):
                 page_text = str(page.get("text") or "")
-                if needle and needle in "".join(page_text.split()):
-                    return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=PdfPage(page=idx), excerpt=raw_excerpt[:500])
-            return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan(), excerpt=raw_excerpt[:500])
+                page_loc = PdfPage(page=idx)
+                for candidate in candidates:
+                    if candidate and _contains_excerpt(candidate, page_text, page_loc):
+                        return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=page_loc, excerpt=candidate[:500])
+                if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", raw_excerpt):
+                    try:
+                        expected_dec = Decimal(raw_excerpt)
+                    except Exception:
+                        expected_dec = None
+                    if expected_dec is not None:
+                        for token in re.findall(r"[+-]?\d[\d,]*(?:\.\d+)?", page_text):
+                            try:
+                                if Decimal(token.replace(",", "")) == expected_dec and _contains_excerpt(token, page_text, page_loc):
+                                    return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=page_loc, excerpt=token[:500])
+                            except Exception:
+                                continue
+                if prose_excerpt := self._match_interleaved_pdf_prose(raw_excerpt, page_text, page_loc):
+                    return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=page_loc, excerpt=prose_excerpt[:500])
+            return None
 
-        return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan(), excerpt=source.excerpt[:500])
+        return None
+
+    def translate_source(self, source: EvidenceSource) -> EvidenceSource:
+        if source.file_version_id != self.file_version_id or source.kind != "structure":
+            return source
+        matched = self.try_translate_source(source)
+        return matched if matched is not None else self.fallback_source()
 
     def translate_scope(self, scope: ReadScope) -> ReadScope:
         unread = tuple(gap.model_copy(update={"sources": tuple(dict.fromkeys(self.translate_source(s) for s in gap.sources))}) for gap in scope.unread)
@@ -414,6 +492,12 @@ class CarrierWorkbook:
 
     def translate_fact(self, fact: RawFact[_T]) -> RawFact[_T]:
         if isinstance(fact, Read):
+            if self.source_format in {"pdf", "docx"} and fact.raw is not None and str(fact.raw).strip():
+                matched = self.try_translate_source(fact.source)
+                if matched is None:
+                    return Unread("转换单元格内容未能在原件定位核实，需人工复核", self.fallback_source())
+                label = self.translate_source(fact.label_source) if fact.label_source is not None else None
+                return Read(fact.raw, matched, label)
             label = self.translate_source(fact.label_source) if fact.label_source is not None else None
             return Read(fact.raw, self.translate_source(fact.source), label)
         if isinstance(fact, Unread):
@@ -462,7 +546,21 @@ class CarrierWorkbook:
             max_cols=max_cols,
             uncomputed=self.uncomputed,
         )
-        return {role: self.translate_fact(fact) for role, fact in facts.items()}, self.translate_scope(scope)
+        translated_facts = {role: self.translate_fact(fact) for role, fact in facts.items()}
+        translated_scope = self.translate_scope(scope)
+        degraded = [
+            UnreadGap(
+                point_id=f"{sheet.title}!{role}",
+                scope_label=f"字段“{role}”",
+                reason=new_fact.reason,
+                sources=(new_fact.source,) if new_fact.source is not None else (),
+            )
+            for role, old_fact in facts.items()
+            if isinstance(old_fact, Read) and isinstance((new_fact := translated_facts[role]), Unread)
+        ]
+        if degraded:
+            translated_scope = translated_scope.model_copy(update={"checked": max(0, translated_scope.checked - len(degraded)), "unread": (*translated_scope.unread, *degraded)})
+        return translated_facts, translated_scope
 
     def scan_detail_rows(
         self,
@@ -498,16 +596,33 @@ class CarrierWorkbook:
             empty_basis=empty_basis,
             uncomputed=self.uncomputed,
         )
-        translated_rows = tuple(
-            DetailRow(
-                row.row_index,
-                {role: self.translate_fact(fact) for role, fact in row.fields.items()},
-                {role: (unit, self.translate_source(src)) for role, (unit, src) in row.units.items()},
+        translated_rows_list: list[DetailRow] = []
+        row_gaps: list[UnreadGap] = []
+        for row in rows:
+            had_unread = any(isinstance(fact, Unread) for fact in row.fields.values())
+            new_fields = {role: self.translate_fact(fact) for role, fact in row.fields.items()}
+            new_unreads = [fact for fact in new_fields.values() if isinstance(fact, Unread)]
+            if not had_unread and new_unreads:
+                row_gaps.append(
+                    UnreadGap(
+                        point_id=f"{sheet.title}!R{row.row_index}",
+                        scope_label=f"第{row.row_index}行",
+                        reason="；".join(dict.fromkeys(fact.reason for fact in new_unreads)),
+                        sources=tuple(dict.fromkeys(fact.source for fact in new_unreads if fact.source is not None)),
+                    )
+                )
+            translated_rows_list.append(
+                DetailRow(
+                    row.row_index,
+                    new_fields,
+                    {role: (unit, self.translate_source(src)) for role, (unit, src) in row.units.items()},
+                )
             )
-            for row in rows
-        )
         translated_headers = {role: self.translate_source(src) for role, src in headers.items()}
-        return translated_rows, translated_headers, self.translate_scope(scope)
+        translated_scope = self.translate_scope(scope)
+        if row_gaps:
+            translated_scope = translated_scope.model_copy(update={"checked": max(0, translated_scope.checked - len(row_gaps)), "unread": (*translated_scope.unread, *row_gaps)})
+        return tuple(translated_rows_list), translated_headers, translated_scope
 
     def observe_checkbox(
         self,

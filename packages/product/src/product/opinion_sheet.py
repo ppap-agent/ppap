@@ -385,14 +385,22 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
             if outcome in {"ERR", "running"}:
                 failed.append(round.item(fid, actions=[basis.check()], bases=[basis]))
                 continue
-            questions = [question for question in _semantic(check).get("fact_questions") or () if isinstance(question, dict)]
+            semantic = _semantic(check)
+            questions = [question for question in semantic.get("fact_questions") or () if isinstance(question, dict)]
             prompts = [_clean(question.get("prompt")) for question in questions]
-            # An NG clause's questions are what the checker leaves to the SQE beside its verdict: asked, nothing else. A
-            # clause settled NG by answered facts was asked already; its questions are not asked again.
-            machine_ng = outcome == "NG" and (check.get("finding") or {}).get("status") == "NG"
-            if outcome not in {"UNABLE", "uncovered"} and not (machine_ng and any(prompts)):
-                continue
             actions = list(check.get("diagnostic_actions", ()))
+            gaps = [
+                action
+                for action in actions
+                if action.get("action_kind") in {"reread", "clarify", "blocked"}
+                and action.get("kind") not in {"diagnostic_unavailable", "execution_failed"}
+                and not (action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and _owner(owners, action) is not None)
+            ]
+            # An NG clause's questions or open evidence/rule gaps are what the checker leaves to the SQE beside its
+            # supplier items. A clause settled NG by answered facts was asked already; its questions are not asked again.
+            machine_ng = outcome == "NG" and (check.get("finding") or {}).get("status") == "NG"
+            if outcome not in {"UNABLE", "uncovered"} and not (machine_ng and (any(prompts) or bool(gaps))):
+                continue
             waits = [owner for action in actions if action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and (owner := _owner(owners, action))]
             if outcome != "NG" and actions and len(waits) == len(actions):
                 # A resolved dependent is no second item: its prerequisite's item says it is checked again (docs/audit.md).
@@ -403,20 +411,18 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
             if not asking:
                 # What the checker could not decide says what to look at (reread, clarify, an unresolved prerequisite);
                 # without it, the clause alone.
-                gaps = [
-                    action
-                    for action in actions
-                    if action.get("action_kind") in {"reread", "clarify", "blocked"}
-                    and action.get("kind") not in {"diagnostic_unavailable", "execution_failed"}
-                    and not (action.get("action_kind") == "blocked" and action.get("dependency_resolved") is True and _owner(owners, action) is not None)
-                ]
                 row = round.item(fid, actions=[_clean(action["instruction"]) for action in gaps] or [basis.check()], bases=[basis])
                 sources = [source for action in gaps for source in action.get("sources", ())] or check.get("evidence", ())
                 customer.append(row.add("locations", round.places(fid, sources)).add("sites", round.sites(sources)))
                 continue
             # A question about the batch is a check of its own (asked once with every file asking it); the clause's
-            # other questions are one check of this file.
-            batch = [(question, prompt) for question, prompt in asking if question.get("merge_scope") == "batch"]
+            # other questions are one check of this file. Historical Schema v1 rows predate merge_scope and used batch:.
+            is_v2 = semantic.get("diagnostic_schema_version") == "2"
+            batch = [
+                (question, prompt)
+                for question, prompt in asking
+                if (question.get("merge_scope") == "batch" if ("merge_scope" in question or is_v2) else str(question.get("field", "")).startswith("batch:"))
+            ]
             own = [pair for pair in asking if pair not in batch]
             for part in [part for part in (batch, own) if part]:
                 row = round.item(fid, actions=[prompt for _question, prompt in part], bases=[basis])

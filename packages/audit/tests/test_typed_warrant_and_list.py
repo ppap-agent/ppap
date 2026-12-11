@@ -4,8 +4,8 @@ from pathlib import Path
 
 import fitz
 import pytest
-from agent.execution.audit_runtime import _proof_text_reader
 from audit.checker_core import ProofChecker
+from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.checkers.uaes.U12 import checker as scl
 from audit.checkers.uaes.U17 import checker as psw
 from audit.contracts import AuditInput, GroupContextInput

@@ -9,8 +9,8 @@ from pathlib import Path
 import docx
 import fitz
 import pytest
-from agent.execution.audit_runtime import _proof_text_reader
 from audit.checker_core import ProofChecker
+from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.clauses import PreparedProof, clause, clause_rule_text, quote_clause, rebind_clause
 from audit.contracts import AuditInput, GroupContextInput, RuleInput
 from audit.tools.audit_ir import Read
@@ -369,3 +369,83 @@ def test_related_carriers_supply_defect_equals_and_conflict_verify(tmp_path: Pat
     )
     assert checked.ok, checked.errors
     assert [p.kind for p in proof.proof_points()] == ["target_defect", "conflict_defect"]
+
+
+def test_unmapped_converted_pdf_cell_degrades_to_unread_without_filespan_excerpt(tmp_path, monkeypatch):
+    from audit.tools.audit_ir import Unread
+
+    pdf_path = tmp_path / "partial.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_text((36, 72), "材料产品及分供方清单 零件号 PART-001 单件重量")
+        doc.save(pdf_path)
+
+    converted_path = tmp_path / "converted.xlsx"
+    wb = Workbook()
+    wb.active.title = "材料产品及分供方清单"
+    wb.active.append(["零件号", "单件重量"])
+    wb.active.append(["PART-001", "HALLUCINATED-9.99"])
+    wb.save(converted_path)
+    wb.close()
+
+    monkeypatch.setattr(
+        "documents.conversion.pipeline.convert_pdf_to_excel_auto",
+        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted_path), strategy_used="mock_pdf", temp_files=[]),
+    )
+
+    with open_carrier_workbook(Original("pdf-target", pdf_path)) as carrier:
+        assert carrier.workbook is not None
+        rows, _, scope = carrier.scan_detail_rows(
+            carrier.workbook.active,
+            columns={"零件号": ColumnBindSpec(("零件号",)), "单件重量": ColumnBindSpec(("单件重量",))},
+            required_columns=("零件号", "单件重量"),
+        )
+        assert isinstance(rows[0].fields["零件号"], Read)
+        assert isinstance(rows[0].fields["单件重量"], Unread)
+        assert not scope.is_complete
+        assert all(not (s.locator.kind == "file_version" and s.excerpt) for gap in scope.unread for s in gap.sources)
+
+
+def test_interleaved_pdf_prose_maps_to_pdf_page_while_partial_fabrication_stays_unread(tmp_path, monkeypatch):
+    from audit.tools.audit_ir import Unread
+
+    pdf_path = tmp_path / "prose.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_htmlbox(
+            fitz.Rect(36, 36, 560, 400),
+            "<p>试验项目 试验要求 备注</p><p>与座椅靠背的间隙不应大于</p><p>头枕测试方案参考GB15083规定，要求头型的最大允许后移量X应\n小于82mm。</p>",
+        )
+        doc.save(pdf_path)
+
+    converted_path = tmp_path / "converted_prose.xlsx"
+    wb = Workbook()
+    wb.active.title = "试验要求栏"
+    wb.active.append(["试验要求", "备注"])
+    wb.active.append(
+        [
+            "头枕测试方案参考GB15083规定，要求头型的最大允许后移量X应 与座椅靠背的间隙不应大于\n小于82mm。",
+            "头枕测试方案参考GB15083规定\n完全不存在的捏造段落内容一二三四五六七八九十",
+        ]
+    )
+    wb.save(converted_path)
+    wb.close()
+
+    monkeypatch.setattr(
+        "documents.conversion.pipeline.convert_pdf_to_excel_auto",
+        lambda file_ref, *, enable_cache=True: ConversionArtifact(success=True, xlsx_path=str(converted_path), strategy_used="mock_pdf", temp_files=[]),
+    )
+
+    with open_carrier_workbook(Original("pdf-prose", pdf_path)) as carrier:
+        assert carrier.workbook is not None
+        rows, _, _ = carrier.scan_detail_rows(
+            carrier.workbook.active,
+            columns={"试验要求": ColumnBindSpec(("试验要求",)), "备注": ColumnBindSpec(("备注",))},
+            required_columns=("试验要求", "备注"),
+        )
+        req_fact = rows[0].fields["试验要求"]
+        note_fact = rows[0].fields["备注"]
+        assert isinstance(req_fact, Read)
+        assert req_fact.source.locator.kind == "pdf_page"
+        assert "头枕测试方案参考GB15083规定" in req_fact.source.excerpt
+        assert isinstance(note_fact, Unread)

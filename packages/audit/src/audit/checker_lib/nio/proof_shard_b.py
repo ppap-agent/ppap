@@ -497,6 +497,15 @@ class SheetView:
             unread = f"单元格{where}是尚无计算结果的公式"
         elif isinstance(value, str) and UNREADABLE in value:
             unread = f"单元格{where}机器转写看不清"
+        elif value is not None and text_of(value).strip() and self.carrier.source_format in {"pdf", "docx"}:
+            probe = EvidenceSource(
+                file_version_id=self.carrier.file_version_id,
+                kind="structure",
+                locator=ExcelCell(sheet=self.ws.title, cell=where),
+                excerpt=text_of(value)[:500],
+            )
+            if self.carrier.try_translate_source(probe) is None:
+                unread = f"单元格{where}转换文字未能在原件定位核实"
         return Cell(self, anchor_row, anchor_col, value, unread)
 
     def text(self, row: int, col: int) -> str:

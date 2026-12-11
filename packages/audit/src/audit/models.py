@@ -165,7 +165,7 @@ def coerce_locator(raw: Locator | Mapping[str, Any]) -> Locator:
         return ExcelCell(sheet=raw["sheet"], cell=raw["cell"])
     if kind == "xlsx_field":
         if not (address := raw.get("cell_range")):
-            return FileSpan()
+            return ExcelCell(sheet=raw["sheet"], cell="A1") if raw.get("sheet") else FileSpan()
         if ":" in address:
             start, end = address.split(":", 1)
             return ExcelRange(sheet=raw["sheet"], start=start, end=end)

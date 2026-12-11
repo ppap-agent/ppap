@@ -1124,3 +1124,63 @@ check_b = clause("B")(check_a)
     assert semantic["deep_review"]["decision"] == "rejected"
     assert semantic["deep_review"]["rejection"] == "conflict_requires_distinct_locations"
     assert semantic["proof_points"][0]["left_source"]["locator"] == {"kind": "xlsx_range", "sheet": "CP", "start": "B2", "end": "C2"}
+
+
+def test_v2_two_unread_gaps_out_of_bounds_blank_and_unrelated_overturn_are_rejected(tmp_path, monkeypatch):
+    # 1. Two independent UnreadGaps cannot be erased by a whole-clause PASS override.
+    two_gaps_code = """from audit.clauses import clause
+from audit.models import EvidenceSource, ExcelCell
+from audit.proofs import ClauseProof, Undetermined, UnreadGap
+
+@clause("A")
+def check_a(doc, batch):
+    w = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="A2"), excerpt="OP10")
+    return ClauseProof(
+        outcomes=(
+            Undetermined(gap=UnreadGap(point_id="sig", scope_label="签字", reason="未读", sources=(w,))),
+            Undetermined(gap=UnreadGap(point_id="date", scope_label="日期", reason="未读", sources=(w,))),
+        )
+    )
+
+check_b = clause("B")(check_a)
+""".encode()
+    snapshot, sources, spec, suite = build(checker_code=two_gaps_code, rule_a="须有签字和日期")
+    controlled_pi(monkeypatch, correct_first([met(cell_source("A2", "OP10"))], "仅核实签字"))
+    finding = by_clause(run(tmp_path, snapshot, dict(sources), spec, suite))[("file-a", "A")].model_dump()
+    assert finding["status"] == "UNABLE"
+    assert finding["locator"]["semantic"]["deep_review"]["rejection"] == "independent_points_require_scoped_review"
+
+    # 2. Fabricating a blank TargetDefect at F40 far outside the 2-row sheet is rejected.
+    snapshot2, sources2, spec2, suite2 = build(rule_a="工序代码必须填写")
+    oob_defect = target_defect("工序代码", cell_source("F40", ""), "", {"kind": "non_empty"}, "工序代码必须填写")
+    controlled_pi(monkeypatch, correct_first([{"kind": "violated", "defect": oob_defect}]))
+    oob_finding = by_clause(run(tmp_path, snapshot2, dict(sources2), spec2, suite2))[("file-a", "A")].model_dump()
+    assert oob_finding["status"] == "UNABLE"
+    assert oob_finding["locator"]["semantic"]["deep_review"]["rejection"] == "locator_not_in_original"
+
+    # 3. Overturning a single TargetDefect ("工序代码" at A3) by citing an unrelated column/header B2 ("★") is rejected.
+    single_defect_code = """from audit.clauses import clause
+from audit.models import EvidenceSource, ExcelCell
+from audit.proofs import ClauseProof, NonEmptyExpect, TargetDefect, Undetermined, UnreadGap, Violated
+
+@clause("A")
+def check_a(doc, batch):
+    if doc.file_version_id != "file-a":
+        return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id="gap", scope_label="original", reason="No evidence")),))
+    defect = TargetDefect(
+        point_id="station",
+        field="工序代码",
+        source=EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="CP", cell="A3"), excerpt=""),
+        actual="",
+        expect=NonEmptyExpect(),
+        rule_quote="工序代码必须填写",
+    )
+    return ClauseProof(outcomes=(Violated(defect=defect),))
+
+check_b = clause("B")(check_a)
+""".encode()
+    snapshot3, sources3, spec3, suite3 = build(checker_code=single_defect_code, rule_a="工序代码必须填写")
+    controlled_pi(monkeypatch, correct_first([met(cell_source("B2", "★"))], "引用无关列 B2"))
+    unrelated_finding = by_clause(run(tmp_path, snapshot3, dict(sources3), spec3, suite3))[("file-a", "A")].model_dump()
+    assert unrelated_finding["status"] == "NG"
+    assert unrelated_finding["locator"]["semantic"]["deep_review"]["rejection"] == "target_defect_unanswered"

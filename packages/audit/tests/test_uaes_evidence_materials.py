@@ -303,3 +303,16 @@ def test_trace_gap_is_a_located_scope_defect_naming_both_sides(tmp_path):
     (point,) = (point for point in proof.proof_points() if isinstance(point, ScopeDefect))
     assert result.status == "NG" and point.point_id.startswith("coverage:") and "电镀" in point.observation
     assert {source.file_version_id for source in point.sources} >= {"counterpart"}
+
+
+def test_u18_trace_content_failure_records_unchecked_signoff_gap(tmp_path):
+    from audit.checkers.uaes.U18.checker import clause_1
+    from audit.contracts import AuditInput, GroupContextInput
+    from audit.proofs import UnreadGap
+
+    # Content fails (missing required regions), so sign-off is not read; proof_points must carry an UnreadGap so completeness is False.
+    target = workbook(tmp_path / "trace.xlsx", "追溯表", [["标题", "零件可追溯性"]])
+    result = clause_1(target, GroupContextInput(by_audit_id={target.name: AuditInput(audit_id=target.name, file_url=str(target))}))
+    assert result.status == "NG"
+    assert result.proof is not None
+    assert any(isinstance(p, UnreadGap) and p.point_id == "remaining-requirements" for p in result.proof.proof_points())

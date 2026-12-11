@@ -2132,12 +2132,14 @@ def _check_11(read: PlanFacts) -> ClauseProof:
     for index, feature in enumerate(listed):
         label = f"{feature.place}“{feature.name} {feature.specification}”"
         requirement = _fold(feature.cpk)
-        if requirement in NO_CPK:
+        if (
+            requirement in NO_CPK
+            or requirement.startswith(("无", "不", "免", "非", "no"))
+            or any(word in requirement for word in ("不要求", "无需", "不需要", "不作", "不做", "无cpk", "免cpk", "notrequired", "none"))
+        ):
             continue
         if requirement not in {"是", "yes", "要求", "required", "√", "✓"} and "cpk" not in requirement and not re.fullmatch(r"[≥>]=?\d+(?:\.\d+)?", requirement):
             unopened.append(f"{label}的CPK检验要求“{feature.cpk}”无法确认")
-            continue
-        if any(word in requirement for word in ("不要求", "无需", "notrequired")):
             continue
         examined += 1
 

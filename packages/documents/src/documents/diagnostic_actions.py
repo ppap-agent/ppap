@@ -176,6 +176,13 @@ def _project_point(point: dict, evidence: list[dict], target: str, status: str, 
     return row
 
 
+def _v1_merge_scope(point: dict) -> str:
+    if "merge_scope" in point:
+        return str(point["merge_scope"])
+    # Historical Schema v1 persisted findings encoded batch obligations in point_id before merge_scope existed (INV-13).
+    return "batch" if str(point.get("point_id", "")).startswith("batch:") else "clause"
+
+
 def _obligation(point: dict, action: dict, target: str, clause: str) -> list[str]:
     """Identity is shared across channels; a locator or wording alone can't merge two obligations."""
     match action["action_kind"]:
@@ -186,7 +193,7 @@ def _obligation(point: dict, action: dict, target: str, clause: str) -> list[str
             return ["document", target, clause, point["point_id"]]
         case "complete_field":
             return ["missing_required_field", clause, point["field"], target, point["point_id"]]
-        case _ if point.get("merge_scope", "clause") in {"file", "batch"}:
+        case _ if _v1_merge_scope(point) in {"file", "batch"}:
             # A checker marks a point that is about the file or the batch, not about its clause (which part number the
             # files are): every clause comparing the same files states it alike, and it is one thing to fix in this file.
             return ["diagnostic", target, point["point_id"]]

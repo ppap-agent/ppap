@@ -99,12 +99,7 @@ class InBoundsExpect(Artifact):
         return self
 
     def is_violated_by(self, actual: str) -> bool:
-        amounts: tuple[Decimal | None, ...] = (bound_value(actual, self.unit),)
-        if self.unit == "%" and actual.strip().endswith("%"):
-            from audit.tools.read import decimal_value
-
-            amounts = (*amounts, decimal_value(actual))
-        return self.value in amounts and violates_bounds(self.value, self.lower, self.upper, self.lower_inclusive, self.upper_inclusive)
+        return bound_value(actual, self.unit) == self.value and violates_bounds(self.value, self.lower, self.upper, self.lower_inclusive, self.upper_inclusive)
 
 
 def validate_bounds(lower: Decimal | None, upper: Decimal | None, lower_inclusive: bool, upper_inclusive: bool) -> None:
@@ -423,6 +418,8 @@ class ClauseProof(Artifact):
             return "NG"
         if self.fact_questions or any(isinstance(outcome, Undetermined) for outcome in self.outcomes):
             return "UNABLE"
+        if self.scope is not None and not self.scope.is_complete:
+            return "UNABLE"
         if all(isinstance(outcome, NotApplicable) for outcome in self.outcomes):
             return "NA"
         if self.scope is not None and self.scope.total == 0 and not self.scope.empty_basis:
@@ -434,11 +431,24 @@ class ClauseProof(Artifact):
         return tuple(dict.fromkeys((*sources, *_scope_sources(self.scope))))
 
     def proof_points(self) -> tuple[ProofPoint, ...]:
-        return tuple(outcome.defect if isinstance(outcome, Violated) else outcome.gap for outcome in self.outcomes if isinstance(outcome, (Violated, Undetermined)))
+        points: list[ProofPoint] = [outcome.defect if isinstance(outcome, Violated) else outcome.gap for outcome in self.outcomes if isinstance(outcome, (Violated, Undetermined))]
+        if self.scope is not None and self.scope.unread:
+            seen = {point.point_id for point in points}
+            for gap in self.scope.unread:
+                if gap.point_id not in seen:
+                    points.append(gap)
+                    seen.add(gap.point_id)
+        return tuple(points)
 
     def derive_reason(self) -> str:
         if self.status == "ERR":
             return "检查程序未提供有效的条款证明。"
+        if self.status == "UNABLE" and not any(isinstance(outcome, Undetermined) for outcome in self.outcomes) and self.scope is not None and not self.scope.is_complete:
+            if self.scope.unread:
+                statements = [*(_outcome_reason(Undetermined(gap=gap)) for gap in self.scope.unread), *self.notes]
+            else:
+                statements = [f"原件仅核查 {self.scope.checked}/{self.scope.total} 项，尚不能判为通过", *self.notes]
+            return "。".join(dict.fromkeys(statement.rstrip("。") for statement in statements)) + "。"
         statements = [*(_outcome_reason(outcome) for outcome in self.outcomes), *self.notes]
         return "。".join(dict.fromkeys(statement.rstrip("。") for statement in statements)) + "。"
 

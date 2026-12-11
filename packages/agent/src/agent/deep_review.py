@@ -21,8 +21,24 @@ from typing import Any, Literal
 
 from audit.checker_core import ExecutionSnapshot, FrozenTarget, ProofChecker
 from audit.contracts import proof_result_fields
-from audit.models import Locator, public_locator
-from audit.proofs import BlockedGap, ClauseProof, PointOutcome, ReadScope, RuleGap, SupplyDefect, TargetDefect, Undetermined, Violated
+from audit.models import ExcelCell, ExcelRange, Locator, PdfPage, public_locator
+from audit.proofs import (
+    BlockedGap,
+    ClauseProof,
+    InBoundsExpect,
+    Met,
+    NonEmptyExpect,
+    PointOutcome,
+    ReadScope,
+    RuleGap,
+    SupplyDefect,
+    TargetDefect,
+    Undetermined,
+    Violated,
+    bound_value,
+    violates_bounds,
+)
+from audit.tools.compare import compact
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 logger = logging.getLogger(__name__)
@@ -182,15 +198,18 @@ class OriginalReader:
             if kind not in _WORKBOOKS or locator["sheet"] not in opened.sheetnames:
                 return None
             sheet = opened[locator["sheet"]]
-            if locator["kind"] == "xlsx_cell":
-                return text(self._cell(sheet, locator["cell"]))
-            from openpyxl.utils.cell import range_boundaries
-
-            low_col, low_row, high_col, high_row = range_boundaries(f"{locator['start']}:{locator['end']}")
-            if (high_col - low_col + 1) * (high_row - low_row + 1) > 4000:
-                return None
             from openpyxl.utils import get_column_letter
+            from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
 
+            max_row, max_col = max(1, sheet.max_row or 1), max(1, sheet.max_column or 1)
+            if locator["kind"] == "xlsx_cell":
+                row, col = coordinate_to_tuple(locator["cell"])
+                if row > max_row + 1 or col > max_col + 1:
+                    return None
+                return text(self._cell(sheet, locator["cell"]))
+            low_col, low_row, high_col, high_row = range_boundaries(f"{locator['start']}:{locator['end']}")
+            if high_row > max_row + 1 or high_col > max_col + 1 or (high_col - low_col + 1) * (high_row - low_row + 1) > 4000:
+                return None
             return ("\0" if verbatim else "").join(text(self._cell(sheet, f"{get_column_letter(col)}{row}")) for row in range(low_row, high_row + 1) for col in range(low_col, high_col + 1))
         if locator["kind"] == "pdf_page":
             if kind != "pdf" or not 1 <= locator["page"] <= len(opened):
@@ -453,7 +472,7 @@ def _protected_reason(finding: Mapping[str, Any]) -> str | None:
         gaps = [outcome.gap for outcome in proof.outcomes if isinstance(outcome, Undetermined)]
         if proof.scope is not None:
             gaps.extend(gap for gap in proof.scope.unread if gap not in gaps)
-        if len(defects) >= 2 or (defects and gaps):
+        if len(defects) + len(gaps) >= 2:
             return "independent_points_require_scoped_review"
         if any(isinstance(gap, (RuleGap, BlockedGap)) for gap in gaps):
             return "unresolved_obligations"
@@ -503,6 +522,79 @@ def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_ver
     return None
 
 
+def _field_matches_excerpt(field: str, excerpt: str) -> bool:
+    key = compact(field)
+    haystack = compact(excerpt)
+    if not key or not haystack:
+        return False
+    if key in haystack:
+        return True
+    return len(key) >= 2 and any(key[idx : idx + 2] in haystack for idx in range(len(key) - 1))
+
+
+def _refutes_program_target_defect(finding: Mapping[str, Any], candidate: ClauseProof, target_version: str) -> bool:
+    if finding.get("status") != "NG" or candidate.status != "PASS" or (raw_proof := finding.get("proof")) is None:
+        return True
+    try:
+        program_proof = ClauseProof.model_validate(raw_proof)
+    except ValidationError:
+        return False
+    target_defects = [point for point in program_proof.proof_points() if isinstance(point, TargetDefect)]
+    if not target_defects:
+        return True
+    defect = target_defects[0]
+    expect = defect.expect
+    witnesses = [witness for outcome in candidate.outcomes if isinstance(outcome, Met) for witness in outcome.witnesses if witness.file_version_id == target_version]
+    if not witnesses:
+        return False
+    from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
+
+    for witness in witnesses:
+        candidates = [witness.excerpt.strip()]
+        for line in witness.excerpt.splitlines():
+            if (split := re.search(r"[:：]", line)) is not None:
+                candidates.append(line[split.end() :].strip())
+        if isinstance(expect, InBoundsExpect):
+            satisfies = any(
+                (amount := bound_value(val, expect.unit)) is not None and not violates_bounds(amount, expect.lower, expect.upper, expect.lower_inclusive, expect.upper_inclusive)
+                for val in candidates
+                if val
+            )
+        else:
+            satisfies = any(not expect.is_violated_by(val) for val in candidates if val)
+        if not satisfies:
+            continue
+        if not isinstance(expect, NonEmptyExpect):
+            return True
+        if isinstance(defect.source.locator, ExcelCell) and isinstance(witness.locator, (ExcelCell, ExcelRange)) and witness.locator.sheet == defect.source.locator.sheet:
+            d_row, d_col = coordinate_to_tuple(defect.source.locator.cell)
+            if isinstance(witness.locator, ExcelCell):
+                w_row, w_col = coordinate_to_tuple(witness.locator.cell)
+                w_c1, w_r1, w_c2, w_r2 = w_col, w_row, w_col, w_row
+            else:
+                w_c1, w_r1, w_c2, w_r2 = range_boundaries(f"{witness.locator.start}:{witness.locator.end}")
+            if w_c1 <= d_col <= w_c2 or w_r1 <= d_row <= w_r2 or _field_matches_excerpt(defect.field, witness.excerpt):
+                return True
+        elif _field_matches_excerpt(defect.field, witness.excerpt):
+            return True
+    return False
+
+
+class _ReviewTextReader:
+    def __init__(self, reader: OriginalReader) -> None:
+        self._reader = reader
+
+    def locator_exists(self, version: str, locator: Locator) -> bool:
+        if version not in self._reader.inputs:
+            return False
+        if _suffix(self._reader.inputs[version].filename) in _IMAGES:
+            return isinstance(locator, PdfPage) and locator.page == 1 and locator.region is None
+        return self._reader.text_at(version, locator.model_dump(mode="json"), verbatim=True) is not None
+
+    def __call__(self, version: str, locator: Locator) -> str | None:
+        return self._reader.text_at(version, locator.model_dump(mode="json"), verbatim=True)
+
+
 def check_review(
     review: DeepReview,
     *,
@@ -520,12 +612,7 @@ def check_review(
     snapshot_digest = reader.snapshot.input_digest
     rules_by_id = {str(rule["id"]): str(rule.get("rule_to_check") or "") for rule in target.rules.get("rules", ()) if isinstance(rule, Mapping) and "id" in rule}
     allowed_versions = frozenset(reader.inputs) - unavailable
-
-    def text_reader(version: str, locator: Locator) -> str | None:
-        original = reader.text_at(version, locator.model_dump(mode="json"), verbatim=True)
-        if original is not None and locator.kind == "xlsx_range":
-            return original.replace("\0", "\n")
-        return original
+    text_reader = _ReviewTextReader(reader)
 
     for clause, finding in program.items():
         item = by_clause[clause]
@@ -584,9 +671,13 @@ def check_review(
                     proof, target_version=target.file_version_id, allowed_versions=allowed_versions, rule_text=rules_by_id.get(clause, ""), text_reader=text_reader
                 )
                 if checked.ok and checked.proof is not None:
-                    records.append({**record, "decision": "corrected", "status": checked.proof.status, "proof": checked.proof.model_dump(mode="json")})
-                    continue
-                problem = checked.errors[0]
+                    if not _refutes_program_target_defect(finding, checked.proof, target.file_version_id):
+                        problem = "target_defect_unanswered"
+                    else:
+                        records.append({**record, "decision": "corrected", "status": checked.proof.status, "proof": checked.proof.model_dump(mode="json")})
+                        continue
+                else:
+                    problem = checked.errors[0]
         records.append({**record, "decision": "rejected", "proposed_status": proposed_status, "rejection": problem})
     return records
 

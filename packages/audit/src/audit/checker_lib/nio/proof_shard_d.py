@@ -425,13 +425,14 @@ def capacity_header(doc: Original, batch: GroupContextInput, clause_id: str, rol
 def capacity_table(draft: Draft, sheet: Worksheet, roles: Sequence[str], *, quotes: Sequence[str] = ()) -> TableRead | None:
     """The rows of the capacity section, or None after the reason they cannot be judged has been reported."""
     columns = {role: CAPACITY_COLUMNS[role] for role in dict.fromkeys((CAPACITY_ANCHOR, *roles))}
+    anchors = (CAPACITY_ANCHOR, *roles) if ocr_table(draft.carrier, sheet) else (CAPACITY_ANCHOR,)
     table = scan_table(
         draft.carrier,
         sheet,
         columns,
         tuple(columns),
         inherit_merged=(CAPACITY_ANCHOR,),
-        anchor_columns=(CAPACITY_ANCHOR,),
+        anchor_columns=anchors,
         stop_tokens=(),
     )
     if header_failure(draft, table, sheet, f"产能数据区须含{'、'.join(roles)}列", quotes=quotes):
@@ -1668,15 +1669,21 @@ def approval_date(p: Psw, row: int) -> tuple[date | str | None, list[EvidenceSou
     from audit.engine.checkers.date_utils import normalize_excel_date
 
     grid = p.grid
-    first_row, last_row, first_col = max(1, row - 2), row + 8, 15
-    cells: list[tuple[int, int]] = [(r, c) for r in range(first_row, min(grid.rows, last_row) + 1) for c in range(first_col, min(grid.cols, 50) + 1) if grid.filled(r, c)]
+    first_row, last_row, first_col = max(1, row), row + 8, 15
+    cells: list[tuple[int, int]] = []
     label = grid.find_label((("日期",), ("date",)), row_max=last_row, col_max=50, row_min=first_row, col_min=first_col)
     blank = False
     if label is not None:
         right = grid.right_of(*label, 8)
         near = grid.nearby(*label, row_span=2, col_span=8)
-        cells.extend(([right] if right is not None else []) + near)
+        for candidate in ([right] if right is not None else []) + near:
+            if candidate not in cells:
+                cells.append(candidate)
         blank = right is None and not near
+    for r in range(first_row, min(grid.rows, last_row) + 1):
+        for c in range(first_col, min(grid.cols, 50) + 1):
+            if grid.filled(r, c) and (r, c) not in cells:
+                cells.append((r, c))
     sources = [p.source(*cell) for cell in cells]
 
     def parse(text: str) -> date | None:

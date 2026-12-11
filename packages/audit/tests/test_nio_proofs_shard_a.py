@@ -6,8 +6,8 @@ from importlib import import_module
 
 import fitz
 import pytest
-from agent.execution.audit_runtime import _proof_text_reader
 from audit.checker_core import ProofChecker
+from audit.checker_core import proof_text_reader as _proof_text_reader
 from audit.checker_lib.nio.proof_shard_a import weight_decimal_places
 from audit.clauses import PreparedProof, UnreadableOriginal
 from audit.contracts import GroupContextInput, RuleInput
@@ -261,3 +261,31 @@ def test_n13_corrupt_original_is_a_read_error(tmp_path):
 )
 def test_n08_weight_precision(value, number_format, places):
     assert weight_decimal_places(value, number_format) == places
+
+
+def test_n10_binds_cpk_within_short_term_capability_block_and_reports_gap_when_truncated(tmp_path):
+    from audit.checker_lib.nio.proof_shard_a import CAPACITY_CHARTS
+
+    # 1. A long-term capability Cpk (1.80) above "短期过程能力" must not mask a failing short-term Cpk (1.00).
+    wb = Workbook()
+    wb.remove(wb.active)
+    for chart in CAPACITY_CHARTS:
+        ws = wb.create_sheet(chart)
+        ws["B2"], ws["B3"], ws["C3"] = "长期过程能力", "Cpk", 1.80
+        ws["B10"], ws["B11"], ws["C11"] = "短期过程能力", "Cpk", 1.00
+    masked_path = tmp_path / "n10_block.xlsx"
+    wb.save(masked_path)
+    wb.close()
+    assert _read_proof(Original("target", masked_path), "N10", 3).status == "NG"
+
+    # 2. When a chart sheet exceeds the scan window and "短期过程能力" lies beyond row 200, report UNABLE rather than NG.
+    wb2 = Workbook()
+    wb2.remove(wb2.active)
+    for chart in CAPACITY_CHARTS:
+        ws = wb2.create_sheet(chart)
+        ws["A1"] = chart
+        ws["B220"], ws["B221"], ws["C221"] = "短期过程能力", "Cpk", 1.67
+    trunc_path = tmp_path / "n10_trunc.xlsx"
+    wb2.save(trunc_path)
+    wb2.close()
+    assert _read_proof(Original("target", trunc_path), "N10", 3).status == "UNABLE"
