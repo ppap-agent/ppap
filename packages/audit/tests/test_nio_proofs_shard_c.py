@@ -402,6 +402,69 @@ def test_parent_operation_without_operation_description_or_legend_is_excluded(ch
     _verify("N05:5", chain, "PASS")
 
 
+@pytest.mark.parametrize(
+    ("case", "status"),
+    [
+        ("crossing", "NG"),
+        ("merged process", "NG"),
+        ("endpoint", "UNABLE"),
+        ("offset into this row", "UNABLE"),
+        ("labelled", "UNABLE"),
+        ("overlapping shape", "UNABLE"),
+        ("formula", "UNABLE"),
+        ("other mark", "PASS"),
+    ],
+)
+def test_flow_legend_distinguishes_crossing_connectors_from_row_content(chain, tmp_path, case, status):
+    from zipfile import ZipFile
+
+    from openpyxl.chart import BarChart
+
+    book = _flow()
+    sheet = book.active
+    sheet["H6"] = "=1+1" if case == "formula" else None
+    if case == "other mark":
+        sheet["I6"] = "✓"
+    if case == "merged process":
+        sheet.merge_cells("B5:B6")
+    # Let the workbook writer create the drawing relationship, then supply native DrawingML.
+    sheet.add_chart(BarChart(), "H6")
+    template = tmp_path / "drawing-template.xlsx"
+    book.save(template)
+    book.close()
+
+    def anchor(first, last, shape):
+        def marker(tag, row):
+            offset = 200_000 if case == "offset into this row" and tag == "from" else 200
+            return f"<{tag}><col>7</col><colOff>200</colOff><row>{row - 1}</row><rowOff>{offset}</rowOff></{tag}>"
+
+        return f"<twoCellAnchor>{marker('from', first)}{marker('to', last)}{shape}<clientData/></twoCellAnchor>"
+
+    label = "<txBody><a:p><a:r><a:t>制造</a:t></a:r></a:p></txBody>" if case == "labelled" else ""
+    line = f'<cxnSp><nvCxnSpPr><cNvPr id="1" name="line"/><cNvCxnSpPr/></nvCxnSpPr><spPr><a:prstGeom prst="bentConnector3"/></spPr>{label}</cxnSp>'
+    anchors = anchor(5, 6 if case == "endpoint" else 7, line)
+    if case == "overlapping shape":
+        shape = '<sp><nvSpPr><cNvPr id="2" name="symbol"/><cNvSpPr/></nvSpPr><spPr><a:prstGeom prst="diamond"/></spPr></sp>'
+        anchors += anchor(5, 7, shape)
+    drawing = f'<wsDr xmlns="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">{anchors}</wsDr>'
+    originals, _ = chain
+    target = originals["N05"]
+    with ZipFile(template) as source, ZipFile(target.path, "w") as dest:
+        for part in source.infolist():
+            dest.writestr(part, drawing.encode() if part.filename == "xl/drawings/drawing1.xml" else source.read(part))
+    originals["N05"] = Original(target.file_version_id, target.path)
+    proof = _verify("N05:5", chain, status)
+    if status == "NG":
+        (defect,) = proof.proof_points()
+        assert isinstance(defect, ScopeDefect) and "未标出本行工序图例" in defect.observation
+        assert {s.locator.cell for s in defect.sources if s.kind == "visual"} == {"H6"}
+        assert all("连接其他行" in s.excerpt for s in defect.sources if s.kind == "visual")
+        assert {s.locator.cell for s in defect.sources} >= {"H6", "I6", "J6", "K6", "L6", "M6"}
+    elif status == "UNABLE":
+        (gap,) = proof.proof_points()
+        assert isinstance(gap, UnreadGap) and any(s.locator.cell == "H6" for s in gap.sources)
+
+
 def test_matching_cp_steps_does_not_confuse_step_10_with_110():
     from types import SimpleNamespace
 

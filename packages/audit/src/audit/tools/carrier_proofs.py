@@ -51,7 +51,6 @@ from audit.presets import customer_presets, preset_document_type
 from audit.proofs import (
     BoundsCriterion,
     ClauseProof,
-    ConflictDefect,
     EqualsExpect,
     InSetExpect,
     MergeScope,
@@ -1187,43 +1186,6 @@ def check_calendar_day(
             target = Read(actual, target.source, target.label_source, target.inline_label)
     expect = EqualsExpect(authority_value=recorded, authority_source=authority.source, authority_role=authority_role, comparison="calendar_day")
     return check_scalar(target, expect, point_id=point_id, field=field, rule_quote=rule_text)
-
-
-def violated_conflict(
-    *,
-    point_id: str,
-    field: str,
-    left_role: str,
-    right_role: str,
-    left_value: str,
-    right_value: str,
-    left_source: EvidenceSource,
-    right_source: EvidenceSource,
-    extra_sources: Sequence[EvidenceSource] = (),
-    merge_scope: MergeScope = "clause",
-) -> Violated | Undetermined:
-    lv, rv = left_value.strip(), right_value.strip()
-    distinct_roles_values = left_role.strip() != right_role.strip() and bool(lv) and bool(rv) and lv != rv
-    distinct_locs = (left_source.file_version_id, left_source.locator) != (right_source.file_version_id, right_source.locator)
-    left_ok = left_source.kind != "structure" or _contains_excerpt(lv, left_source.excerpt)
-    right_ok = right_source.kind != "structure" or _contains_excerpt(rv, right_source.excerpt)
-    if distinct_roles_values and distinct_locs and left_ok and right_ok:
-        return Violated(
-            defect=ConflictDefect(
-                point_id=point_id,
-                merge_scope=merge_scope,
-                field=field,
-                left_role=left_role,
-                right_role=right_role,
-                left_value=lv,
-                right_value=rv,
-                left_source=left_source,
-                right_source=right_source,
-                extra_sources=tuple(extra_sources),
-            )
-        )
-    sources = tuple(dict.fromkeys([left_source, right_source, *extra_sources]))
-    return Undetermined(gap=UnreadGap(point_id=point_id, scope_label=field, reason="两个独立原件位置未能证明这项差异", sources=sources, merge_scope=merge_scope))
 
 
 def violated_scope(

@@ -22,7 +22,7 @@ from audit.checker_lib.nio.cross_file_extractors import (
 from audit.clauses import PreparedProof, clause_rule_text
 from audit.contracts import GroupContextInput
 from audit.engine.checkers.control_plan_section_headers import detail_section_header_merge, detail_table_bounds, has_business_text
-from audit.evidence import resolve
+from audit.evidence import read_cell, resolve
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
 from audit.proofs import ClauseProof, Met, PointOutcome, ReadScope, RelationCheckpoint, TargetCheckpoint
@@ -732,6 +732,25 @@ def result_cell(fact: Any) -> Cell | None:
     if isinstance(fact, Unread) and fact.source is not None:
         return Cell(None, fact.source, unread=True)
     return None
+
+
+def flow_legend_cell(carrier: CarrierWorkbook, fact: Any, row: int) -> Cell | None:
+    value = result_cell(fact)
+    if value is None or not value.unread or not isinstance(site := value.source.locator, ExcelCell) or carrier.source_format not in {"xlsx", "xlsm"}:
+        return value
+    table = next((table for table in carrier.doc.snapshot["tables"] if table["id"] == site.sheet), None)
+    source_row, column = coordinate_to_tuple(site.cell)
+    if table is None or source_row != row or row > table["rows"] or column > table["cols"]:
+        return value
+    cell = read_cell(table, row, column)
+    if cell["state"] != "unknown_visual_evidence" or cell["merge"]:
+        return value
+    for index in cell["source"]["visual_evidence"]:
+        interior = table["visual_evidence"][index].get("connector_interior_rows")
+        if interior is None or not interior[0] <= row <= interior[1]:
+            return value
+    # The cell has no scalar, and every overlapping foreground object connects other rows.
+    return Cell(None, value.source.model_copy(update={"kind": "visual", "excerpt": "覆盖本格的绘图范围均来自连接其他行的无字线条"}))
 
 
 def header_problem(proof: Proof, scope: ReadScope, observation: str) -> None:

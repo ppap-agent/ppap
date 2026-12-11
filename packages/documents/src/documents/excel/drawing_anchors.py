@@ -24,6 +24,7 @@ _XLSX_EMU_PER_CHARACTER = 5 * 9525
 _XlsxExtents = tuple[dict[int, int], int, list[tuple[int, int, int]], int]
 _XLSX_LIMITS = {"row": 1048576, "column": 16384}
 _XLSX_ANCHORS = {"twoCellAnchor", "oneCellAnchor", "absoluteAnchor"}
+_CONNECTOR_GEOMETRIES = {"line", "straightConnector1", *(f"{kind}Connector{n}" for kind in ("bent", "curved") for n in range(2, 6))}
 # Objects whose native placement names cells; their reach can be bounded.
 _XLSX_BOUNDED_KINDS = {"twoCellAnchor", "oneCellAnchor", "control", "oleObject", "legacyDrawing"}
 # An endpoint walking farther than this is bounded only by the sheet edge.
@@ -121,6 +122,15 @@ def worksheet_drawings(path: Path, limits: ReadLimits) -> dict[str, list[dict[st
                 item["range"] = _xlsx_anchor_range(first, last, measured)
                 if item["range"] is not None and _xlsx_has_offset(first, last):
                     item["measured_emu"] = measured
+                if (
+                    measured
+                    and first["row"] + 1 < last["row"]
+                    and 0 <= first["row_offset_emu"] <= measured["from_row"]
+                    and 0 <= last["row_offset_emu"] <= measured["to_row"]
+                    and _unlabelled_connector(node)
+                ):
+                    # These rows are strictly between the endpoints, even for a zero-width line.
+                    item["connector_interior_rows"] = [first["row"] + 1, last["row"] - 1]
             if item["range"] is None and kind != "sheet_background":
                 bounded = None
                 if kind in _XLSX_BOUNDED_KINDS and first is not None and (last is not None or extent is not None) and extents is not None:
@@ -223,6 +233,18 @@ def _placed_control_references(sheet: ET.Element) -> set[ET.Element]:
         }
         duplicates.update(item for item in group.findall(f"{mc}Fallback/{control}") if len(item) == 0 and (item.get("shapeId"), item.get(relationship)) in placed)
     return duplicates
+
+
+def _unlabelled_connector(anchor: ET.Element) -> bool:
+    drawing = f"{{{_XLSX_DRAWING}}}"
+    objects = [node for node in anchor if node.tag not in {drawing + "from", drawing + "to", drawing + "clientData"}]
+    if len(objects) != 1 or objects[0].tag != drawing + "cxnSp":
+        return False
+    connector = objects[0]
+    geometry = connector.find(f"{drawing}spPr/{{*}}prstGeom")
+    if geometry is None or geometry.get("prst") not in _CONNECTOR_GEOMETRIES:
+        return False
+    return not any((text.text or "").strip() for text in connector.iterfind(".//{*}t")) and connector.find(".//{*}blip") is None
 
 
 def _xlsx_marker(anchor: ET.Element, name: str) -> dict[str, int] | None:

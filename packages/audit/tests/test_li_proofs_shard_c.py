@@ -321,10 +321,10 @@ def test_unreadable_caption_cannot_prove_the_flow_column_is_missing(tmp_path):
     assert {source.file_version_id for source in gap.sources} == {"reference"}
 
 
-@pytest.mark.parametrize(("title", "expected"), [("Process Flow Diagram", "UNABLE"), ("Record", "NG")])
-def test_pdf_flow_table_is_identified_from_its_printed_title(tmp_path, monkeypatch, native_table_pdf, title, expected):
+@pytest.mark.parametrize(("title", "note", "kind"), [("Process Flow Diagram", "装配", RuleGap), ("Record", "装配", ScopeDefect), ("Document No", "See process flow", UnreadGap)])
+def test_pdf_flow_table_is_identified_from_its_printed_title(tmp_path, monkeypatch, native_table_pdf, title, note, kind):
     path = tmp_path / "reference.pdf"
-    rows = [(title, "", ""), ("工序号", "工序名称", "特性类别"), ("OP10", "装配", "G")]
+    rows = [(title, "", ""), ("工序号", "工序名称", "特性类别"), ("OP10", note, "G")]
     regions = native_table_pdf(path, rows)
     book = Workbook()
     book.active.title = "转换结果"
@@ -334,11 +334,10 @@ def test_pdf_flow_table_is_identified_from_its_printed_title(tmp_path, monkeypat
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", lambda *args, **kwargs: ConversionArtifact(success=True, xlsx_path=str(converted), cell_regions={0: regions}))
     proof = verify(tmp_path, "L07:5", pfmea_book(), related=path)
     (point,) = proof.proof_points()
-    assert proof.status == expected
+    assert isinstance(point, kind)
     if isinstance(point, RuleGap):
         assert {source.excerpt for source in point.sources if source.file_version_id == "reference"} == {title, "工序号", "工序名称", "特性类别"}
-    else:
-        assert isinstance(point, ScopeDefect)
+    elif isinstance(point, ScopeDefect):
         assert any(source.file_version_id == "reference" and source.locator.kind == "pdf_page" for source in point.sources)
 
 
