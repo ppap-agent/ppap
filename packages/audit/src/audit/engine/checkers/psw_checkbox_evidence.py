@@ -71,6 +71,7 @@ def read_disposition_facts(
                 "element": "checkbox_text",
                 "element_index": item["index"],
                 "fact": fact,
+                "observed_value": facts[fact],
             },
             item["text"],
             visual=False,

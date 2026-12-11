@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from datetime import date, datetime
-from typing import Literal, NamedTuple
+from typing import Any, Literal
 
-from audit.tools.compare import all_of
+from audit.models import EvidenceSource
+from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated, proof_all, proof_any
+from audit.tools.audit_ir import Read, Unread
 
-_DISPOSITION_VISUAL_RULES = frozenset({8, 9, 10})
 _SUBMISSION_CHECKBOX_FIELDS = (
     "dimensional_checked",
     "appearance_checked",
@@ -18,14 +19,9 @@ _SUBMISSION_CHECKBOX_FIELDS = (
     "requirements_yes_checked",
 )
 _CONDITIONAL_APPROVAL_WINDOW_DAYS = 92
-_UNDECIDABLE = "原件证据不足，无法判断所需事实；请核对原件。"
-_SELECTION_NG = "“认可情况”需且仅需勾选一个选项。"
-_MISSING_FIELD_NG = "未找到“认可情况”字段。"
-DATE_MISSING_NG = "无法识别条件批准日期。"
-_DATE_INVALID_NG = "条件批准日期不是有效的日历日期。"
-_DATE_WINDOW_NG = "条件批准日期超出3个月。"
-_COMMENTS_NG = "条件批准需填写补充评论。"
-_SUBMISSION_NG = "“批准”状态下提交结果勾选不完整。"
+SIGNATURE_IMAGE_DESCRIPTION = (
+    "检查经授权的供方代表签字栏是否有实际的手写签名或签名图片。只有键入、印刷的姓名或空白时为false。其他栏的图片、印章、代表印刷体姓名不能代替签名。看不清图形或不能确认它属于签字栏时返回null。"
+)
 
 PSW_RULE_FIELDS: dict[int, dict[str, str]] = {
     3: {
@@ -58,7 +54,7 @@ PSW_RULE_FIELDS: dict[int, dict[str, str]] = {
         "requirements_yes_checked": "这些结果均满足所有图纸和规范要求的是实际被选中",
     },
     9: {
-        "approval_date": "条件批准的日期（YYYY-MM-DD），明确空白为空字符串",
+        "approval_date": "只读认可情况栏右侧的顾客签字日期，保留原件年月日。该栏明确空白返回空字符串，未找到或未能看清返回null",
         "disposition_visible": "存在认可情况字段",
         "approved_checked": "认可情况批准实际被选中",
         "conditional_checked": "认可情况条件批准实际被选中",
@@ -74,174 +70,203 @@ PSW_RULE_FIELDS: dict[int, dict[str, str]] = {
 }
 
 
-def _as_bool(value: object) -> bool | None:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int) and value in (0, 1):
-        return bool(value)
-    if isinstance(value, str):
-        token = value.strip().lower()
-        if token in {"true", "yes", "y", "1"}:
-            return True
-        if token in {"false", "no", "n", "0"}:
-            return False
-    return None
+PswDatePolicy = Literal["written_ymd", "required_date"]
+PswFacts = Mapping[str, Read[Any] | Unread]
+_DISPOSITION = ("approved_checked", "conditional_checked", "rejected_checked")
+_LABELS = {
+    "psw_stamp_present": "保证书实际盖章",
+    "psw_stamp_ends_with_company": "保证书印章完整文字以“公司”结尾",
+    "authorization_table_present": "部门章授权声明",
+    "authorization_company_stamp_present": "授权声明中的公司章",
+    "authorized_signature_present": "经授权的供方代表签字",
+    "submission_any_checked": "提交原因至少勾选一项",
+    "submission_other_present": "提交原因其他说明有内容",
+    "disposition_visible": "认可情况字段",
+    "approved_checked": "批准",
+    "conditional_checked": "条件批准",
+    "rejected_checked": "拒绝",
+    "dimensional_checked": "提交结果的尺寸测量已勾选",
+    "appearance_checked": "提交结果的外观标准已勾选",
+    "material_functional_checked": "提交结果的材料和功能试验已勾选",
+    "statistical_checked": "提交结果的统计过程数据已勾选",
+    "requirements_yes_checked": "满足图纸和规范要求已勾选“是”",
+    "approval_date": "条件批准日期",
+    "comments_present": "条件批准已填写补充评论",
+}
 
 
-def _parse_approval_date(value: object) -> date | str | None:
-    """A date; "invalid" for a written year-month-day that is not a calendar date; None when no date is seen."""
-    text = str(value or "").strip()
-    if not text or text.lower() in {"null", "none", "n/a", "na", "无"}:
-        return None
-    match = re.search(r"(20\d{2})\D{0,3}(1[0-2]|0?[1-9])\D{0,3}(3[01]|[12]\d|0?[1-9])", text)
-    if match is None:
-        return None
-    year, month, day = (int(group) for group in match.groups())
-    try:
-        return datetime(year, month, day).date()
-    except ValueError:
-        return "invalid"
+def _sources(*facts: Read[Any] | Unread) -> tuple[EvidenceSource, ...]:
+    return tuple(dict.fromkeys(source for fact in facts for source in ((fact.source, fact.label_source) if isinstance(fact, Read) else (fact.source,)) if source is not None))
 
 
-class PswDecision(NamedTuple):
-    status: Literal["PASS", "NG", "UNABLE"]
-    reason: str
+def _met(summary: str, *facts: Read[Any] | Unread) -> ClauseProof:
+    return ClauseProof(outcomes=(Met(witnesses=_sources(*facts), summary=summary),))
 
 
-def decide_disposition_visual_rule(
+def _gap(point: str, label: str, reason: str, *facts: Read[Any] | Unread) -> ClauseProof:
+    return ClauseProof(outcomes=(Undetermined(gap=UnreadGap(point_id=point, scope_label=label, reason=reason, sources=_sources(*facts))),))
+
+
+def _violation(point: str, label: str, observation: str, rule_text: str, *facts: Read[Any] | Unread) -> ClauseProof:
+    sources = _sources(*facts)
+    defect = ScopeDefect(point_id=point, requirement=label, observation=observation, rule_quote=rule_text, scope=ReadScope(total=len(facts), checked=len(facts)), sources=sources)
+    return ClauseProof(outcomes=(Violated(defect=defect),))
+
+
+def _fact(facts: PswFacts, field: str) -> Read[Any] | Unread:
+    return facts.get(field, Unread(f"未能从原件确认{_LABELS[field]}"))
+
+
+def _boolean(facts: PswFacts, field: str) -> Read[bool] | Unread:
+    fact = _fact(facts, field)
+    if isinstance(fact, Read) and not isinstance(fact.raw, bool):
+        return Unread(f"无法确认{_LABELS[field]}的状态", fact.source)
+    return fact
+
+
+def _require(fact: Read[bool] | Unread, field: str, point_id: str, rule_text: str, absent: str) -> ClauseProof:
+    label = _LABELS[field]
+    point = f"{point_id}:{field}"
+    if isinstance(fact, Unread):
+        return _gap(point, label, fact.reason, fact)
+    if fact.raw:
+        return _met(label, fact)
+    return _violation(point, label, absent, rule_text, fact)
+
+
+def psw_stamp_text_ends_with_company(text: str) -> bool:
+    return re.sub(r"[\s，。；、,.;:：()（）]", "", text).endswith("公司")
+
+
+def _stamp(facts: PswFacts, field: str, point_id: str, rule_text: str) -> ClauseProof:
+    present = _boolean(facts, "psw_stamp_present")
+    ending = facts.get("psw_stamp_ending_text")
+    company = _boolean(facts, "psw_stamp_ends_with_company")
+    point = f"{point_id}:{field}"
+    label = _LABELS[field]
+    if isinstance(ending, Read) and isinstance(ending.raw, str) and isinstance(present, Read) and present.raw != bool(ending.raw.strip()):
+        return _gap(point, label, "盖章状态与印章文字的读取结果冲突", present, ending)
+    if field == "psw_stamp_present":
+        return _require(present, field, point_id, rule_text, "未见保证书实际盖章")
+    if "psw_stamp_present" in facts and isinstance(present, Unread):
+        return _gap(point, label, present.reason, present)
+    if isinstance(present, Read) and not present.raw:
+        if ending is None and isinstance(company, Read) and company.raw:
+            return _gap(point, label, "未见实际盖章，与公司章观察冲突", present, company)
+        return _violation(point, label, "保证书上没有印章", rule_text, present)
+    if ending is not None:
+        if isinstance(ending, Unread) or not isinstance(ending.raw, str):
+            return _gap(point, label, ending.reason if isinstance(ending, Unread) else "印章完整文字未能辨认", ending)
+        if psw_stamp_text_ends_with_company(ending.raw):
+            return _met(label, ending)
+        return _violation(point, label, "保证书印章完整文字未以“公司”结尾", rule_text, ending)
+    return _require(company, field, point_id, rule_text, "保证书印章完整文字未以“公司”结尾")
+
+
+def prove_psw_company_stamp(facts: PswFacts, *, rule_text: str, point_id: str) -> ClauseProof:
+    return _stamp(facts, "psw_stamp_ends_with_company", point_id, rule_text)
+
+
+def prove_psw_authorization(facts: PswFacts, *, rule_text: str, point_id: str) -> ClauseProof:
+    """Both observations must concern the same authorization document."""
+    table = _boolean(facts, "authorization_table_present")
+    seal = _boolean(facts, "authorization_company_stamp_present")
+    found = _require(table, "authorization_table_present", point_id, rule_text, "未见实际部门章授权声明")
+    if isinstance(table, Read) and not table.raw:
+        if isinstance(seal, Read) and seal.raw:
+            return _gap(f"{point_id}:authorization_table_present", "部门章授权声明", "同一原件读为无授权声明，却读到声明内盖有公司章", table, seal)
+        return found
+    stamped = _require(seal, "authorization_company_stamp_present", point_id, rule_text, "声明中未见实际公司章")
+    if isinstance(table, Unread) and stamped.status == "NG":
+        return stamped
+    return proof_all(found, stamped)
+
+
+def psw_disposition(facts: PswFacts, *, rule_text: str, point_id: str) -> tuple[ClauseProof, str | None]:
+    visible = _require(_boolean(facts, "disposition_visible"), "disposition_visible", point_id, rule_text, "未找到“认可情况”字段")
+    if visible.status != "PASS":
+        return visible, None
+    options = {field: _boolean(facts, field) for field in _DISPOSITION}
+    selected = [field for field, fact in options.items() if isinstance(fact, Read) and fact.raw]
+    unread = [fact for fact in options.values() if isinstance(fact, Unread)]
+    point = f"{point_id}:disposition"
+    requirement = "认可情况需且仅需勾选一个选项"
+    if len(selected) > 1:
+        branch = _violation(point, requirement, "同时勾选" + "、".join(_LABELS[field] for field in selected), rule_text, *(options[field] for field in selected))
+    elif unread:
+        branch = _gap(point, requirement, "；".join(dict.fromkeys(fact.reason for fact in unread)), *options.values())
+    elif not selected:
+        branch = _violation(point, requirement, "三个选项均未勾选", rule_text, *options.values())
+    else:
+        return proof_all(visible, _met(f"认可情况仅勾选{_LABELS[selected[0]]}", *options.values())), selected[0]
+    return proof_all(visible, branch), None
+
+
+def _approval_date(fact: Read[Any] | Unread, rule_text: str, point_id: str, today: date, date_policy: PswDatePolicy) -> ClauseProof:
+    point = f"{point_id}:approval_date"
+    label = _LABELS["approval_date"]
+    if isinstance(fact, Unread):
+        return _gap(point, label, fact.reason, fact)
+    raw = fact.raw
+    if isinstance(raw, datetime):
+        observed = raw.date()
+    elif isinstance(raw, date):
+        observed = raw
+    else:
+        text = str(raw).strip() if raw is not None else ""
+        if not text:
+            if raw is None or date_policy == "written_ymd":
+                return _gap(point, label, "无法从认可情况日期栏确认条件批准日期", fact)
+            return _violation(point, label, "认可情况日期栏为空白", rule_text, fact)
+        match = re.fullmatch(r"(\d{4})\s*(?:[-./]|年)\s*(\d+)\s*(?:[-./]|月)\s*(\d+)日?", text) or re.fullmatch(r"(\d{4})(\d{2})(\d{2})", text)
+        if not match:
+            if date_policy == "written_ymd":
+                return _gap(point, label, "无法从认可情况日期栏识别年月日", fact)
+            return _violation(point, label, f"认可情况日期栏所填的{text}不是有效日期", rule_text, fact)
+        try:
+            observed = date(*map(int, match.groups()))
+        except ValueError:
+            return _violation(point, label, f"原件所写的{text}不是有效的日历日期", rule_text, fact)
+    elapsed = (today - observed).days
+    if 0 <= elapsed <= _CONDITIONAL_APPROVAL_WINDOW_DAYS:
+        return _met(f"条件批准日期{observed}距审核日{today}为{elapsed}天", fact)
+    return _violation(point, "条件批准日期不晚于审核日且相距不超过92天", f"原件日期{observed}，审核日{today}，相差{elapsed}天", rule_text, fact)
+
+
+def prove_psw_observation(
     rule_no: int,
-    observation: Mapping[str, object],
+    facts: PswFacts,
     *,
-    today: date,
-) -> tuple[Literal["PASS", "NG", "UNABLE"], str]:
-    """Apply the structured PSW rule 8/9/10 order to reported checkbox facts.
-
-    The source does not choose PASS or NG. Missing or unreadable facts are UNABLE.
-    """
-
-    if rule_no not in _DISPOSITION_VISUAL_RULES:
-        raise ValueError(f"rule {rule_no} is not a disposition visual rule")
-
-    visible = _as_bool(observation.get("disposition_visible"))
-    approved = _as_bool(observation.get("approved_checked"))
-    conditional = _as_bool(observation.get("conditional_checked"))
-    rejected = _as_bool(observation.get("rejected_checked"))
-    if visible is None:
-        return "UNABLE", _UNDECIDABLE
-    if not visible:
-        return "NG", _MISSING_FIELD_NG
-
-    checked = [name for name, selected in (("approved", approved), ("conditional", conditional), ("rejected", rejected)) if selected]
-    if len(checked) > 1:
-        return "NG", _SELECTION_NG
-    if approved is None or conditional is None or rejected is None:
-        return "UNABLE", _UNDECIDABLE
-    if len(checked) != 1:
-        return "NG", _SELECTION_NG
-
-    if rule_no == 8:
-        if not approved:
-            return "PASS", ""
-        submission = [_as_bool(observation.get(field)) for field in _SUBMISSION_CHECKBOX_FIELDS]
-        if any(value is False for value in submission):
-            return "NG", _SUBMISSION_NG
-        if any(value is None for value in submission):
-            return "UNABLE", _UNDECIDABLE
-        return "PASS", ""
-
-    if checked[0] != "conditional":
-        return "PASS", ""
-
-    if rule_no == 9:
-        if observation.get("approval_date") is None:
-            return "UNABLE", _UNDECIDABLE
-        approval_date = _parse_approval_date(observation.get("approval_date"))
-        if approval_date is None:
-            return "NG", DATE_MISSING_NG
-        if not isinstance(approval_date, date):
-            return "NG", _DATE_INVALID_NG
-        days_delta = (today - approval_date).days
-        if 0 <= days_delta <= _CONDITIONAL_APPROVAL_WINDOW_DAYS:
-            return "PASS", ""
-        return "NG", _DATE_WINDOW_NG
-
-    comments_present = _as_bool(observation.get("comments_present"))
-    if comments_present is None:
-        return "UNABLE", _UNDECIDABLE
-    if comments_present:
-        return "PASS", ""
-    return "NG", _COMMENTS_NG
-
-
-def normalize_psw_stamp_facts(observation: Mapping[str, object]) -> dict[str, object]:
-    """Keep inconsistent stamp observations unknown before applying the rule."""
-    facts = dict(observation)
-    if "psw_stamp_ending_text" not in facts:
-        present = _as_bool(facts.get("psw_stamp_present"))
-        company = _as_bool(facts.get("psw_stamp_ends_with_company"))
-        # A standalone established predicate already states an actual seal.
-        # An explicitly requested but unknown/contradictory presence does not.
-        if ("psw_stamp_present" in facts and present is None) or (present is False and company is True):
-            facts["psw_stamp_ends_with_company"] = None
-        elif present is False:
-            facts["psw_stamp_ends_with_company"] = False
-        return facts
-    ending_text = facts.get("psw_stamp_ending_text")
-    if not isinstance(ending_text, str):
-        if facts.get("psw_stamp_present") is False:
-            facts["psw_stamp_ends_with_company"] = False
-        elif "psw_stamp_ending_text" in facts:
-            facts["psw_stamp_ends_with_company"] = None
-        return facts
-    text = re.sub(r"[\s，。；、,.;:：()（）]", "", ending_text)
-    present = _as_bool(facts.get("psw_stamp_present"))
-    if (present is True and not text) or (present is False and text):
-        facts.update(psw_stamp_present=None, psw_stamp_ending_text=None, psw_stamp_ends_with_company=None)
-    else:
-        facts["psw_stamp_ends_with_company"] = text.endswith("公司")
-    return facts
-
-
-def evaluate_psw_observation(rule_no: int, observation: Mapping[str, object], *, today: date | None = None) -> PswDecision:
-    """Apply frozen PSW requirements only to established facts.
-
-    Nearby table text alone does not prove checkbox selection, handwriting,
-    the terminal seal wording, or a negative seal detection.
-    """
-    observation = normalize_psw_stamp_facts(observation)
-    status: Literal["PASS", "NG", "UNABLE"] = "UNABLE"
-    suggestions = _UNDECIDABLE
-    if rule_no in _DISPOSITION_VISUAL_RULES:
-        status, suggestions = decide_disposition_visual_rule(rule_no, observation, today=today or date.today())
-    elif rule_no == 3:
-        company = _as_bool(observation.get("psw_stamp_ends_with_company"))
-        authorization = _as_bool(observation.get("authorization_table_present"))
-        authorization_stamp = _as_bool(observation.get("authorization_company_stamp_present"))
-        if company is True or (authorization is True and authorization_stamp is True):
-            status, suggestions = "PASS", ""
-        elif company is False and (authorization is False or authorization_stamp is False):
-            status, suggestions = "NG", "保证书印章文字未以“公司”结尾，且没有盖有公司章的部门章授权声明。"
-        elif company is False:
-            suggestions = "原件证据不足：保证书印章不满足公司章要求，但无法确认是否存在盖有公司章的部门章授权声明。请人工核对授权页；无法辨认时保留无法判断。"
-    elif rule_no == 5:
-        required = {
-            "经授权的供方代表签字": _as_bool(observation.get("authorized_signature_present")),
-            "盖章": _as_bool(observation.get("psw_stamp_present")),
-        }
-        satisfied = all_of(required.values())
-        if satisfied is True:
-            status, suggestions = "PASS", "经授权的供方代表签字和盖章均已提供。"
-        elif satisfied is False:
-            status, suggestions = "NG", "缺少" + "、".join(label for label, value in required.items() if value is False) + "。"
-    elif rule_no == 7:
-        selected = _as_bool(observation.get("submission_any_checked"))
-        other = _as_bool(observation.get("submission_other_present"))
-        if selected is True or other is True:
-            status, suggestions = "PASS", ""
-        elif selected is False and other is False:
-            status, suggestions = "NG", "提交原因没有选中项且其他说明为空。"
-    else:
+    rule_text: str,
+    point_id: str = "psw",
+    today: date | None = None,
+    date_policy: PswDatePolicy = "required_date",
+    authorization: ClauseProof | None = None,
+) -> ClauseProof:
+    """Evaluate the frozen warrant clause with field-specific original evidence."""
+    if rule_no == 3:
+        stamp = prove_psw_company_stamp(facts, rule_text=rule_text, point_id=point_id)
+        if stamp.status != "NG":
+            return stamp
+        gate = ClauseProof(outcomes=(Met(witnesses=stamp.cited_sources(), summary="保证书未见以“公司”结尾的印章，需核验部门章授权声明"),))
+        authorized = authorization if authorization is not None else prove_psw_authorization(facts, rule_text=rule_text, point_id=point_id)
+        return proof_all(gate, authorized)
+    if rule_no == 5:
+        signature = _require(_boolean(facts, "authorized_signature_present"), "authorized_signature_present", point_id, rule_text, "缺少经授权的供方代表签字")
+        return proof_all(signature, _stamp(facts, "psw_stamp_present", point_id, rule_text))
+    if rule_no == 7:
+        selected = _require(_boolean(facts, "submission_any_checked"), "submission_any_checked", point_id, rule_text, "提交原因没有选中项")
+        other = _require(_boolean(facts, "submission_other_present"), "submission_other_present", point_id, rule_text, "其他说明为空")
+        return proof_any(selected, other, point_id=point_id, requirement="提交原因至少勾选一项或填写其他说明", rule_quote=rule_text)
+    if rule_no not in (8, 9, 10):
         raise ValueError(f"unsupported PSW rule {rule_no}")
-    if not suggestions:
-        suggestions = f"规则{rule_no}检查通过" if status == "PASS" else f"规则{rule_no}检查不通过"
-    return PswDecision(status, suggestions)
+    selection, checked = psw_disposition(facts, rule_text=rule_text, point_id=point_id)
+    if rule_no == 8 and checked == "approved_checked":
+        boxes = (_require(_boolean(facts, field), field, point_id, rule_text, "此项未勾选") for field in _SUBMISSION_CHECKBOX_FIELDS)
+        return proof_all(selection, *boxes)
+    if checked == "conditional_checked":
+        if rule_no == 9:
+            return proof_all(selection, _approval_date(_fact(facts, "approval_date"), rule_text, point_id, today or date.today(), date_policy))
+        if rule_no == 10:
+            return proof_all(selection, _require(_boolean(facts, "comments_present"), "comments_present", point_id, rule_text, "补充评论为空"))
+    return selection

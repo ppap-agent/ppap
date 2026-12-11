@@ -6,7 +6,10 @@ import fitz
 import pytest
 from audit.contracts import AuditInput
 from audit.engine.checkers.ocr_visual_facts import OcrImage, observe_ocr_images
-from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, evaluate_psw_observation
+from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, prove_psw_observation
+from audit.engine.checkers.visual_facts import _source_identity
+from audit.models import EvidenceSource, PdfPage
+from audit.tools.audit_ir import Read, Unread
 from documents.ai import AIError
 from documents.ocr.observation import current_ocr_observation
 
@@ -59,6 +62,29 @@ def read_pair(monkeypatch, first, second, *, located=False, source=True, mutate=
     return facts, witness, requests
 
 
+def prove_company(facts, observations):
+    bound = {}
+    for field in ("psw_stamp_present", COMPANY):
+        value = facts[field]
+        receipts = [call for call in observations.call_args_list if call.args[0].get("fact") == field and call.args[0].get("observed_value") == value]
+        if value is None or not receipts:
+            bound[field] = Unread("两次原件观察没有确认同一事实")
+            continue
+        location, reason = receipts[0].args
+        source = EvidenceSource(file_version_id="original", kind="visual", locator=PdfPage(page=location["page"], region=tuple(location["bbox"])), excerpt=reason)
+        bound[field] = Read(value, source)
+    auth = EvidenceSource(file_version_id="original", kind="visual", locator=PdfPage(page=3, region=(0, 0, 10, 10)), excerpt="授权表未盖章")
+    table = EvidenceSource(file_version_id="original", kind="visual", locator=PdfPage(page=3, region=(0, 10, 30, 20)), excerpt="有授权表")
+    bound.update(authorization_table_present=Read(True, table), authorization_company_stamp_present=Read(False, auth))
+    return prove_psw_observation(3, bound, rule_text="保证书应盖公司章，部门章须有授权")
+
+
+def record_field(images, scope, witness, field, value):
+    page = int(scope.split(":")[-1])
+    image = next(i for i in images if i.locator["page"] == page)
+    witness({**image.locator, "fact": field, "observed_value": value, "coverage": "complete"}, f"{field}={value}", visual=True)
+
+
 @pytest.mark.parametrize("located", [False, True])
 @pytest.mark.parametrize(("value", "expected"), [(True, "PASS"), (False, "NG"), (None, "UNABLE")])
 def test_company_target_uses_strict_boolean_reason_schema_and_keeps_both_reasons(monkeypatch, located, value, expected):
@@ -67,8 +93,7 @@ def test_company_target_uses_strict_boolean_reason_schema_and_keeps_both_reasons
         "复核同一原图的最终文字与用途位置" if value is not None else "用途文字的阅读顺序无法确认",
     )
     facts, witness, requests = read_pair(monkeypatch, (True, value, reasons[0]), (True, value, reasons[1]), located=located)
-    facts.update(authorization_table_present=True, authorization_company_stamp_present=False)
-    assert evaluate_psw_observation(3, facts).status == expected
+    assert prove_company(facts, witness).status == expected
     assert "psw_stamp_ending_text" not in facts and "psw_stamp_ending_text" not in PSW_RULE_FIELDS[3]
     observations = [call for call in witness.call_args_list if call.args[0]["fact"] == COMPANY]
     assert [call.args[1] for call in observations] == list(reasons)
@@ -88,8 +113,7 @@ def test_company_target_uses_strict_boolean_reason_schema_and_keeps_both_reasons
 
 def test_company_boolean_conflict_stays_unknown_and_retains_disagreement_reasons(monkeypatch):
     facts, witness, _requests = read_pair(monkeypatch, (True, True, "看到最终文字为公司"), (True, False, "底部还有用途文字"))
-    facts.update(authorization_table_present=True, authorization_company_stamp_present=False)
-    assert evaluate_psw_observation(3, facts).status == "UNABLE"
+    assert prove_company(facts, witness).status == "UNABLE"
     observations = [call for call in witness.call_args_list if call.args[0]["fact"] == COMPANY]
     assert [call.args[1] for call in observations] == ["看到最终文字为公司", "底部还有用途文字"]
     assert [call.args[0]["reported_value"] for call in observations] == [True, False]
@@ -98,9 +122,8 @@ def test_company_boolean_conflict_stays_unknown_and_retains_disagreement_reasons
 
 @pytest.mark.parametrize("present", [None, False])
 def test_presence_conflict_or_unknown_cannot_establish_the_company_target(monkeypatch, present):
-    facts, _witness, _requests = read_pair(monkeypatch, (True, True, "最终文字可见"), (present, True, "最终文字可见"))
-    facts.update(authorization_table_present=True, authorization_company_stamp_present=False)
-    assert evaluate_psw_observation(3, facts).status == "UNABLE"
+    facts, witness, _requests = read_pair(monkeypatch, (True, True, "最终文字可见"), (present, True, "最终文字可见"))
+    assert prove_company(facts, witness).status == "UNABLE"
 
 
 @pytest.mark.parametrize("reason", [None, "", " ", 3, "字" * 161])
@@ -139,14 +162,17 @@ def test_single_pdf_uses_the_shared_object_reader_not_legacy_text_bridge(tmp_pat
         document.save(path)
     calls = []
 
-    def observe(images, fields, witness, **_options):
+    def observe(images, fields, witness, **options):
         calls.append(set(fields))
+        for field, scopes in options["field_scopes"].items():
+            for scope in scopes:
+                record_field(images, scope, witness, field, True)
         assert "psw_stamp_ending_text" not in fields
         return {"pdf:1": {field: True for field in fields}}
 
     monkeypatch.setattr(psw_scope, "observe_ocr_scopes", observe)
     audit = AuditInput(audit_id="frozen-version", file_url=str(path))
-    result = psw_scope.evaluate_psw_pdf_rule(audit, 3, Mock(), {})
+    result = psw_scope.prove_psw_pdf_rule(audit, 3, rule_text="保证书应盖公司章", cache={})
     assert result.status == "PASS"
     assert calls == [{"psw_stamp_present", COMPANY}]
 
@@ -241,21 +267,20 @@ def test_unclassified_visual_pages_keep_all_and_exists_domains_incomplete(tmp_pa
                     value = scenario != "known-counterexample"
                 else:
                     value = True
+                record_field(images, scope, witness, field, value)
                 result.setdefault(scope, {})[field] = value
         return result
 
     monkeypatch.setattr(psw_scope, "observe_ocr_scopes", observe)
     audit = AuditInput(audit_id="frozen-domain", file_url=str(path))
-    witness = Mock()
-    result = psw_scope.evaluate_psw_pdf_rule(audit, rule, witness, {})
+    result = psw_scope.prove_psw_pdf_rule(audit, rule, rule_text="业务保证书应有签署及印章", cache={})
     assert result.status == expected
     assert path.read_bytes() == before
     assert calls and all(max(pages) <= (2 if scenario in {"unread-authorization", "english-authorization-vector"} else 1) for pages in calls)
     if scenario == "native-checklist":
-        identity = next(call for call in witness.call_args_list if call.args[0].get("coverage") == "native_document_heading")
-        assert identity.args[0]["page"] == 2
-        import hashlib
-
-        assert identity.args[0]["source_sha256"] == hashlib.sha256(before).hexdigest()
-        with fitz.open(path) as document:
-            assert document[1].get_textbox(fitz.Rect(identity.args[0]["bbox"])).strip() == "生产件批准交付物文件清单"
+        # The native heading excludes this appendix before the visual facts are requested.
+        objects = psw_scope._Objects(audit, _source_identity(audit, {}), {})
+        heading = next(args[0] for args, _ in objects.sources if args[0].get("coverage") == "native_document_heading")
+        assert heading["page"] == 2
+        with fitz.open(path) as pdf:
+            assert pdf[1].get_textbox(fitz.Rect(heading["bbox"])).strip() == "生产件批准交付物文件清单"

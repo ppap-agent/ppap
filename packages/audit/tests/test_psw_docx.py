@@ -9,6 +9,7 @@ import pytest
 from audit.contracts import AuditInput, RuleInput
 from audit.engine.runtime import bind_runtime
 from audit.kinds import PpapDocumentType
+from audit.models import WordCell
 from docx import Document, oxml
 from PIL import Image
 
@@ -107,7 +108,12 @@ class WordVisualRuntime:
 
 
 @pytest.fixture(params=["li/L17", "nio/N17"])
-def audit(request, monkeypatch, run_checks):
+def leaf(request):
+    return request.param
+
+
+@pytest.fixture
+def audit(leaf, monkeypatch, run_checks):
     monkeypatch.setattr("documents.ai.run_json", lambda *args, **kwargs: pytest.fail("DOCX must not call the text model"))
 
     def check(path, runtime):
@@ -115,7 +121,7 @@ def audit(request, monkeypatch, run_checks):
             results = run_checks(
                 AuditInput(audit_id="psw-word", file_url=str(path)),
                 RuleInput(rule_id="confirmed-psw-rules", type=PpapDocumentType.PSW.get_type_name(), rules=[{"id": str(index)} for index in range(1, 11)]),
-                leaf=request.param,
+                leaf=leaf,
             )
         assert runtime.unexpected_calls == []
         return results
@@ -123,7 +129,7 @@ def audit(request, monkeypatch, run_checks):
     return check
 
 
-def test_native_word_fields_and_controls_remain_known_while_visuals_stay_unconfirmed(tmp_path, audit):
+def test_native_word_fields_and_controls_remain_known_while_visuals_stay_unconfirmed(tmp_path, audit, leaf):
     path = tmp_path / "psw.docx"
     psw_document().save(path)
     runtime = WordVisualRuntime()
@@ -136,11 +142,17 @@ def test_native_word_fields_and_controls_remain_known_while_visuals_stay_unconfi
     assert results[0].evidence.source_format == "docx"
     assert results[2].evidence.used == "none"
     assert results[2].evidence.sources == ()
-    assert results[4].evidence.used == "structure"
-    assert results[4].evidence.diagnostics[0].code == "psw.visual.unconfirmed"
+    gaps = {gap.point_id for gap in results[4].proof.proof_points()}
+    if leaf == "li/L17":
+        assert results[4].evidence.used == "structure"
+        assert {source.excerpt for source in results[4].evidence.sources} == {"赵六"}
+        assert gaps == {"psw:psw_stamp_present"}
+    else:
+        assert results[4].evidence.used == "none"
+        assert gaps == {"psw:psw_stamp_present", "psw:authorized_signature_present"}
 
 
-def test_missing_stamp_images_and_required_checkmarks_do_not_invent_passes(tmp_path, audit):
+def test_missing_stamp_images_and_required_checkmarks_do_not_invent_passes(tmp_path, audit, leaf):
     path = tmp_path / "psw.docx"
     psw_document(images=False, checkboxes=False).save(path)
     runtime = WordVisualRuntime()
@@ -149,6 +161,8 @@ def test_missing_stamp_images_and_required_checkmarks_do_not_invent_passes(tmp_p
 
     assert [results[index].status for index in (2, 4, 6, 7)] == ["NG", "NG", "NG", "NG"]
     assert results[2].evidence.used == "structure"
+    defects = {defect.point_id for defect in results[4].proof.proof_points()}
+    assert defects == ({"psw:psw_stamp_present"} if leaf == "li/L17" else {"psw:psw_stamp_present", "psw:authorized_signature_present"})
 
 
 @pytest.mark.parametrize("control", ["nested-checkbox", "generic-checkbox-character"])
@@ -199,6 +213,25 @@ def test_merged_disposition_cell_preserves_multiple_selected_options(tmp_path, a
     results = audit(path, WordVisualRuntime())
 
     assert results[7].status == "NG"
+    (defect,) = results[7].proof.proof_points()
+    assert [ref.locator for ref in defect.sources] == [WordCell(table=2, row=45, column=2)]
+    assert "同时勾选批准、条件批准" in defect.observation
+
+
+def test_filled_square_in_the_disposition_row_follows_the_customer_clause(tmp_path, audit, leaf):
+    path = tmp_path / "psw.docx"
+    document = psw_document(images=False)
+    document.tables[1].cell(44, 1).text = "■ 批准"
+    document.save(path)
+    result = audit(path, WordVisualRuntime())[7]
+    assert result.status == ("PASS" if leaf == "nio/N17" else "UNABLE")
+
+
+def test_unassigned_graphics_do_not_prove_bare_options_unchecked(tmp_path, audit):
+    path = tmp_path / "psw.docx"
+    psw_document(checkboxes=False, images=True).save(path)
+    result = audit(path, WordVisualRuntime())[7]
+    assert result.status == "UNABLE"
 
 
 def test_ambiguous_primary_tables_do_not_send_arbitrary_images_to_visual_rules(tmp_path, audit):
@@ -277,7 +310,7 @@ def test_unparsed_graphic_footnote_does_not_prove_an_absent_stamp(tmp_path, monk
 def test_word_native_source_reads_bind_real_version_and_original_cell(tmp_path, version):
     import importlib
 
-    from audit.models import WordCell, WordParagraph
+    from audit.models import WordParagraph
     from audit.standard_suites import predefined_directory_suites
     from audit.tools.carrier_proofs import PSW_DOCX_CONTRACT, open_carrier_workbook
     from documents.original import Original

@@ -126,3 +126,19 @@ def native_table_pdf():
         return regions
 
     return write
+
+
+@pytest.fixture
+def psw_facts():
+    """Give each synthetic warrant field a distinct original location."""
+    from audit.models import EvidenceSource, ExcelCell
+    from audit.tools.audit_ir import Read, Unread
+
+    def located(**values):
+        facts = {}
+        for row, (field, value) in enumerate(values.items(), 1):
+            source = EvidenceSource(file_version_id="warrant", kind="visual", locator=ExcelCell(sheet="PSW", cell=f"B{row}"))
+            facts[field] = Unread(f"未能读清{field}", source) if value is None else Read(value, source)
+        return facts
+
+    return located

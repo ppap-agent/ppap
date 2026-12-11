@@ -530,3 +530,17 @@ def test_a_nested_object_outside_the_schema_gets_the_correction(monkeypatch):
     install(monkeypatch, {"checked": [{**response(False)[0], "verdict": "PASS"}]})
     with invalid_output("does not match the request schema"):
         observe_ocr_images(images(), {"checked": "实际勾选"}, Mock())
+
+
+@pytest.mark.parametrize("located", [False, True])
+@pytest.mark.parametrize("original", ["2026-12-12", "待定", "2026-12-129", ""])
+def test_approval_date_preserves_whatever_is_written_in_the_located_field(monkeypatch, located, original):
+    frames = images()
+    if located:
+        frames[0].locator["located_region"] = True
+    calls = install(monkeypatch, {"approval_date": original if located else response(original)})
+    witness = Mock()
+    result = observe_ocr_images(frames, {"approval_date": "认可情况日期栏原文"}, witness)
+    assert result["approval_date"] == original
+    assert witness.call_args.args[0]["page"] == 2
+    assert "照录认可情况日期栏中的原文" in calls[0][1]

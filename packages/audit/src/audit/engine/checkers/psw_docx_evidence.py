@@ -12,9 +12,9 @@ from zipfile import ZipFile
 from documents.word import WordBlock, WordDocument, WordParagraphBlock, WordTableBlock
 from PIL import Image
 
-from audit.contracts import EvidenceSource
 from audit.engine.checkers.ocr_visual_facts import OcrImage, observe_ocr_images
-from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS
+from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, SIGNATURE_IMAGE_DESCRIPTION
+from audit.tools.audit_ir import Read
 from audit.tools.read import evidence_source
 from audit.tools.visual import VisualFactsUnavailable
 
@@ -62,7 +62,7 @@ def _document_text(document: WordDocument) -> str:
     return "\n".join(lines)
 
 
-def read_psw_word_images(dmap: _DocxLocatorMap, version: str) -> tuple[dict[str, object], list[tuple[str, EvidenceSource]]]:
+def read_psw_word_images(dmap: _DocxLocatorMap, version: str, *, signature_image_only: bool = False) -> tuple[dict[str, object], list[tuple[str, Read[Any]]]]:
     """Read the shared signature and stamp fields once, keeping each observation at its original location."""
     images: list[OcrImage] = []
     for item in dmap.images:
@@ -86,13 +86,15 @@ def read_psw_word_images(dmap: _DocxLocatorMap, version: str) -> tuple[dict[str,
         }
         images.append(OcrImage(output.getvalue(), locator, width, height))
     fields = {field: description for number in (3, 5) for field, description in PSW_RULE_FIELDS[number].items()}
-    located: list[tuple[str, EvidenceSource]] = []
+    if signature_image_only:
+        fields["authorized_signature_present"] = SIGNATURE_IMAGE_DESCRIPTION
+    located: list[tuple[str, Read[Any]]] = []
 
     def witness(raw: dict[str, Any], excerpt: str, *, visual: bool = False) -> None:
         locator = dmap.source_locator(raw["part"], raw["path"]) if raw.get("kind") == "docx_image" else raw
         if locator is not None:
             source = evidence_source(version, locator, excerpt, visual=visual)
-            located.append((str(raw.get("fact") or ""), source))
+            located.append((str(raw.get("fact") or ""), Read(raw.get("observed_value"), source)))
 
     facts = observe_ocr_images(images, fields, witness, context=_document_text(dmap.document))
     return facts, located
