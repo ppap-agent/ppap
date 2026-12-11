@@ -770,7 +770,7 @@ def require_imprint(read: Chart) -> Verdict:
     # "Unreadable by the reader" is neither a located imprint nor an established absence: no point is located.
     if "无法辨识" in result.reason:
         return replace(result, reason="图像识读未能看清原件上是否有受控章及章内文字，按无法辨识判不通过，请人工复核。")
-    negative = visual_witnesses(read.facts.reads.sources, "controlled_stamp", False)
+    negative = visual_witnesses(read.facts.reads, "controlled_stamp", False)
     point = condition_failure(point_id="controlled-stamp", requirement=CONTROLLED_STAMP, observation=NO_STAMP, sources=negative)
     # The rendering covers the print areas only: the reason says what the image reading saw, not the whole original.
     return diagnosed(replace(result, reason=f"{NO_STAMP}（原件图像目视识读，请对照原件核实）。"), point, complete=True)
@@ -958,7 +958,7 @@ def visual_requirements(read: Chart, fields: dict[str, str], description: str, *
     return diagnosed(
         result,
         *(
-            condition_failure(point_id=field, requirement=MARK_POINTS[field][0], observation=MARK_POINTS[field][1], sources=visual_witnesses(reading.sources, field, False))
+            condition_failure(point_id=field, requirement=MARK_POINTS[field][0], observation=MARK_POINTS[field][1], sources=visual_witnesses(reading, field, False))
             for field, yes in states.items()
             if yes is False
         ),

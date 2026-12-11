@@ -26,9 +26,10 @@ from uuid import uuid4
 
 from audit.checker_core import ExecutionSnapshot, FrozenTarget, checker_digest, clause_ids, validate_results
 from audit.clauses import Clause
-from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput, UnavailableSourceError
+from audit.contracts import AuditInput, AuditResultItem, EvidenceDiagnostic, EvidenceSource, GroupContextInput, RuleInput, UnavailableSourceError
 from audit.engine.rule_engine.context import GuardStop
 from audit.engine.runtime import bind_clause_deadline, bind_runtime
+from audit.models import PdfBlock, PdfCell, PdfPage
 from audit.standard_library import AuthoredCheckerError
 from documents.original import Original
 
@@ -129,21 +130,17 @@ def _error(clause_id: str, status: str, code: str) -> AuditResultItem:
     return AuditResultItem(classification="规则审核", item=clause_id, priority="P0", status=status, suggestions=code, clause_id=clause_id)
 
 
-def _page_locator(parsed: dict[str, Any], target_id: str, paths: Mapping[str, Path], pages: dict[str, list[tuple[float, float]]]) -> dict[str, Any] | None:
-    """A checker's PDF region, published by its page once that page exists in the frozen original.
-
-    Evidence in a PDF needs only its file and page (product owner, 2026-12-04). The region stays when it is a valid
-    unrotated area of that page; the checker's other provenance fields stay internal. A page the original does not
-    have, or a file outside this round, stays unpublishable.
-    """
+def _page_locator(source: EvidenceSource, paths: Mapping[str, Path], pages: dict[str, list[tuple[float, float]]]) -> bool:
+    """Verify a cited PDF page and any explicit bounds against the frozen file."""
     import fitz
-    from documents.pdf.observations import valid_pdf_bbox
 
-    version = str(parsed.get("file_version_id") or target_id)
+    locator = source.locator
+    if not isinstance(locator, (PdfPage, PdfBlock, PdfCell)):
+        return True
+    version = source.file_version_id
     path = paths.get(version)
-    page = parsed.get("page")
-    if path is None or path.suffix.lower() != ".pdf" or type(page) is not int:
-        return None
+    if path is None or path.suffix.lower() != ".pdf":
+        return False
     if version not in pages:
         sizes: list[tuple[float, float]] = []
         try:
@@ -154,49 +151,32 @@ def _page_locator(parsed: dict[str, Any], target_id: str, paths: Mapping[str, Pa
         except Exception:
             sizes = []
         pages[version] = sizes
-    if not 1 <= page <= len(pages[version]):
-        return None
-    locator: dict[str, Any] = {"kind": "pdf_page", "file_version_id": version, "page": page}
-    if "source_sha256" in parsed:
-        locator["source_sha256"] = parsed["source_sha256"]
-    bbox = parsed.get("bbox")
-    if parsed.get("coordinate_system") == "pdf_points_unrotated" and valid_pdf_bbox(bbox, *pages[version][page - 1]):
-        locator["region"] = list(bbox or ())
-    return locator
+    if not 1 <= locator.page <= len(pages[version]):
+        return False
+    if not isinstance(locator, PdfPage) or locator.region is None:
+        return True
+    width, height = pages[version][locator.page - 1]
+    left, top, right, bottom = locator.region
+    return 0 <= (0 if left is None else left) < (width if right is None else right) <= width and 0 <= (0 if top is None else top) < (height if bottom is None else bottom) <= height
 
 
-def _evidence_references(
-    result: AuditResultItem | dict[str, Any], target_id: str, paths: Mapping[str, Path] | None = None, pages: dict[str, list[tuple[float, float]]] | None = None
-) -> dict[str, Any]:
-    data = result.model_dump(mode="json") if isinstance(result, AuditResultItem) else dict(result)
-    if "evidence_file_version_ids" in data:
-        return data
+def _evidence_references(result: AuditResultItem, target_id: str, paths: Mapping[str, Path] | None = None, pages: dict[str, list[tuple[float, float]]] | None = None) -> dict[str, Any]:
     versions = {target_id}
-    evidence = data.get("evidence") or {}
-    points = data.get("diagnostic_points") or []
-    for point in points:
-        versions.update(point.get("checked_versions") or ())
-    original_locators = {}
-    for source in evidence.get("sources", ()):
-        locator = source.get("locator", "")
-        if isinstance(locator, str) and locator.startswith("{"):
-            try:
-                parsed = json.loads(locator)
-            except ValueError:
-                continue
-            if isinstance(parsed, dict) and parsed.get("kind") == "pdf_region" and paths is not None:
-                if (page_locator := _page_locator(parsed, target_id, paths, pages if pages is not None else {})) is not None:
-                    parsed = page_locator
-                    source["locator"] = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
-                    original_locators[locator] = source["locator"]
-            if isinstance(parsed, dict) and parsed.get("file_version_id"):
-                versions.add(str(parsed["file_version_id"]))
-    for point in points:
-        for source in point.get("sources", ()):
-            if source["locator"] in original_locators:
-                source["locator"] = original_locators[source["locator"]]
-    data["evidence_file_version_ids"] = sorted(versions)
-    return data
+    for point in result.diagnostic_points:
+        versions.update(getattr(point, "checked_versions", ()))
+    evidence = result.evidence
+    if evidence is not None:
+        if paths is not None:
+            page_sizes = pages if pages is not None else {}
+            sources = tuple(source for source in evidence.sources if _page_locator(source, paths, page_sizes))
+            if len(sources) != len(evidence.sources):
+                diagnostic = EvidenceDiagnostic(code="unlocated_pdf_observation", stage="structure", severity="error", message="PDF 读取未能定位到原件位置。", blocks_pass=True)
+                evidence = evidence.model_copy(update={"sources": sources, "diagnostics": (*evidence.diagnostics, diagnostic)})
+                result = result.model_copy(update={"evidence": evidence})
+                if result.status == "PASS":
+                    result = result.model_copy(update={"status": "UNABLE", "suggestions": diagnostic.message})
+        versions.update(source.file_version_id for source in evidence.sources)
+    return {**result.model_dump(mode="json"), "evidence_file_version_ids": sorted(versions)}
 
 
 def run_audit(
@@ -305,6 +285,8 @@ def run_audit(
                             resolved = getattr(modules.get(name), function, None)
                             if not callable(resolved):
                                 raise AuditRunError("checker_entrypoint_missing")
+                            if entrypoint != "checker:create_audit" and not isinstance(resolved, Clause):
+                                raise AuditRunError("checker_invalid_entrypoint")
                             entrypoints[entrypoint] = resolved
                         results = []
                         # Share immutable reads across sibling clauses, but release the document at the target boundary.
@@ -339,13 +321,10 @@ def run_audit(
                                         item = check_factory(context, entrypoints[selected_entrypoint])
                                     else:
                                         check = entrypoints[selected_entrypoint]
-                                        if isinstance(check, Clause):
-                                            if check.identifier != clause:
-                                                raise AuditRunError("checker_clause_binding_mismatch")
-                                            rule_row = next(row for row in context.rule.rules if row["id"] == clause)
-                                            item = check(original, group, category=rule_row.get("category") or "规则审核", priority=rule_row.get("priority") or "P0")
-                                        else:
-                                            item = check(context)
+                                        if check.identifier != clause:
+                                            raise AuditRunError("checker_clause_binding_mismatch")
+                                        rule_row = next(row for row in context.rule.rules if row["id"] == clause)
+                                        item = check(original, group, category=rule_row.get("category") or "规则审核", priority=rule_row.get("priority") or "P0")
                                 if item is None:
                                     item = _error(clause, "ERR", "checker_missing_result")
                             except ClauseTimeout:

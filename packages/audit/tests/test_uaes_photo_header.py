@@ -1,6 +1,5 @@
 """PHOTO:1 follows the encoded file type and cites the bytes that establish it."""
 
-import json
 import zipfile
 
 import pytest
@@ -16,7 +15,7 @@ def test_image_header_controls_format_and_evidence(tmp_path, suffix, encoding, s
     assert (result.status, result.evidence.source_format, result.checks_performed) == ("PASS", source_format, 1)
     assert encoding in result.suggestions
     (source,) = result.evidence.sources
-    assert json.loads(source.locator) == {"kind": "file_version", "bytes": "0-15", "file_version_id": path.name}
+    assert {**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} == {"kind": "file_version", "bytes": "0-15", "file_version_id": path.name}
     assert path.read_bytes()[:8].hex(" ") in source.excerpt
 
 
@@ -49,7 +48,7 @@ def test_incomplete_or_unrecognised_header_cites_only_existing_bytes(tmp_path, d
     expected = {"kind": "file_version", "file_version_id": path.name}
     if data:
         expected["bytes"] = f"0-{len(data) - 1}"
-    assert json.loads(source.locator) == expected
+    assert {**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} == expected
     assert (data.hex(" ") if data else "0 字节") in source.excerpt
 
 

@@ -1,6 +1,5 @@
 """The actual rejection column, approval route and the selected part's deviation list."""
 
-import json
 from datetime import date
 
 import pytest
@@ -46,9 +45,9 @@ def test_confirmed_rejection_survives_another_missing_category(tmp_path):
     sheet.delete_rows(7)
     item = clause_1(save(book, tmp_path / "认可.xlsx"))
     assert item.status == "NG" and "材料有否决标记" in item.suggestions
-    assert any(json.loads(s.locator).get("cell") == "D5" for s in item.evidence.sources)
+    assert any(getattr(s.locator, "cell", None) == "D5" for s in item.evidence.sources)
     (veto,) = item.diagnostic_points
-    assert veto.kind == "condition_failed" and [json.loads(s.locator)["cell"] for s in veto.sources] == ["D5"]
+    assert veto.kind == "condition_failed" and [s.locator.cell for s in veto.sources] == ["D5"]
 
 
 @pytest.mark.parametrize(("answer", "expected"), [(True, "NG"), (None, "UNABLE")])
@@ -116,7 +115,7 @@ def test_deadlines_come_from_the_matching_sheet_of_the_reference(tmp_path, monke
     item = clause_1(path, batch)
     assert item.status == expected, item.suggestions
     if expected == "PASS":
-        assert any(json.loads(s.locator).get("file_version_id") == "list" and json.loads(s.locator).get("sheet") == "偏差清单2" and "2099" in s.excerpt for s in item.evidence.sources)
+        assert any(s.file_version_id == "list" and getattr(s.locator, "sheet", None) == "偏差清单2" and "2099" in s.excerpt for s in item.evidence.sources)
         assert "2001-01-01" not in item.suggestions
     else:
         assert next(p.document for p in item.diagnostic_points if p.kind == "missing_document") == "偏差认可汇总清单"
@@ -151,7 +150,7 @@ def test_one_unknown_deviation_date_cannot_hide_another_expired_row(tmp_path, mo
     assert item.status == "NG", item.suggestions
     assert "2001-01-01" in item.suggestions and "未能读取" in item.suggestions
     assert "两处期限不一致" not in item.suggestions
-    sources = {(json.loads(source.locator).get("cell"), source.excerpt) for source in item.evidence.sources}
+    sources = {(getattr(source.locator, "cell", None), source.excerpt) for source in item.evidence.sources}
     assert ("D5" if bad_row_first else "D4", "临时偏差至2001-01-01") in sources
 
 
@@ -249,7 +248,7 @@ def test_independent_deadline_and_list_obligations(tmp_path, monkeypatch, has_de
         (point,) = fields
         assert point.field == "整改承诺的完成期限"
         assert point.sources[0] in result.evidence.sources
-        assert json.loads(point.sources[0].locator)["cell"] == "A9"
+        assert point.sources[0].locator.cell == "A9"
 
 
 def test_missing_deadline_stops_before_the_expired_list(tmp_path, monkeypatch):
@@ -263,7 +262,7 @@ def test_missing_deadline_stops_before_the_expired_list(tmp_path, monkeypatch):
     assert result.status == "NG"
     assert "缺期限" in result.suggestions and "2001-01-01" not in result.suggestions
     assert not result.diagnostic_complete
-    assert {(p.point_id.split(":")[0], json.loads(p.sources[0].locator)["cell"]) for p in result.diagnostic_points} == {("deadline", "A9")}
+    assert {(p.point_id.split(":")[0], p.sources[0].locator.cell) for p in result.diagnostic_points} == {("deadline", "A9")}
 
 
 @pytest.mark.parametrize(

@@ -1,7 +1,6 @@
 """Production CP clause entries on paired, renamed native originals. No model/online accuracy claim."""
 
 import contextlib
-import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -192,7 +191,7 @@ PLAN_TEST = (OP, MEASURE, "产品特性", "规格/描述", "频率", "控制方�
 
 
 def cells_of(item):
-    return {json.loads(source.locator).get("cell") for source in item.evidence.sources} if item.evidence else set()
+    return {getattr(source.locator, "cell", None) for source in item.evidence.sources} if item.evidence else set()
 
 
 @pytest.mark.parametrize(("period", "expected", "read"), [("每年", "PASS", False), ("每批", "NG", False), ("1次/12个月", "PASS", True), ("每十年", "NG", True)])
@@ -590,10 +589,10 @@ def test_a_counterpart_of_another_part_names_both_numbers_and_asks_to_make_them_
     assert verdict.status == "NG", verdict.suggestions
     # Which number is the part submitted is not the checker's to say: no "hand in the other part's file".
     assert not [point for point in verdict.diagnostic_points if point.kind == "wrong_document"]
-    (point,) = [point for point in verdict.diagnostic_points if point.point_id.startswith("batch:part-mismatch")]
+    (point,) = [point for point in verdict.diagnostic_points if point.point_id.startswith("part-mismatch:") and point.merge_scope == "batch"]
     assert point.observation == "控制计划写的零件号是 Zb-27，《采购件质量计划（PGQP1）》写的是 Zb-28"
     assert point.requirement == "确定本次送审的零件号，控制计划和《采购件质量计划（PGQP1）》写成一致"
-    assert [(json.loads(source.locator)["sheet"], json.loads(source.locator)["cell"]) for source in point.sources] == [("供应商控制计划", "B1"), ("PGQP1", "B1")]
+    assert [(source.locator.sheet, source.locator.cell) for source in point.sources] == [("供应商控制计划", "B1"), ("PGQP1", "B1")]
 
 
 def test_a_row_without_a_carrier_says_its_stage_and_operation(tmp_path):

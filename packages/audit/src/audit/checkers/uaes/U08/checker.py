@@ -496,6 +496,7 @@ def clause_3(read: PlanFacts) -> Verdict:
         # This proves the type defect, but does not read the independent stamp obligation.
         return diagnosed(production, _observed("production-type", "控制计划类型选“量产”或“SOP”", f"控制计划类型为“{written}”", type_sources))
     before_stamp = tuple(read.facts.reads.sources)
+    before_visual = len(read.facts.reads.visual_observations)
     absent = read.pdf_without_stamp()
     mark = ng(absent, None) if absent else controlled_stamp(read.doc, read.target, read.facts.reads, unreadable_fails=False)
     if mark.status in {"UNABLE", "ERR"}:
@@ -507,8 +508,11 @@ def clause_3(read: PlanFacts) -> Verdict:
     pending = f"控制计划类型为“{checked[0]}”，但选项“{unseen[0]}”的勾选框在原件中不可读{at}，尚不能确认唯一为量产；{mark.reason}" if unseen else ""
     result = require(condition, passed=reason, failed=reason, unknown=pending)
     if mark.status == "NG":
-        observations = tuple(s for s in read.facts.reads.sources if s not in before_stamp)
-        witnesses = observations if absent else visual_witnesses(observations, "controlled_stamp", False)
+        witnesses = (
+            tuple(source for source in read.facts.reads.sources if source not in before_stamp)
+            if absent
+            else visual_witnesses(read.facts.reads.visual_observations[before_visual:], "controlled_stamp", False)
+        )
         return diagnosed(result, _observed("controlled-stamp", "控制计划上盖受控章", "没有受控章", witnesses), complete=not unseen)
     return result
 
@@ -1139,7 +1143,7 @@ def clause_8(read: PlanFacts) -> Verdict:
     # 修订 6: without a purchased-part quality plan, or with one that has no PGQP1 table, this clause fails as well;
     # that missing document is counted once for the package, not again here.
     found, missing, notes, opened = read.sources_by_identity(COUNTERPARTS, required=(_PFD, _PFMEA, _PGQP1), tables={_PGQP1: "PGQP1"}, table_required=True)
-    read.document_points[:] = [need for need in read.document_points if not str(getattr(need, "document", None) or need.point_id.removeprefix("batch:part-mismatch:")).startswith("采购件质量计划")]
+    read.document_points[:] = [need for need in read.document_points if not str(getattr(need, "document", None) or need.point_id.removeprefix("part-mismatch:")).startswith("采购件质量计划")]
     if missing:
         extra = "；另" + "；".join(opened) + "，需人工复核" if opened else ""
         table = "（采购件质量计划须含PGQP1表）" if any("采购件质量计划" in text for text in missing) else ""

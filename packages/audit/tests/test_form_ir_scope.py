@@ -1,6 +1,5 @@
 """Signed clauses on replacement originals (recorded visual readings only where explicitly named)."""
 
-import json
 from io import BytesIO
 from pathlib import Path
 
@@ -123,7 +122,7 @@ def test_figure_caption_in_original_does_not_demand_resubmission(tmp_path):
     book.save(path)
     result = inspection.clause_4(path)
     assert result.status == "UNABLE" and not any(p.kind in {"missing_document", "wrong_document"} for p in result.diagnostic_points)
-    assert any(json.loads(s.locator).get("cell") == "A1" and s.excerpt == "气泡图" for s in result.evidence.sources)
+    assert any(getattr(s.locator, "cell", None) == "A1" and s.excerpt == "气泡图" for s in result.evidence.sources)
 
 
 def test_permitted_signature_region_continues_below_label(tmp_path, monkeypatch):
@@ -161,7 +160,7 @@ def test_each_submitted_history_sheet_is_checked_with_data_evidence(tmp_path, de
     book.save(path)
     result = history.required_values_and_dates(path)
     assert result.status == "NG" and "数量" in result.suggestions
-    assert {json.loads(s.locator).get("sheet") for s in result.evidence.sources if json.loads(s.locator).get("cell") == "B2"} == set(book.sheetnames)
+    assert {getattr(s.locator, "sheet", None) for s in result.evidence.sources if getattr(s.locator, "cell", None) == "B2"} == set(book.sheetnames)
 
 
 def test_change_header_cannot_borrow_from_later_titled_table(tmp_path):
@@ -172,7 +171,7 @@ def test_change_header_cannot_borrow_from_later_titled_table(tmp_path):
     book.save(path)
     result = history.required_columns(path)
     assert result.status == "NG" and "时间" in result.suggestions
-    assert all(json.loads(s.locator).get("cell", "")[1:] != "4" for s in result.evidence.sources)
+    assert all(getattr(s.locator, "cell", "")[1:] != "4" for s in result.evidence.sources)
 
 
 def test_optional_column_does_not_erase_written_expiry(tmp_path, monkeypatch):
@@ -339,7 +338,7 @@ def test_read_original_bubble_entries_in_both_directions(tmp_path, monkeypatch, 
     monkeypatch.setattr("audit.checker_lib.uaes.inspection_drawing.transcribe", read)
     result = inspection.clause_4(path, GroupContextInput(by_audit_id={"drawing": attachment}))
     assert result.status == status, result.suggestions
-    assert any(json.loads(s.locator).get("file_version_id") == "drawing" for s in result.evidence.sources)
+    assert any(s.file_version_id == "drawing" for s in result.evidence.sources)
 
 
 def test_three_native_approval_signoff_fields_are_read_in_their_own_rows(tmp_path, monkeypatch):

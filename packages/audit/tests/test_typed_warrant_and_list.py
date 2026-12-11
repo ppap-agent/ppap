@@ -1,7 +1,5 @@
 """Located form and cross-file requirements, rather than guesses based on the final Chinese reason."""
 
-import json
-
 import fitz
 import pytest
 from audit.checkers.uaes.U12 import checker as scl
@@ -31,7 +29,7 @@ def submit(target, ref=None, kind="E12"):
 
 def anchors(result, point):
     assert result.evidence and all(source in result.evidence.sources for source in point.sources)
-    return [json.loads(source.locator) for source in point.sources]
+    return [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in point.sources]
 
 
 def test_disjoint_part_sets_show_both_original_roles_not_an_instruction_to_change_the_list(tmp_path):
@@ -96,7 +94,8 @@ def test_mismatched_psw_name_is_located_at_both_original_values_without_guessing
     (point,) = result.diagnostic_points
     assert point.kind == "mismatch" and (point.expected, point.actual) == ("Valve", "Housing")
     left, right = anchors(result, point)
-    assert (left["file_version_id"], left["kind"], left["fact"]) == ("W", "pdf_region", "part_name")
+    assert (left["file_version_id"], left["kind"], left["page"]) == ("W", "pdf_page", 1)
+    assert point.sources[0].excerpt.endswith("Valve")
     assert (right["file_version_id"], right["cell"]) == ("CP", "B2")
     assert result.diagnostic_complete
 
@@ -118,7 +117,7 @@ def test_form_obligation_uses_its_own_checkbox_receipt(tmp_path, monkeypatch, cl
     assert result.status == "NG", result.suggestions
     point = next(p for p in result.diagnostic_points if p.point_id == key)
     assert point.kind == "condition_failed"
-    assert all(loc.get("fact") == key and loc["kind"] == "pdf_region" for loc in anchors(result, point))
+    assert all(loc["kind"] == "pdf_page" and loc["page"] == 1 and loc["region"] for loc in anchors(result, point))
 
 
 def test_warrant_rejection_needs_both_the_yes_and_the_negative_original_not_the_first_evidence(tmp_path, monkeypatch):
@@ -135,7 +134,8 @@ def test_warrant_rejection_needs_both_the_yes_and_the_negative_original_not_the_
     result = psw.clause_6(doc, submit(doc))
     assert result.status == "NG"
     point = next(p for p in result.diagnostic_points if p.point_id == "conclusion:material")
-    assert {loc["fact"] for loc in anchors(result, point)} == {"material", "meets_requirements"}
+    assert len({tuple(loc["region"]) for loc in anchors(result, point)}) == 2
+    assert any("NG" in source.excerpt for source in point.sources)
     assert not result.diagnostic_complete  # Other results are still unread.
 
 

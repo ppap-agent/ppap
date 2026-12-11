@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import unicodedata
 import zipfile
@@ -997,7 +996,7 @@ class FeatureList:
         if site is None:
             return ()
         self.tables.reads.include((site,))
-        locator = {key: value for key, value in json.loads(site.locator).items() if key != "file_version_id"}
+        locator = site.locator.model_dump(mode="json")
         # What was read, per part number as each row writes it: its rows and, of the fields the list has, the blank ones.
         checked = [label for label, found in present if found]
         absent = [label for label, found in present if not found]

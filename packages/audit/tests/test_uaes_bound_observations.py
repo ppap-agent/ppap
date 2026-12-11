@@ -1,7 +1,5 @@
 """Production-entry counterexamples: change one role, source, or coverage fact, not the rule."""
 
-import json
-
 import fitz
 import pytest
 from audit.checkers.uaes.U03.checker import clause_1 as certificate
@@ -89,7 +87,7 @@ def test_conflicting_partial_material_record_cannot_be_dropped(tmp_path, marks, 
     peer = write(tmp_path / "peer.xlsx", [*paired, ["牌号", third]])
     result = required_mark_and_agreement(spec, group([("图纸", peer)]))
     assert result.status == status, result.suggestions
-    assert any(s.excerpt == third and json.loads(s.locator)["file_version_id"] == peer.name for s in result.evidence.sources)
+    assert any(s.excerpt == third and s.file_version_id == peer.name for s in result.evidence.sources)
 
 
 @pytest.mark.parametrize(("party", "status"), [("供应商", "PASS"), ("客户", "NG")])
@@ -135,7 +133,7 @@ def test_authoritative_part_precedes_fallback(tmp_path, marks, present, value, p
     result = trial(own, group(peers))
     assert result.status == status, result.suggestions
     if present:
-        assert any(json.loads(s.locator)["file_version_id"] == "binding.xlsx" for s in result.evidence.sources)
+        assert any(s.file_version_id == "binding.xlsx" for s in result.evidence.sources)
 
 
 def test_signer_role_under_signature_table_not_embedded_in_label(tmp_path):
@@ -175,7 +173,7 @@ def test_material_supplier_code_and_date_are_values_not_headers(tmp_path):
     )
     result = material_fields(path)
     assert result.status == "NG" and all(t in result.suggestions for t in ("一级供应商代码", "填表日期")), result.suggestions
-    assert {"D3", "B4"} <= {json.loads(s.locator).get("cell") for s in result.evidence.sources}
+    assert {"D3", "B4"} <= {getattr(s.locator, "cell", None) for s in result.evidence.sources}
 
 
 @pytest.mark.parametrize(("extra", "status"), [(None, "UNABLE"), ("联泉实验室不在认可范围。无附页", "NG"), ("覆盖实验室：联泉实验室", "PASS")])

@@ -1,6 +1,5 @@
 """Exercise the certificate checker with local originals and a controlled visual reader."""
 
-import json
 from datetime import date
 
 import pytest
@@ -116,7 +115,7 @@ def test_certificate_seal(tmp_path, monkeypatch, extension, seal, status, reason
     assert (result.clause_id, result.status) == ("LAB:1", status)
     assert reason in result.suggestions
     assert {source.kind for source in result.evidence.sources} == {"structure", "visual"}
-    assert {json.loads(source.locator)["file_version_id"] for source in result.evidence.sources} == {certificate.name}
+    assert {source.file_version_id for source in result.evidence.sources} == {certificate.name}
 
 
 def test_report_issued_after_expiry_when_seal_unknown(tmp_path, monkeypatch):
@@ -134,7 +133,7 @@ def test_report_issued_after_expiry_when_seal_unknown(tmp_path, monkeypatch):
     assert result.status == "NG"
     assert "签发日期2100-01-01晚于证书截止日期2099-12-31" in result.suggestions
 
-    locators = [json.loads(source.locator) for source in result.evidence.sources]
+    locators = [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in result.evidence.sources]
     assert {"kind": "xlsx_cell", "file_version_id": "report", "sheet": "Sheet", "cell": "A2"} in locators
 
 
@@ -169,7 +168,7 @@ def test_report_date_binds_to_its_own_version_and_field(tmp_path, monkeypatch, i
     assert result.status == status
     if status == "UNABLE":
         assert "签发日期尚未核实" in result.suggestions
-    cited = [json.loads(source.locator) for source in result.evidence.sources]
+    cited = [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in result.evidence.sources]
     cells = {loc.get("cell") for loc in cited if loc["file_version_id"] == "report-v2"}
     assert {"A1", "B1", "A3"} <= cells
     assert ("B3" in cells) == (issued is not None)

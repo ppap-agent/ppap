@@ -1,7 +1,5 @@
 """Exercise all six checks against Word and Excel originals and the actual PSW fields."""
 
-import json
-
 import pytest
 from audit.checkers.uaes.U15.checker import clause_1
 from audit.contracts import AuditInput, GroupContextInput
@@ -56,7 +54,7 @@ def test_all_six_requirements_have_original_witnesses(form, monkeypatch):
     assert "检验结论勾选“合格”" in item.suggestions and "UAES侧工艺、质量栏均已签署" in item.suggestions
     assert item.checks_performed == len(item.evidence.sources)
     assert any(s.kind == "visual" for s in item.evidence.sources)
-    sources = {(json.loads(s.locator)["file_version_id"], s.excerpt) for s in item.evidence.sources}
+    sources = {(s.file_version_id, s.excerpt) for s in item.evidence.sources}
     assert any(version == "psw-version" and "ＡＢ１" in excerpt for version, excerpt in sources)
     assert any(version != "psw-version" and "AB-1" in excerpt for version, excerpt in sources)
 
@@ -70,7 +68,7 @@ def test_a_proved_selection_failure_stops_further_reads(form, monkeypatch):
     assert points["selection:试装结论"].kind == "condition_failed"
     # Neither the UAES signatures nor the PSW part number are read after the proved failure.
     assert not read and "part-number" not in points and "零件号不一致" not in result.suggestions and not result.diagnostic_complete
-    assert all(json.loads(s.locator).get("file_version_id") != "psw-version" for s in result.evidence.sources)
+    assert all(s.file_version_id != "psw-version" for s in result.evidence.sources)
 
 
 def test_unsigned_and_unknown_signatures_are_reported_without_the_part_number(form, monkeypatch):
@@ -124,7 +122,7 @@ def test_unavailable_second_psw_cannot_establish_a_unique_basis(form, monkeypatc
     batch = GroupContextInput(by_doc_type={"零件提交保证书": [AuditInput(audit_id="psw", file_url=str(psw))]}, unavailable_files={"unread-psw": "PSW"})
     result = clause_1(form("试装单", rows()), batch)
     assert result.status == "UNABLE" and "无法读取" in result.suggestions
-    assert any(json.loads(s.locator)["file_version_id"] == "psw" for s in result.evidence.sources)
+    assert any(s.file_version_id == "psw" for s in result.evidence.sources)
 
 
 def test_unrelated_later_checkbox_cannot_sign_an_empty_conclusion(form, monkeypatch):
@@ -169,7 +167,7 @@ def test_same_round_part_evidence_cannot_come_from_a_different_role_or_type(form
     )
     result = clause_1(form("本轮试装单", rows()), batch)
     assert result.status == "UNABLE" and "读取客户零件号" in result.suggestions
-    assert all(json.loads(source.locator)["file_version_id"] != "other-type" for source in result.evidence.sources)
+    assert all(source.file_version_id != "other-type" for source in result.evidence.sources)
 
 
 def test_one_matching_psw_cannot_hide_conflicting_same_role_in_another(form, monkeypatch):
@@ -179,4 +177,4 @@ def test_one_matching_psw_cannot_hide_conflicting_same_role_in_another(form, mon
     )
     result = clause_1(form("本轮试装单", rows()), batch)
     assert result.status == "UNABLE" and "不能确定唯一" in result.suggestions
-    assert {"basis-0", "basis-1"} <= {json.loads(source.locator)["file_version_id"] for source in result.evidence.sources}
+    assert {"basis-0", "basis-1"} <= {source.file_version_id for source in result.evidence.sources}

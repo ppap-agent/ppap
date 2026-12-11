@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import re
 from pathlib import Path
 from typing import Any, Callable, Literal, cast
@@ -19,6 +18,8 @@ from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, Evidence
 from audit.engine.checkers.ocr_visual_facts import OcrImage, observe_ocr_images
 from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, evaluate_psw_observation
 from audit.engine.rule_engine import RuleContext
+from audit.models import ExcelCell
+from audit.tools.read import evidence_source
 
 
 def observe_excel_region(
@@ -344,7 +345,7 @@ def check_psw_submission_reason(agent: Any, ctx: RuleContext) -> tuple[str, str]
                 agent._psw_field_cache = {}
 
             def witness(locator, excerpt, *, visual=False):
-                sources.append(EvidenceSource(kind="visual" if visual else "structure", locator=json.dumps(locator, ensure_ascii=False, sort_keys=True), excerpt=str(excerpt)[:500]))
+                sources.append(evidence_source(locator.get("file_version_id") or agent.audit_file.audit_id, locator, excerpt, visual=visual))
 
             facts.update(observe_excel_region(agent.audit_file, sheet.ws, region, PSW_RULE_FIELDS[7], labels, cache=agent._psw_field_cache, witness=witness, whole_field=True))
     evidence_reader = getattr(agent, "_evidence_from_reads", None)
@@ -384,7 +385,7 @@ def check_psw_excel_fields(agent: Any, ctx: RuleContext, rule_no: int, *, typed_
     cache["source_sha256"] = digest
 
     def witness(locator, excerpt, *, visual=False):
-        source = EvidenceSource(kind="visual" if visual else "structure", locator=json.dumps(locator, ensure_ascii=False, sort_keys=True), excerpt=str(excerpt)[:500])
+        source = evidence_source(locator.get("file_version_id") or agent.audit_file.audit_id, locator, excerpt, visual=visual)
         if source not in sources:
             sources.append(source)
 
@@ -451,13 +452,11 @@ def native_cell_evidence(ctx: RuleContext, location: str) -> AuditEvidence | Non
         return None
     sources = []
     for version, sheet, row, column in reads:
-        payload = {"kind": "xlsx_cell", "sheet": sheet, "cell": f"{get_column_letter(column)}{row}"}
-        if version:
-            payload["file_version_id"] = version
         sources.append(
             EvidenceSource(
+                file_version_id=version or Path(unquote(urlparse(location).path)).name,
                 kind="structure",
-                locator=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                locator=ExcelCell(sheet=sheet, cell=f"{get_column_letter(column)}{row}"),
                 excerpt=ctx.cell_excerpt(version, sheet, row, column),
             )
         )

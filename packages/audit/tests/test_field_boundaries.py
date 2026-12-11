@@ -94,9 +94,7 @@ def test_part_and_operation_numbers_bind_the_corresponding_records(tmp_path, par
         elif plan_operation == "100":
             assert "未体现" in result.suggestions
         if expected == "PASS":
-            import json
-
-            located = [json.loads(source.locator) for source in result.evidence.sources]
+            located = [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in result.evidence.sources]
             assert {item["file_version_id"] for item in located} == {"flow", "plan"}
             from openpyxl import load_workbook
 
@@ -119,8 +117,6 @@ def test_measurement_units_use_the_bound_record_unit(measurement, unit, expected
 
 @pytest.mark.parametrize("measurement,expected", [("1cm", "PASS"), ("10kg", "NG"), ("10furlong", "UNABLE")])
 def test_numeric_public_check_preserves_the_record_unit_and_both_source_cells(tmp_path, measurement, expected):
-    import json
-
     from audit.checker_lib.li.dimension_measurement_excel_agent import DimensionMeasurementExcelAgent
 
     path = tmp_path / "measurement.xlsx"
@@ -138,7 +134,7 @@ def test_numeric_public_check_preserves_the_record_unit_and_both_source_cells(tm
     try:
         result = agent.check(2)
         assert result.status == expected
-        located = [json.loads(source.locator) for source in result.evidence.sources]
+        located = [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in result.evidence.sources]
         assert {item["file_version_id"] for item in located} == {"measurement-v1"}
         assert {"C3", "D3", "F3"}.issubset({item["cell"] for item in located})
     finally:

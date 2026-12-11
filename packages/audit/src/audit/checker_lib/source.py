@@ -25,7 +25,7 @@ from audit.engine.rule_engine.context import GuardStop
 from audit.evidence import cell_locator
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 from audit.tools.compare import label_key as key
-from audit.tools.read import blank, has_unread_content, located_text, retain_source
+from audit.tools.read import blank, evidence_source, has_unread_content, located_text, retain_source
 
 
 def header(value: Any, aliases: tuple[str, ...]) -> bool:
@@ -361,11 +361,7 @@ class SourceAudit:
         self._visual_cache.clear()
 
     def witness(self, locator, value, version=None, *, visual=False):
-        source = EvidenceSource(
-            kind="visual" if visual else "structure",
-            locator=json.dumps({**locator, "file_version_id": version or self.audit_file.audit_id}, ensure_ascii=False, separators=(",", ":")),
-            excerpt=str(value or "")[:500],
-        )
+        source = evidence_source(version or self.audit_file.audit_id, locator, value, visual=visual)
         retain_source(self._evidence_sources, source)
 
     def native(self):

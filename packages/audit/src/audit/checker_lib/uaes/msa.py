@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from documents.excel import ExcelLoadError
 from documents.files.text_rows import pdf_page_text, scanned_pages
@@ -29,7 +28,7 @@ from audit.checker_lib.uaes.tables import required_section, sheet_extent
 from audit.contracts import AuditInput, EvidenceSource
 from audit.engine.rule_engine import Decision, GuardStop, RuleContext, Sheet, Table
 from audit.fact_questions import FIELD_LIMIT, PROMPT_LIMIT, FactQuestion
-from audit.models import public_locator
+from audit.models import ExcelCell, ExcelRange, FileSpan, Locator
 from audit.tools.batch import original_name, version_of
 from audit.tools.compare import compact
 from audit.tools.quantity_ir import TextAt, parse_spec, parse_split_spec
@@ -653,7 +652,7 @@ class MsaFacts(TableRead):
                     self.facts.unread_section(item, sheet, section_name)
         return values
 
-    def question(self, field: str, prompt: str, *cells: Any, span: bool = False) -> FactQuestion | None:
+    def question(self, field: str, prompt: str, *cells: Any, span: bool = False, merge_scope: Literal["clause", "file", "batch"] = "clause") -> FactQuestion | None:
         """A plain question for the SQE, at the first of ``cells`` (sheet, row, column) or source this file's facts can
         cite; at the whole file when none can be. With ``span``, at the range covering every one of ``cells`` on that
         first cell's sheet: a question about several cells points at all of them (one place per question). None when
@@ -665,7 +664,7 @@ class MsaFacts(TableRead):
         if len(field) > FIELD_LIMIT:
             field = f"{field[: FIELD_LIMIT - 17]}:{hashlib.sha256(field.encode()).hexdigest()[:16]}"
         version = self.doc.file_version_id
-        found: list[dict] = []
+        found: list[Locator] = []
         for cell in cells:
             try:
                 source = cell if isinstance(cell, EvidenceSource) else self.facts.cite(*cell)
@@ -673,25 +672,20 @@ class MsaFacts(TableRead):
                 if stop.status != "UNABLE":
                     raise
                 continue
-            located = json.loads(source.locator)
-            if located.pop("file_version_id", version) != version:
-                continue
-            # A PDF region is shown as its page; only a place the record can publish is kept.
-            if located.get("kind") == "pdf_region" and isinstance(located.get("page"), int):
-                located = {"kind": "pdf_page", "page": located["page"]}
-            located = {key: value for key, value in located.items() if key not in {"bbox", "coordinate_system", "source_sha256", "prepared_sheet", "prepared_cell", "prepared_sha256"}}
-            if public_locator(located) is not None:
-                found.append(located)
+            if source.file_version_id == version:
+                found.append(source.locator)
                 if not span:
                     break
-        if not found:
-            return FactQuestion(file_version_id=version, field=field, prompt=prompt, answer_type="text", locator={"kind": "file_version"})
-        first = found[0]
-        cells_here = [re.fullmatch(r"([A-Z]+)(\d+)", located["cell"]) for located in found if located.get("kind") == "xlsx_cell" and located.get("sheet") == first.get("sheet")]
-        if span and first.get("kind") == "xlsx_cell" and len(cells_here) > 1 and all(cells_here):
-            rows, columns = [int(m.group(2)) for m in cells_here if m], [col_number(m.group(1)) for m in cells_here if m]
-            first = {"kind": "xlsx_range", "sheet": first["sheet"], "start": ref(min(rows), min(columns)), "end": ref(max(rows), max(columns))}
-        return FactQuestion(file_version_id=version, field=field, prompt=prompt, answer_type="text", locator=first)
+        first = found[0] if found else FileSpan()
+        if span and isinstance(first, ExcelCell):
+            cells_here = [re.fullmatch(r"([A-Z]+)(\d+)", loc.cell) for loc in found if isinstance(loc, ExcelCell) and loc.sheet == first.sheet]
+            if len(cells_here) > 1 and all(cells_here):
+                rows, columns = [int(m.group(2)) for m in cells_here if m], [col_number(m.group(1)) for m in cells_here if m]
+                first = ExcelRange(sheet=first.sheet, start=ref(min(rows), min(columns)), end=ref(max(rows), max(columns)))
+        data = {"file_version_id": version, "field": field, "prompt": prompt, "answer_type": "text", "locator": first.model_dump(mode="json")}
+        if merge_scope != "clause":
+            data["merge_scope"] = merge_scope
+        return FactQuestion.model_validate(data)
 
     def report_sources(self, report: Report) -> tuple[EvidenceSource, ...]:
         """The cells that say what a report is and what it concluded (``cite_report``), as sources."""
@@ -1803,8 +1797,8 @@ class MsaFacts(TableRead):
                     # A transcribed page has no positions of the original; the excerpt says it was machine-transcribed.
                     report.pdf_evidence.append(evidence_source(version, {"kind": "pdf_page", "page": number}, f"{TRANSCRIBED}{raw}", visual=True))
                     return
-                locator = {"kind": "pdf_region", "page": number, "bbox": list(box), "file_version_id": version, "fact": label}
-                report.pdf_evidence.append(EvidenceSource(kind="structure", locator=json.dumps(locator, ensure_ascii=False), excerpt=raw[:500]))
+                locator = {"kind": "pdf_region", "page": number, "bbox": box, "coordinate_system": "pdf_points_unrotated"}
+                report.pdf_evidence.append(evidence_source(version, locator, raw))
 
             if any("重复性及再现性分析报告" in _c(line) or "gr&r报告" == _c(line) for line in lines):
                 report = Report("GRR", item, f"第{number}页", title=head, text=_c(text))

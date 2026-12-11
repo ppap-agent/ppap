@@ -10,12 +10,13 @@ from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, Rul
 def _program(status):
     return {
         "checker.py": f'''from audit.contracts import AuditResultItem, AuditEvidence, EvidenceSource
+from audit.models import FileSpan
 class Check:
     rule_item = type("Rule", (), {{"id": "R1"}})()
     def check(self):
         return AuditResultItem(classification="rule", item="R1", clause_id="R1", priority="P0", status="{status}", suggestions="frozen-{status}",
             evidence=AuditEvidence(required="structure", used="structure", source_format="txt", prepared_format="txt",
-                sources=(EvidenceSource(kind="structure", locator='{{"kind":"text_line","line":1}}', excerpt="5"),)))
+                sources=(EvidenceSource(kind="structure", file_version_id="original", locator=FileSpan(bytes="0-2"), excerpt="5"),)))
 def create_audit(audit_file, rule, group_context=None):
     return type("Audit", (), {{"checks": [Check()]}})()
 '''.encode()

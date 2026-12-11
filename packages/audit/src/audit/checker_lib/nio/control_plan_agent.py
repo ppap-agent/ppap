@@ -1,6 +1,5 @@
 """控制计划审核代理（含跨文件一致性规则）。"""
 
-import json
 import logging
 import re
 from collections import Counter
@@ -55,6 +54,8 @@ from audit.engine.checkers.control_plan_section_headers import (
 )
 from audit.engine.rule_engine import RuleContext
 from audit.kinds import PpapDocumentType
+from audit.models import ExcelCell
+from audit.tools.read import evidence_source
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +164,8 @@ class ControlPlanAgent(ExcelAgent):
                 sources=(
                     EvidenceSource(
                         kind="structure",
-                        locator=json.dumps({"kind": "xls_drawing", "sheet": sheet.title, "cell": cell.coordinate, "options": labels, "filled": chosen}, ensure_ascii=False, sort_keys=True),
+                        file_version_id=self._file_version_label(),
+                        locator=ExcelCell(sheet=sheet.title, cell=cell.coordinate),
                         excerpt=str(cell.value)[:500],
                     ),
                 ),
@@ -206,7 +208,7 @@ class ControlPlanAgent(ExcelAgent):
         sources: list[EvidenceSource] = []
 
         def witness(locator, excerpt, *, visual=False):
-            sources.append(EvidenceSource(kind="visual" if visual else "structure", locator=json.dumps(locator, ensure_ascii=False, sort_keys=True), excerpt=str(excerpt)[:500]))
+            sources.append(evidence_source(self._file_version_label(), locator, excerpt, visual=visual))
 
         try:
             facts = observe_excel_region(

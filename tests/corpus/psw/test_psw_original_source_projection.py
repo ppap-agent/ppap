@@ -4,13 +4,12 @@ These checks certify evidence projection, not a new business Oracle or model fac
 """
 
 import hashlib
-import json
 from pathlib import Path
 
 import fitz
 import pytest
 from agent.mapping import _checker_finding
-from audit.contracts import AuditEvidence, AuditInput, AuditResultItem, EvidenceSource
+from audit.contracts import AuditEvidence, AuditInput, AuditResultItem
 from audit.engine.checkers.psw_pdf_evidence import _original_pdf_sources
 from audit.engine.checkers.psw_scope import _Objects
 
@@ -23,12 +22,13 @@ def native_heading_sources(path):
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     audit = AuditInput(audit_id=VERSION, file_url=str(path), file_metadata={"source_sha256": digest})
     objects = _Objects(audit, digest, {})
-    sources = tuple(EvidenceSource(kind="structure", locator=json.dumps(args[0]), excerpt=args[1]) for args, _options in objects.sources if args[0].get("coverage") == "native_document_heading")
-    assert {json.loads(source.locator)["page"] for source in sources} == {1, 6}
+    sources = tuple((args[0], args[1], bool(options.get("visual"))) for args, options in objects.sources if args[0].get("coverage") == "native_document_heading")
+    assert {raw["page"] for raw, _, _ in sources} == {1, 6}
     return audit, digest, sources
 
 
 def public_finding(audit, digest, sources):
+    located, diagnostics = _original_pdf_sources(audit, sources)
     result = AuditResultItem(
         classification="projection",
         item="native scope witnesses",
@@ -36,7 +36,7 @@ def public_finding(audit, digest, sources):
         status="PASS",
         suggestions="",
         checks_performed=1,
-        evidence=AuditEvidence(required="structure", used="structure", source_format="pdf", prepared_format="pdf", sources=_original_pdf_sources(audit, sources)),
+        evidence=AuditEvidence(required="structure", used="structure", source_format="pdf", prepared_format="pdf", sources=located, diagnostics=diagnostics),
     )
     return _checker_finding(result, file_version_id=VERSION, file_facts={VERSION: (Path(audit.file_url).name, "target")}, frozen_sha256={VERSION: digest})
 
@@ -65,7 +65,7 @@ def test_original_native_headings_project_to_the_same_frozen_pdf(tmp_path, rotat
 @pytest.mark.parametrize("corruption", ["sha", "file-version", "coordinate-system", "bounds", "past-page-edge", "page"])
 def test_foreign_or_invalid_heading_sources_cannot_become_a_business_pass(corruption):
     audit, digest, sources = native_heading_sources(ORIGINAL)
-    raw = json.loads(sources[0].locator)
+    raw, excerpt, visual = sources[0]
     changes = {
         "sha": {"source_sha256": "0" * 64},
         "file-version": {"file_version_id": "outside-frozen-round"},
@@ -74,17 +74,14 @@ def test_foreign_or_invalid_heading_sources_cannot_become_a_business_pass(corrup
         "past-page-edge": {"bbox": [0, 0, 10_000, 10_000]},
         "page": {"page": 1000},
     }
-    raw.update(changes[corruption])
-    corrupted = sources[0].model_copy(update={"locator": json.dumps(raw)})
-    internal = json.loads(_original_pdf_sources(audit, (corrupted,))[0].locator)
-    assert internal["kind"] == "unlocated_pdf_observation"
-    assert internal["coverage"] == "native_document_heading"
-    assert "bbox" not in internal and "coordinate_system" not in internal
+    corrupted = ({**raw, **changes[corruption]}, excerpt, visual)
+    located, diagnostics = _original_pdf_sources(audit, (corrupted,))
+    assert not located and len(diagnostics) == 1 and diagnostics[0].blocks_pass is True
     status, message, incomplete, public = public_finding(audit, digest, (corrupted,))
     assert status == "UNABLE" and incomplete is True and public == []
-    assert "本次冻结文件" in message
+    assert "不能判为通过" in message
 
     status, _message, incomplete, public = public_finding(audit, digest, (corrupted, *sources[1:]))
     assert status == "UNABLE" and incomplete is True
-    assert {item["locator"]["page"] for item in public} == {json.loads(source.locator)["page"] for source in sources[1:]}
+    assert {item["locator"]["page"] for item in public} == {raw["page"] for raw, _, _ in sources[1:]}
     assert len(public) == len(sources) - 1

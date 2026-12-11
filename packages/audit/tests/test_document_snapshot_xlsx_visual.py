@@ -1,6 +1,5 @@
 """Uninterpreted native spreadsheet objects cannot prove empty business fields."""
 
-import argparse
 import hashlib
 import json
 from copy import deepcopy
@@ -8,7 +7,6 @@ from xml.etree import ElementTree as ET
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
-from audit.document_tools import _print_view
 from audit.evidence import cell_locator, resolve
 from audit.models import ExcelRange
 from documents.original import snapshot
@@ -205,32 +203,6 @@ def test_visual_metadata_and_queries_use_existing_budgets(tmp_path):
     assert ordinary.known
     with pytest.raises(ValueError, match="budget"):
         resolve(observed, ExcelRange(kind="xlsx_range", sheet="Process", start="A4", end="F8"), EvidenceBudget(remaining=20))
-
-
-@pytest.mark.parametrize("cached", [None, False, True])
-def test_compact_view_pages_recover_all_visual_source_metadata(tmp_path, capsys, cached):
-    path = workbook(tmp_path, [anchor() for _ in range(24)]) if cached is None else linked_image_workbook(tmp_path, cached=cached, count=24)
-    observed = snapshot(path)
-    records, fragments, offset = [], {}, 0
-    while True:
-        args = argparse.Namespace(offset=offset, max_bytes=4096, table="Process", columns="B", rows="2", pages="1", document="target")
-        _print_view(observed, args)
-        raw = capsys.readouterr().out
-        assert len(raw.encode()) <= 4096
-        lines = [json.loads(line) for line in raw.splitlines()]
-        for line in lines[1:]:
-            if line["kind"] == "json_fragment":
-                fragments.setdefault(line["record_id"], {})[line["part"]] = line["text"]
-                if len(fragments[line["record_id"]]) == line["parts"]:
-                    records.append(json.loads("".join(fragments[line["record_id"]][part] for part in range(line["parts"]))))
-            else:
-                records.append(line)
-        offset = lines[0]["next_offset"]
-        if offset is None:
-            break
-    table = next(record for record in records if record["kind"] == "table")
-    assert table["visual_evidence"] == observed["tables"][0]["visual_evidence"]
-    assert next(record for record in records if record["kind"] == "cell")["state"] == "unknown_visual_evidence"
 
 
 def test_zero_height_line_covers_the_cells_on_both_sides_of_its_boundary(tmp_path):
@@ -500,49 +472,6 @@ def test_comment_popup_does_not_make_the_worksheet_grid_unresolved(tmp_path):
     observed = snapshot(path)
     assert not observed["tables"][0].get("visual_evidence")
     assert effective(observed["tables"][0], 2, 2)["state"] == "known"
-
-
-def test_local_checker_reads_only_bounded_examples_with_one_visual_index(tmp_path, monkeypatch):
-    from audit import checker_tools
-
-    observed = snapshot(workbook(tmp_path, [anchor(kind="absoluteAnchor")]))
-    table = observed["tables"][0]
-    table["rows"] = 120
-    reads = []
-    indices = []
-
-    class DisplayReader(TableReader):
-        def __init__(self, table, budget):
-            indices.append(table)
-            super().__init__(table, budget)
-
-        def cell(self, row, column):
-            reads.append((row, column))
-            return super().cell(row, column)
-
-    monkeypatch.setattr(checker_tools, "TableReader", DisplayReader)
-    request = checker_tools.CheckRequest.model_validate(
-        {
-            "binding": {
-                "id": "body",
-                "document_id": "target",
-                "source_sha256": observed["source"]["sha256"],
-                "table": "Process",
-                "header_rows": [1],
-                "first_row": 2,
-                "last_row": 120,
-                "columns": {"field": "B"},
-                "mapping_basis": "Column B is the declared field.",
-                "boundary_basis": "Rows 2 to 120 are the declared body.",
-            },
-            "checks": [{"id": "local", "kind": "field_nonempty", "field": "field"}],
-        }
-    )
-    check = checker_tools.check_fields(observed, request).checks[0]
-    assert (check.local_condition_status, check.total, check.checked, check.unknown) == ("UNABLE", 119, 0, 119)
-    assert len(check.unknown_rows) == 119
-    assert len(check.unknown_examples) == len(reads) == 64
-    assert len(indices) == 1
 
 
 @pytest.mark.parametrize("defect", ["missing_relation", "external", "missing_part", "wrong_root"])

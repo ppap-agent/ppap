@@ -1,7 +1,5 @@
 """Sample inspection reports use the measurement, the disposition of that item, and its own signature field."""
 
-import json
-
 import pytest
 from audit.checkers.uaes.U01.checker import clause_1, clause_2, clause_3, clause_4
 from audit.contracts import GroupContextInput
@@ -31,7 +29,7 @@ def original(tmp_path, titles=TITLES, *, values=(10, 10.1, 9.9), result="OK", bu
 def test_dimension_column_count_uses_only_columns_with_measured_values(tmp_path):
     valid = clause_1(original(tmp_path))
     assert valid.status == "PASS", valid.suggestions
-    assert any(json.loads(src.locator).get("sheet") == TITLES[0] and src.excerpt == "10.1" for src in valid.evidence.sources)
+    assert any(getattr(src.locator, "sheet", None) == TITLES[0] and src.excerpt == "10.1" for src in valid.evidence.sources)
     invalid = clause_1(original(tmp_path, values=(10, None, 9.9)))
     assert invalid.status == "NG" and "列数为2" in invalid.suggestions
 
@@ -50,7 +48,7 @@ def test_all_four_reports_require_conforming_results_and_supplier_signatures(tmp
     assert clause_2(path).status == "PASS"
     signed = clause_3(path)
     assert signed.status == "NG" and all(title in signed.suggestions for title in TITLES)
-    assert all(json.loads(source.locator)["file_version_id"] == path.name for source in signed.evidence.sources)
+    assert all(source.file_version_id == path.name for source in signed.evidence.sources)
 
 
 def test_missing_reports_alone_complete_the_signature_diagnosis(tmp_path):
@@ -109,4 +107,4 @@ def test_unlocated_evaluation_subcolumns_do_not_mask_measurement(tmp_path, value
     assert item.status == status and "未能定位OK与NOT OK两栏" in item.suggestions
     if status == "NG":
         assert "实测值12超出要求范围" in item.suggestions
-        assert any(s.excerpt == "12" and json.loads(s.locator).get("cell") == "D3" for s in item.evidence.sources)
+        assert any(s.excerpt == "12" and getattr(s.locator, "cell", None) == "D3" for s in item.evidence.sources)

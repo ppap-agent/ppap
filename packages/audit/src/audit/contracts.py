@@ -6,10 +6,11 @@ from collections.abc import Mapping
 from decimal import Decimal
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_serializer, model_validator
 
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 from audit.kinds import PpapDocumentType
+from audit.models import Locator
 
 
 class RuleInput(BaseModel):
@@ -97,9 +98,20 @@ class EvidenceDiagnostic(BaseModel):
 class EvidenceSource(BaseModel):
     """Sanitized location of evidence used for one audit decision."""
 
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    file_version_id: str = Field(min_length=1)
     kind: Literal["structure", "visual"]
-    locator: str
+    locator: Locator
     excerpt: str = Field(default="", max_length=500)
+    source_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.source_sha256 is None:
+            data.pop("source_sha256", None)
+        return data
 
 
 _Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -110,6 +122,7 @@ class _LocatedPoint(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     point_id: _Text
+    merge_scope: Literal["clause", "file", "batch"] = "clause"
     sources: tuple[EvidenceSource, ...] = Field(min_length=1)
 
 
@@ -142,7 +155,8 @@ class MismatchPoint(_LocatedPoint):
 
     @model_validator(mode="after")
     def distinct_operands(self):
-        if self.expected == self.actual or self.expected_role == self.actual_role or self.sources[0].locator == self.sources[1].locator:
+        expected, actual = self.sources[:2]
+        if self.expected == self.actual or self.expected_role == self.actual_role or (expected.file_version_id, expected.locator) == (actual.file_version_id, actual.locator):
             raise ValueError("a mismatch needs distinct values, bound roles and source locations")
         return self
 
@@ -198,6 +212,7 @@ class _DocumentPoint(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
     point_id: _Text
+    merge_scope: Literal["clause", "file", "batch"] = "clause"
     document: _Text
     part_number: _Text | None = None
     # Bound by the clause runner to the submitted inventory, never synthesized as a source position.

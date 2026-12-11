@@ -1,6 +1,5 @@
 """Clause-local observations are independent; only the original PDF's pixels can be shared."""
 
-import json
 from unittest.mock import Mock
 
 import fitz
@@ -52,7 +51,7 @@ def test_sibling_clauses_observe_again_but_render_the_same_pdf_region_once(tmp_p
     assert len(rendered) == 1
     for result, excerpt in ((one, "signature"), (two, "seal")):
         source = result.evidence.sources[0]
-        assert source.excerpt == excerpt and json.loads(source.locator)["file_version_id"] == "version"
+        assert source.excerpt == excerpt and source.file_version_id == "version"
 
     # Same bytes, name, and version in a different audit boundary are not a shared cache.
     original = Original("version", path)

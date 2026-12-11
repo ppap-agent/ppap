@@ -158,22 +158,13 @@ class DimensionMeasurementExcelAgent(ExcelAgent):
         serial = row.value("序号", compact=True)
         matches = cache.get(key(serial, observation.standard_text), [])
         if len(matches) == 1 and matches[0][2].lower() == observation.result_text.strip().lower():
-            import json
+            from audit.models import PdfPage
 
             measurements, page, _, bounds = matches[0]
             self._original_measurement_source = EvidenceSource(
+                file_version_id=str((self.audit_file.file_metadata or {}).get("file_version_id") or self.audit_file.audit_id),
                 kind="structure",
-                locator=json.dumps(
-                    {
-                        "kind": "pdf_table_row",
-                        "page": page,
-                        "serial": serial,
-                        "bbox": bounds,
-                        "coordinate_system": "pdf_points_unrotated",
-                        "file_version_id": str((self.audit_file.file_metadata or {}).get("file_version_id") or self.audit_file.audit_id),
-                    },
-                    ensure_ascii=False,
-                ),
+                locator=PdfPage(page=page, region=bounds),
                 excerpt=str(measurements)[:500],
             )
             return measurements, f"原PDF第{page}页序号{serial}"

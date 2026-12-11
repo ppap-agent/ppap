@@ -31,11 +31,12 @@ _FIXTURE_FIELDS = {
 
 def _observe(agent: Any, fields: dict[str, str], operation: str) -> tuple[dict[str, Any], AuditEvidence]:
     from audit.engine.checkers.visual_facts import read_original_pdf_visual_facts
+    from audit.tools.read import evidence_source
 
     sources: list[EvidenceSource] = []
 
     def witness(locator: dict[str, Any], excerpt: str, *, visual: bool = False) -> None:
-        source = EvidenceSource(kind="visual" if visual else "structure", locator=json.dumps(locator, ensure_ascii=False, sort_keys=True), excerpt=excerpt[:500])
+        source = evidence_source(agent.audit_file.audit_id, locator, excerpt, visual=visual)
         if source not in sources:
             sources.append(source)
 

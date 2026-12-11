@@ -247,7 +247,7 @@ def check_evidence(item: CitedEvidence, reader: OriginalReader, unavailable: fro
         excerpt = item.excerpt if verbatim else _normalize(item.excerpt)
         if not excerpt or "\0" in excerpt or excerpt not in original and (verbatim or not (locator["kind"] == "xlsx_cell" and _same_number(excerpt, original))):
             return None, "excerpt_not_in_original"
-    return {"kind": item.kind, "locator": json.dumps({**locator, "file_version_id": version}, ensure_ascii=False, sort_keys=True), "excerpt": item.excerpt[:500]}, ""
+    return {"file_version_id": version, "kind": item.kind, "locator": locator, "excerpt": item.excerpt[:500]}, ""
 
 
 def _receipt(finding: Mapping[str, Any], snapshot_digest: str) -> str:
@@ -300,14 +300,11 @@ def _source_edits(finding: Mapping[str, Any], patches: Sequence[PointEdit], snap
         old = sources[patch.source_index]
         if old not in cited or old.get("kind") != "structure":
             raise ValueError("point_source_not_verifiable")
-        try:
-            location = json.loads(old["locator"])
-        except (TypeError, ValueError):
-            location = None
+        location = old.get("locator")
         if not isinstance(location, dict):
             raise ValueError("point_source_not_verifiable")
-        version = location.pop("file_version_id", finding["file_version_id"])
-        digest = location.pop("source_sha256", None)
+        version = old.get("file_version_id")
+        digest = old.get("source_sha256")
         if version not in originals or digest is not None and digest != originals[version] or _typed_locator(location) is None:
             raise ValueError("point_source_not_verifiable")
         if patch.action == "narrow_to_cell":
@@ -362,7 +359,7 @@ def check_review(
                     _, error = check_evidence(citation, reader, unavailable, verbatim=True)
                     if error:
                         raise ValueError(error)
-                    if edit.action == "narrow_to_cell" and not reader.unique_operand_cell(citation.file_version_id, json.loads(old["locator"]), citation.locator["cell"], edit.excerpt):
+                    if edit.action == "narrow_to_cell" and not reader.unique_operand_cell(citation.file_version_id, old["locator"], citation.locator["cell"], edit.excerpt):
                         raise ValueError("operand_cell_not_unique")
             except ValueError as exc:
                 records.append({**record, "decision": "rejected", "proposed_status": item.status, "rejection": str(exc)})
@@ -592,10 +589,10 @@ def _host_record(raw: object, finding: Mapping[str, Any], snapshot: ExecutionSna
     if not isinstance(evidence, list) or not 1 <= len(evidence) <= MAX_EVIDENCE:
         raise ValueError("record")
     for source in evidence:
-        if not isinstance(source, dict) or set(source) != {"kind", "locator", "excerpt"} or source["kind"] not in {"structure", "visual"}:
+        if not isinstance(source, dict) or set(source) != {"file_version_id", "kind", "locator", "excerpt"} or source["kind"] not in {"structure", "visual"}:
             raise ValueError("record")
-        locator = json.loads(source["locator"]) if isinstance(source["locator"], str) else None
-        if not isinstance(locator, dict) or locator.pop("file_version_id", None) not in known or _typed_locator(locator) is None:
+        locator = source["locator"]
+        if not isinstance(locator, dict) or source["file_version_id"] not in known or _typed_locator(locator) is None:
             raise ValueError("record")
         if not isinstance(source["excerpt"], str) or not source["excerpt"].strip():
             raise ValueError("record")
@@ -616,7 +613,7 @@ def _amended_item(finding: Mapping[str, Any], record: dict[str, Any]) -> dict[st
         old = sources[edit["source_index"]]
         new = {**old, "excerpt": edit["excerpt"]}
         if edit["action"] == "narrow_to_cell":
-            new["locator"] = json.dumps(_narrowed(json.loads(old["locator"]), edit["cell"]), ensure_ascii=False, sort_keys=True)
+            new["locator"] = _narrowed(old["locator"], edit["cell"])
         if edit["action"] != "add_excerpt":
             sources[edit["source_index"]] = new
             replaced.append(old)
@@ -637,7 +634,7 @@ def _corrected_item(finding: Mapping[str, Any], record: Mapping[str, Any], filen
         return None
     versions = {str(finding["file_version_id"])}
     for source in record["evidence"]:
-        versions.add(json.loads(source["locator"])["file_version_id"])
+        versions.add(source["file_version_id"])
     kinds = {source["kind"] for source in record["evidence"]}
     # The program's verdict in the site's own words; a technical failure carries no business text worth showing.
     status = str(record["program_status"])

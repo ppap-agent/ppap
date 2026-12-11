@@ -65,9 +65,8 @@ def _suffix(location: str) -> str:
 
 def _source_preparation(
     audit: AuditInput,
-    used: EvidenceUse,
     attempted: EvidenceUse,
-) -> tuple[SourceFormat, PreparedFormat, tuple[str, ...], tuple[EvidenceSource, ...]]:
+) -> tuple[SourceFormat, PreparedFormat, tuple[str, ...]]:
     metadata = audit.file_metadata or {}
     source_pdf = str(metadata.get("source_pdf_url", "") or "")
     current_format = _suffix(audit.file_url)
@@ -83,9 +82,8 @@ def _source_preparation(
             pdf_strategies = (conversion_strategy,)
         else:
             pdf_strategies = ("local_pdf_page_render",)
-        sources = _pdf_sources(used)
         prepared_format: PreparedFormat = "xlsx" if attempted in {"none", "structure", "both"} else "pdf"
-        return "pdf", prepared_format, pdf_strategies, sources
+        return "pdf", prepared_format, pdf_strategies
     if current_format == "pdf":
         strategies: tuple[str, ...]
         if attempted == "both":
@@ -95,46 +93,18 @@ def _source_preparation(
         else:
             strategies = ("local_pdf_page_render",)
         prepared: PreparedFormat = "xlsx" if attempted in {"none", "structure", "both"} else "pdf"
-        return "pdf", prepared, strategies, _pdf_sources(used)
+        return "pdf", prepared, strategies
     if current_format in {"png", "jpg", "jpeg", "webp"}:
         carrier = cast(Literal["png", "jpg", "jpeg", "webp"], current_format)
-        sources = (EvidenceSource(kind="visual", locator="image://original"),) if used in {"visual", "both"} else ()
-        return carrier, "png", ("original_image_decode",), sources
+        return carrier, "png", ("original_image_decode",)
     if current_format == "docx":
-        return "docx", "docx", ("docx_ooxml",), _word_sources(used)
+        return "docx", "docx", ("docx_ooxml",)
     if current_format == "doc":
-        return "doc", "docx", ("local_libreoffice_doc_to_docx",), ()
+        return "doc", "docx", ("local_libreoffice_doc_to_docx",)
     if current_format in {"xls", "xlsm", "xlsx"}:
         spreadsheet_format = cast(Literal["xls", "xlsm", "xlsx"], current_format)
-        return spreadsheet_format, spreadsheet_format, ("native_excel",), _excel_sources(used)
+        return spreadsheet_format, spreadsheet_format, ("native_excel",)
     raise ValueError(f"unsupported PSW evidence format: {current_format or 'unknown'}")
-
-
-def _excel_sources(used: EvidenceUse) -> tuple[EvidenceSource, ...]:
-    sources: list[EvidenceSource] = []
-    if used in {"structure", "both"}:
-        sources.append(EvidenceSource(kind="structure", locator="workbook://structured-cells"))
-    if used in {"visual", "both"}:
-        sources.append(EvidenceSource(kind="visual", locator="workbook://embedded-images"))
-    return tuple(sources)
-
-
-def _pdf_sources(used: EvidenceUse) -> tuple[EvidenceSource, ...]:
-    sources: list[EvidenceSource] = []
-    if used in {"structure", "both"}:
-        sources.append(EvidenceSource(kind="structure", locator="pdf://converted-table-grid"))
-    if used in {"visual", "both"}:
-        sources.append(EvidenceSource(kind="visual", locator="pdf://rendered-pages"))
-    return tuple(sources)
-
-
-def _word_sources(used: EvidenceUse) -> tuple[EvidenceSource, ...]:
-    sources: list[EvidenceSource] = []
-    if used in {"structure", "both"}:
-        sources.append(EvidenceSource(kind="structure", locator="docx://word/document.xml"))
-    if used in {"visual", "both"}:
-        sources.append(EvidenceSource(kind="visual", locator="docx://word/media"))
-    return tuple(sources)
 
 
 def with_psw_evidence(
@@ -148,9 +118,8 @@ def with_psw_evidence(
     sources: Iterable[EvidenceSource] | None = None,
 ) -> AuditResultItem:
     """Attach deterministic evidence provenance without changing the decision."""
-    source_format, prepared_format, strategies, default_sources = _source_preparation(
+    source_format, prepared_format, strategies = _source_preparation(
         audit,
-        used,
         attempted or used,
     )
     evidence = AuditEvidence(
@@ -159,7 +128,7 @@ def with_psw_evidence(
         source_format=source_format,
         prepared_format=prepared_format,
         conversion_strategies=strategies,
-        sources=tuple(sources) if sources is not None else default_sources,
+        sources=tuple(sources) if sources is not None else (),
         diagnostics=tuple(diagnostics),
     )
     return result.model_copy(update={"evidence": evidence})

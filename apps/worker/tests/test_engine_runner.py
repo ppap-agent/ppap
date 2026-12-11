@@ -26,18 +26,23 @@ from audit.standard_suites import library_revision
 from product.storage import ObjectMissing
 from worker import process_claimed
 
-CHECKER = b"""from audit.contracts import AuditEvidence, AuditResultItem, EvidenceSource
+CHECKER = b"""from audit.clauses import Verdict, clause
+from audit.contracts import AuditEvidence, EvidenceSource
+from audit.models import ExcelCell
 
-def result(context, status="PASS", suggestions=""):
-    return AuditResultItem(
-        status=status, classification="rule", item=context.clause_id, priority="P0",
-        suggestions=suggestions, clause_id=context.clause_id, checks_performed=1,
-        evidence=AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx",
-            sources=(EvidenceSource(kind="structure", locator='{"kind":"xlsx_cell","sheet":"Sheet","cell":"A1"}'),)),
-    )
+def result(doc, status="PASS", suggestions=""):
+    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet="Sheet", cell="A1"))
+    evidence = AuditEvidence(required="structure", used="structure", source_format="xlsx", prepared_format="xlsx", sources=(source,))
+    return Verdict(status, suggestions, evidence)
 
-def check(context):
-    return result(context)
+def check(doc, batch, identifier):
+    return result(doc)
+
+def bind(identifier, title):
+    @clause(identifier, title=title)
+    def entry(doc, batch):
+        return check(doc, batch, identifier)
+    return entry
 """
 
 
@@ -92,9 +97,12 @@ class CoreRoundTests(unittest.TestCase):
         if not missing:
             self.bodies[identity] = body
         if role == "target":
+            bindings = entrypoints if entrypoints is not None else {row["id"]: f"checker:check_{row['id']}" for row in rules["rules"]}
+            if b"def bind(" in code:
+                code += "".join(f"\n{bindings[row['id']].split(':')[1]} = bind({row['id']!r}, {row['rule_to_check']!r})\n" for row in rules["rules"] if row["id"] in bindings).encode()
             programs = {"checker.py": code}
             program_digest = checker_digest(programs)
-            binding = RuleBinding(f"suite-{identity}", program_digest, entrypoints if entrypoints is not None else {row["id"]: "checker:check" for row in rules["rules"]})
+            binding = RuleBinding(f"suite-{identity}", program_digest, bindings)
             self.targets.append(FrozenTarget(identity, revision, binding.suite_key, "a" * 64, rules, binding))
             self.suites[revision] = SimpleNamespace(revision=SimpleNamespace(resolved_digest="a" * 64), files=programs)
         return identity
@@ -165,11 +173,11 @@ class CoreRoundTests(unittest.TestCase):
         code = (
             CHECKER
             + rb"""
-def check(context):
-    if context.clause_id == "local":
-        return result(context, "NG", "Local column is absent")
-    peers = context.group_context.get_files_by_type("\u8fc7\u7a0b\u6d41\u7a0b\u56fe")
-    return result(context, "PASS" if peers else "NG", "" if peers else "Missing associated document")
+def check(doc, batch, identifier):
+    if identifier == "local":
+        return result(doc, "NG", "Local column is absent")
+    peers = batch.get_files_by_type("\u8fc7\u7a0b\u6d41\u7a0b\u56fe")
+    return result(doc, "PASS" if peers else "NG", "" if peers else "Missing associated document")
 """
         )
         rules = {"type": "控制计划", "rules": [{"id": "cross", "rule_to_check": "关联工序"}, {"id": "local", "rule_to_check": "本文件列"}]}
@@ -253,8 +261,8 @@ def check(context):
 
     def test_rule_and_checker_failures_keep_prior_and_later_results_in_one_worker_commit(self):
         first = self.add_input("first.xlsx")
-        unknown = self.add_input("unknown.xlsx", code=CHECKER + b"\ndef check(context):\n    return None\n")
-        broken = self.add_input("checker-broken.xlsx", code=CHECKER + b'\ndef check(context):\n    raise RuntimeError("private checker details")\n')
+        unknown = self.add_input("unknown.xlsx", code=CHECKER + b"\ndef check(doc, batch, identifier):\n    return None\n")
+        broken = self.add_input("checker-broken.xlsx", code=CHECKER + b'\ndef check(doc, batch, identifier):\n    raise RuntimeError("private checker details")\n')
         last = self.add_input("last.xlsx")
         result = self.execute()
         self.assertEqual({row["locator"]["file_version_id"]: row["status"] for row in result["findings"]}, {first: "PASS", unknown: "ERR", broken: "ERR", last: "PASS"})
@@ -295,7 +303,7 @@ def check(context):
                 {"id": "unsupported", "rule_to_check": "No authorized checker"},
             ],
         }
-        first = self.add_input("plan.xlsx", rules=rules, entrypoints={"extra": "checker:check", "keep": "checker:check"})
+        first = self.add_input("plan.xlsx", rules=rules, entrypoints={"extra": "checker:check_extra", "keep": "checker:check_keep"})
         result = self.execute()
         self.assertEqual([row["item_key"] for row in result["findings"]], [f"{first}:rule:keep", f"{first}:rule:extra"])
         self.assertEqual([row["item"] for row in result["findings"]], ["First frozen requirement", "Arbitrary customer requirement"])
@@ -365,9 +373,18 @@ def check(context):
         self.assertEqual(self.completed[0][3], "failed")
 
     def test_wrong_result_clause_cannot_publish_prior_healthy_results(self):
+        from audit.clauses import Clause
+
+        original = Clause.result
         self.add_input("first.xlsx")
-        self.add_input("wrong-clause.xlsx", code=CHECKER + b'\ndef check(context):\n    return result(context).model_copy(update={"clause_id": "foreign"})\n')
-        result = self.execute()
+        self.add_input("wrong-clause.xlsx", code=CHECKER + b'\ndef check(doc, batch, identifier):\n    return result(doc, suggestions="wrong-clause fixture")\n')
+
+        def wrong_clause(clause, verdict, **kwargs):
+            result = original(clause, verdict, **kwargs)
+            return result.model_copy(update={"clause_id": "foreign"}) if verdict.reason == "wrong-clause fixture" else result
+
+        with patch.object(Clause, "result", wrong_clause):
+            result = self.execute()
         self.assertEqual(result["findings"], [])
         self.assertEqual(result["coverage"]["checked"], [])
         self.assertEqual(self.guest.calls, 1)

@@ -17,6 +17,7 @@ from api import create_app
 from audit.audits import RoundInput
 from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, RuleBinding
 from audit.contracts import AuditEvidence, AuditResultItem, EvidenceDiagnostic, EvidenceSource
+from audit.models import ExcelCell, ExcelRange
 from fastapi.testclient import TestClient
 from product.feishu import UserTokens
 from product.feishu_writeback import FeishuWritebackError, comment_text, history_text, report_blocks, structured_blocks, writeback_state
@@ -81,8 +82,8 @@ class HistorySemanticsTests(unittest.TestCase):
             source_format="xlsx",
             prepared_format="xlsx",
             sources=(
-                EvidenceSource(kind="structure", locator=json.dumps({"kind": "xlsx_cell", "sheet": "Sheet1", "cell": "A1"})),
-                EvidenceSource(kind="visual", locator=json.dumps({"kind": "xlsx_range", "sheet": "Sheet1", "start": "B2", "end": "C3"})),
+                EvidenceSource(kind="structure", file_version_id=target.file_version_id, locator=ExcelCell(sheet="Sheet1", cell="A1")),
+                EvidenceSource(kind="visual", file_version_id=target.file_version_id, locator=ExcelRange(sheet="Sheet1", start="B2", end="C3")),
             ),
             diagnostics=(EvidenceDiagnostic(code="partial_structure", stage="structure", severity="warning", message="部分结构缺失"),),
         )
@@ -114,7 +115,7 @@ class HistorySemanticsTests(unittest.TestCase):
         self.assertEqual(
             locator["semantic"]["sources"],
             [
-                {"file_version_id": target.file_version_id, "filename": target.filename, "role": "target", "kind": source.kind, "locator": json.loads(source.locator), "excerpt": ""}
+                {"file_version_id": target.file_version_id, "filename": target.filename, "role": "target", "kind": source.kind, "locator": source.locator.model_dump(mode="json"), "excerpt": ""}
                 for source in evidence.sources
             ],
         )
@@ -141,7 +142,7 @@ class HistorySemanticsTests(unittest.TestCase):
                     used="structure",
                     source_format="xlsx",
                     prepared_format="xlsx",
-                    sources=(EvidenceSource(kind="structure", locator=json.dumps({"kind": "xlsx_cell", "sheet": "Sheet1", "cell": "A1"})),),
+                    sources=(EvidenceSource(kind="structure", file_version_id=target.file_version_id, locator=ExcelCell(sheet="Sheet1", cell="A1")),),
                 ),
             )
             projected = _core_projection([result], target=target)

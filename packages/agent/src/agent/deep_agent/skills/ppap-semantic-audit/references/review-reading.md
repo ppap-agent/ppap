@@ -20,7 +20,6 @@ PY
 - 公式按缓存值比对；没有缓存值就是未知，不能当成空白或已知值。
 - 大表先看表头和行数，再按需要的列扫描全部正文行，不要只看前几行就下结论。
 
-也可以用 `references/commands.md` 中的 `audit.document_tools view` 分页查看。
 
 ## PDF
 

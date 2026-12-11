@@ -88,12 +88,11 @@ def test_original_unrotated_pixels_and_coordinates_reach_the_text_step(tmp_path,
     assert first.status == reused.status == "PASS"
     assert len(calls) == len(configured) == 1
     assert path.read_bytes() == before
-    source = json.loads(first.evidence.sources[0].locator)
-    assert source["page"] == 1
-    assert source["bbox"] == [20, 20, 160, 90]
-    assert source["coordinate_system"] == "pdf_points_unrotated"
-    assert source["source_sha256"] == hashlib.sha256(before).hexdigest()
-    assert source["file_version_id"] == "frozen-version"
+    source = first.evidence.sources[0]
+    assert source.locator.page == 1
+    assert source.locator.region == (20, 20, 160, 90)
+    assert source.source_sha256 == hashlib.sha256(before).hexdigest()
+    assert source.file_version_id == "frozen-version"
 
 
 def test_failed_second_page_is_not_resent_and_no_partial_verdict_is_published(tmp_path, configured):

@@ -44,7 +44,7 @@ def controlled_stamp(doc: Original, item: AuditInput, reads: OriginalReads, *, u
         return Verdict("ERR", "原件读取失败，尚未取得业务结论。", reads.evidence)
     fields = {"controlled_stamp": "原件中存在真实的受控印迹。非受控、不受控等否定印文不是受控章；只有“受控章/受控/盖章处”标签或空白栏也不算。"}
     reading, error = read_visual_fields(item, fields, native=False, existential_fields=("controlled_stamp",))
-    reads.include(reading.sources)
+    reads.include_visual(reading)
     if error:
         return replace(error, evidence=reads.evidence)
     match reading.state("controlled_stamp"):

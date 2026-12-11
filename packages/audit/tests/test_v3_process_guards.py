@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 import pytest
@@ -331,7 +330,7 @@ def test_flow_cross_file_agreement_can_pass_after_the_rows_are_compared(tmp_path
     assert result.checks_performed == 1
     assert "零断言" not in result.suggestions
     assert result.evidence is not None
-    located = [json.loads(source.locator) for source in result.evidence.sources]
+    located = [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in result.evidence.sources]
     assert any(item["sheet"] == "过程流程图" and item["cell"] == "A2" for item in located)
     assert any(item["sheet"] == "特殊特性清单" and item["file_version_id"] == "related-version" for item in located)
 

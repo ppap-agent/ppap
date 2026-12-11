@@ -1,7 +1,6 @@
 """Business scope and quantifiers stay independent of missing required facts."""
 
 import hashlib
-import json
 from types import SimpleNamespace
 
 import fitz
@@ -278,7 +277,7 @@ def test_resolving_a_business_role_keeps_the_plan_and_cached_facts(tmp_path, mon
     assert agent._run_fact_rule(2, 3).status == "PASS"
     assert len(controlled_vision) == count + 2
     assert result.evidence and result.evidence.sources
-    locations = [json.loads(source.locator) for source in result.evidence.sources]
+    locations = [{**source.locator.model_dump(mode="json"), "file_version_id": source.file_version_id} for source in result.evidence.sources]
     assert all(location["file_version_id"] == "frozen-scope" and location["page"] == 1 for location in locations)
     assert hashlib.sha256(path.read_bytes()).hexdigest() == source_sha
 

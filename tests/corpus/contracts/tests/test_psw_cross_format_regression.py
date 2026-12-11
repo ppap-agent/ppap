@@ -8,6 +8,7 @@ from audit.contracts import (
     EvidenceDiagnostic,
     EvidenceSource,
 )
+from audit.models import FileSpan
 from corpus_contracts.psw_cross_format_regression import (
     DifferenceKind,
     PswAuditSnapshot,
@@ -45,7 +46,7 @@ def _result(
             source_format=source_format,
             prepared_format=prepared_format,
             conversion_strategies=strategies,
-            sources=(EvidenceSource(kind="structure", locator="fixture://psw/key-fields"),) if used == "structure" else (),
+            sources=(EvidenceSource(kind="structure", file_version_id="fixture", locator=FileSpan()),) if used == "structure" else (),
             diagnostics=(diagnostic,) if diagnostic is not None else (),
         ),
     )
