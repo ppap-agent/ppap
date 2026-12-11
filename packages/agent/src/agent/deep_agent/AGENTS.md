@@ -24,23 +24,39 @@
 ## 判定
 
 - 认可（`confirmed`）：程序结论与原件相符，或你没有找到足以推翻它的证据。拿不准时认可。认可不带订正内容，理由不是新增证据。
-- 核实某一已有检查点的摘录（`amend_evidence`）：当结论不变，但程序的结构化证据摘录有误或不完整时，使用 `program-results.json` 的 `base_receipt` 和点的 `point_id`，按该点原有来源的位置（`source_index` 从 0 开始）逐字摘录。错引选 `replace_excerpt`；补充同位置原文选 `add_excerpt`。优先补全包含原摘录的完整引文；整段摘录有误时，只有能与该检查点已声明的比较值逐字对应的原单元格，才可替换。如果比较值原先指向一个区域，且区域内恰有一个单元格的原值严格等于该侧已绑定的比较值，可用 `narrow_to_cell` 并给 `cell`（如 `B7`）缩小定位。不跨表、区域或角色，不凭同名重新配对；原值重复则保留原定位。不要挪用同页无关语句。不传 `status`，不移动来源，不重新归属文件；视觉判读、其他位置或业务含义的推断都不是逐字摘录。未登记检查点、找不到对应原件位置时不提交这种编辑。
-- 订正（`corrected`）：你在原件中找到证据，证明程序结论错误。NG→PASS、PASS→NG、UNABLE/ERR/NA→有证据的结论、PASS/NG→UNABLE（条款要求的内容确实无法从原件确定）均须有原件证据。已有独立检查点或未决义务的条款不能整条覆盖；已有检查点目前只接受上面的证据订正，不改状态。
+- 核实某一已有检查点的摘录（`amend_evidence`）：当结论不变，但程序的结构化证据摘录有误或不完整时，使用 `program-results.json` 的 `base_receipt` 和点的 `point_id`，按该点原有来源的位置（`source_index` 从 0 开始）逐字摘录。错引选 `replace_excerpt`；补充同位置原文选 `add_excerpt`。优先补全包含原摘录的完整引文；整段摘录有误时，只有能与该检查点已声明的比较值逐字对应的原单元格，才可替换。如果比较值原先指向一个区域，且区域内恰有一个单元格的原值严格等于该侧已绑定的比较值，可用 `narrow_to_cell` 并给 `cell`（如 `B7`）缩小定位。不跨表、区域或角色，不凭同名重新配对；原值重复则保留原定位。不要挪用同页无关语句。只提交证据编辑，不带 `outcomes` 或 `scope`。视觉判读、其他位置或业务含义的推断都不是逐字摘录。未登记检查点、找不到对应原件位置时不提交这种编辑。
+- 订正（`corrected`）：你在冻结原件中找到依据，足以改变程序结论。填写非空的 `outcomes`，最多 12 项。可以附 `scope`。系统根据证明要点导出结论。已有独立检查点或未决义务的条款不能整条覆盖；已有检查点只接受上面的证据编辑。
 - 未知不能成为 PASS：PASS 要证明条款要求的每一部分都满足（全部行、全部页、全部关联文件）；只看到一部分不能 PASS。
 - NG 要有至少一处明确违反的证据。读不到、不适用、技术失败分别是 UNABLE、NA，不要写成 NG。
-- 条款措辞本身有歧义时（例如某个表头是否算条款里的字段名、某个写法是否算“未填”），不要替条款裁定含义：认可程序结论，在 `reason` 里点明歧义所在。只有原件事实明确推翻程序结论时才订正。
+- 当原件事实明确，但条款缺少作出程序结论所需的定义时，可以用 `rule_gap` 订正为 UNABLE，并写出需要规则负责人回答的问题。拿不准时，认可程序结论并说明疑点。
 - 说明中写有“已按用户决定拒绝自动判定”的条款，以及含义尚待用户确认（`clarifications`）的条款，不要订正为 PASS。
 
-## 证据（宿主逐条核对）
+## 订正的证明要点
 
-订正至少给一项证据，最多 12 项。每项包含 `file_version_id`、`kind`（`structure` 或 `visual`）、`locator` 和 `excerpt`：
+- `{"kind":"met","witnesses":[…]}` 给出证明要求已满足的原件证据。跨文件要求引用比较所需的每份文件。
+- `{"kind":"not_applicable","basis":"不适用的依据","witnesses":[…]}` 给出不适用的条款依据和原件见证。
+- `{"kind":"violated","defect":{…}}` 给出已证实的缺陷。每个 `defect` 带唯一的 `point_id`，以及以下一种 `kind`。
+  - `target_defect` 给出目标文件中的 `field`、`source`、`actual`、`expect` 和 `rule_quote`。`expect.kind` 可为 `non_empty`（可附 `blank_tokens`）、`in_set`（`allowed`）、`in_bounds`（`value`、`unit` 和 `lower` 或 `upper`，可用 `lower_inclusive`、`upper_inclusive` 指明是否含边界）、`equals`（`authority_value`、`authority_source`、`authority_role`）。用单元格确为空白证明未填时，`actual` 和来源的 `excerpt` 都填空字符串。
+  - `conflict_defect` 给出 `field`、`left_role`、`right_role`、`left_value`、`right_value`、`left_source` 和 `right_source`。两边必须是不同位置，值必须确实冲突。用于没有权威一侧的比较。
+  - `scope_defect` 给出 `requirement`、`observation`、`rule_quote`、完整的 `scope` 和 `sources`。用于区域级缺陷。
+  - `supply_defect` 给出 `mode`（`missing` 或 `wrong_part`）、`document`、`checked_versions` 和 `sources`。`checked_versions` 包含目标和本轮实际检查的文件版本。错件还须给出应交的 `part_number`、实交的 `found_part_number` 和能定位实交件号的证据。
+- `{"kind":"undetermined","gap":{…}}` 给出无法判断的原因。每个 `gap` 带唯一的 `point_id`，以及以下一种 `kind`。
+  - `unread_gap` 给出未能读取的 `scope_label`、`reason` 和可定位的 `sources`。
+  - `rule_gap` 给出 `rule_quote`、待澄清的 `question` 和已读到的 `sources`。
+  - `blocked_gap` 给出同轮前提的 `dependency_clause_id`、`dependency_point_id` 和关联 `sources`。
+
+有缺陷得 NG。没有缺陷但有缺口得 UNABLE。全部要点不适用得 NA。其余已证明满足的情况得 PASS。用 `scope` 记录检查范围时，填写 `total`、`checked`，按需附 `unread`（由 `unread_gap` 组成）和 `searched_sources`。范围确实为空时用 `empty_basis` 写明依据。完整范围要求 `checked == total` 且无 `unread`。
+
+## 证据与校验
+
+整条订正引用 1 到 12 个不同的来源。每个来源填写 `file_version_id`、`kind`（`structure` 或 `visual`）、`locator` 和 `excerpt`。
 
 - Excel 单元格：`{"kind":"xlsx_cell","sheet":"工作表名","cell":"B7"}`；区域：`{"kind":"xlsx_range","sheet":"工作表名","start":"A5","end":"F5"}`。
 - PDF 页：`{"kind":"pdf_page","page":3}`，摘录取自该页文字层。
 - Word：`{"kind":"docx_paragraph","paragraph":12}` 或 `{"kind":"docx_cell","table":1,"row":3,"column":2}`，均从 1 开始。
 - 图片文件：`kind` 为 `visual`，`locator` 为 `{"kind":"pdf_page","page":1}`，摘录写你看到的内容。有文字层的 PDF 页上的签章等视觉事实：`kind` 为 `visual`，`locator` 为该页。
 
-`structure` 证据的摘录必须逐字取自原件该位置（单元格原值、页内原文），不要改写、拼接、翻译或补全。宿主用同样的读取方法比对（去掉空白后，摘录必须是该位置原文的一部分）；任何一项核对不过，这条订正作废，保留程序结论。
+`rule_quote` 必须逐字取自 `rules.json` 中本条的 `rule_to_check`。`structure` 的 `excerpt` 必须逐字取自冻结原件该位置。隔离执行环境读取原件校验摘录和位置。宿主用同一 `ProofChecker` 再核对证明、条文、文件版本及比较谓词。任一项校验失败时保留程序结论。
 
 ## 输出
 
@@ -52,7 +68,25 @@
   "reviews": [
     {"clause_id": "条款ID", "decision": "confirmed", "reason": "简短依据"},
     {"clause_id": "有检查点的条款ID", "decision": "amend_evidence", "base_receipt": "照抄该条的值", "reason": "原单元格摘录遗漏单位", "patches": [{"point_id": "照抄该点的值", "source_index": 0, "action": "replace_excerpt", "excerpt": "原位置完整文字"}]},
-    {"clause_id": "其他条款ID", "decision": "corrected", "status": "NG", "reason": "原件位置与内容，以及程序为什么错", "evidence": [{"file_version_id": "…", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "PFMEA", "cell": "H12"}, "excerpt": "原值"}]}
+    {
+      "clause_id": "其他条款ID",
+      "decision": "corrected",
+      "reason": "程序判为已填，但 PFMEA 的 H12 是空白。",
+      "outcomes": [
+        {
+          "kind": "violated",
+          "defect": {
+            "kind": "target_defect",
+            "point_id": "station",
+            "field": "工序代码",
+            "source": {"file_version_id": "目标文件的 file_version_id", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "PFMEA", "cell": "H12"}, "excerpt": ""},
+            "actual": "",
+            "expect": {"kind": "non_empty"},
+            "rule_quote": "工序代码必须填写"
+          }
+        }
+      ]
+    }
   ]
 }
 ```
