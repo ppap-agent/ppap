@@ -396,6 +396,16 @@ def test_percentage_bound_cannot_reinterpret_the_original_percentage_points():
     assert check_proof(violated(point), lambda version, locator: "20%").errors == ("actual_excerpt_mismatch",)
 
 
+@pytest.mark.parametrize(
+    ("raw", "unit", "expected"),
+    [("20 %", "%", 20), ("20%%", "%", None), ("2e1 次", "次", 20), ("2E+1分", "分", 20), ("2%次", "次", None), ("1比例", "比例", None), ("1原值", "原值", None), ("1无量纲", "无量纲", None)],
+)
+def test_bound_compares_only_the_declared_written_unit(raw, unit, expected):
+    from audit.proofs import bound_value
+
+    assert bound_value(raw, unit) == expected
+
+
 def test_supply_and_conflict_require_frozen_evidence_and_source_identity(tmp_path):
     target = cell("P-01")
     ref = cell("图纸件号 P-02", version="reference")
@@ -758,6 +768,24 @@ def test_independent_criteria_on_the_same_field_compose_with_a_pending_fact():
     checked = ProofChecker.verify_clause_proof(proof_all(required, allowed, pending), **options)
     assert checked.ok, checked.errors
     assert "missing_field_checkpoint" in ProofChecker.verify_clause_proof(required, **options).errors
+
+
+@pytest.mark.parametrize(("other_present", "gaps", "accepted"), [(False, ("checked",), True), (True, ("checked",), False), (True, ("checked", "other"), True)])
+def test_review_reopens_visual_submission_reason_only_when_all_witnesses_are_unread(other_present, gaps, accepted):
+    from audit.engine.checkers.psw_visual_evidence import prove_psw_observation
+    from audit.models import PdfPage
+
+    fields = {
+        name: EvidenceSource(file_version_id="target", kind="visual", locator=PdfPage(page=1, region=region), excerpt=name)
+        for name, region in (("checked", (0, 100, 150, 150)), ("other", (0, 175, 150, 200)))
+    }
+    baseline = prove_psw_observation(7, {"submission_any_checked": Read(True, fields["checked"]), "submission_other_present": Read(other_present, fields["other"])}, rule_text=RULE)
+    assert baseline.status == "PASS"
+    proposed = ClauseProof(
+        outcomes=tuple(Undetermined(gap=UnreadGap(point_id=name, scope_label="提交原因", reason="图像不清", sources=(fields[name].model_copy(update={"excerpt": ""}),))) for name in gaps)
+    )
+    checked = ProofChecker.verify_clause_proof(proposed, review_of=baseline, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, text_reader=lambda version, loc: "提交原因")
+    assert checked.errors == (() if accepted else ("review_witness_still_valid",))
 
 
 def test_review_can_keep_a_located_quantity_that_the_frozen_predicate_cannot_evaluate():

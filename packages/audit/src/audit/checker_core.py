@@ -40,11 +40,12 @@ from audit.proofs import (
     SupplyDefect,
     TargetCheckpoint,
     TargetDefect,
+    Undetermined,
     UnreadGap,
     Violated,
     outcome_sources,
 )
-from audit.tools.compare import compact, inline_field_value
+from audit.tools.compare import FieldLabel, compact, inline_field_value
 
 _DIGEST = re.compile(r"^[a-f0-9]{64}$")
 _ENTRYPOINT = re.compile(r"^[a-zA-Z_]\w*:[a-zA-Z_]\w*$")
@@ -578,7 +579,11 @@ def proof_text_reader(paths: Mapping[str, Path]) -> _ProofTextReader:
     return _ProofTextReader(paths)
 
 
-def _field_value(original: str, inline_label: str | None) -> str | None:
+def _scalar_location(locator: Locator) -> bool:
+    return isinstance(locator, (ExcelCell, PdfCell, WordCell)) or isinstance(locator, PdfPage) and locator.region is not None and None not in locator.region
+
+
+def _field_value(original: str, inline_label: FieldLabel | None) -> str | None:
     return inline_field_value(original, inline_label) if inline_label is not None else original
 
 
@@ -587,6 +592,8 @@ def _actual_matches_source(point: TargetDefect, original: str | None) -> bool:
         return _field_value(original if original is not None else point.source.excerpt, point.inline_label) == point.actual.strip()
     actual = point.actual.strip()
     excerpt = point.source.excerpt.strip()
+    if excerpt and original is not None and _scalar_location(point.source.locator):
+        excerpt = original.strip()
     if actual == excerpt:
         return True
     if isinstance(point.expect, InBoundsExpect) and point.expect.value is not None and point.expect.is_violated_by(excerpt):
@@ -612,6 +619,27 @@ def _actual_matches_source(point: TargetDefect, original: str | None) -> bool:
     return False
 
 
+def _reopen_witnesses(proof: ClauseProof, unread: Mapping[tuple[str, str, Locator], tuple[UnreadGap, str | None]], witness_slots: set[tuple[str, str, Locator]]) -> ClauseProof:
+    """Recompute the existing composition with only the cited witnesses marked unread."""
+    if operator := proof.branch_proof():
+        branches = []
+        for child in operator.branches:
+            if isinstance(operator, AnyOf) and proof.status == "PASS" and child.status != "PASS":
+                branches.append(child)
+            else:
+                branches.append(_reopen_witnesses(child, unread, witness_slots))
+        return operator.compose(tuple(branches))
+    sources = [s for outcome in proof.outcomes for s in outcome_sources(outcome)]
+    witness_slots.update(s.location_key for s in sources)
+    if proof.status == "PASS":
+        for source in sources:
+            if entry := unread.get(source.location_key):
+                gap, original = entry
+                if not source.excerpt.strip() or source.excerpt.strip() != original:
+                    return ClauseProof(outcomes=(Undetermined(gap=gap),))
+    return proof
+
+
 def _review_gap_errors(
     proof: ClauseProof,
     baseline: ClauseProof,
@@ -624,7 +652,7 @@ def _review_gap_errors(
     if proof.status == "UNABLE" and not gaps:
         # A scope count or a question does not itself establish an unread fact.
         return ["review_gap_missing"]
-    if not gaps or not (targets or relations):
+    if not gaps:
         return []
 
     # Freeze each supporting value along with its role in this checkpoint.
@@ -632,19 +660,40 @@ def _review_gap_errors(
     for pair in relations.values():
         inputs[pair.point_id] = {pair.left_source.location_key: pair.left_value, pair.right_source.location_key: pair.right_value}
     target_slots = {key: c.location_key for key, c in targets.items()}
-    other_slots = {s.location_key for s in baseline.cited_sources()} - set(target_slots.values())
-    for supporting in inputs.values():
-        other_slots.difference_update(supporting)
+    frozen_points = baseline.proof_points()
+    checkpoint_slots = set(target_slots.values()).union(*(set(fields) for fields in inputs.values()))
+    other_slots = {s.location_key for s in baseline.cited_sources()} - checkpoint_slots
+    unread = [gap for gap in gaps if isinstance(gap, UnreadGap) and gap not in frozen_points]
+    witness_slots: set[tuple[str, str, Locator]] = set()
+    remaining_pass = False
+    if unread:
+        # A native scalar is still a witness when its original value reads back in full.
+        # Typed operands have their own value test below. A visual region has no scalar.
+        locations = {
+            s.location_key: (gap, originals.get(s, "").strip() if s.location_key not in checkpoint_slots and s.kind == "structure" and _scalar_location(s.locator) else None)
+            for gap in unread
+            for s in gap.sources
+        }
+        remaining_pass = baseline.status == "PASS" and _reopen_witnesses(baseline, locations, witness_slots).status == "PASS"
+        if baseline.status != "PASS":
+            witness_slots.update(other_slots)
 
     errors = []
-    frozen_points = baseline.proof_points()
     for gap in gaps:
         if gap in frozen_points:
+            continue
+        if isinstance(gap, BlockedGap):
+            # A source location is not a frozen dependency on another clause's point.
+            errors.append("unbound_review_obligation")
             continue
         key = gap.point_id
         if key not in inputs:
             # A mixed clause may include a separate visual or scope obligation.
-            if other_slots.isdisjoint(s.location_key for s in gap.sources):
+            if isinstance(gap, UnreadGap):
+                sites = {s.location_key for s in gap.sources}
+                if not sites or not sites <= witness_slots - checkpoint_slots:
+                    errors.append("unbound_review_obligation")
+            elif (targets or relations) and other_slots.isdisjoint(s.location_key for s in gap.sources):
                 errors.append("unbound_review_obligation")
             continue
         if not isinstance(gap, UnreadGap):
@@ -660,7 +709,7 @@ def _review_gap_errors(
                 break
             if source.location_key == target_slots.get(key):
                 check = targets[key]
-                if not isinstance(check.locator, (ExcelCell, PdfCell, WordCell)):
+                if not _scalar_location(check.locator):
                     break
                 value = _field_value(original, check.inline_label)
                 if value is None or isinstance(check.expect, BoundsCriterion) and check.expect.evaluate(value) is None:
@@ -671,6 +720,8 @@ def _review_gap_errors(
                     break
         else:
             errors.append("checkpoint_readable")
+    if not errors and remaining_pass and proof.status == "UNABLE" and all(isinstance(gap, UnreadGap) for gap in gaps):
+        errors.append("review_witness_still_valid")
     return errors
 
 
@@ -900,7 +951,7 @@ class ProofChecker:
             any_met = False
             for check in positive_checks:
                 witnesses = witnesses_by_slot.get(check.location_key, ())
-                scalar = check.source_kind == "structure" and isinstance(check.locator, (ExcelCell, PdfCell, WordCell))
+                scalar = check.source_kind == "structure" and _scalar_location(check.locator)
                 if proof.status == "NA" and not (isinstance(check.expect, InSetExpect) and check.expect.exempt_tokens):
                     errors.append("mandatory_checkpoint_not_applicable")
                     continue
@@ -926,7 +977,7 @@ class ProofChecker:
                 if (declared or frozen_target_checks is not None or registered is not None) and registered != TargetCheckpoint.from_defect(point):
                     errors.append("target_checkpoint_mismatch")
                 original = originals_by_source.get(point.source)
-                if registered is not None and isinstance(point.source.locator, (ExcelCell, PdfCell, WordCell)) and original is not None:
+                if registered is not None and _scalar_location(point.source.locator) and original is not None:
                     value = _field_value(original, registered.inline_label)
                     if value is None or not point.expect.is_violated_by(value):
                         errors.append("checkpoint_not_violated")

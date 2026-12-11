@@ -42,7 +42,7 @@ from audit.tools.carrier_proofs import (
     violated_non_empty,
     violated_scope,
 )
-from audit.tools.compare import compact
+from audit.tools.compare import FieldLabel, FollowingLine, compact, inline_field_value
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, FieldBindSpec
 from audit.tools.scan_transcription import UNREADABLE
 
@@ -1662,13 +1662,12 @@ DPVR_HEADER_ANCHORS: tuple[tuple[str, ...], ...] = (
 )
 DPVR_PASS_RESULTS = InSetExpect(allowed=("符合", "通过", "合格", "P", "pass"), case_insensitive=True)
 DPVR_REPORT_NUMBER_LABELS = frozenset({"试验报告编号", "检测报告编号", "报告编号", "文件编号", "编号", "reportno", "reportnumber"})
-DPVR_REPORT_NUMBER_FIELDS = ("试验报告编号", "检测报告编号", "报告编号", "文件编号", "编号", "Report No", "No.")
 DPVR_TEST_TYPE_FIELDS = ("试验类型", "试验阶段", "测试阶段", "项目阶段", "Test type")
 DPVR_RESULT_FIELDS = ("结果判定", "判定结果", "判定结论", "检测结论", "结论", "Result judgment", "Conclusion")
 DPVR_SAMPLE_FIELDS = ("样品数量", "样本数量", "测试样品数量", "试验样本描述", "Sample quantity")
 DPVR_SAMPLE_LABELS = frozenset({"样品数量", "样本数量", "样品数", "样本数", "试验样本描述", "数量"})
 DPVR_SAMPLE_PROSE = ("详见", "参见", "说明", "备注", "附件", "附页", "同上")
-DPVR_TEST_TYPES = {"DV": "DV", "PV": "PV", "DV测试": "DV", "DV阶段": "DV", "PV测试": "PV", "PV阶段": "PV"}
+DPVR_TEST_TYPES = InSetExpect(allowed=("DV", "PV", "DV测试", "DV阶段", "PV测试", "PV阶段"), case_insensitive=True)
 DPVR_FOREIGN_LABELS = (
     "样品名称",
     "试验项目",
@@ -1741,14 +1740,16 @@ def is_layered_value(value: object, labels: Sequence[str]) -> bool:
 
 
 _REPORT_SERIAL_HEADERS = {label_key(name) for name in DPVR_COLUMNS["序号"].aliases}
-_REPORT_CONCLUSION_HEADERS = tuple(sorted((label_key(name) for name in DPVR_RESULT_FIELDS), key=len, reverse=True))
+_REPORT_FIELD_HEADERS: dict[tuple[str, ...], tuple[str, ...]] = {
+    labels: tuple(sorted((label_key(name) for name in labels), key=len, reverse=True)) for labels in (DPVR_RESULT_FIELDS, DPVR_TEST_TYPE_FIELDS)
+}
 
 
-def conclusion_label_only(value: object) -> bool:
+def field_label_only(value: object, headers: Sequence[str]) -> bool:
     key = label_key(value)
     if not key:
         return False
-    for label in _REPORT_CONCLUSION_HEADERS:
+    for label in headers:
         key = key.replace(label, "")
     return not key
 
@@ -1762,16 +1763,8 @@ def label_only_value(value: object, labels: frozenset[str]) -> bool:
     return compact(value).rstrip(":：") in labels
 
 
-@dataclass(frozen=True)
-class Seen:
-    """A value an original shows, with the place it was read."""
-
-    text: str
-    source: EvidenceSource
-
-
-def dedupe(items: Iterable[Seen]) -> list[Seen]:
-    return list(dict.fromkeys(item for item in items if item.text.strip()))
+def dedupe(items: Iterable[Read[str]]) -> list[Read[str]]:
+    return list(dict.fromkeys(item for item in items if item.raw.strip()))
 
 
 @dataclass(frozen=True)
@@ -1816,7 +1809,7 @@ def open_dpvr(carrier: CarrierWorkbook) -> Dpvr:
     return Dpvr(carrier, dpvr_sheets(carrier), carrier.doc.path if carrier.source_format == "pdf" else None)
 
 
-def field_values_at(grid: Cells, row: int, col: int, labels: Sequence[str]) -> Iterator[Read[str] | Unread]:
+def field_values_at(grid: Cells, row: int, col: int, labels: Sequence[str], *, first_only: bool) -> Iterator[Read[str] | Unread]:
     """Read the first field to the right and the contiguous values below this field label."""
     right = grid.bounds(row, col)[3] + 1
     for target in range(right, min(grid.max_col, right + 8) + 1):
@@ -1824,6 +1817,8 @@ def field_values_at(grid: Cells, row: int, col: int, labels: Sequence[str]) -> I
             fact = _read_fact(grid, row, target)
             if isinstance(fact, Unread) or is_layered_value(fact.raw, labels):
                 yield fact
+                if first_only:
+                    return
             break
     blanks = 0
     for below in range(grid.bounds(row, col)[2] + 1, min(grid.max_row, row + 20) + 1):
@@ -1837,17 +1832,20 @@ def field_values_at(grid: Cells, row: int, col: int, labels: Sequence[str]) -> I
         if isinstance(fact, Read) and not is_layered_value(fact.raw, labels):
             break
         yield fact
+        if first_only:
+            return
 
 
 def _report_header(value: object, aliases: Collection[str]) -> bool:
     return isinstance(value, str) and any(label_key(line) in aliases for line in value.splitlines())
 
 
-def workbook_summary_conclusions(grid: Cells, table: Mapping[str, Any]) -> tuple[list[Read[str] | Unread], set[tuple[int, int]]]:
-    """Read conclusion columns from the numbered rows of each summary table in this source sheet."""
+def workbook_summary_fields(grid: Cells, table: Mapping[str, Any], headers: Sequence[str]) -> tuple[list[Read[str] | Unread], set[tuple[int, int]]]:
+    """Read the named columns for every numbered row and locate standalone labels in the same sheet."""
     serials: dict[int, list[int]] = {}
     results: dict[int, list[int]] = {}
     labels: set[tuple[int, int]] = set()
+    facts: list[Read[str] | Unread] = []
     for address, cell in table["cells"].items():
         value = cell["value"]
         if cell["state"] != "known" or not isinstance(value, str):
@@ -1855,12 +1853,13 @@ def workbook_summary_conclusions(grid: Cells, table: Mapping[str, Any]) -> tuple
         if _report_header(value, _REPORT_SERIAL_HEADERS):
             row, col = coordinate_to_tuple(address)
             serials.setdefault(row, []).append(col)
-        elif _report_header(value, _REPORT_CONCLUSION_HEADERS) or conclusion_label_only(value):
+        elif _report_header(value, headers) or field_label_only(value, headers):
             row, col = coordinate_to_tuple(address)
             results.setdefault(row, []).append(col)
             labels.add((row, col))
+        elif field_label_only(re.split(r"[:：=]", value, maxsplit=1)[0], headers):
+            labels.add(coordinate_to_tuple(address))
 
-    facts: list[Read[str] | Unread] = []
     sections = sorted(serials)
     for top, end in zip(sections, [*sections[1:], grid.max_row + 1]):
         if len(serials[top]) != 1 or top not in results:
@@ -1874,15 +1873,38 @@ def workbook_summary_conclusions(grid: Cells, table: Mapping[str, Any]) -> tuple
     return facts, labels
 
 
-def workbook_field_facts(report: Dpvr, labels: Sequence[str], *, keep_empty: bool = False, column_headers: Collection[PdfCell] = ()) -> list[Read[str] | Unread]:
+def _cell_phase(grid: Cells, row: int, col: int, text: str, headers: Sequence[str]) -> Read[str] | Unread | None:
+    """Read a phase on the label line or the immediately following line within this same original cell."""
+    lines = text.splitlines()
+    first = re.split(r"[:：=]", lines[0], maxsplit=1)
+    label = first[0].strip()
+    if not field_label_only(label, headers):
+        return None
+    selector: FieldLabel
+    if len(first) == 2 and first[1].strip():
+        selector = label
+    elif len(lines) > 1 and not field_label_only(text, headers):
+        selector = FollowingLine(after_label=label)
+    else:
+        return None
+    cell = _read_fact(grid, row, col)
+    if isinstance(cell, Unread):
+        return cell
+    value = inline_field_value(cell.raw, selector)
+    if value is None:
+        return Unread("同一原件格中的试验类型标签不能唯一确定字段值", cell.source)
+    return Read(value, cell.source, inline_label=selector)
+
+
+def workbook_field_facts(report: Dpvr, labels: Sequence[str], *, field_headers: Sequence[str] = (), column_headers: Collection[PdfCell] = (), phase: bool = False) -> list[Read[str] | Unread]:
     facts: list[Read[str] | Unread] = []
     numbered: list[Read[str] | Unread] = []
-    tables = {table["id"]: table for table in report.carrier.doc.snapshot["tables"]} if keep_empty and report.carrier.source_format in {"xlsx", "xls", "xlsm"} else {}
+    tables = {table["id"]: table for table in report.carrier.doc.snapshot["tables"]} if field_headers and report.carrier.source_format in {"xlsx", "xls", "xlsm"} else {}
     for sheet in report.sheets:
         grid = Cells(report.carrier, sheet)
         sites: Iterable[tuple[int, int]]
         if sheet.title in tables:
-            values, standalone = workbook_summary_conclusions(grid, tables[sheet.title])
+            values, standalone = workbook_summary_fields(grid, tables[sheet.title], field_headers)
             numbered.extend(values)
             sites = sorted(standalone)
         else:
@@ -1893,10 +1915,15 @@ def workbook_field_facts(report: Dpvr, labels: Sequence[str], *, keep_empty: boo
             text = grid.text(row, col)
             if not text or len(text.splitlines()) > 4 or len(text) > 160 or not matches_any_label(text, labels):
                 continue
+            if report.pdf is not None and field_headers and grid.unread_reason(row, col):
+                continue
             if column_headers and grid.source(row, col).locator in column_headers:
                 continue
-            values = list(field_values_at(grid, row, col, labels))
-            if keep_empty and not values and conclusion_label_only(text):
+            if phase and (same_cell := _cell_phase(grid, row, col, text, field_headers)) is not None:
+                facts.append(same_cell)
+                continue
+            values = list(field_values_at(grid, row, col, labels, first_only=phase))
+            if field_headers and not values and field_label_only(text, field_headers):
                 # The adjacent blank is an original value only when its own cell can be read.
                 right = grid.bounds(row, col)[3] + 1
                 if grid.filled(row, right):
@@ -1904,16 +1931,16 @@ def workbook_field_facts(report: Dpvr, labels: Sequence[str], *, keep_empty: boo
                     if not grid.filled(below, col):
                         values.append(_read_fact(grid, below, col))
                     else:
-                        values.append(Unread("判定字段右侧及下方均是其他字段，填写位置未核实。", grid.source(row, col)))
+                        values.append(Unread(f"“{text}”右侧及下方均是其他字段，填写位置未核实。", grid.source(row, col)))
                 else:
                     values.append(_read_fact(grid, row, right))
             facts.extend(values)
     return [*numbered, *dict.fromkeys(facts)]
 
 
-def layered_values(report: Dpvr, labels: Sequence[str]) -> list[Seen]:
-    values = [Seen(fact.raw, fact.source) for fact in workbook_field_facts(report, labels) if isinstance(fact, Read)]
-    return values or pdf_field_values(report, labels)
+def layered_values(report: Dpvr, labels: Sequence[str]) -> list[Read[str]]:
+    values = [fact for fact in workbook_field_facts(report, labels) if isinstance(fact, Read)]
+    return values or [fact for fact in pdf_field_values(report, labels) if isinstance(fact, Read)]
 
 
 def _pdf_column_cell(cells: Sequence[tuple[PdfCell, dict[str, Any]]], bounds: fitz.Rect, tolerance: float) -> tuple[PdfCell, dict[str, Any]] | None:
@@ -1925,7 +1952,7 @@ def _pdf_column_cell(cells: Sequence[tuple[PdfCell, dict[str, Any]]], bounds: fi
     return matches[0] if len(matches) == 1 else None
 
 
-def pdf_summary_conclusions(report: Dpvr) -> tuple[list[Read[str] | Unread], dict[PdfCell, fitz.Rect]]:
+def pdf_summary_fields(report: Dpvr, field_headers: Sequence[str]) -> tuple[list[Read[str] | Unread], dict[PdfCell, fitz.Rect]]:
     """Bind numbered summary rows to the original serial and conclusion columns, including continued pages."""
     facts: list[Read[str] | Unread] = []
     headers: dict[PdfCell, fitz.Rect] = {}
@@ -1949,7 +1976,9 @@ def pdf_summary_conclusions(report: Dpvr) -> tuple[list[Read[str] | Unread], dic
         for row, cells in sorted(rows.items()):
             serial_heads = [c for _, c in cells if c["state"] == "known" and _report_header(c["value"], _REPORT_SERIAL_HEADERS)]
             if serial_heads:
-                result_heads = {loc: fitz.Rect(c["source"]["bbox"]) for loc, c in cells if c["state"] == "known" and _report_header(c["value"], _REPORT_CONCLUSION_HEADERS)}
+                result_heads = {
+                    loc: fitz.Rect(c["source"]["bbox"]) for loc, c in cells if c["state"] == "known" and (_report_header(c["value"], field_headers) or field_label_only(c["value"], field_headers))
+                }
                 columns = None
                 last_serial = ""
                 if len(serial_heads) == 1 and result_heads:
@@ -1979,22 +2008,23 @@ def pdf_summary_conclusions(report: Dpvr) -> tuple[list[Read[str] | Unread], dic
             last_serial = serial
             for index, result in enumerate(results, 1):
                 if result is None:
-                    facts.append(Unread(f"第{page}页第{row}行已识别序号，第{index}个结论栏的原件位置未能核实"))
+                    facts.append(Unread(f"第{page}页第{row}行已识别序号，第{index}个已声明字段的原件位置未能核实"))
                     continue
                 loc, cell = result
                 raw = written(cell["value"])
                 source = EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=loc, excerpt=raw[:500] if cell["state"] == "known" else "")
-                facts.append(Read(raw, source) if cell["state"] == "known" else Unread("汇总表的结果判定格未读清", source))
+                facts.append(Read(raw, source) if cell["state"] == "known" else Unread("编号行的字段值未读清", source))
         last_page = page
     return facts, headers
 
 
-def conclusion_facts(report: Dpvr) -> list[Read[str] | Unread]:
+def report_field_facts(report: Dpvr, labels: tuple[str, ...], *, phase: bool = False) -> list[Read[str] | Unread]:
+    field_headers = _REPORT_FIELD_HEADERS[labels]
     if report.pdf is None:
-        return workbook_field_facts(report, DPVR_RESULT_FIELDS, keep_empty=True)
-    facts, headers = pdf_summary_conclusions(report)
-    facts = list(dict.fromkeys((*facts, *workbook_field_facts(report, DPVR_RESULT_FIELDS, keep_empty=True, column_headers=headers))))
-    native = pdf_field_values(report, DPVR_RESULT_FIELDS, column_headers=headers)
+        return workbook_field_facts(report, labels, field_headers=field_headers, phase=phase)
+    facts, headers = pdf_summary_fields(report, field_headers)
+    facts = list(dict.fromkeys((*facts, *workbook_field_facts(report, labels, field_headers=field_headers, column_headers=headers, phase=phase))))
+    native = pdf_field_values(report, labels, column_headers=headers, next_line=phase)
     if not native:
         return facts
     # A PDF table cell and a native text rectangle can describe the very same answer.
@@ -2007,35 +2037,71 @@ def conclusion_facts(report: Dpvr) -> list[Read[str] | Unread]:
         if bounds:
             covered.append((loc.page, fitz.Rect(bounds), fact.raw))
     for item in native:
-        loc = item.source.locator
-        if isinstance(loc, PdfPage) and loc.region and any(page == loc.page and value == item.text and box.contains(fitz.Rect(loc.region)) for page, box, value in covered):
+        if isinstance(item, Unread):
+            facts.append(item)
             continue
-        facts.append(Read(item.text, item.source))
+        loc = item.source.locator
+        if isinstance(loc, PdfPage) and loc.region and any(page == loc.page and value == item.raw and box.contains(fitz.Rect(loc.region)) for page, box, value in covered):
+            continue
+        facts.append(item)
     return facts
 
 
-def pdf_field_values(report: Dpvr, labels: Sequence[str], *, column_headers: Mapping[PdfCell, fitz.Rect] | None = None) -> list[Seen]:
-    """Bind a label to the value on the original PDF: an inline ``label：value`` line, or the text block to the right on the same row."""
+def pdf_field_values(report: Dpvr, labels: Sequence[str], *, column_headers: Mapping[PdfCell, fitz.Rect] | None = None, next_line: bool = False) -> list[Read[str] | Unread]:
+    """Read original inline fields, their right-hand value, or the next line when the clause specifies it."""
     if report.pdf is None:
         return []
-    values: list[Seen] = []
-    inline = re.compile(r"^\s*(?:" + "|".join(re.escape(label) for label in labels) + r")\s*[:：]\s*(\S.*?)\s*$", re.IGNORECASE)
+    values: list[Read[str] | Unread] = []
+    names = tuple(sorted((label_key(label) for label in labels), key=len, reverse=True))
     try:
         with fitz.open(report.pdf) as document:
             for page in document:
+                page.set_rotation(0)
                 text = page.get_text(sort=True)
                 if not matches_any_label(text, labels):
                     continue
                 inline_boxes = [box for loc, box in (column_headers or {}).items() if loc.page == page.number + 1]
-                for block in page.get_text("dict", flags=fitz.TEXTFLAGS_TEXT)["blocks"]:
-                    for line in block.get("lines", ()):
-                        match = inline.fullmatch("".join(span["text"] for span in line["spans"]))
-                        if match:
-                            box = fitz.Rect(line["bbox"])
-                            locator = PdfPage(page=page.number + 1, region=(box.x0, box.y0, box.x1, box.y1))
-                            source = EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=locator, excerpt=match[1][:500])
-                            values.append(Seen(match[1], source))
-                            inline_boxes.append(box)
+                lines = [
+                    (fitz.Rect(line["bbox"]), "".join(span["text"] for span in line["spans"]).strip())
+                    for block in page.get_text("dict", flags=fitz.TEXTFLAGS_TEXT)["blocks"]
+                    for line in block.get("lines", ())
+                ]
+                for index, (box, content) in enumerate(lines):
+                    parts = re.split(r"[:：]", content, maxsplit=1)
+                    label = parts[0].strip()
+                    if not field_label_only(label, names) or any(covered.contains(box) for covered in inline_boxes):
+                        continue
+                    locator = PdfPage(page=page.number + 1, region=tuple(box))
+                    source = EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=locator, excerpt=content[:500])
+                    if len(parts) == 2 and (value := parts[1].strip()):
+                        values.append(Read(value, source, inline_label=label))
+                        inline_boxes.append(box)
+                    elif next_line:
+                        # The full bilingual label is one operand; its English half is never a value.
+                        inline_boxes.append(box)
+                        right = [(area.x0, j) for j, (area, _) in enumerate(lines) if area.x0 >= box.x1 and min(area.y1, box.y1) > max(area.y0, box.y0)]
+                        selector: FieldLabel | None = None
+                        if right:
+                            value_box, value = lines[min(right)[1]]
+                        elif index + 1 < len(lines):
+                            value_box, value = lines[index + 1]
+                            if value_box.y0 <= box.y0 or value_box.x0 >= box.x1 or value_box.x1 <= box.x0:
+                                value = ""
+                            value_box = box | value_box
+                            selector = FollowingLine(after_label=label)
+                        else:
+                            value_box, value = box, ""
+                        if value and not re.search(r"[:：]", value) and is_layered_value(value, labels):
+                            excerpt = str(page.get_text(clip=value_box)).strip()
+                            if (inline_field_value(excerpt, selector) if selector is not None else excerpt) == value:
+                                place = PdfPage(page=page.number + 1, region=tuple(value_box))
+                                value_source = EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=place, excerpt=excerpt[:500])
+                                values.append(Read(value, value_source, label_source=source, inline_label=selector))
+                                continue
+                        values.append(Unread("试验类型标签后的原件填写位置未读清。", source))
+                if next_line:
+                    # Every complete phase label was read above. A mention inside a remark is not another field.
+                    continue
                 words = page.get_text("words")
                 for label in labels:
                     for anchor in page.search_for(label):
@@ -2055,13 +2121,13 @@ def pdf_field_values(report: Dpvr, labels: Sequence[str], *, column_headers: Map
                                 for word in words_at_value[1:]:
                                     box |= fitz.Rect(word[:4])
                                 locator = PdfPage(page=page.number + 1, region=(box.x0, box.y0, box.x1, box.y1))
-                                values.append(Seen(value, EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=locator, excerpt=value[:500])))
+                                values.append(Read(value, EvidenceSource(file_version_id=report.carrier.file_version_id, kind="structure", locator=locator, excerpt=value[:500])))
     except Exception as exc:
         raise UnreadableOriginal("PDF 字段读取失败，未能核实全部原件位置。", None) from exc
-    return dedupe(values)
+    return list(dict.fromkeys(values))
 
 
-def pdf_report_numbers(report: Dpvr) -> list[Seen]:
+def pdf_report_numbers(report: Dpvr) -> list[Read[str]]:
     """Report numbers written after the field name in the original PDF: at least four letters, digits, ``-`` or ``_`` with a digit."""
     text = report.pdf_text()
     if not text:
@@ -2071,19 +2137,7 @@ def pdf_report_numbers(report: Dpvr) -> list[Seen]:
         text,
         flags=re.IGNORECASE,
     )
-    return dedupe(Seen(value, report.pdf_source(value)) for value in found if re.search(r"\d", value))
-
-
-def pdf_test_types(report: Dpvr) -> list[Seen]:
-    text = report.pdf_text()
-    if not text:
-        return []
-    found = re.findall(
-        r"(?:试验类型|试验阶段|测试阶段|项目阶段|Test\s*type)(?:[ \t]*(?:Test\s*type|Project\s*Phase))?[ \t]*[:：][ \t]*(?:\n[ \t]*)?([^\n]*\S)",
-        text,
-        flags=re.IGNORECASE,
-    )
-    return dedupe(Seen(value, report.pdf_source(value)) for value in found)
+    return dedupe(Read(value, report.pdf_source(value)) for value in found if re.search(r"\d", value))
 
 
 def dpvr_rows(report: Dpvr, roles: Sequence[str]) -> tuple[list[tuple[Worksheet, DetailRow]], ReadScope]:
@@ -2133,8 +2187,8 @@ def dpvr_report_number(doc: Original, batch: GroupContextInput) -> ClauseProof |
         numbers = pdf_report_numbers(report)
         if numbers:
             for index, item in enumerate(numbers, 1):
-                if label_only_value(item.text, DPVR_REPORT_NUMBER_LABELS):
-                    builder.violation(f"number:{index}", "报告编号栏须填写编号，不能只写栏名", f"读到的编号“{item.text}”只是字段名", (item.source,), quotes=quotes)
+                if label_only_value(item.raw, DPVR_REPORT_NUMBER_LABELS):
+                    builder.violation(f"number:{index}", "报告编号栏须填写编号，不能只写栏名", f"读到的编号“{item.raw}”只是字段名", (item.source,), quotes=quotes)
                 else:
                     builder.witness(item.source)
             return
@@ -2159,7 +2213,7 @@ def dpvr_results(doc: Original, batch: GroupContextInput) -> ClauseProof | Prepa
     quotes = ("内容去除空格后须与“符合”“通过”“合格”“P”“pass”之一完全一致", "字段名所在单元格右侧和下方都没有内容的判定或结论视为空，不通过", "判定、结论和试验项目行都找不到时不通过")
 
     def build(builder: Builder, report: Dpvr) -> None:
-        facts = conclusion_facts(report)
+        facts = report_field_facts(report, DPVR_RESULT_FIELDS)
         if facts:
             for index, fact in enumerate(facts, 1):
                 builder.in_set(f"result:{index}", "判定或结论", fact, DPVR_PASS_RESULTS, quotes)
@@ -2179,27 +2233,11 @@ def dpvr_test_type(doc: Original, batch: GroupContextInput) -> ClauseProof | Pre
     quotes = ("去除空格后须为“DV”“PV”“DV测试”“DV阶段”“PV测试”“PV阶段”之一", "找不到该字段或没有试验项目行时不通过")
 
     def build(builder: Builder, report: Dpvr) -> None:
-        values = pdf_test_types(report) or layered_values(report, DPVR_TEST_TYPE_FIELDS)
-        if values:
-            for index, item in enumerate(values, 1):
-                if DPVR_TEST_TYPES.get("".join(item.text.split()).upper()):
-                    builder.witness(item.source)
-                else:
-                    builder.violation(f"type:{index}", "试验类型须为DV或PV", f"读到的试验类型为“{item.text}”", (item.source,), quotes=quotes)
-            return
-        rows, scope = dpvr_rows(report, ("序号", "试验类型"))
-        if not rows:
+        facts = report_field_facts(report, DPVR_TEST_TYPE_FIELDS, phase=True)
+        if not facts:
             _no_report_rows(builder, report, "试验类型", quotes)
-            return
-        builder.add_scope(scope)
-        for sheet, row in rows:
-            fact = row.fields["试验类型"]
-            label = f"试验类型（第{row.row_index}行）"
-            if isinstance(fact, Read) and DPVR_TEST_TYPES.get("".join(str(fact.raw).split()).upper()):
-                builder.witness(fact.source)
-            elif builder.filled(f"type:{sheet.title}:r{row.row_index}", label, fact, quotes=quotes):
-                assert isinstance(fact, Read)
-                builder.violation(f"type:{sheet.title}:r{row.row_index}:value", "试验类型须为DV或PV", f"{label}为“{written(fact.raw)}”", (fact.source,), quotes=quotes)
+        for index, fact in enumerate(facts, 1):
+            builder.in_set(f"type:{index}", "试验类型", fact, DPVR_TEST_TYPES, quotes)
 
     return _dpvr_report(doc, batch, "L03:3", quotes, "试验类型均为DV或PV", build)
 
@@ -2235,10 +2273,10 @@ def dpvr_sample_quantity(doc: Original, batch: GroupContextInput) -> ClauseProof
         for index, item in enumerate(values, 1):
             if item.source in numbered_sources:
                 continue
-            if _valid_sample_quantity(item.text):
+            if _valid_sample_quantity(item.raw):
                 builder.witness(item.source)
             else:
-                builder.violation(f"sample:{index}", "须写明样品数量", f"读到的样品数量为“{item.text}”，只有字段名或说明文字", (item.source,), quotes=quotes)
+                builder.violation(f"sample:{index}", "须写明样品数量", f"读到的样品数量为“{item.raw}”，只有字段名或说明文字", (item.source,), quotes=quotes)
         if not (values or numbered_sources or builder.outcomes):
             _no_report_rows(builder, report, "样品数量", quotes)
 

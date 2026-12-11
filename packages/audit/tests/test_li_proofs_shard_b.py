@@ -18,8 +18,9 @@ from audit.clauses import rebind_clause
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.presets import preset_clause_text
-from audit.proofs import outcome_sources
+from audit.proofs import ClauseProof, Met, Violated, outcome_sources
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from audit.tools.compare import FollowingLine
 from documents.contracts import ConversionArtifact
 from documents.original import Original
 from openpyxl import Workbook
@@ -531,6 +532,31 @@ def test_dpvr_table_test_type_is_dv_or_pv(tmp_path, value, expected):
     assert item.status == expected, item.suggestions
 
 
+@pytest.mark.parametrize("alias", [None, "round:phase"])
+@pytest.mark.parametrize(("phase", "expected"), [("pV 阶段", "PASS"), ("DV/PV", "NG")])
+def test_dpvr_binds_the_next_line_in_the_same_cell_and_every_numbered_phase(tmp_path, alias, phase, expected):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "试验报告"
+    sheet.append([f"试验类型：\n{phase}", "DV试验"])
+    sheet.append(["序号", "试验阶段", "备注"])
+    for n in range(1, 22):
+        sheet.append([n, "DV试验" if expected == "NG" and n == 21 else "PV测试", "DV/PV"])
+    path = tmp_path / "phases.xlsx"
+    book.save(path)
+    declared = clause_of("L03", 3)
+    active = rebind_clause(declared, alias) if alias else declared
+    text = "本轮核实每个试验阶段。"
+    result = run(active, path, rule_text=text)
+
+    assert result.status == expected
+    checks = {c.locator.cell: c for c in result.proof.target_checks}
+    assert set(checks) == {"A1", *(f"B{row}" for row in range(3, 24))}
+    assert checks["A1"].inline_label == FollowingLine(after_label="试验类型")
+    assert all(c.expect == active.field_criteria["试验类型"] and c.rule_quote == text for c in checks.values())
+    assert {p.source.locator.cell for p in result.proof.proof_points()} == ({"A1", "B23"} if expected == "NG" else set())
+
+
 @pytest.mark.parametrize("with_picture", [False, True])
 def test_dpvr_phase_labels_need_pictures(tmp_path, with_picture):
     workbook = dpvr()
@@ -639,6 +665,40 @@ def test_pdf_conclusions_keep_their_page_and_their_original_value(tmp_path, conv
     assert [point.source.locator.page for point in item.proof.proof_points()] == [2]
     assert [point.locator.page for point in item.proof.target_checks] == [1, 2, 3]
     assert all(point.locator.region for point in item.proof.target_checks)
+
+
+@pytest.mark.parametrize("value", ["not pass", "pass"])
+@pytest.mark.parametrize("inline", [False, True])
+def test_pdf_conclusion_proves_the_entire_located_value_in_first_and_reviewed_results(tmp_path, converted, value, inline):
+    converted["workbook"] = Workbook
+    path = tmp_path / "conclusion.pdf"
+    with fitz.open() as document:
+        page = document.new_page()
+        if inline:
+            page.insert_text((40, 60), f"Conclusion: {value}")
+        else:
+            page.insert_text((40, 60), "Conclusion")
+            page.insert_text((180, 60), value)
+        document.save(path)
+
+    clause = clause_of("L03", 2)
+    baseline = run(clause, path).proof
+    assert baseline.status == ("PASS" if value == "pass" else "NG")
+    (check,) = baseline.target_checks
+    source = next(s for s in baseline.cited_sources() if s.locator == check.locator)
+    witness = source.model_copy(update={"excerpt": "pass"})
+    proposed = ClauseProof(target_checks=(check,), outcomes=(Met(witnesses=(witness,)),))
+    args = dict(
+        target_version="target", allowed_versions={"target"}, rule_text=preset_clause_text("理想", "L03:2"), text_reader=_proof_text_reader({"target": path}), field_criteria=clause.field_criteria
+    )
+    for prior in (None, baseline):
+        checked = ProofChecker.verify_clause_proof(proposed, review_of=prior, **args)
+        assert checked.ok == (value == "pass"), checked.errors
+    if value == "not pass":
+        (defect,) = baseline.proof_points()
+        shortened = defect.model_copy(update={"actual": "not", "source": source.model_copy(update={"excerpt": "not"})})
+        wrong_reason = baseline.model_copy(update={"outcomes": (Violated(defect=shortened),)})
+        assert not ProofChecker.verify_clause_proof(wrong_reason, **args).ok
 
 
 @pytest.mark.parametrize("alias", [None, "round:inspection"])
@@ -798,6 +858,35 @@ def test_dpvr_pdf_test_type_reads_the_whole_value(tmp_path, converted, value, ex
     path = dpvr_pdf(tmp_path, f"试验类型Test type：{value}\n客户名称：AB", converted, dpvr(test_type=None))
 
     assert run(clause_of("L03", 3), path).status == expected
+
+
+@pytest.mark.parametrize("alias", [None, "round:phase"])
+def test_pdf_phase_fields_and_numbered_rows_keep_distinct_original_positions(tmp_path, converted, native_table_pdf, alias):
+    converted["workbook"] = Workbook
+    path = tmp_path / "phases.pdf"
+    table = tmp_path / "table.pdf"
+    native_table_pdf(table, [["No", "Test type", "Remark"], [1, "DV", "DV/PV"], [2, "DV/PV", "DV"]])
+    with fitz.open() as pdf:
+        page = pdf.new_page()
+        page.insert_text((40, 60), "Test type: PV")
+        page.insert_text((40, 150), "Test type:\nDV")
+        page.insert_text((40, 220), "Remark: do not use Test type DV/PV here")
+        with fitz.open(table) as grid:
+            pdf.insert_pdf(grid)
+        pdf.save(path)
+
+    declared = clause_of("L03", 3)
+    active = rebind_clause(declared, alias) if alias else declared
+    result = run(active, path, rule_text="本轮每个具名试验类型与试验行的阶段均须有效。")
+
+    assert result.status == "NG"
+    checks = result.proof.target_checks
+    assert {(c.locator.row, c.locator.column) for c in checks if c.locator.kind == "pdf_cell"} == {(2, 2), (3, 2)}
+    named = [c for c in checks if c.locator.page == 1]
+    assert len(named) == 2 and all(c.locator.region for c in named)
+    assert [c.inline_label for c in named] == ["Test type", FollowingLine(after_label="Test type")]
+    (defect,) = result.proof.proof_points()
+    assert (defect.source.locator.page, defect.source.locator.row, defect.source.locator.column, defect.actual) == (2, 3, 2, "DV/PV")
 
 
 @pytest.mark.parametrize("with_picture", [False, True])

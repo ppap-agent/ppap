@@ -90,15 +90,16 @@ def blank(value: object) -> bool:
 
 def decimal_value(value: object) -> Decimal | None:
     """Read a finite decimal. A percent string is divided by 100. Booleans are unknown."""
-    if isinstance(value, bool):
+    text = str(value).strip()
+    if "_" in text:  # Decimal accepts Python digit separators, which are not written decimal digits.
         return None
     try:
-        result = Decimal(str(value).strip().rstrip("%"))
+        result = Decimal(text.removesuffix("%"))
     except InvalidOperation:
         return None
     if not result.is_finite():
         return None
-    return result / 100 if isinstance(value, str) and value.strip().endswith("%") else result
+    return result / 100 if text.endswith("%") else result
 
 
 def located_text(data: dict[str, Any], cell_location: Callable[..., dict] | None = None) -> Iterator[tuple[str, dict]]:

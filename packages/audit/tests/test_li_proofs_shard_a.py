@@ -185,7 +185,9 @@ def test_capacity_proof_keeps_a_known_failure_with_an_unread_formula(tmp_path):
     assert {point.kind for point in proof.proof_points()} == {"target_defect", "unread_gap"}
 
 
-@pytest.mark.parametrize(("value", "status"), [(" N a ", "PASS"), ("N/A", "NG"), ("待定", "NG"), ("+Infinity", "NG"), (1.33, "NG"), (1.50, "PASS")])
+@pytest.mark.parametrize(
+    ("value", "status"), [(" N a ", "PASS"), ("N/A", "NG"), ("待定", "NG"), ("+Infinity", "NG"), ("1_5", "NG"), ("1.50无量纲", "NG"), ("1.50e0", "PASS"), (1.33, "NG"), (1.50, "PASS")]
+)
 def test_l06_checks_every_applicable_process_with_the_published_cpk_predicate(tmp_path, value, status):
     source = tmp_path / "process.xlsx"
     book = Workbook()
