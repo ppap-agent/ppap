@@ -50,7 +50,11 @@ def public_finding(finding: dict, visible_file_ids: set[str], *, full_round: boo
     semantic = locator.get("semantic")
     if not isinstance(semantic, dict):
         return finding
-    public = {key: value for key, value in semantic.items() if key not in {"field_findings", "supply", "supply_needs", "diagnostic_points", "diagnostic_schema_version", "diagnostic_complete"}}
+    public = {
+        key: value
+        for key, value in semantic.items()
+        if key not in {"field_findings", "supply", "supply_needs", "diagnostic_points", "diagnostic_schema_version", "diagnostic_complete", "clause_proof", "proof_points"}
+    }
     review = public.get("deep_review")
     if isinstance(review, dict) and review.get("decision") == "amended":
         # The edit receipt includes old evidence; only the accepted, currently visible sources are public.
@@ -58,9 +62,15 @@ def public_finding(finding: dict, visible_file_ids: set[str], *, full_round: boo
         if not full_round:
             # The reviewer's explanation may itself quote the superseded source.
             public["deep_review"]["reason"] = "已复核原件证据，判定不变。"
+    semantic_sources = semantic.get("sources")
+    raw_sources = semantic_sources if isinstance(semantic_sources, list) else []
+    has_hidden_source = any(isinstance(src, dict) and src.get("file_version_id") not in visible_file_ids for src in raw_sources)
     if isinstance(public.get("sources"), list):
         public["sources"] = [src for src in public["sources"] if isinstance(src, dict) and src.get("file_version_id") in visible_file_ids]
-    return {**finding, "locator": {**locator, "semantic": public}}
+    result = {**finding, "locator": {**locator, "semantic": public}}
+    if semantic.get("diagnostic_schema_version") == "2" and has_hidden_source:
+        result["suggestions"] = "本条判定引用了当前视图未包含的关联原件，仅保留判定结论。"
+    return result
 
 
 def _evidence(round: dict, finding: dict | None, version_id: str, rule_id: str, clause_id: str) -> tuple[list[dict], dict | None, str | None]:

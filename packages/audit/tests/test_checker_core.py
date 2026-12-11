@@ -112,11 +112,11 @@ def test_an_override_without_a_factual_reason_is_an_execution_error(reason):
 
 @pytest.mark.parametrize("scenario", ["valid", "duplicate", "wrong_source", "invalid_payload", "graded_err"])
 def test_frozen_diagnostics_cannot_relabel_or_erase_an_independent_checker_result(scenario):
-    observed = {"kind": "structure", "locator": '{"file_version_id":"file","kind":"xlsx_cell","sheet":"cover","cell":"A3"}', "excerpt": ""}
+    observed = {"file_version_id": "file", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "cover", "cell": "A3"}, "excerpt": ""}
     point = {"kind": "missing_required_field", "point_id": "deadline", "field": "承诺期限", "sources": [observed]}
     points = [point, point] if scenario == "duplicate" else [point]
     if scenario == "wrong_source":
-        points = [{**point, "sources": [{**observed, "locator": '{"file_version_id":"peer","kind":"xlsx_cell","cell":"B7"}'}]}]
+        points = [{**point, "sources": [{**observed, "file_version_id": "peer", "locator": {"kind": "xlsx_cell", "sheet": "cover", "cell": "B7"}}]}]
     if scenario == "invalid_payload":
         points = [{**point, "kind": "invented"}]
     data = result(
@@ -138,7 +138,7 @@ def test_frozen_diagnostics_cannot_relabel_or_erase_an_independent_checker_resul
 
 @pytest.mark.parametrize("rule_text, accepted", [("读数须不低于 5 次。", True), ("读数须不低于 3 次。", False)])
 def test_a_bound_belongs_to_the_frozen_clause_not_the_observed_sheet(rule_text, accepted):
-    observed = {"kind": "structure", "locator": '{"file_version_id":"file","kind":"xlsx_cell","sheet":"data","cell":"B2"}', "excerpt": "4"}
+    observed = {"file_version_id": "file", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "data", "cell": "B2"}, "excerpt": "4"}
     point = {"kind": "out_of_range", "point_id": "count", "field": "读数", "value": "4", "lower": "5", "unit": "次", "rule_quote": "不低于 5 次", "sources": [observed]}
     evidence = {"used": "structure", "required": "structure", "sources": [observed], "source_format": "xlsx", "prepared_format": "xlsx"}
     frozen = target(rules={"rules": [{"id": "second", "rule_to_check": "其他"}, {"id": "first", "rule_to_check": rule_text}]})
@@ -149,9 +149,9 @@ def test_a_bound_belongs_to_the_frozen_clause_not_the_observed_sheet(rule_text, 
 
 
 def test_freeze_keeps_independent_proved_point_when_another_witness_does_not_survive():
-    cited = {"kind": "structure", "locator": '{"file_version_id":"file","kind":"xlsx_cell","sheet":"cover","cell":"A3"}', "excerpt": "Draft"}
-    uncited = {**cited, "locator": '{"file_version_id":"file","kind":"xlsx_cell","sheet":"cover","cell":"B9"}'}
-    good = {"kind": "condition_failed", "point_id": "approval", "requirement": "须经批准", "observation": "仍为草稿", "sources": [cited]}
+    cited = {"file_version_id": "file", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "cover", "cell": "A3"}, "excerpt": "Draft"}
+    uncited = {**cited, "locator": {"kind": "xlsx_cell", "sheet": "cover", "cell": "B9"}}
+    good = {"kind": "condition_failed", "point_id": "approval", "merge_scope": "clause", "requirement": "须经批准", "observation": "仍为草稿", "sources": [cited]}
     evicted = {"kind": "missing_required_field", "point_id": "deadline", "field": "承诺期限", "sources": [uncited]}
     evidence = {"used": "structure", "required": "structure", "sources": [cited], "source_format": "xlsx", "prepared_format": "xlsx"}
     output = validate_results([result(status="NG", diagnostic_points=[good, evicted], diagnostic_complete=True, evidence=evidence)], target=graded_target(), inputs=inputs())
@@ -163,7 +163,7 @@ def test_freeze_keeps_independent_proved_point_when_another_witness_does_not_sur
 
 
 def test_document_diagnostic_requires_frozen_submission_and_wrong_original_identity():
-    witness = {"kind": "structure", "locator": '{"file_version_id":"peer","kind":"xlsx_cell","sheet":"封面","cell":"B3"}', "excerpt": "P-B"}
+    witness = {"file_version_id": "peer", "kind": "structure", "locator": {"kind": "xlsx_cell", "sheet": "封面", "cell": "B3"}, "excerpt": "P-B"}
     evidence = {"used": "structure", "required": "structure", "sources": [witness], "source_format": "xlsx", "prepared_format": "xlsx"}
     missing = {"kind": "missing_document", "point_id": "draw", "document": "图纸", "part_number": "P-A", "checked_versions": ["file", "peer"], "sources": []}
     wrong = {**missing, "kind": "wrong_document", "point_id": "plan", "document": "控制计划", "found_part_number": "P-B", "sources": [witness]}

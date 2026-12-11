@@ -6,11 +6,13 @@ from collections.abc import Mapping
 from decimal import Decimal
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion
 from audit.kinds import PpapDocumentType
-from audit.models import Locator
+from audit.models import EvidenceSource as EvidenceSource
+from audit.models import _Text
+from audit.proofs import ClauseProof
 
 
 class RuleInput(BaseModel):
@@ -93,28 +95,6 @@ class EvidenceDiagnostic(BaseModel):
     # None retains the established error/budget behavior. Related coverage is
     # nonblocking unless the actual requirement depends on its completeness.
     blocks_pass: bool | None = None
-
-
-class EvidenceSource(BaseModel):
-    """Sanitized location of evidence used for one audit decision."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    file_version_id: str = Field(min_length=1)
-    kind: Literal["structure", "visual"]
-    locator: Locator
-    excerpt: str = Field(default="", max_length=500)
-    source_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
-
-    @model_serializer(mode="wrap")
-    def _serialize(self, handler):
-        data = handler(self)
-        if self.source_sha256 is None:
-            data.pop("source_sha256", None)
-        return data
-
-
-_Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class _LocatedPoint(BaseModel):
@@ -310,3 +290,37 @@ class AuditResultItem(BaseModel):
     severity_reason: Optional[str] = Field(default=None, max_length=500)
     # Set only by validate_results: the recorded override of the rule default.
     severity_override: SeverityOverride | None = None
+    proof: ClauseProof | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.proof is None:
+            data.pop("proof", None)
+        return data
+
+
+def proof_result_fields(proof: ClauseProof, *, source_format: str) -> dict[str, Any]:
+    """Derive the existing result fields from the same typed proof."""
+    sources = proof.cited_sources()
+    kinds = {source.kind for source in sources}
+    scope = proof.scope
+    return {
+        "status": proof.status,
+        "suggestions": proof.derive_reason(),
+        "proof": proof,
+        "assertions_performed": len(proof.outcomes),
+        "empty_scope_basis": scope.empty_basis if scope else None,
+        "scope": {"total": scope.total, "checked": scope.checked, "unknown": len(scope.unread)} if scope else None,
+        "fact_questions": proof.fact_questions,
+        "fact_evaluation": proof.fact_evaluation,
+        "severity": proof.severity,
+        "severity_reason": proof.severity_reason,
+        "evidence": {
+            "required": "structure_or_visual",
+            "used": "both" if len(kinds) == 2 else next(iter(kinds), "none"),
+            "source_format": source_format,
+            "prepared_format": "docx" if source_format == "doc" else source_format,
+            "sources": sources,
+        },
+    }
