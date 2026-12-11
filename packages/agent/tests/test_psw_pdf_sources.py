@@ -10,10 +10,12 @@ import importlib
 import fitz
 import pytest
 from agent.mapping import _checker_finding
-from audit.contracts import AuditInput, RuleInput
+from audit.contracts import AuditInput, GroupContextInput
 from audit.engine.checkers.psw_visual_evidence import PSW_RULE_FIELDS, evaluate_psw_observation
 from audit.engine.runtime import bind_runtime
+from audit.standard_suites import predefined_directory_suites
 from documents.contracts import ConversionArtifact
+from documents.original import Original
 from openpyxl import Workbook
 
 
@@ -45,7 +47,7 @@ def test_submission_visual_fallback_keeps_only_verified_original_locations(tmp_p
         assert file_ref.location == str(pdf)
         return ConversionArtifact(success=True, xlsx_path=str(prepared))
 
-    monkeypatch.setattr(f"audit.checker_lib.{company}.pdf_agent.convert_pdf_to_excel_auto", convert)
+    monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
     calls = []
 
     def read(audit, fields, witness, *, operation, **kwargs):
@@ -77,19 +79,18 @@ def test_submission_visual_fallback_keeps_only_verified_original_locations(tmp_p
         return facts, evaluate_psw_observation(rule_no, facts)
 
     monkeypatch.setattr("audit.engine.checkers.psw_scope.evaluate_psw_pdf_rule", observe)
-    cls = importlib.import_module(f"audit.checker_lib.{company}.psw_pdf_agent").PswPDFAgent
+    leaf = "L17" if company == "li" else "N17"
+    suite = next(item for item in predefined_directory_suites() if item.source_path == f"{company}/{leaf}")
+    fn_name = suite.entrypoints[f"{leaf}:7"].split(":", 1)[1]
+    clause_7 = getattr(importlib.import_module(f"audit.checkers.{company}.{leaf}.checker"), fn_name)
+    audit_item = AuditInput(audit_id="frozen-pdf", file_url=str(pdf), file_metadata={"source_sha256": digest})
+    batch = GroupContextInput(by_audit_id={"frozen-pdf": audit_item})
     with bind_runtime(None):
-        checker = cls(
-            AuditInput(audit_id="frozen-pdf", file_url=str(pdf), file_metadata={"source_sha256": digest}),
-            RuleInput(rule_id="rules", type="零件提交保证书", rules=[{"id": str(index)} for index in range(1, 11)]),
-        )
-        try:
-            result = checker.check_source_rule(6)
-        finally:
-            checker.close()
+        result = clause_7(Original("frozen-pdf", pdf), batch)
     assert calls == ["psw_rule_7"]  # The incomplete converted table used the original.
-    assert result.status == "PASS" and result.checks_performed == 1
-    assert result.evidence.used == "visual"
+    assert result.status == expected
+    assert result.checks_performed == (1 if expected == "PASS" else None)
+    assert result.evidence.used == ("visual" if expected == "PASS" else "none")
     assert result.evidence.conversion_strategies == ("native_pdf", "ocr_llm")
     assert len(result.evidence.sources) == (expected == "PASS")
     status, _, incomplete, sources = _checker_finding(

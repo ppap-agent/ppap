@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import io
 import os
 import re
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from documents.contracts import ConversionArtifact, FileRef
-from documents.excel import load_excel_workbook
+from documents.excel import ExcelLoader, load_excel_workbook
 from documents.original import Original
 from documents.table.address import ref
 from documents.word import (
@@ -334,6 +335,20 @@ class CarrierWorkbook:
                 cr2, cc2 = min(max(1, r2), max_r), min(max(1, c2), max_c)
                 cr1, cc1 = min(max(1, r1), cr2), min(max(1, c1), cc2)
                 clamped = ExcelRange(sheet=loc.sheet, start=ref(cr1, cc1), end=ref(cr2, cc2))
+                if (cr2 - cr1 + 1) * (cc2 - cc1 + 1) <= 4096:
+                    try:
+                        range_obs = resolve(snap, clamped)
+                    except ValueError:
+                        range_obs = None
+                    if range_obs is None or not range_obs.known:
+                        start_cell = ExcelCell(sheet=loc.sheet, cell=clamped.start)
+                        try:
+                            head = resolve(snap, start_cell)
+                        except ValueError:
+                            head = None
+                        if head is not None and head.known:
+                            return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=start_cell, excerpt="\n".join(head.values)[:500])
+                        return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=FileSpan())
                 return EvidenceSource(file_version_id=self.file_version_id, kind="structure", locator=clamped, excerpt="")
             if isinstance(loc, ExcelCell):
                 if table is None:
@@ -611,13 +626,29 @@ def open_carrier_workbook(
             return
 
         if suffix == "pdf":
+            cache_key = ("carrier_pdf_conversion", str(doc_type))
+            receipt_key = ("carrier_pdf_conversion_receipt", str(doc_type))
+            cached_bytes = doc.read_cache.get(cache_key)
+            cached_receipt = doc.read_cache.get(receipt_key)
+            if cached_bytes is not None and cached_receipt is not None:
+                cached_artifact = ConversionArtifact.model_validate_json(cached_receipt)
+                stream = io.BytesIO(cached_bytes)
+                wb = ExcelLoader.load_workbook(stream)
+                setattr(wb, "_ppap_source_bytes", cached_bytes)
+                carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format="pdf", conversion_artifact=cached_artifact)
+                carrier._owned_books.append(wb)
+                yield carrier
+                return
+
+            runtime_owns_temps = hasattr(get_runtime(), "_closeables")
             try:
                 artifact = _convert_pdf_file(doc.path, doc_type=doc_type)
             except Exception as exc:
                 raise UnreadableOriginal("PDF 转换失败，尚未取得业务结论。", None) from exc
             if not artifact.success or not artifact.xlsx_path:
                 code = str((artifact.diagnostics or {}).get("error_code") or "")
-                _cleanup_conversion_temps(artifact)
+                if not runtime_owns_temps:
+                    _cleanup_conversion_temps(artifact)
                 if code in _UNCONFIRMED_PDF_CODES:
                     carrier = CarrierWorkbook(
                         doc=doc,
@@ -630,12 +661,18 @@ def open_carrier_workbook(
                     return
                 raise UnreadableOriginal("PDF to Excel conversion failed, cannot run deterministic rule checker.", None)
             try:
+                xlsx_bytes = Path(artifact.xlsx_path).read_bytes()
                 wb = load_excel_workbook(artifact.xlsx_path)
             except Exception as exc:
-                _cleanup_conversion_temps(artifact)
+                if not runtime_owns_temps:
+                    _cleanup_conversion_temps(artifact)
                 raise UnreadableOriginal("转换后的工作簿无法读取，尚未取得业务结论。", None) from exc
-            _cleanup_conversion_temps(artifact)
-            carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format="pdf", conversion_artifact=artifact)
+            if not runtime_owns_temps:
+                _cleanup_conversion_temps(artifact)
+            sanitized_artifact = artifact.model_copy(update={"xlsx_path": None, "temp_files": []})
+            doc.read_cache[cache_key] = xlsx_bytes
+            doc.read_cache[receipt_key] = sanitized_artifact.model_dump_json().encode()
+            carrier = CarrierWorkbook(doc=doc, workbook=wb, source_format="pdf", conversion_artifact=sanitized_artifact)
             carrier._owned_books.append(wb)
             yield carrier
             return

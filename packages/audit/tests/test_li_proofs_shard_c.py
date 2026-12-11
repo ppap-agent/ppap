@@ -1,0 +1,291 @@
+"""Verify process-chain decisions and citations against actual originals."""
+
+from pathlib import Path
+
+import fitz
+import pytest
+from agent.execution.audit_runtime import _proof_text_reader
+from audit.checker_core import ProofChecker
+from audit.checkers.li.L07 import checker as pfmea
+from audit.checkers.li.L08 import checker as cp
+from audit.checkers.li.L11 import checker as flow
+from audit.checkers.li.L12 import checker as characteristic
+from audit.clauses import PreparedProof, UnreadableOriginal
+from audit.contracts import AuditInput, GroupContextInput, RuleInput
+from audit.customer_leaves import leaf_rules
+from audit.engine.runtime import bind_runtime
+from audit.models import ExcelCell
+from audit.proofs import ConflictDefect, SupplyDefect, TargetDefect, UnreadGap
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from documents.contracts import ConversionArtifact
+from documents.original import Original
+from openpyxl import Workbook
+
+
+def pfmea_book() -> Workbook:
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "PFMEA"
+    for label, value in (
+        ("公司名称", "供应商"),
+        ("车型项目", "项目"),
+        ("零件名称", "管"),
+        ("零件号", "P-1"),
+        ("制造地址", "/"),
+        ("PFMEA开始日期", "2025/1/3"),
+        ("PFMEA修订日期", "2024.01.02"),
+        ("跨职能团队", "王工"),
+    ):
+        sheet.append([label, value])
+    sheet.append(["过程步骤", "特殊特性", "过程项功能", "失效影响", "严重度", "现行探测控制", "探测度"])
+    sheet.append(["装配", "G", "内部装配 主机厂安装 用户使用", "内部：返工（４）主机厂：停线（６）用户：异响（５）", 6, "抽检5根（7） 目视（4）", 4])
+    history = book.create_sheet("变更履历")
+    history.append(["修订日期"])
+    history.append(["2025年1月3日"])
+    history.append(["NA"])
+    history.append(["2024-01-02"])
+    return book
+
+
+def control_book() -> Workbook:
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "控制计划"
+    for row in (
+        ["控制计划类型", "样件 sample □ 试生产 pre-launch □ 生产 production ■", "页数（pp.）", 2],
+        ["控制计划编号", "CP-01", "联系人contact/电话phone", "张三 123"],
+        ["日期date（编制compi.）", "2025/1/1", "日期date（修订update）", "2025/2/1"],
+        ["页码（p.）", 1, "版本Rev.：A/1", "零件号part number: P-1"],
+        ["零件名称part name: 管", "多功能小组 Mulfunction team：张三", "公司 company：公司甲", "公司代码 company code：S01"],
+        ["公司批准/日期\ncompary appr./date：王五 2025/1/1", "其它批准/日期（如需要）：/", "顾客工程批准/日期(如需要)：/", "顾客质量批准/日期(如需要)：/"],
+        ["其它批准/日期(如需要)\nother appro./date(if need)：/"],
+        ["工序名称", "特殊特性分类", "控制方法", "频率", "产品", "过程"],
+        ["装配", "[G]", "目视", "每班", "外观", None],
+        ["包装段"],
+        ["反应计划", "非法分类"],
+        ["封箱", "非法分类"],
+    ):
+        sheet.append(row)
+    sheet.merge_cells("A10:F10")
+    return book
+
+
+def flow_book() -> Workbook:
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "过程流程图"
+    for label, value in (("零件号", "P-1"), ("零件名称", "管"), ("项目车型", "项目"), ("供应商名称", "供应商"), ("代码", "NA"), ("编制日期", "/"), ("版本", "A"), ("团队", "王工")):
+        sheet.append([label, value])
+    sheet.append(["工序号", "工序名称", "操作描述", "产品特殊特性", "特性类别", "过程特殊特性", "特性类别", "制造", "运输", "存储", "检验", "返工", "报废"])
+    sheet.append(["OP10", "装配", "装配管路", "外观", "【G】", "温度", "G", "○"])
+    return book
+
+
+SPECIAL_HEADER = [
+    "过程/流程步骤",
+    "部件(来料检时涉及)",
+    "客户要求/功能要求",
+    "特性名称",
+    "检验岗位",
+    "产品/过程特性分类",
+    "名义值/规格中心值",
+    "规格下限",
+    "规格上限",
+    "T1-特性监控方法",
+    "测量设备",
+    "测量方式",
+    "防错控制",
+    "检查控制",
+    "抽样频率",
+    "SPC监控",
+    "SPC线上管理计划时间",
+    "说明（关键要求/操作参数等）",
+    "现有管理方式风险评估",
+    "高风险管理项预防措施",
+]
+
+
+def special_book() -> Workbook:
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "特性管理清单"
+    sheet.append(["零件名称", "管", "零件号", "P-1"])
+    sheet.append(["供应商名称", "供应商", "供应商编码", "S-1"])
+    sheet.append(SPECIAL_HEADER)
+    sheet.append(["装配", *["/"] * 8, None, *["/"] * 8, "高风险", "防错"])
+    return book
+
+
+BOOKS = {"L07": pfmea_book, "L08": control_book, "L11": flow_book, "L12": special_book}
+MODULES = {"L07": pfmea, "L08": cp, "L11": flow, "L12": characteristic}
+
+
+def save(book: Workbook, path: Path) -> Path:
+    book.save(path)
+    book.close()
+    return path
+
+
+def verify(tmp_path, identifier, book, *, related=None, unavailable=False, frozen_text=None):
+    leaf, _, number = identifier.partition(":")
+    check = getattr(MODULES[leaf], f"clause_{number}")
+    assert check.identifier == identifier
+    assert check.formats == STANDARD_TABLE_FORMATS
+    text = frozen_text or next(rule["rule_to_check"] for rule in leaf_rules("理想", leaf)["rules"] if rule["id"] == identifier)
+    target = Original("target", save(book, tmp_path / "target.xlsx"))
+    batch = GroupContextInput(rules_by_id={"target": RuleInput(rule_id="frozen", rules=[{"id": identifier, "rule_to_check": text}])})
+    paths = {"target": target.path}
+    if related is not None:
+        paths["reference"] = save(related, tmp_path / "reference.xlsx")
+        peer = AuditInput(audit_id="reference", file_url=str(paths["reference"]))
+        batch.by_doc_type["过程流程图"] = [peer]
+        batch.by_audit_id["reference"] = peer
+    if unavailable:
+        batch.unavailable_files["reference"] = "过程流程图"
+    result = check.check(target, batch)
+    proof = result.proof if isinstance(result, PreparedProof) else result
+    validated = ProofChecker.verify_clause_proof(proof, target_version="target", allowed_versions=paths, rule_text=text, text_reader=_proof_text_reader(paths))
+    assert validated.ok, validated.errors
+    return proof
+
+
+@pytest.mark.parametrize(
+    ("identifier", "cell", "bad_value"),
+    [
+        ("L07:1", "B5", "NA"),
+        ("L07:2", "B6", "2024.1.2"),
+        ("L07:3", "A10", "检验"),
+        ("L07:4", "C10", "主机厂安装"),
+        ("L07:5", "B10", "Z"),
+        ("L07:6", "E10", 100),
+        ("L07:7", "F10", "目视（4） 2、抽样"),
+        ("L08:1", "B1", "☑试生产 □生产"),
+        ("L08:2", "B9", "【G】"),
+        ("L08:3", "E9", None),
+        ("L08:4", "C9", "NA"),
+        ("L08:5", "D9", None),
+        ("L08:6", "A7", "其它批准/日期(如需要)\nother appro./date(if need)"),
+        ("L11:1", "B5", None),
+        ("L11:2", "D10", None),
+        ("L11:3", "F10", None),
+        ("L11:4", "C10", None),
+        ("L11:5", "H10", None),
+        ("L11:6", "H10", None),
+        ("L12:1", "B1", None),
+        ("L12:2", "K4", None),
+        ("L12:3", "T4", None),
+    ],
+)
+def test_proofs_for_all_clauses(tmp_path, identifier, cell, bad_value):
+    book = BOOKS[identifier.partition(":")[0]]()
+    related = identifier in ("L07:3", "L07:5")
+    good = verify(tmp_path, identifier, book, related=flow_book() if related else None)
+    assert good.status == "PASS", good.derive_reason()
+
+    book = BOOKS[identifier.partition(":")[0]]()
+    book.active[cell] = bad_value
+    proof = verify(tmp_path, identifier, book, related=flow_book() if related else None)
+    assert proof.status == "NG", proof.derive_reason()
+    assert proof.proof_points()
+    if related:
+        assert {source.file_version_id for source in proof.cited_sources()} == {"target", "reference"}
+    if identifier == "L07:5":
+        assert any(isinstance(point, ConflictDefect) for point in proof.proof_points())
+
+
+@pytest.mark.parametrize("identifier", ["L07:3", "L07:5"])
+def test_flow_file_availability(tmp_path, identifier):
+    proof = verify(tmp_path, identifier, pfmea_book())
+    assert isinstance(proof.proof_points()[0], SupplyDefect)
+    with pytest.raises(UnreadableOriginal):
+        verify(tmp_path, identifier, pfmea_book(), unavailable=True)
+
+    book = pfmea_book()
+    book.create_sheet("过程流程图").append(["工序号", "工序名称", "特性类别"])
+    proof = verify(tmp_path, identifier, book)
+    assert proof.status == "UNABLE"
+    assert isinstance(proof.proof_points()[0], UnreadGap)
+
+
+def test_control_plan_reads_each_merged_operation_row_and_preserves_frozen_quote(tmp_path):
+    book = control_book()
+    sheet = book.active
+    sheet.unmerge_cells("A10:F10")
+    sheet["A10"] = None
+    sheet["A11"] = "反应计划"
+    sheet.merge_cells("A9:A10")
+    proof = verify(tmp_path, "L08:5", book, frozen_text="供应商应在每道工序填写允许的检查频率。")
+    assert proof.status == "NG"
+    point = proof.proof_points()[0]
+    assert isinstance(point, TargetDefect)
+    assert point.source.locator == ExcelCell(sheet="控制计划", cell="D10")
+    assert point.rule_quote == "供应商应在每道工序填写允许的检查频率。"
+
+
+def test_flow_reports_a_missing_connector_only_when_drawing_is_readable(tmp_path):
+    book = flow_book()
+    book.active.append(["OP20", "检验", "测量", None, None, None, None, None, None, None, "◇"])
+    proof = verify(tmp_path, "L11:6", book)
+    assert proof.status == "NG"
+    assert any(point.point_id == "工序连线" for point in proof.proof_points())
+
+
+def test_characteristic_high_risk_beside_blank_step_is_still_checked(tmp_path):
+    book = special_book()
+    book.active.append([None] * 18 + ["中风险", "高风险"])
+    proof = verify(tmp_path, "L12:3", book)
+    assert proof.status == "NG"
+    assert any(isinstance(point, TargetDefect) and point.source.locator.cell == "A5" for point in proof.proof_points())
+
+
+def test_independent_defects_survive_unread_cells(tmp_path):
+    book = special_book()
+    book.active["K4"] = "=1/0"
+    book.active["O4"] = None
+    proof = verify(tmp_path, "L12:2", book)
+    assert proof.status == "NG"
+    assert any(isinstance(point, UnreadGap) for point in proof.proof_points())
+    assert any(isinstance(point, TargetDefect) and point.source.locator.cell == "O4" for point in proof.proof_points())
+
+
+def test_corrupt_original_is_a_read_error(tmp_path):
+    path = tmp_path / "bad.xlsx"
+    path.write_bytes(b"invalid workbook")
+    with pytest.raises(UnreadableOriginal):
+        flow.clause_4.check(Original("bad", path), GroupContextInput())
+
+
+def test_adjacent_pdf_clauses_reuse_conversion_with_separate_temp_files(tmp_path):
+    class Runtime:
+        def __init__(self, artifact):
+            self.artifact = artifact
+            self.calls = 0
+
+        def convert_pdf_to_excel(self, file_ref, *, enable_cache=True, doc_type=None):
+            self.calls += 1
+            return self.artifact
+
+    pdf = tmp_path / "process.pdf"
+    with fitz.open() as document:
+        document.new_page().insert_text((50, 50), "Process flow")
+        document.save(pdf)
+    converted = save(flow_book(), tmp_path / "converted.xlsx")
+    runtime = Runtime(ConversionArtifact(success=True, xlsx_path=str(converted), strategy_used="native", temp_files=[str(converted)]))
+    doc = Original("target", pdf)
+    with bind_runtime(runtime):
+        for number in (3, 4):
+            result = getattr(flow, f"clause_{number}").check(doc, GroupContextInput())
+            assert isinstance(result, PreparedProof)
+            assert result.proof.status == "PASS"
+            rule_text = leaf_rules("理想", "L11")["rules"][number - 1]["rule_to_check"]
+            verified = ProofChecker.verify_clause_proof(result.proof, target_version="target", allowed_versions={"target"}, rule_text=rule_text, text_reader=_proof_text_reader({"target": pdf}))
+            assert verified.ok, verified.errors
+    assert runtime.calls == 1
+    assert not converted.exists()
+
+
+def test_control_plan_stage_with_type_label_and_first_option_in_one_cell(tmp_path):
+    book = control_book()
+    book.active["A1"] = "控制计划类型 样件 sample □"
+    book.active["B1"] = "生产 production ■"
+    assert verify(tmp_path, "L08:1", book).status == "PASS"

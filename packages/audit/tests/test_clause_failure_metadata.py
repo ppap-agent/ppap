@@ -63,4 +63,9 @@ def test_early_exits_keep_bound_metadata_and_report_no_executed_checks(tmp_path,
 
     result = check(tmp_path / ("original" + extension), category="签署信息", priority="P2")
     assert (result.clause_id, result.classification, result.item, result.priority) == ("sample:3", "签署信息", "供方签字", "P2")
-    assert (result.status, result.checks_performed, result.evidence) == (expected, None, proof() if extension == ".xlsx" else None)
+    assert (result.status, result.checks_performed) == (expected, None)
+    if extension == ".xlsx":
+        assert result.evidence == proof()
+    else:
+        assert result.proof is not None
+        assert result.evidence is not None and result.evidence.used == "none" and result.evidence.sources == ()

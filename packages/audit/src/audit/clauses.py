@@ -27,14 +27,16 @@ def active_clause_id() -> str | None:
 
 def clause_rule_text(doc: Original, batch: GroupContextInput, default: str = "", *, clause_id: str | None = None) -> str:
     """Frozen rule_to_check for the active clause invocation, falling back to ``default`` in standalone calls."""
-    target_clause = clause_id or _ACTIVE_CLAUSE_ID.get()
+    active = _ACTIVE_CLAUSE_ID.get()
+    candidates = tuple(dict.fromkeys(c for c in (active, clause_id) if c))
     rule_input = batch.rules_by_id.get(doc.file_version_id)
-    if target_clause and rule_input is not None:
-        for row in rule_input.rules:
-            if str(row.get("id") or "") == target_clause:
-                text = str(row.get("rule_to_check") or "").strip()
-                if text:
-                    return text
+    if candidates and rule_input is not None:
+        for target_clause in candidates:
+            for row in rule_input.rules:
+                if str(row.get("id") or "") == target_clause:
+                    text = str(row.get("rule_to_check") or "").strip()
+                    if text:
+                        return text
     return default
 
 

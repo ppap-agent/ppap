@@ -90,7 +90,7 @@ def clause_1(doc: Original, batch: GroupContextInput) -> PreparedProof:
         state = reading.state(key)
         if state == "absent":
             quote = _SEAL_QUOTE if key == "supplier_seal" else _SIGNOFF_QUOTE
-            outcomes.append(_defect(key, f"“{role}”区域有{mark}", f"“{role}”区域没有{mark}", quote, visual_witnesses(reading, key, False)))
+            outcomes.append(_defect(key, f"“{role}”区域有{mark}", f"“{role}”区域没有{mark}", quote, visual_witnesses(reading, key, False) or reading.sources))
         elif state != "present":
             outcomes.append(_gap(key, f"“{role}”区域的{mark}", "尚未能从原件核实，需人工复核", reading.sources))
     if not outcomes:

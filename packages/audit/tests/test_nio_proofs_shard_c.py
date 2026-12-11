@@ -1,0 +1,234 @@
+"""Run each process-chain clause and verify its proof against frozen originals."""
+
+import importlib
+
+import pytest
+from audit.checker_core import ProofChecker
+from audit.clauses import Clause, PreparedProof
+from audit.contracts import AuditInput, GroupContextInput, RuleInput
+from audit.customer_leaves import leaf_rules
+from audit.evidence import resolve
+from audit.proofs import ClauseProof, ScopeDefect, SupplyDefect, TargetDefect, UnreadGap
+from audit.standard_suites import predefined_directory_suites
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
+from documents.original import Original
+from openpyxl import Workbook
+
+_LEAVES = {
+    "N02": "潜在过程失效模式及后果分析",
+    "N03": "控制计划",
+    "N04": "过程特殊特性清单",
+    "N05": "过程流程图",
+}
+_PROCESS_STEPS = ((1, "IQC"), (10, "注塑"), (15, "返工"), (16, "检验"), (20, "OQC"))
+
+
+def _pfmea():
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "PFMEA"
+    for row in (
+        ["公司名称", "示例供应商"],
+        ["车型项目", "试制"],
+        ["零件名称", "支架"],
+        ["零件号", "P0001"],
+        ["工程地点", "上海"],
+        ["PFMEA开始日期", "2026/1/1"],
+        ["PFMEA修订日期", "2026-02-01"],
+        ["跨功能团队", "工艺组"],
+        ["过程步骤", "特殊特性", "过程项功能", "失效影响", "严重度", "现行探测控制", "探测度"],
+    ):
+        sheet.append(row)
+    for number, name in _PROCESS_STEPS:
+        sheet.append([f"{number} {name}", "SC" if number == 10 else None, "内部：生产\n客户工厂：装配\n最终用户：操作"])
+    sheet["D11"], sheet["E11"] = "内部100%（4）\n客户（6）\n最终用户（5）", 6
+    sheet["F11"], sheet["G11"] = "目视(6);检具(8)", 6
+    history = book.create_sheet("变更履历")
+    history.append(["修订日期"])
+    history.append(["2026-01-01"])
+    history.append(["2026/2/1"])
+    return book
+
+
+def _plan():
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "控制计划"
+    for row in (
+        ["控制计划类型", "□样件 □试生产 ☑生产"],
+        ["控制计划编号", "CP-01", "联系人Contact/电话Phone", "工艺组"],
+        ["日期Date（编制Compi.）", "2026-01-01", "日期Date（修订Update）", "2026-02-01"],
+        ["版本Rev. B", "页数（pp.）", 1, "页码（p.）", 1],
+        ["零件号Part Number P0001", None, "零件名称Part Name 支架"],
+        ["多功能小组Mul Function Team 工艺组", None, "公司Company 示例", "公司代码Company Code X01"],
+        ["公司批准/日期：批准", "其它批准/日期（如需要）：/", "顾客工程批准/日期(如需要）：/", "顾客质量批准/日期(如需要)：/"],
+        ["零件/工序号", "工序名称/操作描述", "特殊特性分类", "特性", None, "控制方法", "产品/工序规范/公差", "评价测量技术", "频率", "数量"],
+        [None, None, None, "产品", "过程"],
+    ):
+        sheet.append(row)
+    sheet.merge_cells("D8:E8")
+    sheet.merge_cells("I8:I9")
+    for number, name in _PROCESS_STEPS:
+        sheet.append(
+            [number, name, "SC" if number == 10 else None, "直径" if number == 10 else None, None, "目视" if number == 10 else None, "10 mm" if number == 10 else None, "目视(6);检具(8)", "每班", 5]
+        )
+    # The opt-in identity field uses the same complete part identifier.
+    sheet["Z1"], sheet["AA1"] = "零件号", "P0001"
+    return book
+
+
+def _list():
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "特殊特性清单"
+    sheet.append(["P0001 特殊特性清单"])
+    sheet.append(["零件编号", "零件名称", "特性分类", "特性描述", "特性值", "特性类别", "特殊特性种类", "控制方法", "防错方案描述", "频率", "样本数"])
+    sheet.append(["P0001", "支架", "产品", "直径", "10 mm", "尺寸", "SC", "目视(6);检具(8)", "限位", "每班", 5])
+    return book
+
+
+def _flow():
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "过程流程图"
+    for row in (
+        ["零件号Part Number", "P0001", "零件名称", "支架", "项目车型", "试制"],
+        ["供应商名称", "示例", "代码", "X01", "团队", "工艺组"],
+        ["编制日期", "2026-01-01", "修订日期", "2026-02-01", "版本Rev", "B"],
+        ["工序号", "工序名称", "操作描述", "产品特殊特性", "产品特性类别", "过程特殊特性", "过程特性类别", "制造", "运输", "存储", "检验", "返工", "报废"],
+    ):
+        sheet.append(row)
+    for number, name in _PROCESS_STEPS:
+        sheet.append([number, name, f"执行{name}", "直径：10 mm" if number == 10 else None, "SC" if number == 10 else None, None, None, "✓"])
+    return book
+
+
+@pytest.fixture
+def chain(tmp_path):
+    originals = {}
+    for leaf, make in zip(_LEAVES, (_pfmea, _plan, _list, _flow), strict=True):
+        book = make()
+        path = tmp_path / f"{leaf}.xlsx"
+        book.save(path)
+        book.close()
+        originals[leaf] = Original(f"frozen-{leaf}", path)
+    items = {leaf: AuditInput(audit_id=original.file_version_id, file_url=str(original.path)) for leaf, original in originals.items()}
+    batch = GroupContextInput(by_doc_type={doc_type: [items[leaf]] for leaf, doc_type in _LEAVES.items()}, by_audit_id={item.audit_id: item for item in items.values()})
+    return originals, batch
+
+
+def _checker(identifier):
+    leaf, _ = identifier.split(":")
+    suite = next(suite for suite in predefined_directory_suites() if suite.source_path == f"nio/{leaf}")
+    assert set(suite.program_files) == {"checker.py"}
+    _, name = suite.entrypoints[identifier].split(":")
+    implemented = getattr(importlib.import_module(f"audit.checkers.nio.{leaf}.checker"), name)
+    assert isinstance(implemented, Clause) and implemented.formats == STANDARD_TABLE_FORMATS
+    return implemented
+
+
+def _verify(identifier, chain, expected, *, rule_text=None, batch=None):
+    originals, frozen_batch = chain
+    batch = frozen_batch if batch is None else batch
+    leaf = identifier.split(":")[0]
+    original = originals[leaf]
+    frozen_text = rule_text or next(row["rule_to_check"] for row in leaf_rules("蔚来", leaf)["rules"] if row["id"] == identifier)
+    output = _checker(identifier).check(original, batch)
+    proof = output.proof if isinstance(output, PreparedProof) else output
+    assert isinstance(proof, ClauseProof)
+    assert proof.status == expected, proof.derive_reason()
+    snapshots = {item.file_version_id: item.snapshot for item in originals.values()}
+
+    def original_text(version, locator):
+        observed = resolve(snapshots[version], locator)
+        return "\n".join(observed.values) if observed.known else None
+
+    checked = ProofChecker.verify_clause_proof(proof, target_version=original.file_version_id, allowed_versions=snapshots, rule_text=frozen_text, text_reader=original_text)
+    assert checked.ok, checked.errors
+    return proof
+
+
+def _change(chain, leaf, edits):
+    from openpyxl import load_workbook
+
+    originals, _ = chain
+    original = originals[leaf]
+    book = load_workbook(original.path)
+    for address, value in edits.items():
+        book.active[address] = value
+    book.save(original.path)
+    book.close()
+
+
+_CASES = [
+    ("N02:1", "N02", {"A1": "客户名称"}),
+    ("N02:2", "N02", {"B6": "2026-01-02"}),
+    ("N02:3", "N02", {"C11": "客户工厂：装配"}),
+    ("N02:4", "N02", {"E11": 4}),
+    ("N02:5", "N02", {"F11": "目视(6);检具"}),
+    ("N02:6", "N02", {"A11": "10 喷涂"}),
+    ("N02:7", "N05", {"E6": None}),
+    ("N03:1", "N03", {"B1": "☑样件 □试生产 □生产"}),
+    ("N03:2", "N03", {"D11": None}),
+    ("N03:3", "N03", {"F11": None}),
+    ("N03:4", "N03", {"I11": None}),
+    ("N03:5", "N03", {"B7": "其它批准/日期（如需要）"}),
+    ("N03:6", "N03", {"B11": "喷涂"}),
+    ("N03:7", "N03", {"C11": "CC"}),
+    ("N03:8", "N03", {"G11": "11 mm"}),
+    ("N03:9", "N03", {"H11": "卡尺"}),
+    ("N03:10", "N03", {"J11": 3}),
+    ("N04:1", "N04", {"A1": "特殊特性清单"}),
+    ("N04:2", "N04", {"I3": None}),
+    ("N05:1", "N05", {"D2": None}),
+    ("N05:2", "N05", {"D6": None}),
+    ("N05:3", "N05", {"G6": "SC"}),
+    ("N05:4", "N05", {"C6": None}),
+    ("N05:5", "N05", {"H6": None}),
+    ("N05:6", "N05", {"B5": "原材料入库；成品尺寸检测"}),
+    ("N05:7", "N05", {"B9": "包装"}),
+    ("N05:8", "N05", {"B8": "包装"}),
+    ("N05:9", "N05", {"D6": "高度：10 mm"}),
+]
+
+
+@pytest.mark.parametrize(("identifier", "changed_leaf", "edits"), _CASES, ids=[case[0] for case in _CASES])
+def test_each_clause_proves_success_and_its_own_defect(identifier, changed_leaf, edits, chain):
+    _verify(identifier, chain, "PASS")
+    _change(chain, changed_leaf, edits)
+    proof = _verify(identifier, chain, "NG")
+    assert proof.proof_points()
+    assert proof.cited_sources()
+
+
+def test_custom_frozen_text_verified_with_a_distinct_rule_quote(chain):
+    originals, batch = chain
+    identifier = "N05:6"
+    custom = "检查工序名称是否包含来料检验。"
+    _change(chain, "N05", {"B5": "包装"})
+    rule = RuleInput(rule_id="custom", type=_LEAVES["N05"], rules=[{"id": identifier, "rule_to_check": custom}])
+    version = originals["N05"].file_version_id
+    proof = _verify(identifier, chain, "NG", rule_text=custom, batch=batch.model_copy(update={"rules_by_id": {version: rule}}))
+    assert all(point.rule_quote in custom for point in proof.proof_points() if isinstance(point, ScopeDefect))
+
+
+def test_missing_related_file_has_a_supply_defect(chain):
+    originals, _ = chain
+    batch = GroupContextInput(by_audit_id={originals["N03"].file_version_id: AuditInput(audit_id=originals["N03"].file_version_id, file_url=str(originals["N03"].path))})
+    proof = _verify("N03:6", chain, "NG", batch=batch)
+    (missing,) = proof.proof_points()
+    assert isinstance(missing, SupplyDefect) and missing.mode == "missing" and missing.document == _LEAVES["N05"]
+    assert missing.checked_versions == (originals["N03"].file_version_id,)
+
+
+def test_unread_field_does_not_erase_independent_blank(chain):
+    _change(chain, "N05", {"D2": None, "F2": "#N/A"})
+    proof = _verify("N05:1", chain, "NG")
+    assert any(isinstance(point, TargetDefect) and point.field == "代码字段" for point in proof.proof_points())
+    assert any(isinstance(point, UnreadGap) for point in proof.proof_points())
+
+
+def test_parent_operation_without_operation_description_or_legend_is_excluded(chain):
+    _change(chain, "N05", {"B6": "父工序", "C6": None, "H6": None, "A7": "10.1", "B7": "子工序"})
+    _verify("N05:4", chain, "PASS")
+    _verify("N05:5", chain, "PASS")

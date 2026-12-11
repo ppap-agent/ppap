@@ -214,11 +214,11 @@ def read_form_text(doc: Original) -> FormText:
         unseen = suffix == ".xls" or suffix == ".docx" and has_word_headers_or_media(doc.path)
         unread = has_unread_content(data, unread_visual=unseen)
         if suffix == ".pdf":
-            areas = [({"kind": "pdf_page", "page": page["page"]}, "核对该页可读取的文字") for page in data["pages"]]
+            areas = [({"kind": "pdf_page", "page": page["page"]}, "") for page in data["pages"]]
         elif suffix == ".docx":
-            areas = [({"kind": "file_version", "part": "word/document.xml"}, "核对 Word 正文及表格中的可读文字")]
+            areas = [({"kind": "file_version", "part": "word/document.xml"}, "")]
         else:
-            areas = [({"kind": "xlsx_range", "sheet": table["id"], "start": "A1", "end": ref(max(1, table["rows"]), max(1, table["cols"]))}, "核对该工作表可读取的字段") for table in data["tables"]]
+            areas = [({"kind": "xlsx_range", "sheet": table["id"], "start": "A1", "end": ref(max(1, table["rows"]), max(1, table["cols"]))}, "") for table in data["tables"]]
         return FormText(entries, unread, areas)
     except Exception as exc:
         raise UnreadableOriginal(f"无法读取{doc.path.suffix[1:].upper()}原件，未取得审核结论。", None) from exc

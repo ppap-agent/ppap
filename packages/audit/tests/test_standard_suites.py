@@ -1,21 +1,12 @@
 """Standard source identity/coverage, separate from human corpus correctness."""
 
 import importlib
-from types import SimpleNamespace
+from pathlib import Path
 
-import pytest
-from audit.checker_lib.agents import AgentAudit
 from audit.contracts import AuditInput, GroupContextInput, RuleInput
 from audit.presets import preset_rule_body
 from audit.standard_suites import predefined_directory_suites
-
-COMPANY_MODULES = {"li": "audit.checker_lib.li", "nio": "audit.checker_lib.nio"}
-
-
-def resources(suite):
-    module = {}
-    exec(suite.program_files["resources.py"], module)
-    return module["RESOURCE"]
+from documents.original import Original
 
 
 def leaf(key):
@@ -35,11 +26,14 @@ def test_standard_content_has_stable_immutable_identity():
 
 def test_unsupported_carrier_is_unable():
     suite = leaf("理想:L11")
-    audit = AgentAudit(AuditInput(audit_id="frozen", file_url="/not/read/document.txt"), None, resource=resources(suite))
-    assert audit.evaluate(next(iter(suite.entrypoints))).status == "UNABLE"
+    module = importlib.import_module("audit.checkers." + suite.source_path.replace("/", ".") + ".checker")
+    first_fn = next(iter(suite.entrypoints.values())).split(":", 1)[1]
+    result = getattr(module, first_fn)(Original("frozen", Path("/not/read/document.txt")))
+    assert result.status == "UNABLE"
+    assert result.proof is not None
 
 
-def test_li_and_nio_factory_leaves_execute_every_source_clause(tmp_path):
+def test_li_and_nio_leaves_execute_every_source_clause(tmp_path):
     from openpyxl import Workbook
 
     for key, rows, title in [
@@ -56,122 +50,12 @@ def test_li_and_nio_factory_leaves_execute_every_source_clause(tmp_path):
         workbook.close()
         audit = AuditInput(audit_id="frozen-version", file_url=str(path))
         rule = RuleInput.of(preset_rule_body(suite.customer, suite.source_entry), rule_id="standard-revision")
-        checker = AgentAudit(audit, rule, GroupContextInput(by_audit_id={audit.audit_id: audit}), resource=resources(suite))
-        try:
-            for clause in suite.entrypoints:
-                item = checker.evaluate(clause)
-                assert item.clause_id == clause
-                assert item.status in {"PASS", "NG", "UNABLE", "ERR", "NA"}
-        finally:
-            checker.close()
-
-
-def test_authored_factory_results_bind_by_ids_without_historical_class():
-    from audit.contracts import AuditResultItem
-    from audit.standard_library import check_factory
-
-    calls = []
-
-    def result(clause):
-        calls.append(clause)
-        return AuditResultItem(classification="x", item=clause, priority="P0", status="NG", suggestions="", clause_id=clause)
-
-    def factory(audit, rule):
-        return SimpleNamespace(checks=[SimpleNamespace(check=lambda: result("b")), SimpleNamespace(check=lambda: result("a"))])
-
-    context = SimpleNamespace(
-        audit_file=SimpleNamespace(audit_id="target"),
-        target=SimpleNamespace(binding=SimpleNamespace(checker_digest="fixed", entrypoints={"a": "checker:create_audit", "b": "checker:create_audit"})),
-        rule=None,
-        group_context=None,
-        cache={},
-        on_close=lambda item: None,
-        clause_id="a",
-    )
-    assert check_factory(context, factory).clause_id == "a"
-    context.clause_id = "b"
-    assert check_factory(context, factory).clause_id == "b"
-    assert calls == ["b", "a"]
-
-
-def test_authored_factory_failure_is_not_repeated_for_later_clauses():
-    from audit.standard_library import check_factory
-
-    calls = []
-
-    def factory(*args):
-        calls.append("external")
-        raise RuntimeError("unknown provider outcome")
-
-    context = SimpleNamespace(
-        audit_file=SimpleNamespace(audit_id="target"),
-        target=SimpleNamespace(binding=SimpleNamespace(checker_digest="fixed")),
-        rule=None,
-        group_context=None,
-        cache={},
-        on_close=lambda item: None,
-        clause_id="a",
-    )
-    for clause in ("a", "b"):
-        context.clause_id = clause
-        with pytest.raises(RuntimeError, match="unknown provider"):
-            check_factory(context, factory)
-    assert calls == ["external"]
-
-
-def test_authored_collective_failure_is_not_repeated_for_later_clauses():
-    from audit.standard_library import check_factory
-
-    calls = []
-
-    def fail():
-        calls.append("external")
-        raise RuntimeError("unknown provider outcome")
-
-    context = SimpleNamespace(
-        audit_file=SimpleNamespace(audit_id="target"),
-        target=SimpleNamespace(binding=SimpleNamespace(checker_digest="fixed", entrypoints={"a": "checker:create_audit", "b": "checker:create_audit"})),
-        rule=None,
-        group_context=None,
-        cache={},
-        on_close=lambda item: None,
-        clause_id="a",
-    )
-    for clause in ("a", "b"):
-        context.clause_id = clause
-        with pytest.raises(RuntimeError, match="unknown provider"):
-            check_factory(context, lambda *args: SimpleNamespace(checks=[SimpleNamespace(check=fail)]))
-    assert calls == ["external"]
-
-
-@pytest.mark.parametrize("version", ["li", "nio"])
-@pytest.mark.parametrize("performed", [False, True])
-def test_native_adapter_publishes_only_actual_predicate_count(tmp_path, version, performed):
-    from audit.kinds import PpapDocumentType
-    from openpyxl import Workbook
-
-    module = importlib.import_module(f"{COMPANY_MODULES[version]}.excel_agent")
-
-    class NativeChecker(module.ExcelAgent):
-        DOC_TYPE = PpapDocumentType.PSW
-
-        @module.rule("actual equality")
-        def rule_1(self, ctx):
-            if performed:
-                value = ctx.workbook.active["A1"].value
-                ctx.note_cell(ctx.workbook.active.title, 1, 1)
-                ctx.record_execution()
-                return ("PASS", "equal") if value == "known" else ("NG", "different")
-            return "PASS", "no predicate ran"
-
-    workbook = Workbook()
-    workbook.active["A1"] = "known"
-    path = tmp_path / "original.xlsx"
-    workbook.save(path)
-    workbook.close()
-    checker = NativeChecker(AuditInput(audit_id="frozen", file_url=str(path)), RuleInput(rule_id="r", type="零件提交保证书", rules=[{"id": "1"}]))
-    try:
-        result = checker._execute_rule_check(1)
-        assert result.checks_performed == int(performed)
-    finally:
-        checker.close()
+        batch = GroupContextInput(by_audit_id={audit.audit_id: audit}, rules_by_id={audit.audit_id: rule})
+        module = importlib.import_module("audit.checkers." + suite.source_path.replace("/", ".") + ".checker")
+        doc = Original(audit.audit_id, path)
+        for clause_id, entry in suite.entrypoints.items():
+            item = getattr(module, entry.split(":", 1)[1])(doc, batch)
+            assert item.clause_id == clause_id
+            assert item.status in {"PASS", "NG", "UNABLE", "ERR", "NA"}
+            if item.status != "ERR":
+                assert item.proof is not None
