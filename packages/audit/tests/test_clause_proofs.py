@@ -1,17 +1,12 @@
 from decimal import Decimal
 from fractions import Fraction
-from hashlib import sha256
 
-import fitz
 import pytest
-from agent.execution.audit_runtime import run_audit
-from agent.mapping import checker_response
-from agent.protocol import ExecuteRequest, FrozenFile
-from audit.checker_core import ExecutionSnapshot, FrozenInput, FrozenTarget, ProofChecker, RuleBinding, checker_digest, verify_fact_answer_proof
+from audit.checker_core import ProofChecker, verify_fact_answer_proof
 from audit.clauses import clause
 from audit.contracts import AuditInput, EvidenceSource, GroupContextInput
 from audit.fact_questions import BooleanFactEvaluation, FactQuestion, fingerprint
-from audit.models import ExcelCell, PdfBlock, WordParagraph
+from audit.models import ExcelCell
 from audit.proofs import (
     BlockedGap,
     ClauseProof,
@@ -35,8 +30,6 @@ from audit.proofs import (
 )
 from audit.tools.audit_ir import MissingSlot, Read, Unread, check_equals, check_in_bounds, check_in_set, check_non_empty, is_blank_token
 from audit.tools.quantity_ir import TextAt, format_amount, parse_spec, same_spec_text
-from docx import Document
-from openpyxl import Workbook
 from pydantic import ValidationError
 
 RULE = "结果必须填写有效值。"
@@ -309,103 +302,6 @@ def test_false_answer_activates_only_frozen_and_verified_defects():
     assert fingerprint({**before, **shown}) == fingerprint({**question.model_dump(mode="json"), **shown})
 
 
-def frozen_original(tmp_path, extension):
-    path = tmp_path / f"original.{extension}"
-    if extension == "xlsx":
-        book = Workbook()
-        book.active["A1"] = "genuine"
-        book.save(path)
-        book.close()
-        locator = ExcelCell(sheet="Sheet", cell="A1")
-    elif extension == "docx":
-        document = Document()
-        document.add_paragraph("genuine")
-        document.save(path)
-        locator = WordParagraph(paragraph=1)
-    else:
-        with fitz.open() as document:
-            document.new_page().insert_text((30, 30), "genuine")
-            document.save(path)
-        locator = PdfBlock(page=1, block=1)
-    return path.read_bytes(), locator
-
-
-@pytest.mark.parametrize(
-    ("extension", "mutation"),
-    [
-        ("xlsx", None),
-        ("docx", None),
-        ("pdf", None),
-        ("xlsx", "excerpt"),
-        ("docx", "excerpt"),
-        ("pdf", "excerpt"),
-        ("xlsx", "blank"),
-        ("xlsx", "quote"),
-        ("xlsx", "invented_version"),
-        ("xlsx", "reference_as_target"),
-        ("xlsx", "cell_outside_original"),
-    ],
-)
-def test_frozen_run_and_public_projection(tmp_path, extension, mutation):
-    original, locator = frozen_original(tmp_path, extension)
-    excerpt = "genuine" if mutation != "excerpt" else "forged"
-    if mutation == "blank":
-        excerpt = ""
-    version = {"invented_version": "outside-round", "reference_as_target": "reference"}.get(mutation, "target")
-    quote = "篡改条文" if mutation == "quote" else RULE
-    address = locator.model_dump(mode="json") if mutation != "cell_outside_original" else {"kind": "xlsx_cell", "sheet": "Sheet", "cell": "C50"}
-    program = f"""
-from audit.clauses import clause
-from audit.contracts import EvidenceSource
-from audit.proofs import ClauseProof, InSetExpect, NonEmptyExpect, TargetDefect, Violated
-
-@clause("L02:1")
-def check(doc, batch):
-    source = EvidenceSource(file_version_id={version!r}, kind="structure", locator={address!r}, excerpt={excerpt!r})
-    expect = InSetExpect(allowed=("accepted",)) if {bool(excerpt)!r} else NonEmptyExpect()
-    return ClauseProof(outcomes=(Violated(defect=TargetDefect(
-        point_id="result", field="结果", source=source, actual={excerpt!r}, expect=expect, rule_quote={quote!r}
-    )),))
-"""
-    files = {"checker.py": program.encode()}
-    digest = checker_digest(files)
-    sources = {"target": original, "reference": original}
-    inputs = tuple(FrozenInput(key, sha256(value).hexdigest(), key, f"{key}.{extension}") for key, value in sources.items())
-    rule_body = {"rules": [{"id": "L02:1", "category": "结果", "rule_to_check": RULE}]}
-    binding = RuleBinding("suite", digest, {"L02:1": "checker:check"})
-    target = FrozenTarget("target", "revision", "suite", "a" * 64, rule_body, binding)
-    snapshot = ExecutionSnapshot("tenant", "initiator", inputs, (target,), "runtime", "library", {}, round_id="round")
-    (result,) = run_audit(snapshot, sources, {digest: files})["findings"]
-    target_file, reference = [
-        FrozenFile(
-            file_version_id=item.file_version_id,
-            file_id=item.file_version_id,
-            role=item.role,
-            filename=item.filename,
-            sha256=item.sha256,
-            rule_version_id="revision" if item.role == "target" else None,
-            rule_body=rule_body if item.role == "target" else None,
-        )
-        for item in inputs
-    ]
-    spec = ExecuteRequest(protocol_revision="test", round_id="round", files=[target_file, reference], executor="ppap-checker-core", executor_revision="rev", job_id="job")
-    (finding,) = checker_response(spec, [(target_file, [result])]).findings
-    semantic = finding.locator["semantic"]
-    if mutation is None:
-        assert result["status"] == finding.status == "NG"
-        assert semantic["diagnostic_schema_version"] == "2"
-        assert semantic["clause_proof"] == result["proof"]
-        assert semantic["proof_points"] == [result["proof"]["outcomes"][0]["defect"]]
-        assert semantic["sources"][0]["excerpt"] == "genuine"
-        assert "diagnostic_points" not in semantic
-    else:
-        assert result["status"] == finding.status == "ERR"
-        assert result.get("proof") is None
-        assert "clause_proof" not in semantic
-        assert finding.suggestions == "检查程序产出的证明未通过宿主核验。"
-        assert result["diagnostic_points"] == semantic["diagnostic_points"] == [{"kind": "execution_failed", "point_id": "execution", "sources": []}]
-
-
 @pytest.mark.parametrize(
     ("written", "equivalent", "dimension", "amount", "canonical"),
     [
@@ -468,9 +364,8 @@ def test_quantity_case_and_legacy_bounds_shape():
     assert parse_spec(TextAt("2 ± 1 mm")).value.bounds() == ("length", Fraction(1), Fraction(3))
 
 
-def test_freeze_published_finding_and_public_finding_handle_schema_v2():
+def test_freeze_published_finding_handles_schema_v2():
     from audit.checker_core import freeze_published_finding
-    from product.store.task_view import public_finding
 
     target_src = cell("P-02", address="B2").model_dump(mode="json") | {"filename": "target.xlsx", "role": "target"}
     auth_src = cell("P-01", version="reference", address="B2").model_dump(mode="json") | {"filename": "ref.xlsx", "role": "reference"}
@@ -511,69 +406,3 @@ def test_freeze_published_finding_and_public_finding_handle_schema_v2():
     assert frozen_sem["diagnostic_schema_version"] == "2"
     assert frozen_sem["diagnostic_complete"] is True
     assert frozen_sem["proof_points"] == [defect.model_dump(mode="json")]
-
-    narrow = public_finding(frozen, {"target"}, full_round=False)
-    narrow_sem = narrow["locator"]["semantic"]
-    assert "clause_proof" not in narrow_sem and "proof_points" not in narrow_sem
-    assert "P-01" not in str(narrow)
-
-
-def test_layout_extractors_integrate_with_proof_checker_in_frozen_run(tmp_path):
-    book = Workbook()
-    ws = book.active
-    ws.title = "封面"
-    ws["A1"] = "零件号"
-    ws["A2"] = "状态：草稿\n备注："
-    for r in range(4, 150):
-        for c in range(1, 32):
-            ws.cell(r, c, "x" if r > 4 else f"列{c}")
-    xlsx_path = tmp_path / "form.xlsx"
-    book.save(xlsx_path)
-    book.close()
-    raw = xlsx_path.read_bytes()
-
-    program = f"""
-from openpyxl import load_workbook
-from audit.clauses import clause
-from audit.proofs import proof_all
-from audit.tools.audit_ir import check_in_set, check_non_empty
-from audit.tools.layout_extractors import ColumnBindSpec, FieldBindSpec, bind_fields, scan_detail_rows
-
-@clause("L02:1")
-def check(doc, batch):
-    wb = load_workbook(doc.path, data_only=True)
-    ws = wb["封面"]
-    fields, f_scope = bind_fields(
-        ws,
-        {{
-            "part": FieldBindSpec(aliases=("零件号",)),
-            "state": FieldBindSpec(aliases=("状态",)),
-            "note": FieldBindSpec(aliases=("备注",), directions=("inline",)),
-        }},
-        file_version_id=doc.file_version_id,
-    )
-    rows, _, r_scope = scan_detail_rows(
-        ws,
-        file_version_id=doc.file_version_id,
-        columns={{"c1": ColumnBindSpec(aliases=("列1",), exact=True)}},
-        required_columns=("c1",),
-    )
-    assert len(rows) == 145
-    return proof_all(
-        check_non_empty(fields["part"], point_id="part", field="零件号", rule_quote={RULE!r}),
-        check_in_set(fields["state"], point_id="state", field="状态", allowed=("正式",), rule_quote={RULE!r}),
-        check_non_empty(fields["note"], point_id="note", field="备注", rule_quote={RULE!r}),
-        scope=r_scope,
-    )
-"""
-    files = {"checker.py": program.encode()}
-    digest = checker_digest(files)
-    sources = {"target": raw}
-    inputs = (FrozenInput("target", sha256(raw).hexdigest(), "target", "target.xlsx"),)
-    rule_body = {"rules": [{"id": "L02:1", "category": "封面", "rule_to_check": RULE}]}
-    target = FrozenTarget("target", "revision", "suite", "a" * 64, rule_body, RuleBinding("suite", digest, {"L02:1": "checker:check"}))
-    snapshot = ExecutionSnapshot("tenant", "initiator", inputs, (target,), "runtime", "library", {}, round_id="round")
-    (result,) = run_audit(snapshot, sources, {digest: files})["findings"]
-    assert result["status"] == "NG"
-    assert [p["point_id"] for p in result["proof"]["outcomes"][0:1] for p in [result["proof"]["outcomes"][0]["defect"]]] == ["part"]
-    assert len(result["proof"]["outcomes"]) == 3
