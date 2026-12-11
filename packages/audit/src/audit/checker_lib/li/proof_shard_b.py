@@ -1740,11 +1740,16 @@ def is_layered_value(value: object, labels: Sequence[str]) -> bool:
     return bool(text) and not matches_any_label(text, tuple(dict.fromkeys((*labels, *DPVR_FOREIGN_LABELS))))
 
 
-def is_label_only_cell(value: object, labels: Sequence[str]) -> bool:
+_REPORT_SERIAL_HEADERS = {label_key(name) for name in DPVR_COLUMNS["序号"].aliases}
+_REPORT_CONCLUSION_HEADERS = tuple(sorted((label_key(name) for name in DPVR_RESULT_FIELDS), key=len, reverse=True))
+
+
+def conclusion_label_only(value: object) -> bool:
     key = label_key(value)
-    for label in sorted((label_key(item) for item in labels), key=len, reverse=True):
-        if label:
-            key = key.replace(label, "")
+    if not key:
+        return False
+    for label in _REPORT_CONCLUSION_HEADERS:
+        key = key.replace(label, "")
     return not key
 
 
@@ -1834,42 +1839,81 @@ def field_values_at(grid: Cells, row: int, col: int, labels: Sequence[str]) -> I
         yield fact
 
 
+def _report_header(value: object, aliases: Collection[str]) -> bool:
+    return isinstance(value, str) and any(label_key(line) in aliases for line in value.splitlines())
+
+
+def workbook_summary_conclusions(grid: Cells, table: Mapping[str, Any]) -> tuple[list[Read[str] | Unread], set[tuple[int, int]]]:
+    """Read conclusion columns from the numbered rows of each summary table in this source sheet."""
+    serials: dict[int, list[int]] = {}
+    results: dict[int, list[int]] = {}
+    labels: set[tuple[int, int]] = set()
+    for address, cell in table["cells"].items():
+        value = cell["value"]
+        if cell["state"] != "known" or not isinstance(value, str):
+            continue
+        if _report_header(value, _REPORT_SERIAL_HEADERS):
+            row, col = coordinate_to_tuple(address)
+            serials.setdefault(row, []).append(col)
+        elif _report_header(value, _REPORT_CONCLUSION_HEADERS) or conclusion_label_only(value):
+            row, col = coordinate_to_tuple(address)
+            results.setdefault(row, []).append(col)
+            labels.add((row, col))
+
+    facts: list[Read[str] | Unread] = []
+    sections = sorted(serials)
+    for top, end in zip(sections, [*sections[1:], grid.max_row + 1]):
+        if len(serials[top]) != 1 or top not in results:
+            continue
+        serial = serials[top][0]
+        columns = sorted(results[top])
+        labels.difference_update((top, col) for col in columns)
+        for row in range(top + 1, end):
+            if serial_is_data(grid.raw(row, serial)):
+                facts.extend(_read_fact(grid, row, col) for col in columns)
+    return facts, labels
+
+
 def workbook_field_facts(report: Dpvr, labels: Sequence[str], *, keep_empty: bool = False, column_headers: Collection[PdfCell] = ()) -> list[Read[str] | Unread]:
     facts: list[Read[str] | Unread] = []
+    numbered: list[Read[str] | Unread] = []
+    tables = {table["id"]: table for table in report.carrier.doc.snapshot["tables"]} if keep_empty and report.carrier.source_format in {"xlsx", "xls", "xlsm"} else {}
     for sheet in report.sheets:
         grid = Cells(report.carrier, sheet)
-        for row in range(1, min(grid.max_row, DPVR_CELL_ROWS) + 1):
-            for col in range(1, min(grid.max_col, DPVR_CELL_COLS) + 1):
-                if grid.anchor(row, col) != (row, col):
-                    continue
-                text = grid.text(row, col)
-                if not text or len(text.splitlines()) > 4 or len(text) > 160 or not matches_any_label(text, labels):
-                    continue
-                if column_headers and grid.source(row, col).locator in column_headers:
-                    continue
-                values = list(field_values_at(grid, row, col, labels))
-                if keep_empty and not values and is_label_only_cell(text, labels):
-                    # The adjacent blank is an original value only when its own cell can be read.
-                    right = grid.bounds(row, col)[3] + 1
-                    if grid.filled(row, right):
-                        below = grid.bounds(row, col)[2] + 1
-                        if not grid.filled(below, col):
-                            values.append(_read_fact(grid, below, col))
-                        else:
-                            values.append(Unread("判定字段右侧及下方均是其他字段，填写位置未核实。", grid.source(row, col)))
+        sites: Iterable[tuple[int, int]]
+        if sheet.title in tables:
+            values, standalone = workbook_summary_conclusions(grid, tables[sheet.title])
+            numbered.extend(values)
+            sites = sorted(standalone)
+        else:
+            sites = ((row, col) for row in range(1, min(grid.max_row, DPVR_CELL_ROWS) + 1) for col in range(1, min(grid.max_col, DPVR_CELL_COLS) + 1))
+        for row, col in sites:
+            if grid.anchor(row, col) != (row, col):
+                continue
+            text = grid.text(row, col)
+            if not text or len(text.splitlines()) > 4 or len(text) > 160 or not matches_any_label(text, labels):
+                continue
+            if column_headers and grid.source(row, col).locator in column_headers:
+                continue
+            values = list(field_values_at(grid, row, col, labels))
+            if keep_empty and not values and conclusion_label_only(text):
+                # The adjacent blank is an original value only when its own cell can be read.
+                right = grid.bounds(row, col)[3] + 1
+                if grid.filled(row, right):
+                    below = grid.bounds(row, col)[2] + 1
+                    if not grid.filled(below, col):
+                        values.append(_read_fact(grid, below, col))
                     else:
-                        values.append(_read_fact(grid, row, right))
-                facts.extend(values)
-    return list(dict.fromkeys(facts))
+                        values.append(Unread("判定字段右侧及下方均是其他字段，填写位置未核实。", grid.source(row, col)))
+                else:
+                    values.append(_read_fact(grid, row, right))
+            facts.extend(values)
+    return [*numbered, *dict.fromkeys(facts)]
 
 
 def layered_values(report: Dpvr, labels: Sequence[str]) -> list[Seen]:
     values = [Seen(fact.raw, fact.source) for fact in workbook_field_facts(report, labels) if isinstance(fact, Read)]
     return values or pdf_field_values(report, labels)
-
-
-def _pdf_header(value: object, aliases: Collection[str]) -> bool:
-    return any(label_key(line) in aliases for line in written(value).splitlines())
 
 
 def _pdf_column_cell(cells: Sequence[tuple[PdfCell, dict[str, Any]]], bounds: fitz.Rect, tolerance: float) -> tuple[PdfCell, dict[str, Any]] | None:
@@ -1889,8 +1933,6 @@ def pdf_summary_conclusions(report: Dpvr) -> tuple[list[Read[str] | Unread], dic
         return facts, headers
     # Across pages the grid column index may change when an unrelated table ends.
     # Continue only the same physical columns with the next serial at the top of the next page.
-    serial_labels = {label_key(name) for name in DPVR_COLUMNS["序号"].aliases}
-    result_labels = {label_key(name) for name in DPVR_RESULT_FIELDS}
     columns: tuple[fitz.Rect, ...] | None = None
     last_page = 0
     last_serial = ""
@@ -1905,9 +1947,9 @@ def pdf_summary_conclusions(report: Dpvr) -> tuple[list[Read[str] | Unread], dic
             loc = PdfCell(page=page, row=row, column=col)
             rows.setdefault(row, []).append((loc, cell))
         for row, cells in sorted(rows.items()):
-            serial_heads = [c for _, c in cells if c["state"] == "known" and _pdf_header(c["value"], serial_labels)]
+            serial_heads = [c for _, c in cells if c["state"] == "known" and _report_header(c["value"], _REPORT_SERIAL_HEADERS)]
             if serial_heads:
-                result_heads = {loc: fitz.Rect(c["source"]["bbox"]) for loc, c in cells if c["state"] == "known" and _pdf_header(c["value"], result_labels)}
+                result_heads = {loc: fitz.Rect(c["source"]["bbox"]) for loc, c in cells if c["state"] == "known" and _report_header(c["value"], _REPORT_CONCLUSION_HEADERS)}
                 columns = None
                 last_serial = ""
                 if len(serial_heads) == 1 and result_heads:
@@ -1948,6 +1990,8 @@ def pdf_summary_conclusions(report: Dpvr) -> tuple[list[Read[str] | Unread], dic
 
 
 def conclusion_facts(report: Dpvr) -> list[Read[str] | Unread]:
+    if report.pdf is None:
+        return workbook_field_facts(report, DPVR_RESULT_FIELDS, keep_empty=True)
     facts, headers = pdf_summary_conclusions(report)
     facts = list(dict.fromkeys((*facts, *workbook_field_facts(report, DPVR_RESULT_FIELDS, keep_empty=True, column_headers=headers))))
     native = pdf_field_values(report, DPVR_RESULT_FIELDS, column_headers=headers)

@@ -18,6 +18,7 @@ from audit.clauses import rebind_clause
 from audit.contracts import AuditInput, AuditResultItem, GroupContextInput, RuleInput
 from audit.customer_leaves import leaf_rules
 from audit.presets import preset_clause_text
+from audit.proofs import outcome_sources
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from documents.contracts import ConversionArtifact
 from documents.original import Original
@@ -446,6 +447,65 @@ def test_conclusion_keeps_each_unread_cell_alongside_an_independent_defect(tmp_p
     assert defect.kind == "target_defect" and defect.source.locator.cell == "B4" and defect.actual == "F"
     assert defect.rule_quote == text
     assert [point.locator.cell for point in item.proof.target_checks] == ["B1", "B4"]
+
+
+@pytest.mark.parametrize("alias", [None, "round:inspection"])
+@pytest.mark.parametrize("last", ["pass", "F"])
+def test_workbook_binds_every_numbered_row_in_each_conclusion_column(tmp_path, alias, last):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "试验报告"
+    sheet.append(["序号", "结论", "/", "Result judgment", None])
+    for number in range(1, 22):
+        result = None if number in {4, 5} and last == "F" else "pass"
+        sheet.append([number, last if number == 21 else "pass", "F", result, "F"])
+    path = tmp_path / "numbered.xlsx"
+    book.save(path)
+    declared = clause_of("L03", 2)
+    active = rebind_clause(declared, alias) if alias else declared
+    text = "本轮检验每个编号行的所有结论。"
+    item = run(active, path, rule_text=text)
+    proof = item.proof
+
+    assert item.status == ("PASS" if last == "pass" else "NG")
+    assert len(proof.target_checks) == 42
+    assert {point.locator.cell for point in proof.target_checks} == {f"{col}{row}" for col in ("B", "D") for row in range(2, 23)}
+    failures = {point.source.locator.cell for point in proof.proof_points()}
+    assert failures == (set() if last == "pass" else {"D5", "D6", "B22"})
+
+    removed = next(check for check in proof.target_checks if check.locator.cell == "B22")
+    proposed = proof.model_copy(
+        update={
+            "target_checks": tuple(check for check in proof.target_checks if check != removed),
+            "outcomes": tuple(outcome for outcome in proof.outcomes if not any(source.locator == removed.locator for source in outcome_sources(outcome))),
+        }
+    )
+    reviewed = ProofChecker.verify_clause_proof(
+        proposed,
+        target_version="target",
+        allowed_versions={"target"},
+        rule_text=text,
+        text_reader=_proof_text_reader({"target": path}),
+        field_criteria=active.field_criteria,
+        review_of=proof,
+    )
+    assert proposed.status == proof.status
+    assert not reviewed.ok and "checkpoint_mismatch" in reviewed.errors
+
+
+def test_workbook_checks_an_independent_named_conclusion_beyond_the_header_search_area(tmp_path):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "试验报告"
+    sheet.append(["序号", "结论", None])
+    sheet.append([1, "pass", "F"])
+    sheet["CC181"], sheet["CD181"], sheet["CE181"] = "判定结论", "F", "pass"
+
+    item = check(tmp_path, book, "L03", 2)
+
+    assert item.status == "NG"
+    assert {point.locator.cell for point in item.proof.target_checks} == {"B2", "CD181"}
+    assert [point.source.locator.cell for point in item.proof.proof_points()] == ["CD181"]
 
 
 def test_dpvr_labelled_conclusion_beside_its_label_passes(tmp_path):
