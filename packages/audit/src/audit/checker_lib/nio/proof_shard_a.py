@@ -15,14 +15,15 @@ from fitz import FileDataError
 from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.worksheet.worksheet import Worksheet
 
+from audit.checker_lib.excel import original_fact
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text
 from audit.contracts import GroupContextInput
 from audit.customer_leaves import leaf_rules
 from audit.evidence import resolve
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource, ExcelCell, ExcelRange, FileSpan
-from audit.proofs import ClauseProof, PointOutcome, ReadScope, TargetCheckpoint, is_blank_token
-from audit.tools.audit_ir import RawFact, Read, Unread
+from audit.proofs import ClauseProof, InSetExpect, PointOutcome, ReadScope, TargetCheckpoint, Undetermined, UnreadGap, is_blank_token
+from audit.tools.audit_ir import RawFact, Read, Unread, check_scalar
 from audit.tools.carrier_proofs import (
     CarrierWorkbook,
     DocxTableContract,
@@ -32,13 +33,11 @@ from audit.tools.carrier_proofs import (
     open_carrier_workbook,
     undetermined_unread,
     unique_point_id,
-    violated_in_set,
     violated_non_empty,
     violated_scope,
 )
 from audit.tools.compare import compact
 from audit.tools.layout_extractors import ColumnBindSpec, DetailRow, scan_detail_rows
-from audit.tools.scan_transcription import UNREADABLE
 
 WORKBOOK_BLANKS = ("none", "nan")
 MEASUREMENT_BLANKS = ("none", "null")
@@ -170,44 +169,12 @@ EQUIPMENT_ALIASES = {
 Fact = RawFact[object]
 
 
-def cell_source(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int, raw: object = "") -> EvidenceSource:
-    return EvidenceSource(
-        file_version_id=carrier.file_version_id,
-        kind="structure",
-        locator=ExcelCell(sheet=sheet.title, cell=ref(row, col)),
-        excerpt=("" if raw is None else str(raw))[:500],
-    )
-
-
 def region(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int, end_row: int, end_col: int) -> EvidenceSource:
     return EvidenceSource(
         file_version_id=carrier.file_version_id,
         kind="structure",
         locator=ExcelRange(sheet=sheet.title, start=ref(row, col), end=ref(end_row, end_col)),
     )
-
-
-def read_cell(carrier: CarrierWorkbook, sheet: Worksheet, row: int, col: int, *, inherit_merge: bool = False) -> Read[object] | Unread:
-    if inherit_merge:
-        bounds = merge_bounds(sheet, row, col)
-        row, col = bounds[:2]
-    cell = sheet.cell(row, col)
-    value = cell.value
-    source = cell_source(carrier, sheet, row, col, value)
-    if cell.data_type == "e" or value is None and carrier.uncomputed(sheet, row, col):
-        return Unread("单元格没有可核对的计算结果", source)
-    if isinstance(value, str) and UNREADABLE in value:
-        return Unread("单元格文字看不清", source)
-    translated = carrier.translate_fact(Read("" if value is None else value, source))
-    assert isinstance(translated, (Read, Unread))
-    return translated
-
-
-def merge_bounds(sheet: Worksheet, row: int, col: int) -> tuple[int, int, int, int]:
-    for merged in sheet.merged_cells.ranges:
-        if merged.min_row <= row <= merged.max_row and merged.min_col <= col <= merged.max_col:
-            return merged.min_row, merged.min_col, merged.max_row, merged.max_col
-    return row, col, row, col
 
 
 def label_cells(sheet: Worksheet, predicate: Callable[[object], bool], *, max_rows: int, max_cols: int) -> Iterator[tuple[int, int]]:
@@ -372,7 +339,8 @@ class ClauseEvidence:
     def unread(self, field: str, fact: Fact) -> bool:
         if not isinstance(fact, Unread):
             return False
-        self.gap(field, fact.reason, fact_sources(fact))
+        original = original_fact(self.carrier, fact)
+        self.outcomes.append(Undetermined(gap=UnreadGap(point_id=unique_point_id(self._ids, field), scope_label=field, reason=fact.reason, sources=fact_sources(original))))
         return True
 
     def fail(self, field: str, requirement: str, observation: str, sources: Sequence[EvidenceSource], *, scope: ReadScope | None = None) -> None:
@@ -419,18 +387,10 @@ class ClauseEvidence:
         else:
             self.unread(field, fact)
 
-    def allowed(self, field: str, fact: Fact, allowed: tuple[str, ...], *, case_insensitive: bool = True) -> None:
-        if not isinstance(fact, Read):
-            self.unread(field, fact)
-            return
-        value = text(fact.raw)
-        options = {item.casefold() for item in allowed} if case_insensitive else set(allowed)
-        if (value.casefold() if case_insensitive else value) in options:
-            self.met(fact.source)
-        else:
-            self.outcomes.append(
-                violated_in_set(self.carrier, point_id=unique_point_id(self._ids, field), field=field, source=fact.source, allowed=allowed, case_insensitive=case_insensitive, rule_text=self.rule_text)
-            )
+    def allowed(self, field: str, fact: Fact, criterion: InSetExpect) -> None:
+        proof = check_scalar(original_fact(self.carrier, fact), criterion, point_id=unique_point_id(self._ids, field), field=field, rule_quote=self.rule_text)
+        self.outcomes.extend(proof.outcomes)
+        self.target_checks.extend(proof.target_checks)
 
 
 def check_workbook(

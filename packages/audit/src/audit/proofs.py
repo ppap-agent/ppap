@@ -126,10 +126,16 @@ class BoundsCriterion(Artifact):
         return self
 
     def accepts(self, actual: str) -> bool:
+        return self.evaluate(actual) is True
+
+    def evaluate(self, actual: str) -> bool | None:
+        """Return None when the clause still needs a comparable quantity."""
         if self.allowed_tokens and "".join(actual.split()).casefold() in {"".join(token.split()).casefold() for token in self.allowed_tokens}:
             return True
         amount = bound_value(actual, self.unit)
-        if amount is None or self.integer_only and amount != amount.to_integral_value():
+        if amount is None:
+            return False if self.require_number else None
+        if self.integer_only and amount != amount.to_integral_value():
             return False
         return not violates_bounds(amount, self.lower, self.upper, self.lower_inclusive, self.upper_inclusive)
 
@@ -248,6 +254,13 @@ class TargetCheckpoint(Artifact):
     expect: Annotated[NonEmptyExpect | InSetExpect | BoundsCriterion | EqualsExpect, Field(discriminator="kind")]
     merge_scope: MergeScope = "clause"
     unit_sources: tuple[EvidenceSource, ...] = ()
+
+    def supporting_sources(self) -> tuple[EvidenceSource, ...]:
+        if isinstance(self.expect, EqualsExpect):
+            return (*self.unit_sources, self.expect.authority_source)
+        if isinstance(self.expect, BoundsCriterion) and self.expect.operands:
+            return (*self.unit_sources, *self.expect.operands.sources())
+        return self.unit_sources
 
     def accepts(self, actual: str) -> bool:
         if isinstance(self.expect, InSetExpect) and self.expect.exempts(actual):
@@ -670,12 +683,26 @@ class ClauseProof(Artifact):
                 checks.setdefault(outcome.defect.point_id, TargetCheckpoint.from_defect(outcome.defect))
         return tuple(checks.values())
 
+    def _comparison_sources(self) -> tuple[EvidenceSource, ...]:
+        operands = (source for pair in self.relation_checks for source in (pair.left_source, pair.right_source))
+        fields = (source for check in self.target_checks for source in check.supporting_sources())
+        return (*operands, *fields)
+
     def cited_sources(self) -> tuple[EvidenceSource, ...]:
         sources = (source for outcome in self.outcomes for source in _outcome_sources(outcome))
-        operands = (source for pair in self.relation_checks for source in (pair.left_source, pair.right_source))
-        formula_inputs = (src for c in self.target_checks if isinstance(c.expect, BoundsCriterion) and c.expect.operands for src in c.expect.operands.sources())
-        authorities = (c.expect.authority_source for c in self.target_checks if isinstance(c.expect, EqualsExpect))
-        return tuple(dict.fromkeys((*sources, *operands, *formula_inputs, *authorities, *_scope_sources(self.scope))))
+        return tuple(dict.fromkeys((*sources, *self._comparison_sources(), *_scope_sources(self.scope))))
+
+    def unread_locations(self) -> set[EvidenceSource]:
+        """These references locate unread facts without asserting a value at that position."""
+        unresolved = {s for p in self.proof_points() if isinstance(p, UnreadGap) for s in p.sources if not s.excerpt.strip()}
+        if unresolved:
+            for outcome in self.outcomes:
+                if not (isinstance(outcome, Undetermined) and isinstance(outcome.gap, UnreadGap)):
+                    unresolved.difference_update(_outcome_sources(outcome))
+            unresolved.difference_update(self._comparison_sources())
+            if self.scope is not None:
+                unresolved.difference_update(self.scope.searched_sources)
+        return unresolved
 
     def proof_points(self) -> tuple[ProofPoint, ...]:
         points: list[ProofPoint] = [outcome.defect if isinstance(outcome, Violated) else outcome.gap for outcome in self.outcomes if isinstance(outcome, (Violated, Undetermined))]
@@ -743,16 +770,20 @@ def proof_all(*proofs: ClauseProof, scope: ReadScope | None = None, notes: tuple
 
 
 def proof_any(*alternatives: ClauseProof, point_id: str, requirement: str, rule_quote: str, scope: ReadScope | None = None) -> ClauseProof:
+    search_open = scope is not None and not scope.is_complete
     if len(alternatives) == 1:
         proof = alternatives[0]
-        return proof_all(proof, scope=scope) if scope is not None else proof
+        if scope is None or search_open and proof.status == "PASS":
+            return proof
+        if not search_open or proof.status != "NG":
+            return proof_all(proof, scope=scope)
     if all(proof.status == "NA" for proof in alternatives):
         return proof_all(*alternatives, scope=scope).model_copy(update={"target_checks": (), "relation_checks": ()})
     for proof in alternatives:
         if proof.status == "PASS":
             # A winning alternative proves the disjunction, but its scalar
             # predicates are not mandatory for the other alternatives.
-            return proof.model_copy(update={"scope": _joined_scope((proof,), scope), "target_checks": (), "relation_checks": ()})
+            return proof.model_copy(update={"scope": proof.scope if search_open else _joined_scope((proof,), scope), "target_checks": (), "relation_checks": ()})
     unresolved = [proof for proof in alternatives if proof.status in {"UNABLE", "ERR"}]
     if unresolved:
         # Keep the evidence for pending alternatives, including incomplete
@@ -769,20 +800,30 @@ def proof_any(*alternatives: ClauseProof, point_id: str, requirement: str, rule_
             ),
         )
 
-    rejected = [proof for proof in alternatives if proof.status == "NG"]
-    failed = proof_all(*rejected, scope=scope)
-    sources = failed.cited_sources()
-    merged = failed.scope or ReadScope(total=len(rejected), checked=len(rejected))
-    unread = tuple(point for point in failed.proof_points() if isinstance(point, UnreadGap))
-    merged = merged.model_copy(update={"searched_sources": sources, "unread": unread})
-    if not merged.is_complete or not sources:
-        gaps = unread or (UnreadGap(point_id=point_id, scope_label=requirement, reason="缺少备选项的完整原件读取依据", sources=sources),)
+    # Each alternative already has a counterexample or is inapplicable. An
+    # unread sibling inside a rejected conjunction cannot make it pass.
+    exclusions = []
+    for proof in alternatives:
+        known = tuple(outcome for outcome in proof.outcomes if not isinstance(outcome, Undetermined))
+        coverage = proof.scope
+        if coverage is None or not coverage.is_complete or len(known) != len(proof.outcomes):
+            # Count this excluded alternative, without claiming to have read its other fields.
+            coverage = ReadScope(total=1, checked=1)
+        exclusions.append(ClauseProof(outcomes=known, scope=coverage))
+    failed = proof_all(*exclusions)
+    assert failed.scope is not None
+    merged = scope if scope is not None else failed.scope
+    sources = tuple(dict.fromkeys((*failed.cited_sources(), *merged.searched_sources)))
+    merged = merged.model_copy(update={"searched_sources": sources})
+    if not merged.is_complete:
+        # The outer search may still turn up another, successful alternative.
+        gaps = merged.unread or (UnreadGap(point_id=point_id, scope_label=requirement, reason="备选项的查找范围尚不完整", sources=sources),)
         return ClauseProof(outcomes=tuple(Undetermined(gap=gap) for gap in gaps), scope=merged)
 
     defect = ScopeDefect(
         point_id=point_id,
         requirement=requirement,
-        observation="均不满足。" + " ".join(proof.derive_reason() for proof in rejected),
+        observation="没有可满足条款的备选项。" + " ".join(proof.derive_reason() for proof in exclusions),
         rule_quote=rule_quote,
         scope=merged,
         sources=sources,

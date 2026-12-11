@@ -4,6 +4,7 @@ import re
 from collections.abc import Callable, Iterator, Sequence
 from decimal import Decimal
 
+from audit.checker_lib.excel import read_cell
 from audit.checker_lib.nio.proof_shard_a import (
     COVER_FIELDS,
     COVER_SHEETS,
@@ -19,7 +20,6 @@ from audit.checker_lib.nio.proof_shard_a import (
     fact_sources,
     label_cells,
     measurement_number,
-    read_cell,
     read_table,
     region,
     same_row_header,
@@ -29,7 +29,7 @@ from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
 from audit.models import EvidenceSource
-from audit.proofs import BoundsCriterion, ClauseProof, bound_value, is_blank_token
+from audit.proofs import BoundsCriterion, ClauseProof, ConditionalCriterion, InSetExpect, bound_value, is_blank_token
 from audit.tools.audit_ir import RawFact, Read, Unread, check_bounds
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, unique_point_id
 from audit.tools.compare import compact
@@ -38,6 +38,8 @@ from audit.tools.measurement_formula import MeasurementFormula, MeasurementOpera
 from documents.original import Original
 
 _NA = ("NA", "N/A")
+_NA_TOLERANCE = InSetExpect(allowed=_NA, case_insensitive=True)
+_TYPE = InSetExpect(allowed=("CC", "SC", "AC"), case_insensitive=True)
 _NUMERIC_BLANKS = ("none", "nan")
 _NA_DIRECTIONS = frozenset({"nd", "gap", "flush", "nd-", "gap-", "flush-"})
 _METRIC_DIRECTIONS = frozenset({"x", "y", "z", "nd"})
@@ -182,7 +184,7 @@ def _na_tolerances(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow
     direction = row.fields["主要控制方向"]
     if isinstance(direction, Read) and text(direction.raw).casefold() in _NA_DIRECTIONS:
         for field in _TOLERANCES:
-            evidence.allowed(field, row.fields[field], _NA)
+            evidence.allowed(field, row.fields[field], _NA_TOLERANCE)
     elif isinstance(direction, Read):
         evidence.met(*fact_sources(row.fields["测点号"], direction))
     else:
@@ -246,7 +248,7 @@ def _type(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow) -> None
     if isinstance(fact, Read) and not text(fact.raw):
         evidence.met(*fact_sources(row.fields["测点号"], fact))
     else:
-        evidence.allowed("类型", fact, ("CC", "SC", "AC"))
+        evidence.allowed("类型", fact, _TYPE)
 
 
 def _markers(evidence: ClauseEvidence) -> None:
@@ -418,7 +420,7 @@ def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     return _check(doc, batch, "N01:2", lambda evidence: _measured_rows(evidence, ("坐标X", "坐标Y", "坐标Z", *_TOLERANCES, "主要控制方向"), _coordinates))
 
 
-@clause("N01:3", formats=STANDARD_TABLE_FORMATS)
+@clause("N01:3", formats=STANDARD_TABLE_FORMATS, field_criteria=dict.fromkeys(_TOLERANCES, ConditionalCriterion(_NA_TOLERANCE)))
 def clause_3(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return _check(doc, batch, "N01:3", lambda evidence: _measured_rows(evidence, ("主要控制方向", *_TOLERANCES), _na_tolerances))
 
@@ -428,7 +430,7 @@ def clause_4(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     return _check(doc, batch, "N01:4", lambda evidence: _measured_rows(evidence, ("主要控制方向", "名义值", *_DEVIATION_FIELDS), _has_deviation))
 
 
-@clause("N01:5", formats=STANDARD_TABLE_FORMATS)
+@clause("N01:5", formats=STANDARD_TABLE_FORMATS, field_criteria={"类型": ConditionalCriterion(_TYPE)})
 def clause_5(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return _check(doc, batch, "N01:5", lambda evidence: _measured_rows(evidence, ("类型",), _type))
 

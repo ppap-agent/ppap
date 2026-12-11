@@ -658,7 +658,7 @@ class MsaFacts(TableRead):
         with self.open_item(item, layout) as ctx:
             for sheet in Table(ctx).find_sheets(sheet_name, on_missing=Decision.IGNORE):
                 try:
-                    section = sheet.section(section_name)
+                    section = self.section(sheet, section_name)
                     for row in section.rows(column):
                         if text := _text(row.value(column)):
                             values.append((text, Place.of(f"“{sheet.title}”第{row.row_index}行", sheet, row.row_index, row.columns[column].header_col)))

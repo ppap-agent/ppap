@@ -400,3 +400,38 @@ def test_l04_approval_cannot_redefine_the_allowed_status_or_omit_a_checked_row(t
         return ClauseProof(target_checks=(kept,), outcomes=(good,))
 
     assert replace(clause_4, check=dropping_row)(original, batch).status == "ERR"
+
+
+@pytest.mark.parametrize("claim", ["extra_unread_row", "replace_threshold_with_question", "reconfirm_readable_value"])
+def test_review_cannot_reopen_two_verified_l06_processes_without_a_frozen_obligation(tmp_path, claim):
+    from audit.proofs import FactQuestion, ReadScope, RuleGap, Undetermined
+
+    path = tmp_path / "capacity.xlsx"
+    book = Workbook()
+    _capacity(book, 0)
+    book.active["B2"], book.active["B5"] = "1.50", "1.59"
+    book.save(path)
+    book.close()
+
+    doc = Original("target", path)
+    rule = leaf_rules("理想", "L06")["rules"][0]
+    baseline = _proof(doc, "L06:1", rule["rule_to_check"])
+    assert baseline.status == "PASS"
+    op10, op20 = baseline.target_checks
+    assert [(op10.point_id, op10.locator.cell), (op20.point_id, op20.locator.cell)] == [("OP10 P阶段Cpk结果", "B2"), ("OP20 P阶段Cpk结果", "B5")]
+    first, second = baseline.outcomes
+    if claim == "extra_unread_row":
+        proposed = ClauseProof(outcomes=(first, second), scope=ReadScope(total=3, checked=2, searched_sources=baseline.cited_sources()))
+    elif claim == "replace_threshold_with_question":
+        gap = RuleGap(point_id=op10.point_id, rule_quote="阿拉伯数字>1.33", question="OP10 是否必须大于 1.67？", sources=first.witnesses)
+        proposed = ClauseProof(outcomes=(Undetermined(gap=gap), second))
+    else:
+        # Deep proposals cannot add fact questions. The shared proof checker also validates direct review callers.
+        question = FactQuestion(file_version_id="target", field=op10.field, locator=op10.locator, prompt="是否需要重新确认 OP10 的已读值？", answer_type="boolean")
+        proposed = ClauseProof(outcomes=(first, second), fact_questions=(question,))
+
+    assert proposed.status == "UNABLE"
+    checked = ProofChecker.verify_clause_proof(
+        proposed, target_version="target", allowed_versions={"target"}, rule_text=rule["rule_to_check"], text_reader=proof_text_reader({"target": path}), review_of=baseline
+    )
+    assert not checked.ok

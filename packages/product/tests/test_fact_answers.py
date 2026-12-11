@@ -47,6 +47,7 @@ def test_one_answer_only_recomputes_its_dependent_result():
     original = deepcopy(findings)
     question = _questions(findings, {"original"})[0]
     answer = {
+        **question,
         "operation_id": "answer-1",
         "file_version_id": "original",
         "field": question["field"],
@@ -129,6 +130,7 @@ def test_false_answer_verifies_frozen_when_false_proof_and_projects_supplier_act
     assert questions[0]["clause_ids"] == ["R1", "R2"]
 
     answer = {
+        **questions[0],
         "operation_id": "answer-false",
         "file_version_id": "original",
         "field": "visual.signature",
@@ -249,6 +251,7 @@ def test_v2_fact_answers_require_verified_proof_for_pass_and_ng_and_keep_sibling
 
     # 1. Answering False to the first question produces NG + unread_gap, keeping the sibling question open.
     ans_sig_false = {
+        **qs[0],
         "operation_id": "op-1",
         "file_version_id": "original",
         "field": "visual.sig",
@@ -262,7 +265,7 @@ def test_v2_fact_answers_require_verified_proof_for_pass_and_ng_and_keep_sibling
     assert [q["field"] for q in _questions([finding], {"original"}, results={finding["item_key"]: first})] == ["visual.seal"]
 
     # Answering the second question settles the remaining unread_gap.
-    ans_seal_false = {**ans_sig_false, "operation_id": "op-2", "field": "visual.seal", "locator": qs[1]["locator"]}
+    ans_seal_false = {**ans_sig_false, **qs[1], "operation_id": "op-2", "field": "visual.seal", "locator": qs[1]["locator"]}
     both_false = _recompute([finding], qs[1], [ans_sig_false, ans_seal_false], allowed_versions={"original"})[0]
     assert both_false["status"] == "NG"
     assert [p.point_id for p in ClauseProof.model_validate(both_false["clause_proof"]).proof_points()] == ["sig", "seal"]
@@ -321,6 +324,7 @@ def test_answer_resolves_only_the_named_point_of_the_frozen_clause():
     semantic.update(diagnostic_schema_version="2", rule_text="阶段须为 SOP，豁免由客户裁定", clause_proof=proof.model_dump())
     (question,) = _questions(findings, {"original"})
     answer = {
+        **question,
         "operation_id": "ans",
         "file_version_id": "original",
         "field": q.field,
@@ -376,5 +380,97 @@ def test_fact_queue_keeps_receipts_and_only_the_remaining_branch_questions():
     answer = {**q, "operation_id": "1", "answered_at": "2026-12-11T00:00:00Z", "answered_by": "sqe", "value": True}
     (result,) = _recompute(findings, q, [answer])
     assert result["status"] == "UNABLE"
-    remaining = _questions(findings, {"original"}, results={finding["item_key"]: result}, answered={("original", "签字")})
+    remaining = _questions(findings, {"original"}, results={finding["item_key"]: result}, answers=[answer])
     assert [q["field"] for q in remaining] == ["签字", "日期"]
+
+
+def test_missing_signature_rules_out_signed_and_sealed_alternative_without_a_seal_answer():
+    from audit.models import EvidenceSource, PdfPage
+    from audit.proofs import ReadScope, ScopeDefect, Undetermined, UnreadGap, Violated, proof_all, proof_any
+
+    rule = "批准须签字且盖章，或随附书面豁免。"
+
+    def missing(field, page):
+        source = EvidenceSource(file_version_id="original", kind="visual", locator=PdfPage(page=page))
+        return ScopeDefect(point_id=field, requirement=field, observation=f"原件未见{field}", rule_quote=rule, sources=(source,), scope=ReadScope(total=1, checked=1))
+
+    def pending(field, page):
+        defect = missing(field, page)
+        question = FactQuestion(file_version_id="original", field=field, prompt=f"此处有{field}吗？", answer_type="boolean", locator=defect.sources[0].locator, when_false=defect)
+        gap = UnreadGap(point_id=field, scope_label=field, reason=f"{field}看不清", sources=defect.sources)
+        return ClauseProof(
+            outcomes=(Undetermined(gap=gap),),
+            scope=ReadScope(total=1, checked=1, searched_sources=defect.sources),
+            fact_questions=(question,),
+            fact_evaluation=BooleanFactEvaluation(file_version_id="original", facts={field: None}, description=field),
+        )
+
+    waiver = ClauseProof(outcomes=(Violated(defect=missing("书面豁免", 3)),))
+    baseline = proof_any(proof_all(pending("签字", 1), pending("盖章", 2)), waiver, point_id="approval", requirement=rule, rule_quote=rule)
+    finding = machine()[0]
+    finding["locator"]["semantic"] = {"diagnostic_schema_version": "2", "rule_text": rule, "clause_proof": baseline.model_dump(mode="json"), "rule_version_id": "rev", "clause_id": "R1"}
+    questions = _questions([finding], {"original"})
+    assert [q["field"] for q in questions] == ["签字", "盖章"]
+    question = questions[0]
+    answer = {**question, "operation_id": "one", "answered_by": "sqe", "answered_at": "2026-12-11T00:00:00Z", "value": False}
+    (result,) = _recompute([finding], question, [answer])
+    assert result["status"] == "NG"
+    confirmed = ClauseProof.model_validate(result["clause_proof"])
+    (defect,) = confirmed.proof_points()
+    assert isinstance(defect, ScopeDefect)
+    assert {s.locator.page for s in defect.sources} == {1, 3}
+    assert "盖章看不清" not in defect.observation
+    remaining = _questions([finding], {"original"}, results={finding["item_key"]: result}, answers=[answer])
+    assert [q["field"] for q in remaining] == ["签字"]
+    from product.store.task_view import round_file_audits
+
+    round_data = {
+        "id": "round",
+        "execution": "completed",
+        "result_attempt": 1,
+        "inputs": [{"file_version_id": "original", "role": "target", "rule": {"id": "rev", "body": {"rules": [{"id": "R1", "rule_to_check": rule}]}}}],
+        "findings": [finding],
+        "fact_results": {finding["item_key"]: result},
+    }
+    (check,) = round_file_audits(round_data, {"original"}, for_report=True)["original"]["checks"]
+    assert check["outcome"] == "NG"
+    (action,) = check["diagnostic_actions"]
+    assert action["point_id"] == "approval" and action["action_kind"] == "verify"
+
+
+def test_answer_to_a_later_question_on_another_page_cannot_replace_the_original_witness():
+    from audit.models import PdfPage
+    from audit.proofs import Undetermined, UnreadGap, proof_all, proof_any
+
+    rule = "签字或盖章，并核对日期。"
+
+    def pending(field, page):
+        question = FactQuestion(file_version_id="original", field=field, prompt=f"此处有{field}吗？", answer_type="boolean", locator=PdfPage(page=page))
+        return ClauseProof(
+            outcomes=(Undetermined(gap=UnreadGap(point_id=field, scope_label=field, reason="等待原件确认")),),
+            fact_questions=(question,),
+            fact_evaluation=BooleanFactEvaluation(file_version_id="original", facts={field: None}, description=field),
+        )
+
+    separate = pending("签字", 4)
+    alternatives = proof_any(pending("签字", 1), pending("盖章", 2), point_id="approval", requirement="签字或盖章", rule_quote=rule)
+    findings = machine()
+    for finding, proof in zip(findings, (proof_all(alternatives, pending("日期", 3)), separate), strict=True):
+        finding["status"] = "UNABLE"
+        finding["locator"]["semantic"] = {"diagnostic_schema_version": "2", "rule_text": rule, "clause_proof": proof.model_dump(mode="json")}
+
+    current, answers = {}, []
+    for field, page in (("盖章", 2), ("签字", 4), ("日期", 3)):
+        questions = _questions(findings, {"original"}, results=current, answers=answers)
+        (question,) = [q for q in questions if q["field"] == field]
+        assert question["locator"]["page"] == page
+        answers.append({**question, "value": True, "operation_id": str(page), "answered_by": "sqe", "answered_at": "2026-12-11T00:00:00Z"})
+        current.update({result["item_key"]: result for result in _recompute(findings, question, answers)})
+
+    final = _questions(findings, {"original"}, results=current, answers=answers)
+    assert sorted(q["locator"]["page"] for q in final) == [2, 3, 4]
+    first, second = (current[f["item_key"]] for f in findings)
+    assert first["status"] == second["status"] == "PASS"
+    assert {source.locator.page for source in ClauseProof.model_validate(first["clause_proof"]).cited_sources()} == {2, 3}
+    assert {receipt["locator"]["page"] for receipt in first["sources"]} == {2, 3}
+    assert {source.locator.page for source in ClauseProof.model_validate(second["clause_proof"]).cited_sources()} == {4}

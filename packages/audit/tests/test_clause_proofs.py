@@ -44,6 +44,30 @@ def check_proof(proof, text_reader=None):
     return ProofChecker.verify_clause_proof(proof, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, text_reader=text_reader)
 
 
+def test_a_formula_without_a_cached_value_locates_a_gap_but_cannot_witness_a_conclusion(tmp_path):
+    from audit.checker_core import proof_text_reader
+    from openpyxl import Workbook
+
+    path = tmp_path / "request.xlsx"
+    book = Workbook()
+    book.active["A1"] = '=IF(B1="OK",1,0)'
+    book.save(path)
+    book.close()
+    reader = proof_text_reader({"target": path})
+    source = cell("")
+
+    def gap(site):
+        return Undetermined(gap=UnreadGap(point_id="result", scope_label="计算结果", reason="公式没有缓存结果", sources=(site,)))
+
+    assert check_proof(ClauseProof(outcomes=(gap(source),)), reader).ok
+    for unsupported in (
+        ClauseProof(outcomes=(gap(cell("", address="Z99")),)),
+        ClauseProof(outcomes=(gap(cell("OK")),)),
+        ClauseProof(outcomes=(gap(source), Met(witnesses=(source,), summary="计算结果合格"))),
+    ):
+        assert not check_proof(unsupported, reader).ok
+
+
 def target_defect(expect, actual, *, quote=RULE, source=None, point_id="result"):
     return TargetDefect(point_id=point_id, field="结果", source=source or cell(actual), actual=actual, expect=expect, rule_quote=quote)
 
@@ -123,10 +147,22 @@ def test_a_and_b_or_c_and_scope_coverage():
     assert mixed.derive_reason().endswith("需复核剩余备选项。")
 
     unread_c = bad_c.model_copy(update={"scope": ReadScope(total=2, checked=1, unread=(gap,))})
-    assert either(bad_b, unread_c).proof_points() == (gap,)
-    assert either(bad_b, unread_c).status == "UNABLE"
+    # The known counterexample rules out c, even if other fields of c are unread.
+    assert either(bad_b, unread_c).status == "NG"
+    assert all(point.kind == "scope_defect" for point in either(bad_b, unread_c).proof_points())
+    # If the search for alternatives itself is incomplete, an unexamined alternative may still pass.
+    partial = proof_any(bad_b, bad_c, point_id="alternatives", requirement="提交任一批准件", rule_quote=RULE, scope=unread_c.scope)
+    assert partial.status == "UNABLE" and partial.proof_points() == (gap,)
+    assert proof_any(bad_b, point_id="one", requirement="提交任一批准件", rule_quote=RULE, scope=unread_c.scope).status == "UNABLE"
+    for candidates in ((a,), (a, bad_c)):
+        witness = proof_any(*candidates, point_id="approval", requirement="提交任一批准件", rule_quote=RULE, scope=unread_c.scope)
+        assert witness.status == "PASS" and witness.cited_sources() == a.cited_sources()
     na = ClauseProof(outcomes=(NotApplicable(basis="当前工序豁免"),))
     assert either(na, na).status == "NA"
+    exempt = ClauseProof(outcomes=(NotApplicable(basis="供应商获得豁免", witnesses=(cell("豁免"),)),))
+    combined = either(exempt, bad_c)
+    assert "供应商获得豁免" in combined.derive_reason() and cell("豁免") in combined.cited_sources()
+    assert combined.status == "NG"
     assert proof_all(a, ClauseProof(outcomes=())).status == "ERR"
 
 
@@ -627,3 +663,11 @@ def test_independent_criteria_on_the_same_field_compose_with_a_pending_fact():
     checked = ProofChecker.verify_clause_proof(proof_all(required, allowed, pending), **options)
     assert checked.ok, checked.errors
     assert "missing_field_checkpoint" in ProofChecker.verify_clause_proof(required, **options).errors
+
+
+def test_review_can_keep_a_located_quantity_that_the_frozen_predicate_cannot_evaluate():
+    raw = cell("见图")
+    cp = check_in_bounds(Read("见图", raw), point_id="diameter", field="直径", unit="mm", lower=Decimal(1), rule_quote=RULE)
+    assert cp.status == "UNABLE"
+    checked = ProofChecker.verify_clause_proof(cp, target_version="target", allowed_versions=VERSIONS, rule_text=RULE, text_reader=lambda version, locator: "见图", review_of=cp)
+    assert checked.ok, checked.errors

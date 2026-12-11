@@ -235,3 +235,24 @@ def test_conflicting_peer_standards_keep_both_originals(specification, tmp_path)
     assert isinstance(point, ScopeDefect)
     assert point.point_id == "peer-standards" and point.scope.is_complete
     assert {(source.file_version_id, source.excerpt) for source in point.sources} == {("drawing", "STD 1"), ("isir", "STD 2")}
+
+
+def test_review_cannot_reopen_a_matching_grade_by_citing_one_readable_operand(specification, tmp_path):
+    from audit.proofs import Undetermined
+
+    drawing = tmp_path / "图纸.docx"
+    doc = Document()
+    doc.add_paragraph("牌号：AA")
+    doc.add_paragraph("执行标准：STD 1")
+    doc.save(drawing)
+    result, _ = check(specification, drawing)
+    baseline = result.proof
+    grade = next(pair for pair in baseline.relation_checks if pair.field == "材料牌号")
+    assert baseline.status == "PASS" and grade.left_value == grade.right_value == "AA"
+
+    gap = UnreadGap(point_id=grade.point_id, scope_label=grade.field, reason="材料规范牌号无法读取", sources=(grade.left_source,))
+    proposed = ClauseProof(outcomes=(Undetermined(gap=gap),))
+    files = {specification.name: specification, "drawing-version": drawing}
+    rule = next(rule for rule in preset_rule("UAES", "U10").clauses if rule.id == "MSPEC:1")
+    reviewed = ProofChecker.verify_clause_proof(proposed, target_version=specification.name, allowed_versions=set(files), rule_text=rule.text, text_reader=proof_text_reader(files), review_of=baseline)
+    assert not reviewed.ok

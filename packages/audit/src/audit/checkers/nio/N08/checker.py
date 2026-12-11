@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 
+from audit.checker_lib.excel import merge_bounds
 from audit.checker_lib.nio.proof_shard_a import (
     SUPPLIER_ALIASES,
     SUPPLIER_EXCLUDE,
@@ -12,7 +13,6 @@ from audit.checker_lib.nio.proof_shard_a import (
     ScannedTable,
     check_workbook,
     fact_sources,
-    merge_bounds,
     read_table,
     same_row_header,
     text,
@@ -21,12 +21,13 @@ from audit.checker_lib.nio.proof_shard_a import (
 from audit.clauses import PreparedProof, clause
 from audit.contracts import GroupContextInput
 from audit.kinds import PpapDocumentType
-from audit.proofs import ClauseProof, is_blank_token
+from audit.proofs import ClauseProof, ConditionalCriterion, InSetExpect, is_blank_token
 from audit.tools.audit_ir import Read, Unread
 from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS
 from audit.tools.layout_extractors import DetailRow
 from documents.original import Original
 
+_APPROVED = InSetExpect(allowed=("Y",), case_insensitive=True)
 _UNSELECTED = frozenset({"", "n", "否", "/", "-", "na"})
 
 
@@ -108,7 +109,7 @@ def _component_status(evidence: ClauseEvidence, table: ScannedTable, row: Detail
 def _outsourced(evidence: ClauseEvidence, table: ScannedTable, row: DetailRow) -> None:
     marks = (row.fields["外协-国产"], row.fields["外协-进口"])
     if any(isinstance(mark, Read) and not is_blank_token(mark.raw) for mark in marks):
-        evidence.allowed("完成PPAP", row.fields["完成PPAP"], ("Y",))
+        evidence.allowed("完成PPAP", row.fields["完成PPAP"], _APPROVED)
     elif any(isinstance(mark, Unread) for mark in marks):
         for mark in marks:
             evidence.unread("外协状态", mark)
@@ -131,6 +132,6 @@ def clause_3(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedP
     return check_workbook(doc, batch, "N08:3", PpapDocumentType.SUB_SUPPLIER_LIST, lambda evidence: _supplier_rows(evidence, SUPPLIER_STATUS_FIELDS, _component_status))
 
 
-@clause("N08:4", formats=STANDARD_TABLE_FORMATS)
+@clause("N08:4", formats=STANDARD_TABLE_FORMATS, field_criteria={"完成PPAP": ConditionalCriterion(_APPROVED)})
 def clause_4(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
     return check_workbook(doc, batch, "N08:4", PpapDocumentType.SUB_SUPPLIER_LIST, lambda evidence: _supplier_rows(evidence, ("外协-国产", "外协-进口", "完成PPAP"), _outsourced))

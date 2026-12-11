@@ -492,7 +492,8 @@ def clause_1(read: MsaFacts) -> ClauseProof:
                 read, "plan-table-headings", "测量系统分析计划表", f"{'、'.join(places)}量具表的列头有看不清的格（扫描页机器两次转写不一致），尚不能确认它是不是测量系统分析计划表，需对照原件。"
             )
         return _not_applicable(read, "本文件不含测量系统分析计划表（没有同时含量具名称类与测量项目/测量参数/测量特性类列头的清单表），本条判定对象不在本文件。")
-    problems, notes, opens, read_as = [], [], [], []
+    problems, notes, read_as = [], [], []
+    gaps: list[Undetermined] = []
     # One proven defect for each problem; the part-number problems share the plan-identity point below.
     defects: list[Violated] = []
     identity_texts: list[str] = []
@@ -576,7 +577,7 @@ def clause_1(read: MsaFacts) -> ClauseProof:
     questions: list[FactQuestion | None] = []
     if not plans:
         # 同批确认未提交《控制计划》、计划表本身各项齐全时，覆盖这一项无法比对，记待审核。
-        opens.append("同批次没有提交《控制计划》，“控制计划所列量具均有计划行”这一项无法比对")
+        gaps.append(_gap("control-plan-coverage", "控制计划量具覆盖", "同批次没有提交《控制计划》，“控制计划所列量具均有计划行”这一项无法比对"))
     else:
         techniques: dict[str, list] = {}
         # Each control plan cell's file, so a question says where the SQE finds what it asks about.
@@ -588,12 +589,17 @@ def clause_1(read: MsaFacts) -> ClauseProof:
             except ReadAbort as stop:
                 if stop.status != "UNABLE":
                     raise
-                opens.append(f"{source}量具覆盖尚未核实：{stop.message.rstrip('。')}")
-                continue
-            if gap := read.facts.coverage_gap(plan):
-                opens.append(f"{source}量具覆盖尚未核实：{gap.rstrip('。')}")
-            if not values:
-                opens.append(f"{source}未读到“评价测量技术”列内容，尚不能核对计划表的量具覆盖")
+                values = []
+                gap = stop.message
+            else:
+                gap = read.facts.coverage_gap(plan)
+                if not gap and not values:
+                    gap = "未读到“评价测量技术”列内容"
+            if gap:
+                version = version_of(plan)
+                searched = tuple(site for site in _read_sources(read) if site.file_version_id == version)
+                sites = searched or (EvidenceSource(file_version_id=version, kind="structure", locator=FileSpan(), excerpt=""),)
+                gaps.append(_gap("control-plan-coverage", "控制计划量具覆盖", f"{source}量具覆盖尚未核实：{gap.rstrip('。')}", sites))
             for text, place in values:
                 techniques.setdefault(text, []).append(place)
                 plan_names[id(place)] = original_name(plan)
@@ -632,7 +638,14 @@ def clause_1(read: MsaFacts) -> ClauseProof:
                 undecided_at.setdefault(technique, []).extend(used_at)
         if undecided:
             named = "、".join(f"“{item}”" for item in dict.fromkeys(undecided[:8]))
-            opens.append(f"控制计划测量技术{named}是否属可变数据量具或计数型专用检具未能认定，计划表也没有同名行，需人工判断")
+            gaps.append(
+                _gap(
+                    "control-plan-coverage",
+                    "控制计划量具覆盖",
+                    f"控制计划测量技术{named}是否属可变数据量具或计数型专用检具未能认定，计划表也没有同名行，需人工判断",
+                    read.place_sources(place for places in undecided_at.values() for place in places),
+                )
+            )
             # What the SQE settles, in plain words; the suite's plan is one, so the question is about the batch.
             # The question sits in this file (one place); where the control plan writes each of them is said in it.
             at = [place for item in dict.fromkeys(undecided[:8]) for place in undecided_at.get(item, ()) if place.cell is not None]
@@ -666,7 +679,6 @@ def clause_1(read: MsaFacts) -> ClauseProof:
         asides.append("说明：" + "；".join(read_as))
     if skipped:
         asides.append(f"提示：控制计划中以下测量技术未纳入量具覆盖核对（人工目视，或属设备内部工艺参数/破坏性化学、金相试验）：{'、'.join(skipped[:8])}")
-    gaps = [_gap("control-plan-coverage", "控制计划量具覆盖", text) for text in opens]
     if problems:
         identity = read.absent_plan_identity(rows, tables)
         # No 零件号/适用范围 column is a column to add, not a cell to fill: said so, at the heading read.

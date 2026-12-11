@@ -283,6 +283,27 @@ def test_plan_field_failure_survives_unread_control_plan(tmp_path, analysis, exp
         assert result.evidence and any(e.excerpt == "卡尺" for e in result.evidence.sources)
 
 
+@pytest.mark.parametrize(("gauge_number", "expected"), [("G-1", "UNABLE"), (None, "NG")])
+def test_control_plan_without_measurement_header_only_blocks_coverage(tmp_path, gauge_number, expected):
+    from audit.models import ExcelRange
+    from audit.proofs import UnreadGap, Violated
+
+    target = source(tmp_path, "msa", [("计划", [["序号", "零件号", "测量特性", "量具名称", "量具编号", "分析类型"], [1, "PART-A1", "长度", "卡尺", gauge_number, "GR&R"]])])
+    plan = source(tmp_path, "control", [("控制计划", [["工序名称/操作描述", "其他"], ["机加", "备注"]])])
+
+    result = clause_1(target, group(("控制计划", [plan])))
+
+    assert result.status == expected
+    (gap,) = (point for point in result.proof.proof_points() if isinstance(point, UnreadGap))
+    assert gap.point_id == "control-plan-coverage"
+    assert [(site.file_version_id, site.locator) for site in gap.sources] == [("control", ExcelRange(sheet="控制计划", start="A1", end="B2"))]
+    defects = [outcome.defect for outcome in result.proof.outcomes if isinstance(outcome, Violated)]
+    assert len(defects) == (0 if gauge_number else 1)
+    if defects:
+        assert "量具编号" in defects[0].point_id
+        assert defects[0].source.file_version_id == "msa"
+
+
 @pytest.mark.parametrize(("readable_first", "outgoing", "expected"), [(True, True, "NG"), (False, True, "NG"), (True, False, "UNABLE")])
 def test_unread_control_plan_does_not_mask_independent_outgoing_inspection(tmp_path, readable_first, outgoing, expected):
     target = source(tmp_path, "measurement", [("说明", [["研究资料"]])])

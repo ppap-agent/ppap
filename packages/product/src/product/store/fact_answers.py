@@ -41,7 +41,12 @@ def _machine(conn, round_id):
     return [{"item_key": row[0], "status": row[1], "suggestions": row[2], "locator": row[3] or {}} for row in rows]
 
 
-_QUESTION_PUBLIC_KEYS = ("file_version_id", "field", "prompt", "answer_type", "locator", "merge_scope")
+_ANSWER_FIELDS = ("file_version_id", "field", "prompt", "answer_type", "locator")
+_QUESTION_PUBLIC_KEYS = (*_ANSWER_FIELDS, "merge_scope")
+
+
+def _same_fact(left, right):
+    return all(left.get(key) == right.get(key) for key in _ANSWER_FIELDS)
 
 
 def _confirmable_proof(finding):
@@ -51,7 +56,8 @@ def _confirmable_proof(finding):
     return None
 
 
-def _questions(findings, versions, *, results=None, answered=()):
+def _questions(findings, versions, *, results=None, answers=()):
+    recorded = {(answer["file_version_id"], answer["field"]): answer for answer in answers}
     questions = {}
     ambiguous = set()
     for finding in findings:
@@ -62,10 +68,7 @@ def _questions(findings, versions, *, results=None, answered=()):
         if version not in versions or not clause:
             continue
         result = results.get(finding["item_key"]) if results else None
-        pending = None
-        if result is not None:
-            remaining = (result.get("clause_proof") or {}).get("fact_questions", ())
-            pending = {q["field"] for q in remaining if q["file_version_id"] == version}
+        pending = (result.get("clause_proof") or {}).get("fact_questions", ()) if result is not None else None
         for raw in saved.get("fact_questions", []):
             try:
                 dumped = FactQuestion.model_validate(raw).model_dump(mode="json")
@@ -75,7 +78,11 @@ def _questions(findings, versions, *, results=None, answered=()):
             if question["file_version_id"] != version:
                 continue
             key = version, question["field"]
-            if pending is not None and question["field"] not in pending and key not in answered:
+            answer = recorded.get(key)
+            if answer is not None:
+                if not _same_fact(question, answer):
+                    continue
+            elif pending is not None and not any(_same_fact(question, item) for item in pending):
                 continue
             if key in questions and any(questions[key].get(name) != question.get(name) for name in _QUESTION_PUBLIC_KEYS):
                 ambiguous.add(key)
@@ -119,7 +126,7 @@ def _view(conn, round_id):
     current_results = {result["item_key"]: result for result in _results(records)}
     questions = [
         {**q, "label": location_label(q["locator"]), "answered": (q["file_version_id"], q["field"]) in answered}
-        for q in _questions(_machine(conn, round_id), versions, results=current_results, answered=answered)
+        for q in _questions(_machine(conn, round_id), versions, results=current_results, answers=answers)
     ]
     questions.sort(key=lambda question: (question["file_version_id"], question["answered"], -len(question["clause_ids"]), question["field"]))
     return {"round_id": round_id, "revision": len(records), "questions": questions, "answers": answers, "results": list(current_results.values()), "model_calls": 0}
@@ -150,8 +157,8 @@ def _recompute(findings, question, answers, *, allowed_versions: set[str] | None
             continue
         semantic = finding["locator"]["semantic"]
         baseline = ClauseProof.model_validate(saved)
-        fields = {q.field for q in baseline.fact_questions if q.file_version_id == version}
-        used = [a for a in answers if a["file_version_id"] == version and a["field"] in fields]
+        shown = [q.model_dump(mode="json") for q in baseline.fact_questions if q.file_version_id == version]
+        used = [answer for answer in answers if any(_same_fact(answer, fact) for fact in shown)]
         if not used:
             continue
         verified = verify_fact_answer_proof(
@@ -218,7 +225,7 @@ def apply_answer(store, principal, round_id, payload):
             (question["answer_type"] == "boolean" and type(value) is not bool) or (question["answer_type"] == "text" and (not isinstance(value, str) or not value.strip() or len(value) > 2000))
         ):
             raise ValueError("invalid_fact_answer_request")
-        answer = {key: question[key] for key in ("file_version_id", "field", "prompt", "answer_type", "locator")}
+        answer = {key: question[key] for key in _ANSWER_FIELDS}
         answer.update(operation_id=request["operation_id"], round_id=round_id, result_attempt=row[1], value=value, answered_by=principal.user_id, answered_at=datetime.now(timezone.utc).isoformat())
         versions = {str(item[0]) for item in conn.execute("SELECT file_version_id FROM product.round_inputs WHERE round_id=%s", (round_id,)).fetchall()}
         results = _recompute(_machine(conn, round_id), question, [*view["answers"], answer], allowed_versions=versions)
