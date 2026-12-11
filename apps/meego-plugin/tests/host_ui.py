@@ -2846,6 +2846,72 @@ def test_configuration_opens_the_type_already_set_up_and_lists_what_is_left_to_d
         page.close()
 
 
+def test_configuration_keeps_unavailable_mappings_until_the_admin_corrects_them(browser, dist):
+    page = host_page(browser, 900)
+    try:
+        case = Host(page, dist)
+        endpoint = Configuration([{"key": "parts", "name": "零件送审"}])
+        saved = copy.deepcopy(UAES_TABLES)
+        saved["type_fields"][0]["field_key"] = "missing"
+        saved["review_fields"].update(approved_option="retired", deadline_field_key="sel_back")
+        endpoint.settings["parts"] = saved
+        case.handlers.append(endpoint)
+        case.open("configuration")
+        tables = item(page, "客户与对照表")
+        expect(tables.locator(".semi-tag")).to_have_text("待处理")
+        tables.get_by_role("button", name="修改").click()
+        expect(local_problems(page)).to_contain_text("当前可选栏里没有原来选的栏")
+        expect(local_problems(page)).to_contain_text("「完全认可」原来对应的选项当前不可用")
+        expect(local_problems(page)).to_contain_text("「是否退回」的字段类型不适用")
+        expect(chosen(page, "完全认可的选项")).to_contain_text("原选择当前不可用")
+        pick(page, "完全认可的选项", "完全认可")
+        expect(tables.get_by_role("button", name="保存")).to_be_disabled()
+        tables.get_by_role("button", name="取消").click()
+        assert not endpoint.saves()
+        tables.get_by_role("button", name="修改").click()
+        expect(chosen(page, "完全认可的选项")).to_contain_text("原选择当前不可用")
+        pick(page, "零件提交保证书的栏", "18. 零件提交保证书")
+        pick(page, "完全认可的选项", "完全认可")
+        pick(page, "条件认可截止日期栏", "条件认可截止日期")
+        tables.get_by_role("button", name="保存").click()
+        expect(tables.get_by_role("button", name="修改")).to_be_visible()
+        expect(tables.locator(".semi-tag")).to_have_text("已完成")
+        case.open("configuration")
+        expect(tables.locator(".semi-tag")).to_have_text("已完成")
+        assert endpoint.saves() == [UAES_TABLES]
+        case.fits()
+        case.checked()
+    finally:
+        page.close()
+
+
+def test_configuration_recovers_a_failed_refresh_without_losing_the_draft(browser, dist):
+    page = host_page(browser, 1440)
+    try:
+        page.clock.install()
+        case = Host(page, dist)
+        endpoint = Configuration([{"key": "parts", "name": "零件送审"}])
+        endpoint.settings["parts"] = copy.deepcopy(UAES_TABLES)
+        case.handlers.append(endpoint)
+        case.open("configuration")
+        tables = item(page, "客户与对照表")
+        tables.get_by_role("button", name="修改").click()
+        pick(page, "条件认可截止日期栏", "不选（不写这一项）")
+        case.handlers.insert(0, lambda method, path, body: (503, {"error": "temporarily_unavailable"}))
+        page.clock.fast_forward(5100)
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        expect(page.get_by_role("button", name="重试")).to_be_visible()
+        expect(tables).to_be_hidden()
+        case.handlers.pop(0)
+        page.get_by_role("button", name="重试").click()
+        expect(tables.get_by_role("button", name="保存")).to_be_enabled()
+        expect(chosen(page, "条件认可截止日期栏")).to_contain_text("选日期栏；留空则不写")
+        assert not endpoint.saves()
+        case.checked()
+    finally:
+        page.close()
+
+
 def test_configuration_takes_a_type_saved_before_the_tables_as_not_set_up_and_prefills_the_guess(browser, dist):
     """A version before the tables kept only the customer. That says nothing yet about where files go: the type is
     not set up, its tables are open with the customer kept, and PPAP's guess fills them, marked."""

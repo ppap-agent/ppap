@@ -4,7 +4,7 @@
 import { Banner, Button, Select, Table, Tag, Typography } from '@douyinfe/semi-ui';
 import { useId, useState, type ReactNode } from 'react';
 import {
-  audited, halves, problems, RESULTS, review, REVIEW_KEYS, same, settingsOf, tabled, uses,
+  audited, halves, problems, RESULTS, review, REVIEW_FIELD_TYPES, REVIEW_KEYS, same, settingsOf, tabled, unavailableTypes, uses,
   type CatalogField, type Customer, type Draft, type Named, type ReviewKey, type Saved, type Seed, type Settings, type Suggested, type Use,
 } from './settings';
 
@@ -50,8 +50,8 @@ function Choice({ label, value, multiple, options, placeholder, none, disabled, 
   // Semi names a Select only through aria-labelledby.
   const id = useId();
   const chosen = ([] as string[]).concat(value || []);
-  // A field deleted in Feishu Project since it was saved still shows, as what it is.
-  const gone = chosen.filter(key => !options.some(option => option.value === key)).map(key => ({ value: key, label: '已找不到的栏' }));
+  // Keep the saved choice visible until the admin replaces or clears it.
+  const gone = chosen.filter(key => !options.some(option => option.value === key)).map(key => ({ value: key, label: '原选择当前不可用' }));
   return <div className="configuration-cell">
     <span id={id} className="ppap-hidden">{label}</span>
     <Select aria-labelledby={id} filter showClear multiple={multiple} maxTagCount={3} value={multiple ? chosen : chosen[0]}
@@ -76,10 +76,11 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
   const catalog = sources.catalog ?? [];
   const customer = sources.customers.find(row => row.code === draft.customer);
   const types = audited(customer, kinds);
-  const used = uses(draft, types, kinds);
-  const wrong = problems(draft, types, kinds, catalog);
-  const messages = [...new Set([...wrong.values()].flat())];
   const settings = settingsOf(draft, types, kinds);
+  const used = uses(settings, types, kinds);
+  const wrong = problems(settings, used, catalog);
+  const messages = [...new Set([...wrong.values()].flat())];
+  const retired = sources.settings?.customer === draft.customer ? unavailableTypes(sources.settings, types, kinds) : [];
   const change = (next: Partial<Draft>) => { onEdit(); setState(state => ({ ...state, draft: { ...state.draft, ...next } })); };
   const guessed = Object.keys(seed.bound).length + Object.keys(seed.refs).length + REVIEW_KEYS.filter(key => seed.review[key]).length > 0;
 
@@ -120,7 +121,7 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
     })),
   ];
 
-  const approval = catalog.find(field => field.field_key === draft.review.approval_field_key);
+  const approval = fields(...REVIEW_FIELD_TYPES.approval_field_key).find(field => field.field_key === draft.review.approval_field_key);
   const reviewRow = (key: ReviewKey, name: ReactNode, label: string, options: Option[], placeholder: string, off = false,
     set = (value: string | null) => change({ review: { ...draft.review, [key]: value } })): Row => ({
     key: `review:${key}`,
@@ -129,7 +130,7 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
       errors={wrong.get(`review:${key}`)} onChange={([value]) => set(value ?? null)} />,
   });
   const reviewRows: Row[] = [
-    reviewRow('approval_field_key', '认可状态', '认可状态栏', named(fields('select')), '选单选栏；留空则不写', false, value => {
+    reviewRow('approval_field_key', '认可状态', '认可状态栏', named(fields(...REVIEW_FIELD_TYPES.approval_field_key)), '选单选栏；留空则不写', false, value => {
       // The three options belong to the field: the guessed field keeps its guess; another takes the options named
       // like the results, as PPAP's guess does, and nothing where none is.
       const back: Seed['review'] = value && value === seed.review.approval_field_key ? seed.review : {};
@@ -139,9 +140,10 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
     }),
     ...RESULTS.map(result => reviewRow(result.key,
       <span className="configuration-sub">{result.name}<Text type="tertiary" size="small">对应的选项</Text></span>, `${result.name}的选项`,
-      (approval?.options ?? []).map(option => ({ value: option.value, label: option.label })), approval ? '选这个栏里的选项' : '先选认可状态栏', !approval)),
-    reviewRow('category_field_key', '条件认可分类', '条件认可分类栏', named(fields('select', 'text')), '选单选栏或文本栏；留空则不写'),
-    reviewRow('deadline_field_key', '条件认可截止日期', '条件认可截止日期栏', named(fields('date')), '选日期栏；留空则不写'),
+      (approval?.options ?? []).map(option => ({ value: option.value, label: option.label })), approval ? '选这个栏里的选项' : '先选认可状态栏',
+      !approval && !draft.review[result.key])),
+    reviewRow('category_field_key', '条件认可分类', '条件认可分类栏', named(fields(...REVIEW_FIELD_TYPES.category_field_key)), '选单选栏或文本栏；留空则不写'),
+    reviewRow('deadline_field_key', '条件认可截止日期', '条件认可截止日期栏', named(fields(...REVIEW_FIELD_TYPES.deadline_field_key)), '选日期栏；留空则不写'),
     reviewRow('list_field_key', '条件认可清单', '条件认可清单栏', free('review:list_field_key'), '选附件栏；留空则不写'),
   ];
 
@@ -150,6 +152,8 @@ export function Tables({ sources, busy, refusal, onEdit, onSave, onCancel }: {
       optionList={sources.customers.map(row => ({ value: row.code, label: row.name }))}
       onChange={code => { onEdit(); setState(state => withCustomer(sources, state, String(code))); }} />
     {customer && <>
+      {retired.length > 0 && <Banner type="warning" fullMode={false} closeIcon={null}
+        description={`当前客户已不能选择这些文件类型：${retired.join('、')}。保存后将移除对应的映射。`} />}
       {guessed && <Banner type="info" fullMode={false} closeIcon={null} description="按栏名预填，保存后生效。请逐行核对，改掉不对的再保存。" />}
       <Table size="small" pagination={false} rowKey="key" columns={columns('文件', '附件栏')} dataSource={fileRows}
         title={title('文件放在哪个栏', '一类文件放一个栏，一个栏只放一类。只用来比对的资料不单独出结论、不计点，审别的文件时拿来对照。',

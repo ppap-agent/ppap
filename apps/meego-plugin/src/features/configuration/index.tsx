@@ -7,7 +7,7 @@ import { pluginId, PPAP_API_URL } from '../../shared/config';
 import { toast, useReturn } from '../../shared/feedback';
 import { mountEntry } from '../../shared/mount-entry';
 import { PpapError, refused, replyError, say } from '../../shared/ppap';
-import { audited, REVIEW_KEYS, same, tabled, type Settings } from './settings';
+import { audited, problems, REVIEW_KEYS, same, tabled, unavailableTypes, uses, type Settings } from './settings';
 import { Tables, type Sources } from './Tables';
 import './style.css';
 
@@ -89,6 +89,17 @@ function failureText(error: unknown): string {
   return closed(error) || error.text || NOT_SAVED[error.code] || say(error);
 }
 
+function mappingProblem(plan: Plan, saved: Settings): string {
+  const customer = plan.customers.find(row => row.code === saved.customer);
+  if (!customer) return '原来选的客户当前不可用，请重新选择客户。';
+  const kinds = plan.reference_kinds ?? [];
+  const types = audited(customer, kinds);
+  const fields = uses(saved, types, kinds);
+  if (unavailableTypes(saved, types, kinds).length || problems(saved, fields, plan.catalog ?? []).size)
+    return '部分已保存的映射当前不可用，请核对后修改。';
+  return '';
+}
+
 /** The saved tables in a few words: enough to see which kinds of file still have no field without opening them. */
 function savedLines(plan: Plan, saved: Settings): string[] {
   const customer = plan.customers.find(row => row.code === saved.customer);
@@ -124,7 +135,7 @@ function fieldsItem(fields: FieldRow[]): { status: Status; text: ReactNode; fixa
 function Configuration() {
   const [plan, setPlan] = useState<Plan | null>(null);
   const [busy, setBusy] = useState<'read' | 'apply' | 'save' | null>('read');
-  const [failure, setFailure] = useState<{ text: string; final: boolean } | null>(null);
+  const [failure, setFailure] = useState<{ text: string; final: boolean; type: string | null } | null>(null);
   const [notice, setNotice] = useState('');
   const [editing, setEditing] = useState(false);
   const [refusal, setRefusal] = useState('');
@@ -175,16 +186,23 @@ function Configuration() {
       }
     } catch (error) {
       if (latest.current !== id) return;
-      if (change.settings && refused(error) && !closed(error)) setRefusal(failureText(error));
-      else if (writes && refused(error) && !closed(error)) toast('error', failureText(error));
-      else setFailure({ text: failureText(error), final: Boolean(closed(error)) });
+      const accessLost = error instanceof PpapError && [401, 403].includes(error.status);
+      if (change.settings && refused(error) && !accessLost && !closed(error)) setRefusal(failureText(error));
+      else if (writes && refused(error) && !accessLost && !closed(error)) toast('error', failureText(error));
+      else {
+        const final = Boolean(closed(error)) || (error instanceof PpapError && error.code === 'space_switched');
+        if (final || accessLost) {
+          setPlan(null); setEditing(false);
+        }
+        setFailure({ text: failureText(error), final, type });
+      }
     } finally {
       if (latest.current === id) { writing.current = false; setBusy(null); }
     }
   }
 
   useEffect(() => { void run(null); return () => { ++latest.current; }; }, []);
-  useReturn(() => { if (plan && !busy) void run(plan.work_item_type_key); });
+  useReturn(() => { if (plan && !busy) void run(failure ? failure.type : plan.work_item_type_key); });
 
   const head = (types?: Plan['work_item_types'], selected?: string | null) => <div className="configuration-head">
     <Title heading={5}>PPAP 预审设置</Title>
@@ -198,7 +216,7 @@ function Configuration() {
     return <main className="ppap-page ppap-configuration">
       {head()}
       {failure ? <Empty className="configuration-empty" description={<span role="alert">{failure.text}</span>}>
-        {!failure.final && <Button onClick={() => void run(null)}>重试</Button>}
+        {!failure.final && <Button disabled={busy !== null} onClick={() => void run(failure.type)}>重试</Button>}
       </Empty> : <div className="configuration-status" role="status" aria-label="正在读取"><Spin /></div>}
     </main>;
   }
@@ -209,6 +227,7 @@ function Configuration() {
   // Settings from before the tables (a customer, no fields) are not set up yet.
   const saved = tabled(plan.settings) ? plan.settings : null;
   const fields = fieldsItem(plan.fields);
+  const issue = saved ? mappingProblem(plan, saved) : '';
   // Nothing saved yet: the tables are the thing to do, so they are open. Saved ones open on request.
   const open = editing || !saved;
   const items: { title: string; status: Status; text: ReactNode; action?: ReactNode; body?: ReactNode }[] = [
@@ -221,12 +240,12 @@ function Configuration() {
     },
     {
       title: '客户与对照表',
-      status: saved ? 'done' : 'todo',
-      text: saved
+      status: saved && !issue ? 'done' : 'todo',
+      text: issue || (saved
         ? <span className="configuration-lines">{savedLines(plan, saved).map(line => <Text key={line} type="tertiary">{line}</Text>)}</span>
-        : '选客户，核对每类文件放在哪个栏、评审结果写到哪，然后保存。',
+        : '选客户，核对每类文件放在哪个栏、评审结果写到哪，然后保存。'),
       action: !open && <Button disabled={busy !== null} onClick={() => setEditing(true)}>修改</Button>,
-      body: open && <Tables key={plan.work_item_type_key} sources={plan} busy={busy === 'save'} refusal={refusal} onEdit={() => setRefusal('')}
+      body: open && <Tables key={plan.work_item_type_key} sources={plan} busy={busy !== null} refusal={refusal} onEdit={() => setRefusal('')}
         onSave={settings => void run(plan.work_item_type_key, { settings })}
         onCancel={saved ? () => { setEditing(false); setRefusal(''); } : undefined} />,
     },
@@ -239,15 +258,19 @@ function Configuration() {
   return <main className="ppap-page ppap-configuration">
     {head(plan.work_item_types, plan.work_item_type_key)}
     {notice && <Banner type="info" description={notice} onClose={() => setNotice('')} />}
-    {failure && <Banner type="danger" description={failure.text} onClose={() => setFailure(null)} />}
-    <List aria-label="预审设置清单" dataSource={items} renderItem={item => <List.Item
-      header={statusTag[item.status]}
-      main={<div className="configuration-item">
-        <Text strong>{item.title}</Text>
-        {typeof item.text === 'string' ? <Text type="tertiary">{item.text}</Text> : item.text}
-        {item.body}
-      </div>}
-      extra={item.action || undefined} />} />
+    {failure && <Empty description={<span role="alert">{failure.text}</span>}>
+      <Button disabled={busy !== null} onClick={() => void run(failure.type)}>重试</Button>
+    </Empty>}
+    <div hidden={Boolean(failure)}>
+      <List aria-label="预审设置清单" dataSource={items} renderItem={item => <List.Item
+        header={statusTag[item.status]}
+        main={<div className="configuration-item">
+          <Text strong>{item.title}</Text>
+          {typeof item.text === 'string' ? <Text type="tertiary">{item.text}</Text> : item.text}
+          {item.body}
+        </div>}
+        extra={item.action || undefined} />} />
+    </div>
   </main>;
 }
 

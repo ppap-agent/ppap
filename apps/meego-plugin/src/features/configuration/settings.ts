@@ -72,12 +72,14 @@ export function same(a: Settings | null | undefined, b: Settings | null | undefi
 export type Use = { row: string; label: string };
 
 /** Who uses each attachment field: an audited type, a kind of reference material, or the list of conditions. */
-export function uses(draft: Draft, types: Named[], kinds: Named[]): Map<string, Use[]> {
+export function uses(settings: Settings, types: Named[], kinds: Named[]): Map<string, Use[]> {
   const found = new Map<string, Use[]>();
   const add = (field: string | null | undefined, use: Use) => { if (field) found.set(field, [...(found.get(field) ?? []), use]); };
-  for (const type of types) add(draft.bound[type.code], { row: `type:${type.code}`, label: type.name });
-  for (const kind of kinds) for (const field of draft.refs[kind.code] ?? []) add(field, { row: `ref:${kind.code}`, label: `${kind.name}（只用来比对）` });
-  add(draft.review.list_field_key, { row: 'review:list_field_key', label: '条件认可清单' });
+  for (const { field_key, type_code, reference } of settings.type_fields) {
+    const name = (reference ? kinds : types).find(type => type.code === type_code)?.name ?? type_code;
+    add(field_key, { row: `${reference ? 'ref' : 'type'}:${type_code}`, label: reference ? `${name}（只用来比对）` : name });
+  }
+  add(settings.review_fields.list_field_key, { row: 'review:list_field_key', label: '条件认可清单' });
   return found;
 }
 
@@ -87,24 +89,46 @@ export const RESULTS: { key: ReviewKey; name: string }[] = [
   { key: 'rejected_option', name: '不认可' },
 ];
 
-/** What has to be put right before saving, by row: a field or an option chosen twice, a field that is gone. */
-export function problems(draft: Draft, types: Named[], kinds: Named[], catalog: CatalogField[]): Map<string, string[]> {
+/** Check the saved choices and the editable choices against the same current field catalogue. */
+export function problems(settings: Settings, used: Map<string, Use[]>, catalog: CatalogField[]): Map<string, string[]> {
   const found = new Map<string, string[]>();
   const add = (row: string, text: string) => found.set(row, [...(found.get(row) ?? []), text]);
   const known = new Map(catalog.map(field => [field.field_key, field]));
-  for (const [field, users] of uses(draft, types, kinds)) {
-    if (!known.has(field)) users.forEach(use => add(use.row, '原来选的栏在飞书项目里找不到了，请重新选或清空。'));
+  const unavailable = '当前可选栏里没有原来选的栏，请核对后重新选或清空。';
+  for (const [key, users] of used) {
+    const field = known.get(key);
+    if (!field) users.forEach(use => add(use.row, unavailable));
+    else if (field.type !== 'attachment') users.forEach(use => add(use.row, `「${field.name}」不是附件栏，请重新选或清空。`));
     else if (users.length > 1) {
-      const text = `「${known.get(field)!.name}」同时选给了${users.map(use => `「${use.label}」`).join('和')}，一个栏只能选一次。`;
+      const text = `「${field.name}」同时选给了${users.map(use => `「${use.label}」`).join('和')}，一个栏只能选一次。`;
       users.forEach(use => add(use.row, text));
     }
   }
-  for (const key of ['approval_field_key', 'category_field_key', 'deadline_field_key'] as const) {
-    if (draft.review[key] && !known.has(draft.review[key]!)) add(`review:${key}`, '原来选的栏在飞书项目里找不到了，请重新选或清空。');
+  const fields = settings.review_fields;
+  for (const [key, allowed] of Object.entries(REVIEW_FIELD_TYPES) as [keyof typeof REVIEW_FIELD_TYPES, CatalogField['type'][]][]) {
+    const value = fields[key];
+    if (!value) continue;
+    const field = known.get(value);
+    if (!field) add(`review:${key}`, unavailable);
+    else if (!allowed.includes(field.type)) add(`review:${key}`, `「${field.name}」的字段类型不适用，请重新选或清空。`);
   }
+  const approval = known.get(fields.approval_field_key ?? '');
   for (const result of RESULTS) {
-    const twins = RESULTS.filter(other => draft.review[result.key] && draft.review[other.key] === draft.review[result.key]);
+    const value = fields[result.key];
+    if (!value) continue;
+    if (!approval?.options?.some(option => option.value === value))
+      add(`review:${result.key}`, `「${result.name}」原来对应的选项当前不可用，请核对认可状态栏并重新选或清空。`);
+    const twins = RESULTS.filter(other => fields[other.key] === value);
     if (twins.length > 1) add(`review:${result.key}`, `${twins.map(twin => `「${twin.name}」`).join('和')}选了同一个选项，三种结果要各用一个。`);
   }
   return found;
+}
+
+export const REVIEW_FIELD_TYPES = {
+  approval_field_key: ['select'], category_field_key: ['select', 'text'], deadline_field_key: ['date'],
+} satisfies Record<string, CatalogField['type'][]>;
+
+export function unavailableTypes(settings: Settings, types: Named[], kinds: Named[]): string[] {
+  return [...new Set(settings.type_fields.filter(row =>
+    !(row.reference ? kinds : types).some(type => type.code === row.type_code)).map(row => row.type_code))];
 }
