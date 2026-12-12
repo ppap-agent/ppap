@@ -1289,7 +1289,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return refuse(exc.code, 400 if exc.code == meego_review.INVALID else 409, SAID.get(exc.code))
             try:
                 with store._conn() as conn, conn.transaction():
-                    row, _ = meego_reviews.open(
+                    row, created = meego_reviews.open(
                         conn,
                         review_id=request_id,
                         tenant_id=principal.tenant_id,
@@ -1302,18 +1302,15 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                         reviewer_key=seen.user_key,
                         content=content,
                     )
-                    if row["decision"] == "rejected":
-                        # Before the node moves: the rollback's own event then finds a round already returned.
+                    if created and row["decision"] == "rejected":
+                        # Commit the decision, invalidate the old result and arrange recovery before any native write.
+                        meego_writebacks.queue_review(conn, principal.tenant_id, round_id)
                         submissions.void(conn, round_id, "returned")
             except ValueError:
                 return refuse("invalid_review_request", 400, SAID["invalid_review_request"])
             except KeyError:
                 return refuse("review_not_open", 409, SAID["review_not_open"])
         row, unknown = carry_review(principal.tenant_id, seen.client, seen.user_key, seen.item, view, row, request_id)
-        if row["decision"] == "rejected" and row["state"] == "writing":
-            # A rollback without a receipt still needs reconciliation. A known rollback already queued its remaining work.
-            with store._conn() as conn, conn.transaction():
-                meego_writebacks.queue_review(conn, principal.tenant_id, round_id)
         return answer(row, unknown)
 
     def carry_review(
@@ -1326,7 +1323,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         request_id: str,
         *,
         observe_rollback: bool = False,
-        before_rollback: Callable[[], None] | None = None,
+        on_unknown_rollback: Callable[[], None] | None = None,
     ) -> tuple[dict, str | None]:
         """Do what is left of a review, each step as its reviewer (``user_key``); the review as it then stands is
         returned, with "unknown" when a step's outcome is not known yet (it stays to be carried on). ``view`` holds
@@ -1341,8 +1338,6 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             receipts[name] = receipt
             with store._conn() as conn, conn.transaction():
                 meego_reviews.note(conn, round_id, name, receipt)
-                if name == "rollback" and receipt["state"] in DONE:
-                    meego_writebacks.queue_review(conn, tenant_id, round_id)
 
         def close(state: str, reason: str | None = None, *, unvoid: bool = False) -> dict:
             with store._conn() as conn, conn.transaction():
@@ -1405,15 +1400,10 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                         fields=cleared,
                         attempt=None if observe_rollback else row["id"],
                         rollback_from=(row["node_key"], receipts.get("node", {}).get("began_at")),
-                        before_send=before_rollback,
                     )
                 except MeegoError as exc:
-                    if exc.unknown or observe_rollback or receipts.get("rollback", {}).get("state") == "unknown":
-                        keep("rollback", {"state": "unknown", "by": user_key})
-                        return row, "unknown"
-                    # Never sent (Feishu Project could not be reached): nothing came back, and the round is as it was.
-                    emit("meego_review_step_failed", level=logging.WARNING, step="rollback", code=exc.code, platform=exc.platform)
-                    return stop("rollback", "failed", "unavailable", "暂时连不上飞书项目，资料没有退回，请稍后再确认。", unvoid=True), None
+                    # A connection failure leaves the saved decision pending. Only an explicit native refusal releases it.
+                    receipt = {"state": "unknown" if exc.unknown else "unavailable", "reason": exc.code}
                 if receipt["state"] == "command_unverified":
                     return row, "unknown"
                 keep("rollback", {**receipt, "by": user_key})
@@ -1421,7 +1411,9 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                     # The hand-in node stands: the round is as it was, and the reviewer may confirm again.
                     names = [field.get("name") or "" for field in receipt.get("fields") or ()]
                     return stop("rollback", "failed", receipt["reason"], f"资料没有退回：{node_refusal_text(receipt['reason'], names, 'rollback')}。", unvoid=True), None
-                if receipt["state"] == "unknown":
+                if receipt["state"] in {"unavailable", "unknown"}:
+                    if receipt["state"] == "unknown" and on_unknown_rollback:
+                        on_unknown_rollback()
                     return row, "unknown"
             # Returned from here on, whatever becomes of the rest: the supplier reads what came back at once. A step
             # of the rest that Feishu Project did not answer for stays to be carried on (``review_left``); one it
@@ -1584,7 +1576,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         tried = int(job.get("tried") or 0)
         observe_rollback = tried >= REVIEW_TRIES
 
-        def count_send() -> None:
+        def count_unknown() -> None:
             meego_writebacks.note(store, job, {"tried": tried + 1})
 
         reviewer = row["reviewer_key"]
@@ -1595,7 +1587,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             if not concluded:
                 return {"state": "unavailable", "reason": "meego_field_failed", "step": "review"}
             view = {"handed": handed, "number": state["number"], "fields": setup["fields"], "chosen": setup["chosen"], "form": setup, "found": {"field": field}}
-            row, _unknown = carry_review(tenant_id, client, reviewer, item, view, row, row["id"], observe_rollback=observe_rollback, before_rollback=count_send)
+            row, _unknown = carry_review(tenant_id, client, reviewer, item, view, row, row["id"], observe_rollback=observe_rollback, on_unknown_rollback=count_unknown)
         except MeegoError as exc:
             return {"state": "unknown" if exc.unknown else "unavailable", "reason": exc.code, "step": "review"}
         return {"state": "unknown", "reason": "review_steps_left", "step": "review"} if review_left(row) else {"state": "written", "reason": None}

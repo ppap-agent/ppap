@@ -129,26 +129,25 @@ def queue_void(conn, tenant_id: str, round_id: str, cause: str, asked: str | Non
 
 
 def queue_review(conn, tenant_id: str, round_id: str) -> None:
-    """A review's reviewer gave it and something of it is left to do (a step whose outcome is not known, or that
-    Feishu Project did not answer for): the server carries it on as that reviewer until every step is done or refused.
-    One such writeback per round; asked again, it is set off again, and one being carried out now is marked to be."""
+    """Register recovery in the same transaction as a new rejection. A previous refusal's attempts do not
+    count toward this decision's send limit. If the old job is leased, schedule another read after it finishes."""
     target = conn.execute(
         "SELECT w.object_ref FROM product.round_writeback_targets w JOIN product.audit_rounds r ON r.id = w.round_id WHERE w.round_id = %s AND r.tenant_id = %s AND " + _TARGET,
         (round_id, tenant_id),
     ).fetchone()
     if target is None:
-        return
+        raise KeyError("missing review writeback target")
     job = job_id(round_id, REVIEW)
     taken = conn.execute(
         """INSERT INTO engine.jobs (id, tenant_id, kind, payload, status, result)
            VALUES (%s, %s, %s, %s, 'queued', '{"state":"queued","reason":null}'::jsonb)
-           ON CONFLICT (id) DO UPDATE SET status = 'queued', result = EXCLUDED.result, attempt = 0, lease_owner = NULL, lease_until = NULL, updated_at = now()
+           ON CONFLICT (id) DO UPDATE SET status = 'queued', payload = EXCLUDED.payload, result = EXCLUDED.result, attempt = 0, lease_owner = NULL, lease_until = NULL, updated_at = now()
            WHERE engine.jobs.status <> 'leased' OR engine.jobs.lease_until < now()
            RETURNING 1""",
         (job, tenant_id, KIND, Jsonb({"round_id": round_id, "object_ref": target[0], "phase": REVIEW})),
     ).fetchone()
     if taken is None:
-        conn.execute(f"""UPDATE engine.jobs SET payload = payload || '{{"again": true}}'::jsonb WHERE id = %s AND kind = '{KIND}'""", (job,))
+        conn.execute(f"""UPDATE engine.jobs SET payload = (payload - 'tried') || '{{"again": true}}'::jsonb WHERE id = %s AND kind = '{KIND}'""", (job,))
 
 
 def _event_rounds(store, plugin_id: str, event_key: str, space, work_item_ids: list[str], cause: str, only: str, params: tuple = ()) -> int:

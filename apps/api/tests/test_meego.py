@@ -2185,29 +2185,54 @@ def test_a_reader_who_sees_fewer_files_voids_nothing_and_a_round_reviewed_to_its
         assert (shown["voided"], shown["mode"], shown["can_submit"], shown["can_complete"]) == ({"cause": "reopened"}, "submit", True, False)
 
 
-def test_a_recorded_rollback_finishes_even_if_the_confirmation_process_stops(auth_store_factory, monkeypatch):
+@pytest.mark.parametrize("stop_at", ["before_send", "before_receipt", "after_receipt"])
+def test_a_saved_rejection_finishes_even_if_the_confirmation_process_stops(auth_store_factory, monkeypatch, stop_at):
+    from product.meego_writeback import Steps
     from product.store import meego_reviews, meego_writebacks
 
     with HandoverSpace(auth_store_factory, monkeypatch) as space:
         round_id = space.handed_round(unable=1)
         [item] = space.review().json()["items"]
         before = space.charged()
+        calls, comments = len(space.host.node_calls), len(space.host.comments)
+        request = str(uuid.uuid4())
         with monkeypatch.context() as interrupted:
 
             def stopped(*args, **kwargs):
-                raise RuntimeError("simulated interruption after rollback")
+                raise RuntimeError("simulated interruption")
 
-            interrupted.setattr(meego_reviews, "close", stopped)
+            owner, method = {"before_send": (Steps, "node"), "before_receipt": (meego_reviews, "note"), "after_receipt": (meego_reviews, "close")}[stop_at]
+            interrupted.setattr(owner, method, stopped)
             with pytest.raises(RuntimeError, match="simulated interruption"):
-                space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "请补充检测记录"}])
-        assert space.stored_review(round_id)["steps"]["rollback"]["state"] == "written"
+                space.confirm(request, items=[{"key": item["key"], "stance": "rejected", "words": "请补充检测记录"}])
+        assert len(space.host.node_calls) == calls + (stop_at != "before_send")
+        kept = space.stored_review(round_id)
+        assert kept["id"] == request and kept["state"] == "writing"
+        assert ("rollback" in kept["steps"]) == (stop_at == "after_receipt")
         assert space.job(round_id, meego_writebacks.REVIEW)[0] == "queued"
-        calls, comments = len(space.host.node_calls), len(space.host.comments)
         space.write_all()
         assert space.stored_review(round_id)["state"] == "returned"
         assert space.host.values["field_approval"] == "803"
+        assert space.summary("node_handin")["returned"]["items"][0]["words"] == "请补充检测记录"
         assert len(space.host.comments) == comments + 1
-        assert len(space.host.node_calls) == calls and space.charged() == before
+        assert len(space.host.node_calls) == calls + 1 and space.charged() == before
+
+
+def test_disconnected_native_endpoint_recovers_the_saved_rejection(auth_store_factory, monkeypatch):
+    from api import meego_routes
+
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        round_id = space.handed_round(unable=1)
+        [item] = space.review().json()["items"]
+        monkeypatch.setattr(meego_routes, "REVIEW_TRIES", 1)
+        space.unreachable.add("/node/handin/operate")
+        before = len(space.host.node_calls)
+        assert space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "签字不全"}]).json()["review"]["state"] == "unknown"
+        assert space.writeback()
+        assert space.stored_review(round_id)["state"] == "writing" and len(space.host.node_calls) == before
+        space.unreachable.clear()
+        space.write_all()
+        assert space.stored_review(round_id)["state"] == "returned" and len(space.host.node_calls) == before + 1
 
 
 def test_what_is_left_of_a_rejection_is_carried_on_by_the_server_as_the_reviewer(auth_store_factory, monkeypatch):
