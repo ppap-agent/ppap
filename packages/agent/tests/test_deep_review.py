@@ -1734,6 +1734,20 @@ def test_review_only_supplies_the_thirteenth_n10_reading(tmp_path, monkeypatch):
             assert len(merged["findings"][0]["proof"]["target_checks"]) == 13
 
 
+def test_host_does_not_apply_installed_criteria_to_a_different_program():
+    from datetime import datetime
+
+    from agent.execution.audit_runtime import AuditRunError, _host_criteria
+
+    snapshot, _, _ = n10_rows()
+    (target,) = snapshot.targets
+    program = {"checker.py": CODE}
+    binding = replace(target.binding, checker_digest=checker_digest(program))
+    changed = replace(snapshot, targets=(replace(target, binding=binding),))
+    with pytest.raises(AuditRunError, match="checker_declaration_revision_mismatch"):
+        _host_criteria(changed, {binding.checker_digest: program}, datetime.now())
+
+
 @pytest.mark.parametrize("tamper", ["threshold", "excerpt", "substitute_row", "omit_row"])
 def test_host_rechecks_the_installed_criterion_and_original(tmp_path, tamper):
     from datetime import datetime

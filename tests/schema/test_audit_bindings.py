@@ -19,7 +19,7 @@ class AuditDatabaseCase(unittest.TestCase):
         self.audit_round = audit_round
         self.monkeypatch = monkeypatch
 
-    def install_release(self, *entries, clause_text="必须填写零件号", checker_source=None):
+    def install_release(self, *entries, clause_text="必须填写零件号", bound_clause=None):
         """Install one-clause test inputs through the same path as a packaged release."""
         import json
         from dataclasses import replace
@@ -29,17 +29,25 @@ class AuditDatabaseCase(unittest.TestCase):
         from product.seed_standard_suites import install_official_sources
         from product.store import suites
 
-        clause = presets.PresetClause("1", "1", "基本信息", clause_text, "test:1")
         leaves = suites.repository_leaves()
-        current = tuple(replace(item, clauses=(clause,)) if item.customer == "理想" and item.entry_id in entries else item for item in presets.customer_presets())
-        self.monkeypatch.setattr(presets, "customer_presets", lambda: current)
+        if not bound_clause:
+            clause = presets.PresetClause("1", "1", "基本信息", clause_text, "test:1")
+            current = tuple(replace(item, clauses=(clause,)) if item.customer == "理想" and item.entry_id in entries else item for item in presets.customer_presets())
+            self.monkeypatch.setattr(presets, "customer_presets", lambda: current)
         shipped = []
-        bindings = {"1": "checker:check"} if checker_source is not None else {}
         for entry in entries:
             leaf = leaves[f"理想:{entry}"]
-            rules = {**presets.preset_rule_body(leaf.customer, leaf.source_entry), "checker_binding": bindings}
-            code = checker_source or "# Unbound Schema test checker.\n"
-            files = {"rules.json": json.dumps(rules, ensure_ascii=False).encode(), "checker.py": code.encode()}
+            rules = presets.preset_rule_body(leaf.customer, leaf.source_entry)
+            if bound_clause:
+                # Limit this round to one real entrypoint without replacing the host's installed declarations.
+                bindings = {bound_clause: leaf.entrypoints[bound_clause]}
+                rules["rules"] = [row for row in rules["rules"] if row["id"] == bound_clause]
+                code = leaf.files["checker.py"]
+            else:
+                bindings = {}
+                code = b"# Unbound Schema test checker.\n"
+            rules["checker_binding"] = bindings
+            files = {"rules.json": json.dumps(rules, ensure_ascii=False).encode(), "checker.py": code}
             shipped.append(replace(leaf, files=files, entrypoints=bindings))
         self.monkeypatch.setattr(suites, "repository_leaves", lambda: {**leaves, **{leaf.suite_key: leaf for leaf in shipped}})
         install_official_sources(suites.SuiteStore(self.settings, self.store.objects, role="migrator"), shipped)
@@ -233,37 +241,14 @@ class AuditBindingDatabaseTests(AuditDatabaseCase):
         for name in ("missing.xlsx", "healthy.xlsx", "last.xlsx"):
             # Same cells, different documents: the product refuses to audit identical content twice in one task.
             workbook = Workbook()
-            workbook.active.append(["控制计划", "☑批量生产"])
+            workbook.active.append(["控制计划类型", "样件 sample □ 试生产 pre-launch □ 生产 production ■"])
             workbook.properties.title = name
             content = BytesIO()
             workbook.save(content)
             file = self.store.create_staging(self.alice, name, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", len(content.getvalue()))
             self.store.put_blob(file, content.getvalue())
             files.append(self.store.finalize_version(file))
-        code = """from audit.clauses import clause, clause_rule_text, quote_clause
-from audit.contracts import EvidenceSource
-from audit.models import ExcelCell
-from audit.proofs import ClauseProof, Met, ReadScope, ScopeDefect, Violated
-from openpyxl import load_workbook
-
-@clause("1", title="标题检查")
-def check(doc, batch):
-    assert batch.by_audit_id[doc.file_version_id].file_metadata['original_filename'] != 'missing.xlsx'
-    workbook = load_workbook(doc.path)
-    try:
-        value = workbook.active['A1'].value
-        sheet = workbook.active.title
-    finally:
-        workbook.close()
-    raw = '' if value is None else str(value)
-    source = EvidenceSource(file_version_id=doc.file_version_id, kind="structure", locator=ExcelCell(sheet=sheet, cell="A1"), excerpt=raw)
-    if value == '控制计划':
-        return ClauseProof(outcomes=(Met(witnesses=(source,), summary='已读取本轮冻结原件A1'),))
-    quote = quote_clause(clause_rule_text(doc, batch))
-    defect = ScopeDefect(point_id='title', scope=ReadScope(total=1, checked=1), requirement='标题检查', observation='标题不符', rule_quote=quote, sources=(source,))
-    return ClauseProof(outcomes=(Violated(defect=defect),))
-"""
-        rule = self.install_release("L08", checker_source=code)["L08"]
+        rule = self.install_release("L08", bound_clause="L08:1")["L08"]
         accepted = self.audit_round(self.store, self.alice, {file.id: rule["id"] for file in files})
         self.store.objects.delete(files[0].object_key)
         worker = build_product_store(self.settings, objects=self.store.objects, role="worker")
