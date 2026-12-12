@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-from product.opinion_sheet import MARKDOWN_LIMIT, Row, Sheet, _clean, inert
+from product.opinion_sheet import Row, Sheet, _clean, inert
 
 
 def attachment_targets(materials: Sequence[Mapping] | None) -> dict[str, str]:
@@ -54,11 +54,7 @@ def attachment_notes(number: int, materials: Sequence[Mapping] | None, *, sheet:
         if key:
             subject = inert(item.get("file") or item.get("field_name"))
             parts.setdefault(key, []).extend([f"**第 {number} 轮 · SQE 退回 · {subject}**", f"{index}）{inert(item['words'])}"])
-    notes = {}
-    for key, lines in parts.items():
-        text = "\n\n".join(lines) + "\n"
-        notes[key] = text if len(text) <= MARKDOWN_LIMIT else f"第 {number} 轮意见较长，请在本节点「PPAP 预审」查看本栏完整意见。"
-    return notes
+    return {key: "\n\n".join(lines) + "\n" for key, lines in parts.items()}
 
 
 def note_fields(catalog: Sequence[Mapping]) -> dict[str, str]:

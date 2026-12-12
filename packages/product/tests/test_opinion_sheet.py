@@ -5,13 +5,13 @@ from copy import deepcopy
 from product.opinion_sheet import (
     GENERIC_FIX,
     LEAD,
+    Check,
     Group,
     Row,
     SeeAlso,
     Sheet,
     _cell,
     _cells,
-    _record,
     _Round,
     _supplier,
     build_opinion,
@@ -497,7 +497,7 @@ def test_the_sheet_kept_as_json_renders_the_same_records():
     }
 
 
-def test_the_same_input_gives_the_same_text_and_a_record_too_long_drops_the_last_items_of_the_longest_group():
+def test_the_same_input_keeps_all_numbers_across_document_groups():
     plan = target("plan", "控制计划", [(f"CP:{index}", f"第 {index} 项要求") for index in range(1, 61)])
     psw = target("psw", "零件提交保证书", [("PSW:1", "须有签字"), ("PSW:2", "须写明重量")])
     findings = [result("plan", f"CP:{index}", "NG", suggestions="检验频次与流程图不一致。" * 6, sources=[cell("plan", f"C{index}")]) for index in range(1, 61)]
@@ -507,21 +507,11 @@ def test_the_same_input_gives_the_same_text_and_a_record_too_long_drops_the_last
     whole = opinion(round, files)
     assert opinion(deepcopy(round), deepcopy(files)) == whole
 
-    short = opinion(round, files, limit=3000)
-    assert len(short.markdown) <= 3000 < len(whole.markdown)
-    # Only the record is cut: the sheet and its counts stay whole, and so do the titles and the tally.
-    assert short.sheet == whole.sheet and short.counts == whole.counts
-    assert short.markdown.startswith("**PPAP 第 1 轮意见 · 需修改 61 处**\n\n控制计划 60 处 · 零件提交保证书 1 处\n\n")
-    assert "**控制计划（控制计划.xlsx）· 60 处**" in short.markdown
-    listed = [line.split("）", 1)[0] for line in short.markdown.splitlines() if line.startswith("1-")]
-    unlisted = int(short.markdown.split("另有 ", 1)[1].split(" 处未在这里列出", 1)[0])
-    assert len(listed) + unlisted == 61 and "处未在这里列出，逐条见递交节点里的「PPAP 预审」控件。" in short.markdown
-    # The longest group lost its last items, numbers unchanged; the shorter one stands, and the SQE's count.
-    assert listed == [f"1-{index}" for index in range(1, len(listed))] + ["1-61"]
-    assert short.markdown.endswith("另有 1 项由 SQE 在评审节点逐项确认。\n")
+    listed = [line.split("）", 1)[0] for line in whole.markdown.splitlines() if line.startswith("1-")]
+    assert listed == [f"1-{index}" for index in range(1, 62)]
 
 
-def test_an_item_cut_takes_its_see_also_and_an_emptied_group_its_title():
+def test_a_long_record_keeps_cross_references_and_their_target():
     psw = located("psw", {"kind": "pdf_page", "page": 1})
     wrong = {
         "point_id": "wrong",
@@ -537,7 +527,7 @@ def test_an_item_cut_takes_its_see_also_and_an_emptied_group_its_title():
         [plan, target("fmea", "潜在过程失效模式及后果分析", [("FM:1", "零件号一致")]), target("psw", "零件提交保证书", [("PSW:1", "须有签字")])],
         [
             result("plan", "CP:0", "NG", sources=[psw], points=[dict(wrong)]),
-            *(result("plan", f"CP:{index}", "NG", suggestions="检验频次与流程图不一致。" * 4, sources=[cell("plan", f"C{index}")]) for index in range(1, 21)),
+            *(result("plan", f"CP:{index}", "NG", suggestions="检验频次与流程图不一致。" * 180, sources=[cell("plan", f"C{index}")]) for index in range(1, 21)),
             result("fmea", "FM:1", "NG", sources=[psw], points=[dict(wrong)]),
             result("psw", "PSW:1", "PASS"),
         ],
@@ -545,34 +535,17 @@ def test_an_item_cut_takes_its_see_also_and_an_emptied_group_its_title():
     files = [file_row("plan", "CP-1.xlsx", "控制计划"), file_row("fmea", "PFMEA.xlsx", "潜在过程失效模式及后果分析"), file_row("psw", "PSW.pdf", "零件提交保证书")]
     whole = opinion(round, files)
     assert "另见 1-21（控制计划）" in whole.markdown
-    short = opinion(round, files, limit=len(whole.markdown) - 10)
-    # The item of two files has no place in the plan and comes last there: cut first, with its 「另见」 and the group
-    # that held nothing else.
-    assert "1-21）" not in short.markdown and "另见" not in short.markdown and "PFMEA.xlsx" not in short.markdown
-    assert "另有 1 处未在这里列出" in short.markdown and short.sheet == whole.sheet
+    assert "1-21）" in whole.markdown and "PFMEA.xlsx" in whole.markdown
 
 
-def test_a_record_cut_short_leaves_out_no_more_items_than_it_must():
-    groups = tuple(Group(f"g{index}", "file", "控制计划" * 5, f"文件{index}" * 10, (Row(f"3-{index}", "第 1 页", "原件" * 100, "改正。", ""),), 1) for index in range(1, 21))
-    sheet = Sheet(groups, ())
-    whole = render(sheet, "T", 10**9)
-    for limit in range(len(whole) - 1500, len(whole), 37):
-        text = render(sheet, "T", limit)
-        cut = [index for index in range(1, 21) if f"\n3-{index}）" not in text]
-        assert len(text) <= limit and f"另有 {len(cut)} 处未在这里列出" in text
-        # Put back the item cut last (equal groups lose their items in order) and the record is too long again.
-        back = [(group, list(group.rows) if index not in cut[:-1] else []) for index, group in enumerate(groups, 1)]
-        assert len(_record("T", sheet, back, len(cut) - 1)) > limit
-
-
-def test_the_sqe_s_record_too_long_drops_its_last_checks():
-    clauses = [(f"PSW:{index}", f"第 {index} 项须核对") for index in range(1, 31)]
-    round = frozen([target("psw", "零件提交保证书", clauses)], [result("psw", cid, "UNABLE") for cid, _text in clauses])
-    sheet = opinion(round, [file_row("psw", "PSW.pdf", "零件提交保证书")], limit=800)
-    assert len(sheet.checks_markdown) <= 800 and len(sheet.sheet.checks) == 30
-    assert sheet.checks_markdown.startswith("**第 1 轮有 30 项待 SQE 判断，在评审节点的「PPAP 预审」控件里逐项表态。**\n")
-    listed = [line for line in sheet.checks_markdown.splitlines() if line.startswith("1-S")]
-    assert listed[-1].startswith(f"1-S{len(listed)}）") and sheet.checks_markdown.endswith(f"另有 {30 - len(listed)} 项未在这里列出。\n")
+def test_long_records_keep_every_instruction_and_only_show_checks_to_reviewers():
+    rows = tuple(Row(f"3-{i}", f"C{i}", f"问题{i}：" + "原件" * 60, f"改法{i}。", f"依据{i}。") for i in range(1, 481))
+    checks = tuple(Check(f"3-S{i}", "控制计划", "CP.xlsx", row.location, f"内部判断{i}：" + "核对" * 50) for i, row in enumerate(rows, 1))
+    sheet = Sheet((Group("g1", "file", "控制计划", "CP.xlsx", rows, len(rows)),), checks)
+    supplier, reviewer = render(sheet, "第 3 轮"), render_checks(3, sheet)
+    for row, check in zip(rows, checks, strict=True):
+        assert all(value in supplier for value in (row.number, row.location, row.problem, row.fix, row.basis))
+        assert check.number in reviewer and check.check in reviewer and check.check not in supplier
 
 
 def test_a_finding_that_only_waits_on_another_files_fix_is_named_on_that_item_not_listed_again():

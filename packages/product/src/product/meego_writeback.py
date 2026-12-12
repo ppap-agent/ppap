@@ -38,7 +38,8 @@ from product.meego import MeegoError, WorkItemRef, personal_signature, same_node
 from product.meego import node as flow_node
 from product.meego_feedback import note_fields
 from product.meego_fields import CONCLUSION, LEGACY_UNKNOWN_OPTION, OPINION, StandardField, active_options
-from product.opinion_sheet import CONCLUSION_LABELS, MARKDOWN_LIMIT, incomplete_title, inert
+from product.meego_review import review_marks
+from product.opinion_sheet import CONCLUSION_LABELS, incomplete_title, inert
 
 # Set only by an SQE in Feishu Project; PPAP never writes it.
 RELEASE_LABEL = "人工放行"
@@ -308,6 +309,11 @@ def _holds(held: object, wanted: object) -> bool:
     return held == wanted
 
 
+def _body(text: str) -> str:
+    """Ignore rich-text paragraph spacing, but keep every word, number and symbol."""
+    return " ".join(text.split())
+
+
 class Steps:
     """The writes of one round to one work item, each as one person (``user_key``) through the plugin's client."""
 
@@ -482,7 +488,7 @@ class Steps:
         fields = note_fields(catalog)
         return field, {target: notes.get(source, "") for source, target in fields.items()}
 
-    def _write_text(self, user_key: str, key: str, markdown: str, step: str, landed: Callable[[], bool], adjacent: dict[str, str], *, seen: str = "") -> dict:
+    def _write_text(self, user_key: str, key: str, markdown: str, step: str, current: str, adjacent: dict[str, str], *, seen: str = "") -> dict:
         def pending() -> dict[str, str]:
             if not adjacent:
                 return {}
@@ -491,36 +497,34 @@ class Steps:
             for target, text in adjacent.items():
                 value = held.get(target)
                 plain = value.get("doc_text") if isinstance(value, Mapping) else value
-                if " ".join(str(plain or "").split()) != " ".join(text.replace("**", "").split()):
+                if _body(str(plain or "")) != _body(text.replace("**", "")):
                     changed[target] = text
             return changed
 
-        state = "unchanged" if landed() else _settle(lambda: self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, step, seen)), landed)
-        if state == "unknown" or not adjacent:
+        state = "unchanged"
+        expected = _body(markdown.replace("**", ""))
+        if _body(current) != expected:
+            try:
+                self.client.set_markdown(user_key, self.item, key, markdown, self._key(user_key, step, seen))
+            except MeegoError as exc:
+                if not exc.unknown:
+                    raise
+            if _body(self.client.field_text(user_key, self.item, key)) != expected:
+                return {"state": "unknown"}
+            state = "written"
+        if not adjacent:
             return {"state": state}
-
-        # A locked form may refuse an optional note. Keep the main record and its workflow independent.
-        # On an uncertain answer, re-read entire bodies (not just titles) before the next attempt.
-        try:
-            updates = pending()
-            if not updates:
-                return {"state": state, "attachments": "unchanged"}
-            detail = hashlib.sha256(json.dumps([seen, updates], sort_keys=True).encode()).hexdigest()
-            result = _settle(lambda: self.client.set_rich_fields(user_key, self.item, updates, self._key(user_key, "attachments", detail)), lambda: not pending())
-            if result == "unknown":
-                return {"state": "unknown", "attachments": result}
-            if pending():
-                raise MeegoError("meego_field_update_failed", refusal="request")
-        except MeegoError as exc:
-            if not exc.refusal:
-                raise
-            emit("meego_attachment_notes_refused", level=logging.WARNING, code=exc.code, platform=exc.platform)
-            return {"state": state, "attachments": "refused"}
+        updates = pending()
+        if not updates:
+            return {"state": state, "attachments": "unchanged"}
+        detail = hashlib.sha256(json.dumps([seen, updates], sort_keys=True).encode()).hexdigest()
+        result = _settle(lambda: self.client.set_rich_fields(user_key, self.item, updates, self._key(user_key, "attachments", detail)), lambda: not pending())
+        if result == "unknown" or pending():
+            return {"state": "unknown", "attachments": "unknown"}
         return {"state": state, "attachments": "written"}
 
-    def text(self, user_key: str, markdown: str, marks: Sequence[str], standard: StandardField = OPINION, step: str = "opinion", *, notes: Mapping[str, str] | None = None) -> dict:
-        """Replace a rich-text field (「PPAP 审核意见」 unless ``standard`` says otherwise), unless it already carries one
-        of this text's marks."""
+    def text(self, user_key: str, markdown: str, number: int, standard: StandardField = OPINION, step: str = "opinion", *, rejecting: bool = False, notes: Mapping[str, str] | None = None) -> dict:
+        """Verify the complete record. Never replace a later decision or invalidation on a retry."""
         adjacent: dict[str, str] = {}
         if standard is OPINION:
             field, adjacent = self._supplier_fields(user_key, notes or {})
@@ -530,31 +534,38 @@ class Steps:
             return {"state": "not_configured"}
         key = str(field["field_key"])
 
-        def landed() -> bool:
-            text = self.client.field_text(user_key, self.item, key)
-            return any(mark in text for mark in marks)
-
-        return self._write_text(user_key, key, markdown, step, landed, adjacent)
-
-    def returned_opinion(self, user_key: str, number: int, markdown: str | None, *, notes: Mapping[str, str] | None = None) -> dict:
-        """Replace only this round's supplier record after a confirmed rollback. Keep foreign or edited headers."""
-        if markdown is None:
-            if notes is None:
+        current = self.client.field_text(user_key, self.item, key)
+        expected = markdown.replace("**", "")
+        if _body(current) != _body(expected):
+            heading = current.lstrip().partition("\n")[0]
+            invalid = (void_text(number, "materials"), void_text(number, "reopened"))
+            final = (*returned_marks(number), *review_marks(number))
+            result = (*opinion_marks(number), *checks_marks(number))
+            if heading.startswith(invalid) and not expected.startswith(invalid) and not rejecting:
                 return {"state": "kept"}
-            markdown = f"**第 {number} 轮资料被退回**\n\n请在递交节点「PPAP 预审」查看全部退回意见。\n"
+            if heading.startswith(final) and not expected.startswith(final):
+                return {"state": "kept"}
+            if self.phase == "open" and heading.startswith(result):
+                return {"state": "kept"}
+            # Same stage with different content: wait for a complete read, never overwrite a signed record.
+            if any(heading.startswith(mark) and expected.startswith(mark) for mark in (*invalid, *final, *result, open_mark(number))):
+                return {"state": "unknown"}
+        return self._write_text(user_key, key, markdown, step, current, adjacent)
+
+    def returned_opinion(self, user_key: str, number: int, markdown: str, *, notes: Mapping[str, str] | None = None) -> dict:
+        """Replace only this round's supplier record after a confirmed rollback. Keep foreign or edited headers."""
         field, adjacent = self._supplier_fields(user_key, notes or {})
         if field is None:
             return {"state": "not_configured"}
         key = str(field["field_key"])
 
-        def heading() -> str:
-            return self.client.field_text(user_key, self.item, key).lstrip().lstrip("*")
-
+        current = self.client.field_text(user_key, self.item, key)
         mark = returned_marks(number)[0]
-        current = heading()
-        if not current.startswith((mark, *opinion_marks(number)[:2], void_text(number, "materials"), void_text(number, "reopened"))):
+        if not current.lstrip().startswith((mark, *opinion_marks(number)[:2], void_text(number, "materials"), void_text(number, "reopened"))):
             return {"state": "kept"}
-        return self._write_text(user_key, key, markdown, "opinion", lambda: current.startswith(mark) or heading().startswith(mark), adjacent)
+        if current.lstrip().startswith(mark) and _body(current) != _body(markdown.replace("**", "")):
+            return {"state": "unknown"}
+        return self._write_text(user_key, key, markdown, "opinion", current, adjacent)
 
     def clear(self, user_key: str, before: Callable[[str | None], str | None]) -> dict:
         """Open: clear 「PPAP 审核结论」, after recording what it held, so the round's result can tell a person's change from it.
@@ -628,7 +639,7 @@ class Steps:
             "state": _settle(lambda: self.client.set_field(user_key, self.item, key, None, self._key(user_key, "release", seen)), lambda: self.client.field_option(user_key, self.item, key) is None)
         }
 
-    def notice(self, user_key: str, number: int, seen: str, standard: StandardField = OPINION, step: str = "notice", cause: str = "materials") -> dict:
+    def notice(self, user_key: str, number: int, seen: str, standard: StandardField = OPINION, step: str = "notice", cause: str = "materials", *, remember: Callable[[str, str], str]) -> dict:
         """Round ``number``'s conclusion no longer stands, for ``cause`` (``void_text``): the rich-text field
         (「PPAP 审核意见」 unless ``standard`` says otherwise) opens with a line saying so; all it said stays."""
         adjacent: dict[str, str] = {}
@@ -640,14 +651,12 @@ class Steps:
             return {"state": "not_configured"}
         key, line = str(field["field_key"]), void_text(number, cause)
         current = self.client.field_markdown(user_key, self.item, key)
-        markdown = f"**{line}**\n" + (f"\n{current}" if current.strip() else "")
-        if standard is OPINION and len(markdown) > MARKDOWN_LIMIT:
-            markdown = f"**{line}**\n\n原意见较长，请在递交节点核对第 {number} 轮记录。\n"
-
-        def landed() -> bool:
-            return line in self.client.field_markdown(user_key, self.item, key).partition("\n")[0]
-
-        return self._write_text(user_key, key, markdown, step, landed, adjacent, seen=seen)
+        markdown = current if line in current.partition("\n")[0] else f"**{line}**\n" + (f"\n{current}" if current.strip() else "")
+        # Preserve evidence across lost replies. A truncated notice cannot become its own baseline.
+        digest = hashlib.sha256(_body(markdown.replace("**", "")).encode()).hexdigest()
+        if remember(step, digest) != digest:
+            return {"state": "unknown"}
+        return self._write_text(user_key, key, markdown, step, current.replace("**", ""), adjacent, seen=seen)
 
     def comment(self, user_key: str, markdown: str, marks: Sequence[str], kind: str = "") -> dict:
         """One comment of the round; a comment carrying one of its marks already is the one. ``kind`` names which of

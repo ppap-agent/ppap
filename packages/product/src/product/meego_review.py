@@ -28,7 +28,7 @@ from openpyxl.styles import Alignment, Font
 from openpyxl.writer.excel import ExcelWriter
 
 from product.meego import node, successors
-from product.opinion_sheet import CUT_CHECKS, MARKDOWN_LIMIT, Row, Sheet, _clean, _join, inert, sheet_from_json
+from product.opinion_sheet import Row, Sheet, _clean, _join, inert, sheet_from_json
 
 # Mildest first: a review's decision is the last of these any of its items takes.
 STANCES = ("approved", "conditional", "rejected")
@@ -280,7 +280,7 @@ def returned_items(items: Iterable[Mapping], *, include_target: bool = False) ->
     ]
 
 
-def returned_markdown(number: int, returned: Sequence[Mapping], limit: int = MARKDOWN_LIMIT) -> str | None:
+def returned_markdown(number: int, returned: Sequence[Mapping]) -> str:
     """Only the supplier projection. Never publish a partial instruction or the internal review."""
     lines = [f"**第 {number} 轮资料被退回，共 {len(returned)} 项**"]
     for index, item in enumerate(returned, 1):
@@ -288,8 +288,7 @@ def returned_markdown(number: int, returned: Sequence[Mapping], limit: int = MAR
         prefix = f"{target}：" if target else ""
         lines.append(f"{index}）{prefix}{inert(item['words'])}")
     lines.append("请在递交节点更新原附件后重新提交。")
-    text = "\n\n".join(lines) + "\n"
-    return text if len(text) <= limit else None
+    return "\n\n".join(lines) + "\n"
 
 
 def review_marks(number: int) -> tuple[str, ...]:
@@ -321,26 +320,13 @@ def _stance_line(label: str, item: Mapping) -> str:
     return line + (f"（SQE：{inert(item['words'])}）" if item.get("words") else "")
 
 
-def _stances_record(number: int, items: Sequence[Mapping], lines: Sequence[str], unlisted: int) -> str:
+def checks_markdown(number: int, items: Sequence[Mapping]) -> str:
+    lines = [_stance_line(label, item) for label, item in zip(_labels(items), items, strict=True)]
     # The second line opens as the round's own record does (``meego_writeback.checks_marks``), so the round's result
     # writeback, taken up again later, finds its field written and leaves the stances in place.
     count = f"第 {number} 轮有 {len(items)} 项，SQE 的表态如下。" if items else f"第 {number} 轮没有要 SQE 核对的项。"
     parts = [f"**{review_marks(number)[0]}：{DECISION_LABELS[overall(item['stance'] for item in items)]}**", count, *lines]
-    if unlisted:
-        parts.append(CUT_CHECKS.format(count=unlisted))
     return "\n\n".join(parts) + "\n"
-
-
-def checks_markdown(number: int, items: Sequence[Mapping], limit: int = MARKDOWN_LIMIT) -> str:
-    """「PPAP 核对项」 once round ``number`` is reviewed: the decision, then every item of the review with its stance
-    and the SQE's words. Too long for Feishu Project, it is cut from the end and says how many items it does not
-    list."""
-    lines = [_stance_line(label, item) for label, item in zip(_labels(items), items, strict=True)]
-    text = _stances_record(number, items, lines, 0)
-    while len(text) > limit and lines:
-        lines.pop()
-        text = _stances_record(number, items, lines, len(items) - len(lines))
-    return text
 
 
 # The condition list ---------------------------------------------------------------
