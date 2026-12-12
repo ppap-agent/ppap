@@ -501,3 +501,27 @@ def test_an_unread_search_range_cannot_be_replaced_by_its_first_cell(tmp_path):
         outcome = violated_scope(carrier, point_id="header", requirement="有版本列", observation="未找到", rule_text="有版本列", sources=[area])
         assert isinstance(outcome, Undetermined)
         assert outcome.gap.sources == (area,)
+
+
+def test_a_caption_search_does_not_read_text_from_a_floating_picture(tmp_path):
+    from io import BytesIO
+
+    from audit.models import ExcelCell, ExcelRange
+    from openpyxl.drawing.image import Image as WorkbookImage
+    from PIL import Image
+
+    picture = BytesIO()
+    Image.new("RGB", (16, 16), "gray").save(picture, format="PNG")
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["说明", None, "表头", "=1/0"])
+    sheet.add_image(WorkbookImage(picture), "B1")
+    path = tmp_path / "drawing.xlsx"
+    book.save(path)
+    book.close()
+
+    reader = _proof_text_reader({"target": path})
+    assert reader.text_window("target", ExcelRange(sheet=sheet.title, start="A1", end="C1"))
+    assert not reader.text_window("target", ExcelRange(sheet=sheet.title, start="B1", end="B1"))
+    assert not reader.text_window("target", ExcelRange(sheet=sheet.title, start="A1", end="D1"))
+    assert reader("target", ExcelCell(sheet=sheet.title, cell="B1")) is None

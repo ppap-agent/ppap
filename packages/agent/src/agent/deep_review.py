@@ -154,6 +154,11 @@ class OriginalReader:
             self._stage(version)
             return self._read.excel_error(version, locator)
 
+    def text_window(self, version: str, area: ExcelRange) -> bool:
+        with self._lock:
+            self._stage(version)
+            return self._read.text_window(version, area)
+
     def locator_exists(self, version: str, locator: Locator) -> bool:
         with self._lock:
             self._stage(version)
@@ -472,6 +477,10 @@ def _check_proof_sources(proof: ClauseProof, reader: OriginalReader, allowed_ver
                     return "locator_invalid"
             elif file_kind != "pdf" or locator["kind"] != "pdf_page" or not reader.text_at(version, locator):
                 return "visual_needs_image_or_text_page"
+            continue
+        if isinstance(source.locator, ExcelRange) and not source.excerpt:
+            if not reader.text_window(version, source.locator):
+                return "locator_not_in_original"
             continue
         try:
             original = reader.text_at(version, locator, verbatim=True)

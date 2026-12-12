@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from audit.checker_core import ProofChecker, verify_fact_answer_proof
-from audit.fact_questions import BooleanFactEvaluation, FactQuestion, fingerprint
+from audit.fact_questions import BooleanFactEvaluation, FactQuestion, fingerprint, shares_batch_answer
 from audit.proofs import ClauseProof, Violated
 from documents.location import location_label
 from psycopg.types.json import Jsonb
@@ -103,8 +103,7 @@ def _questions(findings, versions, *, results=None, answers=()):
     for key, entry in questions.items():
         if key in ambiguous:
             continue
-        # Only a batch text answer can speak for several files. Boolean proofs require their own original.
-        if entry["merge_scope"] == "batch" and entry["answer_type"] == "text":
+        if shares_batch_answer(entry):
             identity = entry["field"], entry["prompt"], frozenset(entry["clause_ids"])
             batches.setdefault(identity, []).append(entry)
         else:

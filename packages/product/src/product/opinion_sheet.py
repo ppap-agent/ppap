@@ -38,6 +38,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from audit.fact_questions import shares_batch_answer
 from documents.diagnostic_actions import SQE_ACTIONS, diagnostic_is_complete
 from documents.location import location_label
 
@@ -171,8 +172,8 @@ class _Item:
     part_files: list[str] = field(default_factory=list)
     # Files of a check merged from several files that have no place of their own in it: named bare in its location.
     named: list[str] = field(default_factory=list)
-    # An SQE question the checker marks as about the batch (its merge_scope is "batch"): one answer for every file.
-    batch: bool = False
+    # Only the same text field and frozen prompt can share an answer across originals.
+    batch_question: tuple[str, str] | None = None
 
     def add(self, attribute: str, values: Iterable) -> _Item:
         bucket = getattr(self, attribute)
@@ -433,17 +434,15 @@ def _customer_and_technical(round: _Round, owners: dict[tuple[str, str, str], _I
                 customer.append(row.add("locations", round.places(fid, sources)).add("sites", round.sites(sources)))
                 if not asking:
                     continue
-            # A question about the batch is a check of its own (asked once with every file asking it); the clause's
-            # other questions are one check of this file. Historical Schema v1 rows predate merge_scope and used batch:.
-            batch = [
-                (question, prompt)
-                for question, prompt in asking
-                if (question.get("merge_scope") == "batch" if ("merge_scope" in question or is_v2) else str(question.get("field", "")).startswith("batch:"))
-            ]
-            own = [pair for pair in asking if pair not in batch]
-            for part in [part for part in (batch, own) if part]:
-                row = round.item(fid, actions=[prompt for _question, prompt in part], bases=[basis])
-                row.batch = part is batch
+            # Keep each shared text question separate. All other questions concern this original.
+            parts: dict[tuple[str, str] | None, list[tuple[dict, str]]] = {}
+            for question, prompt in asking:
+                if not is_v2 and "merge_scope" not in question and str(question.get("field", "")).startswith("batch:"):
+                    question = {**question, "merge_scope": "batch"}
+                shared = (question["field"], question["prompt"]) if shares_batch_answer(question) else None
+                parts.setdefault(shared, []).append((question, prompt))
+            for shared, part in parts.items():
+                row = round.item(fid, actions=[prompt for _question, prompt in part], bases=[basis], batch_question=shared)
                 # A question says where to look: its own place, not every cell the checker read on the way.
                 asked = [question for question, _prompt in part if _place(question.get("locator"))]
                 sources = asked or [*check.get("evidence", ()), *questions]
@@ -478,15 +477,14 @@ def _same_across_files(round: _Round, items: list[_Item]) -> list[_Item]:
     cells). The same words on each file's own places are as many things as places, each counted; a check whose only
     words are the clause's fallback (``_Basis.check``) says nothing of its own and is never merged. Items of one file
     are never merged here: two places in one file are two things unless the checker says otherwise (its obligation
-    key). An SQE question the checker marks as about the batch (``merge_scope == "batch"``) is one question across the files asking it,
+    key). A shared text question is one question across the files asking it,
     wherever each puts it. A file of a merged item with no place of its own in it is named in its location (INV-04)."""
     kinds: dict[tuple, list[_Item]] = {}
     for item in items:
         fallback = item.actions == [basis.check() for basis in item.bases]
         places = tuple(sorted(dict.fromkeys(json.dumps([file, locator], ensure_ascii=False, sort_keys=True) for file, locator in item.sites)))
         if not item.missing and item.bases and item.fids and places and not fallback and _worded("".join(item.texts + item.actions)):
-            # A question the checker marks as about the batch is one question wherever each file puts it.
-            kinds.setdefault((tuple(sorted({basis.ref() for basis in item.bases})), tuple(item.texts), tuple(item.actions), () if item.batch else places), []).append(item)
+            kinds.setdefault((tuple(sorted({basis.ref() for basis in item.bases})), tuple(item.texts), tuple(item.actions), item.batch_question or places), []).append(item)
     gone: set[int] = set()
     for same in kinds.values():
         files = [fid for item in same for fid in item.fids]
@@ -496,7 +494,7 @@ def _same_across_files(round: _Round, items: list[_Item]) -> list[_Item]:
         for other in others:
             _absorb(kept, other, words=False)
             gone.add(id(other))
-        if kept.batch and (placed := [(file, locator) for file, locator in kept.sites if locator.get("kind") != "file_version"]):
+        if kept.batch_question and (placed := [(file, locator) for file, locator in kept.sites if locator.get("kind") != "file_version"]):
             # A file asking a batch question at the whole file has no place of its own in it beside files that do: it
             # is named, not shown as 「整份文件」.
             kept.sites = placed

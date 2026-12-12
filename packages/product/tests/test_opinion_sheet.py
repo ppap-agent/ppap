@@ -847,6 +847,33 @@ def test_a_batch_question_is_one_check_whatever_the_files_and_an_ng_check_keeps_
     assert len(items(sheet)) == 1
 
 
+def test_only_same_batch_text_field_shares_one_sqe_answer_across_originals():
+    kind = "测量系统分析评价"
+    ids = ("msa1", "msa2")
+    files = [file_row(fid, f"{fid}.xlsx", kind) for fid in ids]
+
+    def count(version, answer_type, *, fields=("feature-list", "feature-list")):
+        results = []
+        for fid, field in zip(ids, fields, strict=True):
+            question = {**cell(fid, "B2"), "field": field, "prompt": "核对清单", "answer_type": answer_type}
+            if version == "1":
+                question["field"] = "batch:" + field
+            else:
+                question["merge_scope"] = "batch"
+            results.append(result(fid, "MSA:6", "UNABLE", questions=[question]))
+        round = frozen([target(fid, kind, [("MSA:6", "须覆盖全部特殊特性")]) for fid in ids], results)
+        if version == "2":
+            for finding in round["findings"]:
+                semantic = finding["locator"]["semantic"]
+                semantic.update(diagnostic_schema_version="2", clause_proof={"fact_questions": semantic.pop("fact_questions")})
+        return len(opinion(round, files).sheet.checks)
+
+    for version in ("1", "2"):
+        assert count(version, "text") == 1
+        assert count(version, "boolean") == 2
+        assert count(version, "text", fields=("feature-list", "gauge-list")) == 2
+
+
 def test_a_batch_question_beside_a_files_own_question_is_asked_once_and_the_own_one_per_file():
     clause = [("SCL:2", "须填写四类栏")]
 

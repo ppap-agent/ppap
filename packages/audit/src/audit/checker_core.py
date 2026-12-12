@@ -512,6 +512,12 @@ class _ProofTextReader:
         original = self._structure(version)
         return resolve(original, locator).excel_error if original is not None and isinstance(locator, ExcelCell) else None
 
+    def text_window(self, version: str, area: ExcelRange) -> bool:
+        from audit.evidence import readable_text_window
+
+        original = self._structure(version)
+        return original is not None and original["source"]["format"] in {".xlsx", ".xlsm", ".xls"} and readable_text_window(original, area)
+
     def locator_exists(self, version: str, locator: Locator) -> bool:
         path = self._paths.get(version)
         if path is None:
@@ -887,6 +893,12 @@ class ProofChecker:
                     if not exists:
                         errors.append("locator_not_in_original")
                     continue
+                if isinstance(locator, ExcelRange) and not source.excerpt and source not in location_only:
+                    window = getattr(text_reader, "text_window", None)
+                    if window is not None:
+                        if not window(version, locator):
+                            errors.append("locator_not_in_original")
+                        continue
                 original = text_reader(version, locator)
                 if original is None:
                     if source in placeholders and callable(error_fn) and error_fn(version, locator) == source.excerpt:

@@ -26,7 +26,7 @@ from documents.excel import ExcelLoader, load_excel_workbook
 from documents.original import Original
 from documents.pdf.observations import graphic_inside, valid_pdf_bbox
 from documents.table.address import ref
-from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableReader, visual_region
+from documents.table.reader import visual_region
 from documents.word import (
     WordDocument,
     WordImageEvidence,
@@ -44,7 +44,7 @@ from audit.clauses import ClauseReadError, PreparedProof, UnreadableOriginal, qu
 from audit.contracts import AuditEvidence, AuditInput, EvidenceDiagnostic, EvidenceSource, GroupContextInput
 from audit.engine.checkers.date_utils import normalize_excel_date
 from audit.engine.runtime import get_runtime
-from audit.evidence import native_pdf_cells, resolve
+from audit.evidence import native_pdf_cells, readable_text_window, resolve
 from audit.kinds import PpapDocumentType
 from audit.models import ExcelCell, ExcelRange, FileSpan, Locator, PdfCell, PdfPage, WordCell, WordParagraph
 from audit.proofs import (
@@ -290,6 +290,7 @@ class CarrierWorkbook:
     docx_map: _DocxLocatorMap | None = None
     _formula_book: Workbook | None = field(default=None, init=False, repr=False)
     _owned_books: list[Workbook] = field(default_factory=list, init=False, repr=False)
+    _text_windows: dict[ExcelRange, bool] = field(default_factory=dict, init=False, repr=False)
 
     @property
     def file_version_id(self) -> str:
@@ -732,19 +733,12 @@ class CarrierWorkbook:
         return tuple(translated_rows_list), translated_headers, translated_scope
 
     def readable_region(self, source: EvidenceSource) -> bool:
-        locator = source.locator
-        if not isinstance(locator, ExcelRange):
+        area = source.locator
+        if not isinstance(area, ExcelRange):
             return False
-        table = next((t for t in self.doc.snapshot["tables"] if t["id"] == locator.sheet), None)
-        if table is None:
-            return False
-        first_row, first_col = _coord_to_row_col(locator.start)
-        last_row, last_col = _coord_to_row_col(locator.end)
-        try:
-            reader = TableReader(table, EvidenceBudget())
-            return all(reader.cell(row, col)["state"] == "known" for row in range(first_row, last_row + 1) for col in range(first_col, last_col + 1))
-        except EvidenceLimitError:
-            return False
+        if area not in self._text_windows:
+            self._text_windows[area] = readable_text_window(self.doc.snapshot, area)
+        return self._text_windows[area]
 
     def required_table(
         self,

@@ -8,7 +8,7 @@ from typing import Any
 
 from documents.pdf.observations import valid_pdf_bbox
 from documents.table.address import col_number, ref
-from documents.table.reader import EvidenceBudget, TableReader, displayed_excel_error, effective
+from documents.table.reader import EvidenceBudget, EvidenceLimitError, TableReader, displayed_excel_error, effective
 
 from .models import ExcelCell, ExcelRange, Locator, PdfBlock, PdfCell, WordCell, WordParagraph
 
@@ -50,6 +50,32 @@ def _table(snapshot: dict[str, Any], name: str) -> dict[str, Any]:
     if len(matches) != 1:
         raise ValueError("Evidence table missing or duplicated")
     return dict(matches[0])
+
+
+def readable_text_window(snapshot: dict[str, Any], area: ExcelRange) -> bool:
+    """A search of native labels covers cell text. A floating picture is not a cell value.
+
+    Keep visual uncertainty for individual cells and visual claims. Do not treat
+    an image-only window, a failed formula or a truncated search as a read table.
+    """
+    try:
+        table = _table(snapshot, area.sheet)
+        r1, c1 = _address(area.start)
+        r2, c2 = _address(area.end)
+        reader = TableReader(table, EvidenceBudget())
+        has_text = has_picture = False
+        for row in range(r1, r2 + 1):
+            for col in range(c1, c2 + 1):
+                cell = reader.cell(row, col)
+                if cell["state"] == "unknown_visual_evidence":
+                    has_picture = True
+                elif cell["state"] != "known":
+                    return False
+                elif str(cell.get("value") or "").strip():
+                    has_text = True
+        return has_text or not has_picture
+    except (ValueError, EvidenceLimitError):
+        return False
 
 
 def cell_locator(source_format: str, table: str, row: int, column: int) -> ExcelCell | WordCell | PdfCell:
