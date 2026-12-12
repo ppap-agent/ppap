@@ -1742,6 +1742,14 @@ def _annual(text: str) -> bool:
     return any(mark in folded for mark in ANNUAL)
 
 
+def _yearly_period(text: str) -> bool:
+    """A bilingual frequency is decisive only when every printed line states an annual period."""
+    lines = [_fold(line) for line in text.splitlines() if line.strip()]
+    count = r"(?:[一二两三四]|[1-9][0-9]*)"
+    pattern = rf"(?:每年|年度|yearly)(?:{count}次)?|{count}次?/每?年|(?:once/)?(?:everyyear|eachyear)|once/(?:yr|year)"
+    return bool(lines) and all(re.fullmatch(pattern, line) for line in lines)
+
+
 def _audit_item(fields: dict[str, str]) -> AuditItem | None:
     """A product audit row whose own words settle its kind; None leaves it to the bounded reader.
 
@@ -1863,8 +1871,7 @@ def _check_10(read: PlanFacts) -> ClauseProof:
                 # A bare period applies to the named test. In prose it may instead describe
                 # equipment calibration, another test or a negation. Read that field in context.
                 period_cells = {role: cell for role, cell in analysis.items() if role == "CP频率" or _annual(cell[0]) or "12个月" in _fold(cell[0])}
-                bare_yearly = any(re.fullmatch(r"(?:每年|年度|yearly)(?:[一二两三四0-9]+次)?|[一二两三四0-9]+次?/每?年", _fold(cell[0])) for cell in period_cells.values())
-                if not bare_yearly:
+                if not any(_yearly_period(cell[0]) for cell in period_cells.values()):
                     frequency = analysis["CP频率"][0] if "CP频率" in analysis else ""
                     if any(role != "CP频率" for role in period_cells):
                         open_rows.append((i, row, {**named, **analysis}))

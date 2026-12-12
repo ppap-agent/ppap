@@ -206,9 +206,9 @@ def run_batches(revision: str, names: list[str], shard: tuple[int, int], out: Pa
     guest_reviews: dict[str, Any] = {}
     merge_reviews = deep_review.merge_reviews
 
-    def merging(snapshot, result, raw, reader):
+    def merging(snapshot, result, raw, reader, **options):
         guest_reviews["raw"] = raw
-        return merge_reviews(snapshot, result, raw, reader)
+        return merge_reviews(snapshot, result, raw, reader, **options)
 
     observing.setattr(deep_review, "merge_reviews", merging)
 

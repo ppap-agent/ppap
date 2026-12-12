@@ -330,7 +330,18 @@ def cells_of(item):
     return {getattr(source.locator, "cell", None) for source in item.evidence.sources} if item.evidence else set()
 
 
-@pytest.mark.parametrize(("period", "expected", "read"), [("每年", "PASS", False), ("每批", "UNABLE", False), ("1次/12个月", "PASS", True), ("每十年", "UNABLE", True)])
+@pytest.mark.parametrize(
+    ("period", "expected", "read"),
+    [
+        ("每年", "PASS", False),
+        ("1次/每年\nOnce/Every year", "PASS", False),
+        ("每年\nEvery two years", "UNABLE", True),
+        ("0次/年", "UNABLE", True),
+        ("每批", "UNABLE", False),
+        ("1次/12个月", "PASS", True),
+        ("每十年", "UNABLE", True),
+    ],
+)
 def test_annual_modifier_and_method_are_one_row_not_one_string(tmp_path, monkeypatch, period, expected, read):
     # The row's own frequency settles a written yearly or per-batch period; only another wording goes to the bounded
     # reader, injected here with facts, not a verdict.
