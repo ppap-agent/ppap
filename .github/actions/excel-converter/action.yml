@@ -19,8 +19,14 @@ runs:
         if compgen -G "$debs/*.deb" >/dev/null; then
           sudo cp "$debs"/*.deb /var/cache/apt/archives/
         fi
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends libreoffice-calc libreoffice-writer libreoffice-impress fonts-noto-cjk
+        # The converter only needs Ubuntu packages. Other runner feeds can fail independently.
+        sources=$(mktemp -d)
+        for source in /etc/apt/sources.list.d/ubuntu.{list,sources}; do
+          if [[ -f "$source" ]]; then cp "$source" "$sources/"; fi
+        done
+        apt=(sudo apt-get -o "Dir::Etc::sourceparts=$sources")
+        "${apt[@]}" update
+        "${apt[@]}" install -y --no-install-recommends libreoffice-calc libreoffice-writer libreoffice-impress fonts-noto-cjk
         cp /var/cache/apt/archives/*.deb "$debs"/ 2>/dev/null || true
         cc -O2 -Wall -Wextra -Werror packages/documents/native/legacy_doc_sandbox.c \
           -o "$RUNNER_TEMP/ppap-local-converter-sandbox"
