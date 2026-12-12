@@ -321,6 +321,18 @@ export default function Confirm({ at, item, node, summary, behind, reload, onNot
   // While an item is being added on a computer, the control keeps room for the list of fields to open in.
   const roomy = at !== 'full' && draft.added.length > 0 && fields.length > 0;
   const body = <div className={`ppap-review-body${roomy ? ' ppap-review-adding' : ''}`}>
+    {got.input_files && <Collapse>
+      <Collapse.Panel itemKey="inputs" header="本轮文件">
+        <div>
+          <Text strong>已审核</Text>
+          <ul>{got.input_files.audited.map((name, i) => <li key={i}>{name}</li>)}</ul>
+          {got.input_files.references.length > 0 && <>
+            <Text strong>仅用于比对</Text>
+            <ul>{got.input_files.references.map((name, i) => <li key={i}>{name}</li>)}</ul>
+          </>}
+        </div>
+      </Collapse.Panel>
+    </Collapse>}
     {unaudited}
     {earlier}
     {items}

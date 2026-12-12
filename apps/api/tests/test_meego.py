@@ -2395,7 +2395,7 @@ def test_rejecting_rolls_the_handin_node_back_clears_the_conclusion_and_returns_
         shown = space.review()
         assert shown.status_code == 200 and shown.headers["Cache-Control"] == "private, no-store"
         view = shown.json()
-        assert set(view) == {"round", "node_began_at", "overview", "unaudited_fields", "items", "previous_rejected", "form", "review", "stale"}
+        assert set(view) == {"round", "node_began_at", "overview", "input_files", "unaudited_fields", "items", "previous_rejected", "form", "review", "stale"}
         assert view["round"] == {"id": round_id, "number": 1, "conclusion": "待审核", "released": False} and view["overview"] == {"audited": 1, "pending": 2}
         assert (view["unaudited_fields"], view["previous_rejected"], view["review"], view["stale"]) == ([], [], None, False)
         first, second = view["items"]
@@ -3282,7 +3282,7 @@ def test_the_sqe_can_return_verified_changed_files_without_reading_the_missing_s
         space.write_all()
         assert space.handed()["voided"] == "materials"
         read = space.review().json()
-        assert read["stale"] and read["round"] == {"id": round_id} and read["items"] == [] and "overview" not in read
+        assert read["stale"] and read["round"] == {"id": round_id} and read["items"] == [] and "overview" not in read and "input_files" not in read
         refused = space.confirm(items=[])
         assert (refused.status_code, refused.json()["error"]) == (409, "review_materials_changed")
         returned = space.confirm(note="请重新递交当前资料。")
@@ -3832,6 +3832,8 @@ def test_each_file_is_audited_as_the_type_of_the_field_it_sits_in_and_unbound_fi
         # the field an earlier version read from among them. PPAP's own are not listed.
         view = space.review().json()
         assert view["overview"] == {"audited": 2, "pending": 2}
+        assert sorted(view["input_files"]["audited"]) == ["IMG_0001.png", "供应商资料-终版.xlsx"]
+        assert view["input_files"]["references"] == ["A-100.xlsx"]
         assert [(item["document"], item["file"], item["field_name"]) for item in view["items"]] == [("控制计划", "供应商资料-终版.xlsx", "控制计划"), ("生产件样品照片", "IMG_0001.png", "样品照片")]
         assert view["unaudited_fields"] == [{"name": "PPAP 资料", "count": 1}, {"name": "会议纪要", "count": 2}]
         assert [field["field_key"] for field in view["form"]["fields"]] == ["field_files", "field_photo", "field_drawing"]

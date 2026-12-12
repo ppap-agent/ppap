@@ -45,6 +45,18 @@ def _one(conn, query: str, params: tuple) -> dict | None:
         return cur.fetchone()
 
 
+def input_files(conn, tenant_id: str, round_id: str) -> dict[str, list[str]]:
+    """Only the names and roles of the frozen files, after the route has checked the reviewer's access."""
+    rows = conn.execute(
+        """SELECT i.role, f.original_filename FROM product.round_inputs i
+           JOIN product.file_versions f ON f.id = i.file_version_id
+           JOIN product.audit_rounds r ON r.id = i.round_id
+           WHERE r.tenant_id = %s AND r.id = %s ORDER BY f.original_filename, f.id""",
+        (tenant_id, round_id),
+    ).fetchall()
+    return {"audited": [name for role, name in rows if role == "target"], "references": [name for role, name in rows if role == "reference"]}
+
+
 def read(conn, tenant_id: str, round_id: str, *, lock: bool = False) -> dict | None:
     """The review of a round, or None when it has none: ``id`` (the request that gave it), ``round_id``,
     ``object_ref``, ``node_key`` (the reviewer's node), ``reviewer_user_id``, ``reviewer_key``, ``decision``,

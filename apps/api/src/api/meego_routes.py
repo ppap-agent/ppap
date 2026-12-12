@@ -1198,12 +1198,16 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             )
         own_list = view["chosen"].get("list_field_key")
         # The files the round audited: one left out of it (the same content twice in a field) is not counted.
-        audited = sum(entry["role"] == "target" for entry in (store.get_round(view["handed"]["round_id"]) or {}).get("inputs") or ())
+        with store._conn() as conn:
+            inputs = meego_reviews.input_files(conn, seen.principal.tenant_id, view["handed"]["round_id"])
+        if not inputs["audited"]:
+            return refuse("review_not_open", 409, SAID["review_not_open"])
         return JSONResponse(
             {
                 "round": {"id": view["handed"]["round_id"], "number": view["number"], "conclusion": CONCLUSION_LABELS.get(view["found"]["conclusion"]), "released": view["released"]},
                 "node_began_at": visit,
-                "overview": {"audited": audited, "pending": len(view["items"])},
+                "overview": {"audited": len(inputs["audited"]), "pending": len(view["items"])},
+                **({} if view["stale"] else {"input_files": inputs}),
                 # Attachment fields holding files that no rule was bound to; the list PPAP itself uploads is not one.
                 "unaudited_fields": [{"name": other["name"], "count": other["count"]} for other in seen.listed["others"] if other["field_key"] != own_list],
                 "items": view["items"],

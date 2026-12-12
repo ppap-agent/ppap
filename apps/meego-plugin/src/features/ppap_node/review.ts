@@ -30,6 +30,7 @@ export type Outcome = { decision: Stance | null; state: ReviewState; reason: { c
 export type ReviewRead = {
   node_began_at: string | null;
   /** Fields with files PPAP has no rules for: theirs to look at. */
+  input_files?: { audited: string[]; references: string[] };
   unaudited_fields: { name: string; count: number }[];
   items: ReviewItem[];
   /** What this reviewer sent back last time, as written then; nothing says whether it was fixed. */
