@@ -20,7 +20,7 @@ from audit.checker_lib.uaes.resources.order_spec import (
     PageInventory,
     SignatureSlot,
 )
-from audit.checker_lib.uaes.visual import read_visual_fields
+from audit.checker_lib.uaes.visual import controlled_label, read_visual_fields
 from audit.clauses import ClauseReadError, UnreadableOriginal
 from audit.contracts import AuditEvidence, AuditInput, EvidenceSource
 from audit.engine.rule_engine.context import ReadAbort
@@ -31,14 +31,6 @@ from audit.tools.visual import VisualFactsUnavailable, is_present, transcribe
 
 def label_text(label: str) -> str:
     return "".join(label.casefold().split())
-
-
-def _controlled(label: str) -> bool:
-    """The label must support, not contradict, the reported kind of stamp."""
-    label = label.replace("-", "")
-    if any(t in label for t in ("非受控", "不受控", "未受控", "uncontrolled", "notcontrolled", "noncontrolled")):
-        return False
-    return any(t in label for t in ("受控", "controlled", "encontrol"))
 
 
 def located(page, values: list[float]):
@@ -261,7 +253,7 @@ def _page_signatures(path: Path, witness) -> MarkInventory:
                             continue
                     elif (
                         state != "visible"
-                        or (kind == "controlled_stamp" and not _controlled(label))
+                        or (kind == "controlled_stamp" and not controlled_label(obj.label))
                         or (kind == "contract_seal" and not (any(t in label for t in SIGNER_LABELS["supplier_slot"]) and any(t in label for t in ("合同", "contract"))))
                     ):
                         doubt[1] = True

@@ -594,7 +594,7 @@ def test_unseen_imprint_is_not_a_closed_page_search(tmp_path, monkeypatch):
 
     def run():
         responses = iter(receipts)
-        monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: dict(fully_examined=next(responses), seal_present=False, controlled_stamp=False, bbox=[])))
+        monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: dict(fully_examined=next(responses), seal_present=False, controlled_stamp=False, bbox=[]))
         return require_imprint(path)
 
     open_result = run()
@@ -617,7 +617,7 @@ def test_illegible_imprint_cites_only_the_page_it_was_seen_on(tmp_path, monkeypa
             dict(seal_present=True, legible=False, text=""),
         )
     )
-    monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: next(readings)))
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: next(readings))
     (imprint,) = points(require_imprint(path))
     assert imprint.observation == "有疑似印章，但章内文字或受控标识看不清"
     assert {s["page"] for s in locs(imprint)} == {2}
@@ -819,7 +819,7 @@ def test_flow_nodes_unanchored_text_box_keeps_the_drawing_layer_unclaimed(tmp_pa
             return document.tobytes()
 
     monkeypatch.setattr("documents.excel.visual.render_xlsx_pdf", page)
-    monkeypatch.setattr("audit.checker_lib.uaes.process_flow.Chart.transcribe", staticmethod(lambda *_: {"box": None, "fully_examined": True}))
+    monkeypatch.setattr("audit.engine.checkers.ocr_visual_facts.request_ocr_visual_facts", lambda **_: {"box": None, "fully_examined": True})
     result = cover_groups(path)
     assert result.status == "UNABLE" and not any(isinstance(p, ScopeDefect) for p in result.proof.proof_points())
     assert [point.point_id for point in gaps(result)] == ["node-annotations"]
@@ -959,7 +959,7 @@ class _PageRead:
         yield from self._pages()
 
 
-def test_flow_page_symbols_stop_reading_after_a_proved_unmarked_operation():
+def test_flow_page_symbols_keep_every_unmarked_operation_across_pages():
     from audit.checkers.uaes.U16.checker import compare_page_observations
 
     def pages():
@@ -970,14 +970,15 @@ def test_flow_page_symbols_stop_reading_after_a_proved_unmarked_operation():
         for op in page.operations:
             op._site = evidence_source("v1", {"kind": "pdf_page", "page": 1}, op.quote)
         yield page, "第1页"
-        raise AssertionError("a proved failure needs no further page transcribed")
+        later = _symbol_page(("30", "包装", [], "plain_text"))
+        later.operations[0]._site = evidence_source("v1", {"kind": "pdf_page", "page": 2}, later.operations[0].quote)
+        yield later, "第2页"
 
     result = compare_page_observations(_PageRead(pages))
-    assert result.status == "NG" and gaps(result)
-    # A later page may name a controlled standard: after the stop "本图自定" is not said.
-    assert "本图自定" not in result.derive_reason()
-    # The two operation observations share a page locator and still keep distinct identities.
-    assert len({p.point_id for p in points(result)}) == 2
+    assert result.status == "NG"
+    defects = [point for point in points(result) if isinstance(point, ScopeDefect)]
+    assert len({point.point_id for point in defects}) == 3
+    assert sorted(point.sources[0].locator.page for point in defects) == [1, 1, 2]
     rule = next(row for row in preset_rule("UAES", "U16").clauses if row.id == "PFD:2")
     verified = ProofChecker.verify_clause_proof(result, target_version="v1", allowed_versions={"v1"}, rule_text=rule.text)
     assert verified.ok, verified.errors
