@@ -522,6 +522,7 @@ def plan(store, tenant_id: str, round_id: str, preferred: str | None = None) -> 
         reader = submitter_of(conn, head)
         bound = bound_of(type_fields(conn, tenant_id, head["plugin_id"], head["meego_tenant_key"], head["project_key"], head["work_item_type_key"]))
         return {
+            "submission_id": str(head["id"]),
             "task_id": str(head["draft_id"]),
             "plugin_id": head["plugin_id"],
             "meego_tenant_key": head["meego_tenant_key"],

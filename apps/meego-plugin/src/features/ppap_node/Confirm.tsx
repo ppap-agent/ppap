@@ -29,6 +29,7 @@ type Line = Pick<View, 'tag' | 'text' | 'tone' | 'spinning'>;
 const more = (rows: number) => ({ rows, expandable: true, collapsible: true, expandText: '展开', collapseText: '收起' });
 const STALE = '递交之后文件改过，这一轮的结论已作废。只能不认可，把资料退回给供应商重新提交。';
 const UNSETTLED = '尚未核实签字结果。再次确认只会提交原决定。';
+const SCOPE_CHANGED = '评审范围或要求已变化，请核对未审资料和当前要求后重新决定。';
 
 /** One item's three stances, none chosen at first, and the sentence a reservation or a rejection goes with. */
 function StanceInput({ name, choice, disabled, onChange }: { name: string; choice: Choice | undefined; disabled: boolean; onChange: (change: Partial<Choice>) => void }) {
@@ -59,6 +60,7 @@ function changedContext(previous: ReviewRead, current: ReviewRead) {
   if (previous.round.id !== current.round.id) return '轮次已变，请查看当前资料后再决定。';
   if (previous.node_began_at !== current.node_began_at) return '评审节点已变化，请核对当前资料后重新决定。';
   if (previous.stale !== current.stale) return '资料已变，请查看当前资料后再决定。';
+  if ((!current.review || current.review.state === 'failed') && previous.review_scope !== current.review_scope) return SCOPE_CHANGED;
   return '';
 }
 
@@ -150,6 +152,7 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
   async function send(again: boolean) {
     if (busy) return;
     const body = unresolved ?? { request_id: newId(), expected_round_id: got.round.id, ...(node ? { node_id: node } : {}),
+      ...(!again && !stale && got.review_scope ? { expected_review_scope: got.review_scope } : {}),
       ...(again ? {} : { expected_node_began_at: got.node_began_at, ...payload(keys, draft, form, stale) }) };
     setBusy(true);
     setNotice('');
@@ -176,11 +179,11 @@ export default function Confirm({ at, item, node, summary, behind, reload, befor
       const code = error instanceof PpapError ? error.code : '';
       if (code === 'review_not_owner') return leave.current.onNotOwner();
       if (lostAccess(error)) return leave.current.onRefused(say(error), evidenceUnavailable(error));
-      toast('error', say(error));
+      if (code !== 'review_scope_changed') toast('error', say(error));
       // What the form was filled in against is no longer so: read it again and start over.
-      if (code === 'decision_round_changed' || code === 'review_visit_changed' || code === 'review_items_changed' || code === 'review_materials_changed' || code === 'review_not_open') {
-        if (code === 'review_visit_changed') {
-          setNotice('评审节点已变化，请核对当前资料后重新决定。');
+      if (code === 'decision_round_changed' || code === 'review_visit_changed' || code === 'review_scope_changed' || code === 'review_items_changed' || code === 'review_materials_changed' || code === 'review_not_open') {
+        if (code === 'review_visit_changed' || code === 'review_scope_changed') {
+          setNotice(code === 'review_scope_changed' ? SCOPE_CHANGED : '评审节点已变化，请核对当前资料后重新决定。');
           setDraft(emptyDraft());
           setScreen({ kind: 'reading' });
         }

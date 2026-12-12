@@ -29,6 +29,7 @@ export type ReviewState = 'writing' | 'node_pending' | 'awaiting_node' | 'signat
 export type Outcome = { decision: Stance | null; state: ReviewState; reason: { code: string; message: string | null } | null };
 export type ReviewRead = {
   node_began_at: string | null;
+  review_scope?: string;
   /** Fields with files PPAP has no rules for: theirs to look at. */
   input_files?: { audited: string[]; references: string[] };
   unaudited_fields: { name: string; count: number }[];

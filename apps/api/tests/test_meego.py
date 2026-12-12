@@ -287,6 +287,7 @@ class FieldDefinitionHost(FakeMeego):
         # Work item 42's status (获取工作项详情 work_item_status) and its node flow (获取工作流详情 workflow_nodes).
         self.status: dict = {"state_key": "started", "is_archived_state": False}
         self.template = {"template_id": 700, "version": 1}
+        self.required: dict[str, dict] = {}
         self.nodes: list[dict] = [{"id": "node_ppap", "state_key": "ppap_review", "status": 2}]
         # How its nodes connect; None when the answer carries no connections.
         self.connections: list[dict] | None = []
@@ -435,6 +436,10 @@ class FieldDefinitionHost(FakeMeego):
             unseen = self.hidden.get(request.headers.get("X-User-Key") or "", set())
             fields = [field for field in fields if field["field_key"] not in unseen]
             return httpx.Response(200, json={"err_code": 0, "data": [{"id": 42, "name": "PPAP 交付", "fields": fields, "work_item_status": self.status}]})
+        if path == "/open_api/work_item/transition_required_info/get":
+            assert request.headers["X-User-Key"] in {self.user_key, *self.others}
+            assert (body["project_key"], body["work_item_type_key"], body["work_item_id"]) == ("A", "story", 42)
+            return httpx.Response(200, json={"err_code": 0, "data": self.required.get(body["state_key"], {})})
         if path == "/open_api/A/work_item/story/42/workflow/query":
             # Read as the person, for node flows (/b/helpcenter/1p8d7djs/5hcmcl04).
             assert request.headers["X-User-Key"] in {self.user_key, *self.others} and body == {"flow_type": 0}
@@ -1852,6 +1857,8 @@ class HandoverSpace(WrittenSpace):
         self.acting(self.sqe_key)
         payload = {"request_id": request_id or str(uuid.uuid4()), "node_id": "node_review", "expected_round_id": (self.handed() or {}).get("round_id")}
         payload["expected_node_began_at"] = self.host.node("sqe_review")["actual_begin_time"]
+        if ("items" in body or "added" in body) and "expected_review_scope" not in body:
+            payload["expected_review_scope"] = self.review().json().get("review_scope")
         return self.client.post(ITEM + "/review", json={**payload, **body}, headers=self.sqe)
 
     def release(self, headers: dict, who: str, **body):
@@ -2408,6 +2415,77 @@ def test_what_is_left_of_a_rejection_is_carried_on_by_the_server_as_the_reviewer
         assert (kept["steps"]["fields"]["state"], kept["steps"]["comment"]["state"]) == ("refused", "written")
         assert (len(host.comments), len(host.node_calls)) == (before[0] + 1, before[1])
         assert space.job(second, meego_writebacks.REVIEW)[0] == "succeeded"
+
+
+def test_required_attachment_is_checked_before_preparing_and_again_before_charging(auth_store_factory, monkeypatch):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        host.definitions.append({"field_key": "field_extra", "field_alias": "", "field_type_key": "multi_file", "field_name": "工程更改附件"})
+        space.configure(
+            [
+                {"field_key": "field_files", "type_code": CONTROL_PLAN, "reference": False},
+                {"field_key": "field_extra", "type_code": MATERIAL, "reference": False},
+            ]
+        )
+        required = {"class": "field", "key": "field_extra", "field_type_key": "multi-file", "finished": False, "not_finished_owner": [space.supplier_key]}
+        host.required["handin"] = host.required["parallel"] = {"form_items": [required]}
+        before = space.charged()
+        request = str(uuid.uuid4())
+        response = space.submit(space.supplier, request, "node_handin")
+        assert response.status_code == 409 and "工程更改附件" in response.json()["message"]
+        assert space.submission(request) is None and not space.downloaded and space.charged() == before
+
+        host.required["handin"] = {"form_items": []}
+        assert space.submit(space.supplier, request, "node_handin").status_code == 202
+        host.required["handin"] = {"form_items": [required]}
+        space.prepare()
+        assert space.submission(request)[:2] == ("blocked", "required_attachments")
+        assert space.charged() == before and not host.node_calls
+
+        host.required["handin"] = {"form_items": [{**required, "not_finished_owner": [space.sqe_key]}]}
+        again = str(uuid.uuid4())
+        assert space.submit(space.supplier, again, "node_handin").status_code == 202
+        space.prepare()
+        rounds, usage = space.charged()
+        assert space.submission(again)[0] == "accepted" and rounds == 1 and len(usage) == 1
+
+
+@pytest.mark.parametrize("change", ["reopen", "reassign", "disconnect", "finish", "version", "outage", "recovered"])
+def test_approval_checks_the_visit_again_and_cannot_strand_a_waiting_submission(auth_store_factory, monkeypatch, change):
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        space.acting(space.admin_key)
+        plan = space.client.get(APPROVALS, headers=space.admin).json()
+        for approval in plan["approvals"]:
+            assert space.client.delete(APPROVALS + "/" + approval["id"], headers=space.admin).status_code == 204
+        request = str(uuid.uuid4())
+        assert space.submit(space.supplier, request, "node_handin").status_code == 202
+        space.prepare()
+        assert space.submission(request)[0] == "waiting"
+        charged = space.charged()
+        node = space.host.node("handin")
+        if change == "reopen":
+            node["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
+        elif change == "reassign":
+            node["owners"] = [space.sqe_key]
+        elif change == "disconnect":
+            space.host.connections = []
+        elif change == "finish":
+            node["status"] = 3
+        elif change == "version":
+            space.host.template["version"] += 1
+        else:
+            space.unreachable.add("/workflow/query")
+        space.approve()
+        if change == "recovered":
+            assert space.submission(request)[0] == "waiting" and space.charged() == charged
+            space.unreachable.clear()
+            space.prepare()
+            assert space.submission(request)[0] == "accepted" and space.charged()[0] == 1
+            return
+        space.prepare()
+        reason = "meego_unavailable" if change == "outage" else "submission_changed"
+        assert space.submission(request)[:2] == ("blocked", reason)
+        assert space.charged() == charged and not space.host.node_calls
 
 
 def test_a_registered_flow_cannot_fall_back_to_a_paid_submission_without_node_context(auth_store_factory, monkeypatch):

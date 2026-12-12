@@ -64,6 +64,7 @@ REASONS = {
     "no_bound_fields": "空间管理员还没有选定从哪些栏读文件，请联系空间管理员。",
     "audit_fields_unavailable": "有用于预审的附件栏当前不可用，请联系空间管理员核对「客户与对照表」后再提交。",
     "submission_changed": "递交状态或资料已有变化。这次操作没有执行，请核对最新状态后再决定。",
+    "required_attachments": "飞书项目显示本节点还有必填附件未齐。本次未开始审核，未计点。",
     "meego_evidence_unavailable": "当前账号无法核对这份意见所依据的全部资料。",
     "materials_empty": "要审的栏里还没有文件，请先上传文件。",
     "work_item_audit_in_progress": "这个工作项正在审核，请等结果出来后再提交。",
@@ -247,6 +248,8 @@ def _checked_settings(settings: object, catalog: Sequence[Mapping]) -> tuple[str
             raise SettingsRefused("field_type_mismatch", _GONE)
         if known[field_key].get("type") not in kinds:
             raise SettingsRefused("field_type_mismatch", f"「{name(field_key)}」的类型不对：{purpose}要选{kind_name}。")
+    if review["approval_field_key"] and review["approval_field_key"] == review["category_field_key"]:
+        raise SettingsRefused("field_bound_twice", "认可状态和条件认可分类需要各用一个栏，请另选或清空其中一项。")
     options = [review[key] for key in _OPTIONS if review[key]]
     if options:
         approval = review["approval_field_key"]
@@ -302,6 +305,13 @@ def _job_id(submission_id: str) -> str:
     return str(uuid.uuid5(uuid.UUID(submission_id), KIND))
 
 
+def submission_visit(product, submission_id: str) -> dict | None:
+    """Both immediate acceptance and approval after a wait consult the same original click."""
+    with product._conn() as conn:
+        job = conn.execute("SELECT payload->'visit' FROM engine.jobs WHERE id = %s AND kind = %s", (_job_id(submission_id), KIND)).fetchone()
+    return job[0] if job else None
+
+
 def public(conn, product, row: dict, visible: set[tuple[str, str]]) -> dict:
     reason = row["reason_code"]
     if reason and not sources_visible(row["materials"], visible):
@@ -338,6 +348,7 @@ def submit(
     settings: dict,
     work_item_name: str,
     node_key: str | None,
+    visit: dict | None,
     files: Sequence[Mapping],
     expected_round_id: str | None,
     visible: set[tuple[str, str]],
@@ -388,7 +399,7 @@ def submit(
         conn.execute(
             """INSERT INTO engine.jobs (id, tenant_id, kind, payload, status, result)
                VALUES (%s, %s, %s, %s, 'queued', '{"state":"queued","reason":null}'::jsonb)""",
-            (_job_id(request_id), submitter.tenant_id, KIND, Jsonb({"submission_id": request_id})),
+            (_job_id(request_id), submitter.tenant_id, KIND, Jsonb({"submission_id": request_id, "visit": visit})),
         )
         return public(conn, product, _row(conn, request_id) or {}, visible), True
 

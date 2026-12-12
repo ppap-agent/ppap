@@ -40,7 +40,7 @@ from product import meego_review
 from product.feishu_usage import AUDIT_COST_PER_FILE
 from product.identity import Principal, Session
 from product.logs import emit
-from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, personal_signature, review_target, same_node_visit, work_item
+from product.meego import MeegoClient, MeegoError, WorkItemRef, _safe_segment, node_time, personal_signature, review_target, same_node_visit, work_item
 from product.meego import node as flow_node
 from product.meego_configuration import REFERENCE_KINDS, REVIEW_FIELDS, MeegoConfiguration, catalog, suggest
 from product.meego_feedback import attachment_notes
@@ -77,7 +77,7 @@ from product.store.meego import MeegoStore
 from product.store.meego_approvals import SUGGESTED_MAX_POINTS, MeegoApprovals, Space, in_flight
 from product.store.store import _as_uuid
 
-from api.meego_submit import SubmissionPreparer
+from api.meego_submit import SubmissionPreparer, current_visit
 from api.signing import signing
 
 # A Feishu Project host session is good for these routes only.
@@ -282,6 +282,13 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return refuse("meego_space_admin_required", 403)
             return meego_failure(exc)
         customers = submissions.offered_customers()
+        paths = {
+            "precheck" if path.precheck else "direct"
+            for registered in registered_spaces(plugin)
+            if (registered.meego_tenant_key, registered.project_key) == (user.tenant_key, project)
+            for path in registered.review_paths
+            if path.work_item_type_key == result["work_item_type_key"]
+        }
         return JSONResponse(
             {
                 "space": {"name": result["project_name"], **({"allowance": approvals.space_allowance(admin, space)} if kind else {})},
@@ -296,6 +303,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 "settings": saved,
                 # The types settings were chosen for, so the page opens on one of them.
                 "configured_types": submissions.configured_types(store, space),
+                "review_paths": sorted(paths),
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -793,14 +801,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
     def submission_basis(seen: Seen, found: dict, node_id: str | None) -> str:
         # The same number of files may be a different selection. Use host identities and the audited type,
         # independent of display order. This comparison supplements the live permission and workflow checks.
-        began = (found["me"] or {}).get("began_at")
         basis = [
             seen.item.object_ref(),
             seen.user_key,
             node_id,
-            (found["me"] or {}).get("key"),
-            (found.get("flow") or {}).get("review_binding"),
-            began.astimezone(timezone.utc).isoformat() if began else None,
+            current_visit(found["flow"], found["me"], seen.user_key),
             (seen.settings or {}).get("customer"),
             (found["round"] or {}).get("id"),
             (found["submission"] or {}).get("request_id"),
@@ -1040,6 +1045,18 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return hand_in(seen, found, request_id)
         # The node it is asked from, by its state key: what node operations take. Not told, the round names none.
         node_key = found["me"]["key"] if found["me"] else None
+        if found["me"]:
+            try:
+                missing = seen.client.missing_attachments(seen.user_key, item, found["me"], seen.listed, seen.settings["review_fields"].get("list_field_key"))
+            except MeegoError as exc:
+                if exc.code in ASK_AGAIN or exc.code == "meego_work_item_failed":
+                    return refuse("meego_unreadable", 502, "暂时无法核对原生必填项，请稍后再提交。本次未计点。")
+                return meego_failure(exc)
+            if missing:
+                names = "、".join(f"「{name}」" for name in missing if name)
+                if not names:
+                    return refuse("required_attachments", 409, submissions.reason_for("required_attachments"))
+                return refuse("required_attachments", 409, f"请补齐{names}后提交。本次未开始审核，未计点。")
         try:
             submission, created = submissions.submit(
                 store,
@@ -1051,6 +1068,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 seen.settings,
                 seen.listed["name"],
                 node_key,
+                current_visit(found["flow"], found["me"], seen.user_key),
                 seen.listed["files"],
                 (found["round"] or {}).get("id"),
                 seen.listed["visible_sources"],
@@ -1264,7 +1282,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 "round": {"id": view["handed"]["round_id"], "number": view["number"], "conclusion": CONCLUSION_LABELS.get(view["found"]["conclusion"]), "released": view["released"]},
                 "node_began_at": visit,
                 "overview": {"audited": len(inputs["audited"]), "pending": len(view["items"])},
-                **({} if view["stale"] else {"input_files": inputs}),
+                **({} if view["stale"] else {"input_files": inputs, "review_scope": meego_review.review_scope(seen.listed, view)}),
                 # Attachment fields holding files that no rule was bound to; the list PPAP itself uploads is not one.
                 "unaudited_fields": [{"name": other["name"], "count": other["count"]} for other in seen.listed["others"] if other["field_key"] != own_list],
                 "items": view["items"],
@@ -1288,7 +1306,7 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         node_id = as_node(body.get("node_id"))
         request_id = (
             _as_uuid(str(body.get("request_id") or ""))
-            if set(body) <= {"request_id", "node_id", "expected_round_id", "expected_node_began_at", "items", "added", "category", "deadline", "note"}
+            if set(body) <= {"request_id", "node_id", "expected_round_id", "expected_node_began_at", "expected_review_scope", "items", "added", "category", "deadline", "note"}
             else None
         )
         if not request_id or not node_id:
@@ -1337,6 +1355,11 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 return refuse("review_visit_changed", 409, "当前插件版本无法核对本次评审节点。请让空间管理员更新 PPAP 插件，再打开评审表。")
             if not same_node_visit(me, body.get("expected_node_began_at")):
                 return refuse("review_visit_changed", 409, "评审表对应的节点已变化或无法核对。请刷新评审表，核对后再决定。")
+            chosen = view["chosen"]
+            if not view["stale"] and chosen.get("approval_field_key") and chosen["approval_field_key"] == chosen.get("category_field_key"):
+                return refuse("field_bound_twice", 409, "认可状态和条件认可分类使用了同一个栏。请空间管理员调整后再签字。")
+            if not view["stale"] and body.get("expected_review_scope") != meego_review.review_scope(seen.listed, view):
+                return refuse("review_scope_changed", 409, "本次评审的资料范围或评审设置无法核对，请重新打开评审表。本次未签字。")
             if not view["stale"] and "items" not in body and "note" in body:
                 # Written for a round whose files had changed; they are as handed in after all, so every item needs a stance.
                 return refuse("review_items_changed", 409, SAID["review_items_changed"])
@@ -1493,7 +1516,17 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 # After the rollback, on its own: the node's form may lock it, and that must not undo the return.
                 ("fields", write_result_fields),
                 ("checks", write_stances),
-                ("opinion", lambda: steps.returned_opinion(user_key, number, meego_review.returned_markdown(number, returned), notes=attachment_notes(number, handed["materials"], returned=returned))),
+                (
+                    "opinion",
+                    lambda: steps.returned_opinion(
+                        user_key,
+                        number,
+                        meego_review.returned_markdown(number, returned),
+                        notes=attachment_notes(number, handed["materials"], returned=returned),
+                        reader_key=handed["submitter_key"],
+                        materials=handed["materials"],
+                    ),
+                ),
                 ("comment", notify_return),
             ]
             for name, step in rest:
@@ -1834,14 +1867,14 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             return steps.comment(user_key, comment_text(number, submitter() if case != "later" else "", case, fixes, native=native), comment_marks(number))
 
         def opinion_text(user_key: str) -> dict:
-            text = (f"**{void_text(number, meego_writebacks.MATERIALS)}**\n\n" if changed() else "") + markdown
+            text = f"**{void_text(number, meego_writebacks.MATERIALS)}**" if changed() else markdown
             notes = attachment_notes(number, plan["materials"], sheet=sheet) if not changed() else {}
-            return steps.text(user_key, text, number, notes=notes)
+            return steps.text(user_key, text, number, notes=notes, reader_key=None if changed() else plan["submitter_key"], materials=plan["materials"])
 
         def checks_text(user_key: str) -> dict:
             # A work item without 「PPAP 核对项」 (「补齐字段」 adds it) gets nothing here: the step counts as done and
             # 「PPAP 审核意见」 stays the supplier's record.
-            text = (f"**{void_text(number, meego_writebacks.MATERIALS)}**\n\n" if changed() else "") + checks
+            text = f"**{void_text(number, meego_writebacks.MATERIALS)}**" if changed() else checks
             return steps.text(user_key, text, number, CHECKS, "checks")
 
         def conclude(user_key: str) -> dict:
@@ -1851,6 +1884,20 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if not latest:
             # A round that ends after a later one was accepted adds its comment as the record, and touches nothing else.
             return run([("comment", comment)], plan["writers"], receipts, save)
+        visit = submissions.submission_visit(store, plan["submission_id"]) if plan["node_key"] else None
+        if plan["voided"]:
+            return {"state": "not_writable", "reason": "round_voided"}
+        if plan["node_key"] and plan["handin"] != "done":
+            # The audit may have finished after the supplier's node reopened, even with identical files.
+            flow = client.workflow(plan["submitter_key"], item)
+            source = flow_node(flow, plan["node_key"])
+            if not visit or not source or not source.get("began_at"):
+                return {"state": "unavailable", "reason": "meego_unreadable", "step": "workflow"}
+            if not same_node_visit(source, visit.get("began_at")):
+                record_handin(tenant_id, job["object_ref"], round_id, {"state": "reopened"}, plan["submitter_key"])
+                return {"state": "written", "reason": "reopened"}
+            if current_visit(flow, source, plan["submitter_key"]) != visit or (visit.get("binding") and not review_target(flow, plan["node_key"], active=False)):
+                return {"state": "unavailable", "reason": "meego_unreadable", "step": "workflow"}
         written = run(
             [
                 ("materials", lambda user_key: steps.materials(user_key, plan["materials"], plan["bound"])),
@@ -1879,12 +1926,20 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 if handed["handin"] not in {"done", "refused"}:
                     try:
                         # As the submitter and nobody else: Feishu Project refusing them is an answer, not a reason to ask as another.
-                        receipt = steps.node(plan["submitter_key"], plan["node_key"], "confirm")
+                        receipt = steps.node(
+                            plan["submitter_key"],
+                            plan["node_key"],
+                            "confirm",
+                            handin_visit=node_time((visit or {}).get("began_at")),
+                            expected_binding=(visit or {}).get("binding"),
+                        )
                     except MeegoError as exc:
                         return {"state": "unknown" if exc.unknown else "unavailable", "reason": exc.code, "step": "handin"}
                     receipts["handin"] = {**receipt, "by": plan["submitter_key"]}
                     save(receipts)
                     handed = record_handin(tenant_id, job["object_ref"], round_id, receipt, plan["submitter_key"]) or handed
+                    if receipt["state"] == "reopened":
+                        return {"state": "written", "reason": "reopened"}
                     if receipt["state"] == "unknown":
                         return {"state": "unknown", "reason": "meego_writeback_unknown", "step": "handin"}
                 # These two comments have their own keys: Feishu Project takes one comment per key.
