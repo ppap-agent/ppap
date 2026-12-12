@@ -77,6 +77,32 @@ def test_printed_labels_accept_only_backgrounds_bounded_by_independent_grid_line
         assert native_form_text(page) is None
 
 
+@pytest.mark.parametrize("variant", ["field", "no_label", "short_rule", "overpaint", "white_letters", "clipped_rule", "native_title"])
+def test_native_input_cell_needs_a_label_visible_value_and_independent_underline(variant):
+    with pymupdf.open() as document:
+        page = document.new_page()
+        if variant == "overpaint":
+            page.insert_text((121, 64), "earlier text")
+        page.draw_rect((40, 50, 120, 70), color=None, fill=(1, 1, 1))
+        page.draw_rect((120, 50, 240, 70), color=None, fill=(0.9, 0.8, 0.7))
+        if variant != "no_label":
+            page.insert_text((45, 64), "Type")
+        page.insert_text((125, 64), "Process flow" if variant == "native_title" else "Record")
+        if variant == "white_letters":
+            page.draw_rect((202, 54, 204, 64), color=None, fill=(1, 1, 1))
+        page.draw_rect((120, 69, 210 if variant == "short_rule" else 240, 70), color=None, fill=(0, 0, 0))
+        if variant == "clipped_rule":
+            # The PDF paints the nominal full-width rectangle through a triangular clip.
+            xref = page.get_contents()[-1]
+            document.update_stream(xref, b"q 120 772 m 240 772 l 120 790 l h W n " + document.xref_stream(xref) + b" Q")
+        unread = []
+        text = native_form_text(page, printed_labels=True, unread_regions=unread)
+        assert text is not None
+        assert (not unread) == (variant in {"field", "native_title"})
+        if variant == "native_title":
+            assert "Process flow" in text
+
+
 def test_printed_label_search_can_exclude_a_title_on_a_blank_ruled_page():
     with pymupdf.open() as document:
         page = document.new_page()

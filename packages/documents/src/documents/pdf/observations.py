@@ -76,13 +76,13 @@ def native_form_text(page: Any, *, printed_labels: bool = False, unread_regions:
     else:
         cells = [cell for table in page.find_tables(paths=paths).tables for cell in table.cells if cell]
     backgrounds: list[fitz.Rect] = []
+    uncertain_paths: list[dict[str, Any]] = []
     for path in paths:
         box = path["rect"]
         if not path["items"] or not is_table_ruling(path):
             if unread_regions is None:
                 return None
-            margin = max(1, path.get("width") or 0)
-            unread_regions.append(box + (-margin, -margin, margin, margin))
+            uncertain_paths.append(path)
             continue
         white_rectangle = len(path["items"]) == 1 and path["items"][0][0] == "re" and all(color is None or min(color) == 1 for color in (path["color"], path["fill"]))
         # White marks on a previously painted cell background can be lettering.
@@ -101,9 +101,67 @@ def native_form_text(page: Any, *, printed_labels: bool = False, unread_regions:
                 continue
         if unread_regions is None:
             return None
-        margin = max(1, path.get("width") or 0)
-        unread_regions.append(box + (-margin, -margin, margin, margin))
+        uncertain_paths.append(path)
+    if uncertain_paths and unread_regions is not None:
+        cells_and_rules = _native_input_cell_paths(page, paths) if printed_labels and not images else set()
+        for path in uncertain_paths:
+            if path["seqno"] not in cells_and_rules:
+                margin = max(1, path.get("width") or 0)
+                unread_regions.append(path["rect"] + (-margin, -margin, margin, margin))
     return text
+
+
+def _native_input_cell_paths(page: Any, paths: list[dict[str, Any]]) -> set[int]:
+    """Recognize filled input cells with printed values and a full-width bottom rule, even when their sides are open."""
+    import fitz
+
+    # All paint must be accounted for. In particular, white vector letters on a coloured field must not disappear.
+    if not all(p["type"] == "f" and p["fill_opacity"] == 1 and len(p["items"]) == 1 and p["items"][0][0] == "re" for p in paths):
+        return set()
+    clips: list[fitz.Rect] = []
+    unclipped: set[int] = set()
+    for item in page.get_drawings(extended=True):
+        clips = clips[: item["level"]]
+        if item["type"] == "clip" and len(item["items"]) == 1 and item["items"][0][0] == "re":
+            clips.append(item["scissor"])
+        elif item["type"] != "f":
+            return set()
+        elif all(area.contains(item["rect"]) for area in clips):
+            unclipped.add(item["seqno"])
+    spans = page.get_texttrace()
+    if not spans:
+        return set()
+    first_text, last_text = min(s["seqno"] for s in spans), max(s["seqno"] for s in spans)
+    ink = [fitz.Rect(s["bbox"]) for s in spans if s["type"] == 0 and s["opacity"] == 1 and any(chr(c[0]).strip() for c in s["chars"])]
+    panels = [p for p in paths if p["seqno"] < first_text and p["seqno"] in unclipped]
+    rules = [p for p in paths if p["seqno"] > last_text and p["seqno"] in unclipped and 0 < p["rect"].height < p["rect"].width]
+    established: set[int] = set()
+    for rule in rules:
+        edge = rule["rect"]
+        tol = edge.height
+        for panel in panels:
+            box = panel["rect"]
+            if panel["fill"] == rule["fill"] or not box.width > box.height > 4 * tol or max(abs(edge.x0 - box.x0), abs(edge.x1 - box.x1), abs(edge.y1 - box.y1)) > tol:
+                continue
+            # A native label in the adjoining tile and a native value above the line identify this as one row of fields.
+            interior = fitz.Rect(box.x0, box.y0, box.x1, edge.y0)
+            if not any(interior.contains(text) for text in ink):
+                continue
+            adjacent = [
+                q["rect"]
+                for q in panels
+                if q["fill"] != panel["fill"] and max(abs(q["rect"].y0 - box.y0), abs(q["rect"].y1 - box.y1)) <= tol and min(abs(q["rect"].x1 - box.x0), abs(q["rect"].x0 - box.x1)) <= tol
+            ]
+            if not any(neighbour.contains(text) for neighbour in adjacent for text in ink):
+                continue
+            # No other painted rectangle may enter the interior of the field; adjacent edges may overlap by one ruling.
+            center = fitz.Rect(box.x0 + tol, box.y0 + tol, box.x1 - tol, edge.y0)
+            if any(p is not panel and p is not rule and (center.intersects(p["rect"]) or box.contains(p["rect"])) for p in paths):
+                continue
+            if any(edge.intersects(text) for text in ink):
+                continue
+            established.update((panel["seqno"], rule["seqno"]))
+    return established
 
 
 def _covered_by_grid_edges(box: Any, cells: list[Any], tolerance: float) -> bool:
