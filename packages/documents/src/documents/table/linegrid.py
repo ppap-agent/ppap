@@ -242,36 +242,41 @@ class LineGridReconstructor:
         return merged_horizontal, merged_vertical
 
     def _merge_overlapping_lines(self, lines: List[Line]) -> List[Line]:
-        """合并重叠的线条"""
-        if not lines:
-            return []
+        """按垂直于线段的坐标分桶，只在容差可及的桶内按原顺序合并。"""
+        width = max(1.0, self.merge_tolerance)
 
-        merged_lines = []
-        processed = set()
+        def bucket(line: Line) -> int:
+            return math.floor((line.y0 if line.is_horizontal else line.x0) / width)
 
+        pending: dict[int, set[int]] = defaultdict(set)
         for i, line in enumerate(lines):
-            if i in processed:
+            pending[bucket(line)].add(i)
+
+        merged = []
+        for i, line in enumerate(lines):
+            indices = pending[bucket(line)]
+            if i not in indices:
                 continue
+            indices.remove(i)
 
-            current_line = line
-            processed.add(i)
-
-            # 查找所有与当前线重叠的线
-            changed = True
-            while changed:
-                changed = False
-                for j, other_line in enumerate(lines):
-                    if j in processed:
+            # 合并会取均值。跨桶时从当前位置继续，完成一轮后再回查先前跳过的线。
+            cursor = -1
+            while True:
+                k = bucket(line)
+                for j in sorted(pending[k - 1] | pending[k] | pending[k + 1]):
+                    if j <= cursor or not line.overlaps_with(lines[j], self.merge_tolerance):
                         continue
-
-                    if current_line.overlaps_with(other_line, self.merge_tolerance):
-                        current_line = current_line.merge_with(other_line)
-                        processed.add(j)
-                        changed = True
-
-            merged_lines.append(current_line)
-
-        return merged_lines
+                    pending[bucket(lines[j])].remove(j)
+                    line = line.merge_with(lines[j])
+                    cursor = j
+                    if bucket(line) != k:
+                        break
+                else:
+                    if cursor == -1:
+                        break
+                    cursor = -1
+            merged.append(line)
+        return merged
 
     def compute_intersections(self, horizontal_lines: List[Line], vertical_lines: List[Line]) -> List[Intersection]:
         """计算水平线和垂直线的交点
