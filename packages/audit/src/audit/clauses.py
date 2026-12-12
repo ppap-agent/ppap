@@ -30,6 +30,7 @@ from audit.proofs import (
     EachCriterion,
     EachRow,
     FieldCriterion,
+    FilledGrid,
     RelationCheckpoint,
     RelationCriterion,
     RowDateOrder,
@@ -44,7 +45,7 @@ from audit.proofs import (
 )
 
 if TYPE_CHECKING:
-    from audit.tools.carrier_proofs import CarrierWorkbook, SelectedFields, SelectedRows
+    from audit.tools.carrier_proofs import CarrierWorkbook, SelectedFields, SelectedRows, SelectedSheets
 
 logger = logging.getLogger(__name__)
 
@@ -283,6 +284,17 @@ Finish = Callable[[Any], CheckResult]
 
 
 @overload
+def clause(
+    identifier: str,
+    *,
+    title: str | None = None,
+    formats: frozenset[str] | None = None,
+    obligations: FilledGrid,
+    read: Callable[[Original], AbstractContextManager[CarrierWorkbook]],
+) -> Callable[[Callable[[CarrierWorkbook, str], SelectedSheets]], Clause]: ...
+
+
+@overload
 def clause(identifier: str, *, title: str | None = None, formats: frozenset[str] | None = None, field_criteria: Mapping[str, FieldCriterion] | None = None) -> Callable[[Check], Clause]: ...
 
 
@@ -336,7 +348,7 @@ def clause(
     title: str | None = None,
     formats: frozenset[str] | None = None,
     field_criteria: Mapping[str, FieldCriterion] | None = None,
-    obligations: SearchCriterion | EachCriterion | EachRow | RowDateOrder | RowPresence | None = None,
+    obligations: SearchCriterion | FilledGrid | EachCriterion | EachRow | RowDateOrder | RowPresence | None = None,
     read=None,
 ):
     """Name a decision. A reader owns the facts and evidence, or returns an early source availability result."""
@@ -349,12 +361,14 @@ def clause(
         if read is None:
             return Clause(identifier, title, formats, check, declared)
 
-        if isinstance(obligations, (EachCriterion, EachRow, RowDateOrder, RowPresence)):
-            from audit.tools.carrier_proofs import finish_carrier, prove_each, prove_rows
+        if isinstance(obligations, (FilledGrid, EachCriterion, EachRow, RowDateOrder, RowPresence)):
+            from audit.tools.carrier_proofs import finish_carrier, prove_each, prove_grid, prove_rows
 
             each = obligations
 
             def derive(carrier: CarrierWorkbook, rule: str) -> ClauseProof:
+                if isinstance(each, FilledGrid):
+                    return prove_grid(carrier, rule, each, check)
                 if isinstance(each, (EachRow, RowDateOrder, RowPresence)):
                     return prove_rows(carrier, rule, each, check)
                 return prove_each(carrier, rule, each, check)

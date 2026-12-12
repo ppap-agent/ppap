@@ -55,6 +55,8 @@ from audit.proofs import (
     EachRow,
     EqualsExpect,
     ExactlyOne,
+    FilledGrid,
+    Marked,
     MergeScope,
     Met,
     NonEmptyExpect,
@@ -70,6 +72,7 @@ from audit.proofs import (
     Undetermined,
     UnreadGap,
     Violated,
+    proof_any,
 )
 from audit.tools.audit_ir import MissingSlot, RawFact, Read, Unread, check_each, check_scalar
 from audit.tools.batch import registered_counterparts, unidentified_files, version_of
@@ -481,6 +484,68 @@ def _precision(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact:
     return violated_scope(carrier, point_id=point, requirement=requirement, observation=observation, rule_text=rule, sources=(fact.source,))
 
 
+@dataclass(frozen=True)
+class SelectedSheets:
+    sheets: tuple[Worksheet, ...]
+    layout: tuple[PointOutcome, ...] = ()
+
+
+def prove_grid(carrier: CarrierWorkbook, rule: str, grid: FilledGrid, select: Callable[[CarrierWorkbook, str], SelectedSheets]) -> ClauseProof:
+    from audit.checker_lib.excel import read_cell
+
+    if carrier.issue:
+        return issue_proof(carrier, rule_text=rule, requirement=grid.role)
+    selection = select(carrier, rule)
+    if not selection.sheets:
+        if not any(isinstance(item, (Violated, Undetermined)) for item in selection.layout):
+            raise ClauseReadError("未取得应查工作表或范围证据。", None)
+        return ClauseProof(outcomes=selection.layout)
+    alternatives = []
+    for sheet in selection.sheets:
+        outcomes: list[PointOutcome] = []
+        seen = set()
+        for role, rows in grid.groups:
+            point = f"{sheet.title}/{role}"
+            cells = [read_cell(carrier, sheet, r, c, inherit_merge=True) for r in rows for c in grid.columns]
+            missing = []
+            unread = []
+            present = []
+            for fact in cells:
+                if isinstance(fact, Unread):
+                    unread.append(fact)
+                elif fact.source.location_key in seen or not str(fact.raw).strip():
+                    missing.append(fact.source)
+                else:
+                    present.append(fact.source)
+                    seen.add(fact.source.location_key)
+            if missing:
+                outcomes.append(
+                    violated_scope(
+                        carrier, point_id=point, requirement=f"{role}应填写 {len(cells)} 个独立读数", observation=f"{role}缺少 {len(missing)} 个独立读数", rule_text=rule, sources=(*present, *missing)
+                    )
+                )
+            elif unread:
+                outcomes.append(undetermined_unread(carrier, point_id=point, scope_label=role, reason=unread[0].reason, sources=tuple(x.source for x in unread if x.source)))
+            else:
+                outcomes.append(Met(point_id=point, witnesses=tuple(present)))
+        alternatives.append(ClauseProof(outcomes=tuple(outcomes)))
+    if grid.sheets == "any":
+        proof = proof_any(*alternatives, point_id=grid.role, requirement=f"至少一张{grid.role}的所有读数均须填写", rule_quote=rule)
+        return ClauseProof(outcomes=(*selection.layout, *proof.outcomes), scope=proof.scope)
+    return ClauseProof(outcomes=(*selection.layout, *(item for branch in alternatives for item in branch.outcomes)))
+
+
+def _mark(carrier: CarrierWorkbook, rule: str, point: str, role: str, fact: RawFact[Any], predicate: Marked) -> PointOutcome:
+    if isinstance(fact, Unread):
+        return undetermined_unread(carrier, point_id=point, scope_label=role, reason=fact.reason, sources=(fact.source,) if fact.source else ())
+    if isinstance(fact, MissingSlot):
+        return violated_scope(carrier, point_id=point, requirement=f"应勾选{role}", observation="选项左侧没有勾选位置", rule_text=rule, scope=fact.searched)
+    sources = (fact.source, fact.label_source) if fact.label_source else (fact.source,)
+    if any(symbol in str(fact.raw) for symbol in predicate.symbols):
+        return Met(point_id=point, witnesses=sources)
+    return violated_scope(carrier, point_id=point, requirement=f"应勾选{role}（{'、'.join(predicate.symbols)}）", observation="选项左侧没有规定的勾选标记", rule_text=rule, sources=sources)
+
+
 def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, select: Callable[[CarrierWorkbook, str, str], SelectedFields]) -> ClauseProof:
     if carrier.issue:
         return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的" + "、".join(each.fields))
@@ -491,6 +556,9 @@ def prove_each(carrier: CarrierWorkbook, rule: str, each: EachCriterion, select:
         if not selected.entries:
             if not any(isinstance(item, (Violated, Undetermined)) for item in selected.layout):
                 raise ClauseReadError("未取得应查字段或范围证据。", None)
+        elif isinstance(each.predicate, Marked):
+            for point, fact in selected.entries:
+                outcomes.append(_mark(carrier, rule, point, role, fact, each.predicate))
         elif isinstance(each.predicate, DecimalPlaces):
             for point, fact in selected.entries:
                 outcomes.append(_precision(carrier, rule, point, role, fact, each.predicate))

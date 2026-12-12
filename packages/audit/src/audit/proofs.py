@@ -1160,17 +1160,41 @@ class DecimalPlaces:
 
 
 @dataclass(frozen=True)
+class Marked:
+    symbols: str
+
+
+@dataclass(frozen=True)
+class FilledGrid:
+    """Every coordinate is a distinct observation. Quantification applies to whole sheets."""
+
+    customer: str
+    role: str
+    groups: tuple[tuple[str, range], ...]
+    columns: range
+    sheets: Literal["all", "any"]
+
+    def __post_init__(self) -> None:
+        rows = [r for _, group in self.groups for r in group]
+        if not rows or not self.columns or len(rows) != len(set(rows)) or any(not group for _, group in self.groups):
+            raise ValueError("distinct_grid_cells_required")
+
+    def declarations(self) -> Mapping[str, FieldCriterion]:
+        return {}
+
+
+@dataclass(frozen=True)
 class EachCriterion:
     """Apply one frozen predicate to every occurrence selected from a table."""
 
     customer: str
     subjects: tuple[str, ...]
-    predicate: BoundsCriterion | InSetExpect | NonEmptyExpect | DecimalPlaces
+    predicate: BoundsCriterion | InSetExpect | NonEmptyExpect | DecimalPlaces | Marked
     field: str | None = None
 
     def declarations(self) -> Mapping[str, FieldCriterion]:
-        if isinstance(self.predicate, DecimalPlaces):
-            return {}  # The original display format is part of this check.
+        if isinstance(self.predicate, (DecimalPlaces, Marked)):
+            return {}
         return dict.fromkeys(self.fields, self.predicate)
 
     @property
@@ -1254,7 +1278,7 @@ class RowDateOrder:
 
 @dataclass(frozen=True)
 class BoundEach:
-    criterion: EachCriterion | EachRow | RowDateOrder | RowPresence
+    criterion: EachCriterion | EachRow | RowDateOrder | RowPresence | FilledGrid
     select: Callable[[Original, str], ClauseProof]
 
     def covers(self, doc: Original, rule: str, proof: ClauseProof) -> bool:

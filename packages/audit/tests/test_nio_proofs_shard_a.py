@@ -158,7 +158,7 @@ def _read_proof(original, entry, number, *, rule_text=None):
         target_version=original.file_version_id,
         allowed_versions=(original.file_version_id,),
         rule_text=rule_text or expected_text,
-        field_criteria=clause.field_criteria,
+        field_criteria=clause.obligations or clause.field_criteria,
         text_reader=_proof_text_reader({original.file_version_id: original.path}),
     )
     assert checked.ok, (proof.derive_reason(), checked.errors)
@@ -382,18 +382,19 @@ def test_n08_pdf_uses_carrier_conversion_and_original_location(tmp_path, monkeyp
     regions = native_table_pdf(source, [("零件号", heading), ("PART-001", str(weight))])
     converted = tmp_path / "table.xlsx"
     auxiliary = tmp_path / "table.html"
-    book = Workbook()
-    book.active.title = "材料产品及分供方清单"
-    book.active.append(["零件号", "单件重量"])
-    book.active.append(["PART-001", weight])
-    book.save(converted)
-    book.close()
-    auxiliary.write_text("conversion receipt")
 
     def convert(file_ref, *, enable_cache, doc_type):
         assert file_ref.location == str(source)
         assert enable_cache
         assert doc_type is PpapDocumentType.SUB_SUPPLIER_LIST
+        book = Workbook()
+        book.active.title = "材料产品及分供方清单"
+        book.active.append(["零件号", "单件重量"])
+        book.active.append(["PART-001", weight])
+        book.save(converted)
+        book.close()
+        auxiliary.write_text("conversion receipt")
+
         return ConversionArtifact(success=True, xlsx_path=str(converted), temp_files=[str(converted), str(auxiliary)], cell_regions={0: regions})
 
     monkeypatch.setattr("documents.conversion.pipeline.convert_pdf_to_excel_auto", convert)
@@ -626,3 +627,63 @@ def test_supplier_number_format_cannot_add_digits_to_text_or_other_sections(tmp_
     book.save(path)
     book.close()
     assert _read_proof(Original("target", path), "N08", 1).status == "NG"
+
+
+@pytest.mark.parametrize("entry", ["L05", "N09"])
+@pytest.mark.parametrize("number", [1, 2, 3, 4])
+def test_msa_host_reselects_all_required_cells(tmp_path, entry, number):
+    book = Workbook()
+    _msa(book, None)
+    if entry == "L05":
+        del book["MSA说明"]
+        book["Summary"]["A1"] = "任务项一 测量系统分析计划"
+    path = tmp_path / "msa.xlsx"
+    book.save(path)
+    original = Original("target", path)
+    proof = _read_proof(original, entry, number)
+    assert proof.status == "PASS"
+    if number == 1:
+        book["Summary"]["A1"] = "无关任务"
+    elif number == 2:
+        book.active.append(["2"])
+    elif number == 3 and entry == "L05":
+        book.create_sheet("量具重复性和再现性数据2")["L20"] = 1
+    else:
+        book["量具重复性和再现性数据"]["L20" if number == 3 else "B23"] = None
+    changed = tmp_path / "changed.xlsx"
+    book.save(changed)
+    book.close()
+    assert _read_proof(Original("target", changed), entry, number).status == "NG"
+    customer, package = ("理想", "li") if entry == "L05" else ("蔚来", "nio")
+    clause = getattr(import_module(f"audit.checkers.{package}.{entry}.checker"), f"clause_{number}")
+    rule = next(row["rule_to_check"] for row in leaf_rules(customer, entry)["rules"] if row["id"] == clause.identifier)
+    checked = ProofChecker.verify_clause_proof(
+        proof,
+        target_version="target",
+        allowed_versions=("target",),
+        rule_text=rule,
+        text_reader=_proof_text_reader({"target": changed}),
+        field_criteria=clause.obligations,
+    )
+    assert "selected_field_mismatch" in checked.errors
+
+
+@pytest.mark.parametrize(("entry", "expected"), [("L05", "NG"), ("N09", "PASS")])
+def test_msa_quantifier_applies_to_whole_sheets(tmp_path, entry, expected):
+    book = Workbook()
+    _msa(book, None)
+    sheet = book["量具重复性和再现性数据"]
+    other = book.copy_worksheet(sheet)
+    sheet["L20"] = None
+    path = tmp_path / "whole.xlsx"
+    book.save(path)
+    assert _read_proof(Original("target", path), entry, 3).status == expected
+    other["D9"] = None
+    path = tmp_path / "split.xlsx"
+    book.save(path)
+    assert _read_proof(Original("target", path), entry, 3).status == "NG"
+    other["D9"] = "=Z100"
+    path = tmp_path / "unknown.xlsx"
+    book.save(path)
+    book.close()
+    assert _read_proof(Original("target", path), entry, 3).status == ("UNABLE" if entry == "N09" else "NG")

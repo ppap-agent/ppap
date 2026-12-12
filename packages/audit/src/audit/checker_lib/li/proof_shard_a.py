@@ -17,6 +17,7 @@ from openpyxl import load_workbook
 from openpyxl.worksheet.worksheet import Worksheet
 from pymupdf.table import DEFAULT_SNAP_TOLERANCE
 
+from audit.checker_lib.msa import MSA_PLAN_COLUMNS
 from audit.clauses import PreparedProof, UnreadableOriginal, clause_rule_text, quote_clause
 from audit.contracts import AuditInput, GroupContextInput
 from audit.engine.checkers.dimension_measurement_policy import normalize_quality_standard_text
@@ -117,16 +118,7 @@ SUPPLIER_COLUMNS = {
     "完成PPAP": ("完成PPAP",),
 }
 
-MSA_PLAN_FIELDS = ("零件名称", "零件号", "被测参数", "基准值", "公差", "量具名称", "量具编号", "测量周期", "测量人数", "产品数量", "测量次数/人", "计划日期", "实际测量日期")
-MSA_PLAN_COLUMNS = {
-    **{name: (name,) for name in MSA_PLAN_FIELDS},
-    "序号": ("序号", "NO", "No", "no", "No."),
-    "测量次数/人": ("测量次数/人", "测量次数每人"),
-    "备注": ("备注", "Remark", "remark"),
-}
 MSA_SUMMARY = ("汇总任务页", "汇总页", "summary", "任务状态汇总")
-MSA_RR = ("量具重复性和再现性R&R分析报告", "量具重复性和再现性数据", "测量系统分析报告（r&r）", "测量系统分析报告(r&r)")
-MSA_ACCEPTABLE = ("%R&R<10%:该量具可接受。", "R&R<10%:该量具可接受。", "%R&R<10%:该量具可接受", "R&R<10%:该量具可接受")
 
 CAPACITY_COLUMNS = {
     "工序流程编号": ("工序/流程编号", "工序流程编号"),

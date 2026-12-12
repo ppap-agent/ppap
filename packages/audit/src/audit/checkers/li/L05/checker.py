@@ -1,11 +1,10 @@
 """Li Auto measurement-system analysis."""
 
+from functools import partial
+
 from audit.checker_lib.li.proof_shard_a import (
     FORM_BLANKS,
-    MSA_ACCEPTABLE,
     MSA_PLAN,
-    MSA_PLAN_FIELDS,
-    MSA_RR,
     MSA_SUMMARY,
     Findings,
     compact,
@@ -13,131 +12,66 @@ from audit.checker_lib.li.proof_shard_a import (
     open_report,
     present,
     required_label,
-    rule_text,
     table_grids,
 )
-from audit.checker_lib.msa import TASK_COMPLETE, task_status
-from audit.clauses import PreparedProof, clause
-from audit.contracts import GroupContextInput
+from audit.checker_lib.msa import MSA_PLAN_FIELDS, MSA_TASK_FIELDS, RR_GROUPS, RR_MARKS, TASK_COMPLETE, rr_option, rr_sheets, task_status
+from audit.clauses import clause
 from audit.kinds import PpapDocumentType
-from audit.models import EvidenceSource
-from audit.proofs import ClauseProof
-from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, issue_proof
-from documents.original import Original
+from audit.proofs import EachCriterion, EachRow, FilledGrid, NonEmptyExpect
+from audit.tools.audit_ir import Read
+from audit.tools.carrier_proofs import STANDARD_TABLE_FORMATS, CarrierWorkbook, SelectedFields, SelectedRows, SelectedSheets
+from audit.tools.layout_extractors import DetailRow
 
 _DOC_TYPE = PpapDocumentType.MSA_REPORT
-_TASK_LABELS = {
-    "任务项一": ("任务项一测量系统分析计划", "任务项一测量系统分析计划&监控"),
-    "任务项二": ("任务项二测量系统分析报告",),
-}
+_TABLE = partial(open_report, doc_type=_DOC_TYPE)
 
 
-@clause("L05:1", formats=STANDARD_TABLE_FORMATS, field_criteria=dict.fromkeys(_TASK_LABELS, TASK_COMPLETE))
-def clause_1(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    rule = rule_text(doc, batch, "L05:1")
-    with open_report(doc, doc_type=_DOC_TYPE) as carrier:
-        if carrier.issue:
-            return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的任务完成状态")
-        findings = Findings(carrier, rule)
-        candidates, scope = grids(carrier, titles=MSA_SUMMARY)
-        summary = bool(candidates)
-        if not summary:
-            candidates, scope = table_grids(carrier, MSA_PLAN)
-        findings.add_scope(scope)
-        if not candidates:
-            findings.missing("任务状态表", "未找到任务汇总表或测量系统分析计划表", scope.searched_sources, (*MSA_SUMMARY, *MSA_PLAN.titles))
-        else:
-            tasks = _TASK_LABELS if summary else {role: aliases[:1] for role, aliases in _TASK_LABELS.items()}
-            for role, aliases in tasks.items():
-                field = required_label(findings, candidates, role, aliases, rows=40, cols=30)
-                if field is not None:
-                    grid, label = field
-                    findings.add_proof(task_status(carrier, grid.sheet, label, summary=summary, field=role, rule_text=rule))
-        return findings.finish()
-
-
-@clause("L05:2", formats=STANDARD_TABLE_FORMATS)
-def clause_2(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    rule = rule_text(doc, batch, "L05:2")
-    with open_report(doc, doc_type=_DOC_TYPE) as carrier:
-        if carrier.issue:
-            return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的测量系统分析计划")
-        findings = Findings(carrier, rule)
+@clause("L05:1", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachCriterion("理想", tuple(MSA_TASK_FIELDS), TASK_COMPLETE))
+def clause_1(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
+    findings = Findings(carrier, rule)
+    candidates, scope = grids(carrier, titles=MSA_SUMMARY)
+    summary = bool(candidates)
+    if not summary:
         candidates, scope = table_grids(carrier, MSA_PLAN)
-        findings.add_scope(scope)
-        if not candidates:
-            findings.missing("测量系统分析计划表", "未找到测量系统分析计划表", scope.searched_sources, MSA_PLAN.titles)
-        else:
-            has_data = False
-            for grid in candidates:
-                table = findings.require_table(grid, MSA_PLAN, ("序号", *MSA_PLAN_FIELDS))
-                if table is None:
-                    continue
-                for row in table.rows("序号"):
-                    number = findings.read("序号", table.cell(row, "序号"))
-                    if number is None or not present(number, FORM_BLANKS) or compact(number.raw).lower() in {"序号", "no", "no."}:
-                        continue
-                    has_data = True
-                    for role in MSA_PLAN_FIELDS:
-                        findings.nonempty(role, table.cell(row, role), FORM_BLANKS)
-            if not has_data and not findings.outcomes:
-                findings.defect("测量系统分析计划表", "测量系统分析计划应填写有序号的数据行", "测量系统分析计划没有任何有序号的数据行", *findings.searched)
-        return findings.finish()
+    if not candidates:
+        findings.missing(role, "未找到任务汇总表或测量系统分析计划表", scope.searched_sources, (*MSA_SUMMARY, *MSA_PLAN.titles))
+    else:
+        aliases = MSA_TASK_FIELDS[role]
+        field = required_label(findings, candidates, role, aliases if summary else aliases[:1])
+        if field is not None:
+            grid, label = field
+            return task_status(carrier, grid.sheet, label, summary=summary, field=role)
+    return SelectedFields((), tuple(findings.outcomes))
 
 
-@clause("L05:3", formats=STANDARD_TABLE_FORMATS)
-def clause_3(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    rule = rule_text(doc, batch, "L05:3")
-    with open_report(doc, doc_type=_DOC_TYPE) as carrier:
-        if carrier.issue:
-            return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的量具重复性和再现性数据表")
-        findings = Findings(carrier, rule)
-        candidates, scope = grids(carrier, titles=MSA_RR, excluded=("填表指南",))
-        findings.add_scope(scope)
-        if not candidates:
-            findings.missing("量具重复性和再现性数据表", "未找到量具重复性和再现性数据表", scope.searched_sources, MSA_RR)
-        for grid in candidates:
-            subjects = (("A", 8), ("B", 13), ("C", 18))
-            for evaluator, starting_row in subjects:
-                role = f"评价人{evaluator}测量数据"
-                seen: set[EvidenceSource | None] = set()
-                empty: list[EvidenceSource] = []
-                potentially_filled = 0
-                for row in range(starting_row, starting_row + 3):
-                    for col in range(3, 13):
-                        cell = grid.cell(row, col)
-                        if cell.source in seen:
-                            continue
-                        seen.add(cell.source)
-                        read = findings.read(role, cell)
-                        if read is None or present(read, FORM_BLANKS):
-                            potentially_filled += 1
-                        else:
-                            empty.append(read.source)
-                missing = 30 - potentially_filled
-                if missing:
-                    region = grid.region(starting_row, starting_row + 2, last_col=12)
-                    findings.defect(role, f"评价人{evaluator}应填写 30 个独立读数", f"评价人{evaluator}缺少 {missing} 个独立读数", region, *empty)
-        return findings.finish()
+@clause("L05:2", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachRow("理想", "序号", MSA_PLAN_FIELDS, NonEmptyExpect(blank_tokens=FORM_BLANKS)))
+def clause_2(carrier: CarrierWorkbook, rule: str, columns: tuple[str, ...]) -> SelectedRows:
+    findings = Findings(carrier, rule)
+    candidates, scope = table_grids(carrier, MSA_PLAN)
+    findings.add_scope(scope)
+    rows = []
+    if not candidates:
+        findings.missing("测量系统分析计划表", "未找到测量系统分析计划表", scope.searched_sources, MSA_PLAN.titles)
+    for grid in candidates:
+        table = findings.require_table(grid, MSA_PLAN, columns)
+        if table is None:
+            continue
+        for row in table.rows("序号"):
+            number = table.cell(row, "序号")
+            if isinstance(number, Read) and (not present(number, FORM_BLANKS) or compact(number.raw).lower() in {"序号", "no", "no."}):
+                continue
+            fields = {role: carrier.translate_fact(table.cell(row, role)) for role in columns}
+            rows.append((f"{grid.sheet.title}!R{row}", DetailRow(row, fields, {})))
+    if not rows and not findings.outcomes:
+        findings.defect("测量系统分析计划表", "测量系统分析计划应填写有序号的数据行", "测量系统分析计划没有任何有序号的数据行", *findings.searched)
+    return SelectedRows(tuple(rows), tuple(findings.outcomes))
 
 
-@clause("L05:4", formats=STANDARD_TABLE_FORMATS)
-def clause_4(doc: Original, batch: GroupContextInput) -> ClauseProof | PreparedProof:
-    rule = rule_text(doc, batch, "L05:4")
-    with open_report(doc, doc_type=_DOC_TYPE) as carrier:
-        if carrier.issue:
-            return issue_proof(carrier, rule_text=rule, requirement="原件应包含可读的 R&R 分析结论")
-        findings = Findings(carrier, rule)
-        candidates, scope = grids(carrier, titles=MSA_RR, excluded=("填表指南",))
-        findings.add_scope(scope)
-        if not candidates:
-            findings.missing("量具重复性和再现性数据表", "未找到量具重复性和再现性数据表", scope.searched_sources, MSA_RR)
-        else:
-            field = required_label(findings, candidates, "R&R可接受结论", MSA_ACCEPTABLE, rows=160, cols=24)
-            if field is not None:
-                grid, (row, col) = field
-                mark = findings.read("R&R可接受结论", grid.cell(row, col - 1)) if col > 1 else None
-                if col == 1 or mark is not None and not any(symbol in compact(mark.raw) for symbol in "√☑✔✓"):
-                    source = mark.source if mark is not None else grid.source(row, col)
-                    findings.defect("R&R可接受结论", "应勾选 R&R＜10% 且该量具可接受的选项", "R&R可接受选项左侧紧邻的位置未勾选", source)
-        return findings.finish()
+@clause("L05:3", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=FilledGrid("理想", "R&R样本区", RR_GROUPS, range(3, 13), "all"))
+def clause_3(carrier: CarrierWorkbook, rule: str) -> SelectedSheets:
+    return rr_sheets(carrier, rule)
+
+
+@clause("L05:4", formats=STANDARD_TABLE_FORMATS, read=_TABLE, obligations=EachCriterion("理想", ("R&R可接受结论",), RR_MARKS))
+def clause_4(carrier: CarrierWorkbook, rule: str, role: str) -> SelectedFields:
+    return rr_option(carrier, rule, role)
