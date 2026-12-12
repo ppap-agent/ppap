@@ -2489,7 +2489,14 @@ def test_rejecting_rolls_the_handin_node_back_clears_the_conclusion_and_returns_
         assert {what for _, what in host.item_writes[writes:]} == {"field_approval", "field_checks", "comment"}
         kept = space.stored_review(round_id)
         assert (kept["id"], kept["state"], kept["decision"], kept["node_key"], kept["reviewer_key"]) == (request_id, "returned", "rejected", "sqe_review", space.sqe_key)
-        assert {name: receipt["state"] for name, receipt in kept["steps"].items()} == {"rollback": "written", "release": "unchanged", "fields": "written", "checks": "written", "comment": "written"}
+        assert {name: receipt["state"] for name, receipt in kept["steps"].items()} == {
+            "node": "bound",
+            "rollback": "written",
+            "release": "unchanged",
+            "fields": "written",
+            "checks": "written",
+            "comment": "written",
+        }
         assert [(item["source"], item["stance"]) for item in kept["items"]] == [("system", "rejected"), ("system", "approved"), ("added", "rejected")]
 
         # The supplier reads what came back: the field, the file and the SQE's words, never the text written for the SQE.
@@ -2942,9 +2949,7 @@ def test_a_round_whose_files_changed_after_it_was_handed_in_can_only_be_rejected
         assert host.comments[-1].endswith(" 第 1 轮资料被退回，退回的 1 项见递交节点里的「PPAP 预审」控件，改好后重新提交")
 
 
-def test_a_rollback_never_answered_for_is_given_up_and_the_round_stands_again(auth_store_factory, monkeypatch):
-    """The server does not carry a rejection on for ever: past its count the review is failed, the round is no longer
-    void, and its reviewer may confirm again."""
+def test_a_late_rollback_is_observed_without_a_new_decision_or_another_automatic_send(auth_store_factory, monkeypatch):
     from api import meego_routes
     from product.store import meego_writebacks
 
@@ -2959,12 +2964,47 @@ def test_a_rollback_never_answered_for_is_given_up_and_the_round_stands_again(au
         assert space.stored_review(round_id)["state"] == "writing" and space.job(round_id, meego_writebacks.REVIEW)[0] == "queued"
         assert space.writeback()
         kept = space.stored_review(round_id)
-        assert (kept["state"], kept["reason_code"]) == ("failed", "rollback_unknown") and host.node("handin")["status"] == 3
-        assert space.job(round_id, meego_writebacks.REVIEW)[2]["reason"] == "review_given_up"
-        # The round stands again: nothing came back to the supplier, and the reviewer is asked anew.
-        assert space.summary("node_handin")["returned"] is None and space.summary("node_handin")["voided"] is None
-        shown = space.summary("node_review", who=space.sqe_key, headers=space.sqe)
-        assert (shown["mode"], shown["review"]["state"]) == ("confirm", "failed")
+        assert (kept["state"], kept["decision"]) == ("writing", "rejected")
+        assert space.job(round_id, meego_writebacks.REVIEW)[0] == "queued"
+        assert space.summary("node_handin")["returned"] is None
+        assert space.summary("node_handin")["voided"] == {"cause": "returned"}
+        assert space.confirm(items=[{"key": item["key"], "stance": "approved"}]).status_code == 409
+        calls = len(host.node_calls)
+        comments = len(host.comments)
+        del host.node_refusals[("handin", "rollback")]
+        assert space.writeback()
+        assert host.node("handin")["status"] == 3 and len(host.node_calls) == calls
+        assert len(host.comments) == comments
+        # The original rollback becomes visible later. The worker finishes without another SQE request.
+        host.node("handin").update(status=2, actual_begin_time=datetime.now(timezone.utc).isoformat(), actual_finish_time="")
+        space.write_all()
+        result = space.stored_review(round_id)
+        assert (result["id"], result["state"]) == (kept["id"], "returned")
+        assert len(host.node_calls) == calls and len(host.comments) == comments + 1
+        assert space.job(round_id, meego_writebacks.REVIEW)[0] == "succeeded"
+        assert space.summary("node_handin")["returned"]["items"][0]["words"] == "签字不全"
+
+
+@pytest.mark.parametrize("changed", ["owner", "visit"])
+def test_pending_rollback_cannot_move_a_reassigned_or_reopened_review(auth_store_factory, monkeypatch, changed):
+    from product.store import meego_writebacks
+
+    with HandoverSpace(auth_store_factory, monkeypatch) as space:
+        host = space.host
+        round_id = space.handed_round(unable=1)
+        [item] = space.review().json()["items"]
+        host.node_refusals[("handin", "rollback")] = (502, 0, "", "")
+        assert space.confirm(items=[{"key": item["key"], "stance": "rejected", "words": "签字不全"}]).json()["review"]["state"] == "unknown"
+        del host.node_refusals[("handin", "rollback")]
+        if changed == "owner":
+            host.node("sqe_review")["owners"] = [space.admin_key]
+        else:
+            host.node("sqe_review")["actual_begin_time"] = datetime.now(timezone.utc).isoformat()
+        calls = len(host.node_calls)
+        assert space.writeback()
+        assert len(host.node_calls) == calls and host.node("handin")["status"] == 3
+        assert space.stored_review(round_id)["state"] == "writing"
+        assert space.job(round_id, meego_writebacks.REVIEW)[0] == "queued"
 
 
 def test_a_rollback_nobody_answered_for_is_carried_on_by_the_next_click_under_the_same_key(auth_store_factory, monkeypatch):

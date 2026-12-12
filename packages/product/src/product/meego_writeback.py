@@ -338,6 +338,7 @@ class Steps:
         fields: Sequence[Mapping] | None = None,
         attempt: str | None = "",
         review_visit: tuple[str | None, datetime] | None = None,
+        rollback_from: tuple[str, str | None] | None = None,
         signature: Mapping | None = None,
         before_send: Callable[[], None] | None = None,
     ) -> dict:
@@ -392,11 +393,16 @@ class Steps:
             at = row.get(moment)
             return {"state": state, "at": at.isoformat() if isinstance(at, datetime) else None, **({"signature": signed} if signed else {})}
 
-        before = read()
+        flow = self.client.workflow(user_key, self.item)
+        before = flow_node(flow, node_key)
         if review_visit and before and "sub_status" in before and signature is None:
             signature = {"state": "pending"}
         if found := observed(before, "unchanged", sent=False):
             return found
+        if rollback_from:
+            review = flow_node(flow, rollback_from[0])
+            if before is None or before["state"] != "done" or review is None or review["state"] != "ongoing" or user_key not in review["owners"] or not same_node_visit(review, rollback_from[1]):
+                return {"state": "command_unverified"}
         if attempt is None:
             # An older ambiguous receipt did not keep the command id. Only a native read can settle it.
             return {"state": "command_unverified"}

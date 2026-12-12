@@ -369,3 +369,13 @@ test('only an outstanding source check keeps a restricted completed round pollin
   assert.equal(show(ready).action.label, '提交');
   assert.equal(show(ready).action.disabled, false);
 });
+
+test('unconfirmed return gives the supplier and observers a live status without a resubmission action', () => {
+  const value = summary({ round, node: { id: 'n', state: 'done' }, handin: handin('done'),
+    voided: { cause: 'returned' }, review: { decision: 'rejected', state: 'writing', pending: 1 } });
+  for (const visible of [show(value), glance(value, reason)]) {
+    assert.equal(visible.text, 'SQE 已决定退回，系统正在核对递交节点。');
+    assert.equal(visible.action, null);
+  }
+  assert.equal(moving(value), true);
+});

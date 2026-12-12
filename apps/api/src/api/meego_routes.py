@@ -1316,7 +1316,18 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 meego_writebacks.queue_review(conn, principal.tenant_id, round_id)
         return answer(row, unknown)
 
-    def carry_review(tenant_id: str, client: MeegoClient, user_key: str, item: WorkItemRef, view: dict, row: dict, request_id: str) -> tuple[dict, str | None]:
+    def carry_review(
+        tenant_id: str,
+        client: MeegoClient,
+        user_key: str,
+        item: WorkItemRef,
+        view: dict,
+        row: dict,
+        request_id: str,
+        *,
+        observe_rollback: bool = False,
+        before_rollback: Callable[[], None] | None = None,
+    ) -> tuple[dict, str | None]:
         """Do what is left of a review, each step as its reviewer (``user_key``); the review as it then stands is
         returned, with "unknown" when a step's outcome is not known yet (it stays to be carried on). ``view`` holds
         the round (``handed``, ``number``), where the result goes (``fields``, ``chosen``, ``form``) and
@@ -1386,13 +1397,25 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
                 cleared = [{"field_key": str(conclusion["field_key"]), "field_value": None}] if conclusion else None
                 # A review carried on asks under the key it first asked with.
                 try:
-                    receipt = steps.node(user_key, handed["node_key"], "rollback", reason=meego_review.rollback_reason(items), fields=cleared, attempt=row["id"])
+                    receipt = steps.node(
+                        user_key,
+                        handed["node_key"],
+                        "rollback",
+                        reason=meego_review.rollback_reason(items),
+                        fields=cleared,
+                        attempt=None if observe_rollback else row["id"],
+                        rollback_from=(row["node_key"], receipts.get("node", {}).get("began_at")),
+                        before_send=before_rollback,
+                    )
                 except MeegoError as exc:
-                    if exc.unknown:
+                    if exc.unknown or observe_rollback or receipts.get("rollback", {}).get("state") == "unknown":
+                        keep("rollback", {"state": "unknown", "by": user_key})
                         return row, "unknown"
                     # Never sent (Feishu Project could not be reached): nothing came back, and the round is as it was.
                     emit("meego_review_step_failed", level=logging.WARNING, step="rollback", code=exc.code, platform=exc.platform)
                     return stop("rollback", "failed", "unavailable", "暂时连不上飞书项目，资料没有退回，请稍后再确认。", unvoid=True), None
+                if receipt["state"] == "command_unverified":
+                    return row, "unknown"
                 keep("rollback", {**receipt, "by": user_key})
                 if receipt["state"] == "refused":
                     # The hand-in node stands: the round is as it was, and the reviewer may confirm again.
@@ -1557,19 +1580,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
         if row is None or handed is None or handed["round_id"] != round_id or not review_left(row):
             return {"state": "written", "reason": "nothing_left"}
 
-        def later(outcome: dict) -> dict:
-            """Something is still left: tried again later, up to a count. Past it the server stops; a rollback that
-            never happened leaves the review failed and the round standing, for its reviewer to confirm again."""
-            tried = int(job.get("tried") or 0) + 1
-            if tried < REVIEW_TRIES:
-                meego_writebacks.note(store, job, {"tried": tried})
-                return outcome
-            with store._conn() as conn, conn.transaction():
-                now = meego_reviews.read(conn, tenant_id, round_id)
-                if now is not None and now["state"] == "writing":
-                    meego_reviews.close(conn, round_id, "failed", "rollback_unknown")
-                    submissions.unvoid(conn, round_id, "returned")
-            return {"state": "written", "reason": "review_given_up"}
+        # Once automatic sends reach the limit, continue reading the native node for a late receipt.
+        tried = int(job.get("tried") or 0)
+        observe_rollback = tried >= REVIEW_TRIES
+
+        def count_send() -> None:
+            meego_writebacks.note(store, job, {"tried": tried + 1})
 
         reviewer = row["reviewer_key"]
         space = Space(tenant_id, plan["plugin_id"], plan["meego_tenant_key"], item.project_key)
@@ -1577,12 +1593,12 @@ def register_meego_routes(app: FastAPI, store, meego: MeegoStore, session_of, ht
             setup = review_setup(client, reviewer, item, submissions.space_settings(store, space, item.work_item_type_key))
             field, _label, _color, concluded = conclusion_of(client, reviewer, item)
             if not concluded:
-                return later({"state": "unavailable", "reason": "meego_field_failed", "step": "review"})
+                return {"state": "unavailable", "reason": "meego_field_failed", "step": "review"}
             view = {"handed": handed, "number": state["number"], "fields": setup["fields"], "chosen": setup["chosen"], "form": setup, "found": {"field": field}}
-            row, _unknown = carry_review(tenant_id, client, reviewer, item, view, row, row["id"])
+            row, _unknown = carry_review(tenant_id, client, reviewer, item, view, row, row["id"], observe_rollback=observe_rollback, before_rollback=count_send)
         except MeegoError as exc:
-            return later({"state": "unknown" if exc.unknown else "unavailable", "reason": exc.code, "step": "review"})
-        return later({"state": "unknown", "reason": "review_steps_left", "step": "review"}) if review_left(row) else {"state": "written", "reason": None}
+            return {"state": "unknown" if exc.unknown else "unavailable", "reason": exc.code, "step": "review"}
+        return {"state": "unknown", "reason": "review_steps_left", "step": "review"} if review_left(row) else {"state": "written", "reason": None}
 
     def write_void(job: dict, client: MeegoClient, item: WorkItemRef, plan: dict, state: dict) -> dict:
         """Something said the round's conclusion may no longer stand, for the cause the job is named by. Read the work

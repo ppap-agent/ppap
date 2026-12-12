@@ -88,9 +88,9 @@ def open(
     receipts. A request id that already names another round's review is refused (``invalid_review_request``).
     """
     steps = {}
-    if node_began_at and content["decision"] != "rejected":
-        steps["node"] = {"state": "pending", "began_at": node_began_at.isoformat()}
-        if expects_signature:
+    if node_began_at:
+        steps["node"] = {"state": "bound" if content["decision"] == "rejected" else "pending", "began_at": node_began_at.isoformat()}
+        if expects_signature and content["decision"] != "rejected":
             steps["personal_confirmation"] = {"state": "pending"}
     values = (tenant_id, round_id, object_ref, node_key, reviewer_user_id, reviewer_key, content["decision"], Jsonb(content["items"]), content.get("category"), content.get("deadline"), Jsonb(steps))
     named = conn.execute("SELECT round_id::text FROM product.meego_reviews WHERE id = %s", (review_id,)).fetchone()

@@ -246,6 +246,12 @@ function handed(summary: Summary): string {
   return pending > 0 ? `已递交，有 ${pending} 项待 SQE 判断。` : '已递交。';
 }
 
+const RETURN_PENDING = 'SQE 已决定退回，系统正在核对递交节点。';
+
+function returnPending(summary: Summary): boolean {
+  return summary.review?.decision === 'rejected' && summary.review.state === 'writing';
+}
+
 /** Where things stand in the node the files are submitted from, by priority: the first state that holds is shown. */
 function standing(summary: Summary, reason: Reason): View {
   const { submission, round, materials, block, field_conclusion: conclusion, handin, voided } = summary;
@@ -266,6 +272,9 @@ function standing(summary: Summary, reason: Reason): View {
     return line(notice, { action: again });
   }
 
+  if (returnPending(summary) && !summary.work_item?.ended && !(code && UNREADABLE.has(code))) {
+    return line(RETURN_PENDING, { tone: 'muted', spinning: true });
+  }
   const earlier = () => items(summary, 'collapsed');
   // Without the node's state, a hand-in that still stands says as much.
   if (summary.node?.state === 'done' || code === 'node_done' || (!summary.node && handin?.state === 'done' && !voided)) {
@@ -389,6 +398,7 @@ export function glance(summary: Summary, reason: Reason): View {
   if (!round) return quiet(submission?.state === 'waiting' ? '已提交，等待空间管理员批准后开始审核。' : '还没有提交过。');
   const k = `第 ${round.number} 轮`;
   if (round.state === 'failed' || round.outcome === 'incomplete') return quiet(`${k}没有审完，等供应商重新提交。`);
+  if (returnPending(summary)) return quiet(RETURN_PENDING, { spinning: true });
   if (voided?.cause === 'returned' || review?.state === 'returned') return quiet(`${k}：SQE 已退回，等供应商重新提交。`);
   if (voided?.cause === 'reopened') return quiet(`${k}：递交节点被退回，等供应商重新提交。`);
   const done = handin?.state === 'done';
@@ -410,9 +420,10 @@ export function glance(summary: Summary, reason: Reason): View {
 }
 
 /** Something will change without the person doing anything: the control keeps reading. */
-export function moving({ submission, round, writeback, handin, evidence_limited, checking_materials }: Summary): boolean {
+export function moving(summary: Summary): boolean {
+  const { submission, round, writeback, handin, evidence_limited, checking_materials } = summary;
   if (evidence_limited) return Boolean(checking_materials) || submission?.state === 'preparing' || submission?.state === 'waiting';
   return submission?.state === 'preparing' || submission?.state === 'waiting' || round?.state === 'running'
     || round?.settled === false || (submission?.state === 'accepted' && !round) || writeback === 'pending'
-    || handin?.state === 'unknown';
+    || handin?.state === 'unknown' || returnPending(summary);
 }

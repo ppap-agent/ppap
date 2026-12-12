@@ -1374,6 +1374,7 @@ def test_a_round_that_passed_with_the_node_not_completed_says_why_and_submit_onl
 def test_what_sqe_sent_back_is_listed_by_field_with_the_words_written_to_the_supplier(browser, dist, width):
     page = host_page(browser, width)
     try:
+        page.clock.install()
         case = Host(page, dist)
         sent_back = [
             {"field_name": "17.5 供应商零件追溯说明", "file": "TRACE-review.pdf", "words": "请在交付追溯一栏补上文字说明后重新提交"},
@@ -1384,9 +1385,14 @@ def test_what_sqe_sent_back_is_listed_by_field_with_the_words_written_to_the_sup
             {"field_name": None, "file": None, "words": "递交后文件有改动，请重新提交"},
         ]
         case.summary.update(round=completed_round(supplier_items=0, check_items=1), field_conclusion=None, field_conclusion_color=None)
-        case.summary.update(voided={"cause": "returned"}, returned={"items": sent_back}, review={"pending": 1, "decision": "rejected", "state": "returned"})
+        case.summary.update(voided={"cause": "returned"}, returned=None, review={"pending": 1, "decision": "rejected", "state": "writing"})
         case.open()
         card = control(page)
+        expect(card.get_by_role("status")).to_have_text("SQE 已决定退回，系统正在核对递交节点。")
+        expect(actions(card)).to_have_count(0)
+        assert not case.posts
+        case.summary.update(returned={"items": sent_back}, review={"pending": 1, "decision": "rejected", "state": "returned"})
+        page.clock.run_for(5100)
         expect(card.get_by_role("status")).to_have_text("SQE 退回了 5 项，改好后再点「提交」。")
         expect(card.locator(".semi-tag")).to_have_count(0)
         box = card.get_by_role("group", name="退回的 5 项")
