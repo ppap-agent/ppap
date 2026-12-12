@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 from audit.contracts import AuditInput, RuleInput
+from audit.customer_leaves import leaf_rules
 from audit.engine.runtime import bind_runtime
-from audit.kinds import PpapDocumentType
 from docx import Document
 
 
@@ -52,12 +52,16 @@ def equipment_document(*, supplier=True, auxiliary=False, empty_template=False, 
 
 @pytest.fixture(params=["li/L13", "nio/N13"])
 def audit(request, run_checks):
+    customer, entry = request.param.split("/")
+    published = leaf_rules({"li": "理想", "nio": "蔚来"}[customer], entry)
+    rules = RuleInput(rule_id="confirmed-equipment-rules", type=published["type"], rules=published["rules"])
+
     def check(location):
         runtime = NoConversionRuntime()
         with bind_runtime(runtime):
             results = run_checks(
                 AuditInput(audit_id="equipment-word", file_url=str(location)),
-                RuleInput(rule_id="confirmed-equipment-rules", type=PpapDocumentType.EQUIPMENT_LIST.get_type_name(), rules=[{"id": "1"}, {"id": "2"}]),
+                rules,
                 leaf=request.param,
             )
         assert runtime.calls == []

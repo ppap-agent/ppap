@@ -20,5 +20,5 @@ def test_giant_measurement_failure_names_an_actual_out_of_tolerance_record(reque
 
     assert result.status == "NG"
     assert "原PDF第4页序号103" in result.suggestions
-    assert "14.05超出公差范围(14.1, 14.2)" in result.suggestions
+    assert "14.05超出公差范围[14.1, 14.2]" in result.suggestions
     assert "非数值" not in result.suggestions

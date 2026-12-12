@@ -35,6 +35,17 @@ def test_existing_tolerance_notations(standard, expected):
     assert (interval.lower, interval.upper) == tuple(Decimal(str(v)) if v is not None else None for v in expected)
 
 
+@pytest.mark.parametrize(
+    ("standard", "measurement", "expected"),
+    [("<5", 5, "5超出公差范围(-∞, 5)"), ("10min", 9, "9超出公差范围[10, +∞)"), ("10±0.5mm", "1.1cm", "11mm超出公差范围[9.5, 10.5]mm")],
+)
+def test_tolerance_failure_shows_comparison_bounds(tmp_path, standard, measurement, expected):
+    result = _check_row(tmp_path, 3, standard, (measurement,))
+    assert result.status == "NG"
+    assert expected in result.suggestions
+    assert standard in result.suggestions
+
+
 def test_exact_tolerance_endpoints():
     assert parse_quality_standard_range("<0").accepts("-0.1")
     assert not parse_quality_standard_range("<5").accepts("5")

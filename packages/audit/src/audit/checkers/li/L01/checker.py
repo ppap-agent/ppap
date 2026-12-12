@@ -391,7 +391,12 @@ def _check_tolerance_row(findings: Findings, table: Table, row: int, serial: obj
             values = (in_unit(number, suffix or row_unit, target) for number in numbers)
             measured = next((v for v in values if not bounds.accepts(str(v))), None)
             if measured is not None:
-                observation = f"检查数据{measured}超出公差范围{standard_read.raw}"
+                lower, upper = "(-∞", "+∞)"
+                if bounds.lower is not None:
+                    lower = f"{'[' if bounds.lower_inclusive else '('}{bounds.lower}"
+                if bounds.upper is not None:
+                    upper = f"{bounds.upper}{']' if bounds.upper_inclusive else ')'}"
+                observation = f"检查数据{measured}{target}超出公差范围{lower}, {upper}{target}，原件判定标准为{standard_read.raw}"
                 if native is not None and isinstance(native.source.locator, PdfPage):
                     native_measurement_defect(findings, native.source, f"原PDF第{native.source.locator.page}页序号{compact(serial)}{observation}")
                 else:
